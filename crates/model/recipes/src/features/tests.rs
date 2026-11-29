@@ -1,6 +1,6 @@
 use super::*;
 use crate::decoder::lower;
-use infer_ir::{BackboneKind, FeedForward, Head, Mixer, Modality, ModelIr, PositionSpec};
+use infer_ir::{BackboneKind, FeedForward, Head, Mixer, Modality, ModelIr, PositionSpec, Rotary};
 
 fn model(layers: usize) -> ModelIr {
     ModelIr {
@@ -21,12 +21,12 @@ fn model(layers: usize) -> ModelIr {
             layers
         ],
         feed_forward: FeedForward::Dense { intermediate: 16 },
-        position: PositionSpec {
+        position: PositionSpec::Rotary(Rotary {
             rope_theta: 10_000.0,
             rotary_fraction: 1.0,
             multimodal_sections: vec![],
             interleaved: false,
-        },
+        }),
         norm_epsilon: 1e-6,
         norm_weight_offset: 0.0,
         heads: vec![Head::LanguageModel],

@@ -536,16 +536,19 @@ fn add_rope(
     position: &infer_ir::PositionSpec,
     padded: &BTreeMap<OpId, usize>,
 ) -> Result<()> {
-    weights.mrope = !position.multimodal_sections.is_empty();
+    weights.mrope = !position.multimodal_sections().is_empty();
     for node in &graph.nodes {
         if let TensorOp::Rope {
             rotary_dim, theta, ..
         } = node.op
         {
+            let rotary = position
+                .rotary()
+                .ok_or_else(|| Error::invalid("RoPE node in a model without rotary positions"))?;
             let half = rotary_dim / 2;
             let real = padded.get(&node.id).copied().unwrap_or(rotary_dim);
             let frequencies = rotary_frequencies(half, real, theta);
-            let axes = mrope_axes(position, half)?;
+            let axes = mrope_axes(rotary, half)?;
             weights
                 .rope_axes
                 .insert(node.id, device.runtime().upload(axes)?);

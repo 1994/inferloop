@@ -3,7 +3,7 @@ use crate::{NativeWorkloads, softmax};
 use infer_core::{ErrorCode, ModelId, RequestId};
 use infer_ir::{
     BackboneKind, DecisionQuestion, DecisionReadout, DecisionSchema, FeedForward, FinishedState,
-    Head, Mixer, Modality, Pooling, PositionSpec, Qos, RequestInput, Sampling,
+    Head, Mixer, Modality, Pooling, PositionSpec, Qos, RequestInput, Rotary, Sampling,
 };
 use std::f64::consts::E;
 use std::slice::from_ref;
@@ -38,12 +38,12 @@ fn model() -> ModelIr {
         max_sequence: 16,
         mixers: vec![Mixer::Recurrent { state_width: 2 }],
         feed_forward: FeedForward::Dense { intermediate: 4 },
-        position: PositionSpec {
+        position: PositionSpec::Rotary(Rotary {
             rope_theta: 10_000.0,
             rotary_fraction: 1.0,
             multimodal_sections: vec![],
             interleaved: false,
-        },
+        }),
         norm_epsilon: 1e-5,
         norm_weight_offset: 0.0,
         heads: vec![

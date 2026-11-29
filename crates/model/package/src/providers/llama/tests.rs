@@ -29,7 +29,11 @@ fn a_llama_configuration_lowers_to_a_decoder_without_query_key_norms() -> Result
             qk_norm: false,
         }));
     assert!(model.tied_embeddings);
-    assert!((model.position.rope_theta - 500_000.0).abs() < f64::EPSILON);
+    let rotary = model
+        .position
+        .rotary()
+        .ok_or_else(|| Error::invariant("llama positions are rotary"))?;
+    assert!((rotary.rope_theta - 500_000.0).abs() < f64::EPSILON);
     assert!(imported.speculation.is_none());
     let graph = provider.graph(model)?;
     let attention = graph

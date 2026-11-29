@@ -5,7 +5,7 @@ use crate::vision::validate;
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
     BackboneKind, DType, FeedForward, Head, Mixer, Modality, ModelIr, PositionSpec, PrecisionPlan,
-    StateKind, StateRequirement, ValueHeadOrder,
+    Rotary, StateKind, StateRequirement, ValueHeadOrder,
 };
 use infer_model_recipes::decoder::lower;
 use infer_spi::{
@@ -242,12 +242,12 @@ impl QwenProvider {
             max_sequence: text.max_position_embeddings,
             mixers,
             feed_forward,
-            position: PositionSpec {
+            position: PositionSpec::Rotary(Rotary {
                 rope_theta: rope.rope_theta.unwrap_or(text.rope_theta),
                 rotary_fraction: rope.partial_rotary_factor,
                 multimodal_sections: rope.mrope_section,
                 interleaved: rope.mrope_interleaved,
-            },
+            }),
             norm_epsilon: text.rms_norm_eps,
             norm_weight_offset: if hybrid { 1.0 } else { 0.0 },
             heads: vec![Head::LanguageModel],

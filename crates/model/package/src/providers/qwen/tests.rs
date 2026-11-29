@@ -47,9 +47,14 @@ fn qwen3_vl_configuration_imports_with_its_image_encoder() -> Result<()> {
     assert_eq!(imported.model.hidden_size, 2048);
     assert_eq!(imported.model.vocab_size, 151_936);
     assert_eq!(imported.draft_layers, 0);
-    assert_eq!(imported.model.position.multimodal_sections, [24, 20, 20]);
-    assert!(imported.model.position.interleaved);
-    assert!((imported.model.position.rope_theta - 5_000_000.0).abs() < f64::EPSILON);
+    let rotary = imported
+        .model
+        .position
+        .rotary()
+        .ok_or_else(|| Error::invariant("qwen positions are rotary"))?;
+    assert_eq!(rotary.multimodal_sections, [24, 20, 20]);
+    assert!(rotary.interleaved);
+    assert!((rotary.rope_theta - 5_000_000.0).abs() < f64::EPSILON);
     let image = require_encoder(&imported, &Modality::Image)?;
     assert_eq!(image.prefix, "model.visual.");
     assert_eq!(image.depth, 24);

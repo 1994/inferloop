@@ -4,7 +4,7 @@ use crate::image::ImageProcessor;
 use crate::image::RgbImage;
 use crate::input::text::TextAssets;
 use infer_core::ModelId;
-use infer_ir::MediaItem;
+use infer_ir::{MediaItem, PositionSpec};
 use std::env::var;
 use std::fs::read;
 use std::iter::once;
@@ -354,7 +354,9 @@ fn media_plan_layout_matches_prepared_layout_and_rejects_invalid_geometry() -> R
         media_plan_layout(&plan, &imported)?,
         media_layout(&prepared, &imported, &Modality::Image)?
     );
-    imported.model.position.multimodal_sections.clear();
+    if let PositionSpec::Rotary(rotary) = &mut imported.model.position {
+        rotary.multimodal_sections.clear();
+    }
     assert_eq!(
         media_plan_layout(&plan, &imported)?,
         media_layout(&prepared, &imported, &Modality::Image)?

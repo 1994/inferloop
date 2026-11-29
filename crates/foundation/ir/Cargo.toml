@@ -14,6 +14,10 @@ name = "hardware"
 path = "tests/hardware.rs"
 
 [[test]]
+name = "position"
+path = "tests/position.rs"
+
+[[test]]
 name = "tokens"
 path = "tests/tokens.rs"
 

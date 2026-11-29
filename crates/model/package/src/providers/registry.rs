@@ -1,5 +1,6 @@
 //! Architecture to provider resolution, so opening a package never names a model family.
 use crate::providers::gguf::GgufAdapters;
+use crate::providers::inkling::InklingProvider;
 use crate::providers::llama::LlamaProvider;
 use crate::providers::qwen::QwenProvider;
 use infer_core::{Error, Result};
@@ -66,6 +67,7 @@ impl ModelRegistry {
         // The built-in list is fixed at compile time, so it cannot conflict with itself.
         registry.providers.push(Arc::new(QwenProvider));
         registry.providers.push(Arc::new(LlamaProvider));
+        registry.providers.push(Arc::new(InklingProvider));
         {
             registry.gguf = GgufAdapters::builtin();
         }

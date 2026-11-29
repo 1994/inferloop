@@ -19,7 +19,8 @@ use infer_core::{DeviceId, Error, KernelId, ModelId, Result, StateId, map::Bound
 use infer_ir::{
     BackboneKind, CapabilityRequirements, DType, DeviceCapabilities, ExecutionProgram,
     ExecutionTask, FeedForward, Head, Mixer, Modality, ModelIr, ModelOutput, Operation,
-    OutputReadout, PositionSpec, PrecisionPlan, StateKind, StateRequirement, StepPlan, TaskOutput,
+    OutputReadout, PositionSpec, PrecisionPlan, Rotary, StateKind, StateRequirement, StepPlan,
+    TaskOutput,
 };
 use infer_model_recipes::decoder::lower;
 use infer_spi::{BackendProvider, KernelProvider, KernelRegistration, SourceLocation};
@@ -51,12 +52,12 @@ pub fn model(id: ModelId) -> ModelIr {
             LAYERS
         ],
         feed_forward: FeedForward::Dense { intermediate: 16 },
-        position: PositionSpec {
+        position: PositionSpec::Rotary(Rotary {
             rope_theta: 10_000.0,
             rotary_fraction: 1.0,
             multimodal_sections: vec![],
             interleaved: false,
-        },
+        }),
         norm_epsilon: 1e-5,
         norm_weight_offset: 0.0,
         heads: vec![

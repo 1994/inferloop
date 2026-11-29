@@ -276,7 +276,7 @@ where
             "prompt holds {declared} media placeholders for {expanded} aligned tokens"
         )));
     }
-    let positions = if imported.model.position.multimodal_sections.is_empty() {
+    let positions = if imported.model.position.multimodal_sections().is_empty() {
         None
     } else {
         Some(positions_from_grids(tokens.len(), grids, merge)?)

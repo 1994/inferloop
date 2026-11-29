@@ -4,7 +4,7 @@ use crate::allocator::{self, Counts};
 use infer_core::{Error, ModelId, RequestId, Result};
 use infer_ir::{
     BackboneKind, CanonicalRequest, DType, FeedForward, Head, Mixer, Modality, ModelIr,
-    PositionSpec, PrecisionPlan, StateKind, StateRequirement,
+    PositionSpec, PrecisionPlan, Rotary, StateKind, StateRequirement,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, RuntimeConfig};
@@ -44,12 +44,12 @@ fn protocol_model() -> ModelIr {
             LAYERS
         ],
         feed_forward: FeedForward::Dense { intermediate: 16 },
-        position: PositionSpec {
+        position: PositionSpec::Rotary(Rotary {
             rope_theta: 10_000.0,
             rotary_fraction: 1.0,
             multimodal_sections: vec![],
             interleaved: false,
-        },
+        }),
         norm_epsilon: 1e-5,
         norm_weight_offset: 0.0,
         heads: vec![Head::LanguageModel, Head::Embedding],

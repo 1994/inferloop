@@ -42,8 +42,8 @@ pub use image::{
     ImagePatchLayout, ImageTransform,
 };
 pub use model::{
-    BackboneKind, FeedForward, Head, Mixer, ModelIr, PositionSpec, StateKind, StateRequirement,
-    ValueHeadOrder,
+    BackboneKind, FeedForward, Head, Mixer, ModelIr, PositionSpec, Rotary, StateKind,
+    StateRequirement, ValueHeadOrder,
 };
 pub use multimodal::{
     MediaInput, MediaItem, MediaNode, MediaPixels, MediaPlan, MediaStage, Modality, MultimodalGraph,

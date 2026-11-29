@@ -1,7 +1,7 @@
 //! Multimodal rotary geometry, independent of the execution backend.
 use crate::{PreparedPrompt, VisualPlacement};
 use infer_core::{Error, Result};
-use infer_ir::PositionSpec;
+use infer_ir::Rotary;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -11,7 +11,7 @@ pub const ROTARY_AXES: usize = 3;
 /// Axis (time, height, width) used by each rotary frequency.
 /// # Errors
 /// Rejects sections that do not cover the rotary half-head.
-pub fn axes(spec: &PositionSpec, half: usize) -> Result<Vec<i32>> {
+pub fn axes(spec: &Rotary, half: usize) -> Result<Vec<i32>> {
     if spec.multimodal_sections.is_empty() {
         return Ok(vec![0; half]);
     }

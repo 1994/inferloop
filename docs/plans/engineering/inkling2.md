@@ -44,6 +44,7 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 | sigmoid + 偏置选路、route scale | `MoeRoute{experts, active, normalize}`（softmax） | **IR**：`MoeRoute` 增加 `scoring: Softmax|Sigmoid`、可选 `correction_bias` 输入与 `scale` |
 | 软截断 SwiGLU | Silu/Multiply | `Softcap{cap}` + `Sigmoid` + `Multiply` 组合；后端可融合 |
 | 输出 softcap、截断词表 | LM head = Linear | `Softcap{30}` 节点；`unpadded_vocab_size` 由 provider 在绑定时切掉 padding 行，`vocab_size` 报 200058 |
+| modelopt 量化包（`hf_quant_config.json` 的 `parameter_groups`，同一包内 NVFP4、MXFP8、BF16、F32 混合） | 加载只接受 compressed-tensors 或 FP8 包，在读图之前就拒绝 | **package**：按张量组解析编码，交给已有的 NVFP4/FP8 绑定；未知组显式报错 |
 | MXFP8 专家（32×32 UE8M0 权重块，MXFP8 激活） | 有 FP8 block（128×128）与 NVFP4 | **package**：新权重编码 `Mxfp8Block{32,32}`（UE8M0 精确转 F32 scale）；**CUDA**：SM120 原生 `mxf8f6f4` MMA，或先走块缩放 FP8 GEMM 的 32×32 实例。不得静默解成 BF16 |
 | NVFP4 专家的 `fouroversix_mae` 激活 scale 规则 | NVFP4 激活走静态/每 token amax | 先对照 Transformers/llama.cpp 的实际实现确定是否需要复现；若影响数值，作为激活量化策略在 **package 声明、kernel 实现**，不在调度层出现 |
 | 48 套 KV（40 次滑窗、8 次全局层应用） | KV 按层分页，滑窗已有 `window` | **state/backend** 不变：滑窗层的 KV 只保留窗口；容量报价按实际层应用数算 |
@@ -62,7 +63,8 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 | 阶段 | 内容 | 完成标准 |
 |---|---|---|
 | K0 参考 | 下载 HF/GGUF 制品；构建最新 llama.cpp；导出端到端与单层 golden | golden 与生成脚本入 `tools/fixtures`（不含权重）；证据目录记录制品哈希 |
-| K1 导入 | `providers/inkling` 解析配置、声明 `ModelIr`、命名映射（原生 `model.llm.*` 名）、校验整套张量形状 | `infer inspect` 读出全部几何；未实现部分在加载时报 unsupported 且指明算子 |
+| K1 导入 | `PositionSpec` 区分 rotary 与图内相对位置；`providers/inkling` 解析配置、按执行顺序声明 48 次层应用的 `ModelIr` 与状态、原生 `model.llm.*` 命名 | 发布配置导入后几何、全局层位置与状态数正确；生成执行图时报 unsupported 并列出缺失算子 |
+| K1 → K3 | 整套张量的名字与形状校验依赖图中的权重槽，随 K3 拓扑一起做 | 每个存储张量都有去处，缺失或多余都显式报错 |
 | K2 IR 与 CPU 参考 | 第 2 节的新算子/扩展字段，compiler 校验，CPU 参考算子 | 单层 golden 在 CPU 参考上通过；现有模型的图与输出不变 |
 | K3 拓扑 | provider 生成 48 次层应用的完整图（BF16/F32 权重，专家暂用参考路径） | CPU 参考执行一层、一遍、三遍与 Transformers 逐层一致 |
 | K4 CUDA 算子 | 相对偏置 + sink 注意力（prefill、decode、分页、滑窗）、DepthMix、HeadClip、动态卷积、Softcap、sigmoid 选路 | 各 kernel 对独立参考通过，含尾块、窗口边界与 sink；`make test-cuda` 通过 |
@@ -83,4 +85,4 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 
 | 问题 | 归属判断 | 处理 |
 |---|---|---|
-| （待填） | | |
+| `ModelIr` 只能表达 RoPE：`validate` 要求 `rope_theta > 0`，Inkling 没有旋转位置 | IR 缺陷：位置编码是模型语义，不该假定一种实现 | `PositionSpec` 改为 `Rotary(Rotary)` / `Relative { relative_extent }`；untagged 序列化，旧快照仍读作 `Rotary`；decoder 配方与 CUDA RoPE 绑定在非 rotary 模型上明确报错（本 PR） |

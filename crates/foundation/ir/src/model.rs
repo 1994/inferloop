@@ -83,12 +83,56 @@ pub enum FeedForward {
         dense_intermediate: usize,
     },
 }
+/// How token positions reach the model.
+///
+/// Untagged, so a serialized rotary spec from before relative positions existed still reads back
+/// as [`Self::Rotary`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PositionSpec {
+#[serde(untagged)]
+pub enum PositionSpec {
+    /// Rotary embeddings, which a recipe records as `Rope` nodes.
+    Rotary(Rotary),
+    /// Positions enter only through the model's own graph operators, as a relative bias over at
+    /// most `relative_extent` backward tokens; the model has no rotary tables.
+    Relative { relative_extent: usize },
+}
+/// Rotary position embedding parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rotary {
     pub rope_theta: f64,
     pub rotary_fraction: f64,
+    /// Temporal, height and width sections of a multimodal rotary embedding; empty for 1-D.
     pub multimodal_sections: Vec<usize>,
     pub interleaved: bool,
+}
+impl PositionSpec {
+    /// The rotary parameters, or `None` for a model without rotary embeddings.
+    #[must_use]
+    pub const fn rotary(&self) -> Option<&Rotary> {
+        match self {
+            Self::Rotary(rotary) => Some(rotary),
+            Self::Relative { .. } => None,
+        }
+    }
+
+    /// Multimodal rotary sections; empty when positions are 1-D or not rotary.
+    #[must_use]
+    pub fn multimodal_sections(&self) -> &[usize] {
+        self.rotary()
+            .map_or(&[], |rotary| rotary.multimodal_sections.as_slice())
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Self::Rotary(rotary) => {
+                rotary.rope_theta.is_finite()
+                    && rotary.rope_theta > 0.0
+                    && rotary.rotary_fraction.is_finite()
+                    && (0.0..=1.0).contains(&rotary.rotary_fraction)
+            }
+            Self::Relative { relative_extent } => *relative_extent > 0,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateKind {
@@ -156,10 +200,7 @@ impl ModelIr {
         if !self.norm_weight_offset.is_finite()
             || !self.norm_epsilon.is_finite()
             || self.norm_epsilon <= 0.0
-            || !self.position.rope_theta.is_finite()
-            || self.position.rope_theta <= 0.0
-            || !self.position.rotary_fraction.is_finite()
-            || !(0.0..=1.0).contains(&self.position.rotary_fraction)
+            || !self.position.valid()
         {
             return Err(Error::invalid(
                 "invalid normalization or position parameters",

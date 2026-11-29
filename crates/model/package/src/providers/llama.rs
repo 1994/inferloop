@@ -2,8 +2,8 @@
 //! positions and a `SiLU`-gated MLP, under the same Hugging Face weight names as Qwen3.
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
-    BackboneKind, DType, FeedForward, Head, Mixer, Modality, ModelIr, PositionSpec, StateKind,
-    StateRequirement,
+    BackboneKind, DType, FeedForward, Head, Mixer, Modality, ModelIr, PositionSpec, Rotary,
+    StateKind, StateRequirement,
 };
 use infer_model_recipes::decoder::lower;
 use infer_spi::{ImportedModel, ModelProvider, ProviderMetadata, SPI_VERSION};
@@ -136,12 +136,12 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         feed_forward: FeedForward::Dense {
             intermediate: config.intermediate_size,
         },
-        position: PositionSpec {
+        position: PositionSpec::Rotary(Rotary {
             rope_theta: config.rope_theta,
             rotary_fraction: 1.0,
             multimodal_sections: vec![],
             interleaved: false,
-        },
+        }),
         norm_epsilon: config.rms_norm_eps,
         norm_weight_offset: 0.0,
         heads: vec![Head::LanguageModel],

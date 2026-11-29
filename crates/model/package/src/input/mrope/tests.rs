@@ -4,7 +4,7 @@ use std::iter::once;
 
 #[test]
 fn frequency_axes_match_interleaved_and_contiguous_sections() {
-    let mut spec = PositionSpec {
+    let mut spec = Rotary {
         rope_theta: 5_000_000.0,
         rotary_fraction: 1.0,
         multimodal_sections: vec![24, 20, 20],
