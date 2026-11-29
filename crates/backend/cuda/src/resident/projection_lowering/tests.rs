@@ -109,6 +109,53 @@ fn only_slot_rows_without_quantized_activations_take_the_pooled_dense_kernel() {
 }
 
 #[test]
+fn a_lone_slot_lane_takes_the_private_matrix_vector_kernel() {
+    // A vocabulary head: far wider than the GEMV ratio, so wider lanes take the rows tile.
+    const HEAD: [usize; 3] = [1, 248_320, 2048];
+    let slots = |priced| Mode::Slots {
+        arithmetic_rows: 1,
+        priced,
+        pool: PoolDense::Native,
+    };
+    for weight in [Format::Dense, Format::Fp8, Format::Fp4] {
+        assert_eq!(
+            lower(weight, None, slots(false), HEAD).unwrap(),
+            Lowering::Matvec,
+            "{weight:?}"
+        );
+    }
+    // A measured pooled choice does not apply to one lane either.
+    let measured = Mode::Slots {
+        arithmetic_rows: 1,
+        priced: false,
+        pool: PoolDense::Gemv,
+    };
+    assert_eq!(
+        lower(Format::Dense, None, measured, [1, 6144, 2048]).unwrap(),
+        Lowering::Matvec
+    );
+    let wider = Mode::Slots {
+        arithmetic_rows: 2,
+        priced: false,
+        pool: PoolDense::Native,
+    };
+    assert!(matches!(
+        lower(Format::Dense, None, wider, [2, 248_320, 2048]).unwrap(),
+        Lowering::Rows(RowsKernel::Tiled { .. })
+    ));
+    // Verification pins its arithmetic, and quantized activations keep their GEMM.
+    assert_ne!(
+        lower(Format::Dense, None, slots(true), HEAD).unwrap(),
+        Lowering::Matvec
+    );
+    let fp4 = Some(ActivationQuantization::Fp4(SCALE));
+    assert_eq!(
+        lower(Format::Fp4, fp4, slots(false), HEAD).unwrap(),
+        Lowering::Quantized(Quantized::Fp4(SCALE))
+    );
+}
+
+#[test]
 fn draft_projections_split_only_channel_fp8_with_a_partial_buffer() {
     let draft = |split, weight| rows(Mode::Draft { split }, weight);
     assert_eq!(draft(true, Format::Fp8), Lowering::DraftSplit);

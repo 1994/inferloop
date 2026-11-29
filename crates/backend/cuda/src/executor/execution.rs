@@ -2393,3 +2393,7 @@ mod tests;
 
 #[cfg(test)]
 mod prompt_burst_tests;
+
+#[cfg(test)]
+#[cfg(feature = "cuda")]
+mod reused_state_tests;

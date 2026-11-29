@@ -239,6 +239,17 @@ pub(super) fn record_slots(
             )?;
             nvfp4.clear_quant_reuse();
         }
+        Lowering::Matvec => {
+            weight.record(
+                &weights.kernels,
+                scope,
+                output.buffer,
+                input.buffer,
+                columns,
+                tile,
+            )?;
+            nvfp4.clear_quant_reuse();
+        }
         Lowering::Quantized(quantized) => nvfp4_gemm::record_certified(
             (&weights.kernels, scope),
             nvfp4,
