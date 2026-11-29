@@ -19,7 +19,7 @@ fn probe_command() -> StdResult<Command, Box<dyn StdError>> {
     command
         .args(["--exact", PROBE_TEST, "--test-threads=1"])
         .env(PROBE_ENV, "child")
-        .env(WORKER_ENV, WORKER_VALUE)
+        .env(WORKER_ENV, Launch { free_bytes: 1 }.marker())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     Ok(command)
@@ -28,7 +28,7 @@ fn probe_command() -> StdResult<Command, Box<dyn StdError>> {
 #[test]
 fn parent_link_survives_wait() -> StdResult<(), Box<dyn StdError>> {
     if var_os(PROBE_ENV).is_some() {
-        assert!(worker_mode(var_os(WORKER_ENV).as_deref())?);
+        assert!(worker_mode(var_os(WORKER_ENV).as_deref())?.is_some());
         monitor_parent()?;
         if var_os(PROBE_ENV).as_deref() == Some(OsStr::new("wait")) {
             loop {
@@ -74,9 +74,23 @@ fn preparation_stops_when_parent_link_closes() -> StdResult<(), Box<dyn StdError
 
 #[test]
 fn preparation_marker_is_closed_and_explicit() -> Result<()> {
-    assert!(!worker_mode(None)?);
-    assert!(worker_mode(Some(OsStr::new(WORKER_VALUE)))?);
-    assert!(worker_mode(Some(OsStr::new("unknown"))).is_err());
+    assert_eq!(worker_mode(None)?, None);
+    let launch = Launch {
+        free_bytes: 25 << 30,
+    };
+    assert_eq!(
+        worker_mode(Some(OsStr::new(&launch.marker())))?,
+        Some(launch)
+    );
+    for unknown in [
+        WORKER_VALUE,
+        "prepare:",
+        "prepare:-1",
+        "prepare 5",
+        "unknown:5",
+    ] {
+        assert!(worker_mode(Some(OsStr::new(unknown))).is_err(), "{unknown}");
+    }
     Ok(())
 }
 

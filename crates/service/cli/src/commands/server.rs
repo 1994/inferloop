@@ -54,9 +54,10 @@ pub fn serve(options: ServeOptions, backend_choice: backend::Selection) -> Resul
         backend_choice,
     )?;
     #[cfg(cuda_backend)]
-    if tuning_worker {
+    if let Some(launch) = tuning_worker {
         tuning_worker::record_prepared(
             device,
+            launch,
             engine
                 .backend()
                 .execution_profile()

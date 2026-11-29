@@ -3,7 +3,7 @@
 use crate::backend::{self, BackendChoice, Selection};
 #[cfg(cuda_backend)]
 use infer_backend_cuda::tuning::{
-    preparation::{prepared_width, record_prepared as record_width},
+    preparation::{Prepared, allocatable_bytes, prepared_width, record_prepared as record_width},
     table_path,
 };
 use infer_core::{Error, ErrorCode, Result};
@@ -21,26 +21,35 @@ use std::thread::{Builder, sleep};
 use std::time::{Duration, Instant};
 
 const WORKER_ENV: &str = "INFER_INTERNAL_CUDA_TUNING_WORKER";
+/// The marker's mode; the launcher appends `:<allocatable bytes>` it measured before starting.
 const WORKER_VALUE: &str = "prepare";
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(600);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Bound on waiting for a sent group SIGKILL to arrive before aborting instead.
 const SELF_KILL_GRACE: Duration = Duration::from_secs(1);
 
+/// What a preparation worker records once its pool is measured: the allocatable device memory
+/// its launcher saw before starting it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Launch {
+    free_bytes: u64,
+}
+
+/// Returns the selection to serve with, and the launch when this process is the preparation
+/// worker rather than the server.
 #[cfg(cuda_backend)]
-pub(super) fn prepare(mut selection: Selection) -> Result<(Selection, bool)> {
+pub(super) fn prepare(mut selection: Selection) -> Result<(Selection, Option<Launch>)> {
     let mode = var_os(WORKER_ENV);
-    let worker = worker_mode(mode.as_deref())?;
-    if worker {
+    if let Some(launch) = worker_mode(mode.as_deref())? {
         monitor_parent()?;
-        return Ok((selection, true));
+        return Ok((selection, Some(launch)));
     }
     if !selection.autotune
         || selection.kind == BackendChoice::Metal
         || !backend::cuda_device_available(selection.device)
         || !table_path().is_some_and(|path| writable_cache(&path))
     {
-        return Ok((selection, false));
+        return Ok((selection, None));
     }
     // A completed preparation for this exact binary, command line and device needs no second
     // capture. It also bounds the pool to the width it measured: the worker sees less free memory
@@ -49,29 +58,32 @@ pub(super) fn prepare(mut selection: Selection) -> Result<(Selection, bool)> {
         selection.autotune = false;
         selection.tuned_pool_width = Some(width);
         tracing::info!(target: "infer::tuning", width, "reusing completed CUDA tuning preparation");
-        return Ok((selection, false));
+        return Ok((selection, None));
     }
-    run_preparation();
+    run_preparation(selection.device);
     // The serving process still validates cached choices against its own live weights.
     selection.autotune = false;
     selection.tuned_pool_width = prepared_width(&invocation(), selection.device);
     tracing::info!(target: "infer::tuning", "CUDA preparation exited; serving reuses validated tuning cache");
-    Ok((selection, false))
+    Ok((selection, None))
 }
 
 /// Fill the tuning cache in a child; failure leaves the server its validated cache or defaults.
 #[cfg(cuda_backend)]
-fn run_preparation() {
+fn run_preparation(device: usize) {
     tracing::info!(target: "infer::tuning", "preparing CUDA tuning cache in an isolated process");
-    let prepared = current_exe()
-        .map_err(|error| io_error(&error))
-        .and_then(|executable| {
-            let mut command = Command::new(executable);
-            command
-                .args(args_os().skip(1))
-                .env(WORKER_ENV, WORKER_VALUE);
-            run_worker(&mut command)
-        });
+    // Measured here, as before a reuse, so the stamp compares readings of one process state.
+    let launch = allocatable_bytes(device)
+        .map(|free_bytes| Launch { free_bytes })
+        .ok_or_else(|| Error::new(ErrorCode::Backend, "CUDA device memory unavailable"));
+    let prepared = launch.and_then(|launch| {
+        let executable = current_exe().map_err(|error| io_error(&error))?;
+        let mut command = Command::new(executable);
+        command
+            .args(args_os().skip(1))
+            .env(WORKER_ENV, launch.marker());
+        run_worker(&mut command)
+    });
     if let Err(error) = prepared {
         tracing::warn!(target: "infer::tuning", %error,
             "CUDA preparation failed; serving retains validated cache or conservative defaults");
@@ -102,9 +114,13 @@ fn invocation() -> Vec<Vec<u8>> {
 /// Runs in the worker once its pool is captured and measured. A worker that failed or captured
 /// nothing leaves no record, so the next start prepares again.
 #[cfg(cuda_backend)]
-pub(super) fn record_prepared(device: usize, width: Option<usize>) {
+pub(super) fn record_prepared(device: usize, launch: Launch, width: Option<usize>) {
     if let Some(width) = width {
-        record_width(&invocation(), device, width);
+        let prepared = Prepared {
+            width,
+            free_bytes: launch.free_bytes,
+        };
+        record_width(&invocation(), device, prepared);
     }
 }
 
@@ -135,12 +151,24 @@ fn geometry_arguments(arguments: impl IntoIterator<Item = OsString>) -> Vec<Vec<
     kept
 }
 
-fn worker_mode(value: Option<&OsStr>) -> Result<bool> {
-    match value {
-        None => Ok(false),
-        Some(value) if value == WORKER_VALUE => Ok(true),
-        Some(_) => Err(Error::invalid("invalid internal CUDA preparation mode")),
+impl Launch {
+    /// The worker marker that carries this launch.
+    fn marker(self) -> String {
+        format!("{WORKER_VALUE}:{}", self.free_bytes)
     }
+}
+
+/// The launch a worker marker carries; `None` for a process that is not a preparation worker.
+fn worker_mode(value: Option<&OsStr>) -> Result<Option<Launch>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .and_then(|value| value.strip_prefix(WORKER_VALUE)?.strip_prefix(':'))
+        .and_then(|free| free.parse().ok())
+        .map(|free_bytes| Some(Launch { free_bytes }))
+        .ok_or_else(|| Error::invalid("invalid internal CUDA preparation mode"))
 }
 
 /// Test atomic-cache replacement permissions without creating an empty tuning table.
