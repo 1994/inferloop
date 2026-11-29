@@ -510,19 +510,15 @@ impl LoadedModel {
         {
             let geometry_phase =
                 phase::Phase::start("geometry", "resolving the prompt graph width");
-            // One request owns one arena, so the width decision is bounded by the profiled
-            // activation-arena budget, not by a fixed share of total memory.
-            //
             // Both this budget and the recurrent cap below are load-bearing: letting live
             // free memory fund the 128-lane 27B prompt graph measured worse on three of four
             // cases (short TTFT 0.058 -> 0.084 s, batch4 0.247 -> 0.291 s, hot-prefix
             // 0.090 -> 0.115 s) while the long case barely moved (0.436 -> 0.424 s). Do not
             // widen a quantized recurrent prompt graph without an end-to-end measurement.
             // Quantized recurrent graphs keep the scalar Delta path for numerical
-            // stability. Limit their prompt graph size while sharing projection loads.
-            // The arena is the real bound; this is only a cap for the ladder below. Quantized
-            // recurrent graphs stay at the established width, dense ones may take the wide rung
-            // when the arena has room for it.
+            // stability. Limit their narrow prompt graph while sharing projection loads.
+            // The arena is the real bound; this is only a cap on the narrow width, below the
+            // wide rungs both kinds of graph may take when the arena has room for them.
             let quantized_recurrent = quantized_recurrent(&package.graph, &weights);
             // One request owns one arena, so the width decision is bounded by the profiled
             // activation-arena budget, not by a fixed share of total memory.
@@ -936,13 +932,6 @@ fn bind_dflash2(
     Ok(Some(Arc::new(draft)))
 }
 
-/// Pick the prompt graph width from the arena budget.
-///
-/// A wider prompt graph is arithmetically identical to several narrower chunks: keys and values
-/// always pass through the cache, and the prompt GEMM accumulates per element over K. It is also
-/// fewer replays, which is where the measured gains come from. The 256-lane rung is only offered
-/// to quantized recurrent models, where it measured -4.4% long-prompt TTFT with identical tokens;
-/// on the dense models it measured neutral on the long case and 1.3% worse on the short one.
 /// Whether the graph has recurrent (Delta) layers fed by quantized projections.
 fn quantized_recurrent(graph: &DataflowGraph, weights: &ProgramWeights) -> bool {
     graph
@@ -991,6 +980,14 @@ fn require_prompt_width_fits(
     )))
 }
 
+/// Pick the prompt graph widths from the arena budget.
+///
+/// A wider prompt graph is arithmetically identical to several narrower chunks: keys and values
+/// always pass through the cache, and the prompt GEMM accumulates per element over K. It is also
+/// fewer replays, which is where the measured gains come from. The narrow width (128 lanes for
+/// dense graphs, 64 for quantized recurrent ones) stays as the graph short chunks replay on, and
+/// the widest rung above it that the arena funds becomes the wide prompt graph. On Qwen3.5-2B
+/// that is 512 lanes, which halved 1000-word TTFT at an unchanged short-prompt TTFT and TPOT.
 fn select_prompt_width(
     graph: &DataflowGraph,
     quantized_recurrent: bool,
@@ -1013,19 +1010,18 @@ fn select_prompt_width(
             break;
         }
     }
-    if selected != 0 && selected < MAX_PREFILL_LANES {
-        let rungs: &[usize] = if quantized_recurrent {
-            &[
-                WIDEST_PREFILL_LANES,
-                WIDER_PREFILL_LANES,
-                EXTRA_WIDE_PREFILL_LANES,
-                WIDE_PREFILL_LANES,
-                MAX_PREFILL_LANES,
-            ]
-        } else {
-            &[MAX_PREFILL_LANES]
-        };
-        for &wide in rungs {
+    // The widest rung the arena funds becomes the wide prompt graph, and the width chosen
+    // above stays as each slot's narrow graph. Dense graphs start from 128 lanes and quantized
+    // recurrent ones from 64, so only rungs above the narrow width are wide.
+    if selected != 0 {
+        let rungs = [
+            WIDEST_PREFILL_LANES,
+            WIDER_PREFILL_LANES,
+            EXTRA_WIDE_PREFILL_LANES,
+            WIDE_PREFILL_LANES,
+            MAX_PREFILL_LANES,
+        ];
+        for wide in rungs.into_iter().filter(|&wide| wide > selected) {
             // Target and draft retain separate prompt workspaces. Keep the automatic
             // fast pair on the joint 1024-row rung so long private states remain fundable.
             if weights.batch_width > 1

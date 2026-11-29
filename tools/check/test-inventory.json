@@ -39,7 +39,7 @@
     "cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 527,
+      "src_near": 528,
       "tests": 0
     },
     "cuda-kernels": {
@@ -210,7 +210,7 @@
     "opt-in projection-only shape A/B with real checkpoint and CUDA; run inside safe-run": 1,
     "real 2B checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL": 3,
     "real CUDA checkpoint; INFER_TEST_MODEL, INFER_TEST_TRAJECTORIES, INFER_TEST_DRIFT_*": 1,
-    "real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL": 2,
+    "real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL": 3,
     "real CUDA/MTP checkpoint; reserve graphs only after quote acknowledgement": 1,
     "real CUDA/MTP2 checkpoint; run under safe-run with an explicit fixture": 3,
     "real MTP2 checkpoint and CUDA; run inside safe-run": 1,
@@ -332,11 +332,11 @@
     }
   ],
   "totals": {
-    "all": 1438,
+    "all": 1439,
     "benches": 0,
-    "src": 1119,
+    "src": 1120,
     "src_inline": 0,
-    "src_near": 1119,
+    "src_near": 1120,
     "tests": 319
   }
 }
