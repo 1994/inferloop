@@ -30,12 +30,12 @@ fn decoder(hidden_size: usize, layers: usize) -> ModelIr {
             layers
         ],
         feed_forward: infer_ir::FeedForward::Dense { intermediate: 16 },
-        position: infer_ir::PositionSpec {
+        position: infer_ir::PositionSpec::Rotary(infer_ir::Rotary {
             rope_theta: 10_000.0,
             rotary_fraction: 1.0,
             multimodal_sections: vec![],
             interleaved: false,
-        },
+        }),
         norm_epsilon: 1e-5,
         norm_weight_offset: 0.0,
         heads: vec![infer_ir::Head::LanguageModel],

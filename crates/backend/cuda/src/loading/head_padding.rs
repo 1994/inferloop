@@ -558,7 +558,7 @@ pub fn pad_package(package: &mut QuantizedPackage, options: &LoadOptions) -> Res
         .imported
         .model
         .position
-        .multimodal_sections
+        .multimodal_sections()
         .is_empty();
     pad_heads(&mut package.graph, drafted, multimodal)
 }

@@ -2,7 +2,7 @@ use super::*;
 use infer_core::{ModelId, ProviderId};
 use infer_ir::{
     BackboneKind, CapabilityRequirements, DType, FeedForward, Head, Mixer, Modality, ModelIr,
-    PositionSpec, PrecisionPlan,
+    PositionSpec, PrecisionPlan, Rotary,
 };
 use infer_spi::{DraftHead, FusionPlan, ImportedModel, ModalityPlan, PrecisionPolicy};
 
@@ -44,12 +44,12 @@ fn omni_model(id: ModelId) -> ModelIr {
             qk_norm: false,
         }],
         feed_forward: FeedForward::Dense { intermediate: 8 },
-        position: PositionSpec {
+        position: PositionSpec::Rotary(Rotary {
             rope_theta: 10_000.0,
             rotary_fraction: 1.0,
             multimodal_sections: vec![],
             interleaved: false,
-        },
+        }),
         norm_epsilon: 1e-6,
         norm_weight_offset: 0.0,
         heads: vec![Head::LanguageModel],

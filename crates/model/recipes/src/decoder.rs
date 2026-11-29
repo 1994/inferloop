@@ -1,6 +1,6 @@
 use infer_core::{Error, IdAllocator, Result, TensorId};
 use infer_ir::{
-    BackboneKind, DType, DataflowGraph, FeedForward, Mixer, ModelIr, StateKind, TensorNode,
+    BackboneKind, DType, DataflowGraph, FeedForward, Mixer, ModelIr, Rotary, StateKind, TensorNode,
     TensorOp, TensorSpec, TensorStorage, ValueHeadOrder,
 };
 
@@ -312,13 +312,17 @@ impl Builder {
         let ksize = mul(kv_heads, head_dim)?;
         let (mut q, mut k, vocab_size, gate) =
             self.attention_projection(norm, prefix, model, &layout)?;
-        let rotary_dim = rotary_dimension(head_dim, model)?;
+        let rotary = model
+            .position
+            .rotary()
+            .ok_or_else(|| Error::unsupported("the decoder recipe needs rotary positions"))?;
+        let rotary_dim = rotary_dimension(head_dim, rotary)?;
         q = self.one(
             TensorOp::Rope {
                 heads: query_heads,
                 head_dim,
                 rotary_dim,
-                theta: model.position.rope_theta,
+                theta: rotary.rope_theta,
             },
             vec![q],
             qsize,
@@ -328,7 +332,7 @@ impl Builder {
                 heads: kv_heads,
                 head_dim,
                 rotary_dim,
-                theta: model.position.rope_theta,
+                theta: rotary.rope_theta,
             },
             vec![k],
             ksize,
@@ -513,8 +517,8 @@ impl Builder {
     clippy::cast_sign_loss,
     reason = "Partial RoPE intentionally truncates a validated fraction of the head dimension, matching the model configuration contract"
 )]
-fn rotary_dimension(head_dim: usize, model: &ModelIr) -> Result<usize> {
-    let dim = (head_dim as f64 * model.position.rotary_fraction) as usize;
+fn rotary_dimension(head_dim: usize, rotary: &Rotary) -> Result<usize> {
+    let dim = (head_dim as f64 * rotary.rotary_fraction) as usize;
     if dim > head_dim || !dim.is_multiple_of(2) {
         return Err(Error::invalid("invalid partial rotary dimension"));
     }
