@@ -6,6 +6,7 @@ use crate::constants::{
 use crate::device::vendor_fp8::Gemm;
 use crate::device::{CudaDevice, device_error};
 use crate::mlp::ProjectionWeight;
+use crate::resident::projection_lowering::single_lane;
 use crate::resident::tensor_buffer as buffer;
 use crate::resident::{ProgramWeights, prefill_projection::MlpPlan};
 use crate::strategy::LinearTiling;
@@ -138,7 +139,8 @@ impl Workspace {
                 elements(graph, node.outputs[0])?,
                 elements(graph, node.inputs[0])?,
             ];
-            if !pool_dense::searchable(shape) {
+            // A lone lane records the private matrix-vector kernel, so nothing reads its choice.
+            if !pool_dense::searchable(shape) || single_lane(rows, false) {
                 continue;
             }
             let tile = weights

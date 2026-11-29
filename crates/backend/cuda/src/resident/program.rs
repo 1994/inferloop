@@ -987,7 +987,7 @@ impl DeviceProgram {
             forward_captured,
         )?;
         // Forward captures finalize the resident state bindings before reset records them.
-        let reset_graph = reset::capture(device, &states)?;
+        let reset_graph = reset::capture(device, &states, &attention_states(graph))?;
         let reclaimable_bytes =
             Self::program_retained_bytes(graph, &states, &fp8_states, activation_bytes, &captures);
         let readouts =

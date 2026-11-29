@@ -188,6 +188,9 @@ pub(super) fn lower(
             pool,
         } => {
             let shape = [rows, outputs, columns];
+            if single_lane(rows, priced) && quantized.is_none() {
+                return Ok(Lowering::Matvec);
+            }
             if activation.is_none()
                 && (!priced || pool_dense::supported(shape))
                 && let Some(pool) = pool_gemv::lowered(weight, shape, pool)
@@ -205,6 +208,17 @@ pub(super) fn lower(
             Ok(quantized.map_or_else(|| unquantized(arithmetic_rows), Lowering::Quantized))
         }
     }
+}
+
+/// Whether a slot projection of `rows` lanes is one sequence's matrix-vector product, which
+/// records the weight's own kernel with its tuned tiling, as a private decode does.
+///
+/// In the whole decode step this beat every pooled choice measured in isolation: on
+/// Qwen3.5-2B the vocabulary head took 601 against 719 us on the verification rows tile, and
+/// the 6144-output projections 17.0 against 17.9 us on the measured tensor-core tile. A priced
+/// slot graph pins its arithmetic and keeps its rows kernel.
+pub(super) const fn single_lane(rows: usize, priced: bool) -> bool {
+    rows == 1 && !priced
 }
 
 /// The rows kernel for unquantized activations. Tensor cores amortize weights across candidate
