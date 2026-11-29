@@ -20,7 +20,7 @@ use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks, device_
 use infer_core::{Error, Result};
 use infer_cuda_kernels::runtime::DType;
 use infer_cuda_kernels::runtime::{Allocation, Graph};
-use infer_ir::DataflowGraph;
+use infer_ir::{DataflowGraph, OutputReadout};
 use infer_models::mrope::ROTARY_AXES;
 use std::iter::successors;
 use std::slice::from_ref;
@@ -118,6 +118,13 @@ pub struct Lane<'a> {
     pub segment: usize,
     pub tokens: &'a [u32],
     pub position: usize,
+    /// What the lane's task reads back: a chunk that does not end its prompt reads nothing.
+    pub readout: OutputReadout,
+}
+impl Lane<'_> {
+    fn reads_logits(&self) -> bool {
+        self.readout != OutputReadout::None
+    }
 }
 
 /// A captured multi-sequence prompt graph, retaining everything the graph addresses.
@@ -519,7 +526,8 @@ impl PromptBurst {
         self.segments
     }
 
-    /// Replay every lane's tokens; returns each lane's final logits in lane order.
+    /// Replay every lane's tokens; returns each lane's final logits in lane order, empty for a
+    /// lane whose readout reads none. The logits leave the device only when some lane reads them.
     /// # Errors
     /// Rejects duplicate or oversized lanes, positions past the KV arena and CUDA failures.
     pub async fn run_async(
@@ -530,11 +538,10 @@ impl PromptBurst {
         self.stage(device, lanes)?;
         let sources = [
             None,
-            Some(ReadbackSource::slice(
-                &self.logits,
-                0,
-                self.segments * self.vocabulary,
-            )),
+            lanes
+                .iter()
+                .any(Lane::reads_logits)
+                .then(|| ReadbackSource::slice(&self.logits, 0, self.segments * self.vocabulary)),
         ];
         let mut rows = self
             .readbacks
@@ -550,6 +557,9 @@ impl PromptBurst {
         lanes
             .iter()
             .map(|lane| {
+                if !lane.reads_logits() {
+                    return Ok(Vec::new());
+                }
                 let start = lane.segment * self.vocabulary;
                 logits
                     .get(start..start + self.vocabulary)

@@ -829,11 +829,15 @@ impl CudaExecutor {
         }
         let lanes: Vec<_> = owned
             .iter()
-            .map(|(segment, tokens, position)| prefill_burst::Lane {
-                segment: *segment,
-                tokens,
-                position: *position,
-            })
+            .zip(&selected)
+            .map(
+                |((segment, tokens, position), &(index, _))| prefill_burst::Lane {
+                    segment: *segment,
+                    tokens,
+                    position: *position,
+                    readout: tasks[index].tokens.readout(),
+                },
+            )
             .collect();
         let device = self.loaded.device();
         let burst = self

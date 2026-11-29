@@ -8,12 +8,17 @@ use crate::resident::slot_batch::LANES_DISABLED;
 use infer_core::{ModelId, RequestId, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, TokenBuffer};
 use std::env::var;
+use std::ops::Range;
 use std::slice::from_ref;
 
-/// Prompts a replay carries, leaving slots for the idle-segment check.
+/// Most prompts a replay carries; a pool of long-context slots may hold fewer.
 const PROMPTS: usize = 6;
 /// Tokens a replay decodes after its prompts, which read everything the prompts wrote.
 const DECODE_STEPS: usize = 4;
+/// Head length added per prompt seed, so continuing segments start at distinct positions.
+const HEAD_STEP: usize = 3;
+/// Shortest first chunk of a two-chunk prompt; every first chunk fits one segment.
+const CONTINUATION_HEAD: usize = 19;
 /// Relative logit tolerance across the two prompt graphs' F32 reduction trees. Quantized
 /// activations already move logits about 5% between batch widths, so only dense models are bound.
 const LOGIT_TOLERANCE: f32 = 5.0e-3;
@@ -63,14 +68,24 @@ fn run(backend: &mut CudaExecutor, tasks: &[ExecutionTask]) -> Result<Vec<Vec<f3
 }
 
 fn prefill_task(id: StateId, buffer: &TokenBuffer) -> Result<ExecutionTask> {
+    chunk_task(id, buffer, 0..buffer.len())
+}
+
+/// A chunk that ends its prompt reads logits; an earlier one, like the engine's, reads nothing.
+fn chunk_task(id: StateId, buffer: &TokenBuffer, range: Range<usize>) -> Result<ExecutionTask> {
+    let readout = if range.end == buffer.len() {
+        OutputReadout::Logits
+    } else {
+        OutputReadout::None
+    };
     Ok(ExecutionTask {
         plain_greedy: false,
         publish_prefix: false,
         request: RequestId::ONE,
         state: id,
         tokens: ExecutionInput::Prefill {
-            span: buffer.span(0..buffer.len())?,
-            readout: OutputReadout::Logits,
+            span: buffer.span(range)?,
+            readout,
         },
         sampling: None,
         media: None,
@@ -89,34 +104,86 @@ fn greedy(logits: &[f32]) -> Result<u32> {
 
 /// Logits of every prompt and of `DECODE_STEPS` single-sequence decodes after it.
 fn trace(backend: &mut CudaExecutor, together: bool) -> Result<Vec<Vec<Vec<f32>>>> {
-    let buffers: Vec<_> = (0..PROMPTS)
-        .map(|seed| TokenBuffer::from(prompt(seed, 40 + seed * 4)))
+    // One slot stays free for the idle-segment check.
+    let prompts = burst_prompts(backend)?.saturating_sub(1).max(2);
+    trace_from(backend, together, (prompts, 0))
+}
+
+/// Each task's logits, from one step of all of them or, `together == false`, one step each: a
+/// single task per step never reaches the multi-sequence graph.
+fn run_round(
+    backend: &mut CudaExecutor,
+    tasks: &[ExecutionTask],
+    together: bool,
+) -> Result<Vec<Vec<f32>>> {
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !together {
+        let mut logits = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            logits.extend(run(backend, from_ref(task))?);
+        }
+        return Ok(logits);
+    }
+    let logits = run(backend, tasks)?;
+    assert!(
+        backend
+            .worker
+            .as_ref()
+            .is_some_and(|w| !w.bursts.is_empty()),
+        "fixture has no multi-sequence prompt graph"
+    );
+    Ok(logits)
+}
+
+/// Prompts one replay carries: [`PROMPTS`], bounded by the pool's slots.
+fn burst_prompts(backend: &CudaExecutor) -> Result<usize> {
+    let width = backend.slots.as_ref().map_or(0, SlotPool::width);
+    if width < 2 {
+        return Err(Error::invalid("fixture pool holds fewer than two slots"));
+    }
+    Ok(width.min(PROMPTS))
+}
+
+/// [`trace`] for prompts prefilled in two chunks, the first `head + seed * HEAD_STEP` tokens long:
+/// the second chunks continue at nonzero positions, and the first ones end no prompt and so
+/// read no logits. `together` runs each round of chunks through one graph.
+fn trace_from(
+    backend: &mut CudaExecutor,
+    together: bool,
+    (prompts, head): (usize, usize),
+) -> Result<Vec<Vec<Vec<f32>>>> {
+    let heads: Vec<usize> = (0..prompts)
+        .map(|seed| {
+            if head == 0 {
+                0
+            } else {
+                head + seed * HEAD_STEP
+            }
+        })
         .collect();
+    let buffers: Vec<_> = (0..prompts)
+        .map(|seed| TokenBuffer::from(prompt(seed, heads[seed] + 40 + seed * 4)))
+        .collect();
+    let mut firsts = Vec::new();
     let mut tasks = Vec::new();
     for (index, buffer) in buffers.iter().enumerate() {
         let id = state(index)?;
         backend.reserve_state_for(id, 256, OutputReadout::Logits)?;
         assert!(backend.states[&id].home.is_some());
-        tasks.push(prefill_task(id, buffer)?);
-    }
-    let first = if together {
-        let logits = run(backend, &tasks)?;
-        assert!(
-            backend
-                .worker
-                .as_ref()
-                .is_some_and(|w| !w.bursts.is_empty()),
-            "fixture has no multi-sequence prompt graph"
-        );
-        logits
-    } else {
-        // One task per step never reaches the multi-sequence graph.
-        let mut logits = Vec::new();
-        for task in &tasks {
-            logits.extend(run(backend, from_ref(task))?);
+        if heads[index] > 0 {
+            firsts.push(chunk_task(id, buffer, 0..heads[index])?);
         }
-        logits
-    };
+        tasks.push(chunk_task(id, buffer, heads[index]..buffer.len())?);
+    }
+    assert!(
+        run_round(backend, &firsts, together)?
+            .iter()
+            .all(Vec::is_empty),
+        "a chunk that ends no prompt returned logits"
+    );
+    let first = run_round(backend, &tasks, together)?;
     let mut traces = Vec::new();
     for (index, (buffer, logits)) in buffers.iter().zip(first).enumerate() {
         let id = state(index)?;
@@ -140,7 +207,7 @@ fn trace(backend: &mut CudaExecutor, together: bool) -> Result<Vec<Vec<Vec<f32>>
         }
         traces.push(steps);
     }
-    for index in 0..PROMPTS {
+    for index in 0..prompts {
         backend.release_state(state(index)?)?;
     }
     Ok(traces)
@@ -255,11 +322,12 @@ fn lane_batched_decode_matches_per_lane_launches() -> Result<()> {
         attention_lanes::recorded() > 0,
         "the pool recorded no lane-batched attention"
     );
-    let lanes = trace_mode(&mut batched, false, PROMPTS)?;
+    let prompts = burst_prompts(&batched)?;
+    let lanes = trace_mode(&mut batched, false, prompts)?;
     drop(batched);
     LANES_DISABLED.set(true);
     let mut plain = fixture()?;
-    let per_lane = trace_mode(&mut plain, false, PROMPTS)?;
+    let per_lane = trace_mode(&mut plain, false, prompts)?;
     LANES_DISABLED.set(false);
     assert_eq!(bits(&per_lane), bits(&lanes));
     Ok(())
@@ -325,6 +393,25 @@ fn multi_sequence_prompts_match_one_at_a_time() -> Result<()> {
         expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         after.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         "an idle segment changed a resident sequence"
+    );
+    Ok(())
+}
+
+/// Prompts prefilled in two chunks through one graph must match one at a time, and a chunk that
+/// ends no prompt must return no logits.
+#[test]
+#[ignore = "real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL"]
+fn continuing_prompts_match_one_at_a_time() -> Result<()> {
+    let mut backend = fixture()?;
+    let dense = dense_model(&backend);
+    let prompts = burst_prompts(&backend)?;
+    let reference = trace_from(&mut backend, false, (prompts, CONTINUATION_HEAD))?;
+    let burst = trace_from(&mut backend, true, (prompts, CONTINUATION_HEAD))?;
+    let worst = compare(&reference, &burst, dense)?;
+    println!("worst relative logit difference: {worst}");
+    assert!(
+        !dense || worst <= LOGIT_TOLERANCE,
+        "relative logit error {worst}"
     );
     Ok(())
 }
