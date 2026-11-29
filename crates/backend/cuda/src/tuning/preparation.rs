@@ -52,22 +52,64 @@ fn stamp_path(table: &Path, identity: &[Vec<u8>]) -> PathBuf {
     table.with_file_name(format!("prepared-{:016x}", hasher.finish()))
 }
 
-fn read_stamp(table: &Path, stamp: &Path) -> Option<usize> {
+/// What a completed preparation measured, and how much device memory it started from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prepared {
+    /// Pool width the preparation captured and measured.
+    pub width: usize,
+    /// Allocatable device memory when the preparation started, measured by the process that
+    /// launched it ([`allocatable_bytes`]).
+    pub free_bytes: u64,
+}
+impl Prepared {
+    fn parse(text: &str) -> Option<Self> {
+        let mut fields = text.split_whitespace();
+        let width = fields.next()?.parse().ok().filter(|&width| width > 0)?;
+        let free_bytes = fields.next()?.parse().ok()?;
+        fields
+            .next()
+            .is_none()
+            .then_some(Self { width, free_bytes })
+    }
+
+    fn render(self) -> String {
+        format!("{} {}", self.width, self.free_bytes)
+    }
+
+    /// Whether this preparation still describes a device with `free_bytes` allocatable now.
+    ///
+    /// Its width is bounded by the memory it saw: a preparation that ran beside another
+    /// process's allocation captured a narrower pool, or none, and serving under its width would
+    /// cap concurrency long after that memory was released. More free memory than one device
+    /// headroom beyond what it saw makes it stale; less only narrows the server's own plan.
+    const fn covers(self, free_bytes: u64, headroom: u64) -> bool {
+        free_bytes <= self.free_bytes.saturating_add(headroom)
+    }
+}
+
+fn read_stamp(table: &Path, stamp: &Path) -> Option<Prepared> {
     if !table.exists() {
         return None;
     }
-    read_to_string(stamp)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-        .filter(|&width| width > 0)
+    Prepared::parse(&read_to_string(stamp).ok()?)
 }
 
-fn write_stamp(stamp: &Path, width: usize) -> io::Result<()> {
+fn write_stamp(stamp: &Path, prepared: Prepared) -> io::Result<()> {
     let temporary = stamp.with_extension(format!("{}.tmp", id()));
-    write(&temporary, width.to_string())?;
+    write(&temporary, prepared.render())?;
     rename(&temporary, stamp)
+}
+
+/// Allocatable memory of device `ordinal` as this process sees it.
+///
+/// `None` when the device cannot be opened. A launcher measures before it starts a preparation
+/// and again before it reuses one, so both readings see the same process state.
+#[must_use]
+pub fn allocatable_bytes(ordinal: usize) -> Option<u64> {
+    CudaDevice::new(ordinal)
+        .ok()?
+        .allocatable_memory_bytes()
+        .ok()
 }
 
 fn stamp_for(invocation: &[Vec<u8>], ordinal: usize) -> Option<(PathBuf, PathBuf)> {
@@ -79,19 +121,32 @@ fn stamp_for(invocation: &[Vec<u8>], ordinal: usize) -> Option<(PathBuf, PathBuf
 }
 
 /// The pool width a completed preparation of this invocation measured on device `ordinal`.
+///
+/// `None` when there is none, or when the device has since gained more free memory than the
+/// preparation could use ([`Prepared`]), so it must run again.
 #[must_use]
 pub fn prepared_width(invocation: &[Vec<u8>], ordinal: usize) -> Option<usize> {
     let (table, stamp) = stamp_for(invocation, ordinal)?;
-    read_stamp(&table, &stamp)
+    let prepared = read_stamp(&table, &stamp)?;
+    let device = CudaDevice::new(ordinal).ok()?;
+    let free_bytes = device.allocatable_memory_bytes().ok()?;
+    let headroom = device.profile().ok()?.device_headroom_bytes();
+    if prepared.covers(free_bytes, headroom) {
+        return Some(prepared.width);
+    }
+    tracing::info!(target: "infer::tuning", width = prepared.width,
+        prepared_free_bytes = prepared.free_bytes, free_bytes, headroom,
+        "CUDA preparation ran with less free memory than the device has now; preparing again");
+    None
 }
 
 /// Record a finished preparation on device `ordinal`. A failure only means the next start
 /// prepares again.
-pub fn record_prepared(invocation: &[Vec<u8>], ordinal: usize, width: usize) {
+pub fn record_prepared(invocation: &[Vec<u8>], ordinal: usize, prepared: Prepared) {
     let Some((_, stamp)) = stamp_for(invocation, ordinal) else {
         return;
     };
-    if let Err(error) = write_stamp(&stamp, width) {
+    if let Err(error) = write_stamp(&stamp, prepared) {
         tracing::warn!(target: "infer::tuning", %error, "CUDA preparation stamp not written");
     }
 }
