@@ -35,13 +35,13 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 | 能力 | 现状 | 归属与做法 |
 |---|---|---|
 | 循环三遍、共享权重、每遍独立 KV/卷积状态 | 图里同一权重可被多节点引用；状态按节点绑定 | **provider/recipe**：展开成 48 次层应用，权重槽共享，状态按遍分配。runtime/state 只看到更多状态张量，不知道有循环 |
-| 块注意力残差（对少量 block 状态的 softmax 加权） | 无 | **IR**：新算子 `DepthMix { sources, queries }`（输入为 block 状态列表 + 部分和，输出 `queries` 个混合结果）；CPU 参考算子 + CUDA kernel |
-| message gate（拼接后降维、tanh 门） | 有 Linear/Multiply/Add，无 tanh、无拼接 | `down(cat(a,b)) = W₁a + W₂b`：provider 在绑定时把权重切成两半，**不加拼接算子**；IR 新增 `Tanh`（或通用 `Softcap{cap}`，`cap=1` 即 tanh） |
-| 每头缩放 + L2 截断 + 位置对数缩放 | 有 `Norm`（RMS） | **IR**：新算子 `HeadClip { heads, head_dim, threshold, log_position: Option<LogScale> }`，位置来自已有的逐行位置元数据 |
-| 相对位置偏置 + sink 的注意力 | `Attention{window}`，无偏置、无 sink | **IR**：扩展 `Attention`，加 `bias: Option<RelativeBias{extent, rank}>` 与 `sinks: bool`，偏置库与 sink 作为节点输入；**kernel-api** 声明能力，**CUDA** 新增 prefill/decode/分页实现；不支持的 backend 在编译期明确拒绝 |
-| 动态短卷积 | `Conv{channels, kernel}` 静态核 | **IR**：`Conv` 增加可选动态核输入（`dynamic_heads`）；状态仍是 `StateKind::Conv` |
-| 卷积残差与 `1/sqrt(k+1)` | 有 Add/Scale | 图内组合，不加新算子 |
-| sigmoid + 偏置选路、route scale | `MoeRoute{experts, active, normalize}`（softmax） | **IR**：`MoeRoute` 增加 `scoring: Softmax|Sigmoid`、可选 `correction_bias` 输入与 `scale` |
+| 块注意力残差（对少量 block 状态的 softmax 加权） | K2 已加 | **IR**：`DepthMix { queries, hidden, epsilon }`，输入为 query 权重与若干来源（block 状态 + 部分和），每个来源先做无权 RMS 归一，输出 `queries` 个混合结果；上一遍的 message 读取同用此算子（K2） |
+| message gate（拼接后降维、tanh 门） | `Softcap{1}` 即 tanh（K2） | `down(cat(a,b)) = W₁a + W₂b`：provider 在绑定时把权重切成两半，**不加拼接算子**；`(1-f)·h` 需要减法，K3 连图时加 `Subtract` 或等价组合 |
+| 每头缩放 + L2 截断 + 位置对数缩放；V 的无权 RMSNorm | K2 已加 | **IR**：`HeadClip { heads, head_dim, threshold, scaled, log_scale: Option<LogScale> }`（Q、K、相对偏置状态共用），`UnitNorm { head_dim, epsilon }`（V、message gate）；位置来自已有的逐行位置元数据 |
+| 相对位置偏置 + sink 的注意力 | IR 与 CPU 参考 K2 已加 | **IR**：`Attention` 加 `bias: Option<RelativeBias{rank, extent}>` 与 `sinks: bool`（serde 默认值，旧图不变），偏置状态、偏置库与 sink 作为节点输入；CUDA 与 Metal 在加载时明确拒绝，K4 实现 prefill/decode/分页 |
+| 短卷积（静态与动态核） | K2 已加 | **IR**：新算子 `ShortConv { channels, kernel, dynamic_heads }`，含残差与 `1/sqrt(taps+1)`、无激活；不扩展 `Conv`：后者带 SiLU、无残差，是 GDN 的语义，混在一起会让现有 kernel 认错。状态仍是 `StateKind::Conv` |
+| 卷积残差与 `1/sqrt(k+1)` | 并入 `ShortConv` | IR 没有常量张量，`Scale` 需要一个权重输入；残差与缩放属于该卷积的定义，放进算子 |
+| sigmoid + 偏置选路、route scale | K2 已加 | **IR**：`MoeRoute` 加 `scoring: RouteScoring`（默认 `Softmax`；`Sigmoid { scale }` 时第二个输入是 correction bias）；CUDA 加载时明确拒绝 |
 | 软截断 SwiGLU | Silu/Multiply | `Softcap{cap}` + `Sigmoid` + `Multiply` 组合；后端可融合 |
 | 输出 softcap、截断词表 | LM head = Linear | `Softcap{30}` 节点；`unpadded_vocab_size` 由 provider 在绑定时切掉 padding 行，`vocab_size` 报 200058 |
 | modelopt 量化包（`hf_quant_config.json` 的 `parameter_groups`，同一包内 NVFP4、MXFP8、BF16、F32 混合） | 加载只接受 compressed-tensors 或 FP8 包，在读图之前就拒绝 | **package**：按张量组解析编码，交给已有的 NVFP4/FP8 绑定；未知组显式报错 |
@@ -65,8 +65,8 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 | K0 参考 | 下载 HF/GGUF 制品；构建最新 llama.cpp；导出端到端与单层 golden | golden 与生成脚本入 `tools/fixtures`（不含权重）；证据目录记录制品哈希 |
 | K1 导入 | `PositionSpec` 区分 rotary 与图内相对位置；`providers/inkling` 解析配置、按执行顺序声明 48 次层应用的 `ModelIr` 与状态、原生 `model.llm.*` 命名 | 发布配置导入后几何、全局层位置与状态数正确；生成执行图时报 unsupported 并列出缺失算子 |
 | K1 → K3 | 整套张量的名字与形状校验依赖图中的权重槽，随 K3 拓扑一起做 | 每个存储张量都有去处，缺失或多余都显式报错 |
-| K2 IR 与 CPU 参考 | 第 2 节的新算子/扩展字段，compiler 校验，CPU 参考算子 | 单层 golden 在 CPU 参考上通过；现有模型的图与输出不变 |
-| K3 拓扑 | provider 生成 48 次层应用的完整图（BF16/F32 权重，专家暂用参考路径） | CPU 参考执行一层、一遍、三遍与 Transformers 逐层一致 |
+| K2 IR 与 CPU 参考 | 第 2 节的新算子/扩展字段，backend 显式拒绝，CPU 参考算子 | 算子 golden（`tools/fixtures/export-inkling-operators.py`：Transformers 模块、随机参数、逐 token）在 CPU 参考上通过；现有模型的图与输出不变 |
+| K3 拓扑 | provider 生成 48 次层应用的完整图（BF16/F32 权重，专家暂用参考路径） | 真实权重单层 golden；CPU 参考执行一层、一遍、三遍与 Transformers 逐层一致 |
 | K4 CUDA 算子 | 相对偏置 + sink 注意力（prefill、decode、分页、滑窗）、DepthMix、HeadClip、动态卷积、Softcap、sigmoid 选路 | 各 kernel 对独立参考通过，含尾块、窗口边界与 sink；`make test-cuda` 通过 |
 | K5 量化与服务 | NVFP4 专家、MXFP8 专家、状态报价、prefix 兼容性 | 端到端 logits 对 llama.cpp `Q8_0` 与 HF 参考在声明容差内，64 token greedy 一致；C1/C8 服务稳定、资源报价与实际分配一致 |
 | K6 GGUF | `inkling2-loop` 适配器：配置合成与张量名映射 | 同一提示在 HF 与 GGUF 制品上走同一条执行路径；GGUF `Q8_0` 对 llama.cpp 对照通过 |
@@ -85,4 +85,5 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 
 | 问题 | 归属判断 | 处理 |
 |---|---|---|
-| `ModelIr` 只能表达 RoPE：`validate` 要求 `rope_theta > 0`，Inkling 没有旋转位置 | IR 缺陷：位置编码是模型语义，不该假定一种实现 | `PositionSpec` 改为 `Rotary(Rotary)` / `Relative { relative_extent }`；untagged 序列化，旧快照仍读作 `Rotary`；decoder 配方与 CUDA RoPE 绑定在非 rotary 模型上明确报错（本 PR） |
+| `ModelIr` 只能表达 RoPE：`validate` 要求 `rope_theta > 0`，Inkling 没有旋转位置 | IR 缺陷：位置编码是模型语义，不该假定一种实现 | `PositionSpec` 改为 `Rotary(Rotary)` / `Relative { relative_extent }`；untagged 序列化，旧快照仍读作 `Rotary`；decoder 配方与 CUDA RoPE 绑定在非 rotary 模型上明确报错（#326） |
+| CUDA 的注意力与选路代码按字段穷举解构 `TensorOp::Attention` / `MoeRoute`（约 20 处），新字段要逐处补 `..` | 归属正确（backend 自己的 lowering），但说明这些路径默认「看到的就是能算的」 | 加载期 `check_kernel_geometry` 先拒绝 bias/sink/sigmoid，再由各处 `..` 忽略；MoE capture 只匹配 `Softmax`，其余落到显式错误；Metal 原有 `_ => {}` 兜底改为显式拒绝新算子（K2） |

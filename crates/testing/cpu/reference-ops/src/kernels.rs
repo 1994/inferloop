@@ -1,6 +1,7 @@
+use crate::mixing::execute as mixing_execute;
 use crate::moe::execute as moe_execute;
 use infer_core::{Error, Result};
-use infer_ir::TensorOp;
+use infer_ir::{RelativeBias, TensorOp};
 use infer_state::physical::PhysicalTensor;
 
 /// Above this magnitude `softplus(x)` returns `x` directly to avoid `exp` overflow.
@@ -69,6 +70,11 @@ pub fn execute(
             // Shape/row width is resolved by the caller; input is the selected row.
             one(weight.to_vec())
         }
+        TensorOp::ShortConv { .. }
+        | TensorOp::DepthMix { .. }
+        | TensorOp::HeadClip { .. }
+        | TensorOp::UnitNorm { .. }
+        | TensorOp::Softcap { .. } => mixing_execute(op, inputs, state, position),
         TensorOp::MoeRoute { .. }
         | TensorOp::ExpertLinear { .. }
         | TensorOp::MoeCombine { .. }
@@ -86,19 +92,11 @@ pub fn execute(
             rotary_dim,
             theta,
         } => rope(inputs, position, heads, head_dim, rotary_dim, theta),
-        TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            window,
-        } => attention(
+        TensorOp::Attention { .. } => attention(
             inputs,
             state.ok_or_else(|| Error::invalid("attention state binding"))?,
             position,
-            query_heads,
-            kv_heads,
-            head_dim,
-            window,
+            &Heads::of(op)?,
         ),
         TensorOp::Conv { channels, kernel } => conv(
             inputs,
@@ -240,6 +238,40 @@ fn rope(
     one(x)
 }
 
+/// Attention geometry and the optional score terms of one node.
+struct Heads {
+    query: usize,
+    kv: usize,
+    dim: usize,
+    window: Option<usize>,
+    bias: Option<RelativeBias>,
+    sinks: bool,
+}
+
+impl Heads {
+    fn of(op: &TensorOp) -> Result<Self> {
+        let TensorOp::Attention {
+            query_heads,
+            kv_heads,
+            head_dim,
+            window,
+            bias,
+            sinks,
+        } = *op
+        else {
+            return Err(Error::invalid("attention operation"));
+        };
+        Ok(Self {
+            query: query_heads,
+            kv: kv_heads,
+            dim: head_dim,
+            window,
+            bias,
+            sinks,
+        })
+    }
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "The model stores F32 tensors; intermediate F64 accumulation is intentionally rounded back to F32 at this boundary"
@@ -252,48 +284,98 @@ fn attention(
     inputs: &[&[f32]],
     state: &mut PhysicalTensor,
     position: usize,
-    query_heads: usize,
-    kv_heads: usize,
-    head_dim: usize,
-    window: Option<usize>,
+    heads: &Heads,
 ) -> Result<Vec<Vec<f32>>> {
-    let one = |x| Ok(vec![x]);
     let PhysicalTensor::Kv { keys, values } = state else {
         return Err(Error::invalid("attention state binding"));
     };
-    if keys.rows != position || values.rows != position || inputs[0].len() != query_heads * head_dim
+    let dim = heads.dim;
+    let bias_inputs = usize::from(heads.bias.is_some()) * 2;
+    let expected = 3 + bias_inputs + usize::from(heads.sinks);
+    if keys.rows != position
+        || values.rows != position
+        || inputs.len() != expected
+        || heads.kv == 0
+        || !heads.query.is_multiple_of(heads.kv)
+        || inputs[0].len() != heads.query * dim
     {
         return Err(Error::invalid("attention position/shape"));
     }
+    let bias = heads
+        .bias
+        .map(|bias| {
+            let (states, bank) = (inputs[3], inputs[4]);
+            if states.len() != heads.query * bias.rank || bank.len() != bias.rank * bias.extent {
+                return Err(Error::invalid("relative bias binding"));
+            }
+            Ok((bias, states, bank))
+        })
+        .transpose()?;
+    let sinks = if heads.sinks {
+        let sinks = inputs[3 + bias_inputs];
+        if sinks.len() != heads.query {
+            return Err(Error::invalid("attention sink binding"));
+        }
+        Some(sinks)
+    } else {
+        None
+    };
     keys.push(inputs[1])?;
     values.push(inputs[2])?;
-    let start = window.map_or(0, |w| (position + 1).saturating_sub(w));
-    let mut out = vec![0.0; query_heads * head_dim];
-    for head in 0..query_heads {
-        let key_head = head / (query_heads / kv_heads);
-        let q = &inputs[0][head * head_dim..(head + 1) * head_dim];
+    let start = heads.window.map_or(0, |w| (position + 1).saturating_sub(w));
+    let mut out = vec![0.0; heads.query * dim];
+    for head in 0..heads.query {
+        let key_head = head / (heads.query / heads.kv);
+        let q = &inputs[0][head * dim..(head + 1) * dim];
         let scores = (start..=position)
             .map(|p| {
                 let k = keys.row(p)?;
-                Ok(q.iter()
-                    .zip(&k[key_head * head_dim..(key_head + 1) * head_dim])
+                let dot = q
+                    .iter()
+                    .zip(&k[key_head * dim..(key_head + 1) * dim])
                     .map(|(q, k)| f64::from(*q) * f64::from(*k))
                     .sum::<f64>()
-                    / (head_dim as f64).sqrt())
+                    / (dim as f64).sqrt();
+                Ok(dot
+                    + bias.map_or(0.0, |(bias, states, bank)| {
+                        relative_bias(bias, states, bank, head, position - p)
+                    }))
             })
             .collect::<Result<Vec<_>>>()?;
-        let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let sink = sinks.map(|sinks| f64::from(sinks[head]));
+        let max = scores
+            .iter()
+            .copied()
+            .chain(sink)
+            .fold(f64::NEG_INFINITY, f64::max);
         let probs: Vec<_> = scores.iter().map(|s| (s - max).exp()).collect();
-        let sum: f64 = probs.iter().sum();
+        let sum = probs.iter().sum::<f64>() + sink.map_or(0.0, |s| (s - max).exp());
         for (i, prob) in probs.iter().enumerate() {
             let v = values.row(start + i)?;
-            for d in 0..head_dim {
-                out[head * head_dim + d] +=
-                    (prob / sum * f64::from(v[key_head * head_dim + d])) as f32;
+            for d in 0..dim {
+                out[head * dim + d] += (prob / sum * f64::from(v[key_head * dim + d])) as f32;
             }
         }
     }
-    one(out)
+    Ok(vec![out])
+}
+
+/// The relative-bias term of one head's score at backward `distance`.
+fn relative_bias(
+    bias: RelativeBias,
+    states: &[f32],
+    bank: &[f32],
+    head: usize,
+    distance: usize,
+) -> f64 {
+    if distance >= bias.extent {
+        return 0.0;
+    }
+    states[head * bias.rank..(head + 1) * bias.rank]
+        .iter()
+        .enumerate()
+        .map(|(r, s)| f64::from(*s) * f64::from(bank[r * bias.extent + distance]))
+        .sum()
 }
 
 #[expect(

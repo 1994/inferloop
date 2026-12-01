@@ -8,7 +8,15 @@ license.workspace = true
 [lints]
 workspace = true
 
+[[test]]
+name = "inkling_operators"
+path = "tests/inkling_operators.rs"
+
 [dependencies]
 infer-core.workspace = true
 infer-ir.workspace = true
 infer-state.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true

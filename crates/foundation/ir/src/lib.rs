@@ -14,7 +14,8 @@ mod state_recipe;
 mod tokens;
 mod workload;
 pub use dataflow::{
-    BufferLifetime, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage,
+    BufferLifetime, DataflowGraph, LogScale, RelativeBias, RouteScoring, TensorNode, TensorOp,
+    TensorSpec, TensorStorage,
 };
 pub use device_timing::{
     DeviceTimingConfig, DeviceTimingMode, DeviceTimingSample, OpClass, TimedGraph, TimedInterval,

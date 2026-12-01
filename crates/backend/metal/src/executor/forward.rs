@@ -346,11 +346,27 @@ impl MetalBackend {
                 p.b = u32_size(*rotary_dim)?;
                 p.theta = *theta as f32;
             }
+            TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => {
+                return Err(Error::unsupported(
+                    "attention with a relative bias or sinks requires the CUDA backend",
+                ));
+            }
+            TensorOp::ShortConv { .. }
+            | TensorOp::DepthMix { .. }
+            | TensorOp::HeadClip { .. }
+            | TensorOp::UnitNorm { .. }
+            | TensorOp::Softcap { .. } => {
+                return Err(Error::unsupported(format!(
+                    "Metal has no {:?} kernel",
+                    node.op.operation(false)
+                )));
+            }
             TensorOp::Attention {
                 query_heads,
                 kv_heads,
                 head_dim,
                 window,
+                ..
             } => {
                 p.e = u32_size(self.config.block_size)?;
                 p.f = u32_size(self.kv.capacity())?;

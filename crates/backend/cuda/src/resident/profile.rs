@@ -238,6 +238,11 @@ const fn category(op: &TensorOp) -> &'static str {
         TensorOp::MoeCombine { .. } => "moe_combine",
         TensorOp::Add => "add",
         TensorOp::MediaFeature { .. } => "media_feature",
+        TensorOp::ShortConv { .. } => "short_conv",
+        TensorOp::DepthMix { .. } => "depth_mix",
+        TensorOp::HeadClip { .. } => "head_clip",
+        TensorOp::UnitNorm { .. } => "unit_norm",
+        TensorOp::Softcap { .. } => "softcap",
     }
 }
 

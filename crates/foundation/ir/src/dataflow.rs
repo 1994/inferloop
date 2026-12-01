@@ -46,11 +46,20 @@ pub enum TensorOp {
         rotary_dim: usize,
         theta: f64,
     },
+    /// Causal attention over the owning state's keys and values. Inputs are the query, key and
+    /// value rows, then the relative-bias states and bank when `bias` is set, then one sink logit
+    /// per query head when `sinks` is set.
     Attention {
         query_heads: usize,
         kv_heads: usize,
         head_dim: usize,
         window: Option<usize>,
+        #[serde(default)]
+        bias: Option<RelativeBias>,
+        /// Each head's softmax also covers its sink logit, whose value is zero: the sink only
+        /// absorbs probability mass.
+        #[serde(default)]
+        sinks: bool,
     },
     Conv {
         channels: usize,
@@ -68,11 +77,14 @@ pub enum TensorOp {
         head_dim: usize,
         epsilon: f32,
     },
-    /// Stable top-k softmax routing, encoded as [expert ids, probabilities].
+    /// Stable top-k routing, encoded as [expert ids, weights]; `scoring` says how router logits
+    /// become weights and which inputs follow them.
     MoeRoute {
         experts: usize,
         active: usize,
         normalize: bool,
+        #[serde(default)]
+        scoring: RouteScoring,
     },
     /// Selected expert matrices; inputs are activation, routes, then one matrix per expert.
     ExpertLinear {
@@ -91,6 +103,49 @@ pub enum TensorOp {
     Multiply,
     Scale,
     Add,
+    /// Depthwise causal convolution with a residual: `(conv(x) + x) / sqrt(taps + 1)`, where
+    /// `taps` counts the kernel once for static weights and twice when per-token weights are
+    /// added. The state holds each channel's previous `kernel - 1` inputs, oldest first.
+    ///
+    /// Static weights are `[channels, kernel]`, oldest tap first (the last tap weights the
+    /// current input). With `dynamic_heads`, the inputs are the activation, static weights
+    /// `[kernel, channels]` and per-token weights `[heads, kernel]`, both indexed by backward
+    /// distance (tap 0 weights the current input); a head's weights apply to its
+    /// `channels / heads` consecutive channels.
+    ShortConv {
+        channels: usize,
+        kernel: usize,
+        dynamic_heads: Option<usize>,
+    },
+    /// Softmax mix of RMS-normalized sources by learned queries. Inputs are the queries
+    /// `[queries, hidden]` and then one or more sources of `hidden` values; the outputs are one
+    /// mix per query: `sum_s softmax_s(q . n_s / sqrt(hidden)) * n_s` with `n_s` the source
+    /// scaled to unit root mean square (no weight).
+    DepthMix {
+        queries: usize,
+        hidden: usize,
+        epsilon: f32,
+    },
+    /// Per-head L2 clip: each head (first multiplied elementwise by a learned `[heads,
+    /// head_dim]` scale, the second input, when `scaled`) is shrunk to norm `threshold` when
+    /// longer, as `x * min(threshold / (|x| + 1e-6), 1)`, then multiplied by `log_scale` at the
+    /// token's position when set.
+    HeadClip {
+        heads: usize,
+        head_dim: usize,
+        threshold: f32,
+        scaled: bool,
+        log_scale: Option<LogScale>,
+    },
+    /// RMS normalization of each `head_dim` group without a weight.
+    UnitNorm {
+        head_dim: usize,
+        epsilon: f32,
+    },
+    /// `cap * tanh(x / cap)`.
+    Softcap {
+        cap: f32,
+    },
     /// Adds per-token media feature `index` (for example a vision deepstack level) to a lane
     /// whose embedding came from media; every other lane passes through unchanged.
     MediaFeature {
@@ -110,6 +165,11 @@ impl TensorOp {
             Self::Rope { .. } => O::Rope,
             Self::Attention { .. } => O::Attention,
             Self::Conv { .. } => O::Convolution,
+            Self::ShortConv { .. } => O::ShortConvolution,
+            Self::DepthMix { .. } => O::DepthMix,
+            Self::HeadClip { .. } => O::HeadClip,
+            Self::UnitNorm { .. } => O::UnitNorm,
+            Self::Softcap { .. } => O::Softcap,
             Self::Delta { .. } => O::LinearAttention,
             Self::GatedNorm { .. } => O::GatedNorm,
             Self::MoeRoute { .. } => O::MoeRoute,
@@ -122,6 +182,36 @@ impl TensorOp {
         }
     }
 }
+/// Hidden-state conditioned relative position bias.
+///
+/// Each query token supplies `rank` states per head; the bank is `[rank, extent]`, and a key at
+/// backward distance `d < extent` adds
+/// `sum_r state[head, r] * bank[r, d]` to that head's score. Farther keys get no bias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelativeBias {
+    pub rank: usize,
+    pub extent: usize,
+}
+
+/// Position-dependent gain `1 + alpha * ln(max((position + 1) / floor, 1))`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LogScale {
+    pub alpha: f32,
+    pub floor: f32,
+}
+
+/// How expert routing turns router logits into weights.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum RouteScoring {
+    /// Softmax over all experts; the only input is the logits.
+    #[default]
+    Softmax,
+    /// Independent sigmoid scores. Experts are chosen by score plus a correction bias (the second
+    /// input), weighted by the uncorrected score, renormalized over the chosen experts when the
+    /// route normalizes, then multiplied by `scale`.
+    Sigmoid { scale: f32 },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TensorNode {
     pub id: OpId,

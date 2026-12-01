@@ -5,7 +5,7 @@ use super::capture::{Capture, error};
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{ExpertPlan, RoutePlan};
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::{RouteScoring, TensorNode, TensorOp};
 use std::collections::BTreeMap;
 
 /// Existing supported routing reduction extent; this is a shape legality bound.
@@ -42,6 +42,7 @@ impl Capture<'_> {
                 experts,
                 active,
                 normalize,
+                scoring: RouteScoring::Softmax,
             } => self
                 .weights
                 .kernels

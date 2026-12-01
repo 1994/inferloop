@@ -3,7 +3,7 @@ use super::moe;
 use super::recurrent_lowering::Recurrence;
 use crate::constants::MAX_HIDDEN_SIZE;
 use infer_core::{Error, Result};
-use infer_ir::{DataflowGraph, TensorOp, TensorStorage};
+use infer_ir::{DataflowGraph, RouteScoring, TensorOp, TensorStorage};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -27,6 +27,23 @@ pub fn require_kernel_geometry(graph: &DataflowGraph) -> Result<()> {
 
 fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
     match *op {
+        TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => Err(
+            Error::unsupported("CUDA attention has no relative-bias or sink kernels yet"),
+        ),
+        TensorOp::MoeRoute {
+            scoring: RouteScoring::Sigmoid { .. },
+            ..
+        } => Err(Error::unsupported(
+            "CUDA has no sigmoid expert routing kernel yet",
+        )),
+        TensorOp::ShortConv { .. }
+        | TensorOp::DepthMix { .. }
+        | TensorOp::HeadClip { .. }
+        | TensorOp::UnitNorm { .. }
+        | TensorOp::Softcap { .. } => Err(Error::unsupported(format!(
+            "CUDA has no {:?} kernel yet",
+            op.operation(false)
+        ))),
         TensorOp::Rope {
             head_dim,
             rotary_dim,
@@ -87,6 +104,11 @@ pub(super) fn validate(graph: &DataflowGraph, weights: &ProgramWeights) -> Resul
             TensorOp::Conv { .. } => (2, 1, 1),
             TensorOp::Delta { .. } => (DELTA_INPUTS, 1, 1),
             TensorOp::Attention { .. } => (ATTENTION_INPUTS, 1, 1),
+            TensorOp::ShortConv { .. }
+            | TensorOp::DepthMix { .. }
+            | TensorOp::HeadClip { .. }
+            | TensorOp::UnitNorm { .. }
+            | TensorOp::Softcap { .. } => return check_kernel_geometry(&node.op),
         };
         if node.inputs.len() != inputs
             || node.outputs.len() != outputs

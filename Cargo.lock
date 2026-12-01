@@ -1908,6 +1908,8 @@ dependencies = [
  "infer-core",
  "infer-ir",
  "infer-state",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
