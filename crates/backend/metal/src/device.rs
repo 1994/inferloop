@@ -21,11 +21,13 @@ use crate::constants::{
     MAX_SIMDGROUPS, SIMD_LANES,
 };
 use infer_core::{Error, ErrorCode, Result};
+use infer_ir::GroupedIntFormat;
 use infer_kernel_api::abi::{Binding, INPUT_SLOTS, RowSpan, header};
 use metal::{
     Buffer, BufferRef, CommandBufferRef, CommandQueue, CompileOptions, ComputeCommandEncoderRef,
     ComputePipelineState, Device, MTLResourceOptions, MTLSize, objc,
 };
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::ptr::copy_nonoverlapping;
 use std::ptr::write_bytes;
@@ -56,9 +58,13 @@ pub enum Pipeline {
     GatedNorm,
     Unary,
     Binary,
+    /// Grouped-integer projection over one token row per threadgroup row.
+    LinearGrouped(GroupedIntFormat),
+    /// Grouped-integer projection over `GEMV_ROWS` token rows per threadgroup.
+    LinearGroupedRows(GroupedIntFormat),
 }
 impl Pipeline {
-    const ALL: [Self; 19] = [
+    const DENSE: [Self; 19] = [
         Self::Embedding,
         Self::Linear,
         Self::LinearVectorF32,
@@ -79,6 +85,32 @@ impl Pipeline {
         Self::Unary,
         Self::Binary,
     ];
+    /// Every compiled entry point, in table order.
+    fn all() -> impl Iterator<Item = Self> {
+        Self::DENSE.into_iter().chain(
+            GroupedIntFormat::ALL
+                .into_iter()
+                .flat_map(|format| [Self::LinearGrouped(format), Self::LinearGroupedRows(format)]),
+        )
+    }
+    /// Position in the compiled pipeline table.
+    fn slot(self) -> usize {
+        let grouped = |format: GroupedIntFormat, rows: usize| {
+            let index = GroupedIntFormat::ALL
+                .iter()
+                .position(|candidate| *candidate == format)
+                .unwrap_or_default();
+            Self::DENSE.len() + 2 * index + rows
+        };
+        match self {
+            Self::LinearGrouped(format) => grouped(format, 0),
+            Self::LinearGroupedRows(format) => grouped(format, 1),
+            dense => Self::DENSE
+                .iter()
+                .position(|candidate| *candidate == dense)
+                .unwrap_or_default(),
+        }
+    }
     /// Whether every work item advances all token rows itself, so the grid does not grow with
     /// the row count (recurrent kernels that must see rows in order).
     const fn sequential(self) -> bool {
@@ -94,6 +126,8 @@ impl Pipeline {
                 | Self::LinearRowsF32
                 | Self::LinearRowsBf16
                 | Self::LinearRowsF16
+                | Self::LinearGrouped(_)
+                | Self::LinearGroupedRows(_)
                 | Self::Norm
                 | Self::GatedNorm
                 | Self::Attention
@@ -108,6 +142,7 @@ impl Pipeline {
             Self::LinearVectorF32 => Some((Self::LinearRowsF32, GEMV_ROWS)),
             Self::LinearVectorBf16 => Some((Self::LinearRowsBf16, GEMV_ROWS)),
             Self::LinearVectorF16 => Some((Self::LinearRowsF16, GEMV_ROWS)),
+            Self::LinearGrouped(format) => Some((Self::LinearGroupedRows(format), GEMV_ROWS)),
             _ => None,
         }
     }
@@ -115,8 +150,14 @@ impl Pipeline {
     pub const fn writes_state_only(self) -> bool {
         matches!(self, Self::KvAppend)
     }
-    const fn function(self) -> &'static str {
-        match self {
+    fn function(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
+            Self::LinearGrouped(format) => {
+                return Cow::Owned(format!("linear_grouped_{}", format.label()));
+            }
+            Self::LinearGroupedRows(format) => {
+                return Cow::Owned(format!("linear_grouped_rows_{}", format.label()));
+            }
             Self::Embedding => "embedding",
             Self::Linear => "linear",
             Self::LinearVectorF32 => "linear_vector_f32",
@@ -136,7 +177,7 @@ impl Pipeline {
             Self::GatedNorm => "gated_norm",
             Self::Unary => "unary",
             Self::Binary => "binary",
-        }
+        })
     }
 }
 
@@ -281,26 +322,24 @@ impl MetalDevice {
         let library = device
             .new_library_with_source(&source, &options)
             .map_err(|e| Error::new(ErrorCode::Backend, format!("Metal shader compile: {e}")))?;
-        let pipelines = Pipeline::ALL
-            .iter()
+        let pipelines = Pipeline::all()
             .map(|pipeline| {
                 let function = library
-                    .get_function(pipeline.function(), None)
+                    .get_function(&pipeline.function(), None)
                     .map_err(|e| Error::new(ErrorCode::Backend, e))?;
                 device
                     .new_compute_pipeline_state_with_function(&function)
                     .map_err(|e| Error::new(ErrorCode::Backend, e))
             })
             .collect::<Result<Vec<_>>>()?;
-        if Pipeline::ALL.iter().any(|pipeline| {
-            pipeline.grouped()
-                && pipelines[*pipeline as usize].thread_execution_width() != SIMD_LANES
+        if Pipeline::all().any(|pipeline| {
+            pipeline.grouped() && pipelines[pipeline.slot()].thread_execution_width() != SIMD_LANES
         }) {
             return Err(Error::unsupported(
                 "Metal group kernels require 32-lane SIMD groups",
             ));
         }
-        let prefill = &pipelines[Pipeline::LinearPrefill as usize];
+        let prefill = &pipelines[Pipeline::LinearPrefill.slot()];
         let tiled_prefill = prefill.thread_execution_width() == TILED_PREFILL_SIMD_WIDTH
             && prefill.max_total_threads_per_threadgroup() >= TILED_PREFILL_THREADGROUP;
         let queue = device.new_command_queue();
@@ -417,7 +456,7 @@ impl MetalDevice {
         Ok(buffer)
     }
     pub fn simd_width(&self) -> u32 {
-        u32::try_from(self.pipelines[Pipeline::Linear as usize].thread_execution_width())
+        u32::try_from(self.pipelines[Pipeline::Linear.slot()].thread_execution_width())
             .unwrap_or(u32::MAX)
     }
     /// Read into startup/admission-reserved host storage, after its GPU fence.
@@ -468,7 +507,7 @@ impl MetalDevice {
         });
         let selected = multi_row.map_or(dispatch.pipeline, |(pipeline, _)| pipeline);
         let tiled = selected == Pipeline::LinearPrefill;
-        let pipeline = &self.pipelines[selected as usize];
+        let pipeline = &self.pipelines[selected.slot()];
         let per_row = match multi_row {
             Some((_, block)) => rows.div_ceil(
                 usize::try_from(block)
@@ -555,7 +594,7 @@ impl MetalDevice {
     }
     /// Largest threadgroup the compiled pipeline accepts.
     pub fn max_threads(&self, pipeline: Pipeline) -> u64 {
-        self.pipelines[pipeline as usize].max_total_threads_per_threadgroup()
+        self.pipelines[pipeline.slot()].max_total_threads_per_threadgroup()
     }
     pub fn copy(
         command: &CommandBufferRef,

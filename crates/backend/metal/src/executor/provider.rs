@@ -4,6 +4,7 @@ use crate::constants::COMPLETION_POOL_SIZE;
 use crate::constants::NANOS_PER_MICROSECOND;
 use crate::device::command_timing;
 use infer_core::{DeviceId, Error, ErrorCode, Result, StateId};
+use infer_ir::GroupedIntFormat;
 use infer_ir::{
     DType, DeviceBackend, DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming,
     KvCacheInspection, MetalCapabilities, ModelIr, PageGrowth, StepPlan, TaskOutput, TimingSource,
@@ -13,14 +14,24 @@ use metal::MTLCommandBufferStatus;
 use std::sync::Arc;
 
 impl MetalBackend {
-    /// Checkpoint formats and weight encodings this backend executes. Only dense storage has
-    /// kernels today; a quantized encoding is declared here when its kernels land.
+    /// Checkpoint formats and weight encodings this backend executes: dense storage and every
+    /// GGML grouped-integer family (decoded by the projection and embedding kernels).
     pub const FORMATS: infer_ir::BackendFormats = infer_ir::BackendFormats {
         checkpoints: &[
             infer_ir::CheckpointFormat::Safetensors,
             infer_ir::CheckpointFormat::Gguf,
         ],
-        encodings: &[infer_ir::ExecutableEncoding::Dense],
+        encodings: &[
+            infer_ir::ExecutableEncoding::Dense,
+            infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q4_0),
+            infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q4_1),
+            infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q5_0),
+            infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q5_1),
+            infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q8_0),
+            infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q4K),
+            infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q5K),
+            infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q6K),
+        ],
     };
 }
 

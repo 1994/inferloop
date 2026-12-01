@@ -5,7 +5,7 @@ use super::{
     UnaryFunction,
 };
 use infer_core::{Error, Result, TensorId};
-use infer_ir::{DType, TensorNode, TensorOp, TensorSpec};
+use infer_ir::{TensorNode, TensorOp, TensorSpec};
 use std::collections::BTreeMap;
 
 /// Paged KV pool geometry an attention node addresses.
@@ -52,23 +52,34 @@ fn elements(specs: &BTreeMap<TensorId, TensorSpec>, id: Option<&TensorId>) -> Re
 impl NodeArgs {
     /// Lowers `node` to the parameter blocks its kernels read.
     ///
-    /// `specs` gives every tensor's per-token shape, `storage` the stored dtype of each node
+    /// `specs` gives every tensor's per-token shape, `storage` the stored encoding of each node
     /// input in order, and `pages` the KV pool an attention node addresses.
     ///
     /// # Errors
-    /// Returns an unsupported error for operators without a dense kernel ABI, storage dtypes no
-    /// dense kernel decodes, and shapes beyond 32 bits; an invariant error for missing specs.
+    /// Returns an unsupported error for operators without a dense kernel ABI, grouped storage in
+    /// an input no matrix kernel reads, and shapes beyond 32 bits; an invariant error for
+    /// missing specs.
     pub fn lower(
         node: &TensorNode,
         specs: &BTreeMap<TensorId, TensorSpec>,
-        storage: &[DType],
+        storage: &[StorageEncoding],
         pages: PageGeometry,
     ) -> Result<Self> {
-        let encodings = storage
+        let matrix_input = match node.op {
+            TensorOp::Embedding => Some(0),
+            TensorOp::Linear => Some(1),
+            _ => None,
+        };
+        if storage
             .iter()
-            .map(|dtype| StorageEncoding::from_dtype(*dtype))
-            .collect::<Result<Vec<_>>>()?;
-        let encodings = StorageEncoding::pack(&encodings)?;
+            .enumerate()
+            .any(|(slot, encoding)| !encoding.is_dense() && Some(slot) != matrix_input)
+        {
+            return Err(Error::unsupported(
+                "grouped-integer storage is read only as a projection or embedding matrix",
+            ));
+        }
+        let encodings = StorageEncoding::pack(storage)?;
         let width = elements(specs, node.outputs.first())?;
         Ok(match &node.op {
             TensorOp::Embedding => Self::Embedding(EmbeddingArgs { width, encodings }),

@@ -46,6 +46,7 @@ metal.workspace = true
 objc.workspace = true
 
 [dev-dependencies]
+infer-format.workspace = true
 infer-runtime.workspace = true
 infer-workloads.workspace = true
 infer-quality.workspace = true

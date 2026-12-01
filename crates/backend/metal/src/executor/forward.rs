@@ -1,16 +1,15 @@
 use super::{EncodedOp, MetalBackend, Sequence, u32_size};
 use crate::constants::{
     ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_SIMDGROUPS,
-    GEMV_VECTOR, NORM_MAX_THREADS, SIMD_LANES,
+    GEMV_VECTOR, K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, NORM_MAX_THREADS, SIMD_LANES,
 };
 use crate::device::MetalDevice;
 use crate::device::{Bindings, Dispatch, Pipeline};
 use infer_core::{Error, Result};
-use infer_ir::{DType, ExecutionProgram, ExecutionTask, StepPlan, TensorNode};
+use infer_ir::{ExecutionProgram, ExecutionTask, GroupedIntFormat, StepPlan, TensorNode};
 use infer_kernel_api::abi::{
     INPUT_SLOTS, LinearArgs, NodeArgs, PageGeometry, RowSpan, StorageEncoding,
 };
-use infer_models::TensorDtype;
 use metal::Buffer;
 use std::array::from_fn;
 use std::{ops::Range, time::Instant};
@@ -142,13 +141,8 @@ impl MetalBackend {
         let storage = node
             .inputs
             .iter()
-            .map(|id| match self.weight_formats.get(id) {
-                None | Some(TensorDtype::F32) => Ok(DType::F32),
-                Some(TensorDtype::BF16) => Ok(DType::Bf16),
-                Some(TensorDtype::F16) => Ok(DType::F16),
-                Some(_) => Err(Error::unsupported("Metal weight storage format")),
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .map(|id| self.weight_formats.get(id).copied().unwrap_or_default())
+            .collect::<Vec<_>>();
         let outputs = node
             .outputs
             .iter()
@@ -174,7 +168,16 @@ impl MetalBackend {
             _ => 0,
         };
         let plan: Vec<(Pipeline, Vec<u32>, u32, u64)> = match args {
-            NodeArgs::Embedding(a) => vec![(Pipeline::Embedding, a.words().into(), a.width, 0)],
+            NodeArgs::Embedding(a) => {
+                if let StorageEncoding::Grouped(format) = StorageEncoding::unpack(a.encodings, 0)?
+                    && !a.width.is_multiple_of(block_values(format))
+                {
+                    return Err(Error::invalid(
+                        "embedding width is not whole grouped blocks",
+                    ));
+                }
+                vec![(Pipeline::Embedding, a.words().into(), a.width, 0)]
+            }
             NodeArgs::Linear(a) => vec![linear(a)?],
             NodeArgs::Norm(a) => {
                 let (groups, threads) = norm_groups(a.width, a.head_dim);
@@ -355,13 +358,22 @@ fn norm_groups(width: u32, group: u32) -> (u32, u64) {
 /// The vectorized GEMV for the weight's storage when rows are 16-byte aligned; otherwise the
 /// scalar SIMD-row kernel.
 fn linear(args: LinearArgs) -> Result<(Pipeline, Vec<u32>, u32, u64)> {
-    if !args.inputs.is_multiple_of(GEMV_VECTOR) {
+    let encoding = StorageEncoding::unpack(args.encodings, 1)?;
+    if encoding.is_dense() && !args.inputs.is_multiple_of(GEMV_VECTOR) {
         return Ok((Pipeline::Linear, args.words().into(), args.outputs, 0));
     }
-    let pipeline = match StorageEncoding::unpack(args.encodings, 1)? {
+    let pipeline = match encoding {
         StorageEncoding::F32 => Pipeline::LinearVectorF32,
         StorageEncoding::Bf16 => Pipeline::LinearVectorBf16,
         StorageEncoding::F16 => Pipeline::LinearVectorF16,
+        StorageEncoding::Grouped(format) => {
+            if !args.inputs.is_multiple_of(block_values(format)) {
+                return Err(Error::invalid(
+                    "projection inputs are not whole grouped blocks",
+                ));
+            }
+            Pipeline::LinearGrouped(format)
+        }
     };
     let per_group = GEMV_SIMDGROUPS * GEMV_OUTPUTS;
     let groups = u32::try_from(u64::from(args.outputs).div_ceil(per_group))
@@ -372,4 +384,16 @@ fn linear(args: LinearArgs) -> Result<(Pipeline, Vec<u32>, u32, u64)> {
         groups,
         GEMV_SIMDGROUPS * SIMD_LANES,
     ))
+}
+
+/// Values in one stored block of `format`: a k-quant super-block or a legacy 32-value block.
+const fn block_values(format: GroupedIntFormat) -> u32 {
+    match format {
+        GroupedIntFormat::Q4K | GroupedIntFormat::Q5K | GroupedIntFormat::Q6K => K_BLOCK_VALUES,
+        GroupedIntFormat::Q4_0
+        | GroupedIntFormat::Q4_1
+        | GroupedIntFormat::Q5_0
+        | GroupedIntFormat::Q5_1
+        | GroupedIntFormat::Q8_0 => LEGACY_BLOCK_VALUES,
+    }
 }

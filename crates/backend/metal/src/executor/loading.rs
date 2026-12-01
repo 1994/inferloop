@@ -8,10 +8,11 @@ use crate::constants::MIB;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_ir::{DataflowGraph, ModelIr, TensorStorage};
+use infer_kernel_api::abi::StorageEncoding;
 use infer_model_recipes::decoder::lower;
 use infer_models::{
-    HostTensor, LoadOptions, ModelPackage, TensorDtype, TensorLoadPlan, WeightLoadPlan,
-    WeightStorage, WeightTarget, load_weights,
+    DeviceWeight, HostTensor, LoadOptions, ModelPackage, QuantizedPackage, TensorDtype,
+    TensorLoadPlan, WeightLoadPlan, WeightSource, WeightStorage, WeightTarget, load_weights,
 };
 use infer_state::blocks::BlockLease;
 use infer_state::{kv::KvCacheConfig, kv::KvPages};
@@ -24,10 +25,12 @@ use std::{collections::BTreeMap, collections::VecDeque, sync::Arc, time::Instant
 const MAX_UPLOAD_CHUNK_BYTES: usize = 4 * MIB;
 /// Capacity of the backend resource pool, sized for admission fan-out.
 const RESOURCE_POOL_CAPACITY: usize = 260;
+/// Shard name the package gives GGUF payloads, which are read through the GGUF decoder.
+const GGUF_SHARD: &str = "gguf";
 
 pub(super) struct ResidentWeights {
     pub buffers: BTreeMap<TensorId, Buffer>,
-    pub formats: BTreeMap<TensorId, TensorDtype>,
+    pub formats: BTreeMap<TensorId, StorageEncoding>,
     pub plan: WeightLoadPlan,
     pub identity: String,
 }
@@ -165,8 +168,8 @@ impl MetalBackend {
             .plan
             .tensors
             .iter()
-            .map(|t| (slots[t.slot.as_str()], t.dtype))
-            .collect();
+            .map(|t| Ok((slots[t.slot.as_str()], dense_encoding(t.dtype)?)))
+            .collect::<Result<_>>()?;
         let buffers = loaded
             .tensors
             .into_iter()
@@ -185,6 +188,74 @@ impl MetalBackend {
             },
             config,
         )
+    }
+
+    /// Upload every graph weight of a validated package in its stored encoding: dense F32, BF16
+    /// or F16 bytes, or whole GGML grouped-integer blocks that the projection and embedding
+    /// kernels decode. Safetensors payloads upload from their mapped shards.
+    /// # Errors
+    /// Returns an unsupported error for an encoding Metal has no kernel for (FP8, NVFP4), and
+    /// metadata, budget, shader, payload or upload errors before publishing a backend.
+    pub fn from_quantized(package: &mut QuantizedPackage, config: MetalConfig) -> Result<Self> {
+        let model = package.imported.model.clone();
+        let graph = package.graph.clone();
+        let gpu = autoreleasepool(MetalDevice::open)?;
+        let mut weights = Vec::new();
+        for spec in &graph.tensors {
+            if let TensorStorage::Weight { slot } = &spec.storage {
+                let weight = package
+                    .weights
+                    .get(slot)
+                    .ok_or_else(|| Error::invalid(format!("unbound Metal weight {slot}")))?;
+                let encoding = match weight {
+                    DeviceWeight::Float { data } => dense_encoding(data.dtype)?,
+                    DeviceWeight::GroupedInt { format, .. } => StorageEncoding::Grouped(*format),
+                    other => {
+                        return Err(Error::unsupported(format!(
+                            "Metal has no kernel for {:?} weights ({slot})",
+                            other.encoding()
+                        )));
+                    }
+                };
+                weights.push((spec.id, slot.clone(), weight.clone(), encoding));
+            }
+        }
+        let source_bytes = weights.iter().try_fold(0u64, |n, (.., weight, _)| {
+            n.checked_add(weight.data().bytes)
+                .ok_or_else(|| Error::invalid("weight size overflow"))
+        })?;
+        preflight(&gpu, &graph, source_bytes, &config)?;
+        let chunk = config.upload_staging_bytes.min(MAX_UPLOAD_CHUNK_BYTES);
+        let mut digest = Sha256::new();
+        let mut resident = ResidentWeights {
+            buffers: BTreeMap::new(),
+            formats: BTreeMap::new(),
+            plan: WeightLoadPlan {
+                tensors: Vec::with_capacity(weights.len()),
+                source_bytes,
+                resident_bytes: source_bytes,
+                staging_bytes: 0,
+                chunk_bytes: chunk,
+            },
+            identity: String::new(),
+        };
+        for (id, slot, weight, encoding) in weights {
+            let data = weight.data();
+            let plan = TensorLoadPlan {
+                slot,
+                shape: weight.shape(),
+                dtype: data.dtype,
+                bytes: data.bytes,
+            };
+            digest.update(serde_json::to_vec(&plan).map_err(|e| Error::invalid(e.to_string()))?);
+            let buffer =
+                upload_weight(&gpu, package, data, chunk, &mut digest, &mut resident.plan)?;
+            resident.buffers.insert(id, buffer);
+            resident.formats.insert(id, encoding);
+            resident.plan.tensors.push(plan);
+        }
+        resident.identity = identity(&model, &lower_hex(&digest.finalize()), config.block_size)?;
+        Self::assemble(model, graph, gpu, resident, config)
     }
 
     /// Construct from caller-owned F32 tensors; package loading uses the bounded streaming path.
@@ -357,7 +428,7 @@ fn upload_host(
         }
         resident_bytes += plan.bytes;
         buffers.insert(spec.id, buffer);
-        formats.insert(spec.id, plan.dtype);
+        formats.insert(spec.id, StorageEncoding::F32);
         tensors.push(plan);
     }
     if !weights.is_empty() {
@@ -377,4 +448,47 @@ fn upload_host(
         plan,
         identity,
     })
+}
+
+/// The kernel encoding of a dense stored dtype.
+fn dense_encoding(dtype: TensorDtype) -> Result<StorageEncoding> {
+    match dtype {
+        TensorDtype::F32 => Ok(StorageEncoding::F32),
+        TensorDtype::BF16 => Ok(StorageEncoding::Bf16),
+        TensorDtype::F16 => Ok(StorageEncoding::F16),
+        _ => Err(Error::unsupported("Metal weight storage format")),
+    }
+}
+
+/// Upload one stored payload in `chunk`-byte writes: mapped bytes directly, gathered views and
+/// grouped-integer blocks through one owned read whose size the plan records as staging.
+fn upload_weight(
+    gpu: &MetalDevice,
+    package: &mut QuantizedPackage,
+    data: &WeightSource,
+    chunk: usize,
+    digest: &mut Sha256,
+    plan: &mut WeightLoadPlan,
+) -> Result<Buffer> {
+    let mapped = data.shard != GGUF_SHARD && data.view.as_ref().is_none_or(|view| !view.gathered());
+    let owned;
+    let bytes = if mapped {
+        package.read_view(data, u64::MAX)?
+    } else {
+        owned = package.read(data, u64::MAX)?;
+        plan.staging_bytes = plan.staging_bytes.max(owned.len());
+        &owned
+    };
+    if bytes.len() as u64 != data.bytes {
+        return Err(Error::invalid(format!(
+            "{}: payload size changed",
+            data.name
+        )));
+    }
+    let buffer = gpu.allocate_bytes(data.bytes)?;
+    for (at, part) in bytes.chunks(chunk.max(1)).enumerate() {
+        digest.update(part);
+        MetalDevice::write_bytes_idle(&buffer, (at * chunk) as u64, part)?;
+    }
+    Ok(buffer)
 }

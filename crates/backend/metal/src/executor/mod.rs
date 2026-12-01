@@ -18,7 +18,8 @@ use crate::{MetalKernels, device::MetalDevice};
 use forward::ForwardNode;
 use infer_core::{Error, ErrorCode, OpId, RequestId, Result, StateId, StepId, TensorId};
 use infer_ir::{DataflowGraph, LayerProbe, ModelIr, StateKind, TensorSpec, TensorStorage};
-use infer_models::{TensorDtype, WeightLoadPlan};
+use infer_kernel_api::abi::StorageEncoding;
+use infer_models::WeightLoadPlan;
 use infer_state::{blocks::BlockLease, kv::KvPages, kv::KvPrefix};
 use metal::{Buffer, CommandBuffer};
 use serde::{Deserialize, Serialize};
@@ -188,7 +189,7 @@ pub struct MetalBackend {
     specs: BTreeMap<TensorId, TensorSpec>,
     weights: BTreeMap<TensorId, Buffer>,
     slots: BTreeMap<TensorId, usize>,
-    weight_formats: BTreeMap<TensorId, TensorDtype>,
+    weight_formats: BTreeMap<TensorId, StorageEncoding>,
     load_plan: WeightLoadPlan,
     forward_nodes: Vec<ForwardNode>,
     scratch_bytes: u64,
