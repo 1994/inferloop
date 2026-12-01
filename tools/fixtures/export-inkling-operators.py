@@ -113,9 +113,10 @@ def depth_mix(text: Inkling2LoopTextConfig) -> dict:
 def head_clips(text: Inkling2LoopTextConfig) -> tuple[list[dict], dict]:
     threshold = text.qk_l2_clip_threshold
     # Spread head norms across the threshold so some heads clip and others pass.
-    x = torch.randn(len(FAR_POSITIONS), HEADS, HEAD_DIM) * torch.tensor([1.0, 4.0, 8.0, 16.0])[
-        None, :, None
-    ]
+    x = (
+        torch.randn(len(FAR_POSITIONS), HEADS, HEAD_DIM)
+        * torch.tensor([1.0, 4.0, 8.0, 16.0])[None, :, None]
+    )
     positions = torch.tensor(FAR_POSITIONS)[None, :]
     scaled = randomize(inkling.Inkling2LoopScaledL2Clip(HEADS, HEAD_DIM, threshold), 1.0)
     logged = randomize(inkling.Inkling2LoopLogScaledL2Clip(text, HEADS, HEAD_DIM, threshold), 1.0)
