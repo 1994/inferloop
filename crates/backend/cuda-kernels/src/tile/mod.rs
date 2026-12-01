@@ -5,6 +5,7 @@ use crate::contract::Kernels;
 use crate::contract::buffer::Buffer;
 use crate::contract::recording::Recording;
 use attention::TileAttention;
+use block_residual::TileBlockResidual;
 use cuda_core::DType;
 pub use cutile::prelude::Scope;
 use cutile::prelude::Tensor;
@@ -22,6 +23,7 @@ use std::fmt::Display;
 use vision::TileVision;
 
 pub mod attention;
+mod block_residual;
 mod identities;
 pub mod identity;
 pub mod jit;
@@ -54,6 +56,7 @@ pub fn kernels(ordinal: usize) -> Kernels {
         recurrent_pool: Box::new(TileRecurrentPool::new(ordinal)),
         moe: Box::new(TileMoe::new(ordinal)),
         sampling: Box::new(TileSampling::new(ordinal)),
+        block_residual: Box::new(TileBlockResidual::new(ordinal)),
     }
 }
 

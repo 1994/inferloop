@@ -266,23 +266,7 @@ impl Capture<'_> {
             TensorOp::Linear => {
                 self.linear(node, output)?;
             }
-            TensorOp::Silu | TensorOp::Sigmoid => {
-                let op = if node.op == TensorOp::Sigmoid {
-                    UnaryOp::Sigmoid
-                } else {
-                    UnaryOp::Silu
-                };
-                self.weights
-                    .kernels
-                    .state
-                    .unary(
-                        self.scope,
-                        op,
-                        buffer(output)?,
-                        self.input_buffer(node.inputs[0])?,
-                    )
-                    .map_err(error)?;
-            }
+            TensorOp::Silu | TensorOp::Sigmoid => self.record_unary(node, output)?,
             TensorOp::Add | TensorOp::Multiply => {
                 let op = if node.op == TensorOp::Multiply {
                     BinaryOp::Multiply
@@ -318,18 +302,38 @@ impl Capture<'_> {
             TensorOp::Rope { .. } => {
                 self.record_rope(node, output)?;
             }
-            TensorOp::Conv { .. } | TensorOp::Delta { .. } | TensorOp::Attention { .. } => {
+            TensorOp::Conv { .. }
+            | TensorOp::Delta { .. }
+            | TensorOp::Attention { .. }
+            | TensorOp::ShortConv { .. } => {
                 self.record_state(node, output)?;
             }
-            TensorOp::ShortConv { .. }
-            | TensorOp::DepthMix { .. }
+            TensorOp::DepthMix { .. }
             | TensorOp::HeadClip { .. }
             | TensorOp::UnitNorm { .. }
             | TensorOp::Softcap { .. }
             | TensorOp::Concat
-            | TensorOp::Subtract => return Err(unrecorded(&node.op)),
+            | TensorOp::Subtract => self.record_block_residual(node, output, part)?,
         }
         Ok(())
+    }
+
+    fn record_unary(&self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
+        let op = if node.op == TensorOp::Sigmoid {
+            UnaryOp::Sigmoid
+        } else {
+            UnaryOp::Silu
+        };
+        self.weights
+            .kernels
+            .state
+            .unary(
+                self.scope,
+                op,
+                buffer(output)?,
+                self.input_buffer(node.inputs[0])?,
+            )
+            .map_err(error)
     }
 
     fn record_split(
@@ -586,8 +590,6 @@ impl Capture<'_> {
 #[cfg(test)]
 #[cfg(feature = "cuda")]
 mod cell_tests;
-
-/// The error for an operator no CUDA kernel records yet.
-fn unrecorded(op: &TensorOp) -> Error {
-    Error::unsupported(format!("CUDA has no {:?} kernel yet", op.operation(false)))
-}
+#[cfg(test)]
+#[cfg(feature = "cuda")]
+mod inkling_tests;

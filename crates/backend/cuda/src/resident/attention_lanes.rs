@@ -146,7 +146,8 @@ impl BatchBuilder<'_> {
             kv_heads,
             head_dim,
             window,
-            ..
+            bias: None,
+            sinks: false,
         } = node.op
         else {
             return Ok(false);
