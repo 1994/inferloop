@@ -16,12 +16,17 @@ use crate::constants::TILED_PREFILL_SIMD_WIDTH;
 use crate::constants::TILED_PREFILL_THREADGROUP;
 use crate::constants::TILED_PREFILL_TILE_COLUMNS;
 use crate::constants::TILED_PREFILL_TILE_ROWS;
+use crate::constants::{
+    ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_ROWS,
+    MAX_SIMDGROUPS, SIMD_LANES,
+};
 use infer_core::{Error, ErrorCode, Result};
 use infer_kernel_api::abi::{Binding, INPUT_SLOTS, RowSpan, header};
 use metal::{
-    Buffer, BufferRef, CommandBufferRef, CommandQueue, CompileOptions, ComputePipelineState,
-    Device, MTLResourceOptions, MTLSize, objc,
+    Buffer, BufferRef, CommandBufferRef, CommandQueue, CompileOptions, ComputeCommandEncoderRef,
+    ComputePipelineState, Device, MTLResourceOptions, MTLSize, objc,
 };
+use std::fmt::Write as _;
 use std::ptr::copy_nonoverlapping;
 use std::ptr::write_bytes;
 use std::slice::from_raw_parts;
@@ -34,6 +39,12 @@ const MAX_ARGS_WORDS: usize = 8;
 pub enum Pipeline {
     Embedding,
     Linear,
+    LinearVectorF32,
+    LinearVectorBf16,
+    LinearVectorF16,
+    LinearRowsF32,
+    LinearRowsBf16,
+    LinearRowsF16,
     LinearPrefill,
     Norm,
     Split,
@@ -47,9 +58,15 @@ pub enum Pipeline {
     Binary,
 }
 impl Pipeline {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 19] = [
         Self::Embedding,
         Self::Linear,
+        Self::LinearVectorF32,
+        Self::LinearVectorBf16,
+        Self::LinearVectorF16,
+        Self::LinearRowsF32,
+        Self::LinearRowsBf16,
+        Self::LinearRowsF16,
         Self::LinearPrefill,
         Self::Norm,
         Self::Split,
@@ -67,6 +84,33 @@ impl Pipeline {
     const fn sequential(self) -> bool {
         matches!(self, Self::Conv | Self::Delta)
     }
+    /// Whether one threadgroup cooperates on each work item (`items` counts threadgroups).
+    const fn grouped(self) -> bool {
+        matches!(
+            self,
+            Self::LinearVectorF32
+                | Self::LinearVectorBf16
+                | Self::LinearVectorF16
+                | Self::LinearRowsF32
+                | Self::LinearRowsBf16
+                | Self::LinearRowsF16
+                | Self::Norm
+                | Self::GatedNorm
+                | Self::Attention
+                | Self::Delta
+        )
+    }
+    /// The kernel a multi-row dispatch runs instead, with the token rows one threadgroup covers:
+    /// each projection pairs with a multi-row kernel of the same accumulation order.
+    const fn multi_row(self) -> Option<(Self, u64)> {
+        match self {
+            Self::Linear => Some((Self::LinearPrefill, TILED_PREFILL_TILE_ROWS)),
+            Self::LinearVectorF32 => Some((Self::LinearRowsF32, GEMV_ROWS)),
+            Self::LinearVectorBf16 => Some((Self::LinearRowsBf16, GEMV_ROWS)),
+            Self::LinearVectorF16 => Some((Self::LinearRowsF16, GEMV_ROWS)),
+            _ => None,
+        }
+    }
     /// Whether the kernel writes only the bound state (the KV append), not a node output.
     pub const fn writes_state_only(self) -> bool {
         matches!(self, Self::KvAppend)
@@ -75,6 +119,12 @@ impl Pipeline {
         match self {
             Self::Embedding => "embedding",
             Self::Linear => "linear",
+            Self::LinearVectorF32 => "linear_vector_f32",
+            Self::LinearVectorBf16 => "linear_vector_bf16",
+            Self::LinearVectorF16 => "linear_vector_f16",
+            Self::LinearRowsF32 => "linear_rows_f32",
+            Self::LinearRowsBf16 => "linear_rows_bf16",
+            Self::LinearRowsF16 => "linear_rows_f16",
             Self::LinearPrefill => "linear_prefill",
             Self::Norm => "norm",
             Self::Split => "split",
@@ -98,6 +148,9 @@ pub struct Dispatch {
     words: [u32; MAX_ARGS_WORDS],
     len: usize,
     items: usize,
+    group_threads: u64,
+    /// Output columns of a projection, for the tiled prefill grid when a dispatch covers rows.
+    columns: usize,
 }
 impl Dispatch {
     /// A launch of `items` work items per row.
@@ -105,6 +158,21 @@ impl Dispatch {
     /// # Errors
     /// Rejects parameter blocks longer than the prepared word capacity.
     pub fn new(pipeline: Pipeline, args: &[u32], items: usize) -> Result<Self> {
+        Self::with_threads(pipeline, args, items, 0)
+    }
+    /// A launch of `groups` threadgroups of `threads` threads per row of a grouped pipeline.
+    ///
+    /// # Errors
+    /// Rejects parameter blocks longer than the prepared word capacity.
+    pub fn grouped(pipeline: Pipeline, args: &[u32], groups: usize, threads: u64) -> Result<Self> {
+        Self::with_threads(pipeline, args, groups, threads)
+    }
+    fn with_threads(
+        pipeline: Pipeline,
+        args: &[u32],
+        items: usize,
+        group_threads: u64,
+    ) -> Result<Self> {
         let mut words = [0; MAX_ARGS_WORDS];
         words
             .get_mut(..args.len())
@@ -115,7 +183,15 @@ impl Dispatch {
             words,
             len: args.len(),
             items,
+            group_threads,
+            columns: 0,
         })
+    }
+    /// Records a projection's output columns for the tiled multi-row GEMM.
+    #[must_use]
+    pub const fn with_columns(mut self, columns: usize) -> Self {
+        self.columns = columns;
+        self
     }
     fn args(&self) -> &[u32] {
         &self.words[..self.len]
@@ -201,7 +277,7 @@ impl MetalDevice {
         }
         let options = CompileOptions::new();
         options.set_fast_math_enabled(false);
-        let source = header() + include_str!("kernels.metal");
+        let source = shader_source();
         let library = device
             .new_library_with_source(&source, &options)
             .map_err(|e| Error::new(ErrorCode::Backend, format!("Metal shader compile: {e}")))?;
@@ -216,6 +292,14 @@ impl MetalDevice {
                     .map_err(|e| Error::new(ErrorCode::Backend, e))
             })
             .collect::<Result<Vec<_>>>()?;
+        if Pipeline::ALL.iter().any(|pipeline| {
+            pipeline.grouped()
+                && pipelines[*pipeline as usize].thread_execution_width() != SIMD_LANES
+        }) {
+            return Err(Error::unsupported(
+                "Metal group kernels require 32-lane SIMD groups",
+            ));
+        }
         let prefill = &pipelines[Pipeline::LinearPrefill as usize];
         let tiled_prefill = prefill.thread_execution_width() == TILED_PREFILL_SIMD_WIDTH
             && prefill.max_total_threads_per_threadgroup() >= TILED_PREFILL_THREADGROUP;
@@ -370,29 +454,34 @@ impl MetalDevice {
         }
         Ok(values)
     }
+    /// Encodes one launch into an open compute pass. Dispatches in one pass run in order.
     pub fn encode(
         &self,
-        command: &CommandBufferRef,
+        encoder: &ComputeCommandEncoderRef,
         dispatch: &Dispatch,
         bindings: &Bindings<'_>,
         span: RowSpan,
     ) -> Result<()> {
         let rows = span.rows as usize;
-        let tiled = dispatch.pipeline == Pipeline::Linear && rows > 1 && self.tiled_prefill;
-        let pipeline = &self.pipelines[if tiled {
-            Pipeline::LinearPrefill
-        } else {
-            dispatch.pipeline
-        } as usize];
-        let threads = if dispatch.pipeline.sequential() {
-            dispatch.items
-        } else {
-            dispatch
-                .items
-                .checked_mul(rows)
-                .ok_or_else(|| Error::invalid("Metal dispatch shape overflow"))?
+        let multi_row = dispatch.pipeline.multi_row().filter(|(pipeline, _)| {
+            rows > 1 && (*pipeline != Pipeline::LinearPrefill || self.tiled_prefill)
+        });
+        let selected = multi_row.map_or(dispatch.pipeline, |(pipeline, _)| pipeline);
+        let tiled = selected == Pipeline::LinearPrefill;
+        let pipeline = &self.pipelines[selected as usize];
+        let per_row = match multi_row {
+            Some((_, block)) => rows.div_ceil(
+                usize::try_from(block)
+                    .map_err(|_| Error::invalid("row block exceeds address space"))?,
+            ),
+            None if dispatch.pipeline.sequential() => 1,
+            None => rows,
         };
-        let threads = if dispatch.pipeline == Pipeline::Linear && !tiled {
+        let threads = dispatch
+            .items
+            .checked_mul(per_row)
+            .ok_or_else(|| Error::invalid("Metal dispatch shape overflow"))?;
+        let threads = if selected == Pipeline::Linear {
             threads
                 .checked_mul(
                     usize::try_from(pipeline.thread_execution_width())
@@ -402,7 +491,6 @@ impl MetalDevice {
         } else {
             threads
         };
-        let encoder = command.new_compute_command_encoder();
         encoder.set_compute_pipeline_state(pipeline);
         for index in 0..INPUT_SLOTS {
             encoder.set_buffer(
@@ -440,11 +528,16 @@ impl MetalDevice {
         if tiled {
             encoder.dispatch_thread_groups(
                 MTLSize::new(
-                    (dispatch.items as u64).div_ceil(TILED_PREFILL_TILE_COLUMNS),
+                    (dispatch.columns as u64).div_ceil(TILED_PREFILL_TILE_COLUMNS),
                     (rows as u64).div_ceil(TILED_PREFILL_TILE_ROWS),
                     1,
                 ),
                 MTLSize::new(TILED_PREFILL_THREADGROUP, 1, 1),
+            );
+        } else if selected.grouped() {
+            encoder.dispatch_thread_groups(
+                MTLSize::new(threads as u64, 1, 1),
+                MTLSize::new(dispatch.group_threads, 1, 1),
             );
         } else {
             encoder.dispatch_threads(
@@ -458,8 +551,11 @@ impl MetalDevice {
                 ),
             );
         }
-        encoder.end_encoding();
         Ok(())
+    }
+    /// Largest threadgroup the compiled pipeline accepts.
+    pub fn max_threads(&self, pipeline: Pipeline) -> u64 {
+        self.pipelines[pipeline as usize].max_total_threads_per_threadgroup()
     }
     pub fn copy(
         command: &CommandBufferRef,
@@ -506,6 +602,25 @@ impl MetalDevice {
         command.commit();
         command.wait_until_completed();
     }
+}
+
+/// The kernel ABI header, the host-chosen launch constants, then the MSL kernels.
+fn shader_source() -> String {
+    let mut source = header();
+    for (name, value) in [
+        ("ATTENTION_LANE_DIMS", ATTENTION_LANE_DIMS),
+        ("ATTENTION_SIMDGROUPS", ATTENTION_SIMDGROUPS),
+        ("ATTENTION_MAX_HEAD_DIM", ATTENTION_LANE_DIMS * SIMD_LANES),
+        ("DELTA_MAX_KEY_DIM", DELTA_MAX_KEY_DIM),
+        ("GEMV_OUTPUTS", GEMV_OUTPUTS),
+        ("GEMV_ROWS", GEMV_ROWS),
+        ("MAX_SIMDGROUPS", MAX_SIMDGROUPS),
+    ] {
+        // Writing to a String cannot fail.
+        let _ = writeln!(source, "#define {name} {value}");
+    }
+    source.push_str(include_str!("kernels.metal"));
+    source
 }
 
 #[cfg(test)]

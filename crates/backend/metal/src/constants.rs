@@ -33,3 +33,23 @@ pub const MAX_TICKET_TASKS: usize = 64;
 pub const COMPLETION_POOL_SIZE: usize = 4;
 /// Prefix entries the KV prefix cache retains at once.
 pub const MAX_PREFIX_ENTRIES: usize = 4096;
+/// Lanes per Apple GPU SIMD group; group kernels index head and state lanes by it.
+pub const SIMD_LANES: u64 = 32;
+/// SIMD groups per attention threadgroup; each scans every sixteenth visible position.
+pub const ATTENTION_SIMDGROUPS: u64 = 16;
+/// Head dimensions one attention lane holds, bounding `head_dim` at `SIMD_LANES` times this.
+pub const ATTENTION_LANE_DIMS: u64 = 8;
+/// Largest delta-rule key dimension the threadgroup q/k rows hold.
+pub const DELTA_MAX_KEY_DIM: u64 = 256;
+/// Adjacent outputs one GEMV SIMD group computes.
+pub const GEMV_OUTPUTS: u64 = 4;
+/// SIMD groups per GEMV threadgroup.
+pub const GEMV_SIMDGROUPS: u64 = 4;
+/// Largest threadgroup a norm group launches; wider groups stride.
+pub const NORM_MAX_THREADS: u64 = 256;
+/// Largest SIMD-group count of any group kernel threadgroup (1024 threads).
+pub const MAX_SIMDGROUPS: u64 = 32;
+/// Input alignment, in elements, the vectorized GEMV reads at once.
+pub const GEMV_VECTOR: u32 = 4;
+/// Token rows one multi-row vectorized projection threadgroup computes.
+pub const GEMV_ROWS: u64 = 4;

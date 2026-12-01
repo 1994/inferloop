@@ -297,6 +297,22 @@ impl StorageEncoding {
                 word | encoding.code() << (slot * ENCODING_BITS)
             }))
     }
+    /// The encoding of input `slot` in a packed `encodings` word.
+    ///
+    /// # Errors
+    /// Rejects a slot outside the input slots or an unknown code.
+    pub fn unpack(encodings: u32, slot: usize) -> Result<Self> {
+        let shift = u32::try_from(slot)
+            .ok()
+            .filter(|_| slot < INPUT_SLOTS)
+            .and_then(|slot| slot.checked_mul(ENCODING_BITS))
+            .ok_or_else(|| Error::invalid("encoding slot outside the kernel ABI input slots"))?;
+        let code = encodings >> shift & ENCODING_MASK;
+        Self::ALL
+            .into_iter()
+            .find(|encoding| encoding.code() == code)
+            .ok_or_else(|| Error::invalid("unknown storage encoding code"))
+    }
     const fn macro_name(self) -> &'static str {
         match self {
             Self::F32 => "INFER_ENCODING_F32",
