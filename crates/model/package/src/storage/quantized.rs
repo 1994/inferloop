@@ -359,7 +359,22 @@ impl QuantizedPackage {
                 continue;
             };
             let source_name = self.provider.weight_source(slot, prefix);
-            weights.insert(slot.clone(), gguf_weight(package, &source_name)?);
+            let weight = if self.provider.padded_rows(slot) {
+                gguf_view(package, &source_name, 0, &spec.shape)?
+            } else if let Some((bank, expert)) = expert_bank(package, &source_name)? {
+                let elements = spec
+                    .shape
+                    .iter()
+                    .try_fold(1usize, |n, d| n.checked_mul(*d))
+                    .ok_or_else(|| Error::invalid("GGUF expert shape overflow"))?;
+                let offset = expert
+                    .checked_mul(elements)
+                    .ok_or_else(|| Error::invalid("GGUF expert offset overflow"))?;
+                gguf_view(package, &bank, offset, &spec.shape)?
+            } else {
+                gguf_weight(package, &source_name)?
+            };
+            weights.insert(slot.clone(), weight);
         }
         // A speculative head binds by its canonical names, whichever format stored it.
         let mut mtp = BTreeMap::new();
@@ -459,6 +474,14 @@ impl QuantizedPackage {
     /// Returns errors for a foreign source descriptor, I/O failure, or exceeded budget.
     pub fn read(&mut self, source: &WeightSource, budget: u64) -> Result<Vec<u8>> {
         if source.shard == "gguf" {
+            if let (Some(view), Some(package)) = (&source.view, &self.gguf) {
+                let elements = source
+                    .shape
+                    .iter()
+                    .try_fold(1u64, |n, d| n.checked_mul(*d as u64))
+                    .ok_or_else(|| Error::invalid("GGUF view shape overflow"))?;
+                return package.block_range(&source.name, view.element_offset, elements, budget);
+            }
             if let Some(bytes) = self.gguf_dense.get(&source.name) {
                 return Ok(bytes.clone());
             }
@@ -602,9 +625,6 @@ impl QuantizedPackage {
         row: usize,
         budget: u64,
     ) -> Result<Vec<f32>> {
-        if source.view.is_some() {
-            return Err(Error::unsupported("embedding row from weight view"));
-        }
         let file = self
             .shards
             .get_mut(&source.shard)
@@ -613,10 +633,18 @@ impl QuantizedPackage {
             .tensors()
             .get(&source.name)
             .ok_or_else(|| Error::invalid("unknown embedding tensor"))?;
-        if header.shape != source.shape
-            || header.dtype != source.dtype
-            || header.byte_len() != source.bytes
-        {
+        // Leading rows of a padded table read like the table itself, below their count.
+        let unchanged = source.view.as_ref().map_or_else(
+            || header.shape == source.shape && header.byte_len() == source.bytes,
+            |view| {
+                !view.gathered()
+                    && view.element_offset == 0
+                    && view.stored_shape == header.shape
+                    && source.shape.first().is_some_and(|rows| row < *rows)
+                    && source.shape.get(1) == header.shape.get(1)
+            },
+        );
+        if !unchanged || header.dtype != source.dtype {
             return Err(Error::invalid("embedding descriptor changed"));
         }
         file.read_row_f32(&source.name, row, budget)
@@ -657,10 +685,14 @@ impl QuantizedPackage {
         for spec in &self.graph.tensors {
             if let TensorStorage::Weight { slot } = &spec.storage {
                 let name = self.provider.weight_source(slot, prefix);
-                weights.insert(
-                    slot.clone(),
-                    self.bind_expert_or_matrix(&name, &spec.shape)?,
-                );
+                let weight = if self.provider.padded_rows(slot) {
+                    DeviceWeight::Float {
+                        data: leading_rows(self.source(&name)?, &spec.shape)?,
+                    }
+                } else {
+                    self.bind_expert_or_matrix(&name, &spec.shape)?
+                };
+                weights.insert(slot.clone(), weight);
             }
         }
         self.weights = weights;
@@ -694,6 +726,13 @@ impl QuantizedPackage {
             "gate_proj.weight" => ("gate_up_proj", 0),
             "up_proj.weight" => ("gate_up_proj", 1),
             "down_proj.weight" => ("down_proj", 0),
+            // Any other projection names a stored bank whole: expert `e` of `{prefix}.experts.{bank}`.
+            bank if self
+                .tensor_map
+                .contains_key(&format!("{prefix}.experts.{bank}")) =>
+            {
+                return self.bind_bank_expert(&format!("{prefix}.experts.{bank}"), expert, shape);
+            }
             _ => return self.bind(name, shape),
         };
         let base = [
@@ -748,6 +787,23 @@ impl QuantizedPackage {
             scale,
             token_input,
         })
+    }
+
+    /// Expert `expert` of a stored rank-three bank, whole. Banks stored in a quantized encoding
+    /// are refused until their loader exists.
+    fn bind_bank_expert(&self, bank: &str, expert: usize, shape: &[usize]) -> Result<DeviceWeight> {
+        let [rows, columns] = shape else {
+            return Err(Error::invalid("expert matrix shape"));
+        };
+        let source = self.source(bank)?;
+        if !source.dtype.is_host_float() {
+            return Err(Error::unsupported(format!(
+                "{bank}: {:?} expert banks are not loadable yet",
+                source.dtype
+            )));
+        }
+        let data = Self::expert_view(source, expert, 0, *rows, *rows, *columns)?;
+        Ok(DeviceWeight::Float { data })
     }
 
     fn bind_linear_view(&self, name: &str, shape: &[usize]) -> Result<Option<DeviceWeight>> {
@@ -990,6 +1046,111 @@ impl QuantizedPackage {
         }
         Ok(())
     }
+}
+
+/// The leading `shape[0]` rows of a stored float matrix padded past them.
+fn leading_rows(mut source: WeightSource, shape: &[usize]) -> Result<WeightSource> {
+    let ([rows, columns], [stored_rows, stored_columns]) = (shape, source.shape.as_slice()) else {
+        return Err(Error::invalid(format!(
+            "{}: padded rows need matrices",
+            source.name
+        )));
+    };
+    if !source.dtype.is_host_float() || columns != stored_columns || rows > stored_rows {
+        return Err(Error::invalid(format!(
+            "{}: cannot bind {rows} leading rows of {:?}",
+            source.name, source.shape
+        )));
+    }
+    let bytes = rows
+        .checked_mul(*columns)
+        .and_then(|n| (n as u64).checked_mul(source.dtype.bytes()))
+        .ok_or_else(|| Error::invalid("padded rows size overflow"))?;
+    source.view = Some(WeightView {
+        stored_shape: source.shape.clone(),
+        element_offset: 0,
+        rows: Vec::new(),
+        columns: None,
+    });
+    source.shape = shape.to_vec();
+    source.bytes = bytes;
+    Ok(source)
+}
+
+/// Dimensions of a stacked expert bank: experts, rows, columns.
+const BANK_RANK: usize = 3;
+
+/// The stacked bank and expert index a per-expert slot `{p}.experts.{e}.{bank}` names, when the
+/// package stores that bank rather than the slot itself.
+fn expert_bank(package: &GgufPackage, name: &str) -> Result<Option<(String, usize)>> {
+    if package.slots().contains_key(name) {
+        return Ok(None);
+    }
+    let Some((prefix, rest)) = name.rsplit_once(".experts.") else {
+        return Ok(None);
+    };
+    let Some((expert, bank)) = rest.split_once('.') else {
+        return Ok(None);
+    };
+    let bank = format!("{prefix}.experts.{bank}");
+    let Some(stored) = package.slots().get(&bank) else {
+        return Ok(None);
+    };
+    let expert: usize = expert
+        .parse()
+        .map_err(|_| Error::invalid(format!("expert index in {name}")))?;
+    if stored.shape.len() != BANK_RANK || expert >= stored.shape[0] {
+        return Err(Error::invalid(format!("{name}: no such expert in {bank}")));
+    }
+    Ok(Some((bank, expert)))
+}
+
+/// A contiguous view of `shape` values starting `offset` values into GGUF slot `name`.
+fn gguf_view(
+    package: &GgufPackage,
+    name: &str,
+    offset: usize,
+    shape: &[usize],
+) -> Result<DeviceWeight> {
+    let mut weight = gguf_weight(package, name)?;
+    let stored = package
+        .slots()
+        .get(name)
+        .ok_or_else(|| Error::invalid(format!("missing GGUF slot {name}")))?;
+    let elements = shape
+        .iter()
+        .try_fold(1usize, |n, d| n.checked_mul(*d))
+        .and_then(|n| n.checked_add(offset).map(|end| (n, end)))
+        .ok_or_else(|| Error::invalid("GGUF view shape overflow"))?;
+    let stored_elements = stored
+        .shape
+        .iter()
+        .try_fold(1usize, |n, d| n.checked_mul(*d))
+        .ok_or_else(|| Error::invalid("GGUF slot shape overflow"))?;
+    // Views keep whole rows of the stored row width.
+    if elements.1 > stored_elements || shape.last() != stored.shape.last() {
+        return Err(Error::invalid(format!(
+            "{name}: view {shape:?} at {offset} outside {:?}",
+            stored.shape
+        )));
+    }
+    let data = weight.data_mut();
+    let element_ty = if stored.dtype.grouped_int().is_some() {
+        stored.dtype
+    } else {
+        stored.float_type()
+    };
+    data.bytes = element_ty
+        .byte_len(elements.0 as u64)
+        .map_err(|_| Error::unsupported("GGUF view byte length"))?;
+    data.view = Some(WeightView {
+        stored_shape: stored.shape.clone(),
+        element_offset: offset as u64,
+        rows: Vec::new(),
+        columns: None,
+    });
+    data.shape = shape.to_vec();
+    Ok(weight)
 }
 
 /// The device weight one canonical GGUF slot binds to.

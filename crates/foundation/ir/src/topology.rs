@@ -42,6 +42,36 @@ pub struct BlockResidual {
     pub logit_softcap: f32,
     /// Factor on the renormalized expert weights.
     pub route_scale: f32,
+    /// How the stored fused gate-up projection orders its rows.
+    #[serde(default)]
+    pub gate_up_rows: GateUpRows,
+    /// How the stored message queries are grouped.
+    #[serde(default)]
+    pub message_queries: MessageQueries,
+}
+
+/// Row order of a stored fused gate-up expert projection: a weight layout, so the graph splits
+/// the projection the way the rows are stored instead of the loader moving them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateUpRows {
+    /// Gate and up rows alternate, gate first.
+    #[default]
+    Interleaved,
+    /// All gate rows, then all up rows.
+    Halves,
+}
+
+/// Grouping of the stored message queries of a loop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageQueries {
+    /// Two tensors of `2 * looped layers` rows: query and MLP queries of each layer, then its
+    /// key and value queries.
+    #[default]
+    Stacked,
+    /// One `[4, hidden]` tensor per looped layer: query, key, value and MLP queries.
+    PerLayer,
 }
 
 /// Layers `start..end` run `passes` times with shared weights. Every pass after the first restarts

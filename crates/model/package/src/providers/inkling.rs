@@ -5,10 +5,12 @@
 //! The model IR describes the executed layer applications: each pass over the looped layers is
 //! its own mixer with its own KV and convolution states, while the passes share weights. The
 //! block-residual wiring travels in [`Topology::BlockResidual`], which the shared recipe lowers.
+pub mod gguf;
+
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
-    BackboneKind, BlockResidual, DType, FeedForward, Head, LogScale, Loop, Mixer, Modality,
-    ModelIr, PositionSpec, StateKind, StateRequirement, Topology,
+    BackboneKind, BlockResidual, DType, FeedForward, GateUpRows, Head, LogScale, Loop,
+    MessageQueries, Mixer, Modality, ModelIr, PositionSpec, StateKind, StateRequirement, Topology,
 };
 use infer_model_recipes::block_residual::lower;
 use infer_spi::{ImportedModel, ModelProvider, ProviderMetadata, SPI_VERSION};
@@ -57,6 +59,12 @@ struct TextConfig {
     mlp_up_softcap: f32,
     final_logit_softcapping: f32,
     route_scale: f32,
+    /// Row order of the stored fused gate-up experts; GGUF stores them in halves.
+    #[serde(default)]
+    gate_up_rows: GateUpRows,
+    /// Grouping of the stored message queries; GGUF stores one tensor per looped layer.
+    #[serde(default)]
+    message_queries: MessageQueries,
     sconv_kernel_size: usize,
     n_layers_per_attn_res_block: usize,
     n_routed_experts: usize,
@@ -193,6 +201,8 @@ const fn topology(text: &TextConfig) -> BlockResidual {
         expert_softcaps: [text.mlp_gate_softcap, text.mlp_up_softcap],
         logit_softcap: text.final_logit_softcapping,
         route_scale: text.route_scale,
+        gate_up_rows: text.gate_up_rows,
+        message_queries: text.message_queries,
     }
 }
 
@@ -269,6 +279,10 @@ impl ModelProvider for InklingProvider {
     }
     fn anchor_slot(&self) -> &'static str {
         "embed.weight"
+    }
+    fn padded_rows(&self, slot: &str) -> bool {
+        // Both vocabulary tables are stored rounded up past the real vocabulary.
+        slot == "embed.weight" || slot == "unembed.weight"
     }
 }
 

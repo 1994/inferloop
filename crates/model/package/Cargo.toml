@@ -46,6 +46,9 @@ name = "gguf-config"
 name = "gguf-package"
 
 [[example]]
+name = "gguf-slots"
+
+[[example]]
 name = "gguf-vision"
 
 [[example]]

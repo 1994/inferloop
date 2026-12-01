@@ -69,7 +69,7 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 | K3 拓扑 | provider 生成 48 次层应用的完整图（BF16/F32 权重，专家暂用参考路径） | 图在真实权重上逐节点执行（`tools/fixtures/check-dataflow-graph.py`，NVFP4/MXFP8 专家按需反量化），与 llama.cpp `Q8_0` 的 greedy token 一致（K3：5 个提示各 8/8） |
 | K4 CUDA 算子 | 相对偏置 + sink 注意力（prefill、decode、分页、滑窗）、DepthMix、HeadClip、动态卷积、Softcap、sigmoid 选路 | 各 kernel 对独立参考通过，含尾块、窗口边界与 sink；`make test-cuda` 通过 |
 | K5 量化与服务 | NVFP4 专家、MXFP8 专家、状态报价、prefix 兼容性 | 端到端 logits 对 llama.cpp `Q8_0` 与 HF 参考在声明容差内，64 token greedy 一致；C1/C8 服务稳定、资源报价与实际分配一致 |
-| K6 GGUF | `inkling2-loop` 适配器：配置合成与张量名映射 | 同一提示在 HF 与 GGUF 制品上走同一条执行路径；GGUF `Q8_0` 对 llama.cpp 对照通过 |
+| K6 GGUF | `inkling2_loop` 适配器：配置合成与张量名映射 | 同一提示在 HF 与 GGUF 制品上走同一条执行路径；GGUF `Q8_0` 对 llama.cpp 对照通过（K6 宿主侧：704 个张量全部映射、6800 个槽全部绑定；同一 `Q8_0` 权重上逐节点执行与 llama.cpp greedy 5×8/8；分词与 llama.cpp 5/5、与 HF 3/3） |
 | K7 扩展 | 视觉塔、MTP 草稿 | 各自单列方案 |
 
 性能在 K5 之后按[性能基线方案](../performance/baseline.md)对 llama.cpp/vLLM 建立 C1/C8 对照；接入阶段只要求
@@ -89,3 +89,10 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 | CUDA 的注意力与选路代码按字段穷举解构 `TensorOp::Attention` / `MoeRoute`（约 20 处），新字段要逐处补 `..` | 归属正确（backend 自己的 lowering），但说明这些路径默认「看到的就是能算的」 | 加载期 `check_kernel_geometry` 先拒绝 bias/sink/sigmoid，再由各处 `..` 忽略；MoE capture 只匹配 `Softmax`，其余落到显式错误；Metal 原有 `_ => {}` 兜底改为显式拒绝新算子（K2） |
 | `graph(&ModelIr)` 只拿得到 `ModelIr`，而 Inkling 的拓扑参数（循环、block 大小、截断阈值、softcap、对数缩放）不在其中 | IR 缺陷：`ModelIr` 只描述「每层一个 mixer + 一个 FFN」的残差流 | `ModelIr.topology: Option<Topology>`，`Topology::BlockResidual` 按结构命名、不含模型名；serde 默认 `None`，现有模型不变（K3） |
 | 同一权重槽被循环的三遍引用时，`DataflowGraph::validate` 报重复槽 | recipe 的问题，不是 IR：一个槽本来就该是一个张量 | `Builder::weight` 按槽去重并校验形状一致；IR 规则不变（K3） |
+| llama.cpp 把滑窗层的静态卷积与全局层动态卷积的静态核存成同一个名字，适配器只看张量名和形状分不开 | GGUF 平台契约缺口：`GgufArchitecture::tensor` 拿不到元数据 | `tensor` 增加 `text: &Metadata` 参数，三个已有适配器不受影响（K6） |
+| llama.cpp 转置了相对偏置库、把动态卷积静态核存成 `flip(0).T` | 存储格式差异，归 GGUF 适配器 | `ValueTransform` 增加 `Transposed`/`FlippedTransposed`（带形状），`undo` 改为可失败；只用于读回时解码成 F32 的浮点张量（K6） |
+| 融合 gate-up 专家的行序（HF 交错、GGUF 前后两半）和 message query 的分组（HF 两个 `[24,H]`、GGUF 每层 `[4,H]`）不同 | 权重布局是模型语义的一部分，与 `ValueHeadOrder` 同类 | `BlockResidual.gate_up_rows` / `message_queries` 记录存储布局，recipe 按存储方式切分或混合，加载器不搬数据（K6） |
+| 词表张量按对齐补齐到 201024 行，模型只有 200058 | 包层缺口：绑定只认整张量 | SPI `ModelProvider::padded_rows`；HF 与 GGUF 都绑定前导行视图，嵌入按行读取也接受这种视图（K6） |
+| GGUF 包里没有专家库视图，也读不了张量的一段 | 包层缺口：GGUF 此前没有 MoE | `{p}.experts.{e}.{bank}` 在两种格式下都绑定堆叠库中专家 `e` 的视图；`GgufFile::read_range` + `GgufPackage::block_range` 按块边界读一段（K6） |
+| GGUF 分词器把 Qwen 的 NFC 归一化和合并规则当成所有 BPE 的默认 | GGUF 平台的隐含假设 | 预分词器按 `tokenizer.ggml.pre` 带出切分、是否 NFC、`ignore_merges`；`inkling2` 用 GPT-4o 切分、无归一化、忽略合并（K6） |
+| `open_auto` 遇到同目录 mmproj 一律附加，不接受视觉的架构因此打不开 | 平台行为过宽 | 只在架构接受视觉时附加，否则按纯文本打开；显式 `open_with_vision` 仍然拒绝（K6） |
