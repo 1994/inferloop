@@ -98,6 +98,11 @@ CUDA 的 resident 路径（约 43k 行）深度绑定图捕获与 slot pool，�
 
 G 系列建平台层，M 系列是 Metal 的 kernel 与功能。每项一个 PR，验收写在行内。
 
+执行顺序：M0 → G0 → M1 → G7+M10 → G1 → G2 → M3 → M12 → G3+M2 → G4+M5 → M4 → M6 → G5+M7 → G8 → 其余。
+权重量化提前到批处理之前：Mac 上 decode 受带宽限制，4bit 权重读取的字节约为 BF16 的 1/3.5，同等内存能装下更大的模型，
+而 Mac 上的现成模型基本是 GGUF 或 MLX 4bit。推测解码先做 MTP（无需额外草稿模型内存），依赖多行 decode（M3/M5）、
+GDN 状态回滚（[R1](../speculation/state-replay.md)）与编排进平台层（G8）。
+
 | 优先级 · 编号 | 内容 | 依赖 | 验收 |
 |---|---|---|---|
 | P0 · M0 | `benchmark` 走与 `serve` 相同的自动配置（2B 可测）；op trace 热路径改为不分配的紧凑记录，读取时再还原；去掉每步 `format!` label | 无 | 2B 可加载生成；Metal 测试通过 |
@@ -113,9 +118,9 @@ G 系列建平台层，M 系列是 Metal 的 kernel 与功能。每项一个 PR�
 | P1 · G5 + M7 | **流水深度 2**：执行器层面的双缓冲 scratch 与重叠 encode；设备只提供 fence | G1 | 取消/排空/跨 owner 测试；CPU encode 占比报告 |
 | P2 · G6 + M8 | **融合**：compiler 产出融合算子，CUDA 的发现逻辑迁入；Metal 注册对应 kernel | G0、M1 | dispatch 数与 TPOT 报告；CUDA 不回退 |
 | P2 · M9 | **半精度激活与 KV**（BF16/F16；M1/M2 没有原生 BF16 时用 F16） | M3、G4 | 64 题质量门；KV 容量翻倍；TPOT |
-| P2 · G7 + M10 | **权重编码**：`WeightEncoding` 进平台层；Metal 实现 GGUF Q8_0、Q4_0、Q4_K 的 GEMV/GEMM | G2 | 对参考与 llama.cpp 对照；同一 GGUF 文件与 llama.cpp Metal 比较 |
+| P1 · G7 + M10 | **权重编码**：`WeightEncoding` 进平台层；Metal 实现 GGUF Q8_0、Q4_0、Q4_K 的 GEMV/GEMM | G2 | 对参考与 llama.cpp 对照；同一 GGUF 文件与 llama.cpp Metal 比较 |
 | P2 · M11 | **encode 开销与零拷贝加载**：indirect command buffer 回放（经 `Device` 图能力）；`newBufferWithBytesNoCopy` 映射权重 | G1 | 每步 CPU encode 时间、冷启动与峰值内存 |
-| P3 · M12 | MLX 仿射分组量化格式（复用 M10 kernel） | G7 | mlx-community 包对 MLX 输出对照 |
+| P1 · M12 | MLX 仿射分组量化格式（复用 M10 kernel；MLX 包检测与加载） | G7 | mlx-community 包对 MLX 输出对照 |
 | P3 · G8 | 投机编排迁入平台层，Metal 接入 MTP | G3、G4 | 按 SPI 方案验收 |
 | P3 · G9 | 视觉编码器图化，Metal 接入 | G6 | 按视觉方案验收 |
 | P3 · G10 | Tuning 协议迁入平台层；CUDA 执行器按叶子迁入 `infer-executor` | G1 | 每次迁移删除对应 CUDA 实现，CUDA 性能不回退 |
@@ -152,7 +157,7 @@ Apple GPU 的分层远少于 CUDA：一家厂商、统一内存、M1 起都有 `
 
 | 编号 | 状态 |
 |---|---|
-| M0 | PR 进行中 |
+| M0 | PR #329（另删除 Metal 未实现的 MLX 格式声明） |
 | G0 | 待做 |
 
 ## 8. 复现命令
