@@ -1,8 +1,13 @@
-# Metal 后端追赶计划
+# Metal 后端追赶与 backend 填空化
 
-状态：**方案**（2026-12-01）。目标：让 Metal 在 Apple Silicon 上成为可用于服务的后端，先追上同机
-llama.cpp Metal 的单流性能，再补齐跨序列批处理与 GGUF 量化。凡是 CUDA 后端里与设备无关的语义，
-先提到平台层，Metal 只实现 kernel 与设备资源，不复制第二份逻辑。
+状态：**方案**（2026-12-01）。两个目标，按这个顺序成立：
+
+1. **新增 backend 是填空题。** 一个新后端（Metal 的重建、将来的 ROCm）只需要实现设备原语和按 ABI 写的 kernel；
+   执行器、批布局、KV、采样、投机编排、准入报价、并发推导、tuning 协议、一致性测试全部由平台层提供一次。
+2. **Metal 追上来。** 以 Metal 作为这套平台层的第一个实现者补齐功能，再追同机 llama.cpp Metal 的性能。
+
+Metal 是平台层的第一个实现者，而不是 CUDA：Metal 执行器只有约 2.5k 行，和平台层要提供的东西形状一致；
+CUDA 的 resident 路径（约 43k 行）深度绑定图捕获与 slot pool，在平台层成形后按叶子逐步迁入。
 
 ## 1. 现状
 
@@ -14,16 +19,18 @@ llama.cpp Metal 的单流性能，再补齐跨序列批处理与 GGUF 量化。�
 | 批处理 | `encode_batch` 按 task 逐个 encode，每个序列各读一遍全部权重 | slot pool 与跨序列 GEMV/GEMM |
 | 执行 | 每节点一次 dispatch；compute flight 深度 1；整份 logits 回读到主机采样 | 设备驻留图回放、设备端 greedy、非阻塞 submit/poll |
 | 调优与画像 | 无 `execution_profile`，无 tuning，只有 command buffer 级 GPU 时间 | roofline 并发推导、加载期 tuning、逐节点设备计时 |
+| 平台层共享 | `backend/api` + `kernel-api` 合计约 900 行：提交描述符、batch arena、kernel registry、attention 描述 | 同左；其余全部在各自后端 |
 
 ### 1.1 基线（M4，10 核 GPU，16 GB；release；2026-12-01；单次运行，作为量级参考）
 
-| 模型 | 负载 | 结果 |
-|---|---|---|
-| Qwen3-0.6B BF16 | C1，输入 128 / 输出 32 | TTFT 6.79 s，max TPOT 147 ms，2.9 tok/s |
-| Qwen3.5-2B BF16 | C1，输入 128 / 输出 32 | 加载失败：`dataflow scratch exceeds program workspace budget` |
+| 模型 | 负载 | TTFT | max TPOT |
+|---|---|---|---|
+| Qwen3-0.6B BF16 | C1，输入 128 / 输出 32 | 6.49–6.79 s | 137–147 ms |
+| Qwen3.5-2B BF16 | C1，输入 128 / 输出 32 | 19.36 s | 212 ms |
 
-0.6B 的权重约 1.2 GB，按 M4 约 120 GB/s 的带宽，decode 的带宽下限约 10 ms/token。现状比下限慢约 15 倍，
-prefill 更慢（约 19 tok/s）。命令见第 7 节。
+0.6B 的权重约 1.2 GB，按 M4 约 120 GB/s 的带宽，decode 的带宽下限约 10 ms/token，现状慢约 15 倍；2B 的下限约 36 ms。
+命令见第 8 节。2B 起初无法测量：`benchmark` 不走 `serve` 的自动配置，用了 1 MiB 的默认 workspace，
+放不下 248K 词表的一行 F32 logits（M0 已修）。
 
 ### 1.2 代码中的直接原因
 
@@ -34,86 +41,121 @@ prefill 更慢（约 19 tok/s）。命令见第 7 节。
 | `kernels.metal` `linear_prefill` | 4×4 标量 tile，没有用 `simdgroup_matrix` |
 | `kernels.metal` `norm` / `gated_norm` | 一个线程串行归约整行 |
 | `kernels.metal` `delta` | 一个线程负责一个 value head，串行更新 `key_dim × value_dim` 状态 |
-| `executor/forward.rs` `encode_chunk` | 每个 token、每个节点 push 一个 `OpTrace`，并 clone 三个 `Vec` |
-| `executor/execution.rs` | 每步 `format!` 生成 command buffer label |
 | `executor/submission.rs` `encode_batch` | 序列之间没有合批 |
-| `executor/provider.rs` `free_state_bytes` + `support/serving.rs` `program_workspace_limit` | 编译器拿“扣掉 scratch 后的剩余字节”去检查 scratch，scratch 被算了两次，2B 因此加载失败 |
+| `constants.rs` | 绑定槽与 `Params` 布局手工镜像 `kernels.metal`（“must stay in lockstep”），没有机器校验 |
+| `support/serving.rs` `program_workspace_limit` | 拿请求状态的剩余字节当 program workspace 上限，而 Metal 的剩余字节已扣过 scratch，两个预算混在一起（大模型下未触发，G1 中改为 arena 规划） |
 
-## 2. 原则
+## 2. Backend 填空化
 
-- **语义只写一次。** 批布局、融合模式、采样、投机解码编排、roofline 并发、tuning 协议都属于平台层；
-  Metal 与 CUDA 只把共同语义映射到各自的 kernel 和资源。
-- **能力驱动选择。** Metal kernel 通过 `KernelRegistration` 声明 dtype、形状与 GPU family 要求；不支持的
-  能力在编译期报错，不在运行时退回慢路径。
-- **推导优先。** 内存、KV 池、prefill 宽度、并发上限从设备属性（`recommendedMaxWorkingSetSize`、GPU family、
-  核数）与模型推导，再由加载期测量修正；不新增环境变量开关。
-- **对标对象。** 同机 llama.cpp Metal（GGUF）与 MLX 是性能基线，也是 kernel 设计参考（MLX 为 MIT 许可）。
-  不把 MLX 当作执行后端引入：它自带运行时与内存模型，会形成与本引擎并行的第二套 KV、调度与资源契约。
+### 2.1 一个 backend 必须写什么
+
+| 空 | 内容 | Metal 规模估计 | ROCm 对应 |
+|---|---|---|---|
+| **设备原语** `Device` | buffer 分配（device / shared / pinned host 三种驻留）、异步拷贝（H2D、D2H、D2D）、队列提交、fence（poll + 完成回调唤醒 owner）、设备属性（内存、带宽、各 dtype 算力、SIMD 宽度） | 约 600 行（现 `device.rs` 437 行） | `hipMalloc`/`hipHostMalloc`、`hipMemcpyAsync`、`hipStream`、`hipEvent`、`hipDeviceProp` |
+| **可选能力** | 图录制与回放（CUDA graph / HIP graph / Metal indirect command buffer）、时间戳采样 | 约 300 行 | `hipGraph`、`hipEventElapsedTime` |
+| **kernel** | 对平台层定义的每个 kernel ABI，给出一个或多个实现并注册（dtype、编码、形状与能力要求、可调参数） | 每个 ABI 一个 MSL 函数 | HIP C++；CUDA C++ kernel 可 hipify 复用，cuTile 与手写 PTX 不能复用 |
+| **kernel 装载** | 源码/二进制到可启动对象（MSL→pipeline、PTX/cubin、HSACO） | 现有 | `hipModuleLoad` |
+
+除此之外的一切都不该在 backend 里出现。判据：**两个后端会写出语义相同的代码，它就属于平台层。**
+
+### 2.2 平台层提供什么
+
+| 组件 | 职责 | 现在的位置 |
+|---|---|---|
+| **Kernel ABI**（`kernel-api`） | 每个 IR 算子（及融合算子）的规范参数：`#[repr(C)]` 参数块、绑定槽顺序、批布局视图；在 Rust 中定义一次，构建时生成 C 头（`infer_abi.h`）给 MSL / CUDA / HIP 引用。kernel 作者只看这个头 | Metal 手写 `Params` + `constants.rs` 镜像；CUDA 各 kernel 自定义参数 |
+| **批布局** `PackedBatch` | 行 → 序列映射、每行 position、page table 视图、readout 行；scheduler 产出，执行器上传，kernel 只按 ABI 读 | CUDA `resident/slot_batch*`；Metal 无 |
+| **通用执行器**（新 crate `infer-executor`，泛型于 `Device`） | 节点序列化为 kernel 启动、scratch arena（沿用 dataflow lifetime）、权重上传与 repack 流水、序列状态与 `KvPages`、prefix 复用、ticket/fence 完成协议、取消与排空、checkpoint、`StateRecipe` 准入报价、readout 与采样作为普通算子 | Metal `executor/` 与 CUDA `executor/` 各一份 |
+| **图回放策略** | 选择要捕获的几何档位、捕获失效与重捕、报价计入保留内存；设备只提供录制/回放原语 | CUDA `resident/capture*`、`ProgramGeometry` |
+| **并发与几何推导** | roofline：设备速率 × 图的字节与 FLOP → 并发、prefill 宽度、KV 池 | CUDA `loading/concurrency.rs` |
+| **采样语义** | greedy / top-k / top-p / seed 的规范与 CPU 参考；设备 kernel 按 ABI 实现 | CUDA `resident/greedy*`、`workloads/sampling` |
+| **融合 pass**（compiler） | 识别 residual+norm、SwiGLU、QK-norm+RoPE+KV append 等模式，产出融合 IR 算子；后端注册了对应 kernel 才会选用，否则保持未融合形式（这是图的合法形态，不是运行时回退） | CUDA `resident/norm_lowering`、`gated_norm_discovery`、`fusion_batch`、`attention_lowering`、`capture_rope` |
+| **权重编码** `WeightEncoding` | GGUF Q4/Q8/K、FP8 block、NVFP4、MLX 仿射分组的语义与 CPU 参考；backend 声明支持的编码与 repack 目标 | `model/format` + CUDA `loading` |
+| **投机编排** | 草稿、验证、接受、回滚状态机（[SPI](../speculation/spi.md)、[状态重放](../speculation/state-replay.md)） | CUDA `executor/drafter*` |
+| **Tuning 协议** | Trial / Evidence / Protocol / Record 与缓存键（含设备身份）；backend 只声明候选 | CUDA `tuning/search.rs`（已是泛型） |
+| **一致性套件**（新 dev crate `crates/testing/conformance`） | 对任意 `Device` + kernel 集合运行：每个 ABI 对 `reference-ops` 的数值矩阵（尾块、padding、GQA、窗口、mask、各 dtype/编码）；执行器协议（取消、排空、过期/跨 owner ticket、prefix COW、checkpoint）；tiny 包端到端 golden | 散落在各后端测试 |
+
+已经在平台层、保持不变：`PrefixCache<V, M>`、`KvPages`、`StateRecipe`、`ir/device_timing`、CLI 与基准工具。
+
+### 2.3 平台层完成后，新增 ROCm 要做的事
+
+1. `crates/backend/rocm`：实现 `Device`（HIP FFI，约 600–900 行，unsafe 限于此处）与图录制能力。
+2. 按 `infer_abi.h` 写 kernel：从 hipify 后的 CUDA C++ kernel 起步，按 CDNA/RDNA 的 wavefront（64/32）调参；
+   cuTile 与手写 PTX 路径需要重写。
+3. 注册 kernel 与能力；在 `foundation/ir/src/hardware` 加 `rocm.rs`；CLI 加选择 adapter。
+4. 运行一致性套件与基准工具。
+
+不需要写：执行器、批布局、KV/prefix、准入、并发推导、采样、投机、融合识别、tuning 协议、测试矩阵。
+
+### 2.4 设计约束
+
+- **热路径零动态分发。** 执行器对 `Device` 泛型单态化，不用 `dyn Device`；kernel 启动表在加载期解析成数组，按节点下标取用。
+- **ABI 单一来源。** 参数块在 Rust 中定义，C 头由构建生成，CI 校验没有漂移；backend 不手写镜像常量。
+- **按能力选择，不按名称。** 选择 kernel 只看注册的 dtype、编码、形状上限、workspace 与设备能力；没有匹配就在编译期报错。
+- **后端特有优化仍有位置。** 整段子图的 megakernel 作为“融合算子的一个 kernel”注册；CUDA 的 resident 优化因此不必塞进平台层，也不会阻碍平台层。
+- **迁移期间的重复是显式的。** CUDA 在迁入前保留自己的执行器；每迁一块就删掉对应的 CUDA 实现，进度记在第 7 节，不长期并存两份。
 
 ## 3. 任务与优先级
 
-每项一个 PR，验收写在行内。M 系列在 Metal 后端内，L 系列是平台层提取（第 4 节）。
+G 系列建平台层，M 系列是 Metal 的 kernel 与功能。每项一个 PR，验收写在行内。
 
 | 优先级 · 编号 | 内容 | 依赖 | 验收 |
 |---|---|---|---|
-| P0 · M0 | **正确性与热路径清理**：修复 workspace 预算重复计算 scratch（2B 可加载）；`OpTrace` 改为不分配的记录（预分配 ring，按 `OpId` 引用节点 IO，不 clone `Vec`）；去掉每步 `format!` label | 无 | 2B 可加载并生成；0.6B/2B golden 不变；tiny 包 `make test-metal` 通过 |
-| P0 · M1 | **Decode kernel 重写**：GEMV 用 function constant 特化权重格式、向量化 load、一个 simdgroup 算多行；norm/gated norm 改为 threadgroup 归约；decode attention 改为每个 head 一个 simdgroup、online softmax、一遍扫描 | M0 | 独立 CPU 参考对照（含尾块、GQA、滑窗边界）；0.6B C1 TPOT 降到带宽下限的 2 倍以内 |
-| P0 · M2 | **设备端 greedy 与回读**：argmax 在 GPU 上做，只回读 token id；完整 logits 只在请求需要时回读。语义取自 L3 | M0 | greedy 输出逐 token 一致；TPOT 下降并报告 |
-| P1 · M3 | **Prefill GEMM 与 attention**：`simdgroup_matrix` 8×8 MMA 的分块 GEMM；prefill flash attention；prefill chunk 宽度按设备推导 | M1 | 对参考 GEMM/attention 通过；0.6B/2B 的 128/1K token TTFT 报告，对比 llama.cpp |
-| P1 · M4 | **GatedDeltaNet / conv**：delta 按 value 维并行，状态列放寄存器；prefill 用 chunked scan | M1 | 对 `recurrent-delta` fixture 与 2B golden 通过；2B C1 TPOT 报告 |
-| P1 · M5 | **跨序列批处理**：消费 L1 的 `PackedBatch`；GEMV 变为多行 GEMV/小 GEMM；attention 按行读取各自的 position 与 page table；发布 `execution_profile` 的并发建议（L2） | M1、L1、L2 | C1/C4/C8 吞吐与 TPOT 报告，C4 吞吐明显高于 C1；状态不变性测试 |
-| P1 · M6 | **流水深度 2**：scratch 双缓冲，CPU encode 下一步与 GPU 执行重叠；完成协议沿用 ticket/fence | M5 | 取消、排空、跨 owner 拒绝测试；TPOT 中 CPU encode 占比报告 |
-| P2 · M7 | **半精度激活与 KV**：BF16/F16 激活与 KV（数值契约已允许 BF16），`--kv-cache-dtype` 在 Metal 上开放 | M3、M5 | 质量门 64 题与 F32 对照；KV 容量翻倍；TPOT 报告 |
-| P2 · M8 | **融合**：消费 L4 的融合 IR op：residual+norm、SwiGLU、QK-norm+RoPE+KV append | L4、M1 | dispatch 数与 TPOT 报告；golden 不变 |
-| P2 · M9 | **encode 开销**：argument buffer / indirect command buffer 复用每步不变的绑定 | M8 | 每步 CPU encode 时间报告 |
-| P2 · M10 | **零拷贝加载**：safetensors 页对齐区间用 `newBufferWithBytesNoCopy` 直接映射 | M0 | 冷启动时间与峰值内存报告；校验与 hash 不变 |
-| P2 · M11 | **GGUF 量化 GEMV/GEMM**：Q8_0、Q4_0、Q4_K，复用 `model/format` 的块语义与 CPU 参考；编码类型来自 L5 | M1、L5 | 对 CPU 参考与 llama.cpp 输出通过；同 GGUF 文件与 llama.cpp Metal 对比 TPOT/TTFT |
-| P3 · M12 | **MLX 量化格式**：仿射分组量化（weight/scales/biases，4/8 bit，group 32/64）的格式适配器，复用 M11 kernel | M11、L5 | mlx-community 包可加载，对 MLX 输出对照 |
-| P3 · M13 | **MoE、投机解码、视觉** | L6、L7、L8 | 各自单列方案 |
-| P3 · M14 | **设备计时**：`MTLCounterSampleBuffer` 在 dispatch 边界采样，接入 `ir/device_timing` | M1 | 逐节点时间可导出，与 command buffer 总时间一致 |
+| P0 · M0 | `benchmark` 走与 `serve` 相同的自动配置（2B 可测）；op trace 热路径改为不分配的紧凑记录，读取时再还原；去掉每步 `format!` label | 无 | 2B 可加载生成；Metal 测试通过 |
+| P0 · G0 | **Kernel ABI 与 `Device` trait**：在 `kernel-api` 定义现有 14 个算子的参数块与绑定，生成 `infer_abi.h`；在 `backend/api` 定义 `Device`（原语 + 可选图/计时能力）。Metal 改为引用生成头并实现 `Device`，删除手写镜像常量 | M0 | MSL 只 include 生成头；头文件漂移检查进 CI；golden 不变；TPOT 不回退 |
+| P0 · G1 | **通用执行器**：把 Metal `executor/` 中设备无关的部分（序列状态、KV、prefix、ticket/fence、checkpoint、准入、readout、arena）迁到 `infer-executor`，泛型于 `Device`；Metal crate 只剩 FFI、MSL 与注册；同时把 workspace 预算改为 arena 规划 | G0 | Metal 全部测试与 `make test-metal` 通过；Metal crate 不含执行器逻辑；TPOT/TTFT 不回退 |
+| P0 · G2 | **一致性套件**：`crates/testing/conformance`，ABI 数值矩阵 + 执行器协议 + tiny golden；Metal 作为第一个被测后端 | G1 | Metal 通过全部用例；用例数登记进测试清单 |
+| P1 · M1 | **Decode kernel 重写**：GEMV（function constant 特化编码、向量化 load、一个 simdgroup 算多行）、norm 并行归约、decode attention（每个 head 一个 simdgroup、online softmax、一遍扫描） | G0（只依赖 ABI，可与 G1/G2 并行） | 一致性套件通过；0.6B C1 TPOT 降到带宽下限的 2 倍以内 |
+| P1 · G3 + M2 | **设备端采样**：采样语义与 ABI 进平台层，执行器把 readout+采样当算子；Metal 实现 argmax/top-k；CUDA 的 greedy 改为按同一 ABI 注册 | G1 | greedy 逐 token 一致；只回读 token id；CUDA 不回退 |
+| P1 · G4 + M5 | **跨序列批处理**：`PackedBatch` 进 IR/SPI，执行器构建并上传；Metal GEMV 多行化、attention 按行读 position/page table；roofline 并发推导迁入平台层，由 Metal 填设备速率 | G1、M1 | C1/C4/C8 吞吐与 TPOT 报告，C4 吞吐明显高于 C1；状态不变性测试 |
+| P1 · M3 | **Prefill**：`simdgroup_matrix` GEMM 与 flash attention；prefill 宽度由推导给出 | M1、G4 | 一致性套件；128/1K token TTFT，对照 llama.cpp Metal |
+| P1 · M4 | **GatedDeltaNet / conv**：按 value 维并行、状态放寄存器、chunked scan | M1 | 一致性套件；2B golden；2B TPOT |
+| P1 · M6 | **MoE**：`MoeRoute`、`ExpertLinear`、`MoeCombine`、`Scale` 的 Metal kernel（IR 与 CPU 参考已有） | G2 | `qwen-moe-tiny`、`qwen-next-moe-tiny` golden 通过 |
+| P1 · G5 + M7 | **流水深度 2**：执行器层面的双缓冲 scratch 与重叠 encode；设备只提供 fence | G1 | 取消/排空/跨 owner 测试；CPU encode 占比报告 |
+| P2 · G6 + M8 | **融合**：compiler 产出融合算子，CUDA 的发现逻辑迁入；Metal 注册对应 kernel | G0、M1 | dispatch 数与 TPOT 报告；CUDA 不回退 |
+| P2 · M9 | **半精度激活与 KV**（BF16/F16；M1/M2 没有原生 BF16 时用 F16） | M3、G4 | 64 题质量门；KV 容量翻倍；TPOT |
+| P2 · G7 + M10 | **权重编码**：`WeightEncoding` 进平台层；Metal 实现 GGUF Q8_0、Q4_0、Q4_K 的 GEMV/GEMM | G2 | 对参考与 llama.cpp 对照；同一 GGUF 文件与 llama.cpp Metal 比较 |
+| P2 · M11 | **encode 开销与零拷贝加载**：indirect command buffer 回放（经 `Device` 图能力）；`newBufferWithBytesNoCopy` 映射权重 | G1 | 每步 CPU encode 时间、冷启动与峰值内存 |
+| P3 · M12 | MLX 仿射分组量化格式（复用 M10 kernel） | G7 | mlx-community 包对 MLX 输出对照 |
+| P3 · G8 | 投机编排迁入平台层，Metal 接入 MTP | G3、G4 | 按 SPI 方案验收 |
+| P3 · G9 | 视觉编码器图化，Metal 接入 | G6 | 按视觉方案验收 |
+| P3 · G10 | Tuning 协议迁入平台层；CUDA 执行器按叶子迁入 `infer-executor` | G1 | 每次迁移删除对应 CUDA 实现，CUDA 性能不回退 |
 
-M0–M2 完成后，0.6B 单流应接近带宽下限；M3–M6 决定 serving 能力；M7–M11 让 Metal 在同机对标中具备竞争力。
+## 4. 自审
 
-## 4. 平台层提取
+- **为什么先 G0–G2 再补 Metal 功能？** 如果先在 Metal 执行器里写批处理、采样、MoE 编排，这些就是第二份 backend 私有实现，
+  之后还要再抽一次。G0–G2 之后，每个功能的“语义一半”落在平台层，“kernel 一半”落在 Metal，ROCm 直接复用前一半。
+- **为什么 M1 可以与 G1 并行？** kernel 只依赖 ABI（G0），不依赖执行器放在哪里；性能工作不必等重构结束。
+- **为什么让 Metal 先当实现者，而不是从 CUDA 抽？** 从 CUDA 抽会把 slot pool 与图捕获的形状写进平台层；Metal 小而直接，
+  抽出的执行器形状更中性。CUDA 迁入时如果平台层表达不了它的某个需求，那是平台层的缺口，按 G10 补，不在 CUDA 里绕过。
+- **为什么不用 `dyn Device`？** 每步每节点都要启动 kernel，虚调用和无法内联的参数打包会落在热路径上；backend 集合是编译期封闭的，泛型足够。
+- **为什么 ABI 要生成 C 头？** 现在 Metal 的 `constants.rs` 写着“must stay in lockstep with that file”，这类约定靠人维护，
+  到三个后端时必然漂移；生成并校验把它变成编译期事实。
+- **为什么不用 MPS / MPSGraph，也不引入 MLX 作为后端？** 它们表达不了分页 KV、GQA 与 recurrent 状态，会形成半 MPS 半自写的混合路径；
+  MLX 自带运行时与内存模型，等于并行的第二套执行器。两者都只作为性能参照与 kernel 设计参考。
+- **被否决的方案**：给每个后端各写一套批处理/采样（违反“语义只写一次”）；用环境变量切换新旧 kernel（新 kernel 通过一致性套件后直接替换）；
+  为将来的 ROCm 预先加 `Rocm` 变体或 feature（没有消费者，等 ROCm 真正接入时再加）。
 
-| 编号 | 内容 | 现在的位置 | 提取后 |
-|---|---|---|---|
-| L1 | **批布局契约** `PackedBatch`：行到序列的映射、每行 position、page table 视图、readout 行 | CUDA `resident/slot_batch*`、`slot_*` | IR/SPI 描述符；scheduler 产出、backend 消费 |
-| L2 | **Roofline 并发推导** | CUDA `loading/concurrency.rs`（算法与设备无关，只读速率与图） | 设备速率进入 `DeviceCapabilities`（Metal 按 GPU family/核数填写或加载期测量），推导算法共享 |
-| L3 | **设备端采样语义**：greedy/top-k/top-p/seed | CUDA `resident/greedy*`；CPU 采样在 `workloads/sampling` | 语义与 CPU 参考在 workloads/IR，各后端只实现 kernel |
-| L4 | **融合 pass** | CUDA `resident/norm_lowering`、`gated_norm_discovery`、`fusion_batch`、`attention_lowering`、`capture_rope` | compiler 识别模式并产出融合 IR op；后端注册对应 kernel，未注册时编译器保留未融合形式（这是图的合法形态，不是运行时回退） |
-| L5 | **权重编码枚举** `WeightEncoding` | GGUF 块语义在 `model/format`，NVFP4/FP8 绑定在 CUDA `loading` | IR 级枚举，经 `BackendProvider::formats()` 声明，各后端 repack |
-| L6 | **投机解码编排** | CUDA `executor/drafter*`、`drafting.rs` | 草稿/验证/接受/回滚状态机按 [SPI 方案](../speculation/spi.md)、[状态重放](../speculation/state-replay.md) 放到 runtime/SPI |
-| L7 | **视觉编码器图** | CUDA `vision/` | 用 IR 算子表达 patch embed、LayerNorm、GELU、双向 attention |
-| L8 | **Tuning 协议** | CUDA `tuning/search.rs`（Trial/Evidence/Protocol/Record 已经是泛型） | 共享 crate（`kernel-api` 或新的 tuning crate），缓存键含设备身份 |
+## 5. 硬件差异
 
-已经在平台层、无需再动的：`PrefixCache<V, M>`、`KvPages`、`StateRecipe`、`ir/device_timing`。
-
-顺序：L1、L2 随 M5 做，L3 随 M2 做，L4 随 M8 做，L5 随 M11 做；L6–L8 等对应 M 项启动时再做。
-每次提取都在同一 PR 里把 CUDA 改为使用共享实现，不保留两份。
-
-## 5. 自审
-
-- **为什么先做 M0–M2，而不是先做批处理？** 单流离带宽下限差 15 倍，批处理只能摊薄权重读取，摊不掉
-  attention、norm 与 CPU 侧的低效；先把单行 kernel 做对，M5 的多行 kernel 也建立在它上面。
-- **为什么 L1 不在 M1 之前？** M1 不需要跨序列布局；先定 `PackedBatch` 而没有第二个消费者，容易定成 CUDA 的形状。
-  等到 M5 时 Metal 是第二个真实消费者，接口才能被检验。
-- **为什么不用 MPS / MPSGraph？** MPS 的矩阵乘可用于 prefill，但它不能表达分页 KV、GQA 和 recurrent 状态，
-  只会得到一半是 MPS、一半是自写 kernel 的混合路径，且无法和融合共享缓冲布局。先用 `simdgroup_matrix` 自写；
-  如果 M3 的 GEMM 明显落后 MPS，再把 MPS 作为一个可注册的 GEMM kernel 单独评估。
-- **为什么 M7 半精度排在批处理之后？** F32 KV 只在长上下文或高并发时成为瓶颈；先改精度会让 M1–M5 的数值对照多一个变量。
-- **被否决的方案**：引入 MLX 作为后端（第 2 节）；给 Metal 单独写一套批处理或采样逻辑（违反“语义只写一次”）；
-  用环境变量切换新旧 kernel（违反推导优先；新 kernel 通过对照后直接替换）。
+Apple GPU 的分层远少于 CUDA：一家厂商、统一内存、M1 起都有 `simdgroup_matrix`，着色器由系统驱动编译，不需要按架构打包二进制。
+仍需在能力里表达的差异：M1/M2 没有原生 BF16 运算；M5 起 GPU 有矩阵加速单元（经 Metal 4 tensor API 使用，可能需要第二套 GEMM kernel）；
+带宽从约 120 GB/s 到约 800 GB/s 不等，所以并发与宽度必须推导。
 
 ## 6. 验证
 
-- 数值：每个新 kernel 对 `crates/testing/cpu/reference-ops` 的独立标量参考，覆盖尾块、padding、GQA、窗口边界、空/单 token；
-  端到端以 `examples/qwen-hybrid-tiny` golden 与 0.6B/2B 的 greedy 输出对照。
-- 性能：本机 M4 上 Qwen3-0.6B 与 Qwen3.5-2B（BF16），C1 输入 128/输出 32 与输入 1K/输出 128；M5 起加 C4/C8。
+- 数值：一致性套件（G2）是所有 kernel 的准入门；端到端用 `examples/` tiny 包 golden 与 0.6B/2B 的 greedy 输出。
+- 性能：本机 M4 上 Qwen3-0.6B 与 Qwen3.5-2B（BF16），C1 输入 128/输出 32 与输入 1K/输出 128；G4 起加 C4/C8。
   每个性能 PR 报告改前/改后，至少 3 次重复取中位数；M3 起同机对照 llama.cpp Metal。
 - 门禁：`cargo fmt --all --check`、`make check-rust`、`make test-metal`。大模型与长矩阵不进日常迭代。
 
-## 7. 复现命令
+## 7. 进度
+
+| 编号 | 状态 |
+|---|---|
+| M0 | PR 进行中 |
+| G0 | 待做 |
+
+## 8. 复现命令
 
 ```bash
 cargo build --release -p infer-cli --no-default-features
@@ -124,9 +166,3 @@ cargo build --release -p infer-cli --no-default-features
 ```
 
 模型从 GPU 主机 `~/models/Qwen3-0.6B`、`~/models/Qwen3.5-2B` 拷贝到本机 `~/models/`。
-
-## 8. 进度
-
-| 编号 | 状态 |
-|---|---|
-| M0 | 待做 |
