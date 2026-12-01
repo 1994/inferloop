@@ -89,7 +89,6 @@ impl MetalBackend {
         self.prepare_submission(program, step, tasks)?;
         autoreleasepool(|| {
             let command = self.gpu.queue.new_command_buffer().to_owned();
-            command.set_label(&format!("infer-step-{}", step.id));
             let undo = self.begin_encoding(tasks)?;
             let encoded = match self.encode_batch(&command, program, step, tasks) {
                 Ok(encoded) => encoded,

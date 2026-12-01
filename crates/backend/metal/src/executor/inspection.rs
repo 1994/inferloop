@@ -46,9 +46,29 @@ impl MetalBackend {
             kv_cache: Some(cache),
         }
     }
+    /// Recent op encodings, oldest first, joined with their graph nodes' tensors.
     #[must_use]
-    pub const fn traces(&self) -> &VecDeque<OpTrace> {
-        &self.traces
+    pub fn traces(&self) -> Vec<OpTrace> {
+        self.traces
+            .iter()
+            .filter_map(|op| {
+                let node = self.graph.nodes.get(op.node)?;
+                Some(OpTrace {
+                    request: op.request,
+                    step: op.step,
+                    state: op.state,
+                    op: node.id,
+                    kernel: op.kernel,
+                    position: op.position,
+                    token_count: op.token_count,
+                    elapsed_ns: op.elapsed_ns,
+                    timestamp_ns: op.timestamp_ns,
+                    inputs: node.inputs.clone(),
+                    outputs: node.outputs.clone(),
+                    states: node.states.clone(),
+                })
+            })
+            .collect()
     }
     #[must_use]
     pub const fn layer_probes(&self) -> &VecDeque<LayerProbe> {
@@ -92,7 +112,7 @@ impl MetalBackend {
             "traceEvents":self.commands.iter().map(|t|serde_json::json!({"name":format!("step:{}",t.step),
                 "ph":"X","cat":"metal_gpu_command","pid":1,"tid":1,
                 "ts":t.gpu_start_ns.saturating_sub(first) as f64/NANOS_PER_MICROSECOND_F64,"dur":t.gpu_duration_ns as f64/NANOS_PER_MICROSECOND_F64,"args":t})).collect::<Vec<_>>(),
-            "op_encoding":self.traces,"inspection":self.inspect(),"device":self.device_name(),
+            "op_encoding":self.traces(),"inspection":self.inspect(),"device":self.device_name(),
             "weight_load":self.load_plan,"execution_layout":{"prefill_chunk_tokens":self.config.prefill_chunk_tokens,
                 "scratch_bytes":self.scratch_bytes,"compute_dtype":"F32","device_depth":1}})
     }
