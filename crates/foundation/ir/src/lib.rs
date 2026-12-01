@@ -12,6 +12,7 @@ mod request;
 mod scheduling;
 mod state_recipe;
 mod tokens;
+mod topology;
 mod workload;
 pub use dataflow::{
     BufferLifetime, DataflowGraph, LogScale, RelativeBias, RouteScoring, TensorNode, TensorOp,
@@ -57,6 +58,7 @@ pub use scheduling::{
     SchedulerConfig, SelectionEvidence, SelectionReason, TenantQuota, TimingSource,
 };
 pub use tokens::{ExecutionInput, OutputReadout, TokenBuffer, TokenSpan};
+pub use topology::{Application, BlockResidual, Loop, Topology};
 pub use workload::{
     DecisionAnswer, DecisionQuestion, DecisionReadout, DecisionSchema, FeaturePlan, Pooling,
     RankedDocument, SpeculationPlan, Workload, WorkloadOutput, WorkloadPlan,

@@ -64,7 +64,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 14,
-      "tests": 19
+      "tests": 21
     },
     "kernel-api": {
       "benches": 0,
@@ -93,7 +93,7 @@
     "package": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 171,
+      "src_near": 172,
       "tests": 45
     },
     "quality": {
@@ -332,11 +332,11 @@
     }
   ],
   "totals": {
-    "all": 1451,
+    "all": 1454,
     "benches": 0,
-    "src": 1128,
+    "src": 1129,
     "src_inline": 0,
-    "src_near": 1128,
-    "tests": 323
+    "src_near": 1129,
+    "tests": 325
   }
 }

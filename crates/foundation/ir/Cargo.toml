@@ -18,6 +18,10 @@ name = "operators"
 path = "tests/operators.rs"
 
 [[test]]
+name = "topology"
+path = "tests/topology.rs"
+
+[[test]]
 name = "position"
 path = "tests/position.rs"
 

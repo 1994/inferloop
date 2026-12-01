@@ -131,19 +131,18 @@ pub fn execute(
         TensorOp::MediaFeature { .. } => one(inputs[0].to_vec()),
         TensorOp::Silu => one(inputs[0].iter().map(|x| silu(*x)).collect()),
         TensorOp::Sigmoid => one(inputs[0].iter().map(|x| sigmoid(*x)).collect()),
-        TensorOp::Multiply | TensorOp::Add => {
+        TensorOp::Concat => one(inputs.concat()),
+        TensorOp::Multiply | TensorOp::Add | TensorOp::Subtract => {
             if inputs[0].len() != inputs[1].len() {
                 return Err(Error::invalid("elementwise dimensions"));
             }
             one(inputs[0]
                 .iter()
                 .zip(inputs[1])
-                .map(|(a, b)| {
-                    if matches!(op, TensorOp::Add) {
-                        a + b
-                    } else {
-                        a * b
-                    }
+                .map(|(a, b)| match op {
+                    TensorOp::Add => a + b,
+                    TensorOp::Subtract => a - b,
+                    _ => a * b,
                 })
                 .collect())
         }

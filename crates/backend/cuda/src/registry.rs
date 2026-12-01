@@ -80,7 +80,7 @@ const fn lowering(operation: Operation) -> (&'static str, &'static str) {
         }
         Operation::TokenEmbedding => ("capture.rs", "Capture::embedding"),
         Operation::Split => ("capture.rs", "Capture::record_split"),
-        // The last five are not registered above: `Capture::operation` refuses them until their
+        // The last seven are not registered above: `Capture::operation` refuses them until their
         // kernels land.
         Operation::Silu
         | Operation::Sigmoid
@@ -93,6 +93,8 @@ const fn lowering(operation: Operation) -> (&'static str, &'static str) {
         | Operation::DepthMix
         | Operation::HeadClip
         | Operation::UnitNorm
-        | Operation::Softcap => ("capture.rs", "Capture::operation"),
+        | Operation::Softcap
+        | Operation::Concat
+        | Operation::Subtract => ("capture.rs", "Capture::operation"),
     }
 }

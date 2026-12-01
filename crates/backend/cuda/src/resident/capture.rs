@@ -325,7 +325,9 @@ impl Capture<'_> {
             | TensorOp::DepthMix { .. }
             | TensorOp::HeadClip { .. }
             | TensorOp::UnitNorm { .. }
-            | TensorOp::Softcap { .. } => return Err(unrecorded(&node.op)),
+            | TensorOp::Softcap { .. }
+            | TensorOp::Concat
+            | TensorOp::Subtract => return Err(unrecorded(&node.op)),
         }
         Ok(())
     }

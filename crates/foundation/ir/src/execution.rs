@@ -53,6 +53,8 @@ pub enum Operation {
     HeadClip,
     UnitNorm,
     Softcap,
+    Concat,
+    Subtract,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationIr {
