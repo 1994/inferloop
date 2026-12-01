@@ -9,14 +9,18 @@
 use crate::decoder::Builder;
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{
-    Application, BlockResidual, DataflowGraph, FeedForward, Mixer, ModelIr, PositionSpec,
-    RelativeBias, RouteScoring, StateKind, TensorOp, TensorStorage, Topology,
+    Application, BlockResidual, DataflowGraph, FeedForward, GateUpRows, MessageQueries, Mixer,
+    ModelIr, PositionSpec, RelativeBias, RouteScoring, StateKind, TensorOp, TensorStorage,
+    Topology,
 };
+use std::ops::Range;
 
 /// The residual mixes scale their sources to unit RMS with this fixed epsilon.
 const DEPTH_MIX_EPSILON: f32 = 1e-6;
-/// Message queries per looped layer: query, MLP (first tensor) and key, value (second tensor).
+/// Message queries per looped layer in each stacked tensor: query and MLP, or key and value.
 const MESSAGES_PER_TENSOR: usize = 2;
+/// Message queries per looped layer: query, key, value and MLP.
+const MESSAGES_PER_LAYER: usize = 4;
 /// Attention inputs: query, key and value; a global layer mixes one per input.
 const ATTENTION_INPUTS: usize = 3;
 
@@ -103,7 +107,7 @@ impl Recipe<'_> {
                         .to_vec();
                     previous.push(x);
                     self.b.layer = Some(index);
-                    messages = self.messages(&previous, looped.end - looped.start)?;
+                    messages = self.messages(&previous, looped.start..looped.end)?;
                     (x, blocks) = (start_x, start_blocks);
                 }
             }
@@ -168,19 +172,38 @@ impl Recipe<'_> {
     }
 
     /// Every looped layer's messages for the next pass, from the previous pass's blocks and output.
-    fn messages(&mut self, previous: &[TensorId], layers: usize) -> Result<Vec<Messages>> {
-        let shape = vec![mul(layers, MESSAGES_PER_TENSOR)?, self.hidden];
-        let query_mlp =
-            self.depth_mix("middle_cycle_cross_pass_queries", shape.clone(), previous)?;
-        let key_value = self.depth_mix("middle_cycle_cross_pass_kv_queries", shape, previous)?;
-        Ok((0..layers)
-            .map(|layer| Messages {
-                query: query_mlp[2 * layer],
-                mlp: query_mlp[2 * layer + 1],
-                key: key_value[2 * layer],
-                value: key_value[2 * layer + 1],
-            })
-            .collect())
+    fn messages(&mut self, previous: &[TensorId], layers: Range<usize>) -> Result<Vec<Messages>> {
+        let hidden = self.hidden;
+        match self.topology.message_queries {
+            MessageQueries::Stacked => {
+                let shape = vec![mul(layers.len(), MESSAGES_PER_TENSOR)?, hidden];
+                let query_mlp =
+                    self.depth_mix("middle_cycle_cross_pass_queries", shape.clone(), previous)?;
+                let key_value =
+                    self.depth_mix("middle_cycle_cross_pass_kv_queries", shape, previous)?;
+                Ok((0..layers.len())
+                    .map(|layer| Messages {
+                        query: query_mlp[2 * layer],
+                        mlp: query_mlp[2 * layer + 1],
+                        key: key_value[2 * layer],
+                        value: key_value[2 * layer + 1],
+                    })
+                    .collect())
+            }
+            MessageQueries::PerLayer => layers
+                .map(|layer| {
+                    let slot = format!("layers.{layer}.message_queries");
+                    let mixes =
+                        self.depth_mix(&slot, vec![MESSAGES_PER_LAYER, hidden], previous)?;
+                    Ok(Messages {
+                        query: mixes[0],
+                        key: mixes[1],
+                        value: mixes[2],
+                        mlp: mixes[3],
+                    })
+                })
+                .collect(),
+        }
     }
 
     /// `(1 - forget) * x + gain * message`, with both gates `tanh` of projections of a rank-r
@@ -539,8 +562,8 @@ impl Recipe<'_> {
             .linear(gated, format!("{attn}.wo_ud.weight"), query_width, hidden)
     }
 
-    /// Sigmoid-routed experts with softcapped `SwiGLU`; gate and up rows are interleaved in the
-    /// stored `w13` bank, so one projection and a pairwise split serve both.
+    /// Sigmoid-routed experts with softcapped `SwiGLU`; one projection over the stored fused
+    /// `w13` bank and a split in its stored row order serve both gate and up.
     fn experts(&mut self, prefix: &str, x: TensorId) -> Result<TensorId> {
         let FeedForward::Moe {
             experts,
@@ -579,11 +602,13 @@ impl Recipe<'_> {
             (experts, active),
             false,
         )?;
+        // Interleaved rows pair each gate with its up row; halves stack every expert's gates first.
+        let (widths, heads) = match self.topology.gate_up_rows {
+            GateUpRows::Interleaved => (vec![1, 1], pairs),
+            GateUpRows::Halves => (vec![intermediate, intermediate], active),
+        };
         let split = self.b.node(
-            TensorOp::Split {
-                widths: vec![1, 1],
-                heads: pairs,
-            },
+            TensorOp::Split { widths, heads },
             vec![gate_up],
             &[pairs, pairs],
             vec![],

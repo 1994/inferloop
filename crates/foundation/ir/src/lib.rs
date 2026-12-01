@@ -58,7 +58,7 @@ pub use scheduling::{
     SchedulerConfig, SelectionEvidence, SelectionReason, TenantQuota, TimingSource,
 };
 pub use tokens::{ExecutionInput, OutputReadout, TokenBuffer, TokenSpan};
-pub use topology::{Application, BlockResidual, Loop, Topology};
+pub use topology::{Application, BlockResidual, GateUpRows, Loop, MessageQueries, Topology};
 pub use workload::{
     DecisionAnswer, DecisionQuestion, DecisionReadout, DecisionSchema, FeaturePlan, Pooling,
     RankedDocument, SpeculationPlan, Workload, WorkloadOutput, WorkloadPlan,

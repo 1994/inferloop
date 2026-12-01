@@ -1,5 +1,5 @@
 //! Block-residual topology: the executed layer applications and what a valid one requires.
-use infer_ir::{Application, BlockResidual, LogScale, Loop};
+use infer_ir::{Application, BlockResidual, GateUpRows, LogScale, Loop, MessageQueries};
 
 const fn published() -> BlockResidual {
     BlockResidual {
@@ -22,6 +22,8 @@ const fn published() -> BlockResidual {
         expert_softcaps: [4.0, 25.0],
         logit_softcap: 30.0,
         route_scale: 8.0,
+        gate_up_rows: GateUpRows::Interleaved,
+        message_queries: MessageQueries::Stacked,
     }
 }
 

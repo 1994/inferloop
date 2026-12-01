@@ -11,6 +11,11 @@ prompt, whether the greedy tokens agree and how far the reference's top log-prob
 
     python3 tools/fixtures/check-dataflow-graph.py --graph graph.json --checkpoint <dir> \\
         --prefix model.llm. --reference llamacpp-q8_0-reference.json --tokens 8
+
+A GGUF package reads through the slot map `cargo run -p infer-models --example gguf-slots` writes
+(`--gguf model.gguf --slots slots.json`, with llama.cpp's `gguf-py` importable): stored tensors are
+dequantized with llama.cpp's own decoder and the adapter's layout transforms are undone, so the
+graph runs on exactly the weights the GGUF reference used.
 """
 
 import argparse
@@ -70,6 +75,48 @@ class Weights:
             values = weight.float().view(*scale.shape, 32)
             values = values * torch.exp2(scale.float() - 127)[..., None]
         return values.reshape(weight.shape[0], -1)
+
+
+class GgufWeights:
+    """Slot -> float32 tensor from a GGUF file through the adapter's slot map."""
+
+    def __init__(self, path: Path, slots: dict, prefix: str, device: str) -> None:
+        import gguf
+
+        self.gguf, self.slots, self.prefix, self.device = gguf, slots, prefix, device
+        self.tensors = {tensor.name: tensor for tensor in gguf.GGUFReader(str(path)).tensors}
+        self.cache = {}
+
+    def decode(self, name: str, index: int | None = None) -> torch.Tensor:
+        tensor = self.tensors[name]
+        data = tensor.data if index is None else tensor.data[index]
+        values = self.gguf.quants.dequantize(data, tensor.tensor_type)
+        return torch.from_numpy(values.astype("float32")).to(self.device)
+
+    def dense(self, slot: str, shape: list[int]) -> torch.Tensor:
+        if slot not in self.cache:
+            meta = self.slots[self.prefix + slot]
+            values = self.decode(meta["source"]).reshape(-1)
+            transform = meta["transform"]
+            if transform:
+                rows, columns = transform["rows"], transform["columns"]
+                stored = values.view(columns, rows)
+                if transform["kind"] == "transposed":
+                    values = stored.T
+                elif transform["kind"] == "flipped_transposed":
+                    values = stored.T.flip(0)
+                else:
+                    raise SystemExit(f"{slot}: transform {transform['kind']} is not checked here")
+            values = values.reshape(meta["shape"])
+            if list(values.shape) != shape:
+                values = values[: shape[0]]  # padded vocabulary tables bind their leading rows
+            self.cache[slot] = values.reshape(shape).contiguous()
+        return self.cache[slot]
+
+    def expert(self, slot: str, expert: int) -> torch.Tensor:
+        head, rest = slot.rsplit(".experts.", 1)
+        bank = self.slots[f"{self.prefix}{head}.experts.{rest.split('.', 1)[1]}"]
+        return self.decode(bank["source"], expert).reshape(bank["shape"][1], -1)
 
 
 def unit_rms(x: torch.Tensor, width: int, epsilon: float) -> torch.Tensor:
@@ -239,7 +286,9 @@ class Graph:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--graph", required=True, type=Path)
-    parser.add_argument("--checkpoint", required=True, type=Path)
+    parser.add_argument("--checkpoint", type=Path, help="safetensors checkpoint directory")
+    parser.add_argument("--gguf", type=Path, help="GGUF file, read through --slots")
+    parser.add_argument("--slots", type=Path, help="slot map from the gguf-slots example")
     parser.add_argument("--prefix", default="")
     parser.add_argument("--reference", required=True, type=Path)
     parser.add_argument("--tokens", type=int, default=8)
@@ -247,7 +296,11 @@ def main() -> None:
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
     graph = json.loads(args.graph.read_text())
-    weights = Weights(args.checkpoint, args.prefix, args.device)
+    if args.gguf:
+        slots = json.loads(args.slots.read_text())
+        weights = GgufWeights(args.gguf, slots, args.prefix, args.device)
+    else:
+        weights = Weights(args.checkpoint, args.prefix, args.device)
     reference = json.loads(args.reference.read_text())
     report = []
     with torch.no_grad():
