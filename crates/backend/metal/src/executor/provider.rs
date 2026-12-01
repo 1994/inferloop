@@ -13,17 +13,14 @@ use metal::MTLCommandBufferStatus;
 use std::sync::Arc;
 
 impl MetalBackend {
-    /// Checkpoint formats and weight encodings this backend executes.
+    /// Checkpoint formats and weight encodings this backend executes. Only dense storage has
+    /// kernels today; a quantized encoding is declared here when its kernels land.
     pub const FORMATS: infer_ir::BackendFormats = infer_ir::BackendFormats {
         checkpoints: &[
             infer_ir::CheckpointFormat::Safetensors,
             infer_ir::CheckpointFormat::Gguf,
-            infer_ir::CheckpointFormat::Mlx,
         ],
-        encodings: &[
-            infer_ir::ExecutableEncoding::Dense,
-            infer_ir::ExecutableEncoding::MlxAffine,
-        ],
+        encodings: &[infer_ir::ExecutableEncoding::Dense],
     };
 }
 
