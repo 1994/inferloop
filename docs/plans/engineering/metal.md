@@ -157,8 +157,12 @@ Apple GPU 的分层远少于 CUDA：一家厂商、统一内存、M1 起都有 `
 
 | 编号 | 状态 |
 |---|---|
-| M0 | PR #329（另删除 Metal 未实现的 MLX 格式声明） |
-| G0 | 待做 |
+| M0 | PR #329：`benchmark` 走服务配置；op trace 热路径不分配；删除未实现的 MLX 声明 |
+| G0 | PR #330：kernel ABI（`infer_kernel_api::abi`、`NodeArgs::lower`、生成的 `infer_abi.h`） |
+| 平台修复 | PR #332：设备步预算对所有后端生效（Metal 原先逐 token 喂 prompt；0.6B TTFT 6.0 → 0.98 s） |
+| M1 | PR #334：协作式 attention / delta / norm、向量化投影；0.6B TPOT 125 → 15.6 ms，2B 207 → 44 ms，2B TTFT 14.9 → 1.1 s；prefill 与 decode 逐位一致 |
+| G7 + M10 | PR #335：ABI 编码覆盖 GGML 分组整数；Metal 改走共用 `QuantizedPackage`；8 种格式的投影与 embedding。2B Q4_K_M decode 19.4 ms（llama.cpp Metal 17.3 ms），贪心文本与 llama.cpp 一致 |
+| M3 | 下一步：prefill 是剩余主要差距（2B Q4_K_M 128 token：1.05 s 对 llama.cpp 0.14 s） |
 
 ## 8. 复现命令
 
