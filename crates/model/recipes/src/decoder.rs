@@ -350,6 +350,8 @@ impl Builder {
                 kv_heads,
                 head_dim,
                 window: sliding_window,
+                bias: None,
+                sinks: false,
             },
             vec![q, k, vocab_size],
             &[qsize],

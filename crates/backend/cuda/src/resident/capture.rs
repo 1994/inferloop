@@ -321,6 +321,11 @@ impl Capture<'_> {
             TensorOp::Conv { .. } | TensorOp::Delta { .. } | TensorOp::Attention { .. } => {
                 self.record_state(node, output)?;
             }
+            TensorOp::ShortConv { .. }
+            | TensorOp::DepthMix { .. }
+            | TensorOp::HeadClip { .. }
+            | TensorOp::UnitNorm { .. }
+            | TensorOp::Softcap { .. } => return Err(unrecorded(&node.op)),
         }
         Ok(())
     }
@@ -579,3 +584,8 @@ impl Capture<'_> {
 #[cfg(test)]
 #[cfg(feature = "cuda")]
 mod cell_tests;
+
+/// The error for an operator no CUDA kernel records yet.
+fn unrecorded(op: &TensorOp) -> Error {
+    Error::unsupported(format!("CUDA has no {:?} kernel yet", op.operation(false)))
+}

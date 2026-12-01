@@ -80,12 +80,19 @@ const fn lowering(operation: Operation) -> (&'static str, &'static str) {
         }
         Operation::TokenEmbedding => ("capture.rs", "Capture::embedding"),
         Operation::Split => ("capture.rs", "Capture::record_split"),
+        // The last five are not registered above: `Capture::operation` refuses them until their
+        // kernels land.
         Operation::Silu
         | Operation::Sigmoid
         | Operation::Multiply
         | Operation::Residual
         | Operation::Pool
         | Operation::Rank
-        | Operation::Decision => ("capture.rs", "Capture::operation"),
+        | Operation::Decision
+        | Operation::ShortConvolution
+        | Operation::DepthMix
+        | Operation::HeadClip
+        | Operation::UnitNorm
+        | Operation::Softcap => ("capture.rs", "Capture::operation"),
     }
 }

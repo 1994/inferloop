@@ -4,8 +4,9 @@
 //!
 //! The model IR describes the executed layer applications: each pass over the looped layers is
 //! its own mixer with its own KV and convolution states, while the passes share weights. The
-//! execution graph needs operators the IR does not have yet (see
-//! `docs/plans/engineering/inkling2.md`), so [`InklingProvider::graph`] rejects the model by name.
+//! dataflow operators exist; the graph that wires them is stage K3 of
+//! `docs/plans/engineering/inkling2.md`, so until then [`InklingProvider::graph`] rejects the
+//! model by name.
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
     BackboneKind, DType, FeedForward, Head, Mixer, Modality, ModelIr, PositionSpec, StateKind,
@@ -24,9 +25,6 @@ const PROVIDER: ProviderId = ProviderId::from_nonzero(match NonZeroU64::new(3) {
 const MAX_HIDDEN_LAYERS: usize = 1024;
 /// Short convolutions per layer application: keys, values, after attention and after the MLP.
 const CONVOLUTIONS: usize = 4;
-/// What the execution graph still lacks, in the plan's order.
-const MISSING_OPERATORS: &str = "relative-bias attention with sinks, block depth mixing, \
-    per-head L2 clipping, dynamic short convolution, softcap, sigmoid expert routing";
 
 #[derive(Deserialize)]
 struct InklingConfig {
@@ -241,9 +239,10 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
 
 impl ModelProvider for InklingProvider {
     fn graph(&self, _model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
-        Err(Error::unsupported(format!(
-            "Inkling 2 execution needs operators not implemented yet: {MISSING_OPERATORS}"
-        )))
+        Err(Error::unsupported(
+            "the Inkling 2 execution graph (looped layer applications with message gates) is not \
+             built yet",
+        ))
     }
     fn metadata(&self) -> ProviderMetadata {
         ProviderMetadata {

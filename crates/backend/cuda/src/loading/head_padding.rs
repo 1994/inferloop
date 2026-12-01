@@ -285,6 +285,8 @@ fn widen(
         kv_heads,
         head_dim: real,
         window,
+        bias,
+        sinks,
     } = node.op
     else {
         return Err(Error::invariant("attention node"));
@@ -351,6 +353,8 @@ fn widen(
         kv_heads,
         head_dim: stored,
         window,
+        bias,
+        sinks,
     };
     tensors.insert(state);
     record(graph, &tensors, pads, (real, stored), padding)

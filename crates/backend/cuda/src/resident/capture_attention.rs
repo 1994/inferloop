@@ -42,6 +42,7 @@ impl Capture<'_> {
             kv_heads,
             head_dim,
             window,
+            ..
         } = node.op
         else {
             return Err(error("expected attention"));
@@ -155,6 +156,7 @@ impl Capture<'_> {
             kv_heads,
             head_dim,
             window,
+            ..
         } = node.op
         else {
             return Err(error("expected attention"));
@@ -224,6 +226,7 @@ impl Capture<'_> {
             kv_heads,
             head_dim,
             window,
+            ..
         } = node.op
         else {
             return Err(error("expected attention"));

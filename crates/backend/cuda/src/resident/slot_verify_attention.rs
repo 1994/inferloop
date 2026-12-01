@@ -87,6 +87,7 @@ impl BatchBuilder<'_> {
             kv_heads,
             head_dim,
             window,
+            ..
         } = node.op
         else {
             return Err(error("expected attention"));

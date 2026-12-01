@@ -234,6 +234,7 @@ fn prepared_shapes(
                 kv_heads,
                 head_dim,
                 window,
+                ..
             } = node.op
             else {
                 continue;

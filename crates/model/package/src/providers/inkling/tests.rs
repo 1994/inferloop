@@ -127,14 +127,14 @@ fn loop_bounds_off_the_residual_blocks_and_unmodeled_variants_are_rejected() -> 
 }
 
 #[test]
-fn execution_is_rejected_by_name_until_its_operators_exist() -> Result<()> {
+fn execution_is_rejected_by_name_until_its_graph_exists() -> Result<()> {
     let imported = InklingProvider.import(ModelId::ONE, PUBLISHED.as_bytes())?;
     let error = InklingProvider
         .graph(&imported.model)
         .err()
         .ok_or_else(|| Error::invariant("no Inkling graph yet"))?;
     assert_eq!(error.code, infer_core::ErrorCode::Unsupported);
-    assert!(error.message.contains("relative-bias attention"));
+    assert!(error.message.contains("Inkling 2 execution graph"));
     Ok(())
 }
 

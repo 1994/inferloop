@@ -5,6 +5,7 @@
 //! compare against it rather than against a backend.
 
 mod kernels;
+mod mixing;
 
 pub use kernels::{execute as reference_operation, sigmoid};
 
