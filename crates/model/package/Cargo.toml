@@ -37,6 +37,9 @@ regex.workspace = true
 infer-compiler.workspace = true
 
 [[example]]
+name = "config-graph"
+
+[[example]]
 name = "gguf-config"
 
 [[example]]

@@ -40,6 +40,8 @@ pub enum TensorOp {
         widths: Vec<usize>,
         heads: usize,
     },
+    /// The inputs end to end.
+    Concat,
     Rope {
         heads: usize,
         head_dim: usize,
@@ -103,6 +105,8 @@ pub enum TensorOp {
     Multiply,
     Scale,
     Add,
+    /// The first input minus the second.
+    Subtract,
     /// Depthwise causal convolution with a residual: `(conv(x) + x) / sqrt(taps + 1)`, where
     /// `taps` counts the kernel once for static weights and twice when per-token weights are
     /// added. The state holds each channel's previous `kernel - 1` inputs, oldest first.
@@ -170,6 +174,8 @@ impl TensorOp {
             Self::HeadClip { .. } => O::HeadClip,
             Self::UnitNorm { .. } => O::UnitNorm,
             Self::Softcap { .. } => O::Softcap,
+            Self::Concat => O::Concat,
+            Self::Subtract => O::Subtract,
             Self::Delta { .. } => O::LinearAttention,
             Self::GatedNorm { .. } => O::GatedNorm,
             Self::MoeRoute { .. } => O::MoeRoute,

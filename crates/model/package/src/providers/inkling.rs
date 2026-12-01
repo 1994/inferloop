@@ -4,14 +4,13 @@
 //!
 //! The model IR describes the executed layer applications: each pass over the looped layers is
 //! its own mixer with its own KV and convolution states, while the passes share weights. The
-//! dataflow operators exist; the graph that wires them is stage K3 of
-//! `docs/plans/engineering/inkling2.md`, so until then [`InklingProvider::graph`] rejects the
-//! model by name.
+//! block-residual wiring travels in [`Topology::BlockResidual`], which the shared recipe lowers.
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
-    BackboneKind, DType, FeedForward, Head, Mixer, Modality, ModelIr, PositionSpec, StateKind,
-    StateRequirement,
+    BackboneKind, BlockResidual, DType, FeedForward, Head, LogScale, Loop, Mixer, Modality,
+    ModelIr, PositionSpec, StateKind, StateRequirement, Topology,
 };
+use infer_model_recipes::block_residual::lower;
 use infer_spi::{ImportedModel, ModelProvider, ProviderMetadata, SPI_VERSION};
 use serde::Deserialize;
 use std::num::NonZeroU64;
@@ -21,10 +20,10 @@ const PROVIDER: ProviderId = ProviderId::from_nonzero(match NonZeroU64::new(3) {
     Some(id) => id,
     None => NonZeroU64::MIN,
 });
+/// States of one layer application: its KV and four short-convolution windows.
+const STATES_PER_APPLICATION: usize = 5;
 /// Maximum layer count accepted from a configuration.
 const MAX_HIDDEN_LAYERS: usize = 1024;
-/// Short convolutions per layer application: keys, values, after attention and after the MLP.
-const CONVOLUTIONS: usize = 4;
 
 #[derive(Deserialize)]
 struct InklingConfig {
@@ -48,7 +47,16 @@ struct TextConfig {
     sliding_window_size: usize,
     local_layer_ids: Vec<usize>,
     rel_extent: usize,
+    d_rel: usize,
     rms_norm_eps: f32,
+    qk_l2_clip_threshold: f32,
+    rel_l2_clip_threshold: f32,
+    log_scaling_alpha: f32,
+    log_scaling_n_floor: f32,
+    mlp_gate_softcap: f32,
+    mlp_up_softcap: f32,
+    final_logit_softcapping: f32,
+    route_scale: f32,
     sconv_kernel_size: usize,
     n_layers_per_attn_res_block: usize,
     n_routed_experts: usize,
@@ -63,23 +71,13 @@ struct LoopConfig {
     core_start: usize,
     core_end: usize,
     num_passes: usize,
+    gate_rank: usize,
     #[serde(default)]
     is_varloop: bool,
 }
 
 /// Inkling 2 looped models under their published configuration.
 pub struct InklingProvider;
-
-impl LoopConfig {
-    /// Decoder layer applied at each step, in execution order: the leading layers, every pass
-    /// over the looped layers, then the trailing layers.
-    fn schedule(&self, layers: usize) -> impl Iterator<Item = usize> + use<> {
-        let (start, end, passes) = (self.core_start, self.core_end, self.num_passes);
-        (0..start)
-            .chain((0..passes).flat_map(move |_| start..end))
-            .chain(end..layers)
-    }
-}
 
 fn validate(config: &InklingConfig) -> Result<()> {
     let text = &config.text_config;
@@ -94,12 +92,6 @@ fn validate(config: &InklingConfig) -> Result<()> {
     if text.num_hidden_layers == 0
         || text.num_hidden_layers > MAX_HIDDEN_LAYERS
         || block == 0
-        || looped.num_passes == 0
-        || looped.core_start == 0
-        || looped.core_start >= looped.core_end
-        || looped.core_end > text.num_hidden_layers
-        || !looped.core_start.is_multiple_of(block)
-        || !looped.core_end.is_multiple_of(block)
         || text
             .local_layer_ids
             .iter()
@@ -109,7 +101,7 @@ fn validate(config: &InklingConfig) -> Result<()> {
         || text.sconv_kernel_size < 2
     {
         return Err(Error::invalid(
-            "invalid Inkling layer, loop or vocabulary geometry",
+            "invalid Inkling layer or vocabulary geometry",
         ));
     }
     if looped.is_varloop {
@@ -144,50 +136,64 @@ fn mixer(text: &TextConfig, layer: usize) -> Mixer {
     }
 }
 
-/// KV and the four short-convolution windows of one layer application.
+/// KV and the four short-convolution windows of one layer application: keys, values, after
+/// attention and after the MLP, in the order the recipe binds them.
 fn application_state(
     text: &TextConfig,
     application: usize,
     mixer: &Mixer,
-) -> Result<[StateRequirement; 2]> {
+) -> Result<Vec<StateRequirement>> {
     let Mixer::Attention {
         kv_heads, head_dim, ..
     } = *mixer
     else {
         return Err(Error::invariant("Inkling mixers are attention"));
     };
-    let width = kv_heads
-        .checked_mul(head_dim)
-        .ok_or_else(|| Error::invalid("Inkling KV shape overflow"))?;
+    let overflow = || Error::invalid("Inkling state shape overflow");
+    let width = kv_heads.checked_mul(head_dim).ok_or_else(overflow)?;
     let window = text.sconv_kernel_size - 1;
-    // Keys and values convolve their projections; the other two convolve the hidden state.
-    let convolved = width
-        .checked_mul(2)
-        .and_then(|kv| {
-            text.hidden_size
-                .checked_mul(CONVOLUTIONS - 2)?
-                .checked_add(kv)
-        })
-        .and_then(|channels| channels.checked_mul(window))
-        .ok_or_else(|| Error::invalid("Inkling convolution state overflow"))?;
-    Ok([
-        StateRequirement {
-            layer: application,
-            kind: StateKind::AttentionKv,
-            dtype: DType::Bf16,
-            elements: width
-                .checked_mul(2)
-                .ok_or_else(|| Error::invalid("Inkling KV shape overflow"))?,
-            per_token: true,
-        },
-        StateRequirement {
+    let mut states = vec![StateRequirement {
+        layer: application,
+        kind: StateKind::AttentionKv,
+        dtype: DType::Bf16,
+        elements: width.checked_mul(2).ok_or_else(overflow)?,
+        per_token: true,
+    }];
+    for channels in [width, width, text.hidden_size, text.hidden_size] {
+        states.push(StateRequirement {
             layer: application,
             kind: StateKind::Conv,
             dtype: DType::F32,
-            elements: convolved,
+            elements: channels.checked_mul(window).ok_or_else(overflow)?,
             per_token: false,
+        });
+    }
+    Ok(states)
+}
+
+const fn topology(text: &TextConfig) -> BlockResidual {
+    let looped = &text.loop_config;
+    BlockResidual {
+        layers: text.num_hidden_layers,
+        layers_per_block: text.n_layers_per_attn_res_block,
+        looped: Some(Loop {
+            start: looped.core_start,
+            end: looped.core_end,
+            passes: looped.num_passes,
+            gate_rank: looped.gate_rank,
+        }),
+        conv_kernel: text.sconv_kernel_size,
+        relative_rank: text.d_rel,
+        head_clip: text.qk_l2_clip_threshold,
+        relative_clip: text.rel_l2_clip_threshold,
+        log_scale: LogScale {
+            alpha: text.log_scaling_alpha,
+            floor: text.log_scaling_n_floor,
         },
-    ])
+        expert_softcaps: [text.mlp_gate_softcap, text.mlp_up_softcap],
+        logit_softcap: text.final_logit_softcapping,
+        route_scale: text.route_scale,
+    }
 }
 
 fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
@@ -195,12 +201,15 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         serde_json::from_slice(bytes).map_err(|error| Error::invalid(error.to_string()))?;
     validate(&config)?;
     let text = &config.text_config;
-    let mixers: Vec<Mixer> = text
-        .loop_config
-        .schedule(text.num_hidden_layers)
-        .map(|layer| mixer(text, layer))
+    let topology = topology(text);
+    // Rejects loop bounds before they size the schedule.
+    let applications = topology.applications().count();
+    topology.validate(applications)?;
+    let mixers: Vec<Mixer> = topology
+        .applications()
+        .map(|application| mixer(text, application.layer))
         .collect();
-    let mut state = Vec::with_capacity(mixers.len() * 2);
+    let mut state = Vec::with_capacity(mixers.len() * STATES_PER_APPLICATION);
     for (application, mixer) in mixers.iter().enumerate() {
         state.extend(application_state(text, application, mixer)?);
     }
@@ -232,17 +241,15 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         state,
         tied_embeddings: false,
         media_features: 0,
+        topology: Some(Topology::BlockResidual(topology)),
     };
     model.validate()?;
     Ok(ImportedModel::new(model, 0))
 }
 
 impl ModelProvider for InklingProvider {
-    fn graph(&self, _model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
-        Err(Error::unsupported(
-            "the Inkling 2 execution graph (looped layer applications with message gates) is not \
-             built yet",
-        ))
+    fn graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
+        lower(model)
     }
     fn metadata(&self) -> ProviderMetadata {
         ProviderMetadata {

@@ -355,7 +355,9 @@ impl MetalBackend {
             | TensorOp::DepthMix { .. }
             | TensorOp::HeadClip { .. }
             | TensorOp::UnitNorm { .. }
-            | TensorOp::Softcap { .. } => {
+            | TensorOp::Softcap { .. }
+            | TensorOp::Concat
+            | TensorOp::Subtract => {
                 return Err(Error::unsupported(format!(
                     "Metal has no {:?} kernel",
                     node.op.operation(false)

@@ -180,11 +180,12 @@ impl OpClass {
             TensorOp::Silu
             | TensorOp::Sigmoid
             | TensorOp::Softcap { .. }
+            | TensorOp::Subtract
             | TensorOp::Multiply
             | TensorOp::Scale
             | TensorOp::Add
             | TensorOp::MediaFeature { .. } => Self::Elementwise,
-            TensorOp::Split { .. } => Self::Layout,
+            TensorOp::Split { .. } | TensorOp::Concat => Self::Layout,
             TensorOp::MoeRoute { .. } | TensorOp::MoeCombine { .. } => Self::Routing,
         }
     }

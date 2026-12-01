@@ -40,10 +40,9 @@ fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
         | TensorOp::DepthMix { .. }
         | TensorOp::HeadClip { .. }
         | TensorOp::UnitNorm { .. }
-        | TensorOp::Softcap { .. } => Err(Error::unsupported(format!(
-            "CUDA has no {:?} kernel yet",
-            op.operation(false)
-        ))),
+        | TensorOp::Softcap { .. }
+        | TensorOp::Concat
+        | TensorOp::Subtract => Err(no_kernel(op)),
         TensorOp::Rope {
             head_dim,
             rotary_dim,
@@ -81,35 +80,49 @@ fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
     }
 }
 
+/// The refusal of an operator no CUDA kernel records yet.
+fn no_kernel(op: &TensorOp) -> Error {
+    Error::unsupported(format!("CUDA has no {:?} kernel yet", op.operation(false)))
+}
+
+/// Inputs, outputs and states a resident operation binds; operators without kernels are refused.
+fn binding_counts(op: &TensorOp) -> Result<(usize, usize, usize)> {
+    Ok(match op {
+        TensorOp::Embedding
+        | TensorOp::Silu
+        | TensorOp::Sigmoid
+        | TensorOp::Rope { .. }
+        | TensorOp::MediaFeature { .. }
+        | TensorOp::MoeRoute { .. } => (1, 1, 0),
+        TensorOp::Linear
+        | TensorOp::Norm { .. }
+        | TensorOp::Add
+        | TensorOp::Multiply
+        | TensorOp::Scale
+        | TensorOp::MoeCombine { .. } => (2, 1, 0),
+        TensorOp::ExpertLinear { experts, .. } => (2 + experts, 1, 0),
+        TensorOp::Split { widths, .. } => (1, widths.len(), 0),
+        TensorOp::GatedNorm { .. } => (GATED_NORM_INPUTS, 1, 0),
+        TensorOp::Conv { .. } => (2, 1, 1),
+        TensorOp::Delta { .. } => (DELTA_INPUTS, 1, 1),
+        TensorOp::Attention { .. } => (ATTENTION_INPUTS, 1, 1),
+        TensorOp::ShortConv { .. }
+        | TensorOp::DepthMix { .. }
+        | TensorOp::HeadClip { .. }
+        | TensorOp::UnitNorm { .. }
+        | TensorOp::Softcap { .. }
+        | TensorOp::Concat
+        | TensorOp::Subtract => {
+            return Err(no_kernel(op));
+        }
+    })
+}
+
 pub(super) fn validate(graph: &DataflowGraph, weights: &ProgramWeights) -> Result<()> {
     graph.validate()?;
     let specs: BTreeMap<_, _> = graph.tensors.iter().map(|spec| (spec.id, spec)).collect();
     for node in &graph.nodes {
-        let (inputs, outputs, states) = match &node.op {
-            TensorOp::Embedding
-            | TensorOp::Silu
-            | TensorOp::Sigmoid
-            | TensorOp::Rope { .. }
-            | TensorOp::MediaFeature { .. }
-            | TensorOp::MoeRoute { .. } => (1, 1, 0),
-            TensorOp::Linear
-            | TensorOp::Norm { .. }
-            | TensorOp::Add
-            | TensorOp::Multiply
-            | TensorOp::Scale
-            | TensorOp::MoeCombine { .. } => (2, 1, 0),
-            TensorOp::ExpertLinear { experts, .. } => (2 + experts, 1, 0),
-            TensorOp::Split { widths, .. } => (1, widths.len(), 0),
-            TensorOp::GatedNorm { .. } => (GATED_NORM_INPUTS, 1, 0),
-            TensorOp::Conv { .. } => (2, 1, 1),
-            TensorOp::Delta { .. } => (DELTA_INPUTS, 1, 1),
-            TensorOp::Attention { .. } => (ATTENTION_INPUTS, 1, 1),
-            TensorOp::ShortConv { .. }
-            | TensorOp::DepthMix { .. }
-            | TensorOp::HeadClip { .. }
-            | TensorOp::UnitNorm { .. }
-            | TensorOp::Softcap { .. } => return check_kernel_geometry(&node.op),
-        };
+        let (inputs, outputs, states) = binding_counts(&node.op)?;
         if node.inputs.len() != inputs
             || node.outputs.len() != outputs
             || node.states.len() != states

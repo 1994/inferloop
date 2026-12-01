@@ -243,6 +243,8 @@ const fn category(op: &TensorOp) -> &'static str {
         TensorOp::HeadClip { .. } => "head_clip",
         TensorOp::UnitNorm { .. } => "unit_norm",
         TensorOp::Softcap { .. } => "softcap",
+        TensorOp::Concat => "concat",
+        TensorOp::Subtract => "subtract",
     }
 }
 
