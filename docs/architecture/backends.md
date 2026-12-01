@@ -59,6 +59,15 @@ shared storage 用于 CPU / device 可见数据，private storage 用于设备�
 
 模型算子与 retention 见[模型执行](../guides/model-execution.md)，KV / COW / prefix 与物理 checkpoint 见 [KV Manager](kv-manager.md)。GPU profile 记录 command buffer 时间，OpTrace 记录 CPU encoding，二者都不能当作逐 kernel 的 GPU counter。
 
+## Kernel ABI
+
+dense dataflow kernel 的参数在 `infer-kernel-api` 的 `abi` 模块定义一次：每个 kernel 读两个由 32 位标量组成的参数块，
+一个是节点准备时算好的算子参数（`LinearArgs`、`AttentionArgs` 等），一个是每次 dispatch 变化的 `RowSpan`（行数、首行、位置）。
+`NodeArgs::lower` 把 `TensorNode` 降为这些参数块，backend 不再各自解释 `TensorOp`。绑定槽（`Binding`）、存储编码
+（`StorageEncoding`，每个输入槽 2 位）与函数码同样在这里定义。`abi::header()` 生成对 MSL、CUDA C++ 与 HIP C++ 都有效的 C 声明，
+提交为 `crates/backend/kernel-api/include/infer_abi.h`，单元测试保证它与 Rust 定义一致；Metal 在编译着色器源码前拼接这段头文件。
+字段名须避开 MSL / CUDA / HIP 的关键字。backend 只决定启动几何（每行多少工作项、线程组形状），不改变参数语义。
+
 ## 新增 backend
 
 1. 在对应分组定义能力 / 要求与 loader，公共结构不增加厂商专属字段。

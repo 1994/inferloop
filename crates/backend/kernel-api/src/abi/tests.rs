@@ -1,0 +1,193 @@
+use super::*;
+use infer_core::{OpId, TensorId};
+use infer_ir::{TensorNode, TensorOp, TensorSpec, TensorStorage, ValueHeadOrder};
+use std::collections::BTreeMap;
+
+const PAGES: PageGeometry = PageGeometry {
+    page_tokens: 16,
+    pool_pages: 8,
+};
+
+fn spec(id: u64, width: usize) -> Result<TensorSpec> {
+    Ok(TensorSpec {
+        id: TensorId::new(id)?,
+        shape: vec![1, width],
+        dtype: DType::F32,
+        storage: TensorStorage::Activation,
+    })
+}
+
+fn lowered_node(
+    op: TensorOp,
+    inputs: &[u64],
+    outputs: &[(u64, usize)],
+) -> Result<(TensorNode, BTreeMap<TensorId, TensorSpec>)> {
+    let mut specs = BTreeMap::new();
+    for (id, width) in outputs {
+        let spec = spec(*id, *width)?;
+        specs.insert(spec.id, spec);
+    }
+    Ok((
+        TensorNode {
+            id: OpId::new(1)?,
+            layer: None,
+            op,
+            inputs: inputs
+                .iter()
+                .map(|id| TensorId::new(*id))
+                .collect::<Result<_>>()?,
+            outputs: outputs
+                .iter()
+                .map(|(id, _)| TensorId::new(*id))
+                .collect::<Result<_>>()?,
+            states: vec![],
+        },
+        specs,
+    ))
+}
+
+#[test]
+fn committed_header_matches_the_rust_definitions() {
+    assert_eq!(
+        include_str!("../../include/infer_abi.h"),
+        header(),
+        "regenerate with `cargo run -q -p infer-kernel-api --example abi_header > crates/backend/kernel-api/include/infer_abi.h`"
+    );
+}
+
+#[test]
+fn parameter_blocks_have_no_padding() {
+    assert_eq!(size_of::<RowSpan>(), RowSpan::WORDS * size_of::<u32>());
+    assert_eq!(
+        size_of::<AttentionArgs>(),
+        AttentionArgs::WORDS * size_of::<u32>()
+    );
+    assert_eq!(size_of::<DeltaArgs>(), DeltaArgs::WORDS * size_of::<u32>());
+    assert_eq!(size_of::<NormArgs>(), NormArgs::WORDS * size_of::<u32>());
+}
+
+#[test]
+fn words_follow_declaration_order_and_keep_float_bits() {
+    let norm = NormArgs {
+        width: 8,
+        head_dim: 4,
+        epsilon: 1e-6,
+        offset: 1.0,
+        encodings: 3,
+    };
+    assert_eq!(norm.words(), [8, 4, 1e-6f32.to_bits(), 1.0f32.to_bits(), 3]);
+}
+
+#[test]
+fn packed_encodings_unpack_per_slot() -> Result<()> {
+    let slots = [
+        StorageEncoding::F16,
+        StorageEncoding::F32,
+        StorageEncoding::Bf16,
+    ];
+    let word = StorageEncoding::pack(&slots)?;
+    for (slot, encoding) in (0u32..).zip(slots) {
+        assert_eq!(
+            word >> (slot * ENCODING_BITS) & ENCODING_MASK,
+            encoding.code()
+        );
+    }
+    assert!(StorageEncoding::pack(&[StorageEncoding::F32; INPUT_SLOTS + 1]).is_err());
+    Ok(())
+}
+
+#[test]
+fn split_outputs_take_consecutive_offsets_within_each_head_group() -> Result<()> {
+    let (node, specs) = lowered_node(
+        TensorOp::Split {
+            widths: vec![4, 4, 2],
+            heads: 2,
+        },
+        &[1],
+        &[(2, 8), (3, 8), (4, 4)],
+    )?;
+    let NodeArgs::Split(parts) = NodeArgs::lower(&node, &specs, &[DType::F32], PAGES)? else {
+        panic!("split lowers to split blocks");
+    };
+    let offsets: Vec<_> = parts
+        .iter()
+        .map(|p| (p.offset, p.part_width, p.width))
+        .collect();
+    assert_eq!(offsets, [(0, 4, 8), (4, 4, 8), (8, 2, 4)]);
+    assert!(parts.iter().all(|p| p.source_width == 10));
+    Ok(())
+}
+
+#[test]
+fn attention_appends_one_kv_row_of_all_kv_heads() -> Result<()> {
+    let (node, specs) = lowered_node(
+        TensorOp::Attention {
+            query_heads: 8,
+            kv_heads: 2,
+            head_dim: 16,
+            window: Some(32),
+        },
+        &[1, 2, 3],
+        &[(4, 128)],
+    )?;
+    let NodeArgs::Attention { append, attention } =
+        NodeArgs::lower(&node, &specs, &[DType::F32; 3], PAGES)?
+    else {
+        panic!("attention lowers to append + attention");
+    };
+    assert_eq!(append.kv_width, 32);
+    assert_eq!((append.page_tokens, append.pool_pages), (16, 8));
+    assert_eq!((attention.width, attention.window), (128, 32));
+    Ok(())
+}
+
+#[test]
+fn delta_reads_key_heads_in_the_declared_value_order() -> Result<()> {
+    let (node, specs) = lowered_node(
+        TensorOp::Delta {
+            key_heads: 2,
+            value_heads: 6,
+            key_dim: 4,
+            value_dim: 4,
+            value_order: ValueHeadOrder::default(),
+        },
+        &[1],
+        &[(2, 24)],
+    )?;
+    let NodeArgs::Delta(delta) = NodeArgs::lower(&node, &specs, &[DType::F32], PAGES)? else {
+        panic!("delta lowers to delta");
+    };
+    assert_eq!(
+        delta.key_run as usize,
+        ValueHeadOrder::default().key_run(2, 6)
+    );
+    Ok(())
+}
+
+#[test]
+fn storage_encodings_follow_input_order() -> Result<()> {
+    let (node, specs) = lowered_node(TensorOp::Linear, &[1, 2], &[(3, 8)])?;
+    let mut specs = specs;
+    let input = spec(1, 16)?;
+    specs.insert(input.id, input);
+    let NodeArgs::Linear(linear) =
+        NodeArgs::lower(&node, &specs, &[DType::F32, DType::Bf16], PAGES)?
+    else {
+        panic!("linear lowers to linear");
+    };
+    assert_eq!((linear.inputs, linear.outputs), (16, 8));
+    assert_eq!(
+        linear.encodings >> ENCODING_BITS & ENCODING_MASK,
+        StorageEncoding::Bf16.code()
+    );
+    Ok(())
+}
+
+#[test]
+fn operators_without_a_dense_abi_and_quantized_storage_are_rejected() -> Result<()> {
+    let (node, specs) = lowered_node(TensorOp::Scale, &[1], &[(2, 8)])?;
+    assert!(NodeArgs::lower(&node, &specs, &[DType::F32], PAGES).is_err());
+    let (node, specs) = lowered_node(TensorOp::Silu, &[1], &[(2, 8)])?;
+    assert!(NodeArgs::lower(&node, &specs, &[DType::Fp8E4M3], PAGES).is_err());
+    Ok(())
+}

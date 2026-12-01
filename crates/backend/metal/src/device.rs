@@ -10,51 +10,116 @@
 )]
 use crate::constants::F32_BYTES;
 use crate::constants::F32_BYTES_U64;
-use crate::constants::INPUT_BINDING_COUNT;
 use crate::constants::MAX_DECODE_THREADGROUP;
 use crate::constants::NANOS_PER_SECOND;
-use crate::constants::OUTPUT_BINDING;
-use crate::constants::PAGE_TABLE_BINDING;
-use crate::constants::PARAMS_BINDING;
-use crate::constants::STATE_BINDING;
 use crate::constants::TILED_PREFILL_SIMD_WIDTH;
 use crate::constants::TILED_PREFILL_THREADGROUP;
 use crate::constants::TILED_PREFILL_TILE_COLUMNS;
 use crate::constants::TILED_PREFILL_TILE_ROWS;
-use crate::constants::TOKEN_BINDING;
 use infer_core::{Error, ErrorCode, Result};
+use infer_kernel_api::abi::{Binding, INPUT_SLOTS, RowSpan, header};
 use metal::{
     Buffer, BufferRef, CommandBufferRef, CommandQueue, CompileOptions, ComputePipelineState,
     Device, MTLResourceOptions, MTLSize, objc,
 };
-use std::collections::BTreeMap;
 use std::ptr::copy_nonoverlapping;
 use std::ptr::write_bytes;
 use std::slice::from_raw_parts;
 
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-pub struct Params {
-    pub n: u32,
-    pub token: u32,
-    pub position: u32,
-    pub capacity: u32,
-    pub a: u32,
-    pub b: u32,
-    pub c: u32,
-    pub d: u32,
-    pub e: u32,
-    pub f: u32,
-    pub g: u32,
-    pub h: u32,
-    pub epsilon: f32,
-    pub offset: f32,
-    pub theta: f32,
-    pub extra: f32,
-    pub rows: u32,
-    pub start_row: u32,
-    pub weight_formats: u32,
-    pub reserved: u32,
+/// Most parameter words any kernel ABI block holds.
+const MAX_ARGS_WORDS: usize = 8;
+
+/// A compiled MSL entry point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pipeline {
+    Embedding,
+    Linear,
+    LinearPrefill,
+    Norm,
+    Split,
+    Rope,
+    KvAppend,
+    Attention,
+    Conv,
+    Delta,
+    GatedNorm,
+    Unary,
+    Binary,
+}
+impl Pipeline {
+    const ALL: [Self; 13] = [
+        Self::Embedding,
+        Self::Linear,
+        Self::LinearPrefill,
+        Self::Norm,
+        Self::Split,
+        Self::Rope,
+        Self::KvAppend,
+        Self::Attention,
+        Self::Conv,
+        Self::Delta,
+        Self::GatedNorm,
+        Self::Unary,
+        Self::Binary,
+    ];
+    /// Whether every work item advances all token rows itself, so the grid does not grow with
+    /// the row count (recurrent kernels that must see rows in order).
+    const fn sequential(self) -> bool {
+        matches!(self, Self::Conv | Self::Delta)
+    }
+    /// Whether the kernel writes only the bound state (the KV append), not a node output.
+    pub const fn writes_state_only(self) -> bool {
+        matches!(self, Self::KvAppend)
+    }
+    const fn function(self) -> &'static str {
+        match self {
+            Self::Embedding => "embedding",
+            Self::Linear => "linear",
+            Self::LinearPrefill => "linear_prefill",
+            Self::Norm => "norm",
+            Self::Split => "split",
+            Self::Rope => "rope",
+            Self::KvAppend => "kv_append",
+            Self::Attention => "attention",
+            Self::Conv => "conv",
+            Self::Delta => "delta",
+            Self::GatedNorm => "gated_norm",
+            Self::Unary => "unary",
+            Self::Binary => "binary",
+        }
+    }
+}
+
+/// One prepared kernel launch: the entry point, its operator parameter words and how many work
+/// items it runs per token row.
+#[derive(Debug, Clone, Copy)]
+pub struct Dispatch {
+    pipeline: Pipeline,
+    words: [u32; MAX_ARGS_WORDS],
+    len: usize,
+    items: usize,
+}
+impl Dispatch {
+    /// A launch of `items` work items per row.
+    ///
+    /// # Errors
+    /// Rejects parameter blocks longer than the prepared word capacity.
+    pub fn new(pipeline: Pipeline, args: &[u32], items: usize) -> Result<Self> {
+        let mut words = [0; MAX_ARGS_WORDS];
+        words
+            .get_mut(..args.len())
+            .ok_or_else(|| Error::invariant("kernel parameter block exceeds dispatch capacity"))?
+            .copy_from_slice(args);
+        Ok(Self {
+            pipeline,
+            words,
+            len: args.len(),
+            items,
+        })
+    }
+    fn args(&self) -> &[u32] {
+        &self.words[..self.len]
+    }
 }
 #[expect(
     clippy::cast_possible_truncation,
@@ -80,7 +145,8 @@ pub fn command_timing(command: &CommandBufferRef) -> (u64, u64) {
 pub struct MetalDevice {
     pub device: Device,
     pub queue: CommandQueue,
-    pipelines: BTreeMap<&'static str, ComputePipelineState>,
+    pipelines: Vec<ComputePipelineState>,
+    tiled_prefill: bool,
 }
 pub struct Bindings<'a> {
     pub inputs: &'a [&'a BufferRef],
@@ -135,40 +201,30 @@ impl MetalDevice {
         }
         let options = CompileOptions::new();
         options.set_fast_math_enabled(false);
+        let source = header() + include_str!("kernels.metal");
         let library = device
-            .new_library_with_source(include_str!("kernels.metal"), &options)
+            .new_library_with_source(&source, &options)
             .map_err(|e| Error::new(ErrorCode::Backend, format!("Metal shader compile: {e}")))?;
-        let mut pipelines = BTreeMap::new();
-        for name in [
-            "embedding",
-            "linear",
-            "linear_prefill",
-            "norm",
-            "split",
-            "rope",
-            "kv_append",
-            "attention",
-            "conv",
-            "delta",
-            "gated_norm",
-            "unary",
-            "binary",
-        ] {
-            let function = library
-                .get_function(name, None)
-                .map_err(|e| Error::new(ErrorCode::Backend, e))?;
-            pipelines.insert(
-                name,
+        let pipelines = Pipeline::ALL
+            .iter()
+            .map(|pipeline| {
+                let function = library
+                    .get_function(pipeline.function(), None)
+                    .map_err(|e| Error::new(ErrorCode::Backend, e))?;
                 device
                     .new_compute_pipeline_state_with_function(&function)
-                    .map_err(|e| Error::new(ErrorCode::Backend, e))?,
-            );
-        }
+                    .map_err(|e| Error::new(ErrorCode::Backend, e))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let prefill = &pipelines[Pipeline::LinearPrefill as usize];
+        let tiled_prefill = prefill.thread_execution_width() == TILED_PREFILL_SIMD_WIDTH
+            && prefill.max_total_threads_per_threadgroup() >= TILED_PREFILL_THREADGROUP;
         let queue = device.new_command_queue();
         Ok(Self {
             device,
             queue,
             pipelines,
+            tiled_prefill,
         })
     }
     pub fn upload(&self, data: &[f32]) -> Result<Buffer> {
@@ -277,7 +333,8 @@ impl MetalDevice {
         Ok(buffer)
     }
     pub fn simd_width(&self) -> u32 {
-        u32::try_from(self.pipelines["linear"].thread_execution_width()).unwrap_or(u32::MAX)
+        u32::try_from(self.pipelines[Pipeline::Linear as usize].thread_execution_width())
+            .unwrap_or(u32::MAX)
     }
     /// Read into startup/admission-reserved host storage, after its GPU fence.
     pub fn read_into_idle(buffer: &BufferRef, offset: usize, output: &mut [f32]) -> Result<()> {
@@ -316,19 +373,26 @@ impl MetalDevice {
     pub fn encode(
         &self,
         command: &CommandBufferRef,
-        name: &str,
+        dispatch: &Dispatch,
         bindings: &Bindings<'_>,
-        params: Params,
-        threads: usize,
+        span: RowSpan,
     ) -> Result<()> {
-        let tiled = name == "linear"
-            && params.rows > 1
-            && self.pipelines["linear_prefill"].thread_execution_width()
-                == TILED_PREFILL_SIMD_WIDTH
-            && self.pipelines["linear_prefill"].max_total_threads_per_threadgroup()
-                >= TILED_PREFILL_THREADGROUP;
-        let pipeline = &self.pipelines[if tiled { "linear_prefill" } else { name }];
-        let threads = if name == "linear" && !tiled {
+        let rows = span.rows as usize;
+        let tiled = dispatch.pipeline == Pipeline::Linear && rows > 1 && self.tiled_prefill;
+        let pipeline = &self.pipelines[if tiled {
+            Pipeline::LinearPrefill
+        } else {
+            dispatch.pipeline
+        } as usize];
+        let threads = if dispatch.pipeline.sequential() {
+            dispatch.items
+        } else {
+            dispatch
+                .items
+                .checked_mul(rows)
+                .ok_or_else(|| Error::invalid("Metal dispatch shape overflow"))?
+        };
+        let threads = if dispatch.pipeline == Pipeline::Linear && !tiled {
             threads
                 .checked_mul(
                     usize::try_from(pipeline.thread_execution_width())
@@ -340,9 +404,9 @@ impl MetalDevice {
         };
         let encoder = command.new_compute_command_encoder();
         encoder.set_compute_pipeline_state(pipeline);
-        for index in 0..INPUT_BINDING_COUNT {
+        for index in 0..INPUT_SLOTS {
             encoder.set_buffer(
-                index as u64,
+                u64::from(Binding::input(index)?.slot()),
                 Some(
                     bindings
                         .inputs
@@ -353,20 +417,31 @@ impl MetalDevice {
                 0,
             );
         }
-        encoder.set_buffer(STATE_BINDING, Some(bindings.state), 0);
-        encoder.set_buffer(OUTPUT_BINDING, Some(bindings.output), 0);
-        encoder.set_buffer(PAGE_TABLE_BINDING, Some(bindings.page_table), 0);
-        encoder.set_buffer(TOKEN_BINDING, Some(bindings.tokens), 0);
+        encoder.set_buffer(u64::from(Binding::State.slot()), Some(bindings.state), 0);
+        encoder.set_buffer(u64::from(Binding::Output.slot()), Some(bindings.output), 0);
+        encoder.set_buffer(
+            u64::from(Binding::PageTable.slot()),
+            Some(bindings.page_table),
+            0,
+        );
+        encoder.set_buffer(u64::from(Binding::Tokens.slot()), Some(bindings.tokens), 0);
+        let args = dispatch.args();
         encoder.set_bytes(
-            PARAMS_BINDING,
-            size_of::<Params>() as u64,
-            (&raw const params).cast(),
+            u64::from(Binding::Args.slot()),
+            size_of_val(args) as u64,
+            args.as_ptr().cast(),
+        );
+        let span = span.words();
+        encoder.set_bytes(
+            u64::from(Binding::Span.slot()),
+            size_of_val(&span) as u64,
+            span.as_ptr().cast(),
         );
         if tiled {
             encoder.dispatch_thread_groups(
                 MTLSize::new(
-                    u64::from(params.n).div_ceil(TILED_PREFILL_TILE_COLUMNS),
-                    u64::from(params.rows).div_ceil(TILED_PREFILL_TILE_ROWS),
+                    (dispatch.items as u64).div_ceil(TILED_PREFILL_TILE_COLUMNS),
+                    (rows as u64).div_ceil(TILED_PREFILL_TILE_ROWS),
                     1,
                 ),
                 MTLSize::new(TILED_PREFILL_THREADGROUP, 1, 1),

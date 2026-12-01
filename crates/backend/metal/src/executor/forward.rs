@@ -1,28 +1,24 @@
 use super::{EncodedOp, MetalBackend, Sequence, u32_size};
-use crate::constants::INPUT_BINDING_COUNT;
-use crate::{device::Bindings, device::MetalDevice, device::Params, registry::shader};
+use crate::device::MetalDevice;
+use crate::device::{Bindings, Dispatch, Pipeline};
 use infer_core::{Error, Result};
-use infer_ir::{ExecutionProgram, ExecutionTask, StepPlan, TensorNode, TensorOp};
+use infer_ir::{DType, ExecutionProgram, ExecutionTask, StepPlan, TensorNode};
+use infer_kernel_api::abi::{INPUT_SLOTS, NodeArgs, PageGeometry, RowSpan};
 use infer_models::TensorDtype;
 use metal::Buffer;
 use std::array::from_fn;
 use std::{ops::Range, time::Instant};
 
 pub(super) struct ForwardNode {
-    inputs: [Buffer; INPUT_BINDING_COUNT],
-    outputs: Vec<OutputDispatch>,
+    inputs: [Buffer; INPUT_SLOTS],
+    /// Launches in order; a KV append writes the pool and binds the shared dummy as output.
+    dispatches: Vec<NodeDispatch>,
     state: Option<infer_core::TensorId>,
-    params: Params,
-    threads: usize,
-    shader: &'static str,
-    sequential: bool,
     head: bool,
 }
-struct OutputDispatch {
-    buffer: Buffer,
-    n: u32,
-    split_offset: u32,
-    split_width: u32,
+struct NodeDispatch {
+    dispatch: Dispatch,
+    output: Buffer,
 }
 
 impl MetalBackend {
@@ -94,82 +90,117 @@ impl MetalBackend {
     }
 
     pub(super) fn prepare_forward(&mut self) -> Result<()> {
+        let pages = PageGeometry {
+            page_tokens: self.config.block_size,
+            pool_pages: self.kv.capacity(),
+        };
         self.forward_nodes = self
             .graph
             .nodes
             .iter()
-            .map(|node| {
-                if node.inputs.len() > INPUT_BINDING_COUNT || node.states.len() > 1 {
-                    return Err(Error::unsupported("Metal forward binding capacity"));
-                }
-                let head = self
-                    .graph
-                    .logits
-                    .is_some_and(|id| node.outputs.contains(&id));
-                let inputs = from_fn(|i| {
-                    node.inputs.get(i).map_or_else(
-                        || self.dummy.clone(),
-                        |id| {
-                            self.weights
-                                .get(id)
-                                .map_or_else(|| self.scratch[self.slots[id]].clone(), Clone::clone)
-                        },
-                    )
-                });
-                let mut weight_formats = 0;
-                for (i, id) in node.inputs.iter().enumerate() {
-                    let format = match self.weight_formats.get(id) {
-                        None | Some(TensorDtype::F32) => 0,
-                        Some(TensorDtype::BF16) => 1,
-                        Some(TensorDtype::F16) => 2,
-                        _ => return Err(Error::unsupported("Metal weight storage format")),
-                    };
-                    weight_formats |= format << (i * 2);
-                }
-                let base = Params {
-                    n: u32_size(self.specs[&node.outputs[0]].elements()?)?,
-                    rows: 1,
-                    weight_formats,
-                    ..Default::default()
-                };
-                let (mut params, threads) = self.node_params(node, base)?;
-                let mut offset = 0;
-                let outputs = node
-                    .outputs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, id)| {
-                        let width = if let TensorOp::Split { widths, .. } = &node.op {
-                            widths[i]
-                        } else {
-                            0
-                        };
-                        let split_offset = u32_size(offset)?;
-                        offset += width;
-                        Ok(OutputDispatch {
-                            buffer: self.scratch[self.slots[id]].clone(),
-                            n: u32_size(self.specs[id].elements()?)?,
-                            split_offset,
-                            split_width: u32_size(width)?,
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-                if matches!(node.op, TensorOp::Split { .. }) {
-                    params.a = u32_size(offset)?;
-                }
-                Ok(ForwardNode {
-                    inputs,
-                    outputs,
-                    state: node.states.first().copied(),
-                    params,
-                    threads,
-                    shader: shader(node.op.operation(head)),
-                    sequential: matches!(node.op, TensorOp::Conv { .. } | TensorOp::Delta { .. }),
-                    head,
-                })
-            })
+            .map(|node| self.prepare_node(node, pages))
             .collect::<Result<_>>()?;
         Ok(())
+    }
+
+    fn prepare_node(&self, node: &TensorNode, pages: PageGeometry) -> Result<ForwardNode> {
+        if node.inputs.len() > INPUT_SLOTS || node.states.len() > 1 {
+            return Err(Error::unsupported("Metal forward binding capacity"));
+        }
+        let head = self
+            .graph
+            .logits
+            .is_some_and(|id| node.outputs.contains(&id));
+        let inputs = from_fn(|i| {
+            node.inputs.get(i).map_or_else(
+                || self.dummy.clone(),
+                |id| {
+                    self.weights
+                        .get(id)
+                        .map_or_else(|| self.scratch[self.slots[id]].clone(), Clone::clone)
+                },
+            )
+        });
+        let storage = node
+            .inputs
+            .iter()
+            .map(|id| match self.weight_formats.get(id) {
+                None | Some(TensorDtype::F32) => Ok(DType::F32),
+                Some(TensorDtype::BF16) => Ok(DType::Bf16),
+                Some(TensorDtype::F16) => Ok(DType::F16),
+                Some(_) => Err(Error::unsupported("Metal weight storage format")),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let outputs = node
+            .outputs
+            .iter()
+            .map(|id| self.scratch[self.slots[id]].clone())
+            .collect::<Vec<_>>();
+        let dispatches = self.dispatches(
+            NodeArgs::lower(node, &self.specs, &storage, pages)?,
+            &outputs,
+        )?;
+        Ok(ForwardNode {
+            inputs,
+            dispatches,
+            state: node.states.first().copied(),
+            head,
+        })
+    }
+
+    /// Metal launch geometry for a lowered node: work items per token row for each kernel.
+    fn dispatches(&self, args: NodeArgs, outputs: &[Buffer]) -> Result<Vec<NodeDispatch>> {
+        let groups = |width: u32, group: u32| width / group.max(1);
+        let plan: Vec<(Pipeline, Vec<u32>, u32)> = match args {
+            NodeArgs::Embedding(a) => vec![(Pipeline::Embedding, a.words().into(), a.width)],
+            NodeArgs::Linear(a) => vec![(Pipeline::Linear, a.words().into(), a.outputs)],
+            NodeArgs::Norm(a) => vec![(
+                Pipeline::Norm,
+                a.words().into(),
+                groups(a.width, a.head_dim),
+            )],
+            NodeArgs::Split(parts) => parts
+                .iter()
+                .map(|part| (Pipeline::Split, part.words().into(), part.width))
+                .collect(),
+            NodeArgs::Rope(a) => vec![(Pipeline::Rope, a.words().into(), a.width)],
+            NodeArgs::Attention { append, attention } => vec![
+                (Pipeline::KvAppend, append.words().into(), append.kv_width),
+                (
+                    Pipeline::Attention,
+                    attention.words().into(),
+                    attention.query_heads,
+                ),
+            ],
+            NodeArgs::Conv(a) => vec![(Pipeline::Conv, a.words().into(), a.channels)],
+            NodeArgs::Delta(a) => vec![(Pipeline::Delta, a.words().into(), a.value_heads)],
+            NodeArgs::GatedNorm(a) => {
+                vec![(
+                    Pipeline::GatedNorm,
+                    a.words().into(),
+                    groups(a.width, a.head_dim),
+                )]
+            }
+            NodeArgs::Unary(a) => vec![(Pipeline::Unary, a.words().into(), a.width)],
+            NodeArgs::Binary(a) => vec![(Pipeline::Binary, a.words().into(), a.width)],
+        };
+        let mut next_output = outputs.iter();
+        plan.into_iter()
+            .map(|(pipeline, words, items)| {
+                let output = if pipeline.writes_state_only() {
+                    self.dummy.clone()
+                } else {
+                    next_output
+                        .next()
+                        .cloned()
+                        .ok_or_else(|| Error::invariant("dataflow node output"))?
+                };
+                Ok(NodeDispatch {
+                    dispatch: Dispatch::new(pipeline, &words, items as usize)?,
+                    output,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn encode_node(
@@ -189,69 +220,36 @@ impl MetalBackend {
                 .get(&id)
                 .map_or_else(|| &*s.tensors[&id], |b| &**b)
         });
-        let mut p = Params {
-            position: u32_size(chunk.start)?,
-            capacity: u32_size(s.capacity)?,
-            rows: u32_size(chunk.len())?,
-            ..node.params
-        };
-        if node.head {
-            p.start_row = p.rows - 1;
-            p.rows = 1;
-        }
-        let mut dispatches = 0;
-        if node.shader == "attention" {
-            let append = Params {
-                a: p.b
-                    .checked_mul(p.c)
-                    .ok_or_else(|| Error::invalid("KV width overflow"))?,
-                ..p
-            };
-            self.gpu.encode(
-                command,
-                "kv_append",
-                &Bindings {
-                    inputs: &inputs,
-                    state,
-                    output: &self.dummy,
-                    dummy: &self.dummy,
-                    page_table: &s.page_table,
-                    tokens: &s.token_buffer,
-                },
-                append,
-                append.a as usize * append.rows as usize,
-            )?;
-            dispatches += 1;
-        }
-        for output in &node.outputs {
-            p.n = output.n;
-            if node.shader == "split" {
-                p.b = output.split_offset;
-                p.c = output.split_width;
+        let rows = u32_size(chunk.len())?;
+        let span = if node.head {
+            RowSpan {
+                rows: 1,
+                first_row: rows - 1,
+                position: u32_size(chunk.start)?,
             }
-            let rows = if node.sequential { 1 } else { p.rows as usize };
-            let threads = if node.shader == "split" {
-                p.n as usize * rows
-            } else {
-                node.threads * rows
-            };
+        } else {
+            RowSpan {
+                rows,
+                first_row: 0,
+                position: u32_size(chunk.start)?,
+            }
+        };
+        for launch in &node.dispatches {
             self.gpu.encode(
                 command,
-                node.shader,
+                &launch.dispatch,
                 &Bindings {
                     inputs: &inputs,
                     state,
-                    output: &output.buffer,
+                    output: &launch.output,
                     dummy: &self.dummy,
                     page_table: &s.page_table,
                     tokens: &s.token_buffer,
                 },
-                p,
-                threads,
+                span,
             )?;
-            dispatches += 1;
         }
-        Ok(dispatches)
+        Ok(node.dispatches.len())
     }
 
     pub(super) fn encode_readout(
@@ -304,92 +302,5 @@ impl MetalBackend {
                 .min(start.saturating_add(self.config.block_size - start % self.config.block_size))
         };
         start..next
-    }
-}
-
-impl MetalBackend {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "The model stores F32 tensors; intermediate F64 accumulation is intentionally rounded back to F32 at this boundary"
-    )]
-    fn node_params(&self, node: &TensorNode, mut p: Params) -> Result<(Params, usize)> {
-        let mut threads = p.n as usize;
-        match &node.op {
-            TensorOp::MoeRoute { .. }
-            | TensorOp::ExpertLinear { .. }
-            | TensorOp::MoeCombine { .. }
-            | TensorOp::Scale => {
-                return Err(Error::unsupported(
-                    "MoE currently requires the CUDA backend",
-                ));
-            }
-            TensorOp::Linear => p.a = u32_size(self.specs[&node.inputs[0]].elements()?)?,
-            TensorOp::Norm {
-                epsilon,
-                offset,
-                head_dim,
-            } => {
-                p.a = u32_size(*head_dim)?;
-                p.epsilon = *epsilon;
-                p.offset = *offset;
-                threads /= head_dim;
-            }
-            TensorOp::Rope {
-                head_dim,
-                rotary_dim,
-                theta,
-                ..
-            } => {
-                p.a = u32_size(*head_dim)?;
-                p.b = u32_size(*rotary_dim)?;
-                p.theta = *theta as f32;
-            }
-            TensorOp::Attention {
-                query_heads,
-                kv_heads,
-                head_dim,
-                window,
-            } => {
-                p.e = u32_size(self.config.block_size)?;
-                p.f = u32_size(self.kv.capacity())?;
-                p.a = u32_size(*query_heads)?;
-                p.b = u32_size(*kv_heads)?;
-                p.c = u32_size(*head_dim)?;
-                p.d = u32_size(window.unwrap_or(0))?;
-                threads = *query_heads;
-            }
-            TensorOp::Conv { channels, kernel } => {
-                p.a = u32_size(*channels)?;
-                p.b = u32_size(*kernel)?;
-                threads = *channels;
-            }
-            TensorOp::Delta {
-                key_heads,
-                value_heads,
-                key_dim,
-                value_dim,
-                value_order,
-            } => {
-                p.a = u32_size(*key_heads)?;
-                p.b = u32_size(*value_heads)?;
-                p.c = u32_size(*key_dim)?;
-                p.d = u32_size(*value_dim)?;
-                p.e = u32_size(value_order.key_run(*key_heads, *value_heads))?;
-                threads = *value_heads;
-            }
-            TensorOp::GatedNorm { head_dim, epsilon } => {
-                p.a = u32_size(*head_dim)?;
-                p.epsilon = *epsilon;
-                threads /= head_dim;
-            }
-            TensorOp::Sigmoid | TensorOp::Multiply => p.a = 1,
-            TensorOp::MediaFeature { .. } => {
-                return Err(Error::unsupported(
-                    "media feature injection requires a backend with a vision encoder",
-                ));
-            }
-            _ => {}
-        }
-        Ok((p, threads))
     }
 }

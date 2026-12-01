@@ -36,6 +36,7 @@ infer-models.workspace = true
 infer-compiler.workspace = true
 infer-model-recipes.workspace = true
 infer-state.workspace = true
+infer-kernel-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -45,7 +46,6 @@ metal.workspace = true
 objc.workspace = true
 
 [dev-dependencies]
-infer-kernel-api.workspace = true
 infer-runtime.workspace = true
 infer-workloads.workspace = true
 infer-quality.workspace = true
