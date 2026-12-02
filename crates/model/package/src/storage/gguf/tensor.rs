@@ -14,7 +14,7 @@ pub struct TensorSpec {
     pub ty: GgufType,
 }
 
-/// The inverse of a value change a converter applied, undone when a float tensor is decoded.
+/// The inverse of a change a converter applied, undone when a float tensor is decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueTransform {
     /// Stored as is.
@@ -23,16 +23,40 @@ pub enum ValueTransform {
     PlusOne,
     /// Stored as `-exp(x)`, as llama.cpp stores gated-delta `A_log`.
     NegatedExp,
+    /// A canonical `[rows, columns]` matrix stored transposed.
+    Transposed { rows: usize, columns: usize },
+    /// A canonical `[rows, columns]` matrix stored as `flip(0).T`: llama.cpp stores the static
+    /// taps of a dynamic convolution per channel, oldest first, where the model indexes them by
+    /// backward distance.
+    FlippedTransposed { rows: usize, columns: usize },
 }
 
 impl ValueTransform {
     /// Recover the original values in place.
-    pub fn undo(self, values: &mut [f32]) {
+    ///
+    /// # Errors
+    /// Rejects a layout transform whose dimensions do not cover `values`.
+    pub fn undo(self, values: &mut [f32]) -> Result<()> {
         match self {
             Self::Identity => {}
             Self::PlusOne => values.iter_mut().for_each(|value| *value -= 1.0),
             Self::NegatedExp => values.iter_mut().for_each(|value| *value = (-*value).ln()),
+            Self::Transposed { rows, columns } | Self::FlippedTransposed { rows, columns } => {
+                if rows.checked_mul(columns) != Some(values.len()) {
+                    return Err(Error::invalid("GGUF layout transform shape"));
+                }
+                let flipped = matches!(self, Self::FlippedTransposed { .. });
+                let stored = values.to_vec();
+                for row in 0..rows {
+                    // Stored row `c` holds canonical column `c`, rows reversed when flipped.
+                    let source_column = if flipped { rows - 1 - row } else { row };
+                    for column in 0..columns {
+                        values[row * columns + column] = stored[column * rows + source_column];
+                    }
+                }
+            }
         }
+        Ok(())
     }
 }
 

@@ -12,9 +12,11 @@ mod request;
 mod scheduling;
 mod state_recipe;
 mod tokens;
+mod topology;
 mod workload;
 pub use dataflow::{
-    BufferLifetime, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage,
+    BufferLifetime, DataflowGraph, LogScale, RelativeBias, RouteScoring, TensorNode, TensorOp,
+    TensorSpec, TensorStorage,
 };
 pub use device_timing::{
     DeviceTimingConfig, DeviceTimingMode, DeviceTimingSample, OpClass, TimedGraph, TimedInterval,
@@ -56,6 +58,7 @@ pub use scheduling::{
     SchedulerConfig, SelectionEvidence, SelectionReason, TenantQuota, TimingSource,
 };
 pub use tokens::{ExecutionInput, OutputReadout, TokenBuffer, TokenSpan};
+pub use topology::{Application, BlockResidual, GateUpRows, Loop, MessageQueries, Topology};
 pub use workload::{
     DecisionAnswer, DecisionQuestion, DecisionReadout, DecisionSchema, FeaturePlan, Pooling,
     RankedDocument, SpeculationPlan, Workload, WorkloadOutput, WorkloadPlan,

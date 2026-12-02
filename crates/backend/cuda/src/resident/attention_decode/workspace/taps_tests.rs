@@ -70,6 +70,7 @@ impl Taps {
                 kv_heads,
                 head_dim,
                 window,
+                ..
             } = node.op
             else {
                 continue;

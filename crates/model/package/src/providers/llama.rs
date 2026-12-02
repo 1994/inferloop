@@ -149,6 +149,7 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         state,
         tied_embeddings: config.tie_word_embeddings,
         media_features: 0,
+        topology: None,
     };
     model.validate()?;
     Ok(ImportedModel::new(model, 0))

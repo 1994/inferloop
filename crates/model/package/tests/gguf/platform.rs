@@ -54,17 +54,50 @@ fn a_file_without_nextn_has_no_draft_and_one_with_only_nextn_is_rejected() {
 fn transforms_recover_the_converter_inputs() {
     let original = [-0.75_f32, 0.0, 0.125];
     let mut stored: Vec<f32> = original.iter().map(|w| 1.0 + w).collect();
-    ValueTransform::PlusOne.undo(&mut stored);
+    ValueTransform::PlusOne.undo(&mut stored).unwrap();
     assert_eq!(stored, original);
     let a_log = [0.5_f32, -1.25];
     let mut stored: Vec<f32> = a_log.iter().map(|x| -x.exp()).collect();
-    ValueTransform::NegatedExp.undo(&mut stored);
+    ValueTransform::NegatedExp.undo(&mut stored).unwrap();
     for (recovered, expected) in stored.iter().zip(a_log) {
         assert!(
             (recovered - expected).abs() < 1e-6,
             "{recovered} vs {expected}"
         );
     }
+}
+
+#[test]
+fn layout_transforms_recover_the_canonical_matrix() {
+    // Canonical [2, 3]: rows indexed by backward distance for the flipped form.
+    let canonical = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    // `.T` of it, as stored: [3, 2].
+    let mut stored = vec![1.0_f32, 4.0, 2.0, 5.0, 3.0, 6.0];
+    ValueTransform::Transposed {
+        rows: 2,
+        columns: 3,
+    }
+    .undo(&mut stored)
+    .unwrap();
+    assert_eq!(stored, canonical);
+    // `flip(0).T` of it: rows reversed, then transposed.
+    let mut stored = vec![4.0_f32, 1.0, 5.0, 2.0, 6.0, 3.0];
+    ValueTransform::FlippedTransposed {
+        rows: 2,
+        columns: 3,
+    }
+    .undo(&mut stored)
+    .unwrap();
+    assert_eq!(stored, canonical);
+    let mut short = vec![0.0_f32; 5];
+    assert!(
+        ValueTransform::Transposed {
+            rows: 2,
+            columns: 3
+        }
+        .undo(&mut short)
+        .is_err()
+    );
 }
 
 #[test]

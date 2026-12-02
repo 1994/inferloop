@@ -1,6 +1,6 @@
 use super::*;
 use infer_core::{OpId, TensorId};
-use infer_ir::{TensorNode, TensorOp, TensorSpec, TensorStorage, ValueHeadOrder};
+use infer_ir::{RelativeBias, TensorNode, TensorOp, TensorSpec, TensorStorage, ValueHeadOrder};
 use std::collections::BTreeMap;
 
 const PAGES: PageGeometry = PageGeometry {
@@ -126,6 +126,8 @@ fn attention_appends_one_kv_row_of_all_kv_heads() -> Result<()> {
             kv_heads: 2,
             head_dim: 16,
             window: Some(32),
+            bias: None,
+            sinks: false,
         },
         &[1, 2, 3],
         &[(4, 128)],
@@ -189,5 +191,31 @@ fn operators_without_a_dense_abi_and_quantized_storage_are_rejected() -> Result<
     assert!(NodeArgs::lower(&node, &specs, &[DType::F32], PAGES).is_err());
     let (node, specs) = lowered_node(TensorOp::Silu, &[1], &[(2, 8)])?;
     assert!(NodeArgs::lower(&node, &specs, &[DType::Fp8E4M3], PAGES).is_err());
+    Ok(())
+}
+
+#[test]
+fn attention_with_a_relative_bias_or_sinks_has_no_dense_abi() -> Result<()> {
+    for (bias, sinks) in [
+        (
+            Some(RelativeBias {
+                rank: 16,
+                extent: 1024,
+            }),
+            false,
+        ),
+        (None, true),
+    ] {
+        let op = TensorOp::Attention {
+            query_heads: 8,
+            kv_heads: 2,
+            head_dim: 16,
+            window: None,
+            bias,
+            sinks,
+        };
+        let (node, specs) = lowered_node(op, &[1, 2, 3], &[(4, 128)])?;
+        assert!(NodeArgs::lower(&node, &specs, &[DType::F32; 3], PAGES).is_err());
+    }
     Ok(())
 }

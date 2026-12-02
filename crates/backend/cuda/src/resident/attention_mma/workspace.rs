@@ -129,6 +129,7 @@ pub fn node_eligible(
         kv_heads,
         head_dim,
         window,
+        ..
     } = node.op
     else {
         return false;
