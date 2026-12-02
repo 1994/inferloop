@@ -1,18 +1,20 @@
 //! Bind expert banks once; kernels read only the selected matrices.
 use super::floats;
 use crate::constants::GIB;
+/// Bytes one expert part's read may stage.
+const EXPERT_STAGING: u64 = GIB as u64;
 use crate::mlp::Matrix;
 use crate::{
     constants::{F32_BYTES, FP8_BLOCK_COLUMNS},
     device::CudaDevice,
     mlp::ProjectionWeight,
-    resident::moe::ExpertBank,
+    resident::moe::{ExpertBank, ExpertStorage},
 };
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_cuda_kernels::runtime::bf16;
 use infer_cuda_kernels::runtime::f8e4m3fn;
 use infer_ir::{TensorOp, TensorStorage};
-use infer_models::{DeviceWeight, QuantizedPackage, WeightEncoding};
+use infer_models::{DeviceWeight, QuantizedPackage, WeightEncoding, WeightSource};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn load(
@@ -69,6 +71,9 @@ pub(super) fn load(
             .ok_or_else(|| Error::invalid("expert bank overflow"))?;
         admit(device, first.encoding(), rows, input)?;
         let projection = match first.encoding() {
+            WeightEncoding::Nvfp4Amax | WeightEncoding::Mxfp8 | WeightEncoding::GroupedInt(_) => {
+                packed(device, package, &parts)?
+            }
             WeightEncoding::Float => {
                 let mut data = Vec::new();
                 for part in &parts {
@@ -78,18 +83,19 @@ pub(super) fn load(
                             .map(bf16::from_f32),
                     );
                 }
-                ProjectionWeight::Dense(Matrix::upload(device, data, &[rows, input])?)
+                ExpertStorage::Projection(ProjectionWeight::Dense(Matrix::upload(
+                    device,
+                    data,
+                    &[rows, input],
+                )?))
             }
             WeightEncoding::Fp8Channel | WeightEncoding::Fp8Block => {
-                fp8(device, package, &parts, rows, input, output)?
+                ExpertStorage::Projection(fp8(device, package, &parts, rows, input, output)?)
             }
             WeightEncoding::MlxAffine(_) => {
                 return Err(Error::unsupported(
                     "MLX affine expert banks have no CUDA kernel",
                 ));
-            }
-            WeightEncoding::GroupedInt(_) => {
-                return Err(Error::unsupported("grouped-int expert weight"));
             }
             WeightEncoding::Nvfp4 => {
                 return Err(Error::unsupported(
@@ -108,6 +114,77 @@ pub(super) fn load(
         banks.insert(node.inputs[2], bank);
     }
     Ok((banks, bank_ids))
+}
+
+/// Stored bytes of every part's payload, expert after expert.
+fn concatenated(
+    package: &mut QuantizedPackage,
+    sources: impl Iterator<Item = Result<WeightSource>>,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for source in sources {
+        bytes.extend(package.read(&source?, EXPERT_STAGING)?);
+    }
+    Ok(bytes)
+}
+
+/// A bank whose packed encoding the expert kernels read as stored.
+fn packed(
+    device: &CudaDevice,
+    package: &mut QuantizedPackage,
+    parts: &[DeviceWeight],
+) -> Result<ExpertStorage> {
+    let runtime = device.runtime();
+    let scales = |part: &DeviceWeight| {
+        part.scale()
+            .cloned()
+            .ok_or_else(|| Error::invalid("packed expert scale"))
+    };
+    match &parts[0] {
+        DeviceWeight::Nvfp4Amax { .. } => {
+            let mut factors = Vec::with_capacity(parts.len());
+            for part in parts {
+                let DeviceWeight::Nvfp4Amax {
+                    amax, denominator, ..
+                } = part
+                else {
+                    return Err(Error::invalid("mixed expert bank encodings"));
+                };
+                let (amax, denominator) = (floats(package, amax)?, floats(package, denominator)?);
+                let (Some(amax), Some(denominator)) = (amax.first(), denominator.first()) else {
+                    return Err(Error::invalid("NVFP4 expert factor"));
+                };
+                factors.push(amax / denominator);
+            }
+            Ok(ExpertStorage::Nvfp4 {
+                codes: runtime.upload(concatenated(
+                    package,
+                    parts.iter().map(|p| Ok(p.data().clone())),
+                )?)?,
+                scales: runtime.upload(concatenated(package, parts.iter().map(scales))?)?,
+                factors: runtime.upload(factors)?,
+            })
+        }
+        DeviceWeight::Mxfp8 { .. } => Ok(ExpertStorage::Mxfp8 {
+            weight: runtime.upload(concatenated(
+                package,
+                parts.iter().map(|p| Ok(p.data().clone())),
+            )?)?,
+            scales: runtime.upload(concatenated(package, parts.iter().map(scales))?)?,
+        }),
+        DeviceWeight::GroupedInt { format, .. } if format.label() == "q8_0" => {
+            Ok(ExpertStorage::Q8_0 {
+                blocks: runtime.upload(concatenated(
+                    package,
+                    parts.iter().map(|p| Ok(p.data().clone())),
+                )?)?,
+            })
+        }
+        other => Err(Error::unsupported(format!(
+            "{:?} expert banks",
+            other.encoding()
+        ))),
+    }
 }
 
 fn admit(device: &CudaDevice, encoding: WeightEncoding, rows: usize, columns: usize) -> Result<()> {

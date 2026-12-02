@@ -76,6 +76,7 @@ impl Capture<'_> {
                 (key_heads, value_heads, key_dim, value_dim),
                 value_order.key_run(key_heads, value_heads),
             ),
+            TensorOp::ShortConv { .. } => self.checkpoint_short_conv(node, output, state, snapshot),
             _ => Err(error("unsupported checkpoint state operation")),
         }
     }

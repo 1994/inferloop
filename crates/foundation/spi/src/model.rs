@@ -215,6 +215,12 @@ pub trait ModelProvider: Send + Sync {
     fn anchor_slot(&self) -> &'static str {
         "embed_tokens.weight"
     }
+    /// Whether `slot` binds the leading rows of a stored tensor padded past the model's own
+    /// dimension, such as a vocabulary table rounded up for alignment. The remaining rows are not
+    /// part of the model and are never read.
+    fn padded_rows(&self, _slot: &str) -> bool {
+        false
+    }
     /// Hugging Face tensor name for one canonical weight slot under the resolved prefix.
     /// The language-model head is stored at the package root, outside the backbone prefix.
     fn weight_source(&self, slot: &str, prefix: &str) -> String {

@@ -48,6 +48,7 @@ fn geometries(
             kv_heads,
             head_dim,
             window,
+            ..
         } = node.op
         else {
             continue;
@@ -145,6 +146,8 @@ impl BatchBuilder<'_> {
             kv_heads,
             head_dim,
             window,
+            bias: None,
+            sinks: false,
         } = node.op
         else {
             return Ok(false);
@@ -217,6 +220,7 @@ impl BatchBuilder<'_> {
             kv_heads,
             head_dim,
             window,
+            ..
         } = node.op
         else {
             return Err(error("expected attention"));

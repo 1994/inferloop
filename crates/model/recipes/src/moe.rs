@@ -1,7 +1,7 @@
 //! Sparse `SwiGLU` with optional sigmoid-gated shared expert.
 use crate::decoder::Builder;
 use infer_core::{Error, Result, TensorId};
-use infer_ir::{FeedForward, ModelIr, TensorOp};
+use infer_ir::{FeedForward, ModelIr, RouteScoring, TensorOp};
 
 impl Builder {
     pub(crate) fn moe(&mut self, x: TensorId, prefix: &str, model: &ModelIr) -> Result<TensorId> {
@@ -30,6 +30,7 @@ impl Builder {
                 experts,
                 active,
                 normalize: normalize_topk,
+                scoring: RouteScoring::Softmax,
             },
             vec![scores],
             active
