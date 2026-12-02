@@ -1,9 +1,15 @@
 use super::{EncodedOp, MetalBackend, Sequence, u32_size};
+use crate::constants::{
+    ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_SIMDGROUPS,
+    GEMV_VECTOR, NORM_MAX_THREADS, SIMD_LANES,
+};
 use crate::device::MetalDevice;
 use crate::device::{Bindings, Dispatch, Pipeline};
 use infer_core::{Error, Result};
 use infer_ir::{DType, ExecutionProgram, ExecutionTask, StepPlan, TensorNode};
-use infer_kernel_api::abi::{INPUT_SLOTS, NodeArgs, PageGeometry, RowSpan};
+use infer_kernel_api::abi::{
+    INPUT_SLOTS, LinearArgs, NodeArgs, PageGeometry, RowSpan, StorageEncoding,
+};
 use infer_models::TensorDtype;
 use metal::Buffer;
 use std::array::from_fn;
@@ -35,6 +41,8 @@ impl MetalBackend {
             || self.config.prefix_cache_bytes > 0
                 && chunk.end.is_multiple_of(self.config.block_size);
         let mut dispatches = 0;
+        // One compute pass carries every node of the chunk; it closes only around blit copies.
+        let mut pass: Option<&metal::ComputeCommandEncoderRef> = None;
         for (index, ((node, prepared), compiled)) in self
             .graph
             .nodes
@@ -46,7 +54,11 @@ impl MetalBackend {
             let s = &self.sequences[&task.state];
             let timestamp_ns = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
             let start = Instant::now();
-            let encoded = self.encode_node(command, prepared, s, chunk.clone(), logits)?;
+            if prepared.head && !logits {
+                continue;
+            }
+            let compute = *pass.get_or_insert_with(|| command.new_compute_command_encoder());
+            let encoded = self.encode_node(compute, prepared, s, chunk.clone())?;
             if encoded == 0 {
                 continue;
             }
@@ -54,6 +66,9 @@ impl MetalBackend {
             if let Some(probes) = &s.probes
                 && let Some(layer) = self.layer_outputs.get(&node.id)
             {
+                if let Some(encoder) = pass.take() {
+                    encoder.end_encoding();
+                }
                 for (row, position) in chunk.clone().enumerate() {
                     MetalDevice::copy_range(
                         command,
@@ -84,6 +99,9 @@ impl MetalBackend {
                 elapsed_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 timestamp_ns,
             });
+        }
+        if let Some(encoder) = pass.take() {
+            encoder.end_encoding();
         }
         self.encode_readout(command, &self.sequences[&task.state], chunk, logits)?;
         Ok(dispatches)
@@ -148,45 +166,67 @@ impl MetalBackend {
         })
     }
 
-    /// Metal launch geometry for a lowered node: work items per token row for each kernel.
+    /// Metal launch geometry for a lowered node: per token row, either grid work items or
+    /// threadgroups of a chosen width for the cooperative kernels.
     fn dispatches(&self, args: NodeArgs, outputs: &[Buffer]) -> Result<Vec<NodeDispatch>> {
-        let groups = |width: u32, group: u32| width / group.max(1);
-        let plan: Vec<(Pipeline, Vec<u32>, u32)> = match args {
-            NodeArgs::Embedding(a) => vec![(Pipeline::Embedding, a.words().into(), a.width)],
-            NodeArgs::Linear(a) => vec![(Pipeline::Linear, a.words().into(), a.outputs)],
-            NodeArgs::Norm(a) => vec![(
-                Pipeline::Norm,
-                a.words().into(),
-                groups(a.width, a.head_dim),
-            )],
+        let columns = match &args {
+            NodeArgs::Linear(a) => a.outputs as usize,
+            _ => 0,
+        };
+        let plan: Vec<(Pipeline, Vec<u32>, u32, u64)> = match args {
+            NodeArgs::Embedding(a) => vec![(Pipeline::Embedding, a.words().into(), a.width, 0)],
+            NodeArgs::Linear(a) => vec![linear(a)?],
+            NodeArgs::Norm(a) => {
+                let (groups, threads) = norm_groups(a.width, a.head_dim);
+                vec![(Pipeline::Norm, a.words().into(), groups, threads)]
+            }
             NodeArgs::Split(parts) => parts
                 .iter()
-                .map(|part| (Pipeline::Split, part.words().into(), part.width))
+                .map(|part| (Pipeline::Split, part.words().into(), part.width, 0))
                 .collect(),
-            NodeArgs::Rope(a) => vec![(Pipeline::Rope, a.words().into(), a.width)],
-            NodeArgs::Attention { append, attention } => vec![
-                (Pipeline::KvAppend, append.words().into(), append.kv_width),
-                (
-                    Pipeline::Attention,
-                    attention.words().into(),
-                    attention.query_heads,
-                ),
-            ],
-            NodeArgs::Conv(a) => vec![(Pipeline::Conv, a.words().into(), a.channels)],
-            NodeArgs::Delta(a) => vec![(Pipeline::Delta, a.words().into(), a.value_heads)],
-            NodeArgs::GatedNorm(a) => {
-                vec![(
-                    Pipeline::GatedNorm,
-                    a.words().into(),
-                    groups(a.width, a.head_dim),
-                )]
+            NodeArgs::Rope(a) => vec![(Pipeline::Rope, a.words().into(), a.width, 0)],
+            NodeArgs::Attention { append, attention } => {
+                if u64::from(attention.head_dim) > ATTENTION_LANE_DIMS * SIMD_LANES {
+                    return Err(Error::unsupported("Metal attention head_dim above 256"));
+                }
+                vec![
+                    (
+                        Pipeline::KvAppend,
+                        append.words().into(),
+                        append.kv_width,
+                        0,
+                    ),
+                    (
+                        Pipeline::Attention,
+                        attention.words().into(),
+                        attention.query_heads,
+                        ATTENTION_SIMDGROUPS * SIMD_LANES,
+                    ),
+                ]
             }
-            NodeArgs::Unary(a) => vec![(Pipeline::Unary, a.words().into(), a.width)],
-            NodeArgs::Binary(a) => vec![(Pipeline::Binary, a.words().into(), a.width)],
+            NodeArgs::Conv(a) => vec![(Pipeline::Conv, a.words().into(), a.channels, 0)],
+            NodeArgs::Delta(a) => {
+                if u64::from(a.key_dim) > DELTA_MAX_KEY_DIM {
+                    return Err(Error::unsupported("Metal delta-rule key_dim above 256"));
+                }
+                let threads = u64::from(a.value_dim).next_multiple_of(SIMD_LANES);
+                vec![(Pipeline::Delta, a.words().into(), a.value_heads, threads)]
+            }
+            NodeArgs::GatedNorm(a) => {
+                let (groups, threads) = norm_groups(a.width, a.head_dim);
+                vec![(Pipeline::GatedNorm, a.words().into(), groups, threads)]
+            }
+            NodeArgs::Unary(a) => vec![(Pipeline::Unary, a.words().into(), a.width, 0)],
+            NodeArgs::Binary(a) => vec![(Pipeline::Binary, a.words().into(), a.width, 0)],
         };
         let mut next_output = outputs.iter();
         plan.into_iter()
-            .map(|(pipeline, words, items)| {
+            .map(|(pipeline, words, items, threads)| {
+                if threads > self.gpu.max_threads(pipeline) {
+                    return Err(Error::unsupported(
+                        "Metal threadgroup exceeds the pipeline's thread limit",
+                    ));
+                }
                 let output = if pipeline.writes_state_only() {
                     self.dummy.clone()
                 } else {
@@ -195,25 +235,24 @@ impl MetalBackend {
                         .cloned()
                         .ok_or_else(|| Error::invariant("dataflow node output"))?
                 };
-                Ok(NodeDispatch {
-                    dispatch: Dispatch::new(pipeline, &words, items as usize)?,
-                    output,
-                })
+                let dispatch = if threads == 0 {
+                    Dispatch::new(pipeline, &words, items as usize)?
+                } else {
+                    Dispatch::grouped(pipeline, &words, items as usize, threads)?
+                }
+                .with_columns(columns);
+                Ok(NodeDispatch { dispatch, output })
             })
             .collect()
     }
 
     pub(super) fn encode_node(
         &self,
-        command: &metal::CommandBufferRef,
+        encoder: &metal::ComputeCommandEncoderRef,
         node: &ForwardNode,
         s: &Sequence,
         chunk: Range<usize>,
-        compute_logits: bool,
     ) -> Result<usize> {
-        if node.head && !compute_logits {
-            return Ok(0);
-        }
         let inputs = node.inputs.each_ref().map(|b| &**b);
         let state = node.state.map_or(&*self.dummy, |id| {
             self.kv_buffers
@@ -236,7 +275,7 @@ impl MetalBackend {
         };
         for launch in &node.dispatches {
             self.gpu.encode(
-                command,
+                encoder,
                 &launch.dispatch,
                 &Bindings {
                     inputs: &inputs,
@@ -303,4 +342,34 @@ impl MetalBackend {
         };
         start..next
     }
+}
+
+/// Threadgroups and their width for a norm over `group`-wide slices of a `width`-wide row.
+fn norm_groups(width: u32, group: u32) -> (u32, u64) {
+    let threads = u64::from(group)
+        .next_multiple_of(SIMD_LANES)
+        .clamp(SIMD_LANES, NORM_MAX_THREADS);
+    (width / group.max(1), threads)
+}
+
+/// The vectorized GEMV for the weight's storage when rows are 16-byte aligned; otherwise the
+/// scalar SIMD-row kernel.
+fn linear(args: LinearArgs) -> Result<(Pipeline, Vec<u32>, u32, u64)> {
+    if !args.inputs.is_multiple_of(GEMV_VECTOR) {
+        return Ok((Pipeline::Linear, args.words().into(), args.outputs, 0));
+    }
+    let pipeline = match StorageEncoding::unpack(args.encodings, 1)? {
+        StorageEncoding::F32 => Pipeline::LinearVectorF32,
+        StorageEncoding::Bf16 => Pipeline::LinearVectorBf16,
+        StorageEncoding::F16 => Pipeline::LinearVectorF16,
+    };
+    let per_group = GEMV_SIMDGROUPS * GEMV_OUTPUTS;
+    let groups = u32::try_from(u64::from(args.outputs).div_ceil(per_group))
+        .map_err(|_| Error::invalid("GEMV group count overflow"))?;
+    Ok((
+        pipeline,
+        args.words().into(),
+        groups,
+        GEMV_SIMDGROUPS * SIMD_LANES,
+    ))
 }

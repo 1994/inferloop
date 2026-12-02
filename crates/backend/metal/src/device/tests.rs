@@ -22,9 +22,10 @@ fn tiled_prefill_and_decode_cover_partial_rows_columns_and_k_tiles() -> Result<(
                     outputs: u32::try_from(columns).map_err(|_| Error::invalid("test columns"))?,
                     encodings: 0,
                 };
+                let encoder = command.new_compute_command_encoder();
                 gpu.encode(
-                    command,
-                    &Dispatch::new(Pipeline::Linear, &args.words(), columns)?,
+                    encoder,
+                    &Dispatch::new(Pipeline::Linear, &args.words(), columns)?.with_columns(columns),
                     &Bindings {
                         inputs: &[&input, &weight],
                         state: &dummy,
@@ -39,6 +40,7 @@ fn tiled_prefill_and_decode_cover_partial_rows_columns_and_k_tiles() -> Result<(
                         position: 0,
                     },
                 )?;
+                encoder.end_encoding();
                 command.commit();
                 command.wait_until_completed();
                 assert_eq!(command.status(), metal::MTLCommandBufferStatus::Completed);
