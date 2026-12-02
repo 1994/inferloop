@@ -1,0 +1,246 @@
+//! Routed projections over weight-only packed expert banks (NVFP4, MXFP8, `Q8_0`), through the
+//! hand-written `expert-ops` kernels of the CUDA backend, embedded as nvcc PTX. Each launch checks
+//! its operands against the bank's extents and records without waiting.
+#![expect(
+    unsafe_code,
+    reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
+)]
+use crate::contract::buffer::{Buffer, Owner};
+use crate::contract::kernels::ExpertWeight;
+use crate::contract::plan::ExpertPlan;
+use crate::contract::recording::{Foreign, Recording};
+use crate::tile::backend_error;
+use crate::tile::runtime::{Argument, KernelLaunch};
+use cuda_core::{Device, Function};
+use infer_core::{Error, Result};
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// The kernels' PTX, built by `tools/cuda/kernels.py` from the registered source.
+const PTX: &str = include_str!("../../../../cuda/kernels/expert-ops/expert-ops-sm120.ptx");
+/// Threads of one block: eight warps, one output each.
+const THREADS: u32 = 256;
+/// Threads per output.
+const WARP: usize = 32;
+/// Columns per NVFP4 scale.
+const NVFP4_GROUP: usize = 16;
+/// Columns per MXFP8 exponent and per `Q8_0` block.
+const BLOCK: usize = 32;
+/// Bytes of one `Q8_0` block: an F16 scale and 32 int8 values.
+const Q8_BYTES: usize = 34;
+/// Every entry of the module.
+const ENTRIES: [&str; 6] = [
+    "expert_nvfp4",
+    "expert_mxfp8",
+    "expert_q8_0",
+    "expert_major_nvfp4",
+    "expert_major_mxfp8",
+    "expert_major_q8_0",
+];
+/// Routed rows from which one warp per expert row beats one warp per output: each weight is then
+/// read once per launch, not once per routed row. Below it, most experts see no row at all.
+const EXPERT_MAJOR_ROWS: usize = 64;
+/// Routed rows one expert-major launch gathers per expert.
+const EXPERT_MAJOR_PAIRS: usize = 2048;
+/// Weight rows and input columns one expert-major block tiles.
+const EXPERT_MAJOR_TILE: usize = 64;
+
+/// The loaded entries of one device, by name; `None` when it cannot load the PTX.
+type Loaded = Option<Arc<BTreeMap<&'static str, Arc<Function>>>>;
+
+/// Entries per device ordinal.
+fn entries(ordinal: usize) -> Result<Loaded> {
+    static LOADED: OnceLock<Mutex<BTreeMap<usize, Loaded>>> = OnceLock::new();
+    let cache = LOADED.get_or_init(Mutex::default);
+    let poisoned = || Error::invariant("expert kernel module cache poisoned");
+    let cached = cache.lock().map_err(|_| poisoned())?.get(&ordinal).cloned();
+    if let Some(entries) = cached {
+        return Ok(entries);
+    }
+    let device = Device::new(ordinal).map_err(backend_error)?;
+    let loaded = match device.load_module_from_ptx_src(PTX) {
+        Ok(module) => {
+            let mut functions = BTreeMap::new();
+            for name in ENTRIES {
+                functions.insert(
+                    name,
+                    Arc::new(module.load_function(name).map_err(backend_error)?),
+                );
+            }
+            Some(Arc::new(functions))
+        }
+        Err(_) => None,
+    };
+    Ok(cache
+        .lock()
+        .map_err(|_| poisoned())?
+        .entry(ordinal)
+        .or_insert(loaded)
+        .clone())
+}
+
+struct Launch {
+    function: Arc<Function>,
+    grid: u32,
+    arguments: Vec<Argument>,
+}
+
+impl Foreign for Launch {
+    fn enqueue(self, stream: *mut c_void) -> Result<()> {
+        // SAFETY: `experts` built `arguments` in the entry's parameter order and types, over
+        // buffers it checked against the bank's extents and the recording retains.
+        let launch = unsafe {
+            KernelLaunch::new(
+                self.function,
+                stream as usize,
+                self.grid,
+                THREADS,
+                self.arguments,
+            )
+        };
+        launch.enqueue_on(stream)
+    }
+}
+
+fn index(value: usize) -> Result<i32> {
+    i32::try_from(value).map_err(|_| Error::invalid("packed expert extent exceeds i32"))
+}
+
+/// Record the routed projection of `(out, x, routes)` by a packed bank.
+/// # Errors
+/// Rejects extents that disagree with the plan or the bank, or a device without the kernels.
+pub(super) fn experts(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &ExpertPlan,
+    (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
+    weight: ExpertWeight<'_>,
+) -> Result<()> {
+    let ExpertPlan {
+        experts,
+        active,
+        rows,
+        input,
+        routed_input,
+    } = *plan;
+    let per_token = active
+        .checked_mul(rows)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| Error::invalid("packed expert plan"))?;
+    if !out.len().is_multiple_of(per_token) || experts == 0 {
+        return Err(Error::invalid("packed expert output"));
+    }
+    let tokens = out.len() / per_token;
+    let x_rows = tokens * if routed_input { active } else { 1 };
+    let cells = experts * rows;
+    if x.len() != x_rows * input
+        || routes.len() != tokens * active * 2
+        || !input.is_multiple_of(BLOCK)
+    {
+        return Err(Error::invalid("packed expert operands"));
+    }
+    let common = |arguments: &mut Vec<Argument>| -> Result<()> {
+        arguments.extend([
+            Argument::I32(index(tokens)?),
+            Argument::I32(index(active)?),
+            Argument::I32(index(rows)?),
+            Argument::I32(index(input)?),
+            Argument::I32(i32::from(routed_input)),
+            Argument::I32(index(experts)?),
+        ]);
+        Ok(())
+    };
+    let head = [
+        Argument::buffer(out),
+        Argument::buffer(x),
+        Argument::buffer(routes),
+    ];
+    let (name, mut arguments) = bank_arguments(recording, weight, (experts, cells, input), &head)?;
+    common(&mut arguments)?;
+    recording.retain(out);
+    recording.retain(x);
+    recording.retain(routes);
+    let entries = entries(ordinal)?
+        .ok_or_else(|| Error::unsupported("packed expert kernels on this device"))?;
+    // Many routed rows read each weight once through the expert-major form.
+    let major = (EXPERT_MAJOR_ROWS..=EXPERT_MAJOR_PAIRS).contains(&(tokens * active))
+        && input.is_multiple_of(EXPERT_MAJOR_TILE);
+    // Expert-major blocks take one expert and a tile of rows; the others, one output per warp.
+    let (name, threads) = if major {
+        let blocks = experts * rows.div_ceil(EXPERT_MAJOR_TILE);
+        (
+            name.replacen("expert_", "expert_major_", 1),
+            blocks * THREADS as usize,
+        )
+    } else {
+        (name.to_owned(), out.len() * WARP)
+    };
+    let function = entries
+        .get(name.as_str())
+        .ok_or_else(|| Error::invariant("expert entry missing from its module"))?;
+    let grid = u32::try_from(threads.div_ceil(THREADS as usize))
+        .map_err(|_| Error::invalid("packed expert grid"))?;
+    let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid,
+            arguments,
+        },
+        keep,
+    )
+}
+
+/// The entry and the bank's arguments after the shared `head`, with the bank's extents checked.
+fn bank_arguments(
+    recording: &Recording<'_>,
+    weight: ExpertWeight<'_>,
+    (experts, cells, input): (usize, usize, usize),
+    head: &[Argument],
+) -> Result<(&'static str, Vec<Argument>)> {
+    Ok(match weight {
+        ExpertWeight::Nvfp4 {
+            codes,
+            scales,
+            factors,
+        } => {
+            if codes.len() != cells * input / 2
+                || scales.len() != cells * input / NVFP4_GROUP
+                || factors.len() != experts
+            {
+                return Err(Error::invalid("NVFP4 expert bank extents"));
+            }
+            recording.retain(codes);
+            recording.retain(scales);
+            recording.retain(factors);
+            let mut arguments = head.to_vec();
+            arguments.extend([
+                Argument::buffer(codes),
+                Argument::buffer(scales),
+                Argument::buffer(factors),
+            ]);
+            ("expert_nvfp4", arguments)
+        }
+        ExpertWeight::Mxfp8 { weight, scales } => {
+            if weight.len() != cells * input || scales.len() != cells * input / BLOCK {
+                return Err(Error::invalid("MXFP8 expert bank extents"));
+            }
+            recording.retain(weight);
+            recording.retain(scales);
+            let mut arguments = head.to_vec();
+            arguments.extend([Argument::buffer(weight), Argument::buffer(scales)]);
+            ("expert_mxfp8", arguments)
+        }
+        ExpertWeight::Q8_0 { blocks } => {
+            if blocks.len() != cells * input / BLOCK * Q8_BYTES {
+                return Err(Error::invalid("Q8_0 expert bank extents"));
+            }
+            recording.retain(blocks);
+            let mut arguments = head.to_vec();
+            arguments.push(Argument::buffer(blocks));
+            ("expert_q8_0", arguments)
+        }
+        _ => return Err(Error::invariant("not a packed expert bank")),
+    })
+}

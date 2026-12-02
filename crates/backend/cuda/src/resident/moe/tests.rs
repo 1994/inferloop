@@ -52,6 +52,7 @@ fn routing_matches_independent_reference() -> Result<(), Box<dyn Error>> {
                         experts: scores.len(),
                         active,
                         normalize,
+                        scoring: infer_ir::RouteScoring::Softmax,
                     },
                     &[&scores],
                     None,

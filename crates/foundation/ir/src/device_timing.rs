@@ -170,16 +170,22 @@ impl OpClass {
             TensorOp::Linear | TensorOp::ExpertLinear { .. } => Self::Projection,
             TensorOp::Attention { .. } => Self::Attention,
             TensorOp::Delta { .. } => Self::Recurrence,
-            TensorOp::Conv { .. } => Self::Convolution,
-            TensorOp::Norm { .. } | TensorOp::GatedNorm { .. } => Self::Norm,
+            TensorOp::Conv { .. } | TensorOp::ShortConv { .. } => Self::Convolution,
+            TensorOp::Norm { .. }
+            | TensorOp::GatedNorm { .. }
+            | TensorOp::UnitNorm { .. }
+            | TensorOp::HeadClip { .. }
+            | TensorOp::DepthMix { .. } => Self::Norm,
             TensorOp::Rope { .. } => Self::Rope,
             TensorOp::Silu
             | TensorOp::Sigmoid
+            | TensorOp::Softcap { .. }
+            | TensorOp::Subtract
             | TensorOp::Multiply
             | TensorOp::Scale
             | TensorOp::Add
             | TensorOp::MediaFeature { .. } => Self::Elementwise,
-            TensorOp::Split { .. } => Self::Layout,
+            TensorOp::Split { .. } | TensorOp::Concat => Self::Layout,
             TensorOp::MoeRoute { .. } | TensorOp::MoeCombine { .. } => Self::Routing,
         }
     }

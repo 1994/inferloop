@@ -95,7 +95,13 @@ pub trait GgufArchitecture: Sync {
         vision: Option<&Metadata>,
     ) -> Result<Vec<u8>>;
     /// Where a stored text tensor goes; `None` for a tensor the architecture does not know.
-    fn tensor(&self, tensor: &TensorSpec, layers: &LayerPlan) -> Option<MappedTensor>;
+    /// `text` is the file's metadata, for a mapping that depends on a block's kind.
+    fn tensor(
+        &self,
+        tensor: &TensorSpec,
+        layers: &LayerPlan,
+        text: &Metadata,
+    ) -> Option<MappedTensor>;
     /// Architecture checks beyond "every tensor maps", before any tensor is read.
     /// # Errors
     /// Rejects geometry or storage the architecture cannot load.

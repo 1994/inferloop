@@ -89,6 +89,7 @@ impl Workspace {
                 kv_heads,
                 head_dim,
                 window,
+                ..
             } = node.op
             else {
                 continue;
@@ -183,6 +184,7 @@ impl Workspace {
                     kv_heads,
                     head_dim,
                     window,
+                    ..
                 } = node.op
                 else {
                     return false;
@@ -262,6 +264,7 @@ impl Workspace {
                 kv_heads,
                 head_dim,
                 window,
+                ..
             } = node.op
             else {
                 continue;

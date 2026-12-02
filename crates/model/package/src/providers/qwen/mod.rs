@@ -263,6 +263,7 @@ impl QwenProvider {
             media_features: encoder
                 .as_ref()
                 .map_or(0, |encoder| encoder.deepstack_layers.len()),
+            topology: None,
         };
         model.validate()?;
         Ok(family_description(

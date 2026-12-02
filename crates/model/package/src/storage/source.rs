@@ -312,6 +312,13 @@ impl PackageSource {
         })
     }
 
+    /// `hf_quant_config.json`, which a NVIDIA Model Optimizer package stores beside its config.
+    /// # Errors
+    /// Returns an I/O or capacity error for an unreadable or oversized file.
+    pub fn hf_quant_config(&self) -> Result<Option<Vec<u8>>> {
+        read_optional(&self.root, "hf_quant_config.json", CONFIG_MAX_BYTES)
+    }
+
     /// Canonicalized package root.
     #[must_use]
     pub fn root(&self) -> &Path {

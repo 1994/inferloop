@@ -1,6 +1,7 @@
 //! Operator-family traits implemented by each kernel source.
 
 use super::attention::Attention;
+use super::block_residual::BlockResidual;
 use super::draft::Draft;
 use super::vision::Vision;
 use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8};
@@ -758,6 +759,21 @@ pub enum ExpertWeight<'a> {
         block_columns: usize,
         quantized_inputs: bool,
     },
+    /// Weight-only NVFP4: `[experts, rows, input / 2]` E2M1 code pairs (even column in the low
+    /// nibble), `[experts, rows, input / 16]` E4M3 scale bytes and one F32 factor per expert.
+    Nvfp4 {
+        codes: Buffer<'a, u8>,
+        scales: Buffer<'a, u8>,
+        factors: Buffer<'a, f32>,
+    },
+    /// Weight-only MXFP8: `[experts, rows, input]` E4M3 bytes and `[experts, rows, input / 32]`
+    /// UE8M0 exponents.
+    Mxfp8 {
+        weight: Buffer<'a, u8>,
+        scales: Buffer<'a, u8>,
+    },
+    /// GGML `Q8_0` rows: per 32 columns an F16 scale then 32 int8 values, `[experts, rows]` rows.
+    Q8_0 { blocks: Buffer<'a, u8> },
 }
 
 /// Mixture-of-experts kernels. Every method records and never waits.
@@ -1256,6 +1272,7 @@ pub struct Kernels {
     pub sampling: Box<dyn Sampling>,
     pub recurrent: Box<dyn Recurrent>,
     pub recurrent_pool: Box<dyn RecurrentPool>,
+    pub block_residual: Box<dyn BlockResidual>,
 }
 
 /// What a family method a kernel source does not provide returns.

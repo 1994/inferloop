@@ -1,0 +1,153 @@
+//! Decoder structure beyond one mixer and one feed-forward per layer.
+//!
+//! [`crate::ModelIr::mixers`] lists the executed layer applications. A family whose layers read
+//! more than the previous layer's output, or whose layers run more than once, describes that wiring
+//! here so its recipe can build the graph from the model alone.
+use crate::LogScale;
+use infer_core::{Error, Result};
+use serde::{Deserialize, Serialize};
+
+/// How the executed layer applications connect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Topology {
+    BlockResidual(BlockResidual),
+}
+
+/// A decoder with block attention residuals.
+///
+/// Every sublayer reads a learned softmax mix of the states that closed earlier blocks and the
+/// running sum of the current block, instead of the residual stream alone.
+///
+/// Attention uses clipped heads, a hidden-state conditioned relative bias, sinks and residual short
+/// convolutions; the feed-forward is a sigmoid-routed mixture of softcapped `SwiGLU` experts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockResidual {
+    /// Stored decoder layers; with a loop, the applications outnumber them.
+    pub layers: usize,
+    /// A block closes before every layer whose index is a multiple of this.
+    pub layers_per_block: usize,
+    pub looped: Option<Loop>,
+    /// Taps of every short convolution.
+    pub conv_kernel: usize,
+    /// Relative-bias states per head.
+    pub relative_rank: usize,
+    /// L2 clip threshold of query and key heads.
+    pub head_clip: f32,
+    /// L2 clip threshold of the relative-bias states.
+    pub relative_clip: f32,
+    /// Position gain of the global layers' queries and relative states.
+    pub log_scale: LogScale,
+    /// Softcaps of the expert gate and up projections.
+    pub expert_softcaps: [f32; 2],
+    pub logit_softcap: f32,
+    /// Factor on the renormalized expert weights.
+    pub route_scale: f32,
+    /// How the stored fused gate-up projection orders its rows.
+    #[serde(default)]
+    pub gate_up_rows: GateUpRows,
+    /// How the stored message queries are grouped.
+    #[serde(default)]
+    pub message_queries: MessageQueries,
+}
+
+/// Row order of a stored fused gate-up expert projection: a weight layout, so the graph splits
+/// the projection the way the rows are stored instead of the loader moving them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateUpRows {
+    /// Gate and up rows alternate, gate first.
+    #[default]
+    Interleaved,
+    /// All gate rows, then all up rows.
+    Halves,
+}
+
+/// Grouping of the stored message queries of a loop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageQueries {
+    /// Two tensors of `2 * looped layers` rows: query and MLP queries of each layer, then its
+    /// key and value queries.
+    #[default]
+    Stacked,
+    /// One `[4, hidden]` tensor per looped layer: query, key, value and MLP queries.
+    PerLayer,
+}
+
+/// Layers `start..end` run `passes` times with shared weights. Every pass after the first restarts
+/// from the state before the loop and reads messages from the previous pass through gates of
+/// rank `gate_rank`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Loop {
+    pub start: usize,
+    pub end: usize,
+    pub passes: usize,
+    pub gate_rank: usize,
+}
+
+/// One executed application of a stored layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Application {
+    pub layer: usize,
+    /// Pass over the loop, zero outside it.
+    pub pass: usize,
+}
+
+impl BlockResidual {
+    /// Every layer application in execution order: the layers before the loop, each pass over
+    /// the loop, then the layers after it.
+    pub fn applications(&self) -> impl Iterator<Item = Application> + use<> {
+        let layers = self.layers;
+        let (start, end, passes) = self.looped.map_or((layers, layers, 1), |looped| {
+            (looped.start, looped.end, looped.passes)
+        });
+        let once = |layer| Application { layer, pass: 0 };
+        (0..start)
+            .map(once)
+            .chain(
+                (0..passes).flat_map(move |pass| {
+                    (start..end).map(move |layer| Application { layer, pass })
+                }),
+            )
+            .chain((end..layers).map(once))
+    }
+
+    /// # Errors
+    /// Rejects block, loop or clip parameters that cannot describe `applications` executed
+    /// layer applications.
+    pub fn validate(&self, applications: usize) -> Result<()> {
+        let finite = [
+            self.head_clip,
+            self.relative_clip,
+            self.log_scale.alpha,
+            self.log_scale.floor,
+            self.expert_softcaps[0],
+            self.expert_softcaps[1],
+            self.logit_softcap,
+            self.route_scale,
+        ];
+        let block = self.layers_per_block;
+        let looped_ok = self.looped.is_none_or(|looped| {
+            looped.start > 0
+                && looped.start < looped.end
+                && looped.end <= self.layers
+                && looped.passes > 0
+                && looped.gate_rank > 0
+                && looped.start.is_multiple_of(block)
+                && looped.end.is_multiple_of(block)
+        });
+        if self.layers == 0
+            || block == 0
+            || self.conv_kernel < 2
+            || self.relative_rank == 0
+            || !looped_ok
+            || finite
+                .iter()
+                .any(|value| !(value.is_finite() && *value > 0.0))
+            || self.applications().count() != applications
+        {
+            return Err(Error::invalid("invalid block-residual topology"));
+        }
+        Ok(())
+    }
+}
