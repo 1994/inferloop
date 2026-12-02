@@ -1,6 +1,5 @@
 use super::{SelectedBackend, Selection};
 use crate::constants::DEFAULT_KV_PAGE_TOKENS;
-use crate::constants::DEFAULT_PREFILL_CHUNK_TOKENS;
 use crate::constants::DEFAULT_STAGING_MIB;
 use crate::constants::MIB;
 use crate::support::memory::utilization_bytes;
@@ -61,6 +60,7 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
         )));
     }
     let mut package = infer_models::QuantizedPackage::open(path, ModelId::new(1)?)?;
+    let defaults = MetalConfig::default();
     Ok(SelectedBackend::Metal(Box::new(
         MetalBackend::from_quantized(
             &mut package,
@@ -70,13 +70,13 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
                 kv_cache_blocks: selection.num_gpu_blocks_override,
                 prefill_chunk_tokens: selection
                     .max_num_batched_tokens
-                    .unwrap_or(DEFAULT_PREFILL_CHUNK_TOKENS),
+                    .unwrap_or(defaults.prefill_chunk_tokens),
                 upload_staging_bytes: selection
                     .upload_staging_mib
                     .unwrap_or(DEFAULT_STAGING_MIB)
                     .checked_mul(MIB)
                     .ok_or_else(|| Error::invalid("upload staging size overflow"))?,
-                ..Default::default()
+                ..defaults
             },
         )?,
     )))

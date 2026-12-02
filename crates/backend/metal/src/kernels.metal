@@ -1,6 +1,7 @@
 // Compiled after the generated kernel ABI header (infer_abi.h), which declares the parameter
 // blocks, binding slots and encoding codes used below.
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 #define BUFFERS(ARGS) device const float* x [[buffer(INFER_BIND_INPUT0)]], \
 device const float* w [[buffer(INFER_BIND_INPUT1)]], device const float* v [[buffer(INFER_BIND_INPUT2)]], \
@@ -249,6 +250,86 @@ GROUPED("q8_0", Q8_0Blocks)
 GROUPED("q4_k", Q4_KBlocks)
 GROUPED("q5_k", Q5_KBlocks)
 GROUPED("q6_k", Q6_KBlocks)
+// Matrix-unit projection for prefill: C[token][output] = sum_k X[token][k] * W[output][k].
+// A 128-thread threadgroup computes MMA_OUTPUTS outputs x MMA_TOKENS tokens per MMA_DEPTH-wide K
+// step; each SIMD group owns a 32-output x 16-token quadrant as 4 x 2 accumulators of 8 x 8.
+// Weights decode to F32 in threadgroup memory (dense element-wise, grouped one 32-value chunk per
+// thread), activations stage alongside, and accumulation stays F32. Requires inputs % 32 == 0.
+struct DenseF32 { static void stage(device const float* w, uint row, uint k, uint inputs, threadgroup float* out) {
+  device const float4* src=reinterpret_cast<device const float4*>(w+row*inputs+k);
+  for(uint v=0;v<4;v++) { float4 x=src[v]; out[4*v]=x.x; out[4*v+1]=x.y; out[4*v+2]=x.z; out[4*v+3]=x.w; } } };
+struct DenseBf16 { static void stage(device const float* w, uint row, uint k, uint inputs, threadgroup float* out) {
+  device const ushort4* src=reinterpret_cast<device const ushort4*>(reinterpret_cast<device const ushort*>(w)+row*inputs+k);
+  for(uint v=0;v<4;v++) { ushort4 u=src[v];
+    out[4*v]=as_type<float>(uint(u.x)<<16); out[4*v+1]=as_type<float>(uint(u.y)<<16);
+    out[4*v+2]=as_type<float>(uint(u.z)<<16); out[4*v+3]=as_type<float>(uint(u.w)<<16); } } };
+struct DenseF16 { static void stage(device const float* w, uint row, uint k, uint inputs, threadgroup float* out) {
+  device const half4* src=reinterpret_cast<device const half4*>(reinterpret_cast<device const half*>(w)+row*inputs+k);
+  for(uint v=0;v<4;v++) { float4 x=float4(src[v]); out[4*v]=x.x; out[4*v+1]=x.y; out[4*v+2]=x.z; out[4*v+3]=x.w; } } };
+// Dense formats stage 16 values per thread (two threads per row); grouped formats decode one
+// 32-value chunk per thread (one thread per row, half the threadgroup idle while staging).
+template<typename Q> struct GroupedStage { static void stage(device const float* w, uint row, uint k, uint inputs, threadgroup float* out) {
+  float values[32];
+  Q::decode(reinterpret_cast<device const uchar*>(w)+row*(inputs/Q::values())*Q::bytes(), k/32, values);
+  for(uint i=0;i<32;i++) out[i]=values[i]; } };
+template<typename S, bool GROUPED>
+kernel void linear_matrix(BUFFERS(LinearArgs), uint2 tile [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float weights[MMA_OUTPUTS*MMA_DEPTH];
+  threadgroup float staged[MMA_TOKENS*MMA_DEPTH];
+  uint output0=tile.x*MMA_OUTPUTS, token0=tile.y*MMA_TOKENS;
+  uint quadrant_outputs=(sg%2)*32, quadrant_tokens=(sg/2)*16;
+  simdgroup_float8x8 acc[4][2];
+  for(uint i=0;i<4;i++) for(uint j=0;j<2;j++) acc[i][j]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+  for(uint k0=0;k0<p.inputs;k0+=MMA_DEPTH) {
+    if(GROUPED) {
+      if(tid<MMA_OUTPUTS) {
+        uint row=output0+tid;
+        if(row<p.outputs) S::stage(w,row,k0,p.inputs,weights+tid*MMA_DEPTH);
+        else for(uint i=0;i<MMA_DEPTH;i++) weights[tid*MMA_DEPTH+i]=0.0f;
+      }
+    } else {
+      uint row=output0+tid/2, part=(tid%2)*16;
+      if(row<p.outputs) S::stage(w,row,k0+part,p.inputs,weights+(tid/2)*MMA_DEPTH+part);
+      else for(uint i=0;i<16;i++) weights[(tid/2)*MMA_DEPTH+part+i]=0.0f;
+    }
+    {
+      uint token=token0+tid/4, part=(tid%4)*8;
+      for(uint i=0;i<8;i++)
+        staged[(tid/4)*MMA_DEPTH+part+i]=token<s.rows ? x[(token+s.first_row)*p.inputs+k0+part+i] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint k=0;k<MMA_DEPTH;k+=8) {
+      simdgroup_float8x8 a[4], b[2];
+      for(uint i=0;i<4;i++) simdgroup_load(a[i], weights+(quadrant_outputs+8*i)*MMA_DEPTH+k, MMA_DEPTH);
+      for(uint j=0;j<2;j++) simdgroup_load(b[j], staged+(quadrant_tokens+8*j)*MMA_DEPTH+k, MMA_DEPTH, ulong2(0, 0), true);
+      for(uint i=0;i<4;i++) for(uint j=0;j<2;j++) simdgroup_multiply_accumulate(acc[i][j],a[i],b[j],acc[i][j]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  // Stage C^T through the weight tile, then write the in-bounds part.
+  threadgroup float* result=weights;
+  for(uint i=0;i<4;i++) for(uint j=0;j<2;j++)
+    simdgroup_store(acc[i][j], result+(quadrant_tokens+8*j)*MMA_OUTPUTS+quadrant_outputs+8*i, MMA_OUTPUTS, ulong2(0, 0), true);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for(uint i=tid;i<MMA_TOKENS*MMA_OUTPUTS;i+=MMA_THREADS) {
+    uint token=token0+i/MMA_OUTPUTS, output=output0+i%MMA_OUTPUTS;
+    if(token<s.rows && output<p.outputs) out[token*p.outputs+output]=result[i];
+  }
+}
+#define MATRIX(NAME, STAGE, GROUPED_FLAG) \
+template [[host_name("linear_matrix_" NAME)]] kernel void linear_matrix<STAGE,GROUPED_FLAG>(BUFFERS(LinearArgs), uint2, uint, uint);
+MATRIX("f32", DenseF32, false)
+MATRIX("bf16", DenseBf16, false)
+MATRIX("f16", DenseF16, false)
+MATRIX("q4_0", GroupedStage<Q4_0Blocks>, true)
+MATRIX("q4_1", GroupedStage<Q4_1Blocks>, true)
+MATRIX("q5_0", GroupedStage<Q5_0Blocks>, true)
+MATRIX("q5_1", GroupedStage<Q5_1Blocks>, true)
+MATRIX("q8_0", GroupedStage<Q8_0Blocks>, true)
+MATRIX("q4_k", GroupedStage<Q4_KBlocks>, true)
+MATRIX("q5_k", GroupedStage<Q5_KBlocks>, true)
+MATRIX("q6_k", GroupedStage<Q6_KBlocks>, true)
 // 4 token rows x 4 output columns; shared tiles reuse both operands.
 // Each SIMD lane preserves the same K-strided accumulation order as decode.
 kernel void linear_prefill(BUFFERS(LinearArgs), uint2 group [[threadgroup_position_in_grid]],

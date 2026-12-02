@@ -18,11 +18,11 @@ use crate::constants::TILED_PREFILL_TILE_COLUMNS;
 use crate::constants::TILED_PREFILL_TILE_ROWS;
 use crate::constants::{
     ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_ROWS,
-    MAX_SIMDGROUPS, SIMD_LANES,
+    MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS, MMA_TOKENS, SIMD_LANES,
 };
 use infer_core::{Error, ErrorCode, Result};
 use infer_ir::GroupedIntFormat;
-use infer_kernel_api::abi::{Binding, INPUT_SLOTS, RowSpan, header};
+use infer_kernel_api::abi::{Binding, INPUT_SLOTS, RowSpan, StorageEncoding, header};
 use metal::{
     Buffer, BufferRef, CommandBufferRef, CommandQueue, CompileOptions, ComputeCommandEncoderRef,
     ComputePipelineState, Device, MTLResourceOptions, MTLSize, objc,
@@ -35,6 +35,12 @@ use std::slice::from_raw_parts;
 
 /// Most parameter words any kernel ABI block holds.
 const MAX_ARGS_WORDS: usize = 8;
+/// Dense storages with a matrix-unit projection, in pipeline-table order before the grouped ones.
+const MATRIX_DENSE: [StorageEncoding; 3] = [
+    StorageEncoding::F32,
+    StorageEncoding::Bf16,
+    StorageEncoding::F16,
+];
 
 /// A compiled MSL entry point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +68,8 @@ pub enum Pipeline {
     LinearGrouped(GroupedIntFormat),
     /// Grouped-integer projection over `GEMV_ROWS` token rows per threadgroup.
     LinearGroupedRows(GroupedIntFormat),
+    /// Matrix-unit projection tile for multi-row dispatches, by weight storage.
+    LinearMatrix(StorageEncoding),
 }
 impl Pipeline {
     const DENSE: [Self; 19] = [
@@ -87,11 +95,27 @@ impl Pipeline {
     ];
     /// Every compiled entry point, in table order.
     fn all() -> impl Iterator<Item = Self> {
-        Self::DENSE.into_iter().chain(
-            GroupedIntFormat::ALL
+        Self::DENSE
+            .into_iter()
+            .chain(
+                GroupedIntFormat::ALL.into_iter().flat_map(|format| {
+                    [Self::LinearGrouped(format), Self::LinearGroupedRows(format)]
+                }),
+            )
+            .chain(
+                [
+                    StorageEncoding::F32,
+                    StorageEncoding::Bf16,
+                    StorageEncoding::F16,
+                ]
                 .into_iter()
-                .flat_map(|format| [Self::LinearGrouped(format), Self::LinearGroupedRows(format)]),
-        )
+                .chain(
+                    GroupedIntFormat::ALL
+                        .into_iter()
+                        .map(StorageEncoding::Grouped),
+                )
+                .map(Self::LinearMatrix),
+            )
     }
     /// Position in the compiled pipeline table.
     fn slot(self) -> usize {
@@ -105,6 +129,21 @@ impl Pipeline {
         match self {
             Self::LinearGrouped(format) => grouped(format, 0),
             Self::LinearGroupedRows(format) => grouped(format, 1),
+            Self::LinearMatrix(encoding) => {
+                let index = MATRIX_DENSE
+                    .iter()
+                    .position(|candidate| *candidate == encoding)
+                    .unwrap_or_else(|| {
+                        MATRIX_DENSE.len()
+                            + GroupedIntFormat::ALL
+                                .iter()
+                                .position(|candidate| {
+                                    StorageEncoding::Grouped(*candidate) == encoding
+                                })
+                                .unwrap_or_default()
+                    });
+                Self::DENSE.len() + 2 * GroupedIntFormat::ALL.len() + index
+            }
             dense => Self::DENSE
                 .iter()
                 .position(|candidate| *candidate == dense)
@@ -158,6 +197,17 @@ impl Pipeline {
             Self::LinearGroupedRows(format) => {
                 return Cow::Owned(format!("linear_grouped_rows_{}", format.label()));
             }
+            Self::LinearMatrix(encoding) => {
+                return Cow::Owned(format!(
+                    "linear_matrix_{}",
+                    match encoding {
+                        StorageEncoding::F32 => "f32",
+                        StorageEncoding::Bf16 => "bf16",
+                        StorageEncoding::F16 => "f16",
+                        StorageEncoding::Grouped(format) => format.label(),
+                    }
+                ));
+            }
             Self::Embedding => "embedding",
             Self::Linear => "linear",
             Self::LinearVectorF32 => "linear_vector_f32",
@@ -192,6 +242,8 @@ pub struct Dispatch {
     group_threads: u64,
     /// Output columns of a projection, for the tiled prefill grid when a dispatch covers rows.
     columns: usize,
+    /// The matrix-unit projection a dispatch of at least `MMA_MIN_ROWS` rows runs instead.
+    matrix: Option<Pipeline>,
 }
 impl Dispatch {
     /// A launch of `items` work items per row.
@@ -226,12 +278,19 @@ impl Dispatch {
             items,
             group_threads,
             columns: 0,
+            matrix: None,
         })
     }
     /// Records a projection's output columns for the tiled multi-row GEMM.
     #[must_use]
     pub const fn with_columns(mut self, columns: usize) -> Self {
         self.columns = columns;
+        self
+    }
+    /// Records the matrix-unit projection that serves multi-row dispatches of this projection.
+    #[must_use]
+    pub const fn with_matrix(mut self, matrix: Pipeline) -> Self {
+        self.matrix = Some(matrix);
         self
     }
     fn args(&self) -> &[u32] {
@@ -502,6 +561,9 @@ impl MetalDevice {
         span: RowSpan,
     ) -> Result<()> {
         let rows = span.rows as usize;
+        if let Some(matrix) = dispatch.matrix.filter(|_| span.rows >= MMA_MIN_ROWS) {
+            return self.encode_matrix(encoder, matrix, dispatch, bindings, span);
+        }
         let multi_row = dispatch.pipeline.multi_row().filter(|(pipeline, _)| {
             rows > 1 && (*pipeline != Pipeline::LinearPrefill || self.tiled_prefill)
         });
@@ -531,6 +593,42 @@ impl MetalDevice {
             threads
         };
         encoder.set_compute_pipeline_state(pipeline);
+        Self::bind(encoder, dispatch, bindings, span)?;
+        if tiled {
+            encoder.dispatch_thread_groups(
+                MTLSize::new(
+                    (dispatch.columns as u64).div_ceil(TILED_PREFILL_TILE_COLUMNS),
+                    (rows as u64).div_ceil(TILED_PREFILL_TILE_ROWS),
+                    1,
+                ),
+                MTLSize::new(TILED_PREFILL_THREADGROUP, 1, 1),
+            );
+        } else if selected.grouped() {
+            encoder.dispatch_thread_groups(
+                MTLSize::new(threads as u64, 1, 1),
+                MTLSize::new(dispatch.group_threads, 1, 1),
+            );
+        } else {
+            encoder.dispatch_threads(
+                MTLSize::new(threads as u64, 1, 1),
+                MTLSize::new(
+                    (threads as u64)
+                        .min(pipeline.max_total_threads_per_threadgroup())
+                        .clamp(1, MAX_DECODE_THREADGROUP),
+                    1,
+                    1,
+                ),
+            );
+        }
+        Ok(())
+    }
+    /// Binds a launch's buffers and parameter blocks to the open pass.
+    fn bind(
+        encoder: &ComputeCommandEncoderRef,
+        dispatch: &Dispatch,
+        bindings: &Bindings<'_>,
+        span: RowSpan,
+    ) -> Result<()> {
         for index in 0..INPUT_SLOTS {
             encoder.set_buffer(
                 u64::from(Binding::input(index)?.slot()),
@@ -564,32 +662,27 @@ impl MetalDevice {
             size_of_val(&span) as u64,
             span.as_ptr().cast(),
         );
-        if tiled {
-            encoder.dispatch_thread_groups(
-                MTLSize::new(
-                    (dispatch.columns as u64).div_ceil(TILED_PREFILL_TILE_COLUMNS),
-                    (rows as u64).div_ceil(TILED_PREFILL_TILE_ROWS),
-                    1,
-                ),
-                MTLSize::new(TILED_PREFILL_THREADGROUP, 1, 1),
-            );
-        } else if selected.grouped() {
-            encoder.dispatch_thread_groups(
-                MTLSize::new(threads as u64, 1, 1),
-                MTLSize::new(dispatch.group_threads, 1, 1),
-            );
-        } else {
-            encoder.dispatch_threads(
-                MTLSize::new(threads as u64, 1, 1),
-                MTLSize::new(
-                    (threads as u64)
-                        .min(pipeline.max_total_threads_per_threadgroup())
-                        .clamp(1, MAX_DECODE_THREADGROUP),
-                    1,
-                    1,
-                ),
-            );
-        }
+        Ok(())
+    }
+    /// Encodes a matrix-unit projection over every row of `span`.
+    fn encode_matrix(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        matrix: Pipeline,
+        dispatch: &Dispatch,
+        bindings: &Bindings<'_>,
+        span: RowSpan,
+    ) -> Result<()> {
+        encoder.set_compute_pipeline_state(&self.pipelines[matrix.slot()]);
+        Self::bind(encoder, dispatch, bindings, span)?;
+        encoder.dispatch_thread_groups(
+            MTLSize::new(
+                (dispatch.columns as u64).div_ceil(MMA_OUTPUTS),
+                u64::from(span.rows).div_ceil(MMA_TOKENS),
+                1,
+            ),
+            MTLSize::new(MMA_THREADS, 1, 1),
+        );
         Ok(())
     }
     /// Largest threadgroup the compiled pipeline accepts.
@@ -653,6 +746,10 @@ fn shader_source() -> String {
         ("DELTA_MAX_KEY_DIM", DELTA_MAX_KEY_DIM),
         ("GEMV_OUTPUTS", GEMV_OUTPUTS),
         ("GEMV_ROWS", GEMV_ROWS),
+        ("MMA_OUTPUTS", MMA_OUTPUTS),
+        ("MMA_TOKENS", MMA_TOKENS),
+        ("MMA_DEPTH", MMA_DEPTH),
+        ("MMA_THREADS", MMA_THREADS),
         ("MAX_SIMDGROUPS", MAX_SIMDGROUPS),
     ] {
         // Writing to a String cannot fail.

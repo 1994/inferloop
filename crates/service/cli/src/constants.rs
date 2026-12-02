@@ -42,9 +42,6 @@ pub const DEFAULT_DEVICE_MEMORY_GIB: u64 = 32;
 /// Default KV page size in tokens when a caller does not override it.
 #[cfg(metal_backend)]
 pub const DEFAULT_KV_PAGE_TOKENS: usize = 16;
-/// Default maximum token rows in one native device prefill chunk.
-#[cfg(metal_backend)]
-pub const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 32;
 /// Pause between polls while a device step is still in flight.
 #[cfg(native_backend)]
 pub const DEVICE_POLL_INTERVAL: Duration = Duration::from_micros(100);
