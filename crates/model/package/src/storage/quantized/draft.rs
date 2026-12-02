@@ -383,7 +383,9 @@ fn column_blocks(weight: &DeviceWeight, hidden: usize, parts: usize) -> Result<V
                     token_input: *token_input,
                 })
             }
-            DeviceWeight::Nvfp4 { .. } => Err(Error::unsupported("draft fc encoding")),
+            DeviceWeight::Nvfp4 { .. }
+            | DeviceWeight::Nvfp4Amax { .. }
+            | DeviceWeight::Mxfp8 { .. } => Err(Error::unsupported("draft fc encoding")),
             DeviceWeight::GroupedInt { .. } => Err(Error::unsupported("grouped-int draft weight")),
         })
         .collect()

@@ -43,6 +43,7 @@ fn decoder(hidden_size: usize, layers: usize) -> ModelIr {
         state: vec![],
         tied_embeddings: false,
         media_features: 0,
+        topology: None,
     }
 }
 

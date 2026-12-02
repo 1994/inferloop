@@ -111,11 +111,17 @@ impl NodeArgs {
                 rotary_dim: word(*rotary_dim)?,
                 theta: narrow(*theta),
             }),
+            TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => {
+                return Err(Error::unsupported(
+                    "no dense kernel ABI for attention with a relative bias or sinks",
+                ));
+            }
             TensorOp::Attention {
                 query_heads,
                 kv_heads,
                 head_dim,
                 window,
+                ..
             } => Self::attention(width, *query_heads, *kv_heads, *head_dim, *window, pages)?,
             TensorOp::Conv { channels, kernel } => Self::Conv(ConvArgs {
                 channels: word(*channels)?,
@@ -151,7 +157,14 @@ impl NodeArgs {
             | TensorOp::ExpertLinear { .. }
             | TensorOp::MoeCombine { .. }
             | TensorOp::Scale
-            | TensorOp::MediaFeature { .. } => {
+            | TensorOp::MediaFeature { .. }
+            | TensorOp::ShortConv { .. }
+            | TensorOp::DepthMix { .. }
+            | TensorOp::HeadClip { .. }
+            | TensorOp::UnitNorm { .. }
+            | TensorOp::Softcap { .. }
+            | TensorOp::Concat
+            | TensorOp::Subtract => {
                 return Err(Error::unsupported(format!(
                     "no dense kernel ABI for {:?}",
                     node.op.operation(false)

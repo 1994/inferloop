@@ -27,6 +27,13 @@ impl KernelProvider for CudaKernels {
             Operation::MoeRoute,
             Operation::ExpertMatMul,
             Operation::MoeCombine,
+            Operation::ShortConvolution,
+            Operation::DepthMix,
+            Operation::HeadClip,
+            Operation::UnitNorm,
+            Operation::Softcap,
+            Operation::Concat,
+            Operation::Subtract,
             Operation::Silu,
             Operation::Sigmoid,
             Operation::Multiply,
@@ -87,5 +94,15 @@ const fn lowering(operation: Operation) -> (&'static str, &'static str) {
         | Operation::Pool
         | Operation::Rank
         | Operation::Decision => ("capture.rs", "Capture::operation"),
+        Operation::ShortConvolution
+        | Operation::DepthMix
+        | Operation::HeadClip
+        | Operation::UnitNorm
+        | Operation::Softcap
+        | Operation::Concat
+        | Operation::Subtract => (
+            "capture_block_residual.rs",
+            "Capture::record_block_residual",
+        ),
     }
 }

@@ -17,6 +17,8 @@
 | `fixtures` | [export-qwen-golden.py](fixtures/export-qwen-golden.py)、[export-text-golden.py](fixtures/export-text-golden.py) | 独立参考的模型与文本 golden 导出 |
 | `fixtures` | [export-moe-golden.py](fixtures/export-moe-golden.py)、[export-moe-operators.py](fixtures/export-moe-operators.py) | [MoE 单卡验证](../docs/guides/moe-validation.md)的模型与 FP8 独立参考 |
 | `fixtures` | [export-inkling-reference.py](fixtures/export-inkling-reference.py) | 用 llama.cpp 服务跑 Inkling 2 GGUF，导出提示 token、greedy token 与 top-k，作为[接入方案](../docs/plans/engineering/inkling2.md)的端到端参考 |
+| `fixtures` | [export-inkling-operators.py](fixtures/export-inkling-operators.py) | 用 Transformers 的 Inkling 模块在随机参数上导出算子 golden，供 `infer-reference-ops` 对照 |
+| `fixtures` | [check-dataflow-graph.py](fixtures/check-dataflow-graph.py) | 在真实权重上逐节点执行导出的数据流图（专家按需反量化），与 llama.cpp 参考比较 greedy token 与 top-k |
 | `fixtures` | [requirements.txt](fixtures/requirements.txt) | 参考导出环境的固定依赖 |
 | `bench/containers` | [README.md](bench/containers/README.md) | 排序索引、摘要查找与实际 PrefixCache 的候选容器对比，独立依赖图 |
 | `bench/cpu` | [Cargo.toml](bench/cpu/Cargo.toml) | 隔离的 release 分配计数与协议测量，通过 `make check-cpu` 运行 |

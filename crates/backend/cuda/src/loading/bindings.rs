@@ -19,7 +19,7 @@ use infer_core::{Error, OpId, Result, TensorId};
 use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{DataflowGraph, KvCacheEncoding, TensorOp, TensorStorage};
 use infer_models::mrope::axes as mrope_axes;
-use infer_models::{QuantizedPackage, TensorDtype};
+use infer_models::{QuantizedPackage, TensorDtype, WeightSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -215,17 +215,7 @@ fn bind_tensors(
             }
             weights.projections.insert(tensor.id, projection);
         } else if embeddings.contains(&tensor.id) {
-            if source.data().dtype != TensorDtype::BF16 {
-                return Err(Error::unsupported("CUDA embedding requires BF16"));
-            }
-            let bytes = package.read(source.data(), MAX_EMBEDDING_READ_BYTES)?;
-            let values = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|v| bf16::from_bits(u16::from_le_bytes(*v)))
-                .collect();
-            drop(bytes);
+            let values = embedding_rows(package, source.data())?;
             weights
                 .embeddings
                 .insert(tensor.id, device.runtime().upload(values)?);
@@ -583,4 +573,46 @@ fn bind_activation(
         weights.input_scales.insert(id, *value);
     }
     Ok(())
+}
+
+/// An embedding table as BF16 rows: BF16 as stored, other floats converted, and a quantized GGUF
+/// table decoded, keeping the leading rows its view binds.
+fn embedding_rows(package: &mut QuantizedPackage, data: &WeightSource) -> Result<Vec<bf16>> {
+    if data.dtype == TensorDtype::BF16 {
+        let bytes = package.read(data, MAX_EMBEDDING_READ_BYTES)?;
+        return Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|v| bf16::from_bits(u16::from_le_bytes(*v)))
+            .collect());
+    }
+    if data.dtype.is_host_float() {
+        return Ok(floats(package, data)?
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect());
+    }
+    if data
+        .view
+        .as_ref()
+        .is_some_and(|view| view.element_offset != 0)
+    {
+        return Err(Error::unsupported(
+            "quantized embedding view past the first row",
+        ));
+    }
+    let elements = data
+        .shape
+        .iter()
+        .try_fold(1usize, |n, d| n.checked_mul(*d))
+        .ok_or_else(|| Error::invalid("embedding shape overflow"))?;
+    let mut values = package
+        .decoded(&data.name)?
+        .ok_or_else(|| Error::unsupported("CUDA embedding of a quantized safetensors table"))?;
+    if values.len() < elements {
+        return Err(Error::invalid("decoded embedding shorter than its view"));
+    }
+    values.truncate(elements);
+    Ok(values.into_iter().map(bf16::from_f32).collect())
 }
