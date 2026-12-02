@@ -148,8 +148,8 @@ impl Pipeline {
             .position(|candidate| candidate == self)
             .ok_or_else(|| Error::invariant("pipeline missing from the compiled table"))
     }
-    /// Whether every work item advances all token rows itself, so the grid does not grow with
-    /// the row count (recurrent kernels that must see rows in order).
+    /// Whether every work item advances its run's token rows itself, so the grid grows with the
+    /// run count rather than the row count (recurrent kernels that must see rows in order).
     const fn sequential(self) -> bool {
         matches!(self, Self::Conv | Self::Delta)
     }
@@ -183,20 +183,6 @@ impl Pipeline {
             Self::LinearBlocks(encoding) => Some((Self::LinearBlocksRows(encoding), GEMV_ROWS)),
             _ => None,
         }
-    }
-    /// Whether each output row depends only on the same input row and on weights, so rows of
-    /// different sequences can share one launch. Kernels that read per-sequence tokens,
-    /// positions, page tables or recurrent state launch once per sequence.
-    pub const fn row_independent(self) -> bool {
-        !matches!(
-            self,
-            Self::Embedding
-                | Self::Rope
-                | Self::KvAppend
-                | Self::Attention
-                | Self::Conv
-                | Self::Delta
-        )
     }
     /// Whether the kernel writes only the bound state (the KV append), not a node output.
     pub const fn writes_state_only(self) -> bool {
@@ -316,10 +302,6 @@ impl Dispatch {
         self.matrix = Some(matrix.slot()?);
         Ok(self)
     }
-    /// The launched pipeline.
-    pub const fn pipeline(&self) -> Pipeline {
-        self.pipeline
-    }
     fn args(&self) -> &[u32] {
         &self.words[..self.len]
     }
@@ -353,20 +335,30 @@ pub struct MetalDevice {
 }
 pub struct Bindings<'a> {
     pub inputs: &'a [&'a BufferRef],
-    pub state: &'a BufferRef,
+    /// The KV pool, or for a recurrent kernel the table of its runs' state addresses.
+    pub state: Bound<'a>,
     pub output: &'a BufferRef,
     pub dummy: &'a BufferRef,
-    pub page_table: &'a BufferRef,
-    pub tokens: &'a BufferRef,
-    /// Byte offsets at which each input and the output are bound, so one sequence's rows of a
-    /// batched activation look like row zero to a per-sequence kernel.
-    pub offsets: RowOffsets,
+    pub tables: RowTables<'a>,
 }
-/// Binding byte offsets of a launch's inputs and output.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RowOffsets {
-    pub inputs: [u64; INPUT_SLOTS],
-    pub output: u64,
+/// A buffer bound from a byte offset.
+#[derive(Clone, Copy)]
+pub struct Bound<'a> {
+    pub buffer: &'a BufferRef,
+    pub offset: u64,
+}
+impl<'a> Bound<'a> {
+    /// The whole buffer, from its start.
+    pub const fn whole(buffer: &'a BufferRef) -> Self {
+        Self { buffer, offset: 0 }
+    }
+}
+/// The per-row tables a dispatch reads: concatenated page tables, row infos and run infos.
+#[derive(Clone, Copy)]
+pub struct RowTables<'a> {
+    pub pages: Bound<'a>,
+    pub rows: Bound<'a>,
+    pub runs: Bound<'a>,
 }
 impl MetalDevice {
     pub fn allocate_bytes(&self, bytes: u64) -> Result<Buffer> {
@@ -615,7 +607,7 @@ impl MetalDevice {
                 usize::try_from(block)
                     .map_err(|_| Error::invalid("row block exceeds address space"))?,
             ),
-            None if dispatch.pipeline.sequential() => 1,
+            None if dispatch.pipeline.sequential() => span.runs as usize,
             None => rows,
         };
         let threads = dispatch
@@ -679,21 +671,23 @@ impl MetalDevice {
                         .copied()
                         .unwrap_or(bindings.dummy),
                 ),
-                bindings.offsets.inputs[index],
+                0,
             );
         }
-        encoder.set_buffer(u64::from(Binding::State.slot()), Some(bindings.state), 0);
         encoder.set_buffer(
-            u64::from(Binding::Output.slot()),
-            Some(bindings.output),
-            bindings.offsets.output,
+            u64::from(Binding::State.slot()),
+            Some(bindings.state.buffer),
+            bindings.state.offset,
         );
-        encoder.set_buffer(
-            u64::from(Binding::PageTable.slot()),
-            Some(bindings.page_table),
-            0,
-        );
-        encoder.set_buffer(u64::from(Binding::Tokens.slot()), Some(bindings.tokens), 0);
+        encoder.set_buffer(u64::from(Binding::Output.slot()), Some(bindings.output), 0);
+        for (binding, table) in [
+            (Binding::PageTable, bindings.tables.pages),
+            (Binding::Rows, bindings.tables.rows),
+            (Binding::Runs, bindings.tables.runs),
+        ] {
+            encoder.set_buffer(u64::from(binding.slot()), Some(table.buffer), table.offset);
+        }
+
         let args = dispatch.args();
         encoder.set_bytes(
             u64::from(Binding::Args.slot()),

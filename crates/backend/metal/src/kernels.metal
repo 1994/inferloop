@@ -3,12 +3,22 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
+// The device address of one run's recurrent state; recurrent kernels bind one per run.
+struct StateRef { device float* data; };
 #define BUFFERS(ARGS) device const float* x [[buffer(INFER_BIND_INPUT0)]], \
 device const float* w [[buffer(INFER_BIND_INPUT1)]], device const float* v [[buffer(INFER_BIND_INPUT2)]], \
 device const float* z [[buffer(INFER_BIND_INPUT3)]], device const float* bias [[buffer(INFER_BIND_INPUT4)]], \
 device float* state [[buffer(INFER_BIND_STATE)]], device float* out [[buffer(INFER_BIND_OUTPUT)]], \
 constant ARGS& p [[buffer(INFER_BIND_ARGS)]], constant RowSpan& s [[buffer(INFER_BIND_SPAN)]], \
-device const uint* page_table [[buffer(INFER_BIND_PAGE_TABLE)]], device const uint* tokens [[buffer(INFER_BIND_TOKENS)]]
+device const uint* page_table [[buffer(INFER_BIND_PAGE_TABLE)]], device const RowInfo* row_info [[buffer(INFER_BIND_ROWS)]], \
+device const RunInfo* runs [[buffer(INFER_BIND_RUNS)]]
+#define RECURRENT(ARGS) device const float* x [[buffer(INFER_BIND_INPUT0)]], \
+device const float* w [[buffer(INFER_BIND_INPUT1)]], device const float* v [[buffer(INFER_BIND_INPUT2)]], \
+device const float* z [[buffer(INFER_BIND_INPUT3)]], device const float* bias [[buffer(INFER_BIND_INPUT4)]], \
+device const StateRef* states [[buffer(INFER_BIND_STATE)]], device float* out [[buffer(INFER_BIND_OUTPUT)]], \
+constant ARGS& p [[buffer(INFER_BIND_ARGS)]], constant RowSpan& s [[buffer(INFER_BIND_SPAN)]], \
+device const uint* page_table [[buffer(INFER_BIND_PAGE_TABLE)]], device const RowInfo* row_info [[buffer(INFER_BIND_ROWS)]], \
+device const RunInfo* runs [[buffer(INFER_BIND_RUNS)]]
 #define THREAD uint t [[thread_position_in_grid]], \
 uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]]
 inline float weight(device const float* data, uint at, uint input, uint encodings) {
@@ -519,14 +529,15 @@ kernel void rope(BUFFERS(RopeArgs), THREAD) {
   uint i=t%p.width%p.head_dim, start=t-i, halfdim=p.rotary_dim/2;
   if(i>=p.rotary_dim) { out[t]=x[t]; return; }
   uint j=i%halfdim;
-  float angle=float(s.position+t/p.width)/pow(p.theta,float(2*j)/float(p.rotary_dim));
+  float angle=float(row_info[t/p.width].position)/pow(p.theta,float(2*j)/float(p.rotary_dim));
   float sn=sin(angle), c=cos(angle);
   out[t]= i<halfdim ? x[start+j]*c-x[start+j+halfdim]*sn : x[start+j+halfdim]*c+x[start+j]*sn;
 }
 kernel void kv_append(BUFFERS(KvAppendArgs), THREAD) {
   if(t>=p.kv_width*s.rows) return;
-  uint pos=s.position+t/p.kv_width, col=t%p.kv_width;
-  uint row=page_table[pos/p.page_tokens]*p.page_tokens+pos%p.page_tokens;
+  RowInfo info=row_info[t/p.kv_width];
+  uint pos=info.position, col=t%p.kv_width;
+  uint row=page_table[info.pages+pos/p.page_tokens]*p.page_tokens+pos%p.page_tokens;
   state[row*p.kv_width+col]=w[t]; state[p.pool_pages*p.page_tokens*p.kv_width+row*p.kv_width+col]=v[t];
 }
 // ATTENTION_LANE_DIMS head dimensions per SIMD lane bound head_dim to ATTENTION_MAX_HEAD_DIM;
@@ -539,7 +550,8 @@ kernel void attention(BUFFERS(AttentionArgs), GROUP) {
   threadgroup float partial_max[ATTENTION_SIMDGROUPS], partial_sum[ATTENTION_SIMDGROUPS];
   threadgroup float partial_acc[ATTENTION_SIMDGROUPS*ATTENTION_MAX_HEAD_DIM];
   uint batch=group/p.query_heads, head=group%p.query_heads, kh=head/(p.query_heads/p.kv_heads);
-  uint width=p.kv_heads*p.head_dim, q=batch*p.width+head*p.head_dim, position=s.position+batch;
+  RowInfo info=row_info[batch];
+  uint width=p.kv_heads*p.head_dim, q=batch*p.width+head*p.head_dim, position=info.position;
   uint first=p.window>0 && position+1>p.window ? position+1-p.window : 0;
   uint values=p.pool_pages*p.page_tokens*width;
   float scale=rsqrt(float(p.head_dim)), running=-INFINITY, denominator=0;
@@ -550,7 +562,7 @@ kernel void attention(BUFFERS(AttentionArgs), GROUP) {
     acc[j]=0;
   }
   for(uint pos=first+sg;pos<=position;pos+=sgs) {
-    uint base=(page_table[pos/p.page_tokens]*p.page_tokens+pos%p.page_tokens)*width+kh*p.head_dim;
+    uint base=(page_table[info.pages+pos/p.page_tokens]*p.page_tokens+pos%p.page_tokens)*width+kh*p.head_dim;
     float dot=0;
     for(uint j=0;j<ATTENTION_LANE_DIMS;j++) {
       uint d=lane+32*j;
@@ -580,11 +592,14 @@ kernel void attention(BUFFERS(AttentionArgs), GROUP) {
     out[q+d]=sum/total;
   }
 }
-// Every channel owns its history and advances it in token order within this dispatch.
-kernel void conv(BUFFERS(ConvArgs), THREAD) {
-  if(t>=p.channels) return;
+// Every (channel, run) owns its history and advances it in token order within this dispatch.
+kernel void conv(RECURRENT(ConvArgs), THREAD) {
+  if(t>=p.channels*s.runs) return;
+  RunInfo run=runs[t/p.channels];
+  device float* state=states[t/p.channels].data;
+  t%=p.channels;
   uint start=t*(p.taps-1);
-  for(uint row=0;row<s.rows;row++) {
+  for(uint row=run.first_row;row<run.first_row+run.rows;row++) {
     float sum=x[row*p.channels+t]*weight(w,t*p.taps+p.taps-1,1,p.encodings);
     for(uint i=0;i<p.taps-1;i++) sum+=state[start+i]*weight(w,t*p.taps+i,1,p.encodings);
     out[row*p.channels+t]=sil(sum);
@@ -597,11 +612,13 @@ kernel void conv(BUFFERS(ConvArgs), THREAD) {
 // inside the dispatch, and q/k are normalized once per row and shared through threadgroup memory.
 // Value head h reads key head h/key_run%key_heads: key_run adjacent value heads share a key head
 // (grouped order), or key_run is 1 and the key heads repeat (tiled order).
-kernel void delta(BUFFERS(DeltaArgs), GROUP) {
+kernel void delta(RECURRENT(DeltaArgs), GROUP) {
   threadgroup float partials[MAX_SIMDGROUPS], query[DELTA_MAX_KEY_DIM], key[DELTA_MAX_KEY_DIM];
-  uint head=group, d=tid, kh=head/p.key_run%p.key_heads, ks=p.key_heads*p.key_dim;
+  RunInfo run=runs[group/p.value_heads];
+  device float* state=states[group/p.value_heads].data;
+  uint head=group%p.value_heads, d=tid, kh=head/p.key_run%p.key_heads, ks=p.key_heads*p.key_dim;
   uint base=head*p.key_dim*p.value_dim, channels=2*ks+p.value_heads*p.value_dim;
-  for(uint row=0;row<s.rows;row++) {
+  for(uint row=run.first_row;row<run.first_row+run.rows;row++) {
     uint qstart=row*channels+kh*p.key_dim, kstart=row*channels+ks+kh*p.key_dim;
     float qsum=0, ksum=0;
     for(uint i=tid;i<p.key_dim;i+=threads) {
@@ -649,5 +666,5 @@ kernel void binary(BUFFERS(BinaryArgs), THREAD) {
 // Embedding gathers decode the table row in its storage encoding (dense or grouped).
 kernel void embedding(BUFFERS(EmbeddingArgs), THREAD) {
   if(t<p.width*s.rows)
-    out[t]=matrix_value(x,tokens[s.position+t/p.width],t%p.width,p.width,p.encodings&INFER_ENCODING_MASK);
+    out[t]=matrix_value(x,row_info[t/p.width].token,t%p.width,p.width,p.encodings&INFER_ENCODING_MASK);
 }

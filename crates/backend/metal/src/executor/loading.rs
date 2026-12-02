@@ -1,3 +1,4 @@
+use super::pass::StepTables;
 use super::{MetalBackend, MetalConfig, MetalDevice, allocate_kv, bytes};
 use crate::constants::COMPLETION_POOL_SIZE;
 use crate::constants::F32_BYTES;
@@ -350,8 +351,11 @@ impl MetalBackend {
             config.probe_bytes > 0,
             size_of::<BlockLease>(),
         )?;
+        let step_tables = StepTables::new(&gpu)?;
         let mut backend = Self {
             owner: Arc::new(()),
+            step_tables,
+            table_scratch: Vec::new(),
             resources: infer_spi::ResourcePool::new(RESOURCE_POOL_CAPACITY)?,
             gpu,
             model,

@@ -1,10 +1,10 @@
-mod batch;
 mod checkpoint;
 mod completion;
 mod execution;
 mod forward;
 mod inspection;
 mod loading;
+mod pass;
 mod prefix;
 mod provider;
 mod setup;
@@ -196,6 +196,9 @@ pub struct MetalBackend {
     weight_formats: BTreeMap<TensorId, StorageEncoding>,
     load_plan: WeightLoadPlan,
     forward_nodes: Vec<ForwardNode>,
+    step_tables: pass::StepTables,
+    /// Reused word buffer for building pass tables.
+    table_scratch: Vec<u32>,
     scratch_bytes: u64,
     scratch: Vec<Buffer>,
     dummy: Buffer,

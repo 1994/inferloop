@@ -1,4 +1,5 @@
-use super::{CachedPrefix, MetalBackend, MetalDevice};
+use super::pass::PassRun;
+use super::{CachedPrefix, MetalBackend};
 use crate::constants::MAX_DECODE_BATCH;
 use crate::constants::MAX_PREFIX_ENTRIES;
 use infer_core::{Error, Result, StateId};
@@ -59,18 +60,14 @@ impl MetalBackend {
         step: &StepPlan,
         tasks: &[ExecutionTask],
     ) -> Result<EncodedBatch> {
+        let words = self.table_words(tasks)?;
+        self.step_tables.reset(&self.gpu, words)?;
         let mut starts = Vec::with_capacity(tasks.len());
         for task in tasks {
             self.grow_pages(task.state, task.tokens.len(), command)?;
             let s = &self.sequences[&task.state];
             self.encode_pending_prefix(command, s)?;
-            let start = s.tokens.len();
-            starts.push(start);
-            MetalDevice::write_indices_range_idle(
-                &s.token_buffer,
-                start,
-                task.tokens.delta(start)?,
-            )?;
+            starts.push(s.tokens.len());
         }
         let mut dispatches = 0;
         let mut pending = PendingCache::default();
@@ -85,10 +82,16 @@ impl MetalBackend {
         let batched = if decodes.len() > 1 { decodes } else { vec![] };
         let width = self.config.prefill_chunk_tokens.min(MAX_DECODE_BATCH);
         for group in batched.chunks(width) {
-            let members: Vec<&ExecutionTask> = group.iter().map(|&index| &tasks[index]).collect();
-            dispatches += self.encode_decode_batch(command, program, step, &members)?;
-            for task in members {
-                self.cache_after(command, task, task.tokens.len(), &mut pending)?;
+            let runs: Vec<PassRun<'_>> = group
+                .iter()
+                .map(|&index| PassRun {
+                    task: &tasks[index],
+                    chunk: starts[index]..starts[index] + 1,
+                })
+                .collect();
+            dispatches += self.encode_pass(command, program, step, &runs)?;
+            for run in &runs {
+                self.cache_after(command, run.task, run.chunk.end, &mut pending)?;
             }
         }
         for (index, task) in tasks.iter().enumerate() {
@@ -99,7 +102,8 @@ impl MetalBackend {
             while position < task.tokens.len() {
                 let chunk = self.next_chunk(position, task.tokens.len());
                 let end = chunk.end;
-                dispatches += self.encode_chunk(command, program, step, task, chunk)?;
+                dispatches +=
+                    self.encode_pass(command, program, step, &[PassRun { task, chunk }])?;
                 self.cache_after(command, task, end, &mut pending)?;
                 position = end;
             }

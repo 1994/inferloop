@@ -85,13 +85,33 @@ macro_rules! parameter_blocks {
 }
 
 parameter_blocks! {
-    /// The token rows one dispatch covers. `first_row` selects the first input row the kernel
-    /// reads (the LM head reads only the last row of a chunk); `position` is the sequence
-    /// position of row zero.
+    /// The token rows one dispatch covers and how they group into sequences.
+    ///
+    /// `first_row` selects the first input row the kernel reads (the LM head reads only the last
+    /// row of a chunk); `runs` counts the [`RunInfo`] entries: maximal groups of consecutive rows
+    /// of one sequence.
     RowSpan {
         rows: u32,
         first_row: u32,
+        runs: u32,
+    }
+    /// Where one token row sits in its sequence.
+    ///
+    /// Holds its position, token id, the offset of its sequence's page table within the bound
+    /// page-table buffer, and its run.
+    RowInfo {
         position: u32,
+        token: u32,
+        pages: u32,
+        run: u32,
+    }
+    /// Consecutive rows of one sequence.
+    ///
+    /// Recurrent kernels advance them in order through the state that the run's entry of the
+    /// state table addresses.
+    RunInfo {
+        first_row: u32,
+        rows: u32,
     }
     /// Token embedding gather: `width` values per token from the table in input slot 0.
     EmbeddingArgs {
@@ -229,16 +249,19 @@ pub enum Binding {
     Output,
     /// The operator parameter block.
     Args,
-    /// The sequence's KV page table.
+    /// The KV page tables of the dispatch's sequences, concatenated.
     PageTable,
-    /// The sequence's token ids.
-    Tokens,
+    /// The dispatch's [`RowInfo`] table, one entry per row.
+    Rows,
     /// The dispatch's [`RowSpan`].
     Span,
+    /// The dispatch's [`RunInfo`] table, one entry per run. Recurrent kernels then bind, at the
+    /// state slot, one device address per run instead of a state buffer.
+    Runs,
 }
 impl Binding {
     /// Every binding in slot order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Input0,
         Self::Input1,
         Self::Input2,
@@ -248,8 +271,9 @@ impl Binding {
         Self::Output,
         Self::Args,
         Self::PageTable,
-        Self::Tokens,
+        Self::Rows,
         Self::Span,
+        Self::Runs,
     ];
     /// The slot index a kernel declares for this binding.
     #[must_use]
@@ -278,8 +302,9 @@ impl Binding {
             Self::Output => "INFER_BIND_OUTPUT",
             Self::Args => "INFER_BIND_ARGS",
             Self::PageTable => "INFER_BIND_PAGE_TABLE",
-            Self::Tokens => "INFER_BIND_TOKENS",
+            Self::Rows => "INFER_BIND_ROWS",
             Self::Span => "INFER_BIND_SPAN",
+            Self::Runs => "INFER_BIND_RUNS",
         }
     }
 }
