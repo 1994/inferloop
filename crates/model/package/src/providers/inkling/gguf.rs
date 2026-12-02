@@ -6,9 +6,9 @@
 //! the synthesized configuration (fused gate-up experts stored in halves, message queries stored
 //! per looped layer), and the recipe reads the layout as stored.
 use crate::storage::gguf::{
-    Block, GgufArchitecture, LayerPlan, MappedTensor, TensorSpec, ValueTransform, bool_array,
-    count, u64_array,
+    Block, GgufArchitecture, LayerPlan, MappedTensor, TensorSpec, bool_array, count, u64_array,
 };
+use crate::storage::transform::ValueTransform;
 use infer_core::{Error, Result};
 use infer_format::{Metadata, MetadataValue};
 use serde::Serialize;

@@ -2,7 +2,8 @@
 use super::support::{architecture, mapped as map, spec as tensor, with};
 use infer_format::{GgufType, Metadata, MetadataValue};
 use infer_ir::{TensorOp, ValueHeadOrder};
-use infer_models::gguf::{MappedTensor, TensorSpec, ValueTransform};
+use infer_models::ValueTransform;
+use infer_models::gguf::{MappedTensor, TensorSpec};
 
 fn metadata() -> Metadata {
     let u = MetadataValue::U64;

@@ -387,6 +387,7 @@ fn column_blocks(weight: &DeviceWeight, hidden: usize, parts: usize) -> Result<V
             | DeviceWeight::Nvfp4Amax { .. }
             | DeviceWeight::Mxfp8 { .. } => Err(Error::unsupported("draft fc encoding")),
             DeviceWeight::GroupedInt { .. } => Err(Error::unsupported("grouped-int draft weight")),
+            DeviceWeight::MlxAffine { .. } => Err(Error::unsupported("MLX affine draft weight")),
         })
         .collect()
 }

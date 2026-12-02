@@ -174,6 +174,9 @@ impl ProjectionWeight {
             }
             WeightEncoding::Nvfp4 => Self::load_nvfp4(device, package, weight),
             WeightEncoding::GroupedInt(_) => Self::load_grouped_int(device, package, weight),
+            WeightEncoding::MlxAffine(_) => Err(Error::unsupported(
+                "MLX affine weights have no CUDA kernel; run them on Metal",
+            )),
             WeightEncoding::Nvfp4Amax | WeightEncoding::Mxfp8 => Err(Error::unsupported(
                 "weight-only NVFP4 and MXFP8 bind as expert banks, not projections",
             )),
@@ -277,6 +280,7 @@ impl ProjectionWeight {
             WeightEncoding::Nvfp4
             | WeightEncoding::Fp8Block
             | WeightEncoding::GroupedInt(_)
+            | WeightEncoding::MlxAffine(_)
             | WeightEncoding::Nvfp4Amax
             | WeightEncoding::Mxfp8 => Err(Error::unsupported(
                 "padded CUDA attention heads need dense or per-channel FP8 projections",

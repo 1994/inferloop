@@ -20,7 +20,7 @@ target/release/infer inspect-package --package /path/to/hf-package --weights-f32
 
 ## 精度与内存
 
-- 公共浮点加载支持 F32 / BF16 / F16；Metal 保持原始权重字节，在 shader 中转换为 F32。GGUF 分组整数权重在 Metal 上保持原始 GGML 块，投影与 embedding 在 shader 中解码。不足 16 行的投影用向量 kernel，单行与多行逐位一致；16 行及以上的 prefill 投影走 simdgroup 矩阵单元（F32 累加），按数值容差而非逐位对照验收。CUDA 量化加载与计算路径见 [CUDA 后端](../../crates/backend/cuda/README.md)。
+- 公共浮点加载支持 F32 / BF16 / F16；Metal 保持原始权重字节，在 shader 中转换为 F32。GGUF 分组整数权重在 Metal 上保持原始 GGML 块，投影与 embedding 在 shader 中解码；MLX 仿射量化检查点同样如此（目前适配 Qwen3.5，与 MLX 的 F32 推理逐 token 对照）。不足 16 行的投影用向量 kernel，单行与多行逐位一致；16 行及以上的 prefill 投影走 simdgroup 矩阵单元（F32 累加），按数值容差而非逐位对照验收。CUDA 量化加载与计算路径见 [CUDA 后端](../../crates/backend/cuda/README.md)。
 - Metal 的 activation、累加、KV 与 recurrent 状态使用 F32；CUDA 按模型精度策略与执行配置选择，不能把权重存储 dtype 当作所有中间计算的 dtype。
 - 默认上传 chunk 为 4 MiB；F32 展开路径同时计算源与转换后 chunk，不会先整包展开。
 - payload hash 与 chunk 大小无关。不可变权重可共享，可变资源每次重建。

@@ -11,13 +11,13 @@
 mod lowering;
 
 use infer_core::{Error, Result};
-use infer_ir::{DType, GroupedIntFormat};
+use infer_ir::{AffineFormat, DType, GroupedIntFormat};
 use std::fmt::Write as _;
 
 pub use lowering::{NodeArgs, PageGeometry};
 
 /// Bits one input slot's [`StorageEncoding`] occupies in a packed `encodings` word.
-pub const ENCODING_BITS: u32 = 4;
+pub const ENCODING_BITS: u32 = 5;
 /// Mask selecting one slot's encoding after shifting it to the low bits.
 pub const ENCODING_MASK: u32 = (1 << ENCODING_BITS) - 1;
 /// Input buffer slots a dataflow kernel can bind (`x`, `w`, `v`, `z`, `bias`).
@@ -254,7 +254,8 @@ impl Binding {
 /// How a kernel decodes one stored input element to F32.
 ///
 /// Dense encodings decode element by element; a grouped-integer encoding stores whole GGML blocks
-/// per matrix row, decoded by the kernels that read it as a matrix (projections and embeddings).
+/// per matrix row and an affine encoding whole MLX groups, decoded by the kernels that read the
+/// tensor as a matrix (projections and embeddings).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StorageEncoding {
     #[default]
@@ -262,6 +263,7 @@ pub enum StorageEncoding {
     Bf16,
     F16,
     Grouped(GroupedIntFormat),
+    Affine(AffineFormat),
 }
 impl StorageEncoding {
     /// Codes of the dense encodings; grouped formats follow in [`GroupedIntFormat::ALL`] order.
@@ -271,6 +273,7 @@ impl StorageEncoding {
         Self::DENSE
             .into_iter()
             .chain(GroupedIntFormat::ALL.into_iter().map(Self::Grouped))
+            .chain(AffineFormat::ALL.into_iter().map(Self::Affine))
     }
     /// The encoding code kernels compare against.
     #[must_use]
@@ -283,7 +286,7 @@ impl StorageEncoding {
     /// Whether elements decode independently, so any kernel can read this storage.
     #[must_use]
     pub const fn is_dense(self) -> bool {
-        !matches!(self, Self::Grouped(_))
+        !matches!(self, Self::Grouped(_) | Self::Affine(_))
     }
     /// The encoding for a stored dtype.
     ///
@@ -337,6 +340,7 @@ impl StorageEncoding {
             Self::Bf16 => "INFER_ENCODING_BF16".into(),
             Self::F16 => "INFER_ENCODING_F16".into(),
             Self::Grouped(format) => format!("INFER_ENCODING_{}", format.label().to_uppercase()),
+            Self::Affine(format) => format!("INFER_ENCODING_{}", format.label().to_uppercase()),
         }
     }
 }

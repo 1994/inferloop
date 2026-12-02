@@ -14,12 +14,14 @@ use metal::MTLCommandBufferStatus;
 use std::sync::Arc;
 
 impl MetalBackend {
-    /// Checkpoint formats and weight encodings this backend executes: dense storage and every
-    /// GGML grouped-integer family (decoded by the projection and embedding kernels).
+    /// Checkpoint formats and weight encodings this backend executes: dense storage, every GGML
+    /// grouped-integer family and MLX affine groups (decoded by the projection and embedding
+    /// kernels).
     pub const FORMATS: infer_ir::BackendFormats = infer_ir::BackendFormats {
         checkpoints: &[
             infer_ir::CheckpointFormat::Safetensors,
             infer_ir::CheckpointFormat::Gguf,
+            infer_ir::CheckpointFormat::Mlx,
         ],
         encodings: &[
             infer_ir::ExecutableEncoding::Dense,
@@ -31,6 +33,7 @@ impl MetalBackend {
             infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q4K),
             infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q5K),
             infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q6K),
+            infer_ir::ExecutableEncoding::MlxAffine,
         ],
     };
 }

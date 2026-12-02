@@ -1,4 +1,5 @@
 pub mod gguf;
+pub mod mlx;
 
 mod generation;
 use crate::vision::validate;

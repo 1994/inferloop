@@ -1,18 +1,21 @@
 //! Validated native storage bindings for mixed FP8/NVFP4 packages.
 use crate::constants::CONFIG_MAX_BYTES;
+use crate::providers::mlx::mlx_architecture;
 use crate::storage::gguf::GgufPackage;
+use crate::storage::mlx::MlxQuantization;
 use crate::storage::source::TensorFiles;
 use crate::{
     ImportedModel, ModelRegistry, PackageSource, TensorDtype, TensorFile, default_registry,
 };
 use infer_core::{Error, ErrorCode, ModelId, Result};
-use infer_ir::{DataflowGraph, GroupedIntFormat, TensorStorage};
+use infer_ir::{AffineFormat, DataflowGraph, GroupedIntFormat, TensorStorage};
 use infer_spi::ModelProvider;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 mod activations;
 mod draft;
+mod mlx;
 mod modelopt;
 pub use draft::DFlash2Package;
 
@@ -39,6 +42,8 @@ pub enum WeightEncoding {
     Nvfp4,
     /// GGML grouped integers of one block family.
     GroupedInt(GroupedIntFormat),
+    /// MLX affine group quantization.
+    MlxAffine(AffineFormat),
     /// Weight-only NVFP4 with an `amax / denominator` factor.
     Nvfp4Amax,
     /// E4M3 with one UE8M0 exponent per 32 columns.
@@ -110,6 +115,14 @@ pub enum DeviceWeight {
         data: WeightSource,
         format: GroupedIntFormat,
     },
+    /// MLX affine codes packed little-endian in 32-bit words, with one scale and one bias per
+    /// group of each row.
+    MlxAffine {
+        data: WeightSource,
+        scales: WeightSource,
+        biases: WeightSource,
+        format: AffineFormat,
+    },
     /// Weight-only NVFP4 as NVIDIA Model Optimizer stores it: packed E2M1 code pairs, one E4M3
     /// scale per 16 columns, and the factor `amax / denominator` from one stored `amax` element
     /// and a shared denominator.
@@ -136,6 +149,7 @@ impl DeviceWeight {
             Self::Fp8Block { .. } => WeightEncoding::Fp8Block,
             Self::Nvfp4 { .. } => WeightEncoding::Nvfp4,
             Self::GroupedInt { format, .. } => WeightEncoding::GroupedInt(*format),
+            Self::MlxAffine { format, .. } => WeightEncoding::MlxAffine(*format),
             Self::Nvfp4Amax { .. } => WeightEncoding::Nvfp4Amax,
             Self::Mxfp8 { .. } => WeightEncoding::Mxfp8,
         }
@@ -150,6 +164,7 @@ impl DeviceWeight {
             | Self::Fp8Block { data, .. }
             | Self::Nvfp4 { data, .. }
             | Self::GroupedInt { data, .. }
+            | Self::MlxAffine { data, .. }
             | Self::Nvfp4Amax { data, .. }
             | Self::Mxfp8 { data, .. } => data,
         }
@@ -163,6 +178,7 @@ impl DeviceWeight {
             | Self::Fp8Block { data, .. }
             | Self::Nvfp4 { data, .. }
             | Self::GroupedInt { data, .. }
+            | Self::MlxAffine { data, .. }
             | Self::Nvfp4Amax { data, .. }
             | Self::Mxfp8 { data, .. } => data,
         }
@@ -176,6 +192,7 @@ impl DeviceWeight {
             Self::Fp8Channel { scale, .. }
             | Self::Fp8Block { scale, .. }
             | Self::Nvfp4 { scale, .. }
+            | Self::MlxAffine { scales: scale, .. }
             | Self::Nvfp4Amax { scale, .. }
             | Self::Mxfp8 { scale, .. } => Some(scale),
         }
@@ -218,23 +235,36 @@ impl DeviceWeight {
             Self::Float { .. }
             | Self::Nvfp4 { .. }
             | Self::GroupedInt { .. }
+            | Self::MlxAffine { .. }
             | Self::Nvfp4Amax { .. }
             | Self::Mxfp8 { .. } => false,
         }
     }
 
-    /// The logical `[rows, columns]` shape, with NVFP4's packed columns expanded.
+    /// The logical `[rows, columns]` shape, with NVFP4's and MLX's packed columns expanded.
     #[must_use]
     pub fn shape(&self) -> Vec<usize> {
         let mut shape = self.data().shape.clone();
-        if matches!(self, Self::Nvfp4 { .. } | Self::Nvfp4Amax { .. })
-            && let Some(columns) = shape.last_mut()
-        {
+        let packing = match self {
+            Self::Nvfp4 { .. } | Self::Nvfp4Amax { .. } => 2,
+            Self::MlxAffine { format, .. } => format.codes_per_word() as usize,
+            _ => 1,
+        };
+        if let Some(columns) = shape.last_mut() {
             // Binding rejects a packed shape whose expanded width overflows the validated graph
             // shape; saturation keeps a mutated descriptor from panicking.
-            *columns = columns.saturating_mul(2);
+            *columns = columns.saturating_mul(packing);
         }
         shape
+    }
+
+    /// The MLX bias source, absent for other encodings.
+    #[must_use]
+    pub const fn biases(&self) -> Option<&WeightSource> {
+        match self {
+            Self::MlxAffine { biases, .. } => Some(biases),
+            _ => None,
+        }
     }
 }
 
@@ -256,6 +286,8 @@ pub struct QuantizedPackage {
     activation_rules: Vec<activations::Rule>,
     gguf: Option<GgufPackage>,
     gguf_dense: BTreeMap<String, Vec<u8>>,
+    /// Tensors decoded on the host to undo a converter's value change, keyed by stored name.
+    decoded: BTreeMap<String, Vec<u8>>,
     vision_sources: BTreeMap<String, WeightSource>,
 }
 
@@ -287,6 +319,35 @@ impl QuantizedPackage {
         let config = source.require_config_bounded(CONFIG_MAX_BYTES)?;
         let mut value: serde_json::Value =
             serde_json::from_slice(config).map_err(|e| Error::invalid(e.to_string()))?;
+        if let Some(quantization) = MlxQuantization::parse(&value)? {
+            let model_type = value["model_type"]
+                .as_str()
+                .ok_or_else(|| Error::invalid("MLX config lacks model_type"))?;
+            let adapter = mlx_architecture(model_type)?;
+            let provider = registry.resolve(config)?;
+            let imported = provider.import(id, config)?;
+            let graph = provider.graph(&imported.model)?;
+            let TensorFiles { shards, tensor_map } = source.tensor_files()?;
+            let mut package = Self {
+                provider,
+                imported,
+                graph,
+                weights: BTreeMap::new(),
+                mtp: BTreeMap::new(),
+                dflash2: None,
+                kv_cache_dtype: None,
+                shards,
+                tensor_map,
+                activation_rules: Vec::new(),
+                gguf: None,
+                gguf_dense: BTreeMap::new(),
+                decoded: BTreeMap::new(),
+                vision_sources: BTreeMap::new(),
+                modelopt: BTreeMap::new(),
+            };
+            package.bind_mlx(adapter, &quantization)?;
+            return Ok(package);
+        }
         let mut modelopt = BTreeMap::new();
         if let Some(quant) = value.get("quantization_config")
             && quant["quant_method"] == "modelopt"
@@ -331,6 +392,7 @@ impl QuantizedPackage {
             activation_rules: activations::Rule::parse(&value["quantization_config"])?,
             gguf: None,
             gguf_dense: BTreeMap::new(),
+            decoded: BTreeMap::new(),
             vision_sources: BTreeMap::new(),
         };
         package.bind_backbone()?;
@@ -377,6 +439,7 @@ impl QuantizedPackage {
             activation_rules: Vec::new(),
             gguf: Some(package),
             gguf_dense: dense,
+            decoded: BTreeMap::new(),
             vision_sources: BTreeMap::new(),
         };
         package.bind_gguf()?;
@@ -517,6 +580,9 @@ impl QuantizedPackage {
     /// # Errors
     /// Returns errors for a foreign source descriptor, I/O failure, or exceeded budget.
     pub fn read(&mut self, source: &WeightSource, budget: u64) -> Result<Vec<u8>> {
+        if source.shard == mlx::DECODED_SHARD {
+            return Ok(self.read_view(source, budget)?.to_vec());
+        }
         if source.shard == "gguf" {
             if let (Some(view), Some(package)) = (&source.view, &self.gguf) {
                 let elements = source
@@ -594,6 +660,19 @@ impl QuantizedPackage {
     /// # Errors
     /// Rejects foreign source descriptors, invalid bounds or an exceeded budget.
     pub fn read_view(&self, source: &WeightSource, budget: u64) -> Result<&[u8]> {
+        if source.shard == mlx::DECODED_SHARD {
+            let bytes = self
+                .decoded
+                .get(&source.name)
+                .ok_or_else(|| Error::invalid("unknown decoded tensor"))?;
+            if bytes.len() as u64 > budget {
+                return Err(Error::new(
+                    ErrorCode::Capacity,
+                    "decoded tensor exceeds staging budget",
+                ));
+            }
+            return Ok(bytes);
+        }
         if source.shard == "gguf" {
             let bytes = self
                 .gguf_dense

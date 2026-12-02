@@ -3,8 +3,9 @@ use super::support::{architecture, mapped as map, spec as tensor};
 use infer_core::ModelId;
 use infer_format::{GgufType, Metadata, MetadataValue};
 use infer_ir::{GateUpRows, MessageQueries, Topology};
+use infer_models::ValueTransform;
 use infer_models::default_registry;
-use infer_models::gguf::{MappedTensor, TensorSpec, ValueTransform};
+use infer_models::gguf::{MappedTensor, TensorSpec};
 
 /// A two-block model with a loop over the second block; layers 2 and 5 are global.
 fn metadata() -> Metadata {

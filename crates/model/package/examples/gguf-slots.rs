@@ -1,7 +1,7 @@
 //! Write a GGUF package's synthesized config and tokenizer, its graph and where each canonical slot is stored,
 //! for checks that read the file outside Rust.
 use infer_core::ModelId;
-use infer_models::gguf::ValueTransform;
+use infer_models::ValueTransform;
 use infer_models::{GgufPackage, default_registry};
 use serde_json::{Map, Value, json};
 use std::env::args;

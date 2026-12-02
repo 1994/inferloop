@@ -21,8 +21,6 @@ pub use arch::{
 };
 pub use package::{GgufPackage, GgufSlot};
 pub use requirements::{PackageRequirements, encoding_for, gguf_requirements};
-pub use tensor::{
-    ExpectedTensors, MappedTensor, TensorSpec, ValueTransform, VisionTensor, is_float,
-};
+pub use tensor::{ExpectedTensors, MappedTensor, TensorSpec, VisionTensor, is_float};
 pub use tokenizer::{tokenizer_config, tokenizer_json};
 pub use vision::{GgufVisionPackage, VisionSlot};

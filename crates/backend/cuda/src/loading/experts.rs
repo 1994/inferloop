@@ -92,6 +92,11 @@ pub(super) fn load(
             WeightEncoding::Fp8Channel | WeightEncoding::Fp8Block => {
                 ExpertStorage::Projection(fp8(device, package, &parts, rows, input, output)?)
             }
+            WeightEncoding::MlxAffine(_) => {
+                return Err(Error::unsupported(
+                    "MLX affine expert banks have no CUDA kernel",
+                ));
+            }
             WeightEncoding::Nvfp4 => {
                 return Err(Error::unsupported(
                     "NVFP4 expert activation quantization requires an explicit numerical profile",
