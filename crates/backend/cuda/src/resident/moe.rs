@@ -5,15 +5,75 @@ use super::capture::{Capture, error};
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{ExpertPlan, RoutePlan};
+use infer_cuda_kernels::contract::{ExpertWeight, Owner};
+use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{RouteScoring, TensorNode, TensorOp};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Existing supported routing reduction extent; this is a shape legality bound.
 const MAX_ROUTING_EXPERTS: usize = 4096;
 
+/// How an expert bank's matrices are stored on the device.
+pub enum ExpertStorage {
+    /// The projection encodings dense projections share.
+    Projection(ProjectionWeight),
+    /// Weight-only NVFP4: code pairs, E4M3 scale bytes per 16 columns, one factor per expert.
+    Nvfp4 {
+        codes: Allocation<u8>,
+        scales: Allocation<u8>,
+        factors: Allocation<f32>,
+    },
+    /// E4M3 bytes with one UE8M0 exponent per 32 columns.
+    Mxfp8 {
+        weight: Allocation<u8>,
+        scales: Allocation<u8>,
+    },
+    /// GGML `Q8_0` rows.
+    Q8_0 { blocks: Allocation<u8> },
+}
+
+impl ExpertStorage {
+    pub(crate) fn expert_weight(&self, quantized_inputs: bool) -> Result<ExpertWeight<'_>> {
+        Ok(match self {
+            Self::Projection(projection) => return projection.expert_weight(quantized_inputs),
+            Self::Nvfp4 {
+                codes,
+                scales,
+                factors,
+            } => ExpertWeight::Nvfp4 {
+                codes: buffer(codes)?,
+                scales: buffer(scales)?,
+                factors: buffer(factors)?,
+            },
+            Self::Mxfp8 { weight, scales } => ExpertWeight::Mxfp8 {
+                weight: buffer(weight)?,
+                scales: buffer(scales)?,
+            },
+            Self::Q8_0 { blocks } => ExpertWeight::Q8_0 {
+                blocks: buffer(blocks)?,
+            },
+        })
+    }
+
+    /// What a captured graph reads from this bank.
+    pub(crate) fn owner(&self) -> Owner {
+        match self {
+            Self::Projection(projection) => projection.owner(),
+            Self::Nvfp4 {
+                codes,
+                scales,
+                factors,
+            } => Arc::new((codes.clone(), scales.clone(), factors.clone())),
+            Self::Mxfp8 { weight, scales } => Arc::new((weight.clone(), scales.clone())),
+            Self::Q8_0 { blocks } => Arc::new(blocks.clone()),
+        }
+    }
+}
+
 /// Contiguous expert-major matrices. Routing indexes this bank on the GPU.
 pub struct ExpertBank {
-    pub projection: ProjectionWeight,
+    pub projection: ExpertStorage,
     pub experts: usize,
     pub rows: usize,
     pub columns: usize,
@@ -26,7 +86,11 @@ impl ExpertBank {
         if (self.experts, self.rows, self.columns) != (experts, rows, columns) {
             return Err(Error::invalid("expert bank geometry"));
         }
-        self.projection.validate(
+        let ExpertStorage::Projection(projection) = &self.projection else {
+            // Packed banks are checked against these extents at every launch.
+            return Ok(());
+        };
+        projection.validate(
             experts
                 .checked_mul(rows)
                 .ok_or_else(|| Error::invalid("expert bank overflow"))?,
@@ -183,6 +247,9 @@ pub(super) fn validate_node(
 #[cfg(feature = "cuda")]
 use infer_cuda_kernels::tile::moe::moe as kernels;
 
+#[cfg(test)]
+#[cfg(feature = "cuda")]
+mod packed_tests;
 #[cfg(test)]
 #[cfg(feature = "cuda")]
 mod tests;

@@ -176,6 +176,9 @@ def check_exceptions():
                         # entry's indexing, retains the operands and module, and launches on the
                         # recording's stream.
                         TILE_KERNELS / "block_residual.rs",
+                        # Packed expert PTX boundary: checks every bank extent, retains the
+                        # operands and module, and launches on the recording's stream.
+                        TILE_KERNELS / "moe/packed.rs",
                         # AOT driver boundary: every FFI call is checked, handles are owned and
                         # buffers are freed exactly once.
                         ROOT / "crates/backend/cuda-kernels/src/aot/driver.rs",

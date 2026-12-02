@@ -13,6 +13,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 mod activations;
 mod draft;
+mod modelopt;
 pub use draft::DFlash2Package;
 
 /// Values sharing one E4M3 block scale in an NVFP4 weight.
@@ -38,6 +39,10 @@ pub enum WeightEncoding {
     Nvfp4,
     /// GGML grouped integers of one block family.
     GroupedInt(GroupedIntFormat),
+    /// Weight-only NVFP4 with an `amax / denominator` factor.
+    Nvfp4Amax,
+    /// E4M3 with one UE8M0 exponent per 32 columns.
+    Mxfp8,
 }
 
 /// Contiguous view into an immutable validated stored tensor.
@@ -75,10 +80,6 @@ pub struct WeightSource {
 /// one scale vector, a block weight also carries its block geometry, and NVFP4 carries both
 /// global scales. There is no state in which an encoding is missing a source it requires.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one entry per package weight in a load-time map; boxing NVFP4's four sources would add an allocation per weight without changing steady-state access"
-)]
 pub enum DeviceWeight {
     /// Unquantized stored floating-point values.
     Float { data: WeightSource },
@@ -109,6 +110,20 @@ pub enum DeviceWeight {
         data: WeightSource,
         format: GroupedIntFormat,
     },
+    /// Weight-only NVFP4 as NVIDIA Model Optimizer stores it: packed E2M1 code pairs, one E4M3
+    /// scale per 16 columns, and the factor `amax / denominator` from one stored `amax` element
+    /// and a shared denominator.
+    Nvfp4Amax {
+        data: WeightSource,
+        scale: WeightSource,
+        amax: WeightSource,
+        denominator: WeightSource,
+    },
+    /// MXFP8: E4M3 values with one UE8M0 exponent per 32 columns of a row.
+    Mxfp8 {
+        data: WeightSource,
+        scale: WeightSource,
+    },
 }
 
 impl DeviceWeight {
@@ -121,6 +136,8 @@ impl DeviceWeight {
             Self::Fp8Block { .. } => WeightEncoding::Fp8Block,
             Self::Nvfp4 { .. } => WeightEncoding::Nvfp4,
             Self::GroupedInt { format, .. } => WeightEncoding::GroupedInt(*format),
+            Self::Nvfp4Amax { .. } => WeightEncoding::Nvfp4Amax,
+            Self::Mxfp8 { .. } => WeightEncoding::Mxfp8,
         }
     }
 
@@ -132,7 +149,9 @@ impl DeviceWeight {
             | Self::Fp8Channel { data, .. }
             | Self::Fp8Block { data, .. }
             | Self::Nvfp4 { data, .. }
-            | Self::GroupedInt { data, .. } => data,
+            | Self::GroupedInt { data, .. }
+            | Self::Nvfp4Amax { data, .. }
+            | Self::Mxfp8 { data, .. } => data,
         }
     }
 
@@ -143,7 +162,9 @@ impl DeviceWeight {
             | Self::Fp8Channel { data, .. }
             | Self::Fp8Block { data, .. }
             | Self::Nvfp4 { data, .. }
-            | Self::GroupedInt { data, .. } => data,
+            | Self::GroupedInt { data, .. }
+            | Self::Nvfp4Amax { data, .. }
+            | Self::Mxfp8 { data, .. } => data,
         }
     }
 
@@ -154,7 +175,9 @@ impl DeviceWeight {
             Self::Float { .. } | Self::GroupedInt { .. } => None,
             Self::Fp8Channel { scale, .. }
             | Self::Fp8Block { scale, .. }
-            | Self::Nvfp4 { scale, .. } => Some(scale),
+            | Self::Nvfp4 { scale, .. }
+            | Self::Nvfp4Amax { scale, .. }
+            | Self::Mxfp8 { scale, .. } => Some(scale),
         }
     }
 
@@ -192,7 +215,11 @@ impl DeviceWeight {
             Self::Fp8Channel { token_input, .. } | Self::Fp8Block { token_input, .. } => {
                 *token_input
             }
-            Self::Float { .. } | Self::Nvfp4 { .. } | Self::GroupedInt { .. } => false,
+            Self::Float { .. }
+            | Self::Nvfp4 { .. }
+            | Self::GroupedInt { .. }
+            | Self::Nvfp4Amax { .. }
+            | Self::Mxfp8 { .. } => false,
         }
     }
 
@@ -200,7 +227,7 @@ impl DeviceWeight {
     #[must_use]
     pub fn shape(&self) -> Vec<usize> {
         let mut shape = self.data().shape.clone();
-        if matches!(self, Self::Nvfp4 { .. })
+        if matches!(self, Self::Nvfp4 { .. } | Self::Nvfp4Amax { .. })
             && let Some(columns) = shape.last_mut()
         {
             // Binding rejects a packed shape whose expanded width overflows the validated graph
@@ -222,6 +249,8 @@ pub struct QuantizedPackage {
     pub dflash2: Option<DFlash2Package>,
     /// KV storage declared by the checkpoint, separate from weight encoding.
     pub kv_cache_dtype: Option<TensorDtype>,
+    /// Encodings a NVIDIA Model Optimizer package declares per stored tensor.
+    modelopt: BTreeMap<String, modelopt::Format>,
     shards: BTreeMap<String, TensorFile>,
     tensor_map: BTreeMap<String, String>,
     activation_rules: Vec<activations::Rule>,
@@ -258,7 +287,20 @@ impl QuantizedPackage {
         let config = source.require_config_bounded(CONFIG_MAX_BYTES)?;
         let mut value: serde_json::Value =
             serde_json::from_slice(config).map_err(|e| Error::invalid(e.to_string()))?;
-        if let Some(quant) = value.get("quantization_config") {
+        let mut modelopt = BTreeMap::new();
+        if let Some(quant) = value.get("quantization_config")
+            && quant["quant_method"] == "modelopt"
+        {
+            let groups = source
+                .hf_quant_config()?
+                .ok_or_else(|| Error::invalid("modelopt package without hf_quant_config.json"))?;
+            modelopt = modelopt::formats(&groups)?;
+            value["quantization_config"] = serde_json::Value::Null;
+        }
+        if let Some(quant) = value
+            .get("quantization_config")
+            .filter(|quant| !quant.is_null())
+        {
             if quant["quant_method"] == "fp8" {
                 let normalized = normalize_fp8_scheme(quant)?;
                 value["quantization_config"] = normalized;
@@ -283,6 +325,7 @@ impl QuantizedPackage {
             mtp: BTreeMap::new(),
             dflash2: None,
             kv_cache_dtype: declared_kv_dtype(&value["quantization_config"]["kv_cache_scheme"])?,
+            modelopt,
             shards,
             tensor_map,
             activation_rules: activations::Rule::parse(&value["quantization_config"])?,
@@ -328,6 +371,7 @@ impl QuantizedPackage {
             dflash2: None,
             // A GGUF file stores no KV encoding; half precision is the GGML runtimes' default.
             kv_cache_dtype: Some(TensorDtype::F16),
+            modelopt: BTreeMap::new(),
             shards: BTreeMap::new(),
             tensor_map: BTreeMap::new(),
             activation_rules: Vec::new(),
@@ -796,14 +840,42 @@ impl QuantizedPackage {
             return Err(Error::invalid("expert matrix shape"));
         };
         let source = self.source(bank)?;
-        if !source.dtype.is_host_float() {
-            return Err(Error::unsupported(format!(
-                "{bank}: {:?} expert banks are not loadable yet",
+        let companion = |suffix: &str| self.source(&format!("{bank}{suffix}"));
+        match self.modelopt.get(bank) {
+            Some(modelopt::Format::Nvfp4Amax) => Ok(DeviceWeight::Nvfp4Amax {
+                data: Self::expert_view(source, expert, 0, *rows, *rows, columns / 2)?,
+                scale: Self::expert_view(
+                    companion("_scale")?,
+                    expert,
+                    0,
+                    *rows,
+                    *rows,
+                    columns / NVFP4_SCALE_COLUMNS,
+                )?,
+                amax: element_view(companion("_amax")?, expert)?,
+                denominator: companion("_outer_scale_denominator")?,
+            }),
+            Some(modelopt::Format::Mxfp8) => Ok(DeviceWeight::Mxfp8 {
+                data: Self::expert_view(source, expert, 0, *rows, *rows, *columns)?,
+                scale: Self::expert_view(
+                    companion("_scale")?,
+                    expert,
+                    0,
+                    *rows,
+                    *rows,
+                    columns / MXFP8_SCALE_COLUMNS,
+                )?,
+            }),
+            Some(modelopt::Format::Cast) | None if source.dtype.is_host_float() => {
+                Ok(DeviceWeight::Float {
+                    data: Self::expert_view(source, expert, 0, *rows, *rows, *columns)?,
+                })
+            }
+            _ => Err(Error::unsupported(format!(
+                "{bank}: {:?} expert bank without a declared encoding",
                 source.dtype
-            )));
+            ))),
         }
-        let data = Self::expert_view(source, expert, 0, *rows, *rows, *columns)?;
-        Ok(DeviceWeight::Float { data })
     }
 
     fn bind_linear_view(&self, name: &str, shape: &[usize]) -> Result<Option<DeviceWeight>> {
@@ -1046,6 +1118,36 @@ impl QuantizedPackage {
         }
         Ok(())
     }
+}
+
+/// Columns of one NVFP4 scale.
+const NVFP4_SCALE_COLUMNS: usize = 16;
+/// Columns of one MXFP8 exponent.
+const MXFP8_SCALE_COLUMNS: usize = 32;
+
+/// Element `index` of a stored vector.
+fn element_view(mut source: WeightSource, index: usize) -> Result<WeightSource> {
+    let [len] = source.shape.as_slice() else {
+        return Err(Error::invalid(format!(
+            "{}: element view of a non-vector",
+            source.name
+        )));
+    };
+    if index >= *len {
+        return Err(Error::invalid(format!(
+            "{}: element {index} of {len}",
+            source.name
+        )));
+    }
+    source.view = Some(WeightView {
+        stored_shape: source.shape.clone(),
+        element_offset: index as u64,
+        rows: Vec::new(),
+        columns: None,
+    });
+    source.shape = vec![1];
+    source.bytes = source.dtype.bytes();
+    Ok(source)
 }
 
 /// The leading `shape[0]` rows of a stored float matrix padded past them.

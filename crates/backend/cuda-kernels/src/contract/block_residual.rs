@@ -151,6 +151,20 @@ pub trait BlockResidual: Send + Sync {
         Err(unsupported("BlockResidual::concat"))
     }
 
+    /// Columns `offset .. offset + out.len() / rows` of each `stride`-wide row of `x`.
+    /// # Errors
+    /// Rejects a column range outside the rows.
+    fn split_columns(
+        &self,
+        _recording: &Recording<'_>,
+        _out: Buffer<'_, f32>,
+        _x: Buffer<'_, f32>,
+        _stride: usize,
+        _offset: usize,
+    ) -> Result<()> {
+        Err(unsupported("BlockResidual::split_columns"))
+    }
+
     /// Each `width` group scaled to unit root mean square.
     /// # Errors
     /// Rejects operands that are not whole groups.

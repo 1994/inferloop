@@ -29,7 +29,8 @@ const THREADS: u32 = 256;
 /// One warp: the attention and clip entries run a warp per head.
 const WARP: u32 = 32;
 /// Every entry of the module.
-const ENTRIES: [&str; 11] = [
+const ENTRIES: [&str; 12] = [
+    "inkling_split_columns",
     "inkling_softcap",
     "inkling_subtract",
     "inkling_concat",
@@ -243,6 +244,42 @@ impl BlockResidual for TileBlockResidual {
         self.record(
             recording,
             "inkling_concat",
+            (grid(out.len(), unit(THREADS))?, THREADS),
+            arguments,
+        )
+    }
+
+    /// Columns `offset .. offset + out.len() / rows` of each `stride`-wide row of `x`.
+    /// # Errors
+    /// Rejects a column range outside the rows.
+    fn split_columns(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        stride: usize,
+        offset: usize,
+    ) -> Result<()> {
+        if stride == 0 || !x.len().is_multiple_of(stride) {
+            return Err(Error::invalid("split operands"));
+        }
+        let rows = x.len() / stride;
+        if rows == 0 || !out.len().is_multiple_of(rows) || offset + out.len() / rows > stride {
+            return Err(Error::invalid("split column range"));
+        }
+        recording.retain(out);
+        recording.retain(x);
+        let arguments = vec![
+            Argument::buffer(out),
+            Argument::buffer(x),
+            Argument::I32(index(rows)?),
+            Argument::I32(index(stride)?),
+            Argument::I32(index(offset)?),
+            Argument::I32(index(out.len() / rows)?),
+        ];
+        self.record(
+            recording,
+            "inkling_split_columns",
             (grid(out.len(), unit(THREADS))?, THREADS),
             arguments,
         )

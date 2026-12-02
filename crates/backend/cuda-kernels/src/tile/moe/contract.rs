@@ -1,5 +1,6 @@
 //! cuTile implementation of the mixture-of-experts family.
 use super::moe;
+use super::packed;
 use crate::contract::buffer::{Bf16, Buffer, Fp8};
 use crate::contract::kernels::{ExpertWeight, Moe};
 use crate::contract::plan::{ExpertPlan, RoutePlan};
@@ -8,7 +9,7 @@ use crate::tile::{backend_error, borrowed, capture_scope};
 use cuda_core::{DType, f8e4m3fn};
 use cutile::half::bf16;
 use cutile::prelude::*;
-use infer_core::Result;
+use infer_core::{Error, Result};
 
 /// Elements in one tile of the combine kernel.
 const COMBINE_TILE: usize = 256;
@@ -121,6 +122,12 @@ impl Moe for TileMoe {
         routes: Buffer<'_, f32>,
         weight: ExpertWeight<'_>,
     ) -> Result<()> {
+        if matches!(
+            weight,
+            ExpertWeight::Nvfp4 { .. } | ExpertWeight::Mxfp8 { .. } | ExpertWeight::Q8_0 { .. }
+        ) {
+            return packed::experts(self.ordinal, recording, plan, (out, x, routes), weight);
+        }
         let scope = capture_scope(recording)?;
         let ExpertPlan {
             experts,
@@ -198,6 +205,9 @@ impl Moe for TileMoe {
                 scope
                     .record(moe::fp8(tile, &x, &routes, &w, &s).generics(generics))
                     .map(drop)
+            }
+            ExpertWeight::Nvfp4 { .. } | ExpertWeight::Mxfp8 { .. } | ExpertWeight::Q8_0 { .. } => {
+                return Err(Error::invariant("packed expert banks record through PTX"));
             }
         }
         .map_err(backend_error)
