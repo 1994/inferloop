@@ -1,0 +1,586 @@
+//! The block-residual decoder kernels against the scalar references of the same operators.
+use crate::device::{CudaDevice, device_error};
+use crate::resident::buffers::buffer;
+use crate::resident::capture::error;
+use cutile::prelude::*;
+use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::{
+    AttentionOperands, BiasedAttention, BlockResidual, Kernels, KvBuffers, KvCache, LogGain,
+    Positions, Recording, Rows, ShortConvOperands,
+};
+use infer_ir::{LogScale, RelativeBias, RouteScoring, TensorOp};
+use infer_reference_ops::reference_operation;
+use infer_state::physical::{PagedRows, PhysicalTensor};
+use std::sync::Arc;
+
+/// F32 kernels against F64 references: relative to the value, floored at one.
+const TOLERANCE: f32 = 2e-4;
+/// Rows of one KV block in these cases.
+const BLOCK: usize = 32;
+
+/// Deterministic values in roughly [-scale, scale].
+fn values(len: usize, seed: usize, scale: f32) -> Vec<f32> {
+    (0..len)
+        .map(|i| {
+            let step = u16::try_from((i * 7919 + seed * 104_729) % 2003).unwrap_or(0);
+            (f32::from(step) / 1001.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+fn close(actual: &[f32], expected: &[f32], what: &str) -> Result<()> {
+    if actual.len() != expected.len() {
+        return Err(Error::invariant(format!("{what}: length")));
+    }
+    for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
+        if (a - e).abs() > TOLERANCE * e.abs().max(1.0) {
+            return Err(Error::invariant(format!("{what}[{index}]: {a} vs {e}")));
+        }
+    }
+    Ok(())
+}
+
+struct Bench {
+    device: CudaDevice,
+    kernels: Arc<Kernels>,
+}
+
+impl Bench {
+    fn new() -> Result<Self> {
+        CudaDevice::enable_kernel_cache()?;
+        let device = CudaDevice::new(0)?;
+        let kernels = device.kernels();
+        Ok(Self { device, kernels })
+    }
+
+    fn f32s(&self, values: Vec<f32>) -> Result<Arc<Tensor<f32>>> {
+        let len = values.len();
+        self.device.upload(values, &[len])
+    }
+
+    fn i32s(&self, values: Vec<i32>) -> Result<Arc<Tensor<i32>>> {
+        let len = values.len();
+        self.device.upload(values, &[len])
+    }
+
+    fn run(&self, record: impl FnOnce(&Recording<'_>) -> Result<()>) -> Result<()> {
+        let graph = self.device.tile().capture(record)?;
+        graph
+            .launch()
+            .sync_on(self.device.stream())
+            .map_err(device_error)
+    }
+
+    fn read(&self, tensor: &Tensor<f32>) -> Result<Vec<f32>> {
+        self.device.read_borrowed(tensor)
+    }
+}
+
+fn reference(op: &TensorOp, inputs: &[&[f32]], position: usize) -> Result<Vec<f32>> {
+    Ok(reference_operation(op, inputs, None, 0, position)?.remove(0))
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn element_wise_and_row_kernels_match_the_references() -> Result<()> {
+    let bench = Bench::new()?;
+    let (rows, width) = (3, 384);
+    let x = values(rows * width, 1, 40.0);
+    let y = values(rows * width, 2, 3.0);
+    let (xs, ys) = (bench.f32s(x.clone())?, bench.f32s(y.clone())?);
+    let capped = bench.f32s(vec![f32::NAN; rows * width])?;
+    let difference = bench.f32s(vec![f32::NAN; rows * width])?;
+    let joined = bench.f32s(vec![f32::NAN; 2 * rows * width])?;
+    let normed = bench.f32s(vec![f32::NAN; rows * width])?;
+    bench.run(|scope| {
+        let k: &dyn BlockResidual = &*bench.kernels.block_residual;
+        k.softcap(scope, buffer(&capped)?, buffer(&xs)?, 30.0)
+            .map_err(error)?;
+        k.subtract(scope, buffer(&difference)?, buffer(&xs)?, buffer(&ys)?)
+            .map_err(error)?;
+        k.concat(scope, buffer(&joined)?, buffer(&xs)?, buffer(&ys)?, rows)
+            .map_err(error)?;
+        k.unit_norm(scope, buffer(&normed)?, buffer(&xs)?, 128, 1e-6)
+            .map_err(error)
+    })?;
+    close(
+        &bench.read(&capped)?,
+        &reference(&TensorOp::Softcap { cap: 30.0 }, &[&x], 0)?,
+        "softcap",
+    )?;
+    close(
+        &bench.read(&difference)?,
+        &reference(&TensorOp::Subtract, &[&x, &y], 0)?,
+        "subtract",
+    )?;
+    let expected: Vec<f32> = (0..rows)
+        .flat_map(|row| {
+            reference(
+                &TensorOp::Concat,
+                &[
+                    &x[row * width..(row + 1) * width],
+                    &y[row * width..(row + 1) * width],
+                ],
+                0,
+            )
+            .unwrap_or_default()
+        })
+        .collect();
+    close(&bench.read(&joined)?, &expected, "concat")?;
+    let op = TensorOp::UnitNorm {
+        head_dim: 128,
+        epsilon: 1e-6,
+    };
+    close(
+        &bench.read(&normed)?,
+        &reference(&op, &[&x], 0)?,
+        "unit norm",
+    )
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn head_clip_reads_each_rows_position() -> Result<()> {
+    let bench = Bench::new()?;
+    let (rows, heads, dim) = (4, 3, 16);
+    let x = values(rows * heads * dim, 3, 20.0);
+    let scale = values(heads * dim, 4, 1.5);
+    let log = LogScale {
+        alpha: 0.1,
+        floor: 8192.0,
+    };
+    // A chunk starting at 8190: the gain changes inside it.
+    let metadata = bench.i32s(vec![8190, 4, 0])?;
+    let (xs, ss) = (bench.f32s(x.clone())?, bench.f32s(scale.clone())?);
+    let out = bench.f32s(vec![f32::NAN; x.len()])?;
+    bench.run(|scope| {
+        let positions = Positions {
+            metadata: buffer(&metadata)?,
+            rows: Rows::Prefill,
+        };
+        bench
+            .kernels
+            .block_residual
+            .head_clip(
+                scope,
+                buffer(&out)?,
+                buffer(&xs)?,
+                Some(buffer(&ss)?),
+                (heads, dim),
+                8.0,
+                Some(LogGain {
+                    alpha: log.alpha,
+                    floor: log.floor,
+                    positions,
+                }),
+            )
+            .map_err(error)
+    })?;
+    let op = TensorOp::HeadClip {
+        heads,
+        head_dim: dim,
+        threshold: 8.0,
+        scaled: true,
+        log_scale: Some(log),
+    };
+    let actual = bench.read(&out)?;
+    for row in 0..rows {
+        let span = row * heads * dim..(row + 1) * heads * dim;
+        let expected = reference(&op, &[&x[span.clone()], &scale], 8190 + row)?;
+        close(&actual[span], &expected, &format!("clip row {row}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn depth_mix_and_sigmoid_routing_match_the_references() -> Result<()> {
+    let bench = Bench::new()?;
+    let (rows, hidden, sources) = (2, 512, 5);
+    let query = values(hidden, 5, 1.0);
+    let rows_of: Vec<Vec<f32>> = (0..sources)
+        .map(|s| {
+            values(
+                rows * hidden,
+                10 + s,
+                2.0 + f32::from(u8::try_from(s).unwrap_or(0)),
+            )
+        })
+        .collect();
+    let q = bench.f32s(query.clone())?;
+    let uploaded: Vec<_> = rows_of
+        .iter()
+        .map(|r| bench.f32s(r.clone()))
+        .collect::<Result<_>>()?;
+    let mixed = bench.f32s(vec![f32::NAN; rows * hidden])?;
+    let (experts, active) = (128, 8);
+    let logits = values(rows * experts, 20, 3.0);
+    let bias = values(experts, 21, 0.3);
+    let (ls, bs) = (bench.f32s(logits.clone())?, bench.f32s(bias.clone())?);
+    let routes = bench.f32s(vec![f32::NAN; rows * active * 2])?;
+    bench.run(|scope| {
+        let sources: Vec<_> = uploaded.iter().map(buffer).collect::<Result<_>>()?;
+        bench
+            .kernels
+            .block_residual
+            .depth_mix(scope, buffer(&mixed)?, buffer(&q)?, &sources, 1e-6)
+            .map_err(error)?;
+        bench
+            .kernels
+            .block_residual
+            .sigmoid_route(
+                scope,
+                buffer(&routes)?,
+                buffer(&ls)?,
+                buffer(&bs)?,
+                active,
+                true,
+                8.0,
+            )
+            .map_err(error)
+    })?;
+    let mix = TensorOp::DepthMix {
+        queries: 1,
+        hidden,
+        epsilon: 1e-6,
+    };
+    let route = TensorOp::MoeRoute {
+        experts,
+        active,
+        normalize: true,
+        scoring: RouteScoring::Sigmoid { scale: 8.0 },
+    };
+    let (mixed, routes) = (bench.read(&mixed)?, bench.read(&routes)?);
+    for row in 0..rows {
+        let span = row * hidden..(row + 1) * hidden;
+        let mut inputs: Vec<&[f32]> = vec![&query];
+        inputs.extend(rows_of.iter().map(|r| &r[span.clone()]));
+        close(
+            &mixed[span.clone()],
+            &reference(&mix, &inputs, 0)?,
+            &format!("mix row {row}"),
+        )?;
+        let expected = reference(
+            &route,
+            &[&logits[row * experts..(row + 1) * experts], &bias],
+            0,
+        )?;
+        close(
+            &routes[row * 2 * active..(row + 1) * 2 * active],
+            &expected,
+            &format!("route row {row}"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Channels and tokens of the short-convolution cases.
+const CONV: (usize, usize) = (256, 6);
+
+/// One case's inputs: activation rows, static taps and optional per-row taps.
+struct ConvCase {
+    x: Vec<f32>,
+    weight: Vec<f32>,
+    taps: Option<(Vec<f32>, usize)>,
+}
+
+impl ConvCase {
+    fn new(dynamic: Option<usize>) -> Self {
+        let (channels, steps) = CONV;
+        Self {
+            x: values(steps * channels, 30, 2.0),
+            weight: values(channels * 4, 31, 0.7),
+            taps: dynamic.map(|heads| (values(steps * heads * 4, 32, 0.5), heads)),
+        }
+    }
+
+    fn row_taps(&self, step: usize) -> Option<(&[f32], usize)> {
+        self.taps
+            .as_ref()
+            .map(|(taps, heads)| (&taps[step * heads * 4..(step + 1) * heads * 4], *heads))
+    }
+
+    /// The reference outputs of every step and the history it commits.
+    fn reference(&self) -> Result<(Vec<f32>, Vec<f32>)> {
+        let (channels, steps) = CONV;
+        let op = TensorOp::ShortConv {
+            channels,
+            kernel: 4,
+            dynamic_heads: self.taps.as_ref().map(|(_, heads)| *heads),
+        };
+        let mut state = PhysicalTensor::Conv {
+            channels,
+            kernel: 4,
+            history: vec![0.0; channels * 3],
+        };
+        let mut outputs = Vec::with_capacity(self.x.len());
+        for step in 0..steps {
+            let mut inputs: Vec<&[f32]> = vec![
+                &self.x[step * channels..(step + 1) * channels],
+                &self.weight,
+            ];
+            if let Some((taps, _)) = self.row_taps(step) {
+                inputs.push(taps);
+            }
+            outputs.extend(reference_operation(&op, &inputs, Some(&mut state), 0, step)?.remove(0));
+        }
+        let PhysicalTensor::Conv { history, .. } = state else {
+            return Err(Error::invariant("conv state"));
+        };
+        Ok((outputs, history))
+    }
+
+    /// One launch over `x` rows against `history`, with `metadata` and per-row `taps`.
+    fn launch(
+        &self,
+        bench: &Bench,
+        history: &[Arc<Tensor<f32>>],
+        (x, taps): (&[f32], Option<(&[f32], usize)>),
+        positions: (Vec<i32>, Rows),
+    ) -> Result<Vec<f32>> {
+        let (xs, out) = (
+            bench.f32s(x.to_vec())?,
+            bench.f32s(vec![f32::NAN; x.len()])?,
+        );
+        let (ws, metadata) = (bench.f32s(self.weight.clone())?, bench.i32s(positions.0)?);
+        let ts = taps
+            .map(|(taps, heads)| Ok::<_, Error>((bench.f32s(taps.to_vec())?, heads)))
+            .transpose()?;
+        bench.run(|scope| {
+            let operands = ShortConvOperands {
+                out: buffer(&out)?,
+                history: [
+                    buffer(&history[0])?,
+                    buffer(&history[1])?,
+                    buffer(&history[2])?,
+                ],
+                x: buffer(&xs)?,
+                weight: buffer(&ws)?,
+                taps: ts
+                    .as_ref()
+                    .map(|(t, heads)| Ok::<_, Error>((buffer(t)?, *heads)))
+                    .transpose()?,
+            };
+            let positions = Positions {
+                metadata: buffer(&metadata)?,
+                rows: positions.1,
+            };
+            bench
+                .kernels
+                .block_residual
+                .short_conv(scope, operands, positions, CONV.0)
+                .map_err(error)
+        })?;
+        bench.read(&out)
+    }
+}
+
+/// The short convolution over the case's tokens, decode lane by lane or as one prefill chunk.
+fn short_conv_case(bench: &Bench, dynamic: Option<usize>, rows: Rows) -> Result<()> {
+    let (channels, steps) = CONV;
+    let case = ConvCase::new(dynamic);
+    let (expected, reference_history) = case.reference()?;
+    let history: Vec<_> = (0..3)
+        .map(|_| bench.f32s(vec![0.0; channels]))
+        .collect::<Result<_>>()?;
+    let actual = match rows {
+        Rows::Prefill => {
+            let metadata = vec![0, i32::try_from(steps).map_err(error)?, 0];
+            let taps = case
+                .taps
+                .as_ref()
+                .map(|(taps, heads)| (taps.as_slice(), *heads));
+            case.launch(bench, &history, (&case.x, taps), (metadata, rows))?
+        }
+        Rows::Lanes => {
+            let mut actual = Vec::new();
+            for step in 0..steps {
+                let metadata = vec![0, 0, i32::try_from(step).map_err(error)?, 0];
+                let x = &case.x[step * channels..(step + 1) * channels];
+                actual.extend(case.launch(
+                    bench,
+                    &history,
+                    (x, case.row_taps(step)),
+                    (metadata, rows),
+                )?);
+            }
+            actual
+        }
+    };
+    close(
+        &actual,
+        &expected,
+        &format!("short conv {dynamic:?} {rows:?}"),
+    )?;
+    // The committed history is the last three inputs, oldest first.
+    for (slot, tensor) in history.iter().enumerate() {
+        let expected: Vec<f32> = (0..channels)
+            .map(|c| reference_history[c * 3 + slot])
+            .collect();
+        close(&bench.read(tensor)?, &expected, &format!("history {slot}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn short_convolutions_match_the_reference_in_decode_and_prefill() -> Result<()> {
+    let bench = Bench::new()?;
+    for dynamic in [None, Some(4)] {
+        for rows in [Rows::Lanes, Rows::Prefill] {
+            short_conv_case(&bench, dynamic, rows)?;
+        }
+    }
+    Ok(())
+}
+
+/// Attention geometry of the biased-attention cases: heads, KV heads, head dimension, rank.
+const HEADS: (usize, usize, usize, usize) = (4, 2, 128, 16);
+/// Tokens of the biased-attention cases.
+const STEPS: usize = 70;
+
+/// One case's per-token operands.
+struct AttentionCase {
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    relative: Vec<f32>,
+    bank: Vec<f32>,
+    sinks: Vec<f32>,
+}
+
+impl AttentionCase {
+    fn new(extent: usize) -> Self {
+        let (heads, kv_heads, dim, rank) = HEADS;
+        Self {
+            q: values(STEPS * heads * dim, 40, 1.0),
+            k: values(STEPS * kv_heads * dim, 41, 1.0),
+            v: values(STEPS * kv_heads * dim, 42, 1.0),
+            relative: values(STEPS * heads * rank, 43, 0.5),
+            bank: values(rank * extent, 44, 0.5),
+            sinks: values(STEPS * heads, 45, 1.0),
+        }
+    }
+
+    fn reference(&self, window: Option<usize>, extent: usize) -> Result<Vec<f32>> {
+        let (heads, kv_heads, dim, rank) = HEADS;
+        let width = kv_heads * dim;
+        let op = TensorOp::Attention {
+            query_heads: heads,
+            kv_heads,
+            head_dim: dim,
+            window,
+            bias: Some(RelativeBias { rank, extent }),
+            sinks: true,
+        };
+        let mut state = PhysicalTensor::Kv {
+            keys: PagedRows::new(width, BLOCK, STEPS)?,
+            values: PagedRows::new(width, BLOCK, STEPS)?,
+        };
+        let mut expected = Vec::new();
+        for step in 0..STEPS {
+            let inputs: [&[f32]; 6] = [
+                &self.q[step * heads * dim..(step + 1) * heads * dim],
+                &self.k[step * width..(step + 1) * width],
+                &self.v[step * width..(step + 1) * width],
+                &self.relative[step * heads * rank..(step + 1) * heads * rank],
+                &self.bank,
+                &self.sinks[step * heads..(step + 1) * heads],
+            ];
+            expected
+                .extend(reference_operation(&op, &inputs, Some(&mut state), 0, step)?.remove(0));
+        }
+        Ok(expected)
+    }
+
+    /// The `[kv_heads, rows, dim]` cache holding every step behind a reversed block table.
+    fn paged(&self) -> (Vec<f32>, Vec<f32>, Vec<i32>) {
+        let (_, kv_heads, dim, _) = HEADS;
+        let width = kv_heads * dim;
+        let cache_rows = STEPS.div_ceil(BLOCK) * BLOCK;
+        let table: Vec<i32> = (0..cache_rows / BLOCK)
+            .rev()
+            .map(|b| i32::try_from(b).unwrap_or(0))
+            .collect();
+        let mut keys = vec![0.0; kv_heads * cache_rows * dim];
+        let mut vals = vec![0.0; kv_heads * cache_rows * dim];
+        for step in 0..STEPS {
+            let physical = usize::try_from(table[step / BLOCK]).unwrap_or(0) * BLOCK + step % BLOCK;
+            for g in 0..kv_heads {
+                let (source, target) = (step * width + g * dim, (g * cache_rows + physical) * dim);
+                keys[target..target + dim].copy_from_slice(&self.k[source..source + dim]);
+                vals[target..target + dim].copy_from_slice(&self.v[source..source + dim]);
+            }
+        }
+        (keys, vals, table)
+    }
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn biased_attention_with_sinks_matches_the_reference() -> Result<()> {
+    let bench = Bench::new()?;
+    let (heads, kv_heads, dim, rank) = HEADS;
+    // A sliding window shorter than the sequence, and a bias extent shorter than the window.
+    for (window, extent) in [(Some(40), 24), (None, 64)] {
+        let case = AttentionCase::new(extent);
+        let expected = case.reference(window, extent)?;
+        let (keys, vals, table) = case.paged();
+        let (ks, vs, ts) = (bench.f32s(keys)?, bench.f32s(vals)?, bench.i32s(table)?);
+        let (qs, rs) = (
+            bench.f32s(case.q.clone())?,
+            bench.f32s(case.relative.clone())?,
+        );
+        let (bk, sk) = (
+            bench.f32s(case.bank.clone())?,
+            bench.f32s(case.sinks.clone())?,
+        );
+        let out = bench.f32s(vec![f32::NAN; STEPS * heads * dim])?;
+        let metadata = bench.i32s(vec![0, i32::try_from(STEPS).map_err(error)?, 0])?;
+        bench.run(|scope| {
+            let plan = BiasedAttention {
+                heads,
+                kv_heads,
+                dim,
+                window: window.unwrap_or(0),
+                rank,
+                extent,
+                block: BLOCK,
+                table_stride: 0,
+            };
+            let cache = KvCache {
+                buffers: KvBuffers::F32 {
+                    keys: buffer(&ks)?,
+                    values: buffer(&vs)?,
+                },
+                groups: kv_heads,
+                dim,
+                scales: [1.0, 1.0],
+            };
+            let operands = AttentionOperands {
+                out: buffer(&out)?,
+                query: buffer(&qs)?,
+                cache,
+                relative: buffer(&rs)?,
+                bank: buffer(&bk)?,
+                sinks: buffer(&sk)?,
+                table: buffer(&ts)?,
+            };
+            let positions = Positions {
+                metadata: buffer(&metadata)?,
+                rows: Rows::Prefill,
+            };
+            bench
+                .kernels
+                .block_residual
+                .attention(scope, plan, operands, positions)
+                .map_err(error)
+        })?;
+        close(
+            &bench.read(&out)?,
+            &expected,
+            &format!("attention window {window:?}"),
+        )?;
+    }
+    Ok(())
+}

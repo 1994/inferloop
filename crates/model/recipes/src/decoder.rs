@@ -3,14 +3,32 @@ use infer_ir::{
     BackboneKind, DType, DataflowGraph, FeedForward, Mixer, ModelIr, Rotary, StateKind, TensorNode,
     TensorOp, TensorSpec, TensorStorage, ValueHeadOrder,
 };
+use std::collections::BTreeMap;
 
 pub(crate) struct Builder {
     ids: IdAllocator,
     graph: DataflowGraph,
-    layer: Option<usize>,
+    pub(crate) layer: Option<usize>,
+    /// Declared weight slots: a slot read again (a looped layer's next pass) binds the same tensor.
+    slots: BTreeMap<String, (TensorId, Vec<usize>)>,
 }
 impl Builder {
-    fn tensor(&mut self, shape: Vec<usize>, storage: TensorStorage) -> Result<TensorId> {
+    pub(crate) fn new() -> Self {
+        Self {
+            ids: IdAllocator::default(),
+            graph: DataflowGraph::default(),
+            layer: None,
+            slots: BTreeMap::new(),
+        }
+    }
+    /// Close the graph on its hidden state and logits and plan its buffers.
+    pub(crate) fn finish(mut self, hidden: TensorId, logits: TensorId) -> Result<DataflowGraph> {
+        self.graph.hidden = Some(hidden);
+        self.graph.logits = Some(logits);
+        self.graph.plan_lifetimes()?;
+        Ok(self.graph)
+    }
+    pub(crate) fn tensor(&mut self, shape: Vec<usize>, storage: TensorStorage) -> Result<TensorId> {
         let id = self.ids.allocate()?;
         self.graph.tensors.push(TensorSpec {
             id,
@@ -21,9 +39,20 @@ impl Builder {
         Ok(id)
     }
     pub(crate) fn weight(&mut self, slot: String, shape: Vec<usize>) -> Result<TensorId> {
-        self.tensor(shape, TensorStorage::Weight { slot })
+        if let Some((id, declared)) = self.slots.get(&slot) {
+            return if *declared == shape {
+                Ok(*id)
+            } else {
+                Err(Error::invalid(format!(
+                    "weight slot {slot} read with two shapes"
+                )))
+            };
+        }
+        let id = self.tensor(shape.clone(), TensorStorage::Weight { slot: slot.clone() })?;
+        self.slots.insert(slot, (id, shape));
+        Ok(id)
     }
-    fn node(
+    pub(crate) fn node(
         &mut self,
         op: TensorOp,
         inputs: Vec<TensorId>,
@@ -96,11 +125,7 @@ pub fn lower(model: &ModelIr) -> Result<DataflowGraph> {
         return Err(Error::unsupported("non-decoder dataflow provider required"));
     }
     let hidden_size = model.hidden_size;
-    let mut b = Builder {
-        ids: IdAllocator::default(),
-        graph: DataflowGraph::default(),
-        layer: None,
-    };
+    let mut b = Builder::new();
     let embedding = b.weight(
         "embed_tokens.weight".into(),
         vec![model.vocab_size, hidden_size],
@@ -147,10 +172,7 @@ pub fn lower(model: &ModelIr) -> Result<DataflowGraph> {
         b.weight("lm_head.weight".into(), vec![model.vocab_size, hidden_size])?
     };
     let logits = b.one(TensorOp::Linear, vec![hidden, head], model.vocab_size)?;
-    b.graph.hidden = Some(hidden);
-    b.graph.logits = Some(logits);
-    b.graph.plan_lifetimes()?;
-    Ok(b.graph)
+    b.finish(hidden, logits)
 }
 
 #[derive(Clone, Copy)]
@@ -350,6 +372,8 @@ impl Builder {
                 kv_heads,
                 head_dim,
                 window: sliding_window,
+                bias: None,
+                sinks: false,
             },
             vec![q, k, vocab_size],
             &[qsize],

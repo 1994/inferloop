@@ -386,6 +386,8 @@ pub fn run() -> Result<()> {
                 kv_heads: 2,
                 head_dim: 16,
                 window,
+                bias: None,
+                sinks: false,
             },
             vec![values(64, 0.0), values(32, 1.0), values(32, 2.0)],
             64,

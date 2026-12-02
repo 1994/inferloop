@@ -284,7 +284,27 @@ impl GgufFile {
             .tensors
             .get(name)
             .ok_or_else(|| Error::invalid(format!("missing GGUF tensor {name}")))?;
-        if info.byte_len > budget {
+        self.read_range(name, 0, info.byte_len, budget)
+    }
+
+    /// Read `len` stored bytes of tensor `name` starting `offset` bytes into it, such as one
+    /// expert of a stacked bank.
+    /// # Errors
+    /// Rejects an unknown tensor, a range outside it, a read over `budget` or an I/O failure.
+    pub fn read_range(&self, name: &str, offset: u64, len: u64, budget: u64) -> Result<Vec<u8>> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| Error::invalid(format!("missing GGUF tensor {name}")))?;
+        if offset
+            .checked_add(len)
+            .is_none_or(|end| end > info.byte_len)
+        {
+            return Err(Error::invalid(format!(
+                "GGUF tensor {name}: range outside the tensor"
+            )));
+        }
+        if len > budget {
             return Err(Error::new(
                 ErrorCode::Capacity,
                 "GGUF tensor exceeds read budget",
@@ -293,6 +313,7 @@ impl GgufFile {
         let start = self
             .data_start
             .checked_add(info.offset)
+            .and_then(|start| start.checked_add(offset))
             .ok_or_else(|| Error::invalid("GGUF tensor offset overflow"))?;
         let mut file = File::open(&self.path)
             .map_err(|e| Error::invalid(format!("{}: {e}", self.path.display())))?;
@@ -300,7 +321,7 @@ impl GgufFile {
             .map_err(|e| Error::invalid(e.to_string()))?;
         let mut bytes = vec![
             0u8;
-            usize::try_from(info.byte_len)
+            usize::try_from(len)
                 .map_err(|_| Error::invalid("GGUF tensor exceeds address space"))?
         ];
         file.read_exact(&mut bytes)

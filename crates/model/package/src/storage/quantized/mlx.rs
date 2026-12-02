@@ -87,7 +87,7 @@ impl QuantizedPackage {
             .iter()
             .map(|chunk| f32::from_le_bytes(*chunk))
             .collect();
-        transform.undo(&mut values);
+        transform.undo(&mut values)?;
         let decoded: Vec<u8> = values
             .iter()
             .flat_map(|value| value.to_le_bytes())

@@ -8,7 +8,7 @@ use super::{
 /// The bound slot of an expert projection's bank (after the activation and the routes).
 pub const EXPERT_BANK_SLOT: usize = 2;
 use infer_core::{Error, Result, TensorId};
-use infer_ir::{TensorNode, TensorOp, TensorSpec};
+use infer_ir::{RouteScoring, TensorNode, TensorOp, TensorSpec};
 use std::collections::BTreeMap;
 
 /// Paged KV pool geometry an attention node addresses.
@@ -75,22 +75,7 @@ impl NodeArgs {
         storage: &[StorageEncoding],
         pages: PageGeometry,
     ) -> Result<Self> {
-        let matrix_input = match node.op {
-            TensorOp::Embedding => Some(0),
-            TensorOp::Linear => Some(1),
-            TensorOp::ExpertLinear { .. } => Some(EXPERT_BANK_SLOT),
-            _ => None,
-        };
-        if storage
-            .iter()
-            .enumerate()
-            .any(|(slot, encoding)| !encoding.is_dense() && Some(slot) != matrix_input)
-        {
-            return Err(Error::unsupported(
-                "grouped-integer storage is read only as a projection or embedding matrix",
-            ));
-        }
-        let encodings = StorageEncoding::pack(storage)?;
+        let encodings = matrix_encodings(&node.op, storage)?;
         let width = elements(specs, node.outputs.first())?;
         Ok(match &node.op {
             TensorOp::Embedding => Self::Embedding(EmbeddingArgs { width, encodings }),
@@ -122,11 +107,17 @@ impl NodeArgs {
                 rotary_dim: word(*rotary_dim)?,
                 theta: narrow(*theta),
             }),
+            TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => {
+                return Err(Error::unsupported(
+                    "no dense kernel ABI for attention with a relative bias or sinks",
+                ));
+            }
             TensorOp::Attention {
                 query_heads,
                 kv_heads,
                 head_dim,
                 window,
+                ..
             } => Self::attention(width, *query_heads, *kv_heads, *head_dim, *window, pages)?,
             TensorOp::Conv { channels, kernel } => Self::Conv(ConvArgs {
                 channels: word(*channels)?,
@@ -162,7 +153,14 @@ impl NodeArgs {
             | TensorOp::ExpertLinear { .. }
             | TensorOp::MoeCombine { .. }
             | TensorOp::Scale => Self::moe(&node.op, width, encodings, storage.len())?,
-            TensorOp::MediaFeature { .. } => {
+            TensorOp::MediaFeature { .. }
+            | TensorOp::ShortConv { .. }
+            | TensorOp::DepthMix { .. }
+            | TensorOp::HeadClip { .. }
+            | TensorOp::UnitNorm { .. }
+            | TensorOp::Softcap { .. }
+            | TensorOp::Concat
+            | TensorOp::Subtract => {
                 return Err(Error::unsupported(format!(
                     "no dense kernel ABI for {:?}",
                     node.op.operation(false)
@@ -175,9 +173,18 @@ impl NodeArgs {
     fn moe(op: &TensorOp, width: u32, encodings: u32, bound: usize) -> Result<Self> {
         Ok(match op {
             TensorOp::MoeRoute {
+                scoring: RouteScoring::Sigmoid { .. },
+                ..
+            } => {
+                return Err(Error::unsupported(
+                    "no dense kernel ABI for sigmoid-scored expert routing",
+                ));
+            }
+            TensorOp::MoeRoute {
                 experts,
                 active,
                 normalize,
+                scoring: RouteScoring::Softmax,
             } => Self::MoeRoute(MoeRouteArgs {
                 experts: word(*experts)?,
                 active: word(*active)?,
@@ -295,4 +302,25 @@ impl NodeArgs {
 )]
 const fn narrow(theta: f64) -> f32 {
     theta as f32
+}
+
+/// Packs the bound storage encodings, rejecting block storage outside the slot an operator reads
+/// as a matrix (a projection's weight, an embedding's table).
+fn matrix_encodings(op: &TensorOp, storage: &[StorageEncoding]) -> Result<u32> {
+    let matrix_input = match op {
+        TensorOp::Embedding => Some(0),
+        TensorOp::Linear => Some(1),
+        TensorOp::ExpertLinear { .. } => Some(EXPERT_BANK_SLOT),
+        _ => None,
+    };
+    if storage
+        .iter()
+        .enumerate()
+        .any(|(slot, encoding)| !encoding.is_dense() && Some(slot) != matrix_input)
+    {
+        return Err(Error::unsupported(
+            "grouped-integer storage is read only as a projection or embedding matrix",
+        ));
+    }
+    StorageEncoding::pack(storage)
 }
