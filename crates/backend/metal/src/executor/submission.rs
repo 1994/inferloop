@@ -1,4 +1,5 @@
 use super::{CachedPrefix, MetalBackend, MetalDevice};
+use crate::constants::MAX_DECODE_BATCH;
 use crate::constants::MAX_PREFIX_ENTRIES;
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionProgram, ExecutionTask, StepPlan};
@@ -59,9 +60,6 @@ impl MetalBackend {
         tasks: &[ExecutionTask],
     ) -> Result<EncodedBatch> {
         let mut starts = Vec::with_capacity(tasks.len());
-        let mut dispatches = 0;
-        let mut pending_cache = vec![];
-        let mut pending_bytes = 0u64;
         for task in tasks {
             self.grow_pages(task.state, task.tokens.len(), command)?;
             let s = &self.sequences[&task.state];
@@ -73,34 +71,78 @@ impl MetalBackend {
                 start,
                 task.tokens.delta(start)?,
             )?;
-            let mut position = start;
+        }
+        let mut dispatches = 0;
+        let mut pending = PendingCache::default();
+        // Single-token tasks share batched passes; layer probes copy per-sequence rows mid-pass,
+        // so a probing step keeps the per-sequence path.
+        let probing = tasks
+            .iter()
+            .any(|task| self.sequences[&task.state].probes.is_some());
+        let decodes: Vec<usize> = (0..tasks.len())
+            .filter(|&index| !probing && tasks[index].tokens.len() == starts[index] + 1)
+            .collect();
+        let batched = if decodes.len() > 1 { decodes } else { vec![] };
+        let width = self.config.prefill_chunk_tokens.min(MAX_DECODE_BATCH);
+        for group in batched.chunks(width) {
+            let members: Vec<&ExecutionTask> = group.iter().map(|&index| &tasks[index]).collect();
+            dispatches += self.encode_decode_batch(command, program, step, &members)?;
+            for task in members {
+                self.cache_after(command, task, task.tokens.len(), &mut pending)?;
+            }
+        }
+        for (index, task) in tasks.iter().enumerate() {
+            if batched.contains(&index) {
+                continue;
+            }
+            let mut position = starts[index];
             while position < task.tokens.len() {
                 let chunk = self.next_chunk(position, task.tokens.len());
                 let end = chunk.end;
                 dispatches += self.encode_chunk(command, program, step, task, chunk)?;
-                let s = &self.sequences[&task.state];
-                if end.is_multiple_of(self.config.block_size)
-                    && pending_bytes < self.config.prefix_cache_bytes
-                    && pending_cache.len() < MAX_PREFIX_ENTRIES
-                    && let Some(cached) = self.cache_boundary(
-                        command,
-                        s,
-                        &task.tokens.prefix(&s.tokens, end)?,
-                        self.config.prefix_cache_bytes - pending_bytes,
-                    )?
-                {
-                    pending_bytes += cached.bytes;
-                    pending_cache.push(cached);
-                }
+                self.cache_after(command, task, end, &mut pending)?;
                 position = end;
             }
         }
         Ok(EncodedBatch {
             starts,
             dispatches,
-            pending_cache,
+            pending_cache: pending.entries,
         })
     }
+
+    /// Publishes a prefix snapshot of `task`'s sequence when its first `end` tokens end on a block
+    /// boundary and the step's snapshot budget allows.
+    fn cache_after(
+        &self,
+        command: &metal::CommandBufferRef,
+        task: &ExecutionTask,
+        end: usize,
+        pending: &mut PendingCache,
+    ) -> Result<()> {
+        let s = &self.sequences[&task.state];
+        if end.is_multiple_of(self.config.block_size)
+            && pending.bytes < self.config.prefix_cache_bytes
+            && pending.entries.len() < MAX_PREFIX_ENTRIES
+            && let Some(cached) = self.cache_boundary(
+                command,
+                s,
+                &task.tokens.prefix(&s.tokens, end)?,
+                self.config.prefix_cache_bytes - pending.bytes,
+            )?
+        {
+            pending.bytes += cached.bytes;
+            pending.entries.push(cached);
+        }
+        Ok(())
+    }
+}
+
+/// Prefix snapshots one step publishes, within the cache's byte budget.
+#[derive(Default)]
+struct PendingCache {
+    entries: Vec<CachedPrefix>,
+    bytes: u64,
 }
 
 #[cfg(test)]

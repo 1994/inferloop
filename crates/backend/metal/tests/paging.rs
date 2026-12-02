@@ -6,6 +6,7 @@ use infer_kernel_api::KernelRegistry;
 use infer_models::ModelPackage;
 use infer_runtime::{Engine, RuntimeConfig};
 use infer_spi::BackendProvider;
+use std::slice::from_ref;
 use std::thread::sleep;
 use std::{path::Path, path::PathBuf, time::Duration, time::Instant};
 
@@ -102,6 +103,57 @@ mod fixtures {
             assert!(Instant::now() < limit);
             if let Some(mut o) = b.poll(&mut t).unwrap() {
                 return o.remove(0).output;
+            }
+            sleep(Duration::from_micros(100));
+        }
+    }
+
+    /// One decode step adding one token to each `(state, tokens)` sequence.
+    pub fn decode_together(
+        b: &mut MetalBackend,
+        p: &ExecutionProgram,
+        id: u64,
+        sequences: &[(u64, Vec<u32>)],
+    ) -> Vec<ModelOutput> {
+        let work: Vec<_> = sequences
+            .iter()
+            .enumerate()
+            .map(|(index, (state, _))| PlannedWork {
+                request: RequestId::new(id * 10 + index as u64).unwrap(),
+                state: StateId::new(*state).unwrap(),
+                token_count: 1,
+                role: ExecutionRole::Decode,
+            })
+            .collect();
+        let tasks = sequences
+            .iter()
+            .zip(&work)
+            .map(|((_, tokens), planned)| ExecutionTask {
+                plain_greedy: false,
+                publish_prefix: false,
+                request: planned.request,
+                state: planned.state,
+                tokens: tokens.clone().into(),
+                sampling: None,
+                media: None,
+            })
+            .collect();
+        let step = StepPlan {
+            id: StepId::new(id).unwrap(),
+            decision: DecisionId::new(id).unwrap(),
+            program: p.id,
+            role: ExecutionRole::Decode,
+            work,
+            cost: CostEstimate::default(),
+            graph: None,
+            quantum_overrun: false,
+        };
+        let mut t = b.submit(p, &step, tasks).unwrap();
+        let limit = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < limit);
+            if let Some(outputs) = b.poll(&mut t).unwrap() {
+                return outputs.into_iter().map(|o| o.output).collect();
             }
             sleep(Duration::from_micros(100));
         }
@@ -438,4 +490,53 @@ fn checkpoint_during_recompute_preemption_preserves_progress_and_sampling() {
         restored.backend().inspect().kv_cache.unwrap().free_blocks,
         5
     );
+}
+
+#[test]
+fn a_decode_batch_matches_each_sequence_decoded_alone() {
+    if !MetalBackend::available() {
+        return;
+    }
+    let config = MetalConfig {
+        block_size: 2,
+        kv_cache_blocks: Some(16),
+        prefix_cache_bytes: 0,
+        ..Default::default()
+    };
+    let prompts: [(u64, Vec<u32>); 3] =
+        [(1, vec![1, 2, 3]), (2, vec![4, 5, 6, 7]), (3, vec![9, 10])];
+    let prefill = |b: &mut MetalBackend, p: &ExecutionProgram| {
+        for (index, (state, tokens)) in prompts.iter().enumerate() {
+            b.reserve_state(StateId::new(*state).unwrap(), 8).unwrap();
+            execute(
+                b,
+                p,
+                100 + index as u64,
+                *state,
+                tokens.clone(),
+                tokens.len(),
+            );
+        }
+    };
+    let next: Vec<(u64, Vec<u32>)> = prompts
+        .iter()
+        .map(|(state, tokens)| (*state, [tokens.as_slice(), &[11]].concat()))
+        .collect();
+    let mut together = load(config, RuntimeConfig::default());
+    let p = together.program().clone();
+    let b = together.backend_mut();
+    prefill(b, &p);
+    let batched = decode_together(b, &p, 7, &next);
+    let mut fresh = b.fresh().unwrap();
+    prefill(&mut fresh, &p);
+    for (index, sequence) in next.iter().enumerate() {
+        let alone = decode_together(&mut fresh, &p, 20 + index as u64, from_ref(sequence));
+        // Below the matrix-unit threshold every kernel keeps one accumulation order per row, so
+        // batching must not change a single bit.
+        assert_eq!(
+            batched[index], alone[0],
+            "sequence {} differs when batched",
+            sequence.0
+        );
+    }
 }
