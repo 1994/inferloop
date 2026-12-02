@@ -1,6 +1,8 @@
 use super::*;
 use infer_core::{OpId, TensorId};
-use infer_ir::{GroupedIntFormat, TensorNode, TensorOp, TensorSpec, TensorStorage, ValueHeadOrder};
+use infer_ir::{
+    AffineFormat, GroupedIntFormat, TensorNode, TensorOp, TensorSpec, TensorStorage, ValueHeadOrder,
+};
 use std::collections::BTreeMap;
 
 const PAGES: PageGeometry = PageGeometry {
@@ -80,18 +82,27 @@ fn words_follow_declaration_order_and_keep_float_bits() {
 
 #[test]
 fn packed_encodings_unpack_per_slot() -> Result<()> {
-    let slots = [
-        StorageEncoding::F16,
-        StorageEncoding::F32,
-        StorageEncoding::Bf16,
+    let mixes = [
+        vec![
+            StorageEncoding::F16,
+            StorageEncoding::F32,
+            StorageEncoding::Bf16,
+        ],
+        vec![
+            StorageEncoding::F32,
+            StorageEncoding::Grouped(GroupedIntFormat::Q6K),
+            StorageEncoding::Grouped(GroupedIntFormat::Q4_0),
+            StorageEncoding::Affine(AffineFormat::new(8, 128)?),
+            StorageEncoding::Affine(AffineFormat::new(4, 32)?),
+        ],
     ];
-    let word = StorageEncoding::pack(&slots)?;
-    for (slot, encoding) in (0u32..).zip(slots) {
-        assert_eq!(
-            word >> (slot * ENCODING_BITS) & ENCODING_MASK,
-            encoding.code()
-        );
+    for slots in mixes {
+        let word = StorageEncoding::pack(&slots)?;
+        for (slot, encoding) in slots.iter().enumerate() {
+            assert_eq!(StorageEncoding::unpack(word, slot)?, *encoding);
+        }
     }
+    assert!(StorageEncoding::unpack(0, INPUT_SLOTS).is_err());
     assert!(StorageEncoding::pack(&[StorageEncoding::F32; INPUT_SLOTS + 1]).is_err());
     Ok(())
 }

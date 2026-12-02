@@ -83,6 +83,11 @@ pub(super) fn load(
             WeightEncoding::Fp8Channel | WeightEncoding::Fp8Block => {
                 fp8(device, package, &parts, rows, input, output)?
             }
+            WeightEncoding::MlxAffine(_) => {
+                return Err(Error::unsupported(
+                    "MLX affine expert banks have no CUDA kernel",
+                ));
+            }
             WeightEncoding::GroupedInt(_) => {
                 return Err(Error::unsupported("grouped-int expert weight"));
             }

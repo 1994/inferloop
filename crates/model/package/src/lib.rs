@@ -52,6 +52,7 @@ pub use storage::safetensors::{
     HostTensor, SafetensorsFile, TensorDtype, TensorHeader, convert_float_bytes, write_safetensors,
 };
 pub use storage::source::{PackageProbe, PackageSource, TensorFile, TensorFiles, TensorSet};
+pub use storage::transform::ValueTransform;
 pub use workload::{ProjectionCatalog, ProjectionWorkload};
 
 mod generation;

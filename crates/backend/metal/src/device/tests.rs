@@ -1,7 +1,7 @@
 use super::*;
 use crate::constants::{GEMV_OUTPUTS, GEMV_SIMDGROUPS, SIMD_LANES};
-use infer_format::{dequantize, span_bytes, stored_type};
-use infer_ir::GROUPED_INT_SPAN;
+use infer_format::{dequantize, dequantize_affine, span_bytes, stored_type};
+use infer_ir::{AffineFormat, GROUPED_INT_SPAN};
 use infer_kernel_api::abi::{EmbeddingArgs, LinearArgs, StorageEncoding};
 use objc::rc::autoreleasepool;
 #[test]
@@ -146,7 +146,7 @@ fn grouped_projection(
 /// Gathers `tokens` rows of a grouped table through the embedding kernel.
 fn grouped_gather(
     gpu: &MetalDevice,
-    format: GroupedIntFormat,
+    encoding: StorageEncoding,
     matrix: &Buffer,
     width: usize,
     tokens: &[u32],
@@ -155,7 +155,7 @@ fn grouped_gather(
     let ids = gpu.upload_indices(tokens)?;
     let table = EmbeddingArgs {
         width: u32::try_from(width).map_err(|_| Error::invalid("width"))?,
-        encodings: StorageEncoding::pack(&[StorageEncoding::Grouped(format)])?,
+        encodings: StorageEncoding::pack(&[encoding])?,
     };
     let gathered = gpu.zeros(tokens.len() * width)?;
     let command = gpu.queue.new_command_buffer();
@@ -210,7 +210,7 @@ fn grouped_projections_and_embeddings_match_the_reference_decoder() -> Result<()
             let per_group = usize::try_from(GEMV_SIMDGROUPS * GEMV_OUTPUTS)
                 .map_err(|_| Error::invalid("group"))?;
             let dispatch = Dispatch::grouped(
-                Pipeline::LinearGrouped(format),
+                Pipeline::LinearBlocks(StorageEncoding::Grouped(format)),
                 &args.words(),
                 outputs.div_ceil(per_group),
                 GEMV_SIMDGROUPS * SIMD_LANES,
@@ -239,7 +239,13 @@ fn grouped_projections_and_embeddings_match_the_reference_decoder() -> Result<()
                 }
             }
             let tokens = [3u32, 0, 12];
-            let gathered = grouped_gather(&gpu, format, &matrix, inputs, &tokens)?;
+            let gathered = grouped_gather(
+                &gpu,
+                StorageEncoding::Grouped(format),
+                &matrix,
+                inputs,
+                &tokens,
+            )?;
             for (index, token) in tokens.iter().enumerate() {
                 let token = *token as usize;
                 assert_eq!(
@@ -304,7 +310,7 @@ fn matrix_projections_match_the_reference_across_tile_tails() -> Result<()> {
             };
             let dispatch = Dispatch::new(Pipeline::Linear, &args.words(), outputs)?
                 .with_columns(outputs)
-                .with_matrix(Pipeline::LinearMatrix(encoding));
+                .with_matrix(Pipeline::LinearMatrix(encoding))?;
             let actual = grouped_projection(&gpu, &dispatch, &input, &matrix, outputs, rows, 0)?;
             for row in 0..rows {
                 for column in 0..outputs {
@@ -319,6 +325,129 @@ fn matrix_projections_match_the_reference_across_tile_tails() -> Result<()> {
                         "{encoding:?} row {row} column {column}: {got} vs {expected}"
                     );
                 }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// MLX-style affine weights: random codes, small random scales and biases (F32, little-endian).
+fn affine_weights(
+    format: AffineFormat,
+    rows: usize,
+    columns: usize,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut state = 0x2545_F491u32;
+    let mut next = move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state
+    };
+    let codes = (0..rows * columns * format.bits() as usize / 8)
+        .map(|_| next().to_le_bytes()[3])
+        .collect();
+    let groups = rows * columns / format.group() as usize;
+    let mut float = |offset: f32| -> Vec<u8> {
+        (0..groups)
+            .flat_map(|_| {
+                let unit = f32::from(u16::try_from(next() >> 20).unwrap_or_default()) / 4096.0;
+                unit.mul_add(0.02, offset).to_le_bytes()
+            })
+            .collect()
+    };
+    let scales = float(0.001);
+    let biases = float(-0.01);
+    (codes, scales, biases)
+}
+
+fn floats_of(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+#[test]
+fn affine_projections_and_embeddings_match_the_mlx_reference() -> Result<()> {
+    if Device::system_default().is_none() {
+        return Ok(());
+    }
+    autoreleasepool(|| {
+        let gpu = MetalDevice::open()?;
+        let (inputs, outputs, rows) = (512usize, 13usize, 37usize);
+        let x = values(rows * inputs, 11)?;
+        let input = gpu.upload(&x)?;
+        for format in AffineFormat::ALL {
+            let (codes, scales, biases) = affine_weights(format, outputs, inputs);
+            let mut weights = vec![0.0f32; outputs * inputs];
+            dequantize_affine(
+                format,
+                &codes,
+                &floats_of(&scales),
+                &floats_of(&biases),
+                inputs,
+                &mut weights,
+            )?;
+            let blocks = pack_affine(format, &codes, &scales, &biases)?;
+            let matrix = gpu.allocate_bytes(blocks.len() as u64)?;
+            MetalDevice::write_bytes_idle(&matrix, 0, &blocks)?;
+            let encoding = StorageEncoding::Affine(format);
+            let args = LinearArgs {
+                inputs: u32::try_from(inputs).map_err(|_| Error::invalid("inputs"))?,
+                outputs: u32::try_from(outputs).map_err(|_| Error::invalid("outputs"))?,
+                encodings: StorageEncoding::pack(&[StorageEncoding::F32, encoding])?,
+            };
+            let per_group = usize::try_from(GEMV_SIMDGROUPS * GEMV_OUTPUTS)
+                .map_err(|_| Error::invalid("group"))?;
+            let dispatch = Dispatch::grouped(
+                Pipeline::LinearBlocks(encoding),
+                &args.words(),
+                outputs.div_ceil(per_group),
+                GEMV_SIMDGROUPS * SIMD_LANES,
+            )?
+            .with_columns(outputs)
+            .with_matrix(Pipeline::LinearMatrix(encoding))?;
+            let label = format.label();
+            let check = |actual: &[f32], row: usize, first: usize| {
+                for (column, got) in actual.iter().enumerate() {
+                    let terms = (0..inputs).map(|k| {
+                        f64::from(x[(first + row) * inputs + k])
+                            * f64::from(weights[column * inputs + k])
+                    });
+                    let expected: f64 = terms.clone().sum();
+                    let scale: f64 = terms.map(f64::abs).sum();
+                    assert!(
+                        (f64::from(*got) - expected).abs() <= 1e-5 * scale.max(1.0),
+                        "{label} row {} column {column}: {got} vs {expected}",
+                        first + row
+                    );
+                }
+            };
+            let few = grouped_projection(&gpu, &dispatch, &input, &matrix, outputs, 5, 0)?;
+            for row in 0..5 {
+                let single = grouped_projection(&gpu, &dispatch, &input, &matrix, outputs, 1, row)?;
+                assert_eq!(
+                    single,
+                    few[row * outputs..][..outputs],
+                    "{label} row {row}: decode differs"
+                );
+                check(&single, 0, row);
+            }
+            // 37 rows run on the matrix units.
+            let many = grouped_projection(&gpu, &dispatch, &input, &matrix, outputs, rows, 0)?;
+            for row in 0..rows {
+                check(&many[row * outputs..][..outputs], row, 0);
+            }
+            let tokens = [3u32, 0, 12];
+            let gathered = grouped_gather(&gpu, encoding, &matrix, inputs, &tokens)?;
+            for (index, token) in tokens.iter().enumerate() {
+                let token = *token as usize;
+                assert_eq!(
+                    gathered[index * inputs..][..inputs],
+                    weights[token * inputs..][..inputs],
+                    "{label} embedding row {token}"
+                );
             }
         }
         Ok(())

@@ -5,14 +5,17 @@ use crate::constants::F32_BYTES_U64;
 use crate::constants::MAX_PREFIX_ENTRIES;
 use crate::constants::MAX_TICKET_TASKS;
 use crate::constants::MIB;
+use crate::device::pack_affine;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result, TensorId};
+use infer_ir::AffineFormat;
 use infer_ir::{DataflowGraph, ModelIr, TensorStorage};
 use infer_kernel_api::abi::StorageEncoding;
 use infer_model_recipes::decoder::lower;
 use infer_models::{
     DeviceWeight, HostTensor, LoadOptions, ModelPackage, QuantizedPackage, TensorDtype,
-    TensorLoadPlan, WeightLoadPlan, WeightSource, WeightStorage, WeightTarget, load_weights,
+    TensorLoadPlan, WeightLoadPlan, WeightSource, WeightStorage, WeightTarget, convert_float_bytes,
+    load_weights,
 };
 use infer_state::blocks::BlockLease;
 use infer_state::{kv::KvCacheConfig, kv::KvPages};
@@ -27,6 +30,10 @@ const MAX_UPLOAD_CHUNK_BYTES: usize = 4 * MIB;
 const RESOURCE_POOL_CAPACITY: usize = 260;
 /// Shard name the package gives GGUF payloads, which are read through the GGUF decoder.
 const GGUF_SHARD: &str = "gguf";
+/// Bytes of the F32 scale and bias that precede each repacked MLX group.
+const AFFINE_GROUP_HEADER: u64 = 8;
+/// Bits in one byte, for packed code sizes.
+const BYTE_BITS: u32 = 8;
 
 pub(super) struct ResidentWeights {
     pub buffers: BTreeMap<TensorId, Buffer>,
@@ -210,6 +217,7 @@ impl MetalBackend {
                 let encoding = match weight {
                     DeviceWeight::Float { data } => dense_encoding(data.dtype)?,
                     DeviceWeight::GroupedInt { format, .. } => StorageEncoding::Grouped(*format),
+                    DeviceWeight::MlxAffine { format, .. } => StorageEncoding::Affine(*format),
                     other => {
                         return Err(Error::unsupported(format!(
                             "Metal has no kernel for {:?} weights ({slot})",
@@ -221,7 +229,7 @@ impl MetalBackend {
             }
         }
         let source_bytes = weights.iter().try_fold(0u64, |n, (.., weight, _)| {
-            n.checked_add(weight.data().bytes)
+            n.checked_add(resident_size(weight)?)
                 .ok_or_else(|| Error::invalid("weight size overflow"))
         })?;
         preflight(&gpu, &graph, source_bytes, &config)?;
@@ -245,11 +253,16 @@ impl MetalBackend {
                 slot,
                 shape: weight.shape(),
                 dtype: data.dtype,
-                bytes: data.bytes,
+                bytes: resident_size(&weight)?,
             };
             digest.update(serde_json::to_vec(&plan).map_err(|e| Error::invalid(e.to_string()))?);
-            let buffer =
-                upload_weight(&gpu, package, data, chunk, &mut digest, &mut resident.plan)?;
+            let buffer = if let DeviceWeight::MlxAffine { format, .. } = &weight {
+                let blocks = affine_blocks(package, &weight, *format)?;
+                resident.plan.staging_bytes = resident.plan.staging_bytes.max(blocks.len());
+                upload_bytes(&gpu, &blocks, chunk, &mut digest)?
+            } else {
+                upload_weight(&gpu, package, data, chunk, &mut digest, &mut resident.plan)?
+            };
             resident.buffers.insert(id, buffer);
             resident.formats.insert(id, encoding);
             resident.plan.tensors.push(plan);
@@ -485,10 +498,70 @@ fn upload_weight(
             data.name
         )));
     }
-    let buffer = gpu.allocate_bytes(data.bytes)?;
+    upload_bytes(gpu, bytes, chunk, digest)
+}
+
+/// Allocate a resident buffer and fill it in `chunk`-byte writes.
+fn upload_bytes(
+    gpu: &MetalDevice,
+    bytes: &[u8],
+    chunk: usize,
+    digest: &mut Sha256,
+) -> Result<Buffer> {
+    let buffer = gpu.allocate_bytes(bytes.len() as u64)?;
     for (at, part) in bytes.chunks(chunk.max(1)).enumerate() {
         digest.update(part);
         MetalDevice::write_bytes_idle(&buffer, (at * chunk) as u64, part)?;
     }
     Ok(buffer)
+}
+
+/// Bytes one weight occupies on the device: its stored payload, or for MLX affine weights the
+/// repacked groups (an F32 scale and bias beside each group's codes).
+fn resident_size(weight: &DeviceWeight) -> Result<u64> {
+    let DeviceWeight::MlxAffine { data, format, .. } = weight else {
+        return Ok(weight.data().bytes);
+    };
+    let shape = weight.shape();
+    let [rows, columns] = shape.as_slice() else {
+        return Err(Error::invalid(format!(
+            "{}: MLX weight must be a matrix",
+            data.name
+        )));
+    };
+    let groups = rows
+        .checked_mul(*columns)
+        .map(|values| values / format.group() as usize)
+        .ok_or_else(|| Error::invalid("MLX weight size overflow"))?;
+    (groups as u64)
+        .checked_mul(AFFINE_GROUP_HEADER + u64::from(format.group() * format.bits() / BYTE_BITS))
+        .ok_or_else(|| Error::invalid("MLX weight size overflow"))
+}
+
+/// Repack an MLX affine weight as the Metal kernels read it: per row, per group, the F32 scale,
+/// the F32 bias, then the group's codes exactly as MLX packed them.
+fn affine_blocks(
+    package: &QuantizedPackage,
+    weight: &DeviceWeight,
+    format: AffineFormat,
+) -> Result<Vec<u8>> {
+    let (Some(scales), Some(biases)) = (weight.scale(), weight.biases()) else {
+        return Err(Error::invalid("MLX weight lacks scales or biases"));
+    };
+    let widen = |source: &WeightSource| -> Result<Vec<u8>> {
+        convert_float_bytes(package.read_view(source, u64::MAX)?, source.dtype)
+    };
+    let blocks = pack_affine(
+        format,
+        package.read_view(weight.data(), u64::MAX)?,
+        &widen(scales)?,
+        &widen(biases)?,
+    )?;
+    if blocks.len() as u64 != resident_size(weight)? {
+        return Err(Error::invalid(format!(
+            "{}: MLX payload sizes disagree",
+            weight.data().name
+        )));
+    }
+    Ok(blocks)
 }

@@ -176,12 +176,10 @@ impl MetalBackend {
         };
         let plan: Vec<(Pipeline, Vec<u32>, u32, u64)> = match args {
             NodeArgs::Embedding(a) => {
-                if let StorageEncoding::Grouped(format) = StorageEncoding::unpack(a.encodings, 0)?
-                    && !a.width.is_multiple_of(block_values(format))
+                if block_values(StorageEncoding::unpack(a.encodings, 0)?)
+                    .is_some_and(|values| !a.width.is_multiple_of(values))
                 {
-                    return Err(Error::invalid(
-                        "embedding width is not whole grouped blocks",
-                    ));
+                    return Err(Error::invalid("embedding width is not whole stored blocks"));
                 }
                 vec![(Pipeline::Embedding, a.words().into(), a.width, 0)]
             }
@@ -252,7 +250,7 @@ impl MetalBackend {
                 }
                 .with_columns(columns);
                 if let Some(matrix) = matrix {
-                    dispatch = dispatch.with_matrix(matrix);
+                    dispatch = dispatch.with_matrix(matrix)?;
                 }
                 Ok(NodeDispatch { dispatch, output })
             })
@@ -380,13 +378,13 @@ fn linear(args: LinearArgs) -> Result<(Pipeline, Vec<u32>, u32, u64)> {
         StorageEncoding::F32 => Pipeline::LinearVectorF32,
         StorageEncoding::Bf16 => Pipeline::LinearVectorBf16,
         StorageEncoding::F16 => Pipeline::LinearVectorF16,
-        StorageEncoding::Grouped(format) => {
-            if !args.inputs.is_multiple_of(block_values(format)) {
+        blocks => {
+            if block_values(blocks).is_some_and(|values| !args.inputs.is_multiple_of(values)) {
                 return Err(Error::invalid(
-                    "projection inputs are not whole grouped blocks",
+                    "projection inputs are not whole stored blocks",
                 ));
             }
-            Pipeline::LinearGrouped(format)
+            Pipeline::LinearBlocks(blocks)
         }
     };
     let per_group = GEMV_SIMDGROUPS * GEMV_OUTPUTS;
@@ -400,14 +398,21 @@ fn linear(args: LinearArgs) -> Result<(Pipeline, Vec<u32>, u32, u64)> {
     ))
 }
 
-/// Values in one stored block of `format`: a k-quant super-block or a legacy 32-value block.
-const fn block_values(format: GroupedIntFormat) -> u32 {
-    match format {
-        GroupedIntFormat::Q4K | GroupedIntFormat::Q5K | GroupedIntFormat::Q6K => K_BLOCK_VALUES,
-        GroupedIntFormat::Q4_0
-        | GroupedIntFormat::Q4_1
-        | GroupedIntFormat::Q5_0
-        | GroupedIntFormat::Q5_1
-        | GroupedIntFormat::Q8_0 => LEGACY_BLOCK_VALUES,
+/// Values in one stored block: a k-quant super-block, a legacy 32-value block or an MLX group;
+/// `None` for dense storage.
+const fn block_values(encoding: StorageEncoding) -> Option<u32> {
+    match encoding {
+        StorageEncoding::F32 | StorageEncoding::Bf16 | StorageEncoding::F16 => None,
+        StorageEncoding::Grouped(
+            GroupedIntFormat::Q4K | GroupedIntFormat::Q5K | GroupedIntFormat::Q6K,
+        ) => Some(K_BLOCK_VALUES),
+        StorageEncoding::Grouped(
+            GroupedIntFormat::Q4_0
+            | GroupedIntFormat::Q4_1
+            | GroupedIntFormat::Q5_0
+            | GroupedIntFormat::Q5_1
+            | GroupedIntFormat::Q8_0,
+        ) => Some(LEGACY_BLOCK_VALUES),
+        StorageEncoding::Affine(format) => Some(format.group()),
     }
 }

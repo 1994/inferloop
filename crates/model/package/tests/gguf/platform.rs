@@ -3,10 +3,10 @@ use super::support::{metadata, spec};
 use infer_core::ErrorCode;
 use infer_format::{GgufType, MetadataValue};
 use infer_ir::{ExecutableEncoding, GroupedIntFormat};
+use infer_models::ValueTransform;
 use infer_models::default_registry;
 use infer_models::gguf::{
-    Block, ExpectedTensors, LayerPlan, ValueTransform, common_block_field, encoding_for,
-    trim_trailing_zeros,
+    Block, ExpectedTensors, LayerPlan, common_block_field, encoding_for, trim_trailing_zeros,
 };
 
 #[test]

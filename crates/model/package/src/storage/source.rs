@@ -124,7 +124,8 @@ pub struct TensorFiles {
 ///
 /// # Errors
 /// Rejects an unreadable index, duplicate tensor names, a shard set that disagrees with the
-/// index, and a declared `total_size` that matches neither payload convention.
+/// index, and a declared `total_size` that matches no payload convention (all payloads, payloads
+/// with headers, or the root shards' payloads only).
 pub fn load_tensor_files(root: &Path) -> Result<TensorFiles> {
     let index_path = root.join("model.safetensors.index.json");
     let index = if index_path.exists() {
@@ -170,9 +171,18 @@ pub fn load_tensor_files(root: &Path) -> Result<TensorFiles> {
             .values()
             .try_fold(bytes, |sum, shard| sum.checked_add(shard.header_bytes()))
             .ok_or_else(|| Error::invalid("package file size overflow"))?;
+        // Some exporters index an auxiliary shard kept in a subdirectory (a vision tower beside
+        // a text checkpoint) but count only the root shards in total_size.
+        let root_bytes = shards
+            .iter()
+            .filter(|(name, _)| !name.contains('/'))
+            .flat_map(|(_, shard)| shard.tensors().values())
+            .try_fold(0u64, |sum, h| sum.checked_add(h.byte_len()))
+            .ok_or_else(|| Error::invalid("package size overflow"))?;
         if let Some(declared) = index.declared_weight_bytes()?
             && bytes != declared
             && file_bytes != declared
+            && root_bytes != declared
         {
             return Err(Error::invalid(
                 "HF index total_size disagrees with shard payload",

@@ -5,9 +5,10 @@
 //! reference or small auxiliary tensors. No intermediate safetensors package is written.
 use super::arch::{GgufArchitecture, LayerPlan};
 use super::requirements::encoding_for;
-use super::tensor::{TensorSpec, ValueTransform};
+use super::tensor::TensorSpec;
 use super::tokenizer::{tokenizer_config, tokenizer_json};
 use super::vision::GgufVisionPackage;
+use crate::storage::transform::ValueTransform;
 use crate::{ModelRegistry, default_registry};
 use infer_core::{Error, Result};
 use infer_format::{GgufFile, GgufType, dequantize};

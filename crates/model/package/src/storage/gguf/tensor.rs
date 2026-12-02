@@ -1,4 +1,5 @@
 //! Stored GGUF tensors and where an adapter maps them.
+use crate::storage::transform::ValueTransform;
 use infer_core::{Error, Result};
 use infer_format::GgufType;
 use std::collections::BTreeMap;
@@ -12,28 +13,6 @@ pub struct TensorSpec {
     pub shape: Vec<usize>,
     /// Storage type.
     pub ty: GgufType,
-}
-
-/// The inverse of a value change a converter applied, undone when a float tensor is decoded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ValueTransform {
-    /// Stored as is.
-    Identity,
-    /// Stored as `1 + w`, as llama.cpp stores the norms of families that scale by `1 + w`.
-    PlusOne,
-    /// Stored as `-exp(x)`, as llama.cpp stores gated-delta `A_log`.
-    NegatedExp,
-}
-
-impl ValueTransform {
-    /// Recover the original values in place.
-    pub fn undo(self, values: &mut [f32]) {
-        match self {
-            Self::Identity => {}
-            Self::PlusOne => values.iter_mut().for_each(|value| *value -= 1.0),
-            Self::NegatedExp => values.iter_mut().for_each(|value| *value = (-*value).ln()),
-        }
-    }
 }
 
 /// Where one stored text tensor goes and how to read it back.

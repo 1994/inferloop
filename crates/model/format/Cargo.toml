@@ -16,9 +16,16 @@ path = "tests/container.rs"
 name = "quant"
 path = "tests/quant.rs"
 
+[[test]]
+name = "mlx"
+path = "tests/mlx.rs"
+
 [lints]
 workspace = true
 
 [dependencies]
 infer-core.workspace = true
 infer-ir.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

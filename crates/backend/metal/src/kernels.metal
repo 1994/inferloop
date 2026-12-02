@@ -186,6 +186,31 @@ struct Q6_KBlocks {
     }
   }
 };
+// MLX affine groups, repacked at load as [scale f32][bias f32][SPAN codes of BITS bits, packed
+// little-endian as MLX packs them]; a value is fma(scale, code, bias).
+template<uint BITS, uint SPAN>
+struct AffineBlocks {
+  static uint values() { return SPAN; }
+  static uint bytes() { return 8+SPAN*BITS/8; }
+  static void decode(device const uchar* row, uint chunk, thread float* out) {
+    uint first=chunk*32;
+    device const uchar* b=row+(first/SPAN)*(8+SPAN*BITS/8);
+    float scale=*reinterpret_cast<device const float*>(b), bias=*reinterpret_cast<device const float*>(b+4);
+    device const uchar* codes=b+8;
+    uint sub=first%SPAN;
+    for(uint i=0;i<32;i++) {
+      uint j=sub+i;
+      uint code=BITS==8 ? uint(codes[j]) : (j%2==0 ? codes[j/2]&15 : codes[j/2]>>4);
+      out[i]=fma(scale,float(code),bias);
+    }
+  }
+};
+typedef AffineBlocks<4,32> Affine4G32Blocks;
+typedef AffineBlocks<4,64> Affine4G64Blocks;
+typedef AffineBlocks<4,128> Affine4G128Blocks;
+typedef AffineBlocks<8,32> Affine8G32Blocks;
+typedef AffineBlocks<8,64> Affine8G64Blocks;
+typedef AffineBlocks<8,128> Affine8G128Blocks;
 // The value at (row, col) of a `width`-wide matrix in any storage encoding.
 inline float matrix_value(device const float* data, uint row, uint col, uint width, uint encoding) {
   device const uchar* bytes=reinterpret_cast<device const uchar*>(data);
@@ -199,6 +224,13 @@ inline float matrix_value(device const float* data, uint row, uint col, uint wid
     case INFER_ENCODING_Q4_K: Q4_KBlocks::decode(bytes+row*(width/256)*144, col/32, chunk); return chunk[col%32];
     case INFER_ENCODING_Q5_K: Q5_KBlocks::decode(bytes+row*(width/256)*176, col/32, chunk); return chunk[col%32];
     case INFER_ENCODING_Q6_K: Q6_KBlocks::decode(bytes+row*(width/256)*210, col/32, chunk); return chunk[col%32];
+#define AFFINE_VALUE(CODE, TYPE) case CODE: TYPE::decode(bytes+row*(width/TYPE::values())*TYPE::bytes(), col/32, chunk); return chunk[col%32];
+    AFFINE_VALUE(INFER_ENCODING_AFFINE4G32, Affine4G32Blocks)
+    AFFINE_VALUE(INFER_ENCODING_AFFINE4G64, Affine4G64Blocks)
+    AFFINE_VALUE(INFER_ENCODING_AFFINE4G128, Affine4G128Blocks)
+    AFFINE_VALUE(INFER_ENCODING_AFFINE8G32, Affine8G32Blocks)
+    AFFINE_VALUE(INFER_ENCODING_AFFINE8G64, Affine8G64Blocks)
+    AFFINE_VALUE(INFER_ENCODING_AFFINE8G128, Affine8G128Blocks)
     default: {
       uint at=row*width+col;
       if(encoding==INFER_ENCODING_BF16) return as_type<float>(uint(reinterpret_cast<device const ushort*>(data)[at])<<16);
@@ -250,6 +282,12 @@ GROUPED("q8_0", Q8_0Blocks)
 GROUPED("q4_k", Q4_KBlocks)
 GROUPED("q5_k", Q5_KBlocks)
 GROUPED("q6_k", Q6_KBlocks)
+GROUPED("affine4g32", Affine4G32Blocks)
+GROUPED("affine4g64", Affine4G64Blocks)
+GROUPED("affine4g128", Affine4G128Blocks)
+GROUPED("affine8g32", Affine8G32Blocks)
+GROUPED("affine8g64", Affine8G64Blocks)
+GROUPED("affine8g128", Affine8G128Blocks)
 // Matrix-unit projection for prefill: C[token][output] = sum_k X[token][k] * W[output][k].
 // A 128-thread threadgroup computes MMA_OUTPUTS outputs x MMA_TOKENS tokens per MMA_DEPTH-wide K
 // step; each SIMD group owns a 32-output x 16-token quadrant as 4 x 2 accumulators of 8 x 8.
@@ -330,6 +368,12 @@ MATRIX("q8_0", GroupedStage<Q8_0Blocks>, true)
 MATRIX("q4_k", GroupedStage<Q4_KBlocks>, true)
 MATRIX("q5_k", GroupedStage<Q5_KBlocks>, true)
 MATRIX("q6_k", GroupedStage<Q6_KBlocks>, true)
+MATRIX("affine4g32", GroupedStage<Affine4G32Blocks>, true)
+MATRIX("affine4g64", GroupedStage<Affine4G64Blocks>, true)
+MATRIX("affine4g128", GroupedStage<Affine4G128Blocks>, true)
+MATRIX("affine8g32", GroupedStage<Affine8G32Blocks>, true)
+MATRIX("affine8g64", GroupedStage<Affine8G64Blocks>, true)
+MATRIX("affine8g128", GroupedStage<Affine8G128Blocks>, true)
 // 4 token rows x 4 output columns; shared tiles reuse both operands.
 // Each SIMD lane preserves the same K-strided accumulation order as decode.
 kernel void linear_prefill(BUFFERS(LinearArgs), uint2 group [[threadgroup_position_in_grid]],

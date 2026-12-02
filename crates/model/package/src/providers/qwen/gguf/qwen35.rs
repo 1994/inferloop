@@ -6,9 +6,10 @@
 //! with more value heads than key heads, every value-side tensor is stored in tiled head order,
 //! down to the columns of the quantized output projection, so no load-time permutation can undo it.
 use crate::storage::gguf::{
-    Block, GgufArchitecture, LayerPlan, MappedTensor, TensorSpec, ValueTransform,
-    common_block_field, count, token_id, trim_trailing_zeros, u64_array,
+    Block, GgufArchitecture, LayerPlan, MappedTensor, TensorSpec, common_block_field, count,
+    token_id, trim_trailing_zeros, u64_array,
 };
+use crate::storage::transform::ValueTransform;
 use infer_core::{Error, Result};
 use infer_format::Metadata;
 use infer_ir::ValueHeadOrder;
