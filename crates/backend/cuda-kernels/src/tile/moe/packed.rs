@@ -41,8 +41,10 @@ const ENTRIES: [&str; 6] = [
 /// Routed rows from which one warp per expert row beats one warp per output: each weight is then
 /// read once per launch, not once per routed row. Below it, most experts see no row at all.
 const EXPERT_MAJOR_ROWS: usize = 64;
-/// Widest weight row the expert-major entries hold in one warp's registers.
-const EXPERT_MAJOR_COLUMNS: usize = 3072;
+/// Routed rows one expert-major launch gathers per expert.
+const EXPERT_MAJOR_PAIRS: usize = 2048;
+/// Weight rows and input columns one expert-major block tiles.
+const EXPERT_MAJOR_TILE: usize = 64;
 
 /// The loaded entries of one device, by name; `None` when it cannot load the PTX.
 type Loaded = Option<Arc<BTreeMap<&'static str, Arc<Function>>>>;
@@ -162,16 +164,22 @@ pub(super) fn experts(
     let entries = entries(ordinal)?
         .ok_or_else(|| Error::unsupported("packed expert kernels on this device"))?;
     // Many routed rows read each weight once through the expert-major form.
-    let major = tokens * active >= EXPERT_MAJOR_ROWS && input <= EXPERT_MAJOR_COLUMNS;
-    let (name, warps) = if major {
-        (name.replacen("expert_", "expert_major_", 1), cells)
+    let major = (EXPERT_MAJOR_ROWS..=EXPERT_MAJOR_PAIRS).contains(&(tokens * active))
+        && input.is_multiple_of(EXPERT_MAJOR_TILE);
+    // Expert-major blocks take one expert and a tile of rows; the others, one output per warp.
+    let (name, threads) = if major {
+        let blocks = experts * rows.div_ceil(EXPERT_MAJOR_TILE);
+        (
+            name.replacen("expert_", "expert_major_", 1),
+            blocks * THREADS as usize,
+        )
     } else {
-        (name.to_owned(), out.len())
+        (name.to_owned(), out.len() * WARP)
     };
     let function = entries
         .get(name.as_str())
         .ok_or_else(|| Error::invariant("expert entry missing from its module"))?;
-    let grid = u32::try_from((warps * WARP).div_ceil(THREADS as usize))
+    let grid = u32::try_from(threads.div_ceil(THREADS as usize))
         .map_err(|_| Error::invalid("packed expert grid"))?;
     let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
     recording.foreign(

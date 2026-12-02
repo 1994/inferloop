@@ -9,8 +9,8 @@
 )]
 use crate::contract::attention::KvBuffers;
 use crate::contract::block_residual::{
-    AttentionOperands, BiasedAttention, BlockResidual, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT,
-    MAX_HEAD_DIM, Positions, Rows, SHORT_CONV_TAPS, ShortConvOperands,
+    AttentionOperands, BiasedAttention, BlockResidual, LogGain, MAX_DEPTH_SOURCES, MAX_EXPERTS,
+    MAX_EXTENT, MAX_HEAD_DIM, Positions, Rows, SHORT_CONV_TAPS, ShortConvOperands,
 };
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::recording::{Foreign, Recording};
@@ -325,10 +325,9 @@ impl BlockResidual for TileBlockResidual {
         out: Buffer<'_, f32>,
         x: Buffer<'_, f32>,
         scale: Option<Buffer<'_, f32>>,
-        positions: Positions<'_>,
         (heads, dim): (usize, usize),
         threshold: f32,
-        log_scale: Option<(f32, f32)>,
+        log_scale: Option<LogGain<'_>>,
     ) -> Result<()> {
         let row = heads
             .checked_mul(dim)
@@ -341,20 +340,35 @@ impl BlockResidual for TileBlockResidual {
             return Err(Error::invalid("head clip operands"));
         }
         let rows = x.len() / row;
-        positions.rows.check(positions.metadata, rows)?;
+        // Only the gain reads positions; without it the metadata is not passed at all.
+        let (alpha, floor, metadata, rule) = match log_scale {
+            Some(LogGain {
+                alpha,
+                floor,
+                positions,
+            }) => {
+                positions.rows.check(positions.metadata, rows)?;
+                recording.retain(positions.metadata);
+                (
+                    alpha,
+                    floor,
+                    positions.metadata.address(),
+                    positions.rows.rule(),
+                )
+            }
+            None => (0.0, 1.0, 0, 0),
+        };
         recording.retain(out);
         recording.retain(x);
-        recording.retain(positions.metadata);
         if let Some(scale) = scale {
             recording.retain(scale);
         }
-        let (alpha, floor) = log_scale.unwrap_or((0.0, 1.0));
         let arguments = vec![
             Argument::buffer(out),
             Argument::buffer(x),
             Argument::Address(scale.map_or(0, Buffer::address)),
-            Argument::buffer(positions.metadata),
-            Argument::I32(positions.rows.rule()),
+            Argument::Address(metadata),
+            Argument::I32(rule),
             Argument::I32(index(rows)?),
             Argument::I32(index(heads)?),
             Argument::I32(index(dim)?),

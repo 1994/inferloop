@@ -18,6 +18,14 @@ constexpr int NVFP4_GROUP = 16;
 constexpr int MX_GROUP = 32;
 constexpr int Q8_GROUP = 32;
 constexpr int Q8_BYTES = 34;
+// Tiled expert-major form: weight rows per block, input columns per step, routed pairs per pass,
+// pairs each thread accumulates (256 threads = TILE_ROWS x PAIR_TILE / PER_THREAD), and the most
+// pairs one launch gathers per expert (the host refuses more routed rows).
+constexpr int TILE_ROWS = 64;
+constexpr int TILE_K = 64;
+constexpr int PAIR_TILE = 32;
+constexpr int PER_THREAD = 8;
+constexpr int MAX_PAIRS = 2048;
 
 __device__ __forceinline__ float warp_sum(float value) {
     for (int offset = WARP / 2; offset > 0; offset /= 2) {
@@ -67,44 +75,74 @@ __device__ __forceinline__ bool locate(
     return true;
 }
 
-}  // namespace
-
-// The warp's (expert, row), or return past the last one.
-#define MAJOR_PROLOGUE                                                                          \
-    const int64_t warp = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / WARP; \
-    if (warp >= static_cast<int64_t>(experts) * rows) {                                        \
-        return;                                                                                \
-    }                                                                                          \
-    const int lane = threadIdx.x % WARP;                                                       \
-    const int expert = static_cast<int>(warp / rows);                                          \
-    const int row_index = static_cast<int>(warp % rows);                                       \
-    const int64_t cell = static_cast<int64_t>(expert) * rows + row_index;
-
-// Every (token, rank) routed to `expert`: the dot of its input row with the held weights.
-#define MAJOR_WALK(GROUP, FACTOR)                                                               \
-    for (int token = 0; token < tokens; ++token) {                                             \
-        for (int rank = 0; rank < active; ++rank) {                                            \
-            const int id = static_cast<int>(routes[static_cast<int64_t>(token) * active * 2 + rank]); \
-            if (id != expert) {                                                                \
-                continue;                                                                      \
-            }                                                                                  \
-            const float* xrow =                                                                \
-                x + (static_cast<int64_t>(token) * (routed ? active : 1) + (routed ? rank : 0)) * input; \
-            float sum = 0.0f;                                                                  \
-            for (int k = 0; k < MAJOR_GROUPS; ++k) {                                           \
-                const int group = lane + k * WARP;                                             \
-                if (group * GROUP < input) {                                                   \
-                    for (int i = 0; i < GROUP; ++i) {                                          \
-                        sum += weights[k][i] * xrow[group * GROUP + i];                        \
-                    }                                                                          \
-                }                                                                              \
-            }                                                                                  \
-            sum = warp_sum(sum);                                                               \
-            if (lane == 0) {                                                                   \
-                out[(static_cast<int64_t>(token) * active + rank) * rows + row_index] = sum * (FACTOR); \
-            }                                                                                  \
-        }                                                                                      \
+// Expert-major forms for many routed rows (a prompt chunk), as a tiled product per expert: a
+// block takes one expert and TILE_ROWS weight rows, gathers the (token, rank) pairs routed to the
+// expert, and walks the input in TILE_K columns, staging the dequantized weights of its rows and
+// the inputs of PAIR_TILE pairs in shared memory. Each weight is read once per pair tile and each
+// input row once per block. Every pair's output lands at its own index, so the result does not
+// depend on the order the gather finds pairs in.
+template <typename Decode>
+__device__ void expert_tiled(
+    float* out, const float* x, const float* routes, int tokens, int active, int rows, int input,
+    int routed, int expert, int first_row, Decode decode) {
+    __shared__ int pairs[MAX_PAIRS];
+    __shared__ int count;
+    __shared__ float weights[TILE_ROWS][TILE_K + 1];
+    __shared__ float inputs[PAIR_TILE][TILE_K];
+    const int thread = threadIdx.x;
+    if (thread == 0) {
+        count = 0;
     }
+    __syncthreads();
+    for (int i = thread; i < tokens * active; i += blockDim.x) {
+        const int id = static_cast<int>(routes[static_cast<int64_t>(i / active) * active * 2 + i % active]);
+        if (id == expert) {
+            pairs[atomicAdd(&count, 1)] = i;
+        }
+    }
+    __syncthreads();
+    const int found = count;
+    // Thread `t` accumulates row `t % TILE_ROWS` for pairs `(t / TILE_ROWS) * PER_THREAD ..`.
+    const int row = thread % TILE_ROWS;
+    const int pair_base = (thread / TILE_ROWS) * PER_THREAD;
+    for (int chunk = 0; chunk < found; chunk += PAIR_TILE) {
+        float acc[PER_THREAD] = {};
+        for (int k0 = 0; k0 < input; k0 += TILE_K) {
+            decode(weights, first_row, k0, thread);
+            for (int i = thread; i < PAIR_TILE * TILE_K; i += blockDim.x) {
+                const int p = i / TILE_K;
+                const int k = i % TILE_K;
+                float value = 0.0f;
+                if (chunk + p < found) {
+                    const int pair = pairs[chunk + p];
+                    const int token = pair / active;
+                    const int rank = pair % active;
+                    const int64_t source = (static_cast<int64_t>(token) * (routed ? active : 1) + (routed ? rank : 0)) * input;
+                    value = x[source + k0 + k];
+                }
+                inputs[p][k] = value;
+            }
+            __syncthreads();
+            for (int k = 0; k < TILE_K; ++k) {
+                const float w = weights[row][k];
+                for (int j = 0; j < PER_THREAD; ++j) {
+                    acc[j] += w * inputs[pair_base + j][k];
+                }
+            }
+            __syncthreads();
+        }
+        if (first_row + row < rows) {
+            for (int j = 0; j < PER_THREAD; ++j) {
+                if (chunk + pair_base + j < found) {
+                    const int pair = pairs[chunk + pair_base + j];
+                    out[static_cast<int64_t>(pair) * rows + first_row + row] = acc[j];
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -197,77 +235,108 @@ __global__ void expert_q8_0(
     }
 }
 
-// Expert-major forms for many routed rows (a prompt chunk): one warp per (expert, row) decodes
-// that weight row once into registers, lane `l` holding groups `l, l + 32, ...`, then walks every
-// (token, rank) pair routed to the expert. Each weight is read once per launch instead of once
-// per token.
 __global__ void expert_major_nvfp4(
     float* out, const float* x, const float* routes, const uint8_t* codes, const uint8_t* scales,
     const float* factors, int tokens, int active, int rows, int input, int routed, int experts) {
-    // 96 columns per lane: rows of up to 3072 columns.
-    constexpr int MAJOR_GROUPS = 6;
-    MAJOR_PROLOGUE
-    const uint8_t* row_codes = codes + cell * (input / 2);
-    const uint8_t* row_scales = scales + cell * (input / NVFP4_GROUP);
-    const int groups = input / NVFP4_GROUP;
-    float weights[MAJOR_GROUPS][NVFP4_GROUP];
-    for (int k = 0; k < MAJOR_GROUPS; ++k) {
-        const int group = lane + k * WARP;
-        if (group < groups) {
-            const float scale = e4m3(row_scales[group]);
-            for (int i = 0; i < NVFP4_GROUP / 2; ++i) {
-                const uint32_t byte = row_codes[group * (NVFP4_GROUP / 2) + i];
-                weights[k][2 * i] = e2m1(byte & 15u) * scale;
-                weights[k][2 * i + 1] = e2m1(byte >> 4) * scale;
-            }
-        }
+    // Blocks run expert-major over row tiles.
+    const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+    const int expert = blockIdx.x / tiles;
+    const int first_row = (blockIdx.x % tiles) * TILE_ROWS;
+    if (expert >= experts) {
+        return;
     }
     const float factor = factors[expert];
-    MAJOR_WALK(NVFP4_GROUP, factor)
+    // One thread per 16-column group of the tile: TILE_ROWS rows of TILE_K / 16 groups.
+    auto decode = [&](float (*weights)[TILE_K + 1], int first, int k0, int thread) {
+        const int groups = TILE_K / NVFP4_GROUP;
+        if (thread < TILE_ROWS * groups) {
+            const int r = thread / groups;
+            const int g = thread % groups;
+            const int row = first + r;
+            float* target = &weights[r][g * NVFP4_GROUP];
+            if (row >= rows) {
+                for (int i = 0; i < NVFP4_GROUP; ++i) {
+                    target[i] = 0.0f;
+                }
+                return;
+            }
+            const int64_t cell = static_cast<int64_t>(expert) * rows + row;
+            const int group = (k0 / NVFP4_GROUP) + g;
+            const float scale = e4m3(scales[cell * (input / NVFP4_GROUP) + group]) * factor;
+            const uint2 packed = *reinterpret_cast<const uint2*>(codes + cell * (input / 2) + group * (NVFP4_GROUP / 2));
+            for (int i = 0; i < NVFP4_GROUP / 2; ++i) {
+                const uint32_t word = i < 4 ? packed.x : packed.y;
+                const uint32_t byte = (word >> (8 * (i % 4))) & 0xffu;
+                target[2 * i] = e2m1(byte & 15u) * scale;
+                target[2 * i + 1] = e2m1(byte >> 4) * scale;
+            }
+        }
+    };
+    expert_tiled(out, x, routes, tokens, active, rows, input, routed, expert, first_row, decode);
 }
 
 __global__ void expert_major_mxfp8(
     float* out, const float* x, const float* routes, const uint8_t* weight, const uint8_t* scales,
     int tokens, int active, int rows, int input, int routed, int experts) {
-    constexpr int MAJOR_GROUPS = 3;
-    MAJOR_PROLOGUE
-    const uint8_t* row_weight = weight + cell * input;
-    const uint8_t* row_scales = scales + cell * (input / MX_GROUP);
-    const int groups = input / MX_GROUP;
-    float weights[MAJOR_GROUPS][MX_GROUP];
-    for (int k = 0; k < MAJOR_GROUPS; ++k) {
-        const int group = lane + k * WARP;
-        if (group < groups) {
-            const float scale = exp2f(static_cast<float>(row_scales[group]) - 127.0f);
+    // Blocks run expert-major over row tiles.
+    const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+    const int expert = blockIdx.x / tiles;
+    const int first_row = (blockIdx.x % tiles) * TILE_ROWS;
+    if (expert >= experts) {
+        return;
+    }
+    auto decode = [&](float (*weights)[TILE_K + 1], int first, int k0, int thread) {
+        const int groups = TILE_K / MX_GROUP;
+        if (thread < TILE_ROWS * groups) {
+            const int r = thread / groups;
+            const int g = thread % groups;
+            const int row = first + r;
+            float* target = &weights[r][g * MX_GROUP];
+            const int64_t cell = static_cast<int64_t>(expert) * rows + row;
+            const int group = (k0 / MX_GROUP) + g;
+            const float scale = row < rows ? exp2f(static_cast<float>(scales[cell * (input / MX_GROUP) + group]) - 127.0f) : 0.0f;
             for (int i = 0; i < MX_GROUP; ++i) {
-                weights[k][i] = e4m3(row_weight[group * MX_GROUP + i]) * scale;
+                target[i] = row < rows ? e4m3(weight[cell * input + group * MX_GROUP + i]) * scale : 0.0f;
             }
         }
-    }
-    MAJOR_WALK(MX_GROUP, 1.0f)
+    };
+    expert_tiled(out, x, routes, tokens, active, rows, input, routed, expert, first_row, decode);
 }
 
 __global__ void expert_major_q8_0(
     float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
     int active, int rows, int input, int routed, int experts) {
-    constexpr int MAJOR_GROUPS = 3;
-    MAJOR_PROLOGUE
-    const int groups = input / Q8_GROUP;
-    const uint8_t* row = blocks + cell * groups * Q8_BYTES;
-    float weights[MAJOR_GROUPS][Q8_GROUP];
-    for (int k = 0; k < MAJOR_GROUPS; ++k) {
-        const int group = lane + k * WARP;
-        if (group < groups) {
-            const uint8_t* block = row + group * Q8_BYTES;
+    // Blocks run expert-major over row tiles.
+    const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+    const int expert = blockIdx.x / tiles;
+    const int first_row = (blockIdx.x % tiles) * TILE_ROWS;
+    if (expert >= experts) {
+        return;
+    }
+    auto decode = [&](float (*weights)[TILE_K + 1], int first, int k0, int thread) {
+        const int groups = TILE_K / Q8_GROUP;
+        if (thread < TILE_ROWS * groups) {
+            const int r = thread / groups;
+            const int g = thread % groups;
+            const int row = first + r;
+            float* target = &weights[r][g * Q8_GROUP];
+            if (row >= rows) {
+                for (int i = 0; i < Q8_GROUP; ++i) {
+                    target[i] = 0.0f;
+                }
+                return;
+            }
+            const int64_t cell = static_cast<int64_t>(expert) * rows + row;
+            const uint8_t* block = blocks + (cell * (input / Q8_GROUP) + k0 / Q8_GROUP + g) * Q8_BYTES;
             __half_raw raw;
             raw.x = static_cast<unsigned short>(block[0] | (block[1] << 8));
             const float scale = __half2float(__half(raw));
             for (int i = 0; i < Q8_GROUP; ++i) {
-                weights[k][i] = static_cast<float>(static_cast<int8_t>(block[2 + i])) * scale;
+                target[i] = static_cast<float>(static_cast<int8_t>(block[2 + i])) * scale;
             }
         }
-    }
-    MAJOR_WALK(Q8_GROUP, 1.0f)
+    };
+    expert_tiled(out, x, routes, tokens, active, rows, input, routed, expert, first_row, decode);
 }
 
 }  // extern "C"

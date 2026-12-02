@@ -12,7 +12,7 @@ use super::{
 use crate::constants::KV_BLOCK_TOKENS;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
-    AppendBuffers, AttentionOperands, BiasedAttention, BlockResidual, KvCache, Positions,
+    AppendBuffers, AttentionOperands, BiasedAttention, BlockResidual, KvCache, LogGain, Positions,
     PrefillAppendPlan, Rows, ShortConvOperands,
 };
 use infer_ir::{RouteScoring, TensorNode, TensorOp};
@@ -77,10 +77,17 @@ impl<'a> Capture<'a> {
                 out,
                 input(0)?,
                 scaled.then(|| input(1)).transpose()?,
-                self.positions()?,
                 (heads, head_dim),
                 threshold,
-                log_scale.map(|log| (log.alpha, log.floor)),
+                log_scale
+                    .map(|log| {
+                        Ok::<_, Error>(LogGain {
+                            alpha: log.alpha,
+                            floor: log.floor,
+                            positions: self.positions()?,
+                        })
+                    })
+                    .transpose()?,
             ),
             TensorOp::DepthMix {
                 hidden, epsilon, ..
