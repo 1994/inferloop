@@ -117,7 +117,7 @@ GDN 状态回滚（[R1](../speculation/state-replay.md)）与编排进平台层�
 | P1 · M6 | **MoE**：`MoeRoute`、`ExpertLinear`、`MoeCombine`、`Scale` 的 Metal kernel（IR 与 CPU 参考已有） | G2 | `qwen-moe-tiny`、`qwen-next-moe-tiny` golden 通过 |
 | P1 · G5 + M7 | **流水深度 2**：执行器层面的双缓冲 scratch 与重叠 encode；设备只提供 fence | G1 | 取消/排空/跨 owner 测试；CPU encode 占比报告 |
 | P2 · G6 + M8 | **融合**：compiler 产出融合算子，CUDA 的发现逻辑迁入；Metal 注册对应 kernel | G0、M1 | dispatch 数与 TPOT 报告；CUDA 不回退 |
-| P2 · M9 | **半精度激活与 KV**（BF16/F16；M1/M2 没有原生 BF16 时用 F16） | M3、G4 | 64 题质量门；KV 容量翻倍；TPOT |
+| P2 · M9 | **半精度激活与 KV**（BF16/F16；M1/M2 没有原生 BF16 时用 F16）。F16 KV 已完成（页字节减半，见 [GGUF KV](gguf-kv-cache.md#metal-实现)）；半精度激活待做 | M3、G4 | 64 题质量门；KV 容量翻倍；TPOT |
 | P1 · G7 + M10 | **权重编码**：`WeightEncoding` 进平台层；Metal 实现 GGUF Q8_0、Q4_0、Q4_K 的 GEMV/GEMM | G2 | 对参考与 llama.cpp 对照；同一 GGUF 文件与 llama.cpp Metal 比较 |
 | P2 · M11 | **encode 开销与零拷贝加载**：indirect command buffer 回放（经 `Device` 图能力）；`newBufferWithBytesNoCopy` 映射权重 | G1 | 每步 CPU encode 时间、冷启动与峰值内存 |
 | P1 · M12 | MLX 仿射分组量化格式（复用 M10 kernel；MLX 包检测与加载） | G7 | mlx-community 包对 MLX 输出对照 |

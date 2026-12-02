@@ -59,23 +59,6 @@ use std::sync::Arc;
 const IMAGE_CHANNELS: usize = 3;
 pub use weights::floats;
 
-/// The KV storage `package` declares: its checkpoint's KV scheme or its provider's default, else
-/// F32.
-/// # Errors
-/// Rejects a declared dtype no KV cache stores.
-fn declared_kv_cache(package: &QuantizedPackage) -> Result<infer_ir::KvCacheEncoding> {
-    use infer_ir::KvCacheEncoding;
-    use infer_models::TensorDtype;
-    match package.kv_cache_dtype {
-        None | Some(TensorDtype::F32) => Ok(KvCacheEncoding::F32),
-        Some(TensorDtype::F16) => Ok(KvCacheEncoding::F16),
-        Some(TensorDtype::F8E4m3) => Ok(KvCacheEncoding::Fp8E4m3),
-        Some(other) => Err(Error::unsupported(format!(
-            "declared KV cache dtype {other:?}"
-        ))),
-    }
-}
-
 /// Load-time execution policy; each request receives independent mutable device state.
 #[derive(Debug, Clone)]
 pub struct LoadOptions {
@@ -491,7 +474,7 @@ impl LoadedModel {
         package_phase.finish();
         let kv_cache = match options.kv_cache {
             Some(explicit) => explicit,
-            None => declared_kv_cache(&package)?,
+            None => package.declared_kv_cache()?,
         };
         options.kv_cache = Some(kv_cache);
         let automatic_prefill = options.prefill_width == 0;

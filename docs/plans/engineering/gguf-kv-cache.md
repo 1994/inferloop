@@ -1,6 +1,6 @@
 # GGUF KV cache design
 
-状态：**第一阶段已实现**（F16 KV、`--kv-cache-dtype`、GGUF 默认 F16，见文末“实现记录”）；Q8_0/Q4_0、inspection 字段与 Metal 仍是方案。本文件定义 GGUF 模型的 KV cache 策略，避免把 KV 编码塞进 GGUF 权重编码或 CUDA 专属逻辑。
+状态：**第一阶段已实现**（F16 KV、`--kv-cache-dtype`、GGUF 默认 F16，见文末“实现记录”）；Metal 的 F16 KV 已接入同一契约（见“Metal 实现”）；Q8_0/Q4_0 与 inspection 字段仍是方案。本文件定义 GGUF 模型的 KV cache 策略，避免把 KV 编码塞进 GGUF 权重编码或 CUDA 专属逻辑。
 
 ## 既有设计基线
 
@@ -179,4 +179,16 @@ attention kernel 按 tile 解码；append kernel 写入时量化；prefix copy �
 - 单测：F16 页字节是 FP8 的 2 倍；F16 不进入 FP8-only attention；F16 prefix 复制逐元素一致，跨元素复制报错。
 
 后续：Q8_0/Q4_0 append + attention（块量化）、`KvCacheInspection` 增加 `key_encoding`/`value_encoding`、
-K/V 分别选择、Metal 契约。
+K/V 分别选择。
+
+## Metal 实现
+
+- 选择与 CUDA 相同：显式 `--kv-cache-dtype`，否则 `QuantizedPackage::declared_kv_cache()`（GGUF 声明 F16，
+  其余 F32）。Metal 存 F32 或 F16，FP8 在加载时报 `Unsupported`。
+- `kv_append` / `attention` 按存储元素模板化（`kv_append_f16`、`attention_f16`），读后以 F32 累加；
+  `StateRecipe::compile` 对 attention KV 区域使用独立的元素宽度，报价与页池分配一致。
+- 页复制按元素字节寻址；checkpoint 以 F32 保存页（F16→F32 无损），恢复时写回池的精度。KV 精度进入
+  prefix/checkpoint 身份，不同精度之间不复用页。
+- M4 release，tok/s（F32 → F16）：Qwen3-0.6B C1 2048+128 7.7 → 9.4，C4 512+64 42.4 → 45.6；
+  Qwen3.5-2B Q4_K_M C1 2048+128 15.1 → 15.9，C4 512+64 交替 4 对差 −0.2%（噪声内）。
+  0.6B、2B BF16、2B Q4_K_M 的 32 token 贪心输出与 F32 完全一致。

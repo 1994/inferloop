@@ -7,6 +7,8 @@
 pub const F32_BYTES: usize = size_of::<f32>();
 /// [`F32_BYTES`] widened for byte-budget arithmetic performed in `u64`.
 pub const F32_BYTES_U64: u64 = F32_BYTES as u64;
+/// Bytes per F16 element of a half-precision KV pool.
+pub const F16_BYTES: usize = size_of::<u16>();
 /// One MiB in bytes, for readable device-budget expressions.
 pub const MIB: usize = 1024 * 1024;
 /// One MiB in bytes widened for budgets stored as `u64`.

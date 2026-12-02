@@ -9,7 +9,6 @@
     reason = "objc 0.2 selector macros emit a legacy cargo-clippy feature check"
 )]
 use crate::constants::F32_BYTES;
-use crate::constants::F32_BYTES_U64;
 use crate::constants::MAX_DECODE_THREADGROUP;
 use crate::constants::NANOS_PER_SECOND;
 use crate::constants::TILED_PREFILL_SIMD_WIDTH;
@@ -20,6 +19,8 @@ use crate::constants::{
     ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_ROWS,
     MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS, MMA_TOKENS, SIMD_LANES,
 };
+use crate::kv_element::KvElement;
+use half::f16;
 use infer_core::{Error, ErrorCode, Result};
 use infer_ir::{AffineFormat, GroupedIntFormat};
 use infer_kernel_api::abi::{Binding, INPUT_SLOTS, RowSpan, StorageEncoding, header};
@@ -67,8 +68,6 @@ pub enum Pipeline {
     Norm,
     Split,
     Rope,
-    KvAppend,
-    Attention,
     Conv,
     Delta,
     GatedNorm,
@@ -77,6 +76,10 @@ pub enum Pipeline {
     MoeRoute,
     MoeCombine,
     Scale,
+    /// Appends a chunk's keys and values to a KV pool of this precision.
+    KvAppend(KvElement),
+    /// Paged attention over a KV pool of this precision.
+    Attention(KvElement),
     /// Routed expert projection over an expert bank, by bank storage.
     ExpertLinear(StorageEncoding),
     /// Block-quantized (GGML grouped or MLX affine) projection over one token row per
@@ -95,7 +98,7 @@ fn block_encodings() -> impl Iterator<Item = StorageEncoding> {
         .chain(AffineFormat::ALL.into_iter().map(StorageEncoding::Affine))
 }
 impl Pipeline {
-    const DENSE: [Self; 22] = [
+    const DENSE: [Self; 20] = [
         Self::Embedding,
         Self::Linear,
         Self::LinearVectorF32,
@@ -108,8 +111,6 @@ impl Pipeline {
         Self::Norm,
         Self::Split,
         Self::Rope,
-        Self::KvAppend,
-        Self::Attention,
         Self::Conv,
         Self::Delta,
         Self::GatedNorm,
@@ -123,6 +124,11 @@ impl Pipeline {
     fn all() -> impl Iterator<Item = Self> {
         Self::DENSE
             .into_iter()
+            .chain(
+                KvElement::ALL
+                    .into_iter()
+                    .flat_map(|element| [Self::KvAppend(element), Self::Attention(element)]),
+            )
             .chain(block_encodings().flat_map(|encoding| {
                 [
                     Self::LinearBlocks(encoding),
@@ -168,7 +174,7 @@ impl Pipeline {
                 | Self::ExpertLinear(_)
                 | Self::Norm
                 | Self::GatedNorm
-                | Self::Attention
+                | Self::Attention(_)
                 | Self::Delta
         )
     }
@@ -186,7 +192,7 @@ impl Pipeline {
     }
     /// Whether the kernel writes only the bound state (the KV append), not a node output.
     pub const fn writes_state_only(self) -> bool {
-        matches!(self, Self::KvAppend)
+        matches!(self, Self::KvAppend(_))
     }
     fn function(self) -> Cow<'static, str> {
         Cow::Borrowed(match self {
@@ -201,6 +207,12 @@ impl Pipeline {
             }
             Self::ExpertLinear(encoding) => {
                 return Cow::Owned(format!("expert_{}", storage_label(encoding)));
+            }
+            Self::KvAppend(element) => {
+                return Cow::Owned(format!("kv_append_{}", element.label()));
+            }
+            Self::Attention(element) => {
+                return Cow::Owned(format!("attention_{}", element.label()));
             }
             Self::MoeRoute => "moe_route",
             Self::MoeCombine => "moe_combine",
@@ -217,8 +229,6 @@ impl Pipeline {
             Self::Norm => "norm",
             Self::Split => "split",
             Self::Rope => "rope",
-            Self::KvAppend => "kv_append",
-            Self::Attention => "attention",
             Self::Conv => "conv",
             Self::Delta => "delta",
             Self::GatedNorm => "gated_norm",
@@ -487,6 +497,82 @@ impl MetalDevice {
         }
         Ok(())
     }
+    /// Fills `output` with KV elements from `offset` (in elements) as F32, after the pool's GPU
+    /// fence.
+    ///
+    /// # Errors
+    /// Rejects out-of-bounds ranges and non-finite values.
+    pub fn read_kv_into_idle(
+        buffer: &BufferRef,
+        element: KvElement,
+        offset: usize,
+        output: &mut [f32],
+    ) -> Result<()> {
+        let n = output.len();
+        if offset
+            .checked_add(n)
+            .and_then(|end| end.checked_mul(element.bytes()))
+            .is_none_or(|bytes| bytes as u64 > buffer.length())
+        {
+            return Err(Error::invalid("Metal KV readback bounds"));
+        }
+        match element {
+            KvElement::F32 => {
+                // SAFETY: Shared storage is retained, F32-aligned, idle under the executor's
+                // fence, and the element range was checked above.
+                let stored = unsafe {
+                    from_raw_parts(buffer.contents().cast::<f32>().wrapping_add(offset), n)
+                };
+                output.copy_from_slice(stored);
+            }
+            KvElement::F16 => {
+                // SAFETY: As above for 2-byte elements; Metal buffers are page-aligned.
+                let stored = unsafe {
+                    from_raw_parts(buffer.contents().cast::<f16>().wrapping_add(offset), n)
+                };
+                for (value, half) in output.iter_mut().zip(stored) {
+                    *value = half.to_f32();
+                }
+            }
+        }
+        if output.iter().any(|v| !v.is_finite()) {
+            return Err(Error::new(ErrorCode::Backend, "non-finite Metal KV value"));
+        }
+        Ok(())
+    }
+    /// Writes F32 `values` as KV elements at `offset` (in elements) of an idle pool.
+    ///
+    /// # Errors
+    /// Rejects out-of-bounds ranges and values that are not finite in the stored precision.
+    pub fn write_kv_idle(
+        buffer: &BufferRef,
+        element: KvElement,
+        offset: usize,
+        values: &[f32],
+    ) -> Result<()> {
+        match element {
+            KvElement::F32 => Self::write_idle(buffer, offset, values),
+            KvElement::F16 => {
+                let halves: Vec<f16> = values.iter().copied().map(f16::from_f32).collect();
+                if offset
+                    .checked_add(halves.len())
+                    .and_then(|end| end.checked_mul(element.bytes()))
+                    .is_none_or(|bytes| bytes as u64 > buffer.length())
+                    || halves.iter().any(|v| !v.is_finite())
+                {
+                    return Err(Error::invalid("device KV page write bounds/numerics"));
+                }
+                // SAFETY: The checkpoint loader holds the completion gate; the retained shared
+                // allocation covers the checked range and is 2-byte aligned.
+                let destination = unsafe { buffer.contents().cast::<f16>().add(offset) };
+                // SAFETY: The idle device range and the host vector do not overlap.
+                unsafe {
+                    copy_nonoverlapping(halves.as_ptr(), destination, halves.len());
+                }
+                Ok(())
+            }
+        }
+    }
     pub fn write_indices_idle(buffer: &BufferRef, values: &[u32]) -> Result<()> {
         Self::write_indices_range_idle(buffer, 0, values)
     }
@@ -525,15 +611,23 @@ impl MetalDevice {
         Ok(())
     }
     pub fn zeros(&self, n: usize) -> Result<Buffer> {
-        if n.checked_mul(F32_BYTES)
-            .is_none_or(|bytes| bytes as u64 > self.device.max_buffer_length())
-        {
+        self.zeros_bytes(
+            n.checked_mul(F32_BYTES)
+                .ok_or_else(|| Error::invalid("Metal buffer size overflow"))?,
+        )
+    }
+    /// A zero-filled shared buffer of `bytes` bytes (at least one F32 word).
+    ///
+    /// # Errors
+    /// Rejects a size above the device's buffer limit, or a failed allocation.
+    pub fn zeros_bytes(&self, bytes: usize) -> Result<Buffer> {
+        if bytes as u64 > self.device.max_buffer_length() {
             return Err(Error::new(
                 ErrorCode::Capacity,
                 "Metal buffer exceeds device limit",
             ));
         }
-        let buffer = self.allocate_bytes(n.max(1) as u64 * F32_BYTES_U64)?;
+        let buffer = self.allocate_bytes(bytes.max(F32_BYTES) as u64)?;
         let length = usize::try_from(buffer.length())
             .map_err(|_| Error::invalid("allocation exceeds address space"))?;
         // SAFETY: This unpublished shared allocation is idle, retained, and valid for its full byte length.
@@ -774,15 +868,38 @@ impl MetalDevice {
         offset: usize,
         count: usize,
     ) -> Result<()> {
-        let bytes = count
-            .checked_mul(F32_BYTES)
-            .ok_or_else(|| Error::invalid("Metal copy overflow"))? as u64;
-        let offset = offset
-            .checked_mul(F32_BYTES)
-            .ok_or_else(|| Error::invalid("Metal copy overflow"))? as u64;
-        let source_offset = (source_offset as u64)
-            .checked_mul(F32_BYTES_U64)
-            .ok_or_else(|| Error::invalid("copy source overflow"))?;
+        Self::copy_elements(
+            command,
+            source,
+            source_offset,
+            destination,
+            offset,
+            count,
+            F32_BYTES,
+        )
+    }
+    /// Encodes a blit of `count` elements of `element_bytes` bytes, offsets in elements.
+    ///
+    /// # Errors
+    /// Rejects overflowing or out-of-bounds ranges.
+    pub fn copy_elements(
+        command: &CommandBufferRef,
+        source: &BufferRef,
+        source_offset: usize,
+        destination: &BufferRef,
+        offset: usize,
+        count: usize,
+        element_bytes: usize,
+    ) -> Result<()> {
+        let to_bytes = |elements: usize| {
+            elements
+                .checked_mul(element_bytes)
+                .map(|bytes| bytes as u64)
+                .ok_or_else(|| Error::invalid("Metal copy overflow"))
+        };
+        let bytes = to_bytes(count)?;
+        let offset = to_bytes(offset)?;
+        let source_offset = to_bytes(source_offset)?;
         if source_offset
             .checked_add(bytes)
             .is_none_or(|n| n > source.length())

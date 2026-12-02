@@ -130,13 +130,13 @@ impl MetalBackend {
                 }
                 vec![
                     (
-                        Pipeline::KvAppend,
+                        Pipeline::KvAppend(self.kv_element),
                         append.words().into(),
                         append.kv_width,
                         0,
                     ),
                     (
-                        Pipeline::Attention,
+                        Pipeline::Attention(self.kv_element),
                         attention.words().into(),
                         attention.query_heads,
                         ATTENTION_SIMDGROUPS * SIMD_LANES,

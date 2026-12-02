@@ -4,6 +4,14 @@ use infer_spi::BackendProvider;
 use std::path::Path;
 #[test]
 fn physical_recipe_matches_real_buffers_and_reset_keeps_allocations() -> Result<()> {
+    // A half-precision KV pool next to F32 recurrent state must be quoted at its own width.
+    for kv_cache in [KvCacheEncoding::F32, KvCacheEncoding::F16] {
+        recipe_matches_buffers(kv_cache)?;
+    }
+    Ok(())
+}
+
+fn recipe_matches_buffers(kv_cache: KvCacheEncoding) -> Result<()> {
     let mut package = infer_models::ModelPackage::open(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny"),
         infer_core::ModelId::ONE,
@@ -14,9 +22,15 @@ fn physical_recipe_matches_real_buffers_and_reset_keeps_allocations() -> Result<
             block_size: 2,
             prefix_cache_bytes: 0,
             probe_bytes: 1 << 20,
+            kv_cache,
             ..MetalConfig::default()
         },
     )?;
+    assert_eq!(
+        backend.kv_element,
+        KvElement::try_from(kv_cache)?,
+        "the pool stores the configured precision"
+    );
     for (index, readout) in [
         OutputReadout::None,
         OutputReadout::Logits,

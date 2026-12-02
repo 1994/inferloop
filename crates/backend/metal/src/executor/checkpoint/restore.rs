@@ -37,13 +37,15 @@ impl MetalBackend {
                 for (id, data) in &payload {
                     let n = self.config.block_size * self.specs[id].shape[1];
                     let plane = self.kv.capacity() * n;
-                    MetalDevice::write_idle(
+                    MetalDevice::write_kv_idle(
                         &self.kv_buffers[id],
+                        self.kv_element,
                         lease.index as usize * n,
                         &data[..n],
                     )?;
-                    MetalDevice::write_idle(
+                    MetalDevice::write_kv_idle(
                         &self.kv_buffers[id],
+                        self.kv_element,
                         plane + lease.index as usize * n,
                         &data[n..],
                     )?;

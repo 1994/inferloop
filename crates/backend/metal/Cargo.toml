@@ -42,6 +42,7 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+half.workspace = true
 metal.workspace = true
 objc.workspace = true
 

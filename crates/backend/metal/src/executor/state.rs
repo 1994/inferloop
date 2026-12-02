@@ -242,13 +242,14 @@ impl MetalBackend {
                 let width = self.specs[tensor].shape[1];
                 let n = self.config.block_size * width;
                 for base in [0, self.kv.capacity() * n] {
-                    MetalDevice::copy_range(
+                    MetalDevice::copy_elements(
                         command,
                         buffer,
                         base + copy.source.index as usize * n,
                         buffer,
                         base + copy.destination.index as usize * n,
                         n,
+                        self.kv_element.bytes(),
                     )?;
                 }
             }
