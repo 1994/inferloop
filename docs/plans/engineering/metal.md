@@ -162,7 +162,11 @@ Apple GPU 的分层远少于 CUDA：一家厂商、统一内存、M1 起都有 `
 | 平台修复 | PR #332：设备步预算对所有后端生效（Metal 原先逐 token 喂 prompt；0.6B TTFT 6.0 → 0.98 s） |
 | M1 | PR #334：协作式 attention / delta / norm、向量化投影；0.6B TPOT 125 → 15.6 ms，2B 207 → 44 ms，2B TTFT 14.9 → 1.1 s；prefill 与 decode 逐位一致 |
 | G7 + M10 | PR #335：ABI 编码覆盖 GGML 分组整数；Metal 改走共用 `QuantizedPackage`；8 种格式的投影与 embedding。2B Q4_K_M decode 19.4 ms（llama.cpp Metal 17.3 ms），贪心文本与 llama.cpp 一致 |
-| M3 | 下一步：prefill 是剩余主要差距（2B Q4_K_M 128 token：1.05 s 对 llama.cpp 0.14 s） |
+| M3 | PR #337：≥16 行的 prefill 投影走 simdgroup 矩阵单元；prompt 宽度经 `execution_profile` 进平台推导（默认 256）；prefix 只在 chunk 内最后一个边界切分。2B BF16 512 token TTFT 4.38 → 0.95 s；llama.cpp pp512 仍约快 2 倍 |
+| M12 | PR #339：`AffineFormat`、MLX 适配器注册（按 `model_type`，Qwen3.5）、`ValueTransform` 与 GGUF 共用；Metal 把 MLX 组重排成块复用 kernel。2B 4/8 bit 转换与 MLX F32 逐 token 一致 |
+| G4 + M5（一） | PR #340：单 token 解码任务合批，行无关节点一次 launch；0.6B C8 58 → 135 tok/s。第二步：`PackedBatch`（逐行位置/页表 + 池化递归状态）让 attention/conv/delta 也合批 |
+| M6 | PR #341：MoE（专家库 ABI：激活、路由、拼接专家库三槽）；两个 MoE tiny 包与官方 golden 一致 |
+| 调整 | 合批先于设备端采样（G3）：前者是 N 倍权重读取，后者每 token 节省亚毫秒回读 |
 
 ## 8. 复现命令
 
