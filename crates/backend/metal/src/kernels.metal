@@ -533,12 +533,14 @@ kernel void rope(BUFFERS(RopeArgs), THREAD) {
   float sn=sin(angle), c=cos(angle);
   out[t]= i<halfdim ? x[start+j]*c-x[start+j+halfdim]*sn : x[start+j+halfdim]*c+x[start+j]*sn;
 }
-kernel void kv_append(BUFFERS(KvAppendArgs), THREAD) {
+// KV pools store keys then values as `KV` elements (float or half); kernels accumulate in float.
+template<typename KV> kernel void kv_append(BUFFERS(KvAppendArgs), THREAD) {
   if(t>=p.kv_width*s.rows) return;
+  device KV* pool=reinterpret_cast<device KV*>(state);
   RowInfo info=row_info[t/p.kv_width];
   uint pos=info.position, col=t%p.kv_width;
   uint row=page_table[info.pages+pos/p.page_tokens]*p.page_tokens+pos%p.page_tokens;
-  state[row*p.kv_width+col]=w[t]; state[p.pool_pages*p.page_tokens*p.kv_width+row*p.kv_width+col]=v[t];
+  pool[row*p.kv_width+col]=KV(w[t]); pool[p.pool_pages*p.page_tokens*p.kv_width+row*p.kv_width+col]=KV(v[t]);
 }
 // ATTENTION_LANE_DIMS head dimensions per SIMD lane bound head_dim to ATTENTION_MAX_HEAD_DIM;
 // ATTENTION_SIMDGROUPS SIMD groups per (row, head) threadgroup each scan every
@@ -546,7 +548,8 @@ kernel void kv_append(BUFFERS(KvAppendArgs), THREAD) {
 // One threadgroup per (row, query head). Each SIMD group runs an online softmax over its share of
 // the visible positions with lanes splitting the head dimension; the groups then merge their
 // running maxima, denominators and accumulators.
-kernel void attention(BUFFERS(AttentionArgs), GROUP) {
+template<typename KV> kernel void attention(BUFFERS(AttentionArgs), GROUP) {
+  device const KV* pool=reinterpret_cast<device const KV*>(state);
   threadgroup float partial_max[ATTENTION_SIMDGROUPS], partial_sum[ATTENTION_SIMDGROUPS];
   threadgroup float partial_acc[ATTENTION_SIMDGROUPS*ATTENTION_MAX_HEAD_DIM];
   uint batch=group/p.query_heads, head=group%p.query_heads, kh=head/(p.query_heads/p.kv_heads);
@@ -566,14 +569,14 @@ kernel void attention(BUFFERS(AttentionArgs), GROUP) {
     float dot=0;
     for(uint j=0;j<ATTENTION_LANE_DIMS;j++) {
       uint d=lane+32*j;
-      if(d<p.head_dim) dot+=query[j]*state[base+d];
+      if(d<p.head_dim) dot+=query[j]*float(pool[base+d]);
     }
     float score=simd_sum(dot)*scale, next=max(running,score);
     float rescale=exp(running-next), prob=exp(score-next);
     denominator=denominator*rescale+prob;
     for(uint j=0;j<ATTENTION_LANE_DIMS;j++) {
       uint d=lane+32*j;
-      if(d<p.head_dim) acc[j]=acc[j]*rescale+prob*state[values+base+d];
+      if(d<p.head_dim) acc[j]=acc[j]*rescale+prob*float(pool[values+base+d]);
     }
     running=next;
   }
@@ -592,6 +595,11 @@ kernel void attention(BUFFERS(AttentionArgs), GROUP) {
     out[q+d]=sum/total;
   }
 }
+#define KV_POOL(NAME, TYPE) \
+template [[host_name("kv_append_" NAME)]] kernel void kv_append<TYPE>(BUFFERS(KvAppendArgs), THREAD); \
+template [[host_name("attention_" NAME)]] kernel void attention<TYPE>(BUFFERS(AttentionArgs), GROUP);
+KV_POOL("f32", float)
+KV_POOL("f16", half)
 // Every (channel, run) owns its history and advances it in token order within this dispatch.
 kernel void conv(RECURRENT(ConvArgs), THREAD) {
   if(t>=p.channels*s.runs) return;

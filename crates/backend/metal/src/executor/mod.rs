@@ -15,10 +15,13 @@ mod submission;
 use crate::constants::F32_BYTES_U64;
 use crate::constants::MIB;
 use crate::constants::MIB_U64;
+use crate::kv_element::KvElement;
 use crate::{MetalKernels, device::MetalDevice};
 use forward::ForwardNode;
 use infer_core::{Error, ErrorCode, OpId, RequestId, Result, StateId, StepId, TensorId};
-use infer_ir::{DataflowGraph, LayerProbe, ModelIr, StateKind, TensorSpec, TensorStorage};
+use infer_ir::{
+    DataflowGraph, KvCacheEncoding, LayerProbe, ModelIr, StateKind, TensorSpec, TensorStorage,
+};
 use infer_kernel_api::abi::StorageEncoding;
 use infer_models::WeightLoadPlan;
 use infer_state::{blocks::BlockLease, kv::KvPages, kv::KvPrefix};
@@ -60,6 +63,12 @@ pub struct MetalConfig {
     /// Temporary upload buffer budget, independent of device-resident weight memory.
     #[serde(default = "default_staging_bytes")]
     pub upload_staging_bytes: usize,
+    /// Stored precision of attention keys and values: F32 or F16 (FP8 is rejected at load).
+    #[serde(default = "default_kv_cache")]
+    pub kv_cache: KvCacheEncoding,
+}
+const fn default_kv_cache() -> KvCacheEncoding {
+    KvCacheEncoding::F32
 }
 const fn default_prefill_chunk() -> usize {
     DEFAULT_PREFILL_CHUNK_TOKENS
@@ -78,6 +87,7 @@ impl Default for MetalConfig {
             kv_cache_blocks: None,
             prefill_chunk_tokens: default_prefill_chunk(),
             upload_staging_bytes: default_staging_bytes(),
+            kv_cache: default_kv_cache(),
         }
     }
 }
@@ -214,6 +224,8 @@ pub struct MetalBackend {
     prefix_hits: u64,
     kv: KvPages<CachedPrefix>,
     kv_buffers: BTreeMap<TensorId, Buffer>,
+    /// Stored precision of every KV pool in `kv_buffers`.
+    kv_element: KvElement,
     kv_block_bytes: u64,
     state_recipe: infer_ir::StateRecipe,
     traces: VecDeque<EncodedOp>,
@@ -244,6 +256,7 @@ impl Drop for MetalBackend {
 struct KvAllocation {
     blocks: usize,
     buffers: BTreeMap<TensorId, Buffer>,
+    element: KvElement,
     block_bytes: u64,
 }
 fn allocate_kv(
@@ -252,6 +265,7 @@ fn allocate_kv(
     config: &MetalConfig,
     retained: u64,
 ) -> Result<KvAllocation> {
+    let element = KvElement::try_from(config.kv_cache)?;
     let kv_block_bytes = graph.tensors.iter().try_fold(0u64, |sum, spec| {
         if matches!(
             spec.storage,
@@ -260,13 +274,15 @@ fn allocate_kv(
                 ..
             }
         ) {
-            sum.checked_add(bytes(
+            sum.checked_add(
                 config
                     .block_size
                     .checked_mul(spec.shape[1])
                     .and_then(|n| n.checked_mul(2))
-                    .ok_or_else(|| Error::invalid("KV block shape overflow"))?,
-            )?)
+                    .and_then(|n| n.checked_mul(element.bytes()))
+                    .ok_or_else(|| Error::invalid("KV block shape overflow"))?
+                    as u64,
+            )
             .ok_or_else(|| Error::invalid("KV block bytes overflow"))
         } else {
             Ok(sum)
@@ -304,13 +320,17 @@ fn allocate_kv(
             u32_size(elements)?;
             // A zero-capacity pool has no storage; admission will reject its first KV page.
             if blocks > 0 {
-                kv_buffers.insert(spec.id, gpu.zeros(elements)?);
+                let pool_bytes = elements
+                    .checked_mul(element.bytes())
+                    .ok_or_else(|| Error::invalid("KV pool size overflow"))?;
+                kv_buffers.insert(spec.id, gpu.zeros_bytes(pool_bytes)?);
             }
         }
     }
     Ok(KvAllocation {
         blocks,
         buffers: kv_buffers,
+        element,
         block_bytes: kv_block_bytes,
     })
 }

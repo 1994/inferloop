@@ -49,17 +49,12 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
             "a separate draft model requires the CUDA resident backend",
         ));
     }
-    // Metal stores attention KV in F32 only; another explicit dtype fails before loading.
-    if let Some(encoding) = selection
-        .kv_cache_dtype
-        .filter(|&encoding| encoding != infer_ir::KvCacheEncoding::F32)
-    {
-        return Err(Error::unsupported(format!(
-            "KV cache dtype {} requires the CUDA resident backend",
-            encoding.label()
-        )));
-    }
     let mut package = infer_models::QuantizedPackage::open(path, ModelId::new(1)?)?;
+    // The explicit `--kv-cache-dtype`, else the package's declaration; the backend rejects FP8.
+    let kv_cache = match selection.kv_cache_dtype {
+        Some(explicit) => explicit,
+        None => package.declared_kv_cache()?,
+    };
     let defaults = MetalConfig::default();
     Ok(SelectedBackend::Metal(Box::new(
         MetalBackend::from_quantized(
@@ -76,6 +71,7 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
                     .unwrap_or(DEFAULT_STAGING_MIB)
                     .checked_mul(MIB)
                     .ok_or_else(|| Error::invalid("upload staging size overflow"))?,
+                kv_cache,
                 ..defaults
             },
         )?,

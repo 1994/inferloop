@@ -1660,6 +1660,7 @@ dependencies = [
 name = "infer-backend-metal"
 version = "0.1.0"
 dependencies = [
+ "half",
  "infer-compiler",
  "infer-core",
  "infer-format",

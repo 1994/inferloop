@@ -134,10 +134,14 @@ fn preflight(
     }
     Ok(())
 }
-fn identity(model: &ModelIr, payload: &str, block_size: usize) -> Result<String> {
+/// The checkpoint and prefix-cache namespace: kernels, weights, page geometry and KV precision
+/// must all match for saved pages to be reused.
+fn identity(model: &ModelIr, payload: &str, config: &MetalConfig) -> Result<String> {
+    let block_size = config.block_size;
     let mut digest = Sha256::new();
     digest.update(include_bytes!("../kernels.metal"));
-    digest.update(b"fast-math=false;compute=f32;native-weights;layer-major-v1");
+    digest.update(b"fast-math=false;compute=f32;native-weights;layer-major-v1;kv=");
+    digest.update(config.kv_cache.label().as_bytes());
     digest.update(serde_json::to_vec(model).map_err(|e| Error::invalid(e.to_string()))?);
     digest.update(payload.as_bytes());
     Ok(format!(
@@ -185,7 +189,7 @@ impl MetalBackend {
             .into_iter()
             .map(|(slot, buffer)| (slots[slot.as_str()], buffer))
             .collect();
-        let identity = identity(&model, &loaded.payload_fingerprint, config.block_size)?;
+        let identity = identity(&model, &loaded.payload_fingerprint, &config)?;
         Self::assemble(
             model,
             graph,
@@ -270,7 +274,7 @@ impl MetalBackend {
             resident.formats.insert(id, encoding);
             resident.plan.tensors.push(plan);
         }
-        resident.identity = identity(&model, &lower_hex(&digest.finalize()), config.block_size)?;
+        resident.identity = identity(&model, &lower_hex(&digest.finalize()), &config)?;
         Self::assemble(model, graph, gpu, resident, config)
     }
 
@@ -348,6 +352,7 @@ impl MetalBackend {
             &graph,
             config.block_size,
             F32_BYTES,
+            kv.element.bytes(),
             config.probe_bytes > 0,
             size_of::<BlockLease>(),
         )?;
@@ -382,6 +387,7 @@ impl MetalBackend {
             prefix_hits: 0,
             kv: kv_manager,
             kv_buffers: kv.buffers,
+            kv_element: kv.element,
             kv_block_bytes: kv.block_bytes,
             state_recipe,
             traces: VecDeque::new(),
@@ -454,7 +460,7 @@ fn upload_host(
     if !weights.is_empty() {
         return Err(Error::invalid("unconsumed Metal weights"));
     }
-    let identity = identity(model, &lower_hex(&digest.finalize()), config.block_size)?;
+    let identity = identity(model, &lower_hex(&digest.finalize()), config)?;
     let plan = WeightLoadPlan {
         tensors,
         source_bytes: resident_bytes,

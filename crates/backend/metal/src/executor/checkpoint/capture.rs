@@ -59,22 +59,22 @@ impl MetalBackend {
                     .kv_buffers
                     .get(&spec.id)
                     .ok_or_else(|| Error::invariant("KV pool missing"))?;
-                let pool = MetalDevice::read_idle(
-                    buffer,
-                    usize::try_from(buffer.length() / F32_BYTES_U64)
-                        .map_err(|_| Error::invalid("Metal buffer exceeds address space"))?,
-                )?;
                 let plane = self.kv.capacity() * self.config.block_size * width;
                 for row in 0..s.tokens.len() {
                     let physical = s.blocks[row / self.config.block_size].index as usize
                         * self.config.block_size
                         + row % self.config.block_size;
-                    data[row * width..(row + 1) * width]
-                        .copy_from_slice(&pool[physical * width..(physical + 1) * width]);
-                    data[s.capacity * width + row * width..s.capacity * width + (row + 1) * width]
-                        .copy_from_slice(
-                            &pool[plane + physical * width..plane + (physical + 1) * width],
-                        );
+                    for (destination, source) in [
+                        (row * width, physical * width),
+                        ((s.capacity + row) * width, plane + physical * width),
+                    ] {
+                        MetalDevice::read_kv_into_idle(
+                            buffer,
+                            self.kv_element,
+                            source,
+                            &mut data[destination..destination + width],
+                        )?;
+                    }
                 }
             }
             tensors.insert(spec.id, data);

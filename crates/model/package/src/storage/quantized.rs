@@ -8,7 +8,7 @@ use crate::{
     ImportedModel, ModelRegistry, PackageSource, TensorDtype, TensorFile, default_registry,
 };
 use infer_core::{Error, ErrorCode, ModelId, Result};
-use infer_ir::{AffineFormat, DataflowGraph, GroupedIntFormat, TensorStorage};
+use infer_ir::{AffineFormat, DataflowGraph, GroupedIntFormat, KvCacheEncoding, TensorStorage};
 use infer_spi::ModelProvider;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -292,6 +292,22 @@ pub struct QuantizedPackage {
 }
 
 impl QuantizedPackage {
+    /// The KV storage this package declares (its checkpoint's KV scheme or its provider's
+    /// default), else F32. A backend loads it when the operator chose no KV dtype.
+    ///
+    /// # Errors
+    /// Rejects a declared dtype no KV cache stores.
+    pub fn declared_kv_cache(&self) -> Result<KvCacheEncoding> {
+        match self.kv_cache_dtype {
+            None | Some(TensorDtype::F32) => Ok(KvCacheEncoding::F32),
+            Some(TensorDtype::F16) => Ok(KvCacheEncoding::F16),
+            Some(TensorDtype::F8E4m3) => Ok(KvCacheEncoding::Fp8E4m3),
+            Some(other) => Err(Error::unsupported(format!(
+                "declared KV cache dtype {other:?}"
+            ))),
+        }
+    }
+
     /// Open and validate every text-backbone weight without reading its payload.
     /// # Errors
     /// Rejects unsupported compression, missing scales, mismatched shapes and invalid shards.

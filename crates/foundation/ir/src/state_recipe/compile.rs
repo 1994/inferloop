@@ -10,6 +10,10 @@ const ID_ELEMENT_BYTES: usize = size_of::<u32>();
 
 impl StateRecipe {
     /// Compile the backend's actual storage width, which can differ from graph compute precision.
+    ///
+    /// `element_bytes` is the stored width of every state region except attention KV pages,
+    /// which store `kv_element_bytes` per element (a half-precision KV pool next to F32
+    /// recurrent state).
     /// # Errors
     /// Rejects malformed state shapes, zero capacities and overflowing physical dimensions.
     pub fn compile(
@@ -17,14 +21,21 @@ impl StateRecipe {
         graph: &DataflowGraph,
         block_size: usize,
         element_bytes: usize,
+        kv_element_bytes: usize,
         probes: bool,
         lease_bytes: usize,
     ) -> Result<Self> {
-        if block_size == 0 || element_bytes == 0 || model.max_sequence == 0 {
+        if block_size == 0 || element_bytes == 0 || kv_element_bytes == 0 || model.max_sequence == 0
+        {
             return Err(Error::invalid("invalid physical state recipe dimensions"));
         }
         let mut regions = Vec::with_capacity(graph.tensors.len() + AUXILIARY_REGION_RESERVE);
-        Self::compile_tensors(graph, block_size, element_bytes, &mut regions)?;
+        Self::compile_tensors(
+            graph,
+            block_size,
+            [element_bytes, kv_element_bytes],
+            &mut regions,
+        )?;
         Self::compile_auxiliary(model, element_bytes, lease_bytes, &mut regions);
         if probes {
             let width = model
@@ -47,10 +58,11 @@ impl StateRecipe {
         recipe.layout(model.max_sequence, crate::OutputReadout::Full)?;
         Ok(recipe)
     }
+    /// `[state, kv]` are the stored element widths of other state and of attention KV pages.
     fn compile_tensors(
         graph: &DataflowGraph,
         block_size: usize,
-        element_bytes: usize,
+        [state_bytes, kv_bytes]: [usize; 2],
         regions: &mut Vec<StateRegion>,
     ) -> Result<()> {
         for spec in &graph.tensors {
@@ -102,7 +114,11 @@ impl StateRecipe {
                 },
                 memory,
                 extent: StateExtent::Fixed(elements.max(1)),
-                element_bytes,
+                element_bytes: if kind == StateKind::AttentionKv {
+                    kv_bytes
+                } else {
+                    state_bytes
+                },
                 reset,
             });
         }

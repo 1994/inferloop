@@ -321,32 +321,36 @@ fn device_copy_on_write_preserves_a_forked_partial_tail_and_recurrent_state() {
     if !MetalBackend::available() {
         return;
     }
-    let mut e = load(
-        MetalConfig {
-            block_size: 2,
-            kv_cache_blocks: Some(16),
-            prefix_cache_bytes: 0,
-            ..Default::default()
-        },
-        RuntimeConfig::default(),
-    );
-    let p = e.program().clone();
-    let b = e.backend_mut();
-    b.reserve_state(StateId::new(1).unwrap(), 8).unwrap();
-    execute(b, &p, 1, 1, vec![1, 2, 3], 3);
-    b.fork_sequence(StateId::new(1).unwrap(), StateId::new(2).unwrap(), 8)
-        .unwrap();
-    assert_eq!(b.inspect().kv_cache.unwrap().active_blocks, 2);
-    execute(b, &p, 2, 1, vec![1, 2, 3, 5], 1);
-    let forked = execute(b, &p, 3, 2, vec![1, 2, 3, 8], 1);
-    assert_eq!(b.inspect().kv_cache.unwrap().cow_copies, 1);
-    let mut fresh = b.fresh().unwrap();
-    fresh.reserve_state(StateId::new(1).unwrap(), 8).unwrap();
-    let expected = execute(&mut fresh, &p, 4, 1, vec![1, 2, 3, 8], 4);
-    assert_eq!(forked, expected);
-    b.release_state(StateId::new(1).unwrap()).unwrap();
-    b.release_state(StateId::new(2).unwrap()).unwrap();
-    assert_eq!(b.inspect().kv_cache.unwrap().free_blocks, 16);
+    // The page copy addresses elements of the pool's precision, so both precisions fork.
+    for kv_cache in [KvCacheEncoding::F32, KvCacheEncoding::F16] {
+        let mut e = load(
+            MetalConfig {
+                block_size: 2,
+                kv_cache_blocks: Some(16),
+                prefix_cache_bytes: 0,
+                kv_cache,
+                ..Default::default()
+            },
+            RuntimeConfig::default(),
+        );
+        let p = e.program().clone();
+        let b = e.backend_mut();
+        b.reserve_state(StateId::new(1).unwrap(), 8).unwrap();
+        execute(b, &p, 1, 1, vec![1, 2, 3], 3);
+        b.fork_sequence(StateId::new(1).unwrap(), StateId::new(2).unwrap(), 8)
+            .unwrap();
+        assert_eq!(b.inspect().kv_cache.unwrap().active_blocks, 2);
+        execute(b, &p, 2, 1, vec![1, 2, 3, 5], 1);
+        let forked = execute(b, &p, 3, 2, vec![1, 2, 3, 8], 1);
+        assert_eq!(b.inspect().kv_cache.unwrap().cow_copies, 1);
+        let mut fresh = b.fresh().unwrap();
+        fresh.reserve_state(StateId::new(1).unwrap(), 8).unwrap();
+        let expected = execute(&mut fresh, &p, 4, 1, vec![1, 2, 3, 8], 4);
+        assert_eq!(forked, expected);
+        b.release_state(StateId::new(1).unwrap()).unwrap();
+        b.release_state(StateId::new(2).unwrap()).unwrap();
+        assert_eq!(b.inspect().kv_cache.unwrap().free_blocks, 16);
+    }
 }
 
 #[test]
@@ -354,92 +358,98 @@ fn checkpoint_restores_shared_pages_in_a_pool_smaller_than_the_sum_of_tables() {
     if !MetalBackend::available() {
         return;
     }
-    let config = MetalConfig {
-        block_size: 2,
-        kv_cache_blocks: Some(5),
-        ..Default::default()
-    };
-    let mut e = load(config, RuntimeConfig::default());
-    let tokens = vec![1, 2, 3, 5, 8, 13];
-    e.submit(request(1, &tokens)).unwrap();
-    e.tick(0).unwrap();
-    quiesce(&mut e);
-    e.submit(request(2, &tokens)).unwrap();
-    e.tick(e.now_us() + 1).unwrap();
-    quiesce(&mut e);
-    let before = e.backend().inspect().kv_cache.unwrap();
-    // How many blocks two identical prefixes share is a property of the prefix cache's block
-    // matching, so this pins the invariants instead of one run's depth: the pool bound holds and
-    // the second request did share.
-    assert!(
-        before.active_blocks <= 5,
-        "active blocks {} exceed the five-block pool",
-        before.active_blocks
-    );
-    assert!(
-        before.shared_blocks >= 1,
-        "identical prefixes shared no block: {before:?}"
-    );
-    let snapshot = e.snapshot().unwrap();
-    let mut registry = KernelRegistry::default();
-    registry.register(&MetalKernels).unwrap();
-    let fresh = e.backend().fresh().unwrap();
-    let mut restored = Engine::restore(fresh, &registry, snapshot).unwrap();
-    // The subject of this test: the restored engine's active set matches what was snapshotted.
-    let after = restored.backend().inspect().kv_cache.unwrap();
-    assert_eq!(
-        after.active_blocks, before.active_blocks,
-        "restore changed the active block count"
-    );
-    // `shared_blocks` counts active blocks whose pool reference count exceeds one, so it also
-    // depends on when the prefix-cache references are re-established after a restore: the CI
-    // runner observes three before the snapshot and two immediately after, while the active set
-    // itself is identical. The restore's subject here is the state round-trip and the corruption
-    // check below, so this asserts that sharing is still in place and records the asymmetry
-    // instead of pinning whichever number a runner produces.
-    assert!(
-        after.shared_blocks >= 1,
-        "restore lost every shared block: {after:?}"
-    );
-    let valid = restored
-        .backend()
-        .capture_execution_state()
-        .unwrap()
-        .unwrap();
-    let mut corrupt: serde_json::Value = serde_json::from_slice(&valid).unwrap();
-    let sequence_records = corrupt["sequences"].as_object_mut().unwrap();
-    let first = sequence_records.keys().next().unwrap().clone();
-    sequence_records.get_mut(&first).unwrap()["blocks"][0]["generation"] = serde_json::json!(999);
-    assert!(
-        restored
-            .backend_mut()
-            .restore_execution_state(Some(&serde_json::to_vec(&corrupt).unwrap()))
-            .is_err()
-    );
-    assert_eq!(
-        restored
+    // Pages are saved as F32 and written back in the pool's precision, so both round-trip.
+    for kv_cache in [KvCacheEncoding::F32, KvCacheEncoding::F16] {
+        let config = MetalConfig {
+            block_size: 2,
+            kv_cache_blocks: Some(5),
+            kv_cache,
+            ..Default::default()
+        };
+        let mut e = load(config, RuntimeConfig::default());
+        let tokens = vec![1, 2, 3, 5, 8, 13];
+        e.submit(request(1, &tokens)).unwrap();
+        e.tick(0).unwrap();
+        quiesce(&mut e);
+        e.submit(request(2, &tokens)).unwrap();
+        e.tick(e.now_us() + 1).unwrap();
+        quiesce(&mut e);
+        let before = e.backend().inspect().kv_cache.unwrap();
+        // How many blocks two identical prefixes share is a property of the prefix cache's block
+        // matching, so this pins the invariants instead of one run's depth: the pool bound holds and
+        // the second request did share.
+        assert!(
+            before.active_blocks <= 5,
+            "active blocks {} exceed the five-block pool",
+            before.active_blocks
+        );
+        assert!(
+            before.shared_blocks >= 1,
+            "identical prefixes shared no block: {before:?}"
+        );
+        let snapshot = e.snapshot().unwrap();
+        let mut registry = KernelRegistry::default();
+        registry.register(&MetalKernels).unwrap();
+        let fresh = e.backend().fresh().unwrap();
+        let mut restored = Engine::restore(fresh, &registry, snapshot).unwrap();
+        // The subject of this test: the restored engine's active set matches what was snapshotted.
+        let after = restored.backend().inspect().kv_cache.unwrap();
+        assert_eq!(
+            after.active_blocks, before.active_blocks,
+            "restore changed the active block count"
+        );
+        // `shared_blocks` counts active blocks whose pool reference count exceeds one, so it also
+        // depends on when the prefix-cache references are re-established after a restore: the CI
+        // runner observes three before the snapshot and two immediately after, while the active set
+        // itself is identical. The restore's subject here is the state round-trip and the corruption
+        // check below, so this asserts that sharing is still in place and records the asymmetry
+        // instead of pinning whichever number a runner produces.
+        assert!(
+            after.shared_blocks >= 1,
+            "restore lost every shared block: {after:?}"
+        );
+        let valid = restored
             .backend()
             .capture_execution_state()
             .unwrap()
-            .unwrap(),
-        valid
-    );
-    finish(&mut restored);
-    finish(&mut e);
-    for id in [1, 2] {
-        let id = RequestId::new(id).unwrap();
+            .unwrap();
+        let mut corrupt: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        let sequence_records = corrupt["sequences"].as_object_mut().unwrap();
+        let first = sequence_records.keys().next().unwrap().clone();
+        sequence_records.get_mut(&first).unwrap()["blocks"][0]["generation"] =
+            serde_json::json!(999);
+        assert!(
+            restored
+                .backend_mut()
+                .restore_execution_state(Some(&serde_json::to_vec(&corrupt).unwrap()))
+                .is_err()
+        );
         assert_eq!(
             restored
-                .request(id)
+                .backend()
+                .capture_execution_state()
                 .unwrap()
-                .completed
-                .as_ref()
-                .unwrap()
-                .output,
-            e.request(id).unwrap().completed.as_ref().unwrap().output
+                .unwrap(),
+            valid
         );
+        finish(&mut restored);
+        finish(&mut e);
+        for id in [1, 2] {
+            let id = RequestId::new(id).unwrap();
+            assert_eq!(
+                restored
+                    .request(id)
+                    .unwrap()
+                    .completed
+                    .as_ref()
+                    .unwrap()
+                    .output,
+                e.request(id).unwrap().completed.as_ref().unwrap().output
+            );
+        }
     }
 }
+
 #[test]
 fn checkpoint_during_recompute_preemption_preserves_progress_and_sampling() {
     if !MetalBackend::available() {
@@ -539,4 +549,73 @@ fn a_decode_batch_matches_each_sequence_decoded_alone() {
             sequence.0
         );
     }
+}
+
+#[test]
+fn half_kv_halves_page_bytes_and_tracks_f32_attention() {
+    if !MetalBackend::available() {
+        return;
+    }
+    let tokens = [1, 2, 3, 5, 8, 13, 21];
+    let run = |kv_cache| {
+        let mut e = load(
+            MetalConfig {
+                block_size: 2,
+                kv_cache_blocks: Some(16),
+                prefix_cache_bytes: 0,
+                kv_cache,
+                ..Default::default()
+            },
+            RuntimeConfig::default(),
+        );
+        let p = e.program().clone();
+        let b = e.backend_mut();
+        b.reserve_state(StateId::new(1).unwrap(), 8).unwrap();
+        // A prompt chunk, then single-row decodes that read the earlier pages back.
+        let mut output = execute(b, &p, 1, 1, tokens[..4].to_vec(), 4);
+        for end in 5..=tokens.len() {
+            output = execute(b, &p, end as u64, 1, tokens[..end].to_vec(), 1);
+        }
+        let stats = b.inspect();
+        let pages = stats.kv_cache.unwrap().active_blocks as u64;
+        let page_bytes = (stats.allocated_bytes - stats.reserved_bytes) / pages;
+        (output.logits, page_bytes)
+    };
+    let (exact, f32_page) = run(KvCacheEncoding::F32);
+    let (half, f16_page) = run(KvCacheEncoding::F16);
+    assert_eq!(f32_page, 2 * f16_page, "F16 pages store half the bytes");
+    let scale = exact.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let error = exact
+        .iter()
+        .zip(&half)
+        .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+    // F16 keys and values carry an 11-bit significand: relative error ~5e-4 per element.
+    assert!(
+        error <= 1e-2 * scale.max(1.0),
+        "F16 KV logits drift {error} over scale {scale}"
+    );
+    let argmax = |values: &[f32]| {
+        values
+            .iter()
+            .enumerate()
+            .fold((0, f32::NEG_INFINITY), |best, (i, &v)| {
+                if v > best.1 { (i, v) } else { best }
+            })
+            .0
+    };
+    assert_eq!(argmax(&exact), argmax(&half));
+}
+
+#[test]
+fn fp8_kv_is_rejected_on_metal() {
+    if !MetalBackend::available() {
+        return;
+    }
+    let mut p = ModelPackage::open(root(), ModelId::new(1).unwrap()).unwrap();
+    let config = MetalConfig {
+        kv_cache: KvCacheEncoding::Fp8E4m3,
+        ..Default::default()
+    };
+    let error = MetalBackend::from_package(&mut p, config).err().unwrap();
+    assert_eq!(error.code, ErrorCode::Unsupported);
 }
