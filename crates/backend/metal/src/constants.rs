@@ -1,7 +1,7 @@
-//! Named Metal buffer bindings, kernel geometry and byte-budget constants.
+//! Metal launch geometry and byte-budget constants.
 //!
-//! Binding indices and launch geometry mirror the shader ABI declared in
-//! `kernels.metal`, so they must stay in lockstep with that file.
+//! Binding slots and parameter layouts come from the generated kernel ABI header; the tile
+//! geometry here matches the `linear_prefill` threadgroup arrays in `kernels.metal`.
 
 /// Bytes per F32 element on device and in host readbacks.
 pub const F32_BYTES: usize = size_of::<f32>();
@@ -11,18 +11,6 @@ pub const F32_BYTES_U64: u64 = F32_BYTES as u64;
 pub const MIB: usize = 1024 * 1024;
 /// One MiB in bytes widened for budgets stored as `u64`.
 pub const MIB_U64: u64 = MIB as u64;
-/// Leading buffer bindings that carry node inputs (`x`, `w`, `v`, `z`, `bias`).
-pub const INPUT_BINDING_COUNT: usize = 5;
-/// Buffer binding holding recurrent or attention state.
-pub const STATE_BINDING: u64 = 5;
-/// Buffer binding holding the node output.
-pub const OUTPUT_BINDING: u64 = 6;
-/// Buffer binding holding the inline `Params` struct bytes.
-pub const PARAMS_BINDING: u64 = 7;
-/// Buffer binding holding the KV page table.
-pub const PAGE_TABLE_BINDING: u64 = 8;
-/// Buffer binding holding the sequence token buffer.
-pub const TOKEN_BINDING: u64 = 9;
 /// SIMD execution width the tiled prefill kernel is compiled for.
 pub const TILED_PREFILL_SIMD_WIDTH: u64 = 32;
 /// Threads per threadgroup of the tiled prefill GEMM dispatch.

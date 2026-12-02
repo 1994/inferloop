@@ -1,0 +1,247 @@
+//! Lowering one dataflow node to its kernel parameter blocks.
+use super::{
+    AttentionArgs, BinaryArgs, BinaryFunction, ConvArgs, DeltaArgs, EmbeddingArgs, GatedNormArgs,
+    KvAppendArgs, LinearArgs, NormArgs, RopeArgs, SplitArgs, StorageEncoding, UnaryArgs,
+    UnaryFunction,
+};
+use infer_core::{Error, Result, TensorId};
+use infer_ir::{DType, TensorNode, TensorOp, TensorSpec};
+use std::collections::BTreeMap;
+
+/// Paged KV pool geometry an attention node addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageGeometry {
+    /// Token rows per page.
+    pub page_tokens: usize,
+    /// Pages in the pool.
+    pub pool_pages: usize,
+}
+
+/// The parameter blocks one dataflow node dispatches, in dispatch order.
+#[derive(Debug, Clone)]
+pub enum NodeArgs {
+    Embedding(EmbeddingArgs),
+    Linear(LinearArgs),
+    Norm(NormArgs),
+    /// One block per output, in output order.
+    Split(Box<[SplitArgs]>),
+    Rope(RopeArgs),
+    /// The append of this chunk's keys and values precedes attention over the pool.
+    Attention {
+        append: KvAppendArgs,
+        attention: AttentionArgs,
+    },
+    Conv(ConvArgs),
+    Delta(DeltaArgs),
+    GatedNorm(GatedNormArgs),
+    Unary(UnaryArgs),
+    Binary(BinaryArgs),
+}
+
+fn word(value: usize) -> Result<u32> {
+    u32::try_from(value).map_err(|_| Error::unsupported("shape exceeds the 32-bit kernel ABI"))
+}
+
+fn elements(specs: &BTreeMap<TensorId, TensorSpec>, id: Option<&TensorId>) -> Result<u32> {
+    let spec = id
+        .and_then(|id| specs.get(id))
+        .ok_or_else(|| Error::invariant("dataflow node tensor has no spec"))?;
+    word(spec.elements()?)
+}
+
+impl NodeArgs {
+    /// Lowers `node` to the parameter blocks its kernels read.
+    ///
+    /// `specs` gives every tensor's per-token shape, `storage` the stored dtype of each node
+    /// input in order, and `pages` the KV pool an attention node addresses.
+    ///
+    /// # Errors
+    /// Returns an unsupported error for operators without a dense kernel ABI, storage dtypes no
+    /// dense kernel decodes, and shapes beyond 32 bits; an invariant error for missing specs.
+    pub fn lower(
+        node: &TensorNode,
+        specs: &BTreeMap<TensorId, TensorSpec>,
+        storage: &[DType],
+        pages: PageGeometry,
+    ) -> Result<Self> {
+        let encodings = storage
+            .iter()
+            .map(|dtype| StorageEncoding::from_dtype(*dtype))
+            .collect::<Result<Vec<_>>>()?;
+        let encodings = StorageEncoding::pack(&encodings)?;
+        let width = elements(specs, node.outputs.first())?;
+        Ok(match &node.op {
+            TensorOp::Embedding => Self::Embedding(EmbeddingArgs { width, encodings }),
+            TensorOp::Linear => Self::Linear(LinearArgs {
+                inputs: elements(specs, node.inputs.first())?,
+                outputs: width,
+                encodings,
+            }),
+            TensorOp::Norm {
+                epsilon,
+                offset,
+                head_dim,
+            } => Self::Norm(NormArgs {
+                width,
+                head_dim: word(*head_dim)?,
+                epsilon: *epsilon,
+                offset: *offset,
+                encodings,
+            }),
+            TensorOp::Split { widths, .. } => Self::split(node, specs, widths)?,
+            TensorOp::Rope {
+                head_dim,
+                rotary_dim,
+                theta,
+                ..
+            } => Self::Rope(RopeArgs {
+                width,
+                head_dim: word(*head_dim)?,
+                rotary_dim: word(*rotary_dim)?,
+                theta: narrow(*theta),
+            }),
+            TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => {
+                return Err(Error::unsupported(
+                    "no dense kernel ABI for attention with a relative bias or sinks",
+                ));
+            }
+            TensorOp::Attention {
+                query_heads,
+                kv_heads,
+                head_dim,
+                window,
+                ..
+            } => Self::attention(width, *query_heads, *kv_heads, *head_dim, *window, pages)?,
+            TensorOp::Conv { channels, kernel } => Self::Conv(ConvArgs {
+                channels: word(*channels)?,
+                taps: word(*kernel)?,
+                encodings,
+            }),
+            TensorOp::Delta {
+                key_heads,
+                value_heads,
+                key_dim,
+                value_dim,
+                value_order,
+            } => Self::Delta(DeltaArgs {
+                width,
+                key_heads: word(*key_heads)?,
+                value_heads: word(*value_heads)?,
+                key_dim: word(*key_dim)?,
+                value_dim: word(*value_dim)?,
+                key_run: word(value_order.key_run(*key_heads, *value_heads))?,
+                encodings,
+            }),
+            TensorOp::GatedNorm { head_dim, epsilon } => Self::GatedNorm(GatedNormArgs {
+                width,
+                head_dim: word(*head_dim)?,
+                epsilon: *epsilon,
+                encodings,
+            }),
+            TensorOp::Silu => Self::unary(width, UnaryFunction::Silu),
+            TensorOp::Sigmoid => Self::unary(width, UnaryFunction::Sigmoid),
+            TensorOp::Add => Self::binary(width, BinaryFunction::Add),
+            TensorOp::Multiply => Self::binary(width, BinaryFunction::Multiply),
+            TensorOp::MoeRoute { .. }
+            | TensorOp::ExpertLinear { .. }
+            | TensorOp::MoeCombine { .. }
+            | TensorOp::Scale
+            | TensorOp::MediaFeature { .. }
+            | TensorOp::ShortConv { .. }
+            | TensorOp::DepthMix { .. }
+            | TensorOp::HeadClip { .. }
+            | TensorOp::UnitNorm { .. }
+            | TensorOp::Softcap { .. }
+            | TensorOp::Concat
+            | TensorOp::Subtract => {
+                return Err(Error::unsupported(format!(
+                    "no dense kernel ABI for {:?}",
+                    node.op.operation(false)
+                )));
+            }
+        })
+    }
+
+    fn attention(
+        width: u32,
+        query_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        window: Option<usize>,
+        pages: PageGeometry,
+    ) -> Result<Self> {
+        let page_tokens = word(pages.page_tokens)?;
+        let pool_pages = word(pages.pool_pages)?;
+        Ok(Self::Attention {
+            append: KvAppendArgs {
+                kv_width: word(
+                    kv_heads
+                        .checked_mul(head_dim)
+                        .ok_or_else(|| Error::invalid("KV width overflow"))?,
+                )?,
+                page_tokens,
+                pool_pages,
+            },
+            attention: AttentionArgs {
+                width,
+                query_heads: word(query_heads)?,
+                kv_heads: word(kv_heads)?,
+                head_dim: word(head_dim)?,
+                window: word(window.unwrap_or(0))?,
+                page_tokens,
+                pool_pages,
+            },
+        })
+    }
+
+    fn split(
+        node: &TensorNode,
+        specs: &BTreeMap<TensorId, TensorSpec>,
+        widths: &[usize],
+    ) -> Result<Self> {
+        if widths.len() != node.outputs.len() {
+            return Err(Error::invalid("split widths do not match its outputs"));
+        }
+        let source_width = word(widths.iter().try_fold(0usize, |sum, width| {
+            sum.checked_add(*width)
+                .ok_or_else(|| Error::invalid("split width overflow"))
+        })?)?;
+        let mut offset = 0u32;
+        let mut parts = Vec::with_capacity(widths.len());
+        for (output, part) in node.outputs.iter().zip(widths) {
+            let part_width = word(*part)?;
+            parts.push(SplitArgs {
+                width: elements(specs, Some(output))?,
+                source_width,
+                offset,
+                part_width,
+            });
+            offset = offset
+                .checked_add(part_width)
+                .ok_or_else(|| Error::invalid("split width overflow"))?;
+        }
+        Ok(Self::Split(parts.into_boxed_slice()))
+    }
+
+    const fn unary(width: u32, function: UnaryFunction) -> Self {
+        Self::Unary(UnaryArgs {
+            width,
+            function: function.code(),
+        })
+    }
+
+    const fn binary(width: u32, function: BinaryFunction) -> Self {
+        Self::Binary(BinaryArgs {
+            width,
+            function: function.code(),
+        })
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "RoPE kernels compute in F32; the configured F64 base is rounded once at lowering"
+)]
+const fn narrow(theta: f64) -> f32 {
+    theta as f32
+}

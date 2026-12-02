@@ -1,0 +1,385 @@
+//! Device kernel ABI shared by every backend.
+//!
+//! Each dense dataflow kernel receives two parameter blocks: its operator arguments, fixed when a
+//! node is prepared, and a [`RowSpan`] that changes with every dispatch. Both are flat records of
+//! 32-bit scalars, so their layout is identical in Rust, MSL, CUDA and HIP. [`header`] renders the
+//! C declarations; a backend compiles its kernel sources against that text instead of mirroring
+//! field orders or binding slots by hand.
+//!
+//! Buffer bindings follow one convention for all kernels, named by [`Binding`]. Stored weights are
+//! read through [`StorageEncoding`], packed per input slot into an `encodings` word.
+mod lowering;
+
+use infer_core::{Error, Result};
+use infer_ir::DType;
+use std::fmt::Write as _;
+
+pub use lowering::{NodeArgs, PageGeometry};
+
+/// Bits one input slot's [`StorageEncoding`] occupies in a packed `encodings` word.
+pub const ENCODING_BITS: u32 = 2;
+/// Mask selecting one slot's encoding after shifting it to the low bits.
+pub const ENCODING_MASK: u32 = (1 << ENCODING_BITS) - 1;
+/// Input buffer slots a dataflow kernel can bind (`x`, `w`, `v`, `z`, `bias`).
+pub const INPUT_SLOTS: usize = 5;
+
+/// A 32-bit scalar that may appear in a kernel parameter block.
+pub trait AbiScalar: Copy {
+    /// The type name in the rendered C declarations.
+    const C_TYPE: &'static str;
+    /// The scalar's bit pattern as one parameter word.
+    fn word(self) -> u32;
+}
+impl AbiScalar for u32 {
+    const C_TYPE: &'static str = "infer_u32";
+    fn word(self) -> u32 {
+        self
+    }
+}
+impl AbiScalar for f32 {
+    const C_TYPE: &'static str = "float";
+    fn word(self) -> u32 {
+        self.to_bits()
+    }
+}
+
+/// Declares parameter blocks: the Rust struct, its word image, and its C declaration, from one
+/// field list so the three cannot drift apart.
+macro_rules! parameter_blocks {
+    ($(
+        $(#[$meta:meta])*
+        $name:ident {
+            $( $(#[$field_meta:meta])* $field:ident: $ty:ty ),* $(,)?
+        }
+    )*) => {
+        $(
+            $(#[$meta])*
+            #[derive(Debug, Clone, Copy, Default)]
+            #[repr(C)]
+            pub struct $name {
+                $( $(#[$field_meta])* pub $field: $ty, )*
+            }
+            impl $name {
+                /// Parameter words in declaration order.
+                pub const WORDS: usize = [$(stringify!($field)),*].len();
+                /// The block as the words a kernel reads, in declaration order.
+                #[must_use]
+                pub fn words(&self) -> [u32; Self::WORDS] {
+                    [$( AbiScalar::word(self.$field) ),*]
+                }
+                fn declare(out: &mut String) {
+                    out.push_str(concat!("typedef struct ", stringify!($name), " {\n"));
+                    $(
+                        out.push_str("  ");
+                        out.push_str(<$ty as AbiScalar>::C_TYPE);
+                        out.push_str(concat!(" ", stringify!($field), ";\n"));
+                    )*
+                    out.push_str(concat!("} ", stringify!($name), ";\n"));
+                }
+            }
+        )*
+        fn declare_blocks(out: &mut String) {
+            $( $name::declare(out); )*
+        }
+    };
+}
+
+parameter_blocks! {
+    /// The token rows one dispatch covers. `first_row` selects the first input row the kernel
+    /// reads (the LM head reads only the last row of a chunk); `position` is the sequence
+    /// position of row zero.
+    RowSpan {
+        rows: u32,
+        first_row: u32,
+        position: u32,
+    }
+    /// Token embedding gather: `width` values per token from the table in input slot 0.
+    EmbeddingArgs {
+        width: u32,
+        encodings: u32,
+    }
+    /// Dense projection: `outputs` values per row from `inputs` activations and the
+    /// `[outputs, inputs]` weight in slot 1.
+    LinearArgs {
+        inputs: u32,
+        outputs: u32,
+        encodings: u32,
+    }
+    /// RMS norm over `head_dim` groups of a `width`-wide row, scaled by `weight + offset`.
+    NormArgs {
+        width: u32,
+        head_dim: u32,
+        epsilon: f32,
+        offset: f32,
+        encodings: u32,
+    }
+    /// One output of a head-interleaved split: `part_width` values per head at `offset` within
+    /// each `source_width`-wide head group; the output row holds `width` values.
+    SplitArgs {
+        width: u32,
+        source_width: u32,
+        offset: u32,
+        part_width: u32,
+    }
+    /// Rotary embedding of the first `rotary_dim` dimensions of each `head_dim` head.
+    RopeArgs {
+        width: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        theta: f32,
+    }
+    /// Appends `kv_width` key and value values per row into a paged pool of `pool_pages` pages of
+    /// `page_tokens` rows; values start after all key pages.
+    KvAppendArgs {
+        kv_width: u32,
+        page_tokens: u32,
+        pool_pages: u32,
+    }
+    /// Causal grouped-query attention over the paged pool; `window` zero means unbounded.
+    AttentionArgs {
+        width: u32,
+        query_heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        window: u32,
+        page_tokens: u32,
+        pool_pages: u32,
+    }
+    /// Causal depthwise convolution with `SiLU` over `taps` inputs per channel; state keeps the
+    /// last `taps - 1` inputs.
+    ConvArgs {
+        channels: u32,
+        taps: u32,
+        encodings: u32,
+    }
+    /// Gated delta-rule recurrence. Value head `h` reads key head `h / key_run % key_heads`.
+    DeltaArgs {
+        width: u32,
+        key_heads: u32,
+        value_heads: u32,
+        key_dim: u32,
+        value_dim: u32,
+        key_run: u32,
+        encodings: u32,
+    }
+    /// RMS norm per `head_dim` group, scaled by the weight in slot 2 and gated by `SiLU` of slot 1.
+    GatedNormArgs {
+        width: u32,
+        head_dim: u32,
+        epsilon: f32,
+        encodings: u32,
+    }
+    /// Elementwise activation selected by a [`UnaryFunction`] code.
+    UnaryArgs {
+        width: u32,
+        function: u32,
+    }
+    /// Elementwise combination selected by a [`BinaryFunction`] code.
+    BinaryArgs {
+        width: u32,
+        function: u32,
+    }
+}
+
+/// Buffer binding slots shared by all dataflow kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    /// First node input; inputs occupy slots `0..INPUT_SLOTS`.
+    Input0,
+    Input1,
+    Input2,
+    Input3,
+    Input4,
+    /// The node's recurrent or attention state.
+    State,
+    /// The node's output.
+    Output,
+    /// The operator parameter block.
+    Args,
+    /// The sequence's KV page table.
+    PageTable,
+    /// The sequence's token ids.
+    Tokens,
+    /// The dispatch's [`RowSpan`].
+    Span,
+}
+impl Binding {
+    /// Every binding in slot order.
+    pub const ALL: [Self; 11] = [
+        Self::Input0,
+        Self::Input1,
+        Self::Input2,
+        Self::Input3,
+        Self::Input4,
+        Self::State,
+        Self::Output,
+        Self::Args,
+        Self::PageTable,
+        Self::Tokens,
+        Self::Span,
+    ];
+    /// The slot index a kernel declares for this binding.
+    #[must_use]
+    pub const fn slot(self) -> u32 {
+        self as u32
+    }
+    /// The input binding for node input `index`.
+    ///
+    /// # Errors
+    /// Rejects an index outside `0..INPUT_SLOTS`.
+    pub fn input(index: usize) -> Result<Self> {
+        Self::ALL
+            .get(index)
+            .copied()
+            .filter(|_| index < INPUT_SLOTS)
+            .ok_or_else(|| Error::unsupported("node input exceeds the kernel ABI input slots"))
+    }
+    const fn macro_name(self) -> &'static str {
+        match self {
+            Self::Input0 => "INFER_BIND_INPUT0",
+            Self::Input1 => "INFER_BIND_INPUT1",
+            Self::Input2 => "INFER_BIND_INPUT2",
+            Self::Input3 => "INFER_BIND_INPUT3",
+            Self::Input4 => "INFER_BIND_INPUT4",
+            Self::State => "INFER_BIND_STATE",
+            Self::Output => "INFER_BIND_OUTPUT",
+            Self::Args => "INFER_BIND_ARGS",
+            Self::PageTable => "INFER_BIND_PAGE_TABLE",
+            Self::Tokens => "INFER_BIND_TOKENS",
+            Self::Span => "INFER_BIND_SPAN",
+        }
+    }
+}
+
+/// How a kernel decodes one stored input element to F32.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StorageEncoding {
+    #[default]
+    F32,
+    Bf16,
+    F16,
+}
+impl StorageEncoding {
+    const ALL: [Self; 3] = [Self::F32, Self::Bf16, Self::F16];
+    /// The encoding code kernels compare against.
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        self as u32
+    }
+    /// The encoding for a stored dtype.
+    ///
+    /// # Errors
+    /// Rejects dtypes no dense kernel decodes.
+    pub fn from_dtype(dtype: DType) -> Result<Self> {
+        match dtype {
+            DType::F32 => Ok(Self::F32),
+            DType::Bf16 => Ok(Self::Bf16),
+            DType::F16 => Ok(Self::F16),
+            _ => Err(Error::unsupported(
+                "dense kernels decode only F32, BF16 and F16 storage",
+            )),
+        }
+    }
+    /// Packs per-slot encodings into one `encodings` word.
+    ///
+    /// # Errors
+    /// Rejects more encodings than input slots.
+    pub fn pack(encodings: &[Self]) -> Result<u32> {
+        if encodings.len() > INPUT_SLOTS {
+            return Err(Error::unsupported(
+                "node input exceeds the kernel ABI input slots",
+            ));
+        }
+        Ok(encodings
+            .iter()
+            .zip(0u32..)
+            .fold(0, |word, (encoding, slot)| {
+                word | encoding.code() << (slot * ENCODING_BITS)
+            }))
+    }
+    const fn macro_name(self) -> &'static str {
+        match self {
+            Self::F32 => "INFER_ENCODING_F32",
+            Self::Bf16 => "INFER_ENCODING_BF16",
+            Self::F16 => "INFER_ENCODING_F16",
+        }
+    }
+}
+
+/// Activation computed by a unary kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryFunction {
+    Silu,
+    Sigmoid,
+}
+impl UnaryFunction {
+    const ALL: [Self; 2] = [Self::Silu, Self::Sigmoid];
+    /// The function code kernels compare against.
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        self as u32
+    }
+    const fn macro_name(self) -> &'static str {
+        match self {
+            Self::Silu => "INFER_UNARY_SILU",
+            Self::Sigmoid => "INFER_UNARY_SIGMOID",
+        }
+    }
+}
+
+/// Combination computed by a binary kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryFunction {
+    Add,
+    Multiply,
+}
+impl BinaryFunction {
+    const ALL: [Self; 2] = [Self::Add, Self::Multiply];
+    /// The function code kernels compare against.
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        self as u32
+    }
+    const fn macro_name(self) -> &'static str {
+        match self {
+            Self::Add => "INFER_BINARY_ADD",
+            Self::Multiply => "INFER_BINARY_MULTIPLY",
+        }
+    }
+}
+
+fn define(out: &mut String, name: &str, value: u32) {
+    // Writing to a String cannot fail.
+    let _ = writeln!(out, "#define {name} {value}u");
+}
+
+/// C declarations of the kernel ABI, valid MSL, CUDA C++ and HIP C++.
+#[must_use]
+pub fn header() -> String {
+    let mut out = String::from(
+        "// Generated by infer-kernel-api; do not edit.\n\
+         #ifndef INFER_ABI_H\n#define INFER_ABI_H\n\
+         #ifdef __METAL_VERSION__\ntypedef uint infer_u32;\n\
+         #else\n#include <stdint.h>\ntypedef uint32_t infer_u32;\n#endif\n",
+    );
+    for binding in Binding::ALL {
+        define(&mut out, binding.macro_name(), binding.slot());
+    }
+    define(&mut out, "INFER_ENCODING_BITS", ENCODING_BITS);
+    define(&mut out, "INFER_ENCODING_MASK", ENCODING_MASK);
+    for encoding in StorageEncoding::ALL {
+        define(&mut out, encoding.macro_name(), encoding.code());
+    }
+    for function in UnaryFunction::ALL {
+        define(&mut out, function.macro_name(), function.code());
+    }
+    for function in BinaryFunction::ALL {
+        define(&mut out, function.macro_name(), function.code());
+    }
+    declare_blocks(&mut out);
+    out.push_str("#endif\n");
+    out
+}
+
+#[cfg(test)]
+mod tests;

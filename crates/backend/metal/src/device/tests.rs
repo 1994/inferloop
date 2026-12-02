@@ -1,4 +1,5 @@
 use super::*;
+use infer_kernel_api::abi::LinearArgs;
 use objc::rc::autoreleasepool;
 #[test]
 fn tiled_prefill_and_decode_cover_partial_rows_columns_and_k_tiles() -> Result<()> {
@@ -16,9 +17,14 @@ fn tiled_prefill_and_decode_cover_partial_rows_columns_and_k_tiles() -> Result<(
                 let weight = gpu.upload(&w)?;
                 let output = gpu.zeros(rows * columns)?;
                 let command = gpu.queue.new_command_buffer();
+                let args = LinearArgs {
+                    inputs: u32::try_from(inner).map_err(|_| Error::invalid("test inner"))?,
+                    outputs: u32::try_from(columns).map_err(|_| Error::invalid("test columns"))?,
+                    encodings: 0,
+                };
                 gpu.encode(
                     command,
-                    "linear",
+                    &Dispatch::new(Pipeline::Linear, &args.words(), columns)?,
                     &Bindings {
                         inputs: &[&input, &weight],
                         state: &dummy,
@@ -27,14 +33,11 @@ fn tiled_prefill_and_decode_cover_partial_rows_columns_and_k_tiles() -> Result<(
                         page_table: &dummy,
                         tokens: &dummy,
                     },
-                    Params {
-                        n: u32::try_from(columns).map_err(|_| Error::invalid("test columns"))?,
-                        a: u32::try_from(inner).map_err(|_| Error::invalid("test inner"))?,
+                    RowSpan {
                         rows: u32::try_from(rows).map_err(|_| Error::invalid("test rows"))?,
-                        start_row: 2,
-                        ..Default::default()
+                        first_row: 2,
+                        position: 0,
                     },
-                    rows * columns,
                 )?;
                 command.commit();
                 command.wait_until_completed();
