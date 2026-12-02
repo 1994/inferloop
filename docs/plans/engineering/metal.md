@@ -166,7 +166,9 @@ Apple GPU 的分层远少于 CUDA：一家厂商、统一内存、M1 起都有 `
 | M12 | PR #339：`AffineFormat`、MLX 适配器注册（按 `model_type`，Qwen3.5）、`ValueTransform` 与 GGUF 共用；Metal 把 MLX 组重排成块复用 kernel。2B 4/8 bit 转换与 MLX F32 逐 token 一致 |
 | G4 + M5（一） | PR #340：单 token 解码任务合批，行无关节点一次 launch；0.6B C8 58 → 135 tok/s。第二步：`PackedBatch`（逐行位置/页表 + 池化递归状态）让 attention/conv/delta 也合批 |
 | M6 | PR #341：MoE（专家库 ABI：激活、路由、拼接专家库三槽）；两个 MoE tiny 包与官方 golden 一致 |
+| G4 + M5（二） | PR #343：`RowInfo`/`RunInfo` 行表 + 递归状态地址表，embedding/RoPE/KV/attention/conv/delta 也一次 launch；0.6B C16 143 → 152，2B Q4_K_M C4 51 → 54 tok/s |
 | 调整 | 合批先于设备端采样（G3）：前者是 N 倍权重读取，后者每 token 节省亚毫秒回读 |
+| 下一步（性能） | 2–15 行的投影：现有 4 行块 kernel 每 4 行解码一次权重、按输出重读激活，8 行一步约为 1 行的 4 倍。已试：降低矩阵单元阈值（4 行时 2B C8 58.9 → 39.3）与 8 token 矩阵瓦片（C4 56 → 34）都更差，未合入。方向：激活常驻 threadgroup、每个权重只解码一次的小批 GEMV |
 
 ## 8. 复现命令
 
