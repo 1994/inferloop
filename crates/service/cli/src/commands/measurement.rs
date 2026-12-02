@@ -7,11 +7,13 @@ use super::{
 use super::{CompareOptions, print, read_json};
 #[cfg(native_backend)]
 use crate::constants::MAX_IDLE_TICKS;
+#[cfg(native_backend)]
+use crate::support::configured_engine;
 use infer_core::{Error, Result};
 #[cfg(native_backend)]
 use infer_ir::{RequestInput, Workload};
 #[cfg(native_backend)]
-use infer_runtime::{ReplayAction, RuntimeConfig};
+use infer_runtime::ReplayAction;
 #[cfg(native_backend)]
 use std::time::Instant;
 
@@ -69,8 +71,10 @@ pub fn benchmark(options: BenchmarkOptions, backend_choice: backend::Selection) 
         package,
         host_memory_mib,
     } = options;
-    let mut engine = selected_engine(
-        RuntimeConfig::default(),
+    // Measure the configuration `serve` would run: derived from the backend and model, not the
+    // fixed defaults whose workspace cannot hold a large vocabulary's logits row.
+    let mut engine = configured_engine(
+        None,
         None,
         package.as_deref(),
         host_memory_mib,

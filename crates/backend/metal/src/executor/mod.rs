@@ -17,7 +17,7 @@ use crate::constants::MIB_U64;
 use crate::{MetalKernels, device::MetalDevice};
 use forward::ForwardNode;
 use infer_core::{Error, ErrorCode, OpId, RequestId, Result, StateId, StepId, TensorId};
-use infer_ir::{DataflowGraph, LayerProbe, ModelIr, OpTrace, StateKind, TensorSpec, TensorStorage};
+use infer_ir::{DataflowGraph, LayerProbe, ModelIr, StateKind, TensorSpec, TensorStorage};
 use infer_models::{TensorDtype, WeightLoadPlan};
 use infer_state::{blocks::BlockLease, kv::KvPages, kv::KvPrefix};
 use metal::{Buffer, CommandBuffer};
@@ -148,6 +148,20 @@ pub struct CommandTrace {
     pub encoded_dispatches: usize,
     pub elapsed_wall_ns: u64,
 }
+/// One encoded node, kept without the node's tensor lists so recording allocates nothing.
+/// [`MetalBackend::traces`] joins it with the graph node when diagnostics are read.
+#[derive(Clone, Copy)]
+struct EncodedOp {
+    request: RequestId,
+    step: StepId,
+    state: StateId,
+    node: usize,
+    kernel: infer_core::KernelId,
+    position: usize,
+    token_count: usize,
+    elapsed_ns: u64,
+    timestamp_ns: u64,
+}
 #[derive(Clone, Copy)]
 struct TicketWork {
     request: RequestId,
@@ -194,7 +208,7 @@ pub struct MetalBackend {
     kv_buffers: BTreeMap<TensorId, Buffer>,
     kv_block_bytes: u64,
     state_recipe: infer_ir::StateRecipe,
-    traces: VecDeque<OpTrace>,
+    traces: VecDeque<EncodedOp>,
     trace_dropped: u64,
     probes: VecDeque<LayerProbe>,
     probe_dropped: u64,

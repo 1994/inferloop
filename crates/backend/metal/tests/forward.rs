@@ -266,8 +266,8 @@ fn layer_major_chunks_match_official_golden_and_reduce_dispatches() -> TestResul
                     .as_u64()
                     .ok_or("dispatch count")?,
             );
-            let heads: Vec<_> = backend
-                .traces()
+            let traces = backend.traces();
+            let heads: Vec<_> = traces
                 .iter()
                 .filter(|t| {
                     program

@@ -181,7 +181,7 @@ impl infer_agent::AgentBackend for SelectedBackend {
     fn traces(&self) -> Vec<OpTrace> {
         match self {
             #[cfg(metal_backend)]
-            Self::Metal(b) => b.traces().iter().cloned().collect(),
+            Self::Metal(b) => b.traces(),
             #[cfg(cuda_backend)]
             Self::Cuda(_) => vec![],
         }

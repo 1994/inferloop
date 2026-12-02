@@ -1,8 +1,8 @@
-use super::{MetalBackend, Sequence, u32_size};
+use super::{EncodedOp, MetalBackend, Sequence, u32_size};
 use crate::constants::INPUT_BINDING_COUNT;
 use crate::{device::Bindings, device::MetalDevice, device::Params, registry::shader};
 use infer_core::{Error, Result};
-use infer_ir::{ExecutionProgram, ExecutionTask, OpTrace, StepPlan, TensorNode, TensorOp};
+use infer_ir::{ExecutionProgram, ExecutionTask, StepPlan, TensorNode, TensorOp};
 use infer_models::TensorDtype;
 use metal::Buffer;
 use std::array::from_fn;
@@ -39,12 +39,13 @@ impl MetalBackend {
             || self.config.prefix_cache_bytes > 0
                 && chunk.end.is_multiple_of(self.config.block_size);
         let mut dispatches = 0;
-        for ((node, prepared), compiled) in self
+        for (index, ((node, prepared), compiled)) in self
             .graph
             .nodes
             .iter()
             .zip(&self.forward_nodes)
             .zip(&program.operations)
+            .enumerate()
         {
             let s = &self.sequences[&task.state];
             let timestamp_ns = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -72,11 +73,11 @@ impl MetalBackend {
                 self.traces.pop_front();
                 self.trace_dropped += 1;
             }
-            self.traces.push_back(OpTrace {
+            self.traces.push_back(EncodedOp {
                 request: task.request,
                 step: step.id,
                 state: task.state,
-                op: node.id,
+                node: index,
                 kernel: compiled.kernel,
                 position: if prepared.head {
                     chunk.end - 1
@@ -86,9 +87,6 @@ impl MetalBackend {
                 token_count: if prepared.head { 1 } else { chunk.len() },
                 elapsed_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 timestamp_ns,
-                inputs: node.inputs.clone(),
-                outputs: node.outputs.clone(),
-                states: node.states.clone(),
             });
         }
         self.encode_readout(command, &self.sequences[&task.state], chunk, logits)?;
