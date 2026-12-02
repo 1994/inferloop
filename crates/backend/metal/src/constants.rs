@@ -58,3 +58,14 @@ pub const LEGACY_BLOCK_VALUES: u32 = 32;
 /// Values in one GGML k-quant super-block (`Q4_K`, `Q5_K`, `Q6_K`); equals `GROUPED_INT_SPAN`.
 pub const K_BLOCK_VALUES: u32 = 256;
 const _: () = assert!(K_BLOCK_VALUES as usize == infer_ir::GROUPED_INT_SPAN);
+/// Outputs one matrix-unit projection threadgroup computes.
+pub const MMA_OUTPUTS: u64 = 64;
+/// Token rows one matrix-unit projection threadgroup computes.
+pub const MMA_TOKENS: u64 = 32;
+/// K values one matrix-unit projection step stages.
+pub const MMA_DEPTH: u64 = 32;
+/// Threads of a matrix-unit projection threadgroup (four SIMD groups).
+pub const MMA_THREADS: u64 = 128;
+/// Fewest token rows a projection dispatch runs on the matrix units; fewer rows stay on the
+/// vector kernels, which read each weight once without tile padding.
+pub const MMA_MIN_ROWS: u32 = 16;

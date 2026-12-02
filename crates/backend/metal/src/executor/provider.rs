@@ -36,6 +36,21 @@ impl MetalBackend {
 }
 
 impl BackendProvider for MetalBackend {
+    /// The prompt chunk width the scratch was sized for; Metal has no captured graphs, pools,
+    /// speculation or funded concurrency to report.
+    fn execution_profile(&self) -> Option<infer_ir::ExecutionProfileInspection> {
+        Some(infer_ir::ExecutionProfileInspection {
+            concurrency: None,
+            prefill_width: self.config.prefill_chunk_tokens,
+            pooled_prefill_width: None,
+            batch_width: 1,
+            draft_depth: 0,
+            automatic_prefill: false,
+            arena_budget_bytes: self.scratch_bytes,
+            attention_profile: String::new(),
+            precise_prefix_positions: None,
+        })
+    }
     type Ticket = MetalTicket;
     fn begin_resource(
         &mut self,

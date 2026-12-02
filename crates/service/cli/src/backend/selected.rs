@@ -250,7 +250,7 @@ impl BackendProvider for SelectedBackend {
             #[cfg(cuda_backend)]
             Self::Cuda(b) => Some(b.execution_profile()),
             #[cfg(metal_backend)]
-            Self::Metal(_) => None,
+            Self::Metal(b) => b.execution_profile(),
         }
     }
     fn capabilities(&self) -> DeviceCapabilities {

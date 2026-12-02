@@ -25,8 +25,11 @@ use metal::{Buffer, CommandBuffer};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, collections::VecDeque, sync::Arc, time::Instant};
 
-/// Default token rows in a layer-major prefill chunk.
-const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 32;
+/// Default token rows in a layer-major prefill chunk: eight matrix-unit token tiles. On an M4
+/// with Qwen3.5-2B, 512-token prompts prefill at 227 / 454 / 532 / 582 tok/s for widths 32 / 128 /
+/// 256 / 512; 256 keeps most of the gain while bounding scratch and how long one prompt step
+/// holds back concurrent decodes.
+const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 256;
 /// Default temporary upload staging budget (4 MiB).
 const DEFAULT_STAGING_BYTES: usize = 4 * MIB;
 /// Default device memory budget (512 MiB).

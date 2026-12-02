@@ -1,7 +1,7 @@
 use super::{EncodedOp, MetalBackend, Sequence, u32_size};
 use crate::constants::{
     ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_SIMDGROUPS,
-    GEMV_VECTOR, K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, NORM_MAX_THREADS, SIMD_LANES,
+    GEMV_VECTOR, K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, MMA_DEPTH, NORM_MAX_THREADS, SIMD_LANES,
 };
 use crate::device::MetalDevice;
 use crate::device::{Bindings, Dispatch, Pipeline};
@@ -163,9 +163,16 @@ impl MetalBackend {
     /// Metal launch geometry for a lowered node: per token row, either grid work items or
     /// threadgroups of a chosen width for the cooperative kernels.
     fn dispatches(&self, args: NodeArgs, outputs: &[Buffer]) -> Result<Vec<NodeDispatch>> {
-        let columns = match &args {
-            NodeArgs::Linear(a) => a.outputs as usize,
-            _ => 0,
+        let (columns, matrix) = match &args {
+            NodeArgs::Linear(a) => (
+                a.outputs as usize,
+                u64::from(a.inputs)
+                    .is_multiple_of(MMA_DEPTH)
+                    .then(|| StorageEncoding::unpack(a.encodings, 1))
+                    .transpose()?
+                    .map(Pipeline::LinearMatrix),
+            ),
+            _ => (0, None),
         };
         let plan: Vec<(Pipeline, Vec<u32>, u32, u64)> = match args {
             NodeArgs::Embedding(a) => {
@@ -238,12 +245,15 @@ impl MetalBackend {
                         .cloned()
                         .ok_or_else(|| Error::invariant("dataflow node output"))?
                 };
-                let dispatch = if threads == 0 {
+                let mut dispatch = if threads == 0 {
                     Dispatch::new(pipeline, &words, items as usize)?
                 } else {
                     Dispatch::grouped(pipeline, &words, items as usize, threads)?
                 }
                 .with_columns(columns);
+                if let Some(matrix) = matrix {
+                    dispatch = dispatch.with_matrix(matrix);
+                }
                 Ok(NodeDispatch { dispatch, output })
             })
             .collect()
@@ -335,15 +345,19 @@ impl MetalBackend {
         Ok(())
     }
 
+    /// The next layer-major chunk of `start..end`. With prefix caching, a chunk ends at the last
+    /// block boundary it reaches that lies strictly before `end`, so it publishes one prefix
+    /// snapshot there: every full chunk and the last boundary before the prompt end stay
+    /// reusable by a longer or identical prompt, while a wide chunk is no longer split at every
+    /// block (each split re-reads every weight).
     pub(super) fn next_chunk(&self, start: usize, end: usize) -> Range<usize> {
         let maximum = end.min(start.saturating_add(self.config.prefill_chunk_tokens));
-        let next = if self.config.prefix_cache_bytes == 0 {
-            maximum
-        } else {
-            maximum
-                .min(start.saturating_add(self.config.block_size - start % self.config.block_size))
-        };
-        start..next
+        if self.config.prefix_cache_bytes == 0 {
+            return start..maximum;
+        }
+        let limit = if maximum == end { end - 1 } else { maximum };
+        let boundary = limit - limit % self.config.block_size;
+        start..if boundary > start { boundary } else { maximum }
     }
 }
 

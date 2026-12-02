@@ -253,3 +253,74 @@ fn grouped_projections_and_embeddings_match_the_reference_decoder() -> Result<()
         Ok(())
     })
 }
+
+#[test]
+fn matrix_projections_match_the_reference_across_tile_tails() -> Result<()> {
+    if Device::system_default().is_none() {
+        return Ok(());
+    }
+    autoreleasepool(|| {
+        let gpu = MetalDevice::open()?;
+        // More outputs and rows than one 64 x 32 tile, so both tails are exercised.
+        let (inputs, outputs, rows) = (512usize, 70usize, 37usize);
+        let x = values(rows * inputs, 11)?;
+        let input = gpu.upload(&x)?;
+        let dense = values(outputs * inputs, 13)?;
+        let mut cases: Vec<(StorageEncoding, Vec<u8>, Vec<f32>)> = vec![
+            (
+                StorageEncoding::F32,
+                dense.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                dense.clone(),
+            ),
+            (
+                StorageEncoding::Bf16,
+                dense
+                    .iter()
+                    .flat_map(|v| {
+                        u16::try_from(v.to_bits() >> 16)
+                            .unwrap_or_default()
+                            .to_le_bytes()
+                    })
+                    .collect(),
+                dense
+                    .iter()
+                    .map(|v| f32::from_bits(v.to_bits() & 0xFFFF_0000))
+                    .collect(),
+            ),
+        ];
+        for format in GroupedIntFormat::ALL {
+            let blocks = grouped_blocks(format, outputs, inputs)?;
+            let mut weights = vec![0.0f32; outputs * inputs];
+            dequantize(stored_type(format), &blocks, &mut weights)?;
+            cases.push((StorageEncoding::Grouped(format), blocks, weights));
+        }
+        for (encoding, bytes, weights) in cases {
+            let matrix = gpu.allocate_bytes(bytes.len() as u64)?;
+            MetalDevice::write_bytes_idle(&matrix, 0, &bytes)?;
+            let args = LinearArgs {
+                inputs: u32::try_from(inputs).map_err(|_| Error::invalid("inputs"))?,
+                outputs: u32::try_from(outputs).map_err(|_| Error::invalid("outputs"))?,
+                encodings: StorageEncoding::pack(&[StorageEncoding::F32, encoding])?,
+            };
+            let dispatch = Dispatch::new(Pipeline::Linear, &args.words(), outputs)?
+                .with_columns(outputs)
+                .with_matrix(Pipeline::LinearMatrix(encoding));
+            let actual = grouped_projection(&gpu, &dispatch, &input, &matrix, outputs, rows, 0)?;
+            for row in 0..rows {
+                for column in 0..outputs {
+                    let terms = (0..inputs).map(|k| {
+                        f64::from(x[row * inputs + k]) * f64::from(weights[column * inputs + k])
+                    });
+                    let expected: f64 = terms.clone().sum();
+                    let scale: f64 = terms.map(f64::abs).sum();
+                    let got = f64::from(actual[row * outputs + column]);
+                    assert!(
+                        (got - expected).abs() <= 1e-5 * scale.max(1.0),
+                        "{encoding:?} row {row} column {column}: {got} vs {expected}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
+}
