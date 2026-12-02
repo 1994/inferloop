@@ -65,21 +65,7 @@ impl NodeArgs {
         storage: &[StorageEncoding],
         pages: PageGeometry,
     ) -> Result<Self> {
-        let matrix_input = match node.op {
-            TensorOp::Embedding => Some(0),
-            TensorOp::Linear => Some(1),
-            _ => None,
-        };
-        if storage
-            .iter()
-            .enumerate()
-            .any(|(slot, encoding)| !encoding.is_dense() && Some(slot) != matrix_input)
-        {
-            return Err(Error::unsupported(
-                "grouped-integer storage is read only as a projection or embedding matrix",
-            ));
-        }
-        let encodings = StorageEncoding::pack(storage)?;
+        let encodings = matrix_encodings(&node.op, storage)?;
         let width = elements(specs, node.outputs.first())?;
         Ok(match &node.op {
             TensorOp::Embedding => Self::Embedding(EmbeddingArgs { width, encodings }),
@@ -255,4 +241,24 @@ impl NodeArgs {
 )]
 const fn narrow(theta: f64) -> f32 {
     theta as f32
+}
+
+/// Packs the bound storage encodings, rejecting block storage outside the slot an operator reads
+/// as a matrix (a projection's weight, an embedding's table).
+fn matrix_encodings(op: &TensorOp, storage: &[StorageEncoding]) -> Result<u32> {
+    let matrix_input = match op {
+        TensorOp::Embedding => Some(0),
+        TensorOp::Linear => Some(1),
+        _ => None,
+    };
+    if storage
+        .iter()
+        .enumerate()
+        .any(|(slot, encoding)| !encoding.is_dense() && Some(slot) != matrix_input)
+    {
+        return Err(Error::unsupported(
+            "grouped-integer storage is read only as a projection or embedding matrix",
+        ));
+    }
+    StorageEncoding::pack(storage)
 }
