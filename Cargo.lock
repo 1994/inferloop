@@ -1907,7 +1907,10 @@ version = "0.1.0"
 dependencies = [
  "infer-core",
  "infer-ir",
+ "infer-models",
  "infer-state",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
