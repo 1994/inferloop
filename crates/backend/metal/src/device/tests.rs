@@ -2,7 +2,8 @@ use super::*;
 use crate::constants::{GEMV_OUTPUTS, GEMV_SIMDGROUPS, SIMD_LANES};
 use infer_format::{dequantize, dequantize_affine, span_bytes, stored_type};
 use infer_ir::{AffineFormat, GROUPED_INT_SPAN};
-use infer_kernel_api::abi::{EmbeddingArgs, LinearArgs, StorageEncoding};
+use infer_kernel_api::abi::{EmbeddingArgs, LinearArgs, MoeRouteArgs, RowInfo, StorageEncoding};
+use infer_reference_ops::reference_operation;
 use objc::rc::autoreleasepool;
 #[test]
 fn tiled_prefill_and_decode_cover_partial_rows_columns_and_k_tiles() -> Result<()> {
@@ -29,19 +30,11 @@ fn tiled_prefill_and_decode_cover_partial_rows_columns_and_k_tiles() -> Result<(
                 gpu.encode(
                     encoder,
                     &Dispatch::new(Pipeline::Linear, &args.words(), columns)?.with_columns(columns),
-                    &Bindings {
-                        inputs: &[&input, &weight],
-                        state: &dummy,
-                        output: &output,
-                        dummy: &dummy,
-                        page_table: &dummy,
-                        tokens: &dummy,
-                        offsets: RowOffsets::default(),
-                    },
+                    &bindings(&[&input, &weight], &output, &dummy, &dummy),
                     RowSpan {
                         rows: u32::try_from(rows).map_err(|_| Error::invalid("test rows"))?,
                         first_row: 2,
-                        position: 0,
+                        runs: 1,
                     },
                 )?;
                 encoder.end_encoding();
@@ -62,6 +55,25 @@ fn tiled_prefill_and_decode_cover_partial_rows_columns_and_k_tiles() -> Result<(
         }
         Ok(())
     })
+}
+/// Bindings with no state and every row table at the shared dummy except the row infos.
+fn bindings<'a>(
+    inputs: &'a [&'a BufferRef],
+    output: &'a BufferRef,
+    dummy: &'a BufferRef,
+    rows: &'a BufferRef,
+) -> Bindings<'a> {
+    Bindings {
+        inputs,
+        state: Bound::whole(dummy),
+        output,
+        dummy,
+        tables: RowTables {
+            pages: Bound::whole(dummy),
+            rows: Bound::whole(rows),
+            runs: Bound::whole(dummy),
+        },
+    }
 }
 fn values(count: usize, modulus: usize) -> Result<Vec<f32>> {
     (0..count)
@@ -123,19 +135,11 @@ fn grouped_projection(
     gpu.encode(
         encoder,
         dispatch,
-        &Bindings {
-            inputs: &[input, matrix],
-            state: &dummy,
-            output: &output,
-            dummy: &dummy,
-            page_table: &dummy,
-            tokens: &dummy,
-            offsets: RowOffsets::default(),
-        },
+        &bindings(&[input, matrix], &output, &dummy, &dummy),
         RowSpan {
             rows: u32::try_from(rows).map_err(|_| Error::invalid("rows"))?,
             first_row: u32::try_from(first_row).map_err(|_| Error::invalid("row"))?,
-            position: 0,
+            runs: 1,
         },
     )?;
     encoder.end_encoding();
@@ -154,7 +158,19 @@ fn grouped_gather(
     tokens: &[u32],
 ) -> Result<Vec<f32>> {
     let dummy = gpu.zeros(1)?;
-    let ids = gpu.upload_indices(tokens)?;
+    let infos: Vec<u32> = tokens
+        .iter()
+        .flat_map(|token| {
+            RowInfo {
+                position: 0,
+                token: *token,
+                pages: 0,
+                run: 0,
+            }
+            .words()
+        })
+        .collect();
+    let ids = gpu.upload_indices(&infos)?;
     let table = EmbeddingArgs {
         width: u32::try_from(width).map_err(|_| Error::invalid("width"))?,
         encodings: StorageEncoding::pack(&[encoding])?,
@@ -165,19 +181,11 @@ fn grouped_gather(
     gpu.encode(
         encoder,
         &Dispatch::new(Pipeline::Embedding, &table.words(), width)?,
-        &Bindings {
-            inputs: &[matrix],
-            state: &dummy,
-            output: &gathered,
-            dummy: &dummy,
-            page_table: &dummy,
-            tokens: &ids,
-            offsets: RowOffsets::default(),
-        },
+        &bindings(&[matrix], &gathered, &dummy, &ids),
         RowSpan {
             rows: u32::try_from(tokens.len()).map_err(|_| Error::invalid("rows"))?,
             first_row: 0,
-            position: 0,
+            runs: 1,
         },
     )?;
     encoder.end_encoding();
@@ -451,6 +459,67 @@ fn affine_projections_and_embeddings_match_the_mlx_reference() -> Result<()> {
                     weights[token * inputs..][..inputs],
                     "{label} embedding row {token}"
                 );
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn moe_routing_matches_the_reference_including_ties() -> Result<()> {
+    if Device::system_default().is_none() {
+        return Ok(());
+    }
+    autoreleasepool(|| {
+        let gpu = MetalDevice::open()?;
+        let dummy = gpu.zeros(1)?;
+        let experts = 8usize;
+        // Row 0 ties experts 2, 5 and 6 for first place; row 1 ties the runners-up.
+        let scores: Vec<f32> = vec![
+            0.1, -0.4, 1.5, 0.2, 0.0, 1.5, 1.5, -1.0, //
+            2.0, 0.7, -0.3, 0.7, 0.7, -2.0, 0.1, 0.3,
+        ];
+        let input = gpu.upload(&scores)?;
+        for (active, normalize) in [(3usize, true), (3, false), (1, true), (8, false)] {
+            let args = MoeRouteArgs {
+                experts: u32::try_from(experts).map_err(|_| Error::invalid("experts"))?,
+                active: u32::try_from(active).map_err(|_| Error::invalid("active"))?,
+                normalize: u32::from(normalize),
+            };
+            let output = gpu.zeros(2 * 2 * active)?;
+            let command = gpu.queue.new_command_buffer();
+            let encoder = command.new_compute_command_encoder();
+            gpu.encode(
+                encoder,
+                &Dispatch::new(Pipeline::MoeRoute, &args.words(), 1)?,
+                &bindings(&[&input], &output, &dummy, &dummy),
+                RowSpan {
+                    rows: 2,
+                    first_row: 0,
+                    runs: 1,
+                },
+            )?;
+            encoder.end_encoding();
+            command.commit();
+            command.wait_until_completed();
+            let actual = MetalDevice::read_idle(&output, 2 * 2 * active)?;
+            for (row, scores) in scores.chunks_exact(experts).enumerate() {
+                let op = infer_ir::TensorOp::MoeRoute {
+                    experts,
+                    active,
+                    normalize,
+                    scoring: infer_ir::RouteScoring::Softmax,
+                };
+                let expected = reference_operation(&op, &[scores], None, 0, 0)?.remove(0);
+                let got = &actual[row * 2 * active..][..2 * active];
+                assert_eq!(
+                    got[..active],
+                    expected[..active],
+                    "row {row} ids (active {active})"
+                );
+                for (g, e) in got[active..].iter().zip(&expected[active..]) {
+                    assert!((g - e).abs() <= 1e-6, "row {row} probability {g} vs {e}");
+                }
             }
         }
         Ok(())

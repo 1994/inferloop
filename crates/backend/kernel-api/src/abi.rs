@@ -14,7 +14,7 @@ use infer_core::{Error, Result};
 use infer_ir::{AffineFormat, DType, GroupedIntFormat};
 use std::fmt::Write as _;
 
-pub use lowering::{NodeArgs, PageGeometry};
+pub use lowering::{EXPERT_BANK_SLOT, NodeArgs, PageGeometry};
 
 /// Bits one input slot's [`StorageEncoding`] occupies in a packed `encodings` word.
 pub const ENCODING_BITS: u32 = 5;
@@ -85,13 +85,33 @@ macro_rules! parameter_blocks {
 }
 
 parameter_blocks! {
-    /// The token rows one dispatch covers. `first_row` selects the first input row the kernel
-    /// reads (the LM head reads only the last row of a chunk); `position` is the sequence
-    /// position of row zero.
+    /// The token rows one dispatch covers and how they group into sequences.
+    ///
+    /// `first_row` selects the first input row the kernel reads (the LM head reads only the last
+    /// row of a chunk); `runs` counts the [`RunInfo`] entries: maximal groups of consecutive rows
+    /// of one sequence.
     RowSpan {
         rows: u32,
         first_row: u32,
+        runs: u32,
+    }
+    /// Where one token row sits in its sequence.
+    ///
+    /// Holds its position, token id, the offset of its sequence's page table within the bound
+    /// page-table buffer, and its run.
+    RowInfo {
         position: u32,
+        token: u32,
+        pages: u32,
+        run: u32,
+    }
+    /// Consecutive rows of one sequence.
+    ///
+    /// Recurrent kernels advance them in order through the state that the run's entry of the
+    /// state table addresses.
+    RunInfo {
+        first_row: u32,
+        rows: u32,
     }
     /// Token embedding gather: `width` values per token from the table in input slot 0.
     EmbeddingArgs {
@@ -179,6 +199,39 @@ parameter_blocks! {
         width: u32,
         function: u32,
     }
+    /// Top-`active` softmax routing over `experts` scores per row.
+    ///
+    /// Each row's output holds the chosen expert ids (as exact floats, best first, ties to the
+    /// lower id) then their probabilities, normalized over the chosen experts when `normalize`
+    /// is nonzero.
+    MoeRouteArgs {
+        experts: u32,
+        active: u32,
+        normalize: u32,
+    }
+    /// One projection per routed expert.
+    ///
+    /// Slot 0 binds the activation (`active` rows of `inputs` values when `routed` is nonzero,
+    /// else one shared row), slot 1 the routes, and slot 2 the expert bank: the node's `experts`
+    /// matrices of `[outputs, inputs]` concatenated in order.
+    ExpertLinearArgs {
+        inputs: u32,
+        outputs: u32,
+        experts: u32,
+        active: u32,
+        routed: u32,
+        encodings: u32,
+    }
+    /// Sum of the `active` expert rows of `hidden` values, each weighted by its route
+    /// probability.
+    MoeCombineArgs {
+        active: u32,
+        hidden: u32,
+    }
+    /// Each `width`-wide row of slot 0 times that row's single value in slot 1.
+    ScaleArgs {
+        width: u32,
+    }
 }
 
 /// Buffer binding slots shared by all dataflow kernels.
@@ -196,16 +249,19 @@ pub enum Binding {
     Output,
     /// The operator parameter block.
     Args,
-    /// The sequence's KV page table.
+    /// The KV page tables of the dispatch's sequences, concatenated.
     PageTable,
-    /// The sequence's token ids.
-    Tokens,
+    /// The dispatch's [`RowInfo`] table, one entry per row.
+    Rows,
     /// The dispatch's [`RowSpan`].
     Span,
+    /// The dispatch's [`RunInfo`] table, one entry per run. Recurrent kernels then bind, at the
+    /// state slot, one device address per run instead of a state buffer.
+    Runs,
 }
 impl Binding {
     /// Every binding in slot order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Input0,
         Self::Input1,
         Self::Input2,
@@ -215,8 +271,9 @@ impl Binding {
         Self::Output,
         Self::Args,
         Self::PageTable,
-        Self::Tokens,
+        Self::Rows,
         Self::Span,
+        Self::Runs,
     ];
     /// The slot index a kernel declares for this binding.
     #[must_use]
@@ -245,8 +302,9 @@ impl Binding {
             Self::Output => "INFER_BIND_OUTPUT",
             Self::Args => "INFER_BIND_ARGS",
             Self::PageTable => "INFER_BIND_PAGE_TABLE",
-            Self::Tokens => "INFER_BIND_TOKENS",
+            Self::Rows => "INFER_BIND_ROWS",
             Self::Span => "INFER_BIND_SPAN",
+            Self::Runs => "INFER_BIND_RUNS",
         }
     }
 }

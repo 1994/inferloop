@@ -24,6 +24,9 @@ impl KernelProvider for MetalKernels {
             Operation::Multiply,
             Operation::Residual,
             Operation::LmHead,
+            Operation::MoeRoute,
+            Operation::ExpertMatMul,
+            Operation::MoeCombine,
         ]
         .into_iter()
         .enumerate()
@@ -64,6 +67,9 @@ pub const fn shader(op: Operation) -> &'static str {
         Operation::GatedNorm => "gated_norm",
         Operation::Silu | Operation::Sigmoid => "unary",
         Operation::Multiply | Operation::Residual => "binary",
+        Operation::MoeRoute => "moe_route",
+        Operation::ExpertMatMul => "expert",
+        Operation::MoeCombine => "moe_combine",
         _ => "unsupported",
     }
 }

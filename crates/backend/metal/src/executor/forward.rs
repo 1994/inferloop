@@ -1,118 +1,34 @@
-use super::{EncodedOp, MetalBackend, Sequence, bytes, u32_size};
+use super::pass::PassTables;
+use super::{MetalBackend, Sequence};
 use crate::constants::{
     ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_SIMDGROUPS,
     GEMV_VECTOR, K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, MMA_DEPTH, NORM_MAX_THREADS, SIMD_LANES,
 };
 use crate::device::MetalDevice;
-use crate::device::{Bindings, Dispatch, Pipeline, RowOffsets};
+use crate::device::{Bindings, Bound, Dispatch, Pipeline, RowTables};
 use infer_core::{Error, Result};
-use infer_ir::{ExecutionProgram, ExecutionTask, GroupedIntFormat, StepPlan, TensorNode};
+use infer_ir::{GroupedIntFormat, TensorNode, TensorOp};
 use infer_kernel_api::abi::{
-    INPUT_SLOTS, LinearArgs, NodeArgs, PageGeometry, RowSpan, StorageEncoding,
+    EXPERT_BANK_SLOT, ExpertLinearArgs, INPUT_SLOTS, LinearArgs, NodeArgs, PageGeometry, RowSpan,
+    StorageEncoding,
 };
 use metal::Buffer;
 use std::array::from_fn;
-use std::{ops::Range, time::Instant};
+use std::ops::Range;
 
 pub(super) struct ForwardNode {
     inputs: [Buffer; INPUT_SLOTS],
-    /// Bytes of one token row of each activation input; zero for weights and unused slots.
-    input_row_bytes: [u64; INPUT_SLOTS],
     /// Launches in order; a KV append writes the pool and binds the shared dummy as output.
     dispatches: Vec<NodeDispatch>,
     state: Option<infer_core::TensorId>,
     pub(super) head: bool,
-    /// Whether every launch is row-independent, so a decode batch shares one launch per node.
-    pub(super) batched: bool,
 }
 struct NodeDispatch {
     dispatch: Dispatch,
     output: Buffer,
-    /// Bytes of one token row of the output; zero for a launch that writes only state.
-    output_row_bytes: u64,
 }
 
 impl MetalBackend {
-    pub(super) fn encode_chunk(
-        &mut self,
-        command: &metal::CommandBufferRef,
-        program: &ExecutionProgram,
-        step: &StepPlan,
-        task: &ExecutionTask,
-        chunk: Range<usize>,
-    ) -> Result<usize> {
-        let logits = chunk.end == task.tokens.len()
-            && task.tokens.readout() != infer_ir::OutputReadout::None
-            || self.config.prefix_cache_bytes > 0
-                && chunk.end.is_multiple_of(self.config.block_size);
-        let mut dispatches = 0;
-        // One compute pass carries every node of the chunk; it closes only around blit copies.
-        let mut pass: Option<&metal::ComputeCommandEncoderRef> = None;
-        for (index, ((node, prepared), compiled)) in self
-            .graph
-            .nodes
-            .iter()
-            .zip(&self.forward_nodes)
-            .zip(&program.operations)
-            .enumerate()
-        {
-            let s = &self.sequences[&task.state];
-            let timestamp_ns = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            let start = Instant::now();
-            if prepared.head && !logits {
-                continue;
-            }
-            let compute = *pass.get_or_insert_with(|| command.new_compute_command_encoder());
-            let encoded =
-                self.encode_node(compute, prepared, s, node_span(prepared, &chunk)?, 0)?;
-            if encoded == 0 {
-                continue;
-            }
-            dispatches += encoded;
-            if let Some(probes) = &s.probes
-                && let Some(layer) = self.layer_outputs.get(&node.id)
-            {
-                if let Some(encoder) = pass.take() {
-                    encoder.end_encoding();
-                }
-                for (row, position) in chunk.clone().enumerate() {
-                    MetalDevice::copy_range(
-                        command,
-                        &self.scratch[self.slots[&node.outputs[0]]],
-                        row * self.model.hidden_size,
-                        probes,
-                        (position * self.model.mixers.len() + layer) * self.model.hidden_size,
-                        self.model.hidden_size,
-                    )?;
-                }
-            }
-            if self.traces.len() == self.config.trace_capacity {
-                self.traces.pop_front();
-                self.trace_dropped += 1;
-            }
-            self.traces.push_back(EncodedOp {
-                request: task.request,
-                step: step.id,
-                state: task.state,
-                node: index,
-                kernel: compiled.kernel,
-                position: if prepared.head {
-                    chunk.end - 1
-                } else {
-                    chunk.start
-                },
-                token_count: if prepared.head { 1 } else { chunk.len() },
-                elapsed_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                timestamp_ns,
-            });
-        }
-        if let Some(encoder) = pass.take() {
-            encoder.end_encoding();
-        }
-        self.encode_readout(command, &self.sequences[&task.state], chunk, logits, 0)?;
-        Ok(dispatches)
-    }
-
     pub(super) fn prepare_forward(&mut self) -> Result<()> {
         let pages = PageGeometry {
             page_tokens: self.config.block_size,
@@ -128,7 +44,16 @@ impl MetalBackend {
     }
 
     fn prepare_node(&self, node: &TensorNode, pages: PageGeometry) -> Result<ForwardNode> {
-        if node.inputs.len() > INPUT_SLOTS || node.states.len() > 1 {
+        // An expert projection binds its activation, routes and the bank that replaced its first
+        // expert's buffer at load.
+        let bound = if matches!(node.op, TensorOp::ExpertLinear { .. }) {
+            node.inputs
+                .get(..=EXPERT_BANK_SLOT)
+                .ok_or_else(|| Error::invalid("expert projection without experts"))?
+        } else {
+            &node.inputs
+        };
+        if bound.len() > INPUT_SLOTS || node.states.len() > 1 {
             return Err(Error::unsupported("Metal forward binding capacity"));
         }
         let head = self
@@ -136,7 +61,7 @@ impl MetalBackend {
             .logits
             .is_some_and(|id| node.outputs.contains(&id));
         let inputs = from_fn(|i| {
-            node.inputs.get(i).map_or_else(
+            bound.get(i).map_or_else(
                 || self.dummy.clone(),
                 |id| {
                     self.weights
@@ -145,49 +70,30 @@ impl MetalBackend {
                 },
             )
         });
-        let storage = node
-            .inputs
+        let storage = bound
             .iter()
             .map(|id| self.weight_formats.get(id).copied().unwrap_or_default())
             .collect::<Vec<_>>();
-        let row_bytes = |id: &infer_core::TensorId| -> Result<u64> {
-            let spec = self
-                .specs
-                .get(id)
-                .ok_or_else(|| Error::invariant("dataflow tensor spec"))?;
-            bytes(spec.elements()?)
-        };
-        let mut input_row_bytes = [0u64; INPUT_SLOTS];
-        for (slot, id) in input_row_bytes.iter_mut().zip(&node.inputs) {
-            if !self.weights.contains_key(id) {
-                *slot = row_bytes(id)?;
-            }
-        }
         let outputs = node
             .outputs
             .iter()
-            .map(|id| Ok((self.scratch[self.slots[id]].clone(), row_bytes(id)?)))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|id| self.scratch[self.slots[id]].clone())
+            .collect::<Vec<_>>();
         let dispatches = self.dispatches(
             NodeArgs::lower(node, &self.specs, &storage, pages)?,
             &outputs,
         )?;
-        let batched = dispatches
-            .iter()
-            .all(|launch| launch.dispatch.pipeline().row_independent());
         Ok(ForwardNode {
             inputs,
-            input_row_bytes,
             dispatches,
             state: node.states.first().copied(),
             head,
-            batched,
         })
     }
 
     /// Metal launch geometry for a lowered node: per token row, either grid work items or
     /// threadgroups of a chosen width for the cooperative kernels.
-    fn dispatches(&self, args: NodeArgs, outputs: &[(Buffer, u64)]) -> Result<Vec<NodeDispatch>> {
+    fn dispatches(&self, args: NodeArgs, outputs: &[Buffer]) -> Result<Vec<NodeDispatch>> {
         let (columns, matrix) = match &args {
             NodeArgs::Linear(a) => (
                 a.outputs as usize,
@@ -251,6 +157,10 @@ impl MetalBackend {
             }
             NodeArgs::Unary(a) => vec![(Pipeline::Unary, a.words().into(), a.width, 0)],
             NodeArgs::Binary(a) => vec![(Pipeline::Binary, a.words().into(), a.width, 0)],
+            NodeArgs::MoeRoute(a) => vec![(Pipeline::MoeRoute, a.words().into(), 1, 0)],
+            NodeArgs::ExpertLinear(a) => vec![expert(a)?],
+            NodeArgs::MoeCombine(a) => vec![(Pipeline::MoeCombine, a.words().into(), a.hidden, 0)],
+            NodeArgs::Scale(a) => vec![(Pipeline::Scale, a.words().into(), a.width, 0)],
         };
         let mut next_output = outputs.iter();
         plan.into_iter()
@@ -260,8 +170,8 @@ impl MetalBackend {
                         "Metal threadgroup exceeds the pipeline's thread limit",
                     ));
                 }
-                let (output, output_row_bytes) = if pipeline.writes_state_only() {
-                    (self.dummy.clone(), 0)
+                let output = if pipeline.writes_state_only() {
+                    self.dummy.clone()
                 } else {
                     next_output
                         .next()
@@ -277,32 +187,46 @@ impl MetalBackend {
                 if let Some(matrix) = matrix {
                     dispatch = dispatch.with_matrix(matrix)?;
                 }
-                Ok(NodeDispatch {
-                    dispatch,
-                    output,
-                    output_row_bytes,
-                })
+                Ok(NodeDispatch { dispatch, output })
             })
             .collect()
     }
 
-    /// Encodes a node's launches over `span`, with activations bound from token row `row` of the
-    /// scratch slots (zero for a single-sequence chunk; the sequence's row in a decode batch).
+    /// Encodes node `index`'s launches over `span`, reading the pass's tables.
     pub(super) fn encode_node(
         &self,
         encoder: &metal::ComputeCommandEncoderRef,
         node: &ForwardNode,
-        s: &Sequence,
+        tables: &PassTables,
+        index: usize,
         span: RowSpan,
-        row: u64,
     ) -> Result<usize> {
         let inputs = node.inputs.each_ref().map(|b| &**b);
-        let state = node.state.map_or(&*self.dummy, |id| {
-            self.kv_buffers
-                .get(&id)
-                .map_or_else(|| &*s.tensors[&id], |b| &**b)
-        });
-        let input_offsets = node.input_row_bytes.map(|bytes| bytes * row);
+        let state = match (
+            node.state.and_then(|id| self.kv_buffers.get(&id)),
+            tables.states[index],
+        ) {
+            (Some(pool), _) => Bound::whole(pool),
+            (None, Some(offset)) => Bound {
+                buffer: &tables.tables,
+                offset,
+            },
+            (None, None) => Bound::whole(&self.dummy),
+        };
+        let row_tables = RowTables {
+            pages: Bound {
+                buffer: &tables.pages,
+                offset: tables.pages_offset,
+            },
+            rows: Bound {
+                buffer: &tables.tables,
+                offset: tables.rows,
+            },
+            runs: Bound {
+                buffer: &tables.tables,
+                offset: tables.runs,
+            },
+        };
         for launch in &node.dispatches {
             self.gpu.encode(
                 encoder,
@@ -312,12 +236,7 @@ impl MetalBackend {
                     state,
                     output: &launch.output,
                     dummy: &self.dummy,
-                    page_table: &s.page_table,
-                    tokens: &s.token_buffer,
-                    offsets: RowOffsets {
-                        inputs: input_offsets,
-                        output: launch.output_row_bytes * row,
-                    },
+                    tables: row_tables,
                 },
                 span,
             )?;
@@ -448,22 +367,26 @@ const fn block_values(encoding: StorageEncoding) -> Option<u32> {
     }
 }
 
-/// The rows a node covers in a single-sequence chunk: all of them, or only the last for the LM
-/// head.
-fn node_span(node: &ForwardNode, chunk: &Range<usize>) -> Result<RowSpan> {
-    let rows = u32_size(chunk.len())?;
-    let position = u32_size(chunk.start)?;
-    Ok(if node.head {
-        RowSpan {
-            rows: 1,
-            first_row: rows - 1,
-            position,
-        }
-    } else {
-        RowSpan {
-            rows,
-            first_row: 0,
-            position,
-        }
-    })
+/// The routed expert projection for its bank's storage: one threadgroup per (row, rank) and
+/// output group, like the vector GEMV.
+fn expert(args: ExpertLinearArgs) -> Result<(Pipeline, Vec<u32>, u32, u64)> {
+    let encoding = StorageEncoding::unpack(args.encodings, EXPERT_BANK_SLOT)?;
+    let aligned = block_values(encoding).unwrap_or(GEMV_VECTOR);
+    if !args.inputs.is_multiple_of(aligned) {
+        return Err(Error::unsupported(
+            "Metal expert projections need inputs in whole blocks or multiples of four",
+        ));
+    }
+    let per_group = GEMV_SIMDGROUPS * GEMV_OUTPUTS;
+    let groups = u64::from(args.outputs)
+        .div_ceil(per_group)
+        .checked_mul(u64::from(args.active))
+        .and_then(|groups| u32::try_from(groups).ok())
+        .ok_or_else(|| Error::invalid("expert group count overflow"))?;
+    Ok((
+        Pipeline::ExpertLinear(encoding),
+        args.words().into(),
+        groups,
+        GEMV_SIMDGROUPS * SIMD_LANES,
+    ))
 }

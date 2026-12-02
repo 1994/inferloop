@@ -3,12 +3,22 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
+// The device address of one run's recurrent state; recurrent kernels bind one per run.
+struct StateRef { device float* data; };
 #define BUFFERS(ARGS) device const float* x [[buffer(INFER_BIND_INPUT0)]], \
 device const float* w [[buffer(INFER_BIND_INPUT1)]], device const float* v [[buffer(INFER_BIND_INPUT2)]], \
 device const float* z [[buffer(INFER_BIND_INPUT3)]], device const float* bias [[buffer(INFER_BIND_INPUT4)]], \
 device float* state [[buffer(INFER_BIND_STATE)]], device float* out [[buffer(INFER_BIND_OUTPUT)]], \
 constant ARGS& p [[buffer(INFER_BIND_ARGS)]], constant RowSpan& s [[buffer(INFER_BIND_SPAN)]], \
-device const uint* page_table [[buffer(INFER_BIND_PAGE_TABLE)]], device const uint* tokens [[buffer(INFER_BIND_TOKENS)]]
+device const uint* page_table [[buffer(INFER_BIND_PAGE_TABLE)]], device const RowInfo* row_info [[buffer(INFER_BIND_ROWS)]], \
+device const RunInfo* runs [[buffer(INFER_BIND_RUNS)]]
+#define RECURRENT(ARGS) device const float* x [[buffer(INFER_BIND_INPUT0)]], \
+device const float* w [[buffer(INFER_BIND_INPUT1)]], device const float* v [[buffer(INFER_BIND_INPUT2)]], \
+device const float* z [[buffer(INFER_BIND_INPUT3)]], device const float* bias [[buffer(INFER_BIND_INPUT4)]], \
+device const StateRef* states [[buffer(INFER_BIND_STATE)]], device float* out [[buffer(INFER_BIND_OUTPUT)]], \
+constant ARGS& p [[buffer(INFER_BIND_ARGS)]], constant RowSpan& s [[buffer(INFER_BIND_SPAN)]], \
+device const uint* page_table [[buffer(INFER_BIND_PAGE_TABLE)]], device const RowInfo* row_info [[buffer(INFER_BIND_ROWS)]], \
+device const RunInfo* runs [[buffer(INFER_BIND_RUNS)]]
 #define THREAD uint t [[thread_position_in_grid]], \
 uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]]
 inline float weight(device const float* data, uint at, uint input, uint encodings) {
@@ -374,6 +384,111 @@ MATRIX("affine4g128", GroupedStage<Affine4G128Blocks>, true)
 MATRIX("affine8g32", GroupedStage<Affine8G32Blocks>, true)
 MATRIX("affine8g64", GroupedStage<Affine8G64Blocks>, true)
 MATRIX("affine8g128", GroupedStage<Affine8G128Blocks>, true)
+
+// Mixture of experts. Routes hold, per row, `active` expert ids (exact floats) then their
+// probabilities; the expert bank is the node's expert matrices concatenated in order, so expert
+// `id`'s row `c` is bank row `id * outputs + c` in any storage encoding.
+kernel void moe_route(BUFFERS(MoeRouteArgs), THREAD) {
+  if(t>=s.rows) return;
+  device const float* scores=x+t*p.experts;
+  device float* routes=out+t*2*p.active;
+  float best=-INFINITY;
+  for(uint e=0;e<p.experts;e++) best=max(best,scores[e]);
+  float total=0;
+  for(uint e=0;e<p.experts;e++) total+=exp(scores[e]-best);
+  // Repeated argmax below the previous choice in (score desc, id asc) order.
+  float previous=INFINITY; int previous_id=-1; float chosen=0;
+  for(uint k=0;k<p.active;k++) {
+    int id=-1; float score=-INFINITY;
+    for(uint e=0;e<p.experts;e++) {
+      float candidate=scores[e];
+      bool below=candidate<previous || (candidate==previous && int(e)>previous_id);
+      if(below && (id<0 || candidate>score)) { id=int(e); score=candidate; }
+    }
+    float probability=exp(score-best);
+    routes[k]=float(id); routes[p.active+k]=probability;
+    chosen+=probability; previous=score; previous_id=id;
+  }
+  float denominator=p.normalize!=0 ? chosen : total;
+  for(uint k=0;k<p.active;k++) routes[p.active+k]/=denominator;
+}
+// One threadgroup computes GEMV_OUTPUTS outputs per SIMD group for one (row, rank) task.
+template<typename W>
+kernel void expert_dense(BUFFERS(ExpertLinearArgs), GROUP) {
+  uint per_group=sgs*GEMV_OUTPUTS, groups_per_task=(p.outputs+per_group-1)/per_group;
+  uint task=group/groups_per_task, row=task/p.active, rank=task%p.active;
+  uint column=(group%groups_per_task)*per_group+sg*GEMV_OUTPUTS;
+  uint id=uint(w[row*2*p.active+rank]);
+  device const float* input=x+row*(p.routed!=0 ? p.active*p.inputs : p.inputs)+(p.routed!=0 ? rank*p.inputs : 0);
+  float sums[GEMV_OUTPUTS]={};
+  for(uint k=lane*4;k<p.inputs;k+=128) {
+    float4 a=*reinterpret_cast<device const float4*>(input+k);
+    for(uint o=0;o<GEMV_OUTPUTS;o++) {
+      if(column+o<p.outputs) sums[o]=accumulate4(sums[o],a,W::load(v,(id*p.outputs+column+o)*p.inputs+k));
+    }
+  }
+  for(uint o=0;o<GEMV_OUTPUTS;o++) {
+    float sum=simd_sum(sums[o]);
+    if(lane==0 && column+o<p.outputs) out[task*p.outputs+column+o]=sum;
+  }
+}
+template<typename Q>
+kernel void expert_blocks(BUFFERS(ExpertLinearArgs), GROUP) {
+  uint per_group=sgs*GEMV_OUTPUTS, groups_per_task=(p.outputs+per_group-1)/per_group;
+  uint task=group/groups_per_task, row=task/p.active, rank=task%p.active;
+  uint column=(group%groups_per_task)*per_group+sg*GEMV_OUTPUTS;
+  uint id=uint(w[row*2*p.active+rank]);
+  device const float* input=x+row*(p.routed!=0 ? p.active*p.inputs : p.inputs)+(p.routed!=0 ? rank*p.inputs : 0);
+  uint row_bytes=(p.inputs/Q::values())*Q::bytes();
+  device const uchar* bank=reinterpret_cast<device const uchar*>(v);
+  float sums[GEMV_OUTPUTS]={};
+  for(uint chunk=lane;chunk<p.inputs/32;chunk+=32) {
+    device const float4* a=reinterpret_cast<device const float4*>(input+chunk*32);
+    for(uint o=0;o<GEMV_OUTPUTS;o++) {
+      if(column+o>=p.outputs) break;
+      float values[32];
+      Q::decode(bank+(id*p.outputs+column+o)*row_bytes, chunk, values);
+      float sum=sums[o];
+      for(uint q=0;q<8;q++) sum=accumulate4(sum,a[q],float4(values[4*q],values[4*q+1],values[4*q+2],values[4*q+3]));
+      sums[o]=sum;
+    }
+  }
+  for(uint o=0;o<GEMV_OUTPUTS;o++) {
+    float sum=simd_sum(sums[o]);
+    if(lane==0 && column+o<p.outputs) out[task*p.outputs+column+o]=sum;
+  }
+}
+#define EXPERT_DENSE(NAME, TYPE) \
+template [[host_name("expert_" NAME)]] kernel void expert_dense<TYPE>(BUFFERS(ExpertLinearArgs), GROUP);
+#define EXPERT_BLOCKS(NAME, TYPE) \
+template [[host_name("expert_" NAME)]] kernel void expert_blocks<TYPE>(BUFFERS(ExpertLinearArgs), GROUP);
+EXPERT_DENSE("f32", F32Weights)
+EXPERT_DENSE("bf16", Bf16Weights)
+EXPERT_DENSE("f16", F16Weights)
+EXPERT_BLOCKS("q4_0", Q4_0Blocks)
+EXPERT_BLOCKS("q4_1", Q4_1Blocks)
+EXPERT_BLOCKS("q5_0", Q5_0Blocks)
+EXPERT_BLOCKS("q5_1", Q5_1Blocks)
+EXPERT_BLOCKS("q8_0", Q8_0Blocks)
+EXPERT_BLOCKS("q4_k", Q4_KBlocks)
+EXPERT_BLOCKS("q5_k", Q5_KBlocks)
+EXPERT_BLOCKS("q6_k", Q6_KBlocks)
+EXPERT_BLOCKS("affine4g32", Affine4G32Blocks)
+EXPERT_BLOCKS("affine4g64", Affine4G64Blocks)
+EXPERT_BLOCKS("affine4g128", Affine4G128Blocks)
+EXPERT_BLOCKS("affine8g32", Affine8G32Blocks)
+EXPERT_BLOCKS("affine8g64", Affine8G64Blocks)
+EXPERT_BLOCKS("affine8g128", Affine8G128Blocks)
+kernel void moe_combine(BUFFERS(MoeCombineArgs), THREAD) {
+  if(t>=p.hidden*s.rows) return;
+  uint row=t/p.hidden, i=t%p.hidden;
+  float sum=0;
+  for(uint k=0;k<p.active;k++) sum+=x[(row*p.active+k)*p.hidden+i]*w[row*2*p.active+p.active+k];
+  out[t]=sum;
+}
+kernel void scale(BUFFERS(ScaleArgs), THREAD) {
+  if(t<p.width*s.rows) out[t]=x[t]*w[t/p.width];
+}
 // 4 token rows x 4 output columns; shared tiles reuse both operands.
 // Each SIMD lane preserves the same K-strided accumulation order as decode.
 kernel void linear_prefill(BUFFERS(LinearArgs), uint2 group [[threadgroup_position_in_grid]],
@@ -414,14 +529,15 @@ kernel void rope(BUFFERS(RopeArgs), THREAD) {
   uint i=t%p.width%p.head_dim, start=t-i, halfdim=p.rotary_dim/2;
   if(i>=p.rotary_dim) { out[t]=x[t]; return; }
   uint j=i%halfdim;
-  float angle=float(s.position+t/p.width)/pow(p.theta,float(2*j)/float(p.rotary_dim));
+  float angle=float(row_info[t/p.width].position)/pow(p.theta,float(2*j)/float(p.rotary_dim));
   float sn=sin(angle), c=cos(angle);
   out[t]= i<halfdim ? x[start+j]*c-x[start+j+halfdim]*sn : x[start+j+halfdim]*c+x[start+j]*sn;
 }
 kernel void kv_append(BUFFERS(KvAppendArgs), THREAD) {
   if(t>=p.kv_width*s.rows) return;
-  uint pos=s.position+t/p.kv_width, col=t%p.kv_width;
-  uint row=page_table[pos/p.page_tokens]*p.page_tokens+pos%p.page_tokens;
+  RowInfo info=row_info[t/p.kv_width];
+  uint pos=info.position, col=t%p.kv_width;
+  uint row=page_table[info.pages+pos/p.page_tokens]*p.page_tokens+pos%p.page_tokens;
   state[row*p.kv_width+col]=w[t]; state[p.pool_pages*p.page_tokens*p.kv_width+row*p.kv_width+col]=v[t];
 }
 // ATTENTION_LANE_DIMS head dimensions per SIMD lane bound head_dim to ATTENTION_MAX_HEAD_DIM;
@@ -434,7 +550,8 @@ kernel void attention(BUFFERS(AttentionArgs), GROUP) {
   threadgroup float partial_max[ATTENTION_SIMDGROUPS], partial_sum[ATTENTION_SIMDGROUPS];
   threadgroup float partial_acc[ATTENTION_SIMDGROUPS*ATTENTION_MAX_HEAD_DIM];
   uint batch=group/p.query_heads, head=group%p.query_heads, kh=head/(p.query_heads/p.kv_heads);
-  uint width=p.kv_heads*p.head_dim, q=batch*p.width+head*p.head_dim, position=s.position+batch;
+  RowInfo info=row_info[batch];
+  uint width=p.kv_heads*p.head_dim, q=batch*p.width+head*p.head_dim, position=info.position;
   uint first=p.window>0 && position+1>p.window ? position+1-p.window : 0;
   uint values=p.pool_pages*p.page_tokens*width;
   float scale=rsqrt(float(p.head_dim)), running=-INFINITY, denominator=0;
@@ -445,7 +562,7 @@ kernel void attention(BUFFERS(AttentionArgs), GROUP) {
     acc[j]=0;
   }
   for(uint pos=first+sg;pos<=position;pos+=sgs) {
-    uint base=(page_table[pos/p.page_tokens]*p.page_tokens+pos%p.page_tokens)*width+kh*p.head_dim;
+    uint base=(page_table[info.pages+pos/p.page_tokens]*p.page_tokens+pos%p.page_tokens)*width+kh*p.head_dim;
     float dot=0;
     for(uint j=0;j<ATTENTION_LANE_DIMS;j++) {
       uint d=lane+32*j;
@@ -475,11 +592,14 @@ kernel void attention(BUFFERS(AttentionArgs), GROUP) {
     out[q+d]=sum/total;
   }
 }
-// Every channel owns its history and advances it in token order within this dispatch.
-kernel void conv(BUFFERS(ConvArgs), THREAD) {
-  if(t>=p.channels) return;
+// Every (channel, run) owns its history and advances it in token order within this dispatch.
+kernel void conv(RECURRENT(ConvArgs), THREAD) {
+  if(t>=p.channels*s.runs) return;
+  RunInfo run=runs[t/p.channels];
+  device float* state=states[t/p.channels].data;
+  t%=p.channels;
   uint start=t*(p.taps-1);
-  for(uint row=0;row<s.rows;row++) {
+  for(uint row=run.first_row;row<run.first_row+run.rows;row++) {
     float sum=x[row*p.channels+t]*weight(w,t*p.taps+p.taps-1,1,p.encodings);
     for(uint i=0;i<p.taps-1;i++) sum+=state[start+i]*weight(w,t*p.taps+i,1,p.encodings);
     out[row*p.channels+t]=sil(sum);
@@ -492,11 +612,13 @@ kernel void conv(BUFFERS(ConvArgs), THREAD) {
 // inside the dispatch, and q/k are normalized once per row and shared through threadgroup memory.
 // Value head h reads key head h/key_run%key_heads: key_run adjacent value heads share a key head
 // (grouped order), or key_run is 1 and the key heads repeat (tiled order).
-kernel void delta(BUFFERS(DeltaArgs), GROUP) {
+kernel void delta(RECURRENT(DeltaArgs), GROUP) {
   threadgroup float partials[MAX_SIMDGROUPS], query[DELTA_MAX_KEY_DIM], key[DELTA_MAX_KEY_DIM];
-  uint head=group, d=tid, kh=head/p.key_run%p.key_heads, ks=p.key_heads*p.key_dim;
+  RunInfo run=runs[group/p.value_heads];
+  device float* state=states[group/p.value_heads].data;
+  uint head=group%p.value_heads, d=tid, kh=head/p.key_run%p.key_heads, ks=p.key_heads*p.key_dim;
   uint base=head*p.key_dim*p.value_dim, channels=2*ks+p.value_heads*p.value_dim;
-  for(uint row=0;row<s.rows;row++) {
+  for(uint row=run.first_row;row<run.first_row+run.rows;row++) {
     uint qstart=row*channels+kh*p.key_dim, kstart=row*channels+ks+kh*p.key_dim;
     float qsum=0, ksum=0;
     for(uint i=tid;i<p.key_dim;i+=threads) {
@@ -544,5 +666,5 @@ kernel void binary(BUFFERS(BinaryArgs), THREAD) {
 // Embedding gathers decode the table row in its storage encoding (dense or grouped).
 kernel void embedding(BUFFERS(EmbeddingArgs), THREAD) {
   if(t<p.width*s.rows)
-    out[t]=matrix_value(x,tokens[s.position+t/p.width],t%p.width,p.width,p.encodings&INFER_ENCODING_MASK);
+    out[t]=matrix_value(x,row_info[t/p.width].token,t%p.width,p.width,p.encodings&INFER_ENCODING_MASK);
 }

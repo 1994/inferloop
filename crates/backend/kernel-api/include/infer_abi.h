@@ -16,8 +16,9 @@ typedef uint32_t infer_u32;
 #define INFER_BIND_OUTPUT 6u
 #define INFER_BIND_ARGS 7u
 #define INFER_BIND_PAGE_TABLE 8u
-#define INFER_BIND_TOKENS 9u
+#define INFER_BIND_ROWS 9u
 #define INFER_BIND_SPAN 10u
+#define INFER_BIND_RUNS 11u
 #define INFER_ENCODING_BITS 5u
 #define INFER_ENCODING_MASK 31u
 #define INFER_ENCODING_F32 0u
@@ -44,8 +45,18 @@ typedef uint32_t infer_u32;
 typedef struct RowSpan {
   infer_u32 rows;
   infer_u32 first_row;
-  infer_u32 position;
+  infer_u32 runs;
 } RowSpan;
+typedef struct RowInfo {
+  infer_u32 position;
+  infer_u32 token;
+  infer_u32 pages;
+  infer_u32 run;
+} RowInfo;
+typedef struct RunInfo {
+  infer_u32 first_row;
+  infer_u32 rows;
+} RunInfo;
 typedef struct EmbeddingArgs {
   infer_u32 width;
   infer_u32 encodings;
@@ -116,4 +127,24 @@ typedef struct BinaryArgs {
   infer_u32 width;
   infer_u32 function;
 } BinaryArgs;
+typedef struct MoeRouteArgs {
+  infer_u32 experts;
+  infer_u32 active;
+  infer_u32 normalize;
+} MoeRouteArgs;
+typedef struct ExpertLinearArgs {
+  infer_u32 inputs;
+  infer_u32 outputs;
+  infer_u32 experts;
+  infer_u32 active;
+  infer_u32 routed;
+  infer_u32 encodings;
+} ExpertLinearArgs;
+typedef struct MoeCombineArgs {
+  infer_u32 active;
+  infer_u32 hidden;
+} MoeCombineArgs;
+typedef struct ScaleArgs {
+  infer_u32 width;
+} ScaleArgs;
 #endif

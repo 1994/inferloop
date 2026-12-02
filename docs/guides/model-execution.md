@@ -47,7 +47,7 @@ Decision 选项通过 HeadChannel 绑定投影通道。额外 embedding / rank /
 
 - 编译图给出单 token activation shape，Metal 将其扩展为连续 chunk rows，并按 lifetime slot 复用 scratch。
 - stateless 节点一次处理全部 rows；attention 先写 KV，再按绝对位置读取并应用因果掩码；conv / delta 在独占 channel/head 内顺序推进 rows。
-- 算子覆盖 embedding、RMSNorm / QK norm、split、partial RoPE、GQA / attention gate、causal conv、GatedDeltaNet、gated norm、SwiGLU、残差与 LM head。
+- 算子覆盖 embedding、RMSNorm / QK norm、split、partial RoPE、GQA / attention gate、causal conv、GatedDeltaNet、gated norm、SwiGLU、残差与 LM head，以及 MoE（top-k softmax 路由、按专家行偏移读取加载期拼接的专家库、加权合并、共享专家门控）。
 - decode 的矩阵行由 SIMD group 归约，prefill 使用 4×4 shared tile，两者保持相同累加语义。
 - 节点与不可变 buffer 在加载期预绑定。LM head 只计算最终输出或 prefix 边界最后一行；Generate 只保留一行 hidden，Full readout 保留历史并单独报价。
 - prefix 启用时，chunk 在页边界截断，KV 与 recurrent snapshot 必须对齐。
