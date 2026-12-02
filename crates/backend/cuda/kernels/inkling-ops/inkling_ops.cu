@@ -21,6 +21,8 @@ constexpr int POSITION_FIELD = 2;
 constexpr float CLIP_EPSILON = 1e-6f;
 constexpr float NORMALIZE_EPSILON = 1e-20f;
 constexpr float MASKED = -1.0e30f;
+// The route of a row that is not a real token; expert-major gathers never match it.
+constexpr float NO_EXPERT = -1.0f;
 // Static shared capacities; the host refuses larger geometries.
 constexpr int MAX_EXTENT = 2048;
 constexpr int MAX_EXPERTS = 1024;
@@ -415,7 +417,9 @@ __global__ void inkling_sigmoid_route(
     int experts,
     int active,
     int normalize,
-    float scale) {
+    float scale,
+    const int* metadata,
+    int rule) {
     __shared__ float scores[MAX_EXPERTS];
     __shared__ float chosen[MAX_EXPERTS];
     __shared__ float best_value[WARP];
@@ -423,6 +427,15 @@ __global__ void inkling_sigmoid_route(
     __shared__ float total;
     const float* row = logits + static_cast<int64_t>(blockIdx.x) * experts;
     float* target = out + static_cast<int64_t>(blockIdx.x) * active * 2;
+    // A row that is not a real token (prompt padding, an idle lane) routes to no expert with no
+    // weight, so expert-major projections skip it. The test is uniform across the block.
+    if (metadata != nullptr && row_position(metadata, rule, static_cast<int>(blockIdx.x)) < 0) {
+        for (int k = threadIdx.x; k < active; k += blockDim.x) {
+            target[k] = NO_EXPERT;
+            target[active + k] = 0.0f;
+        }
+        return;
+    }
     for (int e = threadIdx.x; e < experts; e += blockDim.x) {
         scores[e] = sigmoid(row[e]);
         chosen[e] = scores[e] + bias[e];

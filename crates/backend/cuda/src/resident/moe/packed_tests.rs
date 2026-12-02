@@ -8,12 +8,26 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{ExpertPlan, ExpertWeight};
 use std::sync::Arc;
 
-/// Experts, active experts, rows and input columns of every case.
-const SHAPE: (usize, usize, usize, usize) = (4, 2, 48, 128);
-/// Tokens of the cases: few routed rows (one warp per output) and many (expert-major).
-const TOKENS: [usize; 2] = [3, 40];
+/// Experts, active experts, rows and input columns of every case. The input spans five
+/// expert-major steps; the rows end mid-tile.
+const SHAPE: (usize, usize, usize, usize) = (4, 2, 48, 640);
+/// Tokens of the cases: few routed rows (one warp per output) and two expert-major launches,
+/// with 16 pairs per expert (one partial pass) and 40 (a full pass of 32 and a partial one).
+const TOKENS: [usize; 3] = [3, 32, 80];
 /// F32 accumulation against F64: relative to the largest output, floored at one.
 const TOLERANCE: f64 = 1e-4;
+/// Routed rows from which the launcher takes the expert-major form, whose inputs round to BF16.
+const MAJOR_PAIRS: usize = 64;
+/// Bits F32 drops to reach BF16, and half the last kept bit (round to nearest, ties to even).
+const BF16_SHIFT: u32 = 16;
+const BF16_HALF: u32 = 0x7fff;
+
+/// `value` rounded to BF16, as the expert-major form stages its inputs.
+fn bf16(value: f32) -> f32 {
+    let bits = value.to_bits();
+    let rounded = bits.wrapping_add(BF16_HALF + ((bits >> BF16_SHIFT) & 1));
+    f32::from_bits(rounded & !((1 << BF16_SHIFT) - 1))
+}
 const E2M1: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
 
 fn bytes(len: usize, seed: usize) -> Vec<u8> {
@@ -72,6 +86,28 @@ enum Bank {
 }
 
 impl Bank {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Nvfp4 { .. } => "NVFP4",
+            Self::Mxfp8 { .. } => "MXFP8",
+            Self::Q8 { .. } => "Q8_0",
+        }
+    }
+
+    /// The weight a launch multiplies: the expert-major form stages weights in BF16, exact for
+    /// NVFP4 and MXFP8 codes and rounded for `Q8_0`'s F16 scales.
+    fn staged(&self, expert: usize, row: usize, column: usize, major: bool) -> f64 {
+        let value = self.value(expert, row, column);
+        match self {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "An int8 times an F16 scale is exact in F32"
+            )]
+            Self::Q8 { .. } if major => f64::from(bf16(value as f32)),
+            _ => value,
+        }
+    }
+
     fn value(&self, expert: usize, row: usize, column: usize) -> f64 {
         let (_, _, rows, input) = SHAPE;
         let cell = expert * rows + row;
@@ -226,27 +262,39 @@ fn check(device: &CudaDevice, tokens: usize) -> Result<()> {
             .sync_on(device.stream())
             .map_err(device_error)?;
         let actual = device.read_borrowed(&out)?;
-        let mut expected = Vec::with_capacity(actual.len());
-        for token in 0..tokens {
-            for rank in 0..active {
-                let expert = (token + if rank == 0 { 1 } else { 3 }) % experts;
-                for row in 0..rows {
-                    expected.push(
-                        (0..input)
-                            .map(|c| bank.value(expert, row, c) * f64::from(x[token * input + c]))
-                            .sum::<f64>(),
-                    );
-                }
-            }
-        }
+        let expected = expected(&bank, &x, tokens);
         let scale = expected.iter().fold(1.0f64, |peak, v| peak.max(v.abs()));
         for (index, (a, e)) in actual.iter().zip(&expected).enumerate() {
             if (f64::from(*a) - e).abs() > TOLERANCE * scale {
                 return Err(Error::invariant(format!(
-                    "packed expert output {index}: {a} vs {e}"
+                    "{} packed expert output {index} at {tokens} tokens: {a} vs {e}",
+                    bank.name()
                 )));
             }
         }
     }
     Ok(())
+}
+
+/// The F64 reference of one launch over `bank`, from the values the launch stages.
+fn expected(bank: &Bank, x: &[f32], tokens: usize) -> Vec<f64> {
+    let (experts, active, rows, input) = SHAPE;
+    let major = tokens * active >= MAJOR_PAIRS;
+    let input_value = |i: usize| f64::from(if major { bf16(x[i]) } else { x[i] });
+    let mut expected = Vec::with_capacity(tokens * active * rows);
+    for token in 0..tokens {
+        for rank in 0..active {
+            let expert = (token + if rank == 0 { 1 } else { 3 }) % experts;
+            for row in 0..rows {
+                expected.push(
+                    (0..input)
+                        .map(|c| {
+                            bank.staged(expert, row, c, major) * input_value(token * input + c)
+                        })
+                        .sum::<f64>(),
+                );
+            }
+        }
+    }
+    expected
 }

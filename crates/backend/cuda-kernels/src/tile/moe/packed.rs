@@ -38,13 +38,15 @@ const ENTRIES: [&str; 6] = [
     "expert_major_mxfp8",
     "expert_major_q8_0",
 ];
-/// Routed rows from which one warp per expert row beats one warp per output: each weight is then
-/// read once per launch, not once per routed row. Below it, most experts see no row at all.
+/// Routed rows from which the expert-major form beats one warp per output: each weight is then
+/// read once per pass, not once per routed row. Below it, most experts see no row at all.
 const EXPERT_MAJOR_ROWS: usize = 64;
 /// Routed rows one expert-major launch gathers per expert.
 const EXPERT_MAJOR_PAIRS: usize = 2048;
-/// Weight rows and input columns one expert-major block tiles.
+/// Weight rows one expert-major block takes.
 const EXPERT_MAJOR_TILE: usize = 64;
+/// Input columns one expert-major step stages; the input must be a multiple.
+const EXPERT_MAJOR_COLUMNS: usize = 128;
 
 /// The loaded entries of one device, by name; `None` when it cannot load the PTX.
 type Loaded = Option<Arc<BTreeMap<&'static str, Arc<Function>>>>;
@@ -163,9 +165,10 @@ pub(super) fn experts(
     recording.retain(routes);
     let entries = entries(ordinal)?
         .ok_or_else(|| Error::unsupported("packed expert kernels on this device"))?;
-    // Many routed rows read each weight once through the expert-major form.
+    // Many routed rows read each weight once through the expert-major form, a BF16 tensor-core
+    // product: the weights decode exactly and the inputs round to BF16, with F32 accumulation.
     let major = (EXPERT_MAJOR_ROWS..=EXPERT_MAJOR_PAIRS).contains(&(tokens * active))
-        && input.is_multiple_of(EXPERT_MAJOR_TILE);
+        && input.is_multiple_of(EXPERT_MAJOR_COLUMNS);
     // Expert-major blocks take one expert and a tile of rows; the others, one output per warp.
     let (name, threads) = if major {
         let blocks = experts * rows.div_ceil(EXPERT_MAJOR_TILE);

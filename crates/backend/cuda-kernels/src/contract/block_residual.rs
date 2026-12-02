@@ -236,7 +236,9 @@ pub trait BlockResidual: Send + Sync {
         Err(unsupported("BlockResidual::short_conv"))
     }
 
-    /// Sigmoid routing of `[rows, experts]` logits into `[rows, 2 * active]` ids and weights.
+    /// Sigmoid routing of `[rows, experts]` logits into `[rows, 2 * active]` ids and weights. With
+    /// `positions`, a row that is not a real token gets id -1 and weight zero, which expert-major
+    /// projections skip; without, every row is routed.
     /// # Errors
     /// Rejects more experts than the entry holds, or extents that disagree.
     #[expect(
@@ -252,6 +254,7 @@ pub trait BlockResidual: Send + Sync {
         _active: usize,
         _normalize: bool,
         _scale: f32,
+        _positions: Option<Positions<'_>>,
     ) -> Result<()> {
         Err(unsupported("BlockResidual::sigmoid_route"))
     }

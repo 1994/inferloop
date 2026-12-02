@@ -218,6 +218,9 @@ fn depth_mix_and_sigmoid_routing_match_the_references() -> Result<()> {
     let bias = values(experts, 21, 0.3);
     let (ls, bs) = (bench.f32s(logits.clone())?, bench.f32s(bias.clone())?);
     let routes = bench.f32s(vec![f32::NAN; rows * active * 2])?;
+    // The chunk's last row is padding: it must route to no expert with no weight.
+    let real = rows - 1;
+    let metadata = bench.i32s(vec![0, i32::try_from(real).map_err(error)?, 0])?;
     bench.run(|scope| {
         let sources: Vec<_> = uploaded.iter().map(buffer).collect::<Result<_>>()?;
         bench
@@ -236,6 +239,10 @@ fn depth_mix_and_sigmoid_routing_match_the_references() -> Result<()> {
                 active,
                 true,
                 8.0,
+                Some(Positions {
+                    metadata: buffer(&metadata)?,
+                    rows: Rows::Prefill,
+                }),
             )
             .map_err(error)
     })?;
@@ -260,11 +267,15 @@ fn depth_mix_and_sigmoid_routing_match_the_references() -> Result<()> {
             &reference(&mix, &inputs, 0)?,
             &format!("mix row {row}"),
         )?;
-        let expected = reference(
-            &route,
-            &[&logits[row * experts..(row + 1) * experts], &bias],
-            0,
-        )?;
+        let expected = if row < real {
+            reference(
+                &route,
+                &[&logits[row * experts..(row + 1) * experts], &bias],
+                0,
+            )?
+        } else {
+            [vec![-1.0; active], vec![0.0; active]].concat()
+        };
         close(
             &routes[row * 2 * active..(row + 1) * 2 * active],
             &expected,

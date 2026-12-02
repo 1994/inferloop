@@ -1697,7 +1697,8 @@ impl BatchBuilder<'_> {
         Ok(())
     }
 
-    /// Record a prompt-wide sequence kernel for dynamic `RoPE` or attention nodes.
+    /// Record a prompt-wide sequence kernel for dynamic `RoPE`, attention, short-convolution or
+    /// sigmoid-routing nodes.
     fn record_prompt_dynamic(
         &mut self,
         scope: &Recording<'_>,
@@ -1710,18 +1711,29 @@ impl BatchBuilder<'_> {
             .inputs
             .iter()
             .any(|id| self.weights.constants.contains_key(id));
-        if !dynamic {
-            return Ok(false);
-        }
+        // Sequence operators may read learned constants (a bias bank, sinks, taps, a routing
+        // correction) after their data rows; the data rows decide.
+        let rows_dynamic = node
+            .inputs
+            .first()
+            .is_some_and(|id| !self.weights.constants.contains_key(id));
         match node.op {
-            TensorOp::Rope { .. } => {
+            TensorOp::Rope { .. } if dynamic => {
                 let (metadata, mode) = prefill_rotary
                     .map_or((prefill_info, CaptureMode::Prefill), |rotary| {
                         (rotary, CaptureMode::PrefillRotary)
                     });
                 self.record_prompt_sequence(scope, node, arena, metadata, mode)?;
             }
-            TensorOp::Attention { .. } => {
+            // One launch takes the chunk's rows under `[base, count, offset]`: attention appends
+            // and attends every real row, a convolution carries its history through the chunk,
+            // and sigmoid routing sends padding rows to no expert.
+            TensorOp::Attention { .. }
+            | TensorOp::ShortConv { .. }
+            | TensorOp::MoeRoute {
+                scoring: RouteScoring::Sigmoid { .. },
+                ..
+            } if rows_dynamic => {
                 self.record_prompt_sequence(
                     scope,
                     node,
