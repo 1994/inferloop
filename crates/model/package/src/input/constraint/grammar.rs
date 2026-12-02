@@ -42,6 +42,11 @@ pub(super) fn build(
                 format!("\"<tool_call>\" payload_{index} \"</tool_call>\"")
             }
             ToolDialect::FunctionParameters => function_body(&mut rules, &parameters, name, index)?,
+            ToolDialect::InklingMessages => {
+                return Err(Error::unsupported(
+                    "constrained tool choice in the Inkling message envelope",
+                ));
+            }
         };
         let _ = writeln!(rules, "{rule}: {body}");
         calls.push(rule);

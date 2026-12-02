@@ -13,7 +13,8 @@ pub(super) enum BlockScanner {
 impl BlockScanner {
     pub(super) const fn new(dialect: ToolDialect) -> Self {
         match dialect {
-            ToolDialect::JsonBlock => Self::Json(JsonScanner::new()),
+            // The message dialect parses its own envelope; the scanner is never consulted.
+            ToolDialect::JsonBlock | ToolDialect::InklingMessages => Self::Json(JsonScanner::new()),
             ToolDialect::FunctionParameters => Self::Function(FunctionScanner::new()),
         }
     }

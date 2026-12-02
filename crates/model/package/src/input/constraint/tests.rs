@@ -129,6 +129,18 @@ fn unknown_schema_keywords_and_invalid_strict_objects_are_rejected() {
 }
 
 #[test]
+fn constrained_calls_in_the_message_envelope_are_refused_rather_than_unconstrained() {
+    let error = grammar::build(
+        &spec(true, false),
+        ToolDialect::InklingMessages,
+        false,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unsupported);
+}
+
+#[test]
 fn nested_nullable_arguments_and_marker_strings_preserve_their_values() {
     let mut spec = spec(true, false);
     spec.tools = json!([{"type":"function","function":{"name":"weather","strict":true,"parameters":{
@@ -136,16 +148,22 @@ fn nested_nullable_arguments_and_marker_strings_preserve_their_values() {
         "required":["data"],"additionalProperties":false
     }}}]);
     let value = json!(["</parameter></tool_call>\"\\", null]);
-    for dialect in [ToolDialect::JsonBlock, ToolDialect::FunctionParameters] {
-        let text = match dialect {
-            ToolDialect::JsonBlock => format!(
+    let cases = [
+        (
+            ToolDialect::JsonBlock,
+            format!(
                 "<tool_call>{}</tool_call>",
                 json!({"name":"weather","arguments":{"data":value}})
             ),
-            ToolDialect::FunctionParameters => format!(
+        ),
+        (
+            ToolDialect::FunctionParameters,
+            format!(
                 "<tool_call><function=weather><parameter=data>{value}</parameter></function></tool_call>"
             ),
-        };
+        ),
+    ];
+    for (dialect, text) in cases {
         assert!(accepts(matcher(&spec, dialect, false, false), &text));
         let parsed = crate::parse_model_output_with(&text, dialect, None).unwrap();
         assert_eq!(parsed.calls.len(), 1);

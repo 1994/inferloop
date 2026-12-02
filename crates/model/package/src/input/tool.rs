@@ -2,6 +2,7 @@
 mod block;
 mod function;
 mod json;
+mod messages;
 mod parser;
 mod types;
 pub use parser::{OutputStreamParser, assemble, parse, parse_with};

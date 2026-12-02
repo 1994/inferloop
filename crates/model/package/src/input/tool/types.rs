@@ -10,6 +10,8 @@ pub const REASONING_CLOSE: &str = "\u{3c}/think\u{3e}";
 pub const FUNCTION_MARKER: &str = "<function=";
 /// Marker delimiting one named parameter of the function-parameter dialect.
 pub const PARAMETER_MARKER: &str = "<parameter=";
+/// Marks an Inkling 2 tool-call message.
+pub const INVOKE_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 
 /// Largest number of tool calls published from one response.
 pub const MAX_TOOL_CALLS: usize = 128;
@@ -24,12 +26,18 @@ pub enum ToolDialect {
     JsonBlock,
     /// A `<function=...>` block with `<parameter=...>` children; emitted by the Qwen3.8 template.
     FunctionParameters,
+    /// Inkling 2's message envelope: thinking, text and `{"name", "args"}` tool messages between
+    /// special-token markers.
+    InklingMessages,
 }
 
 impl ToolDialect {
     /// Recognize only templates that declare one of the supported tool envelopes.
     #[must_use]
     pub fn from_template(template: &str) -> Option<Self> {
+        if template.contains(INVOKE_TOOL_JSON) {
+            return Some(Self::InklingMessages);
+        }
         if !template.contains(TOOL_CALL_OPEN) {
             return None;
         }
@@ -48,11 +56,22 @@ impl ToolDialect {
     /// format: a template that asks for `<function=...>` gets the matching parser.
     #[must_use]
     pub fn detect(template: &str) -> Self {
-        if template.contains(FUNCTION_MARKER) {
+        if template.contains(INVOKE_TOOL_JSON) {
+            Self::InklingMessages
+        } else if template.contains(FUNCTION_MARKER) {
             Self::FunctionParameters
         } else {
             Self::JsonBlock
         }
+    }
+}
+
+impl ToolDialect {
+    /// Whether replies in this dialect carry their structure in special tokens, which decoding
+    /// must keep for the parser to see (and the parser then removes).
+    #[must_use]
+    pub const fn keeps_special_tokens(self) -> bool {
+        matches!(self, Self::InklingMessages)
     }
 }
 

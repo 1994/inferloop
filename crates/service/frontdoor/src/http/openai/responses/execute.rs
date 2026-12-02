@@ -48,7 +48,7 @@ async fn respond(
         .delivery
         .run(
             tokens.len().saturating_mul(TOKEN_STAGING_BYTES),
-            move |_| assets.decode(&tokens, true),
+            move |_| assets.decode_reply(&tokens),
         )
         .await?;
     let parsed = parse_reply(
