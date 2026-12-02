@@ -26,6 +26,7 @@ use super::{
     ActivationArena, ProgramWeights,
     buffers::RowMajor,
     capture::{Capture, CaptureMode, error},
+    moe,
     narrow_kv::NarrowCaches,
     profile,
     prompt_scratch::{Partials, PromptScratch},
@@ -54,7 +55,7 @@ use infer_cuda_kernels::contract::MediaFeatureRowsPlan;
 use infer_cuda_kernels::contract::{DecodePlan, VerifyDecodeBuffers};
 use infer_cuda_kernels::contract::{EmbeddingBatchPlan, LastRowsKind, LastRowsPlan, Recording};
 use infer_cuda_kernels::runtime::{Allocation, Graph};
-use infer_ir::{DataflowGraph, StateKind, TensorNode, TensorOp, TensorStorage};
+use infer_ir::{DataflowGraph, RouteScoring, StateKind, TensorNode, TensorOp, TensorStorage};
 use infer_models::mrope::ROTARY_AXES;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -1838,8 +1839,35 @@ pub(super) fn dispatch32(node: &TensorNode, weights: &ProgramWeights) -> Dispatc
             .inputs
             .iter()
             .any(|id| weights.constants.contains_key(id)),
-        TensorOp::Norm { .. } | TensorOp::Split { .. } => !constant(0),
-        TensorOp::GatedNorm { .. } => !constant(0) && !constant(1),
+        // Block-residual operators without per-row state or positions take every row at once;
+        // their constant inputs are learned weights, not data rows.
+        TensorOp::Norm { .. }
+        | TensorOp::Split { .. }
+        | TensorOp::Softcap { .. }
+        | TensorOp::UnitNorm { .. }
+        | TensorOp::HeadClip {
+            log_scale: None, ..
+        }
+        | TensorOp::MoeRoute {
+            scoring: RouteScoring::Sigmoid { .. },
+            ..
+        } => !constant(0),
+        TensorOp::GatedNorm { .. } | TensorOp::Subtract | TensorOp::Concat => {
+            !constant(0) && !constant(1)
+        }
+        TensorOp::DepthMix { .. } => !node.inputs[1..]
+            .iter()
+            .any(|id| weights.constants.contains_key(id)),
+        // Packed banks project every routed row in one launch; the others take one row.
+        TensorOp::ExpertLinear { .. } => {
+            !constant(0)
+                && weights
+                    .expert_banks
+                    .get(&node.inputs[2])
+                    .is_some_and(|bank| {
+                        !matches!(bank.projection, moe::ExpertStorage::Projection(_))
+                    })
+        }
         _ => false,
     };
     if batched {

@@ -9,8 +9,8 @@
 )]
 use crate::contract::attention::KvBuffers;
 use crate::contract::block_residual::{
-    AttentionOperands, BiasedAttention, BlockResidual, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT,
-    MAX_HEAD_DIM, Positions, Rows, SHORT_CONV_TAPS, ShortConvOperands,
+    AttentionOperands, BiasedAttention, BlockResidual, LogGain, MAX_DEPTH_SOURCES, MAX_EXPERTS,
+    MAX_EXTENT, MAX_HEAD_DIM, Positions, Rows, SHORT_CONV_TAPS, ShortConvOperands,
 };
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::recording::{Foreign, Recording};
@@ -29,7 +29,8 @@ const THREADS: u32 = 256;
 /// One warp: the attention and clip entries run a warp per head.
 const WARP: u32 = 32;
 /// Every entry of the module.
-const ENTRIES: [&str; 11] = [
+const ENTRIES: [&str; 12] = [
+    "inkling_split_columns",
     "inkling_softcap",
     "inkling_subtract",
     "inkling_concat",
@@ -248,6 +249,42 @@ impl BlockResidual for TileBlockResidual {
         )
     }
 
+    /// Columns `offset .. offset + out.len() / rows` of each `stride`-wide row of `x`.
+    /// # Errors
+    /// Rejects a column range outside the rows.
+    fn split_columns(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        stride: usize,
+        offset: usize,
+    ) -> Result<()> {
+        if stride == 0 || !x.len().is_multiple_of(stride) {
+            return Err(Error::invalid("split operands"));
+        }
+        let rows = x.len() / stride;
+        if rows == 0 || !out.len().is_multiple_of(rows) || offset + out.len() / rows > stride {
+            return Err(Error::invalid("split column range"));
+        }
+        recording.retain(out);
+        recording.retain(x);
+        let arguments = vec![
+            Argument::buffer(out),
+            Argument::buffer(x),
+            Argument::I32(index(rows)?),
+            Argument::I32(index(stride)?),
+            Argument::I32(index(offset)?),
+            Argument::I32(index(out.len() / rows)?),
+        ];
+        self.record(
+            recording,
+            "inkling_split_columns",
+            (grid(out.len(), unit(THREADS))?, THREADS),
+            arguments,
+        )
+    }
+
     /// Each `width` group scaled to unit root mean square.
     /// # Errors
     /// Rejects operands that are not whole groups.
@@ -288,10 +325,9 @@ impl BlockResidual for TileBlockResidual {
         out: Buffer<'_, f32>,
         x: Buffer<'_, f32>,
         scale: Option<Buffer<'_, f32>>,
-        positions: Positions<'_>,
         (heads, dim): (usize, usize),
         threshold: f32,
-        log_scale: Option<(f32, f32)>,
+        log_scale: Option<LogGain<'_>>,
     ) -> Result<()> {
         let row = heads
             .checked_mul(dim)
@@ -304,20 +340,35 @@ impl BlockResidual for TileBlockResidual {
             return Err(Error::invalid("head clip operands"));
         }
         let rows = x.len() / row;
-        positions.rows.check(positions.metadata, rows)?;
+        // Only the gain reads positions; without it the metadata is not passed at all.
+        let (alpha, floor, metadata, rule) = match log_scale {
+            Some(LogGain {
+                alpha,
+                floor,
+                positions,
+            }) => {
+                positions.rows.check(positions.metadata, rows)?;
+                recording.retain(positions.metadata);
+                (
+                    alpha,
+                    floor,
+                    positions.metadata.address(),
+                    positions.rows.rule(),
+                )
+            }
+            None => (0.0, 1.0, 0, 0),
+        };
         recording.retain(out);
         recording.retain(x);
-        recording.retain(positions.metadata);
         if let Some(scale) = scale {
             recording.retain(scale);
         }
-        let (alpha, floor) = log_scale.unwrap_or((0.0, 1.0));
         let arguments = vec![
             Argument::buffer(out),
             Argument::buffer(x),
             Argument::Address(scale.map_or(0, Buffer::address)),
-            Argument::buffer(positions.metadata),
-            Argument::I32(positions.rows.rule()),
+            Argument::Address(metadata),
+            Argument::I32(rule),
             Argument::I32(index(rows)?),
             Argument::I32(index(heads)?),
             Argument::I32(index(dim)?),

@@ -213,6 +213,15 @@ __global__ void inkling_concat(
     }
 }
 
+// out[row] = x[row, offset .. offset + width) of rows `stride` wide.
+__global__ void inkling_split_columns(
+    float* out, const float* x, int rows, int stride, int offset, int width) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows * width) {
+        out[i] = x[static_cast<int64_t>(i / width) * stride + offset + i % width];
+    }
+}
+
 // One block per `width` group: x / sqrt(mean(x^2) + epsilon).
 __global__ void inkling_unit_norm(float* out, const float* x, int width, float epsilon) {
     __shared__ float shared[WARP];

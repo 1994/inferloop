@@ -264,8 +264,36 @@
         "inkling_short_conv",
         "inkling_sigmoid_route",
         "inkling_softcap",
+        "inkling_split_columns",
         "inkling_subtract",
         "inkling_unit_norm"
+      ],
+      "profile": "canonical-f32",
+      "rebuild_scope": "complete-ptx",
+      "arguments": [
+        "--ptx",
+        "-arch=compute_120",
+        "-O3",
+        "--fmad=false",
+        "--ftz=false",
+        "--prec-div=true",
+        "--prec-sqrt=true"
+      ]
+    },
+    {
+      "name": "expert-ops",
+      "builder": "nvcc",
+      "nvcc_version": "13.5.37",
+      "source": "expert_ops.cu",
+      "ptx": "expert-ops-sm120.ptx",
+      "target": "sm_120",
+      "symbols": [
+        "expert_major_mxfp8",
+        "expert_major_nvfp4",
+        "expert_major_q8_0",
+        "expert_mxfp8",
+        "expert_nvfp4",
+        "expert_q8_0"
       ],
       "profile": "canonical-f32",
       "rebuild_scope": "complete-ptx",

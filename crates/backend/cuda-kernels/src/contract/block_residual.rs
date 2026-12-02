@@ -64,6 +64,15 @@ pub struct Positions<'a> {
     pub rows: Rows,
 }
 
+/// The log-position gain `1 + alpha * ln(max((position + 1) / floor, 1))` and the positions of
+/// the rows it scales.
+#[derive(Clone, Copy, Debug)]
+pub struct LogGain<'a> {
+    pub alpha: f32,
+    pub floor: f32,
+    pub positions: Positions<'a>,
+}
+
 /// Attention geometry and the relative bias of one node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BiasedAttention {
@@ -151,6 +160,20 @@ pub trait BlockResidual: Send + Sync {
         Err(unsupported("BlockResidual::concat"))
     }
 
+    /// Columns `offset .. offset + out.len() / rows` of each `stride`-wide row of `x`.
+    /// # Errors
+    /// Rejects a column range outside the rows.
+    fn split_columns(
+        &self,
+        _recording: &Recording<'_>,
+        _out: Buffer<'_, f32>,
+        _x: Buffer<'_, f32>,
+        _stride: usize,
+        _offset: usize,
+    ) -> Result<()> {
+        Err(unsupported("BlockResidual::split_columns"))
+    }
+
     /// Each `width` group scaled to unit root mean square.
     /// # Errors
     /// Rejects operands that are not whole groups.
@@ -166,7 +189,7 @@ pub trait BlockResidual: Send + Sync {
     }
 
     /// Per-head L2 clip of `[rows, heads, dim]`, after an optional `[heads, dim]` scale, with an
-    /// optional log-position gain `(alpha, floor)`.
+    /// optional log-position gain.
     /// # Errors
     /// Rejects operands that disagree with the geometry or metadata that misses rows.
     #[expect(
@@ -179,10 +202,9 @@ pub trait BlockResidual: Send + Sync {
         _out: Buffer<'_, f32>,
         _x: Buffer<'_, f32>,
         _scale: Option<Buffer<'_, f32>>,
-        _positions: Positions<'_>,
         (_heads, _dim): (usize, usize),
         _threshold: f32,
-        _log_scale: Option<(f32, f32)>,
+        _log_scale: Option<LogGain<'_>>,
     ) -> Result<()> {
         Err(unsupported("BlockResidual::head_clip"))
     }

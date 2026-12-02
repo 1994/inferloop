@@ -5,8 +5,8 @@ use crate::resident::capture::error;
 use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    AttentionOperands, BiasedAttention, BlockResidual, Kernels, KvBuffers, KvCache, Positions,
-    Recording, Rows, ShortConvOperands,
+    AttentionOperands, BiasedAttention, BlockResidual, Kernels, KvBuffers, KvCache, LogGain,
+    Positions, Recording, Rows, ShortConvOperands,
 };
 use infer_ir::{LogScale, RelativeBias, RouteScoring, TensorOp};
 use infer_reference_ops::reference_operation;
@@ -166,10 +166,13 @@ fn head_clip_reads_each_rows_position() -> Result<()> {
                 buffer(&out)?,
                 buffer(&xs)?,
                 Some(buffer(&ss)?),
-                positions,
                 (heads, dim),
                 8.0,
-                Some((log.alpha, log.floor)),
+                Some(LogGain {
+                    alpha: log.alpha,
+                    floor: log.floor,
+                    positions,
+                }),
             )
             .map_err(error)
     })?;

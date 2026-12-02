@@ -75,6 +75,9 @@ pub(super) struct Capture<'a> {
     pub mode: CaptureMode,
 }
 
+/// Narrowest split part the tiled split kernel takes.
+const TILED_SPLIT_WIDTH: usize = 32;
+
 pub(super) fn error(message: impl Display) -> Error {
     device_error(message)
 }
@@ -295,10 +298,14 @@ impl Capture<'_> {
             TensorOp::GatedNorm { head_dim, epsilon } => {
                 self.norm(node, output, *head_dim, *epsilon, 0.0, true)?;
             }
-            TensorOp::Split { widths, .. } => {
-                let plan = split_plan(widths, part, output.len())?;
-                self.record_split(node, buffer(output)?, &plan)?;
-            }
+            TensorOp::Split { widths, .. } => match split_plan(widths, part, output.len()) {
+                Ok(plan) if plan.width >= TILED_SPLIT_WIDTH => {
+                    self.record_split(node, buffer(output)?, &plan)?;
+                }
+                // Parts off a power-of-two grid, or too narrow for a tile, copy their columns
+                // directly: a one-column tile per row left interleaved gate/up splits launch-bound.
+                _ => self.record_split_columns(node, output, widths, part)?,
+            },
             TensorOp::Rope { .. } => {
                 self.record_rope(node, output)?;
             }
@@ -332,6 +339,28 @@ impl Capture<'_> {
                 op,
                 buffer(output)?,
                 self.input_buffer(node.inputs[0])?,
+            )
+            .map_err(error)
+    }
+
+    fn record_split_columns(
+        &self,
+        node: &TensorNode,
+        output: &SlotMemory,
+        widths: &[usize],
+        part: usize,
+    ) -> Result<()> {
+        let stride: usize = widths.iter().sum();
+        let offset: usize = widths[..part].iter().sum();
+        self.weights
+            .kernels
+            .block_residual
+            .split_columns(
+                self.scope,
+                buffer(output)?,
+                self.input_buffer(node.inputs[0])?,
+                stride,
+                offset,
             )
             .map_err(error)
     }

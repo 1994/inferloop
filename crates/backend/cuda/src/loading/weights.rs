@@ -8,9 +8,11 @@ use crate::mlp::{Matrix, ProjectionWeight};
 use crate::nvfp4::to_bf16;
 use crate::{device::CudaDevice, strategy::LinearTiling};
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::GROUPED_INT_TILE_ROWS;
 use infer_cuda_kernels::runtime::bf16;
 use infer_cuda_kernels::runtime::{f4e2m1fnx2, f8e4m3fn};
 use infer_ir::DType;
+use infer_ir::GROUPED_INT_SPAN;
 use infer_models::{
     DeviceWeight, QuantizedPackage, WeightEncoding, WeightSource, WeightView, convert_float_bytes,
 };
@@ -172,6 +174,9 @@ impl ProjectionWeight {
             }
             WeightEncoding::Nvfp4 => Self::load_nvfp4(device, package, weight),
             WeightEncoding::GroupedInt(_) => Self::load_grouped_int(device, package, weight),
+            WeightEncoding::Nvfp4Amax | WeightEncoding::Mxfp8 => Err(Error::unsupported(
+                "weight-only NVFP4 and MXFP8 bind as expert banks, not projections",
+            )),
             WeightEncoding::Fp8Block => {
                 let values = codes(package, weight.data())?;
                 let shape = weight.shape();
@@ -269,11 +274,13 @@ impl ProjectionWeight {
                     device.runtime().upload(scaling)?,
                 ))
             }
-            WeightEncoding::Nvfp4 | WeightEncoding::Fp8Block | WeightEncoding::GroupedInt(_) => {
-                Err(Error::unsupported(
-                    "padded CUDA attention heads need dense or per-channel FP8 projections",
-                ))
-            }
+            WeightEncoding::Nvfp4
+            | WeightEncoding::Fp8Block
+            | WeightEncoding::GroupedInt(_)
+            | WeightEncoding::Nvfp4Amax
+            | WeightEncoding::Mxfp8 => Err(Error::unsupported(
+                "padded CUDA attention heads need dense or per-channel FP8 projections",
+            )),
         }
     }
 
@@ -289,6 +296,24 @@ impl ProjectionWeight {
         let [rows, columns] = shape.as_slice() else {
             return Err(Error::invalid("grouped-int weight must be a matrix"));
         };
+        if !rows.is_multiple_of(GROUPED_INT_TILE_ROWS) || !columns.is_multiple_of(GROUPED_INT_SPAN)
+        {
+            // Off the tile grid (a 24-row sink projection): decode once and project in BF16.
+            if data
+                .view
+                .as_ref()
+                .is_some_and(|view| view.element_offset != 0)
+            {
+                return Err(Error::unsupported("grouped-int view past the first row"));
+            }
+            let mut values = package
+                .decoded(&data.name)?
+                .ok_or_else(|| Error::unsupported("grouped-int matrix off the tile grid"))?;
+            // A view of the leading rows (a padded vocabulary) keeps only those.
+            values.truncate(rows * columns);
+            let values = values.into_iter().map(bf16::from_f32).collect();
+            return Ok(Self::Dense(Matrix::upload(device, values, &shape)?));
+        }
         let raw = package.read(data, STAGING)?;
         let layout = GroupedIntTiled::from_blocks(*format, *rows, *columns, &raw)
             .map_err(|error| Error::invalid(format!("{}: {error}", data.name)))?;

@@ -68,7 +68,7 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 | K2 IR 与 CPU 参考 | 第 2 节的新算子/扩展字段，backend 显式拒绝，CPU 参考算子 | 算子 golden（`tools/fixtures/export-inkling-operators.py`：Transformers 模块、随机参数、逐 token）在 CPU 参考上通过；现有模型的图与输出不变 |
 | K3 拓扑 | provider 生成 48 次层应用的完整图（BF16/F32 权重，专家暂用参考路径） | 图在真实权重上逐节点执行（`tools/fixtures/check-dataflow-graph.py`，NVFP4/MXFP8 专家按需反量化），与 llama.cpp `Q8_0` 的 greedy token 一致（K3：5 个提示各 8/8） |
 | K4 CUDA 算子 | 相对偏置 + sink 注意力（prefill、decode、分页、滑窗）、DepthMix、HeadClip、动态卷积、Softcap、sigmoid 选路 | 各 kernel 对独立参考通过，含尾块、窗口边界与 sink（K4：`kernels/inkling-ops` 手写 CUDA C，5 组设备测试对 `infer-reference-ops`）；缩小模型 `examples/inkling2-tiny` 在 CUDA 的 decode、prefill32、verification3 上对 Transformers golden 通过（最大绝对误差 1.7e-4） |
-| K5 量化与服务 | NVFP4 专家、MXFP8 专家、状态报价、prefix 兼容性 | 端到端 logits 对 llama.cpp `Q8_0` 与 HF 参考在声明容差内，64 token greedy 一致；C1/C8 服务稳定、资源报价与实际分配一致 |
+| K5 量化与服务 | NVFP4 专家、MXFP8 专家、状态报价、prefix 兼容性 | 端到端 logits 对 llama.cpp `Q8_0` 与 HF 参考在声明容差内，64 token greedy 一致；C1/C8 服务稳定、资源报价与实际分配一致（K5 第一步：modelopt 包与 NVFP4/MXFP8/Q8_0 专家库上 CUDA，HF 与 GGUF 两种制品在 CUDA 上对 llama.cpp greedy 各 5×16/16；服务、报价与性能为后续） |
 | K6 GGUF | `inkling2_loop` 适配器：配置合成与张量名映射 | 同一提示在 HF 与 GGUF 制品上走同一条执行路径；GGUF `Q8_0` 对 llama.cpp 对照通过（K6 宿主侧：704 个张量全部映射、6800 个槽全部绑定；同一 `Q8_0` 权重上逐节点执行与 llama.cpp greedy 5×8/8；分词与 llama.cpp 5/5、与 HF 3/3） |
 | K7 扩展 | 视觉塔、MTP 草稿 | 各自单列方案 |
 
@@ -97,3 +97,6 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 | GGUF 分词器把 Qwen 的 NFC 归一化和合并规则当成所有 BPE 的默认 | GGUF 平台的隐含假设 | 预分词器按 `tokenizer.ggml.pre` 带出切分、是否 NFC、`ignore_merges`；`inkling2` 用 GPT-4o 切分、无归一化、忽略合并（K6） |
 | `open_auto` 遇到同目录 mmproj 一律附加，不接受视觉的架构因此打不开 | 平台行为过宽 | 只在架构接受视觉时附加，否则按纯文本打开；显式 `open_with_vision` 仍然拒绝（K6） |
 | 新算子在 CUDA 的接入点：capture 分发、状态记录、checkpoint、MoE 选路、校验与 registry | 归属正确（backend） | 新增 `capture_block_residual.rs` 一处承载；池化 decode 不改 `dispatch32`，未知算子本来就走逐 lane 的 Row 路径；模式不提供逐行元数据的捕获（Batched/PrefillRotary）显式拒绝（K4） |
+| modelopt 包（`hf_quant_config.json` 的 `parameter_groups`）在读图之前就被拒绝 | 包层缺口 | 按张量组解析编码（cast / NVFP4 amax-denominator / MXFP8）；专家库按声明编码绑定逐专家视图；新编码 `Nvfp4Amax`、`Mxfp8` 只作专家库，投影路径显式拒绝（K5） |
+| CUDA 专家库只有 BF16 与 FP8；NVFP4 转 FP8 块虽然精确，但 Inkling 放不进 32 GB | 后端缺口 | `ExpertWeight` 增加 NVFP4（只权重）、MXFP8、`Q8_0`，`expert-ops` 手写核按存储格式直接读；`ExpertBank` 用自己的 `ExpertStorage`，不影响稠密投影（K5） |
+| GGUF 的非整瓦片小矩阵（24 行 sink 投影）、填充词表的 `Q8_0` 嵌入与 unembed | 后端缺口 | 不在 16 行瓦片上的 grouped-int 矩阵解码成 BF16 稠密投影；量化嵌入解码后取视图的前导行；非 2 的幂的 Split 走通用列拷贝核（K5） |
