@@ -11,8 +11,8 @@
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "b41e93a8e4d32c401f458a69d7c7b195685fe6b87d3f0196fb911a816f979e0d",
-  "ptx_sha256": "9613321431344431e02d4b1071894e9a335c489f64e9742a7a61a41f2759629b",
+  "source_sha256": "666402caeb3cc6037253f89cdae9689153563878bf6be0bf6dcafab5b4dbc5f9",
+  "ptx_sha256": "05c180c7fadc7b18cf272da17c03a652ce100315f82b48f6781e56a85b7f65e9",
   "numeric_evidence": "crates/backend/cuda/src/resident/moe/packed_tests.rs against an F64 dequantized reference",
   "contract": "Routed expert projections over weight-only NVFP4 (E2M1 codes, E4M3 scale per 16, F32 factor per expert), MXFP8 (E4M3, UE8M0 per 32) and Q8_0 (F16 scale per 32 int8) banks; F32 activations and accumulation; one warp per output"
 }

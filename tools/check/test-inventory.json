@@ -93,7 +93,7 @@
     "package": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 174,
+      "src_near": 175,
       "tests": 50
     },
     "quality": {
@@ -332,11 +332,11 @@
     }
   ],
   "totals": {
-    "all": 1467,
+    "all": 1468,
     "benches": 0,
-    "src": 1137,
+    "src": 1138,
     "src_inline": 0,
-    "src_near": 1137,
+    "src_near": 1138,
     "tests": 330
   }
 }

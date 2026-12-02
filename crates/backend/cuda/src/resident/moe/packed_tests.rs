@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 /// Experts, active experts, rows and input columns of every case.
 const SHAPE: (usize, usize, usize, usize) = (4, 2, 48, 128);
-/// Tokens of every case.
-const TOKENS: usize = 3;
+/// Tokens of the cases: few routed rows (one warp per output) and many (expert-major).
+const TOKENS: [usize; 2] = [3, 40];
 /// F32 accumulation against F64: relative to the largest output, floored at one.
 const TOLERANCE: f64 = 1e-4;
 const E2M1: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -145,13 +145,20 @@ fn upload<T: DType>(device: &CudaDevice, values: Vec<T>) -> Result<Arc<Tensor<T>
 fn packed_expert_banks_match_the_dequantized_reference() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
+    for tokens in TOKENS {
+        check(&device, tokens)?;
+    }
+    Ok(())
+}
+
+fn check(device: &CudaDevice, tokens: usize) -> Result<()> {
     let kernels = device.kernels();
     let (experts, active, rows, input) = SHAPE;
-    let x: Vec<f32> = (0..TOKENS * input)
+    let x: Vec<f32> = (0..tokens * input)
         .map(|i| f32::from(u8::try_from(i % 23).unwrap_or(0)) / 11.0 - 1.0)
         .collect();
     // Ids then weights per token; the weights are unused by the projection.
-    let routes: Vec<f32> = (0..TOKENS)
+    let routes: Vec<f32> = (0..tokens)
         .flat_map(|t| {
             [
                 f32::from(u8::try_from((t + 1) % experts).unwrap_or(0)),
@@ -162,22 +169,22 @@ fn packed_expert_banks_match_the_dequantized_reference() -> Result<()> {
         })
         .collect();
     for bank in banks() {
-        let xs = upload(&device, x.clone())?;
-        let rs = upload(&device, routes.clone())?;
-        let out = upload(&device, vec![f32::NAN; TOKENS * active * rows])?;
+        let xs = upload(device, x.clone())?;
+        let rs = upload(device, routes.clone())?;
+        let out = upload(device, vec![f32::NAN; tokens * active * rows])?;
         let tensors: Vec<Arc<Tensor<u8>>> = match &bank {
             Bank::Nvfp4 { codes, scales, .. } => vec![
-                upload(&device, codes.clone())?,
-                upload(&device, scales.clone())?,
+                upload(device, codes.clone())?,
+                upload(device, scales.clone())?,
             ],
             Bank::Mxfp8 { weight, scales } => vec![
-                upload(&device, weight.clone())?,
-                upload(&device, scales.clone())?,
+                upload(device, weight.clone())?,
+                upload(device, scales.clone())?,
             ],
-            Bank::Q8 { blocks } => vec![upload(&device, blocks.clone())?],
+            Bank::Q8 { blocks } => vec![upload(device, blocks.clone())?],
         };
         let factors = match &bank {
-            Bank::Nvfp4 { factors, .. } => Some(upload(&device, factors.clone())?),
+            Bank::Nvfp4 { factors, .. } => Some(upload(device, factors.clone())?),
             _ => None,
         };
         let graph = device.tile().capture(|scope| {
@@ -220,7 +227,7 @@ fn packed_expert_banks_match_the_dequantized_reference() -> Result<()> {
             .map_err(device_error)?;
         let actual = device.read_borrowed(&out)?;
         let mut expected = Vec::with_capacity(actual.len());
-        for token in 0..TOKENS {
+        for token in 0..tokens {
             for rank in 0..active {
                 let expert = (token + if rank == 0 { 1 } else { 3 }) % experts;
                 for row in 0..rows {
