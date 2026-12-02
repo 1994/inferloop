@@ -10,8 +10,8 @@ use crate::device::pack_affine;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_ir::AffineFormat;
-use infer_ir::{DataflowGraph, ModelIr, TensorStorage};
-use infer_kernel_api::abi::StorageEncoding;
+use infer_ir::{DataflowGraph, ModelIr, TensorOp, TensorStorage};
+use infer_kernel_api::abi::{EXPERT_BANK_SLOT, StorageEncoding};
 use infer_model_recipes::decoder::lower;
 use infer_models::{
     DeviceWeight, HostTensor, LoadOptions, ModelPackage, QuantizedPackage, TensorDtype,
@@ -305,9 +305,10 @@ impl MetalBackend {
         model: ModelIr,
         graph: DataflowGraph,
         gpu: MetalDevice,
-        weights: ResidentWeights,
+        mut weights: ResidentWeights,
         config: MetalConfig,
     ) -> Result<Self> {
+        bank_experts(&gpu, &graph, &mut weights)?;
         preflight(&gpu, &graph, weights.plan.resident_bytes, &config)?;
         let sizes = scratch_layout(&graph, config.prefill_chunk_tokens)?;
         let scratch_bytes = sizes.iter().try_fold(0u64, |n, size| {
@@ -566,4 +567,54 @@ fn affine_blocks(
         )));
     }
     Ok(blocks)
+}
+
+/// Concatenates each expert projection's expert matrices into one bank, stored under its first
+/// expert's id; the other experts' buffers are released. Idempotent: an already-banked node (its
+/// other experts absent) is left as is.
+fn bank_experts(
+    gpu: &MetalDevice,
+    graph: &DataflowGraph,
+    weights: &mut ResidentWeights,
+) -> Result<()> {
+    for node in &graph.nodes {
+        if !matches!(node.op, TensorOp::ExpertLinear { .. }) {
+            continue;
+        }
+        let Some((first, rest)) = node
+            .inputs
+            .get(EXPERT_BANK_SLOT..)
+            .and_then(<[TensorId]>::split_first)
+        else {
+            return Err(Error::invalid("expert projection without experts"));
+        };
+        if rest.iter().all(|id| !weights.buffers.contains_key(id)) {
+            continue;
+        }
+        let encoding = weights.formats.get(first).copied().unwrap_or_default();
+        if rest
+            .iter()
+            .any(|id| weights.formats.get(id).copied().unwrap_or_default() != encoding)
+        {
+            return Err(Error::unsupported(
+                "Metal expert banks need one storage encoding",
+            ));
+        }
+        let parts = node.inputs[EXPERT_BANK_SLOT..]
+            .iter()
+            .map(|id| {
+                weights
+                    .buffers
+                    .get(id)
+                    .map(|buffer| &**buffer)
+                    .ok_or_else(|| Error::invariant("expert weight missing"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bank = gpu.concatenate(&parts)?;
+        for id in rest {
+            weights.buffers.remove(id);
+        }
+        weights.buffers.insert(*first, bank);
+    }
+    Ok(())
 }

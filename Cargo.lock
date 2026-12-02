@@ -1668,6 +1668,7 @@ dependencies = [
  "infer-model-recipes",
  "infer-models",
  "infer-quality",
+ "infer-reference-ops",
  "infer-runtime",
  "infer-spi",
  "infer-state",

@@ -4,7 +4,7 @@ use infer_core::*;
 use infer_ir::*;
 use infer_kernel_api::KernelRegistry;
 use infer_model_recipes::decoder::lower;
-use infer_models::ModelPackage;
+use infer_models::{ModelPackage, QuantizedPackage};
 use infer_spi::BackendProvider;
 use std::error::Error;
 use std::fs::read;
@@ -124,6 +124,11 @@ fn check_prefix(
         assert!(metric.passed, "{name} {label}: {metric:?}");
     }
     let probes = backend.drain_layer_probes();
+    if prefix.get("layers").is_none() {
+        // Goldens without per-layer hidden states compare only logits and final hidden states.
+        assert!(probes.is_empty());
+        return Ok(());
+    }
     assert_eq!(probes.len(), model.mixers.len());
     for probe in probes {
         let expected: Vec<f32> =
@@ -132,4 +137,42 @@ fn check_prefix(
         assert!(metric.passed, "{name} layer {}: {metric:?}", probe.layer);
     }
     Ok(())
+}
+
+#[test]
+fn actual_metal_gpu_matches_official_hidden_logits_for_moe_configs() {
+    if !MetalBackend::available() {
+        eprintln!("No Metal device; GPU test skipped");
+        return;
+    }
+    for name in ["qwen-moe-tiny", "qwen-next-moe-tiny"] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../examples")
+            .join(name);
+        let golden: serde_json::Value =
+            serde_json::from_slice(&read(root.join("golden.json")).unwrap()).unwrap();
+        let mut package = QuantizedPackage::open(&root, ModelId::new(1).unwrap()).unwrap();
+        let mut backend =
+            MetalBackend::from_quantized(&mut package, MetalConfig::default()).unwrap();
+        let model = backend.model().clone();
+        let mut registry = KernelRegistry::default();
+        registry.register(&MetalKernels).unwrap();
+        let program = infer_compiler::compile(
+            ProgramId::new(1).unwrap(),
+            infer_compiler::lower(&model, lower(&model).unwrap(), PrecisionPlan::f32()).unwrap(),
+            &registry,
+            &backend.capabilities(),
+            1 << 20,
+        )
+        .unwrap();
+        let state = StateId::new(1).unwrap();
+        backend.reserve_state(state, 32).unwrap();
+        let prefixes = golden["prefixes"].as_array().unwrap();
+        assert!(!prefixes.is_empty(), "{name} golden has no prefixes");
+        for prefix in prefixes {
+            check_prefix(&mut backend, &program, &model, state, prefix, name).unwrap();
+        }
+        backend.release_state(state).unwrap();
+        assert_eq!(backend.inspect().allocated_bytes, 0);
+    }
 }

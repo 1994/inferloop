@@ -1,9 +1,12 @@
 //! Lowering one dataflow node to its kernel parameter blocks.
 use super::{
-    AttentionArgs, BinaryArgs, BinaryFunction, ConvArgs, DeltaArgs, EmbeddingArgs, GatedNormArgs,
-    KvAppendArgs, LinearArgs, NormArgs, RopeArgs, SplitArgs, StorageEncoding, UnaryArgs,
-    UnaryFunction,
+    AttentionArgs, BinaryArgs, BinaryFunction, ConvArgs, DeltaArgs, EmbeddingArgs,
+    ExpertLinearArgs, GatedNormArgs, KvAppendArgs, LinearArgs, MoeCombineArgs, MoeRouteArgs,
+    NormArgs, RopeArgs, ScaleArgs, SplitArgs, StorageEncoding, UnaryArgs, UnaryFunction,
 };
+
+/// The bound slot of an expert projection's bank (after the activation and the routes).
+pub const EXPERT_BANK_SLOT: usize = 2;
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{TensorNode, TensorOp, TensorSpec};
 use std::collections::BTreeMap;
@@ -36,6 +39,11 @@ pub enum NodeArgs {
     GatedNorm(GatedNormArgs),
     Unary(UnaryArgs),
     Binary(BinaryArgs),
+    MoeRoute(MoeRouteArgs),
+    /// Binds three slots: activation, routes, expert bank.
+    ExpertLinear(ExpertLinearArgs),
+    MoeCombine(MoeCombineArgs),
+    Scale(ScaleArgs),
 }
 
 fn word(value: usize) -> Result<u32> {
@@ -52,8 +60,10 @@ fn elements(specs: &BTreeMap<TensorId, TensorSpec>, id: Option<&TensorId>) -> Re
 impl NodeArgs {
     /// Lowers `node` to the parameter blocks its kernels read.
     ///
-    /// `specs` gives every tensor's per-token shape, `storage` the stored encoding of each node
-    /// input in order, and `pages` the KV pool an attention node addresses.
+    /// `specs` gives every tensor's per-token shape, `storage` the stored encoding of each bound
+    /// input slot in order, and `pages` the KV pool an attention node addresses. An expert
+    /// projection binds three slots (activation, routes, expert bank), so its `storage` has three
+    /// entries whatever its expert count.
     ///
     /// # Errors
     /// Returns an unsupported error for operators without a dense kernel ABI, grouped storage in
@@ -68,6 +78,7 @@ impl NodeArgs {
         let matrix_input = match node.op {
             TensorOp::Embedding => Some(0),
             TensorOp::Linear => Some(1),
+            TensorOp::ExpertLinear { .. } => Some(EXPERT_BANK_SLOT),
             _ => None,
         };
         if storage
@@ -150,13 +161,55 @@ impl NodeArgs {
             TensorOp::MoeRoute { .. }
             | TensorOp::ExpertLinear { .. }
             | TensorOp::MoeCombine { .. }
-            | TensorOp::Scale
-            | TensorOp::MediaFeature { .. } => {
+            | TensorOp::Scale => Self::moe(&node.op, width, encodings, storage.len())?,
+            TensorOp::MediaFeature { .. } => {
                 return Err(Error::unsupported(format!(
                     "no dense kernel ABI for {:?}",
                     node.op.operation(false)
                 )));
             }
+        })
+    }
+
+    /// Lowers the mixture-of-experts operators; `bound` is the number of bound input slots.
+    fn moe(op: &TensorOp, width: u32, encodings: u32, bound: usize) -> Result<Self> {
+        Ok(match op {
+            TensorOp::MoeRoute {
+                experts,
+                active,
+                normalize,
+            } => Self::MoeRoute(MoeRouteArgs {
+                experts: word(*experts)?,
+                active: word(*active)?,
+                normalize: u32::from(*normalize),
+            }),
+            TensorOp::ExpertLinear {
+                experts,
+                active,
+                input,
+                output,
+                routed_input,
+            } => {
+                if bound != EXPERT_BANK_SLOT + 1 {
+                    return Err(Error::invalid(
+                        "an expert projection binds activation, routes and one expert bank",
+                    ));
+                }
+                Self::ExpertLinear(ExpertLinearArgs {
+                    inputs: word(*input)?,
+                    outputs: word(*output)?,
+                    experts: word(*experts)?,
+                    active: word(*active)?,
+                    routed: u32::from(*routed_input),
+                    encodings,
+                })
+            }
+            TensorOp::MoeCombine { active, hidden } => Self::MoeCombine(MoeCombineArgs {
+                active: word(*active)?,
+                hidden: word(*hidden)?,
+            }),
+            TensorOp::Scale => Self::Scale(ScaleArgs { width }),
+            _ => return Err(Error::invariant("MoE lowering of a dense operator")),
         })
     }
 

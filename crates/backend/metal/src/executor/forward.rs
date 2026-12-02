@@ -6,9 +6,10 @@ use crate::constants::{
 use crate::device::MetalDevice;
 use crate::device::{Bindings, Dispatch, Pipeline, RowOffsets};
 use infer_core::{Error, Result};
-use infer_ir::{ExecutionProgram, ExecutionTask, GroupedIntFormat, StepPlan, TensorNode};
+use infer_ir::{ExecutionProgram, ExecutionTask, GroupedIntFormat, StepPlan, TensorNode, TensorOp};
 use infer_kernel_api::abi::{
-    INPUT_SLOTS, LinearArgs, NodeArgs, PageGeometry, RowSpan, StorageEncoding,
+    EXPERT_BANK_SLOT, ExpertLinearArgs, INPUT_SLOTS, LinearArgs, NodeArgs, PageGeometry, RowSpan,
+    StorageEncoding,
 };
 use metal::Buffer;
 use std::array::from_fn;
@@ -128,7 +129,16 @@ impl MetalBackend {
     }
 
     fn prepare_node(&self, node: &TensorNode, pages: PageGeometry) -> Result<ForwardNode> {
-        if node.inputs.len() > INPUT_SLOTS || node.states.len() > 1 {
+        // An expert projection binds its activation, routes and the bank that replaced its first
+        // expert's buffer at load.
+        let bound = if matches!(node.op, TensorOp::ExpertLinear { .. }) {
+            node.inputs
+                .get(..=EXPERT_BANK_SLOT)
+                .ok_or_else(|| Error::invalid("expert projection without experts"))?
+        } else {
+            &node.inputs
+        };
+        if bound.len() > INPUT_SLOTS || node.states.len() > 1 {
             return Err(Error::unsupported("Metal forward binding capacity"));
         }
         let head = self
@@ -136,7 +146,7 @@ impl MetalBackend {
             .logits
             .is_some_and(|id| node.outputs.contains(&id));
         let inputs = from_fn(|i| {
-            node.inputs.get(i).map_or_else(
+            bound.get(i).map_or_else(
                 || self.dummy.clone(),
                 |id| {
                     self.weights
@@ -145,8 +155,7 @@ impl MetalBackend {
                 },
             )
         });
-        let storage = node
-            .inputs
+        let storage = bound
             .iter()
             .map(|id| self.weight_formats.get(id).copied().unwrap_or_default())
             .collect::<Vec<_>>();
@@ -158,7 +167,7 @@ impl MetalBackend {
             bytes(spec.elements()?)
         };
         let mut input_row_bytes = [0u64; INPUT_SLOTS];
-        for (slot, id) in input_row_bytes.iter_mut().zip(&node.inputs) {
+        for (slot, id) in input_row_bytes.iter_mut().zip(bound) {
             if !self.weights.contains_key(id) {
                 *slot = row_bytes(id)?;
             }
@@ -251,6 +260,10 @@ impl MetalBackend {
             }
             NodeArgs::Unary(a) => vec![(Pipeline::Unary, a.words().into(), a.width, 0)],
             NodeArgs::Binary(a) => vec![(Pipeline::Binary, a.words().into(), a.width, 0)],
+            NodeArgs::MoeRoute(a) => vec![(Pipeline::MoeRoute, a.words().into(), 1, 0)],
+            NodeArgs::ExpertLinear(a) => vec![expert(a)?],
+            NodeArgs::MoeCombine(a) => vec![(Pipeline::MoeCombine, a.words().into(), a.hidden, 0)],
+            NodeArgs::Scale(a) => vec![(Pipeline::Scale, a.words().into(), a.width, 0)],
         };
         let mut next_output = outputs.iter();
         plan.into_iter()
@@ -466,4 +479,28 @@ fn node_span(node: &ForwardNode, chunk: &Range<usize>) -> Result<RowSpan> {
             position,
         }
     })
+}
+
+/// The routed expert projection for its bank's storage: one threadgroup per (row, rank) and
+/// output group, like the vector GEMV.
+fn expert(args: ExpertLinearArgs) -> Result<(Pipeline, Vec<u32>, u32, u64)> {
+    let encoding = StorageEncoding::unpack(args.encodings, EXPERT_BANK_SLOT)?;
+    let aligned = block_values(encoding).unwrap_or(GEMV_VECTOR);
+    if !args.inputs.is_multiple_of(aligned) {
+        return Err(Error::unsupported(
+            "Metal expert projections need inputs in whole blocks or multiples of four",
+        ));
+    }
+    let per_group = GEMV_SIMDGROUPS * GEMV_OUTPUTS;
+    let groups = u64::from(args.outputs)
+        .div_ceil(per_group)
+        .checked_mul(u64::from(args.active))
+        .and_then(|groups| u32::try_from(groups).ok())
+        .ok_or_else(|| Error::invalid("expert group count overflow"))?;
+    Ok((
+        Pipeline::ExpertLinear(encoding),
+        args.words().into(),
+        groups,
+        GEMV_SIMDGROUPS * SIMD_LANES,
+    ))
 }

@@ -47,6 +47,7 @@ objc.workspace = true
 
 [dev-dependencies]
 infer-format.workspace = true
+infer-reference-ops.workspace = true
 infer-runtime.workspace = true
 infer-workloads.workspace = true
 infer-quality.workspace = true

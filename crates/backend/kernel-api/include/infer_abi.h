@@ -116,4 +116,24 @@ typedef struct BinaryArgs {
   infer_u32 width;
   infer_u32 function;
 } BinaryArgs;
+typedef struct MoeRouteArgs {
+  infer_u32 experts;
+  infer_u32 active;
+  infer_u32 normalize;
+} MoeRouteArgs;
+typedef struct ExpertLinearArgs {
+  infer_u32 inputs;
+  infer_u32 outputs;
+  infer_u32 experts;
+  infer_u32 active;
+  infer_u32 routed;
+  infer_u32 encodings;
+} ExpertLinearArgs;
+typedef struct MoeCombineArgs {
+  infer_u32 active;
+  infer_u32 hidden;
+} MoeCombineArgs;
+typedef struct ScaleArgs {
+  infer_u32 width;
+} ScaleArgs;
 #endif

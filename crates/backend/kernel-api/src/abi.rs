@@ -14,7 +14,7 @@ use infer_core::{Error, Result};
 use infer_ir::{AffineFormat, DType, GroupedIntFormat};
 use std::fmt::Write as _;
 
-pub use lowering::{NodeArgs, PageGeometry};
+pub use lowering::{EXPERT_BANK_SLOT, NodeArgs, PageGeometry};
 
 /// Bits one input slot's [`StorageEncoding`] occupies in a packed `encodings` word.
 pub const ENCODING_BITS: u32 = 5;
@@ -178,6 +178,39 @@ parameter_blocks! {
     BinaryArgs {
         width: u32,
         function: u32,
+    }
+    /// Top-`active` softmax routing over `experts` scores per row.
+    ///
+    /// Each row's output holds the chosen expert ids (as exact floats, best first, ties to the
+    /// lower id) then their probabilities, normalized over the chosen experts when `normalize`
+    /// is nonzero.
+    MoeRouteArgs {
+        experts: u32,
+        active: u32,
+        normalize: u32,
+    }
+    /// One projection per routed expert.
+    ///
+    /// Slot 0 binds the activation (`active` rows of `inputs` values when `routed` is nonzero,
+    /// else one shared row), slot 1 the routes, and slot 2 the expert bank: the node's `experts`
+    /// matrices of `[outputs, inputs]` concatenated in order.
+    ExpertLinearArgs {
+        inputs: u32,
+        outputs: u32,
+        experts: u32,
+        active: u32,
+        routed: u32,
+        encodings: u32,
+    }
+    /// Sum of the `active` expert rows of `hidden` values, each weighted by its route
+    /// probability.
+    MoeCombineArgs {
+        active: u32,
+        hidden: u32,
+    }
+    /// Each `width`-wide row of slot 0 times that row's single value in slot 1.
+    ScaleArgs {
+        width: u32,
     }
 }
 

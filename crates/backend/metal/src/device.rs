@@ -74,6 +74,11 @@ pub enum Pipeline {
     GatedNorm,
     Unary,
     Binary,
+    MoeRoute,
+    MoeCombine,
+    Scale,
+    /// Routed expert projection over an expert bank, by bank storage.
+    ExpertLinear(StorageEncoding),
     /// Block-quantized (GGML grouped or MLX affine) projection over one token row per
     /// threadgroup row.
     LinearBlocks(StorageEncoding),
@@ -90,7 +95,7 @@ fn block_encodings() -> impl Iterator<Item = StorageEncoding> {
         .chain(AffineFormat::ALL.into_iter().map(StorageEncoding::Affine))
 }
 impl Pipeline {
-    const DENSE: [Self; 19] = [
+    const DENSE: [Self; 22] = [
         Self::Embedding,
         Self::Linear,
         Self::LinearVectorF32,
@@ -110,6 +115,9 @@ impl Pipeline {
         Self::GatedNorm,
         Self::Unary,
         Self::Binary,
+        Self::MoeRoute,
+        Self::MoeCombine,
+        Self::Scale,
     ];
     /// Every compiled entry point, in table order.
     fn all() -> impl Iterator<Item = Self> {
@@ -126,6 +134,12 @@ impl Pipeline {
                     .into_iter()
                     .chain(block_encodings())
                     .map(Self::LinearMatrix),
+            )
+            .chain(
+                MATRIX_DENSE
+                    .into_iter()
+                    .chain(block_encodings())
+                    .map(Self::ExpertLinear),
             )
     }
     /// Position in the compiled pipeline table; resolved when a dispatch is prepared.
@@ -151,6 +165,7 @@ impl Pipeline {
                 | Self::LinearRowsF16
                 | Self::LinearBlocks(_)
                 | Self::LinearBlocksRows(_)
+                | Self::ExpertLinear(_)
                 | Self::Norm
                 | Self::GatedNorm
                 | Self::Attention
@@ -198,6 +213,12 @@ impl Pipeline {
             Self::LinearMatrix(encoding) => {
                 return Cow::Owned(format!("linear_matrix_{}", storage_label(encoding)));
             }
+            Self::ExpertLinear(encoding) => {
+                return Cow::Owned(format!("expert_{}", storage_label(encoding)));
+            }
+            Self::MoeRoute => "moe_route",
+            Self::MoeCombine => "moe_combine",
+            Self::Scale => "scale",
             Self::Embedding => "embedding",
             Self::Linear => "linear",
             Self::LinearVectorF32 => "linear_vector_f32",
@@ -707,6 +728,34 @@ impl MetalDevice {
             MTLSize::new(MMA_THREADS, 1, 1),
         );
         Ok(())
+    }
+    /// Concatenate idle resident buffers into one new buffer, in order, with a device copy.
+    ///
+    /// # Errors
+    /// Returns capacity errors for the allocation and a backend error if the copy fails.
+    pub fn concatenate(&self, parts: &[&BufferRef]) -> Result<Buffer> {
+        let total = parts.iter().try_fold(0u64, |sum, part| {
+            sum.checked_add(part.length())
+                .ok_or_else(|| Error::invalid("concatenated buffer overflow"))
+        })?;
+        let joined = self.allocate_bytes(total)?;
+        let command = self.queue.new_command_buffer();
+        let blit = command.new_blit_command_encoder();
+        let mut offset = 0;
+        for part in parts {
+            blit.copy_from_buffer(part, 0, &joined, offset, part.length());
+            offset += part.length();
+        }
+        blit.end_encoding();
+        command.commit();
+        command.wait_until_completed();
+        if command.status() != metal::MTLCommandBufferStatus::Completed {
+            return Err(Error::new(
+                ErrorCode::Backend,
+                "Metal buffer concatenation failed",
+            ));
+        }
+        Ok(joined)
     }
     /// Largest threadgroup the compiled pipeline accepts.
     pub fn max_threads(&self, pipeline: Pipeline) -> u64 {

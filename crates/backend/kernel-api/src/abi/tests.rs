@@ -219,11 +219,45 @@ fn storage_encodings_follow_input_order() -> Result<()> {
 
 #[test]
 fn operators_without_a_dense_abi_and_quantized_storage_are_rejected() -> Result<()> {
-    let (node, specs) = lowered_node(TensorOp::Scale, &[1], &[(2, 8)])?;
+    let (node, specs) = lowered_node(TensorOp::MediaFeature { index: 0 }, &[1], &[(2, 8)])?;
     assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32], PAGES).is_err());
     assert!(StorageEncoding::from_dtype(DType::Fp8E4M3).is_err());
     let grouped = StorageEncoding::Grouped(GroupedIntFormat::Q4K);
     let (node, specs) = lowered_node(TensorOp::Silu, &[1], &[(2, 8)])?;
     assert!(NodeArgs::lower(&node, &specs, &[grouped], PAGES).is_err());
+    Ok(())
+}
+
+#[test]
+fn an_expert_projection_binds_activation_routes_and_one_bank() -> Result<()> {
+    let op = TensorOp::ExpertLinear {
+        experts: 4,
+        active: 2,
+        input: 8,
+        output: 6,
+        routed_input: true,
+    };
+    let (node, specs) = lowered_node(op, &[1, 2, 3, 4, 5, 6], &[(7, 12)])?;
+    let bank = StorageEncoding::Grouped(GroupedIntFormat::Q8_0);
+    let bound = [StorageEncoding::F32, StorageEncoding::F32, bank];
+    let NodeArgs::ExpertLinear(args) = NodeArgs::lower(&node, &specs, &bound, PAGES)? else {
+        panic!("expert projection lowers to its own block");
+    };
+    assert_eq!(
+        (
+            args.inputs,
+            args.outputs,
+            args.experts,
+            args.active,
+            args.routed
+        ),
+        (8, 6, 4, 2, 1)
+    );
+    assert_eq!(
+        StorageEncoding::unpack(args.encodings, EXPERT_BANK_SLOT)?,
+        bank
+    );
+    // One storage entry per expert matrix is not a bound layout.
+    assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 6][..5], PAGES).is_err());
     Ok(())
 }
