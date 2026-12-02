@@ -36,6 +36,7 @@ fn tiled_prefill_and_decode_cover_partial_rows_columns_and_k_tiles() -> Result<(
                         dummy: &dummy,
                         page_table: &dummy,
                         tokens: &dummy,
+                        offsets: RowOffsets::default(),
                     },
                     RowSpan {
                         rows: u32::try_from(rows).map_err(|_| Error::invalid("test rows"))?,
@@ -129,6 +130,7 @@ fn grouped_projection(
             dummy: &dummy,
             page_table: &dummy,
             tokens: &dummy,
+            offsets: RowOffsets::default(),
         },
         RowSpan {
             rows: u32::try_from(rows).map_err(|_| Error::invalid("rows"))?,
@@ -170,6 +172,7 @@ fn grouped_gather(
             dummy: &dummy,
             page_table: &dummy,
             tokens: &ids,
+            offsets: RowOffsets::default(),
         },
         RowSpan {
             rows: u32::try_from(tokens.len()).map_err(|_| Error::invalid("rows"))?,

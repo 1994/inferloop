@@ -169,6 +169,20 @@ impl Pipeline {
             _ => None,
         }
     }
+    /// Whether each output row depends only on the same input row and on weights, so rows of
+    /// different sequences can share one launch. Kernels that read per-sequence tokens,
+    /// positions, page tables or recurrent state launch once per sequence.
+    pub const fn row_independent(self) -> bool {
+        !matches!(
+            self,
+            Self::Embedding
+                | Self::Rope
+                | Self::KvAppend
+                | Self::Attention
+                | Self::Conv
+                | Self::Delta
+        )
+    }
     /// Whether the kernel writes only the bound state (the KV append), not a node output.
     pub const fn writes_state_only(self) -> bool {
         matches!(self, Self::KvAppend)
@@ -281,6 +295,10 @@ impl Dispatch {
         self.matrix = Some(matrix.slot()?);
         Ok(self)
     }
+    /// The launched pipeline.
+    pub const fn pipeline(&self) -> Pipeline {
+        self.pipeline
+    }
     fn args(&self) -> &[u32] {
         &self.words[..self.len]
     }
@@ -319,6 +337,15 @@ pub struct Bindings<'a> {
     pub dummy: &'a BufferRef,
     pub page_table: &'a BufferRef,
     pub tokens: &'a BufferRef,
+    /// Byte offsets at which each input and the output are bound, so one sequence's rows of a
+    /// batched activation look like row zero to a per-sequence kernel.
+    pub offsets: RowOffsets,
+}
+/// Binding byte offsets of a launch's inputs and output.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RowOffsets {
+    pub inputs: [u64; INPUT_SLOTS],
+    pub output: u64,
 }
 impl MetalDevice {
     pub fn allocate_bytes(&self, bytes: u64) -> Result<Buffer> {
@@ -631,11 +658,15 @@ impl MetalDevice {
                         .copied()
                         .unwrap_or(bindings.dummy),
                 ),
-                0,
+                bindings.offsets.inputs[index],
             );
         }
         encoder.set_buffer(u64::from(Binding::State.slot()), Some(bindings.state), 0);
-        encoder.set_buffer(u64::from(Binding::Output.slot()), Some(bindings.output), 0);
+        encoder.set_buffer(
+            u64::from(Binding::Output.slot()),
+            Some(bindings.output),
+            bindings.offsets.output,
+        );
         encoder.set_buffer(
             u64::from(Binding::PageTable.slot()),
             Some(bindings.page_table),

@@ -2,6 +2,7 @@ use super::{MetalBackend, MetalConfig, MetalDevice, allocate_kv, bytes};
 use crate::constants::COMPLETION_POOL_SIZE;
 use crate::constants::F32_BYTES;
 use crate::constants::F32_BYTES_U64;
+use crate::constants::MAX_DECODE_BATCH;
 use crate::constants::MAX_PREFIX_ENTRIES;
 use crate::constants::MAX_TICKET_TASKS;
 use crate::constants::MIB;
@@ -63,8 +64,9 @@ pub(super) fn scratch_layout(graph: &DataflowGraph, rows: usize) -> Result<Vec<u
             .unwrap_or(0)
     ];
     for life in &graph.lifetimes {
+        // The LM head runs on the last row of a chunk, or on every row of a decode batch.
         let count = if Some(life.tensor) == graph.logits {
-            1
+            rows.min(MAX_DECODE_BATCH)
         } else {
             rows
         };

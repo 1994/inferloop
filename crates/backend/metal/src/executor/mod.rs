@@ -1,3 +1,4 @@
+mod batch;
 mod checkpoint;
 mod completion;
 mod execution;
