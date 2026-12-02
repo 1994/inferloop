@@ -37,10 +37,16 @@ regex.workspace = true
 infer-compiler.workspace = true
 
 [[example]]
+name = "config-graph"
+
+[[example]]
 name = "gguf-config"
 
 [[example]]
 name = "gguf-package"
+
+[[example]]
+name = "gguf-slots"
 
 [[example]]
 name = "gguf-vision"

@@ -83,6 +83,7 @@ impl AttentionProfile {
                 kv_heads,
                 head_dim,
                 window,
+                ..
             } = node.op
             {
                 found = true;

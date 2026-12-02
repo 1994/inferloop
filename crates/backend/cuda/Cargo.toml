@@ -136,6 +136,10 @@ name = "cuda-moe-check"
 required-features = ["cuda"]
 
 [[example]]
+name = "cuda-greedy-check"
+required-features = ["cuda"]
+
+[[example]]
 name = "cuda-resident-memory-components"
 required-features = ["cuda"]
 

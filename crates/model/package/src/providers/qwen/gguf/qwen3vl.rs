@@ -98,7 +98,12 @@ impl GgufArchitecture for Qwen3VlGguf {
         serde_json::to_vec(&config).map_err(|error| Error::invalid(error.to_string()))
     }
 
-    fn tensor(&self, tensor: &TensorSpec, layers: &LayerPlan) -> Option<MappedTensor> {
+    fn tensor(
+        &self,
+        tensor: &TensorSpec,
+        layers: &LayerPlan,
+        _text: &Metadata,
+    ) -> Option<MappedTensor> {
         let slot = match tensor.name.as_str() {
             "token_embd.weight" => "model.embed_tokens.weight".to_owned(),
             "output_norm.weight" => "model.norm.weight".to_owned(),

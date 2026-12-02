@@ -39,7 +39,7 @@
     "cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 531,
+      "src_near": 537,
       "tests": 0
     },
     "cuda-kernels": {
@@ -64,7 +64,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 14,
-      "tests": 17
+      "tests": 21
     },
     "kernel-api": {
       "benches": 0,
@@ -93,8 +93,8 @@
     "package": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 171,
-      "tests": 45
+      "src_near": 175,
+      "tests": 50
     },
     "quality": {
       "benches": 0,
@@ -305,7 +305,7 @@
     "requires GPU and INFER_ATTENTION_GATE; use make check-attention": 1,
     "requires Linux NUMA policy and move_pages query permission; make check-linux-numa": 1,
     "requires NVIDIA GPU; run under tools/bench/safe-run.sh": 6,
-    "requires a CUDA device": 15,
+    "requires a CUDA device": 21,
     "requires a CUDA device and INFER_TEST_MODEL with gated-delta layers": 3,
     "requires a CUDA device; run inside safe-run": 6,
     "requires a CUDA device; timing": 1,
@@ -332,11 +332,11 @@
     }
   ],
   "totals": {
-    "all": 1449,
+    "all": 1468,
     "benches": 0,
-    "src": 1128,
+    "src": 1138,
     "src_inline": 0,
-    "src_near": 1128,
-    "tests": 321
+    "src_near": 1138,
+    "tests": 330
   }
 }

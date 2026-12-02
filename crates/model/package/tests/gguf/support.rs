@@ -81,7 +81,7 @@ pub fn mapped(
     tensor: &TensorSpec,
 ) -> Option<MappedTensor> {
     let layers = LayerPlan::of(file, architecture.name()).expect("layer plan");
-    architecture.tensor(tensor, &layers)
+    architecture.tensor(tensor, &layers, file)
 }
 
 /// A fresh directory under the system temporary directory.

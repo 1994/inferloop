@@ -85,13 +85,15 @@ impl GgufPackage {
         let layers = LayerPlan::of(file.metadata(), architecture.name())?;
         let mut slots = BTreeMap::new();
         for tensor in &tensors {
-            let mapped = architecture.tensor(tensor, &layers).ok_or_else(|| {
-                Error::invalid(format!(
-                    "unmapped {} GGUF tensor {}",
-                    architecture.name(),
-                    tensor.name
-                ))
-            })?;
+            let mapped = architecture
+                .tensor(tensor, &layers, file.metadata())
+                .ok_or_else(|| {
+                    Error::invalid(format!(
+                        "unmapped {} GGUF tensor {}",
+                        architecture.name(),
+                        tensor.name
+                    ))
+                })?;
             if mapped.transform != ValueTransform::Identity && tensor.ty.grouped_int().is_some() {
                 return Err(Error::unsupported(format!(
                     "GGUF tensor {} needs a value transform its quantized type cannot take",
@@ -158,15 +160,19 @@ impl GgufPackage {
         Self::open_auto_in(default_registry(), path)
     }
 
-    /// Open a text package and attach a sibling `mmproj-*.gguf` when present.
+    /// Open a text package and attach a sibling `mmproj-*.gguf` when present and the text
+    /// architecture takes one; an architecture without vision support opens text-only beside it.
     /// # Errors
     /// Rejects a malformed text package or an ambiguous/malformed sibling.
     pub fn open_auto_in(registry: &ModelRegistry, path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        sibling(path).map_or_else(
-            || Self::open_in(registry, path),
-            |mmproj| Self::open_with_vision(registry, path, mmproj),
-        )
+        let text = Self::open_in(registry, path)?;
+        match sibling(path) {
+            Some(mmproj) if text.architecture.accepts_vision() => {
+                Self::open_with_vision(registry, path, mmproj)
+            }
+            _ => Ok(text),
+        }
     }
 
     /// Attached mmproj, when this package is multimodal.
@@ -217,6 +223,32 @@ impl GgufPackage {
         self.file.read_tensor(source, budget)
     }
 
+    /// Stored blocks of `elements` values starting `element_offset` values into one HF slot, for
+    /// a view such as one expert of a stacked bank or the leading rows of a padded table.
+    /// # Errors
+    /// Rejects an unknown slot, a transformed slot, a range off the type's block boundaries or
+    /// outside the slot, or a read over budget.
+    pub fn block_range(
+        &self,
+        slot: &str,
+        element_offset: u64,
+        elements: u64,
+        budget: u64,
+    ) -> Result<Vec<u8>> {
+        let header = self
+            .slots
+            .get(slot)
+            .ok_or_else(|| Error::invalid(format!("missing GGUF slot {slot}")))?;
+        if header.transform != ValueTransform::Identity {
+            return Err(Error::unsupported(format!(
+                "GGUF slot {slot} is read decoded, not as a view"
+            )));
+        }
+        let offset = header.dtype.byte_len(element_offset)?;
+        let len = header.dtype.byte_len(elements)?;
+        self.file.read_range(&header.source, offset, len, budget)
+    }
+
     /// Decode one dense slot to F32.
     /// # Errors
     /// Rejects a non-dense slot, an unknown type, or an exceeded budget.
@@ -232,7 +264,7 @@ impl GgufPackage {
             .ok_or_else(|| Error::invalid("GGUF slot shape overflow"))?;
         let mut values = vec![0.0f32; elements];
         dequantize(header.dtype, &self.blocks(slot, budget)?, &mut values)?;
-        header.transform.undo(&mut values);
+        header.transform.undo(&mut values)?;
         Ok(values)
     }
 

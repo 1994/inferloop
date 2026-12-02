@@ -1,4 +1,4 @@
-use crate::{DType, Modality};
+use crate::{DType, Modality, Topology};
 use infer_core::{Error, ModelId, Result};
 use serde::{Deserialize, Serialize};
 
@@ -182,6 +182,9 @@ pub struct ModelIr {
     /// (vision deepstack); zero for families without them.
     #[serde(default)]
     pub media_features: usize,
+    /// Wiring between layer applications beyond a plain residual stream, when the family has it.
+    #[serde(default)]
+    pub topology: Option<Topology>,
 }
 impl ModelIr {
     /// # Errors
@@ -271,6 +274,9 @@ impl ModelIr {
                 return Err(Error::invalid("invalid state requirement"));
             }
         }
-        Ok(())
+        match &self.topology {
+            Some(Topology::BlockResidual(block)) => block.validate(self.mixers.len()),
+            None => Ok(()),
+        }
     }
 }

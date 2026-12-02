@@ -1,7 +1,8 @@
 use super::*;
 use infer_core::{OpId, TensorId};
 use infer_ir::{
-    AffineFormat, GroupedIntFormat, TensorNode, TensorOp, TensorSpec, TensorStorage, ValueHeadOrder,
+    AffineFormat, GroupedIntFormat, RelativeBias, RouteScoring, TensorNode, TensorOp, TensorSpec,
+    TensorStorage, ValueHeadOrder,
 };
 use std::collections::BTreeMap;
 
@@ -138,6 +139,8 @@ fn attention_appends_one_kv_row_of_all_kv_heads() -> Result<()> {
             kv_heads: 2,
             head_dim: 16,
             window: Some(32),
+            bias: None,
+            sinks: false,
         },
         &[1, 2, 3],
         &[(4, 128)],
@@ -259,5 +262,44 @@ fn an_expert_projection_binds_activation_routes_and_one_bank() -> Result<()> {
     );
     // One storage entry per expert matrix is not a bound layout.
     assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 6][..5], PAGES).is_err());
+    Ok(())
+}
+
+#[test]
+fn attention_with_a_relative_bias_or_sinks_has_no_dense_abi() -> Result<()> {
+    for (bias, sinks) in [
+        (
+            Some(RelativeBias {
+                rank: 16,
+                extent: 1024,
+            }),
+            false,
+        ),
+        (None, true),
+    ] {
+        let op = TensorOp::Attention {
+            query_heads: 8,
+            kv_heads: 2,
+            head_dim: 16,
+            window: None,
+            bias,
+            sinks,
+        };
+        let (node, specs) = lowered_node(op, &[1, 2, 3], &[(4, 128)])?;
+        assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 3], PAGES).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn sigmoid_routing_has_no_dense_abi_yet() -> Result<()> {
+    let op = TensorOp::MoeRoute {
+        experts: 8,
+        active: 2,
+        normalize: true,
+        scoring: RouteScoring::Sigmoid { scale: 2.5 },
+    };
+    let (node, specs) = lowered_node(op, &[1, 2], &[(3, 4)])?;
+    assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 2], PAGES).is_err());
     Ok(())
 }

@@ -32,6 +32,61 @@ pub fn route(scores: &[f32], experts: usize, active: usize, normalize: bool) -> 
     Ok(output)
 }
 
+/// Added to the chosen scores' sum before renormalizing, as the model defines the route.
+const SIGMOID_NORMALIZE_EPSILON: f64 = 1e-20;
+
+/// Sigmoid routing: experts chosen by score plus correction bias, ties to the lower id, weighted by
+/// the uncorrected scores.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "Validated expert ids are bounded by the reference input length and exactly representable in F32"
+)]
+pub fn sigmoid_route(
+    inputs: &[&[f32]],
+    experts: usize,
+    active: usize,
+    normalize: bool,
+    scale: f32,
+) -> Result<Vec<f32>> {
+    let (logits, bias) = match inputs {
+        [logits, bias] => (*logits, *bias),
+        _ => return Err(Error::invalid("sigmoid routing binding")),
+    };
+    if experts != logits.len()
+        || bias.len() != experts
+        || active == 0
+        || active > experts
+        || logits.iter().chain(bias).any(|x| !x.is_finite())
+    {
+        return Err(Error::invalid("routing scores"));
+    }
+    let scores: Vec<f64> = logits
+        .iter()
+        .map(|x| 1.0 / (1.0 + (-f64::from(*x)).exp()))
+        .collect();
+    let chosen: Vec<f64> = scores
+        .iter()
+        .zip(bias)
+        .map(|(s, b)| s + f64::from(*b))
+        .collect();
+    let mut ids: Vec<_> = (0..experts).collect();
+    ids.sort_by(|a, b| chosen[*b].total_cmp(&chosen[*a]).then(a.cmp(b)));
+    let selected = &ids[..active];
+    let denominator = if normalize {
+        selected.iter().map(|id| scores[*id]).sum::<f64>() + SIGMOID_NORMALIZE_EPSILON
+    } else {
+        1.0
+    };
+    let mut output: Vec<_> = selected.iter().map(|id| *id as f32).collect();
+    output.extend(
+        selected
+            .iter()
+            .map(|id| (scores[*id] / denominator * f64::from(scale)) as f32),
+    );
+    Ok(output)
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -86,13 +141,20 @@ pub fn combine(x: &[f32], routes: &[f32], active: usize, hidden: usize) -> Resul
 }
 
 pub fn execute(op: &infer_ir::TensorOp, inputs: &[&[f32]]) -> Result<Vec<Vec<f32>>> {
-    use infer_ir::TensorOp;
+    use infer_ir::{RouteScoring, TensorOp};
     let output = match *op {
         TensorOp::MoeRoute {
             experts,
             active,
             normalize,
+            scoring: RouteScoring::Softmax,
         } => route(inputs[0], experts, active, normalize)?,
+        TensorOp::MoeRoute {
+            experts,
+            active,
+            normalize,
+            scoring: RouteScoring::Sigmoid { scale },
+        } => sigmoid_route(inputs, experts, active, normalize, scale)?,
         TensorOp::ExpertLinear {
             experts,
             active,

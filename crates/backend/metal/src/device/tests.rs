@@ -509,6 +509,7 @@ fn moe_routing_matches_the_reference_including_ties() -> Result<()> {
                     experts,
                     active,
                     normalize,
+                    scoring: infer_ir::RouteScoring::Softmax,
                 };
                 let expected = reference_operation(&op, &[scores], None, 0, 0)?.remove(0);
                 let got = &actual[row * 2 * active..][..2 * active];

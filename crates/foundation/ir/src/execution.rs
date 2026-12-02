@@ -48,6 +48,13 @@ pub enum Operation {
     MoeRoute,
     ExpertMatMul,
     MoeCombine,
+    ShortConvolution,
+    DepthMix,
+    HeadClip,
+    UnitNorm,
+    Softcap,
+    Concat,
+    Subtract,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationIr {
