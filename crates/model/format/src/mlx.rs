@@ -38,12 +38,9 @@ pub fn dequantize_affine(
     let mask = (1u32 << format.bits()) - 1;
     for (index, value) in out.iter_mut().enumerate() {
         let word = index / per_word * WORD_BYTES;
-        let packed = u32::from_le_bytes([
-            codes[word],
-            codes[word + 1],
-            codes[word + 2],
-            codes[word + 3],
-        ]);
+        let mut bytes = [0u8; WORD_BYTES];
+        bytes.copy_from_slice(&codes[word..word + WORD_BYTES]);
+        let packed = u32::from_le_bytes(bytes);
         let slot = u32::try_from(index % per_word).map_err(|_| Error::invariant("code slot"))?;
         let shift = slot * format.bits();
         #[expect(
