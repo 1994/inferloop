@@ -525,7 +525,13 @@ async fn response(
         .delivery
         .run(
             tokens.len().saturating_mul(TOKEN_STAGING_BYTES),
-            move |_| assets.decode(&tokens, true),
+            move |_| {
+                if chat {
+                    assets.decode_reply(&tokens)
+                } else {
+                    assets.decode(&tokens, true)
+                }
+            },
         )
         .await?;
     // Text is only split when the request could have produced a structured region: a declared
@@ -582,7 +588,9 @@ pub(super) fn parse_reply(
     enable_thinking: bool,
     reasoning_open: bool,
 ) -> infer_core::Result<infer_models::ParsedOutput> {
-    if policy.parses() || enable_thinking {
+    // A dialect that marks its regions with special tokens is always parsed: unparsed, its
+    // markers would reach the content.
+    if policy.parses() || enable_thinking || dialect.keeps_special_tokens() {
         let mut parser = infer_models::OutputStreamParser::new(dialect, policy.declared().cloned())
             .with_tools(policy.parses())
             .with_open_reasoning(reasoning_open);

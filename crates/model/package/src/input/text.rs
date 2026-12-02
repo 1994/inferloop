@@ -278,7 +278,24 @@ impl TextAssets {
         TextStreamDecoder {
             tokenizer: Arc::clone(&self.tokenizer),
             pending: Vec::new(),
+            skip_special: true,
         }
+    }
+    /// Create an incremental decoder for one streamed chat reply: it keeps special tokens when
+    /// the reply dialect carries its structure in them, for the reply parser to remove.
+    #[must_use]
+    pub fn reply_stream_decoder(&self) -> TextStreamDecoder {
+        TextStreamDecoder {
+            skip_special: !self.tool_dialect.keeps_special_tokens(),
+            ..self.stream_decoder()
+        }
+    }
+    /// Decode one complete chat reply for the reply parser; see [`Self::reply_stream_decoder`].
+    ///
+    /// # Errors
+    /// Returns an invalid-input error if the token count exceeds the limit or decoding fails.
+    pub fn decode_reply(&self, tokens: &[u32]) -> Result<String> {
+        self.decode(tokens, !self.tool_dialect.keeps_special_tokens())
     }
     /// # Errors
     /// Returns an invalid-input or capacity error if tokenization fails or the token limit is exceeded.
@@ -362,6 +379,7 @@ impl TextAssets {
                 ))
             },
         );
+        env.add_filter("tojson", tojson::tojson);
         let template = generation_blocks(template);
         env.add_template("chat", &template)
             .map_err(|e| Error::invalid(e.to_string()))?;
@@ -424,6 +442,7 @@ pub struct TextStreamDecoder {
     pub(super) tokenizer: Arc<Tokenizer>,
     /// Tokens whose decoded text is not yet known to be complete.
     pending: Vec<u32>,
+    skip_special: bool,
 }
 
 /// Tokens retained before an unfinished character is published anyway.
@@ -460,7 +479,7 @@ impl TextStreamDecoder {
     }
     fn decode(&self, tokens: &[u32]) -> Result<String> {
         self.tokenizer
-            .decode(tokens, true)
+            .decode(tokens, self.skip_special)
             .map_err(|e| Error::invalid(e.to_string()))
     }
 }
@@ -489,6 +508,8 @@ fn generation_blocks(template: &str) -> String {
     out.push_str(rest);
     out
 }
+
+mod tojson;
 
 #[cfg(test)]
 mod tests;

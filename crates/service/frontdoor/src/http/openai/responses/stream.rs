@@ -605,7 +605,7 @@ pub(super) fn stream(
         request: prepared.request,
         receiver: prepared.receiver,
         delivery: state.delivery.clone(),
-        decoder: Some(state.assets.stream_decoder()),
+        decoder: Some(state.assets.reply_stream_decoder()),
         parser: Some(
             OutputStreamParser::new(prepared.dialect, prepared.policy.declared().cloned())
                 .with_tools(prepared.policy.parses())

@@ -440,7 +440,11 @@ pub(super) async fn stream(
         Stream {
             receiver: prepared.receiver,
             delivery: state.delivery.clone(),
-            decoder: Some(state.assets.stream_decoder()),
+            decoder: Some(if chat {
+                state.assets.reply_stream_decoder()
+            } else {
+                state.assets.stream_decoder()
+            }),
             parser: Some(
                 OutputStreamParser::new(prepared.dialect, prepared.policy.declared().cloned())
                     .with_tools(prepared.policy.parses())
@@ -454,7 +458,10 @@ pub(super) async fn stream(
             created: prepared.created,
             chat,
             include_usage,
-            parse: chat && (prepared.policy.parses() || prepared.enable_thinking),
+            parse: chat
+                && (prepared.policy.parses()
+                    || prepared.enable_thinking
+                    || prepared.dialect.keeps_special_tokens()),
             prompt_tokens: prepared.prompt_tokens,
             completion_tokens: 0,
             call_index: 0,

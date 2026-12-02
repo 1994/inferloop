@@ -35,6 +35,12 @@ pub fn run(root: &Path) -> Result<Value> {
     let trace = match assets.tool_dialect() {
         ToolDialect::JsonBlock => r#"<tool_call>{"name":"ping","arguments":{}}</tool_call>"#,
         ToolDialect::FunctionParameters => "<tool_call><function=ping></function></tool_call>",
+        // Constrained calls in the message envelope are refused; nothing to measure.
+        ToolDialect::InklingMessages => {
+            return Err(Error::unsupported(
+                "constrained calls in the Inkling message envelope",
+            ));
+        }
     };
     let mut tokens = assets.encode(trace, false)?;
     tokens.push(
