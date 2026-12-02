@@ -1,5 +1,8 @@
 use super::*;
-use infer_kernel_api::abi::LinearArgs;
+use crate::constants::{GEMV_OUTPUTS, GEMV_SIMDGROUPS, SIMD_LANES};
+use infer_format::{dequantize, span_bytes, stored_type};
+use infer_ir::GROUPED_INT_SPAN;
+use infer_kernel_api::abi::{EmbeddingArgs, LinearArgs, StorageEncoding};
 use objc::rc::autoreleasepool;
 #[test]
 fn tiled_prefill_and_decode_cover_partial_rows_columns_and_k_tiles() -> Result<()> {
@@ -68,4 +71,185 @@ fn values(count: usize, modulus: usize) -> Result<Vec<f32>> {
             )
         })
         .collect()
+}
+
+/// Deterministic block bytes whose F16 header fields are small finite factors.
+fn grouped_blocks(format: GroupedIntFormat, rows: usize, columns: usize) -> Result<Vec<u8>> {
+    let span = span_bytes(format)?;
+    let spans = rows * columns / GROUPED_INT_SPAN;
+    let mut state = 0x9E37_79B9u32;
+    let mut bytes: Vec<u8> = (0..spans * span)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state.to_le_bytes()[3]
+        })
+        .collect();
+    // Header offsets of the F16 factor fields in each stored block.
+    let (block, fields): (usize, &[usize]) = match format {
+        GroupedIntFormat::Q4_0 | GroupedIntFormat::Q5_0 | GroupedIntFormat::Q8_0 => {
+            (span / 8, &[0])
+        }
+        GroupedIntFormat::Q4_1 | GroupedIntFormat::Q5_1 => (span / 8, &[0, 2]),
+        GroupedIntFormat::Q4K | GroupedIntFormat::Q5K => (span, &[0, 2]),
+        GroupedIntFormat::Q6K => (span, &[208]),
+    };
+    for (index, chunk) in bytes.chunks_mut(block).enumerate() {
+        for (field, at) in fields.iter().enumerate() {
+            // 0x2400..0x27FF are F16 values in [0.0156, 0.031): finite and distinct per block.
+            let half = 0x2400u16
+                + u16::try_from((index * 7 + field * 3) % 1024)
+                    .map_err(|_| Error::invalid("half"))?;
+            chunk[*at..*at + 2].copy_from_slice(&half.to_le_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
+/// One grouped projection dispatch over `rows` input rows starting at `first_row`.
+fn grouped_projection(
+    gpu: &MetalDevice,
+    dispatch: &Dispatch,
+    input: &Buffer,
+    matrix: &Buffer,
+    outputs: usize,
+    rows: usize,
+    first_row: usize,
+) -> Result<Vec<f32>> {
+    let dummy = gpu.zeros(1)?;
+    let output = gpu.zeros(rows * outputs)?;
+    let command = gpu.queue.new_command_buffer();
+    let encoder = command.new_compute_command_encoder();
+    gpu.encode(
+        encoder,
+        dispatch,
+        &Bindings {
+            inputs: &[input, matrix],
+            state: &dummy,
+            output: &output,
+            dummy: &dummy,
+            page_table: &dummy,
+            tokens: &dummy,
+        },
+        RowSpan {
+            rows: u32::try_from(rows).map_err(|_| Error::invalid("rows"))?,
+            first_row: u32::try_from(first_row).map_err(|_| Error::invalid("row"))?,
+            position: 0,
+        },
+    )?;
+    encoder.end_encoding();
+    command.commit();
+    command.wait_until_completed();
+    assert_eq!(command.status(), metal::MTLCommandBufferStatus::Completed);
+    MetalDevice::read_idle(&output, rows * outputs)
+}
+
+/// Gathers `tokens` rows of a grouped table through the embedding kernel.
+fn grouped_gather(
+    gpu: &MetalDevice,
+    format: GroupedIntFormat,
+    matrix: &Buffer,
+    width: usize,
+    tokens: &[u32],
+) -> Result<Vec<f32>> {
+    let dummy = gpu.zeros(1)?;
+    let ids = gpu.upload_indices(tokens)?;
+    let table = EmbeddingArgs {
+        width: u32::try_from(width).map_err(|_| Error::invalid("width"))?,
+        encodings: StorageEncoding::pack(&[StorageEncoding::Grouped(format)])?,
+    };
+    let gathered = gpu.zeros(tokens.len() * width)?;
+    let command = gpu.queue.new_command_buffer();
+    let encoder = command.new_compute_command_encoder();
+    gpu.encode(
+        encoder,
+        &Dispatch::new(Pipeline::Embedding, &table.words(), width)?,
+        &Bindings {
+            inputs: &[matrix],
+            state: &dummy,
+            output: &gathered,
+            dummy: &dummy,
+            page_table: &dummy,
+            tokens: &ids,
+        },
+        RowSpan {
+            rows: u32::try_from(tokens.len()).map_err(|_| Error::invalid("rows"))?,
+            first_row: 0,
+            position: 0,
+        },
+    )?;
+    encoder.end_encoding();
+    command.commit();
+    command.wait_until_completed();
+    MetalDevice::read_idle(&gathered, tokens.len() * width)
+}
+
+#[test]
+fn grouped_projections_and_embeddings_match_the_reference_decoder() -> Result<()> {
+    if Device::system_default().is_none() {
+        return Ok(());
+    }
+    autoreleasepool(|| {
+        let gpu = MetalDevice::open()?;
+        let (inputs, outputs, rows) = (512usize, 13usize, 5usize);
+        let x = values(rows * inputs, 11)?;
+        let input = gpu.upload(&x)?;
+        for format in GroupedIntFormat::ALL {
+            let blocks = grouped_blocks(format, outputs, inputs)?;
+            let mut weights = vec![0.0f32; outputs * inputs];
+            dequantize(stored_type(format), &blocks, &mut weights)?;
+            let matrix = gpu.allocate_bytes(blocks.len() as u64)?;
+            MetalDevice::write_bytes_idle(&matrix, 0, &blocks)?;
+            let args = LinearArgs {
+                inputs: u32::try_from(inputs).map_err(|_| Error::invalid("inputs"))?,
+                outputs: u32::try_from(outputs).map_err(|_| Error::invalid("outputs"))?,
+                encodings: StorageEncoding::pack(&[
+                    StorageEncoding::F32,
+                    StorageEncoding::Grouped(format),
+                ])?,
+            };
+            let per_group = usize::try_from(GEMV_SIMDGROUPS * GEMV_OUTPUTS)
+                .map_err(|_| Error::invalid("group"))?;
+            let dispatch = Dispatch::grouped(
+                Pipeline::LinearGrouped(format),
+                &args.words(),
+                outputs.div_ceil(per_group),
+                GEMV_SIMDGROUPS * SIMD_LANES,
+            )?
+            .with_columns(outputs);
+            let batched = grouped_projection(&gpu, &dispatch, &input, &matrix, outputs, rows, 0)?;
+            for row in 0..rows {
+                let single = grouped_projection(&gpu, &dispatch, &input, &matrix, outputs, 1, row)?;
+                let label = format.label();
+                assert_eq!(
+                    single,
+                    batched[row * outputs..][..outputs],
+                    "{label} row {row}: prefill and decode differ"
+                );
+                for (column, actual) in single.iter().enumerate() {
+                    let terms = (0..inputs).map(|k| {
+                        f64::from(x[row * inputs + k]) * f64::from(weights[column * inputs + k])
+                    });
+                    let expected: f64 = terms.clone().sum();
+                    let scale: f64 = terms.map(f64::abs).sum();
+                    let actual = f64::from(*actual);
+                    assert!(
+                        (actual - expected).abs() <= 1e-5 * scale.max(1.0),
+                        "{label} row {row} column {column}: {actual} vs {expected}"
+                    );
+                }
+            }
+            let tokens = [3u32, 0, 12];
+            let gathered = grouped_gather(&gpu, format, &matrix, inputs, &tokens)?;
+            for (index, token) in tokens.iter().enumerate() {
+                let token = *token as usize;
+                assert_eq!(
+                    gathered[index * inputs..][..inputs],
+                    weights[token * inputs..][..inputs],
+                    "{} embedding row {token}",
+                    format.label()
+                );
+            }
+        }
+        Ok(())
+    })
 }

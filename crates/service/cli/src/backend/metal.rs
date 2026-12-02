@@ -60,9 +60,9 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
             encoding.label()
         )));
     }
-    let mut package = infer_models::ModelPackage::open(path, ModelId::new(1)?)?;
+    let mut package = infer_models::QuantizedPackage::open(path, ModelId::new(1)?)?;
     Ok(SelectedBackend::Metal(Box::new(
-        MetalBackend::from_package(
+        MetalBackend::from_quantized(
             &mut package,
             MetalConfig {
                 memory_bytes,

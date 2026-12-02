@@ -11,13 +11,13 @@
 mod lowering;
 
 use infer_core::{Error, Result};
-use infer_ir::DType;
+use infer_ir::{DType, GroupedIntFormat};
 use std::fmt::Write as _;
 
 pub use lowering::{NodeArgs, PageGeometry};
 
 /// Bits one input slot's [`StorageEncoding`] occupies in a packed `encodings` word.
-pub const ENCODING_BITS: u32 = 2;
+pub const ENCODING_BITS: u32 = 4;
 /// Mask selecting one slot's encoding after shifting it to the low bits.
 pub const ENCODING_MASK: u32 = (1 << ENCODING_BITS) - 1;
 /// Input buffer slots a dataflow kernel can bind (`x`, `w`, `v`, `z`, `bias`).
@@ -252,19 +252,38 @@ impl Binding {
 }
 
 /// How a kernel decodes one stored input element to F32.
+///
+/// Dense encodings decode element by element; a grouped-integer encoding stores whole GGML blocks
+/// per matrix row, decoded by the kernels that read it as a matrix (projections and embeddings).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StorageEncoding {
     #[default]
     F32,
     Bf16,
     F16,
+    Grouped(GroupedIntFormat),
 }
 impl StorageEncoding {
-    const ALL: [Self; 3] = [Self::F32, Self::Bf16, Self::F16];
+    /// Codes of the dense encodings; grouped formats follow in [`GroupedIntFormat::ALL`] order.
+    const DENSE: [Self; 3] = [Self::F32, Self::Bf16, Self::F16];
+    /// Every encoding in code order.
+    fn all() -> impl Iterator<Item = Self> {
+        Self::DENSE
+            .into_iter()
+            .chain(GroupedIntFormat::ALL.into_iter().map(Self::Grouped))
+    }
     /// The encoding code kernels compare against.
     #[must_use]
-    pub const fn code(self) -> u32 {
-        self as u32
+    pub fn code(self) -> u32 {
+        Self::all()
+            .zip(0u32..)
+            .find_map(|(encoding, code)| (encoding == self).then_some(code))
+            .unwrap_or(ENCODING_MASK)
+    }
+    /// Whether elements decode independently, so any kernel can read this storage.
+    #[must_use]
+    pub const fn is_dense(self) -> bool {
+        !matches!(self, Self::Grouped(_))
     }
     /// The encoding for a stored dtype.
     ///
@@ -308,16 +327,16 @@ impl StorageEncoding {
             .and_then(|slot| slot.checked_mul(ENCODING_BITS))
             .ok_or_else(|| Error::invalid("encoding slot outside the kernel ABI input slots"))?;
         let code = encodings >> shift & ENCODING_MASK;
-        Self::ALL
-            .into_iter()
+        Self::all()
             .find(|encoding| encoding.code() == code)
             .ok_or_else(|| Error::invalid("unknown storage encoding code"))
     }
-    const fn macro_name(self) -> &'static str {
+    fn macro_name(self) -> String {
         match self {
-            Self::F32 => "INFER_ENCODING_F32",
-            Self::Bf16 => "INFER_ENCODING_BF16",
-            Self::F16 => "INFER_ENCODING_F16",
+            Self::F32 => "INFER_ENCODING_F32".into(),
+            Self::Bf16 => "INFER_ENCODING_BF16".into(),
+            Self::F16 => "INFER_ENCODING_F16".into(),
+            Self::Grouped(format) => format!("INFER_ENCODING_{}", format.label().to_uppercase()),
         }
     }
 }
@@ -383,8 +402,8 @@ pub fn header() -> String {
     }
     define(&mut out, "INFER_ENCODING_BITS", ENCODING_BITS);
     define(&mut out, "INFER_ENCODING_MASK", ENCODING_MASK);
-    for encoding in StorageEncoding::ALL {
-        define(&mut out, encoding.macro_name(), encoding.code());
+    for encoding in StorageEncoding::all() {
+        define(&mut out, &encoding.macro_name(), encoding.code());
     }
     for function in UnaryFunction::ALL {
         define(&mut out, function.macro_name(), function.code());

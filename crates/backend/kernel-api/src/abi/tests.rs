@@ -1,6 +1,8 @@
 use super::*;
 use infer_core::{OpId, TensorId};
-use infer_ir::{RelativeBias, TensorNode, TensorOp, TensorSpec, TensorStorage, ValueHeadOrder};
+use infer_ir::{
+    GroupedIntFormat, RelativeBias, TensorNode, TensorOp, TensorSpec, TensorStorage, ValueHeadOrder,
+};
 use std::collections::BTreeMap;
 
 const PAGES: PageGeometry = PageGeometry {
@@ -106,7 +108,8 @@ fn split_outputs_take_consecutive_offsets_within_each_head_group() -> Result<()>
         &[1],
         &[(2, 8), (3, 8), (4, 4)],
     )?;
-    let NodeArgs::Split(parts) = NodeArgs::lower(&node, &specs, &[DType::F32], PAGES)? else {
+    let NodeArgs::Split(parts) = NodeArgs::lower(&node, &specs, &[StorageEncoding::F32], PAGES)?
+    else {
         panic!("split lowers to split blocks");
     };
     let offsets: Vec<_> = parts
@@ -133,7 +136,7 @@ fn attention_appends_one_kv_row_of_all_kv_heads() -> Result<()> {
         &[(4, 128)],
     )?;
     let NodeArgs::Attention { append, attention } =
-        NodeArgs::lower(&node, &specs, &[DType::F32; 3], PAGES)?
+        NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 3], PAGES)?
     else {
         panic!("attention lowers to append + attention");
     };
@@ -156,7 +159,8 @@ fn delta_reads_key_heads_in_the_declared_value_order() -> Result<()> {
         &[1],
         &[(2, 24)],
     )?;
-    let NodeArgs::Delta(delta) = NodeArgs::lower(&node, &specs, &[DType::F32], PAGES)? else {
+    let NodeArgs::Delta(delta) = NodeArgs::lower(&node, &specs, &[StorageEncoding::F32], PAGES)?
+    else {
         panic!("delta lowers to delta");
     };
     assert_eq!(
@@ -167,13 +171,34 @@ fn delta_reads_key_heads_in_the_declared_value_order() -> Result<()> {
 }
 
 #[test]
+fn a_grouped_projection_weight_lowers_and_keeps_its_format() -> Result<()> {
+    let (node, mut specs) = lowered_node(TensorOp::Linear, &[1, 2], &[(3, 8)])?;
+    let input = spec(1, 256)?;
+    specs.insert(input.id, input);
+    let grouped = StorageEncoding::Grouped(GroupedIntFormat::Q8_0);
+    let NodeArgs::Linear(linear) =
+        NodeArgs::lower(&node, &specs, &[StorageEncoding::F32, grouped], PAGES)?
+    else {
+        panic!("linear lowers to linear");
+    };
+    assert_eq!(StorageEncoding::unpack(linear.encodings, 1)?, grouped);
+    // Activations are never grouped: the projection's matrix is its second input.
+    assert!(NodeArgs::lower(&node, &specs, &[grouped, StorageEncoding::F32], PAGES).is_err());
+    Ok(())
+}
+
+#[test]
 fn storage_encodings_follow_input_order() -> Result<()> {
     let (node, specs) = lowered_node(TensorOp::Linear, &[1, 2], &[(3, 8)])?;
     let mut specs = specs;
     let input = spec(1, 16)?;
     specs.insert(input.id, input);
-    let NodeArgs::Linear(linear) =
-        NodeArgs::lower(&node, &specs, &[DType::F32, DType::Bf16], PAGES)?
+    let NodeArgs::Linear(linear) = NodeArgs::lower(
+        &node,
+        &specs,
+        &[StorageEncoding::F32, StorageEncoding::Bf16],
+        PAGES,
+    )?
     else {
         panic!("linear lowers to linear");
     };
@@ -188,9 +213,11 @@ fn storage_encodings_follow_input_order() -> Result<()> {
 #[test]
 fn operators_without_a_dense_abi_and_quantized_storage_are_rejected() -> Result<()> {
     let (node, specs) = lowered_node(TensorOp::Scale, &[1], &[(2, 8)])?;
-    assert!(NodeArgs::lower(&node, &specs, &[DType::F32], PAGES).is_err());
+    assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32], PAGES).is_err());
+    assert!(StorageEncoding::from_dtype(DType::Fp8E4M3).is_err());
+    let grouped = StorageEncoding::Grouped(GroupedIntFormat::Q4K);
     let (node, specs) = lowered_node(TensorOp::Silu, &[1], &[(2, 8)])?;
-    assert!(NodeArgs::lower(&node, &specs, &[DType::Fp8E4M3], PAGES).is_err());
+    assert!(NodeArgs::lower(&node, &specs, &[grouped], PAGES).is_err());
     Ok(())
 }
 
@@ -215,7 +242,7 @@ fn attention_with_a_relative_bias_or_sinks_has_no_dense_abi() -> Result<()> {
             sinks,
         };
         let (node, specs) = lowered_node(op, &[1, 2, 3], &[(4, 128)])?;
-        assert!(NodeArgs::lower(&node, &specs, &[DType::F32; 3], PAGES).is_err());
+        assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 3], PAGES).is_err());
     }
     Ok(())
 }

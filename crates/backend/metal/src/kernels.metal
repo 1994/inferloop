@@ -31,9 +31,6 @@ inline float group_sum(float value, threadgroup float* partials, uint sg, uint l
 }
 inline float sig(float x) { return x>=0 ? 1.0f/(1.0f+exp(-x)) : exp(x)/(1.0f+exp(x)); }
 inline float sil(float x) { return x*sig(x); }
-kernel void embedding(BUFFERS(EmbeddingArgs), THREAD) {
-  if(t<p.width*s.rows) out[t]=weight(x,tokens[s.position+t/p.width]*p.width+t%p.width,0,p.encodings);
-}
 // One SIMD group cooperatively reduces a matrix row. All rows reuse resident weights.
 kernel void linear(BUFFERS(LinearArgs), THREAD) {
   uint cell=t/lanes;
@@ -94,6 +91,164 @@ template [[host_name("linear_vector_f16")]] kernel void linear_vector<F16Weights
 template [[host_name("linear_rows_f32")]] kernel void linear_vector<F32Weights,GEMV_ROWS>(BUFFERS(LinearArgs), GROUP);
 template [[host_name("linear_rows_bf16")]] kernel void linear_vector<Bf16Weights,GEMV_ROWS>(BUFFERS(LinearArgs), GROUP);
 template [[host_name("linear_rows_f16")]] kernel void linear_vector<F16Weights,GEMV_ROWS>(BUFFERS(LinearArgs), GROUP);
+// GGML grouped-integer blocks, decoded exactly as infer_format's reference decoder: each format
+// fills the 32 values of one row chunk (chunk = value index / 32) with factor * (code - zero) or
+// factor * code - bias. Rows are whole blocks, so a row of `width` values is width / VALUES blocks.
+inline float half_at(device const uchar* p) { return float(*reinterpret_cast<device const half*>(p)); }
+struct Q4_0Blocks {
+  static uint values() { return 32; }
+  static uint bytes() { return 18; }
+  static void decode(device const uchar* row, uint chunk, thread float* out) {
+    device const uchar* b=row+chunk*18; float d=half_at(b);
+    for(uint i=0;i<16;i++) { out[i]=d*float(int(b[2+i]&15)-8); out[i+16]=d*float(int(b[2+i]>>4)-8); }
+  }
+};
+struct Q4_1Blocks {
+  static uint values() { return 32; }
+  static uint bytes() { return 20; }
+  static void decode(device const uchar* row, uint chunk, thread float* out) {
+    device const uchar* b=row+chunk*20; float d=half_at(b), bias=-half_at(b+2);
+    for(uint i=0;i<16;i++) { out[i]=d*float(b[4+i]&15)-bias; out[i+16]=d*float(b[4+i]>>4)-bias; }
+  }
+};
+inline uint word_at(device const uchar* p) { return uint(p[0])|uint(p[1])<<8|uint(p[2])<<16|uint(p[3])<<24; }
+struct Q5_0Blocks {
+  static uint values() { return 32; }
+  static uint bytes() { return 22; }
+  static void decode(device const uchar* row, uint chunk, thread float* out) {
+    device const uchar* b=row+chunk*22; float d=half_at(b); uint high=word_at(b+2);
+    for(uint i=0;i<16;i++) {
+      out[i]=d*float(int((b[6+i]&15)|((high>>i)&1)<<4)-16);
+      out[i+16]=d*float(int((b[6+i]>>4)|((high>>(i+16))&1)<<4)-16);
+    }
+  }
+};
+struct Q5_1Blocks {
+  static uint values() { return 32; }
+  static uint bytes() { return 24; }
+  static void decode(device const uchar* row, uint chunk, thread float* out) {
+    device const uchar* b=row+chunk*24; float d=half_at(b), bias=-half_at(b+2); uint high=word_at(b+4);
+    for(uint i=0;i<16;i++) {
+      out[i]=d*float((b[8+i]&15)|((high>>i)&1)<<4)-bias;
+      out[i+16]=d*float((b[8+i]>>4)|((high>>(i+16))&1)<<4)-bias;
+    }
+  }
+};
+struct Q8_0Blocks {
+  static uint values() { return 32; }
+  static uint bytes() { return 34; }
+  static void decode(device const uchar* row, uint chunk, thread float* out) {
+    device const uchar* b=row+chunk*34; float d=half_at(b);
+    device const char* q=reinterpret_cast<device const char*>(b+2);
+    for(uint i=0;i<32;i++) out[i]=d*float(q[i]);
+  }
+};
+// The 6-bit scale and minimum of k-quant group j from the packed 12-byte table.
+inline void k_scale_min(device const uchar* s, uint j, thread uint& scale, thread uint& minimum) {
+  if(j<4) { scale=s[j]&63; minimum=s[j+4]&63; }
+  else { scale=(s[j+4]&15)|((s[j-4]>>6)<<4); minimum=(s[j+4]>>4)|((s[j]>>6)<<4); }
+}
+template<bool FIFTH>
+inline void k_decode(device const uchar* row, uint chunk, thread float* out) {
+  uint bytes=FIFTH ? 176 : 144, sub=chunk%8;
+  device const uchar* b=row+(chunk/8)*bytes;
+  uint scale, minimum; k_scale_min(b+4, sub, scale, minimum);
+  float factor=half_at(b)*float(scale), bias=half_at(b+2)*float(minimum);
+  device const uchar* q=b+(FIFTH ? 48 : 16)+(sub/2)*32;
+  for(uint i=0;i<32;i++) {
+    uint code=sub%2==0 ? q[i]&15 : q[i]>>4;
+    if(FIFTH) code|=((b[16+i]>>sub)&1)<<4;
+    out[i]=factor*float(code)-bias;
+  }
+}
+struct Q4_KBlocks {
+  static uint values() { return 256; }
+  static uint bytes() { return 144; }
+  static void decode(device const uchar* row, uint chunk, thread float* out) { k_decode<false>(row,chunk,out); }
+};
+struct Q5_KBlocks {
+  static uint values() { return 256; }
+  static uint bytes() { return 176; }
+  static void decode(device const uchar* row, uint chunk, thread float* out) { k_decode<true>(row,chunk,out); }
+};
+struct Q6_KBlocks {
+  static uint values() { return 256; }
+  static uint bytes() { return 210; }
+  static void decode(device const uchar* row, uint chunk, thread float* out) {
+    device const uchar* b=row+(chunk/8)*210; uint sub=chunk%8, h=sub/4, part=sub%4;
+    float d=half_at(b+208);
+    device const char* scales=reinterpret_cast<device const char*>(b+192);
+    for(uint i=0;i<32;i++) {
+      uint low=b[h*64+(part&1)*32+i];
+      uint code=(part<2 ? low&15 : low>>4)|((b[128+h*32+i]>>(2*part))&3)<<4;
+      out[i]=d*float(scales[(h*128+part*32+i)/16])*float(int(code)-32);
+    }
+  }
+};
+// The value at (row, col) of a `width`-wide matrix in any storage encoding.
+inline float matrix_value(device const float* data, uint row, uint col, uint width, uint encoding) {
+  device const uchar* bytes=reinterpret_cast<device const uchar*>(data);
+  float chunk[32];
+  switch(encoding) {
+    case INFER_ENCODING_Q4_0: Q4_0Blocks::decode(bytes+row*(width/32)*18, col/32, chunk); return chunk[col%32];
+    case INFER_ENCODING_Q4_1: Q4_1Blocks::decode(bytes+row*(width/32)*20, col/32, chunk); return chunk[col%32];
+    case INFER_ENCODING_Q5_0: Q5_0Blocks::decode(bytes+row*(width/32)*22, col/32, chunk); return chunk[col%32];
+    case INFER_ENCODING_Q5_1: Q5_1Blocks::decode(bytes+row*(width/32)*24, col/32, chunk); return chunk[col%32];
+    case INFER_ENCODING_Q8_0: Q8_0Blocks::decode(bytes+row*(width/32)*34, col/32, chunk); return chunk[col%32];
+    case INFER_ENCODING_Q4_K: Q4_KBlocks::decode(bytes+row*(width/256)*144, col/32, chunk); return chunk[col%32];
+    case INFER_ENCODING_Q5_K: Q5_KBlocks::decode(bytes+row*(width/256)*176, col/32, chunk); return chunk[col%32];
+    case INFER_ENCODING_Q6_K: Q6_KBlocks::decode(bytes+row*(width/256)*210, col/32, chunk); return chunk[col%32];
+    default: {
+      uint at=row*width+col;
+      if(encoding==INFER_ENCODING_BF16) return as_type<float>(uint(reinterpret_cast<device const ushort*>(data)[at])<<16);
+      if(encoding==INFER_ENCODING_F16) return float(reinterpret_cast<device const half*>(data)[at]);
+      return data[at];
+    }
+  }
+}
+// Grouped-integer projection: each SIMD group computes GEMV_OUTPUTS adjacent outputs for R token
+// rows; lanes take 32-value row chunks, decode them once and reuse them across the R rows. The
+// per-(row, output) fma sequence is the same for every R, so decode (R = 1) and prefill
+// (R = GEMV_ROWS) rows are bit-identical. Requires inputs % Q::values() == 0.
+template<typename Q, uint R>
+kernel void linear_grouped(BUFFERS(LinearArgs), GROUP) {
+  uint per_group=sgs*GEMV_OUTPUTS, groups_per_block=(p.outputs+per_group-1)/per_group;
+  uint first=(group/groups_per_block)*R, column=(group%groups_per_block)*per_group+sg*GEMV_OUTPUTS;
+  uint row_bytes=(p.inputs/Q::values())*Q::bytes();
+  device const uchar* matrix=reinterpret_cast<device const uchar*>(w);
+  float sums[R][GEMV_OUTPUTS]={};
+  for(uint chunk=lane;chunk<p.inputs/32;chunk+=32) {
+    for(uint o=0;o<GEMV_OUTPUTS;o++) {
+      if(column+o>=p.outputs) break;
+      float values[32];
+      Q::decode(matrix+(column+o)*row_bytes, chunk, values);
+      for(uint r=0;r<R;r++) {
+        if(first+r>=s.rows) break;
+        device const float4* a=reinterpret_cast<device const float4*>(x+(first+r+s.first_row)*p.inputs+chunk*32);
+        float sum=sums[r][o];
+        for(uint v=0;v<8;v++) sum=accumulate4(sum,a[v],float4(values[4*v],values[4*v+1],values[4*v+2],values[4*v+3]));
+        sums[r][o]=sum;
+      }
+    }
+  }
+  for(uint r=0;r<R;r++) {
+    for(uint o=0;o<GEMV_OUTPUTS;o++) {
+      float sum=simd_sum(sums[r][o]);
+      if(lane==0 && first+r<s.rows && column+o<p.outputs) out[(first+r)*p.outputs+column+o]=sum;
+    }
+  }
+}
+#define GROUPED(NAME, TYPE) \
+template [[host_name("linear_grouped_" NAME)]] kernel void linear_grouped<TYPE,1>(BUFFERS(LinearArgs), GROUP); \
+template [[host_name("linear_grouped_rows_" NAME)]] kernel void linear_grouped<TYPE,GEMV_ROWS>(BUFFERS(LinearArgs), GROUP);
+GROUPED("q4_0", Q4_0Blocks)
+GROUPED("q4_1", Q4_1Blocks)
+GROUPED("q5_0", Q5_0Blocks)
+GROUPED("q5_1", Q5_1Blocks)
+GROUPED("q8_0", Q8_0Blocks)
+GROUPED("q4_k", Q4_KBlocks)
+GROUPED("q5_k", Q5_KBlocks)
+GROUPED("q6_k", Q6_KBlocks)
 // 4 token rows x 4 output columns; shared tiles reuse both operands.
 // Each SIMD lane preserves the same K-strided accumulation order as decode.
 kernel void linear_prefill(BUFFERS(LinearArgs), uint2 group [[threadgroup_position_in_grid]],
@@ -260,4 +415,9 @@ kernel void unary(BUFFERS(UnaryArgs), THREAD) {
 }
 kernel void binary(BUFFERS(BinaryArgs), THREAD) {
   if(t<p.width*s.rows) out[t]=p.function==INFER_BINARY_ADD ? x[t]+w[t] : x[t]*w[t];
+}
+// Embedding gathers decode the table row in its storage encoding (dense or grouped).
+kernel void embedding(BUFFERS(EmbeddingArgs), THREAD) {
+  if(t<p.width*s.rows)
+    out[t]=matrix_value(x,tokens[s.position+t/p.width],t%p.width,p.width,p.encodings&INFER_ENCODING_MASK);
 }

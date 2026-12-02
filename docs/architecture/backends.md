@@ -53,7 +53,7 @@ readback 使用有界、可复用的 pinned 缓冲；MTP host hidden 上传复�
 
 ## Metal 执行契约
 
-Metal 在加载期上传 F32 / BF16 / F16 权重、编译 MSL pipeline，预绑定节点并按 lifetime 分配 scratch。计算与状态使用 F32；每个 compute flight 独占共享 scratch，深度为 1。ticket 绑定 executor owner，完成后才能读取 shared output。
+Metal 通过与 CUDA 共用的 `QuantizedPackage` 加载权重：F32 / BF16 / F16 直接从映射的分片上传，GGUF 的 GGML 分组整数块（Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K）按原始块上传，由投影与 embedding kernel 在 shader 中解码；FP8、NVFP4 没有 Metal kernel，加载时显式报错。Metal 编译 MSL pipeline，预绑定节点并按 lifetime 分配 scratch。计算与状态使用 F32；每个 compute flight 独占共享 scratch，深度为 1。ticket 绑定 executor owner，完成后才能读取 shared output。
 
 shared storage 用于 CPU / device 可见数据，private storage 用于设备私有数据；共享地址仍须遵守同步与 reader 生命周期。raw pointer 与系统 selector 限制在 device FFI 边界，同步规则见 [Apple 文档](https://developer.apple.com/documentation/metal/resource-synchronization)。
 
