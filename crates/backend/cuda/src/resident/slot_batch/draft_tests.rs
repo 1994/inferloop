@@ -52,6 +52,8 @@ fn fixture_graph() -> Result<DataflowGraph> {
                 kv_heads: 1,
                 head_dim: 32,
                 window: None,
+                bias: None,
+                sinks: false,
             },
             vec![2, 2, 2],
             3,

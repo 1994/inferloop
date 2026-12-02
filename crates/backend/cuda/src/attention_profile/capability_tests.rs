@@ -25,6 +25,8 @@ fn graph() -> DataflowGraph {
                 kv_heads: 4,
                 head_dim: 256,
                 window: None,
+                bias: None,
+                sinks: false,
             },
             inputs: vec![],
             outputs: vec![],
@@ -60,6 +62,8 @@ fn fast_prefill_requires_an_available_artifact_and_every_attention_geometry() {
         kv_heads: 4,
         head_dim: 256,
         window: None,
+        bias: None,
+        sinks: false,
     };
     g.nodes.push(unsupported);
     assert!(!AttentionProfile::supports_bf16_prefill("sm_120", &g, 2048));
@@ -77,6 +81,8 @@ fn sliding_attention_and_missing_state_do_not_opt_targets_into_the_fast_pair() {
         kv_heads: 4,
         head_dim: 256,
         window: Some(4096),
+        bias: None,
+        sinks: false,
     };
     assert!(!AttentionProfile::supports_bf16_prefill("sm_120", &g, 2048));
 }

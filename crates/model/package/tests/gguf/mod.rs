@@ -6,6 +6,7 @@
 )]
 
 mod dflash2;
+mod inkling;
 mod package;
 mod platform;
 mod qwen35;

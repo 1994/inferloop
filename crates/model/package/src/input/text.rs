@@ -362,7 +362,8 @@ impl TextAssets {
                 ))
             },
         );
-        env.add_template("chat", template)
+        let template = generation_blocks(template);
+        env.add_template("chat", &template)
             .map_err(|e| Error::invalid(e.to_string()))?;
         let mut context = self.special.clone();
         context.insert("messages".into(), template_messages(messages)?);
@@ -463,3 +464,31 @@ impl TextStreamDecoder {
             .map_err(|e| Error::invalid(e.to_string()))
     }
 }
+
+/// Transformers' `{% generation %}...{% endgeneration %}` marks the assistant's tokens for a
+/// training mask and renders its body unchanged; as an always-taken `if` block it does the same
+/// here. Each tag keeps its whitespace control.
+fn generation_blocks(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{%") {
+        let Some(length) = rest[start..].find("%}") else {
+            break;
+        };
+        let tag = &rest[start..start + length + 2];
+        let inner =
+            tag[2..tag.len() - 2].trim_matches(|c: char| c == '-' || c == '+' || c.is_whitespace());
+        out.push_str(&rest[..start]);
+        match inner {
+            "generation" => out.push_str(&tag.replacen("generation", "if true", 1)),
+            "endgeneration" => out.push_str(&tag.replacen("endgeneration", "endif", 1)),
+            _ => out.push_str(tag),
+        }
+        rest = &rest[start + length + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests;

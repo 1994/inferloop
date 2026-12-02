@@ -190,7 +190,12 @@ impl GgufArchitecture for Qwen35Gguf {
         serde_json::to_vec(&config).map_err(|error| Error::invalid(error.to_string()))
     }
 
-    fn tensor(&self, tensor: &TensorSpec, layers: &LayerPlan) -> Option<MappedTensor> {
+    fn tensor(
+        &self,
+        tensor: &TensorSpec,
+        layers: &LayerPlan,
+        _text: &Metadata,
+    ) -> Option<MappedTensor> {
         let name = tensor.name.as_str();
         let norm = |slot: String| MappedTensor::named(slot).transformed(ValueTransform::PlusOne);
         match name {
