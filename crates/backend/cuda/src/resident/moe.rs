@@ -39,6 +39,10 @@ impl Capture<'_> {
     pub(super) fn record_moe(&self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
         match node.op {
             TensorOp::MoeRoute {
+                scoring: RouteScoring::Sigmoid { .. },
+                ..
+            } => self.record_sigmoid_route(node, output),
+            TensorOp::MoeRoute {
                 experts,
                 active,
                 normalize,

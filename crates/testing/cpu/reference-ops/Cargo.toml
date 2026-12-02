@@ -12,11 +12,16 @@ workspace = true
 name = "inkling_operators"
 path = "tests/inkling_operators.rs"
 
+[[test]]
+name = "inkling_tiny"
+path = "tests/inkling_tiny.rs"
+
 [dependencies]
 infer-core.workspace = true
 infer-ir.workspace = true
 infer-state.workspace = true
 
 [dev-dependencies]
+infer-models.workspace = true
 serde.workspace = true
 serde_json.workspace = true

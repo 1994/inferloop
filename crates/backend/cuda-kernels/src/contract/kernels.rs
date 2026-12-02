@@ -1,6 +1,7 @@
 //! Operator-family traits implemented by each kernel source.
 
 use super::attention::Attention;
+use super::block_residual::BlockResidual;
 use super::draft::Draft;
 use super::vision::Vision;
 use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8};
@@ -1256,6 +1257,7 @@ pub struct Kernels {
     pub sampling: Box<dyn Sampling>,
     pub recurrent: Box<dyn Recurrent>,
     pub recurrent_pool: Box<dyn RecurrentPool>,
+    pub block_residual: Box<dyn BlockResidual>,
 }
 
 /// What a family method a kernel source does not provide returns.

@@ -3,7 +3,10 @@ use super::moe;
 use super::recurrent_lowering::Recurrence;
 use crate::constants::MAX_HIDDEN_SIZE;
 use infer_core::{Error, Result};
-use infer_ir::{DataflowGraph, RouteScoring, TensorOp, TensorStorage};
+use infer_cuda_kernels::contract::{
+    MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM, SHORT_CONV_TAPS,
+};
+use infer_ir::{DataflowGraph, RouteScoring, TensorNode, TensorOp, TensorStorage};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -11,8 +14,12 @@ use std::collections::BTreeSet;
 const GATED_NORM_INPUTS: usize = 3;
 /// Delta-rule mixer binds qkv, beta, alpha, log-decay and bias inputs.
 const DELTA_INPUTS: usize = 5;
-/// Attention binds query, key and value inputs.
+/// Attention binds query, key and value inputs, before any relative bias or sinks.
 const ATTENTION_INPUTS: usize = 3;
+/// Biased attention keeps a head in one warp's registers.
+const WARP: usize = 32;
+/// Experts one block of the sigmoid routing kernel selects at once.
+const MAX_SIGMOID_ACTIVE: usize = 256;
 
 /// Refuse at load what the kernels cannot record, so a request never finds it first.
 ///
@@ -27,22 +34,39 @@ pub fn require_kernel_geometry(graph: &DataflowGraph) -> Result<()> {
 
 fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
     match *op {
-        TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => Err(
-            Error::unsupported("CUDA attention has no relative-bias or sink kernels yet"),
-        ),
+        TensorOp::Attention {
+            head_dim,
+            bias,
+            sinks,
+            ..
+        } if bias.is_some() || sinks => match bias {
+            Some(bias)
+                if sinks
+                    && head_dim.is_multiple_of(WARP)
+                    && head_dim <= MAX_HEAD_DIM
+                    && bias.extent > 0
+                    && bias.extent <= MAX_EXTENT =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::unsupported(format!(
+                "CUDA biased attention needs both a relative bias and sinks, a head_dim that is a \
+                 multiple of {WARP} up to {MAX_HEAD_DIM} and an extent up to {MAX_EXTENT}"
+            ))),
+        },
         TensorOp::MoeRoute {
+            experts,
+            active,
             scoring: RouteScoring::Sigmoid { .. },
             ..
-        } => Err(Error::unsupported(
-            "CUDA has no sigmoid expert routing kernel yet",
+        } if experts > MAX_EXPERTS || active > MAX_SIGMOID_ACTIVE => {
+            Err(Error::unsupported(format!(
+                "CUDA sigmoid routing holds {MAX_EXPERTS} experts and {MAX_SIGMOID_ACTIVE} active"
+            )))
+        }
+        TensorOp::ShortConv { kernel, .. } if kernel != SHORT_CONV_TAPS => Err(Error::unsupported(
+            format!("CUDA short convolutions have {SHORT_CONV_TAPS} taps"),
         )),
-        TensorOp::ShortConv { .. }
-        | TensorOp::DepthMix { .. }
-        | TensorOp::HeadClip { .. }
-        | TensorOp::UnitNorm { .. }
-        | TensorOp::Softcap { .. }
-        | TensorOp::Concat
-        | TensorOp::Subtract => Err(no_kernel(op)),
         TensorOp::Rope {
             head_dim,
             rotary_dim,
@@ -80,40 +104,55 @@ fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
     }
 }
 
-/// The refusal of an operator no CUDA kernel records yet.
-fn no_kernel(op: &TensorOp) -> Error {
-    Error::unsupported(format!("CUDA has no {:?} kernel yet", op.operation(false)))
-}
-
-/// Inputs, outputs and states a resident operation binds; operators without kernels are refused.
-fn binding_counts(op: &TensorOp) -> Result<(usize, usize, usize)> {
-    Ok(match op {
+/// Inputs, outputs and states a resident operation binds.
+fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
+    Ok(match &node.op {
         TensorOp::Embedding
         | TensorOp::Silu
         | TensorOp::Sigmoid
         | TensorOp::Rope { .. }
         | TensorOp::MediaFeature { .. }
-        | TensorOp::MoeRoute { .. } => (1, 1, 0),
+        | TensorOp::Softcap { .. }
+        | TensorOp::UnitNorm { .. }
+        | TensorOp::MoeRoute {
+            scoring: RouteScoring::Softmax,
+            ..
+        } => (1, 1, 0),
         TensorOp::Linear
         | TensorOp::Norm { .. }
         | TensorOp::Add
         | TensorOp::Multiply
         | TensorOp::Scale
-        | TensorOp::MoeCombine { .. } => (2, 1, 0),
+        | TensorOp::Subtract
+        | TensorOp::Concat
+        | TensorOp::MoeCombine { .. }
+        | TensorOp::MoeRoute {
+            scoring: RouteScoring::Sigmoid { .. },
+            ..
+        } => (2, 1, 0),
         TensorOp::ExpertLinear { experts, .. } => (2 + experts, 1, 0),
         TensorOp::Split { widths, .. } => (1, widths.len(), 0),
         TensorOp::GatedNorm { .. } => (GATED_NORM_INPUTS, 1, 0),
         TensorOp::Conv { .. } => (2, 1, 1),
         TensorOp::Delta { .. } => (DELTA_INPUTS, 1, 1),
-        TensorOp::Attention { .. } => (ATTENTION_INPUTS, 1, 1),
-        TensorOp::ShortConv { .. }
-        | TensorOp::DepthMix { .. }
-        | TensorOp::HeadClip { .. }
-        | TensorOp::UnitNorm { .. }
-        | TensorOp::Softcap { .. }
-        | TensorOp::Concat
-        | TensorOp::Subtract => {
-            return Err(no_kernel(op));
+        TensorOp::Attention { bias, sinks, .. } => (
+            ATTENTION_INPUTS + usize::from(bias.is_some()) * 2 + usize::from(*sinks),
+            1,
+            1,
+        ),
+        TensorOp::ShortConv { dynamic_heads, .. } => {
+            (2 + usize::from(dynamic_heads.is_some()), 1, 1)
+        }
+        TensorOp::HeadClip { scaled, .. } => (1 + usize::from(*scaled), 1, 0),
+        // Queries, then one to eight sources: the kernel takes at most that many.
+        TensorOp::DepthMix { queries, .. } => {
+            let sources = node.inputs.len().saturating_sub(1);
+            if sources == 0 || sources > MAX_DEPTH_SOURCES {
+                return Err(Error::unsupported(format!(
+                    "CUDA depth mixing takes one to {MAX_DEPTH_SOURCES} sources"
+                )));
+            }
+            (node.inputs.len(), *queries, 0)
         }
     })
 }
@@ -122,7 +161,7 @@ pub(super) fn validate(graph: &DataflowGraph, weights: &ProgramWeights) -> Resul
     graph.validate()?;
     let specs: BTreeMap<_, _> = graph.tensors.iter().map(|spec| (spec.id, spec)).collect();
     for node in &graph.nodes {
-        let (inputs, outputs, states) = binding_counts(&node.op)?;
+        let (inputs, outputs, states) = binding_counts(node)?;
         if node.inputs.len() != inputs
             || node.outputs.len() != outputs
             || node.states.len() != states

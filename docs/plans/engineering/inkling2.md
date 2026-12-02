@@ -67,7 +67,7 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 | K1 → K3 | 整套张量的名字与形状校验依赖图中的权重槽，随 K3 拓扑一起做 | 每个存储张量都有去处，缺失或多余都显式报错（K3：发布检查点的 822 个主干张量全部被图读到，`examples/inkling2-mini/tensors.json`） |
 | K2 IR 与 CPU 参考 | 第 2 节的新算子/扩展字段，backend 显式拒绝，CPU 参考算子 | 算子 golden（`tools/fixtures/export-inkling-operators.py`：Transformers 模块、随机参数、逐 token）在 CPU 参考上通过；现有模型的图与输出不变 |
 | K3 拓扑 | provider 生成 48 次层应用的完整图（BF16/F32 权重，专家暂用参考路径） | 图在真实权重上逐节点执行（`tools/fixtures/check-dataflow-graph.py`，NVFP4/MXFP8 专家按需反量化），与 llama.cpp `Q8_0` 的 greedy token 一致（K3：5 个提示各 8/8） |
-| K4 CUDA 算子 | 相对偏置 + sink 注意力（prefill、decode、分页、滑窗）、DepthMix、HeadClip、动态卷积、Softcap、sigmoid 选路 | 各 kernel 对独立参考通过，含尾块、窗口边界与 sink；`make test-cuda` 通过 |
+| K4 CUDA 算子 | 相对偏置 + sink 注意力（prefill、decode、分页、滑窗）、DepthMix、HeadClip、动态卷积、Softcap、sigmoid 选路 | 各 kernel 对独立参考通过，含尾块、窗口边界与 sink（K4：`kernels/inkling-ops` 手写 CUDA C，5 组设备测试对 `infer-reference-ops`）；缩小模型 `examples/inkling2-tiny` 在 CUDA 的 decode、prefill32、verification3 上对 Transformers golden 通过（最大绝对误差 1.7e-4） |
 | K5 量化与服务 | NVFP4 专家、MXFP8 专家、状态报价、prefix 兼容性 | 端到端 logits 对 llama.cpp `Q8_0` 与 HF 参考在声明容差内，64 token greedy 一致；C1/C8 服务稳定、资源报价与实际分配一致 |
 | K6 GGUF | `inkling2_loop` 适配器：配置合成与张量名映射 | 同一提示在 HF 与 GGUF 制品上走同一条执行路径；GGUF `Q8_0` 对 llama.cpp 对照通过（K6 宿主侧：704 个张量全部映射、6800 个槽全部绑定；同一 `Q8_0` 权重上逐节点执行与 llama.cpp greedy 5×8/8；分词与 llama.cpp 5/5、与 HF 3/3） |
 | K7 扩展 | 视觉塔、MTP 草稿 | 各自单列方案 |
@@ -96,3 +96,4 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 | GGUF 包里没有专家库视图，也读不了张量的一段 | 包层缺口：GGUF 此前没有 MoE | `{p}.experts.{e}.{bank}` 在两种格式下都绑定堆叠库中专家 `e` 的视图；`GgufFile::read_range` + `GgufPackage::block_range` 按块边界读一段（K6） |
 | GGUF 分词器把 Qwen 的 NFC 归一化和合并规则当成所有 BPE 的默认 | GGUF 平台的隐含假设 | 预分词器按 `tokenizer.ggml.pre` 带出切分、是否 NFC、`ignore_merges`；`inkling2` 用 GPT-4o 切分、无归一化、忽略合并（K6） |
 | `open_auto` 遇到同目录 mmproj 一律附加，不接受视觉的架构因此打不开 | 平台行为过宽 | 只在架构接受视觉时附加，否则按纯文本打开；显式 `open_with_vision` 仍然拒绝（K6） |
+| 新算子在 CUDA 的接入点：capture 分发、状态记录、checkpoint、MoE 选路、校验与 registry | 归属正确（backend） | 新增 `capture_block_residual.rs` 一处承载；池化 decode 不改 `dispatch32`，未知算子本来就走逐 lane 的 Row 路径；模式不提供逐行元数据的捕获（Batched/PrefillRotary）显式拒绝（K4） |

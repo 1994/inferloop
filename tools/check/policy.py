@@ -172,6 +172,10 @@ def check_exceptions():
                         # Int8 dot PTX boundary: checks every operand extent and alignment, retains
                         # the operands and module, and launches on the recording's stream.
                         TILE_KERNELS / "projection/grouped_int_dot.rs",
+                        # Block-residual PTX boundary: checks every operand extent against the
+                        # entry's indexing, retains the operands and module, and launches on the
+                        # recording's stream.
+                        TILE_KERNELS / "block_residual.rs",
                         # AOT driver boundary: every FFI call is checked, handles are owned and
                         # buffers are freed exactly once.
                         ROOT / "crates/backend/cuda-kernels/src/aot/driver.rs",

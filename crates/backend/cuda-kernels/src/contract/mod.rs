@@ -2,6 +2,7 @@
 //!
 //! The host speaks only these types; `tile` and `aot` implement the traits behind them.
 pub mod attention;
+pub mod block_residual;
 pub mod buffer;
 pub mod draft;
 pub mod geometry;
@@ -21,6 +22,10 @@ pub use attention::{
     KvBuffers, KvCache, KvElement, LanesAppendPlan, LanesDecodePlan, POOLED_TABLES, Partials,
     PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan, PrefillDecodePlan,
     STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBuffers,
+};
+pub use block_residual::{
+    AttentionOperands, BiasedAttention, BlockResidual, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT,
+    MAX_HEAD_DIM, Positions, Rows, SHORT_CONV_TAPS, ShortConvOperands,
 };
 pub use buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
 pub use draft::{

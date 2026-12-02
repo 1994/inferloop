@@ -15,6 +15,7 @@ mod attention_lowering;
 pub(crate) mod capacity;
 mod capture;
 mod capture_attention;
+mod capture_block_residual;
 mod capture_checkpoint;
 mod capture_rope;
 mod capture_state;
