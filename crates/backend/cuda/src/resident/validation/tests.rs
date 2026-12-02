@@ -19,6 +19,8 @@ const fn attention(query_heads: usize, kv_heads: usize, head_dim: usize) -> Tens
         kv_heads,
         head_dim,
         window: None,
+        bias: None,
+        sinks: false,
     }
 }
 

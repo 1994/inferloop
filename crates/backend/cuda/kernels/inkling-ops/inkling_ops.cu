@@ -1,0 +1,509 @@
+// Block-residual decoder operators (Inkling 2): softcap, subtraction, concatenation, unit RMS
+// norm, per-head L2 clip, depth mix, residual short convolution, sigmoid routing and attention
+// with a hidden-state relative bias and sinks.
+//
+// Every entry reads and writes F32 rows and accumulates in F32; the operator contracts are the
+// `TensorOp` documentation and the F64 references in `infer-reference-ops`. Entries that need a
+// token's position take the resident metadata and a row rule:
+//   rule 0 (lanes):   row r is a decode lane; position = metadata[r * 4 + 2], negative = idle.
+//   rule 1 (prefill): rows are one sequence's chunk; metadata = [base, count, offset], row r is at
+//                     base + r + offset and is real for first <= r < count, where
+//                     first = max(0, -(base + offset)).
+#include <stdint.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+
+namespace {
+
+constexpr int WARP = 32;
+constexpr int METADATA_FIELDS = 4;
+constexpr int POSITION_FIELD = 2;
+constexpr float CLIP_EPSILON = 1e-6f;
+constexpr float NORMALIZE_EPSILON = 1e-20f;
+constexpr float MASKED = -1.0e30f;
+// Static shared capacities; the host refuses larger geometries.
+constexpr int MAX_EXTENT = 2048;
+constexpr int MAX_EXPERTS = 1024;
+
+__device__ __forceinline__ float warp_sum(float value) {
+    for (int offset = WARP / 2; offset > 0; offset /= 2) {
+        value += __shfl_xor_sync(0xffffffffu, value, offset);
+    }
+    return value;
+}
+
+// Sum over a block of `blockDim.x` threads (a multiple of 32, at most 1024).
+__device__ float block_sum(float value, float* shared) {
+    const int lane = threadIdx.x % WARP;
+    const int warp = threadIdx.x / WARP;
+    value = warp_sum(value);
+    __syncthreads();
+    if (lane == 0) {
+        shared[warp] = value;
+    }
+    __syncthreads();
+    const int warps = blockDim.x / WARP;
+    value = lane < warps ? shared[lane] : 0.0f;
+    return warp_sum(value);
+}
+
+// The position of row `row` under `rule`, or -1 for a row that is not a real token.
+__device__ __forceinline__ int row_position(const int* metadata, int rule, int row) {
+    if (rule == 0) {
+        return metadata[row * METADATA_FIELDS + POSITION_FIELD];
+    }
+    const int base = metadata[0];
+    const int count = metadata[1];
+    const int offset = metadata[2];
+    const int first = base + offset < 0 ? -(base + offset) : 0;
+    return row >= first && row < count ? base + row + offset : -1;
+}
+
+__device__ __forceinline__ float sigmoid(float x) {
+    if (x >= 0.0f) {
+        return 1.0f / (1.0f + expf(-x));
+    }
+    const float e = expf(x);
+    return e / (1.0f + e);
+}
+
+template <typename E>
+__device__ __forceinline__ float decode(E value, float scale);
+
+template <>
+__device__ __forceinline__ float decode<float>(float value, float) {
+    return value;
+}
+
+template <>
+__device__ __forceinline__ float decode<__half>(__half value, float scale) {
+    return __half2float(value) * scale;
+}
+
+template <>
+__device__ __forceinline__ float decode<__nv_fp8_e4m3>(__nv_fp8_e4m3 value, float scale) {
+    return static_cast<float>(value) * scale;
+}
+
+// Attention of one (row, query head) over the paged cache; one warp per block.
+//
+// Keys and values are `[kv_heads, rows, dim]` with logical block `b` of the sequence stored at
+// physical block `table[table_offset + b]` of `block` rows. The score of the key at backward
+// distance d is q.k / sqrt(dim), plus `sum_r relative[row, head, r] * bank[r, d]` when d < extent;
+// the sink logit joins the softmax with a zero value.
+template <typename E>
+__device__ void attend(
+    float* out,
+    const float* query,
+    const E* keys,
+    const E* values,
+    const float* relative,
+    const float* bank,
+    const float* sinks,
+    const int* metadata,
+    const int* table,
+    float* profile,
+    int rule,
+    int table_stride,
+    int heads,
+    int kv_heads,
+    int dim,
+    int window,
+    int rank,
+    int extent,
+    int block,
+    int cache_rows,
+    float key_scale,
+    float value_scale) {
+    const int row = blockIdx.x / heads;
+    const int head = blockIdx.x % heads;
+    const int lane = threadIdx.x;
+    const int position = row_position(metadata, rule, row);
+    float* destination = out + (static_cast<int64_t>(row) * heads + head) * dim;
+    if (position < 0) {
+        for (int d = lane; d < dim; d += WARP) {
+            destination[d] = 0.0f;
+        }
+        return;
+    }
+    const int kv = head / (heads / kv_heads);
+    const int table_offset = rule == 0 ? row * table_stride : 0;
+    const float* state = relative + (static_cast<int64_t>(row) * heads + head) * rank;
+    for (int d = lane; d < extent; d += WARP) {
+        float sum = 0.0f;
+        for (int r = 0; r < rank; ++r) {
+            sum += state[r] * bank[r * extent + d];
+        }
+        profile[d] = sum;
+    }
+    __syncwarp();
+    // Each lane holds dims lane, lane + 32, ... of the query and of the output.
+    constexpr int MAX_PER_LANE = 8;
+    const int per_lane = dim / WARP;
+    float q[MAX_PER_LANE];
+    float acc[MAX_PER_LANE];
+    const float scaling = rsqrtf(static_cast<float>(dim));
+    const float* query_row = query + (static_cast<int64_t>(row) * heads + head) * dim;
+    for (int i = 0; i < per_lane; ++i) {
+        q[i] = query_row[lane + i * WARP] * scaling;
+        acc[i] = 0.0f;
+    }
+    // The sink starts the running softmax: maximum = sink, sum = exp(0), value zero.
+    float maximum = sinks[row * heads + head];
+    float total = 1.0f;
+    const int start = window > 0 && position + 1 > window ? position + 1 - window : 0;
+    for (int p = start; p <= position; ++p) {
+        const int physical = table[table_offset + p / block] * block + p % block;
+        if (physical >= cache_rows) {
+            break;
+        }
+        const int64_t base = (static_cast<int64_t>(kv) * cache_rows + physical) * dim;
+        float dot = 0.0f;
+        for (int i = 0; i < per_lane; ++i) {
+            dot += q[i] * decode<E>(keys[base + lane + i * WARP], key_scale);
+        }
+        float score = warp_sum(dot);
+        const int distance = position - p;
+        if (distance < extent) {
+            score += profile[distance];
+        }
+        const float updated = fmaxf(maximum, score);
+        const float correction = expf(maximum - updated);
+        const float weight = expf(score - updated);
+        total = total * correction + weight;
+        for (int i = 0; i < per_lane; ++i) {
+            acc[i] = acc[i] * correction
+                     + weight * decode<E>(values[base + lane + i * WARP], value_scale);
+        }
+        maximum = updated;
+    }
+    for (int i = 0; i < per_lane; ++i) {
+        destination[lane + i * WARP] = acc[i] / total;
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+__global__ void inkling_softcap(float* out, const float* x, int n, float cap) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = tanhf(x[i] / cap) * cap;
+    }
+}
+
+__global__ void inkling_subtract(float* out, const float* a, const float* b, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = a[i] - b[i];
+    }
+}
+
+// out[row] = a[row] followed by b[row].
+__global__ void inkling_concat(
+    float* out, const float* a, const float* b, int rows, int width_a, int width_b) {
+    const int width = width_a + width_b;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows * width) {
+        const int row = i / width;
+        const int column = i % width;
+        out[i] = column < width_a ? a[row * width_a + column]
+                                  : b[row * width_b + column - width_a];
+    }
+}
+
+// out[row] = x[row, offset .. offset + width) of rows `stride` wide.
+__global__ void inkling_split_columns(
+    float* out, const float* x, int rows, int stride, int offset, int width) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows * width) {
+        out[i] = x[static_cast<int64_t>(i / width) * stride + offset + i % width];
+    }
+}
+
+// One block per `width` group: x / sqrt(mean(x^2) + epsilon).
+__global__ void inkling_unit_norm(float* out, const float* x, int width, float epsilon) {
+    __shared__ float shared[WARP];
+    const float* group = x + static_cast<int64_t>(blockIdx.x) * width;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        sum += group[i] * group[i];
+    }
+    const float inverse = rsqrtf(block_sum(sum, shared) / static_cast<float>(width) + epsilon);
+    float* target = out + static_cast<int64_t>(blockIdx.x) * width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        target[i] = group[i] * inverse;
+    }
+}
+
+// One warp per (row, head): optional learned scale, L2 clip to `threshold`, then with `log_scale`
+// the gain 1 + alpha * ln(max((position + 1) / floor, 1)).
+__global__ void inkling_head_clip(
+    float* out,
+    const float* x,
+    const float* scale,
+    const int* metadata,
+    int rule,
+    int rows,
+    int heads,
+    int dim,
+    float threshold,
+    int log_scale,
+    float alpha,
+    float floor) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / WARP;
+    const int lane = threadIdx.x % WARP;
+    if (warp >= rows * heads) {
+        return;
+    }
+    const int row = warp / heads;
+    const int head = warp % heads;
+    const int64_t base = static_cast<int64_t>(warp) * dim;
+    float sum = 0.0f;
+    for (int i = lane; i < dim; i += WARP) {
+        const float value = x[base + i] * (scale ? scale[head * dim + i] : 1.0f);
+        sum += value * value;
+    }
+    const float norm = sqrtf(warp_sum(sum));
+    float factor = fminf(threshold / (norm + CLIP_EPSILON), 1.0f);
+    if (log_scale) {
+        const int position = row_position(metadata, rule, row);
+        const float ratio = (static_cast<float>(position < 0 ? 0 : position) + 1.0f) / floor;
+        factor *= 1.0f + alpha * logf(fmaxf(ratio, 1.0f));
+    }
+    for (int i = lane; i < dim; i += WARP) {
+        out[base + i] = x[base + i] * (scale ? scale[head * dim + i] : 1.0f) * factor;
+    }
+}
+
+// One block per row: sources s (up to eight) scaled to unit RMS, softmax over q . n_s / sqrt(H),
+// out = sum_s p_s n_s. `query` is one query row of `hidden` values.
+__global__ void inkling_depth_mix(
+    float* out,
+    const float* query,
+    const float* s0,
+    const float* s1,
+    const float* s2,
+    const float* s3,
+    const float* s4,
+    const float* s5,
+    const float* s6,
+    const float* s7,
+    int sources,
+    int hidden,
+    float epsilon) {
+    __shared__ float shared[WARP];
+    const float* source[8] = {s0, s1, s2, s3, s4, s5, s6, s7};
+    const int64_t offset = static_cast<int64_t>(blockIdx.x) * hidden;
+    float inverse[8];
+    float score[8];
+    float maximum = MASKED;
+    for (int s = 0; s < sources; ++s) {
+        const float* row = source[s] + offset;
+        float square = 0.0f;
+        float dot = 0.0f;
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+            square += row[i] * row[i];
+            dot += query[i] * row[i];
+        }
+        inverse[s] = rsqrtf(block_sum(square, shared) / static_cast<float>(hidden) + epsilon);
+        score[s] = block_sum(dot, shared) * inverse[s] * rsqrtf(static_cast<float>(hidden));
+        maximum = fmaxf(maximum, score[s]);
+    }
+    float total = 0.0f;
+    for (int s = 0; s < sources; ++s) {
+        score[s] = expf(score[s] - maximum);
+        total += score[s];
+    }
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        float value = 0.0f;
+        for (int s = 0; s < sources; ++s) {
+            value += score[s] / total * inverse[s] * source[s][offset + i];
+        }
+        out[offset + i] = value;
+    }
+}
+
+// Residual short convolution of kernel 4: (sum_lag w_lag x_{t-lag} + x_t) / sqrt(taps + 1).
+// History h0 (oldest), h1, h2 (newest) per channel. Static taps are `[channels, 4]` oldest
+// first; with `heads` > 0 the taps are static `[4, channels]` plus per-row `[rows, heads, 4]`,
+// both by backward distance, and taps count twice.
+//
+// Rule 0: one thread per (lane, channel), each lane with its own history row, advanced when the
+// lane is busy. Rule 1: one thread per channel walks the chunk's rows in order and commits the
+// last three real inputs.
+__global__ void inkling_short_conv(
+    float* out,
+    float* h0,
+    float* h1,
+    float* h2,
+    const float* x,
+    const float* weight,
+    const float* taps,
+    const int* metadata,
+    int rule,
+    int rows,
+    int channels,
+    int heads) {
+    const int thread = blockIdx.x * blockDim.x + threadIdx.x;
+    const int run = heads > 0 ? channels / heads : 0;
+    const float divisor = sqrtf(heads > 0 ? 9.0f : 5.0f);
+    // Tap of backward distance `lag` for channel `c` of row `row`.
+    auto tap = [&](int row, int c, int lag) {
+        if (heads == 0) {
+            return weight[c * 4 + 3 - lag];
+        }
+        return weight[lag * channels + c] + taps[(static_cast<int64_t>(row) * heads + c / run) * 4 + lag];
+    };
+    if (rule == 0) {
+        if (thread >= rows * channels) {
+            return;
+        }
+        const int row = thread / channels;
+        const int c = thread % channels;
+        const int64_t index = static_cast<int64_t>(row) * channels + c;
+        if (row_position(metadata, 0, row) < 0) {
+            out[index] = 0.0f;
+            return;
+        }
+        const float current = x[index];
+        const float oldest = h0[index];
+        const float middle = h1[index];
+        const float newest = h2[index];
+        const float sum = tap(row, c, 0) * current + tap(row, c, 1) * newest
+                          + tap(row, c, 2) * middle + tap(row, c, 3) * oldest;
+        out[index] = (sum + current) / divisor;
+        h0[index] = middle;
+        h1[index] = newest;
+        h2[index] = current;
+        return;
+    }
+    if (thread >= channels) {
+        return;
+    }
+    const int c = thread;
+    float oldest = h0[c];
+    float middle = h1[c];
+    float newest = h2[c];
+    for (int row = 0; row < rows; ++row) {
+        const int64_t index = static_cast<int64_t>(row) * channels + c;
+        if (row_position(metadata, 1, row) < 0) {
+            out[index] = 0.0f;
+            continue;
+        }
+        const float current = x[index];
+        const float sum = tap(row, c, 0) * current + tap(row, c, 1) * newest
+                          + tap(row, c, 2) * middle + tap(row, c, 3) * oldest;
+        out[index] = (sum + current) / divisor;
+        oldest = middle;
+        middle = newest;
+        newest = current;
+    }
+    h0[c] = oldest;
+    h1[c] = middle;
+    h2[c] = newest;
+}
+
+// One block per row: sigmoid scores, the `active` experts with the largest score + bias (ties to
+// the lower id), weighted by their uncorrected scores, renormalized when `normalize`, times
+// `scale`. Output row: `active` ids (as floats) then `active` weights.
+__global__ void inkling_sigmoid_route(
+    float* out,
+    const float* logits,
+    const float* bias,
+    int experts,
+    int active,
+    int normalize,
+    float scale) {
+    __shared__ float scores[MAX_EXPERTS];
+    __shared__ float chosen[MAX_EXPERTS];
+    __shared__ float best_value[WARP];
+    __shared__ int best_index[WARP];
+    __shared__ float total;
+    const float* row = logits + static_cast<int64_t>(blockIdx.x) * experts;
+    float* target = out + static_cast<int64_t>(blockIdx.x) * active * 2;
+    for (int e = threadIdx.x; e < experts; e += blockDim.x) {
+        scores[e] = sigmoid(row[e]);
+        chosen[e] = scores[e] + bias[e];
+    }
+    if (threadIdx.x == 0) {
+        total = 0.0f;
+    }
+    __syncthreads();
+    for (int k = 0; k < active; ++k) {
+        float value = MASKED;
+        int index = experts;
+        for (int e = threadIdx.x; e < experts; e += blockDim.x) {
+            if (chosen[e] > value || (chosen[e] == value && e < index)) {
+                value = chosen[e];
+                index = e;
+            }
+        }
+        for (int offset = WARP / 2; offset > 0; offset /= 2) {
+            const float other = __shfl_xor_sync(0xffffffffu, value, offset);
+            const int other_index = __shfl_xor_sync(0xffffffffu, index, offset);
+            if (other > value || (other == value && other_index < index)) {
+                value = other;
+                index = other_index;
+            }
+        }
+        if (threadIdx.x % WARP == 0) {
+            best_value[threadIdx.x / WARP] = value;
+            best_index[threadIdx.x / WARP] = index;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            for (int w = 1; w < static_cast<int>(blockDim.x / WARP); ++w) {
+                if (best_value[w] > value || (best_value[w] == value && best_index[w] < index)) {
+                    value = best_value[w];
+                    index = best_index[w];
+                }
+            }
+            target[k] = static_cast<float>(index);
+            target[active + k] = scores[index];
+            total += scores[index];
+            chosen[index] = -INFINITY;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x < active) {
+        const float denominator = normalize ? total + NORMALIZE_EPSILON : 1.0f;
+        target[active + threadIdx.x] = target[active + threadIdx.x] / denominator * scale;
+    }
+}
+
+__global__ void inkling_attention_f32(
+    float* out, const float* query, const float* keys, const float* values, const float* relative,
+    const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
+    int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
+    int block, int cache_rows, float key_scale, float value_scale) {
+    __shared__ float profile[MAX_EXTENT];
+    attend<float>(out, query, keys, values, relative, bank, sinks, metadata, table, profile, rule,
+                 table_stride, heads, kv_heads, dim, window, rank, extent, block, cache_rows,
+                 key_scale, value_scale);
+}
+
+__global__ void inkling_attention_f16(
+    float* out, const float* query, const __half* keys, const __half* values, const float* relative,
+    const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
+    int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
+    int block, int cache_rows, float key_scale, float value_scale) {
+    __shared__ float profile[MAX_EXTENT];
+    attend<__half>(out, query, keys, values, relative, bank, sinks, metadata, table, profile, rule,
+                 table_stride, heads, kv_heads, dim, window, rank, extent, block, cache_rows,
+                 key_scale, value_scale);
+}
+
+__global__ void inkling_attention_fp8(
+    float* out, const float* query, const __nv_fp8_e4m3* keys, const __nv_fp8_e4m3* values, const float* relative,
+    const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
+    int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
+    int block, int cache_rows, float key_scale, float value_scale) {
+    __shared__ float profile[MAX_EXTENT];
+    attend<__nv_fp8_e4m3>(out, query, keys, values, relative, bank, sinks, metadata, table, profile, rule,
+                 table_stride, heads, kv_heads, dim, window, rank, extent, block, cache_rows,
+                 key_scale, value_scale);
+}
+
+}  // extern "C"

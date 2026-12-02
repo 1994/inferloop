@@ -1,8 +1,9 @@
 //! Opening GGUF files: adapter resolution and mmproj discovery.
-use super::support::{container, metadata, scratch, strings, with};
+use super::support::{architecture, container, metadata, scratch, strings, with};
 use infer_core::ErrorCode;
-use infer_format::MetadataValue;
-use infer_models::GgufPackage;
+use infer_format::{Metadata, MetadataValue};
+use infer_models::gguf::{GgufArchitecture, LayerPlan, MappedTensor, TensorSpec};
+use infer_models::{GgufPackage, ModelRegistry, default_registry};
 use std::fs::{create_dir_all, write};
 use std::os::unix::fs::symlink;
 
@@ -97,6 +98,37 @@ fn an_architecture_without_an_adapter_is_unsupported() {
     assert_eq!(error.code, ErrorCode::Unsupported);
 }
 
+/// The `dflash` adapter, standing in for an architecture that takes an mmproj: discovery is
+/// observable as the attempt to open the (empty, so malformed) sibling.
+struct TakesVision;
+
+impl GgufArchitecture for TakesVision {
+    fn name(&self) -> &'static str {
+        "dflash"
+    }
+    fn config(
+        &self,
+        text: &Metadata,
+        tensors: &[TensorSpec],
+        vision: Option<&Metadata>,
+    ) -> infer_core::Result<Vec<u8>> {
+        architecture("dflash").config(text, tensors, vision)
+    }
+    fn tensor(
+        &self,
+        tensor: &TensorSpec,
+        layers: &LayerPlan,
+        text: &Metadata,
+    ) -> Option<MappedTensor> {
+        architecture("dflash").tensor(tensor, layers, text)
+    }
+    fn accepts_vision(&self) -> bool {
+        true
+    }
+}
+
+static TAKES_VISION: TakesVision = TakesVision;
+
 #[test]
 fn the_mmproj_is_found_beside_a_linked_model_not_its_target() {
     let root = scratch();
@@ -106,13 +138,35 @@ fn the_mmproj_is_found_beside_a_linked_model_not_its_target() {
     write(store.join("model.gguf"), draft()).unwrap();
     let linked = deployment.join("model.gguf");
     symlink(store.join("model.gguf"), &linked).unwrap();
-    // The draft takes no mmproj, so finding the sibling is what makes opening fail.
     write(deployment.join("mmproj-model-f16.gguf"), b"").unwrap();
-    let error = GgufPackage::open_auto(&linked).map(|_| ()).unwrap_err();
+    let mut registry = ModelRegistry::new();
+    registry
+        .gguf_mut()
+        .register_architecture(&TAKES_VISION)
+        .unwrap();
+    // Found beside the link, the empty sibling fails to open; the target has none beside it.
+    assert!(GgufPackage::open_auto_in(&registry, &linked).is_err());
+    assert!(GgufPackage::open_auto_in(&registry, store.join("model.gguf")).is_ok());
+}
+
+#[test]
+fn an_architecture_without_vision_opens_text_only_beside_an_mmproj() {
+    let root = scratch();
+    write(root.join("model.gguf"), draft()).unwrap();
+    write(root.join("mmproj-model-f16.gguf"), b"").unwrap();
+    let package = GgufPackage::open_auto(root.join("model.gguf")).unwrap();
+    assert!(package.vision().is_none());
+    // Asking for vision explicitly still refuses.
+    let error = GgufPackage::open_with_vision(
+        default_registry(),
+        root.join("model.gguf"),
+        root.join("mmproj-model-f16.gguf"),
+    )
+    .map(|_| ())
+    .unwrap_err();
     assert!(
         error.message.contains("takes no mmproj"),
         "{}",
         error.message
     );
-    assert!(GgufPackage::open_auto(store.join("model.gguf")).is_ok());
 }

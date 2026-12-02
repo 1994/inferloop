@@ -75,6 +75,9 @@ pub(super) struct Capture<'a> {
     pub mode: CaptureMode,
 }
 
+/// Narrowest split part the tiled split kernel takes.
+const TILED_SPLIT_WIDTH: usize = 32;
+
 pub(super) fn error(message: impl Display) -> Error {
     device_error(message)
 }
@@ -266,23 +269,7 @@ impl Capture<'_> {
             TensorOp::Linear => {
                 self.linear(node, output)?;
             }
-            TensorOp::Silu | TensorOp::Sigmoid => {
-                let op = if node.op == TensorOp::Sigmoid {
-                    UnaryOp::Sigmoid
-                } else {
-                    UnaryOp::Silu
-                };
-                self.weights
-                    .kernels
-                    .state
-                    .unary(
-                        self.scope,
-                        op,
-                        buffer(output)?,
-                        self.input_buffer(node.inputs[0])?,
-                    )
-                    .map_err(error)?;
-            }
+            TensorOp::Silu | TensorOp::Sigmoid => self.record_unary(node, output)?,
             TensorOp::Add | TensorOp::Multiply => {
                 let op = if node.op == TensorOp::Multiply {
                     BinaryOp::Multiply
@@ -311,18 +298,71 @@ impl Capture<'_> {
             TensorOp::GatedNorm { head_dim, epsilon } => {
                 self.norm(node, output, *head_dim, *epsilon, 0.0, true)?;
             }
-            TensorOp::Split { widths, .. } => {
-                let plan = split_plan(widths, part, output.len())?;
-                self.record_split(node, buffer(output)?, &plan)?;
-            }
+            TensorOp::Split { widths, .. } => match split_plan(widths, part, output.len()) {
+                Ok(plan) if plan.width >= TILED_SPLIT_WIDTH => {
+                    self.record_split(node, buffer(output)?, &plan)?;
+                }
+                // Parts off a power-of-two grid, or too narrow for a tile, copy their columns
+                // directly: a one-column tile per row left interleaved gate/up splits launch-bound.
+                _ => self.record_split_columns(node, output, widths, part)?,
+            },
             TensorOp::Rope { .. } => {
                 self.record_rope(node, output)?;
             }
-            TensorOp::Conv { .. } | TensorOp::Delta { .. } | TensorOp::Attention { .. } => {
+            TensorOp::Conv { .. }
+            | TensorOp::Delta { .. }
+            | TensorOp::Attention { .. }
+            | TensorOp::ShortConv { .. } => {
                 self.record_state(node, output)?;
             }
+            TensorOp::DepthMix { .. }
+            | TensorOp::HeadClip { .. }
+            | TensorOp::UnitNorm { .. }
+            | TensorOp::Softcap { .. }
+            | TensorOp::Concat
+            | TensorOp::Subtract => self.record_block_residual(node, output, part)?,
         }
         Ok(())
+    }
+
+    fn record_unary(&self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
+        let op = if node.op == TensorOp::Sigmoid {
+            UnaryOp::Sigmoid
+        } else {
+            UnaryOp::Silu
+        };
+        self.weights
+            .kernels
+            .state
+            .unary(
+                self.scope,
+                op,
+                buffer(output)?,
+                self.input_buffer(node.inputs[0])?,
+            )
+            .map_err(error)
+    }
+
+    fn record_split_columns(
+        &self,
+        node: &TensorNode,
+        output: &SlotMemory,
+        widths: &[usize],
+        part: usize,
+    ) -> Result<()> {
+        let stride: usize = widths.iter().sum();
+        let offset: usize = widths[..part].iter().sum();
+        self.weights
+            .kernels
+            .block_residual
+            .split_columns(
+                self.scope,
+                buffer(output)?,
+                self.input_buffer(node.inputs[0])?,
+                stride,
+                offset,
+            )
+            .map_err(error)
     }
 
     fn record_split(
@@ -579,3 +619,6 @@ impl Capture<'_> {
 #[cfg(test)]
 #[cfg(feature = "cuda")]
 mod cell_tests;
+#[cfg(test)]
+#[cfg(feature = "cuda")]
+mod inkling_tests;
