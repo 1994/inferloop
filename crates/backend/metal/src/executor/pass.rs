@@ -1,0 +1,323 @@
+//! One layer-major pass over the token rows of one or more sequences.
+//!
+//! A pass covers either consecutive rows of one sequence (a prefill or decode chunk) or one new
+//! token from each of several sequences (a decode batch). Every node launches once over all rows:
+//! kernels read each row's position, token and page-table offset from the row table, and
+//! recurrent kernels advance each run through the state its entry of the address table names.
+use super::{EncodedOp, MetalBackend};
+use crate::device::MetalDevice;
+use infer_core::{Error, Result};
+use infer_ir::{ExecutionProgram, ExecutionTask, OutputReadout, StepPlan};
+use infer_kernel_api::abi::{RowInfo, RowSpan, RunInfo};
+use metal::{Buffer, MTLResourceUsage, ResourceRef};
+use std::mem::take;
+use std::{ops::Range, time::Instant};
+
+/// Token positions `chunk` of `task`'s sequence, covered by one pass.
+pub(super) struct PassRun<'a> {
+    pub task: &'a ExecutionTask,
+    pub chunk: Range<usize>,
+}
+
+/// Bytes the step-table arena starts with; it grows to a step's bound when needed.
+const INITIAL_TABLE_BYTES: u64 = 64 * 1024;
+/// Tables every pass writes besides state addresses (pages, rows, runs); each push may skip up
+/// to one 8-byte alignment.
+const FIXED_TABLES: usize = 3;
+/// Words one 64-bit device address occupies.
+const ADDRESS_WORDS: usize = 2;
+
+/// The per-step arena every pass's tables are written into. The executor runs one compute flight
+/// at a time, so the arena is rewritten only while no submitted work reads it.
+pub(super) struct StepTables {
+    buffer: Buffer,
+    cursor: usize,
+}
+
+impl StepTables {
+    pub(super) fn new(gpu: &MetalDevice) -> Result<Self> {
+        Ok(Self {
+            buffer: gpu.allocate_bytes(INITIAL_TABLE_BYTES)?,
+            cursor: 0,
+        })
+    }
+
+    /// Rewinds the arena for a new step and grows it to hold `words` 32-bit words.
+    pub(super) fn reset(&mut self, gpu: &MetalDevice, words: usize) -> Result<()> {
+        let bytes = words
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| Error::invalid("step table size overflow"))? as u64;
+        if bytes > self.buffer.length() {
+            self.buffer = gpu.allocate_bytes(bytes.next_power_of_two())?;
+        }
+        self.cursor = 0;
+        Ok(())
+    }
+
+    /// Appends `words` at the next 8-byte boundary; returns their byte offset.
+    fn push(&mut self, words: &[u32]) -> Result<u64> {
+        self.cursor = self.cursor.next_multiple_of(ADDRESS_WORDS);
+        MetalDevice::write_indices_range_idle(&self.buffer, self.cursor, words)?;
+        let offset = (self.cursor * size_of::<u32>()) as u64;
+        self.cursor += words.len();
+        Ok(offset)
+    }
+}
+
+/// Where one pass's tables live.
+pub(super) struct PassTables {
+    pub pages: Buffer,
+    pub pages_offset: u64,
+    pub tables: Buffer,
+    pub rows: u64,
+    pub runs: u64,
+    /// Per node: the byte offset of its runs' state-address table, for recurrent nodes.
+    pub states: Vec<Option<u64>>,
+    /// State buffers reached only through those addresses.
+    pub resident: Vec<Buffer>,
+}
+
+impl MetalBackend {
+    /// Words of table space a step needs at most: per new token one row entry, one run entry and
+    /// one address per recurrent node, with alignment slack per table, plus every task's page
+    /// table for a batched pass.
+    pub(super) fn table_words(&self, tasks: &[ExecutionTask]) -> Result<usize> {
+        let recurrent = self.recurrent_nodes();
+        let per_row = RowInfo::WORDS
+            + RunInfo::WORDS
+            + ADDRESS_WORDS * recurrent
+            + ADDRESS_WORDS * (recurrent + FIXED_TABLES);
+        tasks.iter().try_fold(0usize, |sum, task| {
+            let s = self
+                .sequences
+                .get(&task.state)
+                .ok_or_else(|| Error::invariant("step task sequence missing"))?;
+            let new = task.tokens.len().saturating_sub(s.tokens.len());
+            new.checked_mul(per_row)
+                .and_then(|rows| rows.checked_add(s.table_mirror.len()))
+                .and_then(|task_words| sum.checked_add(task_words))
+                .ok_or_else(|| Error::invalid("step table size overflow"))
+        })
+    }
+
+    fn recurrent_nodes(&self) -> usize {
+        self.graph
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.states
+                    .first()
+                    .is_some_and(|id| !self.kv_buffers.contains_key(id))
+            })
+            .count()
+    }
+
+    /// Writes one pass's row, run, page and state-address tables into the step arena.
+    fn pass_tables(&mut self, runs: &[PassRun<'_>]) -> Result<PassTables> {
+        let single = runs.len() == 1;
+        let mut words = take(&mut self.table_scratch);
+        let mut bases = Vec::with_capacity(runs.len());
+        words.clear();
+        for run in runs {
+            let s = &self.sequences[&run.task.state];
+            bases.push(if single {
+                0
+            } else {
+                super::u32_size(words.len())?
+            });
+            if !single {
+                words.extend_from_slice(&s.table_mirror);
+            }
+        }
+        let (pages, pages_offset) = if single {
+            (self.sequences[&runs[0].task.state].page_table.clone(), 0)
+        } else {
+            (
+                self.step_tables.buffer.clone(),
+                self.step_tables.push(&words)?,
+            )
+        };
+        words.clear();
+        let mut first_row = 0u32;
+        let mut run_words = Vec::with_capacity(runs.len() * RunInfo::WORDS);
+        for (index, (run, base)) in runs.iter().zip(&bases).enumerate() {
+            let s = &self.sequences[&run.task.state];
+            let committed = s.tokens.len();
+            let tokens = run
+                .task
+                .tokens
+                .delta(committed)?
+                .get(run.chunk.start - committed..run.chunk.end - committed)
+                .ok_or_else(|| Error::invariant("pass chunk outside the task's new tokens"))?;
+            for (position, token) in run.chunk.clone().zip(tokens) {
+                words.extend_from_slice(
+                    &RowInfo {
+                        position: super::u32_size(position)?,
+                        token: *token,
+                        pages: *base,
+                        run: super::u32_size(index)?,
+                    }
+                    .words(),
+                );
+            }
+            let rows = super::u32_size(run.chunk.len())?;
+            run_words.extend_from_slice(&RunInfo { first_row, rows }.words());
+            first_row += rows;
+        }
+        let rows = self.step_tables.push(&words)?;
+        let runs_offset = self.step_tables.push(&run_words)?;
+        let mut states = Vec::with_capacity(self.graph.nodes.len());
+        let mut resident = Vec::new();
+        for node in &self.graph.nodes {
+            let Some(id) = node
+                .states
+                .first()
+                .filter(|id| !self.kv_buffers.contains_key(*id))
+            else {
+                states.push(None);
+                continue;
+            };
+            words.clear();
+            for run in runs {
+                let buffer = &self.sequences[&run.task.state].tensors[id];
+                // A device address is stored little-endian as two words.
+                let address = buffer.gpu_address().to_le_bytes();
+                for half in address.as_chunks::<{ size_of::<u32>() }>().0 {
+                    words.push(u32::from_le_bytes(*half));
+                }
+                resident.push(buffer.clone());
+            }
+            states.push(Some(self.step_tables.push(&words)?));
+        }
+        self.table_scratch = words;
+        Ok(PassTables {
+            pages,
+            pages_offset,
+            tables: self.step_tables.buffer.clone(),
+            rows,
+            runs: runs_offset,
+            states,
+            resident,
+        })
+    }
+
+    /// Encodes one pass; returns the dispatch count. Token rows of a multi-sequence pass are one
+    /// per sequence.
+    pub(super) fn encode_pass(
+        &mut self,
+        command: &metal::CommandBufferRef,
+        program: &ExecutionProgram,
+        step: &StepPlan,
+        runs: &[PassRun<'_>],
+    ) -> Result<usize> {
+        let single = runs.len() == 1;
+        if !single && runs.iter().any(|run| run.chunk.len() != 1) {
+            return Err(Error::invariant(
+                "a multi-sequence pass covers one row per sequence",
+            ));
+        }
+        let rows = super::u32_size(runs.iter().map(|run| run.chunk.len()).sum())?;
+        let run_count = super::u32_size(runs.len())?;
+        let logits = runs.iter().any(|run| {
+            run.chunk.end == run.task.tokens.len()
+                && run.task.tokens.readout() != OutputReadout::None
+                || self.config.prefix_cache_bytes > 0
+                    && run.chunk.end.is_multiple_of(self.config.block_size)
+        });
+        let tables = self.pass_tables(runs)?;
+        let probes = single
+            .then(|| self.sequences[&runs[0].task.state].probes.clone())
+            .flatten();
+        let mut dispatches = 0;
+        let mut pass: Option<&metal::ComputeCommandEncoderRef> = None;
+        for (index, ((node, prepared), compiled)) in self
+            .graph
+            .nodes
+            .iter()
+            .zip(&self.forward_nodes)
+            .zip(&program.operations)
+            .enumerate()
+        {
+            if prepared.head && !logits {
+                continue;
+            }
+            let timestamp_ns = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let start = Instant::now();
+            let compute = *pass.get_or_insert_with(|| open_compute(command, &tables.resident));
+            let span = if prepared.head && single {
+                RowSpan {
+                    rows: 1,
+                    first_row: rows - 1,
+                    runs: 1,
+                }
+            } else {
+                RowSpan {
+                    rows,
+                    first_row: 0,
+                    runs: run_count,
+                }
+            };
+            dispatches += self.encode_node(compute, prepared, &tables, index, span)?;
+            if let Some(probes) = &probes
+                && let Some(layer) = self.layer_outputs.get(&node.id)
+            {
+                if let Some(encoder) = pass.take() {
+                    encoder.end_encoding();
+                }
+                for (row, position) in runs[0].chunk.clone().enumerate() {
+                    MetalDevice::copy_range(
+                        command,
+                        &self.scratch[self.slots[&node.outputs[0]]],
+                        row * self.model.hidden_size,
+                        probes,
+                        (position * self.model.mixers.len() + layer) * self.model.hidden_size,
+                        self.model.hidden_size,
+                    )?;
+                }
+            }
+            let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            for run in runs {
+                if self.traces.len() == self.config.trace_capacity {
+                    self.traces.pop_front();
+                    self.trace_dropped += 1;
+                }
+                self.traces.push_back(EncodedOp {
+                    request: run.task.request,
+                    step: step.id,
+                    state: run.task.state,
+                    node: index,
+                    kernel: compiled.kernel,
+                    position: if prepared.head {
+                        run.chunk.end - 1
+                    } else {
+                        run.chunk.start
+                    },
+                    token_count: if prepared.head { 1 } else { run.chunk.len() },
+                    elapsed_ns,
+                    timestamp_ns,
+                });
+            }
+        }
+        if let Some(encoder) = pass.take() {
+            encoder.end_encoding();
+        }
+        for (row, run) in runs.iter().enumerate() {
+            let s = &self.sequences[&run.task.state];
+            self.encode_readout(command, s, run.chunk.clone(), logits, row)?;
+        }
+        Ok(dispatches)
+    }
+}
+
+/// Opens a compute pass with the state buffers that kernels reach only by address made resident.
+fn open_compute<'a>(
+    command: &'a metal::CommandBufferRef,
+    resident: &[Buffer],
+) -> &'a metal::ComputeCommandEncoderRef {
+    let encoder = command.new_compute_command_encoder();
+    if !resident.is_empty() {
+        let resources: Vec<&ResourceRef> = resident.iter().map(|buffer| &***buffer).collect();
+        encoder.use_resources(&resources, MTLResourceUsage::Read | MTLResourceUsage::Write);
+    }
+    encoder
+}
