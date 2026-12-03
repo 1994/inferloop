@@ -4,19 +4,44 @@
 
 ## 1. 现状
 
-测量环境：RTX 5090，Inkling-2-Mini，同一个 `Inkling-2-Mini-Q8_0.gguf`；llama.cpp 为
-`~/code/llama.cpp-inkling`（`b80ec40`）的 `llama-server -ngl 99 -c 4096`，两边走同一 HTTP 接口。
-原始数据：`/home/r/benchmarks/inference.rs/inkling2-decode-2026-12-03/`（`decode_prof.sh`、
-`llama_cmp.sh`、`dec.nsys-rep`、`kernels.csv`、`requests.log`）。
+测量环境：RTX 5090（32 GB，驱动 620.73，CUDA 13.5），Inkling-2-Mini，单请求，temperature 0。
 
-| 指标 | inferloop | llama.cpp |
-|---|---|---|
-| 22 token prompt | TTFT 69 ms | prompt 68 ms |
-| 48 token prompt | TTFT 144 ms | prompt 84 ms |
-| decode，64 token 输出 | TPOT 约 23 ms（最大值） | 8.9 ms/token（均值） |
-| decode，408 token 输出 | 平均约 30 ms/token，最大 40 ms | — |
+- **inferloop**：`e9dbb9f7`（#345 之后）。分别跑 HF modelopt NVFP4/MXFP8 制品和 `Inkling-2-Mini-Q8_0.gguf`。
+- **llama.cpp**：`~/code/llama.cpp-inkling`（`b80ec40`）的 `llama-server -ngl 99 -c 4096 -np 1`，同一个 Q8_0 文件。
+- **vLLM**：`0.35.0rc1.dev159+gf78f6b8ce` nightly（torch 2.14 cu132），参数为
+  `vllm serve <HF 制品> --max-model-len 4096 --reasoning-parser inkling`，同一个 HF 制品。
+  - 是否让 FlashInfer/DeepGEMM 可以 JIT，结果相同。
+  - recipe 推荐的 dspark 投机解码在 32 GB 上加载即 OOM，所以没有测投机解码。
 
-prompt 阶段在 #345 后已接近持平；decode 差 2.5 倍以上，并随上下文增长继续变慢。
+所有引擎用同一个客户端 `stream_bench.py` 测：
+- 流式 chat 请求；
+- TTFT 取第一个带内容或推理文本的 delta；
+- TPOT 取之后 delta 间隔的均值；
+- 3 次取中位数。
+
+两点口径说明：
+- 推理模型的第一个可见 delta 出现在 role 与 content 两个标记 token 之后，所以 TTFT 含约两步 decode，四个引擎都一样。
+- 512 token 一行的实际输出长度因模型提前结束推理而不同。
+
+原始数据：`/home/r/benchmarks/inference.rs/inkling2-compare-2026-12-03/`（`stream_bench.py`、`results.jsonl`、各引擎日志）。
+
+| 指标 | inferloop HF NVFP4 | inferloop GGUF Q8_0 | llama.cpp Q8_0 | vLLM NVFP4 |
+|---|---|---|---|---|
+| TTFT，24 token prompt | 88 ms | 112 ms | 47 ms | 30 ms |
+| TTFT，50 token prompt | 91 ms | 112 ms | 47 ms | 32 ms |
+| TPOT，64 token 输出 | 16.6 ms | 21.5 ms | 9.0 ms | 6.0 ms |
+| TPOT，50 token prompt / 512 token 输出 | 29.4 ms | 33.7 ms | 8.9 ms | 6.3 ms |
+
+对比结论：
+- **vLLM 与我们读同一个 NVFP4 制品**：decode 快 2.8 倍，长输出快 4.7 倍。
+- **llama.cpp 读字节数两倍的 Q8_0**：也比我们快 2.4–3.8 倍。
+- **另外两家的 TPOT 不随输出长度变化**，我们的随上下文增长而变慢。
+
+vLLM 的日志显示它在 5090 上为这个模型选择了以下后端：
+- 全局与滑窗 attention：`FLASH_ATTN`。
+- relative bias：Triton kernel `_rel_attention_kernel`，decode 时用 `_rel_decode_combine_kernel` 分块合并，也就是 split-K。
+- 卷积状态：`INKLING_SCONV_SWA`。
+- 整个模型：piecewise 加 full CUDA graph。
 
 ## 2. 时间去向
 
@@ -61,6 +86,14 @@ subtract、concat 各自一个 kernel；depth mix 每次重读全部来源行。
 | D3 | 融合 block-residual 小算子：depth mix 与其后的 unit norm 合并，softcap/subtract/concat 并入相邻 kernel；按 graph 节点数和 kernel 时间验收 | tiny 模型对照不变；每 token 节点数和小算子时间各降一半 |
 | D4 | Q8_0 稠密 GEMV 跟随 grouped-int P3 余项 | 见该方案 |
 
-验收方式：同一 Q8_0 文件、同一请求，与 llama.cpp 交替运行，报告 TPOT 均值与最大值（64、512 token
-输出）；HF NVFP4/MXFP8 制品另报。每一项单独成 PR，附 greedy 80/80 对照。目标：decode 不慢于
-llama.cpp。
+prompt 阶段：短 prompt 的 TTFT 仍比 vLLM 慢约 3 倍。其中约两步是 decode（标记 token），其余来自 prefill
+的 per-chunk 固定开销，D1–D3 之后重新测量再定方案。
+
+验收方式：
+- 用 `stream_bench.py` 与 llama.cpp、vLLM 交替运行，同一制品、同一请求，报告 TTFT 与 TPOT（64、512 token 输出）。
+- 每一项单独成 PR，附 greedy 80/80 对照。
+
+目标：
+- NVFP4 制品 decode 不慢于 vLLM；
+- Q8_0 文件 decode 不慢于 llama.cpp；
+- TPOT 不随上下文线性增长。
