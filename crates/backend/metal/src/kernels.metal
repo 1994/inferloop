@@ -288,9 +288,10 @@ inline float matrix_value(device const float* data, uint row, uint col, uint wid
   }
 }
 // Grouped-integer projection: each SIMD group computes GEMV_OUTPUTS adjacent outputs for R token
-// rows. Lanes take 32-value row chunks and resolve each output's chunk scales once, then walk the
-// chunk in 8-value pieces: decode the piece for every output, load each row's activations once and
-// apply them to all outputs, so activation reads scale with R rather than R * GEMV_OUTPUTS. The per-(row, output) fma sequence is the same
+// rows. Lanes take 32-value row chunks. Multi-row groups take their outputs BLOCK_PASS at a time
+// (host-defined): resolve each output's chunk scales once, walk the chunk in 8-value pieces, decode
+// the piece for the pass's outputs, then load each row's activations once and apply them to all of
+// them, so activation reads scale with R * GEMV_OUTPUTS / BLOCK_PASS rather than R * GEMV_OUTPUTS. The per-(row, output) fma sequence is the same
 // for every R, so decode (R = 1) and prefill (R = GEMV_ROWS) rows are bit-identical. Requires
 // inputs % Q::values() == 0.
 template<typename Q, uint R>
@@ -315,23 +316,27 @@ kernel void linear_grouped(BUFFERS(LinearArgs), GROUP) {
         sums[0][o]=sum;
       }
     }
-  } else for(uint chunk=lane;chunk<p.inputs/32;chunk+=32) {
-    typename Q::Span spans[GEMV_OUTPUTS];
-    // Outputs past the edge decode the last row; their sums are never stored.
-    for(uint o=0;o<GEMV_OUTPUTS;o++) spans[o]=Q::span(matrix+min(column+o,p.outputs-1)*row_bytes, chunk);
-    for(uint piece=0;piece<32;piece+=8) {
-      float values[GEMV_OUTPUTS][8];
-      for(uint o=0;o<GEMV_OUTPUTS;o++) spans[o].decode(piece, 8, values[o]);
-      for(uint r=0;r<R;r++) {
-        if(first+r>=s.rows) break;
-        device const float4* a=reinterpret_cast<device const float4*>(x+(first+r+s.first_row)*p.inputs+chunk*32+piece);
-        float4 low=a[0], high=a[1];
-        for(uint o=0;o<GEMV_OUTPUTS;o++) {
-          float sum=accumulate4(sums[r][o],low,float4(values[o][0],values[o][1],values[o][2],values[o][3]));
-          sums[r][o]=accumulate4(sum,high,float4(values[o][4],values[o][5],values[o][6],values[o][7]));
+  } else for(uint pass=0;pass<GEMV_OUTPUTS;pass+=BLOCK_PASS) {
+    float part[R][BLOCK_PASS]={};
+    for(uint chunk=lane;chunk<p.inputs/32;chunk+=32) {
+      typename Q::Span spans[BLOCK_PASS];
+      // Outputs past the edge decode the last row; their sums are never stored.
+      for(uint o=0;o<BLOCK_PASS;o++) spans[o]=Q::span(matrix+min(column+pass+o,p.outputs-1)*row_bytes, chunk);
+      for(uint piece=0;piece<32;piece+=8) {
+        float values[BLOCK_PASS][8];
+        for(uint o=0;o<BLOCK_PASS;o++) spans[o].decode(piece, 8, values[o]);
+        for(uint r=0;r<R;r++) {
+          if(first+r>=s.rows) break;
+          device const float4* a=reinterpret_cast<device const float4*>(x+(first+r+s.first_row)*p.inputs+chunk*32+piece);
+          float4 low=a[0], high=a[1];
+          for(uint o=0;o<BLOCK_PASS;o++) {
+            float sum=accumulate4(part[r][o],low,float4(values[o][0],values[o][1],values[o][2],values[o][3]));
+            part[r][o]=accumulate4(sum,high,float4(values[o][4],values[o][5],values[o][6],values[o][7]));
+          }
         }
       }
     }
+    for(uint r=0;r<R;r++) for(uint o=0;o<BLOCK_PASS;o++) sums[r][pass+o]=part[r][o];
   }
   for(uint r=0;r<R;r++) {
     for(uint o=0;o<GEMV_OUTPUTS;o++) {

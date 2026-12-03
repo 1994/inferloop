@@ -55,6 +55,10 @@ pub const MAX_SIMDGROUPS: u64 = 32;
 pub const GEMV_VECTOR: u32 = 4;
 /// Token rows one multi-row vectorized projection threadgroup computes.
 pub const GEMV_ROWS: u64 = 4;
+/// Outputs a block-quantized multi-row SIMD group accumulates per pass over its weights; its
+/// [`GEMV_OUTPUTS`] outputs take `GEMV_OUTPUTS / BLOCK_PASS` passes. Two per pass measured faster
+/// than four (register pressure) and one (no activation reuse) at 2 to 12 rows.
+pub const BLOCK_PASS: u64 = 2;
 /// Values in one legacy GGML block (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`).
 pub const LEGACY_BLOCK_VALUES: u32 = 32;
 /// Values in one GGML k-quant super-block (`Q4_K`, `Q5_K`, `Q6_K`); equals `GROUPED_INT_SPAN`.
