@@ -71,7 +71,9 @@ pub mod kernels {
         let pid = get_tile_block_id();
         let id = routes.partition(shape![1]).load([pid.0]).reshape(shape![]);
         let scalar: f32 = tile_to_scalar(id);
-        let expert: i32 = convert_scalar(scalar);
+        let chosen: i32 = convert_scalar(scalar);
+        // A row that is not a real token routes to -1 with zero weight; any expert serves it.
+        let expert: i32 = if chosen < 0i32 { 0i32 } else { chosen };
         let row = if ROUTED == 1 { pid.0 } else { 0i32 };
         let mut sum: Tile<f32, { [4, 32] }> = 0.0f32.broadcast(shape![4, 32]);
         for k in 0i32..((I + 31) / 32) {
@@ -102,7 +104,9 @@ pub mod kernels {
         let pid = get_tile_block_id();
         let id = routes.partition(shape![1]).load([pid.0]).reshape(shape![]);
         let scalar: f32 = tile_to_scalar(id);
-        let expert: i32 = convert_scalar(scalar);
+        let chosen: i32 = convert_scalar(scalar);
+        // A row that is not a real token routes to -1 with zero weight; any expert serves it.
+        let expert: i32 = if chosen < 0i32 { 0i32 } else { chosen };
         let row = if ROUTED == 1 { pid.0 } else { 0i32 };
         let token_scale: Tile<f32, { [1] }> = if QUANT == 1 && CHANNEL == 1 {
             let whole = x.partition(shape![1, PAD]).load([row, 0i32]);

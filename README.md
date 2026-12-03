@@ -7,7 +7,7 @@
 
 Point `infer` at a Hugging Face model folder or a `.gguf` file and it starts an HTTP server. There is no Python in the serving path, no conversion step, and no config file. The engine sizes its memory budget, batch width and KV cache from the device and the model.
 
-> **Status:** active development. CUDA (Linux) and Metal (macOS) are the execution backends; there is no CPU backend. Model coverage is the Qwen 3.x family plus dense Llama/Mistral. See [limits](#limits).
+> **Status:** active development. CUDA (Linux) and Metal (macOS) are the execution backends; there is no CPU backend. Model coverage is the Qwen 3.x family, Inkling 2 and dense Llama/Mistral. See [limits](#limits).
 
 ## Quick start
 
@@ -37,12 +37,13 @@ The `model` field must match the name from `GET /v1/models`. Set it with `--serv
 | Qwen3, Qwen3-MoE | ✓ | — |
 | Qwen3-Next, Qwen3.5 / Qwen3.5-MoE (hybrid attention, incl. vision) | ✓ | — |
 | Qwen3-VL | ✓ | ✓ (CUDA), with a sibling `mmproj-*.gguf` for vision |
+| Inkling 2 (looped block-residual MoE; text) | ✓ (CUDA), including modelopt NVFP4/MXFP8 | ✓ (CUDA) |
 | Llama, Mistral (dense) | ✓ | — |
 
 | Weights | CUDA | Metal |
 |---|---|---|
 | Safetensors F32 / BF16 / F16 | ✓ | ✓ |
-| Safetensors FP8 (per-channel, block) and NVFP4 | ✓ | — |
+| Safetensors FP8 (per-channel, block), NVFP4 and MXFP8 | ✓ | — |
 | GGUF F32 / F16 / BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K | ✓ | — |
 
 - **Safetensors:** weights are memory-mapped and read in place. The tokenizer and chat template come from the same folder.
@@ -128,8 +129,9 @@ Speed claims in this repository come from paired release runs on the same hardwa
 ## Limits
 
 - Model coverage is the architectures listed above.
-- GGUF runs on CUDA only and covers the Qwen3-VL architecture. Q2_K, Q3_K, IQ-family types and quantized (Q8_0/Q4_0) KV are not supported.
+- GGUF runs on CUDA only and covers the Qwen3-VL and Inkling 2 architectures. Q2_K, Q3_K, IQ-family types and quantized (Q8_0/Q4_0) KV are not supported.
 - Quantized GGUF prompt processing and decode are still slower than llama.cpp on the same file.
+- Inkling 2 serves text on CUDA only: its vision tower and MTP draft are not wired yet, and its operator kernels ship PTX for compute capability 12.0 only. Its reply envelope does not support a required or named `tool_choice`; automatic tool calls and reasoning are parsed.
 - Media requests do not use prefix reuse or speculative decoding, and one prompt carries one media modality.
 - CUDA kernels depend on the cuTile JIT toolchain; ahead-of-time coverage is in progress.
 - No CPU execution backend.

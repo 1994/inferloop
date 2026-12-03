@@ -511,6 +511,7 @@ impl BlockResidual for TileBlockResidual {
         active: usize,
         normalize: bool,
         scale: f32,
+        positions: Option<Positions<'_>>,
     ) -> Result<()> {
         let experts = bias.len();
         if experts == 0
@@ -526,6 +527,10 @@ impl BlockResidual for TileBlockResidual {
         for buffer in [out, logits, bias] {
             recording.retain(buffer);
         }
+        let (metadata, rule) = positions.map_or((0, 0), |positions| {
+            recording.retain(positions.metadata);
+            (positions.metadata.address(), positions.rows.rule())
+        });
         let arguments = vec![
             Argument::buffer(out),
             Argument::buffer(logits),
@@ -534,6 +539,8 @@ impl BlockResidual for TileBlockResidual {
             Argument::I32(index(active)?),
             Argument::I32(i32::from(normalize)),
             Argument::F32(scale),
+            Argument::Address(metadata),
+            Argument::I32(rule),
         ];
         self.record(
             recording,

@@ -129,6 +129,10 @@ impl<'a> Capture<'a> {
                 active,
                 normalize,
                 scale,
+                // Only a prompt chunk's metadata says which rows are padding.
+                matches!(self.mode, CaptureMode::Prefill)
+                    .then(|| self.positions())
+                    .transpose()?,
             )
             .map_err(error)
     }
