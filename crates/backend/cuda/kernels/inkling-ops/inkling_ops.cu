@@ -26,6 +26,8 @@ constexpr float NO_EXPERT = -1.0f;
 // Static shared capacities; the host refuses larger geometries.
 constexpr int MAX_EXTENT = 2048;
 constexpr int MAX_EXPERTS = 1024;
+// Depth-mix sources; the entry takes one pointer per source.
+constexpr int MAX_SOURCES = 8;
 constexpr int MAX_HEAD_DIM = 256;
 // Attention launches ATTENTION_THREADS per (row, head): groups of KEY_LANES lanes share one key.
 constexpr int ATTENTION_THREADS = 256;
@@ -331,8 +333,11 @@ __global__ void inkling_head_clip(
     }
 }
 
-// One block per row: sources s (up to eight) scaled to unit RMS, softmax over q . n_s / sqrt(H),
-// out = sum_s p_s n_s. `query` is one query row of `hidden` values.
+// One block per row: sources s (up to MAX_SOURCES) scaled to unit RMS, softmax over
+// q . n_s / sqrt(H), out = sum_s p_s n_s. `query` is one query row of `hidden` values.
+//
+// One pass accumulates every source's square sum and query dot, and a single block reduction
+// combines all 2 * sources partials, so the block synchronizes twice instead of per source.
 __global__ void inkling_depth_mix(
     float* out,
     const float* query,
@@ -347,33 +352,68 @@ __global__ void inkling_depth_mix(
     int sources,
     int hidden,
     float epsilon) {
-    __shared__ float shared[WARP];
-    const float* source[8] = {s0, s1, s2, s3, s4, s5, s6, s7};
+    __shared__ float partial[2 * MAX_SOURCES][WARP];
+    __shared__ float weight[MAX_SOURCES];
+    const float* source[MAX_SOURCES] = {s0, s1, s2, s3, s4, s5, s6, s7};
     const int64_t offset = static_cast<int64_t>(blockIdx.x) * hidden;
-    float inverse[8];
-    float score[8];
-    float maximum = MASKED;
-    for (int s = 0; s < sources; ++s) {
-        const float* row = source[s] + offset;
-        float square = 0.0f;
-        float dot = 0.0f;
-        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-            square += row[i] * row[i];
-            dot += query[i] * row[i];
+    float square[MAX_SOURCES];
+    float dot[MAX_SOURCES];
+#pragma unroll
+    for (int s = 0; s < MAX_SOURCES; ++s) {
+        square[s] = 0.0f;
+        dot[s] = 0.0f;
+    }
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        const float q = query[i];
+#pragma unroll
+        for (int s = 0; s < MAX_SOURCES; ++s) {
+            if (s < sources) {
+                const float value = source[s][offset + i];
+                square[s] += value * value;
+                dot[s] += q * value;
+            }
         }
-        inverse[s] = rsqrtf(block_sum(square, shared) / static_cast<float>(hidden) + epsilon);
-        score[s] = block_sum(dot, shared) * inverse[s] * rsqrtf(static_cast<float>(hidden));
-        maximum = fmaxf(maximum, score[s]);
     }
-    float total = 0.0f;
-    for (int s = 0; s < sources; ++s) {
-        score[s] = expf(score[s] - maximum);
-        total += score[s];
+    const int lane = threadIdx.x % WARP;
+    const int warp = threadIdx.x / WARP;
+#pragma unroll
+    for (int s = 0; s < MAX_SOURCES; ++s) {
+        const float squares = warp_sum(square[s]);
+        const float dots = warp_sum(dot[s]);
+        if (lane == 0) {
+            partial[2 * s][warp] = squares;
+            partial[2 * s + 1][warp] = dots;
+        }
     }
+    __syncthreads();
+    // Warp 0 finishes the reduction and the softmax; lane l < sources owns source l.
+    if (warp == 0) {
+        const int warps = blockDim.x / WARP;
+        float squares = 0.0f;
+        float dots = 0.0f;
+        for (int w = 0; w < warps; ++w) {
+            squares += lane < sources ? partial[2 * lane][w] : 0.0f;
+            dots += lane < sources ? partial[2 * lane + 1][w] : 0.0f;
+        }
+        const float inverse = rsqrtf(squares / static_cast<float>(hidden) + epsilon);
+        const float score = lane < sources
+                                ? dots * inverse * rsqrtf(static_cast<float>(hidden))
+                                : MASKED;
+        float maximum = score;
+        for (int o = WARP / 2; o > 0; o /= 2) {
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, o));
+        }
+        const float exponent = lane < sources ? expf(score - maximum) : 0.0f;
+        const float total = warp_sum(exponent);
+        if (lane < sources) {
+            weight[lane] = exponent / total * inverse;
+        }
+    }
+    __syncthreads();
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
         float value = 0.0f;
         for (int s = 0; s < sources; ++s) {
-            value += score[s] / total * inverse[s] * source[s][offset + i];
+            value += weight[s] * source[s][offset + i];
         }
         out[offset + i] = value;
     }
