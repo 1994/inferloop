@@ -28,6 +28,8 @@ const PTX: &str = include_str!("../../../cuda/kernels/inkling-ops/inkling-ops-sm
 const THREADS: u32 = 256;
 /// One warp: the clip entry runs a warp per head.
 const WARP: u32 = 32;
+/// The widest block the row reductions take (32 warps, the kernels' shared capacity).
+const MAX_ROW_THREADS: u32 = 1024;
 /// Threads of one attention (row, head) block; the kernel's `ATTENTION_THREADS`.
 const ATTENTION_THREADS: u32 = 256;
 /// Every entry of the module.
@@ -114,6 +116,16 @@ fn grid(work: usize, per_block: usize) -> Result<u32> {
 
 const fn unit(threads: u32) -> usize {
     threads as usize
+}
+
+/// Threads of a block that reduces one row of `width` values: one per value, in whole warps, up
+/// to `MAX_ROW_THREADS`. A decode row is a single block, so the width of the block sets how many
+/// reads are in flight.
+fn row_threads(width: usize) -> u32 {
+    let threads = width
+        .next_multiple_of(unit(WARP))
+        .min(unit(MAX_ROW_THREADS));
+    u32::try_from(threads).unwrap_or(MAX_ROW_THREADS)
 }
 
 /// The block-residual decoder kernels of one device; the module loads on the first launch.
@@ -312,7 +324,7 @@ impl BlockResidual for TileBlockResidual {
         self.record(
             recording,
             "inkling_unit_norm",
-            (grid(x.len() / width, 1)?, THREADS),
+            (grid(x.len() / width, 1)?, row_threads(width)),
             arguments,
         )
     }
@@ -425,7 +437,7 @@ impl BlockResidual for TileBlockResidual {
         self.record(
             recording,
             "inkling_depth_mix",
-            (grid(out.len() / hidden, 1)?, THREADS),
+            (grid(out.len() / hidden, 1)?, row_threads(hidden)),
             arguments,
         )
     }
