@@ -35,6 +35,14 @@ impl<'a> Capture<'a> {
         }
     }
 
+    /// Rows one launch addresses: a per-lane capture one, every other mode all of the slot's.
+    fn slot_rows(&self) -> usize {
+        match self.mode {
+            CaptureMode::Row(_) => 1,
+            _ => self.arena.lanes(),
+        }
+    }
+
     fn positions(&self) -> Result<Positions<'a>> {
         Ok(Positions {
             metadata: self.metadata,
@@ -56,16 +64,26 @@ impl<'a> Capture<'a> {
             TensorOp::Softcap { cap } => kernels.softcap(self.scope, out, input(0)?, cap),
             TensorOp::Subtract => kernels.subtract(self.scope, out, input(0)?, input(1)?),
             TensorOp::Concat => {
-                // A per-lane capture addresses one row; every other mode, all of the slot's rows.
-                let rows = match self.mode {
-                    CaptureMode::Row(_) => 1,
-                    _ => self.arena.lanes(),
-                };
-                kernels.concat(self.scope, out, input(0)?, input(1)?, rows)
+                kernels.concat(self.scope, out, input(0)?, input(1)?, self.slot_rows())
             }
             TensorOp::UnitNorm { head_dim, epsilon } => {
-                kernels.unit_norm(self.scope, out, input(0)?, head_dim, epsilon)
+                let sources = (0..node.inputs.len())
+                    .map(input)
+                    .collect::<Result<Vec<_>>>()?;
+                kernels.unit_norm(
+                    self.scope,
+                    out,
+                    &sources,
+                    self.slot_rows(),
+                    head_dim,
+                    epsilon,
+                )
             }
+            TensorOp::GatedUpdate => kernels.gated_update(
+                self.scope,
+                out,
+                [input(0)?, input(1)?, input(2)?, input(3)?],
+            ),
             TensorOp::HeadClip {
                 heads,
                 head_dim,

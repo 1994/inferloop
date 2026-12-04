@@ -25,7 +25,8 @@ pub use attention::{
 };
 pub use block_residual::{
     AttentionOperands, BiasedAttention, BlockResidual, LogGain, MAX_DEPTH_SOURCES, MAX_EXPERTS,
-    MAX_EXTENT, MAX_HEAD_DIM, Positions, Rows, SHORT_CONV_TAPS, ShortConvOperands,
+    MAX_EXTENT, MAX_HEAD_DIM, MAX_UNIT_NORM_SOURCES, Positions, Rows, SHORT_CONV_TAPS,
+    ShortConvOperands,
 };
 pub use buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
 pub use draft::{

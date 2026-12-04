@@ -160,7 +160,8 @@ impl NodeArgs {
             | TensorOp::UnitNorm { .. }
             | TensorOp::Softcap { .. }
             | TensorOp::Concat
-            | TensorOp::Subtract => {
+            | TensorOp::Subtract
+            | TensorOp::GatedUpdate => {
                 return Err(Error::unsupported(format!(
                     "no dense kernel ABI for {:?}",
                     node.op.operation(false)

@@ -165,7 +165,10 @@ class Graph:
             )
             return [(normed * weight).flatten()]
         if name == "UnitNorm":
-            return [unit_rms(x[0], fields["head_dim"], fields["epsilon"])]
+            return [torch.cat([unit_rms(v, fields["head_dim"], fields["epsilon"]) for v in x])]
+        if name == "GatedUpdate":
+            value, message, forget, gain = x
+            return [value - torch.tanh(forget) * value + torch.tanh(gain) * message]
         if name in ("Add", "Subtract", "Multiply"):
             return [
                 {"Add": torch.add, "Subtract": torch.sub, "Multiply": torch.mul}[name](x[0], x[1])
