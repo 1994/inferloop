@@ -649,3 +649,90 @@ fn biased_attention_with_sinks_matches_the_reference() -> Result<()> {
     }
     Ok(())
 }
+
+/// Fields of one lane's metadata row and the field holding its position.
+const LANE_FIELDS: usize = 4;
+const LANE_POSITION: usize = 2;
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn biased_attention_over_decode_lanes_matches_the_reference() -> Result<()> {
+    let bench = Bench::new()?;
+    let (heads, kv_heads, dim, rank) = HEADS;
+    let (window, extent) = (Some(40), 24);
+    let case = AttentionCase::new(extent);
+    let expected = case.reference(window, extent)?;
+    let (keys, vals, table) = case.paged();
+    // Two busy lanes, one past the window and one inside it, and an idle lane.
+    let lanes: [Option<usize>; 3] = [Some(STEPS - 1), Some(10), None];
+    let row = |values: &[f32], width: usize, step: Option<usize>| {
+        step.map_or_else(
+            || vec![0.0; width],
+            |step| values[step * width..(step + 1) * width].to_vec(),
+        )
+    };
+    let gather = |values: &[f32], width: usize| -> Vec<f32> {
+        lanes
+            .iter()
+            .flat_map(|step| row(values, width, *step))
+            .collect()
+    };
+    let mut metadata = vec![0; lanes.len() * LANE_FIELDS];
+    for (lane, step) in lanes.iter().enumerate() {
+        metadata[lane * LANE_FIELDS + LANE_POSITION] =
+            step.map_or(Ok(-1), i32::try_from).map_err(error)?;
+    }
+    let stride = table.len();
+    let tables: Vec<i32> = lanes.iter().flat_map(|_| table.clone()).collect();
+    let (ks, vs, ts) = (bench.f32s(keys)?, bench.f32s(vals)?, bench.i32s(tables)?);
+    let qs = bench.f32s(gather(&case.q, heads * dim))?;
+    let rs = bench.f32s(gather(&case.relative, heads * rank))?;
+    let sk = bench.f32s(gather(&case.sinks, heads))?;
+    let bk = bench.f32s(case.bank)?;
+    let md = bench.i32s(metadata)?;
+    let out = bench.f32s(vec![f32::NAN; lanes.len() * heads * dim])?;
+    bench.run(|scope| {
+        let plan = BiasedAttention {
+            heads,
+            kv_heads,
+            dim,
+            window: window.unwrap_or(0),
+            rank,
+            extent,
+            block: BLOCK,
+            table_stride: stride,
+        };
+        let cache = KvCache {
+            buffers: KvBuffers::F32 {
+                keys: buffer(&ks)?,
+                values: buffer(&vs)?,
+            },
+            groups: kv_heads,
+            dim,
+            scales: [1.0, 1.0],
+        };
+        let operands = AttentionOperands {
+            out: buffer(&out)?,
+            query: buffer(&qs)?,
+            cache,
+            relative: buffer(&rs)?,
+            bank: buffer(&bk)?,
+            sinks: buffer(&sk)?,
+            table: buffer(&ts)?,
+        };
+        let positions = Positions {
+            metadata: buffer(&md)?,
+            rows: Rows::Lanes,
+        };
+        bench
+            .kernels
+            .block_residual
+            .attention(scope, plan, operands, positions)
+            .map_err(error)
+    })?;
+    close(
+        &bench.read(&out)?,
+        &gather(&expected, heads * dim),
+        "attention over decode lanes",
+    )
+}

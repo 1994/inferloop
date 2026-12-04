@@ -31,8 +31,13 @@ const THREADS: u32 = 256;
 const WARP: u32 = 32;
 /// The widest block the row reductions take (32 warps, the kernels' shared capacity).
 const MAX_ROW_THREADS: u32 = 1024;
-/// Threads of one attention (row, head) block; the kernel's `ATTENTION_THREADS`.
-const ATTENTION_THREADS: u32 = 256;
+/// Threads of one attention (row, head) block over decode lanes: a lane is one block per head,
+/// too few blocks to fill the device, so each block scans with the most key groups the kernel
+/// holds (its `MAX_ATTENTION_THREADS`).
+const LANE_ATTENTION_THREADS: u32 = 1024;
+/// Threads of one attention block over a prompt chunk, which already launches a block per
+/// (row, head); wider blocks would leave most groups idle on short prefixes.
+const PROMPT_ATTENTION_THREADS: u32 = 256;
 /// Every entry of the module.
 const ENTRIES: [&str; 13] = [
     "inkling_split_columns",
@@ -128,6 +133,14 @@ fn row_threads(width: usize) -> u32 {
         .next_multiple_of(unit(WARP))
         .min(unit(MAX_ROW_THREADS));
     u32::try_from(threads).unwrap_or(MAX_ROW_THREADS)
+}
+
+/// Threads of one attention (row, head) block under the row rule.
+const fn attention_threads(rows: Rows) -> u32 {
+    match rows {
+        Rows::Lanes => LANE_ATTENTION_THREADS,
+        Rows::Prefill => PROMPT_ATTENTION_THREADS,
+    }
 }
 
 /// The block-residual decoder kernels of one device; the module loads on the first launch.
@@ -719,11 +732,7 @@ impl BlockResidual for TileBlockResidual {
             Argument::F32(cache.scales[0]),
             Argument::F32(cache.scales[1]),
         ];
-        self.record(
-            recording,
-            name,
-            (grid(rows * heads, 1)?, ATTENTION_THREADS),
-            arguments,
-        )
+        let shape = (grid(rows * heads, 1)?, attention_threads(positions.rows));
+        self.record(recording, name, shape, arguments)
     }
 }
