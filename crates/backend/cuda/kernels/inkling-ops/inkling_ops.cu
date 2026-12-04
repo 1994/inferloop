@@ -26,10 +26,35 @@ constexpr float NO_EXPERT = -1.0f;
 // Static shared capacities; the host refuses larger geometries.
 constexpr int MAX_EXTENT = 2048;
 constexpr int MAX_EXPERTS = 1024;
+constexpr int MAX_HEAD_DIM = 256;
+// Attention launches ATTENTION_THREADS per (row, head): groups of KEY_LANES lanes share one key.
+constexpr int ATTENTION_THREADS = 256;
+constexpr int KEY_LANES = 16;
+constexpr int ATTENTION_GROUPS = ATTENTION_THREADS / KEY_LANES;
+constexpr int MAX_PER_LANE = MAX_HEAD_DIM / KEY_LANES;
+
+// Shared state of one attention block: the bias profile and each group's partial softmax.
+struct AttentionScratch {
+    float profile[MAX_EXTENT];
+    float maximum[ATTENTION_GROUPS];
+    float total[ATTENTION_GROUPS];
+    float partial[ATTENTION_GROUPS][MAX_HEAD_DIM];
+};
 
 __device__ __forceinline__ float warp_sum(float value) {
     for (int offset = WARP / 2; offset > 0; offset /= 2) {
         value += __shfl_xor_sync(0xffffffffu, value, offset);
+    }
+    return value;
+}
+
+// Sum over the KEY_LANES aligned lanes of a group. Groups sharing a warp may run different
+// iteration counts, so the mask names only the caller's group.
+__device__ __forceinline__ float group_sum(float value) {
+    constexpr unsigned GROUP_MASK = (1u << KEY_LANES) - 1u;
+    const unsigned mask = GROUP_MASK << (threadIdx.x % WARP / KEY_LANES * KEY_LANES);
+    for (int offset = KEY_LANES / 2; offset > 0; offset /= 2) {
+        value += __shfl_xor_sync(mask, value, offset);
     }
     return value;
 }
@@ -87,12 +112,17 @@ __device__ __forceinline__ float decode<__nv_fp8_e4m3>(__nv_fp8_e4m3 value, floa
     return static_cast<float>(value) * scale;
 }
 
-// Attention of one (row, query head) over the paged cache; one warp per block.
+// Attention of one (row, query head) over the paged cache; one block of ATTENTION_THREADS.
 //
 // Keys and values are `[kv_heads, rows, dim]` with logical block `b` of the sequence stored at
 // physical block `table[table_offset + b]` of `block` rows. The score of the key at backward
 // distance d is q.k / sqrt(dim), plus `sum_r relative[row, head, r] * bank[r, d]` when d < extent;
 // the sink logit joins the softmax with a zero value.
+//
+// The block splits into ATTENTION_GROUPS groups of KEY_LANES lanes. Group g scans positions
+// start + g, start + g + ATTENTION_GROUPS, ... with its own running softmax, each lane holding
+// dim / KEY_LANES consecutive dims, so the groups' cache reads overlap instead of one warp walking
+// the window serially. The groups' partial states merge in shared memory with the sink.
 template <typename E>
 __device__ void attend(
     float* out,
@@ -104,7 +134,7 @@ __device__ void attend(
     const float* sinks,
     const int* metadata,
     const int* table,
-    float* profile,
+    AttentionScratch& scratch,
     int rule,
     int table_stride,
     int heads,
@@ -119,68 +149,90 @@ __device__ void attend(
     float value_scale) {
     const int row = blockIdx.x / heads;
     const int head = blockIdx.x % heads;
-    const int lane = threadIdx.x;
     const int position = row_position(metadata, rule, row);
     float* destination = out + (static_cast<int64_t>(row) * heads + head) * dim;
     if (position < 0) {
-        for (int d = lane; d < dim; d += WARP) {
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) {
             destination[d] = 0.0f;
         }
         return;
     }
     const int kv = head / (heads / kv_heads);
     const int table_offset = rule == 0 ? row * table_stride : 0;
+    const int start = window > 0 && position + 1 > window ? position + 1 - window : 0;
+    // Only distances inside the window need a bias.
+    const int biased = min(extent, position - start + 1);
     const float* state = relative + (static_cast<int64_t>(row) * heads + head) * rank;
-    for (int d = lane; d < extent; d += WARP) {
+    for (int d = threadIdx.x; d < biased; d += blockDim.x) {
         float sum = 0.0f;
         for (int r = 0; r < rank; ++r) {
             sum += state[r] * bank[r * extent + d];
         }
-        profile[d] = sum;
+        scratch.profile[d] = sum;
     }
-    __syncwarp();
-    // Each lane holds dims lane, lane + 32, ... of the query and of the output.
-    constexpr int MAX_PER_LANE = 8;
-    const int per_lane = dim / WARP;
+    __syncthreads();
+    const int group = threadIdx.x / KEY_LANES;
+    const int member = threadIdx.x % KEY_LANES;
+    const int per_lane = dim / KEY_LANES;
+    const int first_dim = member * per_lane;
     float q[MAX_PER_LANE];
     float acc[MAX_PER_LANE];
     const float scaling = rsqrtf(static_cast<float>(dim));
-    const float* query_row = query + (static_cast<int64_t>(row) * heads + head) * dim;
+    const float* query_row = query + (static_cast<int64_t>(row) * heads + head) * dim + first_dim;
     for (int i = 0; i < per_lane; ++i) {
-        q[i] = query_row[lane + i * WARP] * scaling;
+        q[i] = query_row[i] * scaling;
         acc[i] = 0.0f;
     }
-    // The sink starts the running softmax: maximum = sink, sum = exp(0), value zero.
-    float maximum = sinks[row * heads + head];
-    float total = 1.0f;
-    const int start = window > 0 && position + 1 > window ? position + 1 - window : 0;
-    for (int p = start; p <= position; ++p) {
+    float maximum = MASKED;
+    float total = 0.0f;
+    for (int p = start + group; p <= position; p += ATTENTION_GROUPS) {
         const int physical = table[table_offset + p / block] * block + p % block;
         if (physical >= cache_rows) {
-            break;
+            continue;
         }
-        const int64_t base = (static_cast<int64_t>(kv) * cache_rows + physical) * dim;
+        const int64_t base = (static_cast<int64_t>(kv) * cache_rows + physical) * dim + first_dim;
         float dot = 0.0f;
         for (int i = 0; i < per_lane; ++i) {
-            dot += q[i] * decode<E>(keys[base + lane + i * WARP], key_scale);
+            dot += q[i] * decode<E>(keys[base + i], key_scale);
         }
-        float score = warp_sum(dot);
+        float score = group_sum(dot);
         const int distance = position - p;
         if (distance < extent) {
-            score += profile[distance];
+            score += scratch.profile[distance];
         }
         const float updated = fmaxf(maximum, score);
         const float correction = expf(maximum - updated);
         const float weight = expf(score - updated);
         total = total * correction + weight;
         for (int i = 0; i < per_lane; ++i) {
-            acc[i] = acc[i] * correction
-                     + weight * decode<E>(values[base + lane + i * WARP], value_scale);
+            acc[i] = acc[i] * correction + weight * decode<E>(values[base + i], value_scale);
         }
         maximum = updated;
     }
+    if (member == 0) {
+        scratch.maximum[group] = maximum;
+        scratch.total[group] = total;
+    }
     for (int i = 0; i < per_lane; ++i) {
-        destination[lane + i * WARP] = acc[i] / total;
+        scratch.partial[group][first_dim + i] = acc[i];
+    }
+    __syncthreads();
+    // The sink starts the merge: maximum = sink, sum = exp(0), value zero.
+    const float sink = sinks[row * heads + head];
+    float merged = sink;
+    for (int g = 0; g < ATTENTION_GROUPS; ++g) {
+        merged = fmaxf(merged, scratch.maximum[g]);
+    }
+    float denominator = expf(sink - merged);
+    for (int g = 0; g < ATTENTION_GROUPS; ++g) {
+        denominator += scratch.total[g] * expf(scratch.maximum[g] - merged);
+    }
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        float sum = 0.0f;
+        for (int g = 0; g < ATTENTION_GROUPS; ++g) {
+            sum += scratch.partial[g][d] * expf(scratch.maximum[g] - merged);
+        }
+        destination[d] = sum / denominator;
     }
 }
 
@@ -491,8 +543,8 @@ __global__ void inkling_attention_f32(
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
     int block, int cache_rows, float key_scale, float value_scale) {
-    __shared__ float profile[MAX_EXTENT];
-    attend<float>(out, query, keys, values, relative, bank, sinks, metadata, table, profile, rule,
+    __shared__ AttentionScratch scratch;
+    attend<float>(out, query, keys, values, relative, bank, sinks, metadata, table, scratch, rule,
                  table_stride, heads, kv_heads, dim, window, rank, extent, block, cache_rows,
                  key_scale, value_scale);
 }
@@ -502,8 +554,8 @@ __global__ void inkling_attention_f16(
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
     int block, int cache_rows, float key_scale, float value_scale) {
-    __shared__ float profile[MAX_EXTENT];
-    attend<__half>(out, query, keys, values, relative, bank, sinks, metadata, table, profile, rule,
+    __shared__ AttentionScratch scratch;
+    attend<__half>(out, query, keys, values, relative, bank, sinks, metadata, table, scratch, rule,
                  table_stride, heads, kv_heads, dim, window, rank, extent, block, cache_rows,
                  key_scale, value_scale);
 }
@@ -513,8 +565,8 @@ __global__ void inkling_attention_fp8(
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
     int block, int cache_rows, float key_scale, float value_scale) {
-    __shared__ float profile[MAX_EXTENT];
-    attend<__nv_fp8_e4m3>(out, query, keys, values, relative, bank, sinks, metadata, table, profile, rule,
+    __shared__ AttentionScratch scratch;
+    attend<__nv_fp8_e4m3>(out, query, keys, values, relative, bank, sinks, metadata, table, scratch, rule,
                  table_stride, heads, kv_heads, dim, window, rank, extent, block, cache_rows,
                  key_scale, value_scale);
 }
