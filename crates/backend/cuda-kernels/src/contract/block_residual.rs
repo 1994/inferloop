@@ -10,6 +10,8 @@ use infer_core::{Error, Result};
 
 /// Depth-mix sources one launch takes.
 pub const MAX_DEPTH_SOURCES: usize = 8;
+/// Operands of a gated update: x, message, forget and gain.
+pub const GATED_UPDATE_OPERANDS: usize = 4;
 /// Most sources one unit-norm launch concatenates.
 pub const MAX_UNIT_NORM_SOURCES: usize = 2;
 /// Relative-bias extent the attention entry's shared profile holds.
@@ -200,7 +202,7 @@ pub trait BlockResidual: Send + Sync {
         &self,
         _recording: &Recording<'_>,
         _out: Buffer<'_, f32>,
-        [_x, _message, _forget, _gain]: [Buffer<'_, f32>; 4],
+        [_x, _message, _forget, _gain]: [Buffer<'_, f32>; GATED_UPDATE_OPERANDS],
     ) -> Result<()> {
         Err(unsupported("BlockResidual::gated_update"))
     }

@@ -95,7 +95,7 @@ fn gated_update(inputs: &[&[f32]]) -> Result<Vec<f32>> {
             let x_i = f64::from(x[i]);
             let forget = f64::from(forget[i]).tanh();
             let gain = f64::from(gain[i]).tanh();
-            (x_i - forget * x_i + gain * f64::from(message[i])) as f32
+            gain.mul_add(f64::from(message[i]), forget.mul_add(-x_i, x_i)) as f32
         })
         .collect())
 }

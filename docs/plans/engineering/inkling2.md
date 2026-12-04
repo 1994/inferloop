@@ -36,7 +36,7 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 |---|---|---|
 | 循环三遍、共享权重、每遍独立 KV/卷积状态 | K3 已完成 | **recipe**：`block_residual::lower` 展开成 48 次层应用；`Builder::weight` 按槽去重，同一层的三遍读同一个权重张量；每次应用 1 个 KV + 4 个卷积状态。runtime/state 只看到更多状态张量，不知道有循环 |
 | 块注意力残差（对少量 block 状态的 softmax 加权） | K2 已加 | **IR**：`DepthMix { queries, hidden, epsilon }`，输入为 query 权重与若干来源（block 状态 + 部分和），每个来源先做无权 RMS 归一，输出 `queries` 个混合结果；上一遍的 message 读取同用此算子（K2） |
-| message gate（拼接后降维、tanh 门） | K3 已完成 | IR 加 `Concat` 与 `Subtract`：按存储形状直接用 `[64, 4608]` 降维权重，不需要权重切片；tanh 是 `Softcap{1}` |
+| message gate（拼接后降维、tanh 门） | K3 已完成；2026-12-05 融合 | `UnitNorm` 接受多个输入并按序拼接归一结果，直接接 `[64, 4608]` 降维权重，不需要权重切片；`GatedUpdate` 一次算出 `x - tanh(f)·x + tanh(g)·m`。一个门从 11 个 kernel 降到 5 个，三个投影仍走通用 linear 路径（权重格式由它负责） |
 | 每头缩放 + L2 截断 + 位置对数缩放；V 的无权 RMSNorm | K2 已加 | **IR**：`HeadClip { heads, head_dim, threshold, scaled, log_scale: Option<LogScale> }`（Q、K、相对偏置状态共用），`UnitNorm { head_dim, epsilon }`（V、message gate）；位置来自已有的逐行位置元数据 |
 | 相对位置偏置 + sink 的注意力 | IR 与 CPU 参考 K2 已加 | **IR**：`Attention` 加 `bias: Option<RelativeBias{rank, extent}>` 与 `sinks: bool`（serde 默认值，旧图不变），偏置状态、偏置库与 sink 作为节点输入；CUDA 与 Metal 在加载时明确拒绝，K4 实现 prefill/decode/分页 |
 | 短卷积（静态与动态核） | K2 已加 | **IR**：新算子 `ShortConv { channels, kernel, dynamic_heads }`，含残差与 `1/sqrt(taps+1)`、无激活；不扩展 `Conv`：后者带 SiLU、无残差，是 GDN 的语义，混在一起会让现有 kernel 认错。状态仍是 `StateKind::Conv` |

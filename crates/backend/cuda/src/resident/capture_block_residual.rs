@@ -12,8 +12,8 @@ use super::{
 use crate::constants::KV_BLOCK_TOKENS;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
-    AppendBuffers, AttentionOperands, BiasedAttention, BlockResidual, KvCache, LogGain, Positions,
-    PrefillAppendPlan, Rows, ShortConvOperands,
+    AppendBuffers, AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS,
+    KvCache, LogGain, Positions, PrefillAppendPlan, Rows, ShortConvOperands,
 };
 use infer_ir::{RouteScoring, TensorNode, TensorOp};
 
@@ -36,7 +36,7 @@ impl<'a> Capture<'a> {
     }
 
     /// Rows one launch addresses: a per-lane capture one, every other mode all of the slot's.
-    fn slot_rows(&self) -> usize {
+    const fn slot_rows(&self) -> usize {
         match self.mode {
             CaptureMode::Row(_) => 1,
             _ => self.arena.lanes(),
@@ -79,11 +79,14 @@ impl<'a> Capture<'a> {
                     epsilon,
                 )
             }
-            TensorOp::GatedUpdate => kernels.gated_update(
-                self.scope,
-                out,
-                [input(0)?, input(1)?, input(2)?, input(3)?],
-            ),
+            TensorOp::GatedUpdate => {
+                let operands: [_; GATED_UPDATE_OPERANDS] = (0..GATED_UPDATE_OPERANDS)
+                    .map(input)
+                    .collect::<Result<Vec<_>>>()?
+                    .try_into()
+                    .map_err(|_| error("gated update operands"))?;
+                kernels.gated_update(self.scope, out, operands)
+            }
             TensorOp::HeadClip {
                 heads,
                 head_dim,

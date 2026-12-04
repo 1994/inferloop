@@ -4,8 +4,8 @@ use super::recurrent_lowering::Recurrence;
 use crate::constants::MAX_HIDDEN_SIZE;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM, MAX_UNIT_NORM_SOURCES,
-    SHORT_CONV_TAPS,
+    GATED_UPDATE_OPERANDS, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM,
+    MAX_UNIT_NORM_SOURCES, SHORT_CONV_TAPS,
 };
 use infer_ir::{DataflowGraph, RouteScoring, TensorNode, TensorOp, TensorStorage};
 use std::collections::BTreeMap;
@@ -13,8 +13,6 @@ use std::collections::BTreeSet;
 
 /// `GatedNorm` binds activation, gate and norm weight inputs.
 const GATED_NORM_INPUTS: usize = 3;
-/// `GatedUpdate` binds x, message, forget and gain inputs.
-const GATED_UPDATE_INPUTS: usize = 4;
 /// Delta-rule mixer binds qkv, beta, alpha, log-decay and bias inputs.
 const DELTA_INPUTS: usize = 5;
 /// Attention binds query, key and value inputs, before any relative bias or sinks.
@@ -135,7 +133,7 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
         TensorOp::ExpertLinear { experts, .. } => (2 + experts, 1, 0),
         TensorOp::Split { widths, .. } => (1, widths.len(), 0),
         TensorOp::GatedNorm { .. } => (GATED_NORM_INPUTS, 1, 0),
-        TensorOp::GatedUpdate => (GATED_UPDATE_INPUTS, 1, 0),
+        TensorOp::GatedUpdate => (GATED_UPDATE_OPERANDS, 1, 0),
         // One unit-norm launch concatenates at most that many sources.
         TensorOp::UnitNorm { .. } => {
             if node.inputs.is_empty() || node.inputs.len() > MAX_UNIT_NORM_SOURCES {

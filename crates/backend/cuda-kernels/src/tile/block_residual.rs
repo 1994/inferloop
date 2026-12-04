@@ -9,8 +9,9 @@
 )]
 use crate::contract::attention::KvBuffers;
 use crate::contract::block_residual::{
-    AttentionOperands, BiasedAttention, BlockResidual, LogGain, MAX_DEPTH_SOURCES, MAX_EXPERTS,
-    MAX_EXTENT, MAX_HEAD_DIM, Positions, Rows, SHORT_CONV_TAPS, ShortConvOperands,
+    AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, LogGain,
+    MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM, Positions, Rows, SHORT_CONV_TAPS,
+    ShortConvOperands,
 };
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::recording::{Foreign, Recording};
@@ -328,7 +329,7 @@ impl BlockResidual for TileBlockResidual {
         let (Some(a_groups), Some(b_groups)) = (a_groups, b_groups) else {
             return Err(Error::invalid("unit norm operands"));
         };
-        if width == 0 || out.len() != a.len() + b.map_or(0, |b| b.len()) {
+        if width == 0 || out.len() != a.len() + b.map_or(0, Buffer::len) {
             return Err(Error::invalid("unit norm operands"));
         }
         recording.retain(out);
@@ -359,7 +360,7 @@ impl BlockResidual for TileBlockResidual {
         &self,
         recording: &Recording<'_>,
         out: Buffer<'_, f32>,
-        operands: [Buffer<'_, f32>; 4],
+        operands: [Buffer<'_, f32>; GATED_UPDATE_OPERANDS],
     ) -> Result<()> {
         if operands.iter().any(|operand| operand.len() != out.len()) {
             return Err(Error::invalid("gated update operands"));
