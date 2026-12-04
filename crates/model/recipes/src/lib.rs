@@ -1,6 +1,7 @@
 //! Reusable model-owned execution recipes; no device selection or scheduling.
 pub mod block_residual;
 pub mod decoder;
+pub mod encoder;
 pub mod features;
 
 mod moe;

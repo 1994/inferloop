@@ -41,6 +41,11 @@ pub const SIMD_LANES: u64 = 32;
 pub const ATTENTION_SIMDGROUPS: u64 = 16;
 /// Head dimensions one attention lane holds, bounding `head_dim` at `SIMD_LANES` times this.
 pub const ATTENTION_LANE_DIMS: u64 = 8;
+/// SIMD groups per bidirectional-attention threadgroup (8 groups keep threadgroup memory <= 16 KiB
+/// at `head_dim = 512`).
+pub const BIDIR_ATTENTION_SIMDGROUPS: u64 = 8;
+/// Head dimensions one bidirectional-attention lane holds, bounding `head_dim` at 512.
+pub const BIDIR_ATTENTION_LANE_DIMS: u64 = 16;
 /// Largest delta-rule key dimension the threadgroup q/k rows hold.
 pub const DELTA_MAX_KEY_DIM: u64 = 256;
 /// Adjacent outputs one GEMV SIMD group computes.

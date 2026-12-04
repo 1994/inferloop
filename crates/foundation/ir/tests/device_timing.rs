@@ -47,6 +47,8 @@ fn a_node_segment_takes_its_class_and_layer_from_the_graph() {
             window: None,
             bias: None,
             sinks: false,
+            bidirectional: false,
+            scale: None,
         },
         inputs: Vec::new(),
         outputs: Vec::new(),

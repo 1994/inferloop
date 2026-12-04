@@ -5,7 +5,7 @@ use crate::device::command_timing;
 use infer_core::{Error, ErrorCode, Result};
 use std::mem::take;
 mod probes;
-use infer_ir::{ModelOutput, TaskOutput};
+use infer_ir::{Head, ModelOutput, OutputReadout, TaskOutput};
 use metal::MTLCommandBufferStatus;
 use std::sync::Arc;
 
@@ -42,41 +42,57 @@ impl MetalBackend {
                 .sequences
                 .get_mut(&task.state)
                 .ok_or_else(|| Error::invariant("readback sequence missing"))?;
+            let hidden_width = self.model.embedding_width();
+            let has_lm_head = self.model.heads.contains(&Head::LanguageModel);
             let mut output = s.readback.take().unwrap_or_else(|| ModelOutput {
                 next_token: None,
-                logits: Vec::with_capacity(self.model.vocab_size),
-                hidden: if task.readout == infer_ir::OutputReadout::Full {
-                    (0..s.capacity)
-                        .map(|_| vec![0.0; self.model.hidden_size])
-                        .collect()
+                logits: Vec::with_capacity(if has_lm_head {
+                    self.model.vocab_size
                 } else {
-                    Vec::new()
+                    0
+                }),
+                hidden: match task.readout {
+                    OutputReadout::Full => {
+                        (0..s.capacity).map(|_| vec![0.0; hidden_width]).collect()
+                    }
+                    OutputReadout::Pooled(_) => vec![vec![0.0; hidden_width]],
+                    OutputReadout::Logits | OutputReadout::None => Vec::new(),
                 },
 
                 tokens: Vec::new(),
             });
-            let rows = if task.readout == infer_ir::OutputReadout::Full {
-                s.tokens.len()
-            } else {
-                0
+            let rows = match task.readout {
+                OutputReadout::Full => s.tokens.len(),
+                OutputReadout::Pooled(_) => 1,
+                OutputReadout::Logits | OutputReadout::None => 0,
             };
             while output.hidden.len() > rows {
                 if let Some(row) = output.hidden.pop() {
                     s.hidden_spares.push(row);
                 }
             }
-            for (index, row) in output.hidden.iter_mut().enumerate() {
-                MetalDevice::read_into_idle(&s.hidden, index * self.model.hidden_size, row)?;
+            while output.hidden.len() < rows {
+                let mut row = s
+                    .hidden_spares
+                    .pop()
+                    .unwrap_or_else(|| vec![0.0; hidden_width]);
+                row.resize(hidden_width, 0.0);
+                output.hidden.push(row);
             }
-            output.logits.resize(
-                if task.readout == infer_ir::OutputReadout::None {
-                    0
-                } else {
-                    self.model.vocab_size
-                },
-                0.0,
-            );
-            MetalDevice::read_into_idle(&s.logits, 0, &mut output.logits)?;
+            for (index, row) in output.hidden.iter_mut().enumerate() {
+                MetalDevice::read_into_idle(&s.hidden, index * hidden_width, row)?;
+            }
+            let logits_len = if !has_lm_head
+                || matches!(task.readout, OutputReadout::None | OutputReadout::Pooled(_))
+            {
+                0
+            } else {
+                self.model.vocab_size
+            };
+            output.logits.resize(logits_len, 0.0);
+            if logits_len > 0 {
+                MetalDevice::read_into_idle(&s.logits, 0, &mut output.logits)?;
+            }
             probes::ProbeCapture {
                 config: &self.config,
                 model: &self.model,

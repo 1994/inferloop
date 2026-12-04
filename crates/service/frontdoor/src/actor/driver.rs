@@ -51,8 +51,17 @@ impl<B: BackendProvider> RuntimeActor<B> {
             self.reap_completed();
             self.poll_admissions(&mut generated);
             self.receive_commands(&mut generated);
+            self.poll_admissions(&mut generated);
             self.cancel_closed_streams(&mut generated);
-            self.drive_engine(&mut generated);
+            let await_atomic_quotes = self.engine.config().scheduler.atomic_forward
+                && !self.engine.has_inflight()
+                && self
+                    .quoting
+                    .iter()
+                    .any(|entry| entry.retry_at_us == 0 && entry.ticket.is_some());
+            if !await_atomic_quotes {
+                self.drive_engine(&mut generated);
+            }
             self.engine.collect_observations();
             self.deliver(&mut generated);
             self.deliver_pending_terminals();

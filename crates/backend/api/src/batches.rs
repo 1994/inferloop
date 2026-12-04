@@ -2,7 +2,7 @@
 use crate::constants::HANDLE_GENERATION_SHIFT;
 use crate::{MAX_SUBMISSION_BATCH, SubmissionDescriptor};
 use infer_core::{BatchHandle, Error, ErrorCode, OwnerId, Result, new_owner_id};
-use infer_ir::{ExecutionTask, StepPlan};
+use infer_ir::{ExecutionTask, OutputReadout, Pooling, StepPlan};
 use std::{
     sync::Arc, sync::Mutex, sync::atomic::AtomicBool, sync::atomic::AtomicU8,
     sync::atomic::AtomicU32, sync::atomic::Ordering,
@@ -27,6 +27,10 @@ const APPLYING: u8 = 3;
 const LAUNCHED: u8 = 4;
 const COMPLETE: u8 = 5;
 const RETIRED: u8 = 6;
+/// Submission ABI code for mean-pooled embedding readout.
+const READOUT_POOLED_MEAN: u32 = 3;
+/// Submission ABI code for last-token-pooled embedding readout.
+const READOUT_POOLED_LAST: u32 = 4;
 struct Storage<C> {
     step: Option<Arc<StepPlan>>,
     tasks: Vec<ExecutionTask>,
@@ -121,9 +125,11 @@ impl<C> BatchArena<C> {
             work.computed_frontier = u32::try_from(task.tokens.computed_frontier())
                 .map_err(|_| Error::invalid("computed frontier exceeds submission ABI"))?;
             work.readout = match task.tokens.readout() {
-                infer_ir::OutputReadout::None => 0,
-                infer_ir::OutputReadout::Logits => 1,
-                infer_ir::OutputReadout::Full => 2,
+                OutputReadout::None => 0,
+                OutputReadout::Logits => 1,
+                OutputReadout::Full => 2,
+                OutputReadout::Pooled(Pooling::Mean) => READOUT_POOLED_MEAN,
+                OutputReadout::Pooled(Pooling::Last) => READOUT_POOLED_LAST,
             };
         }
         for (index, slot) in self.slots.iter().enumerate() {

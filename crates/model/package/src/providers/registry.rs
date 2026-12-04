@@ -1,4 +1,5 @@
 //! Architecture to provider resolution, so opening a package never names a model family.
+use crate::providers::embedding_gemma2::EmbeddingGemma2Provider;
 use crate::providers::gguf::GgufAdapters;
 use crate::providers::inkling::InklingProvider;
 use crate::providers::llama::LlamaProvider;
@@ -68,6 +69,7 @@ impl ModelRegistry {
         registry.providers.push(Arc::new(QwenProvider));
         registry.providers.push(Arc::new(LlamaProvider));
         registry.providers.push(Arc::new(InklingProvider));
+        registry.providers.push(Arc::new(EmbeddingGemma2Provider));
         {
             registry.gguf = GgufAdapters::builtin();
         }

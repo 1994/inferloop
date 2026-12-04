@@ -3,7 +3,7 @@ use super::{CachedPrefix, MetalBackend};
 use crate::constants::MAX_DECODE_BATCH;
 use crate::constants::MAX_PREFIX_ENTRIES;
 use infer_core::{Error, Result, StateId};
-use infer_ir::{ExecutionProgram, ExecutionTask, StepPlan};
+use infer_ir::{BackboneKind, ExecutionProgram, ExecutionTask, StepPlan};
 use infer_state::blocks::BlockLease;
 
 pub(super) struct EncodingUndo {
@@ -76,6 +76,38 @@ impl MetalBackend {
         let probing = tasks
             .iter()
             .any(|task| self.sequences[&task.state].probes.is_some());
+        if self.model.backbone == BackboneKind::Encoder {
+            let limit = self.config.prefill_chunk_tokens;
+            let mut batch: Vec<PassRun<'_>> = Vec::new();
+            let mut rows = 0usize;
+            for (index, task) in tasks.iter().enumerate() {
+                let start = starts[index];
+                let len = task.tokens.len().saturating_sub(start);
+                if len > limit {
+                    return Err(Error::invalid(
+                        "encoder sequence exceeds Metal scratch token capacity",
+                    ));
+                }
+                if !batch.is_empty() && (probing || rows + len > limit) {
+                    dispatches += self.encode_pass(command, program, step, &batch)?;
+                    batch.clear();
+                    rows = 0;
+                }
+                batch.push(PassRun {
+                    task,
+                    chunk: start..task.tokens.len(),
+                });
+                rows += len;
+            }
+            if !batch.is_empty() {
+                dispatches += self.encode_pass(command, program, step, &batch)?;
+            }
+            return Ok(EncodedBatch {
+                starts,
+                dispatches,
+                pending_cache: pending.entries,
+            });
+        }
         let decodes: Vec<usize> = (0..tasks.len())
             .filter(|&index| !probing && tasks[index].tokens.len() == starts[index] + 1)
             .collect();

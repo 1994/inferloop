@@ -36,6 +36,7 @@ impl KernelProvider for CudaKernels {
             Operation::Subtract,
             Operation::Silu,
             Operation::Sigmoid,
+            Operation::GeluTanh,
             Operation::Multiply,
             Operation::Residual,
             Operation::LmHead,
@@ -90,6 +91,7 @@ const fn lowering(operation: Operation) -> (&'static str, &'static str) {
         Operation::Split => ("capture.rs", "Capture::record_split"),
         Operation::Silu
         | Operation::Sigmoid
+        | Operation::GeluTanh
         | Operation::Multiply
         | Operation::Residual
         | Operation::Pool

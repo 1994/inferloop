@@ -1,14 +1,15 @@
 //! Lowering one dataflow node to its kernel parameter blocks.
 use super::{
-    AttentionArgs, BinaryArgs, BinaryFunction, ConvArgs, DeltaArgs, EmbeddingArgs,
-    ExpertLinearArgs, GatedNormArgs, KvAppendArgs, LinearArgs, MoeCombineArgs, MoeRouteArgs,
-    NormArgs, RopeArgs, ScaleArgs, SplitArgs, StorageEncoding, UnaryArgs, UnaryFunction,
+    AttentionArgs, BidirectionalAttentionArgs, BinaryArgs, BinaryFunction, ConvArgs, DeltaArgs,
+    EmbeddingArgs, ExpertLinearArgs, GatedNormArgs, KvAppendArgs, LinearArgs, MoeCombineArgs,
+    MoeRouteArgs, NormArgs, RopeArgs, ScaleArgs, ScaleConstArgs, SplitArgs, StorageEncoding,
+    UnaryArgs, UnaryFunction, UnitNormArgs,
 };
 
 /// The bound slot of an expert projection's bank (after the activation and the routes).
 pub const EXPERT_BANK_SLOT: usize = 2;
 use infer_core::{Error, Result, TensorId};
-use infer_ir::{RouteScoring, TensorNode, TensorOp, TensorSpec};
+use infer_ir::{RouteScoring, TensorNode, TensorOp, TensorSpec, TensorStorage};
 use std::collections::BTreeMap;
 
 /// Paged KV pool geometry an attention node addresses.
@@ -44,6 +45,9 @@ pub enum NodeArgs {
     ExpertLinear(ExpertLinearArgs),
     MoeCombine(MoeCombineArgs),
     Scale(ScaleArgs),
+    ScaleConst(ScaleConstArgs),
+    UnitNorm(UnitNormArgs),
+    BidirectionalAttention(BidirectionalAttentionArgs),
 }
 
 fn word(value: usize) -> Result<u32> {
@@ -107,18 +111,7 @@ impl NodeArgs {
                 rotary_dim: word(*rotary_dim)?,
                 theta: narrow(*theta),
             }),
-            TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => {
-                return Err(Error::unsupported(
-                    "no dense kernel ABI for attention with a relative bias or sinks",
-                ));
-            }
-            TensorOp::Attention {
-                query_heads,
-                kv_heads,
-                head_dim,
-                window,
-                ..
-            } => Self::attention(width, *query_heads, *kv_heads, *head_dim, *window, pages)?,
+            TensorOp::Attention { .. } => Self::attention_op(&node.op, width, pages)?,
             TensorOp::Conv { channels, kernel } => Self::Conv(ConvArgs {
                 channels: word(*channels)?,
                 taps: word(*kernel)?,
@@ -146,18 +139,27 @@ impl NodeArgs {
                 encodings,
             }),
             TensorOp::Silu => Self::unary(width, UnaryFunction::Silu),
+            TensorOp::GeluTanh => Self::unary(width, UnaryFunction::GeluTanh),
             TensorOp::Sigmoid => Self::unary(width, UnaryFunction::Sigmoid),
+            TensorOp::ScaleConst { scale } => Self::ScaleConst(ScaleConstArgs {
+                width,
+                scale: *scale,
+            }),
+            TensorOp::UnitNorm { head_dim, epsilon } => Self::UnitNorm(UnitNormArgs {
+                width,
+                head_dim: word(*head_dim)?,
+                epsilon: *epsilon,
+            }),
             TensorOp::Add => Self::binary(width, BinaryFunction::Add),
             TensorOp::Multiply => Self::binary(width, BinaryFunction::Multiply),
+            TensorOp::Scale => Self::scale(node, specs, width, encodings),
             TensorOp::MoeRoute { .. }
             | TensorOp::ExpertLinear { .. }
-            | TensorOp::MoeCombine { .. }
-            | TensorOp::Scale => Self::moe(&node.op, width, encodings, storage.len())?,
+            | TensorOp::MoeCombine { .. } => Self::moe(&node.op, encodings, storage.len())?,
             TensorOp::MediaFeature { .. }
             | TensorOp::ShortConv { .. }
             | TensorOp::DepthMix { .. }
             | TensorOp::HeadClip { .. }
-            | TensorOp::UnitNorm { .. }
             | TensorOp::Softcap { .. }
             | TensorOp::Concat
             | TensorOp::Subtract
@@ -171,7 +173,7 @@ impl NodeArgs {
     }
 
     /// Lowers the mixture-of-experts operators; `bound` is the number of bound input slots.
-    fn moe(op: &TensorOp, width: u32, encodings: u32, bound: usize) -> Result<Self> {
+    fn moe(op: &TensorOp, encodings: u32, bound: usize) -> Result<Self> {
         Ok(match op {
             TensorOp::MoeRoute {
                 scoring: RouteScoring::Sigmoid { .. },
@@ -216,9 +218,60 @@ impl NodeArgs {
                 active: word(*active)?,
                 hidden: word(*hidden)?,
             }),
-            TensorOp::Scale => Self::Scale(ScaleArgs { width }),
             _ => return Err(Error::invariant("MoE lowering of a dense operator")),
         })
+    }
+
+    fn scale(
+        node: &TensorNode,
+        specs: &BTreeMap<TensorId, TensorSpec>,
+        width: u32,
+        encodings: u32,
+    ) -> Self {
+        let scalar = node
+            .inputs
+            .get(1)
+            .and_then(|id| specs.get(id))
+            .is_some_and(|spec| matches!(spec.storage, TensorStorage::Weight { .. }));
+        Self::Scale(ScaleArgs {
+            width,
+            scalar: u32::from(scalar),
+            encodings,
+        })
+    }
+
+    fn attention_op(op: &TensorOp, width: u32, pages: PageGeometry) -> Result<Self> {
+        match op {
+            TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => {
+                Err(Error::unsupported(
+                    "no dense kernel ABI for attention with a relative bias or sinks",
+                ))
+            }
+            TensorOp::Attention {
+                query_heads,
+                kv_heads,
+                head_dim,
+                window,
+                bidirectional: true,
+                scale,
+                ..
+            } => Ok(Self::BidirectionalAttention(BidirectionalAttentionArgs {
+                width,
+                query_heads: word(*query_heads)?,
+                kv_heads: word(*kv_heads)?,
+                head_dim: word(*head_dim)?,
+                window: word(window.unwrap_or(0))?,
+                scale: scale.unwrap_or_else(|| default_attention_scale(*head_dim)),
+            })),
+            TensorOp::Attention {
+                query_heads,
+                kv_heads,
+                head_dim,
+                window,
+                ..
+            } => Self::attention(width, *query_heads, *kv_heads, *head_dim, *window, pages),
+            _ => Err(Error::invariant("attention lowering of a non-attention op")),
+        }
     }
 
     fn attention(
@@ -295,6 +348,14 @@ impl NodeArgs {
             function: function.code(),
         })
     }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Head dimensions are bounded attention widths far below 2^24"
+)]
+fn default_attention_scale(head_dim: usize) -> f32 {
+    (head_dim as f32).sqrt().recip()
 }
 
 #[expect(

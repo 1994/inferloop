@@ -21,6 +21,18 @@ pub fn sigmoid(x: f32) -> f32 {
 fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
+/// Tanh-approximated GELU matching `PyTorch`'s `gelu_pytorch_tanh`.
+const GELU_SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
+const GELU_CUBIC_COEFF: f64 = 0.044_715;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The model stores F32 tensors; intermediate F64 evaluation rounds back to F32"
+)]
+fn gelu_tanh(x: f32) -> f32 {
+    let xf = f64::from(x);
+    let inner = GELU_SQRT_2_OVER_PI * (GELU_CUBIC_COEFF * xf * xf).mul_add(xf, xf);
+    (0.5 * xf * (1.0 + inner.tanh())) as f32
+}
 fn softplus(x: f32) -> f32 {
     if x > SOFTPLUS_LINEAR_THRESHOLD {
         x
@@ -131,6 +143,8 @@ pub fn execute(
         // The reference executes text tokens only, which no media feature reaches.
         TensorOp::MediaFeature { .. } => one(inputs[0].to_vec()),
         TensorOp::Silu => one(inputs[0].iter().map(|x| silu(*x)).collect()),
+        TensorOp::GeluTanh => one(inputs[0].iter().map(|x| gelu_tanh(*x)).collect()),
+        TensorOp::ScaleConst { scale } => one(inputs[0].iter().map(|x| *x * scale).collect()),
         TensorOp::Sigmoid => one(inputs[0].iter().map(|x| sigmoid(*x)).collect()),
         TensorOp::Concat => one(inputs.concat()),
         TensorOp::Multiply | TensorOp::Add | TensorOp::Subtract => {
@@ -257,6 +271,7 @@ impl Heads {
             window,
             bias,
             sinks,
+            ..
         } = *op
         else {
             return Err(Error::invalid("attention operation"));

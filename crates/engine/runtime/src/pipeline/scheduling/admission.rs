@@ -39,7 +39,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             ),
             _ => None,
         };
-        let readout = retained_readout(&request.workload);
+        let readout = retained_readout(&request.workload, &self.model.backbone);
         let bytes = if let Some(media) = &media {
             self.backend
                 .state_reservation_bytes_for_media(plan.reserved_tokens, readout, media)?

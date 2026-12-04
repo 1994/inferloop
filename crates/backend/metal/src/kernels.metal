@@ -42,6 +42,12 @@ inline float group_sum(float value, threadgroup float* partials, uint sg, uint l
 }
 inline float sig(float x) { return x>=0 ? 1.0f/(1.0f+exp(-x)) : exp(x)/(1.0f+exp(x)); }
 inline float sil(float x) { return x*sig(x); }
+inline float gelu_tanh(float x) {
+  if(x>20.0f) return x;
+  if(x<-20.0f) return 0.0f;
+  float inner=0.7978845608028654f*(x+0.044715f*x*x*x);
+  return 0.5f*x*(1.0f+tanh(inner));
+}
 // One SIMD group cooperatively reduces a matrix row. All rows reuse resident weights.
 kernel void linear(BUFFERS(LinearArgs), THREAD) {
   uint cell=t/lanes;
@@ -551,7 +557,19 @@ kernel void moe_combine(BUFFERS(MoeCombineArgs), THREAD) {
   out[t]=sum;
 }
 kernel void scale(BUFFERS(ScaleArgs), THREAD) {
-  if(t<p.width*s.rows) out[t]=x[t]*w[t/p.width];
+  if(t<p.width*s.rows) {
+    float factor=p.scalar!=0 ? weight(w,0,1,p.encodings) : weight(w,t/p.width,1,p.encodings);
+    out[t]=x[t]*factor;
+  }
+}
+kernel void scale_const(BUFFERS(ScaleConstArgs), THREAD) {
+  if(t<p.width*s.rows) out[t]=x[t]*p.scale;
+}
+kernel void pool_mean(BUFFERS(ScaleConstArgs), THREAD) {
+  if(t>=p.width) return;
+  float sum=0;
+  for(uint r=0;r<s.rows;r++) sum+=x[(s.first_row+r)*p.width+t];
+  out[t]=sum*p.scale;
 }
 // 4 token rows x 4 output columns; shared tiles reuse both operands.
 // Each SIMD lane preserves the same K-strided accumulation order as decode.
@@ -582,6 +600,14 @@ kernel void norm(BUFFERS(NormArgs), GROUP) {
   for(uint i=tid;i<p.head_dim;i+=threads) sum+=x[start+i]*x[start+i];
   float scale=rsqrt(group_sum(sum,partials,sg,lane,sgs)/float(p.head_dim)+p.epsilon);
   for(uint i=tid;i<p.head_dim;i+=threads) out[start+i]=x[start+i]*scale*(weight(w,i,1,p.encodings)+p.offset);
+}
+kernel void unit_norm(BUFFERS(UnitNormArgs), GROUP) {
+  threadgroup float partials[MAX_SIMDGROUPS];
+  uint start=group*p.head_dim;
+  float sum=0;
+  for(uint i=tid;i<p.head_dim;i+=threads) sum+=x[start+i]*x[start+i];
+  float scale=rsqrt(group_sum(sum,partials,sg,lane,sgs)/float(p.head_dim)+p.epsilon);
+  for(uint i=tid;i<p.head_dim;i+=threads) out[start+i]=x[start+i]*scale;
 }
 kernel void split(BUFFERS(SplitArgs), THREAD) {
   if(t>=p.width*s.rows) return;
@@ -664,6 +690,57 @@ template [[host_name("kv_append_" NAME)]] kernel void kv_append<TYPE>(BUFFERS(Kv
 template [[host_name("attention_" NAME)]] kernel void attention<TYPE>(BUFFERS(AttentionArgs), GROUP);
 KV_POOL("f32", float)
 KV_POOL("f16", half)
+// Bidirectional attention over the rows of each run in the pass. One threadgroup per (row, query
+// head); SIMD groups stripe visible key positions within the run (subject to |k - q| <= window
+// when window > 0) and merge their online softmax accumulators.
+kernel void bidirectional_attention(BUFFERS(BidirectionalAttentionArgs), GROUP) {
+  threadgroup float partial_max[BIDIR_ATTENTION_SIMDGROUPS], partial_sum[BIDIR_ATTENTION_SIMDGROUPS];
+  threadgroup float partial_acc[BIDIR_ATTENTION_SIMDGROUPS*BIDIR_ATTENTION_MAX_HEAD_DIM];
+  uint batch=group/p.query_heads, head=group%p.query_heads, kh=head/(p.query_heads/p.kv_heads);
+  RowInfo info=row_info[batch];
+  RunInfo run=runs[info.run];
+  uint kv_width=p.kv_heads*p.head_dim, q=batch*p.width+head*p.head_dim;
+  uint q_pos=batch-run.first_row;
+  uint first=p.window>0 && q_pos>p.window ? q_pos-p.window : 0;
+  uint last=p.window>0 ? min(run.rows, q_pos+p.window+1) : run.rows;
+  float running=-INFINITY, denominator=0;
+  float query[BIDIR_ATTENTION_LANE_DIMS], acc[BIDIR_ATTENTION_LANE_DIMS];
+  for(uint j=0;j<BIDIR_ATTENTION_LANE_DIMS;j++) {
+    uint d=lane+32*j;
+    query[j]=d<p.head_dim ? x[q+d] : 0.0f;
+    acc[j]=0;
+  }
+  for(uint pos=first+sg;pos<last;pos+=sgs) {
+    uint base=(run.first_row+pos)*kv_width+kh*p.head_dim;
+    float dot=0;
+    for(uint j=0;j<BIDIR_ATTENTION_LANE_DIMS;j++) {
+      uint d=lane+32*j;
+      if(d<p.head_dim) dot+=query[j]*w[base+d];
+    }
+    float score=simd_sum(dot)*p.scale, next=max(running,score);
+    float rescale=exp(running-next), prob=exp(score-next);
+    denominator=denominator*rescale+prob;
+    for(uint j=0;j<BIDIR_ATTENTION_LANE_DIMS;j++) {
+      uint d=lane+32*j;
+      if(d<p.head_dim) acc[j]=acc[j]*rescale+prob*v[base+d];
+    }
+    running=next;
+  }
+  if(lane==0) { partial_max[sg]=running; partial_sum[sg]=denominator; }
+  for(uint j=0;j<BIDIR_ATTENTION_LANE_DIMS;j++) {
+    uint d=lane+32*j;
+    if(d<p.head_dim) partial_acc[sg*BIDIR_ATTENTION_MAX_HEAD_DIM+d]=acc[j];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float best=-INFINITY, total=0;
+  for(uint g=0;g<sgs;g++) best=max(best,partial_max[g]);
+  for(uint g=0;g<sgs;g++) if(partial_sum[g]>0.0f) total+=partial_sum[g]*exp(partial_max[g]-best);
+  for(uint d=tid;d<p.head_dim;d+=threads) {
+    float sum=0;
+    for(uint g=0;g<sgs;g++) if(partial_sum[g]>0.0f) sum+=partial_acc[g*BIDIR_ATTENTION_MAX_HEAD_DIM+d]*exp(partial_max[g]-best);
+    out[q+d]=sum/total;
+  }
+}
 // Every (channel, run) owns its history and advances it in token order within this dispatch.
 kernel void conv(RECURRENT(ConvArgs), THREAD) {
   if(t>=p.channels*s.runs) return;
@@ -730,7 +807,12 @@ kernel void gated_norm(BUFFERS(GatedNormArgs), GROUP) {
   for(uint i=tid;i<p.head_dim;i+=threads) out[start+i]=x[start+i]*scale*weight(v,i,2,p.encodings)*sil(w[start+i]);
 }
 kernel void unary(BUFFERS(UnaryArgs), THREAD) {
-  if(t<p.width*s.rows) out[t]=p.function==INFER_UNARY_SILU ? sil(x[t]) : sig(x[t]);
+  if(t<p.width*s.rows) {
+    float value=x[t];
+    out[t]=p.function==INFER_UNARY_SILU ? sil(value)
+         : p.function==INFER_UNARY_GELU_TANH ? gelu_tanh(value)
+         : sig(value);
+  }
 }
 kernel void binary(BUFFERS(BinaryArgs), THREAD) {
   if(t<p.width*s.rows) out[t]=p.function==INFER_BINARY_ADD ? x[t]+w[t] : x[t]*w[t];

@@ -5,6 +5,7 @@ pub mod attention;
 pub mod block_residual;
 pub mod buffer;
 pub mod draft;
+pub mod encoder;
 pub mod geometry;
 pub mod grouped_int;
 pub use grouped_int::{
@@ -32,6 +33,10 @@ pub use buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
 pub use draft::{
     DRAFT_KEY_TILE, DRAFT_ROW_TILE, Draft, DraftAddNorm, DraftAttention, DraftConv, DraftNorm,
     DraftProjection, DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk, DraftWeight,
+};
+pub use encoder::{
+    ENCODER_ATTN_BR, ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers, EncoderAttentionSpec,
+    EncoderPoolMode, EncoderQkvBuffers, EncoderQkvNormRope,
 };
 pub use geometry::{
     AttentionShape, DenseSearch, Fp4Search, GEMM_RANK, MatvecGeometry, ProbeGeometry,

@@ -537,6 +537,8 @@ impl AttentionCase {
             window,
             bias: Some(RelativeBias { rank, extent }),
             sinks: true,
+            bidirectional: false,
+            scale: None,
         };
         let mut state = PhysicalTensor::Kv {
             keys: PagedRows::new(width, BLOCK, STEPS)?,

@@ -126,6 +126,92 @@ impl RuntimeHandle {
         })
         .await
     }
+    /// Prepare and submit a batch of requests together so the engine actor drains and packs them
+    /// into one scheduling round instead of waking per item.
+    /// # Errors
+    /// Returns preparation, ingress capacity, admission, or actor lifecycle errors.
+    pub async fn submit_batch_with_trace(
+        &self,
+        requests: Vec<CanonicalRequest>,
+        trace: Option<TraceContext>,
+    ) -> Result<Vec<async_mpsc::Receiver<Result<EngineOutput>>>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let first_id = requests[0].id;
+        let mut total_bytes = 0usize;
+        for request in &requests {
+            let bytes = preparation_bytes(request)?;
+            total_bytes = total_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| Error::invalid("batch preparation byte size overflow"))?;
+        }
+        // One HTTP batch submission owns one ingress job and one shared abandonment token.
+        let mut abandon =
+            self.reserve_preparation(first_id, total_bytes, RequestStage::Preparing)?;
+        let pending = abandon.pending().clone();
+        let preparer = self.preparer.clone();
+        let batch_result = self
+            .cpu
+            .run_until(total_bytes, None, move |_| {
+                requests
+                    .into_iter()
+                    .map(|request| preparer.prepare(request))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await;
+        let ready_batch = match batch_result {
+            Ok(batch) => batch,
+            Err(error) => {
+                abandon.settle(&Err::<(), _>(error.clone()));
+                return Err(error);
+            }
+        };
+        let mut receivers = Vec::with_capacity(ready_batch.len());
+        let mut responses = Vec::with_capacity(ready_batch.len());
+        abandon.enter(RequestStage::Admission);
+        for request in ready_batch {
+            let (output, receiver) = async_mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
+            let (reply, response) = oneshot::channel();
+            if let Err(error) = self.commands.try_send(Command::Submit {
+                request: Box::new(request),
+                pending: pending.clone(),
+                trace: trace.clone(),
+                output,
+                reply,
+            }) {
+                let err = match error {
+                    mpsc::TrySendError::Full(_) => {
+                        Error::new(ErrorCode::Capacity, "frontdoor command queue full")
+                    }
+                    mpsc::TrySendError::Disconnected(_) => {
+                        Error::new(ErrorCode::Backend, "engine actor stopped")
+                    }
+                };
+                abandon.settle(&Err::<(), _>(err.clone()));
+                return Err(err);
+            }
+            receivers.push(receiver);
+            responses.push(response);
+        }
+        self.wake.unpark();
+        let budget = Duration::from_millis(
+            self.config
+                .command_timeout_ms
+                .max(self.config.device_control_timeout_ms),
+        );
+        for response in responses {
+            let result = Self::reply_with_budget(response, budget)
+                .await
+                .and_then(|r| r);
+            if let Err(err) = result {
+                abandon.settle(&Err::<(), _>(err.clone()));
+                return Err(err);
+            }
+        }
+        abandon.settle(&Ok(()));
+        Ok(receivers)
+    }
     /// Perform text/workload preparation under the same request identity and bounded ingress credit.
     /// # Errors
     /// Returns duplicate, capacity, cancellation, preparation or engine admission errors.

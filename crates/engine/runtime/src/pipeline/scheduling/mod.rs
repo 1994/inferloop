@@ -1,4 +1,5 @@
 //! Schedule one batch: resource preparation → queue candidates → pure policy → validated commit.
+use crate::resource::ResourcePhase;
 use crate::{Engine, EngineOutput};
 use infer_core::event::CpuStage;
 use infer_core::{
@@ -22,6 +23,14 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     pub(crate) fn schedule_next(&mut self, emitted: &mut Vec<EngineOutput>) -> Result<()> {
         self.reuse_ready_prefixes()?;
         self.poll_resources(emitted)?;
+        if self.config.scheduler.atomic_forward
+            && self.inflight.is_none()
+            && self.resources_pending.iter().any(|(_, pending)| {
+                matches!(pending.phase, ResourcePhase::Reserve) && pending.ticket.is_some()
+            })
+        {
+            return Ok(());
+        }
         if self
             .output_worker
             .as_ref()

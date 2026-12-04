@@ -110,7 +110,9 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
     Ok(match &node.op {
         TensorOp::Embedding
         | TensorOp::Silu
+        | TensorOp::GeluTanh
         | TensorOp::Sigmoid
+        | TensorOp::ScaleConst { .. }
         | TensorOp::Rope { .. }
         | TensorOp::MediaFeature { .. }
         | TensorOp::Softcap { .. }

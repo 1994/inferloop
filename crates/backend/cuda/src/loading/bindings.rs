@@ -106,7 +106,7 @@ pub(super) fn load(
 }
 
 /// Weights with their graph-independent fields set; graph tensors are bound by [`bind_tensors`].
-fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> ProgramWeights {
+pub(super) fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> ProgramWeights {
     ProgramWeights {
         kernels: device.kernels(),
         autotune: options.autotune,

@@ -48,9 +48,10 @@ pub enum TensorOp {
         rotary_dim: usize,
         theta: f64,
     },
-    /// Causal attention over the owning state's keys and values. Inputs are the query, key and
-    /// value rows, then the relative-bias states and bank when `bias` is set, then one sink logit
-    /// per query head when `sinks` is set.
+    /// Attention over keys and values. Causal decoder attention reads the owning state's KV
+    /// cache; bidirectional encoder attention attends across the sequence directly with no KV
+    /// state. Inputs are query, key and value rows, then the relative-bias states and bank when
+    /// `bias` is set, then one sink logit per query head when `sinks` is set.
     Attention {
         query_heads: usize,
         kv_heads: usize,
@@ -62,6 +63,13 @@ pub enum TensorOp {
         /// absorbs probability mass.
         #[serde(default)]
         sinks: bool,
+        /// Bidirectional encoder attention (no causal mask; attends within `|q - k| <= window`
+        /// when `window` is set, or over every token in the sequence otherwise).
+        #[serde(default)]
+        bidirectional: bool,
+        /// Explicit score scale; `None` uses `1 / sqrt(head_dim)`.
+        #[serde(default)]
+        scale: Option<f32>,
     },
     Conv {
         channels: usize,
@@ -101,9 +109,15 @@ pub enum TensorOp {
         hidden: usize,
     },
     Silu,
+    /// Tanh-approximated GELU (`0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`).
+    GeluTanh,
     Sigmoid,
     Multiply,
     Scale,
+    /// Elementwise multiplication by a fixed scalar constant.
+    ScaleConst {
+        scale: f32,
+    },
     Add,
     /// The first input minus the second.
     Subtract,
@@ -188,8 +202,9 @@ impl TensorOp {
             Self::ExpertLinear { .. } => O::ExpertMatMul,
             Self::MoeCombine { .. } => O::MoeCombine,
             Self::Silu => O::Silu,
+            Self::GeluTanh => O::GeluTanh,
             Self::Sigmoid => O::Sigmoid,
-            Self::Multiply | Self::Scale => O::Multiply,
+            Self::Multiply | Self::Scale | Self::ScaleConst { .. } => O::Multiply,
             Self::Add | Self::MediaFeature { .. } => O::Residual,
         }
     }
@@ -309,7 +324,7 @@ impl DataflowGraph {
                 return Err(Error::invalid("undefined graph result"));
             }
         }
-        if self.hidden.is_none() || self.logits.is_none() || self.nodes.is_empty() {
+        if self.hidden.is_none() || self.nodes.is_empty() {
             return Err(Error::invalid("graph has no execution result"));
         }
         let mut features = self.nodes.iter().filter_map(|node| match node.op {

@@ -61,6 +61,9 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     pub fn request_records(&self) -> impl Iterator<Item = &RequestRecord> {
         self.host.requests.values()
     }
+    pub const fn has_inflight(&self) -> bool {
+        self.inflight.is_some()
+    }
     pub fn is_idle(&self) -> bool {
         self.inflight.is_none()
             && self.resources_pending.is_empty()

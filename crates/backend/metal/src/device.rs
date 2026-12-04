@@ -16,9 +16,9 @@ use crate::constants::TILED_PREFILL_THREADGROUP;
 use crate::constants::TILED_PREFILL_TILE_COLUMNS;
 use crate::constants::TILED_PREFILL_TILE_ROWS;
 use crate::constants::{
-    ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, BLOCK_PASS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS,
-    GEMV_ROWS, MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS, MMA_TOKENS,
-    SIMD_LANES,
+    ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, BIDIR_ATTENTION_LANE_DIMS,
+    BIDIR_ATTENTION_SIMDGROUPS, BLOCK_PASS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_ROWS,
+    MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS, MMA_TOKENS, SIMD_LANES,
 };
 use crate::kv_element::KvElement;
 use half::f16;
@@ -77,6 +77,10 @@ pub enum Pipeline {
     MoeRoute,
     MoeCombine,
     Scale,
+    ScaleConst,
+    UnitNorm,
+    BidirectionalAttention,
+    PoolMean,
     /// Appends a chunk's keys and values to a KV pool of this precision.
     KvAppend(KvElement),
     /// Paged attention over a KV pool of this precision.
@@ -99,7 +103,7 @@ fn block_encodings() -> impl Iterator<Item = StorageEncoding> {
         .chain(AffineFormat::ALL.into_iter().map(StorageEncoding::Affine))
 }
 impl Pipeline {
-    const DENSE: [Self; 20] = [
+    const DENSE: [Self; 24] = [
         Self::Embedding,
         Self::Linear,
         Self::LinearVectorF32,
@@ -120,6 +124,10 @@ impl Pipeline {
         Self::MoeRoute,
         Self::MoeCombine,
         Self::Scale,
+        Self::ScaleConst,
+        Self::UnitNorm,
+        Self::BidirectionalAttention,
+        Self::PoolMean,
     ];
     /// Every compiled entry point, in table order.
     fn all() -> impl Iterator<Item = Self> {
@@ -158,7 +166,7 @@ impl Pipeline {
     /// Whether every work item advances its run's token rows itself, so the grid grows with the
     /// run count rather than the row count (recurrent kernels that must see rows in order).
     const fn sequential(self) -> bool {
-        matches!(self, Self::Conv | Self::Delta)
+        matches!(self, Self::Conv | Self::Delta | Self::PoolMean)
     }
     /// Whether one threadgroup cooperates on each work item (`items` counts threadgroups).
     const fn grouped(self) -> bool {
@@ -174,8 +182,10 @@ impl Pipeline {
                 | Self::LinearBlocksRows(_)
                 | Self::ExpertLinear(_)
                 | Self::Norm
+                | Self::UnitNorm
                 | Self::GatedNorm
                 | Self::Attention(_)
+                | Self::BidirectionalAttention
                 | Self::Delta
         )
     }
@@ -218,6 +228,10 @@ impl Pipeline {
             Self::MoeRoute => "moe_route",
             Self::MoeCombine => "moe_combine",
             Self::Scale => "scale",
+            Self::ScaleConst => "scale_const",
+            Self::UnitNorm => "unit_norm",
+            Self::BidirectionalAttention => "bidirectional_attention",
+            Self::PoolMean => "pool_mean",
             Self::Embedding => "embedding",
             Self::Linear => "linear",
             Self::LinearVectorF32 => "linear_vector_f32",
@@ -962,6 +976,12 @@ fn shader_source() -> String {
         ("ATTENTION_LANE_DIMS", ATTENTION_LANE_DIMS),
         ("ATTENTION_SIMDGROUPS", ATTENTION_SIMDGROUPS),
         ("ATTENTION_MAX_HEAD_DIM", ATTENTION_LANE_DIMS * SIMD_LANES),
+        ("BIDIR_ATTENTION_LANE_DIMS", BIDIR_ATTENTION_LANE_DIMS),
+        ("BIDIR_ATTENTION_SIMDGROUPS", BIDIR_ATTENTION_SIMDGROUPS),
+        (
+            "BIDIR_ATTENTION_MAX_HEAD_DIM",
+            BIDIR_ATTENTION_LANE_DIMS * SIMD_LANES,
+        ),
         ("DELTA_MAX_KEY_DIM", DELTA_MAX_KEY_DIM),
         ("GEMV_OUTPUTS", GEMV_OUTPUTS),
         ("GEMV_ROWS", GEMV_ROWS),

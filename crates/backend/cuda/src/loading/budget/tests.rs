@@ -459,6 +459,8 @@ fn attention_graph(lanes: usize) -> Result<(DataflowGraph, TensorId)> {
                     window: None,
                     bias: None,
                     sinks: false,
+                    bidirectional: false,
+                    scale: None,
                 },
                 inputs: vec![query, key, value],
                 outputs: vec![output],

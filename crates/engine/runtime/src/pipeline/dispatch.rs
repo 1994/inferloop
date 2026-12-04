@@ -66,7 +66,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             let tokens = if work.role == ExecutionRole::Decode {
                 prepare(record, work.token_count)?
             } else {
-                prefill_prepare(record, work.token_count)?
+                prefill_prepare(record, work.token_count, &self.model.backbone)?
             };
             let tenant = self
                 .tenants

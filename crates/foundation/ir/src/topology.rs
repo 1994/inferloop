@@ -11,6 +11,51 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Topology {
     BlockResidual(BlockResidual),
+    PleEncoder(PleEncoder),
+}
+
+/// A bidirectional transformer encoder with projection-only per-layer embeddings (PLE),
+/// post-sublayer norms, value unit normalization, per-layer scalars and an output embedding
+/// projection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PleEncoder {
+    /// Scale multiplied into token embeddings before layer 0 and the PLE projection.
+    pub embed_scale: f32,
+    /// Scale multiplied into the PLE projection output before its shared `RMSNorm`.
+    pub ple_scale: f32,
+    /// Width of each layer's per-layer embedding slice.
+    pub ple_dim: usize,
+    /// Per-layer rotary frequency base (distinct for sliding vs full attention layers).
+    pub layer_rope_thetas: Vec<f64>,
+    /// Attention score scale (`1.0` when Q, K and V are RMS-normalized).
+    pub attention_scale: f32,
+    /// Output embedding width produced by `embedding_projection`.
+    pub embedding_dim: usize,
+}
+
+impl PleEncoder {
+    /// # Errors
+    /// Rejects invalid scales, dimensions, or a rotary base table that does not match `layers`.
+    pub fn validate(&self, layers: usize) -> Result<()> {
+        if layers == 0
+            || self.ple_dim == 0
+            || self.embedding_dim == 0
+            || self.layer_rope_thetas.len() != layers
+            || !self.embed_scale.is_finite()
+            || self.embed_scale <= 0.0
+            || !self.ple_scale.is_finite()
+            || self.ple_scale <= 0.0
+            || !self.attention_scale.is_finite()
+            || self.attention_scale <= 0.0
+            || self
+                .layer_rope_thetas
+                .iter()
+                .any(|theta| !(theta.is_finite() && *theta > 0.0))
+        {
+            return Err(Error::invalid("invalid PLE encoder topology"));
+        }
+        Ok(())
+    }
 }
 
 /// A decoder with block attention residuals.

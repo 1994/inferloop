@@ -44,6 +44,10 @@ pub struct SchedulerConfig {
     pub max_singleton_gpu_us: u64,
     /// Deterministic packing trials per decision; yields a partial batch when exhausted.
     pub max_planning_probes: usize,
+    /// Schedule `ExecutionRole::Forward` sequences atomically as whole sequences (required for
+    /// bidirectional encoders whose attention covers the full sequence in one pass).
+    #[serde(default)]
+    pub atomic_forward: bool,
 }
 impl Default for SchedulerConfig {
     fn default() -> Self {
@@ -55,6 +59,7 @@ impl Default for SchedulerConfig {
             urgent_budget_percent: DEFAULT_URGENT_BUDGET_PERCENT,
             max_singleton_gpu_us: DEFAULT_MAX_SINGLETON_GPU_US,
             max_planning_probes: DEFAULT_MAX_PLANNING_PROBES,
+            atomic_forward: false,
         }
     }
 }

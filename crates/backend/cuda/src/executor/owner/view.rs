@@ -72,11 +72,36 @@ impl View {
     pub(super) fn refresh(&mut self, executor: &CudaExecutor) -> Result<()> {
         self.free = executor.free_state_bytes()?;
         self.capacity = executor.state_capacity_bytes()?;
-        self.kv = Some(executor.kv_cache());
+        self.kv = if executor.loaded.is_encoder() {
+            None
+        } else {
+            Some(executor.kv_cache())
+        };
         self.pool = executor.pool_inspection();
         self.prefix = executor.prefix_inspection();
         self.multimodal = executor.loaded.vision().is_some();
         self.profile = executor.execution_profile();
+        if executor.loaded.is_encoder() {
+            self.states
+                .retain(|id, _| executor.encoder_states.contains_key(id));
+            for (id, state) in &executor.encoder_states {
+                self.states.insert(
+                    *id,
+                    StateView {
+                        capacity: state.capacity,
+                        cursor: state.history.len(),
+                        growth: None,
+                        geometry: PrefillGeometry {
+                            width: state.capacity,
+                            narrow_width: 0,
+                        },
+                        program_width: state.capacity,
+                        poisoned: false,
+                    },
+                );
+            }
+            return Ok(());
+        }
         self.states.retain(|id, _| executor.states.contains_key(id));
         for (id, state) in &executor.states {
             self.states.insert(

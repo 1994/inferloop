@@ -77,7 +77,7 @@ impl WorkloadProvider for NativeWorkloads {
             dimensions: Some(d),
             ..
         } = request.workload
-            && d > model.hidden_size
+            && d > model.embedding_width()
         {
             return Err(Error::invalid("embedding dimensions exceed hidden width"));
         }

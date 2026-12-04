@@ -31,6 +31,7 @@ fn protocol_model() -> ModelIr {
         backbone: BackboneKind::Decoder,
         vocab_size: 32,
         hidden_size: HIDDEN,
+        embedding_dim: None,
         max_sequence: 32768,
         mixers: vec![
             Mixer::Attention {

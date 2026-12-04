@@ -43,6 +43,7 @@ mod experts;
 mod head_padding;
 mod phase;
 use crate::resident::dflash2::DraftWeights;
+use crate::resident::encoder::EncoderWeights;
 use crate::{
     device::CudaDevice,
     resident::{DeviceProgram, ProgramWeights},
@@ -50,7 +51,9 @@ use crate::{
 };
 use infer_core::{Error, ModelId, Result};
 use infer_cuda_kernels::runtime::Allocation;
-use infer_ir::{DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, ModelIr};
+use infer_ir::{
+    BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, ModelIr,
+};
 use infer_models::QuantizedPackage;
 use infer_spi::ImagePreprocessing;
 use std::path::Path;
@@ -172,6 +175,8 @@ pub struct LoadedModel {
     draft: Option<Draft>,
     /// Attached `DFlash2` draft weights, shared by the executor's draft engine.
     dflash2: Option<Arc<DraftWeights>>,
+    /// Resident weights for a bidirectional PLE encoder, absent for autoregressive decoders.
+    encoder: Option<Arc<EncoderWeights>>,
     vision: Option<LoadedVision>,
     imported: infer_spi::ImportedModel,
     mtp_depth: usize,
@@ -417,6 +422,17 @@ impl LoadedModel {
         self.dflash2.as_ref()
     }
 
+    /// Resident bidirectional encoder weights, present for encoder models.
+    pub(crate) const fn encoder(&self) -> Option<&Arc<EncoderWeights>> {
+        self.encoder.as_ref()
+    }
+
+    /// Whether this loaded model executes through the packed bidirectional encoder path.
+    #[must_use]
+    pub const fn is_encoder(&self) -> bool {
+        self.encoder.is_some()
+    }
+
     /// Tokens one speculative step may propose: the MTP depth or the `DFlash2` block's masks.
     #[must_use]
     pub fn draft_depth(&self) -> usize {
@@ -468,20 +484,22 @@ impl LoadedModel {
             ),
         );
         let mut package = QuantizedPackage::open(root, id).map_err(|e| package_phase.fail(&e))?;
+        if package.imported.model.backbone == BackboneKind::Encoder {
+            package_phase.finish();
+            return Self::open_encoder(device, profile, package, &options);
+        }
         attach_draft(&mut package, &mut options).map_err(|e| package_phase.fail(&e))?;
         let padding = pad_package(&mut package, &options).map_err(|e| package_phase.fail(&e))?;
         require_kernel_geometry(&package.graph).map_err(|e| package_phase.fail(&e))?;
         package_phase.finish();
-        let kv_cache = match options.kv_cache {
+        options.kv_cache = Some(match options.kv_cache {
             Some(explicit) => explicit,
             None => package.declared_kv_cache()?,
-        };
-        options.kv_cache = Some(kv_cache);
+        });
         let automatic_prefill = options.prefill_width == 0;
         if automatic_prefill {
             options.prefill_width = PREFILL_LANES;
         }
-        let mtp_depth = options.mtp_depth;
         let (mut weights, mut draft, tuning) =
             bindings::load(&device, &profile, &mut package, &options, &padding)?;
         let dflash2 = bind_dflash2(&device, &mut package, &weights)?;
@@ -555,9 +573,10 @@ impl LoadedModel {
             weights,
             draft,
             dflash2,
+            encoder: None,
             vision,
             imported,
-            mtp_depth,
+            mtp_depth: options.mtp_depth,
             automatic_prefill,
             tuning,
             requirements,
@@ -572,6 +591,40 @@ impl LoadedModel {
             "target attention and recurrent-state numerical profiles"
         );
         Ok(loaded)
+    }
+
+    fn open_encoder(
+        device: CudaDevice,
+        profile: DeviceProfile,
+        mut package: QuantizedPackage,
+        options: &LoadOptions,
+    ) -> Result<Self> {
+        let encoder_phase = phase::Phase::start("weights", "binding bidirectional encoder weights");
+        let encoder = Arc::new(
+            EncoderWeights::load(&device, &mut package).map_err(|e| encoder_phase.fail(&e))?,
+        );
+        encoder_phase.finish();
+        let weights = bindings::empty_weights(&device, options);
+        let requirements = package.imported.requirements.clone();
+        let imported = package.imported.clone();
+        Ok(Self {
+            device,
+            profile,
+            model: package.imported.model,
+            graph: package.graph,
+            weights,
+            draft: None,
+            dflash2: None,
+            encoder: Some(encoder),
+            vision: None,
+            imported,
+            mtp_depth: 0,
+            automatic_prefill: false,
+            tuning: TuningReport::default(),
+            requirements,
+            sequence_prices: budget::SequencePrices::default(),
+            device_timing: options.device_timing,
+        })
     }
     fn prepare_attention(&self) -> Result<()> {
         let phase = phase::Phase::start("attention_tuning", "preparing hardware attention choices");

@@ -1,0 +1,18 @@
+{
+  "target": "sm_120",
+  "compiler": "nvcc V13.5.37",
+  "language": "CUDA C++ device code; no host C++ runtime",
+  "arguments": [
+    "--ptx",
+    "-arch=compute_120",
+    "-O3",
+    "--fmad=false",
+    "--ftz=false",
+    "--prec-div=true",
+    "--prec-sqrt=true"
+  ],
+  "source_sha256": "67d3b30eca5a2cca34c7bec2b5eb65c4def3d4a85b9c39d2d79d181aa64cd2a6",
+  "ptx_sha256": "689d64e4624d6ca5cba536172fd878a88406307dc46382d5b90206fa15046bae",
+  "numeric_evidence": "crates/backend/cuda/src/resident/encoder_tests.rs against CPU scalar reference and google/embeddinggemma-2 PyTorch BF16 reference",
+  "contract": "Packed bidirectional encoder kernels in BF16 storage with F32 accumulation: scaled token embedding gather, RMSNorm with optional pre-scale, fused post-norm residual add and layer scalar, fused QKV norm and half-split RoPE, fused GeLU-tanh gate multiply, strided PLE gate multiply, Tensor-Core mma.m16n8k16 bidirectional FlashAttention (head_dim 256 sliding and 512 full), and sequence pooling"
+}

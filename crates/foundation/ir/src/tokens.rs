@@ -96,6 +96,8 @@ pub enum OutputReadout {
     None,
     Logits,
     Full,
+    /// One pooled embedding row per sequence, computed on the backend.
+    Pooled(crate::Pooling),
 }
 /// Full-context input is a compatibility path for numerical diagnostics, not runtime dispatch.
 #[derive(Debug, Clone)]
