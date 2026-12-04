@@ -9,8 +9,9 @@
 )]
 use crate::contract::attention::KvBuffers;
 use crate::contract::block_residual::{
-    AttentionOperands, BiasedAttention, BlockResidual, LogGain, MAX_DEPTH_SOURCES, MAX_EXPERTS,
-    MAX_EXTENT, MAX_HEAD_DIM, Positions, Rows, SHORT_CONV_TAPS, ShortConvOperands,
+    AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, LogGain,
+    MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM, Positions, Rows, SHORT_CONV_TAPS,
+    ShortConvOperands,
 };
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::recording::{Foreign, Recording};
@@ -33,8 +34,9 @@ const MAX_ROW_THREADS: u32 = 1024;
 /// Threads of one attention (row, head) block; the kernel's `ATTENTION_THREADS`.
 const ATTENTION_THREADS: u32 = 256;
 /// Every entry of the module.
-const ENTRIES: [&str; 12] = [
+const ENTRIES: [&str; 13] = [
     "inkling_split_columns",
+    "inkling_gated_update",
     "inkling_softcap",
     "inkling_subtract",
     "inkling_concat",
@@ -299,32 +301,81 @@ impl BlockResidual for TileBlockResidual {
         )
     }
 
-    /// Each `width` group scaled to unit root mean square.
+    /// Each `width` group of `sources` scaled to unit root mean square, each of `rows` rows of
+    /// the first source followed by the same row of the next.
     /// # Errors
-    /// Rejects operands that are not whole groups.
+    /// Rejects no or more than `MAX_UNIT_NORM_SOURCES` sources, or operands that are not whole
+    /// rows of whole groups.
     fn unit_norm(
         &self,
         recording: &Recording<'_>,
         out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        sources: &[Buffer<'_, f32>],
+        rows: usize,
         width: usize,
         epsilon: f32,
     ) -> Result<()> {
-        if width == 0 || out.len() != x.len() || !x.len().is_multiple_of(width) {
+        let groups = |source: &Buffer<'_, f32>| {
+            (rows > 0 && source.len().is_multiple_of(rows * width))
+                .then(|| source.len() / rows / width)
+        };
+        let (a, b) = match sources {
+            [a] => (*a, None),
+            [a, b] => (*a, Some(*b)),
+            _ => return Err(Error::invalid("unit norm sources")),
+        };
+        let a_groups = groups(&a);
+        let b_groups = b.map_or(Some(0), |b| groups(&b));
+        let (Some(a_groups), Some(b_groups)) = (a_groups, b_groups) else {
+            return Err(Error::invalid("unit norm operands"));
+        };
+        if width == 0 || out.len() != a.len() + b.map_or(0, Buffer::len) {
             return Err(Error::invalid("unit norm operands"));
         }
         recording.retain(out);
-        recording.retain(x);
+        for source in sources {
+            recording.retain(*source);
+        }
         let arguments = vec![
             Argument::buffer(out),
-            Argument::buffer(x),
+            Argument::buffer(a),
+            Argument::Address(b.map_or(0, Buffer::address)),
+            Argument::I32(index(a_groups)?),
+            Argument::I32(index(b_groups)?),
             Argument::I32(index(width)?),
             Argument::F32(epsilon),
         ];
         self.record(
             recording,
             "inkling_unit_norm",
-            (grid(x.len() / width, 1)?, row_threads(width)),
+            (grid(out.len() / width, 1)?, row_threads(width)),
+            arguments,
+        )
+    }
+
+    /// `x - tanh(forget) * x + tanh(gain) * message`, elementwise.
+    /// # Errors
+    /// Rejects mismatched lengths.
+    fn gated_update(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        operands: [Buffer<'_, f32>; GATED_UPDATE_OPERANDS],
+    ) -> Result<()> {
+        if operands.iter().any(|operand| operand.len() != out.len()) {
+            return Err(Error::invalid("gated update operands"));
+        }
+        recording.retain(out);
+        let mut arguments = vec![Argument::buffer(out)];
+        for operand in operands {
+            recording.retain(operand);
+            arguments.push(Argument::buffer(operand));
+        }
+        arguments.push(Argument::I32(index(out.len())?));
+        self.record(
+            recording,
+            "inkling_gated_update",
+            (grid(out.len(), unit(THREADS))?, THREADS),
             arguments,
         )
     }

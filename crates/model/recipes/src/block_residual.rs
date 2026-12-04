@@ -221,27 +221,21 @@ impl Recipe<'_> {
             head_dim: hidden,
             epsilon: self.model.norm_epsilon,
         };
-        let a = self.b.one(unit.clone(), vec![x], hidden)?;
-        let m = self.b.one(unit, vec![message], hidden)?;
-        let pair = self.b.one(TensorOp::Concat, vec![a, m], 2 * hidden)?;
+        let pair = self.b.one(unit, vec![x, message], 2 * hidden)?;
         let summary = self
             .b
             .linear(pair, format!("{prefix}.down_weight"), 2 * hidden, rank)?;
-        let tanh = TensorOp::Softcap { cap: 1.0 };
         let forget = self
             .b
             .linear(summary, format!("{prefix}.forget_weight"), rank, hidden)?;
-        let forget = self.b.one(tanh.clone(), vec![forget], hidden)?;
         let gain = self
             .b
             .linear(summary, format!("{prefix}.gain_weight"), rank, hidden)?;
-        let gain = self.b.one(tanh, vec![gain], hidden)?;
-        let forgotten = self.b.one(TensorOp::Multiply, vec![forget, x], hidden)?;
-        let kept = self.b.one(TensorOp::Subtract, vec![x, forgotten], hidden)?;
-        let gained = self
-            .b
-            .one(TensorOp::Multiply, vec![gain, message], hidden)?;
-        self.b.one(TensorOp::Add, vec![kept, gained], hidden)
+        self.b.one(
+            TensorOp::GatedUpdate,
+            vec![x, message, forget, gain],
+            hidden,
+        )
     }
 
     fn rank(&self) -> Result<usize> {

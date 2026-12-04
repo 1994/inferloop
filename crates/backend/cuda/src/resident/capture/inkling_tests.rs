@@ -100,7 +100,7 @@ fn element_wise_and_row_kernels_match_the_references() -> Result<()> {
             .map_err(error)?;
         k.concat(scope, buffer(&joined)?, buffer(&xs)?, buffer(&ys)?, rows)
             .map_err(error)?;
-        k.unit_norm(scope, buffer(&normed)?, buffer(&xs)?, 128, 1e-6)
+        k.unit_norm(scope, buffer(&normed)?, &[buffer(&xs)?], rows, 128, 1e-6)
             .map_err(error)
     })?;
     close(
@@ -135,6 +135,60 @@ fn element_wise_and_row_kernels_match_the_references() -> Result<()> {
         &bench.read(&normed)?,
         &reference(&op, &[&x], 0)?,
         "unit norm",
+    )
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn message_gate_kernels_match_the_references() -> Result<()> {
+    let bench = Bench::new()?;
+    let (rows, width) = (3, 384);
+    let x = values(rows * width, 6, 40.0);
+    let message = values(rows * width, 7, 3.0);
+    // Pre-activations past tanh saturation on both sides.
+    let forget = values(rows * width, 8, 6.0);
+    let gain = values(rows * width, 9, 6.0);
+    let tensors = [&x, &message, &forget, &gain].map(|values| bench.f32s(values.clone()));
+    let [xs, ms, fs, gs] = tensors;
+    let (xs, ms, fs, gs) = (xs?, ms?, fs?, gs?);
+    let paired = bench.f32s(vec![f32::NAN; 2 * rows * width])?;
+    let updated = bench.f32s(vec![f32::NAN; rows * width])?;
+    bench.run(|scope| {
+        let k: &dyn BlockResidual = &*bench.kernels.block_residual;
+        k.unit_norm(
+            scope,
+            buffer(&paired)?,
+            &[buffer(&xs)?, buffer(&ms)?],
+            rows,
+            width,
+            1e-6,
+        )
+        .map_err(error)?;
+        k.gated_update(
+            scope,
+            buffer(&updated)?,
+            [buffer(&xs)?, buffer(&ms)?, buffer(&fs)?, buffer(&gs)?],
+        )
+        .map_err(error)
+    })?;
+    let op = TensorOp::UnitNorm {
+        head_dim: width,
+        epsilon: 1e-6,
+    };
+    let actual = bench.read(&paired)?;
+    for row in 0..rows {
+        let span = row * width..(row + 1) * width;
+        let expected = reference(&op, &[&x[span.clone()], &message[span]], 0)?;
+        close(
+            &actual[2 * row * width..2 * (row + 1) * width],
+            &expected,
+            &format!("unit norm pair row {row}"),
+        )?;
+    }
+    close(
+        &bench.read(&updated)?,
+        &reference(&TensorOp::GatedUpdate, &[&x, &message, &forget, &gain], 0)?,
+        "gated update",
     )
 }
 

@@ -105,3 +105,9 @@ prompt 阶段：短 prompt 的 TTFT 仍比 vLLM 慢约 3 倍。其中约两步�
 - NVFP4 制品 decode 不慢于 vLLM；
 - Q8_0 文件 decode 不慢于 llama.cpp；
 - TPOT 不随上下文线性增长。
+
+进度（2026-12-05）：#350 depth mix 单次归约、行归约按行宽取 block；#351 MXFP8 / Q8_0 decode expert
+向量化读取（GGUF expert 每 token 7.6 → 2.3 ms）；message gate 融合（每 token kernel 约 2700 → 2480）。
+同一客户端 TPOT（64 token 输出）：HF 16.6 → 9.5 ms，GGUF 21.5 → 9.7 ms（llama.cpp 9.0、vLLM 6.0）。
+剩余大头（HF，每 token）：BF16 稠密投影 3.5 ms（下限约 2.2 ms）、`expert_nvfp4` 1.55 ms、attention 1.5 ms、
+`depth_mix` 1.1 ms、其余小算子约 1.5 ms。

@@ -39,6 +39,7 @@ impl KernelProvider for CudaKernels {
             Operation::Multiply,
             Operation::Residual,
             Operation::LmHead,
+            Operation::GatedUpdate,
         ]
         .into_iter()
         .enumerate()
@@ -100,7 +101,8 @@ const fn lowering(operation: Operation) -> (&'static str, &'static str) {
         | Operation::UnitNorm
         | Operation::Softcap
         | Operation::Concat
-        | Operation::Subtract => (
+        | Operation::Subtract
+        | Operation::GatedUpdate => (
             "capture_block_residual.rs",
             "Capture::record_block_residual",
         ),

@@ -1,4 +1,5 @@
-//! Scalar references for residual short convolutions, depth mixing, head clipping and softcaps.
+//! Scalar references for residual short convolutions, depth mixing, head clipping, unit norms,
+//! gated updates and softcaps.
 #![expect(
     clippy::cast_possible_truncation,
     reason = "The model stores F32 tensors; intermediate F64 accumulation is intentionally rounded back to F32 at this boundary"
@@ -14,7 +15,7 @@ use infer_state::physical::PhysicalTensor;
 /// Added to a head's L2 norm before the clip divides by it, as the model defines the clip.
 const CLIP_EPSILON: f64 = 1e-6;
 
-/// Execute one residual convolution, depth mix, head clip, unit norm or softcap.
+/// Execute one residual convolution, depth mix, head clip, unit norm, gated update or softcap.
 pub fn execute(
     op: &TensorOp,
     inputs: &[&[f32]],
@@ -53,8 +54,13 @@ pub fn execute(
             log_scale,
         ),
         TensorOp::UnitNorm { head_dim, epsilon } => {
-            Ok(vec![unit_norm(inputs[0], head_dim, epsilon)?])
+            let mut out = Vec::new();
+            for input in inputs {
+                out.extend(unit_norm(input, head_dim, epsilon)?);
+            }
+            Ok(vec![out])
         }
+        TensorOp::GatedUpdate => Ok(vec![gated_update(inputs)?]),
         TensorOp::Softcap { cap } => Ok(vec![softcap(inputs[0], cap)?]),
         _ => Err(Error::invalid("mixing reference operation")),
     }
@@ -71,6 +77,27 @@ fn unit_norm(x: &[f32], width: usize, epsilon: f32) -> Result<Vec<f32>> {
         out.extend(group.iter().map(|x| (f64::from(*x) / scale) as f32));
     }
     Ok(out)
+}
+
+/// `x - tanh(forget) * x + tanh(gain) * message` of `[x, message, forget, gain]`.
+fn gated_update(inputs: &[&[f32]]) -> Result<Vec<f32>> {
+    let [x, message, forget, gain] = inputs else {
+        return Err(Error::invalid("gated update inputs"));
+    };
+    if [message, forget, gain]
+        .iter()
+        .any(|input| input.len() != x.len())
+    {
+        return Err(Error::invalid("gated update shape"));
+    }
+    Ok((0..x.len())
+        .map(|i| {
+            let x_i = f64::from(x[i]);
+            let forget = f64::from(forget[i]).tanh();
+            let gain = f64::from(gain[i]).tanh();
+            gain.mul_add(f64::from(message[i]), forget.mul_add(-x_i, x_i)) as f32
+        })
+        .collect())
 }
 
 fn rms(x: &[f32], epsilon: f32) -> f64 {

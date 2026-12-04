@@ -55,6 +55,7 @@ pub enum Operation {
     Softcap,
     Concat,
     Subtract,
+    GatedUpdate,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationIr {

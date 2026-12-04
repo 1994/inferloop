@@ -10,6 +10,10 @@ use infer_core::{Error, Result};
 
 /// Depth-mix sources one launch takes.
 pub const MAX_DEPTH_SOURCES: usize = 8;
+/// Operands of a gated update: x, message, forget and gain.
+pub const GATED_UPDATE_OPERANDS: usize = 4;
+/// Most sources one unit-norm launch concatenates.
+pub const MAX_UNIT_NORM_SOURCES: usize = 2;
 /// Relative-bias extent the attention entry's shared profile holds.
 pub const MAX_EXTENT: usize = 2048;
 /// Experts the routing entry's shared scores hold.
@@ -174,18 +178,33 @@ pub trait BlockResidual: Send + Sync {
         Err(unsupported("BlockResidual::split_columns"))
     }
 
-    /// Each `width` group scaled to unit root mean square.
+    /// Each `width` group of `sources` scaled to unit root mean square, each of `rows` rows of
+    /// the first source followed by the same row of the next.
     /// # Errors
-    /// Rejects operands that are not whole groups.
+    /// Rejects no or more than `MAX_UNIT_NORM_SOURCES` sources, or operands that are not whole
+    /// rows of whole groups.
     fn unit_norm(
         &self,
         _recording: &Recording<'_>,
         _out: Buffer<'_, f32>,
-        _x: Buffer<'_, f32>,
+        _sources: &[Buffer<'_, f32>],
+        _rows: usize,
         _width: usize,
         _epsilon: f32,
     ) -> Result<()> {
         Err(unsupported("BlockResidual::unit_norm"))
+    }
+
+    /// `x - tanh(forget) * x + tanh(gain) * message`, elementwise.
+    /// # Errors
+    /// Rejects mismatched lengths.
+    fn gated_update(
+        &self,
+        _recording: &Recording<'_>,
+        _out: Buffer<'_, f32>,
+        [_x, _message, _forget, _gain]: [Buffer<'_, f32>; GATED_UPDATE_OPERANDS],
+    ) -> Result<()> {
+        Err(unsupported("BlockResidual::gated_update"))
     }
 
     /// Per-head L2 clip of `[rows, heads, dim]`, after an optional `[heads, dim]` scale, with an

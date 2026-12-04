@@ -1,6 +1,6 @@
 // Block-residual decoder operators (Inkling 2): softcap, subtraction, concatenation, unit RMS
-// norm, per-head L2 clip, depth mix, residual short convolution, sigmoid routing and attention
-// with a hidden-state relative bias and sinks.
+// norm, gated update, per-head L2 clip, depth mix, residual short convolution, sigmoid routing
+// and attention with a hidden-state relative bias and sinks.
 //
 // Every entry reads and writes F32 rows and accumulates in F32; the operator contracts are the
 // `TensorOp` documentation and the F64 references in `infer-reference-ops`. Entries that need a
@@ -279,9 +279,19 @@ __global__ void inkling_split_columns(
 }
 
 // One block per `width` group: x / sqrt(mean(x^2) + epsilon).
-__global__ void inkling_unit_norm(float* out, const float* x, int width, float epsilon) {
+// One block per output group: each `width` group of the sources scaled to unit root mean square,
+// with each row of `a` (`a_groups` groups) followed by the same row of `b` (`b_groups` groups,
+// zero for a single source).
+__global__ void inkling_unit_norm(
+    float* out, const float* a, const float* b, int a_groups, int b_groups, int width,
+    float epsilon) {
     __shared__ float shared[WARP];
-    const float* group = x + static_cast<int64_t>(blockIdx.x) * width;
+    const int row_groups = a_groups + b_groups;
+    const int64_t row = blockIdx.x / row_groups;
+    const int column = blockIdx.x % row_groups;
+    const float* group = column < a_groups
+                             ? a + (row * a_groups + column) * width
+                             : b + (row * b_groups + column - a_groups) * width;
     float sum = 0.0f;
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
         sum += group[i] * group[i];
@@ -290,6 +300,19 @@ __global__ void inkling_unit_norm(float* out, const float* x, int width, float e
     float* target = out + static_cast<int64_t>(blockIdx.x) * width;
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
         target[i] = group[i] * inverse;
+    }
+}
+
+// `x - tanh(forget) * x + tanh(gain) * message`, rounded after each operation in that order.
+__global__ void inkling_gated_update(
+    float* out, const float* x, const float* message, const float* forget, const float* gain,
+    int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float forgotten = tanhf(forget[i]) * x[i];
+        const float kept = x[i] - forgotten;
+        const float gained = tanhf(gain[i]) * message[i];
+        out[i] = kept + gained;
     }
 }
 

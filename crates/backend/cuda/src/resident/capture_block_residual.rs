@@ -12,8 +12,8 @@ use super::{
 use crate::constants::KV_BLOCK_TOKENS;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
-    AppendBuffers, AttentionOperands, BiasedAttention, BlockResidual, KvCache, LogGain, Positions,
-    PrefillAppendPlan, Rows, ShortConvOperands,
+    AppendBuffers, AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS,
+    KvCache, LogGain, Positions, PrefillAppendPlan, Rows, ShortConvOperands,
 };
 use infer_ir::{RouteScoring, TensorNode, TensorOp};
 
@@ -32,6 +32,14 @@ impl<'a> Capture<'a> {
             _ => Err(Error::unsupported(
                 "block-residual operators record in flat, per-lane and prefill captures only",
             )),
+        }
+    }
+
+    /// Rows one launch addresses: a per-lane capture one, every other mode all of the slot's.
+    const fn slot_rows(&self) -> usize {
+        match self.mode {
+            CaptureMode::Row(_) => 1,
+            _ => self.arena.lanes(),
         }
     }
 
@@ -56,15 +64,28 @@ impl<'a> Capture<'a> {
             TensorOp::Softcap { cap } => kernels.softcap(self.scope, out, input(0)?, cap),
             TensorOp::Subtract => kernels.subtract(self.scope, out, input(0)?, input(1)?),
             TensorOp::Concat => {
-                // A per-lane capture addresses one row; every other mode, all of the slot's rows.
-                let rows = match self.mode {
-                    CaptureMode::Row(_) => 1,
-                    _ => self.arena.lanes(),
-                };
-                kernels.concat(self.scope, out, input(0)?, input(1)?, rows)
+                kernels.concat(self.scope, out, input(0)?, input(1)?, self.slot_rows())
             }
             TensorOp::UnitNorm { head_dim, epsilon } => {
-                kernels.unit_norm(self.scope, out, input(0)?, head_dim, epsilon)
+                let sources = (0..node.inputs.len())
+                    .map(input)
+                    .collect::<Result<Vec<_>>>()?;
+                kernels.unit_norm(
+                    self.scope,
+                    out,
+                    &sources,
+                    self.slot_rows(),
+                    head_dim,
+                    epsilon,
+                )
+            }
+            TensorOp::GatedUpdate => {
+                let operands: [_; GATED_UPDATE_OPERANDS] = (0..GATED_UPDATE_OPERANDS)
+                    .map(input)
+                    .collect::<Result<Vec<_>>>()?
+                    .try_into()
+                    .map_err(|_| error("gated update operands"))?;
+                kernels.gated_update(self.scope, out, operands)
             }
             TensorOp::HeadClip {
                 heads,

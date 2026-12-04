@@ -245,6 +245,7 @@ const fn category(op: &TensorOp) -> &'static str {
         TensorOp::Softcap { .. } => "softcap",
         TensorOp::Concat => "concat",
         TensorOp::Subtract => "subtract",
+        TensorOp::GatedUpdate => "gated_update",
     }
 }
 

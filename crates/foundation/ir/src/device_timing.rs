@@ -181,6 +181,7 @@ impl OpClass {
             | TensorOp::Sigmoid
             | TensorOp::Softcap { .. }
             | TensorOp::Subtract
+            | TensorOp::GatedUpdate
             | TensorOp::Multiply
             | TensorOp::Scale
             | TensorOp::Add

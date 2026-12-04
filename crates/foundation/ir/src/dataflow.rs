@@ -107,6 +107,9 @@ pub enum TensorOp {
     Add,
     /// The first input minus the second.
     Subtract,
+    /// The message-gate update `x - tanh(forget) * x + tanh(gain) * message` of the inputs
+    /// `[x, message, forget, gain]`, elementwise and rounded after each operation in that order.
+    GatedUpdate,
     /// Depthwise causal convolution with a residual: `(conv(x) + x) / sqrt(taps + 1)`, where
     /// `taps` counts the kernel once for static weights and twice when per-token weights are
     /// added. The state holds each channel's previous `kernel - 1` inputs, oldest first.
@@ -141,7 +144,9 @@ pub enum TensorOp {
         scaled: bool,
         log_scale: Option<LogScale>,
     },
-    /// RMS normalization of each `head_dim` group without a weight.
+    /// RMS normalization of each `head_dim` group without a weight. Inputs are one or more
+    /// tensors of whole groups; the output is their normalized values concatenated in input
+    /// order.
     UnitNorm {
         head_dim: usize,
         epsilon: f32,
@@ -176,6 +181,7 @@ impl TensorOp {
             Self::Softcap { .. } => O::Softcap,
             Self::Concat => O::Concat,
             Self::Subtract => O::Subtract,
+            Self::GatedUpdate => O::GatedUpdate,
             Self::Delta { .. } => O::LinearAttention,
             Self::GatedNorm { .. } => O::GatedNorm,
             Self::MoeRoute { .. } => O::MoeRoute,

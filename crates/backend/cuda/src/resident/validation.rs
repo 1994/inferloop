@@ -4,7 +4,8 @@ use super::recurrent_lowering::Recurrence;
 use crate::constants::MAX_HIDDEN_SIZE;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM, SHORT_CONV_TAPS,
+    GATED_UPDATE_OPERANDS, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM,
+    MAX_UNIT_NORM_SOURCES, SHORT_CONV_TAPS,
 };
 use infer_ir::{DataflowGraph, RouteScoring, TensorNode, TensorOp, TensorStorage};
 use std::collections::BTreeMap;
@@ -113,7 +114,6 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
         | TensorOp::Rope { .. }
         | TensorOp::MediaFeature { .. }
         | TensorOp::Softcap { .. }
-        | TensorOp::UnitNorm { .. }
         | TensorOp::MoeRoute {
             scoring: RouteScoring::Softmax,
             ..
@@ -133,6 +133,16 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
         TensorOp::ExpertLinear { experts, .. } => (2 + experts, 1, 0),
         TensorOp::Split { widths, .. } => (1, widths.len(), 0),
         TensorOp::GatedNorm { .. } => (GATED_NORM_INPUTS, 1, 0),
+        TensorOp::GatedUpdate => (GATED_UPDATE_OPERANDS, 1, 0),
+        // One unit-norm launch concatenates at most that many sources.
+        TensorOp::UnitNorm { .. } => {
+            if node.inputs.is_empty() || node.inputs.len() > MAX_UNIT_NORM_SOURCES {
+                return Err(Error::unsupported(format!(
+                    "CUDA unit normalization takes one to {MAX_UNIT_NORM_SOURCES} sources"
+                )));
+            }
+            (node.inputs.len(), 1, 0)
+        }
         TensorOp::Conv { .. } => (2, 1, 1),
         TensorOp::Delta { .. } => (DELTA_INPUTS, 1, 1),
         TensorOp::Attention { bias, sinks, .. } => (

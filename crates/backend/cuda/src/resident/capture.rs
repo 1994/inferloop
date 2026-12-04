@@ -320,7 +320,8 @@ impl Capture<'_> {
             | TensorOp::UnitNorm { .. }
             | TensorOp::Softcap { .. }
             | TensorOp::Concat
-            | TensorOp::Subtract => self.record_block_residual(node, output, part)?,
+            | TensorOp::Subtract
+            | TensorOp::GatedUpdate => self.record_block_residual(node, output, part)?,
         }
         Ok(())
     }

@@ -1856,7 +1856,6 @@ pub(super) fn dispatch32(node: &TensorNode, weights: &ProgramWeights) -> Dispatc
         TensorOp::Norm { .. }
         | TensorOp::Split { .. }
         | TensorOp::Softcap { .. }
-        | TensorOp::UnitNorm { .. }
         | TensorOp::HeadClip {
             log_scale: None, ..
         }
@@ -1867,6 +1866,10 @@ pub(super) fn dispatch32(node: &TensorNode, weights: &ProgramWeights) -> Dispatc
         TensorOp::GatedNorm { .. } | TensorOp::Subtract | TensorOp::Concat => {
             !constant(0) && !constant(1)
         }
+        TensorOp::UnitNorm { .. } | TensorOp::GatedUpdate => !node
+            .inputs
+            .iter()
+            .any(|id| weights.constants.contains_key(id)),
         TensorOp::DepthMix { .. } => !node.inputs[1..]
             .iter()
             .any(|id| weights.constants.contains_key(id)),
