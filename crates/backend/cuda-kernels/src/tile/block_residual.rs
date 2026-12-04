@@ -26,8 +26,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 const PTX: &str = include_str!("../../../cuda/kernels/inkling-ops/inkling-ops-sm120.ptx");
 /// Threads of element-wise and row launches.
 const THREADS: u32 = 256;
-/// One warp: the attention and clip entries run a warp per head.
+/// One warp: the clip entry runs a warp per head.
 const WARP: u32 = 32;
+/// Threads of one attention (row, head) block; the kernel's `ATTENTION_THREADS`.
+const ATTENTION_THREADS: u32 = 256;
 /// Every entry of the module.
 const ENTRIES: [&str; 12] = [
     "inkling_split_columns",
@@ -654,6 +656,11 @@ impl BlockResidual for TileBlockResidual {
             Argument::F32(cache.scales[0]),
             Argument::F32(cache.scales[1]),
         ];
-        self.record(recording, name, (grid(rows * heads, 1)?, WARP), arguments)
+        self.record(
+            recording,
+            name,
+            (grid(rows * heads, 1)?, ATTENTION_THREADS),
+            arguments,
+        )
     }
 }

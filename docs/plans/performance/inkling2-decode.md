@@ -86,6 +86,14 @@ subtract、concat 各自一个 kernel；depth mix 每次重读全部来源行。
 | D3 | 融合 block-residual 小算子：depth mix 与其后的 unit norm 合并，softcap/subtract/concat 并入相邻 kernel；按 graph 节点数和 kernel 时间验收 | tiny 模型对照不变；每 token 节点数和小算子时间各降一半 |
 | D4 | Q8_0 稠密 GEMV 跟随 grouped-int P3 余项 | 见该方案 |
 
+D1 进度（2026-12-04）：attention 改为每个 (row, head) 一个 256 线程 block，16 组 × 16 lane
+各扫一段上下文、shared memory 合并（含 sink），relative bias 的 profile 只算窗口内距离。
+HF NVFP4 decode 中 attention 从每 token 13.3 ms 降到 1.5 ms（F32 cache 单次均值 31.6 µs，上下文
+24–536）；TPOT 64 token 16.6 → 11.8 ms，512 token 29.4 → 12.8 ms；GGUF 21.5 → 16.8 / 33.7 → 17.9 ms。
+单次 ≤ 20 µs 尚未达到：每组仍沿位置串行（表查找 → key 读取的依赖链），后续加跨 block 切分或
+组内双缓冲。新的时间大头：`dense_entry` 3.5 ms、`inkling_depth_mix` 1.9 ms、`expert_nvfp4`
+1.5 ms、`expert_mxfp8` 0.7 ms（每 token）。
+
 prompt 阶段：短 prompt 的 TTFT 仍比 vLLM 慢约 3 倍。其中约两步是 decode（标记 token），其余来自 prefill
 的 per-chunk 固定开销，D1–D3 之后重新测量再定方案。
 
