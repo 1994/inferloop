@@ -318,15 +318,24 @@ __global__ void expert_mxfp8(
         return;
     }
     const int lane = threadIdx.x % WARP;
-    const int groups = input / MX_GROUP;
-    const uint8_t* row_weight = weight + output.row_offset * input;
-    const uint8_t* row_scales = scales + output.row_offset * groups;
+    // Each step a lane reads PIECE weights as one 16-byte load (half an MX block, which shares
+    // the block's exponent) and their activations as four float4 loads; rows and the input are
+    // whole MX blocks, so both stay aligned.
+    const int pieces = input / PIECE;
+    const uint4* row_weight = reinterpret_cast<const uint4*>(weight + output.row_offset * input);
+    const uint8_t* row_scales = scales + output.row_offset * (input / MX_GROUP);
+    const float4* values = reinterpret_cast<const float4*>(output.x);
     float sum = 0.0f;
-    for (int group = lane; group < groups; group += WARP) {
-        const float scale = exp2f(static_cast<float>(row_scales[group]) - 127.0f);
+    for (int piece = lane; piece < pieces; piece += WARP) {
+        const float scale = exp2f(static_cast<float>(row_scales[piece / 2]) - 127.0f);
+        const uint4 raw = row_weight[piece];
+        const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
         float partial = 0.0f;
-        for (int i = 0; i < MX_GROUP; ++i) {
-            partial += e4m3(row_weight[group * MX_GROUP + i]) * output.x[group * MX_GROUP + i];
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const float4 a = values[piece * 4 + w];
+            partial += e4m3(words[w] & 0xffu) * a.x + e4m3((words[w] >> 8) & 0xffu) * a.y
+                       + e4m3((words[w] >> 16) & 0xffu) * a.z + e4m3(words[w] >> 24) * a.w;
         }
         sum += partial * scale;
     }
@@ -344,17 +353,29 @@ __global__ void expert_q8_0(
         return;
     }
     const int lane = threadIdx.x % WARP;
-    const int groups = input / Q8_GROUP;
-    const uint8_t* row = blocks + output.row_offset * groups * Q8_BYTES;
+    // Each step a lane takes half a block: the block's F16 scale and PIECE values as 2-byte
+    // loads (34-byte blocks keep only 2-byte alignment), and their activations as float4 loads.
+    const int pieces = input / PIECE;
+    const uint8_t* row = blocks + output.row_offset * (input / Q8_GROUP) * Q8_BYTES;
+    const float4* values = reinterpret_cast<const float4*>(output.x);
     float sum = 0.0f;
-    for (int group = lane; group < groups; group += WARP) {
-        const uint8_t* block = row + group * Q8_BYTES;
+    for (int piece = lane; piece < pieces; piece += WARP) {
+        const uint8_t* block = row + (piece / 2) * Q8_BYTES;
         __half_raw raw;
-        raw.x = static_cast<unsigned short>(block[0] | (block[1] << 8));
+        raw.x = *reinterpret_cast<const unsigned short*>(block);
         const float scale = __half2float(__half(raw));
+        const unsigned short* codes =
+            reinterpret_cast<const unsigned short*>(block + 2 + (piece % 2) * PIECE);
         float partial = 0.0f;
-        for (int i = 0; i < Q8_GROUP; ++i) {
-            partial += static_cast<float>(static_cast<int8_t>(block[2 + i])) * output.x[group * Q8_GROUP + i];
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const unsigned short low = codes[2 * w];
+            const unsigned short high = codes[2 * w + 1];
+            const float4 a = values[piece * 4 + w];
+            partial += static_cast<float>(static_cast<int8_t>(low & 0xffu)) * a.x
+                       + static_cast<float>(static_cast<int8_t>(low >> 8)) * a.y
+                       + static_cast<float>(static_cast<int8_t>(high & 0xffu)) * a.z
+                       + static_cast<float>(static_cast<int8_t>(high >> 8)) * a.w;
         }
         sum += partial * scale;
     }
