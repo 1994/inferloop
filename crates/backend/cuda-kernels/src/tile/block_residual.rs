@@ -9,9 +9,9 @@
 )]
 use crate::contract::attention::KvBuffers;
 use crate::contract::block_residual::{
-    AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, LogGain,
-    MAX_DEPTH_HIDDEN, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM, MixNorm, Positions,
-    Rows, SHORT_CONV_TAPS, ShortConvOperands,
+    AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, HeadClip,
+    MAX_DEPTH_HIDDEN, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_CLIPS, MAX_HEAD_DIM,
+    MAX_SHORT_CONVS, MixNorm, Positions, Rows, SHORT_CONV_TAPS, ShortConv, ShortConvOperands,
 };
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::recording::{Foreign, Recording};
@@ -48,6 +48,12 @@ const CLUSTER_ATTENTION_THREADS: u32 = 256;
 /// Threads of one attention block over a prompt chunk, which already launches a block per
 /// (row, head); wider blocks would leave most groups idle on short prefixes.
 const PROMPT_ATTENTION_THREADS: u32 = 256;
+/// Entry parameters of one head clip slot: output, input, scale, heads, dim, threshold, gain
+/// flag, alpha and floor.
+const HEAD_CLIP_ARGUMENTS: usize = 9;
+/// Entry parameters of one short convolution slot: output, three histories, input, weight, taps,
+/// channels and heads.
+const SHORT_CONV_ARGUMENTS: usize = 9;
 /// Every entry of the module.
 const ENTRIES: [&str; 18] = [
     "inkling_attention_f32_cluster",
@@ -151,6 +157,62 @@ fn row_threads(width: usize) -> u32 {
         .next_multiple_of(unit(WARP))
         .min(unit(MAX_ROW_THREADS));
     u32::try_from(threads).unwrap_or(MAX_ROW_THREADS)
+}
+
+/// One convolution's entry parameters, its rows and its threads, with its extents checked and
+/// its buffers retained.
+fn short_conv_operands(
+    recording: &Recording<'_>,
+    convolution: &ShortConv<'_>,
+    positions: Positions<'_>,
+) -> Result<([Argument; SHORT_CONV_ARGUMENTS], usize, usize)> {
+    let ShortConv {
+        operands:
+            ShortConvOperands {
+                out,
+                history,
+                x,
+                weight,
+                taps,
+            },
+        channels,
+    } = *convolution;
+    if channels == 0 || out.len() != x.len() || !x.len().is_multiple_of(channels) {
+        return Err(Error::invalid("short convolution operands"));
+    }
+    let rows = x.len() / channels;
+    let (history_len, work) = match positions.rows {
+        Rows::Lanes => (x.len(), x.len()),
+        Rows::Prefill => (channels, channels),
+    };
+    let heads = taps.map_or(0, |(_, heads)| heads);
+    let taps_ok = taps.is_none_or(|(taps, heads)| {
+        heads > 0 && channels.is_multiple_of(heads) && taps.len() == rows * heads * SHORT_CONV_TAPS
+    });
+    if history.iter().any(|h| h.len() != history_len)
+        || weight.len() != channels * SHORT_CONV_TAPS
+        || !taps_ok
+    {
+        return Err(Error::invalid("short convolution state or taps"));
+    }
+    for buffer in [out, x, weight, history[0], history[1], history[2]] {
+        recording.retain(buffer);
+    }
+    if let Some((taps, _)) = taps {
+        recording.retain(taps);
+    }
+    let arguments = [
+        Argument::buffer(out),
+        Argument::buffer(history[0]),
+        Argument::buffer(history[1]),
+        Argument::buffer(history[2]),
+        Argument::buffer(x),
+        Argument::buffer(weight),
+        Argument::Address(taps.map_or(0, |(taps, _)| taps.address())),
+        Argument::I32(index(channels)?),
+        Argument::I32(index(heads)?),
+    ];
+    Ok((arguments, rows, work))
 }
 
 /// The plain and clustered attention entries of a cache format and its key and value addresses;
@@ -486,73 +548,86 @@ impl BlockResidual for TileBlockResidual {
         )
     }
 
-    /// Per-head L2 clip of `[rows, heads, dim]`, after an optional `[heads, dim]` scale, with an
-    /// optional log-position gain `(alpha, floor)`.
-    /// # Errors
-    /// Rejects operands that disagree with the geometry or metadata that misses rows.
-    fn head_clip(
-        &self,
-        recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
-        scale: Option<Buffer<'_, f32>>,
-        (heads, dim): (usize, usize),
-        threshold: f32,
-        log_scale: Option<LogGain<'_>>,
-    ) -> Result<()> {
-        let row = heads
-            .checked_mul(dim)
-            .ok_or_else(|| Error::invalid("head clip extent"))?;
-        if row == 0
-            || out.len() != x.len()
-            || !x.len().is_multiple_of(row)
-            || scale.is_some_and(|scale| scale.len() != row)
-        {
-            return Err(Error::invalid("head clip operands"));
+    fn head_clip(&self, recording: &Recording<'_>, clips: &[HeadClip<'_>]) -> Result<()> {
+        if clips.is_empty() || clips.len() > MAX_HEAD_CLIPS {
+            return Err(Error::invalid("head clip count"));
         }
-        let rows = x.len() / row;
-        // Only the gain reads positions; without it the metadata is not passed at all.
-        let (alpha, floor, metadata, rule) = match log_scale {
-            Some(LogGain {
-                alpha,
-                floor,
-                positions,
-            }) => {
+        let mut rows = None;
+        let mut gain = None;
+        let mut units = 0;
+        let mut slots = Vec::with_capacity(MAX_HEAD_CLIPS * HEAD_CLIP_ARGUMENTS);
+        for slot in 0..MAX_HEAD_CLIPS {
+            let Some(clip) = clips.get(slot) else {
+                slots.extend([
+                    Argument::Address(0),
+                    Argument::Address(0),
+                    Argument::Address(0),
+                    Argument::I32(0),
+                    Argument::I32(0),
+                    Argument::F32(0.0),
+                    Argument::I32(0),
+                    Argument::F32(0.0),
+                    Argument::F32(1.0),
+                ]);
+                continue;
+            };
+            let row = clip
+                .heads
+                .checked_mul(clip.dim)
+                .ok_or_else(|| Error::invalid("head clip extent"))?;
+            if row == 0
+                || clip.out.len() != clip.x.len()
+                || !clip.x.len().is_multiple_of(row)
+                || clip.scale.is_some_and(|scale| scale.len() != row)
+                || *rows.get_or_insert(clip.x.len() / row) != clip.x.len() / row
+            {
+                return Err(Error::invalid("head clip operands"));
+            }
+            units += clip.x.len() / row * clip.heads;
+            // Only a gain reads positions; every gain of a launch reads the same rows.
+            if let Some(log) = clip.log_scale {
+                gain.get_or_insert(log.positions);
+            }
+            recording.retain(clip.out);
+            recording.retain(clip.x);
+            if let Some(scale) = clip.scale {
+                recording.retain(scale);
+            }
+            let (alpha, floor) = clip
+                .log_scale
+                .map_or((0.0, 1.0), |log| (log.alpha, log.floor));
+            slots.extend([
+                Argument::buffer(clip.out),
+                Argument::buffer(clip.x),
+                Argument::Address(clip.scale.map_or(0, Buffer::address)),
+                Argument::I32(index(clip.heads)?),
+                Argument::I32(index(clip.dim)?),
+                Argument::F32(clip.threshold),
+                Argument::I32(i32::from(clip.log_scale.is_some())),
+                Argument::F32(alpha),
+                Argument::F32(floor),
+            ]);
+        }
+        let rows = rows.unwrap_or(0);
+        let (metadata, rule) = match gain {
+            Some(positions) => {
                 positions.rows.check(positions.metadata, rows)?;
                 recording.retain(positions.metadata);
-                (
-                    alpha,
-                    floor,
-                    positions.metadata.address(),
-                    positions.rows.rule(),
-                )
+                (positions.metadata.address(), positions.rows.rule())
             }
-            None => (0.0, 1.0, 0, 0),
+            None => (0, 0),
         };
-        recording.retain(out);
-        recording.retain(x);
-        if let Some(scale) = scale {
-            recording.retain(scale);
-        }
-        let arguments = vec![
-            Argument::buffer(out),
-            Argument::buffer(x),
-            Argument::Address(scale.map_or(0, Buffer::address)),
+        let mut arguments = vec![
             Argument::Address(metadata),
             Argument::I32(rule),
             Argument::I32(index(rows)?),
-            Argument::I32(index(heads)?),
-            Argument::I32(index(dim)?),
-            Argument::F32(threshold),
-            Argument::I32(i32::from(log_scale.is_some())),
-            Argument::F32(alpha),
-            Argument::F32(floor),
+            Argument::I32(index(clips.len())?),
         ];
-        let warps = rows * heads;
+        arguments.extend(slots);
         self.record(
             recording,
             "inkling_head_clip",
-            (grid(warps * unit(WARP), unit(THREADS))?, THREADS),
+            (grid(units * unit(WARP), unit(THREADS))?, THREADS),
             arguments,
         )
     }
@@ -624,69 +699,42 @@ impl BlockResidual for TileBlockResidual {
         self.record(recording, name, (grid(blocks, 1)?, threads), arguments)
     }
 
-    /// Residual short convolution of `rows` rows of `channels`, advancing the history.
-    /// # Errors
-    /// Rejects extents that disagree with the geometry or metadata that misses rows.
     fn short_conv(
         &self,
         recording: &Recording<'_>,
-        operands: ShortConvOperands<'_>,
+        convolutions: &[ShortConv<'_>],
         positions: Positions<'_>,
-        channels: usize,
     ) -> Result<()> {
-        let ShortConvOperands {
-            out,
-            history,
-            x,
-            weight,
-            taps,
-        } = operands;
-        if channels == 0 || out.len() != x.len() || !x.len().is_multiple_of(channels) {
-            return Err(Error::invalid("short convolution operands"));
+        if convolutions.is_empty() || convolutions.len() > MAX_SHORT_CONVS {
+            return Err(Error::invalid("short convolution count"));
         }
-        let rows = x.len() / channels;
-        let history_len = match positions.rows {
-            Rows::Lanes => x.len(),
-            Rows::Prefill => channels,
-        };
-        let heads = taps.map_or(0, |(_, heads)| heads);
-        let taps_ok = taps.is_none_or(|(taps, heads)| {
-            heads > 0
-                && channels.is_multiple_of(heads)
-                && taps.len() == rows * heads * SHORT_CONV_TAPS
-        });
-        if history.iter().any(|h| h.len() != history_len)
-            || weight.len() != channels * SHORT_CONV_TAPS
-            || !taps_ok
-        {
-            return Err(Error::invalid("short convolution state or taps"));
+        let mut rows = None;
+        let mut work = 0;
+        let mut slots = Vec::with_capacity(MAX_SHORT_CONVS * SHORT_CONV_ARGUMENTS);
+        for slot in 0..MAX_SHORT_CONVS {
+            let Some(convolution) = convolutions.get(slot) else {
+                slots.extend((0..SHORT_CONV_ARGUMENTS - 2).map(|_| Argument::Address(0)));
+                slots.extend([Argument::I32(0), Argument::I32(0)]);
+                continue;
+            };
+            let (arguments, conv_rows, conv_work) =
+                short_conv_operands(recording, convolution, positions)?;
+            if *rows.get_or_insert(conv_rows) != conv_rows {
+                return Err(Error::invalid("short convolutions over different rows"));
+            }
+            work += conv_work;
+            slots.extend(arguments);
         }
+        let rows = rows.unwrap_or(0);
         positions.rows.check(positions.metadata, rows)?;
-        for buffer in [out, x, weight, history[0], history[1], history[2]] {
-            recording.retain(buffer);
-        }
         recording.retain(positions.metadata);
-        if let Some((taps, _)) = taps {
-            recording.retain(taps);
-        }
-        let arguments = vec![
-            Argument::buffer(out),
-            Argument::buffer(history[0]),
-            Argument::buffer(history[1]),
-            Argument::buffer(history[2]),
-            Argument::buffer(x),
-            Argument::buffer(weight),
-            Argument::Address(taps.map_or(0, |(taps, _)| taps.address())),
+        let mut arguments = vec![
             Argument::buffer(positions.metadata),
             Argument::I32(positions.rows.rule()),
             Argument::I32(index(rows)?),
-            Argument::I32(index(channels)?),
-            Argument::I32(index(heads)?),
+            Argument::I32(index(convolutions.len())?),
         ];
-        let work = match positions.rows {
-            Rows::Lanes => x.len(),
-            Rows::Prefill => channels,
-        };
+        arguments.extend(slots);
         self.record(
             recording,
             "inkling_short_conv",

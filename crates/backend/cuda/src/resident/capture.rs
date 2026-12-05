@@ -215,7 +215,7 @@ impl Capture<'_> {
                 // Fused runs (dense BF16 projections, a normed depth mix) neither take nor feed a
                 // quantized-activation role.
                 let grouped = if role(index).is_none() && role(index + 1).is_none() {
-                    self.record_run(graph, index)?
+                    self.record_run(graph, index, true)?
                 } else {
                     0
                 };
@@ -237,8 +237,13 @@ impl Capture<'_> {
     }
 
     /// Record the fused run that opens at `index` and return how many nodes it covered; zero
-    /// when none opens there.
-    pub(super) fn record_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+    /// when none opens there. `stateful` says this capture owns the states its nodes advance.
+    pub(super) fn record_run(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+        stateful: bool,
+    ) -> Result<usize> {
         let grouped = self.record_dense_group(&graph.nodes[index..], graph.logits)?;
         if grouped > 0 {
             return Ok(grouped);
@@ -248,7 +253,11 @@ impl Capture<'_> {
         if mixed > 0 {
             return Ok(mixed);
         }
-        self.record_normed_group(graph, index)
+        let normed = self.record_normed_group(graph, index)?;
+        if normed > 0 {
+            return Ok(normed);
+        }
+        self.record_attention_inputs(graph, index, stateful)
     }
 
     /// Row-mode twin of [`Self::record`]: kernels write one lane of each batched slot

@@ -475,6 +475,114 @@ __device__ __forceinline__ void attend_width(int per_lane, Args&&... args) {
     }
 }
 
+// Residual short convolution of one thread's work; see `inkling_short_conv`.
+__device__ __forceinline__ void short_conv(
+    int thread,
+    float* out,
+    float* h0,
+    float* h1,
+    float* h2,
+    const float* x,
+    const float* weight,
+    const float* taps,
+    const int* metadata,
+    int rule,
+    int rows,
+    int channels,
+    int heads) {
+    const int run = heads > 0 ? channels / heads : 0;
+    const float divisor = sqrtf(heads > 0 ? 9.0f : 5.0f);
+    // Tap of backward distance `lag` for channel `c` of row `row`.
+    auto tap = [&](int row, int c, int lag) {
+        if (heads == 0) {
+            return weight[c * 4 + 3 - lag];
+        }
+        return weight[lag * channels + c] + taps[(static_cast<int64_t>(row) * heads + c / run) * 4 + lag];
+    };
+    if (rule == 0) {
+        if (thread >= rows * channels) {
+            return;
+        }
+        const int row = thread / channels;
+        const int c = thread % channels;
+        const int64_t index = static_cast<int64_t>(row) * channels + c;
+        if (row_position(metadata, 0, row) < 0) {
+            out[index] = 0.0f;
+            return;
+        }
+        const float current = x[index];
+        const float oldest = h0[index];
+        const float middle = h1[index];
+        const float newest = h2[index];
+        const float sum = tap(row, c, 0) * current + tap(row, c, 1) * newest
+                          + tap(row, c, 2) * middle + tap(row, c, 3) * oldest;
+        out[index] = (sum + current) / divisor;
+        h0[index] = middle;
+        h1[index] = newest;
+        h2[index] = current;
+        return;
+    }
+    if (thread >= channels) {
+        return;
+    }
+    const int c = thread;
+    float oldest = h0[c];
+    float middle = h1[c];
+    float newest = h2[c];
+    for (int row = 0; row < rows; ++row) {
+        const int64_t index = static_cast<int64_t>(row) * channels + c;
+        if (row_position(metadata, 1, row) < 0) {
+            out[index] = 0.0f;
+            continue;
+        }
+        const float current = x[index];
+        const float sum = tap(row, c, 0) * current + tap(row, c, 1) * newest
+                          + tap(row, c, 2) * middle + tap(row, c, 3) * oldest;
+        out[index] = (sum + current) / divisor;
+        oldest = middle;
+        middle = newest;
+        newest = current;
+    }
+    h0[c] = oldest;
+    h1[c] = middle;
+    h2[c] = newest;
+}
+
+// One warp's clip of one (row, head) unit; see `inkling_head_clip`.
+__device__ __forceinline__ void head_clip(
+    int warp,
+    int lane,
+    float* out,
+    const float* x,
+    const float* scale,
+    const int* metadata,
+    int rule,
+    int heads,
+    int dim,
+    float threshold,
+    int log_scale,
+    float alpha,
+    float floor) {
+    const int row = warp / heads;
+    const int head = warp % heads;
+    const int64_t base = static_cast<int64_t>(warp) * dim;
+    float sum = 0.0f;
+    for (int i = lane; i < dim; i += WARP) {
+        const float value = x[base + i] * (scale ? scale[head * dim + i] : 1.0f);
+        sum += value * value;
+    }
+    const float norm = sqrtf(warp_sum(sum));
+    float factor = fminf(threshold / (norm + CLIP_EPSILON), 1.0f);
+    if (log_scale) {
+        const int position = row_position(metadata, rule, row);
+        const float ratio = (static_cast<float>(position < 0 ? 0 : position) + 1.0f) / floor;
+        factor *= 1.0f + alpha * logf(fmaxf(ratio, 1.0f));
+    }
+    for (int i = lane; i < dim; i += WARP) {
+        out[base + i] = x[base + i] * (scale ? scale[head * dim + i] : 1.0f) * factor;
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -578,42 +686,35 @@ __global__ void inkling_softcap_glu(
 
 // One warp per (row, head): optional learned scale, L2 clip to `threshold`, then with `log_scale`
 // the gain 1 + alpha * ln(max((position + 1) / floor, 1)).
+// Up to three independent head clips of the same rows in one launch (an attention's query, key
+// and relative-bias clips): warp w takes the first clip's (row, head) units, then the second's,
+// then the third's.
 __global__ void inkling_head_clip(
-    float* out,
-    const float* x,
-    const float* scale,
-    const int* metadata,
-    int rule,
-    int rows,
-    int heads,
-    int dim,
-    float threshold,
-    int log_scale,
-    float alpha,
-    float floor) {
+    const int* metadata, int rule, int rows, int clips,
+    float* out0, const float* x0, const float* scale0, int heads0, int dim0, float threshold0,
+    int log_scale0, float alpha0, float floor0,
+    float* out1, const float* x1, const float* scale1, int heads1, int dim1, float threshold1,
+    int log_scale1, float alpha1, float floor1,
+    float* out2, const float* x2, const float* scale2, int heads2, int dim2, float threshold2,
+    int log_scale2, float alpha2, float floor2) {
     await_predecessor();
-    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / WARP;
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) / WARP;
     const int lane = threadIdx.x % WARP;
-    if (warp >= rows * heads) {
+    if (warp < rows * heads0) {
+        head_clip(warp, lane, out0, x0, scale0, metadata, rule, heads0, dim0, threshold0,
+                  log_scale0, alpha0, floor0);
         return;
     }
-    const int row = warp / heads;
-    const int head = warp % heads;
-    const int64_t base = static_cast<int64_t>(warp) * dim;
-    float sum = 0.0f;
-    for (int i = lane; i < dim; i += WARP) {
-        const float value = x[base + i] * (scale ? scale[head * dim + i] : 1.0f);
-        sum += value * value;
+    warp -= rows * heads0;
+    if (clips > 1 && warp < rows * heads1) {
+        head_clip(warp, lane, out1, x1, scale1, metadata, rule, heads1, dim1, threshold1,
+                  log_scale1, alpha1, floor1);
+        return;
     }
-    const float norm = sqrtf(warp_sum(sum));
-    float factor = fminf(threshold / (norm + CLIP_EPSILON), 1.0f);
-    if (log_scale) {
-        const int position = row_position(metadata, rule, row);
-        const float ratio = (static_cast<float>(position < 0 ? 0 : position) + 1.0f) / floor;
-        factor *= 1.0f + alpha * logf(fmaxf(ratio, 1.0f));
-    }
-    for (int i = lane; i < dim; i += WARP) {
-        out[base + i] = x[base + i] * (scale ? scale[head * dim + i] : 1.0f) * factor;
+    warp -= rows * heads1;
+    if (clips > 2 && warp < rows * heads2) {
+        head_clip(warp, lane, out2, x2, scale2, metadata, rule, heads2, dim2, threshold2,
+                  log_scale2, alpha2, floor2);
     }
 }
 
@@ -904,77 +1005,24 @@ __global__ void __cluster_dims__(MIX_CLUSTER, 1, 1) inkling_depth_mix_cluster(
 // Rule 0: one thread per (lane, channel), each lane with its own history row, advanced when the
 // lane is busy. Rule 1: one thread per channel walks the chunk's rows in order and commits the
 // last three real inputs.
+// Up to two independent convolutions of the same rows in one launch (an attention's key and value
+// convolutions): threads past the first's work take the second.
 __global__ void inkling_short_conv(
-    float* out,
-    float* h0,
-    float* h1,
-    float* h2,
-    const float* x,
-    const float* weight,
-    const float* taps,
-    const int* metadata,
-    int rule,
-    int rows,
-    int channels,
-    int heads) {
+    const int* metadata, int rule, int rows, int convolutions,
+    float* out0, float* h00, float* h10, float* h20, const float* x0, const float* weight0,
+    const float* taps0, int channels0, int heads0,
+    float* out1, float* h01, float* h11, float* h21, const float* x1, const float* weight1,
+    const float* taps1, int channels1, int heads1) {
     await_predecessor();
     const int thread = blockIdx.x * blockDim.x + threadIdx.x;
-    const int run = heads > 0 ? channels / heads : 0;
-    const float divisor = sqrtf(heads > 0 ? 9.0f : 5.0f);
-    // Tap of backward distance `lag` for channel `c` of row `row`.
-    auto tap = [&](int row, int c, int lag) {
-        if (heads == 0) {
-            return weight[c * 4 + 3 - lag];
-        }
-        return weight[lag * channels + c] + taps[(static_cast<int64_t>(row) * heads + c / run) * 4 + lag];
-    };
-    if (rule == 0) {
-        if (thread >= rows * channels) {
-            return;
-        }
-        const int row = thread / channels;
-        const int c = thread % channels;
-        const int64_t index = static_cast<int64_t>(row) * channels + c;
-        if (row_position(metadata, 0, row) < 0) {
-            out[index] = 0.0f;
-            return;
-        }
-        const float current = x[index];
-        const float oldest = h0[index];
-        const float middle = h1[index];
-        const float newest = h2[index];
-        const float sum = tap(row, c, 0) * current + tap(row, c, 1) * newest
-                          + tap(row, c, 2) * middle + tap(row, c, 3) * oldest;
-        out[index] = (sum + current) / divisor;
-        h0[index] = middle;
-        h1[index] = newest;
-        h2[index] = current;
-        return;
+    const int first = rule == 0 ? rows * channels0 : channels0;
+    if (thread < first) {
+        short_conv(thread, out0, h00, h10, h20, x0, weight0, taps0, metadata, rule, rows, channels0,
+                   heads0);
+    } else if (convolutions > 1) {
+        short_conv(thread - first, out1, h01, h11, h21, x1, weight1, taps1, metadata, rule, rows,
+                   channels1, heads1);
     }
-    if (thread >= channels) {
-        return;
-    }
-    const int c = thread;
-    float oldest = h0[c];
-    float middle = h1[c];
-    float newest = h2[c];
-    for (int row = 0; row < rows; ++row) {
-        const int64_t index = static_cast<int64_t>(row) * channels + c;
-        if (row_position(metadata, 1, row) < 0) {
-            out[index] = 0.0f;
-            continue;
-        }
-        const float current = x[index];
-        const float sum = tap(row, c, 0) * current + tap(row, c, 1) * newest
-                          + tap(row, c, 2) * middle + tap(row, c, 3) * oldest;
-        out[index] = (sum + current) / divisor;
-        oldest = middle;
-        middle = newest;
-        newest = current;
-    }
-    h0[c] = oldest;
-    h1[c] = middle;
-    h2[c] = newest;
 }
 
 // Sigmoid expert routing, one block per row and one thread per expert: scores sigmoid(logit),

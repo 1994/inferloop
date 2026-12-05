@@ -5,8 +5,8 @@ use crate::resident::capture::error;
 use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    AttentionOperands, BiasedAttention, BlockResidual, Kernels, KvBuffers, KvCache, LogGain,
-    MixNorm, Positions, Recording, Rows, ShortConvOperands,
+    AttentionOperands, BiasedAttention, BlockResidual, HeadClip, Kernels, KvBuffers, KvCache,
+    LogGain, MixNorm, Positions, Recording, Rows, ShortConv, ShortConvOperands,
 };
 use infer_ir::{LogScale, RelativeBias, RouteScoring, TensorOp};
 use infer_reference_ops::reference_operation;
@@ -192,22 +192,145 @@ fn message_gate_kernels_match_the_references() -> Result<()> {
     )
 }
 
+/// Three clips in one launch: a scaled clip whose log gain changes inside the chunk, an unscaled
+/// one and a scaled one of other head shapes.
 #[test]
 #[ignore = "requires a CUDA device"]
-fn head_clip_reads_each_rows_position() -> Result<()> {
+fn head_clips_read_each_rows_position() -> Result<()> {
     let bench = Bench::new()?;
-    let (rows, heads, dim) = (4, 3, 16);
-    let x = values(rows * heads * dim, 3, 20.0);
-    let scale = values(heads * dim, 4, 1.5);
+    let rows = 4;
+    let shapes = [
+        (3, 16, true, true),
+        (2, 32, false, false),
+        (5, 8, true, false),
+    ];
     let log = LogScale {
         alpha: 0.1,
         floor: 8192.0,
     };
     // A chunk starting at 8190: the gain changes inside it.
     let metadata = bench.i32s(vec![8190, 4, 0])?;
-    let (xs, ss) = (bench.f32s(x.clone())?, bench.f32s(scale.clone())?);
-    let out = bench.f32s(vec![f32::NAN; x.len()])?;
+    let inputs: Vec<(Vec<f32>, Vec<f32>)> = shapes
+        .iter()
+        .enumerate()
+        .map(|(c, &(heads, dim, _, _))| {
+            (
+                values(rows * heads * dim, 3 + c, 20.0),
+                values(heads * dim, 9 + c, 1.5),
+            )
+        })
+        .collect();
+    let uploaded = inputs
+        .iter()
+        .map(|(x, scale)| {
+            Ok::<_, Error>((
+                bench.f32s(x.clone())?,
+                bench.f32s(scale.clone())?,
+                bench.f32s(vec![f32::NAN; x.len()])?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     bench.run(|scope| {
+        let positions = Positions {
+            metadata: buffer(&metadata)?,
+            rows: Rows::Prefill,
+        };
+        let clips = shapes
+            .iter()
+            .zip(&uploaded)
+            .map(|(&(heads, dim, scaled, gain), (xs, ss, out))| {
+                Ok(HeadClip {
+                    out: buffer(out)?,
+                    x: buffer(xs)?,
+                    scale: scaled.then(|| buffer(ss)).transpose()?,
+                    heads,
+                    dim,
+                    threshold: 8.0,
+                    log_scale: gain.then_some(LogGain {
+                        alpha: log.alpha,
+                        floor: log.floor,
+                        positions,
+                    }),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        bench
+            .kernels
+            .block_residual
+            .head_clip(scope, &clips)
+            .map_err(error)
+    })?;
+    for (c, (&(heads, dim, scaled, gain), ((x, scale), (_, _, out)))) in
+        shapes.iter().zip(inputs.iter().zip(&uploaded)).enumerate()
+    {
+        let op = TensorOp::HeadClip {
+            heads,
+            head_dim: dim,
+            threshold: 8.0,
+            scaled,
+            log_scale: gain.then_some(log),
+        };
+        let actual = bench.read(out)?;
+        for row in 0..rows {
+            let span = row * heads * dim..(row + 1) * heads * dim;
+            let mut operands: Vec<&[f32]> = vec![&x[span.clone()]];
+            if scaled {
+                operands.push(scale);
+            }
+            let expected = reference(&op, &operands, 8190 + row)?;
+            close(&actual[span], &expected, &format!("clip {c} row {row}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// A static and a dynamic convolution of one prompt chunk in one launch.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn paired_short_convolutions_match_the_reference() -> Result<()> {
+    let bench = Bench::new()?;
+    let (channels, steps) = CONV;
+    let cases = [ConvCase::new(None), ConvCase::new(Some(8))];
+    let metadata = bench.i32s(vec![0, i32::try_from(steps).map_err(error)?, 0])?;
+    let mut uploads = Vec::new();
+    for case in &cases {
+        let history = (0..3)
+            .map(|_| bench.f32s(vec![0.0; channels]))
+            .collect::<Result<Vec<_>>>()?;
+        let taps = case
+            .taps
+            .as_ref()
+            .map(|(taps, heads)| Ok::<_, Error>((bench.f32s(taps.clone())?, *heads)))
+            .transpose()?;
+        uploads.push((
+            bench.f32s(case.x.clone())?,
+            bench.f32s(case.weight.clone())?,
+            taps,
+            history,
+            bench.f32s(vec![f32::NAN; case.x.len()])?,
+        ));
+    }
+    bench.run(|scope| {
+        let convolutions = uploads
+            .iter()
+            .map(|(xs, ws, taps, history, out)| {
+                let operands = ShortConvOperands {
+                    out: buffer(out)?,
+                    history: [
+                        buffer(&history[0])?,
+                        buffer(&history[1])?,
+                        buffer(&history[2])?,
+                    ],
+                    x: buffer(xs)?,
+                    weight: buffer(ws)?,
+                    taps: taps
+                        .as_ref()
+                        .map(|(t, heads)| Ok::<_, Error>((buffer(t)?, *heads)))
+                        .transpose()?,
+                };
+                Ok(ShortConv { operands, channels })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let positions = Positions {
             metadata: buffer(&metadata)?,
             rows: Rows::Prefill,
@@ -215,33 +338,22 @@ fn head_clip_reads_each_rows_position() -> Result<()> {
         bench
             .kernels
             .block_residual
-            .head_clip(
-                scope,
-                buffer(&out)?,
-                buffer(&xs)?,
-                Some(buffer(&ss)?),
-                (heads, dim),
-                8.0,
-                Some(LogGain {
-                    alpha: log.alpha,
-                    floor: log.floor,
-                    positions,
-                }),
-            )
+            .short_conv(scope, &convolutions, positions)
             .map_err(error)
     })?;
-    let op = TensorOp::HeadClip {
-        heads,
-        head_dim: dim,
-        threshold: 8.0,
-        scaled: true,
-        log_scale: Some(log),
-    };
-    let actual = bench.read(&out)?;
-    for row in 0..rows {
-        let span = row * heads * dim..(row + 1) * heads * dim;
-        let expected = reference(&op, &[&x[span.clone()], &scale], 8190 + row)?;
-        close(&actual[span], &expected, &format!("clip row {row}"))?;
+    for (c, (case, (_, _, _, history, out))) in cases.iter().zip(&uploads).enumerate() {
+        let (expected, reference_history) = case.reference()?;
+        close(&bench.read(out)?, &expected, &format!("paired conv {c}"))?;
+        for (slot, tensor) in history.iter().enumerate() {
+            let expected: Vec<f32> = (0..channels)
+                .map(|ch| reference_history[ch * 3 + slot])
+                .collect();
+            close(
+                &bench.read(tensor)?,
+                &expected,
+                &format!("paired conv {c} history {slot}"),
+            )?;
+        }
     }
     Ok(())
 }
@@ -630,10 +742,14 @@ impl ConvCase {
                 metadata: buffer(&metadata)?,
                 rows: positions.1,
             };
+            let convolution = ShortConv {
+                operands,
+                channels: CONV.0,
+            };
             bench
                 .kernels
                 .block_residual
-                .short_conv(scope, operands, positions, CONV.0)
+                .short_conv(scope, &[convolution], positions)
                 .map_err(error)
         })?;
         bench.read(&out)
