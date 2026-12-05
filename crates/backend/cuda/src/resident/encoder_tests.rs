@@ -190,6 +190,7 @@ fn check_bidir_attention_case(
 }
 
 #[test]
+#[ignore = "requires CUDA hardware"]
 fn encoder_bidir_attention_d256_sliding_and_d512_full_match_reference() -> Result<()> {
     let device = CudaDevice::new(0)?;
     // Ragged multi-sequence batch verifies zero cross-sequence leakage, multi-tile BR=64/BC=32,
@@ -201,6 +202,7 @@ fn encoder_bidir_attention_d256_sliding_and_d512_full_match_reference() -> Resul
 }
 
 #[test]
+#[ignore = "requires CUDA hardware"]
 fn encoder_norm_activation_and_pool_kernels_match_reference() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let rt = device.runtime();
@@ -284,6 +286,7 @@ fn encoder_norm_activation_and_pool_kernels_match_reference() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires CUDA hardware"]
 fn encoder_qkv_norm_rope_matches_reference() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let rt = device.runtime();
