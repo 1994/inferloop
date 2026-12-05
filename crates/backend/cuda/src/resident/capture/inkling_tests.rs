@@ -6,7 +6,7 @@ use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     AttentionOperands, BiasedAttention, BlockResidual, Kernels, KvBuffers, KvCache, LogGain,
-    Positions, Recording, Rows, ShortConvOperands,
+    MixNorm, Positions, Recording, Rows, ShortConvOperands,
 };
 use infer_ir::{LogScale, RelativeBias, RouteScoring, TensorOp};
 use infer_reference_ops::reference_operation;
@@ -280,7 +280,7 @@ fn depth_mix_and_sigmoid_routing_match_the_references() -> Result<()> {
         bench
             .kernels
             .block_residual
-            .depth_mix(scope, buffer(&mixed)?, buffer(&q)?, &sources, 1e-6)
+            .depth_mix(scope, buffer(&mixed)?, buffer(&q)?, &sources, 1e-6, None)
             .map_err(error)?;
         bench
             .kernels
@@ -334,6 +334,100 @@ fn depth_mix_and_sigmoid_routing_match_the_references() -> Result<()> {
             &routes[row * 2 * active..(row + 1) * 2 * active],
             &expected,
             &format!("route row {row}"),
+        )?;
+    }
+    Ok(())
+}
+
+/// A depth mix that applies the following RMS norm itself, over a row whose last thread holds a
+/// partial set of values, and routing over more experts than one value per lane.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn normed_depth_mix_and_wide_routing_match_the_references() -> Result<()> {
+    let bench = Bench::new()?;
+    let (rows, hidden, sources) = (2, 2312, 7);
+    let query = values(hidden, 40, 1.0);
+    let rows_of: Vec<Vec<f32>> = (0..sources)
+        .map(|s| values(rows * hidden, 41 + s, 1.5))
+        .collect();
+    let scale = values(hidden, 50, 0.4);
+    let (epsilon, offset) = (1e-5, 1.0);
+    let (experts, active) = (300, 6);
+    let logits = values(rows * experts, 51, 3.0);
+    let bias = values(experts, 52, 0.3);
+    let q = bench.f32s(query.clone())?;
+    let uploaded: Vec<_> = rows_of
+        .iter()
+        .map(|r| bench.f32s(r.clone()))
+        .collect::<Result<_>>()?;
+    let weight = bench.f32s(scale.clone())?;
+    let normed = bench.f32s(vec![f32::NAN; rows * hidden])?;
+    let (ls, bs) = (bench.f32s(logits.clone())?, bench.f32s(bias.clone())?);
+    let routes = bench.f32s(vec![f32::NAN; rows * active * 2])?;
+    bench.run(|scope| {
+        let sources: Vec<_> = uploaded.iter().map(buffer).collect::<Result<_>>()?;
+        let norm = MixNorm {
+            weight: buffer(&weight)?,
+            epsilon,
+            offset,
+        };
+        let kernels = &bench.kernels.block_residual;
+        kernels
+            .depth_mix(
+                scope,
+                buffer(&normed)?,
+                buffer(&q)?,
+                &sources,
+                1e-6,
+                Some(norm),
+            )
+            .map_err(error)?;
+        kernels
+            .sigmoid_route(
+                scope,
+                buffer(&routes)?,
+                buffer(&ls)?,
+                buffer(&bs)?,
+                active,
+                false,
+                2.0,
+                None,
+            )
+            .map_err(error)
+    })?;
+    let mix = TensorOp::DepthMix {
+        queries: 1,
+        hidden,
+        epsilon: 1e-6,
+    };
+    let norm = TensorOp::Norm {
+        epsilon,
+        offset,
+        head_dim: hidden,
+    };
+    let route = TensorOp::MoeRoute {
+        experts,
+        active,
+        normalize: false,
+        scoring: RouteScoring::Sigmoid { scale: 2.0 },
+    };
+    let (normed, routes) = (bench.read(&normed)?, bench.read(&routes)?);
+    for row in 0..rows {
+        let span = row * hidden..(row + 1) * hidden;
+        let mut inputs: Vec<&[f32]> = vec![&query];
+        inputs.extend(rows_of.iter().map(|r| &r[span.clone()]));
+        let mixed = reference(&mix, &inputs, 0)?;
+        let expected = reference(&norm, &[&mixed, &scale], 0)?;
+        close(&normed[span], &expected, &format!("normed mix row {row}"))?;
+        let expected = reference(
+            &route,
+            &[&logits[row * experts..(row + 1) * experts], &bias],
+            0,
+        )?;
+        close(
+            &routes[row * 2 * active..(row + 1) * 2 * active],
+            &expected,
+            &format!("wide route row {row}"),
         )?;
     }
     Ok(())
