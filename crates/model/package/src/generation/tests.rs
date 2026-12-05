@@ -1,21 +1,22 @@
-use super::*;
 use crate::providers::qwen::QwenProvider;
+use infer_core::Result;
+use infer_ir::Sampling;
+use infer_model_input::{GenerationDefaults, SamplingOverrides};
 use infer_spi::ModelProvider;
+use std::collections::BTreeMap;
 
 #[test]
 fn mode_defaults_and_explicit_zero_overrides_are_distinct() -> Result<()> {
-    let defaults = GenerationDefaults {
-        base: Sampling {
-            temperature: 1.0,
-            top_p: 0.95,
-            top_k: Some(20),
-            eos_tokens: vec![10, 11],
-            ..Sampling::default()
-        },
-        policy: QwenProvider
-            .generation_policy(b"{}", Some("---\nbase_model:\n- Qwen/Qwen3.8-27B\n---"))?,
-        sources: BTreeMap::new(),
+    let base = Sampling {
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: Some(20),
+        eos_tokens: vec![10, 11],
+        ..Sampling::default()
     };
+    let policy =
+        QwenProvider.generation_policy(b"{}", Some("---\nbase_model:\n- Qwen/Qwen3.8-27B\n---"))?;
+    let defaults = GenerationDefaults::new(base.clone(), policy.clone(), BTreeMap::new());
     let thinking = defaults.resolve(&SamplingOverrides::default())?;
     assert!(thinking.enable_thinking);
     assert_eq!(thinking.sampling.temperature, 1.0);
@@ -23,8 +24,9 @@ fn mode_defaults_and_explicit_zero_overrides_are_distinct() -> Result<()> {
         enable_thinking: Some(false),
         ..SamplingOverrides::default()
     };
-    let mut greedy_defaults = defaults.clone();
-    greedy_defaults.base.temperature = 0.0;
+    let mut greedy_base = base;
+    greedy_base.temperature = 0.0;
+    let greedy_defaults = GenerationDefaults::new(greedy_base, policy, BTreeMap::new());
     let greedy = greedy_defaults.resolve(&overrides)?;
     assert_eq!(greedy.sampling.temperature, 0.0);
     let resampled = greedy_defaults.resolve(&SamplingOverrides {
@@ -75,19 +77,18 @@ fn mode_defaults_and_explicit_zero_overrides_are_distinct() -> Result<()> {
 
 #[test]
 fn every_resolved_parameter_records_the_layer_that_set_it() -> Result<()> {
-    let defaults = GenerationDefaults {
-        base: Sampling {
+    let defaults = GenerationDefaults::new(
+        Sampling {
             temperature: 1.0,
             top_p: 0.95,
             ..Sampling::default()
         },
-        policy: QwenProvider
-            .generation_policy(b"{}", Some("---\nbase_model:\n- Qwen/Qwen3.8-27B\n---"))?,
-        sources: BTreeMap::from([
+        QwenProvider.generation_policy(b"{}", Some("---\nbase_model:\n- Qwen/Qwen3.8-27B\n---"))?,
+        BTreeMap::from([
             ("temperature".to_string(), "package default".to_string()),
             ("top_p".to_string(), "package default".to_string()),
         ]),
-    };
+    );
     // The recognized model's non-thinking preset is recorded as its own source.
     let instruct = defaults.resolve(&SamplingOverrides {
         enable_thinking: Some(false),

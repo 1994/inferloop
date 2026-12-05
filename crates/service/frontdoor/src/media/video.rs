@@ -4,7 +4,7 @@ use crate::cpu::{CpuContext, CpuPool};
 use futures_util::stream::{self, TryStreamExt};
 use infer_core::{Error, ErrorCode, Result};
 use infer_media_input::{SampledVideo, data_uri_reader, probe_video};
-use infer_models::{PreprocessedVideo, RgbImage, VideoPlan, VideoProcessor};
+use infer_model_input::{PreprocessedVideo, RgbImage, VideoPlan, VideoProcessor};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;

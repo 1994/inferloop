@@ -4,9 +4,9 @@ use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_ir::ExecutableEncoding::GroupedInt;
 use infer_ir::{
     DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming, GroupedIntFormat,
-    ModelIr, OutputReadout, PageGrowth, PrefillGeometry, StepPlan, TaskOutput, TimingSource,
+    ModelIr, PageGrowth, PrefillGeometry, StepPlan, TaskOutput, TimingSource,
 };
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use std::collections::BTreeSet;
 use std::{mem::take, sync::Arc};
 impl CudaBackend {
@@ -91,34 +91,28 @@ impl BackendProvider for CudaBackend {
             program,
         )
     }
-    fn prepare_state_reservation(&mut self, capacity: usize, readout: OutputReadout) -> Result<()> {
-        self.control(|executor| executor.prepare_state_reservation(capacity, readout))
+    fn prepare_state_reservation(&mut self, request: StateReservation<'_>) -> Result<()> {
+        self.control(|executor| {
+            if request.media.is_some() {
+                executor
+                    .prepare_state_reservation_for_media(request.capacity_tokens, request.readout)
+            } else {
+                executor.prepare_state_reservation(request.capacity_tokens, request.readout)
+            }
+        })
     }
-    fn state_reservation_bytes(&self, capacity: usize) -> Result<Option<u64>> {
-        self.state_reservation_bytes_for(capacity, OutputReadout::Full)
-    }
-    fn state_reservation_bytes_for(
-        &self,
-        capacity: usize,
-        readout: OutputReadout,
-    ) -> Result<Option<u64>> {
-        self.idle()?.state_reservation_bytes_for(capacity, readout)
-    }
-    fn prepare_state_reservation_for_media(
-        &mut self,
-        capacity: usize,
-        readout: OutputReadout,
-    ) -> Result<()> {
-        self.control(|executor| executor.prepare_state_reservation_for_media(capacity, readout))
-    }
-    fn state_reservation_bytes_for_media(
-        &self,
-        capacity: usize,
-        readout: OutputReadout,
-        media: &infer_ir::MediaPlan,
-    ) -> Result<Option<u64>> {
-        self.idle()?
-            .state_reservation_bytes_for_media(capacity, readout, media)
+    fn state_reservation_bytes(&self, request: StateReservation<'_>) -> Result<Option<u64>> {
+        let executor = self.idle()?;
+        request.media.map_or_else(
+            || executor.state_reservation_bytes_for(request.capacity_tokens, request.readout),
+            |media| {
+                executor.state_reservation_bytes_for_media(
+                    request.capacity_tokens,
+                    request.readout,
+                    media,
+                )
+            },
+        )
     }
     fn state_budget_bytes(&self) -> Result<Option<u64>> {
         Ok(Some(self.idle()?.state_budget_bytes()))
@@ -143,33 +137,13 @@ impl BackendProvider for CudaBackend {
     fn state_prefill_geometry(&self, state: StateId) -> Result<Option<PrefillGeometry>> {
         self.prefill_geometry_for(state).map(Some)
     }
-    fn reserve_state(&mut self, state: StateId, capacity: usize) -> Result<()> {
-        self.reserve_state_for(state, capacity, OutputReadout::Full)
-    }
-    fn reserve_state_for(
-        &mut self,
-        state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
-    ) -> Result<()> {
+    fn reserve_state(&mut self, state: StateId, request: StateReservation<'_>) -> Result<()> {
         self.control(|executor| {
-            executor.reserve(state, capacity, readout, true)?;
-            if let Err(error) = executor.prepare_execution() {
-                executor.release(state)?;
-                return Err(error);
+            if let Some(media) = request.media {
+                executor.reserve_media(state, request.capacity_tokens, request.readout, media)?;
+            } else {
+                executor.reserve(state, request.capacity_tokens, request.readout, true)?;
             }
-            Ok(())
-        })
-    }
-    fn reserve_state_for_media(
-        &mut self,
-        state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
-        media: &infer_ir::MediaPlan,
-    ) -> Result<()> {
-        self.control(|executor| {
-            executor.reserve_media(state, capacity, readout, media)?;
             if let Err(error) = executor.prepare_execution() {
                 executor.release(state)?;
                 return Err(error);

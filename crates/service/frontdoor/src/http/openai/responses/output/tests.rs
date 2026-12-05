@@ -1,7 +1,7 @@
 use super::super::request::{TextConfigEcho, TextFormatEcho, ToolChoiceEcho};
 use super::*;
 use infer_core::{FinishReason, RequestId};
-use infer_models::{ParsedOutput, ParsedToolCall};
+use infer_model_input::{ParsedOutput, ParsedToolCall};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 

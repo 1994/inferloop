@@ -435,16 +435,12 @@ impl BackendProvider for TimedBackend {
     fn supports_control_checkpoint(&self) -> bool {
         true
     }
-    fn reserve_state(&mut self, state: StateId, capacity: usize) -> Result<()> {
-        self.inner.reserve_state(state, capacity)
-    }
-    fn reserve_state_for(
+    fn reserve_state(
         &mut self,
         state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
+        request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
-        self.inner.reserve_state_for(state, capacity, readout)
+        self.inner.reserve_state(state, request)
     }
     fn recycle_output(&mut self, state: StateId, output: ModelOutput) -> Result<()> {
         self.inner.recycle_output(state, output)
@@ -774,13 +770,12 @@ impl BackendProvider for PressureBackend {
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
         self.inner.validate_program(model, program)
     }
-    fn reserve_state_for(
+    fn reserve_state(
         &mut self,
         state: StateId,
-        tokens: usize,
-        readout: OutputReadout,
+        request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
-        self.inner.reserve_state_for(state, tokens, readout)
+        self.inner.reserve_state(state, request)
     }
     fn release_state(&mut self, state: StateId) -> Result<()> {
         self.inner.release_state(state)

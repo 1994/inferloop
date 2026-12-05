@@ -1,11 +1,11 @@
 use super::EmbeddingGemma2Provider;
 use super::gguf::GemmaEmbedding2Gguf;
 use super::gguf_vision::Gemma4VisionProjector;
-use super::vision::{gemma4_target_size, prepare_gemma4_image};
 use crate::storage::gguf::{GgufArchitecture, GgufProjector, LayerPlan, TensorSpec, VisionTensor};
 use infer_core::ModelId;
 use infer_format::{GgufType, Metadata, MetadataValue};
 use infer_ir::{BackboneKind, Head, Mixer, Modality, TensorStorage, Topology};
+use infer_model_input::vision::{encoder_target_size, prepare_encoder_image};
 use infer_model_recipes::encoder::lower;
 use infer_spi::ModelProvider;
 
@@ -148,15 +148,15 @@ fn hf_import_parses_gemma4_vision_geometry_and_patchifies() {
     assert_eq!(vision.hidden_size, 768);
     assert_eq!(vision.num_layers, 16);
     assert_eq!(
-        gemma4_target_size(224, 224, vision).expect("sq"),
+        encoder_target_size(224, 224, vision).expect("sq"),
         (768, 768)
     );
     assert_eq!(
-        gemma4_target_size(48, 96, vision).expect("wide"),
+        encoder_target_size(48, 96, vision).expect("wide"),
         (528, 1104)
     );
     let black = vec![0u8; 48 * 48 * 3];
-    let (patches, ph, pw) = prepare_gemma4_image(&black, 48, 48, vision).expect("patchify");
+    let (patches, ph, pw) = prepare_encoder_image(&black, 48, 48, vision).expect("patchify");
     assert_eq!((ph, pw), (48, 48));
     assert_eq!(patches.len(), ph * pw * 16 * 16 * 3);
     assert!((patches[0] + 1.0).abs() < 1e-5);

@@ -1,7 +1,8 @@
 //! Fixed tool-output replay: compilation/cache/mask costs, never model throughput.
 use crate::allocator;
 use infer_core::{Error, Result};
-use infer_models::{SamplingOverrides, TextAssets, ToolConstraints, ToolDialect};
+use infer_model_input::{SamplingOverrides, ToolConstraints, ToolDialect};
+use infer_models::open_text_assets;
 use serde_json::{Value, json};
 use std::fs::read;
 use std::path::Path;
@@ -19,7 +20,7 @@ fn summary(mut samples: Vec<u64>) -> Value {
     json!({"samples":samples.len(),"p50_ns":samples[samples.len()/2],"p95_ns":samples[samples.len()*95/100],"max_ns":samples.last()})
 }
 pub fn run(root: &Path) -> Result<Value> {
-    let assets = TextAssets::open(root, CONTEXT)?;
+    let assets = open_text_assets(root, CONTEXT)?;
     let sampling = assets
         .generation
         .resolve(&SamplingOverrides::default())?
@@ -70,7 +71,7 @@ pub fn run(root: &Path) -> Result<Value> {
         .ok_or_else(|| Error::invalid("vocabulary overflow"))?;
     let mut cold = Vec::new();
     for _ in 0..COLD_RUNS {
-        let fresh = TextAssets::open(root, CONTEXT)?;
+        let fresh = open_text_assets(root, CONTEXT)?;
         let start = Instant::now();
         let handle = fresh.tool_constraint(&spec, &sampling, false, false, vocabulary)?;
         cold.push(ns(start));

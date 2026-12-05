@@ -373,14 +373,12 @@ impl BackendProvider for FaultyBackend {
         }
         Ok(())
     }
-    fn reserve_state_for(
+    fn reserve_state(
         &mut self,
         state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
+        request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
-        // The engine creates sequences through this entry point.
-        self.inner.reserve_state_for(state, capacity, readout)
+        self.inner.reserve_state(state, request)
     }
     fn reset_state(&mut self, state: StateId) -> Result<()> {
         self.inner.reset_state(state)
@@ -926,14 +924,12 @@ impl BackendProvider for DelayedBackend {
     fn formats(&self) -> BackendFormats {
         self.inner.formats()
     }
-    fn reserve_state_for(
+    fn reserve_state(
         &mut self,
         state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
+        request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
-        // The engine creates sequences through this entry point.
-        self.inner.reserve_state_for(state, capacity, readout)
+        self.inner.reserve_state(state, request)
     }
     fn reset_state(&mut self, state: StateId) -> Result<()> {
         self.inner.reset_state(state)

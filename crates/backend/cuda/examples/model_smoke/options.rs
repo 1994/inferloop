@@ -1,5 +1,5 @@
 use clap::Parser;
-use infer_models::SamplingOverrides;
+use infer_model_input::SamplingOverrides;
 use std::path::PathBuf;
 
 #[expect(

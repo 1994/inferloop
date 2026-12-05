@@ -1,6 +1,7 @@
 mod gguf;
 use infer_core::*;
 use infer_ir::*;
+use infer_model_input::*;
 use infer_model_recipes::decoder::lower;
 use infer_models::*;
 use std::env::temp_dir;
@@ -193,7 +194,7 @@ fn official_qwen_text_parity_when_assets_are_supplied() {
     let Ok(root) = var("INFER_QWEN_TEXT_PACKAGE") else {
         return;
     };
-    let assets = TextAssets::open(root, 262_144).unwrap();
+    let assets = open_text_assets(root, 262_144).unwrap();
     let golden: serde_json::Value = serde_json::from_slice(include_bytes!(
         "../../../../examples/qwen3.8-27b/text-golden.json"
     ))
@@ -215,7 +216,7 @@ fn official_qwen_text_parity_when_assets_are_supplied() {
 fn the_fixture_tokenizer_refuses_streaming_decode() {
     // Its decoder joins tokens with a separator, so piecewise decoding would not match.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
-    let assets = TextAssets::open(&root, 4096).unwrap();
+    let assets = open_text_assets(&root, 4096).unwrap();
     assert!(!assets.supports_streaming_decode());
 }
 
@@ -239,7 +240,7 @@ fn chat_generation_includes_tokenizer_end_without_changing_completion_defaults()
         r#"{"eos_token":"token30"}"#,
     )
     .unwrap();
-    let assets = TextAssets::open(&package, 4096).unwrap();
+    let assets = open_text_assets(&package, 4096).unwrap();
     let raw = assets
         .generation
         .resolve(&SamplingOverrides::default())
@@ -274,7 +275,7 @@ fn check_chat_eos_edge_cases(package: &Path) -> StdResult<(), Box<dyn StdError>>
         package.join("tokenizer_config.json"),
         r#"{"eos_token":{"content":"token31"}}"#,
     )?;
-    let duplicate = TextAssets::open(package, 4096)?;
+    let duplicate = open_text_assets(package, 4096)?;
     assert_eq!(
         duplicate
             .resolve_chat_generation(&SamplingOverrides::default())?
@@ -286,7 +287,7 @@ fn check_chat_eos_edge_cases(package: &Path) -> StdResult<(), Box<dyn StdError>>
         package.join("tokenizer_config.json"),
         r#"{"eos_token":"missing"}"#,
     )?;
-    let invalid = TextAssets::open(package, 4096)?;
+    let invalid = open_text_assets(package, 4096)?;
     assert!(
         invalid
             .resolve_chat_generation(&SamplingOverrides::default())
@@ -304,7 +305,7 @@ fn check_chat_eos_edge_cases(package: &Path) -> StdResult<(), Box<dyn StdError>>
         package.join("tokenizer_config.json"),
         r#"{"eos_token":{"content":17}}"#,
     )?;
-    let malformed = TextAssets::open(package, 4096)?;
+    let malformed = open_text_assets(package, 4096)?;
     assert!(
         malformed
             .resolve_chat_generation(&SamplingOverrides::default())
@@ -314,7 +315,7 @@ fn check_chat_eos_edge_cases(package: &Path) -> StdResult<(), Box<dyn StdError>>
         package.join("tokenizer_config.json"),
         r#"{"eos_token":null}"#,
     )?;
-    let absent = TextAssets::open(package, 4096)?;
+    let absent = open_text_assets(package, 4096)?;
     assert_eq!(
         absent
             .resolve_chat_generation(&SamplingOverrides::default())?
@@ -329,8 +330,8 @@ fn check_chat_eos_edge_cases(package: &Path) -> StdResult<(), Box<dyn StdError>>
 fn streaming_decode_matches_one_shot_decode_token_for_token() {
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
-    let ids = TextAssets::open(&fixture, 4096).unwrap();
-    let assets = TextAssets::open(byte_level_fixture(), 4096).unwrap();
+    let ids = open_text_assets(&fixture, 4096).unwrap();
+    let assets = open_text_assets(byte_level_fixture(), 4096).unwrap();
     assert!(assets.supports_streaming_decode());
     for text in ["hello world system assistant token8 token13", "owner", "a"] {
         let tokens = ids.encode(text, false).unwrap();
@@ -349,8 +350,8 @@ fn streaming_decode_matches_one_shot_decode_token_for_token() {
 fn an_incremental_decode_never_publishes_a_partial_character() {
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
-    let ids = TextAssets::open(&fixture, 4096).unwrap();
-    let assets = TextAssets::open(byte_level_fixture(), 4096).unwrap();
+    let ids = open_text_assets(&fixture, 4096).unwrap();
+    let assets = open_text_assets(byte_level_fixture(), 4096).unwrap();
     let text = "hello world system assistant token8 token13 hello world system assistant";
     let tokens = ids.encode(text, false).unwrap();
     let whole = assets.decode(&tokens, true).unwrap();
@@ -374,7 +375,7 @@ fn streaming_decode_matches_on_the_served_package() {
     let Ok(root) = var("INFER_QWEN_TEXT_PACKAGE") else {
         return;
     };
-    let assets = TextAssets::open(&root, 262_144).unwrap();
+    let assets = open_text_assets(&root, 262_144).unwrap();
     assert!(
         assets.supports_streaming_decode(),
         "the served packages must be stream-decodable"
@@ -415,7 +416,7 @@ fn qwen3_hybrid_generation_resolves_the_mode_and_request_overrides() {
         r#"{"do_sample":true,"temperature":0.6,"top_p":0.95,"top_k":20}"#,
     )
     .unwrap();
-    let defaults = GenerationDefaults::open(&root).unwrap();
+    let defaults = open_generation_defaults(&root).unwrap();
     let thinking = defaults.resolve(&SamplingOverrides::default()).unwrap();
     assert!(thinking.enable_thinking);
     assert_eq!(thinking.sampling.temperature, 0.6);
@@ -444,7 +445,7 @@ fn qwen3_hybrid_generation_resolves_the_mode_and_request_overrides() {
     assert_eq!(custom.sampling.top_k, None);
     // If the optional generation configuration is absent, use the model family recommendation.
     remove_file(root.join("generation_config.json")).unwrap();
-    let fallback = GenerationDefaults::open(&root)
+    let fallback = open_generation_defaults(&root)
         .unwrap()
         .resolve(&SamplingOverrides::default())
         .unwrap();
@@ -459,7 +460,7 @@ fn qwen3_hybrid_generation_resolves_the_mode_and_request_overrides() {
         r#"{"do_sample":false,"temperature":0.6,"top_p":0.95,"top_k":20}"#,
     )
     .unwrap();
-    let greedy = GenerationDefaults::open(&root)
+    let greedy = open_generation_defaults(&root)
         .unwrap()
         .resolve(&SamplingOverrides {
             enable_thinking: Some(false),
@@ -479,7 +480,7 @@ fn qwen3_hybrid_generation_resolves_the_mode_and_request_overrides() {
         r#"{"do_sample":true,"temperature":0.55,"top_p":0.93}"#,
     )
     .unwrap();
-    let other = GenerationDefaults::open(&root)
+    let other = open_generation_defaults(&root)
         .unwrap()
         .resolve(&SamplingOverrides {
             enable_thinking: Some(false),
@@ -506,7 +507,7 @@ fn qwen38_fallback_respects_package_values_and_explicit_greedy() {
         r#"{"do_sample":true,"temperature":1.3,"top_k":0}"#,
     )
     .unwrap();
-    let defaults = GenerationDefaults::open(&root).unwrap();
+    let defaults = open_generation_defaults(&root).unwrap();
     let thinking = defaults.resolve(&SamplingOverrides::default()).unwrap();
     assert!(thinking.enable_thinking);
     assert_eq!(thinking.sampling.temperature, 1.3);
@@ -527,7 +528,7 @@ fn qwen38_fallback_respects_package_values_and_explicit_greedy() {
         r#"{"do_sample":false}"#,
     )
     .unwrap();
-    let greedy = GenerationDefaults::open(&root)
+    let greedy = open_generation_defaults(&root)
         .unwrap()
         .resolve(&SamplingOverrides {
             enable_thinking: Some(false),
@@ -562,7 +563,7 @@ fn replayed_reasoning_reaches_a_template_that_keeps_it() {
         write(package.join(file), read(fixture.join(file)).unwrap()).unwrap();
     }
     write(package.join("chat_template.jinja"), REASONING_TEMPLATE).unwrap();
-    let assets = TextAssets::open(&package, 4096).unwrap();
+    let assets = open_text_assets(&package, 4096).unwrap();
     let mut earlier = ChatMessage::new("assistant", "done before");
     earlier.reasoning = Some("old plan".to_owned());
     let mut current = ChatMessage::new("assistant", "calling");

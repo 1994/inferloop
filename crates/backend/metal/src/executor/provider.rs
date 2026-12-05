@@ -9,7 +9,7 @@ use infer_ir::{
     DType, DeviceBackend, DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming,
     KvCacheInspection, MetalCapabilities, ModelIr, PageGrowth, StepPlan, TaskOutput, TimingSource,
 };
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use metal::MTLCommandBufferStatus;
 use std::sync::Arc;
 
@@ -101,17 +101,10 @@ impl BackendProvider for MetalBackend {
     fn state_recipe(&self) -> Option<&infer_ir::StateRecipe> {
         Some(&self.state_recipe)
     }
-    fn state_reservation_bytes(&self, capacity: usize) -> Result<Option<u64>> {
+    fn state_reservation_bytes(&self, request: StateReservation<'_>) -> Result<Option<u64>> {
         Ok(Some(
-            self.state_bytes(capacity, infer_ir::OutputReadout::Full)?,
+            self.state_bytes(request.capacity_tokens, request.readout)?,
         ))
-    }
-    fn state_reservation_bytes_for(
-        &self,
-        capacity: usize,
-        readout: infer_ir::OutputReadout,
-    ) -> Result<Option<u64>> {
-        Ok(Some(self.state_bytes(capacity, readout)?))
     }
     fn free_state_bytes(&self) -> Result<Option<u64>> {
         let used = self
@@ -189,16 +182,8 @@ impl BackendProvider for MetalBackend {
         self.provider_validate_program(model, p)
     }
 
-    fn reserve_state(&mut self, id: StateId, capacity: usize) -> Result<()> {
-        self.reserve_state_for(id, capacity, infer_ir::OutputReadout::Full)
-    }
-    fn reserve_state_for(
-        &mut self,
-        id: StateId,
-        capacity: usize,
-        readout: infer_ir::OutputReadout,
-    ) -> Result<()> {
-        self.provider_reserve_state_for(id, capacity, readout)
+    fn reserve_state(&mut self, id: StateId, request: StateReservation<'_>) -> Result<()> {
+        self.provider_reserve_state_for(id, request.capacity_tokens, request.readout)
     }
 
     fn reset_state(&mut self, id: StateId) -> Result<()> {

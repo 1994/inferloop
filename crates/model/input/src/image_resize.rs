@@ -5,7 +5,7 @@ use infer_core::{Error, Result};
 
 use super::image::RGB_CHANNELS;
 
-pub(super) fn resize(
+pub fn resize(
     pixels: &[u8],
     source_height: usize,
     source_width: usize,

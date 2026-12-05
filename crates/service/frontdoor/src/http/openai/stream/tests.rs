@@ -2,7 +2,7 @@ use super::*;
 use crate::cpu::CpuConfig;
 use crate::cpu::CpuPool;
 use infer_core::RequestId;
-use infer_models::{ParsedToolCall, TextAssets};
+use infer_model_input::{ParsedToolCall, TextAssets};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::env::temp_dir;
@@ -60,7 +60,7 @@ fn byte_assets() -> Arc<TextAssets> {
         serde_json::to_vec(&tokenizer).expect("tokenizer serializes"),
     )
     .expect("tokenizer written");
-    Arc::new(TextAssets::open(&root, 4096).expect("byte tokenizer opens"))
+    Arc::new(infer_models::open_text_assets(&root, 4096).expect("byte tokenizer opens"))
 }
 
 /// A stream wired to a real decoder and parser, as the service runs it.

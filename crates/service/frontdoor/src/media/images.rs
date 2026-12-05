@@ -3,7 +3,7 @@ use super::{SourceDigest, SourcePolicy, load_image_bytes, read_url, source_diges
 use crate::cpu::CpuContext;
 use infer_core::Result;
 use infer_ir::{EncodedImageInfo, EncodedImageInput, ImageInput, ImageTransform, MediaPixels};
-use infer_models::RawImage;
+use infer_model_input::RawImage;
 use infer_spi::ImagePreprocessing;
 
 /// Owns bytes resolved by the HTTP ingress, taking each slot once during image loading.

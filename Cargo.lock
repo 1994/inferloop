@@ -1598,23 +1598,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "infer-agent"
-version = "0.1.0"
-dependencies = [
- "infer-core",
- "infer-ir",
- "infer-kernel-api",
- "infer-model-recipes",
- "infer-quality",
- "infer-runtime",
- "infer-spi",
- "infer-test-support",
- "serde",
- "serde_json",
- "sha2 0.11.1",
-]
-
-[[package]]
 name = "infer-agentic"
 version = "0.1.0"
 dependencies = [
@@ -1623,6 +1606,15 @@ dependencies = [
  "infer-storage",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "infer-backend-conformance"
+version = "0.1.0"
+dependencies = [
+ "infer-core",
+ "infer-ir",
+ "infer-spi",
 ]
 
 [[package]]
@@ -1641,6 +1633,7 @@ dependencies = [
  "infer-gpu-api",
  "infer-ir",
  "infer-kernel-api",
+ "infer-model-input",
  "infer-models",
  "infer-reference-ops",
  "infer-runtime",
@@ -1660,6 +1653,7 @@ name = "infer-backend-metal"
 version = "0.1.0"
 dependencies = [
  "half",
+ "infer-backend-conformance",
  "infer-compiler",
  "infer-core",
  "infer-format",
@@ -1685,14 +1679,15 @@ name = "infer-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "infer-agent",
  "infer-backend-cuda",
  "infer-backend-metal",
  "infer-compiler",
  "infer-core",
+ "infer-diagnose",
  "infer-frontdoor",
  "infer-ir",
  "infer-kernel-api",
+ "infer-model-input",
  "infer-models",
  "infer-quality",
  "infer-runtime",
@@ -1738,6 +1733,7 @@ dependencies = [
  "infer-gpu-api",
  "infer-ir",
  "infer-kernel-api",
+ "infer-model-input",
  "infer-model-recipes",
  "infer-models",
  "infer-runtime",
@@ -1770,6 +1766,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "infer-diagnose"
+version = "0.1.0"
+dependencies = [
+ "infer-core",
+ "infer-ir",
+ "infer-kernel-api",
+ "infer-model-recipes",
+ "infer-quality",
+ "infer-runtime",
+ "infer-spi",
+ "infer-test-support",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "infer-format"
 version = "0.1.0"
 dependencies = [
@@ -1792,6 +1805,7 @@ dependencies = [
  "infer-ir",
  "infer-kernel-api",
  "infer-media-input",
+ "infer-model-input",
  "infer-model-recipes",
  "infer-models",
  "infer-observe",
@@ -1855,6 +1869,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "infer-model-input"
+version = "0.1.0"
+dependencies = [
+ "fast_image_resize",
+ "infer-core",
+ "infer-ir",
+ "infer-spi",
+ "llguidance",
+ "minijinja",
+ "minijinja-contrib",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tokenizers",
+]
+
+[[package]]
 name = "infer-model-recipes"
 version = "0.1.0"
 dependencies = [
@@ -1866,17 +1897,14 @@ dependencies = [
 name = "infer-models"
 version = "0.1.0"
 dependencies = [
- "fast_image_resize",
  "infer-compiler",
  "infer-core",
  "infer-format",
  "infer-ir",
+ "infer-model-input",
  "infer-model-recipes",
  "infer-spi",
- "llguidance",
  "memmap2",
- "minijinja",
- "minijinja-contrib",
  "regex",
  "serde",
  "serde_json",
@@ -1920,6 +1948,7 @@ dependencies = [
 name = "infer-runtime"
 version = "0.1.0"
 dependencies = [
+ "infer-backend-conformance",
  "infer-compiler",
  "infer-core",
  "infer-gpu-api",

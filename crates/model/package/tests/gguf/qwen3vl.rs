@@ -1,8 +1,8 @@
 //! The `qwen3vl` text adapter and the `qwen3vl_merger` mmproj projector.
 use super::support::{architecture, mapped as map, metadata, projector, spec, with};
 use infer_format::{GgufType, Metadata, MetadataValue};
+use infer_model_input::vision::slots;
 use infer_models::gguf::{TensorSpec, VisionTensor};
-use infer_models::vision::slots;
 
 fn text_metadata() -> Metadata {
     metadata(vec![

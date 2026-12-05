@@ -61,19 +61,16 @@ impl BackendProvider for ReserveGate {
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
         self.inner.execution_graph(model)
     }
-    fn reserve_state_for(
+    fn reserve_state(
         &mut self,
         state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
+        request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
-        // The threaded runner reserves through a resource command, which reaches this entry point;
-        // keeping the gate on `reserve_state` alone would bypass it.
         self.reservation_attempts.fetch_add(1, Ordering::AcqRel);
         if self.owned.load(Ordering::Acquire) >= self.reservation_limit.load(Ordering::Acquire) {
             return Err(Error::new(ErrorCode::Capacity, "resident budget busy"));
         }
-        self.inner.reserve_state_for(state, capacity, readout)?;
+        self.inner.reserve_state(state, request)?;
         self.owned.fetch_add(1, Ordering::AcqRel);
         self.entered
             .send(())
@@ -100,7 +97,10 @@ impl BackendProvider for ReserveGate {
             )
         }))
     }
-    fn state_reservation_bytes_for(&self, _: usize, _: OutputReadout) -> Result<Option<u64>> {
+    fn state_reservation_bytes(
+        &self,
+        _request: infer_spi::StateReservation<'_>,
+    ) -> Result<Option<u64>> {
         if self.quote_gate.load(Ordering::Acquire) {
             self.entered
                 .send(())
@@ -522,6 +522,7 @@ fn published_but_unconsumed_reservation_is_compensated_on_ticket_drop() -> Resul
             state: StateId::ONE,
             capacity: 16,
             readout: OutputReadout::Full,
+            media: None,
         })?;
     fixture
         .entered
@@ -535,6 +536,7 @@ fn published_but_unconsumed_reservation_is_compensated_on_ticket_drop() -> Resul
             .begin_resource(ResourceCommand::ReservationBytes {
                 capacity: 16,
                 readout: OutputReadout::Full,
+                media: None,
             })?;
     let limit = Instant::now() + Duration::from_secs(3);
     while barrier.poll()?.is_none() {
@@ -560,6 +562,7 @@ fn batch_metadata_is_shared_across_the_device_owner_handoff() -> Result<()> {
             state: StateId::ONE,
             capacity: 16,
             readout: OutputReadout::Full,
+            media: None,
         })?;
     let limit = Instant::now() + Duration::from_secs(3);
     while reserve.poll()?.is_none() {
@@ -619,6 +622,7 @@ fn dropped_compute_ticket_waits_for_fence_then_allows_next_submission() -> Resul
             state: StateId::ONE,
             capacity: 16,
             readout: OutputReadout::Full,
+            media: None,
         })?;
     let limit = Instant::now() + Duration::from_secs(3);
     while reserve.poll()?.is_none() {
@@ -869,8 +873,11 @@ impl BackendProvider for InlineReservationIntent {
     fn tracks_reservation_intent(&self) -> bool {
         true
     }
-    fn state_reservation_bytes(&self, capacity: usize) -> Result<Option<u64>> {
-        self.inner.state_reservation_bytes(capacity)
+    fn state_reservation_bytes(
+        &self,
+        request: infer_spi::StateReservation<'_>,
+    ) -> Result<Option<u64>> {
+        self.inner.state_reservation_bytes(request)
     }
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
         self.inner.validate_program(model, program)
@@ -878,11 +885,10 @@ impl BackendProvider for InlineReservationIntent {
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
         self.inner.execution_graph(model)
     }
-    fn reserve_state_for(
+    fn reserve_state(
         &mut self,
         _state: StateId,
-        _capacity: usize,
-        _readout: OutputReadout,
+        _request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
         self.attempts.fetch_add(1, Ordering::AcqRel);
         Err(Error::new(ErrorCode::Capacity, "resident budget busy"))
@@ -1023,16 +1029,15 @@ impl BackendProvider for DelayedBusyReservation {
         let _ = reply.send(result);
         Ok(ticket)
     }
-    fn reserve_state_for(
+    fn reserve_state(
         &mut self,
         state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
+        request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
         if self.owned > 0 {
             return Err(Error::new(ErrorCode::Capacity, "resident budget busy"));
         }
-        self.inner.reserve_state_for(state, capacity, readout)?;
+        self.inner.reserve_state(state, request)?;
         self.states.insert(state);
         self.owned += 1;
         Ok(())

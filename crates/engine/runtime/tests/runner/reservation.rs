@@ -44,7 +44,10 @@ impl BackendProvider for QuoteBackend {
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
         self.inner.validate_program(model, program)
     }
-    fn prepare_state_reservation(&mut self, _: usize, _: OutputReadout) -> Result<()> {
+    fn prepare_state_reservation(
+        &mut self,
+        _request: infer_spi::StateReservation<'_>,
+    ) -> Result<()> {
         if self.fail {
             return Err(Error::new(ErrorCode::Backend, "quote preparation failed"));
         }
@@ -54,7 +57,10 @@ impl BackendProvider for QuoteBackend {
             .map_err(|e| Error::invariant(e.to_string()))? = Some(thread::current().id());
         Ok(())
     }
-    fn state_reservation_bytes_for(&self, _: usize, _: OutputReadout) -> Result<Option<u64>> {
+    fn state_reservation_bytes(
+        &self,
+        _request: infer_spi::StateReservation<'_>,
+    ) -> Result<Option<u64>> {
         if self
             .prepared_on
             .lock()
@@ -73,13 +79,12 @@ impl BackendProvider for QuoteBackend {
             .map_err(|e| Error::invariant(e.to_string()))?;
         Ok(Some(if prepared.is_some() { 2048 } else { 0 }))
     }
-    fn reserve_state_for(
+    fn reserve_state(
         &mut self,
         state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
+        request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
-        self.inner.reserve_state_for(state, capacity, readout)
+        self.inner.reserve_state(state, request)
     }
     fn reset_state(&mut self, state: StateId) -> Result<()> {
         self.inner.reset_state(state)
@@ -181,6 +186,7 @@ fn failed_preparation_does_not_publish_a_reservation_price() -> Result<()> {
         .begin_resource(ResourceCommand::ReservationBytes {
             capacity: 16,
             readout: OutputReadout::Logits,
+            media: None,
         })?;
     assert_eq!(quote.poll().err().map(|e| e.code), Some(ErrorCode::Backend));
     assert_eq!(engine.backend().quotes.load(Ordering::Acquire), 0);
@@ -213,6 +219,7 @@ fn threaded_reservation_publishes_and_retires_actual_prompt_geometry() -> Result
             state: StateId::ONE,
             capacity: 16,
             readout: OutputReadout::Logits,
+            media: None,
         })?;
     let limit = Instant::now() + Duration::from_secs(3);
     while reserve.poll()?.is_none() {
@@ -251,6 +258,7 @@ fn threaded_reservation_publishes_and_retires_actual_prompt_geometry() -> Result
         .begin_resource(ResourceCommand::ReservationBytes {
             capacity: 16,
             readout: OutputReadout::Logits,
+            media: None,
         })?;
     while barrier.poll()?.is_none() {
         deadline(limit)?;

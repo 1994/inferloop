@@ -35,15 +35,15 @@ pub(super) struct Prepared {
     pub(super) policy: ToolPolicy,
     pub(super) enable_thinking: bool,
     pub(super) reasoning_open: Arc<AtomicBool>,
-    pub(super) dialect: infer_models::ToolDialect,
+    pub(super) dialect: infer_model_input::ToolDialect,
 }
 
 /// Everything the preparation closure needs to encode one request.
 struct Encoding {
-    constraint: Option<infer_models::ToolConstraints>,
+    constraint: Option<infer_model_input::ToolConstraints>,
     vocabulary: usize,
-    assets: Arc<infer_models::TextAssets>,
-    messages: Option<Vec<infer_models::ChatMessage>>,
+    assets: Arc<infer_model_input::TextAssets>,
+    messages: Option<Vec<infer_model_input::ChatMessage>>,
     media_requests: Vec<MediaRequest>,
     media: Option<Arc<MediaIngest>>,
     image_options: Option<crate::ImageProcessingOptions>,
@@ -77,7 +77,7 @@ impl Encoding {
         let (tokens, media) = if let Some(messages) = self.messages {
             let rendered = self.assets.render_chat(
                 &messages,
-                &infer_models::ChatOptions {
+                &infer_model_input::ChatOptions {
                     enable_thinking: self.enable_thinking,
                     tools: self.tools.as_ref().map(|tools| tools.0.clone()),
                     ..Default::default()
@@ -85,7 +85,7 @@ impl Encoding {
             )?;
             self.reasoning_open.store(
                 self.enable_thinking
-                    && infer_models::OutputStreamParser::prompt_opens_reasoning(&rendered),
+                    && infer_model_input::OutputStreamParser::prompt_opens_reasoning(&rendered),
                 Ordering::Release,
             );
             if self.media_requests.is_empty() {
@@ -172,7 +172,10 @@ fn chat_media(
     state: &TextState,
     request: &mut GenerationRequest,
     chat: bool,
-) -> infer_core::Result<(Option<Vec<infer_models::ChatMessage>>, Vec<MediaRequest>)> {
+) -> infer_core::Result<(
+    Option<Vec<infer_model_input::ChatMessage>>,
+    Vec<MediaRequest>,
+)> {
     let (messages, media) = if chat {
         let (messages, media) = request.chat_messages()?;
         (Some(messages), media)
@@ -226,7 +229,7 @@ pub(super) async fn prepare(
     let bytes = request
         .preparation_bytes(max_new_tokens)?
         .checked_add(if policy.constraint().is_some() {
-            infer_models::CONSTRAINT_REQUEST_BYTES
+            infer_model_input::CONSTRAINT_REQUEST_BYTES
         } else {
             0
         })
@@ -298,11 +301,11 @@ pub(super) async fn prepare(
 }
 
 fn resolve_generation(
-    assets: &infer_models::TextAssets,
+    assets: &infer_model_input::TextAssets,
     request: &GenerationRequest,
     chat: bool,
-) -> infer_core::Result<infer_models::ResolvedGeneration> {
-    let overrides = infer_models::SamplingOverrides {
+) -> infer_core::Result<infer_model_input::ResolvedGeneration> {
+    let overrides = infer_model_input::SamplingOverrides {
         temperature: request.temperature,
         top_p: request.top_p,
         top_k: request.top_k,
@@ -327,7 +330,7 @@ async fn prepare_media_on_cpu(
     bytes: usize,
 ) -> infer_core::Result<(
     GenerationRequest,
-    Option<Vec<infer_models::ChatMessage>>,
+    Option<Vec<infer_model_input::ChatMessage>>,
     Vec<MediaRequest>,
 )> {
     if !chat {
@@ -583,22 +586,23 @@ async fn response(
 /// not decode in the package dialect.
 pub(super) fn parse_reply(
     text: &str,
-    dialect: infer_models::ToolDialect,
+    dialect: infer_model_input::ToolDialect,
     policy: &ToolPolicy,
     enable_thinking: bool,
     reasoning_open: bool,
-) -> infer_core::Result<infer_models::ParsedOutput> {
+) -> infer_core::Result<infer_model_input::ParsedOutput> {
     // A dialect that marks its regions with special tokens is always parsed: unparsed, its
     // markers would reach the content.
     if policy.parses() || enable_thinking || dialect.keeps_special_tokens() {
-        let mut parser = infer_models::OutputStreamParser::new(dialect, policy.declared().cloned())
-            .with_tools(policy.parses())
-            .with_open_reasoning(reasoning_open);
+        let mut parser =
+            infer_model_input::OutputStreamParser::new(dialect, policy.declared().cloned())
+                .with_tools(policy.parses())
+                .with_open_reasoning(reasoning_open);
         let mut events = parser.feed(text)?;
         events.extend(parser.finish()?);
-        Ok(infer_models::assemble(events, parser.truncated()))
+        Ok(infer_model_input::assemble(events, parser.truncated()))
     } else {
-        Ok(infer_models::ParsedOutput {
+        Ok(infer_model_input::ParsedOutput {
             content: text.to_string(),
             ..Default::default()
         })
@@ -612,7 +616,7 @@ pub(super) fn parse_reply(
 /// not decode in the package dialect.
 fn chat_choice(
     text: &str,
-    dialect: infer_models::ToolDialect,
+    dialect: infer_model_input::ToolDialect,
     policy: &ToolPolicy,
     enable_thinking: bool,
     reason: &'static str,
@@ -620,7 +624,7 @@ fn chat_choice(
 ) -> infer_core::Result<ChatChoice> {
     let parsed = parse_reply(text, dialect, policy, enable_thinking, reasoning_open)?;
     let reason = completion_reason(reason, parsed.truncated, parsed.has_calls())?;
-    let infer_models::ParsedOutput {
+    let infer_model_input::ParsedOutput {
         content,
         reasoning,
         calls,

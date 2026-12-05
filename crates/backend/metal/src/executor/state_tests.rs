@@ -1,6 +1,6 @@
 use super::*;
 use infer_ir::{OutputReadout, StateMemory};
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use std::path::Path;
 #[test]
 fn physical_recipe_matches_real_buffers_and_reset_keeps_allocations() -> Result<()> {
@@ -40,7 +40,7 @@ fn recipe_matches_buffers(kv_cache: KvCacheEncoding) -> Result<()> {
     .enumerate()
     {
         let id = StateId::new(index as u64 + 1)?;
-        backend.reserve_state_for(id, 8, readout)?;
+        backend.reserve_state(id, StateReservation::for_readout(8, readout))?;
         let sequence = &backend.sequences[&id];
         let bytes: u64 = sequence
             .tensors

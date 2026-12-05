@@ -15,7 +15,8 @@
 | `crates/backend/cuda-kernels` | `infer-cuda-kernels` | CUDA kernel 契约与实现：`tile`（cuTile）、`aot`（预编译 SASS）按算子族镜像，编译期二选一；非默认成员 |
 | `crates/backend/metal` | `infer-backend-metal` | Metal 设备、加载、forward、提交、完成与物理状态 |
 | `crates/backend/cuda` | `infer-backend-cuda` | 原生 Rust/cuTile 算子、设备能力选择、融合与常驻图执行；非默认成员。分层与改动入口见 [CUDA 后端分层](cuda-layers.md) |
-| `crates/model/package` | `infer-models` | HF 包、索引、Safetensors、内存预检、tokenizer 与模板；模型 provider 注册表（按架构解析） |
+| `crates/model/input` | `infer-model-input` | 模型输入准备：tokenizer、chat 模板、tool 解析/约束、图像/视频预处理、mRoPE、prompt 组装与生成参数解析；不依赖 Safetensors/GGUF/MLX 或权重加载 |
+| `crates/model/package` | `infer-models` | HF/GGUF/MLX 包、索引、Safetensors、内存预检与权重加载；模型 provider 注册表（按架构解析） |
 | `crates/model/recipes` | `infer-model-recipes` | 可复用的模型执行配方，定义 decoder/hybrid 的算子连接、权重槽与状态读写 |
 | `crates/model/compiler` | `infer-compiler` | 接收模型提供的 dataflow，校验、规划生命周期并选择 kernel |
 | `crates/engine/state` | `infer-state` | 逻辑状态、块池、prefix cache、KV manager 与物理对照 |
@@ -23,7 +24,7 @@
 | `crates/engine/workloads` | `infer-workloads` | 采样、embedding、rerank、decision 与 projection |
 | `crates/engine/runtime` | `infer-runtime` | 请求所有权、阶段推进、资源交接与故障处理 |
 | `crates/diagnostics/observe` | `infer-observe` | 指标、trace、事件、源码映射与诊断视图 |
-| `crates/diagnostics/agent` | `infer-agent` | 诊断控制面：工具、证据查询、实验与建议；只依赖引擎与诊断 crate，与服务层的 `infer-agentic` 无关 |
+| `crates/diagnostics/diagnose` | `infer-diagnose` | 诊断控制面：工具、证据查询、实验与建议；只依赖引擎与诊断 crate，与服务层的 `infer-agentic` 无关 |
 | `crates/diagnostics/quality` | `infer-quality` | golden、进展检测、校准与性能测量 |
 | `crates/service/spi` | `infer-service-spi` | 服务层扩展接口：协议适配器、Responses 状态存储、记录原语与工具执行契约；与引擎/后端完全解耦 |
 | `crates/service/media` | `infer-media-input` | 可复用的多模态来源读取和媒体解码 |
@@ -32,6 +33,7 @@
 | `crates/service/storage` | `infer-storage` | 领域存储适配（`RecordResponseStore`）与进程内 `MemoryRecordStore`；只依赖 `infer-service-spi`，不依赖数据库驱动或引擎 SPI |
 | `crates/service/frontdoor` | `infer-frontdoor` | 输入准备、单所有者 actor、HTTP/SSE（`FrontdoorServer` builder）与 Responses 线格式；通过 `Upstream` 把已准入的生成交给 agentic，不耦合具体模型名 |
 | `crates/service/cli` | `infer-cli` | 参数解析、命令分发、backend 选择与运行支持 |
+| `crates/testing/backend/conformance` | `infer-backend-conformance` | `BackendProvider` 共享一致性测试套件（生命周期、模型绑定、预算校验、状态保留与显式错误），任何后端（含第三方）都跑同一套 |
 | `crates/testing/storage/conformance` | `infer-storage-conformance` | 记录原语与 Responses store 的一致性测试套件，任何后端（包括第三方）都跑同一套 |
 | `crates/testing/cpu/reference-ops` | `infer-reference-ops` | 标量参考算子：设备 kernel 的独立数值对照基准 |
 
@@ -43,15 +45,16 @@
 - `runtime` 不依赖具体后端或模型配方；
 - `backend/*` 不反向依赖 `scheduler`、`workloads`、`model-recipes`、`runtime`、`diagnostics` 或任何 `service` / `infer-service-spi`；
 - 非服务层 crate（除 `testing/storage/*`）不依赖 `infer-service-spi`；
-- `frontdoor` 不引用具体模型预处理函数；
+- `model/input` 只依赖 `infer-core`、`infer-ir` 与 `infer-spi`，不引入权重容器与模型加载；
+- `frontdoor` 只依赖 `infer-model-input`（生产依赖禁止引入 `infer-models`），且不引用具体模型预处理函数；
 - facade `lib.rs` 不跨 crate 重导出（`cuda` 伴生 `cuda-kernels` 除外）且不暴露双公开路径。
 
 ## 接入新后端与新模型的最小对接面
 
 平台层（`foundation/*` + `backend/{api,kernel-api}` + `engine/*`）承接调度、KV 逻辑生命周期、请求状态机、采样/推测验证与 slot pool 策略，新增后端或模型只需对接极薄的插件契约：
 
-- **新增后端（`crates/backend/<name>`）**：实现 `infer-spi::BackendProvider` 与 `infer-spi::KernelProvider`，复用 `infer-gpu-api`（批次槽与 pool 准入/淘汰）、`infer-kernel-api`（ABI 与 kernel 注册）和 `infer-sampling`（如需设备侧/草稿采样）；在 `crates/service/cli/src/backend/` 注册选择入口。不碰 `scheduler`、`workloads`、`runtime`、`model/recipes` 或服务层。
-- **新增模型（`crates/model/package/src/providers/<name>`）**：实现 `infer-spi::ModelProvider` 并在 `providers/registry.rs` 注册架构（如需全新拓扑则在 `crates/model/recipes` 补充纯 IR 配方）；多模态编码器图像预处理通过 `infer_models::vision::prepare_encoder_image` 等模型无关入口暴露，不修改 `frontdoor`、`runtime` 或 `scheduler`。
+- **新增后端（`crates/backend/<name>`）**：实现 `infer-spi::BackendProvider`（含精简后的 `StateReservation` 三方法接口）与 `infer-spi::KernelProvider`，复用 `infer-gpu-api`（批次槽与 pool 准入/淘汰）、`infer-kernel-api`（ABI 与 kernel 注册）和 `infer-sampling`（如需设备侧/草稿采样）；接上 `infer-backend-conformance` 共享一致性套件，在 `crates/service/cli/src/backend/` 注册选择入口。不碰 `scheduler`、`workloads`、`runtime`、`model/recipes` 或服务层。
+- **新增模型（`crates/model/package/src/providers/<name>`）**：实现 `infer-spi::ModelProvider` 并在 `providers/registry.rs` 注册架构（如需全新拓扑则在 `crates/model/recipes` 补充纯 IR 配方）；多模态编码器图像预处理通过 `infer_model_input::vision::prepare_encoder_image` 等模型无关入口暴露，不修改 `frontdoor`、`runtime` 或 `scheduler`。
 
 - 队列与调度策略归 `scheduler`；runtime 的 `pipeline/scheduling` 只负责把请求、就绪视图和资源结果接到策略，不另建一套队列。
 - KV 的逻辑分配与所有权归 `state`；backend 负责设备内存与复制执行；runtime 负责资源票据与请求生命周期的协调。
@@ -93,9 +96,10 @@ prefill / decode 适配保留在 `runtime/src/stages`，runner 管理 backend �
 
 ## 模块内组织
 
+- `model/input/src`：文本、图像、视频、工具解析/约束、mRoPE、位置、提示准备与生成参数解析；独立于权重容器。
 - `model/package/src/providers`：架构注册、配置解释、权重命名和模型配方入口。
 - `model/package/src/storage`：索引、Safetensors、权重绑定、量化存储、内存预检和有界加载。
-- `model/package/src/input`：文本、图像、位置与提示准备；生成参数单独归 `generation`。
+- `model/package/src/assets.rs`：从本地包/GGUF 读取文件并组装 `infer-model-input` 资产。
 - `model/recipes/src/decoder.rs`：模型侧 decoder/hybrid 配方；不依赖 compiler、runtime 或后端。
 - `runtime/src/engine`：类型、构造、检查与不变量，不混入阶段执行。
 - `runtime/src/pipeline`：admission、scheduling、dispatch、completion、lifecycle。
@@ -115,4 +119,4 @@ prefill / decode 适配保留在 `runtime/src/stages`，runner 管理 backend �
 
 `tools/check` 是统一门禁与架构规则，`tools/validation` 是服务与负载验证，`tools/fixtures` 是独立参考导出，`tools/bench/cpu` 是隔离的分配测量 crate；`tools/attention` 保存独立正确性 oracle 和性能判定，`tools/bench/attention` 是隔离的 Candle 基线 crate。`Makefile` 与 CI 调用同一门禁入口。
 
-新增 crate 必须落在职责分组下，新增 backend 必须落在 `backend/<name>`，CPU 对照只能位于 `testing/cpu`，存储一致性套件位于 `testing/storage`。目录门禁校验分组、路径依赖、facade 大小、实现层反向依赖与文档链接，并检查 target 条件依赖，禁止绕过模型/编译器/调度边界；Rust 门禁继续校验公开 API、feature 隔离与全部 lint。
+新增 crate 必须落在职责分组下，新增 backend 必须落在 `backend/<name>`，后端一致性套件位于 `testing/backend`，CPU 对照只能位于 `testing/cpu`，存储一致性套件位于 `testing/storage`。目录门禁校验分组、路径依赖、facade 大小、实现层反向依赖与文档链接，并检查 target 条件依赖，禁止绕过模型/编译器/调度边界；Rust 门禁继续校验公开 API、feature 隔离与全部 lint。

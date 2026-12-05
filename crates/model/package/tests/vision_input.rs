@@ -1,34 +1,38 @@
-use super::*;
-use crate::QwenProvider;
-use infer_core::ModelId;
+use infer_core::{Error, ModelId, Result};
+use infer_model_input::vision::{
+    gather_positions, head_dim, merge_unit, merged_width, position_grid, position_ids,
+    position_taps, rope_frequencies, slots, validate,
+};
+use infer_models::{QwenProvider, SafetensorsFile, SafetensorsIndex, TensorDtype};
+use infer_spi::ModalityEncoder;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::env::var;
 use std::fs::read;
 use std::path::PathBuf;
 
-fn declared() -> ModalityEncoder {
-    let imported = QwenProvider
-        .import_manifest(
-            ModelId::new(1).unwrap(),
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../../examples/qwen3.8-27b/config.json"
-            )),
-        )
-        .unwrap();
+fn declared() -> Result<ModalityEncoder> {
+    let imported = QwenProvider.import_manifest(
+        ModelId::ONE,
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../examples/qwen3.8-27b/config.json"
+        )),
+    )?;
     let plan = imported
         .modalities
         .iter()
         .find(|plan| plan.modality == infer_ir::Modality::Image)
-        .expect("image modality");
-    plan.encoder.clone().expect("declared vision encoder")
+        .ok_or_else(|| Error::invalid("image modality missing"))?;
+    plan.encoder
+        .clone()
+        .ok_or_else(|| Error::invalid("declared vision encoder missing"))
 }
 
 #[test]
 fn inventory_matches_the_package_index_exactly() -> Result<()> {
-    let encoder = declared();
-    let index = crate::SafetensorsIndex::parse(include_bytes!(concat!(
+    let encoder = declared()?;
+    let index = SafetensorsIndex::parse(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../examples/qwen3.8-27b/model.safetensors.index.json"
     )))?;
@@ -61,8 +65,8 @@ fn inventory_shapes_match_the_real_checkpoint() -> Result<()> {
         return Ok(());
     };
     let root = PathBuf::from(root);
-    let encoder = declared();
-    let index = crate::SafetensorsIndex::parse(
+    let encoder = declared()?;
+    let index = SafetensorsIndex::parse(
         &read(root.join("model.safetensors.index.json"))
             .map_err(|error| Error::invalid(error.to_string()))?,
     )?;
@@ -74,7 +78,7 @@ fn inventory_shapes_match_the_real_checkpoint() -> Result<()> {
         .collect();
     let mut headers = BTreeMap::new();
     for shard in shards {
-        let file = crate::SafetensorsFile::open(root.join(&shard))?;
+        let file = SafetensorsFile::open(root.join(&shard))?;
         for (name, header) in file.tensors {
             if name.starts_with(&encoder.prefix) {
                 headers.insert(name, header);
@@ -88,14 +92,14 @@ fn inventory_shapes_match_the_real_checkpoint() -> Result<()> {
             .get(&slot.tensor)
             .ok_or_else(|| Error::invalid(format!("missing {}", slot.tensor)))?;
         assert_eq!(header.shape, slot.shape, "{}", slot.tensor);
-        assert_eq!(header.dtype, crate::TensorDtype::BF16, "{}", slot.tensor);
+        assert_eq!(header.dtype, TensorDtype::BF16, "{}", slot.tensor);
     }
     Ok(())
 }
 
 #[test]
 fn geometry_matches_the_published_configuration() -> Result<()> {
-    let encoder = declared();
+    let encoder = declared()?;
     assert_eq!(encoder.depth, 27);
     assert_eq!(encoder.hidden_size, 1152);
     assert_eq!(encoder.heads, 16);
@@ -115,8 +119,8 @@ fn position_taps_match_the_reference() -> Result<()> {
     let Ok(path) = var("INFER_VISION_GOLDEN") else {
         return Ok(());
     };
-    let encoder = declared();
-    let mut file = crate::SafetensorsFile::open(&path)?;
+    let encoder = declared()?;
+    let mut file = SafetensorsFile::open(&path)?;
     let expected_indices = file.read_bytes("c0/interp_indices", 1 << 20)?;
     let expected_weights = file.read_f32("c0/interp_weights", 1 << 20)?;
     let taps = position_taps((1, 4, 4), &encoder)?;
@@ -159,9 +163,9 @@ fn gathered_positions_match_the_reference() -> Result<()> {
     else {
         return Ok(());
     };
-    let encoder = declared();
+    let encoder = declared()?;
     let package = PathBuf::from(package);
-    let index = crate::SafetensorsIndex::parse(
+    let index = SafetensorsIndex::parse(
         &read(package.join("model.safetensors.index.json"))
             .map_err(|error| Error::invalid(error.to_string()))?,
     )?;
@@ -170,14 +174,14 @@ fn gathered_positions_match_the_reference() -> Result<()> {
         .weight_map
         .get(&name)
         .ok_or_else(|| Error::invalid("missing position table"))?;
-    let mut shard_file = crate::SafetensorsFile::open(package.join(shard))?;
+    let mut shard_file = SafetensorsFile::open(package.join(shard))?;
     let table = shard_file.read_f32(&name, 1 << 30)?;
     let table: Vec<f32> = table.data;
 
     let taps = position_taps((1, 4, 4), &encoder)?;
     let actual = gather_positions(&table, &encoder, &taps)?;
 
-    let mut golden_file = crate::SafetensorsFile::open(&golden)?;
+    let mut golden_file = SafetensorsFile::open(&golden)?;
     let patch_embed = golden_file.read_f32("c0/patch_embed", 1 << 30)?;
     let post_pos = golden_file.read_f32("c0/post_pos", 1 << 30)?;
     assert_eq!(actual.len(), post_pos.data.len());
@@ -202,8 +206,8 @@ fn position_ids_match_the_reference() -> Result<()> {
     let Ok(golden) = var("INFER_VISION_GOLDEN") else {
         return Ok(());
     };
-    let encoder = declared();
-    let mut file = crate::SafetensorsFile::open(&golden)?;
+    let encoder = declared()?;
+    let mut file = SafetensorsFile::open(&golden)?;
     let expected = file.read_bytes("c0/position_ids", 1 << 20)?;
     let ids = position_ids((1, 4, 4), &encoder)?;
     assert_eq!(ids.len(), 16);
@@ -226,17 +230,18 @@ fn position_ids_match_the_reference() -> Result<()> {
 }
 
 #[test]
-fn invalid_geometry_is_rejected() {
-    let mut encoder = declared();
+fn invalid_geometry_is_rejected() -> Result<()> {
+    let mut encoder = declared()?;
     encoder.heads = 7;
     assert!(head_dim(&encoder).is_err());
-    let mut encoder = declared();
+    let mut encoder = declared()?;
     encoder.position_embeddings = 2300;
     assert!(position_grid(&encoder).is_err());
-    let mut encoder = declared();
+    let mut encoder = declared()?;
     encoder.spatial_merge_size = 0;
     assert!(merge_unit(&encoder).is_err());
-    let mut encoder = declared();
+    let mut encoder = declared()?;
     encoder.prefix.clear();
     assert!(validate(&encoder).is_err());
+    Ok(())
 }

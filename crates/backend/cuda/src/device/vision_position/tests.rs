@@ -5,7 +5,7 @@ use cutile::half::bf16;
 use cutile::prelude::*;
 use infer_core::Result;
 use infer_cuda_kernels::kernels;
-use infer_models::vision::PositionTaps;
+use infer_model_input::vision::PositionTaps;
 use std::sync::Arc;
 
 const HIDDEN: usize = 64;

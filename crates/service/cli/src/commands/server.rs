@@ -85,7 +85,7 @@ pub fn serve(options: ServeOptions, backend_choice: backend::Selection) -> Resul
     } else {
         source
             .as_ref()
-            .map(infer_models::MultimodalAssets::from_source)
+            .map(infer_models::multimodal_assets_from_source)
             .transpose()?
             .flatten()
             .map(|assets| {
@@ -156,11 +156,11 @@ async fn responses_extension(
 fn text_assets(
     max_sequence: usize,
     source: Option<&infer_models::PackageSource>,
-) -> Result<Option<Arc<infer_models::TextAssets>>> {
+) -> Result<Option<Arc<infer_model_input::TextAssets>>> {
     source
         .filter(|source| source.has_text_assets())
         .map(|source| {
-            infer_models::TextAssets::from_source(
+            infer_models::text_assets_from_source(
                 infer_models::default_registry(),
                 source,
                 max_sequence,

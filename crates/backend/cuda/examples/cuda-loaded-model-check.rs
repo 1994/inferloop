@@ -14,12 +14,12 @@ fn main() -> Result<(), Box<dyn StdError>> {
         loading::{LoadOptions, LoadedModel},
     };
     use infer_core::{Error, ModelId};
-    use infer_models::{ChatMessage, ChatOptions, TextAssets};
+    use infer_model_input::{ChatMessage, ChatOptions};
     let root = args()
         .nth(1)
         .ok_or_else(|| Error::invalid("model path is required"))?;
     enable_default()?;
-    let assets = TextAssets::open(&root, 4096)?;
+    let assets = infer_models::open_text_assets(&root, 4096)?;
     let input = assets.encode_chat(
         &[ChatMessage::new("user", "只输出17乘23的结果。")],
         &ChatOptions {
@@ -51,7 +51,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         first_logits,
         &assets
             .generation
-            .resolve(&infer_models::SamplingOverrides::default())?
+            .resolve(&infer_model_input::SamplingOverrides::default())?
             .sampling,
     )?;
     // Mutating the first request must not mutate the second request's recurrent state.
@@ -61,7 +61,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         second_logits,
         &assets
             .generation
-            .resolve(&infer_models::SamplingOverrides::default())?
+            .resolve(&infer_model_input::SamplingOverrides::default())?
             .sampling,
     )?;
     let text = assets.decode(&a, true)?;

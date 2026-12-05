@@ -34,7 +34,7 @@ use crate::vision::footprint;
 use crate::vision::patch_width;
 use crate::vision::program::patch_embed_device_pixels;
 use crate::vision::program::patch_embed_device_positions;
-use infer_models::vision::position_taps;
+use infer_model_input::vision::position_taps;
 pub use kv_scales::load as load_kv_scales;
 mod bindings;
 mod budget;
@@ -253,7 +253,7 @@ impl LoadedVision {
     pub fn encode_with_deepstack(
         &self,
         device: &CudaDevice,
-        image: &infer_models::PromptImage,
+        image: &infer_model_input::PromptImage,
     ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
         let encoded = self.encode_media(device, image)?;
         Ok((encoded.embeddings, encoded.features))
@@ -265,7 +265,7 @@ impl LoadedVision {
     pub fn encode_media(
         &self,
         device: &CudaDevice,
-        image: &infer_models::PromptImage,
+        image: &infer_model_input::PromptImage,
     ) -> Result<MediaEncoding> {
         self.encode_pixels(device, image.grid, &image.pixels)
     }
@@ -276,7 +276,7 @@ impl LoadedVision {
     pub fn encode(
         &self,
         device: &CudaDevice,
-        image: &infer_models::PromptImage,
+        image: &infer_model_input::PromptImage,
     ) -> Result<Vec<f32>> {
         self.encode_pixels(device, image.grid, &image.pixels)
             .map(|encoded| encoded.embeddings)

@@ -3,9 +3,9 @@
 //! This is the contract between a provider's [`ModalityEncoder`] and a backend that builds
 //! kernels: a backend reads exactly these tensors, so a checkpoint whose tower geometry differs
 //! from the declaration fails loudly instead of running a partially bound encoder.
-use crate::providers::embedding_gemma2::vision::prepare_gemma4_image;
+mod encoder;
+pub use encoder::{encoder_target_size, prepare_encoder_image};
 use infer_core::{Error, Result};
-use infer_ir::PleVision;
 use infer_spi::ModalityEncoder;
 use serde::Serialize;
 
@@ -403,21 +403,3 @@ fn axis_taps(index: usize, size: usize, table_side: usize) -> ([usize; 2], [f32;
     }
     (axis_taps, axis_weights)
 }
-
-/// Preprocess an RGB8 image for a PLE-style vision encoder into row-major patch vectors.
-///
-/// Returns `(patches_f32, patch_height, patch_width)` matching the geometry in `vision`.
-///
-/// # Errors
-/// Rejects malformed RGB buffers or failed resizing.
-pub fn prepare_encoder_image(
-    rgb: &[u8],
-    width: usize,
-    height: usize,
-    vision: &PleVision,
-) -> Result<(Vec<f32>, usize, usize)> {
-    prepare_gemma4_image(rgb, width, height, vision)
-}
-
-#[cfg(test)]
-mod tests;

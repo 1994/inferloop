@@ -212,7 +212,7 @@ fn multimodal_limits_are_parsed_and_all_zero_means_text_only() {
     .unwrap();
     assert_eq!(
         cli.limit_mm_per_prompt,
-        Some(infer_models::MediaLimits {
+        Some(infer_model_input::MediaLimits {
             images: 2,
             videos: 1
         })

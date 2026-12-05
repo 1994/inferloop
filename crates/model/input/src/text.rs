@@ -1,20 +1,27 @@
-use super::constraint::GrammarCache;
 use crate::constants::MIB;
-use crate::input::tool::MAX_TOOL_CALLS;
-use crate::input::tool::ToolCall;
-use crate::input::tool::ToolDialect;
-use crate::{ModelRegistry, PackageSource};
+use crate::constraint::GrammarCache;
+use crate::tool::{MAX_TOOL_CALLS, ToolCall, ToolDialect};
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result};
 use minijinja::value::Serde;
 use minijinja_contrib::pycompat::unknown_method_callback;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::mem::take;
 use std::result::Result as StdResult;
 use std::sync::{Arc, Mutex};
-use std::{collections::BTreeMap, path::Path};
 use tokenizers::Tokenizer;
+
+/// Raw tokenizer, template, and generation metadata read from a package container.
+pub struct RawTextAssets<'a> {
+    pub tokenizer_json: &'a [u8],
+    pub tokenizer_config: Option<&'a [u8]>,
+    pub chat_template_jinja: Option<&'a [u8]>,
+    pub chat_template: Option<String>,
+    pub generation: crate::GenerationDefaults,
+    pub max_tokens: usize,
+}
 
 /// Maximum accepted chat or input text size.
 const TEXT_MAX_BYTES: usize = 2 * MIB;
@@ -173,51 +180,23 @@ impl TextAssets {
         Ok(resolved)
     }
 
+    /// Build text assets from already-read tokenizer, template, and generation metadata.
     /// # Errors
-    /// Returns an I/O or invalid-input error for missing, malformed, unsupported, or oversized assets.
-    pub fn open(root: impl AsRef<Path>, max_tokens: usize) -> Result<Self> {
-        Self::open_with(crate::default_registry(), root, max_tokens)
-    }
-
-    /// Open text assets with the registry used to import the model package.
-    /// # Errors
-    /// Returns an I/O or invalid-input error for missing, malformed, unsupported, or oversized assets.
-    pub fn open_with(
-        registry: &ModelRegistry,
-        root: impl AsRef<Path>,
-        max_tokens: usize,
-    ) -> Result<Self> {
-        if max_tokens == 0 {
-            return Err(Error::invalid("empty text token budget"));
-        }
-        let source = PackageSource::open(root)?;
-        Self::from_source(registry, &source, max_tokens)
-    }
-
-    /// Build text assets from a package source that already read the metadata.
-    /// # Errors
-    /// Returns an I/O or invalid-input error for missing, malformed, unsupported, or oversized assets.
-    pub fn from_source(
-        registry: &ModelRegistry,
-        source: &PackageSource,
-        max_tokens: usize,
-    ) -> Result<Self> {
-        if max_tokens == 0 {
+    /// Returns an invalid-input error for empty budgets or malformed tokenizer/config payloads.
+    pub fn from_raw(raw: RawTextAssets<'_>) -> Result<Self> {
+        if raw.max_tokens == 0 {
             return Err(Error::invalid("empty text token budget"));
         }
         let mut hash = Sha256::new();
         let mut special = BTreeMap::new();
-        let Some(bytes) = source.tokenizer_json()? else {
-            return Err(source.missing_asset_error("tokenizer.json"));
-        };
-        hash.update(bytes);
+        hash.update(raw.tokenizer_json);
         let mut tokenizer =
-            Tokenizer::from_bytes(bytes).map_err(|e| Error::invalid(e.to_string()))?;
+            Tokenizer::from_bytes(raw.tokenizer_json).map_err(|e| Error::invalid(e.to_string()))?;
         tokenizer
             .with_truncation(None)
             .map_err(|e| Error::invalid(e.to_string()))?;
         tokenizer.with_padding(None);
-        if let Some(config_bytes) = source.tokenizer_config()? {
+        if let Some(config_bytes) = raw.tokenizer_config {
             hash.update(config_bytes);
             let value: serde_json::Value =
                 serde_json::from_slice(config_bytes).map_err(|e| Error::invalid(e.to_string()))?;
@@ -227,10 +206,10 @@ impl TextAssets {
                 }
             }
         }
-        if let Some(bytes) = source.chat_template_jinja()? {
+        if let Some(bytes) = raw.chat_template_jinja {
             hash.update(bytes);
         }
-        let template = source.chat_template()?;
+        let template = raw.chat_template;
         let tool_supported = template
             .as_deref()
             .is_some_and(|template| ToolDialect::from_template(template).is_some());
@@ -239,15 +218,15 @@ impl TextAssets {
             .map_or(ToolDialect::JsonBlock, ToolDialect::detect);
         // Word-piece style decoders insert a separator between consecutive tokens, so decoding
         // pieces independently loses it. Only byte-level concatenation is decomposable.
-        let streaming_decode = byte_level_decoder(bytes);
+        let streaming_decode = byte_level_decoder(raw.tokenizer_json);
         Ok(Self {
             constraint_cache: Mutex::new(GrammarCache::default()),
-            generation: crate::GenerationDefaults::from_source(registry, source)?,
+            generation: raw.generation,
             tokenizer: Arc::new(tokenizer),
             template,
             special,
             fingerprint: lower_hex(&hash.finalize()),
-            max_tokens,
+            max_tokens: raw.max_tokens,
             tool_dialect,
             streaming_decode,
             tool_supported,

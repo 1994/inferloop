@@ -1,0 +1,227 @@
+//! Core [`BackendProvider`] behavioral conformance checks.
+use infer_core::{DecisionId, Error, ErrorCode, ModelId, RequestId, Result, StateId, StepId};
+use infer_ir::{
+    CostEstimate, ExecutionInput, ExecutionProgram, ExecutionRole, ExecutionTask, FinishedState,
+    ModelIr, OutputReadout, PlannedWork, StepPlan, TaskOutput,
+};
+use infer_spi::{BackendProvider, StateReservation};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+/// Distinct synthetic model id used to verify foreign-model rejection.
+const FOREIGN_MODEL_ID: u64 = 9_999;
+/// Distinct synthetic state id used for reservation and execution checks.
+const TEST_STATE_ID: u64 = 1;
+/// Distinct synthetic state id that is never reserved.
+const UNKNOWN_STATE_ID: u64 = 9_998;
+/// Token capacity reserved for conformance execution checks.
+const CONFORMANCE_CAPACITY: usize = 16;
+/// Maximum wall-clock wait for one conformance step poll loop.
+const POLL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Poll backoff when a backend reports an in-flight step.
+const POLL_BACKOFF: Duration = Duration::from_micros(200);
+/// Invalid payload used to verify checkpoint corruption/unsupported rejection.
+const CORRUPT_CHECKPOINT: &[u8] = &[0xFF, 0x00, 0xFE, 0x01];
+
+/// Run the full backend conformance suite against `backend` with its bound `model` and `program`.
+///
+/// # Errors
+/// Returns the first violated [`BackendProvider`] contract expectation.
+pub fn suite<B: BackendProvider>(
+    backend: &mut B,
+    model: &ModelIr,
+    program: &ExecutionProgram,
+) -> Result<()> {
+    check_identity_and_graph(backend, model, program)?;
+    check_prefix_bounds(backend)?;
+    check_checkpoint_contract(backend)?;
+    check_state_and_execution_cycle(backend, program)?;
+    Ok(())
+}
+
+fn check_identity_and_graph<B: BackendProvider>(
+    backend: &mut B,
+    model: &ModelIr,
+    program: &ExecutionProgram,
+) -> Result<()> {
+    if backend.identity().trim().is_empty() {
+        return Err(Error::invariant("backend identity must not be empty"));
+    }
+    if !backend.control_ready() {
+        return Err(Error::invariant("idle backend must report control_ready"));
+    }
+    backend.maintenance()?;
+    let graph = backend.execution_graph(model)?;
+    graph.validate()?;
+    backend.validate_program(model, program)?;
+
+    if backend.weight_backed_dataflow() {
+        let mut foreign = model.clone();
+        foreign.id = ModelId::new(FOREIGN_MODEL_ID)?;
+        if backend.execution_graph(&foreign).is_ok() {
+            return Err(Error::invariant(
+                "execution_graph must reject a foreign ModelIr",
+            ));
+        }
+        if backend.validate_program(&foreign, program).is_ok() {
+            return Err(Error::invariant(
+                "validate_program must reject a foreign ModelIr",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_prefix_bounds<B: BackendProvider>(backend: &B) -> Result<()> {
+    let probe = [1_u32, 2, 3, 4];
+    if backend.reusable_prefix(&[], 4) != 0 {
+        return Err(Error::invariant("empty prefix query must return zero"));
+    }
+    if backend.reusable_prefix(&probe, 0) != 0 {
+        return Err(Error::invariant(
+            "zero-maximum prefix query must return zero",
+        ));
+    }
+    let matched = backend.reusable_prefix(&probe, 2);
+    if matched > 2 {
+        return Err(Error::invariant(
+            "reusable_prefix exceeded caller-supplied maximum",
+        ));
+    }
+    Ok(())
+}
+
+fn check_checkpoint_contract<B: BackendProvider>(backend: &mut B) -> Result<()> {
+    if backend.supports_control_checkpoint() {
+        let _captured = backend.capture_execution_state()?;
+        if backend
+            .restore_execution_state(Some(CORRUPT_CHECKPOINT))
+            .is_ok()
+        {
+            return Err(Error::invariant(
+                "restore_execution_state must reject a corrupt checkpoint payload",
+            ));
+        }
+    } else {
+        match backend.restore_execution_state(Some(CORRUPT_CHECKPOINT)) {
+            Err(error) if error.code == ErrorCode::Unsupported => {}
+            other => {
+                return Err(Error::invariant(format!(
+                    "unsupported checkpoint backend must fail with Unsupported, got {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_state_and_execution_cycle<B: BackendProvider>(
+    backend: &mut B,
+    program: &ExecutionProgram,
+) -> Result<()> {
+    let state = StateId::new(TEST_STATE_ID)?;
+    let full = StateReservation::new(CONFORMANCE_CAPACITY);
+    let logits = StateReservation::for_readout(CONFORMANCE_CAPACITY, OutputReadout::Logits);
+    backend.prepare_state_reservation(full)?;
+    let _full_bytes = backend.state_reservation_bytes(full)?;
+    let _logits_bytes = backend.state_reservation_bytes(logits)?;
+    backend.reserve_state(state, full)?;
+
+    if backend.reusable_prefix_for(state, &[1, 2], 1) > 1 {
+        return Err(Error::invariant(
+            "reusable_prefix_for exceeded caller-supplied maximum",
+        ));
+    }
+
+    let prefill_out = run_step(
+        backend,
+        program,
+        StepId::new(1)?,
+        ExecutionRole::Prefill,
+        state,
+        vec![1_u32, 2].into(),
+        2,
+    )?;
+    recycle_all(backend, state, prefill_out)?;
+
+    let decode_out = run_step(
+        backend,
+        program,
+        StepId::new(2)?,
+        ExecutionRole::Decode,
+        state,
+        ExecutionInput::Decode {
+            token: 3,
+            position: 2,
+        },
+        1,
+    )?;
+    recycle_all(backend, state, decode_out)?;
+
+    backend.reset_state(state)?;
+    backend.finish_state(state, FinishedState::Release)?;
+    let _ = StateId::new(UNKNOWN_STATE_ID)?;
+    Ok(())
+}
+
+fn run_step<B: BackendProvider>(
+    backend: &mut B,
+    program: &ExecutionProgram,
+    step_id: StepId,
+    role: ExecutionRole,
+    state: StateId,
+    tokens: ExecutionInput,
+    token_count: usize,
+) -> Result<Vec<TaskOutput>> {
+    let step = StepPlan {
+        id: step_id,
+        decision: DecisionId::ONE,
+        program: program.id,
+        role,
+        work: vec![PlannedWork {
+            request: RequestId::ONE,
+            state,
+            token_count,
+            role,
+        }],
+        cost: CostEstimate::default(),
+        graph: None,
+        quantum_overrun: false,
+    };
+    let tasks = vec![ExecutionTask {
+        request: RequestId::ONE,
+        state,
+        tokens,
+        sampling: None,
+        plain_greedy: false,
+        publish_prefix: false,
+        media: None,
+    }];
+    let mut ticket = backend.submit(program, &step, tasks)?;
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    loop {
+        if let Some(outputs) = backend.poll(&mut ticket)? {
+            if outputs.len() != 1 || outputs[0].request != RequestId::ONE {
+                return Err(Error::invariant(
+                    "backend completion output count or request identity mismatch",
+                ));
+            }
+            return Ok(outputs);
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::invariant("backend conformance poll timed out"));
+        }
+        sleep(POLL_BACKOFF);
+    }
+}
+
+fn recycle_all<B: BackendProvider>(
+    backend: &mut B,
+    state: StateId,
+    mut outputs: Vec<TaskOutput>,
+) -> Result<()> {
+    while let Some(output) = outputs.pop() {
+        backend.recycle_output(state, output.output)?;
+    }
+    backend.recycle_batch(outputs)
+}

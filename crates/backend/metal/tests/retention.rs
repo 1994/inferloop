@@ -5,7 +5,7 @@ use infer_ir::{CanonicalRequest, OutputReadout, Pooling, PrecisionPlan, Workload
 use infer_kernel_api::KernelRegistry;
 use infer_models::ModelPackage;
 use infer_runtime::{Engine, RuntimeConfig};
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use std::thread::sleep;
 use std::{path::Path, time::Duration, time::Instant};
 
@@ -63,16 +63,22 @@ fn generation_retains_one_hidden_row_instead_of_max_context_history() -> Result<
     let mut backend = backend(0)?;
     let capacity = backend.model().max_sequence;
     let full = backend
-        .state_reservation_bytes_for(capacity, OutputReadout::Full)?
+        .state_reservation_bytes(StateReservation::for_readout(capacity, OutputReadout::Full))?
         .ok_or_else(|| Error::invariant("missing full budget"))?;
     let compact = backend
-        .state_reservation_bytes_for(capacity, OutputReadout::Logits)?
+        .state_reservation_bytes(StateReservation::for_readout(
+            capacity,
+            OutputReadout::Logits,
+        ))?
         .ok_or_else(|| Error::invariant("missing generation budget"))?;
     assert_eq!(
         full - compact,
         ((capacity - 1) * backend.model().hidden_size * 4) as u64
     );
-    backend.reserve_state_for(StateId::ONE, capacity, OutputReadout::Logits)?;
+    backend.reserve_state(
+        StateId::ONE,
+        StateReservation::for_readout(capacity, OutputReadout::Logits),
+    )?;
     assert_eq!(backend.inspect().reserved_bytes, compact);
     backend.reset_state(StateId::ONE)?;
     assert_eq!(backend.inspect().reserved_bytes, compact);

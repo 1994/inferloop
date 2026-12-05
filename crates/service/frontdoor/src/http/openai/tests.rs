@@ -31,14 +31,14 @@ use crate::{FrontdoorServer, RuntimeHandle};
 use super::super::tests::support;
 use support::ProtocolBackend;
 
-fn fixture() -> (RuntimeHandle, Arc<infer_models::TextAssets>) {
+fn fixture() -> (RuntimeHandle, Arc<infer_model_input::TextAssets>) {
     fixture_with(RuntimeConfig::default())
 }
 
-fn fixture_with(config: RuntimeConfig) -> (RuntimeHandle, Arc<infer_models::TextAssets>) {
+fn fixture_with(config: RuntimeConfig) -> (RuntimeHandle, Arc<infer_model_input::TextAssets>) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
     let model = support::model(ModelId::ONE);
-    let assets = Arc::new(infer_models::TextAssets::open(root, model.max_sequence).unwrap());
+    let assets = Arc::new(infer_models::open_text_assets(root, model.max_sequence).unwrap());
     let mut kernels = KernelRegistry::default();
     kernels.register(&support::DeclaredKernels).unwrap();
     let engine = Engine::new(
@@ -90,7 +90,7 @@ async fn cancelling_async_source_wakes_without_a_cpu_worker() {
 
 /// Copy the fixture package with a byte-level tokenizer, which is what the served packages use
 /// and the only decoder the streaming path accepts.
-fn streaming_fixture() -> (RuntimeHandle, Arc<infer_models::TextAssets>) {
+fn streaming_fixture() -> (RuntimeHandle, Arc<infer_model_input::TextAssets>) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
     let package = temp_dir().join(format!(
@@ -118,7 +118,7 @@ fn streaming_fixture() -> (RuntimeHandle, Arc<infer_models::TextAssets>) {
     )
     .unwrap();
     let model = support::model(ModelId::ONE);
-    let assets = Arc::new(infer_models::TextAssets::open(&package, model.max_sequence).unwrap());
+    let assets = Arc::new(infer_models::open_text_assets(&package, model.max_sequence).unwrap());
     assert!(assets.supports_streaming_decode());
     let mut kernels = KernelRegistry::default();
     kernels.register(&support::DeclaredKernels).unwrap();
@@ -244,7 +244,7 @@ async fn chat_stops_at_tokenizer_eos_without_changing_completion() {
     )
     .unwrap();
     let (handle, _) = fixture();
-    let assets = Arc::new(infer_models::TextAssets::open(&package, 4096).unwrap());
+    let assets = Arc::new(infer_models::open_text_assets(&package, 4096).unwrap());
     let app = FrontdoorServer::new(handle.clone())
         .with_text(assets)
         .into_router();

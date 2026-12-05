@@ -106,7 +106,7 @@ impl<B: BackendProvider> Engine<B, CostAwarePolicy> {
         record: &RequestRecord,
         snapshot: &RuntimeSnapshot,
     ) -> Result<()> {
-        if !matches!(&record.request.input, RequestInput::Sequence { media, .. } if media.is_empty())
+        if matches!(&record.request.input, RequestInput::Sequence { media, .. } if !media.is_empty())
             || record.media.is_some()
         {
             return Err(Error::unsupported(

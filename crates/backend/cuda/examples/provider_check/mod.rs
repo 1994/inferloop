@@ -10,8 +10,8 @@ use infer_backend_cuda::{
 };
 use infer_core::{Error, ModelId, ProgramId, RequestId, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, OutputReadout};
-use infer_models::{ChatMessage, ChatOptions, TextAssets};
-use infer_spi::BackendProvider;
+use infer_model_input::{ChatMessage, ChatOptions, TextAssets};
+use infer_spi::{BackendProvider, StateReservation};
 use std::env::args as env_args;
 use std::error::Error as StdError;
 use std::time::Instant;
@@ -26,7 +26,7 @@ pub fn run() -> Result<(), Box<dyn StdError>> {
         .nth(1)
         .ok_or_else(|| Error::invalid("model path required"))?;
     enable_default()?;
-    let assets = TextAssets::open(&root, 4096)?;
+    let assets = infer_models::open_text_assets(&root, 4096)?;
     let prompt = prompt(&assets)?;
     let loaded = LoadedModel::open(
         CudaDevice::new(0)?,
@@ -51,8 +51,14 @@ pub fn run() -> Result<(), Box<dyn StdError>> {
     backend.validate_program(backend.model(), &program)?;
     let states = [StateId::ONE, StateId::new(2)?];
     let capacity = prompt.len() + 16;
-    backend.reserve_state_for(states[0], capacity, OutputReadout::Full)?;
-    backend.reserve_state_for(states[1], capacity, OutputReadout::Logits)?;
+    backend.reserve_state(
+        states[0],
+        StateReservation::for_readout(capacity, OutputReadout::Full),
+    )?;
+    backend.reserve_state(
+        states[1],
+        StateReservation::for_readout(capacity, OutputReadout::Logits),
+    )?;
     lifecycle::invalid_reservations(&mut backend, states[0], capacity)?;
     let tasks = prefill_tasks(&prompt, states)?;
     lifecycle::invalid_submissions(&mut backend, &program, &tasks)?;
@@ -82,26 +88,7 @@ pub fn run() -> Result<(), Box<dyn StdError>> {
     if sequences[0] != sequences[1] || text.trim() != "391" {
         return Err(Error::invariant("CUDA SPI generation").into());
     }
-    backend.reset_state(states[0])?;
-    let replay = lifecycle::submit(
-        &mut backend,
-        &program,
-        &[ExecutionTask {
-            plain_greedy: false,
-            publish_prefix: false,
-            request: RequestId::ONE,
-            state: states[0],
-            tokens: prompt.clone().into(),
-
-            sampling: None,
-
-            media: None,
-        }],
-        prompt.len(),
-    )?;
-    if replay[0].output.logits != baseline {
-        return Err(Error::invariant("CUDA reset/replay mismatch").into());
-    }
+    check_reset_replay(&mut backend, &program, states[0], &prompt, &baseline)?;
     let pool = pool::check(&mut backend, &program, &prompt, &baseline, states, capacity)?;
     let identity = backend.identity().to_owned();
     let capabilities = backend.capabilities();
@@ -125,6 +112,35 @@ pub fn run() -> Result<(), Box<dyn StdError>> {
             "scope": "BackendProvider actual-model acceptance with completion polling, greedy functional check; not throughput baseline or continuous batching"
         }))?
     );
+    Ok(())
+}
+
+/// Verify reset clears sequence state so replaying the prompt reproduces the baseline logits.
+fn check_reset_replay(
+    backend: &mut CudaBackend,
+    program: &infer_ir::ExecutionProgram,
+    state: StateId,
+    prompt: &[u32],
+    baseline: &[f32],
+) -> Result<(), Box<dyn StdError>> {
+    backend.reset_state(state)?;
+    let replay = lifecycle::submit(
+        backend,
+        program,
+        &[ExecutionTask {
+            plain_greedy: false,
+            publish_prefix: false,
+            request: RequestId::ONE,
+            state,
+            tokens: prompt.to_vec().into(),
+            sampling: None,
+            media: None,
+        }],
+        prompt.len(),
+    )?;
+    if replay[0].output.logits != baseline {
+        return Err(Error::invariant("CUDA reset/replay mismatch").into());
+    }
     Ok(())
 }
 
@@ -265,7 +281,7 @@ fn mtp_depth() -> usize {
 fn sampling(assets: &TextAssets) -> infer_core::Result<infer_ir::Sampling> {
     let sampling = assets
         .generation
-        .resolve(&infer_models::SamplingOverrides::default())?
+        .resolve(&infer_model_input::SamplingOverrides::default())?
         .sampling;
     Ok(sampling)
 }

@@ -129,3 +129,21 @@ fn registered_provider_runs_through_core_and_checkpoint_requires_same_registry()
     );
     assert_eq!(restored.inspect().state.allocated_pages, 0);
 }
+
+#[test]
+fn protocol_backend_passes_shared_backend_conformance_suite() {
+    use infer_backend_conformance::lifecycle;
+    let model = support::model(ModelId::ONE);
+    let mut kernels = KernelRegistry::default();
+    kernels.register(&support::DeclaredKernels).unwrap();
+    let mut engine = Engine::new(
+        support::ProtocolBackend::new(4, 4, &model).unwrap(),
+        model.clone(),
+        PrecisionPlan::f32(),
+        &kernels,
+        RuntimeConfig::default(),
+    )
+    .unwrap();
+    let program = engine.program().clone();
+    lifecycle::suite(engine.backend_mut(), &model, &program).unwrap();
+}

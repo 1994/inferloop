@@ -1,6 +1,10 @@
 use crate::constants::{CONFIG_MAX_BYTES, MIB_U64};
-use crate::{PackageProbe, PackageSource, TensorSet, TextAssets, default_registry};
+use crate::{
+    PackageProbe, PackageSource, TensorSet, default_registry, open_text_assets,
+    text_assets_from_source,
+};
 use infer_core::{ErrorCode, ModelId};
+use infer_model_input::SamplingOverrides;
 use std::env::temp_dir;
 use std::fs::{create_dir_all, read, remove_dir_all, remove_file, write};
 use std::path::PathBuf;
@@ -41,7 +45,7 @@ fn missing_assets_keep_their_error_kind_and_oversized_metadata_is_rejected() {
         ErrorCode::InvalidInput
     );
     assert!(matches!(
-        TextAssets::from_source(default_registry(), &source, 64),
+        text_assets_from_source(default_registry(), &source, 64),
         Err(error) if error.code == ErrorCode::InvalidInput
     ));
     assert!(
@@ -97,7 +101,7 @@ fn probe_rejects_missing_config_and_unregistered_architectures() {
 fn an_empty_text_budget_is_rejected_before_any_asset_read() {
     let root = temp();
     assert!(matches!(
-        TextAssets::open(&root, 0),
+        open_text_assets(&root, 0),
         Err(error) if error.code == ErrorCode::InvalidInput
     ));
     remove_dir_all(root).unwrap();
@@ -169,10 +173,10 @@ fn text_assets_share_the_generation_defaults_of_their_source() {
     )
     .unwrap();
     let source = PackageSource::open(&root).unwrap();
-    let assets = TextAssets::from_source(default_registry(), &source, 128).unwrap();
+    let assets = text_assets_from_source(default_registry(), &source, 128).unwrap();
     let defaults = assets
         .generation
-        .resolve(&crate::SamplingOverrides::default())
+        .resolve(&SamplingOverrides::default())
         .unwrap();
     assert_eq!(defaults.sampling.temperature, 0.0);
     assert_eq!(defaults.sampling.eos_tokens, [31]);

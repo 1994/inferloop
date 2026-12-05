@@ -37,9 +37,7 @@ where
         command: infer_spi::ResourceCommand,
     ) -> Result<infer_spi::ResourceTicket> {
         let (ticket, reply) = self.resources.channel()?;
-        let reserve = if let infer_spi::ResourceCommand::Reserve { state, .. }
-        | infer_spi::ResourceCommand::ReserveMedia { state, .. } = &command
-        {
+        let reserve = if let infer_spi::ResourceCommand::Reserve { state, .. } = &command {
             Some(*state)
         } else {
             None
@@ -147,7 +145,10 @@ where
     fn supports_recompute_preemption(&self) -> bool {
         self.recompute
     }
-    fn state_reservation_bytes(&self, _capacity: usize) -> Result<Option<u64>> {
+    fn state_reservation_bytes(
+        &self,
+        _request: infer_spi::StateReservation<'_>,
+    ) -> Result<Option<u64>> {
         Err(Error::unsupported(
             "threaded sizing requires an admission quote",
         ))
@@ -201,7 +202,11 @@ where
         }
         Ok(())
     }
-    fn reserve_state(&mut self, _state: StateId, _capacity: usize) -> Result<()> {
+    fn reserve_state(
+        &mut self,
+        _state: StateId,
+        _request: infer_spi::StateReservation<'_>,
+    ) -> Result<()> {
         Err(Error::unsupported(
             "threaded reservation requires a resource command",
         ))

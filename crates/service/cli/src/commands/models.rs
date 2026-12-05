@@ -170,7 +170,7 @@ pub fn tokenize(options: TokenizeOptions) -> Result<()> {
         enable_thinking,
     } = options;
     let probe = infer_models::PackageProbe::open(package, ModelId::new(1)?)?;
-    let assets = infer_models::TextAssets::from_source(
+    let assets = infer_models::text_assets_from_source(
         default_registry(),
         probe.source(),
         probe.imported().model.max_sequence,
@@ -178,14 +178,14 @@ pub fn tokenize(options: TokenizeOptions) -> Result<()> {
     let (rendered, tokens) = if let Some(text) = text {
         (text.clone(), assets.encode(&text, true)?)
     } else {
-        let messages: Vec<infer_models::ChatMessage> = read_json(
+        let messages: Vec<infer_model_input::ChatMessage> = read_json(
             messages
                 .as_deref()
                 .ok_or_else(|| Error::invariant("validated argument"))?,
         )?;
         let rendered = assets.render_chat(
             &messages,
-            &infer_models::ChatOptions {
+            &infer_model_input::ChatOptions {
                 enable_thinking,
                 ..Default::default()
             },

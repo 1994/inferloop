@@ -16,7 +16,9 @@ use infer_core::{
 };
 use infer_ir::{AdmissionDecision, CanonicalRequest, RequestInput, StateKind, WorkloadPlan};
 use infer_observe::{DiagnosticCode, trace::TraceContext};
-use infer_spi::{BackendProvider, SchedulingPolicy};
+use infer_spi::{
+    BackendProvider, ResourceCommand, ResourceReply, SchedulingPolicy, StateReservation,
+};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -184,10 +186,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             Err(error) => Err(error),
         }
     }
-    fn quote_command(
-        &self,
-        prepared: &crate::PreparedRequest,
-    ) -> Result<infer_spi::ResourceCommand> {
+    fn quote_command(&self, prepared: &crate::PreparedRequest) -> Result<ResourceCommand> {
         if *prepared.model != self.model
             || prepared.provider != self.workloads.identity()
             || prepared.plan.program != self.program.id
@@ -197,14 +196,11 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         self.validate_request_admission(&prepared.request)?;
         let capacity = prepared.plan.reserved_tokens;
         let readout = retained_readout(&prepared.request.workload, &self.model.backbone);
-        Ok(prepared.media.clone().map_or_else(
-            || infer_spi::ResourceCommand::ReservationBytes { capacity, readout },
-            |media| infer_spi::ResourceCommand::ReservationBytesMedia {
-                capacity,
-                readout,
-                media,
-            },
-        ))
+        Ok(ResourceCommand::ReservationBytes {
+            capacity,
+            readout,
+            media: prepared.media.clone(),
+        })
     }
     /// Admit with the already acknowledged sizing quote, while rechecking live quotas/resources.
     /// # Errors
@@ -411,13 +407,9 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             }
             ReservationQuote::Query => {
                 let readout = retained_readout(&request.workload, &self.model.backbone);
-                if media.is_some() {
-                    self.backend
-                        .prepare_state_reservation_for_media(plan.reserved_tokens, readout)?;
-                } else {
-                    self.backend
-                        .prepare_state_reservation(plan.reserved_tokens, readout)?;
-                }
+                let reservation = StateReservation::for_readout(plan.reserved_tokens, readout)
+                    .with_media_opt(media.as_deref());
+                self.backend.prepare_state_reservation(reservation)?;
                 self.check_admission(&request, &plan)?
             }
         };
@@ -487,27 +479,17 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             StateKind::AttentionKv,
             prepared.plan.reserved_tokens,
         )?;
-        let command = if prepared.media.is_some() {
-            infer_spi::ResourceCommand::ReserveMedia {
-                state,
-                capacity: prepared.plan.reserved_tokens,
-                readout: retained_readout(&prepared.request.workload, &self.model.backbone),
-                media: prepared.media.clone().ok_or_else(|| {
-                    Error::invariant("media reserve without a prepared media plan")
-                })?,
-            }
-        } else {
-            infer_spi::ResourceCommand::Reserve {
-                state,
-                capacity: prepared.plan.reserved_tokens,
-                readout: retained_readout(&prepared.request.workload, &self.model.backbone),
-            }
+        let command = ResourceCommand::Reserve {
+            state,
+            capacity: prepared.plan.reserved_tokens,
+            readout: retained_readout(&prepared.request.workload, &self.model.backbone),
+            media: prepared.media.clone(),
         };
         let attempt =
             self.backend
                 .begin_resource(command)
                 .and_then(|mut ticket| match ticket.poll() {
-                    Ok(Some(infer_spi::ResourceReply::Reserved)) => Ok(None),
+                    Ok(Some(ResourceReply::Reserved)) => Ok(None),
                     Ok(Some(_)) => Err(Error::invariant(
                         "reservation acknowledgement type mismatch",
                     )),

@@ -3,7 +3,7 @@ use infer_backend_cuda::executor::CudaBackend;
 use infer_backend_cuda::loading::LoadedModel;
 use infer_core::{Error, RequestId, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionProgram, ExecutionTask, OutputReadout, TokenBuffer};
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use std::env::args;
 use std::time::Instant;
 
@@ -27,7 +27,10 @@ pub fn check(
     }
     let id = StateId::new(3)?;
     // Same physical bucket, different logical capacity: reject the logical overflow.
-    backend.reserve_state_for(id, capacity + 1, OutputReadout::Logits)?;
+    backend.reserve_state(
+        id,
+        StateReservation::for_readout(capacity + 1, OutputReadout::Logits),
+    )?;
     backend.validate_state_ownership(&[(id, capacity + 1, 0)])?;
     if lifecycle::submit(
         backend,
@@ -61,7 +64,10 @@ pub fn check(
         return Err(Error::invariant("matching pooled graph was not reused"));
     }
     // A third capacity bucket must evict idle state under the two-sequence limit.
-    backend.reserve_state_for(id, 128, OutputReadout::Logits)?;
+    backend.reserve_state(
+        id,
+        StateReservation::for_readout(128, OutputReadout::Logits),
+    )?;
     backend.release_state(id)?;
     let evicted = backend.pool_inspection();
     if evicted.cached_sequences > 2 || evicted.sequence_evictions <= reused.sequence_evictions {
@@ -74,14 +80,20 @@ pub fn check(
         return Err(Error::invariant("CUDA pool trim"));
     }
     let cold = Instant::now();
-    backend.reserve_state_for(id, capacity, OutputReadout::Logits)?;
+    backend.reserve_state(
+        id,
+        StateReservation::for_readout(capacity, OutputReadout::Logits),
+    )?;
     let cold_us = cold.elapsed().as_micros();
     verify(backend, program, id, prompt, logits)?;
     backend.release_state(id)?;
     let mut warm_us = Vec::new();
     for _ in 0..3 {
         let started = Instant::now();
-        backend.reserve_state_for(id, capacity, OutputReadout::Logits)?;
+        backend.reserve_state(
+            id,
+            StateReservation::for_readout(capacity, OutputReadout::Logits),
+        )?;
         warm_us.push(started.elapsed().as_micros());
         verify(backend, program, id, prompt, logits)?;
         backend.release_state(id)?;
@@ -149,8 +161,14 @@ fn long_capacity(
     backend.trim_state_pool()?;
     let state = StateId::new(5)?;
     let capacity = 8192 + 128;
-    let required = backend.state_reservation_bytes_for(capacity, OutputReadout::Logits)?;
-    backend.reserve_state_for(state, capacity, OutputReadout::Logits)?;
+    let required = backend.state_reservation_bytes(StateReservation::for_readout(
+        capacity,
+        OutputReadout::Logits,
+    ))?;
+    backend.reserve_state(
+        state,
+        StateReservation::for_readout(capacity, OutputReadout::Logits),
+    )?;
     verify(backend, program, state, prompt, logits)?;
     backend.release_state(state)?;
     backend.trim_state_pool()?;

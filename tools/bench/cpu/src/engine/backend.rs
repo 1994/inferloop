@@ -93,11 +93,10 @@ impl BackendProvider for Backend {
         let _ = reply.send(infer_spi::execute_resource(self, command));
         Ok(ticket)
     }
-    fn reserve_state_for(
+    fn reserve_state(
         &mut self,
         state: StateId,
-        _: usize,
-        _readout: OutputReadout,
+        _request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
         let output = self
             .outputs

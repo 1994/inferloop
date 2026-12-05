@@ -3,9 +3,62 @@ use super::{ResourceCommand, ResourceTicket, execute_resource};
 use infer_core::{Error, Result, StateId};
 use infer_ir::{
     DeviceCapabilities, DeviceTimingSample, ExecutionProgram, ExecutionTask, ExecutionTiming,
-    FinishedState, KvCacheInspection, ModelIr, PageGrowth, StepPlan, TaskOutput,
+    FinishedState, KvCacheInspection, MediaPlan, ModelIr, OutputReadout, PageGrowth, StepPlan,
+    TaskOutput,
 };
 use std::sync::Arc;
+
+/// State reservation or pricing specification for a single sequence.
+///
+/// Defaults to [`OutputReadout::Full`] with no multimodal media plan. Backends inspect only the
+/// fields relevant to their physical layout, so adding future reservation dimensions never
+/// multiplies [`BackendProvider`] methods.
+#[derive(Debug, Clone, Copy)]
+pub struct StateReservation<'a> {
+    /// Maximum token capacity to reserve for the sequence.
+    pub capacity_tokens: usize,
+    /// Output readout contract required by the workload.
+    pub readout: OutputReadout,
+    /// Optional multimodal prefill plan; when present, backends size and bind media storage
+    /// without allocating speculative draft state.
+    pub media: Option<&'a MediaPlan>,
+}
+
+impl<'a> StateReservation<'a> {
+    /// Build a text-only full-readout reservation for `capacity_tokens`.
+    #[must_use]
+    pub const fn new(capacity_tokens: usize) -> Self {
+        Self {
+            capacity_tokens,
+            readout: OutputReadout::Full,
+            media: None,
+        }
+    }
+
+    /// Build a text-only reservation with an explicit `readout` contract.
+    #[must_use]
+    pub const fn for_readout(capacity_tokens: usize, readout: OutputReadout) -> Self {
+        Self {
+            capacity_tokens,
+            readout,
+            media: None,
+        }
+    }
+
+    /// Attach a multimodal prefill plan to this reservation.
+    #[must_use]
+    pub const fn with_media(mut self, media: &'a MediaPlan) -> Self {
+        self.media = Some(media);
+        self
+    }
+
+    /// Attach an optional multimodal prefill plan to this reservation.
+    #[must_use]
+    pub const fn with_media_opt(mut self, media: Option<&'a MediaPlan>) -> Self {
+        self.media = media;
+        self
+    }
+}
 
 /// Submit short host-side device preparation to an existing bounded worker pool.
 pub trait DeviceHostExecutor: Send + Sync {
@@ -130,32 +183,19 @@ pub trait BackendProvider {
     fn state_recipe(&self) -> Option<&infer_ir::StateRecipe> {
         None
     }
-    /// # Errors
-    /// Rejects unsupported or overflowing state reservations.
-    fn state_reservation_bytes(&self, _capacity: usize) -> Result<Option<u64>> {
-        Ok(None)
-    }
     /// Prepare an admission quote on the owning thread. Backends may reclaim idle,
     /// incompatible storage before reporting the reservation price and free capacity.
     /// Live state and its storage must remain unchanged.
     /// # Errors
     /// Returns allocator, ownership or device errors while preparing the quote.
-    fn prepare_state_reservation(
-        &mut self,
-        _capacity: usize,
-        _readout: infer_ir::OutputReadout,
-    ) -> Result<()> {
+    fn prepare_state_reservation(&mut self, _request: StateReservation<'_>) -> Result<()> {
         Ok(())
     }
-    /// Size the retained state for the workload's output contract.
+    /// Size the retained state for `request` (capacity, readout contract, and optional media plan).
     /// # Errors
-    /// Returns layout/capacity errors.
-    fn state_reservation_bytes_for(
-        &self,
-        capacity: usize,
-        _readout: infer_ir::OutputReadout,
-    ) -> Result<Option<u64>> {
-        self.state_reservation_bytes(capacity)
+    /// Rejects unsupported or overflowing state reservations.
+    fn state_reservation_bytes(&self, _request: StateReservation<'_>) -> Result<Option<u64>> {
+        Ok(None)
     }
     /// # Errors
     /// Returns a backend or invariant error if the physical allocator cannot report its available capacity.
@@ -255,55 +295,13 @@ pub trait BackendProvider {
     /// Rejects a model different from the one loaded by this backend.
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph>;
 
+    /// Reserve persistent device state matching `request` (capacity, readout contract, and
+    /// optional media plan).
     /// # Errors
-    /// Returns an invalid-input, conflict, or capacity error for duplicate state or insufficient device storage.
-    fn reserve_state(&mut self, _state: StateId, _capacity_tokens: usize) -> Result<()> {
+    /// Returns an invalid-input, conflict, or capacity error for duplicate state or insufficient
+    /// device storage.
+    fn reserve_state(&mut self, _state: StateId, _request: StateReservation<'_>) -> Result<()> {
         Ok(())
-    }
-    /// Prepare media-specific state pricing without speculative draft state.
-    /// # Errors
-    /// Returns invalid input or physical capacity errors.
-    fn prepare_state_reservation_for_media(
-        &mut self,
-        capacity: usize,
-        readout: infer_ir::OutputReadout,
-    ) -> Result<()> {
-        self.prepare_state_reservation(capacity, readout)
-    }
-    /// Media-specific state reservation size without speculative draft state.
-    /// # Errors
-    /// Returns invalid input or physical capacity errors.
-    fn state_reservation_bytes_for_media(
-        &self,
-        capacity: usize,
-        readout: infer_ir::OutputReadout,
-        _media: &infer_ir::MediaPlan,
-    ) -> Result<Option<u64>> {
-        self.state_reservation_bytes_for(capacity, readout)
-    }
-    /// Reserve state for a media request without creating speculative draft state.
-    /// # Errors
-    /// Returns invalid input, ownership or physical capacity errors.
-    fn reserve_state_for_media(
-        &mut self,
-        state: StateId,
-        capacity: usize,
-        readout: infer_ir::OutputReadout,
-        _media: &infer_ir::MediaPlan,
-    ) -> Result<()> {
-        self.reserve_state_for(state, capacity, readout)
-    }
-
-    /// Reserve persistent state matching the readout contract.
-    /// # Errors
-    /// Returns invalid input, ownership or physical capacity errors.
-    fn reserve_state_for(
-        &mut self,
-        state: StateId,
-        capacity: usize,
-        _readout: infer_ir::OutputReadout,
-    ) -> Result<()> {
-        self.reserve_state(state, capacity)
     }
     /// # Errors
     /// Returns a not-found or backend error if the sequence cannot be reset.

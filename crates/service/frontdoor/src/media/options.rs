@@ -1,12 +1,12 @@
 //! Validated vLLM-style image resize options.
 use infer_core::{Error, Result};
 use infer_ir::{ImageNormalization, ImagePatchLayout, ImageTransform, Modality};
-use infer_models::{
+use infer_model_input::{
     ExpandedPrompt, ImageProcessor, RawImage, RgbImage, SharedPreparedPrompt, TextAssets,
     prepare_image_geometry, prepare_shared,
 };
 #[cfg(test)]
-use infer_models::{PreparedPrompt, PromptImage, prepare};
+use infer_model_input::{PreparedPrompt, PromptImage, prepare};
 use infer_spi::ImportedModel;
 use serde::Deserialize;
 

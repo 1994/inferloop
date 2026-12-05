@@ -62,6 +62,7 @@ serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+infer-backend-conformance.workspace = true
 infer-test-support.workspace = true
 tracing-subscriber.workspace = true
 infer-model-recipes.workspace = true

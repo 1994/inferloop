@@ -27,7 +27,7 @@ pub struct ToolConstraints {
     pub parallel: bool,
 }
 #[derive(Default)]
-pub(super) struct GrammarCache {
+pub struct GrammarCache {
     entries: VecDeque<(String, Matcher)>,
     environment: Option<(String, Arc<ParserFactory>)>,
 }

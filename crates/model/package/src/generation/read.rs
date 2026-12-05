@@ -1,8 +1,8 @@
-use super::{GenerationDefaults, apply_preset};
 use crate::constants::CONFIG_MAX_BYTES;
 use crate::{ModelRegistry, PackageSource};
 use infer_core::{Error, ErrorCode, Result};
 use infer_ir::Sampling;
+use infer_model_input::{GenerationDefaults, apply_preset};
 use infer_spi::GenerationPolicy;
 use std::collections::BTreeMap;
 
@@ -92,11 +92,7 @@ pub fn load(registry: &ModelRegistry, source: &PackageSource) -> Result<Generati
         );
     }
     base.validate()?;
-    Ok(GenerationDefaults {
-        base,
-        policy,
-        sources,
-    })
+    Ok(GenerationDefaults::new(base, policy, sources))
 }
 
 fn generation_policy(

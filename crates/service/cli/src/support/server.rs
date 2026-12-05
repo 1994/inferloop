@@ -1,7 +1,7 @@
 //! Server CLI support.
 use infer_core::Result;
 use infer_frontdoor::{FrontdoorServer, MediaIngest, RuntimeHandle};
-use infer_models::TextAssets;
+use infer_model_input::TextAssets;
 use infer_service_spi::ResponsesExtensions;
 use std::sync::Arc;
 use tokio::net::TcpListener;

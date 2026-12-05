@@ -1,7 +1,7 @@
 use infer_backend_cuda::executor::CudaBackend;
 use infer_core::{DecisionId, Error, KernelId, Result, StateId, StepId};
 use infer_ir::{ExecutionProgram, ExecutionRole, ExecutionTask, PlannedWork, StepPlan, TaskOutput};
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use std::{
     thread::yield_now,
     time::{Duration, Instant},
@@ -66,10 +66,18 @@ pub fn invalid_reservations(
     state: StateId,
     capacity: usize,
 ) -> Result<()> {
-    if backend.reserve_state(state, capacity).is_ok()
-        || backend.reserve_state(StateId::new(3)?, capacity).is_ok()
-        || backend.state_reservation_bytes(32769).is_ok()
-        || backend.state_reservation_bytes(0).is_ok()
+    if backend
+        .reserve_state(state, StateReservation::new(capacity))
+        .is_ok()
+        || backend
+            .reserve_state(StateId::new(3)?, StateReservation::new(capacity))
+            .is_ok()
+        || backend
+            .state_reservation_bytes(StateReservation::new(32769))
+            .is_ok()
+        || backend
+            .state_reservation_bytes(StateReservation::new(0))
+            .is_ok()
     {
         return Err(Error::invariant("CUDA reservation limits not enforced"));
     }

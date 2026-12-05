@@ -5,7 +5,7 @@ use infer_ir::*;
 use infer_kernel_api::KernelRegistry;
 use infer_models::ModelPackage;
 use infer_runtime::{Engine, RuntimeConfig};
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use infer_workloads::ProjectionWorkloads;
 use std::fs::read;
 use std::thread::sleep;
@@ -304,7 +304,9 @@ fn metal_rejects_foreign_program_and_aliased_submission_before_mutating_state() 
     program.backend = BackendKind::Metal;
     let backend = engine.backend_mut();
     let state = StateId::new(1).unwrap();
-    backend.reserve_state(state, 16).unwrap();
+    backend
+        .reserve_state(state, StateReservation::new(16))
+        .unwrap();
     let step = StepPlan {
         id: StepId::new(1).unwrap(),
         decision: DecisionId::new(1).unwrap(),
@@ -379,8 +381,8 @@ fn metal_completion_ticket_cannot_cross_executor_instances_with_same_step_id() {
     }];
     let a = first.backend_mut();
     let b = second.backend_mut();
-    a.reserve_state(state, 16).unwrap();
-    b.reserve_state(state, 16).unwrap();
+    a.reserve_state(state, StateReservation::new(16)).unwrap();
+    b.reserve_state(state, StateReservation::new(16)).unwrap();
     let mut ta = a.submit(&program, &step, tasks.clone()).unwrap();
     let mut tb = b.submit(&program, &step, tasks).unwrap();
     assert!(b.poll(&mut ta).is_err());
@@ -395,4 +397,17 @@ fn metal_completion_ticket_cannot_cross_executor_instances_with_same_step_id() {
         backend.release_state(state).unwrap();
         assert_eq!(backend.inspect().allocated_bytes, 0);
     }
+}
+
+#[test]
+fn metal_passes_shared_backend_conformance_suite() {
+    use infer_backend_conformance::lifecycle;
+    if !MetalBackend::available() {
+        return;
+    }
+    let (mut engine, _) = load(MetalConfig::default(), RuntimeConfig::default());
+    let model = engine.model().clone();
+    let program = engine.program().clone();
+    lifecycle::suite(engine.backend_mut(), &model, &program).unwrap();
+    assert_eq!(engine.backend().inspect().allocated_bytes, 0);
 }

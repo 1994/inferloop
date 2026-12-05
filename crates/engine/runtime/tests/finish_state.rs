@@ -4,7 +4,7 @@ use infer_test_support::fixtures as support;
 use infer_core::{Error, ModelId, RequestId, Result, StateId};
 use infer_ir::{
     CanonicalRequest, DeviceCapabilities, ExecutionProgram, ExecutionTask, FinishedState, ModelIr,
-    OutputReadout, PrecisionPlan, StepPlan, TaskOutput,
+    PrecisionPlan, StepPlan, TaskOutput,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, RuntimeConfig};
@@ -33,16 +33,12 @@ impl BackendProvider for Recording {
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
         self.inner.execution_graph(model)
     }
-    fn reserve_state(&mut self, state: StateId, capacity: usize) -> Result<()> {
-        self.inner.reserve_state(state, capacity)
-    }
-    fn reserve_state_for(
+    fn reserve_state(
         &mut self,
         state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
+        request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
-        self.inner.reserve_state_for(state, capacity, readout)
+        self.inner.reserve_state(state, request)
     }
     fn release_state(&mut self, state: StateId) -> Result<()> {
         self.inner.release_state(state)

@@ -1,7 +1,7 @@
 //! Open a native GGUF text package and count its slots per grouped-int format.
 use infer_core::ModelId;
 use infer_models::gguf::GgufPackage;
-use infer_models::{MultimodalAssets, QuantizedPackage, TextAssets, default_registry};
+use infer_models::{QuantizedPackage, default_registry, open_multimodal_assets, open_text_assets};
 use std::collections::BTreeMap;
 use std::env::args;
 use std::error::Error;
@@ -47,11 +47,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         package.weights.len(),
         package.vision_source_count()
     );
-    let assets = TextAssets::open(&path, 4096)?;
+    let assets = open_text_assets(&path, 4096)?;
     println!("assets tokens={:?}", assets.encode("Hello, world!", false)?);
     println!(
         "multimodal={}",
-        MultimodalAssets::open(Path::new(&path))?.is_some()
+        open_multimodal_assets(Path::new(&path))?.is_some()
     );
     Ok(())
 }

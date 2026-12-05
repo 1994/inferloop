@@ -18,7 +18,7 @@ use crate::{
 use infer_core::{Error, OpId, Result, TensorId};
 use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{DataflowGraph, KvCacheEncoding, TensorOp, TensorStorage};
-use infer_models::mrope::axes as mrope_axes;
+use infer_model_input::mrope::axes as mrope_axes;
 use infer_models::{QuantizedPackage, TensorDtype, WeightSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

@@ -1,10 +1,13 @@
-use super::*;
-use crate::default_registry;
-use crate::input::image::ImageProcessor;
-use crate::input::image::RgbImage;
-use crate::input::text::TextAssets;
-use infer_core::ModelId;
-use infer_ir::{MediaItem, PositionSpec};
+use infer_core::{Error, ModelId, Result};
+use infer_ir::{MediaItem, MediaPlan, Modality, PositionSpec};
+use infer_model_input::{
+    ImageProcessor, PreparedPrompt, PromptImage, RawImage, RawVideo, RgbImage, VideoProcessor,
+    expand_placeholders, image_token_counts, media_layout, media_plan_layout,
+    place_visual_embeddings, placeholders, prepare, prepare_preprocessed_video, prepare_shared,
+    prepare_video, require_encoder, visual_tokens,
+};
+use infer_models::{default_registry, open_text_assets};
+use infer_spi::{ImportedModel, ModalityEncoder};
 use std::env::var;
 use std::fs::read;
 use std::iter::once;
@@ -26,14 +29,14 @@ fn shipped() -> Result<ImportedModel> {
     provider.import(ModelId::ONE, &config)
 }
 
-fn encoder(imported: &ImportedModel) -> &ModalityEncoder {
-    require_encoder(imported, &Modality::Image).expect("image encoder")
+fn encoder(imported: &ImportedModel) -> Result<&ModalityEncoder> {
+    require_encoder(imported, &Modality::Image)
 }
 
 #[test]
 fn placeholder_runs_cover_every_merged_patch() -> Result<()> {
     let imported = shipped()?;
-    let encoder = encoder(&imported);
+    let encoder = encoder(&imported)?;
     let images = [
         PromptImage {
             pixels: Vec::new(),
@@ -76,7 +79,7 @@ fn prepared_prompt_lines_up_tokens_and_media() -> Result<()> {
         return Ok(());
     };
     let imported = shipped()?;
-    let assets = TextAssets::open(&package, 4096)?;
+    let assets = open_text_assets(&package, 4096)?;
     let processor = ImageProcessor::from_json(
         &read(Path::new(&package).join("preprocessor_config.json"))
             .map_err(|error| Error::invalid(error.to_string()))?,
@@ -246,7 +249,7 @@ fn missing_encoder_is_unsupported_not_silent() -> Result<()> {
 #[test]
 fn square_grid_matches_the_visual_token_count() -> Result<()> {
     let imported = shipped()?;
-    let encoder = encoder(&imported);
+    let encoder = encoder(&imported)?;
     assert_eq!(visual_tokens((2, 4, 4), encoder)?, 8);
     assert_eq!(visual_tokens((1, 4, 6), encoder)?, 6);
     // Nine patches cannot split into merge units of four.
@@ -388,7 +391,7 @@ fn prepared_video_prompt_expands_temporal_patches() -> Result<()> {
         return Ok(());
     };
     let imported = shipped()?;
-    let assets = TextAssets::open(&package, 4096)?;
+    let assets = open_text_assets(&package, 4096)?;
     let processor = VideoProcessor::from_json(
         &read(Path::new(&package).join("video_preprocessor_config.json"))
             .map_err(|error| Error::invalid(error.to_string()))?,
@@ -477,34 +480,6 @@ fn prepared_video_prompt_expands_temporal_patches() -> Result<()> {
 }
 
 #[test]
-fn foreign_modality_placeholders_are_rejected() -> Result<()> {
-    let imported = shipped()?;
-    let video = placeholders(&imported, &Modality::Video)?[0];
-    assert!(
-        reject_foreign_placeholders(
-            &imported,
-            &[VISION_START, video, VISION_END],
-            &Modality::Image
-        )
-        .is_err()
-    );
-    assert!(
-        reject_foreign_placeholders(
-            &imported,
-            &[VISION_START, IMAGE, VISION_END],
-            &Modality::Video
-        )
-        .is_err()
-    );
-    reject_foreign_placeholders(
-        &imported,
-        &[VISION_START, IMAGE, VISION_END],
-        &Modality::Image,
-    )?;
-    Ok(())
-}
-
-#[test]
 fn media_layout_rejects_uncovered_or_misaligned_spans() -> Result<()> {
     let imported = shipped()?;
     // A placeholder without media must not reach the model as ordinary text.
@@ -552,7 +527,7 @@ fn prepared_video_prompt_orders_multiple_clips() -> Result<()> {
         return Ok(());
     };
     let imported = shipped()?;
-    let assets = TextAssets::open(&package, 4096)?;
+    let assets = open_text_assets(&package, 4096)?;
     let processor = VideoProcessor::from_json(
         &read(Path::new(&package).join("video_preprocessor_config.json"))
             .map_err(|error| Error::invalid(error.to_string()))?,

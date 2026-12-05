@@ -17,12 +17,12 @@ use futures_util::future::try_join_all;
 use infer_core::{Error, ErrorCode, MediaId, Result};
 use infer_ir::{MediaInput, MediaItem, MediaPixels, Modality};
 use infer_media_input::{decode_data_uri, decode_rgb8};
-use infer_models::{
+use infer_model_input::{
     ImageProcessor, MediaLimits, MultimodalAssets, PreparedPrompt, PreprocessedVideo, RawImage,
     SharedPreparedPrompt, TextAssets, prepare_image_geometry,
 };
 #[cfg(test)]
-use infer_models::{RawVideo, RgbImage};
+use infer_model_input::{RawVideo, RgbImage};
 use infer_spi::ImagePreprocessing;
 use sha2::{Digest, Sha256};
 use std::env::temp_dir;

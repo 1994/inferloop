@@ -12,7 +12,7 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{DenseBuffers, Gelu, VisionDense, VisionNorm, VisionRope};
 use infer_cuda_kernels::runtime::Allocation;
 use infer_cuda_kernels::runtime::bf16;
-use infer_models::vision::{merge_unit, merged_width, row_tile};
+use infer_model_input::vision::{merge_unit, merged_width, row_tile};
 use infer_spi::ModalityEncoder;
 use std::iter::once;
 use std::mem::{replace, swap};

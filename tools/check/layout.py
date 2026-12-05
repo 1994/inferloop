@@ -7,8 +7,8 @@ from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[2]
 GROUPS = {"foundation", "backend", "model", "engine", "diagnostics", "service", "testing"}
-# Dev-only crates: CPU reference backends, and the shared suites storage backends run.
-TESTING_KINDS = {"cpu", "storage"}
+# Dev-only crates: backend/storage conformance suites and CPU reference backends.
+TESTING_KINDS = {"backend", "cpu", "storage"}
 # Development tools live outside the responsibility groups: they are members so they share the
 # workspace's lock, versions and lints, but they are not part of the product crate layout.
 TOOL_MEMBERS = {"tools/bench/cpu"}
@@ -33,7 +33,7 @@ BACKEND_FORBIDDEN = {
     "infer-runtime",
     "infer-observe",
     "infer-quality",
-    "infer-agent",
+    "infer-diagnose",
     *SERVICE,
     *SERVICE_SPI,
 }
@@ -121,6 +121,11 @@ def check_ownership(member, dependencies):
             f"{member}: backends must not depend on scheduler, workloads, "
             "recipes, runtime or services",
         )
+    if member == "crates/model/input":
+        require(
+            not internal - {"infer-core", "infer-ir", "infer-spi"},
+            f"{member}: input preparation depends only on infer-core, infer-ir and infer-spi",
+        )
     if member == "crates/model/compiler":
         require(
             not internal - foundation - contracts,
@@ -128,8 +133,15 @@ def check_ownership(member, dependencies):
         )
     if member == "crates/model/package":
         require(
-            not internal - foundation - {"infer-model-recipes", "infer-format"},
+            not internal
+            - foundation
+            - {"infer-model-input", "infer-model-recipes", "infer-format"},
             f"{member}: model providers must not depend on compilation or execution",
+        )
+    if member == "crates/service/frontdoor":
+        require(
+            not internal & {"infer-models"},
+            f"{member}: depend on infer-model-input, not the full infer-models package loader",
         )
     if member == "crates/engine/workloads":
         # I1's boundary: the algorithm providers describe plans, candidates, sampling and state

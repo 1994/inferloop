@@ -33,7 +33,7 @@ use crate::{
 };
 use infer_core::{Error, Result, StateId};
 use infer_ir::{DeviceCapabilities, ExecutionProgram, ModelOutput, OutputReadout};
-use infer_models::MediaLayout;
+use infer_model_input::MediaLayout;
 use infer_sampling::SamplingWorkspace;
 use infer_state::cache::SnapshotScan;
 use std::collections::BTreeMap;

@@ -6,7 +6,7 @@
 //! the cuTile compiler without a device. It does not claim a GPU numeric or performance result.
 use crate::attention::kernels::sdpa;
 use cutile::cutile_compiler::compile_api::KernelCompiler;
-use infer_models::vision::{merged_width, row_tile};
+use infer_model_input::vision::{merged_width, row_tile};
 use infer_spi::{HiddenActivation, ModalityEncoder};
 use std::error::Error;
 

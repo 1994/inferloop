@@ -8,7 +8,7 @@ use infer_backend_cuda::loading::{LoadOptions, LoadedModel};
 #[cfg(cuda_backend)]
 use infer_core::{Error, ModelId};
 #[cfg(cuda_backend)]
-use infer_models::PromptImage;
+use infer_model_input::PromptImage;
 #[cfg(cuda_backend)]
 use std::env::args;
 #[cfg(cuda_backend)]

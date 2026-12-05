@@ -3,16 +3,13 @@
 //! URL/network/decode work belongs to the service input layer; this module owns only the
 //! provider-declared model geometry and the deterministic preprocessors that turn RGB8 media
 //! into prompt-aligned patches.
-use crate::PackageSource;
-use crate::input::image::ImageProcessor;
-use crate::input::prompt::{prepare, prepare_preprocessed_video, prepare_shared, prepare_video};
-use crate::input::text::TextAssets;
-use crate::input::video::VideoProcessor;
-use infer_core::{Error, ModelId, Result};
+use crate::image::ImageProcessor;
+use crate::prompt::{prepare, prepare_preprocessed_video, prepare_shared, prepare_video};
+use crate::text::TextAssets;
+use crate::video::VideoProcessor;
+use infer_core::{Error, Result};
 use infer_ir::Modality;
 use infer_spi::ImportedModel;
-use std::path::Path;
-use std::sync::Arc;
 
 /// Images are unrestricted by default; an explicit per-prompt limit is still honored.
 const DEFAULT_IMAGE_LIMIT: usize = usize::MAX;
@@ -73,44 +70,18 @@ pub struct MultimodalAssets {
     pub video: Option<VideoProcessor>,
 }
 impl MultimodalAssets {
-    /// Open the multimodal metadata for `root`, or `None` when the package declares no media.
-    ///
-    /// # Errors
-    /// Rejects malformed/oversized config or preprocessor files and unsupported modalities.
-    pub fn open(root: &Path) -> Result<Option<Arc<Self>>> {
-        let source = PackageSource::open(root)?;
-        Self::from_source(&source)
-    }
-
-    /// Open the multimodal metadata from an already-read package source.
-    ///
-    /// # Errors
-    /// Rejects malformed/oversized config or preprocessor files and unsupported modalities.
-    pub fn from_source(source: &PackageSource) -> Result<Option<Arc<Self>>> {
-        let config = source.require_config()?;
-        let registry = crate::default_registry();
-        let provider = registry.resolve(config)?;
-        let imported = provider.import(ModelId::ONE, config)?;
-        if imported.modalities.is_empty() {
-            return Ok(None);
-        }
-        let images = ImageProcessor::from_json(source.preprocessor_config()?)?;
-        let video = if imported
-            .modalities
-            .iter()
-            .any(|plan| plan.modality == Modality::Video)
-        {
-            Some(VideoProcessor::from_json(
-                source.video_preprocessor_config()?,
-            )?)
-        } else {
-            None
-        };
-        Ok(Some(Arc::new(Self {
+    /// Construct multimodal assets from imported model geometry and its preprocessors.
+    #[must_use]
+    pub const fn new(
+        imported: ImportedModel,
+        images: ImageProcessor,
+        video: Option<VideoProcessor>,
+    ) -> Self {
+        Self {
             imported,
             images,
             video,
-        })))
+        }
     }
 
     /// Preprocess images and expand their placeholders in `prompt`.

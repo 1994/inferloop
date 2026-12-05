@@ -452,7 +452,7 @@ fn pooled_verification_preserves_multimodal_rotary_position() -> Result<(), Box<
 fn failed_media_chunk_retains_its_device_source_until_the_fence() -> Result<(), Box<dyn Error>> {
     use crate::device::asynchronous::block_on;
     use infer_ir::{MediaItem, MediaPlan, Modality};
-    use infer_models::MediaLayout;
+    use infer_model_input::MediaLayout;
     use std::sync::Arc;
 
     let (mut executor, _, states) = media_position_fixture(0)?;

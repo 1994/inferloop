@@ -4,7 +4,7 @@
 
 整体排期与任务状态见 [路线图](../README.md) 的 S1、S2。本文维护本项设计与验收。性能对比的 release、配置、统计和证据规则沿用 [统一基线方案](../performance/baseline.md)，不另设一套门槛。
 
-当前已实现 typed 工具历史、结果关联、`none/auto`、文本 SSE，以及 JSON 与 function/parameter 两种方言的增量输出。`--max-model-len`、输出与序列 cap 及有效配置读回已有共同解析路径。`infer-agent` 继续负责引擎诊断；外部工具由调用方执行。`required`、指定工具、`strict` schema 与禁止并行调用使用 llguidance 1.9.1；不支持的 schema 与推测组合显式拒绝。编译 grammar 和 tokenizer trie 按模型缓存，请求独占 matcher 随 CPU 输出任务移交，正常逐 token 路径不加共享锁；未请求约束时保留 backend greedy 快速路径。
+当前已实现 typed 工具历史、结果关联、`none/auto`、文本 SSE，以及 JSON 与 function/parameter 两种方言的增量输出。`--max-model-len`、输出与序列 cap 及有效配置读回已有共同解析路径。`infer-diagnose` 继续负责引擎诊断；外部工具由调用方执行。`required`、指定工具、`strict` schema 与禁止并行调用使用 llguidance 1.9.1；不支持的 schema 与推测组合显式拒绝。编译 grammar 和 tokenizer trie 按模型缓存，请求独占 matcher 随 CPU 输出任务移交，正常逐 token 路径不加共享锁；未请求约束时保留 backend greedy 快速路径。
 
 外部源码以 vLLM `v0.31.0`（`db9527a46873454610df6dbedf79a36d6bf1a7f6`）、SGLang `59eb71a831f6b87babc2400737c7faabed5ee01c` 为调研参照。`latest` 文档用于理解能力范围；实施和验收固定实际参考版本。这些实现提供机制与反例，不决定本项目的参数集合和默认值。
 
@@ -20,8 +20,8 @@
 
 | 范围 | 已有实现 | 需要补齐 |
 |---|---|---|
-| Agent 控制面 | [infer-agent](../../architecture/agent.md) 提供 JSON-RPC 诊断、控制和实验 | 不承担模型生成内容的解析；不能把模型输出直接分发到 `AgentDispatcher::register` |
-| 工具提示词 | [TextAssets / ChatOptions](../../../crates/model/package/src/input/text.rs) 编码工具定义、typed assistant 调用历史及关联结果；模板绑定输出方言 | 后续方言需补真实模板、tokenizer 与输出样本 |
+| 诊断控制面 | [infer-diagnose](../../architecture/agent.md) 提供 JSON-RPC 诊断、控制和实验 | 不承担模型生成内容的解析；不能把模型输出直接分发到 `AgentDispatcher::register` |
+| 工具提示词 | [TextAssets / ChatOptions](../../../crates/model/input/src/text.rs) 编码工具定义、typed assistant 调用历史及关联结果；模板绑定输出方言 | 后续方言需补真实模板、tokenizer 与输出样本 |
 | OpenAI 请求 | [GenerationRequest](../../../crates/service/frontdoor/src/http/openai/request.rs) 支持文本、nullable assistant content、工具历史、none/auto、required/named/strict、parallel=false 与 SSE；未知字段拒绝 | 更完整的 schema 及推测组合 |
 | OpenAI 输出 | [execution](../../../crates/service/frontdoor/src/http/openai/execution.rs) 与 [stream](../../../crates/service/frontdoor/src/http/openai/stream.rs) 共用 parser；支持 reasoning、tool_calls 与参数 deltas | 新方言或约束接入时复用当前事件契约 |
 | 结构化生成 | [IR FeaturePlan](../../../crates/foundation/ir/src/workload.rs) 有 grammar 元数据；Decision workload 用于评分/分类 | 工具约束通过独立 matcher 接入，通用 response_format 尚未开放；不能把 Decision 当作 JSON Schema 生成能力 |
@@ -70,7 +70,7 @@ parser 名称不能替代方言验证。同属 Qwen 的模型、模板可能使�
 
 tool parser 与 reasoning parser 都在 CPU，不绑定 CUDA。生成约束的规则与状态也独立于设备，mask 的实际应用可以在 GPU。已有诊断 Agent 保持其控制面职责；不为解析几个辅助类型新增一个独立 crate。
 
-当前 [StreamEvent](../../../crates/model/package/src/input/tool/types.rs) 契约为有序的 `Text`、`Reasoning`、`CallStart(index, name)`、`CallArguments(index, arguments)`、`CallEnd(index)`；`Call` 保留完整对象的兼容发布。parser 只接收新提交文本，HTTP 层分配 ID 并解释结束原因；不能修改已发布的前缀。实际提示词只渲染与编码一次，并将生成前缀是否已打开思考区传给两种响应路径，避免正文泄漏推理。方言、扫描与参数转换留在 package，parser 不引用 HTTP 或 backend。目标 tokenizer 的工具/思考标记均为非 special token，当前 skip-special 解码保留它们；新增 tokenizer 需重新核对标记身份。
+当前 [StreamEvent](../../../crates/model/input/src/tool/types.rs) 契约为有序的 `Text`、`Reasoning`、`CallStart(index, name)`、`CallArguments(index, arguments)`、`CallEnd(index)`；`Call` 保留完整对象的兼容发布。parser 只接收新提交文本，HTTP 层分配 ID 并解释结束原因；不能修改已发布的前缀。实际提示词只渲染与编码一次，并将生成前缀是否已打开思考区传给两种响应路径，避免正文泄漏推理。方言、扫描与参数转换留在 package，parser 不引用 HTTP 或 backend。目标 tokenizer 的工具/思考标记均为非 special token，当前 skip-special 解码保留它们；新增 tokenizer 需重新核对标记身份。
 
 共享不可变工具 schema、模板和已编译约束；detokenizer、parser、grammar matcher、调用 index 与发送游标均归单个请求所有。串行处理同一请求的片段，不同请求可由有界 CPU 池并行；保留现有取消、内存预算和背压。reasoning 与 tool 区域通过统一 span 所有权区分，避免两个 parser 重复消费同一标记。
 

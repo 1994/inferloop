@@ -1,29 +1,19 @@
-//! HF packages, metadata preflight, bounded weight loading, and text assets.
-//! Device allocation and execution remain owned by independent backends.
+//! HF/GGUF/MLX packages, metadata preflight, bounded weight loading, and model provider registry.
+//!
+//! Runtime input preparation (tokenization, chat templates, tool parsing, constraints, and media
+//! preprocessors) lives in `infer-model-input`.
+mod assets;
 mod constants;
 mod generation;
-mod input;
 mod providers;
 mod storage;
 mod workload;
 
-pub use generation::{GenerationDefaults, ResolvedGeneration, SamplingOverrides};
-pub use input::constraint::{CONSTRAINT_REQUEST_BYTES, ToolConstraints};
-pub use input::image::{ImageProcessor, PreprocessedImage, RgbImage, SharedPreprocessedImage};
-pub use input::multimodal::{MediaLimits, MultimodalAssets};
-pub use input::prompt::{
-    ExpandedPrompt, MediaLayout, MediaSpan, PreparedPrompt, PromptImage, RawImage,
-    SharedPreparedPrompt, VisualPlacement, expand_placeholders, image_token_counts, media_layout,
-    media_plan_layout, place_visual_embeddings, placeholders, prepare, prepare_image_geometry,
-    prepare_preprocessed_video, prepare_shared, prepare_video, require_encoder, visual_tokens,
+pub use assets::{
+    generation_defaults_from_source, multimodal_assets_from_source, open_generation_defaults,
+    open_generation_defaults_with, open_multimodal_assets, open_text_assets, open_text_assets_with,
+    text_assets_from_source,
 };
-pub use input::text::{ChatMessage, ChatOptions, TextAssets, TextStreamDecoder};
-pub use input::tool::{
-    OutputStreamParser, ParsedOutput, ParsedToolCall, StreamEvent, ToolCall, ToolDialect, assemble,
-    parse as parse_model_output, parse_with as parse_model_output_with,
-};
-pub use input::video::{PreprocessedVideo, RawVideo, VideoPlan, VideoProcessor};
-pub use input::{mrope, vision};
 pub use providers::dflash2::{
     ARCHITECTURE as DFLASH2_ARCHITECTURE, DFlash2Config, DFlash2DraftConfig, DraftGeometry,
     DraftQuote, check_declared_architecture,

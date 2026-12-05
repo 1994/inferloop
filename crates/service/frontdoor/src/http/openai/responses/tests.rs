@@ -30,10 +30,10 @@ use tower::ServiceExt;
 use crate::http::tests::support;
 use crate::{FrontdoorServer, RuntimeHandle};
 
-fn fixture_with(config: RuntimeConfig) -> (RuntimeHandle, Arc<infer_models::TextAssets>) {
+fn fixture_with(config: RuntimeConfig) -> (RuntimeHandle, Arc<infer_model_input::TextAssets>) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
     let model = support::model(ModelId::ONE);
-    let assets = Arc::new(infer_models::TextAssets::open(root, model.max_sequence).unwrap());
+    let assets = Arc::new(infer_models::open_text_assets(root, model.max_sequence).unwrap());
     let mut kernels = KernelRegistry::default();
     kernels.register(&support::DeclaredKernels).unwrap();
     let engine = Engine::new(
@@ -47,12 +47,12 @@ fn fixture_with(config: RuntimeConfig) -> (RuntimeHandle, Arc<infer_models::Text
     (RuntimeHandle::start(engine).unwrap(), assets)
 }
 
-fn fixture() -> (RuntimeHandle, Arc<infer_models::TextAssets>) {
+fn fixture() -> (RuntimeHandle, Arc<infer_model_input::TextAssets>) {
     fixture_with(RuntimeConfig::default())
 }
 
 /// Copy the fixture package with a byte-level decoder so the streamed route is available.
-fn streaming_fixture() -> (RuntimeHandle, Arc<infer_models::TextAssets>) {
+fn streaming_fixture() -> (RuntimeHandle, Arc<infer_model_input::TextAssets>) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
     let package = temp_dir().join(format!(
@@ -80,7 +80,7 @@ fn streaming_fixture() -> (RuntimeHandle, Arc<infer_models::TextAssets>) {
     )
     .unwrap();
     let model = support::model(ModelId::ONE);
-    let assets = Arc::new(infer_models::TextAssets::open(&package, model.max_sequence).unwrap());
+    let assets = Arc::new(infer_models::open_text_assets(&package, model.max_sequence).unwrap());
     assert!(assets.supports_streaming_decode());
     let mut kernels = KernelRegistry::default();
     kernels.register(&support::DeclaredKernels).unwrap();

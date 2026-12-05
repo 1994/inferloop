@@ -21,7 +21,7 @@ const FIRST_LABEL_TOKEN: usize = 6;
 
 /// A copy of the fixture package whose words include the option letters and whose reply prompt
 /// ends at a word boundary, with a backend whose logits peak at `peak`.
-fn labelled(peak: usize) -> (RuntimeHandle, Arc<infer_models::TextAssets>) {
+fn labelled(peak: usize) -> (RuntimeHandle, Arc<infer_model_input::TextAssets>) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
     let package = temp_dir().join(format!(
@@ -61,7 +61,7 @@ fn labelled(peak: usize) -> (RuntimeHandle, Arc<infer_models::TextAssets>) {
     )
     .unwrap();
     let model = support::model(ModelId::ONE);
-    let assets = Arc::new(infer_models::TextAssets::open(&package, model.max_sequence).unwrap());
+    let assets = Arc::new(infer_models::open_text_assets(&package, model.max_sequence).unwrap());
     let mut kernels = KernelRegistry::default();
     kernels.register(&support::DeclaredKernels).unwrap();
     let engine = Engine::new(

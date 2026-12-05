@@ -34,7 +34,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         loading::{LoadOptions, LoadedModel},
     };
     use infer_core::{Error, ModelId};
-    use infer_models::{ImageProcessor, TextAssets, VideoProcessor};
+    use infer_model_input::{ImageProcessor, VideoProcessor};
 
     let (root, budget) = arguments()?;
     enable_default()?;
@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         return Err(Error::unsupported("package declares no vision encoder").into());
     }
     let hidden = loaded.model().hidden_size;
-    let assets = TextAssets::open(&root, 4096)?;
+    let assets = infer_models::open_text_assets(&root, 4096)?;
     let images = ImageProcessor::from_json(
         &read(Path::new(&root).join("preprocessor_config.json"))
             .map_err(|error| Error::invalid(error.to_string()))?,
@@ -116,12 +116,12 @@ fn arguments() -> Result<(String, usize), Box<dyn StdError>> {
 fn multi_image_case(
     program: &mut DeviceProgram,
     loaded: &LoadingLoadedModel,
-    assets: &infer_models::TextAssets,
-    processor: &infer_models::ImageProcessor,
+    assets: &infer_model_input::TextAssets,
+    processor: &infer_model_input::ImageProcessor,
     budget: usize,
 ) -> Result<(serde_json::Value, f32), Box<dyn StdError>> {
     use infer_ir::Modality;
-    use infer_models::{ChatMessage, ChatOptions, prepare};
+    use infer_model_input::{ChatMessage, ChatOptions, prepare};
 
     let text = "<|vision_start|><|image_pad|><|vision_end|>\
                 <|vision_start|><|image_pad|><|vision_end|>\
@@ -176,13 +176,13 @@ fn multi_image_case(
 fn video_case(
     program: &mut DeviceProgram,
     loaded: &LoadingLoadedModel,
-    assets: &infer_models::TextAssets,
-    processor: &infer_models::VideoProcessor,
+    assets: &infer_model_input::TextAssets,
+    processor: &infer_model_input::VideoProcessor,
     budget: usize,
 ) -> Result<(serde_json::Value, f32), Box<dyn StdError>> {
     use infer_core::Error;
     use infer_ir::Modality;
-    use infer_models::{ChatMessage, ChatOptions, prepare_video};
+    use infer_model_input::{ChatMessage, ChatOptions, prepare_video};
 
     let text = "<|vision_start|><|video_pad|><|vision_end|>Describe the motion in this clip.";
     let prompt = assets.render_chat(&[ChatMessage::new("user", text)], &ChatOptions::default())?;
@@ -238,7 +238,7 @@ fn video_case(
 /// One completed run: its prompt, logits, greedy tokens and prefill time.
 #[cfg(cuda_backend)]
 struct Run {
-    prepared: infer_models::PreparedPrompt,
+    prepared: infer_model_input::PreparedPrompt,
     logits: Vec<f32>,
     tokens: Vec<u32>,
     millis: f64,
@@ -249,7 +249,7 @@ struct Run {
 fn run(
     program: &mut DeviceProgram,
     loaded: &LoadingLoadedModel,
-    prepared: &infer_models::PreparedPrompt,
+    prepared: &infer_model_input::PreparedPrompt,
     modality: &infer_ir::Modality,
     budget: usize,
 ) -> Result<Run, Box<dyn StdError>> {
@@ -287,7 +287,7 @@ fn run(
 
 /// Number of prompt positions the prepared media occupies.
 #[cfg(cuda_backend)]
-fn media_tokens(prepared: &infer_models::PreparedPrompt) -> usize {
+fn media_tokens(prepared: &infer_model_input::PreparedPrompt) -> usize {
     prepared.spans.iter().map(Range::len).sum()
 }
 
@@ -308,7 +308,7 @@ fn logit_shift(left: &[f32], right: &[f32]) -> Result<f32, Box<dyn StdError>> {
 
 /// Deterministic RGB8 test image: a vertical or horizontal gradient.
 #[cfg(cuda_backend)]
-fn synthetic_image(kind: u8) -> infer_models::RawImage {
+fn synthetic_image(kind: u8) -> infer_model_input::RawImage {
     /// Height of the synthetic test image, above the processor's patch floor.
     const HEIGHT: usize = 60;
     /// Width of the synthetic test image.
@@ -329,7 +329,7 @@ fn synthetic_image(kind: u8) -> infer_models::RawImage {
             pixels[slot + 2] = blue;
         }
     }
-    infer_models::RawImage {
+    infer_model_input::RawImage {
         height: HEIGHT,
         width: WIDTH,
         pixels,
@@ -338,7 +338,7 @@ fn synthetic_image(kind: u8) -> infer_models::RawImage {
 
 /// A moving stripe: the frame index changes the stripe position and the background.
 #[cfg(cuda_backend)]
-fn synthetic_video() -> infer_models::RawVideo {
+fn synthetic_video() -> infer_model_input::RawVideo {
     /// Frames decoded from the synthetic clip.
     const FRAMES: usize = 8;
     /// Height of the synthetic test clip.
@@ -364,14 +364,14 @@ fn synthetic_video() -> infer_models::RawVideo {
                         u8::try_from((x * 255 / WIDTH + frame * 10) % 256).unwrap_or(0);
                 }
             }
-            infer_models::RgbImage {
+            infer_model_input::RgbImage {
                 height: HEIGHT,
                 width: WIDTH,
                 pixels,
             }
         })
         .collect();
-    infer_models::RawVideo { fps: FPS, frames }
+    infer_model_input::RawVideo { fps: FPS, frames }
 }
 
 #[cfg(not(cuda_backend))]

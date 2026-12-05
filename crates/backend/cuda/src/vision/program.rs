@@ -22,13 +22,13 @@ use infer_cuda_kernels::contract::{
 };
 use infer_cuda_kernels::runtime::Allocation;
 use infer_cuda_kernels::runtime::bf16;
-use infer_models::vision::PositionTaps;
-use infer_models::vision::head_dim;
-use infer_models::vision::merge_unit;
-use infer_models::vision::merged_width;
-use infer_models::vision::position_ids;
-use infer_models::vision::rope_frequencies;
-use infer_models::vision::row_tile;
+use infer_model_input::vision::PositionTaps;
+use infer_model_input::vision::head_dim;
+use infer_model_input::vision::merge_unit;
+use infer_model_input::vision::merged_width;
+use infer_model_input::vision::position_ids;
+use infer_model_input::vision::rope_frequencies;
+use infer_model_input::vision::row_tile;
 use infer_spi::ModalityEncoder;
 use std::env::var;
 
@@ -69,7 +69,7 @@ pub fn patch_width(encoder: &ModalityEncoder) -> Result<usize> {
 /// Patch-embed flattened patches and add the gathered position embeddings.
 ///
 /// `positions` may be empty, in which case only the projection runs; otherwise it must hold
-/// `patch_count × hidden_size` values from `infer_models::vision::gather_positions`.
+/// `patch_count × hidden_size` values from `infer_model_input::vision::gather_positions`.
 ///
 /// # Errors
 /// Rejects patch or position input that disagrees with the declared geometry, or failed CUDA

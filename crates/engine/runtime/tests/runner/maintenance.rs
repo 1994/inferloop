@@ -116,14 +116,13 @@ impl BackendProvider for MaintainedBackend {
         }
         Ok(())
     }
-    fn reserve_state_for(
+    fn reserve_state(
         &mut self,
         state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
+        request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
         self.observed.record_owner(self.caller)?;
-        self.inner.reserve_state_for(state, capacity, readout)?;
+        self.inner.reserve_state(state, request)?;
         self.observed.owned.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -209,6 +208,7 @@ impl Fixture {
                 state: StateId::ONE,
                 capacity: 16,
                 readout: OutputReadout::Full,
+                media: None,
             })?;
         while reserve.poll()?.is_none() {
             wait(deadline)?;

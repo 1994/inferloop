@@ -363,46 +363,28 @@ impl BackendProvider for ProtocolBackend {
     fn supports_multimodal(&self) -> bool {
         self.multimodal
     }
-    fn reserve_state_for_media(
-        &mut self,
-        state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
-        _media: &infer_ir::MediaPlan,
-    ) -> Result<()> {
-        self.media_reservations.fetch_add(1, Ordering::Relaxed);
-        self.reserve_state_for(state, capacity, readout)
-    }
-    fn state_reservation_bytes_for(
+    fn state_reservation_bytes(
         &self,
-        capacity: usize,
-        _readout: OutputReadout,
+        request: infer_spi::StateReservation<'_>,
     ) -> Result<Option<u64>> {
-        if let Some((normal, _)) = self.quote_prices {
+        if let Some((normal, media)) = self.quote_prices {
+            if request.media.is_some() {
+                self.media_quotes.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(media));
+            }
             self.normal_quotes.fetch_add(1, Ordering::Relaxed);
             return Ok(Some(normal));
         }
-        self.state_reservation_bytes(capacity)
+        Ok(None)
     }
-    fn state_reservation_bytes_for_media(
-        &self,
-        capacity: usize,
-        readout: OutputReadout,
-        _media: &infer_ir::MediaPlan,
-    ) -> Result<Option<u64>> {
-        if let Some((_, media)) = self.quote_prices {
-            self.media_quotes.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(media));
-        }
-        self.state_reservation_bytes_for(capacity, readout)
-    }
-    fn prepare_state_reservation_for_media(
+    fn prepare_state_reservation(
         &mut self,
-        capacity: usize,
-        readout: OutputReadout,
+        request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
-        self.media_quotes.fetch_add(1, Ordering::Relaxed);
-        self.prepare_state_reservation(capacity, readout)
+        if request.media.is_some() {
+            self.media_quotes.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
     fn formats(&self) -> infer_ir::BackendFormats {
         infer_ir::BackendFormats::default()
@@ -498,12 +480,14 @@ impl BackendProvider for ProtocolBackend {
         let _ = reply.send(infer_spi::execute_resource(self, command));
         Ok(ticket)
     }
-    fn reserve_state_for(
+    fn reserve_state(
         &mut self,
         state: StateId,
-        _tokens: usize,
-        _readout: OutputReadout,
+        request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
+        if request.media.is_some() {
+            self.media_reservations.fetch_add(1, Ordering::Relaxed);
+        }
         self.states.insert(
             state,
             State {

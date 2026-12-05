@@ -6,7 +6,7 @@ use infer_core::digest::lower_hex;
 use infer_core::{Error, MediaId, Result};
 use infer_ir::{MediaInput, MediaItem, MediaPixels, Modality, PleVision};
 use infer_media_input::{decode_data_uri, decode_rgb8};
-use infer_models::{TextAssets, vision::prepare_encoder_image};
+use infer_model_input::{TextAssets, vision::prepare_encoder_image};
 use sha2::{Digest, Sha256};
 
 /// Maximum decoded image bytes accepted per inline `data:` URI (32 MiB).

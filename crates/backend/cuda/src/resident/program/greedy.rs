@@ -11,7 +11,7 @@ use crate::tuning::greedy::select;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::runtime::Allocation;
 use infer_cuda_kernels::runtime::Graph;
-use infer_models::mrope::ROTARY_AXES;
+use infer_model_input::mrope::ROTARY_AXES;
 #[cfg(test)]
 use std::env::var;
 

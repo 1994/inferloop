@@ -4,7 +4,7 @@ use crate::constants::TEXT_STAGING_OVERHEAD_BYTES;
 use crate::media::MediaRequest;
 use infer_core::{Error, Result};
 use infer_ir::Modality;
-use infer_models::{ChatMessage, ToolCall};
+use infer_model_input::{ChatMessage, ToolCall};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::result::Result as StdResult;
@@ -43,12 +43,12 @@ pub(super) enum ToolPolicy {
         declared: BTreeSet<String>,
         /// The declared tools as the chat template expects them.
         template: OpaqueJson,
-        constraint: Option<infer_models::ToolConstraints>,
+        constraint: Option<infer_model_input::ToolConstraints>,
     },
 }
 
 impl ToolPolicy {
-    pub(super) fn constraint(&self) -> Option<infer_models::ToolConstraints> {
+    pub(super) fn constraint(&self) -> Option<infer_model_input::ToolConstraints> {
         match self {
             Self::Disabled => None,
             Self::Auto { constraint, .. } => constraint.clone(),
@@ -252,7 +252,7 @@ impl GenerationRequest {
             || declared_tools
                 .iter()
                 .any(|tool| tool.function.strict == Some(true));
-        let constraint = constrained.then(|| infer_models::ToolConstraints {
+        let constraint = constrained.then(|| infer_model_input::ToolConstraints {
             tools: template.clone(),
             required,
             named: selected,

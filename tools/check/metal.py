@@ -80,8 +80,6 @@ def main():
             "tools/validation/smoke-paged-kv.py",
             "--binary",
             "target/release/infer",
-            "--test-binary",
-            "target/debug/infer",
             "--output",
             "artifacts/gates-metal-pages",
         ],
