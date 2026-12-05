@@ -87,7 +87,8 @@ pub fn execute(
         | TensorOp::HeadClip { .. }
         | TensorOp::UnitNorm { .. }
         | TensorOp::GatedUpdate
-        | TensorOp::Softcap { .. } => mixing_execute(op, inputs, state, position),
+        | TensorOp::Softcap { .. }
+        | TensorOp::SoftcapGlu { .. } => mixing_execute(op, inputs, state, position),
         TensorOp::MoeRoute { .. }
         | TensorOp::ExpertLinear { .. }
         | TensorOp::MoeCombine { .. }

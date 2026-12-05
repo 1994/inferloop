@@ -41,8 +41,9 @@ const LANE_ATTENTION_THREADS: u32 = 1024;
 /// (row, head); wider blocks would leave most groups idle on short prefixes.
 const PROMPT_ATTENTION_THREADS: u32 = 256;
 /// Every entry of the module.
-const ENTRIES: [&str; 13] = [
+const ENTRIES: [&str; 14] = [
     "inkling_split_columns",
+    "inkling_softcap_glu",
     "inkling_gated_update",
     "inkling_softcap",
     "inkling_subtract",
@@ -371,6 +372,41 @@ impl BlockResidual for TileBlockResidual {
     /// `x - tanh(forget) * x + tanh(gain) * message`, elementwise.
     /// # Errors
     /// Rejects mismatched lengths.
+    fn softcap_glu(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        run: usize,
+        [gate_cap, up_cap]: [f32; 2],
+    ) -> Result<()> {
+        if run == 0
+            || x.len() != out.len() * 2
+            || !out.len().is_multiple_of(run)
+            || ![gate_cap, up_cap]
+                .iter()
+                .all(|cap| cap.is_finite() && *cap > 0.0)
+        {
+            return Err(Error::invalid("softcapped GLU operands"));
+        }
+        recording.retain(out);
+        recording.retain(x);
+        let arguments = vec![
+            Argument::buffer(out),
+            Argument::buffer(x),
+            Argument::I32(index(out.len())?),
+            Argument::I32(index(run)?),
+            Argument::F32(gate_cap),
+            Argument::F32(up_cap),
+        ];
+        self.record(
+            recording,
+            "inkling_softcap_glu",
+            (grid(out.len(), unit(THREADS))?, THREADS),
+            arguments,
+        )
+    }
+
     fn gated_update(
         &self,
         recording: &Recording<'_>,

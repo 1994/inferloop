@@ -62,6 +62,11 @@ impl<'a> Capture<'a> {
         let input = |index: usize| self.input_buffer(node.inputs[index]);
         match node.op {
             TensorOp::Softcap { cap } => kernels.softcap(self.scope, out, input(0)?, cap),
+            TensorOp::SoftcapGlu {
+                gate_cap,
+                up_cap,
+                run,
+            } => kernels.softcap_glu(self.scope, out, input(0)?, run, [gate_cap, up_cap]),
             TensorOp::Subtract => kernels.subtract(self.scope, out, input(0)?, input(1)?),
             TensorOp::Concat => {
                 kernels.concat(self.scope, out, input(0)?, input(1)?, self.slot_rows())

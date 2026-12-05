@@ -141,3 +141,8 @@ D2 续（2026-12-05）：NVFP4 expert GEMV 受解码指令数限制（每个 E2M
 多行共享输入、更宽读取都不再提速。改为字节置换查表：E2M1 的 float 位模式低 16 位全为 0，高两字节各用一次
 `prmt` 同时查 4 个 code，再并入符号位，解码精确且每值约 3 条指令。`expert_nvfp4` 17.9 → 15.6 µs/次
 （每 token 1.57 → 1.37 ms），HF TPOT 8.17 → 7.98 ms。
+
+D3 续（2026-12-05）：expert 的 softcap SwiGLU 原是 split（两次 launch）、两次 softcap、sigmoid、两次乘法共
+7 个小 kernel。IR 新增 `SoftcapGlu { gate_cap, up_cap, run }`，直接按 gate/up 的存储顺序（`run` 个 gate 后接
+`run` 个 up；交错为 1）读 w13 的输出，一个 kernel、同样的运算顺序；参考实现由原 softcap、sigmoid 组合而来。
+每 token 少约 290 次 launch：HF TPOT 7.95 → 7.73 ms，GGUF 8.13 → 7.94 ms，TTFT 约快 2 ms。

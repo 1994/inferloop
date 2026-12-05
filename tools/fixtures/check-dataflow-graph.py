@@ -177,6 +177,12 @@ class Graph:
             return [torch.sigmoid(x[0])]
         if name == "Softcap":
             return [torch.tanh(x[0] / fields["cap"]) * fields["cap"]]
+        if name == "SoftcapGlu":
+            pairs = x[0].view(-1, 2, fields["run"])
+            gate, up = pairs[:, 0].flatten(), pairs[:, 1].flatten()
+            capped_gate = torch.tanh(gate / fields["gate_cap"]) * fields["gate_cap"]
+            capped_up = torch.tanh(up / fields["up_cap"]) * fields["up_cap"]
+            return [capped_gate * torch.sigmoid(gate) * capped_up]
         if name == "Concat":
             return [torch.cat(x)]
         if name == "Split":

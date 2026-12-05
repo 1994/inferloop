@@ -169,6 +169,15 @@ pub enum TensorOp {
     Softcap {
         cap: f32,
     },
+    /// The softcapped gated linear unit of one gate-and-up projection output: per output `p`,
+    /// `softcap(g, gate_cap) * sigmoid(g) * softcap(u, up_cap)`, rounded after each operation in
+    /// that order. The input stores `run` gate values, then their `run` up values, repeatedly
+    /// (`run = 1` interleaves the pairs); the output has half the input's values.
+    SoftcapGlu {
+        gate_cap: f32,
+        up_cap: f32,
+        run: usize,
+    },
     /// Adds per-token media feature `index` (for example a vision deepstack level) to a lane
     /// whose embedding came from media; every other lane passes through unchanged.
     MediaFeature {
@@ -193,6 +202,7 @@ impl TensorOp {
             Self::HeadClip { .. } => O::HeadClip,
             Self::UnitNorm { .. } => O::UnitNorm,
             Self::Softcap { .. } => O::Softcap,
+            Self::SoftcapGlu { .. } => O::SoftcapGlu,
             Self::Concat => O::Concat,
             Self::Subtract => O::Subtract,
             Self::GatedUpdate => O::GatedUpdate,

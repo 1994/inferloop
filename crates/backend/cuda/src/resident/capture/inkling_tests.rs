@@ -246,6 +246,39 @@ fn head_clip_reads_each_rows_position() -> Result<()> {
     Ok(())
 }
 
+/// The softcapped gated linear unit over interleaved pairs and over runs of seven gates, three
+/// rows of 8 heads each.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn softcapped_glu_matches_the_reference() -> Result<()> {
+    let bench = Bench::new()?;
+    let caps = [10.0, 30.0];
+    for run in [1, 7] {
+        let pairs = 3 * 8 * run * 4;
+        let x = values(2 * pairs, 60 + run, 25.0);
+        let xs = bench.f32s(x.clone())?;
+        let out = bench.f32s(vec![f32::NAN; pairs])?;
+        bench.run(|scope| {
+            bench
+                .kernels
+                .block_residual
+                .softcap_glu(scope, buffer(&out)?, buffer(&xs)?, run, caps)
+                .map_err(error)
+        })?;
+        let op = TensorOp::SoftcapGlu {
+            gate_cap: caps[0],
+            up_cap: caps[1],
+            run,
+        };
+        close(
+            &bench.read(&out)?,
+            &reference(&op, &[&x], 0)?,
+            &format!("softcapped GLU run {run}"),
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a CUDA device"]
 fn depth_mix_and_sigmoid_routing_match_the_references() -> Result<()> {
