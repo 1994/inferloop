@@ -17,7 +17,7 @@ from fa4 import rebuild_f16
 REPO = Path(__file__).resolve().parents[2]
 ROOT = REPO / "crates/backend/cuda/kernels"
 CATALOG = Path(__file__).with_name("kernels.json")
-# Frozen pre-existing SM120-only artifacts tracked by docs/plans/engineering/portable-cuda-targets.md.
+# Frozen pre-existing SM120-only artifacts tracked by portable-cuda-targets.md.
 # This set may only shrink: every new or updated PTX kernel must target the lowest compute
 # capability required by its instructions (sm_75 / sm_80 / sm_90), never sm_120.
 LEGACY_SM120_KERNELS = frozenset(
@@ -117,7 +117,8 @@ def verify(entry, generated=None):
     )
     require(
         entry["target"] != "sm_120" or entry["name"] in LEGACY_SM120_KERNELS,
-        f"PTX kernel {entry['name']} targets sm_120; compile for the lowest required compute capability (sm_75/sm_80/sm_90) instead",
+        f"PTX kernel {entry['name']} targets sm_120; compile for the lowest required "
+        "compute capability (sm_75/sm_80/sm_90) instead",
     )
     text = ptx.read_text()
     require(
