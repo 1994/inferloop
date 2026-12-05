@@ -1,7 +1,7 @@
 //! Behavior every [`ResponseStore`] must show.
 use crate::expect::{assert_code, check, fresh_id};
 use infer_core::{ErrorCode, RequestId, Result};
-use infer_spi::{
+use infer_service_spi::{
     IncompleteReason, RESPONSES_PAYLOAD_VERSION, ResponseError, ResponseEvent, ResponseId,
     ResponseStatus, ResponseStore, ResponseUsage, StoredResponse, WriteCondition,
 };

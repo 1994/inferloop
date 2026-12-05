@@ -1,7 +1,7 @@
 use super::*;
 use crate::default_registry;
-use crate::image::ImageProcessor;
-use crate::image::RgbImage;
+use crate::input::image::ImageProcessor;
+use crate::input::image::RgbImage;
 use crate::input::text::TextAssets;
 use infer_core::ModelId;
 use infer_ir::{MediaItem, PositionSpec};

@@ -2,7 +2,7 @@
 use crate::database::{SqlDatabase, SqlRow, SqlTransaction, SqlValue};
 use crate::schema::{Statements, meta_table, migrations};
 use infer_core::{Error, ErrorCode, Result};
-use infer_spi::{
+use infer_service_spi::{
     LogRecord, Precondition, PutOutcome, Record, RecordCapabilities, RecordFuture, RecordKey,
     RecordState, RecordStore, RecordWrite, Retention, UnixMillis, Version,
 };

@@ -2,7 +2,8 @@
 //! for checks that read the file outside Rust.
 use infer_core::ModelId;
 use infer_models::ValueTransform;
-use infer_models::{GgufPackage, default_registry};
+use infer_models::default_registry;
+use infer_models::gguf::GgufPackage;
 use serde_json::{Map, Value, json};
 use std::env::args;
 use std::error::Error;

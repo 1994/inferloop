@@ -1,14 +1,19 @@
-//! Backend-independent sealed batches, handle transport, and metadata ownership.
+//! Backend-independent sealed batches, handle transport, metadata ownership, and pool protocols.
 mod batches;
 pub(crate) mod constants;
-pub use batches::{BatchArena, BatchLease};
-pub use rtrb::{Consumer, Producer, RingBuffer};
+mod descriptor;
+mod pool_demand;
+mod room;
+mod slots;
+#[cfg(test)]
+mod tests;
 
 pub const MAX_SUBMISSION_BATCH: usize = 64;
 pub const SUBMISSION_ABI_VERSION: u32 = 1;
-mod descriptor;
-#[cfg(test)]
-mod tests;
+
+pub use batches::{BatchArena, BatchLease};
 pub use descriptor::{SubmissionDescriptor, WorkDescriptor};
-mod slots;
+pub use pool_demand::{LiveStates, PoolAction, PoolDemand, PoolFacts, PoolRetry, decide_pool};
+pub use room::{RoomFacts, RoomStep, next_room_step};
+pub use rtrb::{Consumer, Producer, RingBuffer};
 pub use slots::SubmissionSlots;

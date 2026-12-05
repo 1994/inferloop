@@ -11,7 +11,7 @@ use super::output::{
 use super::request::{PriorState, Spec};
 use infer_agentic::{DocumentMetadata, ResponseDocument, Retention};
 use infer_core::{Error, ErrorCode, RequestId, Result};
-use infer_spi::{
+use infer_service_spi::{
     IncompleteReason, ResponseError, ResponseId, ResponseStatus, ResponseUsage, StoredResponse,
 };
 use std::sync::Arc;

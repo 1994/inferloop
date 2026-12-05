@@ -11,7 +11,7 @@ use std::iter::repeat_n;
 use std::sync::Arc;
 
 /// Channels of the RGB images the processor accepts.
-pub(crate) const RGB_CHANNELS: usize = 3;
+pub const RGB_CHANNELS: usize = 3;
 /// Number of possible values in an 8-bit input channel.
 const BYTE_VALUES: usize = 256;
 /// Full scale of one 8-bit channel.
@@ -94,7 +94,7 @@ pub struct SharedPreprocessedImage {
 
 /// Per-channel normalization applied to a rescaled RGB value.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Normalization {
+pub struct Normalization {
     pub mean: [f32; RGB_CHANNELS],
     pub std: [f32; RGB_CHANNELS],
     pub rescale: f32,
@@ -121,7 +121,7 @@ impl Normalization {
 
 /// Patch layout of one visual sample: `groups` temporal groups of `temporal` frames each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PatchGrid {
+pub struct PatchGrid {
     /// Frames merged into one token along the temporal axis.
     pub temporal: usize,
     /// Patch rows after resizing.
@@ -145,7 +145,7 @@ pub(crate) struct PatchGrid {
 /// # Errors
 /// Rejects missing frames, frames that disagree with the grid or a grid that does not divide by
 /// the merge size.
-pub(crate) fn patchify<T: Copy + Into<f32>>(
+pub fn patchify<T: Copy + Into<f32>>(
     frames: &[&[T]],
     grid: PatchGrid,
     norm: &Normalization,

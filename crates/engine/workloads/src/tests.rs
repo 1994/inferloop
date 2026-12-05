@@ -1,4 +1,5 @@
 use infer_ir::{Pooling, Sampling};
+use infer_sampling::sample;
 
 use super::*;
 #[test]

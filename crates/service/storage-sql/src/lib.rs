@@ -1,6 +1,6 @@
 //! SQL record stores: the record semantics written once, and a dialect per database.
 //!
-//! [`SqlRecordStore`] implements [`infer_spi::RecordStore`] over any [`SqlDatabase`]; SQLite
+//! [`SqlRecordStore`] implements [`infer_service_spi::RecordStore`] over any [`SqlDatabase`]; SQLite
 //! ([`Sqlite`]) and PostgreSQL ([`Postgres`]) supply only a [`Dialect`] and statement execution.
 //! Another SQL database is one more implementation of [`SqlDatabase`] and [`SqlTransaction`],
 //! checked by the same conformance suites. [`register`] adds the `sqlite:` and `postgres://`

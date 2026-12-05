@@ -4,7 +4,7 @@
 //! `INFER_TEST_POSTGRES_URL=postgres://... cargo test -p infer-storage-sql -- --ignored`.
 //! They fail, rather than pass empty, when the variable is missing.
 use infer_core::{Error, ErrorCode, Result};
-use infer_spi::{RecordStore, ResponseStore};
+use infer_service_spi::{RecordStore, ResponseStore};
 use infer_storage::{RecordResponseStore, ResponseRetention};
 use infer_storage_conformance::{records, responses};
 use infer_storage_sql::{Postgres, SqlRecordStore, SqlRecordStoreConfig, Sqlite};
@@ -79,28 +79,28 @@ async fn sqlite_conforms() -> Result<()> {
 #[tokio::test]
 async fn sqlite_state_survives_reopening() -> Result<()> {
     let database = TempDatabase::new();
-    let id = infer_spi::ResponseId::new("resp_reopened")?;
-    let response = infer_spi::StoredResponse {
+    let id = infer_service_spi::ResponseId::new("resp_reopened")?;
+    let response = infer_service_spi::StoredResponse {
         id: id.clone(),
         request_id: infer_core::RequestId::new(3)?,
         model: "model".to_owned(),
         created_at: 1,
         completed_at: Some(2),
-        status: infer_spi::ResponseStatus::Completed,
+        status: infer_service_spi::ResponseStatus::Completed,
         incomplete: None,
         error: None,
         usage: None,
         previous_response_id: None,
         request_input: b"[]".to_vec(),
         response: b"{}".to_vec(),
-        payload_version: infer_spi::RESPONSES_PAYLOAD_VERSION,
+        payload_version: infer_service_spi::RESPONSES_PAYLOAD_VERSION,
     };
     {
         let store = responses_over(Arc::new(database.store().await?), None)?;
         store
-            .put(response.clone(), infer_spi::WriteCondition::Always)
+            .put(response.clone(), infer_service_spi::WriteCondition::Always)
             .await?;
-        let event = infer_spi::ResponseEvent {
+        let event = infer_service_spi::ResponseEvent {
             sequence: 1,
             payload: b"{}".to_vec(),
         };

@@ -24,7 +24,7 @@ use tokio::time::timeout;
 use tower::ServiceExt;
 
 use crate::constants::MAX_REQUEST_BODY_BYTES;
-use crate::{RuntimeHandle, router_with_text};
+use crate::{FrontdoorServer, RuntimeHandle};
 
 // The native HTTP module already mounts the shared protocol double; this module is a sibling
 // test and reuses it rather than loading the same file into the crate a second time.
@@ -187,7 +187,9 @@ async fn call(app: Router, path: &str, payload: Option<Value>) -> (StatusCode, V
 #[tokio::test]
 async fn completions_follow_the_served_model_and_report_usage() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (status, models) = call(app.clone(), "/v1/models", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(models["data"][0]["id"], "1");
@@ -243,7 +245,9 @@ async fn chat_stops_at_tokenizer_eos_without_changing_completion() {
     .unwrap();
     let (handle, _) = fixture();
     let assets = Arc::new(infer_models::TextAssets::open(&package, 4096).unwrap());
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (status, chat) = call(
         app.clone(),
         "/v1/chat/completions",
@@ -275,11 +279,15 @@ async fn chat_matches_native_template_and_ids_survive_router_rebuilds() {
     let messages = json!([{"role":"user","content":"hello world"}]);
     let native = json!({"id":100,"model":1,"messages":messages,
         "workload":{"Generate":{"max_new_tokens":3}}});
-    let app = router_with_text(handle.clone(), assets.clone());
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets.clone())
+        .into_router();
     let (status, expected) = call(app.clone(), "/native/v1/text", Some(native)).await;
     assert_eq!(status, StatusCode::OK);
     let payload = json!({"model":"1","messages":messages,"max_completion_tokens":3});
-    let rebuilt = router_with_text(handle.clone(), assets);
+    let rebuilt = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (a, b) = tokio::join!(
         call(app, "/v1/chat/completions", Some(payload.clone())),
         call(rebuilt, "/v1/chat/completions", Some(payload))
@@ -301,7 +309,9 @@ async fn chat_matches_native_template_and_ids_survive_router_rebuilds() {
 #[tokio::test]
 async fn chat_accepts_a_replayed_assistant_message_with_reasoning_content() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     // Second turn of a thinking conversation: the client echoes the assistant message it got
     // back, including the reasoning text this service published.
     let payload = json!({
@@ -321,7 +331,9 @@ async fn chat_accepts_a_replayed_assistant_message_with_reasoning_content() {
 #[tokio::test]
 async fn invalid_and_unsupported_requests_return_errors_without_admission() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload =
         json!({"model":"1","messages":[{"role":"user","content":"hello"}],"max_tokens":2});
     let cases = [
@@ -374,7 +386,9 @@ async fn an_explicit_output_budget_over_the_service_cap_is_a_parameter_error() {
     let inspection = handle.inspect().await.unwrap();
     assert_eq!(inspection.lengths.total, 8);
     assert_eq!(inspection.lengths.output_cap, 3);
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload = json!({
         "model":"1", "messages":[{"role":"user","content":"hello"}], "max_completion_tokens":4
     });
@@ -398,7 +412,9 @@ async fn prompt_plus_output_over_the_total_context_is_rejected_after_tokenizatio
         max_model_len: Some(8),
         ..Default::default()
     });
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     // Six encoded prompt tokens plus a three-token budget exceeds the eight-token total.
     let payload = json!({
         "model":"1",
@@ -425,7 +441,9 @@ async fn prompt_plus_output_over_the_total_context_is_rejected_after_tokenizatio
 #[tokio::test]
 async fn malformed_and_oversized_bodies_use_the_compatibility_error_envelope() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     for (path, body, expected) in [
         ("/v1/chat/completions", "{".into(), StatusCode::BAD_REQUEST),
         (
@@ -457,7 +475,9 @@ async fn malformed_and_oversized_bodies_use_the_compatibility_error_envelope() {
 #[tokio::test]
 async fn large_inline_image_reaches_media_validation() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let url = format!(
         "data:image/png;base64,{}",
         "A".repeat(MAX_REQUEST_BODY_BYTES)
@@ -483,7 +503,9 @@ async fn the_served_name_addresses_the_deployment() {
         served_model_name: Some("qwen3-8-27b".into()),
         ..Default::default()
     });
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (status, models) = call(app.clone(), "/v1/models", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(models["data"][0]["id"], "qwen3-8-27b");
@@ -509,7 +531,9 @@ async fn the_served_name_addresses_the_deployment() {
 #[tokio::test]
 async fn streaming_completions_agree_with_the_complete_reply() {
     let (handle, assets) = streaming_fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload = json!({
         "model":"1", "prompt":"hello world system assistant token8 token13", "max_tokens":5
     });
@@ -542,7 +566,9 @@ async fn streaming_completions_agree_with_the_complete_reply() {
 #[tokio::test]
 async fn streaming_chat_publishes_role_content_and_finish_in_order() {
     let (handle, assets) = streaming_fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload = json!({
         "model":"1", "messages":[{"role":"user","content":"hello"}],
         "max_completion_tokens":4, "stream":true
@@ -574,7 +600,9 @@ async fn streaming_chat_publishes_role_content_and_finish_in_order() {
 #[tokio::test]
 async fn a_streamed_reply_reports_usage_only_when_asked() {
     let (handle, assets) = streaming_fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let base = json!({
         "model":"1", "messages":[{"role":"user","content":"hello"}],
         "max_completion_tokens":2, "stream":true
@@ -606,7 +634,9 @@ async fn a_streamed_reply_reports_usage_only_when_asked() {
 async fn a_package_without_a_streamable_decoder_refuses_streaming() {
     // The plain fixture joins tokens with a separator, so a partial decode would not match.
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload = json!({
         "model":"1", "messages":[{"role":"user","content":"hello"}],
         "max_completion_tokens":2, "stream":true
@@ -619,7 +649,9 @@ async fn a_package_without_a_streamable_decoder_refuses_streaming() {
 #[tokio::test]
 async fn stream_options_without_streaming_are_rejected() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload = json!({
         "model":"1", "messages":[{"role":"user","content":"hello"}],
         "max_completion_tokens":2, "stream_options":{"include_usage":true}
@@ -636,7 +668,9 @@ async fn a_long_chat_history_is_rejected_by_the_prompt_budget() {
         max_model_len: Some(24),
         ..Default::default()
     });
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let short = json!({
         "model":"1", "messages":[{"role":"user","content":"hello world"}], "max_tokens":2
     });
@@ -659,7 +693,9 @@ async fn a_long_chat_history_is_rejected_by_the_prompt_budget() {
 #[tokio::test]
 async fn a_disconnected_stream_is_cancelled_and_freed() {
     let (handle, assets) = streaming_fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload = json!({
         "model":"1", "messages":[{"role":"user","content":"hello"}],
         "max_completion_tokens":8, "stream":true
@@ -691,7 +727,9 @@ async fn a_disconnected_stream_is_cancelled_and_freed() {
 #[tokio::test]
 async fn tool_history_without_new_tools_returns_a_normal_completion() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     // The client declares a tool, returns the result of the call it received, and the model
     // continues in the same conversation.
     let payload = json!({
@@ -720,7 +758,9 @@ async fn tool_history_without_new_tools_returns_a_normal_completion() {
 async fn auto_tools_require_a_package_bound_output_dialect() {
     let (handle, assets) = fixture();
     assert!(!assets.supports_tool_calls());
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload = json!({"model":"fixture", "messages":[{"role":"user","content":"hi"}],
         "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]});
     let model = handle.inspect().await.unwrap().model_name;
@@ -734,7 +774,9 @@ async fn auto_tools_require_a_package_bound_output_dialect() {
 #[tokio::test]
 async fn retrieve_model_matches_list_and_rejects_unknown_names() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (_, list) = call(app.clone(), "/v1/models", None).await;
     let (status, model) = call(app.clone(), "/v1/models/1", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -748,7 +790,9 @@ async fn retrieve_model_matches_list_and_rejects_unknown_names() {
 #[tokio::test]
 async fn completion_stream_uses_sdk_choice_schema_and_reports_usage() {
     let (handle, assets) = streaming_fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload = json!({"model":"1", "prompt":"hello", "max_tokens":2,
         "stream":true, "stream_options":{"include_usage":true}});
     let (status, body) = call_stream(app, "/v1/completions", payload).await;
@@ -771,7 +815,9 @@ mod strict_tools;
 #[tokio::test]
 async fn image_parts_are_rejected_on_a_text_only_deployment() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (status, body) = call(
         app,
         "/v1/chat/completions",
@@ -793,7 +839,9 @@ async fn image_parts_are_rejected_on_a_text_only_deployment() {
 #[tokio::test]
 async fn public_chat_rejects_server_local_media_paths() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     for url in ["file:///etc/passwd", "/etc/passwd"] {
         let (status, body) = call(
             app.clone(),

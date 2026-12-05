@@ -68,7 +68,9 @@ fn request(stream: bool) -> Value {
 async fn strict_tools_round_trip_through_runtime_and_stream() {
     let text = r#"<tool_call>{"name":"ping","arguments":{}}</tool_call>"#;
     let (handle, assets) = strict_fixture(text);
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     // Repeated requests also exercise cached grammars with independent matcher positions.
     for _ in 0..2 {
         let (status, body) = call(app.clone(), "/v1/chat/completions", Some(request(false))).await;
@@ -100,7 +102,9 @@ async fn strict_tool_truncation_does_not_claim_a_complete_call() {
     let mut payload = request(false);
     payload["max_tokens"] = json!(5);
     let (status, body) = call(
-        router_with_text(handle.clone(), assets),
+        FrontdoorServer::new(handle.clone())
+            .with_text(assets)
+            .into_router(),
         "/v1/chat/completions",
         Some(payload),
     )
@@ -117,7 +121,9 @@ async fn unsupported_strict_schema_is_rejected_before_admission() {
     let mut payload = request(false);
     payload["tools"][0]["function"]["parameters"]["patternProperties"] = json!({});
     let (status, body) = call(
-        router_with_text(handle.clone(), assets),
+        FrontdoorServer::new(handle.clone())
+            .with_text(assets)
+            .into_router(),
         "/v1/chat/completions",
         Some(payload),
     )
@@ -139,7 +145,9 @@ fn responses_request(stream: bool) -> Value {
 async fn responses_publish_function_call_items_and_their_round_trip() {
     let text = r#"<tool_call>{"name":"ping","arguments":{}}</tool_call>"#;
     let (handle, assets) = strict_fixture(text);
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (status, body) = call(app.clone(), "/v1/responses", Some(responses_request(false))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "completed");
@@ -194,7 +202,9 @@ async fn responses_publish_function_call_items_and_their_round_trip() {
 #[tokio::test]
 async fn responses_complete_text_and_stream_end_with_completed() {
     let (handle, assets) = strict_fixture("hello");
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload = json!({"model":"1","input":"x","max_output_tokens":16});
     let (status, body) = call(app.clone(), "/v1/responses", Some(payload.clone())).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -222,7 +232,9 @@ async fn responses_complete_text_and_stream_end_with_completed() {
 #[tokio::test]
 async fn responses_map_reasoning_text_to_a_reasoning_item() {
     let (handle, assets) = strict_fixture("<think>why</think>hello");
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload = json!({"model":"1","input":"x","max_output_tokens":64,
         "reasoning":{"effort":"low"}});
     let (status, body) = call(app.clone(), "/v1/responses", Some(payload.clone())).await;

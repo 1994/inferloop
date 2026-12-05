@@ -34,8 +34,8 @@ use crate::{
 use infer_core::{Error, Result, StateId};
 use infer_ir::{DeviceCapabilities, ExecutionProgram, ModelOutput, OutputReadout};
 use infer_models::MediaLayout;
+use infer_sampling::SamplingWorkspace;
 use infer_state::cache::SnapshotScan;
-use infer_workloads::SamplingWorkspace;
 use std::collections::BTreeMap;
 use std::mem::{forget, replace, take};
 use std::sync::{Arc, Mutex};

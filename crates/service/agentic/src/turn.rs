@@ -5,7 +5,7 @@ use crate::upstream::{
     RoundEvent, RoundEvents, RoundFinish, RoundStop, RoundUpstream, ToolCall, ToolResult,
 };
 use infer_core::{Error, ErrorCode, Result};
-use infer_spi::{ResponsesExtensions, ToolExecutor, ToolName, ToolSpec};
+use infer_service_spi::{ResponsesExtensions, ToolExecutor, ToolName, ToolSpec};
 use std::collections::BTreeMap;
 use std::pin::pin;
 use std::sync::Arc;

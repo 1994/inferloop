@@ -4,12 +4,12 @@
 //! placeholder into one token per *merged* visual patch, so the token stream and the vision
 //! embeddings line up one-to-one. Every mismatch is an error: a prompt that cannot be aligned
 //! with its media must never fall back to the text-only path.
-use crate::image::ImageProcessor;
-use crate::image::{PreprocessedImage, SharedPreprocessedImage};
+use crate::input::image::ImageProcessor;
+use crate::input::image::{PreprocessedImage, SharedPreprocessedImage};
 use crate::input::text::TextAssets;
+use crate::input::video::{PreprocessedVideo, RawVideo, VideoProcessor};
 use crate::mrope::ROTARY_AXES;
 use crate::mrope::positions_from_grids;
-use crate::video::{PreprocessedVideo, RawVideo, VideoProcessor};
 use crate::vision::merge_unit;
 use infer_core::{Error, Result};
 use infer_ir::{ImageTransform, MediaPlan, Modality};

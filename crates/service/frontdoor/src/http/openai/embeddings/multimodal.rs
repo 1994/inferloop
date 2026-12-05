@@ -6,7 +6,7 @@ use infer_core::digest::lower_hex;
 use infer_core::{Error, MediaId, Result};
 use infer_ir::{MediaInput, MediaItem, MediaPixels, Modality, PleVision};
 use infer_media_input::{decode_data_uri, decode_rgb8};
-use infer_models::{TextAssets, prepare_gemma4_image};
+use infer_models::{TextAssets, vision::prepare_encoder_image};
 use sha2::{Digest, Sha256};
 
 /// Maximum decoded image bytes accepted per inline `data:` URI (32 MiB).
@@ -22,9 +22,8 @@ pub(super) struct PreparedSequence {
     pub(super) media: Vec<MediaInput>,
 }
 
-/// Convert multimodal embedding `messages` into one prepared `(tokens, media)` sequence.
-///
-/// Follows `EmbeddingGemma` 2's prompt layout:
+/// Convert multimodal embedding `messages` into one prepared `(tokens, media)` sequence
+/// following the loaded encoder's vision token layout:
 /// `[bos, (boi, image_token_id * soft_tokens, eoi | text_tokens)*, eos]`.
 ///
 /// # Errors
@@ -145,7 +144,7 @@ fn decode_and_patchify(
     let digest = lower_hex(&Sha256::digest(&raw));
     let decoded = decode_rgb8(&raw)?;
     let (width, height, rgb) = decoded.into_parts();
-    let (patches, ph, pw) = prepare_gemma4_image(&rgb, width as usize, height as usize, vision)?;
+    let (patches, ph, pw) = prepare_encoder_image(&rgb, width as usize, height as usize, vision)?;
     let k_pool = vision.pooling_kernel_size;
     let soft_tokens = (ph / k_pool) * (pw / k_pool);
     tokens.push(vision.boi_token_id);

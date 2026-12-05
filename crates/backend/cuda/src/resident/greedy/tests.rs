@@ -30,12 +30,7 @@ fn greedy_matches_host_total_order_across_tiles_and_padding() -> Result<()> {
                 logits[0] = f32::MAX;
                 logits[vocabulary - 1] = f32::MAX;
             }
-            expected.push(infer_workloads::sample(
-                &logits,
-                &Sampling::default(),
-                0,
-                0,
-            )?);
+            expected.push(infer_sampling::sample(&logits, &Sampling::default(), 0, 0)?);
             inputs.extend(logits);
         }
         let logits = device.upload(inputs, &[6, vocabulary])?;

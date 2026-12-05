@@ -63,7 +63,7 @@ impl OutputJob {
     pub fn process(
         mut self,
         workloads: &dyn WorkloadProvider,
-        scratch: &mut infer_workloads::SamplingWorkspace,
+        scratch: &mut infer_sampling::SamplingWorkspace,
     ) -> Result<ProcessedOutput> {
         if self.constraint.is_some()
             && (self.output.next_token.is_some() || !self.output.tokens.is_empty())
@@ -124,15 +124,15 @@ impl OutputJob {
     fn sample_token(
         &mut self,
         position: usize,
-        scratch: &mut infer_workloads::SamplingWorkspace,
+        scratch: &mut infer_sampling::SamplingWorkspace,
     ) -> Result<u32> {
-        let mut sample = |mask: Option<infer_workloads::TokenMask<'_>>| {
-            infer_workloads::sample_constrained(
+        let mut sample = |mask: Option<infer_sampling::TokenMask<'_>>| {
+            infer_sampling::sample_constrained(
                 &self.output.logits,
                 &self.request.sampling,
                 self.request.id.get(),
                 position,
-                infer_workloads::SamplingHistory {
+                infer_sampling::SamplingHistory {
                     prompt: match &self.request.input {
                         infer_ir::RequestInput::Sequence { tokens, .. } => tokens,
                         infer_ir::RequestInput::Pairs { .. } => &[],
@@ -146,7 +146,7 @@ impl OutputJob {
         };
         if let Some(constraint) = &mut self.constraint {
             constraint.select(position, |words| {
-                sample(Some(infer_workloads::TokenMask::new(
+                sample(Some(infer_sampling::TokenMask::new(
                     words,
                     self.output.logits.len(),
                 )?))

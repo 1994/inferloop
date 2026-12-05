@@ -169,7 +169,7 @@ impl OutputWorker {
         let receiver = Arc::new(Mutex::new(receiver));
         for index in 0..2 {
             let (receiver, workloads) = (receiver.clone(), workloads.clone());
-            let scratch = infer_workloads::SamplingWorkspace::with_capacity(vocabulary)?;
+            let scratch = infer_sampling::SamplingWorkspace::with_capacity(vocabulary)?;
             placement.spawn(format!("infer-output-{index}"), move |_| {
                 Self::work(&receiver, workloads.as_ref(), scratch);
             })?;
@@ -183,7 +183,7 @@ impl OutputWorker {
     fn work(
         receiver: &Mutex<mpsc::Receiver<Job>>,
         workloads: &dyn WorkloadProvider,
-        mut scratch: infer_workloads::SamplingWorkspace,
+        mut scratch: infer_sampling::SamplingWorkspace,
     ) {
         loop {
             let job = receiver

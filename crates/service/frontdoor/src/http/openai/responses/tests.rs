@@ -5,7 +5,7 @@ use infer_core::RequestId;
 use infer_ir::PrecisionPlan;
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, RuntimeConfig};
-use infer_spi::{
+use infer_service_spi::{
     RESPONSES_PAYLOAD_VERSION, ResponseId, ResponseStatus, ResponseStore, ResponsesExtensions,
     StoredResponse, WriteCondition,
 };
@@ -28,7 +28,7 @@ use tokio::time::timeout;
 use tower::ServiceExt;
 
 use crate::http::tests::support;
-use crate::{RuntimeHandle, router_with_text, router_with_text_media_and_responses};
+use crate::{FrontdoorServer, RuntimeHandle};
 
 fn fixture_with(config: RuntimeConfig) -> (RuntimeHandle, Arc<infer_models::TextAssets>) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
@@ -142,7 +142,9 @@ fn stream_data(body: &str) -> Vec<Value> {
 #[tokio::test]
 async fn responses_reports_typed_items_and_usage() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (status, body) = call(
         app,
         "/v1/responses",
@@ -189,7 +191,9 @@ async fn responses_reports_typed_items_and_usage() {
 #[tokio::test]
 async fn responses_accepts_message_items_and_a_length_stop() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (status, body) = call(
         app,
         "/v1/responses",
@@ -217,7 +221,9 @@ async fn responses_accepts_message_items_and_a_length_stop() {
 #[tokio::test]
 async fn responses_streams_typed_events_that_agree_with_the_complete_reply() {
     let (handle, assets) = streaming_fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload = json!({"model":"1", "input":"hello", "max_output_tokens":3});
     let (status, complete) = call(app.clone(), "/v1/responses", Some(payload.clone())).await;
     assert_eq!(status, StatusCode::OK, "{complete}");
@@ -280,7 +286,9 @@ async fn responses_streams_typed_events_that_agree_with_the_complete_reply() {
 #[tokio::test]
 async fn responses_refuses_unsupported_options_before_admission() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     for (option, expected) in [
         (json!({"store":true}), StatusCode::NOT_IMPLEMENTED),
         (
@@ -331,7 +339,9 @@ async fn responses_refuses_unsupported_options_before_admission() {
 #[tokio::test]
 async fn responses_reject_a_package_without_a_stable_stream_decode() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (status, body) = call(
         app,
         "/v1/responses",
@@ -345,7 +355,9 @@ async fn responses_reject_a_package_without_a_stable_stream_decode() {
 #[tokio::test]
 async fn responses_cleanup_after_a_disconnected_stream() {
     let (handle, assets) = streaming_fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload = json!({"model":"1", "input":"hello", "max_output_tokens":8, "stream":true});
     let request = Request::builder()
         .method("POST")
@@ -373,7 +385,9 @@ async fn responses_cleanup_after_a_disconnected_stream() {
 #[tokio::test]
 async fn responses_media_is_refused_on_a_text_only_deployment() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (status, body) = call(
         app,
         "/v1/responses",
@@ -394,12 +408,11 @@ async fn responses_media_is_refused_on_a_text_only_deployment() {
 fn store_fixture() -> (Router, Arc<RecordResponseStore>, RuntimeHandle) {
     let (handle, assets) = fixture();
     let store = Arc::new(memory_store());
-    let app = router_with_text_media_and_responses(
-        handle.clone(),
-        assets,
-        None,
-        ResponsesExtensions::new().with_store(store.clone()),
-    );
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .with_media(None)
+        .with_responses(ResponsesExtensions::new().with_store(store.clone()))
+        .into_router();
     (app, store, handle)
 }
 
@@ -638,7 +651,9 @@ async fn cancel_transitions_an_active_response_and_rejects_terminal_ones() {
 #[tokio::test]
 async fn stateful_routes_need_an_installed_store() {
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     for (method, path) in [
         ("GET", "/v1/responses/resp_1"),
         ("POST", "/v1/responses/resp_1/cancel"),
@@ -658,12 +673,11 @@ async fn stateful_routes_need_an_installed_store() {
 async fn streamed_responses_are_retained_by_the_installed_store() {
     let (handle, assets) = streaming_fixture();
     let store = Arc::new(memory_store());
-    let app = router_with_text_media_and_responses(
-        handle.clone(),
-        assets,
-        None,
-        ResponsesExtensions::new().with_store(store.clone()),
-    );
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .with_media(None)
+        .with_responses(ResponsesExtensions::new().with_store(store.clone()))
+        .into_router();
     let (status, body) = call_stream(
         app.clone(),
         "/v1/responses",

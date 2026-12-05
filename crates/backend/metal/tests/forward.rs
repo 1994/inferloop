@@ -196,6 +196,7 @@ fn sharded_bf16_and_f16_remain_native_and_match_f32_execution() -> TestResult {
             assert!(native.load_plan().tensors.iter().all(|t| t.dtype == dtype));
             let mut expected = MetalBackend::new(
                 package.imported.model.clone(),
+                package.graph.clone(),
                 package.load_host_weights(1 << 20)?,
                 config,
             )?;

@@ -5,7 +5,7 @@
 //! kept as they are, without a second encoding; the metadata is small and stays readable when
 //! someone inspects a database by hand.
 use infer_core::{Error, RequestId, Result};
-use infer_spi::{
+use infer_service_spi::{
     IncompleteReason, ResponseError, ResponseId, ResponseStatus, ResponseUsage, StoredResponse,
 };
 use serde::{Deserialize, Serialize};

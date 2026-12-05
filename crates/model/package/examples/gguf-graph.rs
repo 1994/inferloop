@@ -1,6 +1,7 @@
 //! Dump the native GGUF text graph for layer-boundary analysis.
 use infer_core::ModelId;
-use infer_models::{GgufPackage, default_registry};
+use infer_models::default_registry;
+use infer_models::gguf::GgufPackage;
 use std::env::args;
 use std::error::Error;
 

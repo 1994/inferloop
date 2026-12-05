@@ -8,8 +8,9 @@
 |---|---|---|
 | `crates/foundation/core` | `infer-core` | ID、错误、生命周期、arena、credit、事件与有界容器 |
 | `crates/foundation/ir` | `infer-ir` | 请求、模型、执行、设备能力、计划与共享输出 |
-| `crates/foundation/spi` | `infer-spi` | backend、state、调度、模型、workload、资源、Responses 状态存储与扩展接口 |
-| `crates/backend/api` | `infer-gpu-api` | 设备描述、传输与批次槽协议 |
+| `crates/foundation/spi` | `infer-spi` | 推理核心扩展接口：backend、state、调度、模型、workload、资源、观测与约束 |
+| `crates/foundation/sampling` | `infer-sampling` | 确定性 token 采样与精确推测验证原语，由 workload、runtime 与各后端共用 |
+| `crates/backend/api` | `infer-gpu-api` | 设备描述、传输、批次槽协议与跨后端复用的 slot pool 准入/淘汰状态机 |
 | `crates/backend/kernel-api` | `infer-kernel-api` | 通用算子描述（含 attention）、kernel 注册与能力选择 |
 | `crates/backend/cuda-kernels` | `infer-cuda-kernels` | CUDA kernel 契约与实现：`tile`（cuTile）、`aot`（预编译 SASS）按算子族镜像，编译期二选一；非默认成员 |
 | `crates/backend/metal` | `infer-backend-metal` | Metal 设备、加载、forward、提交、完成与物理状态 |
@@ -24,18 +25,33 @@
 | `crates/diagnostics/observe` | `infer-observe` | 指标、trace、事件、源码映射与诊断视图 |
 | `crates/diagnostics/agent` | `infer-agent` | 诊断控制面：工具、证据查询、实验与建议；只依赖引擎与诊断 crate，与服务层的 `infer-agentic` 无关 |
 | `crates/diagnostics/quality` | `infer-quality` | golden、进展检测、校准与性能测量 |
+| `crates/service/spi` | `infer-service-spi` | 服务层扩展接口：协议适配器、Responses 状态存储、记录原语与工具执行契约；与引擎/后端完全解耦 |
 | `crates/service/media` | `infer-media-input` | 可复用的多模态来源读取和媒体解码 |
 | `crates/service/agentic` | `infer-agentic` | Responses 生命周期编排（store 租约、链式校验、后台任务、取消）与工具 loop；不依赖 HTTP 与 backend |
 | `crates/service/storage-sql` | `infer-storage-sql` | SQL 记录存储：`SqlRecordStore<D>` 写一次记录语义，SQLite（独占连接线程）与 PostgreSQL（连接池 + rustls TLS）只提供方言与执行 |
-| `crates/service/storage` | `infer-storage` | 领域存储适配（`RecordResponseStore`）与进程内 `MemoryRecordStore`；只依赖 SPI，不依赖数据库驱动 |
-| `crates/service/frontdoor` | `infer-frontdoor` | 输入准备、单所有者 actor、HTTP/SSE 与 Responses 线格式；通过 `Upstream` 把已准入的生成交给 agentic |
+| `crates/service/storage` | `infer-storage` | 领域存储适配（`RecordResponseStore`）与进程内 `MemoryRecordStore`；只依赖 `infer-service-spi`，不依赖数据库驱动或引擎 SPI |
+| `crates/service/frontdoor` | `infer-frontdoor` | 输入准备、单所有者 actor、HTTP/SSE（`FrontdoorServer` builder）与 Responses 线格式；通过 `Upstream` 把已准入的生成交给 agentic，不耦合具体模型名 |
 | `crates/service/cli` | `infer-cli` | 参数解析、命令分发、backend 选择与运行支持 |
 | `crates/testing/storage/conformance` | `infer-storage-conformance` | 记录原语与 Responses store 的一致性测试套件，任何后端（包括第三方）都跑同一套 |
 | `crates/testing/cpu/reference-ops` | `infer-reference-ops` | 标量参考算子：设备 kernel 的独立数值对照基准 |
 
 ## 依赖方向
 
-基础类型与 IR 位于依赖底层；SPI 描述接口；模型编译、state、scheduler 与 workload 各自实现职责。runtime 组合这些模块并通过 SPI 驱动 backend；frontdoor、agent、cli 位于入口层。runtime 不依赖 Metal 或 CUDA 实现，backend 不依赖服务入口，默认 CLI 不依赖 CPU 测试执行器。
+基础类型、IR、核心 SPI 与纯采样原语（`infer-sampling`）位于依赖底层；`infer-gpu-api` 承载跨后端复用的批次槽与 pool 准入/淘汰协议；模型编译、state、scheduler 与 workload 各自实现职责；服务层协议与持久化契约独立于 `infer-service-spi`。runtime 组合这些模块并通过 SPI 驱动 backend；frontdoor、agent、cli 位于入口层。
+
+门禁（`tools/check/layout.py`）强制保证：
+- `runtime` 不依赖具体后端或模型配方；
+- `backend/*` 不反向依赖 `scheduler`、`workloads`、`model-recipes`、`runtime`、`diagnostics` 或任何 `service` / `infer-service-spi`；
+- 非服务层 crate（除 `testing/storage/*`）不依赖 `infer-service-spi`；
+- `frontdoor` 不引用具体模型预处理函数；
+- facade `lib.rs` 不跨 crate 重导出（`cuda` 伴生 `cuda-kernels` 除外）且不暴露双公开路径。
+
+## 接入新后端与新模型的最小对接面
+
+平台层（`foundation/*` + `backend/{api,kernel-api}` + `engine/*`）承接调度、KV 逻辑生命周期、请求状态机、采样/推测验证与 slot pool 策略，新增后端或模型只需对接极薄的插件契约：
+
+- **新增后端（`crates/backend/<name>`）**：实现 `infer-spi::BackendProvider` 与 `infer-spi::KernelProvider`，复用 `infer-gpu-api`（批次槽与 pool 准入/淘汰）、`infer-kernel-api`（ABI 与 kernel 注册）和 `infer-sampling`（如需设备侧/草稿采样）；在 `crates/service/cli/src/backend/` 注册选择入口。不碰 `scheduler`、`workloads`、`runtime`、`model/recipes` 或服务层。
+- **新增模型（`crates/model/package/src/providers/<name>`）**：实现 `infer-spi::ModelProvider` 并在 `providers/registry.rs` 注册架构（如需全新拓扑则在 `crates/model/recipes` 补充纯 IR 配方）；多模态编码器图像预处理通过 `infer_models::vision::prepare_encoder_image` 等模型无关入口暴露，不修改 `frontdoor`、`runtime` 或 `scheduler`。
 
 - 队列与调度策略归 `scheduler`；runtime 的 `pipeline/scheduling` 只负责把请求、就绪视图和资源结果接到策略，不另建一套队列。
 - KV 的逻辑分配与所有权归 `state`；backend 负责设备内存与复制执行；runtime 负责资源票据与请求生命周期的协调。
@@ -55,7 +71,7 @@ ModelProvider::import / graph / draft_graph
 
 通用 attention 描述位于 `kernel-api/attention.rs`，不包含模型名、GPU 型号、cuTile 或 Candle 类型。CUDA 的 `attention` 目录提供计划和 kernel 实现，按维度、mask 和设备能力选择路径。模型里的 attention、MLP 等组合关系属于模型图；等价融合和具体加速策略属于后端。Candle 仅作为隔离性能基线，不进入生产 runtime。
 
-`ModelPackage` 是内部统一名称；`QwenPackage` 只保留为包 facade 的兼容别名。
+`ModelPackage` 是内部统一名称。
 
 ## 推理调用链
 
@@ -86,7 +102,7 @@ prefill / decode 适配保留在 `runtime/src/stages`，runner 管理 backend �
 - `runtime/src/requests`：请求 record、冷热存储与 tenant 统计。
 - `state/src/logical`：reservation、prefix、lifecycle、inspection；`blocks` / `cache` / `kv` 保持独立。
 - `metal/src/executor`：loading、setup、state、prefix、forward、submission、execution、completion、checkpoint；`provider` 汇集 SPI 适配。
-- `spi/src`：按 provider、model、workload、scheduling、state、backend、kernel、protocol、observer、responses 与扩展合约拆分。
+- `spi/src`：按 provider、model、workload、scheduling、state、backend、kernel、observer 与推理扩展合约拆分；协议、Responses、记录存储与工具执行合约独立在 `service/spi/src`。
 - `agentic/src`：`responses` 负责生命周期，`persist` 负责条件写与断连租约，存储语义在 `infer-storage`；frontdoor 的 `http/openai/responses` 只保留线格式和 `Upstream` 实现。契约见 [Responses 状态与扩展 SPI](responses-state.md)，方案见 [Agentic 服务层](../plans/serving/agentic.md)。
 - `frontdoor/src/actor`：启动、驱动、命令、准入与交付；`http` 按 native、text、protocol、observability、server、error 拆分。
 - `cli/src/commands`：按命令领域组织；`support` 按 engine、JSON、fixtures、execution、server、agent 组织。

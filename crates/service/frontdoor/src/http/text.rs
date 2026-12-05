@@ -14,7 +14,7 @@ use infer_agentic::Responses;
 use infer_core::{Error, ErrorCode, RequestId, Result};
 use infer_ir::{CanonicalRequest, FinishedState, WorkloadOutput};
 use infer_runtime::EngineOutput;
-use infer_spi::ResponsesExtensions;
+use infer_service_spi::ResponsesExtensions;
 use std::collections::BTreeMap;
 use std::result::Result as StdResult;
 use std::sync::Arc;
@@ -42,19 +42,7 @@ pub struct NativeTextRequest {
     #[serde(default)]
     pub options: Option<infer_models::ChatOptions>,
 }
-pub fn router_with_text(handle: RuntimeHandle, assets: Arc<infer_models::TextAssets>) -> Router {
-    router_with_text_and_media(handle, assets, None)
-}
-
-pub fn router_with_text_and_media(
-    handle: RuntimeHandle,
-    assets: Arc<infer_models::TextAssets>,
-    media: Option<Arc<MediaIngest>>,
-) -> Router {
-    router_with_text_media_and_responses(handle, assets, media, ResponsesExtensions::default())
-}
-
-pub fn router_with_text_media_and_responses(
+pub(super) fn text_router(
     handle: RuntimeHandle,
     assets: Arc<infer_models::TextAssets>,
     media: Option<Arc<MediaIngest>>,

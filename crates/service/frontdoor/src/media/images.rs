@@ -5,20 +5,13 @@ use infer_core::Result;
 use infer_ir::{EncodedImageInfo, EncodedImageInput, ImageInput, ImageTransform, MediaPixels};
 use infer_models::RawImage;
 use infer_spi::ImagePreprocessing;
-use std::borrow::Cow;
 
-/// Borrow public-call inputs, or take ownership of bytes resolved by the HTTP ingress.
-pub(super) enum Downloads<'a> {
-    Borrowed(&'a [Option<Vec<u8>>]),
-    Owned(Vec<Option<Vec<u8>>>),
-}
+/// Owns bytes resolved by the HTTP ingress, taking each slot once during image loading.
+pub(super) struct Downloads(pub(super) Vec<Option<Vec<u8>>>);
 
-impl<'a> Downloads<'a> {
-    pub fn take(&mut self, index: usize) -> Option<Cow<'a, [u8]>> {
-        match self {
-            Self::Borrowed(bytes) => bytes.get(index)?.as_deref().map(Cow::Borrowed),
-            Self::Owned(bytes) => bytes.get_mut(index)?.take().map(Cow::Owned),
-        }
+impl Downloads {
+    pub fn take(&mut self, index: usize) -> Option<Vec<u8>> {
+        self.0.get_mut(index)?.take()
     }
 }
 
@@ -62,7 +55,7 @@ impl LoadedImage {
 
 pub(super) fn load(
     url: &str,
-    download: Option<Cow<'_, [u8]>>,
+    download: Option<Vec<u8>>,
     policy: SourcePolicy,
     context: &CpuContext,
     capability: Option<&dyn ImagePreprocessing>,
@@ -70,19 +63,13 @@ pub(super) fn load(
     let bytes = if let Some(bytes) = download {
         bytes
     } else {
-        Cow::Owned(read_url(url, None, policy, Some(context))?)
+        read_url(url, None, policy, Some(context))?
     };
     if let Some(capability) = capability
         && let Some(info) = capability.inspect_encoded(&bytes)?
     {
         let source = source_digest(&bytes, Some(context))?;
-        return Ok((
-            LoadedImage::Encoded {
-                info,
-                bytes: bytes.into_owned(),
-            },
-            source,
-        ));
+        return Ok((LoadedImage::Encoded { info, bytes }, source));
     }
     let (image, source) = load_image_bytes(&bytes, Some(context))?;
     Ok((LoadedImage::Rgb(image), source))

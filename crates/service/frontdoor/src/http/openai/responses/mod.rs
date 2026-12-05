@@ -3,7 +3,7 @@
 //! The route accepts a string or an item list, converts it once into the same internal chat
 //! generation the `/v1/chat/completions` route uses, and reports the result as typed output
 //! items and typed streaming events. Stateful features are delegated to an installed
-//! [`infer_spi::ResponseStore`]; without one they remain explicit errors.
+//! [`infer_service_spi::ResponseStore`]; without one they remain explicit errors.
 mod events;
 mod execute;
 mod output;

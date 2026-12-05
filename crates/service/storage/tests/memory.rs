@@ -1,6 +1,6 @@
 //! The in-process backends against the shared suites, and their bounded-capacity rules.
 use infer_core::{ErrorCode, Result};
-use infer_spi::{
+use infer_service_spi::{
     Namespace, Precondition, RecordKey, RecordState, RecordStore, RecordWrite, ResponseStore,
     Retention,
 };
@@ -130,13 +130,14 @@ async fn the_byte_bound_counts_values_and_logs_once() -> Result<()> {
 #[tokio::test]
 async fn a_bounded_store_drops_finished_responses_and_keeps_running_ones() -> Result<()> {
     let store = responses_over(bounded(2, 64 * 1024)?, None)?;
-    let response = |id: &str, status| -> Result<infer_spi::StoredResponse> {
-        Ok(infer_spi::StoredResponse {
-            id: infer_spi::ResponseId::new(id)?,
+    let response = |id: &str, status| -> Result<infer_service_spi::StoredResponse> {
+        Ok(infer_service_spi::StoredResponse {
+            id: infer_service_spi::ResponseId::new(id)?,
             request_id: infer_core::RequestId::new(1)?,
             model: "m".to_owned(),
             created_at: 1,
-            completed_at: matches!(status, infer_spi::ResponseStatus::Completed).then_some(2),
+            completed_at: matches!(status, infer_service_spi::ResponseStatus::Completed)
+                .then_some(2),
             status,
             incomplete: None,
             error: None,
@@ -144,43 +145,46 @@ async fn a_bounded_store_drops_finished_responses_and_keeps_running_ones() -> Re
             previous_response_id: None,
             request_input: b"[]".to_vec(),
             response: b"{}".to_vec(),
-            payload_version: infer_spi::RESPONSES_PAYLOAD_VERSION,
+            payload_version: infer_service_spi::RESPONSES_PAYLOAD_VERSION,
         })
     };
-    let always = infer_spi::WriteCondition::Always;
+    let always = infer_service_spi::WriteCondition::Always;
     store
         .put(
-            response("resp_done", infer_spi::ResponseStatus::Completed)?,
+            response("resp_done", infer_service_spi::ResponseStatus::Completed)?,
             always,
         )
         .await?;
     store
         .put(
-            response("resp_running", infer_spi::ResponseStatus::InProgress)?,
+            response(
+                "resp_running",
+                infer_service_spi::ResponseStatus::InProgress,
+            )?,
             always,
         )
         .await?;
     store
         .put(
-            response("resp_new", infer_spi::ResponseStatus::InProgress)?,
+            response("resp_new", infer_service_spi::ResponseStatus::InProgress)?,
             always,
         )
         .await?;
     assert!(
         store
-            .get(&infer_spi::ResponseId::new("resp_done")?)
+            .get(&infer_service_spi::ResponseId::new("resp_done")?)
             .await?
             .is_none()
     );
     assert!(
         store
-            .get(&infer_spi::ResponseId::new("resp_running")?)
+            .get(&infer_service_spi::ResponseId::new("resp_running")?)
             .await?
             .is_some()
     );
     let full = store
         .put(
-            response("resp_third", infer_spi::ResponseStatus::InProgress)?,
+            response("resp_third", infer_service_spi::ResponseStatus::InProgress)?,
             always,
         )
         .await;
