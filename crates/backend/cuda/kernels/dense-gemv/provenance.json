@@ -1,0 +1,18 @@
+{
+  "target": "sm_120",
+  "compiler": "nvcc V13.5.37",
+  "language": "CUDA C++ device code; no host C++ runtime",
+  "arguments": [
+    "--ptx",
+    "-arch=compute_120",
+    "-O3",
+    "--fmad=false",
+    "--ftz=false",
+    "--prec-div=true",
+    "--prec-sqrt=true"
+  ],
+  "source_sha256": "fcd55919b984109df40eecd2153214065019ecbd6be5d9e02e3ff765c987a926",
+  "ptx_sha256": "dd186d3117450b41807408f110782394b11884d95596c55969d5ee60199354fb",
+  "numeric_evidence": "crates/backend/cuda/src/resident/dense_group_tests.rs against an F64 reference",
+  "contract": "Single-row projections of one F32 input by up to eight BF16 weights in one launch: weights widen exactly, F32 fused multiply-adds in a fixed per-lane column order, a fixed shuffle tree and a fixed order over the warps that share a row"
+}

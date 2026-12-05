@@ -198,15 +198,34 @@ impl Capture<'_> {
         let quant_plan = (self.mode == CaptureMode::Flat)
             .then(|| nvfp4_gemm::QuantPairPlan::new(graph, self.weights));
         self.nvfp4.begin_quant_capture();
+        let flat = self.mode == CaptureMode::Flat;
+        let role = |index| {
+            flat.then(|| quant_plan.as_ref().and_then(|plan| plan.role(index)))
+                .flatten()
+        };
         let mut record = || {
-            for (index, node) in graph.nodes.iter().enumerate() {
-                let skip = skip_logits && node.outputs.iter().any(|id| Some(*id) == graph.logits);
-                let role = (self.mode == CaptureMode::Flat && !skip)
-                    .then(|| quant_plan.as_ref().and_then(|plan| plan.role(index)))
-                    .flatten();
-                self.nvfp4.enter_quant_node(index, role);
-                if !skip {
+            let mut index = 0;
+            while let Some(node) = graph.nodes.get(index) {
+                if skip_logits && node.outputs.iter().any(|id| Some(*id) == graph.logits) {
+                    self.nvfp4.enter_quant_node(index, None);
+                    index += 1;
+                    continue;
+                }
+                self.nvfp4.enter_quant_node(index, role(index));
+                // Dense BF16 projections take no quantized-activation role.
+                let grouped = if role(index).is_none() {
+                    self.record_dense_group(&graph.nodes[index..], graph.logits)?
+                } else {
+                    0
+                };
+                if grouped == 0 {
                     self.record(node)?;
+                    index += 1;
+                } else {
+                    for member in index + 1..index + grouped {
+                        self.nvfp4.enter_quant_node(member, role(member));
+                    }
+                    index += grouped;
                 }
             }
             Ok(())

@@ -85,6 +85,7 @@ subtract、concat 各自一个 kernel；depth mix 每次重读全部来源行。
 | D2 | expert GEMV：向量化读取（Q8_0 按 34 字节块对齐读取、NVFP4 `uint4`），一个 warp 处理多行、多 lane 共享输入；按设备带宽选块形状 | `packed_tests` 通过；gate/up 单次 ≥ 1.2 TB/s 有效带宽 |
 | D3 | 融合 block-residual 小算子：depth mix 与其后的 unit norm 合并，softcap/subtract/concat 并入相邻 kernel；按 graph 节点数和 kernel 时间验收 | tiny 模型对照不变；每 token 节点数和小算子时间各降一半 |
 | D4 | Q8_0 稠密 GEMV 跟随 grouped-int P3 余项 | 见该方案 |
+| D5 | 单行 BF16 稠密投影：手写 GEMV（低寄存器、按 SM 数切分），同一输入的投影一次 launch | greedy 80/80；HF 每 token 稠密投影 ≤ 3.0 ms；其他模型不回退 |
 
 D1 进度（2026-12-04）：attention 改为每个 (row, head) 一个 256 线程 block，16 组 × 16 lane
 各扫一段上下文、shared memory 合并（含 sink），relative bias 的 profile 只算窗口内距离。
@@ -111,3 +112,13 @@ prompt 阶段：短 prompt 的 TTFT 仍比 vLLM 慢约 3 倍。其中约两步�
 同一客户端 TPOT（64 token 输出）：HF 16.6 → 9.5 ms，GGUF 21.5 → 9.7 ms（llama.cpp 9.0、vLLM 6.0）。
 剩余大头（HF，每 token）：BF16 稠密投影 3.5 ms（下限约 2.2 ms）、`expert_nvfp4` 1.55 ms、attention 1.5 ms、
 `depth_mix` 1.1 ms、其余小算子约 1.5 ms。
+
+D5 进度（2026-12-05）：稠密投影。cuTile 单行 GEMV 每线程 255 个寄存器，每个 SM 只驻留一个 CTA，
+`wq` 192 个 CTA 落在 170 个 SM 上形成第二波，只有 1.27 TB/s；`wr`（384 行）只有 24 个 CTA，0.55 TB/s。
+新增手写 `dense-gemv`：一个 warp 一行、16 字节读取，40 个寄存器；行数不足以铺满设备时 2 或 4 个 warp
+分一行，按设备 SM 数和驻留 CTA 数推导；一次 launch 读同一输入的至多 8 个权重。recipe 把同一输入的
+投影排在相邻位置（sliding 层 q/r/sink/gate/k/v 六个共 8600 行，36.2 → 25.8 µs），单路 decode
+capture 把相邻同输入的 BF16 投影合成一次 launch。HF 每 token 稠密投影 3.5 → 2.9 ms；TPOT 64 token
+9.5 → 8.8 ms、512 token 9.76 → 9.08 ms，TTFT 约快 1.3 ms；GGUF（Q8_0 权重不走这条路径）与
+Qwen3.5-2B 持平。剩余：GGUF 的 Q8_0 同输入投影、`depth_mix`（单 block 5.2 µs × 207）、
+`sigmoid_route`（单 block 5.2 µs）、`expert_nvfp4`。
