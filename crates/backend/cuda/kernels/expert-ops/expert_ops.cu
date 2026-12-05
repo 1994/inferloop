@@ -59,6 +59,37 @@ __device__ __forceinline__ float e2m1(uint32_t code) {
     return __uint_as_float(bits | ((code & 8u) << 28));
 }
 
+// The float bits of the E2M1 magnitudes 0..7 (0, 0.5, 1, 1.5, 2, 3, 4, 6) end in sixteen zero
+// bits; their top and second bytes, eight entries in two words each, let one byte permute look up
+// four codes at once.
+constexpr uint32_t E2M1_TOP_LOW = 0x3F3F3F00u;
+constexpr uint32_t E2M1_TOP_HIGH = 0x40404040u;
+constexpr uint32_t E2M1_SECOND_LOW = 0xC0800000u;
+constexpr uint32_t E2M1_SECOND_HIGH = 0xC0804000u;
+
+// sum_i e2m1(code_i) * x_i over the eight codes of `word` (code i in bits 4i..4i+3) against
+// `low` (codes 0-3) and `high` (codes 4-7), in F32 fused multiply-adds. The decode is exact.
+__device__ __forceinline__ float dot8_e2m1(uint32_t word, float4 low, float4 high, float sum) {
+    const uint32_t magnitude = word & 0x77777777u;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const uint32_t select = (magnitude >> (16 * half)) & 0xFFFFu;
+        const uint32_t top = __byte_perm(E2M1_TOP_LOW, E2M1_TOP_HIGH, select);
+        const uint32_t second = __byte_perm(E2M1_SECOND_LOW, E2M1_SECOND_HIGH, select);
+        const uint32_t signs = word >> (16 * half);
+        const float4 x = half == 0 ? low : high;
+        const float values[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            // Bytes [0, 0, second_i, top_i], and the sign from bit 4i + 3.
+            uint32_t bits = __byte_perm(second, top, i | ((4 + i) << 4)) << 16;
+            bits |= (signs << (28 - 4 * i)) & 0x80000000u;
+            sum = fmaf(__uint_as_float(bits), values[i], sum);
+        }
+    }
+    return sum;
+}
+
 __device__ __forceinline__ float e4m3(uint8_t bits) {
     __nv_fp8_e4m3 value;
     value.__x = bits;
@@ -287,22 +318,17 @@ __global__ void expert_nvfp4(
     const uint8_t* row_codes = codes + output.row_offset * (input / 2);
     const uint8_t* row_scales = scales + output.row_offset * groups;
     float sum = 0.0f;
+#pragma unroll 2
     for (int group = lane; group < groups; group += WARP) {
-        const float scale = e4m3(row_scales[group]);
+        // Weights are read once per step: stream them past the cache.
+        const float scale = e4m3(__ldcs(row_scales + group));
         // Eight code bytes (16 columns) and their 16 activations, as vector loads.
-        const uint2 packed = *reinterpret_cast<const uint2*>(row_codes + group * (NVFP4_GROUP / 2));
+        const uint2 packed =
+            __ldcs(reinterpret_cast<const uint2*>(row_codes + group * (NVFP4_GROUP / 2)));
         const float4* values = reinterpret_cast<const float4*>(output.x + group * NVFP4_GROUP);
-        float partial = 0.0f;
-        for (int half = 0; half < 2; ++half) {
-            const uint32_t word = half == 0 ? packed.x : packed.y;
-            const float4 a = values[2 * half];
-            const float4 b = values[2 * half + 1];
-            partial += e2m1(word & 15u) * a.x + e2m1((word >> 4) & 15u) * a.y
-                       + e2m1((word >> 8) & 15u) * a.z + e2m1((word >> 12) & 15u) * a.w
-                       + e2m1((word >> 16) & 15u) * b.x + e2m1((word >> 20) & 15u) * b.y
-                       + e2m1((word >> 24) & 15u) * b.z + e2m1(word >> 28) * b.w;
-        }
-        sum += partial * scale;
+        float partial = dot8_e2m1(packed.x, values[0], values[1], 0.0f);
+        partial = dot8_e2m1(packed.y, values[2], values[3], partial);
+        sum = fmaf(partial, scale, sum);
     }
     sum = warp_sum(sum);
     if (lane == 0) {

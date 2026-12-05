@@ -136,3 +136,8 @@ depth mix + norm 融合都只在单路 capture 里生效。slot 池 capture 现�
 同一次 launch 可混合 BF16 与编码段（GGUF 的 24 行 sink 仍是 BF16）；含编码段的 launch 用单独的
 entry，纯 BF16 launch 保持 40 个寄存器。单独的 `Q8_0` 投影也走这条路径（`wo` 8.2 → 7.5 µs）。
 GGUF 每 token 稠密投影（不含 LM head）2.57 → 1.77 ms。
+
+D2 续（2026-12-05）：NVFP4 expert GEMV 受解码指令数限制（每个 E2M1 值约 12 条整数指令，SM 发射接近上限），
+多行共享输入、更宽读取都不再提速。改为字节置换查表：E2M1 的 float 位模式低 16 位全为 0，高两字节各用一次
+`prmt` 同时查 4 个 code，再并入符号位，解码精确且每值约 3 条指令。`expert_nvfp4` 17.9 → 15.6 µs/次
+（每 token 1.57 → 1.37 ms），HF TPOT 8.17 → 7.98 ms。
