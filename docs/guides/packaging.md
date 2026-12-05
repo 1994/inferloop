@@ -94,7 +94,7 @@ make accept PACKAGE_FILE=/path/to/infer-....tar.gz \
 
 ## GitHub CI
 
-[工作流](../../.github/workflows/ci.yml) 在 pull request、merge queue、版本标签和手动触发时运行；合入 main 的 push 不再重跑，因为对应 PR 已经通过同一套门禁。Rust 检查覆盖 Ubuntu 24.04 与 macOS 15，每次变更都做密钥扫描。打包矩阵只在版本标签和手动触发时运行。依赖审计（cargo-deny、cargo-audit）在 [security 工作流](../../.github/workflows/security.yml) 中执行：依赖文件变更时、每周一次，以及手动触发。
+[工作流](../../.github/workflows/ci.yml) 在 pull request、merge queue、版本标签和手动触发时运行；合入 main 的 push 不再重跑，因为对应 PR 已经通过同一套门禁。Rust 检查覆盖 Ubuntu 24.04 与 macOS 15，每次变更都做密钥扫描。打包矩阵只在版本标签和手动触发时运行。依赖审计（cargo-deny、cargo-audit）在 [security 工作流](../../.github/workflows/security.yml) 中执行：依赖文件变更时、每周一次，以及手动触发；PR 变更任何依赖清单（Cargo、Python requirements 或 GitHub Actions）时，[dependency-review 工作流](../../.github/workflows/dependency-review.yml) 基于 GitHub Dependency Graph 拦截已知中危及以上漏洞并展示修复版本。
 
 打包矩阵为 Linux CUDA x86_64 / AArch64（glibc 2.28）和 macOS Metal Apple Silicon / Intel。Linux 安装 CUDA 13.2 开发头文件，无需 GPU driver；macOS 使用 runner 的 Xcode SDK。两者使用 Python 3.12、Zig 0.16.0 和 Makefile 固定的 cargo-zigbuild。
 
