@@ -35,6 +35,11 @@ fn pretokenizer(metadata: &Metadata) -> Result<Pretokenizer> {
     match metadata.require_str("tokenizer.ggml.pre")? {
         "qwen2" => Ok(qwen(QWEN2_SPLIT)),
         "qwen35" => Ok(qwen(QWEN35_SPLIT)),
+        "qwen4" => Ok(Pretokenizer {
+            split: QWEN35_SPLIT,
+            nfc: false,
+            ignore_merges: true,
+        }),
         "inkling2" => Ok(Pretokenizer {
             split: GPT4O_SPLIT,
             nfc: false,

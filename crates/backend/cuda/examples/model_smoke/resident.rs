@@ -56,6 +56,7 @@ pub fn prepare(
         embeddings: BTreeMap::new(),
         rope_frequencies: BTreeMap::new(),
         rope_axes: BTreeMap::new(),
+        ple_staging: None,
     };
     if model.fp8_kv {
         weights.kv_scales = kv_scales(model)?;

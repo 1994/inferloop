@@ -22,7 +22,7 @@ fn fixture_embedding(device: &CudaDevice) -> Result<Arc<Tensor<bf16>>> {
     device.upload(dense, &[32, 32])
 }
 
-fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
+fn fixture_graph() -> Result<DataflowGraph> {
     let mut graph = DataflowGraph::default();
     for (index, shape, storage) in [
         (
@@ -96,6 +96,11 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
     }
     graph.hidden = Some(TensorId::new(4)?);
     graph.logits = Some(TensorId::new(7)?);
+    Ok(graph)
+}
+
+fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
+    let graph = fixture_graph()?;
     let embedding = Matrix::adopt(fixture_embedding(device)?)?;
     let weights = ProgramWeights {
         kernels: Arc::new(tile_kernels(0)),
@@ -121,6 +126,7 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
         constants: BTreeMap::from([(TensorId::new(3)?, device.runtime().upload(vec![0.25; 128])?)]),
         rope_axes: BTreeMap::new(),
         rope_frequencies: BTreeMap::new(),
+        ple_staging: None,
     };
     Ok((graph, weights))
 }

@@ -1771,6 +1771,7 @@ impl BatchBuilder<'_> {
             // and sigmoid routing sends padding rows to no expert.
             TensorOp::Attention { .. }
             | TensorOp::ShortConv { .. }
+            | TensorOp::DilatedConv { .. }
             | TensorOp::MoeRoute {
                 scoring: RouteScoring::Sigmoid { .. },
                 ..
@@ -1895,6 +1896,9 @@ pub(super) fn dispatch32(node: &TensorNode, weights: &ProgramWeights) -> Dispatc
         // Block-residual operators without per-row state or positions take every row at once;
         // their constant inputs are learned weights, not data rows.
         TensorOp::Norm { .. }
+        | TensorOp::GroupedRmsNorm { .. }
+        | TensorOp::ScaleConst { .. }
+        | TensorOp::StreamBroadcast { .. }
         | TensorOp::Split { .. }
         | TensorOp::Softcap { .. }
         | TensorOp::SoftcapGlu { .. }
@@ -1905,8 +1909,13 @@ pub(super) fn dispatch32(node: &TensorNode, weights: &ProgramWeights) -> Dispatc
             scoring: RouteScoring::Sigmoid { .. },
             ..
         } => !constant(0),
-        TensorOp::GatedNorm { .. } | TensorOp::Subtract | TensorOp::Concat => {
-            !constant(0) && !constant(1)
+        TensorOp::PleEmbed { .. } => true,
+        TensorOp::GatedNorm { .. }
+        | TensorOp::StreamGateMean { .. }
+        | TensorOp::Subtract
+        | TensorOp::Concat => !constant(0) && !constant(1),
+        TensorOp::StreamScatterAdd { .. } | TensorOp::PleGate { .. } => {
+            !constant(0) && !constant(1) && !constant(2)
         }
         TensorOp::UnitNorm { .. } | TensorOp::GatedUpdate => !node
             .inputs

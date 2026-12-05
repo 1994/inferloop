@@ -16,7 +16,7 @@
 | 统一家族入口（`ModelFamily`） | [crates/model/package/src/providers/family.rs](../../crates/model/package/src/providers/family.rs) |
 | 正交模型规格 Builder（`ModelSpec`） | [crates/model/package/src/providers/spec.rs](../../crates/model/package/src/providers/spec.rs) |
 | 统一注册表（`ModelRegistry`） | [crates/model/package/src/providers/registry.rs](../../crates/model/package/src/providers/registry.rs) |
-| Qwen 系列参考（Decoder / Hybrid / VL / Qwen3-Embedding / GGUF / MLX） | [crates/model/package/src/providers/qwen/mod.rs](../../crates/model/package/src/providers/qwen/mod.rs) |
+| Qwen 系列参考（Decoder / Hybrid / VL / Qwen3-Embedding / Qwen4 / GGUF / MLX） | [crates/model/package/src/providers/qwen.rs](../../crates/model/package/src/providers/qwen.rs) |
 | Gemma 系列参考（双向 PLE Encoder / Gemma4 Vision / GGUF） | [crates/model/package/src/providers/gemma.rs](../../crates/model/package/src/providers/gemma.rs) |
 | Inkling 系列参考（循环 `BlockResidual` 拓扑 / 自定义状态 / GGUF） | [crates/model/package/src/providers/inkling.rs](../../crates/model/package/src/providers/inkling.rs) |
 | 执行图配方（`decoder` / `encoder` / `block_residual`） | [crates/model/recipes/src/lib.rs](../../crates/model/recipes/src/lib.rs) |

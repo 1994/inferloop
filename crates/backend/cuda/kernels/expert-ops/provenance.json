@@ -1,18 +1,18 @@
 {
-  "target": "sm_120",
+  "target": "sm_90",
   "compiler": "nvcc V13.5.37",
   "language": "CUDA C++ device code; no host C++ runtime",
   "arguments": [
     "--ptx",
-    "-arch=compute_120",
+    "-arch=compute_90",
     "-O3",
     "--fmad=false",
     "--ftz=false",
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "106a33c51b9ac22a29947f511b1ec1f11a7ef15b9bb0981b7f912d448ffadc3a",
-  "ptx_sha256": "82773ffaf4c9c6cec56d3df99a2137c5c7def8928dd70a555bc8091729524694",
+  "source_sha256": "2008921669c357ed6f6e0d53d942a4b984d4865f098bc10e81fa6a91bbfc39f1",
+  "ptx_sha256": "94eef2101d7fb9d0f5d0370de1b4321835d8f5bc6702520c629f6d84e586e44f",
   "numeric_evidence": "crates/backend/cuda/src/resident/moe/packed_tests.rs against an F64 reference of the same staged values",
-  "contract": "Routed expert projections over weight-only NVFP4 (E2M1 codes, E4M3 scale per 16, F32 factor per expert), MXFP8 (E4M3, UE8M0 per 32) and Q8_0 (F16 scale per 32 int8) banks. Few routed rows: F32 activations and accumulation, one warp per output. Expert-major (prompt chunks): BF16 tensor-core products with F32 accumulation; weights decode to BF16 (exact for NVFP4 and MXFP8, the factor applied to the outputs; Q8_0 rounds), activations round to BF16"
+  "contract": "Routed expert projections over weight-only NVFP4, MXFP8, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS banks. Few routed rows: F32 activations and accumulation, one warp per output. Expert-major (prompt chunks): BF16 tensor-core products with F32 accumulation"
 }

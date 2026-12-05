@@ -28,6 +28,8 @@ impl CudaBackend {
             GroupedInt(GroupedIntFormat::Q4K),
             GroupedInt(GroupedIntFormat::Q5K),
             GroupedInt(GroupedIntFormat::Q6K),
+            GroupedInt(GroupedIntFormat::Iq4Nl),
+            GroupedInt(GroupedIntFormat::Iq4Xs),
         ],
     };
 }

@@ -99,12 +99,14 @@ fn grouped_blocks(format: GroupedIntFormat, rows: usize, columns: usize) -> Resu
         .collect();
     // Header offsets of the F16 factor fields in each stored block.
     let (block, fields): (usize, &[usize]) = match format {
-        GroupedIntFormat::Q4_0 | GroupedIntFormat::Q5_0 | GroupedIntFormat::Q8_0 => {
-            (span / 8, &[0])
-        }
+        GroupedIntFormat::Q4_0
+        | GroupedIntFormat::Q5_0
+        | GroupedIntFormat::Q8_0
+        | GroupedIntFormat::Iq4Nl => (span / 8, &[0]),
         GroupedIntFormat::Q4_1 | GroupedIntFormat::Q5_1 => (span / 8, &[0, 2]),
         GroupedIntFormat::Q4K | GroupedIntFormat::Q5K => (span, &[0, 2]),
         GroupedIntFormat::Q6K => (span, &[208]),
+        GroupedIntFormat::Iq4Xs => (span, &[0]),
     };
     for (index, chunk) in bytes.chunks_mut(block).enumerate() {
         for (field, at) in fields.iter().enumerate() {

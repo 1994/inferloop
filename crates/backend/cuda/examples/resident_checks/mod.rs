@@ -91,6 +91,7 @@ fn check_projection(
         embeddings: BTreeMap::new(),
         rope_frequencies: BTreeMap::new(),
         rope_axes: BTreeMap::new(),
+        ple_staging: None,
     };
     set_attention_scale(&op, &mut weights)?;
     let mut ids = Vec::new();

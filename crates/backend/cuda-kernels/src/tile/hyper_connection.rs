@@ -1,0 +1,489 @@
+//! Launchers for the hand-written `hyper-ops` PTX module (Qwen4 hyper-connections and PLE).
+#![expect(
+    unsafe_code,
+    reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
+)]
+use crate::contract::buffer::{Buffer, Owner};
+use crate::contract::hyper_connection::{
+    DilatedConvPlan, HyperConnectionOps, MAX_PLE_CONV_HISTORY, StreamShape,
+};
+use crate::contract::recording::{Foreign, Recording};
+use crate::tile::backend_error;
+use crate::tile::runtime::{Argument, KernelLaunch};
+use cuda_core::{Device, Function};
+use infer_core::{Error, Result};
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// SM90+ PTX with programmatic dependent launch (Hopper and Blackwell).
+const PTX_SM90: &str = include_str!("../../../cuda/kernels/hyper-ops/hyper-ops-sm90.ptx");
+/// Portable SM75+ PTX without programmatic dependent launch (Turing, Ampere, Ada).
+const PTX_PORTABLE: &str =
+    include_str!("../../../cuda/kernels/hyper-ops-portable/hyper-ops-sm75.ptx");
+/// Threads per block for elementwise launches.
+const THREADS: u32 = 256;
+/// Warp width.
+const WARP: u32 = 32;
+/// Maximum reduction block width (32 warps).
+const MAX_ROW_THREADS: u32 = 1024;
+/// Every entry point of `hyper-ops`.
+const ENTRIES: [&str; 8] = [
+    "hc_scale_const",
+    "hc_stream_broadcast",
+    "hc_grouped_rms_norm",
+    "hc_stream_gate_mean",
+    "hc_stream_scatter_add",
+    "ple_gate",
+    "ple_dilated_conv_lanes",
+    "ple_dilated_conv_prefill",
+];
+
+struct Entries {
+    functions: BTreeMap<&'static str, Arc<Function>>,
+    pdl: bool,
+}
+
+fn load_module(ordinal: usize) -> Result<Option<Arc<Entries>>> {
+    let device = Device::new(ordinal).map_err(backend_error)?;
+    let (module, pdl) = match device.load_module_from_ptx_src(PTX_SM90) {
+        Ok(module) => (module, true),
+        Err(_) => match device.load_module_from_ptx_src(PTX_PORTABLE) {
+            Ok(module) => (module, false),
+            Err(_) => return Ok(None),
+        },
+    };
+    let mut functions = BTreeMap::new();
+    for name in ENTRIES {
+        let function = module.load_function(name).map_err(backend_error)?;
+        functions.insert(name, Arc::new(function));
+    }
+    Ok(Some(Arc::new(Entries { functions, pdl })))
+}
+
+fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
+    static LOADED: OnceLock<Mutex<BTreeMap<usize, Option<Arc<Entries>>>>> = OnceLock::new();
+    let cache = LOADED.get_or_init(Mutex::default);
+    let poisoned = || Error::invariant("hyper-ops kernel module cache poisoned");
+    let cached = cache.lock().map_err(|_| poisoned())?.get(&ordinal).cloned();
+    if let Some(entries) = cached {
+        return Ok(entries);
+    }
+    let loaded = load_module(ordinal)?;
+    Ok(cache
+        .lock()
+        .map_err(|_| poisoned())?
+        .entry(ordinal)
+        .or_insert(loaded)
+        .clone())
+}
+
+struct Launch {
+    function: Arc<Function>,
+    grid: u32,
+    threads: u32,
+    arguments: Vec<Argument>,
+    dependent: bool,
+}
+
+impl Foreign for Launch {
+    fn enqueue(self, stream: *mut c_void) -> Result<()> {
+        // SAFETY: arguments match entry signature over buffers retained by the recording.
+        let launch = unsafe {
+            KernelLaunch::new(
+                self.function,
+                stream as usize,
+                self.grid,
+                self.threads,
+                self.arguments,
+            )
+        };
+        let launch = if self.dependent {
+            // SAFETY: every entry in the SM90+ module executes `griddepcontrol.wait` first.
+            unsafe { launch.dependent() }
+        } else {
+            launch
+        };
+        launch.enqueue_on(stream)
+    }
+}
+
+fn idx(value: usize) -> Result<i32> {
+    i32::try_from(value).map_err(|_| Error::invalid("hyper-ops extent exceeds i32"))
+}
+
+fn grid(work: usize, per_block: usize) -> Result<u32> {
+    u32::try_from(work.div_ceil(per_block).max(1))
+        .map_err(|_| Error::invalid("hyper-ops grid exceeds u32"))
+}
+
+fn row_threads(width: usize) -> u32 {
+    let threads = width
+        .next_multiple_of(WARP as usize)
+        .min(MAX_ROW_THREADS as usize);
+    u32::try_from(threads).unwrap_or(MAX_ROW_THREADS)
+}
+
+/// Device-bound launcher for the `hyper-ops` PTX module.
+pub struct TileHyperConnection {
+    ordinal: usize,
+}
+
+impl TileHyperConnection {
+    pub(crate) const fn new(ordinal: usize) -> Self {
+        Self { ordinal }
+    }
+
+    fn record(
+        &self,
+        recording: &Recording<'_>,
+        name: &'static str,
+        grid_size: u32,
+        threads: u32,
+        arguments: Vec<Argument>,
+    ) -> Result<()> {
+        let entries = entries(self.ordinal)?
+            .ok_or_else(|| Error::unsupported("hyper-ops kernels unavailable on this device"))?;
+        let function = entries
+            .functions
+            .get(name)
+            .ok_or_else(|| Error::invariant("hyper-ops entry missing from module"))?;
+        let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
+        recording.foreign(
+            Launch {
+                function: Arc::clone(function),
+                grid: grid_size,
+                threads,
+                arguments,
+                dependent: entries.pdl,
+            },
+            keep,
+        )
+    }
+}
+
+impl HyperConnectionOps for TileHyperConnection {
+    fn scale_const(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        scale: f32,
+    ) -> Result<()> {
+        if out.len() != x.len() {
+            return Err(Error::invalid("scale_const buffer lengths disagree"));
+        }
+        recording.retain(out);
+        recording.retain(x);
+        self.record(
+            recording,
+            "hc_scale_const",
+            grid(out.len(), THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::F32(scale),
+                Argument::I32(idx(out.len())?),
+            ],
+        )
+    }
+
+    fn stream_broadcast(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        shape: StreamShape,
+    ) -> Result<()> {
+        let StreamShape {
+            rows,
+            streams,
+            width: hidden,
+        } = shape;
+        let total = rows * streams * hidden;
+        if x.len() != rows * hidden || out.len() != total {
+            return Err(Error::invalid("stream_broadcast buffer lengths disagree"));
+        }
+        recording.retain(out);
+        recording.retain(x);
+        self.record(
+            recording,
+            "hc_stream_broadcast",
+            grid(total, THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(streams)?),
+                Argument::I32(idx(hidden)?),
+            ],
+        )
+    }
+
+    fn grouped_rms_norm(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        weight: Buffer<'_, f32>,
+        shape: StreamShape,
+        epsilon: f32,
+    ) -> Result<()> {
+        let StreamShape {
+            rows,
+            streams,
+            width: head_dim,
+        } = shape;
+        let total = rows * streams * head_dim;
+        if out.len() != total || x.len() != total || weight.len() != streams * head_dim {
+            return Err(Error::invalid("grouped_rms_norm buffer lengths disagree"));
+        }
+        recording.retain(out);
+        recording.retain(x);
+        recording.retain(weight);
+        let groups = u32::try_from(rows * streams)
+            .map_err(|_| Error::invalid("grouped_rms_norm grid overflow"))?;
+        self.record(
+            recording,
+            "hc_grouped_rms_norm",
+            groups,
+            row_threads(head_dim),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::buffer(weight),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(streams)?),
+                Argument::I32(idx(head_dim)?),
+                Argument::F32(epsilon),
+            ],
+        )
+    }
+
+    fn stream_gate_mean(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        xn: Buffer<'_, f32>,
+        gate: Buffer<'_, f32>,
+        shape: StreamShape,
+    ) -> Result<()> {
+        let StreamShape {
+            rows,
+            streams,
+            width: hidden,
+        } = shape;
+        let total_in = rows * streams * hidden;
+        let total_out = rows * hidden;
+        if xn.len() != total_in || gate.len() != total_in || out.len() != total_out {
+            return Err(Error::invalid("stream_gate_mean buffer lengths disagree"));
+        }
+        recording.retain(out);
+        recording.retain(xn);
+        recording.retain(gate);
+        self.record(
+            recording,
+            "hc_stream_gate_mean",
+            grid(total_out, THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(xn),
+                Argument::buffer(gate),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(streams)?),
+                Argument::I32(idx(hidden)?),
+            ],
+        )
+    }
+
+    fn stream_scatter_add(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        residual: Buffer<'_, f32>,
+        block_out: Buffer<'_, f32>,
+        inject: Buffer<'_, f32>,
+        shape: StreamShape,
+    ) -> Result<()> {
+        let StreamShape {
+            rows,
+            streams,
+            width: hidden,
+        } = shape;
+        let total = rows * streams * hidden;
+        if out.len() != total
+            || residual.len() != total
+            || block_out.len() != rows * hidden
+            || inject.len() != rows * streams
+        {
+            return Err(Error::invalid("stream_scatter_add buffer lengths disagree"));
+        }
+        recording.retain(out);
+        recording.retain(residual);
+        recording.retain(block_out);
+        recording.retain(inject);
+        self.record(
+            recording,
+            "hc_stream_scatter_add",
+            grid(total, THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(residual),
+                Argument::buffer(block_out),
+                Argument::buffer(inject),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(streams)?),
+                Argument::I32(idx(hidden)?),
+            ],
+        )
+    }
+
+    fn ple_gate(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        key: Buffer<'_, f32>,
+        query: Buffer<'_, f32>,
+        value: Buffer<'_, f32>,
+        shape: StreamShape,
+    ) -> Result<()> {
+        let StreamShape {
+            rows,
+            streams,
+            width: hidden,
+        } = shape;
+        let total = rows * streams * hidden;
+        if out.len() != total
+            || key.len() != total
+            || query.len() != total
+            || value.len() != rows * hidden
+        {
+            return Err(Error::invalid("ple_gate buffer lengths disagree"));
+        }
+        recording.retain(out);
+        recording.retain(key);
+        recording.retain(query);
+        recording.retain(value);
+        let groups =
+            u32::try_from(rows * streams).map_err(|_| Error::invalid("ple_gate grid overflow"))?;
+        self.record(
+            recording,
+            "ple_gate",
+            groups,
+            row_threads(hidden),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(key),
+                Argument::buffer(query),
+                Argument::buffer(value),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(streams)?),
+                Argument::I32(idx(hidden)?),
+            ],
+        )
+    }
+
+    fn ple_dilated_conv_lanes(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        state: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        weight: Buffer<'_, f32>,
+        metadata: Buffer<'_, i32>,
+        lanes: usize,
+        plan: DilatedConvPlan,
+        check_active: bool,
+    ) -> Result<()> {
+        let DilatedConvPlan {
+            channels,
+            kernel,
+            dilation,
+        } = plan;
+        let hist = kernel.saturating_sub(1) * dilation;
+        if hist == 0
+            || hist > MAX_PLE_CONV_HISTORY
+            || out.len() != lanes * channels
+            || x.len() != lanes * channels
+            || weight.len() != channels * kernel
+            || state.len() < lanes * channels * hist
+        {
+            return Err(Error::invalid("ple_dilated_conv_lanes operands disagree"));
+        }
+        recording.retain(out);
+        recording.retain(state);
+        recording.retain(x);
+        recording.retain(weight);
+        recording.retain(metadata);
+        self.record(
+            recording,
+            "ple_dilated_conv_lanes",
+            grid(lanes * channels, THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(state),
+                Argument::buffer(x),
+                Argument::buffer(weight),
+                Argument::buffer(metadata),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(channels)?),
+                Argument::I32(idx(kernel)?),
+                Argument::I32(idx(dilation)?),
+                Argument::I32(i32::from(check_active)),
+            ],
+        )
+    }
+
+    fn ple_dilated_conv_prefill(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        state: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        weight: Buffer<'_, f32>,
+        metadata: Buffer<'_, i32>,
+        plan: DilatedConvPlan,
+    ) -> Result<()> {
+        let DilatedConvPlan {
+            channels,
+            kernel,
+            dilation,
+        } = plan;
+        let hist = kernel.saturating_sub(1) * dilation;
+        if hist == 0
+            || hist > MAX_PLE_CONV_HISTORY
+            || out.len() != x.len()
+            || !x.len().is_multiple_of(channels)
+            || weight.len() != channels * kernel
+            || state.len() < channels * hist
+        {
+            return Err(Error::invalid("ple_dilated_conv_prefill operands disagree"));
+        }
+        recording.retain(out);
+        recording.retain(state);
+        recording.retain(x);
+        recording.retain(weight);
+        recording.retain(metadata);
+        self.record(
+            recording,
+            "ple_dilated_conv_prefill",
+            grid(channels, THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(state),
+                Argument::buffer(x),
+                Argument::buffer(weight),
+                Argument::buffer(metadata),
+                Argument::I32(idx(channels)?),
+                Argument::I32(idx(kernel)?),
+                Argument::I32(idx(dilation)?),
+            ],
+        )
+    }
+}

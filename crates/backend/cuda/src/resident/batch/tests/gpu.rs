@@ -130,6 +130,7 @@ impl Fixture {
             embeddings: BTreeMap::new(),
             rope_axes: BTreeMap::new(),
             rope_frequencies: BTreeMap::new(),
+            ple_staging: None,
             mrope: false,
             prompt_scratch: PromptScratchRegistry::default(),
         };

@@ -11,5 +11,6 @@ mod package;
 mod platform;
 mod qwen35;
 mod qwen3vl;
+mod qwen4;
 mod support;
 mod tokenizer;

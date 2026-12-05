@@ -24,8 +24,11 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// The kernels' PTX, built by `tools/cuda/kernels.py` from the registered source.
-const PTX: &str = include_str!("../../../cuda/kernels/inkling-ops/inkling-ops-sm120.ptx");
+/// SM90+ PTX with programmatic dependent launch and thread-block clusters (Hopper and Blackwell).
+const PTX_SM90: &str = include_str!("../../../cuda/kernels/inkling-ops/inkling-ops-sm90.ptx");
+/// Portable SM75+ PTX without PDL or thread-block clusters (Turing, Ampere, Ada).
+const PTX_PORTABLE: &str =
+    include_str!("../../../cuda/kernels/inkling-ops-portable/inkling-ops-sm75.ptx");
 /// Threads of element-wise and row launches.
 const THREADS: u32 = 256;
 /// Values of each source one depth-mix thread keeps in registers (the entry's `MIX_VALUES`).
@@ -58,12 +61,8 @@ const HEAD_CLIP_ARGUMENTS: usize = 9;
 /// Entry parameters of one short convolution slot: output, three histories, input, weight, taps,
 /// channels and heads.
 const SHORT_CONV_ARGUMENTS: usize = 9;
-/// Every entry of the module.
-const ENTRIES: [&str; 18] = [
-    "inkling_attention_f32_cluster",
-    "inkling_attention_f16_cluster",
-    "inkling_attention_fp8_cluster",
-    "inkling_depth_mix_cluster",
+/// Non-clustered entries shared by both the SM90+ and portable SM75+ modules.
+const BASE_ENTRIES: [&str; 14] = [
     "inkling_split_columns",
     "inkling_softcap_glu",
     "inkling_gated_update",
@@ -79,11 +78,49 @@ const ENTRIES: [&str; 18] = [
     "inkling_attention_f16",
     "inkling_attention_fp8",
 ];
+/// Thread-block cluster entries present only in the SM90+ module.
+const CLUSTER_ENTRIES: [&str; 4] = [
+    "inkling_attention_f32_cluster",
+    "inkling_attention_f16_cluster",
+    "inkling_attention_fp8_cluster",
+    "inkling_depth_mix_cluster",
+];
 
-/// The loaded entries of one device.
-struct Entries(BTreeMap<&'static str, Arc<Function>>);
+/// The loaded entries of one device, plus which SM90+ capabilities the loaded tier enables.
+struct Entries {
+    functions: BTreeMap<&'static str, Arc<Function>>,
+    pdl: bool,
+    clustered: bool,
+}
 
-/// Entries per device ordinal; `None` when the device cannot load the PTX.
+fn load_module(ordinal: usize) -> Result<Option<Arc<Entries>>> {
+    let device = Device::new(ordinal).map_err(backend_error)?;
+    let (module, pdl, clustered) = match device.load_module_from_ptx_src(PTX_SM90) {
+        Ok(module) => (module, true, true),
+        Err(_) => match device.load_module_from_ptx_src(PTX_PORTABLE) {
+            Ok(module) => (module, false, false),
+            Err(_) => return Ok(None),
+        },
+    };
+    let mut functions = BTreeMap::new();
+    for name in BASE_ENTRIES {
+        let function = module.load_function(name).map_err(backend_error)?;
+        functions.insert(name, Arc::new(function));
+    }
+    if clustered {
+        for name in CLUSTER_ENTRIES {
+            let function = module.load_function(name).map_err(backend_error)?;
+            functions.insert(name, Arc::new(function));
+        }
+    }
+    Ok(Some(Arc::new(Entries {
+        functions,
+        pdl,
+        clustered,
+    })))
+}
+
+/// Entries per device ordinal; `None` when the device cannot load either PTX tier.
 fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     static LOADED: OnceLock<Mutex<BTreeMap<usize, Option<Arc<Entries>>>>> = OnceLock::new();
     let cache = LOADED.get_or_init(Mutex::default);
@@ -92,18 +129,7 @@ fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     if let Some(entries) = cached {
         return Ok(entries);
     }
-    let device = Device::new(ordinal).map_err(backend_error)?;
-    let loaded = match device.load_module_from_ptx_src(PTX) {
-        Ok(module) => {
-            let mut functions = BTreeMap::new();
-            for name in ENTRIES {
-                let function = module.load_function(name).map_err(backend_error)?;
-                functions.insert(name, Arc::new(function));
-            }
-            Some(Arc::new(Entries(functions)))
-        }
-        Err(_) => None,
-    };
+    let loaded = load_module(ordinal)?;
     Ok(cache
         .lock()
         .map_err(|_| poisoned())?
@@ -118,6 +144,7 @@ struct Launch {
     grid: u32,
     threads: u32,
     arguments: Vec<Argument>,
+    dependent: bool,
 }
 
 impl Foreign for Launch {
@@ -133,9 +160,13 @@ impl Foreign for Launch {
                 self.arguments,
             )
         };
-        // SAFETY: every entry of the module waits on its predecessor before touching memory
-        // (`await_predecessor`), so it may launch dependent on it.
-        let launch = unsafe { launch.dependent() };
+        let launch = if self.dependent {
+            // SAFETY: every entry of the SM90+ module waits on its predecessor before touching
+            // memory (`await_predecessor`), so it may launch dependent on it.
+            unsafe { launch.dependent() }
+        } else {
+            launch
+        };
         launch.enqueue_on(stream)
     }
 }
@@ -248,22 +279,23 @@ fn cache_entries(
 }
 
 /// The entry and shape of an attention launch over `units` (row, head) pairs, from the plain and
-/// clustered `entries` of its cache format: decode lanes spread each pair over a cluster of CTAs,
-/// prompt chunks already launch a block per pair.
+/// clustered `entries` of its cache format: decode lanes spread each pair over a cluster of CTAs
+/// when the loaded module supports clusters, and otherwise use the plain single-CTA form.
 fn attention_launch(
     [plain, clustered]: [&'static str; 2],
     rows: Rows,
     units: usize,
+    clustered_supported: bool,
 ) -> Result<(&'static str, (u32, u32))> {
     Ok(match rows {
-        Rows::Lanes => (
+        Rows::Lanes if clustered_supported => (
             clustered,
             (
                 grid(units * ATTENTION_CLUSTER, 1)?,
                 CLUSTER_ATTENTION_THREADS,
             ),
         ),
-        Rows::Prefill => (plain, (grid(units, 1)?, PROMPT_ATTENTION_THREADS)),
+        Rows::Lanes | Rows::Prefill => (plain, (grid(units, 1)?, PROMPT_ATTENTION_THREADS)),
     })
 }
 
@@ -289,7 +321,7 @@ impl TileBlockResidual {
         let entries = entries(self.ordinal)?
             .ok_or_else(|| Error::unsupported("block-residual kernels on this device"))?;
         let function = entries
-            .0
+            .functions
             .get(name)
             .ok_or_else(|| Error::invariant("inkling entry missing from its module"))?;
         let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
@@ -299,6 +331,7 @@ impl TileBlockResidual {
                 grid,
                 threads,
                 arguments,
+                dependent: entries.pdl,
             },
             keep,
         )
@@ -690,10 +723,11 @@ impl BlockResidual for TileBlockResidual {
             recording.retain(*out);
         }
         let rows = first.len() / hidden;
+        let clustered = entries(self.ordinal)?.is_some_and(|loaded| loaded.clustered);
         // A few decode rows spread each row over a cluster of CTAs and mix every query in one
-        // launch; prompt chunks have enough rows to fill the device with one CTA per row and
-        // launch one query at a time. Each thread keeps its values of every source in registers.
-        if rows <= CLUSTER_ROWS {
+        // launch on SM90+; prompt chunks and pre-SM90 devices use one CTA per row. Each thread
+        // keeps its values of every source in registers.
+        if rows <= CLUSTER_ROWS && clustered {
             let threads = row_threads(hidden.div_ceil(MIX_CLUSTER).div_ceil(CLUSTER_VALUES));
             for (chunk, group) in outs.chunks(MAX_MIX_QUERIES).enumerate() {
                 let first_query = chunk * MAX_MIX_QUERIES;
@@ -880,7 +914,7 @@ impl BlockResidual for TileBlockResidual {
             return Err(Error::invalid("biased attention operands"));
         }
         positions.rows.check(positions.metadata, rows)?;
-        let (entries, keys, values) = cache_entries(recording, cache.buffers);
+        let (names, keys, values) = cache_entries(recording, cache.buffers);
         for buffer in [out, query, relative, bank, sinks] {
             recording.retain(buffer);
         }
@@ -909,7 +943,8 @@ impl BlockResidual for TileBlockResidual {
             Argument::F32(cache.scales[0]),
             Argument::F32(cache.scales[1]),
         ];
-        let (name, shape) = attention_launch(entries, positions.rows, rows * heads)?;
+        let clustered = entries(self.ordinal)?.is_some_and(|loaded| loaded.clustered);
+        let (name, shape) = attention_launch(names, positions.rows, rows * heads, clustered)?;
         self.record(recording, name, shape, arguments)
     }
 }

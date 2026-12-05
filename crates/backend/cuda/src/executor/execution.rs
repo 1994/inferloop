@@ -717,6 +717,7 @@ impl CudaExecutor {
             return;
         };
         if self.worker.is_none()
+            || self.loaded.has_ple()
             || pool.verify().is_some()
             || self.drafter.pool().is_some()
             || !self.draft_pooling().prompt_burst()
@@ -794,7 +795,7 @@ impl CudaExecutor {
         outputs: &mut [Option<TaskOutput>],
         snapshots: &mut Vec<prefix::CachedPrefix>,
     ) -> Result<()> {
-        if self.worker.as_ref().is_none_or(|w| w.bursts.is_empty()) {
+        if self.loaded.has_ple() || self.worker.as_ref().is_none_or(|w| w.bursts.is_empty()) {
             return Ok(());
         }
         let selected: Vec<(usize, usize)> = tasks
@@ -1054,6 +1055,18 @@ impl CudaExecutor {
         newly.extend_from_slice(&homed);
         participants.extend_from_slice(&newly);
         participants.sort_unstable_by_key(|&(index, _)| index);
+        if self.loaded.sparse_attention_budget().is_some() || self.loaded.has_ple() {
+            let mut ple_entries = Vec::with_capacity(participants.len());
+            for &(index, slot) in &participants {
+                let state = &self.states[&tasks[index].state];
+                let ExecutionInput::Decode { position, token } = tasks[index].tokens else {
+                    return Err(Error::invalid("non-decode task in slot segment"));
+                };
+                self.loaded.check_sparse_budget(position + 1)?;
+                ple_entries.push((slot, state.history.as_slice(), token));
+            }
+            self.loaded.upload_ple_slots(pool.width(), &ple_entries)?;
+        }
         if let Err(error) = profiling::phase_async(
             ExecutionPhase::SlotDecode,
             slot_replay(
@@ -1784,6 +1797,12 @@ impl Sequence {
         while offset < tokens.len() {
             let count = self.chunk_len(tokens.len() - offset);
             let position = self.history.len() + offset;
+            loaded.check_sparse_budget(position + count)?;
+            loaded.upload_ple_chunk(
+                &self.history,
+                &tokens[..offset],
+                &tokens[offset..offset + count],
+            )?;
             let last = offset + count == tokens.len();
             let read_logits = last && readout != OutputReadout::None;
             let device_prime = speculate && self.primes_on_device(count);

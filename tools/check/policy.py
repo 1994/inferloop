@@ -180,6 +180,10 @@ def check_exceptions():
                         # entry's indexing, retains the operands and module, and launches on the
                         # recording's stream.
                         TILE_KERNELS / "block_residual.rs",
+                        # Hyper-connection and Engram/PLE PTX boundary: checks every operand extent
+                        # against the entry's indexing, retains the operands and module, and
+                        # launches on the recording's stream.
+                        TILE_KERNELS / "hyper_connection.rs",
                         # Bidirectional encoder PTX boundary: checks every operand extent against
                         # the entry's indexing and launches on the owning device stream.
                         TILE_KERNELS / "encoder.rs",

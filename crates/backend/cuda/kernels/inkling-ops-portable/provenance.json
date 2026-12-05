@@ -1,0 +1,19 @@
+{
+  "target": "sm_75",
+  "compiler": "nvcc V13.5.37",
+  "language": "CUDA C++ device code; no host C++ runtime",
+  "arguments": [
+    "--ptx",
+    "-arch=compute_75",
+    "-DINFER_NO_CLUSTER",
+    "-O3",
+    "--fmad=false",
+    "--ftz=false",
+    "--prec-div=true",
+    "--prec-sqrt=true"
+  ],
+  "source_sha256": "5523ef9221a65d79b4c6b77ee0c55bbfc32932b731edb7d6eb855d419215d6ea",
+  "ptx_sha256": "9c26f89ea1b8a3c3a0b5e10e53da150d3251d7f155cf6dbdd5cbc98893b85673",
+  "numeric_evidence": "crates/backend/cuda/src/resident/inkling_ops_tests.rs against infer-reference-ops",
+  "contract": "Block-residual decoder operators on F32 rows with F32 accumulation (portable SM75+ tier without PDL or thread-block clusters for Turing, Ampere, and Ada)"
+}

@@ -30,6 +30,46 @@ struct NodeDispatch {
 }
 type DispatchStep = (Pipeline, Vec<u32>, u32, u64);
 
+fn hyper_connection_dispatch(args: &NodeArgs) -> Result<Vec<DispatchStep>> {
+    Ok(match args {
+        NodeArgs::StreamBroadcast(a) => vec![(
+            Pipeline::StreamBroadcast,
+            a.words().into(),
+            a.streams
+                .checked_mul(a.hidden)
+                .ok_or_else(|| Error::invalid("stream broadcast width overflow"))?,
+            0,
+        )],
+        NodeArgs::GroupedRmsNorm(a) => {
+            let (_, threads) = norm_groups(a.streams * a.head_dim, a.head_dim);
+            vec![(
+                Pipeline::GroupedRmsNorm,
+                a.words().into(),
+                a.streams,
+                threads,
+            )]
+        }
+        NodeArgs::StreamGateMean(a) => {
+            vec![(Pipeline::StreamGateMean, a.words().into(), a.hidden, 0)]
+        }
+        NodeArgs::StreamScatterAdd(a) => vec![(
+            Pipeline::StreamScatterAdd,
+            a.words().into(),
+            a.streams
+                .checked_mul(a.hidden)
+                .ok_or_else(|| Error::invalid("stream scatter width overflow"))?,
+            0,
+        )],
+        NodeArgs::PleEmbed(a) => vec![(Pipeline::PleEmbed, a.words().into(), a.width, 0)],
+        NodeArgs::PleGate(a) => {
+            let (_, threads) = norm_groups(a.streams * a.hidden, a.hidden);
+            vec![(Pipeline::PleGate, a.words().into(), a.streams, threads)]
+        }
+        NodeArgs::DilatedConv(a) => vec![(Pipeline::DilatedConv, a.words().into(), a.channels, 0)],
+        _ => return Err(Error::invariant("unexpected hyper-connection dispatch")),
+    })
+}
+
 impl MetalBackend {
     pub(super) fn prepare_forward(&mut self) -> Result<()> {
         let pages = PageGeometry {
@@ -168,6 +208,13 @@ impl MetalBackend {
                     BIDIR_ATTENTION_SIMDGROUPS * SIMD_LANES,
                 )]
             }
+            NodeArgs::StreamBroadcast(_)
+            | NodeArgs::GroupedRmsNorm(_)
+            | NodeArgs::StreamGateMean(_)
+            | NodeArgs::StreamScatterAdd(_)
+            | NodeArgs::PleEmbed(_)
+            | NodeArgs::PleGate(_)
+            | NodeArgs::DilatedConv(_) => hyper_connection_dispatch(&args)?,
         })
     }
 
@@ -415,14 +462,18 @@ const fn block_values(encoding: StorageEncoding) -> Option<u32> {
     match encoding {
         StorageEncoding::F32 | StorageEncoding::Bf16 | StorageEncoding::F16 => None,
         StorageEncoding::Grouped(
-            GroupedIntFormat::Q4K | GroupedIntFormat::Q5K | GroupedIntFormat::Q6K,
+            GroupedIntFormat::Q4K
+            | GroupedIntFormat::Q5K
+            | GroupedIntFormat::Q6K
+            | GroupedIntFormat::Iq4Xs,
         ) => Some(K_BLOCK_VALUES),
         StorageEncoding::Grouped(
             GroupedIntFormat::Q4_0
             | GroupedIntFormat::Q4_1
             | GroupedIntFormat::Q5_0
             | GroupedIntFormat::Q5_1
-            | GroupedIntFormat::Q8_0,
+            | GroupedIntFormat::Q8_0
+            | GroupedIntFormat::Iq4Nl,
         ) => Some(LEGACY_BLOCK_VALUES),
         StorageEncoding::Affine(format) => Some(format.group()),
     }

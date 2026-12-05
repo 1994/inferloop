@@ -148,6 +148,8 @@ pub struct ProgramWeights {
     pub expert_banks: BTreeMap<TensorId, moe::ExpertBank>,
     pub constants: BTreeMap<TensorId, Allocation<f32>>,
     pub embeddings: BTreeMap<TensorId, Allocation<bf16>>,
+    /// Per-step host-staged Engram/PLE embedding rows `[MAX_PLE_STAGING_ROWS, ple_width]`.
+    pub ple_staging: Option<Allocation<f32>>,
     pub rope_axes: BTreeMap<infer_core::OpId, Allocation<i32>>,
     pub rope_frequencies: BTreeMap<infer_core::OpId, Allocation<f32>>,
     /// Whether the model's `RoPE` carries three-axis (`t`, `h`, `w`) positions.
@@ -1893,6 +1895,9 @@ pub(super) fn state_shapes(
         let shapes = match kind {
             StateKind::Conv if spec.shape.len() == 2 && spec.shape[1] == CONV_KERNEL_SIZE => {
                 vec![vec![spec.shape[0]]; CONV_STATE_TENSORS]
+            }
+            StateKind::Conv if spec.shape.len() == 2 && spec.shape[1] > 1 => {
+                vec![vec![spec.shape[0] * (spec.shape[1] - 1)]]
             }
             StateKind::LinearAttention => vec![spec.shape.clone()],
             // Head-major `[kv_heads, capacity, head_dim]` from the start, so every program

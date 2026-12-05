@@ -90,6 +90,7 @@ fn fixture_at(
         input_scales: BTreeMap::new(),
         rope_axes: BTreeMap::new(),
         rope_frequencies: BTreeMap::new(),
+        ple_staging: None,
     };
     Ok((graph, weights))
 }

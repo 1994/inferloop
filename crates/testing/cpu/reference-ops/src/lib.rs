@@ -4,6 +4,7 @@
 //! and the state layout. This crate is that reference: it executes no model, and the CUDA checks
 //! compare against it rather than against a backend.
 
+mod hyper_connection;
 mod kernels;
 mod mixing;
 

@@ -18,8 +18,10 @@ namespace {
 // the previous kernel finishes. It waits for that kernel's completion and memory before touching
 // any memory, then lets the next kernel be scheduled; only the launch latency overlaps.
 __device__ __forceinline__ void await_predecessor() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 }
 
 
@@ -28,6 +30,33 @@ constexpr int NVFP4_GROUP = 16;
 constexpr int MX_GROUP = 32;
 constexpr int Q8_GROUP = 32;
 constexpr int Q8_BYTES = 34;
+constexpr int QK_K = 256;
+constexpr int Q4_K_BYTES = 144;
+constexpr int Q5_K_BYTES = 176;
+constexpr int Q6_K_BYTES = 210;
+constexpr int IQ4_NL_GROUP = 32;
+constexpr int IQ4_NL_BYTES = 18;
+constexpr int IQ4_XS_BYTES = 136;
+
+__device__ __constant__ int8_t KVALUES_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
+
+__device__ __forceinline__ float half_at(const uint8_t* p) {
+    __half_raw raw;
+    raw.x = static_cast<unsigned short>(p[0] | (p[1] << 8));
+    return __half2float(__half(raw));
+}
+
+__device__ __forceinline__ void k_scale_min(int group, const uint8_t* scales, uint8_t* sc, uint8_t* mn) {
+    if (group < 4) {
+        *sc = scales[group] & 63u;
+        *mn = scales[group + 4] & 63u;
+    } else {
+        *sc = static_cast<uint8_t>((scales[group + 4] & 15u) | ((scales[group - 4] >> 6) << 4));
+        *mn = static_cast<uint8_t>((scales[group + 4] >> 4) | ((scales[group] >> 6) << 4));
+    }
+}
 // Expert-major form: weight rows per block (four warps of 16), routed pairs per pass (two warps
 // of 16), input columns per staged step, threads per block, and the most pairs one launch gathers
 // per expert (the host refuses more routed rows). Staged rows are padded by PAD_K elements so the
@@ -129,6 +158,197 @@ __device__ __forceinline__ bool locate(
     output->row_offset = static_cast<int64_t>(expert) * rows + row;
     output->x = x + (static_cast<int64_t>(token) * (routed ? active : 1) + (routed ? rank : 0)) * input;
     return true;
+}
+
+struct Q4KRaw {
+    float factor;
+    float bias;
+    uint8_t qs[PIECE];
+    uint8_t shift;
+};
+
+struct Q5KRaw {
+    float factor;
+    float bias;
+    uint8_t qs[PIECE];
+    uint8_t qh[PIECE];
+    uint8_t shift;
+    uint8_t high_bit;
+};
+
+struct Q6KRaw {
+    float scale;
+    uint8_t ql[PIECE];
+    uint8_t qh[PIECE];
+    uint8_t low_shift;
+    uint8_t high_shift;
+};
+
+struct Iq4Raw {
+    float scale;
+    uint8_t qs[PIECE];
+    uint8_t shift;
+};
+
+__device__ __forceinline__ Q4KRaw fetch_q4_k(const uint8_t* blocks, int64_t cell, int input, int column) {
+    const uint8_t* block = blocks + (cell * (input / QK_K) + column / QK_K) * Q4_K_BYTES;
+    const int sub = column % QK_K;
+    const int group = sub / 32;
+    const int pair = group / 2;
+    const int part = group % 2;
+    const int lane0 = sub % 32;
+    uint8_t sc = 0;
+    uint8_t mn = 0;
+    k_scale_min(group, block + 4, &sc, &mn);
+    Q4KRaw raw;
+    raw.factor = half_at(block) * static_cast<float>(sc);
+    raw.bias = half_at(block + 2) * static_cast<float>(mn);
+    raw.shift = static_cast<uint8_t>(part * 4);
+    const uint8_t* src = block + 16 + pair * 32 + lane0;
+#pragma unroll
+    for (int i = 0; i < PIECE; ++i) {
+        raw.qs[i] = src[i];
+    }
+    return raw;
+}
+
+__device__ __forceinline__ void decode_q4_k(const Q4KRaw& raw, float* w) {
+#pragma unroll
+    for (int i = 0; i < PIECE; ++i) {
+        const uint32_t code = (raw.qs[i] >> raw.shift) & 15u;
+        w[i] = raw.factor * static_cast<float>(code) - raw.bias;
+    }
+}
+
+__device__ __forceinline__ Q5KRaw fetch_q5_k(const uint8_t* blocks, int64_t cell, int input, int column) {
+    const uint8_t* block = blocks + (cell * (input / QK_K) + column / QK_K) * Q5_K_BYTES;
+    const int sub = column % QK_K;
+    const int group = sub / 32;
+    const int pair = group / 2;
+    const int part = group % 2;
+    const int lane0 = sub % 32;
+    uint8_t sc = 0;
+    uint8_t mn = 0;
+    k_scale_min(group, block + 4, &sc, &mn);
+    Q5KRaw raw;
+    raw.factor = half_at(block) * static_cast<float>(sc);
+    raw.bias = half_at(block + 2) * static_cast<float>(mn);
+    raw.shift = static_cast<uint8_t>(part * 4);
+    raw.high_bit = static_cast<uint8_t>(1u << group);
+    const uint8_t* src_qh = block + 16 + lane0;
+    const uint8_t* src_qs = block + 48 + pair * 32 + lane0;
+#pragma unroll
+    for (int i = 0; i < PIECE; ++i) {
+        raw.qs[i] = src_qs[i];
+        raw.qh[i] = src_qh[i];
+    }
+    return raw;
+}
+
+__device__ __forceinline__ void decode_q5_k(const Q5KRaw& raw, float* w) {
+#pragma unroll
+    for (int i = 0; i < PIECE; ++i) {
+        const uint32_t low = (raw.qs[i] >> raw.shift) & 15u;
+        const uint32_t high = (raw.qh[i] & raw.high_bit) ? 16u : 0u;
+        w[i] = raw.factor * static_cast<float>(low | high) - raw.bias;
+    }
+}
+
+__device__ __forceinline__ Q6KRaw fetch_q6_k(const uint8_t* blocks, int64_t cell, int input, int column) {
+    const uint8_t* block = blocks + (cell * (input / QK_K) + column / QK_K) * Q6_K_BYTES;
+    const int sub = column % QK_K;
+    const int half = sub / 128;
+    const int part = (sub % 128) / 32;
+    const int lane0 = sub % 32;
+    const int8_t sc = static_cast<int8_t>(block[192 + sub / 16]);
+    Q6KRaw raw;
+    raw.scale = half_at(block + 208) * static_cast<float>(sc);
+    raw.low_shift = static_cast<uint8_t>(part >= 2 ? 4 : 0);
+    raw.high_shift = static_cast<uint8_t>(part * 2);
+    const uint8_t* src_ql = block + half * 64 + (part & 1) * 32 + lane0;
+    const uint8_t* src_qh = block + 128 + half * 32 + lane0;
+#pragma unroll
+    for (int i = 0; i < PIECE; ++i) {
+        raw.ql[i] = src_ql[i];
+        raw.qh[i] = src_qh[i];
+    }
+    return raw;
+}
+
+__device__ __forceinline__ void decode_q6_k(const Q6KRaw& raw, float* w) {
+#pragma unroll
+    for (int i = 0; i < PIECE; ++i) {
+        const uint32_t low = (raw.ql[i] >> raw.low_shift) & 15u;
+        const uint32_t high = (raw.qh[i] >> raw.high_shift) & 3u;
+        const int code = static_cast<int>(low | (high << 4)) - 32;
+        w[i] = raw.scale * static_cast<float>(code);
+    }
+}
+
+__device__ __forceinline__ Iq4Raw fetch_iq4_nl(const uint8_t* blocks, int64_t cell, int input, int column) {
+    const uint8_t* block = blocks + (cell * (input / IQ4_NL_GROUP) + column / IQ4_NL_GROUP) * IQ4_NL_BYTES;
+    Iq4Raw raw;
+    raw.scale = half_at(block);
+    raw.shift = static_cast<uint8_t>(((column % IQ4_NL_GROUP) / PIECE) * 4);
+    const uint8_t* src = block + 2;
+#pragma unroll
+    for (int i = 0; i < PIECE; ++i) {
+        raw.qs[i] = src[i];
+    }
+    return raw;
+}
+
+__device__ __forceinline__ Iq4Raw fetch_iq4_xs(const uint8_t* blocks, int64_t cell, int input, int column) {
+    const uint8_t* block = blocks + (cell * (input / QK_K) + column / QK_K) * IQ4_XS_BYTES;
+    const int sub = (column % QK_K) / 32;
+    const uint16_t sh = static_cast<uint16_t>(block[2] | (block[3] << 8));
+    const uint8_t sl = block[4 + sub / 2];
+    const int ls = static_cast<int>(((sl >> (4 * (sub & 1))) & 15u) | (((sh >> (2 * sub)) & 3u) << 4));
+    Iq4Raw raw;
+    raw.scale = half_at(block) * static_cast<float>(ls - 32);
+    raw.shift = static_cast<uint8_t>(((column % 32) / PIECE) * 4);
+    const uint8_t* src = block + 8 + sub * PIECE;
+#pragma unroll
+    for (int i = 0; i < PIECE; ++i) {
+        raw.qs[i] = src[i];
+    }
+    return raw;
+}
+
+__device__ __forceinline__ void decode_iq4(const Iq4Raw& raw, float* w) {
+#pragma unroll
+    for (int i = 0; i < PIECE; ++i) {
+        const uint32_t nibble = (raw.qs[i] >> raw.shift) & 15u;
+        w[i] = raw.scale * static_cast<float>(KVALUES_IQ4NL[nibble]);
+    }
+}
+
+template <typename Fetch, typename Decode>
+__device__ void expert_warp_grouped(
+    float* out, const float* x, const float* routes, int tokens, int active, int rows, int input,
+    int routed, int experts, Fetch fetch, Decode decode) {
+    Output output;
+    if (!locate(x, routes, tokens, active, rows, input, routed, experts, &output)) {
+        return;
+    }
+    const int lane = threadIdx.x % WARP;
+    const int pieces = input / PIECE;
+    const float4* values = reinterpret_cast<const float4*>(output.x);
+    float sum = 0.0f;
+    for (int piece = lane; piece < pieces; piece += WARP) {
+        auto raw = fetch(output.row_offset, piece * PIECE);
+        float w[PIECE];
+        decode(raw, w);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float4 a = values[piece * 4 + g];
+            sum += w[4 * g] * a.x + w[4 * g + 1] * a.y + w[4 * g + 2] * a.z + w[4 * g + 3] * a.w;
+        }
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) {
+        out[output.index] = sum;
+    }
 }
 
 // Expert-major form for many routed rows (a prompt chunk), as a BF16 tensor-core product per
@@ -514,6 +734,116 @@ __global__ void expert_major_q8_0(
         }
     };
     expert_major(out, x, routes, tokens, active, rows, input, routed, expert, first_row, 1.0f, fetch, decode);
+}
+
+__global__ void expert_q4_k(
+    float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
+    int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    expert_warp_grouped(
+        out, x, routes, tokens, active, rows, input, routed, experts,
+        [&](int64_t cell, int col) { return fetch_q4_k(blocks, cell, input, col); }, decode_q4_k);
+}
+
+__global__ void expert_major_q4_k(
+    float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
+    int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+    const int expert = blockIdx.x / tiles;
+    const int first_row = (blockIdx.x % tiles) * TILE_ROWS;
+    if (expert >= experts) return;
+    expert_major(
+        out, x, routes, tokens, active, rows, input, routed, expert, first_row, 1.0f,
+        [&](int64_t cell, int col) { return fetch_q4_k(blocks, cell, input, col); }, decode_q4_k);
+}
+
+__global__ void expert_q5_k(
+    float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
+    int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    expert_warp_grouped(
+        out, x, routes, tokens, active, rows, input, routed, experts,
+        [&](int64_t cell, int col) { return fetch_q5_k(blocks, cell, input, col); }, decode_q5_k);
+}
+
+__global__ void expert_major_q5_k(
+    float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
+    int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+    const int expert = blockIdx.x / tiles;
+    const int first_row = (blockIdx.x % tiles) * TILE_ROWS;
+    if (expert >= experts) return;
+    expert_major(
+        out, x, routes, tokens, active, rows, input, routed, expert, first_row, 1.0f,
+        [&](int64_t cell, int col) { return fetch_q5_k(blocks, cell, input, col); }, decode_q5_k);
+}
+
+__global__ void expert_q6_k(
+    float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
+    int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    expert_warp_grouped(
+        out, x, routes, tokens, active, rows, input, routed, experts,
+        [&](int64_t cell, int col) { return fetch_q6_k(blocks, cell, input, col); }, decode_q6_k);
+}
+
+__global__ void expert_major_q6_k(
+    float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
+    int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+    const int expert = blockIdx.x / tiles;
+    const int first_row = (blockIdx.x % tiles) * TILE_ROWS;
+    if (expert >= experts) return;
+    expert_major(
+        out, x, routes, tokens, active, rows, input, routed, expert, first_row, 1.0f,
+        [&](int64_t cell, int col) { return fetch_q6_k(blocks, cell, input, col); }, decode_q6_k);
+}
+
+__global__ void expert_iq4_nl(
+    float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
+    int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    expert_warp_grouped(
+        out, x, routes, tokens, active, rows, input, routed, experts,
+        [&](int64_t cell, int col) { return fetch_iq4_nl(blocks, cell, input, col); }, decode_iq4);
+}
+
+__global__ void expert_major_iq4_nl(
+    float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
+    int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+    const int expert = blockIdx.x / tiles;
+    const int first_row = (blockIdx.x % tiles) * TILE_ROWS;
+    if (expert >= experts) return;
+    expert_major(
+        out, x, routes, tokens, active, rows, input, routed, expert, first_row, 1.0f,
+        [&](int64_t cell, int col) { return fetch_iq4_nl(blocks, cell, input, col); }, decode_iq4);
+}
+
+__global__ void expert_iq4_xs(
+    float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
+    int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    expert_warp_grouped(
+        out, x, routes, tokens, active, rows, input, routed, experts,
+        [&](int64_t cell, int col) { return fetch_iq4_xs(blocks, cell, input, col); }, decode_iq4);
+}
+
+__global__ void expert_major_iq4_xs(
+    float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
+    int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+    const int expert = blockIdx.x / tiles;
+    const int first_row = (blockIdx.x % tiles) * TILE_ROWS;
+    if (expert >= experts) return;
+    expert_major(
+        out, x, routes, tokens, active, rows, input, routed, expert, first_row, 1.0f,
+        [&](int64_t cell, int col) { return fetch_iq4_xs(blocks, cell, input, col); }, decode_iq4);
 }
 
 }  // extern "C"

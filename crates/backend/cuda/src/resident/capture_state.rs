@@ -85,6 +85,7 @@ impl Capture<'_> {
             .ok_or_else(|| error("missing state binding"))?;
         match node.op {
             TensorOp::ShortConv { .. } => return self.record_short_conv(node, output, id),
+            TensorOp::DilatedConv { .. } => return self.record_dilated_conv(node, output, id),
             TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => {
                 return self.record_biased_attention(node, output, id);
             }

@@ -540,7 +540,7 @@ pub fn write_safetensors(
     unsafe_code,
     reason = "Read-only file mapping is isolated here; model assets must remain immutable while loaded"
 )]
-fn map_weights(file: &File) -> Result<memmap2::Mmap> {
+pub fn map_weights(file: &File) -> Result<memmap2::Mmap> {
     // SAFETY: Only immutable byte slices are exposed, bounded by the mapping and
     // tied to its lifetime. Model assets must not be modified or truncated while
     // loaded (the SafetensorsFile contract); deploy replacements by rename.

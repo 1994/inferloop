@@ -22,6 +22,7 @@ impl MetalBackend {
                 plan: self.load_plan.clone(),
                 identity: self.identity.clone(),
             },
+            self.ple_table.clone(),
             self.config.clone(),
         )
     }

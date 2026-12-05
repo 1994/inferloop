@@ -5,6 +5,25 @@ use infer_ir::{FeedForward, ModelIr, RouteScoring, TensorOp};
 
 impl Builder {
     pub(crate) fn moe(&mut self, x: TensorId, prefix: &str, model: &ModelIr) -> Result<TensorId> {
+        let hidden = model.hidden_size;
+        let norm = self.norm(
+            x,
+            format!("{prefix}.post_attention_layernorm.weight"),
+            hidden,
+            hidden,
+            model,
+        )?;
+        let output = self.moe_core(norm, prefix, model)?;
+        self.one(TensorOp::Add, vec![x, output], hidden)
+    }
+
+    /// Routed `MoE` plus optional sigmoid-gated shared expert on an already-normalized input `norm`.
+    pub(crate) fn moe_core(
+        &mut self,
+        norm: TensorId,
+        prefix: &str,
+        model: &ModelIr,
+    ) -> Result<TensorId> {
         let FeedForward::Moe {
             experts,
             active,
@@ -17,13 +36,6 @@ impl Builder {
             return Err(Error::invariant("MoE recipe"));
         };
         let hidden = model.hidden_size;
-        let norm = self.norm(
-            x,
-            format!("{prefix}.post_attention_layernorm.weight"),
-            hidden,
-            hidden,
-            model,
-        )?;
         let scores = self.linear(norm, format!("{prefix}.mlp.gate.weight"), hidden, experts)?;
         let routes = self.one(
             TensorOp::MoeRoute {
@@ -75,7 +87,7 @@ impl Builder {
             let shared = self.shared_expert(norm, prefix, hidden, size)?;
             output = self.one(TensorOp::Add, vec![output, shared], hidden)?;
         }
-        self.one(TensorOp::Add, vec![x, output], hidden)
+        Ok(output)
     }
 
     fn shared_expert(

@@ -17,7 +17,18 @@ from fa4 import rebuild_f16
 REPO = Path(__file__).resolve().parents[2]
 ROOT = REPO / "crates/backend/cuda/kernels"
 CATALOG = Path(__file__).with_name("kernels.json")
-# The suffix is a declaration index (cuda-oxide before 0.4) or a 16-digit hex id (0.4 on).
+# Frozen pre-existing SM120-only artifacts tracked by portable-cuda-targets.md.
+# This set may only shrink: every new or updated PTX kernel must target the lowest compute
+# capability required by its instructions (sm_75 / sm_80 / sm_90), never sm_120.
+LEGACY_SM120_KERNELS = frozenset(
+    {
+        "image-preprocess",
+        "oxide-attention",
+        "shared-attention",
+        "vector-attention",
+        "vector-attention-combined",
+    }
+)
 SHARED = re.compile(r"__shared_mem_([a-f0-9]{16})_([0-9a-f]+)\b")
 
 
@@ -103,6 +114,11 @@ def verify(entry, generated=None):
                 verified_files.add(base / file)
     require(
         {source, ptx} <= verified_files, "Missing source/PTX identity in provenance or manifest"
+    )
+    require(
+        entry["target"] != "sm_120" or entry["name"] in LEGACY_SM120_KERNELS,
+        f"PTX kernel {entry['name']} targets sm_120; compile for the lowest required "
+        "compute capability (sm_75/sm_80/sm_90) instead",
     )
     text = ptx.read_text()
     require(
@@ -249,7 +265,7 @@ def rebuild(entry, args, version):
                 "oxide",
                 "build",
                 "--arch",
-                "sm_120",
+                entry["target"],
                 "--no-fmad",
             ]
             run(command, build, out / "build.log", env)

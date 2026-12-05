@@ -5,6 +5,7 @@ pub mod loader;
 pub mod memory;
 pub mod mlx;
 pub mod package;
+pub mod ple;
 pub mod quantized;
 pub mod safetensors;
 #[cfg(test)]

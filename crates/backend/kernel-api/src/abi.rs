@@ -256,6 +256,52 @@ parameter_blocks! {
         window: u32,
         scale: f32,
     }
+    /// Broadcast a `[hidden]` vector across `streams` contiguous copies `[streams * hidden]`.
+    StreamBroadcastArgs {
+        hidden: u32,
+        streams: u32,
+    }
+    /// RMS normalization of `streams` slices of `head_dim` each with per-element scale weights
+    /// `[streams * head_dim]` in slot 1 (decoded using `encodings`).
+    GroupedRmsNormArgs {
+        streams: u32,
+        head_dim: u32,
+        epsilon: f32,
+        encodings: u32,
+    }
+    /// Stream-gated mean over `streams` slices of `hidden`: slot 0 is `[streams * hidden]`, slot 1
+    /// is `[streams * hidden]` pre-sigmoid gates.
+    StreamGateMeanArgs {
+        streams: u32,
+        hidden: u32,
+    }
+    /// Stream-gated residual scatter-add: slot 0 is residual `[streams * hidden]`, slot 1 is
+    /// update `[hidden]`, slot 2 is `[streams]` pre-sigmoid gates.
+    StreamScatterAddArgs {
+        streams: u32,
+        hidden: u32,
+    }
+    /// Copy host-staged per-layer embedding rows of `width` floats from slot 0 to output.
+    PleEmbedArgs {
+        width: u32,
+    }
+    /// Engram per-stream signed-sqrt gated value: slot 0 is normalized keys `[streams * hidden]`,
+    /// slot 1 is normalized query `[streams * hidden]`, slot 2 is value `[hidden]`.
+    PleGateArgs {
+        streams: u32,
+        hidden: u32,
+    }
+    /// Causal dilated depthwise 1D convolution with `SiLU` activation.
+    ///
+    /// Runs over `channels` channels, `taps` taps, and `dilation` stride. Slot 0 is input
+    /// `[channels]`, slot 1 is weight `[channels, taps]` (decoded using `encodings`), state is
+    /// `[channels, (taps - 1) * dilation]`.
+    DilatedConvArgs {
+        channels: u32,
+        taps: u32,
+        dilation: u32,
+        encodings: u32,
+    }
 }
 
 /// Buffer binding slots shared by all dataflow kernels.

@@ -7,7 +7,7 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{ExpertPlan, RoutePlan};
 use infer_cuda_kernels::contract::{ExpertWeight, Owner};
 use infer_cuda_kernels::runtime::Allocation;
-use infer_ir::{RouteScoring, TensorNode, TensorOp};
+use infer_ir::{GroupedIntFormat, RouteScoring, TensorNode, TensorOp};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -31,6 +31,11 @@ pub enum ExpertStorage {
     },
     /// GGML `Q8_0` rows.
     Q8_0 { blocks: Allocation<u8> },
+    /// Raw GGML grouped-int blocks (`Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`).
+    GroupedInt {
+        blocks: Allocation<u8>,
+        format: GroupedIntFormat,
+    },
 }
 
 impl ExpertStorage {
@@ -53,6 +58,10 @@ impl ExpertStorage {
             Self::Q8_0 { blocks } => ExpertWeight::Q8_0 {
                 blocks: buffer(blocks)?,
             },
+            Self::GroupedInt { blocks, format } => ExpertWeight::GroupedInt {
+                blocks: buffer(blocks)?,
+                format: *format,
+            },
         })
     }
 
@@ -66,7 +75,7 @@ impl ExpertStorage {
                 factors,
             } => Arc::new((codes.clone(), scales.clone(), factors.clone())),
             Self::Mxfp8 { weight, scales } => Arc::new((weight.clone(), scales.clone())),
-            Self::Q8_0 { blocks } => Arc::new(blocks.clone()),
+            Self::Q8_0 { blocks } | Self::GroupedInt { blocks, .. } => Arc::new(blocks.clone()),
         }
     }
 }

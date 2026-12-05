@@ -79,6 +79,16 @@ fn the_split_follows_the_declared_pre_tokenizer() {
         .as_str()
         .unwrap();
     assert!(pattern.contains("[\\p{L}\\p{M}]+"), "{pattern}");
+    let qwen4 = with(
+        &metadata(),
+        "tokenizer.ggml.pre",
+        Some(MetadataValue::String("qwen4".into())),
+    );
+    let q4_bytes = tokenizer_json(&qwen4).unwrap();
+    let q4: serde_json::Value = serde_json::from_slice(&q4_bytes).unwrap();
+    assert!(q4["normalizer"].is_null());
+    assert_eq!(q4["model"]["ignore_merges"], true);
+    assert!(tokenizers::Tokenizer::from_bytes(&q4_bytes).is_ok());
     let unknown = with(
         &metadata(),
         "tokenizer.ggml.pre",
