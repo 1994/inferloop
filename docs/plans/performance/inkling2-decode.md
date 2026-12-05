@@ -156,3 +156,8 @@ D3 续（2026-12-05）：decode 的 depth mix 每行只有一个 CTA，整行落
 cluster：每个 CTA 把各 source 的 1/8 行留在寄存器里，部分平方和与 query 点积经分布式共享内存按 rank 顺序相加，
 所有 CTA 得到相同的权重（融合 norm 时还有相同的 RMS），各写自己的一段；prompt chunk 仍每行一个 CTA。
 TPOT HF 7.68 → 7.47 ms，GGUF 7.82 → 7.59 ms。
+
+D1 续（2026-12-05）：decode attention 每个 (row, head) 一个 CTA，只有 24 个 CTA。改为每个 (row, head) 一个
+8-CTA cluster（每 CTA 256 线程、16 组）：128 组分摊上下文，相对偏置在组内归约时并入分数（不再先建共享
+profile），各 CTA 先合并自己的组，再经分布式共享内存与 sink 按 rank 顺序合并，各写输出的一段；prompt chunk
+不变。TPOT HF 7.50 → 7.30 ms（512 token 7.75 → 7.41），GGUF 7.62 → 7.47 ms（7.80 → 7.56）。

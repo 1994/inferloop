@@ -40,15 +40,19 @@ const CLUSTER_ROWS: usize = 16;
 const WARP: u32 = 32;
 /// The widest block the row reductions take (32 warps, the kernels' shared capacity).
 const MAX_ROW_THREADS: u32 = 1024;
-/// Threads of one attention (row, head) block over decode lanes: a lane is one block per head,
-/// too few blocks to fill the device, so each block scans with the most key groups the kernel
-/// holds (its `MAX_ATTENTION_THREADS`).
-const LANE_ATTENTION_THREADS: u32 = 1024;
+/// CTAs of one clustered decode attention (row, head) and the threads of each (the entry's
+/// `ATTENTION_CLUSTER` and `CLUSTER_ATTENTION_THREADS`): a decode lane is one (row, head) per
+/// head, too few blocks to fill the device, so each spreads over eight SMs.
+const ATTENTION_CLUSTER: usize = 8;
+const CLUSTER_ATTENTION_THREADS: u32 = 256;
 /// Threads of one attention block over a prompt chunk, which already launches a block per
 /// (row, head); wider blocks would leave most groups idle on short prefixes.
 const PROMPT_ATTENTION_THREADS: u32 = 256;
 /// Every entry of the module.
-const ENTRIES: [&str; 15] = [
+const ENTRIES: [&str; 18] = [
+    "inkling_attention_f32_cluster",
+    "inkling_attention_f16_cluster",
+    "inkling_attention_fp8_cluster",
     "inkling_depth_mix_cluster",
     "inkling_split_columns",
     "inkling_softcap_glu",
@@ -149,12 +153,52 @@ fn row_threads(width: usize) -> u32 {
     u32::try_from(threads).unwrap_or(MAX_ROW_THREADS)
 }
 
-/// Threads of one attention (row, head) block under the row rule.
-const fn attention_threads(rows: Rows) -> u32 {
-    match rows {
-        Rows::Lanes => LANE_ATTENTION_THREADS,
-        Rows::Prefill => PROMPT_ATTENTION_THREADS,
+/// The plain and clustered attention entries of a cache format and its key and value addresses;
+/// the recording retains both buffers.
+fn cache_entries(
+    recording: &Recording<'_>,
+    buffers: KvBuffers<'_>,
+) -> ([&'static str; 2], u64, u64) {
+    match buffers {
+        KvBuffers::F32 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+            let entries = ["inkling_attention_f32", "inkling_attention_f32_cluster"];
+            (entries, keys.address(), values.address())
+        }
+        KvBuffers::F16 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+            let entries = ["inkling_attention_f16", "inkling_attention_f16_cluster"];
+            (entries, keys.address(), values.address())
+        }
+        KvBuffers::Fp8 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+            let entries = ["inkling_attention_fp8", "inkling_attention_fp8_cluster"];
+            (entries, keys.address(), values.address())
+        }
     }
+}
+
+/// The entry and shape of an attention launch over `units` (row, head) pairs, from the plain and
+/// clustered `entries` of its cache format: decode lanes spread each pair over a cluster of CTAs,
+/// prompt chunks already launch a block per pair.
+fn attention_launch(
+    [plain, clustered]: [&'static str; 2],
+    rows: Rows,
+    units: usize,
+) -> Result<(&'static str, (u32, u32))> {
+    Ok(match rows {
+        Rows::Lanes => (
+            clustered,
+            (
+                grid(units * ATTENTION_CLUSTER, 1)?,
+                CLUSTER_ATTENTION_THREADS,
+            ),
+        ),
+        Rows::Prefill => (plain, (grid(units, 1)?, PROMPT_ATTENTION_THREADS)),
+    })
 }
 
 /// The block-residual decoder kernels of one device; the module loads on the first launch.
@@ -758,25 +802,7 @@ impl BlockResidual for TileBlockResidual {
             return Err(Error::invalid("biased attention operands"));
         }
         positions.rows.check(positions.metadata, rows)?;
-        let (name, keys, values) = match cache.buffers {
-            KvBuffers::F32 { keys, values } => {
-                ("inkling_attention_f32", keys.address(), values.address())
-            }
-            KvBuffers::F16 { keys, values } => {
-                recording.retain(keys);
-                recording.retain(values);
-                ("inkling_attention_f16", keys.address(), values.address())
-            }
-            KvBuffers::Fp8 { keys, values } => {
-                recording.retain(keys);
-                recording.retain(values);
-                ("inkling_attention_fp8", keys.address(), values.address())
-            }
-        };
-        if let KvBuffers::F32 { keys, values } = cache.buffers {
-            recording.retain(keys);
-            recording.retain(values);
-        }
+        let (entries, keys, values) = cache_entries(recording, cache.buffers);
         for buffer in [out, query, relative, bank, sinks] {
             recording.retain(buffer);
         }
@@ -805,7 +831,7 @@ impl BlockResidual for TileBlockResidual {
             Argument::F32(cache.scales[0]),
             Argument::F32(cache.scales[1]),
         ];
-        let shape = (grid(rows * heads, 1)?, attention_threads(positions.rows));
+        let (name, shape) = attention_launch(entries, positions.rows, rows * heads)?;
         self.record(recording, name, shape, arguments)
     }
 }
