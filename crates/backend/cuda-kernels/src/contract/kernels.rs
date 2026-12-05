@@ -67,6 +67,24 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::grouped_int"))
     }
 
+    /// Project one flat row `x` by every weight of `segments` in one launch; each segment's
+    /// `[outputs, columns]` BF16 weight writes its own `[outputs]` output.
+    ///
+    /// Returns `false` and records nothing when this device cannot load the kernel or an operand
+    /// is not 16-byte aligned; the caller then projects each segment alone.
+    /// # Errors
+    /// Fails when there are no segments or more than [`MAX_DENSE_SEGMENTS`], an extent disagrees
+    /// with `x`, or the launch is rejected.
+    fn dense_segments(
+        &self,
+        recording: &Recording<'_>,
+        x: Buffer<'_, f32>,
+        segments: &[DenseSegment<'_>],
+    ) -> Result<bool> {
+        let _ = (recording, x, segments);
+        Ok(false)
+    }
+
     /// Copy flat `input` into row `row` of `out`, whose shape is `[rows, columns]`.
     /// # Errors
     /// Fails when the launch is rejected.
@@ -552,6 +570,18 @@ pub trait Norm: Send + Sync {
         let _ = (recording, plan, input_global, buffers);
         Err(unsupported("Norm::fp4"))
     }
+}
+
+/// Most weights one [`Projection::dense_segments`] launch reads.
+pub const MAX_DENSE_SEGMENTS: usize = 8;
+
+/// One weight of a shared-input projection and the output it writes.
+#[derive(Clone, Copy, Debug)]
+pub struct DenseSegment<'a> {
+    /// `[outputs, columns]` BF16 weight.
+    pub weight: Buffer<'a, Bf16>,
+    /// `[outputs]` output.
+    pub out: Buffer<'a, f32>,
 }
 
 /// A projection's weight, in the storage its checkpoint uses.

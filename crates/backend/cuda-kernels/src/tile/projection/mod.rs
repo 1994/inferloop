@@ -1,6 +1,7 @@
 //! Dense, batched, quantized and vendor projections.
 mod compensated_gemm_kernels;
 mod contract;
+mod dense_gemv;
 pub mod fp4_probe;
 mod fp8_gemm_kernels;
 mod fp8_quant_reduction_kernels;

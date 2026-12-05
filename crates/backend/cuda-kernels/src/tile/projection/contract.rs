@@ -1,15 +1,15 @@
 //! cuTile implementation of the projection family.
 use super::{
-    BLOCK_BYTES, compensated_gemm, entries, fp8_gemm, fp8_quant_reduction, grouped_int_byte,
-    grouped_int_dot, grouped_int_high, grouped_int_nibble, linear, linear_batch, nvfp4_gemm,
-    pool_gemv, prefill_gemm, prompt_logits, small_gemm, swizzle, vendor_fp8,
+    BLOCK_BYTES, compensated_gemm, dense_gemv, entries, fp8_gemm, fp8_quant_reduction,
+    grouped_int_byte, grouped_int_dot, grouped_int_high, grouped_int_nibble, linear, linear_batch,
+    nvfp4_gemm, pool_gemv, prefill_gemm, prompt_logits, small_gemm, swizzle, vendor_fp8,
 };
 use crate::contract::buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8};
 use crate::contract::grouped_int::{
     CodePacking, GROUPED_INT_GEMM_ROWS, GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntPlan,
     GroupedIntWeight,
 };
-use crate::contract::kernels::{Projection, WeightRef};
+use crate::contract::kernels::{DenseSegment, Projection, WeightRef};
 use crate::contract::plan::{
     DenseKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, Fp4QuantKind,
     Fp4QuantPlan, Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, LastRowsKind,
@@ -733,6 +733,15 @@ fn grouped_int_generics(
 }
 
 impl Projection for TileProjection {
+    fn dense_segments(
+        &self,
+        recording: &Recording<'_>,
+        x: Buffer<'_, f32>,
+        segments: &[DenseSegment<'_>],
+    ) -> Result<bool> {
+        dense_gemv::project(self.ordinal, recording, x, segments)
+    }
+
     fn dense(
         &self,
         recording: &Recording<'_>,

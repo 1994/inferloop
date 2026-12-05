@@ -172,6 +172,10 @@ def check_exceptions():
                         # Int8 dot PTX boundary: checks every operand extent and alignment, retains
                         # the operands and module, and launches on the recording's stream.
                         TILE_KERNELS / "projection/grouped_int_dot.rs",
+                        # Shared-input BF16 GEMV PTX boundary: checks every segment extent and
+                        # alignment, retains the operands and module, and launches on the
+                        # recording's stream.
+                        TILE_KERNELS / "projection/dense_gemv.rs",
                         # Block-residual PTX boundary: checks every operand extent against the
                         # entry's indexing, retains the operands and module, and launches on the
                         # recording's stream.

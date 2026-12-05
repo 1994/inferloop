@@ -19,6 +19,7 @@ mod capture_block_residual;
 mod capture_checkpoint;
 mod capture_rope;
 mod capture_state;
+mod dense_group;
 pub(crate) mod dflash2;
 pub(crate) mod encoder;
 #[cfg(test)]

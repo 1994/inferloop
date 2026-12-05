@@ -39,7 +39,7 @@
     "cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 539,
+      "src_near": 543,
       "tests": 0
     },
     "cuda-kernels": {
@@ -57,7 +57,7 @@
     "frontdoor": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 175,
+      "src_near": 178,
       "tests": 13
     },
     "ir": {
@@ -93,7 +93,7 @@
     "package": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 186,
+      "src_near": 189,
       "tests": 50
     },
     "quality": {
@@ -231,6 +231,7 @@
     "requires CUDA and safe-run; AOT ABI, full BF16-profile F64 sanity and measured architecture/cluster selection": 1,
     "requires CUDA and safe-run; F32 paged KV, complete short F64 outputs, long F64 rows, paired cold/warm and cache reuse": 1,
     "requires CUDA and safe-run; exact full-output/KV and cold/warm AB/BA tuning": 1,
+    "requires CUDA hardware": 3,
     "requires CUDA hardware and a real FP8 channel checkpoint; root runs release serially": 1,
     "requires CUDA hardware and a writable tuning cache; run under safe-run": 1,
     "requires CUDA hardware and cuBLAS; run under safe-run": 1,
@@ -305,7 +306,7 @@
     "requires GPU and INFER_ATTENTION_GATE; use make check-attention": 1,
     "requires Linux NUMA policy and move_pages query permission; make check-linux-numa": 1,
     "requires NVIDIA GPU; run under tools/bench/safe-run.sh": 6,
-    "requires a CUDA device": 23,
+    "requires a CUDA device": 24,
     "requires a CUDA device and INFER_TEST_MODEL with gated-delta layers": 3,
     "requires a CUDA device; run inside safe-run": 6,
     "requires a CUDA device; timing": 1,
@@ -332,11 +333,11 @@
     }
   ],
   "totals": {
-    "all": 1503,
+    "all": 1513,
     "benches": 0,
-    "src": 1168,
+    "src": 1178,
     "src_inline": 0,
-    "src_near": 1168,
+    "src_near": 1178,
     "tests": 335
   }
 }

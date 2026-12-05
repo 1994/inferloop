@@ -29,6 +29,7 @@ CUDA 后端目前只在 RTX 5090（sm_120）上验收过。代码里有两类和
 | `inkling-ops` | `cuda-kernels/src/tile/block_residual.rs` | FP32 标量、FP16/FP8 转换 |
 | `expert-ops` | `cuda-kernels/src/tile/moe/packed.rs` | FP8 转换、BF16 `mma.sync`（≥ 8.0） |
 | `grouped-int-dot` | `cuda-kernels/src/tile/projection/grouped_int_dot.rs` | `__dp4a` |
+| `dense-gemv` | `cuda-kernels/src/tile/projection/dense_gemv.rs` | BF16 转换、`ld.global.cs`；SM 数与驻留 CTA 数在加载时查询 |
 | `shared-attention`、`vector-attention`、`vector-attention-combined` | `cuda/src/resident/attention_oxide/` | FP8x2 转换、`ld.shared` |
 | `oxide-attention` | `cuda/src/resident/attention_oxide.rs` | Rust oxide 编译器，`kernels.py` 中写死 `--arch sm_120` |
 

@@ -379,27 +379,21 @@ impl Recipe<'_> {
         )?[0])
     }
 
-    /// A global layer's key or value convolution: static taps plus per-token taps projected
-    /// from the projection's own input `source`.
+    /// A global layer's key or value convolution: static taps plus the per-token `taps`
+    /// projected from the projection's own input.
     fn dynamic_conv(
         &mut self,
         application: usize,
         prefix: &str,
         x: TensorId,
-        source: TensorId,
+        taps: TensorId,
         heads: Heads,
     ) -> Result<TensorId> {
-        let (kernel, hidden) = (self.topology.conv_kernel, self.hidden);
+        let kernel = self.topology.conv_kernel;
         let channels = mul(heads.kv, heads.dim)?;
         let fixed = self
             .b
             .weight(format!("{prefix}.static_w"), vec![kernel, channels])?;
-        let taps = self.b.linear(
-            source,
-            format!("{prefix}.weight_proj"),
-            hidden,
-            mul(heads.kv, kernel)?,
-        )?;
         let state = self.state(application, StateKind::Conv, vec![channels, kernel])?;
         Ok(self.b.node(
             TensorOp::ShortConv {
@@ -439,41 +433,59 @@ impl Recipe<'_> {
         )
     }
 
-    /// A key or value projection and its convolution: static taps on sliding layers, static
-    /// plus per-token taps on global ones.
-    fn key_value(
+    /// A key or value projection of `source`, with its per-token convolution taps on global
+    /// layers; both project the same input, so they sit next to each other.
+    fn key_value_projection(
         &mut self,
-        application: usize,
         attn: &str,
         name: &str,
         source: TensorId,
         heads: Heads,
-    ) -> Result<TensorId> {
-        let width = mul(heads.kv, heads.dim)?;
+    ) -> Result<(TensorId, Option<TensorId>)> {
+        let hidden = self.hidden;
         let x = self.b.linear(
             source,
             format!("{attn}.w{name}_dv.weight"),
-            self.hidden,
-            width,
+            hidden,
+            mul(heads.kv, heads.dim)?,
         )?;
-        if heads.window.is_none() {
-            self.dynamic_conv(
-                application,
-                &format!("{attn}.{name}_sconv"),
-                x,
+        let taps = if heads.window.is_none() {
+            Some(self.b.linear(
                 source,
-                heads,
-            )
+                format!("{attn}.{name}_sconv.weight_proj"),
+                hidden,
+                mul(heads.kv, self.topology.conv_kernel)?,
+            )?)
+        } else {
+            None
+        };
+        Ok((x, taps))
+    }
+
+    /// The convolution of a key or value projection: static taps on sliding layers, static plus
+    /// per-token `taps` on global ones.
+    fn key_value_conv(
+        &mut self,
+        application: usize,
+        attn: &str,
+        name: &str,
+        (x, taps): (TensorId, Option<TensorId>),
+        heads: Heads,
+    ) -> Result<TensorId> {
+        if let Some(taps) = taps {
+            self.dynamic_conv(application, &format!("{attn}.{name}_sconv"), x, taps, heads)
         } else {
             self.short_conv(
                 application,
                 &format!("{attn}.{name}_sconv.weight"),
                 x,
-                width,
+                mul(heads.kv, heads.dim)?,
             )
         }
     }
 
+    /// Biased, sink-gated attention. Every projection of one input is emitted before any
+    /// other node, so a backend can read a shared input once for all of them.
     fn attention(
         &mut self,
         application: usize,
@@ -485,10 +497,27 @@ impl Recipe<'_> {
         let global = heads.window.is_none();
         let attn = format!("{prefix}.attn");
         let (query_width, kv_width) = (mul(heads.query, heads.dim)?, mul(heads.kv, heads.dim)?);
-        let clip = self.topology.head_clip;
+        let (clip, rank) = (self.topology.head_clip, self.topology.relative_rank);
         let q = self
             .b
             .linear(qx, format!("{attn}.wq_du.weight"), hidden, query_width)?;
+        let relative = self.b.linear(
+            qx,
+            format!("{attn}.wr_du.weight"),
+            hidden,
+            mul(heads.query, rank)?,
+        )?;
+        let sinks = self.b.linear(
+            qx,
+            format!("{attn}.attn_sink_proj.weight"),
+            hidden,
+            heads.query,
+        )?;
+        let gate = self
+            .b
+            .linear(qx, format!("{attn}.gate_attn.weight"), hidden, query_width)?;
+        let k = self.key_value_projection(&attn, "k", kx, heads)?;
+        let v = self.key_value_projection(&attn, "v", vx, heads)?;
         let q = self.head_clip(
             q,
             Some(format!("{attn}.q_l2_clip.scale").as_str()),
@@ -496,8 +525,8 @@ impl Recipe<'_> {
             clip,
             global,
         )?;
-        let k = self.key_value(application, &attn, "k", kx, heads)?;
-        let v = self.key_value(application, &attn, "v", vx, heads)?;
+        let k = self.key_value_conv(application, &attn, "k", k, heads)?;
+        let v = self.key_value_conv(application, &attn, "v", v, heads)?;
         let k = self.head_clip(k, None, (heads.kv, heads.dim), clip, false)?;
         let v = self.b.one(
             TensorOp::UnitNorm {
@@ -506,13 +535,6 @@ impl Recipe<'_> {
             },
             vec![v],
             kv_width,
-        )?;
-        let rank = self.topology.relative_rank;
-        let relative = self.b.linear(
-            qx,
-            format!("{attn}.wr_du.weight"),
-            hidden,
-            mul(heads.query, rank)?,
         )?;
         let relative = self.head_clip(
             relative,
@@ -525,12 +547,6 @@ impl Recipe<'_> {
         let bank = self
             .b
             .weight(format!("{attn}.rel_logits_proj.proj"), vec![rank, extent])?;
-        let sinks = self.b.linear(
-            qx,
-            format!("{attn}.attn_sink_proj.weight"),
-            hidden,
-            heads.query,
-        )?;
         let state = self.state(application, StateKind::AttentionKv, vec![2, kv_width])?;
         let attended = self.b.node(
             TensorOp::Attention {
@@ -547,9 +563,6 @@ impl Recipe<'_> {
             &[query_width],
             vec![state],
         )?[0];
-        let gate = self
-            .b
-            .linear(qx, format!("{attn}.gate_attn.weight"), hidden, query_width)?;
         let gate = self.b.one(TensorOp::Sigmoid, vec![gate], query_width)?;
         let gated = self
             .b
