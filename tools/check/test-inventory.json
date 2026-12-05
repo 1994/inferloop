@@ -39,7 +39,7 @@
     "cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 550,
+      "src_near": 551,
       "tests": 0
     },
     "cuda-kernels": {
@@ -306,7 +306,7 @@
     "requires GPU and INFER_ATTENTION_GATE; use make check-attention": 1,
     "requires Linux NUMA policy and move_pages query permission; make check-linux-numa": 1,
     "requires NVIDIA GPU; run under tools/bench/safe-run.sh": 6,
-    "requires a CUDA device": 27,
+    "requires a CUDA device": 28,
     "requires a CUDA device and INFER_TEST_MODEL with gated-delta layers": 3,
     "requires a CUDA device; run inside safe-run": 6,
     "requires a CUDA device; timing": 1,
@@ -333,11 +333,11 @@
     }
   ],
   "totals": {
-    "all": 1522,
+    "all": 1523,
     "benches": 0,
-    "src": 1187,
+    "src": 1188,
     "src_inline": 0,
-    "src_near": 1187,
+    "src_near": 1188,
     "tests": 335
   }
 }

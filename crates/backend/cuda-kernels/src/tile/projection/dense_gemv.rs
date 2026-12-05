@@ -9,10 +9,9 @@
     unsafe_code,
     reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
 )]
-use crate::contract::Buffer;
 use crate::contract::buffer::Owner;
 use crate::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntLayout};
-use crate::contract::kernels::{DenseSegment, MAX_DENSE_SEGMENTS, SegmentWeight};
+use crate::contract::kernels::{DenseSegment, MAX_DENSE_SEGMENTS, SegmentInput, SegmentWeight};
 use crate::contract::recording::{Foreign, Recording};
 use crate::tile::backend_error;
 use crate::tile::runtime::{Argument, KernelLaunch};
@@ -26,7 +25,6 @@ use infer_core::{Error, Result};
 use infer_ir::{CodeOffset, GROUPED_INT_SPAN};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::iter::once;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The kernel's PTX, built by `tools/cuda/kernels.py` from the registered source.
@@ -39,8 +37,12 @@ const WARPS: usize = 4;
 const VECTOR: usize = 8;
 /// Alignment of the input and of every weight row the kernel reads as 16-byte vectors.
 const VECTOR_BYTES: u64 = 16;
-/// Leading entry parameters: the input, its columns, the segment count and the code zero point.
-const LEADING_ARGUMENTS: usize = 4;
+/// Entry parameters of the input: the row, whether to normalize it, epsilon, scale and offset.
+const INPUT_ARGUMENTS: usize = 5;
+/// Input buffers the entry reads as 16-byte vectors: the row and the scale.
+const INPUT_VECTORS: usize = 2;
+/// Entry parameters after the input: its columns, the segment count and the code zero point.
+const LEADING_ARGUMENTS: usize = 3;
 /// Entry parameters per segment slot: its storage, weight, factors, output and rows.
 const SEGMENT_ARGUMENTS: usize = 5;
 /// Storage codes of the entry: BF16 values and byte codes (the kernel's `BF16` and `CODED`).
@@ -262,6 +264,33 @@ fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
     })
 }
 
+/// The entry's input parameters for `x`, its columns, and the addresses it reads as vectors.
+fn input_operands(
+    recording: &Recording<'_>,
+    x: &SegmentInput<'_>,
+) -> Result<([Argument; INPUT_ARGUMENTS], usize, [u64; INPUT_VECTORS])> {
+    let columns = x.first.len();
+    if columns == 0
+        || !columns.is_multiple_of(VECTOR)
+        || x.norm.is_some_and(|norm| norm.scale.0.len() != columns)
+    {
+        return Err(Error::invalid("dense GEMV input"));
+    }
+    recording.retain(x.first);
+    let weight = x.norm.map_or(0, |norm| {
+        recording.retain(norm.scale.0);
+        norm.scale.0.address()
+    });
+    let arguments = [
+        Argument::buffer(x.first),
+        Argument::I32(i32::from(x.norm.is_some())),
+        Argument::F32(x.norm.map_or(0.0, |norm| norm.epsilon)),
+        Argument::Address(weight),
+        Argument::F32(x.norm.map_or(0.0, |norm| norm.scale.1)),
+    ];
+    Ok((arguments, columns, [x.first.address(), weight]))
+}
+
 /// Record the projection of `x` by every segment; `false` when the device lacks the kernel, an
 /// operand is misaligned, or coded segments disagree on their zero point.
 /// # Errors
@@ -270,16 +299,13 @@ fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
 pub(super) fn project(
     ordinal: usize,
     recording: &Recording<'_>,
-    x: Buffer<'_, f32>,
+    x: SegmentInput<'_>,
     segments: &[DenseSegment<'_>],
 ) -> Result<bool> {
     if segments.is_empty() || segments.len() > MAX_DENSE_SEGMENTS {
         return Err(Error::invalid("dense GEMV segment count"));
     }
-    let columns = x.len();
-    if columns == 0 || !columns.is_multiple_of(VECTOR) {
-        return Err(Error::invalid("dense GEMV columns"));
-    }
+    let (input, columns, inputs) = input_operands(recording, &x)?;
     let operands = segments
         .iter()
         .map(|segment| operands(segment, columns))
@@ -292,7 +318,8 @@ pub(super) fn project(
     }
     let mut zeros = operands.iter().filter_map(|operand| operand.zero);
     let zero = zeros.next();
-    let aligned = once(x.address())
+    let aligned = inputs
+        .into_iter()
         .chain(
             operands
                 .iter()
@@ -316,10 +343,11 @@ pub(super) fn project(
         .function;
     let grid =
         u32::try_from(blocks(&units, split)).map_err(|_| Error::invalid("dense GEMV grid"))?;
-    let mut arguments =
-        Vec::with_capacity(LEADING_ARGUMENTS + SEGMENT_ARGUMENTS * MAX_DENSE_SEGMENTS);
+    let mut arguments = Vec::with_capacity(
+        INPUT_ARGUMENTS + LEADING_ARGUMENTS + SEGMENT_ARGUMENTS * MAX_DENSE_SEGMENTS,
+    );
+    arguments.extend(input);
     arguments.extend([
-        Argument::buffer(x),
         Argument::I32(index(columns)?),
         Argument::I32(index(segments.len())?),
         Argument::I32(i32::from(zero.unwrap_or(0))),
@@ -346,7 +374,6 @@ pub(super) fn project(
             segments.get(s).map_or(0, |segment| segment.out.len()),
         )?));
     }
-    recording.retain(x);
     for segment in segments {
         match segment.weight {
             SegmentWeight::Bf16(weight) => recording.retain(weight),

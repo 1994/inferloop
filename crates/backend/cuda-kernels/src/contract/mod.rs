@@ -45,11 +45,11 @@ pub use geometry::{
 };
 pub use kernels::{
     CONV_HISTORY, ChunkBuffers, ConvBuffers, DeltaBuffers, DenseSegment, ExpertWeight, FUSED_LANES,
-    FusedConvBuffers, FusedDeltaBuffers, FusionNormBuffers, GateBuffers, GreedyPartials, Kernels,
-    LaneBuffers, MAX_DENSE_SEGMENTS, Mlp, Moe, Norm, NormBuffers, NormFp4Buffers,
+    FusedConvBuffers, FusedDeltaBuffers, FusionNormBuffers, GateBuffers, GreedyPartials, InputNorm,
+    Kernels, LaneBuffers, MAX_DENSE_SEGMENTS, Mlp, Moe, Norm, NormBuffers, NormFp4Buffers,
     NormMaximumBuffers, PoolDeltaBuffers, PreparedDeltaBuffers, ProductBuffers, Projection,
-    Recurrent, RecurrentPool, Rope, RopeBuffers, Sampling, SegmentWeight, State, StateBuffer,
-    WeightRef,
+    Recurrent, RecurrentPool, Rope, RopeBuffers, Sampling, SegmentInput, SegmentWeight, State,
+    StateBuffer, WeightRef,
 };
 pub use plan::{
     BinaryOp, ConvKernel, DeltaKernel, DeltaStepPlan, DenseKernel, DenseRowsPlan, DownPlan,

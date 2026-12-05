@@ -70,8 +70,9 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::grouped_int"))
     }
 
-    /// Project one flat row `x` by every weight of `segments` in one launch; each segment's
-    /// `[outputs, columns]` weight writes its own `[outputs]` output.
+    /// Project one row `x` by every weight of `segments` in one launch; each segment's
+    /// `[outputs, columns]` weight writes its own `[outputs]` output. With `x.norm`, every CTA
+    /// first normalizes the row itself, so the norm needs no launch of its own.
     ///
     /// Returns `false` and records nothing when this device cannot load the kernel, an operand
     /// is not 16-byte aligned, or the coded segments disagree on their zero point; the caller then
@@ -82,7 +83,7 @@ pub trait Projection: Send + Sync {
     fn dense_segments(
         &self,
         recording: &Recording<'_>,
-        x: Buffer<'_, f32>,
+        x: SegmentInput<'_>,
         segments: &[DenseSegment<'_>],
     ) -> Result<bool> {
         let _ = (recording, x, segments);
@@ -586,6 +587,35 @@ pub struct DenseSegment<'a> {
     pub weight: SegmentWeight<'a>,
     /// `[outputs]` output.
     pub out: Buffer<'a, f32>,
+}
+
+/// The input row of a shared-input projection.
+#[derive(Clone, Copy, Debug)]
+pub struct SegmentInput<'a> {
+    /// The row.
+    pub first: Buffer<'a, f32>,
+    /// How the kernel normalizes the row before projecting it, when it does.
+    pub norm: Option<InputNorm<'a>>,
+}
+
+impl<'a> SegmentInput<'a> {
+    /// The row `x` as it is.
+    #[must_use]
+    pub const fn raw(x: Buffer<'a, f32>) -> Self {
+        Self {
+            first: x,
+            norm: None,
+        }
+    }
+}
+
+/// The RMS norm a shared-input projection applies to its input row:
+/// `x / sqrt(mean(x^2) + epsilon) * (weight + offset)`.
+#[derive(Clone, Copy, Debug)]
+pub struct InputNorm<'a> {
+    pub epsilon: f32,
+    /// `weight` (one value per column) and `offset`.
+    pub scale: (Buffer<'a, f32>, f32),
 }
 
 /// The storage of one [`DenseSegment`] weight.

@@ -243,7 +243,12 @@ impl Capture<'_> {
         if grouped > 0 {
             return Ok(grouped);
         }
-        self.record_normed_mix(graph, index)
+        // A depth mix keeps its norm before the norm can join the projections after it.
+        let mixed = self.record_normed_mix(graph, index)?;
+        if mixed > 0 {
+            return Ok(mixed);
+        }
+        self.record_normed_group(graph, index)
     }
 
     /// Row-mode twin of [`Self::record`]: kernels write one lane of each batched slot

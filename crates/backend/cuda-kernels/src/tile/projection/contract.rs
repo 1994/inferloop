@@ -9,7 +9,7 @@ use crate::contract::grouped_int::{
     CodePacking, GROUPED_INT_GEMM_ROWS, GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntPlan,
     GroupedIntWeight,
 };
-use crate::contract::kernels::{DenseSegment, Projection, WeightRef};
+use crate::contract::kernels::{DenseSegment, Projection, SegmentInput, WeightRef};
 use crate::contract::plan::{
     DenseKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, Fp4QuantKind,
     Fp4QuantPlan, Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, LastRowsKind,
@@ -736,7 +736,7 @@ impl Projection for TileProjection {
     fn dense_segments(
         &self,
         recording: &Recording<'_>,
-        x: Buffer<'_, f32>,
+        x: SegmentInput<'_>,
         segments: &[DenseSegment<'_>],
     ) -> Result<bool> {
         dense_gemv::project(self.ordinal, recording, x, segments)
