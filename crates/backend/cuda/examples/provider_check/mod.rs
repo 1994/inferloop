@@ -88,26 +88,7 @@ pub fn run() -> Result<(), Box<dyn StdError>> {
     if sequences[0] != sequences[1] || text.trim() != "391" {
         return Err(Error::invariant("CUDA SPI generation").into());
     }
-    backend.reset_state(states[0])?;
-    let replay = lifecycle::submit(
-        &mut backend,
-        &program,
-        &[ExecutionTask {
-            plain_greedy: false,
-            publish_prefix: false,
-            request: RequestId::ONE,
-            state: states[0],
-            tokens: prompt.clone().into(),
-
-            sampling: None,
-
-            media: None,
-        }],
-        prompt.len(),
-    )?;
-    if replay[0].output.logits != baseline {
-        return Err(Error::invariant("CUDA reset/replay mismatch").into());
-    }
+    check_reset_replay(&mut backend, &program, states[0], &prompt, &baseline)?;
     let pool = pool::check(&mut backend, &program, &prompt, &baseline, states, capacity)?;
     let identity = backend.identity().to_owned();
     let capabilities = backend.capabilities();
@@ -131,6 +112,35 @@ pub fn run() -> Result<(), Box<dyn StdError>> {
             "scope": "BackendProvider actual-model acceptance with completion polling, greedy functional check; not throughput baseline or continuous batching"
         }))?
     );
+    Ok(())
+}
+
+/// Verify reset clears sequence state so replaying the prompt reproduces the baseline logits.
+fn check_reset_replay(
+    backend: &mut CudaBackend,
+    program: &infer_ir::ExecutionProgram,
+    state: StateId,
+    prompt: &[u32],
+    baseline: &[f32],
+) -> Result<(), Box<dyn StdError>> {
+    backend.reset_state(state)?;
+    let replay = lifecycle::submit(
+        backend,
+        program,
+        &[ExecutionTask {
+            plain_greedy: false,
+            publish_prefix: false,
+            request: RequestId::ONE,
+            state,
+            tokens: prompt.to_vec().into(),
+            sampling: None,
+            media: None,
+        }],
+        prompt.len(),
+    )?;
+    if replay[0].output.logits != baseline {
+        return Err(Error::invariant("CUDA reset/replay mismatch").into());
+    }
     Ok(())
 }
 
