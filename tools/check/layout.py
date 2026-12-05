@@ -17,7 +17,27 @@ TOOL_MEMBERS = {"tools/bench/cpu"}
 DEVICE_BUILD_MEMBERS = {
     "crates/backend/cuda/kernels/oxide-attention",
 }
-SERVICE = {"infer-frontdoor", "infer-media-input", "infer-cli"}
+SERVICE = {
+    "infer-frontdoor",
+    "infer-media-input",
+    "infer-cli",
+    "infer-agentic",
+    "infer-storage",
+    "infer-storage-sql",
+}
+SERVICE_SPI = {"infer-service-spi"}
+BACKEND_FORBIDDEN = {
+    "infer-scheduler",
+    "infer-workloads",
+    "infer-model-recipes",
+    "infer-runtime",
+    "infer-observe",
+    "infer-quality",
+    "infer-agent",
+    *SERVICE,
+    *SERVICE_SPI,
+}
+FRONTDOOR_FORBIDDEN_MODELS = ("prepare_gemma4", "gemma4_", "QwenPackage", "DFlash2")
 BACKENDS = {
     "infer-backend-metal",
     "infer-backend-cuda",
@@ -57,10 +77,25 @@ def dependency_tables(manifest):
 
 
 def check_ownership(member, dependencies):
-    """Production dependencies must preserve model, compiler and scheduler ownership."""
+    """Production dependencies must preserve model, compiler, backend and service ownership."""
     internal = {name for name in dependencies if name.startswith("infer-")}
-    foundation = {"infer-core", "infer-ir", "infer-spi"}
+    foundation = {"infer-core", "infer-ir", "infer-spi", "infer-sampling"}
     contracts = {"infer-gpu-api", "infer-kernel-api"}
+    if member == "crates/foundation/sampling":
+        require(
+            not internal - {"infer-core", "infer-ir"},
+            f"{member}: sampling primitives depend only on infer-core and infer-ir",
+        )
+    if member == "crates/service/spi":
+        require(
+            not internal - {"infer-core", "infer-ir"},
+            f"{member}: service SPI depends only on infer-core and infer-ir",
+        )
+    if not member.startswith(("crates/service/", "crates/testing/storage/")):
+        require(
+            not internal & SERVICE_SPI,
+            f"{member}: non-service crates must not depend on infer-service-spi",
+        )
     if member.startswith("crates/foundation/") or member in {
         "crates/model/recipes",
         "crates/engine/state",
@@ -71,6 +106,20 @@ def check_ownership(member, dependencies):
         require(
             not internal - foundation,
             f"{member}: keep contracts and state independent of implementations",
+        )
+    if member == "crates/backend/cuda-kernels":
+        require(
+            not internal - {"infer-core", "infer-ir"},
+            f"{member}: kernel libraries depend only on infer-core and infer-ir",
+        )
+    elif member.startswith("crates/backend/") and member not in {
+        "crates/backend/api",
+        "crates/backend/kernel-api",
+    }:
+        require(
+            not internal & BACKEND_FORBIDDEN,
+            f"{member}: backends must not depend on scheduler, workloads, "
+            "recipes, runtime or services",
         )
     if member == "crates/model/compiler":
         require(
@@ -163,6 +212,17 @@ def check_crates():
                 ),
                 f"{member}: place implementation in responsibility modules",
             )
+            for match in re.finditer(r"^\s*pub\s+use\s+(infer_[a-z0-9_]+)::", source, re.M):
+                target = match[1]
+                allowed_companion = (
+                    member == "crates/backend/cuda" and target == "infer_cuda_kernels"
+                )
+                require(
+                    allowed_companion,
+                    f"{member}: do not re-export sibling crate {target} from lib.rs",
+                )
+            if member != "crates/backend/cuda-kernels":
+                check_single_public_paths(member, source)
     for name, value in workspace["dependencies"].items():
         if isinstance(value, dict) and "path" in value:
             require(
@@ -310,6 +370,42 @@ def check_workload_blindness(root=ROOT):
     print("Workload meaning: execution layers do not branch on it")
 
 
+def check_single_public_paths(member, source):
+    """A facade must not expose both a module and individual items from that same module."""
+    pub_mods = set()
+    for match in re.finditer(r"^\s*pub\s+mod\s+([a-z0-9_]+)\s*;", source, re.M):
+        pub_mods.add(match[1])
+    for match in re.finditer(r"^\s*pub\s+use\s+([a-z0-9_:]+)\s*;", source, re.M):
+        path = match[1]
+        if path.split("::")[-1].islower():
+            pub_mods.add(path)
+    for match in re.finditer(r"^\s*pub\s+use\s+([a-z0-9_:]+)::\{([^}]+)\}\s*;", source, re.M):
+        prefix = match[1]
+        for item in match[2].split(","):
+            name = item.strip().split(" as ")[0].strip()
+            if name and name.islower() and "::" not in name:
+                pub_mods.add(f"{prefix}::{name}")
+    for mod_path in sorted(pub_mods):
+        if re.search(rf"^\s*pub\s+use\s+{re.escape(mod_path)}::", source, re.M):
+            raise SystemExit(f"{member}: double public path for module `{mod_path}` in lib.rs")
+
+
+def check_frontdoor_model_blindness(root=ROOT):
+    frontdoor = root / "crates/service/frontdoor/src"
+    if not frontdoor.is_dir():
+        return
+    for path in sorted(production_sources(frontdoor)):
+        for lineno, line in enumerate(path.read_text().splitlines(), 1):
+            code = line.split("//", 1)[0]
+            for token in FRONTDOOR_FORBIDDEN_MODELS:
+                require(
+                    token not in code,
+                    f"{path.relative_to(root)}:{lineno}: "
+                    f"frontdoor must stay model-agnostic (found `{token}`)",
+                )
+    print("Frontdoor: HTTP adapters do not name specific models")
+
+
 if __name__ == "__main__":
     check_crates()
     check_kernel_boundary()
@@ -318,3 +414,4 @@ if __name__ == "__main__":
     check_cuda_host_ratchet()
     check_host_architecture_names()
     check_workload_blindness()
+    check_frontdoor_model_blindness()

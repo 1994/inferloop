@@ -8,8 +8,10 @@ from typing import ClassVar
 from layout import (
     CUDA_HOST,
     check_cuda_host_ratchet,
+    check_frontdoor_model_blindness,
     check_host_architecture_names,
     check_ownership,
+    check_single_public_paths,
     check_workload_blindness,
     production_dependencies,
 )
@@ -44,6 +46,16 @@ class OwnershipTests(unittest.TestCase):
             ("crates/engine/workloads", "infer-runtime"),
             ("crates/engine/runtime", "infer-backend-cuda"),
             ("crates/engine/runtime", "infer-backend-metal"),
+            ("crates/backend/cuda", "infer-scheduler"),
+            ("crates/backend/cuda", "infer-workloads"),
+            ("crates/backend/cuda", "infer-model-recipes"),
+            ("crates/backend/cuda", "infer-service-spi"),
+            ("crates/backend/metal", "infer-model-recipes"),
+            ("crates/backend/metal", "infer-scheduler"),
+            ("crates/backend/metal", "infer-workloads"),
+            ("crates/foundation/spi", "infer-service-spi"),
+            ("crates/service/spi", "infer-runtime"),
+            ("crates/foundation/sampling", "infer-models"),
         ]:
             with self.subTest(member=member), self.assertRaises(SystemExit):
                 check_ownership(member, {dependency})
@@ -106,6 +118,24 @@ class HostBoundaryTests(unittest.TestCase):
         check_workload_blindness(self.tree("// WorkloadKind stays elsewhere"))
         with self.assertRaisesRegex(SystemExit, "must not branch"):
             check_workload_blindness(self.tree("match kind { WorkloadKind::Embed => {} }"))
+
+    def test_single_public_paths_rejects_double_export(self):
+        check_single_public_paths("crates/example", "pub use storage::gguf;\n")
+        with self.assertRaisesRegex(SystemExit, "double public path"):
+            check_single_public_paths(
+                "crates/example",
+                "pub use storage::gguf;\npub use storage::gguf::{GgufPackage};\n",
+            )
+
+    def test_frontdoor_model_blindness_rejects_model_helpers(self):
+        root = self.tree("")
+        frontdoor = root / "crates/service/frontdoor/src"
+        frontdoor.mkdir(parents=True)
+        (frontdoor / "ok.rs").write_text("use infer_models::vision::prepare_encoder_image;\n")
+        check_frontdoor_model_blindness(root)
+        (frontdoor / "bad.rs").write_text("use infer_models::prepare_gemma4_image;\n")
+        with self.assertRaisesRegex(SystemExit, "model-agnostic"):
+            check_frontdoor_model_blindness(root)
 
 
 if __name__ == "__main__":

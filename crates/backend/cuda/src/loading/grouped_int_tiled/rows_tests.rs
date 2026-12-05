@@ -7,8 +7,8 @@ use crate::mlp::{Matrix, ProjectionWeight};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{RowsKernel, RowsPlan};
 use infer_cuda_kernels::runtime::Allocation;
+use infer_format::{GroupedSpan, decode_span, span_bytes};
 use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
-use infer_models::{GroupedSpan, decode_span, span_bytes};
 
 const OUTPUTS: usize = 64;
 const COLUMNS: usize = 8 * GROUPED_INT_SPAN;

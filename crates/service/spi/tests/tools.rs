@@ -1,6 +1,6 @@
 //! Tool executor contract validation.
 use infer_core::{ErrorCode, Result};
-use infer_spi::{
+use infer_service_spi::{
     ResponsesExtensions, TOOLS_SPI_VERSION, ToolEffect, ToolExecutor, ToolFuture, ToolInvocation,
     ToolName, ToolOutput, ToolSpec,
 };

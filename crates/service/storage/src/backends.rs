@@ -2,7 +2,7 @@
 use crate::location::StorageLocation;
 use crate::memory::MemoryRecordStore;
 use infer_core::{Error, Result};
-use infer_spi::{RecordFuture, RecordStore};
+use infer_service_spi::{RecordFuture, RecordStore};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

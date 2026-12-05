@@ -1,6 +1,7 @@
 //! Open a native GGUF text package and count its slots per grouped-int format.
 use infer_core::ModelId;
-use infer_models::{GgufPackage, MultimodalAssets, QuantizedPackage, TextAssets, default_registry};
+use infer_models::gguf::GgufPackage;
+use infer_models::{MultimodalAssets, QuantizedPackage, TextAssets, default_registry};
 use std::collections::BTreeMap;
 use std::env::args;
 use std::error::Error;

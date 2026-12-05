@@ -261,6 +261,7 @@ fn metal_physical_admission_failure_leaves_no_logical_or_device_state() {
     let weights = package.load_host_weights(1024 * 1024).unwrap();
     let backend = MetalBackend::new(
         model.clone(),
+        package.graph.clone(),
         weights,
         MetalConfig {
             memory_bytes: memory,

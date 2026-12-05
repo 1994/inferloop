@@ -1,6 +1,8 @@
 //! The protocol response body as the agentic layer sees it: typed metadata plus opaque bytes.
 use infer_core::{Error, RequestId, Result};
-use infer_spi::{IncompleteReason, ResponseError, ResponseId, ResponseStatus, ResponseUsage};
+use infer_service_spi::{
+    IncompleteReason, ResponseError, ResponseId, ResponseStatus, ResponseUsage,
+};
 use std::sync::Arc;
 
 /// Store metadata carried by a response body at one point in its lifecycle.

@@ -4,7 +4,7 @@ use infer_agentic::{
     ToolLoop, ToolResult, Turn, TurnEnd, TurnLimits,
 };
 use infer_core::{Error, ErrorCode, Result};
-use infer_spi::{
+use infer_service_spi::{
     ResponsesExtensions, ToolEffect, ToolExecutor, ToolFuture, ToolInvocation, ToolName,
     ToolOutput, ToolSpec,
 };

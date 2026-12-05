@@ -63,7 +63,7 @@
 
 ## 存储原语一：`RecordStore`
 
-带版本的记录，加每个 key 一条追加日志。已实施，见 `crates/foundation/spi/src/records.rs`。
+带版本的记录，加每个 key 一条追加日志。已实施，见 `crates/service/spi/src/records.rs`。
 
 ```rust
 pub trait RecordStore: Send + Sync {

@@ -48,6 +48,7 @@ workspace = true
 infer-core.workspace = true
 infer-gpu-api.workspace = true
 infer-ir.workspace = true
+infer-sampling.workspace = true
 infer-spi.workspace = true
 infer-compiler.workspace = true
 infer-kernel-api.workspace = true

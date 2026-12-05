@@ -2,7 +2,7 @@
 use crate::constants::MAX_TOOL_OUTPUT_BYTES;
 use crate::upstream::{ToolCall, ToolResult};
 use infer_core::{Error, Result};
-use infer_spi::{ToolExecutor, ToolFuture, ToolInvocation, ToolName, ToolOutput, ToolSpec};
+use infer_service_spi::{ToolExecutor, ToolFuture, ToolInvocation, ToolName, ToolOutput, ToolSpec};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, poll_fn};
 use std::mem;

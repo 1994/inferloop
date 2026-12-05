@@ -1,15 +1,13 @@
 //! HF packages, metadata preflight, bounded weight loading, and text assets.
 //! Device allocation and execution remain owned by independent backends.
 mod constants;
+mod generation;
 mod input;
 mod providers;
 mod storage;
-pub use input::{image, mrope, prompt, video, vision};
 mod workload;
-/// The one GGML block decoder; backends pack its spans for their own kernels.
-pub use infer_format::{GroupedSpan, decode_span, span_bytes};
-/// Canonical provider import result, re-exported for package consumers.
-pub use infer_spi::ImportedModel;
+
+pub use generation::{GenerationDefaults, ResolvedGeneration, SamplingOverrides};
 pub use input::constraint::{CONSTRAINT_REQUEST_BYTES, ToolConstraints};
 pub use input::image::{ImageProcessor, PreprocessedImage, RgbImage, SharedPreprocessedImage};
 pub use input::multimodal::{MediaLimits, MultimodalAssets};
@@ -25,27 +23,22 @@ pub use input::tool::{
     parse as parse_model_output, parse_with as parse_model_output_with,
 };
 pub use input::video::{PreprocessedVideo, RawVideo, VideoPlan, VideoProcessor};
+pub use input::{mrope, vision};
 pub use providers::dflash2::{
     ARCHITECTURE as DFLASH2_ARCHITECTURE, DFlash2Config, DFlash2DraftConfig, DraftGeometry,
     DraftQuote, check_declared_architecture,
 };
-pub use providers::embedding_gemma2::vision::{gemma4_target_size, prepare_gemma4_image};
 pub use providers::gguf::GgufAdapters;
 pub use providers::qwen::{QwenProvider, VisionConfig};
 pub use providers::registry::{ModelRegistry, default_registry};
 pub use storage::gguf;
-pub use storage::gguf::{
-    GgufPackage, GgufSlot, GgufVisionPackage, PackageRequirements, VisionSlot, gguf_requirements,
-};
 pub use storage::index::SafetensorsIndex;
 pub use storage::loader::{
     LoadOptions, LoadedWeights, TensorLoadPlan, WeightLoadPlan, WeightStorage, WeightTarget,
     load_weights,
 };
 pub use storage::memory::{MemoryEstimate, memory_estimate};
-pub use storage::package::{
-    ModelPackage, PackageManifest, QwenPackage, WeightBinding, package_path,
-};
+pub use storage::package::{ModelPackage, PackageManifest, WeightBinding, package_path};
 pub use storage::quantized::{
     DFlash2Package, DeviceWeight, QuantizedPackage, WeightEncoding, WeightSource, WeightView,
 };
@@ -55,6 +48,3 @@ pub use storage::safetensors::{
 pub use storage::source::{PackageProbe, PackageSource, TensorFile, TensorFiles, TensorSet};
 pub use storage::transform::ValueTransform;
 pub use workload::{ProjectionCatalog, ProjectionWorkload};
-
-mod generation;
-pub use generation::{GenerationDefaults, ResolvedGeneration, SamplingOverrides};

@@ -1,7 +1,7 @@
 //! A bounded, process-local [`RecordStore`].
 use crate::clock::now;
 use infer_core::{Error, ErrorCode, Result};
-use infer_spi::{
+use infer_service_spi::{
     LogRecord, Precondition, PutOutcome, Record, RecordCapabilities, RecordFuture, RecordKey,
     RecordState, RecordStore, RecordWrite, Retention, Version,
 };

@@ -3,8 +3,8 @@ use super::CudaExecutor;
 use crate::constants::{KV_BLOCK_TOKENS, MAX_POOL_SLOTS};
 use crate::executor::execution::pooled_envelope;
 use infer_core::{Error, ErrorCode, Result, StateId};
+use infer_gpu_api::{LiveStates, PoolAction, PoolDemand, PoolFacts, decide_pool};
 use infer_ir::OutputReadout;
-use infer_scheduler::{LiveStates, PoolAction, PoolDemand, PoolFacts, decide_pool};
 
 impl CudaExecutor {
     pub(super) fn pool_funding(&self) -> Result<(u64, u64)> {

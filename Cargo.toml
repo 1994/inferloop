@@ -4,6 +4,7 @@ members = [
     "crates/foundation/core",
     "crates/foundation/ir",
     "crates/foundation/spi",
+    "crates/foundation/sampling",
     "crates/backend/api",
     "crates/backend/kernel-api",
     "crates/backend/cuda-kernels",
@@ -19,6 +20,7 @@ members = [
     "crates/engine/runtime",
     "crates/diagnostics/observe",
     "crates/diagnostics/quality",
+    "crates/service/spi",
     "crates/service/media",
     "crates/service/agentic",
     "crates/service/storage",
@@ -39,6 +41,7 @@ default-members = [
     "crates/foundation/core",
     "crates/foundation/ir",
     "crates/foundation/spi",
+    "crates/foundation/sampling",
     "crates/backend/api",
     "crates/backend/kernel-api",
     "crates/backend/metal",
@@ -52,6 +55,7 @@ default-members = [
     "crates/engine/runtime",
     "crates/diagnostics/observe",
     "crates/diagnostics/quality",
+    "crates/service/spi",
     "crates/service/media",
     "crates/service/agentic",
     "crates/service/storage",
@@ -131,6 +135,7 @@ infer-core = { version = "=0.1.0", path = "crates/foundation/core" }
 infer-format = { version = "=0.1.0", path = "crates/model/format" }
 infer-ir = { version = "=0.1.0", path = "crates/foundation/ir" }
 infer-spi = { version = "=0.1.0", path = "crates/foundation/spi" }
+infer-sampling = { version = "=0.1.0", path = "crates/foundation/sampling" }
 
 # Device execution
 infer-gpu-api = { version = "=0.1.0", path = "crates/backend/api" }
@@ -153,6 +158,7 @@ infer-observe = { version = "=0.1.0", path = "crates/diagnostics/observe" }
 infer-quality = { version = "=0.1.0", path = "crates/diagnostics/quality" }
 
 # Services
+infer-service-spi = { version = "=0.1.0", path = "crates/service/spi" }
 infer-agentic = { version = "=0.1.0", path = "crates/service/agentic" }
 infer-storage = { version = "=0.1.0", path = "crates/service/storage" }
 infer-storage-sql = { version = "=0.1.0", path = "crates/service/storage-sql" }

@@ -19,8 +19,10 @@ use infer_ir::{MediaInput, MediaItem, MediaPixels, Modality};
 use infer_media_input::{decode_data_uri, decode_rgb8};
 use infer_models::{
     ImageProcessor, MediaLimits, MultimodalAssets, PreparedPrompt, PreprocessedVideo, RawImage,
-    RawVideo, RgbImage, SharedPreparedPrompt, TextAssets, prepare_image_geometry,
+    SharedPreparedPrompt, TextAssets, prepare_image_geometry,
 };
+#[cfg(test)]
+use infer_models::{RawVideo, RgbImage};
 use infer_spi::ImagePreprocessing;
 use sha2::{Digest, Sha256};
 use std::env::temp_dir;
@@ -96,6 +98,7 @@ struct SourceDigest([u8; SOURCE_DIGEST_BYTES]);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameKind {
     Image,
+    #[cfg(test)]
     Video,
 }
 
@@ -178,11 +181,10 @@ impl MediaIngest {
         self.limits
     }
 
-    /// Preprocess all media and expand their placeholders in `prompt`.
-    /// # Errors
-    /// Rejects mixed modalities, over-limit item counts, malformed URLs/data, decode failures and
-    /// placeholder/patch mismatches.
-    pub fn prepare(
+    /// Synchronous test reference path: preprocess all media and expand placeholders.
+    /// Production traffic always resolves via [`Self::resolve`] and [`Self::prepare_resolved`].
+    #[cfg(test)]
+    pub(crate) fn prepare(
         &self,
         assets: &TextAssets,
         prompt: &str,
@@ -278,7 +280,7 @@ impl MediaIngest {
                 assets,
                 prompt,
                 requests,
-                Downloads::Owned(bytes),
+                Downloads(bytes),
                 options,
                 context,
             );
@@ -306,7 +308,7 @@ impl MediaIngest {
         assets: &TextAssets,
         prompt: &str,
         requests: &[MediaRequest],
-        mut downloads: Downloads<'_>,
+        mut downloads: Downloads,
         options: Option<&ImageProcessingOptions>,
         context: &CpuContext,
     ) -> Result<(Vec<u32>, Vec<MediaInput>)> {
@@ -448,7 +450,7 @@ impl MediaIngest {
     fn load_images(
         &self,
         requests: &[MediaRequest],
-        downloads: &mut Downloads<'_>,
+        downloads: &mut Downloads,
         context: &CpuContext,
         decoder: ImageDecoder,
     ) -> Result<(Vec<LoadedImage>, Vec<SourceDigest>)> {
@@ -514,6 +516,7 @@ impl MediaIngest {
         Ok((prepared.tokens, media))
     }
 
+    #[cfg(test)]
     fn prepare_inner(
         &self,
         assets: &TextAssets,
@@ -532,7 +535,7 @@ impl MediaIngest {
         };
         let (prepared, image_sources) = match modality {
             Modality::Image => {
-                let mut sources = Downloads::Borrowed(&[]);
+                let mut sources = Downloads(Vec::new());
                 let (images, sources) =
                     self.load_images(requests, &mut sources, context, ImageDecoder::Cpu)?;
                 let images = images
@@ -569,6 +572,7 @@ impl MediaIngest {
         Ok((prepared, media))
     }
 
+    #[cfg(test)]
     fn media_inputs(
         prepared: &PreparedPrompt,
         modality: &Modality,
@@ -755,9 +759,9 @@ fn load_image_bytes(
     Ok((rgb_image(probe.width, probe.height, frame)?, identity))
 }
 
-/// Decode one video URL/data URI into source-rate RGB frames.
-/// # Errors
-/// Rejects unsupported schemes, unrepresentable geometry, missing ffmpeg and decode failures.
+/// Decode one video URL/data URI into source-rate RGB frames (test reference only; production
+/// video traffic streams through `infer-media-input` via [`MediaIngest::resolve`]).
+#[cfg(test)]
 fn load_video_with(
     url: &str,
     source: SourcePolicy,
@@ -767,6 +771,7 @@ fn load_video_with(
     load_video_bytes(&bytes, context)
 }
 
+#[cfg(test)]
 fn load_video_bytes(bytes: &[u8], context: Option<&CpuContext>) -> Result<RawVideo> {
     let temp = materialize(bytes, "video")?;
     let probe = probe(&temp.path, context)?;
@@ -826,6 +831,7 @@ fn rgb_image(width: u32, height: u32, pixels: Vec<u8>) -> Result<RawImage> {
     })
 }
 
+#[cfg(test)]
 fn rgb_frame(width: u32, height: u32, pixels: Vec<u8>) -> Result<RgbImage> {
     let raw = rgb_image(width, height, pixels)?;
     Ok(RgbImage {
@@ -1065,6 +1071,7 @@ fn materialize(bytes: &[u8], kind: &str) -> Result<TempPath> {
 struct Probe {
     width: u32,
     height: u32,
+    #[cfg(test)]
     fps: f64,
 }
 
@@ -1111,14 +1118,22 @@ fn probe(path: &Path, context: Option<&CpuContext>) -> Result<Probe> {
     let width = u32::try_from(number("width")?).map_err(|_| Error::invalid("media width"))?;
     let height = u32::try_from(number("height")?).map_err(|_| Error::invalid("media height"))?;
     check_image_dimensions(width, height)?;
-    let rate = stream
-        .get("avg_frame_rate")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("30/1");
-    let fps = parse_rate(rate)?;
-    Ok(Probe { width, height, fps })
+    #[cfg(test)]
+    let fps = parse_rate(
+        stream
+            .get("avg_frame_rate")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("30/1"),
+    )?;
+    Ok(Probe {
+        width,
+        height,
+        #[cfg(test)]
+        fps,
+    })
 }
 
+#[cfg(test)]
 fn parse_rate(rate: &str) -> Result<f64> {
     let (num, den) = rate.split_once('/').unwrap_or((rate, "1"));
     let num: f64 = num

@@ -3,7 +3,7 @@ use crate::postgres::Postgres;
 use crate::records::{SqlRecordStore, SqlRecordStoreConfig};
 use crate::sqlite::Sqlite;
 use infer_core::{Error, ErrorCode, Result};
-use infer_spi::{RecordFuture, RecordStore};
+use infer_service_spi::{RecordFuture, RecordStore};
 use infer_storage::{RecordBackends, RecordOpener, StorageLocation};
 use std::path::PathBuf;
 use std::sync::Arc;

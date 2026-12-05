@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use support::ProtocolBackend;
 
-use crate::{RuntimeHandle, router_with_text};
+use crate::{FrontdoorServer, RuntimeHandle};
 
 /// The fixture vocabulary's tokens 6..=31, renamed to the 26 labels a reply can start with.
 const FIRST_LABEL_TOKEN: usize = 6;
@@ -85,7 +85,9 @@ fn close(value: &Value, expected: f64) -> bool {
 async fn decisions_read_the_label_the_model_prefers_for_every_question_type() {
     // Peak at "B": the second option of every question.
     let (handle, assets) = labelled(FIRST_LABEL_TOKEN + 1);
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (status, body) = call(
         app,
         "/v1/decisions",
@@ -136,7 +138,9 @@ async fn decisions_read_the_label_the_model_prefers_for_every_question_type() {
 async fn decisions_reject_a_package_whose_labels_are_not_reply_tokens() {
     // The plain fixture has no letter tokens, so no label can be read.
     let (handle, assets) = fixture();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (status, body) = call(
         app.clone(),
         "/v1/decisions",
@@ -164,7 +168,9 @@ async fn decisions_reject_a_package_whose_labels_are_not_reply_tokens() {
 #[tokio::test]
 async fn generation_and_decisions_share_one_deployment() {
     let (handle, assets) = labelled(FIRST_LABEL_TOKEN);
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let (status, body) = call(
         app.clone(),
         "/v1/completions",

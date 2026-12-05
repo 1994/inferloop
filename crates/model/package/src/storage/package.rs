@@ -50,7 +50,6 @@ pub struct ModelPackage {
     pub(crate) shards: BTreeMap<String, TensorFile>,
 }
 /// Former name of [`ModelPackage`], kept while backends migrate to the provider-neutral type.
-pub type QwenPackage = ModelPackage;
 pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
     let file = File::open(path).map_err(|e| Error::invalid(format!("{}: {e}", path.display())))?;
     if file

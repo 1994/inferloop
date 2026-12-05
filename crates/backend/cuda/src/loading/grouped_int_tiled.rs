@@ -7,8 +7,8 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntLayout, NIBBLE_PAIR_STRIDE,
 };
+use infer_format::{GroupedSpan, decode_span, span_bytes};
 use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
-use infer_models::{GroupedSpan, decode_span, span_bytes};
 
 /// Values in one nibble-packed group: each code byte holds a pair `NIBBLE_PAIR_STRIDE` apart.
 const NIBBLE_GROUP: usize = 2 * NIBBLE_PAIR_STRIDE;

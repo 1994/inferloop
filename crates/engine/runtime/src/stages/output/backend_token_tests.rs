@@ -28,7 +28,7 @@ fn job() -> Result<OutputJob> {
 fn process(job: OutputJob) -> Result<ProcessedOutput> {
     job.process(
         &infer_workloads::NativeWorkloads,
-        &mut infer_workloads::SamplingWorkspace::default(),
+        &mut infer_sampling::SamplingWorkspace::default(),
     )
 }
 

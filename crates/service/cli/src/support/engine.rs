@@ -5,6 +5,7 @@ use crate::backend;
 use crate::backend::SelectedBackend;
 use infer_core::{Error, Result};
 use infer_ir::PrecisionPlan;
+use infer_models::gguf::gguf_requirements;
 use infer_runtime::{Engine, RuntimeConfig};
 use std::path::Path;
 
@@ -54,7 +55,7 @@ pub fn configured_engine(
             .extension()
             .is_some_and(|extension| extension == "gguf")
         {
-            let required = infer_models::gguf_requirements(package)?;
+            let required = gguf_requirements(package)?;
             backend::formats(choice.kind)?.require(required.checkpoint, &required.encodings)?;
         }
         let backend = config

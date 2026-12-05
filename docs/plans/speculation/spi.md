@@ -205,4 +205,4 @@ target prefix 的缓存身份包括 target 权重、精度、位置编码和 sta
 
 验收覆盖零候选、全接受、首 token 拒绝、中间拒绝、EOS、输出额度不足，以及 serial/pooled 切换、prefix 恢复、取消、超时、重复完成与 stale epoch。每个用例都检查输出和 target/draft/feature 的位置，而不只检查接受数量。
 
-现有 [verify_draft](../../../crates/engine/workloads/src/speculative.rs) 可作为随机接受规则的 CPU 正确性参考；它目前不能直接证明 CUDA 或 DFlash2 已支持随机推测解码。第一阶段以现有 greedy MTP 的 token、状态和服务性能不回退为迁移标准；性能判断绑定按共同契约验收的 native MTP baseline ID，后续设备优化独立验收。
+现有 [verify_draft](../../../crates/foundation/sampling/src/speculative.rs) 可作为随机接受规则的 CPU 正确性参考；它目前不能直接证明 CUDA 或 DFlash2 已支持随机推测解码。第一阶段以现有 greedy MTP 的 token、状态和服务性能不回退为迁移标准；性能判断绑定按共同契约验收的 native MTP baseline ID，后续设备优化独立验收。

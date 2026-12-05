@@ -1,7 +1,7 @@
 //! Protocol HTTP adapter.
 use infer_core::{Error, Result};
 use infer_ir::{CanonicalRequest, WorkloadOutput};
-use infer_spi::ProtocolAdapter;
+use infer_service_spi::ProtocolAdapter;
 
 pub struct NativeJsonAdapter;
 impl ProtocolAdapter for NativeJsonAdapter {

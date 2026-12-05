@@ -162,7 +162,7 @@ fn draft_device_hidden_reuse_matches_host_roundtrips_bitwise() -> Result<()> {
         let (next_hidden, expected_logits) =
             host.step(token, position, position, Some(&previous), true)?;
         let expected =
-            infer_workloads::sample(&expected_logits, &Sampling::default(), 0, position + 1)?;
+            infer_sampling::sample(&expected_logits, &Sampling::default(), 0, position + 1)?;
         let actual = resident.step_greedy(
             token,
             position,
@@ -215,7 +215,7 @@ fn assert_selected_rows(expected: &[(Vec<f32>, Vec<f32>)], actual: &BatchReadout
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>()
         );
-        let selected = infer_workloads::sample(logits, &Sampling::default(), 0, row)?;
+        let selected = infer_sampling::sample(logits, &Sampling::default(), 0, row)?;
         assert_eq!(tokens[row], Some(selected));
     }
     Ok(())
@@ -302,7 +302,7 @@ fn pooled_device_readout_matches_host_for_inactive_slots_and_partial_commits() -
                 if [1, 3].contains(&slot) {
                     assert_eq!(
                         tokens[row],
-                        Some(infer_workloads::sample(
+                        Some(infer_sampling::sample(
                             &expected[row].1,
                             &Sampling::default(),
                             0,

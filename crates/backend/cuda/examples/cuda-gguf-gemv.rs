@@ -8,7 +8,7 @@ use infer_cuda_kernels::contract::{
     GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight, RowsKernel, RowsPlan, WeightRef,
 };
 use infer_cuda_kernels::runtime::{Allocation, Graph};
-use infer_models::GgufPackage;
+use infer_models::gguf::GgufPackage;
 use std::env::args;
 use std::error::Error;
 use std::time::Instant;

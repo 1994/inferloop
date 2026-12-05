@@ -1,7 +1,7 @@
 use super::{GroupedIntTiled, code_shape};
 use infer_cuda_kernels::contract::{CodePacking, GROUPED_INT_TILE_ROWS};
+use infer_format::span_bytes;
 use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
-use infer_models::span_bytes;
 
 const ROWS: usize = 32;
 const COLUMNS: usize = 2 * GROUPED_INT_SPAN;

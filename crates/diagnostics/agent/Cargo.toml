@@ -15,7 +15,6 @@ infer-spi.workspace = true
 infer-runtime.workspace = true
 infer-kernel-api.workspace = true
 infer-quality.workspace = true
-infer-observe.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

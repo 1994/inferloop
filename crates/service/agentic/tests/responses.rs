@@ -3,7 +3,7 @@ use infer_agentic::{
     BackgroundStart, DocumentMetadata, ResponseDocument, Responses, Retention, Upstream,
 };
 use infer_core::{Error, ErrorCode, RequestId, Result};
-use infer_spi::{
+use infer_service_spi::{
     RESPONSES_PAYLOAD_VERSION, ResponseError, ResponseId, ResponseStatus, ResponseStore,
     ResponsesExtensions, StoredResponse, WriteCondition,
 };

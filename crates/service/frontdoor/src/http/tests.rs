@@ -167,7 +167,9 @@ async fn native_text_uses_package_assets_and_reports_its_work() {
         .unwrap(),
     )
     .unwrap();
-    let app = router_with_text(handle.clone(), assets);
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
     let payload = serde_json::json!({"id":1,"model":1,
         "prompt":"hello world system assistant token8 token13",
         "workload":{"Generate":{"max_new_tokens":5}}});

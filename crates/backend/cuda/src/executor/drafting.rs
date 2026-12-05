@@ -3,7 +3,7 @@ use super::Sequence;
 use crate::{device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask};
-use infer_workloads::{draft_budget, draft_may_propose};
+use infer_sampling::{draft_budget, draft_may_propose};
 use std::collections::BTreeMap;
 
 pub(super) async fn propose(
@@ -85,14 +85,14 @@ pub(super) async fn propose(
                     let prompt_len = spec
                         .prompt_len
                         .ok_or_else(|| Error::invariant("draft prompt length"))?;
-                    infer_workloads::sample_with_history(
+                    infer_sampling::sample_with_history(
                         &logits,
                         task.sampling
                             .as_ref()
                             .ok_or_else(|| Error::invariant("draft sampling"))?,
                         task.request.get(),
                         state.history.len() + step + 1,
-                        infer_workloads::SamplingHistory {
+                        infer_sampling::SamplingHistory {
                             prompt: &state.history[..prompt_len],
                             generated: &state.history[prompt_len..],
                             pending: &chains[i],

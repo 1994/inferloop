@@ -1,5 +1,6 @@
 //! Print the HF configuration synthesized from a text GGUF and, when given, its mmproj.
-use infer_models::{GgufPackage, default_registry};
+use infer_models::default_registry;
+use infer_models::gguf::GgufPackage;
 use std::env::args;
 use std::error::Error;
 

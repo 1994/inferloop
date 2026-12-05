@@ -9,7 +9,7 @@ use super::super::request::{
     WireToolFunction, WireToolName,
 };
 use infer_core::{Error, Result};
-use infer_spi::ResponseStoreCapabilities;
+use infer_service_spi::ResponseStoreCapabilities;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;

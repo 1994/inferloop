@@ -1,7 +1,7 @@
 //! Behavior every [`RecordStore`] must show.
 use crate::expect::{assert_code, check, fresh_id};
 use infer_core::{ErrorCode, Result};
-use infer_spi::{
+use infer_service_spi::{
     Namespace, Precondition, PutOutcome, RecordKey, RecordState, RecordStore, RecordWrite,
     Retention, StateSet, UnixMillis, put_by_version,
 };
@@ -104,7 +104,7 @@ async fn conditions(store: &dyn RecordStore) -> Result<()> {
         matches!(again, PutOutcome::Rejected(Some((current, label))) if current.get() == version && label.get() == 1),
         "absent rejects an existing record and reports it",
     )?;
-    let stale = infer_spi::Version::new(version.wrapping_sub(1));
+    let stale = infer_service_spi::Version::new(version.wrapping_sub(1));
     let rejected = store
         .put(&key, write(b"c", 1, Precondition::Version(stale))?)
         .await?;
@@ -112,7 +112,7 @@ async fn conditions(store: &dyn RecordStore) -> Result<()> {
         matches!(rejected, PutOutcome::Rejected(Some(_))),
         "a stale version is rejected",
     )?;
-    let exact = infer_spi::Version::new(version);
+    let exact = infer_service_spi::Version::new(version);
     written(store, &key, write(b"d", 2, Precondition::Version(exact))?).await?;
     let missing = key_absent(store, "conditions_missing").await?;
     let on_missing = store
@@ -305,7 +305,7 @@ async fn limits(store: &dyn RecordStore) -> Result<()> {
 pub async fn concurrent_versions(first: &dyn RecordStore, second: &dyn RecordStore) -> Result<()> {
     let key = key("race")?;
     let version = written(first, &key, write(b"base", 0, Precondition::Any)?).await?;
-    let condition = Precondition::Version(infer_spi::Version::new(version));
+    let condition = Precondition::Version(infer_service_spi::Version::new(version));
     let (left, right) = tokio::join!(
         first.put(&key, write(b"left", 1, condition)?),
         second.put(&key, write(b"right", 2, condition)?),

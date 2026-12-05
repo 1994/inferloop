@@ -296,7 +296,7 @@ fn fixture(rows: usize, vocabulary: usize) -> Result<(Vec<f32>, Vec<u32>)> {
         .collect();
     let expected = values
         .chunks_exact(vocabulary)
-        .map(|row| infer_workloads::sample(row, &infer_ir::Sampling::default(), 0, 0))
+        .map(|row| infer_sampling::sample(row, &infer_ir::Sampling::default(), 0, 0))
         .collect::<Result<Vec<_>>>()?;
     Ok((values, expected))
 }

@@ -1,6 +1,6 @@
 //! Choosing record backends by the scheme of a storage location.
 use infer_core::{ErrorCode, Result};
-use infer_spi::{RecordFuture, RecordStore};
+use infer_service_spi::{RecordFuture, RecordStore};
 use infer_storage::{MemoryRecordStore, RecordBackends, RecordOpener, StorageLocation};
 use std::sync::Arc;
 

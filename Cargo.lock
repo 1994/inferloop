@@ -1605,7 +1605,6 @@ dependencies = [
  "infer-ir",
  "infer-kernel-api",
  "infer-model-recipes",
- "infer-observe",
  "infer-quality",
  "infer-runtime",
  "infer-spi",
@@ -1620,7 +1619,7 @@ name = "infer-agentic"
 version = "0.1.0"
 dependencies = [
  "infer-core",
- "infer-spi",
+ "infer-service-spi",
  "infer-storage",
  "tokio",
  "tracing",
@@ -1645,7 +1644,7 @@ dependencies = [
  "infer-models",
  "infer-reference-ops",
  "infer-runtime",
- "infer-scheduler",
+ "infer-sampling",
  "infer-spi",
  "infer-state",
  "infer-workloads",
@@ -1697,6 +1696,7 @@ dependencies = [
  "infer-models",
  "infer-quality",
  "infer-runtime",
+ "infer-service-spi",
  "infer-spi",
  "infer-storage",
  "infer-storage-sql",
@@ -1796,6 +1796,7 @@ dependencies = [
  "infer-models",
  "infer-observe",
  "infer-runtime",
+ "infer-service-spi",
  "infer-spi",
  "infer-storage",
  "infer-test-support",
@@ -1817,7 +1818,6 @@ version = "0.1.0"
 dependencies = [
  "infer-core",
  "infer-ir",
- "infer-spi",
  "rtrb",
 ]
 
@@ -1900,7 +1900,6 @@ name = "infer-quality"
 version = "0.1.0"
 dependencies = [
  "infer-core",
- "infer-ir",
  "serde",
  "serde_json",
 ]
@@ -1929,6 +1928,7 @@ dependencies = [
  "infer-model-recipes",
  "infer-observe",
  "infer-quality",
+ "infer-sampling",
  "infer-scheduler",
  "infer-spi",
  "infer-state",
@@ -1941,6 +1941,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "infer-sampling"
+version = "0.1.0"
+dependencies = [
+ "infer-core",
+ "infer-ir",
+]
+
+[[package]]
 name = "infer-scheduler"
 version = "0.1.0"
 dependencies = [
@@ -1950,6 +1958,15 @@ dependencies = [
  "infer-spi",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "infer-service-spi"
+version = "0.1.0"
+dependencies = [
+ "infer-core",
+ "infer-ir",
+ "serde",
 ]
 
 [[package]]
@@ -1977,7 +1994,7 @@ name = "infer-storage"
 version = "0.1.0"
 dependencies = [
  "infer-core",
- "infer-spi",
+ "infer-service-spi",
  "infer-storage-conformance",
  "serde",
  "serde_json",
@@ -1989,7 +2006,7 @@ name = "infer-storage-conformance"
 version = "0.1.0"
 dependencies = [
  "infer-core",
- "infer-spi",
+ "infer-service-spi",
  "tokio",
 ]
 
@@ -2000,7 +2017,7 @@ dependencies = [
  "bytes",
  "deadpool-postgres",
  "infer-core",
- "infer-spi",
+ "infer-service-spi",
  "infer-storage",
  "infer-storage-conformance",
  "rusqlite",
@@ -2030,6 +2047,7 @@ dependencies = [
  "infer-core",
  "infer-ir",
  "infer-models",
+ "infer-sampling",
  "infer-spi",
  "serde",
  "serde_json",
