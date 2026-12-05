@@ -5,7 +5,7 @@ use infer_ir::*;
 use infer_kernel_api::KernelRegistry;
 use infer_models::ModelPackage;
 use infer_runtime::{Engine, RuntimeConfig};
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use std::slice::from_ref;
 use std::thread::sleep;
 use std::{path::Path, path::PathBuf, time::Duration, time::Instant};
@@ -335,7 +335,8 @@ fn device_copy_on_write_preserves_a_forked_partial_tail_and_recurrent_state() {
         );
         let p = e.program().clone();
         let b = e.backend_mut();
-        b.reserve_state(StateId::new(1).unwrap(), 8).unwrap();
+        b.reserve_state(StateId::new(1).unwrap(), StateReservation::new(8))
+            .unwrap();
         execute(b, &p, 1, 1, vec![1, 2, 3], 3);
         b.fork_sequence(StateId::new(1).unwrap(), StateId::new(2).unwrap(), 8)
             .unwrap();
@@ -344,7 +345,9 @@ fn device_copy_on_write_preserves_a_forked_partial_tail_and_recurrent_state() {
         let forked = execute(b, &p, 3, 2, vec![1, 2, 3, 8], 1);
         assert_eq!(b.inspect().kv_cache.unwrap().cow_copies, 1);
         let mut fresh = b.fresh().unwrap();
-        fresh.reserve_state(StateId::new(1).unwrap(), 8).unwrap();
+        fresh
+            .reserve_state(StateId::new(1).unwrap(), StateReservation::new(8))
+            .unwrap();
         let expected = execute(&mut fresh, &p, 4, 1, vec![1, 2, 3, 8], 4);
         assert_eq!(forked, expected);
         b.release_state(StateId::new(1).unwrap()).unwrap();
@@ -517,7 +520,8 @@ fn a_decode_batch_matches_each_sequence_decoded_alone() {
         [(1, vec![1, 2, 3]), (2, vec![4, 5, 6, 7]), (3, vec![9, 10])];
     let prefill = |b: &mut MetalBackend, p: &ExecutionProgram| {
         for (index, (state, tokens)) in prompts.iter().enumerate() {
-            b.reserve_state(StateId::new(*state).unwrap(), 8).unwrap();
+            b.reserve_state(StateId::new(*state).unwrap(), StateReservation::new(8))
+                .unwrap();
             execute(
                 b,
                 p,
@@ -570,7 +574,8 @@ fn half_kv_halves_page_bytes_and_tracks_f32_attention() {
         );
         let p = e.program().clone();
         let b = e.backend_mut();
-        b.reserve_state(StateId::new(1).unwrap(), 8).unwrap();
+        b.reserve_state(StateId::new(1).unwrap(), StateReservation::new(8))
+            .unwrap();
         // A prompt chunk, then single-row decodes that read the earlier pages back.
         let mut output = execute(b, &p, 1, 1, tokens[..4].to_vec(), 4);
         for end in 5..=tokens.len() {

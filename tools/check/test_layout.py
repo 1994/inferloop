@@ -20,9 +20,11 @@ from layout import (
 class OwnershipTests(unittest.TestCase):
     def test_allowed_dependencies(self):
         for member, deps in [
-            ("crates/model/package", {"infer-model-recipes", "infer-spi"}),
+            ("crates/model/input", {"infer-core", "infer-ir", "infer-spi"}),
+            ("crates/model/package", {"infer-model-input", "infer-model-recipes", "infer-spi"}),
             ("crates/model/compiler", {"infer-ir", "infer-kernel-api"}),
             ("crates/engine/runtime", {"infer-compiler", "infer-state"}),
+            ("crates/service/frontdoor", {"infer-model-input", "infer-runtime"}),
             (
                 "crates/engine/workloads",
                 {"infer-core", "infer-ir", "infer-spi", "infer-models"},
@@ -56,6 +58,10 @@ class OwnershipTests(unittest.TestCase):
             ("crates/foundation/spi", "infer-service-spi"),
             ("crates/service/spi", "infer-runtime"),
             ("crates/foundation/sampling", "infer-models"),
+            ("crates/model/input", "infer-models"),
+            ("crates/model/input", "infer-format"),
+            ("crates/service/frontdoor", "infer-models"),
+            ("crates/backend/metal", "infer-diagnose"),
         ]:
             with self.subTest(member=member), self.assertRaises(SystemExit):
                 check_ownership(member, {dependency})
@@ -131,7 +137,7 @@ class HostBoundaryTests(unittest.TestCase):
         root = self.tree("")
         frontdoor = root / "crates/service/frontdoor/src"
         frontdoor.mkdir(parents=True)
-        (frontdoor / "ok.rs").write_text("use infer_models::vision::prepare_encoder_image;\n")
+        (frontdoor / "ok.rs").write_text("use infer_model_input::vision::prepare_encoder_image;\n")
         check_frontdoor_model_blindness(root)
         (frontdoor / "bad.rs").write_text("use infer_models::prepare_gemma4_image;\n")
         with self.assertRaisesRegex(SystemExit, "model-agnostic"):

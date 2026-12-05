@@ -8,7 +8,7 @@ mod model_smoke;
 #[cfg(cuda_backend)]
 fn main() -> Result<(), Box<dyn Error>> {
     use clap::Parser;
-    use infer_models::{ChatMessage, ChatOptions, TextAssets};
+    use infer_model_input::{ChatMessage, ChatOptions};
     use model_smoke::{mtp::Mtp, options::Options};
     use std::time::Instant;
     let options = Options::parse();
@@ -17,7 +17,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return model_smoke::suite::run(&options);
     }
     options.validate()?;
-    let text = TextAssets::open(&options.model, 4096)?;
+    let text = infer_models::open_text_assets(&options.model, 4096)?;
     let resolved = text.resolve_chat_generation(&options.sampling())?;
     let input = text.encode_chat(
         &[ChatMessage::new("user", options.prompt.clone())],

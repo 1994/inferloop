@@ -1,5 +1,6 @@
 //! Admission and reset must preserve the storage contract chosen for MTP execution.
 use super::*;
+use infer_spi::StateReservation;
 
 fn logit_tasks(
     backend: &CudaBackend,
@@ -25,7 +26,10 @@ fn later_admission_keeps_bound_verification_retired_and_reset_restores_its_charg
     states.push(StateId::new(2)?);
     // Stay private for this admission; the pool is built below.
     executor.roofline_bound = Some(1);
-    backend.reserve_state_for(states[1], 128, OutputReadout::Logits)?;
+    backend.reserve_state(
+        states[1],
+        StateReservation::for_readout(128, OutputReadout::Logits),
+    )?;
     let executor = backend.ready.as_mut().unwrap();
     executor.roofline_bound = None;
     executor.slots_disabled = false;
@@ -48,7 +52,10 @@ fn later_admission_keeps_bound_verification_retired_and_reset_restores_its_charg
         })
         .collect::<Vec<_>>();
     let newcomer = StateId::new(3)?;
-    backend.reserve_state_for(newcomer, 128, OutputReadout::Full)?;
+    backend.reserve_state(
+        newcomer,
+        StateReservation::for_readout(128, OutputReadout::Full),
+    )?;
     for (id, &(budget, credit)) in states.iter().zip(&before) {
         let state = &backend.ready.as_ref().unwrap().states[id];
         assert_eq!(state.program.batch_width(), 1);
@@ -89,8 +96,12 @@ fn check_private_fallback_preparation(prefill_width: usize) -> TestResult {
     executor.slots_disabled = true;
     executor.roofline_bound = Some(1);
     for &state in &states {
-        let quoted = backend.state_reservation_bytes_for(128, OutputReadout::Logits)?;
-        backend.reserve_state_for(state, 128, OutputReadout::Logits)?;
+        let quoted = backend
+            .state_reservation_bytes(StateReservation::for_readout(128, OutputReadout::Logits))?;
+        backend.reserve_state(
+            state,
+            StateReservation::for_readout(128, OutputReadout::Logits),
+        )?;
         let state = &backend.ready.as_ref().unwrap().states[&state];
         assert!(state.home.is_none() && state.verification_priced);
         assert_eq!(Some(state.budget), quoted);

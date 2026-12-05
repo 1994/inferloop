@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     use infer_backend_cuda::{loading::LoadedModel, vision};
     use infer_core::{Error, ModelId};
     use infer_ir::Modality;
-    use infer_models::{TextAssets, prepare};
+    use infer_model_input::prepare;
 
     let (root, reference_path) = paths()?;
     enable_default()?;
@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let hidden = loaded.model().hidden_size;
 
     let reference = load_reference(&reference_path)?;
-    let assets = TextAssets::open(&root, 4096)?;
+    let assets = infer_models::open_text_assets(&root, 4096)?;
     let processor = image_processor(&root)?;
     let prepared = prepare(
         &assets,
@@ -60,7 +60,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
 
     // 2. Encoded media and 3. final prompt logits.
     let official_pixels = var_os("INFER_PARITY_OFFICIAL_PIXELS").is_some();
-    let official = infer_models::PromptImage {
+    let official = infer_model_input::PromptImage {
         pixels: reference.pixels,
         grid: reference.grid,
     };
@@ -251,7 +251,7 @@ fn compare_logits(mine: &[f32], theirs: &[f32]) -> (f32, u32) {
 /// Everything the reference run dumped for one image and prompt.
 #[cfg(cuda_backend)]
 struct Reference {
-    image: infer_models::RawImage,
+    image: infer_model_input::RawImage,
     text: String,
     ids: Vec<u32>,
     logits: Vec<f32>,
@@ -300,7 +300,7 @@ fn load_reference(path: &str) -> Result<Reference, Box<dyn StdError>> {
     let text = String::from_utf8(text_bytes)
         .map_err(|error| Error::invalid(format!("reference prompt text: {error}")))?;
     Ok(Reference {
-        image: infer_models::RawImage {
+        image: infer_model_input::RawImage {
             height: usize::try_from(dimensions[0])
                 .map_err(|_| Error::invalid("reference height"))?,
             width: usize::try_from(dimensions[1]).map_err(|_| Error::invalid("reference width"))?,
@@ -326,8 +326,8 @@ fn main() {
 }
 
 #[cfg(cuda_backend)]
-fn image_processor(root: &str) -> Result<infer_models::ImageProcessor, Box<dyn StdError>> {
-    Ok(infer_models::ImageProcessor::from_json(&read(
+fn image_processor(root: &str) -> Result<infer_model_input::ImageProcessor, Box<dyn StdError>> {
+    Ok(infer_model_input::ImageProcessor::from_json(&read(
         Path::new(root).join("preprocessor_config.json"),
     )?)?)
 }

@@ -10,7 +10,7 @@ use infer_ir::{
     PlannedWork, Qos, RequestInput, Sampling, StepPlan, Workload, WorkloadOutput,
 };
 use infer_runtime::{Engine, RuntimeConfig};
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -86,15 +86,13 @@ pub fn verify_package(
         backend.enable_layer_probes(sample_bytes)?;
     }
     let state = StateId::new(1)?;
-    backend.reserve_state(
-        state,
-        golden
-            .prefixes
-            .last()
-            .ok_or_else(|| Error::invariant("nonempty"))?
-            .tokens
-            .len(),
-    )?;
+    let capacity = golden
+        .prefixes
+        .last()
+        .ok_or_else(|| Error::invariant("nonempty"))?
+        .tokens
+        .len();
+    backend.reserve_state(state, StateReservation::new(capacity))?;
     let PrefixReport {
         mut passed,
         reports,

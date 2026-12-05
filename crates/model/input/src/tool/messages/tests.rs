@@ -1,4 +1,4 @@
-use crate::input::tool::{OutputStreamParser, ParsedOutput, ToolDialect, assemble};
+use crate::tool::{OutputStreamParser, ParsedOutput, ToolDialect, assemble};
 
 const REPLY: &str = "<|message_model|><|content_thinking|>The user wants colors.<|end_message|>\
 <|message_model|><|content_text|>Red, blue and yellow.<|end_message|>\

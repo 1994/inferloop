@@ -21,7 +21,7 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::runtime::DType;
 use infer_cuda_kernels::runtime::{Allocation, Graph};
 use infer_ir::{DataflowGraph, OutputReadout};
-use infer_models::mrope::ROTARY_AXES;
+use infer_model_input::mrope::ROTARY_AXES;
 use std::iter::successors;
 use std::slice::from_ref;
 use std::sync::{Arc, Mutex};

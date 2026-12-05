@@ -20,7 +20,7 @@ const RANGE_SCALE: f32 = 2.0;
 ///
 /// # Errors
 /// Rejects zero image dimensions or configurations where resized dimensions collapse to zero.
-pub fn gemma4_target_size(
+pub fn encoder_target_size(
     height: usize,
     width: usize,
     vision: &PleVision,
@@ -93,7 +93,7 @@ pub fn gemma4_target_size(
 ///
 /// # Errors
 /// Rejects malformed RGB buffers or failed resizing.
-pub fn prepare_gemma4_image(
+pub fn prepare_encoder_image(
     rgb: &[u8],
     width: usize,
     height: usize,
@@ -108,7 +108,7 @@ pub fn prepare_gemma4_image(
             "RGB buffer length disagrees with dimensions",
         ));
     }
-    let (target_h, target_w) = gemma4_target_size(height, width, vision)?;
+    let (target_h, target_w) = encoder_target_size(height, width, vision)?;
     let resized = resize_bicubic_rgb(rgb, (width, height), (target_w, target_h))?;
     let patch = vision.patch_size;
     let ph = target_h / patch;

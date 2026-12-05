@@ -21,7 +21,7 @@ use infer_ir::{
     CanonicalRequest, DecisionQuestion, DecisionReadout, DecisionSchema, FinishedState,
     RequestInput, Workload, WorkloadOutput,
 };
-use infer_models::{ChatMessage, ChatOptions, TextAssets};
+use infer_model_input::{ChatMessage, ChatOptions, TextAssets};
 use infer_observe::trace::TraceContext;
 use infer_runtime::EngineOutput;
 use request::{Answering, LABELS, ReadPlan};

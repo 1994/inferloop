@@ -22,7 +22,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(super) struct TextState {
     pub(super) handle: RuntimeHandle,
-    pub(super) assets: Arc<infer_models::TextAssets>,
+    pub(super) assets: Arc<infer_model_input::TextAssets>,
     pub(super) media: Option<Arc<MediaIngest>>,
     pub(super) delivery: cpu::CpuPool,
     pub(super) responses: Responses,
@@ -33,18 +33,18 @@ pub struct NativeTextRequest {
     pub id: RequestId,
     pub model: infer_core::ModelId,
     pub prompt: Option<String>,
-    pub messages: Option<Vec<infer_models::ChatMessage>>,
+    pub messages: Option<Vec<infer_model_input::ChatMessage>>,
     pub workload: infer_ir::Workload,
     #[serde(default)]
     pub qos: infer_ir::Qos,
     #[serde(default)]
-    pub sampling: infer_models::SamplingOverrides,
+    pub sampling: infer_model_input::SamplingOverrides,
     #[serde(default)]
-    pub options: Option<infer_models::ChatOptions>,
+    pub options: Option<infer_model_input::ChatOptions>,
 }
 pub(super) fn text_router(
     handle: RuntimeHandle,
-    assets: Arc<infer_models::TextAssets>,
+    assets: Arc<infer_model_input::TextAssets>,
     media: Option<Arc<MediaIngest>>,
     responses: ResponsesExtensions,
 ) -> Router {
@@ -116,7 +116,7 @@ pub(super) async fn text_infer(
                 };
                 let options = request
                     .options
-                    .unwrap_or_else(|| infer_models::ChatOptions {
+                    .unwrap_or_else(|| infer_model_input::ChatOptions {
                         enable_thinking: resolved.enable_thinking,
                         ..Default::default()
                     });

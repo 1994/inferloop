@@ -231,7 +231,7 @@ fn answers_follow_the_protocol_shapes() {
 #[test]
 fn the_shared_prefix_covers_the_evidence_only_when_questions_can_share_it() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
-    let assets = infer_models::TextAssets::open(root, 128).unwrap();
+    let assets = infer_models::open_text_assets(root, 128).unwrap();
     let body = |input: &str, count: usize| json!({"model": "m", "input": input, "questions": vec![predicate(); count]});
     let long = "hello world ".repeat(40);
     let shared = shared_prefix(&assets, &plan(body(&long, 2)).unwrap()).unwrap();

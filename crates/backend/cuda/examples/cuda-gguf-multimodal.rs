@@ -10,7 +10,9 @@ use infer_backend_cuda::resident::DeviceProgram;
 #[cfg(cuda_backend)]
 use infer_core::{Error, ModelId};
 #[cfg(cuda_backend)]
-use infer_models::{ChatMessage, ChatOptions, ImageProcessor, PackageSource, TextAssets};
+use infer_model_input::{ChatMessage, ChatOptions, ImageProcessor, TextAssets};
+#[cfg(cuda_backend)]
+use infer_models::PackageSource;
 #[cfg(cuda_backend)]
 use std::env::args;
 #[cfg(cuda_backend)]
@@ -37,7 +39,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         return Err(Error::unsupported("no vision tower").into());
     }
     let hidden = loaded.model().hidden_size;
-    let assets = TextAssets::open(&root, 4096)?;
+    let assets = infer_models::open_text_assets(&root, 4096)?;
     let source = PackageSource::open(&root)?;
     let processor = ImageProcessor::from_json(source.preprocessor_config()?)?;
     let message = ChatMessage::new(
@@ -100,7 +102,7 @@ fn run_case(
     let vision = loaded
         .vision()
         .ok_or_else(|| Error::unsupported("no vision tower"))?;
-    let prepared = infer_models::prepare(
+    let prepared = infer_model_input::prepare(
         assets,
         processor,
         imported,
@@ -136,7 +138,7 @@ fn run_case(
 }
 
 #[cfg(cuda_backend)]
-fn synthetic_image(kind: u8) -> infer_models::RawImage {
+fn synthetic_image(kind: u8) -> infer_model_input::RawImage {
     const HEIGHT: usize = 60;
     const WIDTH: usize = 100;
     let mut pixels = vec![0u8; HEIGHT * WIDTH * 3];
@@ -155,7 +157,7 @@ fn synthetic_image(kind: u8) -> infer_models::RawImage {
             pixels[slot + 2] = blue;
         }
     }
-    infer_models::RawImage {
+    infer_model_input::RawImage {
         height: HEIGHT,
         width: WIDTH,
         pixels,

@@ -5,7 +5,7 @@ use infer_ir::{
     AdmissionDecision, AdmissionInput, AdmissionReason, CanonicalRequest, ExecutionRole, MediaPlan,
     RequestInput, Workload, WorkloadPlan,
 };
-use infer_spi::{AdmissionPolicy, BackendProvider, SchedulingPolicy};
+use infer_spi::{AdmissionPolicy, BackendProvider, SchedulingPolicy, StateReservation};
 
 /// Deadline targets a request can carry: completion deadline, TTFT and TPOT.
 const MAX_DEADLINE_TARGETS: usize = 3;
@@ -40,13 +40,9 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             _ => None,
         };
         let readout = retained_readout(&request.workload, &self.model.backbone);
-        let bytes = if let Some(media) = &media {
-            self.backend
-                .state_reservation_bytes_for_media(plan.reserved_tokens, readout, media)?
-        } else {
-            self.backend
-                .state_reservation_bytes_for(plan.reserved_tokens, readout)?
-        };
+        let reservation = StateReservation::for_readout(plan.reserved_tokens, readout)
+            .with_media_opt(media.as_ref());
+        let bytes = self.backend.state_reservation_bytes(reservation)?;
         self.check_admission_with_bytes(request, plan, bytes)
     }
     pub(crate) fn check_admission_with_bytes(

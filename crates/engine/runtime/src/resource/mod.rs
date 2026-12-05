@@ -171,26 +171,12 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 .state
                 .ok_or_else(|| Error::invariant("resource state lost"))?;
             let command = match pending.phase {
-                ResourcePhase::Reserve => {
-                    let capacity = record.plan.reserved_tokens;
-                    let readout = retained_readout(&record.request.workload, &self.model.backbone);
-                    if record.media.is_some() {
-                        ResourceCommand::ReserveMedia {
-                            state,
-                            capacity,
-                            readout,
-                            media: record.media.clone().ok_or_else(|| {
-                                Error::invariant("media reserve without a prepared media plan")
-                            })?,
-                        }
-                    } else {
-                        ResourceCommand::Reserve {
-                            state,
-                            capacity,
-                            readout,
-                        }
-                    }
-                }
+                ResourcePhase::Reserve => ResourceCommand::Reserve {
+                    state,
+                    capacity: record.plan.reserved_tokens,
+                    readout: retained_readout(&record.request.workload, &self.model.backbone),
+                    media: record.media.clone(),
+                },
                 ResourcePhase::Reset => ResourceCommand::Reset { state },
                 ResourcePhase::Prefix => {
                     return Err(Error::invariant("prefix intent has no ticket"));

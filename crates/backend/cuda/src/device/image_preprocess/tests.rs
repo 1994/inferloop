@@ -4,7 +4,7 @@ use crate::device::asynchronous::block_on;
 use crate::device::queue_test_gate;
 use infer_core::{Error, ErrorCode, Result};
 use infer_ir::{EncodedImageInfo, EncodedImageInput, ImageEncoding};
-use infer_models::{ImageProcessor, RgbImage};
+use infer_model_input::{ImageProcessor, RgbImage};
 use infer_spi::DeviceHostExecutor;
 use std::env::var;
 use std::fs::read;

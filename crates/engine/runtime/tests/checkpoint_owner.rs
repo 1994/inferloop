@@ -177,3 +177,34 @@ fn constrained_generation_keeps_sampling_on_the_engine_with_a_loaded_draft() -> 
     assert_eq!(done.measurement.output_tokens, 3);
     Ok(())
 }
+
+#[test]
+fn pairs_ranking_request_survives_checkpoint_restore() -> Result<()> {
+    let (backend, registry) = fixture()?;
+    let mut engine = Engine::new(
+        backend,
+        support::model(ModelId::ONE),
+        PrecisionPlan::f32(),
+        &registry,
+        RuntimeConfig::default(),
+    )?;
+    let rank_request: CanonicalRequest = serde_json::from_value(serde_json::json!({
+        "id": 1,
+        "model": 1,
+        "input": {"Pairs": {"query": [1, 2], "documents": [[3, 4], [5]]}},
+        "workload": {"Rerank": {"top_k": 2, "pooling": "Last"}}
+    }))
+    .map_err(|error| Error::invalid(error.to_string()))?;
+    engine.submit(rank_request)?;
+    let snapshot = engine.snapshot()?;
+    let (restored_backend, restored_registry) = fixture()?;
+    let mut restored = Engine::restore(restored_backend, &restored_registry, snapshot)?;
+    let limit = Instant::now() + Duration::from_secs(5);
+    while !restored.is_idle() {
+        restored.tick(restored.now_us() + 1)?;
+        wait(limit)?;
+    }
+    let done = restored.take_completed(RequestId::ONE)?.unwrap();
+    assert!(done.measurement.successful);
+    Ok(())
+}

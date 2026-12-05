@@ -3,8 +3,8 @@ use infer_test_support::fixtures as support;
 use infer_core::{Error, FinishReason, ModelId, RequestId, Result, StateId};
 use infer_frontdoor::{RuntimeHandle, cpu::CpuConfig};
 use infer_ir::{
-    CanonicalRequest, DeviceCapabilities, ExecutionProgram, ExecutionTask, ModelIr, OutputReadout,
-    PrecisionPlan, StepPlan, TaskOutput,
+    CanonicalRequest, DeviceCapabilities, ExecutionProgram, ExecutionTask, ModelIr, PrecisionPlan,
+    StepPlan, TaskOutput,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, EngineOutput, RuntimeConfig};
@@ -60,12 +60,19 @@ impl BackendProvider for Gated {
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
         self.inner.execution_graph(model)
     }
-    fn prepare_state_reservation(&mut self, capacity: usize, readout: OutputReadout) -> Result<()> {
+    fn prepare_state_reservation(
+        &mut self,
+        request: infer_spi::StateReservation<'_>,
+    ) -> Result<()> {
         self.wait(GateAt::Quote)?;
-        self.inner.prepare_state_reservation(capacity, readout)
+        self.inner.prepare_state_reservation(request)
     }
-    fn reserve_state(&mut self, state: StateId, capacity: usize) -> Result<()> {
-        self.inner.reserve_state(state, capacity)?;
+    fn reserve_state(
+        &mut self,
+        state: StateId,
+        request: infer_spi::StateReservation<'_>,
+    ) -> Result<()> {
+        self.inner.reserve_state(state, request)?;
         self.owned.fetch_add(1, Ordering::AcqRel);
         self.wait(GateAt::Reserve)
     }
@@ -73,18 +80,6 @@ impl BackendProvider for Gated {
         self.inner.release_state(state)?;
         self.owned.fetch_sub(1, Ordering::AcqRel);
         Ok(())
-    }
-    fn reserve_state_for(
-        &mut self,
-        state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
-    ) -> Result<()> {
-        // The engine creates sequences through this entry point, so the gate and the ownership
-        // count have to be here as well as on `reserve_state`.
-        self.inner.reserve_state_for(state, capacity, readout)?;
-        self.owned.fetch_add(1, Ordering::AcqRel);
-        self.wait(GateAt::Reserve)
     }
     fn submit(
         &mut self,

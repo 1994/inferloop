@@ -262,16 +262,16 @@ fn text_assets_use_the_selected_provider_generation_policy() {
     .unwrap();
     let mut registry = ModelRegistry::new();
     registry.register(Arc::new(SamplingProvider)).unwrap();
-    let assets = crate::TextAssets::open_with(&registry, &root, 128).unwrap();
+    let assets = crate::open_text_assets_with(&registry, &root, 128).unwrap();
     let default = assets
         .generation
-        .resolve(&crate::SamplingOverrides::default())
+        .resolve(&infer_model_input::SamplingOverrides::default())
         .unwrap();
     assert!(default.enable_thinking);
     assert_eq!(default.sampling.temperature, 0.9);
     let direct = assets
         .generation
-        .resolve(&crate::SamplingOverrides {
+        .resolve(&infer_model_input::SamplingOverrides {
             enable_thinking: Some(false),
             top_p: Some(0.5),
             ..Default::default()
@@ -282,11 +282,11 @@ fn text_assets_use_the_selected_provider_generation_policy() {
     assert_eq!(direct.sampling.top_k, Some(3));
     assert_eq!(direct.sources["temperature"], "custom provider");
     assert_eq!(direct.sources["top_p"], "request override");
-    let generic = crate::TextAssets::open(&root, 128).unwrap();
+    let generic = crate::open_text_assets(&root, 128).unwrap();
     assert!(
         !generic
             .generation
-            .resolve(&crate::SamplingOverrides::default())
+            .resolve(&infer_model_input::SamplingOverrides::default())
             .unwrap()
             .enable_thinking
     );

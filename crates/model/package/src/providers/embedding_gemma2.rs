@@ -7,7 +7,6 @@ pub mod gguf;
 pub mod gguf_vision;
 #[cfg(test)]
 mod tests;
-pub mod vision;
 
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{

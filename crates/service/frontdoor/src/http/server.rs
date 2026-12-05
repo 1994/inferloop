@@ -3,7 +3,7 @@ use super::{RuntimeHandle, logging::log_request, router, text::text_router};
 use crate::media::MediaIngest;
 use axum::{Router, middleware::from_fn};
 use infer_core::{Error, ErrorCode, Result};
-use infer_models::TextAssets;
+use infer_model_input::TextAssets;
 use infer_service_spi::ResponsesExtensions;
 use std::sync::Arc;
 use tokio::net::TcpListener;

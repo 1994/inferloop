@@ -18,7 +18,7 @@ use infer_ir::{
     TaskOutput,
 };
 use infer_kernel_api::KernelRegistry;
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -41,6 +41,26 @@ macro_rules! forward {
         #[cfg(metal_backend)]
         Self::Metal(b)=>b.$method($($arg),*),
     }};
+}
+macro_rules! forward_ticket {
+    ($s:expr, $t:expr, $method:ident) => {
+        match ($s, $t) {
+            #[cfg(metal_backend)]
+            (Self::Metal(b), SelectedTicket::Metal(t)) => b.$method(t),
+            #[cfg(cuda_backend)]
+            (Self::Cuda(b), SelectedTicket::Cuda(t)) => b.$method(t),
+        }
+    };
+}
+macro_rules! forward_submit {
+    ($s:expr, $method:ident $(,$arg:expr)*) => {
+        match $s {
+            #[cfg(metal_backend)]
+            Self::Metal(b) => Ok(SelectedTicket::Metal(b.$method($($arg),*)?)),
+            #[cfg(cuda_backend)]
+            Self::Cuda(b) => Ok(SelectedTicket::Cuda(b.$method($($arg),*)?)),
+        }
+    };
 }
 impl SelectedBackend {
     pub fn model_ir(&self) -> &ModelIr {
@@ -168,7 +188,7 @@ impl SelectedBackend {
         }
     }
 }
-impl infer_agent::AgentBackend for SelectedBackend {
+impl infer_diagnose::AgentBackend for SelectedBackend {
     fn fresh(&self) -> Result<Self> {
         Self::fresh(self)
     }
@@ -289,43 +309,14 @@ impl BackendProvider for SelectedBackend {
     fn speculation_capability(&self) -> infer_ir::SpeculationCapability {
         forward!(self, speculation_capability)
     }
-    fn prepare_state_reservation(
-        &mut self,
-        capacity: usize,
-        readout: infer_ir::OutputReadout,
-    ) -> Result<()> {
-        forward!(self, prepare_state_reservation, capacity, readout)
+    fn prepare_state_reservation(&mut self, request: StateReservation<'_>) -> Result<()> {
+        forward!(self, prepare_state_reservation, request)
     }
-    fn prepare_state_reservation_for_media(
-        &mut self,
-        capacity: usize,
-        readout: infer_ir::OutputReadout,
-    ) -> Result<()> {
-        forward!(self, prepare_state_reservation_for_media, capacity, readout)
+    fn state_reservation_bytes(&self, request: StateReservation<'_>) -> Result<Option<u64>> {
+        forward!(self, state_reservation_bytes, request)
     }
-    fn state_reservation_bytes(&self, capacity: usize) -> Result<Option<u64>> {
-        forward!(self, state_reservation_bytes, capacity)
-    }
-    fn state_reservation_bytes_for(
-        &self,
-        capacity: usize,
-        readout: infer_ir::OutputReadout,
-    ) -> Result<Option<u64>> {
-        forward!(self, state_reservation_bytes_for, capacity, readout)
-    }
-    fn state_reservation_bytes_for_media(
-        &self,
-        capacity: usize,
-        readout: infer_ir::OutputReadout,
-        media: &infer_ir::MediaPlan,
-    ) -> Result<Option<u64>> {
-        forward!(
-            self,
-            state_reservation_bytes_for_media,
-            capacity,
-            readout,
-            media
-        )
+    fn state_budget_bytes(&self) -> Result<Option<u64>> {
+        forward!(self, state_budget_bytes)
     }
     fn state_capacity_bytes(&self) -> Result<Option<u64>> {
         forward!(self, state_capacity_bytes)
@@ -371,20 +362,10 @@ impl BackendProvider for SelectedBackend {
         forward!(self, supports_recompute_preemption)
     }
     fn completion_timing(&self, t: &SelectedTicket) -> Option<ExecutionTiming> {
-        match (self, t) {
-            #[cfg(metal_backend)]
-            (Self::Metal(b), SelectedTicket::Metal(t)) => b.completion_timing(t),
-            #[cfg(cuda_backend)]
-            (Self::Cuda(b), SelectedTicket::Cuda(t)) => b.completion_timing(t),
-        }
+        forward_ticket!(self, t, completion_timing)
     }
     fn device_timing(&self, t: &SelectedTicket) -> Option<DeviceTimingSample> {
-        match (self, t) {
-            #[cfg(metal_backend)]
-            (Self::Metal(b), SelectedTicket::Metal(t)) => b.device_timing(t),
-            #[cfg(cuda_backend)]
-            (Self::Cuda(b), SelectedTicket::Cuda(t)) => b.device_timing(t),
-        }
+        forward_ticket!(self, t, device_timing)
     }
     fn device_timing_variants(&self) -> Vec<String> {
         forward!(self, device_timing_variants)
@@ -398,32 +379,8 @@ impl BackendProvider for SelectedBackend {
     fn validate_program(&self, m: &ModelIr, p: &ExecutionProgram) -> Result<()> {
         forward!(self, validate_program, m, p)
     }
-    fn reserve_state(&mut self, id: StateId, n: usize) -> Result<()> {
-        forward!(self, reserve_state, id, n)
-    }
-    fn reserve_state_for(
-        &mut self,
-        state: StateId,
-        capacity: usize,
-        readout: infer_ir::OutputReadout,
-    ) -> Result<()> {
-        forward!(self, reserve_state_for, state, capacity, readout)
-    }
-    fn reserve_state_for_media(
-        &mut self,
-        state: StateId,
-        capacity: usize,
-        readout: infer_ir::OutputReadout,
-        media: &infer_ir::MediaPlan,
-    ) -> Result<()> {
-        forward!(
-            self,
-            reserve_state_for_media,
-            state,
-            capacity,
-            readout,
-            media
-        )
+    fn reserve_state(&mut self, id: StateId, request: StateReservation<'_>) -> Result<()> {
+        forward!(self, reserve_state, id, request)
     }
     fn reset_state(&mut self, id: StateId) -> Result<()> {
         forward!(self, reset_state, id)
@@ -449,12 +406,7 @@ impl BackendProvider for SelectedBackend {
         s: &StepPlan,
         t: Vec<ExecutionTask>,
     ) -> Result<SelectedTicket> {
-        match self {
-            #[cfg(metal_backend)]
-            Self::Metal(b) => Ok(SelectedTicket::Metal(b.submit(p, s, t)?)),
-            #[cfg(cuda_backend)]
-            Self::Cuda(b) => Ok(SelectedTicket::Cuda(b.submit(p, s, t)?)),
-        }
+        forward_submit!(self, submit, p, s, t)
     }
     fn submit_borrowed(
         &mut self,
@@ -462,20 +414,13 @@ impl BackendProvider for SelectedBackend {
         s: &StepPlan,
         t: &[ExecutionTask],
     ) -> Result<SelectedTicket> {
-        match self {
-            #[cfg(metal_backend)]
-            Self::Metal(b) => Ok(SelectedTicket::Metal(b.submit_borrowed(p, s, t)?)),
-            #[cfg(cuda_backend)]
-            Self::Cuda(b) => Ok(SelectedTicket::Cuda(b.submit_borrowed(p, s, t)?)),
-        }
+        forward_submit!(self, submit_borrowed, p, s, t)
+    }
+    fn launch_accepted(&self, t: &SelectedTicket) -> Option<bool> {
+        forward_ticket!(self, t, launch_accepted)
     }
     fn poll(&mut self, t: &mut SelectedTicket) -> Result<Option<Vec<TaskOutput>>> {
-        match (self, t) {
-            #[cfg(metal_backend)]
-            (Self::Metal(b), SelectedTicket::Metal(t)) => b.poll(t),
-            #[cfg(cuda_backend)]
-            (Self::Cuda(b), SelectedTicket::Cuda(t)) => b.poll(t),
-        }
+        forward_ticket!(self, t, poll)
     }
 }
 pub fn load(path: &Path, memory_mib: u64, selection: &Selection) -> Result<SelectedBackend> {

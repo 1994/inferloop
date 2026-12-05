@@ -84,7 +84,7 @@ pub struct Cli {
     /// `{"image":1,"video":1}`). All-zero limits serve text only and skip loading the vision
     /// tower; media inputs are then rejected.
     #[arg(long, global = true, value_name = "JSON", value_parser = parse_media_limits)]
-    pub(super) limit_mm_per_prompt: Option<infer_models::MediaLimits>,
+    pub(super) limit_mm_per_prompt: Option<infer_model_input::MediaLimits>,
     /// Fraction of device memory the engine may use, as in vLLM (0 disables the cap).
     #[arg(long, global = true, default_value_t = crate::constants::DEFAULT_GPU_MEMORY_UTILIZATION)]
     pub(super) gpu_memory_utilization: f64,
@@ -147,10 +147,10 @@ impl Cli {
 mod tests;
 
 /// Parse the vLLM-style per-prompt media limits.
-fn parse_media_limits(value: &str) -> Result<infer_models::MediaLimits, String> {
+fn parse_media_limits(value: &str) -> Result<infer_model_input::MediaLimits, String> {
     let limits: BTreeMap<String, u64> =
         serde_json::from_str(value).map_err(|error| format!("modality limits: {error}"))?;
-    let mut parsed = infer_models::MediaLimits::default();
+    let mut parsed = infer_model_input::MediaLimits::default();
     let mut seen = false;
     for (modality, limit) in limits {
         let limit = usize::try_from(limit)

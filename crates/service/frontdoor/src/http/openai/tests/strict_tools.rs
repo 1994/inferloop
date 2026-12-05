@@ -1,7 +1,7 @@
 use super::*;
 use std::fs::remove_dir_all;
 
-fn strict_fixture(text: &str) -> (RuntimeHandle, Arc<infer_models::TextAssets>) {
+fn strict_fixture(text: &str) -> (RuntimeHandle, Arc<infer_model_input::TextAssets>) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let package = temp_dir().join(format!(
         "infer-strict-{}-{}",
@@ -40,7 +40,7 @@ fn strict_fixture(text: &str) -> (RuntimeHandle, Arc<infer_models::TextAssets>) 
     let mut model = support::model(ModelId::ONE);
     model.vocab_size = 96;
     model.max_sequence = 512;
-    let assets = Arc::new(infer_models::TextAssets::open(&package, model.max_sequence).unwrap());
+    let assets = Arc::new(infer_models::open_text_assets(&package, model.max_sequence).unwrap());
     remove_dir_all(package).unwrap();
     let mut kernels = KernelRegistry::default();
     kernels.register(&support::DeclaredKernels).unwrap();

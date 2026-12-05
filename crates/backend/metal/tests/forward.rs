@@ -4,7 +4,7 @@ use infer_core::*;
 use infer_ir::*;
 use infer_kernel_api::KernelRegistry;
 use infer_models::{ModelPackage, SafetensorsFile, TensorDtype, TensorHeader};
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use std::env::temp_dir;
 use std::error::Error;
 use std::fs::copy;
@@ -201,8 +201,8 @@ fn sharded_bf16_and_f16_remain_native_and_match_f32_execution() -> TestResult {
                 config,
             )?;
             let program = program(&native)?;
-            native.reserve_state(StateId::ONE, 32)?;
-            expected.reserve_state(StateId::ONE, 32)?;
+            native.reserve_state(StateId::ONE, StateReservation::new(32))?;
+            expected.reserve_state(StateId::ONE, StateReservation::new(32))?;
             for (tokens, added) in [
                 (vec![1, 2, 3, 5, 8, 13], 6),
                 (vec![1, 2, 3, 5, 8, 13, 2], 1),
@@ -214,9 +214,9 @@ fn sharded_bf16_and_f16_remain_native_and_match_f32_execution() -> TestResult {
             }
             let mut fresh = native.fresh()?;
             assert_eq!(fresh.load_plan(), native.load_plan());
-            fresh.reserve_state(StateId::ONE, 32)?;
+            fresh.reserve_state(StateId::ONE, StateReservation::new(32))?;
             let mut independent = expected.fresh()?;
-            independent.reserve_state(StateId::ONE, 32)?;
+            independent.reserve_state(StateId::ONE, StateReservation::new(32))?;
             let tokens = [1, 2, 3, 5, 8, 13, 2];
             compare(
                 &execute(&mut independent, &program, &tokens, tokens.len())?,
@@ -256,7 +256,7 @@ fn layer_major_chunks_match_official_golden_and_reduce_dispatches() -> TestResul
                 },
             )?;
             let program = program(&backend)?;
-            backend.reserve_state(StateId::ONE, 32)?;
+            backend.reserve_state(StateId::ONE, StateReservation::new(32))?;
             compare(
                 &expected,
                 &execute(&mut backend, &program, &tokens, tokens.len())?,

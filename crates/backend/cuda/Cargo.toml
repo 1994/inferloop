@@ -34,6 +34,7 @@ infer-core.workspace = true
 infer-format.workspace = true
 infer-gpu-api.workspace = true
 infer-ir.workspace = true
+infer-model-input.workspace = true
 infer-models.workspace = true
 infer-sampling.workspace = true
 infer-spi.workspace = true

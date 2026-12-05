@@ -1,6 +1,6 @@
 //! Resident-model, sequential dataset diagnostic. Warmup and model load are excluded.
 use super::{Model, decode, mtp::Mtp, options::Options};
-use infer_models::{ChatMessage, ChatOptions, TextAssets};
+use infer_model_input::{ChatMessage, ChatOptions};
 use serde_json::{Value, json};
 use std::error::Error;
 use std::fs::read;
@@ -14,7 +14,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     if records.is_empty() {
         return Err("empty dataset".into());
     }
-    let text = TextAssets::open(&options.model, 4096)?;
+    let text = infer_models::open_text_assets(&options.model, 4096)?;
     let resolved = text.resolve_chat_generation(&options.sampling())?;
     let mut inputs = Vec::new();
     for record in records {

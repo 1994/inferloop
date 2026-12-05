@@ -6,7 +6,7 @@ use infer_ir::{
     CostEstimate, ExecutionInput, ExecutionRole, OutputReadout, PlannedWork, Sampling, StepPlan,
     TaskOutput, TokenBuffer,
 };
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use std::result::Result as StdResult;
 use std::{
     env::var,
@@ -77,7 +77,8 @@ fn reserve_past_solo(
     state: StateId,
     readout: OutputReadout,
 ) -> TestResult {
-    let Err(error) = backend.reserve_state_for(state, 128, readout) else {
+    let Err(error) = backend.reserve_state(state, StateReservation::for_readout(128, readout))
+    else {
         return Ok(());
     };
     if error.code != ErrorCode::Capacity {
@@ -88,8 +89,8 @@ fn reserve_past_solo(
         .copied()
         .find(|id| *id != state && backend.release_state(*id).is_ok())
         .ok_or("no solo state to drain")?;
-    backend.reserve_state_for(state, 128, readout)?;
-    backend.reserve_state_for(solo, 128, readout)?;
+    backend.reserve_state(state, StateReservation::for_readout(128, readout))?;
+    backend.reserve_state(solo, StateReservation::for_readout(128, readout))?;
     Ok(())
 }
 

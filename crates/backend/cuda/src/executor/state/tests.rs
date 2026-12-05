@@ -40,7 +40,7 @@ fn repeated_media_reservations_do_not_accumulate_transient_bytes() -> infer_core
     };
     use infer_core::{Error, ModelId, StateId};
     use infer_ir::{MediaItem, MediaPlan, Modality, OutputReadout, TokenBuffer};
-    use infer_models::MediaLayout;
+    use infer_model_input::MediaLayout;
     use std::{env::var, sync::Arc};
 
     const GRID_SIDE: usize = 8;

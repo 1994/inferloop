@@ -1,4 +1,5 @@
 use super::*;
+use infer_spi::StateReservation;
 use std::path::Path;
 
 fn selection(device: usize) -> Selection {
@@ -20,7 +21,7 @@ fn selection(device: usize) -> Selection {
         autotune: false,
         device_timing: infer_ir::DeviceTimingMode::Off,
         text_only: false,
-        media_limits: infer_models::MediaLimits::default(),
+        media_limits: infer_model_input::MediaLimits::default(),
         pool_capture: super::super::PoolCapture::OnDemand,
         #[cfg(cuda_backend)]
         tuned_pool_width: None,
@@ -47,16 +48,25 @@ fn selected_backend_preserves_compact_generation_reservation() -> Result<()> {
     let mut backend = metal::load(&root, 0, &selection(0))?;
     let capacity = backend.model_ir().max_sequence;
     let full = backend
-        .state_reservation_bytes_for(capacity, infer_ir::OutputReadout::Full)?
+        .state_reservation_bytes(StateReservation::for_readout(
+            capacity,
+            infer_ir::OutputReadout::Full,
+        ))?
         .ok_or_else(|| Error::invariant("missing full budget"))?;
     let compact = backend
-        .state_reservation_bytes_for(capacity, infer_ir::OutputReadout::Logits)?
+        .state_reservation_bytes(StateReservation::for_readout(
+            capacity,
+            infer_ir::OutputReadout::Logits,
+        ))?
         .ok_or_else(|| Error::invariant("missing compact budget"))?;
     assert_eq!(
         full - compact,
         ((capacity - 1) * backend.model_ir().hidden_size * size_of::<f32>()) as u64
     );
-    backend.reserve_state_for(StateId::ONE, capacity, infer_ir::OutputReadout::Logits)?;
+    backend.reserve_state(
+        StateId::ONE,
+        StateReservation::for_readout(capacity, infer_ir::OutputReadout::Logits),
+    )?;
     assert_eq!(
         backend.execution_stats().map(|stats| stats.reserved_bytes),
         Some(compact)

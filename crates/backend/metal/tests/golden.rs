@@ -5,7 +5,7 @@ use infer_ir::*;
 use infer_kernel_api::KernelRegistry;
 use infer_model_recipes::decoder::lower;
 use infer_models::{ModelPackage, QuantizedPackage};
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use std::error::Error;
 use std::fs::read;
 use std::result::Result;
@@ -39,7 +39,9 @@ fn actual_metal_gpu_matches_official_layer_hidden_logits_for_both_hybrid_configs
         )
         .unwrap();
         let state = StateId::new(1).unwrap();
-        backend.reserve_state(state, 32).unwrap();
+        backend
+            .reserve_state(state, StateReservation::new(32))
+            .unwrap();
         for prefix in golden["prefixes"].as_array().unwrap() {
             check_prefix(&mut backend, &program, &model, state, prefix, name).unwrap();
         }
@@ -166,7 +168,9 @@ fn actual_metal_gpu_matches_official_hidden_logits_for_moe_configs() {
         )
         .unwrap();
         let state = StateId::new(1).unwrap();
-        backend.reserve_state(state, 32).unwrap();
+        backend
+            .reserve_state(state, StateReservation::new(32))
+            .unwrap();
         let prefixes = golden["prefixes"].as_array().unwrap();
         assert!(!prefixes.is_empty(), "{name} golden has no prefixes");
         for prefix in prefixes {

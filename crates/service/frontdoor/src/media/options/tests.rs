@@ -1,6 +1,6 @@
 use super::{ImageProcessingOptions, ResizeMode};
 use infer_core::Result;
-use infer_models::ImageProcessor;
+use infer_model_input::ImageProcessor;
 
 fn processor() -> ImageProcessor {
     ImageProcessor {

@@ -1,17 +1,17 @@
 //! Vision-encoder weight binding, driven by the provider's declared geometry.
 //!
-//! The inventory comes from `infer_models::vision::slots`, so a checkpoint whose tower differs
+//! The inventory comes from `infer_model_input::vision::slots`, so a checkpoint whose tower differs
 //! from the declaration fails here — before any kernel runs — instead of producing a partially
 //! bound encoder. Vision tensors are BF16 in this family, so no quantized path is involved.
 use crate::device::CudaDevice;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::runtime::Allocation;
 use infer_cuda_kernels::runtime::bf16;
-use infer_models::vision::head_dim;
-use infer_models::vision::merge_unit;
-use infer_models::vision::merged_width;
-use infer_models::vision::row_tile;
-use infer_models::vision::slots as vision_slots;
+use infer_model_input::vision::head_dim;
+use infer_model_input::vision::merge_unit;
+use infer_model_input::vision::merged_width;
+use infer_model_input::vision::row_tile;
+use infer_model_input::vision::slots as vision_slots;
 use infer_models::{QuantizedPackage, TensorDtype};
 use infer_spi::ModalityEncoder;
 use std::collections::BTreeMap;

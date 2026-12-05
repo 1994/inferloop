@@ -83,9 +83,8 @@ fn qwen3_vl_configuration_imports_with_its_image_encoder() -> Result<()> {
     Ok(())
 }
 use super::*;
-use crate::input::prompt::placeholders;
-use crate::input::prompt::require_encoder;
-use crate::vision::slots;
+use infer_model_input::vision::slots;
+use infer_model_input::{placeholders, require_encoder};
 #[test]
 fn imports_pinned_qwen38_hybrid_architecture() {
     let imported = QwenProvider

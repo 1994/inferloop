@@ -1,7 +1,7 @@
 //! Resource commands carry typed acknowledgements and cancellation ownership.
-use crate::BackendProvider;
+use crate::{BackendProvider, StateReservation};
 use infer_core::{Error, ErrorCode, Result, StateId};
-use infer_ir::{OutputReadout, TokenBuffer};
+use infer_ir::{MediaPlan, OutputReadout, TokenBuffer};
 use std::result::Result as StdResult;
 use std::{sync::Arc, sync::atomic::AtomicBool, sync::atomic::Ordering, sync::mpsc};
 
@@ -27,24 +27,13 @@ pub enum ResourceCommand {
     ReservationBytes {
         capacity: usize,
         readout: OutputReadout,
-    },
-    /// Price media prefill without speculative draft state.
-    ReservationBytesMedia {
-        capacity: usize,
-        readout: OutputReadout,
-        media: Arc<infer_ir::MediaPlan>,
+        media: Option<Arc<MediaPlan>>,
     },
     Reserve {
         state: StateId,
         capacity: usize,
         readout: OutputReadout,
-    },
-    /// Reserve state for a media request, which must not create speculative state.
-    ReserveMedia {
-        state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
-        media: Arc<infer_ir::MediaPlan>,
+        media: Option<Arc<MediaPlan>>,
     },
     Reset {
         state: StateId,
@@ -188,37 +177,30 @@ pub fn execute_resource<B: BackendProvider + ?Sized>(
     command: ResourceCommand,
 ) -> Result<ResourceReply> {
     match command {
-        ResourceCommand::ReservationBytes { capacity, readout } => {
-            backend.prepare_state_reservation(capacity, readout)?;
-            backend
-                .state_reservation_bytes_for(capacity, readout)
-                .map(ResourceReply::ReservationBytes)
-        }
-        ResourceCommand::ReservationBytesMedia {
+        ResourceCommand::ReservationBytes {
             capacity,
             readout,
             media,
         } => {
-            backend.prepare_state_reservation_for_media(capacity, readout)?;
+            let request =
+                StateReservation::for_readout(capacity, readout).with_media_opt(media.as_deref());
+            backend.prepare_state_reservation(request)?;
             backend
-                .state_reservation_bytes_for_media(capacity, readout, &media)
+                .state_reservation_bytes(request)
                 .map(ResourceReply::ReservationBytes)
         }
         ResourceCommand::Reserve {
             state,
             capacity,
             readout,
-        } => backend
-            .reserve_state_for(state, capacity, readout)
-            .map(|()| ResourceReply::Reserved),
-        ResourceCommand::ReserveMedia {
-            state,
-            capacity,
-            readout,
             media,
-        } => backend
-            .reserve_state_for_media(state, capacity, readout, &media)
-            .map(|()| ResourceReply::Reserved),
+        } => {
+            let request =
+                StateReservation::for_readout(capacity, readout).with_media_opt(media.as_deref());
+            backend
+                .reserve_state(state, request)
+                .map(|()| ResourceReply::Reserved)
+        }
         ResourceCommand::Reset { state } => {
             backend.reset_state(state).map(|()| ResourceReply::Reset)
         }

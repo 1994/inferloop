@@ -5,7 +5,7 @@
 use super::super::execution::finish_reason;
 use super::request::{FunctionToolEcho, Spec, TextConfigEcho, ToolChoiceEcho};
 use infer_core::{FinishReason, RequestId, Result};
-use infer_models::ParsedOutput;
+use infer_model_input::ParsedOutput;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

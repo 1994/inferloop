@@ -11,7 +11,7 @@ use greedy::ProgramReadouts;
 use infer_cuda_kernels::contract::Kernels;
 use infer_cuda_kernels::contract::Owner;
 use infer_cuda_kernels::runtime::Graph;
-use infer_models::mrope::ROTARY_AXES;
+use infer_model_input::mrope::ROTARY_AXES;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::slice::from_ref;

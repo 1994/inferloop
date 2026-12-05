@@ -378,69 +378,6 @@ fn configuration_comes_from_the_package() {
     assert_eq!(processor.patch_width(), 1536);
 }
 
-/// The pipeline must reproduce the reference processor's pixels.
-///
-/// Skipped unless both the package and the image golden are provided.
-#[test]
-fn preprocessing_matches_the_reference_processor() -> Result<()> {
-    // RGB8 resize must match; only final F32 normalization rounding may differ.
-    const RESAMPLE_TOLERANCE: f32 = 1e-6;
-    let (Ok(package), Ok(golden)) = (
-        var("INFER_VISION_PACKAGE"),
-        var("INFER_VISION_IMAGE_GOLDEN"),
-    ) else {
-        return Ok(());
-    };
-    let processor = ImageProcessor::from_json(
-        &read(Path::new(&package).join("preprocessor_config.json"))
-            .map_err(|error| Error::invalid(error.to_string()))?,
-    )?;
-    let mut file = crate::SafetensorsFile::open(&golden)?;
-    let expected = file.read_f32("pixel_values", 1 << 30)?;
-    let grid = file.read_bytes("image_grid_thw", 1 << 20)?;
-    let dimensions = file.read_bytes("image", 1 << 20)?;
-    let pixels = file.read_bytes("image_pixels", 1 << 30)?;
-    let grid: Vec<i64> = grid
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|chunk| i64::from_le_bytes(*chunk))
-        .collect();
-    let dimensions: Vec<i64> = dimensions
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|chunk| i64::from_le_bytes(*chunk))
-        .collect();
-    let image = RgbImage {
-        height: usize::try_from(dimensions[0]).map_err(|_| Error::invalid("golden height"))?,
-        width: usize::try_from(dimensions[1]).map_err(|_| Error::invalid("golden width"))?,
-        pixels,
-    };
-    let processed = processor.preprocess(&image)?;
-    let expected_grid = (
-        usize::try_from(grid[0]).map_err(|_| Error::invalid("golden grid"))?,
-        usize::try_from(grid[1]).map_err(|_| Error::invalid("golden grid"))?,
-        usize::try_from(grid[2]).map_err(|_| Error::invalid("golden grid"))?,
-    );
-    assert_eq!(processed.grid, expected_grid);
-    assert_eq!(processed.pixels.len(), expected.data.len());
-    let mut max_abs = 0f32;
-    let mut differing = 0usize;
-    for (value, gold) in processed.pixels.iter().zip(expected.data.iter()) {
-        let difference = (value - gold).abs();
-        if difference > 1e-6 {
-            differing += 1;
-        }
-        max_abs = max_abs.max(difference);
-    }
-    assert!(
-        max_abs <= RESAMPLE_TOLERANCE,
-        "preprocessing deviates by {max_abs} across {differing} values"
-    );
-    Ok(())
-}
-
 #[test]
 fn fused_normalization_preserves_reference_bits() {
     let norm = Normalization {

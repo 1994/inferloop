@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::stream::unfold;
 use infer_agentic::StoreLease;
 use infer_core::{Error, ErrorCode, RequestId};
-use infer_models::{OutputStreamParser, StreamEvent, TextStreamDecoder};
+use infer_model_input::{OutputStreamParser, StreamEvent, TextStreamDecoder};
 use infer_runtime::EngineOutput;
 
 use std::collections::VecDeque;

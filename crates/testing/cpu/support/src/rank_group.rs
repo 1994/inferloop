@@ -10,7 +10,7 @@ use crate::fixtures::ProtocolBackend;
 use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_ir::{
     BackendFormats, DataflowGraph, DeviceCapabilities, ExecutionProgram, ExecutionTask,
-    FinishedState, ModelIr, OutputReadout, StepPlan, TaskOutput,
+    FinishedState, ModelIr, StepPlan, TaskOutput,
 };
 use infer_spi::BackendProvider;
 use std::sync::Arc;
@@ -169,11 +169,10 @@ impl BackendProvider for RankGroup {
         Ok(ticket)
     }
     /// All or nothing: a rank that cannot reserve releases what the ranks before it reserved.
-    fn reserve_state_for(
+    fn reserve_state(
         &mut self,
         state: StateId,
-        capacity: usize,
-        readout: OutputReadout,
+        request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
         for index in 0..self.ranks.len() {
             let reserved = if self.controls[index].fail_reserve.load(Ordering::Acquire) {
@@ -182,7 +181,7 @@ impl BackendProvider for RankGroup {
                     format!("rank {index} cannot reserve"),
                 ))
             } else {
-                self.ranks[index].reserve_state_for(state, capacity, readout)
+                self.ranks[index].reserve_state(state, request)
             };
             if let Err(error) = reserved {
                 for rank in &mut self.ranks[..index] {

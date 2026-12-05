@@ -4,7 +4,7 @@ use infer_core::*;
 use infer_ir::*;
 use infer_kernel_api::KernelRegistry;
 use infer_models::ModelPackage;
-use infer_spi::BackendProvider;
+use infer_spi::{BackendProvider, StateReservation};
 use std::thread::sleep;
 use std::{
     path::Path,
@@ -78,7 +78,7 @@ fn encoding_failure_rolls_back_a_batch_and_shared_cow_tails() -> Result<()> {
         },
     )?;
     let program = compile_fixture(&backend)?;
-    backend.reserve_state(StateId::ONE, 8)?;
+    backend.reserve_state(StateId::ONE, StateReservation::new(8))?;
     let mut ticket = backend.submit(
         &program,
         &step(&program, &[StateId::ONE], 3)?,

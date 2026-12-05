@@ -14,7 +14,7 @@ use crate::loading::MediaEncoding;
 use crate::resident::{DeviceProgram, MediaRows};
 use infer_core::{Error, Result};
 use infer_ir::Modality;
-use infer_models::{MediaLayout, PreparedPrompt, VisualPlacement, media_layout, mrope};
+use infer_model_input::{MediaLayout, PreparedPrompt, VisualPlacement, media_layout, mrope};
 use infer_spi::ImportedModel;
 use std::collections::{BTreeMap, BTreeSet};
 

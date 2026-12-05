@@ -2,12 +2,12 @@ pub mod gguf;
 pub mod mlx;
 
 mod generation;
-use crate::vision::validate;
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
     BackboneKind, DType, FeedForward, Head, Mixer, Modality, ModelIr, PositionSpec, PrecisionPlan,
     Rotary, StateKind, StateRequirement, ValueHeadOrder,
 };
+use infer_model_input::vision::validate;
 use infer_model_recipes::decoder::lower;
 use infer_spi::{
     DraftHead, FusionPlan, GenerationPolicy, HiddenActivation, ImportedModel, ModalityEncoder,

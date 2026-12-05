@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         loading::{LoadOptions, LoadedModel},
     };
     use infer_core::{Error, ModelId};
-    use infer_models::{ChatMessage, ChatOptions, ImageProcessor, TextAssets};
+    use infer_model_input::{ChatMessage, ChatOptions, ImageProcessor};
 
     let mut args = env_args().skip(1);
     let root = args
@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     }
     let hidden = loaded.model().hidden_size;
 
-    let assets = TextAssets::open(&root, 4096)?;
+    let assets = infer_models::open_text_assets(&root, 4096)?;
     let processor = ImageProcessor::from_json(
         &read(Path::new(&root).join("preprocessor_config.json"))
             .map_err(|error| Error::invalid(error.to_string()))?,
@@ -129,8 +129,8 @@ struct Case {
 fn run_case(
     program: &mut DeviceProgram,
     loaded: &LoadingLoadedModel,
-    assets: &infer_models::TextAssets,
-    processor: &infer_models::ImageProcessor,
+    assets: &infer_model_input::TextAssets,
+    processor: &infer_model_input::ImageProcessor,
     text: &str,
     kind: u8,
     budget: usize,
@@ -143,7 +143,7 @@ fn run_case(
     let vision = loaded
         .vision()
         .ok_or_else(|| Error::unsupported("package declares no vision encoder"))?;
-    let prepared = infer_models::prepare(
+    let prepared = infer_model_input::prepare(
         assets,
         processor,
         imported,
@@ -185,7 +185,7 @@ fn run_case(
 
 /// Deterministic RGB8 test images: a smooth gradient plus a second, differently ordered gradient.
 #[cfg(cuda_backend)]
-fn synthetic_image(kind: u8) -> infer_models::RawImage {
+fn synthetic_image(kind: u8) -> infer_model_input::RawImage {
     /// Height of the synthetic test image, above the processor's 32-pixel floor.
     const HEIGHT: usize = 60;
     /// Width of the synthetic test image.
@@ -206,7 +206,7 @@ fn synthetic_image(kind: u8) -> infer_models::RawImage {
             pixels[slot + 2] = blue;
         }
     }
-    infer_models::RawImage {
+    infer_model_input::RawImage {
         height: HEIGHT,
         width: WIDTH,
         pixels,

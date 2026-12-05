@@ -19,7 +19,7 @@ mod scheduling;
 mod state;
 mod workload;
 
-pub use backend::{BackendProvider, DeviceHostExecutor, ImagePreprocessing};
+pub use backend::{BackendProvider, DeviceHostExecutor, ImagePreprocessing, StateReservation};
 pub use constraint::{ConstraintHandle, GenerationConstraint};
 pub use cost::{BatchCostSummary, CostModelProvider};
 pub use extensions::{

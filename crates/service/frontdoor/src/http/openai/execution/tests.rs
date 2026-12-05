@@ -1,5 +1,5 @@
 use super::*;
-use infer_models::ToolDialect;
+use infer_model_input::ToolDialect;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -125,7 +125,8 @@ fn disabled_tool_publishing_leaves_the_markers_in_the_text() {
 fn thinking_is_split_out_and_reasoning_is_published_separately() {
     let text = "\u{3c}think\u{3e}weigh the options\u{3c}/think\u{3e}\n\nThe answer is 17.";
     let parsed =
-        infer_models::parse_model_output_with(text, ToolDialect::FunctionParameters, None).unwrap();
+        infer_model_input::parse_model_output_with(text, ToolDialect::FunctionParameters, None)
+            .unwrap();
     let choice = value(
         chat_choice(
             text,

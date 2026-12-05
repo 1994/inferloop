@@ -205,7 +205,7 @@ pub struct Selection {
     /// Serve text only (`--limit-mm-per-prompt` with every limit zero): skip the vision tower.
     pub text_only: bool,
     /// Per-prompt media item limits; all-zero limits are equivalent to `text_only`.
-    pub media_limits: infer_models::MediaLimits,
+    pub media_limits: infer_model_input::MediaLimits,
     /// A server captures before it listens; one-shot commands and tuning workers on demand.
     pub pool_capture: PoolCapture,
     /// Widest pool the tuning preparation measured; a server stays within it.
