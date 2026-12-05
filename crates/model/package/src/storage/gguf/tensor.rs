@@ -59,6 +59,9 @@ pub enum VisionTensor {
     /// One temporal slice of the `Conv3D` patch embedding, which llama.cpp stores as two
     /// `Conv2D` weights; the package fuses them.
     PatchSlice(usize),
+    /// A 2D convolution patch weight `[out, C, H, W]` stored by llama.cpp that must be transposed
+    /// to `[out, H * W * C]` (`CHW -> HWC`) for linear patch embedders such as Gemma4 / SigLIP-2.
+    PatchHwc(String),
 }
 
 /// The tensors an architecture expects, by stored name and shape.

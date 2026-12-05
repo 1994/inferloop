@@ -1,5 +1,5 @@
 //! Startup responsibilities.
-use super::{RuntimeActor, RuntimeHandle, mpsc, observation_bytes};
+use super::{RuntimeActor, RuntimeHandle, ServedModel, mpsc, observation_bytes};
 use crate::cpu::CpuConfig;
 use crate::cpu::CpuPool;
 use crate::ingress::Registry;
@@ -80,6 +80,16 @@ impl RuntimeHandle {
         let (control, control_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
         let stop = Arc::new(AtomicBool::new(false));
         let actor_stop = stop.clone();
+        let initial = engine.inspect();
+        let served = Arc::new(ServedModel {
+            model: initial.model,
+            model_name: initial.model_name,
+            concurrency: initial
+                .execution_profile
+                .as_ref()
+                .and_then(|profile| profile.concurrency.as_ref())
+                .map(|c| c.selected),
+        });
         let clock_started = Instant::now();
         let clock_origin_us = engine.now_us();
         let placement = engine.config().cpu.placement.scheduler.clone();
@@ -94,6 +104,7 @@ impl RuntimeHandle {
             clock_started,
             clock_origin_us,
             request_ids,
+            served,
             preparer,
             cpu,
             delivery,

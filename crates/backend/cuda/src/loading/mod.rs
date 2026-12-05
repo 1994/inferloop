@@ -558,7 +558,8 @@ impl LoadedModel {
     ) -> Result<Self> {
         let encoder_phase = phase::Phase::start("weights", "binding bidirectional encoder weights");
         let encoder = Arc::new(
-            EncoderWeights::load(&device, &mut package).map_err(|e| encoder_phase.fail(&e))?,
+            EncoderWeights::load(&device, &mut package, options.vision)
+                .map_err(|e| encoder_phase.fail(&e))?,
         );
         encoder_phase.finish();
         let weights = bindings::empty_weights(&device, options);

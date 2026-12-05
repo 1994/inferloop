@@ -17,7 +17,7 @@ use crate::support::human_bytes;
 use std::time::Instant;
 
 /// Default concurrent request slots for KV-free bidirectional encoder models.
-const DEFAULT_ENCODER_MAX_SEQS: usize = 64;
+const DEFAULT_ENCODER_MAX_SEQS: usize = 256;
 
 pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<SelectedBackend> {
     let mut automatic_fast = false;

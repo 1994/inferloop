@@ -5,7 +5,7 @@ pub mod cpu;
 mod http;
 mod ingress;
 mod media;
-pub use actor::RuntimeHandle;
+pub use actor::{RuntimeHandle, ServedModel};
 pub use http::{
     HttpError, NativeJsonAdapter, NativeTextRequest, router, router_with_text,
     router_with_text_and_media, router_with_text_media_and_responses, serve, serve_with_text,

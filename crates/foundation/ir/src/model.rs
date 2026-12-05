@@ -200,6 +200,15 @@ impl ModelIr {
         }
     }
 
+    /// Multimodal vision geometry attached to an encoder topology, when present.
+    #[must_use]
+    pub const fn encoder_vision(&self) -> Option<&crate::PleVision> {
+        match self.topology.as_ref() {
+            Some(Topology::PleEncoder(encoder)) => encoder.vision.as_ref(),
+            _ => None,
+        }
+    }
+
     /// # Errors
     /// Returns an invalid-input or invariant error if dimensions, identities, ranges, or ownership are inconsistent.
     pub fn validate(&self) -> Result<()> {

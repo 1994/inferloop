@@ -1,7 +1,8 @@
 use super::EmbeddingGemma2Provider;
 use super::gguf::GemmaEmbedding2Gguf;
+use super::gguf_vision::Gemma4VisionProjector;
 use super::vision::{gemma4_target_size, prepare_gemma4_image};
-use crate::storage::gguf::{GgufArchitecture, LayerPlan, TensorSpec};
+use crate::storage::gguf::{GgufArchitecture, GgufProjector, LayerPlan, TensorSpec, VisionTensor};
 use infer_core::ModelId;
 use infer_format::{GgufType, Metadata, MetadataValue};
 use infer_ir::{BackboneKind, Head, Mixer, Modality, TensorStorage, Topology};
@@ -161,7 +162,7 @@ fn hf_import_parses_gemma4_vision_geometry_and_patchifies() {
     assert!((patches[0] + 1.0).abs() < 1e-5);
 }
 
-fn sample_gguf_metadata(arch: &str) -> Metadata {
+fn sample_gguf_metadata_entries(arch: &str) -> Vec<(String, MetadataValue)> {
     let mut kv_counts = Vec::with_capacity(24);
     let mut sliding = Vec::with_capacity(24);
     for layer in 0..24 {
@@ -169,7 +170,7 @@ fn sample_gguf_metadata(arch: &str) -> Metadata {
         kv_counts.push(MetadataValue::U32(if full { 1 } else { 2 }));
         sliding.push(MetadataValue::Bool(!full));
     }
-    Metadata::from_entries(vec![
+    vec![
         (
             "general.architecture".to_owned(),
             MetadataValue::String(arch.to_owned()),
@@ -228,7 +229,11 @@ fn sample_gguf_metadata(arch: &str) -> Metadata {
             format!("{arch}.rope.freq_base"),
             MetadataValue::F32(1_000_000.0),
         ),
-    ])
+    ]
+}
+
+fn sample_gguf_metadata(arch: &str) -> Metadata {
+    Metadata::from_entries(sample_gguf_metadata_entries(arch))
 }
 
 #[test]
@@ -297,4 +302,145 @@ fn gguf_config_and_tensor_mapping_halve_bidirectional_window() {
         mapped_ple.slot,
         "language_model.ple.per_layer_model_projection.weight"
     );
+}
+
+fn sample_gemma4v_mmproj() -> (Metadata, Vec<TensorSpec>) {
+    let mmproj = Metadata::from_entries(vec![
+        (
+            "clip.vision.projector_type".to_owned(),
+            MetadataValue::String("gemma4v".to_owned()),
+        ),
+        ("clip.vision.block_count".to_owned(), MetadataValue::U32(1)),
+        (
+            "clip.vision.embedding_length".to_owned(),
+            MetadataValue::U32(768),
+        ),
+        (
+            "clip.vision.feed_forward_length".to_owned(),
+            MetadataValue::U32(3072),
+        ),
+        (
+            "clip.vision.attention.head_count".to_owned(),
+            MetadataValue::U32(12),
+        ),
+        ("clip.vision.patch_size".to_owned(), MetadataValue::U32(16)),
+        (
+            "clip.vision.projection_dim".to_owned(),
+            MetadataValue::U32(512),
+        ),
+        (
+            "clip.vision.attention.layer_norm_epsilon".to_owned(),
+            MetadataValue::F32(1e-6),
+        ),
+    ]);
+    let mut tensors = vec![
+        TensorSpec {
+            name: "v.patch_embd.weight".to_owned(),
+            shape: vec![768, 3, 16, 16],
+            ty: GgufType::F32,
+        },
+        TensorSpec {
+            name: "v.position_embd.weight".to_owned(),
+            shape: vec![2, 10_240, 768],
+            ty: GgufType::F32,
+        },
+        TensorSpec {
+            name: "mm.input_projection.weight".to_owned(),
+            shape: vec![512, 768],
+            ty: GgufType::Bf16,
+        },
+        TensorSpec {
+            name: "a.blk.0.ffn_up.weight".to_owned(),
+            shape: vec![4096, 1024],
+            ty: GgufType::Bf16,
+        },
+        TensorSpec {
+            name: "mm.a.input_projection.weight".to_owned(),
+            shape: vec![512, 1536],
+            ty: GgufType::Bf16,
+        },
+    ];
+    for (suffix, shape, ty) in [
+        ("ln1.weight", vec![768], GgufType::F32),
+        ("attn_q.weight", vec![768, 768], GgufType::Bf16),
+        ("attn_k.weight", vec![768, 768], GgufType::Bf16),
+        ("attn_v.weight", vec![768, 768], GgufType::Bf16),
+        ("attn_out.weight", vec![768, 768], GgufType::Bf16),
+        ("attn_q_norm.weight", vec![64], GgufType::F32),
+        ("attn_k_norm.weight", vec![64], GgufType::F32),
+        ("attn_post_norm.weight", vec![768], GgufType::F32),
+        ("ln2.weight", vec![768], GgufType::F32),
+        ("ffn_gate.weight", vec![3072, 768], GgufType::Bf16),
+        ("ffn_up.weight", vec![3072, 768], GgufType::Bf16),
+        ("ffn_down.weight", vec![768, 3072], GgufType::Bf16),
+        ("ffn_post_norm.weight", vec![768], GgufType::F32),
+    ] {
+        tensors.push(TensorSpec {
+            name: format!("v.blk.0.{suffix}"),
+            shape,
+            ty,
+        });
+    }
+    (mmproj, tensors)
+}
+
+#[test]
+fn gguf_mmproj_gemma4v_validates_maps_and_synthesizes_vision_config() {
+    let (mmproj, vision_tensors) = sample_gemma4v_mmproj();
+    Gemma4VisionProjector
+        .validate(&mmproj, &vision_tensors)
+        .expect("gemma4v mmproj validates");
+    let encoder = Gemma4VisionProjector
+        .encoder(&mmproj)
+        .expect("gemma4v encoder");
+    assert_eq!(
+        Gemma4VisionProjector.tensor("v.patch_embd.weight", &encoder),
+        Some(VisionTensor::PatchHwc(
+            "vision_tower.patch_embedder.input_proj.weight".to_owned()
+        ))
+    );
+    assert_eq!(
+        Gemma4VisionProjector.tensor("a.blk.0.ffn_up.weight", &encoder),
+        None
+    );
+
+    let mut entries = vec![
+        (
+            "tokenizer.ggml.bos_token_id".to_owned(),
+            MetadataValue::U32(2),
+        ),
+        (
+            "tokenizer.ggml.eos_token_id".to_owned(),
+            MetadataValue::U32(1),
+        ),
+        (
+            "tokenizer.ggml.tokens".to_owned(),
+            MetadataValue::Array(vec![
+                MetadataValue::String("<pad>".to_owned()),
+                MetadataValue::String("<eos>".to_owned()),
+                MetadataValue::String("<bos>".to_owned()),
+                MetadataValue::String("<|image>".to_owned()),
+                MetadataValue::String("<|image|>".to_owned()),
+                MetadataValue::String("<image|>".to_owned()),
+            ]),
+        ),
+    ];
+    entries.extend(sample_gguf_metadata_entries("gemma-embedding2"));
+    let text_meta = Metadata::from_entries(entries);
+    assert!(GemmaEmbedding2Gguf.accepts_vision());
+    let config = GemmaEmbedding2Gguf
+        .config(&text_meta, &[], Some(&mmproj))
+        .expect("multimodal gguf config synthesis");
+    let imported = EmbeddingGemma2Provider
+        .import(ModelId::ONE, &config)
+        .expect("import multimodal gguf config");
+    assert_eq!(
+        imported.model.modalities,
+        vec![Modality::Text, Modality::Image]
+    );
+    let vision = imported.model.encoder_vision().expect("vision geometry");
+    assert_eq!(vision.boi_token_id, 3);
+    assert_eq!(vision.image_token_id, 4);
+    assert_eq!(vision.eoi_token_id, 5);
+    assert_eq!(vision.num_layers, 1);
 }
