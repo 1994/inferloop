@@ -316,6 +316,9 @@
       "ptx": "dense-gemv-sm120.ptx",
       "target": "sm_120",
       "symbols": [
+        "dense_gemv_coded_s1",
+        "dense_gemv_coded_s2",
+        "dense_gemv_coded_s4",
         "dense_gemv_s1",
         "dense_gemv_s2",
         "dense_gemv_s4"

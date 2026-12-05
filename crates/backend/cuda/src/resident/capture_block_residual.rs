@@ -127,8 +127,8 @@ impl<'a> Capture<'a> {
     }
 
     /// Record a one-query depth mix and the RMS norm of the whole row that is its only consumer
-    /// as one launch, which never stores the mix; return how many nodes it recorded, zero when
-    /// the nodes at `index` are not such a pair.
+    /// as one launch over every row of the slot, which never stores the mix; return how many
+    /// nodes it recorded, zero when the nodes at `index` are not such a pair.
     /// # Errors
     /// Returns a missing activation slot or a rejected launch.
     pub(super) fn record_normed_mix(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
@@ -158,7 +158,7 @@ impl<'a> Capture<'a> {
             .lifetimes
             .iter()
             .any(|lifetime| lifetime.tensor == mixed && lifetime.last_node == index + 1);
-        if self.mode != CaptureMode::Flat
+        if !matches!(self.mode, CaptureMode::Flat | CaptureMode::Pooled)
             || head_dim != hidden
             || norm.inputs.first() != Some(&mixed)
             || !only_reader

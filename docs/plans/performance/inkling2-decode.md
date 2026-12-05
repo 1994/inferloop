@@ -128,3 +128,11 @@ D3 进度（2026-12-05）：depth mix 每个线程把各 source 的 8 个值留�
 launch（不再写出 mix）。sigmoid routing 改为每个 expert 一个线程，按“胜过自己的 expert 个数”直接得
 名次，不再做 8 轮串行 argmax。HF 每 token：depth mix 5.4 → 3.9 µs/次（1.12 → 0.80 ms），norm launch
 154 → 110 次，routing 5.3 → 2.0 µs/次。
+
+D5/D3 续（2026-12-05）：GGUF 服务走 slot 池 capture（`slotted=true`），此前的同输入投影合并与
+depth mix + norm 融合都只在单路 capture 里生效。slot 池 capture 现在也先尝试同样的融合段：池宽为 1 时
+合并投影，depth mix + norm 按池内所有行一次 launch。`dense-gemv` 增加按字节编码的 grouped-int 段
+（`Q8_0`：16 行 tile、256 值 span，每 warp 一个 tile，一次读入整个 span 的 code、输入与 factor），
+同一次 launch 可混合 BF16 与编码段（GGUF 的 24 行 sink 仍是 BF16）；含编码段的 launch 用单独的
+entry，纯 BF16 launch 保持 40 个寄存器。单独的 `Q8_0` 投影也走这条路径（`wo` 8.2 → 7.5 µs）。
+GGUF 每 token 稠密投影（不含 LM head）2.57 → 1.77 ms。
