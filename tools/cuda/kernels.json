@@ -313,8 +313,8 @@
       "builder": "nvcc",
       "nvcc_version": "13.5.37",
       "source": "encoder_ops.cu",
-      "ptx": "encoder-ops-sm120.ptx",
-      "target": "sm_120",
+      "ptx": "encoder-ops-sm80.ptx",
+      "target": "sm_80",
       "symbols": [
         "encoder_bidir_attn_bf16_d256",
         "encoder_bidir_attn_bf16_d512",
@@ -336,7 +336,7 @@
       "rebuild_scope": "complete-ptx",
       "arguments": [
         "--ptx",
-        "-arch=compute_120",
+        "-arch=compute_80",
         "-O3",
         "--fmad=false",
         "--ftz=false",

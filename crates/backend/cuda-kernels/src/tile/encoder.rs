@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Compiled `SM_120` PTX built by `tools/cuda/kernels.py` from `encoder_ops.cu`.
-const PTX: &str = include_str!("../../../cuda/kernels/encoder-ops/encoder-ops-sm120.ptx");
+/// Compiled portable `SM_80+` PTX built by `tools/cuda/kernels.py` from `encoder_ops.cu`.
+const PTX: &str = include_str!("../../../cuda/kernels/encoder-ops/encoder-ops-sm80.ptx");
 /// Threads per block for elementwise, `RMSNorm`, and QKV norm/`RoPE` kernels.
 const BLOCK_THREADS: u32 = 256;
 /// Threads per block for `head_dim = 256` bidirectional `FlashAttention` (4 warps).

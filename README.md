@@ -134,7 +134,7 @@ Speed claims in this repository come from paired release runs on the same hardwa
 - GGUF runs on CUDA only and covers the Qwen3-VL, Inkling 2 and EmbeddingGemma 2 architectures. Q2_K, Q3_K, IQ-family types and quantized (Q8_0/Q4_0) KV are not supported.
 - Quantized GGUF prompt processing and decode are still slower than llama.cpp on the same file.
 - Inkling 2 serves text on CUDA only: its vision tower and MTP draft are not wired yet, and its operator kernels ship PTX for compute capability 12.0 only. Its reply envelope does not support a required or named `tool_choice`; automatic tool calls and reasoning are parsed.
-- EmbeddingGemma 2 CUDA encoder kernels currently ship PTX for compute capability 12.0 (`sm_120`); text and image+text embeddings are supported on Hugging Face checkpoints and GGUF checkpoints paired with a sibling `mmproj-*.gguf` (text-only on Metal and standalone GGUF; audio/video towers are not wired yet).
+- EmbeddingGemma 2 CUDA encoder kernels ship portable `sm_80+` PTX (Ampere, Ada, Hopper, Blackwell); text and image+text embeddings are supported on Hugging Face checkpoints and GGUF checkpoints paired with a sibling `mmproj-*.gguf` (text-only on Metal and standalone GGUF; audio/video towers are not wired yet).
 - Media requests do not use prefix reuse or speculative decoding, and one prompt carries one media modality.
 - CUDA kernels depend on the cuTile JIT toolchain; ahead-of-time coverage is in progress.
 - No CPU execution backend.

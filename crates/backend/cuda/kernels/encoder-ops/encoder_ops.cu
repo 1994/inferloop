@@ -1,4 +1,4 @@
-// Packed bidirectional encoder kernels for Blackwell (sm_120): BF16 storage with F32 accumulation,
+// Packed bidirectional encoder kernels for Ampere and newer GPUs (sm_80+): BF16 storage with F32
 // fused post-norm-residual + RMSNorm, vectorized 128-bit elementwise ops, row-shared RoPE, and
 // XOR-swizzled ldmatrix Tensor-Core FlashAttention-2 (head_dim 256 BR=64 & head_dim 512 BR=32).
 #include <cuda_bf16.h>
