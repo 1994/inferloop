@@ -3,13 +3,13 @@ pub mod mlx;
 
 mod generation;
 use crate::providers::family::ModelFamily;
-use crate::providers::spec::{BackboneGeometry, GenerateSpec};
+use crate::providers::spec::{BackboneGeometry, ModelSpec};
 use crate::storage::gguf::{GgufArchitecture, GgufProjector};
 use crate::storage::mlx::MlxArchitecture;
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
-    BackboneKind, FeedForward, Mixer, Modality, ModelIr, PositionSpec, PrecisionPlan, Rotary,
-    ValueHeadOrder,
+    BackboneKind, FeedForward, Mixer, Modality, ModelIr, Pooling, PositionSpec, PrecisionPlan,
+    Rotary, ValueHeadOrder,
 };
 use infer_model_recipes::decoder::lower;
 use infer_spi::{
@@ -41,6 +41,8 @@ pub struct VisionConfig {
 }
 #[derive(Deserialize)]
 struct HfConfig {
+    #[serde(default)]
+    architectures: Option<Vec<String>>,
     model_type: String,
     text_config: Option<TextConfig>,
     vision_config: Option<VisionConfig>,
@@ -245,7 +247,7 @@ impl QwenProvider {
             }),
             norm_epsilon: text.rms_norm_eps,
         };
-        let mut spec = GenerateSpec::new(id, geometry, text.tie_word_embeddings)
+        let mut spec = ModelSpec::causal(id, geometry)
             .with_backbone(if hybrid {
                 BackboneKind::Hybrid
             } else {
@@ -253,6 +255,11 @@ impl QwenProvider {
             })
             .with_norm_weight_offset(if hybrid { 1.0 } else { 0.0 })
             .with_precision(precision_policy(format));
+        spec = if is_embedding_variant(config.architectures.as_deref().unwrap_or(&[])) {
+            spec.with_embedding(None, Pooling::Last)
+        } else {
+            spec.with_language_model(text.tie_word_embeddings)
+        };
         if text.mtp_num_hidden_layers > 0 {
             spec = spec.with_speculation(mtp_draft_head(text.mtp_num_hidden_layers));
         }
@@ -353,6 +360,7 @@ impl ModelProvider for QwenProvider {
             "qwen3_vl",
             "qwen3_vl_text",
             "Qwen3ForCausalLM",
+            "Qwen3Model",
             "Qwen3MoeForCausalLM",
             "Qwen3_5MoeForCausalLM",
             "Qwen3_5MoeForConditionalGeneration",
@@ -469,6 +477,15 @@ impl TextConfig {
         }
         Ok(mixers)
     }
+}
+
+/// Embedding-only Qwen checkpoints declare `Qwen3Model` without any causal-LM architecture.
+fn is_embedding_variant(architectures: &[String]) -> bool {
+    !architectures.is_empty()
+        && architectures.iter().any(|arch| arch == "Qwen3Model")
+        && !architectures
+            .iter()
+            .any(|arch| arch.ends_with("ForCausalLM") || arch.ends_with("ForConditionalGeneration"))
 }
 
 fn mtp_draft_head(layers: usize) -> DraftHead {

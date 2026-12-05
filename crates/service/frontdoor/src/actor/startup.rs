@@ -89,6 +89,7 @@ impl RuntimeHandle {
                 .as_ref()
                 .and_then(|profile| profile.concurrency.as_ref())
                 .map(|c| c.selected),
+            default_pooling: engine.model().default_pooling(),
         });
         let clock_started = Instant::now();
         let clock_origin_us = engine.now_us();

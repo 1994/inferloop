@@ -23,7 +23,7 @@ pub use providers::gguf::GgufAdapters;
 pub use providers::mlx::MlxAdapters;
 pub use providers::qwen::{QwenProvider, VisionConfig};
 pub use providers::registry::{ModelRegistry, default_registry};
-pub use providers::spec::{BackboneGeometry, EmbeddingSpec, GenerateSpec, derive_decoder_state};
+pub use providers::spec::{BackboneGeometry, ModelSpec, derive_decoder_state};
 pub use storage::gguf;
 pub use storage::index::SafetensorsIndex;
 pub use storage::loader::{

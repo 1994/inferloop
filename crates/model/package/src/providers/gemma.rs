@@ -9,11 +9,12 @@ pub mod gguf_vision;
 mod tests;
 
 use crate::providers::family::ModelFamily;
-use crate::providers::spec::{BackboneGeometry, EmbeddingSpec};
+use crate::providers::spec::{BackboneGeometry, ModelSpec};
 use crate::storage::gguf::{GgufArchitecture, GgufProjector};
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
-    DataflowGraph, FeedForward, Mixer, ModelIr, PleEncoder, PleVision, PositionSpec, Rotary,
+    DataflowGraph, FeedForward, Mixer, ModelIr, PleEncoder, PleVision, Pooling, PositionSpec,
+    Rotary,
 };
 use infer_model_recipes::encoder::lower;
 use infer_spi::{ImportedModel, ModelProvider, ProviderMetadata, SPI_VERSION};
@@ -126,7 +127,8 @@ struct RopeParameter {
 }
 
 /// `EmbeddingGemma` 2 models under their Hugging Face or synthesized GGUF configuration.
-pub struct EmbeddingGemma2Provider;
+/// Gemma family provider (`EmbeddingGemma` 2 today; Gemma causal variants extend this family).
+pub struct GemmaProvider;
 
 /// Round an F32 value to BF16 using IEEE round-to-nearest-even, matching `PyTorch`'s
 /// `embed_scale.to(torch.bfloat16)` (`sqrt(512)` -> `22.625`).
@@ -270,8 +272,10 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         }),
         norm_epsilon: text.rms_norm_eps,
     };
-    EmbeddingSpec::new(id, geometry)
+    let embedding_dim = text.embedding_dim;
+    ModelSpec::bidirectional(id, geometry)
         .with_ple_encoder(topology)
+        .with_embedding(Some(embedding_dim), Pooling::Mean)
         .build()
 }
 
@@ -308,7 +312,7 @@ fn parse_vision(envelope: &Envelope, text: &TextConfig) -> Option<PleVision> {
     })
 }
 
-impl ModelProvider for EmbeddingGemma2Provider {
+impl ModelProvider for GemmaProvider {
     fn graph(&self, model: &ModelIr) -> Result<DataflowGraph> {
         lower(model)
     }
@@ -337,7 +341,7 @@ impl ModelProvider for EmbeddingGemma2Provider {
     }
 }
 
-impl ModelFamily for EmbeddingGemma2Provider {
+impl ModelFamily for GemmaProvider {
     fn gguf_architectures(&self) -> &'static [&'static dyn GgufArchitecture] {
         const ADAPTERS: &[&dyn GgufArchitecture] = &[&gguf::GEMMA_EMBEDDING2];
         ADAPTERS

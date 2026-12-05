@@ -1,7 +1,7 @@
 //! Architecture to provider resolution, so opening a package never names a model family.
 use crate::providers::dflash2::gguf::DFLASH2;
-use crate::providers::embedding_gemma2::EmbeddingGemma2Provider;
 use crate::providers::family::ModelFamily;
+use crate::providers::gemma::GemmaProvider;
 use crate::providers::gguf::GgufAdapters;
 use crate::providers::inkling::InklingProvider;
 use crate::providers::mlx::MlxAdapters;
@@ -254,7 +254,7 @@ fn builtin_families() -> Vec<Arc<dyn ModelFamily>> {
     vec![
         Arc::new(QwenProvider),
         Arc::new(InklingProvider),
-        Arc::new(EmbeddingGemma2Provider),
+        Arc::new(GemmaProvider),
     ]
 }
 

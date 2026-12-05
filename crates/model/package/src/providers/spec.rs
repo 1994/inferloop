@@ -1,14 +1,17 @@
-//! Typed capability builders for assembling validated [`ImportedModel`] descriptions.
+//! Orthogonal model specification builder for assembling validated [`ImportedModel`] descriptions.
 //!
-//! Model providers describe what a family can do through a capability-specific builder
-//! ([`GenerateSpec`] for autoregressive decoders/hybrids, [`EmbeddingSpec`] for bidirectional
-//! encoders) instead of hand-assembling raw [`ModelIr`] fields. Each builder enforces the
-//! invariants of its capability, derives standard per-layer state requirements from [`Mixer`]
-//! geometry, and runs [`ModelIr::validate`] on [`build`](GenerateSpec::build).
+//! Real-world model families decouple **backbone masking/state** (causal decoder/hybrid vs.
+//! bidirectional encoder) from **task heads** (language modeling, embedding, rerank, decision) and
+//! **optional capabilities** (multimodal encoders, speculation, custom topology, precision).
+//!
+//! For example:
+//! - Qwen3 / Qwen3.5 / Qwen4 / Gemma 3 & 4: `ModelSpec::causal(..).with_language_model(..)`
+//! - Qwen3-Embedding (`Qwen3Model`): `ModelSpec::causal(..).with_embedding(None, Pooling::Last)`
+//! - `EmbeddingGemma` 2: `ModelSpec::bidirectional(..).with_ple_encoder(..).with_embedding(Some(dim), Pooling::Mean)`
 use infer_core::{Error, ModelId, Result};
 use infer_ir::{
     BackboneKind, CapabilityRequirements, DType, FeedForward, Head, Mixer, Modality, ModelIr,
-    PleEncoder, PositionSpec, StateKind, StateRequirement, Topology,
+    PleEncoder, Pooling, PositionSpec, StateKind, StateRequirement, Topology,
 };
 use infer_model_input::vision::validate as validate_vision;
 use infer_spi::{DraftHead, ImportedModel, ModalityPlan, PrecisionPolicy};
@@ -19,7 +22,7 @@ const KV_PAIR: usize = 2;
 /// Number of key/query projections contributing to linear-attention convolution channels.
 const QK_PAIR: usize = 2;
 
-/// Derive standard per-layer state requirements from a decoder or hybrid mixer schedule.
+/// Derive standard per-layer state requirements from a causal decoder or hybrid mixer schedule.
 ///
 /// Attention layers require per-token `AttentionKv` (`BF16`, `2 * kv_heads * head_dim` elements);
 /// linear-attention layers require fixed `LinearAttention` (`F32`) and `Conv` (`BF16`) states.
@@ -98,10 +101,10 @@ pub fn derive_decoder_state(mixers: &[Mixer]) -> Result<Vec<StateRequirement>> {
     Ok(state)
 }
 
-/// Shared backbone geometry required by both generative and encoder models.
+/// Shared backbone geometry required by every transformer family.
 #[derive(Debug, Clone)]
 pub struct BackboneGeometry {
-    /// Vocabulary size exposed by token embeddings (and logits for generative models).
+    /// Vocabulary size exposed by token embeddings (and logits when a language-model head exists).
     pub vocab_size: usize,
     /// Residual stream width.
     pub hidden_size: usize,
@@ -117,19 +120,28 @@ pub struct BackboneGeometry {
     pub norm_epsilon: f32,
 }
 
-/// Capability builder for autoregressive generative models (decoder and hybrid backbones).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Masking {
+    Causal,
+    Bidirectional,
+}
+
+/// Orthogonal builder separating backbone masking/state from task heads and optional capabilities.
 ///
-/// Automatically derives [`BackboneKind`] (`Hybrid` when any mixer is linear attention, otherwise
-/// `Decoder`), registers [`Head::LanguageModel`], and computes [`StateRequirement`] from the
-/// supplied mixers unless overridden via [`Self::with_state`].
+/// Start from [`ModelSpec::causal`] or [`ModelSpec::bidirectional`], attach one or more task heads
+/// ([`Self::with_language_model`], [`Self::with_embedding`], [`Self::with_head`]), attach any
+/// optional topology/modality/speculation/precision capabilities, and finalize with [`Self::build`].
 #[derive(Debug, Clone)]
-pub struct GenerateSpec {
+pub struct ModelSpec {
     id: ModelId,
+    masking: Masking,
     geometry: BackboneGeometry,
-    tied_embeddings: bool,
     backbone: Option<BackboneKind>,
+    tied_embeddings: bool,
     norm_weight_offset: f32,
     heads: Vec<Head>,
+    embedding_dim: Option<usize>,
+    default_pooling: Option<Pooling>,
     modalities: Vec<Modality>,
     modality_plans: Vec<ModalityPlan>,
     state: Option<Vec<StateRequirement>>,
@@ -141,17 +153,33 @@ pub struct GenerateSpec {
     draft_layers: usize,
 }
 
-impl GenerateSpec {
-    /// Start a generative model specification from its required backbone geometry.
+impl ModelSpec {
+    /// Start a causal backbone specification (`Decoder` or `Hybrid` when linear attention is present).
+    ///
+    /// Automatically derives per-layer `AttentionKv`, `LinearAttention`, and `Conv` state
+    /// requirements from `geometry.mixers` unless overridden via [`Self::with_state`].
     #[must_use]
-    pub fn new(id: ModelId, geometry: BackboneGeometry, tied_embeddings: bool) -> Self {
+    pub fn causal(id: ModelId, geometry: BackboneGeometry) -> Self {
+        Self::new(id, Masking::Causal, geometry)
+    }
+
+    /// Start a bidirectional encoder backbone specification (`BackboneKind::Encoder`, stateless).
+    #[must_use]
+    pub fn bidirectional(id: ModelId, geometry: BackboneGeometry) -> Self {
+        Self::new(id, Masking::Bidirectional, geometry)
+    }
+
+    fn new(id: ModelId, masking: Masking, geometry: BackboneGeometry) -> Self {
         Self {
             id,
+            masking,
             geometry,
-            tied_embeddings,
             backbone: None,
+            tied_embeddings: false,
             norm_weight_offset: 0.0,
-            heads: vec![Head::LanguageModel],
+            heads: Vec::new(),
+            embedding_dim: None,
+            default_pooling: None,
             modalities: vec![Modality::Text],
             modality_plans: Vec::new(),
             state: None,
@@ -164,11 +192,51 @@ impl GenerateSpec {
         }
     }
 
-    /// Override the derived [`BackboneKind`] (`Decoder` vs `Hybrid`).
+    /// Override the derived [`BackboneKind`] (for example to force `Hybrid` or `Decoder`).
     #[must_use]
     pub const fn with_backbone(mut self, backbone: BackboneKind) -> Self {
         self.backbone = Some(backbone);
         self
+    }
+
+    /// Attach a language-model generation head ([`Head::LanguageModel`]).
+    #[must_use]
+    pub fn with_language_model(mut self, tied_embeddings: bool) -> Self {
+        self.tied_embeddings = tied_embeddings;
+        self.push_head(Head::LanguageModel);
+        self
+    }
+
+    /// Attach a dense vector embedding head ([`Head::Embedding`]) with optional output projection
+    /// width and the model's recommended default token [`Pooling`] strategy.
+    ///
+    /// Works identically on causal backbones (e.g. Qwen3-Embedding with `Pooling::Last` and no
+    /// `lm_head`) and bidirectional encoders (e.g. `EmbeddingGemma` with `Pooling::Mean`).
+    #[must_use]
+    pub fn with_embedding(
+        mut self,
+        embedding_dim: Option<usize>,
+        default_pooling: Pooling,
+    ) -> Self {
+        if let Some(dim) = embedding_dim {
+            self.embedding_dim = Some(dim);
+        }
+        self.default_pooling = Some(default_pooling);
+        self.push_head(Head::Embedding);
+        self
+    }
+
+    /// Declare an additional serving [`Head`] (such as [`Head::Rank`] or [`Head::Decision`]).
+    #[must_use]
+    pub fn with_head(mut self, head: Head) -> Self {
+        self.push_head(head);
+        self
+    }
+
+    fn push_head(&mut self, head: Head) {
+        if !self.heads.contains(&head) {
+            self.heads.push(head);
+        }
     }
 
     /// Set the additive offset applied to normalization weights (for example `1.0` on Qwen hybrid).
@@ -192,12 +260,17 @@ impl GenerateSpec {
         self
     }
 
-    /// Declare an additional serving [`Head`] (such as `Head::Rank` or `Head::Decision`).
+    /// Attach a projection-only per-layer embedding ([`PleEncoder`]) topology.
+    ///
+    /// Automatically sets `embedding_dim` from `topology.embedding_dim` and registers
+    /// [`Modality::Image`] whenever `topology.vision` is present.
     #[must_use]
-    pub fn with_head(mut self, head: Head) -> Self {
-        if !self.heads.contains(&head) {
-            self.heads.push(head);
+    pub fn with_ple_encoder(mut self, topology: PleEncoder) -> Self {
+        self.embedding_dim = Some(topology.embedding_dim);
+        if topology.vision.is_some() && !self.modalities.contains(&Modality::Image) {
+            self.modalities.push(Modality::Image);
         }
+        self.topology = Some(Topology::PleEncoder(topology));
         self
     }
 
@@ -248,30 +321,54 @@ impl GenerateSpec {
         self
     }
 
-    /// Validate all geometry, modality encoders, and state invariants, producing [`ImportedModel`].
+    /// Validate all geometry, head, modality encoder, and state invariants, producing [`ImportedModel`].
     ///
     /// # Errors
-    /// Returns an invalid-input or unsupported error if any encoder, derived state, or IR invariant
-    /// fails validation.
+    /// Returns an invalid-input or unsupported error if no task head was attached, if a
+    /// bidirectional encoder declares KV state or tied unembedding weights, or if any encoder,
+    /// derived state, or IR invariant fails validation.
     pub fn build(self) -> Result<ImportedModel> {
+        if self.heads.is_empty() {
+            return Err(Error::invalid(
+                "model specification must declare at least one serving head",
+            ));
+        }
         for plan in &self.modality_plans {
             if let Some(encoder) = &plan.encoder {
                 validate_vision(encoder)?;
             }
         }
-        let has_linear = self
-            .geometry
-            .mixers
-            .iter()
-            .any(|mixer| matches!(mixer, Mixer::LinearAttention { .. }));
-        let backbone = self.backbone.unwrap_or(if has_linear {
-            BackboneKind::Hybrid
-        } else {
-            BackboneKind::Decoder
-        });
-        let state = match self.state {
-            Some(explicit) => explicit,
-            None => derive_decoder_state(&self.geometry.mixers)?,
+        let (backbone, state) = match self.masking {
+            Masking::Causal => {
+                let has_linear = self
+                    .geometry
+                    .mixers
+                    .iter()
+                    .any(|mixer| matches!(mixer, Mixer::LinearAttention { .. }));
+                let backbone = self.backbone.unwrap_or(if has_linear {
+                    BackboneKind::Hybrid
+                } else {
+                    BackboneKind::Decoder
+                });
+                let state = match self.state {
+                    Some(explicit) => explicit,
+                    None => derive_decoder_state(&self.geometry.mixers)?,
+                };
+                (backbone, state)
+            }
+            Masking::Bidirectional => {
+                if self.tied_embeddings {
+                    return Err(Error::invalid(
+                        "bidirectional encoder cannot declare tied language-model embeddings",
+                    ));
+                }
+                if self.state.as_ref().is_some_and(|s| !s.is_empty()) {
+                    return Err(Error::invalid(
+                        "bidirectional encoder cannot declare recurrent/KV layer states",
+                    ));
+                }
+                (self.backbone.unwrap_or(BackboneKind::Encoder), Vec::new())
+            }
         };
         let model = ModelIr {
             id: self.id,
@@ -289,7 +386,8 @@ impl GenerateSpec {
             state,
             tied_embeddings: self.tied_embeddings,
             media_features: self.media_features,
-            embedding_dim: None,
+            embedding_dim: self.embedding_dim,
+            default_pooling: self.default_pooling,
             topology: self.topology,
         };
         model.validate()?;
@@ -298,123 +396,6 @@ impl GenerateSpec {
         imported.precision = self.precision;
         imported.speculation = self.speculation;
         imported.modalities = self.modality_plans;
-        Ok(imported)
-    }
-}
-
-/// Capability builder for bidirectional encoder models (embedding and rerank workloads).
-///
-/// Enforces [`BackboneKind::Encoder`], registers [`Head::Embedding`], keeps per-token KV state
-/// empty, and disables tied language-model unembedding weights.
-#[derive(Debug, Clone)]
-pub struct EmbeddingSpec {
-    id: ModelId,
-    geometry: BackboneGeometry,
-    norm_weight_offset: f32,
-    embedding_dim: Option<usize>,
-    heads: Vec<Head>,
-    modalities: Vec<Modality>,
-    topology: Option<Topology>,
-    requirements: CapabilityRequirements,
-    precision: PrecisionPolicy,
-}
-
-impl EmbeddingSpec {
-    /// Start an encoder/embedding model specification from its required backbone geometry.
-    #[must_use]
-    pub fn new(id: ModelId, geometry: BackboneGeometry) -> Self {
-        Self {
-            id,
-            geometry,
-            norm_weight_offset: 0.0,
-            embedding_dim: None,
-            heads: vec![Head::Embedding],
-            modalities: vec![Modality::Text],
-            topology: None,
-            requirements: CapabilityRequirements::default(),
-            precision: PrecisionPolicy::default(),
-        }
-    }
-
-    /// Set the projected output embedding width when it differs from `hidden_size`.
-    #[must_use]
-    pub const fn with_embedding_dim(mut self, dim: usize) -> Self {
-        self.embedding_dim = Some(dim);
-        self
-    }
-
-    /// Set the additive offset applied to normalization weights.
-    #[must_use]
-    pub const fn with_norm_weight_offset(mut self, offset: f32) -> Self {
-        self.norm_weight_offset = offset;
-        self
-    }
-
-    /// Declare an additional serving [`Head`] (for example [`Head::Rank`] on a cross-encoder).
-    #[must_use]
-    pub fn with_head(mut self, head: Head) -> Self {
-        if !self.heads.contains(&head) {
-            self.heads.push(head);
-        }
-        self
-    }
-
-    /// Attach a projection-only per-layer embedding ([`PleEncoder`]) topology.
-    ///
-    /// Automatically sets `embedding_dim` from `topology.embedding_dim` and registers
-    /// [`Modality::Image`] whenever `topology.vision` is present.
-    #[must_use]
-    pub fn with_ple_encoder(mut self, topology: PleEncoder) -> Self {
-        self.embedding_dim = Some(topology.embedding_dim);
-        if topology.vision.is_some() && !self.modalities.contains(&Modality::Image) {
-            self.modalities.push(Modality::Image);
-        }
-        self.topology = Some(Topology::PleEncoder(topology));
-        self
-    }
-
-    /// Set device [`CapabilityRequirements`] checked before weight binding.
-    #[must_use]
-    pub fn with_requirements(mut self, requirements: CapabilityRequirements) -> Self {
-        self.requirements = requirements;
-        self
-    }
-
-    /// Set the storage/compute [`PrecisionPolicy`] resolved against device capabilities.
-    #[must_use]
-    pub fn with_precision(mut self, precision: PrecisionPolicy) -> Self {
-        self.precision = precision;
-        self
-    }
-
-    /// Validate all encoder invariants and produce [`ImportedModel`].
-    ///
-    /// # Errors
-    /// Returns an invalid-input error if any dimension or IR invariant fails validation.
-    pub fn build(self) -> Result<ImportedModel> {
-        let model = ModelIr {
-            id: self.id,
-            backbone: BackboneKind::Encoder,
-            vocab_size: self.geometry.vocab_size,
-            hidden_size: self.geometry.hidden_size,
-            max_sequence: self.geometry.max_sequence,
-            mixers: self.geometry.mixers,
-            feed_forward: self.geometry.feed_forward,
-            position: self.geometry.position,
-            norm_epsilon: self.geometry.norm_epsilon,
-            norm_weight_offset: self.norm_weight_offset,
-            heads: self.heads,
-            modalities: self.modalities,
-            state: Vec::new(),
-            tied_embeddings: false,
-            media_features: 0,
-            embedding_dim: self.embedding_dim,
-            topology: self.topology,
-        };
-        model.validate()?;
-        let mut imported = ImportedModel::new(model, 0);
-        imported.requirements = self.requirements;
-        imported.precision = self.precision;
         Ok(imported)
     }
 }

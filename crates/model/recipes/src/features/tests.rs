@@ -9,6 +9,7 @@ fn model(layers: usize) -> ModelIr {
         vocab_size: 32,
         hidden_size: 8,
         embedding_dim: None,
+        default_pooling: None,
         max_sequence: 64,
         mixers: vec![
             Mixer::Attention {

@@ -8,7 +8,7 @@
 pub mod gguf;
 
 use crate::providers::family::ModelFamily;
-use crate::providers::spec::{BackboneGeometry, GenerateSpec};
+use crate::providers::spec::{BackboneGeometry, ModelSpec};
 use crate::storage::gguf::GgufArchitecture;
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
@@ -247,7 +247,8 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         norm_epsilon: text.rms_norm_eps,
     };
     // The vision tower and the MTP draft are later stages; text serving ignores them.
-    GenerateSpec::new(id, geometry, false)
+    ModelSpec::causal(id, geometry)
+        .with_language_model(false)
         .with_topology(Topology::BlockResidual(topology))
         .with_state(state)
         .build()

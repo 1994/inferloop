@@ -54,6 +54,8 @@ pub struct ServedModel {
     pub model_name: String,
     /// Selected backend step concurrency limit, when reported by the execution profile.
     pub concurrency: Option<usize>,
+    /// Default token pooling strategy declared by the served model for embedding requests.
+    pub default_pooling: infer_ir::Pooling,
 }
 
 struct SubmitItem {

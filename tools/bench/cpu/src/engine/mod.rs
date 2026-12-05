@@ -32,6 +32,7 @@ fn protocol_model() -> ModelIr {
         vocab_size: 32,
         hidden_size: HIDDEN,
         embedding_dim: None,
+        default_pooling: None,
         max_sequence: 32768,
         mixers: vec![
             Mixer::Attention {

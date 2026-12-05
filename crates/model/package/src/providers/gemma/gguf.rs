@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 /// The `general.architecture` of an `EmbeddingGemma` 2 GGUF package.
 pub const ARCH: &str = "gemma-embedding2";
-/// Backbone prefix under which [`super::EmbeddingGemma2Provider`] binds weights.
+/// Backbone prefix under which [`super::GemmaProvider`] binds weights.
 const BACKBONE: &str = "language_model.";
 /// GGUF stores bidirectional sliding window as full left+right span (`2 * half_window`).
 const BIDIRECTIONAL_WINDOW_DIVISOR: usize = 2;

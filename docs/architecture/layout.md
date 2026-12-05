@@ -54,7 +54,7 @@
 平台层（`foundation/*` + `backend/{api,kernel-api}` + `engine/*`）承接调度、KV 逻辑生命周期、请求状态机、采样/推测验证与 slot pool 策略，新增后端或模型只需对接极薄的插件契约：
 
 - **新增后端（`crates/backend/<name>`）**：实现 `infer-spi::BackendProvider`（含精简后的 `StateReservation` 三方法接口）与 `infer-spi::KernelProvider`，复用 `infer-gpu-api`（批次槽与 pool 准入/淘汰）、`infer-kernel-api`（ABI 与 kernel 注册）和 `infer-sampling`（如需设备侧/草稿采样）；接上 `infer-backend-conformance` 共享一致性套件，在 `crates/service/cli/src/backend/` 注册选择入口。不碰 `scheduler`、`workloads`、`runtime`、`model/recipes` 或服务层。
-- **新增模型（`crates/model/package/src/providers/<name>`）**：实现 `infer-spi::ModelProvider` + `infer-models::ModelFamily`（用 `GenerateSpec` / `EmbeddingSpec` 声明能力，GGUF/MLX 格式适配作为可选方法挂在同一家族上），在 `providers/registry.rs` 的 `builtin_families()` 注册这一处（如需全新拓扑则在 `crates/model/recipes` 补充纯 IR 配方）；多模态编码器图像预处理通过 `infer_model_input::vision::prepare_encoder_image` 等模型无关入口暴露，不修改 `frontdoor`、`runtime` 或 `scheduler`。完整接入流程见 [新增模型家族接入指南](../guides/adding-a-model.md)。
+- **新增模型（`crates/model/package/src/providers/<family>`）**：按系列组织，实现 `infer-spi::ModelProvider` + `infer-models::ModelFamily`（用正交 `ModelSpec::causal` / `ModelSpec::bidirectional` 自由组合 `LanguageModel` / `Embedding` / `Rank` / 多模态能力，GGUF/MLX 格式适配作为可选方法挂在同一家族上），在 `providers/registry.rs` 的 `builtin_families()` 注册这一处（如需全新拓扑则在 `crates/model/recipes` 补充纯 IR 配方）；多模态编码器图像预处理通过 `infer_model_input::vision::prepare_encoder_image` 等模型无关入口暴露，不修改 `frontdoor`、`runtime` 或 `scheduler`。完整接入流程见 [新增模型家族接入指南](../guides/adding-a-model.md)。
 
 - 队列与调度策略归 `scheduler`；runtime 的 `pipeline/scheduling` 只负责把请求、就绪视图和资源结果接到策略，不另建一套队列。
 - KV 的逻辑分配与所有权归 `state`；backend 负责设备内存与复制执行；runtime 负责资源票据与请求生命周期的协调。
@@ -97,7 +97,7 @@ prefill / decode 适配保留在 `runtime/src/stages`，runner 管理 backend �
 ## 模块内组织
 
 - `model/input/src`：文本、图像、视频、工具解析/约束、mRoPE、位置、提示准备与生成参数解析；独立于权重容器。
-- `model/package/src/providers`：统一 `ModelFamily` 入口、强类型能力 Builder（`GenerateSpec` / `EmbeddingSpec`）、`ModelRegistry`（同时管理 HF/GGUF/MLX 路由）与各模型家族实现。
+- `model/package/src/providers`：统一 `ModelFamily` 入口、正交 `ModelSpec` Builder、`ModelRegistry`（同时管理 HF/GGUF/MLX 路由）与按系列组织的模型家族实现（`qwen/`、`gemma/`、`inkling/`）。
 - `model/package/src/storage`：索引、Safetensors、权重绑定、量化存储、内存预检和有界加载。
 - `model/package/src/assets.rs`：从本地包/GGUF 读取文件并组装 `infer-model-input` 资产。
 - `model/recipes/src/decoder.rs`：模型侧 decoder/hybrid 配方；不依赖 compiler、runtime 或后端。

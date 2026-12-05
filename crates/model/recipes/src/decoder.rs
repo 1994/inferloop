@@ -1,7 +1,7 @@
 use infer_core::{Error, IdAllocator, Result, TensorId};
 use infer_ir::{
-    BackboneKind, DType, DataflowGraph, FeedForward, Mixer, ModelIr, Rotary, StateKind, TensorNode,
-    TensorOp, TensorSpec, TensorStorage, ValueHeadOrder,
+    BackboneKind, DType, DataflowGraph, FeedForward, Head, Mixer, ModelIr, Rotary, StateKind,
+    TensorNode, TensorOp, TensorSpec, TensorStorage, ValueHeadOrder,
 };
 use std::collections::BTreeMap;
 
@@ -173,6 +173,9 @@ pub fn lower(model: &ModelIr) -> Result<DataflowGraph> {
     }
     b.layer = None;
     let hidden = b.norm(x, "norm.weight".into(), hidden_size, hidden_size, model)?;
+    if !model.heads.contains(&Head::LanguageModel) {
+        return b.finish_encoder(hidden);
+    }
     let head = if model.tied_embeddings {
         embedding
     } else {

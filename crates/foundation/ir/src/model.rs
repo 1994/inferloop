@@ -1,4 +1,4 @@
-use crate::{DType, Modality, Topology};
+use crate::{DType, Modality, Pooling, Topology};
 use infer_core::{Error, ModelId, Result};
 use serde::{Deserialize, Serialize};
 
@@ -186,6 +186,11 @@ pub struct ModelIr {
     /// space; `None` means the embedding width equals [`Self::hidden_size`].
     #[serde(default)]
     pub embedding_dim: Option<usize>,
+    /// Default token pooling strategy for embedding workloads when callers omit an explicit
+    /// pooling mode (`None` defaults to [`Pooling::Mean`]; causal embedding models such as
+    /// Qwen3-Embedding declare [`Pooling::Last`]).
+    #[serde(default)]
+    pub default_pooling: Option<Pooling>,
     /// Wiring between layer applications beyond a plain residual stream, when the family has it.
     #[serde(default)]
     pub topology: Option<Topology>,
@@ -197,6 +202,15 @@ impl ModelIr {
         match self.embedding_dim {
             Some(dim) => dim,
             None => self.hidden_size,
+        }
+    }
+
+    /// Effective default pooling mode for embedding requests that do not specify one.
+    #[must_use]
+    pub const fn default_pooling(&self) -> Pooling {
+        match self.default_pooling {
+            Some(pooling) => pooling,
+            None => Pooling::Mean,
         }
     }
 

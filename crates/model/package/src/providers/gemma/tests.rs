@@ -1,4 +1,4 @@
-use super::EmbeddingGemma2Provider;
+use super::GemmaProvider;
 use super::gguf::GemmaEmbedding2Gguf;
 use super::gguf_vision::Gemma4VisionProjector;
 use crate::storage::gguf::{GgufArchitecture, GgufProjector, LayerPlan, TensorSpec, VisionTensor};
@@ -75,7 +75,7 @@ fn sample_hf_config() -> Vec<u8> {
 
 #[test]
 fn hf_import_and_lowering_match_embeddinggemma2_geometry() {
-    let provider = EmbeddingGemma2Provider;
+    let provider = GemmaProvider;
     let imported = provider
         .import(ModelId::ONE, &sample_hf_config())
         .expect("import succeeds");
@@ -138,7 +138,7 @@ fn hf_import_and_lowering_match_embeddinggemma2_geometry() {
 
 #[test]
 fn hf_import_parses_gemma4_vision_geometry_and_patchifies() {
-    let imported = EmbeddingGemma2Provider
+    let imported = GemmaProvider
         .import(ModelId::ONE, &sample_hf_config())
         .expect("import succeeds");
     let Some(Topology::PleEncoder(topo)) = &imported.model.topology else {
@@ -267,7 +267,7 @@ fn gguf_config_and_tensor_mapping_halve_bidirectional_window() {
     let config = GemmaEmbedding2Gguf
         .config(&metadata, &tensors, None)
         .expect("gguf config synthesis");
-    let imported = EmbeddingGemma2Provider
+    let imported = GemmaProvider
         .import(ModelId::ONE, &config)
         .expect("import synthesized gguf config");
     assert_eq!(imported.model.embedding_width(), 768);
@@ -431,7 +431,7 @@ fn gguf_mmproj_gemma4v_validates_maps_and_synthesizes_vision_config() {
     let config = GemmaEmbedding2Gguf
         .config(&text_meta, &[], Some(&mmproj))
         .expect("multimodal gguf config synthesis");
-    let imported = EmbeddingGemma2Provider
+    let imported = GemmaProvider
         .import(ModelId::ONE, &config)
         .expect("import multimodal gguf config");
     assert_eq!(

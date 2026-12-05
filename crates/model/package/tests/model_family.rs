@@ -1,12 +1,12 @@
-//! Public-API coverage for unified `ModelFamily` registration and typed capability specs.
+//! Public-API coverage for unified `ModelFamily` registration and orthogonal `ModelSpec` builders.
 use infer_core::{ModelId, ProviderId, Result};
 use infer_ir::{
-    BackboneKind, FeedForward, Head, Mixer, Modality, PleEncoder, PleVision, PositionSpec, Rotary,
-    StateKind, ValueHeadOrder,
+    BackboneKind, FeedForward, Head, Mixer, Modality, PleEncoder, PleVision, Pooling, PositionSpec,
+    Rotary, StateKind, TensorStorage, ValueHeadOrder,
 };
 use infer_models::{
-    BackboneGeometry, EmbeddingSpec, GenerateSpec, MlxArchitecture, ModelFamily, ModelRegistry,
-    ValueTransform,
+    BackboneGeometry, MlxArchitecture, ModelFamily, ModelRegistry, ModelSpec, ValueTransform,
+    default_registry,
 };
 use infer_spi::{
     DraftHead, FusionPlan, HiddenActivation, ImportedModel, ModalityEncoder, ModalityPlan,
@@ -32,7 +32,7 @@ const fn sample_geometry(mixers: Vec<Mixer>) -> BackboneGeometry {
 }
 
 #[test]
-fn generate_spec_derives_hybrid_backbone_and_layer_states() -> Result<()> {
+fn causal_spec_derives_hybrid_backbone_and_layer_states() -> Result<()> {
     let mixers = vec![
         Mixer::Attention {
             query_heads: 4,
@@ -51,7 +51,8 @@ fn generate_spec_derives_hybrid_backbone_and_layer_states() -> Result<()> {
             value_order: ValueHeadOrder::Grouped,
         },
     ];
-    let imported = GenerateSpec::new(ModelId::ONE, sample_geometry(mixers), true)
+    let imported = ModelSpec::causal(ModelId::ONE, sample_geometry(mixers))
+        .with_language_model(true)
         .with_norm_weight_offset(1.0)
         .with_speculation(DraftHead {
             prefix: "mtp.".into(),
@@ -77,7 +78,44 @@ fn generate_spec_derives_hybrid_backbone_and_layer_states() -> Result<()> {
 }
 
 #[test]
-fn generate_spec_validates_attached_modality_encoder() {
+fn qwen3_embedding_resolves_as_headless_causal_decoder_with_last_pooling() -> Result<()> {
+    let config = br#"{
+        "architectures": ["Qwen3Model"],
+        "model_type": "qwen3",
+        "vocab_size": 151936,
+        "hidden_size": 1024,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 4,
+        "head_dim": 128,
+        "intermediate_size": 3072,
+        "max_position_embeddings": 32768,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0
+    }"#;
+    let provider = default_registry().resolve(config)?;
+    let imported = provider.import(ModelId::ONE, config)?;
+    let model = &imported.model;
+    assert_eq!(model.backbone, BackboneKind::Decoder);
+    assert_eq!(model.heads, vec![Head::Embedding]);
+    assert_eq!(model.default_pooling(), Pooling::Last);
+    assert_eq!(model.state.len(), 2);
+
+    let graph = provider.graph(model)?;
+    assert!(graph.hidden.is_some());
+    assert!(graph.logits.is_none());
+    let has_lm_head = graph.tensors.iter().any(|spec| {
+        matches!(
+            &spec.storage,
+            TensorStorage::Weight { slot } if slot == "lm_head.weight"
+        )
+    });
+    assert!(!has_lm_head);
+    Ok(())
+}
+
+#[test]
+fn model_spec_rejects_missing_heads_and_invalid_modality_encoder() {
     let geometry = sample_geometry(vec![Mixer::Attention {
         query_heads: 4,
         kv_heads: 2,
@@ -86,6 +124,17 @@ fn generate_spec_validates_attached_modality_encoder() {
         output_gate: false,
         qk_norm: false,
     }]);
+    assert!(
+        ModelSpec::causal(ModelId::ONE, geometry.clone())
+            .build()
+            .is_err()
+    );
+    assert!(
+        ModelSpec::bidirectional(ModelId::ONE, geometry.clone())
+            .with_language_model(true)
+            .build()
+            .is_err()
+    );
     let bad_encoder = ModalityEncoder {
         prefix: String::new(),
         depth: 1,
@@ -103,7 +152,8 @@ fn generate_spec_validates_attached_modality_encoder() {
         hidden_activation: HiddenActivation::GeluTanh,
         deepstack_layers: vec![0],
     };
-    let result = GenerateSpec::new(ModelId::ONE, geometry, false)
+    let result = ModelSpec::causal(ModelId::ONE, geometry)
+        .with_language_model(false)
         .with_modality_plan(ModalityPlan {
             modality: Modality::Image,
             placeholder_tokens: vec![10],
@@ -114,7 +164,7 @@ fn generate_spec_validates_attached_modality_encoder() {
 }
 
 #[test]
-fn embedding_spec_enforces_encoder_contract_and_ple_vision_modality() -> Result<()> {
+fn bidirectional_spec_enforces_encoder_contract_and_ple_vision_modality() -> Result<()> {
     let geometry = sample_geometry(vec![Mixer::Attention {
         query_heads: 4,
         kv_heads: 2,
@@ -149,14 +199,16 @@ fn embedding_spec_enforces_encoder_contract_and_ple_vision_modality() -> Result<
             eos_token_id: 5,
         }),
     };
-    let imported = EmbeddingSpec::new(ModelId::ONE, geometry)
+    let imported = ModelSpec::bidirectional(ModelId::ONE, geometry)
         .with_ple_encoder(ple)
+        .with_embedding(Some(128), Pooling::Mean)
         .with_head(Head::Rank)
         .build()?;
     assert_eq!(imported.model.backbone, BackboneKind::Encoder);
     assert_eq!(imported.model.state, []);
     assert!(!imported.model.tied_embeddings);
     assert_eq!(imported.model.embedding_width(), 128);
+    assert_eq!(imported.model.default_pooling(), Pooling::Mean);
     assert_eq!(imported.model.heads, vec![Head::Embedding, Head::Rank]);
     assert_eq!(
         imported.model.modalities,
@@ -221,7 +273,9 @@ fn register_family_installs_formats_atomically_and_rolls_back_on_conflict() -> R
                 output_gate: false,
                 qk_norm: false,
             }]);
-            GenerateSpec::new(id, geometry, true).build()
+            ModelSpec::causal(id, geometry)
+                .with_language_model(true)
+                .build()
         }
     }
     impl ModelFamily for CustomFamily {
