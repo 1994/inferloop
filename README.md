@@ -45,7 +45,7 @@ The `model` field must match the name from `GET /v1/models`. Set it with `--serv
 |---|---|---|
 | Safetensors F32 / BF16 / F16 | ✓ | ✓ |
 | Safetensors FP8 (per-channel, block), NVFP4 and MXFP8 | ✓ | — |
-| GGUF F32 / F16 / BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K | ✓ | — |
+| GGUF F32 / F16 / BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K | ✓ | ✓ (EmbeddingGemma 2 text) |
 
 - **Safetensors:** weights are memory-mapped and read in place. The tokenizer and chat template come from the same folder.
 - **GGUF:** decoder quantized weights stay quantized in device memory and run on the engine's own grouped-integer kernels; encoder GGUF weights bind into resident BF16 storage at load. The tokenizer and chat template are rebuilt from the GGUF metadata.
@@ -126,15 +126,15 @@ Model providers own topology and weight semantics. The compiler lowers their gra
 
 ## Performance
 
-Speed claims in this repository come from paired release runs on the same hardware, configuration and workload, with raw samples kept. This README does not quote a headline number. Current measurements and open gaps are in the [performance baseline](docs/plans/performance/baseline.md), the [GGUF performance plan](docs/plans/performance/gguf-grouped-int.md) and the [roadmap](docs/plans/README.md).
+Speed claims in this repository come from paired release runs on the same hardware, configuration and workload, with raw samples kept. This README does not quote a headline number. Current measurements and open gaps are in the [performance baseline](docs/plans/performance/baseline.md), the [GGUF performance plan](docs/plans/performance/gguf-grouped-int.md), the [EmbeddingGemma 2 performance report](docs/plans/performance/embedding-gemma2.md) and the [roadmap](docs/plans/README.md).
 
 ## Limits
 
 - Model coverage is the architectures listed above.
-- GGUF runs on CUDA only and covers the Qwen3-VL, Inkling 2 and EmbeddingGemma 2 architectures. Q2_K, Q3_K, IQ-family types and quantized (Q8_0/Q4_0) KV are not supported.
+- Decoder GGUF runs on CUDA only (Qwen3-VL and Inkling 2); EmbeddingGemma 2 GGUF text runs on both CUDA and Metal (and CUDA image+text with a sibling `mmproj-*.gguf`). Q2_K, Q3_K, IQ-family types and quantized (Q8_0/Q4_0) KV are not supported.
 - Quantized GGUF prompt processing and decode are still slower than llama.cpp on the same file.
 - Inkling 2 serves text on CUDA only: its vision tower and MTP draft are not wired yet, and its operator kernels ship PTX for compute capability 12.0 only. Its reply envelope does not support a required or named `tool_choice`; automatic tool calls and reasoning are parsed.
-- EmbeddingGemma 2 CUDA encoder kernels ship portable `sm_80+` PTX (Ampere, Ada, Hopper, Blackwell); text and image+text embeddings are supported on Hugging Face checkpoints and GGUF checkpoints paired with a sibling `mmproj-*.gguf` (text-only on Metal and standalone GGUF; audio/video towers are not wired yet).
+- EmbeddingGemma 2 CUDA encoder kernels ship portable `sm_80+` PTX (Ampere, Ada, Hopper, Blackwell) with load-time autotuning across all encoder and vision operator families and hardware-derived concurrency; text and image+text embeddings are supported on Hugging Face checkpoints and GGUF checkpoints paired with a sibling `mmproj-*.gguf` (text-only on Metal and standalone GGUF; audio/video towers are not wired yet).
 - Media requests do not use prefix reuse or speculative decoding, and one prompt carries one media modality.
 - CUDA kernels depend on the cuTile JIT toolchain; ahead-of-time coverage is in progress.
 - No CPU execution backend.
