@@ -1,5 +1,6 @@
 //! Paired graph measurements on loaded model weights, isolated from model adapters.
 pub mod attention;
+pub mod encoder;
 pub mod fp8_gemm;
 pub mod gated_norm;
 pub mod greedy;

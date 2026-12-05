@@ -8,10 +8,12 @@ use super::encoder_vision::{EncoderVisionWeights, VisionImage, VisionWorkspace};
 use crate::device::cublaslt::{gemm_bf16, gemm_bf16_out};
 use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error};
 use crate::loading::floats;
+use crate::tuning::encoder::{EncoderKernelPlan, Shape};
 use infer_core::{Error, Result, StateId};
 use infer_cuda_kernels::contract::{
-    ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec, EncoderPoolMode,
-    EncoderQkvBuffers, EncoderQkvNormRope, Kernels,
+    ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec, EncoderAttentionTile,
+    EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode, EncoderQkvBuffers,
+    EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps, Kernels,
 };
 use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{
@@ -19,7 +21,7 @@ use infer_ir::{
     OutputReadout, PleEncoder, Pooling, TaskOutput, Topology,
 };
 use infer_models::{DeviceWeight, QuantizedPackage, TensorDtype};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Bytes per BF16 element.
@@ -32,6 +34,10 @@ const MIN_WORKSPACE_BATCH: usize = 64;
 const MAX_WEIGHT_READ_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Scaling factor for norms without a pre-scale multiplier.
 const UNIT_PRE_SCALE: f32 = 1.0;
+/// Hidden-width BF16 activation buffers allocated per token (`h`, `normed`, `proj`).
+const HIDDEN_ACTIVATION_BUFFERS: usize = 3;
+/// Intermediate-width BF16 activation buffers per token (`gate_up` 2x + `mlp_mid` 1x).
+const MLP_ACTIVATION_BUFFERS: usize = 3;
 
 /// Optional per-layer embedding (PLE) sub-block weights for one encoder layer.
 struct LayerPle {
@@ -46,6 +52,19 @@ struct PleProjection {
     proj_norm: Allocation<bf16>,
 }
 
+/// Pre-resolved hardware-optimal text kernel choices stored directly on [`EncoderWeights`].
+#[derive(Clone, Copy, Default)]
+struct EncoderTextTuning {
+    rmsnorm_hidden: EncoderNormVariant,
+    rmsnorm_ple: EncoderNormVariant,
+    post_norm_residual: EncoderNormVariant,
+    post_norm_res_rmsnorm: EncoderNormVariant,
+    gelu_threads: EncoderBlockThreads,
+    ple_mul_threads: EncoderBlockThreads,
+    embed_threads: EncoderBlockThreads,
+    pool_threads: EncoderBlockThreads,
+}
+
 /// One encoder layer's resident BF16 weights and geometry.
 struct EncoderLayer {
     q_heads: usize,
@@ -54,6 +73,8 @@ struct EncoderLayer {
     window: usize,
     theta: f32,
     scale: f32,
+    attn_tile: EncoderAttentionTile,
+    qkv_variant: EncoderQkvVariant,
     input_ln: Allocation<bf16>,
     w_qkv: Allocation<bf16>,
     q_norm: Allocation<bf16>,
@@ -87,6 +108,7 @@ pub struct EncoderWeights {
     final_norm: Allocation<bf16>,
     embedding_proj: Allocation<bf16>,
     vision: Option<EncoderVisionWeights>,
+    tuning: EncoderTextTuning,
 }
 
 /// Lightweight host-side state for one encoder request slot.
@@ -101,6 +123,123 @@ impl EncoderWeights {
     #[must_use]
     pub const fn has_vision(&self) -> bool {
         self.vision.is_some()
+    }
+
+    /// Peak BF16 + index activation workspace bytes required per packed token across all encoder
+    /// scratch buffers, used to derive hardware concurrency limits from device memory budgets.
+    #[must_use]
+    pub const fn activation_bytes_per_token(&self) -> usize {
+        let bf16_elems = self.hidden_size.saturating_mul(HIDDEN_ACTIVATION_BUFFERS)
+            + self.layers.len().saturating_mul(self.ple_dim)
+            + self.max_qkv_width
+            + self.max_q_width.saturating_mul(2)
+            + self.max_kv_width.saturating_mul(2)
+            + self
+                .intermediate_size
+                .saturating_mul(MLP_ACTIVATION_BUFFERS)
+            + self.ple_dim;
+        bf16_elems
+            .saturating_mul(BF16_BYTES)
+            .saturating_add(2 * size_of::<u32>())
+    }
+
+    /// Collect all distinct operator shapes executed by this encoder (and optional vision tower)
+    /// for load-time hardware autotuning.
+    pub(crate) fn tuning_shapes(&self) -> BTreeSet<Shape> {
+        let mut shapes = BTreeSet::new();
+        shapes.insert(Shape::EmbedScale {
+            hidden: self.hidden_size,
+        });
+        shapes.insert(Shape::RmsNorm {
+            dim: self.hidden_size,
+        });
+        shapes.insert(Shape::PostNormResidual {
+            dim: self.hidden_size,
+        });
+        shapes.insert(Shape::PostNormResRmsNorm {
+            dim: self.hidden_size,
+        });
+        shapes.insert(Shape::GeluTanhMul {
+            inter: self.intermediate_size,
+        });
+        shapes.insert(Shape::Pool {
+            hidden: self.hidden_size,
+        });
+        if self.ple.is_some() && self.ple_dim > 0 {
+            shapes.insert(Shape::RmsNorm { dim: self.ple_dim });
+            shapes.insert(Shape::PleGateMul {
+                num_layers: self.layers.len(),
+                hidden: self.ple_dim,
+            });
+        }
+        for layer in &self.layers {
+            shapes.insert(Shape::Attention {
+                q_heads: layer.q_heads,
+                kv_heads: layer.kv_heads,
+                head_dim: layer.head_dim,
+                window: layer.window,
+            });
+            shapes.insert(Shape::QkvNormRope {
+                q_heads: layer.q_heads,
+                kv_heads: layer.kv_heads,
+                head_dim: layer.head_dim,
+            });
+        }
+        if let Some(vision) = &self.vision {
+            vision.collect_tuning_shapes(&mut shapes);
+        }
+        shapes
+    }
+
+    /// Apply hardware-resolved kernel choices from `plan` onto every text and vision operator.
+    pub(crate) fn apply_kernel_plan(&mut self, plan: &EncoderKernelPlan) {
+        self.tuning.rmsnorm_hidden = plan
+            .rmsnorm
+            .get(&self.hidden_size)
+            .copied()
+            .unwrap_or_default();
+        self.tuning.rmsnorm_ple = plan
+            .rmsnorm
+            .get(&self.ple_dim)
+            .copied()
+            .unwrap_or(self.tuning.rmsnorm_hidden);
+        self.tuning.post_norm_residual = plan
+            .post_norm_residual
+            .get(&self.hidden_size)
+            .copied()
+            .unwrap_or_default();
+        self.tuning.post_norm_res_rmsnorm = plan
+            .post_norm_res_rmsnorm
+            .get(&self.hidden_size)
+            .copied()
+            .unwrap_or_default();
+        self.tuning.gelu_threads = plan
+            .gelu_tanh_mul
+            .get(&self.intermediate_size)
+            .copied()
+            .unwrap_or_default();
+        self.tuning.ple_mul_threads = plan
+            .ple_gate_mul
+            .get(&(self.layers.len(), self.ple_dim))
+            .copied()
+            .unwrap_or_default();
+        self.tuning.embed_threads = plan.embed_scale;
+        self.tuning.pool_threads = plan.pool;
+        for layer in &mut self.layers {
+            layer.attn_tile = plan
+                .attention
+                .get(&(layer.q_heads, layer.kv_heads, layer.head_dim, layer.window))
+                .copied()
+                .unwrap_or_default();
+            layer.qkv_variant = plan
+                .qkv_norm_rope
+                .get(&(layer.q_heads, layer.kv_heads, layer.head_dim))
+                .copied()
+                .unwrap_or_default();
+        }
+        if let Some(vision) = &mut self.vision {
+            vision.apply_kernel_plan(plan);
+        }
     }
 
     /// Load and fuse a `Topology::PleEncoder` checkpoint into resident BF16 device tensors.
@@ -169,6 +308,7 @@ impl EncoderWeights {
             final_norm,
             embedding_proj,
             vision,
+            tuning: EncoderTextTuning::default(),
         })
     }
 }
@@ -241,6 +381,8 @@ fn load_layer(
         window: sliding_window.unwrap_or(0),
         theta,
         scale: topology.attention_scale,
+        attn_tile: EncoderAttentionTile::default(),
+        qkv_variant: EncoderQkvVariant::default(),
         input_ln: upload_bf16(device, package, &format!("{prefix}.input_layernorm.weight"))?,
         w_qkv,
         q_norm: upload_bf16(
@@ -613,7 +755,7 @@ impl EncoderRunner {
             w.embed_tokens.operand(),
             ws.tokens_dev.operand().slice(0..total_tokens)?,
             (total_tokens, hidden, w.vocab_size),
-            w.embed_scale,
+            (w.embed_scale, w.tuning.embed_threads),
         )?;
         scatter_task_media(
             &self.device,
@@ -642,7 +784,7 @@ impl EncoderRunner {
                 ws.ple_all.operand().slice(0..total_tokens * ple_total)?,
                 ple.proj_norm.operand(),
                 (total_tokens * num_layers, w.ple_dim),
-                (w.ple_scale, w.rms_eps),
+                (w.ple_scale, w.rms_eps, w.tuning.rmsnorm_ple),
             )?;
         }
         // 3. Initial input RMSNorm for layer 0 (or final norm when 0 layers), then 24 layers
@@ -657,7 +799,7 @@ impl EncoderRunner {
             ws.h.operand().slice(0..total_tokens * hidden)?,
             first_norm.operand(),
             (total_tokens, hidden),
-            (UNIT_PRE_SCALE, w.rms_eps),
+            (UNIT_PRE_SCALE, w.rms_eps, w.tuning.rmsnorm_hidden),
         )?;
         for (layer_idx, layer) in w.layers.iter().enumerate() {
             let next_norm = w
@@ -715,7 +857,7 @@ fn enqueue_pool_and_project(
             ws.normed.operand().slice(0..total_tokens * hidden)?,
             ws.cu_seqlens_dev.operand().slice(0..batch_size + 1)?,
             (total_tokens, batch_size, hidden),
-            mode,
+            (mode, w.tuning.pool_threads),
         )?;
         gemm_bf16(
             device,
@@ -874,6 +1016,8 @@ fn run_attention_subblock(
             head_dim: layer.head_dim,
             theta: layer.theta,
             eps: w.rms_eps,
+            variant: layer.qkv_variant,
+            vision_warps: EncoderVisionRopeWarps::default(),
         },
     )?;
     kernels.encoder.bidirectional_attention(
@@ -895,6 +1039,7 @@ fn run_attention_subblock(
             head_dim: layer.head_dim,
             window: layer.window,
             scale: layer.scale,
+            tile: layer.attn_tile,
         },
     )?;
     gemm_bf16_out(
@@ -914,7 +1059,7 @@ fn run_attention_subblock(
         (layer.post_attn_ln.operand(), layer.pre_ff_ln.operand()),
         None,
         (rows, hidden),
-        w.rms_eps,
+        (w.rms_eps, w.tuning.post_norm_res_rmsnorm),
     )
 }
 
@@ -947,6 +1092,7 @@ fn run_ffn_subblock(
         ws.mlp_mid.operand().slice(0..rows * inter)?,
         ws.gate_up.operand().slice(0..rows * 2 * inter)?,
         (rows, inter),
+        w.tuning.gelu_threads,
     )?;
     gemm_bf16_out(
         device,
@@ -966,7 +1112,7 @@ fn run_ffn_subblock(
             (layer.post_ff_ln.operand(), next_norm.operand()),
             layer.layer_scalar.as_ref().map(Allocation::operand),
             (rows, hidden),
-            w.rms_eps,
+            (w.rms_eps, w.tuning.post_norm_res_rmsnorm),
         )
     } else {
         kernels.encoder.post_norm_residual(
@@ -978,7 +1124,7 @@ fn run_ffn_subblock(
             ),
             None,
             (rows, hidden),
-            w.rms_eps,
+            (w.rms_eps, w.tuning.post_norm_residual),
         )
     }
 }
@@ -1015,6 +1161,7 @@ fn run_ple_subblock(
             .operand()
             .slice(0..rows * w.layers.len() * w.ple_dim)?,
         (rows, w.layers.len(), layer_idx, w.ple_dim),
+        w.tuning.ple_mul_threads,
     )?;
     gemm_bf16_out(
         device,
@@ -1033,7 +1180,7 @@ fn run_ple_subblock(
         (ple.post_ple_ln.operand(), next_norm.operand()),
         layer.layer_scalar.as_ref().map(Allocation::operand),
         (rows, hidden),
-        w.rms_eps,
+        (w.rms_eps, w.tuning.post_norm_res_rmsnorm),
     )
 }
 

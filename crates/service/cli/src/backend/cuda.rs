@@ -16,9 +16,6 @@ use super::speculation;
 use crate::support::human_bytes;
 use std::time::Instant;
 
-/// Default concurrent request slots for KV-free bidirectional encoder models.
-const DEFAULT_ENCODER_MAX_SEQS: usize = 256;
-
 pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<SelectedBackend> {
     let mut automatic_fast = false;
     let result = load_once(path, memory_bytes, selection, &mut automatic_fast);
@@ -105,7 +102,7 @@ fn load_once(
         return Err(load_failure(&error, budget, selection));
     };
     let device_states = if loaded.is_encoder() {
-        DEFAULT_ENCODER_MAX_SEQS
+        loaded.encoder_concurrency_bound(state_budget)?
     } else {
         loaded.profile().resident_states()
     };

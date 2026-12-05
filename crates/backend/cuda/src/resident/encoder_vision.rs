@@ -7,14 +7,17 @@
 use crate::device::cublaslt::gemm_bf16_out;
 use crate::device::{CudaDevice, PinnedUpload, device_error};
 use crate::loading::floats;
+use crate::tuning::encoder::{EncoderKernelPlan, Shape};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec,
-    EncoderQkvBuffers, EncoderQkvNormRope, Kernels,
+    EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant, EncoderQkvBuffers,
+    EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps, Kernels,
 };
 use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::PleVision;
 use infer_models::{QuantizedPackage, TensorDtype};
+use std::collections::BTreeSet;
 
 /// Bytes per BF16 element.
 const BF16_BYTES: usize = size_of::<u16>();
@@ -190,6 +193,19 @@ impl VisionWorkspace {
     }
 }
 
+/// Pre-resolved hardware-optimal kernel choices for the vision tower (zero runtime lookup).
+#[derive(Clone, Copy, Default)]
+struct VisionKernelChoices {
+    attn_tile: EncoderAttentionTile,
+    qkv_warps: EncoderVisionRopeWarps,
+    rmsnorm: EncoderNormVariant,
+    post_norm_residual: EncoderNormVariant,
+    post_norm_res_rmsnorm: EncoderNormVariant,
+    gelu_threads: EncoderBlockThreads,
+    add_pos_threads: EncoderBlockThreads,
+    scatter_threads: EncoderBlockThreads,
+}
+
 /// Resident BF16 vision tower weights for a multimodal encoder.
 pub(super) struct EncoderVisionWeights {
     cfg: PleVision,
@@ -198,6 +214,7 @@ pub(super) struct EncoderVisionWeights {
     pos_table: Allocation<bf16>,
     layers: Vec<VisionLayer>,
     embed_proj: Allocation<bf16>,
+    tuning: VisionKernelChoices,
 }
 
 impl EncoderVisionWeights {
@@ -242,7 +259,74 @@ impl EncoderVisionWeights {
             pos_table,
             layers,
             embed_proj,
+            tuning: VisionKernelChoices::default(),
         }))
+    }
+
+    /// Collect all distinct vision kernel shapes required by this vision tower for load-time tuning.
+    pub(super) fn collect_tuning_shapes(&self, shapes: &mut BTreeSet<Shape>) {
+        let cfg = &self.cfg;
+        shapes.insert(Shape::Attention {
+            q_heads: cfg.num_heads,
+            kv_heads: cfg.num_heads,
+            head_dim: cfg.head_dim,
+            window: 0,
+        });
+        shapes.insert(Shape::VisionQkvRope2d {
+            heads: cfg.num_heads,
+            head_dim: cfg.head_dim,
+        });
+        shapes.insert(Shape::RmsNorm {
+            dim: cfg.hidden_size,
+        });
+        shapes.insert(Shape::PostNormResidual {
+            dim: cfg.hidden_size,
+        });
+        shapes.insert(Shape::PostNormResRmsNorm {
+            dim: cfg.hidden_size,
+        });
+        shapes.insert(Shape::GeluTanhMul {
+            inter: cfg.intermediate_size,
+        });
+        shapes.insert(Shape::VisionAddPos {
+            hidden: cfg.hidden_size,
+        });
+        shapes.insert(Shape::ScatterRows {
+            hidden: self.text_hidden,
+        });
+    }
+
+    /// Apply hardware-resolved kernel choices from `plan` onto this vision tower.
+    pub(super) fn apply_kernel_plan(&mut self, plan: &EncoderKernelPlan) {
+        let cfg = &self.cfg;
+        self.tuning.attn_tile = plan
+            .attention
+            .get(&(cfg.num_heads, cfg.num_heads, cfg.head_dim, 0))
+            .copied()
+            .unwrap_or_default();
+        self.tuning.qkv_warps = plan.vision_qkv_warps;
+        self.tuning.rmsnorm = plan
+            .rmsnorm
+            .get(&cfg.hidden_size)
+            .copied()
+            .unwrap_or_default();
+        self.tuning.post_norm_residual = plan
+            .post_norm_residual
+            .get(&cfg.hidden_size)
+            .copied()
+            .unwrap_or_default();
+        self.tuning.post_norm_res_rmsnorm = plan
+            .post_norm_res_rmsnorm
+            .get(&cfg.hidden_size)
+            .copied()
+            .unwrap_or_default();
+        self.tuning.gelu_threads = plan
+            .gelu_tanh_mul
+            .get(&cfg.intermediate_size)
+            .copied()
+            .unwrap_or_default();
+        self.tuning.add_pos_threads = plan.vision_add_pos;
+        self.tuning.scatter_threads = plan.scatter_rows;
     }
 
     /// Encode all images in a step as one varlen `ViT` batch and scatter their BF16 embeddings
@@ -292,6 +376,7 @@ impl EncoderVisionWeights {
                 .operand()
                 .slice(0..total_patches * COORDS_PER_PATCH)?,
             (total_patches, hidden, cfg.position_embedding_size),
+            self.tuning.add_pos_threads,
         )?;
         if let Some(first) = self.layers.first() {
             kernels.encoder.rmsnorm(
@@ -300,7 +385,7 @@ impl EncoderVisionWeights {
                 ws.h.operand().slice(0..total_patches * hidden)?,
                 first.input_ln.operand(),
                 (total_patches, hidden),
-                (UNIT_PRE_SCALE, cfg.rms_norm_eps),
+                (UNIT_PRE_SCALE, cfg.rms_norm_eps, self.tuning.rmsnorm),
             )?;
         }
         for (idx, layer) in self.layers.iter().enumerate() {
@@ -312,6 +397,7 @@ impl EncoderVisionWeights {
                 cfg,
                 layer,
                 next_ln,
+                self.tuning,
                 ws,
                 (total_patches, total_tiles, images.len()),
             )?;
@@ -374,6 +460,7 @@ impl EncoderVisionWeights {
                     .operand()
                     .slice(off..off + layout.soft_tokens * self.text_hidden)?,
                 (layout.dst_row, layout.soft_tokens, self.text_hidden),
+                self.tuning.scatter_threads,
             )?;
         }
         Ok(())
@@ -477,7 +564,7 @@ fn pack_and_upload(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Batched vision layer dispatch takes device, kernels, stream, geometry, layer weights, next layer norm, workspace, and batch extents"
+    reason = "Batched vision layer dispatch takes device, kernels, stream, geometry, layer weights, next layer norm, tuned choices, workspace, and batch extents"
 )]
 fn run_vision_layer(
     device: &CudaDevice,
@@ -486,6 +573,7 @@ fn run_vision_layer(
     cfg: &PleVision,
     layer: &VisionLayer,
     next_ln: Option<&Allocation<bf16>>,
+    tuning: VisionKernelChoices,
     ws: &VisionWorkspace,
     (total_patches, total_tiles, num_images): (usize, usize, usize),
 ) -> Result<()> {
@@ -529,6 +617,8 @@ fn run_vision_layer(
             head_dim: cfg.head_dim,
             theta,
             eps: cfg.rms_norm_eps,
+            variant: EncoderQkvVariant::default(),
+            vision_warps: tuning.qkv_warps,
         },
     )?;
     kernels.encoder.bidirectional_attention(
@@ -550,6 +640,7 @@ fn run_vision_layer(
             head_dim: cfg.head_dim,
             window: 0,
             scale: VISION_ATTN_SCALE,
+            tile: tuning.attn_tile,
         },
     )?;
     gemm_bf16_out(
@@ -566,6 +657,7 @@ fn run_vision_layer(
         cfg,
         layer,
         next_ln,
+        tuning,
         ws,
         total_patches,
     )
@@ -573,7 +665,7 @@ fn run_vision_layer(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Vision FFN dispatch takes device, kernels, stream, geometry, layer weights, optional next input norm, workspace, and patch count"
+    reason = "Vision FFN dispatch takes device, kernels, stream, geometry, layer weights, optional next input norm, tuned choices, workspace, and patch count"
 )]
 fn run_vision_ffn(
     device: &CudaDevice,
@@ -582,6 +674,7 @@ fn run_vision_ffn(
     cfg: &PleVision,
     layer: &VisionLayer,
     next_ln: Option<&Allocation<bf16>>,
+    tuning: VisionKernelChoices,
     ws: &VisionWorkspace,
     total_patches: usize,
 ) -> Result<()> {
@@ -597,7 +690,7 @@ fn run_vision_ffn(
         (layer.post_attn_ln.operand(), layer.pre_ff_ln.operand()),
         None,
         (total_patches, hidden),
-        cfg.rms_norm_eps,
+        (cfg.rms_norm_eps, tuning.post_norm_res_rmsnorm),
     )?;
     gemm_bf16_out(
         device,
@@ -611,6 +704,7 @@ fn run_vision_ffn(
         ws.mlp_mid.operand().slice(0..total_patches * inter)?,
         ws.gate_up.operand().slice(0..total_patches * 2 * inter)?,
         (total_patches, inter),
+        tuning.gelu_threads,
     )?;
     gemm_bf16_out(
         device,
@@ -630,7 +724,7 @@ fn run_vision_ffn(
             (layer.post_ff_ln.operand(), next_input_ln.operand()),
             None,
             (total_patches, hidden),
-            cfg.rms_norm_eps,
+            (cfg.rms_norm_eps, tuning.post_norm_res_rmsnorm),
         )
     } else {
         kernels.encoder.post_norm_residual(
@@ -642,7 +736,7 @@ fn run_vision_ffn(
             ),
             None,
             (total_patches, hidden),
-            cfg.rms_norm_eps,
+            (cfg.rms_norm_eps, tuning.post_norm_residual),
         )
     }
 }

@@ -7,8 +7,9 @@
 use crate::device::{CudaDevice, device_error};
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
-    ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec, EncoderPoolMode,
-    EncoderQkvBuffers, EncoderQkvNormRope,
+    ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec, EncoderAttentionTile,
+    EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode, EncoderQkvBuffers,
+    EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps,
 };
 use infer_cuda_kernels::runtime::bf16;
 
@@ -157,35 +158,49 @@ fn check_bidir_attention_case(
     let seq_idx_dev = rt.upload(work_seq).map_err(device_error)?;
     let qtile_idx_dev = rt.upload(work_qtile).map_err(device_error)?;
 
-    kernels.encoder.bidirectional_attention(
-        stream,
-        EncoderAttentionBuffers {
-            out: out_dev.operand(),
-            q: q_dev.operand(),
-            k: k_dev.operand(),
-            v: v_dev.operand(),
-            cu_seqlens: cu_dev.operand(),
-            work_seq: seq_idx_dev.operand(),
-            work_qtile: qtile_idx_dev.operand(),
-        },
-        EncoderAttentionSpec {
-            rows: total,
-            num_tiles,
-            q_heads,
-            kv_heads,
-            head_dim,
-            window,
-            scale,
-        },
-    )?;
-    rt.synchronize().map_err(device_error)?;
-    let got = from_bf16(&rt.read(&out_dev).map_err(device_error)?);
-    assert_close(
-        &format!("bidir_attn d={head_dim} win={window}"),
-        &got,
-        &expected,
-        2e-2,
-    );
+    let mut wide_bits = Vec::new();
+    for tile in [EncoderAttentionTile::Wide, EncoderAttentionTile::Compact] {
+        kernels.encoder.bidirectional_attention(
+            stream,
+            EncoderAttentionBuffers {
+                out: out_dev.operand(),
+                q: q_dev.operand(),
+                k: k_dev.operand(),
+                v: v_dev.operand(),
+                cu_seqlens: cu_dev.operand(),
+                work_seq: seq_idx_dev.operand(),
+                work_qtile: qtile_idx_dev.operand(),
+            },
+            EncoderAttentionSpec {
+                rows: total,
+                num_tiles,
+                q_heads,
+                kv_heads,
+                head_dim,
+                window,
+                scale,
+                tile,
+            },
+        )?;
+        rt.synchronize().map_err(device_error)?;
+        let raw = rt.read(&out_dev).map_err(device_error)?;
+        let got = from_bf16(&raw);
+        assert_close(
+            &format!("bidir_attn d={head_dim} win={window} tile={tile:?}"),
+            &got,
+            &expected,
+            2e-2,
+        );
+        if tile == EncoderAttentionTile::Wide {
+            wide_bits = raw.iter().map(|v| v.to_bits()).collect();
+        } else {
+            let compact_bits: Vec<u16> = raw.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                compact_bits, wide_bits,
+                "Compact tile must be bit-for-bit identical to Wide for d={head_dim} win={window}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -193,39 +208,29 @@ fn check_bidir_attention_case(
 #[ignore = "requires CUDA hardware"]
 fn encoder_bidir_attention_d256_sliding_and_d512_full_match_reference() -> Result<()> {
     let device = CudaDevice::new(0)?;
-    // Ragged multi-sequence batch verifies zero cross-sequence leakage, multi-tile BR=64/BC=32,
-    // both unmasked fast paths and sliding |q-k| <= window.
+    // Ragged multi-sequence batch verifies zero cross-sequence leakage, multi-tile BR=64/32/16,
+    // both unmasked fast paths and sliding |q-k| <= window, plus bitwise Wide == Compact equality.
+    check_bidir_attention_case(&device, &[5, 73, 137], (4, 4, 64, 0), 1.0)?;
     check_bidir_attention_case(&device, &[5, 73, 137], (4, 2, 256, 40), 1.0)?;
     check_bidir_attention_case(&device, &[5, 73, 137], (4, 2, 256, 0), 1.0)?;
     check_bidir_attention_case(&device, &[5, 73, 137], (4, 1, 512, 0), 1.0)?;
     Ok(())
 }
 
-#[test]
-#[ignore = "requires CUDA hardware"]
-fn encoder_norm_activation_and_pool_kernels_match_reference() -> Result<()> {
-    let device = CudaDevice::new(0)?;
+fn bits_vec(values: &[bf16]) -> Vec<u16> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
+fn check_rmsnorm_variants(device: &CudaDevice, rows: usize, dim: usize) -> Result<()> {
     let rt = device.runtime();
     let stream = device.tile().stream_id();
     let kernels = device.kernels();
-
-    // 1. RMSNorm (dim=512 fast path with pre_scale)
-    let (rows, dim, eps, pre_scale) = (7usize, 512usize, 1e-6f32, 0.044_194_174f32);
+    let (eps, pre_scale) = (1e-6f32, 0.044_194_174f32);
     let x_host = pattern(rows * dim, 5, 0.05);
     let w_host = pattern(dim, 6, 0.02);
     let x_dev = rt.upload(to_bf16(&x_host)).map_err(device_error)?;
     let w_dev = rt.upload(to_bf16(&w_host)).map_err(device_error)?;
     let out_dev = rt.zeros::<bf16>(rows * dim).map_err(device_error)?;
-    kernels.encoder.rmsnorm(
-        stream,
-        out_dev.operand(),
-        x_dev.operand(),
-        w_dev.operand(),
-        (rows, dim),
-        (pre_scale, eps),
-    )?;
-    rt.synchronize().map_err(device_error)?;
-    let got_norm = from_bf16(&rt.read(&out_dev).map_err(device_error)?);
     let mut ref_norm = vec![0.0f32; rows * dim];
     for r in 0..rows {
         let row = &x_host[r * dim..(r + 1) * dim];
@@ -239,18 +244,56 @@ fn encoder_norm_activation_and_pool_kernels_match_reference() -> Result<()> {
                 (f64::from(row[c]) * f64::from(pre_scale) * inv * f64::from(w_host[c])) as f32;
         }
     }
-    assert_close("rmsnorm", &got_norm, &ref_norm, 2e-2);
+    let mut v128_bits = Vec::new();
+    for variant in [
+        EncoderNormVariant::Block256,
+        EncoderNormVariant::Block128Vec,
+        EncoderNormVariant::Paired256Vec,
+    ] {
+        kernels.encoder.rmsnorm(
+            stream,
+            out_dev.operand(),
+            x_dev.operand(),
+            w_dev.operand(),
+            (rows, dim),
+            (pre_scale, eps, variant),
+        )?;
+        rt.synchronize().map_err(device_error)?;
+        let raw = rt.read(&out_dev).map_err(device_error)?;
+        assert_close(
+            &format!("rmsnorm {variant:?}"),
+            &from_bf16(&raw),
+            &ref_norm,
+            2e-2,
+        );
+        if variant == EncoderNormVariant::Block128Vec {
+            v128_bits = bits_vec(&raw);
+        } else if variant == EncoderNormVariant::Paired256Vec {
+            assert_eq!(
+                bits_vec(&raw),
+                v128_bits,
+                "Paired256Vec must match Block128Vec bit-for-bit"
+            );
+        }
+    }
+    Ok(())
+}
 
-    // 2. GELU-tanh * up
+#[test]
+#[ignore = "requires CUDA hardware"]
+fn encoder_norm_activation_and_pool_kernels_match_reference() -> Result<()> {
+    let device = CudaDevice::new(0)?;
+    let rt = device.runtime();
+    let stream = device.tile().stream_id();
+    let kernels = device.kernels();
+    let (rows, dim) = (7usize, 512usize);
+
+    check_rmsnorm_variants(&device, rows, dim)?;
+
     let inter = 128usize;
     let gu_host = pattern(rows * 2 * inter, 7, 0.05);
     let gu_dev = rt.upload(to_bf16(&gu_host)).map_err(device_error)?;
     let gelu_dev = rt.zeros::<bf16>(rows * inter).map_err(device_error)?;
-    kernels
-        .encoder
-        .gelu_tanh_mul(stream, gelu_dev.operand(), gu_dev.operand(), (rows, inter))?;
-    rt.synchronize().map_err(device_error)?;
-    let got_gelu = from_bf16(&rt.read(&gelu_dev).map_err(device_error)?);
     let mut ref_gelu = vec![0.0f32; rows * inter];
     for r in 0..rows {
         for c in 0..inter {
@@ -259,21 +302,42 @@ fn encoder_norm_activation_and_pool_kernels_match_reference() -> Result<()> {
             ref_gelu[r * inter + c] = (ref_gelu_tanh(g) * u) as f32;
         }
     }
-    assert_close("gelu_tanh_mul", &got_gelu, &ref_gelu, 2e-2);
+    let mut base_gelu_bits = Vec::new();
+    for threads in [
+        EncoderBlockThreads::Threads256,
+        EncoderBlockThreads::Threads128,
+        EncoderBlockThreads::Threads512,
+    ] {
+        kernels.encoder.gelu_tanh_mul(
+            stream,
+            gelu_dev.operand(),
+            gu_dev.operand(),
+            (rows, inter),
+            threads,
+        )?;
+        rt.synchronize().map_err(device_error)?;
+        let raw = rt.read(&gelu_dev).map_err(device_error)?;
+        assert_close(
+            &format!("gelu_tanh_mul {threads:?}"),
+            &from_bf16(&raw),
+            &ref_gelu,
+            2e-2,
+        );
+        let bits = bits_vec(&raw);
+        if threads == EncoderBlockThreads::Threads256 {
+            base_gelu_bits = bits;
+        } else {
+            assert_eq!(
+                bits, base_gelu_bits,
+                "gelu_tanh_mul {threads:?} bit mismatch"
+            );
+        }
+    }
 
-    // 3. Mean pooling on ragged [2, 5] batch
+    let x_host = pattern(rows * dim, 5, 0.05);
+    let x_dev = rt.upload(to_bf16(&x_host)).map_err(device_error)?;
     let cu_dev = rt.upload(vec![0u32, 2, 7]).map_err(device_error)?;
     let pool_dev = rt.zeros::<bf16>(2 * dim).map_err(device_error)?;
-    kernels.encoder.pool(
-        stream,
-        pool_dev.operand(),
-        x_dev.operand(),
-        cu_dev.operand(),
-        (rows, 2, dim),
-        EncoderPoolMode::Mean,
-    )?;
-    rt.synchronize().map_err(device_error)?;
-    let got_pool = from_bf16(&rt.read(&pool_dev).map_err(device_error)?);
     let mut ref_pool = vec![0.0f32; 2 * dim];
     for (s, (start, end)) in [(0usize, 2usize), (2, 7)].into_iter().enumerate() {
         for c in 0..dim {
@@ -281,8 +345,80 @@ fn encoder_norm_activation_and_pool_kernels_match_reference() -> Result<()> {
             ref_pool[s * dim + c] = (sum / (end - start) as f64) as f32;
         }
     }
-    assert_close("pool_mean", &got_pool, &ref_pool, 2e-2);
+    for threads in [
+        EncoderBlockThreads::Threads256,
+        EncoderBlockThreads::Threads128,
+        EncoderBlockThreads::Threads512,
+    ] {
+        kernels.encoder.pool(
+            stream,
+            pool_dev.operand(),
+            x_dev.operand(),
+            cu_dev.operand(),
+            (rows, 2, dim),
+            (EncoderPoolMode::Mean, threads),
+        )?;
+        rt.synchronize().map_err(device_error)?;
+        let got_pool = from_bf16(&rt.read(&pool_dev).map_err(device_error)?);
+        assert_close(
+            &format!("pool_mean {threads:?}"),
+            &got_pool,
+            &ref_pool,
+            2e-2,
+        );
+    }
     Ok(())
+}
+
+fn ref_qkv_norm_rope(
+    qkv_host: &[f32],
+    qn_host: &[f32],
+    kn_host: &[f32],
+    pos_host: &[u32],
+    (rows, q_heads, kv_heads, head_dim): (usize, usize, usize, usize),
+    (theta, eps): (f32, f32),
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let total_heads = q_heads + 2 * kv_heads;
+    let mut ref_q = vec![0.0f32; rows * q_heads * head_dim];
+    let mut ref_k = vec![0.0f32; rows * kv_heads * head_dim];
+    let mut ref_v = vec![0.0f32; rows * kv_heads * head_dim];
+    let half = head_dim / 2;
+    for r in 0..rows {
+        let pos = f64::from(pos_host[r]);
+        for h in 0..total_heads {
+            let src = &qkv_host[(r * total_heads + h) * head_dim..][..head_dim];
+            let sq: f64 = src.iter().map(|&v| f64::from(v).powi(2)).sum();
+            let inv = (sq / head_dim as f64 + f64::from(eps)).sqrt().recip();
+            if h >= q_heads + kv_heads {
+                let vh = h - q_heads - kv_heads;
+                let dst = &mut ref_v[(r * kv_heads + vh) * head_dim..][..head_dim];
+                for (d, &v) in dst.iter_mut().zip(src) {
+                    *d = (f64::from(v) * inv) as f32;
+                }
+            } else {
+                let (w, dst) = if h < q_heads {
+                    (
+                        qn_host,
+                        &mut ref_q[(r * q_heads + h) * head_dim..][..head_dim],
+                    )
+                } else {
+                    (
+                        kn_host,
+                        &mut ref_k[(r * kv_heads + (h - q_heads)) * head_dim..][..head_dim],
+                    )
+                };
+                for j in 0..half {
+                    let x0 = f64::from(src[j]) * inv * f64::from(w[j]);
+                    let x1 = f64::from(src[j + half]) * inv * f64::from(w[j + half]);
+                    let angle = pos / f64::from(theta).powf((2 * j) as f64 / head_dim as f64);
+                    let (sn, cs) = angle.sin_cos();
+                    dst[j] = x1.mul_add(-sn, x0 * cs) as f32;
+                    dst[j + half] = x0.mul_add(sn, x1 * cs) as f32;
+                }
+            }
+        }
+    }
+    (ref_q, ref_k, ref_v)
 }
 
 #[test]
@@ -315,73 +451,53 @@ fn encoder_qkv_norm_rope_matches_reference() -> Result<()> {
         .zeros::<bf16>(rows * kv_heads * head_dim)
         .map_err(device_error)?;
 
-    kernels.encoder.qkv_norm_rope(
-        stream,
-        EncoderQkvBuffers {
-            q_out: q_dev.operand(),
-            k_out: k_dev.operand(),
-            v_out: v_dev.operand(),
-            qkv: qkv_dev.operand(),
-            q_norm: q_norm_dev.operand(),
-            k_norm: k_norm_dev.operand(),
-            pos_ids: pos_dev.operand(),
-        },
-        EncoderQkvNormRope {
-            rows,
-            q_heads,
-            kv_heads,
-            head_dim,
-            theta,
-            eps,
-        },
-    )?;
-    rt.synchronize().map_err(device_error)?;
+    let run = |variant| -> Result<(Vec<bf16>, Vec<bf16>, Vec<bf16>)> {
+        kernels.encoder.qkv_norm_rope(
+            stream,
+            EncoderQkvBuffers {
+                q_out: q_dev.operand(),
+                k_out: k_dev.operand(),
+                v_out: v_dev.operand(),
+                qkv: qkv_dev.operand(),
+                q_norm: q_norm_dev.operand(),
+                k_norm: k_norm_dev.operand(),
+                pos_ids: pos_dev.operand(),
+            },
+            EncoderQkvNormRope {
+                rows,
+                q_heads,
+                kv_heads,
+                head_dim,
+                theta,
+                eps,
+                variant,
+                vision_warps: EncoderVisionRopeWarps::default(),
+            },
+        )?;
+        rt.synchronize().map_err(device_error)?;
+        Ok((
+            rt.read(&q_dev).map_err(device_error)?,
+            rt.read(&k_dev).map_err(device_error)?,
+            rt.read(&v_dev).map_err(device_error)?,
+        ))
+    };
 
-    let got_q = from_bf16(&rt.read(&q_dev).map_err(device_error)?);
-    let got_k = from_bf16(&rt.read(&k_dev).map_err(device_error)?);
-    let got_v = from_bf16(&rt.read(&v_dev).map_err(device_error)?);
+    let (query_raw, key_raw, value_raw) = run(EncoderQkvVariant::RowBlock)?;
+    let (head_query, head_key, head_value) = run(EncoderQkvVariant::HeadBlock)?;
+    assert_eq!(bits_vec(&head_query), bits_vec(&query_raw));
+    assert_eq!(bits_vec(&head_key), bits_vec(&key_raw));
+    assert_eq!(bits_vec(&head_value), bits_vec(&value_raw));
 
-    let mut ref_q = vec![0.0f32; got_q.len()];
-    let mut ref_k = vec![0.0f32; got_k.len()];
-    let mut ref_v = vec![0.0f32; got_v.len()];
-    let half = head_dim / 2;
-    for r in 0..rows {
-        let pos = f64::from(pos_host[r]);
-        for h in 0..total_heads {
-            let src = &qkv_host[(r * total_heads + h) * head_dim..][..head_dim];
-            let sq: f64 = src.iter().map(|&v| f64::from(v).powi(2)).sum();
-            let inv = (sq / head_dim as f64 + f64::from(eps)).sqrt().recip();
-            if h >= q_heads + kv_heads {
-                let vh = h - q_heads - kv_heads;
-                let dst = &mut ref_v[(r * kv_heads + vh) * head_dim..][..head_dim];
-                for (d, &v) in dst.iter_mut().zip(src) {
-                    *d = (f64::from(v) * inv) as f32;
-                }
-            } else {
-                let (w, dst) = if h < q_heads {
-                    (
-                        &qn_host,
-                        &mut ref_q[(r * q_heads + h) * head_dim..][..head_dim],
-                    )
-                } else {
-                    (
-                        &kn_host,
-                        &mut ref_k[(r * kv_heads + (h - q_heads)) * head_dim..][..head_dim],
-                    )
-                };
-                for j in 0..half {
-                    let x0 = f64::from(src[j]) * inv * f64::from(w[j]);
-                    let x1 = f64::from(src[j + half]) * inv * f64::from(w[j + half]);
-                    let angle = pos / f64::from(theta).powf((2 * j) as f64 / head_dim as f64);
-                    let (sn, cs) = angle.sin_cos();
-                    dst[j] = x1.mul_add(-sn, x0 * cs) as f32;
-                    dst[j + half] = x0.mul_add(sn, x1 * cs) as f32;
-                }
-            }
-        }
-    }
-    assert_close("qkv_norm_rope Q", &got_q, &ref_q, 2e-2);
-    assert_close("qkv_norm_rope K", &got_k, &ref_k, 2e-2);
-    assert_close("qkv_norm_rope V", &got_v, &ref_v, 2e-2);
+    let (ref_q, ref_k, ref_v) = ref_qkv_norm_rope(
+        &qkv_host,
+        &qn_host,
+        &kn_host,
+        &pos_host,
+        (rows, q_heads, kv_heads, head_dim),
+        (theta, eps),
+    );
+    assert_close("qkv_norm_rope Q", &from_bf16(&query_raw), &ref_q, 2e-2);
+    assert_close("qkv_norm_rope K", &from_bf16(&key_raw), &ref_k, 2e-2);
+    assert_close("qkv_norm_rope V", &from_bf16(&value_raw), &ref_v, 2e-2);
     Ok(())
 }
