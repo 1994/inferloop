@@ -32,6 +32,13 @@ fn request_accepts_single_and_batch_text_and_tokens() {
             .expect("valid token batch request");
     let (_, inputs) = tokens.validate().expect("validates");
     assert!(matches!(inputs, PreparedInputs::Tokens(v) if v.len() == 2));
+
+    let multimodal: EmbeddingRequest = serde_json::from_str(
+        r#"{"model":"embeddinggemma-2","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"text","text":"caption"}]}]}"#,
+    )
+    .expect("valid multimodal messages request");
+    let (_, inputs) = multimodal.validate().expect("validates");
+    assert!(matches!(inputs, PreparedInputs::Messages(v) if v.len() == 1));
 }
 
 #[test]
@@ -43,6 +50,15 @@ fn request_rejects_empty_and_zero_dimensions() {
     let empty_batch: EmbeddingRequest =
         serde_json::from_str(r#"{"model":"m","input":[]}"#).expect("parses");
     assert!(empty_batch.validate().is_err());
+
+    let both: EmbeddingRequest = serde_json::from_str(
+        r#"{"model":"m","input":"hi","messages":[{"role":"user","content":"hi"}]}"#,
+    )
+    .expect("parses");
+    assert!(both.validate().is_err());
+
+    let neither: EmbeddingRequest = serde_json::from_str(r#"{"model":"m"}"#).expect("parses");
+    assert!(neither.validate().is_err());
 
     assert!(
         serde_json::from_str::<EmbeddingRequest>(

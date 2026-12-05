@@ -38,7 +38,7 @@ The `model` field must match the name from `GET /v1/models`. Set it with `--serv
 | Qwen3-Next, Qwen3.5 / Qwen3.5-MoE (hybrid attention, incl. vision) | ✓ | — |
 | Qwen3-VL | ✓ | ✓ (CUDA), with a sibling `mmproj-*.gguf` for vision |
 | Inkling 2 (looped block-residual MoE; text) | ✓ (CUDA), including modelopt NVFP4/MXFP8 | ✓ (CUDA) |
-| EmbeddingGemma 2 (bidirectional text encoder; embeddings) | ✓ | ✓ (CUDA) |
+| EmbeddingGemma 2 (bidirectional encoder; text & image+text embeddings) | ✓ (text; image+text on CUDA) | ✓ (CUDA, text) |
 | Llama, Mistral (dense) | ✓ | — |
 
 | Weights | CUDA | Metal |
@@ -60,7 +60,7 @@ An architecture that is not listed is rejected at load. A listed one is not guar
 | `POST /v1/chat/completions` | Chat with SSE streaming, tool calls, strict JSON schemas, images and video (CUDA) |
 | `POST /v1/completions` | Text completion |
 | `POST /v1/responses` | Responses text and function-tool subset; optional store with `--storage responses=memory`, `sqlite:PATH` or `postgres://...` |
-| `POST /v1/embeddings` | Single or batched text/token embeddings with Matryoshka `dimensions` and `float`/`base64` encoding |
+| `POST /v1/embeddings` | Single or batched text/token embeddings and multimodal `messages` (`image_url` + `text`) with Matryoshka `dimensions` and `float`/`base64` encoding |
 | `POST /v1/decisions` | Predicate / choice / score decisions answered by the served model |
 | `GET /v1/models` | The served model |
 | `/native/v1/*` | Generate, embed, rerank and decision on one engine, plus runtime state and device timelines |
@@ -134,7 +134,7 @@ Speed claims in this repository come from paired release runs on the same hardwa
 - GGUF runs on CUDA only and covers the Qwen3-VL, Inkling 2 and EmbeddingGemma 2 architectures. Q2_K, Q3_K, IQ-family types and quantized (Q8_0/Q4_0) KV are not supported.
 - Quantized GGUF prompt processing and decode are still slower than llama.cpp on the same file.
 - Inkling 2 serves text on CUDA only: its vision tower and MTP draft are not wired yet, and its operator kernels ship PTX for compute capability 12.0 only. Its reply envelope does not support a required or named `tool_choice`; automatic tool calls and reasoning are parsed.
-- EmbeddingGemma 2 CUDA encoder kernels currently ship PTX for compute capability 12.0 (`sm_120`).
+- EmbeddingGemma 2 CUDA encoder kernels currently ship PTX for compute capability 12.0 (`sm_120`); text and image+text embeddings are supported on Hugging Face checkpoints (text-only on GGUF; audio/video towers are not wired yet).
 - Media requests do not use prefix reuse or speculative decoding, and one prompt carries one media modality.
 - CUDA kernels depend on the cuTile JIT toolchain; ahead-of-time coverage is in progress.
 - No CPU execution backend.

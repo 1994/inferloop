@@ -26,7 +26,10 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         if self.config.scheduler.atomic_forward
             && self.inflight.is_none()
             && self.resources_pending.iter().any(|(_, pending)| {
-                matches!(pending.phase, ResourcePhase::Reserve) && pending.ticket.is_some()
+                matches!(
+                    pending.phase,
+                    ResourcePhase::Reserve | ResourcePhase::Prefix
+                ) && pending.ticket.is_some()
             })
         {
             return Ok(());

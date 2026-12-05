@@ -55,10 +55,7 @@ impl<B: BackendProvider> RuntimeActor<B> {
             self.cancel_closed_streams(&mut generated);
             let await_atomic_quotes = self.engine.config().scheduler.atomic_forward
                 && !self.engine.has_inflight()
-                && self
-                    .quoting
-                    .iter()
-                    .any(|entry| entry.retry_at_us == 0 && entry.ticket.is_some());
+                && self.quoting.iter().any(|entry| entry.retry_at_us == 0);
             if !await_atomic_quotes {
                 self.drive_engine(&mut generated);
             }

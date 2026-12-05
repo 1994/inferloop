@@ -5,7 +5,7 @@ use crate::cpu::CpuInspection;
 use crate::cpu::CpuPool;
 use crate::ingress::Abandon;
 use infer_core::{Error, ErrorCode, RequestId, RequestStage, Result};
-use infer_ir::CanonicalRequest;
+use infer_ir::{CanonicalRequest, PleVision};
 use infer_observe::{ObservationQuery, trace::TraceContext};
 use infer_runtime::{EngineOutput, RuntimeInspection};
 use std::future::Future;
@@ -33,6 +33,11 @@ impl RuntimeHandle {
     #[must_use]
     pub fn vocabulary(&self) -> usize {
         self.preparer.vocabulary()
+    }
+    /// Attached PLE vision geometry, present for multimodal embedding models.
+    #[must_use]
+    pub fn ple_vision(&self) -> Option<&PleVision> {
+        self.preparer.ple_vision()
     }
     /// Allocate a process-local request identity shared by all clones of this handle.
     /// Explicit submissions advance the same counter; allocated identities are never reused.

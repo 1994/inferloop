@@ -1,9 +1,10 @@
 use super::EmbeddingGemma2Provider;
 use super::gguf::GemmaEmbedding2Gguf;
+use super::vision::{gemma4_target_size, prepare_gemma4_image};
 use crate::storage::gguf::{GgufArchitecture, LayerPlan, TensorSpec};
 use infer_core::ModelId;
 use infer_format::{GgufType, Metadata, MetadataValue};
-use infer_ir::{BackboneKind, Head, Mixer, TensorStorage, Topology};
+use infer_ir::{BackboneKind, Head, Mixer, Modality, TensorStorage, Topology};
 use infer_model_recipes::encoder::lower;
 use infer_spi::ModelProvider;
 
@@ -50,6 +51,22 @@ fn sample_hf_config() -> Vec<u8> {
                 "full_attention": { "rope_theta": 1_000_000.0, "rope_type": "default" }
             },
             "hidden_activation": "gelu_pytorch_tanh"
+        },
+        "boi_token_id": 255_999,
+        "eoi_token_id": 258_882,
+        "image_token_id": 258_880,
+        "vision_soft_tokens_per_image": 280,
+        "vision_config": {
+            "hidden_size": 768,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 16,
+            "num_attention_heads": 12,
+            "head_dim": 64,
+            "patch_size": 16,
+            "pooling_kernel_size": 3,
+            "position_embedding_size": 10_240,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": { "rope_theta": 100.0, "rope_type": "axial" }
         }
     });
     serde_json::to_vec(&doc).expect("valid json")
@@ -98,6 +115,8 @@ fn hf_import_and_lowering_match_embeddinggemma2_geometry() {
     assert_eq!(topo.embedding_dim, 768);
     assert_eq!(topo.layer_rope_thetas[0], 10_000.0);
     assert_eq!(topo.layer_rope_thetas[5], 1_000_000.0);
+    assert_eq!(model.modalities, vec![Modality::Text, Modality::Image]);
+    assert!(topo.vision.is_some());
 
     let graph = lower(model).expect("lower succeeds");
     assert!(graph.logits.is_none());
@@ -114,6 +133,32 @@ fn hf_import_and_lowering_match_embeddinggemma2_geometry() {
         .filter(|spec| matches!(spec.storage, TensorStorage::Weight { .. }))
         .count();
     assert_eq!(weights, 413);
+}
+
+#[test]
+fn hf_import_parses_gemma4_vision_geometry_and_patchifies() {
+    let imported = EmbeddingGemma2Provider
+        .import(ModelId::ONE, &sample_hf_config())
+        .expect("import succeeds");
+    let Some(Topology::PleEncoder(topo)) = &imported.model.topology else {
+        panic!("expected Topology::PleEncoder");
+    };
+    let vision = topo.vision.as_ref().expect("vision geometry parsed");
+    assert_eq!(vision.hidden_size, 768);
+    assert_eq!(vision.num_layers, 16);
+    assert_eq!(
+        gemma4_target_size(224, 224, vision).expect("sq"),
+        (768, 768)
+    );
+    assert_eq!(
+        gemma4_target_size(48, 96, vision).expect("wide"),
+        (528, 1104)
+    );
+    let black = vec![0u8; 48 * 48 * 3];
+    let (patches, ph, pw) = prepare_gemma4_image(&black, 48, 48, vision).expect("patchify");
+    assert_eq!((ph, pw), (48, 48));
+    assert_eq!(patches.len(), ph * pw * 16 * 16 * 3);
+    assert!((patches[0] + 1.0).abs() < 1e-5);
 }
 
 fn sample_gguf_metadata(arch: &str) -> Metadata {

@@ -14,6 +14,51 @@ pub enum Topology {
     PleEncoder(PleEncoder),
 }
 
+/// Vision encoder geometry attached to a multimodal PLE encoder (e.g. `EmbeddingGemma` 2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PleVision {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_layers: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub patch_size: usize,
+    pub pooling_kernel_size: usize,
+    pub position_embedding_size: usize,
+    pub max_soft_tokens: usize,
+    pub rope_theta: f64,
+    pub rms_norm_eps: f32,
+    pub boi_token_id: u32,
+    pub eoi_token_id: u32,
+    pub image_token_id: u32,
+    pub bos_token_id: u32,
+    pub eos_token_id: u32,
+}
+
+impl PleVision {
+    /// # Errors
+    /// Rejects zero or non-finite vision encoder geometry parameters.
+    pub fn validate(&self) -> Result<()> {
+        if self.hidden_size == 0
+            || self.intermediate_size == 0
+            || self.num_layers == 0
+            || self.num_heads == 0
+            || self.head_dim == 0
+            || self.patch_size == 0
+            || self.pooling_kernel_size == 0
+            || self.position_embedding_size == 0
+            || self.max_soft_tokens == 0
+            || !self.rope_theta.is_finite()
+            || self.rope_theta <= 0.0
+            || !self.rms_norm_eps.is_finite()
+            || self.rms_norm_eps <= 0.0
+        {
+            return Err(Error::invalid("invalid PLE vision encoder geometry"));
+        }
+        Ok(())
+    }
+}
+
 /// A bidirectional transformer encoder with projection-only per-layer embeddings (PLE),
 /// post-sublayer norms, value unit normalization, per-layer scalars and an output embedding
 /// projection.
@@ -31,6 +76,9 @@ pub struct PleEncoder {
     pub attention_scale: f32,
     /// Output embedding width produced by `embedding_projection`.
     pub embedding_dim: usize,
+    /// Optional attached multimodal vision encoder geometry (absent for text-only checkpoints).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<PleVision>,
 }
 
 impl PleEncoder {
@@ -53,6 +101,9 @@ impl PleEncoder {
                 .any(|theta| !(theta.is_finite() && *theta > 0.0))
         {
             return Err(Error::invalid("invalid PLE encoder topology"));
+        }
+        if let Some(vision) = &self.vision {
+            vision.validate()?;
         }
         Ok(())
     }

@@ -192,9 +192,11 @@ fn check_bidir_attention_case(
 #[test]
 fn encoder_bidir_attention_d256_sliding_and_d512_full_match_reference() -> Result<()> {
     let device = CudaDevice::new(0)?;
-    // Ragged multi-sequence batch verifies zero cross-sequence leakage and sliding |q-k| <= window.
-    check_bidir_attention_case(&device, &[5, 21, 37], (4, 2, 256, 12), 1.0)?;
-    check_bidir_attention_case(&device, &[5, 21, 37], (4, 1, 512, 0), 1.0)?;
+    // Ragged multi-sequence batch verifies zero cross-sequence leakage, multi-tile BR=64/BC=32,
+    // both unmasked fast paths and sliding |q-k| <= window.
+    check_bidir_attention_case(&device, &[5, 73, 137], (4, 2, 256, 40), 1.0)?;
+    check_bidir_attention_case(&device, &[5, 73, 137], (4, 2, 256, 0), 1.0)?;
+    check_bidir_attention_case(&device, &[5, 73, 137], (4, 1, 512, 0), 1.0)?;
     Ok(())
 }
 

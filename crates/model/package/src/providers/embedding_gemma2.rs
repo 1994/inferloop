@@ -6,11 +6,12 @@
 pub mod gguf;
 #[cfg(test)]
 mod tests;
+pub mod vision;
 
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
     BackboneKind, DataflowGraph, FeedForward, Head, Mixer, Modality, ModelIr, PleEncoder,
-    PositionSpec, Rotary, Topology,
+    PleVision, PositionSpec, Rotary, Topology,
 };
 use infer_model_recipes::encoder::lower;
 use infer_spi::{ImportedModel, ModelProvider, ProviderMetadata, SPI_VERSION};
@@ -34,14 +35,51 @@ const BF16_SHIFT: u32 = 16;
 /// Mask keeping the top 16 bits of an F32 bit pattern.
 const BF16_MASK: u32 = 0xFFFF_0000;
 
+/// Default BOS token ID for `EmbeddingGemma` 2 when omitted in `text_config`.
+const DEFAULT_BOS_TOKEN_ID: u32 = 2;
+/// Default EOS token ID for `EmbeddingGemma` 2 when omitted in `text_config`.
+const DEFAULT_EOS_TOKEN_ID: u32 = 1;
+/// Default soft tokens per image when omitted in `config.json`.
+const DEFAULT_VISION_SOFT_TOKENS: usize = 280;
+/// Default vision rotary theta when omitted in `vision_config`.
+const DEFAULT_VISION_ROPE_THETA: f64 = 100.0;
+
 #[derive(Deserialize)]
 struct Envelope {
     #[serde(default)]
     model_type: Option<String>,
     #[serde(default)]
     text_config: Option<TextConfig>,
+    #[serde(default)]
+    vision_config: Option<VisionConfigJson>,
+    #[serde(default)]
+    boi_token_id: Option<u32>,
+    #[serde(default)]
+    eoi_token_id: Option<u32>,
+    #[serde(default)]
+    image_token_id: Option<u32>,
+    #[serde(default)]
+    vision_soft_tokens_per_image: Option<usize>,
     #[serde(flatten)]
     flat: Option<TextConfig>,
+}
+
+#[derive(Deserialize)]
+struct VisionConfigJson {
+    hidden_size: usize,
+    intermediate_size: usize,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    head_dim: usize,
+    patch_size: usize,
+    pooling_kernel_size: usize,
+    position_embedding_size: usize,
+    #[serde(default)]
+    default_output_length: Option<usize>,
+    #[serde(default)]
+    rms_norm_eps: Option<f32>,
+    #[serde(default)]
+    rope_parameters: Option<RopeParameter>,
 }
 
 #[derive(Deserialize)]
@@ -64,6 +102,10 @@ struct TextConfig {
     rope_parameters: BTreeMap<String, RopeParameter>,
     #[serde(default)]
     hidden_activation: Option<String>,
+    #[serde(default)]
+    bos_token_id: Option<u32>,
+    #[serde(default)]
+    eos_token_id: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -155,9 +197,11 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
     }
     let text = envelope
         .text_config
-        .or(envelope.flat)
+        .as_ref()
+        .or(envelope.flat.as_ref())
         .ok_or_else(|| Error::invalid("missing EmbeddingGemma 2 text_config"))?;
-    validate_text(&text)?;
+    let vision = parse_vision(&envelope, text);
+    validate_text(text)?;
     let overrides = parse_overrides(&text.per_layer_config)?;
     let mut mixers = Vec::with_capacity(text.num_hidden_layers);
     let mut layer_rope_thetas = Vec::with_capacity(text.num_hidden_layers);
@@ -198,6 +242,10 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         .or_else(|| text.rope_parameters.values().next())
         .map(|entry| entry.rope_theta)
         .ok_or_else(|| Error::invalid("missing EmbeddingGemma 2 rope_parameters"))?;
+    let mut modalities = vec![Modality::Text];
+    if vision.is_some() {
+        modalities.push(Modality::Image);
+    }
     let hidden_sqrt = (text.hidden_size as f32).sqrt();
     let topology = PleEncoder {
         embed_scale: round_bf16(hidden_sqrt),
@@ -206,6 +254,7 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         layer_rope_thetas,
         attention_scale: 1.0,
         embedding_dim: text.embedding_dim,
+        vision,
     };
     let model = ModelIr {
         id,
@@ -226,7 +275,7 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         norm_epsilon: text.rms_norm_eps,
         norm_weight_offset: 0.0,
         heads: vec![Head::Embedding],
-        modalities: vec![Modality::Text],
+        modalities,
         state: Vec::new(),
         tied_embeddings: false,
         media_features: 0,
@@ -235,6 +284,39 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
     };
     model.validate()?;
     Ok(ImportedModel::new(model, 0))
+}
+
+fn parse_vision(envelope: &Envelope, text: &TextConfig) -> Option<PleVision> {
+    let vc = envelope.vision_config.as_ref()?;
+    let (boi, eoi, image) = (
+        envelope.boi_token_id?,
+        envelope.eoi_token_id?,
+        envelope.image_token_id?,
+    );
+    Some(PleVision {
+        hidden_size: vc.hidden_size,
+        intermediate_size: vc.intermediate_size,
+        num_layers: vc.num_hidden_layers,
+        num_heads: vc.num_attention_heads,
+        head_dim: vc.head_dim,
+        patch_size: vc.patch_size,
+        pooling_kernel_size: vc.pooling_kernel_size,
+        position_embedding_size: vc.position_embedding_size,
+        max_soft_tokens: envelope
+            .vision_soft_tokens_per_image
+            .or(vc.default_output_length)
+            .unwrap_or(DEFAULT_VISION_SOFT_TOKENS),
+        rope_theta: vc
+            .rope_parameters
+            .as_ref()
+            .map_or(DEFAULT_VISION_ROPE_THETA, |r| r.rope_theta),
+        rms_norm_eps: vc.rms_norm_eps.unwrap_or(text.rms_norm_eps),
+        boi_token_id: boi,
+        eoi_token_id: eoi,
+        image_token_id: image,
+        bos_token_id: text.bos_token_id.unwrap_or(DEFAULT_BOS_TOKEN_ID),
+        eos_token_id: text.eos_token_id.unwrap_or(DEFAULT_EOS_TOKEN_ID),
+    })
 }
 
 impl ModelProvider for EmbeddingGemma2Provider {

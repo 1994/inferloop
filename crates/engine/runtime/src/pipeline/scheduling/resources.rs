@@ -1,7 +1,7 @@
 use crate::Engine;
 use crate::resource::ResourcePhase;
 use infer_core::{Error, Result};
-use infer_ir::ResourceSnapshot;
+use infer_ir::{BackboneKind, ResourceSnapshot};
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use std::mem::take;
 
@@ -33,6 +33,9 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         })
     }
     pub(crate) fn reuse_ready_prefixes(&mut self) -> Result<()> {
+        if self.model.backbone == BackboneKind::Encoder {
+            return Ok(());
+        }
         self.fill_candidate_ids()?;
         let ids = take(&mut self.host.ready_index.candidates);
         let result = ids.iter().copied().try_for_each(|id| self.reuse_prefix(id));

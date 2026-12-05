@@ -11,8 +11,8 @@
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "67d3b30eca5a2cca34c7bec2b5eb65c4def3d4a85b9c39d2d79d181aa64cd2a6",
-  "ptx_sha256": "689d64e4624d6ca5cba536172fd878a88406307dc46382d5b90206fa15046bae",
-  "numeric_evidence": "crates/backend/cuda/src/resident/encoder_tests.rs against CPU scalar reference and google/embeddinggemma-2 PyTorch BF16 reference",
-  "contract": "Packed bidirectional encoder kernels in BF16 storage with F32 accumulation: scaled token embedding gather, RMSNorm with optional pre-scale, fused post-norm residual add and layer scalar, fused QKV norm and half-split RoPE, fused GeLU-tanh gate multiply, strided PLE gate multiply, Tensor-Core mma.m16n8k16 bidirectional FlashAttention (head_dim 256 sliding and 512 full), and sequence pooling"
+  "source_sha256": "cc2a9c7db0fafc60a3041d1d2a89130a46ebca8089ed908ee9bbdd80526564dd",
+  "ptx_sha256": "1bb189f93508c43ce3256b3ca1a14762c1fe887782f677b57baea3ce275da522",
+  "numeric_evidence": "crates/backend/cuda/src/resident/encoder_tests.rs against CPU scalar reference and google/embeddinggemma-2 PyTorch BF16 text and image+text references",
+  "contract": "Packed bidirectional encoder and vision tower kernels in BF16 storage with F32 accumulation: scaled token embedding gather, RMSNorm, fused post-norm residual add and next RMSNorm, row-shared QKV norm and half-split RoPE, vectorized GeLU-tanh gate multiply, strided PLE gate multiply, XOR-swizzled ldmatrix Tensor-Core FlashAttention-2 (head_dim 64 vision, 256 sliding, 512 full), 2D patch position add, 2D axial vision RoPE, 3x3 spatial pool with unit norm, row scatter, and sequence pooling"
 }

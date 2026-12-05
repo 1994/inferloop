@@ -17,6 +17,9 @@ impl CudaExecutor {
         capacity: usize,
         readout: OutputReadout,
     ) -> Result<()> {
+        if self.loaded.is_encoder() {
+            return Ok(());
+        }
         self.prepare_reservation_for(capacity, readout)
     }
 
@@ -41,6 +44,9 @@ impl CudaExecutor {
         readout: OutputReadout,
         media: &infer_ir::MediaPlan,
     ) -> Result<Option<u64>> {
+        if self.loaded.is_encoder() {
+            return Ok(Some(0));
+        }
         // Media prefill bypasses slot/home programs and additionally retains encoded rows plus
         // the bounded encoder transient peak; price the same allowance reserve_media charges.
         let private = true;

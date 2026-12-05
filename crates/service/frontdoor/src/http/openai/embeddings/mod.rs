@@ -3,6 +3,7 @@
 //! Batched inputs are tokenized together on the bounded CPU preparation pool and submitted to the
 //! runtime actor in a window matching the backend's step capacity so the scheduler packs the
 //! whole batch into a single device forward pass.
+mod multimodal;
 mod request;
 #[cfg(test)]
 mod tests;
@@ -16,10 +17,12 @@ use axum::http::HeaderMap;
 use futures_util::future::try_join_all;
 use infer_core::{Error, ErrorCode, ModelId, RequestId};
 use infer_ir::{
-    CanonicalRequest, FinishedState, Pooling, Qos, RequestInput, Sampling, Workload, WorkloadOutput,
+    CanonicalRequest, FinishedState, MediaInput, Pooling, Qos, RequestInput, Sampling, Workload,
+    WorkloadOutput,
 };
 use infer_observe::trace::TraceContext;
 use infer_runtime::EngineOutput;
+use multimodal::{PreparedSequence, prepare_messages};
 use request::{EncodingFormat, PreparedInputs, ValidatedRequest};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -101,8 +104,8 @@ pub(super) async fn embed(
     if validated.model != inspection.model_name {
         return Err(Error::new(ErrorCode::NotFound, "model is not served; see /v1/models").into());
     }
-    let tokenized = tokenize_inputs(&state, inputs).await?;
-    let prompt_tokens: usize = tokenized.iter().map(Vec::len).sum();
+    let sequences = prepare_sequences(&state, inputs).await?;
+    let prompt_tokens: usize = sequences.iter().map(|s| s.tokens.len()).sum();
     let window = inspection
         .execution_profile
         .as_ref()
@@ -115,7 +118,7 @@ pub(super) async fn embed(
         &state,
         inspection.model,
         &validated,
-        tokenized,
+        sequences,
         window,
         trace.as_ref(),
     )
@@ -131,32 +134,53 @@ pub(super) async fn embed(
     })
 }
 
-async fn tokenize_inputs(state: &TextState, inputs: PreparedInputs) -> ApiResult<Vec<Vec<u32>>> {
+async fn prepare_sequences(
+    state: &TextState,
+    inputs: PreparedInputs,
+) -> ApiResult<Vec<PreparedSequence>> {
     match inputs {
-        PreparedInputs::Tokens(batches) => Ok(batches),
+        PreparedInputs::Tokens(batches) => Ok(batches
+            .into_iter()
+            .map(|tokens| PreparedSequence {
+                tokens,
+                media: Vec::new(),
+            })
+            .collect()),
         PreparedInputs::Texts(texts) => {
-            if texts.len() < MIN_PARALLEL_TOKENIZE_TEXTS {
-                return tokenize_chunk(state, texts).await;
-            }
-            let shard_size = texts.len().div_ceil(MAX_TOKENIZE_SHARDS);
-            let mut futures = Vec::with_capacity(MAX_TOKENIZE_SHARDS);
-            let mut iter = texts.into_iter();
-            loop {
-                let chunk: Vec<String> = iter.by_ref().take(shard_size).collect();
-                if chunk.is_empty() {
-                    break;
-                }
-                futures.push(tokenize_chunk(state, chunk));
-            }
-            let chunks = try_join_all(futures).await?;
-            let total: usize = chunks.iter().map(Vec::len).sum();
-            let mut out = Vec::with_capacity(total);
-            for chunk in chunks {
-                out.extend(chunk);
-            }
-            Ok(out)
+            let tokenized = tokenize_texts(state, texts).await?;
+            Ok(tokenized
+                .into_iter()
+                .map(|tokens| PreparedSequence {
+                    tokens,
+                    media: Vec::new(),
+                })
+                .collect())
         }
+        PreparedInputs::Messages(messages) => prepare_messages(state, messages).await,
     }
+}
+
+async fn tokenize_texts(state: &TextState, texts: Vec<String>) -> ApiResult<Vec<Vec<u32>>> {
+    if texts.len() < MIN_PARALLEL_TOKENIZE_TEXTS {
+        return tokenize_chunk(state, texts).await;
+    }
+    let shard_size = texts.len().div_ceil(MAX_TOKENIZE_SHARDS);
+    let mut futures = Vec::with_capacity(MAX_TOKENIZE_SHARDS);
+    let mut iter = texts.into_iter();
+    loop {
+        let chunk: Vec<String> = iter.by_ref().take(shard_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        futures.push(tokenize_chunk(state, chunk));
+    }
+    let chunks = try_join_all(futures).await?;
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for chunk in chunks {
+        out.extend(chunk);
+    }
+    Ok(out)
 }
 
 async fn tokenize_chunk(state: &TextState, texts: Vec<String>) -> ApiResult<Vec<Vec<u32>>> {
@@ -189,21 +213,22 @@ async fn execute_batches(
     state: &TextState,
     model: ModelId,
     validated: &ValidatedRequest,
-    tokenized: Vec<Vec<u32>>,
+    sequences: Vec<PreparedSequence>,
     window: usize,
     trace: Option<&TraceContext>,
 ) -> ApiResult<Vec<EmbeddingObject>> {
-    let mut data = Vec::with_capacity(tokenized.len());
+    let mut data = Vec::with_capacity(sequences.len());
     let mut index_base = 0usize;
-    let mut iter = tokenized.into_iter();
+    let mut iter = sequences.into_iter();
     loop {
         let mut batch = Vec::with_capacity(window);
-        for tokens in iter.by_ref().take(window) {
+        for seq in iter.by_ref().take(window) {
             let id = state.handle.allocate_request_id()?;
             batch.push(canonical_request(
                 id,
                 model,
-                tokens,
+                seq.tokens,
+                seq.media,
                 validated.pooling,
                 validated.dimensions,
                 validated.normalize,
@@ -233,6 +258,7 @@ fn canonical_request(
     id: RequestId,
     model: ModelId,
     tokens: Vec<u32>,
+    media: Vec<MediaInput>,
     pooling: Pooling,
     dimensions: Option<usize>,
     normalize: bool,
@@ -243,7 +269,7 @@ fn canonical_request(
         session: None,
         input: RequestInput::Sequence {
             tokens: tokens.into(),
-            media: Vec::new(),
+            media,
         },
         workload: Workload::Embed {
             pooling,

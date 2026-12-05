@@ -6,8 +6,8 @@ use infer_core::{Error, Result};
 /// Maximum head dimension supported by the fused QKV norm + `RoPE` and bidirectional attention
 /// kernels.
 pub const ENCODER_MAX_HEAD_DIM: usize = 512;
-/// Query row tile size of the bidirectional `FlashAttention` kernels (`Br = 16`).
-pub const ENCODER_ATTN_BR: usize = 16;
+/// Query row tile size of the bidirectional `FlashAttention` worklist (`Br = 64`).
+pub const ENCODER_ATTN_BR: usize = 64;
 
 /// Dimensions and rotary parameters for fused QKV split, `RMSNorm`, and half-split `RoPE`.
 #[derive(Clone, Copy, Debug)]
@@ -110,6 +110,34 @@ pub trait Encoder: Send + Sync {
         Err(unsupported("Encoder::post_norm_residual"))
     }
 
+    /// Fused `residual = (residual + rmsnorm(x, post_weight, eps)) * scalar` followed by
+    /// `next_normed = rmsnorm(residual, next_weight, eps)` without re-reading `residual` from HBM.
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn post_norm_res_rmsnorm(
+        &self,
+        stream: usize,
+        (residual, next_normed, x): (Buffer<'_, Bf16>, Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        (post_weight, next_weight): (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        layer_scalar: Option<Buffer<'_, Bf16>>,
+        (rows, dim): (usize, usize),
+        eps: f32,
+    ) -> Result<()> {
+        let _ = (
+            stream,
+            residual,
+            next_normed,
+            x,
+            post_weight,
+            next_weight,
+            layer_scalar,
+            rows,
+            dim,
+            eps,
+        );
+        Err(unsupported("Encoder::post_norm_res_rmsnorm"))
+    }
+
     /// Fused QKV split + per-head norm (Q/K scaled, V unit) + half-split `RoPE` on Q/K.
     /// # Errors
     /// Fails on buffer extent mismatches or kernel launch failures.
@@ -183,6 +211,71 @@ pub trait Encoder: Send + Sync {
             stream, out, x, cu_seqlens, total_rows, batch_size, hidden, mode,
         );
         Err(unsupported("Encoder::pool"))
+    }
+
+    /// Add 2D patch position embeddings `pos_table[0, x] + pos_table[1, y]` into `h` in place.
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn vision_add_pos(
+        &self,
+        stream: usize,
+        h: Buffer<'_, Bf16>,
+        pos_table: Buffer<'_, Bf16>,
+        pos_xy: Buffer<'_, u32>,
+        (num_patches, hidden, pos_embed_size): (usize, usize, usize),
+    ) -> Result<()> {
+        let _ = (
+            stream,
+            h,
+            pos_table,
+            pos_xy,
+            num_patches,
+            hidden,
+            pos_embed_size,
+        );
+        Err(unsupported("Encoder::vision_add_pos"))
+    }
+
+    /// Fused vision QKV split + per-head norm + 2D axial `RoPE` (`head_dim = 64`).
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn vision_qkv_rope2d(
+        &self,
+        stream: usize,
+        buffers: EncoderQkvBuffers<'_>,
+        spec: EncoderQkvNormRope,
+    ) -> Result<()> {
+        let _ = (stream, buffers, spec);
+        Err(unsupported("Encoder::vision_qkv_rope2d"))
+    }
+
+    /// Fused 2D spatial `k_pool x k_pool` average pool + `sqrt(hidden)` scale + unit `RMSNorm`.
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn vision_pool_unit_norm(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        h: Buffer<'_, Bf16>,
+        (ph, pw, k_pool, hidden): (usize, usize, usize, usize),
+        (scale, eps): (f32, f32),
+    ) -> Result<()> {
+        let _ = (stream, out, h, ph, pw, k_pool, hidden, scale, eps);
+        Err(unsupported("Encoder::vision_pool_unit_norm"))
+    }
+
+    /// Scatter `[count, hidden]` BF16 rows into `dst` starting at `start_row`.
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn scatter_rows(
+        &self,
+        stream: usize,
+        dst: Buffer<'_, Bf16>,
+        src: Buffer<'_, Bf16>,
+        (start_row, count, hidden): (usize, usize, usize),
+    ) -> Result<()> {
+        let _ = (stream, dst, src, start_row, count, hidden);
+        Err(unsupported("Encoder::scatter_rows"))
     }
 }
 
