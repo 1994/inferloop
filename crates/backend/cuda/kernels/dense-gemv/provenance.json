@@ -11,8 +11,8 @@
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "fcd55919b984109df40eecd2153214065019ecbd6be5d9e02e3ff765c987a926",
-  "ptx_sha256": "dd186d3117450b41807408f110782394b11884d95596c55969d5ee60199354fb",
+  "source_sha256": "4c35ce82c7a6c4e9901aeb0a21d19b6c33bd0149ed311011f9d9e2f5955f56cb",
+  "ptx_sha256": "e04dad58c0d353dc3014c12669408e2f824fd47c68290b240401988b064bcc28",
   "numeric_evidence": "crates/backend/cuda/src/resident/dense_group_tests.rs against an F64 reference",
-  "contract": "Single-row projections of one F32 input by up to eight BF16 weights in one launch: weights widen exactly, F32 fused multiply-adds in a fixed per-lane column order, a fixed shuffle tree and a fixed order over the warps that share a row"
+  "contract": "Single-row projections of one F32 input by up to eight weights in one launch: BF16 weights widen exactly, byte codes in the grouped-int tile-major layout decode exactly to code - zero and scale by their F32 group factor; F32 fused multiply-adds in a fixed per-lane order, a fixed shuffle tree and a fixed order over the warps that share a row or tile"
 }

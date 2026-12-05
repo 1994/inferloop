@@ -1,9 +1,9 @@
-//! Single-row BF16 projections of one shared input through the hand-written `dense-gemv` kernel.
+//! Single-row projections of one shared input through the hand-written `dense-gemv` kernel.
 //!
 //! The kernel (`kernels/dense-gemv/dense_gemv.cu` of the CUDA backend, embedded as nvcc PTX)
-//! gives each output row one warp, or `SPLIT` warps when a launch has too few rows to fill the
-//! device, and reads up to [`MAX_DENSE_SEGMENTS`] weights of the same input in one launch; see the
-//! kernel source for the numeric contract. It loads once per device; a device whose driver cannot
+//! gives each BF16 output row, or each 16-row tile of byte codes, one warp, or `SPLIT` warps when
+//! a launch has too few to fill the device, and reads up to [`MAX_DENSE_SEGMENTS`] weights of the
+//! same input in one launch; see the kernel source for the layouts and the numeric contract. It loads once per device; a device whose driver cannot
 //! load the PTX keeps the tile GEMV.
 #![expect(
     unsafe_code,
@@ -11,7 +11,8 @@
 )]
 use crate::contract::Buffer;
 use crate::contract::buffer::Owner;
-use crate::contract::kernels::{DenseSegment, MAX_DENSE_SEGMENTS};
+use crate::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntLayout};
+use crate::contract::kernels::{DenseSegment, MAX_DENSE_SEGMENTS, SegmentWeight};
 use crate::contract::recording::{Foreign, Recording};
 use crate::tile::backend_error;
 use crate::tile::runtime::{Argument, KernelLaunch};
@@ -22,6 +23,7 @@ use cuda_core::sys::{
 };
 use cuda_core::{Device, Function};
 use infer_core::{Error, Result};
+use infer_ir::{CodeOffset, GROUPED_INT_SPAN};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::iter::once;
@@ -37,10 +39,13 @@ const WARPS: usize = 4;
 const VECTOR: usize = 8;
 /// Alignment of the input and of every weight row the kernel reads as 16-byte vectors.
 const VECTOR_BYTES: u64 = 16;
-/// Leading entry parameters: the input, its columns and the segment count.
-const LEADING_ARGUMENTS: usize = 3;
-/// Entry parameters per segment slot: its weight, its output and its rows.
-const SEGMENT_ARGUMENTS: usize = 3;
+/// Leading entry parameters: the input, its columns, the segment count and the code zero point.
+const LEADING_ARGUMENTS: usize = 4;
+/// Entry parameters per segment slot: its storage, weight, factors, output and rows.
+const SEGMENT_ARGUMENTS: usize = 5;
+/// Storage codes of the entry: BF16 values and byte codes (the kernel's `BF16` and `CODED`).
+const BF16_STORAGE: i32 = 0;
+const CODED_STORAGE: i32 = 1;
 /// Warps sharing one output row, in the order a launch prefers them.
 const SPLITS: [usize; 3] = [1, 2, 4];
 /// CTAs per multiprocessor below which a launch splits rows across more warps: on RTX 5090 a
@@ -48,12 +53,16 @@ const SPLITS: [usize; 3] = [1, 2, 4];
 /// a 3072x2304 one took 9.7 us in 768 one-warp CTAs and 10.7 us in two-warp ones.
 const MIN_BLOCKS_PER_MULTIPROCESSOR: usize = 2;
 
-/// The loaded entries of one device by split, with the CTAs one wave holds.
-struct Entries {
-    functions: BTreeMap<usize, Arc<Function>>,
-    multiprocessors: usize,
-    /// CTAs resident at once on the whole device (every entry uses the same registers).
+/// One loaded entry and the CTAs one wave of it holds on the whole device.
+struct Entry {
+    function: Arc<Function>,
     wave: usize,
+}
+
+/// The loaded entries of one device, by whether they read coded segments and by split.
+struct Entries {
+    functions: BTreeMap<(bool, usize), Entry>,
+    multiprocessors: usize,
 }
 
 /// Entries per device ordinal; `None` when the device cannot load the PTX.
@@ -81,33 +90,40 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     let Ok(module) = device.load_module_from_ptx_src(PTX) else {
         return Ok(None);
     };
-    let mut functions = BTreeMap::new();
-    for split in SPLITS {
-        let function = module
-            .load_function(&format!("dense_gemv_s{split}"))
-            .map_err(backend_error)?;
-        functions.insert(split, Arc::new(function));
-    }
     let multiprocessors = query(|value| {
         // SAFETY: `device` is live and `value` is a live output.
         unsafe { cuDeviceGetAttribute(value, MULTIPROCESSORS, device.cu_device()) }
     })?;
-    let first = functions
-        .get(&SPLITS[0])
-        .ok_or_else(|| Error::invariant("dense GEMV entry missing from its module"))?;
-    // SAFETY: `first` is a function of the live module, which `functions` keeps loaded.
-    let function = unsafe { first.cu_function() };
-    let resident = query(|value| {
-        // SAFETY: `function` belongs to the live module and `value` is a live output; the entry
-        // takes no dynamic shared memory.
-        unsafe {
-            cuOccupancyMaxActiveBlocksPerMultiprocessor(value, function, THREADS.cast_signed(), 0)
+    let mut functions = BTreeMap::new();
+    for coded in [false, true] {
+        for split in SPLITS {
+            let kind = if coded { "coded_" } else { "" };
+            let function = Arc::new(
+                module
+                    .load_function(&format!("dense_gemv_{kind}s{split}"))
+                    .map_err(backend_error)?,
+            );
+            // SAFETY: `function` belongs to the live module, which it keeps loaded.
+            let handle = unsafe { function.cu_function() };
+            let resident = query(|value| {
+                // SAFETY: `handle` belongs to the live module and `value` is a live output; the
+                // entry takes no dynamic shared memory.
+                unsafe {
+                    cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                        value,
+                        handle,
+                        THREADS.cast_signed(),
+                        0,
+                    )
+                }
+            })?;
+            let wave = multiprocessors * resident.max(1);
+            functions.insert((coded, split), Entry { function, wave });
         }
-    })?;
+    }
     Ok(Some(Arc::new(Entries {
         functions,
         multiprocessors,
-        wave: multiprocessors * resident.max(1),
     })))
 }
 
@@ -123,39 +139,47 @@ fn query(call: impl FnOnce(*mut i32) -> u32) -> Result<usize> {
     usize::try_from(value).map_err(|_| Error::invalid("negative dense GEMV device query"))
 }
 
-/// CTAs of a launch over `rows` per segment when `split` warps share each row.
-fn blocks(rows: &[usize], split: usize) -> usize {
+/// CTAs of a launch over `units` (rows or tiles) per segment when `split` warps share each.
+fn blocks(units: &[usize], split: usize) -> usize {
     let per_block = WARPS / split;
-    rows.iter().map(|rows| rows.div_ceil(per_block)).sum()
+    units.iter().map(|units| units.div_ceil(per_block)).sum()
 }
 
-/// The split of a launch over `rows`: the fewest warps per row that offer every multiprocessor
+/// The split of a launch over `units` warp units per segment, for the entries that read
+/// `coded` segments: the fewest warps per unit that offer every multiprocessor
 /// [`MIN_BLOCKS_PER_MULTIPROCESSOR`] CTAs, unless a launch just past one wave would leave its
-/// last wave mostly idle; then the split whose waves are fullest. On RTX 5090 an 8600x2304
+/// last wave mostly idle; then the split whose waves are fullest. No more warps share a unit
+/// than `columns` has 256-value strides: an Inkling 2 message-gate pair (2304 rows of 64
+/// columns) took 1.7 us in one-warp CTAs and 6 us in four-warp ones. On RTX 5090 an 8600x2304
 /// launch took 26.7 us in 2150 one-warp CTAs (1.05 waves) and 24.8 us in four-warp ones.
-fn split(entries: &Entries, rows: &[usize]) -> usize {
-    // The share of its waves' CTA slots a launch fills, as a fraction; one partial wave runs
-    // every CTA at once and counts as full.
-    let fill = |split: usize| {
-        let blocks = blocks(rows, split);
-        if blocks <= entries.wave {
+fn split(entries: &Entries, coded: bool, units: &[usize], columns: usize) -> Result<usize> {
+    let widest = (columns / GROUPED_INT_SPAN).max(1);
+    let mut chosen = SPLITS[0];
+    let mut best_fill = None;
+    for split in SPLITS.into_iter().filter(|&split| split <= widest) {
+        chosen = split;
+        let wave = entries
+            .functions
+            .get(&(coded, split))
+            .ok_or_else(|| Error::invariant("dense GEMV entry missing from its module"))?
+            .wave;
+        let blocks = blocks(units, split);
+        if blocks < entries.multiprocessors * MIN_BLOCKS_PER_MULTIPROCESSOR {
+            continue;
+        }
+        // The share of its waves' CTA slots a launch fills, as a fraction; one partial wave
+        // runs every CTA at once and counts as full.
+        let fill = if blocks <= wave {
             (1, 1)
         } else {
-            (blocks, blocks.div_ceil(entries.wave) * entries.wave)
-        }
-    };
-    let enough = |split: usize| {
-        blocks(rows, split) >= entries.multiprocessors * MIN_BLOCKS_PER_MULTIPROCESSOR
-    };
-    let mut best = (SPLITS[SPLITS.len() - 1], (0, 1));
-    for split in SPLITS.into_iter().filter(|&split| enough(split)) {
-        let (filled, slots) = fill(split);
-        let (best_filled, best_slots) = best.1;
-        if filled * best_slots > best_filled * slots {
-            best = (split, (filled, slots));
+            (blocks, blocks.div_ceil(wave) * wave)
+        };
+        if best_fill.is_none_or(|(_, (filled, slots))| fill.0 * slots > filled * fill.1) {
+            best_fill = Some((split, fill));
         }
     }
-    best.0
+    // Without a split that fills the device, the widest allowed one.
+    Ok(best_fill.map_or(chosen, |(split, _)| split))
 }
 
 /// One launch of a loaded entry, enqueued on the stream the recording hands it.
@@ -182,11 +206,64 @@ impl Foreign for Launch {
     }
 }
 
-/// Record the projection of `x` by every segment; `false` when the device lacks the kernel or
-/// an operand is misaligned.
+/// One segment's entry operands: storage code, weight and factor addresses, warp units.
+struct Operands {
+    storage: i32,
+    weight: u64,
+    factors: u64,
+    units: usize,
+    zero: Option<u8>,
+}
+
+/// The operands of `segment` over `columns`, with its extents checked.
+fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
+    let outputs = segment.out.len();
+    if outputs == 0 {
+        return Err(Error::invalid("dense GEMV segment extents"));
+    }
+    Ok(match segment.weight {
+        SegmentWeight::Bf16(weight) => {
+            if outputs.checked_mul(columns) != Some(weight.len()) {
+                return Err(Error::invalid("dense GEMV segment extents"));
+            }
+            Operands {
+                storage: BF16_STORAGE,
+                weight: weight.address(),
+                factors: 0,
+                units: outputs,
+                zero: None,
+            }
+        }
+        SegmentWeight::Coded(weight) => {
+            let CodeOffset::Zero(zero) = weight.format.offset() else {
+                return Err(Error::invalid(
+                    "dense GEMV coded segment without a zero point",
+                ));
+            };
+            let layout = GroupedIntLayout::new(weight.format, outputs, columns)?;
+            if !SegmentWeight::takes(weight.format, outputs, columns)
+                || weight.codes.len() != layout.codes
+                || weight.factors.len() != layout.terms
+                || weight.biases.is_some()
+            {
+                return Err(Error::invalid("dense GEMV coded segment layout"));
+            }
+            Operands {
+                storage: CODED_STORAGE,
+                weight: weight.codes.address(),
+                factors: weight.factors.address(),
+                units: outputs / GROUPED_INT_TILE_ROWS,
+                zero: Some(zero),
+            }
+        }
+    })
+}
+
+/// Record the projection of `x` by every segment; `false` when the device lacks the kernel, an
+/// operand is misaligned, or coded segments disagree on their zero point.
 /// # Errors
-/// Rejects an empty or oversized segment list, extents that disagree with `x` or exceed the
-/// kernel's `i32` indices.
+/// Rejects an empty or oversized segment list, a coded weight the kernel does not read, extents
+/// that disagree with `x` or exceed the kernel's `i32` indices.
 pub(super) fn project(
     ordinal: usize,
     recording: &Recording<'_>,
@@ -200,55 +277,81 @@ pub(super) fn project(
     if columns == 0 || !columns.is_multiple_of(VECTOR) {
         return Err(Error::invalid("dense GEMV columns"));
     }
-    let mut rows = Vec::with_capacity(segments.len());
-    for segment in segments {
-        if segment.out.is_empty()
-            || segment.out.len().checked_mul(columns) != Some(segment.weight.len())
-        {
-            return Err(Error::invalid("dense GEMV segment extents"));
-        }
-        rows.push(segment.out.len());
-    }
+    let operands = segments
+        .iter()
+        .map(|segment| operands(segment, columns))
+        .collect::<Result<Vec<_>>>()?;
     let index =
         |value: usize| i32::try_from(value).map_err(|_| Error::invalid("dense GEMV extent"));
-    // The entry indexes rows with `i32` and weights with 64-bit products of them.
-    for &count in &rows {
-        index(count)?;
+    // The entry indexes rows and spans with `i32` and weights with 64-bit products of them.
+    for segment in segments {
+        index(segment.out.len())?;
     }
+    let mut zeros = operands.iter().filter_map(|operand| operand.zero);
+    let zero = zeros.next();
     let aligned = once(x.address())
-        .chain(segments.iter().map(|segment| segment.weight.address()))
+        .chain(
+            operands
+                .iter()
+                .flat_map(|operand| [operand.weight, operand.factors]),
+        )
         .all(|address| address.is_multiple_of(VECTOR_BYTES));
-    let Some(entries) = entries(ordinal)?.filter(|_| aligned) else {
+    let coded_columns = zero.is_none() || columns.is_multiple_of(GROUPED_INT_SPAN);
+    if !aligned || !coded_columns || zeros.any(|other| Some(other) != zero) {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
         return Ok(false);
     };
-    let split = split(&entries, &rows);
-    let function = entries
+    let units: Vec<usize> = operands.iter().map(|operand| operand.units).collect();
+    let coded = zero.is_some();
+    let split = split(&entries, coded, &units, columns)?;
+    let function = &entries
         .functions
-        .get(&split)
-        .ok_or_else(|| Error::invariant("dense GEMV entry missing from its module"))?;
+        .get(&(coded, split))
+        .ok_or_else(|| Error::invariant("dense GEMV entry missing from its module"))?
+        .function;
     let grid =
-        u32::try_from(blocks(&rows, split)).map_err(|_| Error::invalid("dense GEMV grid"))?;
+        u32::try_from(blocks(&units, split)).map_err(|_| Error::invalid("dense GEMV grid"))?;
     let mut arguments =
         Vec::with_capacity(LEADING_ARGUMENTS + SEGMENT_ARGUMENTS * MAX_DENSE_SEGMENTS);
     arguments.extend([
         Argument::buffer(x),
         Argument::I32(index(columns)?),
         Argument::I32(index(segments.len())?),
+        Argument::I32(i32::from(zero.unwrap_or(0))),
     ]);
-    let weight = |s: usize| {
-        segments
-            .get(s)
-            .map_or(0, |segment| segment.weight.address())
-    };
-    let out = |s: usize| segments.get(s).map_or(0, |segment| segment.out.address());
-    arguments.extend((0..MAX_DENSE_SEGMENTS).map(|s| Argument::Address(weight(s))));
-    arguments.extend((0..MAX_DENSE_SEGMENTS).map(|s| Argument::Address(out(s))));
+    let slot = |s: usize| operands.get(s);
+    arguments.extend(
+        (0..MAX_DENSE_SEGMENTS)
+            .map(|s| Argument::I32(slot(s).map_or(BF16_STORAGE, |operand| operand.storage))),
+    );
+    arguments.extend(
+        (0..MAX_DENSE_SEGMENTS)
+            .map(|s| Argument::Address(slot(s).map_or(0, |operand| operand.weight))),
+    );
+    arguments.extend(
+        (0..MAX_DENSE_SEGMENTS)
+            .map(|s| Argument::Address(slot(s).map_or(0, |operand| operand.factors))),
+    );
+    arguments
+        .extend((0..MAX_DENSE_SEGMENTS).map(|s| {
+            Argument::Address(segments.get(s).map_or(0, |segment| segment.out.address()))
+        }));
     for s in 0..MAX_DENSE_SEGMENTS {
-        arguments.push(Argument::I32(index(rows.get(s).copied().unwrap_or(0))?));
+        arguments.push(Argument::I32(index(
+            segments.get(s).map_or(0, |segment| segment.out.len()),
+        )?));
     }
     recording.retain(x);
     for segment in segments {
-        recording.retain(segment.weight);
+        match segment.weight {
+            SegmentWeight::Bf16(weight) => recording.retain(weight),
+            SegmentWeight::Coded(weight) => {
+                recording.retain(weight.codes);
+                recording.retain(weight.factors);
+            }
+        }
         recording.retain(segment.out);
     }
     let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];

@@ -238,7 +238,7 @@ impl Capture<'_> {
 
     /// Record the fused run that opens at `index` and return how many nodes it covered; zero
     /// when none opens there.
-    fn record_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+    pub(super) fn record_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
         let grouped = self.record_dense_group(&graph.nodes[index..], graph.logits)?;
         if grouped > 0 {
             return Ok(grouped);

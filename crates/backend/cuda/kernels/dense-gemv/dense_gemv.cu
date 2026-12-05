@@ -1,18 +1,27 @@
-// Single-row BF16 GEMV over up to eight weights that share one F32 input row, in one launch.
+// Single-row projections of one F32 input row by up to eight weights, in one launch.
 //
 // A decode step projects one normalized row by several weights (query, key, value, gates); the
-// tile GEMV launches each separately with few, register-heavy CTAs, so the small ones run far
-// below bandwidth. Here each warp owns one output row and walks the columns with 16-byte weight
-// loads, so a CTA needs few registers and many stay resident. `SPLIT` warps share one row's
-// columns when a launch has too few rows to fill the device; their partial sums add in a fixed
-// order. Each segment s covers rows_s rows of its own `[rows_s, columns]` weight and writes its
-// own output; CTAs never straddle segments.
+// tile GEMVs launch each separately with few, register-heavy CTAs, so the small ones run far
+// below bandwidth. Each segment s covers rows_s outputs of its own weight and writes its own
+// output; CTAs never straddle segments, and each CTA takes its segment's storage:
 //
-// Numeric contract: F32 activations, weights widened from BF16 exactly, F32 fused multiply-adds
-// in a fixed per-lane column order, then a fixed shuffle tree and split order. Reference plus
-// tolerance against the tile GEMV, whose reduction order differs.
+// - BF16 `[rows_s, columns]`: one warp per output row walks the columns with 16-byte loads.
+// - Byte-coded groups in the 16-row tile-major layout of the grouped-int kernels (`CodePacking`
+//   and `GroupedIntLayout` in infer-cuda-kernels): per tile and 256-value span, code byte
+//   `value * 16 + row`, then one F32 factor per 32-value group at
+//   `(tile_span * 8 + group) * 16 + row`; a value is `factor * (code - zero)`. One warp per tile:
+//   lane l takes value `32 j + l` of every group j, so one 16-byte load holds that value for all
+//   16 rows, and a transposing shuffle tree reduces the 16 row sums.
 //
-// Requirements, checked by the host: columns a multiple of 8, input and weights 16-byte aligned.
+// `SPLIT` warps share one row (or tile) when a launch has too few to fill the device; their
+// partial sums add in a fixed order through shared memory.
+//
+// Numeric contract: F32 activations; BF16 weights widen exactly, codes decode exactly to
+// `code - zero`; F32 fused multiply-adds in a fixed per-lane order, then a fixed shuffle tree and
+// split order. Reference plus tolerance against the tile GEMVs, whose reduction orders differ.
+//
+// Requirements, checked by the host: columns a multiple of 8 (256 with a coded segment), coded
+// rows a multiple of 16, the input and every weight 16-byte aligned.
 #include <cuda_bf16.h>
 #include <cstdint>
 
@@ -23,6 +32,13 @@ constexpr int THREADS = 128;
 constexpr int WARPS = THREADS / WARP;
 constexpr int VECTOR = 8;
 constexpr int MAX_SEGMENTS = 8;
+constexpr int TILE_ROWS = 16;
+constexpr int SPAN = 256;
+constexpr int GROUP = 32;
+constexpr int GROUPS = SPAN / GROUP;
+// Segment storage codes; they match the host's storage codes.
+constexpr int BF16 = 0;
+constexpr int CODED_STORAGE = 1;
 
 __device__ __forceinline__ float dot8(uint4 packed, float4 low, float4 high, float sum) {
     const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
@@ -41,30 +57,129 @@ __device__ __forceinline__ float dot8(uint4 packed, float4 low, float4 high, flo
     return sum;
 }
 
-template <int SPLIT>
+// One BF16 output row: this warp's share of the columns, reduced over the warp.
+__device__ __forceinline__ float bf16_row(
+    const float* __restrict__ x, const __nv_bfloat16* weights, int columns, int row, int part,
+    int split, int lane) {
+    const uint4* weight =
+        reinterpret_cast<const uint4*>(weights + static_cast<int64_t>(row) * columns);
+    const int vectors = columns / VECTOR;
+    float sum = 0.0f;
+#pragma unroll 4
+    for (int v = part * WARP + lane; v < vectors; v += split * WARP) {
+        const float4 low = *reinterpret_cast<const float4*>(x + v * VECTOR);
+        const float4 high = *reinterpret_cast<const float4*>(x + v * VECTOR + VECTOR / 2);
+        sum = dot8(__ldcs(weight + v), low, high, sum);
+    }
+#pragma unroll
+    for (int offset = WARP / 2; offset > 0; offset /= 2) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    }
+    return sum;
+}
+
+// One coded tile: this warp's share of the spans. Per span every lane issues its eight code
+// vectors, eight inputs and one float4 of the span's factors at once, so a span costs one memory
+// round trip; the factors pass through this warp's slice of `staged`. Returns, on lane l, the sum
+// of row `tile_row(l)`; lanes l and l ^ 1 hold the same row.
+__device__ __forceinline__ float coded_tile(
+    const float* __restrict__ x, const uint8_t* codes, const float* factors, int columns,
+    int zero, int tile, int part, int split, int lane, float4* staged) {
+    const int spans = columns / SPAN;
+    float sum[TILE_ROWS];
+#pragma unroll
+    for (int r = 0; r < TILE_ROWS; ++r) {
+        sum[r] = 0.0f;
+    }
+    const float offset = static_cast<float>(zero);
+    for (int span = part; span < spans; span += split) {
+        const int64_t tile_span = static_cast<int64_t>(tile) * spans + span;
+        const uint4* code = reinterpret_cast<const uint4*>(codes + tile_span * SPAN * TILE_ROWS);
+        const float4* factor =
+            reinterpret_cast<const float4*>(factors + tile_span * GROUPS * TILE_ROWS);
+        const float* input = x + span * SPAN;
+        uint4 bytes[GROUPS];
+        float xv[GROUPS];
+#pragma unroll
+        for (int group = 0; group < GROUPS; ++group) {
+            bytes[group] = __ldcs(code + group * GROUP + lane);
+            xv[group] = input[group * GROUP + lane];
+        }
+        const float4 own = __ldcs(factor + lane);
+        __syncwarp();
+        staged[lane] = own;
+        __syncwarp();
+#pragma unroll
+        for (int group = 0; group < GROUPS; ++group) {
+            const uint32_t words[4] = {bytes[group].x, bytes[group].y, bytes[group].z,
+                                       bytes[group].w};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float4 f = staged[group * (TILE_ROWS / 4) + w];
+                const float scaled[4] = {f.x * xv[group], f.y * xv[group], f.z * xv[group],
+                                         f.w * xv[group]};
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const float c = static_cast<float>((words[w] >> (8 * b)) & 0xffu) - offset;
+                    sum[4 * w + b] = fmaf(scaled[b], c, sum[4 * w + b]);
+                }
+            }
+        }
+    }
+    // Transposing tree: each step halves the rows a lane keeps and doubles their lanes.
+#pragma unroll
+    for (int half = TILE_ROWS / 2; half >= 1; half /= 2) {
+        const bool upper = (lane & (2 * half)) != 0;
+#pragma unroll
+        for (int r = 0; r < half; ++r) {
+            const float send = upper ? sum[r] : sum[r + half];
+            const float keep = upper ? sum[r + half] : sum[r];
+            sum[r] = keep + __shfl_xor_sync(0xffffffffu, send, 2 * half);
+        }
+    }
+    return sum[0] + __shfl_xor_sync(0xffffffffu, sum[0], 1);
+}
+
+// The tile row lane `lane` holds after `coded_tile`'s tree.
+__device__ __forceinline__ int tile_row(int lane) {
+    return (lane & 16 ? 8 : 0) + (lane & 8 ? 4 : 0) + (lane & 4 ? 2 : 0) + (lane & 2 ? 1 : 0);
+}
+
+// `CODED` entries read both storages; the others only BF16, in fewer registers.
+template <int SPLIT, bool CODED>
 __device__ __forceinline__ void project(
     const float* __restrict__ x,
     int columns,
     int segments,
-    const __nv_bfloat16* const (&weights)[MAX_SEGMENTS],
+    int zero,
+    const int (&storage)[MAX_SEGMENTS],
+    const void* const (&weights)[MAX_SEGMENTS],
+    const float* const (&factors)[MAX_SEGMENTS],
     float* const (&outs)[MAX_SEGMENTS],
     const int (&rows)[MAX_SEGMENTS]) {
-    constexpr int ROWS_PER_BLOCK = WARPS / SPLIT;
-    __shared__ float partial[WARPS];
-    // Find this CTA's segment and its first row there; constant indices keep the operands in
-    // registers.
+    constexpr int UNITS_PER_BLOCK = WARPS / SPLIT;
+    __shared__ float partial[WARPS][TILE_ROWS];
+    // One span's factors per warp: GROUPS * TILE_ROWS floats, one float4 per lane.
+    __shared__ float4 staged[WARPS][WARP];
+    // Find this CTA's segment and its first unit (row or tile) there; constant indices keep the
+    // operands in registers.
     int block = static_cast<int>(blockIdx.x);
-    const __nv_bfloat16* weight_rows = nullptr;
+    int kind = BF16;
+    const void* weight = nullptr;
+    const float* factor = nullptr;
     float* out = nullptr;
-    int count = 0;
+    int units = 0;
 #pragma unroll
     for (int s = 0; s < MAX_SEGMENTS; ++s) {
-        const int blocks = (rows[s] + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK;
+        const int count = CODED && storage[s] == CODED_STORAGE ? rows[s] / TILE_ROWS : rows[s];
+        const int blocks = (count + UNITS_PER_BLOCK - 1) / UNITS_PER_BLOCK;
         if (out == nullptr && s < segments) {
             if (block < blocks) {
-                weight_rows = weights[s];
+                kind = storage[s];
+                weight = weights[s];
+                factor = factors[s];
                 out = outs[s];
-                count = rows[s];
+                units = count;
             } else {
                 block -= blocks;
             }
@@ -76,71 +191,94 @@ __device__ __forceinline__ void project(
     const int warp = static_cast<int>(threadIdx.x) / WARP;
     const int lane = static_cast<int>(threadIdx.x) % WARP;
     const int part = warp % SPLIT;
-    const int row = block * ROWS_PER_BLOCK + warp / SPLIT;
-    // Rows past the segment's end still join the block barrier below.
-    const bool live = row < count;
+    const int unit = block * UNITS_PER_BLOCK + warp / SPLIT;
+    // Units past the segment's end still join the block barrier below.
+    const bool live = unit < units;
     float sum = 0.0f;
+    if constexpr (!CODED) {
+        kind = BF16;
+    }
     if (live) {
-        const uint4* weight =
-            reinterpret_cast<const uint4*>(weight_rows + static_cast<int64_t>(row) * columns);
-        const int vectors = columns / VECTOR;
-#pragma unroll 4
-        for (int v = part * WARP + lane; v < vectors; v += SPLIT * WARP) {
-            const float4 low = *reinterpret_cast<const float4*>(x + v * VECTOR);
-            const float4 high = *reinterpret_cast<const float4*>(x + v * VECTOR + VECTOR / 2);
-            sum = dot8(__ldcs(weight + v), low, high, sum);
+        if constexpr (CODED) {
+            sum = kind == CODED_STORAGE
+                      ? coded_tile(x, static_cast<const uint8_t*>(weight), factor, columns, zero,
+                                   unit, part, SPLIT, lane, staged[warp])
+                      : bf16_row(x, static_cast<const __nv_bfloat16*>(weight), columns, unit,
+                                 part, SPLIT, lane);
+        } else {
+            sum = bf16_row(x, static_cast<const __nv_bfloat16*>(weight), columns, unit, part,
+                           SPLIT, lane);
         }
     }
-#pragma unroll
-    for (int offset = WARP / 2; offset > 0; offset /= 2) {
-        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
-    }
+    // A BF16 row's sum is on every lane; a tile's row `tile_row(l)` on lanes l and l ^ 1.
+    const bool coded = kind == CODED_STORAGE;
+    const bool writer = coded ? (lane & 1) == 0 : lane == 0;
+    const int index = coded ? tile_row(lane) : 0;
+    const int target = coded ? unit * TILE_ROWS + index : unit;
     if constexpr (SPLIT == 1) {
-        if (live && lane == 0) {
-            out[row] = sum;
+        if (live && writer) {
+            out[target] = sum;
         }
     } else {
-        if (lane == 0) {
-            partial[warp] = sum;
+        if (writer) {
+            partial[warp][index] = sum;
         }
         __syncthreads();
-        if (live && part == 0 && lane == 0) {
-            float total = partial[warp];
+        if (live && part == 0 && writer) {
+            float total = partial[warp][index];
 #pragma unroll
             for (int p = 1; p < SPLIT; ++p) {
-                total += partial[warp + p];
+                total += partial[warp + p][index];
             }
-            out[row] = total;
+            out[target] = total;
         }
     }
 }
 
 }  // namespace
 
-// Every entry takes the input, its columns, the segment count, then eight weights, eight
-// outputs and eight row counts; unused segments pass null pointers and zero rows.
+// Every entry takes the input, its columns, the segment count and the code zero point, then per
+// segment slot its storage code, weight (BF16 values or codes), factors (coded segments), output
+// and rows; unused slots pass zero rows and null pointers.
 #define DENSE_GEMV_PARAMETERS                                                                    \
-    const float *__restrict__ x, int columns, int segments, const __nv_bfloat16 *w0,             \
-        const __nv_bfloat16 *w1, const __nv_bfloat16 *w2, const __nv_bfloat16 *w3,               \
-        const __nv_bfloat16 *w4, const __nv_bfloat16 *w5, const __nv_bfloat16 *w6,               \
-        const __nv_bfloat16 *w7, float *o0, float *o1, float *o2, float *o3, float *o4,          \
-        float *o5, float *o6, float *o7, int r0, int r1, int r2, int r3, int r4, int r5, int r6, \
-        int r7
+    const float *__restrict__ x, int columns, int segments, int zero, int k0, int k1, int k2,    \
+        int k3, int k4, int k5, int k6, int k7, const void *w0, const void *w1, const void *w2,  \
+        const void *w3, const void *w4, const void *w5, const void *w6, const void *w7,          \
+        const float *f0, const float *f1, const float *f2, const float *f3, const float *f4,     \
+        const float *f5, const float *f6, const float *f7, float *o0, float *o1, float *o2,      \
+        float *o3, float *o4, float *o5, float *o6, float *o7, int r0, int r1, int r2, int r3,   \
+        int r4, int r5, int r6, int r7
 
-#define DENSE_GEMV_BODY(SPLIT)                                                                   \
-    const __nv_bfloat16* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};         \
+#define DENSE_GEMV_BODY(SPLIT, CODED)                                                            \
+    const int storage[MAX_SEGMENTS] = {k0, k1, k2, k3, k4, k5, k6, k7};                          \
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};                  \
+    const float* const factors[MAX_SEGMENTS] = {f0, f1, f2, f3, f4, f5, f6, f7};                 \
     float* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};                          \
     const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};                             \
-    project<SPLIT>(x, columns, segments, weights, outs, rows);
+    project<SPLIT, CODED>(x, columns, segments, zero, storage, weights, factors, outs, rows);
 
+// BF16-only launches.
 extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_s1(DENSE_GEMV_PARAMETERS) {
-    DENSE_GEMV_BODY(1)
+    DENSE_GEMV_BODY(1, false)
 }
 
 extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_s2(DENSE_GEMV_PARAMETERS) {
-    DENSE_GEMV_BODY(2)
+    DENSE_GEMV_BODY(2, false)
 }
 
 extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_s4(DENSE_GEMV_PARAMETERS) {
-    DENSE_GEMV_BODY(4)
+    DENSE_GEMV_BODY(4, false)
+}
+
+// Launches with at least one coded segment.
+extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_coded_s1(DENSE_GEMV_PARAMETERS) {
+    DENSE_GEMV_BODY(1, true)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_coded_s2(DENSE_GEMV_PARAMETERS) {
+    DENSE_GEMV_BODY(2, true)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_coded_s4(DENSE_GEMV_PARAMETERS) {
+    DENSE_GEMV_BODY(4, true)
 }

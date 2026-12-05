@@ -388,7 +388,8 @@ impl BatchBuilder<'_> {
         Ok(false)
     }
 
-    /// Record one state node over the pooled roots, addressed through the whole metadata tensor.
+    /// Record one node over every pooled row at once: a state node over the pooled roots, or a
+    /// stateless one, addressed through `metadata`.
     fn record_pooled_state(
         &mut self,
         scope: &Recording<'_>,
@@ -416,6 +417,43 @@ impl BatchBuilder<'_> {
         Ok(())
     }
 
+    /// Record the fused run that opens at `index` over the pooled rows, as a flat capture when the
+    /// pool holds one lane; return how many nodes it covered, zero unless `fusable`. Fused runs
+    /// neither take nor feed a quantized-activation role.
+    fn record_slot_run(
+        &mut self,
+        scope: &Recording<'_>,
+        arena: &mut ActivationArena,
+        metadata: &Allocation<i32>,
+        (quant_plan, index, fusable): (&nvfp4_gemm::QuantPairPlan, usize, bool),
+    ) -> Result<usize> {
+        if !fusable || quant_plan.role(index).is_some() || quant_plan.role(index + 1).is_some() {
+            return Ok(0);
+        }
+        let mut no_fusion = None;
+        let mode = if arena.lanes() == 1 {
+            CaptureMode::Flat
+        } else {
+            CaptureMode::Pooled
+        };
+        Capture {
+            scope,
+            arena,
+            weights: self.weights,
+            nvfp4: self.nvfp4,
+            attention: self.attention,
+            states: self.states,
+            fp8_states: self.fp8_states,
+            metadata: buffer(metadata)?,
+            table: buffer(&self.tables[0])?,
+            external: buffer(self.external)?,
+            capacity: self.capacity,
+            fusion: &mut no_fusion,
+            mode,
+        }
+        .record_run(self.graph, index)
+    }
+
     fn capture_slots(
         &mut self,
         arena: &mut ActivationArena,
@@ -434,9 +472,25 @@ impl BatchBuilder<'_> {
         let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
         self.nvfp4.begin_quant_capture();
         let result = self.device.tile().capture(|scope| {
-            let mut no_fusion = None;
+            // Nodes before this index were recorded by a fused run that opened earlier.
+            let mut covered = 0;
             for (index, node) in self.graph.nodes.iter().enumerate() {
                 self.nvfp4.enter_quant_node(index, quant_plan.role(index));
+                if index < covered {
+                    continue;
+                }
+                // A profiled graph keeps one boundary per node; prompt fusion owns its nodes.
+                let fusable = fusion.is_none() && profile.is_none();
+                covered = index
+                    + self.record_slot_run(
+                        scope,
+                        arena,
+                        metadata_owner,
+                        (&quant_plan, index, fusable),
+                    )?;
+                if covered > index {
+                    continue;
+                }
                 if !read_logits && node.outputs.iter().any(|id| Some(*id) == self.graph.logits) {
                     self.nvfp4.clear_quant_reuse();
                     continue;
@@ -473,22 +527,9 @@ impl BatchBuilder<'_> {
                 }
                 match dispatch32(node, self.weights) {
                     Dispatch32::Linear => return Err(error("slot decode linear dispatch")),
-                    Dispatch32::Batched => Capture {
-                        scope,
-                        arena,
-                        weights: self.weights,
-                        nvfp4: self.nvfp4,
-                        attention: self.attention,
-                        states: self.states,
-                        fp8_states: self.fp8_states,
-                        metadata: buffer(&metadata[0])?,
-                        table: buffer(&self.tables[0])?,
-                        external: buffer(self.external)?,
-                        capacity: self.capacity,
-                        fusion: &mut no_fusion,
-                        mode: CaptureMode::Pooled,
+                    Dispatch32::Batched => {
+                        self.record_pooled_state(scope, node, arena, &metadata[0])?;
                     }
-                    .record(node)?,
                     Dispatch32::Row => {
                         for lane in 0..width {
                             Capture {

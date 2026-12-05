@@ -6,7 +6,9 @@ use super::draft::Draft;
 use super::encoder::Encoder;
 use super::vision::Vision;
 use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8};
-use crate::contract::grouped_int::{GroupedIntPlan, GroupedIntWeight};
+use crate::contract::grouped_int::{
+    CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight,
+};
 use crate::contract::plan::{
     BinaryOp, DeltaKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, ExpertPlan,
     Fp4QuantPlan, Fp4ScalePlan, Fp8QuantPlan, FusionNormPlan, GemmPlan, GreedyPlan, LastRowsPlan,
@@ -18,6 +20,7 @@ use crate::contract::plan::{
 };
 use crate::contract::recording::Recording;
 use infer_core::Result;
+use infer_ir::{CodeOffset, GROUPED_INT_SPAN, GroupedIntFormat};
 
 pub trait Projection: Send + Sync {
     /// Project `[rows, columns]` rows into `[rows, outputs]`, by the kernel the plan names.
@@ -68,13 +71,14 @@ pub trait Projection: Send + Sync {
     }
 
     /// Project one flat row `x` by every weight of `segments` in one launch; each segment's
-    /// `[outputs, columns]` BF16 weight writes its own `[outputs]` output.
+    /// `[outputs, columns]` weight writes its own `[outputs]` output.
     ///
-    /// Returns `false` and records nothing when this device cannot load the kernel or an operand
-    /// is not 16-byte aligned; the caller then projects each segment alone.
+    /// Returns `false` and records nothing when this device cannot load the kernel, an operand
+    /// is not 16-byte aligned, or the coded segments disagree on their zero point; the caller then
+    /// projects each segment alone.
     /// # Errors
-    /// Fails when there are no segments or more than [`MAX_DENSE_SEGMENTS`], an extent disagrees
-    /// with `x`, or the launch is rejected.
+    /// Fails when there are no segments or more than [`MAX_DENSE_SEGMENTS`], a coded weight that
+    /// [`SegmentWeight::takes`] refuses, an extent that disagrees with `x`, or a rejected launch.
     fn dense_segments(
         &self,
         recording: &Recording<'_>,
@@ -578,11 +582,36 @@ pub const MAX_DENSE_SEGMENTS: usize = 8;
 /// One weight of a shared-input projection and the output it writes.
 #[derive(Clone, Copy, Debug)]
 pub struct DenseSegment<'a> {
-    /// `[outputs, columns]` BF16 weight.
-    pub weight: Buffer<'a, Bf16>,
+    /// `[outputs, columns]` weight.
+    pub weight: SegmentWeight<'a>,
     /// `[outputs]` output.
     pub out: Buffer<'a, f32>,
 }
+
+/// The storage of one [`DenseSegment`] weight.
+#[derive(Clone, Copy, Debug)]
+pub enum SegmentWeight<'a> {
+    /// BF16 values.
+    Bf16(Buffer<'a, Bf16>),
+    /// Grouped integer codes that [`Self::takes`] accepts.
+    Coded(GroupedIntWeight<'a>),
+}
+
+impl SegmentWeight<'_> {
+    /// Whether a shared-input launch reads a grouped-int `[outputs, columns]` matrix of `format`:
+    /// one byte per code, a zero point and no bias, 32-value groups, whole tiles and spans.
+    #[must_use]
+    pub fn takes(format: GroupedIntFormat, outputs: usize, columns: usize) -> bool {
+        CodePacking::of(format) == CodePacking::Byte
+            && matches!(format.offset(), CodeOffset::Zero(_))
+            && format.group_values() == SEGMENT_GROUP
+            && outputs.is_multiple_of(GROUPED_INT_TILE_ROWS)
+            && columns.is_multiple_of(GROUPED_INT_SPAN)
+    }
+}
+
+/// Values per factor of a coded segment.
+const SEGMENT_GROUP: usize = 32;
 
 /// A projection's weight, in the storage its checkpoint uses.
 #[derive(Clone, Copy, Debug)]
