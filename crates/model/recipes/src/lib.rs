@@ -3,5 +3,6 @@ pub mod block_residual;
 pub mod decoder;
 pub mod encoder;
 pub mod features;
+pub mod hyper_connection;
 
 mod moe;

@@ -1,3 +1,4 @@
+use crate::hyper_connection::execute as hc_execute;
 use crate::mixing::execute as mixing_execute;
 use crate::moe::execute as moe_execute;
 use infer_core::{Error, Result};
@@ -82,6 +83,13 @@ pub fn execute(
             // Shape/row width is resolved by the caller; input is the selected row.
             one(weight.to_vec())
         }
+        TensorOp::StreamBroadcast { .. }
+        | TensorOp::GroupedRmsNorm { .. }
+        | TensorOp::StreamGateMean { .. }
+        | TensorOp::StreamScatterAdd { .. }
+        | TensorOp::PleEmbed { .. }
+        | TensorOp::PleGate { .. }
+        | TensorOp::DilatedConv { .. } => hc_execute(op, inputs, state),
         TensorOp::ShortConv { .. }
         | TensorOp::DepthMix { .. }
         | TensorOp::HeadClip { .. }
@@ -148,20 +156,7 @@ pub fn execute(
         TensorOp::ScaleConst { scale } => one(inputs[0].iter().map(|x| *x * scale).collect()),
         TensorOp::Sigmoid => one(inputs[0].iter().map(|x| sigmoid(*x)).collect()),
         TensorOp::Concat => one(inputs.concat()),
-        TensorOp::Multiply | TensorOp::Add | TensorOp::Subtract => {
-            if inputs[0].len() != inputs[1].len() {
-                return Err(Error::invalid("elementwise dimensions"));
-            }
-            one(inputs[0]
-                .iter()
-                .zip(inputs[1])
-                .map(|(a, b)| match op {
-                    TensorOp::Add => a + b,
-                    TensorOp::Subtract => a - b,
-                    _ => a * b,
-                })
-                .collect())
-        }
+        TensorOp::Multiply | TensorOp::Add | TensorOp::Subtract => elementwise(op, inputs),
     }
     .and_then(|outputs| {
         if outputs.iter().flatten().any(|v| !v.is_finite()) {
@@ -172,6 +167,23 @@ pub fn execute(
             Ok(outputs)
         }
     })
+}
+
+fn elementwise(op: &TensorOp, inputs: &[&[f32]]) -> Result<Vec<Vec<f32>>> {
+    if inputs[0].len() != inputs[1].len() {
+        return Err(Error::invalid("elementwise dimensions"));
+    }
+    Ok(vec![
+        inputs[0]
+            .iter()
+            .zip(inputs[1])
+            .map(|(a, b)| match op {
+                TensorOp::Add => a + b,
+                TensorOp::Subtract => a - b,
+                _ => a * b,
+            })
+            .collect(),
+    ])
 }
 
 #[expect(

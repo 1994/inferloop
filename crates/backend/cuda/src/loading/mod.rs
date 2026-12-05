@@ -20,7 +20,8 @@ use crate::constants::MAX_VERIFICATION_WIDTH;
 use crate::constants::MID_PREFILL_LANES;
 use crate::constants::PREFILL_LANES;
 use crate::constants::WIDE_PREFILL_LANES;
-use crate::device::DeviceProfile;
+use crate::device::{DeviceProfile, PinnedUpload};
+use crate::resident::capture_hyper_connection::MAX_PLE_STAGING_ROWS;
 
 use crate::device::image_preprocess::Capability as ImageCapability;
 use crate::device::{CudaImageProcessor as ImageProcessor, ImageBatch};
@@ -53,12 +54,13 @@ use crate::{
 use infer_core::{Error, ModelId, Result};
 use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{
-    BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, ModelIr,
+    BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, ModelIr, PleNgram,
+    Topology,
 };
-use infer_models::QuantizedPackage;
+use infer_models::{PleHostTable, QuantizedPackage};
 use infer_spi::ImagePreprocessing;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 /// Interleaved channels in a decoded RGB image.
 const IMAGE_CHANNELS: usize = 3;
 pub use weights::floats;
@@ -167,6 +169,28 @@ struct Draft {
 
 /// Immutable shared model resources. CUDA graphs retain weights independently of this factory.
 /// Mutable Conv/GDN/KV and activations are allocated separately for each request.
+/// Host-side Engram/PLE n-gram lookup state plus its pinned H2D staging ring.
+struct PleUploader {
+    ple: PleNgram,
+    table: PleHostTable,
+    upload: PinnedUpload<f32>,
+    scratch: Vec<f32>,
+}
+
+impl PleUploader {
+    fn new(device: &CudaDevice, ple: PleNgram, table: PleHostTable) -> Result<Self> {
+        let elements = MAX_PLE_STAGING_ROWS
+            .checked_mul(ple.width())
+            .ok_or_else(|| Error::invalid("PLE pinned upload overflow"))?;
+        Ok(Self {
+            ple,
+            table,
+            upload: PinnedUpload::single(device, elements)?,
+            scratch: Vec::new(),
+        })
+    }
+}
+
 pub struct LoadedModel {
     device: CudaDevice,
     profile: DeviceProfile,
@@ -178,6 +202,8 @@ pub struct LoadedModel {
     dflash2: Option<Arc<DraftWeights>>,
     /// Resident weights for a bidirectional PLE encoder, absent for autoregressive decoders.
     encoder: Option<Arc<EncoderWeights>>,
+    /// Host-mapped Engram/PLE table and pinned uploader, present for Qwen4 models with PLE.
+    ple: Option<Mutex<PleUploader>>,
     vision: Option<LoadedVision>,
     imported: infer_spi::ImportedModel,
     mtp_depth: usize,
@@ -523,6 +549,18 @@ impl LoadedModel {
         let requirements = package.imported.requirements.clone();
         let vision = bind_vision_phase(&device, &mut package, options.vision)?;
         let imported = package.imported.clone();
+        let ple = match (&package.imported.model.topology, package.ple_table.take()) {
+            (Some(Topology::HyperConnection(hc)), Some(table)) => match &hc.ple {
+                Some(spec) => Some(Mutex::new(PleUploader::new(&device, spec.clone(), table)?)),
+                None => None,
+            },
+            (Some(Topology::HyperConnection(hc)), None) if hc.ple.is_some() => {
+                return Err(Error::invalid(
+                    "Qwen4 PLE topology requires host-resident per_layer_token_embd table",
+                ));
+            }
+            _ => None,
+        };
         let loaded = Self {
             device,
             profile,
@@ -532,6 +570,7 @@ impl LoadedModel {
             draft,
             dflash2,
             encoder: None,
+            ple,
             vision,
             imported,
             mtp_depth: options.mtp_depth,
@@ -586,6 +625,7 @@ impl LoadedModel {
             draft: None,
             dflash2: None,
             encoder: Some(encoder),
+            ple: None,
             vision: None,
             imported,
             mtp_depth: 0,
@@ -596,6 +636,82 @@ impl LoadedModel {
             device_timing: options.device_timing,
         })
     }
+    pub(crate) const fn has_ple(&self) -> bool {
+        self.ple.is_some()
+    }
+
+    /// Sparse-attention indexer token budget for Qwen4 QSA models, if configured.
+    #[must_use]
+    pub(crate) const fn sparse_attention_budget(&self) -> Option<usize> {
+        match &self.model.topology {
+            Some(Topology::HyperConnection(hc)) => hc.sparse_attention_budget,
+            _ => None,
+        }
+    }
+
+    /// Reject sequences that exceed the QSA sparse-attention budget (dense execution is exact up
+    /// to `budget` tokens, and sparse selection beyond `budget` is not yet enabled).
+    /// # Errors
+    /// Returns an unsupported error when `end_position` exceeds the configured budget.
+    pub(crate) fn check_sparse_budget(&self, end_position: usize) -> Result<()> {
+        if let Some(budget) = self.sparse_attention_budget()
+            && end_position > budget
+        {
+            return Err(Error::unsupported(format!(
+                "Qwen4 sparse attention beyond indexer budget ({budget} tokens) is not yet \
+                 supported; sequence reached {end_position} tokens"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Compute and asynchronously upload Engram/PLE embedding rows for one contiguous token chunk.
+    /// `history` holds previously committed tokens `[0..start)`, `prior` holds tokens already
+    /// processed in the current step `[start..offset)`, and `chunk` holds the tokens to run now.
+    /// # Errors
+    /// Rejects a poisoned lock, out-of-range PLE row lookup, or failed H2D upload.
+    pub(crate) fn upload_ple_chunk(
+        &self,
+        history: &[u32],
+        prior: &[u32],
+        chunk: &[u32],
+    ) -> Result<()> {
+        let Some(ple_lock) = &self.ple else {
+            return Ok(());
+        };
+        let staging = self
+            .weights
+            .ple_staging
+            .as_ref()
+            .ok_or_else(|| Error::invariant("PLE staging allocation missing"))?;
+        ple_lock
+            .lock()
+            .map_err(|_| Error::invariant("PLE uploader lock poisoned"))?
+            .upload_chunk(&self.device, staging, history, prior, chunk)
+    }
+
+    /// Compute and asynchronously upload Engram/PLE embedding rows for active pooled decode slots.
+    /// # Errors
+    /// Rejects a poisoned lock, out-of-range PLE row lookup, or failed H2D upload.
+    pub(crate) fn upload_ple_slots(
+        &self,
+        pool_width: usize,
+        entries: &[(usize, &[u32], u32)],
+    ) -> Result<()> {
+        let Some(ple_lock) = &self.ple else {
+            return Ok(());
+        };
+        let staging = self
+            .weights
+            .ple_staging
+            .as_ref()
+            .ok_or_else(|| Error::invariant("PLE staging allocation missing"))?;
+        ple_lock
+            .lock()
+            .map_err(|_| Error::invariant("PLE uploader lock poisoned"))?
+            .upload_slots(&self.device, staging, pool_width, entries)
+    }
+
     fn prepare_attention(&self) -> Result<()> {
         let phase = phase::Phase::start("attention_tuning", "preparing hardware attention choices");
         prepare(&self.device, &self.graph, &self.weights).map_err(|e| phase.fail(&e))?;
@@ -1171,6 +1287,90 @@ mod parallel_quant_pool_tests;
 #[cfg(test)]
 #[cfg(feature = "cuda")]
 mod pool_gemv_cost_tests;
+
+impl PleUploader {
+    fn upload_chunk(
+        &mut self,
+        device: &CudaDevice,
+        staging: &Allocation<f32>,
+        history: &[u32],
+        prior: &[u32],
+        chunk: &[u32],
+    ) -> Result<()> {
+        let width = self.ple.width();
+        let n_prev = self.ple.ngram_size.saturating_sub(1);
+        let total = chunk
+            .len()
+            .checked_mul(width)
+            .ok_or_else(|| Error::invalid("PLE chunk size overflow"))?;
+        self.scratch.resize(total, 0.0);
+        let mut prev_buf = [0u32; infer_ir::MAX_PLE_NGRAM];
+        for (i, &tok) in chunk.iter().enumerate() {
+            let prev_len = gather_prev(history, prior, chunk, i, n_prev, &mut prev_buf);
+            self.table.lookup_token(
+                &self.ple,
+                tok,
+                &prev_buf[..prev_len],
+                &mut self.scratch[i * width..(i + 1) * width],
+            )?;
+        }
+        self.upload.copy(device, staging, &self.scratch[..total])
+    }
+
+    fn upload_slots(
+        &mut self,
+        device: &CudaDevice,
+        staging: &Allocation<f32>,
+        pool_width: usize,
+        entries: &[(usize, &[u32], u32)],
+    ) -> Result<()> {
+        let width = self.ple.width();
+        let n_prev = self.ple.ngram_size.saturating_sub(1);
+        let total = pool_width
+            .checked_mul(width)
+            .ok_or_else(|| Error::invalid("PLE slot staging overflow"))?;
+        self.scratch.clear();
+        self.scratch.resize(total, 0.0);
+        for &(slot, history, token) in entries {
+            if slot >= pool_width {
+                return Err(Error::invalid("PLE slot index out of bounds"));
+            }
+            let start = history.len().saturating_sub(n_prev);
+            self.table.lookup_token(
+                &self.ple,
+                token,
+                &history[start..],
+                &mut self.scratch[slot * width..(slot + 1) * width],
+            )?;
+        }
+        self.upload.copy(device, staging, &self.scratch[..total])
+    }
+}
+
+/// Collect up to `n_prev` oldest-first predecessor tokens for position `index` inside `chunk`,
+/// reading backwards through `chunk[..index]`, `prior`, and `history`.
+fn gather_prev(
+    history: &[u32],
+    prior: &[u32],
+    chunk: &[u32],
+    index: usize,
+    n_prev: usize,
+    out: &mut [u32],
+) -> usize {
+    let total_prev = history.len() + prior.len() + index;
+    let take = n_prev.min(total_prev).min(out.len());
+    let start = total_prev - take;
+    for (slot, abs_idx) in (start..total_prev).enumerate() {
+        out[slot] = if abs_idx < history.len() {
+            history[abs_idx]
+        } else if abs_idx < history.len() + prior.len() {
+            prior[abs_idx - history.len()]
+        } else {
+            chunk[abs_idx - history.len() - prior.len()]
+        };
+    }
+    take
+}
 
 #[cfg(test)]
 mod pool_gemv_model_tests;

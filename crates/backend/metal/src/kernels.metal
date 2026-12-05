@@ -237,6 +237,50 @@ struct Q6_KBlocks {
   }
   SPAN_FORMS
 };
+constant char KVALUES_IQ4NL[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+struct IQ4_NLBlocks {
+  static uint values() { return 32; }
+  static uint bytes() { return 18; }
+  struct Span {
+    device const uchar* q; float d;
+    void decode(uint at, uint n, thread float* out) const {
+      for(uint i=0;i<n;i++) {
+        uint j=at+i;
+        uint nibble=j<16 ? (q[j]&15) : (q[j-16]>>4);
+        out[i]=d*float(KVALUES_IQ4NL[nibble]);
+      }
+    }
+  };
+  static Span span(device const uchar* row, uint chunk) {
+    device const uchar* b=row+chunk*18;
+    return {b+2, half_at(b)};
+  }
+  SPAN_FORMS
+};
+struct IQ4_XSBlocks {
+  static uint values() { return 256; }
+  static uint bytes() { return 136; }
+  struct Span {
+    device const uchar* q; float dl;
+    void decode(uint at, uint n, thread float* out) const {
+      for(uint i=0;i<n;i++) {
+        uint j=at+i;
+        uint nibble=j<16 ? (q[j]&15) : (q[j-16]>>4);
+        out[i]=dl*float(KVALUES_IQ4NL[nibble]);
+      }
+    }
+  };
+  static Span span(device const uchar* row, uint chunk) {
+    device const uchar* b=row+(chunk/8)*136;
+    uint sub=chunk%8;
+    float d=half_at(b);
+    ushort sh=ushort(b[2])|(ushort(b[3])<<8);
+    uint sl=b[4+sub/2];
+    int ls=int(((sl>>(4*(sub&1)))&15)|(((sh>>(2*sub))&3)<<4));
+    return {b+8+sub*16, d*float(ls-32)};
+  }
+  SPAN_FORMS
+};
 // MLX affine groups, repacked at load as [scale f32][bias f32][SPAN codes of BITS bits, packed
 // little-endian as MLX packs them]; a value is fma(scale, code, bias).
 template<uint BITS, uint SPAN>
@@ -278,6 +322,8 @@ inline float matrix_value(device const float* data, uint row, uint col, uint wid
     case INFER_ENCODING_Q4_K: return Q4_KBlocks::value(bytes+row*(width/256)*144, col);
     case INFER_ENCODING_Q5_K: return Q5_KBlocks::value(bytes+row*(width/256)*176, col);
     case INFER_ENCODING_Q6_K: return Q6_KBlocks::value(bytes+row*(width/256)*210, col);
+    case INFER_ENCODING_IQ4_NL: return IQ4_NLBlocks::value(bytes+row*(width/32)*18, col);
+    case INFER_ENCODING_IQ4_XS: return IQ4_XSBlocks::value(bytes+row*(width/256)*136, col);
 #define AFFINE_VALUE(CODE, TYPE) case CODE: return TYPE::value(bytes+row*(width/TYPE::values())*TYPE::bytes(), col);
     AFFINE_VALUE(INFER_ENCODING_AFFINE4G32, Affine4G32Blocks)
     AFFINE_VALUE(INFER_ENCODING_AFFINE4G64, Affine4G64Blocks)
@@ -362,6 +408,8 @@ GROUPED("q8_0", Q8_0Blocks)
 GROUPED("q4_k", Q4_KBlocks)
 GROUPED("q5_k", Q5_KBlocks)
 GROUPED("q6_k", Q6_KBlocks)
+GROUPED("iq4_nl", IQ4_NLBlocks)
+GROUPED("iq4_xs", IQ4_XSBlocks)
 GROUPED("affine4g32", Affine4G32Blocks)
 GROUPED("affine4g64", Affine4G64Blocks)
 GROUPED("affine4g128", Affine4G128Blocks)
@@ -448,6 +496,8 @@ MATRIX("q8_0", GroupedStage<Q8_0Blocks>, true)
 MATRIX("q4_k", GroupedStage<Q4_KBlocks>, true)
 MATRIX("q5_k", GroupedStage<Q5_KBlocks>, true)
 MATRIX("q6_k", GroupedStage<Q6_KBlocks>, true)
+MATRIX("iq4_nl", GroupedStage<IQ4_NLBlocks>, true)
+MATRIX("iq4_xs", GroupedStage<IQ4_XSBlocks>, true)
 MATRIX("affine4g32", GroupedStage<Affine4G32Blocks>, true)
 MATRIX("affine4g64", GroupedStage<Affine4G64Blocks>, true)
 MATRIX("affine4g128", GroupedStage<Affine4G128Blocks>, true)
@@ -543,6 +593,8 @@ EXPERT_BLOCKS("q8_0", Q8_0Blocks)
 EXPERT_BLOCKS("q4_k", Q4_KBlocks)
 EXPERT_BLOCKS("q5_k", Q5_KBlocks)
 EXPERT_BLOCKS("q6_k", Q6_KBlocks)
+EXPERT_BLOCKS("iq4_nl", IQ4_NLBlocks)
+EXPERT_BLOCKS("iq4_xs", IQ4_XSBlocks)
 EXPERT_BLOCKS("affine4g32", Affine4G32Blocks)
 EXPERT_BLOCKS("affine4g64", Affine4G64Blocks)
 EXPERT_BLOCKS("affine4g128", Affine4G128Blocks)
@@ -821,4 +873,70 @@ kernel void binary(BUFFERS(BinaryArgs), THREAD) {
 kernel void embedding(BUFFERS(EmbeddingArgs), THREAD) {
   if(t<p.width*s.rows)
     out[t]=matrix_value(x,row_info[t/p.width].token,t%p.width,p.width,p.encodings&INFER_ENCODING_MASK);
+}
+// Hyper-connection and Engram/PLE operators.
+kernel void stream_broadcast(BUFFERS(StreamBroadcastArgs), THREAD) {
+  uint total=p.streams*p.hidden;
+  if(t<total*s.rows) {
+    uint row=t/total, d=t%p.hidden;
+    out[t]=x[row*p.hidden+d];
+  }
+}
+kernel void grouped_rms_norm(BUFFERS(GroupedRmsNormArgs), GROUP) {
+  threadgroup float partials[MAX_SIMDGROUPS];
+  uint start=group*p.head_dim, st=group%p.streams, w_base=st*p.head_dim;
+  float sum=0;
+  for(uint i=tid;i<p.head_dim;i+=threads) sum+=x[start+i]*x[start+i];
+  float scale=rsqrt(group_sum(sum,partials,sg,lane,sgs)/float(p.head_dim)+p.epsilon);
+  for(uint i=tid;i<p.head_dim;i+=threads)
+    out[start+i]=x[start+i]*scale*weight(w,w_base+i,1,p.encodings);
+}
+kernel void stream_gate_mean(BUFFERS(StreamGateMeanArgs), THREAD) {
+  if(t<p.hidden*s.rows) {
+    uint row=t/p.hidden, d=t%p.hidden, base=row*p.streams*p.hidden+d;
+    float acc=0;
+    for(uint st=0;st<p.streams;st++) {
+      uint at=base+st*p.hidden;
+      acc+=x[at]*sig(w[at]);
+    }
+    out[t]=acc/float(p.streams);
+  }
+}
+kernel void stream_scatter_add(BUFFERS(StreamScatterAddArgs), THREAD) {
+  uint total=p.streams*p.hidden;
+  if(t<total*s.rows) {
+    uint row=t/total, rem=t%total, st=rem/p.hidden, d=rem%p.hidden;
+    float g=2.0f*sig(v[row*p.streams+st]);
+    out[t]=x[t]+g*w[row*p.hidden+d];
+  }
+}
+kernel void ple_embed(BUFFERS(PleEmbedArgs), THREAD) {
+  if(t<p.width*s.rows) out[t]=state[t];
+}
+kernel void ple_gate(BUFFERS(PleGateArgs), GROUP) {
+  threadgroup float partials[MAX_SIMDGROUPS];
+  uint row=group/p.streams, start=group*p.hidden;
+  float dot=0;
+  for(uint i=tid;i<p.hidden;i+=threads) dot+=x[start+i]*w[start+i];
+  float sc=group_sum(dot,partials,sg,lane,sgs)*rsqrt(float(p.hidden));
+  float sgn=sc>0.0f ? 1.0f : (sc<0.0f ? -1.0f : 0.0f);
+  float g=sig(sgn*sqrt(max(fabs(sc),1e-6f)));
+  uint vbase=row*p.hidden;
+  for(uint i=tid;i<p.hidden;i+=threads) out[start+i]=g*v[vbase+i];
+}
+kernel void dilated_conv(RECURRENT(DilatedConvArgs), THREAD) {
+  if(t>=p.channels*s.runs) return;
+  RunInfo run=runs[t/p.channels];
+  device float* state=states[t/p.channels].data;
+  t%=p.channels;
+  uint hist=(p.taps-1)*p.dilation;
+  uint start=t*hist;
+  for(uint row=run.first_row;row<run.first_row+run.rows;row++) {
+    float cur=x[row*p.channels+t];
+    float sum=cur*weight(w,t*p.taps+(p.taps-1),1,p.encodings);
+    for(uint k=0;k+1<p.taps;k++) sum+=state[start+k*p.dilation]*weight(w,t*p.taps+k,1,p.encodings);
+    out[row*p.channels+t]=sil(sum);
+    for(uint i=0;i+1<hist;i++) state[start+i]=state[start+i+1];
+    if(hist>0) state[start+hist-1]=cur;
+  }
 }

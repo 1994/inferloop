@@ -211,6 +211,19 @@ impl GgufPackage {
         &self.slots
     }
 
+    /// Physical `(shard_path, absolute_offset, byte_len)` for one canonical slot, enabling direct
+    /// read-only memory mapping of large host-resident tables such as `per_layer_token_embd.weight`.
+    /// # Errors
+    /// Rejects an unknown slot or an offset overflow.
+    pub fn slot_location(&self, slot: &str) -> Result<(&Path, u64, u64)> {
+        let source = &self
+            .slots
+            .get(slot)
+            .ok_or_else(|| Error::invalid(format!("missing GGUF slot {slot}")))?
+            .source;
+        self.file.tensor_location(source)
+    }
+
     /// Raw stored blocks for one HF slot.
     /// # Errors
     /// Rejects an unknown slot or a read over budget.

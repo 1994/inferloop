@@ -13,6 +13,7 @@ use crate::tile::backend_error;
 use crate::tile::runtime::{Argument, KernelLaunch};
 use cuda_core::{Device, Function};
 use infer_core::{Error, Result};
+use infer_ir::GroupedIntFormat;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -29,14 +30,36 @@ const NVFP4_GROUP: usize = 16;
 const BLOCK: usize = 32;
 /// Bytes of one `Q8_0` block: an F16 scale and 32 int8 values.
 const Q8_BYTES: usize = 34;
+/// Elements in one k-quant super-block (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`).
+const K_BLOCK: usize = 256;
+/// Stored bytes of one `Q4_K` super-block.
+const Q4_K_BYTES: usize = 144;
+/// Stored bytes of one `Q5_K` super-block.
+const Q5_K_BYTES: usize = 176;
+/// Stored bytes of one `Q6_K` super-block.
+const Q6_K_BYTES: usize = 210;
+/// Stored bytes of one `IQ4_NL` block.
+const IQ4_NL_BYTES: usize = 18;
+/// Stored bytes of one `IQ4_XS` super-block.
+const IQ4_XS_BYTES: usize = 136;
 /// Every entry of the module.
-const ENTRIES: [&str; 6] = [
+const ENTRIES: [&str; 16] = [
     "expert_nvfp4",
     "expert_mxfp8",
     "expert_q8_0",
+    "expert_q4_k",
+    "expert_q5_k",
+    "expert_q6_k",
+    "expert_iq4_nl",
+    "expert_iq4_xs",
     "expert_major_nvfp4",
     "expert_major_mxfp8",
     "expert_major_q8_0",
+    "expert_major_q4_k",
+    "expert_major_q5_k",
+    "expert_major_q6_k",
+    "expert_major_iq4_nl",
+    "expert_major_iq4_xs",
 ];
 /// Routed rows from which the expert-major form beats one warp per output: each weight is then
 /// read once per pass, not once per routed row. Below it, most experts see no row at all.
@@ -246,6 +269,31 @@ fn bank_arguments(
             let mut arguments = head.to_vec();
             arguments.push(Argument::buffer(blocks));
             ("expert_q8_0", arguments)
+        }
+        ExpertWeight::GroupedInt { blocks, format } => {
+            let (entry, block_elems, block_bytes) = match format {
+                GroupedIntFormat::Q8_0 => ("expert_q8_0", BLOCK, Q8_BYTES),
+                GroupedIntFormat::Q4K => ("expert_q4_k", K_BLOCK, Q4_K_BYTES),
+                GroupedIntFormat::Q5K => ("expert_q5_k", K_BLOCK, Q5_K_BYTES),
+                GroupedIntFormat::Q6K => ("expert_q6_k", K_BLOCK, Q6_K_BYTES),
+                GroupedIntFormat::Iq4Nl => ("expert_iq4_nl", BLOCK, IQ4_NL_BYTES),
+                GroupedIntFormat::Iq4Xs => ("expert_iq4_xs", K_BLOCK, IQ4_XS_BYTES),
+                other => {
+                    return Err(Error::unsupported(format!(
+                        "CUDA packed expert bank format {}",
+                        other.label()
+                    )));
+                }
+            };
+            if !input.is_multiple_of(block_elems)
+                || blocks.len() != cells * (input / block_elems) * block_bytes
+            {
+                return Err(Error::invalid("grouped-int expert bank extents"));
+            }
+            recording.retain(blocks);
+            let mut arguments = head.to_vec();
+            arguments.push(Argument::buffer(blocks));
+            (entry, arguments)
         }
         _ => return Err(Error::invariant("not a packed expert bank")),
     })

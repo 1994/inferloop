@@ -314,6 +314,7 @@ impl ModelIr {
         match &self.topology {
             Some(Topology::BlockResidual(block)) => block.validate(self.mixers.len()),
             Some(Topology::PleEncoder(encoder)) => encoder.validate(self.mixers.len()),
+            Some(Topology::HyperConnection(hc)) => hc.validate(self.mixers.len()),
             None => Ok(()),
         }
     }

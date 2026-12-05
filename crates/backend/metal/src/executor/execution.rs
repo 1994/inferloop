@@ -2,7 +2,7 @@
 use super::{MetalBackend, MetalTicket, TicketWork};
 use crate::constants::MAX_TICKET_TASKS;
 use infer_core::{Error, ErrorCode, Result};
-use infer_ir::{ExecutionProgram, ExecutionTask, StepPlan};
+use infer_ir::{ExecutionProgram, ExecutionTask, StepPlan, Topology};
 use infer_spi::BackendProvider;
 use metal::MTLCommandBufferStatus;
 use objc::rc::autoreleasepool;
@@ -58,6 +58,15 @@ impl MetalBackend {
             })
         {
             return Err(Error::invalid("Metal submission/cursor mismatch"));
+        }
+        if let Some(Topology::HyperConnection(hc)) = &self.model.topology
+            && let Some(budget) = hc.sparse_attention_budget
+            && tasks.iter().any(|t| t.tokens.len() > budget)
+        {
+            return Err(Error::unsupported(format!(
+                "sequence length exceeds exact QSA sparse attention budget ({budget}); \
+                 sparse KV indexing beyond the budget is not yet implemented"
+            )));
         }
         let required_pages = if self.kv_buffers.is_empty() {
             0

@@ -44,6 +44,7 @@ fn fixture_weights() -> ProgramWeights {
         embeddings: BTreeMap::new(),
         rope_axes: BTreeMap::new(),
         rope_frequencies: BTreeMap::new(),
+        ple_staging: None,
     }
 }
 

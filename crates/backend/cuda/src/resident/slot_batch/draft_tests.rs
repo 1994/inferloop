@@ -124,6 +124,7 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
         tiling: BTreeMap::new(),
         rope_axes: BTreeMap::new(),
         rope_frequencies: BTreeMap::new(),
+        ple_staging: None,
     };
     Ok((graph, weights))
 }

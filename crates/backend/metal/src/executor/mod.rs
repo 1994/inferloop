@@ -23,7 +23,7 @@ use infer_ir::{
     DataflowGraph, KvCacheEncoding, LayerProbe, ModelIr, StateKind, TensorSpec, TensorStorage,
 };
 use infer_kernel_api::abi::StorageEncoding;
-use infer_models::WeightLoadPlan;
+use infer_models::{PleHostTable, WeightLoadPlan};
 use infer_state::{blocks::BlockLease, kv::KvPages, kv::KvPrefix};
 use metal::{Buffer, CommandBuffer};
 use serde::{Deserialize, Serialize};
@@ -209,6 +209,12 @@ pub struct MetalBackend {
     step_tables: pass::StepTables,
     /// Reused word buffer for building pass tables.
     table_scratch: Vec<u32>,
+    /// Optional host-resident per-layer n-gram embedding table (Engram / PLE).
+    ple_table: Option<PleHostTable>,
+    /// Reused float buffer for decoding one pass's PLE rows.
+    ple_scratch: Vec<f32>,
+    /// Reused word view for uploading PLE floats into `step_tables`.
+    ple_words: Vec<u32>,
     scratch_bytes: u64,
     scratch: Vec<Buffer>,
     dummy: Buffer,

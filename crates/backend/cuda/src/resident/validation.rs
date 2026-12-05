@@ -5,7 +5,7 @@ use crate::constants::MAX_HIDDEN_SIZE;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     GATED_UPDATE_OPERANDS, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM,
-    MAX_UNIT_NORM_SOURCES, SHORT_CONV_TAPS,
+    MAX_PLE_CONV_HISTORY, MAX_UNIT_NORM_SOURCES, SHORT_CONV_TAPS,
 };
 use infer_ir::{DataflowGraph, RouteScoring, TensorNode, TensorOp, TensorStorage};
 use std::collections::BTreeMap;
@@ -92,6 +92,19 @@ fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
                  kv_heads; got head_dim {head_dim}, heads {query_heads}/{kv_heads}"
             )))
         }
+        TensorOp::DilatedConv {
+            channels,
+            kernel,
+            dilation,
+        } if channels == 0
+            || kernel < 2
+            || dilation == 0
+            || (kernel - 1) * dilation > MAX_PLE_CONV_HISTORY =>
+        {
+            Err(Error::unsupported(format!(
+                "CUDA dilated convolution history must be in 1..={MAX_PLE_CONV_HISTORY}"
+            )))
+        }
         TensorOp::Conv { .. } | TensorOp::Delta { .. } => {
             Recurrence::of(op).map(drop).map_err(|error| {
                 Error::unsupported(format!(
@@ -115,6 +128,7 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
         | TensorOp::ScaleConst { .. }
         | TensorOp::Rope { .. }
         | TensorOp::MediaFeature { .. }
+        | TensorOp::StreamBroadcast { .. }
         | TensorOp::Softcap { .. }
         | TensorOp::SoftcapGlu { .. }
         | TensorOp::MoeRoute {
@@ -123,6 +137,8 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
         } => (1, 1, 0),
         TensorOp::Linear
         | TensorOp::Norm { .. }
+        | TensorOp::GroupedRmsNorm { .. }
+        | TensorOp::StreamGateMean { .. }
         | TensorOp::Add
         | TensorOp::Multiply
         | TensorOp::Scale
@@ -135,7 +151,10 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
         } => (2, 1, 0),
         TensorOp::ExpertLinear { experts, .. } => (2 + experts, 1, 0),
         TensorOp::Split { widths, .. } => (1, widths.len(), 0),
-        TensorOp::GatedNorm { .. } => (GATED_NORM_INPUTS, 1, 0),
+        TensorOp::GatedNorm { .. }
+        | TensorOp::StreamScatterAdd { .. }
+        | TensorOp::PleGate { .. } => (GATED_NORM_INPUTS, 1, 0),
+        TensorOp::PleEmbed { .. } => (0, 1, 0),
         TensorOp::GatedUpdate => (GATED_UPDATE_OPERANDS, 1, 0),
         // One unit-norm launch concatenates at most that many sources.
         TensorOp::UnitNorm { .. } => {
@@ -146,7 +165,7 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
             }
             (node.inputs.len(), 1, 0)
         }
-        TensorOp::Conv { .. } => (2, 1, 1),
+        TensorOp::Conv { .. } | TensorOp::DilatedConv { .. } => (2, 1, 1),
         TensorOp::Delta { .. } => (DELTA_INPUTS, 1, 1),
         TensorOp::Attention { bias, sinks, .. } => (
             ATTENTION_INPUTS + usize::from(bias.is_some()) * 2 + usize::from(*sinks),
@@ -182,7 +201,12 @@ pub(super) fn validate(graph: &DataflowGraph, weights: &ProgramWeights) -> Resul
             return Err(Error::invalid("resident operation binding count"));
         }
         let output = specs[&node.outputs[0]].elements()?;
-        let input = specs[&node.inputs[0]].elements()?;
+        let input = node
+            .inputs
+            .first()
+            .map(|id| specs[id].elements())
+            .transpose()?
+            .unwrap_or(0);
         moe::validate_node(node, &specs, weights, input, output)?;
         if node.op == TensorOp::Linear {
             weights

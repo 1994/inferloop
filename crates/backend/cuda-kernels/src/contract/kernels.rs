@@ -4,6 +4,7 @@ use super::attention::Attention;
 use super::block_residual::BlockResidual;
 use super::draft::Draft;
 use super::encoder::Encoder;
+use super::hyper_connection::HyperConnectionOps;
 use super::vision::Vision;
 use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8};
 use crate::contract::grouped_int::{
@@ -864,6 +865,12 @@ pub enum ExpertWeight<'a> {
     },
     /// GGML `Q8_0` rows: per 32 columns an F16 scale then 32 int8 values, `[experts, rows]` rows.
     Q8_0 { blocks: Buffer<'a, u8> },
+    /// GGML grouped-int rows stored in their raw container block layout (`Q4_K`, `Q5_K`, `Q6_K`,
+    /// `IQ4_NL`, `IQ4_XS`, `Q8_0`).
+    GroupedInt {
+        blocks: Buffer<'a, u8>,
+        format: GroupedIntFormat,
+    },
 }
 
 /// Mixture-of-experts kernels. Every method records and never waits.
@@ -1364,6 +1371,7 @@ pub struct Kernels {
     pub recurrent_pool: Box<dyn RecurrentPool>,
     pub block_residual: Box<dyn BlockResidual>,
     pub encoder: Box<dyn Encoder>,
+    pub hyper_connection: Box<dyn HyperConnectionOps>,
 }
 
 /// What a family method a kernel source does not provide returns.

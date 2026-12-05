@@ -3,8 +3,13 @@ use infer_backend_metal::{MetalBackend, MetalConfig, MetalKernels};
 use infer_core::*;
 use infer_ir::*;
 use infer_kernel_api::KernelRegistry;
-use infer_models::{ModelPackage, SafetensorsFile, TensorDtype, TensorHeader};
+use infer_model_recipes::hyper_connection;
+use infer_models::{
+    HostTensor, ModelPackage, PleHostTable, SafetensorsFile, TensorDtype, TensorHeader,
+};
+use infer_reference_ops::reference_operation;
 use infer_spi::{BackendProvider, StateReservation};
+use infer_state::physical::{PagedRows, PhysicalTensor};
 use std::env::temp_dir;
 use std::error::Error;
 use std::fs::copy;
@@ -285,6 +290,268 @@ fn layer_major_chunks_match_official_golden_and_reduce_dispatches() -> TestResul
             assert_eq!(heads[0].position, tokens.len() - 1);
         }
         assert!(dispatches[3] * 4 < dispatches[0], "batched {dispatches:?}");
+    }
+    Ok(())
+}
+
+fn synthetic_qwen4_model() -> (ModelIr, PleNgram) {
+    let ple = PleNgram {
+        layer: 1,
+        ngram_size: 3,
+        heads_per_ngram: 2,
+        head_dim: 4,
+        conv_kernel: 4,
+        eos_token_id: 7,
+        image_token_id: 7,
+        layer_multipliers: vec![17, 31, 53],
+        head_offsets: vec![0, 5, 10, 15],
+        head_vocab_sizes: vec![5, 5, 5, 5],
+    };
+    let model = ModelIr {
+        id: ModelId::ONE,
+        backbone: BackboneKind::Hybrid,
+        vocab_size: 16,
+        hidden_size: 32,
+        max_sequence: 32,
+        norm_epsilon: 1e-6,
+        norm_weight_offset: 0.0,
+        feed_forward: FeedForward::Moe {
+            experts: 4,
+            active: 2,
+            intermediate: 16,
+            normalize_topk: true,
+            shared_intermediate: Some(16),
+            dense_layers: Vec::new(),
+            dense_intermediate: 0,
+        },
+        position: PositionSpec::Rotary(Rotary {
+            rope_theta: 10_000.0,
+            rotary_fraction: 0.5,
+            multimodal_sections: Vec::new(),
+            interleaved: false,
+        }),
+        tied_embeddings: false,
+        mixers: vec![
+            Mixer::LinearAttention {
+                key_heads: 2,
+                value_heads: 2,
+                key_dim: 8,
+                value_dim: 8,
+                conv_kernel: 4,
+                value_order: ValueHeadOrder::Grouped,
+            },
+            Mixer::Attention {
+                query_heads: 2,
+                kv_heads: 2,
+                head_dim: 16,
+                sliding_window: None,
+                output_gate: true,
+                qk_norm: true,
+            },
+        ],
+        heads: vec![Head::LanguageModel],
+        modalities: vec![Modality::Text],
+        state: vec![
+            StateRequirement {
+                layer: 0,
+                kind: StateKind::Conv,
+                dtype: DType::F32,
+                elements: 48 * 3,
+                per_token: false,
+            },
+            StateRequirement {
+                layer: 0,
+                kind: StateKind::LinearAttention,
+                dtype: DType::F32,
+                elements: 2 * 8 * 8,
+                per_token: false,
+            },
+            StateRequirement {
+                layer: 1,
+                kind: StateKind::Conv,
+                dtype: DType::F32,
+                elements: 128 * ple.conv_history(),
+                per_token: false,
+            },
+            StateRequirement {
+                layer: 1,
+                kind: StateKind::AttentionKv,
+                dtype: DType::F32,
+                elements: 2 * 32,
+                per_token: true,
+            },
+        ],
+        media_features: 0,
+        embedding_dim: None,
+        default_pooling: None,
+        topology: Some(Topology::HyperConnection(HyperConnection {
+            streams: 4,
+            low_rank: 8,
+            fused_down_inject: true,
+            fused_linear_projections: true,
+            ple: Some(ple.clone()),
+            sparse_attention_budget: Some(8),
+        })),
+    };
+    (model, ple)
+}
+
+fn synthetic_qwen4_weights(
+    graph: &DataflowGraph,
+    ple: &PleNgram,
+) -> TestResult<(BTreeMap<String, HostTensor>, PleHostTable)> {
+    let mut weights = BTreeMap::new();
+    let mut seed = 1u64;
+    let mut next_val = |scale: f32| -> f32 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let bits = f32::from(u16::try_from((seed >> 33) % 1000).unwrap_or(0)) / 1000.0 - 0.5;
+        bits * scale
+    };
+    for spec in &graph.tensors {
+        let TensorStorage::Weight { slot } = &spec.storage else {
+            continue;
+        };
+        let count = spec.elements()?;
+        let data: Vec<f32> = if slot.contains("norm") {
+            (0..count).map(|_| 1.0 + next_val(0.2)).collect()
+        } else {
+            (0..count).map(|_| next_val(0.25)).collect()
+        };
+        weights.insert(
+            slot.clone(),
+            HostTensor {
+                shape: spec.shape.clone(),
+                data,
+            },
+        );
+    }
+    let ple_rows = ple.min_table_rows();
+    let ple_data: Vec<f32> = (0..ple_rows * ple.head_dim)
+        .map(|_| next_val(0.3))
+        .collect();
+    let ple_table = PleHostTable::from_f32(ple_rows, ple.head_dim, ple_data.clone())?;
+    weights.insert(
+        "per_layer_token_embd.weight".into(),
+        HostTensor {
+            shape: vec![ple_rows, ple.head_dim],
+            data: ple_data,
+        },
+    );
+    Ok((weights, ple_table))
+}
+
+fn reference_qwen4_run(
+    graph: &DataflowGraph,
+    weights: &BTreeMap<String, HostTensor>,
+    ple: &PleNgram,
+    ple_table: &PleHostTable,
+    tokens: &[u32],
+) -> TestResult<ModelOutput> {
+    let mut states: BTreeMap<TensorId, PhysicalTensor> = BTreeMap::new();
+    for spec in &graph.tensors {
+        let TensorStorage::State { kind, .. } = &spec.storage else {
+            continue;
+        };
+        let tensor = match kind {
+            StateKind::AttentionKv => PhysicalTensor::Kv {
+                keys: PagedRows::new(spec.shape[1], 16, tokens.len())?,
+                values: PagedRows::new(spec.shape[1], 16, tokens.len())?,
+            },
+            StateKind::Conv => PhysicalTensor::Conv {
+                channels: spec.shape[0],
+                kernel: spec.shape[1],
+                history: vec![0.0; spec.shape[0] * (spec.shape[1] - 1)],
+            },
+            StateKind::LinearAttention => PhysicalTensor::Delta {
+                heads: spec.shape[0],
+                key_dim: spec.shape[1],
+                value_dim: spec.shape[2],
+                recurrent: vec![0.0; spec.elements()?],
+            },
+            other => return Err(format!("unexpected state kind {other:?}").into()),
+        };
+        states.insert(spec.id, tensor);
+    }
+    let mut values: BTreeMap<TensorId, Vec<f32>> = BTreeMap::new();
+    for spec in &graph.tensors {
+        if let TensorStorage::Weight { slot } = &spec.storage {
+            values.insert(spec.id, weights[slot].data.clone());
+        }
+    }
+    let hidden_id = graph.hidden.ok_or("hidden")?;
+    let mut all_hidden = Vec::with_capacity(tokens.len());
+    let mut ple_buf = vec![0.0f32; ple.width()];
+    for (pos, &token) in tokens.iter().enumerate() {
+        let prev_start = pos.saturating_sub(ple.ngram_size - 1);
+        ple_table.lookup_token(ple, token, &tokens[prev_start..pos], &mut ple_buf)?;
+        for node in &graph.nodes {
+            let outs = if matches!(node.op, TensorOp::PleEmbed { .. }) {
+                reference_operation(&node.op, &[&ple_buf], None, token, pos)?
+            } else if node.op == TensorOp::Embedding {
+                let table = &values[&node.inputs[0]];
+                let out_dim = graph
+                    .tensors
+                    .iter()
+                    .find(|t| t.id == node.outputs[0])
+                    .ok_or("embedding spec")?
+                    .elements()?;
+                let row = &table[token as usize * out_dim..(token as usize + 1) * out_dim];
+                reference_operation(&node.op, &[row], None, token, pos)?
+            } else {
+                let inputs: Vec<&[f32]> =
+                    node.inputs.iter().map(|id| values[id].as_slice()).collect();
+                let state = node.states.first().and_then(|id| states.get_mut(id));
+                reference_operation(&node.op, &inputs, state, token, pos)?
+            };
+            for (id, out) in node.outputs.iter().zip(outs) {
+                values.insert(*id, out);
+            }
+        }
+        all_hidden.push(values[&hidden_id].clone());
+    }
+    Ok(ModelOutput {
+        next_token: None,
+        logits: values[&graph.logits.ok_or("logits")?].clone(),
+        hidden: all_hidden,
+        tokens: Vec::new(),
+    })
+}
+
+#[test]
+fn hyper_connection_ple_matches_scalar_reference_and_enforces_sparse_budget() -> TestResult {
+    if !MetalBackend::available() {
+        return Ok(());
+    }
+    let (model, ple) = synthetic_qwen4_model();
+    let graph = hyper_connection::lower(&model)?;
+    let (weights, ple_table) = synthetic_qwen4_weights(&graph, &ple)?;
+    let tokens = [1u32, 3, 7, 2, 5, 4, 6, 2];
+    let expected = reference_qwen4_run(&graph, &weights, &ple, &ple_table, &tokens)?;
+    for chunk in [1usize, 6] {
+        let mut backend = MetalBackend::new(
+            model.clone(),
+            graph.clone(),
+            weights.clone(),
+            MetalConfig {
+                prefix_cache_bytes: 0,
+                prefill_chunk_tokens: chunk,
+                ..Default::default()
+            },
+        )?;
+        let prog = program(&backend)?;
+        backend.reserve_state(StateId::ONE, StateReservation::new(16))?;
+        execute(&mut backend, &prog, &tokens[..6], 6)?;
+        execute(&mut backend, &prog, &tokens[..7], 1)?;
+        let actual = execute(&mut backend, &prog, &tokens, 1)?;
+        compare(&expected, &actual)?;
+        // Exceeding sparse_attention_budget (8) must return an explicit Unsupported error.
+        let over = [1u32, 3, 7, 2, 5, 4, 6, 2, 1];
+        let err = execute(&mut backend, &prog, &over, 1)
+            .expect_err("tokens past sparse_attention_budget must be rejected");
+        assert!(
+            err.to_string().contains("sparse attention budget"),
+            "unexpected error: {err}"
+        );
     }
     Ok(())
 }

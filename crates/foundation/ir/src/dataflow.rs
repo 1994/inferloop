@@ -183,6 +183,45 @@ pub enum TensorOp {
     MediaFeature {
         index: usize,
     },
+    /// Broadcasts one `[hidden]` vector into `streams` identical residual streams `[streams * hidden]`.
+    StreamBroadcast {
+        streams: usize,
+    },
+    /// Per-stream RMS normalization over `streams` adjacent groups of `head_dim` values, each
+    /// scaled by its own weight slice (`weight` shape `[streams * head_dim]`).
+    GroupedRmsNorm {
+        streams: usize,
+        head_dim: usize,
+        epsilon: f32,
+    },
+    /// Hyper-connection pre-sublayer collapse: inputs `[xn: streams * hidden, gate: streams * hidden]`,
+    /// output `[hidden]` = `(1 / streams) * sum_s xn[s] * sigmoid(gate[s])`.
+    StreamGateMean {
+        streams: usize,
+    },
+    /// Hyper-connection post-sublayer scatter-add: inputs `[res: streams * hidden, block: hidden, inject: streams]`,
+    /// output `[streams * hidden]` = `res[s] + 2 * sigmoid(inject[s]) * block`.
+    StreamScatterAdd {
+        streams: usize,
+    },
+    /// Host-staged per-layer n-gram embedding (Engram / PLE) lookup output of width `width`.
+    PleEmbed {
+        width: usize,
+    },
+    /// Per-stream Engram gate: inputs `[key: streams * hidden, query: streams * hidden, value: hidden]`,
+    /// output `[streams * hidden]` = `value * sigmoid(sgn(s) * sqrt(max(|s|, 1e-6)))` where
+    /// `s[c] = dot(key[c], query[c]) / sqrt(hidden)`.
+    PleGate {
+        streams: usize,
+        hidden: usize,
+    },
+    /// Depthwise causal dilated 1-D convolution followed by `SiLU`. Inputs are `[x: channels, weight: channels * kernel]`,
+    /// state `StateKind::Conv` holds `(kernel - 1) * dilation` historical frames per channel (oldest first).
+    DilatedConv {
+        channels: usize,
+        kernel: usize,
+        dilation: usize,
+    },
 }
 impl TensorOp {
     #[must_use]
@@ -216,6 +255,13 @@ impl TensorOp {
             Self::Sigmoid => O::Sigmoid,
             Self::Multiply | Self::Scale | Self::ScaleConst { .. } => O::Multiply,
             Self::Add | Self::MediaFeature { .. } => O::Residual,
+            Self::StreamBroadcast { .. } => O::StreamBroadcast,
+            Self::GroupedRmsNorm { .. } => O::GroupedRmsNorm,
+            Self::StreamGateMean { .. } => O::StreamGateMean,
+            Self::StreamScatterAdd { .. } => O::StreamScatterAdd,
+            Self::PleEmbed { .. } => O::PleEmbed,
+            Self::PleGate { .. } => O::PleGate,
+            Self::DilatedConv { .. } => O::DilatedConvolution,
         }
     }
 }

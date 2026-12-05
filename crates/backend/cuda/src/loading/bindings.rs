@@ -7,6 +7,7 @@ use crate::constants::GIB;
 use crate::constants::MAX_PREFILL_LANES;
 use crate::device::DeviceProfile;
 use crate::mlp::ProjectionWeight;
+use crate::resident::capture_hyper_connection::MAX_PLE_STAGING_ROWS;
 use crate::resident::narrow_kv::NarrowElement;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::tuning::select_tiling;
@@ -133,6 +134,7 @@ pub(super) fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> Progr
         expert_banks: BTreeMap::new(),
         constants: BTreeMap::new(),
         embeddings: BTreeMap::new(),
+        ple_staging: None,
         rope_frequencies: BTreeMap::new(),
         rope_axes: BTreeMap::new(),
         mrope: false,
@@ -152,6 +154,15 @@ fn bind_tensors(
 ) -> Result<()> {
     let (banks, bank_ids) = experts::load(device, package)?;
     weights.expert_banks = banks;
+    if let Some(width) = package.graph.nodes.iter().find_map(|node| match node.op {
+        TensorOp::PleEmbed { width } => Some(width),
+        _ => None,
+    }) {
+        let elements = MAX_PLE_STAGING_ROWS
+            .checked_mul(width)
+            .ok_or_else(|| Error::invalid("PLE staging buffer overflow"))?;
+        weights.ple_staging = Some(device.runtime().zeros(elements)?);
+    }
     let projections: BTreeSet<_> = package
         .graph
         .nodes
@@ -377,6 +388,7 @@ fn draft_weights(
         expert_banks: BTreeMap::new(),
         constants: BTreeMap::new(),
         embeddings: BTreeMap::new(),
+        ple_staging: None,
         rope_frequencies: BTreeMap::new(),
         rope_axes: BTreeMap::new(),
         mrope: false,

@@ -33,6 +33,8 @@ impl MetalBackend {
             infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q4K),
             infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q5K),
             infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Q6K),
+            infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Iq4Nl),
+            infer_ir::ExecutableEncoding::GroupedInt(GroupedIntFormat::Iq4Xs),
             infer_ir::ExecutableEncoding::MlxAffine,
         ],
     };

@@ -350,15 +350,12 @@ impl Capture<'_> {
                 // directly: a one-column tile per row left interleaved gate/up splits launch-bound.
                 _ => self.record_split_columns(node, output, widths, part)?,
             },
-            TensorOp::Rope { .. } => {
-                self.record_rope(node, output)?;
-            }
+            TensorOp::Rope { .. } => self.record_rope(node, output)?,
             TensorOp::Conv { .. }
             | TensorOp::Delta { .. }
             | TensorOp::Attention { .. }
-            | TensorOp::ShortConv { .. } => {
-                self.record_state(node, output)?;
-            }
+            | TensorOp::ShortConv { .. }
+            | TensorOp::DilatedConv { .. } => self.record_state(node, output)?,
             TensorOp::DepthMix { .. }
             | TensorOp::HeadClip { .. }
             | TensorOp::UnitNorm { .. }
@@ -367,7 +364,14 @@ impl Capture<'_> {
             | TensorOp::Subtract
             | TensorOp::GatedUpdate
             | TensorOp::SoftcapGlu { .. } => self.record_block_residual(node, output, part)?,
-            TensorOp::GeluTanh | TensorOp::ScaleConst { .. } => {
+            TensorOp::ScaleConst { .. }
+            | TensorOp::StreamBroadcast { .. }
+            | TensorOp::GroupedRmsNorm { .. }
+            | TensorOp::StreamGateMean { .. }
+            | TensorOp::StreamScatterAdd { .. }
+            | TensorOp::PleEmbed { .. }
+            | TensorOp::PleGate { .. } => self.record_hyper_connection(node, output)?,
+            TensorOp::GeluTanh => {
                 return Err(Error::unsupported(
                     "encoder-only operator is executed by the bidirectional CUDA encoder path",
                 ));

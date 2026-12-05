@@ -81,6 +81,13 @@ pub enum Pipeline {
     UnitNorm,
     BidirectionalAttention,
     PoolMean,
+    StreamBroadcast,
+    GroupedRmsNorm,
+    StreamGateMean,
+    StreamScatterAdd,
+    PleEmbed,
+    PleGate,
+    DilatedConv,
     /// Appends a chunk's keys and values to a KV pool of this precision.
     KvAppend(KvElement),
     /// Paged attention over a KV pool of this precision.
@@ -103,7 +110,7 @@ fn block_encodings() -> impl Iterator<Item = StorageEncoding> {
         .chain(AffineFormat::ALL.into_iter().map(StorageEncoding::Affine))
 }
 impl Pipeline {
-    const DENSE: [Self; 24] = [
+    const DENSE: [Self; 31] = [
         Self::Embedding,
         Self::Linear,
         Self::LinearVectorF32,
@@ -128,6 +135,13 @@ impl Pipeline {
         Self::UnitNorm,
         Self::BidirectionalAttention,
         Self::PoolMean,
+        Self::StreamBroadcast,
+        Self::GroupedRmsNorm,
+        Self::StreamGateMean,
+        Self::StreamScatterAdd,
+        Self::PleEmbed,
+        Self::PleGate,
+        Self::DilatedConv,
     ];
     /// Every compiled entry point, in table order.
     fn all() -> impl Iterator<Item = Self> {
@@ -166,7 +180,10 @@ impl Pipeline {
     /// Whether every work item advances its run's token rows itself, so the grid grows with the
     /// run count rather than the row count (recurrent kernels that must see rows in order).
     const fn sequential(self) -> bool {
-        matches!(self, Self::Conv | Self::Delta | Self::PoolMean)
+        matches!(
+            self,
+            Self::Conv | Self::Delta | Self::PoolMean | Self::DilatedConv
+        )
     }
     /// Whether one threadgroup cooperates on each work item (`items` counts threadgroups).
     const fn grouped(self) -> bool {
@@ -184,6 +201,8 @@ impl Pipeline {
                 | Self::Norm
                 | Self::UnitNorm
                 | Self::GatedNorm
+                | Self::GroupedRmsNorm
+                | Self::PleGate
                 | Self::Attention(_)
                 | Self::BidirectionalAttention
                 | Self::Delta
@@ -232,6 +251,13 @@ impl Pipeline {
             Self::UnitNorm => "unit_norm",
             Self::BidirectionalAttention => "bidirectional_attention",
             Self::PoolMean => "pool_mean",
+            Self::StreamBroadcast => "stream_broadcast",
+            Self::GroupedRmsNorm => "grouped_rms_norm",
+            Self::StreamGateMean => "stream_gate_mean",
+            Self::StreamScatterAdd => "stream_scatter_add",
+            Self::PleEmbed => "ple_embed",
+            Self::PleGate => "ple_gate",
+            Self::DilatedConv => "dilated_conv",
             Self::Embedding => "embedding",
             Self::Linear => "linear",
             Self::LinearVectorF32 => "linear_vector_f32",

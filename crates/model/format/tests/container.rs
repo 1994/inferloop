@@ -326,3 +326,69 @@ fn enforces_header_and_string_limits() {
     assert_eq!(read(&path).unwrap(), bytes);
     remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn split_gguf_merges_shards_and_validates_entrypoint() {
+    let root = temp();
+    let shard0 = root.join("demo-00001-of-00002.gguf");
+    let shard1 = root.join("demo-00002-of-00002.gguf");
+    let mut meta0 = base_metadata();
+    meta0.push(("split.no", Meta::U32(0)));
+    meta0.push(("split.count", Meta::U32(2)));
+    meta0.push(("split.tensors.count", Meta::U32(2)));
+    let mut meta1 = base_metadata();
+    meta1.push(("split.no", Meta::U32(1)));
+    meta1.push(("split.count", Meta::U32(2)));
+    meta1.push(("split.tensors.count", Meta::U32(2)));
+    let data0: Vec<u8> = [1.25f32, -0.5, 2.0, 4.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let data1: Vec<u8> = [7.0f32, -3.5, 0.25, 9.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    write(
+        &shard0,
+        container(
+            &meta0,
+            &[Tensor {
+                name: "w0",
+                dims: &[4],
+                ty: 0,
+                offset: 0,
+            }],
+            &data0,
+        ),
+    )
+    .unwrap();
+    write(
+        &shard1,
+        container(
+            &meta1,
+            &[Tensor {
+                name: "w1",
+                dims: &[4],
+                ty: 0,
+                offset: 0,
+            }],
+            &data1,
+        ),
+    )
+    .unwrap();
+    // Opening a non-zero shard must be rejected explicitly.
+    assert_eq!(
+        GgufFile::open(&shard1).unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+    let file = GgufFile::open(&shard0).unwrap();
+    assert_eq!(file.shard_count(), 2);
+    assert_eq!(file.read_tensor("w0", 16).unwrap(), data0);
+    assert_eq!(file.read_tensor("w1", 16).unwrap(), data1);
+    let (loc0, _, len0) = file.tensor_location("w0").unwrap();
+    let (loc1, _, len1) = file.tensor_location("w1").unwrap();
+    assert_eq!(loc0, shard0);
+    assert_eq!(loc1, shard1);
+    assert_eq!((len0, len1), (16, 16));
+    remove_dir_all(root).unwrap();
+}

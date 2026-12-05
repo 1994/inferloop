@@ -124,7 +124,10 @@ impl Moe for TileMoe {
     ) -> Result<()> {
         if matches!(
             weight,
-            ExpertWeight::Nvfp4 { .. } | ExpertWeight::Mxfp8 { .. } | ExpertWeight::Q8_0 { .. }
+            ExpertWeight::Nvfp4 { .. }
+                | ExpertWeight::Mxfp8 { .. }
+                | ExpertWeight::Q8_0 { .. }
+                | ExpertWeight::GroupedInt { .. }
         ) {
             return packed::experts(self.ordinal, recording, plan, (out, x, routes), weight);
         }
@@ -206,7 +209,10 @@ impl Moe for TileMoe {
                     .record(moe::fp8(tile, &x, &routes, &w, &s).generics(generics))
                     .map(drop)
             }
-            ExpertWeight::Nvfp4 { .. } | ExpertWeight::Mxfp8 { .. } | ExpertWeight::Q8_0 { .. } => {
+            ExpertWeight::Nvfp4 { .. }
+            | ExpertWeight::Mxfp8 { .. }
+            | ExpertWeight::Q8_0 { .. }
+            | ExpertWeight::GroupedInt { .. } => {
                 return Err(Error::invariant("packed expert banks record through PTX"));
             }
         }

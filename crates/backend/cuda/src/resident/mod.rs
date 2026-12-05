@@ -17,6 +17,7 @@ mod capture;
 mod capture_attention;
 mod capture_block_residual;
 mod capture_checkpoint;
+pub(crate) mod capture_hyper_connection;
 mod capture_rope;
 mod capture_state;
 mod dense_group;

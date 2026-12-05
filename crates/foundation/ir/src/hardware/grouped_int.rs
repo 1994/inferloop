@@ -46,6 +46,10 @@ pub enum GroupedIntFormat {
     Q5K,
     /// 256-value super-blocks, 6-bit codes, 16-value signed scale groups.
     Q6K,
+    /// 32-value blocks, 4-bit non-linear LUT codes (`kvalues_iq4nl`), one scale.
+    Iq4Nl,
+    /// 256-value super-blocks, 4-bit non-linear LUT codes (`kvalues_iq4nl`), 32-value signed scales.
+    Iq4Xs,
 }
 
 /// How a group's codes map back to values.
@@ -59,7 +63,7 @@ pub enum CodeOffset {
 
 impl GroupedIntFormat {
     /// Every format, in GGML type order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Q4_0,
         Self::Q4_1,
         Self::Q5_0,
@@ -68,6 +72,8 @@ impl GroupedIntFormat {
         Self::Q4K,
         Self::Q5K,
         Self::Q6K,
+        Self::Iq4Nl,
+        Self::Iq4Xs,
     ];
 
     /// GGML type name, used in errors, diagnostics and tuning keys.
@@ -82,6 +88,8 @@ impl GroupedIntFormat {
             Self::Q4K => "q4_k",
             Self::Q5K => "q5_k",
             Self::Q6K => "q6_k",
+            Self::Iq4Nl => "iq4_nl",
+            Self::Iq4Xs => "iq4_xs",
         }
     }
 
@@ -92,7 +100,7 @@ impl GroupedIntFormat {
             Self::Q4_0 | Self::Q4_1 | Self::Q4K => NIBBLE_BITS,
             Self::Q5_0 | Self::Q5_1 | Self::Q5K => FIVE_BITS,
             Self::Q6K => SIX_BITS,
-            Self::Q8_0 => BYTE_BITS,
+            Self::Q8_0 | Self::Iq4Nl | Self::Iq4Xs => BYTE_BITS,
         }
     }
 
@@ -118,7 +126,7 @@ impl GroupedIntFormat {
             Self::Q4_0 => CodeOffset::Zero(NIBBLE_ZERO),
             Self::Q5_0 => CodeOffset::Zero(FIVE_BIT_ZERO),
             Self::Q6K => CodeOffset::Zero(SIX_BIT_ZERO),
-            Self::Q8_0 => CodeOffset::Zero(BYTE_ZERO),
+            Self::Q8_0 | Self::Iq4Nl | Self::Iq4Xs => CodeOffset::Zero(BYTE_ZERO),
             Self::Q4_1 | Self::Q5_1 | Self::Q4K | Self::Q5K => CodeOffset::Bias,
         }
     }

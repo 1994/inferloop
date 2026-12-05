@@ -7,7 +7,10 @@
 use super::{EncodedOp, MetalBackend};
 use crate::device::MetalDevice;
 use infer_core::{Error, Result};
-use infer_ir::{BackboneKind, ExecutionProgram, ExecutionTask, OutputReadout, StepPlan};
+use infer_ir::{
+    BackboneKind, ExecutionProgram, ExecutionTask, OutputReadout, PleNgram, StepPlan, TensorOp,
+    Topology,
+};
 use infer_kernel_api::abi::{RowInfo, RowSpan, RunInfo};
 use metal::{Buffer, MTLResourceUsage, ResourceRef};
 use std::collections::VecDeque;
@@ -84,10 +87,14 @@ impl MetalBackend {
     /// table for a batched pass.
     pub(super) fn table_words(&self, tasks: &[ExecutionTask]) -> Result<usize> {
         let recurrent = self.recurrent_nodes();
+        let ple_words = self
+            .ple_config()
+            .map_or(0, |ple| ple.width() + ADDRESS_WORDS);
         let per_row = RowInfo::WORDS
             + RunInfo::WORDS
             + ADDRESS_WORDS * recurrent
-            + ADDRESS_WORDS * (recurrent + FIXED_TABLES);
+            + ADDRESS_WORDS * (recurrent + FIXED_TABLES)
+            + ple_words;
         tasks.iter().try_fold(0usize, |sum, task| {
             let s = self
                 .sequences
@@ -111,6 +118,65 @@ impl MetalBackend {
                     .is_some_and(|id| !self.kv_buffers.contains_key(id))
             })
             .count()
+    }
+
+    const fn ple_config(&self) -> Option<&PleNgram> {
+        match &self.model.topology {
+            Some(Topology::HyperConnection(hc)) => hc.ple.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Stage one pass's PLE n-gram rows into `step_tables`, returning their byte offset.
+    fn stage_ple_rows(&mut self, runs: &[PassRun<'_>]) -> Result<Option<u64>> {
+        let Some(ple) = self.ple_config().cloned() else {
+            return Ok(None);
+        };
+        let table = self
+            .ple_table
+            .as_ref()
+            .ok_or_else(|| Error::invalid("PLE topology requires a loaded PLE host table"))?;
+        let width = ple.width();
+        let total_rows: usize = runs.iter().map(|run| run.chunk.len()).sum();
+        let mut floats = take(&mut self.ple_scratch);
+        let mut word_buf = take(&mut self.ple_words);
+        floats.resize(width, 0.0);
+        word_buf.clear();
+        word_buf.reserve(total_rows * width);
+        let max_prev = ple.ngram_size.saturating_sub(1);
+        let mut prev_buf = [0u32; infer_ir::MAX_PLE_NGRAM];
+        for run in runs {
+            let s = &self.sequences[&run.task.state];
+            let committed = s.tokens.len();
+            let delta = run.task.tokens.delta(committed)?;
+            for pos in run.chunk.clone() {
+                let tok_at = |idx: usize| -> Result<u32> {
+                    if idx < committed {
+                        s.tokens
+                            .get(idx)
+                            .copied()
+                            .ok_or_else(|| Error::invariant("PLE committed token index"))
+                    } else {
+                        delta
+                            .get(idx - committed)
+                            .copied()
+                            .ok_or_else(|| Error::invariant("PLE delta token index"))
+                    }
+                };
+                let token = tok_at(pos)?;
+                let count = pos.min(max_prev);
+                let first = pos - count;
+                for (slot, idx) in (first..pos).enumerate() {
+                    prev_buf[slot] = tok_at(idx)?;
+                }
+                table.lookup_token(&ple, token, &prev_buf[..count], &mut floats)?;
+                word_buf.extend(floats.iter().map(|v| v.to_bits()));
+            }
+        }
+        let offset = self.step_tables.push(&word_buf)?;
+        self.ple_scratch = floats;
+        self.ple_words = word_buf;
+        Ok(Some(offset))
     }
 
     /// Writes one pass's row, run, page and state-address tables into the step arena.
@@ -167,9 +233,14 @@ impl MetalBackend {
         }
         let rows = self.step_tables.push(&words)?;
         let runs_offset = self.step_tables.push(&run_words)?;
+        let ple_offset = self.stage_ple_rows(runs)?;
         let mut states = Vec::with_capacity(self.graph.nodes.len());
         let mut resident = Vec::new();
         for node in &self.graph.nodes {
+            if matches!(node.op, TensorOp::PleEmbed { .. }) {
+                states.push(ple_offset);
+                continue;
+            }
             let Some(id) = node
                 .states
                 .first()

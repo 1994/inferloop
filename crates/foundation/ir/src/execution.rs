@@ -58,6 +58,13 @@ pub enum Operation {
     Subtract,
     GatedUpdate,
     SoftcapGlu,
+    StreamBroadcast,
+    GroupedRmsNorm,
+    StreamGateMean,
+    StreamScatterAdd,
+    PleEmbed,
+    PleGate,
+    DilatedConvolution,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationIr {

@@ -42,6 +42,13 @@ impl KernelProvider for CudaKernels {
             Operation::LmHead,
             Operation::GatedUpdate,
             Operation::SoftcapGlu,
+            Operation::StreamBroadcast,
+            Operation::GroupedRmsNorm,
+            Operation::StreamGateMean,
+            Operation::StreamScatterAdd,
+            Operation::PleEmbed,
+            Operation::PleGate,
+            Operation::DilatedConvolution,
         ]
         .into_iter()
         .enumerate()
@@ -109,6 +116,16 @@ const fn lowering(operation: Operation) -> (&'static str, &'static str) {
         | Operation::SoftcapGlu => (
             "capture_block_residual.rs",
             "Capture::record_block_residual",
+        ),
+        Operation::StreamBroadcast
+        | Operation::GroupedRmsNorm
+        | Operation::StreamGateMean
+        | Operation::StreamScatterAdd
+        | Operation::PleEmbed
+        | Operation::PleGate
+        | Operation::DilatedConvolution => (
+            "capture_hyper_connection.rs",
+            "Capture::record_hyper_connection",
         ),
     }
 }

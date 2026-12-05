@@ -1,9 +1,10 @@
 //! Lowering one dataflow node to its kernel parameter blocks.
 use super::{
     AttentionArgs, BidirectionalAttentionArgs, BinaryArgs, BinaryFunction, ConvArgs, DeltaArgs,
-    EmbeddingArgs, ExpertLinearArgs, GatedNormArgs, KvAppendArgs, LinearArgs, MoeCombineArgs,
-    MoeRouteArgs, NormArgs, RopeArgs, ScaleArgs, ScaleConstArgs, SplitArgs, StorageEncoding,
-    UnaryArgs, UnaryFunction, UnitNormArgs,
+    DilatedConvArgs, EmbeddingArgs, ExpertLinearArgs, GatedNormArgs, GroupedRmsNormArgs,
+    KvAppendArgs, LinearArgs, MoeCombineArgs, MoeRouteArgs, NormArgs, PleEmbedArgs, PleGateArgs,
+    RopeArgs, ScaleArgs, ScaleConstArgs, SplitArgs, StorageEncoding, StreamBroadcastArgs,
+    StreamGateMeanArgs, StreamScatterAddArgs, UnaryArgs, UnaryFunction, UnitNormArgs,
 };
 
 /// The bound slot of an expert projection's bank (after the activation and the routes).
@@ -48,6 +49,13 @@ pub enum NodeArgs {
     ScaleConst(ScaleConstArgs),
     UnitNorm(UnitNormArgs),
     BidirectionalAttention(BidirectionalAttentionArgs),
+    StreamBroadcast(StreamBroadcastArgs),
+    GroupedRmsNorm(GroupedRmsNormArgs),
+    StreamGateMean(StreamGateMeanArgs),
+    StreamScatterAdd(StreamScatterAddArgs),
+    PleEmbed(PleEmbedArgs),
+    PleGate(PleGateArgs),
+    DilatedConv(DilatedConvArgs),
 }
 
 fn word(value: usize) -> Result<u32> {
@@ -156,6 +164,15 @@ impl NodeArgs {
             TensorOp::MoeRoute { .. }
             | TensorOp::ExpertLinear { .. }
             | TensorOp::MoeCombine { .. } => Self::moe(&node.op, encodings, storage.len())?,
+            TensorOp::StreamBroadcast { .. }
+            | TensorOp::GroupedRmsNorm { .. }
+            | TensorOp::StreamGateMean { .. }
+            | TensorOp::StreamScatterAdd { .. }
+            | TensorOp::PleEmbed { .. }
+            | TensorOp::PleGate { .. }
+            | TensorOp::DilatedConv { .. } => {
+                Self::hyper_connection(node, specs, width, encodings)?
+            }
             TensorOp::MediaFeature { .. }
             | TensorOp::ShortConv { .. }
             | TensorOp::DepthMix { .. }
@@ -164,12 +181,67 @@ impl NodeArgs {
             | TensorOp::Concat
             | TensorOp::Subtract
             | TensorOp::GatedUpdate
-            | TensorOp::SoftcapGlu { .. } => {
-                return Err(Error::unsupported(format!(
-                    "no dense kernel ABI for {:?}",
-                    node.op.operation(false)
-                )));
+            | TensorOp::SoftcapGlu { .. } => Self::unsupported(&node.op)?,
+        })
+    }
+
+    fn unsupported(op: &TensorOp) -> Result<Self> {
+        Err(Error::unsupported(format!(
+            "no dense kernel ABI for {:?}",
+            op.operation(false)
+        )))
+    }
+
+    /// Lowers hyper-connection and Engram/PLE operators.
+    fn hyper_connection(
+        node: &TensorNode,
+        specs: &BTreeMap<TensorId, TensorSpec>,
+        width: u32,
+        encodings: u32,
+    ) -> Result<Self> {
+        Ok(match &node.op {
+            TensorOp::StreamBroadcast { streams } => Self::StreamBroadcast(StreamBroadcastArgs {
+                hidden: elements(specs, node.inputs.first())?,
+                streams: word(*streams)?,
+            }),
+            TensorOp::GroupedRmsNorm {
+                streams,
+                head_dim,
+                epsilon,
+            } => Self::GroupedRmsNorm(GroupedRmsNormArgs {
+                streams: word(*streams)?,
+                head_dim: word(*head_dim)?,
+                epsilon: *epsilon,
+                encodings,
+            }),
+            TensorOp::StreamGateMean { streams } => Self::StreamGateMean(StreamGateMeanArgs {
+                streams: word(*streams)?,
+                hidden: width,
+            }),
+            TensorOp::StreamScatterAdd { streams } => {
+                Self::StreamScatterAdd(StreamScatterAddArgs {
+                    streams: word(*streams)?,
+                    hidden: elements(specs, node.inputs.get(1))?,
+                })
             }
+            TensorOp::PleEmbed { width } => Self::PleEmbed(PleEmbedArgs {
+                width: word(*width)?,
+            }),
+            TensorOp::PleGate { streams, hidden } => Self::PleGate(PleGateArgs {
+                streams: word(*streams)?,
+                hidden: word(*hidden)?,
+            }),
+            TensorOp::DilatedConv {
+                channels,
+                kernel,
+                dilation,
+            } => Self::DilatedConv(DilatedConvArgs {
+                channels: word(*channels)?,
+                taps: word(*kernel)?,
+                dilation: word(*dilation)?,
+                encodings,
+            }),
+            _ => return Err(Error::invariant("hyper-connection lowering mismatch")),
         })
     }
 

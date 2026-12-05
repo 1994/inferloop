@@ -1,8 +1,8 @@
 //! The AOT kernel families: every method reports it is not provided until its family ships a
 //! precompiled artifact, which the contract's defaults do.
 use crate::contract::{
-    Attention, BlockResidual, Draft, Encoder, Kernels, Mlp, Moe, Norm, Projection, Recurrent,
-    RecurrentPool, Rope, Sampling, State, Vision,
+    Attention, BlockResidual, Draft, Encoder, HyperConnectionOps, Kernels, Mlp, Moe, Norm,
+    Projection, Recurrent, RecurrentPool, Rope, Sampling, State, Vision,
 };
 
 /// A family whose methods all report they are not provided.
@@ -22,6 +22,7 @@ impl Recurrent for Unavailable {}
 impl RecurrentPool for Unavailable {}
 impl BlockResidual for Unavailable {}
 impl Encoder for Unavailable {}
+impl HyperConnectionOps for Unavailable {}
 
 /// The AOT kernels of one device.
 #[must_use]
@@ -41,5 +42,6 @@ pub fn kernels(_ordinal: usize) -> Kernels {
         sampling: Box::new(Unavailable),
         block_residual: Box::new(Unavailable),
         encoder: Box::new(Unavailable),
+        hyper_connection: Box::new(Unavailable),
     }
 }

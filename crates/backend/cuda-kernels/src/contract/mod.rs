@@ -8,6 +8,7 @@ pub mod draft;
 pub mod encoder;
 pub mod geometry;
 pub mod grouped_int;
+pub mod hyper_connection;
 pub use grouped_int::{
     CodePacking, GROUPED_INT_GEMM_ROWS, GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntPlan,
     GroupedIntWeight, NIBBLE_PAIR_STRIDE,
@@ -43,6 +44,9 @@ pub use encoder::{
 pub use geometry::{
     AttentionShape, DenseSearch, Fp4Search, GEMM_RANK, MatvecGeometry, ProbeGeometry,
     RECURRENT_RANK, SwigluSearch,
+};
+pub use hyper_connection::{
+    DilatedConvPlan, HyperConnectionOps, MAX_PLE_CONV_HISTORY, StreamShape,
 };
 pub use kernels::{
     CONV_HISTORY, ChunkBuffers, ConvBuffers, DeltaBuffers, DenseSegment, ExpertWeight, FUSED_LANES,

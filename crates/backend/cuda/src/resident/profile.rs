@@ -248,6 +248,13 @@ const fn category(op: &TensorOp) -> &'static str {
         TensorOp::Subtract => "subtract",
         TensorOp::GatedUpdate => "gated_update",
         TensorOp::SoftcapGlu { .. } => "softcap_glu",
+        TensorOp::StreamBroadcast { .. } => "stream_broadcast",
+        TensorOp::GroupedRmsNorm { .. } => "grouped_rms_norm",
+        TensorOp::StreamGateMean { .. } => "stream_gate_mean",
+        TensorOp::StreamScatterAdd { .. } => "stream_scatter_add",
+        TensorOp::PleEmbed { .. } => "ple_embed",
+        TensorOp::PleGate { .. } => "ple_gate",
+        TensorOp::DilatedConv { .. } => "dilated_conv",
     }
 }
 

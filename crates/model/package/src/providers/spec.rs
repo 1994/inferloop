@@ -350,9 +350,27 @@ impl ModelSpec {
                 } else {
                     BackboneKind::Decoder
                 });
-                let state = match self.state {
-                    Some(explicit) => explicit,
-                    None => derive_decoder_state(&self.geometry.mixers)?,
+                let state = if let Some(explicit) = self.state {
+                    explicit
+                } else {
+                    let mut derived = derive_decoder_state(&self.geometry.mixers)?;
+                    if let Some(Topology::HyperConnection(hc)) = &self.topology
+                        && let Some(ple) = &hc.ple
+                    {
+                        let elements = hc
+                            .streams
+                            .checked_mul(self.geometry.hidden_size)
+                            .and_then(|dim| dim.checked_mul(ple.conv_history()))
+                            .ok_or_else(|| Error::invalid("PLE convolution state overflow"))?;
+                        derived.push(StateRequirement {
+                            layer: ple.layer,
+                            kind: StateKind::Conv,
+                            dtype: DType::F32,
+                            elements,
+                            per_token: false,
+                        });
+                    }
+                    derived
                 };
                 (backbone, state)
             }

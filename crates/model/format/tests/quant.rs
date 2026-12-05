@@ -193,3 +193,46 @@ fn geometry_and_unsupported_types_are_explicit() {
         ErrorCode::Unsupported
     );
 }
+
+#[test]
+fn iq4_nl_decodes_non_linear_lut_with_low_nibbles_first() {
+    let mut out = [0.0f32; 32];
+    let mut block = vec![0u8; 18];
+    block[..2].copy_from_slice(&ONE_HALF);
+    // Low nibble 0 -> -127, high nibble 15 -> 113; byte 1: low 8 -> 1, high 9 -> 13.
+    block[2] = 0xf0;
+    block[3] = 0x98;
+    dequantize(GgufType::Iq4Nl, &block, &mut out).unwrap();
+    assert_eq!(out[0], -127.0);
+    assert_eq!(out[16], 113.0);
+    assert_eq!(out[1], 1.0);
+    assert_eq!(out[17], 13.0);
+    assert_eq!(out[2], -127.0);
+    assert_eq!(out[31], -127.0);
+    assert_eq!(GgufType::Iq4Nl.byte_len(64).unwrap(), 36);
+}
+
+#[test]
+fn iq4_xs_decodes_six_bit_sub_scales_and_lut() {
+    let mut out = [0.0f32; 256];
+    let mut block = vec![0u8; 136];
+    // Super-block scale d = 0.5 (f16 0x3800).
+    block[..2].copy_from_slice(&[0x00, 0x38]);
+    // Sub-block 0: ls = (scales_l[0] & 0xf) | ((scales_h & 0x3) << 4) = 1 | (2 << 4) = 33 -> dl = 0.5 * (33 - 32) = 0.5.
+    // Sub-block 1: ls = (scales_l[0] >> 4) | (((scales_h >> 2) & 0x3) << 4) = 0 | (2 << 4) = 32 -> dl = 0.0.
+    // Sub-block 2: ls = (scales_l[1] & 0xf) | (((scales_h >> 4) & 0x3) << 4) = 15 | (1 << 4) = 31 -> dl = -0.5.
+    block[2..4].copy_from_slice(&((2u16) | (2u16 << 2) | (1u16 << 4)).to_le_bytes());
+    block[4] = 0x01;
+    block[5] = 0x0f;
+    // Sub-block 0 byte 0: low nibble 9 -> 13, high nibble 15 -> 113.
+    block[8] = 0xf9;
+    // Sub-block 2 byte 0: low nibble 8 -> 1, high nibble 7 -> -10.
+    block[8 + 2 * 16] = 0x78;
+    dequantize(GgufType::Iq4Xs, &block, &mut out).unwrap();
+    assert_eq!(out[0], 0.5 * 13.0);
+    assert_eq!(out[16], 0.5 * 113.0);
+    assert_eq!(out[32], 0.0);
+    assert_eq!(out[64], -0.5 * 1.0);
+    assert_eq!(out[64 + 16], -0.5 * -10.0);
+    assert_eq!(GgufType::Iq4Xs.byte_len(256).unwrap(), 136);
+}

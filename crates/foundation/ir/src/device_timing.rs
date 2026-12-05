@@ -166,12 +166,15 @@ impl OpClass {
     #[must_use]
     pub const fn of(op: &TensorOp) -> Self {
         match op {
-            TensorOp::Embedding => Self::Embedding,
+            TensorOp::Embedding | TensorOp::PleEmbed { .. } => Self::Embedding,
             TensorOp::Linear | TensorOp::ExpertLinear { .. } => Self::Projection,
             TensorOp::Attention { .. } => Self::Attention,
             TensorOp::Delta { .. } => Self::Recurrence,
-            TensorOp::Conv { .. } | TensorOp::ShortConv { .. } => Self::Convolution,
+            TensorOp::Conv { .. } | TensorOp::ShortConv { .. } | TensorOp::DilatedConv { .. } => {
+                Self::Convolution
+            }
             TensorOp::Norm { .. }
+            | TensorOp::GroupedRmsNorm { .. }
             | TensorOp::GatedNorm { .. }
             | TensorOp::UnitNorm { .. }
             | TensorOp::HeadClip { .. }
@@ -188,7 +191,11 @@ impl OpClass {
             | TensorOp::Scale
             | TensorOp::ScaleConst { .. }
             | TensorOp::Add
-            | TensorOp::MediaFeature { .. } => Self::Elementwise,
+            | TensorOp::MediaFeature { .. }
+            | TensorOp::StreamBroadcast { .. }
+            | TensorOp::StreamGateMean { .. }
+            | TensorOp::StreamScatterAdd { .. }
+            | TensorOp::PleGate { .. } => Self::Elementwise,
             TensorOp::Split { .. } | TensorOp::Concat => Self::Layout,
             TensorOp::MoeRoute { .. } | TensorOp::MoeCombine { .. } => Self::Routing,
         }

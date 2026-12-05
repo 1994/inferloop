@@ -8,10 +8,10 @@ use crate::storage::gguf::{GgufArchitecture, GgufProjector};
 use crate::storage::mlx::MlxArchitecture;
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
-    BackboneKind, FeedForward, Mixer, Modality, ModelIr, Pooling, PositionSpec, PrecisionPlan,
-    Rotary, ValueHeadOrder,
+    BackboneKind, FeedForward, HyperConnection, Mixer, Modality, ModelIr, PleNgram, Pooling,
+    PositionSpec, PrecisionPlan, Rotary, Topology, ValueHeadOrder,
 };
-use infer_model_recipes::decoder::lower;
+use infer_model_recipes::{decoder::lower, hyper_connection};
 use infer_spi::{
     DraftHead, FusionPlan, GenerationPolicy, HiddenActivation, ImportedModel, ModalityEncoder,
     ModalityPlan, ModelProvider, PrecisionPolicy, ProviderMetadata, SPI_VERSION,
@@ -168,20 +168,67 @@ struct TextConfig {
     decoder_sparse_step: usize,
     #[serde(default)]
     mlp_only_layers: Vec<usize>,
+    /// Explicit norm weight offset override (synthesized GGUF Qwen4 uses `0.0` because `+1` is pre-folded).
+    #[serde(default)]
+    rms_norm_offset: Option<f32>,
+    /// Hyper-connection stream count (`> 1` for Qwen4).
+    #[serde(default)]
+    hc_count: usize,
+    /// Hyper-connection bottleneck dimension (`hc_lowrank`).
+    #[serde(default)]
+    hc_lowrank: usize,
+    /// Whether `hc_*_down` and `hc_*_inject` are fused into one weight.
+    #[serde(default = "default_true")]
+    fused_down_inject: bool,
+    /// Whether linear-attention `in_proj_qkv`/`in_proj_z` and `in_proj_b`/`in_proj_a` are fused.
+    #[serde(default)]
+    fused_linear_projections: bool,
+    /// Optional QSA sparse-attention token budget (`indexer_budget`).
+    #[serde(default)]
+    indexer_budget: Option<usize>,
+    /// Optional Engram / PLE n-gram embedding specification.
+    #[serde(default)]
+    ple: Option<PleNgram>,
 }
 const fn default_sparse_step() -> usize {
     1
 }
+const fn default_true() -> bool {
+    true
+}
 pub struct QwenProvider;
+fn populate_hybrid_layers(text: &mut TextConfig) -> Result<()> {
+    text.attn_output_gate = true;
+    if text.layer_types.is_empty() {
+        if text.full_attention_interval == 0 {
+            return Err(Error::invalid("full_attention_interval must be positive"));
+        }
+        text.layer_types = (0..text.num_hidden_layers)
+            .map(|layer| {
+                if (layer + 1).is_multiple_of(text.full_attention_interval) {
+                    "full_attention"
+                } else {
+                    "linear_attention"
+                }
+                .to_owned()
+            })
+            .collect();
+    }
+    Ok(())
+}
+
 impl QwenProvider {
     /// # Errors
     /// Returns an invalid-input or unsupported error for malformed configuration or an unsupported Qwen architecture.
     pub fn import_manifest(&self, id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         let config: HfConfig =
             serde_json::from_slice(bytes).map_err(|e| Error::invalid(e.to_string()))?;
-        let hybrid = match config.model_type.as_str() {
-            "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_next" => true,
-            "qwen3" | "qwen3_moe" | "qwen3_vl" | "qwen3_vl_text" => false,
+        let (hybrid, is_qwen4) = match config.model_type.as_str() {
+            "qwen4exp" | "qwen4_moe" | "qwen4_moe_text" | "qwen4" | "qwen4_text" => (true, true),
+            "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_next" => {
+                (true, false)
+            }
+            "qwen3" | "qwen3_moe" | "qwen3_vl" | "qwen3_vl_text" => (false, false),
             other => return Err(Error::unsupported(format!("model type {other}"))),
         };
         // Read the family description before the configuration fields are moved into `text`.
@@ -193,25 +240,10 @@ impl QwenProvider {
             serde_json::from_value(serde_json::Value::Object(config.text))
                 .map_err(|e| Error::invalid(e.to_string()))?
         };
-        if config.model_type == "qwen3_next" {
-            text.attn_output_gate = true;
-            if text.layer_types.is_empty() {
-                if text.full_attention_interval == 0 {
-                    return Err(Error::invalid("full_attention_interval must be positive"));
-                }
-                text.layer_types = (0..text.num_hidden_layers)
-                    .map(|layer| {
-                        if (layer + 1) % text.full_attention_interval == 0 {
-                            "full_attention"
-                        } else {
-                            "linear_attention"
-                        }
-                        .to_owned()
-                    })
-                    .collect();
-            }
+        if config.model_type == "qwen3_next" || is_qwen4 {
+            populate_hybrid_layers(&mut text)?;
         }
-        let mixers = text.import_layers(hybrid)?;
+        let mixers = text.import_layers(hybrid, is_qwen4)?;
         let feed_forward = text.import_feed_forward()?;
         let rope = text
             .rope_parameters
@@ -247,20 +279,33 @@ impl QwenProvider {
             }),
             norm_epsilon: text.rms_norm_eps,
         };
+        let norm_offset = text
+            .rms_norm_offset
+            .unwrap_or(if hybrid { 1.0 } else { 0.0 });
         let mut spec = ModelSpec::causal(id, geometry)
             .with_backbone(if hybrid {
                 BackboneKind::Hybrid
             } else {
                 BackboneKind::Decoder
             })
-            .with_norm_weight_offset(if hybrid { 1.0 } else { 0.0 })
+            .with_norm_weight_offset(norm_offset)
             .with_precision(precision_policy(format));
+        if is_qwen4 {
+            spec = spec.with_topology(Topology::HyperConnection(HyperConnection {
+                streams: text.hc_count,
+                low_rank: text.hc_lowrank,
+                fused_down_inject: text.fused_down_inject,
+                fused_linear_projections: text.fused_linear_projections,
+                ple: text.ple,
+                sparse_attention_budget: text.indexer_budget,
+            }));
+        }
         spec = if is_embedding_variant(config.architectures.as_deref().unwrap_or(&[])) {
             spec.with_embedding(None, Pooling::Last)
         } else {
             spec.with_language_model(text.tie_word_embeddings)
         };
-        if text.mtp_num_hidden_layers > 0 {
+        if !is_qwen4 && text.mtp_num_hidden_layers > 0 {
             spec = spec.with_speculation(mtp_draft_head(text.mtp_num_hidden_layers));
         }
         if let Some(encoder) = encoder {
@@ -323,7 +368,10 @@ impl ModelProvider for QwenProvider {
         Ok(generation::policy(card))
     }
     fn graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
-        lower(model)
+        match &model.topology {
+            Some(Topology::HyperConnection(_)) => hyper_connection::lower(model),
+            _ => lower(model),
+        }
     }
     fn draft_graph(&self, model: &ModelIr) -> Result<(ModelIr, infer_ir::DataflowGraph)> {
         let mut block = model.clone();
@@ -367,6 +415,17 @@ impl ModelProvider for QwenProvider {
             "Qwen3_5ForCausalLM",
             "Qwen3_5ForConditionalGeneration",
             "Qwen3VLForConditionalGeneration",
+            "qwen4",
+            "qwen4_text",
+            "qwen4_moe",
+            "qwen4_moe_text",
+            "qwen4exp",
+            "Qwen4ForCausalLM",
+            "Qwen4ForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
         ]
     }
     fn import(&self, id: ModelId, config: &[u8]) -> Result<ImportedModel> {
@@ -380,7 +439,7 @@ impl ModelProvider for QwenProvider {
 
 impl ModelFamily for QwenProvider {
     fn gguf_architectures(&self) -> &'static [&'static dyn GgufArchitecture] {
-        const ADAPTERS: &[&dyn GgufArchitecture] = &[&gguf::QWEN3VL, &gguf::QWEN35];
+        const ADAPTERS: &[&dyn GgufArchitecture] = &[&gguf::QWEN3VL, &gguf::QWEN35, &gguf::QWEN4];
         ADAPTERS
     }
     fn gguf_projectors(&self) -> &'static [&'static dyn GgufProjector] {
@@ -430,13 +489,16 @@ impl TextConfig {
             dense_intermediate: self.intermediate_size,
         })
     }
-    fn import_layers(&self, hybrid: bool) -> Result<Vec<Mixer>> {
+    fn import_layers(&self, hybrid: bool, is_qwen4: bool) -> Result<Vec<Mixer>> {
+        let gate_ok = match self.output_gate_type.as_deref() {
+            None => true,
+            Some("swish") => !is_qwen4,
+            Some("sigmoid") => is_qwen4,
+            Some(_) => false,
+        };
         if self.hidden_act.as_deref().is_some_and(|s| s != "silu")
             || self.attention_bias
-            || self
-                .output_gate_type
-                .as_deref()
-                .is_some_and(|s| s != "swish")
+            || !gate_ok
         {
             return Err(Error::unsupported(
                 "unmodeled attention/FFN semantics in Qwen configuration",

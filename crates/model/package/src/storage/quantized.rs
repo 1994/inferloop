@@ -2,6 +2,7 @@
 use crate::constants::CONFIG_MAX_BYTES;
 use crate::storage::gguf::GgufPackage;
 use crate::storage::mlx::MlxQuantization;
+use crate::storage::ple::PleHostTable;
 use crate::storage::source::TensorFiles;
 use crate::{ModelRegistry, PackageSource, TensorDtype, TensorFile, default_registry};
 use infer_core::{Error, ErrorCode, ModelId, Result};
@@ -274,6 +275,8 @@ pub struct QuantizedPackage {
     pub mtp: BTreeMap<String, DeviceWeight>,
     /// Attached `DFlash2` draft, bound against this target by [`Self::attach_dflash2`].
     pub dflash2: Option<DFlash2Package>,
+    /// Host-resident per-layer n-gram embedding table (Engram / PLE), kept memory-mapped on the host.
+    pub ple_table: Option<PleHostTable>,
     /// KV storage declared by the checkpoint, separate from weight encoding.
     pub kv_cache_dtype: Option<TensorDtype>,
     /// Encodings a NVIDIA Model Optimizer package declares per stored tensor.
@@ -348,6 +351,7 @@ impl QuantizedPackage {
                 weights: BTreeMap::new(),
                 mtp: BTreeMap::new(),
                 dflash2: None,
+                ple_table: None,
                 kv_cache_dtype: None,
                 shards,
                 tensor_map,
@@ -398,6 +402,7 @@ impl QuantizedPackage {
             weights: BTreeMap::new(),
             mtp: BTreeMap::new(),
             dflash2: None,
+            ple_table: None,
             kv_cache_dtype: declared_kv_dtype(&value["quantization_config"]["kv_cache_scheme"])?,
             modelopt,
             shards,
@@ -425,6 +430,9 @@ impl QuantizedPackage {
         let graph = provider.graph(&imported.model)?;
         let mut dense = BTreeMap::new();
         for slot in package.slots().values() {
+            if slot.slot.ends_with("per_layer_token_embd.weight") {
+                continue;
+            }
             if matches!(
                 slot.dtype,
                 infer_format::GgufType::F32
@@ -444,6 +452,7 @@ impl QuantizedPackage {
             weights: BTreeMap::new(),
             mtp: BTreeMap::new(),
             dflash2: None,
+            ple_table: None,
             // A GGUF file stores no KV encoding; half precision is the GGML runtimes' default.
             kv_cache_dtype: Some(TensorDtype::F16),
             modelopt: BTreeMap::new(),
@@ -456,6 +465,7 @@ impl QuantizedPackage {
             vision_sources: BTreeMap::new(),
         };
         package.bind_gguf()?;
+        package.bind_gguf_ple()?;
         package.bind_gguf_vision()?;
         Ok(package)
     }
@@ -512,6 +522,36 @@ impl QuantizedPackage {
         }
         self.weights = weights;
         self.mtp = mtp;
+        Ok(())
+    }
+
+    fn bind_gguf_ple(&mut self) -> Result<()> {
+        let Some(infer_ir::Topology::HyperConnection(hc)) = &self.imported.model.topology else {
+            return Ok(());
+        };
+        let Some(ple) = &hc.ple else {
+            return Ok(());
+        };
+        let package = self
+            .gguf
+            .as_ref()
+            .ok_or_else(|| Error::invariant("GGUF package"))?;
+        let anchor = self.provider.anchor_slot();
+        let prefix = self
+            .provider
+            .weight_prefixes()
+            .iter()
+            .copied()
+            .find(|prefix| package.slots().contains_key(&format!("{prefix}{anchor}")))
+            .ok_or_else(|| Error::invalid(format!("missing GGUF anchor {anchor}")))?;
+        let table_slot = format!("{prefix}per_layer_token_embd.weight");
+        let scale_slot = format!("{prefix}per_layer_token_embd.scale");
+        self.ple_table = Some(PleHostTable::from_gguf(
+            package,
+            &table_slot,
+            Some(&scale_slot),
+            ple,
+        )?);
         Ok(())
     }
 

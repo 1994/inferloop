@@ -14,9 +14,9 @@ use infer_ir::AffineFormat;
 use infer_ir::{DataflowGraph, ModelIr, TensorOp, TensorStorage};
 use infer_kernel_api::abi::{EXPERT_BANK_SLOT, StorageEncoding};
 use infer_models::{
-    DeviceWeight, HostTensor, LoadOptions, ModelPackage, QuantizedPackage, TensorDtype,
-    TensorLoadPlan, WeightLoadPlan, WeightSource, WeightStorage, WeightTarget, convert_float_bytes,
-    load_weights,
+    DeviceWeight, HostTensor, LoadOptions, ModelPackage, PleHostTable, QuantizedPackage,
+    TensorDtype, TensorLoadPlan, WeightLoadPlan, WeightSource, WeightStorage, WeightTarget,
+    convert_float_bytes, load_weights,
 };
 use infer_state::blocks::BlockLease;
 use infer_state::{kv::KvCacheConfig, kv::KvPages};
@@ -199,6 +199,7 @@ impl MetalBackend {
                 plan: loaded.plan,
                 identity,
             },
+            None,
             config,
         )
     }
@@ -274,7 +275,8 @@ impl MetalBackend {
             resident.plan.tensors.push(plan);
         }
         resident.identity = identity(&model, &lower_hex(&digest.finalize()), &config)?;
-        Self::assemble(model, graph, gpu, resident, config)
+        let ple_table = package.ple_table.take();
+        Self::assemble(model, graph, gpu, resident, ple_table, config)
     }
 
     /// Construct from caller-owned F32 tensors and a provider-built dataflow graph;
@@ -284,10 +286,19 @@ impl MetalBackend {
     pub fn new(
         model: ModelIr,
         graph: DataflowGraph,
-        weights: BTreeMap<String, HostTensor>,
+        mut weights: BTreeMap<String, HostTensor>,
         config: MetalConfig,
     ) -> Result<Self> {
         let gpu = autoreleasepool(MetalDevice::open)?;
+        let ple_table = match weights.remove("per_layer_token_embd.weight") {
+            Some(tensor) => {
+                let [rows, head_dim] = tensor.shape.as_slice() else {
+                    return Err(Error::invalid("PLE host tensor must be 2-D"));
+                };
+                Some(PleHostTable::from_f32(*rows, *head_dim, tensor.data)?)
+            }
+            None => None,
+        };
         let resident = graph
             .tensors
             .iter()
@@ -298,7 +309,7 @@ impl MetalBackend {
             })?;
         preflight(&gpu, &graph, resident, &config)?;
         let weights = upload_host(&gpu, &model, &graph, weights, &config)?;
-        Self::assemble(model, graph, gpu, weights, config)
+        Self::assemble(model, graph, gpu, weights, ple_table, config)
     }
 
     pub(super) fn assemble(
@@ -306,6 +317,7 @@ impl MetalBackend {
         graph: DataflowGraph,
         gpu: MetalDevice,
         mut weights: ResidentWeights,
+        ple_table: Option<PleHostTable>,
         config: MetalConfig,
     ) -> Result<Self> {
         bank_experts(&gpu, &graph, &mut weights)?;
@@ -356,6 +368,9 @@ impl MetalBackend {
             owner: Arc::new(()),
             step_tables,
             table_scratch: Vec::new(),
+            ple_table,
+            ple_scratch: Vec::new(),
+            ple_words: Vec::new(),
             resources: infer_spi::ResourcePool::new(RESOURCE_POOL_CAPACITY)?,
             gpu,
             model,

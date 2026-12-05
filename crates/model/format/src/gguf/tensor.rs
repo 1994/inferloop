@@ -37,6 +37,10 @@ const Q5_1_BYTES: u64 = 24;
 const Q8_0_BYTES: u64 = 34;
 /// Stored bytes of one `Q8_1` block.
 const Q8_1_BYTES: u64 = 36;
+/// Stored bytes of one `IQ4_NL` block (`f16` scale + 16 nibble bytes).
+const IQ4_NL_BYTES: u64 = 18;
+/// Stored bytes of one `IQ4_XS` super-block (`f16` scale + `u16` high scales + 4 low-scale bytes + 128 nibble bytes).
+const IQ4_XS_BYTES: u64 = 136;
 
 /// A tensor type id from the GGUF specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +59,8 @@ pub enum GgufType {
     Q5K,
     Q6K,
     Q8K,
+    Iq4Nl,
+    Iq4Xs,
     I8,
     I16,
     I32,
@@ -82,6 +88,8 @@ const TYPE_TABLE: &[(GgufType, u32, u64, u64)] = &[
     (GgufType::Q5K, 13, QK_K, Q5_K_BYTES),
     (GgufType::Q6K, 14, QK_K, Q6_K_BYTES),
     (GgufType::Q8K, 15, QK_K, Q8_K_BYTES),
+    (GgufType::Iq4Nl, 20, QK_LEGACY, IQ4_NL_BYTES),
+    (GgufType::Iq4Xs, 23, QK_K, IQ4_XS_BYTES),
     (GgufType::I8, 24, 1, I8_BYTES),
     (GgufType::I16, 25, 1, F16_BYTES),
     (GgufType::I32, 26, 1, F32_BYTES),
@@ -134,6 +142,8 @@ impl GgufType {
             Self::Q5K => "q5_k",
             Self::Q6K => "q6_k",
             Self::Q8K => "q8_k",
+            Self::Iq4Nl => "iq4_nl",
+            Self::Iq4Xs => "iq4_xs",
             Self::I8 => "i8",
             Self::I16 => "i16",
             Self::I32 => "i32",
@@ -173,6 +183,8 @@ impl GgufType {
                 | Self::Q5K
                 | Self::Q6K
                 | Self::Q8K
+                | Self::Iq4Nl
+                | Self::Iq4Xs
         )
     }
 

@@ -186,13 +186,13 @@ pub fn lower(model: &ModelIr) -> Result<DataflowGraph> {
 }
 
 #[derive(Clone, Copy)]
-struct AttentionLayout {
-    query_heads: usize,
-    kv_heads: usize,
-    head_dim: usize,
-    sliding_window: Option<usize>,
-    output_gate: bool,
-    qk_norm: bool,
+pub(crate) struct AttentionLayout {
+    pub(crate) query_heads: usize,
+    pub(crate) kv_heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) sliding_window: Option<usize>,
+    pub(crate) output_gate: bool,
+    pub(crate) qk_norm: bool,
 }
 #[derive(Clone, Copy)]
 struct DeltaLayout {
@@ -325,7 +325,7 @@ impl Builder {
         }
         Ok((q, k, vocab_size, gate))
     }
-    fn attention(
+    pub(crate) fn attention(
         &mut self,
         norm: TensorId,
         prefix: &str,
@@ -518,6 +518,17 @@ impl Builder {
             model.hidden_size,
             model,
         )?;
+        let down = self.feed_forward_core(normalized, prefix, intermediate, model)?;
+        self.one(TensorOp::Add, vec![x, down], model.hidden_size)
+    }
+
+    pub(crate) fn feed_forward_core(
+        &mut self,
+        normalized: TensorId,
+        prefix: &str,
+        intermediate: usize,
+        model: &ModelIr,
+    ) -> Result<TensorId> {
         let gate = self.linear(
             normalized,
             format!("{prefix}.mlp.gate_proj.weight"),
@@ -532,13 +543,12 @@ impl Builder {
         )?;
         let active = self.one(TensorOp::Silu, vec![gate], intermediate)?;
         let product = self.one(TensorOp::Multiply, vec![active, up], intermediate)?;
-        let down = self.linear(
+        self.linear(
             product,
             format!("{prefix}.mlp.down_proj.weight"),
             intermediate,
             model.hidden_size,
-        )?;
-        self.one(TensorOp::Add, vec![x, down], model.hidden_size)
+        )
     }
 }
 #[expect(

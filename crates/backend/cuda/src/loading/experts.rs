@@ -13,7 +13,7 @@ use crate::{
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_cuda_kernels::runtime::bf16;
 use infer_cuda_kernels::runtime::f8e4m3fn;
-use infer_ir::{TensorOp, TensorStorage};
+use infer_ir::{GroupedIntFormat, TensorOp, TensorStorage};
 use infer_models::{DeviceWeight, QuantizedPackage, WeightEncoding, WeightSource};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -172,14 +172,24 @@ fn packed(
             )?)?,
             scales: runtime.upload(concatenated(package, parts.iter().map(scales))?)?,
         }),
-        DeviceWeight::GroupedInt { format, .. } if format.label() == "q8_0" => {
-            Ok(ExpertStorage::Q8_0 {
+        DeviceWeight::GroupedInt { format, .. } => match format {
+            GroupedIntFormat::Q8_0
+            | GroupedIntFormat::Q4K
+            | GroupedIntFormat::Q5K
+            | GroupedIntFormat::Q6K
+            | GroupedIntFormat::Iq4Nl
+            | GroupedIntFormat::Iq4Xs => Ok(ExpertStorage::GroupedInt {
                 blocks: runtime.upload(concatenated(
                     package,
                     parts.iter().map(|p| Ok(p.data().clone())),
                 )?)?,
-            })
-        }
+                format: *format,
+            }),
+            other => Err(Error::unsupported(format!(
+                "{} expert banks",
+                other.label()
+            ))),
+        },
         other => Err(Error::unsupported(format!(
             "{:?} expert banks",
             other.encoding()
@@ -191,22 +201,24 @@ fn admit(device: &CudaDevice, encoding: WeightEncoding, rows: usize, columns: us
     let elements = rows
         .checked_mul(columns)
         .ok_or_else(|| Error::invalid("expert bank size overflow"))?;
-    let element_bytes = if encoding == WeightEncoding::Float {
-        2
-    } else {
-        1
-    };
-    let scales = match encoding {
-        WeightEncoding::Fp8Channel => rows,
+    let bytes = match encoding {
+        WeightEncoding::Float => elements.checked_mul(2),
+        WeightEncoding::GroupedInt(format) => {
+            let span_len = infer_format::span_bytes(format)?;
+            elements
+                .div_ceil(infer_ir::GROUPED_INT_SPAN)
+                .checked_mul(span_len)
+        }
+        WeightEncoding::Fp8Channel => rows
+            .checked_mul(F32_BYTES)
+            .and_then(|s| elements.checked_add(s)),
         WeightEncoding::Fp8Block => rows
             .checked_mul(columns / FP8_BLOCK_COLUMNS)
-            .ok_or_else(|| Error::invalid("expert scale size overflow"))?,
-        _ => 0,
-    };
-    let bytes = elements
-        .checked_mul(element_bytes)
-        .and_then(|n| scales.checked_mul(F32_BYTES).and_then(|s| n.checked_add(s)))
-        .ok_or_else(|| Error::invalid("expert storage size overflow"))?;
+            .and_then(|n| n.checked_mul(F32_BYTES))
+            .and_then(|s| elements.checked_add(s)),
+        _ => Some(elements),
+    }
+    .ok_or_else(|| Error::invalid("expert storage size overflow"))?;
     let available = device
         .memory_info()?
         .0

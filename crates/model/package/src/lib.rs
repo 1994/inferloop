@@ -33,6 +33,7 @@ pub use storage::loader::{
 pub use storage::memory::{MemoryEstimate, memory_estimate};
 pub use storage::mlx::MlxArchitecture;
 pub use storage::package::{ModelPackage, PackageManifest, WeightBinding, package_path};
+pub use storage::ple::PleHostTable;
 pub use storage::quantized::{
     DFlash2Package, DeviceWeight, QuantizedPackage, WeightEncoding, WeightSource, WeightView,
 };

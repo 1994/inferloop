@@ -55,6 +55,22 @@ const Q6_HALF_LOW: usize = 64;
 const Q6_HIGH_MASK: u8 = 3;
 /// Shifts of the high-bit pairs for the four codes one `Q6_K` lane produces, 32 values apart.
 const Q6_HIGH_SHIFTS: [u32; 4] = [0, 2, 4, 6];
+/// Non-linear 4-bit lookup table shared by `IQ4_NL` and `IQ4_XS` (GGML `kvalues_iq4nl`).
+const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+/// Offset of `scales_h` inside an `IQ4_XS` super-block.
+const IQ4_XS_SCALES_H_OFFSET: usize = HALF_BYTES;
+/// Offset of `scales_l` inside an `IQ4_XS` super-block.
+const IQ4_XS_SCALES_L_OFFSET: usize = IQ4_XS_SCALES_H_OFFSET + HALF_BYTES;
+/// Offset of the packed nibble payload inside an `IQ4_XS` super-block.
+const IQ4_XS_QS_OFFSET: usize = IQ4_XS_SCALES_L_OFFSET + 4;
+/// Sub-blocks of 32 values inside one `IQ4_XS` super-block.
+const IQ4_XS_SUBBLOCKS: usize = GROUPED_INT_SPAN / LEGACY_VALUES;
+/// Zero bias of each 6-bit `IQ4_XS` sub-block scale (`ls - 32`).
+const IQ4_XS_SCALE_ZERO: i32 = 32;
+/// Two-bit mask for `IQ4_XS` high scale bits.
+const IQ4_XS_HIGH_MASK: u16 = 3;
 
 /// One [`GROUPED_INT_SPAN`] of decoded codes and per-group terms.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +106,8 @@ impl GgufType {
             Self::Q4K => GroupedIntFormat::Q4K,
             Self::Q5K => GroupedIntFormat::Q5K,
             Self::Q6K => GroupedIntFormat::Q6K,
+            Self::Iq4Nl => GroupedIntFormat::Iq4Nl,
+            Self::Iq4Xs => GroupedIntFormat::Iq4Xs,
             _ => return None,
         })
     }
@@ -107,6 +125,8 @@ pub const fn stored_type(format: GroupedIntFormat) -> GgufType {
         GroupedIntFormat::Q4K => GgufType::Q4K,
         GroupedIntFormat::Q5K => GgufType::Q5K,
         GroupedIntFormat::Q6K => GgufType::Q6K,
+        GroupedIntFormat::Iq4Nl => GgufType::Iq4Nl,
+        GroupedIntFormat::Iq4Xs => GgufType::Iq4Xs,
     }
 }
 
@@ -137,6 +157,8 @@ pub fn decode_span(format: GroupedIntFormat, bytes: &[u8], span: &mut GroupedSpa
         GroupedIntFormat::Q8_0 => legacy_bytes(bytes, span),
         GroupedIntFormat::Q4K | GroupedIntFormat::Q5K => k_quant(format, bytes, span),
         GroupedIntFormat::Q6K => q6_k(bytes, span),
+        GroupedIntFormat::Iq4Nl => iq4_nl(bytes, span),
+        GroupedIntFormat::Iq4Xs => iq4_xs(bytes, span),
     }
     Ok(())
 }
@@ -302,6 +324,56 @@ fn q6_k(block: &[u8], span: &mut GroupedSpan) {
                 let top = (high[lane] >> shift) & Q6_HIGH_MASK;
                 codes[lane + index * K_LANES] = nibble | (top << NIBBLE_BITS);
             }
+        }
+    }
+}
+
+/// Decode one `IQ4_NL` span (eight 32-value blocks) into signed-byte-biased codes (`zero = 128`).
+fn iq4_nl(bytes: &[u8], span: &mut GroupedSpan) {
+    let stride = HALF_BYTES + LEGACY_NIBBLES;
+    for (index, block) in bytes.chunks_exact(stride).enumerate() {
+        span.factors[index] = half(block, 0);
+        let codes = &mut span.codes[index * LEGACY_VALUES..][..LEGACY_VALUES];
+        for (lane, byte) in block[HALF_BYTES..].iter().enumerate() {
+            let low = KVALUES_IQ4NL[usize::from(byte & NIBBLE_MASK)].cast_unsigned();
+            let high = KVALUES_IQ4NL[usize::from(byte >> NIBBLE_BITS)].cast_unsigned();
+            codes[lane] = low ^ SIGN_BIT;
+            codes[lane + LEGACY_NIBBLES] = high ^ SIGN_BIT;
+        }
+    }
+}
+
+/// Decode one `IQ4_XS` 256-value super-block into signed-byte-biased codes (`zero = 128`).
+fn iq4_xs(block: &[u8], span: &mut GroupedSpan) {
+    let d = half(block, 0);
+    let scales_h = u16::from_le_bytes([
+        block[IQ4_XS_SCALES_H_OFFSET],
+        block[IQ4_XS_SCALES_H_OFFSET + 1],
+    ]);
+    let scales_l = &block[IQ4_XS_SCALES_L_OFFSET..IQ4_XS_QS_OFFSET];
+    let qs = &block[IQ4_XS_QS_OFFSET..];
+    for sub in 0..IQ4_XS_SUBBLOCKS {
+        let nibble_shift = if sub.is_multiple_of(2) {
+            0
+        } else {
+            NIBBLE_BITS
+        };
+        let low_bits = (scales_l[sub / 2] >> nibble_shift) & NIBBLE_MASK;
+        let high_bits = ((scales_h >> (2 * sub)) & IQ4_XS_HIGH_MASK) as u8;
+        let ls = i32::from(low_bits | (high_bits << NIBBLE_BITS));
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "6-bit scale offset fits in f32 mantissa exactly"
+        )]
+        let scale = (ls - IQ4_XS_SCALE_ZERO) as f32;
+        span.factors[sub] = d * scale;
+        let codes = &mut span.codes[sub * LEGACY_VALUES..][..LEGACY_VALUES];
+        let sub_qs = &qs[sub * LEGACY_NIBBLES..][..LEGACY_NIBBLES];
+        for (lane, byte) in sub_qs.iter().enumerate() {
+            let low = KVALUES_IQ4NL[usize::from(byte & NIBBLE_MASK)].cast_unsigned();
+            let high = KVALUES_IQ4NL[usize::from(byte >> NIBBLE_BITS)].cast_unsigned();
+            codes[lane] = low ^ SIGN_BIT;
+            codes[lane + LEGACY_NIBBLES] = high ^ SIGN_BIT;
         }
     }
 }

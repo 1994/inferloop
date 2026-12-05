@@ -29,6 +29,13 @@ impl KernelProvider for MetalKernels {
             Operation::MoeRoute,
             Operation::ExpertMatMul,
             Operation::MoeCombine,
+            Operation::StreamBroadcast,
+            Operation::GroupedRmsNorm,
+            Operation::StreamGateMean,
+            Operation::StreamScatterAdd,
+            Operation::PleEmbed,
+            Operation::PleGate,
+            Operation::DilatedConvolution,
         ]
         .into_iter()
         .enumerate()
@@ -73,6 +80,13 @@ pub const fn shader(op: Operation) -> &'static str {
         Operation::MoeRoute => "moe_route",
         Operation::ExpertMatMul => "expert",
         Operation::MoeCombine => "moe_combine",
+        Operation::StreamBroadcast => "stream_broadcast",
+        Operation::GroupedRmsNorm => "grouped_rms_norm",
+        Operation::StreamGateMean => "stream_gate_mean",
+        Operation::StreamScatterAdd => "stream_scatter_add",
+        Operation::PleEmbed => "ple_embed",
+        Operation::PleGate => "ple_gate",
+        Operation::DilatedConvolution => "dilated_conv",
         _ => "unsupported",
     }
 }

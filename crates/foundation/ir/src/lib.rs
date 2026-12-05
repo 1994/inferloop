@@ -59,7 +59,8 @@ pub use scheduling::{
 };
 pub use tokens::{ExecutionInput, OutputReadout, TokenBuffer, TokenSpan};
 pub use topology::{
-    Application, BlockResidual, GateUpRows, Loop, MessageQueries, PleEncoder, PleVision, Topology,
+    Application, BlockResidual, GateUpRows, HyperConnection, Loop, MAX_PLE_NGRAM, MessageQueries,
+    PleEncoder, PleNgram, PleVision, Topology,
 };
 pub use workload::{
     DecisionAnswer, DecisionQuestion, DecisionReadout, DecisionSchema, FeaturePlan, Pooling,
