@@ -5,7 +5,12 @@ use crate::constants::MIB;
 use crate::support::memory::utilization_bytes;
 use infer_backend_metal::{MetalBackend, MetalConfig};
 use infer_core::{Error, ModelId, Result};
+use infer_ir::BackboneKind;
 use std::path::Path;
+
+/// Minimum default Metal scratch token capacity for bidirectional encoder models so standard
+/// long-context embeddings work out of the box without requiring `--max-num-batched-tokens`.
+const DEFAULT_ENCODER_METAL_CHUNK_TOKENS: usize = 2048;
 
 pub fn available() -> bool {
     MetalBackend::available()
@@ -56,6 +61,13 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
         None => package.declared_kv_cache()?,
     };
     let defaults = MetalConfig::default();
+    let default_chunk = if package.imported.model.backbone == BackboneKind::Encoder {
+        defaults
+            .prefill_chunk_tokens
+            .max(DEFAULT_ENCODER_METAL_CHUNK_TOKENS)
+    } else {
+        defaults.prefill_chunk_tokens
+    };
     Ok(SelectedBackend::Metal(Box::new(
         MetalBackend::from_quantized(
             &mut package,
@@ -63,9 +75,7 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
                 memory_bytes,
                 block_size: selection.block_size.unwrap_or(DEFAULT_KV_PAGE_TOKENS),
                 kv_cache_blocks: selection.num_gpu_blocks_override,
-                prefill_chunk_tokens: selection
-                    .max_num_batched_tokens
-                    .unwrap_or(defaults.prefill_chunk_tokens),
+                prefill_chunk_tokens: selection.max_num_batched_tokens.unwrap_or(default_chunk),
                 upload_staging_bytes: selection
                     .upload_staging_mib
                     .unwrap_or(DEFAULT_STAGING_MIB)

@@ -10,6 +10,7 @@ mod tests;
 
 pub(super) use request::EmbeddingRequest;
 
+use super::error::ApiError;
 use super::execution::finish_reason;
 use super::{ApiResult, TextState};
 use crate::constants::{TEXT_STAGING_EXPANSION, TEXT_STAGING_OVERHEAD_BYTES};
@@ -30,7 +31,7 @@ use tokio::sync::mpsc::Receiver;
 
 /// Maximum concurrent embedding requests submitted together when the backend reports no pool
 /// concurrency cap.
-const DEFAULT_EMBED_BATCH_WINDOW: usize = 64;
+const DEFAULT_EMBED_BATCH_WINDOW: usize = 256;
 /// Minimum texts in a batch before sharding tokenization across the bounded CPU pool.
 const MIN_PARALLEL_TOKENIZE_TEXTS: usize = 8;
 /// Maximum parallel tokenization shards dispatched to the bounded CPU pool per batch.
@@ -100,23 +101,21 @@ pub(super) async fn embed(
         user = ?validated.user,
         "embedding request"
     );
-    let inspection = state.handle.inspect().await?;
-    if validated.model != inspection.model_name {
+    let served = state.handle.served();
+    if validated.model != served.model_name {
         return Err(Error::new(ErrorCode::NotFound, "model is not served; see /v1/models").into());
     }
     let sequences = prepare_sequences(&state, inputs).await?;
     let prompt_tokens: usize = sequences.iter().map(|s| s.tokens.len()).sum();
-    let window = inspection
-        .execution_profile
-        .as_ref()
-        .and_then(|profile| profile.concurrency.as_ref())
-        .map_or(DEFAULT_EMBED_BATCH_WINDOW, |c| {
-            c.selected.clamp(1, DEFAULT_EMBED_BATCH_WINDOW)
+    let window = served
+        .concurrency
+        .map_or(DEFAULT_EMBED_BATCH_WINDOW, |selected| {
+            selected.clamp(1, DEFAULT_EMBED_BATCH_WINDOW)
         });
     let trace = super::super::trace_parent(&headers);
     let data = execute_batches(
         &state,
-        inspection.model,
+        served.model,
         &validated,
         sequences,
         window,
@@ -126,7 +125,7 @@ pub(super) async fn embed(
     Ok(EmbeddingResponse {
         object: "list",
         data,
-        model: inspection.model_name,
+        model: served.model_name.clone(),
         usage: EmbeddingUsage {
             prompt_tokens,
             total_tokens: prompt_tokens,
@@ -209,6 +208,46 @@ async fn tokenize_chunk(state: &TextState, texts: Vec<String>) -> ApiResult<Vec<
     Ok(tokenized)
 }
 
+fn take_batch(
+    state: &TextState,
+    model: ModelId,
+    validated: &ValidatedRequest,
+    iter: &mut impl Iterator<Item = PreparedSequence>,
+    window: usize,
+) -> ApiResult<Vec<CanonicalRequest>> {
+    let mut batch = Vec::with_capacity(window);
+    for seq in iter.take(window) {
+        let id = state.handle.allocate_request_id()?;
+        batch.push(canonical_request(
+            id,
+            model,
+            seq.tokens,
+            seq.media,
+            validated.pooling,
+            validated.dimensions,
+            validated.normalize,
+        ));
+    }
+    Ok(batch)
+}
+
+async fn collect_batch(
+    receivers: Vec<Receiver<infer_core::Result<EngineOutput>>>,
+    index_base: usize,
+    format: EncodingFormat,
+) -> ApiResult<Vec<EmbeddingObject>> {
+    let mut out = Vec::with_capacity(receivers.len());
+    for (offset, mut receiver) in receivers.into_iter().enumerate() {
+        let vector = await_embedding(&mut receiver).await?;
+        out.push(EmbeddingObject {
+            object: "embedding",
+            embedding: encode_vector(vector, format),
+            index: index_base + offset,
+        });
+    }
+    Ok(out)
+}
+
 async fn execute_batches(
     state: &TextState,
     model: ModelId,
@@ -218,38 +257,34 @@ async fn execute_batches(
     trace: Option<&TraceContext>,
 ) -> ApiResult<Vec<EmbeddingObject>> {
     let mut data = Vec::with_capacity(sequences.len());
-    let mut index_base = 0usize;
     let mut iter = sequences.into_iter();
+    let first = take_batch(state, model, validated, &mut iter, window)?;
+    if first.is_empty() {
+        return Ok(data);
+    }
+    let mut current = state
+        .handle
+        .submit_batch_with_trace(first, trace.cloned())
+        .await?;
     loop {
-        let mut batch = Vec::with_capacity(window);
-        for seq in iter.by_ref().take(window) {
-            let id = state.handle.allocate_request_id()?;
-            batch.push(canonical_request(
-                id,
-                model,
-                seq.tokens,
-                seq.media,
-                validated.pooling,
-                validated.dimensions,
-                validated.normalize,
-            ));
-        }
-        if batch.is_empty() {
+        let next_batch = take_batch(state, model, validated, &mut iter, window)?;
+        let index_base = data.len();
+        if next_batch.is_empty() {
+            data.extend(collect_batch(current, index_base, validated.encoding_format).await?);
             break;
         }
-        let receivers = state
-            .handle
-            .submit_batch_with_trace(batch, trace.cloned())
-            .await?;
-        for (offset, mut receiver) in receivers.into_iter().enumerate() {
-            let vector = await_embedding(&mut receiver).await?;
-            data.push(EmbeddingObject {
-                object: "embedding",
-                embedding: encode_vector(vector, validated.encoding_format),
-                index: index_base + offset,
-            });
-        }
-        index_base = data.len();
+        let (chunk, next_receivers) = tokio::try_join!(
+            collect_batch(current, index_base, validated.encoding_format),
+            async {
+                state
+                    .handle
+                    .submit_batch_with_trace(next_batch, trace.cloned())
+                    .await
+                    .map_err(ApiError::from)
+            }
+        )?;
+        data.extend(chunk);
+        current = next_receivers;
     }
     Ok(data)
 }

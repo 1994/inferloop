@@ -36,7 +36,8 @@ pub use draft::{
 };
 pub use encoder::{
     ENCODER_ATTN_BR, ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers, EncoderAttentionSpec,
-    EncoderPoolMode, EncoderQkvBuffers, EncoderQkvNormRope,
+    EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode,
+    EncoderQkvBuffers, EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps,
 };
 pub use geometry::{
     AttentionShape, DenseSearch, Fp4Search, GEMM_RANK, MatvecGeometry, ProbeGeometry,

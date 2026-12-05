@@ -4,14 +4,16 @@
 //! through cuBLAS Tensor Core GEMMs, fused norms/RoPE/activations/pooling and Tensor-Core
 //! bidirectional `FlashAttention` run through `kernels/encoder-ops`, and pooling precedes the final
 //! linear embedding projection whenever the batch requests pooled embeddings.
-use super::encoder_vision::EncoderVisionWeights;
+use super::encoder_vision::{EncoderVisionWeights, VisionImage, VisionWorkspace};
 use crate::device::cublaslt::{gemm_bf16, gemm_bf16_out};
 use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error};
 use crate::loading::floats;
+use crate::tuning::encoder::{EncoderKernelPlan, Shape};
 use infer_core::{Error, Result, StateId};
 use infer_cuda_kernels::contract::{
-    ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec, EncoderPoolMode,
-    EncoderQkvBuffers, EncoderQkvNormRope, Kernels,
+    ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec, EncoderAttentionTile,
+    EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode, EncoderQkvBuffers,
+    EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps, Kernels,
 };
 use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{
@@ -19,7 +21,7 @@ use infer_ir::{
     OutputReadout, PleEncoder, Pooling, TaskOutput, Topology,
 };
 use infer_models::{DeviceWeight, QuantizedPackage, TensorDtype};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Bytes per BF16 element.
@@ -32,6 +34,36 @@ const MIN_WORKSPACE_BATCH: usize = 64;
 const MAX_WEIGHT_READ_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Scaling factor for norms without a pre-scale multiplier.
 const UNIT_PRE_SCALE: f32 = 1.0;
+/// Hidden-width BF16 activation buffers allocated per token (`h`, `normed`, `proj`).
+const HIDDEN_ACTIVATION_BUFFERS: usize = 3;
+/// Intermediate-width BF16 activation buffers per token (`gate_up` 2x + `mlp_mid` 1x).
+const MLP_ACTIVATION_BUFFERS: usize = 3;
+
+/// Optional per-layer embedding (PLE) sub-block weights for one encoder layer.
+struct LayerPle {
+    w_ple_gate: Allocation<bf16>,
+    w_ple_proj: Allocation<bf16>,
+    post_ple_ln: Allocation<bf16>,
+}
+
+/// Optional shared per-layer embedding (PLE) projection weights.
+struct PleProjection {
+    model_proj: Allocation<bf16>,
+    proj_norm: Allocation<bf16>,
+}
+
+/// Pre-resolved hardware-optimal text kernel choices stored directly on [`EncoderWeights`].
+#[derive(Clone, Copy, Default)]
+struct EncoderTextTuning {
+    rmsnorm_hidden: EncoderNormVariant,
+    rmsnorm_ple: EncoderNormVariant,
+    post_norm_residual: EncoderNormVariant,
+    post_norm_res_rmsnorm: EncoderNormVariant,
+    gelu_threads: EncoderBlockThreads,
+    ple_mul_threads: EncoderBlockThreads,
+    embed_threads: EncoderBlockThreads,
+    pool_threads: EncoderBlockThreads,
+}
 
 /// One encoder layer's resident BF16 weights and geometry.
 struct EncoderLayer {
@@ -41,6 +73,8 @@ struct EncoderLayer {
     window: usize,
     theta: f32,
     scale: f32,
+    attn_tile: EncoderAttentionTile,
+    qkv_variant: EncoderQkvVariant,
     input_ln: Allocation<bf16>,
     w_qkv: Allocation<bf16>,
     q_norm: Allocation<bf16>,
@@ -51,13 +85,11 @@ struct EncoderLayer {
     w_gate_up: Allocation<bf16>,
     w_down: Allocation<bf16>,
     post_ff_ln: Allocation<bf16>,
-    w_ple_gate: Allocation<bf16>,
-    w_ple_proj: Allocation<bf16>,
-    post_ple_ln: Allocation<bf16>,
-    layer_scalar: Allocation<bf16>,
+    ple: Option<LayerPle>,
+    layer_scalar: Option<Allocation<bf16>>,
 }
 
-/// Immutable resident weights for a `Topology::PleEncoder` model.
+/// Immutable resident weights for a bidirectional encoder model.
 pub struct EncoderWeights {
     hidden_size: usize,
     ple_dim: usize,
@@ -71,12 +103,12 @@ pub struct EncoderWeights {
     ple_scale: f32,
     rms_eps: f32,
     embed_tokens: Allocation<bf16>,
-    ple_model_proj: Allocation<bf16>,
-    ple_proj_norm: Allocation<bf16>,
+    ple: Option<PleProjection>,
     layers: Vec<EncoderLayer>,
     final_norm: Allocation<bf16>,
     embedding_proj: Allocation<bf16>,
     vision: Option<EncoderVisionWeights>,
+    tuning: EncoderTextTuning,
 }
 
 /// Lightweight host-side state for one encoder request slot.
@@ -93,11 +125,132 @@ impl EncoderWeights {
         self.vision.is_some()
     }
 
+    /// Peak BF16 + index activation workspace bytes required per packed token across all encoder
+    /// scratch buffers, used to derive hardware concurrency limits from device memory budgets.
+    #[must_use]
+    pub const fn activation_bytes_per_token(&self) -> usize {
+        let bf16_elems = self.hidden_size.saturating_mul(HIDDEN_ACTIVATION_BUFFERS)
+            + self.layers.len().saturating_mul(self.ple_dim)
+            + self.max_qkv_width
+            + self.max_q_width.saturating_mul(2)
+            + self.max_kv_width.saturating_mul(2)
+            + self
+                .intermediate_size
+                .saturating_mul(MLP_ACTIVATION_BUFFERS)
+            + self.ple_dim;
+        bf16_elems
+            .saturating_mul(BF16_BYTES)
+            .saturating_add(2 * size_of::<u32>())
+    }
+
+    /// Collect all distinct operator shapes executed by this encoder (and optional vision tower)
+    /// for load-time hardware autotuning.
+    pub(crate) fn tuning_shapes(&self) -> BTreeSet<Shape> {
+        let mut shapes = BTreeSet::new();
+        shapes.insert(Shape::EmbedScale {
+            hidden: self.hidden_size,
+        });
+        shapes.insert(Shape::RmsNorm {
+            dim: self.hidden_size,
+        });
+        shapes.insert(Shape::PostNormResidual {
+            dim: self.hidden_size,
+        });
+        shapes.insert(Shape::PostNormResRmsNorm {
+            dim: self.hidden_size,
+        });
+        shapes.insert(Shape::GeluTanhMul {
+            inter: self.intermediate_size,
+        });
+        shapes.insert(Shape::Pool {
+            hidden: self.hidden_size,
+        });
+        if self.ple.is_some() && self.ple_dim > 0 {
+            shapes.insert(Shape::RmsNorm { dim: self.ple_dim });
+            shapes.insert(Shape::PleGateMul {
+                num_layers: self.layers.len(),
+                hidden: self.ple_dim,
+            });
+        }
+        for layer in &self.layers {
+            shapes.insert(Shape::Attention {
+                q_heads: layer.q_heads,
+                kv_heads: layer.kv_heads,
+                head_dim: layer.head_dim,
+                window: layer.window,
+            });
+            shapes.insert(Shape::QkvNormRope {
+                q_heads: layer.q_heads,
+                kv_heads: layer.kv_heads,
+                head_dim: layer.head_dim,
+            });
+        }
+        if let Some(vision) = &self.vision {
+            vision.collect_tuning_shapes(&mut shapes);
+        }
+        shapes
+    }
+
+    /// Apply hardware-resolved kernel choices from `plan` onto every text and vision operator.
+    pub(crate) fn apply_kernel_plan(&mut self, plan: &EncoderKernelPlan) {
+        self.tuning.rmsnorm_hidden = plan
+            .rmsnorm
+            .get(&self.hidden_size)
+            .copied()
+            .unwrap_or_default();
+        self.tuning.rmsnorm_ple = plan
+            .rmsnorm
+            .get(&self.ple_dim)
+            .copied()
+            .unwrap_or(self.tuning.rmsnorm_hidden);
+        self.tuning.post_norm_residual = plan
+            .post_norm_residual
+            .get(&self.hidden_size)
+            .copied()
+            .unwrap_or_default();
+        self.tuning.post_norm_res_rmsnorm = plan
+            .post_norm_res_rmsnorm
+            .get(&self.hidden_size)
+            .copied()
+            .unwrap_or_default();
+        self.tuning.gelu_threads = plan
+            .gelu_tanh_mul
+            .get(&self.intermediate_size)
+            .copied()
+            .unwrap_or_default();
+        self.tuning.ple_mul_threads = plan
+            .ple_gate_mul
+            .get(&(self.layers.len(), self.ple_dim))
+            .copied()
+            .unwrap_or_default();
+        self.tuning.embed_threads = plan.embed_scale;
+        self.tuning.pool_threads = plan.pool;
+        for layer in &mut self.layers {
+            layer.attn_tile = plan
+                .attention
+                .get(&(layer.q_heads, layer.kv_heads, layer.head_dim, layer.window))
+                .copied()
+                .unwrap_or_default();
+            layer.qkv_variant = plan
+                .qkv_norm_rope
+                .get(&(layer.q_heads, layer.kv_heads, layer.head_dim))
+                .copied()
+                .unwrap_or_default();
+        }
+        if let Some(vision) = &mut self.vision {
+            vision.apply_kernel_plan(plan);
+        }
+    }
+
     /// Load and fuse a `Topology::PleEncoder` checkpoint into resident BF16 device tensors.
     ///
     /// # Errors
     /// Rejects non-PLE-encoder models, missing or malformed weights, and CUDA upload failures.
-    pub fn load(device: &CudaDevice, package: &mut QuantizedPackage) -> Result<Self> {
+    pub fn load(
+        device: &CudaDevice,
+        package: &mut QuantizedPackage,
+        load_vision: bool,
+    ) -> Result<Self> {
         let model = package.imported.model.clone();
         let topology = require_ple_encoder(&model)?;
         let FeedForward::Dense { intermediate } = model.feed_forward else {
@@ -107,8 +260,14 @@ impl EncoderWeights {
         };
         let hidden = model.hidden_size;
         let embed_tokens = upload_bf16(device, package, "embed_tokens.weight")?;
-        let ple_model_proj = upload_bf16(device, package, "ple.per_layer_model_projection.weight")?;
-        let ple_proj_norm = upload_bf16(device, package, "ple.per_layer_projection_norm.weight")?;
+        let ple = if topology.ple_dim > 0 {
+            Some(PleProjection {
+                model_proj: upload_bf16(device, package, "ple.per_layer_model_projection.weight")?,
+                proj_norm: upload_bf16(device, package, "ple.per_layer_projection_norm.weight")?,
+            })
+        } else {
+            None
+        };
         let final_norm = upload_bf16(device, package, "norm.weight")?;
         let embedding_proj = upload_bf16(device, package, "embedding_projection.weight")?;
 
@@ -125,11 +284,11 @@ impl EncoderWeights {
             max_qkv_width = max_qkv_width.max(q_w + 2 * kv_w);
             layers.push(layer);
         }
-        let vision = match &topology.vision {
-            Some(vision_cfg) => {
+        let vision = match (&topology.vision, load_vision) {
+            (Some(vision_cfg), true) => {
                 EncoderVisionWeights::try_load(device, package, vision_cfg, hidden)?
             }
-            None => None,
+            _ => None,
         };
         Ok(Self {
             hidden_size: hidden,
@@ -144,12 +303,12 @@ impl EncoderWeights {
             ple_scale: topology.ple_scale,
             rms_eps: model.norm_epsilon,
             embed_tokens,
-            ple_model_proj,
-            ple_proj_norm,
+            ple,
             layers,
             final_norm,
             embedding_proj,
             vision,
+            tuning: EncoderTextTuning::default(),
         })
     }
 }
@@ -165,9 +324,9 @@ fn require_ple_encoder(model: &ModelIr) -> Result<&PleEncoder> {
             "CUDA encoder requires Topology::PleEncoder",
         ));
     };
-    if topology.ple_dim != model.hidden_size {
+    if topology.ple_dim != 0 && topology.ple_dim != model.hidden_size {
         return Err(Error::unsupported(
-            "CUDA encoder currently requires ple_dim == hidden_size",
+            "CUDA encoder requires ple_dim == 0 or ple_dim == hidden_size",
         ));
     }
     Ok(topology)
@@ -222,6 +381,8 @@ fn load_layer(
         window: sliding_window.unwrap_or(0),
         theta,
         scale: topology.attention_scale,
+        attn_tile: EncoderAttentionTile::default(),
+        qkv_variant: EncoderQkvVariant::default(),
         input_ln: upload_bf16(device, package, &format!("{prefix}.input_layernorm.weight"))?,
         w_qkv,
         q_norm: upload_bf16(
@@ -256,6 +417,21 @@ fn load_layer(
             package,
             &format!("{prefix}.post_feedforward_layernorm.weight"),
         )?,
+        ple: load_layer_ple(device, package, &prefix, topology.ple_dim)?,
+        layer_scalar: upload_optional_bf16(device, package, &format!("{prefix}.layer_scalar"))?,
+    })
+}
+
+fn load_layer_ple(
+    device: &CudaDevice,
+    package: &mut QuantizedPackage,
+    prefix: &str,
+    ple_dim: usize,
+) -> Result<Option<LayerPle>> {
+    if ple_dim == 0 {
+        return Ok(None);
+    }
+    Ok(Some(LayerPle {
         w_ple_gate: upload_bf16(
             device,
             package,
@@ -271,8 +447,19 @@ fn load_layer(
             package,
             &format!("{prefix}.ple_block.post_per_layer_input_norm.weight"),
         )?,
-        layer_scalar: upload_bf16(device, package, &format!("{prefix}.layer_scalar"))?,
-    })
+    }))
+}
+
+fn upload_optional_bf16(
+    device: &CudaDevice,
+    package: &mut QuantizedPackage,
+    slot: &str,
+) -> Result<Option<Allocation<bf16>>> {
+    if package.weights.contains_key(slot) {
+        Ok(Some(upload_bf16(device, package, slot)?))
+    } else {
+        Ok(None)
+    }
 }
 
 fn read_weight_bf16(package: &mut QuantizedPackage, slot: &str) -> Result<Vec<bf16>> {
@@ -427,6 +614,7 @@ pub struct EncoderRunner {
     kernels: Arc<Kernels>,
     weights: Arc<EncoderWeights>,
     workspace: Option<EncoderWorkspace>,
+    vision_workspace: Option<VisionWorkspace>,
 }
 
 impl EncoderRunner {
@@ -439,6 +627,7 @@ impl EncoderRunner {
             kernels,
             weights,
             workspace: None,
+            vision_workspace: None,
         }
     }
 
@@ -557,7 +746,6 @@ impl EncoderRunner {
         let w = &self.weights;
         let hidden = w.hidden_size;
         let num_layers = w.layers.len();
-        let ple_total = num_layers * w.ple_dim;
 
         // 1. Token embeddings * embed_scale -> h[T, hidden], then scatter any multimodal image
         //    embeddings into their placeholder spans before the PLE projection.
@@ -567,7 +755,7 @@ impl EncoderRunner {
             w.embed_tokens.operand(),
             ws.tokens_dev.operand().slice(0..total_tokens)?,
             (total_tokens, hidden, w.vocab_size),
-            w.embed_scale,
+            (w.embed_scale, w.tuning.embed_threads),
         )?;
         scatter_task_media(
             &self.device,
@@ -575,26 +763,30 @@ impl EncoderRunner {
             stream,
             w,
             ws,
+            &mut self.vision_workspace,
             tasks,
             &packed.cu_seqlens,
             total_tokens,
         )?;
-        // 2. Projection-only PLE: h @ ple_model_proj^T -> ple_all[T, L * ple_dim], then scale + norm.
-        gemm_bf16_out(
-            &self.device,
-            [total_tokens, ple_total, hidden],
-            ws.h.operand().slice(0..total_tokens * hidden)?,
-            w.ple_model_proj.operand(),
-            ws.ple_all.operand().slice(0..total_tokens * ple_total)?,
-        )?;
-        self.kernels.encoder.rmsnorm(
-            stream,
-            ws.ple_all.operand().slice(0..total_tokens * ple_total)?,
-            ws.ple_all.operand().slice(0..total_tokens * ple_total)?,
-            w.ple_proj_norm.operand(),
-            (total_tokens * num_layers, w.ple_dim),
-            (w.ple_scale, w.rms_eps),
-        )?;
+        // 2. Optional projection-only PLE: h @ ple_model_proj^T -> ple_all[T, L * ple_dim], scale + norm.
+        if let Some(ple) = &w.ple {
+            let ple_total = num_layers * w.ple_dim;
+            gemm_bf16_out(
+                &self.device,
+                [total_tokens, ple_total, hidden],
+                ws.h.operand().slice(0..total_tokens * hidden)?,
+                ple.model_proj.operand(),
+                ws.ple_all.operand().slice(0..total_tokens * ple_total)?,
+            )?;
+            self.kernels.encoder.rmsnorm(
+                stream,
+                ws.ple_all.operand().slice(0..total_tokens * ple_total)?,
+                ws.ple_all.operand().slice(0..total_tokens * ple_total)?,
+                ple.proj_norm.operand(),
+                (total_tokens * num_layers, w.ple_dim),
+                (w.ple_scale, w.rms_eps, w.tuning.rmsnorm_ple),
+            )?;
+        }
         // 3. Initial input RMSNorm for layer 0 (or final norm when 0 layers), then 24 layers
         //    with fused post-norm-residual + next-subblock RMSNorm.
         let first_norm = w
@@ -607,7 +799,7 @@ impl EncoderRunner {
             ws.h.operand().slice(0..total_tokens * hidden)?,
             first_norm.operand(),
             (total_tokens, hidden),
-            (UNIT_PRE_SCALE, w.rms_eps),
+            (UNIT_PRE_SCALE, w.rms_eps, w.tuning.rmsnorm_hidden),
         )?;
         for (layer_idx, layer) in w.layers.iter().enumerate() {
             let next_norm = w
@@ -665,7 +857,7 @@ fn enqueue_pool_and_project(
             ws.normed.operand().slice(0..total_tokens * hidden)?,
             ws.cu_seqlens_dev.operand().slice(0..batch_size + 1)?,
             (total_tokens, batch_size, hidden),
-            mode,
+            (mode, w.tuning.pool_threads),
         )?;
         gemm_bf16(
             device,
@@ -692,7 +884,7 @@ fn enqueue_pool_and_project(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Media scatter takes device, kernels, stream, encoder weights, workspace, tasks, sequence offsets, and total token count"
+    reason = "Media scatter takes device, kernels, stream, encoder weights, text and vision workspaces, tasks, sequence offsets, and total token count"
 )]
 fn scatter_task_media(
     device: &CudaDevice,
@@ -700,18 +892,16 @@ fn scatter_task_media(
     stream: usize,
     w: &EncoderWeights,
     ws: &EncoderWorkspace,
+    vision_ws: &mut Option<VisionWorkspace>,
     tasks: &[ExecutionTask],
     cu_seqlens: &[u32],
     total_tokens: usize,
 ) -> Result<()> {
-    let hidden = w.hidden_size;
+    let mut images = Vec::new();
     for (seq_idx, task) in tasks.iter().enumerate() {
         let Some(plan) = task.media.as_ref() else {
             continue;
         };
-        let vision = w.vision.as_ref().ok_or_else(|| {
-            Error::unsupported("loaded encoder checkpoint has no vision tower weights")
-        })?;
         let seq_start = cu_seqlens[seq_idx] as usize;
         for item in &plan.items {
             if item.modality != Modality::Image {
@@ -726,18 +916,29 @@ fn scatter_task_media(
                 ));
             };
             let (_, ph, pw) = item.grid;
-            vision.encode_image_into(
-                device,
-                kernels,
-                stream,
+            images.push(VisionImage {
                 patches,
-                (ph, pw),
-                ws.h.operand().slice(0..total_tokens * hidden)?,
-                (seq_start + item.span.start, item.span.len()),
-            )?;
+                ph,
+                pw,
+                dst_row: seq_start + item.span.start,
+                expected_soft: item.span.len(),
+            });
         }
     }
-    Ok(())
+    if images.is_empty() {
+        return Ok(());
+    }
+    let vision = w.vision.as_ref().ok_or_else(|| {
+        Error::unsupported("loaded encoder checkpoint has no vision tower weights")
+    })?;
+    vision.encode_images_batch(
+        device,
+        kernels,
+        stream,
+        vision_ws,
+        &images,
+        ws.h.operand().slice(0..total_tokens * w.hidden_size)?,
+    )
 }
 
 #[expect(
@@ -760,10 +961,14 @@ fn run_layer(
     run_attention_subblock(
         device, kernels, stream, w, layer, ws, rows, batch_size, num_tiles,
     )?;
-    run_ffn_subblock(device, kernels, stream, w, layer, ws, rows)?;
-    run_ple_subblock(
-        device, kernels, stream, w, layer, next_norm, layer_idx, ws, rows,
-    )
+    if let Some(ple) = &layer.ple {
+        run_ffn_subblock(device, kernels, stream, w, layer, None, ws, rows)?;
+        run_ple_subblock(
+            device, kernels, stream, w, layer, ple, next_norm, layer_idx, ws, rows,
+        )
+    } else {
+        run_ffn_subblock(device, kernels, stream, w, layer, Some(next_norm), ws, rows)
+    }
 }
 
 #[expect(
@@ -811,6 +1016,8 @@ fn run_attention_subblock(
             head_dim: layer.head_dim,
             theta: layer.theta,
             eps: w.rms_eps,
+            variant: layer.qkv_variant,
+            vision_warps: EncoderVisionRopeWarps::default(),
         },
     )?;
     kernels.encoder.bidirectional_attention(
@@ -832,6 +1039,7 @@ fn run_attention_subblock(
             head_dim: layer.head_dim,
             window: layer.window,
             scale: layer.scale,
+            tile: layer.attn_tile,
         },
     )?;
     gemm_bf16_out(
@@ -851,16 +1059,21 @@ fn run_attention_subblock(
         (layer.post_attn_ln.operand(), layer.pre_ff_ln.operand()),
         None,
         (rows, hidden),
-        w.rms_eps,
+        (w.rms_eps, w.tuning.post_norm_res_rmsnorm),
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "FFN sub-block takes device, kernels, stream, weights, layer, optional fused next norm, workspace, and row count"
+)]
 fn run_ffn_subblock(
     device: &CudaDevice,
     kernels: &Kernels,
     stream: usize,
     w: &EncoderWeights,
     layer: &EncoderLayer,
+    fused_next_norm: Option<&Allocation<bf16>>,
     ws: &EncoderWorkspace,
     rows: usize,
 ) -> Result<()> {
@@ -879,6 +1092,7 @@ fn run_ffn_subblock(
         ws.mlp_mid.operand().slice(0..rows * inter)?,
         ws.gate_up.operand().slice(0..rows * 2 * inter)?,
         (rows, inter),
+        w.tuning.gelu_threads,
     )?;
     gemm_bf16_out(
         device,
@@ -887,22 +1101,37 @@ fn run_ffn_subblock(
         layer.w_down.operand(),
         ws.proj.operand().slice(0..rows * hidden)?,
     )?;
-    kernels.encoder.post_norm_residual(
-        stream,
-        (
-            ws.h.operand().slice(0..rows * hidden)?,
-            ws.proj.operand().slice(0..rows * hidden)?,
-            layer.post_ff_ln.operand(),
-        ),
-        None,
-        (rows, hidden),
-        w.rms_eps,
-    )
+    if let Some(next_norm) = fused_next_norm {
+        kernels.encoder.post_norm_res_rmsnorm(
+            stream,
+            (
+                ws.h.operand().slice(0..rows * hidden)?,
+                ws.normed.operand().slice(0..rows * hidden)?,
+                ws.proj.operand().slice(0..rows * hidden)?,
+            ),
+            (layer.post_ff_ln.operand(), next_norm.operand()),
+            layer.layer_scalar.as_ref().map(Allocation::operand),
+            (rows, hidden),
+            (w.rms_eps, w.tuning.post_norm_res_rmsnorm),
+        )
+    } else {
+        kernels.encoder.post_norm_residual(
+            stream,
+            (
+                ws.h.operand().slice(0..rows * hidden)?,
+                ws.proj.operand().slice(0..rows * hidden)?,
+                layer.post_ff_ln.operand(),
+            ),
+            None,
+            (rows, hidden),
+            (w.rms_eps, w.tuning.post_norm_residual),
+        )
+    }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "PLE sub-block takes device, kernels, stream, weights, layer, next norm, layer index, workspace, and row count"
+    reason = "PLE sub-block takes device, kernels, stream, weights, layer, PLE weights, next norm, layer index, workspace, and row count"
 )]
 fn run_ple_subblock(
     device: &CudaDevice,
@@ -910,6 +1139,7 @@ fn run_ple_subblock(
     stream: usize,
     w: &EncoderWeights,
     layer: &EncoderLayer,
+    ple: &LayerPle,
     next_norm: &Allocation<bf16>,
     layer_idx: usize,
     ws: &EncoderWorkspace,
@@ -920,7 +1150,7 @@ fn run_ple_subblock(
         device,
         [rows, w.ple_dim, hidden],
         ws.h.operand().slice(0..rows * hidden)?,
-        layer.w_ple_gate.operand(),
+        ple.w_ple_gate.operand(),
         ws.normed.operand().slice(0..rows * w.ple_dim)?,
     )?;
     kernels.encoder.ple_gate_mul(
@@ -931,12 +1161,13 @@ fn run_ple_subblock(
             .operand()
             .slice(0..rows * w.layers.len() * w.ple_dim)?,
         (rows, w.layers.len(), layer_idx, w.ple_dim),
+        w.tuning.ple_mul_threads,
     )?;
     gemm_bf16_out(
         device,
         [rows, hidden, w.ple_dim],
         ws.ple_mid.operand().slice(0..rows * w.ple_dim)?,
-        layer.w_ple_proj.operand(),
+        ple.w_ple_proj.operand(),
         ws.proj.operand().slice(0..rows * hidden)?,
     )?;
     kernels.encoder.post_norm_res_rmsnorm(
@@ -946,10 +1177,10 @@ fn run_ple_subblock(
             ws.normed.operand().slice(0..rows * hidden)?,
             ws.proj.operand().slice(0..rows * hidden)?,
         ),
-        (layer.post_ple_ln.operand(), next_norm.operand()),
-        Some(layer.layer_scalar.operand()),
+        (ple.post_ple_ln.operand(), next_norm.operand()),
+        layer.layer_scalar.as_ref().map(Allocation::operand),
         (rows, hidden),
-        w.rms_eps,
+        (w.rms_eps, w.tuning.post_norm_res_rmsnorm),
     )
 }
 

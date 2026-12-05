@@ -34,7 +34,7 @@ pub(super) async fn prepare_messages(
     state: &TextState,
     messages: Vec<EmbeddingMessage>,
 ) -> ApiResult<Vec<PreparedSequence>> {
-    let vision = state.handle.ple_vision().cloned();
+    let vision = state.handle.encoder_vision().cloned();
     let assets = state.assets.clone();
     let budget = messages
         .len()

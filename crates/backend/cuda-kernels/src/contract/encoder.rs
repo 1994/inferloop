@@ -8,6 +8,108 @@ use infer_core::{Error, Result};
 pub const ENCODER_MAX_HEAD_DIM: usize = 512;
 /// Query row tile size of the bidirectional `FlashAttention` worklist (`Br = 64`).
 pub const ENCODER_ATTN_BR: usize = 64;
+/// Warp counts per CTA for vision 2D `RoPE` packing.
+const VISION_ROPE_WARPS_4: usize = 4;
+const VISION_ROPE_WARPS_8: usize = 8;
+/// Threads per CUDA warp.
+const CUDA_WARP_THREADS: u32 = 32;
+/// Supported 1D encoder block widths in threads.
+const BLOCK_THREADS_128: u32 = 128;
+const BLOCK_THREADS_256: u32 = 256;
+const BLOCK_THREADS_512: u32 = 512;
+
+/// Query-tile layout for packed bidirectional `FlashAttention`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EncoderAttentionTile {
+    /// Larger query rows per CTA (`Br = 64` for `head_dim` 64/256, `Br = 32` for 512): higher K/V
+    /// reuse per CTA.
+    #[default]
+    Wide,
+    /// Compact query rows per CTA (`Br = 32` for `head_dim` 64/256, `Br = 16` for 512): 2x CTAs
+    /// and smaller shared-memory footprint for higher SM occupancy.
+    Compact,
+}
+
+/// Thread-block cooperation and vector load width for fused `RMSNorm` and post-norm-residual ops.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EncoderNormVariant {
+    /// One row per 256-thread CTA (8 warps, 32-bit paired BF16 loads).
+    #[default]
+    Block256,
+    /// One row per 128-thread CTA (4 warps, 64-bit `uint2` 4-BF16 loads up to `dim = 1024`).
+    Block128Vec,
+    /// Two rows per 256-thread CTA (two independent 128-thread sub-blocks, 64-bit `uint2` loads).
+    Paired256Vec,
+}
+
+/// Parallelism granularity for fused text QKV split + per-head `RMSNorm` + half-split `RoPE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EncoderQkvVariant {
+    /// One 256-thread CTA per token row, reusing `RoPE` trig and norm weights across all heads.
+    #[default]
+    RowBlock,
+    /// One CTA per `(row, head)` (`128` threads for `head_dim = 256`, `256` otherwise), increasing
+    /// grid parallelism for short batches and wide-SM GPUs.
+    HeadBlock,
+}
+
+/// Warps packed into one CTA for fused vision QKV + 2D axial `RoPE` (`head_dim = 64`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EncoderVisionRopeWarps {
+    /// One warp (`32` threads) per CTA.
+    #[default]
+    Warps1,
+    /// Four warps (`128` threads) per CTA.
+    Warps4,
+    /// Eight warps (`256` threads) per CTA.
+    Warps8,
+}
+
+impl EncoderVisionRopeWarps {
+    /// Number of warps launched per CTA.
+    #[must_use]
+    pub const fn warps(self) -> usize {
+        match self {
+            Self::Warps1 => 1,
+            Self::Warps4 => VISION_ROPE_WARPS_4,
+            Self::Warps8 => VISION_ROPE_WARPS_8,
+        }
+    }
+
+    /// Number of threads launched per CTA.
+    #[must_use]
+    pub const fn threads(self) -> u32 {
+        match self {
+            Self::Warps1 => CUDA_WARP_THREADS,
+            Self::Warps4 => BLOCK_THREADS_128,
+            Self::Warps8 => BLOCK_THREADS_256,
+        }
+    }
+}
+
+/// Thread-block width for 1D elementwise and pooling encoder kernels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EncoderBlockThreads {
+    /// 128 threads per CTA.
+    Threads128,
+    /// 256 threads per CTA.
+    #[default]
+    Threads256,
+    /// 512 threads per CTA.
+    Threads512,
+}
+
+impl EncoderBlockThreads {
+    /// Number of threads per CTA.
+    #[must_use]
+    pub const fn threads(self) -> u32 {
+        match self {
+            Self::Threads128 => BLOCK_THREADS_128,
+            Self::Threads256 => BLOCK_THREADS_256,
+            Self::Threads512 => BLOCK_THREADS_512,
+        }
+    }
+}
 
 /// Dimensions and rotary parameters for fused QKV split, `RMSNorm`, and half-split `RoPE`.
 #[derive(Clone, Copy, Debug)]
@@ -18,6 +120,8 @@ pub struct EncoderQkvNormRope {
     pub head_dim: usize,
     pub theta: f32,
     pub eps: f32,
+    pub variant: EncoderQkvVariant,
+    pub vision_warps: EncoderVisionRopeWarps,
 }
 
 /// Output and weight buffers for [`Encoder::qkv_norm_rope`].
@@ -41,6 +145,7 @@ pub struct EncoderAttentionSpec {
     pub head_dim: usize,
     pub window: usize,
     pub scale: f32,
+    pub tile: EncoderAttentionTile,
 }
 
 /// Device buffers for [`Encoder::bidirectional_attention`].
@@ -63,6 +168,20 @@ pub enum EncoderPoolMode {
 
 /// Packed bidirectional encoder kernels launched directly on a device stream.
 pub trait Encoder: Send + Sync {
+    /// Content digest of the loaded encoder PTX module, used to key machine-local tuning records.
+    /// # Errors
+    /// Fails when this kernel source does not provide encoder kernels.
+    fn ptx_fingerprint(&self) -> Result<String> {
+        Err(unsupported("Encoder::ptx_fingerprint"))
+    }
+
+    /// Preload the encoder PTX module on this device outside CUDA stream capture.
+    /// # Errors
+    /// Fails when the device cannot load the encoder PTX module.
+    fn preload(&self) -> Result<()> {
+        Err(unsupported("Encoder::preload"))
+    }
+
     /// Gather BF16 token embeddings and multiply by `scale`.
     /// # Errors
     /// Fails on buffer extent mismatches or kernel launch failures.
@@ -73,9 +192,19 @@ pub trait Encoder: Send + Sync {
         table: Buffer<'_, Bf16>,
         tokens: Buffer<'_, u32>,
         (rows, hidden, vocab_size): (usize, usize, usize),
-        scale: f32,
+        (scale, block_threads): (f32, EncoderBlockThreads),
     ) -> Result<()> {
-        let _ = (stream, out, table, tokens, rows, hidden, vocab_size, scale);
+        let _ = (
+            stream,
+            out,
+            table,
+            tokens,
+            rows,
+            hidden,
+            vocab_size,
+            scale,
+            block_threads,
+        );
         Err(unsupported("Encoder::embed_scale"))
     }
 
@@ -89,9 +218,9 @@ pub trait Encoder: Send + Sync {
         x: Buffer<'_, Bf16>,
         weight: Buffer<'_, Bf16>,
         (rows, dim): (usize, usize),
-        (pre_scale, eps): (f32, f32),
+        (pre_scale, eps, variant): (f32, f32, EncoderNormVariant),
     ) -> Result<()> {
-        let _ = (stream, out, x, weight, rows, dim, pre_scale, eps);
+        let _ = (stream, out, x, weight, rows, dim, pre_scale, eps, variant);
         Err(unsupported("Encoder::rmsnorm"))
     }
 
@@ -104,9 +233,19 @@ pub trait Encoder: Send + Sync {
         (residual, x, weight): (Buffer<'_, Bf16>, Buffer<'_, Bf16>, Buffer<'_, Bf16>),
         layer_scalar: Option<Buffer<'_, Bf16>>,
         (rows, dim): (usize, usize),
-        eps: f32,
+        (eps, variant): (f32, EncoderNormVariant),
     ) -> Result<()> {
-        let _ = (stream, residual, x, weight, layer_scalar, rows, dim, eps);
+        let _ = (
+            stream,
+            residual,
+            x,
+            weight,
+            layer_scalar,
+            rows,
+            dim,
+            eps,
+            variant,
+        );
         Err(unsupported("Encoder::post_norm_residual"))
     }
 
@@ -121,7 +260,7 @@ pub trait Encoder: Send + Sync {
         (post_weight, next_weight): (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
         layer_scalar: Option<Buffer<'_, Bf16>>,
         (rows, dim): (usize, usize),
-        eps: f32,
+        (eps, variant): (f32, EncoderNormVariant),
     ) -> Result<()> {
         let _ = (
             stream,
@@ -134,6 +273,7 @@ pub trait Encoder: Send + Sync {
             rows,
             dim,
             eps,
+            variant,
         );
         Err(unsupported("Encoder::post_norm_res_rmsnorm"))
     }
@@ -160,8 +300,9 @@ pub trait Encoder: Send + Sync {
         out: Buffer<'_, Bf16>,
         gate_up: Buffer<'_, Bf16>,
         (rows, inter): (usize, usize),
+        block_threads: EncoderBlockThreads,
     ) -> Result<()> {
-        let _ = (stream, out, gate_up, rows, inter);
+        let _ = (stream, out, gate_up, rows, inter, block_threads);
         Err(unsupported("Encoder::gelu_tanh_mul"))
     }
 
@@ -175,14 +316,23 @@ pub trait Encoder: Send + Sync {
         gate: Buffer<'_, Bf16>,
         ple_all: Buffer<'_, Bf16>,
         (rows, num_layers, layer_idx, hidden): (usize, usize, usize, usize),
+        block_threads: EncoderBlockThreads,
     ) -> Result<()> {
         let _ = (
-            stream, out, gate, ple_all, rows, num_layers, layer_idx, hidden,
+            stream,
+            out,
+            gate,
+            ple_all,
+            rows,
+            num_layers,
+            layer_idx,
+            hidden,
+            block_threads,
         );
         Err(unsupported("Encoder::ple_gate_mul"))
     }
 
-    /// Packed bidirectional `FlashAttention` (`head_dim` 256 sliding or 512 full).
+    /// Packed bidirectional `FlashAttention` (`head_dim` 64 vision, 256 sliding, or 512 full).
     /// # Errors
     /// Fails on buffer extent mismatches, unsupported head dimensions, or launch failures.
     fn bidirectional_attention(
@@ -205,10 +355,18 @@ pub trait Encoder: Send + Sync {
         x: Buffer<'_, Bf16>,
         cu_seqlens: Buffer<'_, u32>,
         (total_rows, batch_size, hidden): (usize, usize, usize),
-        mode: EncoderPoolMode,
+        (mode, block_threads): (EncoderPoolMode, EncoderBlockThreads),
     ) -> Result<()> {
         let _ = (
-            stream, out, x, cu_seqlens, total_rows, batch_size, hidden, mode,
+            stream,
+            out,
+            x,
+            cu_seqlens,
+            total_rows,
+            batch_size,
+            hidden,
+            mode,
+            block_threads,
         );
         Err(unsupported("Encoder::pool"))
     }
@@ -223,6 +381,7 @@ pub trait Encoder: Send + Sync {
         pos_table: Buffer<'_, Bf16>,
         pos_xy: Buffer<'_, u32>,
         (num_patches, hidden, pos_embed_size): (usize, usize, usize),
+        block_threads: EncoderBlockThreads,
     ) -> Result<()> {
         let _ = (
             stream,
@@ -232,6 +391,7 @@ pub trait Encoder: Send + Sync {
             num_patches,
             hidden,
             pos_embed_size,
+            block_threads,
         );
         Err(unsupported("Encoder::vision_add_pos"))
     }
@@ -273,8 +433,9 @@ pub trait Encoder: Send + Sync {
         dst: Buffer<'_, Bf16>,
         src: Buffer<'_, Bf16>,
         (start_row, count, hidden): (usize, usize, usize),
+        block_threads: EncoderBlockThreads,
     ) -> Result<()> {
-        let _ = (stream, dst, src, start_row, count, hidden);
+        let _ = (stream, dst, src, start_row, count, hidden, block_threads);
         Err(unsupported("Encoder::scatter_rows"))
     }
 }

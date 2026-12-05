@@ -3,6 +3,10 @@
 //!
 //! Maps every GGUF tensor back to the canonical `language_model.*` Hugging Face slots and
 //! synthesizes the corresponding `EmbeddingGemma2Model` configuration.
+use super::gguf_vision::{
+    DEFAULT_OUTPUT_LENGTH, POOLING_KERNEL_SIZE, POSITION_EMBEDDING_SIZE, VISION_ROPE_THETA,
+    vision_eps,
+};
 use crate::storage::gguf::{
     Block, GgufArchitecture, LayerPlan, MappedTensor, TensorSpec, bool_array, count, u64_array,
 };
@@ -55,6 +59,25 @@ struct TextConfig {
     layer_types: Vec<&'static str>,
     per_layer_config: BTreeMap<String, LayerOverride>,
     rope_parameters: BTreeMap<&'static str, RopeParameter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bos_token_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eos_token_id: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct VisionConfig {
+    hidden_size: usize,
+    intermediate_size: usize,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    head_dim: usize,
+    patch_size: usize,
+    pooling_kernel_size: usize,
+    position_embedding_size: usize,
+    default_output_length: usize,
+    rms_norm_eps: f32,
+    rope_parameters: RopeParameter,
 }
 
 #[derive(Serialize)]
@@ -62,6 +85,14 @@ struct Synthesized {
     architectures: [&'static str; 1],
     model_type: &'static str,
     text_config: TextConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vision_config: Option<VisionConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boi_token_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eoi_token_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_token_id: Option<u32>,
 }
 
 fn key(name: &str) -> String {
@@ -190,6 +221,59 @@ fn build_text_config(text: &Metadata, tensors: &[TensorSpec]) -> Result<TextConf
         layer_types,
         per_layer_config,
         rope_parameters,
+        bos_token_id: optional_token_id(text, "tokenizer.ggml.bos_token_id")?,
+        eos_token_id: optional_token_id(text, "tokenizer.ggml.eos_token_id")?,
+    })
+}
+
+fn optional_token_id(text: &Metadata, key_name: &str) -> Result<Option<u32>> {
+    text.get(key_name)
+        .and_then(MetadataValue::as_u64)
+        .map(|value| {
+            u32::try_from(value).map_err(|_| Error::invalid(format!("{key_name} exceeds u32")))
+        })
+        .transpose()
+}
+
+fn token_id_by_piece(text: &Metadata, piece: &str) -> Result<u32> {
+    let tokens = text
+        .get("tokenizer.ggml.tokens")
+        .and_then(MetadataValue::as_array)
+        .ok_or_else(|| Error::invalid("gemma-embedding2 vision requires tokenizer.ggml.tokens"))?;
+    let index = tokens
+        .iter()
+        .position(|entry| entry.as_str() == Some(piece))
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "gemma-embedding2 tokenizer missing special token {piece}"
+            ))
+        })?;
+    u32::try_from(index).map_err(|_| Error::invalid(format!("token id for {piece} exceeds u32")))
+}
+
+fn build_vision_config(vision: &Metadata) -> Result<VisionConfig> {
+    let hidden_size = count(vision, "clip.vision.embedding_length")?;
+    let num_attention_heads = count(vision, "clip.vision.attention.head_count")?;
+    if num_attention_heads == 0 || !hidden_size.is_multiple_of(num_attention_heads) {
+        return Err(Error::invalid(
+            "gemma4v hidden_size is not divisible by num_attention_heads",
+        ));
+    }
+    Ok(VisionConfig {
+        hidden_size,
+        intermediate_size: count(vision, "clip.vision.feed_forward_length")?,
+        num_hidden_layers: count(vision, "clip.vision.block_count")?,
+        num_attention_heads,
+        head_dim: hidden_size / num_attention_heads,
+        patch_size: count(vision, "clip.vision.patch_size")?,
+        pooling_kernel_size: POOLING_KERNEL_SIZE,
+        position_embedding_size: POSITION_EMBEDDING_SIZE,
+        default_output_length: DEFAULT_OUTPUT_LENGTH,
+        rms_norm_eps: vision_eps(vision)?,
+        rope_parameters: RopeParameter {
+            rope_theta: VISION_ROPE_THETA,
+            rope_type: "axial",
+        },
     })
 }
 
@@ -198,16 +282,33 @@ impl GgufArchitecture for GemmaEmbedding2Gguf {
         ARCH
     }
 
+    fn accepts_vision(&self) -> bool {
+        true
+    }
+
     fn config(
         &self,
         text: &Metadata,
         tensors: &[TensorSpec],
-        _vision: Option<&Metadata>,
+        vision: Option<&Metadata>,
     ) -> Result<Vec<u8>> {
+        let (vision_config, boi_token_id, eoi_token_id, image_token_id) = match vision {
+            Some(mmproj) => (
+                Some(build_vision_config(mmproj)?),
+                Some(token_id_by_piece(text, "<|image>")?),
+                Some(token_id_by_piece(text, "<image|>")?),
+                Some(token_id_by_piece(text, "<|image|>")?),
+            ),
+            None => (None, None, None, None),
+        };
         let config = Synthesized {
             architectures: ["EmbeddingGemma2Model"],
             model_type: "embedding_gemma2",
             text_config: build_text_config(text, tensors)?,
+            vision_config,
+            boi_token_id,
+            eoi_token_id,
+            image_token_id,
         };
         serde_json::to_vec(&config).map_err(|error| Error::invalid(error.to_string()))
     }

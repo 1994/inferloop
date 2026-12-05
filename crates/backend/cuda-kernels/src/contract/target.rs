@@ -22,6 +22,8 @@ pub enum Arch {
 
 /// The portable image program targets CUDA compute capability 7.0 or later.
 const PORTABLE_IMAGE_MIN_SM: u32 = 70;
+/// Bidirectional encoder Tensor-Core kernels require Ampere (`sm_80`) or newer.
+const ENCODER_OPS_MIN_SM: u32 = 80;
 /// The image program compiled for the measured Blackwell compute capability.
 const SPECIALIZED_IMAGE_SM: u32 = 120;
 /// Driver API version needed to JIT the CUDA 11.8 portable PTX.
@@ -182,6 +184,12 @@ impl Arch {
             }),
             _ => None,
         }
+    }
+
+    /// Whether this architecture executes the portable `sm_80+` bidirectional encoder kernels.
+    #[must_use]
+    pub const fn supports_encoder_ops(self) -> bool {
+        self.compute_capability() >= ENCODER_OPS_MIN_SM
     }
 
     /// Select an image program by compute capability, including future architectures.

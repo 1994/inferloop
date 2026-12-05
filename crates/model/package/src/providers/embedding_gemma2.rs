@@ -4,6 +4,7 @@
 //! projection-only per-layer embeddings (PLE), per-layer scalars and an output embedding
 //! projection.
 pub mod gguf;
+pub mod gguf_vision;
 #[cfg(test)]
 mod tests;
 pub mod vision;

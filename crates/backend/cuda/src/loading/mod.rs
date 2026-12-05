@@ -27,6 +27,7 @@ use crate::device::{CudaImageProcessor as ImageProcessor, ImageBatch};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::slot_batch::SlotPool;
 use crate::tuning::attention::mma::prepare;
+use crate::tuning::encoder as encoder_tuning;
 use crate::vision::VisionWeights;
 use crate::vision::encode_media;
 use crate::vision::footprint;
@@ -556,11 +557,23 @@ impl LoadedModel {
         mut package: QuantizedPackage,
         options: &LoadOptions,
     ) -> Result<Self> {
+        if !device.target().supports_encoder_ops() {
+            return Err(Error::unsupported(format!(
+                "CUDA bidirectional encoder requires compute capability sm_80 or newer (found {})",
+                device.target().name()
+            )));
+        }
         let encoder_phase = phase::Phase::start("weights", "binding bidirectional encoder weights");
-        let encoder = Arc::new(
-            EncoderWeights::load(&device, &mut package).map_err(|e| encoder_phase.fail(&e))?,
-        );
+        let mut encoder = EncoderWeights::load(&device, &mut package, options.vision)
+            .map_err(|e| encoder_phase.fail(&e))?;
         encoder_phase.finish();
+        let tuning_phase = phase::Phase::start(
+            "encoder_tuning",
+            "resolving hardware-optimal encoder kernel choices",
+        );
+        let tuning = encoder_tuning::prepare(&device, &mut encoder, options.autotune);
+        tuning_phase.finish();
+        let encoder = Arc::new(encoder);
         let weights = bindings::empty_weights(&device, options);
         let requirements = package.imported.requirements.clone();
         let imported = package.imported.clone();
@@ -577,7 +590,7 @@ impl LoadedModel {
             imported,
             mtp_depth: 0,
             automatic_prefill: false,
-            tuning: TuningReport::default(),
+            tuning,
             requirements,
             sequence_prices: budget::SequencePrices::default(),
             device_timing: options.device_timing,

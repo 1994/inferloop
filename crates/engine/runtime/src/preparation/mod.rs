@@ -3,7 +3,7 @@ mod memory;
 use crate::RuntimeConfig;
 use infer_core::{Error, ProgramId, Result};
 use infer_ir::{
-    CanonicalRequest, Head, ModelIr, OutputReadout, PleVision, RequestInput, Topology, WorkloadPlan,
+    CanonicalRequest, Head, ModelIr, OutputReadout, PleVision, RequestInput, WorkloadPlan,
 };
 use infer_spi::WorkloadProvider;
 use std::sync::Arc;
@@ -66,13 +66,10 @@ impl RequestPreparer {
     pub fn vocabulary(&self) -> usize {
         self.model.vocab_size
     }
-    /// Attached PLE vision geometry, present for multimodal embedding models.
+    /// Vision geometry attached to a multimodal encoder model, when present.
     #[must_use]
-    pub fn ple_vision(&self) -> Option<&PleVision> {
-        match self.model.topology.as_ref()? {
-            Topology::PleEncoder(encoder) => encoder.vision.as_ref(),
-            Topology::BlockResidual(_) => None,
-        }
+    pub fn encoder_vision(&self) -> Option<&PleVision> {
+        self.model.encoder_vision()
     }
     pub(crate) fn new(
         model: ModelIr,

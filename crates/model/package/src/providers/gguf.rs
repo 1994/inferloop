@@ -1,6 +1,7 @@
 //! GGUF adapters, keyed by the name a file declares, so the GGUF platform never names a family.
 use crate::providers::dflash2::gguf::DFLASH2;
 use crate::providers::embedding_gemma2::gguf::GEMMA_EMBEDDING2;
+use crate::providers::embedding_gemma2::gguf_vision::GEMMA4_VISION;
 use crate::providers::inkling::gguf::INKLING2_LOOP;
 use crate::providers::qwen::gguf::{QWEN3VL, QWEN3VL_MERGER, QWEN35};
 use crate::storage::gguf::{GgufArchitecture, GgufProjector};
@@ -26,7 +27,7 @@ impl GgufAdapters {
                 &INKLING2_LOOP,
                 &GEMMA_EMBEDDING2,
             ],
-            projectors: vec![&QWEN3VL_MERGER],
+            projectors: vec![&QWEN3VL_MERGER, &GEMMA4_VISION],
         }
     }
 

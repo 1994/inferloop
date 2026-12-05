@@ -1,7 +1,7 @@
 //! Commands responsibilities.
 use super::{
     Command, DEFERRED_QUEUE_CAPACITY, Quote, Quoting, RuntimeActor, STATE_BUDGET_WAIT_US,
-    STOP_WAITER_CAPACITY,
+    STOP_WAITER_CAPACITY, SubmitItem,
 };
 use infer_core::{Error, ErrorCode};
 use infer_runtime::EngineOutput;
@@ -42,12 +42,58 @@ impl<B: BackendProvider> RuntimeActor<B> {
         }
         if self.stopping {
             for command in self.deferred.drain(..) {
-                if let Command::Submit { reply, .. } = command {
-                    let _ = reply.send(Err(Error::new(
-                        ErrorCode::Capacity,
-                        "runtime is shutting down",
-                    )));
+                match command {
+                    Command::Submit { reply, .. } => {
+                        let _ = reply.send(Err(Error::new(
+                            ErrorCode::Capacity,
+                            "runtime is shutting down",
+                        )));
+                    }
+                    Command::SubmitBatch(items) => {
+                        for item in items {
+                            let _ = item.reply.send(Err(Error::new(
+                                ErrorCode::Capacity,
+                                "runtime is shutting down",
+                            )));
+                        }
+                    }
+                    _ => {}
                 }
+            }
+        }
+    }
+    fn enqueue_submit(&mut self, item: SubmitItem) {
+        let SubmitItem {
+            request,
+            pending,
+            trace,
+            output,
+            reply,
+        } = item;
+        if reply.is_closed() || output.is_closed() {
+            return;
+        }
+        let result = pending.check().and_then(|()| {
+            if self.stopping {
+                return Err(Error::new(ErrorCode::Capacity, "runtime is shutting down"));
+            }
+            self.engine.try_admission_quote(&request)
+        });
+        match result {
+            Ok(ticket) => self.quoting.push_back(Quoting {
+                request,
+                pending,
+                trace,
+                output,
+                reply,
+                ticket,
+                quote: Quote::Pending,
+                retry_at_us: 0,
+                deadline_us: self.now_us().saturating_add(STATE_BUDGET_WAIT_US),
+            }),
+            Err(error) => {
+                self.engine.record_admission_rejection(request.id(), &error);
+                let _ = reply.send(Err(error));
             }
         }
     }
@@ -59,32 +105,16 @@ impl<B: BackendProvider> RuntimeActor<B> {
                 trace,
                 output,
                 reply,
-            } => {
-                if reply.is_closed() || output.is_closed() {
-                    return;
-                }
-                let result = pending.check().and_then(|()| {
-                    if self.stopping {
-                        return Err(Error::new(ErrorCode::Capacity, "runtime is shutting down"));
-                    }
-                    self.engine.try_admission_quote(&request)
-                });
-                match result {
-                    Ok(ticket) => self.quoting.push_back(Quoting {
-                        request,
-                        pending,
-                        trace,
-                        output,
-                        reply,
-                        ticket,
-                        quote: Quote::Pending,
-                        retry_at_us: 0,
-                        deadline_us: self.now_us().saturating_add(STATE_BUDGET_WAIT_US),
-                    }),
-                    Err(error) => {
-                        self.engine.record_admission_rejection(request.id(), &error);
-                        let _ = reply.send(Err(error));
-                    }
+            } => self.enqueue_submit(SubmitItem {
+                request,
+                pending,
+                trace,
+                output,
+                reply,
+            }),
+            Command::SubmitBatch(items) => {
+                for item in items {
+                    self.enqueue_submit(item);
                 }
             }
             Command::Cancel {

@@ -13,7 +13,7 @@ use crate::cpu::Credit;
 use crate::ingress::Pending;
 use crate::ingress::Registry;
 use async_mpsc::error;
-use infer_core::{Error, RequestId, Result};
+use infer_core::{Error, ModelId, RequestId, Result};
 use infer_ir::CanonicalRequest;
 use infer_observe::{ObservationQuery, trace::TraceContext};
 use infer_runtime::{Engine, EngineOutput, RuntimeInspection};
@@ -45,6 +45,25 @@ const OBSERVATION_EXPORT_EXPANSION: usize = 32;
 const OBSERVATION_PARENT_BYTES: usize = 1024;
 /// Fixed observation staging headroom kept for exporter overhead.
 const OBSERVATION_HEADROOM_BYTES: usize = 64 << 10;
+/// Immutable served-model identity and concurrency envelope captured once at actor startup.
+#[derive(Debug, Clone)]
+pub struct ServedModel {
+    /// Internal model identity accepted in canonical requests.
+    pub model: ModelId,
+    /// Configured external model name exposed by `OpenAI` endpoints.
+    pub model_name: String,
+    /// Selected backend step concurrency limit, when reported by the execution profile.
+    pub concurrency: Option<usize>,
+}
+
+struct SubmitItem {
+    request: Box<infer_runtime::PreparedRequest>,
+    pending: Arc<Pending>,
+    trace: Option<TraceContext>,
+    output: OutputChannel,
+    reply: oneshot::Sender<Result<()>>,
+}
+
 enum Command {
     Submit {
         request: Box<infer_runtime::PreparedRequest>,
@@ -53,6 +72,7 @@ enum Command {
         output: OutputChannel,
         reply: oneshot::Sender<Result<()>>,
     },
+    SubmitBatch(Vec<SubmitItem>),
     Cancel {
         request: RequestId,
         preparing: bool,
@@ -112,6 +132,7 @@ pub struct RuntimeHandle {
     clock_started: Instant,
     clock_origin_us: u64,
     request_ids: Arc<AtomicU64>,
+    served: Arc<ServedModel>,
 }
 
 struct RuntimeActor<B: BackendProvider> {

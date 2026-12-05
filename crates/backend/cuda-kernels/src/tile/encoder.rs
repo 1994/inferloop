@@ -1,38 +1,47 @@
 //! Packed bidirectional encoder PTX launchers (`kernels/encoder-ops` of the CUDA backend).
 //!
 //! Each launcher validates all buffer extents against the kernel's indexing before enqueueing on
-//! the device's stream.
+//! the device's stream, and dispatches the hardware-selected variant for every operator family.
 #![expect(
     unsafe_code,
     reason = "Launches loaded encoder PTX kernels over buffers whose extents are checked here"
 )]
 use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::encoder::{
-    ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers, EncoderAttentionSpec, EncoderPoolMode,
-    EncoderQkvBuffers, EncoderQkvNormRope,
+    ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers, EncoderAttentionSpec,
+    EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode,
+    EncoderQkvBuffers, EncoderQkvNormRope, EncoderQkvVariant,
 };
 use crate::tile::backend_error;
 use crate::tile::runtime::{Argument, KernelLaunch};
 use cuda_core::{Device, Function};
 use infer_core::{Error, Result};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Compiled `SM_120` PTX built by `tools/cuda/kernels.py` from `encoder_ops.cu`.
-const PTX: &str = include_str!("../../../cuda/kernels/encoder-ops/encoder-ops-sm120.ptx");
-/// Threads per block for elementwise, `RMSNorm`, and QKV norm/`RoPE` kernels.
-const BLOCK_THREADS: u32 = 256;
-/// Threads per block for `head_dim = 256` bidirectional `FlashAttention` (4 warps).
-const ATTN_THREADS_256: u32 = 128;
-/// Threads per block for `head_dim = 512` bidirectional `FlashAttention` (8 warps).
+/// Compiled portable `SM_80+` PTX built by `tools/cuda/kernels.py` from `encoder_ops.cu`.
+const PTX: &str = include_str!("../../../cuda/kernels/encoder-ops/encoder-ops-sm80.ptx");
+/// Threads per block for 256-thread row kernels.
+const BLOCK_THREADS_256: u32 = 256;
+/// Threads per block for 128-thread row/head kernels.
+const BLOCK_THREADS_128: u32 = 128;
+/// Threads per block for `Compact` `d64`/`d256` bidirectional `FlashAttention` (2 warps).
+const ATTN_THREADS_COMPACT: u32 = 64;
+/// Threads per block for `Wide` `d64`/`d256` and `Compact` `d512` attention (4 warps).
+const ATTN_THREADS_WIDE: u32 = 128;
+/// Threads per block for `Wide` `d512` bidirectional `FlashAttention` (8 warps).
 const ATTN_THREADS_512: u32 = 256;
 /// BF16 elements packed into one 128-bit `uint4` vector load/store.
 const VEC_BF16_WIDTH: usize = 8;
-/// Sub-tiles per 64-row worklist tile for the 32-row `head_dim = 512` attention kernel.
-const D512_SUB_TILES: usize = 2;
-/// Warp width used by per-head vision QKV norm + 2D `RoPE` (`head_dim = 64`).
-const WARP_THREADS: u32 = 32;
+/// Sub-tiles per 64-row worklist tile for 32-row attention kernels.
+const SUB_TILES_2: usize = 2;
+/// Sub-tiles per 64-row worklist tile for 16-row attention kernels.
+const SUB_TILES_4: usize = 4;
+/// Rows processed per CTA by paired 256-thread norm kernels.
+const PAIRED_NORM_ROWS: usize = 2;
 /// Packed Q, K, and V projections in fused vision attention.
 const QKV_PROJECTIONS: usize = 3;
 /// Supported vision-attention head dimension.
@@ -42,17 +51,27 @@ const HEAD_DIM_256: usize = 256;
 /// Supported full-attention head dimension.
 const HEAD_DIM_512: usize = 512;
 /// Every entry point in the encoder PTX module.
-const ENTRIES: [&str; 15] = [
+const ENTRIES: [&str; 25] = [
     "encoder_embed_scale_bf16",
     "encoder_rmsnorm_bf16",
+    "encoder_rmsnorm_bf16_v128",
+    "encoder_rmsnorm_bf16_p256",
     "encoder_post_norm_residual_bf16",
+    "encoder_post_norm_residual_bf16_v128",
+    "encoder_post_norm_residual_bf16_p256",
     "encoder_post_norm_res_rmsnorm_bf16",
+    "encoder_post_norm_res_rmsnorm_bf16_v128",
+    "encoder_post_norm_res_rmsnorm_bf16_p256",
     "encoder_qkv_norm_rope_bf16",
+    "encoder_qkv_norm_rope_head_bf16",
     "encoder_gelu_tanh_mul_bf16",
     "encoder_ple_gate_mul_bf16",
     "encoder_bidir_attn_bf16_d64",
+    "encoder_bidir_attn_bf16_d64_br32",
     "encoder_bidir_attn_bf16_d256",
+    "encoder_bidir_attn_bf16_d256_br32",
     "encoder_bidir_attn_bf16_d512",
+    "encoder_bidir_attn_bf16_d512_br16",
     "encoder_pool_bf16",
     "encoder_vision_add_pos_bf16",
     "encoder_vision_qkv_rope2d_bf16",
@@ -61,6 +80,18 @@ const ENTRIES: [&str; 15] = [
 ];
 
 struct Entries(BTreeMap<&'static str, Arc<Function>>);
+
+fn ptx_sha256_hex() -> &'static str {
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let bytes = Sha256::digest(PTX.as_bytes());
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    })
+}
 
 fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     static LOADED: OnceLock<Mutex<BTreeMap<usize, Option<Arc<Entries>>>>> = OnceLock::new();
@@ -109,6 +140,59 @@ fn check_len<T>(buffer: Buffer<'_, T>, expected: usize, label: &str) -> Result<(
     Ok(())
 }
 
+fn norm_launch_shape(
+    rows: usize,
+    variant: EncoderNormVariant,
+    names: (&'static str, &'static str, &'static str),
+) -> Result<(&'static str, u32, u32)> {
+    let (entry, blocks, threads) = match variant {
+        EncoderNormVariant::Block256 => (names.0, rows, BLOCK_THREADS_256),
+        EncoderNormVariant::Block128Vec => (names.1, rows, BLOCK_THREADS_128),
+        EncoderNormVariant::Paired256Vec => {
+            (names.2, rows.div_ceil(PAIRED_NORM_ROWS), BLOCK_THREADS_256)
+        }
+    };
+    let blocks = u32::try_from(blocks).map_err(|_| Error::invalid("encoder norm rows overflow"))?;
+    Ok((entry, blocks, threads))
+}
+
+fn attention_launch_shape(
+    head_dim: usize,
+    tile: EncoderAttentionTile,
+) -> Result<(&'static str, usize, u32)> {
+    match (head_dim, tile) {
+        (HEAD_DIM_64, EncoderAttentionTile::Wide) => {
+            Ok(("encoder_bidir_attn_bf16_d64", 1, ATTN_THREADS_WIDE))
+        }
+        (HEAD_DIM_64, EncoderAttentionTile::Compact) => Ok((
+            "encoder_bidir_attn_bf16_d64_br32",
+            SUB_TILES_2,
+            ATTN_THREADS_COMPACT,
+        )),
+        (HEAD_DIM_256, EncoderAttentionTile::Wide) => {
+            Ok(("encoder_bidir_attn_bf16_d256", 1, ATTN_THREADS_WIDE))
+        }
+        (HEAD_DIM_256, EncoderAttentionTile::Compact) => Ok((
+            "encoder_bidir_attn_bf16_d256_br32",
+            SUB_TILES_2,
+            ATTN_THREADS_COMPACT,
+        )),
+        (HEAD_DIM_512, EncoderAttentionTile::Wide) => Ok((
+            "encoder_bidir_attn_bf16_d512",
+            SUB_TILES_2,
+            ATTN_THREADS_512,
+        )),
+        (HEAD_DIM_512, EncoderAttentionTile::Compact) => Ok((
+            "encoder_bidir_attn_bf16_d512_br16",
+            SUB_TILES_4,
+            ATTN_THREADS_WIDE,
+        )),
+        (other, _) => Err(Error::unsupported(format!(
+            "CUDA bidirectional attention head_dim {other} is not supported"
+        ))),
+    }
+}
+
 /// Packed bidirectional encoder kernels of one device.
 pub struct TileEncoder {
     ordinal: usize,
@@ -144,6 +228,16 @@ impl TileEncoder {
 }
 
 impl Encoder for TileEncoder {
+    fn ptx_fingerprint(&self) -> Result<String> {
+        Ok(ptx_sha256_hex().to_owned())
+    }
+
+    fn preload(&self) -> Result<()> {
+        entries(self.ordinal)?
+            .ok_or_else(|| Error::unsupported("encoder kernels unavailable on this device"))?;
+        Ok(())
+    }
+
     fn embed_scale(
         &self,
         stream: usize,
@@ -151,7 +245,7 @@ impl Encoder for TileEncoder {
         table: Buffer<'_, Bf16>,
         tokens: Buffer<'_, u32>,
         (rows, hidden, vocab_size): (usize, usize, usize),
-        scale: f32,
+        (scale, block_threads): (f32, EncoderBlockThreads),
     ) -> Result<()> {
         let total = rows
             .checked_mul(hidden)
@@ -165,10 +259,11 @@ impl Encoder for TileEncoder {
         if total == 0 {
             return Ok(());
         }
+        let threads = block_threads.threads();
         self.launch(
             stream,
             "encoder_embed_scale_bf16",
-            (grid(total, BLOCK_THREADS)?, BLOCK_THREADS),
+            (grid(total, threads)?, threads),
             vec![
                 Argument::buffer(out),
                 Argument::buffer(table),
@@ -188,7 +283,7 @@ impl Encoder for TileEncoder {
         x: Buffer<'_, Bf16>,
         weight: Buffer<'_, Bf16>,
         (rows, dim): (usize, usize),
-        (pre_scale, eps): (f32, f32),
+        (pre_scale, eps, variant): (f32, f32, EncoderNormVariant),
     ) -> Result<()> {
         let total = rows
             .checked_mul(dim)
@@ -199,13 +294,19 @@ impl Encoder for TileEncoder {
         if rows == 0 || dim == 0 {
             return Ok(());
         }
+        let (entry, blocks, threads) = norm_launch_shape(
+            rows,
+            variant,
+            (
+                "encoder_rmsnorm_bf16",
+                "encoder_rmsnorm_bf16_v128",
+                "encoder_rmsnorm_bf16_p256",
+            ),
+        )?;
         self.launch(
             stream,
-            "encoder_rmsnorm_bf16",
-            (
-                u32::try_from(rows).map_err(|_| Error::invalid("rmsnorm rows overflow"))?,
-                BLOCK_THREADS,
-            ),
+            entry,
+            (blocks, threads),
             vec![
                 Argument::buffer(out),
                 Argument::buffer(x),
@@ -224,7 +325,7 @@ impl Encoder for TileEncoder {
         (residual, x, weight): (Buffer<'_, Bf16>, Buffer<'_, Bf16>, Buffer<'_, Bf16>),
         layer_scalar: Option<Buffer<'_, Bf16>>,
         (rows, dim): (usize, usize),
-        eps: f32,
+        (eps, variant): (f32, EncoderNormVariant),
     ) -> Result<()> {
         let total = rows
             .checked_mul(dim)
@@ -241,13 +342,19 @@ impl Encoder for TileEncoder {
         if rows == 0 || dim == 0 {
             return Ok(());
         }
+        let (entry, blocks, threads) = norm_launch_shape(
+            rows,
+            variant,
+            (
+                "encoder_post_norm_residual_bf16",
+                "encoder_post_norm_residual_bf16_v128",
+                "encoder_post_norm_residual_bf16_p256",
+            ),
+        )?;
         self.launch(
             stream,
-            "encoder_post_norm_residual_bf16",
-            (
-                u32::try_from(rows).map_err(|_| Error::invalid("post_norm rows overflow"))?,
-                BLOCK_THREADS,
-            ),
+            entry,
+            (blocks, threads),
             vec![
                 Argument::buffer(residual),
                 Argument::buffer(x),
@@ -267,7 +374,7 @@ impl Encoder for TileEncoder {
         (post_weight, next_weight): (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
         layer_scalar: Option<Buffer<'_, Bf16>>,
         (rows, dim): (usize, usize),
-        eps: f32,
+        (eps, variant): (f32, EncoderNormVariant),
     ) -> Result<()> {
         let total = rows
             .checked_mul(dim)
@@ -286,14 +393,19 @@ impl Encoder for TileEncoder {
         if rows == 0 || dim == 0 {
             return Ok(());
         }
+        let (entry, blocks, threads) = norm_launch_shape(
+            rows,
+            variant,
+            (
+                "encoder_post_norm_res_rmsnorm_bf16",
+                "encoder_post_norm_res_rmsnorm_bf16_v128",
+                "encoder_post_norm_res_rmsnorm_bf16_p256",
+            ),
+        )?;
         self.launch(
             stream,
-            "encoder_post_norm_res_rmsnorm_bf16",
-            (
-                u32::try_from(rows)
-                    .map_err(|_| Error::invalid("post_norm_res_rmsnorm rows overflow"))?,
-                BLOCK_THREADS,
-            ),
+            entry,
+            (blocks, threads),
             vec![
                 Argument::buffer(residual),
                 Argument::buffer(next_normed),
@@ -346,12 +458,31 @@ impl Encoder for TileEncoder {
         if spec.rows == 0 {
             return Ok(());
         }
-        let blocks =
-            u32::try_from(spec.rows).map_err(|_| Error::invalid("encoder qkv grid overflow"))?;
+        let (entry, blocks, threads) = match spec.variant {
+            EncoderQkvVariant::RowBlock => (
+                "encoder_qkv_norm_rope_bf16",
+                u32::try_from(spec.rows)
+                    .map_err(|_| Error::invalid("encoder qkv grid overflow"))?,
+                BLOCK_THREADS_256,
+            ),
+            EncoderQkvVariant::HeadBlock => {
+                let grid_x = spec
+                    .rows
+                    .checked_mul(total_heads)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| Error::invalid("encoder qkv head grid overflow"))?;
+                let threads = if spec.head_dim == HEAD_DIM_256 {
+                    BLOCK_THREADS_128
+                } else {
+                    BLOCK_THREADS_256
+                };
+                ("encoder_qkv_norm_rope_head_bf16", grid_x, threads)
+            }
+        };
         self.launch(
             stream,
-            "encoder_qkv_norm_rope_bf16",
-            (blocks, BLOCK_THREADS),
+            entry,
+            (blocks, threads),
             vec![
                 Argument::buffer(buffers.q_out),
                 Argument::buffer(buffers.k_out),
@@ -376,6 +507,7 @@ impl Encoder for TileEncoder {
         out: Buffer<'_, Bf16>,
         gate_up: Buffer<'_, Bf16>,
         (rows, inter): (usize, usize),
+        block_threads: EncoderBlockThreads,
     ) -> Result<()> {
         let total = rows
             .checked_mul(inter)
@@ -390,10 +522,11 @@ impl Encoder for TileEncoder {
         } else {
             total
         };
+        let threads = block_threads.threads();
         self.launch(
             stream,
             "encoder_gelu_tanh_mul_bf16",
-            (grid(work, BLOCK_THREADS)?, BLOCK_THREADS),
+            (grid(work, threads)?, threads),
             vec![
                 Argument::buffer(out),
                 Argument::buffer(gate_up),
@@ -410,6 +543,7 @@ impl Encoder for TileEncoder {
         gate: Buffer<'_, Bf16>,
         ple_all: Buffer<'_, Bf16>,
         (rows, num_layers, layer_idx, hidden): (usize, usize, usize, usize),
+        block_threads: EncoderBlockThreads,
     ) -> Result<()> {
         if layer_idx >= num_layers {
             return Err(Error::invalid("encoder ple layer_idx out of bounds"));
@@ -431,10 +565,11 @@ impl Encoder for TileEncoder {
         } else {
             total
         };
+        let threads = block_threads.threads();
         self.launch(
             stream,
             "encoder_ple_gate_mul_bf16",
-            (grid(work, BLOCK_THREADS)?, BLOCK_THREADS),
+            (grid(work, threads)?, threads),
             vec![
                 Argument::buffer(out),
                 Argument::buffer(gate),
@@ -453,20 +588,7 @@ impl Encoder for TileEncoder {
         buffers: EncoderAttentionBuffers<'_>,
         spec: EncoderAttentionSpec,
     ) -> Result<()> {
-        let (entry, sub_tiles, threads) = match spec.head_dim {
-            HEAD_DIM_64 => ("encoder_bidir_attn_bf16_d64", 1usize, ATTN_THREADS_256),
-            HEAD_DIM_256 => ("encoder_bidir_attn_bf16_d256", 1usize, ATTN_THREADS_256),
-            HEAD_DIM_512 => (
-                "encoder_bidir_attn_bf16_d512",
-                D512_SUB_TILES,
-                ATTN_THREADS_512,
-            ),
-            other => {
-                return Err(Error::unsupported(format!(
-                    "CUDA bidirectional attention head_dim {other} is not supported"
-                )));
-            }
-        };
+        let (entry, sub_tiles, threads) = attention_launch_shape(spec.head_dim, spec.tile)?;
         if spec.kv_heads == 0 || !spec.q_heads.is_multiple_of(spec.kv_heads) {
             return Err(Error::invalid("encoder attention head ratio"));
         }
@@ -521,7 +643,7 @@ impl Encoder for TileEncoder {
         x: Buffer<'_, Bf16>,
         cu_seqlens: Buffer<'_, u32>,
         (total_rows, batch_size, hidden): (usize, usize, usize),
-        mode: EncoderPoolMode,
+        (mode, block_threads): (EncoderPoolMode, EncoderBlockThreads),
     ) -> Result<()> {
         let out_total = batch_size
             .checked_mul(hidden)
@@ -539,10 +661,11 @@ impl Encoder for TileEncoder {
             EncoderPoolMode::Mean => 0,
             EncoderPoolMode::Last => 1,
         };
+        let threads = block_threads.threads();
         self.launch(
             stream,
             "encoder_pool_bf16",
-            (grid(out_total, BLOCK_THREADS)?, BLOCK_THREADS),
+            (grid(out_total, threads)?, threads),
             vec![
                 Argument::buffer(out),
                 Argument::buffer(x),
@@ -561,6 +684,7 @@ impl Encoder for TileEncoder {
         pos_table: Buffer<'_, Bf16>,
         pos_xy: Buffer<'_, u32>,
         (num_patches, hidden, pos_embed_size): (usize, usize, usize),
+        block_threads: EncoderBlockThreads,
     ) -> Result<()> {
         let total = num_patches
             .checked_mul(hidden)
@@ -572,10 +696,11 @@ impl Encoder for TileEncoder {
         if total == 0 {
             return Ok(());
         }
+        let threads = block_threads.threads();
         self.launch(
             stream,
             "encoder_vision_add_pos_bf16",
-            (grid(total, BLOCK_THREADS)?, BLOCK_THREADS),
+            (grid(total, threads)?, threads),
             vec![
                 Argument::buffer(h),
                 Argument::buffer(pos_table),
@@ -618,15 +743,16 @@ impl Encoder for TileEncoder {
         if spec.rows == 0 {
             return Ok(());
         }
-        let blocks = spec
+        let total_warps = spec
             .rows
             .checked_mul(spec.q_heads.saturating_mul(QKV_PROJECTIONS))
-            .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| Error::invalid("vision qkv grid overflow"))?;
+        let blocks = u32::try_from(total_warps.div_ceil(spec.vision_warps.warps()))
+            .map_err(|_| Error::invalid("vision qkv grid overflow"))?;
         self.launch(
             stream,
             "encoder_vision_qkv_rope2d_bf16",
-            (blocks, WARP_THREADS),
+            (blocks, spec.vision_warps.threads()),
             vec![
                 Argument::buffer(buffers.q_out),
                 Argument::buffer(buffers.k_out),
@@ -672,7 +798,7 @@ impl Encoder for TileEncoder {
             "encoder_vision_pool_unit_norm_bf16",
             (
                 u32::try_from(out_rows).map_err(|_| Error::invalid("vision pool rows overflow"))?,
-                BLOCK_THREADS,
+                BLOCK_THREADS_256,
             ),
             vec![
                 Argument::buffer(out),
@@ -693,6 +819,7 @@ impl Encoder for TileEncoder {
         dst: Buffer<'_, Bf16>,
         src: Buffer<'_, Bf16>,
         (start_row, count, hidden): (usize, usize, usize),
+        block_threads: EncoderBlockThreads,
     ) -> Result<()> {
         let total = count
             .checked_mul(hidden)
@@ -706,10 +833,11 @@ impl Encoder for TileEncoder {
         if total == 0 {
             return Ok(());
         }
+        let threads = block_threads.threads();
         self.launch(
             stream,
             "encoder_scatter_rows_bf16",
-            (grid(total, BLOCK_THREADS)?, BLOCK_THREADS),
+            (grid(total, threads)?, threads),
             vec![
                 Argument::buffer(dst),
                 Argument::buffer(src),

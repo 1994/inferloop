@@ -5,7 +5,7 @@ use super::package::specs;
 use super::tensor::VisionTensor;
 use crate::{ModelRegistry, default_registry};
 use infer_core::{Error, Result};
-use infer_format::{GgufFile, GgufType, Metadata, dequantize};
+use infer_format::{GgufFile, GgufType, Metadata, MetadataValue, dequantize};
 use infer_spi::ModalityEncoder;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,10 +17,25 @@ pub struct VisionSlot {
     pub slot: String,
     /// Stored GGUF name.
     pub source: String,
-    /// Row-major shape.
+    /// Row-major stored shape.
     pub shape: Vec<usize>,
     /// Stored type.
     pub dtype: GgufType,
+    /// Whether `[out, C, H, W]` must be transposed to `[out, H * W * C]` when decoded.
+    pub chw_to_hwc: bool,
+}
+
+impl VisionSlot {
+    /// Canonical HF shape exposed to consumers after any layout transform.
+    #[must_use]
+    pub fn canonical_shape(&self) -> Vec<usize> {
+        if self.chw_to_hwc
+            && let [out, channels, height, width] = self.shape.as_slice()
+        {
+            return vec![*out, channels * height * width];
+        }
+        self.shape.clone()
+    }
 }
 
 /// A directly opened mmproj package.
@@ -47,9 +62,21 @@ impl GgufVisionPackage {
     /// invalid geometry.
     pub fn open_in(registry: &ModelRegistry, mmproj: impl AsRef<Path>) -> Result<Self> {
         let file = GgufFile::open(mmproj)?;
-        let projector = registry
-            .gguf()
-            .projector(file.metadata().require_str("clip.projector_type")?)?;
+        let projector_name = file
+            .metadata()
+            .get("clip.projector_type")
+            .and_then(MetadataValue::as_str)
+            .or_else(|| {
+                file.metadata()
+                    .get("clip.vision.projector_type")
+                    .and_then(MetadataValue::as_str)
+            })
+            .ok_or_else(|| {
+                Error::invalid(
+                    "GGUF mmproj missing clip.projector_type and clip.vision.projector_type",
+                )
+            })?;
+        let projector = registry.gguf().projector(projector_name)?;
         projector.validate(file.metadata(), &specs(&file)?)?;
         let encoder = projector.encoder(file.metadata())?;
         let mut slots = BTreeMap::new();
@@ -58,23 +85,27 @@ impl GgufVisionPackage {
             let Some(mapped) = projector.tensor(source, &encoder) else {
                 continue;
             };
-            let slot = |name: String| -> Result<VisionSlot> {
+            let slot = |name: String, chw_to_hwc: bool| -> Result<VisionSlot> {
                 Ok(VisionSlot {
                     slot: name,
                     source: source.clone(),
                     shape: info.shape()?,
                     dtype: info.ty(),
+                    chw_to_hwc,
                 })
             };
             match mapped {
                 VisionTensor::Slot(name) => {
-                    slots.insert(name.clone(), slot(name)?);
+                    slots.insert(name.clone(), slot(name, false)?);
+                }
+                VisionTensor::PatchHwc(name) => {
+                    slots.insert(name.clone(), slot(name, true)?);
                 }
                 VisionTensor::PatchSlice(index) => {
                     let target = patch
                         .get_mut(index)
                         .ok_or_else(|| Error::invalid(format!("patch slice {index}")))?;
-                    *target = Some(slot(format!("patch.{index}"))?);
+                    *target = Some(slot(format!("patch.{index}"), false)?);
                 }
             }
         }
@@ -167,7 +198,7 @@ impl GgufVisionPackage {
         self.projector.preprocessor(self.metadata(), &self.encoder)
     }
 
-    /// Decode one slot to F32.
+    /// Decode one slot to F32, applying any declared `CHW -> HWC` patch permutation.
     /// # Errors
     /// Rejects an unknown slot, an unsupported dtype, or an exceeded budget.
     pub fn dense(&self, slot: &VisionSlot, budget: u64) -> Result<Vec<f32>> {
@@ -182,7 +213,27 @@ impl GgufVisionPackage {
             &self.file.read_tensor(&slot.source, budget)?,
             &mut values,
         )?;
-        Ok(values)
+        if !slot.chw_to_hwc {
+            return Ok(values);
+        }
+        let [out_dim, channels, height, width] = slot.shape.as_slice() else {
+            return Err(Error::invalid(
+                "CHW->HWC vision patch weight requires 4D [out, C, H, W] shape",
+            ));
+        };
+        let hw = height * width;
+        let patch_elems = channels * hw;
+        let mut permuted = vec![0.0f32; elements];
+        for o in 0..*out_dim {
+            let src_base = o * patch_elems;
+            let dst_base = o * patch_elems;
+            for c in 0..*channels {
+                for pos in 0..hw {
+                    permuted[dst_base + pos * channels + c] = values[src_base + c * hw + pos];
+                }
+            }
+        }
+        Ok(permuted)
     }
 }
 

@@ -70,3 +70,24 @@ fn specialized_facts_stay_unknown_until_sourced() {
     assert!(!Arch::Sm89.has_simt_artifacts());
     assert!(Arch::Sm89.tensor_rates().is_none());
 }
+
+#[test]
+fn encoder_ops_support_ampere_and_newer_architectures() {
+    assert!(!Arch::Sm70.supports_encoder_ops());
+    assert!(!Arch::Sm75.supports_encoder_ops());
+    for arch in [
+        Arch::Sm80,
+        Arch::Sm86,
+        Arch::Sm89,
+        Arch::Sm90,
+        Arch::Sm100,
+        Arch::Sm103,
+        Arch::Sm120,
+        Arch::from_sm(13, 0),
+    ] {
+        assert!(
+            arch.supports_encoder_ops(),
+            "{arch:?} should support encoder ops"
+        );
+    }
+}

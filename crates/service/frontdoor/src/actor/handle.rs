@@ -1,5 +1,7 @@
 //! Handle responsibilities.
-use super::{Command, RuntimeHandle, async_mpsc, mpsc, oneshot, preparation_bytes};
+use super::{
+    Command, RuntimeHandle, ServedModel, SubmitItem, async_mpsc, mpsc, oneshot, preparation_bytes,
+};
 use crate::cpu::CpuContext;
 use crate::cpu::CpuInspection;
 use crate::cpu::CpuPool;
@@ -34,10 +36,15 @@ impl RuntimeHandle {
     pub fn vocabulary(&self) -> usize {
         self.preparer.vocabulary()
     }
-    /// Attached PLE vision geometry, present for multimodal embedding models.
+    /// Immutable served-model identity and concurrency envelope captured at actor startup.
     #[must_use]
-    pub fn ple_vision(&self) -> Option<&PleVision> {
-        self.preparer.ple_vision()
+    pub fn served(&self) -> &ServedModel {
+        &self.served
+    }
+    /// Vision geometry attached to a multimodal encoder model, when present.
+    #[must_use]
+    pub fn encoder_vision(&self) -> Option<&PleVision> {
+        self.preparer.encoder_vision()
     }
     /// Allocate a process-local request identity shared by all clones of this handle.
     /// Explicit submissions advance the same counter; allocated identities are never reused.
@@ -93,7 +100,7 @@ impl RuntimeHandle {
             .map_err(|_| Error::new(ErrorCode::Backend, "engine actor stopped"))
     }
     pub(super) fn send(&self, command: Command) -> Result<()> {
-        let sender = if matches!(command, Command::Submit { .. }) {
+        let sender = if matches!(command, Command::Submit { .. } | Command::SubmitBatch(_)) {
             &self.commands
         } else {
             &self.control
@@ -174,30 +181,32 @@ impl RuntimeHandle {
         };
         let mut receivers = Vec::with_capacity(ready_batch.len());
         let mut responses = Vec::with_capacity(ready_batch.len());
+        let mut items = Vec::with_capacity(ready_batch.len());
         abandon.enter(RequestStage::Admission);
         for request in ready_batch {
             let (output, receiver) = async_mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
             let (reply, response) = oneshot::channel();
-            if let Err(error) = self.commands.try_send(Command::Submit {
+            items.push(SubmitItem {
                 request: Box::new(request),
                 pending: pending.clone(),
                 trace: trace.clone(),
                 output,
                 reply,
-            }) {
-                let err = match error {
-                    mpsc::TrySendError::Full(_) => {
-                        Error::new(ErrorCode::Capacity, "frontdoor command queue full")
-                    }
-                    mpsc::TrySendError::Disconnected(_) => {
-                        Error::new(ErrorCode::Backend, "engine actor stopped")
-                    }
-                };
-                abandon.settle(&Err::<(), _>(err.clone()));
-                return Err(err);
-            }
+            });
             receivers.push(receiver);
             responses.push(response);
+        }
+        if let Err(error) = self.commands.try_send(Command::SubmitBatch(items)) {
+            let err = match error {
+                mpsc::TrySendError::Full(_) => {
+                    Error::new(ErrorCode::Capacity, "frontdoor command queue full")
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    Error::new(ErrorCode::Backend, "engine actor stopped")
+                }
+            };
+            abandon.settle(&Err::<(), _>(err.clone()));
+            return Err(err);
         }
         self.wake.unpark();
         let budget = Duration::from_millis(

@@ -546,7 +546,7 @@ impl QuantizedPackage {
                     name: slot.slot.clone(),
                     shard: "gguf".to_owned(),
                     dtype: TensorDtype::BF16,
-                    shape: slot.shape.clone(),
+                    shape: slot.canonical_shape(),
                     bytes: bytes.len() as u64,
                     view: None,
                 },
