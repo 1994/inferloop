@@ -42,7 +42,7 @@ Transformers `models/inkling2`、`models/inkling2_loop`；llama.cpp `src/models/
 | 短卷积（静态与动态核） | K2 已加 | **IR**：新算子 `ShortConv { channels, kernel, dynamic_heads }`，含残差与 `1/sqrt(taps+1)`、无激活；不扩展 `Conv`：后者带 SiLU、无残差，是 GDN 的语义，混在一起会让现有 kernel 认错。状态仍是 `StateKind::Conv` |
 | 卷积残差与 `1/sqrt(k+1)` | 并入 `ShortConv` | IR 没有常量张量，`Scale` 需要一个权重输入；残差与缩放属于该卷积的定义，放进算子 |
 | sigmoid + 偏置选路、route scale | K2 已加 | **IR**：`MoeRoute` 加 `scoring: RouteScoring`（默认 `Softmax`；`Sigmoid { scale }` 时第二个输入是 correction bias）；CUDA 加载时明确拒绝 |
-| 软截断 SwiGLU | Silu/Multiply | `Softcap{cap}` + `Sigmoid` + `Multiply` 组合；后端可融合 |
+| 软截断 SwiGLU | 2026-12-05 融合 | **IR**：`SoftcapGlu { gate_cap, up_cap, run }` 按 w13 输出的存储顺序（`run` 个 gate 后接 `run` 个 up）直接读 gate/up，一次算出 `softcap(g)·sigmoid(g)·softcap(u)`；参考实现由 `Softcap`、`Sigmoid` 组合，取代原来的 split + 6 个逐元素算子 |
 | 输出 softcap、截断词表 | LM head = Linear | `Softcap{30}` 节点；`unpadded_vocab_size` 由 provider 在绑定时切掉 padding 行，`vocab_size` 报 200058 |
 | modelopt 量化包（`hf_quant_config.json` 的 `parameter_groups`，同一包内 NVFP4、MXFP8、BF16、F32 混合） | 加载只接受 compressed-tensors 或 FP8 包，在读图之前就拒绝 | **package**：按张量组解析编码，交给已有的 NVFP4/FP8 绑定；未知组显式报错 |
 | MXFP8 专家（32×32 UE8M0 权重块，MXFP8 激活） | 有 FP8 block（128×128）与 NVFP4 | **package**：新权重编码 `Mxfp8Block{32,32}`（UE8M0 精确转 F32 scale）；**CUDA**：SM120 原生 `mxf8f6f4` MMA，或先走块缩放 FP8 GEMM 的 32×32 实例。不得静默解成 BF16 |

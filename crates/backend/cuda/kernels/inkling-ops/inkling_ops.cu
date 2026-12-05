@@ -354,6 +354,22 @@ __global__ void inkling_gated_update(
     }
 }
 
+// Softcapped gated linear unit: out[p] = softcap(g, gate_cap) * sigmoid(g) * softcap(u, up_cap),
+// rounded after each operation in that order. `x` stores `run` gates then their `run` ups,
+// repeatedly; `n` outputs.
+__global__ void inkling_softcap_glu(
+    float* out, const float* x, int n, int run, float gate_cap, float up_cap) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const int64_t base = static_cast<int64_t>(i / run) * 2 * run + i % run;
+        const float gate = x[base];
+        const float up = x[base + run];
+        const float capped_gate = tanhf(gate / gate_cap) * gate_cap;
+        const float capped_up = tanhf(up / up_cap) * up_cap;
+        out[i] = capped_gate * sigmoid(gate) * capped_up;
+    }
+}
+
 // One warp per (row, head): optional learned scale, L2 clip to `threshold`, then with `log_scale`
 // the gain 1 + alpha * ln(max((position + 1) / floor, 1)).
 __global__ void inkling_head_clip(

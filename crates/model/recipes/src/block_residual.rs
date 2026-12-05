@@ -612,30 +612,20 @@ impl Recipe<'_> {
             false,
         )?;
         // Interleaved rows pair each gate with its up row; halves stack every expert's gates first.
-        let (widths, heads) = match self.topology.gate_up_rows {
-            GateUpRows::Interleaved => (vec![1, 1], pairs),
-            GateUpRows::Halves => (vec![intermediate, intermediate], active),
+        let run = match self.topology.gate_up_rows {
+            GateUpRows::Interleaved => 1,
+            GateUpRows::Halves => intermediate,
         };
-        let split = self.b.node(
-            TensorOp::Split { widths, heads },
-            vec![gate_up],
-            &[pairs, pairs],
-            vec![],
-        )?;
         let [gate_cap, up_cap] = self.topology.expert_softcaps;
-        let capped_gate = self
-            .b
-            .one(TensorOp::Softcap { cap: gate_cap }, vec![split[0]], pairs)?;
-        let sigmoid = self.b.one(TensorOp::Sigmoid, vec![split[0]], pairs)?;
-        let capped_up = self
-            .b
-            .one(TensorOp::Softcap { cap: up_cap }, vec![split[1]], pairs)?;
-        let gated = self
-            .b
-            .one(TensorOp::Multiply, vec![capped_gate, sigmoid], pairs)?;
-        let activated = self
-            .b
-            .one(TensorOp::Multiply, vec![gated, capped_up], pairs)?;
+        let activated = self.b.one(
+            TensorOp::SoftcapGlu {
+                gate_cap,
+                up_cap,
+                run,
+            },
+            vec![gate_up],
+            pairs,
+        )?;
         let down = self.expert_linear(
             &mlp,
             "w2_weight",

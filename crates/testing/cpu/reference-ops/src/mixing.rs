@@ -1,5 +1,5 @@
 //! Scalar references for residual short convolutions, depth mixing, head clipping, unit norms,
-//! gated updates and softcaps.
+//! gated updates, softcaps and softcapped gated linear units.
 #![expect(
     clippy::cast_possible_truncation,
     reason = "The model stores F32 tensors; intermediate F64 accumulation is intentionally rounded back to F32 at this boundary"
@@ -8,6 +8,7 @@
     clippy::cast_precision_loss,
     reason = "Kernel lengths, widths and positions are small counts converted to floating-point factors"
 )]
+use crate::kernels::sigmoid;
 use infer_core::{Error, Result};
 use infer_ir::{LogScale, TensorOp};
 use infer_state::physical::PhysicalTensor;
@@ -62,6 +63,11 @@ pub fn execute(
         }
         TensorOp::GatedUpdate => Ok(vec![gated_update(inputs)?]),
         TensorOp::Softcap { cap } => Ok(vec![softcap(inputs[0], cap)?]),
+        TensorOp::SoftcapGlu {
+            gate_cap,
+            up_cap,
+            run,
+        } => Ok(vec![softcap_glu(inputs[0], [gate_cap, up_cap], run)?]),
         _ => Err(Error::invalid("mixing reference operation")),
     }
 }
@@ -112,6 +118,31 @@ fn softcap(x: &[f32], cap: f32) -> Result<Vec<f32>> {
     let cap = f64::from(cap);
     Ok(x.iter()
         .map(|x| ((f64::from(*x) / cap).tanh() * cap) as f32)
+        .collect())
+}
+
+/// `softcap(g) * sigmoid(g) * softcap(u)` per pair, composed from the softcap and sigmoid
+/// references in the same order and rounding as the separate operators.
+fn softcap_glu(x: &[f32], [gate_cap, up_cap]: [f32; 2], run: usize) -> Result<Vec<f32>> {
+    let stride = run
+        .checked_mul(2)
+        .filter(|&stride| stride > 0 && x.len().is_multiple_of(stride))
+        .ok_or_else(|| Error::invalid("softcapped GLU shape"))?;
+    let (mut gates, mut ups) = (
+        Vec::with_capacity(x.len() / 2),
+        Vec::with_capacity(x.len() / 2),
+    );
+    for chunk in x.chunks_exact(stride) {
+        let (gate, up) = chunk.split_at(run);
+        gates.extend_from_slice(gate);
+        ups.extend_from_slice(up);
+    }
+    let (capped_gate, capped_up) = (softcap(&gates, gate_cap)?, softcap(&ups, up_cap)?);
+    Ok(capped_gate
+        .iter()
+        .zip(&gates)
+        .zip(&capped_up)
+        .map(|((capped, gate), up)| capped * sigmoid(*gate) * up)
         .collect())
 }
 

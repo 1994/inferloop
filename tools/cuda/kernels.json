@@ -265,6 +265,7 @@
         "inkling_short_conv",
         "inkling_sigmoid_route",
         "inkling_softcap",
+        "inkling_softcap_glu",
         "inkling_split_columns",
         "inkling_subtract",
         "inkling_unit_norm"

@@ -1897,6 +1897,7 @@ pub(super) fn dispatch32(node: &TensorNode, weights: &ProgramWeights) -> Dispatc
         TensorOp::Norm { .. }
         | TensorOp::Split { .. }
         | TensorOp::Softcap { .. }
+        | TensorOp::SoftcapGlu { .. }
         | TensorOp::HeadClip {
             log_scale: None, ..
         }

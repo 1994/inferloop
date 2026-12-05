@@ -148,6 +148,21 @@ pub trait BlockResidual: Send + Sync {
         Err(unsupported("BlockResidual::softcap"))
     }
 
+    /// The softcapped gated linear unit of `x`, which stores `run` gates then their `run` ups,
+    /// repeatedly: `softcap(g, gate_cap) * sigmoid(g) * softcap(u, up_cap)` per output.
+    /// # Errors
+    /// Rejects an `x` that is not twice `out` in whole runs, or caps that are not positive.
+    fn softcap_glu(
+        &self,
+        _recording: &Recording<'_>,
+        _out: Buffer<'_, f32>,
+        _x: Buffer<'_, f32>,
+        _run: usize,
+        _caps: [f32; 2],
+    ) -> Result<()> {
+        Err(unsupported("BlockResidual::softcap_glu"))
+    }
+
     /// `a - b`.
     /// # Errors
     /// Rejects mismatched lengths.

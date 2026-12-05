@@ -183,6 +183,7 @@ impl OpClass {
             | TensorOp::Softcap { .. }
             | TensorOp::Subtract
             | TensorOp::GatedUpdate
+            | TensorOp::SoftcapGlu { .. }
             | TensorOp::Multiply
             | TensorOp::Scale
             | TensorOp::ScaleConst { .. }

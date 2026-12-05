@@ -116,6 +116,7 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
         | TensorOp::Rope { .. }
         | TensorOp::MediaFeature { .. }
         | TensorOp::Softcap { .. }
+        | TensorOp::SoftcapGlu { .. }
         | TensorOp::MoeRoute {
             scoring: RouteScoring::Softmax,
             ..
