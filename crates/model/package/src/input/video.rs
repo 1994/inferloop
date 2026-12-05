@@ -5,7 +5,7 @@
 //! pads the clip to whole temporal patches and lays the frames out in the same
 //! `[channel, temporal, patch, patch]` vectors the image path uses. The vision tower and prompt
 //! assembly therefore see one media shape, whether the sample is a still or a clip.
-use crate::image::{
+use crate::input::image::{
     ImageProcessor, Normalization, PatchGrid, PreprocessedImage, RGB_CHANNELS, RgbImage, patchify,
 };
 use infer_core::{Error, Result};

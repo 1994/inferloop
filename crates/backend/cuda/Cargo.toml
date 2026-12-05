@@ -16,7 +16,6 @@ cuda = [
     "dep:cuda-core",
     "dep:sha2",
     "dep:infer-state",
-    "dep:infer-scheduler",
     "dep:futures-channel",
     "dep:infer-cuda-kernels",
     "infer-cuda-kernels/tile",
@@ -25,7 +24,6 @@ cuda = [
 cuda-aot = [
     "dep:sha2",
     "dep:infer-state",
-    "dep:infer-scheduler",
     "dep:futures-channel",
     "dep:infer-cuda-kernels",
     "infer-cuda-kernels/aot",
@@ -33,13 +31,14 @@ cuda-aot = [
 
 [dependencies]
 infer-core.workspace = true
+infer-format.workspace = true
 infer-gpu-api.workspace = true
 infer-ir.workspace = true
 infer-models.workspace = true
+infer-sampling.workspace = true
 infer-spi.workspace = true
 infer-compiler.workspace = true
 infer-kernel-api.workspace = true
-infer-workloads.workspace = true
 infer-cuda-kernels = { workspace = true, optional = true }
 serde.workspace = true
 tracing.workspace = true
@@ -47,7 +46,6 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 infer-state = { workspace = true, optional = true }
-infer-scheduler = { workspace = true, optional = true }
 cutile = { workspace = true, optional = true }
 cuda-core = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
@@ -56,9 +54,9 @@ futures-channel = { workspace = true, optional = true }
 
 [dev-dependencies]
 infer-cuda-acceptance.workspace = true
-infer-format.workspace = true
 infer-models.workspace = true
 infer-runtime.workspace = true
+infer-workloads.workspace = true
 clap.workspace = true
 infer-reference-ops.workspace = true
 infer-state.workspace = true

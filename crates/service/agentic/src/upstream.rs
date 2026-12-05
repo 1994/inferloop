@@ -2,7 +2,7 @@
 //! rounds of a tool-loop turn.
 use crate::document::ResponseDocument;
 use infer_core::{RequestId, Result};
-use infer_spi::{ToolName, ToolOutput};
+use infer_service_spi::{ToolName, ToolOutput};
 use std::future::Future;
 
 /// Runs admitted generations for one protocol request.

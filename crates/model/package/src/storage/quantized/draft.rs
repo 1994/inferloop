@@ -2,6 +2,7 @@
 use super::{DeviceWeight, QuantizedPackage, WeightSource, WeightView};
 use crate::providers::dflash2::DFlash2Config;
 use crate::providers::dflash2::gguf::ARCH as DFLASH2_GGUF;
+use crate::storage::gguf::{GgufPackage, GgufSlot};
 use crate::storage::source::TensorFiles;
 use crate::{PackageSource, TensorDtype};
 use infer_core::{Error, Result};
@@ -136,7 +137,7 @@ impl QuantizedPackage {
     /// `num_target_layers`. Its float tensors stay in host memory as the GGUF target's do, and
     /// each `fc` tap block is cut out once here, since GGUF bytes have no gathered views.
     fn attach_dflash2_gguf(&mut self, path: &Path) -> Result<()> {
-        let draft = crate::GgufPackage::open(path)?;
+        let draft = GgufPackage::open(path)?;
         if draft.architecture() != DFLASH2_GGUF {
             return Err(Error::invalid(format!(
                 "{} is a {} GGUF, not a DFlash2 draft",
@@ -215,7 +216,7 @@ impl QuantizedPackage {
 
 /// A cached dense GGUF float tensor named `name`; quantized draft weights are rejected, as the
 /// draft's CUDA projections take float or FP8 weights.
-fn dense_source(name: &str, slot: &crate::GgufSlot) -> Result<WeightSource> {
+fn dense_source(name: &str, slot: &GgufSlot) -> Result<WeightSource> {
     let dtype = match slot.float_type() {
         infer_format::GgufType::F32 => TensorDtype::F32,
         infer_format::GgufType::F16 => TensorDtype::F16,

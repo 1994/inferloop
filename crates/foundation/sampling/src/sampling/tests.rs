@@ -17,13 +17,41 @@ fn greedy_preserves_ties_signed_zero_and_rejects_nonfinite_tail() -> Result<()> 
     assert!(sample(&[], &sampling, 1, 0).is_err());
     Ok(())
 }
+fn reference_softmax(logits: &[f32], temperature: f32) -> Result<Vec<f32>> {
+    if logits.is_empty()
+        || !temperature.is_finite()
+        || temperature <= 0.0
+        || logits.iter().any(|x| !x.is_finite())
+    {
+        return Err(Error::invalid("invalid reference softmax input"));
+    }
+    let scale = f64::from(temperature);
+    let max = logits
+        .iter()
+        .map(|x| f64::from(*x) / scale)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let exps: Vec<f64> = logits
+        .iter()
+        .map(|x| ((f64::from(*x) / scale) - max).exp())
+        .collect();
+    let sum: f64 = exps.iter().sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return Err(Error::invalid("non-finite reference softmax sum"));
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Reference softmax intentionally rounds F64 probabilities to F32 like workloads::softmax"
+    )]
+    Ok(exps.into_iter().map(|e| (e / sum) as f32).collect())
+}
+
 fn reference(logits: &[f32], sampling: &Sampling, request: u64, position: usize) -> Result<u32> {
     let mut candidates: Vec<_> = logits.iter().copied().enumerate().collect();
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     if let Some(k) = sampling.top_k {
         candidates.truncate(k);
     }
-    let probabilities = crate::softmax(
+    let probabilities = reference_softmax(
         &candidates
             .iter()
             .map(|(_, value)| *value)

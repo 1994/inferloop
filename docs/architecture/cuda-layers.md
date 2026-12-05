@@ -31,8 +31,8 @@ infer-cuda-kernels
   kernels/**       AOT 制品（.cu → PTX / cubin / .so）
 ```
 
-kernel 体已经搬到 `infer-cuda-kernels`，host 只保留一个测试专用模块。但 host 仍直接持有 cuTile 类型（`Tensor<`
-遍布 100 多个文件），这是目标分层还要解决的耦合。已有一个算子走完整契约：`pool_gemv_bf16`。
+kernel 体已经搬到 `infer-cuda-kernels`，host 只保留一个测试专用模块（`resident/small_gemm.rs`）。
+`tools/check/layout.py` 通过 ratchet 持续压低 host 对 cuTile 的直接耦合（当前仅剩 `Tensor<`: 1、`cutile`: 5、`cuda_kernels::tile`: 22，已清零 `cuda_core` 与 `CudaGraph` 直接引用）。
 
 ## 2. 目录职责
 
@@ -47,13 +47,13 @@ kernel 体已经搬到 `infer-cuda-kernels`，host 只保留一个测试专用�
 | `src/attention/` | 通用 dense attention 的计划与 kernel | 553 行，5 个文件 | kernel | 通用 attention 契约与路径选择 |
 | `src/mlp/` | MLP、PDL、投影 | 499 行，5 个文件 | kernel | 融合与 PDL 候选 |
 | `src/vision/` | 视觉塔、block MLP、device tower、footprint、MRoPE | 3,503 行，8 个文件 | host + kernel | 视觉模型接入 |
-| `src/kernels.rs`、`src/registry.rs` | 通用 cuTile 模块、kernel 注册 | 141 行 | kernel / host | 新算子与注册 |
-| `src/strategy.rs`、`src/target.rs` | 几何候选、架构 profile | 222 行 | host | 新架构、tile 候选 |
-| `src/tuning.rs`、`src/benchmark.rs`、`src/constants.rs`、`src/attention_profile.rs`、`src/nvfp4.rs`、`src/quantized.rs` | 调优入口、基准、常量、profile、量化类型 | 1,394 行 | host | 对应策略 |
+| `src/registry.rs` | kernel 注册与能力声明 | 120 行 | host | 新算子与注册 |
+| `src/strategy.rs` | 几何候选与架构策略 | 100 行 | host | 新架构、tile 候选 |
+| `src/tuning.rs`、`src/benchmark.rs`、`src/constants.rs`、`src/attention_profile.rs`、`src/recurrent_profile.rs`、`src/nvfp4.rs`、`src/quantized.rs` | 调优入口、基准、常量、profile、量化类型 | 1,400 行 | host | 对应策略 |
 | `kernels/` | AOT 制品、manifest、编译/重建/校验脚本 | 10 组制品 | artifact | 新增或重建 AOT kernel |
 | `baselines/tuning.json` | 按设备身份缓存的实测配置 | — | artifact | 新增设备或新配置实测 |
-| `examples/` | 16 个设备/模型/诊断入口 | 38 个文件 | 验证 | 新增探针或验收入口 |
-| `tests/` | 单元与支持模块，按 `#[path]` 挂载（迁移中，见 [测试布局](../plans/engineering/test-layout.md)） | 142 个文件 | 验证 | 新增回归 |
+| `examples/` | 设备/模型/诊断入口 | 38 个文件 | 验证 | 新增探针或验收入口 |
+| `src/**/{tests.rs,*_tests.rs}` 与 `tests/fixtures/` | 单元测试已就近迁移到所属模块旁，`tests/` 仅保留夹具 | — | 验证 | 新增回归 |
 
 ## 3. 一次 launch 的路径
 
@@ -114,9 +114,8 @@ oxide、nvcc 和图像预处理的 PTX 由 `kernels/` 内嵌，运行时通过 `
 
 | 当前 | 目标 |
 |---|---|
-| host 直接持有 `cutile::Tensor`（1,492 处） | `cuda-kernels::Buffer`，host 不出现 cuTile 类型 |
-| host 直接用 `cuda_core`（13.0+ 头文件构建门禁） | `Device` / `Stream` 契约，AOT 路径可零工具链构建 |
-| 一个 `cuda` feature | `cuda` / `cuda-aot` 两种构建；kernel 的 `tile`、`aot` 来源可叠加 |
+| host 残余直接 cuTile 引用（`Tensor<`: 1、`cutile`: 5、`cuda_kernels::tile`: 22） | 全部收口到 `infer-cuda-kernels` 共享 facade，host 零 cuTile 引用 |
+| `cuda` / `cuda-aot` 两种特性仍通过 `not(tile)` 切换顶层导出 | `tile` 与 `aot` 作为可叠加 kernel 来源共存 |
 | 所有制品都入库 | 一份清单，内嵌 PTX 与 sidecar 两种交付 |
 | 12.9 不可用（无 Tile IR） | SASS + cuBLASLt；FlashInfer 仅可选补 GDN/MoE |
 
@@ -126,7 +125,7 @@ oxide、nvcc 和图像预处理的 PTX 由 `kernels/` 内嵌，运行时通过 `
 ## 7. 新同学阅读顺序
 
 1. `src/lib.rs`（27 行）→ `src/device.rs` → `src/device/`
-2. `src/kernels.rs` → `src/registry.rs`（一个算子如何注册与选择）
+2. `src/registry.rs` → `crates/backend/cuda-kernels/src/contract/`（算子如何注册与选择）
 3. `src/executor/provider.rs` → `owner/` → `execution.rs`（提交、完成、资源）
 4. `src/resident/capture.rs` → `program.rs` → `batch.rs`（常驻图与批处理）
 5. `src/attention/` → `src/resident/attention_*`（attention 的两条路径）

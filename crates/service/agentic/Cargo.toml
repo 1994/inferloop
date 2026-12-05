@@ -19,7 +19,7 @@ workspace = true
 
 [dependencies]
 infer-core.workspace = true
-infer-spi.workspace = true
+infer-service-spi.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

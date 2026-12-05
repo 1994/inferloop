@@ -1,7 +1,7 @@
 use super::{Model, mtp::Mtp};
 use infer_core::Result;
 use infer_ir::Sampling;
-use infer_workloads::{
+use infer_sampling::{
     SamplingHistory, Verification, draw_distribution, probabilities, sampling_uniform, verify_draft,
 };
 use serde::Serialize;

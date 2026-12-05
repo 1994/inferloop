@@ -4,6 +4,7 @@ use crate::constants::GIB_U64;
 use crate::constants::MIB;
 use crate::constants::MIB_U64;
 use infer_core::{Error, ModelId, Result};
+use infer_models::gguf::{GgufPackage, gguf_requirements};
 use infer_models::{ModelPackage, SafetensorsIndex, default_registry, memory_estimate};
 use std::collections::BTreeMap;
 use std::fs::read;
@@ -128,7 +129,7 @@ struct GgufVision {
 }
 
 fn inspect_gguf(path: &Path) -> Result<()> {
-    let package = infer_models::GgufPackage::open_auto(path)?;
+    let package = GgufPackage::open_auto(path)?;
     let mut grouped = BTreeMap::new();
     let mut dense = 0usize;
     for slot in package.slots().values() {
@@ -139,7 +140,7 @@ fn inspect_gguf(path: &Path) -> Result<()> {
             _ => dense += 1,
         }
     }
-    let requirements = infer_models::gguf_requirements(path)?;
+    let requirements = gguf_requirements(path)?;
     let vision = package
         .vision()
         .map_or_else(GgufVision::default, |vision| GgufVision {

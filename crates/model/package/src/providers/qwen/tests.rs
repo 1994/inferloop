@@ -83,8 +83,8 @@ fn qwen3_vl_configuration_imports_with_its_image_encoder() -> Result<()> {
     Ok(())
 }
 use super::*;
-use crate::prompt::placeholders;
-use crate::prompt::require_encoder;
+use crate::input::prompt::placeholders;
+use crate::input::prompt::require_encoder;
 use crate::vision::slots;
 #[test]
 fn imports_pinned_qwen38_hybrid_architecture() {

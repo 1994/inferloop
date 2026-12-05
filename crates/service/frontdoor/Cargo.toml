@@ -26,6 +26,7 @@ infer-core.workspace = true
 infer-media-input.workspace = true
 infer-ir.workspace = true
 infer-spi.workspace = true
+infer-service-spi.workspace = true
 infer-models.workspace = true
 infer-runtime.workspace = true
 infer-observe.workspace = true

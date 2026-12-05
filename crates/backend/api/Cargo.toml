@@ -11,5 +11,4 @@ workspace = true
 [dependencies]
 infer-core.workspace = true
 infer-ir.workspace = true
-infer-spi.workspace = true
 rtrb.workspace = true

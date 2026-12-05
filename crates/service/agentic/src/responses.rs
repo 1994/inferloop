@@ -4,7 +4,7 @@ use crate::document::Retention;
 use crate::persist::StoreLease;
 use crate::upstream::Upstream;
 use infer_core::{Error, ErrorCode, RequestId, Result};
-use infer_spi::{
+use infer_service_spi::{
     ResponseId, ResponseStatus, ResponseStore, ResponseStoreCapabilities, ResponsesExtensions,
     StoredResponse,
 };

@@ -1,28 +1,27 @@
 //! Server CLI support.
 use infer_core::Result;
-use infer_spi::ResponsesExtensions;
+use infer_frontdoor::{FrontdoorServer, MediaIngest, RuntimeHandle};
+use infer_models::TextAssets;
+use infer_service_spi::ResponsesExtensions;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::signal::ctrl_c;
 
 pub async fn axum_serve(
     listener: TcpListener,
-    handle: infer_frontdoor::RuntimeHandle,
-    shutdown: infer_frontdoor::RuntimeHandle,
-    assets: Option<Arc<infer_models::TextAssets>>,
-    media: Option<Arc<infer_frontdoor::MediaIngest>>,
+    handle: RuntimeHandle,
+    shutdown: RuntimeHandle,
+    assets: Option<Arc<TextAssets>>,
+    media: Option<Arc<MediaIngest>>,
     responses: ResponsesExtensions,
 ) -> Result<()> {
     let stop = async move {
         let _ = ctrl_c().await;
         let _ = shutdown.shutdown().await;
     };
+    let mut server = FrontdoorServer::new(handle).with_responses(responses);
     if let Some(assets) = assets {
-        infer_frontdoor::serve_with_text_media_and_responses(
-            listener, handle, assets, media, responses, stop,
-        )
-        .await
-    } else {
-        infer_frontdoor::serve(listener, handle, stop).await
+        server = server.with_text(assets).with_media(media);
     }
+    server.serve(listener, stop).await
 }

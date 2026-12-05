@@ -11,9 +11,8 @@ use crate::device::pack_affine;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_ir::AffineFormat;
-use infer_ir::{DataflowGraph, ModelIr, TensorOp, TensorStorage, Topology};
+use infer_ir::{DataflowGraph, ModelIr, TensorOp, TensorStorage};
 use infer_kernel_api::abi::{EXPERT_BANK_SLOT, StorageEncoding};
-use infer_model_recipes::{decoder, encoder};
 use infer_models::{
     DeviceWeight, HostTensor, LoadOptions, ModelPackage, QuantizedPackage, TensorDtype,
     TensorLoadPlan, WeightLoadPlan, WeightSource, WeightStorage, WeightTarget, convert_float_bytes,
@@ -278,25 +277,16 @@ impl MetalBackend {
         Self::assemble(model, graph, gpu, resident, config)
     }
 
-    /// Construct from caller-owned F32 tensors; package loading uses the bounded streaming path.
+    /// Construct from caller-owned F32 tensors and a provider-built dataflow graph;
+    /// package loading uses the bounded streaming path.
     /// # Errors
     /// Returns model, budget, payload, or device errors for invalid weights or resources.
     pub fn new(
         model: ModelIr,
+        graph: DataflowGraph,
         weights: BTreeMap<String, HostTensor>,
         config: MetalConfig,
     ) -> Result<Self> {
-        // Metal binds no vision encoder, so no lane carries media: the text graph has no media
-        // feature nodes to execute.
-        let text_only = ModelIr {
-            media_features: 0,
-            ..model.clone()
-        };
-        let graph = if matches!(text_only.topology, Some(Topology::PleEncoder(_))) {
-            encoder::lower(&text_only)?
-        } else {
-            decoder::lower(&text_only)?
-        };
         let gpu = autoreleasepool(MetalDevice::open)?;
         let resident = graph
             .tensors

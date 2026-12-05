@@ -2,7 +2,7 @@
 use crate::clock::now;
 use crate::envelope::{decode, encode};
 use infer_core::{Error, ErrorCode, Result};
-use infer_spi::{
+use infer_service_spi::{
     Namespace, Precondition, PutOutcome, RecordKey, RecordState, RecordStore, RecordWrite,
     ResponseEvent, ResponseFuture, ResponseId, ResponseStatus, ResponseStore,
     ResponseStoreCapabilities, Retention, STATE_PREDICATE_ATTEMPTS, StateSet, StoredResponse,

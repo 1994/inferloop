@@ -4,7 +4,7 @@
 //! provider-declared model geometry and the deterministic preprocessors that turn RGB8 media
 //! into prompt-aligned patches.
 use crate::PackageSource;
-use crate::image::ImageProcessor;
+use crate::input::image::ImageProcessor;
 use crate::input::prompt::{prepare, prepare_preprocessed_video, prepare_shared, prepare_video};
 use crate::input::text::TextAssets;
 use crate::input::video::VideoProcessor;

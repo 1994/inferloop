@@ -2,8 +2,8 @@
 use super::support::{architecture, container, metadata, scratch, strings, with};
 use infer_core::ErrorCode;
 use infer_format::{Metadata, MetadataValue};
-use infer_models::gguf::{GgufArchitecture, LayerPlan, MappedTensor, TensorSpec};
-use infer_models::{GgufPackage, ModelRegistry, default_registry};
+use infer_models::gguf::{GgufArchitecture, GgufPackage, LayerPlan, MappedTensor, TensorSpec};
+use infer_models::{ModelRegistry, default_registry};
 use std::fs::{create_dir_all, write};
 use std::os::unix::fs::symlink;
 

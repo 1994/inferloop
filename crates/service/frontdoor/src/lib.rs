@@ -6,9 +6,5 @@ mod http;
 mod ingress;
 mod media;
 pub use actor::{RuntimeHandle, ServedModel};
-pub use http::{
-    HttpError, NativeJsonAdapter, NativeTextRequest, router, router_with_text,
-    router_with_text_and_media, router_with_text_media_and_responses, serve, serve_with_text,
-    serve_with_text_and_media, serve_with_text_media_and_responses,
-};
+pub use http::{FrontdoorServer, HttpError, NativeJsonAdapter, NativeTextRequest, router, serve};
 pub use media::{ImageDecoder, ImageProcessingOptions, MediaIngest, MediaRequest};

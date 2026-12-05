@@ -23,6 +23,7 @@ infer-core.workspace = true
 infer-compiler.workspace = true
 infer-ir.workspace = true
 infer-spi.workspace = true
+infer-service-spi.workspace = true
 infer-runtime.workspace = true
 infer-backend-metal.workspace = true
 infer-quality.workspace = true

@@ -1,5 +1,5 @@
 //! Open a native mmproj and print its vision inventory.
-use infer_models::GgufVisionPackage;
+use infer_models::gguf::GgufVisionPackage;
 use std::env::args;
 use std::error::Error;
 

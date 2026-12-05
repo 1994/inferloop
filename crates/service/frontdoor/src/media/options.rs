@@ -2,9 +2,12 @@
 use infer_core::{Error, Result};
 use infer_ir::{ImageNormalization, ImagePatchLayout, ImageTransform, Modality};
 use infer_models::{
-    ExpandedPrompt, ImageProcessor, ImportedModel, PreparedPrompt, PromptImage, RawImage, RgbImage,
-    SharedPreparedPrompt, TextAssets, prepare, prepare_image_geometry, prepare_shared,
+    ExpandedPrompt, ImageProcessor, RawImage, RgbImage, SharedPreparedPrompt, TextAssets,
+    prepare_image_geometry, prepare_shared,
 };
+#[cfg(test)]
+use infer_models::{PreparedPrompt, PromptImage, prepare};
+use infer_spi::ImportedModel;
 use serde::Deserialize;
 
 /// Image resize overrides accepted globally or in `mm_processor_kwargs`.
@@ -178,6 +181,7 @@ impl ResolvedOptions {
         })
     }
 
+    #[cfg(test)]
     pub fn prepare(
         &self,
         assets: &TextAssets,

@@ -4,12 +4,10 @@ use crate::providers::mlx::mlx_architecture;
 use crate::storage::gguf::GgufPackage;
 use crate::storage::mlx::MlxQuantization;
 use crate::storage::source::TensorFiles;
-use crate::{
-    ImportedModel, ModelRegistry, PackageSource, TensorDtype, TensorFile, default_registry,
-};
+use crate::{ModelRegistry, PackageSource, TensorDtype, TensorFile, default_registry};
 use infer_core::{Error, ErrorCode, ModelId, Result};
 use infer_ir::{AffineFormat, DataflowGraph, GroupedIntFormat, KvCacheEncoding, TensorStorage};
-use infer_spi::ModelProvider;
+use infer_spi::{ImportedModel, ModelProvider};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 

@@ -20,7 +20,7 @@ use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, MediaPixels, MediaPlan, OutputReadout, TaskOutput};
 use infer_models::media_plan_layout;
 use infer_models::mrope::ROTARY_AXES;
-use infer_workloads::{DraftPooling, accepted_prefix, draft_budget, draft_may_propose};
+use infer_sampling::{DraftPooling, accepted_prefix, draft_budget, draft_may_propose};
 use std::collections::BTreeMap;
 use std::mem::swap;
 use std::mem::take;
@@ -1573,16 +1573,16 @@ struct Sampler<'a> {
     prompt: &'a [u32],
     /// Committed output; the tokens decided in the current step arrive as `pending`.
     generated: &'a [u32],
-    scratch: &'a mut infer_workloads::SamplingWorkspace,
+    scratch: &'a mut infer_sampling::SamplingWorkspace,
 }
 impl Sampler<'_> {
     fn pick(&mut self, logits: &[f32], index: usize, pending: &[u32]) -> Result<u32> {
-        infer_workloads::sample_with_history(
+        infer_sampling::sample_with_history(
             logits,
             self.sampling,
             self.request,
             index,
-            infer_workloads::SamplingHistory {
+            infer_sampling::SamplingHistory {
                 prompt: self.prompt,
                 generated: self.generated,
                 pending,

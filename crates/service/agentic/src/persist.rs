@@ -1,7 +1,7 @@
 //! Persistence of one response through an installed [`ResponseStore`].
 use crate::document::{FailedDocument, ResponseDocument, Retention};
 use infer_core::{Error, ErrorCode, RequestId, Result};
-use infer_spi::{
+use infer_service_spi::{
     RESPONSES_PAYLOAD_VERSION, ResponseId, ResponseStatus, ResponseStore, StoredResponse,
     WriteCondition,
 };

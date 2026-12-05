@@ -1,8 +1,8 @@
 //! Bounded idle graph/state retention. Live request IDs never enter this cache.
 use super::{CudaExecutor, Sequence};
 use infer_core::{Error, Result};
+use infer_gpu_api::{RoomFacts, RoomStep, next_room_step};
 use infer_ir::OutputReadout;
-use infer_scheduler::{RoomFacts, RoomStep, next_room_step};
 use std::collections::VecDeque;
 
 #[derive(Default)]
