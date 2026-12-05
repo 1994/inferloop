@@ -177,3 +177,24 @@ head clip；后端把相邻、互不读取的同类节点合成一次 launch：`
 D3 续（2026-12-05）：多 query 的 depth mix（循环层的 message 一次 4 个及以上 query、global 层 q/k/v 三个）原来
 每个 query 一次 launch、各读一遍 source。decode 的 cluster kernel 现在一次读 source、最多算 4 个 query 的
 mix（更多 query 按 4 个一组），prompt chunk 仍逐个 query。HF TPOT 6.99 → 6.88 ms，GGUF 7.30 → 7.24 ms。
+
+## 5. 阶段小结（2026-12-05）
+
+同一客户端（`stream_bench.py`）、RTX 5090、64 token 输出的 TPOT：
+
+| 制品 | 起点（#346） | 现在（#371） | 对照 |
+|---|---|---|---|
+| HF NVFP4 | 16.6 ms（512 token 29.4） | 6.88 ms（512 token 7.05） | vLLM 6.0 ms |
+| GGUF `Q8_0` | 21.5 ms | 7.24 ms | llama.cpp 9.0 ms |
+
+TTFT：HF 72 → 63 ms，GGUF 84 → 75 ms。TPOT 不再随上下文线性增长。
+
+PR：#349 attention 分组；#350 depth mix 单次归约；#351 MXFP8/`Q8_0` expert 向量读取；#352 message gate
+融合；#354 attention 1024 线程；#355 `dense-gemv` 同输入投影合并；#357 depth mix 寄存器化 + 融合 norm、
+routing 名次化；#358 slot capture 融合段 + `Q8_0` 编码段；#363 NVFP4 字节置换解码；#364 `SoftcapGlu`；
+#365 手写 kernel PDL；#367 depth mix cluster；#368 attention cluster；#369 单个大投影与 norm 融合输入；
+#370 attention 前 clip/卷积合批；#371 多 query depth mix。
+
+剩余（HF 每 token 独占时间，约 6.9 ms）：NVFP4 expert 约 1.35 ms（接近 FP4 解码上限，再进一步要 sm_120a
+的硬件 FP4 转换，与可移植目标方案 #347 一起做）；稠密投影约 2.3 ms 加 LM head 0.64 ms（已接近带宽）；
+depth mix 约 0.5 ms；启动间隙约 0.6 ms；其余小算子（unit norm、norm、routing、message gate update 等）。
