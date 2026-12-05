@@ -161,3 +161,10 @@ D1 续（2026-12-05）：decode attention 每个 (row, head) 一个 CTA，只有
 8-CTA cluster（每 CTA 256 线程、16 组）：128 组分摊上下文，相对偏置在组内归约时并入分数（不再先建共享
 profile），各 CTA 先合并自己的组，再经分布式共享内存与 sink 按 rank 顺序合并，各写输出的一段；prompt chunk
 不变。TPOT HF 7.50 → 7.30 ms（512 token 7.75 → 7.41），GGUF 7.62 → 7.47 ms（7.80 → 7.56）。
+
+D5 续（2026-12-05）：按 token 的独占时间重新分解（PDL 后 kernel 时长含等待）：cuTile 单个投影 1.66 ms、
+message gate 一组 5 个 kernel 约 0.7 ms、整行 norm 110 次。`dense-gemv` 现在 (1) 接管 ≥ 256 行的单个 BF16
+投影（`wo`、gated 层的 `wk`/`wv`）；(2) 读入时做整行 RMS norm（含 scale 与 offset）：`Norm` 的输出若只被
+紧随的投影读取，就与这些投影合为一次 launch，每个 CTA 自行求 RMS。Inkling 的这类 norm 后面不是投影（q/k/v
+三个 norm 相邻，mlp norm 还喂给 expert），所以只有 Qwen 等模型受益；message gate 的 UnitNorm + down 融合
+实测更慢（5.2 µs 对 3.7 µs，64 行投影的每个 CTA 都要重做 4608 值的归约），没有采用。

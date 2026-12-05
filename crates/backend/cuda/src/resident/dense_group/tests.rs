@@ -4,7 +4,9 @@ use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use cutile::prelude::*;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::{DenseSegment, GroupedIntWeight, SegmentWeight};
+use infer_cuda_kernels::contract::{
+    DenseSegment, GroupedIntWeight, InputNorm, SegmentInput, SegmentWeight,
+};
 use infer_cuda_kernels::runtime::bf16;
 use infer_ir::GroupedIntFormat;
 use std::sync::Arc;
@@ -175,7 +177,7 @@ fn check(device: &CudaDevice, columns: usize, kinds: &[Kind]) -> Result<()> {
             .collect::<Result<Vec<_>>>()?;
         if kernels
             .projection
-            .dense_segments(scope, buffer(&xs)?, &launch)
+            .dense_segments(scope, SegmentInput::raw(buffer(&xs)?), &launch)
             .map_err(error)?
         {
             Ok(())
@@ -199,6 +201,122 @@ fn check(device: &CudaDevice, columns: usize, kinds: &[Kind]) -> Result<()> {
             if !a.is_finite() || (f64::from(*a) - e).abs() > TOLERANCE * scale {
                 return Err(Error::invariant(format!(
                     "segment {s} ({} rows) row {row} over {columns} columns: {a} vs {e}",
+                    segment.rows
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Normalized inputs: a whole-row norm with scale offsets 1 and 0, before BF16 and coded runs.
+const NORMALIZED: [(f32, usize, &[Kind]); 2] = [
+    (1.0, 2304, &[Kind::Bf16(384), Kind::Bf16(24)]),
+    (0.0, 2304, &[Kind::Coded(1024), Kind::Bf16(24)]),
+];
+/// Norm epsilon of the normalized cases.
+const EPSILON: f32 = 1e-6;
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn normalized_inputs_match_the_reference() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    for (offset, width, kinds) in NORMALIZED {
+        check_normalized(&device, offset, width, kinds)?;
+    }
+    Ok(())
+}
+
+/// `row` scaled to unit RMS in F64.
+fn unit(row: &[f32]) -> Vec<f64> {
+    let count = f64::from(u32::try_from(row.len()).unwrap_or(u32::MAX));
+    let mean = row.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / count;
+    let inverse = 1.0 / (mean + f64::from(EPSILON)).sqrt();
+    row.iter().map(|v| f64::from(*v) * inverse).collect()
+}
+
+fn check_normalized(
+    device: &CudaDevice,
+    offset: f32,
+    columns: usize,
+    kinds: &[Kind],
+) -> Result<()> {
+    let kernels = device.kernels();
+    let first: Vec<f32> = (0..columns)
+        .map(|i| f32::from(u8::try_from((i + 7) % 31).unwrap_or(0)) / 6.0 - 2.5)
+        .collect();
+    let scale: Vec<f32> = (0..columns)
+        .map(|i| f32::from(u8::try_from(i % 13).unwrap_or(0)) / 20.0)
+        .collect();
+    let input: Vec<f64> = unit(&first)
+        .iter()
+        .zip(&scale)
+        .map(|(v, w)| v * f64::from(w + offset))
+        .collect();
+    let segments = kinds
+        .iter()
+        .enumerate()
+        .map(|(seed, kind)| match *kind {
+            Kind::Bf16(rows) => bf16_segment(device, seed, rows, columns),
+            Kind::Coded(rows) => coded_segment(device, seed, rows, columns),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (xs, ws) = (upload(device, first)?, upload(device, scale)?);
+    let graph = device.tile().capture(|scope| {
+        let launch = segments
+            .iter()
+            .map(|segment| {
+                let weight = match (&segment.bf16, &segment.coded) {
+                    (Some(weight), _) => SegmentWeight::Bf16(buffer(weight)?),
+                    (None, Some((codes, factors))) => SegmentWeight::Coded(GroupedIntWeight {
+                        format: GroupedIntFormat::Q8_0,
+                        codes: buffer(codes)?,
+                        factors: buffer(factors)?,
+                        biases: None,
+                    }),
+                    (None, None) => return Err(error("segment without a weight")),
+                };
+                Ok(DenseSegment {
+                    weight,
+                    out: buffer(&segment.out)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let norm = InputNorm {
+            epsilon: EPSILON,
+            scale: (buffer(&ws)?, offset),
+        };
+        let x = SegmentInput {
+            first: buffer(&xs)?,
+            norm: Some(norm),
+        };
+        if kernels
+            .projection
+            .dense_segments(scope, x, &launch)
+            .map_err(error)?
+        {
+            Ok(())
+        } else {
+            Err(error("the device did not take the shared-input kernel"))
+        }
+    })?;
+    graph
+        .launch()
+        .sync_on(device.stream())
+        .map_err(device_error)?;
+    for (s, segment) in segments.iter().enumerate() {
+        let actual = device.read_borrowed(&segment.out)?;
+        let expected: Vec<f64> = segment
+            .values
+            .chunks(columns)
+            .map(|row| row.iter().zip(&input).map(|(w, x)| w * x).sum())
+            .collect();
+        let scale = expected.iter().fold(1.0f64, |peak, v| peak.max(v.abs()));
+        for (row, (a, e)) in actual.iter().zip(&expected).enumerate() {
+            if !a.is_finite() || (f64::from(*a) - e).abs() > TOLERANCE * scale {
+                return Err(Error::invariant(format!(
+                    "normalized segment {s} ({} rows) row {row}: {a} vs {e}",
                     segment.rows
                 )));
             }

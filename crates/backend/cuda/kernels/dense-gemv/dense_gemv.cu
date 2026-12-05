@@ -66,18 +66,53 @@ __device__ __forceinline__ float dot8(uint4 packed, float4 low, float4 high, flo
     return sum;
 }
 
+// The input row a launch projects, optionally RMS-normalized (`inverse`, 1 when not) and then
+// scaled by `weight + offset` per value.
+struct Input {
+    const float* row;
+    float inverse;
+    const float* weight;
+    float offset;
+};
+
+// Four consecutive input values from column `c`, a multiple of four.
+__device__ __forceinline__ float4 load4(const Input& in, int c) {
+    float4 v = *reinterpret_cast<const float4*>(in.row + c);
+    v.x *= in.inverse;
+    v.y *= in.inverse;
+    v.z *= in.inverse;
+    v.w *= in.inverse;
+    if (in.weight != nullptr) {
+        const float4 w = *reinterpret_cast<const float4*>(in.weight + c);
+        v.x *= w.x + in.offset;
+        v.y *= w.y + in.offset;
+        v.z *= w.z + in.offset;
+        v.w *= w.w + in.offset;
+    }
+    return v;
+}
+
+// One input value at column `c`.
+__device__ __forceinline__ float load1(const Input& in, int c) {
+    float v = in.row[c] * in.inverse;
+    if (in.weight != nullptr) {
+        v *= in.weight[c] + in.offset;
+    }
+    return v;
+}
+
 // One BF16 output row: this warp's share of the columns, reduced over the warp.
 __device__ __forceinline__ float bf16_row(
-    const float* __restrict__ x, const __nv_bfloat16* weights, int columns, int row, int part,
-    int split, int lane) {
+    const Input& x, const __nv_bfloat16* weights, int columns, int row, int part, int split,
+    int lane) {
     const uint4* weight =
         reinterpret_cast<const uint4*>(weights + static_cast<int64_t>(row) * columns);
     const int vectors = columns / VECTOR;
     float sum = 0.0f;
 #pragma unroll 4
     for (int v = part * WARP + lane; v < vectors; v += split * WARP) {
-        const float4 low = *reinterpret_cast<const float4*>(x + v * VECTOR);
-        const float4 high = *reinterpret_cast<const float4*>(x + v * VECTOR + VECTOR / 2);
+        const float4 low = load4(x, v * VECTOR);
+        const float4 high = load4(x, v * VECTOR + VECTOR / 2);
         sum = dot8(__ldcs(weight + v), low, high, sum);
     }
 #pragma unroll
@@ -92,7 +127,7 @@ __device__ __forceinline__ float bf16_row(
 // round trip; the factors pass through this warp's slice of `staged`. Returns, on lane l, the sum
 // of row `tile_row(l)`; lanes l and l ^ 1 hold the same row.
 __device__ __forceinline__ float coded_tile(
-    const float* __restrict__ x, const uint8_t* codes, const float* factors, int columns,
+    const Input& x, const uint8_t* codes, const float* factors, int columns,
     int zero, int tile, int part, int split, int lane, float4* staged) {
     const int spans = columns / SPAN;
     float sum[TILE_ROWS];
@@ -106,13 +141,12 @@ __device__ __forceinline__ float coded_tile(
         const uint4* code = reinterpret_cast<const uint4*>(codes + tile_span * SPAN * TILE_ROWS);
         const float4* factor =
             reinterpret_cast<const float4*>(factors + tile_span * GROUPS * TILE_ROWS);
-        const float* input = x + span * SPAN;
         uint4 bytes[GROUPS];
         float xv[GROUPS];
 #pragma unroll
         for (int group = 0; group < GROUPS; ++group) {
             bytes[group] = __ldcs(code + group * GROUP + lane);
-            xv[group] = input[group * GROUP + lane];
+            xv[group] = load1(x, span * SPAN + group * GROUP + lane);
         }
         const float4 own = __ldcs(factor + lane);
         __syncwarp();
@@ -158,6 +192,10 @@ __device__ __forceinline__ int tile_row(int lane) {
 template <int SPLIT, bool CODED>
 __device__ __forceinline__ void project(
     const float* __restrict__ x,
+    int normalize,
+    float epsilon,
+    const float* __restrict__ norm_weight,
+    float norm_offset,
     int columns,
     int segments,
     int zero,
@@ -198,6 +236,33 @@ __device__ __forceinline__ void project(
         return;
     }
     const int warp = static_cast<int>(threadIdx.x) / WARP;
+    Input input{x, 1.0f, normalize != 0 ? norm_weight : nullptr, norm_offset};
+    if (normalize != 0) {
+        // Every CTA derives the row's RMS itself, so the norm needs no launch of its own.
+        // Unrolled so each thread requests all of its values before the first returns.
+        __shared__ float squares[WARPS];
+        const float4* source = reinterpret_cast<const float4*>(x);
+        float sum = 0.0f;
+#pragma unroll 8
+        for (int i = static_cast<int>(threadIdx.x); i < columns / 4; i += THREADS) {
+            const float4 v = source[i];
+            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o /= 2) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        }
+        if (threadIdx.x % WARP == 0) {
+            squares[warp] = sum;
+        }
+        __syncthreads();
+        float total = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            total += squares[w];
+        }
+        input.inverse = 1.0f / sqrtf(total / static_cast<float>(columns) + epsilon);
+    }
     const int lane = static_cast<int>(threadIdx.x) % WARP;
     const int part = warp % SPLIT;
     const int unit = block * UNITS_PER_BLOCK + warp / SPLIT;
@@ -210,12 +275,12 @@ __device__ __forceinline__ void project(
     if (live) {
         if constexpr (CODED) {
             sum = kind == CODED_STORAGE
-                      ? coded_tile(x, static_cast<const uint8_t*>(weight), factor, columns, zero,
+                      ? coded_tile(input, static_cast<const uint8_t*>(weight), factor, columns, zero,
                                    unit, part, SPLIT, lane, staged[warp])
-                      : bf16_row(x, static_cast<const __nv_bfloat16*>(weight), columns, unit,
+                      : bf16_row(input, static_cast<const __nv_bfloat16*>(weight), columns, unit,
                                  part, SPLIT, lane);
         } else {
-            sum = bf16_row(x, static_cast<const __nv_bfloat16*>(weight), columns, unit, part,
+            sum = bf16_row(input, static_cast<const __nv_bfloat16*>(weight), columns, unit, part,
                            SPLIT, lane);
         }
     }
@@ -246,11 +311,13 @@ __device__ __forceinline__ void project(
 
 }  // namespace
 
-// Every entry takes the input, its columns, the segment count and the code zero point, then per
+// Every entry takes the input row and its normalization (`normalize` 0 leaves it raw, 1 applies
+// the RMS norm with `norm_weight + norm_offset`), its columns, the segment count and the code zero point, then per
 // segment slot its storage code, weight (BF16 values or codes), factors (coded segments), output
 // and rows; unused slots pass zero rows and null pointers.
 #define DENSE_GEMV_PARAMETERS                                                                    \
-    const float *__restrict__ x, int columns, int segments, int zero, int k0, int k1, int k2,    \
+    const float *__restrict__ x, int normalize, float epsilon,                                   \
+        const float *__restrict__ norm_weight, float norm_offset, int columns, int segments, int zero, int k0, int k1, int k2,    \
         int k3, int k4, int k5, int k6, int k7, const void *w0, const void *w1, const void *w2,  \
         const void *w3, const void *w4, const void *w5, const void *w6, const void *w7,          \
         const float *f0, const float *f1, const float *f2, const float *f3, const float *f4,     \
@@ -265,7 +332,8 @@ __device__ __forceinline__ void project(
     const float* const factors[MAX_SEGMENTS] = {f0, f1, f2, f3, f4, f5, f6, f7};                 \
     float* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};                          \
     const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};                             \
-    project<SPLIT, CODED>(x, columns, segments, zero, storage, weights, factors, outs, rows);
+    project<SPLIT, CODED>(x, normalize, epsilon, norm_weight, norm_offset, columns, segments,      \
+                           zero, storage, weights, factors, outs, rows);
 
 // BF16-only launches.
 extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_s1(DENSE_GEMV_PARAMETERS) {
