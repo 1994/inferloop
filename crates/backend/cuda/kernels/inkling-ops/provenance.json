@@ -11,8 +11,8 @@
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "d7c2857ea4ea945f973db447c3a1c5ede946474f653ece10b1cac78346aba0e3",
-  "ptx_sha256": "f80b55fb6f0c712b53beb7bdbe16707ce9a82dc840dda8f4505adb091b9c5667",
+  "source_sha256": "f64938068f03dd807dcb2e094fb68e1cda0037b6d9c461381bf7d69bdd6ed866",
+  "ptx_sha256": "06a4f2e2609a680f8a1be7f9993e4e78fbaa7bb167469a75e7540293b76e2c6f",
   "numeric_evidence": "crates/backend/cuda/src/resident/inkling_ops_tests.rs against infer-reference-ops",
   "contract": "Block-residual decoder operators on F32 rows with F32 accumulation: softcap, subtraction, concatenation, unit RMS norm (one or two concatenated sources), gated update, per-head L2 clip with log-position gain, depth mix, residual short convolution (kernel 4, static or per-token taps), sigmoid routing, and paged attention with a hidden-state relative bias and sinks over F32/F16/FP8 caches"
 }

@@ -260,6 +260,7 @@
         "inkling_attention_fp8",
         "inkling_concat",
         "inkling_depth_mix",
+        "inkling_depth_mix_cluster",
         "inkling_gated_update",
         "inkling_head_clip",
         "inkling_short_conv",

@@ -29,6 +29,13 @@ const PTX: &str = include_str!("../../../cuda/kernels/inkling-ops/inkling-ops-sm
 const THREADS: u32 = 256;
 /// Values of each source one depth-mix thread keeps in registers (the entry's `MIX_VALUES`).
 const MIX_VALUES: usize = 8;
+/// CTAs of one clustered depth-mix row and the values each of their threads keeps (the
+/// entry's `MIX_CLUSTER` and `CLUSTER_VALUES`).
+const MIX_CLUSTER: usize = 8;
+const CLUSTER_VALUES: usize = 4;
+/// Rows up to which a depth mix spreads each row over a cluster: decode lanes. On RTX 5090 an
+/// Inkling 2 row (2304 values, up to eight sources) took about 4 us in one CTA.
+const CLUSTER_ROWS: usize = 16;
 /// One warp: the clip entry runs a warp per head.
 const WARP: u32 = 32;
 /// The widest block the row reductions take (32 warps, the kernels' shared capacity).
@@ -41,7 +48,8 @@ const LANE_ATTENTION_THREADS: u32 = 1024;
 /// (row, head); wider blocks would leave most groups idle on short prefixes.
 const PROMPT_ATTENTION_THREADS: u32 = 256;
 /// Every entry of the module.
-const ENTRIES: [&str; 14] = [
+const ENTRIES: [&str; 15] = [
+    "inkling_depth_mix_cluster",
     "inkling_split_columns",
     "inkling_softcap_glu",
     "inkling_gated_update",
@@ -551,14 +559,25 @@ impl BlockResidual for TileBlockResidual {
             Argument::F32(norm_epsilon),
             Argument::F32(offset),
         ]);
-        // Each thread keeps `MIX_VALUES` values of every source in registers.
-        let threads = row_threads(hidden.div_ceil(MIX_VALUES));
-        self.record(
-            recording,
-            "inkling_depth_mix",
-            (grid(out.len() / hidden, 1)?, threads),
-            arguments,
-        )
+        let rows = out.len() / hidden;
+        // A few decode rows spread each row over a cluster of CTAs; prompt chunks have enough
+        // rows to fill the device with one CTA per row. Each thread keeps its values of every
+        // source in registers.
+        let (name, blocks, threads) = if rows <= CLUSTER_ROWS {
+            let slice = hidden.div_ceil(MIX_CLUSTER);
+            (
+                "inkling_depth_mix_cluster",
+                rows * MIX_CLUSTER,
+                row_threads(slice.div_ceil(CLUSTER_VALUES)),
+            )
+        } else {
+            (
+                "inkling_depth_mix",
+                rows,
+                row_threads(hidden.div_ceil(MIX_VALUES)),
+            )
+        };
+        self.record(recording, name, (grid(blocks, 1)?, threads), arguments)
     }
 
     /// Residual short convolution of `rows` rows of `channels`, advancing the history.
