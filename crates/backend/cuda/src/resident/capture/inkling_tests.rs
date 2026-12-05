@@ -425,7 +425,7 @@ fn depth_mix_and_sigmoid_routing_match_the_references() -> Result<()> {
         bench
             .kernels
             .block_residual
-            .depth_mix(scope, buffer(&mixed)?, buffer(&q)?, &sources, 1e-6, None)
+            .depth_mix(scope, &[buffer(&mixed)?], buffer(&q)?, &sources, 1e-6, None)
             .map_err(error)?;
         bench
             .kernels
@@ -520,7 +520,7 @@ fn normed_depth_mix_and_wide_routing_match_the_references() -> Result<()> {
         kernels
             .depth_mix(
                 scope,
-                buffer(&normed)?,
+                &[buffer(&normed)?],
                 buffer(&q)?,
                 &sources,
                 1e-6,
@@ -602,7 +602,7 @@ fn depth_mix_over_prompt_rows_matches_the_reference() -> Result<()> {
         let sources: Vec<_> = uploaded.iter().map(buffer).collect::<Result<_>>()?;
         let kernels = &bench.kernels.block_residual;
         kernels
-            .depth_mix(scope, buffer(&mixed)?, buffer(&q)?, &sources, 1e-6, None)
+            .depth_mix(scope, &[buffer(&mixed)?], buffer(&q)?, &sources, 1e-6, None)
             .map_err(error)?;
         let norm = MixNorm {
             weight: buffer(&weight)?,
@@ -612,7 +612,7 @@ fn depth_mix_over_prompt_rows_matches_the_reference() -> Result<()> {
         kernels
             .depth_mix(
                 scope,
-                buffer(&normed)?,
+                &[buffer(&normed)?],
                 buffer(&q)?,
                 &sources,
                 1e-6,
@@ -647,6 +647,61 @@ fn depth_mix_over_prompt_rows_matches_the_reference() -> Result<()> {
             &expected,
             &format!("prompt normed mix row {row}"),
         )?;
+    }
+    Ok(())
+}
+
+/// Six queries of one depth mix, over decode rows (a cluster per row, four queries per launch) and
+/// over prompt rows (one launch per query).
+#[test]
+#[ignore = "requires a CUDA device"]
+fn multi_query_depth_mix_matches_the_reference() -> Result<()> {
+    let bench = Bench::new()?;
+    let (hidden, sources, queries) = (2312, 6, 6);
+    for rows in [2, 20] {
+        let query = values(queries * hidden, 90 + rows, 1.0);
+        let rows_of: Vec<Vec<f32>> = (0..sources)
+            .map(|s| values(rows * hidden, 91 + s, 1.5))
+            .collect();
+        let q = bench.f32s(query.clone())?;
+        let uploaded: Vec<_> = rows_of
+            .iter()
+            .map(|r| bench.f32s(r.clone()))
+            .collect::<Result<_>>()?;
+        let outs = (0..queries)
+            .map(|_| bench.f32s(vec![f32::NAN; rows * hidden]))
+            .collect::<Result<Vec<_>>>()?;
+        bench.run(|scope| {
+            let sources: Vec<_> = uploaded.iter().map(buffer).collect::<Result<_>>()?;
+            let targets: Vec<_> = outs.iter().map(buffer).collect::<Result<_>>()?;
+            bench
+                .kernels
+                .block_residual
+                .depth_mix(scope, &targets, buffer(&q)?, &sources, 1e-6, None)
+                .map_err(error)
+        })?;
+        let op = TensorOp::DepthMix {
+            queries,
+            hidden,
+            epsilon: 1e-6,
+        };
+        let actual = outs
+            .iter()
+            .map(|out| bench.read(out))
+            .collect::<Result<Vec<_>>>()?;
+        for row in 0..rows {
+            let span = row * hidden..(row + 1) * hidden;
+            let mut inputs: Vec<&[f32]> = vec![&query];
+            inputs.extend(rows_of.iter().map(|r| &r[span.clone()]));
+            let expected = reference_operation(&op, &inputs, None, 0, 0)?;
+            for (k, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                close(
+                    &actual[span.clone()],
+                    expected,
+                    &format!("{rows}-row mix query {k} row {row}"),
+                )?;
+            }
+        }
     }
     Ok(())
 }

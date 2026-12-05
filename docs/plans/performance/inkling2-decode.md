@@ -173,3 +173,7 @@ D3 续（2026-12-05）：attention 之前的小算子。recipe 把 k、v 两个�
 head clip；后端把相邻、互不读取的同类节点合成一次 launch：`inkling_head_clip` 一次最多 3 段，
 `inkling_short_conv` 一次最多 2 段（只在 capture 持有状态的单路 capture 里合并卷积；slot capture 的每路
 状态不在它手里，只合并 clip）。每层少 3 次 launch：HF TPOT 7.15 → 6.99 ms，GGUF 7.38 → 7.31 ms。
+
+D3 续（2026-12-05）：多 query 的 depth mix（循环层的 message 一次 4 个及以上 query、global 层 q/k/v 三个）原来
+每个 query 一次 launch、各读一遍 source。decode 的 cluster kernel 现在一次读 source、最多算 4 个 query 的
+mix（更多 query 按 4 个一组），prompt chunk 仍逐个 query。HF TPOT 6.99 → 6.88 ms，GGUF 7.30 → 7.24 ms。

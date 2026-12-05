@@ -6,7 +6,7 @@
 use super::shaped::StateTensor;
 use super::{
     arena::SlotMemory,
-    buffers::{buffer, kv_cache, region},
+    buffers::{buffer, kv_cache},
     capture::{Capture, CaptureMode, error},
 };
 use crate::constants::KV_BLOCK_TOKENS;
@@ -18,9 +18,6 @@ use infer_cuda_kernels::contract::{
 };
 use infer_ir::{DataflowGraph, RouteScoring, TensorNode, TensorOp};
 use std::mem::discriminant;
-
-/// Bytes of one F32 value, to address a row inside a stacked weight.
-const F32_BYTES: u64 = 4;
 
 impl<'a> Capture<'a> {
     fn block_residual(&self) -> &dyn BlockResidual {
@@ -97,16 +94,18 @@ impl<'a> Capture<'a> {
             TensorOp::HeadClip { .. } => {
                 kernels.head_clip(self.scope, &[self.head_clip_of(node, out)?])
             }
-            TensorOp::DepthMix {
-                hidden, epsilon, ..
-            } => {
-                let weights = input(0)?;
-                let offset = u64::try_from(part * hidden).map_err(error)? * F32_BYTES;
-                let query = region(weights.address() + offset, hidden);
+            // The first part records every query's mix in one launch; the others are done.
+            TensorOp::DepthMix { .. } if part > 0 => Ok(()),
+            TensorOp::DepthMix { epsilon, .. } => {
+                let outs = node
+                    .outputs
+                    .iter()
+                    .map(|id| self.input_buffer(*id))
+                    .collect::<Result<Vec<_>>>()?;
                 let sources = (1..node.inputs.len())
                     .map(input)
                     .collect::<Result<Vec<_>>>()?;
-                kernels.depth_mix(self.scope, out, query, &sources, epsilon, None)
+                kernels.depth_mix(self.scope, &outs, input(0)?, &sources, epsilon, None)
             }
             _ => return Err(error("not a block-residual operator")),
         }
@@ -165,7 +164,7 @@ impl<'a> Capture<'a> {
         let out = self.input_buffer(norm.outputs[0])?;
         let query = self.input_buffer(mix.inputs[0])?;
         self.block_residual()
-            .depth_mix(self.scope, out, query, &sources, *epsilon, Some(normed))
+            .depth_mix(self.scope, &[out], query, &sources, *epsilon, Some(normed))
             .map_err(error)?;
         Ok(PAIR)
     }
