@@ -1,14 +1,9 @@
 //! GGUF adapters, keyed by the name a file declares, so the GGUF platform never names a family.
-use crate::providers::dflash2::gguf::DFLASH2;
-use crate::providers::embedding_gemma2::gguf::GEMMA_EMBEDDING2;
-use crate::providers::embedding_gemma2::gguf_vision::GEMMA4_VISION;
-use crate::providers::inkling::gguf::INKLING2_LOOP;
-use crate::providers::qwen::gguf::{QWEN3VL, QWEN3VL_MERGER, QWEN35};
 use crate::storage::gguf::{GgufArchitecture, GgufProjector};
 use infer_core::{Error, Result};
 
 /// The text architectures (`general.architecture`) and mmproj projectors (`clip.projector_type`)
-/// one registry reads.
+/// one [`ModelRegistry`](crate::ModelRegistry) reads.
 #[derive(Default)]
 pub struct GgufAdapters {
     architectures: Vec<&'static dyn GgufArchitecture>,
@@ -16,30 +11,23 @@ pub struct GgufAdapters {
 }
 
 impl GgufAdapters {
-    /// The adapters compiled into this crate.
+    /// Whether a text architecture adapter for `name` is already registered.
     #[must_use]
-    pub fn builtin() -> Self {
-        Self {
-            architectures: vec![
-                &QWEN3VL,
-                &QWEN35,
-                &DFLASH2,
-                &INKLING2_LOOP,
-                &GEMMA_EMBEDDING2,
-            ],
-            projectors: vec![&QWEN3VL_MERGER, &GEMMA4_VISION],
-        }
+    pub fn contains_architecture(&self, name: &str) -> bool {
+        self.architectures.iter().any(|known| known.name() == name)
+    }
+
+    /// Whether an mmproj projector adapter for `name` is already registered.
+    #[must_use]
+    pub fn contains_projector(&self, name: &str) -> bool {
+        self.projectors.iter().any(|known| known.name() == name)
     }
 
     /// Add a text architecture.
     /// # Errors
     /// Rejects a name another adapter already reads.
     pub fn register_architecture(&mut self, adapter: &'static dyn GgufArchitecture) -> Result<()> {
-        if self
-            .architectures
-            .iter()
-            .any(|known| known.name() == adapter.name())
-        {
+        if self.contains_architecture(adapter.name()) {
             return Err(Error::invalid(format!(
                 "GGUF architecture {} is already registered",
                 adapter.name()
@@ -53,11 +41,7 @@ impl GgufAdapters {
     /// # Errors
     /// Rejects a name another adapter already reads.
     pub fn register_projector(&mut self, adapter: &'static dyn GgufProjector) -> Result<()> {
-        if self
-            .projectors
-            .iter()
-            .any(|known| known.name() == adapter.name())
-        {
+        if self.contains_projector(adapter.name()) {
             return Err(Error::invalid(format!(
                 "GGUF projector {} is already registered",
                 adapter.name()
@@ -65,6 +49,16 @@ impl GgufAdapters {
         }
         self.projectors.push(adapter);
         Ok(())
+    }
+
+    /// Push a text architecture validated ahead of time during atomic family registration.
+    pub(crate) fn push_architecture_checked(&mut self, adapter: &'static dyn GgufArchitecture) {
+        self.architectures.push(adapter);
+    }
+
+    /// Push an mmproj projector validated ahead of time during atomic family registration.
+    pub(crate) fn push_projector_checked(&mut self, adapter: &'static dyn GgufProjector) {
+        self.projectors.push(adapter);
     }
 
     /// The adapter for a `general.architecture` value.
@@ -100,7 +94,7 @@ fn unknown<'a>(kind: &str, name: &str, known: impl Iterator<Item = &'a str>) -> 
     let known: Vec<_> = known.collect();
     Error::unsupported(format!(
         "GGUF {kind} {name} has no adapter (known: {}); implement the GGUF adapter trait and \
-         register it",
+         expose it from ModelFamily",
         known.join(", ")
     ))
 }

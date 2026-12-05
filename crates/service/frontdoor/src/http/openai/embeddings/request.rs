@@ -115,7 +115,10 @@ impl EmbeddingRequest {
     /// # Errors
     /// Rejects empty inputs, zero dimensions, mutually exclusive `input`/`messages`, or batches
     /// exceeding [`MAX_EMBEDDING_INPUTS`].
-    pub(super) fn validate(self) -> Result<(ValidatedRequest, PreparedInputs)> {
+    pub(super) fn validate(
+        self,
+        default_pooling: Pooling,
+    ) -> Result<(ValidatedRequest, PreparedInputs)> {
         if self.dimensions == Some(0) {
             return Err(Error::invalid("dimensions must be positive"));
         }
@@ -161,7 +164,7 @@ impl EmbeddingRequest {
             dimensions: self.dimensions,
             encoding_format: self.encoding_format.unwrap_or_default(),
             normalize: self.normalize.unwrap_or(true),
-            pooling: self.pooling.map_or(Pooling::Mean, Pooling::from),
+            pooling: self.pooling.map_or(default_pooling, Pooling::from),
             user: self.user,
         };
         Ok((validated, inputs))

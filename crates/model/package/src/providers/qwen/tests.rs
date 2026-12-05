@@ -83,6 +83,7 @@ fn qwen3_vl_configuration_imports_with_its_image_encoder() -> Result<()> {
     Ok(())
 }
 use super::*;
+use infer_ir::StateKind;
 use infer_model_input::vision::slots;
 use infer_model_input::{placeholders, require_encoder};
 #[test]

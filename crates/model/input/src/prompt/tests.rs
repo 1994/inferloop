@@ -38,6 +38,7 @@ fn multimodal_stub() -> ImportedModel {
         tied_embeddings: true,
         media_features: 0,
         embedding_dim: None,
+        default_pooling: None,
         topology: None,
     };
     let mut imported = ImportedModel::new(model, 0);

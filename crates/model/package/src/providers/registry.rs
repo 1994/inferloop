@@ -1,12 +1,15 @@
 //! Architecture to provider resolution, so opening a package never names a model family.
-use crate::providers::embedding_gemma2::EmbeddingGemma2Provider;
+use crate::providers::dflash2::gguf::DFLASH2;
+use crate::providers::family::ModelFamily;
+use crate::providers::gemma::GemmaProvider;
 use crate::providers::gguf::GgufAdapters;
 use crate::providers::inkling::InklingProvider;
-use crate::providers::llama::LlamaProvider;
+use crate::providers::mlx::MlxAdapters;
 use crate::providers::qwen::QwenProvider;
 use infer_core::{Error, Result};
 use infer_spi::{ModelProvider, ProviderMetadata};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 /// Architecture hints of one Hugging Face configuration, including a nested text backbone. Every
@@ -44,15 +47,17 @@ fn push_unique(output: &mut Vec<String>, name: &str) {
     }
 }
 
-/// Model providers available to one process, keyed by the architecture names they claim.
+/// Model families available to one process, keyed by architecture and container format names.
 ///
-/// A registry is data: the composition root decides which providers exist. [`ModelRegistry::builtin`]
-/// carries the families compiled into this crate, and [`ModelRegistry::register`] adds another one
-/// without touching core dispatch.
+/// A registry is data: the composition root decides which families exist. [`ModelRegistry::builtin`]
+/// carries the families compiled into this crate, and [`ModelRegistry::register_family`] adds
+/// another family — together with its optional GGUF and MLX adapters — in one atomic step without
+/// touching core dispatch.
 #[derive(Default)]
 pub struct ModelRegistry {
     providers: Vec<Arc<dyn ModelProvider>>,
     gguf: GgufAdapters,
+    mlx: MlxAdapters,
 }
 
 impl ModelRegistry {
@@ -61,19 +66,32 @@ impl ModelRegistry {
         Self::default()
     }
 
-    /// Registry with the providers compiled into this crate.
+    /// Registry with the model families compiled into this crate.
+    ///
+    /// Every built-in family owns its own IR import and optional format adapters (GGUF/MLX) via
+    /// [`ModelFamily`]. `DFLASH2` is additionally installed as a standalone speculative draft GGUF
+    /// adapter.
     #[must_use]
     pub fn builtin() -> Self {
         let mut registry = Self::new();
-        // The built-in list is fixed at compile time, so it cannot conflict with itself.
-        registry.providers.push(Arc::new(QwenProvider));
-        registry.providers.push(Arc::new(LlamaProvider));
-        registry.providers.push(Arc::new(InklingProvider));
-        registry.providers.push(Arc::new(EmbeddingGemma2Provider));
-        {
-            registry.gguf = GgufAdapters::builtin();
+        for family in builtin_families() {
+            registry.push_family_unchecked(family);
         }
+        registry.gguf.push_architecture_checked(&DFLASH2);
         registry
+    }
+
+    /// Checked constructor mirroring [`Self::builtin`] for verifying zero conflicts among built-ins.
+    ///
+    /// # Errors
+    /// Returns an invalid-input error if any built-in family or format adapter collides.
+    pub fn try_builtin() -> Result<Self> {
+        let mut registry = Self::new();
+        for family in builtin_families() {
+            registry.register_family(family)?;
+        }
+        registry.gguf.register_architecture(&DFLASH2)?;
+        Ok(registry)
     }
 
     /// The GGUF adapters this registry reads files with.
@@ -82,26 +100,67 @@ impl ModelRegistry {
         &self.gguf
     }
 
-    /// Add GGUF adapters, as [`Self::register`] adds a provider.
+    /// Add GGUF adapters directly (for standalone draft architectures outside a full family).
     pub const fn gguf_mut(&mut self) -> &mut GgufAdapters {
         &mut self.gguf
     }
 
-    /// Add one provider after the built-ins.
+    /// The MLX adapters this registry reads checkpoints with.
+    #[must_use]
+    pub const fn mlx(&self) -> &MlxAdapters {
+        &self.mlx
+    }
+
+    /// Add MLX adapters directly.
+    pub const fn mlx_mut(&mut self) -> &mut MlxAdapters {
+        &mut self.mlx
+    }
+
+    /// Register a complete [`ModelFamily`]: its [`ModelProvider`] plus all optional GGUF and MLX
+    /// format adapters it declares.
+    ///
+    /// Validation is staged before mutating the registry so a conflict leaves existing registrations
+    /// untouched.
+    ///
+    /// # Errors
+    /// Rejects invalid metadata, an empty architecture list, or any duplicate HF, GGUF, or MLX name.
+    pub fn register_family(&mut self, family: Arc<dyn ModelFamily>) -> Result<()> {
+        self.validate_provider(family.as_ref())?;
+        self.validate_family_adapters(family.as_ref())?;
+        self.push_family_unchecked(family);
+        Ok(())
+    }
+
+    /// Add an HF-only [`ModelProvider`] without GGUF or MLX format adapters.
+    ///
+    /// Prefer [`Self::register_family`] for families that ship additional checkpoint formats.
     ///
     /// # Errors
     /// Rejects invalid metadata, a provider that claims no architecture, or an architecture that
     /// another registered provider already claims.
     pub fn register(&mut self, provider: Arc<dyn ModelProvider>) -> Result<()> {
+        self.validate_provider(provider.as_ref())?;
+        self.providers.push(provider);
+        Ok(())
+    }
+
+    fn validate_provider(&self, provider: &dyn ModelProvider) -> Result<()> {
         provider.metadata().validate()?;
         if provider.architectures().is_empty() {
             return Err(Error::invalid("model provider claims no architecture"));
         }
-        for claimed in provider.architectures() {
+        let mut seen = BTreeSet::new();
+        for &claimed in provider.architectures() {
+            if !seen.insert(claimed) {
+                return Err(Error::invalid(format!(
+                    "model provider {} lists duplicate architecture {claimed}",
+                    provider.metadata().name
+                )));
+            }
             if let Some(existing) = self
                 .providers
                 .iter()
-                .find(|registered| registered.architectures().contains(claimed))
+                .find(|registered| registered.architectures().contains(&claimed))
             {
                 return Err(Error::invalid(format!(
                     "model architecture {claimed} is already provided by {}",
@@ -109,8 +168,51 @@ impl ModelRegistry {
                 )));
             }
         }
-        self.providers.push(provider);
         Ok(())
+    }
+
+    fn validate_family_adapters(&self, family: &dyn ModelFamily) -> Result<()> {
+        let mut seen_gguf = BTreeSet::new();
+        for adapter in family.gguf_architectures() {
+            let name = adapter.name();
+            if !seen_gguf.insert(name) || self.gguf.contains_architecture(name) {
+                return Err(Error::invalid(format!(
+                    "GGUF architecture {name} is already registered"
+                )));
+            }
+        }
+        let mut seen_proj = BTreeSet::new();
+        for adapter in family.gguf_projectors() {
+            let name = adapter.name();
+            if !seen_proj.insert(name) || self.gguf.contains_projector(name) {
+                return Err(Error::invalid(format!(
+                    "GGUF projector {name} is already registered"
+                )));
+            }
+        }
+        let mut seen_mlx = BTreeSet::new();
+        for adapter in family.mlx_architectures() {
+            let name = adapter.model_type();
+            if !seen_mlx.insert(name) || self.mlx.contains(name) {
+                return Err(Error::invalid(format!(
+                    "MLX architecture {name} is already registered"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn push_family_unchecked(&mut self, family: Arc<dyn ModelFamily>) {
+        for &adapter in family.gguf_architectures() {
+            self.gguf.push_architecture_checked(adapter);
+        }
+        for &adapter in family.gguf_projectors() {
+            self.gguf.push_projector_checked(adapter);
+        }
+        for &adapter in family.mlx_architectures() {
+            self.mlx.push_checked(adapter);
+        }
+        self.providers.push(family);
     }
 
     /// Provider that claims one of the configuration's architecture hints.
@@ -133,7 +235,7 @@ impl ModelRegistry {
             .ok_or_else(|| {
                 Error::unsupported(format!(
                     "no model provider for architecture {names:?}; implement \
-                     infer_spi::ModelProvider and register it"
+                     infer_models::ModelFamily and register it"
                 ))
             })
     }
@@ -148,10 +250,18 @@ impl ModelRegistry {
     }
 }
 
-/// Process-wide registry with the built-in providers.
+fn builtin_families() -> Vec<Arc<dyn ModelFamily>> {
+    vec![
+        Arc::new(QwenProvider),
+        Arc::new(InklingProvider),
+        Arc::new(GemmaProvider),
+    ]
+}
+
+/// Process-wide registry with the built-in model families.
 ///
-/// Callers that add a model build their own [`ModelRegistry`] and open with
-/// `QuantizedPackage::open_with` or `ModelPackage::open_with`.
+/// Callers that add a model build their own [`ModelRegistry`] via [`ModelRegistry::register_family`]
+/// and open with `QuantizedPackage::open_with` or `ModelPackage::open_with`.
 #[must_use]
 pub fn default_registry() -> &'static ModelRegistry {
     static REGISTRY: OnceLock<ModelRegistry> = OnceLock::new();

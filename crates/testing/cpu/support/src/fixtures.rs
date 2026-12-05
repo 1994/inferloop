@@ -40,6 +40,7 @@ pub fn model(id: ModelId) -> ModelIr {
         vocab_size: 32,
         hidden_size: HIDDEN,
         embedding_dim: None,
+        default_pooling: None,
         max_sequence: 128,
         mixers: vec![
             Mixer::Attention {

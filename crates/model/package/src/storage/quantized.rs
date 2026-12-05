@@ -1,6 +1,5 @@
 //! Validated native storage bindings for mixed FP8/NVFP4 packages.
 use crate::constants::CONFIG_MAX_BYTES;
-use crate::providers::mlx::mlx_architecture;
 use crate::storage::gguf::GgufPackage;
 use crate::storage::mlx::MlxQuantization;
 use crate::storage::source::TensorFiles;
@@ -337,7 +336,7 @@ impl QuantizedPackage {
             let model_type = value["model_type"]
                 .as_str()
                 .ok_or_else(|| Error::invalid("MLX config lacks model_type"))?;
-            let adapter = mlx_architecture(model_type)?;
+            let adapter = registry.mlx().architecture(model_type)?;
             let provider = registry.resolve(config)?;
             let imported = provider.import(id, config)?;
             let graph = provider.graph(&imported.model)?;

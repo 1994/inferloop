@@ -1,207 +1,235 @@
-# 新增模型（ModelProvider 接入指南）
+# 新增模型家族接入指南（ModelFamily + 正交 ModelSpec）
 
-本文说明如何在不修改核心分派的前提下接入一个新的模型家族。对应 vLLM 的 [Adding a Model](https://docs.vllm.ai/en/v0.6.5/models/adding_model.html)：vLLM 用 `@register_model` 把模型类登记进 `ModelRegistry`，再按 `config.architectures` 解析；这里用 `infer_spi::ModelProvider` 加 `infer_models::ModelRegistry` 实现同一件事，差别是 Rust 的注册必须在编译期由组合根显式完成。
+本文说明如何在不修改 `runtime`、`scheduler`、`frontdoor`、`compiler` 或后端调度代码的前提下，接入一个新的模型系列（及其全部衍生品：生成、混合、多模态、向量编码、重排）。
 
-相关文件：
+核心设计原则：**一个系列一个 `ModelFamily` 入口 + 三组完全正交的能力轴**。
+
+- **唯一注册入口（`ModelFamily`）**：按模型系列组织（如 `providers/qwen/` 统一承接 Qwen3 / Qwen3.5 / Qwen4 / Qwen-VL / Qwen-Embedding，`providers/gemma/` 统一承接 Gemma / EmbeddingGemma），在 `ModelRegistry` 注册**这一处**即自动挂齐 HF/Safetensors、GGUF（含 mmproj）与 MLX 适配。
+- **骨架与任务头正交（`ModelSpec`）**：**掩码与状态方向**（`ModelSpec::causal` vs `ModelSpec::bidirectional`）与 **任务头**（`.with_language_model` / `.with_embedding` / `.with_head(Head::Rank)`）完全解耦，既覆盖“因果生成”“双向向量”，也原生覆盖“因果无 `lm_head` 向量”（如 `Qwen3-Embedding`、`Qwen3-VL-Embedding`）。
+- **格式与硬件解耦**：模型侧只声明“我认识哪些权重格式”（可选能力，不实现即不支持）；某个硬件后端能不能跑该格式由 `BackendProvider::formats()` 决定（例如 `MetalBackend::FORMATS` 包含 `Mlx`，`CudaBackend::FORMATS` 不包含 `Mlx`，CUDA 加载 MLX 会在开包前直接拒绝）。
+
+相关代码位置：
 
 | 内容 | 位置 |
 |---|---|
-| 扩展契约 | [crates/foundation/spi/src/model.rs](../../crates/foundation/spi/src/model.rs) |
-| 注册表 | [crates/model/package/src/providers/registry.rs](../../crates/model/package/src/providers/registry.rs) |
-| 参考实现（Qwen） | [crates/model/package/src/providers/qwen/mod.rs](../../crates/model/package/src/providers/qwen/mod.rs) |
-| 包与权重绑定 | [crates/model/package/src/storage/package.rs](../../crates/model/package/src/storage/package.rs) |
+| 核心扩展契约（`ModelProvider` / `ImportedModel`） | [crates/foundation/spi/src/model.rs](../../crates/foundation/spi/src/model.rs) |
+| 统一家族入口（`ModelFamily`） | [crates/model/package/src/providers/family.rs](../../crates/model/package/src/providers/family.rs) |
+| 正交模型规格 Builder（`ModelSpec`） | [crates/model/package/src/providers/spec.rs](../../crates/model/package/src/providers/spec.rs) |
+| 统一注册表（`ModelRegistry`） | [crates/model/package/src/providers/registry.rs](../../crates/model/package/src/providers/registry.rs) |
+| Qwen 系列参考（Decoder / Hybrid / VL / Qwen3-Embedding / GGUF / MLX） | [crates/model/package/src/providers/qwen/mod.rs](../../crates/model/package/src/providers/qwen/mod.rs) |
+| Gemma 系列参考（双向 PLE Encoder / Gemma4 Vision / GGUF） | [crates/model/package/src/providers/gemma.rs](../../crates/model/package/src/providers/gemma.rs) |
+| Inkling 系列参考（循环 `BlockResidual` 拓扑 / 自定义状态 / GGUF） | [crates/model/package/src/providers/inkling.rs](../../crates/model/package/src/providers/inkling.rs) |
+| 执行图配方（`decoder` / `encoder` / `block_residual`） | [crates/model/recipes/src/lib.rs](../../crates/model/recipes/src/lib.rs) |
+| 模型输入准备（Tokenizer / Chat / Tool / Image / Video） | [crates/model/input/src/lib.rs](../../crates/model/input/src/lib.rs) |
 
-## 1. 契约
+---
 
-`ModelProvider` 需要提供以下信息：
+## 1. 正交能力矩阵：一个系列内的全部衍生品如何落位
 
-| 方法 | 作用 |
-|---|---|
-| `metadata()` | provider 身份、名字与 SPI 版本；注册时校验 |
-| `architectures()` | 认领的 HF `architectures` 或 `model_type` 字符串 |
-| `import(id, config)` | 把 `config.json` 导入为 `ImportedModel`——家族配置与能力声明 |
-| `graph(model)` | 生成模型的执行图：算子顺序、连接、权重槽与状态访问 |
-| `draft_graph(model)` | 可选的草稿模型及其执行图；默认明确返回 unsupported |
-| 权重命名 | `weight_prefixes()` / `anchor_slot()` / `weight_source()`，默认值适用于标准 `model.` 前缀的 decoder |
+| 轴 | 选项 | API | 平台自动提供 / 强制校验 |
+|---|---|---|---|
+| **轴 1：骨架（必选）** | 因果 Decoder / Hybrid | `ModelSpec::causal(id, geometry)` | 按 `Mixer` 自动推导 `Decoder`/`Hybrid` 及每层 `AttentionKv`/`LinearAttention`/`Conv` 状态（特殊拓扑可用 `.with_state(...)` 覆盖） |
+| **轴 1：骨架（必选）** | 双向 Encoder | `ModelSpec::bidirectional(id, geometry)` | 强制 `BackboneKind::Encoder`、无 KV 状态、禁止 `tied_embeddings` |
+| **轴 2：任务头（至少选一项，可组合）** | 文本生成（有 `lm_head`） | `.with_language_model(tied_embeddings)` | 挂 `Head::LanguageModel`；`decoder::lower` 绑定 `lm_head.weight`（或复用 `embed_tokens`） |
+| **轴 2：任务头（至少选一项，可组合）** | 向量编码（Embedding） | `.with_embedding(embedding_dim, default_pooling)` | 挂 `Head::Embedding` 并把 `default_pooling`（如因果模型 `Pooling::Last`、双向模型 `Pooling::Mean`）直通 `/v1/embeddings`；不含 `LanguageModel` 时 `decoder::lower` 自动省去 `lm_head` |
+| **轴 2：任务头（至少选一项，可组合）** | 重排 / 决策 | `.with_head(Head::Rank)` / `.with_head(Head::Decision)` | `NativeWorkloads` 按 `ModelIr.heads` 自动接管规划与打分 |
+| **轴 3：增强能力（可选）** | 多模态视觉/视频 | `.with_modality_plan(plan)` 或 `.with_ple_encoder(topo)` | 自动登记 `ModelIr.modalities`、累加 `media_features`、并在 `.build()` 校验编码器几何 |
+| **轴 3：增强能力（可选）** | 推测解码草稿头 | `.with_speculation(DraftHead { .. })` + `draft_graph()` | `draft_layers` 与 `speculation` 锁步同步，防止漂移 |
+| **轴 3：增强能力（可选）** | 精度偏好 / 设备要求 / 采样预设 | `.with_precision(...)` / `.with_requirements(...)` / `generation_policy()` | 加载期按设备能力自动解析精度；采样按「包默认 → 家族模式 → 请求覆盖」三层解析 |
+| **权重格式（可选能力）** | HF Safetensors（默认）/ GGUF / MLX | `ModelFamily::gguf_architectures()` / `gguf_projectors()` / `mlx_architectures()` | 一次注册全部自动并入 `ModelRegistry`；硬件执行由 `BackendProvider::formats()` 独立门控 |
 
-`ImportedModel` 的字段就是定制清单，默认值即"无定制"：
+典型衍生品映射一目了然：
 
-| 字段 | 表达什么 | 谁消费 |
-|---|---|---|
-| `model: ModelIr` | 语义：mixer、state、位置编码、模态列表 | compiler、所有 backend |
-| `draft_layers` | 草稿层数（0 关闭推测） | 加载期校验 |
-| `requirements: CapabilityRequirements` | 需要的设备能力（compute dtype、CUDA graphs/TMA/clusters） | `DeviceCapabilities::require` |
-| `precision: PrecisionPolicy` | 存储/计算策略，如 `Preferred([nvfp4, bf16])` | 加载器按 `supports_compute` 解析 |
-| `speculation: Option<DraftHead>` | 草稿头前缀、层数、融合投影与 norm 槽位 | CUDA draft 绑定 |
-| `modalities: Vec<ModalityPlan>` | 非文本模态与占位 token | 上报与门禁 |
+| 模型衍生品 | 骨架 | 任务头 | 执行配方 |
+|---|---|---|---|
+| **Qwen3 / Qwen3.5 / Qwen4 / Qwen-VL** | `ModelSpec::causal` | `.with_language_model(tied)`（+ `.with_modality_plan`） | `decoder::lower` |
+| **Qwen3-Embedding (`Qwen3Model`)** | `ModelSpec::causal` | `.with_embedding(None, Pooling::Last)`（无 `lm_head`） | `decoder::lower` |
+| **EmbeddingGemma 2** | `ModelSpec::bidirectional` | `.with_ple_encoder(topo).with_embedding(Some(dim), Pooling::Mean)` | `encoder::lower` |
+| **Inkling 2** | `ModelSpec::causal` | `.with_language_model(false).with_topology(BlockResidual)` | `block_residual::lower` |
 
-provider 必须 `Send + Sync`：注册表是进程级共享的。`graph` 未实现时加载失败，不会自动使用默认 decoder。模型配方不依赖后端；编译器只接收已生成的图，runtime 通过 `BackendProvider::execution_graph` 取得绑定图。后端需要支持图中的算子和状态语义，否则在加载或编译期明确拒绝。
+---
 
-## 2. 实现 provider
+## 2. 范例：在一个系列内同时接入生成 + 向量衍生品
 
-以一个新家族 `acme` 为例：
+新建 `crates/model/package/src/providers/acme.rs`（系列较大时建 `providers/acme/mod.rs`）：
 
 ```rust
+use crate::providers::family::ModelFamily;
+use crate::providers::spec::{BackboneGeometry, ModelSpec};
 use infer_core::{Error, ModelId, ProviderId, Result};
-use infer_ir::{BackboneKind, FeedForward, Head, Mixer, ModelIr, Modality, PositionSpec};
+use infer_ir::{DataflowGraph, FeedForward, Mixer, ModelIr, Pooling, PositionSpec, Rotary};
+use infer_model_recipes::decoder::lower;
 use infer_spi::{ImportedModel, ModelProvider, ProviderMetadata, SPI_VERSION};
 use serde::Deserialize;
+use std::num::NonZeroU64;
 
-pub struct AcmeProvider;
+const PROVIDER: ProviderId = ProviderId::from_nonzero(match NonZeroU64::new(5) {
+    Some(id) => id,
+    None => NonZeroU64::MIN,
+});
 
 #[derive(Deserialize)]
 struct AcmeConfig {
+    #[serde(default)]
+    architectures: Vec<String>,
     hidden_size: usize,
     vocab_size: usize,
     num_hidden_layers: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    intermediate_size: usize,
     max_position_embeddings: usize,
     rms_norm_eps: f32,
+    #[serde(default)]
+    tie_word_embeddings: bool,
 }
 
-impl ModelProvider for AcmeProvider {
-    fn graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
-        // 仅在该家族确实采用这份 decoder 配方时复用；其他拓扑在本 provider 中构造。
-        infer_model_recipes::decoder::lower(model)
-    }
+pub struct AcmeProvider;
 
+impl ModelProvider for AcmeProvider {
     fn metadata(&self) -> ProviderMetadata {
         ProviderMetadata {
-            id: ProviderId::new(2).unwrap_or(ProviderId::ONE),
+            id: PROVIDER,
             name: "acme-hf-config".into(),
             spi_version: SPI_VERSION,
         }
     }
 
     fn architectures(&self) -> &'static [&'static str] {
-        // HF `architectures` 与 `model_type` 都要列，配置里出现哪一个都能命中。
-        &["acme", "AcmeForCausalLM"]
+        // 同一系列下的生成版与向量版由同一个 Family 统一认领，内部按 `architectures` 分流。
+        &["acme", "AcmeForCausalLM", "AcmeModel"]
     }
 
     fn import(&self, id: ModelId, config: &[u8]) -> Result<ImportedModel> {
-        let config: AcmeConfig =
+        let cfg: AcmeConfig =
             serde_json::from_slice(config).map_err(|e| Error::invalid(e.to_string()))?;
-        let hidden = config.hidden_size;
-        let head_dim = 128;
-        let mixers = (0..config.num_hidden_layers)
-            .map(|_| Mixer::Attention {
-                query_heads: hidden / head_dim,
-                kv_heads: hidden / head_dim,
-                head_dim,
+        let mixers = vec![
+            Mixer::Attention {
+                query_heads: cfg.num_attention_heads,
+                kv_heads: cfg.num_key_value_heads,
+                head_dim: cfg.head_dim,
                 sliding_window: None,
                 output_gate: false,
                 qk_norm: true,
-            })
-            .collect();
-        let model = ModelIr {
-            id,
-            backbone: BackboneKind::Decoder,
-            vocab_size: config.vocab_size,
-            hidden_size: hidden,
-            max_sequence: config.max_position_embeddings,
+            };
+            cfg.num_hidden_layers
+        ];
+        let geometry = BackboneGeometry {
+            vocab_size: cfg.vocab_size,
+            hidden_size: cfg.hidden_size,
+            max_sequence: cfg.max_position_embeddings,
             mixers,
             feed_forward: FeedForward::Dense {
-                intermediate: 4 * hidden,
+                intermediate: cfg.intermediate_size,
             },
-            position: PositionSpec {
+            position: PositionSpec::Rotary(Rotary {
                 rope_theta: 10_000.0,
                 rotary_fraction: 1.0,
-                multimodal_sections: vec![],
+                multimodal_sections: Vec::new(),
                 interleaved: false,
-            },
-            norm_epsilon: config.rms_norm_eps,
-            norm_weight_offset: 0.0,
-            heads: vec![Head::LanguageModel],
-            modalities: vec![Modality::Text],
-            state: vec![],
-            tied_embeddings: false,
+            }),
+            norm_epsilon: cfg.rms_norm_eps,
         };
-        // 维度、范围与 owner 由 IR 统一校验，不要在这里另写一套。
-        model.validate()?;
-        Ok(ImportedModel::new(model, 0))
+        // 共享骨架解析，仅按衍生品类型挂载不同任务头：
+        let spec = ModelSpec::causal(id, geometry);
+        if cfg.architectures.iter().any(|a| a == "AcmeModel") {
+            // 因果向量模型：无 lm_head，/v1/embeddings 默认走 Pooling::Last
+            spec.with_embedding(None, Pooling::Last).build()
+        } else {
+            // 自回归生成模型：挂 Head::LanguageModel 与 lm_head
+            spec.with_language_model(cfg.tie_word_embeddings).build()
+        }
+    }
+
+    fn graph(&self, model: &ModelIr) -> Result<DataflowGraph> {
+        // `decoder::lower` 会自动根据 `model.heads` 决定是否绑定 `lm_head.weight`。
+        lower(model)
+    }
+}
+
+// 仅支持 HF Safetensors 时空实现即可；要支持 GGUF / MLX 就覆盖对应方法返回 adapter。
+impl ModelFamily for AcmeProvider {}
+```
+
+双向编码器（如 `EmbeddingGemma 2`）的写法完全对称，把起点换成 `ModelSpec::bidirectional(id, geometry)` 并在 `graph()` 调用 `infer_model_recipes::encoder::lower(model)`，参考 [gemma.rs](../../crates/model/package/src/providers/gemma.rs)。
+
+---
+
+## 3. 可选格式能力：挂接 GGUF 与 MLX
+
+权重格式适配直接挂在同一个 `ModelFamily` 上，不再修改任何全局数组：
+
+```rust
+impl ModelFamily for AcmeProvider {
+    fn gguf_architectures(&self) -> &'static [&'static dyn GgufArchitecture] {
+        const ADAPTERS: &[&dyn GgufArchitecture] = &[&gguf::ACME_GGUF];
+        ADAPTERS
+    }
+
+    fn gguf_projectors(&self) -> &'static [&'static dyn GgufProjector] {
+        const PROJECTORS: &[&dyn GgufProjector] = &[&gguf::ACME_VISION];
+        PROJECTORS
+    }
+
+    fn mlx_architectures(&self) -> &'static [&'static dyn MlxArchitecture] {
+        const ADAPTERS: &[&dyn MlxArchitecture] = &[&mlx::ACME_MLX];
+        ADAPTERS
     }
 }
 ```
 
-Qwen 的 `QwenProvider` 是完整参考：它解析 `text_config`、hybrid `layer_types`、RoPE 与 vision，并覆盖 `weight_prefixes()`（`model.language_model.`）和 `weight_source()`（`lm_head.weight` 不在骨干前缀下）。
+- 声明支持 GGUF 时，编译器强制完整实现 `GgufArchitecture`（`name` / `config` / `tensor` / `validate`）；
+- 声明支持 MLX 时，编译器强制完整实现 `MlxArchitecture`（`model_type` / `stored_name` / `transform`）；
+- 平台兼容性由后端的 `BackendProvider::formats()` 独立门控：例如 CUDA 未声明 `CheckpointFormat::Mlx`，即使家族挂了 `MlxArchitecture`，在 CUDA 上打开 MLX 包也会在加载前显式返回 `Unsupported`，无需给模型层写平台条件编译。
 
-## 3. 权重命名
+---
 
-通用包层不假设任何 HF 命名：
+## 4. 注册（唯一一处）
 
-- `weight_prefixes()`：候选前缀，从最具体到最宽；`anchor_slot()`（默认 `embed_tokens.weight`）在哪个前缀下存在，就用哪个前缀。
-- `weight_source(slot, prefix)`：把图里的 canonical slot 变成 HF 张量名；默认 `format!("{prefix}{slot}")`。
-
-共享 head、`lm_head` 根位置、`language_model` 嵌套都在这里表达，而不是回到 `bind_weights`。草稿头（MTP）不在命名钩子里，而是 `ImportedModel.speculation` 的 `prefix` + `FusionPlan{projection, norms}`：CUDA 侧据此拼接槽位，不再硬编码 `mtp.fc.weight`。
-
-## 3.5 一份声明：以 omni 家族为例
-
-接入一个 omni 模型时，唯一要改的地方就是它的 `import`：
+- **内置家族**：在 [registry.rs](../../crates/model/package/src/providers/registry.rs) 的 `builtin_families()` 里追加 `Arc::new(AcmeProvider)`，HF、GGUF、MLX 一次全部注册。
+- **外部/自定义组合根**：
 
 ```rust
-fn import(&self, id: ModelId, config: &[u8]) -> Result<ImportedModel> {
-    let config: OmniConfig = serde_json::from_slice(config)?;
-    let mut imported = ImportedModel::new(omni_ir(id, &config)?, config.mtp_layers);
-    imported.requirements = CapabilityRequirements {
-        compute_dtypes: vec![DType::Bf16],
-        ..Default::default()
-    };
-    // Blackwell 用原生 FP4，其他卡解码成 BF16；模型只声明偏好，不认架构名。
-    imported.precision = PrecisionPolicy::Preferred(vec![
-        PrecisionPlan::nvfp4_block(),
-        PrecisionPlan::bf16(),
-    ]);
-    imported.speculation = (config.mtp_layers > 0).then(|| DraftHead {
-        prefix: "mtp.".into(),
-        layers: config.mtp_layers,
-        fusion: Some(FusionPlan {
-            projection: "fc.weight".into(),
-            norms: ["pre_fc_norm_embedding.weight".into(), "pre_fc_norm_hidden.weight".into()],
-        }),
-    });
-    // 有 audio_token_id 就多一个模态，引擎不需要认识"omni"这个词。
-    imported.modalities = modality_placeholders(&config);
-    Ok(imported)
-}
-```
-
-`infer-models` 的注册表测试 `an_omni_family_converges_every_customization_into_one_import` 就是这条路径：注册 → 按 `architectures` 解析 → 断言模态、草稿头、能力需求与精度解析，全程没有改核心代码。
-
-## 4. 注册
-
-注册在组合根完成。内置列表是 `ModelRegistry::builtin()`：
-
-```rust
-use std::sync::Arc;
 use infer_core::ModelId;
 use infer_models::{ModelPackage, ModelRegistry, QuantizedPackage};
+use std::sync::Arc;
 
 let mut registry = ModelRegistry::builtin();
-registry.register(Arc::new(AcmeProvider))?;
+registry.register_family(Arc::new(AcmeProvider))?;
 let package = ModelPackage::open_with(&registry, root, ModelId::ONE)?;
 let quantized = QuantizedPackage::open_with(&registry, root, ModelId::ONE)?;
 ```
 
-`ModelPackage::open` / `QuantizedPackage::open` 走 `default_registry()`，因此新增家族需要走 `open_with`（或把 provider 并入内置列表）。注册失败的两类原因：
+`register_family` 先校验全部 HF/GGUF/MLX 名称冲突再写入，冲突时原子回滚不污染已有注册项。
 
-- `InvalidInput`：重复认领同一架构，或 provider 声明了空架构列表；
-- `Unsupported`：配置里没有任何已注册架构，报错会列出解析到的架构名并指向 `infer_spi::ModelProvider`。
+---
 
-## 5. 验证
+## 5. 权重命名与输入扩展
 
-1. **导入单测**（不需要权重）：用 `examples/` 下的 `config.json` 调 `import()`，断言层数、`hidden_size`、`state` 与 `modalities`。
-2. **注册表测试**：在 [registry.rs](../../crates/model/package/src/providers/registry.rs) 的测试模块里覆盖认领、嵌套 `text_config`、重复注册与未知架构。
+- **HF 权重命名**：通用包层不假设前缀，由 `ModelProvider` 的 4 个钩子声明：`weight_prefixes()`、`anchor_slot()`、`weight_source(slot, prefix)`、`padded_rows(slot)`。
+- **输入准备与工具方言**：新的 chat 模板行为、工具方言或视觉预处理器扩展在轻量 crate [crates/model/input](../../crates/model/input/src/lib.rs)；`frontdoor` 通过 `infer-model-input` 消费模型无关接口，禁止在 HTTP 层写具体模型分支（由 `tools/check/layout.py` 强制门禁）。
+
+---
+
+## 6. 验证清单
+
+1. **导入与图构建单测**（无需权重）：验证每个衍生品变体（生成 / 向量 / 多模态）产出的 `BackboneKind`、`heads`、`default_pooling()`、`state`、`modalities` 与 `graph()` 权重槽；验证非法或未建模配置返回 `InvalidInput`/`Unsupported`。
+2. **注册表完整性测试**：`ModelRegistry::try_builtin()` 必须零冲突通过，覆盖 `resolve`、GGUF 与 MLX 路由。
 3. **元数据预检**：
    ```sh
    cargo run -p infer-cli -- inspect-model --config path/to/config.json --index path/to/model.safetensors.index.json
    cargo run -p infer-cli -- inspect-package --package path/to/package
    ```
-   两个命令现在都先经注册表解析，未注册的家族在读取权重之前就会失败。
-4. **真机加载**：按 [模型执行](model-execution.md) 与对应 backend 的验证流程运行；CUDA 端使用 `cuda-loaded-model-check` / `cuda-provider-check`，见 [CUDA 后端说明](../../crates/backend/cuda/README.md)。
+4. **门禁与真机验收**：
+   - 运行 `make check-tools` 与 `make check-rust`（更新 `tools/check/test-inventory.json`）；
+   - 按 [模型执行](model-execution.md) 与 [硬件与模型调优指南](tuning-new-hardware-and-models.md) 完成 Metal / CUDA 真机数值与性能验收。
 
-## 6. 边界
+---
 
-- 只认领你能导入的架构；`architectures()` 是静态字符串列表，没有通配。重叠由注册期拒绝，而不是运行期随机选择。
-- 配置字段一律按可选处理：导出器常把未设置字段写成 `null`（注册表的 hints 解析已如此）。
-- provider 不拥有设备内存与 kernel；它只产出 IR、声明与命名映射。设备分配仍在 backend，编译仍在 `infer-compiler`。
-- `modalities` 既用于上报与门禁，也驱动真实执行：CUDA 后端按声明绑定视觉塔（`LoadedModel::vision`），图像经预处理、塔编码与占位符合并进入 resident 路径。未声明的模态、缺失的占位符、占位符与编码数量/位置不匹配、编码宽度不符都会返回 `Unsupported`/`InvalidInput`，不会静默按纯文本运行；视频复用同一视觉塔，由 `VideoProcessor` 完成抽帧与时间 patch；音频编码器仍是缺口。
-- 动态加载（C ABI/WASM）与从独立 crate 分发模型属于后续工作，见 [ADR-0003](../adr/0003-model-providers.md)、[能力边界](../architecture/backends.md)。
+## 7. 边界与约束
+
+- 只认领能完整导入和执行的架构；`architectures()` 为静态列表，不支持通配，重叠在注册期拒绝。
+- 配置字段默认按可选/`null` 处理，避免被不同导出器的空字段打断。
+- provider 不持有设备内存、不编排调度、不直接依赖具体后端；后端按 IR 能力、形状和 `BackendFormats` 自主选择 kernel，不支持的算子或格式必须显式报错。
+- 动态加载（C ABI/WASM）与独立分发属于后续工作，见 [ADR-0003](../adr/0003-model-providers.md) 与 [Backend 能力与扩展](../architecture/backends.md)。

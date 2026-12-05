@@ -61,19 +61,14 @@ CASES = {
     "f16": Geometry(512, 4, 2, 128, 1536, 2, "F16"),
     "f32": Geometry(512, 4, 2, 128, 1536, 2, "F32"),
     "head-48": Geometry(192, 4, 2, 48, 576, 2),
-    "head-96": Geometry(384, 4, 2, 96, 1152, 2),
+    "head-96": Geometry(384, 4, 2, 96, 1152, 2, twin=True),
     "head-100": Geometry(400, 4, 2, 100, 1200, 2),
-    # A second family: no query/key norms, through the Llama provider only.
-    "llama-control": Geometry(512, 4, 2, 128, 1536, 2, family="llama"),
-    "llama-64": Geometry(256, 4, 2, 64, 768, 2, family="llama"),
-    "llama-untied": Geometry(512, 4, 2, 128, 1536, 2, family="llama", tied=False),
-    "llama-96": Geometry(384, 4, 2, 96, 1152, 2, family="llama", twin=True),
+    "qwen3-untied": Geometry(512, 4, 2, 128, 1536, 2, tied=False),
     "hidden-384": Geometry(384, 4, 2, 128, 1152, 2),
 }
 # Configuration each family's provider claims the checkpoint by.
 FAMILIES = {
     "qwen3": {"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]},
-    "llama": {"model_type": "llama", "architectures": ["LlamaForCausalLM"]},
 }
 
 

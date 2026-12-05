@@ -35,6 +35,7 @@ fn omni_model(id: ModelId) -> ModelIr {
         vocab_size: 8,
         hidden_size: 4,
         embedding_dim: None,
+        default_pooling: None,
         max_sequence: 8,
         mixers: vec![Mixer::Attention {
             query_heads: 1,
@@ -169,7 +170,7 @@ fn unknown_architecture_names_the_extension_point() {
     let Err(error) = registry.resolve(br#"{"model_type":"not-a-real-family"}"#) else {
         panic!("unknown architecture must not resolve");
     };
-    assert!(error.to_string().contains("ModelProvider"), "{error}");
+    assert!(error.to_string().contains("ModelFamily"), "{error}");
 }
 
 #[test]

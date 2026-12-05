@@ -93,7 +93,8 @@ pub(super) async fn embed(
     headers: HeaderMap,
     request: EmbeddingRequest,
 ) -> ApiResult<EmbeddingResponse> {
-    let (validated, inputs) = request.validate()?;
+    let served = state.handle.served();
+    let (validated, inputs) = request.validate(served.default_pooling)?;
     tracing::debug!(
         target: "infer::openai",
         model = validated.model.as_str(),
@@ -101,7 +102,6 @@ pub(super) async fn embed(
         user = ?validated.user,
         "embedding request"
     );
-    let served = state.handle.served();
     if validated.model != served.model_name {
         return Err(Error::new(ErrorCode::NotFound, "model is not served; see /v1/models").into());
     }
