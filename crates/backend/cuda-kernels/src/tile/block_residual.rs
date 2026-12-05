@@ -11,7 +11,8 @@ use crate::contract::attention::KvBuffers;
 use crate::contract::block_residual::{
     AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, HeadClip,
     MAX_DEPTH_HIDDEN, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_CLIPS, MAX_HEAD_DIM,
-    MAX_SHORT_CONVS, MixNorm, Positions, Rows, SHORT_CONV_TAPS, ShortConv, ShortConvOperands,
+    MAX_MIX_QUERIES, MAX_SHORT_CONVS, MixNorm, Positions, Rows, SHORT_CONV_TAPS, ShortConv,
+    ShortConvOperands,
 };
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::recording::{Foreign, Recording};
@@ -48,6 +49,9 @@ const CLUSTER_ATTENTION_THREADS: u32 = 256;
 /// Threads of one attention block over a prompt chunk, which already launches a block per
 /// (row, head); wider blocks would leave most groups idle on short prefixes.
 const PROMPT_ATTENTION_THREADS: u32 = 256;
+/// Depth-mix entry parameters after the sources: their count, the row width, epsilon and the
+/// norm's weight, epsilon and offset.
+const DEPTH_MIX_TAIL: usize = 6;
 /// Entry parameters of one head clip slot: output, input, scale, heads, dim, threshold, gain
 /// flag, alpha and floor.
 const HEAD_CLIP_ARGUMENTS: usize = 9;
@@ -638,65 +642,91 @@ impl BlockResidual for TileBlockResidual {
     fn depth_mix(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
+        outs: &[Buffer<'_, f32>],
         query: Buffer<'_, f32>,
         sources: &[Buffer<'_, f32>],
         epsilon: f32,
         norm: Option<MixNorm<'_>>,
     ) -> Result<()> {
-        let hidden = query.len();
+        let queries = outs.len();
+        let hidden = query.len() / queries.max(1);
+        let Some(&first) = outs.first() else {
+            return Err(Error::invalid("depth mix without outputs"));
+        };
         if hidden == 0
             || hidden > MAX_DEPTH_HIDDEN
+            || query.len() != queries * hidden
+            || (norm.is_some() && queries > 1)
             || norm.is_some_and(|norm| norm.weight.len() != hidden)
             || sources.is_empty()
             || sources.len() > MAX_DEPTH_SOURCES
-            || !out.len().is_multiple_of(hidden)
-            || sources.iter().any(|source| source.len() != out.len())
+            || !first.len().is_multiple_of(hidden)
+            || outs.iter().any(|out| out.len() != first.len())
+            || sources.iter().any(|source| source.len() != first.len())
         {
             return Err(Error::invalid("depth mix operands"));
         }
-        recording.retain(out);
         recording.retain(query);
-        let mut arguments = vec![Argument::buffer(out), Argument::buffer(query)];
+        let mut tail = Vec::with_capacity(MAX_DEPTH_SOURCES + DEPTH_MIX_TAIL);
         for slot in 0..MAX_DEPTH_SOURCES {
-            arguments.push(Argument::Address(sources.get(slot).map_or(0, |source| {
+            tail.push(Argument::Address(sources.get(slot).map_or(0, |source| {
                 recording.retain(*source);
                 source.address()
             })));
         }
-        arguments.extend([
-            Argument::I32(index(sources.len())?),
-            Argument::I32(index(hidden)?),
-            Argument::F32(epsilon),
-        ]);
         let (weight, norm_epsilon, offset) = norm.map_or((0, 0.0, 0.0), |norm| {
             recording.retain(norm.weight);
             (norm.weight.address(), norm.epsilon, norm.offset)
         });
-        arguments.extend([
+        tail.extend([
+            Argument::I32(index(sources.len())?),
+            Argument::I32(index(hidden)?),
+            Argument::F32(epsilon),
             Argument::Address(weight),
             Argument::F32(norm_epsilon),
             Argument::F32(offset),
         ]);
-        let rows = out.len() / hidden;
-        // A few decode rows spread each row over a cluster of CTAs; prompt chunks have enough
-        // rows to fill the device with one CTA per row. Each thread keeps its values of every
-        // source in registers.
-        let (name, blocks, threads) = if rows <= CLUSTER_ROWS {
-            let slice = hidden.div_ceil(MIX_CLUSTER);
-            (
-                "inkling_depth_mix_cluster",
-                rows * MIX_CLUSTER,
-                row_threads(slice.div_ceil(CLUSTER_VALUES)),
-            )
-        } else {
-            (
+        for out in outs {
+            recording.retain(*out);
+        }
+        let rows = first.len() / hidden;
+        // A few decode rows spread each row over a cluster of CTAs and mix every query in one
+        // launch; prompt chunks have enough rows to fill the device with one CTA per row and
+        // launch one query at a time. Each thread keeps its values of every source in registers.
+        if rows <= CLUSTER_ROWS {
+            let threads = row_threads(hidden.div_ceil(MIX_CLUSTER).div_ceil(CLUSTER_VALUES));
+            for (chunk, group) in outs.chunks(MAX_MIX_QUERIES).enumerate() {
+                let first_query = chunk * MAX_MIX_QUERIES;
+                let mut arguments: Vec<Argument> = (0..MAX_MIX_QUERIES)
+                    .map(|q| Argument::Address(group.get(q).map_or(0, |out| out.address())))
+                    .collect();
+                arguments.push(Argument::I32(index(group.len())?));
+                let rows_of_queries = first_query * hidden..(first_query + group.len()) * hidden;
+                arguments.push(Argument::buffer(query.slice(rows_of_queries)?));
+                arguments.extend(tail.iter().copied());
+                self.record(
+                    recording,
+                    "inkling_depth_mix_cluster",
+                    (grid(rows * MIX_CLUSTER, 1)?, threads),
+                    arguments,
+                )?;
+            }
+            return Ok(());
+        }
+        for (q, out) in outs.iter().enumerate() {
+            let mut arguments = vec![
+                Argument::buffer(*out),
+                Argument::buffer(query.slice(q * hidden..(q + 1) * hidden)?),
+            ];
+            arguments.extend(tail.iter().copied());
+            self.record(
+                recording,
                 "inkling_depth_mix",
-                rows,
-                row_threads(hidden.div_ceil(MIX_VALUES)),
-            )
-        };
-        self.record(recording, name, (grid(blocks, 1)?, threads), arguments)
+                (grid(rows, 1)?, row_threads(hidden.div_ceil(MIX_VALUES))),
+                arguments,
+            )?;
+        }
+        Ok(())
     }
 
     fn short_conv(

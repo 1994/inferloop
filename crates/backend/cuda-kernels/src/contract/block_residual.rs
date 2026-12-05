@@ -22,6 +22,9 @@ pub const MAX_SHORT_CONVS: usize = 2;
 pub const MAX_EXTENT: usize = 2048;
 /// Experts of one routing row: the entry runs one thread per expert.
 pub const MAX_EXPERTS: usize = 1024;
+/// Queries one decode depth-mix launch reads its sources for: a looped layer's four message
+/// queries.
+pub const MAX_MIX_QUERIES: usize = 4;
 /// Widest row the depth-mix entry keeps in registers: eight values per thread of 1024.
 pub const MAX_DEPTH_HIDDEN: usize = 8192;
 /// Largest head dimension the attention entry keeps in one warp's registers.
@@ -268,16 +271,17 @@ pub trait BlockResidual: Send + Sync {
         Err(unsupported("BlockResidual::head_clip"))
     }
 
-    /// One query's mix of `sources` (each `[rows, hidden]`, scaled to unit RMS) into `out`; with
-    /// `norm`, the RMS norm of each mixed row instead of the mix itself. `out` may alias a
-    /// source.
+    /// The mixes of `sources` (each `[rows, hidden]`, scaled to unit RMS) by each query (`query`
+    /// holds their rows back to back) into `outs`, in query order, a few decode rows reading the
+    /// sources once per [`MAX_MIX_QUERIES`] queries; with `norm` and one query, the RMS norm of
+    /// each mixed row instead of the mix itself. An output may alias a source.
     /// # Errors
-    /// Rejects more sources than the entry takes, rows wider than [`MAX_DEPTH_HIDDEN`], or
-    /// extents that disagree.
+    /// Rejects more sources than the entry takes, a norm over several queries, rows wider than
+    /// [`MAX_DEPTH_HIDDEN`], or extents that disagree.
     fn depth_mix(
         &self,
         _recording: &Recording<'_>,
-        _out: Buffer<'_, f32>,
+        _outs: &[Buffer<'_, f32>],
         _query: Buffer<'_, f32>,
         _sources: &[Buffer<'_, f32>],
         _epsilon: f32,
