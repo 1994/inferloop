@@ -25,9 +25,12 @@ constexpr float MASKED = -1.0e30f;
 constexpr float NO_EXPERT = -1.0f;
 // Static shared capacities; the host refuses larger geometries.
 constexpr int MAX_EXTENT = 2048;
+// Experts of one routing row: one thread each.
 constexpr int MAX_EXPERTS = 1024;
 // Depth-mix sources; the entry takes one pointer per source.
 constexpr int MAX_SOURCES = 8;
+// Values of each source one depth-mix thread keeps in registers.
+constexpr int MIX_VALUES = 8;
 constexpr int MAX_HEAD_DIM = 256;
 // Attention launches up to MAX_ATTENTION_THREADS per (row, head), a multiple of 2 * KEY_LANES:
 // groups of KEY_LANES lanes share one key.
@@ -391,11 +394,13 @@ __global__ void inkling_head_clip(
     }
 }
 
-// One block per row: sources s (up to MAX_SOURCES) scaled to unit RMS, softmax over
-// q . n_s / sqrt(H), out = sum_s p_s n_s. `query` is one query row of `hidden` values.
-//
-// One pass accumulates every source's square sum and query dot, and a single block reduction
-// combines all 2 * sources partials, so the block synchronizes twice instead of per source.
+// One query's mix of up to eight sources per row: score_s = <q, rms_unit(s)> / sqrt(hidden),
+// softmax over the sources, out = sum_s weight_s * rms_unit(s). One block per row; each thread
+// keeps its values of every source in registers (at most MIX_VALUES per source, coalesced at
+// stride blockDim.x), so the sources are read once. With `norm_weight` the block also applies
+// the RMS norm that follows the mix, out = mix / rms(mix) * (norm_weight + norm_offset), and
+// never stores the mix itself. A block reads all of its row before it writes, so `out` may
+// alias a source row.
 __global__ void inkling_depth_mix(
     float* out,
     const float* query,
@@ -409,53 +414,60 @@ __global__ void inkling_depth_mix(
     const float* s7,
     int sources,
     int hidden,
-    float epsilon) {
+    float epsilon,
+    const float* norm_weight,
+    float norm_epsilon,
+    float norm_offset) {
     __shared__ float partial[2 * MAX_SOURCES][WARP];
     __shared__ float weight[MAX_SOURCES];
+    __shared__ float squares[WARP];
     const float* source[MAX_SOURCES] = {s0, s1, s2, s3, s4, s5, s6, s7};
     const int64_t offset = static_cast<int64_t>(blockIdx.x) * hidden;
-    float square[MAX_SOURCES];
-    float dot[MAX_SOURCES];
+    const int stride = static_cast<int>(blockDim.x);
+    float q[MIX_VALUES];
+    float value[MAX_SOURCES][MIX_VALUES];
 #pragma unroll
-    for (int s = 0; s < MAX_SOURCES; ++s) {
-        square[s] = 0.0f;
-        dot[s] = 0.0f;
-    }
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        const float q = query[i];
+    for (int e = 0; e < MIX_VALUES; ++e) {
+        const int i = static_cast<int>(threadIdx.x) + e * stride;
+        q[e] = i < hidden ? query[i] : 0.0f;
 #pragma unroll
         for (int s = 0; s < MAX_SOURCES; ++s) {
-            if (s < sources) {
-                const float value = source[s][offset + i];
-                square[s] += value * value;
-                dot[s] += q * value;
-            }
+            value[s][e] = s < sources && i < hidden ? source[s][offset + i] : 0.0f;
         }
     }
     const int lane = threadIdx.x % WARP;
     const int warp = threadIdx.x / WARP;
 #pragma unroll
     for (int s = 0; s < MAX_SOURCES; ++s) {
-        const float squares = warp_sum(square[s]);
-        const float dots = warp_sum(dot[s]);
-        if (lane == 0) {
-            partial[2 * s][warp] = squares;
-            partial[2 * s + 1][warp] = dots;
+        float square = 0.0f;
+        float dot = 0.0f;
+#pragma unroll
+        for (int e = 0; e < MIX_VALUES; ++e) {
+            square += value[s][e] * value[s][e];
+            dot += q[e] * value[s][e];
+        }
+        if (s < sources) {
+            square = warp_sum(square);
+            dot = warp_sum(dot);
+            if (lane == 0) {
+                partial[2 * s][warp] = square;
+                partial[2 * s + 1][warp] = dot;
+            }
         }
     }
     __syncthreads();
     // Warp 0 finishes the reduction and the softmax; lane l < sources owns source l.
     if (warp == 0) {
         const int warps = blockDim.x / WARP;
-        float squares = 0.0f;
-        float dots = 0.0f;
+        float total_square = 0.0f;
+        float total_dot = 0.0f;
         for (int w = 0; w < warps; ++w) {
-            squares += lane < sources ? partial[2 * lane][w] : 0.0f;
-            dots += lane < sources ? partial[2 * lane + 1][w] : 0.0f;
+            total_square += lane < sources ? partial[2 * lane][w] : 0.0f;
+            total_dot += lane < sources ? partial[2 * lane + 1][w] : 0.0f;
         }
-        const float inverse = rsqrtf(squares / static_cast<float>(hidden) + epsilon);
+        const float inverse = rsqrtf(total_square / static_cast<float>(hidden) + epsilon);
         const float score = lane < sources
-                                ? dots * inverse * rsqrtf(static_cast<float>(hidden))
+                                ? total_dot * inverse * rsqrtf(static_cast<float>(hidden))
                                 : MASKED;
         float maximum = score;
         for (int o = WARP / 2; o > 0; o /= 2) {
@@ -468,12 +480,39 @@ __global__ void inkling_depth_mix(
         }
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        float value = 0.0f;
-        for (int s = 0; s < sources; ++s) {
-            value += weight[s] * source[s][offset + i];
+    float mix[MIX_VALUES];
+    float mixed_square = 0.0f;
+#pragma unroll
+    for (int e = 0; e < MIX_VALUES; ++e) {
+        mix[e] = 0.0f;
+#pragma unroll
+        for (int s = 0; s < MAX_SOURCES; ++s) {
+            if (s < sources) {
+                mix[e] += weight[s] * value[s][e];
+            }
         }
-        out[offset + i] = value;
+        mixed_square += mix[e] * mix[e];
+    }
+    float scale = 1.0f;
+    if (norm_weight != nullptr) {
+        mixed_square = warp_sum(mixed_square);
+        if (lane == 0) {
+            squares[warp] = mixed_square;
+        }
+        __syncthreads();
+        float total = 0.0f;
+        for (int w = 0; w < static_cast<int>(blockDim.x / WARP); ++w) {
+            total += squares[w];
+        }
+        scale = sqrtf(total / static_cast<float>(hidden) + norm_epsilon);
+    }
+#pragma unroll
+    for (int e = 0; e < MIX_VALUES; ++e) {
+        const int i = static_cast<int>(threadIdx.x) + e * stride;
+        if (i < hidden) {
+            out[offset + i] =
+                norm_weight == nullptr ? mix[e] : mix[e] / scale * (norm_weight[i] + norm_offset);
+        }
     }
 }
 
@@ -557,9 +596,11 @@ __global__ void inkling_short_conv(
     h2[c] = newest;
 }
 
-// One block per row: sigmoid scores, the `active` experts with the largest score + bias (ties to
-// the lower id), weighted by their uncorrected scores, renormalized when `normalize`, times
-// `scale`. Output row: `active` ids (as floats) then `active` weights.
+// Sigmoid expert routing, one block per row and one thread per expert: scores sigmoid(logit),
+// choice by score + bias, top `active` with ties to the lower index, weights the chosen scores
+// (normalized by their sum in rank order when `normalize`) times `scale`. Writes `active` expert
+// indices then their weights. Each expert counts the experts that beat it, so its rank is its
+// output slot and the selection takes one pass with no serial rounds.
 __global__ void inkling_sigmoid_route(
     float* out,
     const float* logits,
@@ -570,69 +611,45 @@ __global__ void inkling_sigmoid_route(
     float scale,
     const int* metadata,
     int rule) {
-    __shared__ float scores[MAX_EXPERTS];
     __shared__ float chosen[MAX_EXPERTS];
-    __shared__ float best_value[WARP];
-    __shared__ int best_index[WARP];
-    __shared__ float total;
+    __shared__ float picked[MAX_EXPERTS];
+    const int e = static_cast<int>(threadIdx.x);
     const float* row = logits + static_cast<int64_t>(blockIdx.x) * experts;
     float* target = out + static_cast<int64_t>(blockIdx.x) * active * 2;
     // A row that is not a real token (prompt padding, an idle lane) routes to no expert with no
     // weight, so expert-major projections skip it. The test is uniform across the block.
     if (metadata != nullptr && row_position(metadata, rule, static_cast<int>(blockIdx.x)) < 0) {
-        for (int k = threadIdx.x; k < active; k += blockDim.x) {
+        for (int k = e; k < active; k += blockDim.x) {
             target[k] = NO_EXPERT;
             target[active + k] = 0.0f;
         }
         return;
     }
-    for (int e = threadIdx.x; e < experts; e += blockDim.x) {
-        scores[e] = sigmoid(row[e]);
-        chosen[e] = scores[e] + bias[e];
-    }
-    if (threadIdx.x == 0) {
-        total = 0.0f;
+    const bool live = e < experts;
+    const float score = live ? sigmoid(row[e]) : 0.0f;
+    const float mine = live ? score + bias[e] : -INFINITY;
+    if (live) {
+        chosen[e] = mine;
     }
     __syncthreads();
-    for (int k = 0; k < active; ++k) {
-        float value = MASKED;
-        int index = experts;
-        for (int e = threadIdx.x; e < experts; e += blockDim.x) {
-            if (chosen[e] > value || (chosen[e] == value && e < index)) {
-                value = chosen[e];
-                index = e;
-            }
-        }
-        for (int offset = WARP / 2; offset > 0; offset /= 2) {
-            const float other = __shfl_xor_sync(0xffffffffu, value, offset);
-            const int other_index = __shfl_xor_sync(0xffffffffu, index, offset);
-            if (other > value || (other == value && other_index < index)) {
-                value = other;
-                index = other_index;
-            }
-        }
-        if (threadIdx.x % WARP == 0) {
-            best_value[threadIdx.x / WARP] = value;
-            best_index[threadIdx.x / WARP] = index;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            for (int w = 1; w < static_cast<int>(blockDim.x / WARP); ++w) {
-                if (best_value[w] > value || (best_value[w] == value && best_index[w] < index)) {
-                    value = best_value[w];
-                    index = best_index[w];
-                }
-            }
-            target[k] = static_cast<float>(index);
-            target[active + k] = scores[index];
-            total += scores[index];
-            chosen[index] = -INFINITY;
-        }
-        __syncthreads();
+    int rank = 0;
+#pragma unroll 8
+    for (int f = 0; f < experts; ++f) {
+        const float other = chosen[f];
+        rank += other > mine || (other == mine && f < e) ? 1 : 0;
     }
-    if (threadIdx.x < active) {
+    if (live && rank < active) {
+        target[rank] = static_cast<float>(e);
+        picked[rank] = score;
+    }
+    __syncthreads();
+    if (e < active) {
+        float total = 0.0f;
+        for (int k = 0; k < active; ++k) {
+            total += picked[k];
+        }
         const float denominator = normalize ? total + NORMALIZE_EPSILON : 1.0f;
-        target[active + threadIdx.x] = target[active + threadIdx.x] / denominator * scale;
+        target[active + e] = picked[e] / denominator * scale;
     }
 }
 

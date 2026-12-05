@@ -13,9 +13,9 @@ use crate::constants::KV_BLOCK_TOKENS;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBuffers, AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS,
-    KvCache, LogGain, Positions, PrefillAppendPlan, Rows, ShortConvOperands,
+    KvCache, LogGain, MixNorm, Positions, PrefillAppendPlan, Rows, ShortConvOperands,
 };
-use infer_ir::{RouteScoring, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, RouteScoring, TensorNode, TensorOp};
 
 /// Bytes of one F32 value, to address a row inside a stacked weight.
 const F32_BYTES: u64 = 4;
@@ -119,11 +119,68 @@ impl<'a> Capture<'a> {
                 let sources = (1..node.inputs.len())
                     .map(input)
                     .collect::<Result<Vec<_>>>()?;
-                kernels.depth_mix(self.scope, out, query, &sources, epsilon)
+                kernels.depth_mix(self.scope, out, query, &sources, epsilon, None)
             }
             _ => return Err(error("not a block-residual operator")),
         }
         .map_err(error)
+    }
+
+    /// Record a one-query depth mix and the RMS norm of the whole row that is its only consumer
+    /// as one launch, which never stores the mix; return how many nodes it recorded, zero when
+    /// the nodes at `index` are not such a pair.
+    /// # Errors
+    /// Returns a missing activation slot or a rejected launch.
+    pub(super) fn record_normed_mix(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+        const PAIR: usize = 2;
+        let (Some(mix), Some(norm)) = (graph.nodes.get(index), graph.nodes.get(index + 1)) else {
+            return Ok(0);
+        };
+        let (
+            TensorOp::DepthMix {
+                queries: 1,
+                hidden,
+                epsilon,
+            },
+            TensorOp::Norm {
+                epsilon: norm_epsilon,
+                offset,
+                head_dim,
+            },
+        ) = (&mix.op, &norm.op)
+        else {
+            return Ok(0);
+        };
+        let &[mixed] = mix.outputs.as_slice() else {
+            return Ok(0);
+        };
+        let only_reader = graph
+            .lifetimes
+            .iter()
+            .any(|lifetime| lifetime.tensor == mixed && lifetime.last_node == index + 1);
+        if self.mode != CaptureMode::Flat
+            || head_dim != hidden
+            || norm.inputs.first() != Some(&mixed)
+            || !only_reader
+        {
+            return Ok(0);
+        }
+        let sources = mix.inputs[1..]
+            .iter()
+            .map(|id| self.input_buffer(*id))
+            .collect::<Result<Vec<_>>>()?;
+        let weight = self.input_buffer(norm.inputs[1])?;
+        let normed = MixNorm {
+            weight,
+            epsilon: *norm_epsilon,
+            offset: *offset,
+        };
+        let out = self.input_buffer(norm.outputs[0])?;
+        let query = self.input_buffer(mix.inputs[0])?;
+        self.block_residual()
+            .depth_mix(self.scope, out, query, &sources, *epsilon, Some(normed))
+            .map_err(error)?;
+        Ok(PAIR)
     }
 
     /// Sigmoid expert routing with the correction bias as its second input.

@@ -122,3 +122,9 @@ capture 把相邻同输入的 BF16 投影合成一次 launch。HF 每 token 稠�
 9.5 → 8.8 ms、512 token 9.76 → 9.08 ms，TTFT 约快 1.3 ms；GGUF（Q8_0 权重不走这条路径）与
 Qwen3.5-2B 持平。剩余：GGUF 的 Q8_0 同输入投影、`depth_mix`（单 block 5.2 µs × 207）、
 `sigmoid_route`（单 block 5.2 µs）、`expert_nvfp4`。
+
+D3 进度（2026-12-05）：depth mix 每个线程把各 source 的 8 个值留在寄存器里，source 只读一次；
+单 query 的 depth mix 若唯一读者是紧随其后的整行 RMS norm，单路 decode capture 把两者合成一次
+launch（不再写出 mix）。sigmoid routing 改为每个 expert 一个线程，按“胜过自己的 expert 个数”直接得
+名次，不再做 8 轮串行 argmax。HF 每 token：depth mix 5.4 → 3.9 µs/次（1.12 → 0.80 ms），norm launch
+154 → 110 次，routing 5.3 → 2.0 µs/次。

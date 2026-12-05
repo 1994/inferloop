@@ -10,8 +10,8 @@
 use crate::contract::attention::KvBuffers;
 use crate::contract::block_residual::{
     AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, LogGain,
-    MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM, Positions, Rows, SHORT_CONV_TAPS,
-    ShortConvOperands,
+    MAX_DEPTH_HIDDEN, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM, MixNorm, Positions,
+    Rows, SHORT_CONV_TAPS, ShortConvOperands,
 };
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::recording::{Foreign, Recording};
@@ -27,6 +27,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 const PTX: &str = include_str!("../../../cuda/kernels/inkling-ops/inkling-ops-sm120.ptx");
 /// Threads of element-wise and row launches.
 const THREADS: u32 = 256;
+/// Values of each source one depth-mix thread keeps in registers (the entry's `MIX_VALUES`).
+const MIX_VALUES: usize = 8;
 /// One warp: the clip entry runs a warp per head.
 const WARP: u32 = 32;
 /// The widest block the row reductions take (32 warps, the kernels' shared capacity).
@@ -474,9 +476,12 @@ impl BlockResidual for TileBlockResidual {
         query: Buffer<'_, f32>,
         sources: &[Buffer<'_, f32>],
         epsilon: f32,
+        norm: Option<MixNorm<'_>>,
     ) -> Result<()> {
         let hidden = query.len();
         if hidden == 0
+            || hidden > MAX_DEPTH_HIDDEN
+            || norm.is_some_and(|norm| norm.weight.len() != hidden)
             || sources.is_empty()
             || sources.len() > MAX_DEPTH_SOURCES
             || !out.len().is_multiple_of(hidden)
@@ -498,10 +503,21 @@ impl BlockResidual for TileBlockResidual {
             Argument::I32(index(hidden)?),
             Argument::F32(epsilon),
         ]);
+        let (weight, norm_epsilon, offset) = norm.map_or((0, 0.0, 0.0), |norm| {
+            recording.retain(norm.weight);
+            (norm.weight.address(), norm.epsilon, norm.offset)
+        });
+        arguments.extend([
+            Argument::Address(weight),
+            Argument::F32(norm_epsilon),
+            Argument::F32(offset),
+        ]);
+        // Each thread keeps `MIX_VALUES` values of every source in registers.
+        let threads = row_threads(hidden.div_ceil(MIX_VALUES));
         self.record(
             recording,
             "inkling_depth_mix",
-            (grid(out.len() / hidden, 1)?, row_threads(hidden)),
+            (grid(out.len() / hidden, 1)?, threads),
             arguments,
         )
     }
@@ -596,7 +612,6 @@ impl BlockResidual for TileBlockResidual {
             || experts > MAX_EXPERTS
             || active == 0
             || active > experts
-            || active > unit(THREADS)
             || !logits.len().is_multiple_of(experts)
             || out.len() != logits.len() / experts * active * 2
         {
@@ -623,7 +638,7 @@ impl BlockResidual for TileBlockResidual {
         self.record(
             recording,
             "inkling_sigmoid_route",
-            (grid(logits.len() / experts, 1)?, THREADS),
+            (grid(logits.len() / experts, 1)?, row_threads(experts)),
             arguments,
         )
     }

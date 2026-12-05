@@ -212,9 +212,10 @@ impl Capture<'_> {
                     continue;
                 }
                 self.nvfp4.enter_quant_node(index, role(index));
-                // Dense BF16 projections take no quantized-activation role.
-                let grouped = if role(index).is_none() {
-                    self.record_dense_group(&graph.nodes[index..], graph.logits)?
+                // Fused runs (dense BF16 projections, a normed depth mix) neither take nor feed a
+                // quantized-activation role.
+                let grouped = if role(index).is_none() && role(index + 1).is_none() {
+                    self.record_run(graph, index)?
                 } else {
                     0
                 };
@@ -233,6 +234,16 @@ impl Capture<'_> {
         let result = record();
         self.nvfp4.end_quant_capture();
         result
+    }
+
+    /// Record the fused run that opens at `index` and return how many nodes it covered; zero
+    /// when none opens there.
+    fn record_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+        let grouped = self.record_dense_group(&graph.nodes[index..], graph.logits)?;
+        if grouped > 0 {
+            return Ok(grouped);
+        }
+        self.record_normed_mix(graph, index)
     }
 
     /// Row-mode twin of [`Self::record`]: kernels write one lane of each batched slot

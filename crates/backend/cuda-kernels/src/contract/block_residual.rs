@@ -16,8 +16,10 @@ pub const GATED_UPDATE_OPERANDS: usize = 4;
 pub const MAX_UNIT_NORM_SOURCES: usize = 2;
 /// Relative-bias extent the attention entry's shared profile holds.
 pub const MAX_EXTENT: usize = 2048;
-/// Experts the routing entry's shared scores hold.
+/// Experts of one routing row: the entry runs one thread per expert.
 pub const MAX_EXPERTS: usize = 1024;
+/// Widest row the depth-mix entry keeps in registers: eight values per thread of 1024.
+pub const MAX_DEPTH_HIDDEN: usize = 8192;
 /// Largest head dimension the attention entry keeps in one warp's registers.
 pub const MAX_HEAD_DIM: usize = 256;
 /// Taps of the residual short convolution.
@@ -120,6 +122,15 @@ pub struct ShortConvOperands<'a> {
 
 fn unsupported(method: &str) -> Error {
     Error::unsupported(format!("{method} is not provided by this kernel source"))
+}
+
+/// The RMS norm a depth mix applies to its own rows: `mix / rms(mix) * (weight + offset)`.
+#[derive(Clone, Copy, Debug)]
+pub struct MixNorm<'a> {
+    /// `[hidden]` scale.
+    pub weight: Buffer<'a, f32>,
+    pub epsilon: f32,
+    pub offset: f32,
 }
 
 /// The block-residual decoder kernels of one device. Every launch records without waiting.
@@ -228,9 +239,12 @@ pub trait BlockResidual: Send + Sync {
         Err(unsupported("BlockResidual::head_clip"))
     }
 
-    /// One query's mix of `sources` (each `[rows, hidden]`, scaled to unit RMS) into `out`.
+    /// One query's mix of `sources` (each `[rows, hidden]`, scaled to unit RMS) into `out`; with
+    /// `norm`, the RMS norm of each mixed row instead of the mix itself. `out` may alias a
+    /// source.
     /// # Errors
-    /// Rejects more sources than the entry takes, or extents that disagree.
+    /// Rejects more sources than the entry takes, rows wider than [`MAX_DEPTH_HIDDEN`], or
+    /// extents that disagree.
     fn depth_mix(
         &self,
         _recording: &Recording<'_>,
@@ -238,6 +252,7 @@ pub trait BlockResidual: Send + Sync {
         _query: Buffer<'_, f32>,
         _sources: &[Buffer<'_, f32>],
         _epsilon: f32,
+        _norm: Option<MixNorm<'_>>,
     ) -> Result<()> {
         Err(unsupported("BlockResidual::depth_mix"))
     }
