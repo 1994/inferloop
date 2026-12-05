@@ -151,3 +151,8 @@ D3 续（2026-12-05）：expert 的 softcap SwiGLU 原是 split（两次 launch�
 `dense-gemv`）改为 PDL 启动：每个入口先 `griddepcontrol.wait` 再放行后继，只重叠启动延迟。图内微基准每条边
 约省 0.21 µs；只有手写 → 手写的边受益，实测 HF −0.05 ms、GGUF −0.1 ms，Qwen3.5-2B 在噪声内。把剩余的
 cuTile 小 kernel（norm、unary/binary、append、combine）换成手写后，收益随之增加。
+
+D3 续（2026-12-05）：decode 的 depth mix 每行只有一个 CTA，整行落在一个 SM 上。≤ 16 行时改为每行一个 8-CTA
+cluster：每个 CTA 把各 source 的 1/8 行留在寄存器里，部分平方和与 query 点积经分布式共享内存按 rank 顺序相加，
+所有 CTA 得到相同的权重（融合 norm 时还有相同的 RMS），各写自己的一段；prompt chunk 仍每行一个 CTA。
+TPOT HF 7.68 → 7.47 ms，GGUF 7.82 → 7.59 ms。

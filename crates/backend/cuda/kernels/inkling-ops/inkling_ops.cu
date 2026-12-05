@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <cooperative_groups.h>
 
 namespace {
 
@@ -40,6 +41,9 @@ constexpr int MAX_EXPERTS = 1024;
 constexpr int MAX_SOURCES = 8;
 // Values of each source one depth-mix thread keeps in registers.
 constexpr int MIX_VALUES = 8;
+// CTAs that share one decode row of a clustered depth mix, and the values each thread keeps.
+constexpr int MIX_CLUSTER = 8;
+constexpr int CLUSTER_VALUES = 4;
 constexpr int MAX_HEAD_DIM = 256;
 // Attention launches up to MAX_ATTENTION_THREADS per (row, head), a multiple of 2 * KEY_LANES:
 // groups of KEY_LANES lanes share one key.
@@ -548,6 +552,162 @@ __global__ void inkling_depth_mix(
                 norm_weight == nullptr ? mix[e] : mix[e] / scale * (norm_weight[i] + norm_offset);
         }
     }
+}
+
+// The depth mix of a few decode rows, each spread over a cluster of MIX_CLUSTER CTAs: CTA r keeps
+// the r-th slice of the row of every source in registers, the CTAs exchange their partial
+// squares and query dots through distributed shared memory and add them in rank order, so every
+// CTA derives the same weights (and, with `norm_weight`, the same RMS of the mixed row), then
+// writes its slice. Same formulas and parameters as `inkling_depth_mix`; one row per cluster.
+__global__ void __cluster_dims__(MIX_CLUSTER, 1, 1) inkling_depth_mix_cluster(
+    float* out,
+    const float* query,
+    const float* s0,
+    const float* s1,
+    const float* s2,
+    const float* s3,
+    const float* s4,
+    const float* s5,
+    const float* s6,
+    const float* s7,
+    int sources,
+    int hidden,
+    float epsilon,
+    const float* norm_weight,
+    float norm_epsilon,
+    float norm_offset) {
+    await_predecessor();
+    namespace cg = cooperative_groups;
+    cg::cluster_group cluster = cg::this_cluster();
+    __shared__ float partial[2 * MAX_SOURCES][WARP];
+    // This CTA's totals, read by every CTA of the cluster.
+    __shared__ float block_total[2 * MAX_SOURCES];
+    __shared__ float block_square;
+    __shared__ float weight[MAX_SOURCES];
+    __shared__ float squares[WARP];
+    const float* source[MAX_SOURCES] = {s0, s1, s2, s3, s4, s5, s6, s7};
+    const int rank = static_cast<int>(cluster.block_rank());
+    const int64_t offset = static_cast<int64_t>(blockIdx.x / MIX_CLUSTER) * hidden;
+    const int slice = (hidden + MIX_CLUSTER - 1) / MIX_CLUSTER;
+    const int begin = rank * slice;
+    const int end = min(hidden, begin + slice);
+    const int stride = static_cast<int>(blockDim.x);
+    const int lane = threadIdx.x % WARP;
+    const int warp = threadIdx.x / WARP;
+    const int warps = blockDim.x / WARP;
+    float q[CLUSTER_VALUES];
+    float scale_weight[CLUSTER_VALUES];
+    float value[MAX_SOURCES][CLUSTER_VALUES];
+#pragma unroll
+    for (int e = 0; e < CLUSTER_VALUES; ++e) {
+        const int i = begin + static_cast<int>(threadIdx.x) + e * stride;
+        const bool inside = i < end;
+        q[e] = inside ? query[i] : 0.0f;
+        scale_weight[e] = norm_weight != nullptr && inside ? norm_weight[i] + norm_offset : 0.0f;
+#pragma unroll
+        for (int s = 0; s < MAX_SOURCES; ++s) {
+            value[s][e] = s < sources && inside ? source[s][offset + i] : 0.0f;
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < MAX_SOURCES; ++s) {
+        float square = 0.0f;
+        float dot = 0.0f;
+#pragma unroll
+        for (int e = 0; e < CLUSTER_VALUES; ++e) {
+            square += value[s][e] * value[s][e];
+            dot += q[e] * value[s][e];
+        }
+        if (s < sources) {
+            square = warp_sum(square);
+            dot = warp_sum(dot);
+            if (lane == 0) {
+                partial[2 * s][warp] = square;
+                partial[2 * s + 1][warp] = dot;
+            }
+        }
+    }
+    __syncthreads();
+    if (warp == 0 && lane < 2 * sources) {
+        float total = 0.0f;
+        for (int w = 0; w < warps; ++w) {
+            total += partial[lane][w];
+        }
+        block_total[lane] = total;
+    }
+    cluster.sync();
+    // Warp 0 adds the cluster's totals in rank order and takes the softmax; lane l < sources owns
+    // source l.
+    if (warp == 0) {
+        float total_square = 0.0f;
+        float total_dot = 0.0f;
+        if (lane < sources) {
+            for (int r = 0; r < MIX_CLUSTER; ++r) {
+                const float* remote = cluster.map_shared_rank(block_total, r);
+                total_square += remote[2 * lane];
+                total_dot += remote[2 * lane + 1];
+            }
+        }
+        const float inverse = rsqrtf(total_square / static_cast<float>(hidden) + epsilon);
+        const float score = lane < sources
+                                ? total_dot * inverse * rsqrtf(static_cast<float>(hidden))
+                                : MASKED;
+        float maximum = score;
+        for (int o = WARP / 2; o > 0; o /= 2) {
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, o));
+        }
+        const float exponent = lane < sources ? expf(score - maximum) : 0.0f;
+        const float total = warp_sum(exponent);
+        if (lane < sources) {
+            weight[lane] = exponent / total * inverse;
+        }
+    }
+    __syncthreads();
+    float mix[CLUSTER_VALUES];
+    float mixed_square = 0.0f;
+#pragma unroll
+    for (int e = 0; e < CLUSTER_VALUES; ++e) {
+        mix[e] = 0.0f;
+#pragma unroll
+        for (int s = 0; s < MAX_SOURCES; ++s) {
+            if (s < sources) {
+                mix[e] += weight[s] * value[s][e];
+            }
+        }
+        mixed_square += mix[e] * mix[e];
+    }
+    float inverse_rms = 1.0f;
+    if (norm_weight != nullptr) {
+        mixed_square = warp_sum(mixed_square);
+        if (lane == 0) {
+            squares[warp] = mixed_square;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float total = 0.0f;
+            for (int w = 0; w < warps; ++w) {
+                total += squares[w];
+            }
+            block_square = total;
+        }
+        // Also orders every read of `block_total` before any CTA leaves.
+        cluster.sync();
+        float total = 0.0f;
+        for (int r = 0; r < MIX_CLUSTER; ++r) {
+            total += *cluster.map_shared_rank(&block_square, r);
+        }
+        inverse_rms = 1.0f / sqrtf(total / static_cast<float>(hidden) + norm_epsilon);
+    }
+#pragma unroll
+    for (int e = 0; e < CLUSTER_VALUES; ++e) {
+        const int i = begin + static_cast<int>(threadIdx.x) + e * stride;
+        if (i < end) {
+            out[offset + i] =
+                norm_weight == nullptr ? mix[e] : mix[e] * inverse_rms * scale_weight[e];
+        }
+    }
+    // No CTA leaves while another may still read its shared memory.
+    cluster.sync();
 }
 
 // Residual short convolution of kernel 4: (sum_lag w_lag x_{t-lag} + x_t) / sqrt(taps + 1).

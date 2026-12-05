@@ -466,6 +466,79 @@ fn normed_depth_mix_and_wide_routing_match_the_references() -> Result<()> {
     Ok(())
 }
 
+/// Prompt-chunk rows take one CTA per row (decode rows a cluster each): the plain and the normed
+/// mix over 20 rows.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn depth_mix_over_prompt_rows_matches_the_reference() -> Result<()> {
+    let bench = Bench::new()?;
+    let (rows, hidden, sources) = (20, 2312, 5);
+    let query = values(hidden, 70, 1.0);
+    let rows_of: Vec<Vec<f32>> = (0..sources)
+        .map(|s| values(rows * hidden, 71 + s, 1.5))
+        .collect();
+    let scale = values(hidden, 80, 0.4);
+    let q = bench.f32s(query.clone())?;
+    let uploaded: Vec<_> = rows_of
+        .iter()
+        .map(|r| bench.f32s(r.clone()))
+        .collect::<Result<_>>()?;
+    let weight = bench.f32s(scale.clone())?;
+    let mixed = bench.f32s(vec![f32::NAN; rows * hidden])?;
+    let normed = bench.f32s(vec![f32::NAN; rows * hidden])?;
+    bench.run(|scope| {
+        let sources: Vec<_> = uploaded.iter().map(buffer).collect::<Result<_>>()?;
+        let kernels = &bench.kernels.block_residual;
+        kernels
+            .depth_mix(scope, buffer(&mixed)?, buffer(&q)?, &sources, 1e-6, None)
+            .map_err(error)?;
+        let norm = MixNorm {
+            weight: buffer(&weight)?,
+            epsilon: 1e-5,
+            offset: 1.0,
+        };
+        kernels
+            .depth_mix(
+                scope,
+                buffer(&normed)?,
+                buffer(&q)?,
+                &sources,
+                1e-6,
+                Some(norm),
+            )
+            .map_err(error)
+    })?;
+    let mix = TensorOp::DepthMix {
+        queries: 1,
+        hidden,
+        epsilon: 1e-6,
+    };
+    let norm = TensorOp::Norm {
+        epsilon: 1e-5,
+        offset: 1.0,
+        head_dim: hidden,
+    };
+    let (mixed, normed) = (bench.read(&mixed)?, bench.read(&normed)?);
+    for row in 0..rows {
+        let span = row * hidden..(row + 1) * hidden;
+        let mut inputs: Vec<&[f32]> = vec![&query];
+        inputs.extend(rows_of.iter().map(|r| &r[span.clone()]));
+        let expected = reference(&mix, &inputs, 0)?;
+        close(
+            &mixed[span.clone()],
+            &expected,
+            &format!("prompt mix row {row}"),
+        )?;
+        let expected = reference(&norm, &[&expected, &scale], 0)?;
+        close(
+            &normed[span],
+            &expected,
+            &format!("prompt normed mix row {row}"),
+        )?;
+    }
+    Ok(())
+}
+
 /// Channels and tokens of the short-convolution cases.
 const CONV: (usize, usize) = (256, 6);
 
