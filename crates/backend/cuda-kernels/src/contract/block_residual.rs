@@ -14,6 +14,10 @@ pub const MAX_DEPTH_SOURCES: usize = 8;
 pub const GATED_UPDATE_OPERANDS: usize = 4;
 /// Most sources one unit-norm launch concatenates.
 pub const MAX_UNIT_NORM_SOURCES: usize = 2;
+/// Most head clips one launch takes: an attention's query, key and relative-bias clips.
+pub const MAX_HEAD_CLIPS: usize = 3;
+/// Most short convolutions one launch takes: an attention's key and value convolutions.
+pub const MAX_SHORT_CONVS: usize = 2;
 /// Relative-bias extent the attention entry's shared profile holds.
 pub const MAX_EXTENT: usize = 2048;
 /// Experts of one routing row: the entry runs one thread per expert.
@@ -118,6 +122,26 @@ pub struct ShortConvOperands<'a> {
     pub weight: Buffer<'a, f32>,
     /// Per-row `[rows, heads, 4]` taps and their head count.
     pub taps: Option<(Buffer<'a, f32>, usize)>,
+}
+
+/// One head clip of a [`BlockResidual::head_clip`] launch over `[rows, heads * dim]` rows.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadClip<'a> {
+    pub out: Buffer<'a, f32>,
+    pub x: Buffer<'a, f32>,
+    /// `[heads, dim]` learned scale.
+    pub scale: Option<Buffer<'a, f32>>,
+    pub heads: usize,
+    pub dim: usize,
+    pub threshold: f32,
+    pub log_scale: Option<LogGain<'a>>,
+}
+
+/// One convolution of a [`BlockResidual::short_conv`] launch.
+#[derive(Clone, Copy, Debug)]
+pub struct ShortConv<'a> {
+    pub operands: ShortConvOperands<'a>,
+    pub channels: usize,
 }
 
 fn unsupported(method: &str) -> Error {
@@ -233,24 +257,14 @@ pub trait BlockResidual: Send + Sync {
         Err(unsupported("BlockResidual::gated_update"))
     }
 
-    /// Per-head L2 clip of `[rows, heads, dim]`, after an optional `[heads, dim]` scale, with an
-    /// optional log-position gain.
+    /// Up to [`MAX_HEAD_CLIPS`] independent head clips of the same rows in one launch: each scales
+    /// its rows' heads by the learned scale when it has one, clips each head's L2 norm to its
+    /// threshold, and with a log gain multiplies by `1 + alpha * ln(max((position + 1) / floor,
+    /// 1))`.
     /// # Errors
-    /// Rejects operands that disagree with the geometry or metadata that misses rows.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "One argument per operand of the entry"
-    )]
-    fn head_clip(
-        &self,
-        _recording: &Recording<'_>,
-        _out: Buffer<'_, f32>,
-        _x: Buffer<'_, f32>,
-        _scale: Option<Buffer<'_, f32>>,
-        (_heads, _dim): (usize, usize),
-        _threshold: f32,
-        _log_scale: Option<LogGain<'_>>,
-    ) -> Result<()> {
+    /// Rejects no clips or more than the entry takes, clips over different rows, or extents that
+    /// disagree.
+    fn head_clip(&self, _recording: &Recording<'_>, _clips: &[HeadClip<'_>]) -> Result<()> {
         Err(unsupported("BlockResidual::head_clip"))
     }
 
@@ -272,15 +286,16 @@ pub trait BlockResidual: Send + Sync {
         Err(unsupported("BlockResidual::depth_mix"))
     }
 
-    /// Residual short convolution of `rows` rows of `channels`, advancing the history.
+    /// Up to [`MAX_SHORT_CONVS`] independent residual short convolutions of the same rows in one
+    /// launch, each advancing its own history.
     /// # Errors
-    /// Rejects extents that disagree with the geometry or metadata that misses rows.
+    /// Rejects no convolutions or more than the entry takes, convolutions over different rows,
+    /// extents that disagree with the geometry, or metadata that misses rows.
     fn short_conv(
         &self,
         _recording: &Recording<'_>,
-        _operands: ShortConvOperands<'_>,
+        _convolutions: &[ShortConv<'_>],
         _positions: Positions<'_>,
-        _channels: usize,
     ) -> Result<()> {
         Err(unsupported("BlockResidual::short_conv"))
     }

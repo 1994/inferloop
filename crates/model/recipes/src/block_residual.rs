@@ -518,6 +518,10 @@ impl Recipe<'_> {
             .linear(qx, format!("{attn}.gate_attn.weight"), hidden, query_width)?;
         let k = self.key_value_projection(&attn, "k", kx, heads)?;
         let v = self.key_value_projection(&attn, "v", vx, heads)?;
+        // The two convolutions, then the three clips, sit next to each other so a backend can
+        // launch each kind once.
+        let k = self.key_value_conv(application, &attn, "k", k, heads)?;
+        let v = self.key_value_conv(application, &attn, "v", v, heads)?;
         let q = self.head_clip(
             q,
             Some(format!("{attn}.q_l2_clip.scale").as_str()),
@@ -525,9 +529,14 @@ impl Recipe<'_> {
             clip,
             global,
         )?;
-        let k = self.key_value_conv(application, &attn, "k", k, heads)?;
-        let v = self.key_value_conv(application, &attn, "v", v, heads)?;
         let k = self.head_clip(k, None, (heads.kv, heads.dim), clip, false)?;
+        let relative = self.head_clip(
+            relative,
+            Some(format!("{attn}.rel_l2_clip.scale").as_str()),
+            (heads.query, rank),
+            self.topology.relative_clip,
+            global,
+        )?;
         let v = self.b.one(
             TensorOp::UnitNorm {
                 head_dim: heads.dim,
@@ -535,13 +544,6 @@ impl Recipe<'_> {
             },
             vec![v],
             kv_width,
-        )?;
-        let relative = self.head_clip(
-            relative,
-            Some(format!("{attn}.rel_l2_clip.scale").as_str()),
-            (heads.query, rank),
-            self.topology.relative_clip,
-            global,
         )?;
         let extent = heads.window.unwrap_or(self.global_extent);
         let bank = self

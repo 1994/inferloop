@@ -12,10 +12,12 @@ use super::{
 use crate::constants::KV_BLOCK_TOKENS;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
-    AppendBuffers, AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS,
-    KvCache, LogGain, MixNorm, Positions, PrefillAppendPlan, Rows, ShortConvOperands,
+    AppendBuffers, AttentionOperands, BiasedAttention, BlockResidual, Buffer, CONV_HISTORY,
+    GATED_UPDATE_OPERANDS, HeadClip, KvCache, LogGain, MAX_HEAD_CLIPS, MAX_SHORT_CONVS, MixNorm,
+    Positions, PrefillAppendPlan, Rows, ShortConv, ShortConvOperands,
 };
 use infer_ir::{DataflowGraph, RouteScoring, TensorNode, TensorOp};
+use std::mem::discriminant;
 
 /// Bytes of one F32 value, to address a row inside a stacked weight.
 const F32_BYTES: u64 = 4;
@@ -92,29 +94,9 @@ impl<'a> Capture<'a> {
                     .map_err(|_| error("gated update operands"))?;
                 kernels.gated_update(self.scope, out, operands)
             }
-            TensorOp::HeadClip {
-                heads,
-                head_dim,
-                threshold,
-                scaled,
-                log_scale,
-            } => kernels.head_clip(
-                self.scope,
-                out,
-                input(0)?,
-                scaled.then(|| input(1)).transpose()?,
-                (heads, head_dim),
-                threshold,
-                log_scale
-                    .map(|log| {
-                        Ok::<_, Error>(LogGain {
-                            alpha: log.alpha,
-                            floor: log.floor,
-                            positions: self.positions()?,
-                        })
-                    })
-                    .transpose()?,
-            ),
+            TensorOp::HeadClip { .. } => {
+                kernels.head_clip(self.scope, &[self.head_clip_of(node, out)?])
+            }
             TensorOp::DepthMix {
                 hidden, epsilon, ..
             } => {
@@ -186,6 +168,123 @@ impl<'a> Capture<'a> {
             .depth_mix(self.scope, out, query, &sources, *epsilon, Some(normed))
             .map_err(error)?;
         Ok(PAIR)
+    }
+
+    /// The clip a `HeadClip` node records into `out`.
+    fn head_clip_of<'b>(&'b self, node: &TensorNode, out: Buffer<'b, f32>) -> Result<HeadClip<'b>> {
+        let TensorOp::HeadClip {
+            heads,
+            head_dim,
+            threshold,
+            scaled,
+            log_scale,
+        } = node.op
+        else {
+            return Err(error("expected a head clip"));
+        };
+        let log_scale = log_scale
+            .map(|log| {
+                Ok::<_, Error>(LogGain {
+                    alpha: log.alpha,
+                    floor: log.floor,
+                    positions: self.positions()?,
+                })
+            })
+            .transpose()?;
+        Ok(HeadClip {
+            out,
+            x: self.input_buffer(node.inputs[0])?,
+            scale: scaled
+                .then(|| self.input_buffer(node.inputs[1]))
+                .transpose()?,
+            heads,
+            dim: head_dim,
+            threshold,
+            log_scale,
+        })
+    }
+
+    /// Record the run of independent head clips, or of independent short convolutions, that
+    /// opens at `index` in one launch, and return how many nodes it recorded; zero when fewer
+    /// than two such nodes open there. Convolutions batch only when `stateful` says this capture
+    /// owns their histories.
+    pub(super) fn record_attention_inputs(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+        stateful: bool,
+    ) -> Result<usize> {
+        let Some(first) = graph.nodes.get(index) else {
+            return Ok(0);
+        };
+        let (limit, same) = match first.op {
+            TensorOp::HeadClip { .. } => (MAX_HEAD_CLIPS, true),
+            TensorOp::ShortConv { .. } if stateful => (MAX_SHORT_CONVS, false),
+            _ => return Ok(0),
+        };
+        if self.mode != CaptureMode::Flat {
+            return Ok(0);
+        }
+        // A member may not read an earlier member's output.
+        let mut written = Vec::new();
+        let mut run = Vec::new();
+        for node in graph.nodes[index..].iter().take(limit) {
+            let kind = discriminant(&node.op) == discriminant(&first.op);
+            if !kind || node.inputs.iter().any(|id| written.contains(id)) {
+                break;
+            }
+            written.extend(node.outputs.iter().copied());
+            run.push(node);
+        }
+        if run.len() < 2 {
+            return Ok(0);
+        }
+        let out = |node: &TensorNode| self.arena.activation(node.outputs[0]).map_err(error);
+        if same {
+            let clips = run
+                .iter()
+                .map(|node| self.head_clip_of(node, out(node)?))
+                .collect::<Result<Vec<_>>>()?;
+            self.block_residual()
+                .head_clip(self.scope, &clips)
+                .map_err(error)?;
+        } else {
+            let mut convolutions = Vec::with_capacity(run.len());
+            for node in &run {
+                let TensorOp::ShortConv {
+                    channels,
+                    dynamic_heads,
+                    ..
+                } = node.op
+                else {
+                    return Ok(0);
+                };
+                let Some([h0, h1, h2]) = node
+                    .states
+                    .first()
+                    .and_then(|id| self.states.get(id))
+                    .map(Vec::as_slice)
+                    .and_then(|state| <&[StateTensor; CONV_HISTORY]>::try_from(state).ok())
+                else {
+                    return Ok(0);
+                };
+                let taps = dynamic_heads
+                    .map(|heads| Ok::<_, Error>((self.input_buffer(node.inputs[2])?, heads)))
+                    .transpose()?;
+                let operands = ShortConvOperands {
+                    out: out(node)?,
+                    history: [buffer(h0)?, buffer(h1)?, buffer(h2)?],
+                    x: self.input_buffer(node.inputs[0])?,
+                    weight: self.input_buffer(node.inputs[1])?,
+                    taps,
+                };
+                convolutions.push(ShortConv { operands, channels });
+            }
+            self.block_residual()
+                .short_conv(self.scope, &convolutions, self.positions()?)
+                .map_err(error)?;
+        }
+        Ok(run.len())
     }
 
     /// Sigmoid expert routing with the correction bias as its second input.
@@ -284,8 +383,9 @@ impl<'a> Capture<'a> {
             weight: self.input_buffer(node.inputs[1])?,
             taps,
         };
+        let convolution = ShortConv { operands, channels };
         self.block_residual()
-            .short_conv(self.scope, operands, self.positions()?, channels)
+            .short_conv(self.scope, &[convolution], self.positions()?)
             .map_err(error)
     }
 

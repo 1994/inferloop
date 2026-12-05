@@ -451,7 +451,7 @@ impl BatchBuilder<'_> {
             fusion: &mut no_fusion,
             mode,
         }
-        .record_run(self.graph, index)
+        .record_run(self.graph, index, false)
     }
 
     fn capture_slots(

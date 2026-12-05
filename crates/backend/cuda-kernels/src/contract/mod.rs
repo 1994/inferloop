@@ -25,9 +25,10 @@ pub use attention::{
     STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBuffers,
 };
 pub use block_residual::{
-    AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, LogGain,
-    MAX_DEPTH_HIDDEN, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM,
-    MAX_UNIT_NORM_SOURCES, MixNorm, Positions, Rows, SHORT_CONV_TAPS, ShortConvOperands,
+    AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, HeadClip, LogGain,
+    MAX_DEPTH_HIDDEN, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_CLIPS, MAX_HEAD_DIM,
+    MAX_SHORT_CONVS, MAX_UNIT_NORM_SOURCES, MixNorm, Positions, Rows, SHORT_CONV_TAPS, ShortConv,
+    ShortConvOperands,
 };
 pub use buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
 pub use draft::{

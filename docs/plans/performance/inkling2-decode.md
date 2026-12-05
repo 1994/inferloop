@@ -168,3 +168,8 @@ message gate 一组 5 个 kernel 约 0.7 ms、整行 norm 110 次。`dense-gemv`
 紧随的投影读取，就与这些投影合为一次 launch，每个 CTA 自行求 RMS。Inkling 的这类 norm 后面不是投影（q/k/v
 三个 norm 相邻，mlp norm 还喂给 expert），所以只有 Qwen 等模型受益；message gate 的 UnitNorm + down 融合
 实测更慢（5.2 µs 对 3.7 µs，64 行投影的每个 CTA 都要重做 4608 值的归约），没有采用。
+
+D3 续（2026-12-05）：attention 之前的小算子。recipe 把 k、v 两个短卷积相邻排列，再排 q、k、relative 三个
+head clip；后端把相邻、互不读取的同类节点合成一次 launch：`inkling_head_clip` 一次最多 3 段，
+`inkling_short_conv` 一次最多 2 段（只在 capture 持有状态的单路 capture 里合并卷积；slot capture 的每路
+状态不在它手里，只合并 clip）。每层少 3 次 launch：HF TPOT 7.15 → 6.99 ms，GGUF 7.38 → 7.31 ms。
