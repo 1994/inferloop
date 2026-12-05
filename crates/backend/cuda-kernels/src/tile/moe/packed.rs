@@ -101,6 +101,9 @@ impl Foreign for Launch {
                 self.arguments,
             )
         };
+        // SAFETY: every entry of the module waits on its predecessor before touching memory
+        // (`await_predecessor`), so it may launch dependent on it.
+        let launch = unsafe { launch.dependent() };
         launch.enqueue_on(stream)
     }
 }

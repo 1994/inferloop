@@ -27,6 +27,15 @@
 
 namespace {
 
+// Every entry is launched with programmatic stream serialization, so it may be scheduled while
+// the previous kernel finishes. It waits for that kernel's completion and memory before touching
+// any memory, then lets the next kernel be scheduled; only the launch latency overlaps.
+__device__ __forceinline__ void await_predecessor() {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+
+
 constexpr int WARP = 32;
 constexpr int THREADS = 128;
 constexpr int WARPS = THREADS / WARP;
@@ -250,6 +259,7 @@ __device__ __forceinline__ void project(
         int r4, int r5, int r6, int r7
 
 #define DENSE_GEMV_BODY(SPLIT, CODED)                                                            \
+    await_predecessor();                                                                         \
     const int storage[MAX_SEGMENTS] = {k0, k1, k2, k3, k4, k5, k6, k7};                          \
     const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};                  \
     const float* const factors[MAX_SEGMENTS] = {f0, f1, f2, f3, f4, f5, f6, f7};                 \

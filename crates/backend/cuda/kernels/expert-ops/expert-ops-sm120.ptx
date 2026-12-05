@@ -53,6 +53,12 @@
 	ld.param.b32 	%r7, [expert_nvfp4_param_9];
 	ld.param.b32 	%r8, [expert_nvfp4_param_10];
 	ld.param.b32 	%r9, [expert_nvfp4_param_11];
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r11, %ctaid.x;
 	mov.u32 	%r12, %ntid.x;
 	mul.wide.u32 	%rd13, %r11, %r12;
@@ -642,6 +648,12 @@ $L__BB0_23:
 	ld.param.b32 	%r6, [expert_mxfp8_param_8];
 	ld.param.b32 	%r7, [expert_mxfp8_param_9];
 	ld.param.b32 	%r8, [expert_mxfp8_param_10];
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r10, %ctaid.x;
 	mov.u32 	%r11, %ntid.x;
 	mul.wide.u32 	%rd13, %r10, %r11;
@@ -1030,6 +1042,12 @@ $L__BB1_17:
 	ld.param.b32 	%r6, [expert_q8_0_param_7];
 	ld.param.b32 	%r7, [expert_q8_0_param_8];
 	ld.param.b32 	%r8, [expert_q8_0_param_9];
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r10, %ctaid.x;
 	mov.u32 	%r11, %ntid.x;
 	mul.wide.u32 	%rd12, %r10, %r11;
@@ -1291,6 +1309,12 @@ $L__BB2_17:
 	cvta.to.global.u64 	%rd1, %rd17;
 	cvta.to.global.u64 	%rd2, %rd16;
 	cvta.to.global.u64 	%rd3, %rd15;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	add.s32 	%r30, %r26, 63;
 	shr.s32 	%r31, %r30, 31;
 	shr.u32 	%r32, %r31, 26;
@@ -2381,6 +2405,12 @@ $L__BB3_88:
 	cvta.to.global.u64 	%rd1, %rd13;
 	cvta.to.global.u64 	%rd2, %rd12;
 	cvta.to.global.u64 	%rd3, %rd14;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	add.s32 	%r26, %r23, 63;
 	shr.s32 	%r27, %r26, 31;
 	shr.u32 	%r28, %r27, 26;
@@ -3431,6 +3461,12 @@ $L__BB4_88:
 	ld.param.b32 	%r22, [expert_major_q8_0_param_6];
 	ld.param.b32 	%r23, [expert_major_q8_0_param_9];
 	cvta.to.global.u64 	%rd1, %rd9;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	add.s32 	%r24, %r22, 63;
 	shr.s32 	%r25, %r24, 31;
 	shr.u32 	%r26, %r25, 26;

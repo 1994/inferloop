@@ -36,6 +36,12 @@
 	ld.param.b64 	%rd2, [inkling_softcap_param_1];
 	ld.param.b32 	%r3, [inkling_softcap_param_2];
 	ld.param.b32 	%r2, [inkling_softcap_param_3];
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r4, %ctaid.x;
 	mov.u32 	%r5, %ntid.x;
 	mov.u32 	%r6, %tid.x;
@@ -88,6 +94,12 @@ $L__BB0_2:
 	ld.param.b64 	%rd2, [inkling_subtract_param_1];
 	ld.param.b64 	%rd3, [inkling_subtract_param_2];
 	ld.param.b32 	%r2, [inkling_subtract_param_3];
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r3, %ctaid.x;
 	mov.u32 	%r4, %ntid.x;
 	mov.u32 	%r5, %tid.x;
@@ -129,6 +141,12 @@ $L__BB1_2:
 	ld.param.b32 	%r7, [inkling_concat_param_3];
 	ld.param.b32 	%r5, [inkling_concat_param_4];
 	ld.param.b32 	%r6, [inkling_concat_param_5];
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	add.s32 	%r1, %r6, %r5;
 	mov.u32 	%r8, %ctaid.x;
 	mov.u32 	%r9, %ntid.x;
@@ -184,6 +202,12 @@ $L__BB2_5:
 	ld.param.b32 	%r2, [inkling_split_columns_param_3];
 	ld.param.b32 	%r3, [inkling_split_columns_param_4];
 	ld.param.b32 	%r4, [inkling_split_columns_param_5];
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r6, %ctaid.x;
 	mov.u32 	%r7, %ntid.x;
 	mov.u32 	%r8, %tid.x;
@@ -234,6 +258,12 @@ $L__BB3_2:
 	ld.param.b32 	%r10, [inkling_unit_norm_param_4];
 	ld.param.b32 	%r11, [inkling_unit_norm_param_5];
 	ld.param.b32 	%r12, [inkling_unit_norm_param_6];
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	add.s32 	%r13, %r10, %r9;
 	mov.u32 	%r1, %ctaid.x;
 	div.u32 	%r14, %r1, %r13;
@@ -367,6 +397,12 @@ $L__BB4_13:
 	ld.param.b64 	%rd4, [inkling_gated_update_param_3];
 	ld.param.b64 	%rd5, [inkling_gated_update_param_4];
 	ld.param.b32 	%r2, [inkling_gated_update_param_5];
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r3, %ctaid.x;
 	mov.u32 	%r4, %ntid.x;
 	mov.u32 	%r5, %tid.x;
@@ -451,6 +487,12 @@ $L__BB5_2:
 	ld.param.b32 	%r5, [inkling_softcap_glu_param_3];
 	ld.param.b32 	%r6, [inkling_softcap_glu_param_4];
 	ld.param.b32 	%r7, [inkling_softcap_glu_param_5];
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r9, %ctaid.x;
 	mov.u32 	%r10, %ntid.x;
 	mov.u32 	%r11, %tid.x;
@@ -588,6 +630,12 @@ $L__BB6_5:
 	cvta.to.global.u64 	%rd2, %rd6;
 	cvta.to.global.u64 	%rd3, %rd8;
 	cvta.to.global.u64 	%rd4, %rd9;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r27, %ctaid.x;
 	mov.u32 	%r28, %ntid.x;
 	mov.u32 	%r1, %tid.x;
@@ -1162,6 +1210,12 @@ $L__BB7_41:
 	cvta.to.global.u64 	%rd9, %rd29;
 	cvta.to.global.u64 	%rd10, %rd28;
 	cvta.to.global.u64 	%rd11, %rd27;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r97, %ctaid.x;
 	cvt.u64.u32 	%rd38, %r97;
 	cvt.s64.s32 	%rd39, %r95;
@@ -3075,6 +3129,12 @@ $L__BB8_291:
 	cvta.to.global.u64 	%rd6, %rd32;
 	cvta.to.global.u64 	%rd7, %rd31;
 	cvta.to.global.u64 	%rd8, %rd30;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r18, %ctaid.x;
 	mov.u32 	%r19, %ntid.x;
 	mov.u32 	%r20, %tid.x;
@@ -3487,6 +3547,12 @@ $L__BB9_41:
 	ld.param.b32 	%r14, [inkling_sigmoid_route_param_8];
 	cvta.to.global.u64 	%rd9, %rd7;
 	cvta.to.global.u64 	%rd1, %rd8;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r167, %tid.x;
 	mov.u32 	%r1, %ctaid.x;
 	cvt.u64.u32 	%rd2, %r1;
@@ -3910,6 +3976,12 @@ $L__BB10_37:
 	cvta.to.global.u64 	%rd7, %rd81;
 	cvta.to.global.u64 	%rd8, %rd86;
 	cvta.to.global.u64 	%rd9, %rd85;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	and.b32 	%r400, %r393, 16;
 	shf.l.wrap.b32 	%r399, %r393, %r400, 27;
 	setp.gt.s32 	%p1, %r399, 4;
@@ -11249,6 +11321,12 @@ $L__BB11_547:
 	cvta.to.global.u64 	%rd6, %rd80;
 	cvta.to.global.u64 	%rd7, %rd84;
 	cvta.to.global.u64 	%rd8, %rd83;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	and.b32 	%r399, %r390, 16;
 	shf.l.wrap.b32 	%r398, %r390, %r399, 27;
 	setp.gt.s32 	%p1, %r398, 4;
@@ -19322,6 +19400,12 @@ $L__BB12_547:
 	cvta.to.global.u64 	%rd6, %rd80;
 	cvta.to.global.u64 	%rd7, %rd84;
 	cvta.to.global.u64 	%rd8, %rd83;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	and.b32 	%r399, %r390, 16;
 	shf.l.wrap.b32 	%r398, %r390, %r399, 27;
 	setp.gt.s32 	%p1, %r398, 4;

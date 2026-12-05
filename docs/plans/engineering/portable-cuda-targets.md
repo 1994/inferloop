@@ -33,6 +33,8 @@ CUDA 后端目前只在 RTX 5090（sm_120）上验收过。代码里有两类和
 | `shared-attention`、`vector-attention`、`vector-attention-combined` | `cuda/src/resident/attention_oxide/` | FP8x2 转换、`ld.shared` |
 | `oxide-attention` | `cuda/src/resident/attention_oxide.rs` | Rust oxide 编译器，`kernels.py` 中写死 `--arch sm_120` |
 
+`inkling-ops`、`expert-ops`、`dense-gemv` 的每个入口以 `griddepcontrol.wait` 开头并以 programmatic stream serialization 启动（PDL，≥ 9.0）；低于 9.0 的档位需要去掉这两条指令并改用普通启动。
+
 这些源码都没有 sm_120 专有指令。`compute_120` PTX 只能在计算能力 ≥ 12.0 的设备上 JIT，所以
 Ada（8.9）、Hopper（9.0）、B200（10.0）都加载不了。FP8 转换从 8.9 起有硬件指令，更低架构由
 `cuda_fp8.h` 走软件实现。

@@ -15,6 +15,15 @@
 
 namespace {
 
+// Every entry is launched with programmatic stream serialization, so it may be scheduled while
+// the previous kernel finishes. It waits for that kernel's completion and memory before touching
+// any memory, then lets the next kernel be scheduled; only the launch latency overlaps.
+__device__ __forceinline__ void await_predecessor() {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+
+
 constexpr int WARP = 32;
 constexpr int METADATA_FIELDS = 4;
 constexpr int POSITION_FIELD = 2;
@@ -281,6 +290,7 @@ __device__ __forceinline__ void attend_width(int per_lane, Args&&... args) {
 extern "C" {
 
 __global__ void inkling_softcap(float* out, const float* x, int n, float cap) {
+    await_predecessor();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         out[i] = tanhf(x[i] / cap) * cap;
@@ -288,6 +298,7 @@ __global__ void inkling_softcap(float* out, const float* x, int n, float cap) {
 }
 
 __global__ void inkling_subtract(float* out, const float* a, const float* b, int n) {
+    await_predecessor();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         out[i] = a[i] - b[i];
@@ -297,6 +308,7 @@ __global__ void inkling_subtract(float* out, const float* a, const float* b, int
 // out[row] = a[row] followed by b[row].
 __global__ void inkling_concat(
     float* out, const float* a, const float* b, int rows, int width_a, int width_b) {
+    await_predecessor();
     const int width = width_a + width_b;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < rows * width) {
@@ -310,6 +322,7 @@ __global__ void inkling_concat(
 // out[row] = x[row, offset .. offset + width) of rows `stride` wide.
 __global__ void inkling_split_columns(
     float* out, const float* x, int rows, int stride, int offset, int width) {
+    await_predecessor();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < rows * width) {
         out[i] = x[static_cast<int64_t>(i / width) * stride + offset + i % width];
@@ -323,6 +336,7 @@ __global__ void inkling_split_columns(
 __global__ void inkling_unit_norm(
     float* out, const float* a, const float* b, int a_groups, int b_groups, int width,
     float epsilon) {
+    await_predecessor();
     __shared__ float shared[WARP];
     const int row_groups = a_groups + b_groups;
     const int64_t row = blockIdx.x / row_groups;
@@ -345,6 +359,7 @@ __global__ void inkling_unit_norm(
 __global__ void inkling_gated_update(
     float* out, const float* x, const float* message, const float* forget, const float* gain,
     int n) {
+    await_predecessor();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const float forgotten = tanhf(forget[i]) * x[i];
@@ -359,6 +374,7 @@ __global__ void inkling_gated_update(
 // repeatedly; `n` outputs.
 __global__ void inkling_softcap_glu(
     float* out, const float* x, int n, int run, float gate_cap, float up_cap) {
+    await_predecessor();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const int64_t base = static_cast<int64_t>(i / run) * 2 * run + i % run;
@@ -385,6 +401,7 @@ __global__ void inkling_head_clip(
     int log_scale,
     float alpha,
     float floor) {
+    await_predecessor();
     const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / WARP;
     const int lane = threadIdx.x % WARP;
     if (warp >= rows * heads) {
@@ -434,6 +451,7 @@ __global__ void inkling_depth_mix(
     const float* norm_weight,
     float norm_epsilon,
     float norm_offset) {
+    await_predecessor();
     __shared__ float partial[2 * MAX_SOURCES][WARP];
     __shared__ float weight[MAX_SOURCES];
     __shared__ float squares[WARP];
@@ -553,6 +571,7 @@ __global__ void inkling_short_conv(
     int rows,
     int channels,
     int heads) {
+    await_predecessor();
     const int thread = blockIdx.x * blockDim.x + threadIdx.x;
     const int run = heads > 0 ? channels / heads : 0;
     const float divisor = sqrtf(heads > 0 ? 9.0f : 5.0f);
@@ -627,6 +646,7 @@ __global__ void inkling_sigmoid_route(
     float scale,
     const int* metadata,
     int rule) {
+    await_predecessor();
     __shared__ float chosen[MAX_EXPERTS];
     __shared__ float picked[MAX_EXPERTS];
     const int e = static_cast<int>(threadIdx.x);
@@ -674,6 +694,7 @@ __global__ void inkling_attention_f32(
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
     int block, int cache_rows, float key_scale, float value_scale) {
+    await_predecessor();
     __shared__ AttentionScratch scratch;
     attend_width<float>(dim / KEY_LANES, out, query, keys, values, relative, bank, sinks, metadata, table, scratch, rule,
                  table_stride, heads, kv_heads, dim, window, rank, extent, block, cache_rows,
@@ -685,6 +706,7 @@ __global__ void inkling_attention_f16(
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
     int block, int cache_rows, float key_scale, float value_scale) {
+    await_predecessor();
     __shared__ AttentionScratch scratch;
     attend_width<__half>(dim / KEY_LANES, out, query, keys, values, relative, bank, sinks, metadata, table, scratch, rule,
                  table_stride, heads, kv_heads, dim, window, rank, extent, block, cache_rows,
@@ -696,6 +718,7 @@ __global__ void inkling_attention_fp8(
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
     int block, int cache_rows, float key_scale, float value_scale) {
+    await_predecessor();
     __shared__ AttentionScratch scratch;
     attend_width<__nv_fp8_e4m3>(dim / KEY_LANES, out, query, keys, values, relative, bank, sinks, metadata, table, scratch, rule,
                  table_stride, heads, kv_heads, dim, window, rank, extent, block, cache_rows,

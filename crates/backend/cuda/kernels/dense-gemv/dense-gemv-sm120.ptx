@@ -95,6 +95,12 @@
 	ld.param.b32 	%r15, [dense_gemv_s1_param_42];
 	ld.param.b32 	%r16, [dense_gemv_s1_param_43];
 	cvta.to.global.u64 	%rd1, %rd15;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r221, %ctaid.x;
 	setp.lt.s32 	%p1, %r8, 1;
 	mov.b32 	%r222, 0;
@@ -662,6 +668,12 @@ $L__BB0_28:
 	ld.param.b32 	%r17, [dense_gemv_s2_param_42];
 	ld.param.b32 	%r18, [dense_gemv_s2_param_43];
 	cvta.to.global.u64 	%rd1, %rd15;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r222, %ctaid.x;
 	setp.lt.s32 	%p1, %r10, 1;
 	mov.b32 	%r223, 0;
@@ -1235,6 +1247,12 @@ $L__BB1_30:
 	ld.param.b32 	%r17, [dense_gemv_s4_param_42];
 	ld.param.b32 	%r18, [dense_gemv_s4_param_43];
 	cvta.to.global.u64 	%rd1, %rd16;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r193, %ctaid.x;
 	setp.lt.s32 	%p1, %r10, 1;
 	mov.b32 	%r194, 0;
@@ -1797,6 +1815,12 @@ $L__BB2_30:
 	ld.param.b32 	%r41, [dense_gemv_coded_s1_param_42];
 	ld.param.b32 	%r42, [dense_gemv_coded_s1_param_43];
 	cvta.to.global.u64 	%rd1, %rd28;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r1206, %ctaid.x;
 	setp.eq.b32 	%p1, %r28, 1;
 	shr.s32 	%r45, %r44, 31;
@@ -3439,6 +3463,12 @@ $L__BB3_43:
 	ld.param.b32 	%r43, [dense_gemv_coded_s2_param_42];
 	ld.param.b32 	%r44, [dense_gemv_coded_s2_param_43];
 	cvta.to.global.u64 	%rd1, %rd27;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r1212, %ctaid.x;
 	setp.eq.b32 	%p1, %r30, 1;
 	shr.s32 	%r47, %r46, 31;
@@ -5104,6 +5134,12 @@ $L__BB4_48:
 	ld.param.b32 	%r34, [dense_gemv_coded_s4_param_42];
 	ld.param.b32 	%r35, [dense_gemv_coded_s4_param_43];
 	cvta.to.global.u64 	%rd1, %rd27;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
 	mov.u32 	%r1184, %ctaid.x;
 	setp.eq.b32 	%p1, %r21, 1;
 	shr.s32 	%r38, %r37, 31;

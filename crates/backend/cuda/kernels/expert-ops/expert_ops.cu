@@ -14,6 +14,15 @@
 
 namespace {
 
+// Every entry is launched with programmatic stream serialization, so it may be scheduled while
+// the previous kernel finishes. It waits for that kernel's completion and memory before touching
+// any memory, then lets the next kernel be scheduled; only the launch latency overlaps.
+__device__ __forceinline__ void await_predecessor() {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+
+
 constexpr int WARP = 32;
 constexpr int NVFP4_GROUP = 16;
 constexpr int MX_GROUP = 32;
@@ -309,6 +318,7 @@ extern "C" {
 __global__ void expert_nvfp4(
     float* out, const float* x, const float* routes, const uint8_t* codes, const uint8_t* scales,
     const float* factors, int tokens, int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
     Output output;
     if (!locate(x, routes, tokens, active, rows, input, routed, experts, &output)) {
         return;
@@ -339,6 +349,7 @@ __global__ void expert_nvfp4(
 __global__ void expert_mxfp8(
     float* out, const float* x, const float* routes, const uint8_t* weight, const uint8_t* scales,
     int tokens, int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
     Output output;
     if (!locate(x, routes, tokens, active, rows, input, routed, experts, &output)) {
         return;
@@ -374,6 +385,7 @@ __global__ void expert_mxfp8(
 __global__ void expert_q8_0(
     float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
     int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
     Output output;
     if (!locate(x, routes, tokens, active, rows, input, routed, experts, &output)) {
         return;
@@ -414,6 +426,7 @@ __global__ void expert_q8_0(
 __global__ void expert_major_nvfp4(
     float* out, const float* x, const float* routes, const uint8_t* codes, const uint8_t* scales,
     const float* factors, int tokens, int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
     // Blocks run expert-major over row tiles.
     const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
     const int expert = blockIdx.x / tiles;
@@ -443,6 +456,7 @@ __global__ void expert_major_nvfp4(
 __global__ void expert_major_mxfp8(
     float* out, const float* x, const float* routes, const uint8_t* weight, const uint8_t* scales,
     int tokens, int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
     // Blocks run expert-major over row tiles.
     const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
     const int expert = blockIdx.x / tiles;
@@ -470,6 +484,7 @@ __global__ void expert_major_mxfp8(
 __global__ void expert_major_q8_0(
     float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
     int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
     // Blocks run expert-major over row tiles.
     const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
     const int expert = blockIdx.x / tiles;
