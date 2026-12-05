@@ -7,9 +7,10 @@
 use super::{EncodedOp, MetalBackend};
 use crate::device::MetalDevice;
 use infer_core::{Error, Result};
-use infer_ir::{ExecutionProgram, ExecutionTask, OutputReadout, StepPlan};
+use infer_ir::{BackboneKind, ExecutionProgram, ExecutionTask, OutputReadout, StepPlan};
 use infer_kernel_api::abi::{RowInfo, RowSpan, RunInfo};
 use metal::{Buffer, MTLResourceUsage, ResourceRef};
+use std::collections::VecDeque;
 use std::mem::take;
 use std::{ops::Range, time::Instant};
 
@@ -211,19 +212,24 @@ impl MetalBackend {
         runs: &[PassRun<'_>],
     ) -> Result<usize> {
         let single = runs.len() == 1;
-        if !single && runs.iter().any(|run| run.chunk.len() != 1) {
+        let encoder_batch = self.model.backbone == BackboneKind::Encoder;
+        if !single && !encoder_batch && runs.iter().any(|run| run.chunk.len() != 1) {
             return Err(Error::invariant(
                 "a multi-sequence pass covers one row per sequence",
             ));
         }
         let rows = super::u32_size(runs.iter().map(|run| run.chunk.len()).sum())?;
         let run_count = super::u32_size(runs.len())?;
-        let logits = runs.iter().any(|run| {
-            run.chunk.end == run.task.tokens.len()
-                && run.task.tokens.readout() != OutputReadout::None
-                || self.config.prefix_cache_bytes > 0
-                    && run.chunk.end.is_multiple_of(self.config.block_size)
-        });
+        let logits = self.graph.logits.is_some()
+            && runs.iter().any(|run| {
+                run.chunk.end == run.task.tokens.len()
+                    && !matches!(
+                        run.task.tokens.readout(),
+                        OutputReadout::None | OutputReadout::Pooled(_)
+                    )
+                    || self.config.prefix_cache_bytes > 0
+                        && run.chunk.end.is_multiple_of(self.config.block_size)
+            });
         let tables = self.pass_tables(runs)?;
         let probes = single
             .then(|| self.sequences[&runs[0].task.state].probes.clone())
@@ -276,36 +282,68 @@ impl MetalBackend {
                 }
             }
             let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            for run in runs {
-                if self.traces.len() == self.config.trace_capacity {
-                    self.traces.pop_front();
-                    self.trace_dropped += 1;
-                }
-                self.traces.push_back(EncodedOp {
-                    request: run.task.request,
-                    step: step.id,
-                    state: run.task.state,
-                    node: index,
-                    kernel: compiled.kernel,
-                    position: if prepared.head {
-                        run.chunk.end - 1
-                    } else {
-                        run.chunk.start
-                    },
-                    token_count: if prepared.head { 1 } else { run.chunk.len() },
-                    elapsed_ns,
-                    timestamp_ns,
-                });
-            }
+            record_pass_traces(
+                &mut self.traces,
+                &mut self.trace_dropped,
+                self.config.trace_capacity,
+                runs,
+                step.id,
+                index,
+                compiled.kernel,
+                prepared.head,
+                elapsed_ns,
+                timestamp_ns,
+            );
         }
         if let Some(encoder) = pass.take() {
             encoder.end_encoding();
         }
-        for (row, run) in runs.iter().enumerate() {
+        let mut row_offset = 0usize;
+        for run in runs {
             let s = &self.sequences[&run.task.state];
-            self.encode_readout(command, s, run.chunk.clone(), logits, row)?;
+            self.encode_readout(command, s, run.chunk.clone(), logits, row_offset)?;
+            row_offset += run.chunk.len();
         }
         Ok(dispatches)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Trace recording groups the encoded node's identity and timing fields"
+)]
+fn record_pass_traces(
+    traces: &mut VecDeque<EncodedOp>,
+    trace_dropped: &mut u64,
+    trace_capacity: usize,
+    runs: &[PassRun<'_>],
+    step: infer_core::StepId,
+    node: usize,
+    kernel: infer_core::KernelId,
+    head: bool,
+    elapsed_ns: u64,
+    timestamp_ns: u64,
+) {
+    for run in runs {
+        if traces.len() == trace_capacity {
+            traces.pop_front();
+            *trace_dropped += 1;
+        }
+        traces.push_back(EncodedOp {
+            request: run.task.request,
+            step,
+            state: run.task.state,
+            node,
+            kernel,
+            position: if head {
+                run.chunk.end - 1
+            } else {
+                run.chunk.start
+            },
+            token_count: if head { 1 } else { run.chunk.len() },
+            elapsed_ns,
+            timestamp_ns,
+        });
     }
 }
 

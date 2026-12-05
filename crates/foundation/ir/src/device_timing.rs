@@ -178,12 +178,14 @@ impl OpClass {
             | TensorOp::DepthMix { .. } => Self::Norm,
             TensorOp::Rope { .. } => Self::Rope,
             TensorOp::Silu
+            | TensorOp::GeluTanh
             | TensorOp::Sigmoid
             | TensorOp::Softcap { .. }
             | TensorOp::Subtract
             | TensorOp::GatedUpdate
             | TensorOp::Multiply
             | TensorOp::Scale
+            | TensorOp::ScaleConst { .. }
             | TensorOp::Add
             | TensorOp::MediaFeature { .. } => Self::Elementwise,
             TensorOp::Split { .. } | TensorOp::Concat => Self::Layout,

@@ -251,6 +251,7 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         state,
         tied_embeddings: false,
         media_features: 0,
+        embedding_dim: None,
         topology: Some(Topology::BlockResidual(topology)),
     };
     model.validate()?;

@@ -3,8 +3,8 @@ use super::{MetalBackend, MetalDevice, MetalKernels, Sequence};
 use crate::constants::F32_BYTES_U64;
 use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_ir::{
-    BackendKind, ExecutionProgram, KvCacheInspection, ModelIr, PrecisionPlan, StateKind,
-    TensorSpec, TensorStorage,
+    BackendKind, ExecutionProgram, Head, KvCacheInspection, ModelIr, OutputReadout, PrecisionPlan,
+    StateKind, TensorSpec, TensorStorage,
 };
 use infer_spi::{BackendProvider, KernelProvider};
 use std::collections::BTreeMap;
@@ -70,13 +70,12 @@ impl MetalBackend {
             .pending_prefix
             .as_ref()
             .map_or(original.readout, |cache| cache.readout);
-        let hidden_offset = if source_readout == infer_ir::OutputReadout::Full
-            && readout != infer_ir::OutputReadout::Full
-        {
-            original.tokens.len().saturating_sub(1) * self.model.hidden_size
-        } else {
-            0
-        };
+        let hidden_offset =
+            if source_readout == OutputReadout::Full && readout != OutputReadout::Full {
+                original.tokens.len().saturating_sub(1) * self.model.embedding_width()
+            } else {
+                0
+            };
         MetalDevice::copy_range(
             &command,
             hidden,
@@ -85,7 +84,7 @@ impl MetalBackend {
             0,
             self.hidden_elements(original.tokens.len(), readout)?,
         )?;
-        if !original.tokens.is_empty() {
+        if !original.tokens.is_empty() && self.model.heads.contains(&Head::LanguageModel) {
             MetalDevice::copy(&command, logits, &child.logits, 0, self.model.vocab_size)?;
         }
         child.tokens.clone_from(&original.tokens);
@@ -130,33 +129,21 @@ impl MetalBackend {
         };
         elements.ok_or_else(|| Error::invalid("Metal state shape overflow"))
     }
-    pub(super) fn hidden_elements(
-        &self,
-        tokens: usize,
-        readout: infer_ir::OutputReadout,
-    ) -> Result<usize> {
+    pub(super) fn hidden_elements(&self, tokens: usize, readout: OutputReadout) -> Result<usize> {
         tokens
-            .min(if readout == infer_ir::OutputReadout::Full {
+            .min(if readout == OutputReadout::Full {
                 tokens
             } else {
                 1
             })
-            .checked_mul(self.model.hidden_size)
+            .checked_mul(self.model.embedding_width())
             .ok_or_else(|| Error::invalid("hidden shape overflow"))
     }
-    pub(super) fn state_bytes(
-        &self,
-        capacity: usize,
-        readout: infer_ir::OutputReadout,
-    ) -> Result<u64> {
+    pub(super) fn state_bytes(&self, capacity: usize, readout: OutputReadout) -> Result<u64> {
         Ok(self.state_recipe.layout(capacity, readout)?.private_bytes)
     }
 
-    pub(super) fn empty(
-        &self,
-        capacity: usize,
-        readout: infer_ir::OutputReadout,
-    ) -> Result<Sequence> {
+    pub(super) fn empty(&self, capacity: usize, readout: OutputReadout) -> Result<Sequence> {
         let mut tensors = BTreeMap::new();
         let layout = self.state_recipe.layout(capacity, readout)?;
         self.state_recipe.visit(capacity, readout, |region| {
@@ -168,18 +155,22 @@ impl MetalBackend {
             Ok(())
         })?;
         let table_mirror = vec![u32::MAX; layout.max_pages];
-        let rows = if readout == infer_ir::OutputReadout::Full {
-            capacity
+        let hidden_width = self.model.embedding_width();
+        let logits_width = if self.model.heads.contains(&Head::LanguageModel) {
+            self.model.vocab_size
         } else {
             0
+        };
+        let rows = match readout {
+            OutputReadout::Full => capacity,
+            OutputReadout::Pooled(_) => 1,
+            OutputReadout::Logits | OutputReadout::None => 0,
         };
         Ok(Sequence {
             readback: Some(infer_ir::ModelOutput {
                 next_token: None,
-                logits: Vec::with_capacity(self.model.vocab_size),
-                hidden: (0..rows)
-                    .map(|_| vec![0.0; self.model.hidden_size])
-                    .collect(),
+                logits: Vec::with_capacity(logits_width),
+                hidden: (0..rows).map(|_| vec![0.0; hidden_width]).collect(),
 
                 tokens: Vec::new(),
             }),
@@ -190,7 +181,7 @@ impl MetalBackend {
             tokens: Vec::with_capacity(capacity),
             tensors,
             hidden: self.gpu.zeros(self.hidden_elements(capacity, readout)?)?,
-            logits: self.gpu.zeros(self.model.vocab_size)?,
+            logits: self.gpu.zeros(logits_width)?,
             probes: if self.config.probe_bytes > 0 {
                 Some(
                     self.gpu
@@ -213,6 +204,9 @@ impl MetalBackend {
         )
     }
     pub(super) fn reclaim(&mut self, count: usize) -> Result<()> {
+        if self.kv_buffers.is_empty() {
+            return Ok(());
+        }
         self.kv.reclaim(count)
     }
     pub(super) fn update_table(&mut self, id: StateId) -> Result<()> {
@@ -233,6 +227,9 @@ impl MetalBackend {
         end: usize,
         command: &metal::CommandBufferRef,
     ) -> Result<()> {
+        if self.kv_buffers.is_empty() {
+            return Ok(());
+        }
         let s = self
             .sequences
             .get_mut(&id)
@@ -270,8 +267,7 @@ impl MetalBackend {
         }
         let readout = self.sequences[&id].readout;
         let Some(cached) = self.kv.attach_prefix_where(tokens, maximum, |cache| {
-            readout != infer_ir::OutputReadout::Full
-                || cache.readout == infer_ir::OutputReadout::Full
+            readout != OutputReadout::Full || cache.readout == OutputReadout::Full
         })?
         else {
             return Ok(0);
@@ -317,7 +313,7 @@ impl MetalBackend {
         &mut self,
         id: StateId,
         capacity: usize,
-        readout: infer_ir::OutputReadout,
+        readout: OutputReadout,
     ) -> Result<()> {
         if self.sequences.contains_key(&id) {
             return Err(Error::new(ErrorCode::Conflict, "Metal state exists"));

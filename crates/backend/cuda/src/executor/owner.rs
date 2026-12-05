@@ -50,7 +50,9 @@ impl CudaBackend {
             .ready
             .take()
             .ok_or_else(|| Error::invariant("CUDA executor is not idle"))?;
-        executor.capture_funded_pool();
+        if !executor.loaded.is_encoder() {
+            executor.capture_funded_pool();
+        }
         Self::from_executor(*executor)
     }
     fn from_executor(executor: CudaExecutor) -> Result<Self> {

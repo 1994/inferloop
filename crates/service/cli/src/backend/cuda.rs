@@ -16,6 +16,9 @@ use super::speculation;
 use crate::support::human_bytes;
 use std::time::Instant;
 
+/// Default concurrent request slots for KV-free bidirectional encoder models.
+const DEFAULT_ENCODER_MAX_SEQS: usize = 64;
+
 pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<SelectedBackend> {
     let mut automatic_fast = false;
     let result = load_once(path, memory_bytes, selection, &mut automatic_fast);
@@ -82,20 +85,7 @@ fn load_once(
         device,
         path,
         infer_core::ModelId::ONE,
-        LoadOptions {
-            prefill_width: selection.max_num_batched_tokens.unwrap_or(0),
-            mtp_depth: summary.mtp_depth,
-            draft_model: selection.draft_model.clone(),
-            autotune: selection.autotune,
-            device_timing: infer_ir::DeviceTimingConfig {
-                mode: selection.device_timing,
-                ..infer_ir::DeviceTimingConfig::default()
-            },
-            attention_profile: summary.attention_profile.into(),
-            vision: !selection.text_only,
-            kv_cache: selection.kv_cache_dtype,
-            ..LoadOptions::default()
-        },
+        build_load_options(selection, &summary),
     )
     .map_err(|error| load_failure(&error, budget, selection))?;
     report_tuning(loaded.tuning());
@@ -114,7 +104,11 @@ fn load_once(
         );
         return Err(load_failure(&error, budget, selection));
     };
-    let device_states = loaded.profile().resident_states();
+    let device_states = if loaded.is_encoder() {
+        DEFAULT_ENCODER_MAX_SEQS
+    } else {
+        loaded.profile().resident_states()
+    };
     let maximum_states = selection
         .max_num_seqs
         .unwrap_or(device_states)
@@ -129,16 +123,42 @@ fn load_once(
         elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         "model loaded"
     );
+    let is_encoder = loaded.is_encoder();
     let backend = resident_backend(
         loaded,
         state_budget,
         maximum_states,
-        *automatic_fast,
+        *automatic_fast && !is_encoder,
         selection.max_num_seqs.is_none(),
-        selection.pool_capture,
+        if is_encoder {
+            super::PoolCapture::OnDemand
+        } else {
+            selection.pool_capture
+        },
     )
     .map_err(|error| load_failure(&error, budget, selection))?;
     Ok(SelectedBackend::Cuda(Box::new(backend)))
+}
+
+fn build_load_options(selection: &Selection, summary: &PackageSummary) -> LoadOptions {
+    LoadOptions {
+        prefill_width: if summary.is_encoder {
+            0
+        } else {
+            selection.max_num_batched_tokens.unwrap_or(0)
+        },
+        mtp_depth: summary.mtp_depth,
+        draft_model: selection.draft_model.clone(),
+        autotune: selection.autotune,
+        device_timing: infer_ir::DeviceTimingConfig {
+            mode: selection.device_timing,
+            ..infer_ir::DeviceTimingConfig::default()
+        },
+        attention_profile: summary.attention_profile.into(),
+        vision: !selection.text_only,
+        kv_cache: selection.kv_cache_dtype,
+        ..LoadOptions::default()
+    }
 }
 
 /// Open the ordinal this deployment selected, naming it in a failure instead of leaving only the
@@ -341,6 +361,7 @@ fn report_tuning(report: &TuningReport) {
 /// from one read of the metadata.
 struct PackageSummary {
     provider: String,
+    is_encoder: bool,
     layers: usize,
     hidden: usize,
     vocab: usize,
@@ -418,6 +439,7 @@ fn preflight(
     );
     Ok(PackageSummary {
         provider: package.provider.metadata().name,
+        is_encoder: package.imported.model.backbone == infer_ir::BackboneKind::Encoder,
         layers: package.imported.model.mixers.len(),
         hidden: package.imported.model.hidden_size,
         vocab: package.imported.model.vocab_size,

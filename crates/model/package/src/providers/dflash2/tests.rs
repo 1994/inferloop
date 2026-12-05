@@ -17,6 +17,7 @@ fn decoder(hidden_size: usize, layers: usize) -> ModelIr {
         backbone: BackboneKind::Decoder,
         vocab_size: 32,
         hidden_size,
+        embedding_dim: None,
         max_sequence: 128,
         mixers: vec![
             Mixer::Attention {

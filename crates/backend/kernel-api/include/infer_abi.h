@@ -40,6 +40,7 @@ typedef uint32_t infer_u32;
 #define INFER_ENCODING_AFFINE8G128 16u
 #define INFER_UNARY_SILU 0u
 #define INFER_UNARY_SIGMOID 1u
+#define INFER_UNARY_GELU_TANH 2u
 #define INFER_BINARY_ADD 0u
 #define INFER_BINARY_MULTIPLY 1u
 typedef struct RowSpan {
@@ -146,5 +147,24 @@ typedef struct MoeCombineArgs {
 } MoeCombineArgs;
 typedef struct ScaleArgs {
   infer_u32 width;
+  infer_u32 scalar;
+  infer_u32 encodings;
 } ScaleArgs;
+typedef struct ScaleConstArgs {
+  infer_u32 width;
+  float scale;
+} ScaleConstArgs;
+typedef struct UnitNormArgs {
+  infer_u32 width;
+  infer_u32 head_dim;
+  float epsilon;
+} UnitNormArgs;
+typedef struct BidirectionalAttentionArgs {
+  infer_u32 width;
+  infer_u32 query_heads;
+  infer_u32 kv_heads;
+  infer_u32 head_dim;
+  infer_u32 window;
+  float scale;
+} BidirectionalAttentionArgs;
 #endif

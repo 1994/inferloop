@@ -8,6 +8,7 @@ fn model(layers: usize) -> ModelIr {
         backbone: BackboneKind::Decoder,
         vocab_size: 32,
         hidden_size: 8,
+        embedding_dim: None,
         max_sequence: 64,
         mixers: vec![
             Mixer::Attention {

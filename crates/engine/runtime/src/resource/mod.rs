@@ -173,7 +173,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             let command = match pending.phase {
                 ResourcePhase::Reserve => {
                     let capacity = record.plan.reserved_tokens;
-                    let readout = retained_readout(&record.request.workload);
+                    let readout = retained_readout(&record.request.workload, &self.model.backbone);
                     if record.media.is_some() {
                         ResourceCommand::ReserveMedia {
                             state,

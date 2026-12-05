@@ -141,6 +141,8 @@ fn attention_appends_one_kv_row_of_all_kv_heads() -> Result<()> {
             window: Some(32),
             bias: None,
             sinks: false,
+            bidirectional: false,
+            scale: None,
         },
         &[1, 2, 3],
         &[(4, 128)],
@@ -284,6 +286,8 @@ fn attention_with_a_relative_bias_or_sinks_has_no_dense_abi() -> Result<()> {
             window: None,
             bias,
             sinks,
+            bidirectional: false,
+            scale: None,
         };
         let (node, specs) = lowered_node(op, &[1, 2, 3], &[(4, 128)])?;
         assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 3], PAGES).is_err());

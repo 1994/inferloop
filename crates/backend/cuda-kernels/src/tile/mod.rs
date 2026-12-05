@@ -9,6 +9,7 @@ use block_residual::TileBlockResidual;
 use cuda_core::DType;
 pub use cutile::prelude::Scope;
 use cutile::prelude::Tensor;
+use encoder::TileEncoder;
 use infer_core::{Error, ErrorCode, Result};
 use mlp::TileMlp;
 use moe::TileMoe;
@@ -24,6 +25,7 @@ use vision::TileVision;
 
 pub mod attention;
 mod block_residual;
+mod encoder;
 mod identities;
 pub mod identity;
 pub mod jit;
@@ -57,6 +59,7 @@ pub fn kernels(ordinal: usize) -> Kernels {
         moe: Box::new(TileMoe::new(ordinal)),
         sampling: Box::new(TileSampling::new(ordinal)),
         block_residual: Box::new(TileBlockResidual::new(ordinal)),
+        encoder: Box::new(TileEncoder::new(ordinal)),
     }
 }
 

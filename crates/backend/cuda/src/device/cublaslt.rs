@@ -234,7 +234,7 @@ fn build(device: &CudaDevice) -> Option<Context> {
     unsafe_code,
     reason = "Audited launch: the operands are live device tensors whose extents the caller checked against each other"
 )]
-unsafe fn launch(context: &Context, product: &Product) -> StdResult<(), i32> {
+unsafe fn launch(context: &Context, product: &Product, out_type: i32) -> StdResult<(), i32> {
     let Some(api) = api() else {
         return Err(-1);
     };
@@ -269,7 +269,7 @@ unsafe fn launch(context: &Context, product: &Product) -> StdResult<(), i32> {
             k,
             beta,
             out,
-            DATATYPE_F32,
+            out_type,
             n,
             COMPUTE_32F,
             GEMM_DEFAULT,
@@ -291,11 +291,11 @@ struct Product {
 }
 
 impl Product {
-    fn new(
+    fn checked<O>(
         [m, n, k]: [usize; GEMM_OPERANDS],
         activations: Buffer<'_, Bf16>,
         weights: Buffer<'_, Bf16>,
-        out: Buffer<'_, f32>,
+        out: Buffer<'_, O>,
     ) -> Result<Self> {
         let extent =
             |value: usize| i32::try_from(value).map_err(|_| Error::invalid("cuBLAS extent"));
@@ -312,6 +312,15 @@ impl Product {
             k: extent(k)?,
             pointers: [activations.address(), weights.address(), out.address()],
         })
+    }
+
+    fn new(
+        extents: [usize; GEMM_OPERANDS],
+        activations: Buffer<'_, Bf16>,
+        weights: Buffer<'_, Bf16>,
+        out: Buffer<'_, f32>,
+    ) -> Result<Self> {
+        Self::checked(extents, activations, weights, out)
     }
 }
 
@@ -335,7 +344,31 @@ pub fn gemm_bf16(
         .ok_or_else(|| Error::invalid("cuBLAS handle unavailable for this device"))?;
     let product = Product::new(extents, activations, weights, out)?;
     // SAFETY: the three buffers are live for the call and their extents were just checked.
-    let status = unsafe { launch(&context, &product) };
+    let status = unsafe { launch(&context, &product, DATATYPE_F32) };
+    status.map_err(|code| Error::new(ErrorCode::Backend, format!("cublasGemmEx status {code}")))
+}
+
+/// Run `out[m, n] = activations[m, k] * weights[n, k]^T` in bf16 with f32 accumulation and bf16
+/// output, with `extents` `[m, n, k]`.
+///
+/// # Errors
+/// Rejects operands whose extents disagree, or reports the driver's status.
+#[expect(
+    unsafe_code,
+    reason = "Audited launch: the three buffers outlive the call and their extents are checked against each other"
+)]
+pub fn gemm_bf16_out(
+    device: &CudaDevice,
+    extents: [usize; GEMM_OPERANDS],
+    activations: Buffer<'_, Bf16>,
+    weights: Buffer<'_, Bf16>,
+    out: Buffer<'_, Bf16>,
+) -> Result<()> {
+    let context = context_for(device)
+        .ok_or_else(|| Error::invalid("cuBLAS handle unavailable for this device"))?;
+    let product = Product::checked(extents, activations, weights, out)?;
+    // SAFETY: the three buffers are live for the call and their extents were just checked.
+    let status = unsafe { launch(&context, &product, DATATYPE_BF16) };
     status.map_err(|code| Error::new(ErrorCode::Backend, format!("cublasGemmEx status {code}")))
 }
 
@@ -409,7 +442,7 @@ impl Support {
         };
         // SAFETY: the operands are live allocations whose extents were checked, and the stream
         // belongs to this device.
-        let status = unsafe { launch(&context, &product) };
+        let status = unsafe { launch(&context, &product, DATATYPE_F32) };
         status.map_err(|code| device_error(format!("cublasGemmEx warmup status {code}")))?;
         self.device
             .reclaim_barrier()
@@ -527,7 +560,7 @@ impl Foreign for GemmBf16 {
         }
         // SAFETY: the operand extents were checked in `new`, the recording keeps them alive, and
         // the stream matches the one the handle was created for.
-        let status = unsafe { launch(&self.context, &self.product) };
+        let status = unsafe { launch(&self.context, &self.product, DATATYPE_F32) };
         status.map_err(|code| Error::new(ErrorCode::Backend, format!("cublasGemmEx status {code}")))
     }
 }

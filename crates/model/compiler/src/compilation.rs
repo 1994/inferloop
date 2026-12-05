@@ -2,7 +2,7 @@
 use infer_core::{Error, ProgramId, Result};
 use infer_ir::{
     CapabilityRequirements, CompiledOp, DataflowGraph, DeviceCapabilities, ExecutionIr,
-    ExecutionProgram, ModelIr, OperationIr, PrecisionPlan, TensorNode,
+    ExecutionProgram, Head, ModelIr, OperationIr, PrecisionPlan, TensorNode,
 };
 use infer_kernel_api::KernelRegistry;
 
@@ -23,6 +23,9 @@ pub fn lower(
     }
     model.validate()?;
     graph.validate()?;
+    if model.heads.contains(&Head::LanguageModel) && graph.logits.is_none() {
+        return Err(Error::invalid("language-model graph has no logits result"));
+    }
     let operations = graph
         .nodes
         .iter()

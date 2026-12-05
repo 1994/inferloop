@@ -1,12 +1,16 @@
 //! Derive cold-start service limits from the loaded graph and backend contracts.
 use infer_core::{ProgramId, Result};
-use infer_ir::{ModelIr, PrecisionPlan};
+use infer_ir::{BackboneKind, BackendKind, ModelIr, PrecisionPlan};
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::RuntimeConfig;
 use infer_spi::BackendProvider;
 
 /// Fallback logical CUDA prefill chunk when the backend does not report graph geometry.
 const CUDA_PREFILL_CHUNK_TOKENS: usize = 64;
+/// Default token budget packed into one bidirectional encoder step (e.g. 64 x 512 tokens).
+const ENCODER_MAX_BATCHED_TOKENS: usize = 32_768;
+/// Default sequences packed into one bidirectional encoder step (matches submission ABI limit).
+const ENCODER_BATCH_SEQS: usize = 64;
 
 /// Step GPU-time budget for device serving: wide enough that the scheduler packs every ready
 /// decode and a prompt chunk, and leaves `max_num_batched_tokens` to bound a step. The
@@ -61,12 +65,12 @@ pub fn derive_config(
     let profile = backend.execution_profile();
     let width = match &profile {
         Some(profile) => Some(profile.prefill_width),
-        None if capabilities.backend_kind() == infer_ir::BackendKind::Cuda => {
-            Some(CUDA_PREFILL_CHUNK_TOKENS)
-        }
+        None if capabilities.backend_kind() == BackendKind::Cuda => Some(CUDA_PREFILL_CHUNK_TOKENS),
         None => None,
     };
-    if let Some(width) = width {
+    if model.backbone == BackboneKind::Encoder {
+        encoder_limits(config, model);
+    } else if let Some(width) = width {
         let automatic = profile
             .as_ref()
             .is_some_and(|profile| profile.automatic_prefill);
@@ -79,7 +83,7 @@ pub fn derive_config(
     // Cold graph capture can take as long as a device submission. The generic resource
     // default is intended for already-warm pools and is too short for JIT-backed loading.
     config.resource_timeout_us = config.submission_timeout_us;
-    if capabilities.backend_kind() == infer_ir::BackendKind::Cuda {
+    if capabilities.backend_kind() == BackendKind::Cuda {
         config.resource_timeout_us = config.resource_timeout_us.max(CUDA_RESOURCE_TIMEOUT_US);
     }
     if let Some(cache) = backend.kv_cache() {
@@ -116,6 +120,26 @@ fn prefill_limits(config: &mut RuntimeConfig, width: usize, automatic: bool) {
         complete_round
     };
     config.max_num_batched_tokens = config.max_num_batched_tokens.max(minimum);
+}
+
+/// Configure whole-sequence atomic packing for bidirectional encoder models.
+fn encoder_limits(config: &mut RuntimeConfig, model: &ModelIr) {
+    let token_budget = config
+        .max_num_batched_tokens
+        .max(ENCODER_MAX_BATCHED_TOKENS);
+    config.scheduler.atomic_forward = true;
+    config.scheduler.forward_chunk_tokens = model.max_sequence.min(token_budget).max(1);
+    config.scheduler.max_singleton_gpu_us = config
+        .scheduler
+        .max_singleton_gpu_us
+        .max(DEVICE_STEP_BUDGET_US);
+    config.max_num_batched_tokens = token_budget;
+    config.max_num_seqs = config.max_num_seqs.clamp(1, ENCODER_BATCH_SEQS);
+    // Encoders hold no physical KV cache; keep enough logical pages for a full ragged batch.
+    let needed_pages = token_budget
+        .div_ceil(config.block_size.max(1))
+        .saturating_add(ENCODER_BATCH_SEQS);
+    config.num_gpu_blocks = config.num_gpu_blocks.max(needed_pages);
 }
 
 #[cfg(test)]

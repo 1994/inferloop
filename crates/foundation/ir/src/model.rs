@@ -182,16 +182,30 @@ pub struct ModelIr {
     /// (vision deepstack); zero for families without them.
     #[serde(default)]
     pub media_features: usize,
+    /// Output embedding width when the model projects hidden states to a different embedding
+    /// space; `None` means the embedding width equals [`Self::hidden_size`].
+    #[serde(default)]
+    pub embedding_dim: Option<usize>,
     /// Wiring between layer applications beyond a plain residual stream, when the family has it.
     #[serde(default)]
     pub topology: Option<Topology>,
 }
 impl ModelIr {
+    /// Width of one embedding vector produced by this model.
+    #[must_use]
+    pub const fn embedding_width(&self) -> usize {
+        match self.embedding_dim {
+            Some(dim) => dim,
+            None => self.hidden_size,
+        }
+    }
+
     /// # Errors
     /// Returns an invalid-input or invariant error if dimensions, identities, ranges, or ownership are inconsistent.
     pub fn validate(&self) -> Result<()> {
         if self.vocab_size < 2
             || self.hidden_size == 0
+            || self.embedding_dim == Some(0)
             || self.max_sequence == 0
             || self.mixers.is_empty()
             || self.heads.is_empty()
@@ -276,6 +290,7 @@ impl ModelIr {
         }
         match &self.topology {
             Some(Topology::BlockResidual(block)) => block.validate(self.mixers.len()),
+            Some(Topology::PleEncoder(encoder)) => encoder.validate(self.mixers.len()),
             None => Ok(()),
         }
     }

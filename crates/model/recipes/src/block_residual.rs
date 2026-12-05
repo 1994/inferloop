@@ -556,6 +556,8 @@ impl Recipe<'_> {
                 window: heads.window,
                 bias: Some(RelativeBias { rank, extent }),
                 sinks: true,
+                bidirectional: false,
+                scale: None,
             },
             vec![q, k, v, relative, bank, sinks],
             &[query_width],

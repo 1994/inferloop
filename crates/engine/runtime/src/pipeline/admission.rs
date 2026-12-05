@@ -196,7 +196,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         }
         self.validate_request_admission(&prepared.request)?;
         let capacity = prepared.plan.reserved_tokens;
-        let readout = retained_readout(&prepared.request.workload);
+        let readout = retained_readout(&prepared.request.workload, &self.model.backbone);
         Ok(prepared.media.clone().map_or_else(
             || infer_spi::ResourceCommand::ReservationBytes { capacity, readout },
             |media| infer_spi::ResourceCommand::ReservationBytesMedia {
@@ -410,7 +410,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 self.check_admission_with_bytes(&request, &plan, bytes)?
             }
             ReservationQuote::Query => {
-                let readout = retained_readout(&request.workload);
+                let readout = retained_readout(&request.workload, &self.model.backbone);
                 if media.is_some() {
                     self.backend
                         .prepare_state_reservation_for_media(plan.reserved_tokens, readout)?;
@@ -491,7 +491,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             infer_spi::ResourceCommand::ReserveMedia {
                 state,
                 capacity: prepared.plan.reserved_tokens,
-                readout: retained_readout(&prepared.request.workload),
+                readout: retained_readout(&prepared.request.workload, &self.model.backbone),
                 media: prepared.media.clone().ok_or_else(|| {
                     Error::invariant("media reserve without a prepared media plan")
                 })?,
@@ -500,7 +500,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             infer_spi::ResourceCommand::Reserve {
                 state,
                 capacity: prepared.plan.reserved_tokens,
-                readout: retained_readout(&prepared.request.workload),
+                readout: retained_readout(&prepared.request.workload, &self.model.backbone),
             }
         };
         let attempt =
@@ -597,7 +597,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         if let Some(recipe) = self.backend.state_recipe() {
             recipe.visit(
                 prepared.plan.reserved_tokens,
-                retained_readout(&prepared.request.workload),
+                retained_readout(&prepared.request.workload, &self.model.backbone),
                 |region| {
                     // Numerical readbacks and their row headers are already charged by retained_bytes.
                     if region.region.memory == infer_ir::StateMemory::HostMirror

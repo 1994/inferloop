@@ -1,5 +1,5 @@
 use super::{StateExtent, StateMemory, StateRecipe, StateRegion, StateRegionKind, StateReset};
-use crate::{DataflowGraph, ModelIr, StateKind, TensorStorage};
+use crate::{DataflowGraph, Head, ModelIr, StateKind, TensorStorage};
 use infer_core::{Error, Result};
 
 /// Region slots reserved beyond per-tensor regions when pre-allocating the region list;
@@ -130,16 +130,22 @@ impl StateRecipe {
         lease_bytes: usize,
         regions: &mut Vec<StateRegion>,
     ) {
+        let hidden_width = model.embedding_width();
+        let logits_width = if model.heads.contains(&Head::LanguageModel) {
+            model.vocab_size
+        } else {
+            0
+        };
         for (kind, extent, bytes, reset) in [
             (
                 StateRegionKind::Hidden,
-                StateExtent::Hidden(model.hidden_size),
+                StateExtent::Hidden(hidden_width),
                 element_bytes,
                 StateReset::Zero,
             ),
             (
                 StateRegionKind::Logits,
-                StateExtent::Fixed(model.vocab_size),
+                StateExtent::Fixed(logits_width),
                 element_bytes,
                 StateReset::Zero,
             ),
@@ -164,10 +170,17 @@ impl StateRecipe {
                 reset,
             });
         }
-        Self::compile_mirrors(model, element_bytes, lease_bytes, regions);
+        Self::compile_mirrors(
+            hidden_width,
+            logits_width,
+            element_bytes,
+            lease_bytes,
+            regions,
+        );
     }
     fn compile_mirrors(
-        model: &ModelIr,
+        hidden_width: usize,
+        logits_width: usize,
         element_bytes: usize,
         lease_bytes: usize,
         regions: &mut Vec<StateRegion>,
@@ -197,12 +210,12 @@ impl StateRecipe {
         for (kind, extent, bytes) in [
             (
                 StateRegionKind::Hidden,
-                StateExtent::FullTokens(model.hidden_size),
+                StateExtent::FullTokens(hidden_width),
                 element_bytes,
             ),
             (
                 StateRegionKind::Logits,
-                StateExtent::Fixed(model.vocab_size),
+                StateExtent::Fixed(logits_width),
                 element_bytes,
             ),
             (

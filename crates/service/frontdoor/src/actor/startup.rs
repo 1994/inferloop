@@ -67,8 +67,13 @@ impl RuntimeHandle {
             "observe",
         )?;
         let observation_bytes = observation_bytes(engine.config())?;
+        let submission_queue = engine
+            .config()
+            .max_num_seqs
+            .saturating_mul(2)
+            .max(ENGINE_SUBMISSION_QUEUE);
         let engine = engine.into_threaded(
-            ENGINE_SUBMISSION_QUEUE,
+            submission_queue,
             Duration::from_millis(config.device_control_timeout_ms),
         )?;
         let (sender, receiver) = mpsc::sync_channel(COMMAND_CHANNEL_CAPACITY);

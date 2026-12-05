@@ -17,6 +17,9 @@ impl CudaExecutor {
         capacity: usize,
         readout: OutputReadout,
     ) -> Result<()> {
+        if self.loaded.is_encoder() {
+            return Ok(());
+        }
         self.prepare_reservation_for(capacity, readout)
     }
 
@@ -25,6 +28,9 @@ impl CudaExecutor {
         capacity: usize,
         readout: OutputReadout,
     ) -> Result<Option<u64>> {
+        if self.loaded.is_encoder() {
+            return Ok(Some(0));
+        }
         // Prefill still needs the sequence's own program even when decode will lease a slot.
         // Capture and cached-shell accounting must use the same price as reserve().
         let private = self.private_verification_for(capacity, readout, true);
@@ -38,6 +44,9 @@ impl CudaExecutor {
         readout: OutputReadout,
         media: &infer_ir::MediaPlan,
     ) -> Result<Option<u64>> {
+        if self.loaded.is_encoder() {
+            return Ok(Some(0));
+        }
         // Media prefill bypasses slot/home programs and additionally retains encoded rows plus
         // the bounded encoder transient peak; price the same allowance reserve_media charges.
         let private = true;
@@ -122,6 +131,9 @@ impl CudaExecutor {
     /// so the engine charges each step the pages it adds. A private sequence prepaid its whole
     /// capacity, which is never charged again.
     pub(super) fn state_page_growth(&self, state: StateId) -> Result<Option<PageGrowth>> {
+        if self.loaded.is_encoder() {
+            return Ok(None);
+        }
         let sequence = self
             .states
             .get(&state)
@@ -169,6 +181,9 @@ impl CudaExecutor {
         maximum: usize,
     ) -> Result<usize> {
         self.idle()?;
+        if self.loaded.is_encoder() {
+            return Ok(0);
+        }
         let Some(sequence) = self.states.get_mut(&state) else {
             return Ok(0);
         };

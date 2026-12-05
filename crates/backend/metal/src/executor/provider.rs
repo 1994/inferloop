@@ -122,9 +122,16 @@ impl BackendProvider for MetalBackend {
         Ok(Some(self.config.memory_bytes.saturating_sub(used)))
     }
     fn kv_cache(&self) -> Option<KvCacheInspection> {
-        Some(self.kv_inspection())
+        if self.kv_buffers.is_empty() {
+            None
+        } else {
+            Some(self.kv_inspection())
+        }
     }
     fn state_page_growth(&self, state: StateId) -> Result<Option<PageGrowth>> {
+        if self.kv_buffers.is_empty() {
+            return Ok(None);
+        }
         let s = self
             .sequences
             .get(&state)
@@ -135,6 +142,9 @@ impl BackendProvider for MetalBackend {
         true
     }
     fn reusable_prefix_for(&self, state: StateId, tokens: &[u32], maximum: usize) -> usize {
+        if self.kv_buffers.is_empty() {
+            return 0;
+        }
         let Some(sequence) = self.sequences.get(&state) else {
             return 0;
         };
@@ -144,9 +154,15 @@ impl BackendProvider for MetalBackend {
         })
     }
     fn reusable_prefix(&self, tokens: &[u32], maximum: usize) -> usize {
+        if self.kv_buffers.is_empty() {
+            return 0;
+        }
         self.kv.matched_tokens(tokens, maximum)
     }
     fn reuse_prefix(&mut self, id: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
+        if self.kv_buffers.is_empty() {
+            return Ok(0);
+        }
         self.provider_reuse_prefix(id, tokens, maximum)
     }
 

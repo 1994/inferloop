@@ -21,6 +21,11 @@ mod capture_rope;
 mod capture_state;
 mod dense_group;
 pub(crate) mod dflash2;
+pub(crate) mod encoder;
+#[cfg(test)]
+#[cfg(feature = "cuda")]
+mod encoder_tests;
+mod encoder_vision;
 pub(crate) mod fp8_gemm;
 pub(crate) mod fusion_batch;
 pub(crate) mod kernels;

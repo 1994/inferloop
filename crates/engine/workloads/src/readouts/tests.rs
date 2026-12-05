@@ -35,6 +35,7 @@ fn model() -> ModelIr {
         backbone: BackboneKind::Recurrent,
         vocab_size: 8,
         hidden_size: 2,
+        embedding_dim: None,
         max_sequence: 16,
         mixers: vec![Mixer::Recurrent { state_width: 2 }],
         feed_forward: FeedForward::Dense { intermediate: 4 },

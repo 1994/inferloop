@@ -1,13 +1,17 @@
 use crate::RequestRecord;
 use infer_core::{Error, Result};
-use infer_ir::{ExecutionInput, OutputReadout, Workload};
+use infer_ir::{BackboneKind, ExecutionInput, OutputReadout, Workload};
 
-pub fn prepare(record: &RequestRecord, count: usize) -> Result<ExecutionInput> {
+pub fn prepare(
+    record: &RequestRecord,
+    count: usize,
+    backbone: &BackboneKind,
+) -> Result<ExecutionInput> {
     let end = record
         .prefill_done
         .checked_add(count)
         .ok_or_else(|| Error::invariant("prefill cursor overflow"))?;
-    let readout = readout(record, end);
+    let readout = readout(record, end, backbone);
     let prompt = record.context.prompt.len();
     let span = if end <= prompt {
         record.context.prompt.span(record.prefill_done..end)?
@@ -20,11 +24,11 @@ pub fn prepare(record: &RequestRecord, count: usize) -> Result<ExecutionInput> {
     };
     Ok(ExecutionInput::Prefill { span, readout })
 }
-pub fn readout(record: &RequestRecord, end: usize) -> OutputReadout {
+pub fn readout(record: &RequestRecord, end: usize, backbone: &BackboneKind) -> OutputReadout {
     if end < record.prefill_target {
         OutputReadout::None
     } else {
-        record.request.workload.final_readout()
+        record.request.workload.final_readout_for(backbone)
     }
 }
 pub fn commit(record: &mut RequestRecord, count: usize) -> Result<usize> {
@@ -39,6 +43,6 @@ pub fn commit(record: &mut RequestRecord, count: usize) -> Result<usize> {
     Ok(end)
 }
 
-pub const fn retained_readout(workload: &Workload) -> OutputReadout {
-    workload.final_readout()
+pub const fn retained_readout(workload: &Workload, backbone: &BackboneKind) -> OutputReadout {
+    workload.final_readout_for(backbone)
 }

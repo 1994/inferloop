@@ -341,6 +341,11 @@ impl Capture<'_> {
             | TensorOp::Concat
             | TensorOp::Subtract
             | TensorOp::GatedUpdate => self.record_block_residual(node, output, part)?,
+            TensorOp::GeluTanh | TensorOp::ScaleConst { .. } => {
+                return Err(Error::unsupported(
+                    "encoder-only operator is executed by the bidirectional CUDA encoder path",
+                ));
+            }
         }
         Ok(())
     }
