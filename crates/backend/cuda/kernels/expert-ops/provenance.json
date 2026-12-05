@@ -11,8 +11,8 @@
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "3ba6323799f9631418545118c6d4c1f2018440b17c30258b93481269fd954696",
-  "ptx_sha256": "6a7a6430d73b71eda3ec62629ead170b07bda85ac53988c96e4afde4ffc6b3fe",
+  "source_sha256": "106a33c51b9ac22a29947f511b1ec1f11a7ef15b9bb0981b7f912d448ffadc3a",
+  "ptx_sha256": "82773ffaf4c9c6cec56d3df99a2137c5c7def8928dd70a555bc8091729524694",
   "numeric_evidence": "crates/backend/cuda/src/resident/moe/packed_tests.rs against an F64 reference of the same staged values",
   "contract": "Routed expert projections over weight-only NVFP4 (E2M1 codes, E4M3 scale per 16, F32 factor per expert), MXFP8 (E4M3, UE8M0 per 32) and Q8_0 (F16 scale per 32 int8) banks. Few routed rows: F32 activations and accumulation, one warp per output. Expert-major (prompt chunks): BF16 tensor-core products with F32 accumulation; weights decode to BF16 (exact for NVFP4 and MXFP8, the factor applied to the outputs; Q8_0 rounds), activations round to BF16"
 }

@@ -5,7 +5,7 @@
 //! keeps their memory alive through each buffer's owner.
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::recording::Foreign;
-use cuda_core::{Function, launch_kernel};
+use cuda_core::{Function, launch_kernel, launch_kernel_pdl};
 use infer_core::{Error, ErrorCode, Result};
 use std::ffi::c_void;
 use std::ptr;
@@ -36,6 +36,8 @@ pub struct KernelLaunch {
     grid: u32,
     threads: u32,
     arguments: Vec<Argument>,
+    /// Launch with programmatic stream serialization; see [`Self::dependent`].
+    dependent: bool,
 }
 
 impl KernelLaunch {
@@ -64,7 +66,25 @@ impl KernelLaunch {
             grid,
             threads,
             arguments,
+            dependent: false,
         }
+    }
+
+    /// Launch with programmatic stream serialization: the grid may be scheduled while the
+    /// previous kernel on the stream finishes, which hides the launch latency between them.
+    ///
+    /// # Safety
+    /// Every thread of the kernel must execute `griddepcontrol.wait`, which returns once the
+    /// previous grid has completed and its memory is visible, before it reads or writes any
+    /// memory; otherwise it may race with that grid.
+    #[expect(
+        unsafe_code,
+        reason = "Overlapping a grid with its predecessor is sound only for kernels that wait first"
+    )]
+    #[must_use]
+    pub const unsafe fn dependent(mut self) -> Self {
+        self.dependent = true;
+        self
     }
 
     /// What a graph recording this launch must hold: the module behind its function.
@@ -96,10 +116,15 @@ impl KernelLaunch {
             .collect();
         // SAFETY: `self.function` keeps the module loaded for as long as the handle is used.
         let function = unsafe { self.function.cu_function() };
+        let launch = if self.dependent {
+            launch_kernel_pdl
+        } else {
+            launch_kernel
+        };
         // SAFETY: `parameters` points into `self.arguments`, alive for the call, and `new`'s
-        // contract covers their types and addresses.
+        // contract covers their types and addresses; `dependent` covers the predecessor wait.
         unsafe {
-            launch_kernel(
+            launch(
                 function,
                 (self.grid, 1, 1),
                 (self.threads, 1, 1),

@@ -146,3 +146,8 @@ D3 续（2026-12-05）：expert 的 softcap SwiGLU 原是 split（两次 launch�
 7 个小 kernel。IR 新增 `SoftcapGlu { gate_cap, up_cap, run }`，直接按 gate/up 的存储顺序（`run` 个 gate 后接
 `run` 个 up；交错为 1）读 w13 的输出，一个 kernel、同样的运算顺序；参考实现由原 softcap、sigmoid 组合而来。
 每 token 少约 290 次 launch：HF TPOT 7.95 → 7.73 ms，GGUF 8.13 → 7.94 ms，TTFT 约快 2 ms。
+
+启动间隙（2026-12-05）：每 token 约 1800 个 kernel，间隙约 0.75 ms。手写 kernel（`inkling-ops`、`expert-ops`、
+`dense-gemv`）改为 PDL 启动：每个入口先 `griddepcontrol.wait` 再放行后继，只重叠启动延迟。图内微基准每条边
+约省 0.21 µs；只有手写 → 手写的边受益，实测 HF −0.05 ms、GGUF −0.1 ms，Qwen3.5-2B 在噪声内。把剩余的
+cuTile 小 kernel（norm、unary/binary、append、combine）换成手写后，收益随之增加。
