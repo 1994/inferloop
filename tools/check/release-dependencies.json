@@ -2,7 +2,7 @@
  "configurations": [
   {
    "backend": "cuda",
-   "crates": 331,
+   "crates": 332,
    "duplicates": {
     "base64": [
      "0.13.1",
@@ -96,7 +96,7 @@
      "2.0.21"
     ]
    },
-   "edges": 1096,
+   "edges": 1093,
    "features": [
     "cuda"
    ],
