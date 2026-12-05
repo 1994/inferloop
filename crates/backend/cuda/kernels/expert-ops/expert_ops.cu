@@ -18,8 +18,10 @@ namespace {
 // the previous kernel finishes. It waits for that kernel's completion and memory before touching
 // any memory, then lets the next kernel be scheduled; only the launch latency overlaps.
 __device__ __forceinline__ void await_predecessor() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 }
 
 

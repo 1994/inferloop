@@ -12,16 +12,20 @@
 #include <stdint.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#if !defined(INFER_NO_CLUSTER)
 #include <cooperative_groups.h>
+#endif
 
 namespace {
 
-// Every entry is launched with programmatic stream serialization, so it may be scheduled while
-// the previous kernel finishes. It waits for that kernel's completion and memory before touching
-// any memory, then lets the next kernel be scheduled; only the launch latency overlaps.
+// Every entry is launched with programmatic stream serialization on SM90+, so it may be
+// scheduled while the previous kernel finishes. On pre-SM90 targets the instructions compile
+// away and the host uses normal stream serialization.
 __device__ __forceinline__ void await_predecessor() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 }
 
 
@@ -284,6 +288,7 @@ __device__ __forceinline__ void attend(
 }
 
 
+#if !defined(INFER_NO_CLUSTER)
 // Shared state of one clustered attention CTA: its groups' running softmax states, then the
 // CTA's merged state, which the other CTAs of the cluster read.
 struct ClusterScratch {
@@ -465,6 +470,7 @@ __device__ __forceinline__ void attend_cluster_width(int per_lane, Args&&... arg
         attend_cluster_width<E, PER_LANE + 2>(per_lane, static_cast<Args&&>(args)...);
     }
 }
+#endif
 
 // `attend` with the per-lane width `per_lane` (dim / KEY_LANES, even since dim is a multiple of a
 // warp) as a compile-time constant, so each lane's query and output stay in registers.
@@ -843,6 +849,7 @@ __global__ void inkling_depth_mix(
     }
 }
 
+#if !defined(INFER_NO_CLUSTER)
 // The depth mixes of a few decode rows by up to MAX_MIX_QUERIES queries, each row spread over a
 // cluster of MIX_CLUSTER CTAs: CTA r keeps the r-th slice of the row of every source in registers,
 // the CTAs exchange their partial squares and per-query dots through distributed shared memory
@@ -1036,6 +1043,7 @@ __global__ void __cluster_dims__(MIX_CLUSTER, 1, 1) inkling_depth_mix_cluster(
     // No CTA leaves while another may still read its shared memory.
     cluster.sync();
 }
+#endif
 
 // Residual short convolution of kernel 4: (sum_lag w_lag x_{t-lag} + x_t) / sqrt(taps + 1).
 // History h0 (oldest), h1, h2 (newest) per channel. Static taps are `[channels, 4]` oldest
@@ -1123,6 +1131,7 @@ __global__ void inkling_sigmoid_route(
     }
 }
 
+#if !defined(INFER_NO_CLUSTER)
 // The clustered form of `inkling_attention_f32` for decode lanes; launched as
 // ATTENTION_CLUSTER CTAs of CLUSTER_ATTENTION_THREADS per (row, head).
 __global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_f32_cluster(
@@ -1137,6 +1146,7 @@ __global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_f32_
                                 dim, window, rank, extent, block, cache_rows, key_scale,
                                 value_scale);
 }
+#endif
 
 __global__ void inkling_attention_f32(
     float* out, const float* query, const float* keys, const float* values, const float* relative,
@@ -1150,6 +1160,7 @@ __global__ void inkling_attention_f32(
                  key_scale, value_scale);
 }
 
+#if !defined(INFER_NO_CLUSTER)
 // The clustered form of `inkling_attention_f16` for decode lanes; launched as
 // ATTENTION_CLUSTER CTAs of CLUSTER_ATTENTION_THREADS per (row, head).
 __global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_f16_cluster(
@@ -1164,6 +1175,7 @@ __global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_f16_
                                 dim, window, rank, extent, block, cache_rows, key_scale,
                                 value_scale);
 }
+#endif
 
 __global__ void inkling_attention_f16(
     float* out, const float* query, const __half* keys, const __half* values, const float* relative,
@@ -1177,6 +1189,7 @@ __global__ void inkling_attention_f16(
                  key_scale, value_scale);
 }
 
+#if !defined(INFER_NO_CLUSTER)
 // The clustered form of `inkling_attention_fp8` for decode lanes; launched as
 // ATTENTION_CLUSTER CTAs of CLUSTER_ATTENTION_THREADS per (row, head).
 __global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_fp8_cluster(
@@ -1191,6 +1204,7 @@ __global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_fp8_
                                 dim, window, rank, extent, block, cache_rows, key_scale,
                                 value_scale);
 }
+#endif
 
 __global__ void inkling_attention_fp8(
     float* out, const float* query, const __nv_fp8_e4m3* keys, const __nv_fp8_e4m3* values, const float* relative,

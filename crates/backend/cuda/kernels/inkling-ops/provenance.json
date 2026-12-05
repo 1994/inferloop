@@ -1,18 +1,18 @@
 {
-  "target": "sm_120",
+  "target": "sm_90",
   "compiler": "nvcc V13.5.37",
   "language": "CUDA C++ device code; no host C++ runtime",
   "arguments": [
     "--ptx",
-    "-arch=compute_120",
+    "-arch=compute_90",
     "-O3",
     "--fmad=false",
     "--ftz=false",
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "49b704db7a5df6a04e3bb1cd3a3385e9cb6ad65ca51d75352b79e8dde7ff2eb5",
-  "ptx_sha256": "254ddecf172a62403bc0b1b4b2814c7febfd8b017cded6be78758024b80d44a7",
+  "source_sha256": "5523ef9221a65d79b4c6b77ee0c55bbfc32932b731edb7d6eb855d419215d6ea",
+  "ptx_sha256": "9fc8af412dfbbd94d73e4403f96bc46dadae1370ed8900a9bc233497fc754ab2",
   "numeric_evidence": "crates/backend/cuda/src/resident/inkling_ops_tests.rs against infer-reference-ops",
-  "contract": "Block-residual decoder operators on F32 rows with F32 accumulation: softcap, subtraction, concatenation, unit RMS norm (one or two concatenated sources), gated update, per-head L2 clip with log-position gain, depth mix, residual short convolution (kernel 4, static or per-token taps), sigmoid routing, and paged attention with a hidden-state relative bias and sinks over F32/F16/FP8 caches"
+  "contract": "Block-residual decoder operators on F32 rows with F32 accumulation (SM90+ tier with PDL and thread-block clusters for Hopper and Blackwell)"
 }

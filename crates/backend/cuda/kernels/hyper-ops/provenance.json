@@ -1,18 +1,18 @@
 {
-  "target": "sm_120",
+  "target": "sm_90",
   "compiler": "nvcc V13.5.37",
   "language": "CUDA C++ device code; no host C++ runtime",
   "arguments": [
     "--ptx",
-    "-arch=compute_120",
+    "-arch=compute_90",
     "-O3",
     "--fmad=false",
     "--ftz=false",
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "ad7ae93a0d0eb2655ff58743d9ff2e31ed38a45b19ecfead52ed5c972ba9bf40",
-  "ptx_sha256": "8c7eaff441a8a6cc6e67b1973900b082d6b255bb456d86bf94fe0ecb53312de8",
+  "source_sha256": "e672c55cf790314b85289ba9a8afa62f8eff7576ecce9e75dbaa032144c30926",
+  "ptx_sha256": "ba8b746dbc67d1d8fcc97cbcddfd6d3d8cf2be541f3a5c95aadbfc7ec1510795",
   "numeric_evidence": "Validated against scalar F64 reference in crates/testing/cpu/reference-ops/src/hyper_connection.rs",
   "contract": "Hyper-connection and Engram/PLE decoder operators in F32: scalar scaling, stream broadcast, per-stream grouped RMSNorm, pre-sublayer gated stream mean, post-sublayer scatter-add, Engram signed-sqrt sigmoid gate, and causal dilated depthwise convolution with SiLU"
 }

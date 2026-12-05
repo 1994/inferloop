@@ -27,8 +27,11 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// The kernel's PTX, built by `tools/cuda/kernels.py` from the registered source.
-const PTX: &str = include_str!("../../../../cuda/kernels/dense-gemv/dense-gemv-sm120.ptx");
+/// SM90+ PTX with programmatic dependent launch (Hopper and Blackwell).
+const PTX_SM90: &str = include_str!("../../../../cuda/kernels/dense-gemv/dense-gemv-sm90.ptx");
+/// Portable SM80+ PTX without programmatic dependent launch (Ampere and Ada).
+const PTX_PORTABLE: &str =
+    include_str!("../../../../cuda/kernels/dense-gemv-portable/dense-gemv-sm80.ptx");
 /// Threads of one CTA: four warps.
 const THREADS: u32 = 128;
 /// Warps of one CTA.
@@ -65,6 +68,7 @@ struct Entry {
 struct Entries {
     functions: BTreeMap<(bool, usize), Entry>,
     multiprocessors: usize,
+    pdl: bool,
 }
 
 /// Entries per device ordinal; `None` when the device cannot load the PTX.
@@ -89,8 +93,12 @@ fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
 /// Load every entry on `ordinal`; a module the driver refuses means the device lacks the kernel.
 fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     let device = Device::new(ordinal).map_err(backend_error)?;
-    let Ok(module) = device.load_module_from_ptx_src(PTX) else {
-        return Ok(None);
+    let (module, pdl) = match device.load_module_from_ptx_src(PTX_SM90) {
+        Ok(module) => (module, true),
+        Err(_) => match device.load_module_from_ptx_src(PTX_PORTABLE) {
+            Ok(module) => (module, false),
+            Err(_) => return Ok(None),
+        },
     };
     let multiprocessors = query(|value| {
         // SAFETY: `device` is live and `value` is a live output.
@@ -126,6 +134,7 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     Ok(Some(Arc::new(Entries {
         functions,
         multiprocessors,
+        pdl,
     })))
 }
 
@@ -189,6 +198,7 @@ struct Launch {
     function: Arc<Function>,
     grid: u32,
     arguments: Vec<Argument>,
+    dependent: bool,
 }
 
 impl Foreign for Launch {
@@ -204,9 +214,13 @@ impl Foreign for Launch {
                 self.arguments,
             )
         };
-        // SAFETY: every entry of the module waits on its predecessor before touching memory
-        // (`await_predecessor`), so it may launch dependent on it.
-        let launch = unsafe { launch.dependent() };
+        let launch = if self.dependent {
+            // SAFETY: every entry of the SM90+ module waits on its predecessor before touching
+            // memory (`await_predecessor`), so it may launch dependent on it.
+            unsafe { launch.dependent() }
+        } else {
+            launch
+        };
         launch.enqueue_on(stream)
     }
 }
@@ -390,6 +404,7 @@ pub(super) fn project(
             function: Arc::clone(function),
             grid,
             arguments,
+            dependent: entries.pdl,
         },
         keep,
     )?;

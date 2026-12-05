@@ -18,8 +18,11 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// The kernels' PTX, built by `tools/cuda/kernels.py` from the registered source.
-const PTX: &str = include_str!("../../../../cuda/kernels/expert-ops/expert-ops-sm120.ptx");
+/// SM90+ PTX with programmatic dependent launch (Hopper and Blackwell).
+const PTX_SM90: &str = include_str!("../../../../cuda/kernels/expert-ops/expert-ops-sm90.ptx");
+/// Portable SM80+ PTX without programmatic dependent launch (Ampere and Ada).
+const PTX_PORTABLE: &str =
+    include_str!("../../../../cuda/kernels/expert-ops-portable/expert-ops-sm80.ptx");
 /// Threads of one block: eight warps, one output each.
 const THREADS: u32 = 256;
 /// Threads per output.
@@ -71,8 +74,34 @@ const EXPERT_MAJOR_TILE: usize = 64;
 /// Input columns one expert-major step stages; the input must be a multiple.
 const EXPERT_MAJOR_COLUMNS: usize = 128;
 
-/// The loaded entries of one device, by name; `None` when it cannot load the PTX.
-type Loaded = Option<Arc<BTreeMap<&'static str, Arc<Function>>>>;
+/// The loaded entries of one device, and whether the loaded tier supports PDL.
+struct Entries {
+    functions: BTreeMap<&'static str, Arc<Function>>,
+    pdl: bool,
+}
+
+/// The loaded entries of one device; `None` when it cannot load either PTX tier.
+type Loaded = Option<Arc<Entries>>;
+
+/// Load the highest PTX tier accepted by device `ordinal`.
+fn load_module(ordinal: usize) -> Result<Loaded> {
+    let device = Device::new(ordinal).map_err(backend_error)?;
+    let (module, pdl) = match device.load_module_from_ptx_src(PTX_SM90) {
+        Ok(module) => (module, true),
+        Err(_) => match device.load_module_from_ptx_src(PTX_PORTABLE) {
+            Ok(module) => (module, false),
+            Err(_) => return Ok(None),
+        },
+    };
+    let mut functions = BTreeMap::new();
+    for name in ENTRIES {
+        functions.insert(
+            name,
+            Arc::new(module.load_function(name).map_err(backend_error)?),
+        );
+    }
+    Ok(Some(Arc::new(Entries { functions, pdl })))
+}
 
 /// Entries per device ordinal.
 fn entries(ordinal: usize) -> Result<Loaded> {
@@ -83,20 +112,7 @@ fn entries(ordinal: usize) -> Result<Loaded> {
     if let Some(entries) = cached {
         return Ok(entries);
     }
-    let device = Device::new(ordinal).map_err(backend_error)?;
-    let loaded = match device.load_module_from_ptx_src(PTX) {
-        Ok(module) => {
-            let mut functions = BTreeMap::new();
-            for name in ENTRIES {
-                functions.insert(
-                    name,
-                    Arc::new(module.load_function(name).map_err(backend_error)?),
-                );
-            }
-            Some(Arc::new(functions))
-        }
-        Err(_) => None,
-    };
+    let loaded = load_module(ordinal)?;
     Ok(cache
         .lock()
         .map_err(|_| poisoned())?
@@ -109,6 +125,7 @@ struct Launch {
     function: Arc<Function>,
     grid: u32,
     arguments: Vec<Argument>,
+    dependent: bool,
 }
 
 impl Foreign for Launch {
@@ -124,9 +141,13 @@ impl Foreign for Launch {
                 self.arguments,
             )
         };
-        // SAFETY: every entry of the module waits on its predecessor before touching memory
-        // (`await_predecessor`), so it may launch dependent on it.
-        let launch = unsafe { launch.dependent() };
+        let launch = if self.dependent {
+            // SAFETY: every entry of the SM90+ module waits on its predecessor before touching
+            // memory (`await_predecessor`), so it may launch dependent on it.
+            unsafe { launch.dependent() }
+        } else {
+            launch
+        };
         launch.enqueue_on(stream)
     }
 }
@@ -206,6 +227,7 @@ pub(super) fn experts(
         (name.to_owned(), out.len() * WARP)
     };
     let function = entries
+        .functions
         .get(name.as_str())
         .ok_or_else(|| Error::invariant("expert entry missing from its module"))?;
     let grid = u32::try_from(threads.div_ceil(THREADS as usize))
@@ -216,6 +238,7 @@ pub(super) fn experts(
             function: Arc::clone(function),
             grid,
             arguments,
+            dependent: entries.pdl,
         },
         keep,
     )

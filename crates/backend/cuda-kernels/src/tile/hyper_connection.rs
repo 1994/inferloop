@@ -1,4 +1,4 @@
-//! Launchers for the hand-written `hyper-ops` SM120 PTX module (Qwen4 hyper-connections and PLE).
+//! Launchers for the hand-written `hyper-ops` PTX module (Qwen4 hyper-connections and PLE).
 #![expect(
     unsafe_code,
     reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
@@ -16,15 +16,18 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Compiled SM120 PTX built by `tools/cuda/kernels.py` from `hyper_ops.cu`.
-const PTX: &str = include_str!("../../../cuda/kernels/hyper-ops/hyper-ops-sm120.ptx");
+/// SM90+ PTX with programmatic dependent launch (Hopper and Blackwell).
+const PTX_SM90: &str = include_str!("../../../cuda/kernels/hyper-ops/hyper-ops-sm90.ptx");
+/// Portable SM75+ PTX without programmatic dependent launch (Turing, Ampere, Ada).
+const PTX_PORTABLE: &str =
+    include_str!("../../../cuda/kernels/hyper-ops-portable/hyper-ops-sm75.ptx");
 /// Threads per block for elementwise launches.
 const THREADS: u32 = 256;
 /// Warp width.
 const WARP: u32 = 32;
 /// Maximum reduction block width (32 warps).
 const MAX_ROW_THREADS: u32 = 1024;
-/// Every entry point of `hyper-ops-sm120.ptx`.
+/// Every entry point of `hyper-ops`.
 const ENTRIES: [&str; 8] = [
     "hc_scale_const",
     "hc_stream_broadcast",
@@ -36,7 +39,27 @@ const ENTRIES: [&str; 8] = [
     "ple_dilated_conv_prefill",
 ];
 
-struct Entries(BTreeMap<&'static str, Arc<Function>>);
+struct Entries {
+    functions: BTreeMap<&'static str, Arc<Function>>,
+    pdl: bool,
+}
+
+fn load_module(ordinal: usize) -> Result<Option<Arc<Entries>>> {
+    let device = Device::new(ordinal).map_err(backend_error)?;
+    let (module, pdl) = match device.load_module_from_ptx_src(PTX_SM90) {
+        Ok(module) => (module, true),
+        Err(_) => match device.load_module_from_ptx_src(PTX_PORTABLE) {
+            Ok(module) => (module, false),
+            Err(_) => return Ok(None),
+        },
+    };
+    let mut functions = BTreeMap::new();
+    for name in ENTRIES {
+        let function = module.load_function(name).map_err(backend_error)?;
+        functions.insert(name, Arc::new(function));
+    }
+    Ok(Some(Arc::new(Entries { functions, pdl })))
+}
 
 fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     static LOADED: OnceLock<Mutex<BTreeMap<usize, Option<Arc<Entries>>>>> = OnceLock::new();
@@ -46,18 +69,7 @@ fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     if let Some(entries) = cached {
         return Ok(entries);
     }
-    let device = Device::new(ordinal).map_err(backend_error)?;
-    let loaded = match device.load_module_from_ptx_src(PTX) {
-        Ok(module) => {
-            let mut functions = BTreeMap::new();
-            for name in ENTRIES {
-                let function = module.load_function(name).map_err(backend_error)?;
-                functions.insert(name, Arc::new(function));
-            }
-            Some(Arc::new(Entries(functions)))
-        }
-        Err(_) => None,
-    };
+    let loaded = load_module(ordinal)?;
     Ok(cache
         .lock()
         .map_err(|_| poisoned())?
@@ -71,6 +83,7 @@ struct Launch {
     grid: u32,
     threads: u32,
     arguments: Vec<Argument>,
+    dependent: bool,
 }
 
 impl Foreign for Launch {
@@ -85,8 +98,12 @@ impl Foreign for Launch {
                 self.arguments,
             )
         };
-        // SAFETY: every entry awaits predecessor completion (`await_predecessor`).
-        let launch = unsafe { launch.dependent() };
+        let launch = if self.dependent {
+            // SAFETY: every entry in the SM90+ module executes `griddepcontrol.wait` first.
+            unsafe { launch.dependent() }
+        } else {
+            launch
+        };
         launch.enqueue_on(stream)
     }
 }
@@ -128,7 +145,7 @@ impl TileHyperConnection {
         let entries = entries(self.ordinal)?
             .ok_or_else(|| Error::unsupported("hyper-ops kernels unavailable on this device"))?;
         let function = entries
-            .0
+            .functions
             .get(name)
             .ok_or_else(|| Error::invariant("hyper-ops entry missing from module"))?;
         let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
@@ -138,6 +155,7 @@ impl TileHyperConnection {
                 grid: grid_size,
                 threads,
                 arguments,
+                dependent: entries.pdl,
             },
             keep,
         )

@@ -1,18 +1,18 @@
 {
-  "target": "sm_120",
+  "target": "sm_90",
   "compiler": "nvcc V13.5.37",
   "language": "CUDA C++ device code; no host C++ runtime",
   "arguments": [
     "--ptx",
-    "-arch=compute_120",
+    "-arch=compute_90",
     "-O3",
     "--fmad=false",
     "--ftz=false",
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "8b008fad73a0b5c8194c8e8344d11ed7e4a2ebac8fa0eccf8ea0bc2adf51a2e7",
-  "ptx_sha256": "c17eae2e7b1fc8fcca03a11392bde8ad16f990afa5271c3705a53f67f62c8cb3",
+  "source_sha256": "2008921669c357ed6f6e0d53d942a4b984d4865f098bc10e81fa6a91bbfc39f1",
+  "ptx_sha256": "94eef2101d7fb9d0f5d0370de1b4321835d8f5bc6702520c629f6d84e586e44f",
   "numeric_evidence": "crates/backend/cuda/src/resident/moe/packed_tests.rs against an F64 reference of the same staged values",
   "contract": "Routed expert projections over weight-only NVFP4, MXFP8, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS banks. Few routed rows: F32 activations and accumulation, one warp per output. Expert-major (prompt chunks): BF16 tensor-core products with F32 accumulation"
 }

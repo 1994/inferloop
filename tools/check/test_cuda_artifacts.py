@@ -130,6 +130,11 @@ class ArtifactTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 kernels.rebuild(self.entries["oxide-attention"], args, "13.4.92")
 
+    def test_new_sm120_ptx_target_rejected(self):
+        entry = {**self.entries["hyper-ops"], "target": "sm_120"}
+        with self.assertRaisesRegex(ValueError, "targets sm_120"):
+            kernels.verify(entry)
+
 
 if __name__ == "__main__":
     unittest.main()
