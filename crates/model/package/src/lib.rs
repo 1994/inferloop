@@ -18,9 +18,12 @@ pub use providers::dflash2::{
     ARCHITECTURE as DFLASH2_ARCHITECTURE, DFlash2Config, DFlash2DraftConfig, DraftGeometry,
     DraftQuote, check_declared_architecture,
 };
+pub use providers::family::ModelFamily;
 pub use providers::gguf::GgufAdapters;
+pub use providers::mlx::MlxAdapters;
 pub use providers::qwen::{QwenProvider, VisionConfig};
 pub use providers::registry::{ModelRegistry, default_registry};
+pub use providers::spec::{BackboneGeometry, EmbeddingSpec, GenerateSpec, derive_decoder_state};
 pub use storage::gguf;
 pub use storage::index::SafetensorsIndex;
 pub use storage::loader::{
@@ -28,6 +31,7 @@ pub use storage::loader::{
     load_weights,
 };
 pub use storage::memory::{MemoryEstimate, memory_estimate};
+pub use storage::mlx::MlxArchitecture;
 pub use storage::package::{ModelPackage, PackageManifest, WeightBinding, package_path};
 pub use storage::quantized::{
     DFlash2Package, DeviceWeight, QuantizedPackage, WeightEncoding, WeightSource, WeightView,

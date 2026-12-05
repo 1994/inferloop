@@ -7,10 +7,13 @@
 //! block-residual wiring travels in [`Topology::BlockResidual`], which the shared recipe lowers.
 pub mod gguf;
 
+use crate::providers::family::ModelFamily;
+use crate::providers::spec::{BackboneGeometry, GenerateSpec};
+use crate::storage::gguf::GgufArchitecture;
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
-    BackboneKind, BlockResidual, DType, FeedForward, GateUpRows, Head, LogScale, Loop,
-    MessageQueries, Mixer, Modality, ModelIr, PositionSpec, StateKind, StateRequirement, Topology,
+    BlockResidual, DType, FeedForward, GateUpRows, LogScale, Loop, MessageQueries, Mixer, ModelIr,
+    PositionSpec, StateKind, StateRequirement, Topology,
 };
 use infer_model_recipes::block_residual::lower;
 use infer_spi::{ImportedModel, ModelProvider, ProviderMetadata, SPI_VERSION};
@@ -223,9 +226,7 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
     for (application, mixer) in mixers.iter().enumerate() {
         state.extend(application_state(text, application, mixer)?);
     }
-    let model = ModelIr {
-        id,
-        backbone: BackboneKind::Decoder,
+    let geometry = BackboneGeometry {
         // The unembedding is padded past the real vocabulary; only these rows are logits.
         vocab_size: text.unpadded_vocab_size,
         hidden_size: text.hidden_size,
@@ -244,18 +245,12 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
             relative_extent: text.rel_extent,
         },
         norm_epsilon: text.rms_norm_eps,
-        norm_weight_offset: 0.0,
-        heads: vec![Head::LanguageModel],
-        // The vision tower and the MTP draft are later stages; text serving ignores them.
-        modalities: vec![Modality::Text],
-        state,
-        tied_embeddings: false,
-        media_features: 0,
-        embedding_dim: None,
-        topology: Some(Topology::BlockResidual(topology)),
     };
-    model.validate()?;
-    Ok(ImportedModel::new(model, 0))
+    // The vision tower and the MTP draft are later stages; text serving ignores them.
+    GenerateSpec::new(id, geometry, false)
+        .with_topology(Topology::BlockResidual(topology))
+        .with_state(state)
+        .build()
 }
 
 impl ModelProvider for InklingProvider {
@@ -284,6 +279,13 @@ impl ModelProvider for InklingProvider {
     fn padded_rows(&self, slot: &str) -> bool {
         // Both vocabulary tables are stored rounded up past the real vocabulary.
         slot == "embed.weight" || slot == "unembed.weight"
+    }
+}
+
+impl ModelFamily for InklingProvider {
+    fn gguf_architectures(&self) -> &'static [&'static dyn GgufArchitecture] {
+        const ADAPTERS: &[&dyn GgufArchitecture] = &[&gguf::INKLING2_LOOP];
+        ADAPTERS
     }
 }
 

@@ -8,10 +8,12 @@ pub mod gguf_vision;
 #[cfg(test)]
 mod tests;
 
+use crate::providers::family::ModelFamily;
+use crate::providers::spec::{BackboneGeometry, EmbeddingSpec};
+use crate::storage::gguf::{GgufArchitecture, GgufProjector};
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
-    BackboneKind, DataflowGraph, FeedForward, Head, Mixer, Modality, ModelIr, PleEncoder,
-    PleVision, PositionSpec, Rotary, Topology,
+    DataflowGraph, FeedForward, Mixer, ModelIr, PleEncoder, PleVision, PositionSpec, Rotary,
 };
 use infer_model_recipes::encoder::lower;
 use infer_spi::{ImportedModel, ModelProvider, ProviderMetadata, SPI_VERSION};
@@ -242,10 +244,6 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         .or_else(|| text.rope_parameters.values().next())
         .map(|entry| entry.rope_theta)
         .ok_or_else(|| Error::invalid("missing EmbeddingGemma 2 rope_parameters"))?;
-    let mut modalities = vec![Modality::Text];
-    if vision.is_some() {
-        modalities.push(Modality::Image);
-    }
     let hidden_sqrt = (text.hidden_size as f32).sqrt();
     let topology = PleEncoder {
         embed_scale: round_bf16(hidden_sqrt),
@@ -256,9 +254,7 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         embedding_dim: text.embedding_dim,
         vision,
     };
-    let model = ModelIr {
-        id,
-        backbone: BackboneKind::Encoder,
+    let geometry = BackboneGeometry {
         vocab_size: text.vocab_size,
         hidden_size: text.hidden_size,
         max_sequence: text.max_position_embeddings,
@@ -273,17 +269,10 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
             interleaved: false,
         }),
         norm_epsilon: text.rms_norm_eps,
-        norm_weight_offset: 0.0,
-        heads: vec![Head::Embedding],
-        modalities,
-        state: Vec::new(),
-        tied_embeddings: false,
-        media_features: 0,
-        embedding_dim: Some(text.embedding_dim),
-        topology: Some(Topology::PleEncoder(topology)),
     };
-    model.validate()?;
-    Ok(ImportedModel::new(model, 0))
+    EmbeddingSpec::new(id, geometry)
+        .with_ple_encoder(topology)
+        .build()
 }
 
 fn parse_vision(envelope: &Envelope, text: &TextConfig) -> Option<PleVision> {
@@ -345,5 +334,16 @@ impl ModelProvider for EmbeddingGemma2Provider {
     }
     fn anchor_slot(&self) -> &'static str {
         "embed_tokens.weight"
+    }
+}
+
+impl ModelFamily for EmbeddingGemma2Provider {
+    fn gguf_architectures(&self) -> &'static [&'static dyn GgufArchitecture] {
+        const ADAPTERS: &[&dyn GgufArchitecture] = &[&gguf::GEMMA_EMBEDDING2];
+        ADAPTERS
+    }
+    fn gguf_projectors(&self) -> &'static [&'static dyn GgufProjector] {
+        const PROJECTORS: &[&dyn GgufProjector] = &[&gguf_vision::GEMMA4_VISION];
+        PROJECTORS
     }
 }

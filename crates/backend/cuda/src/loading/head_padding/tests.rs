@@ -8,12 +8,13 @@ const THETA: f64 = 10_000.0;
 const EPSILON: f64 = 1e-6;
 const POSITION: f64 = 7.0;
 
-/// A Llama-shaped configuration with four 96-wide query heads over two key heads.
-fn graph(extra: &str) -> DataflowGraph {
+/// A Qwen3-shaped configuration with four query heads over two key heads.
+fn graph(head_dim: usize) -> DataflowGraph {
     let bytes = format!(
-        r#"{{"architectures":["LlamaForCausalLM"],"model_type":"llama","hidden_size":384,
+        r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":384,
         "vocab_size":256,"num_hidden_layers":1,"num_attention_heads":4,
-        "num_key_value_heads":2,"intermediate_size":512,"max_position_embeddings":4096{extra}}}"#
+        "num_key_value_heads":2,"head_dim":{head_dim},"intermediate_size":512,
+        "max_position_embeddings":4096}}"#
     )
     .into_bytes();
     let provider = default_registry().resolve(&bytes).unwrap();
@@ -23,7 +24,7 @@ fn graph(extra: &str) -> DataflowGraph {
 
 #[test]
 fn a_narrow_head_is_stored_in_the_next_power_of_two() {
-    let mut graph = graph("");
+    let mut graph = graph(96);
     let padding = pad_heads(&mut graph, false, false).unwrap();
     let attention = graph
         .nodes
@@ -34,8 +35,8 @@ fn a_narrow_head_is_stored_in_the_next_power_of_two() {
         })
         .unwrap();
     assert_eq!(attention, 128);
-    // q, k, v rows and the output projection's columns.
-    assert_eq!(padding.weights.len(), 4);
+    // q, k, v rows, output projection columns, plus per-head q_norm and k_norm weights.
+    assert_eq!(padding.weights.len(), 6);
     // Full rotary over 96 lanes pads each 48-lane half to 64.
     assert!(padding.rotary.values().all(|&real| real == 96));
     let weight_shape = |slot: &str| {
@@ -59,14 +60,14 @@ fn a_narrow_head_is_stored_in_the_next_power_of_two() {
 
 #[test]
 fn power_of_two_heads_and_drafts_are_left_alone_or_refused() {
-    let mut graph = graph(r#","head_dim":128"#);
+    let mut graph = graph(128);
     assert!(
         pad_heads(&mut graph, true, false)
             .unwrap()
             .weights
             .is_empty()
     );
-    let mut narrow = self::graph("");
+    let mut narrow = self::graph(96);
     let error = pad_heads(&mut narrow, true, false).unwrap_err();
     assert_eq!(error.code, infer_core::ErrorCode::Unsupported);
 }

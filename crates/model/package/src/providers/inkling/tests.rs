@@ -1,5 +1,6 @@
 use super::*;
 use crate::providers::registry::ModelRegistry;
+use infer_ir::Modality;
 use infer_ir::TensorStorage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::read;

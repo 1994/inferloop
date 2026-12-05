@@ -2,12 +2,15 @@ pub mod gguf;
 pub mod mlx;
 
 mod generation;
+use crate::providers::family::ModelFamily;
+use crate::providers::spec::{BackboneGeometry, GenerateSpec};
+use crate::storage::gguf::{GgufArchitecture, GgufProjector};
+use crate::storage::mlx::MlxArchitecture;
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
-    BackboneKind, DType, FeedForward, Head, Mixer, Modality, ModelIr, PositionSpec, PrecisionPlan,
-    Rotary, StateKind, StateRequirement, ValueHeadOrder,
+    BackboneKind, FeedForward, Mixer, Modality, ModelIr, PositionSpec, PrecisionPlan, Rotary,
+    ValueHeadOrder,
 };
-use infer_model_input::vision::validate;
 use infer_model_recipes::decoder::lower;
 use infer_spi::{
     DraftHead, FusionPlan, GenerationPolicy, HiddenActivation, ImportedModel, ModalityEncoder,
@@ -206,7 +209,7 @@ impl QwenProvider {
                     .collect();
             }
         }
-        let (mixers, state) = text.import_layers(hybrid)?;
+        let mixers = text.import_layers(hybrid)?;
         let feed_forward = text.import_feed_forward()?;
         let rope = text
             .rope_parameters
@@ -228,16 +231,7 @@ impl QwenProvider {
         };
         validate_vision(vision.as_ref(), text.hidden_size)?;
         let encoder = vision_encoder(vision.as_ref())?;
-        if let Some(encoder) = &encoder {
-            validate(encoder)?;
-        }
-        let model = ModelIr {
-            id,
-            backbone: if hybrid {
-                BackboneKind::Hybrid
-            } else {
-                BackboneKind::Decoder
-            },
+        let geometry = BackboneGeometry {
             vocab_size: text.vocab_size,
             hidden_size: text.hidden_size,
             max_sequence: text.max_position_embeddings,
@@ -250,31 +244,30 @@ impl QwenProvider {
                 interleaved: rope.mrope_interleaved,
             }),
             norm_epsilon: text.rms_norm_eps,
-            norm_weight_offset: if hybrid { 1.0 } else { 0.0 },
-            heads: vec![Head::LanguageModel],
-            modalities: if vision.is_some() {
-                vec![Modality::Text, Modality::Image, Modality::Video]
-            } else {
-                vec![Modality::Text]
-            },
-            state,
-            tied_embeddings: text.tie_word_embeddings,
-            // Each deepstack merger output is added to the media tokens after one leading
-            // decoder layer, in order.
-            media_features: encoder
-                .as_ref()
-                .map_or(0, |encoder| encoder.deepstack_layers.len()),
-            embedding_dim: None,
-            topology: None,
         };
-        model.validate()?;
-        Ok(family_description(
-            model,
-            text.mtp_num_hidden_layers,
-            format,
-            placeholders,
-            encoder.as_ref(),
-        ))
+        let mut spec = GenerateSpec::new(id, geometry, text.tie_word_embeddings)
+            .with_backbone(if hybrid {
+                BackboneKind::Hybrid
+            } else {
+                BackboneKind::Decoder
+            })
+            .with_norm_weight_offset(if hybrid { 1.0 } else { 0.0 })
+            .with_precision(precision_policy(format));
+        if text.mtp_num_hidden_layers > 0 {
+            spec = spec.with_speculation(mtp_draft_head(text.mtp_num_hidden_layers));
+        }
+        if let Some(encoder) = encoder {
+            spec = spec
+                .with_input_modality(Modality::Image)
+                .with_input_modality(Modality::Video);
+            for mut plan in placeholders {
+                if matches!(plan.modality, Modality::Image | Modality::Video) {
+                    plan.encoder = Some(encoder.clone());
+                }
+                spec = spec.with_modality_plan(plan);
+            }
+        }
+        spec.build()
     }
 }
 
@@ -377,6 +370,21 @@ impl ModelProvider for QwenProvider {
     }
 }
 
+impl ModelFamily for QwenProvider {
+    fn gguf_architectures(&self) -> &'static [&'static dyn GgufArchitecture] {
+        const ADAPTERS: &[&dyn GgufArchitecture] = &[&gguf::QWEN3VL, &gguf::QWEN35];
+        ADAPTERS
+    }
+    fn gguf_projectors(&self) -> &'static [&'static dyn GgufProjector] {
+        const PROJECTORS: &[&dyn GgufProjector] = &[&gguf::QWEN3VL_MERGER];
+        PROJECTORS
+    }
+    fn mlx_architectures(&self) -> &'static [&'static dyn MlxArchitecture] {
+        const ADAPTERS: &[&dyn MlxArchitecture] = &[&mlx::QWEN35_MLX];
+        ADAPTERS
+    }
+}
+
 impl TextConfig {
     fn import_feed_forward(&self) -> Result<FeedForward> {
         if self.num_experts == 0 {
@@ -414,7 +422,7 @@ impl TextConfig {
             dense_intermediate: self.intermediate_size,
         })
     }
-    fn import_layers(&self, hybrid: bool) -> Result<(Vec<Mixer>, Vec<StateRequirement>)> {
+    fn import_layers(&self, hybrid: bool) -> Result<Vec<Mixer>> {
         if self.hidden_act.as_deref().is_some_and(|s| s != "silu")
             || self.attention_bias
             || self
@@ -437,113 +445,36 @@ impl TextConfig {
         if layer_types.len() != self.num_hidden_layers {
             return Err(Error::invalid("layer_types must cover every layer"));
         }
-        let mut mixers = Vec::new();
-        let mut state = Vec::new();
-        for (layer, kind) in layer_types.iter().enumerate() {
+        let mut mixers = Vec::with_capacity(self.num_hidden_layers);
+        for kind in &layer_types {
             match kind.as_str() {
-                "full_attention" => {
-                    mixers.push(Mixer::Attention {
-                        query_heads: self.num_attention_heads,
-                        kv_heads: self.num_key_value_heads,
-                        head_dim: self.head_dim,
-                        sliding_window: None,
-                        output_gate: self.attn_output_gate,
-                        qk_norm: true,
-                    });
-                    let elements = self
-                        .num_key_value_heads
-                        .checked_mul(self.head_dim)
-                        .and_then(|v| v.checked_mul(2))
-                        .ok_or_else(|| Error::invalid("KV shape overflow"))?;
-                    state.push(StateRequirement {
-                        layer,
-                        kind: StateKind::AttentionKv,
-                        dtype: DType::Bf16,
-                        elements,
-                        per_token: true,
-                    });
-                }
-                "linear_attention" if hybrid => {
-                    mixers.push(Mixer::LinearAttention {
-                        key_heads: self.linear_num_key_heads,
-                        value_heads: self.linear_num_value_heads,
-                        key_dim: self.linear_key_head_dim,
-                        value_dim: self.linear_value_head_dim,
-                        conv_kernel: self.linear_conv_kernel_dim,
-                        value_order: self.linear_value_head_order,
-                    });
-                    self.import_linear_state(layer, &mut state)?;
-                }
+                "full_attention" => mixers.push(Mixer::Attention {
+                    query_heads: self.num_attention_heads,
+                    kv_heads: self.num_key_value_heads,
+                    head_dim: self.head_dim,
+                    sliding_window: None,
+                    output_gate: self.attn_output_gate,
+                    qk_norm: true,
+                }),
+                "linear_attention" if hybrid => mixers.push(Mixer::LinearAttention {
+                    key_heads: self.linear_num_key_heads,
+                    value_heads: self.linear_num_value_heads,
+                    key_dim: self.linear_key_head_dim,
+                    value_dim: self.linear_value_head_dim,
+                    conv_kernel: self.linear_conv_kernel_dim,
+                    value_order: self.linear_value_head_order,
+                }),
                 other => return Err(Error::unsupported(format!("mixer {other}"))),
             }
         }
-        Ok((mixers, state))
-    }
-    fn import_linear_state(&self, layer: usize, state: &mut Vec<StateRequirement>) -> Result<()> {
-        let elements = self
-            .linear_num_value_heads
-            .checked_mul(self.linear_key_head_dim)
-            .and_then(|v| v.checked_mul(self.linear_value_head_dim))
-            .ok_or_else(|| Error::invalid("linear state shape overflow"))?;
-        state.push(StateRequirement {
-            layer,
-            kind: StateKind::LinearAttention,
-            dtype: DType::F32,
-            elements,
-            per_token: false,
-        });
-        let channels = self
-            .linear_num_key_heads
-            .checked_mul(self.linear_key_head_dim)
-            .and_then(|v| v.checked_mul(2))
-            .and_then(|v| {
-                self.linear_num_value_heads
-                    .checked_mul(self.linear_value_head_dim)
-                    .and_then(|w| v.checked_add(w))
-            })
-            .ok_or_else(|| Error::invalid("convolution shape overflow"))?;
-        let elements = channels
-            .checked_mul(
-                self.linear_conv_kernel_dim
-                    .checked_sub(1)
-                    .ok_or_else(|| Error::invalid("empty convolution kernel"))?,
-            )
-            .ok_or_else(|| Error::invalid("convolution state overflow"))?;
-        state.push(StateRequirement {
-            layer,
-            kind: StateKind::Conv,
-            dtype: DType::Bf16,
-            elements,
-            per_token: false,
-        });
-        Ok(())
+        Ok(mixers)
     }
 }
 
-/// Assemble the declared family description: precision policy, draft head and extra modalities.
-///
-/// This is the single place a Qwen checkpoint's non-IR customization is expressed; engines read
-/// the result and never branch on a model name.
-fn family_description(
-    model: ModelIr,
-    draft_layers: usize,
-    format: WeightFormat,
-    placeholders: Vec<ModalityPlan>,
-    encoder: Option<&ModalityEncoder>,
-) -> ImportedModel {
-    let mut imported = ImportedModel::new(model, draft_layers);
-    imported.precision = match format {
-        WeightFormat::Nvfp4 => {
-            PrecisionPolicy::Preferred(vec![PrecisionPlan::nvfp4_block(), PrecisionPlan::bf16()])
-        }
-        WeightFormat::Fp8 => {
-            PrecisionPolicy::Preferred(vec![PrecisionPlan::fp8_channel(), PrecisionPlan::bf16()])
-        }
-        WeightFormat::Dense => PrecisionPolicy::default(),
-    };
-    imported.speculation = (draft_layers > 0).then(|| DraftHead {
+fn mtp_draft_head(layers: usize) -> DraftHead {
+    DraftHead {
         prefix: MTP_PREFIX.into(),
-        layers: draft_layers,
+        layers,
         fusion: Some(FusionPlan {
             projection: "fc.weight".into(),
             norms: [
@@ -551,21 +482,19 @@ fn family_description(
                 "pre_fc_norm_hidden.weight".into(),
             ],
         }),
-    });
-    imported.modalities = if encoder.is_some() {
-        placeholders
-            .into_iter()
-            .map(|mut plan| {
-                if matches!(plan.modality, Modality::Image | Modality::Video) {
-                    plan.encoder = encoder.cloned();
-                }
-                plan
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    imported
+    }
+}
+
+fn precision_policy(format: WeightFormat) -> PrecisionPolicy {
+    match format {
+        WeightFormat::Nvfp4 => {
+            PrecisionPolicy::Preferred(vec![PrecisionPlan::nvfp4_block(), PrecisionPlan::bf16()])
+        }
+        WeightFormat::Fp8 => {
+            PrecisionPolicy::Preferred(vec![PrecisionPlan::fp8_channel(), PrecisionPlan::bf16()])
+        }
+        WeightFormat::Dense => PrecisionPolicy::default(),
+    }
 }
 
 /// Package prefix holding the vision tower.

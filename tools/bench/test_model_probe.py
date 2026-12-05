@@ -28,7 +28,7 @@ class CheckpointTest(unittest.TestCase):
                 self.assertEqual("lm_head.weight" in shapes, not geometry.tied)
 
     def test_a_family_names_its_provider_in_the_configuration(self):
-        geometry = module.CASES["llama-untied"]
+        geometry = module.CASES["qwen3-untied"]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source"
@@ -39,8 +39,8 @@ class CheckpointTest(unittest.TestCase):
             target = root / "target"
             module.write_checkpoint(target, source, geometry)
             config = json.loads((target / "config.json").read_text())
-            self.assertEqual(config["model_type"], "llama")
-            self.assertEqual(config["architectures"], ["LlamaForCausalLM"])
+            self.assertEqual(config["model_type"], "qwen3")
+            self.assertEqual(config["architectures"], ["Qwen3ForCausalLM"])
             self.assertFalse(config["tie_word_embeddings"])
 
     def test_written_file_matches_its_header(self):
@@ -77,7 +77,7 @@ class TwinTest(unittest.TestCase):
         self.assertEqual(module.padded_width(100), 128)
 
     def test_a_twin_pads_projection_rows_and_output_columns(self):
-        geometry = module.CASES["llama-96"]
+        geometry = module.CASES["head-96"]
         block = module.value_block("BF16")
         query = module.twin_values("x.q_proj.weight", None, geometry, 128, block)
         output = module.twin_values("x.o_proj.weight", None, geometry, 128, block)
