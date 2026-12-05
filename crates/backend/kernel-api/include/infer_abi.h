@@ -32,12 +32,14 @@ typedef uint32_t infer_u32;
 #define INFER_ENCODING_Q4_K 8u
 #define INFER_ENCODING_Q5_K 9u
 #define INFER_ENCODING_Q6_K 10u
-#define INFER_ENCODING_AFFINE4G32 11u
-#define INFER_ENCODING_AFFINE4G64 12u
-#define INFER_ENCODING_AFFINE4G128 13u
-#define INFER_ENCODING_AFFINE8G32 14u
-#define INFER_ENCODING_AFFINE8G64 15u
-#define INFER_ENCODING_AFFINE8G128 16u
+#define INFER_ENCODING_IQ4_NL 11u
+#define INFER_ENCODING_IQ4_XS 12u
+#define INFER_ENCODING_AFFINE4G32 13u
+#define INFER_ENCODING_AFFINE4G64 14u
+#define INFER_ENCODING_AFFINE4G128 15u
+#define INFER_ENCODING_AFFINE8G32 16u
+#define INFER_ENCODING_AFFINE8G64 17u
+#define INFER_ENCODING_AFFINE8G128 18u
 #define INFER_UNARY_SILU 0u
 #define INFER_UNARY_SIGMOID 1u
 #define INFER_UNARY_GELU_TANH 2u
@@ -167,4 +169,35 @@ typedef struct BidirectionalAttentionArgs {
   infer_u32 window;
   float scale;
 } BidirectionalAttentionArgs;
+typedef struct StreamBroadcastArgs {
+  infer_u32 hidden;
+  infer_u32 streams;
+} StreamBroadcastArgs;
+typedef struct GroupedRmsNormArgs {
+  infer_u32 streams;
+  infer_u32 head_dim;
+  float epsilon;
+  infer_u32 encodings;
+} GroupedRmsNormArgs;
+typedef struct StreamGateMeanArgs {
+  infer_u32 streams;
+  infer_u32 hidden;
+} StreamGateMeanArgs;
+typedef struct StreamScatterAddArgs {
+  infer_u32 streams;
+  infer_u32 hidden;
+} StreamScatterAddArgs;
+typedef struct PleEmbedArgs {
+  infer_u32 width;
+} PleEmbedArgs;
+typedef struct PleGateArgs {
+  infer_u32 streams;
+  infer_u32 hidden;
+} PleGateArgs;
+typedef struct DilatedConvArgs {
+  infer_u32 channels;
+  infer_u32 taps;
+  infer_u32 dilation;
+  infer_u32 encodings;
+} DilatedConvArgs;
 #endif
