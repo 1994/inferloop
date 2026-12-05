@@ -29,6 +29,7 @@ pub use providers::dflash2::{
     ARCHITECTURE as DFLASH2_ARCHITECTURE, DFlash2Config, DFlash2DraftConfig, DraftGeometry,
     DraftQuote, check_declared_architecture,
 };
+pub use providers::embedding_gemma2::vision::{gemma4_target_size, prepare_gemma4_image};
 pub use providers::gguf::GgufAdapters;
 pub use providers::qwen::{QwenProvider, VisionConfig};
 pub use providers::registry::{ModelRegistry, default_registry};

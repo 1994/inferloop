@@ -9,7 +9,7 @@ use crate::{
 use infer_core::event::EventKind;
 use infer_core::event::ObjectKind;
 use infer_core::{Error, ErrorCode, RequestStatus, Result};
-use infer_ir::{ExecutionRole, ModelOutput, OutputReadout, PlannedWork, StepPlan, Workload};
+use infer_ir::{ExecutionRole, Head, ModelOutput, OutputReadout, PlannedWork, StepPlan, Workload};
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use std::mem::take;
 use std::sync::Arc;
@@ -80,26 +80,30 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let readout = if work.role == ExecutionRole::Decode {
             OutputReadout::Logits
         } else {
-            prefill_readout(r, rows)
+            prefill_readout(r, rows, &self.model.backbone)
         };
         let generate = matches!(r.request.workload, Workload::Generate { .. });
+        let has_lm_head = self.model.heads.contains(&Head::LanguageModel);
+        let (expected_rows, expected_width) = match readout {
+            OutputReadout::Full => (rows, self.model.embedding_width()),
+            OutputReadout::Pooled(_) => (1, self.model.embedding_width()),
+            OutputReadout::None | OutputReadout::Logits => (0, self.model.hidden_size),
+        };
         Ok(OutputJob {
             constraint: r.constraint.take(),
             request: r.request.clone(),
             generated: r.generated.clone(),
             output,
             shape: OutputShape {
-                logits: if readout == OutputReadout::None {
+                logits: if matches!(readout, OutputReadout::None | OutputReadout::Pooled(_))
+                    || !has_lm_head
+                {
                     0
                 } else {
                     self.model.vocab_size
                 },
-                rows: if readout == OutputReadout::Full {
-                    rows
-                } else {
-                    0
-                },
-                width: self.model.hidden_size,
+                rows: expected_rows,
+                width: expected_width,
             },
             sample: (generate && readout == OutputReadout::Logits).then_some(r.generated.len()),
             project: (!generate && rows == r.context.len() && r.unit + 1 == r.plan.units.len())

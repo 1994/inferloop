@@ -4,9 +4,14 @@ use crate::constants::MTP_KV_OFFSET;
 use crate::device::asynchronous::block_on;
 use crate::resident::DeviceProgram;
 use crate::resident::dflash2::Engine;
+use crate::resident::encoder::EncoderState;
 use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_ir::{FinishedState, OutputReadout};
 use std::collections::BTreeSet;
+
+/// Pipelined headroom multiplier for host-only encoder state slots so an incoming batch's
+/// reservations do not collide with the previous batch's asynchronous releases.
+const ENCODER_STATE_HEADROOM_FACTOR: usize = 2;
 
 impl CudaExecutor {
     pub(super) fn available(&self) -> Result<u64> {
@@ -191,6 +196,39 @@ impl CudaExecutor {
         })
     }
 
+    fn reserve_encoder_state(
+        &mut self,
+        id: StateId,
+        capacity: usize,
+        readout: OutputReadout,
+    ) -> Result<()> {
+        if self.encoder_states.contains_key(&id) {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "CUDA state already reserved",
+            ));
+        }
+        if self.encoder_states.len()
+            >= self
+                .maximum_states
+                .saturating_mul(ENCODER_STATE_HEADROOM_FACTOR)
+        {
+            return Err(Error::new(
+                ErrorCode::Capacity,
+                "CUDA encoder state slots exhausted",
+            ));
+        }
+        self.encoder_states.insert(
+            id,
+            EncoderState {
+                capacity,
+                readout,
+                history: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
     fn reserve_inner(
         &mut self,
         id: StateId,
@@ -201,6 +239,9 @@ impl CudaExecutor {
         media: Option<&infer_ir::MediaPlan>,
     ) -> Result<()> {
         self.idle()?;
+        if self.loaded.is_encoder() {
+            return self.reserve_encoder_state(id, capacity, readout);
+        }
         if self.states.contains_key(&id) {
             return Err(Error::new(
                 ErrorCode::Conflict,
@@ -214,11 +255,8 @@ impl CudaExecutor {
         if allow_home && self.reserve_home(id, capacity, readout, allow_speculation)? {
             return Ok(());
         }
-        let private_verification = if allow_home {
-            self.private_verification_for(capacity, readout, allow_speculation)
-        } else {
-            true
-        };
+        let private_verification =
+            !allow_home || self.private_verification_for(capacity, readout, allow_speculation);
         let media_bytes = self.media_footprint(media)?;
         let budget = self
             .reservation_budget(capacity, readout, private_verification)?
@@ -395,6 +433,14 @@ impl CudaExecutor {
     }
     pub(super) fn reset(&mut self, id: StateId) -> Result<()> {
         self.idle()?;
+        if self.loaded.is_encoder() {
+            let state = self
+                .encoder_states
+                .get_mut(&id)
+                .ok_or_else(|| Error::invalid("unknown CUDA state"))?;
+            state.history.clear();
+            return Ok(());
+        }
         let restore = self
             .states
             .get(&id)
@@ -523,6 +569,12 @@ impl CudaExecutor {
 
     pub(super) fn release(&mut self, id: StateId) -> Result<()> {
         self.idle()?;
+        if self.loaded.is_encoder() {
+            self.encoder_states
+                .remove(&id)
+                .ok_or_else(|| Error::invalid("unknown CUDA state"))?;
+            return Ok(());
+        }
         self.loaded.device().drain()?;
         let state = self
             .states
@@ -702,6 +754,20 @@ impl CudaExecutor {
     }
 
     pub(super) fn ownership(&self, states: &[(StateId, usize, usize)]) -> Result<()> {
+        if self.loaded.is_encoder() {
+            if states.len() != self.encoder_states.len()
+                || states.iter().map(|s| s.0).collect::<BTreeSet<_>>().len() != states.len()
+                || states.iter().any(|(id, capacity, cursor)| {
+                    !self
+                        .encoder_states
+                        .get(id)
+                        .is_some_and(|s| s.capacity == *capacity && s.history.len() == *cursor)
+                })
+            {
+                return Err(Error::invariant("CUDA state ownership mismatch"));
+            }
+            return Ok(());
+        }
         if states.len() != self.states.len()
             || states.iter().map(|s| s.0).collect::<BTreeSet<_>>().len() != states.len()
             || states.iter().any(|(id, capacity, cursor)| {

@@ -1,5 +1,6 @@
-//! A deliberately bounded subset of the `OpenAI` text generation protocol.
+//! A deliberately bounded subset of the `OpenAI` text generation and embedding protocol.
 mod decisions;
+mod embeddings;
 mod error;
 mod execution;
 mod ids;
@@ -37,6 +38,10 @@ pub(super) fn routes() -> Router<TextState> {
             post(chat).layer(DefaultBodyLimit::disable()),
         )
         .route("/v1/completions", post(completion))
+        .route(
+            "/v1/embeddings",
+            post(embedding).layer(DefaultBodyLimit::disable()),
+        )
         .route("/v1/decisions", post(decision))
         .route("/v1/responses", post(responses::create))
         .route("/v1/responses/{id}", get(responses::retrieve))
@@ -143,6 +148,15 @@ async fn completion(
 ) -> ApiResult<Response> {
     let Json(request) = request.map_err(ApiError::from)?;
     reply(state, headers, request, false).await
+}
+
+async fn embedding(
+    State(state): State<TextState>,
+    headers: HeaderMap,
+    request: Request,
+) -> ApiResult<Json<embeddings::EmbeddingResponse>> {
+    let request = parse_json_body::<embeddings::EmbeddingRequest>(&state, request).await?;
+    embeddings::embed(state, headers, request).await.map(Json)
 }
 
 async fn decision(

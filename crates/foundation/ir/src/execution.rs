@@ -35,6 +35,7 @@ pub enum Operation {
     Convolution,
     MatMul,
     Silu,
+    GeluTanh,
     Residual,
     LmHead,
     Pool,

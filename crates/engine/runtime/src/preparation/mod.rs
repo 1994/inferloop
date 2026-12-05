@@ -2,7 +2,9 @@
 mod memory;
 use crate::RuntimeConfig;
 use infer_core::{Error, ProgramId, Result};
-use infer_ir::{CanonicalRequest, ModelIr, RequestInput, WorkloadPlan};
+use infer_ir::{
+    CanonicalRequest, Head, ModelIr, OutputReadout, PleVision, RequestInput, Topology, WorkloadPlan,
+};
 use infer_spi::WorkloadProvider;
 use std::sync::Arc;
 
@@ -63,6 +65,14 @@ impl RequestPreparer {
     #[must_use]
     pub fn vocabulary(&self) -> usize {
         self.model.vocab_size
+    }
+    /// Attached PLE vision geometry, present for multimodal embedding models.
+    #[must_use]
+    pub fn ple_vision(&self) -> Option<&PleVision> {
+        match self.model.topology.as_ref()? {
+            Topology::PleEncoder(encoder) => encoder.vision.as_ref(),
+            Topology::BlockResidual(_) => None,
+        }
     }
     pub(crate) fn new(
         model: ModelIr,
@@ -250,22 +260,30 @@ pub fn retained_bytes(
         })
         .ok_or_else(|| Error::invalid("host request bytes overflow"))?;
     // Forward readouts can retain all pair units. Include vector headers and both projection/input lifetimes.
-    let hidden_rows = request.workload.final_readout() == infer_ir::OutputReadout::Full;
+    let readout = request.workload.final_readout_for(&model.backbone);
+    let has_lm_head = model.heads.contains(&Head::LanguageModel);
     for unit in &plan.units {
-        let rows = if hidden_rows { unit.len() } else { 0 };
+        let rows = match readout {
+            OutputReadout::Full => unit.len(),
+            OutputReadout::Pooled(_) => 1,
+            OutputReadout::None | OutputReadout::Logits => 0,
+        };
         let row_bytes = model
-            .hidden_size
+            .embedding_width()
             .checked_mul(size_of::<f32>())
             .and_then(|bytes| bytes.checked_add(size_of::<Vec<f32>>()))
             .ok_or_else(|| Error::invalid("host readout width overflow"))?;
+        let logits_bytes = if has_lm_head && !matches!(readout, OutputReadout::Pooled(_)) {
+            model
+                .vocab_size
+                .checked_mul(size_of::<f32>())
+                .ok_or_else(|| Error::invalid("host readout logits overflow"))?
+        } else {
+            0
+        };
         total = rows
             .checked_mul(row_bytes)
-            .and_then(|bytes| {
-                model
-                    .vocab_size
-                    .checked_mul(size_of::<f32>())
-                    .and_then(|logits| bytes.checked_add(logits))
-            })
+            .and_then(|bytes| bytes.checked_add(logits_bytes))
             .and_then(|bytes| bytes.checked_mul(2))
             .and_then(|bytes| total.checked_add(bytes))
             .ok_or_else(|| Error::invalid("host readout bytes overflow"))?;

@@ -190,6 +190,9 @@ pub(super) struct PoolPlan {
 impl CudaExecutor {
     pub(super) async fn execute(&mut self, tasks: &[ExecutionTask]) -> Result<Vec<TaskOutput>> {
         self.busy = true;
+        if let Some(runner) = self.encoder_runner.as_mut() {
+            return runner.run_batch(tasks, &mut self.encoder_states).await;
+        }
         let mut snapshots: Vec<prefix::CachedPrefix> = Vec::new();
         let result = self.run_grouped(tasks, &mut snapshots).await;
         let published = snapshots
@@ -207,6 +210,9 @@ impl CudaExecutor {
     }
 
     pub(super) fn prepare_execution(&mut self) -> Result<()> {
+        if self.loaded.is_encoder() {
+            return Ok(());
+        }
         self.ensure_slot_pool();
         for state in self.states.values_mut() {
             state.program.release_retired_verification();

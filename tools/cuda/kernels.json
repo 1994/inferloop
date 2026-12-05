@@ -307,6 +307,42 @@
         "--prec-div=true",
         "--prec-sqrt=true"
       ]
+    },
+    {
+      "name": "encoder-ops",
+      "builder": "nvcc",
+      "nvcc_version": "13.5.37",
+      "source": "encoder_ops.cu",
+      "ptx": "encoder-ops-sm120.ptx",
+      "target": "sm_120",
+      "symbols": [
+        "encoder_bidir_attn_bf16_d256",
+        "encoder_bidir_attn_bf16_d512",
+        "encoder_bidir_attn_bf16_d64",
+        "encoder_embed_scale_bf16",
+        "encoder_gelu_tanh_mul_bf16",
+        "encoder_ple_gate_mul_bf16",
+        "encoder_pool_bf16",
+        "encoder_post_norm_res_rmsnorm_bf16",
+        "encoder_post_norm_residual_bf16",
+        "encoder_qkv_norm_rope_bf16",
+        "encoder_rmsnorm_bf16",
+        "encoder_scatter_rows_bf16",
+        "encoder_vision_add_pos_bf16",
+        "encoder_vision_pool_unit_norm_bf16",
+        "encoder_vision_qkv_rope2d_bf16"
+      ],
+      "profile": "bf16-io-f32acc",
+      "rebuild_scope": "complete-ptx",
+      "arguments": [
+        "--ptx",
+        "-arch=compute_120",
+        "-O3",
+        "--fmad=false",
+        "--ftz=false",
+        "--prec-div=true",
+        "--prec-sqrt=true"
+      ]
     }
   ],
   "sidecar": {

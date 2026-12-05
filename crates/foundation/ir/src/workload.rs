@@ -95,6 +95,19 @@ impl Workload {
             Self::Extension { .. } => return None,
         })
     }
+    /// The readout the last prompt position needs for `backbone`.
+    ///
+    /// Encoder-only embedding requests pool on the device and read back one embedding row per
+    /// sequence instead of every token's hidden row; other workloads use [`Self::final_readout`].
+    #[must_use]
+    pub const fn final_readout_for(&self, backbone: &crate::BackboneKind) -> OutputReadout {
+        match (self, backbone) {
+            (Self::Embed { pooling, .. }, crate::BackboneKind::Encoder) => {
+                OutputReadout::Pooled(*pooling)
+            }
+            _ => self.final_readout(),
+        }
+    }
     /// The readout the last prompt position needs.
     ///
     /// Generation and language-model decisions consume only the final logits, so they keep the

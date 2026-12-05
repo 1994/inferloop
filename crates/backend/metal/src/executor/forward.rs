@@ -1,16 +1,17 @@
 use super::pass::PassTables;
 use super::{MetalBackend, Sequence};
 use crate::constants::{
-    ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_SIMDGROUPS,
-    GEMV_VECTOR, K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, MMA_DEPTH, NORM_MAX_THREADS, SIMD_LANES,
+    ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, BIDIR_ATTENTION_LANE_DIMS,
+    BIDIR_ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_SIMDGROUPS, GEMV_VECTOR,
+    K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, MMA_DEPTH, NORM_MAX_THREADS, SIMD_LANES,
 };
 use crate::device::MetalDevice;
 use crate::device::{Bindings, Bound, Dispatch, Pipeline, RowTables};
 use infer_core::{Error, Result};
-use infer_ir::{GroupedIntFormat, TensorNode, TensorOp};
+use infer_ir::{GroupedIntFormat, OutputReadout, Pooling, TensorNode, TensorOp};
 use infer_kernel_api::abi::{
     EXPERT_BANK_SLOT, ExpertLinearArgs, INPUT_SLOTS, LinearArgs, NodeArgs, PageGeometry, RowSpan,
-    StorageEncoding,
+    ScaleConstArgs, StorageEncoding,
 };
 use metal::Buffer;
 use std::array::from_fn;
@@ -27,6 +28,7 @@ struct NodeDispatch {
     dispatch: Dispatch,
     output: Buffer,
 }
+type DispatchStep = (Pipeline, Vec<u32>, u32, u64);
 
 impl MetalBackend {
     pub(super) fn prepare_forward(&mut self) -> Result<()> {
@@ -91,21 +93,8 @@ impl MetalBackend {
         })
     }
 
-    /// Metal launch geometry for a lowered node: per token row, either grid work items or
-    /// threadgroups of a chosen width for the cooperative kernels.
-    fn dispatches(&self, args: NodeArgs, outputs: &[Buffer]) -> Result<Vec<NodeDispatch>> {
-        let (columns, matrix) = match &args {
-            NodeArgs::Linear(a) => (
-                a.outputs as usize,
-                u64::from(a.inputs)
-                    .is_multiple_of(MMA_DEPTH)
-                    .then(|| StorageEncoding::unpack(a.encodings, 1))
-                    .transpose()?
-                    .map(Pipeline::LinearMatrix),
-            ),
-            _ => (0, None),
-        };
-        let plan: Vec<(Pipeline, Vec<u32>, u32, u64)> = match args {
+    fn dispatch_plan(&self, args: NodeArgs) -> Result<Vec<DispatchStep>> {
+        Ok(match args {
             NodeArgs::Embedding(a) => {
                 if block_values(StorageEncoding::unpack(a.encodings, 0)?)
                     .is_some_and(|values| !a.width.is_multiple_of(values))
@@ -161,7 +150,42 @@ impl MetalBackend {
             NodeArgs::ExpertLinear(a) => vec![expert(a)?],
             NodeArgs::MoeCombine(a) => vec![(Pipeline::MoeCombine, a.words().into(), a.hidden, 0)],
             NodeArgs::Scale(a) => vec![(Pipeline::Scale, a.words().into(), a.width, 0)],
+            NodeArgs::ScaleConst(a) => vec![(Pipeline::ScaleConst, a.words().into(), a.width, 0)],
+            NodeArgs::UnitNorm(a) => {
+                let (groups, threads) = norm_groups(a.width, a.head_dim);
+                vec![(Pipeline::UnitNorm, a.words().into(), groups, threads)]
+            }
+            NodeArgs::BidirectionalAttention(a) => {
+                if u64::from(a.head_dim) > BIDIR_ATTENTION_LANE_DIMS * SIMD_LANES {
+                    return Err(Error::unsupported(
+                        "Metal bidirectional attention head_dim above 512",
+                    ));
+                }
+                vec![(
+                    Pipeline::BidirectionalAttention,
+                    a.words().into(),
+                    a.query_heads,
+                    BIDIR_ATTENTION_SIMDGROUPS * SIMD_LANES,
+                )]
+            }
+        })
+    }
+
+    /// Metal launch geometry for a lowered node: per token row, either grid work items or
+    /// threadgroups of a chosen width for the cooperative kernels.
+    fn dispatches(&self, args: NodeArgs, outputs: &[Buffer]) -> Result<Vec<NodeDispatch>> {
+        let (columns, matrix) = match &args {
+            NodeArgs::Linear(a) => (
+                a.outputs as usize,
+                u64::from(a.inputs)
+                    .is_multiple_of(MMA_DEPTH)
+                    .then(|| StorageEncoding::unpack(a.encodings, 1))
+                    .transpose()?
+                    .map(Pipeline::LinearMatrix),
+            ),
+            _ => (0, None),
         };
+        let plan = self.dispatch_plan(args)?;
         let mut next_output = outputs.iter();
         plan.into_iter()
             .map(|(pipeline, words, items, threads)| {
@@ -258,24 +282,61 @@ impl MetalBackend {
             .graph
             .hidden
             .ok_or_else(|| Error::invariant("compiled hidden"))?;
-        let (source_offset, destination_offset, rows) =
-            if s.readout == infer_ir::OutputReadout::Full {
-                (
-                    row * self.model.hidden_size,
-                    chunk.start * self.model.hidden_size,
-                    chunk.len(),
-                )
-            } else {
-                ((row + chunk.len() - 1) * self.model.hidden_size, 0, 1)
+        let hidden_width = self.model.embedding_width();
+        let source = &self.scratch[self.slots[&hidden]];
+        if matches!(s.readout, OutputReadout::Pooled(Pooling::Mean)) {
+            let width = super::u32_size(hidden_width)?;
+            let count = super::u32_size(chunk.len())?;
+            let first_row = super::u32_size(row)?;
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "Chunk length is bounded by model context far below 2^24"
+            )]
+            let inv_count = 1.0 / count as f32;
+            let args = ScaleConstArgs {
+                width,
+                scale: inv_count,
             };
-        MetalDevice::copy_range(
-            command,
-            &self.scratch[self.slots[&hidden]],
-            source_offset,
-            &s.hidden,
-            destination_offset,
-            rows * self.model.hidden_size,
-        )?;
+            let dispatch = Dispatch::new(Pipeline::PoolMean, &args.words(), hidden_width)?;
+            let dummy = Bound::whole(&self.dummy);
+            let encoder = command.new_compute_command_encoder();
+            let result = self.gpu.encode(
+                encoder,
+                &dispatch,
+                &Bindings {
+                    inputs: &[source],
+                    state: dummy,
+                    output: &s.hidden,
+                    dummy: &self.dummy,
+                    tables: RowTables {
+                        pages: dummy,
+                        rows: dummy,
+                        runs: dummy,
+                    },
+                },
+                RowSpan {
+                    rows: count,
+                    first_row,
+                    runs: 1,
+                },
+            );
+            encoder.end_encoding();
+            result?;
+        } else {
+            let (source_offset, destination_offset, rows) = if s.readout == OutputReadout::Full {
+                (row * hidden_width, chunk.start * hidden_width, chunk.len())
+            } else {
+                ((row + chunk.len() - 1) * hidden_width, 0, 1)
+            };
+            MetalDevice::copy_range(
+                command,
+                source,
+                source_offset,
+                &s.hidden,
+                destination_offset,
+                rows * hidden_width,
+            )?;
+        }
         if logits {
             let id = self
                 .graph

@@ -49,33 +49,57 @@ fn pretokenizer(metadata: &Metadata) -> Result<Pretokenizer> {
 const TOKEN_TYPE_NORMAL: u64 = 1;
 /// GGUF token type for raw byte fallbacks; they stay in the vocab, not the added-token list.
 const TOKEN_TYPE_BYTE: u64 = 6;
+/// `SentencePiece` word-boundary marker used by Gemma4 tokenizers.
+const SPIECE_UNDERLINE: &str = "\u{2581}";
 
-/// Build a `tokenizer.json` with the same components as the HF Qwen2 tokenizer.
+/// Build a `tokenizer.json` matching the model's GGUF tokenizer family (byte-level BPE or Gemma4
+/// `SentencePiece`-over-BPE).
 /// # Errors
 /// Rejects missing token/merge arrays, a malformed merge, or a token id that does not fit.
 pub fn tokenizer_json(metadata: &Metadata) -> Result<Vec<u8>> {
     let tokens = metadata.require_strings("tokenizer.ggml.tokens")?;
     let merges = metadata.require_strings("tokenizer.ggml.merges")?;
-    let pretokenizer = pretokenizer(metadata)?;
-    let split = pretokenizer.split;
     let token_types = u64_array(metadata, "tokenizer.ggml.token_type")?;
     if tokens.len() != token_types.len() {
         return Err(Error::invalid("GGUF tokenizer token/type length mismatch"));
     }
-    let mut vocab = Map::new();
+    let vocab = build_vocab(&tokens);
+    let split_merges = build_merges(&merges)?;
+    let added = build_added_tokens(&tokens, &token_types);
+    let model_kind = metadata
+        .get("tokenizer.ggml.model")
+        .and_then(MetadataValue::as_str);
+    let value = if model_kind == Some("gemma4") {
+        gemma4_tokenizer_value(metadata, &tokens, &vocab, &split_merges, &added)?
+    } else {
+        gpt2_tokenizer_value(metadata, &vocab, &split_merges, &added)?
+    };
+    serde_json::to_vec(&value).map_err(|error| Error::invalid(error.to_string()))
+}
+
+fn build_vocab(tokens: &[&str]) -> Map<String, Value> {
+    let mut vocab = Map::with_capacity(tokens.len());
     for (id, token) in tokens.iter().enumerate() {
         vocab.insert((*token).to_owned(), Value::from(id as u64));
     }
+    vocab
+}
+
+fn build_merges(merges: &[&str]) -> Result<Vec<Value>> {
     let mut split_merges = Vec::with_capacity(merges.len());
-    for merge in &merges {
+    for merge in merges {
         let (left, right) = merge
             .split_once(' ')
             .ok_or_else(|| Error::invalid("GGUF merge is not a pair"))?;
         split_merges.push(Value::String(format!("{left} {right}")));
     }
-    let added: Vec<Value> = tokens
+    Ok(split_merges)
+}
+
+fn build_added_tokens(tokens: &[&str], token_types: &[u64]) -> Vec<Value> {
+    tokens
         .iter()
-        .zip(&token_types)
+        .zip(token_types)
         .enumerate()
         .filter(|(_, (_, ty))| **ty != TOKEN_TYPE_NORMAL && **ty != TOKEN_TYPE_BYTE)
         .map(|(id, (token, _))| {
@@ -89,8 +113,18 @@ pub fn tokenizer_json(metadata: &Metadata) -> Result<Vec<u8>> {
                 "special": true,
             })
         })
-        .collect();
-    let value = json!({
+        .collect()
+}
+
+fn gpt2_tokenizer_value(
+    metadata: &Metadata,
+    vocab: &Map<String, Value>,
+    merges: &[Value],
+    added: &[Value],
+) -> Result<Value> {
+    let pretokenizer = pretokenizer(metadata)?;
+    let split = pretokenizer.split;
+    Ok(json!({
         "version": "1.0",
         "truncation": null,
         "padding": null,
@@ -115,10 +149,105 @@ pub fn tokenizer_json(metadata: &Metadata) -> Result<Vec<u8>> {
             "byte_fallback": false,
             "ignore_merges": pretokenizer.ignore_merges,
             "vocab": vocab,
-            "merges": split_merges,
+            "merges": merges,
         }
-    });
-    serde_json::to_vec(&value).map_err(|error| Error::invalid(error.to_string()))
+    }))
+}
+
+fn gemma4_post_processor(metadata: &Metadata, tokens: &[&str]) -> Result<Value> {
+    let prepend_bos = metadata
+        .get("tokenizer.ggml.add_bos_token")
+        .and_then(MetadataValue::as_bool)
+        .unwrap_or(false);
+    let append_eos = metadata
+        .get("tokenizer.ggml.add_eos_token")
+        .and_then(MetadataValue::as_bool)
+        .unwrap_or(false);
+    if !prepend_bos && !append_eos {
+        return Ok(Value::Null);
+    }
+    let mut single = Vec::new();
+    let mut special = Map::new();
+    if prepend_bos {
+        let bos_id = metadata.require_u64("tokenizer.ggml.bos_token_id")?;
+        let bos = token(metadata, "tokenizer.ggml.bos_token_id", tokens)?;
+        single.push(json!({"SpecialToken": {"id": bos, "type_id": 0}}));
+        special.insert(
+            bos.clone(),
+            json!({"id": bos, "ids": [bos_id], "tokens": [bos]}),
+        );
+    }
+    single.push(json!({"Sequence": {"id": "A", "type_id": 0}}));
+    if append_eos {
+        let eos_id = metadata.require_u64("tokenizer.ggml.eos_token_id")?;
+        let eos = token(metadata, "tokenizer.ggml.eos_token_id", tokens)?;
+        single.push(json!({"SpecialToken": {"id": eos, "type_id": 0}}));
+        special.insert(
+            eos.clone(),
+            json!({"id": eos, "ids": [eos_id], "tokens": [eos]}),
+        );
+    }
+    let mut pair = single.clone();
+    pair.push(json!({"Sequence": {"id": "B", "type_id": 1}}));
+    Ok(json!({
+        "type": "TemplateProcessing",
+        "single": single,
+        "pair": pair,
+        "special_tokens": special,
+    }))
+}
+
+fn gemma4_tokenizer_value(
+    metadata: &Metadata,
+    tokens: &[&str],
+    vocab: &Map<String, Value>,
+    merges: &[Value],
+    added: &[Value],
+) -> Result<Value> {
+    let unk = metadata
+        .get("tokenizer.ggml.unknown_token_id")
+        .is_some()
+        .then(|| token(metadata, "tokenizer.ggml.unknown_token_id", tokens))
+        .transpose()?;
+    let post_processor = gemma4_post_processor(metadata, tokens)?;
+    Ok(json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": {
+            "type": "Replace",
+            "pattern": {"String": " "},
+            "content": SPIECE_UNDERLINE,
+        },
+        "pre_tokenizer": {
+            "type": "Split",
+            "pattern": {"String": " "},
+            "behavior": "MergedWithPrevious",
+            "invert": false,
+        },
+        "post_processor": post_processor,
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {"type": "Replace", "pattern": {"String": SPIECE_UNDERLINE}, "content": " "},
+                {"type": "ByteFallback"},
+                {"type": "Fuse"},
+            ]
+        },
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": unk,
+            "continuing_subword_prefix": null,
+            "end_of_word_suffix": null,
+            "fuse_unk": true,
+            "byte_fallback": true,
+            "ignore_merges": false,
+            "vocab": vocab,
+            "merges": merges,
+        }
+    }))
 }
 
 /// Build `tokenizer_config.json` with the special tokens and chat template.
@@ -135,13 +264,17 @@ pub fn tokenizer_config(metadata: &Metadata) -> Result<Vec<u8>> {
     let eos = token(metadata, "tokenizer.ggml.eos_token_id", &tokens)?;
     let pad = token(metadata, "tokenizer.ggml.padding_token_id", &tokens)?;
     let template = metadata.require_str("tokenizer.chat_template")?;
-    let add_bos = metadata
+    let prepend_bos = metadata
         .get("tokenizer.ggml.add_bos_token")
         .and_then(MetadataValue::as_bool)
         .unwrap_or(false);
+    let append_eos = metadata
+        .get("tokenizer.ggml.add_eos_token")
+        .and_then(MetadataValue::as_bool)
+        .unwrap_or(false);
     let value = json!({
-        "add_bos_token": add_bos,
-        "add_eos_token": false,
+        "add_bos_token": prepend_bos,
+        "add_eos_token": append_eos,
         "bos_token": bos,
         "eos_token": eos,
         "pad_token": pad,

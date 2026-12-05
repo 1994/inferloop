@@ -129,7 +129,12 @@ pub fn any_feasible(
     costs: &dyn CostModelProvider,
 ) -> Result<bool> {
     for item in ready {
-        let c = costs.estimate(&[work_query(item, 1)])?;
+        let min_tokens = if r.scheduler.atomic_forward && item.role == ExecutionRole::Forward {
+            item.remaining_tokens
+        } else {
+            1
+        };
+        let c = costs.estimate(&[work_query(item, min_tokens)])?;
         if c.gpu_us <= r.scheduler.max_singleton_gpu_us
             && c.workspace_bytes <= r.workspace_bytes
             && c.num_gpu_blocks <= r.free_state_pages
@@ -194,6 +199,9 @@ fn validate_prepared_step(
             ExecutionRole::Forward => r.scheduler.forward_chunk_tokens,
             ExecutionRole::Mixed => 0,
         };
+        let partial_atomic = r.scheduler.atomic_forward
+            && item.role == ExecutionRole::Forward
+            && work.token_count != item.remaining_tokens;
         if scratch.work_index[position] != usize::MAX
             || item.program != step.program
             || item.cost_query.program != step.program
@@ -206,6 +214,7 @@ fn validate_prepared_step(
             || work.role != item.role
             || work.token_count == 0
             || work.token_count > item.remaining_tokens.min(cap)
+            || partial_atomic
         {
             return Err(Error::invariant("invalid scheduler work/cursor/role/chunk"));
         }
@@ -235,9 +244,12 @@ fn validate_prepared_step(
         }
         predicted.workspace_bytes = predicted.workspace_bytes.max(graph.workspace_bytes);
     }
+    let atomic_forward_singleton = r.scheduler.atomic_forward
+        && step.work.len() == 1
+        && step.work[0].role == ExecutionRole::Forward;
     let allowed_overrun = step.quantum_overrun
         && step.work.len() == 1
-        && tokens == 1
+        && (tokens == 1 || atomic_forward_singleton)
         && predicted.gpu_us <= r.scheduler.max_singleton_gpu_us
         && predicted.gpu_us > r.gpu_budget_us;
     if tokens > r.max_num_batched_tokens

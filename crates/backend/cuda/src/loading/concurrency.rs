@@ -101,6 +101,9 @@ impl LoadedModel {
         }
     }
     pub(crate) fn concurrency_roofline(&self) -> Result<Option<usize>> {
+        if self.is_encoder() {
+            return Ok(None);
+        }
         if self.graph.nodes.iter().any(|node| {
             matches!(
                 node.op,

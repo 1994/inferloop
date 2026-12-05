@@ -28,6 +28,13 @@ impl Builder {
         self.graph.plan_lifetimes()?;
         Ok(self.graph)
     }
+    /// Close an encoder-only graph on its hidden state (no logits) and plan its buffers.
+    pub(crate) fn finish_encoder(mut self, hidden: TensorId) -> Result<DataflowGraph> {
+        self.graph.hidden = Some(hidden);
+        self.graph.logits = None;
+        self.graph.plan_lifetimes()?;
+        Ok(self.graph)
+    }
     pub(crate) fn tensor(&mut self, shape: Vec<usize>, storage: TensorStorage) -> Result<TensorId> {
         let id = self.ids.allocate()?;
         self.graph.tensors.push(TensorSpec {
@@ -374,6 +381,8 @@ impl Builder {
                 window: sliding_window,
                 bias: None,
                 sinks: false,
+                bidirectional: false,
+                scale: None,
             },
             vec![q, k, vocab_size],
             &[qsize],

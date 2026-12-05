@@ -43,6 +43,7 @@ mod experts;
 mod head_padding;
 mod phase;
 use crate::resident::dflash2::DraftWeights;
+use crate::resident::encoder::EncoderWeights;
 use crate::{
     device::CudaDevice,
     resident::{DeviceProgram, ProgramWeights},
@@ -50,7 +51,9 @@ use crate::{
 };
 use infer_core::{Error, ModelId, Result};
 use infer_cuda_kernels::runtime::Allocation;
-use infer_ir::{DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, ModelIr};
+use infer_ir::{
+    BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, ModelIr,
+};
 use infer_models::QuantizedPackage;
 use infer_spi::ImagePreprocessing;
 use std::path::Path;
@@ -172,6 +175,8 @@ pub struct LoadedModel {
     draft: Option<Draft>,
     /// Attached `DFlash2` draft weights, shared by the executor's draft engine.
     dflash2: Option<Arc<DraftWeights>>,
+    /// Resident weights for a bidirectional PLE encoder, absent for autoregressive decoders.
+    encoder: Option<Arc<EncoderWeights>>,
     vision: Option<LoadedVision>,
     imported: infer_spi::ImportedModel,
     mtp_depth: usize,
@@ -417,6 +422,25 @@ impl LoadedModel {
         self.dflash2.as_ref()
     }
 
+    /// Resident bidirectional encoder weights, present for encoder models.
+    pub(crate) const fn encoder(&self) -> Option<&Arc<EncoderWeights>> {
+        self.encoder.as_ref()
+    }
+
+    /// Whether this loaded model executes through the packed bidirectional encoder path.
+    #[must_use]
+    pub const fn is_encoder(&self) -> bool {
+        self.encoder.is_some()
+    }
+
+    /// Whether this loaded encoder model bound resident multimodal vision weights.
+    #[must_use]
+    pub fn encoder_has_vision(&self) -> bool {
+        self.encoder
+            .as_ref()
+            .is_some_and(|encoder| encoder.has_vision())
+    }
+
     /// Tokens one speculative step may propose: the MTP depth or the `DFlash2` block's masks.
     #[must_use]
     pub fn draft_depth(&self) -> usize {
@@ -468,82 +492,33 @@ impl LoadedModel {
             ),
         );
         let mut package = QuantizedPackage::open(root, id).map_err(|e| package_phase.fail(&e))?;
+        if package.imported.model.backbone == BackboneKind::Encoder {
+            package_phase.finish();
+            return Self::open_encoder(device, profile, package, &options);
+        }
         attach_draft(&mut package, &mut options).map_err(|e| package_phase.fail(&e))?;
         let padding = pad_package(&mut package, &options).map_err(|e| package_phase.fail(&e))?;
         require_kernel_geometry(&package.graph).map_err(|e| package_phase.fail(&e))?;
         package_phase.finish();
-        let kv_cache = match options.kv_cache {
+        options.kv_cache = Some(match options.kv_cache {
             Some(explicit) => explicit,
             None => package.declared_kv_cache()?,
-        };
-        options.kv_cache = Some(kv_cache);
+        });
         let automatic_prefill = options.prefill_width == 0;
         if automatic_prefill {
             options.prefill_width = PREFILL_LANES;
         }
-        let mtp_depth = options.mtp_depth;
         let (mut weights, mut draft, tuning) =
             bindings::load(&device, &profile, &mut package, &options, &padding)?;
         let dflash2 = bind_dflash2(&device, &mut package, &weights)?;
-        if automatic_prefill
-            && !weights
-                .projections
-                .iter()
-                .any(|(id, weight)| weight.is_nvfp4() && !weights.input_scales.contains_key(id))
-        {
-            let geometry_phase =
-                phase::Phase::start("geometry", "resolving the prompt graph width");
-            // Both this budget and the recurrent cap below are load-bearing: letting live
-            // free memory fund the 128-lane 27B prompt graph measured worse on three of four
-            // cases (short TTFT 0.058 -> 0.084 s, batch4 0.247 -> 0.291 s, hot-prefix
-            // 0.090 -> 0.115 s) while the long case barely moved (0.436 -> 0.424 s). Do not
-            // widen a quantized recurrent prompt graph without an end-to-end measurement.
-            // Quantized recurrent graphs keep the scalar Delta path for numerical
-            // stability. Limit their narrow prompt graph while sharing projection loads.
-            // The arena is the real bound; this is only a cap on the narrow width, below the
-            // wide rungs both kinds of graph may take when the arena has room for them.
-            let quantized_recurrent = quantized_recurrent(&package.graph, &weights);
-            // One request owns one arena, so the width decision is bounded by the profiled
-            // activation-arena budget, not by a fixed share of total memory.
-            select_prompt_width(
-                &package.graph,
-                quantized_recurrent,
-                profile.arena_budget_bytes(),
-                &mut weights,
-            )?;
-            geometry_phase.finish();
-        }
-        if !automatic_prefill {
-            require_prompt_width_fits(&package.graph, &weights, profile.arena_budget_bytes())?;
-        }
-        // Newly supported wide explicit buckets need the same tail and draft geometry as
-        // automatic wide prompts. The token cap is still enforced by the scheduler.
-        if automatic_prefill || options.prefill_width > WIDE_PREFILL_LANES {
-            if !automatic_prefill {
-                weights.narrow_prefill_width = MID_PREFILL_LANES;
-            }
-            // The draft primes once per prompt chunk; matching the target width turns a 2048-lane
-            // target chunk into one draft replay instead of sixteen 128-lane ones, whose attention
-            // grid fills a fraction of the device.
-            if let Some(draft) = draft.as_mut()
-                && weights.prefill_width > draft.weights.prefill_width
-                && prompt_logits::required_bytes(
-                    &draft.graph,
-                    &draft.weights,
-                    weights.prefill_width,
-                )? as u64
-                    <= profile.arena_budget_bytes()
-            {
-                draft.weights.prefill_width = weights.prefill_width;
-            }
-            tracing::info!(
-                target: "infer::load",
-                prefill_width = weights.prefill_width,
-                narrow_prefill_width = weights.narrow_prefill_width,
-                draft_prefill_width = draft.as_ref().map_or(0, |d| d.weights.prefill_width),
-                "prompt graph width selected"
-            );
-        }
+        resolve_prompt_geometry(
+            &package.graph,
+            &profile,
+            &options,
+            automatic_prefill,
+            &mut weights,
+            draft.as_mut(),
+        )?;
         let requirements = package.imported.requirements.clone();
         let vision = bind_vision_phase(&device, &mut package, options.vision)?;
         let imported = package.imported.clone();
@@ -555,9 +530,10 @@ impl LoadedModel {
             weights,
             draft,
             dflash2,
+            encoder: None,
             vision,
             imported,
-            mtp_depth,
+            mtp_depth: options.mtp_depth,
             automatic_prefill,
             tuning,
             requirements,
@@ -572,6 +548,40 @@ impl LoadedModel {
             "target attention and recurrent-state numerical profiles"
         );
         Ok(loaded)
+    }
+
+    fn open_encoder(
+        device: CudaDevice,
+        profile: DeviceProfile,
+        mut package: QuantizedPackage,
+        options: &LoadOptions,
+    ) -> Result<Self> {
+        let encoder_phase = phase::Phase::start("weights", "binding bidirectional encoder weights");
+        let encoder = Arc::new(
+            EncoderWeights::load(&device, &mut package).map_err(|e| encoder_phase.fail(&e))?,
+        );
+        encoder_phase.finish();
+        let weights = bindings::empty_weights(&device, options);
+        let requirements = package.imported.requirements.clone();
+        let imported = package.imported.clone();
+        Ok(Self {
+            device,
+            profile,
+            model: package.imported.model,
+            graph: package.graph,
+            weights,
+            draft: None,
+            dflash2: None,
+            encoder: Some(encoder),
+            vision: None,
+            imported,
+            mtp_depth: 0,
+            automatic_prefill: false,
+            tuning: TuningReport::default(),
+            requirements,
+            sequence_prices: budget::SequencePrices::default(),
+            device_timing: options.device_timing,
+        })
     }
     fn prepare_attention(&self) -> Result<()> {
         let phase = phase::Phase::start("attention_tuning", "preparing hardware attention choices");
@@ -961,6 +971,57 @@ fn require_prompt_width_fits(
         "a {width}-token prompt step needs {needed} bytes of activation arena but the device \
          funds {arena_budget}; {advice}"
     )))
+}
+
+/// Resolve prompt graph width and draft alignment from the profiled arena budget.
+fn resolve_prompt_geometry(
+    graph: &DataflowGraph,
+    profile: &DeviceProfile,
+    options: &LoadOptions,
+    automatic_prefill: bool,
+    weights: &mut ProgramWeights,
+    mut draft: Option<&mut Draft>,
+) -> Result<()> {
+    if automatic_prefill
+        && !weights
+            .projections
+            .iter()
+            .any(|(id, weight)| weight.is_nvfp4() && !weights.input_scales.contains_key(id))
+    {
+        let geometry_phase = phase::Phase::start("geometry", "resolving the prompt graph width");
+        let quantized_recurrent = quantized_recurrent(graph, weights);
+        select_prompt_width(
+            graph,
+            quantized_recurrent,
+            profile.arena_budget_bytes(),
+            weights,
+        )?;
+        geometry_phase.finish();
+    }
+    if !automatic_prefill {
+        require_prompt_width_fits(graph, weights, profile.arena_budget_bytes())?;
+    }
+    if automatic_prefill || options.prefill_width > WIDE_PREFILL_LANES {
+        if !automatic_prefill {
+            weights.narrow_prefill_width = MID_PREFILL_LANES;
+        }
+        if let Some(draft) = draft.as_mut()
+            && weights.prefill_width > draft.weights.prefill_width
+            && prompt_logits::required_bytes(&draft.graph, &draft.weights, weights.prefill_width)?
+                as u64
+                <= profile.arena_budget_bytes()
+        {
+            draft.weights.prefill_width = weights.prefill_width;
+        }
+        tracing::info!(
+            target: "infer::load",
+            prefill_width = weights.prefill_width,
+            narrow_prefill_width = weights.narrow_prefill_width,
+            draft_prefill_width = draft.as_ref().map_or(0, |d| d.weights.prefill_width),
+            "prompt graph width selected"
+        );
+    }
+    Ok(())
 }
 
 /// Pick the prompt graph widths from the arena budget.

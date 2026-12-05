@@ -248,13 +248,20 @@ impl<'a> BatchBuilder<'a> {
         self.ready
             .iter()
             .enumerate()
-            .filter_map(|(index, _)| {
-                let (_, priority) = self.candidate(index)?;
-                let cost = self.scratch.progress[index].minimum;
-                let fit = self.budget_fit(cost, 1)?;
+            .filter_map(|(index, item)| {
+                let (tokens, priority) = self.candidate(index)?;
+                let atomic =
+                    item.role == ExecutionRole::Forward && self.resources.scheduler.atomic_forward;
+                let min_tokens = if atomic { tokens } else { 1 };
+                let cost = if atomic && min_tokens > 1 {
+                    self.costs.estimate(&[query(item, min_tokens)]).ok()?
+                } else {
+                    self.scratch.progress[index].minimum
+                };
+                let fit = self.budget_fit(cost, min_tokens, atomic)?;
                 Some(Quantum {
                     index,
-                    tokens: 1,
+                    tokens: min_tokens,
                     priority,
                     cost,
                     fit,
@@ -333,9 +340,20 @@ impl<'a> BatchBuilder<'a> {
         // starved every prompt while any request decoded, serializing concurrent requests. A
         // round budget smaller than one chunk keeps the fair-quantum split, so a small budget
         // cannot starve prompt work.
+        let atomic_forward =
+            item.role == ExecutionRole::Forward && self.resources.scheduler.atomic_forward;
         let atomic =
             item.role == ExecutionRole::Prefill && chunk <= self.resources.max_num_batched_tokens;
         let quantum = match item.role {
+            ExecutionRole::Forward if atomic_forward => {
+                if progress.tokens > 0
+                    || item.remaining_tokens > budget
+                    || item.remaining_tokens > chunk
+                {
+                    return None;
+                }
+                item.remaining_tokens
+            }
             ExecutionRole::Prefill if atomic && chunk > budget && budget * 2 >= chunk => {
                 self.partial_prompt_grant(index, chunk, budget)
             }
@@ -407,17 +425,21 @@ impl<'a> BatchBuilder<'a> {
     }
 
     fn probe(&mut self, index: usize, quantum: usize, rank: Priority) -> Result<Option<Quantum>> {
+        let atomic = self.resources.scheduler.atomic_forward
+            && self.ready[index].role == ExecutionRole::Forward;
+        let floor = if atomic { quantum } else { 1 };
         // The descending search tries the whole prompt chunk first, so a round budget that funds
         // the chunk keeps it atomic. Its floor stays 1 so the singleton-overrun escape still
         // works when the device budget rejects even a full chunk: a round that can schedule
-        // nothing else must still make progress.
-        for tokens in (1..=quantum).rev() {
+        // nothing else must still make progress. Bidirectional atomic forwards cannot split, so
+        // their floor is the whole sequence.
+        for tokens in (floor..=quantum).rev() {
             if self.probes == self.resources.scheduler.max_planning_probes {
                 return Ok(None);
             }
             self.probes += 1;
             let cost = self.preview(index, tokens)?;
-            let Some(fit) = self.budget_fit(cost, tokens) else {
+            let Some(fit) = self.budget_fit(cost, tokens, atomic) else {
                 continue;
             };
             return Ok(Some(Quantum {
@@ -430,7 +452,7 @@ impl<'a> BatchBuilder<'a> {
         }
         Ok(None)
     }
-    fn budget_fit(&self, cost: CostEstimate, tokens: usize) -> Option<BudgetFit> {
+    fn budget_fit(&self, cost: CostEstimate, tokens: usize, atomic: bool) -> Option<BudgetFit> {
         if hard_limit(cost, self.resources).is_some() {
             return None;
         }
@@ -438,7 +460,7 @@ impl<'a> BatchBuilder<'a> {
             return Some(BudgetFit::WithinBudget);
         }
         (self.scratch.selections.is_empty()
-            && tokens == 1
+            && (tokens == 1 || atomic)
             && cost.gpu_us <= self.resources.scheduler.max_singleton_gpu_us)
             .then_some(BudgetFit::AtomicOverrun)
     }

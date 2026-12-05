@@ -25,6 +25,7 @@ mod state;
 mod validation;
 use crate::resident::dflash2::budget::fixed_bytes;
 use crate::resident::dflash2::{Cursor, Engine};
+use crate::resident::encoder::{EncoderRunner, EncoderState};
 use crate::{
     loading::{LoadedModel, PooledServingQuote},
     resident::DeviceProgram,
@@ -49,6 +50,8 @@ pub(super) struct CudaExecutor {
     workspace_bytes: u64,
     identity: String,
     states: BTreeMap<StateId, Sequence>,
+    encoder_runner: Option<EncoderRunner>,
+    encoder_states: BTreeMap<StateId, EncoderState>,
     budget: u64,
     maximum_states: usize,
     roofline_bound: Option<usize>,
@@ -230,6 +233,14 @@ impl CudaExecutor {
     #[must_use]
     pub fn execution_profile(&self) -> infer_ir::ExecutionProfileInspection {
         let mut profile = self.loaded.execution_profile();
+        if self.loaded.is_encoder() {
+            profile.concurrency = Some(infer_ir::ConcurrencyInspection {
+                memory_bound: self.maximum_states,
+                roofline_bound: None,
+                selected: self.maximum_states,
+            });
+            return profile;
+        }
         profile.concurrency = Some(infer_ir::ConcurrencyInspection {
             memory_bound: self.memory_bound,
             roofline_bound: self.roofline_bound,
@@ -334,6 +345,15 @@ impl CudaExecutor {
             usize::MAX,
             SnapshotScan,
         )?;
+        let encoder_runner = loaded
+            .encoder()
+            .map(|weights| {
+                let mut runner = EncoderRunner::new(loaded.device().clone(), Arc::clone(weights));
+                runner.warmup()?;
+                Ok(runner)
+            })
+            .transpose()?;
+        let is_encoder = loaded.is_encoder();
         let mut backend = Self {
             clock: StepClock::new(loaded.device()),
             timer: Arc::new(Mutex::new(DeviceTimer::new(loaded.device_timing()))),
@@ -343,10 +363,12 @@ impl CudaExecutor {
             workspace_bytes: program.workspace_bytes,
             identity,
             states: BTreeMap::new(),
+            encoder_runner,
+            encoder_states: BTreeMap::new(),
             budget: state_budget,
             maximum_states,
             roofline_bound,
-            memory_bound: 1,
+            memory_bound: if is_encoder { maximum_states } else { 1 },
             pool_quote: None,
             pool_envelope: 0,
             pool: pool::StatePool::default(),
@@ -357,13 +379,15 @@ impl CudaExecutor {
             drafter,
             slots: None,
             pool_retry: None,
-            slots_disabled: false,
+            slots_disabled: is_encoder,
             deferred_pool_plan: None,
             pool_failure_reason: None,
             busy: false,
             fatal: None,
         };
-        backend.defer_request_pool()?;
+        if !is_encoder {
+            backend.defer_request_pool()?;
+        }
         Ok(backend)
     }
     #[must_use]

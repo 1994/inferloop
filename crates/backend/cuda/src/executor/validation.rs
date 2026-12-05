@@ -44,6 +44,29 @@ impl CudaExecutor {
                 "CUDA batch/program/graph descriptor mismatch",
             ));
         }
+        if self.loaded.is_encoder() {
+            for (task, work) in tasks.iter().zip(&step.work) {
+                let state = self
+                    .encoder_states
+                    .get(&task.state)
+                    .ok_or_else(|| Error::invalid("unknown CUDA state"))?;
+                let delta = task.tokens.validate(
+                    &state.history,
+                    state.capacity,
+                    self.model().vocab_size,
+                )?;
+                if task.request != work.request
+                    || task.state != work.state
+                    || work.token_count != delta.len()
+                    || step.role != ExecutionRole::Mixed && step.role != work.role
+                    || task.tokens.readout() == OutputReadout::Full
+                        && state.readout != OutputReadout::Full
+                {
+                    return Err(Error::invalid("CUDA task/state/cursor/readout mismatch"));
+                }
+            }
+            return Ok(());
+        }
         for (task, work) in tasks.iter().zip(&step.work) {
             let state = self
                 .states

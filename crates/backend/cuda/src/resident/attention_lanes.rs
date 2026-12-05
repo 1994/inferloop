@@ -148,6 +148,8 @@ impl BatchBuilder<'_> {
             window,
             bias: None,
             sinks: false,
+            bidirectional: false,
+            scale: None,
         } = node.op
         else {
             return Ok(false);

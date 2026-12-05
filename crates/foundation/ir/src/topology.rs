@@ -11,6 +11,102 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Topology {
     BlockResidual(BlockResidual),
+    PleEncoder(PleEncoder),
+}
+
+/// Vision encoder geometry attached to a multimodal PLE encoder (e.g. `EmbeddingGemma` 2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PleVision {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_layers: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub patch_size: usize,
+    pub pooling_kernel_size: usize,
+    pub position_embedding_size: usize,
+    pub max_soft_tokens: usize,
+    pub rope_theta: f64,
+    pub rms_norm_eps: f32,
+    pub boi_token_id: u32,
+    pub eoi_token_id: u32,
+    pub image_token_id: u32,
+    pub bos_token_id: u32,
+    pub eos_token_id: u32,
+}
+
+impl PleVision {
+    /// # Errors
+    /// Rejects zero or non-finite vision encoder geometry parameters.
+    pub fn validate(&self) -> Result<()> {
+        if self.hidden_size == 0
+            || self.intermediate_size == 0
+            || self.num_layers == 0
+            || self.num_heads == 0
+            || self.head_dim == 0
+            || self.patch_size == 0
+            || self.pooling_kernel_size == 0
+            || self.position_embedding_size == 0
+            || self.max_soft_tokens == 0
+            || !self.rope_theta.is_finite()
+            || self.rope_theta <= 0.0
+            || !self.rms_norm_eps.is_finite()
+            || self.rms_norm_eps <= 0.0
+        {
+            return Err(Error::invalid("invalid PLE vision encoder geometry"));
+        }
+        Ok(())
+    }
+}
+
+/// A bidirectional transformer encoder with projection-only per-layer embeddings (PLE),
+/// post-sublayer norms, value unit normalization, per-layer scalars and an output embedding
+/// projection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PleEncoder {
+    /// Scale multiplied into token embeddings before layer 0 and the PLE projection.
+    pub embed_scale: f32,
+    /// Scale multiplied into the PLE projection output before its shared `RMSNorm`.
+    pub ple_scale: f32,
+    /// Width of each layer's per-layer embedding slice.
+    pub ple_dim: usize,
+    /// Per-layer rotary frequency base (distinct for sliding vs full attention layers).
+    pub layer_rope_thetas: Vec<f64>,
+    /// Attention score scale (`1.0` when Q, K and V are RMS-normalized).
+    pub attention_scale: f32,
+    /// Output embedding width produced by `embedding_projection`.
+    pub embedding_dim: usize,
+    /// Optional attached multimodal vision encoder geometry (absent for text-only checkpoints).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<PleVision>,
+}
+
+impl PleEncoder {
+    /// # Errors
+    /// Rejects invalid scales, dimensions, or a rotary base table that does not match `layers`.
+    pub fn validate(&self, layers: usize) -> Result<()> {
+        if layers == 0
+            || self.ple_dim == 0
+            || self.embedding_dim == 0
+            || self.layer_rope_thetas.len() != layers
+            || !self.embed_scale.is_finite()
+            || self.embed_scale <= 0.0
+            || !self.ple_scale.is_finite()
+            || self.ple_scale <= 0.0
+            || !self.attention_scale.is_finite()
+            || self.attention_scale <= 0.0
+            || self
+                .layer_rope_thetas
+                .iter()
+                .any(|theta| !(theta.is_finite() && *theta > 0.0))
+        {
+            return Err(Error::invalid("invalid PLE encoder topology"));
+        }
+        if let Some(vision) = &self.vision {
+            vision.validate()?;
+        }
+        Ok(())
+    }
 }
 
 /// A decoder with block attention residuals.

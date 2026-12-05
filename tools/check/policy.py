@@ -176,6 +176,9 @@ def check_exceptions():
                         # entry's indexing, retains the operands and module, and launches on the
                         # recording's stream.
                         TILE_KERNELS / "block_residual.rs",
+                        # Bidirectional encoder PTX boundary: checks every operand extent against
+                        # the entry's indexing and launches on the owning device stream.
+                        TILE_KERNELS / "encoder.rs",
                         # Packed expert PTX boundary: checks every bank extent, retains the
                         # operands and module, and launches on the recording's stream.
                         TILE_KERNELS / "moe/packed.rs",

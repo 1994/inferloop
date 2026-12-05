@@ -3,6 +3,7 @@
 use super::attention::Attention;
 use super::block_residual::BlockResidual;
 use super::draft::Draft;
+use super::encoder::Encoder;
 use super::vision::Vision;
 use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8};
 use crate::contract::grouped_int::{GroupedIntPlan, GroupedIntWeight};
@@ -1273,6 +1274,7 @@ pub struct Kernels {
     pub recurrent: Box<dyn Recurrent>,
     pub recurrent_pool: Box<dyn RecurrentPool>,
     pub block_residual: Box<dyn BlockResidual>,
+    pub encoder: Box<dyn Encoder>,
 }
 
 /// What a family method a kernel source does not provide returns.

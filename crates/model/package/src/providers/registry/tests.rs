@@ -34,6 +34,7 @@ fn omni_model(id: ModelId) -> ModelIr {
         backbone: BackboneKind::Decoder,
         vocab_size: 8,
         hidden_size: 4,
+        embedding_dim: None,
         max_sequence: 8,
         mixers: vec![Mixer::Attention {
             query_heads: 1,

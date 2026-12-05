@@ -288,6 +288,14 @@ fn allocate_kv(
             Ok(sum)
         }
     })?;
+    if kv_block_bytes == 0 {
+        return Ok(KvAllocation {
+            blocks: 0,
+            buffers: BTreeMap::new(),
+            element,
+            block_bytes: 0,
+        });
+    }
     let remaining = config
         .memory_bytes
         .saturating_sub(retained)

@@ -59,17 +59,21 @@ impl MetalBackend {
         {
             return Err(Error::invalid("Metal submission/cursor mismatch"));
         }
-        let required_pages = tasks.iter().try_fold(0usize, |n, t| {
-            let growth = self
-                .state_page_growth(t.state)?
-                .ok_or_else(|| Error::invariant("Metal page growth"))?;
-            n.checked_add(
-                growth
-                    .required_pages(t.tokens.len())
-                    .ok_or_else(|| Error::invalid("batch page growth overflow"))?,
-            )
-            .ok_or_else(|| Error::invalid("batch page growth overflow"))
-        })?;
+        let required_pages = if self.kv_buffers.is_empty() {
+            0
+        } else {
+            tasks.iter().try_fold(0usize, |n, t| {
+                let growth = self
+                    .state_page_growth(t.state)?
+                    .ok_or_else(|| Error::invariant("Metal page growth"))?;
+                n.checked_add(
+                    growth
+                        .required_pages(t.tokens.len())
+                        .ok_or_else(|| Error::invalid("batch page growth overflow"))?,
+                )
+                .ok_or_else(|| Error::invalid("batch page growth overflow"))
+            })?
+        };
         self.reclaim(required_pages)
     }
 }

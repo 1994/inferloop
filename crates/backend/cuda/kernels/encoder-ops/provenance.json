@@ -1,0 +1,18 @@
+{
+  "target": "sm_120",
+  "compiler": "nvcc V13.5.37",
+  "language": "CUDA C++ device code; no host C++ runtime",
+  "arguments": [
+    "--ptx",
+    "-arch=compute_120",
+    "-O3",
+    "--fmad=false",
+    "--ftz=false",
+    "--prec-div=true",
+    "--prec-sqrt=true"
+  ],
+  "source_sha256": "cc2a9c7db0fafc60a3041d1d2a89130a46ebca8089ed908ee9bbdd80526564dd",
+  "ptx_sha256": "1bb189f93508c43ce3256b3ca1a14762c1fe887782f677b57baea3ce275da522",
+  "numeric_evidence": "crates/backend/cuda/src/resident/encoder_tests.rs against CPU scalar reference and google/embeddinggemma-2 PyTorch BF16 text and image+text references",
+  "contract": "Packed bidirectional encoder and vision tower kernels in BF16 storage with F32 accumulation: scaled token embedding gather, RMSNorm, fused post-norm residual add and next RMSNorm, row-shared QKV norm and half-split RoPE, vectorized GeLU-tanh gate multiply, strided PLE gate multiply, XOR-swizzled ldmatrix Tensor-Core FlashAttention-2 (head_dim 64 vision, 256 sliding, 512 full), 2D patch position add, 2D axial vision RoPE, 3x3 spatial pool with unit norm, row scatter, and sequence pooling"
+}

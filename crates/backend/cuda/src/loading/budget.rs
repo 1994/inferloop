@@ -190,6 +190,9 @@ impl LoadedModel {
     /// # Errors
     /// Rejects arithmetic overflow.
     pub fn shared_scratch_bytes(&self) -> Result<u64> {
+        if self.is_encoder() {
+            return Ok(0);
+        }
         let profile = self.device().profile()?;
         let mut bytes = prompt_scratch_bytes(
             &self.graph,
@@ -218,6 +221,9 @@ impl LoadedModel {
     /// # Errors
     /// Rejects a malformed KV shape or arithmetic overflow.
     pub fn kv_block_bytes(&self) -> Result<u64> {
+        if self.is_encoder() {
+            return Ok(0);
+        }
         kv_block_bytes(&self.graph, &self.weights)
     }
 }
@@ -447,6 +453,9 @@ impl LoadedModel {
     /// Physical scratch a new private program still needs, beyond its affine state quote.
     /// This matters when a narrower pooled worker has not allocated the private prompt width.
     pub(crate) fn pending_prompt_scratch_bytes(&self, private: bool) -> Result<u64> {
+        if self.is_encoder() {
+            return Ok(0);
+        }
         let profile = self.device.profile()?;
         let mut bytes = missing_prompt_scratch_bytes(
             &self.graph,

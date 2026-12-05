@@ -66,7 +66,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             let tokens = if work.role == ExecutionRole::Decode {
                 prepare(record, work.token_count)?
             } else {
-                prefill_prepare(record, work.token_count)?
+                prefill_prepare(record, work.token_count, &self.model.backbone)?
             };
             let tenant = self
                 .tenants
@@ -96,7 +96,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                     && record.constraint.is_none()
                     && self.backend.speculation_capability().draft_depth > 0)
                     .then(|| record.request.sampling.clone()),
-                media: (work.role == ExecutionRole::Prefill)
+                media: matches!(work.role, ExecutionRole::Prefill | ExecutionRole::Forward)
                     .then(|| record.media.clone())
                     .flatten(),
             });

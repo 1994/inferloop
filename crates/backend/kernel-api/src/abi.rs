@@ -228,9 +228,33 @@ parameter_blocks! {
         active: u32,
         hidden: u32,
     }
-    /// Each `width`-wide row of slot 0 times that row's single value in slot 1.
+    /// Each `width`-wide row of slot 0 times either that row's single value in slot 1 (`scalar == 0`)
+    /// or slot 1's single constant weight value (`scalar != 0`, decoded using `encodings`).
     ScaleArgs {
         width: u32,
+        scalar: u32,
+        encodings: u32,
+    }
+    /// Elementwise multiplication by a fixed scalar `scale`.
+    ScaleConstArgs {
+        width: u32,
+        scale: f32,
+    }
+    /// RMS normalization per `head_dim` group without a learned scale weight.
+    UnitNormArgs {
+        width: u32,
+        head_dim: u32,
+        epsilon: f32,
+    }
+    /// Bidirectional grouped-query encoder attention over packed sequence runs; `window` zero means
+    /// unbounded, otherwise attends within `|q - k| <= window`.
+    BidirectionalAttentionArgs {
+        width: u32,
+        query_heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        window: u32,
+        scale: f32,
     }
 }
 
@@ -408,9 +432,10 @@ impl StorageEncoding {
 pub enum UnaryFunction {
     Silu,
     Sigmoid,
+    GeluTanh,
 }
 impl UnaryFunction {
-    const ALL: [Self; 2] = [Self::Silu, Self::Sigmoid];
+    const ALL: [Self; 3] = [Self::Silu, Self::Sigmoid, Self::GeluTanh];
     /// The function code kernels compare against.
     #[must_use]
     pub const fn code(self) -> u32 {
@@ -420,6 +445,7 @@ impl UnaryFunction {
         match self {
             Self::Silu => "INFER_UNARY_SILU",
             Self::Sigmoid => "INFER_UNARY_SIGMOID",
+            Self::GeluTanh => "INFER_UNARY_GELU_TANH",
         }
     }
 }
