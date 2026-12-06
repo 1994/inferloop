@@ -166,7 +166,13 @@ impl Capture<'_> {
         graph: &DataflowGraph,
         index: usize,
     ) -> Result<usize> {
-        if !matches!(self.mode, CaptureMode::Flat | CaptureMode::Pooled) {
+        if !matches!(
+            self.mode,
+            CaptureMode::Flat
+                | CaptureMode::Pooled
+                | CaptureMode::Batched
+                | CaptureMode::Verification { .. }
+        ) {
             return Ok(0);
         }
         let swiglu = self.try_record_expert_swiglu(graph, index)?;

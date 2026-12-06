@@ -31,6 +31,7 @@ pub struct Geometry {
     pub group_size: usize,
     pub mask_token: u32,
     pub epsilon: f32,
+    pub causal: bool,
 }
 
 /// One dynamic two-tap convolution: the base kernel `[side * tap, channels]` and the
@@ -196,6 +197,7 @@ impl Geometry {
                 reason = "an RMSNorm epsilon is representable in F32"
             )]
             epsilon: config.rms_norm_eps as f32,
+            causal: config.is_causal,
         })
     }
 }

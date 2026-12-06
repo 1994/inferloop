@@ -71,9 +71,11 @@ pub struct DFlash2Config {
     pub num_key_value_heads: usize,
     pub head_dim: usize,
     pub sliding_window: usize,
-    /// Target layers the checkpoint was trained against.
-    pub num_target_layers: usize,
-    /// Blocks attend inside themselves, so the draft graph is deliberately not causal.
+    /// Target layers the checkpoint was trained against, when declared.
+    #[serde(default)]
+    pub num_target_layers: Option<usize>,
+    /// Blocks attend inside themselves; some exporters emit the base decoder's default `true`.
+    #[serde(default)]
     pub is_causal: bool,
     pub tie_word_embeddings: bool,
     /// Vocabulary boundaries the draft shares with its target.
@@ -137,6 +139,7 @@ impl DFlash2Config {
             sliding_window: self.sliding_window,
             selector_rank: self.dflash_config.selector_rank,
             selector_top_k: self.dflash_config.selector_top_k,
+            causal: self.is_causal,
         }
     }
 
@@ -206,14 +209,9 @@ impl DFlash2Config {
     /// Checks the draft's own block semantics.
     ///
     /// # Errors
-    /// Rejects a configuration that declares a causal draft: the score block attends inside itself
-    /// and only the target verifies causally.
+    /// Rejects a configuration that declares tied embeddings: the draft shares the target's
+    /// embedding and output head rather than tying its own weights.
     pub fn check_block_semantics(&self) -> Result<()> {
-        if self.is_causal {
-            return Err(Error::invalid(
-                "draft blocks attend inside themselves and cannot be causal",
-            ));
-        }
         if self.tie_word_embeddings {
             return Err(Error::invalid(
                 "draft embeddings are not tied to the target vocabulary",
@@ -367,8 +365,8 @@ pub struct DraftGeometry {
     pub intermediate_size: usize,
     pub vocab_size: usize,
     pub layers: usize,
-    /// Target layers the draft was trained against.
-    pub target_layers: usize,
+    /// Target layers the draft was trained against, when declared by the checkpoint.
+    pub target_layers: Option<usize>,
     pub attention_heads: usize,
     pub key_value_heads: usize,
     pub head_dim: usize,
@@ -378,6 +376,8 @@ pub struct DraftGeometry {
     pub sliding_window: usize,
     pub selector_rank: usize,
     pub selector_top_k: usize,
+    /// Whether intra-block draft attention is causal (`key <= query`) or bidirectional.
+    pub causal: bool,
 }
 
 /// What the draft costs before weights, arena, graph and rollback are known.
@@ -527,8 +527,13 @@ impl DraftGeometry {
     /// rule rather than a transcription.
     #[must_use]
     pub const fn attends(&self, query: usize, key: usize) -> bool {
-        let same_block = query / self.block_size == key / self.block_size;
-        same_block || (key <= query && query - key < self.sliding_window)
+        let in_window = key <= query && query - key < self.sliding_window;
+        if self.causal {
+            in_window
+        } else {
+            let same_block = query / self.block_size == key / self.block_size;
+            same_block || in_window
+        }
     }
 
     /// The block a position belongs to.
@@ -546,7 +551,7 @@ impl DraftGeometry {
             intermediate_size: released::INTERMEDIATE_SIZE,
             vocab_size: released::VOCAB_SIZE,
             layers: released::LAYERS,
-            target_layers: released::TARGET_LAYERS,
+            target_layers: Some(released::TARGET_LAYERS),
             attention_heads: released::ATTENTION_HEADS,
             key_value_heads: released::KEY_VALUE_HEADS,
             head_dim: released::HEAD_DIM,
@@ -555,6 +560,7 @@ impl DraftGeometry {
             sliding_window: released::SLIDING_WINDOW,
             selector_rank: released::SELECTOR_RANK,
             selector_top_k: released::SELECTOR_TOP_K,
+            causal: false,
         }
     }
 
@@ -567,7 +573,7 @@ impl DraftGeometry {
             || self.intermediate_size == 0
             || self.vocab_size == 0
             || self.layers == 0
-            || self.target_layers == 0
+            || self.target_layers == Some(0)
             || self.attention_heads == 0
             || self.key_value_heads == 0
             || self.head_dim == 0
@@ -627,10 +633,11 @@ impl DraftGeometry {
             )));
         }
         let layers = target.mixers.len();
-        if layers != self.target_layers {
+        if let Some(expected) = self.target_layers
+            && layers != expected
+        {
             return Err(Error::invalid(format!(
-                "draft was trained against {} target layers, target has {layers}",
-                self.target_layers
+                "draft was trained against {expected} target layers, target has {layers}"
             )));
         }
         if let Some(tap) = self.target_taps.iter().find(|tap| **tap >= layers) {

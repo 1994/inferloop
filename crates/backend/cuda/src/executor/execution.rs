@@ -1055,7 +1055,9 @@ impl CudaExecutor {
         newly.extend_from_slice(&homed);
         participants.extend_from_slice(&newly);
         participants.sort_unstable_by_key(|&(index, _)| index);
-        if self.loaded.sparse_attention_budget().is_some() || self.loaded.has_ple() {
+        let verifying = pool.verify().is_some();
+        if self.loaded.sparse_attention_budget().is_some() || (!verifying && self.loaded.has_ple())
+        {
             let mut ple_entries = Vec::with_capacity(participants.len());
             for &(index, slot) in &participants {
                 let state = &self.states[&tasks[index].state];
@@ -1063,16 +1065,20 @@ impl CudaExecutor {
                     return Err(Error::invalid("non-decode task in slot segment"));
                 };
                 self.loaded.check_sparse_budget(position + 1)?;
-                ple_entries.push((slot, state.history.as_slice(), token));
+                if !verifying {
+                    ple_entries.push((slot, state.history.as_slice(), token));
+                }
             }
-            self.loaded.upload_ple_slots(pool.width(), &ple_entries)?;
+            if !verifying {
+                self.loaded.upload_ple_slots(pool.width(), &ple_entries)?;
+            }
         }
         if let Err(error) = profiling::phase_async(
             ExecutionPhase::SlotDecode,
             slot_replay(
                 (pool, &mut self.drafter),
                 &mut self.states,
-                device,
+                &self.loaded,
                 tasks,
                 &participants,
                 &newly,
@@ -1303,12 +1309,13 @@ const fn paged_tokens(width: usize, capacity: usize) -> usize {
 async fn slot_replay(
     (pool, drafter): (&mut SlotPool, &mut Drafter),
     states: &mut BTreeMap<StateId, Sequence>,
-    device: &CudaDevice,
+    loaded: &LoadedModel,
     tasks: &[ExecutionTask],
     participants: &[(usize, usize)],
     newly: &[(usize, usize)],
     outputs: &mut [Option<TaskOutput>],
 ) -> Result<()> {
+    let device = loaded.device();
     for &(index, slot) in newly {
         let state = states
             .get_mut(&tasks[index].state)
@@ -1343,7 +1350,7 @@ async fn slot_replay(
         return slot_speculate(
             (pool, drafter),
             states,
-            device,
+            loaded,
             tasks,
             participants,
             outputs,
@@ -1401,12 +1408,13 @@ async fn slot_replay(
 async fn slot_speculate(
     (pool, drafter): (&mut SlotPool, &mut Drafter),
     states: &mut BTreeMap<StateId, Sequence>,
-    device: &CudaDevice,
+    loaded: &LoadedModel,
     tasks: &[ExecutionTask],
     participants: &[(usize, usize)],
     outputs: &mut [Option<TaskOutput>],
     width: usize,
 ) -> Result<()> {
+    let device = loaded.device();
     let proposal = profiling::phase_async(
         ExecutionPhase::DraftPropose,
         drafter.propose(states, device, tasks, participants, width),
@@ -1420,13 +1428,25 @@ async fn slot_speculate(
         None => serial_candidates(states, tasks, participants, width).await?,
     };
     let mut lanes = Vec::new();
+    let mut ple_entries = Vec::with_capacity(if loaded.has_ple() {
+        participants.len()
+    } else {
+        0
+    });
     for (&(index, slot), chain) in participants.iter().zip(&candidates) {
         let state = &states[&tasks[index].state];
         let position = state.history.len();
+        loaded.check_sparse_budget(position + chain.len())?;
+        if loaded.has_ple() {
+            ple_entries.push((slot, state.history.as_slice(), chain.as_slice()));
+        }
         for (offset, &token) in chain.iter().enumerate() {
             let cursor = position + offset;
             lanes.push((slot, offset, token, state.rotary_at(cursor), cursor));
         }
+    }
+    if !ple_entries.is_empty() {
+        loaded.upload_ple_verify_lanes(width, &ple_entries)?;
     }
     let plain_greedy = participants
         .iter()

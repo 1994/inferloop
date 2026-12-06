@@ -650,3 +650,46 @@ fn pooled_verify_covers_extended_concurrency_and_last_slot() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn checkpoint_state_ids_keeps_only_uncovered_dilated_conv_under_fused_recurrent() -> Result<()> {
+    let mut graph = fixture_graph()?;
+    let dilated_state = TensorId::new(8)?;
+    let dilated_out = TensorId::new(9)?;
+    graph.tensors.push(TensorSpec {
+        id: dilated_state,
+        shape: vec![32, 9],
+        dtype: DType::F32,
+        storage: TensorStorage::State {
+            layer: 1,
+            kind: StateKind::Conv,
+        },
+    });
+    graph.tensors.push(TensorSpec {
+        id: dilated_out,
+        shape: vec![32],
+        dtype: DType::F32,
+        storage: TensorStorage::Activation,
+    });
+    graph.nodes.push(TensorNode {
+        id: OpId::new(4)?,
+        layer: Some(1),
+        op: TensorOp::DilatedConv {
+            channels: 32,
+            kernel: 4,
+            dilation: 3,
+        },
+        inputs: vec![TensorId::new(4)?, TensorId::new(3)?],
+        outputs: vec![dilated_out],
+        states: vec![dilated_state],
+    });
+    assert!(fused_recurrent(&graph, 8));
+    let fused_ids = checkpoint_state_ids(&graph, true);
+    assert_eq!(fused_ids, BTreeSet::from([dilated_state]));
+    let unfused_ids = checkpoint_state_ids(&graph, false);
+    assert_eq!(
+        unfused_ids,
+        BTreeSet::from([TensorId::new(5)?, dilated_state])
+    );
+    Ok(())
+}

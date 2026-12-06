@@ -17,7 +17,7 @@ mod weights;
 use infer_cuda_kernels::contract::{
     Buffer, DRAFT_KEY_TILE as KEY_TILE, DRAFT_ROW_TILE as ROW_TILE, Draft, DraftAddNorm,
     DraftAttention, DraftConv, DraftNorm, DraftProjection, DraftRingStore, DraftRope, DraftSplit,
-    DraftTop, DraftWalk, Recording,
+    DraftTop, DraftWalk, Projection, Recording, RowsKernel, RowsPlan,
 };
 use infer_cuda_kernels::kernels as tile_kernels;
 use infer_cuda_kernels::runtime::{Allocation, Graph};
@@ -199,6 +199,7 @@ pub struct Engine {
     rings: Rings,
     weights: Arc<DraftWeights>,
     draft: Box<dyn Draft>,
+    projection: Box<dyn Projection>,
 }
 
 impl Engine {
@@ -228,9 +229,10 @@ impl Engine {
         };
         let features = zeros::<f32>(device, &[PROMPT_ROWS, geometry.hidden])?;
         let work = Ingest::new(device, &geometry, PROMPT_ROWS)?;
-        let draft = tile_kernels(device.ordinal()).draft;
+        let kernels = tile_kernels(device.ordinal());
+        let (draft, projection) = (kernels.draft, kernels.projection);
         let graph = device.runtime().capture(|recording| {
-            let recorder = Recorder::new(&*draft, recording);
+            let recorder = Recorder::new(&*draft, &*projection, recording);
             record_ingest(&recorder, &weights, &rings, &work, features.operand())
                 .map_err(device_error)
         })?;
@@ -248,6 +250,7 @@ impl Engine {
             rings,
             weights,
             draft,
+            projection,
         })
     }
 
@@ -301,10 +304,11 @@ impl Engine {
         let weights = &self.weights;
         let rings = &self.rings;
         let draft = &*self.draft;
+        let projection = &*self.projection;
         let graph = device
             .runtime()
             .capture(|recording| {
-                let recorder = Recorder::new(draft, recording);
+                let recorder = Recorder::new(draft, projection, recording);
                 buffer(&features)
                     .and_then(|features| record_ingest(&recorder, weights, rings, &work, features))
                     .map_err(device_error)
@@ -320,8 +324,13 @@ impl Engine {
         let graph = device
             .runtime()
             .capture(|recording| {
-                record_propose(&Recorder::new(draft, recording), weights, rings, &buffers)
-                    .map_err(device_error)
+                record_propose(
+                    &Recorder::new(draft, projection, recording),
+                    weights,
+                    rings,
+                    &buffers,
+                )
+                .map_err(device_error)
             })
             .map_err(|error| device_error(format!("{slots}-slot proposal: {error}")))?;
         let meta = buffers.meta.len();
@@ -618,12 +627,21 @@ impl ProposeBuffers {
 /// Where one capture's draft launches go.
 struct Recorder<'a> {
     draft: &'a dyn Draft,
+    projection: &'a dyn Projection,
     recording: &'a Recording<'a>,
 }
 
 impl<'a> Recorder<'a> {
-    const fn new(draft: &'a dyn Draft, recording: &'a Recording<'a>) -> Self {
-        Self { draft, recording }
+    const fn new(
+        draft: &'a dyn Draft,
+        projection: &'a dyn Projection,
+        recording: &'a Recording<'a>,
+    ) -> Self {
+        Self {
+            draft,
+            projection,
+            recording,
+        }
     }
 }
 
@@ -632,7 +650,8 @@ fn meta_field(meta: &Allocation<i32>, field: Range<usize>) -> Result<Buffer<'_, 
     buffer(meta)?.slice(field).map_err(error)
 }
 
-/// Record `out[rows, N] = input[rows, K] · weightᵀ` with the prompt GEMM tiles.
+/// Record `out[rows, N] = input[rows, K] · weightᵀ` with the prompt GEMM tiles, or the
+/// grouped-int row kernel when the shared target head is GGUF-quantized.
 fn record_gemm(
     r: &Recorder<'_>,
     weight: &ProjectionWeight,
@@ -640,6 +659,23 @@ fn record_gemm(
     out: Buffer<'_, f32>,
     (rows, columns): (usize, usize),
 ) -> Result<()> {
+    if matches!(weight, ProjectionWeight::GroupedInt { .. }) {
+        return r
+            .projection
+            .rows(
+                r.recording,
+                &RowsPlan {
+                    kernel: RowsKernel::GroupedInt,
+                    rows,
+                    outputs: out.len() / rows,
+                    columns,
+                },
+                out,
+                input,
+                weight.weight_ref()?,
+            )
+            .map_err(error);
+    }
     r.draft
         .project(
             r.recording,
@@ -1001,6 +1037,7 @@ fn record_attention_block(
                 block: g.block,
                 ring_rows: rings.ring,
                 window: g.window,
+                causal: g.causal,
             },
         )
         .map_err(error)?;

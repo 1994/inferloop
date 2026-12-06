@@ -712,6 +712,30 @@ impl LoadedModel {
             .upload_slots(&self.device, staging, pool_width, entries)
     }
 
+    /// Compute and asynchronously upload Engram/PLE embedding rows for every active speculative
+    /// verification lane `(slot, offset)` at flat row `slot * verify_width + offset`.
+    /// # Errors
+    /// Rejects a poisoned lock, an oversized candidate chain, an out-of-range PLE row lookup,
+    /// or a failed H2D upload.
+    pub(crate) fn upload_ple_verify_lanes(
+        &self,
+        verify_width: usize,
+        entries: &[(usize, &[u32], &[u32])],
+    ) -> Result<()> {
+        let Some(ple_lock) = &self.ple else {
+            return Ok(());
+        };
+        let staging = self
+            .weights
+            .ple_staging
+            .as_ref()
+            .ok_or_else(|| Error::invariant("PLE staging allocation missing"))?;
+        ple_lock
+            .lock()
+            .map_err(|_| Error::invariant("PLE uploader lock poisoned"))?
+            .upload_verify_lanes(&self.device, staging, verify_width, entries)
+    }
+
     fn prepare_attention(&self) -> Result<()> {
         let phase = phase::Phase::start("attention_tuning", "preparing hardware attention choices");
         prepare(&self.device, &self.graph, &self.weights).map_err(|e| phase.fail(&e))?;
@@ -1342,6 +1366,50 @@ impl PleUploader {
                 &history[start..],
                 &mut self.scratch[slot * width..(slot + 1) * width],
             )?;
+        }
+        self.upload.copy(device, staging, &self.scratch[..total])
+    }
+
+    fn upload_verify_lanes(
+        &mut self,
+        device: &CudaDevice,
+        staging: &Allocation<f32>,
+        verify_width: usize,
+        entries: &[(usize, &[u32], &[u32])],
+    ) -> Result<()> {
+        let busy_slots = entries
+            .iter()
+            .map(|&(slot, ..)| slot + 1)
+            .max()
+            .unwrap_or(0);
+        if busy_slots == 0 {
+            return Ok(());
+        }
+        let width = self.ple.width();
+        let n_prev = self.ple.ngram_size.saturating_sub(1);
+        let total_lanes = busy_slots
+            .checked_mul(verify_width)
+            .ok_or_else(|| Error::invalid("PLE verify lane count overflow"))?;
+        let total = total_lanes
+            .checked_mul(width)
+            .ok_or_else(|| Error::invalid("PLE verify staging overflow"))?;
+        self.scratch.clear();
+        self.scratch.resize(total, 0.0);
+        let mut prev_buf = [0u32; infer_ir::MAX_PLE_NGRAM];
+        for &(slot, history, chain) in entries {
+            if chain.len() > verify_width {
+                return Err(Error::invalid("PLE verify chain exceeds verify width"));
+            }
+            for (offset, &token) in chain.iter().enumerate() {
+                let lane = slot * verify_width + offset;
+                let prev_len = gather_prev(history, &[], chain, offset, n_prev, &mut prev_buf);
+                self.table.lookup_token(
+                    &self.ple,
+                    token,
+                    &prev_buf[..prev_len],
+                    &mut self.scratch[lane * width..(lane + 1) * width],
+                )?;
+            }
         }
         self.upload.copy(device, staging, &self.scratch[..total])
     }

@@ -1,6 +1,10 @@
 use super::*;
 use crate::decoder::lower;
-use infer_ir::{BackboneKind, FeedForward, Head, Mixer, Modality, ModelIr, PositionSpec, Rotary};
+use crate::hyper_connection;
+use infer_ir::{
+    BackboneKind, FeedForward, Head, HyperConnection, Mixer, Modality, ModelIr, PositionSpec,
+    Rotary, Topology,
+};
 
 fn model(layers: usize) -> ModelIr {
     ModelIr {
@@ -179,4 +183,54 @@ fn a_tap_reads_the_stream_after_its_media_feature() {
             .iter()
             .any(|node| node.op == TensorOp::Linear && node.inputs[0] == returned)
     );
+}
+
+#[test]
+fn hyper_connection_tap_averages_parallel_streams_before_projecting() {
+    let mut hc = model(3);
+    hc.topology = Some(Topology::HyperConnection(HyperConnection {
+        streams: 4,
+        low_rank: 4,
+        fused_down_inject: true,
+        fused_linear_projections: true,
+        ple: None,
+        sparse_attention_budget: None,
+    }));
+    let mut graph = hyper_connection::lower(&hc).unwrap();
+    let scatter = graph
+        .nodes
+        .iter()
+        .rfind(|node| node.layer == Some(1))
+        .unwrap()
+        .outputs[0];
+    attach_tap_projection(&mut graph, &[1, 2], 8).unwrap();
+    graph.validate().unwrap();
+    let split = graph
+        .nodes
+        .iter()
+        .find(|node| {
+            node.layer == Some(1)
+                && matches!(&node.op, TensorOp::Split { widths, heads: 1 } if widths == &[8, 8, 8, 8])
+                && node.inputs == [scatter]
+        })
+        .expect("hyper-connection tap splits parallel streams");
+    assert_eq!(split.outputs.len(), 4);
+    let scale = graph
+        .nodes
+        .iter()
+        .rfind(|node| {
+            node.layer == Some(1)
+                && matches!(node.op, TensorOp::ScaleConst { scale } if (scale - 0.25).abs() < 1e-6)
+        })
+        .expect("hyper-connection tap averages parallel streams");
+    assert!(graph.nodes.iter().any(|node| node.layer == Some(1)
+        && node.op == TensorOp::Linear
+        && node.inputs[0] == scale.outputs[0]));
+    let features = graph.features.unwrap();
+    let lifetime = graph
+        .lifetimes
+        .iter()
+        .find(|lifetime| lifetime.tensor == features)
+        .unwrap();
+    assert_eq!(lifetime.last_node, graph.nodes.len());
 }

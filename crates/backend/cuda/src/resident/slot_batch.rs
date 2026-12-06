@@ -569,8 +569,8 @@ impl SlotPool {
             .ok_or_else(|| Error::invalid("pool attention bytes overflow"))
     }
 
-    /// Rollback storage a narrower verify graph adds to the pool: none when commits are fused,
-    /// because it stages into the pool-wide graph's rows; its own snapshots otherwise.
+    /// Rollback storage a narrower verify graph adds to the pool: shared staging is free when
+    /// commits are fused, while any uncovered checkpoints still belong to the narrower graph.
     /// # Errors
     /// As [`Self::rollback_bytes`].
     pub(crate) fn narrow_rollback_bytes(
@@ -579,11 +579,37 @@ impl SlotPool {
         slots: usize,
         verify: usize,
     ) -> Result<u64> {
-        if slot_verify::fused_recurrent(graph, verify) {
-            Ok(0)
+        let fused = slot_verify::fused_recurrent(graph, verify);
+        if fused {
+            Self::checkpoint_rollback_bytes(graph, weights, slots, verify, true)
         } else {
             Self::rollback_bytes(graph, weights, slots, verify)
         }
+    }
+
+    fn checkpoint_rollback_bytes(
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        width: usize,
+        verify: usize,
+        fused: bool,
+    ) -> Result<u64> {
+        let ids = slot_verify::checkpoint_state_ids(graph, fused);
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let bytes = graph
+            .tensors
+            .iter()
+            .filter(|spec| ids.contains(&spec.id))
+            .try_fold(0_u64, |sum, spec| {
+                sum.checked_add(program::spec_state_bytes(spec, weights)?)
+                    .ok_or_else(|| Error::invalid("pooled snapshot overflow"))
+            })?;
+        bytes
+            .checked_mul(verify.saturating_sub(1) as u64)
+            .and_then(|n| n.checked_mul(width as u64))
+            .ok_or_else(|| Error::invalid("pooled rollback overflow"))
     }
 
     /// Device staging or rollback storage used by the same recurrent policy as capture.
@@ -594,49 +620,34 @@ impl SlotPool {
         verify: usize,
     ) -> Result<u64> {
         // Staging holds F32 activation rows; snapshots copy each state at its storage.
-        let bytes = if slot_verify::fused_recurrent(graph, verify) {
-            let mut elements = 0_u64;
-            for node in graph
-                .nodes
-                .iter()
-                .filter(|node| slot_recurrent::covers(node))
-            {
-                for id in slot_recurrent::commit_inputs(node) {
-                    let spec = graph
-                        .tensors
-                        .iter()
-                        .find(|spec| spec.id == *id)
-                        .ok_or_else(|| Error::invariant("pooled staging tensor"))?;
-                    elements = elements
-                        .checked_add(spec.elements()? as u64)
-                        .ok_or_else(|| Error::invalid("pooled staging overflow"))?;
-                }
-            }
-            elements
-                .checked_mul(verify as u64)
-                .and_then(|n| n.checked_mul(F32_BYTES as u64))
-        } else {
-            let bytes = graph
-                .tensors
-                .iter()
-                .filter(|spec| {
-                    matches!(
-                        spec.storage,
-                        TensorStorage::State {
-                            kind: StateKind::Conv | StateKind::LinearAttention,
-                            ..
-                        }
-                    )
-                })
-                .try_fold(0_u64, |sum, spec| {
-                    sum.checked_add(program::spec_state_bytes(spec, weights)?)
-                        .ok_or_else(|| Error::invalid("pooled snapshot overflow"))
-                })?;
-            bytes.checked_mul(verify.saturating_sub(1) as u64)
+        let fused = slot_verify::fused_recurrent(graph, verify);
+        let snapshots = Self::checkpoint_rollback_bytes(graph, weights, width, verify, fused)?;
+        if !fused {
+            return Ok(snapshots);
         }
-        .and_then(|n| n.checked_mul(width as u64))
-        .ok_or_else(|| Error::invalid("pooled rollback overflow"))?;
-        Ok(bytes)
+        let mut elements = 0_u64;
+        for node in graph
+            .nodes
+            .iter()
+            .filter(|node| slot_recurrent::covers(node))
+        {
+            for id in slot_recurrent::commit_inputs(node) {
+                let spec = graph
+                    .tensors
+                    .iter()
+                    .find(|spec| spec.id == *id)
+                    .ok_or_else(|| Error::invariant("pooled staging tensor"))?;
+                elements = elements
+                    .checked_add(spec.elements()? as u64)
+                    .ok_or_else(|| Error::invalid("pooled staging overflow"))?;
+            }
+        }
+        elements
+            .checked_mul(verify as u64)
+            .and_then(|n| n.checked_mul(F32_BYTES as u64))
+            .and_then(|n| n.checked_mul(width as u64))
+            .and_then(|n| n.checked_add(snapshots))
+            .ok_or_else(|| Error::invalid("pooled rollback overflow"))
     }
 
     /// Allocate `width` slots of `capacity` tokens each and capture the shared graph.

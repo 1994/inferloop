@@ -10,14 +10,17 @@ pub mod kernels {
 
     #[cutile::entry()]
     fn route<const EXPERTS: i32, const B: i32, const A: i32, const NORMALIZE: i32>(
-        out: &mut Tensor<f32, { [1] }>,
-        scores: &Tensor<f32, { [-1] }>,
+        out: &mut Tensor<f32, { [1, 1] }>,
+        scores: &Tensor<f32, { [-1, -1] }>,
         excluded: f32,
     ) {
         let pid = get_tile_block_id();
         let ids: Tile<i32, { [B] }> = iota(shape![B]);
         let indices: Tile<f32, { [B] }> = convert_tile(ids);
-        let raw = scores.partition(shape![B]).load([0i32]);
+        let raw = scores
+            .partition(shape![1, B])
+            .load([pid.0, 0i32])
+            .reshape(shape![B]);
         let mut remaining = select(
             lt_tile(ids, EXPERTS.broadcast(shape![B])),
             raw,
@@ -40,7 +43,7 @@ pub mod kernels {
             let negative: f32 = tile_to_scalar(negative_id);
             let expert = 0.0f32 - negative;
             let p: f32 = tile_to_scalar(exp(best - maximum));
-            if rank == pid.0 % A {
+            if rank == pid.1 % A {
                 selected = expert;
                 probability = p;
             }
@@ -51,13 +54,13 @@ pub mod kernels {
                 remaining,
             );
         }
-        if pid.0 < A {
-            out.store(selected.broadcast(shape![1]));
+        if pid.1 < A {
+            out.store(selected.broadcast(shape![1, 1]));
         } else if NORMALIZE == 1 {
-            out.store((probability / selected_total).broadcast(shape![1]));
+            out.store((probability / selected_total).broadcast(shape![1, 1]));
         } else {
             let sum: f32 = tile_to_scalar(total);
-            out.store((probability / sum).broadcast(shape![1]));
+            out.store((probability / sum).broadcast(shape![1, 1]));
         }
     }
 
@@ -155,22 +158,22 @@ pub mod kernels {
 
     #[cutile::entry()]
     fn combine<const A: i32, const H: i32>(
-        out: &mut Tensor<f32, { [256] }>,
-        x: &Tensor<f32, { [A, H] }>,
-        routes: &Tensor<f32, { [-1] }>,
+        out: &mut Tensor<f32, { [1, 256] }>,
+        x: &Tensor<f32, { [-1, A, H] }>,
+        routes: &Tensor<f32, { [-1, -1] }>,
     ) {
         let pid = get_tile_block_id();
-        let mut sum: Tile<f32, { [256] }> = 0.0f32.broadcast(shape![256]);
+        let mut sum: Tile<f32, { [1, 256] }> = 0.0f32.broadcast(shape![1, 256]);
         for rank in 0i32..A {
             let p = routes
-                .partition(shape![1])
-                .load([A + rank])
+                .partition(shape![1, 1])
+                .load([pid.0, A + rank])
                 .reshape(shape![]);
             let row = x
-                .partition(shape![1, 256])
-                .load([rank, pid.0])
-                .reshape(shape![256]);
-            sum = sum + row * p.reshape(shape![1]).broadcast(shape![256]);
+                .partition(shape![1, 1, 256])
+                .load([pid.0, rank, pid.1])
+                .reshape(shape![1, 256]);
+            sum = sum + row * p.reshape(shape![1, 1]).broadcast(shape![1, 256]);
         }
         out.store(sum);
     }

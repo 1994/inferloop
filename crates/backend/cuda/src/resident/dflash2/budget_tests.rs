@@ -17,6 +17,7 @@ fn geometry() -> Geometry {
         group_size: 16,
         mask_token: 0,
         epsilon: 1e-6,
+        causal: false,
     }
 }
 
