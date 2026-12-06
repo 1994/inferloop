@@ -918,6 +918,40 @@ pub trait Moe: Send + Sync {
         let _ = (recording, plan, out, x, routes, weight);
         Err(unsupported("Moe::experts"))
     }
+
+    /// Fused `silu(gate(x)) * up(x)` over two matched packed expert banks; returns `false` when
+    /// the kernel source does not support fusing these weights or batch size.
+    /// # Errors
+    /// Fails when buffer extents disagree with the plan, or the launch is rejected.
+    fn experts_swiglu(
+        &self,
+        recording: &Recording<'_>,
+        plan: &ExpertPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        routes: Buffer<'_, f32>,
+        weights: (ExpertWeight<'_>, ExpertWeight<'_>),
+    ) -> Result<bool> {
+        let _ = (recording, plan, out, x, routes, weights);
+        Ok(false)
+    }
+
+    /// Fused routed down-projection plus weighted expert combine into `[tokens, rows]`; returns
+    /// `false` when the kernel source does not support fusing this weight or batch size.
+    /// # Errors
+    /// Fails when buffer extents disagree with the plan, or the launch is rejected.
+    fn experts_down_combine(
+        &self,
+        recording: &Recording<'_>,
+        plan: &ExpertPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        routes: Buffer<'_, f32>,
+        weight: ExpertWeight<'_>,
+    ) -> Result<bool> {
+        let _ = (recording, plan, out, x, routes, weight);
+        Ok(false)
+    }
 }
 
 /// Reduction state between the two greedy kernels, each `[rows, blocks]`.

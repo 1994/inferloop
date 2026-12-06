@@ -5,7 +5,9 @@ use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use cutile::prelude::*;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::{ExpertPlan, ExpertWeight};
+use infer_cuda_kernels::contract::{ExpertPlan, ExpertWeight, StreamShape};
+use infer_format::{GroupedSpan, decode_span, span_bytes};
+use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
 use std::sync::Arc;
 
 /// Experts, active experts, rows and input columns of every case. The input spans five
@@ -297,4 +299,423 @@ fn expected(bank: &Bank, x: &[f32], tokens: usize) -> Vec<f64> {
         }
     }
     expected
+}
+
+/// All six raw GGML grouped-int formats accelerated by `expert-ops`.
+const GGUF_EXPERT_FORMATS: [GroupedIntFormat; 6] = [
+    GroupedIntFormat::Q8_0,
+    GroupedIntFormat::Q4K,
+    GroupedIntFormat::Q5K,
+    GroupedIntFormat::Q6K,
+    GroupedIntFormat::Iq4Nl,
+    GroupedIntFormat::Iq4Xs,
+];
+
+fn gguf_blocks(
+    format: GroupedIntFormat,
+    cells: usize,
+    input: usize,
+    seed: usize,
+) -> Result<Vec<u8>> {
+    let spans = input / GROUPED_INT_SPAN;
+    let stride = span_bytes(format)?;
+    let mut raw = Vec::with_capacity(cells * spans * stride);
+    for idx in 0..cells * spans {
+        let mut block = bytes(stride, seed + idx * 7);
+        // Set modest finite F16 scales at the format's header positions so outputs stay bounded.
+        let scale: u16 = 0x2c00 + u16::try_from(idx % 32).unwrap_or(0);
+        match format {
+            GroupedIntFormat::Q8_0 => {
+                for g in 0..8 {
+                    block[g * 34..g * 34 + 2].copy_from_slice(&scale.to_le_bytes());
+                }
+            }
+            GroupedIntFormat::Iq4Nl => {
+                for g in 0..8 {
+                    block[g * 18..g * 18 + 2].copy_from_slice(&scale.to_le_bytes());
+                }
+            }
+            GroupedIntFormat::Q4K | GroupedIntFormat::Q5K => {
+                block[0..2].copy_from_slice(&scale.to_le_bytes());
+                block[2..4].copy_from_slice(&scale.to_le_bytes());
+            }
+            GroupedIntFormat::Q6K => {
+                block[208..210].copy_from_slice(&scale.to_le_bytes());
+            }
+            GroupedIntFormat::Iq4Xs => {
+                block[0..2].copy_from_slice(&scale.to_le_bytes());
+            }
+            _ => {}
+        }
+        raw.extend_from_slice(&block);
+    }
+    Ok(raw)
+}
+
+fn decode_gguf_matrix(
+    format: GroupedIntFormat,
+    cells: usize,
+    input: usize,
+    raw: &[u8],
+) -> Result<Vec<f64>> {
+    let stride = span_bytes(format)?;
+    let mut span = GroupedSpan::default();
+    let mut values = Vec::with_capacity(cells * input);
+    for block in raw.chunks_exact(stride) {
+        decode_span(format, block, &mut span)?;
+        for (index, &code) in span.codes.iter().enumerate() {
+            let group = index / format.group_values();
+            values.push(f64::from(format.value(
+                code,
+                span.factors[group],
+                span.biases[group],
+            )));
+        }
+    }
+    Ok(values)
+}
+
+fn check_close(label: &str, actual: &[f32], expected: &[f64]) -> Result<()> {
+    let scale = expected.iter().fold(1.0f64, |peak, v| peak.max(v.abs()));
+    for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
+        if (f64::from(*a) - e).abs() > TOLERANCE * scale {
+            return Err(Error::invariant(format!(
+                "{label} mismatch at {index}: {a} vs {e} (scale {scale})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn fused_grouped_int_expert_decode_matches_reference() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    for input in [512usize, 768usize] {
+        check_grouped_int_experts(&device, input)?;
+    }
+    Ok(())
+}
+
+fn grouped_int_reference(
+    (experts, active, rows, tokens, input): (usize, usize, usize, usize, usize),
+    (gate_ref, up_ref): (&[f64], &[f64]),
+    (dense_x, routed_x, routes): (&[f32], &[f32], &[f32]),
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let mut exp_plain = Vec::with_capacity(tokens * active * rows);
+    let mut exp_swiglu = Vec::with_capacity(tokens * active * rows);
+    let mut exp_combine = vec![0.0f64; tokens * rows];
+    for token in 0..tokens {
+        for rank in 0..active {
+            let expert = (token + rank) % experts;
+            let weight = f64::from(routes[token * active * 2 + active + rank]);
+            for row in 0..rows {
+                let cell = expert * rows + row;
+                let gate_val: f64 = (0..input)
+                    .map(|col| {
+                        gate_ref[cell * input + col] * f64::from(dense_x[token * input + col])
+                    })
+                    .sum();
+                let up_val: f64 = (0..input)
+                    .map(|col| up_ref[cell * input + col] * f64::from(dense_x[token * input + col]))
+                    .sum();
+                let down_val: f64 = (0..input)
+                    .map(|col| {
+                        gate_ref[cell * input + col]
+                            * f64::from(routed_x[(token * active + rank) * input + col])
+                    })
+                    .sum();
+                exp_plain.push(gate_val);
+                exp_swiglu.push((gate_val / (1.0 + (-gate_val).exp())) * up_val);
+                let out_idx = token * rows + row;
+                exp_combine[out_idx] = f64::mul_add(weight, down_val, exp_combine[out_idx]);
+            }
+        }
+    }
+    (exp_plain, exp_swiglu, exp_combine)
+}
+
+fn check_grouped_int_experts(device: &CudaDevice, input: usize) -> Result<()> {
+    let (experts, active, rows, tokens) = (4, 3, 16, 2);
+    let dense_x: Vec<f32> = (0..tokens * input)
+        .map(|i| f32::from(u8::try_from(i % 29).unwrap_or(0)) / 14.0 - 1.0)
+        .collect();
+    let routed_x: Vec<f32> = (0..tokens * active * input)
+        .map(|i| f32::from(u8::try_from(i % 31).unwrap_or(0)) / 15.0 - 1.0)
+        .collect();
+    let routes: Vec<f32> = (0..tokens)
+        .flat_map(|token| {
+            [
+                f32::from(u8::try_from(token % experts).unwrap_or(0)),
+                f32::from(u8::try_from((token + 1) % experts).unwrap_or(0)),
+                f32::from(u8::try_from((token + 2) % experts).unwrap_or(0)),
+                0.5,
+                0.3,
+                0.2,
+            ]
+        })
+        .collect();
+    let xs = upload(device, dense_x.clone())?;
+    let rxs = upload(device, routed_x.clone())?;
+    let rs = upload(device, routes.clone())?;
+    for format in GGUF_EXPERT_FORMATS {
+        check_grouped_int_format(
+            device,
+            format,
+            (experts, active, rows, tokens, input),
+            (&xs, &rxs, &rs),
+            (&dense_x, &routed_x, &routes),
+        )?;
+    }
+    Ok(())
+}
+
+fn check_grouped_int_format(
+    device: &CudaDevice,
+    format: GroupedIntFormat,
+    shape: (usize, usize, usize, usize, usize),
+    (xs, rxs, rs): (&Tensor<f32>, &Tensor<f32>, &Tensor<f32>),
+    host: (&[f32], &[f32], &[f32]),
+) -> Result<()> {
+    let kernels = device.kernels();
+    let (experts, active, rows, tokens, input) = shape;
+    let cells = experts * rows;
+    let gate_raw = gguf_blocks(format, cells, input, 11)?;
+    let up_raw = gguf_blocks(format, cells, input, 97)?;
+    let gate_ref = decode_gguf_matrix(format, cells, input, &gate_raw)?;
+    let up_ref = decode_gguf_matrix(format, cells, input, &up_raw)?;
+    let gate_dev = upload(device, gate_raw)?;
+    let up_dev = upload(device, up_raw)?;
+    let out_plain = upload(device, vec![f32::NAN; tokens * active * rows])?;
+    let out_swiglu = upload(device, vec![f32::NAN; tokens * active * rows])?;
+    let out_combine = upload(device, vec![f32::NAN; tokens * rows])?;
+    let graph = device.tile().capture(|scope| {
+        let gate_w = ExpertWeight::GroupedInt {
+            blocks: buffer(&gate_dev)?,
+            format,
+        };
+        let up_w = ExpertWeight::GroupedInt {
+            blocks: buffer(&up_dev)?,
+            format,
+        };
+        let plan_in = ExpertPlan {
+            experts,
+            active,
+            rows,
+            input,
+            routed_input: false,
+        };
+        kernels
+            .moe
+            .experts(
+                scope,
+                &plan_in,
+                buffer(&out_plain)?,
+                buffer(xs)?,
+                buffer(rs)?,
+                gate_w,
+            )
+            .map_err(error)?;
+        if !kernels
+            .moe
+            .experts_swiglu(
+                scope,
+                &plan_in,
+                buffer(&out_swiglu)?,
+                buffer(xs)?,
+                buffer(rs)?,
+                (gate_w, up_w),
+            )
+            .map_err(error)?
+        {
+            return Err(error("expected fused experts_swiglu"));
+        }
+        let plan_down = ExpertPlan {
+            experts,
+            active,
+            rows,
+            input,
+            routed_input: true,
+        };
+        if !kernels
+            .moe
+            .experts_down_combine(
+                scope,
+                &plan_down,
+                buffer(&out_combine)?,
+                buffer(rxs)?,
+                buffer(rs)?,
+                gate_w,
+            )
+            .map_err(error)?
+        {
+            return Err(error("expected fused experts_down_combine"));
+        }
+        Ok(())
+    })?;
+    graph
+        .launch()
+        .sync_on(device.stream())
+        .map_err(device_error)?;
+    let (exp_plain, exp_swiglu, exp_combine) =
+        grouped_int_reference(shape, (&gate_ref, &up_ref), host);
+    let tag = format!("{}_k{input}", format.label());
+    check_close(
+        &format!("plain_{tag}"),
+        &device.read_borrowed(&out_plain)?,
+        &exp_plain,
+    )?;
+    check_close(
+        &format!("swiglu_{tag}"),
+        &device.read_borrowed(&out_swiglu)?,
+        &exp_swiglu,
+    )?;
+    check_close(
+        &format!("down_combine_{tag}"),
+        &device.read_borrowed(&out_combine)?,
+        &exp_combine,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct HyperInputs<'a> {
+    hx: &'a [f32],
+    res: &'a [f32],
+    moe: &'a [f32],
+    shexp: &'a [f32],
+    sgate: &'a [f32],
+    inject: &'a [f32],
+}
+
+fn hyper_connection_reference(
+    (rows, streams, hidden, split_a): (usize, usize, usize, usize),
+    scale: f32,
+    inputs: HyperInputs<'_>,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let total_w = split_a + streams;
+    let mut exp_silu = Vec::with_capacity(rows * split_a);
+    let mut exp_tail = Vec::with_capacity(rows * streams);
+    for row in 0..rows {
+        for col in 0..total_w {
+            let scaled = f64::from(inputs.hx[row * total_w + col]) * f64::from(scale);
+            if col < split_a {
+                exp_silu.push(scaled / (1.0 + (-scaled).exp()));
+            } else {
+                exp_tail.push(scaled);
+            }
+        }
+    }
+    let mut exp_scat = Vec::with_capacity(rows * streams * hidden);
+    for row in 0..rows {
+        let gate = 1.0 / (1.0 + (-f64::from(inputs.sgate[row])).exp());
+        for stream in 0..streams {
+            let weight = 2.0 / (1.0 + (-f64::from(inputs.inject[row * streams + stream])).exp());
+            for dim in 0..hidden {
+                let idx = (row * streams + stream) * hidden + dim;
+                let branch = f64::mul_add(
+                    gate,
+                    f64::from(inputs.shexp[row * hidden + dim]),
+                    f64::from(inputs.moe[row * hidden + dim]),
+                );
+                exp_scat.push(f64::mul_add(weight, branch, f64::from(inputs.res[idx])));
+            }
+        }
+    }
+    (exp_silu, exp_tail, exp_scat)
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn fused_hyper_connection_kernels_match_reference() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let kernels = device.kernels();
+    let (rows, streams, hidden, split_a) = (2, 4, 64, 16);
+    let total_w = split_a + streams;
+    let ramp = |len: usize, step: f32, bias: f32| -> Vec<f32> {
+        (0..len)
+            .map(|i| f32::mul_add(f32::from(u8::try_from(i % 61).unwrap_or(0)), step, -bias))
+            .collect()
+    };
+    let hx = ramp(rows * total_w, 0.07, 1.0);
+    let res = ramp(rows * streams * hidden, 0.01, 2.0);
+    let moe = ramp(rows * hidden, 0.02, 0.5);
+    let shexp = ramp(rows * hidden, 0.03, 0.7);
+    let sgate: Vec<f32> = vec![0.4, -0.8];
+    let inject: Vec<f32> = vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8];
+    let hx_dev = upload(&device, hx.clone())?;
+    let silu_dev = upload(&device, vec![f32::NAN; rows * split_a])?;
+    let tail_dev = upload(&device, vec![f32::NAN; rows * streams])?;
+    let res_dev = upload(&device, res.clone())?;
+    let moe_dev = upload(&device, moe.clone())?;
+    let shexp_dev = upload(&device, shexp.clone())?;
+    let sgate_dev = upload(&device, sgate.clone())?;
+    let inj_dev = upload(&device, inject.clone())?;
+    let scat_dev = upload(&device, vec![f32::NAN; rows * streams * hidden])?;
+    let scale = 0.25f32;
+    let hc_graph = device.tile().capture(|scope| {
+        kernels
+            .hyper_connection
+            .scale_split_silu(
+                scope,
+                buffer(&silu_dev)?,
+                Some(buffer(&tail_dev)?),
+                buffer(&hx_dev)?,
+                scale,
+                rows,
+                total_w,
+                split_a,
+            )
+            .map_err(error)?;
+        kernels
+            .hyper_connection
+            .gated_add_scatter(
+                scope,
+                buffer(&scat_dev)?,
+                buffer(&res_dev)?,
+                buffer(&moe_dev)?,
+                buffer(&shexp_dev)?,
+                buffer(&sgate_dev)?,
+                buffer(&inj_dev)?,
+                StreamShape {
+                    rows,
+                    streams,
+                    width: hidden,
+                },
+            )
+            .map_err(error)
+    })?;
+    hc_graph
+        .launch()
+        .sync_on(device.stream())
+        .map_err(device_error)?;
+    let (exp_silu, exp_tail, exp_scat) = hyper_connection_reference(
+        (rows, streams, hidden, split_a),
+        scale,
+        HyperInputs {
+            hx: &hx,
+            res: &res,
+            moe: &moe,
+            shexp: &shexp,
+            sgate: &sgate,
+            inject: &inject,
+        },
+    );
+    check_close(
+        "hc_scale_split_silu_a",
+        &device.read_borrowed(&silu_dev)?,
+        &exp_silu,
+    )?;
+    check_close(
+        "hc_scale_split_silu_b",
+        &device.read_borrowed(&tail_dev)?,
+        &exp_tail,
+    )?;
+    check_close(
+        "hc_gated_add_scatter",
+        &device.read_borrowed(&scat_dev)?,
+        &exp_scat,
+    )?;
+    Ok(())
 }

@@ -42,10 +42,64 @@ __device__ __constant__ int8_t KVALUES_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 };
 
-__device__ __forceinline__ float half_at(const uint8_t* p) {
+// Register-packed KVALUES_IQ4NL (16 int8 entries) for zero-stall __byte_perm lookup.
+constexpr uint32_t IQ4_LUT0 = 0xBFAD9881u;  // -127, -104, -83, -65
+constexpr uint32_t IQ4_LUT1 = 0xF6EADDCFu;  // -49, -35, -22, -10
+constexpr uint32_t IQ4_LUT2 = 0x26190D01u;  // 1, 13, 25, 38
+constexpr uint32_t IQ4_LUT3 = 0x71594535u;  // 53, 69, 89, 113
+
+__device__ __forceinline__ float iq4_val(uint32_t nibble) {
+    const uint32_t sel = nibble & 7u;
+    const uint32_t word = (nibble & 8u) ? __byte_perm(IQ4_LUT2, IQ4_LUT3, sel)
+                                        : __byte_perm(IQ4_LUT0, IQ4_LUT1, sel);
+    return static_cast<float>(static_cast<int8_t>(word & 0xffu));
+}
+
+__device__ __forceinline__ float silu_f(float x) {
+    const float sig = x >= 0.0f ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
+    return x * sig;
+}
+
+__device__ __forceinline__ float half_from_u16(unsigned short bits) {
     __half_raw raw;
-    raw.x = static_cast<unsigned short>(p[0] | (p[1] << 8));
+    raw.x = bits;
     return __half2float(__half(raw));
+}
+
+__device__ __forceinline__ float half_at(const uint8_t* p) {
+    return half_from_u16(static_cast<unsigned short>(p[0] | (p[1] << 8)));
+}
+
+__device__ __forceinline__ float half_at_cs(const uint8_t* p) {
+    return half_from_u16(__ldcs(reinterpret_cast<const unsigned short*>(p)));
+}
+
+__device__ __forceinline__ void k_scale_min_words(
+    int group, uint32_t w0, uint32_t w1, uint32_t w2, uint8_t* sc, uint8_t* mn) {
+    if (group < 4) {
+        const uint32_t shift = static_cast<uint32_t>(group * 8);
+        *sc = static_cast<uint8_t>((w0 >> shift) & 63u);
+        *mn = static_cast<uint8_t>((w1 >> shift) & 63u);
+    } else {
+        const uint32_t shift = static_cast<uint32_t>((group - 4) * 8);
+        const uint32_t hi = (w2 >> shift) & 0xffu;
+        const uint32_t s_top = (w0 >> (shift + 6)) & 3u;
+        const uint32_t m_top = (w1 >> (shift + 6)) & 3u;
+        *sc = static_cast<uint8_t>((hi & 15u) | (s_top << 4));
+        *mn = static_cast<uint8_t>((hi >> 4) | (m_top << 4));
+    }
+}
+
+__device__ __forceinline__ float dot_iq4_4bytes(uint32_t word, float4 a_lo, float4 a_hi, float acc) {
+    acc = fmaf(iq4_val(word & 15u), a_lo.x, acc);
+    acc = fmaf(iq4_val((word >> 8) & 15u), a_lo.y, acc);
+    acc = fmaf(iq4_val((word >> 16) & 15u), a_lo.z, acc);
+    acc = fmaf(iq4_val((word >> 24) & 15u), a_lo.w, acc);
+    acc = fmaf(iq4_val((word >> 4) & 15u), a_hi.x, acc);
+    acc = fmaf(iq4_val((word >> 12) & 15u), a_hi.y, acc);
+    acc = fmaf(iq4_val((word >> 20) & 15u), a_hi.z, acc);
+    acc = fmaf(iq4_val((word >> 28) & 15u), a_hi.w, acc);
+    return acc;
 }
 
 __device__ __forceinline__ void k_scale_min(int group, const uint8_t* scales, uint8_t* sc, uint8_t* mn) {
@@ -323,31 +377,466 @@ __device__ __forceinline__ void decode_iq4(const Iq4Raw& raw, float* w) {
     }
 }
 
-template <typename Fetch, typename Decode>
-__device__ void expert_warp_grouped(
-    float* out, const float* x, const float* routes, int tokens, int active, int rows, int input,
-    int routed, int experts, Fetch fetch, Decode decode) {
+// Vectorized 32-weight-per-lane dot products over raw GGML blocks (exact F32 activations).
+__device__ __forceinline__ float dot_row_iq4_xs(
+    const uint8_t* blocks, int64_t cell, const float* x, int input, int lane, int stride) {
+    const int sbs = input / QK_K;
+    const uint8_t* row = blocks + cell * static_cast<int64_t>(sbs) * IQ4_XS_BYTES;
+    float sum = 0.0f;
+    for (int idx = lane; idx < sbs * 8; idx += stride) {
+        const int sb = idx >> 3;
+        const int sub = idx & 7;
+        const uint8_t* block = row + static_cast<int64_t>(sb) * IQ4_XS_BYTES;
+        const uint64_t hdr = __ldcs(reinterpret_cast<const uint64_t*>(block));
+        const float d = half_from_u16(static_cast<unsigned short>(hdr & 0xffffu));
+        const uint32_t sh = static_cast<uint32_t>((hdr >> 16) & 0xffffu);
+        const uint32_t sl = static_cast<uint32_t>(hdr >> 32);
+        const int ls =
+            static_cast<int>(((sl >> (4 * sub)) & 15u) | (((sh >> (2 * sub)) & 3u) << 4));
+        const float scale = d * static_cast<float>(ls - 32);
+        const uint2* qs = reinterpret_cast<const uint2*>(block + 8 + sub * 16);
+        const uint2 q0 = __ldcs(qs);
+        const uint2 q1 = __ldcs(qs + 1);
+        const float4* xv = reinterpret_cast<const float4*>(x + idx * 32);
+        float acc = 0.0f;
+        acc = dot_iq4_4bytes(q0.x, __ldg(xv + 0), __ldg(xv + 4), acc);
+        acc = dot_iq4_4bytes(q0.y, __ldg(xv + 1), __ldg(xv + 5), acc);
+        acc = dot_iq4_4bytes(q1.x, __ldg(xv + 2), __ldg(xv + 6), acc);
+        acc = dot_iq4_4bytes(q1.y, __ldg(xv + 3), __ldg(xv + 7), acc);
+        sum = fmaf(scale, acc, sum);
+    }
+    return sum;
+}
+
+__device__ __forceinline__ float dot_row_iq4_nl(
+    const uint8_t* blocks, int64_t cell, const float* x, int input, int lane, int stride) {
+    const int nblocks = input / IQ4_NL_GROUP;
+    const uint8_t* row = blocks + cell * static_cast<int64_t>(nblocks) * IQ4_NL_BYTES;
+    float sum = 0.0f;
+    for (int blk = lane; blk < nblocks; blk += stride) {
+        const uint8_t* block = row + static_cast<int64_t>(blk) * IQ4_NL_BYTES;
+        const float scale = half_at_cs(block);
+        const uint16_t* qs = reinterpret_cast<const uint16_t*>(block + 2);
+        const float4* xv = reinterpret_cast<const float4*>(x + blk * IQ4_NL_GROUP);
+        float acc = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t u0 = __ldcs(qs + w * 2);
+            const uint32_t u1 = __ldcs(qs + w * 2 + 1);
+            const uint32_t word = u0 | (u1 << 16);
+            acc = dot_iq4_4bytes(word, __ldg(xv + w), __ldg(xv + 4 + w), acc);
+        }
+        sum = fmaf(scale, acc, sum);
+    }
+    return sum;
+}
+
+__device__ __forceinline__ float dot_row_q4_k(
+    const uint8_t* blocks, int64_t cell, const float* x, int input, int lane, int stride) {
+    const int sbs = input / QK_K;
+    const uint8_t* row = blocks + cell * static_cast<int64_t>(sbs) * Q4_K_BYTES;
+    float sum = 0.0f;
+    for (int idx = lane; idx < sbs * 8; idx += stride) {
+        const int sb = idx >> 3;
+        const int sub = idx & 7;
+        const int pair = sub >> 1;
+        const int half = sub & 1;
+        const uint8_t* block = row + static_cast<int64_t>(sb) * Q4_K_BYTES;
+        const uint4 hdr = __ldcs(reinterpret_cast<const uint4*>(block));
+        const float d = half_from_u16(static_cast<unsigned short>(hdr.x & 0xffffu));
+        const float dmin = half_from_u16(static_cast<unsigned short>(hdr.x >> 16));
+        uint8_t sc0 = 0, mn0 = 0, sc1 = 0, mn1 = 0;
+        k_scale_min_words(pair * 2, hdr.y, hdr.z, hdr.w, &sc0, &mn0);
+        k_scale_min_words(pair * 2 + 1, hdr.y, hdr.z, hdr.w, &sc1, &mn1);
+        const uint4 qs = __ldcs(reinterpret_cast<const uint4*>(block + 16 + pair * 32 + half * 16));
+        const uint32_t words[4] = {qs.x, qs.y, qs.z, qs.w};
+        const float4* x0 = reinterpret_cast<const float4*>(x + sb * QK_K + pair * 64 + half * 16);
+        const float4* x1 = x0 + 8;
+        float dot0 = 0.0f, xsum0 = 0.0f;
+        float dot1 = 0.0f, xsum1 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t word = words[w];
+            const float4 a0 = __ldg(x0 + w);
+            const float4 a1 = __ldg(x1 + w);
+            xsum0 += (a0.x + a0.y) + (a0.z + a0.w);
+            xsum1 += (a1.x + a1.y) + (a1.z + a1.w);
+            dot0 = fmaf(static_cast<float>(word & 15u), a0.x, dot0);
+            dot0 = fmaf(static_cast<float>((word >> 8) & 15u), a0.y, dot0);
+            dot0 = fmaf(static_cast<float>((word >> 16) & 15u), a0.z, dot0);
+            dot0 = fmaf(static_cast<float>((word >> 24) & 15u), a0.w, dot0);
+            dot1 = fmaf(static_cast<float>((word >> 4) & 15u), a1.x, dot1);
+            dot1 = fmaf(static_cast<float>((word >> 12) & 15u), a1.y, dot1);
+            dot1 = fmaf(static_cast<float>((word >> 20) & 15u), a1.z, dot1);
+            dot1 = fmaf(static_cast<float>((word >> 28) & 15u), a1.w, dot1);
+        }
+        sum = fmaf(d * static_cast<float>(sc0), dot0, fmaf(-dmin * static_cast<float>(mn0), xsum0, sum));
+        sum = fmaf(d * static_cast<float>(sc1), dot1, fmaf(-dmin * static_cast<float>(mn1), xsum1, sum));
+    }
+    return sum;
+}
+
+__device__ __forceinline__ float dot_row_q5_k(
+    const uint8_t* blocks, int64_t cell, const float* x, int input, int lane, int stride) {
+    const int sbs = input / QK_K;
+    const uint8_t* row = blocks + cell * static_cast<int64_t>(sbs) * Q5_K_BYTES;
+    float sum = 0.0f;
+    for (int idx = lane; idx < sbs * 8; idx += stride) {
+        const int sb = idx >> 3;
+        const int sub = idx & 7;
+        const int pair = sub >> 1;
+        const int half = sub & 1;
+        const int group0 = pair * 2;
+        const int group1 = pair * 2 + 1;
+        const uint8_t* block = row + static_cast<int64_t>(sb) * Q5_K_BYTES;
+        const uint4 hdr = __ldcs(reinterpret_cast<const uint4*>(block));
+        const float d = half_from_u16(static_cast<unsigned short>(hdr.x & 0xffffu));
+        const float dmin = half_from_u16(static_cast<unsigned short>(hdr.x >> 16));
+        uint8_t sc0 = 0, mn0 = 0, sc1 = 0, mn1 = 0;
+        k_scale_min_words(group0, hdr.y, hdr.z, hdr.w, &sc0, &mn0);
+        k_scale_min_words(group1, hdr.y, hdr.z, hdr.w, &sc1, &mn1);
+        const uint4 qh = __ldcs(reinterpret_cast<const uint4*>(block + 16 + half * 16));
+        const uint4 qs = __ldcs(reinterpret_cast<const uint4*>(block + 48 + pair * 32 + half * 16));
+        const uint32_t qsw[4] = {qs.x, qs.y, qs.z, qs.w};
+        const uint32_t qhw[4] = {qh.x, qh.y, qh.z, qh.w};
+        const float4* x0 = reinterpret_cast<const float4*>(x + sb * QK_K + pair * 64 + half * 16);
+        const float4* x1 = x0 + 8;
+        const uint32_t hb0 = 1u << group0;
+        const uint32_t hb1 = 1u << group1;
+        float dot0 = 0.0f, xsum0 = 0.0f;
+        float dot1 = 0.0f, xsum1 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t sw = qsw[w];
+            const uint32_t hw = qhw[w];
+            const float4 a0 = __ldg(x0 + w);
+            const float4 a1 = __ldg(x1 + w);
+            xsum0 += (a0.x + a0.y) + (a0.z + a0.w);
+            xsum1 += (a1.x + a1.y) + (a1.z + a1.w);
+            const uint32_t c00 = (sw & 15u) | ((hw & hb0) ? 16u : 0u);
+            const uint32_t c01 = ((sw >> 8) & 15u) | (((hw >> 8) & hb0) ? 16u : 0u);
+            const uint32_t c02 = ((sw >> 16) & 15u) | (((hw >> 16) & hb0) ? 16u : 0u);
+            const uint32_t c03 = ((sw >> 24) & 15u) | (((hw >> 24) & hb0) ? 16u : 0u);
+            dot0 = fmaf(static_cast<float>(c00), a0.x, dot0);
+            dot0 = fmaf(static_cast<float>(c01), a0.y, dot0);
+            dot0 = fmaf(static_cast<float>(c02), a0.z, dot0);
+            dot0 = fmaf(static_cast<float>(c03), a0.w, dot0);
+            const uint32_t c10 = ((sw >> 4) & 15u) | ((hw & hb1) ? 16u : 0u);
+            const uint32_t c11 = ((sw >> 12) & 15u) | (((hw >> 8) & hb1) ? 16u : 0u);
+            const uint32_t c12 = ((sw >> 20) & 15u) | (((hw >> 16) & hb1) ? 16u : 0u);
+            const uint32_t c13 = ((sw >> 28) & 15u) | (((hw >> 24) & hb1) ? 16u : 0u);
+            dot1 = fmaf(static_cast<float>(c10), a1.x, dot1);
+            dot1 = fmaf(static_cast<float>(c11), a1.y, dot1);
+            dot1 = fmaf(static_cast<float>(c12), a1.z, dot1);
+            dot1 = fmaf(static_cast<float>(c13), a1.w, dot1);
+        }
+        sum = fmaf(d * static_cast<float>(sc0), dot0, fmaf(-dmin * static_cast<float>(mn0), xsum0, sum));
+        sum = fmaf(d * static_cast<float>(sc1), dot1, fmaf(-dmin * static_cast<float>(mn1), xsum1, sum));
+    }
+    return sum;
+}
+
+__device__ __forceinline__ float dot_row_q6_k(
+    const uint8_t* blocks, int64_t cell, const float* x, int input, int lane, int stride) {
+    const int sbs = input / QK_K;
+    const uint8_t* row = blocks + cell * static_cast<int64_t>(sbs) * Q6_K_BYTES;
+    float sum = 0.0f;
+    for (int idx = lane; idx < sbs * 8; idx += stride) {
+        const int sb = idx >> 3;
+        const int sub = idx & 7;
+        const int half = sub >> 2;
+        const int part_lo = (sub >> 1) & 1;
+        const int slice16 = sub & 1;
+        const int lane0 = slice16 * 16;
+        const int part0 = part_lo;
+        const int part2 = part_lo + 2;
+        const uint8_t* block = row + static_cast<int64_t>(sb) * Q6_K_BYTES;
+        const float d = half_at_cs(block + 208);
+        const int col0 = half * 128 + part0 * 32 + lane0;
+        const int col2 = half * 128 + part2 * 32 + lane0;
+        const float s0 = d * static_cast<float>(static_cast<int8_t>(block[192 + col0 / 16]));
+        const float s2 = d * static_cast<float>(static_cast<int8_t>(block[192 + col2 / 16]));
+        const uint16_t* ql_p = reinterpret_cast<const uint16_t*>(block + half * 64 + part_lo * 32 + lane0);
+        const uint16_t* qh_p = reinterpret_cast<const uint16_t*>(block + 128 + half * 32 + lane0);
+        const float4* x0 = reinterpret_cast<const float4*>(x + sb * QK_K + col0);
+        const float4* x2 = reinterpret_cast<const float4*>(x + sb * QK_K + col2);
+        const int hsh0 = part0 * 2;
+        const int hsh2 = part2 * 2;
+        float dot0 = 0.0f;
+        float dot2 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t qlw = static_cast<uint32_t>(__ldcs(ql_p + w * 2)) |
+                                 (static_cast<uint32_t>(__ldcs(ql_p + w * 2 + 1)) << 16);
+            const uint32_t qhw = static_cast<uint32_t>(__ldcs(qh_p + w * 2)) |
+                                 (static_cast<uint32_t>(__ldcs(qh_p + w * 2 + 1)) << 16);
+            const float4 a0 = __ldg(x0 + w);
+            const float4 a2 = __ldg(x2 + w);
+            const float a0v[4] = {a0.x, a0.y, a0.z, a0.w};
+            const float a2v[4] = {a2.x, a2.y, a2.z, a2.w};
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t lb = (qlw >> (b * 8)) & 0xffu;
+                const uint32_t hb = (qhw >> (b * 8)) & 0xffu;
+                const int c0 = static_cast<int>((lb & 15u) | (((hb >> hsh0) & 3u) << 4)) - 32;
+                const int c2 = static_cast<int>((lb >> 4) | (((hb >> hsh2) & 3u) << 4)) - 32;
+                dot0 = fmaf(static_cast<float>(c0), a0v[b], dot0);
+                dot2 = fmaf(static_cast<float>(c2), a2v[b], dot2);
+            }
+        }
+        sum = fmaf(s0, dot0, fmaf(s2, dot2, sum));
+    }
+    return sum;
+}
+
+__device__ __forceinline__ float dot_row_q8_0(
+    const uint8_t* blocks, int64_t cell, const float* x, int input, int lane, int stride) {
+    const int nblocks = input / Q8_GROUP;
+    const uint8_t* row = blocks + cell * static_cast<int64_t>(nblocks) * Q8_BYTES;
+    float sum = 0.0f;
+    for (int blk = lane; blk < nblocks; blk += stride) {
+        const uint8_t* block = row + static_cast<int64_t>(blk) * Q8_BYTES;
+        const float scale = half_at_cs(block);
+        const uint16_t* qs = reinterpret_cast<const uint16_t*>(block + 2);
+        const float4* xv = reinterpret_cast<const float4*>(x + blk * Q8_GROUP);
+        float acc = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t u0 = __ldcs(qs + w * 2);
+            const uint32_t u1 = __ldcs(qs + w * 2 + 1);
+            const float4 a = __ldg(xv + w);
+            acc = fmaf(static_cast<float>(static_cast<int8_t>(u0 & 0xffu)), a.x, acc);
+            acc = fmaf(static_cast<float>(static_cast<int8_t>(u0 >> 8)), a.y, acc);
+            acc = fmaf(static_cast<float>(static_cast<int8_t>(u1 & 0xffu)), a.z, acc);
+            acc = fmaf(static_cast<float>(static_cast<int8_t>(u1 >> 8)), a.w, acc);
+        }
+        sum = fmaf(scale, acc, sum);
+    }
+    return sum;
+}
+
+template <typename DotRow>
+__device__ __forceinline__ void expert_warp_fast(
+    float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens, int active,
+    int rows, int input, int routed, int experts, DotRow dot_row) {
     Output output;
     if (!locate(x, routes, tokens, active, rows, input, routed, experts, &output)) {
         return;
     }
     const int lane = threadIdx.x % WARP;
-    const int pieces = input / PIECE;
-    const float4* values = reinterpret_cast<const float4*>(output.x);
-    float sum = 0.0f;
-    for (int piece = lane; piece < pieces; piece += WARP) {
-        auto raw = fetch(output.row_offset, piece * PIECE);
-        float w[PIECE];
-        decode(raw, w);
-#pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const float4 a = values[piece * 4 + g];
-            sum += w[4 * g] * a.x + w[4 * g + 1] * a.y + w[4 * g + 2] * a.z + w[4 * g + 3] * a.w;
-        }
-    }
-    sum = warp_sum(sum);
+    const float sum = warp_sum(dot_row(blocks, output.row_offset, output.x, input, lane, WARP));
     if (lane == 0) {
         out[output.index] = sum;
+    }
+}
+
+// Paired (gate + up) vectorized 32-weight-per-lane dot products: reads x once per sub-block
+// and keeps both gate and up weight loads in flight together.
+__device__ __forceinline__ void dot_pair_iq4_xs(
+    const uint8_t* gate_blocks, const uint8_t* up_blocks, int64_t cell, const float* x, int input,
+    int lane, int stride, float* gate_out, float* up_out) {
+    const int sbs = input / QK_K;
+    const int64_t row_off = cell * static_cast<int64_t>(sbs) * IQ4_XS_BYTES;
+    const uint8_t* g_row = gate_blocks + row_off;
+    const uint8_t* u_row = up_blocks + row_off;
+    float g_sum = 0.0f;
+    float u_sum = 0.0f;
+    for (int idx = lane; idx < sbs * 8; idx += stride) {
+        const int sb = idx >> 3;
+        const int sub = idx & 7;
+        const int64_t boff = static_cast<int64_t>(sb) * IQ4_XS_BYTES;
+        const uint8_t* gb = g_row + boff;
+        const uint8_t* ub = u_row + boff;
+        const uint64_t ghdr = __ldcs(reinterpret_cast<const uint64_t*>(gb));
+        const uint64_t uhdr = __ldcs(reinterpret_cast<const uint64_t*>(ub));
+        const uint2* gqs = reinterpret_cast<const uint2*>(gb + 8 + sub * 16);
+        const uint2* uqs = reinterpret_cast<const uint2*>(ub + 8 + sub * 16);
+        const uint2 g0 = __ldcs(gqs);
+        const uint2 g1 = __ldcs(gqs + 1);
+        const uint2 u0 = __ldcs(uqs);
+        const uint2 u1 = __ldcs(uqs + 1);
+        const float gd = half_from_u16(static_cast<unsigned short>(ghdr & 0xffffu));
+        const float ud = half_from_u16(static_cast<unsigned short>(uhdr & 0xffffu));
+        const int gls = static_cast<int>(
+            (((ghdr >> 32) >> (4 * sub)) & 15u) | ((((ghdr >> 16) >> (2 * sub)) & 3u) << 4));
+        const int uls = static_cast<int>(
+            (((uhdr >> 32) >> (4 * sub)) & 15u) | ((((uhdr >> 16) >> (2 * sub)) & 3u) << 4));
+        const float4* xv = reinterpret_cast<const float4*>(x + idx * 32);
+        const float4 xl0 = __ldg(xv + 0), xh0 = __ldg(xv + 4);
+        const float4 xl1 = __ldg(xv + 1), xh1 = __ldg(xv + 5);
+        const float4 xl2 = __ldg(xv + 2), xh2 = __ldg(xv + 6);
+        const float4 xl3 = __ldg(xv + 3), xh3 = __ldg(xv + 7);
+        float gacc = 0.0f;
+        gacc = dot_iq4_4bytes(g0.x, xl0, xh0, gacc);
+        gacc = dot_iq4_4bytes(g0.y, xl1, xh1, gacc);
+        gacc = dot_iq4_4bytes(g1.x, xl2, xh2, gacc);
+        gacc = dot_iq4_4bytes(g1.y, xl3, xh3, gacc);
+        float uacc = 0.0f;
+        uacc = dot_iq4_4bytes(u0.x, xl0, xh0, uacc);
+        uacc = dot_iq4_4bytes(u0.y, xl1, xh1, uacc);
+        uacc = dot_iq4_4bytes(u1.x, xl2, xh2, uacc);
+        uacc = dot_iq4_4bytes(u1.y, xl3, xh3, uacc);
+        g_sum = fmaf(gd * static_cast<float>(gls - 32), gacc, g_sum);
+        u_sum = fmaf(ud * static_cast<float>(uls - 32), uacc, u_sum);
+    }
+    *gate_out = g_sum;
+    *up_out = u_sum;
+}
+
+__device__ __forceinline__ void dot_pair_q4_k(
+    const uint8_t* gate_blocks, const uint8_t* up_blocks, int64_t cell, const float* x, int input,
+    int lane, int stride, float* gate_out, float* up_out) {
+    const int sbs = input / QK_K;
+    const int64_t row_off = cell * static_cast<int64_t>(sbs) * Q4_K_BYTES;
+    const uint8_t* g_row = gate_blocks + row_off;
+    const uint8_t* u_row = up_blocks + row_off;
+    float g_sum = 0.0f;
+    float u_sum = 0.0f;
+    for (int idx = lane; idx < sbs * 8; idx += stride) {
+        const int sb = idx >> 3;
+        const int sub = idx & 7;
+        const int pair = sub >> 1;
+        const int half = sub & 1;
+        const int64_t boff = static_cast<int64_t>(sb) * Q4_K_BYTES;
+        const uint8_t* gb = g_row + boff;
+        const uint8_t* ub = u_row + boff;
+        const uint4 ghdr = __ldcs(reinterpret_cast<const uint4*>(gb));
+        const uint4 uhdr = __ldcs(reinterpret_cast<const uint4*>(ub));
+        const uint4 gqs = __ldcs(reinterpret_cast<const uint4*>(gb + 16 + pair * 32 + half * 16));
+        const uint4 uqs = __ldcs(reinterpret_cast<const uint4*>(ub + 16 + pair * 32 + half * 16));
+        const uint32_t gw[4] = {gqs.x, gqs.y, gqs.z, gqs.w};
+        const uint32_t uw[4] = {uqs.x, uqs.y, uqs.z, uqs.w};
+        const float4* x0 = reinterpret_cast<const float4*>(x + sb * QK_K + pair * 64 + half * 16);
+        const float4* x1 = x0 + 8;
+        float gdot0 = 0.0f, gdot1 = 0.0f, udot0 = 0.0f, udot1 = 0.0f;
+        float xsum0 = 0.0f, xsum1 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const float4 a0 = __ldg(x0 + w);
+            const float4 a1 = __ldg(x1 + w);
+            xsum0 += (a0.x + a0.y) + (a0.z + a0.w);
+            xsum1 += (a1.x + a1.y) + (a1.z + a1.w);
+            const uint32_t gword = gw[w];
+            gdot0 = fmaf(static_cast<float>(gword & 15u), a0.x, gdot0);
+            gdot0 = fmaf(static_cast<float>((gword >> 8) & 15u), a0.y, gdot0);
+            gdot0 = fmaf(static_cast<float>((gword >> 16) & 15u), a0.z, gdot0);
+            gdot0 = fmaf(static_cast<float>((gword >> 24) & 15u), a0.w, gdot0);
+            gdot1 = fmaf(static_cast<float>((gword >> 4) & 15u), a1.x, gdot1);
+            gdot1 = fmaf(static_cast<float>((gword >> 12) & 15u), a1.y, gdot1);
+            gdot1 = fmaf(static_cast<float>((gword >> 20) & 15u), a1.z, gdot1);
+            gdot1 = fmaf(static_cast<float>((gword >> 28) & 15u), a1.w, gdot1);
+            const uint32_t uword = uw[w];
+            udot0 = fmaf(static_cast<float>(uword & 15u), a0.x, udot0);
+            udot0 = fmaf(static_cast<float>((uword >> 8) & 15u), a0.y, udot0);
+            udot0 = fmaf(static_cast<float>((uword >> 16) & 15u), a0.z, udot0);
+            udot0 = fmaf(static_cast<float>((uword >> 24) & 15u), a0.w, udot0);
+            udot1 = fmaf(static_cast<float>((uword >> 4) & 15u), a1.x, udot1);
+            udot1 = fmaf(static_cast<float>((uword >> 12) & 15u), a1.y, udot1);
+            udot1 = fmaf(static_cast<float>((uword >> 20) & 15u), a1.z, udot1);
+            udot1 = fmaf(static_cast<float>((uword >> 28) & 15u), a1.w, udot1);
+        }
+        uint8_t gsc0 = 0, gmn0 = 0, gsc1 = 0, gmn1 = 0;
+        k_scale_min_words(pair * 2, ghdr.y, ghdr.z, ghdr.w, &gsc0, &gmn0);
+        k_scale_min_words(pair * 2 + 1, ghdr.y, ghdr.z, ghdr.w, &gsc1, &gmn1);
+        const float gd = half_from_u16(static_cast<unsigned short>(ghdr.x & 0xffffu));
+        const float gdmin = half_from_u16(static_cast<unsigned short>(ghdr.x >> 16));
+        g_sum = fmaf(gd * static_cast<float>(gsc0), gdot0, fmaf(-gdmin * static_cast<float>(gmn0), xsum0, g_sum));
+        g_sum = fmaf(gd * static_cast<float>(gsc1), gdot1, fmaf(-gdmin * static_cast<float>(gmn1), xsum1, g_sum));
+        uint8_t usc0 = 0, umn0 = 0, usc1 = 0, umn1 = 0;
+        k_scale_min_words(pair * 2, uhdr.y, uhdr.z, uhdr.w, &usc0, &umn0);
+        k_scale_min_words(pair * 2 + 1, uhdr.y, uhdr.z, uhdr.w, &usc1, &umn1);
+        const float ud = half_from_u16(static_cast<unsigned short>(uhdr.x & 0xffffu));
+        const float udmin = half_from_u16(static_cast<unsigned short>(uhdr.x >> 16));
+        u_sum = fmaf(ud * static_cast<float>(usc0), udot0, fmaf(-udmin * static_cast<float>(umn0), xsum0, u_sum));
+        u_sum = fmaf(ud * static_cast<float>(usc1), udot1, fmaf(-udmin * static_cast<float>(umn1), xsum1, u_sum));
+    }
+    *gate_out = g_sum;
+    *up_out = u_sum;
+}
+
+template <typename DotPair>
+__device__ __forceinline__ void expert_swiglu_paired(
+    float* out, const float* x, const float* routes, const uint8_t* gate_blocks,
+    const uint8_t* up_blocks, int tokens, int active, int rows, int input, int routed, int experts,
+    DotPair dot_pair) {
+    Output output;
+    if (!locate(x, routes, tokens, active, rows, input, routed, experts, &output)) {
+        return;
+    }
+    const int lane = threadIdx.x % WARP;
+    float gate_partial = 0.0f;
+    float up_partial = 0.0f;
+    dot_pair(gate_blocks, up_blocks, output.row_offset, output.x, input, lane, WARP, &gate_partial,
+             &up_partial);
+    const float gate = warp_sum(gate_partial);
+    const float up = warp_sum(up_partial);
+    if (lane == 0) {
+        out[output.index] = silu_f(gate) * up;
+    }
+}
+
+template <typename DotRow>
+__device__ __forceinline__ void expert_swiglu_fast(
+    float* out, const float* x, const float* routes, const uint8_t* gate_blocks,
+    const uint8_t* up_blocks, int tokens, int active, int rows, int input, int routed, int experts,
+    DotRow dot_row) {
+    Output output;
+    if (!locate(x, routes, tokens, active, rows, input, routed, experts, &output)) {
+        return;
+    }
+    const int lane = threadIdx.x % WARP;
+    const float gate = warp_sum(dot_row(gate_blocks, output.row_offset, output.x, input, lane, WARP));
+    const float up = warp_sum(dot_row(up_blocks, output.row_offset, output.x, input, lane, WARP));
+    if (lane == 0) {
+        out[output.index] = silu_f(gate) * up;
+    }
+}
+
+// Fused down projection + weighted expert combine: one warp per (token, row).
+// Linearity lets us accumulate weight * partial per lane across all active experts with zero
+// intra-loop warp shuffles, followed by a single warp_sum at the end.
+template <typename DotRow>
+__device__ __forceinline__ void expert_down_combine_fast(
+    float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens, int active,
+    int rows, int input, int experts, DotRow dot_row) {
+    const int64_t warp = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / WARP;
+    const int64_t total = static_cast<int64_t>(tokens) * rows;
+    if (warp >= total) {
+        return;
+    }
+    const int token = static_cast<int>(warp / rows);
+    const int row = static_cast<int>(warp % rows);
+    const int lane = threadIdx.x % WARP;
+    const float* tok_routes = routes + static_cast<int64_t>(token) * active * 2;
+    const float* tok_x = x + static_cast<int64_t>(token) * active * input;
+    float acc = 0.0f;
+    if (input <= 512) {
+        const int half = lane >> 4;
+        const int h_lane = lane & 15;
+#pragma unroll 4
+        for (int rank = half; rank < active; rank += 2) {
+            int expert = static_cast<int>(tok_routes[rank]);
+            expert = expert < 0 ? 0 : (expert >= experts ? experts - 1 : expert);
+            const float weight = tok_routes[active + rank];
+            const int64_t cell = static_cast<int64_t>(expert) * rows + row;
+            const float partial = dot_row(blocks, cell, tok_x + static_cast<int64_t>(rank) * input,
+                                          input, h_lane, 16);
+            acc = fmaf(weight, partial, acc);
+        }
+    } else {
+        for (int rank = 0; rank < active; ++rank) {
+            int expert = static_cast<int>(tok_routes[rank]);
+            expert = expert < 0 ? 0 : (expert >= experts ? experts - 1 : expert);
+            const float weight = tok_routes[active + rank];
+            const int64_t cell = static_cast<int64_t>(expert) * rows + row;
+            const float partial = dot_row(blocks, cell, tok_x + static_cast<int64_t>(rank) * input,
+                                          input, lane, WARP);
+            acc = fmaf(weight, partial, acc);
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        out[warp] = acc;
     }
 }
 
@@ -740,9 +1229,7 @@ __global__ void expert_q4_k(
     float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
     int active, int rows, int input, int routed, int experts) {
     await_predecessor();
-    expert_warp_grouped(
-        out, x, routes, tokens, active, rows, input, routed, experts,
-        [&](int64_t cell, int col) { return fetch_q4_k(blocks, cell, input, col); }, decode_q4_k);
+    expert_warp_fast(out, x, routes, blocks, tokens, active, rows, input, routed, experts, dot_row_q4_k);
 }
 
 __global__ void expert_major_q4_k(
@@ -762,9 +1249,7 @@ __global__ void expert_q5_k(
     float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
     int active, int rows, int input, int routed, int experts) {
     await_predecessor();
-    expert_warp_grouped(
-        out, x, routes, tokens, active, rows, input, routed, experts,
-        [&](int64_t cell, int col) { return fetch_q5_k(blocks, cell, input, col); }, decode_q5_k);
+    expert_warp_fast(out, x, routes, blocks, tokens, active, rows, input, routed, experts, dot_row_q5_k);
 }
 
 __global__ void expert_major_q5_k(
@@ -784,9 +1269,7 @@ __global__ void expert_q6_k(
     float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
     int active, int rows, int input, int routed, int experts) {
     await_predecessor();
-    expert_warp_grouped(
-        out, x, routes, tokens, active, rows, input, routed, experts,
-        [&](int64_t cell, int col) { return fetch_q6_k(blocks, cell, input, col); }, decode_q6_k);
+    expert_warp_fast(out, x, routes, blocks, tokens, active, rows, input, routed, experts, dot_row_q6_k);
 }
 
 __global__ void expert_major_q6_k(
@@ -806,9 +1289,7 @@ __global__ void expert_iq4_nl(
     float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
     int active, int rows, int input, int routed, int experts) {
     await_predecessor();
-    expert_warp_grouped(
-        out, x, routes, tokens, active, rows, input, routed, experts,
-        [&](int64_t cell, int col) { return fetch_iq4_nl(blocks, cell, input, col); }, decode_iq4);
+    expert_warp_fast(out, x, routes, blocks, tokens, active, rows, input, routed, experts, dot_row_iq4_nl);
 }
 
 __global__ void expert_major_iq4_nl(
@@ -828,9 +1309,7 @@ __global__ void expert_iq4_xs(
     float* out, const float* x, const float* routes, const uint8_t* blocks, int tokens,
     int active, int rows, int input, int routed, int experts) {
     await_predecessor();
-    expert_warp_grouped(
-        out, x, routes, tokens, active, rows, input, routed, experts,
-        [&](int64_t cell, int col) { return fetch_iq4_xs(blocks, cell, input, col); }, decode_iq4);
+    expert_warp_fast(out, x, routes, blocks, tokens, active, rows, input, routed, experts, dot_row_iq4_xs);
 }
 
 __global__ void expert_major_iq4_xs(
@@ -844,6 +1323,92 @@ __global__ void expert_major_iq4_xs(
     expert_major(
         out, x, routes, tokens, active, rows, input, routed, expert, first_row, 1.0f,
         [&](int64_t cell, int col) { return fetch_iq4_xs(blocks, cell, input, col); }, decode_iq4);
+}
+
+// Fused gate + up + SwiGLU decode kernels over raw GGML expert banks.
+__global__ void expert_swiglu_q8_0(
+    float* out, const float* x, const float* routes, const uint8_t* gate, const uint8_t* up,
+    int tokens, int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    expert_swiglu_fast(out, x, routes, gate, up, tokens, active, rows, input, routed, experts, dot_row_q8_0);
+}
+
+__global__ void expert_swiglu_q4_k(
+    float* out, const float* x, const float* routes, const uint8_t* gate, const uint8_t* up,
+    int tokens, int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    expert_swiglu_paired(out, x, routes, gate, up, tokens, active, rows, input, routed, experts, dot_pair_q4_k);
+}
+
+__global__ void expert_swiglu_q5_k(
+    float* out, const float* x, const float* routes, const uint8_t* gate, const uint8_t* up,
+    int tokens, int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    expert_swiglu_fast(out, x, routes, gate, up, tokens, active, rows, input, routed, experts, dot_row_q5_k);
+}
+
+__global__ void expert_swiglu_q6_k(
+    float* out, const float* x, const float* routes, const uint8_t* gate, const uint8_t* up,
+    int tokens, int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    expert_swiglu_fast(out, x, routes, gate, up, tokens, active, rows, input, routed, experts, dot_row_q6_k);
+}
+
+__global__ void expert_swiglu_iq4_nl(
+    float* out, const float* x, const float* routes, const uint8_t* gate, const uint8_t* up,
+    int tokens, int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    expert_swiglu_fast(out, x, routes, gate, up, tokens, active, rows, input, routed, experts, dot_row_iq4_nl);
+}
+
+__global__ void expert_swiglu_iq4_xs(
+    float* out, const float* x, const float* routes, const uint8_t* gate, const uint8_t* up,
+    int tokens, int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    expert_swiglu_paired(out, x, routes, gate, up, tokens, active, rows, input, routed, experts, dot_pair_iq4_xs);
+}
+
+// Fused down projection + weighted expert combine decode kernels over raw GGML expert banks.
+__global__ void expert_down_combine_q8_0(
+    float* out, const float* x, const float* routes, const uint8_t* blocks,
+    int tokens, int active, int rows, int input, int experts) {
+    await_predecessor();
+    expert_down_combine_fast(out, x, routes, blocks, tokens, active, rows, input, experts, dot_row_q8_0);
+}
+
+__global__ void expert_down_combine_q4_k(
+    float* out, const float* x, const float* routes, const uint8_t* blocks,
+    int tokens, int active, int rows, int input, int experts) {
+    await_predecessor();
+    expert_down_combine_fast(out, x, routes, blocks, tokens, active, rows, input, experts, dot_row_q4_k);
+}
+
+__global__ void expert_down_combine_q5_k(
+    float* out, const float* x, const float* routes, const uint8_t* blocks,
+    int tokens, int active, int rows, int input, int experts) {
+    await_predecessor();
+    expert_down_combine_fast(out, x, routes, blocks, tokens, active, rows, input, experts, dot_row_q5_k);
+}
+
+__global__ void expert_down_combine_q6_k(
+    float* out, const float* x, const float* routes, const uint8_t* blocks,
+    int tokens, int active, int rows, int input, int experts) {
+    await_predecessor();
+    expert_down_combine_fast(out, x, routes, blocks, tokens, active, rows, input, experts, dot_row_q6_k);
+}
+
+__global__ void expert_down_combine_iq4_nl(
+    float* out, const float* x, const float* routes, const uint8_t* blocks,
+    int tokens, int active, int rows, int input, int experts) {
+    await_predecessor();
+    expert_down_combine_fast(out, x, routes, blocks, tokens, active, rows, input, experts, dot_row_iq4_nl);
+}
+
+__global__ void expert_down_combine_iq4_xs(
+    float* out, const float* x, const float* routes, const uint8_t* blocks,
+    int tokens, int active, int rows, int input, int experts) {
+    await_predecessor();
+    expert_down_combine_fast(out, x, routes, blocks, tokens, active, rows, input, experts, dot_row_iq4_xs);
 }
 
 }  // extern "C"

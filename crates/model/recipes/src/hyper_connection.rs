@@ -320,6 +320,12 @@ impl Recipe<'_> {
                 self.hidden,
                 channels + vsize,
             )?;
+            let ba = self.b.linear(
+                input,
+                format!("{prefix}.linear_attn.in_proj_ba.weight"),
+                self.hidden,
+                mul(2, value_heads)?,
+            )?;
             let split_qz = self.b.node(
                 TensorOp::Split {
                     widths: vec![channels, vsize],
@@ -328,12 +334,6 @@ impl Recipe<'_> {
                 vec![qkv_z],
                 &[channels, vsize],
                 vec![],
-            )?;
-            let ba = self.b.linear(
-                input,
-                format!("{prefix}.linear_attn.in_proj_ba.weight"),
-                self.hidden,
-                mul(2, value_heads)?,
             )?;
             let split_ba = self.b.node(
                 TensorOp::Split {
