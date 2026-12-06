@@ -1,0 +1,626 @@
+//! Automatic VRAM-first / host-mmap-fallback residency and staging for Qwen4 Engram/PLE tables.
+//!
+//! When the device has enough free VRAM after loading backbone weights to keep the raw PLE table
+//! alongside KV cache, activation arena, and graph headroom, the table is streamed into VRAM in
+//! bounded chunks and each step uploads only `u32` row indices before replaying a captured gather
+//! kernel. When VRAM is tight (for example a 32 GiB GPU hosting a 26 GiB backbone and a 20 GiB
+//! PLE table), residency falls back automatically to host `mmap` with pinned F32 row staging.
+use crate::constants::{GIB, MAX_VERIFICATION_WIDTH, MIB, PREFILL_LANES};
+use crate::device::{CudaDevice, DeviceProfile, PinnedUpload};
+use crate::resident::capture_hyper_connection::MAX_PLE_STAGING_ROWS;
+use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::{PleGatherFormat, PleGatherPlan};
+use infer_cuda_kernels::runtime::{Allocation, Graph};
+use infer_ir::{MAX_PLE_NGRAM, PleNgram};
+use infer_models::{PleDeviceFormat, PleHostTable};
+
+/// Sentinel row index instructing the device gather kernel to zero-fill an inactive lane.
+const PLE_INACTIVE_ROW: u32 = u32::MAX;
+/// Bounded pinned chunk size (16 MiB) used when streaming a raw PLE table into VRAM.
+const PLE_UPLOAD_CHUNK_BYTES: usize = 16 * MIB;
+/// Upper cap on the extra KV/state VRAM reserve kept free when promoting PLE to device memory.
+const PLE_KV_RESERVE_CAP_BYTES: u64 = 4 * GIB as u64;
+/// Fraction (`1 / 5 = 20%`) of total VRAM reserved for KV/state on cards smaller than 20 GiB.
+const PLE_KV_RESERVE_DIVISOR: u64 = 5;
+/// GGML block width required by device `Q8_0` and `IQ4_NL` gather kernels.
+const GGML_BLOCK_ELEMS: usize = 32;
+
+/// Resolved residency for a model's Engram/PLE embedding table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PleResidency {
+    /// Raw table lives in GPU VRAM; steps upload only `u32` row indices and run device gather.
+    Device,
+    /// Table stays host `mmap`-backed; steps decode active rows on CPU and stage F32 rows.
+    HostMmap,
+}
+
+impl PleResidency {
+    /// Stable structured log label for the chosen residency mode.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Device => "device_vram",
+            Self::HostMmap => "host_mmap",
+        }
+    }
+}
+
+/// Reserve kept free for runtime arenas, checkpoints, graphs, and KV pages before placing PLE in
+/// VRAM. Derived strictly from the queried device profile.
+#[must_use]
+pub fn ple_vram_reserve_bytes(profile: &DeviceProfile) -> u64 {
+    let kv_reserve =
+        (profile.total_memory_bytes / PLE_KV_RESERVE_DIVISOR).min(PLE_KV_RESERVE_CAP_BYTES);
+    profile
+        .device_headroom_bytes()
+        .saturating_add(profile.graph_headroom_bytes())
+        .saturating_add(profile.arena_budget_bytes())
+        .saturating_add(profile.checkpoint_budget_bytes())
+        .saturating_add(kv_reserve)
+}
+
+/// Pure residency decision: choose GPU VRAM whenever the format has a device gather kernel and
+/// `ple_bytes + reserve_bytes` fits inside `allocatable_vram_bytes`; otherwise use host `mmap`.
+#[must_use]
+pub const fn choose_ple_residency(
+    allocatable_vram_bytes: u64,
+    ple_bytes: u64,
+    reserve_bytes: u64,
+    device_format_supported: bool,
+) -> PleResidency {
+    if !device_format_supported || ple_bytes == 0 {
+        return PleResidency::HostMmap;
+    }
+    match ple_bytes.checked_add(reserve_bytes) {
+        Some(required) if required <= allocatable_vram_bytes => PleResidency::Device,
+        _ => PleResidency::HostMmap,
+    }
+}
+
+/// Map a host table's raw encoding to the matching GPU gather kernel format, if supported.
+#[must_use]
+pub fn device_gather_format(table: &PleHostTable) -> Option<PleGatherFormat> {
+    let head_dim = table.head_dim();
+    match table.raw_format()? {
+        PleDeviceFormat::F8E4m3 => Some(PleGatherFormat::F8E4m3),
+        PleDeviceFormat::Bf16 => Some(PleGatherFormat::Bf16),
+        PleDeviceFormat::F16 => Some(PleGatherFormat::F16),
+        PleDeviceFormat::F32 => Some(PleGatherFormat::F32),
+        PleDeviceFormat::Q8_0 if head_dim.is_multiple_of(GGML_BLOCK_ELEMS) => {
+            Some(PleGatherFormat::Q8_0)
+        }
+        PleDeviceFormat::Iq4Nl if head_dim.is_multiple_of(GGML_BLOCK_ELEMS) => {
+            Some(PleGatherFormat::Iq4Nl)
+        }
+        PleDeviceFormat::Q8_0 | PleDeviceFormat::Iq4Nl => None,
+    }
+}
+
+/// One captured device-gather graph covering up to `max_rows` token rows (`max_rows * n_heads`
+/// embedding rows).
+struct GatherBucket {
+    max_rows: usize,
+    graph: Graph,
+}
+
+/// VRAM-resident PLE table and captured gather buckets.
+struct DevicePle {
+    _table: Allocation<u8>,
+    indices_dev: Allocation<u32>,
+    indices_upload: PinnedUpload<u32>,
+    indices_scratch: Vec<u32>,
+    buckets: Vec<GatherBucket>,
+}
+
+/// Host-mmap PLE table and pinned F32 row staging buffer.
+struct HostPle {
+    table: PleHostTable,
+    upload: PinnedUpload<f32>,
+    scratch: Vec<f32>,
+}
+
+enum PleStorage {
+    Device(DevicePle),
+    Host(HostPle),
+}
+
+/// Engram/PLE lookup and staging engine, transparently dispatching between GPU-resident gather
+/// and host-mmap F32 staging.
+pub struct PleUploader {
+    ple: PleNgram,
+    storage: PleStorage,
+}
+
+impl PleUploader {
+    /// Construct a PLE uploader, automatically placing the raw table in VRAM when free memory
+    /// covers it plus serving headroom and falling back to host `mmap` otherwise.
+    /// # Errors
+    /// Rejects invalid staging extents or failed pinned-memory allocation for host fallback.
+    pub fn new(
+        device: &CudaDevice,
+        profile: &DeviceProfile,
+        ple: PleNgram,
+        table: PleHostTable,
+        staging: &Allocation<f32>,
+    ) -> Result<Self> {
+        let ple_bytes = u64::try_from(table.raw_byte_len()).unwrap_or(u64::MAX);
+        let reserve_bytes = ple_vram_reserve_bytes(profile);
+        let allocatable_vram = device.allocatable_memory_bytes().unwrap_or(0);
+        let format = device_gather_format(&table);
+        let decision =
+            choose_ple_residency(allocatable_vram, ple_bytes, reserve_bytes, format.is_some());
+        if decision == PleResidency::Device
+            && let Some(gather_format) = format
+        {
+            match DevicePle::build(device, &ple, &table, gather_format, staging) {
+                Ok(dev) => {
+                    tracing::info!(
+                        target: "infer::load",
+                        ple_residency = PleResidency::Device.label(),
+                        ple_bytes,
+                        allocatable_vram_bytes = allocatable_vram,
+                        reserve_bytes,
+                        "PLE table loaded into GPU VRAM"
+                    );
+                    return Ok(Self {
+                        ple,
+                        storage: PleStorage::Device(dev),
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "infer::load",
+                        %error,
+                        ple_bytes,
+                        allocatable_vram_bytes = allocatable_vram,
+                        "GPU PLE upload failed; falling back to host mmap"
+                    );
+                }
+            }
+        }
+        let host = HostPle::new(device, &ple, table)?;
+        tracing::info!(
+            target: "infer::load",
+            ple_residency = PleResidency::HostMmap.label(),
+            ple_bytes,
+            allocatable_vram_bytes = allocatable_vram,
+            reserve_bytes,
+            "PLE table kept on host mmap"
+        );
+        Ok(Self {
+            ple,
+            storage: PleStorage::Host(host),
+        })
+    }
+
+    /// Active residency mode chosen at load time.
+    #[cfg(all(test, feature = "cuda"))]
+    #[must_use]
+    pub const fn residency(&self) -> PleResidency {
+        match self.storage {
+            PleStorage::Device(_) => PleResidency::Device,
+            PleStorage::Host(_) => PleResidency::HostMmap,
+        }
+    }
+
+    /// Stage Engram/PLE embedding rows for one contiguous prompt/decode token chunk.
+    /// # Errors
+    /// Rejects overflowing extents, out-of-range lookups, or failed transfers/launches.
+    pub fn upload_chunk(
+        &mut self,
+        device: &CudaDevice,
+        staging: &Allocation<f32>,
+        history: &[u32],
+        prior: &[u32],
+        chunk: &[u32],
+    ) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        match &mut self.storage {
+            PleStorage::Device(dev) => dev.gather_chunk(device, &self.ple, history, prior, chunk),
+            PleStorage::Host(host) => {
+                host.upload_chunk(device, &self.ple, staging, history, prior, chunk)
+            }
+        }
+    }
+
+    /// Stage Engram/PLE embedding rows for active pooled decode slots.
+    /// # Errors
+    /// Rejects out-of-bounds slot indices, out-of-range lookups, or failed transfers/launches.
+    pub fn upload_slots(
+        &mut self,
+        device: &CudaDevice,
+        staging: &Allocation<f32>,
+        pool_width: usize,
+        entries: &[(usize, &[u32], u32)],
+    ) -> Result<()> {
+        if pool_width == 0 {
+            return Ok(());
+        }
+        match &mut self.storage {
+            PleStorage::Device(dev) => dev.gather_slots(device, &self.ple, pool_width, entries),
+            PleStorage::Host(host) => {
+                host.upload_slots(device, &self.ple, staging, pool_width, entries)
+            }
+        }
+    }
+
+    /// Stage Engram/PLE embedding rows for every active speculative verification lane
+    /// `(slot, offset)` at flat row `slot * verify_width + offset`.
+    /// # Errors
+    /// Rejects oversized chains, out-of-range lookups, or failed transfers/launches.
+    pub fn upload_verify_lanes(
+        &mut self,
+        device: &CudaDevice,
+        staging: &Allocation<f32>,
+        verify_width: usize,
+        entries: &[(usize, &[u32], &[u32])],
+    ) -> Result<()> {
+        let busy_slots = entries
+            .iter()
+            .map(|&(slot, ..)| slot + 1)
+            .max()
+            .unwrap_or(0);
+        if busy_slots == 0 {
+            return Ok(());
+        }
+        match &mut self.storage {
+            PleStorage::Device(dev) => {
+                dev.gather_verify_lanes(device, &self.ple, busy_slots, verify_width, entries)
+            }
+            PleStorage::Host(host) => host.upload_verify_lanes(
+                device,
+                &self.ple,
+                staging,
+                busy_slots,
+                verify_width,
+                entries,
+            ),
+        }
+    }
+}
+
+impl DevicePle {
+    fn build(
+        device: &CudaDevice,
+        ple: &PleNgram,
+        table: &PleHostTable,
+        format: PleGatherFormat,
+        staging: &Allocation<f32>,
+    ) -> Result<Self> {
+        let raw_bytes = table.raw_byte_len();
+        let dev_table: Allocation<u8> = device.runtime().zeros(raw_bytes)?;
+        let chunk_cap = raw_bytes.clamp(1, PLE_UPLOAD_CHUNK_BYTES);
+        let mut chunk_upload: PinnedUpload<u8> = PinnedUpload::double(device, chunk_cap)?;
+        let mut offset = 0usize;
+        table.for_each_raw_chunk(chunk_cap, |chunk| {
+            chunk_upload.copy_at(device, &dev_table, offset, chunk)?;
+            offset += chunk.len();
+            Ok(())
+        })?;
+        // Drain chunk uploads before dropping the temporary double-buffered pinned ring.
+        device.drain()?;
+        if offset != raw_bytes {
+            return Err(Error::invariant("PLE chunked upload byte count mismatch"));
+        }
+
+        let n_heads = ple.n_heads();
+        let max_indices = MAX_PLE_STAGING_ROWS
+            .checked_mul(n_heads)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| Error::invalid("PLE index buffer size overflow"))?;
+        let indices_dev: Allocation<u32> = device.runtime().zeros(max_indices)?;
+        let indices_upload: PinnedUpload<u32> = PinnedUpload::single(device, max_indices)?;
+        let buckets = capture_gather_buckets(
+            device,
+            staging,
+            &indices_dev,
+            &dev_table,
+            format,
+            n_heads,
+            table,
+        )?;
+        Ok(Self {
+            _table: dev_table,
+            indices_dev,
+            indices_upload,
+            indices_scratch: Vec::with_capacity(max_indices),
+            buckets,
+        })
+    }
+
+    fn dispatch(&mut self, device: &CudaDevice, rows: usize) -> Result<()> {
+        let bucket = self
+            .buckets
+            .iter()
+            .find(|bucket| rows <= bucket.max_rows)
+            .ok_or_else(|| Error::invalid("PLE row count exceeds staging capacity"))?;
+        self.indices_upload
+            .copy(device, &self.indices_dev, &self.indices_scratch)?;
+        device.runtime().submit(&bucket.graph)
+    }
+
+    fn gather_chunk(
+        &mut self,
+        device: &CudaDevice,
+        ple: &PleNgram,
+        history: &[u32],
+        prior: &[u32],
+        chunk: &[u32],
+    ) -> Result<()> {
+        let n_heads = ple.n_heads();
+        let n_prev = ple.ngram_size.saturating_sub(1);
+        let active = chunk
+            .len()
+            .checked_mul(n_heads)
+            .ok_or_else(|| Error::invalid("PLE chunk index count overflow"))?;
+        self.reset_indices(active)?;
+        let mut prev_buf = [0u32; MAX_PLE_NGRAM];
+        for (i, &tok) in chunk.iter().enumerate() {
+            let prev_len = gather_prev(history, prior, chunk, i, n_prev, &mut prev_buf);
+            let start = 1 + i * n_heads;
+            ple.row_indices(
+                tok,
+                &prev_buf[..prev_len],
+                &mut self.indices_scratch[start..start + n_heads],
+            );
+        }
+        self.dispatch(device, chunk.len())
+    }
+
+    fn gather_slots(
+        &mut self,
+        device: &CudaDevice,
+        ple: &PleNgram,
+        pool_width: usize,
+        entries: &[(usize, &[u32], u32)],
+    ) -> Result<()> {
+        let n_heads = ple.n_heads();
+        let n_prev = ple.ngram_size.saturating_sub(1);
+        let active = pool_width
+            .checked_mul(n_heads)
+            .ok_or_else(|| Error::invalid("PLE slot index count overflow"))?;
+        self.reset_indices(active)?;
+        for &(slot, history, token) in entries {
+            if slot >= pool_width {
+                return Err(Error::invalid("PLE slot index out of bounds"));
+            }
+            let prev_start = history.len().saturating_sub(n_prev);
+            let start = 1 + slot * n_heads;
+            ple.row_indices(
+                token,
+                &history[prev_start..],
+                &mut self.indices_scratch[start..start + n_heads],
+            );
+        }
+        self.dispatch(device, pool_width)
+    }
+
+    fn gather_verify_lanes(
+        &mut self,
+        device: &CudaDevice,
+        ple: &PleNgram,
+        busy_slots: usize,
+        verify_width: usize,
+        entries: &[(usize, &[u32], &[u32])],
+    ) -> Result<()> {
+        let n_heads = ple.n_heads();
+        let n_prev = ple.ngram_size.saturating_sub(1);
+        let total_lanes = busy_slots
+            .checked_mul(verify_width)
+            .ok_or_else(|| Error::invalid("PLE verify lane count overflow"))?;
+        let active = total_lanes
+            .checked_mul(n_heads)
+            .ok_or_else(|| Error::invalid("PLE verify index count overflow"))?;
+        self.reset_indices(active)?;
+        let mut prev_buf = [0u32; MAX_PLE_NGRAM];
+        for &(slot, history, chain) in entries {
+            if chain.len() > verify_width {
+                return Err(Error::invalid("PLE verify chain exceeds verify width"));
+            }
+            for (offset, &token) in chain.iter().enumerate() {
+                let lane = slot * verify_width + offset;
+                let prev_len = gather_prev(history, &[], chain, offset, n_prev, &mut prev_buf);
+                let start = 1 + lane * n_heads;
+                ple.row_indices(
+                    token,
+                    &prev_buf[..prev_len],
+                    &mut self.indices_scratch[start..start + n_heads],
+                );
+            }
+        }
+        self.dispatch(device, total_lanes)
+    }
+
+    fn reset_indices(&mut self, active: usize) -> Result<()> {
+        let active_u32 =
+            u32::try_from(active).map_err(|_| Error::invalid("PLE active count exceeds u32"))?;
+        self.indices_scratch.clear();
+        self.indices_scratch.resize(active + 1, PLE_INACTIVE_ROW);
+        self.indices_scratch[0] = active_u32;
+        Ok(())
+    }
+}
+
+fn capture_gather_buckets(
+    device: &CudaDevice,
+    staging: &Allocation<f32>,
+    indices_dev: &Allocation<u32>,
+    dev_table: &Allocation<u8>,
+    format: PleGatherFormat,
+    n_heads: usize,
+    table: &PleHostTable,
+) -> Result<Vec<GatherBucket>> {
+    let kernels = device.kernels();
+    let mut bucket_rows = vec![
+        1,
+        MAX_VERIFICATION_WIDTH.min(MAX_PLE_STAGING_ROWS),
+        PREFILL_LANES.min(MAX_PLE_STAGING_ROWS),
+        MAX_PLE_STAGING_ROWS,
+    ];
+    bucket_rows.sort_unstable();
+    bucket_rows.dedup();
+    let mut buckets = Vec::with_capacity(bucket_rows.len());
+    for max_rows in bucket_rows {
+        let max_count = max_rows
+            .checked_mul(n_heads)
+            .ok_or_else(|| Error::invalid("PLE gather bucket count overflow"))?;
+        let plan = PleGatherPlan {
+            format,
+            max_count,
+            head_dim: table.head_dim(),
+            total_rows: table.rows(),
+            scale: table.scale(),
+        };
+        let graph = device.runtime().capture(|recording| {
+            kernels.hyper_connection.ple_gather(
+                recording,
+                staging.buffer(),
+                indices_dev.buffer(),
+                dev_table.buffer(),
+                plan,
+            )
+        })?;
+        buckets.push(GatherBucket { max_rows, graph });
+    }
+    Ok(buckets)
+}
+
+impl HostPle {
+    fn new(device: &CudaDevice, ple: &PleNgram, table: PleHostTable) -> Result<Self> {
+        let elements = MAX_PLE_STAGING_ROWS
+            .checked_mul(ple.width())
+            .ok_or_else(|| Error::invalid("PLE pinned upload overflow"))?;
+        Ok(Self {
+            table,
+            upload: PinnedUpload::single(device, elements)?,
+            scratch: Vec::new(),
+        })
+    }
+
+    fn upload_chunk(
+        &mut self,
+        device: &CudaDevice,
+        ple: &PleNgram,
+        staging: &Allocation<f32>,
+        history: &[u32],
+        prior: &[u32],
+        chunk: &[u32],
+    ) -> Result<()> {
+        let width = ple.width();
+        let n_prev = ple.ngram_size.saturating_sub(1);
+        let total = chunk
+            .len()
+            .checked_mul(width)
+            .ok_or_else(|| Error::invalid("PLE chunk size overflow"))?;
+        self.scratch.resize(total, 0.0);
+        let mut prev_buf = [0u32; MAX_PLE_NGRAM];
+        for (i, &tok) in chunk.iter().enumerate() {
+            let prev_len = gather_prev(history, prior, chunk, i, n_prev, &mut prev_buf);
+            self.table.lookup_token(
+                ple,
+                tok,
+                &prev_buf[..prev_len],
+                &mut self.scratch[i * width..(i + 1) * width],
+            )?;
+        }
+        self.upload.copy(device, staging, &self.scratch[..total])
+    }
+
+    fn upload_slots(
+        &mut self,
+        device: &CudaDevice,
+        ple: &PleNgram,
+        staging: &Allocation<f32>,
+        pool_width: usize,
+        entries: &[(usize, &[u32], u32)],
+    ) -> Result<()> {
+        let width = ple.width();
+        let n_prev = ple.ngram_size.saturating_sub(1);
+        let total = pool_width
+            .checked_mul(width)
+            .ok_or_else(|| Error::invalid("PLE slot staging overflow"))?;
+        self.scratch.clear();
+        self.scratch.resize(total, 0.0);
+        for &(slot, history, token) in entries {
+            if slot >= pool_width {
+                return Err(Error::invalid("PLE slot index out of bounds"));
+            }
+            let start = history.len().saturating_sub(n_prev);
+            self.table.lookup_token(
+                ple,
+                token,
+                &history[start..],
+                &mut self.scratch[slot * width..(slot + 1) * width],
+            )?;
+        }
+        self.upload.copy(device, staging, &self.scratch[..total])
+    }
+
+    fn upload_verify_lanes(
+        &mut self,
+        device: &CudaDevice,
+        ple: &PleNgram,
+        staging: &Allocation<f32>,
+        busy_slots: usize,
+        verify_width: usize,
+        entries: &[(usize, &[u32], &[u32])],
+    ) -> Result<()> {
+        let width = ple.width();
+        let n_prev = ple.ngram_size.saturating_sub(1);
+        let total_lanes = busy_slots
+            .checked_mul(verify_width)
+            .ok_or_else(|| Error::invalid("PLE verify lane count overflow"))?;
+        let total = total_lanes
+            .checked_mul(width)
+            .ok_or_else(|| Error::invalid("PLE verify staging overflow"))?;
+        self.scratch.clear();
+        self.scratch.resize(total, 0.0);
+        let mut prev_buf = [0u32; MAX_PLE_NGRAM];
+        for &(slot, history, chain) in entries {
+            if chain.len() > verify_width {
+                return Err(Error::invalid("PLE verify chain exceeds verify width"));
+            }
+            for (offset, &token) in chain.iter().enumerate() {
+                let lane = slot * verify_width + offset;
+                let prev_len = gather_prev(history, &[], chain, offset, n_prev, &mut prev_buf);
+                self.table.lookup_token(
+                    ple,
+                    token,
+                    &prev_buf[..prev_len],
+                    &mut self.scratch[lane * width..(lane + 1) * width],
+                )?;
+            }
+        }
+        self.upload.copy(device, staging, &self.scratch[..total])
+    }
+}
+
+/// Collect up to `n_prev` oldest-first predecessor tokens for position `index` inside `chunk`,
+/// reading backwards through `chunk[..index]`, `prior`, and `history`.
+fn gather_prev(
+    history: &[u32],
+    prior: &[u32],
+    chunk: &[u32],
+    index: usize,
+    n_prev: usize,
+    out: &mut [u32],
+) -> usize {
+    let total_prev = history.len() + prior.len() + index;
+    let take = n_prev.min(total_prev).min(out.len());
+    let start = total_prev - take;
+    for (slot, abs_idx) in (start..total_prev).enumerate() {
+        out[slot] = if abs_idx < history.len() {
+            history[abs_idx]
+        } else if abs_idx < history.len() + prior.len() {
+            prior[abs_idx - history.len()]
+        } else {
+            chunk[abs_idx - history.len() - prior.len()]
+        };
+    }
+    take
+}
+
+#[cfg(test)]
+mod tests;

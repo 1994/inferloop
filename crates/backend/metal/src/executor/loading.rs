@@ -254,22 +254,53 @@ impl MetalBackend {
             },
             identity: String::new(),
         };
+        let grouped_norm_offsets: BTreeMap<TensorId, f32> = graph
+            .nodes
+            .iter()
+            .filter_map(|n| match n.op {
+                TensorOp::GroupedRmsNorm { offset, .. } if offset != 0.0 => {
+                    n.inputs.get(1).map(|&id| (id, offset))
+                }
+                _ => None,
+            })
+            .collect();
         for (id, slot, weight, encoding) in weights {
             let data = weight.data();
+            let (buffer, encoding, res_bytes, dtype) =
+                if let Some(&offset) = grouped_norm_offsets.get(&id) {
+                    let bytes = package.read(data, u64::MAX)?;
+                    let converted = convert_float_bytes(&bytes, data.dtype)?;
+                    let raw: Vec<u8> = converted
+                        .as_chunks::<{ F32_BYTES }>()
+                        .0
+                        .iter()
+                        .flat_map(|chunk| (f32::from_le_bytes(*chunk) + offset).to_le_bytes())
+                        .collect();
+                    resident.plan.staging_bytes = resident.plan.staging_bytes.max(raw.len());
+                    let buf = upload_bytes(&gpu, &raw, chunk, &mut digest)?;
+                    (
+                        buf,
+                        StorageEncoding::F32,
+                        raw.len() as u64,
+                        TensorDtype::F32,
+                    )
+                } else if let DeviceWeight::MlxAffine { format, .. } = &weight {
+                    let blocks = affine_blocks(package, &weight, *format)?;
+                    resident.plan.staging_bytes = resident.plan.staging_bytes.max(blocks.len());
+                    let buf = upload_bytes(&gpu, &blocks, chunk, &mut digest)?;
+                    (buf, encoding, resident_size(&weight)?, data.dtype)
+                } else {
+                    let buf =
+                        upload_weight(&gpu, package, data, chunk, &mut digest, &mut resident.plan)?;
+                    (buf, encoding, resident_size(&weight)?, data.dtype)
+                };
             let plan = TensorLoadPlan {
                 slot,
                 shape: weight.shape(),
-                dtype: data.dtype,
-                bytes: resident_size(&weight)?,
+                dtype,
+                bytes: res_bytes,
             };
             digest.update(serde_json::to_vec(&plan).map_err(|e| Error::invalid(e.to_string()))?);
-            let buffer = if let DeviceWeight::MlxAffine { format, .. } = &weight {
-                let blocks = affine_blocks(package, &weight, *format)?;
-                resident.plan.staging_bytes = resident.plan.staging_bytes.max(blocks.len());
-                upload_bytes(&gpu, &blocks, chunk, &mut digest)?
-            } else {
-                upload_weight(&gpu, package, data, chunk, &mut digest, &mut resident.plan)?
-            };
             resident.buffers.insert(id, buffer);
             resident.formats.insert(id, encoding);
             resident.plan.tensors.push(plan);
@@ -433,16 +464,31 @@ fn upload_host(
     let mut resident_bytes = 0u64;
     let chunk_elements = config.upload_staging_bytes / F32_BYTES;
     let mut staging_bytes = 0;
+    let grouped_norm_offsets: BTreeMap<TensorId, f32> = graph
+        .nodes
+        .iter()
+        .filter_map(|n| match n.op {
+            TensorOp::GroupedRmsNorm { offset, .. } if offset != 0.0 => {
+                n.inputs.get(1).map(|&id| (id, offset))
+            }
+            _ => None,
+        })
+        .collect();
     for spec in &graph.tensors {
         let TensorStorage::Weight { slot } = &spec.storage else {
             continue;
         };
-        let tensor = weights
+        let mut tensor = weights
             .remove(slot)
             .ok_or_else(|| Error::invalid(format!("unbound Metal weight {slot}")))?;
         tensor.validate()?;
         if tensor.shape != spec.shape {
             return Err(Error::invalid("Metal weight shape mismatch"));
+        }
+        if let Some(&offset) = grouped_norm_offsets.get(&spec.id) {
+            for value in &mut tensor.data {
+                *value += offset;
+            }
         }
         let plan = TensorLoadPlan {
             slot: slot.clone(),

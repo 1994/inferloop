@@ -118,6 +118,7 @@ impl Recipe<'_> {
                 streams: self.topology.streams,
                 head_dim: self.hidden,
                 epsilon: self.model.norm_epsilon,
+                offset: self.model.norm_weight_offset,
             },
             vec![x, weight],
             self.hc_dim,

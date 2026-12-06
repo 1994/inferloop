@@ -24,3 +24,36 @@ fn unknown_groups_and_repeated_tensors_are_refused() {
     let twice = CONFIG.replace("l1.experts.w13_weight", "a.weight");
     assert!(formats(twice.as_bytes()).is_err());
 }
+
+#[test]
+fn mixed_precision_quantized_layers_resolve_by_module_prefix() -> Result<()> {
+    let mixed = r#"{
+      "quantization": {
+        "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": {
+          "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+          "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {"quant_algo": "FP8"}
+        }
+      }
+    }"#;
+    let map = formats(mixed.as_bytes())?;
+    assert_eq!(
+        lookup(
+            &map,
+            "model.language_model.layers.0.mlp.experts.7.gate_proj.weight"
+        ),
+        Some(Format::Nvfp4Scale)
+    );
+    assert_eq!(
+        lookup(
+            &map,
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+        ),
+        Some(Format::Fp8)
+    );
+    assert_eq!(
+        lookup(&map, "model.language_model.layers.0.mlp.gate.weight"),
+        None
+    );
+    Ok(())
+}

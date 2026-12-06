@@ -208,6 +208,7 @@ impl Capture<'_> {
                 streams,
                 head_dim,
                 epsilon,
+                ..
             } => {
                 kernels
                     .grouped_rms_norm(

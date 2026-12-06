@@ -46,7 +46,8 @@ pub use geometry::{
     RECURRENT_RANK, SwigluSearch,
 };
 pub use hyper_connection::{
-    DilatedConvPlan, HyperConnectionOps, MAX_PLE_CONV_HISTORY, StreamShape,
+    DilatedConvPlan, HyperConnectionOps, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan,
+    StreamShape,
 };
 pub use kernels::{
     CONV_HISTORY, ChunkBuffers, ConvBuffers, DeltaBuffers, DenseSegment, ExpertWeight, FUSED_LANES,

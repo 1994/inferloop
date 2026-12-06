@@ -161,7 +161,7 @@ struct TextConfig {
     #[serde(default)]
     moe_intermediate_size: usize,
     #[serde(default)]
-    norm_topk_prob: bool,
+    norm_topk_prob: Option<bool>,
     #[serde(default)]
     shared_expert_intermediate_size: usize,
     #[serde(default = "default_sparse_step")]
@@ -178,7 +178,7 @@ struct TextConfig {
     #[serde(default)]
     hc_lowrank: usize,
     /// Whether `hc_*_down` and `hc_*_inject` are fused into one weight.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     fused_down_inject: bool,
     /// Whether linear-attention `in_proj_qkv`/`in_proj_z` and `in_proj_b`/`in_proj_a` are fused.
     #[serde(default)]
@@ -192,9 +192,6 @@ struct TextConfig {
 }
 const fn default_sparse_step() -> usize {
     1
-}
-const fn default_true() -> bool {
-    true
 }
 pub struct QwenProvider;
 fn populate_hybrid_layers(text: &mut TextConfig) -> Result<()> {
@@ -244,7 +241,7 @@ impl QwenProvider {
             populate_hybrid_layers(&mut text)?;
         }
         let mixers = text.import_layers(hybrid, is_qwen4)?;
-        let feed_forward = text.import_feed_forward()?;
+        let feed_forward = text.import_feed_forward(is_qwen4)?;
         let rope = text
             .rope_parameters
             .or(text.rope_scaling)
@@ -453,7 +450,7 @@ impl ModelFamily for QwenProvider {
 }
 
 impl TextConfig {
-    fn import_feed_forward(&self) -> Result<FeedForward> {
+    fn import_feed_forward(&self, is_qwen4: bool) -> Result<FeedForward> {
         if self.num_experts == 0 {
             if self.num_experts_per_tok != 0
                 || self.moe_intermediate_size != 0
@@ -482,7 +479,7 @@ impl TextConfig {
             experts: self.num_experts,
             active: self.num_experts_per_tok,
             intermediate: self.moe_intermediate_size,
-            normalize_topk: self.norm_topk_prob,
+            normalize_topk: self.norm_topk_prob.unwrap_or(is_qwen4),
             shared_intermediate: (self.shared_expert_intermediate_size > 0)
                 .then_some(self.shared_expert_intermediate_size),
             dense_layers,

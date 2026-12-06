@@ -333,6 +333,7 @@
       "symbols": [
         "expert_down_combine_iq4_nl",
         "expert_down_combine_iq4_xs",
+        "expert_down_combine_nvfp4",
         "expert_down_combine_q4_k",
         "expert_down_combine_q5_k",
         "expert_down_combine_q6_k",
@@ -355,6 +356,7 @@
         "expert_q8_0",
         "expert_swiglu_iq4_nl",
         "expert_swiglu_iq4_xs",
+        "expert_swiglu_nvfp4",
         "expert_swiglu_q4_k",
         "expert_swiglu_q5_k",
         "expert_swiglu_q6_k",
@@ -382,6 +384,7 @@
       "symbols": [
         "expert_down_combine_iq4_nl",
         "expert_down_combine_iq4_xs",
+        "expert_down_combine_nvfp4",
         "expert_down_combine_q4_k",
         "expert_down_combine_q5_k",
         "expert_down_combine_q6_k",
@@ -404,6 +407,7 @@
         "expert_q8_0",
         "expert_swiglu_iq4_nl",
         "expert_swiglu_iq4_xs",
+        "expert_swiglu_nvfp4",
         "expert_swiglu_q4_k",
         "expert_swiglu_q5_k",
         "expert_swiglu_q6_k",
@@ -438,7 +442,13 @@
         "hc_stream_scatter_add",
         "ple_dilated_conv_lanes",
         "ple_dilated_conv_prefill",
-        "ple_gate"
+        "ple_gate",
+        "ple_gather_bf16",
+        "ple_gather_f16",
+        "ple_gather_f32",
+        "ple_gather_fp8",
+        "ple_gather_iq4_nl",
+        "ple_gather_q8_0"
       ],
       "profile": "canonical-f32",
       "rebuild_scope": "complete-ptx",
@@ -469,7 +479,13 @@
         "hc_stream_scatter_add",
         "ple_dilated_conv_lanes",
         "ple_dilated_conv_prefill",
-        "ple_gate"
+        "ple_gate",
+        "ple_gather_bf16",
+        "ple_gather_f16",
+        "ple_gather_f32",
+        "ple_gather_fp8",
+        "ple_gather_iq4_nl",
+        "ple_gather_q8_0"
       ],
       "profile": "canonical-f32",
       "rebuild_scope": "complete-ptx",

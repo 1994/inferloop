@@ -2839,4 +2839,720 @@ $L__BB9_55:
 	ret;
 
 }
+	// .globl	ple_gather_fp8
+.visible .entry ple_gather_fp8(
+	.param .u64 ple_gather_fp8_param_0,
+	.param .u64 ple_gather_fp8_param_1,
+	.param .u64 ple_gather_fp8_param_2,
+	.param .f32 ple_gather_fp8_param_3,
+	.param .u32 ple_gather_fp8_param_4,
+	.param .u32 ple_gather_fp8_param_5,
+	.param .u32 ple_gather_fp8_param_6
+)
+{
+	.reg .pred 	%p<15>;
+	.reg .b16 	%rs<7>;
+	.reg .f32 	%f<12>;
+	.reg .b32 	%r<29>;
+	.reg .b64 	%rd<24>;
+
+
+	ld.param.u64 	%rd9, [ple_gather_fp8_param_0];
+	ld.param.u64 	%rd10, [ple_gather_fp8_param_1];
+	ld.param.u64 	%rd8, [ple_gather_fp8_param_2];
+	ld.param.f32 	%f5, [ple_gather_fp8_param_3];
+	ld.param.u32 	%r14, [ple_gather_fp8_param_4];
+	ld.param.u32 	%r12, [ple_gather_fp8_param_5];
+	ld.param.u32 	%r13, [ple_gather_fp8_param_6];
+	cvta.to.global.u64 	%rd1, %rd9;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
+	mov.u32 	%r1, %ctaid.x;
+	setp.ge.u32 	%p1, %r1, %r14;
+	cvta.to.global.u64 	%rd2, %rd10;
+	ld.global.u32 	%r15, [%rd2];
+	setp.ge.u32 	%p2, %r1, %r15;
+	or.pred  	%p3, %p1, %p2;
+	@%p3 bra 	$L__BB10_14;
+
+	cvt.u64.u32 	%rd11, %r1;
+	cvt.s64.s32 	%rd3, %r12;
+	mul.lo.s64 	%rd4, %rd3, %rd11;
+	add.s32 	%r16, %r1, 1;
+	mul.wide.u32 	%rd12, %r16, 4;
+	add.s64 	%rd13, %rd2, %rd12;
+	ld.global.u32 	%r2, [%rd13];
+	setp.lt.u32 	%p4, %r2, %r13;
+	@%p4 bra 	$L__BB10_5;
+	bra.uni 	$L__BB10_2;
+
+$L__BB10_5:
+	cvt.u64.u32 	%rd18, %r2;
+	mul.lo.s64 	%rd5, %rd18, %rd3;
+	mov.u32 	%r28, %tid.x;
+	setp.ge.s32 	%p7, %r28, %r12;
+	@%p7 bra 	$L__BB10_14;
+
+	mov.u32 	%r8, %ntid.x;
+	cvta.to.global.u64 	%rd6, %rd8;
+
+$L__BB10_7:
+	cvt.s64.s32 	%rd7, %r28;
+	add.s64 	%rd19, %rd5, %rd7;
+	add.s64 	%rd20, %rd6, %rd19;
+	ld.global.u8 	%rs4, [%rd20];
+	shr.u16 	%rs1, %rs4, 7;
+	cvt.u32.u16 	%r10, %rs1;
+	shr.u16 	%rs5, %rs4, 3;
+	and.b16  	%rs2, %rs5, 15;
+	and.b16  	%rs3, %rs4, 7;
+	setp.eq.s16 	%p8, %rs2, 0;
+	@%p8 bra 	$L__BB10_10;
+
+	setp.eq.s16 	%p9, %rs2, 15;
+	setp.eq.s16 	%p10, %rs3, 7;
+	and.pred  	%p11, %p10, %p9;
+	mov.f32 	%f11, 0f7FC00000;
+	@%p11 bra 	$L__BB10_13;
+
+	shl.b32 	%r18, %r10, 31;
+	add.s16 	%rs6, %rs2, 120;
+	cvt.u32.u16 	%r19, %rs6;
+	shl.b32 	%r20, %r19, 23;
+	cvt.u32.u16 	%r21, %rs3;
+	shl.b32 	%r22, %r21, 20;
+	or.b32  	%r23, %r22, %r18;
+	or.b32  	%r24, %r23, %r20;
+	mov.b32 	%f11, %r24;
+	bra.uni 	$L__BB10_13;
+
+$L__BB10_10:
+	setp.eq.s16 	%p12, %rs3, 0;
+	@%p12 bra 	$L__BB10_12;
+
+	cvt.rn.f32.u16 	%f7, %rs3;
+	mul.rn.f32 	%f8, %f7, 0f3B000000;
+	mul.rn.f32 	%f9, %f7, 0fBB000000;
+	setp.eq.s16 	%p13, %rs1, 0;
+	selp.f32 	%f11, %f8, %f9, %p13;
+	bra.uni 	$L__BB10_13;
+
+$L__BB10_12:
+	shl.b32 	%r25, %r10, 31;
+	mov.b32 	%f11, %r25;
+
+$L__BB10_13:
+	add.s64 	%rd21, %rd4, %rd7;
+	shl.b64 	%rd22, %rd21, 2;
+	add.s64 	%rd23, %rd1, %rd22;
+	mul.rn.f32 	%f10, %f11, %f5;
+	st.global.f32 	[%rd23], %f10;
+	cvt.u32.u64 	%r26, %rd7;
+	add.s32 	%r28, %r26, %r8;
+	setp.lt.s32 	%p14, %r28, %r12;
+	@%p14 bra 	$L__BB10_7;
+	bra.uni 	$L__BB10_14;
+
+$L__BB10_2:
+	mov.u32 	%r27, %tid.x;
+	setp.ge.s32 	%p5, %r27, %r12;
+	@%p5 bra 	$L__BB10_14;
+
+	mov.u32 	%r4, %ntid.x;
+
+$L__BB10_4:
+	cvt.s64.s32 	%rd14, %r27;
+	add.s64 	%rd15, %rd4, %rd14;
+	shl.b64 	%rd16, %rd15, 2;
+	add.s64 	%rd17, %rd1, %rd16;
+	mov.u32 	%r17, 0;
+	st.global.u32 	[%rd17], %r17;
+	add.s32 	%r27, %r27, %r4;
+	setp.lt.s32 	%p6, %r27, %r12;
+	@%p6 bra 	$L__BB10_4;
+
+$L__BB10_14:
+	ret;
+
+}
+	// .globl	ple_gather_bf16
+.visible .entry ple_gather_bf16(
+	.param .u64 ple_gather_bf16_param_0,
+	.param .u64 ple_gather_bf16_param_1,
+	.param .u64 ple_gather_bf16_param_2,
+	.param .f32 ple_gather_bf16_param_3,
+	.param .u32 ple_gather_bf16_param_4,
+	.param .u32 ple_gather_bf16_param_5,
+	.param .u32 ple_gather_bf16_param_6
+)
+{
+	.reg .pred 	%p<9>;
+	.reg .f32 	%f<4>;
+	.reg .b32 	%r<24>;
+	.reg .b64 	%rd<26>;
+
+
+	ld.param.u64 	%rd8, [ple_gather_bf16_param_0];
+	ld.param.u64 	%rd9, [ple_gather_bf16_param_1];
+	ld.param.u64 	%rd7, [ple_gather_bf16_param_2];
+	ld.param.f32 	%f1, [ple_gather_bf16_param_3];
+	ld.param.u32 	%r13, [ple_gather_bf16_param_4];
+	ld.param.u32 	%r11, [ple_gather_bf16_param_5];
+	ld.param.u32 	%r12, [ple_gather_bf16_param_6];
+	cvta.to.global.u64 	%rd1, %rd8;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
+	mov.u32 	%r1, %ctaid.x;
+	setp.ge.u32 	%p1, %r1, %r13;
+	cvta.to.global.u64 	%rd2, %rd9;
+	ld.global.u32 	%r14, [%rd2];
+	setp.ge.u32 	%p2, %r1, %r14;
+	or.pred  	%p3, %p1, %p2;
+	@%p3 bra 	$L__BB11_8;
+
+	cvt.u64.u32 	%rd10, %r1;
+	cvt.s64.s32 	%rd3, %r11;
+	mul.lo.s64 	%rd4, %rd3, %rd10;
+	add.s32 	%r15, %r1, 1;
+	mul.wide.u32 	%rd11, %r15, 4;
+	add.s64 	%rd12, %rd2, %rd11;
+	ld.global.u32 	%r2, [%rd12];
+	setp.lt.u32 	%p4, %r2, %r12;
+	@%p4 bra 	$L__BB11_5;
+	bra.uni 	$L__BB11_2;
+
+$L__BB11_5:
+	cvt.u64.u32 	%rd17, %r2;
+	mul.lo.s64 	%rd18, %rd3, %rd17;
+	shl.b64 	%rd5, %rd18, 1;
+	mov.u32 	%r23, %tid.x;
+	setp.ge.s32 	%p7, %r23, %r11;
+	@%p7 bra 	$L__BB11_8;
+
+	mov.u32 	%r8, %ntid.x;
+	cvta.to.global.u64 	%rd6, %rd7;
+
+$L__BB11_7:
+	shl.b32 	%r17, %r23, 1;
+	cvt.s64.s32 	%rd19, %r17;
+	add.s64 	%rd20, %rd5, %rd19;
+	add.s64 	%rd21, %rd6, %rd20;
+	ld.global.u8 	%r18, [%rd21];
+	ld.global.u8 	%r19, [%rd21+1];
+	prmt.b32 	%r20, %r19, %r18, 8452;
+	shl.b32 	%r21, %r20, 16;
+	mov.b32 	%f2, %r21;
+	mul.rn.f32 	%f3, %f2, %f1;
+	cvt.s64.s32 	%rd22, %r23;
+	add.s64 	%rd23, %rd4, %rd22;
+	shl.b64 	%rd24, %rd23, 2;
+	add.s64 	%rd25, %rd1, %rd24;
+	st.global.f32 	[%rd25], %f3;
+	add.s32 	%r23, %r23, %r8;
+	setp.lt.s32 	%p8, %r23, %r11;
+	@%p8 bra 	$L__BB11_7;
+	bra.uni 	$L__BB11_8;
+
+$L__BB11_2:
+	mov.u32 	%r22, %tid.x;
+	setp.ge.s32 	%p5, %r22, %r11;
+	@%p5 bra 	$L__BB11_8;
+
+	mov.u32 	%r4, %ntid.x;
+
+$L__BB11_4:
+	cvt.s64.s32 	%rd13, %r22;
+	add.s64 	%rd14, %rd4, %rd13;
+	shl.b64 	%rd15, %rd14, 2;
+	add.s64 	%rd16, %rd1, %rd15;
+	mov.u32 	%r16, 0;
+	st.global.u32 	[%rd16], %r16;
+	add.s32 	%r22, %r22, %r4;
+	setp.lt.s32 	%p6, %r22, %r11;
+	@%p6 bra 	$L__BB11_4;
+
+$L__BB11_8:
+	ret;
+
+}
+	// .globl	ple_gather_f16
+.visible .entry ple_gather_f16(
+	.param .u64 ple_gather_f16_param_0,
+	.param .u64 ple_gather_f16_param_1,
+	.param .u64 ple_gather_f16_param_2,
+	.param .f32 ple_gather_f16_param_3,
+	.param .u32 ple_gather_f16_param_4,
+	.param .u32 ple_gather_f16_param_5,
+	.param .u32 ple_gather_f16_param_6
+)
+{
+	.reg .pred 	%p<9>;
+	.reg .b16 	%rs<2>;
+	.reg .f32 	%f<4>;
+	.reg .b32 	%r<23>;
+	.reg .b64 	%rd<26>;
+
+
+	ld.param.u64 	%rd8, [ple_gather_f16_param_0];
+	ld.param.u64 	%rd9, [ple_gather_f16_param_1];
+	ld.param.u64 	%rd7, [ple_gather_f16_param_2];
+	ld.param.f32 	%f1, [ple_gather_f16_param_3];
+	ld.param.u32 	%r13, [ple_gather_f16_param_4];
+	ld.param.u32 	%r11, [ple_gather_f16_param_5];
+	ld.param.u32 	%r12, [ple_gather_f16_param_6];
+	cvta.to.global.u64 	%rd1, %rd8;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
+	mov.u32 	%r1, %ctaid.x;
+	setp.ge.u32 	%p1, %r1, %r13;
+	cvta.to.global.u64 	%rd2, %rd9;
+	ld.global.u32 	%r14, [%rd2];
+	setp.ge.u32 	%p2, %r1, %r14;
+	or.pred  	%p3, %p1, %p2;
+	@%p3 bra 	$L__BB12_8;
+
+	cvt.u64.u32 	%rd10, %r1;
+	cvt.s64.s32 	%rd3, %r11;
+	mul.lo.s64 	%rd4, %rd3, %rd10;
+	add.s32 	%r15, %r1, 1;
+	mul.wide.u32 	%rd11, %r15, 4;
+	add.s64 	%rd12, %rd2, %rd11;
+	ld.global.u32 	%r2, [%rd12];
+	setp.lt.u32 	%p4, %r2, %r12;
+	@%p4 bra 	$L__BB12_5;
+	bra.uni 	$L__BB12_2;
+
+$L__BB12_5:
+	cvt.u64.u32 	%rd17, %r2;
+	mul.lo.s64 	%rd18, %rd3, %rd17;
+	shl.b64 	%rd5, %rd18, 1;
+	mov.u32 	%r22, %tid.x;
+	setp.ge.s32 	%p7, %r22, %r11;
+	@%p7 bra 	$L__BB12_8;
+
+	mov.u32 	%r8, %ntid.x;
+	cvta.to.global.u64 	%rd6, %rd7;
+
+$L__BB12_7:
+	shl.b32 	%r17, %r22, 1;
+	cvt.s64.s32 	%rd19, %r17;
+	add.s64 	%rd20, %rd5, %rd19;
+	add.s64 	%rd21, %rd6, %rd20;
+	ld.global.u8 	%r18, [%rd21];
+	ld.global.u8 	%r19, [%rd21+1];
+	prmt.b32 	%r20, %r19, %r18, 30212;
+	cvt.u16.u32 	%rs1, %r20;
+	// begin inline asm
+	cvt.f32.f16 %f2, %rs1;
+	// end inline asm
+	mul.rn.f32 	%f3, %f2, %f1;
+	cvt.s64.s32 	%rd22, %r22;
+	add.s64 	%rd23, %rd4, %rd22;
+	shl.b64 	%rd24, %rd23, 2;
+	add.s64 	%rd25, %rd1, %rd24;
+	st.global.f32 	[%rd25], %f3;
+	add.s32 	%r22, %r22, %r8;
+	setp.lt.s32 	%p8, %r22, %r11;
+	@%p8 bra 	$L__BB12_7;
+	bra.uni 	$L__BB12_8;
+
+$L__BB12_2:
+	mov.u32 	%r21, %tid.x;
+	setp.ge.s32 	%p5, %r21, %r11;
+	@%p5 bra 	$L__BB12_8;
+
+	mov.u32 	%r4, %ntid.x;
+
+$L__BB12_4:
+	cvt.s64.s32 	%rd13, %r21;
+	add.s64 	%rd14, %rd4, %rd13;
+	shl.b64 	%rd15, %rd14, 2;
+	add.s64 	%rd16, %rd1, %rd15;
+	mov.u32 	%r16, 0;
+	st.global.u32 	[%rd16], %r16;
+	add.s32 	%r21, %r21, %r4;
+	setp.lt.s32 	%p6, %r21, %r11;
+	@%p6 bra 	$L__BB12_4;
+
+$L__BB12_8:
+	ret;
+
+}
+	// .globl	ple_gather_f32
+.visible .entry ple_gather_f32(
+	.param .u64 ple_gather_f32_param_0,
+	.param .u64 ple_gather_f32_param_1,
+	.param .u64 ple_gather_f32_param_2,
+	.param .f32 ple_gather_f32_param_3,
+	.param .u32 ple_gather_f32_param_4,
+	.param .u32 ple_gather_f32_param_5,
+	.param .u32 ple_gather_f32_param_6
+)
+{
+	.reg .pred 	%p<9>;
+	.reg .f32 	%f<4>;
+	.reg .b32 	%r<19>;
+	.reg .b64 	%rd<26>;
+
+
+	ld.param.u64 	%rd8, [ple_gather_f32_param_0];
+	ld.param.u64 	%rd9, [ple_gather_f32_param_1];
+	ld.param.u64 	%rd7, [ple_gather_f32_param_2];
+	ld.param.f32 	%f1, [ple_gather_f32_param_3];
+	ld.param.u32 	%r13, [ple_gather_f32_param_4];
+	ld.param.u32 	%r11, [ple_gather_f32_param_5];
+	ld.param.u32 	%r12, [ple_gather_f32_param_6];
+	cvta.to.global.u64 	%rd1, %rd8;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
+	mov.u32 	%r1, %ctaid.x;
+	setp.ge.u32 	%p1, %r1, %r13;
+	cvta.to.global.u64 	%rd2, %rd9;
+	ld.global.u32 	%r14, [%rd2];
+	setp.ge.u32 	%p2, %r1, %r14;
+	or.pred  	%p3, %p1, %p2;
+	@%p3 bra 	$L__BB13_8;
+
+	cvt.u64.u32 	%rd10, %r1;
+	cvt.s64.s32 	%rd3, %r11;
+	mul.lo.s64 	%rd4, %rd3, %rd10;
+	add.s32 	%r15, %r1, 1;
+	mul.wide.u32 	%rd11, %r15, 4;
+	add.s64 	%rd12, %rd2, %rd11;
+	ld.global.u32 	%r2, [%rd12];
+	setp.lt.u32 	%p4, %r2, %r12;
+	@%p4 bra 	$L__BB13_5;
+	bra.uni 	$L__BB13_2;
+
+$L__BB13_5:
+	cvt.u64.u32 	%rd17, %r2;
+	mul.lo.s64 	%rd18, %rd3, %rd17;
+	shl.b64 	%rd5, %rd18, 2;
+	mov.u32 	%r18, %tid.x;
+	setp.ge.s32 	%p7, %r18, %r11;
+	@%p7 bra 	$L__BB13_8;
+
+	mov.u32 	%r8, %ntid.x;
+	cvta.to.global.u64 	%rd19, %rd7;
+	add.s64 	%rd6, %rd19, %rd5;
+
+$L__BB13_7:
+	cvt.s64.s32 	%rd20, %r18;
+	mul.wide.s32 	%rd21, %r18, 4;
+	add.s64 	%rd22, %rd6, %rd21;
+	ld.global.f32 	%f2, [%rd22];
+	mul.rn.f32 	%f3, %f2, %f1;
+	add.s64 	%rd23, %rd4, %rd20;
+	shl.b64 	%rd24, %rd23, 2;
+	add.s64 	%rd25, %rd1, %rd24;
+	st.global.f32 	[%rd25], %f3;
+	add.s32 	%r18, %r18, %r8;
+	setp.lt.s32 	%p8, %r18, %r11;
+	@%p8 bra 	$L__BB13_7;
+	bra.uni 	$L__BB13_8;
+
+$L__BB13_2:
+	mov.u32 	%r17, %tid.x;
+	setp.ge.s32 	%p5, %r17, %r11;
+	@%p5 bra 	$L__BB13_8;
+
+	mov.u32 	%r4, %ntid.x;
+
+$L__BB13_4:
+	cvt.s64.s32 	%rd13, %r17;
+	add.s64 	%rd14, %rd4, %rd13;
+	shl.b64 	%rd15, %rd14, 2;
+	add.s64 	%rd16, %rd1, %rd15;
+	mov.u32 	%r16, 0;
+	st.global.u32 	[%rd16], %r16;
+	add.s32 	%r17, %r17, %r4;
+	setp.lt.s32 	%p6, %r17, %r11;
+	@%p6 bra 	$L__BB13_4;
+
+$L__BB13_8:
+	ret;
+
+}
+	// .globl	ple_gather_q8_0
+.visible .entry ple_gather_q8_0(
+	.param .u64 ple_gather_q8_0_param_0,
+	.param .u64 ple_gather_q8_0_param_1,
+	.param .u64 ple_gather_q8_0_param_2,
+	.param .f32 ple_gather_q8_0_param_3,
+	.param .u32 ple_gather_q8_0_param_4,
+	.param .u32 ple_gather_q8_0_param_5,
+	.param .u32 ple_gather_q8_0_param_6
+)
+{
+	.reg .pred 	%p<9>;
+	.reg .b16 	%rs<3>;
+	.reg .f32 	%f<6>;
+	.reg .b32 	%r<34>;
+	.reg .b64 	%rd<29>;
+
+
+	ld.param.u64 	%rd7, [ple_gather_q8_0_param_0];
+	ld.param.u64 	%rd8, [ple_gather_q8_0_param_1];
+	ld.param.u64 	%rd6, [ple_gather_q8_0_param_2];
+	ld.param.f32 	%f1, [ple_gather_q8_0_param_3];
+	ld.param.u32 	%r13, [ple_gather_q8_0_param_4];
+	ld.param.u32 	%r11, [ple_gather_q8_0_param_5];
+	ld.param.u32 	%r12, [ple_gather_q8_0_param_6];
+	cvta.to.global.u64 	%rd1, %rd7;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
+	mov.u32 	%r1, %ctaid.x;
+	setp.ge.u32 	%p1, %r1, %r13;
+	cvta.to.global.u64 	%rd2, %rd8;
+	ld.global.u32 	%r14, [%rd2];
+	setp.ge.u32 	%p2, %r1, %r14;
+	or.pred  	%p3, %p1, %p2;
+	@%p3 bra 	$L__BB14_8;
+
+	cvt.u64.u32 	%rd9, %r1;
+	cvt.s64.s32 	%rd10, %r11;
+	mul.lo.s64 	%rd3, %rd10, %rd9;
+	add.s32 	%r15, %r1, 1;
+	mul.wide.u32 	%rd11, %r15, 4;
+	add.s64 	%rd12, %rd2, %rd11;
+	ld.global.u32 	%r2, [%rd12];
+	setp.lt.u32 	%p4, %r2, %r12;
+	@%p4 bra 	$L__BB14_5;
+	bra.uni 	$L__BB14_2;
+
+$L__BB14_5:
+	mov.u32 	%r33, %tid.x;
+	setp.ge.s32 	%p7, %r33, %r11;
+	@%p7 bra 	$L__BB14_8;
+
+	mov.u32 	%r8, %ntid.x;
+	cvta.to.global.u64 	%rd4, %rd6;
+	cvt.u64.u32 	%rd17, %r2;
+	shr.s32 	%r17, %r11, 31;
+	shr.u32 	%r18, %r17, 27;
+	add.s32 	%r19, %r11, %r18;
+	shr.s32 	%r20, %r19, 5;
+	cvt.s64.s32 	%rd18, %r20;
+	mul.lo.s64 	%rd19, %rd18, %rd17;
+	mul.lo.s64 	%rd5, %rd19, 34;
+
+$L__BB14_7:
+	shr.s32 	%r21, %r33, 31;
+	shr.u32 	%r22, %r21, 27;
+	add.s32 	%r23, %r33, %r22;
+	shr.s32 	%r24, %r23, 5;
+	mul.lo.s32 	%r25, %r24, 34;
+	cvt.s64.s32 	%rd20, %r25;
+	add.s64 	%rd21, %rd5, %rd20;
+	add.s64 	%rd22, %rd4, %rd21;
+	ld.global.u8 	%r26, [%rd22];
+	ld.global.u8 	%r27, [%rd22+1];
+	prmt.b32 	%r28, %r27, %r26, 30212;
+	cvt.u16.u32 	%rs1, %r28;
+	// begin inline asm
+	cvt.f32.f16 %f2, %rs1;
+	// end inline asm
+	and.b32  	%r29, %r23, -32;
+	sub.s32 	%r30, %r33, %r29;
+	add.s32 	%r31, %r30, 2;
+	cvt.s64.s32 	%rd23, %r31;
+	add.s64 	%rd24, %rd22, %rd23;
+	ld.global.s8 	%rs2, [%rd24];
+	cvt.rn.f32.s16 	%f3, %rs2;
+	mul.rn.f32 	%f4, %f2, %f3;
+	mul.rn.f32 	%f5, %f4, %f1;
+	cvt.s64.s32 	%rd25, %r33;
+	add.s64 	%rd26, %rd3, %rd25;
+	shl.b64 	%rd27, %rd26, 2;
+	add.s64 	%rd28, %rd1, %rd27;
+	st.global.f32 	[%rd28], %f5;
+	add.s32 	%r33, %r33, %r8;
+	setp.lt.s32 	%p8, %r33, %r11;
+	@%p8 bra 	$L__BB14_7;
+	bra.uni 	$L__BB14_8;
+
+$L__BB14_2:
+	mov.u32 	%r32, %tid.x;
+	setp.ge.s32 	%p5, %r32, %r11;
+	@%p5 bra 	$L__BB14_8;
+
+	mov.u32 	%r4, %ntid.x;
+
+$L__BB14_4:
+	cvt.s64.s32 	%rd13, %r32;
+	add.s64 	%rd14, %rd3, %rd13;
+	shl.b64 	%rd15, %rd14, 2;
+	add.s64 	%rd16, %rd1, %rd15;
+	mov.u32 	%r16, 0;
+	st.global.u32 	[%rd16], %r16;
+	add.s32 	%r32, %r32, %r4;
+	setp.lt.s32 	%p6, %r32, %r11;
+	@%p6 bra 	$L__BB14_4;
+
+$L__BB14_8:
+	ret;
+
+}
+	// .globl	ple_gather_iq4_nl
+.visible .entry ple_gather_iq4_nl(
+	.param .u64 ple_gather_iq4_nl_param_0,
+	.param .u64 ple_gather_iq4_nl_param_1,
+	.param .u64 ple_gather_iq4_nl_param_2,
+	.param .f32 ple_gather_iq4_nl_param_3,
+	.param .u32 ple_gather_iq4_nl_param_4,
+	.param .u32 ple_gather_iq4_nl_param_5,
+	.param .u32 ple_gather_iq4_nl_param_6
+)
+{
+	.local .align 16 .b8 	__local_depot15[16];
+	.reg .b64 	%SP;
+	.reg .b64 	%SPL;
+	.reg .pred 	%p<10>;
+	.reg .b16 	%rs<3>;
+	.reg .f32 	%f<6>;
+	.reg .b32 	%r<44>;
+	.reg .b64 	%rd<32>;
+
+
+	mov.u64 	%SPL, __local_depot15;
+	ld.param.u64 	%rd8, [ple_gather_iq4_nl_param_0];
+	ld.param.u64 	%rd9, [ple_gather_iq4_nl_param_1];
+	ld.param.u64 	%rd7, [ple_gather_iq4_nl_param_2];
+	ld.param.f32 	%f1, [ple_gather_iq4_nl_param_3];
+	ld.param.u32 	%r13, [ple_gather_iq4_nl_param_4];
+	ld.param.u32 	%r11, [ple_gather_iq4_nl_param_5];
+	ld.param.u32 	%r12, [ple_gather_iq4_nl_param_6];
+	cvta.to.global.u64 	%rd1, %rd8;
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
+	mov.u32 	%r1, %ctaid.x;
+	setp.ge.u32 	%p1, %r1, %r13;
+	cvta.to.global.u64 	%rd2, %rd9;
+	ld.global.u32 	%r14, [%rd2];
+	setp.ge.u32 	%p2, %r1, %r14;
+	or.pred  	%p3, %p1, %p2;
+	@%p3 bra 	$L__BB15_8;
+
+	cvt.u64.u32 	%rd10, %r1;
+	cvt.s64.s32 	%rd11, %r11;
+	mul.lo.s64 	%rd3, %rd11, %rd10;
+	add.s32 	%r15, %r1, 1;
+	mul.wide.u32 	%rd12, %r15, 4;
+	add.s64 	%rd13, %rd2, %rd12;
+	ld.global.u32 	%r2, [%rd13];
+	setp.lt.u32 	%p4, %r2, %r12;
+	@%p4 bra 	$L__BB15_5;
+	bra.uni 	$L__BB15_2;
+
+$L__BB15_5:
+	mov.u32 	%r43, %tid.x;
+	setp.ge.s32 	%p7, %r43, %r11;
+	@%p7 bra 	$L__BB15_8;
+
+	add.u64 	%rd4, %SPL, 0;
+	mov.u32 	%r8, %ntid.x;
+	cvta.to.global.u64 	%rd5, %rd7;
+	cvt.u64.u32 	%rd19, %r2;
+	shr.s32 	%r17, %r11, 31;
+	shr.u32 	%r18, %r17, 27;
+	add.s32 	%r19, %r11, %r18;
+	shr.s32 	%r20, %r19, 5;
+	mul.lo.s32 	%r21, %r20, 18;
+	cvt.s64.s32 	%rd20, %r21;
+	mul.lo.s64 	%rd6, %rd19, %rd20;
+
+$L__BB15_7:
+	shr.s32 	%r22, %r43, 31;
+	shr.u32 	%r23, %r22, 27;
+	add.s32 	%r24, %r43, %r23;
+	shr.s32 	%r25, %r24, 5;
+	mul.lo.s32 	%r26, %r25, 18;
+	cvt.s64.s32 	%rd21, %r26;
+	add.s64 	%rd22, %rd6, %rd21;
+	add.s64 	%rd23, %rd5, %rd22;
+	ld.global.u8 	%r27, [%rd23];
+	ld.global.u8 	%r28, [%rd23+1];
+	prmt.b32 	%r29, %r28, %r27, 30212;
+	cvt.u16.u32 	%rs1, %r29;
+	// begin inline asm
+	cvt.f32.f16 %f2, %rs1;
+	// end inline asm
+	and.b32  	%r30, %r24, -32;
+	sub.s32 	%r31, %r43, %r30;
+	and.b32  	%r32, %r31, 15;
+	add.s32 	%r33, %r32, 2;
+	cvt.u64.u32 	%rd24, %r33;
+	add.s64 	%rd25, %rd23, %rd24;
+	setp.lt.s32 	%p8, %r31, 16;
+	ld.global.u8 	%r34, [%rd25];
+	shr.u32 	%r35, %r34, 4;
+	selp.b32 	%r36, %r34, %r35, %p8;
+	mov.u32 	%r37, 1901675829;
+	mov.u32 	%r38, 639175937;
+	mov.u32 	%r39, -152379953;
+	mov.u32 	%r40, -1079142271;
+	st.local.v4.u32 	[%rd4], {%r40, %r39, %r38, %r37};
+	and.b32  	%r41, %r36, 15;
+	cvt.u64.u32 	%rd26, %r41;
+	add.s64 	%rd27, %rd4, %rd26;
+	ld.local.s8 	%rs2, [%rd27];
+	cvt.rn.f32.s16 	%f3, %rs2;
+	mul.rn.f32 	%f4, %f2, %f3;
+	mul.rn.f32 	%f5, %f4, %f1;
+	cvt.s64.s32 	%rd28, %r43;
+	add.s64 	%rd29, %rd3, %rd28;
+	shl.b64 	%rd30, %rd29, 2;
+	add.s64 	%rd31, %rd1, %rd30;
+	st.global.f32 	[%rd31], %f5;
+	add.s32 	%r43, %r43, %r8;
+	setp.lt.s32 	%p9, %r43, %r11;
+	@%p9 bra 	$L__BB15_7;
+	bra.uni 	$L__BB15_8;
+
+$L__BB15_2:
+	mov.u32 	%r42, %tid.x;
+	setp.ge.s32 	%p5, %r42, %r11;
+	@%p5 bra 	$L__BB15_8;
+
+	mov.u32 	%r4, %ntid.x;
+
+$L__BB15_4:
+	cvt.s64.s32 	%rd14, %r42;
+	add.s64 	%rd15, %rd3, %rd14;
+	shl.b64 	%rd16, %rd15, 2;
+	add.s64 	%rd17, %rd1, %rd16;
+	mov.u32 	%r16, 0;
+	st.global.u32 	[%rd17], %r16;
+	add.s32 	%r42, %r42, %r4;
+	setp.lt.s32 	%p6, %r42, %r11;
+	@%p6 bra 	$L__BB15_4;
+
+$L__BB15_8:
+	ret;
+
+}
 

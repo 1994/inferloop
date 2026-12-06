@@ -22,6 +22,37 @@ pub struct DilatedConvPlan {
     pub dilation: usize,
 }
 
+/// Raw storage encoding of a VRAM-resident PLE embedding table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PleGatherFormat {
+    /// OCP FP8 E4M3FN (`1` byte per element).
+    F8E4m3,
+    /// IEEE BF16 (`2` bytes per element).
+    Bf16,
+    /// IEEE F16 (`2` bytes per element).
+    F16,
+    /// IEEE F32 (`4` bytes per element).
+    F32,
+    /// GGML `Q8_0` (`34` bytes per 32 elements).
+    Q8_0,
+    /// GGML `IQ4_NL` (`18` bytes per 32 elements).
+    Iq4Nl,
+}
+
+/// Geometry and scaling of one device-resident PLE gather launch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PleGatherPlan {
+    pub format: PleGatherFormat,
+    /// Maximum head-rows this launch can gather (`indices[0]` selects the active prefix at replay).
+    pub max_count: usize,
+    /// Embedding elements per gathered head-row.
+    pub head_dim: usize,
+    /// Total rows stored in `table`.
+    pub total_rows: usize,
+    /// Scalar multiplier applied to every gathered element.
+    pub scale: f32,
+}
+
 /// Hyper-connection and Engram/PLE operator family.
 pub trait HyperConnectionOps: Send + Sync {
     /// Elementwise scalar multiplication `out[i] = x[i] * scale`.
@@ -222,6 +253,22 @@ pub trait HyperConnectionOps: Send + Sync {
             recording, out, residual, moe_out, shexp_out, shexp_gate, inject, shape,
         );
         Err(unsupported("HyperConnectionOps::gated_add_scatter"))
+    }
+
+    /// Gather and dequantize up to `plan.max_count` rows from a VRAM-resident PLE `table` into
+    /// `out`, reading the active count from `indices[0]` and row IDs from `indices[1..]`.
+    /// # Errors
+    /// Fails when buffer extents or block alignment disagree, or the launch is rejected.
+    fn ple_gather(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        indices: Buffer<'_, u32>,
+        table: Buffer<'_, u8>,
+        plan: PleGatherPlan,
+    ) -> Result<()> {
+        let _ = (recording, out, indices, table, plan);
+        Err(unsupported("HyperConnectionOps::ple_gather"))
     }
 }
 

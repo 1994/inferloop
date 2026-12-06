@@ -150,11 +150,21 @@ fn packed(
                 else {
                     return Err(Error::invalid("mixed expert bank encodings"));
                 };
-                let (amax, denominator) = (floats(package, amax)?, floats(package, denominator)?);
-                let (Some(amax), Some(denominator)) = (amax.first(), denominator.first()) else {
+                let amax_values = floats(package, amax)?;
+                let Some(&amax_val) = amax_values.first() else {
                     return Err(Error::invalid("NVFP4 expert factor"));
                 };
-                factors.push(amax / denominator);
+                let factor = match denominator {
+                    Some(den) => {
+                        let den_values = floats(package, den)?;
+                        let Some(&den_val) = den_values.first() else {
+                            return Err(Error::invalid("NVFP4 expert denominator"));
+                        };
+                        amax_val / den_val
+                    }
+                    None => amax_val,
+                };
+                factors.push(factor);
             }
             Ok(ExpertStorage::Nvfp4 {
                 codes: runtime.upload(concatenated(

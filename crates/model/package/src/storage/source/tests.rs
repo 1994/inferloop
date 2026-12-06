@@ -186,3 +186,33 @@ fn text_assets_share_the_generation_defaults_of_their_source() {
     );
     remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn package_source_reads_tokenizer_compat_fallback() {
+    let root = temp();
+    let compat = root.join("tokenizer-compat");
+    create_dir_all(&compat).unwrap();
+    write(root.join("config.json"), b"{}").unwrap();
+    write(compat.join("tokenizer.json"), br#"{"version":"1.0"}"#).unwrap();
+    write(
+        compat.join("tokenizer_config.json"),
+        br#"{"eos_token":"<|im_end|>"}"#,
+    )
+    .unwrap();
+    write(compat.join("chat_template.jinja"), b"{{ messages }}").unwrap();
+    let source = PackageSource::open(&root).unwrap();
+    assert!(source.has_text_assets());
+    assert_eq!(
+        source.tokenizer_json().unwrap(),
+        Some(br#"{"version":"1.0"}"#.as_slice())
+    );
+    assert_eq!(
+        source.tokenizer_config().unwrap(),
+        Some(br#"{"eos_token":"<|im_end|>"}"#.as_slice())
+    );
+    assert_eq!(
+        source.chat_template().unwrap().as_deref(),
+        Some("{{ messages }}")
+    );
+    remove_dir_all(root).unwrap();
+}
