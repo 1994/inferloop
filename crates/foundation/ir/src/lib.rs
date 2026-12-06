@@ -7,6 +7,7 @@ mod hardware;
 mod image;
 mod model;
 mod multimodal;
+mod ple;
 mod precision;
 mod request;
 mod scheduling;
@@ -50,6 +51,7 @@ pub use model::{
 pub use multimodal::{
     MediaInput, MediaItem, MediaNode, MediaPixels, MediaPlan, MediaStage, Modality, MultimodalGraph,
 };
+pub use ple::{MAX_PLE_NGRAM, PleNgram};
 pub use precision::{DType, PrecisionPlan, ScaleGranularity, ScaleSpec, TensorLayout};
 pub use request::{CanonicalRequest, FinishedState, Qos, RequestInput, Sampling};
 pub use scheduling::{
@@ -59,8 +61,8 @@ pub use scheduling::{
 };
 pub use tokens::{ExecutionInput, OutputReadout, TokenBuffer, TokenSpan};
 pub use topology::{
-    Application, BlockResidual, GateUpRows, HyperConnection, Loop, MAX_PLE_NGRAM, MessageQueries,
-    PleEncoder, PleNgram, PleVision, Topology,
+    Application, BlockResidual, GateUpRows, HyperConnection, Loop, MessageQueries, PleEncoder,
+    PleVision, Topology,
 };
 pub use workload::{
     DecisionAnswer, DecisionQuestion, DecisionReadout, DecisionSchema, FeaturePlan, Pooling,

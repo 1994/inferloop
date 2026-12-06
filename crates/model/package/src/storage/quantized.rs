@@ -13,9 +13,10 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 mod activations;
 mod draft;
+mod hyper_connection;
 mod mlx;
 mod modelopt;
-mod qwen4_ple;
+mod ple;
 pub use draft::DFlash2Package;
 
 /// Values sharing one E4M3 block scale in an NVFP4 weight.
@@ -368,7 +369,7 @@ impl QuantizedPackage {
         let provider = registry.resolve(config)?;
         let mut imported = provider.import(id, config)?;
         let TensorFiles { shards, tensor_map } = source.tensor_files()?;
-        qwen4_ple::hydrate_safetensors_ple(
+        ple::hydrate_safetensors_ple(
             &value,
             &mut imported.model,
             provider.weight_prefixes(),
@@ -547,10 +548,7 @@ impl QuantizedPackage {
     }
 
     fn bind_gguf_ple(&mut self) -> Result<()> {
-        let Some(infer_ir::Topology::HyperConnection(hc)) = &self.imported.model.topology else {
-            return Ok(());
-        };
-        let Some(ple) = &hc.ple else {
+        let Some(ple) = &self.imported.model.ple else {
             return Ok(());
         };
         let package = self
@@ -883,7 +881,8 @@ impl QuantizedPackage {
             if let TensorStorage::Weight { slot } = &spec.storage {
                 let mut name = self.provider.weight_source(slot, prefix);
                 if !self.tensor_map.contains_key(&name)
-                    && let Some(alias) = qwen4_ple::hf_hyper_connection_alias(&name)
+                    && let Some(alias) = ple::hf_ple_alias(&name)
+                        .or_else(|| hyper_connection::hf_hyper_connection_alias(&name))
                     && self.tensor_map.contains_key(&alias)
                 {
                     name = alias;
@@ -903,10 +902,7 @@ impl QuantizedPackage {
     }
 
     fn bind_safetensors_ple(&mut self) -> Result<()> {
-        let Some(infer_ir::Topology::HyperConnection(hc)) = &self.imported.model.topology else {
-            return Ok(());
-        };
-        let Some(ple) = &hc.ple else {
+        let Some(ple) = &self.imported.model.ple else {
             return Ok(());
         };
         let anchor = self.provider.anchor_slot();
@@ -917,7 +913,7 @@ impl QuantizedPackage {
             .copied()
             .find(|prefix| self.tensor_map.contains_key(&format!("{prefix}{anchor}")))
             .ok_or_else(|| Error::invalid(format!("missing {anchor} tensor")))?;
-        self.ple_table = Some(qwen4_ple::bind_safetensors_ple(
+        self.ple_table = Some(ple::bind_safetensors_ple(
             ple,
             prefix,
             &self.shards,

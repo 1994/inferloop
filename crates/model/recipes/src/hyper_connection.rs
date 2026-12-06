@@ -5,10 +5,11 @@
 //! optionally injects Engram per-layer n-gram embeddings (PLE) before one layer, and collapses the
 //! streams at the output head without a separate scalar output norm.
 use crate::decoder::{AttentionLayout, Builder};
+use crate::ple;
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{
-    BackboneKind, DataflowGraph, FeedForward, Head, HyperConnection, Mixer, ModelIr, PleNgram,
-    StateKind, TensorOp, TensorStorage, Topology, ValueHeadOrder,
+    BackboneKind, DataflowGraph, FeedForward, Head, HyperConnection, Mixer, ModelIr, StateKind,
+    TensorOp, TensorStorage, Topology, ValueHeadOrder,
 };
 
 fn mul(a: usize, b: usize) -> Result<usize> {
@@ -54,12 +55,8 @@ struct Recipe<'a> {
 impl Recipe<'_> {
     fn lower(mut self) -> Result<DataflowGraph> {
         let (vocab, hidden, streams) = (self.model.vocab_size, self.hidden, self.topology.streams);
-        let ple_emb = match &self.topology.ple {
-            Some(ple) => Some(self.b.one(
-                TensorOp::PleEmbed { width: ple.width() },
-                vec![],
-                ple.width(),
-            )?),
+        let ple_emb = match &self.model.ple {
+            Some(ple) => Some(ple::embed(&mut self.b, ple)?),
             None => None,
         };
         let embedding = self
@@ -74,10 +71,10 @@ impl Recipe<'_> {
         for (layer, mixer) in self.model.mixers.iter().enumerate() {
             self.b.layer = Some(layer);
             let prefix = format!("layers.{layer}");
-            if let (Some(ple), Some(emb)) = (&self.topology.ple, ple_emb)
+            if let (Some(ple), Some(emb)) = (&self.model.ple, ple_emb)
                 && ple.layer == layer
             {
-                res_hc = self.ple_inject(layer, &prefix, ple, emb, res_hc)?;
+                res_hc = ple::inject(&mut self.b, self.model, streams, ple, emb, res_hc)?;
             }
             let (attn_in, attn_inject) = self.hc_mix(res_hc, &format!("{prefix}.hc_attn"), true)?;
             let attn_out = self.mixer(attn_in, mixer, &prefix, layer)?;
@@ -196,65 +193,6 @@ impl Recipe<'_> {
             self.hidden,
         )?;
         Ok((mixed, inject))
-    }
-
-    /// Engram / PLE injection before layer `layer`: gated key/value projection + dilated conv1d.
-    fn ple_inject(
-        &mut self,
-        layer: usize,
-        prefix: &str,
-        ple: &PleNgram,
-        emb: TensorId,
-        res_hc: TensorId,
-    ) -> Result<TensorId> {
-        let width = ple.width();
-        let key = self
-            .b
-            .linear(emb, format!("{prefix}.ple.key.weight"), width, self.hc_dim)?;
-        let value = self.b.linear(
-            emb,
-            format!("{prefix}.ple.value.weight"),
-            width,
-            self.hidden,
-        )?;
-        let key = self.grouped_norm(key, format!("{prefix}.ple.norm_key.weight"))?;
-        let query = self.grouped_norm(res_hc, format!("{prefix}.ple.norm_query.weight"))?;
-        let gated = self.b.one(
-            TensorOp::PleGate {
-                streams: self.topology.streams,
-                hidden: self.hidden,
-            },
-            vec![key, query, value],
-            self.hc_dim,
-        )?;
-        let normalized = self.grouped_norm(gated, format!("{prefix}.ple.norm_conv.weight"))?;
-        let conv_weight = self.b.weight(
-            format!("{prefix}.ple.conv1d.weight"),
-            vec![self.hc_dim, ple.conv_kernel],
-        )?;
-        let history = ple.conv_history();
-        // `StateKind::Conv` allocates `channels * (shape[1] - 1)` elements of history.
-        let conv_state = self.b.tensor(
-            vec![self.hc_dim, history + 1],
-            TensorStorage::State {
-                layer,
-                kind: StateKind::Conv,
-            },
-        )?;
-        let conv_out = self.b.node(
-            TensorOp::DilatedConv {
-                channels: self.hc_dim,
-                kernel: ple.conv_kernel,
-                dilation: ple.ngram_size,
-            },
-            vec![normalized, conv_weight],
-            &[self.hc_dim],
-            vec![conv_state],
-        )?[0];
-        let delta = self
-            .b
-            .one(TensorOp::Add, vec![gated, conv_out], self.hc_dim)?;
-        self.b.one(TensorOp::Add, vec![res_hc, delta], self.hc_dim)
     }
 
     fn mixer(

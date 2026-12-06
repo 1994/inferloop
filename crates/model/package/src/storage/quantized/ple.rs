@@ -1,9 +1,10 @@
-//! Qwen4 Safetensors hyper-connection tensor aliases and multi-shard PLE metadata/table binding.
+//! Standalone Safetensors PLE (per-layer n-gram embedding) metadata hydration, table binding,
+//! and HF weight aliases.
 use crate::storage::ple::{PleHostTable, PleShardSlice};
 use crate::storage::safetensors::{TensorDtype, convert_float_bytes};
 use crate::storage::source::TensorFile;
 use infer_core::{Error, Result};
-use infer_ir::{MAX_PLE_NGRAM, ModelIr, PleNgram, Topology};
+use infer_ir::{DType, MAX_PLE_NGRAM, ModelIr, PleNgram, StateKind, StateRequirement, Topology};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -12,8 +13,25 @@ const PLE_METADATA_BUDGET_BYTES: u64 = 4096;
 /// Maximum byte budget for the optional scalar PLE `weight_scale` tensor.
 const PLE_SCALE_BUDGET_BYTES: u64 = 16;
 
-/// Hydrate `Topology::HyperConnection::ple` from HF `config.json` + Safetensors PLE metadata
-/// tensors when `config.json` declares `ple_layer_ids` without inline hash arrays.
+/// Canonical layer-suffix to Hugging Face Safetensors PLE projection aliases.
+const PLE_ALIASES: [(&str, &str); 2] = [
+    (".ple.key.weight", ".ple.key_proj.weight"),
+    (".ple.value.weight", ".ple.value_proj.weight"),
+];
+
+/// Map a canonical PLE slot name to its Hugging Face Safetensors tensor name.
+pub(super) fn hf_ple_alias(name: &str) -> Option<String> {
+    for (canonical, hf) in PLE_ALIASES {
+        if let Some(prefix) = name.strip_suffix(canonical) {
+            return Some(format!("{prefix}{hf}"));
+        }
+    }
+    None
+}
+
+/// Hydrate [`ModelIr::ple`] from HF `config.json` + Safetensors PLE metadata tensors when
+/// `config.json` declares `ple_layer_ids` without inline hash arrays.
+///
 /// # Errors
 /// Rejects malformed PLE metadata fields, unsupported layer counts, or missing/invalid tensors.
 pub(super) fn hydrate_safetensors_ple(
@@ -24,10 +42,7 @@ pub(super) fn hydrate_safetensors_ple(
     shards: &BTreeMap<String, TensorFile>,
     tensor_map: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let Some(Topology::HyperConnection(hc)) = &mut model.topology else {
-        return Ok(());
-    };
-    if hc.ple.is_some() {
+    if model.ple.is_some() {
         return Ok(());
     }
     let text = config.get("text_config").unwrap_or(config);
@@ -55,6 +70,35 @@ pub(super) fn hydrate_safetensors_ple(
         .find(|prefix| tensor_map.contains_key(&format!("{prefix}{anchor}")))
         .ok_or_else(|| Error::invalid(format!("missing {anchor} tensor")))?;
     let layer = resolve_ple_layer(prefix, raw_id, tensor_map)?;
+    let ple = parse_ple_metadata(config, text, prefix, layer, shards, tensor_map)?;
+    ple.validate(model.mixers.len())?;
+    let streams = match &model.topology {
+        Some(Topology::HyperConnection(hc)) => hc.streams,
+        _ => 1,
+    };
+    let elements = streams
+        .checked_mul(model.hidden_size)
+        .and_then(|dim| dim.checked_mul(ple.conv_history()))
+        .ok_or_else(|| Error::invalid("PLE convolution state overflow"))?;
+    model.state.push(StateRequirement {
+        layer: ple.layer,
+        kind: StateKind::Conv,
+        dtype: DType::F32,
+        elements,
+        per_token: false,
+    });
+    model.ple = Some(ple);
+    Ok(())
+}
+
+fn parse_ple_metadata(
+    config: &Value,
+    text: &Value,
+    prefix: &str,
+    layer: usize,
+    shards: &BTreeMap<String, TensorFile>,
+    tensor_map: &BTreeMap<String, String>,
+) -> Result<PleNgram> {
     let ngram_size = required_usize(text, "ngram_size")?;
     let heads_per_ngram = required_usize(text, "heads_per_ngram")?;
     let ple_embed_dim = required_usize(text, "ple_embed_dim")?;
@@ -74,22 +118,7 @@ pub(super) fn hydrate_safetensors_ple(
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(eos_token_id);
     let ple_prefix = format!("{prefix}layers.{layer}.ple.ple_embedding.");
-    let layer_multipliers = read_i64_as_u64(
-        shards,
-        tensor_map,
-        &format!("{ple_prefix}layer_multipliers"),
-    )?;
-    let head_offsets = read_i64_as_u32(
-        shards,
-        tensor_map,
-        &format!("{ple_prefix}ngram_heads_offsets"),
-    )?;
-    let head_vocab_sizes = read_i64_as_u32(
-        shards,
-        tensor_map,
-        &format!("{ple_prefix}ngram_heads_vocab_sizes"),
-    )?;
-    let ple = PleNgram {
+    Ok(PleNgram {
         layer,
         ngram_size,
         heads_per_ngram,
@@ -97,17 +126,27 @@ pub(super) fn hydrate_safetensors_ple(
         conv_kernel,
         eos_token_id,
         image_token_id,
-        layer_multipliers,
-        head_offsets,
-        head_vocab_sizes,
-    };
-    ple.validate(model.mixers.len())?;
-    hc.ple = Some(ple);
-    Ok(())
+        layer_multipliers: read_i64_as_u64(
+            shards,
+            tensor_map,
+            &format!("{ple_prefix}layer_multipliers"),
+        )?,
+        head_offsets: read_i64_as_u32(
+            shards,
+            tensor_map,
+            &format!("{ple_prefix}ngram_heads_offsets"),
+        )?,
+        head_vocab_sizes: read_i64_as_u32(
+            shards,
+            tensor_map,
+            &format!("{ple_prefix}ngram_heads_vocab_sizes"),
+        )?,
+    })
 }
 
 /// Bind a Safetensors PLE n-gram embedding table (sharded `shard_0..shard_N` or monolithic)
 /// as a memory-mapped [`PleHostTable`].
+///
 /// # Errors
 /// Rejects missing shards, mismatched dtypes/head widths, invalid scales, or mmap failures.
 pub(super) fn bind_safetensors_ple(
@@ -120,6 +159,16 @@ pub(super) fn bind_safetensors_ple(
         "{prefix}layers.{}.ple.ple_embedding.ngram_embedding",
         ple.layer
     );
+    let names = discover_ple_shard_names(&base, tensor_map)?;
+    let (slices, dtype) = collect_ple_shards(&names, ple.head_dim, shards, tensor_map)?;
+    let scale = read_ple_scale(&base, shards, tensor_map)?;
+    PleHostTable::from_safetensors_shards(&slices, ple.head_dim, dtype, scale, ple)
+}
+
+fn discover_ple_shard_names(
+    base: &str,
+    tensor_map: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
     let mut names = Vec::new();
     let mut shard_idx = 0usize;
     loop {
@@ -141,9 +190,18 @@ pub(super) fn bind_safetensors_ple(
             )));
         }
     }
+    Ok(names)
+}
+
+fn collect_ple_shards(
+    names: &[String],
+    expected_head_dim: usize,
+    shards: &BTreeMap<String, TensorFile>,
+    tensor_map: &BTreeMap<String, String>,
+) -> Result<(Vec<PleShardSlice>, TensorDtype)> {
     let mut table_dtype: Option<TensorDtype> = None;
     let mut slices = Vec::with_capacity(names.len());
-    for name in &names {
+    for name in names {
         let shard_file = tensor_map
             .get(name)
             .ok_or_else(|| Error::invalid(format!("missing PLE shard {name}")))?;
@@ -160,10 +218,9 @@ pub(super) fn bind_safetensors_ple(
                 header.shape
             )));
         };
-        if *head_dim != ple.head_dim {
+        if *head_dim != expected_head_dim {
             return Err(Error::invalid(format!(
-                "PLE shard {name} head_dim {head_dim} != expected {}",
-                ple.head_dim
+                "PLE shard {name} head_dim {head_dim} != expected {expected_head_dim}"
             )));
         }
         if let Some(prev) = table_dtype {
@@ -192,90 +249,35 @@ pub(super) fn bind_safetensors_ple(
         });
     }
     let dtype = table_dtype.ok_or_else(|| Error::invalid("empty PLE shard list"))?;
-    let scale_name = format!("{base}.weight_scale");
-    let scale = if let Some(shard_file) = tensor_map.get(&scale_name) {
-        let file = shards
-            .get(shard_file)
-            .ok_or_else(|| Error::invalid("missing PLE weight_scale shard"))?;
-        let header = file
-            .tensors()
-            .get(&scale_name)
-            .ok_or_else(|| Error::invalid("missing PLE weight_scale header"))?;
-        let raw = file.bytes(&scale_name, PLE_SCALE_BUDGET_BYTES)?;
-        let bytes = convert_float_bytes(raw, header.dtype)?;
-        if bytes.len() != size_of::<f32>() {
-            return Err(Error::invalid("invalid PLE weight_scale tensor"));
-        }
-        let value = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        if !value.is_finite() {
-            return Err(Error::invalid("invalid PLE weight_scale tensor"));
-        }
-        value
-    } else {
-        1.0
-    };
-    PleHostTable::from_safetensors_shards(&slices, ple.head_dim, dtype, scale, ple)
+    Ok((slices, dtype))
 }
 
-/// Canonical layer-suffix to Hugging Face Safetensors Qwen4 hyper-connection / PLE aliases.
-const LAYER_ALIASES: [(&str, &str); 10] = [
-    (
-        ".hc_attn.norm.weight",
-        ".attn_hyper_connection.hc_norm.weight",
-    ),
-    (
-        ".hc_attn.down.weight",
-        ".attn_hyper_connection.input_mix_weight_down.weight",
-    ),
-    (
-        ".hc_attn.inject.weight",
-        ".attn_hyper_connection.block_inject_weight.weight",
-    ),
-    (
-        ".hc_attn.up.weight",
-        ".attn_hyper_connection.input_mix_weight_up.weight",
-    ),
-    (
-        ".hc_ffn.norm.weight",
-        ".mlp_hyper_connection.hc_norm.weight",
-    ),
-    (
-        ".hc_ffn.down.weight",
-        ".mlp_hyper_connection.input_mix_weight_down.weight",
-    ),
-    (
-        ".hc_ffn.inject.weight",
-        ".mlp_hyper_connection.block_inject_weight.weight",
-    ),
-    (
-        ".hc_ffn.up.weight",
-        ".mlp_hyper_connection.input_mix_weight_up.weight",
-    ),
-    (".ple.key.weight", ".ple.key_proj.weight"),
-    (".ple.value.weight", ".ple.value_proj.weight"),
-];
-
-/// Map a canonical hyper-connection / PLE slot name to its Hugging Face Safetensors tensor name.
-pub(super) fn hf_hyper_connection_alias(name: &str) -> Option<String> {
-    if let Some(prefix) = name.strip_suffix("output_hc.norm.weight") {
-        return Some(format!("{prefix}hyper_connection_mixer.hc_norm.weight"));
+fn read_ple_scale(
+    base: &str,
+    shards: &BTreeMap<String, TensorFile>,
+    tensor_map: &BTreeMap<String, String>,
+) -> Result<f32> {
+    let scale_name = format!("{base}.weight_scale");
+    let Some(shard_file) = tensor_map.get(&scale_name) else {
+        return Ok(1.0);
+    };
+    let file = shards
+        .get(shard_file)
+        .ok_or_else(|| Error::invalid("missing PLE weight_scale shard"))?;
+    let header = file
+        .tensors()
+        .get(&scale_name)
+        .ok_or_else(|| Error::invalid("missing PLE weight_scale header"))?;
+    let raw = file.bytes(&scale_name, PLE_SCALE_BUDGET_BYTES)?;
+    let bytes = convert_float_bytes(raw, header.dtype)?;
+    if bytes.len() != size_of::<f32>() {
+        return Err(Error::invalid("invalid PLE weight_scale tensor"));
     }
-    if let Some(prefix) = name.strip_suffix("output_hc.down.weight") {
-        return Some(format!(
-            "{prefix}hyper_connection_mixer.input_mix_weight_down.weight"
-        ));
+    let value = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if !value.is_finite() {
+        return Err(Error::invalid("invalid PLE weight_scale tensor"));
     }
-    if let Some(prefix) = name.strip_suffix("output_hc.up.weight") {
-        return Some(format!(
-            "{prefix}hyper_connection_mixer.input_mix_weight_up.weight"
-        ));
-    }
-    for (canonical, hf) in LAYER_ALIASES {
-        if let Some(prefix) = name.strip_suffix(canonical) {
-            return Some(format!("{prefix}{hf}"));
-        }
-    }
-    None
+    Ok(value)
 }
 
 fn resolve_ple_layer(

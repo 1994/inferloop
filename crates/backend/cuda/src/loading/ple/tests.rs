@@ -77,7 +77,7 @@ fn gather_prev_collects_oldest_first_across_history_prior_and_chunk() {
 mod gpu {
     use super::super::{PLE_INACTIVE_ROW, PleResidency, PleUploader};
     use crate::device::CudaDevice;
-    use crate::resident::capture_hyper_connection::MAX_PLE_STAGING_ROWS;
+    use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
     use infer_cuda_kernels::contract::{PleGatherFormat, PleGatherPlan};
     use infer_cuda_kernels::runtime::Allocation;
     use infer_format::{GgufType, dequantize};
@@ -130,7 +130,7 @@ mod gpu {
         let graph = device
             .runtime()
             .capture(|recording| {
-                kernels.hyper_connection.ple_gather(
+                kernels.ple.ple_gather(
                     recording,
                     dev_out.buffer(),
                     dev_indices.buffer(),
@@ -292,6 +292,7 @@ mod gpu {
     }
 
     #[test]
+    #[ignore = "requires a CUDA device"]
     fn device_ple_gather_matches_reference_across_all_formats() {
         let device = CudaDevice::new(0).unwrap();
         let indices = [4, 0, PLE_INACTIVE_ROW, 5, 7];
@@ -304,6 +305,7 @@ mod gpu {
     }
 
     #[test]
+    #[ignore = "requires a CUDA device"]
     fn ple_uploader_uses_device_residency_for_small_table_and_matches_host_lookup() {
         let device = CudaDevice::new(0).unwrap();
         let profile = device.profile().unwrap().clone();

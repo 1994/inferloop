@@ -1,7 +1,7 @@
 //! Per-layer n-gram embedding table (Engram / PLE), supporting both host-mmap lookups and
 //! streaming raw chunks for automatic VRAM-resident device gather when GPU memory permits.
 //!
-//! Qwen4's PLE embedding table holds ~160M rows (~11.5–41 GB) while each token reads only
+//! A PLE embedding table can hold ~160M rows (~11.5–41 GB) while each token reads only
 //! `n_heads` rows (~16 × 128 values = 8 KiB). Keeping the table memory-mapped on the host avoids
 //! consuming GPU VRAM on tight-VRAM GPUs, while exposing the raw backing lets CUDA upload the
 //! table directly into VRAM when the device budget covers it alongside backbone weights and KV.

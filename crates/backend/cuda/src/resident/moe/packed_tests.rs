@@ -888,6 +888,7 @@ fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires a CUDA device"]
 fn nvfp4_fused_swiglu_and_down_combine_match_reference() -> Result<()> {
     let device = CudaDevice::new(0)?;
     for input in [512usize, 640usize] {

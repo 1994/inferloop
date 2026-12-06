@@ -376,9 +376,10 @@ impl Capture<'_> {
             | TensorOp::StreamBroadcast { .. }
             | TensorOp::GroupedRmsNorm { .. }
             | TensorOp::StreamGateMean { .. }
-            | TensorOp::StreamScatterAdd { .. }
-            | TensorOp::PleEmbed { .. }
-            | TensorOp::PleGate { .. } => self.record_hyper_connection(node, output)?,
+            | TensorOp::StreamScatterAdd { .. } => self.record_hyper_connection(node, output)?,
+            TensorOp::PleEmbed { .. } | TensorOp::PleGate { .. } => {
+                self.record_ple(node, output)?;
+            }
             TensorOp::GeluTanh => {
                 return Err(Error::unsupported(
                     "encoder-only operator is executed by the bidirectional CUDA encoder path",

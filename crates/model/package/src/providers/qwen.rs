@@ -293,9 +293,11 @@ impl QwenProvider {
                 low_rank: text.hc_lowrank,
                 fused_down_inject: text.fused_down_inject,
                 fused_linear_projections: text.fused_linear_projections,
-                ple: text.ple,
                 sparse_attention_budget: text.indexer_budget,
             }));
+        }
+        if let Some(ple) = text.ple {
+            spec = spec.with_ple(ple);
         }
         spec = if is_embedding_variant(config.architectures.as_deref().unwrap_or(&[])) {
             spec.with_embedding(None, Pooling::Last)

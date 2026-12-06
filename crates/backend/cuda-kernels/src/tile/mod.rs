@@ -15,6 +15,7 @@ use infer_core::{Error, ErrorCode, Result};
 use mlp::TileMlp;
 use moe::TileMoe;
 use norm::TileNorm;
+use ple::TilePle;
 use projection::TileProjection;
 use recurrent::{TileRecurrent, TileRecurrentPool};
 use rope::TileRope;
@@ -35,6 +36,7 @@ pub mod mlp;
 pub mod moe;
 pub mod norm;
 pub mod ops;
+mod ple;
 pub mod projection;
 pub mod recurrent;
 pub mod rope;
@@ -63,6 +65,7 @@ pub fn kernels(ordinal: usize) -> Kernels {
         block_residual: Box::new(TileBlockResidual::new(ordinal)),
         encoder: Box::new(TileEncoder::new(ordinal)),
         hyper_connection: Box::new(TileHyperConnection::new(ordinal)),
+        ple: Box::new(TilePle::new(ordinal)),
     }
 }
 

@@ -527,29 +527,26 @@ impl LoadedModel {
         let requirements = package.imported.requirements.clone();
         let vision = bind_vision_phase(&device, &mut package, options.vision)?;
         let imported = package.imported.clone();
-        let ple = match (&package.imported.model.topology, package.ple_table.take()) {
-            (Some(Topology::HyperConnection(hc)), Some(table)) => match &hc.ple {
-                Some(spec) => {
-                    let staging = weights
-                        .ple_staging
-                        .as_ref()
-                        .ok_or_else(|| Error::invariant("PLE staging allocation missing"))?;
-                    Some(Mutex::new(PleUploader::new(
-                        &device,
-                        &profile,
-                        spec.clone(),
-                        table,
-                        staging,
-                    )?))
-                }
-                None => None,
-            },
-            (Some(Topology::HyperConnection(hc)), None) if hc.ple.is_some() => {
+        let ple = match (&package.imported.model.ple, package.ple_table.take()) {
+            (Some(spec), Some(table)) => {
+                let staging = weights
+                    .ple_staging
+                    .as_ref()
+                    .ok_or_else(|| Error::invariant("PLE staging allocation missing"))?;
+                Some(Mutex::new(PleUploader::new(
+                    &device,
+                    &profile,
+                    spec.clone(),
+                    table,
+                    staging,
+                )?))
+            }
+            (Some(_), None) => {
                 return Err(Error::invalid(
-                    "Qwen4 PLE topology requires host-resident per_layer_token_embd table",
+                    "PLE capability requires a loaded per-layer embedding table",
                 ));
             }
-            _ => None,
+            (None, _) => None,
         };
         let loaded = Self {
             device,

@@ -1,4 +1,4 @@
-//! Automatic VRAM-first / host-mmap-fallback residency and staging for Qwen4 Engram/PLE tables.
+//! Automatic VRAM-first / host-mmap-fallback residency and staging for Engram/PLE tables.
 //!
 //! When the device has enough free VRAM after loading backbone weights to keep the raw PLE table
 //! alongside KV cache, activation arena, and graph headroom, the table is streamed into VRAM in
@@ -7,7 +7,7 @@
 //! PLE table), residency falls back automatically to host `mmap` with pinned F32 row staging.
 use crate::constants::{GIB, MAX_VERIFICATION_WIDTH, MIB, PREFILL_LANES};
 use crate::device::{CudaDevice, DeviceProfile, PinnedUpload};
-use crate::resident::capture_hyper_connection::MAX_PLE_STAGING_ROWS;
+use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{PleGatherFormat, PleGatherPlan};
 use infer_cuda_kernels::runtime::{Allocation, Graph};
@@ -474,7 +474,7 @@ fn capture_gather_buckets(
             scale: table.scale(),
         };
         let graph = device.runtime().capture(|recording| {
-            kernels.hyper_connection.ple_gather(
+            kernels.ple.ple_gather(
                 recording,
                 staging.buffer(),
                 indices_dev.buffer(),

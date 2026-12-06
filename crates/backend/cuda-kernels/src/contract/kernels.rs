@@ -5,6 +5,7 @@ use super::block_residual::BlockResidual;
 use super::draft::Draft;
 use super::encoder::Encoder;
 use super::hyper_connection::HyperConnectionOps;
+use super::ple::PleOps;
 use super::vision::Vision;
 use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8};
 use crate::contract::grouped_int::{
@@ -1406,6 +1407,7 @@ pub struct Kernels {
     pub block_residual: Box<dyn BlockResidual>,
     pub encoder: Box<dyn Encoder>,
     pub hyper_connection: Box<dyn HyperConnectionOps>,
+    pub ple: Box<dyn PleOps>,
 }
 
 /// What a family method a kernel source does not provide returns.

@@ -137,7 +137,7 @@ fn synthesized_config_imports_and_lowers_hyper_connection_graph() {
     assert_eq!(hc.streams, 4);
     assert_eq!(hc.low_rank, 16);
     assert_eq!(hc.sparse_attention_budget, Some(2048));
-    let ple = hc.ple.as_ref().expect("PLE config");
+    let ple = imported.model.ple.as_ref().expect("PLE config");
     assert_eq!(ple.layer, 1);
     assert_eq!(ple.width(), 32);
     let graph = provider.graph(&imported.model).unwrap();

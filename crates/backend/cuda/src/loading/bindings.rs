@@ -7,7 +7,7 @@ use crate::constants::GIB;
 use crate::constants::MAX_PREFILL_LANES;
 use crate::device::DeviceProfile;
 use crate::mlp::ProjectionWeight;
-use crate::resident::capture_hyper_connection::MAX_PLE_STAGING_ROWS;
+use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
 use crate::resident::narrow_kv::NarrowElement;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::tuning::select_tiling;
