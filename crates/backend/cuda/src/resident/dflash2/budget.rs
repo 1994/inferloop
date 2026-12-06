@@ -1,7 +1,11 @@
 //! Device tensors retained by the draft engine, before any graph is captured.
 use super::weights::Geometry;
-use super::{KEY_TILE, PROMPT_ROWS, ROW_FIELDS, ROW_TILE, SLOT_FIELDS, TOP_BLOCK, split_plan};
+use super::{
+    DRAFT_MMA_SPLIT_SCRATCH_WIDTH, KEY_TILE, PROMPT_ROWS, ROW_FIELDS, ROW_TILE, SLOT_FIELDS,
+    TOP_BLOCK, split_plan,
+};
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::MAX_DENSE_SEGMENT_ROWS;
 use std::collections::BTreeSet;
 
 /// K, V, normalized K and rotated K retained by ingestion and proposal.
@@ -30,17 +34,24 @@ fn buffers(shapes: impl IntoIterator<Item = Vec<usize>>) -> Result<u64> {
     })
 }
 
-/// Prompt/verified ingestion: metadata, normalized features and four KV projection buffers.
+/// Prompt/verified ingestion: metadata, normalized features, four KV projection buffers, and
+/// optional BF16 MMA Split-K scratch for narrow batches (`2..=MAX_DENSE_SEGMENT_ROWS`).
 pub(super) fn ingest_bytes(g: &Geometry, rows: usize) -> Result<u64> {
     let kv = g
         .kv_heads
         .checked_mul(g.head_dim)
         .ok_or_else(|| Error::invalid("DFlash2 KV width overflow"))?;
-    buffers([
+    let mut total = buffers([
         vec![2, rows],
         vec![rows, g.hidden],
         vec![KV_BUFFERS, rows, kv],
-    ])
+    ])?;
+    if (2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows) {
+        total = total
+            .checked_add(buffers([vec![rows, DRAFT_MMA_SPLIT_SCRATCH_WIDTH]])?)
+            .ok_or_else(|| Error::invalid("DFlash2 MMA scratch overflow"))?;
+    }
+    Ok(total)
 }
 
 /// Rings plus prompt ingestion, charged once before request admission.
@@ -107,6 +118,11 @@ pub(super) fn propose_bytes(g: &Geometry, slots: usize, multiprocessors: usize) 
                 .checked_add(buffers([vec![splits, ROW_TILE, n]])?)
                 .ok_or_else(|| Error::invalid("DFlash2 partial size overflow"))?;
         }
+    }
+    if (2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows) {
+        bytes = bytes
+            .checked_add(buffers([vec![rows, DRAFT_MMA_SPLIT_SCRATCH_WIDTH]])?)
+            .ok_or_else(|| Error::invalid("DFlash2 MMA scratch overflow"))?;
     }
     Ok(bytes)
 }

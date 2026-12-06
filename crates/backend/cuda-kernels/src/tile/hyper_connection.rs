@@ -28,13 +28,16 @@ const MAX_ROW_THREADS: u32 = 1024;
 /// Vector lane width for `float4` elementwise hyper-connection kernels.
 const VEC4: usize = 4;
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 16] = [
+const ENTRIES: [&str; 19] = [
     "hc_scale_const",
     "hc_stream_broadcast",
     "hc_grouped_rms_norm",
     "hc_stream_gate_mean",
     "hc_stream_scatter_add",
     "hc_scale_split_silu",
+    "hc_scale_pair_silu",
+    "hc_gated_rms_norm_sigmoid",
+    "hc_sigmoid_mul",
     "hc_gated_add_scatter",
     "ple_gate",
     "ple_dilated_conv_lanes",
@@ -411,6 +414,126 @@ impl HyperConnectionOps for TileHyperConnection {
                 Argument::I32(idx(rows)?),
                 Argument::I32(idx(total_width)?),
                 Argument::I32(idx(split_a)?),
+            ],
+        )
+    }
+
+    fn scale_pair_silu(
+        &self,
+        recording: &Recording<'_>,
+        out_a: Buffer<'_, f32>,
+        out_b: Buffer<'_, f32>,
+        x_a: Buffer<'_, f32>,
+        x_b: Buffer<'_, f32>,
+        scale: f32,
+        rows: usize,
+        width_a: usize,
+        width_b: usize,
+    ) -> Result<()> {
+        if out_a.len() != rows * width_a
+            || x_a.len() != rows * width_a
+            || out_b.len() != rows * width_b
+            || x_b.len() != rows * width_b
+        {
+            return Err(Error::invalid("scale_pair_silu buffer lengths disagree"));
+        }
+        recording.retain(out_a);
+        recording.retain(out_b);
+        recording.retain(x_a);
+        recording.retain(x_b);
+        let total = rows * (width_a + width_b);
+        self.record(
+            recording,
+            "hc_scale_pair_silu",
+            grid(total, THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(out_a),
+                Argument::buffer(out_b),
+                Argument::buffer(x_a),
+                Argument::buffer(x_b),
+                Argument::F32(scale),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(width_a)?),
+                Argument::I32(idx(width_b)?),
+            ],
+        )
+    }
+
+    fn gated_rms_norm_sigmoid(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        weight: Buffer<'_, f32>,
+        gate: Buffer<'_, f32>,
+        shape: StreamShape,
+        epsilon: f32,
+    ) -> Result<()> {
+        let StreamShape {
+            rows,
+            streams: heads,
+            width: head_dim,
+        } = shape;
+        let total = rows * heads * head_dim;
+        if out.len() != total || x.len() != total || gate.len() != total || weight.len() != head_dim
+        {
+            return Err(Error::invalid(
+                "gated_rms_norm_sigmoid buffer lengths disagree",
+            ));
+        }
+        recording.retain(out);
+        recording.retain(x);
+        recording.retain(weight);
+        recording.retain(gate);
+        let threads = if head_dim.is_multiple_of(VEC4) {
+            row_threads(head_dim / VEC4)
+        } else {
+            row_threads(head_dim)
+        };
+        self.record(
+            recording,
+            "hc_gated_rms_norm_sigmoid",
+            grid(rows * heads, 1)?,
+            threads,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::buffer(weight),
+                Argument::buffer(gate),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(heads)?),
+                Argument::I32(idx(head_dim)?),
+                Argument::F32(epsilon),
+            ],
+        )
+    }
+
+    fn sigmoid_mul(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        gate: Buffer<'_, f32>,
+    ) -> Result<()> {
+        let n = out.len();
+        if x.len() != n || gate.len() != n {
+            return Err(Error::invalid("sigmoid_mul buffer lengths disagree"));
+        }
+        recording.retain(out);
+        recording.retain(x);
+        recording.retain(gate);
+        let work = if n.is_multiple_of(VEC4) { n / VEC4 } else { n };
+        self.record(
+            recording,
+            "hc_sigmoid_mul",
+            grid(work, THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::buffer(gate),
+                Argument::I32(idx(n)?),
             ],
         )
     }

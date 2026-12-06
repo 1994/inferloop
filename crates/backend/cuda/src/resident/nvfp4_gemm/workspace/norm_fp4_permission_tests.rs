@@ -33,6 +33,7 @@ fn workspace(device: &CudaDevice) -> Workspace {
         vendor_fp8,
         vendor_fp4,
         vendor_diagnostic: false,
+        dense_split_scratch: None,
     }
 }
 

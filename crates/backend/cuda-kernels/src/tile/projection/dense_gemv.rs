@@ -9,9 +9,11 @@
     unsafe_code,
     reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
 )]
-use crate::contract::buffer::Owner;
+use crate::contract::buffer::{Bf16, Buffer, Owner};
 use crate::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntLayout};
-use crate::contract::kernels::{DenseSegment, MAX_DENSE_SEGMENTS, SegmentInput, SegmentWeight};
+use crate::contract::kernels::{
+    DenseSegment, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, SegmentInput, SegmentWeight,
+};
 use crate::contract::recording::{Foreign, Recording};
 use crate::tile::backend_error;
 use crate::tile::runtime::{Argument, KernelLaunch};
@@ -32,10 +34,14 @@ const PTX_SM90: &str = include_str!("../../../../cuda/kernels/dense-gemv/dense-g
 /// Portable SM80+ PTX without programmatic dependent launch (Ampere and Ada).
 const PTX_PORTABLE: &str =
     include_str!("../../../../cuda/kernels/dense-gemv-portable/dense-gemv-sm80.ptx");
-/// Threads of one CTA: four warps.
+/// Threads of one CTA for splits 1, 2 and 4: four warps.
 const THREADS: u32 = 128;
-/// Warps of one CTA.
+/// Threads of one split-8 CTA: eight warps per narrow output row.
+const THREADS_S8: u32 = 256;
+/// Warps of one 128-thread CTA.
 const WARPS: usize = 4;
+/// Lanes in one CUDA warp.
+const WARP_WIDTH: usize = 32;
 /// BF16 values of one 16-byte weight load; `columns` must be a multiple.
 const VECTOR: usize = 8;
 /// Alignment of the input and of every weight row the kernel reads as 16-byte vectors.
@@ -46,17 +52,72 @@ const INPUT_ARGUMENTS: usize = 5;
 const INPUT_VECTORS: usize = 2;
 /// Entry parameters after the input: its columns, the segment count and the code zero point.
 const LEADING_ARGUMENTS: usize = 3;
+/// Leading arguments of multi-row BF16 launches (`x`, `batch_rows`, `columns`, `segments`).
+const ROWS_LEADING_ARGUMENTS: usize = 4;
 /// Entry parameters per segment slot: its storage, weight, factors, output and rows.
 const SEGMENT_ARGUMENTS: usize = 5;
+/// Multi-row BF16 parameters per segment slot: weight, output and rows.
+const ROWS_SEGMENT_ARGUMENTS: usize = 3;
 /// Storage codes of the entry: BF16 values and byte codes (the kernel's `BF16` and `CODED`).
 const BF16_STORAGE: i32 = 0;
 const CODED_STORAGE: i32 = 1;
-/// Warps sharing one output row, in the order a launch prefers them.
+/// Warps sharing one output row for 128-thread launches, in the order a launch prefers them.
 const SPLITS: [usize; 3] = [1, 2, 4];
+/// Warps sharing one BF16 output row across 128- and 256-thread launches.
+const BF16_SPLITS: [usize; 4] = [1, 2, 4, 8];
+/// Split-4 warp count per row.
+const SPLIT_4: usize = 4;
+/// Split-8 warp count per narrow row (256-thread CTA).
+const SPLIT_8: usize = 8;
+/// Minimum reduction width where every lane of a split-8 CTA executes at least one 16-byte load.
+const MIN_SPLIT_8_COLUMNS: usize = SPLIT_8 * WARP_WIDTH * VECTOR;
+/// Upper row count of the 8-row accumulator multi-row specialization.
+const ROWS_BUCKET_8: usize = 8;
+/// Output rows handled by one BF16 MMA CTA (`m16n8k16`).
+const MMA_M: usize = 16;
+/// K columns processed per CTA iteration of the 4-warp BF16 MMA kernel (`4 * 16`).
+const MMA_K_STEP: usize = 64;
+/// Minimum K iterations per Split-K partition so every split amortizes its epilogue.
+const MIN_MMA_SPLIT_STEPS: usize = 2;
+/// Candidate Split-K factors for narrow multi-row BF16 MMA launches, widest first.
+const MMA_SPLIT_K_CANDIDATES: [usize; 3] = [8, 4, 2];
+/// Leading arguments of `dense_mma_rows*_sk` (`scratch`, `split_k`, `total_n`).
+const MMA_SPLIT_LEADING_ARGUMENTS: usize = 3;
+/// Leading arguments of `dense_mma_reduce` (`scratch`, `batch_rows`, `split_k`, `total_n`, `segments`).
+const MMA_REDUCE_LEADING_ARGUMENTS: usize = 5;
+/// Per-segment arguments of `dense_mma_reduce` (`out`, `rows`).
+const MMA_REDUCE_SEGMENT_ARGUMENTS: usize = 2;
 /// CTAs per multiprocessor below which a launch splits rows across more warps: on RTX 5090 a
 /// 1024x2304 projection took 4.4 us in 256 one-warp CTAs and 4.0 us in 512 two-warp ones, while
 /// a 3072x2304 one took 9.7 us in 768 one-warp CTAs and 10.7 us in two-warp ones.
 const MIN_BLOCKS_PER_MULTIPROCESSOR: usize = 2;
+
+/// Kernel family within the `dense-gemv` PTX module.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EntryKind {
+    SingleBf16,
+    SingleCoded,
+    Rows8,
+    Rows16,
+}
+
+impl EntryKind {
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::SingleBf16 => "dense_gemv_",
+            Self::SingleCoded => "dense_gemv_coded_",
+            Self::Rows8 => "dense_gemv_rows8_",
+            Self::Rows16 => "dense_gemv_rows16_",
+        }
+    }
+
+    const fn splits(self) -> &'static [usize] {
+        match self {
+            Self::SingleCoded => &SPLITS,
+            Self::SingleBf16 | Self::Rows8 | Self::Rows16 => &BF16_SPLITS,
+        }
+    }
+}
 
 /// One loaded entry and the CTAs one wave of it holds on the whole device.
 struct Entry {
@@ -64,9 +125,22 @@ struct Entry {
     wave: usize,
 }
 
-/// The loaded entries of one device, by whether they read coded segments and by split.
+/// Standalone MMA and fused hyper-connection entries in the `dense-gemv` PTX module.
+struct ExtraEntries {
+    mma_rows8: Arc<Function>,
+    mma_rows16: Arc<Function>,
+    mma_rows8_sk: Arc<Function>,
+    mma_rows16_sk: Arc<Function>,
+    mma_reduce: Arc<Function>,
+    hc_up_gate: Arc<Function>,
+    mma_hc_up_gate_rows8: Arc<Function>,
+    mma_hc_up_gate_rows16: Arc<Function>,
+}
+
+/// The loaded entries of one device, keyed by kernel family and split.
 struct Entries {
-    functions: BTreeMap<(bool, usize), Entry>,
+    functions: BTreeMap<(EntryKind, usize), Entry>,
+    extra: ExtraEntries,
     multiprocessors: usize,
     pdl: bool,
 }
@@ -105,12 +179,17 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         unsafe { cuDeviceGetAttribute(value, MULTIPROCESSORS, device.cu_device()) }
     })?;
     let mut functions = BTreeMap::new();
-    for coded in [false, true] {
-        for split in SPLITS {
-            let kind = if coded { "coded_" } else { "" };
+    for kind in [
+        EntryKind::SingleBf16,
+        EntryKind::SingleCoded,
+        EntryKind::Rows8,
+        EntryKind::Rows16,
+    ] {
+        for &split in kind.splits() {
+            let threads = cta_threads(split);
             let function = Arc::new(
                 module
-                    .load_function(&format!("dense_gemv_{kind}s{split}"))
+                    .load_function(&format!("{}s{split}", kind.prefix()))
                     .map_err(backend_error)?,
             );
             // SAFETY: `function` belongs to the live module, which it keeps loaded.
@@ -122,17 +201,34 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
                     cuOccupancyMaxActiveBlocksPerMultiprocessor(
                         value,
                         handle,
-                        THREADS.cast_signed(),
+                        threads.cast_signed(),
                         0,
                     )
                 }
             })?;
             let wave = multiprocessors * resident.max(1);
-            functions.insert((coded, split), Entry { function, wave });
+            functions.insert((kind, split), Entry { function, wave });
         }
     }
+    let fetch = |name: &str| -> Result<Arc<Function>> {
+        module
+            .load_function(name)
+            .map(Arc::new)
+            .map_err(backend_error)
+    };
+    let extra = ExtraEntries {
+        mma_rows8: fetch("dense_mma_rows8")?,
+        mma_rows16: fetch("dense_mma_rows16")?,
+        mma_rows8_sk: fetch("dense_mma_rows8_sk")?,
+        mma_rows16_sk: fetch("dense_mma_rows16_sk")?,
+        mma_reduce: fetch("dense_mma_reduce")?,
+        hc_up_gate: fetch("dense_gemv_hc_up_gate")?,
+        mma_hc_up_gate_rows8: fetch("dense_mma_hc_up_gate_rows8")?,
+        mma_hc_up_gate_rows16: fetch("dense_mma_hc_up_gate_rows16")?,
+    };
     Ok(Some(Arc::new(Entries {
         functions,
+        extra,
         multiprocessors,
         pdl,
     })))
@@ -150,20 +246,41 @@ fn query(call: impl FnOnce(*mut i32) -> u32) -> Result<usize> {
     usize::try_from(value).map_err(|_| Error::invalid("negative dense GEMV device query"))
 }
 
+const fn cta_threads(split: usize) -> u32 {
+    if split == SPLIT_8 {
+        THREADS_S8
+    } else {
+        THREADS
+    }
+}
+
 /// CTAs of a launch over `units` (rows or tiles) per segment when `split` warps share each.
 fn blocks(units: &[usize], split: usize) -> usize {
-    let per_block = WARPS / split;
+    let per_block = if split == SPLIT_8 { 1 } else { WARPS / split };
     units.iter().map(|units| units.div_ceil(per_block)).sum()
 }
 
 /// The split of a launch over `units` warp units per segment, for the entries that read
 /// `coded` segments: the fewest warps per unit that offer every multiprocessor
 /// [`MIN_BLOCKS_PER_MULTIPROCESSOR`] CTAs, unless a launch just past one wave would leave its
-/// last wave mostly idle; then the split whose waves are fullest. No more warps share a unit
-/// than `columns` has 256-value strides: an Inkling 2 message-gate pair (2304 rows of 64
-/// columns) took 1.7 us in one-warp CTAs and 6 us in four-warp ones. On RTX 5090 an 8600x2304
-/// launch took 26.7 us in 2150 one-warp CTAs (1.05 waves) and 24.8 us in four-warp ones.
+/// last wave mostly idle; then the split whose waves are fullest. Narrow BF16 launches whose
+/// split-4 grid still under-fills the device promote to split-8 (256 threads/CTA) whenever
+/// `columns >= MIN_SPLIT_8_COLUMNS` so every lane issues at least one 16-byte load.
+///
+/// Multi-row BF16 launches reuse the `SingleBf16` wave table so `M = 1` and `M = 2..=16` choose
+/// the exact same split and produce bit-identical per-row F32 sums.
 fn split(entries: &Entries, coded: bool, units: &[usize], columns: usize) -> Result<usize> {
+    if !coded
+        && columns >= MIN_SPLIT_8_COLUMNS
+        && blocks(units, SPLIT_4) < entries.multiprocessors * MIN_BLOCKS_PER_MULTIPROCESSOR
+    {
+        return Ok(SPLIT_8);
+    }
+    let kind = if coded {
+        EntryKind::SingleCoded
+    } else {
+        EntryKind::SingleBf16
+    };
     let widest = (columns / GROUPED_INT_SPAN).max(1);
     let mut chosen = SPLITS[0];
     let mut best_fill = None;
@@ -171,7 +288,7 @@ fn split(entries: &Entries, coded: bool, units: &[usize], columns: usize) -> Res
         chosen = split;
         let wave = entries
             .functions
-            .get(&(coded, split))
+            .get(&(kind, split))
             .ok_or_else(|| Error::invariant("dense GEMV entry missing from its module"))?
             .wave;
         let blocks = blocks(units, split);
@@ -197,6 +314,7 @@ fn split(entries: &Entries, coded: bool, units: &[usize], columns: usize) -> Res
 struct Launch {
     function: Arc<Function>,
     grid: u32,
+    threads: u32,
     arguments: Vec<Argument>,
     dependent: bool,
 }
@@ -210,7 +328,7 @@ impl Foreign for Launch {
                 self.function,
                 stream as usize,
                 self.grid,
-                THREADS,
+                self.threads,
                 self.arguments,
             )
         };
@@ -349,10 +467,15 @@ pub(super) fn project(
     };
     let units: Vec<usize> = operands.iter().map(|operand| operand.units).collect();
     let coded = zero.is_some();
+    let kind = if coded {
+        EntryKind::SingleCoded
+    } else {
+        EntryKind::SingleBf16
+    };
     let split = split(&entries, coded, &units, columns)?;
     let function = &entries
         .functions
-        .get(&(coded, split))
+        .get(&(kind, split))
         .ok_or_else(|| Error::invariant("dense GEMV entry missing from its module"))?
         .function;
     let grid =
@@ -403,10 +526,419 @@ pub(super) fn project(
         Launch {
             function: Arc::clone(function),
             grid,
+            threads: cta_threads(split),
             arguments,
             dependent: entries.pdl,
         },
         keep,
+    )?;
+    Ok(true)
+}
+
+/// Select deterministic Split-K factor for multi-row BF16 MMA from hardware SM count and scratch.
+fn mma_split_k(
+    multiprocessors: usize,
+    n_tiles: usize,
+    total_n: usize,
+    rows: usize,
+    columns: usize,
+    scratch: Option<Buffer<'_, f32>>,
+) -> usize {
+    let Some(scratch) = scratch else {
+        return 1;
+    };
+    let target_ctas = multiprocessors * MIN_BLOCKS_PER_MULTIPROCESSOR;
+    if n_tiles >= target_ctas {
+        return 1;
+    }
+    let k_steps = columns / MMA_K_STEP;
+    for split_k in MMA_SPLIT_K_CANDIDATES {
+        let enough_k = k_steps >= split_k * MIN_MMA_SPLIT_STEPS;
+        let needs_split = n_tiles * (split_k / 2) < target_ctas;
+        let fits_scratch = split_k
+            .checked_mul(rows)
+            .and_then(|v| v.checked_mul(total_n))
+            .is_some_and(|needed| needed <= scratch.len());
+        if enough_k && needs_split && fits_scratch {
+            return split_k;
+        }
+    }
+    1
+}
+
+/// Record the two-launch deterministic Split-K BF16 MMA + reduce pair.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Binds split-K MMA launch and deterministic reduce launch over checked operands"
+)]
+fn record_mma_split_k(
+    entries: &Entries,
+    recording: &Recording<'_>,
+    rows: usize,
+    n_tiles: usize,
+    split_k: usize,
+    total_n: usize,
+    segments: &[DenseSegment<'_>],
+    units: &[usize],
+    base_args: Vec<Argument>,
+    scratch: Buffer<'_, f32>,
+) -> Result<bool> {
+    let index =
+        |value: usize| i32::try_from(value).map_err(|_| Error::invalid("dense GEMV extent"));
+    recording.retain(scratch);
+    let mma_fn = if rows <= ROWS_BUCKET_8 {
+        &entries.extra.mma_rows8_sk
+    } else {
+        &entries.extra.mma_rows16_sk
+    };
+    let mut mma_args = Vec::with_capacity(MMA_SPLIT_LEADING_ARGUMENTS + base_args.len());
+    mma_args.extend([
+        Argument::buffer(scratch),
+        Argument::I32(index(split_k)?),
+        Argument::I32(index(total_n)?),
+    ]);
+    mma_args.extend(base_args);
+    let mma_grid = u32::try_from(
+        n_tiles
+            .checked_mul(split_k)
+            .ok_or_else(|| Error::invalid("dense MMA split grid overflow"))?,
+    )
+    .map_err(|_| Error::invalid("dense MMA split grid"))?;
+    recording.foreign(
+        Launch {
+            function: Arc::clone(mma_fn),
+            grid: mma_grid,
+            threads: THREADS,
+            arguments: mma_args,
+            dependent: entries.pdl,
+        },
+        vec![Arc::clone(mma_fn) as Owner],
+    )?;
+    let reduce_fn = &entries.extra.mma_reduce;
+    let mut reduce_args = Vec::with_capacity(
+        MMA_REDUCE_LEADING_ARGUMENTS + MMA_REDUCE_SEGMENT_ARGUMENTS * MAX_DENSE_SEGMENTS,
+    );
+    reduce_args.extend([
+        Argument::buffer(scratch),
+        Argument::I32(index(rows)?),
+        Argument::I32(index(split_k)?),
+        Argument::I32(index(total_n)?),
+        Argument::I32(index(segments.len())?),
+    ]);
+    reduce_args
+        .extend((0..MAX_DENSE_SEGMENTS).map(|s| {
+            Argument::Address(segments.get(s).map_or(0, |segment| segment.out.address()))
+        }));
+    for s in 0..MAX_DENSE_SEGMENTS {
+        reduce_args.push(Argument::I32(index(units.get(s).copied().unwrap_or(0))?));
+    }
+    let reduce_grid = u32::try_from((rows * total_n).div_ceil(THREADS as usize))
+        .map_err(|_| Error::invalid("dense MMA reduce grid"))?;
+    recording.foreign(
+        Launch {
+            function: Arc::clone(reduce_fn),
+            grid: reduce_grid,
+            threads: THREADS,
+            arguments: reduce_args,
+            dependent: entries.pdl,
+        },
+        vec![Arc::clone(reduce_fn) as Owner],
+    )?;
+    Ok(true)
+}
+
+/// Record the BF16 MMA multi-segment path (optionally split across K with deterministic reduce).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Records MMA projection and optional Split-K reduction over checked segment operands"
+)]
+fn record_mma_rows(
+    entries: &Entries,
+    recording: &Recording<'_>,
+    rows: usize,
+    columns: usize,
+    x: Buffer<'_, f32>,
+    segments: &[DenseSegment<'_>],
+    weights: &[Buffer<'_, Bf16>],
+    units: &[usize],
+    scratch: Option<Buffer<'_, f32>>,
+) -> Result<bool> {
+    let index =
+        |value: usize| i32::try_from(value).map_err(|_| Error::invalid("dense GEMV extent"));
+    let n_tiles: usize = units.iter().map(|n| n.div_ceil(MMA_M)).sum();
+    let total_n: usize = units.iter().sum();
+    let split_k = mma_split_k(
+        entries.multiprocessors,
+        n_tiles,
+        total_n,
+        rows,
+        columns,
+        scratch,
+    );
+    let mut base_args =
+        Vec::with_capacity(ROWS_LEADING_ARGUMENTS + ROWS_SEGMENT_ARGUMENTS * MAX_DENSE_SEGMENTS);
+    base_args.extend([
+        Argument::buffer(x),
+        Argument::I32(index(rows)?),
+        Argument::I32(index(columns)?),
+        Argument::I32(index(segments.len())?),
+    ]);
+    base_args.extend(
+        (0..MAX_DENSE_SEGMENTS)
+            .map(|s| Argument::Address(weights.get(s).map_or(0, |weight| weight.address()))),
+    );
+    base_args
+        .extend((0..MAX_DENSE_SEGMENTS).map(|s| {
+            Argument::Address(segments.get(s).map_or(0, |segment| segment.out.address()))
+        }));
+    for s in 0..MAX_DENSE_SEGMENTS {
+        base_args.push(Argument::I32(index(units.get(s).copied().unwrap_or(0))?));
+    }
+    recording.retain(x);
+    for (segment, weight) in segments.iter().zip(weights) {
+        recording.retain(*weight);
+        recording.retain(segment.out);
+    }
+    if split_k == 1 {
+        let function = if rows <= ROWS_BUCKET_8 {
+            &entries.extra.mma_rows8
+        } else {
+            &entries.extra.mma_rows16
+        };
+        let grid = u32::try_from(n_tiles).map_err(|_| Error::invalid("dense MMA grid"))?;
+        recording.foreign(
+            Launch {
+                function: Arc::clone(function),
+                grid,
+                threads: THREADS,
+                arguments: base_args,
+                dependent: entries.pdl,
+            },
+            vec![Arc::clone(function) as Owner],
+        )?;
+        return Ok(true);
+    }
+    let Some(scratch) = scratch else {
+        return Err(Error::invariant("MMA split-K selected without scratch"));
+    };
+    record_mma_split_k(
+        entries, recording, rows, n_tiles, split_k, total_n, segments, units, base_args, scratch,
+    )
+}
+
+/// Record a multi-row BF16 projection of `[rows, columns]` (`2 <= rows <= MAX_DENSE_SEGMENT_ROWS`)
+/// by up to [`MAX_DENSE_SEGMENTS`] weights in one launch (or two with deterministic Split-K).
+///
+/// # Errors
+/// Rejects out-of-range row or segment counts, non-BF16 segments, mismatched extents, or extents
+/// exceeding `i32`.
+pub(super) fn project_rows(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    rows: usize,
+    x: Buffer<'_, f32>,
+    segments: &[DenseSegment<'_>],
+    scratch: Option<Buffer<'_, f32>>,
+) -> Result<bool> {
+    if !(2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows)
+        || segments.is_empty()
+        || segments.len() > MAX_DENSE_SEGMENTS
+    {
+        return Err(Error::invalid("multi-row dense GEMV extents"));
+    }
+    if !x.len().is_multiple_of(rows) {
+        return Err(Error::invalid("multi-row dense GEMV input"));
+    }
+    let columns = x.len() / rows;
+    if columns == 0 || !columns.is_multiple_of(VECTOR) {
+        return Err(Error::invalid("multi-row dense GEMV columns"));
+    }
+    let index =
+        |value: usize| i32::try_from(value).map_err(|_| Error::invalid("dense GEMV extent"));
+    let mut weights = Vec::with_capacity(segments.len());
+    let mut units = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let SegmentWeight::Bf16(weight) = segment.weight else {
+            return Err(Error::invalid("multi-row dense GEMV requires BF16 weights"));
+        };
+        if !segment.out.len().is_multiple_of(rows) {
+            return Err(Error::invalid("multi-row dense GEMV output"));
+        }
+        let outputs = segment.out.len() / rows;
+        if outputs == 0 || outputs.checked_mul(columns) != Some(weight.len()) {
+            return Err(Error::invalid("multi-row dense GEMV segment extents"));
+        }
+        index(outputs)?;
+        weights.push(weight);
+        units.push(outputs);
+    }
+    let aligned = x.address().is_multiple_of(VECTOR_BYTES)
+        && weights
+            .iter()
+            .all(|weight| weight.address().is_multiple_of(VECTOR_BYTES));
+    if !aligned {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    if columns.is_multiple_of(MMA_K_STEP) {
+        return record_mma_rows(
+            &entries, recording, rows, columns, x, segments, &weights, &units, scratch,
+        );
+    }
+    let kind = if rows <= ROWS_BUCKET_8 {
+        EntryKind::Rows8
+    } else {
+        EntryKind::Rows16
+    };
+    let split = split(&entries, false, &units, columns)?;
+    let function = &entries
+        .functions
+        .get(&(kind, split))
+        .ok_or_else(|| Error::invariant("multi-row dense GEMV entry missing from its module"))?
+        .function;
+    let grid =
+        u32::try_from(blocks(&units, split)).map_err(|_| Error::invalid("dense GEMV grid"))?;
+    let mut arguments =
+        Vec::with_capacity(ROWS_LEADING_ARGUMENTS + ROWS_SEGMENT_ARGUMENTS * MAX_DENSE_SEGMENTS);
+    arguments.extend([
+        Argument::buffer(x),
+        Argument::I32(index(rows)?),
+        Argument::I32(index(columns)?),
+        Argument::I32(index(segments.len())?),
+    ]);
+    arguments.extend(
+        (0..MAX_DENSE_SEGMENTS)
+            .map(|s| Argument::Address(weights.get(s).map_or(0, |weight| weight.address()))),
+    );
+    arguments
+        .extend((0..MAX_DENSE_SEGMENTS).map(|s| {
+            Argument::Address(segments.get(s).map_or(0, |segment| segment.out.address()))
+        }));
+    for s in 0..MAX_DENSE_SEGMENTS {
+        arguments.push(Argument::I32(index(units.get(s).copied().unwrap_or(0))?));
+    }
+    recording.retain(x);
+    for (segment, weight) in segments.iter().zip(weights) {
+        recording.retain(weight);
+        recording.retain(segment.out);
+    }
+    let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid,
+            threads: cta_threads(split),
+            arguments,
+            dependent: entries.pdl,
+        },
+        keep,
+    )?;
+    Ok(true)
+}
+
+/// Record fused hyper-connection `up` BF16 projection + `stream_gate_mean` for `1..=16` rows.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fused projection + gate binds output, low-rank input, weight, streams and geometry"
+)]
+pub(super) fn project_hc_up_gate(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    rows: usize,
+    out: Buffer<'_, f32>,
+    lo: Buffer<'_, f32>,
+    weight: Buffer<'_, Bf16>,
+    xn: Buffer<'_, f32>,
+    streams: usize,
+) -> Result<bool> {
+    if !(1..=MAX_DENSE_SEGMENT_ROWS).contains(&rows)
+        || streams == 0
+        || !out.len().is_multiple_of(rows)
+        || !lo.len().is_multiple_of(rows)
+    {
+        return Err(Error::invalid("fused hc up-gate extents"));
+    }
+    let hidden = out.len() / rows;
+    let columns = lo.len() / rows;
+    let expected_xn = rows
+        .checked_mul(streams)
+        .and_then(|v| v.checked_mul(hidden));
+    let expected_weight = streams
+        .checked_mul(hidden)
+        .and_then(|v| v.checked_mul(columns));
+    if hidden == 0
+        || columns == 0
+        || expected_xn != Some(xn.len())
+        || expected_weight != Some(weight.len())
+    {
+        return Err(Error::invalid("fused hc up-gate buffer lengths disagree"));
+    }
+    let required_div = if rows == 1 { VECTOR } else { MMA_K_STEP };
+    if !columns.is_multiple_of(required_div)
+        || !lo.address().is_multiple_of(VECTOR_BYTES)
+        || !weight.address().is_multiple_of(VECTOR_BYTES)
+    {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let index =
+        |value: usize| i32::try_from(value).map_err(|_| Error::invalid("fused hc up-gate extent"));
+    recording.retain(out);
+    recording.retain(lo);
+    recording.retain(weight);
+    recording.retain(xn);
+    let (function, grid, arguments) = if rows == 1 {
+        let grid =
+            u32::try_from(hidden.div_ceil(WARPS)).map_err(|_| Error::invalid("hc up-gate grid"))?;
+        (
+            &entries.extra.hc_up_gate,
+            grid,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(lo),
+                Argument::buffer(weight),
+                Argument::buffer(xn),
+                Argument::I32(index(hidden)?),
+                Argument::I32(index(columns)?),
+                Argument::I32(index(streams)?),
+            ],
+        )
+    } else {
+        let function = if rows <= ROWS_BUCKET_8 {
+            &entries.extra.mma_hc_up_gate_rows8
+        } else {
+            &entries.extra.mma_hc_up_gate_rows16
+        };
+        let grid =
+            u32::try_from(hidden.div_ceil(MMA_M)).map_err(|_| Error::invalid("hc up-gate grid"))?;
+        (
+            function,
+            grid,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(lo),
+                Argument::buffer(weight),
+                Argument::buffer(xn),
+                Argument::I32(index(rows)?),
+                Argument::I32(index(hidden)?),
+                Argument::I32(index(columns)?),
+                Argument::I32(index(streams)?),
+            ],
+        )
+    };
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid,
+            threads: THREADS,
+            arguments,
+            dependent: entries.pdl,
+        },
+        vec![Arc::clone(function) as Owner],
     )?;
     Ok(true)
 }

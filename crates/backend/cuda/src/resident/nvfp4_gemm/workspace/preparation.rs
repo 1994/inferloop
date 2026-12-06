@@ -17,7 +17,11 @@ use crate::tuning::{
     resident_gemm::{self, swiglu},
 };
 use infer_core::{Error, Result, TensorId};
+use infer_cuda_kernels::contract::MAX_DENSE_SEGMENT_ROWS;
 use infer_cuda_kernels::runtime::{f4e2m1fnx2, f8e4m3fn};
+
+/// Elements reserved for deterministic multi-row BF16 MMA Split-K partials (`8 * 16 * 4096` = 2 MiB).
+const DENSE_SPLIT_SCRATCH_ELEMENTS: usize = 8 * MAX_DENSE_SEGMENT_ROWS * 4096;
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 
 struct SwigluProjection {
@@ -53,6 +57,18 @@ impl Workspace {
         weights: &ProgramWeights,
         widths: &[usize],
     ) -> Result<()> {
+        if self.dense_split_scratch.is_none()
+            && widths
+                .iter()
+                .any(|&w| (2..=MAX_DENSE_SEGMENT_ROWS).contains(&w))
+            && weights
+                .projections
+                .values()
+                .any(|weight| weight.dense().is_some())
+        {
+            self.dense_split_scratch =
+                Some(device.tile().zeros::<f32>(DENSE_SPLIT_SCRATCH_ELEMENTS)?);
+        }
         let _probe_inputs = ProbeInputsScope::new(device)?;
         self.allocate_inputs(device, graph, weights, widths)?;
         let projections = self.live_projections(graph, weights, widths)?;

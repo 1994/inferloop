@@ -402,11 +402,23 @@ impl BatchBuilder<'_> {
             fusion: &mut no_fusion,
             mode,
         };
+        let up_gate = capture.record_hc_up_gate(self.graph, index)?;
+        if up_gate > 0 {
+            return Ok(up_gate);
+        }
+        let grouped = capture.record_dense_group(&self.graph.nodes[index..], self.graph.logits)?;
+        if grouped > 0 {
+            return Ok(grouped);
+        }
         let experts = capture.record_moe_fused_run(self.graph, index)?;
         if experts > 0 {
             return Ok(experts);
         }
-        capture.record_hc_fused_run(self.graph, index)
+        let hc = capture.record_hc_fused_run(self.graph, index)?;
+        if hc > 0 {
+            return Ok(hc);
+        }
+        capture.record_product_run(self.graph, index)
     }
 
     /// Record a per-lane row operation across every verification lane, checkpointing

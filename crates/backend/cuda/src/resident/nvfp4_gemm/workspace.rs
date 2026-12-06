@@ -74,6 +74,8 @@ pub struct Workspace {
     /// operand geometry but need different activation-scale extents, so geometry alone would let
     /// whichever projection is visited first decide the layout for the other.
     fp8: BTreeMap<Fp8Key, Fp8Buffers>,
+    /// Shared scratch for deterministic multi-row BF16 MMA Split-K partials (`[8, 16, 4096]`).
+    dense_split_scratch: Option<Allocation<f32>>,
 }
 
 impl Workspace {
@@ -224,6 +226,11 @@ impl Workspace {
         self.extend(device, graph, weights, &[width])
     }
 
+    /// Scratch buffer for deterministic multi-row BF16 MMA Split-K partials, when allocated.
+    pub(crate) fn dense_split_scratch(&self) -> Result<Option<Buffer<'_, f32>>> {
+        self.dense_split_scratch.as_ref().map(buffer).transpose()
+    }
+
     pub(crate) fn new(
         device: &CudaDevice,
         graph: &DataflowGraph,
@@ -247,6 +254,7 @@ impl Workspace {
             vendor_fp8,
             vendor_fp4,
             vendor_diagnostic: vendor_diagnostic_enabled(),
+            dense_split_scratch: None,
         };
         workspace.extend(device, graph, weights, widths)?;
         for &rows in widths {

@@ -324,3 +324,209 @@ fn check_normalized(
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn multi_row_shared_input_projections_match_reference() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let scratch = upload(&device, vec![0.0f32; 8 * 16 * 4096])?;
+    let cases: [(usize, &[usize]); 4] = [
+        (40, &[37, 5]),
+        (256, &[37, 5]),
+        (2048, &[256, 1, 512, 512]),
+        (8192, &[256, 4]),
+    ];
+    for (columns, rows_list) in cases {
+        for batch_rows in [2usize, 5, 8, 12, 16] {
+            check_multi_row(&device, batch_rows, columns, rows_list, Some(&scratch))?;
+            if columns == 8192 && batch_rows == 8 {
+                check_multi_row(&device, batch_rows, columns, rows_list, None)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_multi_row(
+    device: &CudaDevice,
+    batch_rows: usize,
+    columns: usize,
+    rows_list: &[usize],
+    scratch: Option<&Arc<Tensor<f32>>>,
+) -> Result<()> {
+    let kernels = device.kernels();
+    let x: Vec<f32> = (0..batch_rows * columns)
+        .map(|i| f32::from(u8::try_from((i * 13 + 7) % 31).unwrap_or(0)) / 15.0 - 1.0)
+        .collect();
+    let segments = rows_list
+        .iter()
+        .enumerate()
+        .map(|(seed, &rows)| bf16_segment(device, seed + 3, rows, columns))
+        .collect::<Result<Vec<_>>>()?;
+    let multi_outs = rows_list
+        .iter()
+        .map(|&rows| upload(device, vec![f32::NAN; batch_rows * rows]))
+        .collect::<Result<Vec<_>>>()?;
+    let xs = upload(device, x.clone())?;
+    let multi_graph = device.tile().capture(|scope| {
+        let launch = segments
+            .iter()
+            .zip(&multi_outs)
+            .map(|(segment, out)| {
+                let w = segment
+                    .bf16
+                    .as_ref()
+                    .ok_or_else(|| error("expected BF16"))?;
+                Ok(DenseSegment {
+                    weight: SegmentWeight::Bf16(buffer(w)?),
+                    out: buffer(out)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let scratch_buf = scratch.map(buffer).transpose()?;
+        if kernels
+            .projection
+            .dense_segments_rows(scope, batch_rows, buffer(&xs)?, &launch, scratch_buf)
+            .map_err(error)?
+        {
+            Ok(())
+        } else {
+            Err(error("device rejected dense_segments_rows"))
+        }
+    })?;
+    multi_graph
+        .launch()
+        .sync_on(device.stream())
+        .map_err(device_error)?;
+
+    let mma_path = columns.is_multiple_of(64);
+    for (s, (segment, multi_out)) in segments.iter().zip(&multi_outs).enumerate() {
+        let actual = device.read_borrowed(multi_out)?;
+        for m in 0..batch_rows {
+            let row_x = &x[m * columns..(m + 1) * columns];
+            let expected: Vec<f64> = segment
+                .values
+                .chunks(columns)
+                .map(|w_row| {
+                    w_row
+                        .iter()
+                        .zip(row_x)
+                        .map(|(&w, &xv)| {
+                            let xr = if mma_path {
+                                f64::from(bf16::from_f32(xv).to_f32())
+                            } else {
+                                f64::from(xv)
+                            };
+                            w * xr
+                        })
+                        .sum()
+                })
+                .collect();
+            let scale = expected.iter().fold(1.0f64, |peak, v| peak.max(v.abs()));
+            let slice = &actual[m * segment.rows..(m + 1) * segment.rows];
+            for (r, (&a, &e)) in slice.iter().zip(&expected).enumerate() {
+                if !a.is_finite() || (f64::from(a) - e).abs() > TOLERANCE * scale {
+                    return Err(Error::invariant(format!(
+                        "batch {batch_rows} cols {columns} row {m} seg {s} out {r}: {a} != {e}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn fused_hc_up_gate_matches_reference() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    for &(rows, hidden, columns, streams) in &[
+        (1usize, 2048usize, 256usize, 4usize),
+        (1, 130, 64, 4),
+        (8, 2048, 256, 4),
+        (12, 130, 128, 4),
+    ] {
+        check_hc_up_gate(&device, rows, hidden, columns, streams)?;
+    }
+    Ok(())
+}
+
+fn check_hc_up_gate(
+    device: &CudaDevice,
+    rows: usize,
+    hidden: usize,
+    columns: usize,
+    streams: usize,
+) -> Result<()> {
+    let kernels = device.kernels();
+    let lo: Vec<f32> = (0..rows * columns)
+        .map(|i| f32::from(u8::try_from((i * 19 + 5) % 29).unwrap_or(0)) / 14.0 - 1.0)
+        .collect();
+    let xn: Vec<f32> = (0..rows * streams * hidden)
+        .map(|i| f32::from(u8::try_from((i * 23 + 3) % 31).unwrap_or(0)) / 15.0 - 1.0)
+        .collect();
+    let seg = bf16_segment(device, 11, streams * hidden, columns)?;
+    let weight = seg.bf16.as_ref().ok_or_else(|| error("expected BF16"))?;
+    let lo_dev = upload(device, lo.clone())?;
+    let xn_dev = upload(device, xn.clone())?;
+    let out_dev = upload(device, vec![f32::NAN; rows * hidden])?;
+    let graph = device.tile().capture(|scope| {
+        if kernels
+            .projection
+            .dense_hc_up_gate(
+                scope,
+                rows,
+                buffer(&out_dev)?,
+                buffer(&lo_dev)?,
+                buffer(weight)?,
+                buffer(&xn_dev)?,
+                streams,
+            )
+            .map_err(error)?
+        {
+            Ok(())
+        } else {
+            Err(error("device rejected dense_hc_up_gate"))
+        }
+    })?;
+    graph
+        .launch()
+        .sync_on(device.stream())
+        .map_err(device_error)?;
+    let actual = device.read_borrowed(&out_dev)?;
+    let mma_path = rows > 1;
+    let inv_streams = 1.0 / f64::from(u32::try_from(streams).unwrap_or(1));
+    for m in 0..rows {
+        let lo_row = &lo[m * columns..(m + 1) * columns];
+        for d in 0..hidden {
+            let mut acc = 0.0f64;
+            for s in 0..streams {
+                let w_row = &seg.values[(s * hidden + d) * columns..(s * hidden + d + 1) * columns];
+                let dot: f64 = w_row
+                    .iter()
+                    .zip(lo_row)
+                    .map(|(&w, &lv)| {
+                        let lr = if mma_path {
+                            f64::from(bf16::from_f32(lv).to_f32())
+                        } else {
+                            f64::from(lv)
+                        };
+                        w * lr
+                    })
+                    .sum();
+                let sig = 1.0 / (1.0 + (-dot).exp());
+                acc = f64::mul_add(f64::from(xn[(m * streams + s) * hidden + d]), sig, acc);
+            }
+            let expected = acc * inv_streams;
+            let got = actual[m * hidden + d];
+            if !got.is_finite() || (f64::from(got) - expected).abs() > TOLERANCE {
+                return Err(Error::invariant(format!(
+                    "hc_up_gate rows={rows} m={m} d={d}: {got} != {expected}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}

@@ -9,7 +9,8 @@ use super::capture::{Capture, CaptureMode, error};
 use super::small_gemm;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
-    DenseSegment, InputNorm, MAX_DENSE_SEGMENTS, SegmentInput, SegmentWeight, WeightRef,
+    DenseSegment, InputNorm, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, SegmentInput,
+    SegmentWeight, WeightRef,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeSet;
@@ -20,13 +21,25 @@ use std::collections::BTreeSet;
 const MIN_BF16_ALONE_ROWS: usize = 256;
 
 impl Capture<'_> {
-    /// Whether this capture records shared-input runs: one flat row per slot.
-    fn runs_enabled(&self) -> bool {
+    /// Whether this capture records shared-input single-row runs: one flat row per slot.
+    fn single_row_runs_enabled(&self) -> bool {
         #[cfg(test)]
         if small_gemm::precise_dense_enabled() {
             return false;
         }
         self.mode == CaptureMode::Flat && self.arena.lanes() == 1
+    }
+
+    /// Whether this capture records shared-input BF16 multi-row runs (`2..=MAX_DENSE_SEGMENT_ROWS`).
+    fn multi_row_runs_enabled(&self) -> bool {
+        #[cfg(test)]
+        if small_gemm::precise_dense_enabled() {
+            return false;
+        }
+        matches!(
+            self.mode,
+            CaptureMode::Flat | CaptureMode::Pooled | CaptureMode::Verification { .. }
+        ) && (2..=MAX_DENSE_SEGMENT_ROWS).contains(&self.arena.lanes())
     }
 
     /// The projections of `input` that open `nodes`: each output and its weight, stopping at the
@@ -35,6 +48,7 @@ impl Capture<'_> {
         &self,
         nodes: &[TensorNode],
         input: TensorId,
+        rows: usize,
         columns: usize,
         logits: Option<TensorId>,
     ) -> Vec<(TensorId, SegmentWeight<'_>)> {
@@ -49,7 +63,11 @@ impl Capture<'_> {
             if !projection {
                 return None;
             }
-            let outputs = self.arena.activation(node.outputs[0]).ok()?.len();
+            let total_outputs = self.arena.activation(node.outputs[0]).ok()?.len();
+            if !total_outputs.is_multiple_of(rows) {
+                return None;
+            }
+            let outputs = total_outputs / rows;
             let weight = match self
                 .weights
                 .projections
@@ -59,7 +77,7 @@ impl Capture<'_> {
             {
                 WeightRef::Dense(weight) => SegmentWeight::Bf16(weight),
                 WeightRef::GroupedInt(weight)
-                    if SegmentWeight::takes(weight.format, outputs, columns) =>
+                    if rows == 1 && SegmentWeight::takes(weight.format, outputs, columns) =>
                 {
                     SegmentWeight::Coded(weight)
                 }
@@ -80,6 +98,7 @@ impl Capture<'_> {
     fn record_members(
         &self,
         x: SegmentInput<'_>,
+        rows: usize,
         read: &[TensorId],
         members: &[(TensorId, SegmentWeight<'_>)],
     ) -> Result<bool> {
@@ -99,18 +118,30 @@ impl Capture<'_> {
                 out: self.arena.activation(*output).map_err(error)?,
             });
         }
-        self.weights
-            .kernels
-            .projection
-            .dense_segments(self.scope, x, &segments)
-            .map_err(error)
+        if rows == 1 {
+            self.weights
+                .kernels
+                .projection
+                .dense_segments(self.scope, x, &segments)
+                .map_err(error)
+        } else {
+            let scratch = self.nvfp4.dense_split_scratch()?;
+            self.weights
+                .kernels
+                .projection
+                .dense_segments_rows(self.scope, rows, x.first, &segments, scratch)
+                .map_err(error)
+        }
     }
 
     /// Record the run of projections of one input that opens `nodes` in one launch, and return
-    /// how many nodes it recorded; zero when `nodes` opens no run. A run is two or more BF16 or
-    /// byte-coded weights, one byte-coded weight, which the grouped-int tile GEMV reads at about
-    /// half the bandwidth (0.6-0.9 TB/s on RTX 5090 for Inkling 2's `Q8_0` projections), or one
-    /// BF16 weight of at least [`MIN_BF16_ALONE_ROWS`] rows.
+    /// how many nodes it recorded; zero when `nodes` opens no run.
+    ///
+    /// For single-row captures (`lanes == 1`), a run is two or more BF16 or byte-coded weights,
+    /// one byte-coded weight, or one BF16 weight of at least [`MIN_BF16_ALONE_ROWS`] rows.
+    /// For multi-row captures (`2 <= lanes <= MAX_DENSE_SEGMENT_ROWS`), any one or more BF16
+    /// weights reading the same `[lanes, columns]` input record through `dense_segments_rows`,
+    /// keeping exact per-row F32 arithmetic and split-K saturation across small-`N` shapes.
     /// # Errors
     /// Returns a missing activation slot or a rejected launch.
     pub(super) fn record_dense_group(
@@ -121,26 +152,38 @@ impl Capture<'_> {
         let Some(first) = nodes.first() else {
             return Ok(0);
         };
-        if !self.runs_enabled()
+        let single = self.single_row_runs_enabled();
+        let multi = self.multi_row_runs_enabled();
+        if (!single && !multi)
             || first.op != TensorOp::Linear
             || self.weights.constants.contains_key(&first.inputs[0])
         {
             return Ok(0);
         }
+        let rows = self.arena.lanes();
         let input = first.inputs[0];
         let x = self.arena.activation(input).map_err(error)?;
-        let members = self.run_members(nodes, input, x.len(), logits);
-        let alone = match members.as_slice() {
-            [(_, SegmentWeight::Coded(_))] => true,
-            [(output, SegmentWeight::Bf16(_))] => {
-                self.arena.activation(*output).map_err(error)?.len() >= MIN_BF16_ALONE_ROWS
-            }
-            _ => false,
-        };
-        if members.len() < 2 && !alone {
+        if !x.len().is_multiple_of(rows) {
             return Ok(0);
         }
-        let recorded = self.record_members(SegmentInput::raw(x), &[input], &members)?;
+        let columns = x.len() / rows;
+        let members = self.run_members(nodes, input, rows, columns, logits);
+        if members.is_empty() {
+            return Ok(0);
+        }
+        if single {
+            let alone = match members.as_slice() {
+                [(_, SegmentWeight::Coded(_))] => true,
+                [(output, SegmentWeight::Bf16(_))] => {
+                    self.arena.activation(*output).map_err(error)?.len() >= MIN_BF16_ALONE_ROWS
+                }
+                _ => false,
+            };
+            if members.len() < 2 && !alone {
+                return Ok(0);
+            }
+        }
+        let recorded = self.record_members(SegmentInput::raw(x), rows, &[input], &members)?;
         Ok(if recorded { members.len() } else { 0 })
     }
 
@@ -166,7 +209,7 @@ impl Capture<'_> {
         else {
             return Ok(0);
         };
-        if !self.runs_enabled()
+        if !self.single_row_runs_enabled()
             || norm.inputs.len() != 2
             || self.weights.constants.contains_key(&norm.inputs[0])
         {
@@ -181,7 +224,7 @@ impl Capture<'_> {
             scale: (self.input_buffer(norm.inputs[1])?, offset),
         };
         let columns = self.arena.activation(normed).map_err(error)?.len();
-        let members = self.run_members(&graph.nodes[index + 1..], normed, columns, graph.logits);
+        let members = self.run_members(&graph.nodes[index + 1..], normed, 1, columns, graph.logits);
         // The normalized row is never stored, so nothing past the run may read it.
         let only_readers = graph.lifetimes.iter().any(|lifetime| {
             lifetime.tensor == normed && lifetime.last_node <= index + members.len()
@@ -193,7 +236,7 @@ impl Capture<'_> {
             first,
             norm: Some(input_norm),
         };
-        let recorded = self.record_members(x, &norm.inputs[..1], &members)?;
+        let recorded = self.record_members(x, 1, &norm.inputs[..1], &members)?;
         Ok(if recorded { 1 + members.len() } else { 0 })
     }
 }

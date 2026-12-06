@@ -47,7 +47,8 @@ fn draft_buffer_quotes_cover_allocated_tensors_at_every_width() -> Result<()> {
             + bytes(&work.k)
             + bytes(&work.v)
             + bytes(&work.k_normed)
-            + bytes(&work.k_rotated);
+            + bytes(&work.k_rotated)
+            + work.mma_scratch.as_ref().map_or(0, bytes);
         let w = ProposeBuffers::new(&device, &g, slots)?;
         let floats = [
             &w.stream[0],
@@ -83,7 +84,8 @@ fn draft_buffer_quotes_cover_allocated_tensors_at_every_width() -> Result<()> {
             .partials
             .values()
             .map(|(buffer, ..)| bytes(buffer))
-            .sum::<u64>();
+            .sum::<u64>()
+            + w.mma_scratch.as_ref().map_or(0, bytes);
         assert_eq!(
             budget::pooled_bytes(&g, slots, multiprocessors)?,
             ingestion + floats + ints + partials,

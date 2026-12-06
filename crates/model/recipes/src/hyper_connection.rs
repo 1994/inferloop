@@ -159,20 +159,29 @@ impl Recipe<'_> {
                 &[low_rank, streams],
                 vec![],
             )?;
-            (split[0], split[1])
+            let lo = self.b.one(TensorOp::Silu, vec![split[0]], low_rank)?;
+            (lo, split[1])
         } else {
+            // Keep `down` and `inject` adjacent on `xn` so shared-input projections fuse into one
+            // launch, and keep `ScaleConst(down)` adjacent to `Silu` so `scale_split_silu` fuses.
             let down = self
                 .b
                 .linear(xn, format!("{prefix}.down.weight"), self.hc_dim, low_rank)?;
+            let raw_inject = if with_inject {
+                Some(
+                    self.b
+                        .linear(xn, format!("{prefix}.inject.weight"), self.hc_dim, streams)?,
+                )
+            } else {
+                None
+            };
             let lo = self.b.one(
                 TensorOp::ScaleConst { scale: inv_streams },
                 vec![down],
                 low_rank,
             )?;
-            let inject = if with_inject {
-                let raw =
-                    self.b
-                        .linear(xn, format!("{prefix}.inject.weight"), self.hc_dim, streams)?;
+            let lo = self.b.one(TensorOp::Silu, vec![lo], low_rank)?;
+            let inject = if let Some(raw) = raw_inject {
                 self.b.one(
                     TensorOp::ScaleConst { scale: inv_streams },
                     vec![raw],
@@ -183,7 +192,6 @@ impl Recipe<'_> {
             };
             (lo, inject)
         };
-        let lo = self.b.one(TensorOp::Silu, vec![lo], low_rank)?;
         let gate = self
             .b
             .linear(lo, format!("{prefix}.up.weight"), low_rank, self.hc_dim)?;

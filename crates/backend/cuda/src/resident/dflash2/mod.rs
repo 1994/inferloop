@@ -15,9 +15,10 @@ mod budget_tests;
 mod kernels_tests;
 mod weights;
 use infer_cuda_kernels::contract::{
-    Buffer, DRAFT_KEY_TILE as KEY_TILE, DRAFT_ROW_TILE as ROW_TILE, Draft, DraftAddNorm,
-    DraftAttention, DraftConv, DraftNorm, DraftProjection, DraftRingStore, DraftRope, DraftSplit,
-    DraftTop, DraftWalk, Projection, Recording, RowsKernel, RowsPlan,
+    Buffer, DRAFT_KEY_TILE as KEY_TILE, DRAFT_ROW_TILE as ROW_TILE, DenseSegment, Draft,
+    DraftAddNorm, DraftAttention, DraftConv, DraftNorm, DraftProjection, DraftRingStore, DraftRope,
+    DraftSplit, DraftTop, DraftWalk, MAX_DENSE_SEGMENT_ROWS, Projection, Recording, RowsKernel,
+    RowsPlan, SegmentWeight,
 };
 use infer_cuda_kernels::kernels as tile_kernels;
 use infer_cuda_kernels::runtime::{Allocation, Graph};
@@ -43,6 +44,8 @@ const CHANNEL_TILE: usize = 512;
 const TOP_BLOCK: usize = 2048;
 /// Prompt features one ingestion replay consumes.
 const PROMPT_ROWS: usize = 256;
+/// Output width ceiling for deterministic BF16 MMA Split-K scratch in draft graphs (`8 * rows * 4096`).
+const DRAFT_MMA_SPLIT_SCRATCH_WIDTH: usize = 8 * 4096;
 /// Pinned metadata uploads a prompt ingestion queues before it fences: the widest prompt chunk
 /// split into [`PROMPT_ROWS`] replays, plus one.
 const PROMPT_UPLOADS: usize = WIDEST_PREFILL_LANES / PROMPT_ROWS + 1;
@@ -112,6 +115,8 @@ struct Ingest {
     v: Allocation<f32>,
     k_normed: Allocation<f32>,
     k_rotated: Allocation<f32>,
+    /// Deterministic Split-K partials for narrow BF16 MMA `K+V` ingest when `rows <= 16`.
+    mma_scratch: Option<Allocation<f32>>,
 }
 
 /// Prompt ingestion owns its feature rows; the target's prompt graph writes elsewhere.
@@ -163,6 +168,8 @@ struct ProposeBuffers {
     /// Split-K partials keyed by `(N, K)` of the narrow FP8 projections: buffer, splits and
     /// K tiles per split.
     partials: Partials,
+    /// Deterministic Split-K partials for narrow BF16 MMA projections when `rows <= 16`.
+    mma_scratch: Option<Allocation<f32>>,
 }
 
 struct Propose {
@@ -545,6 +552,14 @@ fn zeros<T: DType>(device: &CudaDevice, shape: &[usize]) -> Result<Allocation<T>
 impl Ingest {
     fn new(device: &CudaDevice, geometry: &Geometry, rows: usize) -> Result<Self> {
         let kv = geometry.kv_heads * geometry.head_dim;
+        let mma_scratch = if (2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows) {
+            Some(zeros::<f32>(
+                device,
+                &[rows, DRAFT_MMA_SPLIT_SCRATCH_WIDTH],
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             rows,
             meta: zeros::<i32>(device, &[2 * rows])?,
@@ -553,6 +568,7 @@ impl Ingest {
             v: zeros::<f32>(device, &[rows, kv])?,
             k_normed: zeros::<f32>(device, &[rows * geometry.kv_heads, geometry.head_dim])?,
             k_rotated: zeros::<f32>(device, &[rows * geometry.kv_heads, geometry.head_dim])?,
+            mma_scratch,
         })
     }
 }
@@ -620,6 +636,11 @@ impl ProposeBuffers {
             selector: f(&[rows, geometry.rank])?,
             tokens: zeros::<i32>(device, &[slots, geometry.block])?,
             partials,
+            mma_scratch: if (2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows) {
+                Some(f(&[rows, DRAFT_MMA_SPLIT_SCRATCH_WIDTH])?)
+            } else {
+                None
+            },
         })
     }
 }
@@ -648,6 +669,34 @@ impl<'a> Recorder<'a> {
 /// One field of the metadata buffer.
 fn meta_field(meta: &Allocation<i32>, field: Range<usize>) -> Result<Buffer<'_, i32>> {
     buffer(meta)?.slice(field).map_err(error)
+}
+
+/// Try recording one or more BF16 projections sharing `input` (`2 <= rows <= 16`) through the
+/// deterministic multi-segment BF16 MMA + Split-K kernel; returns `false` for non-BF16 weights or
+/// wide prompt batches.
+fn try_record_dense_group(
+    r: &Recorder<'_>,
+    input: Buffer<'_, f32>,
+    items: &[(&ProjectionWeight, Buffer<'_, f32>)],
+    rows: usize,
+    scratch: Option<Buffer<'_, f32>>,
+) -> Result<bool> {
+    if !(2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows) {
+        return Ok(false);
+    }
+    let mut segments = Vec::with_capacity(items.len());
+    for &(weight, out) in items {
+        let Some(dense) = weight.dense() else {
+            return Ok(false);
+        };
+        segments.push(DenseSegment {
+            weight: SegmentWeight::Bf16(buffer(dense)?),
+            out,
+        });
+    }
+    r.projection
+        .dense_segments_rows(r.recording, rows, input, &segments, scratch)
+        .map_err(error)
 }
 
 /// Record `out[rows, N] = input[rows, K] · weightᵀ` with the prompt GEMM tiles, or the
@@ -861,9 +910,18 @@ fn record_ingest(
     let positions = meta_field(&work.meta, rows..2 * rows)?;
     let (values_k, values_v) = (buffer(&work.k)?, buffer(&work.v)?);
     let (k_normed, k_rotated) = (buffer(&work.k_normed)?, buffer(&work.k_rotated)?);
+    let scratch = work.mma_scratch.as_ref().map(buffer).transpose()?;
     for (index, layer) in weights.layers.iter().enumerate() {
-        record_gemm(r, &layer.k, normed, values_k, (rows, hidden))?;
-        record_gemm(r, &layer.v, normed, values_v, (rows, hidden))?;
+        if !try_record_dense_group(
+            r,
+            normed,
+            &[(&layer.k, values_k), (&layer.v, values_v)],
+            rows,
+            scratch,
+        )? {
+            record_gemm(r, &layer.k, normed, values_k, (rows, hidden))?;
+            record_gemm(r, &layer.v, normed, values_v, (rows, hidden))?;
+        }
         record_head_norm(r, k_normed, values_k, buffer(&layer.k_norm)?, &geometry)?;
         record_rope(
             r,
@@ -970,15 +1028,32 @@ fn record_attention_inputs(
     let convolved = buffer(&w.conv)?;
     let coefficients = buffer(&w.coefficients)?;
     let base = buffer(&conv.base)?;
-    record_gemm(r, &conv.projection, normed, coefficients, (rows, hidden))?;
+    let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
+    if !try_record_dense_group(
+        r,
+        normed,
+        &[(&conv.projection, coefficients)],
+        rows,
+        scratch,
+    )? {
+        record_gemm(r, &conv.projection, normed, coefficients, (rows, hidden))?;
+    }
     record_conv(r, (convolved, normed), coefficients, base, (rows, 0), &g)?;
     let split = (rows, hidden, &w.partials);
     let (queries, keys, values) = (buffer(&w.q)?, buffer(&w.k)?, buffer(&w.v)?);
     let (q_normed, k_normed) = (buffer(&w.q_normed)?, buffer(&w.k_normed)?);
     let (q_rotated, k_rotated) = (buffer(&w.q_rotated)?, buffer(&w.k_rotated)?);
-    record_projection(r, &layer.q, convolved, queries, split)?;
-    record_projection(r, &layer.k, convolved, keys, split)?;
-    record_projection(r, &layer.v, convolved, values, split)?;
+    if !try_record_dense_group(
+        r,
+        convolved,
+        &[(&layer.q, queries), (&layer.k, keys), (&layer.v, values)],
+        rows,
+        scratch,
+    )? {
+        record_projection(r, &layer.q, convolved, queries, split)?;
+        record_projection(r, &layer.k, convolved, keys, split)?;
+        record_projection(r, &layer.v, convolved, values, split)?;
+    }
     record_head_norm(r, q_normed, queries, buffer(&layer.q_norm)?, &g)?;
     record_head_norm(r, k_normed, keys, buffer(&layer.k_norm)?, &g)?;
     record_rope(r, (q_rotated, q_normed), weights, positions, g.heads)?;
@@ -1042,13 +1117,17 @@ fn record_attention_block(
         )
         .map_err(error)?;
     let (projected, convolved) = (buffer(&w.projected)?, buffer(&w.conv)?);
-    record_projection(
-        r,
-        &layer.o,
-        buffer(&w.attention)?,
-        projected,
-        (rows, query, &w.partials),
-    )?;
+    let attention = buffer(&w.attention)?;
+    let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
+    if !try_record_dense_group(r, attention, &[(&layer.o, projected)], rows, scratch)? {
+        record_projection(
+            r,
+            &layer.o,
+            attention,
+            projected,
+            (rows, query, &w.partials),
+        )?;
+    }
     record_conv(
         r,
         (convolved, projected),
@@ -1089,20 +1168,39 @@ fn record_mlp_block(
     let base = buffer(&conv.base)?;
     let (gate, up) = (buffer(&w.gate)?, buffer(&w.up)?);
     let (activated, projected) = (buffer(&w.activated)?, buffer(&w.projected)?);
-    record_gemm(r, &conv.projection, normed, coefficients, (rows, hidden))?;
+    let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
+    if !try_record_dense_group(
+        r,
+        normed,
+        &[(&conv.projection, coefficients)],
+        rows,
+        scratch,
+    )? {
+        record_gemm(r, &conv.projection, normed, coefficients, (rows, hidden))?;
+    }
     record_conv(r, (convolved, normed), coefficients, base, (rows, 0), &g)?;
-    record_gemm(r, &layer.gate, convolved, gate, (rows, hidden))?;
-    record_gemm(r, &layer.up, convolved, up, (rows, hidden))?;
+    if !try_record_dense_group(
+        r,
+        convolved,
+        &[(&layer.gate, gate), (&layer.up, up)],
+        rows,
+        scratch,
+    )? {
+        record_gemm(r, &layer.gate, convolved, gate, (rows, hidden))?;
+        record_gemm(r, &layer.up, convolved, up, (rows, hidden))?;
+    }
     r.draft
         .gated_product(r.recording, activated, gate, up)
         .map_err(error)?;
-    record_projection(
-        r,
-        &layer.down,
-        activated,
-        projected,
-        (rows, g.intermediate, &w.partials),
-    )?;
+    if !try_record_dense_group(r, activated, &[(&layer.down, projected)], rows, scratch)? {
+        record_projection(
+            r,
+            &layer.down,
+            activated,
+            projected,
+            (rows, g.intermediate, &w.partials),
+        )?;
+    }
     record_conv(r, (convolved, projected), coefficients, base, (rows, 1), &g)?;
     let norm = weights
         .layers
@@ -1125,7 +1223,19 @@ fn record_candidates(r: &Recorder<'_>, weights: &DraftWeights, w: &ProposeBuffer
     let g = weights.geometry;
     let (rows, slots, hidden) = (w.rows, w.slots, g.hidden);
     let normed = buffer(&w.normed)?;
-    record_gemm(r, &weights.head, normed, buffer(&w.logits)?, (rows, hidden))?;
+    let logits = buffer(&w.logits)?;
+    let selector = buffer(&w.selector)?;
+    let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
+    let fused_head_selector = try_record_dense_group(
+        r,
+        normed,
+        &[(&weights.head, logits), (&weights.selector, selector)],
+        rows,
+        scratch,
+    )?;
+    if !fused_head_selector {
+        record_gemm(r, &weights.head, normed, logits, (rows, hidden))?;
+    }
     r.draft
         .top_candidates(
             r.recording,
@@ -1134,7 +1244,7 @@ fn record_candidates(r: &Recorder<'_>, weights: &DraftWeights, w: &ProposeBuffer
                 partial_ids: buffer(&w.partial_ids)?,
                 unary: buffer(&w.unary)?,
                 candidates: buffer(&w.candidates)?,
-                logits: buffer(&w.logits)?,
+                logits,
                 rows,
                 vocabulary: g.vocabulary,
                 top_block: TOP_BLOCK,
@@ -1142,13 +1252,9 @@ fn record_candidates(r: &Recorder<'_>, weights: &DraftWeights, w: &ProposeBuffer
             },
         )
         .map_err(error)?;
-    record_gemm(
-        r,
-        &weights.selector,
-        normed,
-        buffer(&w.selector)?,
-        (rows, hidden),
-    )?;
+    if !fused_head_selector {
+        record_gemm(r, &weights.selector, normed, selector, (rows, hidden))?;
+    }
     r.draft
         .walk(
             r.recording,
