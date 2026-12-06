@@ -207,6 +207,10 @@ pub mod draft {
     /// block's first position, negative for an idle slot, and `rings[slot]` the ring it reads.
     /// `q` and `out` are `[rows, kv_heads, GROUP * D]`, so one tile holds the block's queries of
     /// one KV head in `(token, head)` order.
+    #[expect(
+        clippy::useless_let_if_seq,
+        reason = "cuTile DSL requires statement control flow"
+    )]
     #[cutile::entry()]
     fn block_attention<
         const D: i32,
@@ -216,6 +220,7 @@ pub mod draft {
         const QR: i32,
         const RING: i32,
         const WINDOW: i32,
+        const CAUSAL: i32,
     >(
         out: &mut Tensor<f32, { [BLOCK, 1, GD] }>,
         q: &Tensor<f32, { [-1, -1, GD] }>,
@@ -271,7 +276,11 @@ pub mod draft {
                 let key_positions = (key_offsets + (tile * KEYS).broadcast(shape![KEYS]))
                     .reshape(shape![1, KEYS])
                     .broadcast(shape![QR, KEYS]);
-                let valid = le_tile(key_positions, last.broadcast(shape![QR, KEYS]))
+                let mut upper = last.broadcast(shape![QR, KEYS]);
+                if CAUSAL != 0i32 {
+                    upper = query_positions;
+                }
+                let valid = le_tile(key_positions, upper)
                     & ge_tile(key_positions, earliest)
                     & ge_tile(key_positions, 0i32.broadcast(shape![QR, KEYS]));
                 let scores = select(valid, scores, masked);

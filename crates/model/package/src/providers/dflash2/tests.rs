@@ -262,13 +262,24 @@ fn a_complete_inventory_is_accepted_and_each_shortfall_is_named() {
 }
 
 #[test]
-fn a_causal_or_tied_draft_configuration_is_rejected() {
-    let mut causal = fixture();
-    causal.is_causal = true;
-    assert!(causal.check_block_semantics().is_err());
+fn a_tied_draft_configuration_is_rejected() {
     let mut tied = fixture();
     tied.tie_word_embeddings = true;
     assert!(tied.check_block_semantics().is_err());
+}
+
+#[test]
+fn a_draft_with_omitted_target_layer_count_checks_taps_against_target() {
+    let mut config = fixture();
+    config.num_target_layers = None;
+    config.is_causal = true;
+    config.dflash_config.target_layer_ids = vec![19, 23, 27, 31, 35];
+    config.check_block_semantics().unwrap();
+    let geometry = config.geometry();
+    geometry.validate().unwrap();
+    geometry.check_target(&decoder(5120, 40)).unwrap();
+    let error = geometry.check_target(&decoder(5120, 32)).unwrap_err();
+    assert!(error.to_string().contains("tap 35"), "{error}");
 }
 
 #[test]
@@ -478,6 +489,18 @@ fn a_query_sees_its_own_block_in_both_directions() {
     assert!(draft.attends(15, 8));
     assert_eq!(draft.block_of(8), 1);
     assert_eq!(draft.block_of(15), 1);
+}
+
+#[test]
+fn a_causal_query_does_not_see_later_positions_in_its_block() {
+    let draft = DraftGeometry {
+        causal: true,
+        ..DraftGeometry::official()
+    };
+    assert!(draft.attends(15, 8));
+    assert!(draft.attends(15, 15));
+    assert!(!draft.attends(8, 9));
+    assert!(!draft.attends(8, 15));
 }
 
 #[test]

@@ -71,17 +71,37 @@ impl Moe for TileMoe {
         out: Buffer<'_, f32>,
         scores: Buffer<'_, f32>,
     ) -> Result<()> {
+        let per_row = plan
+            .active
+            .checked_mul(2)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| Error::invalid("route active count"))?;
+        if plan.experts == 0 || !out.len().is_multiple_of(per_row) {
+            return Err(Error::invalid("route output shape"));
+        }
+        let rows = out.len() / per_row;
+        let expected_scores = rows
+            .checked_mul(plan.experts)
+            .ok_or_else(|| Error::invalid("route scores overflow"))?;
         let scope = capture_scope(recording)?;
-        let mut out = self.flat(recording, out)?;
-        let scores = self.flat(recording, scores)?;
+        recording.retain(out);
+        recording.retain(scores);
+        let mut out = borrowed(out, self.ordinal, &[rows, per_row])?;
+        let scores = borrowed(
+            scores.require("route scores", expected_scores)?,
+            self.ordinal,
+            &[rows, plan.experts],
+        )?;
         scope
             .record(
-                moe::route((&mut out).partition([1]), &scores, f32::NEG_INFINITY).generics(vec![
-                    plan.experts.to_string(),
-                    plan.experts.next_power_of_two().to_string(),
-                    plan.active.to_string(),
-                    i32::from(plan.normalize).to_string(),
-                ]),
+                moe::route((&mut out).partition([1, 1]), &scores, f32::NEG_INFINITY).generics(
+                    vec![
+                        plan.experts.to_string(),
+                        plan.experts.next_power_of_two().to_string(),
+                        plan.active.to_string(),
+                        i32::from(plan.normalize).to_string(),
+                    ],
+                ),
             )
             .map_err(backend_error)?;
         Ok(())
@@ -95,18 +115,38 @@ impl Moe for TileMoe {
         x: Buffer<'_, f32>,
         routes: Buffer<'_, f32>,
     ) -> Result<()> {
+        if active == 0 || hidden == 0 || !out.len().is_multiple_of(hidden) {
+            return Err(Error::invalid("combine output shape"));
+        }
+        let rows = out.len() / hidden;
+        let expected_x = rows
+            .checked_mul(active)
+            .and_then(|n| n.checked_mul(hidden))
+            .ok_or_else(|| Error::invalid("combine input overflow"))?;
+        let per_row_routes = active
+            .checked_mul(2)
+            .ok_or_else(|| Error::invalid("combine routes overflow"))?;
+        let expected_routes = rows
+            .checked_mul(per_row_routes)
+            .ok_or_else(|| Error::invalid("combine routes overflow"))?;
         let scope = capture_scope(recording)?;
+        recording.retain(out);
         recording.retain(x);
-        let mut out = self.flat(recording, out)?;
+        recording.retain(routes);
+        let mut out = borrowed(out, self.ordinal, &[rows, hidden])?;
         let x = borrowed(
-            x.require("combine input", active * hidden)?,
+            x.require("combine input", expected_x)?,
             self.ordinal,
-            &[active, hidden],
+            &[rows, active, hidden],
         )?;
-        let routes = self.flat(recording, routes)?;
+        let routes = borrowed(
+            routes.require("combine routes", expected_routes)?,
+            self.ordinal,
+            &[rows, per_row_routes],
+        )?;
         scope
             .record(
-                moe::combine((&mut out).partition([COMBINE_TILE]), &x, &routes)
+                moe::combine((&mut out).partition([1, COMBINE_TILE]), &x, &routes)
                     .generics(vec![active.to_string(), hidden.to_string()]),
             )
             .map_err(backend_error)?;

@@ -3,13 +3,16 @@ use super::{
     arena::SlotMemory,
     buffers::buffer,
     capture::{Capture, CaptureMode, error},
+    shaped::StateTensor,
 };
+use crate::constants::{MAX_POOL_SLOTS, MAX_VERIFICATION_WIDTH};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{DilatedConvPlan, StreamShape};
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 
-/// Maximum rows staged in `ProgramWeights::ple_staging` (covers up to 512-token prefill chunks).
-pub const MAX_PLE_STAGING_ROWS: usize = 512;
+/// Maximum rows staged in `ProgramWeights::ple_staging` (covers 512-token prefill chunks and full
+/// pooled verification batches `MAX_POOL_SLOTS * MAX_VERIFICATION_WIDTH`).
+pub const MAX_PLE_STAGING_ROWS: usize = MAX_POOL_SLOTS * MAX_VERIFICATION_WIDTH;
 /// Nodes covered by the fused `[ScaleConst, Split, Silu]` hyper-connection run.
 const SCALE_SPLIT_SILU_NODES: usize = 3;
 /// Nodes covered by the fused `[Sigmoid, Scale, Add, StreamScatterAdd]` shared-expert run.
@@ -30,7 +33,13 @@ impl Capture<'_> {
     /// - `[ScaleConst, Split(2), Silu]` (3 nodes) or `[ScaleConst, Silu]` (2 nodes),
     /// - `[Sigmoid, Scale, Add, StreamScatterAdd]` (4 nodes, shared expert combine + scatter).
     pub(super) fn record_hc_fused_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
-        if !matches!(self.mode, CaptureMode::Flat | CaptureMode::Pooled) {
+        if !matches!(
+            self.mode,
+            CaptureMode::Flat
+                | CaptureMode::Pooled
+                | CaptureMode::Batched
+                | CaptureMode::Verification { .. }
+        ) {
             return Ok(0);
         }
         let scale = self.try_record_hc_scale_split_silu(graph, index)?;
@@ -337,13 +346,35 @@ impl Capture<'_> {
                     self.metadata,
                     1,
                     plan,
-                    false,
+                    true,
                 )
                 .map_err(error),
             _ => Err(Error::unsupported(
                 "CUDA dilated convolution records in flat, pooled, per-lane and prefill modes only",
             )),
         }
+    }
+
+    /// Advance one lane's `DilatedConv` state and save the post-step history into `snapshot`.
+    pub(super) fn checkpoint_dilated_conv(
+        &self,
+        node: &TensorNode,
+        output: &SlotMemory,
+        state: &[StateTensor],
+        snapshot: &[StateTensor],
+    ) -> Result<()> {
+        if state.len() != snapshot.len() {
+            return Err(error("dilated convolution snapshot layout"));
+        }
+        self.record_dilated_conv(node, output, node.states[0])?;
+        for (history, copy) in state.iter().zip(snapshot) {
+            self.weights
+                .kernels
+                .state
+                .copy(self.scope, buffer(copy)?, buffer(history)?)
+                .map_err(error)?;
+        }
+        Ok(())
     }
 }
 

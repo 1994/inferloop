@@ -1905,13 +1905,11 @@ pub(super) fn dispatch32(node: &TensorNode, weights: &ProgramWeights) -> Dispatc
         | TensorOp::HeadClip {
             log_scale: None, ..
         }
-        | TensorOp::MoeRoute {
-            scoring: RouteScoring::Sigmoid { .. },
-            ..
-        } => !constant(0),
+        | TensorOp::MoeRoute { .. } => !constant(0),
         TensorOp::PleEmbed { .. } => true,
         TensorOp::GatedNorm { .. }
         | TensorOp::StreamGateMean { .. }
+        | TensorOp::MoeCombine { .. }
         | TensorOp::Subtract
         | TensorOp::Concat => !constant(0) && !constant(1),
         TensorOp::StreamScatterAdd { .. } | TensorOp::PleGate { .. } => {

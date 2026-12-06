@@ -367,6 +367,7 @@ impl Draft for TileDraft {
                     (block * group).to_string(),
                     attention.ring_rows.to_string(),
                     attention.window.to_string(),
+                    i32::from(attention.causal).to_string(),
                 ]),
             )
             .map_err(backend_error)?;

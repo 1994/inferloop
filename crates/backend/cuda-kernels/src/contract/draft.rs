@@ -106,7 +106,7 @@ pub struct DraftRingStore<'a> {
     pub ring_rows: usize,
 }
 
-/// Non-causal attention of one block's rows over its ring.
+/// Attention of one block's rows over its ring (non-causal or causal inside the block).
 #[derive(Clone, Copy, Debug)]
 pub struct DraftAttention<'a> {
     pub out: Buffer<'a, f32>,
@@ -123,6 +123,7 @@ pub struct DraftAttention<'a> {
     pub block: usize,
     pub ring_rows: usize,
     pub window: usize,
+    pub causal: bool,
 }
 
 /// Top candidates of every row.

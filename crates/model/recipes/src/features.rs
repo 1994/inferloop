@@ -60,26 +60,8 @@ pub fn attach_tap_projection(
             .iter()
             .rposition(|node| node.layer == Some(layer))
             .ok_or_else(|| Error::invalid(format!("draft tap {layer} has no target layer")))?;
-        let node = &graph.nodes[position];
-        // A layer returns its residual, or that residual plus its media feature.
-        let stream = match (&node.op, node.outputs.as_slice()) {
-            (TensorOp::Add | TensorOp::MediaFeature { .. }, [output]) => *output,
-            _ => {
-                return Err(Error::invalid(format!(
-                    "target layer {layer} does not end in a residual"
-                )));
-            }
-        };
-        if graph
-            .tensors
-            .iter()
-            .find(|tensor| tensor.id == stream)
-            .is_none_or(|tensor| tensor.shape != [hidden])
-        {
-            return Err(Error::invalid(format!(
-                "target layer {layer} residual is not {hidden} wide"
-            )));
-        }
+        let node = graph.nodes[position].clone();
+        let (stream, mut nodes) = tap_input(graph, &mut allocate, layer, &node, hidden)?;
         let weight = TensorId::new(allocate()?)?;
         graph.tensors.push(TensorSpec {
             id: weight,
@@ -90,14 +72,14 @@ pub fn attach_tap_projection(
             },
         });
         let projected = activation(graph, allocate()?, hidden)?;
-        let mut nodes = vec![TensorNode {
+        nodes.push(TensorNode {
             id: OpId::new(allocate()?)?,
             layer: Some(layer),
             op: TensorOp::Linear,
             inputs: vec![stream, weight],
             outputs: vec![projected],
             states: vec![],
-        }];
+        });
         sum = Some(match sum {
             None => projected,
             Some(previous) => {
@@ -120,6 +102,97 @@ pub fn attach_tap_projection(
     }
     graph.features = sum;
     graph.plan_lifetimes()
+}
+
+/// Extract a `[hidden]` tap tensor from `node`, collapsing multi-stream hyper-connection
+/// residuals by averaging their parallel streams.
+fn tap_input(
+    graph: &mut DataflowGraph,
+    allocate: &mut impl FnMut() -> Result<u64>,
+    layer: usize,
+    node: &TensorNode,
+    hidden: usize,
+) -> Result<(TensorId, Vec<TensorNode>)> {
+    let output = match (&node.op, node.outputs.as_slice()) {
+        (TensorOp::Add | TensorOp::MediaFeature { .. }, [output]) => {
+            check_width(graph, *output, hidden, layer)?;
+            return Ok((*output, Vec::new()));
+        }
+        (TensorOp::StreamScatterAdd { streams }, [output]) if *streams >= 1 => {
+            let hc_dim = streams
+                .checked_mul(hidden)
+                .ok_or_else(|| Error::invalid("hyper-connection tap width overflow"))?;
+            check_width(graph, *output, hc_dim, layer)?;
+            if *streams == 1 {
+                return Ok((*output, Vec::new()));
+            }
+            (*output, *streams)
+        }
+        _ => {
+            return Err(Error::invalid(format!(
+                "target layer {layer} does not end in a residual"
+            )));
+        }
+    };
+    let (stream_tensor, streams) = output;
+    let mut parts = Vec::with_capacity(streams);
+    for _ in 0..streams {
+        parts.push(activation(graph, allocate()?, hidden)?);
+    }
+    let mut nodes = Vec::with_capacity(streams + 1);
+    nodes.push(TensorNode {
+        id: OpId::new(allocate()?)?,
+        layer: Some(layer),
+        op: TensorOp::Split {
+            widths: vec![hidden; streams],
+            heads: 1,
+        },
+        inputs: vec![stream_tensor],
+        outputs: parts.clone(),
+        states: vec![],
+    });
+    let mut acc = parts[0];
+    for &part in &parts[1..] {
+        let next = activation(graph, allocate()?, hidden)?;
+        nodes.push(TensorNode {
+            id: OpId::new(allocate()?)?,
+            layer: Some(layer),
+            op: TensorOp::Add,
+            inputs: vec![acc, part],
+            outputs: vec![next],
+            states: vec![],
+        });
+        acc = next;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "hyper-connection stream count is a small integer (typically 4)"
+    )]
+    let scale = 1.0_f32 / (streams as f32);
+    let mean = activation(graph, allocate()?, hidden)?;
+    nodes.push(TensorNode {
+        id: OpId::new(allocate()?)?,
+        layer: Some(layer),
+        op: TensorOp::ScaleConst { scale },
+        inputs: vec![acc],
+        outputs: vec![mean],
+        states: vec![],
+    });
+    Ok((mean, nodes))
+}
+
+fn check_width(graph: &DataflowGraph, id: TensorId, width: usize, layer: usize) -> Result<()> {
+    if graph
+        .tensors
+        .iter()
+        .find(|tensor| tensor.id == id)
+        .is_none_or(|tensor| tensor.shape != [width])
+    {
+        return Err(Error::invalid(format!(
+            "target layer {layer} residual is not {width} wide"
+        )));
+    }
+    Ok(())
 }
 
 fn activation(graph: &mut DataflowGraph, raw: u64, width: usize) -> Result<TensorId> {

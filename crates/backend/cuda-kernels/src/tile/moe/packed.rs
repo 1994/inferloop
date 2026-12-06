@@ -27,8 +27,8 @@ const PTX_PORTABLE: &str =
 const THREADS: u32 = 256;
 /// Threads of one fused down+combine block: four warps so narrow row counts fill all SMs.
 const DOWN_COMBINE_THREADS: u32 = 128;
-/// Maximum decoded tokens using fused down+combine before prefill tensor-core expert-major takes over.
-const MAX_DOWN_COMBINE_TOKENS: usize = 4;
+/// Maximum decoded or verified tokens using fused down+combine before prefill expert-major takes over.
+const MAX_DOWN_COMBINE_TOKENS: usize = 9;
 /// Threads per output.
 const WARP: usize = 32;
 /// Columns per NVFP4 scale.
@@ -231,7 +231,11 @@ pub(super) fn experts(
         .ok_or_else(|| Error::unsupported("packed expert kernels on this device"))?;
     // Many routed rows read each weight once through the expert-major form, a BF16 tensor-core
     // product: the weights decode exactly and the inputs round to BF16, with F32 accumulation.
-    let major = (EXPERT_MAJOR_ROWS..=EXPERT_MAJOR_PAIRS).contains(&(tokens * active))
+    // Only amortize across all experts once routed pairs reach at least one expected row per
+    // expert (or `EXPERT_MAJOR_ROWS` for small-expert models); sparser batches stay on the
+    // warp-per-output kernels.
+    let major_min = experts.max(EXPERT_MAJOR_ROWS);
+    let major = (major_min..=EXPERT_MAJOR_PAIRS).contains(&(tokens * active))
         && input.is_multiple_of(EXPERT_MAJOR_COLUMNS);
     // Expert-major blocks take one expert and a tile of rows; the others, one output per warp.
     let (name, threads) = if major {
@@ -313,7 +317,7 @@ pub(super) fn experts_swiglu(
         return Err(Error::invalid("fused expert output"));
     }
     let tokens = out.len() / per_token;
-    if tokens * active >= EXPERT_MAJOR_ROWS {
+    if tokens * active >= experts.max(EXPERT_MAJOR_ROWS) {
         return Ok(false);
     }
     let x_rows = tokens * if routed_input { active } else { 1 };

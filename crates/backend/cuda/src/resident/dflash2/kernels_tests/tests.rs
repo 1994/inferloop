@@ -34,6 +34,16 @@ fn upload<T: DType>(device: &CudaDevice, data: Vec<T>, shape: &[usize]) -> TestR
 #[test]
 #[ignore = "requires CUDA hardware; run inside safe-run"]
 fn block_attention_reads_every_tile_of_its_window() -> TestResult {
+    check_block_attention(false)
+}
+
+#[test]
+#[ignore = "requires CUDA hardware; run inside safe-run"]
+fn causal_block_attention_masks_future_block_positions() -> TestResult {
+    check_block_attention(true)
+}
+
+fn check_block_attention(causal: bool) -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     // Slot 0 straddles a key tile, slot 1 wraps, slot 2 is idle, and slot 3
@@ -57,10 +67,19 @@ fn block_attention_reads_every_tile_of_its_window() -> TestResult {
         &upload(&device, slot_rings.to_vec(), &[slots])?,
     )
     .generics(
-        [D, GROUP, gd, BLOCK, BLOCK * GROUP, RING, WINDOW]
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
+        [
+            D,
+            GROUP,
+            gd,
+            BLOCK,
+            BLOCK * GROUP,
+            RING,
+            WINDOW,
+            usize::from(causal),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect(),
     )
     .sync_on(device.stream())?;
     let actual = device.read_borrowed(&out)?;
@@ -81,7 +100,7 @@ fn block_attention_reads_every_tile_of_its_window() -> TestResult {
                         continue;
                     };
                     let position = base + token;
-                    let last = base + BLOCK - 1;
+                    let upper = if causal { position } else { base + BLOCK - 1 };
                     let earliest = (position + 1).saturating_sub(WINDOW);
                     let ring = usize::try_from(ring)?;
                     let key_row = |p: usize| (head * 2 * RING + ring * RING + p % RING) * D;
@@ -89,7 +108,7 @@ fn block_attention_reads_every_tile_of_its_window() -> TestResult {
                         .iter()
                         .map(|&v| rounded(v * scale))
                         .collect();
-                    let scores: Vec<f64> = (earliest..=last)
+                    let scores: Vec<f64> = (earliest..=upper)
                         .map(|p| {
                             let k = &keys[key_row(p)..key_row(p) + D];
                             q.iter().zip(k).map(|(a, &b)| a * rounded(b)).sum()
@@ -99,7 +118,7 @@ fn block_attention_reads_every_tile_of_its_window() -> TestResult {
                     let weights: Vec<f64> = scores.iter().map(|s| (s - maximum).exp()).collect();
                     let total: f64 = weights.iter().sum();
                     for d in 0..D {
-                        let expected: f64 = (earliest..=last)
+                        let expected: f64 = (earliest..=upper)
                             .zip(&weights)
                             .map(|(p, w)| w * rounded(value_rows[key_row(p) + d]))
                             .sum::<f64>()
@@ -107,8 +126,8 @@ fn block_attention_reads_every_tile_of_its_window() -> TestResult {
                         let error = (f64::from(got[d]) - expected).abs();
                         assert!(
                             error <= TOLERANCE * (1.0 + expected.abs()),
-                            "slot {slot} head {head} token {token} group {g} dim {d}: \
-                             {} != {expected}",
+                            "causal={causal} slot {slot} head {head} token {token} group {g} \
+                             dim {d}: {} != {expected}",
                             got[d]
                         );
                     }

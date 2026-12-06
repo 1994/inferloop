@@ -24,11 +24,12 @@ use crate::constants::MIB;
 use crate::device::PinnedUpload;
 use crate::device::Readbacks;
 use crate::device::{CudaDevice, ReadbackSource, device_error};
-use infer_core::{Error, Result};
+use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::Recording;
 use infer_cuda_kernels::runtime::Allocation;
 use infer_cuda_kernels::runtime::Graph;
-use infer_ir::{StateKind, TensorNode, TensorOp, TensorStorage};
+use infer_ir::{DataflowGraph, StateKind, TensorNode, TensorOp, TensorStorage};
+use std::collections::BTreeSet;
 use std::slice::from_ref;
 
 /// Pooled speculation graph: `slots` state sets × `verify` contiguous candidate lanes each,
@@ -46,6 +47,9 @@ pub(super) struct SlotVerifyGraph {
     /// [`Self::fused`] it instead applies the `accepted + 1` committed lanes to the untouched
     /// slot state, and runs on every commit.
     restore: Vec<Vec<Graph>>,
+    /// Per-slot snapshot restores for uncovered recurrent states (such as `DilatedConv`) when
+    /// [`Self::fused`] handles the remaining recurrent nodes via snapshot-free commits.
+    checkpoint_restore: Vec<Vec<Graph>>,
     batched_commit: Option<CapturedCommit>,
     /// Recurrent nodes verify without writing state (`slot_recurrent`), so commits re-apply
     /// the accepted prefix instead of restoring snapshots.
@@ -77,6 +81,13 @@ pub(super) struct SlotVerifyGraph {
     // The shared batched arena anchors the graph's activations; declared last so the graph
     // and the restore graphs drop before it.
     _arena: ActivationArena,
+}
+
+/// Commit and rollback graphs captured alongside a pooled verification graph.
+struct VerifyRestores {
+    batched_commit: Option<CapturedCommit>,
+    restore: Vec<Vec<Graph>>,
+    checkpoint_restore: Vec<Vec<Graph>>,
 }
 
 /// Captured verification and commits retain all recurrent scratch and staged inputs.
@@ -148,23 +159,50 @@ fn validate_commits(pending: &[usize], commits: &[(usize, usize)]) -> Result<()>
     Ok(())
 }
 
-/// Whether every recurrent writer uses snapshot-free pooled verification.
-pub(super) fn fused_recurrent(graph: &infer_ir::DataflowGraph, verify: usize) -> bool {
-    (2..=MAX_VERIFICATION_WIDTH).contains(&verify)
-        && graph.nodes.iter().all(|node| {
-            !node.states.iter().any(|id| {
-                graph.tensors.iter().any(|spec| {
-                    spec.id == *id
-                        && matches!(
-                            spec.storage,
-                            TensorStorage::State {
-                                kind: StateKind::Conv | StateKind::LinearAttention,
-                                ..
-                            }
-                        )
-                })
-            }) || slot_recurrent::covers(node)
-        })
+/// Whether a graph's covered recurrent writers use snapshot-free pooled verification.
+///
+/// Any remaining non-covered recurrent states (for example `DilatedConv`) fall back to per-lane
+/// checkpoints through [`checkpoint_state_ids`], keeping the covered GDN states snapshot-free.
+pub(super) fn fused_recurrent(graph: &DataflowGraph, verify: usize) -> bool {
+    if !(2..=MAX_VERIFICATION_WIDTH).contains(&verify) {
+        return false;
+    }
+    let has_recurrent_state = graph.tensors.iter().any(|spec| {
+        matches!(
+            spec.storage,
+            TensorStorage::State {
+                kind: StateKind::Conv | StateKind::LinearAttention,
+                ..
+            }
+        )
+    });
+    !has_recurrent_state || graph.nodes.iter().any(slot_recurrent::covers)
+}
+
+/// Recurrent state tensors that require per-lane rollback checkpoints under `fused`.
+pub(super) fn checkpoint_state_ids(graph: &DataflowGraph, fused: bool) -> BTreeSet<TensorId> {
+    let mut ids = BTreeSet::new();
+    for spec in &graph.tensors {
+        if !matches!(
+            spec.storage,
+            TensorStorage::State {
+                kind: StateKind::Conv | StateKind::LinearAttention,
+                ..
+            }
+        ) {
+            continue;
+        }
+        let covered = fused
+            && graph
+                .nodes
+                .iter()
+                .filter(|node| node.states.contains(&spec.id))
+                .all(slot_recurrent::covers);
+        if !covered {
+            ids.insert(spec.id);
+        }
+    }
+    ids
 }
 
 impl BatchBuilder<'_> {
@@ -239,7 +277,12 @@ impl BatchBuilder<'_> {
         Ok(restore)
     }
 
-    fn slot_checkpoints(&self, lane_states: &[States], verify: usize) -> Result<Vec<Vec<States>>> {
+    fn slot_checkpoints(
+        &self,
+        lane_states: &[States],
+        verify: usize,
+        checkpoint_ids: &BTreeSet<TensorId>,
+    ) -> Result<Vec<Vec<States>>> {
         let budget = usize::try_from(self.device.profile()?.checkpoint_budget_bytes())
             .map_err(device_error)?;
         let mut checkpoints: Vec<Vec<States>> = Vec::with_capacity(lane_states.len());
@@ -249,13 +292,7 @@ impl BatchBuilder<'_> {
             for _ in 0..verify - 1 {
                 let mut snapshot = States::new();
                 for spec in &self.graph.tensors {
-                    if !matches!(
-                        spec.storage,
-                        TensorStorage::State {
-                            kind: StateKind::Conv | StateKind::LinearAttention,
-                            ..
-                        }
-                    ) {
+                    if !checkpoint_ids.contains(&spec.id) {
                         continue;
                     }
                     let mut copies = Vec::new();
@@ -339,6 +376,86 @@ impl BatchBuilder<'_> {
             })
     }
 
+    /// Try recording a batched stateless fused run (packed `MoE` `SwiGLU`/down+combine or
+    /// hyper-connection scale-split-silu / gated-add-scatter) opening at `index`.
+    fn record_verify_fused_run(
+        &mut self,
+        scope: &Recording<'_>,
+        arena: &mut ActivationArena,
+        metadata: &Allocation<i32>,
+        mode: CaptureMode,
+        index: usize,
+    ) -> Result<usize> {
+        let mut no_fusion = None;
+        let capture = Capture {
+            scope,
+            arena,
+            weights: self.weights,
+            nvfp4: self.nvfp4,
+            attention: self.attention,
+            states: self.states,
+            fp8_states: self.fp8_states,
+            metadata: buffer(metadata)?,
+            table: buffer(&self.tables[0])?,
+            external: buffer(self.external)?,
+            capacity: self.capacity,
+            fusion: &mut no_fusion,
+            mode,
+        };
+        let experts = capture.record_moe_fused_run(self.graph, index)?;
+        if experts > 0 {
+            return Ok(experts);
+        }
+        capture.record_hc_fused_run(self.graph, index)
+    }
+
+    /// Record a per-lane row operation across every verification lane, checkpointing
+    /// non-final lanes that mutate an uncovered recurrent state.
+    fn record_verify_row_lanes(
+        &mut self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &mut ActivationArena,
+        (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
+        (verify, metadata, checkpoints): (usize, &[Allocation<i32>], &mut [Vec<States>]),
+    ) -> Result<()> {
+        for (lane, lane_metadata) in metadata.iter().enumerate() {
+            let slot = lane / verify;
+            let position = lane % verify;
+            let mut capture = Capture {
+                scope,
+                arena,
+                weights: self.weights,
+                nvfp4: self.nvfp4,
+                attention: self.attention,
+                states: &mut lane_states[slot],
+                fp8_states: &mut lane_fp8[slot],
+                metadata: buffer(lane_metadata)?,
+                // The candidate lanes of one slot share that slot's cache.
+                table: buffer(&self.tables[slot])?,
+                external: buffer(&self.lane_external[lane])?,
+                capacity: self.capacity,
+                fusion: &mut self.lane_fusion[lane],
+                mode: CaptureMode::Row(lane),
+            };
+            // The state's writer saves its computed value before the next
+            // candidate can modify it. Inactive lanes skip both stores.
+            // The last candidate has no rollback snapshot.
+            if position + 1 < verify
+                && let Some(id) = node.states.first()
+                && let Some(snapshot) = checkpoints
+                    .get_mut(slot)
+                    .and_then(|per_slot| per_slot.get_mut(position))
+                    .and_then(|snapshot| snapshot.get_mut(id))
+            {
+                capture.record_row_checkpoint(node, lane, snapshot)?;
+            } else {
+                capture.record_row(node, lane)?;
+            }
+        }
+        Ok(())
+    }
+
     fn capture_slot_verify(
         &mut self,
         lane_states: &mut [States],
@@ -354,9 +471,18 @@ impl BatchBuilder<'_> {
         let mode = self.verification_mode();
         self.device.tile().capture(|scope| {
             let mut no_fusion = None;
+            let mut covered = 0usize;
             for (index, node) in self.graph.nodes.iter().enumerate() {
+                if index < covered {
+                    continue;
+                }
                 if let Some(profile) = profile.as_mut() {
                     profile.graph().boundary(scope, index, node)?;
+                }
+                let run = self.record_verify_fused_run(scope, arena, &metadata[0], mode, index)?;
+                if run > 0 {
+                    covered = index + run;
+                    continue;
                 }
                 if node.op == TensorOp::Linear {
                     batch_projection::record_slots(
@@ -409,42 +535,13 @@ impl BatchBuilder<'_> {
                             (staging, index, hardware, batch),
                         )?;
                     }
-                    Dispatch32::Row => {
-                        for (lane, lane_metadata) in metadata.iter().enumerate() {
-                            let slot = lane / verify;
-                            let position = lane % verify;
-                            let mut capture = Capture {
-                                scope,
-                                arena,
-                                weights: self.weights,
-                                nvfp4: self.nvfp4,
-                                attention: self.attention,
-                                states: &mut lane_states[slot],
-                                fp8_states: &mut lane_fp8[slot],
-                                metadata: buffer(lane_metadata)?,
-                                // The candidate lanes of one slot share that slot's cache.
-                                table: buffer(&self.tables[slot])?,
-                                external: buffer(&self.lane_external[lane])?,
-                                capacity: self.capacity,
-                                fusion: &mut self.lane_fusion[lane],
-                                mode: CaptureMode::Row(lane),
-                            };
-                            // The state's writer saves its computed value before the next
-                            // candidate can modify it. Inactive lanes skip both stores.
-                            // The last candidate has no rollback snapshot.
-                            if position + 1 < verify
-                                && let Some(id) = node.states.first()
-                                && let Some(snapshot) = checkpoints
-                                    .get_mut(slot)
-                                    .and_then(|per_slot| per_slot.get_mut(position))
-                                    .and_then(|snapshot| snapshot.get_mut(id))
-                            {
-                                capture.record_row_checkpoint(node, lane, snapshot)?;
-                            } else {
-                                capture.record_row(node, lane)?;
-                            }
-                        }
-                    }
+                    Dispatch32::Row => self.record_verify_row_lanes(
+                        scope,
+                        node,
+                        arena,
+                        (lane_states, lane_fp8),
+                        (verify, metadata, checkpoints),
+                    )?,
                 }
             }
             if let Some(profile) = profile.as_mut() {
@@ -486,6 +583,58 @@ impl BatchBuilder<'_> {
         Ok(lanes)
     }
 
+    /// Build commit and rollback graphs for a slot verification graph.
+    fn build_verify_restores(
+        &self,
+        (lane_states, roots): (&mut [States], &mut States),
+        arena: &ActivationArena,
+        (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
+        (recurrent, checkpoints, has_checkpoints): (&RecurrentCapture, &[Vec<States>], bool),
+        (slots, verify, fused): (usize, usize, bool),
+    ) -> Result<VerifyRestores> {
+        let batched_commit = if fused
+            && CapturedCommit::supported(&self.graph.nodes, &recurrent.parameters, roots, slots)
+        {
+            Some(CapturedCommit::new(
+                self.device,
+                &self.weights.kernels,
+                &self.graph.nodes,
+                roots,
+                (&recurrent.staging, &recurrent.parameters, metadata_owner),
+                (slots, verify),
+            )?)
+        } else {
+            None
+        };
+        let wide = fused
+            && verify != slot_recurrent::LANES
+            && self.graph.nodes.iter().any(slot_recurrent::covers);
+        if wide && batched_commit.is_none() {
+            return Err(Error::unsupported(
+                "wide slot verification needs a batched commit",
+            ));
+        }
+        let restore = if wide {
+            Vec::new()
+        } else if fused && verify == slot_recurrent::LANES {
+            self.capture_commits(lane_states, arena, metadata, (verify, &recurrent.staging))?
+        } else if !fused {
+            self.capture_restores(lane_states, checkpoints)?
+        } else {
+            Vec::new()
+        };
+        let checkpoint_restore = if fused && has_checkpoints {
+            self.capture_restores(lane_states, checkpoints)?
+        } else {
+            Vec::new()
+        };
+        Ok(VerifyRestores {
+            batched_commit,
+            restore,
+            checkpoint_restore,
+        })
+    }
+
     /// [`Self::build_slot_verify`] over the pool's first `lane_states.len()` slots, whose
     /// contiguous state families `roots` cover exactly those slots. A narrower graph over the
     /// low slots of a pool replays fewer lanes when only those slots are busy, and stages its
@@ -502,10 +651,11 @@ impl BatchBuilder<'_> {
         let slots = lane_states.len();
         let lanes = self.verify_lanes(slots, verify, lane_fp8.len())?;
         let fused = fused_recurrent(self.graph, verify);
-        let mut checkpoints = if fused {
+        let checkpoint_ids = checkpoint_state_ids(self.graph, fused);
+        let mut checkpoints = if checkpoint_ids.is_empty() {
             (0..slots).map(|_| Vec::new()).collect()
         } else {
-            self.slot_checkpoints(lane_states, verify)?
+            self.slot_checkpoints(lane_states, verify, &checkpoint_ids)?
         };
         let mut arena = ActivationArena::new_batched(
             self.device,
@@ -532,35 +682,17 @@ impl BatchBuilder<'_> {
             (&mut checkpoints, &mut recurrent.staging),
             &mut profile,
         )?;
-        let batched_commit = if fused
-            && CapturedCommit::supported(&self.graph.nodes, &recurrent.parameters, roots, slots)
-        {
-            Some(CapturedCommit::new(
-                self.device,
-                &self.weights.kernels,
-                &self.graph.nodes,
-                roots,
-                (&recurrent.staging, &recurrent.parameters, &metadata_owner),
-                (slots, verify),
-            )?)
-        } else {
-            None
-        };
-        let wide = fused
-            && verify != slot_recurrent::LANES
-            && self.graph.nodes.iter().any(slot_recurrent::covers);
-        if wide && batched_commit.is_none() {
-            return Err(Error::unsupported(
-                "wide slot verification needs a batched commit",
-            ));
-        }
-        let restore = if wide {
-            Vec::new()
-        } else if fused && verify == slot_recurrent::LANES {
-            self.capture_commits(lane_states, &arena, &metadata, (verify, &recurrent.staging))?
-        } else {
-            self.capture_restores(lane_states, &checkpoints)?
-        };
+        let VerifyRestores {
+            batched_commit,
+            restore,
+            checkpoint_restore,
+        } = self.build_verify_restores(
+            (lane_states, roots),
+            &arena,
+            (&metadata, &metadata_owner),
+            (&recurrent, &checkpoints, !checkpoint_ids.is_empty()),
+            (slots, verify, fused),
+        )?;
         let hidden = take_result(&arena, self.graph.hidden)?;
         let logits = take_result(&arena, self.graph.logits)?;
         let features = self.graph.features.map(|id| take_result(&arena, Some(id)));
@@ -575,6 +707,7 @@ impl BatchBuilder<'_> {
             token_readout,
             graph,
             restore,
+            checkpoint_restore,
             batched_commit,
             fused,
             readbacks: Readbacks::contiguous(self.device, &hidden, &logits, lanes)?,
@@ -731,6 +864,16 @@ impl SlotVerifyGraph {
                 {
                     device.tile().submit(restore)?;
                 }
+            }
+        }
+        for &(slot, accepted) in commits {
+            if accepted + 1 < self.verify
+                && let Some(restore) = self
+                    .checkpoint_restore
+                    .get(slot)
+                    .and_then(|per_slot| per_slot.get(accepted))
+            {
+                device.tile().submit(restore)?;
             }
         }
         for &(slot, accepted) in commits {
