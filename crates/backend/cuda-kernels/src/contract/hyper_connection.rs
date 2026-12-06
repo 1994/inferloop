@@ -1,12 +1,9 @@
-//! Kernel contract for hyper-connection and Engram/PLE decoder operators.
+//! Kernel contract for multi-stream hyper-connection decoder operators.
 use crate::contract::buffer::Buffer;
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 
-/// Maximum PLE dilated convolution history length supported by the device kernel.
-pub const MAX_PLE_CONV_HISTORY: usize = 24;
-
-/// Common `[rows, streams, width]` geometry for hyper-connection and PLE launches.
+/// Common `[rows, streams, width]` geometry for multi-stream residual launches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamShape {
     pub rows: usize,
@@ -14,15 +11,7 @@ pub struct StreamShape {
     pub width: usize,
 }
 
-/// Geometry of a dilated depthwise 1-D convolution.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DilatedConvPlan {
-    pub channels: usize,
-    pub kernel: usize,
-    pub dilation: usize,
-}
-
-/// Hyper-connection and Engram/PLE operator family.
+/// Hyper-connection operator family.
 pub trait HyperConnectionOps: Send + Sync {
     /// Elementwise scalar multiplication `out[i] = x[i] * scale`.
     /// # Errors
@@ -97,76 +86,6 @@ pub trait HyperConnectionOps: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, out, residual, block_out, inject, shape);
         Err(unsupported("HyperConnectionOps::stream_scatter_add"))
-    }
-
-    /// Engram per-stream signed-sqrt sigmoid gate applied to broadcast `value`.
-    /// # Errors
-    /// Fails when buffer extents disagree or the launch is rejected.
-    fn ple_gate(
-        &self,
-        recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        key: Buffer<'_, f32>,
-        query: Buffer<'_, f32>,
-        value: Buffer<'_, f32>,
-        shape: StreamShape,
-    ) -> Result<()> {
-        let _ = (recording, out, key, query, value, shape);
-        Err(unsupported("HyperConnectionOps::ple_gate"))
-    }
-
-    /// Decode / per-lane causal dilated depthwise conv1d + `SiLU`.
-    /// # Errors
-    /// Fails when buffer extents disagree or the launch is rejected.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Kernel launch binds output, state, input, weight, metadata, lane count and plan"
-    )]
-    fn ple_dilated_conv_lanes(
-        &self,
-        recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        state: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
-        weight: Buffer<'_, f32>,
-        metadata: Buffer<'_, i32>,
-        lanes: usize,
-        plan: DilatedConvPlan,
-        check_active: bool,
-    ) -> Result<()> {
-        let _ = (
-            recording,
-            out,
-            state,
-            x,
-            weight,
-            metadata,
-            lanes,
-            plan,
-            check_active,
-        );
-        Err(unsupported("HyperConnectionOps::ple_dilated_conv_lanes"))
-    }
-
-    /// Prefill causal dilated depthwise conv1d + `SiLU` for one contiguous prompt chunk.
-    /// # Errors
-    /// Fails when buffer extents disagree or the launch is rejected.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Kernel launch binds output, state, input, weight, metadata and plan"
-    )]
-    fn ple_dilated_conv_prefill(
-        &self,
-        recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        state: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
-        weight: Buffer<'_, f32>,
-        metadata: Buffer<'_, i32>,
-        plan: DilatedConvPlan,
-    ) -> Result<()> {
-        let _ = (recording, out, state, x, weight, metadata, plan);
-        Err(unsupported("HyperConnectionOps::ple_dilated_conv_prefill"))
     }
 
     /// Fused `scale_const` + optional `split` + `silu` on the leading `split_a` columns.

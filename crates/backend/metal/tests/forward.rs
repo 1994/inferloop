@@ -389,9 +389,9 @@ fn synthetic_qwen4_model() -> (ModelIr, PleNgram) {
             low_rank: 8,
             fused_down_inject: true,
             fused_linear_projections: true,
-            ple: Some(ple.clone()),
             sparse_attention_budget: Some(8),
         })),
+        ple: Some(ple.clone()),
     };
     (model, ple)
 }

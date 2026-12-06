@@ -1,3 +1,4 @@
+use crate::ple;
 use infer_core::{Error, IdAllocator, Result, TensorId};
 use infer_ir::{
     BackboneKind, DType, DataflowGraph, FeedForward, Head, Mixer, ModelIr, Rotary, StateKind,
@@ -133,6 +134,10 @@ pub fn lower(model: &ModelIr) -> Result<DataflowGraph> {
     }
     let hidden_size = model.hidden_size;
     let mut b = Builder::new();
+    let ple_emb = match &model.ple {
+        Some(ple) => Some(ple::embed(&mut b, ple)?),
+        None => None,
+    };
     let embedding = b.weight(
         "embed_tokens.weight".into(),
         vec![model.vocab_size, hidden_size],
@@ -141,6 +146,11 @@ pub fn lower(model: &ModelIr) -> Result<DataflowGraph> {
     for (layer, mixer) in model.mixers.iter().enumerate() {
         b.layer = Some(layer);
         let prefix = format!("layers.{layer}");
+        if let (Some(ple), Some(emb)) = (&model.ple, ple_emb)
+            && ple.layer == layer
+        {
+            x = ple::inject(&mut b, model, 1, ple, emb, x)?;
+        }
         let norm = b.norm(
             x,
             format!("{prefix}.input_layernorm.weight"),

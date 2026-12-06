@@ -13,8 +13,10 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 mod activations;
 mod draft;
+mod hyper_connection;
 mod mlx;
 mod modelopt;
+mod ple;
 pub use draft::DFlash2Package;
 
 /// Values sharing one E4M3 block scale in an NVFP4 weight.
@@ -122,13 +124,13 @@ pub enum DeviceWeight {
         format: AffineFormat,
     },
     /// Weight-only NVFP4 as NVIDIA Model Optimizer stores it: packed E2M1 code pairs, one E4M3
-    /// scale per 16 columns, and the factor `amax / denominator` from one stored `amax` element
-    /// and a shared denominator.
+    /// scale per 16 columns, and the per-matrix factor (`amax / denominator` when `denominator`
+    /// is present, or `amax` directly for `ModelOpt` `weight_scale_2`).
     Nvfp4Amax {
         data: WeightSource,
         scale: WeightSource,
         amax: WeightSource,
-        denominator: WeightSource,
+        denominator: Option<WeightSource>,
     },
     /// MXFP8: E4M3 values with one UE8M0 exponent per 32 columns of a row.
     Mxfp8 {
@@ -336,34 +338,7 @@ impl QuantizedPackage {
         let mut value: serde_json::Value =
             serde_json::from_slice(config).map_err(|e| Error::invalid(e.to_string()))?;
         if let Some(quantization) = MlxQuantization::parse(&value)? {
-            let model_type = value["model_type"]
-                .as_str()
-                .ok_or_else(|| Error::invalid("MLX config lacks model_type"))?;
-            let adapter = registry.mlx().architecture(model_type)?;
-            let provider = registry.resolve(config)?;
-            let imported = provider.import(id, config)?;
-            let graph = provider.graph(&imported.model)?;
-            let TensorFiles { shards, tensor_map } = source.tensor_files()?;
-            let mut package = Self {
-                provider,
-                imported,
-                graph,
-                weights: BTreeMap::new(),
-                mtp: BTreeMap::new(),
-                dflash2: None,
-                ple_table: None,
-                kv_cache_dtype: None,
-                shards,
-                tensor_map,
-                activation_rules: Vec::new(),
-                gguf: None,
-                gguf_dense: BTreeMap::new(),
-                decoded: BTreeMap::new(),
-                vision_sources: BTreeMap::new(),
-                modelopt: BTreeMap::new(),
-            };
-            package.bind_mlx(adapter, &quantization)?;
-            return Ok(package);
+            return Self::open_mlx(registry, &source, config, &value, id, &quantization);
         }
         let mut modelopt = BTreeMap::new();
         if let Some(quant) = value.get("quantization_config")
@@ -392,9 +367,17 @@ impl QuantizedPackage {
             validate_groups(quant)?;
         }
         let provider = registry.resolve(config)?;
-        let imported = provider.import(id, config)?;
-        let graph = provider.graph(&imported.model)?;
+        let mut imported = provider.import(id, config)?;
         let TensorFiles { shards, tensor_map } = source.tensor_files()?;
+        ple::hydrate_safetensors_ple(
+            &value,
+            &mut imported.model,
+            provider.weight_prefixes(),
+            provider.anchor_slot(),
+            &shards,
+            &tensor_map,
+        )?;
+        let graph = provider.graph(&imported.model)?;
         let mut package = Self {
             provider,
             imported,
@@ -414,7 +397,46 @@ impl QuantizedPackage {
             vision_sources: BTreeMap::new(),
         };
         package.bind_backbone()?;
+        package.bind_safetensors_ple()?;
         package.bind_mtp()?;
+        Ok(package)
+    }
+
+    fn open_mlx(
+        registry: &ModelRegistry,
+        source: &PackageSource,
+        config: &[u8],
+        value: &serde_json::Value,
+        id: ModelId,
+        quantization: &MlxQuantization,
+    ) -> Result<Self> {
+        let model_type = value["model_type"]
+            .as_str()
+            .ok_or_else(|| Error::invalid("MLX config lacks model_type"))?;
+        let adapter = registry.mlx().architecture(model_type)?;
+        let provider = registry.resolve(config)?;
+        let imported = provider.import(id, config)?;
+        let graph = provider.graph(&imported.model)?;
+        let TensorFiles { shards, tensor_map } = source.tensor_files()?;
+        let mut package = Self {
+            provider,
+            imported,
+            graph,
+            weights: BTreeMap::new(),
+            mtp: BTreeMap::new(),
+            dflash2: None,
+            ple_table: None,
+            kv_cache_dtype: None,
+            shards,
+            tensor_map,
+            activation_rules: Vec::new(),
+            gguf: None,
+            gguf_dense: BTreeMap::new(),
+            decoded: BTreeMap::new(),
+            vision_sources: BTreeMap::new(),
+            modelopt: BTreeMap::new(),
+        };
+        package.bind_mlx(adapter, quantization)?;
         Ok(package)
     }
 
@@ -526,10 +548,7 @@ impl QuantizedPackage {
     }
 
     fn bind_gguf_ple(&mut self) -> Result<()> {
-        let Some(infer_ir::Topology::HyperConnection(hc)) = &self.imported.model.topology else {
-            return Ok(());
-        };
-        let Some(ple) = &hc.ple else {
+        let Some(ple) = &self.imported.model.ple else {
             return Ok(());
         };
         let package = self
@@ -860,7 +879,14 @@ impl QuantizedPackage {
         let mut weights = BTreeMap::new();
         for spec in &self.graph.tensors {
             if let TensorStorage::Weight { slot } = &spec.storage {
-                let name = self.provider.weight_source(slot, prefix);
+                let mut name = self.provider.weight_source(slot, prefix);
+                if !self.tensor_map.contains_key(&name)
+                    && let Some(alias) = ple::hf_ple_alias(&name)
+                        .or_else(|| hyper_connection::hf_hyper_connection_alias(&name))
+                    && self.tensor_map.contains_key(&alias)
+                {
+                    name = alias;
+                }
                 let weight = if self.provider.padded_rows(slot) {
                     DeviceWeight::Float {
                         data: leading_rows(self.source(&name)?, &spec.shape)?,
@@ -872,6 +898,27 @@ impl QuantizedPackage {
             }
         }
         self.weights = weights;
+        Ok(())
+    }
+
+    fn bind_safetensors_ple(&mut self) -> Result<()> {
+        let Some(ple) = &self.imported.model.ple else {
+            return Ok(());
+        };
+        let anchor = self.provider.anchor_slot();
+        let prefix = self
+            .provider
+            .weight_prefixes()
+            .iter()
+            .copied()
+            .find(|prefix| self.tensor_map.contains_key(&format!("{prefix}{anchor}")))
+            .ok_or_else(|| Error::invalid(format!("missing {anchor} tensor")))?;
+        self.ple_table = Some(ple::bind_safetensors_ple(
+            ple,
+            prefix,
+            &self.shards,
+            &self.tensor_map,
+        )?);
         Ok(())
     }
 
@@ -985,7 +1032,7 @@ impl QuantizedPackage {
                     columns / NVFP4_SCALE_COLUMNS,
                 )?,
                 amax: element_view(companion("_amax")?, expert)?,
-                denominator: companion("_outer_scale_denominator")?,
+                denominator: Some(companion("_outer_scale_denominator")?),
             }),
             Some(modelopt::Format::Mxfp8) => Ok(DeviceWeight::Mxfp8 {
                 data: Self::expert_view(source, expert, 0, *rows, *rows, *columns)?,
@@ -1149,11 +1196,30 @@ impl QuantizedPackage {
         {
             return self.bind_nvfp4(base, shape);
         }
+        if modelopt::lookup(&self.modelopt, name) == Some(modelopt::Format::Nvfp4Scale) {
+            return self.bind_modelopt_nvfp4(base, shape);
+        }
         let data = self.source(name)?;
         // Block scales exist only where the checkpoint stores FP8 bytes: a group target like
         // `Linear` also names embeddings and norms, which stay in their own dtype.
         if data.dtype != TensorDtype::F8E4m3 {
-            if !data.dtype.is_host_float() || data.shape != shape {
+            if !data.dtype.is_host_float() {
+                return Err(Error::invalid(format!(
+                    "{name}: floating weight dtype mismatch"
+                )));
+            }
+            if data.shape != shape {
+                if shape.len() == 2 && data.shape == [shape[0], 1, shape[1]] {
+                    let mut squeezed = data;
+                    squeezed.view = Some(WeightView {
+                        stored_shape: squeezed.shape.clone(),
+                        element_offset: 0,
+                        rows: Vec::new(),
+                        columns: None,
+                    });
+                    squeezed.shape = shape.to_vec();
+                    return Ok(DeviceWeight::Float { data: squeezed });
+                }
                 return Err(Error::invalid(format!(
                     "{name}: floating weight dtype/shape mismatch"
                 )));
@@ -1214,6 +1280,27 @@ impl QuantizedPackage {
             scale,
             global,
             input_global,
+        })
+    }
+
+    fn bind_modelopt_nvfp4(&self, base: &str, shape: &[usize]) -> Result<DeviceWeight> {
+        if shape.len() != 2 {
+            return Err(Error::invalid("quantized weights must be matrices"));
+        }
+        let data = self.source(&format!("{base}.weight"))?;
+        let scale = self.source(&format!("{base}.weight_scale"))?;
+        validate_nvfp4(base, shape, &data, &scale)?;
+        let scale2 = self.source(&format!("{base}.weight_scale_2"))?;
+        if scale2.dtype != TensorDtype::F32 || !(scale2.shape.is_empty() || scale2.shape == [1]) {
+            return Err(Error::invalid(format!(
+                "{base}: invalid modelopt weight_scale_2"
+            )));
+        }
+        Ok(DeviceWeight::Nvfp4Amax {
+            data,
+            scale,
+            amax: scale2,
+            denominator: None,
         })
     }
 

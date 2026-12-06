@@ -50,7 +50,7 @@ const IQ4_NL_BYTES: usize = 18;
 /// Stored bytes of one `IQ4_XS` super-block.
 const IQ4_XS_BYTES: usize = 136;
 /// Every entry of the module.
-const ENTRIES: [&str; 28] = [
+const ENTRIES: [&str; 30] = [
     "expert_nvfp4",
     "expert_mxfp8",
     "expert_q8_0",
@@ -67,12 +67,14 @@ const ENTRIES: [&str; 28] = [
     "expert_major_q6_k",
     "expert_major_iq4_nl",
     "expert_major_iq4_xs",
+    "expert_swiglu_nvfp4",
     "expert_swiglu_q8_0",
     "expert_swiglu_q4_k",
     "expert_swiglu_q5_k",
     "expert_swiglu_q6_k",
     "expert_swiglu_iq4_nl",
     "expert_swiglu_iq4_xs",
+    "expert_down_combine_nvfp4",
     "expert_down_combine_q8_0",
     "expert_down_combine_q4_k",
     "expert_down_combine_q5_k",
@@ -285,7 +287,7 @@ const fn raw_bank_spec(
     }
 }
 
-/// Record fused `silu(gate(x)) * up(x)` over two matched raw GGML expert banks in decode.
+/// Record fused `silu(gate(x)) * up(x)` over two matched packed expert banks in decode.
 pub(super) fn experts_swiglu(
     ordinal: usize,
     recording: &Recording<'_>,
@@ -293,6 +295,28 @@ pub(super) fn experts_swiglu(
     (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
     (gate, up): (ExpertWeight<'_>, ExpertWeight<'_>),
 ) -> Result<bool> {
+    if let (
+        ExpertWeight::Nvfp4 {
+            codes: g_codes,
+            scales: g_scales,
+            factors: g_factors,
+        },
+        ExpertWeight::Nvfp4 {
+            codes: u_codes,
+            scales: u_scales,
+            factors: u_factors,
+        },
+    ) = (gate, up)
+    {
+        return experts_swiglu_nvfp4(
+            ordinal,
+            recording,
+            plan,
+            (out, x, routes),
+            (g_codes, g_scales, g_factors),
+            (u_codes, u_scales, u_factors),
+        );
+    }
     let Some((gate_tag, gate_blocks, block_elems, block_bytes)) = raw_bank_spec(gate) else {
         return Ok(false);
     };
@@ -373,7 +397,7 @@ pub(super) fn experts_swiglu(
     Ok(true)
 }
 
-/// Record fused down-projection + weighted combine over a raw GGML expert bank in decode.
+/// Record fused down-projection + weighted combine over a packed expert bank in decode.
 pub(super) fn experts_down_combine(
     ordinal: usize,
     recording: &Recording<'_>,
@@ -381,6 +405,20 @@ pub(super) fn experts_down_combine(
     (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
     weight: ExpertWeight<'_>,
 ) -> Result<bool> {
+    if let ExpertWeight::Nvfp4 {
+        codes,
+        scales,
+        factors,
+    } = weight
+    {
+        return experts_down_combine_nvfp4(
+            ordinal,
+            recording,
+            plan,
+            (out, x, routes),
+            (codes, scales, factors),
+        );
+    }
     let Some((tag, blocks, block_elems, block_bytes)) = raw_bank_spec(weight) else {
         return Ok(false);
     };
@@ -427,6 +465,169 @@ pub(super) fn experts_down_combine(
         Argument::buffer(x),
         Argument::buffer(routes),
         Argument::buffer(blocks),
+        Argument::I32(index(tokens)?),
+        Argument::I32(index(active)?),
+        Argument::I32(index(rows)?),
+        Argument::I32(index(input)?),
+        Argument::I32(index(experts)?),
+    ];
+    let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid,
+            threads: DOWN_COMBINE_THREADS,
+            arguments,
+            dependent: entries.pdl,
+        },
+        keep,
+    )?;
+    Ok(true)
+}
+
+fn experts_swiglu_nvfp4(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &ExpertPlan,
+    (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
+    (g_codes, g_scales, g_factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
+    (u_codes, u_scales, u_factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
+) -> Result<bool> {
+    let ExpertPlan {
+        experts,
+        active,
+        rows,
+        input,
+        routed_input,
+    } = *plan;
+    let per_token = active
+        .checked_mul(rows)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| Error::invalid("fused NVFP4 expert plan"))?;
+    if !out.len().is_multiple_of(per_token) || experts == 0 {
+        return Err(Error::invalid("fused NVFP4 expert output"));
+    }
+    let tokens = out.len() / per_token;
+    if tokens * active >= experts.max(EXPERT_MAJOR_ROWS) {
+        return Ok(false);
+    }
+    let x_rows = tokens * if routed_input { active } else { 1 };
+    let cells = experts * rows;
+    if x.len() != x_rows * input
+        || routes.len() != tokens * active * 2
+        || !input.is_multiple_of(BLOCK)
+        || g_codes.len() != cells * input / 2
+        || g_scales.len() != cells * input / NVFP4_GROUP
+        || g_factors.len() != experts
+        || u_codes.len() != cells * input / 2
+        || u_scales.len() != cells * input / NVFP4_GROUP
+        || u_factors.len() != experts
+    {
+        return Err(Error::invalid("fused NVFP4 expert swiglu operands"));
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let function = entries
+        .functions
+        .get("expert_swiglu_nvfp4")
+        .ok_or_else(|| Error::invariant("fused NVFP4 expert swiglu entry missing"))?;
+    let grid = u32::try_from((out.len() * WARP).div_ceil(THREADS as usize))
+        .map_err(|_| Error::invalid("fused NVFP4 expert swiglu grid"))?;
+    recording.retain(out);
+    recording.retain(x);
+    recording.retain(routes);
+    recording.retain(g_codes);
+    recording.retain(g_scales);
+    recording.retain(g_factors);
+    recording.retain(u_codes);
+    recording.retain(u_scales);
+    recording.retain(u_factors);
+    let arguments = vec![
+        Argument::buffer(out),
+        Argument::buffer(x),
+        Argument::buffer(routes),
+        Argument::buffer(g_codes),
+        Argument::buffer(g_scales),
+        Argument::buffer(g_factors),
+        Argument::buffer(u_codes),
+        Argument::buffer(u_scales),
+        Argument::buffer(u_factors),
+        Argument::I32(index(tokens)?),
+        Argument::I32(index(active)?),
+        Argument::I32(index(rows)?),
+        Argument::I32(index(input)?),
+        Argument::I32(i32::from(routed_input)),
+        Argument::I32(index(experts)?),
+    ];
+    let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid,
+            threads: THREADS,
+            arguments,
+            dependent: entries.pdl,
+        },
+        keep,
+    )?;
+    Ok(true)
+}
+
+fn experts_down_combine_nvfp4(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &ExpertPlan,
+    (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
+    (codes, scales, factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
+) -> Result<bool> {
+    let ExpertPlan {
+        experts,
+        active,
+        rows,
+        input,
+        routed_input,
+    } = *plan;
+    if !routed_input || experts == 0 || active == 0 || rows == 0 || !out.len().is_multiple_of(rows)
+    {
+        return Ok(false);
+    }
+    let tokens = out.len() / rows;
+    if tokens == 0 || tokens > MAX_DOWN_COMBINE_TOKENS {
+        return Ok(false);
+    }
+    let cells = experts * rows;
+    if x.len() != tokens * active * input
+        || routes.len() != tokens * active * 2
+        || !input.is_multiple_of(BLOCK)
+        || codes.len() != cells * input / 2
+        || scales.len() != cells * input / NVFP4_GROUP
+        || factors.len() != experts
+    {
+        return Err(Error::invalid("fused NVFP4 expert down combine operands"));
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let function = entries
+        .functions
+        .get("expert_down_combine_nvfp4")
+        .ok_or_else(|| Error::invariant("fused NVFP4 expert down combine entry missing"))?;
+    let grid = u32::try_from((tokens * rows * WARP).div_ceil(DOWN_COMBINE_THREADS as usize))
+        .map_err(|_| Error::invalid("fused NVFP4 expert down combine grid"))?;
+    recording.retain(out);
+    recording.retain(x);
+    recording.retain(routes);
+    recording.retain(codes);
+    recording.retain(scales);
+    recording.retain(factors);
+    let arguments = vec![
+        Argument::buffer(out),
+        Argument::buffer(x),
+        Argument::buffer(routes),
+        Argument::buffer(codes),
+        Argument::buffer(scales),
+        Argument::buffer(factors),
         Argument::I32(index(tokens)?),
         Argument::I32(index(active)?),
         Argument::I32(index(rows)?),

@@ -11,7 +11,7 @@
 use infer_core::{Error, ModelId, Result};
 use infer_ir::{
     BackboneKind, CapabilityRequirements, DType, FeedForward, Head, Mixer, Modality, ModelIr,
-    PleEncoder, Pooling, PositionSpec, StateKind, StateRequirement, Topology,
+    PleEncoder, PleNgram, Pooling, PositionSpec, StateKind, StateRequirement, Topology,
 };
 use infer_model_input::vision::validate as validate_vision;
 use infer_spi::{DraftHead, ImportedModel, ModalityPlan, PrecisionPolicy};
@@ -146,6 +146,7 @@ pub struct ModelSpec {
     modality_plans: Vec<ModalityPlan>,
     state: Option<Vec<StateRequirement>>,
     topology: Option<Topology>,
+    ple: Option<PleNgram>,
     media_features: usize,
     requirements: CapabilityRequirements,
     precision: PrecisionPolicy,
@@ -184,6 +185,7 @@ impl ModelSpec {
             modality_plans: Vec::new(),
             state: None,
             topology: None,
+            ple: None,
             media_features: 0,
             requirements: CapabilityRequirements::default(),
             precision: PrecisionPolicy::default(),
@@ -257,6 +259,13 @@ impl ModelSpec {
     #[must_use]
     pub fn with_topology(mut self, topology: Topology) -> Self {
         self.topology = Some(topology);
+        self
+    }
+
+    /// Attach a standalone per-layer n-gram embedding ([`PleNgram`]) capability.
+    #[must_use]
+    pub fn with_ple(mut self, ple: PleNgram) -> Self {
+        self.ple = Some(ple);
         self
     }
 
@@ -354,11 +363,12 @@ impl ModelSpec {
                     explicit
                 } else {
                     let mut derived = derive_decoder_state(&self.geometry.mixers)?;
-                    if let Some(Topology::HyperConnection(hc)) = &self.topology
-                        && let Some(ple) = &hc.ple
-                    {
-                        let elements = hc
-                            .streams
+                    if let Some(ple) = &self.ple {
+                        let streams = match &self.topology {
+                            Some(Topology::HyperConnection(hc)) => hc.streams,
+                            _ => 1,
+                        };
+                        let elements = streams
                             .checked_mul(self.geometry.hidden_size)
                             .and_then(|dim| dim.checked_mul(ple.conv_history()))
                             .ok_or_else(|| Error::invalid("PLE convolution state overflow"))?;
@@ -407,6 +417,7 @@ impl ModelSpec {
             embedding_dim: self.embedding_dim,
             default_pooling: self.default_pooling,
             topology: self.topology,
+            ple: self.ple,
         };
         model.validate()?;
         let mut imported = ImportedModel::new(model, self.draft_layers);

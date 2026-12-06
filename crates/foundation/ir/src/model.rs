@@ -1,4 +1,4 @@
-use crate::{DType, Modality, Pooling, Topology};
+use crate::{DType, Modality, PleNgram, Pooling, Topology};
 use infer_core::{Error, ModelId, Result};
 use serde::{Deserialize, Serialize};
 
@@ -194,6 +194,9 @@ pub struct ModelIr {
     /// Wiring between layer applications beyond a plain residual stream, when the family has it.
     #[serde(default)]
     pub topology: Option<Topology>,
+    /// Optional Per-Layer N-gram Embedding (PLE / Engram) capability, orthogonal to topology.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple: Option<PleNgram>,
 }
 impl ModelIr {
     /// Width of one embedding vector produced by this model.
@@ -310,6 +313,9 @@ impl ModelIr {
             if state.layer >= self.mixers.len() || state.elements == 0 {
                 return Err(Error::invalid("invalid state requirement"));
             }
+        }
+        if let Some(ple) = &self.ple {
+            ple.validate(self.mixers.len())?;
         }
         match &self.topology {
             Some(Topology::BlockResidual(block)) => block.validate(self.mixers.len()),

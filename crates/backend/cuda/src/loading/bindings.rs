@@ -7,7 +7,7 @@ use crate::constants::GIB;
 use crate::constants::MAX_PREFILL_LANES;
 use crate::device::DeviceProfile;
 use crate::mlp::ProjectionWeight;
-use crate::resident::capture_hyper_connection::MAX_PLE_STAGING_ROWS;
+use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
 use crate::resident::narrow_kv::NarrowElement;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::tuning::select_tiling;
@@ -143,6 +143,49 @@ pub(super) fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> Progr
 }
 
 /// Bind every graph weight: projections choose a tile, embeddings and constants get uploaded.
+fn allocate_ple_staging(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    weights: &mut ProgramWeights,
+) -> Result<()> {
+    if let Some(width) = graph.nodes.iter().find_map(|node| match node.op {
+        TensorOp::PleEmbed { width } => Some(width),
+        _ => None,
+    }) {
+        let elements = MAX_PLE_STAGING_ROWS
+            .checked_mul(width)
+            .ok_or_else(|| Error::invalid("PLE staging buffer overflow"))?;
+        weights.ple_staging = Some(device.runtime().zeros(elements)?);
+    }
+    Ok(())
+}
+
+fn graph_input_set(
+    graph: &DataflowGraph,
+    predicate: impl Fn(&TensorOp) -> bool,
+    slot: usize,
+) -> BTreeSet<TensorId> {
+    graph
+        .nodes
+        .iter()
+        .filter(|n| predicate(&n.op))
+        .map(|n| n.inputs[slot])
+        .collect()
+}
+
+fn grouped_norm_offsets(graph: &DataflowGraph) -> BTreeMap<TensorId, f32> {
+    graph
+        .nodes
+        .iter()
+        .filter_map(|n| match n.op {
+            TensorOp::GroupedRmsNorm { offset, .. } if offset != 0.0 => {
+                n.inputs.get(1).map(|&id| (id, offset))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn bind_tensors(
     device: &CudaDevice,
     profile: &DeviceProfile,
@@ -154,29 +197,10 @@ fn bind_tensors(
 ) -> Result<()> {
     let (banks, bank_ids) = experts::load(device, package)?;
     weights.expert_banks = banks;
-    if let Some(width) = package.graph.nodes.iter().find_map(|node| match node.op {
-        TensorOp::PleEmbed { width } => Some(width),
-        _ => None,
-    }) {
-        let elements = MAX_PLE_STAGING_ROWS
-            .checked_mul(width)
-            .ok_or_else(|| Error::invalid("PLE staging buffer overflow"))?;
-        weights.ple_staging = Some(device.runtime().zeros(elements)?);
-    }
-    let projections: BTreeSet<_> = package
-        .graph
-        .nodes
-        .iter()
-        .filter(|n| n.op == TensorOp::Linear)
-        .map(|n| n.inputs[1])
-        .collect();
-    let embeddings: BTreeSet<_> = package
-        .graph
-        .nodes
-        .iter()
-        .filter(|n| n.op == TensorOp::Embedding)
-        .map(|n| n.inputs[0])
-        .collect();
+    allocate_ple_staging(device, &package.graph, weights)?;
+    let projections = graph_input_set(&package.graph, |op| *op == TensorOp::Linear, 1);
+    let embeddings = graph_input_set(&package.graph, |op| *op == TensorOp::Embedding, 0);
+    let grouped_norm_offsets = grouped_norm_offsets(&package.graph);
     let total = package
         .graph
         .tensors
@@ -234,6 +258,11 @@ fn bind_tensors(
             let mut values = floats(package, source.data())?;
             if let Some(pad) = pad {
                 values = pad.gain(&values)?;
+            }
+            if let Some(&offset) = grouped_norm_offsets.get(&tensor.id) {
+                for value in &mut values {
+                    *value += offset;
+                }
             }
             weights
                 .constants

@@ -31,7 +31,8 @@ pub fn execute(
             streams,
             head_dim,
             epsilon,
-        } => grouped_rms_norm(inputs, streams, head_dim, epsilon),
+            offset,
+        } => grouped_rms_norm(inputs, streams, head_dim, epsilon, offset),
         TensorOp::StreamGateMean { streams } => stream_gate_mean(inputs, streams),
         TensorOp::StreamScatterAdd { streams } => stream_scatter_add(inputs, streams),
         TensorOp::PleEmbed { width } => ple_embed(inputs, width),
@@ -68,6 +69,7 @@ fn grouped_rms_norm(
     streams: usize,
     head_dim: usize,
     epsilon: f32,
+    offset: f32,
 ) -> Result<Vec<Vec<f32>>> {
     let total = streams
         .checked_mul(head_dim)
@@ -87,7 +89,7 @@ fn grouped_rms_norm(
             group
                 .iter()
                 .zip(gamma)
-                .map(|(x, w)| (f64::from(*x) / rms) as f32 * *w),
+                .map(|(x, w)| (f64::from(*x) / rms) as f32 * (*w + offset)),
         );
     }
     Ok(vec![out])

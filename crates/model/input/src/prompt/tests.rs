@@ -40,6 +40,7 @@ fn multimodal_stub() -> ImportedModel {
         embedding_dim: None,
         default_pooling: None,
         topology: None,
+        ple: None,
     };
     let mut imported = ImportedModel::new(model, 0);
     imported.modalities = vec![

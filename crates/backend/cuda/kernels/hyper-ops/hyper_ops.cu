@@ -15,6 +15,69 @@ constexpr int WARP = 32;
 constexpr int MAX_WARPS = 32;
 constexpr int MAX_PLE_HIST = 24;
 constexpr float PLE_GATE_CLAMP = 1e-6f;
+constexpr uint32_t PLE_INACTIVE_ROW = 0xffffffffu;
+constexpr int GGML_BLOCK_ELEMS = 32;
+constexpr int GGML_Q8_0_BLOCK_BYTES = 34;
+constexpr int GGML_IQ4_NL_BLOCK_BYTES = 18;
+
+__device__ __forceinline__ float iq4_nl_value(int nibble) {
+    constexpr int8_t LUT[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    };
+    return static_cast<float>(LUT[nibble & 15]);
+}
+
+__device__ __forceinline__ float e4m3_to_f32(uint8_t byte) {
+    const uint32_t sign = static_cast<uint32_t>(byte >> 7);
+    const uint32_t exp = static_cast<uint32_t>((byte >> 3) & 0x0fU);
+    const uint32_t mant = static_cast<uint32_t>(byte & 0x07U);
+    if (exp == 0U) {
+        if (mant == 0U) {
+            return __uint_as_float(sign << 31);
+        }
+        const float value = static_cast<float>(mant) * (1.0f / 512.0f);
+        return sign != 0U ? -value : value;
+    }
+    if (exp == 15U && mant == 7U) {
+        return __uint_as_float(0x7fc00000U);
+    }
+    return __uint_as_float((sign << 31) | ((exp + 120U) << 23) | (mant << 20));
+}
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
+__device__ __forceinline__ float f16_to_f32(uint16_t bits) {
+    float out;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(bits));
+    return out;
+}
+
+__device__ __forceinline__ uint16_t read_u16_le(const uint8_t* ptr) {
+    return static_cast<uint16_t>(ptr[0]) | (static_cast<uint16_t>(ptr[1]) << 8);
+}
+
+__device__ __forceinline__ bool ple_select_row(
+    float* out, const uint32_t* indices, uint32_t max_count, int head_dim, uint32_t total_rows,
+    uint32_t* row_out, float** dst_out) {
+    const uint32_t slot = blockIdx.x;
+    const uint32_t active = indices[0];
+    if (slot >= max_count || slot >= active) {
+        return false;
+    }
+    float* dst = out + static_cast<int64_t>(slot) * head_dim;
+    const uint32_t row = indices[slot + 1];
+    if (row == PLE_INACTIVE_ROW || row >= total_rows) {
+        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+            dst[d] = 0.0f;
+        }
+        return false;
+    }
+    *row_out = row;
+    *dst_out = dst;
+    return true;
+}
 
 __device__ __forceinline__ float sigmoid_f(float x) {
     return x >= 0.0f ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
@@ -346,6 +409,110 @@ __global__ void ple_dilated_conv_prefill(
     }
     for (int h = 0; h < hist; ++h) {
         past[h] = hbuf[h];
+    }
+}
+
+__global__ void ple_gather_fp8(
+    float* out, const uint32_t* indices, const uint8_t* table, float scale,
+    uint32_t max_count, int head_dim, uint32_t total_rows) {
+    await_predecessor();
+    uint32_t row = 0;
+    float* dst = nullptr;
+    if (!ple_select_row(out, indices, max_count, head_dim, total_rows, &row, &dst)) {
+        return;
+    }
+    const uint8_t* src = table + static_cast<int64_t>(row) * head_dim;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        dst[d] = e4m3_to_f32(src[d]) * scale;
+    }
+}
+
+__global__ void ple_gather_bf16(
+    float* out, const uint32_t* indices, const uint8_t* table, float scale,
+    uint32_t max_count, int head_dim, uint32_t total_rows) {
+    await_predecessor();
+    uint32_t row = 0;
+    float* dst = nullptr;
+    if (!ple_select_row(out, indices, max_count, head_dim, total_rows, &row, &dst)) {
+        return;
+    }
+    const uint8_t* src = table + static_cast<int64_t>(row) * head_dim * 2;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        dst[d] = bf16_to_f32(read_u16_le(src + d * 2)) * scale;
+    }
+}
+
+__global__ void ple_gather_f16(
+    float* out, const uint32_t* indices, const uint8_t* table, float scale,
+    uint32_t max_count, int head_dim, uint32_t total_rows) {
+    await_predecessor();
+    uint32_t row = 0;
+    float* dst = nullptr;
+    if (!ple_select_row(out, indices, max_count, head_dim, total_rows, &row, &dst)) {
+        return;
+    }
+    const uint8_t* src = table + static_cast<int64_t>(row) * head_dim * 2;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        dst[d] = f16_to_f32(read_u16_le(src + d * 2)) * scale;
+    }
+}
+
+__global__ void ple_gather_f32(
+    float* out, const uint32_t* indices, const uint8_t* table, float scale,
+    uint32_t max_count, int head_dim, uint32_t total_rows) {
+    await_predecessor();
+    uint32_t row = 0;
+    float* dst = nullptr;
+    if (!ple_select_row(out, indices, max_count, head_dim, total_rows, &row, &dst)) {
+        return;
+    }
+    const float* src = reinterpret_cast<const float*>(table + static_cast<int64_t>(row) * head_dim * 4);
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        dst[d] = src[d] * scale;
+    }
+}
+
+__global__ void ple_gather_q8_0(
+    float* out, const uint32_t* indices, const uint8_t* table, float scale,
+    uint32_t max_count, int head_dim, uint32_t total_rows) {
+    await_predecessor();
+    uint32_t row = 0;
+    float* dst = nullptr;
+    if (!ple_select_row(out, indices, max_count, head_dim, total_rows, &row, &dst)) {
+        return;
+    }
+    const int64_t row_bytes = static_cast<int64_t>(head_dim / GGML_BLOCK_ELEMS) * GGML_Q8_0_BLOCK_BYTES;
+    const uint8_t* src = table + static_cast<int64_t>(row) * row_bytes;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        const int blk = d / GGML_BLOCK_ELEMS;
+        const int lane = d % GGML_BLOCK_ELEMS;
+        const uint8_t* block = src + blk * GGML_Q8_0_BLOCK_BYTES;
+        const float d_val = f16_to_f32(read_u16_le(block));
+        const int8_t q = static_cast<int8_t>(block[2 + lane]);
+        dst[d] = (static_cast<float>(q) * d_val) * scale;
+    }
+}
+
+__global__ void ple_gather_iq4_nl(
+    float* out, const uint32_t* indices, const uint8_t* table, float scale,
+    uint32_t max_count, int head_dim, uint32_t total_rows) {
+    await_predecessor();
+    uint32_t row = 0;
+    float* dst = nullptr;
+    if (!ple_select_row(out, indices, max_count, head_dim, total_rows, &row, &dst)) {
+        return;
+    }
+    const int64_t row_bytes = static_cast<int64_t>(head_dim / GGML_BLOCK_ELEMS) * GGML_IQ4_NL_BLOCK_BYTES;
+    const uint8_t* src = table + static_cast<int64_t>(row) * row_bytes;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        const int blk = d / GGML_BLOCK_ELEMS;
+        const int lane = d % GGML_BLOCK_ELEMS;
+        const uint8_t* block = src + blk * GGML_IQ4_NL_BLOCK_BYTES;
+        const float d_val = f16_to_f32(read_u16_le(block));
+        const uint8_t packed = block[2 + (lane & 15)];
+        const int nibble = (lane < 16) ? (packed & 0x0f) : (packed >> 4);
+        const float q = iq4_nl_value(nibble);
+        dst[d] = (q * d_val) * scale;
     }
 }
 

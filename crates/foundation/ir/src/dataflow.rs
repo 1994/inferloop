@@ -188,11 +188,13 @@ pub enum TensorOp {
         streams: usize,
     },
     /// Per-stream RMS normalization over `streams` adjacent groups of `head_dim` values, each
-    /// scaled by its own weight slice (`weight` shape `[streams * head_dim]`).
+    /// scaled by `(weight + offset)` (`weight` shape `[streams * head_dim]`).
     GroupedRmsNorm {
         streams: usize,
         head_dim: usize,
         epsilon: f32,
+        #[serde(default)]
+        offset: f32,
     },
     /// Hyper-connection pre-sublayer collapse: inputs `[xn: streams * hidden, gate: streams * hidden]`,
     /// output `[hidden]` = `(1 / streams) * sum_s xn[s] * sigmoid(gate[s])`.

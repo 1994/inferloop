@@ -15,6 +15,7 @@ pub use grouped_int::{
 };
 pub mod kernels;
 pub mod plan;
+pub mod ple;
 pub mod recording;
 pub mod target;
 pub mod vision;
@@ -45,9 +46,7 @@ pub use geometry::{
     AttentionShape, DenseSearch, Fp4Search, GEMM_RANK, MatvecGeometry, ProbeGeometry,
     RECURRENT_RANK, SwigluSearch,
 };
-pub use hyper_connection::{
-    DilatedConvPlan, HyperConnectionOps, MAX_PLE_CONV_HISTORY, StreamShape,
-};
+pub use hyper_connection::{HyperConnectionOps, StreamShape};
 pub use kernels::{
     CONV_HISTORY, ChunkBuffers, ConvBuffers, DeltaBuffers, DenseSegment, ExpertWeight, FUSED_LANES,
     FusedConvBuffers, FusedDeltaBuffers, FusionNormBuffers, GateBuffers, GreedyPartials, InputNorm,
@@ -65,6 +64,7 @@ pub use plan::{
     RopeMode, RopePlan, RoutePlan, RowNormPlan, RowsKernel, RowsPlan, SplitGemmPlan, SplitPlan,
     THREE_ROWS, UnaryOp,
 };
+pub use ple::{DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps};
 pub use recording::{Foreign, Recording};
 pub use target::Arch;
 pub use vision::{Gelu, Pack, PositionTaps, Vision, VisionDense, VisionNorm, VisionRope};

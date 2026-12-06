@@ -408,7 +408,12 @@ fn grouped_int_reference(
     let mut exp_combine = vec![0.0f64; tokens * rows];
     for token in 0..tokens {
         for rank in 0..active {
-            let expert = (token + rank) % experts;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "Test route expert indices are small non-negative integers"
+            )]
+            let expert = routes[token * active * 2 + rank] as usize % experts;
             let weight = f64::from(routes[token * active * 2 + active + rank]);
             for row in 0..rows {
                 let cell = expert * rows + row;
@@ -717,5 +722,177 @@ fn fused_hyper_connection_kernels_match_reference() -> Result<()> {
         &device.read_borrowed(&scat_dev)?,
         &exp_scat,
     )?;
+    Ok(())
+}
+
+fn decode_nvfp4_matrix(
+    experts: usize,
+    rows: usize,
+    input: usize,
+    codes: &[u8],
+    sc: &[u8],
+    factors: &[f32],
+) -> Vec<f64> {
+    let cells = experts * rows;
+    let mut out = Vec::with_capacity(cells * input);
+    for (expert, &factor_f32) in factors.iter().enumerate().take(experts) {
+        let factor = f64::from(factor_f32);
+        for row in 0..rows {
+            let cell = expert * rows + row;
+            for col in 0..input {
+                let byte = codes[cell * input / 2 + col / 2];
+                let code = if col.is_multiple_of(2) {
+                    byte & 15
+                } else {
+                    byte >> 4
+                };
+                let mag = E2M1[usize::from(code & 7)];
+                let signed = if code & 8 != 0 { -mag } else { mag };
+                let s = e4m3(sc[cell * input / 16 + col / 16]);
+                out.push(signed * s * factor);
+            }
+        }
+    }
+    out
+}
+
+fn nvfp4_fused_routes(tokens: usize, experts: usize) -> Vec<f32> {
+    (0..tokens)
+        .flat_map(|token| {
+            [
+                f32::from(u8::try_from(token % experts).unwrap_or(0)),
+                f32::from(u8::try_from((token + 1) % experts).unwrap_or(0)),
+                f32::from(u8::try_from((token + 3) % experts).unwrap_or(0)),
+                f32::from(u8::try_from((token + 5) % experts).unwrap_or(0)),
+                0.4,
+                0.3,
+                0.2,
+                0.1,
+            ]
+        })
+        .collect()
+}
+
+struct UploadedNvfp4 {
+    codes: Arc<Tensor<u8>>,
+    scales: Arc<Tensor<u8>>,
+    factors: Arc<Tensor<f32>>,
+    reference: Vec<f64>,
+}
+
+fn upload_nvfp4_bank(
+    device: &CudaDevice,
+    (experts, rows, input): (usize, usize, usize),
+    (code_seed, scale_seed): (usize, usize),
+    (factor_base, factor_step): (f32, f32),
+) -> Result<UploadedNvfp4> {
+    let cells = experts * rows;
+    let raw_codes = bytes(cells * input / 2, code_seed);
+    let raw_scales = scales(cells * input / 16, scale_seed);
+    let raw_factors: Vec<f32> = (0..experts)
+        .map(|e| f32::from(u8::try_from(e).unwrap_or(0)).mul_add(factor_step, factor_base))
+        .collect();
+    let reference =
+        decode_nvfp4_matrix(experts, rows, input, &raw_codes, &raw_scales, &raw_factors);
+    Ok(UploadedNvfp4 {
+        codes: upload(device, raw_codes)?,
+        scales: upload(device, raw_scales)?,
+        factors: upload(device, raw_factors)?,
+        reference,
+    })
+}
+
+fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
+    let kernels = device.kernels();
+    let (experts, active, rows, tokens) = (8, 4, 32, 3);
+    let gate_bank = upload_nvfp4_bank(device, (experts, rows, input), (19, 23), (0.05, 0.03))?;
+    let up_bank = upload_nvfp4_bank(device, (experts, rows, input), (41, 43), (0.04, 0.025))?;
+    let x: Vec<f32> = (0..tokens * input)
+        .map(|i| (f32::from(u8::try_from((i * 17) % 29).unwrap_or(0)) - 14.0) * 0.04)
+        .collect();
+    let rx: Vec<f32> = (0..tokens * active * input)
+        .map(|i| (f32::from(u8::try_from((i * 13) % 23).unwrap_or(0)) - 11.0) * 0.05)
+        .collect();
+    let routes = nvfp4_fused_routes(tokens, experts);
+    let (xs, rxs, rs) = (
+        upload(device, x.clone())?,
+        upload(device, rx.clone())?,
+        upload(device, routes.clone())?,
+    );
+    let out_swiglu = upload(device, vec![f32::NAN; tokens * active * rows])?;
+    let out_combine = upload(device, vec![f32::NAN; tokens * rows])?;
+    let plan = |routed_input| ExpertPlan {
+        experts,
+        active,
+        rows,
+        input,
+        routed_input,
+    };
+    let graph = device.tile().capture(|scope| {
+        let gate_w = ExpertWeight::Nvfp4 {
+            codes: buffer(&gate_bank.codes)?,
+            scales: buffer(&gate_bank.scales)?,
+            factors: buffer(&gate_bank.factors)?,
+        };
+        let up_w = ExpertWeight::Nvfp4 {
+            codes: buffer(&up_bank.codes)?,
+            scales: buffer(&up_bank.scales)?,
+            factors: buffer(&up_bank.factors)?,
+        };
+        let ok_swiglu = kernels
+            .moe
+            .experts_swiglu(
+                scope,
+                &plan(false),
+                buffer(&out_swiglu)?,
+                buffer(&xs)?,
+                buffer(&rs)?,
+                (gate_w, up_w),
+            )
+            .map_err(error)?;
+        let ok_down = kernels
+            .moe
+            .experts_down_combine(
+                scope,
+                &plan(true),
+                buffer(&out_combine)?,
+                buffer(&rxs)?,
+                buffer(&rs)?,
+                gate_w,
+            )
+            .map_err(error)?;
+        if !ok_swiglu || !ok_down {
+            return Err(error("expected fused NVFP4 expert kernels"));
+        }
+        Ok(())
+    })?;
+    graph
+        .launch()
+        .sync_on(device.stream())
+        .map_err(device_error)?;
+    let (_, exp_swiglu, exp_combine) = grouped_int_reference(
+        (experts, active, rows, tokens, input),
+        (&gate_bank.reference, &up_bank.reference),
+        (&x, &rx, &routes),
+    );
+    check_close(
+        &format!("nvfp4_swiglu_k{input}"),
+        &device.read_borrowed(&out_swiglu)?,
+        &exp_swiglu,
+    )?;
+    check_close(
+        &format!("nvfp4_down_combine_k{input}"),
+        &device.read_borrowed(&out_combine)?,
+        &exp_combine,
+    )
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn nvfp4_fused_swiglu_and_down_combine_match_reference() -> Result<()> {
+    let device = CudaDevice::new(0)?;
+    for input in [512usize, 640usize] {
+        check_nvfp4_fused_input(&device, input)?;
+    }
     Ok(())
 }

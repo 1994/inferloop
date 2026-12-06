@@ -208,6 +208,7 @@ impl NodeArgs {
                 streams,
                 head_dim,
                 epsilon,
+                ..
             } => Self::GroupedRmsNorm(GroupedRmsNormArgs {
                 streams: word(*streams)?,
                 head_dim: word(*head_dim)?,

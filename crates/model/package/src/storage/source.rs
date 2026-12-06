@@ -65,6 +65,14 @@ impl TensorFile {
         }
     }
 
+    /// Underlying file path on disk.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Safetensors(file) => &file.path,
+        }
+    }
+
     /// Bytes preceding the validated, contiguous tensor payload.
     #[must_use]
     pub const fn header_bytes(&self) -> u64 {
@@ -449,6 +457,37 @@ impl PackageSource {
         .ok_or_else(|| self.missing_asset_error("video_preprocessor_config.json"))
     }
 
+    const TOKENIZER_COMPAT_DIR: &'static str = "tokenizer-compat";
+
+    fn uses_tokenizer_compat(&self) -> bool {
+        !self.root.join("tokenizer.json").exists()
+            && self
+                .root
+                .join(Self::TOKENIZER_COMPAT_DIR)
+                .join("tokenizer.json")
+                .exists()
+    }
+
+    fn asset_fallback<'a>(
+        &self,
+        cell: &'a OnceLock<Asset>,
+        primary: &str,
+        fallback: &str,
+        max: u64,
+    ) -> Result<Option<&'a [u8]>> {
+        let resolved = cell.get_or_init(|| {
+            read_optional(&self.root, primary, max)?.map_or_else(
+                || read_optional(&self.root, fallback, max),
+                |bytes| Ok(Some(bytes)),
+            )
+        });
+        match resolved {
+            Ok(Some(bytes)) => Ok(Some(bytes)),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
     /// Raw `tokenizer.json` bytes, when the package has a tokenizer.
     /// # Errors
     /// Returns an I/O, invalid-input, or capacity error for an unreadable or oversized tokenizer.
@@ -456,11 +495,12 @@ impl PackageSource {
         if let Some(package) = &self.gguf {
             return Ok(Some(package.tokenizer()));
         }
-        self.asset(
-            &self.tokenizer_json,
-            "tokenizer.json",
-            TOKENIZER_JSON_MAX_BYTES,
-        )
+        let name = if self.uses_tokenizer_compat() {
+            "tokenizer-compat/tokenizer.json"
+        } else {
+            "tokenizer.json"
+        };
+        self.asset(&self.tokenizer_json, name, TOKENIZER_JSON_MAX_BYTES)
     }
 
     /// Raw `tokenizer_config.json` bytes, when the package has one.
@@ -469,6 +509,14 @@ impl PackageSource {
     pub fn tokenizer_config(&self) -> Result<Option<&[u8]>> {
         if let Some(package) = &self.gguf {
             return Ok(Some(package.tokenizer_config()));
+        }
+        if self.uses_tokenizer_compat() {
+            return self.asset_fallback(
+                &self.tokenizer_config,
+                "tokenizer-compat/tokenizer_config.json",
+                "tokenizer_config.json",
+                TEXT_ASSET_MAX_BYTES,
+            );
         }
         self.asset(
             &self.tokenizer_config,
@@ -483,6 +531,14 @@ impl PackageSource {
     pub fn chat_template_jinja(&self) -> Result<Option<&[u8]>> {
         if self.gguf.is_some() {
             return Ok(None);
+        }
+        if self.uses_tokenizer_compat() {
+            return self.asset_fallback(
+                &self.chat_template_jinja,
+                "tokenizer-compat/chat_template.jinja",
+                "chat_template.jinja",
+                TEXT_ASSET_MAX_BYTES,
+            );
         }
         self.asset(
             &self.chat_template_jinja,
@@ -499,7 +555,7 @@ impl PackageSource {
         if self.gguf.is_some() {
             return true;
         }
-        self.root.join("tokenizer.json").exists()
+        self.root.join("tokenizer.json").exists() || self.uses_tokenizer_compat()
     }
 
     /// Resolve the chat template with the package's existing precedence: a

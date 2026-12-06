@@ -1,0 +1,169 @@
+//! Standalone Engram / per-layer n-gram embedding (PLE) operators in a captured CUDA graph.
+use super::{
+    arena::SlotMemory,
+    buffers::buffer,
+    capture::{Capture, CaptureMode, error},
+    shaped::StateTensor,
+};
+use crate::constants::{MAX_POOL_SLOTS, MAX_VERIFICATION_WIDTH};
+use infer_core::{Error, Result, TensorId};
+use infer_cuda_kernels::contract::{DilatedConvPlan, StreamShape};
+use infer_ir::{TensorNode, TensorOp};
+
+/// Maximum rows staged in `ProgramWeights::ple_staging` (covers 512-token prefill chunks and full
+/// pooled verification batches `MAX_POOL_SLOTS * MAX_VERIFICATION_WIDTH`).
+pub const MAX_PLE_STAGING_ROWS: usize = MAX_POOL_SLOTS * MAX_VERIFICATION_WIDTH;
+
+impl Capture<'_> {
+    /// Rows one launch addresses: a per-lane capture one, every other mode all of the slot's.
+    const fn ple_rows(&self) -> usize {
+        match self.mode {
+            CaptureMode::Row(_) => 1,
+            _ => self.arena.lanes(),
+        }
+    }
+
+    /// Record a stateless PLE operator (`PleEmbed` or `PleGate`) into `output`.
+    pub(super) fn record_ple(&self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
+        let out = buffer(output)?;
+        let rows = self.ple_rows();
+        match node.op {
+            TensorOp::PleEmbed { width } => {
+                let staging = self
+                    .weights
+                    .ple_staging
+                    .as_ref()
+                    .ok_or_else(|| error("PLE staging buffer missing"))?;
+                let (offset_elems, len) = match self.mode {
+                    CaptureMode::Row(lane) => (lane * width, width),
+                    _ => (0, rows * width),
+                };
+                let src = staging
+                    .operand()
+                    .slice(offset_elems..offset_elems + len)
+                    .map_err(error)?;
+                self.weights
+                    .kernels
+                    .state
+                    .copy(self.scope, out, src)
+                    .map_err(error)?;
+            }
+            TensorOp::PleGate { streams, hidden } => {
+                self.weights
+                    .kernels
+                    .ple
+                    .ple_gate(
+                        self.scope,
+                        out,
+                        self.input_buffer(node.inputs[0])?,
+                        self.input_buffer(node.inputs[1])?,
+                        self.input_buffer(node.inputs[2])?,
+                        StreamShape {
+                            rows,
+                            streams,
+                            width: hidden,
+                        },
+                    )
+                    .map_err(error)?;
+            }
+            _ => return Err(error("not a stateless PLE operator")),
+        }
+        Ok(())
+    }
+
+    /// Record a stateful `DilatedConv` node into `output`.
+    pub(super) fn record_dilated_conv(
+        &self,
+        node: &TensorNode,
+        output: &SlotMemory,
+        state_id: TensorId,
+    ) -> Result<()> {
+        let TensorOp::DilatedConv {
+            channels,
+            kernel,
+            dilation,
+        } = node.op
+        else {
+            return Err(error("expected DilatedConv"));
+        };
+        let plan = DilatedConvPlan {
+            channels,
+            kernel,
+            dilation,
+        };
+        let state = self
+            .states
+            .get(&state_id)
+            .and_then(|v| v.first())
+            .ok_or_else(|| error("missing dilated conv state"))?;
+        let state_buf = state.f32()?;
+        let out = buffer(output)?;
+        let x = self.input_buffer(node.inputs[0])?;
+        let weight = self.input_buffer(node.inputs[1])?;
+        let kernels = &*self.weights.kernels.ple;
+        match self.mode {
+            CaptureMode::Prefill => kernels
+                .ple_dilated_conv_prefill(
+                    self.scope,
+                    out,
+                    buffer(state_buf)?,
+                    x,
+                    weight,
+                    self.metadata,
+                    plan,
+                )
+                .map_err(error),
+            CaptureMode::Flat | CaptureMode::Pooled => kernels
+                .ple_dilated_conv_lanes(
+                    self.scope,
+                    out,
+                    buffer(state_buf)?,
+                    x,
+                    weight,
+                    self.metadata,
+                    self.arena.lanes(),
+                    plan,
+                    self.mode == CaptureMode::Pooled,
+                )
+                .map_err(error),
+            CaptureMode::Row(_) => kernels
+                .ple_dilated_conv_lanes(
+                    self.scope,
+                    out,
+                    buffer(state_buf)?,
+                    x,
+                    weight,
+                    self.metadata,
+                    1,
+                    plan,
+                    true,
+                )
+                .map_err(error),
+            _ => Err(Error::unsupported(
+                "CUDA dilated convolution records in flat, pooled, per-lane and prefill modes only",
+            )),
+        }
+    }
+
+    /// Advance one lane's `DilatedConv` state and save the post-step history into `snapshot`.
+    pub(super) fn checkpoint_dilated_conv(
+        &self,
+        node: &TensorNode,
+        output: &SlotMemory,
+        state: &[StateTensor],
+        snapshot: &[StateTensor],
+    ) -> Result<()> {
+        if state.len() != snapshot.len() {
+            return Err(error("dilated convolution snapshot layout"));
+        }
+        self.record_dilated_conv(node, output, node.states[0])?;
+        for (history, copy) in state.iter().zip(snapshot) {
+            self.weights
+                .kernels
+                .state
+                .copy(self.scope, buffer(copy)?, buffer(history)?)
+                .map_err(error)?;
+        }
+        Ok(())
+    }
+}

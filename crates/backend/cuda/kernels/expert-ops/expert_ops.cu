@@ -1020,6 +1020,26 @@ __device__ void expert_major(
     }
 }
 
+__device__ __forceinline__ float dot_row_nvfp4(
+    const uint8_t* codes, const uint8_t* scales, int64_t cell, const float* x, int input,
+    int lane, int stride) {
+    const int groups = input / NVFP4_GROUP;
+    const uint8_t* row_codes = codes + cell * (input / 2);
+    const uint8_t* row_scales = scales + cell * groups;
+    float sum = 0.0f;
+#pragma unroll 2
+    for (int group = lane; group < groups; group += stride) {
+        const float scale = e4m3(__ldcs(row_scales + group));
+        const uint2 packed =
+            __ldcs(reinterpret_cast<const uint2*>(row_codes + group * (NVFP4_GROUP / 2)));
+        const float4* values = reinterpret_cast<const float4*>(x + group * NVFP4_GROUP);
+        float partial = dot8_e2m1(packed.x, values[0], values[1], 0.0f);
+        partial = dot8_e2m1(packed.y, values[2], values[3], partial);
+        sum = fmaf(partial, scale, sum);
+    }
+    return sum;
+}
+
 }  // namespace
 
 extern "C" {
@@ -1409,6 +1429,103 @@ __global__ void expert_down_combine_iq4_xs(
     int tokens, int active, int rows, int input, int experts) {
     await_predecessor();
     expert_down_combine_fast(out, x, routes, blocks, tokens, active, rows, input, experts, dot_row_iq4_xs);
+}
+
+// Fused gate + up + SwiGLU decode kernel over weight-only NVFP4 expert banks.
+__global__ void expert_swiglu_nvfp4(
+    float* out, const float* x, const float* routes,
+    const uint8_t* gate_codes, const uint8_t* gate_scales, const float* gate_factors,
+    const uint8_t* up_codes, const uint8_t* up_scales, const float* up_factors,
+    int tokens, int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    Output output;
+    if (!locate(x, routes, tokens, active, rows, input, routed, experts, &output)) {
+        return;
+    }
+    const int lane = threadIdx.x % WARP;
+    const int groups = input / NVFP4_GROUP;
+    const int64_t code_off = output.row_offset * (input / 2);
+    const int64_t scale_off = output.row_offset * groups;
+    const uint8_t* g_codes = gate_codes + code_off;
+    const uint8_t* g_scales = gate_scales + scale_off;
+    const uint8_t* u_codes = up_codes + code_off;
+    const uint8_t* u_scales = up_scales + scale_off;
+    float g_sum = 0.0f;
+    float u_sum = 0.0f;
+#pragma unroll 2
+    for (int group = lane; group < groups; group += WARP) {
+        const float4* values = reinterpret_cast<const float4*>(output.x + group * NVFP4_GROUP);
+        const float4 v0 = values[0];
+        const float4 v1 = values[1];
+        const float4 v2 = values[2];
+        const float4 v3 = values[3];
+        const float gs = e4m3(__ldcs(g_scales + group));
+        const uint2 gp =
+            __ldcs(reinterpret_cast<const uint2*>(g_codes + group * (NVFP4_GROUP / 2)));
+        float g_part = dot8_e2m1(gp.x, v0, v1, 0.0f);
+        g_part = dot8_e2m1(gp.y, v2, v3, g_part);
+        g_sum = fmaf(g_part, gs, g_sum);
+
+        const float us = e4m3(__ldcs(u_scales + group));
+        const uint2 up =
+            __ldcs(reinterpret_cast<const uint2*>(u_codes + group * (NVFP4_GROUP / 2)));
+        float u_part = dot8_e2m1(up.x, v0, v1, 0.0f);
+        u_part = dot8_e2m1(up.y, v2, v3, u_part);
+        u_sum = fmaf(u_part, us, u_sum);
+    }
+    const int64_t expert = output.row_offset / rows;
+    const float gate = warp_sum(g_sum) * gate_factors[expert];
+    const float up = warp_sum(u_sum) * up_factors[expert];
+    if (lane == 0) {
+        out[output.index] = silu_f(gate) * up;
+    }
+}
+
+// Fused down projection + weighted expert combine decode kernel over weight-only NVFP4 banks.
+__global__ void expert_down_combine_nvfp4(
+    float* out, const float* x, const float* routes,
+    const uint8_t* codes, const uint8_t* scales, const float* factors,
+    int tokens, int active, int rows, int input, int experts) {
+    await_predecessor();
+    const int64_t warp = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / WARP;
+    const int64_t total = static_cast<int64_t>(tokens) * rows;
+    if (warp >= total) {
+        return;
+    }
+    const int token = static_cast<int>(warp / rows);
+    const int row = static_cast<int>(warp % rows);
+    const int lane = threadIdx.x % WARP;
+    const float* tok_routes = routes + static_cast<int64_t>(token) * active * 2;
+    const float* tok_x = x + static_cast<int64_t>(token) * active * input;
+    float acc = 0.0f;
+    if (input <= 512) {
+        const int half = lane >> 4;
+        const int h_lane = lane & 15;
+#pragma unroll 4
+        for (int rank = half; rank < active; rank += 2) {
+            int expert = static_cast<int>(tok_routes[rank]);
+            expert = expert < 0 ? 0 : (expert >= experts ? experts - 1 : expert);
+            const float weight = tok_routes[active + rank] * factors[expert];
+            const int64_t cell = static_cast<int64_t>(expert) * rows + row;
+            const float partial = dot_row_nvfp4(
+                codes, scales, cell, tok_x + static_cast<int64_t>(rank) * input, input, h_lane, 16);
+            acc = fmaf(weight, partial, acc);
+        }
+    } else {
+        for (int rank = 0; rank < active; ++rank) {
+            int expert = static_cast<int>(tok_routes[rank]);
+            expert = expert < 0 ? 0 : (expert >= experts ? experts - 1 : expert);
+            const float weight = tok_routes[active + rank] * factors[expert];
+            const int64_t cell = static_cast<int64_t>(expert) * rows + row;
+            const float partial = dot_row_nvfp4(
+                codes, scales, cell, tok_x + static_cast<int64_t>(rank) * input, input, lane, WARP);
+            acc = fmaf(weight, partial, acc);
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        out[warp] = acc;
+    }
 }
 
 }  // extern "C"

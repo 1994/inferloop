@@ -9,7 +9,6 @@ use crate::device::MetalDevice;
 use infer_core::{Error, Result};
 use infer_ir::{
     BackboneKind, ExecutionProgram, ExecutionTask, OutputReadout, PleNgram, StepPlan, TensorOp,
-    Topology,
 };
 use infer_kernel_api::abi::{RowInfo, RowSpan, RunInfo};
 use metal::{Buffer, MTLResourceUsage, ResourceRef};
@@ -121,10 +120,7 @@ impl MetalBackend {
     }
 
     const fn ple_config(&self) -> Option<&PleNgram> {
-        match &self.model.topology {
-            Some(Topology::HyperConnection(hc)) => hc.ple.as_ref(),
-            _ => None,
-        }
+        self.model.ple.as_ref()
     }
 
     /// Stage one pass's PLE n-gram rows into `step_tables`, returning their byte offset.
@@ -135,7 +131,7 @@ impl MetalBackend {
         let table = self
             .ple_table
             .as_ref()
-            .ok_or_else(|| Error::invalid("PLE topology requires a loaded PLE host table"))?;
+            .ok_or_else(|| Error::invalid("PLE capability requires a loaded PLE host table"))?;
         let width = ple.width();
         let total_rows: usize = runs.iter().map(|run| run.chunk.len()).sum();
         let mut floats = take(&mut self.ple_scratch);

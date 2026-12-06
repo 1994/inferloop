@@ -2,8 +2,8 @@ use super::*;
 use crate::decoder::lower;
 use crate::hyper_connection;
 use infer_ir::{
-    BackboneKind, FeedForward, Head, HyperConnection, Mixer, Modality, ModelIr, PositionSpec,
-    Rotary, Topology,
+    BackboneKind, FeedForward, Head, HyperConnection, Mixer, Modality, ModelIr, PleNgram,
+    PositionSpec, Rotary, Topology,
 };
 
 fn model(layers: usize) -> ModelIr {
@@ -41,6 +41,7 @@ fn model(layers: usize) -> ModelIr {
         tied_embeddings: false,
         media_features: 0,
         topology: None,
+        ple: None,
     }
 }
 
@@ -193,7 +194,6 @@ fn hyper_connection_tap_averages_parallel_streams_before_projecting() {
         low_rank: 4,
         fused_down_inject: true,
         fused_linear_projections: true,
-        ple: None,
         sparse_attention_budget: None,
     }));
     let mut graph = hyper_connection::lower(&hc).unwrap();
@@ -233,4 +233,56 @@ fn hyper_connection_tap_averages_parallel_streams_before_projecting() {
         .find(|lifetime| lifetime.tensor == features)
         .unwrap();
     assert_eq!(lifetime.last_node, graph.nodes.len());
+}
+
+#[test]
+fn standard_decoder_lowers_standalone_ple_without_hyper_connection() {
+    let mut decoder = model(3);
+    decoder.ple = Some(PleNgram {
+        layer: 1,
+        ngram_size: 3,
+        heads_per_ngram: 2,
+        head_dim: 4,
+        conv_kernel: 4,
+        eos_token_id: 1,
+        image_token_id: 2,
+        layer_multipliers: vec![17, 31, 53],
+        head_offsets: vec![0, 5, 10, 15],
+        head_vocab_sizes: vec![5, 5, 5, 5],
+    });
+    let graph = lower(&decoder).unwrap();
+    graph.validate().unwrap();
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .any(|node| matches!(node.op, TensorOp::PleEmbed { width: 16 }))
+    );
+    assert!(graph.nodes.iter().any(|node| {
+        node.layer == Some(1)
+            && matches!(
+                node.op,
+                TensorOp::PleGate {
+                    streams: 1,
+                    hidden: 8
+                }
+            )
+    }));
+    assert!(graph.nodes.iter().any(|node| {
+        node.layer == Some(1)
+            && matches!(
+                node.op,
+                TensorOp::DilatedConv {
+                    channels: 8,
+                    kernel: 4,
+                    dilation: 3
+                }
+            )
+    }));
+    assert!(
+        !graph
+            .nodes
+            .iter()
+            .any(|node| matches!(node.op, TensorOp::GroupedRmsNorm { .. }))
+    );
 }

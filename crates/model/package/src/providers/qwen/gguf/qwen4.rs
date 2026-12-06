@@ -15,7 +15,7 @@ use crate::storage::gguf::{
 use crate::storage::transform::ValueTransform;
 use infer_core::{Error, Result};
 use infer_format::{Metadata, MetadataValue};
-use infer_ir::{PleNgram, ValueHeadOrder};
+use infer_ir::{MAX_PLE_NGRAM, PleNgram, ValueHeadOrder};
 use serde::Serialize;
 
 const ARCH: &str = "qwen4exp";
@@ -23,8 +23,6 @@ const ARCH: &str = "qwen4exp";
 const BACKBONE: &str = "model.language_model.";
 /// HF prefix of the trailing MTP block.
 const MTP: &str = "mtp.";
-/// Maximum PLE n-gram width accepted by the architecture.
-const MAX_PLE_NGRAM: usize = 8;
 /// Default full-attention interval when `qwen4exp.full_attention_interval` is omitted.
 const DEFAULT_FULL_ATTENTION_INTERVAL: usize = 4;
 
