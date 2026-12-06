@@ -168,6 +168,61 @@ pub trait HyperConnectionOps: Send + Sync {
         let _ = (recording, out, state, x, weight, metadata, plan);
         Err(unsupported("HyperConnectionOps::ple_dilated_conv_prefill"))
     }
+
+    /// Fused `scale_const` + optional `split` + `silu` on the leading `split_a` columns.
+    /// # Errors
+    /// Fails when buffer extents disagree or the launch is rejected.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fused kernel binds two outputs, input, scalar, and split geometry"
+    )]
+    fn scale_split_silu(
+        &self,
+        recording: &Recording<'_>,
+        out_a: Buffer<'_, f32>,
+        out_b: Option<Buffer<'_, f32>>,
+        x: Buffer<'_, f32>,
+        scale: f32,
+        rows: usize,
+        total_width: usize,
+        split_a: usize,
+    ) -> Result<()> {
+        let _ = (
+            recording,
+            out_a,
+            out_b,
+            x,
+            scale,
+            rows,
+            total_width,
+            split_a,
+        );
+        Err(unsupported("HyperConnectionOps::scale_split_silu"))
+    }
+
+    /// Fused `res + 2 * sigmoid(inject) * (moe_out + sigmoid(shexp_gate) * shexp_out)`.
+    /// # Errors
+    /// Fails when buffer extents disagree or the launch is rejected.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fused residual scatter binds output, residual, MoE, shared expert, gates and shape"
+    )]
+    fn gated_add_scatter(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        residual: Buffer<'_, f32>,
+        moe_out: Buffer<'_, f32>,
+        shexp_out: Buffer<'_, f32>,
+        shexp_gate: Buffer<'_, f32>,
+        inject: Buffer<'_, f32>,
+        shape: StreamShape,
+    ) -> Result<()> {
+        let _ = (
+            recording, out, residual, moe_out, shexp_out, shexp_gate, inject, shape,
+        );
+        Err(unsupported("HyperConnectionOps::gated_add_scatter"))
+    }
 }
 
 fn unsupported(method: &str) -> Error {

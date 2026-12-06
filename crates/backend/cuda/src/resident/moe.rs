@@ -1,18 +1,20 @@
 //! Device-resident routing and selected-expert projections.
 use super::arena::SlotMemory;
 use super::buffers::buffer;
-use super::capture::{Capture, error};
+use super::capture::{Capture, CaptureMode, error};
 use crate::mlp::ProjectionWeight;
-use infer_core::{Error, Result};
+use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{ExpertPlan, RoutePlan};
 use infer_cuda_kernels::contract::{ExpertWeight, Owner};
 use infer_cuda_kernels::runtime::Allocation;
-use infer_ir::{GroupedIntFormat, RouteScoring, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, GroupedIntFormat, RouteScoring, TensorNode, TensorOp};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Existing supported routing reduction extent; this is a shape legality bound.
 const MAX_ROUTING_EXPERTS: usize = 4096;
+/// Nodes covered by the fused `[ExpertLinear(gate), ExpertLinear(up), Silu, Multiply]` run.
+const SWIGLU_FUSED_NODES: usize = 4;
 
 /// How an expert bank's matrices are stored on the device.
 pub enum ExpertStorage {
@@ -157,6 +159,143 @@ impl Capture<'_> {
             _ => Err(error("MoE capture operation")),
         }
     }
+    /// Try recording a fused packed-MoE run opening at `index`: either `[ExpertLinear(gate),
+    /// ExpertLinear(up), Silu, Multiply]` (4 nodes) or `[ExpertLinear(down), MoeCombine]` (2 nodes).
+    pub(super) fn record_moe_fused_run(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+    ) -> Result<usize> {
+        if !matches!(self.mode, CaptureMode::Flat | CaptureMode::Pooled) {
+            return Ok(0);
+        }
+        let swiglu = self.try_record_expert_swiglu(graph, index)?;
+        if swiglu > 0 {
+            return Ok(swiglu);
+        }
+        self.try_record_expert_down_combine(graph, index)
+    }
+
+    fn try_record_expert_swiglu(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+        let Some([gate_n, up_n, silu_n, mul_n]) =
+            graph.nodes.get(index..index + SWIGLU_FUSED_NODES)
+        else {
+            return Ok(0);
+        };
+        let TensorOp::ExpertLinear {
+            experts,
+            active,
+            input,
+            output: rows,
+            routed_input,
+        } = gate_n.op
+        else {
+            return Ok(0);
+        };
+        if up_n.op != gate_n.op
+            || silu_n.op != TensorOp::Silu
+            || mul_n.op != TensorOp::Multiply
+            || gate_n.inputs[0] != up_n.inputs[0]
+            || gate_n.inputs[1] != up_n.inputs[1]
+        {
+            return Ok(0);
+        }
+        let (gate_out, up_out, silu_out, prod_out) = (
+            gate_n.outputs[0],
+            up_n.outputs[0],
+            silu_n.outputs[0],
+            mul_n.outputs[0],
+        );
+        if silu_n.inputs != [gate_out] || mul_n.inputs != [silu_out, up_out] {
+            return Ok(0);
+        }
+        let last = index + SWIGLU_FUSED_NODES - 1;
+        if ![gate_out, up_out, silu_out]
+            .into_iter()
+            .all(|id| tensor_dead_by(graph, id, last))
+        {
+            return Ok(0);
+        }
+        let Some(gate_bank) = self.weights.expert_banks.get(&gate_n.inputs[2]) else {
+            return Ok(0);
+        };
+        let Some(up_bank) = self.weights.expert_banks.get(&up_n.inputs[2]) else {
+            return Ok(0);
+        };
+        let gate_w = gate_bank
+            .projection
+            .expert_weight(gate_bank.quantized_inputs)?;
+        let up_w = up_bank.projection.expert_weight(up_bank.quantized_inputs)?;
+        let plan = ExpertPlan {
+            experts,
+            active,
+            rows,
+            input,
+            routed_input,
+        };
+        let out = self.arena.activation(prod_out).map_err(error)?;
+        let x = self.input_buffer(gate_n.inputs[0])?;
+        let routes = self.input_buffer(gate_n.inputs[1])?;
+        let recorded = self
+            .weights
+            .kernels
+            .moe
+            .experts_swiglu(self.scope, &plan, out, x, routes, (gate_w, up_w))
+            .map_err(error)?;
+        Ok(if recorded { SWIGLU_FUSED_NODES } else { 0 })
+    }
+
+    fn try_record_expert_down_combine(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+        let Some([down_n, combine_n]) = graph.nodes.get(index..index + 2) else {
+            return Ok(0);
+        };
+        let (
+            &TensorOp::ExpertLinear {
+                experts,
+                active,
+                input,
+                output: rows,
+                routed_input: true,
+            },
+            &TensorOp::MoeCombine {
+                active: c_active,
+                hidden,
+            },
+        ) = (&down_n.op, &combine_n.op)
+        else {
+            return Ok(0);
+        };
+        let down_out = down_n.outputs[0];
+        if c_active != active
+            || hidden != rows
+            || combine_n.inputs != [down_out, down_n.inputs[1]]
+            || !tensor_dead_by(graph, down_out, index + 1)
+        {
+            return Ok(0);
+        }
+        let Some(bank) = self.weights.expert_banks.get(&down_n.inputs[2]) else {
+            return Ok(0);
+        };
+        let weight = bank.projection.expert_weight(bank.quantized_inputs)?;
+        let plan = ExpertPlan {
+            experts,
+            active,
+            rows,
+            input,
+            routed_input: true,
+        };
+        let out = self.arena.activation(combine_n.outputs[0]).map_err(error)?;
+        let x = self.input_buffer(down_n.inputs[0])?;
+        let routes = self.input_buffer(down_n.inputs[1])?;
+        let recorded = self
+            .weights
+            .kernels
+            .moe
+            .experts_down_combine(self.scope, &plan, out, x, routes, weight)
+            .map_err(error)?;
+        Ok(if recorded { 2 } else { 0 })
+    }
+
     fn record_experts(
         &self,
         node: &TensorNode,
@@ -193,9 +332,16 @@ impl Capture<'_> {
     }
 }
 
+fn tensor_dead_by(graph: &DataflowGraph, id: TensorId, last_node: usize) -> bool {
+    graph
+        .lifetimes
+        .iter()
+        .any(|lifetime| lifetime.tensor == id && lifetime.last_node <= last_node)
+}
+
 pub(super) fn validate_node(
     node: &TensorNode,
-    specs: &BTreeMap<infer_core::TensorId, &infer_ir::TensorSpec>,
+    specs: &BTreeMap<TensorId, &infer_ir::TensorSpec>,
     weights: &super::ProgramWeights,
     input: usize,
     output: usize,

@@ -218,4 +218,28 @@ impl Moe for TileMoe {
         }
         .map_err(backend_error)
     }
+
+    fn experts_swiglu(
+        &self,
+        recording: &Recording<'_>,
+        plan: &ExpertPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        routes: Buffer<'_, f32>,
+        weights: (ExpertWeight<'_>, ExpertWeight<'_>),
+    ) -> Result<bool> {
+        packed::experts_swiglu(self.ordinal, recording, plan, (out, x, routes), weights)
+    }
+
+    fn experts_down_combine(
+        &self,
+        recording: &Recording<'_>,
+        plan: &ExpertPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        routes: Buffer<'_, f32>,
+        weight: ExpertWeight<'_>,
+    ) -> Result<bool> {
+        packed::experts_down_combine(self.ordinal, recording, plan, (out, x, routes), weight)
+    }
 }

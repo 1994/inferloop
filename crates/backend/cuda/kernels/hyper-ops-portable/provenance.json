@@ -11,8 +11,8 @@
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "e672c55cf790314b85289ba9a8afa62f8eff7576ecce9e75dbaa032144c30926",
-  "ptx_sha256": "ccc8fed16baeb4904b31fdb90b969d8823ed73ffc79f4343b13477d14b1165af",
-  "numeric_evidence": "Validated against scalar F64 reference in crates/testing/cpu/reference-ops/src/hyper_connection.rs",
-  "contract": "Hyper-connection and Engram/PLE decoder operators in F32: scalar scaling, stream broadcast, per-stream grouped RMSNorm, pre-sublayer gated stream mean, post-sublayer scatter-add, Engram signed-sqrt sigmoid gate, and causal dilated depthwise convolution with SiLU"
+  "source_sha256": "e205d7f838f64816a8107bafc93e86d8bd2fb4d11aadc8713e55d3922f4c5cc4",
+  "ptx_sha256": "f4c7ffb4fab2c86762137a5230b1cd43700b0e02eca826d8f8820854e95758a3",
+  "numeric_evidence": "crates/backend/cuda/src/resident/capture_hyper_connection.rs against infer-reference-ops",
+  "contract": "Hyper-connection and Engram/PLE decoder operators including fused scale+split+SiLU and gated-add+scatter (portable SM75+ tier)"
 }

@@ -257,6 +257,14 @@ impl Capture<'_> {
         if normed > 0 {
             return Ok(normed);
         }
+        let moe = self.record_moe_fused_run(graph, index)?;
+        if moe > 0 {
+            return Ok(moe);
+        }
+        let hc = self.record_hc_fused_run(graph, index)?;
+        if hc > 0 {
+            return Ok(hc);
+        }
         self.record_attention_inputs(graph, index, stateful)
     }
 

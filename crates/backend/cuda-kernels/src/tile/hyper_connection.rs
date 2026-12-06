@@ -27,13 +27,17 @@ const THREADS: u32 = 256;
 const WARP: u32 = 32;
 /// Maximum reduction block width (32 warps).
 const MAX_ROW_THREADS: u32 = 1024;
+/// Vector lane width for `float4` elementwise hyper-connection kernels.
+const VEC4: usize = 4;
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 8] = [
+const ENTRIES: [&str; 10] = [
     "hc_scale_const",
     "hc_stream_broadcast",
     "hc_grouped_rms_norm",
     "hc_stream_gate_mean",
     "hc_stream_scatter_add",
+    "hc_scale_split_silu",
+    "hc_gated_add_scatter",
     "ple_gate",
     "ple_dilated_conv_lanes",
     "ple_dilated_conv_prefill",
@@ -283,10 +287,15 @@ impl HyperConnectionOps for TileHyperConnection {
         recording.retain(out);
         recording.retain(xn);
         recording.retain(gate);
+        let work = if hidden.is_multiple_of(VEC4) {
+            rows * (hidden / VEC4)
+        } else {
+            total_out
+        };
         self.record(
             recording,
             "hc_stream_gate_mean",
-            grid(total_out, THREADS as usize)?,
+            grid(work, THREADS as usize)?,
             THREADS,
             vec![
                 Argument::buffer(out),
@@ -325,10 +334,15 @@ impl HyperConnectionOps for TileHyperConnection {
         recording.retain(residual);
         recording.retain(block_out);
         recording.retain(inject);
+        let work = if hidden.is_multiple_of(VEC4) {
+            rows * streams * (hidden / VEC4)
+        } else {
+            total
+        };
         self.record(
             recording,
             "hc_stream_scatter_add",
-            grid(total, THREADS as usize)?,
+            grid(work, THREADS as usize)?,
             THREADS,
             vec![
                 Argument::buffer(out),
@@ -483,6 +497,106 @@ impl HyperConnectionOps for TileHyperConnection {
                 Argument::I32(idx(channels)?),
                 Argument::I32(idx(kernel)?),
                 Argument::I32(idx(dilation)?),
+            ],
+        )
+    }
+
+    fn scale_split_silu(
+        &self,
+        recording: &Recording<'_>,
+        out_a: Buffer<'_, f32>,
+        out_b: Option<Buffer<'_, f32>>,
+        x: Buffer<'_, f32>,
+        scale: f32,
+        rows: usize,
+        total_width: usize,
+        split_a: usize,
+    ) -> Result<()> {
+        let total = rows * total_width;
+        let split_b = total_width.saturating_sub(split_a);
+        if split_a > total_width
+            || x.len() != total
+            || out_a.len() != rows * split_a
+            || out_b.is_some_and(|b| b.len() != rows * split_b)
+            || (split_b > 0 && out_b.is_none())
+        {
+            return Err(Error::invalid("scale_split_silu buffer lengths disagree"));
+        }
+        recording.retain(out_a);
+        recording.retain(x);
+        let out_b_addr = out_b.map_or(0, |b| {
+            recording.retain(b);
+            b.address()
+        });
+        self.record(
+            recording,
+            "hc_scale_split_silu",
+            grid(total, THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(out_a),
+                Argument::Address(out_b_addr),
+                Argument::buffer(x),
+                Argument::F32(scale),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(total_width)?),
+                Argument::I32(idx(split_a)?),
+            ],
+        )
+    }
+
+    fn gated_add_scatter(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        residual: Buffer<'_, f32>,
+        moe_out: Buffer<'_, f32>,
+        shexp_out: Buffer<'_, f32>,
+        shexp_gate: Buffer<'_, f32>,
+        inject: Buffer<'_, f32>,
+        shape: StreamShape,
+    ) -> Result<()> {
+        let StreamShape {
+            rows,
+            streams,
+            width: hidden,
+        } = shape;
+        let total = rows * streams * hidden;
+        if out.len() != total
+            || residual.len() != total
+            || moe_out.len() != rows * hidden
+            || shexp_out.len() != rows * hidden
+            || shexp_gate.len() != rows
+            || inject.len() != rows * streams
+        {
+            return Err(Error::invalid("gated_add_scatter buffer lengths disagree"));
+        }
+        recording.retain(out);
+        recording.retain(residual);
+        recording.retain(moe_out);
+        recording.retain(shexp_out);
+        recording.retain(shexp_gate);
+        recording.retain(inject);
+        let work = if hidden.is_multiple_of(VEC4) {
+            rows * streams * (hidden / VEC4)
+        } else {
+            total
+        };
+        self.record(
+            recording,
+            "hc_gated_add_scatter",
+            grid(work, THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(residual),
+                Argument::buffer(moe_out),
+                Argument::buffer(shexp_out),
+                Argument::buffer(shexp_gate),
+                Argument::buffer(inject),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(streams)?),
+                Argument::I32(idx(hidden)?),
             ],
         )
     }

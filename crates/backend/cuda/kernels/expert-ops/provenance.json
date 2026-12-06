@@ -11,8 +11,8 @@
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "2008921669c357ed6f6e0d53d942a4b984d4865f098bc10e81fa6a91bbfc39f1",
-  "ptx_sha256": "94eef2101d7fb9d0f5d0370de1b4321835d8f5bc6702520c629f6d84e586e44f",
-  "numeric_evidence": "crates/backend/cuda/src/resident/moe/packed_tests.rs against an F64 reference of the same staged values",
-  "contract": "Routed expert projections over weight-only NVFP4, MXFP8, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS banks. Few routed rows: F32 activations and accumulation, one warp per output. Expert-major (prompt chunks): BF16 tensor-core products with F32 accumulation"
+  "source_sha256": "4024aa23d884c35a6ee0d6cd306e9b841e71ad264714914c4dfdd13c1e650fc5",
+  "ptx_sha256": "e2d90f83db4ca7c4c000777b141c94a7fc6076d772545ea6fea738f8f000dd55",
+  "numeric_evidence": "crates/backend/cuda/src/resident/moe/packed_tests.rs against infer-reference-ops",
+  "contract": "Routed expert projections and fused SwiGLU/down-combine decode kernels over packed NVFP4, MXFP8, and raw GGML Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS banks (SM90+ PDL tier)"
 }

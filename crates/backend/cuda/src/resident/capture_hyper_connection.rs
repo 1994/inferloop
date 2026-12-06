@@ -6,10 +6,16 @@ use super::{
 };
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{DilatedConvPlan, StreamShape};
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 
 /// Maximum rows staged in `ProgramWeights::ple_staging` (covers up to 512-token prefill chunks).
 pub const MAX_PLE_STAGING_ROWS: usize = 512;
+/// Nodes covered by the fused `[ScaleConst, Split, Silu]` hyper-connection run.
+const SCALE_SPLIT_SILU_NODES: usize = 3;
+/// Nodes covered by the fused `[Sigmoid, Scale, Add, StreamScatterAdd]` shared-expert run.
+const GATED_ADD_SCATTER_NODES: usize = 4;
+/// Input count of `TensorOp::StreamScatterAdd` (`residual`, `block_out`, `inject`).
+const SCATTER_INPUTS: usize = 3;
 
 impl Capture<'_> {
     /// Rows one launch addresses: a per-lane capture one, every other mode all of the slot's.
@@ -18,6 +24,149 @@ impl Capture<'_> {
             CaptureMode::Row(_) => 1,
             _ => self.arena.lanes(),
         }
+    }
+
+    /// Try recording a fused hyper-connection run opening at `index`:
+    /// - `[ScaleConst, Split(2), Silu]` (3 nodes) or `[ScaleConst, Silu]` (2 nodes),
+    /// - `[Sigmoid, Scale, Add, StreamScatterAdd]` (4 nodes, shared expert combine + scatter).
+    pub(super) fn record_hc_fused_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+        if !matches!(self.mode, CaptureMode::Flat | CaptureMode::Pooled) {
+            return Ok(0);
+        }
+        let scale = self.try_record_hc_scale_split_silu(graph, index)?;
+        if scale > 0 {
+            return Ok(scale);
+        }
+        self.try_record_hc_gated_add_scatter(graph, index)
+    }
+
+    fn try_record_hc_scale_split_silu(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+        let Some(scale_n) = graph.nodes.get(index) else {
+            return Ok(0);
+        };
+        let &TensorOp::ScaleConst { scale } = &scale_n.op else {
+            return Ok(0);
+        };
+        let scaled = scale_n.outputs[0];
+        let rows = self.hc_rows();
+        let x = self.input_buffer(scale_n.inputs[0])?;
+        let total_width = x.len() / rows;
+        if let Some([split_n, silu_n]) = graph.nodes.get(index + 1..index + SCALE_SPLIT_SILU_NODES)
+            && let TensorOp::Split { widths, heads: 1 } = &split_n.op
+            && widths.len() == 2
+            && split_n.inputs == [scaled]
+            && silu_n.op == TensorOp::Silu
+            && silu_n.inputs == [split_n.outputs[0]]
+            && hc_dead_by(graph, scaled, index + 2)
+            && hc_dead_by(graph, split_n.outputs[0], index + 2)
+        {
+            let out_a = self.arena.activation(silu_n.outputs[0]).map_err(error)?;
+            let out_b = self.arena.activation(split_n.outputs[1]).map_err(error)?;
+            self.weights
+                .kernels
+                .hyper_connection
+                .scale_split_silu(
+                    self.scope,
+                    out_a,
+                    Some(out_b),
+                    x,
+                    scale,
+                    rows,
+                    total_width,
+                    widths[0],
+                )
+                .map_err(error)?;
+            return Ok(SCALE_SPLIT_SILU_NODES);
+        }
+        if let Some(silu_n) = graph.nodes.get(index + 1)
+            && silu_n.op == TensorOp::Silu
+            && silu_n.inputs == [scaled]
+            && hc_dead_by(graph, scaled, index + 1)
+        {
+            let out_a = self.arena.activation(silu_n.outputs[0]).map_err(error)?;
+            self.weights
+                .kernels
+                .hyper_connection
+                .scale_split_silu(
+                    self.scope,
+                    out_a,
+                    None,
+                    x,
+                    scale,
+                    rows,
+                    total_width,
+                    total_width,
+                )
+                .map_err(error)?;
+            return Ok(2);
+        }
+        Ok(0)
+    }
+
+    fn try_record_hc_gated_add_scatter(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+    ) -> Result<usize> {
+        let Some([sig_n, scale_n, add_n, scatter_n]) =
+            graph.nodes.get(index..index + GATED_ADD_SCATTER_NODES)
+        else {
+            return Ok(0);
+        };
+        let &TensorOp::StreamScatterAdd { streams } = &scatter_n.op else {
+            return Ok(0);
+        };
+        if sig_n.op != TensorOp::Sigmoid
+            || scale_n.op != TensorOp::Scale
+            || add_n.op != TensorOp::Add
+        {
+            return Ok(0);
+        }
+        let (sig_out, scaled_out, add_out) =
+            (sig_n.outputs[0], scale_n.outputs[0], add_n.outputs[0]);
+        if scale_n.inputs.len() != 2
+            || scale_n.inputs[1] != sig_out
+            || add_n.inputs.len() != 2
+            || add_n.inputs[1] != scaled_out
+            || scatter_n.inputs.len() != SCATTER_INPUTS
+            || scatter_n.inputs[1] != add_out
+        {
+            return Ok(0);
+        }
+        let last = index + GATED_ADD_SCATTER_NODES - 1;
+        if ![sig_out, scaled_out, add_out]
+            .into_iter()
+            .all(|id| hc_dead_by(graph, id, last))
+        {
+            return Ok(0);
+        }
+        let rows = self.hc_rows();
+        let moe_out = self.input_buffer(add_n.inputs[0])?;
+        let shexp_out = self.input_buffer(scale_n.inputs[0])?;
+        let shexp_gate = self.input_buffer(sig_n.inputs[0])?;
+        let residual = self.input_buffer(scatter_n.inputs[0])?;
+        let inject = self.input_buffer(scatter_n.inputs[2])?;
+        let out = self.arena.activation(scatter_n.outputs[0]).map_err(error)?;
+        let hidden = moe_out.len() / rows;
+        self.weights
+            .kernels
+            .hyper_connection
+            .gated_add_scatter(
+                self.scope,
+                out,
+                residual,
+                moe_out,
+                shexp_out,
+                shexp_gate,
+                inject,
+                StreamShape {
+                    rows,
+                    streams,
+                    width: hidden,
+                },
+            )
+            .map_err(error)?;
+        Ok(GATED_ADD_SCATTER_NODES)
     }
 
     /// Record a stateless hyper-connection / Engram operator into `output`.
@@ -196,4 +345,11 @@ impl Capture<'_> {
             )),
         }
     }
+}
+
+fn hc_dead_by(graph: &DataflowGraph, id: TensorId, last_node: usize) -> bool {
+    graph
+        .lifetimes
+        .iter()
+        .any(|lifetime| lifetime.tensor == id && lifetime.last_node <= last_node)
 }

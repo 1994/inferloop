@@ -25,6 +25,10 @@ const PTX_PORTABLE: &str =
     include_str!("../../../../cuda/kernels/expert-ops-portable/expert-ops-sm80.ptx");
 /// Threads of one block: eight warps, one output each.
 const THREADS: u32 = 256;
+/// Threads of one fused down+combine block: four warps so narrow row counts fill all SMs.
+const DOWN_COMBINE_THREADS: u32 = 128;
+/// Maximum decoded tokens using fused down+combine before prefill tensor-core expert-major takes over.
+const MAX_DOWN_COMBINE_TOKENS: usize = 4;
 /// Threads per output.
 const WARP: usize = 32;
 /// Columns per NVFP4 scale.
@@ -46,7 +50,7 @@ const IQ4_NL_BYTES: usize = 18;
 /// Stored bytes of one `IQ4_XS` super-block.
 const IQ4_XS_BYTES: usize = 136;
 /// Every entry of the module.
-const ENTRIES: [&str; 16] = [
+const ENTRIES: [&str; 28] = [
     "expert_nvfp4",
     "expert_mxfp8",
     "expert_q8_0",
@@ -63,6 +67,18 @@ const ENTRIES: [&str; 16] = [
     "expert_major_q6_k",
     "expert_major_iq4_nl",
     "expert_major_iq4_xs",
+    "expert_swiglu_q8_0",
+    "expert_swiglu_q4_k",
+    "expert_swiglu_q5_k",
+    "expert_swiglu_q6_k",
+    "expert_swiglu_iq4_nl",
+    "expert_swiglu_iq4_xs",
+    "expert_down_combine_q8_0",
+    "expert_down_combine_q4_k",
+    "expert_down_combine_q5_k",
+    "expert_down_combine_q6_k",
+    "expert_down_combine_iq4_nl",
+    "expert_down_combine_iq4_xs",
 ];
 /// Routed rows from which the expert-major form beats one warp per output: each weight is then
 /// read once per pass, not once per routed row. Below it, most experts see no row at all.
@@ -124,6 +140,7 @@ fn entries(ordinal: usize) -> Result<Loaded> {
 struct Launch {
     function: Arc<Function>,
     grid: u32,
+    threads: u32,
     arguments: Vec<Argument>,
     dependent: bool,
 }
@@ -137,7 +154,7 @@ impl Foreign for Launch {
                 self.function,
                 stream as usize,
                 self.grid,
-                THREADS,
+                self.threads,
                 self.arguments,
             )
         };
@@ -237,11 +254,193 @@ pub(super) fn experts(
         Launch {
             function: Arc::clone(function),
             grid,
+            threads: THREADS,
             arguments,
             dependent: entries.pdl,
         },
         keep,
     )
+}
+
+/// Format suffix and block extents for raw GGML expert banks.
+const fn raw_bank_spec(
+    weight: ExpertWeight<'_>,
+) -> Option<(&'static str, Buffer<'_, u8>, usize, usize)> {
+    match weight {
+        ExpertWeight::Q8_0 { blocks } => Some(("q8_0", blocks, BLOCK, Q8_BYTES)),
+        ExpertWeight::GroupedInt { blocks, format } => match format {
+            GroupedIntFormat::Q8_0 => Some(("q8_0", blocks, BLOCK, Q8_BYTES)),
+            GroupedIntFormat::Q4K => Some(("q4_k", blocks, K_BLOCK, Q4_K_BYTES)),
+            GroupedIntFormat::Q5K => Some(("q5_k", blocks, K_BLOCK, Q5_K_BYTES)),
+            GroupedIntFormat::Q6K => Some(("q6_k", blocks, K_BLOCK, Q6_K_BYTES)),
+            GroupedIntFormat::Iq4Nl => Some(("iq4_nl", blocks, BLOCK, IQ4_NL_BYTES)),
+            GroupedIntFormat::Iq4Xs => Some(("iq4_xs", blocks, K_BLOCK, IQ4_XS_BYTES)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Record fused `silu(gate(x)) * up(x)` over two matched raw GGML expert banks in decode.
+pub(super) fn experts_swiglu(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &ExpertPlan,
+    (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
+    (gate, up): (ExpertWeight<'_>, ExpertWeight<'_>),
+) -> Result<bool> {
+    let Some((gate_tag, gate_blocks, block_elems, block_bytes)) = raw_bank_spec(gate) else {
+        return Ok(false);
+    };
+    let Some((up_tag, up_blocks, _, _)) = raw_bank_spec(up) else {
+        return Ok(false);
+    };
+    if gate_tag != up_tag {
+        return Ok(false);
+    }
+    let ExpertPlan {
+        experts,
+        active,
+        rows,
+        input,
+        routed_input,
+    } = *plan;
+    let per_token = active
+        .checked_mul(rows)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| Error::invalid("fused expert plan"))?;
+    if !out.len().is_multiple_of(per_token) || experts == 0 {
+        return Err(Error::invalid("fused expert output"));
+    }
+    let tokens = out.len() / per_token;
+    if tokens * active >= EXPERT_MAJOR_ROWS {
+        return Ok(false);
+    }
+    let x_rows = tokens * if routed_input { active } else { 1 };
+    let cells = experts * rows;
+    let expected = cells * (input / block_elems) * block_bytes;
+    if x.len() != x_rows * input
+        || routes.len() != tokens * active * 2
+        || !input.is_multiple_of(block_elems)
+        || gate_blocks.len() != expected
+        || up_blocks.len() != expected
+    {
+        return Err(Error::invalid("fused expert swiglu operands"));
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let entry_name = format!("expert_swiglu_{gate_tag}");
+    let function = entries
+        .functions
+        .get(entry_name.as_str())
+        .ok_or_else(|| Error::invariant("fused expert swiglu entry missing"))?;
+    let grid = u32::try_from((out.len() * WARP).div_ceil(THREADS as usize))
+        .map_err(|_| Error::invalid("fused expert swiglu grid"))?;
+    recording.retain(out);
+    recording.retain(x);
+    recording.retain(routes);
+    recording.retain(gate_blocks);
+    recording.retain(up_blocks);
+    let arguments = vec![
+        Argument::buffer(out),
+        Argument::buffer(x),
+        Argument::buffer(routes),
+        Argument::buffer(gate_blocks),
+        Argument::buffer(up_blocks),
+        Argument::I32(index(tokens)?),
+        Argument::I32(index(active)?),
+        Argument::I32(index(rows)?),
+        Argument::I32(index(input)?),
+        Argument::I32(i32::from(routed_input)),
+        Argument::I32(index(experts)?),
+    ];
+    let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid,
+            threads: THREADS,
+            arguments,
+            dependent: entries.pdl,
+        },
+        keep,
+    )?;
+    Ok(true)
+}
+
+/// Record fused down-projection + weighted combine over a raw GGML expert bank in decode.
+pub(super) fn experts_down_combine(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &ExpertPlan,
+    (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
+    weight: ExpertWeight<'_>,
+) -> Result<bool> {
+    let Some((tag, blocks, block_elems, block_bytes)) = raw_bank_spec(weight) else {
+        return Ok(false);
+    };
+    let ExpertPlan {
+        experts,
+        active,
+        rows,
+        input,
+        routed_input,
+    } = *plan;
+    if !routed_input || experts == 0 || active == 0 || rows == 0 || !out.len().is_multiple_of(rows)
+    {
+        return Ok(false);
+    }
+    let tokens = out.len() / rows;
+    if tokens == 0 || tokens > MAX_DOWN_COMBINE_TOKENS {
+        return Ok(false);
+    }
+    let cells = experts * rows;
+    let expected = cells * (input / block_elems) * block_bytes;
+    if x.len() != tokens * active * input
+        || routes.len() != tokens * active * 2
+        || !input.is_multiple_of(block_elems)
+        || blocks.len() != expected
+    {
+        return Err(Error::invalid("fused expert down combine operands"));
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let entry_name = format!("expert_down_combine_{tag}");
+    let function = entries
+        .functions
+        .get(entry_name.as_str())
+        .ok_or_else(|| Error::invariant("fused expert down combine entry missing"))?;
+    let grid = u32::try_from((tokens * rows * WARP).div_ceil(DOWN_COMBINE_THREADS as usize))
+        .map_err(|_| Error::invalid("fused expert down combine grid"))?;
+    recording.retain(out);
+    recording.retain(x);
+    recording.retain(routes);
+    recording.retain(blocks);
+    let arguments = vec![
+        Argument::buffer(out),
+        Argument::buffer(x),
+        Argument::buffer(routes),
+        Argument::buffer(blocks),
+        Argument::I32(index(tokens)?),
+        Argument::I32(index(active)?),
+        Argument::I32(index(rows)?),
+        Argument::I32(index(input)?),
+        Argument::I32(index(experts)?),
+    ];
+    let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid,
+            threads: DOWN_COMBINE_THREADS,
+            arguments,
+            dependent: entries.pdl,
+        },
+        keep,
+    )?;
+    Ok(true)
 }
 
 /// The entry and the bank's arguments after the shared `head`, with the bank's extents checked.
