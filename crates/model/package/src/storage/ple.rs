@@ -10,6 +10,8 @@ use crate::storage::safetensors::{TensorDtype, convert_float_bytes, map_weights}
 use infer_core::{Error, Result};
 use infer_format::{GgufType, dequantize};
 use infer_ir::PleNgram;
+#[cfg(unix)]
+use memmap2::Advice;
 use memmap2::Mmap;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -142,6 +144,15 @@ fn fp8_e4m3_to_f32(byte: u8) -> f32 {
     f32::from_bits((sign << F32_SIGN_SHIFT) | (f32_exp << F32_EXP_SHIFT) | f32_mant)
 }
 
+fn map_ple_file(file: &File) -> Result<Mmap> {
+    let mmap = map_weights(file)?;
+    #[cfg(unix)]
+    if mmap.advise(Advice::Random).is_err() {
+        // Best-effort OS hint: random hash lookups still work without MADV_RANDOM.
+    }
+    Ok(mmap)
+}
+
 fn decode_safetensors_row(dtype: TensorDtype, raw: &[u8], dst: &mut [f32]) -> Result<()> {
     match dtype {
         TensorDtype::F8E4m3 => {
@@ -226,7 +237,7 @@ impl PleHostTable {
         }
         let file =
             File::open(path).map_err(|e| Error::invalid(format!("{}: {e}", path.display())))?;
-        let mmap = map_weights(&file)?;
+        let mmap = map_ple_file(&file)?;
         if offset
             .checked_add(byte_len)
             .is_none_or(|end| end > mmap.len())
@@ -303,7 +314,7 @@ impl PleHostTable {
             } else {
                 let file = File::open(&slice.path)
                     .map_err(|e| Error::invalid(format!("{}: {e}", slice.path.display())))?;
-                let mapped = Arc::new(map_weights(&file)?);
+                let mapped = Arc::new(map_ple_file(&file)?);
                 open_maps.insert(slice.path.clone(), Arc::clone(&mapped));
                 mapped
             };

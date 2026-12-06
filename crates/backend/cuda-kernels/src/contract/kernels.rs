@@ -92,6 +92,51 @@ pub trait Projection: Send + Sync {
         Ok(false)
     }
 
+    /// Project a `[rows, columns]` batch (`2 <= rows <= MAX_DENSE_SEGMENT_ROWS`) by up to
+    /// [`MAX_DENSE_SEGMENTS`] BF16 weights in one launch (or two when deterministic Split-K uses
+    /// `scratch` on narrow output widths), reading each weight once across all rows.
+    ///
+    /// Returns `false` and records nothing when this device cannot load the kernel or an operand
+    /// is not 16-byte aligned.
+    /// # Errors
+    /// Fails when `rows` is outside `2..=MAX_DENSE_SEGMENT_ROWS`, there are no segments or more
+    /// than [`MAX_DENSE_SEGMENTS`], a segment is not BF16, extents disagree, or the launch fails.
+    fn dense_segments_rows(
+        &self,
+        recording: &Recording<'_>,
+        rows: usize,
+        x: Buffer<'_, f32>,
+        segments: &[DenseSegment<'_>],
+        scratch: Option<Buffer<'_, f32>>,
+    ) -> Result<bool> {
+        let _ = (recording, rows, x, segments, scratch);
+        Ok(false)
+    }
+
+    /// Fused hyper-connection `up` BF16 projection (`[streams * hidden, columns]`) followed by
+    /// `stream_gate_mean` (`(1 / streams) * sum_s xn[s] * sigmoid(gate[s])`) over `1..=16` rows.
+    ///
+    /// Returns `false` when the device lacks the kernel or operands are not aligned / divisible.
+    /// # Errors
+    /// Fails when buffer extents disagree or the launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fused projection + stream gate binds output, low-rank input, weight, streams and geometry"
+    )]
+    fn dense_hc_up_gate(
+        &self,
+        recording: &Recording<'_>,
+        rows: usize,
+        out: Buffer<'_, f32>,
+        lo: Buffer<'_, f32>,
+        weight: Buffer<'_, Bf16>,
+        xn: Buffer<'_, f32>,
+        streams: usize,
+    ) -> Result<bool> {
+        let _ = (recording, rows, out, lo, weight, xn, streams);
+        Ok(false)
+    }
+
     /// Copy flat `input` into row `row` of `out`, whose shape is `[rows, columns]`.
     /// # Errors
     /// Fails when the launch is rejected.
@@ -581,6 +626,8 @@ pub trait Norm: Send + Sync {
 
 /// Most weights one [`Projection::dense_segments`] launch reads.
 pub const MAX_DENSE_SEGMENTS: usize = 8;
+/// Most input rows one [`Projection::dense_segments_rows`] launch projects together.
+pub const MAX_DENSE_SEGMENT_ROWS: usize = 16;
 
 /// One weight of a shared-input projection and the output it writes.
 #[derive(Clone, Copy, Debug)]

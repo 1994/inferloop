@@ -28,7 +28,7 @@ use infer_core::Result;
 use infer_core::TensorId;
 use infer_cuda_kernels::contract::{
     Bf16, BinaryOp, Buffer, EmbeddingPlan, FusionNormBuffers, FusionNormPlan, FusionShape, Kernels,
-    NormBuffers, NormPlan, Recording, SplitPlan, UnaryOp,
+    NormBuffers, NormPlan, ProductBuffers, Recording, SplitPlan, UnaryOp,
 };
 #[cfg(test)]
 use infer_cuda_kernels::contract::{DenseKernel, DenseRowsPlan};
@@ -244,6 +244,10 @@ impl Capture<'_> {
         index: usize,
         stateful: bool,
     ) -> Result<usize> {
+        let up_gate = self.record_hc_up_gate(graph, index)?;
+        if up_gate > 0 {
+            return Ok(up_gate);
+        }
         let grouped = self.record_dense_group(&graph.nodes[index..], graph.logits)?;
         if grouped > 0 {
             return Ok(grouped);
@@ -265,7 +269,59 @@ impl Capture<'_> {
         if hc > 0 {
             return Ok(hc);
         }
+        let product = self.record_product_run(graph, index)?;
+        if product > 0 {
+            return Ok(product);
+        }
         self.record_attention_inputs(graph, index, stateful)
+    }
+
+    /// Fuse `[Silu(gate), Multiply(silu_out, up)]` into one `mlp.product` launch when `silu_out`
+    /// has no later reader.
+    pub(super) fn record_product_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+        if !matches!(
+            self.mode,
+            CaptureMode::Flat
+                | CaptureMode::Pooled
+                | CaptureMode::Batched
+                | CaptureMode::Verification { .. }
+        ) {
+            return Ok(0);
+        }
+        let Some([silu_n, mul_n]) = graph.nodes.get(index..index + 2) else {
+            return Ok(0);
+        };
+        if silu_n.op != TensorOp::Silu || mul_n.op != TensorOp::Multiply || mul_n.inputs.len() != 2
+        {
+            return Ok(0);
+        }
+        let silu_out = silu_n.outputs[0];
+        let up_id = if mul_n.inputs[0] == silu_out {
+            mul_n.inputs[1]
+        } else if mul_n.inputs[1] == silu_out {
+            mul_n.inputs[0]
+        } else {
+            return Ok(0);
+        };
+        let dead = graph
+            .lifetimes
+            .iter()
+            .any(|lifetime| lifetime.tensor == silu_out && lifetime.last_node <= index + 1);
+        if !dead {
+            return Ok(0);
+        }
+        let out = self.arena.activation(mul_n.outputs[0]).map_err(error)?;
+        let gate = self.input_buffer(silu_n.inputs[0])?;
+        let up = self.input_buffer(up_id)?;
+        if out.len() != gate.len() || out.len() != up.len() {
+            return Ok(0);
+        }
+        self.weights
+            .kernels
+            .mlp
+            .product(self.scope, ProductBuffers { out, gate, up })
+            .map_err(error)?;
+        Ok(2)
     }
 
     /// Row-mode twin of [`Self::record`]: kernels write one lane of each batched slot

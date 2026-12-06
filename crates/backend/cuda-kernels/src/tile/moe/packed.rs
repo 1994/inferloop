@@ -27,8 +27,6 @@ const PTX_PORTABLE: &str =
 const THREADS: u32 = 256;
 /// Threads of one fused down+combine block: four warps so narrow row counts fill all SMs.
 const DOWN_COMBINE_THREADS: u32 = 128;
-/// Maximum decoded or verified tokens using fused down+combine before prefill expert-major takes over.
-const MAX_DOWN_COMBINE_TOKENS: usize = 9;
 /// Threads per output.
 const WARP: usize = 32;
 /// Columns per NVFP4 scale.
@@ -91,6 +89,12 @@ const EXPERT_MAJOR_PAIRS: usize = 2048;
 const EXPERT_MAJOR_TILE: usize = 64;
 /// Input columns one expert-major step stages; the input must be a multiple.
 const EXPERT_MAJOR_COLUMNS: usize = 128;
+/// Maximum total output rows where 2-warp split-expert down-combine beats 1-warp.
+const SPLIT_EXPERT_MAX_OUTPUTS: usize = 4096;
+/// Minimum active experts required before splitting experts across two warps per row.
+const SPLIT_EXPERT_MIN_ACTIVE: usize = 4;
+/// Threads per CTA for 2-warp split-expert down-combine (4 rows x 2 warps = 8 warps).
+const SPLIT_EXPERT_THREADS: u32 = 256;
 
 /// The loaded entries of one device, and whether the loaded tier supports PDL.
 struct Entries {
@@ -434,7 +438,7 @@ pub(super) fn experts_down_combine(
         return Ok(false);
     }
     let tokens = out.len() / rows;
-    if tokens == 0 || tokens > MAX_DOWN_COMBINE_TOKENS {
+    if tokens == 0 || tokens * active >= experts.max(EXPERT_MAJOR_ROWS) {
         return Ok(false);
     }
     let cells = experts * rows;
@@ -593,7 +597,7 @@ fn experts_down_combine_nvfp4(
         return Ok(false);
     }
     let tokens = out.len() / rows;
-    if tokens == 0 || tokens > MAX_DOWN_COMBINE_TOKENS {
+    if tokens == 0 || tokens * active >= experts.max(EXPERT_MAJOR_ROWS) {
         return Ok(false);
     }
     let cells = experts * rows;
@@ -613,8 +617,22 @@ fn experts_down_combine_nvfp4(
         .functions
         .get("expert_down_combine_nvfp4")
         .ok_or_else(|| Error::invariant("fused NVFP4 expert down combine entry missing"))?;
-    let grid = u32::try_from((tokens * rows * WARP).div_ceil(DOWN_COMBINE_THREADS as usize))
-        .map_err(|_| Error::invalid("fused NVFP4 expert down combine grid"))?;
+    let split_expert =
+        tokens * rows <= SPLIT_EXPERT_MAX_OUTPUTS && active >= SPLIT_EXPERT_MIN_ACTIVE;
+    let (grid, threads) = if split_expert {
+        let rows_per_cta = (SPLIT_EXPERT_THREADS as usize) / (2 * WARP);
+        (
+            u32::try_from((tokens * rows).div_ceil(rows_per_cta))
+                .map_err(|_| Error::invalid("fused NVFP4 expert down combine grid"))?,
+            SPLIT_EXPERT_THREADS,
+        )
+    } else {
+        (
+            u32::try_from((tokens * rows * WARP).div_ceil(DOWN_COMBINE_THREADS as usize))
+                .map_err(|_| Error::invalid("fused NVFP4 expert down combine grid"))?,
+            DOWN_COMBINE_THREADS,
+        )
+    };
     recording.retain(out);
     recording.retain(x);
     recording.retain(routes);
@@ -639,7 +657,7 @@ fn experts_down_combine_nvfp4(
         Launch {
             function: Arc::clone(function),
             grid,
-            threads: DOWN_COMBINE_THREADS,
+            threads,
             arguments,
             dependent: entries.pdl,
         },

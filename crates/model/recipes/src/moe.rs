@@ -36,7 +36,33 @@ impl Builder {
             return Err(Error::invariant("MoE recipe"));
         };
         let hidden = model.hidden_size;
+        // Emit all `Linear` projections reading `norm` back-to-back (router plus optional shared
+        // expert gate/up/scalar gate) so shared-input kernels fuse them into a single launch.
         let scores = self.linear(norm, format!("{prefix}.mlp.gate.weight"), hidden, experts)?;
+        let shared_inputs = if let Some(size) = shared_intermediate {
+            let shared_prefix = format!("{prefix}.mlp.shared_expert");
+            let gate_scalar = self.linear(
+                norm,
+                format!("{prefix}.mlp.shared_expert_gate.weight"),
+                hidden,
+                1,
+            )?;
+            let sh_gate = self.linear(
+                norm,
+                format!("{shared_prefix}.gate_proj.weight"),
+                hidden,
+                size,
+            )?;
+            let sh_up = self.linear(
+                norm,
+                format!("{shared_prefix}.up_proj.weight"),
+                hidden,
+                size,
+            )?;
+            Some((sh_gate, sh_up, gate_scalar, size))
+        } else {
+            None
+        };
         let routes = self.one(
             TensorOp::MoeRoute {
                 experts,
@@ -83,48 +109,31 @@ impl Builder {
             vec![down, routes],
             hidden,
         )?;
-        if let Some(size) = shared_intermediate {
-            let shared = self.shared_expert(norm, prefix, hidden, size)?;
+        if let Some((sh_gate, sh_up, gate_scalar, size)) = shared_inputs {
+            let shared =
+                self.finish_shared_expert(prefix, hidden, size, (sh_gate, sh_up, gate_scalar))?;
             output = self.one(TensorOp::Add, vec![output, shared], hidden)?;
         }
         Ok(output)
     }
 
-    fn shared_expert(
+    fn finish_shared_expert(
         &mut self,
-        norm: TensorId,
         prefix: &str,
         hidden: usize,
         size: usize,
+        (sh_gate, sh_up, gate_scalar): (TensorId, TensorId, TensorId),
     ) -> Result<TensorId> {
         let shared_prefix = format!("{prefix}.mlp.shared_expert");
-        let gate = self.linear(
-            norm,
-            format!("{shared_prefix}.gate_proj.weight"),
-            hidden,
-            size,
-        )?;
-        let up = self.linear(
-            norm,
-            format!("{shared_prefix}.up_proj.weight"),
-            hidden,
-            size,
-        )?;
-        let gate = self.one(TensorOp::Silu, vec![gate], size)?;
-        let product = self.one(TensorOp::Multiply, vec![gate, up], size)?;
+        let activated = self.one(TensorOp::Silu, vec![sh_gate], size)?;
+        let product = self.one(TensorOp::Multiply, vec![activated, sh_up], size)?;
         let shared = self.linear(
             product,
             format!("{shared_prefix}.down_proj.weight"),
             size,
             hidden,
         )?;
-        let gate = self.linear(
-            norm,
-            format!("{prefix}.mlp.shared_expert_gate.weight"),
-            hidden,
-            1,
-        )?;
-        let gate = self.one(TensorOp::Sigmoid, vec![gate], 1)?;
+        let gate = self.one(TensorOp::Sigmoid, vec![gate_scalar], 1)?;
         // Broadcast is explicit in the graph and shared by every backend.
         self.one(TensorOp::Scale, vec![shared, gate], hidden)
     }

@@ -11,8 +11,8 @@
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "a7fbf4befadc78d7fc63716cbc72882b90c812642818b657b8df96731a72bb1b",
-  "ptx_sha256": "9cab129dd9fc2cfc0fc43eb1b5ea6b4170a2c0b19c42429658a6e6c074d05b12",
+  "source_sha256": "e2b4637ed38c116db5cd3da0dd16fe0274edea7eb799f415f7221a93f54a5d08",
+  "ptx_sha256": "aea7b61cf85fc072b56f431a1d135b7fa5f91556b5f4d4e682b746a58c06160e",
   "numeric_evidence": "crates/backend/cuda/src/resident/moe/packed_tests.rs against infer-reference-ops",
   "contract": "Routed expert projections and fused SwiGLU/down-combine decode kernels over packed NVFP4, MXFP8, and raw GGML Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS banks (portable SM80+ tier)"
 }

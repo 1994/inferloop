@@ -742,6 +742,30 @@ impl Projection for TileProjection {
         dense_gemv::project(self.ordinal, recording, x, segments)
     }
 
+    fn dense_segments_rows(
+        &self,
+        recording: &Recording<'_>,
+        rows: usize,
+        x: Buffer<'_, f32>,
+        segments: &[DenseSegment<'_>],
+        scratch: Option<Buffer<'_, f32>>,
+    ) -> Result<bool> {
+        dense_gemv::project_rows(self.ordinal, recording, rows, x, segments, scratch)
+    }
+
+    fn dense_hc_up_gate(
+        &self,
+        recording: &Recording<'_>,
+        rows: usize,
+        out: Buffer<'_, f32>,
+        lo: Buffer<'_, f32>,
+        weight: Buffer<'_, Bf16>,
+        xn: Buffer<'_, f32>,
+        streams: usize,
+    ) -> Result<bool> {
+        dense_gemv::project_hc_up_gate(self.ordinal, recording, rows, out, lo, weight, xn, streams)
+    }
+
     fn dense(
         &self,
         recording: &Recording<'_>,

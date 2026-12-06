@@ -313,6 +313,98 @@ __global__ void hc_gated_add_scatter(
     out[idx] = res[idx] + w * (moe_out[off] + sg * shexp_out[off]);
 }
 
+// Fused scale_const(x_a) + silu and scale_const(x_b) in one launch (`hc_mix` separate down/inject).
+__global__ void hc_scale_pair_silu(
+    float* out_a, float* out_b, const float* x_a, const float* x_b, float scale, int rows,
+    int width_a, int width_b) {
+    await_predecessor();
+    const int total_width = width_a + width_b;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * total_width) {
+        return;
+    }
+    const int row = idx / total_width;
+    const int col = idx % total_width;
+    if (col < width_a) {
+        const int64_t off = static_cast<int64_t>(row) * width_a + col;
+        out_a[off] = silu_f(x_a[off] * scale);
+    } else {
+        const int64_t off = static_cast<int64_t>(row) * width_b + (col - width_a);
+        out_b[off] = x_b[off] * scale;
+    }
+}
+
+// Fused per-head RMSNorm(x, weight) * sigmoid(z) (`linear_attn` output gate).
+__global__ void hc_gated_rms_norm_sigmoid(
+    float* out, const float* x, const float* w, const float* z, int rows, int heads, int head_dim,
+    float eps) {
+    await_predecessor();
+    __shared__ float shared[MAX_WARPS];
+    const int group = blockIdx.x;
+    if (group >= rows * heads) {
+        return;
+    }
+    const float* src = x + static_cast<int64_t>(group) * head_dim;
+    const float* gate = z + static_cast<int64_t>(group) * head_dim;
+    float* dst = out + static_cast<int64_t>(group) * head_dim;
+    float sum_sq = 0.0f;
+    if ((head_dim & 3) == 0) {
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        const int vecs = head_dim >> 2;
+        for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
+            const float4 v = src4[i];
+            sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        const float total_sq = blockDim.x == WARP ? warp_sum(sum_sq) : block_sum(sum_sq, shared);
+        const float inv_rms = rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        const float4* z4 = reinterpret_cast<const float4*>(gate);
+        float4* dst4 = reinterpret_cast<float4*>(dst);
+        for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
+            const float4 v = src4[i];
+            const float4 g = w4[i];
+            const float4 zv = z4[i];
+            dst4[i] = make_float4(
+                ((v.x * inv_rms) * g.x) * sigmoid_f(zv.x),
+                ((v.y * inv_rms) * g.y) * sigmoid_f(zv.y),
+                ((v.z * inv_rms) * g.z) * sigmoid_f(zv.z),
+                ((v.w * inv_rms) * g.w) * sigmoid_f(zv.w));
+        }
+        return;
+    }
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        const float v = src[d];
+        sum_sq += v * v;
+    }
+    const float total_sq = blockDim.x == WARP ? warp_sum(sum_sq) : block_sum(sum_sq, shared);
+    const float inv_rms = rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        dst[d] = ((src[d] * inv_rms) * w[d]) * sigmoid_f(gate[d]);
+    }
+}
+
+// Fused x * sigmoid(gate) elementwise (`self_attn` output gate).
+__global__ void hc_sigmoid_mul(float* out, const float* x, const float* gate, int n) {
+    await_predecessor();
+    if ((n & 3) == 0) {
+        const int vecs = n >> 2;
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= vecs) {
+            return;
+        }
+        const float4 xv = reinterpret_cast<const float4*>(x)[idx];
+        const float4 gv = reinterpret_cast<const float4*>(gate)[idx];
+        reinterpret_cast<float4*>(out)[idx] = make_float4(
+            xv.x * sigmoid_f(gv.x), xv.y * sigmoid_f(gv.y), xv.z * sigmoid_f(gv.z),
+            xv.w * sigmoid_f(gv.w));
+        return;
+    }
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        out[idx] = x[idx] * sigmoid_f(gate[idx]);
+    }
+}
+
 __global__ void ple_gate(
     float* out, const float* key, const float* query, const float* value,
     int rows, int streams, int hidden) {

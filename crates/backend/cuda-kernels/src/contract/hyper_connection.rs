@@ -119,6 +119,66 @@ pub trait HyperConnectionOps: Send + Sync {
         Err(unsupported("HyperConnectionOps::scale_split_silu"))
     }
 
+    /// Fused `out_a = silu(x_a * scale)` and `out_b = x_b * scale` in one launch.
+    /// # Errors
+    /// Fails when buffer extents disagree or the launch is rejected.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fused kernel binds two outputs, two inputs, scalar and geometry"
+    )]
+    fn scale_pair_silu(
+        &self,
+        recording: &Recording<'_>,
+        out_a: Buffer<'_, f32>,
+        out_b: Buffer<'_, f32>,
+        x_a: Buffer<'_, f32>,
+        x_b: Buffer<'_, f32>,
+        scale: f32,
+        rows: usize,
+        width_a: usize,
+        width_b: usize,
+    ) -> Result<()> {
+        let _ = (
+            recording, out_a, out_b, x_a, x_b, scale, rows, width_a, width_b,
+        );
+        Err(unsupported("HyperConnectionOps::scale_pair_silu"))
+    }
+
+    /// Fused per-head `RMSNorm(x, weight, eps) * sigmoid(z)`.
+    /// # Errors
+    /// Fails when buffer extents disagree or the launch is rejected.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fused gated norm binds output, input, weight, gate, shape and epsilon"
+    )]
+    fn gated_rms_norm_sigmoid(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        weight: Buffer<'_, f32>,
+        gate: Buffer<'_, f32>,
+        shape: StreamShape,
+        epsilon: f32,
+    ) -> Result<()> {
+        let _ = (recording, out, x, weight, gate, shape, epsilon);
+        Err(unsupported("HyperConnectionOps::gated_rms_norm_sigmoid"))
+    }
+
+    /// Fused elementwise `out[i] = x[i] * sigmoid(gate[i])`.
+    /// # Errors
+    /// Fails when buffer extents disagree or the launch is rejected.
+    fn sigmoid_mul(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        gate: Buffer<'_, f32>,
+    ) -> Result<()> {
+        let _ = (recording, out, x, gate);
+        Err(unsupported("HyperConnectionOps::sigmoid_mul"))
+    }
+
     /// Fused `res + 2 * sigmoid(inject) * (moe_out + sigmoid(shexp_gate) * shexp_out)`.
     /// # Errors
     /// Fails when buffer extents disagree or the launch is rejected.
