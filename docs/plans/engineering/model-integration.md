@@ -65,6 +65,17 @@
 
 进度：MI1 由 `tools/check/coverage.py` 实现（`make check-rust` 的 lint 部分会运行它）。当前输出为 36 个算子：CPU 36，CUDA 36，Metal 28（另有 `MediaFeature` 在 Metal 上已注册但不能 lower，原因是 Metal 不支持多模态）。
 
+MI2 审计（2026-12-07）——Metal 缺的 8 个算子能否用已有原语精确组合：
+
+| 算子 | 结论 |
+|---|---|
+| `Subtract` | 能：`Add(a, ScaleConst(b, -1))`，取负在 f32 下精确，逐位相同 |
+| `GatedUpdate`、`Softcap`、`SoftcapGlu` | 补一个 `Tanh` 原语后能：IR 规定每步运算后按顺序舍入，用逐元素原语按同样顺序组合，结果逐位一致；`Softcap` 的 `x / cap` 还需要一个除以常数的原语（乘倒数会改变舍入） |
+| `ShortConv` | 静态权重的情况待核对是否能用 `Conv + Add + ScaleConst` 表达；带动态权重的不能 |
+| `Concat`、`HeadClip`、`DepthMix` | 不能，需要 kernel |
+
+结论：已有算子改写成组合，必须等 MI3 能把组合识别回 CUDA 的融合 kernel（例如 `SoftcapGlu`），否则 CUDA 会变慢。在此之前，让 Inkling 2 跑上 Metal，直接按 kernel ABI 补这 8 个 Metal kernel 更省事。组合优先目前只作为新模型的规则执行。
+
 ## 6. MLX 专项（Mac 优先格式）
 
 现状（2026-12-07）：平台层已有 `MlxQuantization`、`AffineFormat`，以及和 GGUF 共用的 `ValueTransform`。Metal 把 MLX 分组重排成块，复用 GGUF 的 kernel（#339）。只有 Qwen3.5 有适配器（`providers/qwen/mlx.rs`，45 行，手抄 `mlx_lm` 的 `sanitize`）。只支持 affine 4/8 bit × group 32/64/128；2/3/5/6 bit 和非 affine 模式（如 mxfp4）一律拒绝。`MlxArchitecture` 只能表达改名和逐元素变换，表达不了 MoE 的专家堆叠 `[E, out, in]`。没有和 mlx-lm 的性能对照。
