@@ -65,8 +65,12 @@
 
 ## 6. Kernel 语言规则（CUDA）
 
-- **新增 kernel 用 CUDA C++（nvcc AOT），参数从 `infer_abi.h` 取。** 这个 C 头由 `kernel-api` 生成，MSL 也 include 它，所以参数定义只有一份，简单算子的 CUDA C 和 MSL 写法也接近，移植成本低。AOT PTX 运行时不需要工具链，也没有 JIT 编译开销。
-- **cuTile 冻结。** 不再新增 cuTile kernel（`cuda-kernels/src/tile` 约 2.47 万行，只减不增）。已验收的 kernel 保留；某个 kernel 被 profile 证明是瓶颈，或者妨碍部署/启动时，再逐个换成 `.cu`，每次都做数值和性能 A/B。理由见 [cuTile 限制记录](../../../crates/backend/cuda/kernels/README.md)：小 M 的 `mmai` 退化、越界 tile 的慢路径、编译器缺陷、JIT 启动开销。
+- **按 kernel 类型选语言，不按"统一"。**
+  - **cuTile**：张量核心上的计算密集 kernel（prefill GEMM、prefill attention、大批量 MoE GEMM），以及需要在多代 GPU（sm_90/100/120）上用同一份源码的 kernel。手写 `.cu` 要为每代张量核心与数据搬运硬件（`wgmma`+TMA、`tcgen05`+TMEM）各写一遍；cuTile 由编译器适配，前提是在目标卡上实测达标。
+  - **CUDA C++（nvcc AOT）**：受带宽限制的 decode GEMV、小批解量化（int4/FP4，M<16）、控制流不规则的 kernel（MoE 路由、采样）。这类 kernel 在 cuTile 上做不到峰值（小 M 的 `mmai` 退化成标量 IMAD、越界 tile 走慢路径），用 `.cu` 精确控制更直接。
+  - 两种语言的参数都从 `infer_abi.h`（`kernel-api` 生成，MSL 也 include）对应的 ABI 取，参数定义只有一份。
+- **`.cu` 接入没有 host FFI 成本。** `.cu` 只编译成 PTX，由 Rust 通过 driver API 加载，用 `Recording::foreign` 录进同一张 CUDA graph；kernel 执行和每步回放与 cuTile kernel 相同。
+- **已验收的 kernel 不为换语言而重写。** 只有 profile 证明是瓶颈，或者妨碍部署/启动（JIT 编译开销）时才替换，每次都做数值和性能 A/B。接入多代 GPU 时（见 [portable CUDA targets](portable-cuda-targets.md)），优先把 prefill 张量核心路径做成 cuTile，避免逐代手写。
 - **cuda-oxide 不整体迁移。** 已有的 oxide attention 保留。和 nvcc 相比，oxide 没有已证明的性能优势（唯一一组同算法对照是已删除的 GDN，差 2–5%，0.4.0 上没有重做），却会让调优缓存失效、工具链变重，而且离 MSL 更远。只有在某个热点 kernel 上做出可复现的明显收益时，才考虑扩大使用。
 
 ## 7. 自审
