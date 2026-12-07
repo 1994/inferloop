@@ -1,5 +1,6 @@
 mod bytes_capacity;
 mod capacity_progress;
+mod direct_reservation;
 mod maintenance;
 mod queue_deadline;
 mod reservation;

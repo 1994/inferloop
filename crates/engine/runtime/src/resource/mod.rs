@@ -323,7 +323,13 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             .state
             .ok_or_else(|| Error::invariant("resource state lost"))?;
         match (phase, reply) {
-            (ResourcePhase::Reserve, ResourceReply::Reserved) => {}
+            (ResourcePhase::Reserve, ResourceReply::Reserved) => {
+                self.host
+                    .requests
+                    .get_mut(id)
+                    .ok_or_else(|| Error::invariant("reserved request disappeared"))?
+                    .reservation_pending = false;
+            }
             (ResourcePhase::Reset, ResourceReply::Reset) => {
                 self.state.reset(state)?;
             }

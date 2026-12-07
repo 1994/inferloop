@@ -113,9 +113,10 @@ pub trait BackendProvider {
         let _ = reply.send(execute_resource(self, command));
         Ok(ticket)
     }
-    /// True when reservation intent lives on an owner lane, so a `Reserve` the owner
-    /// rejects for capacity can be absorbed as backpressure and its state released later.
-    /// Direct backends settle inline and must reject admission instead of deferring.
+    /// True when reservation intent lives on an owner lane, which then also hears the release of
+    /// a reservation it rejected. A `Reserve` refused for capacity is backpressure either way;
+    /// for a direct backend the engine tracks the unacknowledged reservation itself and never
+    /// releases state the backend did not hold.
     fn tracks_reservation_intent(&self) -> bool {
         false
     }
