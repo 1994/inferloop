@@ -1,0 +1,78 @@
+# 降低新模型接入成本
+
+状态：方案（2026-12-07）。平台层的总体分工见 [Metal 追赶与 backend 填空化](metal.md) 第 2–4 节，本文不重复。本文只从“接入一个新模型要写多少代码”这个角度，用数据排出平台层各项的先后，并补上那份方案没有覆盖的两条规则（覆盖矩阵、组合优先）。
+
+## 1. 目标与判据
+
+目标：一个新模型在 CUDA 和 Metal 上都能正确运行，且主要工作落在模型侧（`model/package`、`model/recipes`）。性能优化另算，并且优化成果应该能被下一个使用相同模式的模型复用。
+
+判据（每接入一个模型都记录）：
+
+- `model/` 之外手写的代码行数（生成的 PTX、表格不计）；
+- 新增的 `TensorOp` 个数，以及每个新算子在各后端上的状态；
+- 第一次在两个后端上跑通 greedy golden 所需的 PR 数。
+
+## 2. 数据：Qwen4 接入的代码落在哪里
+
+统计范围：#376、#377、#378、#379、#380，只计手写代码（排除 `*.ptx`、`*.json`）。
+
+| 位置 | 行数 | 性质 |
+|---|---:|---|
+| `model/recipes` + `foundation/ir` + `model/package/providers` | ≈ 0.6k | 模型描述 |
+| `model/package/storage` | ≈ 1.2k | NVFP4 safetensors 格式加载，所有模型通用 |
+| `backend/cuda/src`（resident、loading、executor） | ≈ 4.6k | 见下表 |
+| `backend/cuda/kernels/*.cu` + `backend/cuda-kernels/src` | ≈ 6.0k | 见下表 |
+
+后端代码按用途细分：
+
+| 类别 | 内容 | 行数 | 能否被下一个模型复用 |
+|---|---|---:|---|
+| 模型专属算子：PLE | `loading/ple.rs` 626、`capture_ple.rs` 169、`tile/ple.rs` 275、`contract/ple.rs` 140 | ≈ 1.2k | 只有用 PLE 的模型能用；Metal 要再写一份 |
+| 模型专属算子：hyper-connection | `capture_hyper_connection.rs` 416、`tile/hyper_connection.rs` 282、`contract` 118、`hyper_ops.cu` 377 | ≈ 1.2k | 同上 |
+| 热点算子 × 编码 | dense GEMV（`dense_gemv.rs` 870 + `.cu` ≈ 1.5k）、NVFP4 打包 MoE（`moe/packed.rs` 736 + `.cu` ≈ 1.2k） | ≈ 4.3k | 能：任何用相同编码的模型都受益 |
+| 推测与服务 | `slot_verify.rs` 336、`dflash2` 281、`exact_lm_head.rs` 268 | ≈ 0.9k | 大部分能 |
+
+结论：模型描述只占约 5%。真正按模型重复付出的成本是**模型专属算子**：每个算子族在 CUDA 上约 1.2k 行，分布在 IR、参考实现、CUDA kernel、cuTile 封装、contract、capture 胶水六处，Metal 还要再写一遍。热点算子 × 编码的投入是合理的，属于"性能集中在少数热点"的那部分。
+
+## 3. 覆盖矩阵（2026-12-07，main）
+
+36 个 `TensorOp`：CPU 参考（`reference-ops`）全部覆盖，CUDA capture 全部覆盖。Metal 走 `infer_kernel_api::abi::NodeArgs::lower`，有 9 个不支持：
+
+`Concat`、`Subtract`、`GatedUpdate`、`ShortConv`、`DepthMix`、`HeadClip`、`Softcap`、`SoftcapGlu`（Inkling 2 一族）、`MediaFeature`。
+
+所以 Inkling 2 在 Metal 上跑不了。原因不是 Metal 能力不够，而是这些算子当时只为 CUDA 实现过。现在没有任何门禁会把这种缺口暴露出来。
+
+## 4. 根因
+
+1. **新数学默认变成新算子。** PLE、hyper-connection、Inkling 的 8 个算子都是新的 `TensorOp`。每多一个算子，就要在每个后端各写 kernel 和胶水，成本是"算子数 × 后端数"。
+2. **CUDA 不走公共的 kernel ABI。** Metal 用 `NodeArgs::lower` 做参数校验和形状计算；CUDA 的 `resident/capture*` 自己再算一遍。同一个算子的 lowering 写了两份。
+3. **融合写在 CUDA capture 里。** `Capture::record_run` 依次尝试 7 个手写匹配器（HC up-gate、dense group、normed mix、normed group、MoE、HC、SiLU×Mul），`capture_hyper_connection.rs` 里另有 4 个按节点个数匹配的融合（HC up-gate 已计入前面 7 个）。Metal 用不上这些匹配，下一个模型如果出现相同模式，也得在 CUDA 里再加一个匹配器。
+4. **缺口不可见。** 没有门禁检查"一个算子在每个后端是否都有实现"，所以缺口要等真正去跑才会发现。
+
+## 5. 方案与顺序
+
+每一步都要有当前就存在的使用者，并且 CUDA 性能不能回退。
+
+| 编号 | 内容 | 使用者 | 验收 |
+|---|---|---|---|
+| MI1 | **覆盖矩阵门禁**：从 `TensorOp` 枚举、`NodeArgs::lower`、CUDA capture 和 `reference-ops` 自动生成覆盖表；新增算子必须同时带 CPU 参考，并在每个后端上要么实现、要么登记到明确的未支持清单（棘轮：清单只能缩短） | 每个新算子；当前 9 个 Metal 缺口 | `tools/check` 输出覆盖表；新增算子漏后端时 CI 失败 |
+| MI2 | **组合优先**：新模型的数学先用已有原语表达，这样第一天就能在所有后端正确运行；只有原语表达不了，或者 profile 证明是热点，才新增 `TensorOp`。同时审计现有 9 个缺口算子里哪些能改写成组合（例如 `Subtract`、`Concat`、`GatedUpdate`） | 下一个模型；Inkling 2 上 Metal | 写入 [adding-a-model](../../guides/adding-a-model.md)；能组合的算子改为组合后，CUDA 数值和 TPOT 不变 |
+| MI3 | **融合 pass**（即 [metal.md](metal.md) 的 G6）：把 CUDA capture 里的匹配器迁到 compiler，产出带组合语义的融合 IR 节点；后端注册了对应 kernel 就用融合版本，否则保持未融合。先迁通用模式（SiLU×Mul、Sigmoid×Mul 门控、Norm-Sigmoid-Mul），再迁 HC/MoE 专属模式 | CUDA 现有约 11 个匹配器；Metal | CUDA 的 dispatch 序列和 TPOT 不变；Metal 拿到融合后 dispatch 数下降 |
+| MI4 | **CUDA 参数走公共 ABI**（metal.md G10 的第一步）：CUDA capture 从 `NodeArgs` 取参数和形状，不再自己计算 | CUDA、Metal | 一个算子的 lowering 只有一份；CUDA 行为不变 |
+| MI5 | **接入工具**：一条命令完成"导入模型 → CPU 参考逐层对照 HF golden → 各后端逐层对照"（在已有的 `tools/fixtures/check-dataflow-graph.py` 上扩展） | 每个新模型 | 新模型出问题时，能直接定位到第一层出现偏差的算子 |
+
+顺序：MI1 → MI2 → MI3 → MI4，MI5 可以并行。MI1 风险最低，并且后面每一步的进度都由它来度量。
+
+## 6. Kernel 语言规则（CUDA）
+
+- **新增 kernel 用 CUDA C++（nvcc AOT），参数从 `infer_abi.h` 取。** 这个 C 头由 `kernel-api` 生成，MSL 也 include 它，所以参数定义只有一份，简单算子的 CUDA C 和 MSL 写法也接近，移植成本低。AOT PTX 运行时不需要工具链，也没有 JIT 编译开销。
+- **cuTile 冻结。** 不再新增 cuTile kernel（`cuda-kernels/src/tile` 约 2.47 万行，只减不增）。已验收的 kernel 保留；某个 kernel 被 profile 证明是瓶颈，或者妨碍部署/启动时，再逐个换成 `.cu`，每次都做数值和性能 A/B。理由见 [cuTile 限制记录](../../../crates/backend/cuda/kernels/README.md)：小 M 的 `mmai` 退化、越界 tile 的慢路径、编译器缺陷、JIT 启动开销。
+- **cuda-oxide 不整体迁移。** 已有的 oxide attention 保留。和 nvcc 相比，oxide 没有已证明的性能优势（唯一一组同算法对照是已删除的 GDN，差 2–5%，0.4.0 上没有重做），却会让调优缓存失效、工具链变重，而且离 MSL 更远。只有在某个热点 kernel 上做出可复现的明显收益时，才考虑扩大使用。
+
+## 7. 自审
+
+- **为什么不先做通用执行器（G1）？** G1 降低的是接入新后端的成本，不是接入新模型的成本。对模型接入来说，算子和融合是主要成本，所以先做 MI1–MI3。G1 按 metal.md 的原计划推进。
+- **为什么不在运行时通用解释图？** 那样会丢掉 CUDA 的图捕获和手写融合，违反性能优先。融合 pass 在编译期把图改写成融合节点，执行路径和今天一样。
+- **为什么不做 kernel 自动生成（类似 Triton 或 MLIR）？** 投入太大，而且热点 kernel 仍然需要手写到极致。组合优先加融合 pass 已经能消除大部分按模型重复的工作。
+- **组合优先会不会变慢？** 未融合的组合是正确性路径；热点由 MI3 的融合 kernel 覆盖。只有 profile 证明某个组合是瓶颈，才为它新增算子或融合。
+- **被否决**：为将来的后端预留抽象（没有使用者）；把 CUDA 的 resident capture 整体搬进平台层（会把 CUDA 的 slot pool 形状写进平台层，按 metal.md 的结论由 Metal 先当实现者）。

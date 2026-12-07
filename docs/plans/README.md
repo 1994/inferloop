@@ -36,6 +36,7 @@ P0 优先消除正确性和测量阻塞；P1 交付工程、服务与公共协�
 | P3 · X1 | [MTP 与 DFlash2 同轮组合](speculation/composition.md) | D2 的单 provider 和切换路径稳定，组合模型条件及资源报价明确 | 优于同负载下最佳单 provider，使用相同回滚策略；不能只与关闭推测比较 | 未开始：前置为 D2 单 provider 验收 |
 | P3 · X2 | [多卡并行（DP/TP）](engineering/parallelism.md) | DP 可立即部署；TP 需要 NVLink 两卡验收机型 | DP 的路由与实例身份可用；TP 的 group 后端、图内 collective、分片加载、状态原子事务与单 rank 故障隔离逐项验收，单卡输出不变 | **部分**：方案已定；P0.1（`--device`）已实现，P0.2 起待做 |
 | P2 · MT | [Metal 追赶与 backend 填空化](engineering/metal.md) | M0 可立即启动；G0–G2 先建平台层（ABI、`Device`、通用执行器、一致性套件），M1 kernel 可与之并行 | 新 backend 只需实现设备原语与 ABI kernel；Metal 单流接近带宽下限，批处理、MoE、半精度与 GGUF 量化按 G/M 项逐项验收 | 方案；M0 进行中 |
+| P1 · MI | [降低新模型接入成本](engineering/model-integration.md) | MI1 可立即启动；MI3 与 MT 的 G6 是同一项 | 新模型的主要工作落在 `model/`；每个算子在各后端的覆盖状态由门禁给出；CUDA 匹配器迁入 compiler 融合 pass 后 TPOT 不回退 | 方案（2026-12-07）；Qwen4 接入盘点与 Metal 覆盖矩阵见第 2–3 节 |
 
 B3 不等待全部 E2 或完整 Agent 能力完成。先用经过修正的固定制品和当前实际配置建立基线；S1 或后续策略改变共同约束时，按基线合同创建新 profile 和交接结果。I1 不必等待整套 CI、打包和不相关 crate 的目录整理，但其涉及的测试、feature、构建合同必须已经稳定。共享 IR 的测试 feature 删除需要相关消费者一并迁移，不能只在某个局部构建中隐藏旧分叉。
 
