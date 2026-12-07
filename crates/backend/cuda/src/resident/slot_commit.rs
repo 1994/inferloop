@@ -15,12 +15,17 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     Buffer, Kernels, PoolConvPlan, PoolDeltaBuffers, PoolDeltaPlan, Recording,
 };
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::Graph;
+use infer_cuda_kernels::runtime::{Allocation, Graph, SyncEvent};
 use infer_ir::{TensorNode, TensorOp};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) struct CapturedCommit {
+    // Declared first so its Drop drains `aux`'s stream before `counts` and `staging` drop.
     graph: Graph,
+    aux: CudaDevice,
+    verify_done: SyncEvent,
+    commit_done: SyncEvent,
+    pending: AtomicBool,
     counts: Allocation<i32>,
     upload: Vec<i32>,
     staging: PinnedUpload<i32>,
@@ -77,7 +82,10 @@ impl CapturedCommit {
         (staging, parameters, metadata): (&Staging, &RecurrentParameters, &Allocation<i32>),
         (slots, lanes): (usize, usize),
     ) -> Result<Self> {
-        let counts = device.runtime().zeros(slots)?;
+        let aux = device.with_new_stream()?;
+        let verify_done = device.tile().sync_event()?;
+        let commit_done = aux.tile().sync_event()?;
+        let counts = aux.runtime().zeros(slots)?;
         let inputs = Inputs {
             kernels,
             staging,
@@ -88,21 +96,32 @@ impl CapturedCommit {
             lanes,
             hardware: ValueDevice::new(device)?,
         };
-        let graph = device.tile().capture(|scope| {
+        let graph = aux.tile().capture(|scope| {
             for (index, node) in nodes.iter().enumerate().filter(|(_, node)| covers(node)) {
                 record_node(scope, node, index, roots, &inputs).map_err(error)?;
             }
             Ok(())
         })?;
+        let staging = PinnedUpload::single(&aux, slots)?;
         Ok(Self {
             graph,
+            aux,
+            verify_done,
+            commit_done,
+            pending: AtomicBool::new(false),
             counts,
             upload: vec![0; slots],
-            staging: PinnedUpload::single(device, slots)?,
+            staging,
         })
     }
 
-    pub(super) fn update(&mut self, device: &CudaDevice, commits: &[(usize, usize)]) -> Result<()> {
+    /// Submit `commits` on the auxiliary commit stream after `main`'s verify launches complete.
+    ///
+    /// Subsequent target-state operations on `main` must call [`Self::wait_on`] before reading or
+    /// writing the committed recurrent states or shared staging metadata.
+    pub(super) fn submit(&mut self, main: &CudaDevice, commits: &[(usize, usize)]) -> Result<()> {
+        self.verify_done.record(main.tile())?;
+        self.aux.tile().wait_event(&self.verify_done)?;
         self.upload.fill(0);
         for &(slot, accepted) in commits {
             let count = self
@@ -111,11 +130,25 @@ impl CapturedCommit {
                 .ok_or_else(|| Error::invalid("commit slot"))?;
             *count = i32::try_from(accepted + 1).map_err(device_error)?;
         }
-        self.staging.copy(device, &self.counts, &self.upload)
+        self.staging.copy(&self.aux, &self.counts, &self.upload)?;
+        self.aux.tile().submit(&self.graph)?;
+        self.commit_done.record(self.aux.tile())?;
+        self.pending.store(true, Ordering::Release);
+        Ok(())
     }
 
-    pub(super) const fn graph(&self) -> &Graph {
-        &self.graph
+    /// Order `main`'s stream after any pending auxiliary commit without stalling the host.
+    pub(super) fn wait_on(&self, main: &CudaDevice) -> Result<()> {
+        if self.pending.swap(false, Ordering::AcqRel) {
+            main.tile().wait_event(&self.commit_done)?;
+        }
+        Ok(())
+    }
+
+    /// Synchronize the auxiliary commit stream with the host.
+    pub(super) fn drain(&self) -> Result<()> {
+        self.pending.store(false, Ordering::Release);
+        self.graph.drain()
     }
 }
 

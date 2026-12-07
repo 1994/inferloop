@@ -10,6 +10,23 @@ use infer_core::Result;
 use std::ffi::c_void;
 use std::sync::Arc;
 
+/// A lightweight synchronization event; AOT uses a single stream per device so cross-stream
+/// ordering is a no-op.
+pub struct SyncEvent;
+
+impl SyncEvent {
+    /// Record this event on `device`'s stream.
+    /// # Errors
+    /// Never fails; the signature matches the cuTile build's.
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "Not const in the cuTile build, so host callers compile under either source"
+    )]
+    pub fn record(&self, _device: &Device) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// A timing event on `device`, for [`record_event`].
 /// # Errors
 /// Returns the driver's failure to create it.

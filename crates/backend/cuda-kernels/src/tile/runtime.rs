@@ -44,7 +44,7 @@ pub use cuda_core::{
     f4e2m1fnx2, f8e4m3fn,
 };
 pub use cutile::half::{bf16, f16};
-pub use events::{record_event, timing_event};
+pub use events::{SyncEvent, record_event, timing_event};
 pub use handles::{Event, Module};
 pub use info::{Attribute, driver_version};
 pub use launch::{Argument, KernelLaunch};

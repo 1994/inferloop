@@ -609,3 +609,290 @@ __global__ void ple_gather_iq4_nl(
 }
 
 }  // extern "C"
+
+namespace {
+
+constexpr int GDN_DIM = 128;
+constexpr int GDN_SW = 16;
+
+template <bool IS_BF16>
+__device__ __forceinline__ void gdn_delta_verify_lanes_impl(
+    float* __restrict__ out, float* __restrict__ staged_qkv, float* __restrict__ staged_beta,
+    float* __restrict__ staged_alpha, const void* __restrict__ state_ptr,
+    const float* __restrict__ qkv, const float* __restrict__ beta, const float* __restrict__ alpha,
+    const float* __restrict__ parameters, const int* __restrict__ metadata, int slots, int lanes,
+    int key_heads, int value_heads, int key_run, int fields) {
+    const int chunk = static_cast<int>(blockIdx.x) & 7;
+    const int sh = static_cast<int>(blockIdx.x) >> 3;
+    const int slot = sh / value_heads;
+    const int head = sh % value_heads;
+    if (slot >= slots) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int v_col = tid & 15;
+    const int d_grp = tid >> 4;
+    const int warp = tid >> 5;
+    const int lane_id = tid & 31;
+    const int key = (head / key_run) % key_heads;
+    const float rate = expf(parameters[head]);
+    const float head_bias = parameters[value_heads + head];
+
+    const int64_t state_base = static_cast<int64_t>(sh) * GDN_DIM * GDN_DIM + chunk * GDN_SW + v_col;
+    float s[16];
+    if constexpr (IS_BF16) {
+        const uint16_t* st = static_cast<const uint16_t*>(state_ptr) + state_base;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            s[r] = bf16_to_f32(st[(d_grp + (r << 3)) * GDN_DIM]);
+        }
+    } else {
+        const float* st = static_cast<const float*>(state_ptr) + state_base;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            s[r] = st[(d_grp + (r << 3)) * GDN_DIM];
+        }
+    }
+
+    __shared__ float s_k[GDN_DIM];
+    __shared__ float s_q[GDN_DIM];
+    __shared__ float s_norm[2][4];
+    __shared__ float s_red[2][8][GDN_SW];
+
+    const int qkv_heads = 2 * key_heads + value_heads;
+    const int out_stride = value_heads * GDN_DIM;
+    const float q_dim_inv = rsqrtf(static_cast<float>(GDN_DIM));
+    const bool stage_qk = (chunk == 0) && (head < key_heads * key_run) && ((head % key_run) == 0);
+
+    for (int lane = 0; lane < lanes; ++lane) {
+        const int row = slot * lanes + lane;
+        const int64_t base = static_cast<int64_t>(row) * qkv_heads;
+        const float kd = __ldg(qkv + (base + key_heads + key) * GDN_DIM + tid);
+        const float qd = __ldg(qkv + (base + key) * GDN_DIM + tid);
+        const float v_val = __ldg(qkv + (base + 2 * key_heads + head) * GDN_DIM + chunk * GDN_SW + v_col);
+        const float beta_raw = __ldg(beta + row * value_heads + head);
+        const float alpha_raw = __ldg(alpha + row * value_heads + head);
+        if (staged_qkv != nullptr) {
+            if (stage_qk) {
+                staged_qkv[(base + key) * GDN_DIM + tid] = qd;
+                staged_qkv[(base + key_heads + key) * GDN_DIM + tid] = kd;
+            }
+            if (d_grp == 0) {
+                staged_qkv[(base + 2 * key_heads + head) * GDN_DIM + chunk * GDN_SW + v_col] = v_val;
+            }
+        }
+        if (chunk == 0 && tid == 0) {
+            if (staged_beta != nullptr) {
+                staged_beta[row * value_heads + head] = beta_raw;
+            }
+            if (staged_alpha != nullptr) {
+                staged_alpha[row * value_heads + head] = alpha_raw;
+            }
+        }
+        const bool active = metadata[row * fields + 2] >= 0;
+        const int64_t out_off = static_cast<int64_t>(row) * out_stride + head * GDN_DIM +
+                                chunk * GDN_SW + v_col;
+        if (!active) {
+            if (d_grp == 0) {
+                out[out_off] = 0.0f;
+            }
+            continue;
+        }
+        float k2 = kd * kd;
+        float q2 = qd * qd;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            k2 += __shfl_xor_sync(0xffffffffu, k2, offset);
+            q2 += __shfl_xor_sync(0xffffffffu, q2, offset);
+        }
+        if (lane_id == 0) {
+            s_norm[0][warp] = k2;
+            s_norm[1][warp] = q2;
+        }
+        __syncthreads();
+        const float k_sum = (s_norm[0][0] + s_norm[0][1]) + (s_norm[0][2] + s_norm[0][3]);
+        const float q_sum = (s_norm[1][0] + s_norm[1][1]) + (s_norm[1][2] + s_norm[1][3]);
+        s_k[tid] = kd * rsqrtf(k_sum + 1e-6f);
+        s_q[tid] = qd * (rsqrtf(q_sum + 1e-6f) * q_dim_inv);
+        __syncthreads();
+
+        const float bt = 1.0f / (1.0f + expf(-beta_raw));
+        const float a_val = alpha_raw + head_bias;
+        const float soft = (a_val > 20.0f) ? a_val : logf(1.0f + expf(a_val));
+        const float decay = expf(-rate * soft);
+
+        float pred_part = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int d = d_grp + (r << 3);
+            s[r] *= decay;
+            pred_part += s[r] * s_k[d];
+        }
+        s_red[0][d_grp][v_col] = pred_part;
+        __syncthreads();
+
+        const float pred = ((s_red[0][0][v_col] + s_red[0][1][v_col]) +
+                            (s_red[0][2][v_col] + s_red[0][3][v_col])) +
+                           ((s_red[0][4][v_col] + s_red[0][5][v_col]) +
+                            (s_red[0][6][v_col] + s_red[0][7][v_col]));
+        const float diff = (v_val - pred) * bt;
+
+        float out_part = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int d = d_grp + (r << 3);
+            s[r] += s_k[d] * diff;
+            out_part += s[r] * s_q[d];
+        }
+        s_red[1][d_grp][v_col] = out_part;
+        __syncthreads();
+
+        if (d_grp == 0) {
+            const float res = ((s_red[1][0][v_col] + s_red[1][1][v_col]) +
+                               (s_red[1][2][v_col] + s_red[1][3][v_col])) +
+                              ((s_red[1][4][v_col] + s_red[1][5][v_col]) +
+                               (s_red[1][6][v_col] + s_red[1][7][v_col]));
+            out[out_off] = res;
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+// Read-only sliding-window causal Conv1d (kernel=4) + SiLU verification across candidate lanes,
+// with optional inline staging of `input` into `staged_input` to eliminate D2D memcpy nodes.
+__global__ void __launch_bounds__(128) gdn_conv_verify_lanes(
+    float* __restrict__ out, float* __restrict__ staged_input, const float* __restrict__ input,
+    const float* __restrict__ h0, const float* __restrict__ h1, const float* __restrict__ h2,
+    const float* __restrict__ weight, const int* __restrict__ metadata, int slots, int lanes,
+    int channels, int fields) {
+    await_predecessor();
+    const int c_blocks = (channels + 127) / 128;
+    const int slot = static_cast<int>(blockIdx.x) / c_blocks;
+    const int c = (static_cast<int>(blockIdx.x) % c_blocks) * 128 + static_cast<int>(threadIdx.x);
+    if (slot >= slots || c >= channels) {
+        return;
+    }
+    const int64_t h_off = static_cast<int64_t>(slot) * channels + c;
+    float oldest = __ldg(h0 + h_off);
+    float middle = __ldg(h1 + h_off);
+    float newest = __ldg(h2 + h_off);
+    const float4 w = __ldg(reinterpret_cast<const float4*>(weight) + c);
+    for (int lane = 0; lane < lanes; ++lane) {
+        const int row = slot * lanes + lane;
+        const int64_t off = static_cast<int64_t>(row) * channels + c;
+        const float cur = __ldg(input + off);
+        if (staged_input != nullptr) {
+            staged_input[off] = cur;
+        }
+        const float val = oldest * w.x + middle * w.y + newest * w.z + cur * w.w;
+        const float silu = val / (1.0f + expf(-val));
+        const bool active = metadata[row * fields + 2] >= 0;
+        out[off] = active ? silu : 0.0f;
+        oldest = middle;
+        middle = newest;
+        newest = cur;
+    }
+}
+
+// Read-only Gated-DeltaNet verification across candidate lanes (`dim == 128`, BF16 state),
+// with optional inline staging of `(qkv, beta, alpha)` for commit.
+__global__ void __launch_bounds__(128, 6) gdn_delta_verify_lanes_bf16(
+    float* __restrict__ out, float* __restrict__ staged_qkv, float* __restrict__ staged_beta,
+    float* __restrict__ staged_alpha, const uint16_t* __restrict__ state,
+    const float* __restrict__ qkv, const float* __restrict__ beta, const float* __restrict__ alpha,
+    const float* __restrict__ parameters, const int* __restrict__ metadata, int slots, int lanes,
+    int key_heads, int value_heads, int key_run, int fields) {
+    await_predecessor();
+    gdn_delta_verify_lanes_impl<true>(out, staged_qkv, staged_beta, staged_alpha, state, qkv, beta,
+                                      alpha, parameters, metadata, slots, lanes, key_heads,
+                                      value_heads, key_run, fields);
+}
+
+// Read-only Gated-DeltaNet verification across candidate lanes (`dim == 128`, F32 state),
+// with optional inline staging of `(qkv, beta, alpha)` for commit.
+__global__ void __launch_bounds__(128, 6) gdn_delta_verify_lanes_f32(
+    float* __restrict__ out, float* __restrict__ staged_qkv, float* __restrict__ staged_beta,
+    float* __restrict__ staged_alpha, const float* __restrict__ state,
+    const float* __restrict__ qkv, const float* __restrict__ beta, const float* __restrict__ alpha,
+    const float* __restrict__ parameters, const int* __restrict__ metadata, int slots, int lanes,
+    int key_heads, int value_heads, int key_run, int fields) {
+    await_predecessor();
+    gdn_delta_verify_lanes_impl<false>(out, staged_qkv, staged_beta, staged_alpha, state, qkv, beta,
+                                       alpha, parameters, metadata, slots, lanes, key_heads,
+                                       value_heads, key_run, fields);
+}
+
+// Warp-parallel greedy walk over the DFlash2 candidate lattice (`top_k <= 16`, `rank <= 4096`).
+__global__ void __launch_bounds__(512) dflash_select_walk(
+    int* __restrict__ tokens, const int* __restrict__ candidates, const float* __restrict__ unary,
+    const float* __restrict__ hidden, const uint16_t* __restrict__ predecessor,
+    const uint16_t* __restrict__ successor, const int* __restrict__ anchors, int slots, int rank,
+    int top_k, int block) {
+    await_predecessor();
+    const int slot = static_cast<int>(blockIdx.x);
+    if (slot >= slots) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float s_weighted[4096];
+    __shared__ float s_score[16];
+    __shared__ int s_cand[16];
+    __shared__ int s_prev;
+
+    if (tid == 0) {
+        const int anchor = anchors[slot];
+        s_prev = anchor;
+        tokens[slot * block] = anchor;
+    }
+    __syncthreads();
+
+    for (int step = 1; step < block; ++step) {
+        const int row = slot * block + step;
+        const int prev = s_prev;
+        const uint16_t* pred_row = predecessor + static_cast<int64_t>(prev) * rank;
+        const float* h_row = hidden + static_cast<int64_t>(row) * rank;
+        for (int r = tid; r < rank; r += static_cast<int>(blockDim.x)) {
+            s_weighted[r] = bf16_to_f32(pred_row[r]) * h_row[r];
+        }
+        __syncthreads();
+
+        if (warp < top_k) {
+            const int cand = candidates[row * top_k + warp];
+            const uint16_t* succ_row = successor + static_cast<int64_t>(cand) * rank;
+            float part = 0.0f;
+            for (int r = lane; r < rank; r += WARP) {
+                part += s_weighted[r] * bf16_to_f32(succ_row[r]);
+            }
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                part += __shfl_xor_sync(0xffffffffu, part, offset);
+            }
+            if (lane == 0) {
+                s_score[warp] = part + unary[row * top_k + warp];
+                s_cand[warp] = cand;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float best = -1.0e30f;
+            int token = 0;
+            for (int k = 0; k < top_k; ++k) {
+                if (s_score[k] > best) {
+                    best = s_score[k];
+                    token = s_cand[k];
+                }
+            }
+            tokens[slot * block + step] = token;
+            s_prev = token;
+        }
+        __syncthreads();
+    }
+}
+
+}  // extern "C"

@@ -6,6 +6,7 @@ use crate::contract::draft::{
     DraftProjection, DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk, DraftWeight,
 };
 use crate::contract::recording::Recording;
+use crate::tile::hyper_connection;
 use crate::tile::projection::{prefill_gemm as gemm, retyped_bf16, retyped_fp8};
 use crate::tile::{backend_error, borrowed, capture_scope};
 use cuda_core::DType;
@@ -436,6 +437,9 @@ impl Draft for TileDraft {
     }
 
     fn walk(&self, recording: &Recording<'_>, walk: DraftWalk<'_>) -> Result<()> {
+        if hyper_connection::dflash_select_walk(self.ordinal, recording, &walk)? {
+            return Ok(());
+        }
         let scope = capture_scope(recording)?;
         let DraftWalk {
             rows,

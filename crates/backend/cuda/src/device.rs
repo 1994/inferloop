@@ -234,6 +234,18 @@ impl CudaDevice {
         self.runtime.clone()
     }
 
+    /// A sibling device handle backed by an independent CUDA stream on the same GPU.
+    /// # Errors
+    /// Returns a CUDA error when the driver cannot open another stream.
+    pub(crate) fn with_new_stream(&self) -> Result<Self> {
+        Ok(Self {
+            runtime: self.runtime.with_new_stream()?,
+            target: self.target,
+            profile: Arc::clone(&self.profile),
+            ordinal: self.ordinal,
+        })
+    }
+
     /// This device's kernels; the single place a kernel source is chosen.
     #[must_use]
     pub fn kernels(&self) -> Arc<Kernels> {

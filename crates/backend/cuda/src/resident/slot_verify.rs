@@ -354,6 +354,13 @@ impl BatchBuilder<'_> {
             &slot_states::VerifyBatch<'_>,
         ),
     ) -> Result<()> {
+        if slot_convolution::record_staged(scope, node, arena, batch, self.weights, staging, index)?
+            || slot_states::record_batch_staged(
+                scope, node, arena, batch, hardware, staging, index,
+            )?
+        {
+            return Ok(());
+        }
         staging.record_node(scope, node, arena, index)?;
         if slot_convolution::record(scope, node, arena, batch, self.weights)?
             || slot_states::record_batch(scope, node, arena, batch, hardware)?
@@ -821,6 +828,7 @@ impl SlotVerifyGraph {
         if self.pending.iter().any(|&count| count != 0) {
             return Err(Error::invalid("uncommitted slot verification"));
         }
+        self.wait_commit(device)?;
         let per_lane = verify_lanes(lanes, &self.cursors, self.verify, capacity, vocabulary)?;
         let total = self.slots * self.verify;
         self.metadata_upload.clear();
@@ -933,8 +941,7 @@ impl SlotVerifyGraph {
         // Wide pools capture no per-slot commit graphs: every commit runs batched.
         let batched = commits.len() > 1 || self.restore.is_empty();
         if let Some(batch) = self.batched_commit.as_mut().filter(|_| batched) {
-            batch.update(device, commits)?;
-            device.tile().submit(batch.graph())?;
+            batch.submit(device, commits)?;
         } else {
             for &(slot, accepted) in commits {
                 if let Some(restore) = self
@@ -990,10 +997,32 @@ impl SlotVerifyGraph {
         self.features.clone()
     }
 
-    /// Drain the capture stream: the pool's teardown barrier for detached restores.
+    /// Order `device`'s stream after any pending auxiliary commit without stalling the host.
     /// # Errors
-    /// Returns the driver error when the stream cannot be synchronized.
+    /// Returns the driver error when the stream wait cannot be enqueued.
+    pub(super) fn wait_commit(&self, device: &CudaDevice) -> Result<()> {
+        if let Some(batch) = &self.batched_commit {
+            batch.wait_on(device)?;
+        }
+        Ok(())
+    }
+
+    /// Drain the auxiliary commit stream alone, when a caller is about to inspect or alias state
+    /// without going through `device`'s main stream.
+    /// # Errors
+    /// Returns the driver error when the auxiliary stream cannot be synchronized.
+    pub(super) fn drain_commit(&self) -> Result<()> {
+        if let Some(batch) = &self.batched_commit {
+            batch.drain()?;
+        }
+        Ok(())
+    }
+
+    /// Drain the capture stream and auxiliary commit stream: the pool's teardown barrier.
+    /// # Errors
+    /// Returns the driver error when a stream cannot be synchronized.
     pub(super) fn barrier(&self) -> Result<()> {
+        self.drain_commit()?;
         self.graph.drain()
     }
 

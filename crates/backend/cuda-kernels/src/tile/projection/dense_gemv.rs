@@ -80,11 +80,15 @@ const MMA_M: usize = 16;
 /// K columns processed per CTA iteration of the 4-warp BF16 MMA kernel (`4 * 16`).
 const MMA_K_STEP: usize = 64;
 /// Minimum K iterations per Split-K partition so every split amortizes its epilogue.
-const MIN_MMA_SPLIT_STEPS: usize = 2;
+const MIN_MMA_SPLIT_STEPS: usize = 4;
 /// Candidate Split-K factors for narrow multi-row BF16 MMA launches, widest first.
-const MMA_SPLIT_K_CANDIDATES: [usize; 3] = [8, 4, 2];
+const MMA_SPLIT_K_CANDIDATES: [usize; 4] = [16, 8, 4, 2];
+/// Trailing elements of `scratch` reserved for self-resetting Last-Block Split-K tile counters.
+const MMA_LAST_BLOCK_COUNTERS: usize = 2048;
 /// Leading arguments of `dense_mma_rows*_sk` (`scratch`, `split_k`, `total_n`).
 const MMA_SPLIT_LEADING_ARGUMENTS: usize = 3;
+/// Leading arguments of `dense_mma_rows*_sk_lb` (`scratch`, `counters`, `split_k`, `total_n`).
+const MMA_LAST_BLOCK_LEADING_ARGUMENTS: usize = 4;
 /// Leading arguments of `dense_mma_reduce` (`scratch`, `batch_rows`, `split_k`, `total_n`, `segments`).
 const MMA_REDUCE_LEADING_ARGUMENTS: usize = 5;
 /// Per-segment arguments of `dense_mma_reduce` (`out`, `rows`).
@@ -140,6 +144,8 @@ struct ExtraEntries {
     mma_rows16: Arc<Function>,
     mma_rows8_sk: Arc<Function>,
     mma_rows16_sk: Arc<Function>,
+    mma_rows8_sk_lb: Arc<Function>,
+    mma_rows16_sk_lb: Arc<Function>,
     mma_reduce: Arc<Function>,
     hc_up_gate: Arc<Function>,
     mma_hc_up_gate_rows8: Arc<Function>,
@@ -237,6 +243,8 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         mma_rows16: fetch("dense_mma_rows16")?,
         mma_rows8_sk: fetch("dense_mma_rows8_sk")?,
         mma_rows16_sk: fetch("dense_mma_rows16_sk")?,
+        mma_rows8_sk_lb: fetch("dense_mma_rows8_sk_lb")?,
+        mma_rows16_sk_lb: fetch("dense_mma_rows16_sk_lb")?,
         mma_reduce: fetch("dense_mma_reduce")?,
         hc_up_gate: fetch("dense_gemv_hc_up_gate")?,
         mma_hc_up_gate_rows8: fetch("dense_mma_hc_up_gate_rows8")?,
@@ -589,7 +597,51 @@ fn mma_split_k(
     1
 }
 
-/// Record the two-launch deterministic Split-K BF16 MMA + reduce pair.
+/// Record the single-launch Last-Block Split-K BF16 MMA kernel using trailing `scratch` counters.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Binds last-block split-K MMA launch over checked operands"
+)]
+fn record_mma_last_block(
+    entries: &Entries,
+    recording: &Recording<'_>,
+    rows: usize,
+    mma_grid: u32,
+    split_k: usize,
+    total_n: usize,
+    base_args: Vec<Argument>,
+    scratch: Buffer<'_, f32>,
+) -> Result<bool> {
+    let index =
+        |value: usize| i32::try_from(value).map_err(|_| Error::invalid("dense GEMV extent"));
+    let counters = scratch.slice(scratch.len() - MMA_LAST_BLOCK_COUNTERS..scratch.len())?;
+    let mma_fn = if rows <= ROWS_BUCKET_8 {
+        &entries.extra.mma_rows8_sk_lb
+    } else {
+        &entries.extra.mma_rows16_sk_lb
+    };
+    let mut mma_args = Vec::with_capacity(MMA_LAST_BLOCK_LEADING_ARGUMENTS + base_args.len());
+    mma_args.extend([
+        Argument::buffer(scratch),
+        Argument::buffer(counters),
+        Argument::I32(index(split_k)?),
+        Argument::I32(index(total_n)?),
+    ]);
+    mma_args.extend(base_args);
+    recording.foreign(
+        Launch {
+            function: Arc::clone(mma_fn),
+            grid: mma_grid,
+            threads: THREADS,
+            arguments: mma_args,
+            dependent: entries.pdl,
+        },
+        vec![Arc::clone(mma_fn) as Owner],
+    )?;
+    Ok(true)
+}
+
+/// Record the deterministic Split-K BF16 MMA launch (single-launch last-block or two-launch pair).
 #[expect(
     clippy::too_many_arguments,
     reason = "Binds split-K MMA launch and deterministic reduce launch over checked operands"
@@ -609,6 +661,25 @@ fn record_mma_split_k(
     let index =
         |value: usize| i32::try_from(value).map_err(|_| Error::invalid("dense GEMV extent"));
     recording.retain(scratch);
+    let mma_grid = u32::try_from(
+        n_tiles
+            .checked_mul(split_k)
+            .ok_or_else(|| Error::invalid("dense MMA split grid overflow"))?,
+    )
+    .map_err(|_| Error::invalid("dense MMA split grid"))?;
+    let needed = split_k
+        .checked_mul(rows)
+        .and_then(|v| v.checked_mul(total_n))
+        .ok_or_else(|| Error::invalid("dense MMA split scratch overflow"))?;
+    if n_tiles <= MMA_LAST_BLOCK_COUNTERS
+        && needed
+            .checked_add(MMA_LAST_BLOCK_COUNTERS)
+            .is_some_and(|total| total <= scratch.len())
+    {
+        return record_mma_last_block(
+            entries, recording, rows, mma_grid, split_k, total_n, base_args, scratch,
+        );
+    }
     let mma_fn = if rows <= ROWS_BUCKET_8 {
         &entries.extra.mma_rows8_sk
     } else {
@@ -621,12 +692,6 @@ fn record_mma_split_k(
         Argument::I32(index(total_n)?),
     ]);
     mma_args.extend(base_args);
-    let mma_grid = u32::try_from(
-        n_tiles
-            .checked_mul(split_k)
-            .ok_or_else(|| Error::invalid("dense MMA split grid overflow"))?,
-    )
-    .map_err(|_| Error::invalid("dense MMA split grid"))?;
     recording.foreign(
         Launch {
             function: Arc::clone(mma_fn),

@@ -7,7 +7,7 @@
 )]
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::kernels::{ExpertSwigluRecorded, ExpertWeight, RouteCompaction};
-use crate::contract::plan::ExpertPlan;
+use crate::contract::plan::{ExpertPlan, RoutePlan};
 use crate::contract::recording::{Foreign, Recording};
 use crate::tile::backend_error;
 use crate::tile::runtime::{Argument, KernelLaunch};
@@ -48,7 +48,7 @@ const IQ4_NL_BYTES: usize = 18;
 /// Stored bytes of one `IQ4_XS` super-block.
 const IQ4_XS_BYTES: usize = 136;
 /// Every entry of the module.
-const ENTRIES: [&str; 34] = [
+const ENTRIES: [&str; 38] = [
     "expert_nvfp4",
     "expert_mxfp8",
     "expert_q8_0",
@@ -81,8 +81,12 @@ const ENTRIES: [&str; 34] = [
     "expert_down_combine_iq4_xs",
     "expert_compact_routes",
     "expert_grouped_swiglu_nvfp4",
+    "expert_grouped_swiglu_nvfp4_256",
     "expert_grouped_down_nvfp4",
+    "expert_grouped_down_nvfp4_256",
     "expert_combine_routes",
+    "expert_route_topk",
+    "expert_route_and_compact",
 ];
 /// Routed rows from which the expert-major form beats one warp per output: each weight is then
 /// read once per pass, not once per routed row. Below it, most experts see no row at all.
@@ -115,6 +119,8 @@ const GROUPED_MAX_UNIQUE: usize = 64;
 const GROUPED_META_ELEMENTS: usize = 512;
 /// Input column granularity of one grouped NVFP4 tensor-core step (4 warps x 16).
 const GROUPED_K_STEP: usize = 64;
+/// Input column granularity of the 128-byte coalesced warp-transpose grouped NVFP4 kernels.
+const GROUPED_K_STEP_256: usize = 256;
 /// Threads per CTA for grouped NVFP4 tensor-core `MoE` blocks (4 K-warps).
 const GROUPED_THREADS: u32 = 128;
 
@@ -199,6 +205,114 @@ impl Foreign for Launch {
 
 fn index(value: usize) -> Result<i32> {
     i32::try_from(value).map_err(|_| Error::invalid("packed expert extent exceeds i32"))
+}
+
+/// Maximum experts handled by register-resident `expert_route_topk` (16 floats/lane × 32 lanes).
+const ROUTE_TOPK_MAX_EXPERTS: usize = 512;
+/// Maximum active experts per token handled by `expert_route_topk`.
+const ROUTE_TOPK_MAX_ACTIVE: usize = 16;
+/// Warps (rows) per CTA for `expert_route_topk`.
+const ROUTE_TOPK_WARPS: usize = 8;
+/// Threads per CTA for `expert_route_topk`.
+const ROUTE_TOPK_THREADS: u32 = 256;
+
+/// Record warp-per-row softmax + top-k expert routing with PDL when geometry fits.
+pub(super) fn route_topk(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    rows: usize,
+    plan: &RoutePlan,
+    out: Buffer<'_, f32>,
+    scores: Buffer<'_, f32>,
+) -> Result<bool> {
+    if rows == 0
+        || plan.experts == 0
+        || plan.experts > ROUTE_TOPK_MAX_EXPERTS
+        || plan.active == 0
+        || plan.active > ROUTE_TOPK_MAX_ACTIVE
+    {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let Some(function) = entries.functions.get("expert_route_topk") else {
+        return Ok(false);
+    };
+    let grid = u32::try_from(rows.div_ceil(ROUTE_TOPK_WARPS))
+        .map_err(|_| Error::invalid("route topk grid"))?;
+    recording.retain(out);
+    recording.retain(scores);
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid,
+            threads: ROUTE_TOPK_THREADS,
+            arguments: vec![
+                Argument::buffer(out),
+                Argument::buffer(scores),
+                Argument::I32(index(rows)?),
+                Argument::I32(index(plan.experts)?),
+                Argument::I32(index(plan.active)?),
+                Argument::I32(i32::from(plan.normalize)),
+            ],
+            dependent: entries.pdl,
+        },
+        vec![Arc::clone(function) as Owner],
+    )?;
+    Ok(true)
+}
+
+/// Record fused softmax + top-k expert routing + unique-expert compaction into the front of
+/// `scratch` in one CTA, avoiding a separate `expert_compact_routes` launch.
+pub(super) fn route_and_compact(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    rows: usize,
+    plan: &RoutePlan,
+    out: Buffer<'_, f32>,
+    scores: Buffer<'_, f32>,
+    scratch: Buffer<'_, f32>,
+) -> Result<bool> {
+    if !(GROUPED_MIN_TOKENS..=GROUPED_MAX_TOKENS).contains(&rows)
+        || plan.experts == 0
+        || plan.experts > ROUTE_TOPK_MAX_EXPERTS
+        || plan.active == 0
+        || plan.active > ROUTE_TOPK_MAX_ACTIVE
+        || rows * plan.active > GROUPED_MAX_PAIRS.min(GROUPED_MAX_UNIQUE)
+        || scratch.len() < GROUPED_META_ELEMENTS
+    {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let Some(function) = entries.functions.get("expert_route_and_compact") else {
+        return Ok(false);
+    };
+    let meta = scratch.slice(0..GROUPED_META_ELEMENTS)?;
+    recording.retain(out);
+    recording.retain(meta);
+    recording.retain(scores);
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid: 1,
+            threads: ROUTE_TOPK_THREADS,
+            arguments: vec![
+                Argument::buffer(out),
+                Argument::buffer(meta),
+                Argument::buffer(scores),
+                Argument::I32(index(rows)?),
+                Argument::I32(index(plan.experts)?),
+                Argument::I32(index(plan.active)?),
+                Argument::I32(i32::from(plan.normalize)),
+            ],
+            dependent: entries.pdl,
+        },
+        vec![Arc::clone(function) as Owner],
+    )?;
+    Ok(true)
 }
 
 /// Record the routed projection of `(out, x, routes)` by a packed bank.
@@ -321,6 +435,7 @@ pub(super) fn experts_swiglu(
     (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
     (gate, up): (ExpertWeight<'_>, ExpertWeight<'_>),
     scratch: Option<Buffer<'_, f32>>,
+    compaction: RouteCompaction,
 ) -> Result<ExpertSwigluRecorded> {
     if let (
         ExpertWeight::Nvfp4 {
@@ -342,7 +457,7 @@ pub(super) fn experts_swiglu(
             (out, x, routes),
             (g_codes, g_scales, g_factors),
             (u_codes, u_scales, u_factors),
-            scratch,
+            (scratch, compaction),
         );
     }
     let (Some((gate_tag, gate_blocks, block_elems, block_bytes)), Some((up_tag, up_blocks, _, _))) =
@@ -518,7 +633,7 @@ fn experts_swiglu_nvfp4(
     (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
     (g_codes, g_scales, g_factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
     (u_codes, u_scales, u_factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
-    scratch: Option<Buffer<'_, f32>>,
+    (scratch, compaction): (Option<Buffer<'_, f32>>, RouteCompaction),
 ) -> Result<ExpertSwigluRecorded> {
     let ExpertPlan {
         experts,
@@ -570,7 +685,7 @@ fn experts_swiglu_nvfp4(
             (out, x, routes, scratch),
             (g_codes, g_scales, g_factors),
             (u_codes, u_scales, u_factors),
-            tokens,
+            (tokens, compaction),
         )?;
         return Ok(ExpertSwigluRecorded::GroupedCompacted);
     }
@@ -664,7 +779,7 @@ fn record_grouped_swiglu_nvfp4(
     ),
     (g_codes, g_scales, g_factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
     (u_codes, u_scales, u_factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
-    tokens: usize,
+    (tokens, compaction): (usize, RouteCompaction),
 ) -> Result<bool> {
     let ExpertPlan {
         experts,
@@ -674,10 +789,19 @@ fn record_grouped_swiglu_nvfp4(
         routed_input,
     } = *plan;
     let meta = scratch.slice(0..GROUPED_META_ELEMENTS)?;
-    record_compact_routes(recording, entries, meta, routes, (tokens, active, experts))?;
+    if compaction == RouteCompaction::Compact {
+        record_compact_routes(recording, entries, meta, routes, (tokens, active, experts))?;
+    } else {
+        recording.retain(meta);
+    }
+    let entry_name = if input.is_multiple_of(GROUPED_K_STEP_256) {
+        "expert_grouped_swiglu_nvfp4_256"
+    } else {
+        "expert_grouped_swiglu_nvfp4"
+    };
     let function = entries
         .functions
-        .get("expert_grouped_swiglu_nvfp4")
+        .get(entry_name)
         .ok_or_else(|| Error::invariant("grouped NVFP4 expert swiglu entry missing"))?;
     let max_unique = experts.min(tokens * active).min(GROUPED_MAX_UNIQUE);
     let grid = u32::try_from(max_unique * (rows / GROUPED_ROW_TILE))
@@ -855,9 +979,14 @@ fn record_grouped_down_combine_nvfp4(
     } else {
         recording.retain(meta);
     }
+    let down_entry = if input.is_multiple_of(GROUPED_K_STEP_256) {
+        "expert_grouped_down_nvfp4_256"
+    } else {
+        "expert_grouped_down_nvfp4"
+    };
     let down_fn = entries
         .functions
-        .get("expert_grouped_down_nvfp4")
+        .get(down_entry)
         .ok_or_else(|| Error::invariant("grouped NVFP4 expert down entry missing"))?;
     let combine_fn = entries
         .functions

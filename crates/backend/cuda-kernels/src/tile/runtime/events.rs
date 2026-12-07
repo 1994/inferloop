@@ -9,13 +9,34 @@ use crate::contract::recording::{Foreign, Recording};
 use crate::contract::target::Arch;
 use crate::tile::backend_error;
 use cuda_core::sys::{
-    CUevent_flags_enum_CU_EVENT_DEFAULT, CUevent_record_flags_enum_CU_EVENT_RECORD_EXTERNAL,
-    cuEventRecordWithFlags, cuMemcpyDtoH_v2, cudaError_enum_CUDA_SUCCESS,
+    CUevent_flags_enum_CU_EVENT_DEFAULT, CUevent_flags_enum_CU_EVENT_DISABLE_TIMING,
+    CUevent_record_flags_enum_CU_EVENT_RECORD_EXTERNAL, cuEventRecord, cuEventRecordWithFlags,
+    cuMemcpyDtoH_v2, cuStreamWaitEvent, cudaError_enum_CUDA_SUCCESS,
 };
 use cuda_core::{CudaContext, CudaEvent, DType};
 use infer_core::{Error, Result};
 use std::ffi::c_void;
 use std::sync::Arc;
+
+/// A lightweight synchronization event without device timing, for cross-stream ordering.
+pub struct SyncEvent(CudaEvent);
+
+impl SyncEvent {
+    /// Record this event at the current end of `device`'s stream.
+    /// # Errors
+    /// Returns the driver's refusal to record it.
+    pub fn record(&self, device: &Device) -> Result<()> {
+        // SAFETY: `self.0` and `device.stream()` are live driver handles on the same device.
+        let status = unsafe { cuEventRecord(self.0.cu_event(), device.stream().cu_stream()) };
+        if status == cudaError_enum_CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(backend_error(format!(
+                "sync event record CUDA status {status}"
+            )))
+        }
+    }
+}
 
 /// A timing event on `device`, for [`record_event`].
 /// # Errors
@@ -75,6 +96,40 @@ impl Device {
         let arch = Arch::from_sm_name(&name).unwrap_or(Arch::Other { major: 0, minor: 0 });
         let stream = device.new_stream().map_err(backend_error)?;
         Ok((Self::new(stream, ordinal), arch))
+    }
+
+    /// Open an independent stream on the same CUDA device for overlapping work.
+    /// # Errors
+    /// Fails when the driver cannot create another stream on this device.
+    pub fn with_new_stream(&self) -> Result<Self> {
+        let stream = self.stream().device().new_stream().map_err(backend_error)?;
+        Ok(Self::new(stream, self.ordinal()))
+    }
+
+    /// A lightweight synchronization event (timing disabled) on this device.
+    /// # Errors
+    /// Returns the driver's failure to create it.
+    pub fn sync_event(&self) -> Result<SyncEvent> {
+        CudaContext::new(self.ordinal())
+            .map_err(backend_error)?
+            .new_event(Some(CUevent_flags_enum_CU_EVENT_DISABLE_TIMING))
+            .map(SyncEvent)
+            .map_err(backend_error)
+    }
+
+    /// Make this device's stream wait on `event` without stalling the host.
+    /// # Errors
+    /// Returns the driver's refusal to enqueue the wait.
+    pub fn wait_event(&self, event: &SyncEvent) -> Result<()> {
+        // SAFETY: `self.stream()` and `event.0` are live driver handles on the same device.
+        let status = unsafe { cuStreamWaitEvent(self.stream().cu_stream(), event.0.cu_event(), 0) };
+        if status == cudaError_enum_CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(backend_error(format!(
+                "stream wait event CUDA status {status}"
+            )))
+        }
     }
 
     /// The stream itself, for vendor-library calls the host still makes on it. Transitional,

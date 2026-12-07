@@ -83,15 +83,15 @@ impl Moe for TileMoe {
         let expected_scores = rows
             .checked_mul(plan.experts)
             .ok_or_else(|| Error::invalid("route scores overflow"))?;
+        let scores = scores.require("route scores", expected_scores)?;
+        if packed::route_topk(self.ordinal, recording, rows, plan, out, scores)? {
+            return Ok(());
+        }
         let scope = capture_scope(recording)?;
         recording.retain(out);
         recording.retain(scores);
         let mut out = borrowed(out, self.ordinal, &[rows, per_row])?;
-        let scores = borrowed(
-            scores.require("route scores", expected_scores)?,
-            self.ordinal,
-            &[rows, plan.experts],
-        )?;
+        let scores = borrowed(scores, self.ordinal, &[rows, plan.experts])?;
         scope
             .record(
                 moe::route((&mut out).partition([1, 1]), &scores, f32::NEG_INFINITY).generics(
@@ -105,6 +105,30 @@ impl Moe for TileMoe {
             )
             .map_err(backend_error)?;
         Ok(())
+    }
+
+    fn route_and_compact(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RoutePlan,
+        out: Buffer<'_, f32>,
+        scores: Buffer<'_, f32>,
+        scratch: Buffer<'_, f32>,
+    ) -> Result<bool> {
+        let per_row = plan
+            .active
+            .checked_mul(2)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| Error::invalid("route active count"))?;
+        if plan.experts == 0 || !out.len().is_multiple_of(per_row) {
+            return Err(Error::invalid("route output shape"));
+        }
+        let rows = out.len() / per_row;
+        let expected_scores = rows
+            .checked_mul(plan.experts)
+            .ok_or_else(|| Error::invalid("route scores overflow"))?;
+        let scores = scores.require("route scores", expected_scores)?;
+        packed::route_and_compact(self.ordinal, recording, rows, plan, out, scores, scratch)
     }
 
     fn combine(
@@ -267,7 +291,35 @@ impl Moe for TileMoe {
         weights: (ExpertWeight<'_>, ExpertWeight<'_>),
         scratch: Option<Buffer<'_, f32>>,
     ) -> Result<ExpertSwigluRecorded> {
-        packed::experts_swiglu(self.ordinal, recording, plan, operands, weights, scratch)
+        packed::experts_swiglu(
+            self.ordinal,
+            recording,
+            plan,
+            operands,
+            weights,
+            scratch,
+            RouteCompaction::Compact,
+        )
+    }
+
+    fn experts_swiglu_compacted(
+        &self,
+        recording: &Recording<'_>,
+        plan: &ExpertPlan,
+        operands: (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
+        weights: (ExpertWeight<'_>, ExpertWeight<'_>),
+        scratch: Option<Buffer<'_, f32>>,
+        compaction: RouteCompaction,
+    ) -> Result<ExpertSwigluRecorded> {
+        packed::experts_swiglu(
+            self.ordinal,
+            recording,
+            plan,
+            operands,
+            weights,
+            scratch,
+            compaction,
+        )
     }
 
     fn experts_down_combine(

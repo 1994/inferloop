@@ -1045,6 +1045,22 @@ pub trait Moe: Send + Sync {
         Err(unsupported("Moe::route"))
     }
 
+    /// Fused softmax + top-k expert routing and unique-expert compaction into the front of
+    /// `scratch`; returns `false` when the kernel source or batch geometry does not support it.
+    /// # Errors
+    /// Fails when buffer extents disagree with the plan, or the launch is rejected.
+    fn route_and_compact(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RoutePlan,
+        out: Buffer<'_, f32>,
+        scores: Buffer<'_, f32>,
+        scratch: Buffer<'_, f32>,
+    ) -> Result<bool> {
+        let _ = (recording, plan, out, scores, scratch);
+        Ok(false)
+    }
+
     /// `x` is `[active, hidden]`, the two values of `geometry`.
     /// # Errors
     /// Fails when a buffer disagrees with the geometry, or the launch is rejected.
@@ -1095,6 +1111,23 @@ pub trait Moe: Send + Sync {
     ) -> Result<ExpertSwigluRecorded> {
         let _ = (recording, plan, operands, weights, scratch);
         Ok(ExpertSwigluRecorded::Unsupported)
+    }
+
+    /// As [`Self::experts_swiglu`], reusing compacted route metadata already staged at the front
+    /// of `scratch` when `compaction` is [`RouteCompaction::ReuseScratch`].
+    /// # Errors
+    /// Fails when buffer extents disagree with the plan, or the launch is rejected.
+    fn experts_swiglu_compacted(
+        &self,
+        recording: &Recording<'_>,
+        plan: &ExpertPlan,
+        operands: (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
+        weights: (ExpertWeight<'_>, ExpertWeight<'_>),
+        scratch: Option<Buffer<'_, f32>>,
+        compaction: RouteCompaction,
+    ) -> Result<ExpertSwigluRecorded> {
+        let _ = compaction;
+        self.experts_swiglu(recording, plan, operands, weights, scratch)
     }
 
     /// Fused routed down-projection plus weighted expert combine into `[tokens, rows]`; returns
@@ -1204,6 +1237,9 @@ impl<'a> From<Buffer<'a, Bf16>> for StateBuffer<'a> {
         Self::Bf16(buffer)
     }
 }
+
+/// Recurrent inputs staged per delta node for accepted-prefix commit (`qkv`, `beta`, `alpha`).
+pub const DELTA_STAGED_INPUTS: usize = 3;
 
 /// History rows a convolution keeps.
 pub const CONV_HISTORY: usize = 3;
@@ -1382,6 +1418,22 @@ pub trait RecurrentPool: Send + Sync {
         Err(unsupported("RecurrentPool::delta_verify_pool"))
     }
 
+    /// Read-only pooled delta verification that also stages `(qkv, beta, alpha)` inline for commit,
+    /// returning `false` when the kernel source or geometry cannot fuse the staging writes.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn delta_verify_pool_staged(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PoolDeltaPlan,
+        output: Buffer<'_, f32>,
+        buffers: PoolDeltaBuffers<'_>,
+        staged: [Buffer<'_, f32>; DELTA_STAGED_INPUTS],
+    ) -> Result<bool> {
+        let _ = (recording, plan, output, buffers, staged);
+        Ok(false)
+    }
+
     /// Commit each slot's accepted prefix across the slot axis.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.
@@ -1468,6 +1520,22 @@ pub trait Recurrent: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, kernel, channels, buffers);
         Err(unsupported("Recurrent::conv"))
+    }
+
+    /// Read-only pooled convolution verification that stages `buffers.input` inline into
+    /// `staged_input` for commit, returning `false` when unsupported.
+    /// # Errors
+    /// Fails when a buffer disagrees with the geometry, or the launch is rejected.
+    fn conv_verify_staged(
+        &self,
+        recording: &Recording<'_>,
+        kernel: ConvKernel,
+        channels: usize,
+        buffers: ConvBuffers<'_>,
+        staged_input: Buffer<'_, f32>,
+    ) -> Result<bool> {
+        let _ = (recording, kernel, channels, buffers, staged_input);
+        Ok(false)
     }
 
     /// The chunked BF16 prompt rule.
