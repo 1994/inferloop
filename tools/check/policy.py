@@ -432,6 +432,7 @@ ALGORITHM_NAMES = re.compile(r"\b(mtp|dflash2?|replayssm)[A-Za-z0-9_]*", re.IGNO
 COMMON_LAYERS = (
     "crates/foundation/ir/src",
     "crates/foundation/spi/src",
+    "crates/foundation/speculation/src",
     "crates/engine/workloads/src",
 )
 

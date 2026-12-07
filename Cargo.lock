@@ -1638,6 +1638,7 @@ dependencies = [
  "infer-reference-ops",
  "infer-runtime",
  "infer-sampling",
+ "infer-speculation",
  "infer-spi",
  "infer-state",
  "infer-workloads",
@@ -1996,6 +1997,15 @@ dependencies = [
  "infer-core",
  "infer-ir",
  "serde",
+]
+
+[[package]]
+name = "infer-speculation"
+version = "0.1.0"
+dependencies = [
+ "infer-core",
+ "infer-ir",
+ "infer-sampling",
 ]
 
 [[package]]

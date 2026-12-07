@@ -13,7 +13,7 @@ use crate::{
 };
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionTask, TaskOutput};
-use infer_sampling::DraftPooling;
+use infer_speculation::DraftPooling;
 use std::collections::BTreeMap;
 
 /// The loaded draft, exclusive at load: no draft, a head over the target's own layers, or a

@@ -96,7 +96,7 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
             }
             if let (Some(spec), Some(draft)) = (&mut self.sequence.speculation, &snapshot.draft) {
                 spec.last_hidden.clone_from(&draft.hidden);
-                spec.prompt_len = None;
+                spec.timeline.reset();
             }
             Ok(())
         })();

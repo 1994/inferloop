@@ -1,4 +1,10 @@
-use super::*;
+use infer_core::Result;
+use infer_sampling::sampling_uniform;
+use infer_speculation::{
+    DraftPooling, Verification, accepted_prefix, draft_budget, draft_may_propose,
+    draw_distribution, verify_draft,
+};
+
 #[test]
 fn rejection_corrects_draft_bias_and_greedy_mismatch() -> Result<()> {
     let p = [0.2, 0.8];
@@ -17,13 +23,13 @@ fn rejection_corrects_draft_bias_and_greedy_mismatch() -> Result<()> {
     );
     let mut counts = [0u32; 2];
     for i in 0..40_000 {
-        let proposal = draw_distribution(&q, crate::sampling_uniform(13, 2, i))?;
+        let proposal = draw_distribution(&q, sampling_uniform(13, 2, i))?;
         let result = verify_draft(
             &p,
             &q,
             proposal,
-            crate::sampling_uniform(13, 3, i),
-            crate::sampling_uniform(13, 4, i),
+            sampling_uniform(13, 3, i),
+            sampling_uniform(13, 4, i),
         )?;
         let token = match result {
             Verification::Accepted(t) | Verification::Replaced(t) => t,
