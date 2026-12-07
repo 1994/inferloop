@@ -6,7 +6,10 @@ use crate::contract::buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
 use crate::contract::recording::{Foreign, Recording};
 use crate::tile::backend_error;
 use cuda_core::DTypeId;
-use cuda_core::sys::{CUdeviceptr, cuMemsetD8Async, cudaError_enum_CUDA_SUCCESS};
+use cuda_core::sys::{
+    CUdeviceptr, cuMemsetD8Async, cuStreamQuery, cudaError_enum_CUDA_ERROR_NOT_READY,
+    cudaError_enum_CUDA_SUCCESS,
+};
 use cutile::cuda_async::cuda_graph::GraphLaunch;
 use cutile::cuda_async::device_buffer::DeviceAllocation;
 use cutile::cuda_async::device_context::with_default_device_policy;
@@ -510,11 +513,33 @@ impl Device {
         Allocation::adopt(Arc::new(tensor))
     }
 
+    /// Whether every operation previously queued on this stream has already completed.
+    #[expect(
+        unsafe_code,
+        reason = "Non-blocking driver stream query on this device's live stream"
+    )]
+    fn stream_complete(&self) -> Result<bool> {
+        // SAFETY: `self.stream` is a live CUDA stream owned by this device.
+        let status = unsafe { cuStreamQuery(self.stream.cu_stream()) };
+        if status == cudaError_enum_CUDA_SUCCESS {
+            Ok(true)
+        } else if status == cudaError_enum_CUDA_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            Err(Error::new(
+                ErrorCode::Backend,
+                format!("CUDA stream query failed: {status:?}"),
+            ))
+        }
+    }
+
     /// Wait for everything queued on this stream.
     /// # Errors
     /// Returns device failures.
     pub async fn fence(&self) -> Result<()> {
-        self.run(Launch(value(()))).await?;
+        if !self.stream_complete()? {
+            self.run(Launch(value(()))).await?;
+        }
         self.reap()
     }
 }

@@ -54,20 +54,8 @@ fn activation(id: TensorId, size: usize) -> TensorSpec {
     }
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Test cases own their input fixtures for clarity"
-)]
-fn check_projection(
-    device: &CudaDevice,
-    op: TensorOp,
-    inputs: Vec<Vec<f32>>,
-    size: usize,
-    state: Option<(StateKind, Vec<usize>, PhysicalTensor)>,
-    projection: Option<ProjectionWeight>,
-) -> Result<()> {
-    let mut graph = DataflowGraph::default();
-    let mut weights = ProgramWeights {
+fn empty_check_weights(device: &CudaDevice) -> ProgramWeights {
+    ProgramWeights {
         kernels: device.kernels(),
         mrope: false,
         prompt_scratch: PromptScratchRegistry::default(),
@@ -92,7 +80,24 @@ fn check_projection(
         rope_frequencies: BTreeMap::new(),
         rope_axes: BTreeMap::new(),
         ple_staging: None,
-    };
+        exact_lm_head: None,
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Test cases own their input fixtures for clarity"
+)]
+fn check_projection(
+    device: &CudaDevice,
+    op: TensorOp,
+    inputs: Vec<Vec<f32>>,
+    size: usize,
+    state: Option<(StateKind, Vec<usize>, PhysicalTensor)>,
+    projection: Option<ProjectionWeight>,
+) -> Result<()> {
+    let mut graph = DataflowGraph::default();
+    let mut weights = empty_check_weights(device);
     set_attention_scale(&op, &mut weights)?;
     let mut ids = Vec::new();
     for (i, data) in inputs.iter().enumerate() {

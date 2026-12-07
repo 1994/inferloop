@@ -79,7 +79,8 @@ fn draft_buffer_quotes_cover_allocated_tensors_at_every_width() -> Result<()> {
         let ints = [&w.meta, &w.partial_ids, &w.candidates, &w.tokens]
             .into_iter()
             .map(bytes)
-            .sum::<u64>();
+            .sum::<u64>()
+            + w.exact_topk_ids.as_ref().map_or(0, bytes);
         let partials = w
             .partials
             .values()

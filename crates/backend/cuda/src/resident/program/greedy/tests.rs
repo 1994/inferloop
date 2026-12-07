@@ -61,6 +61,7 @@ fn fixture_weights(device: &CudaDevice, width: usize) -> Result<ProgramWeights> 
         rope_axes: BTreeMap::new(),
         embeddings: BTreeMap::from([(embedding, device.runtime().upload(embedding_values)?)]),
         ple_staging: None,
+        exact_lm_head: None,
     })
 }
 

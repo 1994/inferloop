@@ -73,6 +73,7 @@ pub mod moe;
 
 mod reset;
 
+pub(crate) mod exact_lm_head;
 pub(crate) mod greedy;
 
 mod token_readout;

@@ -7,6 +7,7 @@ use super::attention_lowering::{Lowering, Mode, lower};
 use super::batch_projection;
 use super::buffers::buffer;
 use super::capture_checkpoint;
+use super::exact_lm_head::matches_hidden_lm_head;
 use super::fusion_batch;
 use super::metadata;
 use super::nvfp4_gemm;
@@ -53,7 +54,9 @@ use crate::mlp::ProjectionWeight;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_cuda_kernels::contract::MediaFeatureRowsPlan;
 use infer_cuda_kernels::contract::{DecodePlan, VerifyDecodeBuffers};
-use infer_cuda_kernels::contract::{EmbeddingBatchPlan, LastRowsKind, LastRowsPlan, Recording};
+use infer_cuda_kernels::contract::{
+    EmbeddingBatchPlan, LMHEAD_MAX_BATCH_ROWS, LastRowsKind, LastRowsPlan, Recording,
+};
 use infer_cuda_kernels::runtime::{Allocation, Graph};
 use infer_ir::{DataflowGraph, RouteScoring, StateKind, TensorNode, TensorOp, TensorStorage};
 use infer_model_input::mrope::ROTARY_AXES;
@@ -322,7 +325,17 @@ impl BatchBuilder<'_> {
             &mut profile,
             true,
         )?;
-        let state_only = if self.weights.fusion.is_some() {
+        let use_exact_lm_head = self
+            .weights
+            .exact_lm_head
+            .as_ref()
+            .filter(|index| {
+                profile.is_none()
+                    && width <= LMHEAD_MAX_BATCH_ROWS
+                    && matches_hidden_lm_head(self.graph, index)
+            })
+            .cloned();
+        let state_only = if self.weights.fusion.is_some() || use_exact_lm_head.is_some() {
             Some(self.capture_slots(
                 &mut arena,
                 (&metadata, &metadata_owner, &mut fusion),
@@ -335,8 +348,19 @@ impl BatchBuilder<'_> {
         };
         let hidden = take_result(&arena, self.graph.hidden)?;
         let logits = take_result(&arena, self.graph.logits)?;
-        let token_readout =
-            token_readout::TokenReadout::contiguous(self.device, &logits, width, self.weights)?;
+        let token_readout = if let Some(index) = use_exact_lm_head {
+            match token_readout::TokenReadout::exact_lm_head(self.device, &hidden, width, index)? {
+                Some(readout) => Some(readout),
+                None => token_readout::TokenReadout::contiguous(
+                    self.device,
+                    &logits,
+                    width,
+                    self.weights,
+                )?,
+            }
+        } else {
+            token_readout::TokenReadout::contiguous(self.device, &logits, width, self.weights)?
+        };
         Ok(SlotDecodeGraph {
             token_readout,
             graph,
@@ -2668,11 +2692,19 @@ impl SlotDecodeGraph {
         }
         let (output, tokens) = if device_tokens {
             let active: Vec<_> = lanes.iter().map(|&(slot, ..)| slot).collect();
-            let (rows, tokens) = self
+            let readout = self
                 .token_readout
                 .as_mut()
-                .ok_or_else(|| Error::invariant("slot token readout"))?
-                .run_async(device, graph, &mut self.readbacks, &sources, &active)
+                .ok_or_else(|| Error::invariant("slot token readout"))?;
+            let readout_base = if readout.uses_exact_lm_head() {
+                self.state_only
+                    .as_ref()
+                    .ok_or_else(|| Error::invariant("exact lm_head state-only graph missing"))?
+            } else {
+                graph
+            };
+            let (rows, tokens) = readout
+                .run_async(device, readout_base, &mut self.readbacks, &sources, &active)
                 .await?;
             (Some(rows), Some(tokens.into_iter().map(Some).collect()))
         } else {

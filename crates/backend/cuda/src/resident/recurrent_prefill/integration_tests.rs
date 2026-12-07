@@ -91,6 +91,7 @@ fn fixture_at(
         rope_axes: BTreeMap::new(),
         rope_frequencies: BTreeMap::new(),
         ple_staging: None,
+        exact_lm_head: None,
     };
     Ok((graph, weights))
 }

@@ -2,7 +2,7 @@
 use super::moe;
 use super::packed;
 use crate::contract::buffer::{Bf16, Buffer, Fp8};
-use crate::contract::kernels::{ExpertWeight, Moe};
+use crate::contract::kernels::{ExpertSwigluRecorded, ExpertWeight, Moe, RouteCompaction};
 use crate::contract::plan::{ExpertPlan, RoutePlan};
 use crate::contract::recording::Recording;
 use crate::tile::{backend_error, borrowed, capture_scope};
@@ -263,23 +263,30 @@ impl Moe for TileMoe {
         &self,
         recording: &Recording<'_>,
         plan: &ExpertPlan,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
-        routes: Buffer<'_, f32>,
+        operands: (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
         weights: (ExpertWeight<'_>, ExpertWeight<'_>),
-    ) -> Result<bool> {
-        packed::experts_swiglu(self.ordinal, recording, plan, (out, x, routes), weights)
+        scratch: Option<Buffer<'_, f32>>,
+    ) -> Result<ExpertSwigluRecorded> {
+        packed::experts_swiglu(self.ordinal, recording, plan, operands, weights, scratch)
     }
 
     fn experts_down_combine(
         &self,
         recording: &Recording<'_>,
         plan: &ExpertPlan,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
-        routes: Buffer<'_, f32>,
+        operands: (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
         weight: ExpertWeight<'_>,
+        scratch: Option<Buffer<'_, f32>>,
+        compaction: RouteCompaction,
     ) -> Result<bool> {
-        packed::experts_down_combine(self.ordinal, recording, plan, (out, x, routes), weight)
+        packed::experts_down_combine(
+            self.ordinal,
+            recording,
+            plan,
+            operands,
+            weight,
+            scratch,
+            compaction,
+        )
     }
 }

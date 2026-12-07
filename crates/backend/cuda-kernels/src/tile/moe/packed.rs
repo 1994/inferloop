@@ -6,7 +6,7 @@
     reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
 )]
 use crate::contract::buffer::{Buffer, Owner};
-use crate::contract::kernels::ExpertWeight;
+use crate::contract::kernels::{ExpertSwigluRecorded, ExpertWeight, RouteCompaction};
 use crate::contract::plan::ExpertPlan;
 use crate::contract::recording::{Foreign, Recording};
 use crate::tile::backend_error;
@@ -48,7 +48,7 @@ const IQ4_NL_BYTES: usize = 18;
 /// Stored bytes of one `IQ4_XS` super-block.
 const IQ4_XS_BYTES: usize = 136;
 /// Every entry of the module.
-const ENTRIES: [&str; 30] = [
+const ENTRIES: [&str; 34] = [
     "expert_nvfp4",
     "expert_mxfp8",
     "expert_q8_0",
@@ -79,6 +79,10 @@ const ENTRIES: [&str; 30] = [
     "expert_down_combine_q6_k",
     "expert_down_combine_iq4_nl",
     "expert_down_combine_iq4_xs",
+    "expert_compact_routes",
+    "expert_grouped_swiglu_nvfp4",
+    "expert_grouped_down_nvfp4",
+    "expert_combine_routes",
 ];
 /// Routed rows from which the expert-major form beats one warp per output: each weight is then
 /// read once per pass, not once per routed row. Below it, most experts see no row at all.
@@ -95,6 +99,24 @@ const SPLIT_EXPERT_MAX_OUTPUTS: usize = 4096;
 const SPLIT_EXPERT_MIN_ACTIVE: usize = 4;
 /// Threads per CTA for 2-warp split-expert down-combine (4 rows x 2 warps = 8 warps).
 const SPLIT_EXPERT_THREADS: u32 = 256;
+/// Minimum tokens for expert-grouped tensor-core NVFP4 `MoE` kernels.
+const GROUPED_MIN_TOKENS: usize = 2;
+/// Maximum tokens for expert-grouped tensor-core NVFP4 `MoE` kernels.
+const GROUPED_MAX_TOKENS: usize = 16;
+/// Maximum `(token, rank)` pairs supported by the ballot-compacted grouped `MoE` kernels.
+const GROUPED_MAX_PAIRS: usize = 256;
+/// Output row tile of one grouped NVFP4 `SwiGLU` tensor-core block (`m16n8k16`).
+const GROUPED_ROW_TILE: usize = 16;
+/// Output row tile of one grouped NVFP4 Down tensor-core block (2 x `m16n8k16`).
+const GROUPED_DOWN_ROW_TILE: usize = 32;
+/// Maximum unique active experts compacted by `expert_compact_routes`.
+const GROUPED_MAX_UNIQUE: usize = 64;
+/// Scratch elements (4 bytes each) reserved at the front of scratch for compacted route metadata.
+const GROUPED_META_ELEMENTS: usize = 512;
+/// Input column granularity of one grouped NVFP4 tensor-core step (4 warps x 16).
+const GROUPED_K_STEP: usize = 64;
+/// Threads per CTA for grouped NVFP4 tensor-core `MoE` blocks (4 K-warps).
+const GROUPED_THREADS: u32 = 128;
 
 /// The loaded entries of one device, and whether the loaded tier supports PDL.
 struct Entries {
@@ -298,7 +320,8 @@ pub(super) fn experts_swiglu(
     plan: &ExpertPlan,
     (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
     (gate, up): (ExpertWeight<'_>, ExpertWeight<'_>),
-) -> Result<bool> {
+    scratch: Option<Buffer<'_, f32>>,
+) -> Result<ExpertSwigluRecorded> {
     if let (
         ExpertWeight::Nvfp4 {
             codes: g_codes,
@@ -319,16 +342,16 @@ pub(super) fn experts_swiglu(
             (out, x, routes),
             (g_codes, g_scales, g_factors),
             (u_codes, u_scales, u_factors),
+            scratch,
         );
     }
-    let Some((gate_tag, gate_blocks, block_elems, block_bytes)) = raw_bank_spec(gate) else {
-        return Ok(false);
-    };
-    let Some((up_tag, up_blocks, _, _)) = raw_bank_spec(up) else {
-        return Ok(false);
+    let (Some((gate_tag, gate_blocks, block_elems, block_bytes)), Some((up_tag, up_blocks, _, _))) =
+        (raw_bank_spec(gate), raw_bank_spec(up))
+    else {
+        return Ok(ExpertSwigluRecorded::Unsupported);
     };
     if gate_tag != up_tag {
-        return Ok(false);
+        return Ok(ExpertSwigluRecorded::Unsupported);
     }
     let ExpertPlan {
         experts,
@@ -346,12 +369,10 @@ pub(super) fn experts_swiglu(
     }
     let tokens = out.len() / per_token;
     if tokens * active >= experts.max(EXPERT_MAJOR_ROWS) {
-        return Ok(false);
+        return Ok(ExpertSwigluRecorded::Unsupported);
     }
-    let x_rows = tokens * if routed_input { active } else { 1 };
-    let cells = experts * rows;
-    let expected = cells * (input / block_elems) * block_bytes;
-    if x.len() != x_rows * input
+    let expected = experts * rows * (input / block_elems) * block_bytes;
+    if x.len() != tokens * if routed_input { active } else { 1 } * input
         || routes.len() != tokens * active * 2
         || !input.is_multiple_of(block_elems)
         || gate_blocks.len() != expected
@@ -360,12 +381,11 @@ pub(super) fn experts_swiglu(
         return Err(Error::invalid("fused expert swiglu operands"));
     }
     let Some(entries) = entries(ordinal)? else {
-        return Ok(false);
+        return Ok(ExpertSwigluRecorded::Unsupported);
     };
-    let entry_name = format!("expert_swiglu_{gate_tag}");
     let function = entries
         .functions
-        .get(entry_name.as_str())
+        .get(format!("expert_swiglu_{gate_tag}").as_str())
         .ok_or_else(|| Error::invariant("fused expert swiglu entry missing"))?;
     let grid = u32::try_from((out.len() * WARP).div_ceil(THREADS as usize))
         .map_err(|_| Error::invalid("fused expert swiglu grid"))?;
@@ -374,31 +394,29 @@ pub(super) fn experts_swiglu(
     recording.retain(routes);
     recording.retain(gate_blocks);
     recording.retain(up_blocks);
-    let arguments = vec![
-        Argument::buffer(out),
-        Argument::buffer(x),
-        Argument::buffer(routes),
-        Argument::buffer(gate_blocks),
-        Argument::buffer(up_blocks),
-        Argument::I32(index(tokens)?),
-        Argument::I32(index(active)?),
-        Argument::I32(index(rows)?),
-        Argument::I32(index(input)?),
-        Argument::I32(i32::from(routed_input)),
-        Argument::I32(index(experts)?),
-    ];
-    let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
     recording.foreign(
         Launch {
             function: Arc::clone(function),
             grid,
             threads: THREADS,
-            arguments,
+            arguments: vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::buffer(routes),
+                Argument::buffer(gate_blocks),
+                Argument::buffer(up_blocks),
+                Argument::I32(index(tokens)?),
+                Argument::I32(index(active)?),
+                Argument::I32(index(rows)?),
+                Argument::I32(index(input)?),
+                Argument::I32(i32::from(routed_input)),
+                Argument::I32(index(experts)?),
+            ],
             dependent: entries.pdl,
         },
-        keep,
+        vec![Arc::clone(function) as Owner],
     )?;
-    Ok(true)
+    Ok(ExpertSwigluRecorded::Standard)
 }
 
 /// Record fused down-projection + weighted combine over a packed expert bank in decode.
@@ -408,6 +426,8 @@ pub(super) fn experts_down_combine(
     plan: &ExpertPlan,
     (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
     weight: ExpertWeight<'_>,
+    scratch: Option<Buffer<'_, f32>>,
+    compaction: RouteCompaction,
 ) -> Result<bool> {
     if let ExpertWeight::Nvfp4 {
         codes,
@@ -421,6 +441,8 @@ pub(super) fn experts_down_combine(
             plan,
             (out, x, routes),
             (codes, scales, factors),
+            scratch,
+            compaction,
         );
     }
     let Some((tag, blocks, block_elems, block_bytes)) = raw_bank_spec(weight) else {
@@ -496,7 +518,8 @@ fn experts_swiglu_nvfp4(
     (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
     (g_codes, g_scales, g_factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
     (u_codes, u_scales, u_factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
-) -> Result<bool> {
+    scratch: Option<Buffer<'_, f32>>,
+) -> Result<ExpertSwigluRecorded> {
     let ExpertPlan {
         experts,
         active,
@@ -513,7 +536,7 @@ fn experts_swiglu_nvfp4(
     }
     let tokens = out.len() / per_token;
     if tokens * active >= experts.max(EXPERT_MAJOR_ROWS) {
-        return Ok(false);
+        return Ok(ExpertSwigluRecorded::Unsupported);
     }
     let x_rows = tokens * if routed_input { active } else { 1 };
     let cells = experts * rows;
@@ -530,8 +553,27 @@ fn experts_swiglu_nvfp4(
         return Err(Error::invalid("fused NVFP4 expert swiglu operands"));
     }
     let Some(entries) = entries(ordinal)? else {
-        return Ok(false);
+        return Ok(ExpertSwigluRecorded::Unsupported);
     };
+    if let Some(scratch) = scratch
+        && scratch.len() >= GROUPED_META_ELEMENTS
+        && (GROUPED_MIN_TOKENS..=GROUPED_MAX_TOKENS).contains(&tokens)
+        && tokens * active <= GROUPED_MAX_PAIRS
+        && tokens * active <= GROUPED_MAX_UNIQUE
+        && rows.is_multiple_of(GROUPED_ROW_TILE)
+        && input.is_multiple_of(GROUPED_K_STEP)
+    {
+        record_grouped_swiglu_nvfp4(
+            recording,
+            &entries,
+            plan,
+            (out, x, routes, scratch),
+            (g_codes, g_scales, g_factors),
+            (u_codes, u_scales, u_factors),
+            tokens,
+        )?;
+        return Ok(ExpertSwigluRecorded::GroupedCompacted);
+    }
     let function = entries
         .functions
         .get("expert_swiglu_nvfp4")
@@ -575,6 +617,103 @@ fn experts_swiglu_nvfp4(
         },
         keep,
     )?;
+    Ok(ExpertSwigluRecorded::Standard)
+}
+
+fn record_compact_routes(
+    recording: &Recording<'_>,
+    entries: &Entries,
+    meta: Buffer<'_, f32>,
+    routes: Buffer<'_, f32>,
+    (tokens, active, experts): (usize, usize, usize),
+) -> Result<()> {
+    let compact_fn = entries
+        .functions
+        .get("expert_compact_routes")
+        .ok_or_else(|| Error::invariant("expert compact routes entry missing"))?;
+    recording.retain(meta);
+    recording.retain(routes);
+    recording.foreign(
+        Launch {
+            function: Arc::clone(compact_fn),
+            grid: 1,
+            threads: GROUPED_THREADS,
+            arguments: vec![
+                Argument::buffer(meta),
+                Argument::buffer(routes),
+                Argument::I32(index(tokens)?),
+                Argument::I32(index(active)?),
+                Argument::I32(index(experts)?),
+            ],
+            dependent: entries.pdl,
+        },
+        vec![Arc::clone(compact_fn) as Owner],
+    )?;
+    Ok(())
+}
+
+fn record_grouped_swiglu_nvfp4(
+    recording: &Recording<'_>,
+    entries: &Entries,
+    plan: &ExpertPlan,
+    (out, x, routes, scratch): (
+        Buffer<'_, f32>,
+        Buffer<'_, f32>,
+        Buffer<'_, f32>,
+        Buffer<'_, f32>,
+    ),
+    (g_codes, g_scales, g_factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
+    (u_codes, u_scales, u_factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
+    tokens: usize,
+) -> Result<bool> {
+    let ExpertPlan {
+        experts,
+        active,
+        rows,
+        input,
+        routed_input,
+    } = *plan;
+    let meta = scratch.slice(0..GROUPED_META_ELEMENTS)?;
+    record_compact_routes(recording, entries, meta, routes, (tokens, active, experts))?;
+    let function = entries
+        .functions
+        .get("expert_grouped_swiglu_nvfp4")
+        .ok_or_else(|| Error::invariant("grouped NVFP4 expert swiglu entry missing"))?;
+    let max_unique = experts.min(tokens * active).min(GROUPED_MAX_UNIQUE);
+    let grid = u32::try_from(max_unique * (rows / GROUPED_ROW_TILE))
+        .map_err(|_| Error::invalid("grouped NVFP4 expert swiglu grid"))?;
+    recording.retain(out);
+    recording.retain(x);
+    recording.retain(g_codes);
+    recording.retain(g_scales);
+    recording.retain(g_factors);
+    recording.retain(u_codes);
+    recording.retain(u_scales);
+    recording.retain(u_factors);
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid,
+            threads: GROUPED_THREADS,
+            arguments: vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::buffer(meta),
+                Argument::buffer(g_codes),
+                Argument::buffer(g_scales),
+                Argument::buffer(g_factors),
+                Argument::buffer(u_codes),
+                Argument::buffer(u_scales),
+                Argument::buffer(u_factors),
+                Argument::I32(index(active)?),
+                Argument::I32(index(rows)?),
+                Argument::I32(index(input)?),
+                Argument::I32(i32::from(routed_input)),
+            ],
+            dependent: entries.pdl,
+        },
+        vec![Arc::clone(function) as Owner],
+    )?;
     Ok(true)
 }
 
@@ -584,6 +723,8 @@ fn experts_down_combine_nvfp4(
     plan: &ExpertPlan,
     (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
     (codes, scales, factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
+    scratch: Option<Buffer<'_, f32>>,
+    compaction: RouteCompaction,
 ) -> Result<bool> {
     let ExpertPlan {
         experts,
@@ -613,6 +754,27 @@ fn experts_down_combine_nvfp4(
     let Some(entries) = entries(ordinal)? else {
         return Ok(false);
     };
+    let needed_scratch = tokens
+        .checked_mul(active)
+        .and_then(|pairs| pairs.checked_mul(rows))
+        .and_then(|staged| staged.checked_add(GROUPED_META_ELEMENTS));
+    if let Some(scratch) = scratch
+        && needed_scratch.is_some_and(|need| scratch.len() >= need)
+        && (GROUPED_MIN_TOKENS..=GROUPED_MAX_TOKENS).contains(&tokens)
+        && tokens * active <= GROUPED_MAX_PAIRS.min(GROUPED_MAX_UNIQUE)
+        && rows.is_multiple_of(GROUPED_DOWN_ROW_TILE)
+        && input.is_multiple_of(GROUPED_K_STEP)
+    {
+        return record_grouped_down_combine_nvfp4(
+            recording,
+            &entries,
+            plan,
+            (out, x, routes, scratch),
+            (codes, scales, factors),
+            tokens,
+            compaction,
+        );
+    }
     let function = entries
         .functions
         .get("expert_down_combine_nvfp4")
@@ -639,29 +801,117 @@ fn experts_down_combine_nvfp4(
     recording.retain(codes);
     recording.retain(scales);
     recording.retain(factors);
-    let arguments = vec![
-        Argument::buffer(out),
-        Argument::buffer(x),
-        Argument::buffer(routes),
-        Argument::buffer(codes),
-        Argument::buffer(scales),
-        Argument::buffer(factors),
-        Argument::I32(index(tokens)?),
-        Argument::I32(index(active)?),
-        Argument::I32(index(rows)?),
-        Argument::I32(index(input)?),
-        Argument::I32(index(experts)?),
-    ];
-    let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
     recording.foreign(
         Launch {
             function: Arc::clone(function),
             grid,
             threads,
-            arguments,
+            arguments: vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::buffer(routes),
+                Argument::buffer(codes),
+                Argument::buffer(scales),
+                Argument::buffer(factors),
+                Argument::I32(index(tokens)?),
+                Argument::I32(index(active)?),
+                Argument::I32(index(rows)?),
+                Argument::I32(index(input)?),
+                Argument::I32(index(experts)?),
+            ],
             dependent: entries.pdl,
         },
-        keep,
+        vec![Arc::clone(function) as Owner],
+    )?;
+    Ok(true)
+}
+
+fn record_grouped_down_combine_nvfp4(
+    recording: &Recording<'_>,
+    entries: &Entries,
+    plan: &ExpertPlan,
+    (out, x, routes, scratch): (
+        Buffer<'_, f32>,
+        Buffer<'_, f32>,
+        Buffer<'_, f32>,
+        Buffer<'_, f32>,
+    ),
+    (codes, scales, factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
+    tokens: usize,
+    compaction: RouteCompaction,
+) -> Result<bool> {
+    let ExpertPlan {
+        experts,
+        active,
+        rows,
+        input,
+        ..
+    } = *plan;
+    let meta = scratch.slice(0..GROUPED_META_ELEMENTS)?;
+    let staged =
+        scratch.slice(GROUPED_META_ELEMENTS..GROUPED_META_ELEMENTS + tokens * active * rows)?;
+    if compaction == RouteCompaction::Compact {
+        record_compact_routes(recording, entries, meta, routes, (tokens, active, experts))?;
+    } else {
+        recording.retain(meta);
+    }
+    let down_fn = entries
+        .functions
+        .get("expert_grouped_down_nvfp4")
+        .ok_or_else(|| Error::invariant("grouped NVFP4 expert down entry missing"))?;
+    let combine_fn = entries
+        .functions
+        .get("expert_combine_routes")
+        .ok_or_else(|| Error::invariant("expert combine routes entry missing"))?;
+    let max_unique = experts.min(tokens * active).min(GROUPED_MAX_UNIQUE);
+    let down_grid = u32::try_from(max_unique * (rows / GROUPED_DOWN_ROW_TILE))
+        .map_err(|_| Error::invalid("grouped NVFP4 expert down grid"))?;
+    let combine_grid = u32::try_from((tokens * rows).div_ceil(THREADS as usize))
+        .map_err(|_| Error::invalid("expert combine routes grid"))?;
+    recording.retain(out);
+    recording.retain(x);
+    recording.retain(routes);
+    recording.retain(staged);
+    recording.retain(codes);
+    recording.retain(scales);
+    recording.retain(factors);
+    let down_args = vec![
+        Argument::buffer(staged),
+        Argument::buffer(x),
+        Argument::buffer(meta),
+        Argument::buffer(codes),
+        Argument::buffer(scales),
+        Argument::buffer(factors),
+        Argument::I32(index(rows)?),
+        Argument::I32(index(input)?),
+    ];
+    recording.foreign(
+        Launch {
+            function: Arc::clone(down_fn),
+            grid: down_grid,
+            threads: GROUPED_THREADS,
+            arguments: down_args,
+            dependent: entries.pdl,
+        },
+        vec![Arc::clone(down_fn) as Owner],
+    )?;
+    let combine_args = vec![
+        Argument::buffer(out),
+        Argument::buffer(staged),
+        Argument::buffer(routes),
+        Argument::I32(index(tokens)?),
+        Argument::I32(index(active)?),
+        Argument::I32(index(rows)?),
+    ];
+    recording.foreign(
+        Launch {
+            function: Arc::clone(combine_fn),
+            grid: combine_grid,
+            threads: THREADS,
+            arguments: combine_args,
+            dependent: entries.pdl,
+        },
+        vec![Arc::clone(combine_fn) as Owner],
     )?;
     Ok(true)
 }

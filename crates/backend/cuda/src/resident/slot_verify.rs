@@ -1,6 +1,7 @@
 //! Cross-sequence target verification with per-slot recurrent rollback.
 use super::batch;
 use super::batch_projection;
+use super::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
 use super::slot_convolution;
 use super::slot_recurrent;
 use super::slot_recurrent::ValueDevice;
@@ -25,12 +26,13 @@ use crate::device::PinnedUpload;
 use crate::device::Readbacks;
 use crate::device::{CudaDevice, ReadbackSource, device_error};
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::contract::Recording;
+use infer_cuda_kernels::contract::{LMHEAD_MAX_BATCH_ROWS, Recording};
 use infer_cuda_kernels::runtime::Allocation;
 use infer_cuda_kernels::runtime::Graph;
 use infer_ir::{DataflowGraph, StateKind, TensorNode, TensorOp, TensorStorage};
 use std::collections::BTreeSet;
 use std::slice::from_ref;
+use std::sync::Arc;
 
 /// Pooled speculation graph: `slots` state sets × `verify` contiguous candidate lanes each,
 /// flattened into one batched arena so every weight still loads once per replay. Lane
@@ -42,6 +44,9 @@ use std::slice::from_ref;
 /// slots; KV rollback is the cursor rewind, exactly like the single-sequence verify graph.
 pub(super) struct SlotVerifyGraph {
     graph: Graph,
+    /// Body-only verification graph skipping BF16 `lm_head` when exact INT8-pruned `token_readout`
+    /// handles plain-greedy token selection directly from `hidden`.
+    state_only: Option<Graph>,
     /// `restore[slot][accepted]` reinstates the conv/delta snapshot taken after that many
     /// candidate lanes of the slot committed; a fully accepted chain never restores. With
     /// [`Self::fused`] it instead applies the `accepted + 1` committed lanes to the untouched
@@ -81,6 +86,13 @@ pub(super) struct SlotVerifyGraph {
     // The shared batched arena anchors the graph's activations; declared last so the graph
     // and the restore graphs drop before it.
     _arena: ActivationArena,
+}
+
+/// Whether a verification capture includes or skips the final logits-producing `lm_head` node.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LogitsCapture {
+    Include,
+    Skip,
 }
 
 /// Commit and rollback graphs captured alongside a pooled verification graph.
@@ -470,12 +482,12 @@ impl BatchBuilder<'_> {
 
     fn capture_slot_verify(
         &mut self,
-        lane_states: &mut [States],
-        lane_fp8: &mut [NarrowCaches],
+        (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
         geometry: (usize, &[Allocation<i32>], &slot_states::VerifyBatch<'_>),
         arena: &mut ActivationArena,
         (checkpoints, staging): (&mut [Vec<States>], &mut slot_recurrent::Staging),
         profile: &mut Option<profile::SlotProfile>,
+        logits_capture: LogitsCapture,
     ) -> Result<Graph> {
         let (verify, metadata, batch) = geometry;
         let fused = fused_recurrent(self.graph, verify);
@@ -488,7 +500,14 @@ impl BatchBuilder<'_> {
                 if index < covered {
                     continue;
                 }
-                if let Some(profile) = profile.as_mut() {
+                if logits_capture == LogitsCapture::Skip
+                    && node.outputs.iter().any(|id| Some(*id) == self.graph.logits)
+                {
+                    continue;
+                }
+                if logits_capture == LogitsCapture::Include
+                    && let Some(profile) = profile.as_mut()
+                {
                     profile.graph().boundary(scope, index, node)?;
                 }
                 let run = self.record_verify_fused_run(scope, arena, &metadata[0], mode, index)?;
@@ -556,7 +575,9 @@ impl BatchBuilder<'_> {
                     )?,
                 }
             }
-            if let Some(profile) = profile.as_mut() {
+            if logits_capture == LogitsCapture::Include
+                && let Some(profile) = profile.as_mut()
+            {
                 profile.graph().finish(scope)?;
             }
             Ok(())
@@ -647,6 +668,28 @@ impl BatchBuilder<'_> {
         })
     }
 
+    fn build_verify_token_readout(
+        &self,
+        hidden: &Allocation<f32>,
+        logits: &Allocation<f32>,
+        lanes: usize,
+        exact: Option<Arc<ExactLmHeadIndex>>,
+    ) -> Result<Option<token_readout::TokenReadout>> {
+        if let Some(index) = exact
+            && let Some(readout) =
+                token_readout::TokenReadout::exact_lm_head(self.device, hidden, lanes, index)?
+        {
+            return Ok(Some(readout));
+        }
+        token_readout::TokenReadout::new(
+            self.device,
+            from_ref(logits),
+            lanes,
+            logits.len() / lanes,
+            self.weights,
+        )
+    }
+
     /// [`Self::build_slot_verify`] over the pool's first `lane_states.len()` slots, whose
     /// contiguous state families `roots` cover exactly those slots. A narrower graph over the
     /// low slots of a pool replays fewer lanes when only those slots are busy, and stages its
@@ -687,13 +730,35 @@ impl BatchBuilder<'_> {
             lanes: verify,
         };
         let graph = self.capture_slot_verify(
-            lane_states,
-            lane_fp8,
+            (lane_states, lane_fp8),
             (verify, &metadata, &batch),
             &mut arena,
             (&mut checkpoints, &mut recurrent.staging),
             &mut profile,
+            LogitsCapture::Include,
         )?;
+        let exact_lm_head = self
+            .weights
+            .exact_lm_head
+            .as_ref()
+            .filter(|index| {
+                profile.is_none()
+                    && lanes <= LMHEAD_MAX_BATCH_ROWS
+                    && matches_hidden_lm_head(self.graph, index)
+            })
+            .cloned();
+        let state_only = if exact_lm_head.is_some() {
+            Some(self.capture_slot_verify(
+                (lane_states, lane_fp8),
+                (verify, &metadata, &batch),
+                &mut arena,
+                (&mut checkpoints, &mut recurrent.staging),
+                &mut profile,
+                LogitsCapture::Skip,
+            )?)
+        } else {
+            None
+        };
         let VerifyRestores {
             batched_commit,
             restore,
@@ -708,16 +773,12 @@ impl BatchBuilder<'_> {
         let hidden = take_result(&arena, self.graph.hidden)?;
         let logits = take_result(&arena, self.graph.logits)?;
         let features = self.graph.features.map(|id| take_result(&arena, Some(id)));
-        let token_readout = token_readout::TokenReadout::new(
-            self.device,
-            from_ref(&logits),
-            slots * verify,
-            logits.len() / (slots * verify),
-            self.weights,
-        )?;
+        let token_readout =
+            self.build_verify_token_readout(&hidden, &logits, slots * verify, exact_lm_head)?;
         Ok(SlotVerifyGraph {
             token_readout,
             graph,
+            state_only,
             restore,
             checkpoint_restore,
             batched_commit,
@@ -797,11 +858,19 @@ impl SlotVerifyGraph {
                 .enumerate()
                 .filter_map(|(row, entry)| entry.as_ref().map(|_| row))
                 .collect();
-            let (rows, selected) = self
+            let readout = self
                 .token_readout
                 .as_mut()
-                .ok_or_else(|| Error::invariant("slot verify token readout"))?
-                .run_async(device, &self.graph, &mut self.readbacks, &sources, &active)
+                .ok_or_else(|| Error::invariant("slot verify token readout"))?;
+            let readout_base = if readout.uses_exact_lm_head() {
+                self.state_only.as_ref().ok_or_else(|| {
+                    Error::invariant("slot verify exact lm_head body graph missing")
+                })?
+            } else {
+                &self.graph
+            };
+            let (rows, selected) = readout
+                .run_async(device, readout_base, &mut self.readbacks, &sources, &active)
                 .await?;
             let mut tokens = vec![None; total];
             for (&row, token) in active.iter().zip(selected) {
