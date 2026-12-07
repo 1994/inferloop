@@ -37,6 +37,7 @@ infer-ir.workspace = true
 infer-model-input.workspace = true
 infer-models.workspace = true
 infer-sampling.workspace = true
+infer-speculation.workspace = true
 infer-spi.workspace = true
 infer-compiler.workspace = true
 infer-kernel-api.workspace = true

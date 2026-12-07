@@ -3,7 +3,7 @@ use super::Sequence;
 use crate::{device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask};
-use infer_sampling::{draft_budget, draft_may_propose};
+use infer_speculation::ProposalGate;
 use std::collections::BTreeMap;
 
 pub(super) async fn propose(
@@ -38,7 +38,7 @@ pub(super) async fn propose(
             .speculation
             .as_mut()
             .ok_or_else(|| Error::invariant("draft program"))?;
-        spec.prompt_len.get_or_insert(position);
+        spec.timeline.anchor(position);
         pool.bind(
             slot,
             spec.program.states(),
@@ -48,7 +48,7 @@ pub(super) async fn propose(
         )?;
         chains.push(vec![token]);
         hidden.push(spec.last_hidden.clone());
-        counts.push(draft_budget(spec.depth, width, position, state.capacity));
+        counts.push(gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref())));
     }
     let plain_greedy = participants
         .iter()
@@ -82,23 +82,13 @@ pub(super) async fn propose(
                 .ok_or_else(|| Error::invariant("draft sampling program"))?;
             let token = readout.tokens.as_ref().map_or_else(
                 || {
-                    let prompt_len = spec
-                        .prompt_len
-                        .ok_or_else(|| Error::invariant("draft prompt length"))?;
-                    infer_sampling::sample_with_history(
-                        &logits,
-                        task.sampling
-                            .as_ref()
-                            .ok_or_else(|| Error::invariant("draft sampling"))?,
-                        task.request.get(),
-                        state.history.len() + step + 1,
-                        infer_sampling::SamplingHistory {
-                            prompt: &state.history[..prompt_len],
-                            generated: &state.history[prompt_len..],
-                            pending: &chains[i],
-                        },
-                        &mut spec.scratch,
-                    )
+                    let sampling = task
+                        .sampling
+                        .as_ref()
+                        .ok_or_else(|| Error::invariant("draft sampling"))?;
+                    spec.timeline
+                        .sampler(sampling, task.request.get(), &state.history)?
+                        .pick(&logits, state.history.len() + step + 1, &chains[i])
                 },
                 |tokens| tokens[row].ok_or_else(|| Error::invariant("draft selected token")),
             )?;
@@ -110,19 +100,21 @@ pub(super) async fn propose(
 }
 
 fn eligible(state: &Sequence, task: &ExecutionTask, width: usize) -> bool {
-    let Some(spec) = &state.speculation else {
-        return false;
-    };
+    gate(state, width).is_some_and(|gate| gate.candidates(task.sampling.as_ref()) > 0)
+}
+
+/// The head's proposal gate at the sequence's next position: aligned when the head consumed
+/// every committed token before the submitted one.
+fn gate(state: &Sequence, width: usize) -> Option<ProposalGate> {
+    let spec = state.speculation.as_ref()?;
     let position = state.history.len();
-    position > 0
-        && position + 1 < state.capacity
-        && spec.depth > 0
-        && width > 1
-        && spec.program.position() == position - 1
-        && task
-            .sampling
-            .as_ref()
-            .is_some_and(|sampling| draft_may_propose(sampling.temperature))
+    Some(ProposalGate {
+        depth: spec.depth,
+        lanes: width,
+        position,
+        capacity: state.capacity,
+        aligned: position.checked_sub(1) == Some(spec.program.position()),
+    })
 }
 
 /// Restore accepted draft timelines using target hidden rows, including full acceptance.

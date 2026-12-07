@@ -20,7 +20,7 @@ use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, MediaPixels, MediaPlan, OutputReadout, TaskOutput};
 use infer_model_input::media_plan_layout;
 use infer_model_input::mrope::ROTARY_AXES;
-use infer_sampling::{DraftPooling, accepted_prefix, draft_budget, draft_may_propose};
+use infer_speculation::{DraftPooling, ProposalGate, SequenceSampler, TargetChoices, decide};
 use std::collections::BTreeMap;
 use std::mem::swap;
 use std::mem::take;
@@ -1549,16 +1549,16 @@ pub(super) async fn model_chains(
         let Some(draft) = state.draft.as_mut() else {
             continue;
         };
-        draft.prompt_len.get_or_insert(position);
-        let count = draft_budget(usize::MAX, width, position, capacity);
-        if draft.stale
-            || draft.cursor.context != position
-            || count == 0
-            || !task
-                .sampling
-                .as_ref()
-                .is_some_and(|sampling| draft_may_propose(sampling.temperature))
-        {
+        draft.timeline.anchor(position);
+        let count = ProposalGate {
+            depth: usize::MAX,
+            lanes: width,
+            position,
+            capacity,
+            aligned: !draft.stale && draft.cursor.context == position,
+        }
+        .candidates(task.sampling.as_ref());
+        if count == 0 {
             continue;
         }
         requests.push((slot, draft.cursor.ring, token, position));
@@ -1574,56 +1574,6 @@ pub(super) async fn model_chains(
     Ok(chains)
 }
 
-/// Accept what the target selected itself: read from the graph, or sampled from its rows.
-fn accept(
-    chain: &[u32],
-    rows: &[(Vec<f32>, Vec<f32>)],
-    tokens: Option<&[Option<u32>]>,
-    sampler: &mut Sampler<'_>,
-    position: usize,
-    pending: &mut Vec<u32>,
-) -> Result<Vec<u32>> {
-    let sampling = sampler.sampling;
-    accepted_prefix(
-        &chain[1..],
-        pending,
-        |offset, pending| {
-            tokens.map_or_else(
-                || sampler.pick(&rows[offset].1, position + offset + 1, pending),
-                |tokens| {
-                    tokens[offset].ok_or_else(|| Error::invariant("verification selected token"))
-                },
-            )
-        },
-        |token| sampling.is_eos(token),
-    )
-}
-
-/// Greedy decision at one sequence position; the engine output stage uses the same sampler.
-struct Sampler<'a> {
-    sampling: &'a infer_ir::Sampling,
-    request: u64,
-    prompt: &'a [u32],
-    /// Committed output; the tokens decided in the current step arrive as `pending`.
-    generated: &'a [u32],
-    scratch: &'a mut infer_sampling::SamplingWorkspace,
-}
-impl Sampler<'_> {
-    fn pick(&mut self, logits: &[f32], index: usize, pending: &[u32]) -> Result<u32> {
-        infer_sampling::sample_with_history(
-            logits,
-            self.sampling,
-            self.request,
-            index,
-            infer_sampling::SamplingHistory {
-                prompt: self.prompt,
-                generated: self.generated,
-                pending,
-            },
-            self.scratch,
-        )
-    }
-}
 impl Sequence {
     pub(super) fn prepare_verification(&mut self, loaded: &LoadedModel) -> Result<()> {
         // A slot lease already credited the released private storage. Only an
@@ -1661,24 +1611,21 @@ impl Sequence {
         let Some(spec) = self.speculation.as_mut() else {
             return Ok(chain);
         };
-        let prompt_len = *spec.prompt_len.get_or_insert(position);
-        let count = draft_budget(spec.depth, width, position, self.capacity);
-        if let Some(sampling) = task
-            .sampling
-            .as_ref()
-            .filter(|s| draft_may_propose(s.temperature))
-            && count > 0
-            && position > 0
-        {
+        spec.timeline.anchor(position);
+        let count = ProposalGate {
+            depth: spec.depth,
+            lanes: width,
+            position,
+            capacity: self.capacity,
+            aligned: true,
+        }
+        .candidates(task.sampling.as_ref());
+        if let Some(sampling) = task.sampling.as_ref().filter(|_| count > 0) {
             let mut pending = Vec::with_capacity(count + 1);
             pending.push(token);
-            let mut sampler = Sampler {
-                sampling,
-                request: task.request.get(),
-                prompt: &self.history[..prompt_len],
-                generated: &self.history[prompt_len..],
-                scratch: &mut spec.scratch,
-            };
+            let mut sampler = spec
+                .timeline
+                .sampler(sampling, task.request.get(), &self.history)?;
             chain.extend(
                 propose(
                     &mut spec.program,
@@ -1714,73 +1661,40 @@ impl Sequence {
         tokens: Option<&[Option<u32>]>,
         settles_after: bool,
     ) -> Result<ModelOutput> {
-        if let Some(sampling) = task.sampling.as_ref() {
-            sampling.validate()?;
-        }
-        if tokens.is_some()
-            && (!task.plain_greedy
-                || task
-                    .sampling
-                    .as_ref()
-                    .is_none_or(|sampling| !sampling.uses_plain_greedy()))
-        {
-            return Err(Error::invalid(
-                "selected verification requires plain greedy",
-            ));
-        }
-        if tokens
-            .is_some_and(|tokens| tokens.len() < chain.len() || tokens.iter().any(Option::is_none))
-        {
-            return Err(Error::invariant("verification selected token rows"));
-        }
         let position = self.history.len();
-        task.tokens.commit(&mut self.history)?;
-        let mut accepted = Vec::new();
-        if let Some(draft) = self.draft.as_mut().filter(|_| chain.len() > 1) {
-            let prompt_len = *draft.prompt_len.get_or_insert(position);
-            if let Some(sampling) = task.sampling.as_ref() {
-                let mut pending = Vec::with_capacity(chain.len());
-                let mut sampler = Sampler {
-                    sampling,
-                    request: task.request.get(),
-                    prompt: &self.history[..prompt_len],
-                    generated: &self.history[prompt_len..],
-                    scratch: &mut draft.scratch,
-                };
-                accepted = accept(chain, rows, tokens, &mut sampler, position, &mut pending)?;
-            }
-        } else if let Some(spec) = self.speculation.as_mut() {
-            let prompt_len = *spec.prompt_len.get_or_insert(position);
-            if let Some(sampling) = task.sampling.as_ref() {
-                let mut pending = Vec::with_capacity(chain.len());
-                let mut sampler = Sampler {
-                    sampling,
-                    request: task.request.get(),
-                    prompt: &self.history[..prompt_len],
-                    generated: &self.history[prompt_len..],
-                    scratch: &mut spec.scratch,
-                };
-                accepted = accept(chain, rows, tokens, &mut sampler, position, &mut pending)?;
-            }
+        // A draft model decides through its own timeline only when it proposed; the head's
+        // timeline also follows steps without candidates.
+        let model_decides = chain.len() > 1 && self.draft.is_some();
+        let timeline = if model_decides {
+            self.draft.as_mut().map(|draft| &mut draft.timeline)
+        } else {
+            self.speculation.as_mut().map(|spec| &mut spec.timeline)
+        };
+        let verdict = decide(
+            task,
+            &mut self.history,
+            timeline,
+            TargetChoices {
+                chain,
+                selected: tokens,
+                logits: |lane| rows[lane].1.as_slice(),
+            },
+        )?;
+        let next = verdict.next_lane();
+        if !model_decides && let Some(spec) = self.speculation.as_mut() {
             if !settles_after {
                 // Even fully accepted proposals used draft hidden rows during drafting.
                 // Replace their KV with target-conditioned rows before the next proposal.
-                spec.replay(&accepted, &rows[..accepted.len()], position + 1)
+                spec.replay(&verdict.accepted, &rows[..next], position + 1)
                     .await?;
             }
-            spec.last_hidden.clone_from(&rows[accepted.len()].0);
+            spec.last_hidden.clone_from(&rows[next].0);
         }
-        self.history.extend_from_slice(&accepted);
-        let next_token = tokens
-            .map(|tokens| {
-                tokens[accepted.len()].ok_or_else(|| Error::invariant("verification next token"))
-            })
-            .transpose()?;
         Ok(ModelOutput {
-            next_token,
-            logits: take(&mut rows[accepted.len()].1),
+            next_token: verdict.next_token,
+            logits: take(&mut rows[next].1),
             hidden: Vec::new(),
-            tokens: accepted,
+            tokens: verdict.accepted,
         })
     }
 
@@ -2297,13 +2211,14 @@ impl Sequence {
             return Ok(None);
         };
         let width = speculation.depth + 1;
-        if readout != OutputReadout::Logits
-            || !draft_may_propose(sampling.temperature)
-            || width < 2
-            || position == 0
-            || position != self.history.len()
-            || position.saturating_add(width) > self.capacity
-        {
+        let gate = ProposalGate {
+            depth: speculation.depth,
+            lanes: width,
+            position,
+            capacity: self.capacity,
+            aligned: position == self.history.len(),
+        };
+        if readout != OutputReadout::Logits || !gate.fills_lanes(Some(sampling)) {
             return Ok(None);
         }
         if self.program.batch_width() != width {
@@ -2365,7 +2280,7 @@ impl Speculation {
 /// token itself, so it doubles as the draft's catch-up and proposes `position + 1`.
 async fn propose(
     draft: &mut DeviceProgram,
-    sampler: &mut Sampler<'_>,
+    sampler: &mut SequenceSampler<'_>,
     proposed: &mut Vec<u32>,
     submitted: (u32, usize),
     previous: &[f32],
@@ -2373,8 +2288,8 @@ async fn propose(
 ) -> Result<Vec<u32>> {
     let mut proposals = Vec::new();
     let (mut token, start) = submitted;
-    sampler.sampling.validate()?;
-    let device_greedy = sampler.sampling.uses_plain_greedy() && draft.has_device_greedy();
+    sampler.sampling().validate()?;
+    let device_greedy = sampler.sampling().uses_plain_greedy() && draft.has_device_greedy();
     let mut hidden = if device_greedy {
         Vec::new()
     } else {

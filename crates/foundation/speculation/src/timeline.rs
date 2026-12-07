@@ -1,0 +1,94 @@
+//! A speculating sequence's sampling history, shared by its draft and its verification.
+use infer_core::{Error, Result};
+use infer_ir::Sampling;
+use infer_sampling::{SamplingHistory, SamplingWorkspace, sample_with_history};
+
+/// Where one speculating sequence's generated tokens start, and the scratch its host-side
+/// sampling reuses.
+///
+/// Repetition and presence penalties treat prompt and generated tokens differently, so a draft
+/// sampling its candidates and the verification sampling the target's choice must split the
+/// history at the same index. The first decode step anchors it.
+#[derive(Default)]
+pub struct Timeline {
+    generated_from: Option<usize>,
+    scratch: SamplingWorkspace,
+}
+
+impl Timeline {
+    /// Anchor the generated output at `position` unless an earlier decode step already did, and
+    /// return the anchor.
+    pub fn anchor(&mut self, position: usize) -> usize {
+        *self.generated_from.get_or_insert(position)
+    }
+
+    /// Start a new timeline: the next decode step anchors again. The scratch is kept.
+    pub const fn reset(&mut self) {
+        self.generated_from = None;
+    }
+
+    /// A sampler over `history`, split at the anchor.
+    ///
+    /// `request` seeds the deterministic draw.
+    /// # Errors
+    /// Returns an invariant error when no decode step anchored the timeline or the anchor lies
+    /// past `history`.
+    pub fn sampler<'a>(
+        &'a mut self,
+        sampling: &'a Sampling,
+        request: u64,
+        history: &'a [u32],
+    ) -> Result<SequenceSampler<'a>> {
+        let anchor = self
+            .generated_from
+            .ok_or_else(|| Error::invariant("speculative timeline has no generated anchor"))?;
+        let (prompt, generated) = history
+            .split_at_checked(anchor)
+            .ok_or_else(|| Error::invariant("speculative anchor past the committed history"))?;
+        Ok(SequenceSampler {
+            sampling,
+            request,
+            prompt,
+            generated,
+            scratch: &mut self.scratch,
+        })
+    }
+}
+
+/// Host-side token choice at one position of a speculating sequence; the engine output stage
+/// decides with the same rule, so a host-sampled candidate matches what it would emit.
+pub struct SequenceSampler<'a> {
+    sampling: &'a Sampling,
+    request: u64,
+    prompt: &'a [u32],
+    /// Committed output; tokens decided in the current step arrive as `pending`.
+    generated: &'a [u32],
+    scratch: &'a mut SamplingWorkspace,
+}
+
+impl SequenceSampler<'_> {
+    /// The sampling parameters this sampler applies.
+    #[must_use]
+    pub const fn sampling(&self) -> &Sampling {
+        self.sampling
+    }
+
+    /// Choose the token at sequence index `index` from `logits`, after the committed history and
+    /// the tokens `pending` in this step.
+    /// # Errors
+    /// Rejects invalid logits, history token IDs and sampling parameters.
+    pub fn pick(&mut self, logits: &[f32], index: usize, pending: &[u32]) -> Result<u32> {
+        sample_with_history(
+            logits,
+            self.sampling,
+            self.request,
+            index,
+            SamplingHistory {
+                prompt: self.prompt,
+                generated: self.generated,
+                pending,
+            },
+            self.scratch,
+        )
+    }
+}

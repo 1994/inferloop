@@ -5,6 +5,7 @@ members = [
     "crates/foundation/ir",
     "crates/foundation/spi",
     "crates/foundation/sampling",
+    "crates/foundation/speculation",
     "crates/backend/api",
     "crates/backend/kernel-api",
     "crates/backend/cuda-kernels",
@@ -44,6 +45,7 @@ default-members = [
     "crates/foundation/ir",
     "crates/foundation/spi",
     "crates/foundation/sampling",
+    "crates/foundation/speculation",
     "crates/backend/api",
     "crates/backend/kernel-api",
     "crates/backend/metal",
@@ -139,6 +141,7 @@ infer-format = { version = "=0.1.0", path = "crates/model/format" }
 infer-ir = { version = "=0.1.0", path = "crates/foundation/ir" }
 infer-spi = { version = "=0.1.0", path = "crates/foundation/spi" }
 infer-sampling = { version = "=0.1.0", path = "crates/foundation/sampling" }
+infer-speculation = { version = "=0.1.0", path = "crates/foundation/speculation" }
 
 # Device execution
 infer-gpu-api = { version = "=0.1.0", path = "crates/backend/api" }

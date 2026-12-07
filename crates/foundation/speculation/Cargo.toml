@@ -1,0 +1,22 @@
+[package]
+name = "infer-speculation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+infer-core.workspace = true
+infer-ir.workspace = true
+infer-sampling.workspace = true
+
+[[test]]
+name = "rules"
+path = "tests/rules.rs"
+
+[[test]]
+name = "decision"
+path = "tests/decision.rs"

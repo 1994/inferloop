@@ -155,6 +155,41 @@ ReplaySSM 的具体分层、两阶段范围和持久状态边界由 [Recurrent �
 **这一步的边界要说清楚**：执行 IR 的 `SpeculationPlan` 目前**没有生产者** ✗（方案已把它列为步骤③"provider
 迁移"的内容 ✓），所以本次是**把既有契约收紧** ✓，而不是新增无人使用的脚手架 ✓；生产端接入时不必再改类型 ✓。
 
+## 已实施：推测语义下沉到 `infer-speculation`（I1 步骤③第一批）
+
+**问题**：MTP 与 DFlash2 的"何时提议、提议几个、如何按目标选择接受前缀、采样时 prompt/generated 从哪里切分"
+全部写在 CUDA executor 里（`execution.rs` 的 `slot_decide`/`accept`/`Sampler`/`model_chains`、
+`drafting.rs` 的 `eligible` 与草稿采样）。新 backend 要支持推测就得把这些语义再抄一遍，抄错一处就会解出与
+CUDA 不同的 token。
+
+**落点**：新增基础 crate `crates/foundation/speculation`（`infer-speculation`，只依赖 core/ir/sampling）。
+不放进 `infer-workloads`，因为 backend 被 `layout.py` 禁止依赖 workloads，而这些规则正是 backend 每步要执行
+的；也不继续塞进 `infer-sampling`，因为它是 token 采样原语，推测协议（门控、时间线、判定、pool 策略）是另一
+份职责。原 `infer-sampling::speculative` 整体迁入，不保留重导出。
+
+| 契约 | 内容 | 取代的 CUDA 代码 |
+|---|---|---|
+| `ProposalGate::candidates` | 对齐、至少一个已提交 token、采样允许目标选择验证、深度/lane/剩余容量预算 | `drafting::eligible`、`slot_candidates` 与 `model_chains` 的三套条件 |
+| `ProposalGate::fills_lanes` | 固定宽度 verify 程序只在整条链放得下时推测 | 串行 `speculate` 的入口条件 |
+| `Timeline` / `SequenceSampler` | 首个 decode 步锚定 generated 起点；草稿采样与接受采样共用同一切分与 scratch | `Speculation`/`DraftState` 各自的 `prompt_len` + `scratch`，`Sampler` |
+| `decide` → `Verdict` | 提交 submitted token；按设备选择或主机采样取最长接受前缀；EOS 截断；设备选择只允许 plain greedy；`next_lane` 指明下一 token 的 logits 行 | `slot_decide` 的判定部分与 `accept` |
+| `DraftPooling`、`verify_draft` 等 | 原样迁入 | `infer-sampling::speculative` |
+
+backend 保留的只有设备事实与物理动作：草稿是否对齐（MTP 程序位置、DFlash2 ring 游标与 stale）、草稿/验证
+图的执行、`spec.replay` 重放与 `last_hidden`、KV/recurrent 的提交与回滚、DFlash2 特征摄入。
+
+**行为等价**：每处替换逐条对照原条件（例如 `eligible` 的 `position + 1 < capacity && depth > 0 && width > 1`
+就是预算非零）。唯一收紧是 DFlash2 在 `position == 0` 时不再提议；decode 步至少跟在一个 prompt token 之后，
+该情形不可达。纯主机逻辑，每序列每步一次，不触碰 graph、拷贝或同步。
+
+**否决的方案**：把 `propose → verify → decide → settle` 整步做成泛型驱动（backend 实现 trait）。现在只有 CUDA
+一个实现者，trait 只会把现有函数逐行改成方法调用；CUDA 的 pooled 路径还把多步草稿与 graph replay 交织在一起。
+触发条件：Metal 的串行推测落地、成为第二个实现者时，按两边共同的形状抽驱动。
+
+**新 backend 接入推测的剩余工作**：多 token verify 程序（k+1 行 logits，可选设备 argmax）、接受长度对应的状态
+提交（先 snapshot 即可）、草稿执行（MTP head 图由 provider 的 `draft_graph` 给出），以及非零
+`SpeculationCapability`。门控、采样切分与接受判定直接调用本 crate。
+
 ## 验证与提交的共同协议
 
 目标模型的验证结果定义权威接受前缀。backend 提交物理状态并返回 receipt；runtime 校验身份后，只提交一次逻辑结果，再交付输出。provider 不能自行把未验证的草稿写入公共前缀。
@@ -205,4 +240,4 @@ target prefix 的缓存身份包括 target 权重、精度、位置编码和 sta
 
 验收覆盖零候选、全接受、首 token 拒绝、中间拒绝、EOS、输出额度不足，以及 serial/pooled 切换、prefix 恢复、取消、超时、重复完成与 stale epoch。每个用例都检查输出和 target/draft/feature 的位置，而不只检查接受数量。
 
-现有 [verify_draft](../../../crates/foundation/sampling/src/speculative.rs) 可作为随机接受规则的 CPU 正确性参考；它目前不能直接证明 CUDA 或 DFlash2 已支持随机推测解码。第一阶段以现有 greedy MTP 的 token、状态和服务性能不回退为迁移标准；性能判断绑定按共同契约验收的 native MTP baseline ID，后续设备优化独立验收。
+现有 [verify_draft](../../../crates/foundation/speculation/src/rejection.rs) 可作为随机接受规则的 CPU 正确性参考；它目前不能直接证明 CUDA 或 DFlash2 已支持随机推测解码。第一阶段以现有 greedy MTP 的 token、状态和服务性能不回退为迁移标准；性能判断绑定按共同契约验收的 native MTP baseline ID，后续设备优化独立验收。

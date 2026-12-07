@@ -34,7 +34,7 @@ use crate::{
 use infer_core::{Error, Result, StateId};
 use infer_ir::{DeviceCapabilities, ExecutionProgram, ModelOutput, OutputReadout};
 use infer_model_input::MediaLayout;
-use infer_sampling::SamplingWorkspace;
+use infer_speculation::Timeline;
 use infer_state::cache::SnapshotScan;
 use std::collections::BTreeMap;
 use std::mem::{forget, replace, take};
@@ -131,26 +131,23 @@ struct Sequence {
 /// A sequence's `DFlash2` ring and the sampling state its acceptance needs.
 pub(super) struct DraftState {
     cursor: Cursor,
-    /// Index where generated tokens start, captured on the first decode step.
-    prompt_len: Option<usize>,
     /// The ring missed part of the timeline (a serial step or a restored prefix): the sequence
     /// decodes without proposals rather than drafting from a gap.
     stale: bool,
-    scratch: SamplingWorkspace,
+    timeline: Timeline,
 }
 impl DraftState {
     fn new(cursor: Cursor) -> Self {
         Self {
             cursor,
-            prompt_len: None,
             stale: false,
-            scratch: SamplingWorkspace::default(),
+            timeline: Timeline::default(),
         }
     }
     /// Start a new timeline in the same ring.
     const fn reset(&mut self) {
         self.cursor.context = 0;
-        self.prompt_len = None;
+        self.timeline.reset();
         self.stale = false;
     }
 }
@@ -174,27 +171,24 @@ pub(super) struct SlotLease {
 pub(super) struct Speculation {
     program: DeviceProgram,
     depth: usize,
-    /// Index where generated tokens start, captured on the first decode step.
-    prompt_len: Option<usize>,
+    timeline: Timeline,
     /// Target hidden of the most recently consumed token; the draft fuses the token before it.
     last_hidden: Vec<f32>,
-    scratch: SamplingWorkspace,
 }
 impl Speculation {
     pub(super) fn new(program: DeviceProgram, depth: usize) -> Self {
         Self {
             program,
             depth,
-            prompt_len: None,
+            timeline: Timeline::default(),
             last_hidden: Vec::new(),
-            scratch: SamplingWorkspace::default(),
         }
     }
     /// # Errors
     /// Rejects failed CUDA state resets.
     pub(super) fn reset(&mut self) -> Result<()> {
         self.program.reset()?;
-        self.prompt_len = None;
+        self.timeline.reset();
         self.last_hidden.clear();
         Ok(())
     }

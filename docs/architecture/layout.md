@@ -9,7 +9,8 @@
 | `crates/foundation/core` | `infer-core` | ID、错误、生命周期、arena、credit、事件与有界容器 |
 | `crates/foundation/ir` | `infer-ir` | 请求、模型、执行、设备能力、计划与共享输出 |
 | `crates/foundation/spi` | `infer-spi` | 推理核心扩展接口：backend、state、调度、模型、workload、资源、观测与约束 |
-| `crates/foundation/sampling` | `infer-sampling` | 确定性 token 采样与精确推测验证原语，由 workload、runtime 与各后端共用 |
+| `crates/foundation/sampling` | `infer-sampling` | 确定性 token 采样原语，由 workload、runtime 与各后端共用 |
+| `crates/foundation/speculation` | `infer-speculation` | 与设备无关的推测解码语义：提议门控与预算、序列采样时间线、验证接受判定、拒绝采样与草稿 pool 策略；各后端只实现草稿/验证执行与物理状态提交 |
 | `crates/backend/api` | `infer-gpu-api` | 设备描述、传输、批次槽协议与跨后端复用的 slot pool 准入/淘汰状态机 |
 | `crates/backend/kernel-api` | `infer-kernel-api` | 通用算子描述（含 attention）、kernel 注册与能力选择 |
 | `crates/backend/cuda-kernels` | `infer-cuda-kernels` | CUDA kernel 契约与实现：`tile`（cuTile）、`aot`（预编译 SASS）按算子族镜像，编译期二选一；非默认成员 |
@@ -39,7 +40,7 @@
 
 ## 依赖方向
 
-基础类型、IR、核心 SPI 与纯采样原语（`infer-sampling`）位于依赖底层；`infer-gpu-api` 承载跨后端复用的批次槽与 pool 准入/淘汰协议；模型编译、state、scheduler 与 workload 各自实现职责；服务层协议与持久化契约独立于 `infer-service-spi`。runtime 组合这些模块并通过 SPI 驱动 backend；frontdoor、agent、cli 位于入口层。
+基础类型、IR、核心 SPI 与纯采样原语（`infer-sampling`）与推测语义（`infer-speculation`）位于依赖底层；`infer-gpu-api` 承载跨后端复用的批次槽与 pool 准入/淘汰协议；模型编译、state、scheduler 与 workload 各自实现职责；服务层协议与持久化契约独立于 `infer-service-spi`。runtime 组合这些模块并通过 SPI 驱动 backend；frontdoor、agent、cli 位于入口层。
 
 门禁（`tools/check/layout.py`）强制保证：
 - `runtime` 不依赖具体后端或模型配方；
@@ -53,7 +54,7 @@
 
 平台层（`foundation/*` + `backend/{api,kernel-api}` + `engine/*`）承接调度、KV 逻辑生命周期、请求状态机、采样/推测验证与 slot pool 策略，新增后端或模型只需对接极薄的插件契约：
 
-- **新增后端（`crates/backend/<name>`）**：实现 `infer-spi::BackendProvider`（含精简后的 `StateReservation` 三方法接口）与 `infer-spi::KernelProvider`，复用 `infer-gpu-api`（批次槽与 pool 准入/淘汰）、`infer-kernel-api`（ABI 与 kernel 注册）和 `infer-sampling`（如需设备侧/草稿采样）；接上 `infer-backend-conformance` 共享一致性套件，在 `crates/service/cli/src/backend/` 注册选择入口。不碰 `scheduler`、`workloads`、`runtime`、`model/recipes` 或服务层。
+- **新增后端（`crates/backend/<name>`）**：实现 `infer-spi::BackendProvider`（含精简后的 `StateReservation` 三方法接口）与 `infer-spi::KernelProvider`，复用 `infer-gpu-api`（批次槽与 pool 准入/淘汰）、`infer-kernel-api`（ABI 与 kernel 注册）、`infer-sampling`（如需设备侧/草稿采样）和 `infer-speculation`（推测解码的门控、接受判定与采样时间线，后端只实现草稿/验证执行与状态提交）；接上 `infer-backend-conformance` 共享一致性套件，在 `crates/service/cli/src/backend/` 注册选择入口。不碰 `scheduler`、`workloads`、`runtime`、`model/recipes` 或服务层。
 - **新增模型（`crates/model/package/src/providers/<family>`）**：按系列组织，实现 `infer-spi::ModelProvider` + `infer-models::ModelFamily`（用正交 `ModelSpec::causal` / `ModelSpec::bidirectional` 自由组合 `LanguageModel` / `Embedding` / `Rank` / 多模态能力，GGUF/MLX 格式适配作为可选方法挂在同一家族上），在 `providers/registry.rs` 的 `builtin_families()` 注册这一处（如需全新拓扑则在 `crates/model/recipes` 补充纯 IR 配方）；多模态编码器图像预处理通过 `infer_model_input::vision::prepare_encoder_image` 等模型无关入口暴露，不修改 `frontdoor`、`runtime` 或 `scheduler`。完整接入流程见 [新增模型家族接入指南](../guides/adding-a-model.md)。
 
 - 队列与调度策略归 `scheduler`；runtime 的 `pipeline/scheduling` 只负责把请求、就绪视图和资源结果接到策略，不另建一套队列。
