@@ -82,13 +82,15 @@ MI2 审计（2026-12-07）——Metal 缺的 8 个算子能否用已有原语精
 
 | 编号 | 内容 | 使用者 | 验收 |
 |---|---|---|---|
-| X1 | **统一的 checkpoint 映射契约**：GGUF 与 MLX 适配器共用一套声明式规则（改名、逐元素变换、视图/切片、专家堆叠/拆分）；再提供标准 `mlx_lm` 布局的默认规则，新家族只需填一张小表，甚至不用写代码 | Qwen3.5 现有适配器、GGUF 适配器、下一个 MLX 家族 | Qwen3.5 MLX 改用规则表后输出不变；新增一个家族不写 Rust 代码 |
+| X1 | **声明式 MLX 布局**：`MlxLayout`（改名、norm 加 1、专家堆叠模块）取代每个家族手写的 `MlxArchitecture`；新家族填一张表，不写绑定代码。GGUF 适配器保留 trait，因为它们要从 metadata 合成 config，不是纯改名 | Qwen3.5、`qwen3_moe` | Qwen3.5 的改名和变换不变；`qwen3_moe` 只是一张表 |
 | X2 | **专家库视图**：把 GGUF（K6）已有的"堆叠专家库视图"接到 X1 上 | MoE 的 MLX 包 | 一个 MoE MLX tiny 包的 golden 通过 |
 | X3 | **量化编码补全**：2/3/5/6 bit 跨字打包 affine 与 mxfp4，作为平台层编码定义，语义和 CPU 参考写一次；Metal kernel 按位宽参数化 | mlx-community 常见包 | 各编码对照 CPU 参考；端到端对照 mlx-lm 输出 |
 | X4 | 即 MI1：算子覆盖门禁，暴露 Metal 缺口 | 每个新架构 | 同 MI1 |
 | X5 | **mlx-lm 性能对照**：同一台 Mac、同一 MLX 包，比较 decode TPOT、prefill 和 C4 吞吐 | 判断"重排成块复用 GGUF kernel"这条路是否够快 | 如果明显慢于 mlx-lm，就为 Metal 写原生 affine kernel |
 
 顺序：MI1 → X1 + X2 → X5 → 按 X5 的数据决定 X3 和 Metal kernel 的投入。
+
+进度：X1 + X2 由 `MlxLayout` 与 `bind_mlx_expert` 实现。`qwen3_moe` 布局的 Metal golden（`qwen-moe-tiny` 按 mlx_lm 重排、专家堆叠进 `switch_mlp`）与官方 hidden/logits 一致；4 bit affine 专家库的每个专家都绑定到自己的 codes/scales/biases 切片（`crates/model/package/tests/mlx.rs`）。
 
 ## 7. Kernel 语言规则（CUDA）
 

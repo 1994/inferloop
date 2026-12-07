@@ -5,7 +5,7 @@ mod generation;
 use crate::providers::family::ModelFamily;
 use crate::providers::spec::{BackboneGeometry, ModelSpec};
 use crate::storage::gguf::{GgufArchitecture, GgufProjector};
-use crate::storage::mlx::MlxArchitecture;
+use crate::storage::mlx::MlxLayout;
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{
     BackboneKind, FeedForward, HyperConnection, Mixer, Modality, ModelIr, PleNgram, Pooling,
@@ -445,9 +445,9 @@ impl ModelFamily for QwenProvider {
         const PROJECTORS: &[&dyn GgufProjector] = &[&gguf::QWEN3VL_MERGER];
         PROJECTORS
     }
-    fn mlx_architectures(&self) -> &'static [&'static dyn MlxArchitecture] {
-        const ADAPTERS: &[&dyn MlxArchitecture] = &[&mlx::QWEN35_MLX];
-        ADAPTERS
+    fn mlx_architectures(&self) -> &'static [&'static MlxLayout] {
+        const LAYOUTS: &[&MlxLayout] = &[&mlx::QWEN35_MLX, &mlx::QWEN3_MOE_MLX];
+        LAYOUTS
     }
 }
 

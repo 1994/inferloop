@@ -4,10 +4,10 @@
 //! Hugging Face Safetensors packages are handled directly by [`ModelProvider`]. Additional
 //! checkpoint containers (GGUF, MLX) are opt-in capabilities on [`ModelFamily`]: returning an
 //! adapter requires implementing that container's full contract (`GgufArchitecture`,
-//! `GgufProjector`, or `MlxArchitecture`), while hardware execution eligibility stays decoupled
+//! `GgufProjector`, or an `MlxLayout`), while hardware execution eligibility stays decoupled
 //! in `BackendProvider::formats`.
 use crate::storage::gguf::{GgufArchitecture, GgufProjector};
-use crate::storage::mlx::MlxArchitecture;
+use crate::storage::mlx::MlxLayout;
 use infer_spi::ModelProvider;
 
 /// Complete registration unit for one model architecture family.
@@ -26,11 +26,11 @@ pub trait ModelFamily: ModelProvider {
         &[]
     }
 
-    /// Optional MLX quantized checkpoint adapters (`model_type`) owned by this family.
+    /// Optional MLX checkpoint layouts (`model_type`) owned by this family.
     ///
     /// Declaring an MLX adapter enables metadata and tensor-layout mapping on all hosts; whether
     /// a device backend executes MLX checkpoints is still governed by `BackendProvider::formats`.
-    fn mlx_architectures(&self) -> &'static [&'static dyn MlxArchitecture] {
+    fn mlx_architectures(&self) -> &'static [&'static MlxLayout] {
         &[]
     }
 }

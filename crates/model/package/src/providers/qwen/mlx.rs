@@ -1,45 +1,29 @@
-//! How MLX stores Qwen3.5 checkpoints, transcribed from `mlx_lm.models.qwen3_5` `sanitize`.
-use crate::storage::mlx::MlxArchitecture;
-use crate::storage::transform::ValueTransform;
+//! How `mlx_lm` stores Qwen checkpoints, transcribed from the `sanitize` of each model module.
+use crate::storage::mlx::MlxLayout;
 
-/// Transformers nests the text backbone of multimodal Qwen3.5 here.
-const CANONICAL_TEXT: &str = "model.language_model.";
-/// MLX stores the same backbone here.
-const STORED_TEXT: &str = "language_model.model.";
-/// MLX stores every other top-level text tensor (the untied LM head) under this prefix.
-const STORED_ROOT: &str = "language_model.";
-/// Stored norms the MLX converter rewrote from `w` to `1 + w`, matched as `mlx_lm` matches them.
-const PLUS_ONE_NORMS: [&str; 5] = [
-    ".input_layernorm.weight",
-    ".post_attention_layernorm.weight",
-    "model.norm.weight",
-    ".q_norm.weight",
-    ".k_norm.weight",
-];
+/// `mlx_lm.models.qwen3_5`: the text backbone moves from `model.language_model.` to
+/// `language_model.model.`, every other top-level text tensor (the untied LM head) gains
+/// `language_model.`, and these norms are stored as `1 + w`.
+pub static QWEN35_MLX: MlxLayout = MlxLayout {
+    model_type: "qwen3_5",
+    renames: &[("model.language_model.", "language_model.model.")],
+    root: "language_model.",
+    plus_one_norms: &[
+        ".input_layernorm.weight",
+        ".post_attention_layernorm.weight",
+        "model.norm.weight",
+        ".q_norm.weight",
+        ".k_norm.weight",
+    ],
+    stacked_experts: None,
+};
 
-/// The Qwen3.5 (`qwen3_5`) MLX adapter.
-pub struct Qwen35Mlx;
-
-/// The registered instance.
-pub static QWEN35_MLX: Qwen35Mlx = Qwen35Mlx;
-
-impl MlxArchitecture for Qwen35Mlx {
-    fn model_type(&self) -> &'static str {
-        "qwen3_5"
-    }
-
-    fn stored_name(&self, canonical: &str) -> String {
-        canonical.strip_prefix(CANONICAL_TEXT).map_or_else(
-            || format!("{STORED_ROOT}{canonical}"),
-            |rest| format!("{STORED_TEXT}{rest}"),
-        )
-    }
-
-    fn transform(&self, stored: &str, rank: usize) -> ValueTransform {
-        if rank == 1 && PLUS_ONE_NORMS.iter().any(|suffix| stored.ends_with(suffix)) {
-            ValueTransform::PlusOne
-        } else {
-            ValueTransform::Identity
-        }
-    }
-}
+/// `mlx_lm.models.qwen3_moe`: Transformers names, with each layer's routed experts stacked into
+/// `mlp.switch_mlp.{gate,up,down}_proj` banks.
+pub static QWEN3_MOE_MLX: MlxLayout = MlxLayout {
+    model_type: "qwen3_moe",
+    renames: &[],
+    root: "",
+    plus_one_norms: &[],
+    stacked_experts: Some("switch_mlp"),
+};

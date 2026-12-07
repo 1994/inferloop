@@ -192,7 +192,7 @@ impl ModelRegistry {
         }
         let mut seen_mlx = BTreeSet::new();
         for adapter in family.mlx_architectures() {
-            let name = adapter.model_type();
+            let name = adapter.model_type;
             if !seen_mlx.insert(name) || self.mlx.contains(name) {
                 return Err(Error::invalid(format!(
                     "MLX architecture {name} is already registered"
