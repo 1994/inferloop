@@ -221,7 +221,8 @@ let quantized = QuantizedPackage::open_with(&registry, root, ModelId::ONE)?;
    cargo run -p infer-cli -- inspect-model --config path/to/config.json --index path/to/model.safetensors.index.json
    cargo run -p infer-cli -- inspect-package --package path/to/package
    ```
-4. **门禁与真机验收**：
+4. **算子覆盖**：模型尽量只用已有的 `TensorOp`，这样第一天就能在所有后端上正确运行（组合优先，见[降低新模型接入成本](../plans/engineering/model-integration.md)）。确实需要新算子时，必须同时提供 CPU 参考（`crates/testing/cpu/reference-ops`）；还没实现它的后端要登记在 `tools/check/coverage.py` 的 `UNSUPPORTED` 里。`python3 tools/check/coverage.py` 会打印每个后端的覆盖数，并拒绝未登记的缺口。
+5. **门禁与真机验收**：
    - 运行 `make check-tools` 与 `make check-rust`（更新 `tools/check/test-inventory.json`）；
    - 按 [模型执行](model-execution.md) 与 [硬件与模型调优指南](tuning-new-hardware-and-models.md) 完成 Metal / CUDA 真机数值与性能验收。
 
