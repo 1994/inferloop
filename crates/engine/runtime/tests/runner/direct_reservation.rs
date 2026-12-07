@@ -14,11 +14,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Holds at most one state; a second reservation is refused for capacity until the first is
-/// released. Releasing a state it never reserved is an error, as on CUDA.
+/// released. As on CUDA, releasing a state it never reserved is an error, and no resource command
+/// is accepted while a submitted step's completion is unconsumed.
 struct SoloBackend {
     inner: support::ProtocolBackend,
     live: usize,
     attempts: Arc<AtomicUsize>,
+    busy: bool,
+}
+impl SoloBackend {
+    fn idle(&self) -> Result<()> {
+        if self.busy {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "completion must be consumed first",
+            ));
+        }
+        Ok(())
+    }
 }
 impl BackendProvider for SoloBackend {
     type Ticket = <support::ProtocolBackend as BackendProvider>::Ticket;
@@ -42,6 +55,7 @@ impl BackendProvider for SoloBackend {
         state: StateId,
         request: infer_spi::StateReservation<'_>,
     ) -> Result<()> {
+        self.idle()?;
         self.attempts.fetch_add(1, Ordering::AcqRel);
         if self.live > 0 {
             return Err(Error::new(
@@ -57,6 +71,7 @@ impl BackendProvider for SoloBackend {
         self.inner.reset_state(state)
     }
     fn release_state(&mut self, state: StateId) -> Result<()> {
+        self.idle()?;
         self.inner.release_state(state)?;
         self.live -= 1;
         Ok(())
@@ -67,10 +82,17 @@ impl BackendProvider for SoloBackend {
         step: &StepPlan,
         tasks: Vec<ExecutionTask>,
     ) -> Result<Self::Ticket> {
-        self.inner.submit(program, step, tasks)
+        self.idle()?;
+        let ticket = self.inner.submit(program, step, tasks)?;
+        self.busy = true;
+        Ok(ticket)
     }
     fn poll(&mut self, ticket: &mut Self::Ticket) -> Result<Option<Vec<TaskOutput>>> {
-        self.inner.poll(ticket)
+        let outputs = self.inner.poll(ticket)?;
+        if outputs.is_some() {
+            self.busy = false;
+        }
+        Ok(outputs)
     }
 }
 
@@ -81,6 +103,7 @@ fn engine() -> Result<(Engine<SoloBackend>, Arc<AtomicUsize>)> {
         inner: support::ProtocolBackend::new(16, 8, &ir)?,
         live: 0,
         attempts: attempts.clone(),
+        busy: false,
     };
     let mut registry = KernelRegistry::default();
     registry.register(&support::DeclaredKernels)?;

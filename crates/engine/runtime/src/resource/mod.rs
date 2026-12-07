@@ -163,7 +163,14 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             .get_mut(id)
             .ok_or_else(|| Error::invariant("resource waiter lost"))?;
         if pending.ticket.is_none() {
+            // A direct backend settles commands on this thread and accepts none while a submitted
+            // step's completion is unconsumed; the retry waits for the idle point after the
+            // completion is polled (see `drive_owner`). An owner lane orders commands itself.
             if pending.retry_epoch == Some(self.resource_epoch) {
+                return Ok(None);
+            }
+            if self.inflight.is_some() && !self.backend.tracks_reservation_intent() {
+                self.resources_pending.hold_for_idle();
                 return Ok(None);
             }
             let record = self.host.requests.known(id)?;
