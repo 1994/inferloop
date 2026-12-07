@@ -7,8 +7,8 @@ its entry (a stale entry fails); adding an operator without a backend implementa
 it to the list in the same change, where review sees it.
 
 Backends declare support per `Operation` in their `KernelProvider` (`registry.rs`);
-`TensorOp::operation` maps IR operators onto those. CUDA builds only on Linux and Metal only on macOS, so no single host
-can compile both registries; this reads them as source instead.
+`TensorOp::operation` maps IR operators onto those. CUDA builds only on Linux and Metal only on
+macOS, so no single host can compile both registries; this reads them as source instead.
 """
 
 import re
