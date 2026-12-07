@@ -31,7 +31,7 @@ pub use storage::loader::{
     load_weights,
 };
 pub use storage::memory::{MemoryEstimate, memory_estimate};
-pub use storage::mlx::MlxArchitecture;
+pub use storage::mlx::MlxLayout;
 pub use storage::package::{ModelPackage, PackageManifest, WeightBinding, package_path};
 pub use storage::ple::{PleDeviceFormat, PleHostTable, PleShardSlice};
 pub use storage::quantized::{

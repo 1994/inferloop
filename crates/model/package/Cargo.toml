@@ -13,6 +13,10 @@ path = "tests/loader.rs"
 name = "package"
 path = "tests/package.rs"
 
+[[test]]
+name = "mlx"
+path = "tests/mlx.rs"
+
 [lints]
 workspace = true
 

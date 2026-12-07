@@ -6,11 +6,14 @@ use infer_kernel_api::KernelRegistry;
 use infer_model_recipes::decoder::lower;
 use infer_models::{ModelPackage, QuantizedPackage};
 use infer_spi::{BackendProvider, StateReservation};
+use std::collections::BTreeMap;
+use std::env::temp_dir;
 use std::error::Error;
-use std::fs::read;
+use std::fs::{copy, create_dir_all, read, remove_dir_all, write};
+use std::process::id as process_id;
 use std::result::Result;
 use std::thread::sleep;
-use std::{path::Path, time::Duration, time::Instant};
+use std::{path::Path, path::PathBuf, time::Duration, time::Instant};
 
 #[test]
 fn actual_metal_gpu_matches_official_layer_hidden_logits_for_both_hybrid_configs() {
@@ -179,4 +182,113 @@ fn actual_metal_gpu_matches_official_hidden_logits_for_moe_configs() {
         backend.release_state(state).unwrap();
         assert_eq!(backend.inspect().allocated_bytes, 0);
     }
+}
+
+/// `examples/{name}` rewritten the way `mlx_lm` stores `qwen3_moe`: each layer's routed experts
+/// stacked into `mlp.switch_mlp.{projection}` banks `[experts, rows, columns]`, and a
+/// `quantization` entry the tiny projections are too narrow for (MLX then keeps them as floats).
+fn mlx_layout(name: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../examples")
+        .join(name);
+    let bytes = read(source.join("model.safetensors"))?;
+    let header_len = usize::try_from(u64::from_le_bytes(bytes[..8].try_into()?))?;
+    let header: BTreeMap<String, serde_json::Value> =
+        serde_json::from_slice(&bytes[8..8 + header_len])?;
+    let data = &bytes[8 + header_len..];
+    let span = |entry: &serde_json::Value| -> Result<&[u8], Box<dyn Error>> {
+        let offsets: [usize; 2] = serde_json::from_value(entry["data_offsets"].clone())?;
+        Ok(&data[offsets[0]..offsets[1]])
+    };
+    let mut tensors: BTreeMap<String, (String, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+    for (tensor, entry) in header.iter().filter(|(key, _)| *key != "__metadata__") {
+        let dtype: String = serde_json::from_value(entry["dtype"].clone())?;
+        let shape: Vec<usize> = serde_json::from_value(entry["shape"].clone())?;
+        let Some((prefix, rest)) = tensor.split_once(".mlp.experts.") else {
+            tensors.insert(tensor.clone(), (dtype, shape, span(entry)?.to_vec()));
+            continue;
+        };
+        let (expert, projection) = rest.split_once('.').ok_or("expert tensor name")?;
+        let expert: usize = expert.parse()?;
+        let bank = format!("{prefix}.mlp.switch_mlp.{projection}");
+        let stacked = tensors.entry(bank).or_insert_with(|| {
+            let mut bank_shape = vec![0];
+            bank_shape.extend(&shape);
+            (dtype.clone(), bank_shape, Vec::new())
+        });
+        if stacked.1[0] != expert {
+            return Err(format!("{tensor}: experts must be read in order").into());
+        }
+        stacked.1[0] += 1;
+        stacked.2.extend_from_slice(span(entry)?);
+    }
+    let mut layout = BTreeMap::new();
+    let mut payload = Vec::new();
+    for (tensor, (dtype, shape, values)) in tensors {
+        let start = payload.len();
+        payload.extend(values);
+        layout.insert(
+            tensor,
+            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, payload.len()]}),
+        );
+    }
+    let mut encoded = serde_json::to_vec(&layout)?;
+    while !encoded.len().is_multiple_of(8) {
+        encoded.push(b' ');
+    }
+    let root = temp_dir().join(format!("infer-mlx-{name}-{}", process_id()));
+    create_dir_all(&root)?;
+    let mut file = (encoded.len() as u64).to_le_bytes().to_vec();
+    file.extend(encoded);
+    file.extend(payload);
+    write(root.join("model.safetensors"), file)?;
+    let mut config: serde_json::Value = serde_json::from_slice(&read(source.join("config.json"))?)?;
+    config["quantization"] = serde_json::json!({"group_size": 32, "bits": 4});
+    write(root.join("config.json"), serde_json::to_vec(&config)?)?;
+    copy(source.join("tokenizer.json"), root.join("tokenizer.json"))?;
+    Ok(root)
+}
+
+#[test]
+fn actual_metal_gpu_matches_official_hidden_logits_for_an_mlx_stacked_moe() {
+    if !MetalBackend::available() {
+        eprintln!("No Metal device; GPU test skipped");
+        return;
+    }
+    let name = "qwen-moe-tiny";
+    let root = mlx_layout(name).unwrap();
+    let golden: serde_json::Value = serde_json::from_slice(
+        &read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../examples")
+                .join(name)
+                .join("golden.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut package = QuantizedPackage::open(&root, ModelId::new(1).unwrap()).unwrap();
+    let mut backend = MetalBackend::from_quantized(&mut package, MetalConfig::default()).unwrap();
+    let model = backend.model().clone();
+    let mut registry = KernelRegistry::default();
+    registry.register(&MetalKernels).unwrap();
+    let program = infer_compiler::compile(
+        ProgramId::new(1).unwrap(),
+        infer_compiler::lower(&model, lower(&model).unwrap(), PrecisionPlan::f32()).unwrap(),
+        &registry,
+        &backend.capabilities(),
+        1 << 20,
+    )
+    .unwrap();
+    let state = StateId::new(1).unwrap();
+    backend
+        .reserve_state(state, StateReservation::new(32))
+        .unwrap();
+    let prefixes = golden["prefixes"].as_array().unwrap();
+    assert!(!prefixes.is_empty(), "{name} golden has no prefixes");
+    for prefix in prefixes {
+        check_prefix(&mut backend, &program, &model, state, prefix, name).unwrap();
+    }
+    backend.release_state(state).unwrap();
+    remove_dir_all(root).unwrap();
 }

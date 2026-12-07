@@ -172,16 +172,25 @@ impl ModelFamily for AcmeProvider {
         PROJECTORS
     }
 
-    fn mlx_architectures(&self) -> &'static [&'static dyn MlxArchitecture] {
-        const ADAPTERS: &[&dyn MlxArchitecture] = &[&mlx::ACME_MLX];
-        ADAPTERS
+    fn mlx_architectures(&self) -> &'static [&'static MlxLayout] {
+        const LAYOUTS: &[&MlxLayout] = &[&mlx::ACME_MLX];
+        LAYOUTS
     }
 }
+
+// MLX 布局是数据，不写代码：照抄 `mlx_lm.models.<model_type>` 的 `sanitize`。
+pub static ACME_MLX: MlxLayout = MlxLayout {
+    model_type: "acme",
+    renames: &[],                        // 规范名前缀 → 存储名前缀，第一条命中生效
+    root: "",                            // 没有命中任何改名时加的前缀
+    plus_one_norms: &[],                 // 转换器存成 `1 + w` 的一维 norm 的后缀
+    stacked_experts: Some("switch_mlp"), // mlx_lm 把路由专家堆叠到的模块；不堆叠时为 None
+};
 ```
 
 - 声明支持 GGUF 时，编译器强制完整实现 `GgufArchitecture`（`name` / `config` / `tensor` / `validate`）；
-- 声明支持 MLX 时，编译器强制完整实现 `MlxArchitecture`（`model_type` / `stored_name` / `transform`）；
-- 平台兼容性由后端的 `BackendProvider::formats()` 独立门控：例如 CUDA 未声明 `CheckpointFormat::Mlx`，即使家族挂了 `MlxArchitecture`，在 CUDA 上打开 MLX 包也会在加载前显式返回 `Unsupported`，无需给模型层写平台条件编译。
+- 声明支持 MLX 时，填一个 `MlxLayout`：改名、norm 加 1、专家堆叠都是数据。堆叠的专家库（data、scales、biases）由平台按专家切成视图绑定，家族不写绑定代码；
+- 平台兼容性由后端的 `BackendProvider::formats()` 独立门控：例如 CUDA 未声明 `CheckpointFormat::Mlx`，即使家族声明了 `MlxLayout`，在 CUDA 上打开 MLX 包也会在加载前显式返回 `Unsupported`，无需给模型层写平台条件编译。
 
 ---
 

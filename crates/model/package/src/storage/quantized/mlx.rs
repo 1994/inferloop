@@ -1,6 +1,6 @@
 //! Binding an MLX checkpoint's tensors through its family adapter.
 use super::{DeviceWeight, QuantizedPackage, WeightSource, WeightView};
-use crate::storage::mlx::{MlxArchitecture, MlxQuantization};
+use crate::storage::mlx::{MlxLayout, MlxQuantization};
 use crate::storage::transform::ValueTransform;
 use crate::{TensorDtype, convert_float_bytes};
 use infer_core::{Error, Result};
@@ -14,7 +14,7 @@ impl QuantizedPackage {
     /// Bind every graph weight from its MLX-stored tensor.
     pub(super) fn bind_mlx(
         &mut self,
-        adapter: &dyn MlxArchitecture,
+        adapter: &MlxLayout,
         quantization: &MlxQuantization,
     ) -> Result<()> {
         let anchor = self.provider.anchor_slot();
@@ -39,8 +39,14 @@ impl QuantizedPackage {
             })
             .collect();
         for (slot, shape) in slots {
-            let stored = adapter.stored_name(&self.provider.weight_source(&slot, prefix));
-            let weight = self.bind_mlx_tensor(adapter, quantization, &stored, &shape)?;
+            let canonical = self.provider.weight_source(&slot, prefix);
+            let stored = adapter.stored_name(&canonical);
+            let weight = match adapter.expert_bank(&canonical) {
+                Some((bank, expert)) if !self.tensor_map.contains_key(&stored) => {
+                    self.bind_mlx_expert(quantization, &adapter.stored_name(&bank), expert, &shape)?
+                }
+                _ => self.bind_mlx_tensor(adapter, quantization, &stored, &shape)?,
+            };
             weights.insert(slot, weight);
         }
         self.weights = weights;
@@ -49,7 +55,7 @@ impl QuantizedPackage {
 
     fn bind_mlx_tensor(
         &mut self,
-        adapter: &dyn MlxArchitecture,
+        adapter: &MlxLayout,
         quantization: &MlxQuantization,
         stored: &str,
         shape: &[usize],
@@ -140,6 +146,61 @@ impl QuantizedPackage {
             data,
             scales,
             biases,
+            format,
+        })
+    }
+}
+
+impl QuantizedPackage {
+    /// Expert `expert` of a stacked `[experts, rows, ...]` bank `stored`, as views of its codes,
+    /// scales and biases when the bank is quantized, or of its values when it is not. The
+    /// converter applies no value change to expert projections.
+    fn bind_mlx_expert(
+        &self,
+        quantization: &MlxQuantization,
+        stored: &str,
+        expert: usize,
+        shape: &[usize],
+    ) -> Result<DeviceWeight> {
+        let [rows, columns] = shape else {
+            return Err(Error::invalid(format!(
+                "{stored}: MLX expert weight must be a matrix"
+            )));
+        };
+        let module = stored.strip_suffix(".weight").unwrap_or(stored);
+        let data = self.source(stored)?;
+        if !self.tensor_map.contains_key(&format!("{module}.scales")) {
+            if !data.dtype.is_host_float() {
+                return Err(Error::invalid(format!(
+                    "{stored}: MLX expert bank dtype {:?}",
+                    data.dtype
+                )));
+            }
+            return Ok(DeviceWeight::Float {
+                data: Self::expert_view(data, expert, 0, *rows, *rows, *columns)?,
+            });
+        }
+        let format = quantization.format(module);
+        let group = format.group() as usize;
+        let per_word = format.codes_per_word() as usize;
+        if !columns.is_multiple_of(group) || data.dtype != TensorDtype::U32 {
+            return Err(Error::invalid(format!(
+                "{module}: MLX {} expert bank does not match the graph shape {shape:?}",
+                format.label()
+            )));
+        }
+        let scales = self.source(&format!("{module}.scales"))?;
+        let biases = self.source(&format!("{module}.biases"))?;
+        if !scales.dtype.is_host_float() || scales.dtype != biases.dtype {
+            return Err(Error::invalid(format!(
+                "{module}: MLX expert scales and biases must share a float dtype"
+            )));
+        }
+        let groups = columns / group;
+        Ok(DeviceWeight::MlxAffine {
+            data: Self::expert_view(data, expert, 0, *rows, *rows, columns / per_word)?,
+            scales: Self::expert_view(scales, expert, 0, *rows, *rows, groups)?,
+            biases: Self::expert_view(biases, expert, 0, *rows, *rows, groups)?,
             format,
         })
     }

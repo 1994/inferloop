@@ -5,7 +5,7 @@ use infer_ir::{
     Rotary, StateKind, TensorStorage, ValueHeadOrder,
 };
 use infer_models::{
-    BackboneGeometry, MlxArchitecture, ModelFamily, ModelRegistry, ModelSpec, ValueTransform,
+    BackboneGeometry, MlxLayout, ModelFamily, ModelRegistry, ModelSpec, ValueTransform,
     default_registry,
 };
 use infer_spi::{
@@ -229,25 +229,20 @@ fn builtin_registry_registers_every_family_without_conflicts() -> Result<()> {
     assert!(registry.gguf().projector("qwen3vl_merger").is_ok());
     assert!(registry.gguf().projector("gemma4v").is_ok());
     assert!(registry.mlx().architecture("qwen3_5").is_ok());
+    assert!(registry.mlx().architecture("qwen3_moe").is_ok());
     assert!(registry.mlx().architecture("unknown-mlx").is_err());
     Ok(())
 }
 
 #[test]
 fn register_family_installs_formats_atomically_and_rolls_back_on_conflict() -> Result<()> {
-    struct CustomMlx;
-    impl MlxArchitecture for CustomMlx {
-        fn model_type(&self) -> &'static str {
-            "custom_family"
-        }
-        fn stored_name(&self, canonical: &str) -> String {
-            canonical.to_owned()
-        }
-        fn transform(&self, _stored: &str, _rank: usize) -> ValueTransform {
-            ValueTransform::Identity
-        }
-    }
-    static CUSTOM_MLX: CustomMlx = CustomMlx;
+    static CUSTOM_MLX: MlxLayout = MlxLayout {
+        model_type: "custom_family",
+        renames: &[],
+        root: "",
+        plus_one_norms: &[],
+        stacked_experts: None,
+    };
 
     struct CustomFamily {
         name: &'static str,
@@ -279,9 +274,9 @@ fn register_family_installs_formats_atomically_and_rolls_back_on_conflict() -> R
         }
     }
     impl ModelFamily for CustomFamily {
-        fn mlx_architectures(&self) -> &'static [&'static dyn MlxArchitecture] {
-            const ADAPTERS: &[&dyn MlxArchitecture] = &[&CUSTOM_MLX];
-            ADAPTERS
+        fn mlx_architectures(&self) -> &'static [&'static MlxLayout] {
+            const LAYOUTS: &[&MlxLayout] = &[&CUSTOM_MLX];
+            LAYOUTS
         }
     }
 
@@ -301,5 +296,44 @@ fn register_family_installs_formats_atomically_and_rolls_back_on_conflict() -> R
     assert!(conflict.is_err());
     assert_eq!(registry.providers().len(), before);
     assert!(registry.resolve(br#"{"model_type":"custom_b"}"#).is_err());
+    Ok(())
+}
+
+#[test]
+fn mlx_layouts_rename_restore_norms_and_locate_stacked_experts() -> Result<()> {
+    let registry = ModelRegistry::builtin();
+    let qwen35 = registry.mlx().architecture("qwen3_5")?;
+    assert_eq!(
+        qwen35.stored_name("model.language_model.layers.0.mlp.up_proj.weight"),
+        "language_model.model.layers.0.mlp.up_proj.weight"
+    );
+    assert_eq!(
+        qwen35.stored_name("lm_head.weight"),
+        "language_model.lm_head.weight"
+    );
+    assert_eq!(
+        qwen35.transform("language_model.model.layers.3.input_layernorm.weight", 1),
+        ValueTransform::PlusOne
+    );
+    assert_eq!(
+        qwen35.transform("language_model.model.layers.3.input_layernorm.weight", 2),
+        ValueTransform::Identity
+    );
+    assert_eq!(
+        qwen35.expert_bank("model.language_model.layers.0.mlp.experts.3.up_proj.weight"),
+        None
+    );
+
+    let moe = registry.mlx().architecture("qwen3_moe")?;
+    let canonical = "model.layers.1.mlp.experts.3.down_proj.weight";
+    assert_eq!(moe.stored_name(canonical), canonical);
+    assert_eq!(
+        moe.expert_bank(canonical),
+        Some((
+            "model.layers.1.mlp.switch_mlp.down_proj.weight".to_owned(),
+            3
+        ))
+    );
+    assert_eq!(moe.expert_bank("model.layers.1.mlp.gate.weight"), None);
     Ok(())
 }

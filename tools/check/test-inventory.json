@@ -88,7 +88,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 7,
-      "tests": 22
+      "tests": 23
     },
     "observe": {
       "benches": 0,
@@ -100,7 +100,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 87,
-      "tests": 79
+      "tests": 81
     },
     "quality": {
       "benches": 0,
@@ -351,11 +351,11 @@
     }
   ],
   "totals": {
-    "all": 1571,
+    "all": 1574,
     "benches": 0,
     "src": 1182,
     "src_inline": 0,
     "src_near": 1182,
-    "tests": 389
+    "tests": 392
   }
 }
