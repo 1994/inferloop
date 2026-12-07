@@ -805,6 +805,41 @@ fn upload_nvfp4_bank(
     })
 }
 
+fn verify_nvfp4_fused_outputs(
+    device: &CudaDevice,
+    shape: (usize, usize, usize, usize, usize),
+    banks: (&[f64], &[f64]),
+    host: (&[f32], &[f32], &[f32]),
+    outputs: (&Tensor<f32>, &Tensor<f32>, &Tensor<f32>),
+) -> Result<()> {
+    let (_, _, _, _, input) = shape;
+    let (x, rx, routes) = host;
+    let (out_swiglu, out_combine, out_combine_grouped) = outputs;
+    let (_, _, exp_combine) = grouped_int_reference(shape, banks, host);
+    let to_f16 = |v: &f32| f16::from_f32(*v).to_f32();
+    let (x_f16, rx_f16): (Vec<f32>, Vec<f32>) = (
+        x.iter().map(to_f16).collect(),
+        rx.iter().map(to_f16).collect(),
+    );
+    let (_, exp_grouped_swiglu, exp_grouped_combine) =
+        grouped_int_reference(shape, banks, (&x_f16, &rx_f16, routes));
+    check_close(
+        &format!("nvfp4_swiglu_k{input}"),
+        &device.read_borrowed(out_swiglu)?,
+        &exp_grouped_swiglu,
+    )?;
+    check_close(
+        &format!("nvfp4_down_combine_k{input}"),
+        &device.read_borrowed(out_combine)?,
+        &exp_combine,
+    )?;
+    check_close(
+        &format!("nvfp4_grouped_down_combine_k{input}"),
+        &device.read_borrowed(out_combine_grouped)?,
+        &exp_grouped_combine,
+    )
+}
+
 fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
     let kernels = device.kernels();
     let (experts, active, rows, tokens) = (8, 4, 32, 3);
@@ -886,35 +921,12 @@ fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
         .launch()
         .sync_on(device.stream())
         .map_err(device_error)?;
-    let (_, _, exp_combine) = grouped_int_reference(
+    verify_nvfp4_fused_outputs(
+        device,
         (experts, active, rows, tokens, input),
         (&gate_bank.reference, &up_bank.reference),
         (&x, &rx, &routes),
-    );
-    let to_f16 = |v: &f32| f16::from_f32(*v).to_f32();
-    let (x_f16, rx_f16): (Vec<f32>, Vec<f32>) = (
-        x.iter().map(to_f16).collect(),
-        rx.iter().map(to_f16).collect(),
-    );
-    let (_, exp_grouped_swiglu, exp_grouped_combine) = grouped_int_reference(
-        (experts, active, rows, tokens, input),
-        (&gate_bank.reference, &up_bank.reference),
-        (&x_f16, &rx_f16, &routes),
-    );
-    check_close(
-        &format!("nvfp4_swiglu_k{input}"),
-        &device.read_borrowed(&out_swiglu)?,
-        &exp_grouped_swiglu,
-    )?;
-    check_close(
-        &format!("nvfp4_down_combine_k{input}"),
-        &device.read_borrowed(&out_combine)?,
-        &exp_combine,
-    )?;
-    check_close(
-        &format!("nvfp4_grouped_down_combine_k{input}"),
-        &device.read_borrowed(&out_combine_grouped)?,
-        &exp_grouped_combine,
+        (&out_swiglu, &out_combine, &out_combine_grouped),
     )
 }
 
