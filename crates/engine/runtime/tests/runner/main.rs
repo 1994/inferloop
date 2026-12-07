@@ -1450,3 +1450,118 @@ fn threaded_media_request_uses_the_media_quote_command() -> Result<()> {
     );
     Ok(())
 }
+
+struct DeviceTokenBackend {
+    inner: ProtocolBackend,
+    token: u32,
+}
+impl BackendProvider for DeviceTokenBackend {
+    type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
+    fn identity(&self) -> &str {
+        self.inner.identity()
+    }
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.inner.capabilities()
+    }
+    fn formats(&self) -> infer_ir::BackendFormats {
+        self.inner.formats()
+    }
+    fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
+        self.inner.validate_program(model, program)
+    }
+    fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
+        self.inner.execution_graph(model)
+    }
+    fn reserve_state(
+        &mut self,
+        state: StateId,
+        request: infer_spi::StateReservation<'_>,
+    ) -> Result<()> {
+        self.inner.reserve_state(state, request)
+    }
+    fn reset_state(&mut self, state: StateId) -> Result<()> {
+        self.inner.reset_state(state)
+    }
+    fn release_state(&mut self, state: StateId) -> Result<()> {
+        self.inner.release_state(state)
+    }
+    fn submit(
+        &mut self,
+        program: &ExecutionProgram,
+        step: &StepPlan,
+        tasks: Vec<ExecutionTask>,
+    ) -> Result<Self::Ticket> {
+        self.inner.submit(program, step, tasks)
+    }
+    fn poll(&mut self, ticket: &mut Self::Ticket) -> Result<Option<Vec<TaskOutput>>> {
+        let Some(mut outputs) = self.inner.poll(ticket)? else {
+            return Ok(None);
+        };
+        for item in &mut outputs {
+            item.output.next_token = Some(self.token);
+            item.output.logits.clear();
+            item.output.hidden.clear();
+        }
+        Ok(Some(outputs))
+    }
+}
+
+#[test]
+fn device_token_commits_inline_and_dispatches_next_step_same_tick() -> Result<()> {
+    let ir = support::model(ModelId::ONE);
+    let mut kernels = KernelRegistry::default();
+    kernels.register(&support::DeclaredKernels)?;
+    let backend = DeviceTokenBackend {
+        inner: ProtocolBackend::new(16, 8, &ir)?,
+        token: 1,
+    };
+    let mut engine = Engine::new(
+        backend,
+        ir,
+        PrecisionPlan::f32(),
+        &kernels,
+        RuntimeConfig::default(),
+    )?
+    .into_threaded(4, Duration::from_secs(5))?;
+    let mut req = request(20)?;
+    req.workload = infer_ir::Workload::Generate { max_new_tokens: 3 };
+    let prepared = engine.request_preparer()?.prepare(req)?;
+    let mut quote = engine.admission_quote(&prepared)?;
+    let bytes = poll_quote(&mut quote)?;
+    engine.submit_quoted_with_trace(prepared, bytes, None)?;
+    let mut tokens = Vec::new();
+    let mut saw_same_tick_redispatch = false;
+    let limit = Instant::now() + Duration::from_secs(3);
+    while !engine.is_idle() {
+        let out = engine.tick(engine.now_us() + 1)?;
+        let produced = out
+            .iter()
+            .filter(|item| matches!(item, infer_runtime::EngineOutput::Token { .. }))
+            .count();
+        if produced > 0 {
+            for item in out {
+                if let infer_runtime::EngineOutput::Token { token, .. } = item {
+                    tokens.push(token);
+                }
+            }
+            let snap = engine.inspect();
+            assert_eq!(
+                snap.output_batches, 0,
+                "GPU-decided greedy token should commit inline without queuing OutputWorker"
+            );
+            if tokens.len() < 3 && engine.has_inflight() {
+                saw_same_tick_redispatch = true;
+            }
+        }
+        if Instant::now() >= limit {
+            return Err(Error::invariant("device-token request did not drain"));
+        }
+        sleep(Duration::from_millis(1));
+    }
+    assert_eq!(tokens, vec![1, 1, 1]);
+    assert!(
+        saw_same_tick_redispatch,
+        "next decode step should dispatch in the same tick after inline device-token commit"
+    );
+    Ok(())
+}

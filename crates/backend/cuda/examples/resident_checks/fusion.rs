@@ -131,5 +131,6 @@ fn weights(device: &CudaDevice, d: usize, id: TensorId) -> Result<ProgramWeights
         rope_axes: BTreeMap::new(),
         embeddings: BTreeMap::from([(id, device.runtime().upload(embedding)?)]),
         ple_staging: None,
+        exact_lm_head: None,
     })
 }

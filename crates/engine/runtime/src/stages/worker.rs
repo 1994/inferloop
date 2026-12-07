@@ -13,6 +13,9 @@ use std::{
 
 #[cfg(test)]
 mod tests;
+/// Number of concurrent CPU output completion leases.
+const OUTPUT_LEASES: usize = 2;
+
 type Wake = Arc<dyn Fn() + Send + Sync>;
 struct Shared {
     used: AtomicUsize,
@@ -96,9 +99,11 @@ impl Drop for OutputCredit {
             }
             reply.state.store(0, Ordering::Relaxed);
         }
-        self.lease.shared.used.fetch_sub(1, Ordering::AcqRel);
+        let previous = self.lease.shared.used.fetch_sub(1, Ordering::AcqRel);
         self.lease.leased.store(false, Ordering::Release);
-        self.lease.shared.notify();
+        if previous >= OUTPUT_LEASES {
+            self.lease.shared.notify();
+        }
     }
 }
 pub struct OutputTicket {

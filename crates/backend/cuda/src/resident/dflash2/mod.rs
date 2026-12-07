@@ -17,8 +17,9 @@ mod weights;
 use infer_cuda_kernels::contract::{
     Buffer, DRAFT_KEY_TILE as KEY_TILE, DRAFT_ROW_TILE as ROW_TILE, DenseSegment, Draft,
     DraftAddNorm, DraftAttention, DraftConv, DraftNorm, DraftProjection, DraftRingStore, DraftRope,
-    DraftSplit, DraftTop, DraftWalk, MAX_DENSE_SEGMENT_ROWS, Projection, Recording, RowsKernel,
-    RowsPlan, SegmentWeight,
+    DraftSplit, DraftTop, DraftWalk, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS,
+    LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS, Projection, Recording, RowsKernel, RowsPlan,
+    SegmentWeight,
 };
 use infer_cuda_kernels::kernels as tile_kernels;
 use infer_cuda_kernels::runtime::{Allocation, Graph};
@@ -42,6 +43,26 @@ use weights::Geometry;
 const CHANNEL_TILE: usize = 512;
 /// Vocabulary entries one top-k block reduces.
 const TOP_BLOCK: usize = 2048;
+/// Vocabulary tile width of one fused INT8 top-k block (`m16n8k16`).
+const EXACT_TOPK_ROW_TILE: usize = 16;
+
+/// Partial candidate ID buffer length for fused INT8 `lm_head` top-k, when applicable.
+pub(super) fn exact_topk_id_elements(
+    rows: usize,
+    vocabulary: usize,
+    top_k: usize,
+) -> Option<usize> {
+    if !(1..=LMHEAD_MAX_BATCH_ROWS).contains(&rows) || !(1..=LMHEAD_MAX_TOPK).contains(&top_k) {
+        return None;
+    }
+    let blocks = LMHEAD_TOP_BLOCKS.min(vocabulary.div_ceil(EXACT_TOPK_ROW_TILE));
+    let partials = rows.checked_mul(blocks)?.checked_mul(top_k)?;
+    let stats = rows.checked_mul(2)?;
+    if rows.checked_mul(vocabulary)? < stats.checked_add(partials)? {
+        return None;
+    }
+    Some(partials)
+}
 /// Prompt features one ingestion replay consumes.
 const PROMPT_ROWS: usize = 256;
 /// Output width ceiling for deterministic BF16 MMA Split-K scratch in draft graphs (`8 * rows * 4096`).
@@ -170,6 +191,8 @@ struct ProposeBuffers {
     partials: Partials,
     /// Deterministic Split-K partials for narrow BF16 MMA projections when `rows <= 16`.
     mma_scratch: Option<Allocation<f32>>,
+    /// Partial candidate IDs for fused INT8 `lm_head` top-k when `rows <= 8` and `top_k <= 16`.
+    exact_topk_ids: Option<Allocation<i32>>,
 }
 
 struct Propose {
@@ -640,6 +663,11 @@ impl ProposeBuffers {
                 Some(f(&[rows, DRAFT_MMA_SPLIT_SCRATCH_WIDTH])?)
             } else {
                 None
+            },
+            exact_topk_ids: match exact_topk_id_elements(rows, geometry.vocabulary, geometry.top_k)
+            {
+                Some(len) => Some(zeros::<i32>(device, &[len])?),
+                None => None,
             },
         })
     }
@@ -1226,34 +1254,70 @@ fn record_candidates(r: &Recorder<'_>, weights: &DraftWeights, w: &ProposeBuffer
     let logits = buffer(&w.logits)?;
     let selector = buffer(&w.selector)?;
     let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
-    let fused_head_selector = try_record_dense_group(
-        r,
-        normed,
-        &[(&weights.head, logits), (&weights.selector, selector)],
-        rows,
-        scratch,
-    )?;
-    if !fused_head_selector {
-        record_gemm(r, &weights.head, normed, logits, (rows, hidden))?;
-    }
-    r.draft
-        .top_candidates(
-            r.recording,
-            DraftTop {
-                partial_values: buffer(&w.partial_values)?,
-                partial_ids: buffer(&w.partial_ids)?,
-                unary: buffer(&w.unary)?,
-                candidates: buffer(&w.candidates)?,
-                logits,
-                rows,
-                vocabulary: g.vocabulary,
-                top_block: TOP_BLOCK,
-                top_k: g.top_k,
-            },
-        )
-        .map_err(error)?;
-    if !fused_head_selector {
-        record_gemm(r, &weights.selector, normed, selector, (rows, hidden))?;
+    let fused_int8_topk = if let (Some(index), Some(exact_ids)) =
+        (&weights.exact_head, &w.exact_topk_ids)
+        && index.vocab == g.vocabulary
+        && index.columns == hidden
+    {
+        let stats_len = rows * 2;
+        let partial_len = exact_ids.len();
+        let x_stats = logits.slice(0..stats_len).map_err(error)?;
+        let partial_values = logits
+            .slice(stats_len..stats_len + partial_len)
+            .map_err(error)?;
+        r.projection
+            .dflash_lm_head_topk(
+                r.recording,
+                index.buffers()?,
+                LmHeadTopKBuffers {
+                    unary: buffer(&w.unary)?,
+                    candidates: buffer(&w.candidates)?,
+                    x: normed,
+                    x_stats,
+                    partial_values,
+                    partial_ids: buffer(exact_ids)?,
+                    rows,
+                    top_k: g.top_k,
+                },
+            )
+            .map_err(error)?
+    } else {
+        false
+    };
+    if fused_int8_topk {
+        if !try_record_dense_group(r, normed, &[(&weights.selector, selector)], rows, scratch)? {
+            record_gemm(r, &weights.selector, normed, selector, (rows, hidden))?;
+        }
+    } else {
+        let fused_head_selector = try_record_dense_group(
+            r,
+            normed,
+            &[(&weights.head, logits), (&weights.selector, selector)],
+            rows,
+            scratch,
+        )?;
+        if !fused_head_selector {
+            record_gemm(r, &weights.head, normed, logits, (rows, hidden))?;
+        }
+        r.draft
+            .top_candidates(
+                r.recording,
+                DraftTop {
+                    partial_values: buffer(&w.partial_values)?,
+                    partial_ids: buffer(&w.partial_ids)?,
+                    unary: buffer(&w.unary)?,
+                    candidates: buffer(&w.candidates)?,
+                    logits,
+                    rows,
+                    vocabulary: g.vocabulary,
+                    top_block: TOP_BLOCK,
+                    top_k: g.top_k,
+                },
+            )
+            .map_err(error)?;
+        if !fused_head_selector {
+            record_gemm(r, &weights.selector, normed, selector, (rows, hidden))?;
+        }
     }
     r.draft
         .walk(

@@ -1,5 +1,7 @@
 //! Exact plain-greedy output for contiguous or separately allocated resident logits.
 use super::batch;
+use super::buffers::buffer;
+use super::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch};
 use super::{ProgramWeights, greedy::Greedy};
 use crate::device::{CudaDevice, ReadbackSource, Readbacks};
 use crate::tuning::greedy::select;
@@ -9,16 +11,70 @@ use infer_cuda_kernels::runtime::Graph;
 #[cfg(test)]
 use std::env::var;
 use std::slice::from_ref;
+use std::sync::Arc;
+
+#[expect(
+    dead_code,
+    reason = "Retains device buffers referenced by the captured readout graph"
+)]
+enum ReadoutBacking {
+    Logits(Vec<Greedy>),
+    ExactLmHead(Box<ExactLmHeadScratch>),
+}
 
 pub(super) struct TokenReadout {
     // The graph is destroyed before every buffer it references.
     graph: Graph,
     tokens: Allocation<i32>,
     readbacks: Readbacks<i32>,
-    _selectors: Vec<Greedy>,
+    backing: ReadoutBacking,
     vocabulary: usize,
 }
 impl TokenReadout {
+    pub(super) const fn uses_exact_lm_head(&self) -> bool {
+        matches!(self.backing, ReadoutBacking::ExactLmHead(_))
+    }
+
+    pub(super) fn exact_lm_head(
+        device: &CudaDevice,
+        hidden: &Allocation<f32>,
+        rows: usize,
+        index: Arc<ExactLmHeadIndex>,
+    ) -> Result<Option<Self>> {
+        #[cfg(test)]
+        if var("INFER_CUDA_DEVICE_GREEDY").is_ok_and(|value| value == "0") {
+            return Ok(None);
+        }
+        if rows == 0 || hidden.len() != rows * index.columns {
+            return Ok(None);
+        }
+        let vocabulary = index.vocab;
+        let scratch = ExactLmHeadScratch::new(device, rows, index)?;
+        let tokens = device.runtime().zeros(rows * 2)?;
+        let mut recorded = false;
+        let graph = device.tile().capture(|scope| {
+            recorded = scratch.record(device, scope, buffer(hidden)?, buffer(&tokens)?)?;
+            Ok(())
+        })?;
+        if !recorded {
+            return Ok(None);
+        }
+        tracing::info!(
+            target: "infer::capture",
+            device_token_readout = true,
+            exact_lm_head_int8 = true,
+            rows,
+            vocabulary,
+            "exact INT8-pruned BF16 lm_head GPU token readout captured"
+        );
+        Ok(Some(Self {
+            graph,
+            tokens,
+            readbacks: Readbacks::allocated(device, rows * 2)?,
+            backing: ReadoutBacking::ExactLmHead(Box::new(scratch)),
+            vocabulary,
+        }))
+    }
     pub(super) fn contiguous(
         device: &CudaDevice,
         logits: &Allocation<f32>,
@@ -77,7 +133,7 @@ impl TokenReadout {
             graph,
             tokens,
             readbacks: Readbacks::allocated(device, rows * 2)?,
-            _selectors: selectors,
+            backing: ReadoutBacking::Logits(selectors),
             vocabulary,
         }))
     }

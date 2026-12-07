@@ -243,7 +243,7 @@ impl BackendProvider for CudaBackend {
         ticket.device_timing = self.view.device_timing.take();
         self.busy = false;
         let result = if let Some(executor) = self.ready.as_deref() {
-            let refresh = self.view.refresh(executor);
+            let refresh = self.view.refresh_after_step(executor);
             result.and_then(|outputs| refresh.map(|()| outputs))
         } else {
             Err(Error::invariant("completed CUDA executor missing"))

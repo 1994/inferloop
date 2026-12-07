@@ -1,6 +1,6 @@
 //! GPU completion releases compute ownership; CPU output leases retire independently.
 use super::CompletedBatch;
-use crate::stages::output::ProcessedOutput;
+use crate::stages::output::{DECIDED_TOKEN_CAPACITY, DecidedTokens, ProcessedOutput};
 use crate::stages::prefill::readout as prefill_readout;
 use crate::{
     Engine, EngineOutput, stages::output::OutputJob, stages::output::OutputShape,
@@ -182,11 +182,96 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             {
                 self.backend.recycle_output(work.state, output)?;
                 emitted.push(self.finish(work.request, reason, None)?);
+            } else if self.can_complete_backend_token_inline(step, work, &output) {
+                self.complete_backend_token_inline(step, work, output, emitted)?;
             } else {
                 jobs.push((index, self.output_job(work, output)?));
             }
         }
         Ok(())
+    }
+    /// Whether a backend-decided plain-greedy generation output can commit directly on the
+    /// scheduler thread without cloning request history or bouncing through `OutputWorker`.
+    fn can_complete_backend_token_inline(
+        &self,
+        step: &StepPlan,
+        work: &PlannedWork,
+        output: &ModelOutput,
+    ) -> bool {
+        let Some(next_token) = output.next_token else {
+            return false;
+        };
+        if !output.logits.is_empty()
+            || !output.hidden.is_empty()
+            || output.tokens.len().saturating_add(1) > DECIDED_TOKEN_CAPACITY
+            || !self.model.heads.contains(&Head::LanguageModel)
+            || self.model.vocab_size == 0
+        {
+            return false;
+        }
+        let vocab = self.model.vocab_size;
+        if usize::try_from(next_token).map_or(true, |token| token >= vocab)
+            || output
+                .tokens
+                .iter()
+                .any(|&token| usize::try_from(token).map_or(true, |token| token >= vocab))
+        {
+            return false;
+        }
+        let Some(record) = self.host.requests.get(work.request) else {
+            return false;
+        };
+        if record.status != (RequestStatus::Running { step: step.id })
+            || record.constraint.is_some()
+            || !matches!(record.request.workload, Workload::Generate { .. })
+            || !record.request.sampling.uses_plain_greedy()
+            || record.request.sampling.validate().is_err()
+        {
+            return false;
+        }
+        if work.role == ExecutionRole::Decode {
+            return true;
+        }
+        let rows = record.prefill_done + work.token_count;
+        prefill_readout(record, rows, &self.model.backbone) == OutputReadout::Logits
+    }
+    /// Commit a validated GPU-decided token inline so the next decode step dispatches in the
+    /// same scheduler tick instead of waiting on an `OutputWorker` wakeup round-trip.
+    fn complete_backend_token_inline(
+        &mut self,
+        step: &StepPlan,
+        work: &PlannedWork,
+        mut output: ModelOutput,
+        emitted: &mut Vec<EngineOutput>,
+    ) -> Result<()> {
+        self.host.queues.complete(work.request, step.id)?;
+        self.host
+            .requests
+            .get_mut(work.request)
+            .ok_or_else(|| Error::invariant("output owner lost"))?
+            .status
+            .transition(RequestStatus::Runnable)?;
+        let mut tokens = DecidedTokens::default();
+        for token in output.tokens.drain(..) {
+            tokens.push(token);
+        }
+        let next = output
+            .next_token
+            .take()
+            .ok_or_else(|| Error::invariant("validated backend token missing"))?;
+        tokens.push(next);
+        self.discard_prepared();
+        self.complete_prepared_work(
+            step,
+            work,
+            ProcessedOutput {
+                constraint: None,
+                output: Some(output),
+                tokens,
+                projection: None,
+            },
+            emitted,
+        )
     }
     pub(crate) fn poll_output_stages(&mut self, emitted: &mut Vec<EngineOutput>) -> Result<()> {
         for index in 0..self.output_pending.slots.len() {

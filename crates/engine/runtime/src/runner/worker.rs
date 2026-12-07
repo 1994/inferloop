@@ -388,7 +388,6 @@ impl<B: BackendProvider> Worker<B> {
                 });
                 self.shared.encoding.store(false, Ordering::Release);
                 self.publish(flight.handle, result);
-                self.shared.notify();
             }
         }
         self.shared.encoding.store(false, Ordering::Release);

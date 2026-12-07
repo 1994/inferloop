@@ -4,8 +4,9 @@ use super::buffers::buffer;
 use super::capture::{Capture, CaptureMode, error};
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::contract::{ExpertPlan, RoutePlan};
-use infer_cuda_kernels::contract::{ExpertWeight, Owner};
+use infer_cuda_kernels::contract::{
+    ExpertPlan, ExpertSwigluRecorded, ExpertWeight, Owner, RouteCompaction, RoutePlan,
+};
 use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{DataflowGraph, GroupedIntFormat, RouteScoring, TensorNode, TensorOp};
 use std::collections::BTreeMap;
@@ -159,8 +160,10 @@ impl Capture<'_> {
             _ => Err(error("MoE capture operation")),
         }
     }
-    /// Try recording a fused packed-MoE run opening at `index`: either `[ExpertLinear(gate),
-    /// ExpertLinear(up), Silu, Multiply]` (4 nodes) or `[ExpertLinear(down), MoeCombine]` (2 nodes).
+    /// Try recording a fused packed-MoE run opening at `index`: `[ExpertLinear(gate),
+    /// ExpertLinear(up), Silu, Multiply]` (4 nodes), optionally followed immediately by
+    /// `[ExpertLinear(down), MoeCombine]` (2 nodes) reusing compacted route metadata when both
+    /// share the same routing tensor, or a standalone `[ExpertLinear(down), MoeCombine]`.
     pub(super) fn record_moe_fused_run(
         &self,
         graph: &DataflowGraph,
@@ -175,18 +178,26 @@ impl Capture<'_> {
         ) {
             return Ok(0);
         }
-        let swiglu = self.try_record_expert_swiglu(graph, index)?;
-        if swiglu > 0 {
-            return Ok(swiglu);
+        if let Some((routes_id, compaction)) = self.try_record_expert_swiglu(graph, index)? {
+            let down = self.try_record_expert_down_combine(
+                graph,
+                index + SWIGLU_FUSED_NODES,
+                Some((routes_id, compaction)),
+            )?;
+            return Ok(SWIGLU_FUSED_NODES + down);
         }
-        self.try_record_expert_down_combine(graph, index)
+        self.try_record_expert_down_combine(graph, index, None)
     }
 
-    fn try_record_expert_swiglu(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+    fn try_record_expert_swiglu(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+    ) -> Result<Option<(TensorId, RouteCompaction)>> {
         let Some([gate_n, up_n, silu_n, mul_n]) =
             graph.nodes.get(index..index + SWIGLU_FUSED_NODES)
         else {
-            return Ok(0);
+            return Ok(None);
         };
         let TensorOp::ExpertLinear {
             experts,
@@ -196,7 +207,7 @@ impl Capture<'_> {
             routed_input,
         } = gate_n.op
         else {
-            return Ok(0);
+            return Ok(None);
         };
         if up_n.op != gate_n.op
             || silu_n.op != TensorOp::Silu
@@ -204,7 +215,7 @@ impl Capture<'_> {
             || gate_n.inputs[0] != up_n.inputs[0]
             || gate_n.inputs[1] != up_n.inputs[1]
         {
-            return Ok(0);
+            return Ok(None);
         }
         let (gate_out, up_out, silu_out, prod_out) = (
             gate_n.outputs[0],
@@ -213,20 +224,20 @@ impl Capture<'_> {
             mul_n.outputs[0],
         );
         if silu_n.inputs != [gate_out] || mul_n.inputs != [silu_out, up_out] {
-            return Ok(0);
+            return Ok(None);
         }
         let last = index + SWIGLU_FUSED_NODES - 1;
         if ![gate_out, up_out, silu_out]
             .into_iter()
             .all(|id| tensor_dead_by(graph, id, last))
         {
-            return Ok(0);
+            return Ok(None);
         }
         let Some(gate_bank) = self.weights.expert_banks.get(&gate_n.inputs[2]) else {
-            return Ok(0);
+            return Ok(None);
         };
         let Some(up_bank) = self.weights.expert_banks.get(&up_n.inputs[2]) else {
-            return Ok(0);
+            return Ok(None);
         };
         let gate_w = gate_bank
             .projection
@@ -242,16 +253,28 @@ impl Capture<'_> {
         let out = self.arena.activation(prod_out).map_err(error)?;
         let x = self.input_buffer(gate_n.inputs[0])?;
         let routes = self.input_buffer(gate_n.inputs[1])?;
-        let recorded = self
+        let scratch = self.nvfp4.dense_split_scratch()?;
+        let outcome = self
             .weights
             .kernels
             .moe
-            .experts_swiglu(self.scope, &plan, out, x, routes, (gate_w, up_w))
+            .experts_swiglu(self.scope, &plan, (out, x, routes), (gate_w, up_w), scratch)
             .map_err(error)?;
-        Ok(if recorded { SWIGLU_FUSED_NODES } else { 0 })
+        Ok(match outcome {
+            ExpertSwigluRecorded::Unsupported => None,
+            ExpertSwigluRecorded::Standard => Some((gate_n.inputs[1], RouteCompaction::Compact)),
+            ExpertSwigluRecorded::GroupedCompacted => {
+                Some((gate_n.inputs[1], RouteCompaction::ReuseScratch))
+            }
+        })
     }
 
-    fn try_record_expert_down_combine(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+    fn try_record_expert_down_combine(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+        prior_routes: Option<(TensorId, RouteCompaction)>,
+    ) -> Result<usize> {
         let Some([down_n, combine_n]) = graph.nodes.get(index..index + 2) else {
             return Ok(0);
         };
@@ -293,11 +316,25 @@ impl Capture<'_> {
         let out = self.arena.activation(combine_n.outputs[0]).map_err(error)?;
         let x = self.input_buffer(down_n.inputs[0])?;
         let routes = self.input_buffer(down_n.inputs[1])?;
+        let scratch = self.nvfp4.dense_split_scratch()?;
+        let compaction = match prior_routes {
+            Some((prior_id, RouteCompaction::ReuseScratch)) if down_n.inputs[1] == prior_id => {
+                RouteCompaction::ReuseScratch
+            }
+            _ => RouteCompaction::Compact,
+        };
         let recorded = self
             .weights
             .kernels
             .moe
-            .experts_down_combine(self.scope, &plan, out, x, routes, weight)
+            .experts_down_combine(
+                self.scope,
+                &plan,
+                (out, x, routes),
+                weight,
+                scratch,
+                compaction,
+            )
             .map_err(error)?;
         Ok(if recorded { 2 } else { 0 })
     }

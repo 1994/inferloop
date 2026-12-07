@@ -9,7 +9,9 @@ use infer_ir::{DataflowGraph, TensorOp};
 use infer_models::{DFlash2Package, DeviceWeight, QuantizedPackage, TensorDtype};
 
 use super::super::ProgramWeights;
+use super::super::exact_lm_head::ExactLmHeadIndex;
 use infer_cuda_kernels::runtime::DType;
+use std::sync::Arc;
 
 /// Read budget for one BF16 selector codebook.
 const CODEBOOK_READ_BYTES: u64 = 1 << 30;
@@ -68,6 +70,8 @@ pub struct DraftWeights {
     /// The target's input embedding and output head: the checkpoint ships neither.
     pub embedding: Allocation<bf16>,
     pub head: ProjectionWeight,
+    /// Shared INT8 index over `head` when the target built one at load time.
+    pub exact_head: Option<Arc<ExactLmHeadIndex>>,
     pub frequencies: Allocation<f32>,
 }
 
@@ -126,6 +130,7 @@ impl DraftWeights {
             successor: source.codebook("candidate_selector.successor_codebook")?,
             embedding,
             head,
+            exact_head: target.exact_lm_head.clone(),
             frequencies: device.runtime().upload(frequencies)?,
         })
     }

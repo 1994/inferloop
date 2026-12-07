@@ -48,12 +48,14 @@ pub use geometry::{
 };
 pub use hyper_connection::{HyperConnectionOps, StreamShape};
 pub use kernels::{
-    CONV_HISTORY, ChunkBuffers, ConvBuffers, DeltaBuffers, DenseSegment, ExpertWeight, FUSED_LANES,
-    FusedConvBuffers, FusedDeltaBuffers, FusionNormBuffers, GateBuffers, GreedyPartials, InputNorm,
-    Kernels, LaneBuffers, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, Mlp, Moe, Norm, NormBuffers,
+    CONV_HISTORY, ChunkBuffers, ConvBuffers, DeltaBuffers, DenseSegment, ExpertSwigluRecorded,
+    ExpertWeight, FUSED_LANES, FusedConvBuffers, FusedDeltaBuffers, FusionNormBuffers, GateBuffers,
+    GreedyPartials, InputNorm, Kernels, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS,
+    LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS, LaneBuffers, LmHeadExactScratch, LmHeadIndexBuffers,
+    LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, Mlp, Moe, Norm, NormBuffers,
     NormFp4Buffers, NormMaximumBuffers, PoolDeltaBuffers, PreparedDeltaBuffers, ProductBuffers,
-    Projection, Recurrent, RecurrentPool, Rope, RopeBuffers, Sampling, SegmentInput, SegmentWeight,
-    State, StateBuffer, WeightRef,
+    Projection, Recurrent, RecurrentPool, Rope, RopeBuffers, RouteCompaction, Sampling,
+    SegmentInput, SegmentWeight, State, StateBuffer, WeightRef,
 };
 pub use plan::{
     BinaryOp, ConvKernel, DeltaKernel, DeltaStepPlan, DenseKernel, DenseRowsPlan, DownPlan,

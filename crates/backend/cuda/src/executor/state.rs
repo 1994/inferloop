@@ -22,15 +22,9 @@ impl CudaExecutor {
     pub(super) const fn state_budget_bytes(&self) -> u64 {
         self.budget
     }
-    pub(super) fn capacity_budget(&self) -> Result<u64> {
-        if self.slots.is_some() {
-            return Ok(self.budget);
-        }
-        self.state_funding().map(|(_, capacity)| capacity)
-    }
 
     /// Price shared prompt storage before publishing private-state capacity.
-    fn state_funding(&self) -> Result<(u64, u64)> {
+    pub(super) fn state_funding(&self) -> Result<(u64, u64)> {
         let active = self.active_budget()?;
         let reclaimable = self
             .pool

@@ -45,6 +45,7 @@ fn fixture_weights() -> ProgramWeights {
         rope_axes: BTreeMap::new(),
         rope_frequencies: BTreeMap::new(),
         ple_staging: None,
+        exact_lm_head: None,
     }
 }
 

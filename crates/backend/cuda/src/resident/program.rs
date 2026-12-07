@@ -22,6 +22,7 @@ use super::attention_decode;
 use super::attention_decode::taps_tests;
 use super::batch;
 use super::capacity;
+use super::exact_lm_head::ExactLmHeadIndex;
 use super::fusion_batch;
 use super::metadata;
 use super::moe;
@@ -150,6 +151,9 @@ pub struct ProgramWeights {
     pub embeddings: BTreeMap<TensorId, Allocation<bf16>>,
     /// Per-step host-staged Engram/PLE embedding rows `[MAX_PLE_STAGING_ROWS, ple_width]`.
     pub ple_staging: Option<Allocation<f32>>,
+    /// Optional INT8 index over a large BF16 `lm_head` for exact Cauchy-Schwarz greedy readout
+    /// and fused `DFlash2` top-k candidate selection.
+    pub exact_lm_head: Option<Arc<ExactLmHeadIndex>>,
     pub rope_axes: BTreeMap<infer_core::OpId, Allocation<i32>>,
     pub rope_frequencies: BTreeMap<infer_core::OpId, Allocation<f32>>,
     /// Whether the model's `RoPE` carries three-axis (`t`, `h`, `w`) positions.

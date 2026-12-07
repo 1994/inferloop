@@ -8,6 +8,7 @@ use crate::constants::MAX_PREFILL_LANES;
 use crate::device::DeviceProfile;
 use crate::mlp::ProjectionWeight;
 use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
+use crate::resident::exact_lm_head::ExactLmHeadIndex;
 use crate::resident::narrow_kv::NarrowElement;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::tuning::select_tiling;
@@ -67,6 +68,7 @@ pub(super) fn load(
     )
     .map_err(|e| weights_phase.fail(&e))?;
     weights_phase.finish();
+    weights.exact_lm_head = ExactLmHeadIndex::try_build(device, &package.graph, &weights)?;
     add_rope(
         device,
         &package.graph,
@@ -135,6 +137,7 @@ pub(super) fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> Progr
         constants: BTreeMap::new(),
         embeddings: BTreeMap::new(),
         ple_staging: None,
+        exact_lm_head: None,
         rope_frequencies: BTreeMap::new(),
         rope_axes: BTreeMap::new(),
         mrope: false,
@@ -418,6 +421,7 @@ fn draft_weights(
         constants: BTreeMap::new(),
         embeddings: BTreeMap::new(),
         ple_staging: None,
+        exact_lm_head: None,
         rope_frequencies: BTreeMap::new(),
         rope_axes: BTreeMap::new(),
         mrope: false,

@@ -485,6 +485,94 @@ pub trait Projection: Send + Sync {
         let _ = (recording, plan, out, x, w);
         Err(unsupported("Projection::pool_gemv_bf16"))
     }
+
+    /// Quantize a BF16 `[vocab, columns]` output head into per-row offset-INT8 codes, scales,
+    /// and exact Cauchy-Schwarz residual norms; returns `false` when unsupported.
+    /// # Errors
+    /// Fails when buffer extents disagree or the launch is rejected.
+    fn quantize_lm_head_int8(
+        &self,
+        recording: &Recording<'_>,
+        index: LmHeadIndexBuffers<'_>,
+    ) -> Result<bool> {
+        let _ = (recording, index);
+        Ok(false)
+    }
+
+    /// Exact BF16 greedy token selection over an INT8-indexed output head (`1..=8` rows),
+    /// writing `[rows, 2]` `(token_id, invalid)` pairs directly without materializing logits.
+    /// # Errors
+    /// Fails when buffer extents disagree or a launch is rejected.
+    fn exact_greedy_lm_head(
+        &self,
+        recording: &Recording<'_>,
+        out_tokens: Buffer<'_, i32>,
+        x: Buffer<'_, f32>,
+        rows: usize,
+        index: LmHeadIndexBuffers<'_>,
+        scratch: LmHeadExactScratch<'_>,
+    ) -> Result<bool> {
+        let _ = (recording, out_tokens, x, rows, index, scratch);
+        Ok(false)
+    }
+
+    /// Fused `DFlash2` INT8 output-head projection and top-k candidate selection (`1..=8` rows,
+    /// `1..=16` candidates) without materializing `[rows, vocab]` logits in device memory.
+    /// # Errors
+    /// Fails when buffer extents disagree or a launch is rejected.
+    fn dflash_lm_head_topk(
+        &self,
+        recording: &Recording<'_>,
+        index: LmHeadIndexBuffers<'_>,
+        buffers: LmHeadTopKBuffers<'_>,
+    ) -> Result<bool> {
+        let _ = (recording, index, buffers);
+        Ok(false)
+    }
+}
+
+/// Maximum Cauchy-Schwarz survivors buffered per batch row before exact BF16 verification falls
+/// back to scanning the full vocabulary.
+pub const LMHEAD_MAX_SURVIVORS: usize = 8192;
+/// Maximum batch rows handled by the INT8-indexed exact `lm_head` and `DFlash2` top-k kernels.
+pub const LMHEAD_MAX_BATCH_ROWS: usize = 8;
+/// Maximum candidate count `k` supported by fused `DFlash2` INT8 `lm_head` top-k.
+pub const LMHEAD_MAX_TOPK: usize = 16;
+/// Block count of fused `DFlash2` INT8 `lm_head` top-k partial reductions.
+pub const LMHEAD_TOP_BLOCKS: usize = 512;
+
+/// Device buffers of an INT8-indexed BF16 output head (`[vocab, columns]`).
+#[derive(Clone, Copy, Debug)]
+pub struct LmHeadIndexBuffers<'a> {
+    pub codes: Buffer<'a, u8>,
+    pub scales: Buffer<'a, f32>,
+    pub res_norm: Buffer<'a, f32>,
+    pub weight: Buffer<'a, Bf16>,
+    pub vocab: usize,
+    pub columns: usize,
+}
+
+/// Per-graph pruning scratch for exact BF16 greedy decoding via Cauchy-Schwarz bounds.
+#[derive(Clone, Copy, Debug)]
+pub struct LmHeadExactScratch<'a> {
+    pub x_stats: Buffer<'a, f32>,
+    pub max_lb_bits: Buffer<'a, u32>,
+    pub surv_count: Buffer<'a, i32>,
+    pub surv_ids: Buffer<'a, i32>,
+    pub surv_ubs: Buffer<'a, f32>,
+}
+
+/// Operands of fused `DFlash2` INT8 `lm_head` top-k candidate selection.
+#[derive(Clone, Copy, Debug)]
+pub struct LmHeadTopKBuffers<'a> {
+    pub unary: Buffer<'a, f32>,
+    pub candidates: Buffer<'a, i32>,
+    pub x: Buffer<'a, f32>,
+    pub x_stats: Buffer<'a, f32>,
+    pub partial_values: Buffer<'a, f32>,
+    pub partial_ids: Buffer<'a, i32>,
+    pub rows: usize,
+    pub top_k: usize,
 }
 
 /// Operands of one rotary launch.
@@ -921,6 +1009,27 @@ pub enum ExpertWeight<'a> {
     },
 }
 
+/// Outcome of recording a fused expert `SwiGLU` launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExpertSwigluRecorded {
+    /// The kernel source does not support fusing these weights or batch size.
+    Unsupported,
+    /// Recorded without writing compacted routes into `scratch`.
+    Standard,
+    /// Recorded using the grouped path after compacting routes into the front of `scratch`.
+    GroupedCompacted,
+}
+
+/// Whether a grouped `MoE` down-combine launch compacts `routes` into `scratch` or reuses
+/// compacted metadata written there by the immediately preceding `SwiGLU` launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouteCompaction {
+    /// Compact `routes` into the front of `scratch` before launching the grouped kernel.
+    Compact,
+    /// Reuse the compacted route table already stored at the front of `scratch`.
+    ReuseScratch,
+}
+
 /// Mixture-of-experts kernels. Every method records and never waits.
 pub trait Moe: Send + Sync {
     /// # Errors
@@ -967,37 +1076,46 @@ pub trait Moe: Send + Sync {
         Err(unsupported("Moe::experts"))
     }
 
-    /// Fused `silu(gate(x)) * up(x)` over two matched packed expert banks; returns `false` when
-    /// the kernel source does not support fusing these weights or batch size.
+    /// Fused `silu(gate(x)) * up(x)` over two matched packed expert banks; returns
+    /// [`ExpertSwigluRecorded::Unsupported`] when the kernel source does not support fusing these
+    /// weights or batch size.
+    ///
+    /// When `scratch` is supplied with at least 512 elements, multi-token NVFP4 batches compact
+    /// active routes into unique-expert buckets before running tensor-core kernels and return
+    /// [`ExpertSwigluRecorded::GroupedCompacted`].
     /// # Errors
     /// Fails when buffer extents disagree with the plan, or the launch is rejected.
     fn experts_swiglu(
         &self,
         recording: &Recording<'_>,
         plan: &ExpertPlan,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
-        routes: Buffer<'_, f32>,
+        operands: (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
         weights: (ExpertWeight<'_>, ExpertWeight<'_>),
-    ) -> Result<bool> {
-        let _ = (recording, plan, out, x, routes, weights);
-        Ok(false)
+        scratch: Option<Buffer<'_, f32>>,
+    ) -> Result<ExpertSwigluRecorded> {
+        let _ = (recording, plan, operands, weights, scratch);
+        Ok(ExpertSwigluRecorded::Unsupported)
     }
 
     /// Fused routed down-projection plus weighted expert combine into `[tokens, rows]`; returns
     /// `false` when the kernel source does not support fusing this weight or batch size.
+    ///
+    /// When `scratch` is supplied with at least `512 + tokens * active * rows` elements,
+    /// multi-token NVFP4 batches stage expert-grouped tensor-core outputs before deterministic
+    /// combination. Pass [`RouteCompaction::ReuseScratch`] only when the immediately preceding
+    /// launch compacted the same `routes` buffer into `scratch`.
     /// # Errors
     /// Fails when buffer extents disagree with the plan, or the launch is rejected.
     fn experts_down_combine(
         &self,
         recording: &Recording<'_>,
         plan: &ExpertPlan,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
-        routes: Buffer<'_, f32>,
+        operands: (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
         weight: ExpertWeight<'_>,
+        scratch: Option<Buffer<'_, f32>>,
+        compaction: RouteCompaction,
     ) -> Result<bool> {
-        let _ = (recording, plan, out, x, routes, weight);
+        let _ = (recording, plan, operands, weight, scratch, compaction);
         Ok(false)
     }
 }

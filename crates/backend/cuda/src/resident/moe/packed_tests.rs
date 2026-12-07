@@ -5,7 +5,10 @@ use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use cutile::prelude::*;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::{ExpertPlan, ExpertWeight, StreamShape};
+use infer_cuda_kernels::contract::{
+    ExpertPlan, ExpertSwigluRecorded, ExpertWeight, RouteCompaction, StreamShape,
+};
+use infer_cuda_kernels::runtime::f16;
 use infer_format::{GroupedSpan, decode_span, span_bytes};
 use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
 use std::sync::Arc;
@@ -522,17 +525,17 @@ fn check_grouped_int_format(
                 gate_w,
             )
             .map_err(error)?;
-        if !kernels
+        if kernels
             .moe
             .experts_swiglu(
                 scope,
                 &plan_in,
-                buffer(&out_swiglu)?,
-                buffer(xs)?,
-                buffer(rs)?,
+                (buffer(&out_swiglu)?, buffer(xs)?, buffer(rs)?),
                 (gate_w, up_w),
+                None,
             )
             .map_err(error)?
+            == ExpertSwigluRecorded::Unsupported
         {
             return Err(error("expected fused experts_swiglu"));
         }
@@ -548,10 +551,10 @@ fn check_grouped_int_format(
             .experts_down_combine(
                 scope,
                 &plan_down,
-                buffer(&out_combine)?,
-                buffer(rxs)?,
-                buffer(rs)?,
+                (buffer(&out_combine)?, buffer(rxs)?, buffer(rs)?),
                 gate_w,
+                None,
+                RouteCompaction::Compact,
             )
             .map_err(error)?
         {
@@ -821,6 +824,8 @@ fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
     );
     let out_swiglu = upload(device, vec![f32::NAN; tokens * active * rows])?;
     let out_combine = upload(device, vec![f32::NAN; tokens * rows])?;
+    let out_combine_grouped = upload(device, vec![f32::NAN; tokens * rows])?;
+    let scratch = upload(device, vec![f32::NAN; 512 + tokens * active * rows])?;
     let plan = |routed_input| ExpertPlan {
         experts,
         active,
@@ -839,15 +844,14 @@ fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
             scales: buffer(&up_bank.scales)?,
             factors: buffer(&up_bank.factors)?,
         };
-        let ok_swiglu = kernels
+        let swiglu_outcome = kernels
             .moe
             .experts_swiglu(
                 scope,
                 &plan(false),
-                buffer(&out_swiglu)?,
-                buffer(&xs)?,
-                buffer(&rs)?,
+                (buffer(&out_swiglu)?, buffer(&xs)?, buffer(&rs)?),
                 (gate_w, up_w),
+                Some(buffer(&scratch)?),
             )
             .map_err(error)?;
         let ok_down = kernels
@@ -855,13 +859,25 @@ fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
             .experts_down_combine(
                 scope,
                 &plan(true),
-                buffer(&out_combine)?,
-                buffer(&rxs)?,
-                buffer(&rs)?,
+                (buffer(&out_combine)?, buffer(&rxs)?, buffer(&rs)?),
                 gate_w,
+                None,
+                RouteCompaction::Compact,
             )
             .map_err(error)?;
-        if !ok_swiglu || !ok_down {
+        let ok_down_grouped = kernels
+            .moe
+            .experts_down_combine(
+                scope,
+                &plan(true),
+                (buffer(&out_combine_grouped)?, buffer(&rxs)?, buffer(&rs)?),
+                gate_w,
+                Some(buffer(&scratch)?),
+                RouteCompaction::ReuseScratch,
+            )
+            .map_err(error)?;
+        if swiglu_outcome != ExpertSwigluRecorded::GroupedCompacted || !ok_down || !ok_down_grouped
+        {
             return Err(error("expected fused NVFP4 expert kernels"));
         }
         Ok(())
@@ -870,20 +886,35 @@ fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
         .launch()
         .sync_on(device.stream())
         .map_err(device_error)?;
-    let (_, exp_swiglu, exp_combine) = grouped_int_reference(
+    let (_, _, exp_combine) = grouped_int_reference(
         (experts, active, rows, tokens, input),
         (&gate_bank.reference, &up_bank.reference),
         (&x, &rx, &routes),
     );
+    let to_f16 = |v: &f32| f16::from_f32(*v).to_f32();
+    let (x_f16, rx_f16): (Vec<f32>, Vec<f32>) = (
+        x.iter().map(to_f16).collect(),
+        rx.iter().map(to_f16).collect(),
+    );
+    let (_, exp_grouped_swiglu, exp_grouped_combine) = grouped_int_reference(
+        (experts, active, rows, tokens, input),
+        (&gate_bank.reference, &up_bank.reference),
+        (&x_f16, &rx_f16, &routes),
+    );
     check_close(
         &format!("nvfp4_swiglu_k{input}"),
         &device.read_borrowed(&out_swiglu)?,
-        &exp_swiglu,
+        &exp_grouped_swiglu,
     )?;
     check_close(
         &format!("nvfp4_down_combine_k{input}"),
         &device.read_borrowed(&out_combine)?,
         &exp_combine,
+    )?;
+    check_close(
+        &format!("nvfp4_grouped_down_combine_k{input}"),
+        &device.read_borrowed(&out_combine_grouped)?,
+        &exp_grouped_combine,
     )
 }
 

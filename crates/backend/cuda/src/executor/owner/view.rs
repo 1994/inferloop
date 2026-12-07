@@ -27,6 +27,7 @@ pub(super) struct View {
     pub profile: ExecutionProfileInspection,
     pub free: Option<u64>,
     pub capacity: Option<u64>,
+    pub active_budget: u64,
     pub kv: Option<KvCacheInspection>,
     pub pool: PoolInspection,
     pub prefix: (u64, u64, u64, usize),
@@ -48,6 +49,7 @@ impl View {
             profile: executor.execution_profile(),
             free: None,
             capacity: None,
+            active_budget: 0,
             kv: None,
             pool: executor.pool_inspection(),
             prefix: executor.prefix_inspection(),
@@ -70,8 +72,10 @@ impl View {
             .ok_or_else(|| Error::invalid("unknown CUDA state"))
     }
     pub(super) fn refresh(&mut self, executor: &CudaExecutor) -> Result<()> {
-        self.free = executor.free_state_bytes()?;
-        self.capacity = executor.state_capacity_bytes()?;
+        let (free, capacity) = executor.state_funding()?;
+        self.free = Some(free);
+        self.capacity = Some(capacity);
+        self.active_budget = executor.active_budget()?;
         self.kv = if executor.loaded.is_encoder() {
             None
         } else {
@@ -82,40 +86,95 @@ impl View {
         self.multimodal =
             executor.loaded.vision().is_some() || executor.loaded.encoder_has_vision();
         self.profile = executor.execution_profile();
+        self.refresh_states(executor)
+    }
+    /// Refresh only step-mutable inspection fields after a completed execution step.
+    ///
+    /// Steady-state decode steps replay already-allocated graphs and do not change device
+    /// memory funding or the execution profile; skipping `cuMemGetInfo` and profile string
+    /// clones removes ~35 us of host latency per token while re-querying whenever prefix
+    /// publication or active state budgets actually change.
+    pub(super) fn refresh_after_step(&mut self, executor: &CudaExecutor) -> Result<()> {
+        let prefix = executor.prefix_inspection();
+        let active_budget = executor.active_budget()?;
+        if prefix.2 != self.prefix.2
+            || active_budget != self.active_budget
+            || self.free.is_none()
+            || self.capacity.is_none()
+        {
+            let (free, capacity) = executor.state_funding()?;
+            self.free = Some(free);
+            self.capacity = Some(capacity);
+            self.active_budget = active_budget;
+        }
+        self.kv = if executor.loaded.is_encoder() {
+            None
+        } else {
+            Some(executor.kv_cache())
+        };
+        self.pool = executor.pool_inspection();
+        self.prefix = prefix;
+        self.refresh_states(executor)
+    }
+    fn refresh_states(&mut self, executor: &CudaExecutor) -> Result<()> {
         if executor.loaded.is_encoder() {
             self.states
                 .retain(|id, _| executor.encoder_states.contains_key(id));
             for (id, state) in &executor.encoder_states {
-                self.states.insert(
-                    *id,
-                    StateView {
-                        capacity: state.capacity,
-                        cursor: state.history.len(),
-                        growth: None,
-                        geometry: PrefillGeometry {
-                            width: state.capacity,
-                            narrow_width: 0,
+                if let Some(existing) = self.states.get_mut(id) {
+                    existing.capacity = state.capacity;
+                    existing.cursor = state.history.len();
+                    existing.growth = None;
+                    existing.geometry = PrefillGeometry {
+                        width: state.capacity,
+                        narrow_width: 0,
+                    };
+                    existing.program_width = state.capacity;
+                    existing.poisoned = false;
+                } else {
+                    self.states.insert(
+                        *id,
+                        StateView {
+                            capacity: state.capacity,
+                            cursor: state.history.len(),
+                            growth: None,
+                            geometry: PrefillGeometry {
+                                width: state.capacity,
+                                narrow_width: 0,
+                            },
+                            program_width: state.capacity,
+                            poisoned: false,
                         },
-                        program_width: state.capacity,
-                        poisoned: false,
-                    },
-                );
+                    );
+                }
             }
             return Ok(());
         }
         self.states.retain(|id, _| executor.states.contains_key(id));
         for (id, state) in &executor.states {
-            self.states.insert(
-                *id,
-                StateView {
-                    capacity: state.capacity,
-                    cursor: state.history.len(),
-                    growth: executor.state_page_growth(*id)?,
-                    geometry: executor.prefill_geometry_for(*id)?,
-                    program_width: executor.prefill_width_for(*id)?,
-                    poisoned: state.poisoned,
-                },
-            );
+            let growth = executor.state_page_growth(*id)?;
+            let geometry = executor.prefill_geometry_for(*id)?;
+            let program_width = executor.prefill_width_for(*id)?;
+            if let Some(existing) = self.states.get_mut(id) {
+                existing.capacity = state.capacity;
+                existing.cursor = state.history.len();
+                existing.growth = growth;
+                existing.geometry = geometry;
+                existing.program_width = program_width;
+                existing.poisoned = state.poisoned;
+            } else {
+                self.states.insert(
+                    *id,
+                    StateView {
+                        capacity: state.capacity,
+                        cursor: state.history.len(),
+                        growth,
+                        geometry,
+                        program_width,
+                        poisoned: state.poisoned,
+                    },
+                );
+            }
         }
         Ok(())
     }

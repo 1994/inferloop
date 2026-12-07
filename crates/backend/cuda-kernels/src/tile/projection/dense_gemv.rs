@@ -12,7 +12,9 @@
 use crate::contract::buffer::{Bf16, Buffer, Owner};
 use crate::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntLayout};
 use crate::contract::kernels::{
-    DenseSegment, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, SegmentInput, SegmentWeight,
+    DenseSegment, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS, LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS,
+    LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS,
+    MAX_DENSE_SEGMENTS, SegmentInput, SegmentWeight,
 };
 use crate::contract::recording::{Foreign, Recording};
 use crate::tile::backend_error;
@@ -125,7 +127,14 @@ struct Entry {
     wave: usize,
 }
 
-/// Standalone MMA and fused hyper-connection entries in the `dense-gemv` PTX module.
+/// Threads per CTA for `lmhead_jmeans_bf16_verify`.
+const LMHEAD_VERIFY_THREADS: u32 = 256;
+/// Threads per CTA for `dflash_top_finish`.
+const LMHEAD_FINISH_THREADS: u32 = 512;
+/// Column granularity of the INT8 `lm_head` index kernels.
+const LMHEAD_COLUMN_STEP: usize = 128;
+
+/// Standalone MMA, fused hyper-connection, and INT8 `lm_head` entries in `dense-gemv`.
 struct ExtraEntries {
     mma_rows8: Arc<Function>,
     mma_rows16: Arc<Function>,
@@ -135,6 +144,13 @@ struct ExtraEntries {
     hc_up_gate: Arc<Function>,
     mma_hc_up_gate_rows8: Arc<Function>,
     mma_hc_up_gate_rows16: Arc<Function>,
+    lmhead_quantize_int8: Arc<Function>,
+    lmhead_prepare_x: Arc<Function>,
+    lmhead_jmeans_int8_scan1: Arc<Function>,
+    lmhead_jmeans_int8_scan8: Arc<Function>,
+    lmhead_jmeans_bf16_verify: Arc<Function>,
+    dflash_lmhead_topk_int8: Arc<Function>,
+    dflash_top_finish: Arc<Function>,
 }
 
 /// The loaded entries of one device, keyed by kernel family and split.
@@ -225,6 +241,13 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         hc_up_gate: fetch("dense_gemv_hc_up_gate")?,
         mma_hc_up_gate_rows8: fetch("dense_mma_hc_up_gate_rows8")?,
         mma_hc_up_gate_rows16: fetch("dense_mma_hc_up_gate_rows16")?,
+        lmhead_quantize_int8: fetch("lmhead_quantize_int8")?,
+        lmhead_prepare_x: fetch("lmhead_prepare_x")?,
+        lmhead_jmeans_int8_scan1: fetch("lmhead_jmeans_int8_scan1")?,
+        lmhead_jmeans_int8_scan8: fetch("lmhead_jmeans_int8_scan8")?,
+        lmhead_jmeans_bf16_verify: fetch("lmhead_jmeans_bf16_verify")?,
+        dflash_lmhead_topk_int8: fetch("dflash_lmhead_topk_int8")?,
+        dflash_top_finish: fetch("dflash_top_finish")?,
     };
     Ok(Some(Arc::new(Entries {
         functions,
@@ -939,6 +962,298 @@ pub(super) fn project_hc_up_gate(
             dependent: entries.pdl,
         },
         vec![Arc::clone(function) as Owner],
+    )?;
+    Ok(true)
+}
+
+fn validate_lm_head_index(index: LmHeadIndexBuffers<'_>) -> Result<bool> {
+    if index.vocab == 0 || index.columns == 0 {
+        return Err(Error::invalid("lm_head index dimensions must be non-zero"));
+    }
+    let elements = index
+        .vocab
+        .checked_mul(index.columns)
+        .ok_or_else(|| Error::invalid("lm_head index element count overflow"))?;
+    if index.codes.len() != elements
+        || index.weight.len() != elements
+        || index.scales.len() != index.vocab
+        || index.res_norm.len() != index.vocab
+    {
+        return Err(Error::invalid("lm_head index buffer lengths disagree"));
+    }
+    Ok(index.columns.is_multiple_of(LMHEAD_COLUMN_STEP)
+        && index.codes.address().is_multiple_of(VECTOR_BYTES)
+        && index.weight.address().is_multiple_of(VECTOR_BYTES))
+}
+
+fn lm_head_i32(value: usize) -> Result<i32> {
+    i32::try_from(value).map_err(|_| Error::invalid("lm_head extent exceeds i32"))
+}
+
+fn record_simple_launch(
+    recording: &Recording<'_>,
+    function: &Arc<Function>,
+    grid: u32,
+    threads: u32,
+    arguments: Vec<Argument>,
+    dependent: bool,
+) -> Result<()> {
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid,
+            threads,
+            arguments,
+            dependent,
+        },
+        vec![Arc::clone(function) as Owner],
+    )
+}
+
+/// Record one-time load-time quantization of BF16 `lm_head` to offset-INT8 plus residual norms.
+pub(super) fn quantize_lm_head_int8(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    index: LmHeadIndexBuffers<'_>,
+) -> Result<bool> {
+    if !validate_lm_head_index(index)? {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    recording.retain(index.codes);
+    recording.retain(index.scales);
+    recording.retain(index.res_norm);
+    recording.retain(index.weight);
+    let grid = u32::try_from(index.vocab.div_ceil(WARPS))
+        .map_err(|_| Error::invalid("lm_head quantize grid"))?;
+    record_simple_launch(
+        recording,
+        &entries.extra.lmhead_quantize_int8,
+        grid,
+        THREADS,
+        vec![
+            Argument::buffer(index.codes),
+            Argument::buffer(index.scales),
+            Argument::buffer(index.res_norm),
+            Argument::buffer(index.weight),
+            Argument::I32(lm_head_i32(index.vocab)?),
+            Argument::I32(lm_head_i32(index.columns)?),
+        ],
+        false,
+    )?;
+    Ok(true)
+}
+
+fn record_exact_greedy_scan(
+    recording: &Recording<'_>,
+    entries: &Entries,
+    x: Buffer<'_, f32>,
+    rows: usize,
+    index: LmHeadIndexBuffers<'_>,
+    scratch: LmHeadExactScratch<'_>,
+) -> Result<()> {
+    let vocab_i32 = lm_head_i32(index.vocab)?;
+    let cols_i32 = lm_head_i32(index.columns)?;
+    let (function, grid, mut arguments) = if rows == 1 {
+        let grid = u32::try_from(index.vocab.div_ceil(WARPS))
+            .map_err(|_| Error::invalid("lm_head scan1 grid"))?;
+        (&entries.extra.lmhead_jmeans_int8_scan1, grid, Vec::new())
+    } else {
+        let grid = u32::try_from(index.vocab.div_ceil(MMA_M))
+            .map_err(|_| Error::invalid("lm_head scan8 grid"))?;
+        (&entries.extra.lmhead_jmeans_int8_scan8, grid, Vec::new())
+    };
+    arguments.extend([
+        Argument::buffer(scratch.max_lb_bits),
+        Argument::buffer(scratch.surv_count),
+        Argument::buffer(scratch.surv_ids),
+        Argument::buffer(scratch.surv_ubs),
+        Argument::buffer(x),
+        Argument::buffer(scratch.x_stats),
+        Argument::buffer(index.codes),
+        Argument::buffer(index.scales),
+        Argument::buffer(index.res_norm),
+    ]);
+    if rows > 1 {
+        arguments.push(Argument::I32(lm_head_i32(rows)?));
+    }
+    arguments.extend([Argument::I32(vocab_i32), Argument::I32(cols_i32)]);
+    record_simple_launch(recording, function, grid, THREADS, arguments, entries.pdl)
+}
+
+/// Record 100% exact BF16 greedy token selection using INT8 Cauchy-Schwarz pruning + BF16 verify.
+pub(super) fn exact_greedy_lm_head(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    out_tokens: Buffer<'_, i32>,
+    x: Buffer<'_, f32>,
+    rows: usize,
+    index: LmHeadIndexBuffers<'_>,
+    scratch: LmHeadExactScratch<'_>,
+) -> Result<bool> {
+    if !(1..=LMHEAD_MAX_BATCH_ROWS).contains(&rows) || !validate_lm_head_index(index)? {
+        return Ok(false);
+    }
+    if x.len() != rows * index.columns
+        || out_tokens.len() != rows * 2
+        || scratch.x_stats.len() != rows * 2
+        || scratch.max_lb_bits.len() != rows
+        || scratch.surv_count.len() != rows
+        || scratch.surv_ids.len() != rows * LMHEAD_MAX_SURVIVORS
+        || scratch.surv_ubs.len() != rows * LMHEAD_MAX_SURVIVORS
+    {
+        return Err(Error::invalid(
+            "exact greedy lm_head buffer lengths disagree",
+        ));
+    }
+    if !x.address().is_multiple_of(VECTOR_BYTES) {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    recording.retain(out_tokens);
+    recording.retain(x);
+    recording.retain(index.codes);
+    recording.retain(index.scales);
+    recording.retain(index.res_norm);
+    recording.retain(index.weight);
+    recording.retain(scratch.x_stats);
+    recording.retain(scratch.max_lb_bits);
+    recording.retain(scratch.surv_count);
+    recording.retain(scratch.surv_ids);
+    recording.retain(scratch.surv_ubs);
+    let rows_u32 = u32::try_from(rows).map_err(|_| Error::invalid("lm_head rows"))?;
+    record_simple_launch(
+        recording,
+        &entries.extra.lmhead_prepare_x,
+        rows_u32,
+        THREADS,
+        vec![
+            Argument::buffer(scratch.x_stats),
+            Argument::buffer(scratch.max_lb_bits),
+            Argument::buffer(scratch.surv_count),
+            Argument::buffer(x),
+            Argument::I32(lm_head_i32(rows)?),
+            Argument::I32(lm_head_i32(index.columns)?),
+        ],
+        entries.pdl,
+    )?;
+    record_exact_greedy_scan(recording, &entries, x, rows, index, scratch)?;
+    record_simple_launch(
+        recording,
+        &entries.extra.lmhead_jmeans_bf16_verify,
+        rows_u32,
+        LMHEAD_VERIFY_THREADS,
+        vec![
+            Argument::buffer(out_tokens),
+            Argument::buffer(x),
+            Argument::buffer(scratch.x_stats),
+            Argument::buffer(scratch.max_lb_bits),
+            Argument::buffer(scratch.surv_count),
+            Argument::buffer(scratch.surv_ids),
+            Argument::buffer(scratch.surv_ubs),
+            Argument::buffer(index.weight),
+            Argument::I32(lm_head_i32(index.vocab)?),
+            Argument::I32(lm_head_i32(index.columns)?),
+        ],
+        entries.pdl,
+    )?;
+    Ok(true)
+}
+
+/// Record fused `DFlash2` INT8 `lm_head` + top-k candidate extraction directly into `unary`/`candidates`.
+pub(super) fn dflash_lm_head_topk(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    index: LmHeadIndexBuffers<'_>,
+    buffers: LmHeadTopKBuffers<'_>,
+) -> Result<bool> {
+    if !(1..=LMHEAD_MAX_BATCH_ROWS).contains(&buffers.rows)
+        || !(1..=LMHEAD_MAX_TOPK).contains(&buffers.top_k)
+        || !validate_lm_head_index(index)?
+    {
+        return Ok(false);
+    }
+    let blocks = LMHEAD_TOP_BLOCKS.min(index.vocab.div_ceil(MMA_M));
+    let partials = buffers.rows * blocks * buffers.top_k;
+    if buffers.x.len() != buffers.rows * index.columns
+        || buffers.x_stats.len() != buffers.rows * 2
+        || buffers.unary.len() != buffers.rows * buffers.top_k
+        || buffers.candidates.len() != buffers.rows * buffers.top_k
+        || buffers.partial_values.len() < partials
+        || buffers.partial_ids.len() < partials
+    {
+        return Err(Error::invalid(
+            "dflash lm_head top-k buffer lengths disagree",
+        ));
+    }
+    if !buffers.x.address().is_multiple_of(VECTOR_BYTES) {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    recording.retain(buffers.unary);
+    recording.retain(buffers.candidates);
+    recording.retain(buffers.x);
+    recording.retain(buffers.x_stats);
+    recording.retain(buffers.partial_values);
+    recording.retain(buffers.partial_ids);
+    recording.retain(index.codes);
+    recording.retain(index.scales);
+    let rows_u32 = u32::try_from(buffers.rows).map_err(|_| Error::invalid("dflash topk rows"))?;
+    let blocks_u32 = u32::try_from(blocks).map_err(|_| Error::invalid("dflash topk blocks"))?;
+    record_simple_launch(
+        recording,
+        &entries.extra.lmhead_prepare_x,
+        rows_u32,
+        THREADS,
+        vec![
+            Argument::buffer(buffers.x_stats),
+            Argument::Address(0),
+            Argument::Address(0),
+            Argument::buffer(buffers.x),
+            Argument::I32(lm_head_i32(buffers.rows)?),
+            Argument::I32(lm_head_i32(index.columns)?),
+        ],
+        entries.pdl,
+    )?;
+    record_simple_launch(
+        recording,
+        &entries.extra.dflash_lmhead_topk_int8,
+        blocks_u32,
+        THREADS,
+        vec![
+            Argument::buffer(buffers.partial_values),
+            Argument::buffer(buffers.partial_ids),
+            Argument::buffer(buffers.x),
+            Argument::buffer(buffers.x_stats),
+            Argument::buffer(index.codes),
+            Argument::buffer(index.scales),
+            Argument::I32(lm_head_i32(buffers.rows)?),
+            Argument::I32(lm_head_i32(index.vocab)?),
+            Argument::I32(lm_head_i32(index.columns)?),
+            Argument::I32(lm_head_i32(buffers.top_k)?),
+        ],
+        entries.pdl,
+    )?;
+    record_simple_launch(
+        recording,
+        &entries.extra.dflash_top_finish,
+        rows_u32,
+        LMHEAD_FINISH_THREADS,
+        vec![
+            Argument::buffer(buffers.unary),
+            Argument::buffer(buffers.candidates),
+            Argument::buffer(buffers.partial_values),
+            Argument::buffer(buffers.partial_ids),
+            Argument::I32(lm_head_i32(blocks * buffers.top_k)?),
+            Argument::I32(lm_head_i32(buffers.top_k)?),
+        ],
+        entries.pdl,
     )?;
     Ok(true)
 }

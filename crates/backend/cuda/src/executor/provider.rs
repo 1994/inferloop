@@ -62,12 +62,6 @@ impl CudaExecutor {
             })
             .map(Some)
     }
-    pub(super) fn state_capacity_bytes(&self) -> Result<Option<u64>> {
-        self.capacity_budget().map(Some)
-    }
-    pub(super) fn free_state_bytes(&self) -> Result<Option<u64>> {
-        self.available().map(Some)
-    }
     /// Report physically allocated/free pages, not logical slot tails. A paged pool's pages come
     /// from the engine's ledger; a pool whose slots own whole-capacity caches reports its slots
     /// as pages. Total capacity retains the private path's isolated context ceiling; its

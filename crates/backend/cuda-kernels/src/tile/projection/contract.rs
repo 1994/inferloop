@@ -9,7 +9,10 @@ use crate::contract::grouped_int::{
     CodePacking, GROUPED_INT_GEMM_ROWS, GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntPlan,
     GroupedIntWeight,
 };
-use crate::contract::kernels::{DenseSegment, Projection, SegmentInput, WeightRef};
+use crate::contract::kernels::{
+    DenseSegment, LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers, Projection,
+    SegmentInput, WeightRef,
+};
 use crate::contract::plan::{
     DenseKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, Fp4QuantKind,
     Fp4QuantPlan, Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, LastRowsKind,
@@ -1875,6 +1878,43 @@ impl Projection for TileProjection {
             )
             .map_err(backend_error)?;
         Ok(())
+    }
+
+    fn quantize_lm_head_int8(
+        &self,
+        recording: &Recording<'_>,
+        index: LmHeadIndexBuffers<'_>,
+    ) -> Result<bool> {
+        dense_gemv::quantize_lm_head_int8(self.ordinal, recording, index)
+    }
+
+    fn exact_greedy_lm_head(
+        &self,
+        recording: &Recording<'_>,
+        out_tokens: Buffer<'_, i32>,
+        x: Buffer<'_, f32>,
+        rows: usize,
+        index: LmHeadIndexBuffers<'_>,
+        scratch: LmHeadExactScratch<'_>,
+    ) -> Result<bool> {
+        dense_gemv::exact_greedy_lm_head(
+            self.ordinal,
+            recording,
+            out_tokens,
+            x,
+            rows,
+            index,
+            scratch,
+        )
+    }
+
+    fn dflash_lm_head_topk(
+        &self,
+        recording: &Recording<'_>,
+        index: LmHeadIndexBuffers<'_>,
+        buffers: LmHeadTopKBuffers<'_>,
+    ) -> Result<bool> {
+        dense_gemv::dflash_lm_head_topk(self.ordinal, recording, index, buffers)
     }
 }
 

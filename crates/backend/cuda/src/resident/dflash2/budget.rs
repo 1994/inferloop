@@ -2,7 +2,7 @@
 use super::weights::Geometry;
 use super::{
     DRAFT_MMA_SPLIT_SCRATCH_WIDTH, KEY_TILE, PROMPT_ROWS, ROW_FIELDS, ROW_TILE, SLOT_FIELDS,
-    TOP_BLOCK, split_plan,
+    TOP_BLOCK, exact_topk_id_elements, split_plan,
 };
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::MAX_DENSE_SEGMENT_ROWS;
@@ -123,6 +123,11 @@ pub(super) fn propose_bytes(g: &Geometry, slots: usize, multiprocessors: usize) 
         bytes = bytes
             .checked_add(buffers([vec![rows, DRAFT_MMA_SPLIT_SCRATCH_WIDTH]])?)
             .ok_or_else(|| Error::invalid("DFlash2 MMA scratch overflow"))?;
+    }
+    if let Some(len) = exact_topk_id_elements(rows, g.vocabulary, g.top_k) {
+        bytes = bytes
+            .checked_add(buffers([vec![len]])?)
+            .ok_or_else(|| Error::invalid("DFlash2 exact top-k scratch overflow"))?;
     }
     Ok(bytes)
 }
