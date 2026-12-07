@@ -63,6 +63,8 @@
 
 顺序：MI1 → MI2 → MI3 → MI4，MI5 可以并行。MI1 风险最低，并且后面每一步的进度都由它来度量。
 
+进度：MI1 由 `tools/check/coverage.py` 实现（`make check-rust` 的 lint 部分会运行它）。当前输出为 36 个算子：CPU 36，CUDA 36，Metal 28（另有 `MediaFeature` 在 Metal 上已注册但不能 lower，原因是 Metal 不支持多模态）。
+
 ## 6. MLX 专项（Mac 优先格式）
 
 现状（2026-12-07）：平台层已有 `MlxQuantization`、`AffineFormat`，以及和 GGUF 共用的 `ValueTransform`。Metal 把 MLX 分组重排成块，复用 GGUF 的 kernel（#339）。只有 Qwen3.5 有适配器（`providers/qwen/mlx.rs`，45 行，手抄 `mlx_lm` 的 `sanitize`）。只支持 affine 4/8 bit × group 32/64/128；2/3/5/6 bit 和非 affine 模式（如 mxfp4）一律拒绝。`MlxArchitecture` 只能表达改名和逐元素变换，表达不了 MoE 的专家堆叠 `[E, out, in]`。没有和 mlx-lm 的性能对照。
