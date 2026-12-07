@@ -89,7 +89,8 @@ def check_ownership(member, dependencies):
     if member == "crates/foundation/speculation":
         require(
             not internal - {"infer-core", "infer-ir", "infer-sampling"},
-            f"{member}: speculation semantics depend only on infer-core, infer-ir and infer-sampling",
+            f"{member}: speculation semantics depend only on infer-core, infer-ir and "
+            "infer-sampling",
         )
     if member == "crates/service/spi":
         require(
