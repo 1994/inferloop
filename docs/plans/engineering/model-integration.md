@@ -63,7 +63,21 @@
 
 顺序：MI1 → MI2 → MI3 → MI4，MI5 可以并行。MI1 风险最低，并且后面每一步的进度都由它来度量。
 
-## 6. Kernel 语言规则（CUDA）
+## 6. MLX 专项（Mac 优先格式）
+
+现状（2026-12-07）：平台层已有 `MlxQuantization`、`AffineFormat`，以及和 GGUF 共用的 `ValueTransform`。Metal 把 MLX 分组重排成块，复用 GGUF 的 kernel（#339）。只有 Qwen3.5 有适配器（`providers/qwen/mlx.rs`，45 行，手抄 `mlx_lm` 的 `sanitize`）。只支持 affine 4/8 bit × group 32/64/128；2/3/5/6 bit 和非 affine 模式（如 mxfp4）一律拒绝。`MlxArchitecture` 只能表达改名和逐元素变换，表达不了 MoE 的专家堆叠 `[E, out, in]`。没有和 mlx-lm 的性能对照。
+
+| 编号 | 内容 | 使用者 | 验收 |
+|---|---|---|---|
+| X1 | **统一的 checkpoint 映射契约**：GGUF 与 MLX 适配器共用一套声明式规则（改名、逐元素变换、视图/切片、专家堆叠/拆分）；再提供标准 `mlx_lm` 布局的默认规则，新家族只需填一张小表，甚至不用写代码 | Qwen3.5 现有适配器、GGUF 适配器、下一个 MLX 家族 | Qwen3.5 MLX 改用规则表后输出不变；新增一个家族不写 Rust 代码 |
+| X2 | **专家库视图**：把 GGUF（K6）已有的"堆叠专家库视图"接到 X1 上 | MoE 的 MLX 包 | 一个 MoE MLX tiny 包的 golden 通过 |
+| X3 | **量化编码补全**：2/3/5/6 bit 跨字打包 affine 与 mxfp4，作为平台层编码定义，语义和 CPU 参考写一次；Metal kernel 按位宽参数化 | mlx-community 常见包 | 各编码对照 CPU 参考；端到端对照 mlx-lm 输出 |
+| X4 | 即 MI1：算子覆盖门禁，暴露 Metal 缺口 | 每个新架构 | 同 MI1 |
+| X5 | **mlx-lm 性能对照**：同一台 Mac、同一 MLX 包，比较 decode TPOT、prefill 和 C4 吞吐 | 判断"重排成块复用 GGUF kernel"这条路是否够快 | 如果明显慢于 mlx-lm，就为 Metal 写原生 affine kernel |
+
+顺序：MI1 → X1 + X2 → X5 → 按 X5 的数据决定 X3 和 Metal kernel 的投入。
+
+## 7. Kernel 语言规则（CUDA）
 
 - **按 kernel 类型选语言，不按"统一"。**
   - **cuTile**：张量核心上的计算密集 kernel（prefill GEMM、prefill attention、大批量 MoE GEMM），以及需要在多代 GPU（sm_90/100/120）上用同一份源码的 kernel。手写 `.cu` 要为每代张量核心与数据搬运硬件（`wgmma`+TMA、`tcgen05`+TMEM）各写一遍；cuTile 由编译器适配，前提是在目标卡上实测达标。
@@ -73,7 +87,7 @@
 - **已验收的 kernel 不为换语言而重写。** 只有 profile 证明是瓶颈，或者妨碍部署/启动（JIT 编译开销）时才替换，每次都做数值和性能 A/B。接入多代 GPU 时（见 [portable CUDA targets](portable-cuda-targets.md)），优先把 prefill 张量核心路径做成 cuTile，避免逐代手写。
 - **cuda-oxide 不整体迁移。** 已有的 oxide attention 保留。和 nvcc 相比，oxide 没有已证明的性能优势（唯一一组同算法对照是已删除的 GDN，差 2–5%，0.4.0 上没有重做），却会让调优缓存失效、工具链变重，而且离 MSL 更远。只有在某个热点 kernel 上做出可复现的明显收益时，才考虑扩大使用。
 
-## 7. 自审
+## 8. 自审
 
 - **为什么不先做通用执行器（G1）？** G1 降低的是接入新后端的成本，不是接入新模型的成本。对模型接入来说，算子和融合是主要成本，所以先做 MI1–MI3。G1 按 metal.md 的原计划推进。
 - **为什么不在运行时通用解释图？** 那样会丢掉 CUDA 的图捕获和手写融合，违反性能优先。融合 pass 在编译期把图改写成融合节点，执行路径和今天一样。
