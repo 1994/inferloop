@@ -36,7 +36,7 @@ fn rows(argmax: &[u32]) -> Vec<Vec<f32>> {
         .collect()
 }
 
-fn gate(position: usize, aligned: bool) -> ProposalGate {
+const fn gate(position: usize, aligned: bool) -> ProposalGate {
     ProposalGate {
         depth: 3,
         lanes: 4,
@@ -161,7 +161,7 @@ fn a_sequence_without_a_draft_commits_only_its_submitted_token() -> Result<()> {
             logits: |lane| logits[lane].as_slice(),
         },
     )?;
-    assert!(verdict.accepted.is_empty());
+    assert_eq!(verdict.accepted, []);
     assert_eq!(history, [4, 10]);
     Ok(())
 }

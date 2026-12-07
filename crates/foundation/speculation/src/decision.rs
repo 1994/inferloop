@@ -87,13 +87,17 @@ pub fn decide<'a>(
             accepted = accepted_prefix(
                 candidates,
                 &mut pending,
-                |offset, pending| match selected {
-                    Some(tokens) => tokens
-                        .get(offset)
-                        .copied()
-                        .flatten()
-                        .ok_or_else(|| Error::invariant("verification selected token")),
-                    None => sampler.pick(logits(offset), position + offset + 1, pending),
+                |offset, pending| {
+                    selected.map_or_else(
+                        || sampler.pick(logits(offset), position + offset + 1, pending),
+                        |tokens| {
+                            tokens
+                                .get(offset)
+                                .copied()
+                                .flatten()
+                                .ok_or_else(|| Error::invariant("verification selected token"))
+                        },
+                    )
                 },
                 |token| sampling.is_eos(token),
             )?;
