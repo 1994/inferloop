@@ -96,6 +96,7 @@ impl PreparedAdmission {
             last_service_us: now_us,
             admission: self.admission,
             termination: crate::Termination::default(),
+            reservation_pending: false,
         }
     }
 }
@@ -347,6 +348,9 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         self.discard_prepared();
         self.enqueue_request(id)?;
         if let Some(pending) = self.resources_pending.remove(id) {
+            if let Some(record) = self.host.requests.get_mut(id) {
+                record.reservation_pending = matches!(pending.phase, ResourcePhase::Reserve);
+            }
             self.park_pending(id, pending)?;
         }
         self.event(
@@ -503,20 +507,17 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 });
         let pending = match attempt {
             // A busy resident budget, whether the device owner reports it before the engine's
-            // first poll or a full control lane refuses the command outright, is backpressure,
-            // not a failed submission: keep the host state and retry only after ownership
-            // progresses, exactly as a later retry of the same intent does.
-            Err(error)
-                if error.code == ErrorCode::Capacity
-                    && self.backend.tracks_reservation_intent() =>
-            {
-                Ok(Some(PendingResource {
-                    ticket: None,
-                    phase: ResourcePhase::Reserve,
-                    retry_epoch: Some(self.resource_epoch),
-                    started: self.now_us,
-                }))
-            }
+            // first poll, a full control lane refuses the command outright, or a direct backend
+            // settles the refusal inline, is backpressure, not a failed submission: keep the host
+            // state and retry only after ownership progresses, exactly as a later retry of the
+            // same intent does. The record marks the reservation pending, so finishing a request
+            // that never got one does not ask a direct backend to release state it never held.
+            Err(error) if error.code == ErrorCode::Capacity => Ok(Some(PendingResource {
+                ticket: None,
+                phase: ResourcePhase::Reserve,
+                retry_epoch: Some(self.resource_epoch),
+                started: self.now_us,
+            })),
             attempt => attempt,
         };
         let pending = match pending {

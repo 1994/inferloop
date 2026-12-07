@@ -51,6 +51,10 @@ pub struct RequestRecord {
     /// execution, so a checkpoint does not carry it.
     #[serde(skip)]
     pub termination: Termination,
+    /// The backend has not acknowledged this request's reservation, so it holds no state for it
+    /// yet. Checkpoints are taken with no reservation pending, so a restored record never has it.
+    #[serde(skip)]
+    pub reservation_pending: bool,
 }
 
 /// Diagnostic facts about a request's ending that `FinishReason` does not hold.

@@ -33,7 +33,7 @@
     "cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 553,
+      "src_near": 570,
       "tests": 0
     },
     "cuda-kernels": {
@@ -52,7 +52,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 0,
-      "tests": 15
+      "tests": 18
     },
     "frontdoor": {
       "benches": 0,
@@ -88,7 +88,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 7,
-      "tests": 21
+      "tests": 22
     },
     "observe": {
       "benches": 0,
@@ -99,8 +99,8 @@
     "package": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 81,
-      "tests": 76
+      "src_near": 87,
+      "tests": 79
     },
     "quality": {
       "benches": 0,
@@ -111,19 +111,19 @@
     "recipes": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 6,
+      "src_near": 8,
       "tests": 0
     },
     "runtime": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 26,
-      "tests": 96
+      "tests": 99
     },
     "sampling": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 19,
+      "src_near": 13,
       "tests": 0
     },
     "scheduler": {
@@ -131,6 +131,12 @@
       "src_inline": 0,
       "src_near": 5,
       "tests": 47
+    },
+    "speculation": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 0,
+      "tests": 15
     },
     "spi": {
       "benches": 0,
@@ -203,7 +209,7 @@
   ],
   "gated": {
     "all(feature = \"tile\", target_os = \"linux\"": 1,
-    "feature = \"cuda\"": 1,
+    "feature = \"cuda\"": 2,
     "target_os = \"linux\"": 6,
     "target_os = \"macos\"": 1
   },
@@ -253,7 +259,7 @@
     "requires CUDA hardware; new F32-state/F64-reference contract": 1,
     "requires CUDA hardware; root runs release serially": 3,
     "requires CUDA hardware; run explicitly inside tools/bench/safe-run.sh": 5,
-    "requires CUDA hardware; run inside safe-run": 35,
+    "requires CUDA hardware; run inside safe-run": 36,
     "requires CUDA hardware; run release inside safe-run": 1,
     "requires CUDA hardware; run under safe-run": 30,
     "requires CUDA hardware; run under safe-run in release": 1,
@@ -318,7 +324,7 @@
     "requires GPU and INFER_ATTENTION_GATE; use make check-attention": 1,
     "requires Linux NUMA policy and move_pages query permission; make check-linux-numa": 1,
     "requires NVIDIA GPU; run under tools/bench/safe-run.sh": 6,
-    "requires a CUDA device": 30,
+    "requires a CUDA device": 41,
     "requires a CUDA device and INFER_TEST_MODEL with gated-delta layers": 3,
     "requires a CUDA device; run inside safe-run": 6,
     "requires a CUDA device; timing": 1,
@@ -345,11 +351,11 @@
     }
   ],
   "totals": {
-    "all": 1527,
+    "all": 1571,
     "benches": 0,
-    "src": 1163,
+    "src": 1182,
     "src_inline": 0,
-    "src_near": 1163,
-    "tests": 364
+    "src_near": 1182,
+    "tests": 389
   }
 }

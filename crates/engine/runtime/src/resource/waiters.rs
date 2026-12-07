@@ -14,6 +14,8 @@ pub struct ResourceWaiters {
     head: Option<RequestHandle>,
     tail: Option<RequestHandle>,
     cursor: Option<RequestHandle>,
+    /// A ticketless retry was held back because a direct backend still had a step in flight.
+    held_for_idle: bool,
 }
 impl ResourceWaiters {
     pub fn new(capacity: usize) -> Result<Self> {
@@ -23,7 +25,18 @@ impl ResourceWaiters {
             head: None,
             tail: None,
             cursor: None,
+            held_for_idle: false,
         })
+    }
+    /// Record that a ticketless retry waits for the backend's next idle point.
+    pub const fn hold_for_idle(&mut self) {
+        self.held_for_idle = true;
+    }
+    /// Whether a retry waits for the idle point, clearing the mark.
+    pub const fn take_held_for_idle(&mut self) -> bool {
+        let held = self.held_for_idle;
+        self.held_for_idle = false;
+        held
     }
     pub const fn len(&self) -> usize {
         self.index.len()

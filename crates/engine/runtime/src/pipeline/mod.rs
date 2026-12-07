@@ -177,6 +177,11 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             }
             return Ok(());
         }
+        // A direct backend is idle only between consuming a completion and the next dispatch, so
+        // its deferred resource commands are retried here, before the next step can be submitted.
+        if self.resources_pending.take_held_for_idle() {
+            self.poll_resources(emitted)?;
+        }
         if matches!(mode, DriveMode::Schedule) && self.fault.is_none() {
             self.schedule_next(emitted)?;
         }
