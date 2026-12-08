@@ -9,6 +9,8 @@ mod executor;
 #[cfg(target_os = "macos")]
 mod kv_element;
 #[cfg(target_os = "macos")]
+mod shaders;
+#[cfg(target_os = "macos")]
 pub use executor::{CommandTrace, MetalBackend, MetalConfig, MetalTicket};
 mod registry;
 pub use registry::MetalKernels;

@@ -1,0 +1,232 @@
+// Weight storage decoders: GGML grouped-integer and MLX affine blocks, and per-value access.
+// GGML grouped-integer blocks, decoded exactly as infer_format's reference decoder: a value is
+// factor * (code - zero) or factor * code - bias. `span(row, chunk)` resolves one 32-value chunk's
+// block and sub-block scales once; `Span::decode(at, n, out)` then fills `n` values from offset
+// `at` of that chunk, so a kernel can walk a chunk in pieces without re-reading its scales.
+// Rows are whole blocks, so a row of `width` values is width / values() blocks.
+inline float half_at(device const uchar* p) { return float(*reinterpret_cast<device const half*>(p)); }
+inline uint word_at(device const uchar* p) { return uint(p[0])|uint(p[1])<<8|uint(p[2])<<16|uint(p[3])<<24; }
+// The whole-chunk and single-value forms every block type derives from its Span.
+#define SPAN_FORMS \
+  static void decode(device const uchar* row, uint chunk, thread float* out) { span(row,chunk).decode(0,32,out); } \
+  static float value(device const uchar* row, uint at) { float v; span(row,at/32).decode(at%32,1,&v); return v; }
+struct Q4_0Blocks {
+  static uint values() { return 32; }
+  static uint bytes() { return 18; }
+  struct Span {
+    device const uchar* b; float d;
+    void decode(uint at, uint n, thread float* out) const {
+      for(uint i=0;i<n;i++) { uint v=at+i, byte=b[2+v%16]; out[i]=d*float(int(v<16 ? byte&15 : byte>>4)-8); }
+    }
+  };
+  static Span span(device const uchar* row, uint chunk) { device const uchar* b=row+chunk*18; return {b, half_at(b)}; }
+  SPAN_FORMS
+};
+struct Q4_1Blocks {
+  static uint values() { return 32; }
+  static uint bytes() { return 20; }
+  struct Span {
+    device const uchar* b; float d, bias;
+    void decode(uint at, uint n, thread float* out) const {
+      for(uint i=0;i<n;i++) { uint v=at+i, byte=b[4+v%16]; out[i]=d*float(v<16 ? byte&15 : byte>>4)-bias; }
+    }
+  };
+  static Span span(device const uchar* row, uint chunk) { device const uchar* b=row+chunk*20; return {b, half_at(b), -half_at(b+2)}; }
+  SPAN_FORMS
+};
+struct Q5_0Blocks {
+  static uint values() { return 32; }
+  static uint bytes() { return 22; }
+  struct Span {
+    device const uchar* b; float d; uint high;
+    void decode(uint at, uint n, thread float* out) const {
+      for(uint i=0;i<n;i++) {
+        uint v=at+i, byte=b[6+v%16];
+        out[i]=d*float(int((v<16 ? byte&15 : byte>>4)|((high>>v)&1)<<4)-16);
+      }
+    }
+  };
+  static Span span(device const uchar* row, uint chunk) { device const uchar* b=row+chunk*22; return {b, half_at(b), word_at(b+2)}; }
+  SPAN_FORMS
+};
+struct Q5_1Blocks {
+  static uint values() { return 32; }
+  static uint bytes() { return 24; }
+  struct Span {
+    device const uchar* b; float d, bias; uint high;
+    void decode(uint at, uint n, thread float* out) const {
+      for(uint i=0;i<n;i++) {
+        uint v=at+i, byte=b[8+v%16];
+        out[i]=d*float((v<16 ? byte&15 : byte>>4)|((high>>v)&1)<<4)-bias;
+      }
+    }
+  };
+  static Span span(device const uchar* row, uint chunk) {
+    device const uchar* b=row+chunk*24; return {b, half_at(b), -half_at(b+2), word_at(b+4)};
+  }
+  SPAN_FORMS
+};
+struct Q8_0Blocks {
+  static uint values() { return 32; }
+  static uint bytes() { return 34; }
+  struct Span {
+    device const char* q; float d;
+    void decode(uint at, uint n, thread float* out) const { for(uint i=0;i<n;i++) out[i]=d*float(q[at+i]); }
+  };
+  static Span span(device const uchar* row, uint chunk) {
+    device const uchar* b=row+chunk*34; return {reinterpret_cast<device const char*>(b+2), half_at(b)};
+  }
+  SPAN_FORMS
+};
+// The 6-bit scale and minimum of k-quant group j from the packed 12-byte table.
+inline void k_scale_min(device const uchar* s, uint j, thread uint& scale, thread uint& minimum) {
+  if(j<4) { scale=s[j]&63; minimum=s[j+4]&63; }
+  else { scale=(s[j+4]&15)|((s[j-4]>>6)<<4); minimum=(s[j+4]>>4)|((s[j]>>6)<<4); }
+}
+// Q4_K and Q5_K: chunk `sub` of a 256-value block takes the low (even sub) or high nibble of 32
+// code bytes, Q5_K adds bit `sub` of 32 high-bit bytes.
+template<bool FIFTH>
+struct KBlocks {
+  static uint values() { return 256; }
+  static uint bytes() { return FIFTH ? 176 : 144; }
+  struct Span {
+    device const uchar* q; device const uchar* high; float factor, bias; uint sub;
+    void decode(uint at, uint n, thread float* out) const {
+      for(uint i=at;i<at+n;i++) {
+        uint code=sub%2==0 ? q[i]&15 : q[i]>>4;
+        if(FIFTH) code|=((high[i]>>sub)&1)<<4;
+        out[i-at]=factor*float(code)-bias;
+      }
+    }
+  };
+  static Span span(device const uchar* row, uint chunk) {
+    uint sub=chunk%8;
+    device const uchar* b=row+(chunk/8)*bytes();
+    uint scale, minimum; k_scale_min(b+4, sub, scale, minimum);
+    return {b+(FIFTH ? 48 : 16)+(sub/2)*32, b+16, half_at(b)*float(scale), half_at(b+2)*float(minimum), sub};
+  }
+  SPAN_FORMS
+};
+typedef KBlocks<false> Q4_KBlocks;
+typedef KBlocks<true> Q5_KBlocks;
+struct Q6_KBlocks {
+  static uint values() { return 256; }
+  static uint bytes() { return 210; }
+  struct Span {
+    device const uchar* low; device const uchar* high; device const char* scales; float d; uint part;
+    void decode(uint at, uint n, thread float* out) const {
+      for(uint i=at;i<at+n;i++) {
+        uint code=(part<2 ? low[i]&15 : low[i]>>4)|((high[i]>>(2*part))&3)<<4;
+        out[i-at]=d*float(scales[i/16])*float(int(code)-32);
+      }
+    }
+  };
+  static Span span(device const uchar* row, uint chunk) {
+    device const uchar* b=row+(chunk/8)*210; uint sub=chunk%8, h=sub/4, part=sub%4;
+    return {b+h*64+(part&1)*32, b+128+h*32,
+            reinterpret_cast<device const char*>(b+192)+h*8+part*2, half_at(b+208), part};
+  }
+  SPAN_FORMS
+};
+constant char KVALUES_IQ4NL[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+struct IQ4_NLBlocks {
+  static uint values() { return 32; }
+  static uint bytes() { return 18; }
+  struct Span {
+    device const uchar* q; float d;
+    void decode(uint at, uint n, thread float* out) const {
+      for(uint i=0;i<n;i++) {
+        uint j=at+i;
+        uint nibble=j<16 ? (q[j]&15) : (q[j-16]>>4);
+        out[i]=d*float(KVALUES_IQ4NL[nibble]);
+      }
+    }
+  };
+  static Span span(device const uchar* row, uint chunk) {
+    device const uchar* b=row+chunk*18;
+    return {b+2, half_at(b)};
+  }
+  SPAN_FORMS
+};
+struct IQ4_XSBlocks {
+  static uint values() { return 256; }
+  static uint bytes() { return 136; }
+  struct Span {
+    device const uchar* q; float dl;
+    void decode(uint at, uint n, thread float* out) const {
+      for(uint i=0;i<n;i++) {
+        uint j=at+i;
+        uint nibble=j<16 ? (q[j]&15) : (q[j-16]>>4);
+        out[i]=dl*float(KVALUES_IQ4NL[nibble]);
+      }
+    }
+  };
+  static Span span(device const uchar* row, uint chunk) {
+    device const uchar* b=row+(chunk/8)*136;
+    uint sub=chunk%8;
+    float d=half_at(b);
+    ushort sh=ushort(b[2])|(ushort(b[3])<<8);
+    uint sl=b[4+sub/2];
+    int ls=int(((sl>>(4*(sub&1)))&15)|(((sh>>(2*sub))&3)<<4));
+    return {b+8+sub*16, d*float(ls-32)};
+  }
+  SPAN_FORMS
+};
+// MLX affine groups, repacked at load as [scale f32][bias f32][SPAN codes of BITS bits, packed
+// little-endian as MLX packs them]; a value is fma(scale, code, bias).
+template<uint BITS, uint SPAN>
+struct AffineBlocks {
+  static uint values() { return SPAN; }
+  static uint bytes() { return 8+SPAN*BITS/8; }
+  struct Span {
+    device const uchar* codes; float scale, bias; uint sub;
+    void decode(uint at, uint n, thread float* out) const {
+      for(uint i=0;i<n;i++) {
+        uint j=sub+at+i;
+        uint code=BITS==8 ? uint(codes[j]) : (j%2==0 ? codes[j/2]&15 : codes[j/2]>>4);
+        out[i]=fma(scale,float(code),bias);
+      }
+    }
+  };
+  static Span span(device const uchar* row, uint chunk) {
+    uint first=chunk*32;
+    device const uchar* b=row+(first/SPAN)*bytes();
+    return {b+8, *reinterpret_cast<device const float*>(b), *reinterpret_cast<device const float*>(b+4), first%SPAN};
+  }
+  SPAN_FORMS
+};
+typedef AffineBlocks<4,32> Affine4G32Blocks;
+typedef AffineBlocks<4,64> Affine4G64Blocks;
+typedef AffineBlocks<4,128> Affine4G128Blocks;
+typedef AffineBlocks<8,32> Affine8G32Blocks;
+typedef AffineBlocks<8,64> Affine8G64Blocks;
+typedef AffineBlocks<8,128> Affine8G128Blocks;
+// The value at (row, col) of a `width`-wide matrix in any storage encoding.
+inline float matrix_value(device const float* data, uint row, uint col, uint width, uint encoding) {
+  device const uchar* bytes=reinterpret_cast<device const uchar*>(data);
+  switch(encoding) {
+    case INFER_ENCODING_Q4_0: return Q4_0Blocks::value(bytes+row*(width/32)*18, col);
+    case INFER_ENCODING_Q4_1: return Q4_1Blocks::value(bytes+row*(width/32)*20, col);
+    case INFER_ENCODING_Q5_0: return Q5_0Blocks::value(bytes+row*(width/32)*22, col);
+    case INFER_ENCODING_Q5_1: return Q5_1Blocks::value(bytes+row*(width/32)*24, col);
+    case INFER_ENCODING_Q8_0: return Q8_0Blocks::value(bytes+row*(width/32)*34, col);
+    case INFER_ENCODING_Q4_K: return Q4_KBlocks::value(bytes+row*(width/256)*144, col);
+    case INFER_ENCODING_Q5_K: return Q5_KBlocks::value(bytes+row*(width/256)*176, col);
+    case INFER_ENCODING_Q6_K: return Q6_KBlocks::value(bytes+row*(width/256)*210, col);
+    case INFER_ENCODING_IQ4_NL: return IQ4_NLBlocks::value(bytes+row*(width/32)*18, col);
+    case INFER_ENCODING_IQ4_XS: return IQ4_XSBlocks::value(bytes+row*(width/256)*136, col);
+#define AFFINE_VALUE(CODE, TYPE) case CODE: return TYPE::value(bytes+row*(width/TYPE::values())*TYPE::bytes(), col);
+    AFFINE_VALUE(INFER_ENCODING_AFFINE4G32, Affine4G32Blocks)
+    AFFINE_VALUE(INFER_ENCODING_AFFINE4G64, Affine4G64Blocks)
+    AFFINE_VALUE(INFER_ENCODING_AFFINE4G128, Affine4G128Blocks)
+    AFFINE_VALUE(INFER_ENCODING_AFFINE8G32, Affine8G32Blocks)
+    AFFINE_VALUE(INFER_ENCODING_AFFINE8G64, Affine8G64Blocks)
+    AFFINE_VALUE(INFER_ENCODING_AFFINE8G128, Affine8G128Blocks)
+    default: {
+      uint at=row*width+col;
+      if(encoding==INFER_ENCODING_BF16) return as_type<float>(uint(reinterpret_cast<device const ushort*>(data)[at])<<16);
+      if(encoding==INFER_ENCODING_F16) return float(reinterpret_cast<device const half*>(data)[at]);
+      return data[at];
+    }
+  }
+}

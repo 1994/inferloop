@@ -62,11 +62,38 @@ impl KernelProvider for MetalKernels {
             estimated_ns: 1,
             source: SourceLocation {
                 crate_name: "infer-backend-metal".into(),
-                file: "crates/backend/metal/src/kernels.metal".into(),
+                file: format!(
+                    "crates/backend/metal/src/kernels/{}.metal",
+                    family(operation)
+                ),
                 function: shader(operation).into(),
             },
         })
         .collect()
+    }
+}
+/// The kernel family file under `src/kernels` that holds the operation's shader.
+const fn family(op: Operation) -> &'static str {
+    match op {
+        Operation::TokenEmbedding
+        | Operation::Split
+        | Operation::Silu
+        | Operation::Sigmoid
+        | Operation::GeluTanh
+        | Operation::Multiply
+        | Operation::Residual
+        | Operation::Softcap
+        | Operation::SoftcapGlu
+        | Operation::GatedUpdate => "elementwise",
+        Operation::MatMul | Operation::LmHead => "linear",
+        Operation::RmsNorm | Operation::GatedNorm | Operation::UnitNorm => "norm",
+        Operation::Rope | Operation::Attention => "attention",
+        Operation::Convolution | Operation::LinearAttention | Operation::ShortConvolution => {
+            "recurrent"
+        }
+        Operation::MoeRoute | Operation::ExpertMatMul | Operation::MoeCombine => "moe",
+        Operation::DepthMix | Operation::HeadClip => "block_residual",
+        _ => "hyper_connection",
     }
 }
 pub const fn shader(op: Operation) -> &'static str {

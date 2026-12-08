@@ -8,6 +8,7 @@ use crate::constants::MAX_PREFIX_ENTRIES;
 use crate::constants::MAX_TICKET_TASKS;
 use crate::constants::MIB;
 use crate::device::pack_affine;
+use crate::shaders::SOURCES;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_ir::AffineFormat;
@@ -138,7 +139,9 @@ fn preflight(
 fn identity(model: &ModelIr, payload: &str, config: &MetalConfig) -> Result<String> {
     let block_size = config.block_size;
     let mut digest = Sha256::new();
-    digest.update(include_bytes!("../kernels.metal"));
+    for family in SOURCES {
+        digest.update(family.as_bytes());
+    }
     digest.update(b"fast-math=false;compute=f32;native-weights;layer-major-v1;kv=");
     digest.update(config.kv_cache.label().as_bytes());
     digest.update(serde_json::to_vec(model).map_err(|e| Error::invalid(e.to_string()))?);
