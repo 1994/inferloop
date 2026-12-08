@@ -240,8 +240,11 @@ fn run_worker_for(command: &mut Command, timeout: Duration) -> Result<()> {
 /// The child owns its process group, including any JIT compiler subprocesses. Returns whether
 /// the signal was sent.
 fn kill_group(group: u32) -> bool {
+    // `kill` runs in its own process group: inside the target group it would kill itself too and
+    // report failure, so the caller would abort before the group's SIGKILL arrives.
     Command::new("/bin/kill")
         .args(["-KILL", "--", &format!("-{group}")])
+        .process_group(0)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
