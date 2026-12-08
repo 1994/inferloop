@@ -10,6 +10,7 @@ use crate::contract::kernels::{
 };
 use crate::contract::plan::{ConvKernel, DeltaKernel, DeltaStepPlan, RecurrentShape};
 use crate::contract::recording::Recording;
+use crate::tile::hyper_connection;
 use crate::tile::projection::retyped_bf16;
 use crate::tile::{backend_error, borrowed, capture_scope};
 use cuda_core::DType;
@@ -452,6 +453,25 @@ impl Recurrent for TileRecurrent {
         channels: usize,
         buffers: ConvBuffers<'_>,
     ) -> Result<()> {
+        if let ConvKernel::Verify {
+            slots,
+            lanes,
+            fields,
+            ..
+        } = kernel
+            && hyper_connection::gdn_conv_verify_lanes(
+                self.ordinal,
+                recording,
+                slots,
+                lanes,
+                channels,
+                fields,
+                &buffers,
+                None,
+            )?
+        {
+            return Ok(());
+        }
         let scope = capture_scope(recording)?;
         let weight = self.tensor(
             recording,
@@ -482,6 +502,35 @@ impl Recurrent for TileRecurrent {
                 fixed,
             ),
         }
+    }
+
+    fn conv_verify_staged(
+        &self,
+        recording: &Recording<'_>,
+        kernel: ConvKernel,
+        channels: usize,
+        buffers: ConvBuffers<'_>,
+        staged_input: Buffer<'_, f32>,
+    ) -> Result<bool> {
+        let ConvKernel::Verify {
+            slots,
+            lanes,
+            fields,
+            ..
+        } = kernel
+        else {
+            return Ok(false);
+        };
+        hyper_connection::gdn_conv_verify_lanes(
+            self.ordinal,
+            recording,
+            slots,
+            lanes,
+            channels,
+            fields,
+            &buffers,
+            Some(staged_input),
+        )
     }
 
     fn chunk(

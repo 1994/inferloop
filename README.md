@@ -93,7 +93,7 @@ Unsupported request fields are rejected with typed errors rather than silently i
 
 All published numbers come from repeated release runs on documented hardware, commands, and workloads with raw timing breakdowns recorded in dedicated performance reports:
 
-- **[Qwen4-35B-A3B Performance Report](docs/plans/performance/qwen4-35b-a3b.md)** — RTX 5090 release benchmarks for `Qwen4-35B-A3B-NVFP4` (Solo `208.8 tok/s` decode / `4.35 ms/step`), `Qwen4-35B-A3B-NVFP4 + DFlash2` (`384.4 tok/s` math, up to `827.2 tok/s` median / `839.7 tok/s` peak on high-acceptance workloads, `9.03 ms` full step with `0.97 ms` draft propose), and `Qwen4-35B-A3B-UD-Q4_K_S` GGUF (`210.6 tok/s` decode).
+- **[Qwen4-35B-A3B Performance Report](docs/plans/performance/qwen4-35b-a3b.md)** — RTX 5090 release benchmarks for `Qwen4-35B-A3B-NVFP4 + DFlash2` (**`503.0 tok/s`** math, **`255.7 tok/s`** Rust code, up to **`926.5 tok/s`** median / **`928.4 tok/s`** peak on high-acceptance workloads, **`7.77 ms`** full step / `7.52 ms` p10 with `6.60 ms` 40-layer verification and `0.98 ms` draft propose), `Qwen4-35B-A3B-NVFP4` Solo (`4.28 ms` clean GPU step), and `Qwen4-35B-A3B-UD-Q4_K_S` GGUF (`4.32 ms` clean step).
 - **[EmbeddingGemma 2 Performance Report](docs/plans/performance/embedding-gemma2.md)** — RTX 5090 and Apple Silicon benchmarks across single-request batching, high-concurrency serving (up to `387k tok/s` and `3,876 QPS`), multimodal image+text embeddings, and cross-generation `sm_80`–`sm_120` verification.
 - **[Performance Baseline Contract](docs/plans/performance/baseline.md)** · **[GGUF Grouped-Int Plan](docs/plans/performance/gguf-grouped-int.md)** · **[Roadmap](docs/plans/README.md)**.
 

@@ -11,8 +11,8 @@
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "146becc0e0fad0882c4c59f5109bfe8941e45ee01947797c66582ea22aa9e3b3",
-  "ptx_sha256": "c31f60b49db2ababc45fe0d327d4f0b16a55e82e936fde349a96faba182f9708",
+  "source_sha256": "a1ec1fce72425abc25cd26bb823f4decbf90294d1d9ac94d494a739a264ef181",
+  "ptx_sha256": "1a2e02cf95c6b852d3da9cfea64c3378cf9081d9aa207dbf128c80ba98b7a4d8",
   "numeric_evidence": "crates/backend/cuda/src/resident/capture_hyper_connection.rs against infer-reference-ops",
   "contract": "Hyper-connection and Engram/PLE decoder operators including fused scale+split+SiLU and gated-add+scatter (SM90+ PDL tier)"
 }

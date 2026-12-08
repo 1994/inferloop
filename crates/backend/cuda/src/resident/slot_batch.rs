@@ -872,8 +872,32 @@ impl SlotPool {
         Ok((lane_external, pinned_external))
     }
 
+    /// Order `device`'s stream after any pending auxiliary recurrent commit across every verify
+    /// rung without stalling the host.
+    fn wait_pending_commits(&self, device: &CudaDevice) -> Result<()> {
+        if let Some(graph) = &self.verify {
+            graph.wait_commit(device)?;
+        }
+        for graph in &self.narrow {
+            graph.wait_commit(device)?;
+        }
+        Ok(())
+    }
+
+    /// Synchronize any auxiliary recurrent commit streams with the host.
+    fn drain_pending_commits(&self) -> Result<()> {
+        if let Some(graph) = &self.verify {
+            graph.drain_commit()?;
+        }
+        for graph in &self.narrow {
+            graph.drain_commit()?;
+        }
+        Ok(())
+    }
+
     /// Drain in-flight detached work before the pool's buffers free.
     fn barrier(&self) -> Result<()> {
+        self.drain_pending_commits()?;
         match (&self.decode, &self.verify) {
             (Some(graph), _) => graph.barrier(),
             (None, Some(graph)) => graph.barrier(),
@@ -900,6 +924,9 @@ impl SlotPool {
 
     #[cfg(test)]
     pub(crate) fn test_states(&self, slot: usize) -> (&States, &NarrowCaches) {
+        if let Err(error) = self.drain_pending_commits() {
+            tracing::error!(target: "infer::cuda", %error, "test_states commit drain failed");
+        }
         (&self.states[slot], &self.fp8[slot])
     }
 
@@ -1039,6 +1066,7 @@ impl SlotPool {
         &self,
         slot: usize,
     ) -> Result<(States, NarrowCaches, Allocation<i32>)> {
+        self.drain_pending_commits()?;
         let fp8 = self
             .fp8
             .get(slot)
@@ -1321,6 +1349,7 @@ impl SlotPool {
         if slot >= self.width() || rows > self.capacity {
             return Err(Error::invalid("slot bind index or prefix length"));
         }
+        self.wait_pending_commits(device)?;
         // The kernels resolve KV positions through this table, so it must cover the slot's
         // whole capacity.
         let blocks = i32::try_from(self.capacity.div_ceil(KV_BLOCK_TOKENS))
@@ -1444,6 +1473,7 @@ impl SlotPool {
         with_kv: bool,
         device: &CudaDevice,
     ) -> Result<(States, NarrowCaches)> {
+        self.wait_pending_commits(device)?;
         let exported = self.export_queued(slot, rows, with_kv, device);
         // A partial export has queued copies into tensors it is about to drop; settle them first.
         if exported.is_err() {
@@ -1542,6 +1572,7 @@ impl SlotPool {
         lanes: &[SlotLane],
         plain_greedy: bool,
     ) -> Result<batch::BatchReadout> {
+        self.wait_pending_commits(device)?;
         if self
             .decode
             .as_ref()
@@ -1649,6 +1680,7 @@ impl SlotPool {
         lanes: &[SlotVerifyLane],
         plain_greedy: bool,
     ) -> Result<batch::BatchReadout> {
+        self.wait_pending_commits(device)?;
         let full = self
             .verify
             .as_mut()
@@ -1705,6 +1737,7 @@ impl SlotPool {
         slot: usize,
         accepted: usize,
     ) -> Result<()> {
+        self.wait_pending_commits(device)?;
         self.commit_active(|graph| graph.commit(device, slot, accepted))
     }
 
@@ -1719,6 +1752,7 @@ impl SlotPool {
         if let [(slot, accepted)] = commits {
             return self.commit_verify(device, *slot, *accepted);
         }
+        self.wait_pending_commits(device)?;
         self.commit_active(|graph| graph.commit_many(device, commits))
     }
 

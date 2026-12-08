@@ -2,10 +2,12 @@
 use super::slot_recurrent as fused;
 use crate::contract::buffer::Buffer;
 use crate::contract::kernels::{
-    CONV_HISTORY, FusedConvBuffers, FusedDeltaBuffers, LaneBuffers, PoolDeltaBuffers, RecurrentPool,
+    CONV_HISTORY, DELTA_STAGED_INPUTS, FusedConvBuffers, FusedDeltaBuffers, LaneBuffers,
+    PoolDeltaBuffers, RecurrentPool,
 };
 use crate::contract::plan::{DeltaStepPlan, PoolConvPlan, PoolDeltaPlan};
 use crate::contract::recording::Recording;
+use crate::tile::hyper_connection;
 use crate::tile::runtime::Device;
 use crate::tile::{backend_error, borrowed, capture_scope};
 use cuda_core::DType;
@@ -281,6 +283,16 @@ impl RecurrentPool for TileRecurrentPool {
         output: Buffer<'_, f32>,
         buffers: PoolDeltaBuffers<'_>,
     ) -> Result<()> {
+        if hyper_connection::gdn_delta_verify_lanes(
+            self.ordinal,
+            recording,
+            plan,
+            output,
+            &buffers,
+            None,
+        )? {
+            return Ok(());
+        }
         let scope = capture_scope(recording)?;
         let PoolDeltaPlan {
             key_heads,
@@ -352,6 +364,24 @@ impl RecurrentPool for TileRecurrentPool {
                         .map_err(backend_error)
                 }
             }
+        )
+    }
+
+    fn delta_verify_pool_staged(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PoolDeltaPlan,
+        output: Buffer<'_, f32>,
+        buffers: PoolDeltaBuffers<'_>,
+        staged: [Buffer<'_, f32>; DELTA_STAGED_INPUTS],
+    ) -> Result<bool> {
+        hyper_connection::gdn_delta_verify_lanes(
+            self.ordinal,
+            recording,
+            plan,
+            output,
+            &buffers,
+            Some(staged),
         )
     }
 

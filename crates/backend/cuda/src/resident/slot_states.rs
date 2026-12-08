@@ -1,7 +1,7 @@
 //! Contiguous pool state families with the same per-slot views used by homes and fallback graphs.
 use super::program;
 use super::shaped::StateTensor;
-use super::slot_recurrent::{LANES, ValueDevice, covers, fused_block, value_split};
+use super::slot_recurrent::{LANES, Staging, ValueDevice, covers, fused_block, value_split};
 use super::{ActivationArena, buffers::buffer, capture::error};
 use super::{batch::States, program::ProgramWeights};
 use crate::constants::METADATA_FIELDS;
@@ -237,6 +237,88 @@ pub(super) fn prepare_parameters(
         result.insert(node.id, parameters);
     }
     Ok(result)
+}
+
+/// Record pooled delta verification while staging `(qkv, beta, alpha)` inline for commit.
+/// Returns `Ok(true)` only when both the verify kernel and inline staging were recorded.
+pub(super) fn record_batch_staged(
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    arena: &ActivationArena,
+    batch: &VerifyBatch<'_>,
+    hardware: ValueDevice,
+    staging: &Staging,
+    node_index: usize,
+) -> Result<bool> {
+    let TensorOp::Delta {
+        key_heads,
+        value_heads,
+        key_dim,
+        value_dim,
+        value_order,
+    } = node.op
+    else {
+        return Ok(false);
+    };
+    let Some(parameters) = batch.parameters.get(&node.id) else {
+        return Ok(false);
+    };
+    let (Some(sq), Some(sb), Some(sa)) = (
+        staging.root(node_index, 0),
+        staging.root(node_index, 1),
+        staging.root(node_index, 2),
+    ) else {
+        return Ok(false);
+    };
+    let roots = batch
+        .roots
+        .get(&node.states[0])
+        .ok_or_else(|| error("pooled delta owner"))?;
+    let [state] = roots.as_slice() else {
+        return Err(error("pooled delta state layout"));
+    };
+    let lanes = batch.lanes;
+    let slots = arena.lanes() / lanes;
+    let split = value_split(hardware, value_heads, value_dim, slots).map_err(error)?;
+    let block = fused_block(value_dim, split);
+    let index = arena.slot(node.outputs[0]).map_err(error)?;
+    let output = arena
+        .buffer(index)
+        .and_then(|output| {
+            output.require(
+                "pooled delta output",
+                slots * lanes * value_heads * value_dim,
+            )
+        })
+        .map_err(error)?;
+    batch
+        .kernels
+        .recurrent_pool
+        .delta_verify_pool_staged(
+            scope,
+            &PoolDeltaPlan {
+                key_heads,
+                value_heads,
+                key_run: value_order.key_run(key_heads, value_heads),
+                dim: key_dim,
+                block,
+                slots,
+                lanes,
+                fields: METADATA_FIELDS,
+                fused: lanes == LANES,
+            },
+            output,
+            PoolDeltaBuffers {
+                state: state.buffer(),
+                qkv: arena.activation(node.inputs[0]).map_err(error)?,
+                beta: arena.activation(node.inputs[1]).map_err(error)?,
+                alpha: arena.activation(node.inputs[2]).map_err(error)?,
+                parameters: buffer(parameters)?,
+                metadata: buffer(batch.metadata)?,
+            },
+            [buffer(sq)?, buffer(sb)?, buffer(sa)?],
+        )
+        .map_err(error)
 }
 
 /// Use the slot axis when its immutable constants and contiguous state family are available.

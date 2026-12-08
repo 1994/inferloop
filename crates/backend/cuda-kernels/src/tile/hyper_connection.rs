@@ -4,7 +4,10 @@
     reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
 )]
 use crate::contract::buffer::{Buffer, Owner};
+use crate::contract::draft::DraftWalk;
 use crate::contract::hyper_connection::{HyperConnectionOps, StreamShape};
+use crate::contract::kernels::{ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBuffers, StateBuffer};
+use crate::contract::plan::PoolDeltaPlan;
 use crate::contract::recording::{Foreign, Recording};
 use crate::tile::backend_error;
 use crate::tile::runtime::{Argument, KernelLaunch};
@@ -28,7 +31,7 @@ const MAX_ROW_THREADS: u32 = 1024;
 /// Vector lane width for `float4` elementwise hyper-connection kernels.
 const VEC4: usize = 4;
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 19] = [
+const ENTRIES: [&str; 23] = [
     "hc_scale_const",
     "hc_stream_broadcast",
     "hc_grouped_rms_norm",
@@ -48,7 +51,21 @@ const ENTRIES: [&str; 19] = [
     "ple_gather_f32",
     "ple_gather_q8_0",
     "ple_gather_iq4_nl",
+    "gdn_conv_verify_lanes",
+    "gdn_delta_verify_lanes_bf16",
+    "gdn_delta_verify_lanes_f32",
+    "dflash_select_walk",
 ];
+/// Head dimension supported by the hand-written PDL GDN verify kernel.
+const GDN_VERIFY_DIM: usize = 128;
+/// Value column chunks per head (`128 / 16`) in `gdn_delta_verify_lanes_*`.
+const GDN_VERIFY_CHUNKS: usize = 8;
+/// Threads per CTA for `gdn_conv_verify_lanes` and `gdn_delta_verify_lanes_*`.
+const COMPACT_THREADS: u32 = 128;
+/// Maximum `top_k` candidates supported by `dflash_select_walk`.
+const WALK_MAX_TOPK: usize = 16;
+/// Maximum selector rank supported by `dflash_select_walk`.
+const WALK_MAX_RANK: usize = 4096;
 
 struct Entries {
     functions: BTreeMap<&'static str, Arc<Function>>,
@@ -593,4 +610,236 @@ impl HyperConnectionOps for TileHyperConnection {
             ],
         )
     }
+}
+
+/// Record PDL causal Conv1d + `SiLU` verification across candidate lanes (`kernel == 4`),
+/// optionally staging `buffers.input` inline into `staged_input` for commit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Binds convolution verify buffers and optional inline commit staging"
+)]
+pub(in crate::tile) fn gdn_conv_verify_lanes(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    slots: usize,
+    lanes: usize,
+    channels: usize,
+    fields: usize,
+    buffers: &ConvBuffers<'_>,
+    staged_input: Option<Buffer<'_, f32>>,
+) -> Result<bool> {
+    if slots == 0 || lanes == 0 || channels == 0 || !channels.is_multiple_of(VEC4) {
+        return Ok(false);
+    }
+    let [h0, h1, h2] = buffers.history;
+    let total = slots * lanes * channels;
+    let hist = slots * channels;
+    if buffers.output.len() != total
+        || buffers.input.len() != total
+        || h0.len() != hist
+        || h1.len() != hist
+        || h2.len() != hist
+        || buffers.weight.len() != channels * VEC4
+        || staged_input.is_some_and(|staged| staged.len() != total)
+    {
+        return Ok(false);
+    }
+    let Some(loaded) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let Some(function) = loaded.functions.get("gdn_conv_verify_lanes") else {
+        return Ok(false);
+    };
+    let c_blocks = channels.div_ceil(COMPACT_THREADS as usize);
+    let blocks = u32::try_from(slots * c_blocks)
+        .map_err(|_| Error::invalid("gdn conv verify grid overflow"))?;
+    recording.retain(buffers.output);
+    let staged_arg = staged_input.map_or(Argument::Address(0), |staged| {
+        recording.retain(staged);
+        Argument::buffer(staged)
+    });
+    recording.retain(buffers.input);
+    recording.retain(h0);
+    recording.retain(h1);
+    recording.retain(h2);
+    recording.retain(buffers.weight);
+    recording.retain(buffers.metadata);
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid: blocks,
+            threads: COMPACT_THREADS,
+            arguments: vec![
+                Argument::buffer(buffers.output),
+                staged_arg,
+                Argument::buffer(buffers.input),
+                Argument::buffer(h0),
+                Argument::buffer(h1),
+                Argument::buffer(h2),
+                Argument::buffer(buffers.weight),
+                Argument::buffer(buffers.metadata),
+                Argument::I32(idx(slots)?),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(channels)?),
+                Argument::I32(idx(fields)?),
+            ],
+            dependent: loaded.pdl,
+        },
+        vec![Arc::clone(function) as Owner],
+    )?;
+    Ok(true)
+}
+
+/// Record PDL read-only GDN verification across candidate lanes (`dim == 128`), optionally staging
+/// `(qkv, beta, alpha)` inline for commit.
+pub(in crate::tile) fn gdn_delta_verify_lanes(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &PoolDeltaPlan,
+    output: Buffer<'_, f32>,
+    buffers: &PoolDeltaBuffers<'_>,
+    staged: Option<[Buffer<'_, f32>; DELTA_STAGED_INPUTS]>,
+) -> Result<bool> {
+    if plan.dim != GDN_VERIFY_DIM
+        || plan.slots == 0
+        || plan.lanes == 0
+        || plan.key_heads == 0
+        || plan.value_heads == 0
+        || plan.key_run == 0
+    {
+        return Ok(false);
+    }
+    if let Some([sq, sb, sa]) = staged
+        && (sq.len() != buffers.qkv.len()
+            || sb.len() != buffers.beta.len()
+            || sa.len() != buffers.alpha.len())
+    {
+        return Ok(false);
+    }
+    let Some(loaded) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let (name, state_arg) = match buffers.state {
+        StateBuffer::Bf16(state) => {
+            recording.retain(state);
+            ("gdn_delta_verify_lanes_bf16", Argument::buffer(state))
+        }
+        StateBuffer::F32(state) => {
+            recording.retain(state);
+            ("gdn_delta_verify_lanes_f32", Argument::buffer(state))
+        }
+    };
+    let Some(function) = loaded.functions.get(name) else {
+        return Ok(false);
+    };
+    let blocks = u32::try_from(plan.slots * plan.value_heads * GDN_VERIFY_CHUNKS)
+        .map_err(|_| Error::invalid("gdn delta verify grid overflow"))?;
+    let (qkv_staged_arg, beta_staged_arg, alpha_staged_arg) = staged.map_or(
+        (
+            Argument::Address(0),
+            Argument::Address(0),
+            Argument::Address(0),
+        ),
+        |[qkv_staged, beta_staged, alpha_staged]| {
+            recording.retain(qkv_staged);
+            recording.retain(beta_staged);
+            recording.retain(alpha_staged);
+            (
+                Argument::buffer(qkv_staged),
+                Argument::buffer(beta_staged),
+                Argument::buffer(alpha_staged),
+            )
+        },
+    );
+    recording.retain(output);
+    recording.retain(buffers.qkv);
+    recording.retain(buffers.beta);
+    recording.retain(buffers.alpha);
+    recording.retain(buffers.parameters);
+    recording.retain(buffers.metadata);
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid: blocks,
+            threads: COMPACT_THREADS,
+            arguments: vec![
+                Argument::buffer(output),
+                qkv_staged_arg,
+                beta_staged_arg,
+                alpha_staged_arg,
+                state_arg,
+                Argument::buffer(buffers.qkv),
+                Argument::buffer(buffers.beta),
+                Argument::buffer(buffers.alpha),
+                Argument::buffer(buffers.parameters),
+                Argument::buffer(buffers.metadata),
+                Argument::I32(idx(plan.slots)?),
+                Argument::I32(idx(plan.lanes)?),
+                Argument::I32(idx(plan.key_heads)?),
+                Argument::I32(idx(plan.value_heads)?),
+                Argument::I32(idx(plan.key_run)?),
+                Argument::I32(idx(plan.fields)?),
+            ],
+            dependent: loaded.pdl,
+        },
+        vec![Arc::clone(function) as Owner],
+    )?;
+    Ok(true)
+}
+
+/// Record PDL warp-parallel greedy walk over the `DFlash2` candidate lattice.
+pub(in crate::tile) fn dflash_select_walk(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    walk: &DraftWalk<'_>,
+) -> Result<bool> {
+    if walk.slots == 0
+        || walk.block == 0
+        || walk.top_k == 0
+        || walk.top_k > WALK_MAX_TOPK
+        || walk.rank == 0
+        || walk.rank > WALK_MAX_RANK
+    {
+        return Ok(false);
+    }
+    let Some(loaded) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let Some(function) = loaded.functions.get("dflash_select_walk") else {
+        return Ok(false);
+    };
+    let blocks = u32::try_from(walk.slots)
+        .map_err(|_| Error::invalid("dflash select walk grid overflow"))?;
+    let threads =
+        u32::try_from(walk.top_k).map_err(|_| Error::invalid("dflash select walk threads"))? * WARP;
+    recording.retain(walk.tokens);
+    recording.retain(walk.candidates);
+    recording.retain(walk.unary);
+    recording.retain(walk.selector);
+    recording.retain(walk.predecessor);
+    recording.retain(walk.successor);
+    recording.retain(walk.anchors);
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid: blocks,
+            threads,
+            arguments: vec![
+                Argument::buffer(walk.tokens),
+                Argument::buffer(walk.candidates),
+                Argument::buffer(walk.unary),
+                Argument::buffer(walk.selector),
+                Argument::buffer(walk.predecessor),
+                Argument::buffer(walk.successor),
+                Argument::buffer(walk.anchors),
+                Argument::I32(idx(walk.slots)?),
+                Argument::I32(idx(walk.rank)?),
+                Argument::I32(idx(walk.top_k)?),
+                Argument::I32(idx(walk.block)?),
+            ],
+            dependent: loaded.pdl,
+        },
+        vec![Arc::clone(function) as Owner],
+    )?;
+    Ok(true)
 }

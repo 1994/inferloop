@@ -3,7 +3,7 @@ use super::{
     ActivationArena, ProgramWeights,
     buffers::buffer,
     capture::error,
-    slot_recurrent::{LANES, covers},
+    slot_recurrent::{LANES, Staging, covers},
     slot_states::VerifyBatch,
 };
 use crate::constants::METADATA_FIELDS;
@@ -12,6 +12,76 @@ use infer_cuda_kernels::contract::{ConvBuffers, ConvKernel, Recording};
 use infer_ir::{TensorNode, TensorOp};
 #[cfg(test)]
 use std::cell::Cell;
+
+/// Record pooled convolution verification while staging `node.inputs[0]` inline for commit.
+/// Returns `Ok(true)` only when both the verify kernel and inline staging were recorded.
+pub(super) fn record_staged(
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    arena: &ActivationArena,
+    batch: &VerifyBatch<'_>,
+    weights: &ProgramWeights,
+    staging: &Staging,
+    node_index: usize,
+) -> Result<bool> {
+    #[cfg(test)]
+    if DISABLED.get() {
+        return Ok(false);
+    }
+    let TensorOp::Conv { channels, .. } = node.op else {
+        return Ok(false);
+    };
+    if !covers(node) || weights.constants.contains_key(&node.inputs[0]) {
+        return Ok(false);
+    }
+    let Some(weight) = weights.constants.get(&node.inputs[1]) else {
+        return Ok(false);
+    };
+    let Some(staged_root) = staging.root(node_index, 0) else {
+        return Ok(false);
+    };
+    let state = batch
+        .roots
+        .get(&node.states[0])
+        .ok_or_else(|| error("pooled convolution owner"))?;
+    let [oldest, middle, newest] = state.as_slice() else {
+        return Err(error("pooled convolution state layout"));
+    };
+    let lanes = batch.lanes;
+    let slots = arena.lanes() / lanes;
+    let index = arena.slot(node.outputs[0]).map_err(error)?;
+    let output = arena
+        .buffer(index)
+        .and_then(|output| output.require("pooled convolution output", slots * lanes * channels))
+        .map_err(error)?;
+    let recorded = weights
+        .kernels
+        .recurrent
+        .conv_verify_staged(
+            scope,
+            ConvKernel::Verify {
+                slots,
+                lanes,
+                fields: METADATA_FIELDS,
+                fused: lanes == LANES,
+            },
+            channels,
+            ConvBuffers {
+                output,
+                history: [buffer(oldest)?, buffer(middle)?, buffer(newest)?],
+                input: arena.activation(node.inputs[0]).map_err(error)?,
+                weight: buffer(weight)?,
+                metadata: buffer(batch.metadata)?,
+            },
+            buffer(staged_root)?,
+        )
+        .map_err(error)?;
+    #[cfg(test)]
+    if recorded {
+        BUILDS.set(BUILDS.get() + 1);
+    }
+    Ok(recorded)
+}
 
 /// Preserve the original four-tap expression and leave accepted-prefix mutation to commit.
 pub(super) fn record(

@@ -34,7 +34,7 @@ mod staging;
 mod timing;
 
 pub use super::driver::Function;
-pub use events::{record_event, timing_event};
+pub use events::{SyncEvent, record_event, timing_event};
 pub use half::{bf16, f16};
 pub use handles::{CudaEvent, Event, Module, PinnedHostBuffer};
 pub use launch::{Argument, KernelLaunch};
@@ -503,6 +503,35 @@ impl Device {
     /// Returns device failures.
     pub fn fence(&self) -> impl Future<Output = Result<()>> {
         ready(self.driver.synchronize())
+    }
+
+    /// Open a handle sharing this single-stream AOT runtime.
+    /// # Errors
+    /// Never fails; the signature matches the cuTile build's.
+    pub fn with_new_stream(&self) -> Result<Self> {
+        Ok(self.clone())
+    }
+
+    /// A lightweight synchronization event matching the cuTile build's interface.
+    /// # Errors
+    /// Never fails; the signature matches the cuTile build's.
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "Not const in the cuTile build, so host callers compile under either source"
+    )]
+    pub fn sync_event(&self) -> Result<SyncEvent> {
+        Ok(SyncEvent)
+    }
+
+    /// Order this stream after `event`; a no-op on the single-stream AOT runtime.
+    /// # Errors
+    /// Never fails; the signature matches the cuTile build's.
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "Not const in the cuTile build, so host callers compile under either source"
+    )]
+    pub fn wait_event(&self, _event: &SyncEvent) -> Result<()> {
+        Ok(())
     }
 
     /// Wait until this device's stream has finished everything queued on it.
