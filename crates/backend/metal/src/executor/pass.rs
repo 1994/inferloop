@@ -4,6 +4,7 @@
 //! token from each of several sequences (a decode batch). Every node launches once over all rows:
 //! kernels read each row's position, token and page-table offset from the row table, and
 //! recurrent kernels advance each run through the state its entry of the address table names.
+use super::forward::HeadRow;
 use super::{EncodedOp, MetalBackend};
 use crate::device::MetalDevice;
 use infer_core::{Error, Result};
@@ -311,25 +312,28 @@ impl MetalBackend {
             .zip(&program.operations)
             .enumerate()
         {
-            if prepared.head && !logits {
+            if prepared.head.is_some() && !logits {
                 continue;
             }
             let timestamp_ns = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
             let start = Instant::now();
             let compute = *pass.get_or_insert_with(|| open_compute(command, &tables.resident));
-            let span = if prepared.head && single {
-                RowSpan {
-                    rows: 1,
-                    first_row: rows - 1,
-                    runs: 1,
-                }
-            } else {
-                RowSpan {
-                    rows,
-                    first_row: 0,
-                    runs: run_count,
-                }
+            let full = RowSpan {
+                rows,
+                first_row: 0,
+                runs: run_count,
             };
+            let span = prepared
+                .head
+                .filter(|_| single)
+                .map_or(full, |head| RowSpan {
+                    rows: 1,
+                    first_row: match head {
+                        HeadRow::Last => rows - 1,
+                        HeadRow::Chained => 0,
+                    },
+                    runs: 1,
+                });
             dispatches += self.encode_node(compute, prepared, &tables, index, span)?;
             if let Some(probes) = &probes
                 && let Some(layer) = self.layer_outputs.get(&node.id)
@@ -357,7 +361,7 @@ impl MetalBackend {
                 step.id,
                 index,
                 compiled.kernel,
-                prepared.head,
+                prepared.head.is_some(),
                 elapsed_ns,
                 timestamp_ns,
             );

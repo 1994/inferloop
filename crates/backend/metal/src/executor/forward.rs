@@ -3,7 +3,8 @@ use super::{MetalBackend, Sequence};
 use crate::constants::{
     ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, BIDIR_ATTENTION_LANE_DIMS,
     BIDIR_ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_SIMDGROUPS, GEMV_VECTOR,
-    K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, MMA_DEPTH, NORM_MAX_THREADS, SIMD_LANES,
+    K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, MAX_DEPTH_SOURCES, MMA_DEPTH, NORM_MAX_THREADS,
+    SIMD_LANES,
 };
 use crate::device::MetalDevice;
 use crate::device::{Bindings, Bound, Dispatch, Pipeline, RowTables};
@@ -13,16 +14,27 @@ use infer_kernel_api::abi::{
     EXPERT_BANK_SLOT, ExpertLinearArgs, INPUT_SLOTS, LinearArgs, NodeArgs, PageGeometry, RowSpan,
     ScaleConstArgs, StorageEncoding,
 };
-use metal::Buffer;
+use metal::{Buffer, MTLResourceUsage, ResourceRef};
 use std::array::from_fn;
 use std::ops::Range;
+
+/// Which token row a node of the logits head computes when a pass reads only the last row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeadRow {
+    /// Reads the last row of full-row inputs (`first_row` is the pass's last row).
+    Last,
+    /// Reads the single row an earlier head node wrote (`first_row` is zero).
+    Chained,
+}
 
 pub(super) struct ForwardNode {
     inputs: [Buffer; INPUT_SLOTS],
     /// Launches in order; a KV append writes the pool and binds the shared dummy as output.
     dispatches: Vec<NodeDispatch>,
     state: Option<TensorId>,
-    pub(super) head: bool,
+    pub(super) head: Option<HeadRow>,
+    /// Buffers the node's kernels reach only through an address table (a depth mix's sources).
+    indirect: Vec<Buffer>,
 }
 struct NodeDispatch {
     dispatch: Dispatch,
@@ -70,6 +82,34 @@ fn hyper_connection_dispatch(args: &NodeArgs) -> Result<Vec<DispatchStep>> {
     })
 }
 
+/// The launches of the block-residual (Inkling 2) operators.
+fn block_residual_dispatch(args: &NodeArgs) -> Result<Vec<DispatchStep>> {
+    Ok(match args {
+        NodeArgs::ShortConv(a) => {
+            vec![(Pipeline::ShortConv, a.words().into(), a.channels, 0)]
+        }
+        NodeArgs::DepthMix(parts) => parts
+            .iter()
+            .map(|part| {
+                let (_, threads) = norm_groups(part.hidden, part.hidden);
+                (Pipeline::DepthMix, part.words().into(), 1, threads)
+            })
+            .collect(),
+        NodeArgs::HeadClip(a) => {
+            let (groups, threads) = norm_groups(a.width, a.head_dim);
+            vec![(Pipeline::HeadClip, a.words().into(), groups, threads)]
+        }
+        NodeArgs::Softcap(a) => vec![(Pipeline::Softcap, a.words().into(), a.width, 0)],
+        NodeArgs::SoftcapGlu(a) => {
+            vec![(Pipeline::SoftcapGlu, a.words().into(), a.width, 0)]
+        }
+        NodeArgs::GatedUpdate(a) => {
+            vec![(Pipeline::GatedUpdate, a.words().into(), a.width, 0)]
+        }
+        _ => return Err(Error::invariant("unexpected block-residual dispatch")),
+    })
+}
+
 impl MetalBackend {
     pub(super) fn prepare_forward(&mut self) -> Result<()> {
         let pages = PageGeometry {
@@ -90,11 +130,51 @@ impl MetalBackend {
                 prepared.push(self.prepare_node(node, pages)?);
             }
         }
+        self.chain_head(&mut prepared);
         self.forward_nodes = prepared;
         Ok(())
     }
 
+    /// Moves a projection read only by the logits node into the head, so a prompt computes it
+    /// for its last row alone (a softcap after the vocabulary projection, as Inkling 2 has).
+    fn chain_head(&self, prepared: &mut [ForwardNode]) {
+        let nodes = &self.graph.nodes;
+        let Some(logits) = prepared.iter().position(|node| node.head.is_some()) else {
+            return;
+        };
+        let activations: Vec<_> = nodes[logits]
+            .inputs
+            .iter()
+            .filter(|id| !self.weights.contains_key(*id))
+            .collect();
+        let [input] = activations[..] else {
+            return;
+        };
+        let Some(producer) = nodes[..logits]
+            .iter()
+            .rposition(|node| node.outputs.contains(input))
+        else {
+            return;
+        };
+        let results = [self.graph.hidden, self.graph.features];
+        let readers = nodes
+            .iter()
+            .filter(|node| node.inputs.contains(input))
+            .count();
+        if nodes[producer].op == TensorOp::Linear
+            && nodes[producer].outputs.len() == 1
+            && readers == 1
+            && !results.contains(&Some(*input))
+        {
+            prepared[producer].head = Some(HeadRow::Last);
+            prepared[logits].head = Some(HeadRow::Chained);
+        }
+    }
+
     fn prepare_node(&self, node: &TensorNode, pages: PageGeometry) -> Result<ForwardNode> {
+        if matches!(node.op, TensorOp::DepthMix { .. }) {
+            return self.prepare_depth_mix(node, pages);
+        }
         // An expert projection binds its activation, routes and the bank that replaced its first
         // expert's buffer at load.
         let bound = if matches!(node.op, TensorOp::ExpertLinear { .. }) {
@@ -110,7 +190,8 @@ impl MetalBackend {
         let head = self
             .graph
             .logits
-            .is_some_and(|id| node.outputs.contains(&id));
+            .is_some_and(|id| node.outputs.contains(&id))
+            .then_some(HeadRow::Last);
         let (inputs, storage) = self.bind(bound)?;
         let outputs = self.outputs(&node.outputs);
         let dispatches = self.dispatches(
@@ -122,6 +203,43 @@ impl MetalBackend {
             dispatches,
             state: node.states.first().copied(),
             head,
+            indirect: Vec::new(),
+        })
+    }
+
+    /// A depth mix binds its query weights and a table of its sources' device addresses, since
+    /// its source count is unbounded by the input slots.
+    fn prepare_depth_mix(&self, node: &TensorNode, pages: PageGeometry) -> Result<ForwardNode> {
+        let (queries, sources) = node
+            .inputs
+            .split_first()
+            .ok_or_else(|| Error::invalid("depth mix without queries"))?;
+        if sources.is_empty() || sources.len() as u64 > MAX_DEPTH_SOURCES {
+            return Err(Error::unsupported("Metal depth mix source count"));
+        }
+        let indirect = self.outputs(sources);
+        let mut words = Vec::with_capacity(2 * indirect.len());
+        for buffer in &indirect {
+            // A device address is stored little-endian as two words.
+            let address = buffer.gpu_address().to_le_bytes();
+            for half in address.as_chunks::<{ size_of::<u32>() }>().0 {
+                words.push(u32::from_le_bytes(*half));
+            }
+        }
+        let (mut inputs, mut storage) = self.bind(&[*queries])?;
+        inputs[1] = self.gpu.upload_indices(&words)?;
+        storage.push(StorageEncoding::F32);
+        let outputs = self.outputs(&node.outputs);
+        let dispatches = self.dispatches(
+            NodeArgs::lower(node, &self.specs, &storage, pages)?,
+            &outputs,
+        )?;
+        Ok(ForwardNode {
+            inputs,
+            dispatches,
+            state: None,
+            head: None,
+            indirect,
         })
     }
 
@@ -135,7 +253,8 @@ impl MetalBackend {
             inputs,
             dispatches,
             state: None,
-            head: false,
+            head: None,
+            indirect: Vec::new(),
         })
     }
 
@@ -145,7 +264,8 @@ impl MetalBackend {
             inputs: from_fn(|_| self.dummy.clone()),
             dispatches: Vec::new(),
             state: None,
-            head: false,
+            head: None,
+            indirect: Vec::new(),
         }
     }
 
@@ -230,6 +350,12 @@ impl MetalBackend {
             }
             NodeArgs::Unary(a) => vec![(Pipeline::Unary, a.words().into(), a.width, 0)],
             NodeArgs::Binary(a) => vec![(Pipeline::Binary, a.words().into(), a.width, 0)],
+            NodeArgs::ShortConv(_)
+            | NodeArgs::DepthMix(_)
+            | NodeArgs::HeadClip(_)
+            | NodeArgs::Softcap(_)
+            | NodeArgs::SoftcapGlu(_)
+            | NodeArgs::GatedUpdate(_) => block_residual_dispatch(&args)?,
             NodeArgs::GatedProduct(a) => {
                 vec![(Pipeline::GatedProduct, a.words().into(), a.width, 0)]
             }
@@ -320,6 +446,10 @@ impl MetalBackend {
         span: RowSpan,
     ) -> Result<usize> {
         let inputs = node.inputs.each_ref().map(|b| &**b);
+        if !node.indirect.is_empty() {
+            let resources: Vec<&ResourceRef> = node.indirect.iter().map(|b| &***b).collect();
+            encoder.use_resources(&resources, MTLResourceUsage::Read);
+        }
         let state = match (
             node.state.and_then(|id| self.kv_buffers.get(&id)),
             tables.states[index],

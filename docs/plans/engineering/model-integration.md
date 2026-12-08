@@ -63,7 +63,7 @@
 
 顺序：MI1 → MI2 → MI3 → MI4，MI5 可以并行。MI1 风险最低，并且后面每一步的进度都由它来度量。
 
-进度：MI1 由 `tools/check/coverage.py` 实现（`make check-rust` 的 lint 部分会运行它）。当前输出为 36 个算子：CPU 36，CUDA 36，Metal 28（另有 `MediaFeature` 在 Metal 上已注册但不能 lower，原因是 Metal 不支持多模态）。
+进度：MI1 由 `tools/check/coverage.py` 实现（`make check-rust` 的 lint 部分会运行它）。门禁同时登记 lowering 内部拒绝的算子变体（错误信息为 "no dense kernel ABI for …"），因为只统计算子会漏掉这类缺口：Inkling 2 在 Metal 上还卡在 sigmoid 路由和带偏置/sink 的 attention 上，覆盖数却显示这两个算子已支持。当前输出为 36 个算子：CPU 36，CUDA 36，Metal 34（`Concat`、`Subtract` 在 Metal 上还没有模型使用；`MediaFeature` 已注册但不能 lower，因为 Metal 不支持多模态；双向 attention 的偏置/sink 变体被拒绝）。Inkling 2 已能在 Metal 上运行：`inkling2-tiny` 的官方 golden 逐 token 和整段 prompt 两种方式都通过（最大绝对误差 3.4e-5）。
 
 MI2 审计（2026-12-07）——Metal 缺的 8 个算子能否用已有原语精确组合：
 

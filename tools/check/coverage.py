@@ -28,14 +28,8 @@ METAL_LOWERING = "crates/backend/kernel-api/src/abi/lowering.rs"
 UNSUPPORTED = {
     "cuda": {},
     "metal": {
-        "Concat": "Inkling 2 block residual",
-        "DepthMix": "Inkling 2 block residual",
-        "GatedUpdate": "Inkling 2 block residual",
-        "HeadClip": "Inkling 2 block residual",
-        "ShortConv": "Inkling 2 block residual",
-        "Softcap": "Inkling 2 block residual",
-        "SoftcapGlu": "Inkling 2 block residual",
-        "Subtract": "Inkling 2 block residual",
+        "Concat": "no model on Metal uses it yet",
+        "Subtract": "no model on Metal uses it yet",
     },
 }
 # Operators whose `Operation` a backend registers but whose lowering still rejects them, with why
@@ -43,6 +37,13 @@ UNSUPPORTED = {
 DECLARED_BUT_REJECTED = {
     "metal": {
         "MediaFeature": "media prefill: the Metal backend reports no multimodal support",
+    },
+}
+# Variants of implemented operators the Metal lowering rejects, by the variant its error names.
+# A model using one fails at load on Metal even though the coverage count includes the operator.
+REJECTED_VARIANTS = {
+    "metal": {
+        "bidirectional attention with a relative bias or sinks": "no encoder uses them",
     },
 }
 
@@ -90,18 +91,29 @@ def referenced_variants(path):
     return found
 
 
+REJECTED_ARM = re.compile(
+    r"((?:\|?\s*TensorOp::\w+(?:\s*\{\s*\.\.\s*\})?\s*)+)=>\s*\{?\s*Self::unsupported\(&node\.op\)"
+)
+VARIANT_REJECTION = re.compile(r'Error::unsupported\(\s*"no dense kernel ABI for ([^"]+)"')
+
+
 def lowering_rejections(path):
     """`TensorOp`s the shared kernel-ABI lowering sends to `Self::unsupported`."""
-    source = path.read_text()
-    end = source.index("=> Self::unsupported(&node.op)")
-    arm = source[source.rindex("=>", 0, end) + 2 : end]
-    return set(re.findall(r"TensorOp::(\w+)", arm))
+    arm = REJECTED_ARM.search(path.read_text())
+    require(arm, f"{path}: no `=> Self::unsupported(&node.op)` arm")
+    return set(re.findall(r"TensorOp::(\w+)", arm.group(1)))
 
 
-def check_coverage(root=ROOT, unsupported=None, rejected=None):
+def variant_rejections(path):
+    """Operator variants (configurations of a declared operator) the lowering rejects."""
+    return set(VARIANT_REJECTION.findall(path.read_text()))
+
+
+def check_coverage(root=ROOT, unsupported=None, rejected=None, variants=None):
     """Every operator has a CPU reference; each backend's gaps are exactly the listed ones."""
     unsupported = UNSUPPORTED if unsupported is None else unsupported
     rejected = DECLARED_BUT_REJECTED if rejected is None else rejected
+    variants = REJECTED_VARIANTS if variants is None else variants
     mapping = tensor_operations(root)
     missing = sorted(set(mapping) - referenced_variants(root / REFERENCE))
     require(not missing, f"{REFERENCE}: operators without a CPU reference: {missing}")
@@ -130,10 +142,18 @@ def check_coverage(root=ROOT, unsupported=None, rejected=None):
     )
     stale = set(rejected.get("metal", {})) - lowering
     require(not stale, f"tools/check/coverage.py: Metal now lowers {sorted(stale)}; drop the entry")
+    found = variant_rejections(root / METAL_LOWERING)
+    listed = set(variants.get("metal", {}))
+    require(
+        found == listed,
+        f"{METAL_LOWERING}: rejected variants {sorted(found)} differ from REJECTED_VARIANTS "
+        f"{sorted(listed)}; list new rejections and drop lowered ones",
+    )
     summary = ", ".join(f"{backend} {count}" for backend, count in counts.items())
     print(
         f"Operator coverage: {len(mapping)} operators; cpu {len(mapping)}, {summary} "
-        f"({len(rejected.get('metal', {}))} registered on Metal but not lowered)"
+        f"({len(rejected.get('metal', {}))} registered on Metal but not lowered, "
+        f"{len(found)} variant(s) rejected)"
     )
 
 

@@ -12,13 +12,14 @@ typedef uint32_t infer_u32;
 #define INFER_BIND_INPUT2 2u
 #define INFER_BIND_INPUT3 3u
 #define INFER_BIND_INPUT4 4u
-#define INFER_BIND_STATE 5u
-#define INFER_BIND_OUTPUT 6u
-#define INFER_BIND_ARGS 7u
-#define INFER_BIND_PAGE_TABLE 8u
-#define INFER_BIND_ROWS 9u
-#define INFER_BIND_SPAN 10u
-#define INFER_BIND_RUNS 11u
+#define INFER_BIND_INPUT5 5u
+#define INFER_BIND_STATE 6u
+#define INFER_BIND_OUTPUT 7u
+#define INFER_BIND_ARGS 8u
+#define INFER_BIND_PAGE_TABLE 9u
+#define INFER_BIND_ROWS 10u
+#define INFER_BIND_SPAN 11u
+#define INFER_BIND_RUNS 12u
 #define INFER_ENCODING_BITS 5u
 #define INFER_ENCODING_MASK 31u
 #define INFER_ENCODING_F32 0u
@@ -101,6 +102,10 @@ typedef struct AttentionArgs {
   infer_u32 window;
   infer_u32 page_tokens;
   infer_u32 pool_pages;
+  infer_u32 rank;
+  infer_u32 extent;
+  infer_u32 sinks;
+  infer_u32 encodings;
 } AttentionArgs;
 typedef struct ConvArgs {
   infer_u32 channels;
@@ -139,6 +144,9 @@ typedef struct MoeRouteArgs {
   infer_u32 experts;
   infer_u32 active;
   infer_u32 normalize;
+  infer_u32 sigmoid;
+  float scale;
+  infer_u32 encodings;
 } MoeRouteArgs;
 typedef struct ExpertLinearArgs {
   infer_u32 inputs;
@@ -165,7 +173,44 @@ typedef struct UnitNormArgs {
   infer_u32 width;
   infer_u32 head_dim;
   float epsilon;
+  infer_u32 sources;
 } UnitNormArgs;
+typedef struct ShortConvArgs {
+  infer_u32 channels;
+  infer_u32 window;
+  infer_u32 heads;
+  float divisor;
+  infer_u32 encodings;
+} ShortConvArgs;
+typedef struct DepthMixArgs {
+  infer_u32 hidden;
+  infer_u32 sources;
+  infer_u32 query;
+  float epsilon;
+  infer_u32 encodings;
+} DepthMixArgs;
+typedef struct HeadClipArgs {
+  infer_u32 width;
+  infer_u32 head_dim;
+  float threshold;
+  infer_u32 scaled;
+  float alpha;
+  float floor;
+  infer_u32 encodings;
+} HeadClipArgs;
+typedef struct SoftcapArgs {
+  infer_u32 width;
+  float cap;
+} SoftcapArgs;
+typedef struct SoftcapGluArgs {
+  infer_u32 width;
+  infer_u32 run;
+  float gate_cap;
+  float up_cap;
+} SoftcapGluArgs;
+typedef struct GatedUpdateArgs {
+  infer_u32 width;
+} GatedUpdateArgs;
 typedef struct BidirectionalAttentionArgs {
   infer_u32 width;
   infer_u32 query_heads;

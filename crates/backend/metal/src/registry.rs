@@ -36,6 +36,12 @@ impl KernelProvider for MetalKernels {
             Operation::PleEmbed,
             Operation::PleGate,
             Operation::DilatedConvolution,
+            Operation::ShortConvolution,
+            Operation::DepthMix,
+            Operation::HeadClip,
+            Operation::Softcap,
+            Operation::SoftcapGlu,
+            Operation::GatedUpdate,
         ]
         .into_iter()
         .enumerate()
@@ -87,6 +93,12 @@ pub const fn shader(op: Operation) -> &'static str {
         Operation::PleEmbed => "ple_embed",
         Operation::PleGate => "ple_gate",
         Operation::DilatedConvolution => "dilated_conv",
+        Operation::ShortConvolution => "short_conv",
+        Operation::DepthMix => "depth_mix",
+        Operation::HeadClip => "head_clip",
+        Operation::Softcap => "softcap",
+        Operation::SoftcapGlu => "softcap_glu",
+        Operation::GatedUpdate => "gated_update",
         _ => "unsupported",
     }
 }

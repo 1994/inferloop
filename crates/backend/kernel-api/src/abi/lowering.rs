@@ -1,9 +1,10 @@
 //! Lowering one dataflow node to its kernel parameter blocks.
 use super::{
     AttentionArgs, BidirectionalAttentionArgs, BinaryArgs, BinaryFunction, ConvArgs, DeltaArgs,
-    DilatedConvArgs, EmbeddingArgs, ExpertLinearArgs, GatedNormArgs, GatedProductArgs,
-    GroupedRmsNormArgs, KvAppendArgs, LinearArgs, MoeCombineArgs, MoeRouteArgs, NormArgs,
-    PleEmbedArgs, PleGateArgs, RopeArgs, ScaleArgs, ScaleConstArgs, SplitArgs, StorageEncoding,
+    DepthMixArgs, DilatedConvArgs, EmbeddingArgs, ExpertLinearArgs, GatedNormArgs,
+    GatedProductArgs, GatedUpdateArgs, GroupedRmsNormArgs, HeadClipArgs, KvAppendArgs, LinearArgs,
+    MoeCombineArgs, MoeRouteArgs, NormArgs, PleEmbedArgs, PleGateArgs, RopeArgs, ScaleArgs,
+    ScaleConstArgs, ShortConvArgs, SoftcapArgs, SoftcapGluArgs, SplitArgs, StorageEncoding,
     StreamBroadcastArgs, StreamGateMeanArgs, StreamScatterAddArgs, UnaryArgs, UnaryFunction,
     UnitNormArgs,
 };
@@ -61,6 +62,14 @@ pub enum NodeArgs {
     PleEmbed(PleEmbedArgs),
     PleGate(PleGateArgs),
     DilatedConv(DilatedConvArgs),
+    ShortConv(ShortConvArgs),
+    /// One block per query, in output order. Binds the query weights and the address table of
+    /// the sources.
+    DepthMix(Box<[DepthMixArgs]>),
+    HeadClip(HeadClipArgs),
+    Softcap(SoftcapArgs),
+    SoftcapGlu(SoftcapGluArgs),
+    GatedUpdate(GatedUpdateArgs),
 }
 
 fn word(value: usize) -> Result<u32> {
@@ -124,7 +133,7 @@ impl NodeArgs {
                 rotary_dim: word(*rotary_dim)?,
                 theta: narrow(*theta),
             }),
-            TensorOp::Attention { .. } => Self::attention_op(&node.op, width, pages)?,
+            TensorOp::Attention { .. } => Self::attention_op(&node.op, width, encodings, pages)?,
             TensorOp::Conv { channels, kernel } => Self::Conv(ConvArgs {
                 channels: word(*channels)?,
                 taps: word(*kernel)?,
@@ -163,6 +172,7 @@ impl NodeArgs {
                 width,
                 head_dim: word(*head_dim)?,
                 epsilon: *epsilon,
+                sources: word(node.inputs.len())?,
             }),
             TensorOp::Add => Self::binary(width, BinaryFunction::Add),
             TensorOp::Multiply => Self::binary(width, BinaryFunction::Multiply),
@@ -179,15 +189,15 @@ impl NodeArgs {
             | TensorOp::DilatedConv { .. } => {
                 Self::hyper_connection(node, specs, width, encodings)?
             }
-            TensorOp::MediaFeature { .. }
-            | TensorOp::ShortConv { .. }
+            TensorOp::ShortConv { .. }
             | TensorOp::DepthMix { .. }
             | TensorOp::HeadClip { .. }
             | TensorOp::Softcap { .. }
-            | TensorOp::Concat
-            | TensorOp::Subtract
             | TensorOp::GatedUpdate
-            | TensorOp::SoftcapGlu { .. } => Self::unsupported(&node.op)?,
+            | TensorOp::SoftcapGlu { .. } => Self::block_residual(node, width, encodings)?,
+            TensorOp::MediaFeature { .. } | TensorOp::Concat | TensorOp::Subtract => {
+                Self::unsupported(&node.op)?
+            }
         })
     }
 
@@ -256,22 +266,20 @@ impl NodeArgs {
     fn moe(op: &TensorOp, encodings: u32, bound: usize) -> Result<Self> {
         Ok(match op {
             TensorOp::MoeRoute {
-                scoring: RouteScoring::Sigmoid { .. },
-                ..
-            } => {
-                return Err(Error::unsupported(
-                    "no dense kernel ABI for sigmoid-scored expert routing",
-                ));
-            }
-            TensorOp::MoeRoute {
                 experts,
                 active,
                 normalize,
-                scoring: RouteScoring::Softmax,
+                scoring,
             } => Self::MoeRoute(MoeRouteArgs {
                 experts: word(*experts)?,
                 active: word(*active)?,
                 normalize: u32::from(*normalize),
+                sigmoid: u32::from(matches!(scoring, RouteScoring::Sigmoid { .. })),
+                scale: match scoring {
+                    RouteScoring::Sigmoid { scale } => *scale,
+                    RouteScoring::Softmax => 1.0,
+                },
+                encodings,
             }),
             TensorOp::ExpertLinear {
                 experts,
@@ -320,13 +328,25 @@ impl NodeArgs {
         })
     }
 
-    fn attention_op(op: &TensorOp, width: u32, pages: PageGeometry) -> Result<Self> {
+    fn attention_op(
+        op: &TensorOp,
+        width: u32,
+        encodings: u32,
+        pages: PageGeometry,
+    ) -> Result<Self> {
         match op {
-            TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => {
-                Err(Error::unsupported(
-                    "no dense kernel ABI for attention with a relative bias or sinks",
-                ))
+            TensorOp::Attention {
+                bidirectional: true,
+                bias: Some(_),
+                ..
             }
+            | TensorOp::Attention {
+                bidirectional: true,
+                sinks: true,
+                ..
+            } => Err(Error::unsupported(
+                "no dense kernel ABI for bidirectional attention with a relative bias or sinks",
+            )),
             TensorOp::Attention {
                 query_heads,
                 kv_heads,
@@ -348,8 +368,22 @@ impl NodeArgs {
                 kv_heads,
                 head_dim,
                 window,
+                bias,
+                sinks,
                 ..
-            } => Self::attention(width, *query_heads, *kv_heads, *head_dim, *window, pages),
+            } => {
+                let mut lowered =
+                    Self::attention(width, *query_heads, *kv_heads, *head_dim, *window, pages)?;
+                if let Self::Attention { attention, .. } = &mut lowered {
+                    if let Some(bias) = bias {
+                        attention.rank = word(bias.rank)?;
+                        attention.extent = word(bias.extent)?;
+                    }
+                    attention.sinks = u32::from(*sinks);
+                    attention.encodings = encodings;
+                }
+                Ok(lowered)
+            }
             _ => Err(Error::invariant("attention lowering of a non-attention op")),
         }
     }
@@ -382,7 +416,87 @@ impl NodeArgs {
                 window: word(window.unwrap_or(0))?,
                 page_tokens,
                 pool_pages,
+                rank: 0,
+                extent: 0,
+                sinks: 0,
+                encodings: 0,
             },
+        })
+    }
+
+    /// Lowers the block-residual operators (Inkling 2).
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Convolution tap counts are small kernel sizes far below 2^24"
+    )]
+    fn block_residual(node: &TensorNode, width: u32, encodings: u32) -> Result<Self> {
+        Ok(match &node.op {
+            TensorOp::ShortConv {
+                channels,
+                kernel,
+                dynamic_heads,
+            } => {
+                let taps = kernel
+                    .checked_mul(1 + usize::from(dynamic_heads.is_some()))
+                    .ok_or_else(|| Error::invalid("short convolution taps overflow"))?;
+                Self::ShortConv(ShortConvArgs {
+                    channels: word(*channels)?,
+                    window: word(*kernel)?,
+                    heads: word(dynamic_heads.unwrap_or(0))?,
+                    divisor: narrow(((taps + 1) as f64).sqrt()),
+                    encodings,
+                })
+            }
+            TensorOp::DepthMix {
+                queries,
+                hidden,
+                epsilon,
+            } => {
+                let sources = word(node.inputs.len().saturating_sub(1))?;
+                if sources == 0 || node.outputs.len() != *queries {
+                    return Err(Error::invalid("depth mix binds queries and sources"));
+                }
+                (0..*queries)
+                    .map(|query| {
+                        Ok(DepthMixArgs {
+                            hidden: word(*hidden)?,
+                            sources,
+                            query: word(query)?,
+                            epsilon: *epsilon,
+                            encodings,
+                        })
+                    })
+                    .collect::<Result<Box<[_]>>>()
+                    .map(Self::DepthMix)?
+            }
+            TensorOp::HeadClip {
+                head_dim,
+                threshold,
+                scaled,
+                log_scale,
+                ..
+            } => Self::HeadClip(HeadClipArgs {
+                width,
+                head_dim: word(*head_dim)?,
+                threshold: *threshold,
+                scaled: u32::from(*scaled),
+                alpha: log_scale.map_or(0.0, |log| log.alpha),
+                floor: log_scale.map_or(1.0, |log| log.floor),
+                encodings,
+            }),
+            TensorOp::Softcap { cap } => Self::Softcap(SoftcapArgs { width, cap: *cap }),
+            TensorOp::SoftcapGlu {
+                gate_cap,
+                up_cap,
+                run,
+            } => Self::SoftcapGlu(SoftcapGluArgs {
+                width,
+                run: word(*run)?,
+                gate_cap: *gate_cap,
+                up_cap: *up_cap,
+            }),
+            TensorOp::GatedUpdate => Self::GatedUpdate(GatedUpdateArgs { width }),
+            _ => return Err(Error::invariant("block-residual lowering mismatch")),
         })
     }
 

@@ -62,6 +62,22 @@ fn actual_metal_gpu_matches_official_layer_hidden_logits_for_both_hybrid_configs
     }
 }
 
+/// Absolute and relative tolerance of the Qwen goldens, whose operators Metal runs in the
+/// reference's order.
+const EXACT: (f64, f64) = (2e-6, 2e-5);
+/// The Inkling 2 golden: float32 Transformers modules against f32 kernels whose `tanh`, `exp`
+/// and reductions round differently, as the CPU reference's own comparison allows.
+const INKLING: (f64, f64) = (1e-4, 1e-3);
+
+/// How one prefix is submitted and compared.
+#[derive(Clone, Copy)]
+struct Comparison {
+    /// Absolute and relative tolerance.
+    tolerance: (f64, f64),
+    /// Tokens the step adds to the state: one when the state holds the rest of the prefix.
+    new_tokens: usize,
+}
+
 fn check_prefix(
     backend: &mut MetalBackend,
     program: &ExecutionProgram,
@@ -70,6 +86,23 @@ fn check_prefix(
     prefix: &serde_json::Value,
     name: &str,
 ) -> Result<(), Box<dyn Error>> {
+    let comparison = Comparison {
+        tolerance: EXACT,
+        new_tokens: 1,
+    };
+    check_prefix_within(backend, program, model, state, prefix, name, comparison)
+}
+
+fn check_prefix_within(
+    backend: &mut MetalBackend,
+    program: &ExecutionProgram,
+    model: &ModelIr,
+    state: StateId,
+    prefix: &serde_json::Value,
+    name: &str,
+    comparison: Comparison,
+) -> Result<(), Box<dyn Error>> {
+    let (absolute, relative) = comparison.tolerance;
     let tokens: Vec<u32> = serde_json::from_value(prefix["tokens"].clone())?;
     let request = RequestId::new(1)?;
     let step = StepPlan {
@@ -80,7 +113,7 @@ fn check_prefix(
         work: vec![PlannedWork {
             request,
             state,
-            token_count: 1,
+            token_count: comparison.new_tokens,
             role: ExecutionRole::Prefill,
         }],
         cost: CostEstimate::default(),
@@ -110,6 +143,8 @@ fn check_prefix(
         assert!(Instant::now() < deadline, "Metal completion timeout");
         sleep(Duration::from_millis(1));
     };
+    let expected_hidden = serde_json::from_value::<Vec<Vec<f32>>>(prefix["hidden"].clone())?;
+    let hidden_rows = expected_hidden.len();
     for (label, expected, actual) in [
         (
             "logits",
@@ -118,15 +153,19 @@ fn check_prefix(
         ),
         (
             "hidden",
-            serde_json::from_value::<Vec<Vec<f32>>>(prefix["hidden"].clone())?
-                .into_iter()
+            expected_hidden.into_iter().flatten().collect(),
+            // A golden may hold only the prefix's last rows (Inkling 2 keeps its final one).
+            output.hidden[output.hidden.len().saturating_sub(hidden_rows)..]
+                .iter()
                 .flatten()
+                .copied()
                 .collect(),
-            output.hidden.into_iter().flatten().collect(),
         ),
     ] {
-        let metric = infer_quality::compare(&expected, &actual, 2e-6, 2e-5)?;
-        assert!(metric.passed, "{name} {label}: {metric:?}");
+        let metric = infer_quality::compare(&expected, &actual, absolute, relative)?;
+        if !metric.passed {
+            return Err(format!("{name} {label}: {metric:?}").into());
+        }
     }
     let probes = backend.drain_layer_probes();
     if prefix.get("layers").is_none() {
@@ -138,7 +177,7 @@ fn check_prefix(
     for probe in probes {
         let expected: Vec<f32> =
             serde_json::from_value(prefix["layers"][probe.layer][probe.position].clone())?;
-        let metric = infer_quality::compare(&expected, &probe.hidden, 2e-6, 2e-5)?;
+        let metric = infer_quality::compare(&expected, &probe.hidden, absolute, relative)?;
         assert!(metric.passed, "{name} layer {}: {metric:?}", probe.layer);
     }
     Ok(())
@@ -182,6 +221,77 @@ fn actual_metal_gpu_matches_official_hidden_logits_for_moe_configs() {
         backend.release_state(state).unwrap();
         assert_eq!(backend.inspect().allocated_bytes, 0);
     }
+}
+
+#[test]
+fn actual_metal_gpu_matches_official_hidden_logits_for_inkling2_tiny() -> Result<(), Box<dyn Error>>
+{
+    if !MetalBackend::available() {
+        eprintln!("No Metal device; GPU test skipped");
+        return Ok(());
+    }
+    let name = "inkling2-tiny";
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../examples")
+        .join(name);
+    let golden: serde_json::Value = serde_json::from_slice(&read(root.join("golden.json"))?)?;
+    // The quantized package binds the leading rows of the padded vocabulary tables.
+    let mut package = QuantizedPackage::open(&root, ModelId::ONE)?;
+    let mut backend = MetalBackend::from_quantized(&mut package, MetalConfig::default())?;
+    let model = backend.model().clone();
+    let mut registry = KernelRegistry::default();
+    registry.register(&MetalKernels)?;
+    let program = infer_compiler::compile(
+        ProgramId::ONE,
+        infer_compiler::lower(
+            &model,
+            backend.execution_graph(&model)?,
+            PrecisionPlan::f32(),
+        )?,
+        &registry,
+        &backend.capabilities(),
+        1 << 20,
+    )?;
+    let state = StateId::ONE;
+    backend.reserve_state(state, StateReservation::new(32))?;
+    let prefixes = golden["prefixes"].as_array().ok_or("golden prefixes")?;
+    assert!(!prefixes.is_empty(), "{name} golden has no prefixes");
+    for prefix in prefixes {
+        check_prefix_within(
+            &mut backend,
+            &program,
+            &model,
+            state,
+            prefix,
+            name,
+            Comparison {
+                tolerance: INKLING,
+                new_tokens: 1,
+            },
+        )?;
+    }
+    backend.release_state(state)?;
+    // Each prefix again as one prompt: convolutions, clips, mixes and attention over many rows
+    // of one run in a single pass, and the logits head over its last row.
+    for prefix in prefixes {
+        let prompt = prefix["tokens"].as_array().ok_or("golden tokens")?.len();
+        backend.reserve_state(state, StateReservation::new(32))?;
+        check_prefix_within(
+            &mut backend,
+            &program,
+            &model,
+            state,
+            prefix,
+            name,
+            Comparison {
+                tolerance: INKLING,
+                new_tokens: prompt,
+            },
+        )?;
+        backend.release_state(state)?;
+    }
+    assert_eq!(backend.inspect().allocated_bytes, 0);
+    Ok(())
 }
 
 /// `examples/{name}` rewritten the way `mlx_lm` stores `qwen3_moe`: each layer's routed experts

@@ -18,7 +18,8 @@ use crate::constants::TILED_PREFILL_TILE_ROWS;
 use crate::constants::{
     ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, BIDIR_ATTENTION_LANE_DIMS,
     BIDIR_ATTENTION_SIMDGROUPS, BLOCK_PASS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_ROWS,
-    MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS, MMA_TOKENS, SIMD_LANES,
+    MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS,
+    MMA_TOKENS, SIMD_LANES,
 };
 use crate::kv_element::KvElement;
 use half::f16;
@@ -46,7 +47,7 @@ fn storage_label(encoding: StorageEncoding) -> String {
     }
 }
 /// Most parameter words any kernel ABI block holds.
-const MAX_ARGS_WORDS: usize = 8;
+const MAX_ARGS_WORDS: usize = 12;
 /// Dense storages with a matrix-unit projection, in pipeline-table order before the grouped ones.
 const MATRIX_DENSE: [StorageEncoding; 3] = [
     StorageEncoding::F32,
@@ -75,6 +76,12 @@ pub enum Pipeline {
     Unary,
     Binary,
     GatedProduct,
+    ShortConv,
+    DepthMix,
+    HeadClip,
+    Softcap,
+    SoftcapGlu,
+    GatedUpdate,
     MoeRoute,
     MoeCombine,
     Scale,
@@ -111,7 +118,7 @@ fn block_encodings() -> impl Iterator<Item = StorageEncoding> {
         .chain(AffineFormat::ALL.into_iter().map(StorageEncoding::Affine))
 }
 impl Pipeline {
-    const DENSE: [Self; 32] = [
+    const DENSE: [Self; 38] = [
         Self::Embedding,
         Self::Linear,
         Self::LinearVectorF32,
@@ -130,6 +137,12 @@ impl Pipeline {
         Self::Unary,
         Self::Binary,
         Self::GatedProduct,
+        Self::ShortConv,
+        Self::DepthMix,
+        Self::HeadClip,
+        Self::Softcap,
+        Self::SoftcapGlu,
+        Self::GatedUpdate,
         Self::MoeRoute,
         Self::MoeCombine,
         Self::Scale,
@@ -184,7 +197,7 @@ impl Pipeline {
     const fn sequential(self) -> bool {
         matches!(
             self,
-            Self::Conv | Self::Delta | Self::PoolMean | Self::DilatedConv
+            Self::Conv | Self::Delta | Self::PoolMean | Self::DilatedConv | Self::ShortConv
         )
     }
     /// Whether one threadgroup cooperates on each work item (`items` counts threadgroups).
@@ -208,6 +221,8 @@ impl Pipeline {
                 | Self::Attention(_)
                 | Self::BidirectionalAttention
                 | Self::Delta
+                | Self::DepthMix
+                | Self::HeadClip
         )
     }
     /// The kernel a multi-row dispatch runs instead, with the token rows one threadgroup covers:
@@ -278,6 +293,12 @@ impl Pipeline {
             Self::Unary => "unary",
             Self::Binary => "binary",
             Self::GatedProduct => "gated_product",
+            Self::ShortConv => "short_conv",
+            Self::DepthMix => "depth_mix",
+            Self::HeadClip => "head_clip",
+            Self::Softcap => "softcap",
+            Self::SoftcapGlu => "softcap_glu",
+            Self::GatedUpdate => "gated_update",
         })
     }
 }
@@ -1020,6 +1041,7 @@ fn shader_source() -> String {
         ("MMA_DEPTH", MMA_DEPTH),
         ("MMA_THREADS", MMA_THREADS),
         ("MAX_SIMDGROUPS", MAX_SIMDGROUPS),
+        ("MAX_DEPTH_SOURCES", MAX_DEPTH_SOURCES),
     ] {
         // Writing to a String cannot fail.
         let _ = writeln!(source, "#define {name} {value}");

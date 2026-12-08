@@ -56,6 +56,8 @@ pub const GEMV_SIMDGROUPS: u64 = 4;
 pub const NORM_MAX_THREADS: u64 = 256;
 /// Largest SIMD-group count of any group kernel threadgroup (1024 threads).
 pub const MAX_SIMDGROUPS: u64 = 32;
+/// Sources one depth mix scores; the kernel keeps their scales and scores in threadgroup memory.
+pub const MAX_DEPTH_SOURCES: u64 = 64;
 /// Input alignment, in elements, the vectorized GEMV reads at once.
 pub const GEMV_VECTOR: u32 = 4;
 /// Token rows one multi-row vectorized projection threadgroup computes.
