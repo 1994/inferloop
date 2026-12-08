@@ -1,8 +1,9 @@
 use super::*;
 use infer_core::{OpId, TensorId};
 use infer_ir::{
-    AffineFormat, GroupedIntFormat, RelativeBias, RouteScoring, TensorNode, TensorOp, TensorSpec,
-    TensorStorage, ValueHeadOrder,
+    AffineFormat, FusedRun, GateActivation, GatedProduct, GroupedIntFormat, RelativeBias,
+    RouteScoring, SigmoidGatedNorm, TensorNode, TensorOp, TensorSpec, TensorStorage,
+    ValueHeadOrder,
 };
 use std::collections::BTreeMap;
 
@@ -305,5 +306,54 @@ fn sigmoid_routing_has_no_dense_abi_yet() -> Result<()> {
     };
     let (node, specs) = lowered_node(op, &[1, 2], &[(3, 4)])?;
     assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 2], PAGES).is_err());
+    Ok(())
+}
+
+#[test]
+fn fused_runs_lower_to_one_gated_kernel_block() -> Result<()> {
+    let id = TensorId::new;
+    let specs = BTreeMap::from([(id(4)?, spec(4, 8)?)]);
+    let product = FusedRun::GatedProduct(GatedProduct {
+        activation: GateActivation::Sigmoid,
+        gate: id(1)?,
+        value: id(2)?,
+        output: id(4)?,
+    });
+    let dense = [StorageEncoding::F32, StorageEncoding::Bf16];
+    let NodeArgs::GatedProduct(args) = NodeArgs::lower_fused(&product, &specs, &dense)? else {
+        panic!("a gated product lowers to its own block");
+    };
+    assert_eq!(
+        (args.width, args.activation),
+        (8, UnaryFunction::Sigmoid.code())
+    );
+
+    let norm = FusedRun::SigmoidGatedNorm(SigmoidGatedNorm {
+        input: id(1)?,
+        weight: id(3)?,
+        gate: id(2)?,
+        output: id(4)?,
+        head_dim: 4,
+        epsilon: 1e-6,
+    });
+    let bound = [
+        StorageEncoding::F32,
+        StorageEncoding::F32,
+        StorageEncoding::Bf16,
+    ];
+    let NodeArgs::GatedNorm(args) = NodeArgs::lower_fused(&norm, &specs, &bound)? else {
+        panic!("a sigmoid-gated norm lowers to the gated-norm block");
+    };
+    assert_eq!(
+        (args.width, args.head_dim, args.gate),
+        (8, 4, UnaryFunction::Sigmoid.code())
+    );
+    assert_eq!(args.encodings, StorageEncoding::pack(&bound)?);
+    let grouped = [
+        StorageEncoding::F32,
+        StorageEncoding::F32,
+        StorageEncoding::Grouped(GroupedIntFormat::Q8_0),
+    ];
+    assert!(NodeArgs::lower_fused(&norm, &specs, &grouped).is_err());
     Ok(())
 }

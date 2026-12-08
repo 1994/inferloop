@@ -70,12 +70,12 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 14,
-      "tests": 21
+      "tests": 26
     },
     "kernel-api": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 19,
+      "src_near": 20,
       "tests": 0
     },
     "media": {
@@ -351,11 +351,11 @@
     }
   ],
   "totals": {
-    "all": 1574,
+    "all": 1580,
     "benches": 0,
-    "src": 1182,
+    "src": 1183,
     "src_inline": 0,
-    "src_near": 1182,
-    "tests": 392
+    "src_near": 1183,
+    "tests": 397
   }
 }

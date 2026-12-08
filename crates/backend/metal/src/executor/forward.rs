@@ -7,8 +7,8 @@ use crate::constants::{
 };
 use crate::device::MetalDevice;
 use crate::device::{Bindings, Bound, Dispatch, Pipeline, RowTables};
-use infer_core::{Error, Result};
-use infer_ir::{GroupedIntFormat, OutputReadout, Pooling, TensorNode, TensorOp};
+use infer_core::{Error, Result, TensorId};
+use infer_ir::{FusedRun, GroupedIntFormat, OutputReadout, Pooling, TensorNode, TensorOp};
 use infer_kernel_api::abi::{
     EXPERT_BANK_SLOT, ExpertLinearArgs, INPUT_SLOTS, LinearArgs, NodeArgs, PageGeometry, RowSpan,
     ScaleConstArgs, StorageEncoding,
@@ -21,7 +21,7 @@ pub(super) struct ForwardNode {
     inputs: [Buffer; INPUT_SLOTS],
     /// Launches in order; a KV append writes the pool and binds the shared dummy as output.
     dispatches: Vec<NodeDispatch>,
-    state: Option<infer_core::TensorId>,
+    state: Option<TensorId>,
     pub(super) head: bool,
 }
 struct NodeDispatch {
@@ -76,12 +76,21 @@ impl MetalBackend {
             page_tokens: self.config.block_size,
             pool_pages: self.kv.capacity(),
         };
-        self.forward_nodes = self
-            .graph
-            .nodes
-            .iter()
-            .map(|node| self.prepare_node(node, pages))
-            .collect::<Result<_>>()?;
+        let mut prepared = Vec::with_capacity(self.graph.nodes.len());
+        while let Some(node) = self.graph.nodes.get(prepared.len()) {
+            let fused = FusedRun::at(&self.graph, prepared.len())
+                .filter(|run| self.graph.logits != Some(run.output()));
+            if let Some(run) = fused {
+                prepared.push(self.prepare_fused(&run)?);
+                // The run's first node launches its one kernel; the nodes it absorbed launch none.
+                for _ in 1..run.nodes() {
+                    prepared.push(self.absorbed());
+                }
+            } else {
+                prepared.push(self.prepare_node(node, pages)?);
+            }
+        }
+        self.forward_nodes = prepared;
         Ok(())
     }
 
@@ -95,32 +104,15 @@ impl MetalBackend {
         } else {
             &node.inputs
         };
-        if bound.len() > INPUT_SLOTS || node.states.len() > 1 {
+        if node.states.len() > 1 {
             return Err(Error::unsupported("Metal forward binding capacity"));
         }
         let head = self
             .graph
             .logits
             .is_some_and(|id| node.outputs.contains(&id));
-        let inputs = from_fn(|i| {
-            bound.get(i).map_or_else(
-                || self.dummy.clone(),
-                |id| {
-                    self.weights
-                        .get(id)
-                        .map_or_else(|| self.scratch[self.slots[id]].clone(), Clone::clone)
-                },
-            )
-        });
-        let storage = bound
-            .iter()
-            .map(|id| self.weight_formats.get(id).copied().unwrap_or_default())
-            .collect::<Vec<_>>();
-        let outputs = node
-            .outputs
-            .iter()
-            .map(|id| self.scratch[self.slots[id]].clone())
-            .collect::<Vec<_>>();
+        let (inputs, storage) = self.bind(bound)?;
+        let outputs = self.outputs(&node.outputs);
         let dispatches = self.dispatches(
             NodeArgs::lower(node, &self.specs, &storage, pages)?,
             &outputs,
@@ -131,6 +123,58 @@ impl MetalBackend {
             state: node.states.first().copied(),
             head,
         })
+    }
+
+    /// One kernel for a whole fused run, bound to the run's inputs and output.
+    fn prepare_fused(&self, run: &FusedRun) -> Result<ForwardNode> {
+        let (inputs, storage) = self.bind(&run.inputs())?;
+        let outputs = self.outputs(&[run.output()]);
+        let dispatches =
+            self.dispatches(NodeArgs::lower_fused(run, &self.specs, &storage)?, &outputs)?;
+        Ok(ForwardNode {
+            inputs,
+            dispatches,
+            state: None,
+            head: false,
+        })
+    }
+
+    /// A node whose work an earlier fused run already launched.
+    fn absorbed(&self) -> ForwardNode {
+        ForwardNode {
+            inputs: from_fn(|_| self.dummy.clone()),
+            dispatches: Vec::new(),
+            state: None,
+            head: false,
+        }
+    }
+
+    /// The buffers bound to input slots `ids` (the shared dummy past them) and their storage.
+    fn bind(&self, ids: &[TensorId]) -> Result<([Buffer; INPUT_SLOTS], Vec<StorageEncoding>)> {
+        if ids.len() > INPUT_SLOTS {
+            return Err(Error::unsupported("Metal forward binding capacity"));
+        }
+        let inputs = from_fn(|i| {
+            ids.get(i).map_or_else(
+                || self.dummy.clone(),
+                |id| {
+                    self.weights
+                        .get(id)
+                        .map_or_else(|| self.scratch[self.slots[id]].clone(), Clone::clone)
+                },
+            )
+        });
+        let storage = ids
+            .iter()
+            .map(|id| self.weight_formats.get(id).copied().unwrap_or_default())
+            .collect();
+        Ok((inputs, storage))
+    }
+
+    fn outputs(&self, ids: &[TensorId]) -> Vec<Buffer> {
+        ids.iter()
+            .map(|id| self.scratch[self.slots[id]].clone())
+            .collect()
     }
 
     fn dispatch_plan(&self, args: NodeArgs) -> Result<Vec<DispatchStep>> {
@@ -186,6 +230,9 @@ impl MetalBackend {
             }
             NodeArgs::Unary(a) => vec![(Pipeline::Unary, a.words().into(), a.width, 0)],
             NodeArgs::Binary(a) => vec![(Pipeline::Binary, a.words().into(), a.width, 0)],
+            NodeArgs::GatedProduct(a) => {
+                vec![(Pipeline::GatedProduct, a.words().into(), a.width, 0)]
+            }
             NodeArgs::MoeRoute(a) => vec![(Pipeline::MoeRoute, a.words().into(), 1, 0)],
             NodeArgs::ExpertLinear(a) => vec![expert(a)?],
             NodeArgs::MoeCombine(a) => vec![(Pipeline::MoeCombine, a.words().into(), a.hidden, 0)],

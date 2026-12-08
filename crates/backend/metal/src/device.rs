@@ -74,6 +74,7 @@ pub enum Pipeline {
     GatedNorm,
     Unary,
     Binary,
+    GatedProduct,
     MoeRoute,
     MoeCombine,
     Scale,
@@ -110,7 +111,7 @@ fn block_encodings() -> impl Iterator<Item = StorageEncoding> {
         .chain(AffineFormat::ALL.into_iter().map(StorageEncoding::Affine))
 }
 impl Pipeline {
-    const DENSE: [Self; 31] = [
+    const DENSE: [Self; 32] = [
         Self::Embedding,
         Self::Linear,
         Self::LinearVectorF32,
@@ -128,6 +129,7 @@ impl Pipeline {
         Self::GatedNorm,
         Self::Unary,
         Self::Binary,
+        Self::GatedProduct,
         Self::MoeRoute,
         Self::MoeCombine,
         Self::Scale,
@@ -275,6 +277,7 @@ impl Pipeline {
             Self::GatedNorm => "gated_norm",
             Self::Unary => "unary",
             Self::Binary => "binary",
+            Self::GatedProduct => "gated_product",
         })
     }
 }

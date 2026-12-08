@@ -121,6 +121,7 @@ typedef struct GatedNormArgs {
   infer_u32 head_dim;
   float epsilon;
   infer_u32 encodings;
+  infer_u32 gate;
 } GatedNormArgs;
 typedef struct UnaryArgs {
   infer_u32 width;
@@ -130,6 +131,10 @@ typedef struct BinaryArgs {
   infer_u32 width;
   infer_u32 function;
 } BinaryArgs;
+typedef struct GatedProductArgs {
+  infer_u32 width;
+  infer_u32 activation;
+} GatedProductArgs;
 typedef struct MoeRouteArgs {
   infer_u32 experts;
   infer_u32 active;

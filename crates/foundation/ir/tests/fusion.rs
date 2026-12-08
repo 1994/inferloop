@@ -1,0 +1,183 @@
+//! Fused runs are recognized from graph structure alone, and only where fusing keeps the meaning
+//! of the nodes it covers.
+use infer_core::{OpId, Result, TensorId};
+use infer_ir::{
+    DType, DataflowGraph, FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm, TensorNode,
+    TensorOp, TensorSpec, TensorStorage,
+};
+
+const WIDTH: usize = 16;
+const HEAD_DIM: usize = 4;
+const EPSILON: f32 = 1e-6;
+
+#[derive(Default)]
+struct Graph(DataflowGraph);
+
+impl Graph {
+    fn tensor(&mut self, width: usize, storage: TensorStorage) -> Result<TensorId> {
+        let id = TensorId::new(u64::try_from(self.0.tensors.len() + 1).unwrap_or(u64::MAX))?;
+        self.0.tensors.push(TensorSpec {
+            id,
+            shape: vec![width],
+            dtype: DType::F32,
+            storage,
+        });
+        Ok(id)
+    }
+
+    fn input(&mut self, width: usize) -> Result<TensorId> {
+        let slot = format!("input.{}", self.0.tensors.len());
+        self.tensor(width, TensorStorage::Weight { slot })
+    }
+
+    fn node(&mut self, op: TensorOp, inputs: &[TensorId], width: usize) -> Result<TensorId> {
+        let output = self.tensor(width, TensorStorage::Activation)?;
+        let id = OpId::new(u64::try_from(self.0.nodes.len() + 1).unwrap_or(u64::MAX))?;
+        self.0.nodes.push(TensorNode {
+            id,
+            layer: Some(0),
+            op,
+            inputs: inputs.to_vec(),
+            outputs: vec![output],
+            states: vec![],
+        });
+        Ok(output)
+    }
+
+    fn finish(mut self, result: TensorId) -> Result<DataflowGraph> {
+        self.0.hidden = Some(result);
+        self.0.plan_lifetimes()?;
+        Ok(self.0)
+    }
+}
+
+const fn norm(offset: f32) -> TensorOp {
+    TensorOp::Norm {
+        epsilon: EPSILON,
+        offset,
+        head_dim: HEAD_DIM,
+    }
+}
+
+#[test]
+fn a_swiglu_product_fuses_whichever_factor_comes_first() -> Result<()> {
+    for gate_first in [true, false] {
+        let mut graph = Graph::default();
+        let (gate, value) = (graph.input(WIDTH)?, graph.input(WIDTH)?);
+        let activated = graph.node(TensorOp::Silu, &[gate], WIDTH)?;
+        let factors = if gate_first {
+            [activated, value]
+        } else {
+            [value, activated]
+        };
+        let output = graph.node(TensorOp::Multiply, &factors, WIDTH)?;
+        let graph = graph.finish(output)?;
+        let run = FusedRun::at(&graph, 0);
+        assert_eq!(
+            run,
+            Some(FusedRun::GatedProduct(GatedProduct {
+                activation: GateActivation::Silu,
+                gate,
+                value,
+                output,
+            }))
+        );
+        assert_eq!(
+            run.map(|run| (run.nodes(), run.inputs())),
+            Some((2, vec![gate, value]))
+        );
+        assert_eq!(FusedRun::at(&graph, 1), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_activation_read_after_the_product_stays_unfused() -> Result<()> {
+    let mut graph = Graph::default();
+    let (gate, value) = (graph.input(WIDTH)?, graph.input(WIDTH)?);
+    let activated = graph.node(TensorOp::Sigmoid, &[gate], WIDTH)?;
+    let product = graph.node(TensorOp::Multiply, &[activated, value], WIDTH)?;
+    let output = graph.node(TensorOp::Add, &[product, activated], WIDTH)?;
+    assert_eq!(FusedRun::at(&graph.finish(output)?, 0), None);
+    Ok(())
+}
+
+#[test]
+fn a_broadcast_or_squared_product_stays_unfused() -> Result<()> {
+    let mut graph = Graph::default();
+    let (gate, narrow) = (graph.input(WIDTH)?, graph.input(HEAD_DIM)?);
+    let activated = graph.node(TensorOp::Silu, &[gate], WIDTH)?;
+    let output = graph.node(TensorOp::Multiply, &[activated, narrow], WIDTH)?;
+    assert_eq!(FusedRun::at(&graph.finish(output)?, 0), None);
+
+    let mut graph = Graph::default();
+    let gate = graph.input(WIDTH)?;
+    let activated = graph.node(TensorOp::Silu, &[gate], WIDTH)?;
+    let output = graph.node(TensorOp::Multiply, &[activated, activated], WIDTH)?;
+    assert_eq!(FusedRun::at(&graph.finish(output)?, 0), None);
+    Ok(())
+}
+
+#[test]
+fn a_sigmoid_gated_norm_fuses_and_its_gate_alone_remains_a_product() -> Result<()> {
+    let mut graph = Graph::default();
+    let (input, weight, gate) = (
+        graph.input(WIDTH)?,
+        graph.input(HEAD_DIM)?,
+        graph.input(WIDTH)?,
+    );
+    let normed = graph.node(norm(0.0), &[input, weight], WIDTH)?;
+    let gated = graph.node(TensorOp::Sigmoid, &[gate], WIDTH)?;
+    let output = graph.node(TensorOp::Multiply, &[gated, normed], WIDTH)?;
+    let graph = graph.finish(output)?;
+    let run = FusedRun::at(&graph, 0);
+    assert_eq!(
+        run,
+        Some(FusedRun::SigmoidGatedNorm(SigmoidGatedNorm {
+            input,
+            weight,
+            gate,
+            output,
+            head_dim: HEAD_DIM,
+            epsilon: EPSILON,
+        }))
+    );
+    assert_eq!(
+        run.map(|run| (run.nodes(), run.inputs())),
+        Some((3, vec![input, gate, weight]))
+    );
+    // A backend whose kernel does not cover the norm still fuses the gate after it.
+    assert_eq!(
+        FusedRun::at(&graph, 1),
+        Some(FusedRun::GatedProduct(GatedProduct {
+            activation: GateActivation::Sigmoid,
+            gate,
+            value: normed,
+            output,
+        }))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_norm_with_an_offset_or_a_gate_computed_inside_the_run_stays_unfused() -> Result<()> {
+    let mut graph = Graph::default();
+    let (input, weight, gate) = (
+        graph.input(WIDTH)?,
+        graph.input(HEAD_DIM)?,
+        graph.input(WIDTH)?,
+    );
+    let normed = graph.node(norm(1.0), &[input, weight], WIDTH)?;
+    let gated = graph.node(TensorOp::Sigmoid, &[gate], WIDTH)?;
+    let output = graph.node(TensorOp::Multiply, &[normed, gated], WIDTH)?;
+    assert_eq!(FusedRun::at(&graph.finish(output)?, 0), None);
+
+    let mut graph = Graph::default();
+    let input = graph.input(WIDTH)?;
+    let weight = graph.input(HEAD_DIM)?;
+    let normed = graph.node(norm(0.0), &[input, weight], WIDTH)?;
+    let gated = graph.node(TensorOp::Sigmoid, &[normed], WIDTH)?;
+    let output = graph.node(TensorOp::Multiply, &[normed, gated], WIDTH)?;
+    assert_eq!(FusedRun::at(&graph.finish(output)?, 0), None);
+    Ok(())
+}

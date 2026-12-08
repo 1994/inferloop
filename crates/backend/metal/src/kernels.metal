@@ -48,6 +48,11 @@ inline float gelu_tanh(float x) {
   float inner=0.7978845608028654f*(x+0.044715f*x*x*x);
   return 0.5f*x*(1.0f+tanh(inner));
 }
+inline float activate(uint function, float value) {
+  return function==INFER_UNARY_SILU ? sil(value)
+       : function==INFER_UNARY_GELU_TANH ? gelu_tanh(value)
+       : sig(value);
+}
 // One SIMD group cooperatively reduces a matrix row. All rows reuse resident weights.
 kernel void linear(BUFFERS(LinearArgs), THREAD) {
   uint cell=t/lanes;
@@ -856,18 +861,17 @@ kernel void gated_norm(BUFFERS(GatedNormArgs), GROUP) {
   float sum=0;
   for(uint i=tid;i<p.head_dim;i+=threads) sum+=x[start+i]*x[start+i];
   float scale=rsqrt(group_sum(sum,partials,sg,lane,sgs)/float(p.head_dim)+p.epsilon);
-  for(uint i=tid;i<p.head_dim;i+=threads) out[start+i]=x[start+i]*scale*weight(v,i,2,p.encodings)*sil(w[start+i]);
+  for(uint i=tid;i<p.head_dim;i+=threads) out[start+i]=x[start+i]*scale*weight(v,i,2,p.encodings)*activate(p.gate,w[start+i]);
 }
 kernel void unary(BUFFERS(UnaryArgs), THREAD) {
-  if(t<p.width*s.rows) {
-    float value=x[t];
-    out[t]=p.function==INFER_UNARY_SILU ? sil(value)
-         : p.function==INFER_UNARY_GELU_TANH ? gelu_tanh(value)
-         : sig(value);
-  }
+  if(t<p.width*s.rows) out[t]=activate(p.function,x[t]);
 }
 kernel void binary(BUFFERS(BinaryArgs), THREAD) {
   if(t<p.width*s.rows) out[t]=p.function==INFER_BINARY_ADD ? x[t]+w[t] : x[t]*w[t];
+}
+// A fused activation-times-value run; reads both elements before writing the same index.
+kernel void gated_product(BUFFERS(GatedProductArgs), THREAD) {
+  if(t<p.width*s.rows) out[t]=activate(p.activation,x[t])*w[t];
 }
 // Embedding gathers decode the table row in its storage encoding (dense or grouped).
 kernel void embedding(BUFFERS(EmbeddingArgs), THREAD) {
