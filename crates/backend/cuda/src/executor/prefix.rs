@@ -3,7 +3,14 @@ use super::{
     Sequence,
     prefix_state::{DraftSnapshot, ProgramSnapshot},
 };
-use crate::{constants::MTP_KV_OFFSET, device::CudaDevice, resident::slot_batch::SlotPool};
+use crate::{
+    constants::MTP_KV_OFFSET,
+    device::CudaDevice,
+    resident::{
+        dflash2::{Engine as DraftEngine, RingSnapshot},
+        slot_batch::SlotPool,
+    },
+};
 use infer_core::{Error, Result};
 use infer_ir::OutputReadout;
 use infer_state::cache::{
@@ -19,6 +26,7 @@ pub(super) const PREFIX_GRANULARITY: usize = 4096;
 pub struct Snapshot {
     pub target: ProgramSnapshot,
     pub draft: Option<DraftSnapshot>,
+    pub ring: Option<RingSnapshot>,
 }
 pub type CachedPrefix = PrefixSnapshot<Snapshot>;
 pub type PrefixCache = SharedPrefixCache<Snapshot, SnapshotScan>;
@@ -28,16 +36,14 @@ pub(super) struct Restore<'a> {
     pub sequence: &'a mut Sequence,
     /// The target and draft slot pools a slot-resident sequence binds the snapshot into.
     pub pools: Option<(&'a mut SlotPool, Option<&'a mut SlotPool>)>,
+    /// The pooled draft model (`DFlash2`) whose ring receives [`Snapshot::ring`].
+    pub draft_model: Option<&'a DraftEngine>,
 }
 impl Restore<'_> {
     pub(super) fn supports(sequence: &Sequence) -> bool {
         // A leased slot's state already belongs to the pooled timeline; a slot-resident
         // sequence (`home`) owns its slot and binds the snapshot into it instead.
-        !sequence.poisoned
-            && sequence.readout == OutputReadout::Logits
-            && sequence.slot.is_none()
-            // A snapshot does not carry the draft ring the restored prefix would need.
-            && sequence.draft.is_none()
+        !sequence.poisoned && sequence.readout == OutputReadout::Logits && sequence.slot.is_none()
     }
 }
 impl PrefixReuse<Snapshot> for Restore<'_> {
@@ -50,9 +56,15 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
                 .pools
                 .as_ref()
                 .is_some_and(|(target, _)| target.holds_pages(tokens));
+        let ring_matches = match (&self.sequence.draft, &snapshot.ring) {
+            (Some(_), Some(ring)) => self.draft_model.is_some() && ring.context() == tokens.len(),
+            (None, None) => true,
+            _ => false,
+        };
         pages
             && tokens.len() <= self.sequence.capacity
             && self.sequence.speculation.is_some() == snapshot.draft.is_some()
+            && ring_matches
     }
     fn reuse(&mut self, tokens: &[u32], snapshot: &Snapshot) -> Result<usize> {
         let matched = tokens.len();
@@ -97,6 +109,16 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
             if let (Some(spec), Some(draft)) = (&mut self.sequence.speculation, &snapshot.draft) {
                 spec.last_hidden.clone_from(&draft.hidden);
                 spec.timeline.reset();
+                spec.adaptive.reset();
+            }
+            if let (Some(draft), Some(ring_snapshot)) = (&mut self.sequence.draft, &snapshot.ring) {
+                let engine = self
+                    .draft_model
+                    .ok_or_else(|| Error::invariant("prefix restore missing draft model"))?;
+                engine.restore_ring(self.device, &mut draft.cursor, ring_snapshot)?;
+                draft.stale = false;
+                draft.timeline.reset();
+                draft.adaptive.reset();
             }
             Ok(())
         })();

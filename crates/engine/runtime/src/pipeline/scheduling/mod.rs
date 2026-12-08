@@ -17,6 +17,7 @@ mod feedback;
 pub mod index;
 pub mod overlap;
 mod preemption;
+pub mod prefix_flight;
 mod ready;
 mod resources;
 impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {

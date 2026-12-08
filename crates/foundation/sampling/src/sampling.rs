@@ -338,6 +338,129 @@ pub fn probabilities_constrained(
     Ok(probabilities)
 }
 
+/// Outcome of exact point-mass speculative verification for one candidate token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OneHotOutcome {
+    /// Target accepted the proposed candidate with probability `p(candidate)`.
+    Accepted,
+    /// Target rejected the candidate and drew a replacement from normalized `p \ {candidate}`.
+    Replaced(u32),
+}
+
+/// Exact lossless speculative verification for one candidate token without allocating per step.
+///
+/// Accepts `candidate` with target probability `p(candidate)` (under all configured penalties and
+/// `top_k` / `min_p` / `top_p` filters); on rejection draws from the exact normalized residual
+/// distribution `p(x) / (1 - p(candidate))` for `x != candidate`. For any candidate independent of
+/// `(acceptance, correction)`, the emitted token distribution equals `p` identically.
+/// # Errors
+/// Rejects invalid sampling parameters, non-finite logits, invalid history, or uniform draws
+/// outside `[0, 1)`.
+pub fn verify_one_hot(
+    logits: &[f32],
+    sampling: &Sampling,
+    history: SamplingHistory<'_>,
+    candidate: u32,
+    (acceptance, correction): (f64, f64),
+    scratch: &mut SamplingWorkspace,
+) -> Result<OneHotOutcome> {
+    sampling.validate()?;
+    if !acceptance.is_finite()
+        || !(0.0..1.0).contains(&acceptance)
+        || !correction.is_finite()
+        || !(0.0..1.0).contains(&correction)
+    {
+        return Err(Error::invalid("invalid speculative uniform draw"));
+    }
+    if sampling.uses_plain_greedy() {
+        let best = greedy(logits, None)?;
+        return Ok(if best == candidate {
+            OneHotOutcome::Accepted
+        } else {
+            OneHotOutcome::Replaced(best)
+        });
+    }
+    if logits.is_empty() || logits.iter().any(|value| !value.is_finite()) {
+        return Err(Error::invalid("invalid sampling logits"));
+    }
+    scratch.candidates.clear();
+    scratch
+        .candidates
+        .extend(logits.iter().copied().enumerate());
+    penalties(sampling, history, scratch)?;
+    let order = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    if sampling.temperature == 0.0 {
+        let best = scratch
+            .candidates
+            .iter()
+            .min_by(|a, b| order(a, b))
+            .ok_or_else(|| Error::invalid("empty logits"))
+            .and_then(|(index, _)| token(*index))?;
+        return Ok(if best == candidate {
+            OneHotOutcome::Accepted
+        } else {
+            OneHotOutcome::Replaced(best)
+        });
+    }
+    if let Some(k) = sampling.top_k.filter(|k| *k < scratch.candidates.len()) {
+        scratch.candidates.select_nth_unstable_by(k, order);
+        scratch.candidates.truncate(k);
+    }
+    scratch.candidates.sort_unstable_by(order);
+    let maximum = scratch.candidates[0].1;
+    scratch.weights.clear();
+    scratch
+        .weights
+        .extend(scratch.candidates.iter().map(|(_, logit)| {
+            ((f64::from(*logit) - f64::from(maximum)) / f64::from(sampling.temperature)).exp()
+        }));
+    filter(sampling, scratch);
+    let sum: f64 = scratch.weights.iter().sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return Err(Error::invalid("empty sampling probability mass"));
+    }
+    let candidate_index = usize::try_from(candidate).ok();
+    let candidate_pos = candidate_index.and_then(|idx| {
+        scratch
+            .candidates
+            .iter()
+            .position(|&(index, _)| index == idx)
+    });
+    let candidate_weight = candidate_pos.map_or(0.0, |pos| scratch.weights[pos]);
+    if acceptance < candidate_weight / sum {
+        return Ok(OneHotOutcome::Accepted);
+    }
+    let residual_sum = sum - candidate_weight;
+    if !residual_sum.is_finite() || residual_sum <= 0.0 {
+        return Ok(OneHotOutcome::Accepted);
+    }
+    draw_excluding(scratch, candidate_pos, residual_sum, correction).map(OneHotOutcome::Replaced)
+}
+
+fn draw_excluding(
+    scratch: &SamplingWorkspace,
+    excluded: Option<usize>,
+    residual_sum: f64,
+    uniform: f64,
+) -> Result<u32> {
+    let threshold = uniform * residual_sum;
+    let mut cumulative = 0.0;
+    let mut last = None;
+    for (pos, (&(index, _), &weight)) in scratch.candidates.iter().zip(&scratch.weights).enumerate()
+    {
+        if excluded == Some(pos) || weight <= 0.0 {
+            continue;
+        }
+        last = Some(index);
+        cumulative += weight;
+        if threshold < cumulative {
+            return token(index);
+        }
+    }
+    last.ok_or_else(|| Error::invariant("nonempty residual distribution"))
+        .and_then(token)
+}
+
 /// Deterministic independent random streams for draft, acceptance and correction.
 #[must_use]
 pub fn sampling_uniform(seed: u64, stream: u64, position: usize) -> f64 {

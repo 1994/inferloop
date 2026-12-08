@@ -4,6 +4,7 @@ use crate::cpu::storage::HostStorage;
 use crate::observation::Observations;
 use crate::observation::collector::Collector;
 use crate::pipeline::completion::cpu::OutputFlights;
+use crate::pipeline::scheduling::prefix_flight::PrefixFlights;
 use crate::resource::ResourceWaiters;
 use crate::runner::RunnerConfig;
 use crate::runner::ThreadedBackend;
@@ -98,6 +99,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let tenants = BoundedMap::new(config.max_requests)?;
         let resources_pending = ResourceWaiters::new(config.max_requests)?;
         let output_owners = BoundedMap::new(config.max_requests)?;
+        let prefix_flights = PrefixFlights::with_capacity(config.max_requests);
         let history_capacity = config.history_capacity;
         Ok(Self {
             backend,
@@ -120,6 +122,8 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             state,
             resource_epoch: 0,
             backend_resource_epoch: 0,
+            prefix_publish_epoch: 1,
+            prefix_flights,
             resources_pending,
             seen_requests: BTreeSet::new(),
             retired_request_floor: 0,
@@ -247,6 +251,8 @@ where
             resources_pending: self.resources_pending,
             resource_epoch: self.resource_epoch,
             backend_resource_epoch: 0,
+            prefix_publish_epoch: self.prefix_publish_epoch,
+            prefix_flights: self.prefix_flights,
             seen_requests: self.seen_requests,
             retired_request_floor: self.retired_request_floor,
             tenants: self.tenants,

@@ -1,5 +1,6 @@
 //! Request-owned state and its immutable scheduling projection.
 use crate::CompletedRequest;
+use crate::pipeline::scheduling::prefix_flight::PrefixAnchor;
 use infer_core::credits::CreditLease;
 use infer_core::{CancelSource, ErrorCode, FinishReason, RequestStage, RequestStatus, StateId};
 use infer_ir::{AdmissionDecision, CanonicalRequest, ModelOutput, WorkloadPlan};
@@ -30,6 +31,17 @@ pub struct RequestRecord {
     pub cached_tokens: usize,
     #[serde(default)]
     pub prefix_attempted: bool,
+    /// Monotonic `Engine::prefix_publish_epoch` observed on the last prefix lookup for this
+    /// request; a newer publication lets an unstarted request retry prefix reuse once.
+    #[serde(skip)]
+    pub prefix_retry_epoch: u64,
+    /// Opening-page fingerprint for dynamic in-flight prefix coalescing across concurrent requests.
+    #[serde(skip)]
+    pub prefix_anchor: Option<PrefixAnchor>,
+    /// Dynamic shared-prefix publish boundary installed when a concurrent follower coalesces
+    /// behind this leader; cleared once the chunk reaching it completes.
+    #[serde(skip)]
+    pub coalesce_stop: Option<usize>,
     /// The request's prefix boundary rounded down to a page: the prompt chunk that reaches it
     /// stops there so the backend can keep the covered prefix.
     #[serde(default)]
@@ -86,16 +98,22 @@ impl RequestRecord {
             }
         })
     }
-    /// The prefix stop while prefill has not reached it.
+    /// The earliest pending prefix publish boundary while prefill has not reached it.
     #[must_use]
     pub fn pending_prefix_stop(&self) -> Option<usize> {
-        self.prefix_stop.filter(|stop| self.prefill_done < *stop)
+        let coalesce = self.coalesce_stop.filter(|stop| self.prefill_done < *stop);
+        let explicit = self.prefix_stop.filter(|stop| self.prefill_done < *stop);
+        match (coalesce, explicit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
-    /// Whether a prompt chunk of `count` tokens ends exactly at the prefix stop.
+    /// Whether a prompt chunk of `count` tokens ends exactly at a pending prefix publish boundary.
     #[must_use]
     pub fn chunk_reaches_prefix_stop(&self, count: usize) -> bool {
-        self.prefix_stop
-            .is_some_and(|stop| self.prefill_done.checked_add(count) == Some(stop))
+        self.prefill_done
+            .checked_add(count)
+            .is_some_and(|end| self.coalesce_stop == Some(end) || self.prefix_stop == Some(end))
     }
 }
 

@@ -185,7 +185,7 @@ impl CudaExecutor {
             return Ok(0);
         }
         let maximum = maximum.min(sequence.capacity);
-        let pools = if let Some(slot) = sequence.home {
+        let (draft_pool, draft_model) = if let Some(slot) = sequence.home {
             let Some(target) = self.slots.as_mut() else {
                 return Ok(0);
             };
@@ -196,9 +196,10 @@ impl CudaExecutor {
             {
                 return Ok(0);
             }
-            Some((target, self.drafter.pool_mut()))
+            let (draft_pool, draft_model) = self.drafter.prefix_handles();
+            (Some((target, draft_pool)), draft_model)
         } else {
-            None
+            (None, self.drafter.model_ref())
         };
         self.prefix
             .reuse(
@@ -207,7 +208,8 @@ impl CudaExecutor {
                 &mut Restore {
                     device: self.loaded.device(),
                     sequence,
-                    pools,
+                    pools: draft_pool,
+                    draft_model,
                 },
             )
             .map(|matched| matched.unwrap_or(0))

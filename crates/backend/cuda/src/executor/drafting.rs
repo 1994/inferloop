@@ -48,7 +48,12 @@ pub(super) async fn propose(
         )?;
         chains.push(vec![token]);
         hidden.push(spec.last_hidden.clone());
-        counts.push(gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref())));
+        let proposed = if spec.adaptive.should_propose() {
+            gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()))
+        } else {
+            0
+        };
+        counts.push(proposed);
     }
     let plain_greedy = participants
         .iter()

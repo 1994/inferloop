@@ -116,6 +116,27 @@ pub struct Cursor {
     pub context: usize,
 }
 
+/// Device-resident snapshot of one sequence's `DFlash2` context ring for prefix caching.
+pub struct RingSnapshot {
+    keys: Vec<Allocation<bf16>>,
+    values: Vec<Allocation<bf16>>,
+    rows: usize,
+    context: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    ring_stride: usize,
+    /// Total device bytes held by this snapshot.
+    pub bytes: u64,
+}
+
+impl RingSnapshot {
+    /// Logical target context length covered by this ring snapshot.
+    #[must_use]
+    pub const fn context(&self) -> usize {
+        self.context
+    }
+}
+
 /// Per-layer K/V rings, `[kv_heads, rings * ring, head_dim]` each.
 struct Rings {
     keys: Vec<Allocation<bf16>>,
@@ -297,6 +318,118 @@ impl Engine {
         if cursor.ring < self.rings.count && !self.rings.free.contains(&cursor.ring) {
             self.rings.free.push(cursor.ring);
         }
+    }
+
+    /// Snapshot the active context rows of `cursor`'s ring on the device stream so a subsequent
+    /// turn or coalesced peer request can restore the draft context without re-prefilling.
+    ///
+    /// Callers must drain `device` before exposing or dropping the source ring.
+    /// # Errors
+    /// Rejects an out-of-range ring index or a device allocation/copy failure.
+    pub fn export_ring(&self, device: &CudaDevice, cursor: &Cursor) -> Result<RingSnapshot> {
+        if cursor.ring >= self.rings.count {
+            return Err(Error::invariant("DFlash2 ring index out of bounds"));
+        }
+        let geometry = self.weights.geometry;
+        let rows = cursor.context.min(self.rings.ring);
+        let layers = self.rings.keys.len();
+        let mut keys = Vec::with_capacity(layers);
+        let mut values = Vec::with_capacity(layers);
+        let mut bytes = 0_u64;
+        if rows > 0 {
+            let total_rows = self.rings.count * self.rings.ring;
+            let row_elems = rows * geometry.head_dim;
+            let runs: Vec<(usize, usize, usize)> = (0..geometry.kv_heads)
+                .map(|head| {
+                    let dst_off = head * rows * geometry.head_dim;
+                    let src_off =
+                        (head * total_rows + cursor.ring * self.rings.ring) * geometry.head_dim;
+                    (dst_off, src_off, row_elems)
+                })
+                .collect();
+            let shape = [geometry.kv_heads, rows, geometry.head_dim];
+            let layer_bytes = u64::try_from(
+                geometry
+                    .kv_heads
+                    .checked_mul(rows)
+                    .and_then(|n| n.checked_mul(geometry.head_dim))
+                    .and_then(|n| n.checked_mul(size_of::<bf16>()))
+                    .ok_or_else(|| Error::invalid("DFlash2 ring snapshot byte overflow"))?,
+            )
+            .map_err(|_| Error::invalid("DFlash2 ring snapshot byte overflow"))?;
+            for (src_k, src_v) in self.rings.keys.iter().zip(&self.rings.values) {
+                let dst_k = zeros::<bf16>(device, &shape)?;
+                let dst_v = zeros::<bf16>(device, &shape)?;
+                device.copy_d2d_runs(&dst_k, src_k, runs.iter().copied())?;
+                device.copy_d2d_runs(&dst_v, src_v, runs.iter().copied())?;
+                bytes = bytes
+                    .checked_add(layer_bytes.saturating_mul(2))
+                    .ok_or_else(|| Error::invalid("DFlash2 ring snapshot byte overflow"))?;
+                keys.push(dst_k);
+                values.push(dst_v);
+            }
+        }
+        Ok(RingSnapshot {
+            keys,
+            values,
+            rows,
+            context: cursor.context,
+            kv_heads: geometry.kv_heads,
+            head_dim: geometry.head_dim,
+            ring_stride: self.rings.ring,
+            bytes,
+        })
+    }
+
+    /// Restore a previously exported [`RingSnapshot`] into `cursor`'s leased ring and synchronize
+    /// the device stream so the snapshot remains safe to evict afterwards.
+    /// # Errors
+    /// Rejects incompatible ring geometry or a device copy failure.
+    pub fn restore_ring(
+        &self,
+        device: &CudaDevice,
+        cursor: &mut Cursor,
+        snapshot: &RingSnapshot,
+    ) -> Result<()> {
+        let geometry = self.weights.geometry;
+        if cursor.ring >= self.rings.count
+            || snapshot.kv_heads != geometry.kv_heads
+            || snapshot.head_dim != geometry.head_dim
+            || snapshot.ring_stride != self.rings.ring
+            || snapshot.rows > self.rings.ring
+        {
+            return Err(Error::invariant("DFlash2 ring snapshot geometry mismatch"));
+        }
+        if snapshot.rows > 0 {
+            if snapshot.keys.len() != self.rings.keys.len()
+                || snapshot.values.len() != self.rings.values.len()
+            {
+                return Err(Error::invariant("DFlash2 ring snapshot layer mismatch"));
+            }
+            let total_rows = self.rings.count * self.rings.ring;
+            let row_elems = snapshot.rows * geometry.head_dim;
+            let runs: Vec<(usize, usize, usize)> = (0..geometry.kv_heads)
+                .map(|head| {
+                    let dst_off =
+                        (head * total_rows + cursor.ring * self.rings.ring) * geometry.head_dim;
+                    let src_off = head * snapshot.rows * geometry.head_dim;
+                    (dst_off, src_off, row_elems)
+                })
+                .collect();
+            for ((dst_k, dst_v), (src_k, src_v)) in self
+                .rings
+                .keys
+                .iter()
+                .zip(&self.rings.values)
+                .zip(snapshot.keys.iter().zip(&snapshot.values))
+            {
+                device.copy_d2d_runs(dst_k, src_k, runs.iter().copied())?;
+                device.copy_d2d_runs(dst_v, src_v, runs.iter().copied())?;
+            }
+            device.drain()?;
+        }
+        cursor.context = snapshot.context;
+        Ok(())
     }
 
     /// Capture one pooled proposal per verify graph of the pool and bind verified-row

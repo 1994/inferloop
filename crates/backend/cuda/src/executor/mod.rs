@@ -34,7 +34,7 @@ use crate::{
 use infer_core::{Error, Result, StateId};
 use infer_ir::{DeviceCapabilities, ExecutionProgram, ModelOutput, OutputReadout};
 use infer_model_input::MediaLayout;
-use infer_speculation::Timeline;
+use infer_speculation::{AdaptiveSpeculation, Timeline};
 use infer_state::cache::SnapshotScan;
 use std::collections::BTreeMap;
 use std::mem::{forget, replace, take};
@@ -128,6 +128,13 @@ struct Sequence {
     /// `DFlash2` timeline of this sequence, when it speculates with the draft engine.
     draft: Option<DraftState>,
 }
+/// Default break-even accepted candidates per step (in milli-tokens) for a pooled `DFlash2`
+/// draft (`(draft + verify) / decode - 1`, `0.60` tokens/step).
+const DFLASH_BREAKEVEN_MILLIS: u32 = 600;
+/// Default break-even accepted candidates per step (in milli-tokens) for an MTP head
+/// (`verify / decode - 1`, `0.40` tokens/step).
+const MTP_BREAKEVEN_MILLIS: u32 = 400;
+
 /// A sequence's `DFlash2` ring and the sampling state its acceptance needs.
 pub(super) struct DraftState {
     cursor: Cursor,
@@ -135,6 +142,7 @@ pub(super) struct DraftState {
     /// decodes without proposals rather than drafting from a gap.
     stale: bool,
     timeline: Timeline,
+    adaptive: AdaptiveSpeculation,
 }
 impl DraftState {
     fn new(cursor: Cursor) -> Self {
@@ -142,12 +150,14 @@ impl DraftState {
             cursor,
             stale: false,
             timeline: Timeline::default(),
+            adaptive: AdaptiveSpeculation::from_breakeven_millis(DFLASH_BREAKEVEN_MILLIS),
         }
     }
     /// Start a new timeline in the same ring.
-    const fn reset(&mut self) {
+    fn reset(&mut self) {
         self.cursor.context = 0;
         self.timeline.reset();
+        self.adaptive.reset();
         self.stale = false;
     }
 }
@@ -167,11 +177,12 @@ pub(super) struct SlotLease {
     position: usize,
     batched: bool,
 }
-/// Mutable draft state for greedy MTP speculation on one resident sequence.
+/// Mutable draft state for MTP speculation on one resident sequence.
 pub(super) struct Speculation {
     program: DeviceProgram,
     depth: usize,
     timeline: Timeline,
+    adaptive: AdaptiveSpeculation,
     /// Target hidden of the most recently consumed token; the draft fuses the token before it.
     last_hidden: Vec<f32>,
 }
@@ -181,6 +192,7 @@ impl Speculation {
             program,
             depth,
             timeline: Timeline::default(),
+            adaptive: AdaptiveSpeculation::from_breakeven_millis(MTP_BREAKEVEN_MILLIS),
             last_hidden: Vec::new(),
         }
     }
@@ -189,6 +201,7 @@ impl Speculation {
     pub(super) fn reset(&mut self) -> Result<()> {
         self.program.reset()?;
         self.timeline.reset();
+        self.adaptive.reset();
         self.last_hidden.clear();
         Ok(())
     }

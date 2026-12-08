@@ -4,12 +4,14 @@
 //! sequence's history, how the target's verification decides the accepted prefix, and how a draft
 //! shares the slot pool. Backends supply the draft and verify execution and the physical state
 //! commit; these rules are written once so every device decodes the same tokens.
+mod adaptive;
 mod budget;
 mod decision;
 mod pooling;
 mod rejection;
 mod timeline;
 
+pub use adaptive::AdaptiveSpeculation;
 pub use budget::{ProposalGate, draft_budget, draft_may_propose};
 pub use decision::{TargetChoices, Verdict, accepted_prefix, decide};
 pub use pooling::DraftPooling;

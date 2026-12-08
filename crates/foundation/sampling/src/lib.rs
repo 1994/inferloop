@@ -5,6 +5,7 @@
 mod sampling;
 
 pub use sampling::{
-    SamplingHistory, SamplingWorkspace, TokenMask, probabilities, probabilities_constrained,
-    sample, sample_constrained, sample_reusing, sample_with_history, sampling_uniform,
+    OneHotOutcome, SamplingHistory, SamplingWorkspace, TokenMask, probabilities,
+    probabilities_constrained, sample, sample_constrained, sample_reusing, sample_with_history,
+    sampling_uniform, verify_one_hot,
 };

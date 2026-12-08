@@ -530,3 +530,77 @@ fn pending_tokens_are_penalized_like_the_output_they_extend() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn verify_one_hot_preserves_exact_marginal_distribution_and_reuses_workspace() -> Result<()> {
+    let logits = [0.4, 2.2, 1.3, 0.9, -0.5, 1.7];
+    let sampling = Sampling {
+        temperature: 0.7,
+        top_k: Some(5),
+        top_p: 0.92,
+        min_p: 0.05,
+        repetition_penalty: 1.2,
+        presence_penalty: 0.3,
+        ..Sampling::default()
+    };
+    let history = SamplingHistory {
+        prompt: &[0, 2],
+        generated: &[1],
+        pending: &[5],
+    };
+    let expected = probabilities(&logits, &sampling, history)?;
+    let mut scratch = SamplingWorkspace::with_capacity(logits.len())?;
+    // Warm the workspace once so pointer stability verifies zero per-step reallocation.
+    let _ = verify_one_hot(&logits, &sampling, history, 0, (0.5, 0.5), &mut scratch)?;
+    let pointers = (
+        scratch.candidates.as_ptr(),
+        scratch.weights.as_ptr(),
+        scratch.seen.as_ptr(),
+    );
+
+    // Integrate over a uniform 2D grid of `(acceptance, correction)` to verify that every
+    // candidate (in-support, top-1, and filtered-out) yields the exact target marginal `expected`.
+    let grid = 200u32;
+    let total = f64::from(grid * grid);
+    let vocab = u32::try_from(logits.len()).expect("test vocabulary fits in u32");
+    for candidate in 0..vocab {
+        let mut counts = vec![0u32; logits.len()];
+        for a in 0..grid {
+            let acceptance = (f64::from(a) + 0.5) / f64::from(grid);
+            for c in 0..grid {
+                let correction = (f64::from(c) + 0.5) / f64::from(grid);
+                let emitted = match verify_one_hot(
+                    &logits,
+                    &sampling,
+                    history,
+                    candidate,
+                    (acceptance, correction),
+                    &mut scratch,
+                )? {
+                    OneHotOutcome::Accepted => candidate,
+                    OneHotOutcome::Replaced(token) => {
+                        assert_ne!(token, candidate, "rejection must not re-emit candidate");
+                        token
+                    }
+                };
+                counts[emitted as usize] += 1;
+            }
+        }
+        assert_eq!(
+            (
+                scratch.candidates.as_ptr(),
+                scratch.weights.as_ptr(),
+                scratch.seen.as_ptr()
+            ),
+            pointers
+        );
+        for (token, (&count, &prob)) in counts.iter().zip(&expected).enumerate() {
+            let empirical = f64::from(count) / total;
+            assert!(
+                (empirical - prob).abs() < 0.015,
+                "candidate {candidate}, token {token}: empirical {empirical} vs expected {prob}"
+            );
+        }
+    }
+    Ok(())
+}

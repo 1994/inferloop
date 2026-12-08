@@ -17,6 +17,15 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                     });
                 }
             }
+        } else {
+            for &(request, tokens) in self.prefix_flights.deferred() {
+                decision.deferred.push(infer_ir::DeferredWork {
+                    request,
+                    reason: DeferReason::Preparation,
+                    required: u64::try_from(tokens).unwrap_or(u64::MAX),
+                    available: 0,
+                });
+            }
         }
         let runnable = self.host.ready_index.candidates.len();
         if decision.selected.len() + decision.deferred.len() != runnable {

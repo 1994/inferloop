@@ -1,4 +1,5 @@
 use super::index;
+use super::prefix_flight::FollowDecision;
 use crate::{Engine, RequestRecord};
 use infer_core::event::CpuStage;
 use infer_core::{Error, RequestId, Result};
@@ -17,58 +18,101 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         self.host.requests.restore_dirty(dirty);
         result
     }
+    fn coalesce_prefix_candidates(&mut self, candidates: &[RequestId]) -> Result<()> {
+        let page = self.config.block_size;
+        for &id in candidates {
+            let Some(anchor) = self
+                .host
+                .requests
+                .known(id)
+                .ok()
+                .filter(|record| record.prefill_done == 0 && record.media.is_none())
+                .and_then(|record| record.prefix_anchor)
+            else {
+                continue;
+            };
+            if let FollowDecision::Defer { leader, stop } =
+                self.prefix_flights
+                    .claim_or_follow(id, anchor, page, &self.host.requests)
+            {
+                let leader_record = self
+                    .host
+                    .requests
+                    .get_mut(leader)
+                    .ok_or_else(|| Error::invariant("prefix leader lost"))?;
+                if leader_record
+                    .coalesce_stop
+                    .is_none_or(|existing| stop < existing)
+                {
+                    leader_record.coalesce_stop = Some(stop);
+                    if let Some(slot) = self.host.requests.slot(leader) {
+                        self.host.ready_index.invalidate(slot)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn ready_work_into(&mut self, ready: &mut index::ReadyWindow) -> Result<()> {
         let start = Instant::now();
         self.sync_ready_deltas()?;
         self.fill_candidate_ids()?;
+        self.prefix_flights.clear_deferred();
         ready.count = 0;
         let candidates = take(&mut self.host.ready_index.candidates);
-        let result = candidates.iter().copied().try_for_each(|id| {
-            if self.preemption_focus.is_some_and(|focus| focus != id) {
-                return Ok(());
+        let result = (|| -> Result<()> {
+            if self.preemption_focus.is_none() {
+                self.coalesce_prefix_candidates(&candidates)?;
             }
-            let slot = self
-                .host
-                .requests
-                .slot(id)
-                .ok_or_else(|| Error::invariant("candidate slot missing"))?;
-            if self.host.ready_index.versions[slot] != self.host.cost_epoch {
-                let tenant = self.host.ready_index.rows[slot]
+            candidates.iter().copied().try_for_each(|id| {
+                if self.preemption_focus.is_some_and(|focus| focus != id)
+                    || self.prefix_flights.is_deferred(id)
+                {
+                    return Ok(());
+                }
+                let slot = self
+                    .host
+                    .requests
+                    .slot(id)
+                    .ok_or_else(|| Error::invariant("candidate slot missing"))?;
+                if self.host.ready_index.versions[slot] != self.host.cost_epoch {
+                    let tenant = self.host.ready_index.rows[slot]
+                        .as_mut()
+                        .map(|r| take(&mut r.tenant))
+                        .unwrap_or_default();
+                    let row = self.ready_request_with_tenant(
+                        id,
+                        self.host.requests.known(id)?,
+                        Some(tenant),
+                    )?;
+                    self.host.ready_index.rows[slot] = Some(row);
+                    self.host.ready_index.versions[slot] = self.host.cost_epoch;
+                }
+                let row = self.host.ready_index.rows[slot]
                     .as_mut()
-                    .map(|r| take(&mut r.tenant))
-                    .unwrap_or_default();
-                let row = self.ready_request_with_tenant(
-                    id,
-                    self.host.requests.known(id)?,
-                    Some(tenant),
-                )?;
-                self.host.ready_index.rows[slot] = Some(row);
-                self.host.ready_index.versions[slot] = self.host.cost_epoch;
-            }
-            let row = self.host.ready_index.rows[slot]
-                .as_mut()
-                .ok_or_else(|| Error::invariant("candidate projection missing"))?;
-            row.virtual_finish = self
-                .tenants
-                .get(row.tenant.as_str())
-                .ok_or_else(|| Error::invariant("tenant missing"))?
-                .virtual_finish;
-            // Prefix/COW reference counts can change without mutating this request.
-            row.cost_query.page_growth = self.backend.state_page_growth(row.state)?;
-            row.cost_query.prefill_geometry = if row.role == ExecutionRole::Prefill {
-                self.backend.state_prefill_geometry(row.state)?
-            } else {
-                None
-            };
-            row.cost_query.logical_growth = Some(PageGrowth {
-                block_size: self.config.block_size,
-                allocated_pages: self.state.get(row.state)?.pages.len(),
-                bytes_per_page: 0,
-                cow_tail: false,
-            });
-            ready.write(row)?;
-            Ok(())
-        });
+                    .ok_or_else(|| Error::invariant("candidate projection missing"))?;
+                row.virtual_finish = self
+                    .tenants
+                    .get(row.tenant.as_str())
+                    .ok_or_else(|| Error::invariant("tenant missing"))?
+                    .virtual_finish;
+                // Prefix/COW reference counts can change without mutating this request.
+                row.cost_query.page_growth = self.backend.state_page_growth(row.state)?;
+                row.cost_query.prefill_geometry = if row.role == ExecutionRole::Prefill {
+                    self.backend.state_prefill_geometry(row.state)?
+                } else {
+                    None
+                };
+                row.cost_query.logical_growth = Some(PageGrowth {
+                    block_size: self.config.block_size,
+                    allocated_pages: self.state.get(row.state)?.pages.len(),
+                    bytes_per_page: 0,
+                    cow_tail: false,
+                });
+                ready.write(row)?;
+                Ok(())
+            })
+        })();
         self.host.ready_index.candidates = candidates;
         self.cpu_stage(CpuStage::Ready, 0, start, ready.count);
         result

@@ -16,6 +16,9 @@ pub struct OutputJob {
     pub output: ModelOutput,
     pub shape: OutputShape,
     pub sample: Option<usize>,
+    /// Whether the backend may return a speculative residual replacement token in
+    /// `output.next_token` outside plain-greedy sampling.
+    pub allow_speculative_token: bool,
     pub generated: infer_ir::TokenBuffer,
     pub project: Option<Vec<ModelOutput>>,
 }
@@ -161,14 +164,16 @@ impl OutputJob {
             return Ok(());
         }
         self.request.sampling.validate()?;
+        let sampling_allowed =
+            self.request.sampling.uses_plain_greedy() || self.allow_speculative_token;
         if self.sample.is_none()
             || self.project.is_some()
             || !matches!(self.request.workload, infer_ir::Workload::Generate { .. })
-            || !self.request.sampling.uses_plain_greedy()
+            || !sampling_allowed
             || self.shape.rows != 0
         {
             return Err(Error::invariant(
-                "backend token outside plain-greedy generation",
+                "backend token outside plain-greedy or speculative generation",
             ));
         }
         Ok(())
