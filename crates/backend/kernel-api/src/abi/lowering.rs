@@ -1,16 +1,19 @@
 //! Lowering one dataflow node to its kernel parameter blocks.
 use super::{
     AttentionArgs, BidirectionalAttentionArgs, BinaryArgs, BinaryFunction, ConvArgs, DeltaArgs,
-    DilatedConvArgs, EmbeddingArgs, ExpertLinearArgs, GatedNormArgs, GroupedRmsNormArgs,
-    KvAppendArgs, LinearArgs, MoeCombineArgs, MoeRouteArgs, NormArgs, PleEmbedArgs, PleGateArgs,
-    RopeArgs, ScaleArgs, ScaleConstArgs, SplitArgs, StorageEncoding, StreamBroadcastArgs,
-    StreamGateMeanArgs, StreamScatterAddArgs, UnaryArgs, UnaryFunction, UnitNormArgs,
+    DilatedConvArgs, EmbeddingArgs, ExpertLinearArgs, GatedNormArgs, GatedProductArgs,
+    GroupedRmsNormArgs, KvAppendArgs, LinearArgs, MoeCombineArgs, MoeRouteArgs, NormArgs,
+    PleEmbedArgs, PleGateArgs, RopeArgs, ScaleArgs, ScaleConstArgs, SplitArgs, StorageEncoding,
+    StreamBroadcastArgs, StreamGateMeanArgs, StreamScatterAddArgs, UnaryArgs, UnaryFunction,
+    UnitNormArgs,
 };
 
 /// The bound slot of an expert projection's bank (after the activation and the routes).
 pub const EXPERT_BANK_SLOT: usize = 2;
 use infer_core::{Error, Result, TensorId};
-use infer_ir::{RouteScoring, TensorNode, TensorOp, TensorSpec, TensorStorage};
+use infer_ir::{
+    FusedRun, GateActivation, RouteScoring, TensorNode, TensorOp, TensorSpec, TensorStorage,
+};
 use std::collections::BTreeMap;
 
 /// Paged KV pool geometry an attention node addresses.
@@ -41,6 +44,8 @@ pub enum NodeArgs {
     GatedNorm(GatedNormArgs),
     Unary(UnaryArgs),
     Binary(BinaryArgs),
+    /// A fused [`infer_ir::GatedProduct`] run.
+    GatedProduct(GatedProductArgs),
     MoeRoute(MoeRouteArgs),
     /// Binds three slots: activation, routes, expert bank.
     ExpertLinear(ExpertLinearArgs),
@@ -145,6 +150,7 @@ impl NodeArgs {
                 head_dim: word(*head_dim)?,
                 epsilon: *epsilon,
                 encodings,
+                gate: UnaryFunction::Silu.code(),
             }),
             TensorOp::Silu => Self::unary(width, UnaryFunction::Silu),
             TensorOp::GeluTanh => Self::unary(width, UnaryFunction::GeluTanh),
@@ -409,6 +415,41 @@ impl NodeArgs {
         Ok(Self::Split(parts.into_boxed_slice()))
     }
 
+    /// Lowers a fused `run` to the parameter blocks of its one kernel, which binds
+    /// [`FusedRun::inputs`] in order and writes [`FusedRun::output`].
+    ///
+    /// `specs` and `storage` are as for [`Self::lower`], with `storage` following the run's
+    /// inputs.
+    ///
+    /// # Errors
+    /// Returns an unsupported error for grouped storage in any input and shapes beyond 32 bits;
+    /// an invariant error for missing specs.
+    pub fn lower_fused(
+        run: &FusedRun,
+        specs: &BTreeMap<TensorId, TensorSpec>,
+        storage: &[StorageEncoding],
+    ) -> Result<Self> {
+        let encodings = dense_encodings(None, storage)?;
+        let width = elements(specs, Some(&run.output()))?;
+        Ok(match run {
+            FusedRun::GatedProduct(product) => Self::GatedProduct(GatedProductArgs {
+                width,
+                activation: match product.activation {
+                    GateActivation::Silu => UnaryFunction::Silu,
+                    GateActivation::Sigmoid => UnaryFunction::Sigmoid,
+                }
+                .code(),
+            }),
+            FusedRun::SigmoidGatedNorm(norm) => Self::GatedNorm(GatedNormArgs {
+                width,
+                head_dim: word(norm.head_dim)?,
+                epsilon: norm.epsilon,
+                encodings,
+                gate: UnaryFunction::Sigmoid.code(),
+            }),
+        })
+    }
+
     const fn unary(width: u32, function: UnaryFunction) -> Self {
         Self::Unary(UnaryArgs {
             width,
@@ -449,6 +490,11 @@ fn matrix_encodings(op: &TensorOp, storage: &[StorageEncoding]) -> Result<u32> {
         TensorOp::ExpertLinear { .. } => Some(EXPERT_BANK_SLOT),
         _ => None,
     };
+    dense_encodings(matrix_input, storage)
+}
+
+/// Packs `storage`, which must be dense in every slot but `matrix_input`.
+fn dense_encodings(matrix_input: Option<usize>, storage: &[StorageEncoding]) -> Result<u32> {
     if storage
         .iter()
         .enumerate()

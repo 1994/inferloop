@@ -8,14 +8,10 @@ use super::{
 };
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{MAX_DENSE_SEGMENT_ROWS, StreamShape};
-use infer_ir::{DataflowGraph, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, FusedRun, GateActivation, GatedProduct, TensorNode, TensorOp};
 
 /// Nodes covered by the fused `[ScaleConst, Split, Silu]` or `[ScaleConst, Silu, ScaleConst]` run.
 const SCALE_SPLIT_SILU_NODES: usize = 3;
-/// Nodes covered by the fused `[Norm, Sigmoid, Multiply]` linear-attention output gate run.
-const GATED_NORM_SIGMOID_NODES: usize = 3;
-/// Nodes covered by the fused `[Sigmoid, Multiply]` self-attention output gate run.
-const SIGMOID_MUL_NODES: usize = 2;
 /// Nodes covered by the fused `[Linear(up), StreamGateMean]` hyper-connection run.
 const HC_UP_GATE_NODES: usize = 2;
 /// Nodes covered by the fused `[Sigmoid, Scale, Add, StreamScatterAdd]` shared-expert run.
@@ -295,40 +291,17 @@ impl Capture<'_> {
         graph: &DataflowGraph,
         index: usize,
     ) -> Result<usize> {
-        let Some([norm_n, sig_n, mul_n]) = graph.nodes.get(index..index + GATED_NORM_SIGMOID_NODES)
-        else {
+        let Some(run @ FusedRun::SigmoidGatedNorm(gated)) = FusedRun::at(graph, index) else {
             return Ok(0);
         };
-        let TensorOp::Norm {
-            head_dim,
-            epsilon,
-            offset,
-        } = norm_n.op
-        else {
-            return Ok(0);
-        };
-        if offset != 0.0
-            || norm_n.inputs.len() != 2
-            || sig_n.op != TensorOp::Sigmoid
-            || mul_n.op != TensorOp::Multiply
-            || mul_n.inputs.len() != 2
-        {
-            return Ok(0);
-        }
-        let (norm_out, sig_out) = (norm_n.outputs[0], sig_n.outputs[0]);
-        let matched = (mul_n.inputs[0] == norm_out && mul_n.inputs[1] == sig_out)
-            || (mul_n.inputs[0] == sig_out && mul_n.inputs[1] == norm_out);
-        let last = index + GATED_NORM_SIGMOID_NODES - 1;
-        if !matched || !hc_dead_by(graph, norm_out, last) || !hc_dead_by(graph, sig_out, last) {
-            return Ok(0);
-        }
         let rows = self.hc_rows();
-        let x = self.input_buffer(norm_n.inputs[0])?;
-        let weight = self.input_buffer(norm_n.inputs[1])?;
-        let gate = self.input_buffer(sig_n.inputs[0])?;
-        let out = self.arena.activation(mul_n.outputs[0]).map_err(error)?;
+        let x = self.input_buffer(gated.input)?;
+        let weight = self.input_buffer(gated.weight)?;
+        let gate = self.input_buffer(gated.gate)?;
+        let out = self.arena.activation(gated.output).map_err(error)?;
         let width = x.len() / rows;
-        if head_dim == 0 || !width.is_multiple_of(head_dim) || weight.len() != head_dim {
+        let head_dim = gated.head_dim;
+        if !width.is_multiple_of(head_dim) || weight.len() != head_dim {
             return Ok(0);
         }
         let heads = width / head_dim;
@@ -346,36 +319,27 @@ impl Capture<'_> {
                     streams: heads,
                     width: head_dim,
                 },
-                epsilon,
+                gated.epsilon,
             )
             .map_err(error)?;
-        Ok(GATED_NORM_SIGMOID_NODES)
+        Ok(run.nodes())
     }
 
     fn try_record_sigmoid_mul(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
-        let Some([sig_n, mul_n]) = graph.nodes.get(index..index + SIGMOID_MUL_NODES) else {
+        let Some(
+            run @ FusedRun::GatedProduct(GatedProduct {
+                activation: GateActivation::Sigmoid,
+                gate,
+                value,
+                output,
+            }),
+        ) = FusedRun::at(graph, index)
+        else {
             return Ok(0);
         };
-        if sig_n.op != TensorOp::Sigmoid
-            || mul_n.op != TensorOp::Multiply
-            || mul_n.inputs.len() != 2
-        {
-            return Ok(0);
-        }
-        let sig_out = sig_n.outputs[0];
-        let x_id = if mul_n.inputs[0] == sig_out {
-            mul_n.inputs[1]
-        } else if mul_n.inputs[1] == sig_out {
-            mul_n.inputs[0]
-        } else {
-            return Ok(0);
-        };
-        if !hc_dead_by(graph, sig_out, index + 1) {
-            return Ok(0);
-        }
-        let out = self.arena.activation(mul_n.outputs[0]).map_err(error)?;
-        let x = self.input_buffer(x_id)?;
-        let gate = self.input_buffer(sig_n.inputs[0])?;
+        let out = self.arena.activation(output).map_err(error)?;
+        let x = self.input_buffer(value)?;
+        let gate = self.input_buffer(gate)?;
         if out.len() != x.len() || out.len() != gate.len() {
             return Ok(0);
         }
@@ -384,7 +348,7 @@ impl Capture<'_> {
             .hyper_connection
             .sigmoid_mul(self.scope, out, x, gate)
             .map_err(error)?;
-        Ok(SIGMOID_MUL_NODES)
+        Ok(run.nodes())
     }
 
     /// Record a stateless hyper-connection operator into `output`.

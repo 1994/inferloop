@@ -3,6 +3,7 @@ mod dataflow;
 mod device_timing;
 mod diagnostics;
 mod execution;
+mod fusion;
 mod hardware;
 mod image;
 mod model;
@@ -33,6 +34,7 @@ pub use execution::{
     OperationIr, PlannedWork, ReadyWork, ResourceSnapshot, SchedulingDecision, StepPlan,
     TaskOutput,
 };
+pub use fusion::{FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm};
 pub use hardware::{
     AffineFormat, BackendFormats, BackendKind, BackendRequirements, CapabilityRequirements,
     CheckpointFormat, CodeOffset, CudaRequirements, DeviceBackend, DeviceCapabilities,

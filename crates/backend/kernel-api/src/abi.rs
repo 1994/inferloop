@@ -182,12 +182,14 @@ parameter_blocks! {
         key_run: u32,
         encodings: u32,
     }
-    /// RMS norm per `head_dim` group, scaled by the weight in slot 2 and gated by `SiLU` of slot 1.
+    /// RMS norm per `head_dim` group, scaled by the weight in slot 2 and gated by the
+    /// [`UnaryFunction`] `gate` of slot 1.
     GatedNormArgs {
         width: u32,
         head_dim: u32,
         epsilon: f32,
         encodings: u32,
+        gate: u32,
     }
     /// Elementwise activation selected by a [`UnaryFunction`] code.
     UnaryArgs {
@@ -198,6 +200,11 @@ parameter_blocks! {
     BinaryArgs {
         width: u32,
         function: u32,
+    }
+    /// Elementwise product of the [`UnaryFunction`] `activation` of slot 0 with slot 1.
+    GatedProductArgs {
+        width: u32,
+        activation: u32,
     }
     /// Top-`active` softmax routing over `experts` scores per row.
     ///

@@ -76,6 +76,8 @@ MI2 审计（2026-12-07）——Metal 缺的 8 个算子能否用已有原语精
 
 结论：已有算子改写成组合，必须等 MI3 能把组合识别回 CUDA 的融合 kernel（例如 `SoftcapGlu`），否则 CUDA 会变慢。在此之前，让 Inkling 2 跑上 Metal，直接按 kernel ABI 补这 8 个 Metal kernel 更省事。组合优先目前只作为新模型的规则执行。
 
+MI3 进度（第一步）：融合模式定义在 `infer_ir::FusedRun`（`crates/foundation/ir/src/fusion.rs`），没有放在 compiler 里。原因有两个：kernel ABI（`infer-kernel-api`）要 lower 融合 run，而它不依赖 compiler；后端在 capture 时匹配的是自己绑定的图，包括派生出来的 prompt 图和 draft 图。融合 run 不是新的 `TensorOp`，它的语义就是被覆盖节点的组合，所以 CPU 参考和覆盖门禁都不受影响。识别规则（结构、形状一致、中间张量在 run 之后无读者、输入都来自 run 之前）只写一份；适用性（模式、缓冲区长度）留给后端判断。已迁移的模式是 `GatedProduct`（SiLU×Mul、Sigmoid×Mul）和 `SigmoidGatedNorm`（Norm-Sigmoid-Mul）。CUDA 的对应三个匹配器改为调用 `FusedRun::at`；Metal 新增 `gated_product` kernel，`gated_norm` 改为可选门控函数。实测（M4，Qwen3.5-2B，128 输入 / 128 输出）：每次 forward 少 30 个 dispatch（共 435 个节点）；C1 的 TPOT 从 43.81 降到 43.75 ms，C4 从 91.55 降到 91.41 ms，都在噪声内；两组 token 逐位一致。下一步迁移 HC 和 MoE 的专属模式，然后把 MI2 的组合改写（`Subtract`、`Softcap*`）接上来。
+
 ## 6. MLX 专项（Mac 优先格式）
 
 现状（2026-12-07）：平台层已有 `MlxQuantization`、`AffineFormat`，以及和 GGUF 共用的 `ValueTransform`。Metal 把 MLX 分组重排成块，复用 GGUF 的 kernel（#339）。只有 Qwen3.5 有适配器（`providers/qwen/mlx.rs`，45 行，手抄 `mlx_lm` 的 `sanitize`）。只支持 affine 4/8 bit × group 32/64/128；2/3/5/6 bit 和非 affine 模式（如 mxfp4）一律拒绝。`MlxArchitecture` 只能表达改名和逐元素变换，表达不了 MoE 的专家堆叠 `[E, out, in]`。没有和 mlx-lm 的性能对照。

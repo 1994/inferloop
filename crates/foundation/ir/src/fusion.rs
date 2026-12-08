@@ -1,0 +1,203 @@
+//! Runs of consecutive dataflow nodes that a backend may execute as one kernel.
+//!
+//! A fused run means exactly the composition of its nodes, so the CPU reference and any backend
+//! without the fused kernel keep executing the nodes one by one. Every backend recognizes runs
+//! through [`FusedRun::at`], and decides only whether its kernel covers the run's shapes.
+use crate::{DataflowGraph, TensorNode, TensorOp};
+use infer_core::TensorId;
+
+/// Nodes a [`GatedProduct`] run covers: the activation and the product.
+const GATED_PRODUCT_NODES: usize = 2;
+/// Nodes a [`SigmoidGatedNorm`] run covers: the norm, the sigmoid and the product.
+const SIGMOID_GATED_NORM_NODES: usize = 3;
+
+/// The activation a gate applies before it scales its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateActivation {
+    Silu,
+    Sigmoid,
+}
+
+/// `Multiply(activation(gate), value)`: the `SwiGLU` product and sigmoid output gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatedProduct {
+    pub activation: GateActivation,
+    pub gate: TensorId,
+    pub value: TensorId,
+    pub output: TensorId,
+}
+
+/// `Multiply(Norm(input, weight), Sigmoid(gate))` for a norm without a weight offset: the
+/// linear-attention output gate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SigmoidGatedNorm {
+    pub input: TensorId,
+    pub weight: TensorId,
+    pub gate: TensorId,
+    pub output: TensorId,
+    /// Width of each normalized group; `weight` holds one value per group element.
+    pub head_dim: usize,
+    pub epsilon: f32,
+}
+
+/// A fused run of graph nodes and the tensors it reads and writes.
+///
+/// The run's intermediate tensors have no reader after it, so a fused kernel writes only
+/// [`Self::output`]. Its inputs are all produced before the run starts, and its output may share
+/// storage with any of them (the lifetime plan frees an input's slot at its last reader): a fused
+/// kernel must read each input element before writing the output element at the same index.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FusedRun {
+    GatedProduct(GatedProduct),
+    SigmoidGatedNorm(SigmoidGatedNorm),
+}
+
+impl FusedRun {
+    /// The fused run that opens at node `index` of `graph`, if one does.
+    #[must_use]
+    pub fn at(graph: &DataflowGraph, index: usize) -> Option<Self> {
+        let run = Self::sigmoid_gated_norm(graph, index)
+            .map(Self::SigmoidGatedNorm)
+            .or_else(|| Self::gated_product(graph, index).map(Self::GatedProduct))?;
+        let members = graph.nodes.get(index..index + run.nodes())?;
+        run.closed(graph, index, members).then_some(run)
+    }
+
+    /// How many consecutive nodes the run covers.
+    #[must_use]
+    pub const fn nodes(&self) -> usize {
+        match self {
+            Self::GatedProduct(_) => GATED_PRODUCT_NODES,
+            Self::SigmoidGatedNorm(_) => SIGMOID_GATED_NORM_NODES,
+        }
+    }
+
+    /// The tensors the run reads, in the order the equivalent single operator binds them:
+    /// `[gate, value]` for a product, `[input, gate, weight]` (as [`TensorOp::GatedNorm`]) for a
+    /// gated norm.
+    #[must_use]
+    pub fn inputs(&self) -> Vec<TensorId> {
+        match self {
+            Self::GatedProduct(run) => vec![run.gate, run.value],
+            Self::SigmoidGatedNorm(run) => vec![run.input, run.gate, run.weight],
+        }
+    }
+
+    /// The one tensor the run writes.
+    #[must_use]
+    pub const fn output(&self) -> TensorId {
+        match self {
+            Self::GatedProduct(run) => run.output,
+            Self::SigmoidGatedNorm(run) => run.output,
+        }
+    }
+
+    fn gated_product(graph: &DataflowGraph, index: usize) -> Option<GatedProduct> {
+        let [gate, multiply] = graph.nodes.get(index..index + GATED_PRODUCT_NODES)? else {
+            return None;
+        };
+        let activation = match gate.op {
+            TensorOp::Silu => GateActivation::Silu,
+            TensorOp::Sigmoid => GateActivation::Sigmoid,
+            _ => return None,
+        };
+        let value = other_factor(multiply, *gate.outputs.first()?)?;
+        let run = GatedProduct {
+            activation,
+            gate: *gate.inputs.first()?,
+            value,
+            output: *multiply.outputs.first()?,
+        };
+        same_elements(graph, &[run.gate, run.value, run.output]).then_some(run)
+    }
+
+    fn sigmoid_gated_norm(graph: &DataflowGraph, index: usize) -> Option<SigmoidGatedNorm> {
+        let [norm, sigmoid, multiply] = graph.nodes.get(index..index + SIGMOID_GATED_NORM_NODES)?
+        else {
+            return None;
+        };
+        let TensorOp::Norm {
+            epsilon,
+            offset,
+            head_dim,
+        } = norm.op
+        else {
+            return None;
+        };
+        if offset != 0.0 || sigmoid.op != TensorOp::Sigmoid || head_dim == 0 {
+            return None;
+        }
+        let gated = *sigmoid.outputs.first()?;
+        if other_factor(multiply, *norm.outputs.first()?)? != gated {
+            return None;
+        }
+        let [input, weight] = norm.inputs[..] else {
+            return None;
+        };
+        let run = SigmoidGatedNorm {
+            input,
+            weight,
+            gate: *sigmoid.inputs.first()?,
+            output: *multiply.outputs.first()?,
+            head_dim,
+            epsilon,
+        };
+        let width = elements(graph, run.input)?;
+        (same_elements(graph, &[run.input, run.gate, run.output])
+            && width.is_multiple_of(head_dim)
+            && elements(graph, run.weight) == Some(head_dim))
+        .then_some(run)
+    }
+
+    /// Every member is a stateless single-output node, every input comes from before the run,
+    /// and nothing after the run reads an intermediate.
+    fn closed(&self, graph: &DataflowGraph, index: usize, members: &[TensorNode]) -> bool {
+        let last = index + members.len() - 1;
+        let produced = |id: TensorId| members.iter().any(|node| node.outputs.contains(&id));
+        members
+            .iter()
+            .all(|node| node.states.is_empty() && node.outputs.len() == 1)
+            && !self.inputs().into_iter().any(produced)
+            && members[..members.len() - 1]
+                .iter()
+                .all(|node| dead_by(graph, node.outputs[0], last))
+    }
+}
+
+/// The factor `multiply` scales `factor` by, when it is a two-input product of distinct tensors
+/// that includes `factor`.
+fn other_factor(multiply: &TensorNode, factor: TensorId) -> Option<TensorId> {
+    if multiply.op != TensorOp::Multiply {
+        return None;
+    }
+    match multiply.inputs[..] {
+        [a, b] if a == factor && b != factor => Some(b),
+        [a, b] if b == factor && a != factor => Some(a),
+        _ => None,
+    }
+}
+
+fn elements(graph: &DataflowGraph, id: TensorId) -> Option<usize> {
+    graph
+        .tensors
+        .iter()
+        .find(|tensor| tensor.id == id)?
+        .elements()
+        .ok()
+}
+
+fn same_elements(graph: &DataflowGraph, ids: &[TensorId]) -> bool {
+    let mut sizes = ids.iter().map(|id| elements(graph, *id));
+    sizes
+        .next()
+        .flatten()
+        .is_some_and(|first| sizes.all(|size| size == Some(first)))
+}
+
+/// Whether no node after `last` reads `id`, per the graph's lifetime plan.
+fn dead_by(graph: &DataflowGraph, id: TensorId, last: usize) -> bool {
+    graph
+        .lifetimes
+        .iter()
+        .any(|lifetime| lifetime.tensor == id && lifetime.last_node <= last)
+}
