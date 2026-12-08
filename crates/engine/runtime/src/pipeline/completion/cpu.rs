@@ -89,6 +89,9 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             OutputReadout::Pooled(_) => (1, self.model.embedding_width()),
             OutputReadout::None | OutputReadout::Logits => (0, self.model.hidden_size),
         };
+        let allow_speculative_token = work.role == ExecutionRole::Decode
+            && r.constraint.is_none()
+            && self.backend.speculation_capability().draft_depth > 0;
         Ok(OutputJob {
             constraint: r.constraint.take(),
             request: r.request.clone(),
@@ -106,6 +109,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 width: expected_width,
             },
             sample: (generate && readout == OutputReadout::Logits).then_some(r.generated.len()),
+            allow_speculative_token,
             project: (!generate && rows == r.context.len() && r.unit + 1 == r.plan.units.len())
                 .then(|| take(&mut r.outputs)),
         })
@@ -221,10 +225,12 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let Some(record) = self.host.requests.get(work.request) else {
             return false;
         };
+        let allow_speculative = work.role == ExecutionRole::Decode
+            && self.backend.speculation_capability().draft_depth > 0;
         if record.status != (RequestStatus::Running { step: step.id })
             || record.constraint.is_some()
             || !matches!(record.request.workload, Workload::Generate { .. })
-            || !record.request.sampling.uses_plain_greedy()
+            || (!record.request.sampling.uses_plain_greedy() && !allow_speculative)
             || record.request.sampling.validate().is_err()
         {
             return false;

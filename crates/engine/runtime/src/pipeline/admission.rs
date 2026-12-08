@@ -1,4 +1,5 @@
 //! Validate and prepare the entire request before reserving execution state.
+use crate::pipeline::scheduling::prefix_flight::PrefixAnchor;
 use crate::preparation::generation_capacity;
 use crate::preparation::generation_storage;
 use crate::preparation::retained_bytes;
@@ -59,6 +60,7 @@ impl PreparedAdmission {
             .and_then(|boundary| boundary.checked_div(page))
             .map(|pages| pages * page)
             .filter(|stop| *stop > 0);
+        let prefix_anchor = PrefixAnchor::from_prompt(&self.context, page);
         self.generated.attach_credit(credit.clone());
         self.generated.attach_byte_credit(byte_credit.clone());
         self.context.attach_byte_credit(byte_credit.clone());
@@ -83,6 +85,9 @@ impl PreparedAdmission {
             preemptions: 0,
             cached_tokens: 0,
             prefix_attempted: false,
+            prefix_retry_epoch: 0,
+            prefix_anchor,
+            coalesce_stop: None,
             prefix_stop,
             context: crate::TokenContext::new(self.context),
             generated: self.generated,

@@ -13,7 +13,7 @@ use crate::device::CudaDevice;
 use crate::loading::{LoadedModel, PooledServingQuote};
 use crate::resident::DeviceProgram;
 use crate::resident::MediaRows;
-use crate::resident::dflash2::{Engine, VerifiedRows};
+use crate::resident::dflash2::{Engine, RingSnapshot, VerifiedRows};
 use crate::resident::prefill_burst::{self, PromptBurst, SEGMENT_ROWS};
 use crate::resident::slot_batch::SlotPool;
 use infer_core::{Error, ErrorCode, Result, StateId};
@@ -41,7 +41,6 @@ const MAX_SEGMENTS_PER_PROMPT: usize = 4;
 fn reusable_prefix(state: &Sequence, task: &ExecutionTask) -> Option<usize> {
     if task.media.is_some()
         || state.poisoned
-        || state.draft.is_some()
         || state.readout != OutputReadout::Logits
         || !matches!(
             task.tokens,
@@ -58,6 +57,34 @@ fn reusable_prefix(state: &Sequence, task: &ExecutionTask) -> Option<usize> {
     .then_some(covered)
 }
 
+/// Result of exporting a sequence's optional `DFlash2` context ring before async prefix capture.
+pub(super) enum DraftRingExport {
+    /// The sequence has no external draft context ring; prefix capture proceeds without one.
+    None,
+    /// The active draft context ring was exported and drained cleanly.
+    Captured(RingSnapshot),
+    /// The draft state is stale, misaligned, or failed to export; skip this prefix snapshot.
+    Skip,
+}
+
+/// Export the sequence's `DFlash2` context ring before any async prefix capture so `&Engine` is
+/// never held across `.await`.
+pub(super) fn export_draft_ring(
+    device: &CudaDevice,
+    draft_model: Option<&Engine>,
+    state: &Sequence,
+    covered: usize,
+) -> DraftRingExport {
+    match (&state.draft, draft_model) {
+        (Some(draft), Some(engine)) if !draft.stale && draft.cursor.context == covered => engine
+            .export_ring(device, &draft.cursor)
+            .and_then(|exported| device.drain().map(|()| exported))
+            .map_or(DraftRingExport::Skip, DraftRingExport::Captured),
+        (Some(_), _) => DraftRingExport::Skip,
+        (None, _) => DraftRingExport::None,
+    }
+}
+
 /// Snapshot a private sequence's covered prefix: head-major KV rows and complete recurrent and
 /// draft state, so restoration resumes the same inference trajectory.
 pub(super) async fn cacheable_prefix(
@@ -65,6 +92,7 @@ pub(super) async fn cacheable_prefix(
     loaded: &LoadedModel,
     state: &mut Sequence,
     covered: usize,
+    ring: Option<RingSnapshot>,
 ) -> Option<prefix::CachedPrefix> {
     let target = ProgramSnapshot::capture_async(device, &state.program, loaded.graph(), covered)
         .await
@@ -84,7 +112,7 @@ pub(super) async fn cacheable_prefix(
     } else {
         None
     };
-    Some(cached(state, target, draft))
+    Some(cached(state, target, draft, ring))
 }
 
 /// Snapshot a slot-resident sequence's covered prefix by exporting it from its target and draft
@@ -123,12 +151,16 @@ impl SnapshotPositions {
 pub(super) fn slot_prefix(
     device: &CudaDevice,
     loaded: &LoadedModel,
-    (target_pool, draft_pool): (Option<&mut SlotPool>, Option<&SlotPool>),
+    (target_pool, draft_pool, draft_model): (
+        Option<&mut SlotPool>,
+        Option<&SlotPool>,
+        Option<&Engine>,
+    ),
     state: &Sequence,
     (slot, covered, positions): (usize, usize, SnapshotPositions),
 ) -> Result<Option<prefix::CachedPrefix>> {
     let position = positions.target;
-    let built = (|| -> Result<Option<(ProgramSnapshot, Option<DraftSnapshot>)>> {
+    let built = (|| -> Result<Option<prefix::CachedPrefix>> {
         let Some(target_pool) = target_pool else {
             return Ok(None);
         };
@@ -157,26 +189,36 @@ pub(super) fn slot_prefix(
             (Some(_), _, _) => return Ok(None),
             (None, _, _) => None,
         };
-        Ok(Some((target, draft)))
+        let ring = match (&state.draft, draft_model) {
+            (Some(draft), Some(engine)) if !draft.stale && draft.cursor.context == covered => {
+                Some(engine.export_ring(device, &draft.cursor)?)
+            }
+            (Some(_), _) => return Ok(None),
+            (None, _) => None,
+        };
+        Ok(Some(cached(state, target, draft, ring)))
     })();
     device.drain()?;
-    Ok(built
-        .ok()
-        .flatten()
-        .map(|(target, draft)| cached(state, target, draft)))
+    Ok(built.ok().flatten())
 }
 
 fn cached(
     state: &Sequence,
     target: ProgramSnapshot,
     draft: Option<DraftSnapshot>,
+    ring: Option<RingSnapshot>,
 ) -> prefix::CachedPrefix {
     let bytes = target
         .bytes
-        .saturating_add(draft.as_ref().map_or(0, |d| d.program.bytes));
+        .saturating_add(draft.as_ref().map_or(0, |d| d.program.bytes))
+        .saturating_add(ring.as_ref().map_or(0, |r| r.bytes));
     prefix::CachedPrefix {
         tokens: state.history.clone(),
-        value: prefix::Snapshot { target, draft },
+        value: prefix::Snapshot {
+            target,
+            draft,
+            ring,
+        },
         bytes,
     }
 }
@@ -870,7 +912,11 @@ impl CudaExecutor {
                 && let Some(snapshot) = slot_prefix(
                     self.loaded.device(),
                     &self.loaded,
-                    (self.slots.as_mut(), self.drafter.pool()),
+                    (
+                        self.slots.as_mut(),
+                        self.drafter.pool(),
+                        self.drafter.model_ref(),
+                    ),
                     state,
                     (slot, covered, SnapshotPositions::programs(state)),
                 )?
@@ -1146,13 +1192,35 @@ impl CudaExecutor {
             (Some(covered), Some(slot)) => slot_prefix(
                 self.loaded.device(),
                 &self.loaded,
-                (self.slots.as_mut(), self.drafter.pool()),
+                (
+                    self.slots.as_mut(),
+                    self.drafter.pool(),
+                    self.drafter.model_ref(),
+                ),
                 state,
                 (slot, covered, SnapshotPositions::programs(state)),
             )?,
-            (Some(covered), None) => {
-                cacheable_prefix(self.loaded.device(), &self.loaded, state, covered).await
-            }
+            (Some(covered), None) => match export_draft_ring(
+                self.loaded.device(),
+                self.drafter.model_ref(),
+                state,
+                covered,
+            ) {
+                DraftRingExport::None => {
+                    cacheable_prefix(self.loaded.device(), &self.loaded, state, covered, None).await
+                }
+                DraftRingExport::Captured(ring) => {
+                    cacheable_prefix(
+                        self.loaded.device(),
+                        &self.loaded,
+                        state,
+                        covered,
+                        Some(ring),
+                    )
+                    .await
+                }
+                DraftRingExport::Skip => None,
+            },
             (None, _) => None,
         };
         if let Some(snapshot) = snapshot {
@@ -1550,14 +1618,18 @@ pub(super) async fn model_chains(
             continue;
         };
         draft.timeline.anchor(position);
-        let count = ProposalGate {
-            depth: usize::MAX,
-            lanes: width,
-            position,
-            capacity,
-            aligned: !draft.stale && draft.cursor.context == position,
-        }
-        .candidates(task.sampling.as_ref());
+        let count = if draft.adaptive.should_propose() {
+            ProposalGate {
+                depth: usize::MAX,
+                lanes: width,
+                position,
+                capacity,
+                aligned: !draft.stale && draft.cursor.context == position,
+            }
+            .candidates(task.sampling.as_ref())
+        } else {
+            0
+        };
         if count == 0 {
             continue;
         }
@@ -1612,14 +1684,18 @@ impl Sequence {
             return Ok(chain);
         };
         spec.timeline.anchor(position);
-        let count = ProposalGate {
-            depth: spec.depth,
-            lanes: width,
-            position,
-            capacity: self.capacity,
-            aligned: true,
-        }
-        .candidates(task.sampling.as_ref());
+        let count = if spec.adaptive.should_propose() {
+            ProposalGate {
+                depth: spec.depth,
+                lanes: width,
+                position,
+                capacity: self.capacity,
+                aligned: true,
+            }
+            .candidates(task.sampling.as_ref())
+        } else {
+            0
+        };
         if let Some(sampling) = task.sampling.as_ref().filter(|_| count > 0) {
             let mut pending = Vec::with_capacity(count + 1);
             pending.push(token);
@@ -1681,7 +1757,13 @@ impl Sequence {
             },
         )?;
         let next = verdict.next_lane();
-        if !model_decides && let Some(spec) = self.speculation.as_mut() {
+        let proposed = chain.len().saturating_sub(1);
+        if model_decides {
+            if let Some(draft) = self.draft.as_mut() {
+                draft.adaptive.observe(proposed, verdict.accepted.len());
+            }
+        } else if let Some(spec) = self.speculation.as_mut() {
+            spec.adaptive.observe(proposed, verdict.accepted.len());
             if !settles_after {
                 // Even fully accepted proposals used draft hidden rows during drafting.
                 // Replace their KV with target-conditioned rows before the next proposal.
@@ -1690,9 +1772,14 @@ impl Sequence {
             }
             spec.last_hidden.clone_from(&rows[next].0);
         }
+        let logits = if verdict.next_token.is_some() {
+            Vec::new()
+        } else {
+            take(&mut rows[next].1)
+        };
         Ok(ModelOutput {
             next_token: verdict.next_token,
-            logits: take(&mut rows[next].1),
+            logits,
             hidden: Vec::new(),
             tokens: verdict.accepted,
         })

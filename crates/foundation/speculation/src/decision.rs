@@ -2,6 +2,7 @@
 use crate::Timeline;
 use infer_core::{Error, Result};
 use infer_ir::ExecutionTask;
+use infer_sampling::OneHotOutcome;
 
 /// What the target produced for one sequence's chain in a verify step.
 pub struct TargetChoices<'a, L: Fn(usize) -> &'a [f32]> {
@@ -79,40 +80,52 @@ pub fn decide<'a>(
     let position = history.len();
     task.tokens.commit(history)?;
     let mut accepted = Vec::new();
+    let mut stochastic_replacement = None;
     if let Some(timeline) = timeline {
         timeline.anchor(position);
         if let Some(sampling) = task.sampling.as_ref() {
             let mut sampler = timeline.sampler(sampling, task.request.get(), history)?;
             let mut pending = Vec::with_capacity(chain.len());
-            accepted = accepted_prefix(
-                candidates,
-                &mut pending,
-                |offset, pending| {
-                    selected.map_or_else(
-                        || sampler.pick(logits(offset), position + offset + 1, pending),
-                        |tokens| {
-                            tokens
-                                .get(offset)
-                                .copied()
-                                .flatten()
-                                .ok_or_else(|| Error::invariant("verification selected token"))
+            if sampling.temperature > 0.0 {
+                (accepted, stochastic_replacement) = verify_stochastic(
+                    &mut sampler,
+                    candidates,
+                    position,
+                    &mut pending,
+                    &logits,
+                    |token| sampling.is_eos(token),
+                )?;
+            } else {
+                accepted =
+                    accepted_prefix(
+                        candidates,
+                        &mut pending,
+                        |offset, pending| {
+                            selected.map_or_else(
+                                || sampler.pick(logits(offset), position + offset + 1, pending),
+                                |tokens| {
+                                    tokens.get(offset).copied().flatten().ok_or_else(|| {
+                                        Error::invariant("verification selected token")
+                                    })
+                                },
+                            )
                         },
-                    )
-                },
-                |token| sampling.is_eos(token),
-            )?;
+                        |token| sampling.is_eos(token),
+                    )?;
+            }
         }
     }
     history.extend_from_slice(&accepted);
-    let next_token = selected
-        .map(|tokens| {
+    let next_token = match selected {
+        Some(tokens) => Some(
             tokens
                 .get(accepted.len())
                 .copied()
                 .flatten()
-                .ok_or_else(|| Error::invariant("verification next token"))
-        })
-        .transpose()?;
+                .ok_or_else(|| Error::invariant("verification next token"))?,
+        ),
+        None => stochastic_replacement,
+    };
     Ok(Verdict {
         accepted,
         next_token,
@@ -143,4 +156,30 @@ pub fn accepted_prefix(
         }
     }
     Ok(accepted)
+}
+
+fn verify_stochastic<'a>(
+    sampler: &mut crate::SequenceSampler<'_>,
+    candidates: &[u32],
+    position: usize,
+    pending: &mut Vec<u32>,
+    logits: &impl Fn(usize) -> &'a [f32],
+    is_end: impl Fn(u32) -> bool,
+) -> Result<(Vec<u32>, Option<u32>)> {
+    let mut accepted = Vec::new();
+    for (offset, &candidate) in candidates.iter().enumerate() {
+        match sampler.verify_candidate(logits(offset), position + offset + 1, pending, candidate)? {
+            OneHotOutcome::Accepted => {
+                accepted.push(candidate);
+                pending.push(candidate);
+                if is_end(candidate) {
+                    return Ok((accepted, None));
+                }
+            }
+            OneHotOutcome::Replaced(replacement) => {
+                return Ok((accepted, Some(replacement)));
+            }
+        }
+    }
+    Ok((accepted, None))
 }

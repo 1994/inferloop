@@ -980,3 +980,133 @@ fn a_prefix_boundary_ends_one_prompt_chunk_on_a_page_and_asks_to_keep_it() {
     assert!(output(1).is_some());
     assert_eq!(output(1), output(2));
 }
+
+#[test]
+fn concurrent_shared_prefix_requests_coalesce_on_leader_and_recover_if_leader_cancels() {
+    let backend = backend();
+    let published = backend.published_prefixes();
+    let model = support::model(ModelId::ONE);
+    let mut e = Engine::new(
+        backend,
+        model,
+        PrecisionPlan::f32(),
+        &registry(),
+        RuntimeConfig::default(),
+    )
+    .unwrap();
+    let page = e.config().block_size;
+    let boundary = 2 * page + 3;
+    for id in 1..=3 {
+        let mut req = request(id, 100);
+        req.prefix_boundary = Some(boundary);
+        e.submit(req).unwrap();
+    }
+    finish(&mut e, 1);
+    // Leader published the shared prefix first, then followers reused/completed cleanly.
+    assert!(
+        !published.lock().unwrap().is_empty(),
+        "leader must publish shared prefix boundary"
+    );
+    for id in 1..=3 {
+        let rec = e.request(RequestId::new(id).unwrap()).unwrap();
+        assert!(rec.completed.is_some(), "request {id} must complete");
+    }
+    let out1 = e
+        .request(RequestId::new(1).unwrap())
+        .unwrap()
+        .completed
+        .as_ref()
+        .and_then(|done| done.output.clone());
+    let out2 = e
+        .request(RequestId::new(2).unwrap())
+        .unwrap()
+        .completed
+        .as_ref()
+        .and_then(|done| done.output.clone());
+    let out3 = e
+        .request(RequestId::new(3).unwrap())
+        .unwrap()
+        .completed
+        .as_ref()
+        .and_then(|done| done.output.clone());
+    assert_eq!(out1, out2);
+    assert_eq!(out1, out3);
+    e.check_invariants().unwrap();
+
+    // Leader cancellation before publication must wake followers without stalling.
+    let mut leader = request(10, 100);
+    leader.prefix_boundary = Some(boundary);
+    let mut follower = request(11, 100);
+    follower.prefix_boundary = Some(boundary);
+    e.submit(leader).unwrap();
+    e.submit(follower).unwrap();
+    let _ = e.cancel(RequestId::new(10).unwrap()).unwrap();
+    finish(&mut e, 5000);
+    let done = e
+        .request(RequestId::new(11).unwrap())
+        .unwrap()
+        .completed
+        .as_ref()
+        .unwrap();
+    assert_eq!(done.output, out1);
+    e.check_invariants().unwrap();
+}
+
+#[test]
+fn concurrent_divergent_suffixes_coalesce_on_longest_common_page_prefix() {
+    let backend = backend();
+    let published = backend.published_prefixes();
+    let model = support::model(ModelId::ONE);
+    let mut e = Engine::new(
+        backend,
+        model,
+        PrecisionPlan::f32(),
+        &registry(),
+        RuntimeConfig::default(),
+    )
+    .unwrap();
+    let page = e.config().block_size;
+    // Divergent trailing user suffixes with end-of-prompt boundaries must still coalesce at
+    // their exact page-aligned longest common prefix (e.g. multi-agent shared system prompt).
+    let shared_len = 2 * page + 5;
+    let mut prompt_a: Vec<u32> = (0..shared_len)
+        .map(|i| u32::try_from(i % 7 + 1).unwrap())
+        .collect();
+    let mut prompt_b = prompt_a.clone();
+    prompt_a.extend([9, 10, 11, 12, 13, 14]);
+    prompt_b.extend([14, 13, 12, 11, 10, 9, 8]);
+    let mut agent_a = request(20, 100);
+    agent_a.prefix_boundary = Some(prompt_a.len() - 1);
+    agent_a.input = RequestInput::Sequence {
+        tokens: prompt_a.into(),
+        media: Vec::new(),
+    };
+    let mut agent_b = request(21, 100);
+    agent_b.prefix_boundary = Some(prompt_b.len() - 1);
+    agent_b.input = RequestInput::Sequence {
+        tokens: prompt_b.into(),
+        media: Vec::new(),
+    };
+    e.submit(agent_a).unwrap();
+    e.submit(agent_b).unwrap();
+    finish(&mut e, 10_000);
+    assert!(
+        published.lock().unwrap().contains(&(2 * page)),
+        "leader must dynamically publish the page-aligned longest common prefix ({}), saw {:?}",
+        2 * page,
+        *published.lock().unwrap()
+    );
+    assert!(
+        e.request(RequestId::new(20).unwrap())
+            .unwrap()
+            .completed
+            .is_some()
+    );
+    assert!(
+        e.request(RequestId::new(21).unwrap())
+            .unwrap()
+            .completed
+            .is_some()
+    );
+    e.check_invariants().unwrap();
+}

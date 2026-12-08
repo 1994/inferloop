@@ -239,11 +239,15 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let state = r
             .state
             .ok_or_else(|| Error::invariant("active request missing state"))?;
+        let finish_policy = kept_on_finish(&reason, r.request.on_finish);
         // A direct backend holds no state for a reservation it never acknowledged; an owner
         // lane tracks the intent itself and must still hear the release.
         if !r.reservation_pending || self.backend.tracks_reservation_intent() {
-            self.backend
-                .finish_state(state, kept_on_finish(&reason, r.request.on_finish))?;
+            self.backend.finish_state(state, finish_policy)?;
+        }
+        let released_leader = self.prefix_flights.release_leader(id);
+        if released_leader || finish_policy == FinishedState::PublishPrefix {
+            self.prefix_publish_epoch = self.prefix_publish_epoch.wrapping_add(1).max(1);
         }
         if let Some(
             infer_scheduler::QueueState::Running { step }

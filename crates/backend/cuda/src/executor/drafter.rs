@@ -136,6 +136,23 @@ impl Drafter {
         }
     }
 
+    /// Read-only access to the draft model for prefix snapshot export and restoration.
+    pub(super) fn model_ref(&self) -> Option<&Engine> {
+        match self {
+            Self::Model(engine) => Some(engine),
+            Self::None | Self::Head(_) => None,
+        }
+    }
+
+    /// Mutable draft pool handle or read-only draft model handle for prefix restoration.
+    pub(super) fn prefix_handles(&mut self) -> (Option<&mut SlotPool>, Option<&Engine>) {
+        match self {
+            Self::Head(pool) => (pool.as_deref_mut(), None),
+            Self::Model(engine) => (None, Some(&**engine)),
+            Self::None => (None, None),
+        }
+    }
+
     /// No sequence holds any of the draft's pooled storage.
     pub(super) fn idle(&self) -> bool {
         self.pool()

@@ -8,6 +8,7 @@ fn entry(tokens: &[u32], bytes: u64) -> CachedPrefix {
         value: Snapshot {
             target: ProgramSnapshot::default(),
             draft: None,
+            ring: None,
         },
         bytes,
     }

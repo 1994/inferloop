@@ -316,6 +316,17 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         };
         self.state.commit(work.state, committed.max(next))?;
         r.status.transition(RequestStatus::Runnable)?;
+        let reached_coalesce = work.role != ExecutionRole::Decode
+            && r.coalesce_stop.is_some_and(|stop| r.prefill_done >= stop);
+        if reached_coalesce {
+            r.coalesce_stop = None;
+        }
+        let reached_explicit = work.role != ExecutionRole::Decode
+            && r.prefix_stop.is_some_and(|stop| r.prefill_done >= stop);
+        if reached_coalesce || reached_explicit {
+            self.prefix_flights.release_leader(work.request);
+            self.prefix_publish_epoch = self.prefix_publish_epoch.wrapping_add(1).max(1);
+        }
         if work.role != ExecutionRole::Decode && r.prefill_done < r.context.len() {
             self.refresh_queue(work.request)?;
             self.progress(work.request)?;

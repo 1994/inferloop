@@ -21,6 +21,7 @@ fn job() -> Result<OutputJob> {
             width: 2,
         },
         sample: Some(0),
+        allow_speculative_token: false,
         generated: Vec::new().into(),
         project: None,
     })
@@ -148,5 +149,21 @@ fn constrained_output_rejects_device_tokens_and_speculative_prefixes() -> Result
     let mut speculative = constrained_job()?;
     speculative.output.tokens.push(1);
     assert!(process(speculative).is_err());
+    Ok(())
+}
+
+#[test]
+fn speculative_stochastic_replacement_token_is_accepted_when_enabled() -> Result<()> {
+    let mut value = job()?;
+    Arc::make_mut(&mut value.request).sampling.temperature = 0.7;
+    assert!(
+        process(value).is_err(),
+        "non-speculative backend must not return next_token at temperature > 0"
+    );
+    let mut allowed = job()?;
+    Arc::make_mut(&mut allowed.request).sampling.temperature = 0.7;
+    allowed.allow_speculative_token = true;
+    let processed = process(allowed)?;
+    assert_eq!(processed.tokens.as_slice(), &[2, 3, 5]);
     Ok(())
 }

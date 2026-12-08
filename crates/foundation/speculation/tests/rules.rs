@@ -51,9 +51,12 @@ fn a_draft_budget_never_outruns_depth_lanes_or_the_sequence() {
 }
 
 #[test]
-fn drafts_only_propose_under_greedy() {
+fn drafts_propose_under_valid_greedy_and_stochastic_temperatures() {
     assert!(draft_may_propose(0.0));
-    assert!(!draft_may_propose(0.7));
+    assert!(draft_may_propose(0.7));
+    assert!(!draft_may_propose(-0.1));
+    assert!(!draft_may_propose(f32::NAN));
+    assert!(!draft_may_propose(f32::INFINITY));
 }
 
 #[test]

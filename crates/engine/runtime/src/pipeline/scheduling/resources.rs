@@ -44,10 +44,20 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     }
     fn reuse_prefix(&mut self, id: infer_core::RequestId) -> Result<()> {
         let record = self.host.requests.known(id)?;
+        let already_tried =
+            record.prefix_attempted && record.prefix_retry_epoch == self.prefix_publish_epoch;
         if record.prefill_done != 0
-            || record.prefix_attempted
+            || already_tried
             || record.media.is_some()
             || self.preemption_focus.is_some_and(|focus| focus != id)
+        {
+            return Ok(());
+        }
+        if let Some(anchor) = record.prefix_anchor
+            && self
+                .prefix_flights
+                .active_leader(id, anchor, self.config.block_size, &self.host.requests)
+                .is_some()
         {
             return Ok(());
         }
@@ -69,11 +79,13 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             Err(error) if error.code == infer_core::ErrorCode::Capacity => return Ok(()),
             Err(error) => return Err(error),
         };
-        self.host
+        let record = self
+            .host
             .requests
             .get_mut(id)
-            .ok_or_else(|| Error::invariant("prefix owner lost"))?
-            .prefix_attempted = true;
+            .ok_or_else(|| Error::invariant("prefix owner lost"))?;
+        record.prefix_attempted = true;
+        record.prefix_retry_epoch = self.prefix_publish_epoch;
         // The same acknowledgement path applies to direct and threaded backend owners.
         self.park_resource(id, ticket, ResourcePhase::Prefix)?;
         Ok(())

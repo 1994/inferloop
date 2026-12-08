@@ -11,11 +11,11 @@ pub const fn draft_budget(depth: usize, lanes: usize, position: usize, capacity:
     if depth < bound { depth } else { bound }
 }
 
-/// Whether a draft may propose under this temperature. A rejection under a non-zero temperature
-/// needs residual sampling that the output stage cannot reproduce from plain target logits.
+/// Whether a draft may propose under this temperature. Both greedy (`0.0`) and stochastic
+/// (`> 0.0`) sampling are verified losslessly against the target distribution.
 #[must_use]
 pub fn draft_may_propose(temperature: f32) -> bool {
-    temperature == 0.0
+    temperature.is_finite() && temperature >= 0.0
 }
 
 /// Fewest verify lanes a speculative step needs: the submitted token plus one candidate.

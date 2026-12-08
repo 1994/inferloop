@@ -6,6 +6,7 @@ mod invariants;
 use crate::cpu::storage::HostStorage;
 use crate::observation::Observations;
 use crate::pipeline::completion::cpu::OutputFlights;
+use crate::pipeline::scheduling::prefix_flight::PrefixFlights;
 use crate::resource::ResourceWaiters;
 use crate::stages::worker::OutputCredit;
 use crate::stages::worker::OutputWorker;
@@ -138,6 +139,10 @@ pub struct Engine<B: BackendProvider, P: SchedulingPolicy = CostAwarePolicy> {
     pub(crate) resources_pending: ResourceWaiters,
     pub(crate) resource_epoch: u64,
     pub(crate) backend_resource_epoch: u64,
+    /// Monotonic epoch bumped whenever any request publishes a reusable prefix.
+    pub(crate) prefix_publish_epoch: u64,
+    /// Active leaders currently prefilling a publishable prompt prefix.
+    pub(crate) prefix_flights: PrefixFlights,
     pub(crate) seen_requests: BTreeSet<RequestId>,
     pub(crate) retired_request_floor: u64,
     pub(crate) tenants: BoundedMap<Arc<str>, TenantShare>,

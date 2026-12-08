@@ -1,7 +1,15 @@
 //! A speculating sequence's sampling history, shared by its draft and its verification.
 use infer_core::{Error, Result};
 use infer_ir::Sampling;
-use infer_sampling::{SamplingHistory, SamplingWorkspace, sample_with_history};
+use infer_sampling::{
+    OneHotOutcome, SamplingHistory, SamplingWorkspace, sample_with_history, sampling_uniform,
+    verify_one_hot,
+};
+
+/// Domain-separation salt for the stochastic speculative acceptance random stream.
+const ACCEPT_STREAM_SALT: u64 = 0x517c_c1b7_2722_0a95;
+/// Domain-separation salt for the stochastic speculative residual correction random stream.
+const CORRECT_STREAM_SALT: u64 = 0x94d0_49bb_1331_11eb;
 
 /// Where one speculating sequence's generated tokens start, and the scratch its host-side
 /// sampling reuses.
@@ -88,6 +96,41 @@ impl SequenceSampler<'_> {
                 generated: self.generated,
                 pending,
             },
+            self.scratch,
+        )
+    }
+
+    /// Verify one proposed candidate losslessly against `logits` at sequence `index`.
+    ///
+    /// Uses domain-separated deterministic uniforms independent of the draft stream so both
+    /// greedy (`temperature == 0.0`) and stochastic (`temperature > 0.0`) sampling preserve the
+    /// exact target distribution.
+    /// # Errors
+    /// Rejects invalid logits, history token IDs and sampling parameters.
+    pub fn verify_candidate(
+        &mut self,
+        logits: &[f32],
+        index: usize,
+        pending: &[u32],
+        candidate: u32,
+    ) -> Result<OneHotOutcome> {
+        let acceptance =
+            sampling_uniform(self.sampling.seed, self.request ^ ACCEPT_STREAM_SALT, index);
+        let correction = sampling_uniform(
+            self.sampling.seed,
+            self.request ^ CORRECT_STREAM_SALT,
+            index,
+        );
+        verify_one_hot(
+            logits,
+            self.sampling,
+            SamplingHistory {
+                prompt: self.prompt,
+                generated: self.generated,
+                pending,
+            },
+            candidate,
+            (acceptance, correction),
             self.scratch,
         )
     }

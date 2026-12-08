@@ -1,4 +1,6 @@
-use super::execution::{SnapshotPositions, cacheable_prefix, slot_prefix};
+use super::execution::{
+    DraftRingExport, SnapshotPositions, cacheable_prefix, export_draft_ring, slot_prefix,
+};
 use super::{CudaExecutor, Sequence};
 use crate::constants::MTP_KV_OFFSET;
 use crate::device::asynchronous::block_on;
@@ -515,7 +517,6 @@ impl CudaExecutor {
                 }));
         if state.poisoned
             || state.media.is_some()
-            || state.draft.is_some()
             || state.readout != OutputReadout::Logits
             || covered == 0
             || covered > state.capacity
@@ -537,16 +538,29 @@ impl CudaExecutor {
             Some(slot) => slot_prefix(
                 device,
                 &self.loaded,
-                (self.slots.as_mut(), self.drafter.pool()),
+                (
+                    self.slots.as_mut(),
+                    self.drafter.pool(),
+                    self.drafter.model_ref(),
+                ),
                 state,
                 (slot, covered, SnapshotPositions::after(covered)),
             ),
-            None => Ok(block_on(cacheable_prefix(
-                device,
-                &self.loaded,
-                state,
-                covered,
-            ))),
+            None => Ok(
+                match export_draft_ring(device, self.drafter.model_ref(), state, covered) {
+                    DraftRingExport::None => {
+                        block_on(cacheable_prefix(device, &self.loaded, state, covered, None))
+                    }
+                    DraftRingExport::Captured(ring) => block_on(cacheable_prefix(
+                        device,
+                        &self.loaded,
+                        state,
+                        covered,
+                        Some(ring),
+                    )),
+                    DraftRingExport::Skip => None,
+                },
+            ),
         };
         let published = snapshot.and_then(|snapshot| {
             snapshot.map_or(Ok(()), |snapshot| self.prefix.publish(snapshot).map(drop))

@@ -1,6 +1,8 @@
 use infer_core::{ErrorCode, RequestId, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, Sampling};
-use infer_speculation::{ProposalGate, TargetChoices, Timeline, Verdict, decide};
+use infer_speculation::{
+    AdaptiveSpeculation, ProposalGate, TargetChoices, Timeline, Verdict, decide,
+};
 
 const VOCABULARY: usize = 16;
 const EOS: u32 = 13;
@@ -47,7 +49,7 @@ const fn gate(position: usize, aligned: bool) -> ProposalGate {
 }
 
 #[test]
-fn a_draft_proposes_only_when_aligned_greedy_and_after_a_committed_token() {
+fn a_draft_proposes_when_aligned_after_a_committed_token_for_valid_temperatures() {
     let sampling = greedy();
     assert_eq!(gate(5, true).candidates(Some(&sampling)), 3);
     assert_eq!(gate(5, false).candidates(Some(&sampling)), 0);
@@ -57,7 +59,12 @@ fn a_draft_proposes_only_when_aligned_greedy_and_after_a_committed_token() {
         temperature: 0.7,
         ..greedy()
     };
-    assert_eq!(gate(5, true).candidates(Some(&warm)), 0);
+    assert_eq!(gate(5, true).candidates(Some(&warm)), 3);
+    let negative = Sampling {
+        temperature: -0.5,
+        ..greedy()
+    };
+    assert_eq!(gate(5, true).candidates(Some(&negative)), 0);
     // Two positions left after the submitted token at 29 of 32.
     assert_eq!(gate(29, true).candidates(Some(&sampling)), 2);
 }
@@ -222,5 +229,104 @@ fn the_first_decode_step_anchors_the_generated_history_until_reset() -> Result<(
     assert_eq!(sampler.pick(&rows(&[6])[0], 3, &[])?, 6);
     timeline.reset();
     assert_eq!(timeline.anchor(5), 5);
+    Ok(())
+}
+
+#[test]
+fn stochastic_verification_accepts_peaked_candidates_and_returns_residual_replacement() -> Result<()>
+{
+    let warm = Sampling {
+        temperature: 0.7,
+        top_p: 0.95,
+        seed: 42,
+        ..greedy()
+    };
+    let mut task = decode(10, 2, Some(warm))?;
+    task.plain_greedy = false;
+    let mut history = vec![1, 2];
+    let mut timeline = Timeline::default();
+    // Lane 0 peaks strongly at 11 (p ~= 1.0 -> accepted); lane 1 peaks strongly at 7
+    // (candidate 12 has p ~= 0.0 -> rejected with exact residual replacement 7).
+    let mut lane0 = vec![-100.0; VOCABULARY];
+    lane0[11] = 20.0;
+    let mut lane1 = vec![-100.0; VOCABULARY];
+    lane1[7] = 20.0;
+    let lane2 = vec![0.0; VOCABULARY];
+    let logits = [lane0, lane1, lane2];
+    let verdict = decide(
+        &task,
+        &mut history,
+        Some(&mut timeline),
+        TargetChoices {
+            chain: &[10, 11, 12],
+            selected: None,
+            logits: |lane| logits[lane].as_slice(),
+        },
+    )?;
+    assert_eq!(verdict.accepted, [11]);
+    assert_eq!(verdict.next_token, Some(7));
+    assert_eq!(verdict.next_lane(), 1);
+    assert_eq!(history, [1, 2, 10, 11]);
+
+    // When all stochastic candidates are accepted, `next_token` stays `None` so the output stage
+    // samples the bonus token from the final verify lane.
+    let mut full_history = vec![1, 2];
+    let mut full_timeline = Timeline::default();
+    let mut full_lane1 = vec![-100.0; VOCABULARY];
+    full_lane1[12] = 20.0;
+    let full_logits = [logits[0].clone(), full_lane1, logits[2].clone()];
+    let full_verdict = decide(
+        &task,
+        &mut full_history,
+        Some(&mut full_timeline),
+        TargetChoices {
+            chain: &[10, 11, 12],
+            selected: None,
+            logits: |lane| full_logits[lane].as_slice(),
+        },
+    )?;
+    assert_eq!(full_verdict.accepted, [11, 12]);
+    assert_eq!(full_verdict.next_token, None);
+    assert_eq!(full_verdict.next_lane(), 2);
+    Ok(())
+}
+
+#[test]
+fn adaptive_speculation_cools_down_on_low_yield_and_recovers_on_good_probe() -> Result<()> {
+    assert!(AdaptiveSpeculation::new(-0.1).is_err());
+    assert!(AdaptiveSpeculation::new(f64::NAN).is_err());
+    assert!(AdaptiveSpeculation::from_step_timings(0.0, 4.0).is_err());
+    let mut ctrl = AdaptiveSpeculation::from_step_timings(6.0, 4.0)?;
+    assert!((ctrl.breakeven_accepted() - 0.5).abs() < 1e-12);
+    assert!(ctrl.should_propose());
+    // Sustained high acceptance never enters cooldown.
+    for _ in 0..8 {
+        assert!(ctrl.should_propose());
+        ctrl.observe(4, 2);
+        assert!(!ctrl.in_cooldown());
+    }
+    // Consecutive zero-acceptance steps eventually drive EWMA below break-even and trigger cooldown.
+    for _ in 0..12 {
+        if ctrl.should_propose() {
+            ctrl.observe(4, 0);
+        }
+        if ctrl.in_cooldown() {
+            break;
+        }
+    }
+    assert!(ctrl.in_cooldown());
+    let mut skipped = 0;
+    while !ctrl.should_propose() {
+        skipped += 1;
+    }
+    assert_eq!(skipped, 4);
+    // A good probe immediately clears cooldown and resets backoff span.
+    ctrl.observe(4, 3);
+    assert!(!ctrl.in_cooldown());
+    assert!(ctrl.should_propose());
+    assert_eq!(AdaptiveSpeculation::batch_depth(7, 1), 7);
+    assert_eq!(AdaptiveSpeculation::batch_depth(7, 2), 7);
+    assert_eq!(AdaptiveSpeculation::batch_depth(7, 4), 3);
+    assert_eq!(AdaptiveSpeculation::batch_depth(7, 16), 1);
     Ok(())
 }
