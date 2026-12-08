@@ -467,6 +467,72 @@ fn affine_projections_and_embeddings_match_the_mlx_reference() -> Result<()> {
     })
 }
 
+fn check_routing(
+    gpu: &MetalDevice,
+    (input, bias_buffer, dummy): (&Buffer, &Buffer, &Buffer),
+    scores: &[f32],
+    bias: &[f32],
+    scoring: infer_ir::RouteScoring,
+    (experts, active, normalize): (usize, usize, bool),
+) -> Result<()> {
+    let sigmoid = matches!(scoring, infer_ir::RouteScoring::Sigmoid { .. });
+    let args = MoeRouteArgs {
+        experts: u32::try_from(experts).map_err(|_| Error::invalid("experts"))?,
+        active: u32::try_from(active).map_err(|_| Error::invalid("active"))?,
+        normalize: u32::from(normalize),
+        sigmoid: u32::from(sigmoid),
+        scale: match scoring {
+            infer_ir::RouteScoring::Sigmoid { scale } => scale,
+            infer_ir::RouteScoring::Softmax => 1.0,
+        },
+        encodings: 0,
+    };
+    let output = gpu.zeros(2 * 2 * active)?;
+    let command = gpu.queue.new_command_buffer();
+    let encoder = command.new_compute_command_encoder();
+    gpu.encode(
+        encoder,
+        &Dispatch::new(Pipeline::MoeRoute, &args.words(), 1)?,
+        &bindings(&[input, bias_buffer], &output, dummy, dummy),
+        RowSpan {
+            rows: 2,
+            first_row: 0,
+            runs: 1,
+        },
+    )?;
+    encoder.end_encoding();
+    command.commit();
+    command.wait_until_completed();
+    let actual = MetalDevice::read_idle(&output, 2 * 2 * active)?;
+    for (row, scores) in scores.chunks_exact(experts).enumerate() {
+        let op = infer_ir::TensorOp::MoeRoute {
+            experts,
+            active,
+            normalize,
+            scoring,
+        };
+        let inputs: Vec<&[f32]> = if sigmoid {
+            vec![scores, bias]
+        } else {
+            vec![scores]
+        };
+        let expected = reference_operation(&op, &inputs, None, 0, 0)?.remove(0);
+        let got = &actual[row * 2 * active..][..2 * active];
+        assert_eq!(
+            got[..active],
+            expected[..active],
+            "{scoring:?} row {row} ids (active {active})"
+        );
+        for (g, e) in got[active..].iter().zip(&expected[active..]) {
+            assert!(
+                (g - e).abs() <= 1e-5,
+                "{scoring:?} row {row} weight {g} vs {e}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn moe_routing_matches_the_reference_including_ties() -> Result<()> {
     if Device::system_default().is_none() {
@@ -482,46 +548,23 @@ fn moe_routing_matches_the_reference_including_ties() -> Result<()> {
             2.0, 0.7, -0.3, 0.7, 0.7, -2.0, 0.1, 0.3,
         ];
         let input = gpu.upload(&scores)?;
-        for (active, normalize) in [(3usize, true), (3, false), (1, true), (8, false)] {
-            let args = MoeRouteArgs {
-                experts: u32::try_from(experts).map_err(|_| Error::invalid("experts"))?,
-                active: u32::try_from(active).map_err(|_| Error::invalid("active"))?,
-                normalize: u32::from(normalize),
-            };
-            let output = gpu.zeros(2 * 2 * active)?;
-            let command = gpu.queue.new_command_buffer();
-            let encoder = command.new_compute_command_encoder();
-            gpu.encode(
-                encoder,
-                &Dispatch::new(Pipeline::MoeRoute, &args.words(), 1)?,
-                &bindings(&[&input], &output, &dummy, &dummy),
-                RowSpan {
-                    rows: 2,
-                    first_row: 0,
-                    runs: 1,
-                },
-            )?;
-            encoder.end_encoding();
-            command.commit();
-            command.wait_until_completed();
-            let actual = MetalDevice::read_idle(&output, 2 * 2 * active)?;
-            for (row, scores) in scores.chunks_exact(experts).enumerate() {
-                let op = infer_ir::TensorOp::MoeRoute {
-                    experts,
-                    active,
-                    normalize,
-                    scoring: infer_ir::RouteScoring::Softmax,
-                };
-                let expected = reference_operation(&op, &[scores], None, 0, 0)?.remove(0);
-                let got = &actual[row * 2 * active..][..2 * active];
-                assert_eq!(
-                    got[..active],
-                    expected[..active],
-                    "row {row} ids (active {active})"
-                );
-                for (g, e) in got[active..].iter().zip(&expected[active..]) {
-                    assert!((g - e).abs() <= 1e-6, "row {row} probability {g} vs {e}");
-                }
+        // Sigmoid scoring chooses by sigmoid + bias; experts 2 and 5 still tie on row 0.
+        let bias = [0.0f32, 0.3, 0.05, -0.2, 0.0, 0.05, -0.1, 0.4];
+        let bias_buffer = gpu.upload(&bias)?;
+        let scorings = [
+            infer_ir::RouteScoring::Softmax,
+            infer_ir::RouteScoring::Sigmoid { scale: 2.5 },
+        ];
+        for scoring in scorings {
+            for (active, normalize) in [(3usize, true), (3, false), (1, true), (8, false)] {
+                check_routing(
+                    &gpu,
+                    (&input, &bias_buffer, &dummy),
+                    &scores,
+                    &bias,
+                    scoring,
+                    (experts, active, normalize),
+                )?;
             }
         }
         Ok(())

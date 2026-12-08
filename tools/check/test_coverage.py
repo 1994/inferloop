@@ -64,6 +64,29 @@ class CoverageTest(unittest.TestCase):
             coverage.check_coverage(root)
         self.assertIn("disagree: ['Concat']", str(raised.exception))
 
+    def test_a_rejected_operator_variant_must_be_listed(self):
+        root = self.tree()
+        lowering = root / coverage.METAL_LOWERING
+        self.edit(
+            lowering,
+            "            TensorOp::MoeRoute {\n                experts,",
+            "            TensorOp::MoeRoute { normalize: false, .. } => {\n"
+            "                return Err(Error::unsupported(\n"
+            '                    "no dense kernel ABI for unnormalized routing",\n'
+            "                ));\n            }\n"
+            "            TensorOp::MoeRoute {\n                experts,",
+        )
+        with self.assertRaises(SystemExit) as raised:
+            coverage.check_coverage(root)
+        self.assertIn("unnormalized routing", str(raised.exception))
+
+    def test_a_lowered_variant_must_leave_the_list(self):
+        root = self.tree()
+        listed = {"metal": {**coverage.REJECTED_VARIANTS["metal"], "sigmoid routing": "test"}}
+        with self.assertRaises(SystemExit) as raised:
+            coverage.check_coverage(root, variants=listed)
+        self.assertIn("differ from REJECTED_VARIANTS", str(raised.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

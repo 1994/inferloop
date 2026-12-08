@@ -269,35 +269,54 @@ fn an_expert_projection_binds_activation_routes_and_one_bank() -> Result<()> {
 }
 
 #[test]
-fn attention_with_a_relative_bias_or_sinks_has_no_dense_abi() -> Result<()> {
-    for (bias, sinks) in [
-        (
-            Some(RelativeBias {
-                rank: 16,
-                extent: 1024,
-            }),
-            false,
-        ),
-        (None, true),
-    ] {
-        let op = TensorOp::Attention {
-            query_heads: 8,
-            kv_heads: 2,
-            head_dim: 16,
-            window: None,
-            bias,
-            sinks,
-            bidirectional: false,
-            scale: None,
-        };
-        let (node, specs) = lowered_node(op, &[1, 2, 3], &[(4, 128)])?;
-        assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 3], PAGES).is_err());
-    }
+fn causal_attention_carries_its_relative_bias_and_sinks() -> Result<()> {
+    let attention = |bias, sinks, bidirectional| TensorOp::Attention {
+        query_heads: 8,
+        kv_heads: 2,
+        head_dim: 16,
+        window: Some(4),
+        bias,
+        sinks,
+        bidirectional,
+        scale: None,
+    };
+    let bias = Some(RelativeBias { rank: 3, extent: 6 });
+    let bound = [
+        StorageEncoding::F32,
+        StorageEncoding::F32,
+        StorageEncoding::F32,
+        StorageEncoding::F32,
+        StorageEncoding::Bf16,
+        StorageEncoding::F32,
+    ];
+    let (node, specs) = lowered_node(
+        attention(bias, true, false),
+        &[1, 2, 3, 5, 6, 7],
+        &[(4, 128)],
+    )?;
+    let NodeArgs::Attention {
+        attention: args, ..
+    } = NodeArgs::lower(&node, &specs, &bound, PAGES)?
+    else {
+        panic!("causal attention lowers to the paged attention blocks");
+    };
+    assert_eq!((args.rank, args.extent, args.sinks), (3, 6, 1));
+    assert_eq!(args.encodings, StorageEncoding::pack(&bound)?);
+    let (node, specs) = lowered_node(attention(None, false, false), &[1, 2, 3], &[(4, 128)])?;
+    let NodeArgs::Attention {
+        attention: args, ..
+    } = NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 3], PAGES)?
+    else {
+        panic!("causal attention lowers to the paged attention blocks");
+    };
+    assert_eq!((args.rank, args.sinks), (0, 0));
+    let (node, specs) = lowered_node(attention(None, true, true), &[1, 2, 3, 7], &[(4, 128)])?;
+    assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 4], PAGES).is_err());
     Ok(())
 }
 
 #[test]
-fn sigmoid_routing_has_no_dense_abi_yet() -> Result<()> {
+fn sigmoid_routing_lowers_its_scale_and_bias_storage() -> Result<()> {
     let op = TensorOp::MoeRoute {
         experts: 8,
         active: 2,
@@ -305,7 +324,12 @@ fn sigmoid_routing_has_no_dense_abi_yet() -> Result<()> {
         scoring: RouteScoring::Sigmoid { scale: 2.5 },
     };
     let (node, specs) = lowered_node(op, &[1, 2], &[(3, 4)])?;
-    assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 2], PAGES).is_err());
+    let bound = [StorageEncoding::F32, StorageEncoding::Bf16];
+    let NodeArgs::MoeRoute(args) = NodeArgs::lower(&node, &specs, &bound, PAGES)? else {
+        panic!("routing lowers to its own block");
+    };
+    assert_eq!((args.sigmoid, args.scale, args.normalize), (1, 2.5, 1));
+    assert_eq!(args.encodings, StorageEncoding::pack(&bound)?);
     Ok(())
 }
 

@@ -5,17 +5,19 @@
 using namespace metal;
 // The device address of one run's recurrent state; recurrent kernels bind one per run.
 struct StateRef { device float* data; };
+// The device address of one source activation a kernel reaches through an address table.
+struct SourceRef { device const float* data; };
 #define BUFFERS(ARGS) device const float* x [[buffer(INFER_BIND_INPUT0)]], \
 device const float* w [[buffer(INFER_BIND_INPUT1)]], device const float* v [[buffer(INFER_BIND_INPUT2)]], \
 device const float* z [[buffer(INFER_BIND_INPUT3)]], device const float* bias [[buffer(INFER_BIND_INPUT4)]], \
-device float* state [[buffer(INFER_BIND_STATE)]], device float* out [[buffer(INFER_BIND_OUTPUT)]], \
+device const float* u [[buffer(INFER_BIND_INPUT5)]], device float* state [[buffer(INFER_BIND_STATE)]], device float* out [[buffer(INFER_BIND_OUTPUT)]], \
 constant ARGS& p [[buffer(INFER_BIND_ARGS)]], constant RowSpan& s [[buffer(INFER_BIND_SPAN)]], \
 device const uint* page_table [[buffer(INFER_BIND_PAGE_TABLE)]], device const RowInfo* row_info [[buffer(INFER_BIND_ROWS)]], \
 device const RunInfo* runs [[buffer(INFER_BIND_RUNS)]]
 #define RECURRENT(ARGS) device const float* x [[buffer(INFER_BIND_INPUT0)]], \
 device const float* w [[buffer(INFER_BIND_INPUT1)]], device const float* v [[buffer(INFER_BIND_INPUT2)]], \
 device const float* z [[buffer(INFER_BIND_INPUT3)]], device const float* bias [[buffer(INFER_BIND_INPUT4)]], \
-device const StateRef* states [[buffer(INFER_BIND_STATE)]], device float* out [[buffer(INFER_BIND_OUTPUT)]], \
+device const float* u [[buffer(INFER_BIND_INPUT5)]], device const StateRef* states [[buffer(INFER_BIND_STATE)]], device float* out [[buffer(INFER_BIND_OUTPUT)]], \
 constant ARGS& p [[buffer(INFER_BIND_ARGS)]], constant RowSpan& s [[buffer(INFER_BIND_SPAN)]], \
 device const uint* page_table [[buffer(INFER_BIND_PAGE_TABLE)]], device const RowInfo* row_info [[buffer(INFER_BIND_ROWS)]], \
 device const RunInfo* runs [[buffer(INFER_BIND_RUNS)]]
@@ -517,6 +519,24 @@ kernel void moe_route(BUFFERS(MoeRouteArgs), THREAD) {
   if(t>=s.rows) return;
   device const float* scores=x+t*p.experts;
   device float* routes=out+t*2*p.active;
+  if(p.sigmoid!=0) {
+    // Choose by sigmoid(score) + bias in (value desc, id asc) order; weigh by the sigmoid.
+    float previous=INFINITY; int previous_id=-1; float chosen=0;
+    for(uint k=0;k<p.active;k++) {
+      int id=-1; float best=-INFINITY;
+      for(uint e=0;e<p.experts;e++) {
+        float candidate=sig(scores[e])+weight(w,e,1,p.encodings);
+        bool below=candidate<previous || (candidate==previous && int(e)>previous_id);
+        if(below && (id<0 || candidate>best)) { id=int(e); best=candidate; }
+      }
+      float probability=sig(scores[id]);
+      routes[k]=float(id); routes[p.active+k]=probability;
+      chosen+=probability; previous=best; previous_id=id;
+    }
+    float denominator=p.normalize!=0 ? chosen+1e-20f : 1.0f;
+    for(uint k=0;k<p.active;k++) routes[p.active+k]=routes[p.active+k]/denominator*p.scale;
+    return;
+  }
   float best=-INFINITY;
   for(uint e=0;e<p.experts;e++) best=max(best,scores[e]);
   float total=0;
@@ -658,13 +678,17 @@ kernel void norm(BUFFERS(NormArgs), GROUP) {
   float scale=rsqrt(group_sum(sum,partials,sg,lane,sgs)/float(p.head_dim)+p.epsilon);
   for(uint i=tid;i<p.head_dim;i+=threads) out[start+i]=x[start+i]*scale*(weight(w,i,1,p.encodings)+p.offset);
 }
+// Each row's output concatenates the normalized groups of up to five inputs, in input order.
 kernel void unit_norm(BUFFERS(UnitNormArgs), GROUP) {
   threadgroup float partials[MAX_SIMDGROUPS];
-  uint start=group*p.head_dim;
+  uint start=group*p.head_dim, row=start/p.width, column=start%p.width;
+  uint source_width=p.width/p.sources, source=column/source_width;
+  device const float* inputs[5]={x,w,v,z,bias};
+  device const float* in=inputs[source]+row*source_width+column%source_width;
   float sum=0;
-  for(uint i=tid;i<p.head_dim;i+=threads) sum+=x[start+i]*x[start+i];
+  for(uint i=tid;i<p.head_dim;i+=threads) sum+=in[i]*in[i];
   float scale=rsqrt(group_sum(sum,partials,sg,lane,sgs)/float(p.head_dim)+p.epsilon);
-  for(uint i=tid;i<p.head_dim;i+=threads) out[start+i]=x[start+i]*scale;
+  for(uint i=tid;i<p.head_dim;i+=threads) out[start+i]=in[i]*scale;
 }
 kernel void split(BUFFERS(SplitArgs), THREAD) {
   if(t>=p.width*s.rows) return;
@@ -718,7 +742,15 @@ template<typename KV> kernel void attention(BUFFERS(AttentionArgs), GROUP) {
       uint d=lane+32*j;
       if(d<p.head_dim) dot+=query[j]*float(pool[base+d]);
     }
-    float score=simd_sum(dot)*scale, next=max(running,score);
+    float score=simd_sum(dot)*scale;
+    if(p.rank>0 && position-pos<p.extent) {
+      // Relative bias: this head's states (slot 3) against the bank column of the distance.
+      float term=0;
+      for(uint r=0;r<p.rank;r++)
+        term+=z[(batch*p.query_heads+head)*p.rank+r]*weight(bias,r*p.extent+position-pos,4,p.encodings);
+      score+=term;
+    }
+    float next=max(running,score);
     float rescale=exp(running-next), prob=exp(score-next);
     denominator=denominator*rescale+prob;
     for(uint j=0;j<ATTENTION_LANE_DIMS;j++) {
@@ -733,12 +765,15 @@ template<typename KV> kernel void attention(BUFFERS(AttentionArgs), GROUP) {
     if(d<p.head_dim) partial_acc[sg*ATTENTION_MAX_HEAD_DIM+d]=acc[j];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float best=-INFINITY, total=0;
+  // A sink logit (slot 5) joins the softmax denominator without contributing a value.
+  float sink=p.sinks!=0 ? u[batch*p.query_heads+head] : -INFINITY;
+  float best=sink, total=0;
   for(uint g=0;g<sgs;g++) best=max(best,partial_max[g]);
-  for(uint g=0;g<sgs;g++) total+=partial_sum[g]*exp(partial_max[g]-best);
+  for(uint g=0;g<sgs;g++) if(partial_sum[g]>0.0f) total+=partial_sum[g]*exp(partial_max[g]-best);
+  if(p.sinks!=0) total+=exp(sink-best);
   for(uint d=tid;d<p.head_dim;d+=threads) {
     float sum=0;
-    for(uint g=0;g<sgs;g++) sum+=partial_acc[g*ATTENTION_MAX_HEAD_DIM+d]*exp(partial_max[g]-best);
+    for(uint g=0;g<sgs;g++) if(partial_sum[g]>0.0f) sum+=partial_acc[g*ATTENTION_MAX_HEAD_DIM+d]*exp(partial_max[g]-best);
     out[q+d]=sum/total;
   }
 }
@@ -872,6 +907,92 @@ kernel void binary(BUFFERS(BinaryArgs), THREAD) {
 // A fused activation-times-value run; reads both elements before writing the same index.
 kernel void gated_product(BUFFERS(GatedProductArgs), THREAD) {
   if(t<p.width*s.rows) out[t]=activate(p.activation,x[t])*w[t];
+}
+inline float capped(float value, float cap) { return tanh(value/cap)*cap; }
+kernel void softcap(BUFFERS(SoftcapArgs), THREAD) {
+  // As the logits head of a pass, it reads the pass's last row.
+  if(t<p.width*s.rows) out[t]=capped(x[s.first_row*p.width+t],p.cap);
+}
+// Output t pairs gate and up values `run` apart within each 2*run input stride.
+kernel void softcap_glu(BUFFERS(SoftcapGluArgs), THREAD) {
+  if(t>=p.width*s.rows) return;
+  uint at=t/p.run*2*p.run+t%p.run;
+  float gate=x[at], up=x[at+p.run];
+  out[t]=capped(gate,p.gate_cap)*sig(gate)*capped(up,p.up_cap);
+}
+kernel void gated_update(BUFFERS(GatedUpdateArgs), THREAD) {
+  if(t>=p.width*s.rows) return;
+  float value=x[t];
+  out[t]=fma(tanh(z[t]),w[t],fma(tanh(v[t]),-value,value));
+}
+// One threadgroup per (row, head): scale (slot 1 when scaled), clip the head's L2 norm to the
+// threshold, then apply the position's log gain.
+kernel void head_clip(BUFFERS(HeadClipArgs), GROUP) {
+  threadgroup float partials[MAX_SIMDGROUPS];
+  uint heads=p.width/p.head_dim, row=group/heads, start=group*p.head_dim;
+  uint column=start%p.width;
+  float sum=0;
+  for(uint i=tid;i<p.head_dim;i+=threads) {
+    float value=x[start+i]*(p.scaled!=0 ? weight(w,column+i,1,p.encodings) : 1.0f);
+    sum+=value*value;
+  }
+  float norm=sqrt(group_sum(sum,partials,sg,lane,sgs));
+  float clip=min(p.threshold/(norm+1e-6f),1.0f);
+  float gain=p.alpha!=0.0f ? 1.0f+p.alpha*log(max(float(row_info[row].position+1)/p.floor,1.0f)) : 1.0f;
+  for(uint i=tid;i<p.head_dim;i+=threads) {
+    float value=x[start+i]*(p.scaled!=0 ? weight(w,column+i,1,p.encodings) : 1.0f);
+    out[start+i]=value*clip*gain;
+  }
+}
+// MAX_DEPTH_SOURCES (host-defined) bounds the sources one mix scores. One threadgroup per row
+// mixes query `p.query`: RMS-normalize each source, score it against the query, softmax, sum.
+kernel void depth_mix(BUFFERS(DepthMixArgs), GROUP) {
+  threadgroup float partials[MAX_SIMDGROUPS], scales[MAX_DEPTH_SOURCES], scores[MAX_DEPTH_SOURCES];
+  device const SourceRef* sources=reinterpret_cast<device const SourceRef*>(w);
+  uint row=group, query=p.query*p.hidden;
+  for(uint source=0;source<p.sources;source++) {
+    device const float* in=sources[source].data+row*p.hidden;
+    float squares=0, dot=0;
+    for(uint i=tid;i<p.hidden;i+=threads) {
+      squares+=in[i]*in[i];
+      dot+=weight(x,query+i,0,p.encodings)*in[i];
+    }
+    float scale=rsqrt(group_sum(squares,partials,sg,lane,sgs)/float(p.hidden)+p.epsilon);
+    float score=group_sum(dot,partials,sg,lane,sgs)*scale*rsqrt(float(p.hidden));
+    if(tid==0) { scales[source]=scale; scores[source]=score; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float best=-INFINITY, total=0;
+  for(uint source=0;source<p.sources;source++) best=max(best,scores[source]);
+  for(uint source=0;source<p.sources;source++) total+=exp(scores[source]-best);
+  for(uint i=tid;i<p.hidden;i+=threads) {
+    float sum=0;
+    for(uint source=0;source<p.sources;source++)
+      sum+=exp(scores[source]-best)/total*sources[source].data[row*p.hidden+i]*scales[source];
+    out[row*p.hidden+i]=sum;
+  }
+}
+// Every (channel, run) owns its history and advances it in token order within this dispatch.
+// Lag 0 is the current input; static weights hold the oldest tap first, dynamic ones (with
+// per-token taps in slot 2) are indexed by lag.
+kernel void short_conv(RECURRENT(ShortConvArgs), THREAD) {
+  if(t>=p.channels*s.runs) return;
+  RunInfo run=runs[t/p.channels];
+  device float* state=states[t/p.channels].data;
+  uint channel=t%p.channels, past=p.window-1, start=channel*past;
+  uint group=p.heads>0 ? channel/(p.channels/p.heads) : 0;
+  for(uint row=run.first_row;row<run.first_row+run.rows;row++) {
+    float current=x[row*p.channels+channel], sum=0;
+    for(uint lag=0;lag<p.window;lag++) {
+      float input=lag==0 ? current : state[start+past-lag];
+      float tap=p.heads==0 ? weight(w,channel*p.window+past-lag,1,p.encodings)
+        : weight(w,lag*p.channels+channel,1,p.encodings)+v[(row*p.heads+group)*p.window+lag];
+      sum+=tap*input;
+    }
+    out[row*p.channels+channel]=(sum+current)/p.divisor;
+    for(uint i=0;i+1<past;i++) state[start+i]=state[start+i+1];
+    if(past>0) state[start+past-1]=current;
+  }
 }
 // Embedding gathers decode the table row in its storage encoding (dense or grouped).
 kernel void embedding(BUFFERS(EmbeddingArgs), THREAD) {

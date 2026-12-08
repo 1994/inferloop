@@ -20,8 +20,8 @@ pub use lowering::{EXPERT_BANK_SLOT, NodeArgs, PageGeometry};
 pub const ENCODING_BITS: u32 = 5;
 /// Mask selecting one slot's encoding after shifting it to the low bits.
 pub const ENCODING_MASK: u32 = (1 << ENCODING_BITS) - 1;
-/// Input buffer slots a dataflow kernel can bind (`x`, `w`, `v`, `z`, `bias`).
-pub const INPUT_SLOTS: usize = 5;
+/// Input buffer slots a dataflow kernel can bind (`x`, `w`, `v`, `z`, `bias`, `u`).
+pub const INPUT_SLOTS: usize = 6;
 
 /// A 32-bit scalar that may appear in a kernel parameter block.
 pub trait AbiScalar: Copy {
@@ -164,6 +164,14 @@ parameter_blocks! {
         window: u32,
         page_tokens: u32,
         pool_pages: u32,
+        /// Rank of the relative bias: per-head states in slot 3 times the `[rank, extent]` bank
+        /// in slot 4 add a score term at backward distances below `extent`; zero for none.
+        rank: u32,
+        extent: u32,
+        /// Nonzero when slot 5 holds one sink logit per query head, joining each softmax
+        /// denominator without a value.
+        sinks: u32,
+        encodings: u32,
     }
     /// Causal depthwise convolution with `SiLU` over `taps` inputs per channel; state keeps the
     /// last `taps - 1` inputs.
@@ -206,15 +214,20 @@ parameter_blocks! {
         width: u32,
         activation: u32,
     }
-    /// Top-`active` softmax routing over `experts` scores per row.
+    /// Top-`active` routing over `experts` scores per row.
     ///
     /// Each row's output holds the chosen expert ids (as exact floats, best first, ties to the
-    /// lower id) then their probabilities, normalized over the chosen experts when `normalize`
-    /// is nonzero.
+    /// lower id) then their weights. Softmax scoring (`sigmoid` zero) chooses by score and weighs
+    /// by probability, normalized over the chosen experts when `normalize` is nonzero. Sigmoid
+    /// scoring chooses by `sigmoid(score) + bias` (the bias in slot 1) and weighs by the sigmoid,
+    /// normalized over the chosen experts when `normalize` is nonzero, times `scale`.
     MoeRouteArgs {
         experts: u32,
         active: u32,
         normalize: u32,
+        sigmoid: u32,
+        scale: f32,
+        encodings: u32,
     }
     /// One projection per routed expert.
     ///
@@ -248,10 +261,74 @@ parameter_blocks! {
         scale: f32,
     }
     /// RMS normalization per `head_dim` group without a learned scale weight.
+    ///
+    /// With several inputs (`sources` of them, `width / sources` values each per row) each row's
+    /// output concatenates the inputs' normalizations in input order.
     UnitNormArgs {
         width: u32,
         head_dim: u32,
         epsilon: f32,
+        sources: u32,
+    }
+    /// Residual depthwise causal convolution, `(conv(x) + x) / divisor` per channel.
+    ///
+    /// The convolution covers a `window` of inputs, the state keeping the last `window - 1`.
+    /// Static weights `[channels,
+    /// window]` sit in slot 1. With `heads` nonzero, slot 1 holds static taps `[window, channels]`
+    /// and slot 2 each row's per-token taps `[heads, window]`, summed per tap. `divisor` is
+    /// `sqrt(taps + 1)`, counting the window once per weight source.
+    ShortConvArgs {
+        channels: u32,
+        window: u32,
+        heads: u32,
+        divisor: f32,
+        encodings: u32,
+    }
+    /// Query `query` of a depth mix.
+    ///
+    /// The softmax-weighted sum of the RMS-normalized `sources` (`hidden` values per row each,
+    /// reached through the address table in slot 1) scored by that query's row of the
+    /// `[queries, hidden]` weights in slot 0.
+    DepthMixArgs {
+        hidden: u32,
+        sources: u32,
+        query: u32,
+        epsilon: f32,
+        encodings: u32,
+    }
+    /// Per-head L2 clip to `threshold`.
+    ///
+    /// Heads are first scaled elementwise by slot 1 when `scaled`; `alpha` nonzero multiplies the
+    /// result by `1 + alpha * ln(max(1, (position + 1) / floor))`.
+    HeadClipArgs {
+        width: u32,
+        head_dim: u32,
+        threshold: f32,
+        scaled: u32,
+        alpha: f32,
+        floor: f32,
+        encodings: u32,
+    }
+    /// `tanh(x / cap) * cap` elementwise.
+    SoftcapArgs {
+        width: u32,
+        cap: f32,
+    }
+    /// Softcapped gated linear unit.
+    ///
+    /// Per output, `softcap(g, gate_cap) * sigmoid(g) * softcap(u, up_cap)`, where each input row
+    /// repeats `run` gates then their `run` ups.
+    SoftcapGluArgs {
+        width: u32,
+        run: u32,
+        gate_cap: f32,
+        up_cap: f32,
+    }
+    /// Gated update `x - tanh(forget) * x + tanh(gain) * message`.
+    ///
+    /// The slots hold `[x, message, forget, gain]`.
+    GatedUpdateArgs {
+        width: u32,
     }
     /// Bidirectional grouped-query encoder attention over packed sequence runs; `window` zero means
     /// unbounded, otherwise attends within `|q - k| <= window`.
@@ -320,6 +397,7 @@ pub enum Binding {
     Input2,
     Input3,
     Input4,
+    Input5,
     /// The node's recurrent or attention state.
     State,
     /// The node's output.
@@ -338,12 +416,13 @@ pub enum Binding {
 }
 impl Binding {
     /// Every binding in slot order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Input0,
         Self::Input1,
         Self::Input2,
         Self::Input3,
         Self::Input4,
+        Self::Input5,
         Self::State,
         Self::Output,
         Self::Args,
@@ -375,6 +454,7 @@ impl Binding {
             Self::Input2 => "INFER_BIND_INPUT2",
             Self::Input3 => "INFER_BIND_INPUT3",
             Self::Input4 => "INFER_BIND_INPUT4",
+            Self::Input5 => "INFER_BIND_INPUT5",
             Self::State => "INFER_BIND_STATE",
             Self::Output => "INFER_BIND_OUTPUT",
             Self::Args => "INFER_BIND_ARGS",
