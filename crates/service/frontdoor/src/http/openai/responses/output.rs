@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 /// Token usage reported by one response.
 pub(super) struct Usage {
     pub(super) input: usize,
+    pub(super) cached: usize,
     pub(super) output: usize,
     pub(super) reasoning: usize,
 }
@@ -216,7 +217,7 @@ const fn usage_body(usage: &Usage) -> ResponseUsageBody {
     ResponseUsageBody {
         input_tokens: usage.input,
         input_tokens_details: InputTokensDetails {
-            cached_tokens: 0,
+            cached_tokens: usage.cached,
             cache_write_tokens: 0,
         },
         output_tokens: usage.output,

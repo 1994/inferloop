@@ -563,7 +563,9 @@ impl CudaExecutor {
             ),
         };
         let published = snapshot.and_then(|snapshot| {
-            snapshot.map_or(Ok(()), |snapshot| self.prefix.publish(snapshot).map(drop))
+            snapshot.map_or(Ok(()), |snapshot| {
+                self.prefix.publish(device, self.slots.as_mut(), snapshot)
+            })
         });
         match published {
             Ok(()) => {

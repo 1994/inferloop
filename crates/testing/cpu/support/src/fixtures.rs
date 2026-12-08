@@ -148,6 +148,8 @@ pub struct ProtocolBackend {
     device: Option<infer_ir::DeviceIdentity>,
     /// Tokens of any prompt this double already holds, so prefix reuse can attach them.
     cached_prefix: usize,
+    /// Grow `cached_prefix` whenever a submitted chunk sets `publish_prefix`.
+    promote_published_prefixes: bool,
     attached_prefixes: Arc<Mutex<Vec<usize>>>,
     host_sampling_draft_depth: usize,
     media_prefill: bool,
@@ -179,6 +181,12 @@ impl ProtocolBackend {
     #[must_use]
     pub const fn with_cached_prefix(mut self, tokens: usize) -> Self {
         self.cached_prefix = tokens;
+        self
+    }
+    /// Reflect published prefixes back into `cached_prefix` so later lookups reuse them.
+    #[must_use]
+    pub const fn with_published_prefix_reuse(mut self) -> Self {
+        self.promote_published_prefixes = true;
         self
     }
     /// Prefix lengths attached, in order.
@@ -266,6 +274,7 @@ impl ProtocolBackend {
             profile: None,
             device: None,
             cached_prefix: 0,
+            promote_published_prefixes: false,
             attached_prefixes: Arc::new(Mutex::new(Vec::new())),
             host_sampling_draft_depth: 0,
             media_prefill: true,
@@ -504,13 +513,17 @@ impl BackendProvider for ProtocolBackend {
     }
     fn reuse_prefix(&mut self, state: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
         let attached = self.reusable_prefix(tokens, maximum);
-        if attached > 0 {
+        let entry = self
+            .states
+            .get_mut(&state)
+            .ok_or_else(|| Error::invalid("unknown state"))?;
+        let attached = if attached > entry.history.len() {
             // The attached rows are this sequence's history, so the engine resumes after them.
-            self.states
-                .get_mut(&state)
-                .ok_or_else(|| Error::invalid("unknown state"))?
-                .history = tokens[..attached].to_vec();
-        }
+            entry.history = tokens[..attached].to_vec();
+            attached
+        } else {
+            0
+        };
         self.attached_prefixes
             .lock()
             .map_err(|_| Error::invariant("attached prefix log poisoned"))?
@@ -572,6 +585,9 @@ impl BackendProvider for ProtocolBackend {
             task.tokens.commit(&mut state.history)?;
             let rows = state.history.len();
             if task.publish_prefix {
+                if self.promote_published_prefixes {
+                    self.cached_prefix = self.cached_prefix.max(rows);
+                }
                 self.published_prefixes
                     .lock()
                     .map_err(|_| Error::invariant("published prefix log poisoned"))?

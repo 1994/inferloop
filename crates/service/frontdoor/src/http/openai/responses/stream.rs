@@ -512,6 +512,7 @@ impl Stream {
         }
         let usage = Usage {
             input: self.prompt_tokens.load(Ordering::Relaxed),
+            cached: result.measurement.cached_tokens,
             output: self.completion_tokens,
             reasoning: 0,
         };

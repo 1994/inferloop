@@ -135,6 +135,76 @@ impl RingSnapshot {
     pub const fn context(&self) -> usize {
         self.context
     }
+
+    /// Demote this device-resident ring snapshot into host memory so VRAM can be reclaimed
+    /// without discarding the draft context.
+    ///
+    /// # Errors
+    /// Propagates device-to-host transfer failures.
+    pub fn to_host(&self, device: &CudaDevice) -> Result<HostRingSnapshot> {
+        let runtime = device.runtime();
+        let mut keys = Vec::with_capacity(self.keys.len());
+        let mut values = Vec::with_capacity(self.values.len());
+        for (layer_k, layer_v) in self.keys.iter().zip(&self.values) {
+            keys.push(runtime.read(layer_k)?);
+            values.push(runtime.read(layer_v)?);
+        }
+        Ok(HostRingSnapshot {
+            keys,
+            values,
+            rows: self.rows,
+            context: self.context,
+            kv_heads: self.kv_heads,
+            head_dim: self.head_dim,
+            ring_stride: self.ring_stride,
+            bytes: self.bytes,
+        })
+    }
+}
+
+/// Host-resident snapshot of one sequence's `DFlash2` context ring for tiered prefix offload.
+pub struct HostRingSnapshot {
+    keys: Vec<Vec<bf16>>,
+    values: Vec<Vec<bf16>>,
+    rows: usize,
+    context: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    ring_stride: usize,
+    /// Total host bytes held by this snapshot.
+    pub bytes: u64,
+}
+
+impl HostRingSnapshot {
+    /// Logical target context length covered by this host ring snapshot.
+    #[must_use]
+    pub const fn context(&self) -> usize {
+        self.context
+    }
+
+    /// Promote this host-resident ring snapshot back into device memory.
+    ///
+    /// # Errors
+    /// Propagates device allocation or host-to-device transfer failures.
+    pub fn to_device(&self, device: &CudaDevice) -> Result<RingSnapshot> {
+        let runtime = device.runtime();
+        let mut keys = Vec::with_capacity(self.keys.len());
+        let mut values = Vec::with_capacity(self.values.len());
+        for (layer_k, layer_v) in self.keys.iter().zip(&self.values) {
+            keys.push(runtime.upload(layer_k.clone())?);
+            values.push(runtime.upload(layer_v.clone())?);
+        }
+        Ok(RingSnapshot {
+            keys,
+            values,
+            rows: self.rows,
+            context: self.context,
+            kv_heads: self.kv_heads,
+            head_dim: self.head_dim,
+            ring_stride: self.ring_stride,
+            bytes: self.bytes,
+        })
+    }
 }
 
 /// Per-layer K/V rings, `[kv_heads, rings * ring, head_dim]` each.

@@ -118,7 +118,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 27,
-      "tests": 101
+      "tests": 103
     },
     "sampling": {
       "benches": 0,
@@ -136,7 +136,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 0,
-      "tests": 17
+      "tests": 18
     },
     "spi": {
       "benches": 0,
@@ -147,7 +147,7 @@
     "state": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 13,
+      "src_near": 15,
       "tests": 21
     },
     "storage": {
@@ -351,11 +351,11 @@
     }
   ],
   "totals": {
-    "all": 1587,
+    "all": 1592,
     "benches": 0,
-    "src": 1185,
+    "src": 1187,
     "src_inline": 0,
-    "src_near": 1185,
-    "tests": 402
+    "src_near": 1187,
+    "tests": 405
   }
 }

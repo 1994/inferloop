@@ -1,4 +1,7 @@
-use super::{PrefixCache, PrefixId, PrefixRecency, SnapshotScan};
+use super::{
+    ColdRestore, EvictionPolicy, PrefixCache, PrefixDemote, PrefixId, PrefixRecency,
+    PrefixSnapshot, PrefixTier, SnapshotScan, TieredPrefixCache,
+};
 #[test]
 fn clock_rollover_keeps_eviction_order_independent_of_hash_iteration() {
     let mut cache = PrefixCache::new(b"rollover", 2, 100, 16).unwrap();
@@ -124,4 +127,116 @@ fn a_snapshot_scan_keeps_exact_positions_and_a_block_index_does_not() {
     let mut blocks = PrefixCache::new(b"blocks", 4, 100, 4).unwrap();
     assert!(blocks.insert(vec![1, 2, 3, 4, 5, 6], 7, 4).is_err());
     assert!(scan.insert(Vec::new(), 8, 4).is_err());
+}
+
+#[test]
+fn pinned_and_reused_entries_resist_cold_eviction_scans() {
+    let mut cache = PrefixCache::with_policy(b"gov", 4, 200, 2, SnapshotScan)
+        .unwrap()
+        .with_eviction_policy(EvictionPolicy::ReuseAware);
+    assert_eq!(
+        cache.insert(vec![1, 2, 3, 4], 10, 50).unwrap(),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        cache.insert(vec![5, 6, 7, 8], 20, 50).unwrap(),
+        Vec::<u32>::new()
+    );
+    // Reusing entry 10 gives it heat; a new cold entry 30 evicts un-reused 20 first.
+    assert_eq!(cache.lookup(&[1, 2, 3, 4], 4), Some(10));
+    let evicted = cache.insert(vec![9, 10, 11, 12], 30, 50).unwrap();
+    assert_eq!(evicted, vec![20]);
+    assert!(cache.contains(&[1, 2, 3, 4]));
+
+    // Pinning protects entry 10 even when another cold entry arrives.
+    assert!(cache.pin(&[1, 2, 3, 4]));
+    assert_eq!(cache.pinned_count(), 1);
+    let evicted = cache.insert(vec![13, 14, 15, 16], 40, 50).unwrap();
+    assert_eq!(evicted, vec![30]);
+    assert!(cache.contains(&[1, 2, 3, 4]));
+
+    // When all entries are pinned, new publications are gracefully rejected without panic.
+    assert!(cache.pin(&[13, 14, 15, 16]));
+    let rejected = cache.insert(vec![17, 18, 19, 20], 50, 50).unwrap();
+    assert_eq!(rejected, vec![50]);
+    assert!(cache.unpin(&[1, 2, 3, 4]));
+    assert!(cache.unpin(&[13, 14, 15, 16]));
+    assert_eq!(cache.pinned_count(), 0);
+}
+
+#[test]
+fn tiered_prefix_cache_demotes_hot_victims_and_promotes_cold_hits() {
+    struct MockDemote;
+    impl PrefixDemote<u32, u32> for MockDemote {
+        type Error = infer_core::Error;
+        fn demote(&mut self, _tokens: &[u32], hot: u32) -> Result<Option<(u32, u64)>, Self::Error> {
+            Ok(Some((hot + 1000, 10)))
+        }
+    }
+    struct MockTier;
+    impl PrefixTier<u32, u32> for MockTier {
+        type Output = u32;
+        type Error = infer_core::Error;
+        fn compatible_hot(&self, _: &[u32], _: &u32) -> bool {
+            true
+        }
+        fn compatible_cold(&self, _: &[u32], _: &u32) -> bool {
+            true
+        }
+        fn reuse_hot(&mut self, _: &[u32], hot: &u32) -> Result<u32, Self::Error> {
+            Ok(*hot)
+        }
+        fn reuse_cold(
+            &mut self,
+            _: &[u32],
+            cold: &u32,
+        ) -> Result<ColdRestore<u32, u32>, Self::Error> {
+            Ok(ColdRestore {
+                output: *cold,
+                promoted: Some((*cold - 1000, 10)),
+            })
+        }
+    }
+
+    let mut tiered =
+        TieredPrefixCache::with_policy(b"tier", 4, (10, 1), (100, 4), SnapshotScan).unwrap();
+    let mut demoter = MockDemote;
+    let _ = tiered
+        .publish_with(
+            PrefixSnapshot {
+                tokens: vec![1, 2, 3, 4],
+                value: 1,
+                bytes: 10,
+            },
+            &mut demoter,
+        )
+        .unwrap();
+    // Publishing a second entry evicts the first from hot and demotes it into cold.
+    let _ = tiered
+        .publish_with(
+            PrefixSnapshot {
+                tokens: vec![5, 6, 7, 8],
+                value: 2,
+                bytes: 10,
+            },
+            &mut demoter,
+        )
+        .unwrap();
+    assert_eq!(tiered.demotions, 1);
+    assert_eq!(tiered.hot().len(), 1);
+    assert_eq!(tiered.cold().len(), 1);
+
+    // Querying the demoted prefix restores from cold and promotes back into hot.
+    let mut tier = MockTier;
+    let hit = tiered
+        .reuse_tiered(&[1, 2, 3, 4, 99], 5, &mut tier)
+        .unwrap();
+    assert_eq!(hit, Some(1001));
+    assert_eq!(tiered.cold_hits, 1);
+    assert_eq!(tiered.promotions, 1);
+    let hot_hit = tiered
+        .reuse_tiered(&[1, 2, 3, 4, 99], 5, &mut tier)
+        .unwrap();
+    assert_eq!(hot_hit, Some(1));
+    assert_eq!(tiered.hot_hits, 1);
 }

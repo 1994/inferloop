@@ -4,6 +4,9 @@
 //! or repository context (even when their final user prompts differ), letting one leader prefill
 //! and publish their longest page-aligned shared prefix first avoids redundant parallel prefill
 //! compute so every follower hits the backend's prefix cache.
+//!
+//! Followers wait up to a bounded time budget behind an active leader and automatically fall back
+//! to independent prefill if the leader stalls or takes too long, bounding P99 tail latency.
 use crate::requests::RequestArena;
 use infer_core::{RequestId, RequestStatus};
 use std::collections::hash_map::DefaultHasher;
@@ -16,6 +19,12 @@ const FINGERPRINT_TAG_B: u64 = 0x9e37_79b9_7f4a_7c15;
 /// Number of opening KV pages hashed into the fast-reject anchor. Two pages avoids false
 /// coalescing on trivial chat headers while matching any shared system/tool prefix.
 const ANCHOR_PAGES: usize = 2;
+/// Upper bound on how long a follower will wait behind a stalled leader (making no prefill
+/// progress) before falling back to independent prefill (4 seconds, in microseconds).
+pub const DEFAULT_COALESCE_STALL_BUDGET_US: u64 = 4_000_000;
+/// Hard ceiling on total follower wait behind an actively progressing leader before falling back
+/// to independent prefill (60 seconds, in microseconds).
+pub const MAX_COALESCE_WAIT_US: u64 = 60_000_000;
 
 /// Fixed-width fingerprint of a prompt's opening pages for `O(1)` prefix-coalescing lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +86,14 @@ pub enum FollowDecision {
         /// Page-aligned token boundary the leader must publish before followers resume.
         stop: usize,
     },
+    /// Follower exceeded its coalescing wait budget behind `leader` and fell back to independent
+    /// prefill.
+    TimedOutFallback {
+        /// Leader whose slow progress triggered fallback.
+        leader: RequestId,
+        /// Elapsed microseconds waited before fallback.
+        waited_us: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -84,25 +101,38 @@ struct LeaderFlight {
     anchor: PrefixAnchor,
     leader: RequestId,
     stop: usize,
+    last_prefill_done: usize,
+    last_progress_us: u64,
 }
 
-/// Active leaders currently prefilling a publishable prompt prefix.
+/// Active leaders currently prefilling a publishable prompt prefix, plus bounded follower wait
+/// budgets so slow leaders never starve tail latency.
 #[derive(Debug, Default)]
 pub struct PrefixFlights {
     leaders: Vec<LeaderFlight>,
     deferred: Vec<(RequestId, usize)>,
+    wait_started: Vec<(RequestId, u64)>,
+    bypassed: Vec<(RequestId, RequestId)>,
     capacity: usize,
+    /// Total per-tick deferrals behind an active leader.
+    pub deferrals: u64,
+    /// Followers that exceeded the wait budget and degraded to independent prefill.
+    pub timed_out_fallbacks: u64,
 }
 
 impl PrefixFlights {
-    /// Reserve bounded leader and deferral tracking for at most `capacity` concurrent requests so
-    /// steady-state scheduling performs zero heap reallocations.
+    /// Reserve bounded leader, deferral, and wait-budget tracking for at most `capacity`
+    /// concurrent requests so steady-state scheduling performs zero heap reallocations.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             leaders: Vec::with_capacity(capacity),
             deferred: Vec::with_capacity(capacity),
+            wait_started: Vec::with_capacity(capacity),
+            bypassed: Vec::with_capacity(capacity),
             capacity,
+            deferrals: 0,
+            timed_out_fallbacks: 0,
         }
     }
 
@@ -123,31 +153,67 @@ impl PrefixFlights {
         self.deferred.iter().any(|(deferred, _)| *deferred == id)
     }
 
-    /// Remove any leader that is no longer actively prefilling toward its publish boundary.
-    fn prune(&mut self, requests: &RequestArena) {
-        self.leaders.retain(|flight| {
+    /// Remove any leader that is no longer actively prefilling toward its publish boundary, refresh
+    /// each active leader's last progress timestamp, and drop stale follower wait/bypass markers
+    /// for requests that have already begun GPU prefill.
+    fn prune(&mut self, requests: &RequestArena, now_us: u64) {
+        self.leaders.retain_mut(|flight| {
             requests.get(flight.leader).is_some_and(|record| {
+                if record.prefill_done > flight.last_prefill_done {
+                    flight.last_prefill_done = record.prefill_done;
+                    flight.last_progress_us = now_us;
+                }
                 matches!(
                     record.status,
                     RequestStatus::Runnable | RequestStatus::Running { .. }
                 ) && record.prefill_done < flight.stop
             })
         });
+        self.wait_started.retain(|(follower, _)| {
+            requests.get(*follower).is_some_and(|record| {
+                record.status == RequestStatus::Runnable
+                    && record.prefill_done == record.cached_tokens
+            })
+        });
+        self.bypassed.retain(|(follower, leader)| {
+            requests.get(*follower).is_some_and(|record| {
+                record.status == RequestStatus::Runnable
+                    && record.prefill_done == record.cached_tokens
+            }) && self.leaders.iter().any(|flight| flight.leader == *leader)
+        });
+    }
+
+    fn is_bypassed(&self, follower: RequestId, leader: RequestId) -> bool {
+        self.bypassed
+            .iter()
+            .any(|(f, l)| *f == follower && *l == leader)
+    }
+
+    fn first_wait_us(&mut self, follower: RequestId, now_us: u64) -> u64 {
+        if let Some((_, started)) = self.wait_started.iter().find(|(id, _)| *id == follower) {
+            return *started;
+        }
+        if self.wait_started.len() < self.capacity {
+            self.wait_started.push((follower, now_us));
+        }
+        now_us
     }
 
     /// Return the active leader and shared page-aligned prefix length for `id` if a different
-    /// request is already prefilling a matching prefix.
+    /// non-bypassed request is already prefilling a strictly longer matching prefix.
     pub fn active_leader(
         &mut self,
         id: RequestId,
         anchor: PrefixAnchor,
         page: usize,
+        now_us: u64,
         requests: &RequestArena,
     ) -> Option<(RequestId, usize)> {
-        self.prune(requests);
+        self.prune(requests, now_us);
         let follower = requests.get(id)?;
         for flight in &self.leaders {
-            if flight.anchor != anchor || flight.leader == id {
+            if flight.anchor != anchor || flight.leader == id || self.is_bypassed(id, flight.leader)
+            {
                 continue;
             }
             let Some(leader) = requests.get(flight.leader) else {
@@ -155,23 +221,48 @@ impl PrefixFlights {
             };
             let common =
                 longest_common_pages(&leader.context.prompt, &follower.context.prompt, page);
-            if common >= anchor.tokens && leader.prefill_done < common {
+            if common >= anchor.tokens
+                && common > follower.prefill_done
+                && leader.prefill_done < common
+            {
                 return Some((flight.leader, common));
             }
         }
         None
     }
 
-    /// Claim leadership for `(anchor, id)` if no active leader shares its prefix, or defer `id`
-    /// behind the existing leader at their exact page-aligned longest common prefix.
+    /// Claim leadership for `(anchor, id)` if no active leader shares its prefix, defer `id`
+    /// behind the existing leader at their exact page-aligned longest common prefix, or degrade
+    /// `id` to independent prefill if the leader stalls for `stall_budget_us` without advancing
+    /// `prefill_done` (or total wait reaches [`MAX_COALESCE_WAIT_US`]).
     pub fn claim_or_follow(
         &mut self,
         id: RequestId,
         anchor: PrefixAnchor,
         page: usize,
+        (now_us, stall_budget_us): (u64, u64),
         requests: &RequestArena,
     ) -> FollowDecision {
-        if let Some((leader, common)) = self.active_leader(id, anchor, page, requests) {
+        if let Some((leader, common)) = self.active_leader(id, anchor, page, now_us, requests) {
+            let started = self.first_wait_us(id, now_us);
+            let waited_us = now_us.saturating_sub(started);
+            let stalled_us = self
+                .leaders
+                .iter()
+                .find(|flight| flight.leader == leader)
+                .map_or(waited_us, |flight| {
+                    now_us.saturating_sub(flight.last_progress_us)
+                });
+            let timed_out = (stall_budget_us > 0 && stalled_us >= stall_budget_us)
+                || waited_us >= MAX_COALESCE_WAIT_US;
+            if timed_out {
+                self.wait_started.retain(|(follower, _)| *follower != id);
+                if self.bypassed.len() < self.capacity {
+                    self.bypassed.push((id, leader));
+                }
+                self.timed_out_fallbacks = self.timed_out_fallbacks.saturating_add(1);
+                return FollowDecision::TimedOutFallback { leader, waited_us };
+            }
             if let Some(flight) = self
                 .leaders
                 .iter_mut()
@@ -179,12 +270,16 @@ impl PrefixFlights {
             {
                 flight.stop = flight.stop.min(common);
             }
-            self.deferred.push((id, common));
+            if self.deferred.len() < self.capacity {
+                self.deferred.push((id, common));
+            }
+            self.deferrals = self.deferrals.saturating_add(1);
             return FollowDecision::Defer {
                 leader,
                 stop: common,
             };
         }
+        self.wait_started.retain(|(follower, _)| *follower != id);
         if self.leaders.iter().any(|flight| flight.leader == id) {
             return FollowDecision::Run;
         }
@@ -201,16 +296,22 @@ impl PrefixFlights {
                     anchor,
                     leader: id,
                     stop,
+                    last_prefill_done: record.prefill_done,
+                    last_progress_us: now_us,
                 });
             }
         }
         FollowDecision::Run
     }
 
-    /// Release any prefix flight owned by `id`, returning `true` if `id` was an active leader.
+    /// Release any prefix flight or follower wait markers owned by `id`, returning `true` if `id`
+    /// was an active leader.
     pub fn release_leader(&mut self, id: RequestId) -> bool {
         let before = self.leaders.len();
         self.leaders.retain(|flight| flight.leader != id);
+        self.wait_started.retain(|(follower, _)| *follower != id);
+        self.bypassed
+            .retain(|(follower, leader)| *follower != id && *leader != id);
         self.leaders.len() < before
     }
 }

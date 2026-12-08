@@ -341,27 +341,32 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 self.state.reset(state)?;
             }
             (ResourcePhase::Prefix, ResourceReply::Prefix(tokens)) => {
-                if self.state.ensure_tokens(state, tokens).is_err() && tokens > 0 {
-                    let ticket = match self
-                        .backend
-                        .begin_resource(ResourceCommand::Reset { state })
-                    {
-                        Ok(ticket) => Some(ticket),
-                        Err(error) if error.code == ErrorCode::Capacity => None,
-                        Err(error) => return Err(error),
-                    };
-                    self.resources_pending.insert(
-                        id,
-                        PendingResource {
-                            ticket,
-                            phase: ResourcePhase::Reset,
-                            retry_epoch: None,
-                            started: self.now_us,
-                        },
-                    )?;
-                    return Ok(());
-                }
-                if tokens > 0 {
+                let previous = self.host.requests.known(id)?.prefill_done;
+                if tokens > previous {
+                    if self.state.ensure_tokens(state, tokens).is_err() {
+                        if let Some(record) = self.host.requests.get_mut(id) {
+                            record.prefill_done = 0;
+                            record.cached_tokens = 0;
+                        }
+                        let ticket = match self
+                            .backend
+                            .begin_resource(ResourceCommand::Reset { state })
+                        {
+                            Ok(ticket) => Some(ticket),
+                            Err(error) if error.code == ErrorCode::Capacity => None,
+                            Err(error) => return Err(error),
+                        };
+                        self.resources_pending.insert(
+                            id,
+                            PendingResource {
+                                ticket,
+                                phase: ResourcePhase::Reset,
+                                retry_epoch: None,
+                                started: self.now_us,
+                            },
+                        )?;
+                        return Ok(());
+                    }
                     self.state.commit(state, tokens)?;
                     let record = self
                         .host
@@ -369,13 +374,13 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                         .get_mut(id)
                         .ok_or_else(|| Error::invariant("prefix request lost"))?;
                     record.prefill_done = tokens;
-                    record.cached_tokens += tokens;
+                    record.cached_tokens = tokens;
                     self.event(
                         EventKind::PrefixHit,
                         ObjectKind::Request,
                         id.get(),
                         state.get(),
-                        tokens as u64,
+                        (tokens - previous) as u64,
                         0,
                     );
                 }

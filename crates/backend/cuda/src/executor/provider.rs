@@ -94,8 +94,8 @@ impl CudaExecutor {
                 }),
                 active_blocks,
                 cached_blocks,
-                cache_evictions: self.prefix.evictions,
-                reused_tokens: self.prefix.reused_tokens,
+                cache_evictions: self.prefix.evictions(),
+                reused_tokens: self.prefix.reused_tokens(),
                 ..ledger
             };
         }
@@ -117,8 +117,8 @@ impl CudaExecutor {
             allocations,
             releases,
             cow_copies: 0,
-            cache_evictions: self.prefix.evictions,
-            reused_tokens: self.prefix.reused_tokens,
+            cache_evictions: self.prefix.evictions(),
+            reused_tokens: self.prefix.reused_tokens(),
         }
     }
     /// A sequence on a paged slot owns the pages it has reached and leases more as it grows,

@@ -8,6 +8,7 @@ use infer_ir::{
 };
 use infer_spi::{BackendProvider, KernelProvider};
 use std::collections::BTreeMap;
+use std::mem::take;
 
 impl MetalBackend {
     /// Fork a completed sequence. Full pages remain shared; the next writer to
@@ -262,16 +263,29 @@ impl MetalBackend {
         tokens: &[u32],
         maximum: usize,
     ) -> Result<usize> {
-        if !self.sequences.get(&id).is_some_and(|s| s.tokens.is_empty()) {
+        let Some(sequence) = self.sequences.get(&id) else {
+            return Ok(0);
+        };
+        let current_len = sequence.tokens.len();
+        if current_len > 0 && sequence.pending_prefix.is_none() {
             return Ok(0);
         }
-        let readout = self.sequences[&id].readout;
+        let readout = sequence.readout;
         let Some(cached) = self.kv.attach_prefix_where(tokens, maximum, |cache| {
-            readout != OutputReadout::Full || cache.readout == OutputReadout::Full
+            cache.tokens.len() > current_len
+                && (readout != OutputReadout::Full || cache.readout == OutputReadout::Full)
         })?
         else {
             return Ok(0);
         };
+        let old_blocks = self
+            .sequences
+            .get_mut(&id)
+            .map(|s| take(&mut s.blocks))
+            .unwrap_or_default();
+        if !old_blocks.is_empty() {
+            self.kv.release(&old_blocks)?;
+        }
         let s = self
             .sequences
             .get_mut(&id)

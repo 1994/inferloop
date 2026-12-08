@@ -34,8 +34,7 @@ use crate::{
 use infer_core::{Error, Result, StateId};
 use infer_ir::{DeviceCapabilities, ExecutionProgram, ModelOutput, OutputReadout};
 use infer_model_input::MediaLayout;
-use infer_speculation::{AdaptiveSpeculation, Timeline};
-use infer_state::cache::SnapshotScan;
+use infer_speculation::{AdaptiveSpeculation, StepTimingCalibrator, Timeline};
 use std::collections::BTreeMap;
 use std::mem::{forget, replace, take};
 use std::sync::{Arc, Mutex};
@@ -60,7 +59,7 @@ pub(super) struct CudaExecutor {
     pool_quote: Option<PooledServingQuote>,
     pool_envelope: u64,
     pool: pool::StatePool,
-    prefix: prefix::PrefixCache,
+    prefix: prefix::PrefixStore,
     /// KV bytes one 32-token block of the target graph occupies; the physical page price the
     /// engine's block accounting is reported in. Load-time constant of the graph and scales.
     kv_block_bytes: u64,
@@ -72,6 +71,8 @@ pub(super) struct CudaExecutor {
     homes: Vec<Option<Home>>,
     /// The loaded draft and, once a pool exists, its pooled storage or proposal.
     drafter: drafter::Drafter,
+    /// Measured speculative vs. plain step timing calibrator for adaptive break-even updates.
+    step_timings: StepTimingCalibrator,
     /// Continuous-batching decode slots, captured lazily on the first batchable step;
     /// `None` with `slots_disabled` means initialization failed and decode stays serial.
     slots: Option<SlotPool>,
@@ -221,8 +222,8 @@ impl CudaExecutor {
     #[must_use]
     pub fn prefix_inspection(&self) -> (u64, u64, u64, usize) {
         (
-            self.prefix.hits,
-            self.prefix.lookups,
+            self.prefix.hits(),
+            self.prefix.lookups(),
             self.prefix.bytes(),
             self.prefix.len(),
         )
@@ -300,10 +301,10 @@ impl CudaExecutor {
         let mut capabilities = capabilities::query(loaded.device())?;
         // The model provider declares what the device must support; fail at load, not per step.
         capabilities.require(loaded.requirements())?;
-        // Greedy-only speculation, and only when a draft was actually loaded.
+        // Both greedy and lossless stochastic speculation when a draft is loaded.
         capabilities.speculation = infer_ir::SpeculationCapability {
             draft_depth: loaded.draft_depth(),
-            greedy_only: true,
+            greedy_only: false,
             // `run_media` rejects a media plan while a draft is bound: admission has to refuse
             // that request before it is submitted instead of quarantining the engine.
             media_prefill: false,
@@ -344,13 +345,14 @@ impl CudaExecutor {
         let identity = format!("cuda-resident/{}", loaded.device().name()?);
         let kv_block_bytes = loaded.kv_block_bytes()?;
         // A cache belongs to this immutable loaded backend; snapshots never cross instances.
-        let prefix = prefix::PrefixCache::with_policy(
+        let hot_prefix_bytes = prefix_cache_bytes(state_budget);
+        let cold_prefix_bytes = prefix::host_prefix_cache_bytes(hot_prefix_bytes, state_budget);
+        let prefix = prefix::PrefixStore::new(
             identity.as_bytes(),
             // Whole KV blocks: requested prefix boundaries publish between the regular cadence.
             KV_BLOCK_TOKENS,
-            prefix_cache_bytes(state_budget),
-            usize::MAX,
-            SnapshotScan,
+            hot_prefix_bytes,
+            cold_prefix_bytes,
         )?;
         let encoder_runner = loaded
             .encoder()
@@ -384,6 +386,7 @@ impl CudaExecutor {
             worker: None,
             homes: Vec::new(),
             drafter,
+            step_timings: StepTimingCalibrator::default(),
             slots: None,
             pool_retry: None,
             slots_disabled: is_encoder,

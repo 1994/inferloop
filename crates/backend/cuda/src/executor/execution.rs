@@ -20,11 +20,14 @@ use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, MediaPixels, MediaPlan, OutputReadout, TaskOutput};
 use infer_model_input::media_plan_layout;
 use infer_model_input::mrope::ROTARY_AXES;
-use infer_speculation::{DraftPooling, ProposalGate, SequenceSampler, TargetChoices, decide};
+use infer_speculation::{
+    DraftPooling, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices, decide,
+};
 use std::collections::BTreeMap;
 use std::mem::swap;
 use std::mem::take;
 use std::ops::Range;
+use std::time::Instant;
 /// Bound capture/replan work while adapting tensor quotes to observed driver storage.
 /// Spacing of automatic pool widths; at most this many lanes minus one go unused.
 const POOL_WIDTH_STEP: usize = 4;
@@ -237,9 +240,10 @@ impl CudaExecutor {
         }
         let mut snapshots: Vec<prefix::CachedPrefix> = Vec::new();
         let result = self.run_grouped(tasks, &mut snapshots).await;
+        let device = self.loaded.device();
         let published = snapshots
             .into_iter()
-            .try_for_each(|snapshot| self.prefix.publish(snapshot).map(drop));
+            .try_for_each(|snapshot| self.prefix.publish(device, self.slots.as_mut(), snapshot));
         let result = result.and_then(|outputs| published.map(|()| outputs));
         if result.is_err() {
             for task in tasks {
@@ -1011,7 +1015,10 @@ impl CudaExecutor {
     /// that scales with the verification width, kept their memory.
     fn reclaim_cached_for_pool(&mut self, error: &Error) -> bool {
         matches!(error.code, ErrorCode::Capacity | ErrorCode::Backend)
-            && (self.pool.evict() || self.prefix.evict_oldest().is_some())
+            && (self.pool.evict()
+                || self
+                    .prefix
+                    .evict_hot(self.loaded.device(), self.slots.as_mut()))
             && self.loaded.device().reclaim_barrier().is_ok()
     }
 
@@ -1122,7 +1129,7 @@ impl CudaExecutor {
         if let Err(error) = profiling::phase_async(
             ExecutionPhase::SlotDecode,
             slot_replay(
-                (pool, &mut self.drafter),
+                (pool, &mut self.drafter, &mut self.step_timings),
                 &mut self.states,
                 &self.loaded,
                 tasks,
@@ -1375,7 +1382,7 @@ const fn paged_tokens(width: usize, capacity: usize) -> usize {
 }
 
 async fn slot_replay(
-    (pool, drafter): (&mut SlotPool, &mut Drafter),
+    (pool, drafter, timings): (&mut SlotPool, &mut Drafter, &mut StepTimingCalibrator),
     states: &mut BTreeMap<StateId, Sequence>,
     loaded: &LoadedModel,
     tasks: &[ExecutionTask],
@@ -1416,7 +1423,7 @@ async fn slot_replay(
     }
     if let Some(width) = pool.verify() {
         return slot_speculate(
-            (pool, drafter),
+            (pool, drafter, timings),
             states,
             loaded,
             tasks,
@@ -1426,6 +1433,7 @@ async fn slot_replay(
         )
         .await;
     }
+    let step_start = Instant::now();
     let mut lanes = Vec::with_capacity(participants.len());
     for &(index, slot) in participants {
         let state = states
@@ -1469,39 +1477,58 @@ async fn slot_replay(
             },
         });
     }
+    if participants.len() == 1 {
+        let elapsed_us = u64::try_from(step_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        timings.record_plain(elapsed_us);
+    }
     Ok(())
 }
 
-/// Batch compatible drafts, then verify all candidate chains in one target replay.
-async fn slot_speculate(
-    (pool, drafter): (&mut SlotPool, &mut Drafter),
+/// Update the device step-timing calibrator from a single-sequence verify replay and propagate
+/// the derived break-even acceptance threshold back to the sequence's adaptive controller.
+fn record_speculative_timing(
+    timings: &mut StepTimingCalibrator,
     states: &mut BTreeMap<StateId, Sequence>,
+    state_id: StateId,
+    speculated: bool,
+    started: Instant,
+) {
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if speculated {
+        timings.record_speculative(elapsed_us);
+    } else {
+        timings.record_plain(elapsed_us);
+    }
+    if let Some(breakeven) = timings.derived_breakeven()
+        && let Some(state) = states.get_mut(&state_id)
+    {
+        if let Some(draft) = state.draft.as_mut() {
+            draft.adaptive.set_breakeven(breakeven);
+        }
+        if let Some(spec) = state.speculation.as_mut() {
+            spec.adaptive.set_breakeven(breakeven);
+        }
+    }
+}
+
+type VerifyLane = (usize, usize, u32, usize, usize);
+
+/// Build verify lane coordinates and upload PLE rows for every candidate chain.
+fn prepare_verify_lanes(
     loaded: &LoadedModel,
+    states: &BTreeMap<StateId, Sequence>,
     tasks: &[ExecutionTask],
     participants: &[(usize, usize)],
-    outputs: &mut [Option<TaskOutput>],
+    candidates: &[Vec<u32>],
     width: usize,
-) -> Result<()> {
-    let device = loaded.device();
-    let proposal = profiling::phase_async(
-        ExecutionPhase::DraftPropose,
-        drafter.propose(states, device, tasks, participants, width),
-    )
-    .await?;
-    let settles_after = proposal
-        .as_ref()
-        .is_some_and(|proposal| proposal.settles_after);
-    let candidates = match proposal {
-        Some(proposal) => proposal.chains,
-        None => serial_candidates(states, tasks, participants, width).await?,
-    };
+) -> Result<Vec<VerifyLane>> {
     let mut lanes = Vec::new();
     let mut ple_entries = Vec::with_capacity(if loaded.has_ple() {
         participants.len()
     } else {
         0
     });
-    for (&(index, slot), chain) in participants.iter().zip(&candidates) {
+    for (&(index, slot), chain) in participants.iter().zip(candidates) {
         let state = &states[&tasks[index].state];
         let position = state.history.len();
         loaded.check_sparse_budget(position + chain.len())?;
@@ -1516,6 +1543,35 @@ async fn slot_speculate(
     if !ple_entries.is_empty() {
         loaded.upload_ple_verify_lanes(width, &ple_entries)?;
     }
+    Ok(lanes)
+}
+
+/// Batch compatible drafts, then verify all candidate chains in one target replay.
+async fn slot_speculate(
+    (pool, drafter, timings): (&mut SlotPool, &mut Drafter, &mut StepTimingCalibrator),
+    states: &mut BTreeMap<StateId, Sequence>,
+    loaded: &LoadedModel,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    outputs: &mut [Option<TaskOutput>],
+    width: usize,
+) -> Result<()> {
+    let step_start = Instant::now();
+    let device = loaded.device();
+    let proposal = profiling::phase_async(
+        ExecutionPhase::DraftPropose,
+        drafter.propose(states, device, tasks, participants, width),
+    )
+    .await?;
+    let settles_after = proposal
+        .as_ref()
+        .is_some_and(|proposal| proposal.settles_after);
+    let candidates = match proposal {
+        Some(proposal) => proposal.chains,
+        None => serial_candidates(states, tasks, participants, width).await?,
+    };
+    let any_proposed = candidates.iter().any(|chain| chain.len() > 1);
+    let lanes = prepare_verify_lanes(loaded, states, tasks, participants, &candidates, width)?;
     let plain_greedy = participants
         .iter()
         .all(|&(index, _)| tasks[index].plain_greedy);
@@ -1570,7 +1626,17 @@ async fn slot_speculate(
             features: &verified,
             settles_after,
         },
-    )
+    )?;
+    if let &[(index, _)] = participants {
+        record_speculative_timing(
+            timings,
+            states,
+            tasks[index].state,
+            any_proposed,
+            step_start,
+        );
+    }
+    Ok(())
 }
 
 /// Each participant's own draft chain, proposed one sequence at a time.
@@ -1618,6 +1684,9 @@ pub(super) async fn model_chains(
             continue;
         };
         draft.timeline.anchor(position);
+        // Parallel fixed-graph drafting generates all `width - 1` candidates in one pass and
+        // replays the same fixed-width verify graph, so scaling depth down with batch size would
+        // discard free candidates without reducing graph work (unlike serial MTP drafting).
         let count = if draft.adaptive.should_propose() {
             ProposalGate {
                 depth: usize::MAX,

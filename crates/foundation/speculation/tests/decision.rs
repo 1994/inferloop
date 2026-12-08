@@ -1,7 +1,8 @@
 use infer_core::{ErrorCode, RequestId, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, Sampling};
 use infer_speculation::{
-    AdaptiveSpeculation, ProposalGate, TargetChoices, Timeline, Verdict, decide,
+    AdaptiveSpeculation, ProposalGate, StepTimingCalibrator, TargetChoices, Timeline, Verdict,
+    decide,
 };
 
 const VOCABULARY: usize = 16;
@@ -329,4 +330,26 @@ fn adaptive_speculation_cools_down_on_low_yield_and_recovers_on_good_probe() -> 
     assert_eq!(AdaptiveSpeculation::batch_depth(7, 4), 3);
     assert_eq!(AdaptiveSpeculation::batch_depth(7, 16), 1);
     Ok(())
+}
+
+#[test]
+fn step_timing_calibrator_derives_device_breakeven_without_hardcoded_constants() {
+    let mut cal = StepTimingCalibrator::default();
+    assert_eq!(cal.derived_breakeven(), None);
+    cal.record_speculative(10_000);
+    cal.record_plain(6_000);
+    // Requires at least two samples of each path before overriding default break-even.
+    assert_eq!(cal.derived_breakeven(), None);
+    cal.record_speculative(10_000);
+    cal.record_plain(6_000);
+    let breakeven = cal.derived_breakeven().expect("derived break-even");
+    assert!((breakeven - (10_000.0 / 6_000.0 - 1.0)).abs() < 1e-6);
+
+    let mut ctrl = AdaptiveSpeculation::from_breakeven_millis(150);
+    ctrl.set_breakeven(breakeven);
+    assert!((ctrl.breakeven_accepted() - breakeven).abs() < 1e-6);
+    // Non-finite or negative updates are ignored safely.
+    ctrl.set_breakeven(f64::NAN);
+    ctrl.set_breakeven(-1.0);
+    assert!((ctrl.breakeven_accepted() - breakeven).abs() < 1e-6);
 }

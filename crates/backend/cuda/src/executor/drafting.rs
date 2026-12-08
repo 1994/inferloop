@@ -3,7 +3,7 @@ use super::Sequence;
 use crate::{device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask};
-use infer_speculation::ProposalGate;
+use infer_speculation::{AdaptiveSpeculation, ProposalGate};
 use std::collections::BTreeMap;
 
 pub(super) async fn propose(
@@ -49,7 +49,8 @@ pub(super) async fn propose(
         chains.push(vec![token]);
         hidden.push(spec.last_hidden.clone());
         let proposed = if spec.adaptive.should_propose() {
-            gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()))
+            let base = gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()));
+            AdaptiveSpeculation::batch_depth(base, participants.len())
         } else {
             0
         };
@@ -105,7 +106,11 @@ pub(super) async fn propose(
 }
 
 fn eligible(state: &Sequence, task: &ExecutionTask, width: usize) -> bool {
-    gate(state, width).is_some_and(|gate| gate.candidates(task.sampling.as_ref()) > 0)
+    state
+        .speculation
+        .as_ref()
+        .is_some_and(|spec| !spec.adaptive.in_cooldown())
+        && gate(state, width).is_some_and(|gate| gate.candidates(task.sampling.as_ref()) > 0)
 }
 
 /// The head's proposal gate at the sequence's next position: aligned when the head consumed

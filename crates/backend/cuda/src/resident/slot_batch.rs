@@ -1222,6 +1222,61 @@ impl SlotPool {
         self.upload_table(slot, device)
     }
 
+    /// Gather published narrow KV pages for `tokens` into contiguous device buffers so a
+    /// page-backed prefix snapshot can be demoted to host RAM before its pool evicts or retires.
+    /// Returns `Ok(None)` when the pool is unpaged or the ledger has already reclaimed those pages.
+    /// # Errors
+    /// Propagates ledger, gather-copy, or drain failures.
+    pub(crate) fn export_published_kv(
+        &mut self,
+        tokens: &[u32],
+        device: &CudaDevice,
+    ) -> Result<Option<NarrowCaches>> {
+        self.wait_pending_commits(device)?;
+        let Some(paging) = self.paging.as_mut() else {
+            return Ok(None);
+        };
+        let Some(prefix) = paging
+            .pages
+            .attach_prefix_where(tokens, tokens.len(), |prefix| {
+                prefix.tokens.len() == tokens.len()
+            })?
+        else {
+            return Ok(None);
+        };
+        let blocks: Vec<i32> = prefix
+            .blocks
+            .iter()
+            .map(|lease| i32::try_from(lease.index).map_err(device_error))
+            .collect::<Result<_>>()?;
+        let caches = self
+            .fp8
+            .first()
+            .ok_or_else(|| Error::invariant("slot pool has no slot caches"))?;
+        let mut out_fp8 = NarrowCaches::new();
+        let gathered = (|| -> Result<()> {
+            for (id, copy) in &self.plan {
+                if matches!(*copy, SlotCopy::KvNarrow) {
+                    let cache = caches
+                        .get(id)
+                        .ok_or_else(|| Error::invariant("slot export fp8 cache"))?;
+                    out_fp8.insert(
+                        *id,
+                        gather_narrow(cache, tokens.len(), Some(&blocks), device)?,
+                    );
+                }
+            }
+            Ok(())
+        })();
+        // Settle gather reads before releasing the temporary page leases.
+        let drained = device.drain();
+        let released = paging.pages.release(&prefix.blocks);
+        drained?;
+        released?;
+        gathered?;
+        Ok(Some(out_fp8))
+    }
+
     /// Point a slot's table at the pages it owns.
     fn upload_table(&mut self, slot: usize, device: &CudaDevice) -> Result<bool> {
         let Some(paging) = self.paging.as_ref() else {
