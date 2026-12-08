@@ -1,7 +1,7 @@
 //! Metal launch geometry and byte-budget constants.
 //!
 //! Binding slots and parameter layouts come from the generated kernel ABI header; the tile
-//! geometry here matches the `linear_prefill` threadgroup arrays in `kernels.metal`.
+//! geometry here matches the `linear_prefill` threadgroup arrays in `kernels/linear.metal`.
 
 /// Bytes per F32 element on device and in host readbacks.
 pub const F32_BYTES: usize = size_of::<f32>();

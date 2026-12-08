@@ -22,6 +22,7 @@ use crate::constants::{
     MMA_TOKENS, SIMD_LANES,
 };
 use crate::kv_element::KvElement;
+use crate::shaders::SOURCES;
 use half::f16;
 use infer_core::{Error, ErrorCode, Result};
 use infer_ir::{AffineFormat, GroupedIntFormat};
@@ -1046,7 +1047,9 @@ fn shader_source() -> String {
         // Writing to a String cannot fail.
         let _ = writeln!(source, "#define {name} {value}");
     }
-    source.push_str(include_str!("kernels.metal"));
+    for family in SOURCES {
+        source.push_str(family);
+    }
     source
 }
 
