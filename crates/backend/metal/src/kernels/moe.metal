@@ -2,47 +2,39 @@
 // Mixture of experts. Routes hold, per row, `active` expert ids (exact floats) then their
 // probabilities; the expert bank is the node's expert matrices concatenated in order, so expert
 // `id`'s row `c` is bank row `id * outputs + c` in any storage encoding.
-kernel void moe_route(BUFFERS(MoeRouteArgs), THREAD) {
-  if(t>=s.rows) return;
-  device const float* scores=x+t*p.experts;
-  device float* routes=out+t*2*p.active;
-  if(p.sigmoid!=0) {
-    // Choose by sigmoid(score) + bias in (value desc, id asc) order; weigh by the sigmoid.
-    float previous=INFINITY; int previous_id=-1; float chosen=0;
-    for(uint k=0;k<p.active;k++) {
-      int id=-1; float best=-INFINITY;
-      for(uint e=0;e<p.experts;e++) {
-        float candidate=infer_sigmoid(scores[e])+weight(w,e,1,p.encodings);
-        bool below=candidate<previous || (candidate==previous && int(e)>previous_id);
-        if(below && (id<0 || candidate>best)) { id=int(e); best=candidate; }
-      }
-      float probability=infer_sigmoid(scores[id]);
-      routes[k]=float(id); routes[p.active+k]=probability;
-      chosen+=probability; previous=best; previous_id=id;
-    }
-    float denominator=p.normalize!=0 ? chosen+1e-20f : 1.0f;
-    for(uint k=0;k<p.active;k++) routes[p.active+k]=routes[p.active+k]/denominator*p.scale;
-    return;
+// One SIMD group per row: lanes split the experts, and each of the `active` rounds takes the
+// SIMD-wide best candidate below the previous choice in (value desc, id asc) order.
+kernel void moe_route(BUFFERS(MoeRouteArgs), GROUP) {
+  if(group>=s.rows) return;
+  device const float* scores=x+group*p.experts;
+  device float* routes=out+group*2*p.active;
+  bool sigmoid=p.sigmoid!=0;
+  float best=-INFINITY, total=0;
+  if(!sigmoid) {
+    for(uint e=lane;e<p.experts;e+=SIMD_LANES) best=max(best,scores[e]);
+    best=simd_max(best);
+    for(uint e=lane;e<p.experts;e+=SIMD_LANES) total+=exp(scores[e]-best);
+    total=simd_sum(total);
   }
-  float best=-INFINITY;
-  for(uint e=0;e<p.experts;e++) best=max(best,scores[e]);
-  float total=0;
-  for(uint e=0;e<p.experts;e++) total+=exp(scores[e]-best);
-  // Repeated argmax below the previous choice in (score desc, id asc) order.
   float previous=INFINITY; int previous_id=-1; float chosen=0;
   for(uint k=0;k<p.active;k++) {
-    int id=-1; float score=-INFINITY;
-    for(uint e=0;e<p.experts;e++) {
-      float candidate=scores[e];
+    int id=-1; float value=-INFINITY;
+    for(uint e=lane;e<p.experts;e+=SIMD_LANES) {
+      // Sigmoid scoring chooses by sigmoid(score) + bias and weighs by the sigmoid alone.
+      float candidate=sigmoid ? infer_sigmoid(scores[e])+weight(w,e,1,p.encodings) : scores[e];
       bool below=candidate<previous || (candidate==previous && int(e)>previous_id);
-      if(below && (id<0 || candidate>score)) { id=int(e); score=candidate; }
+      if(below && (id<0 || candidate>value)) { id=int(e); value=candidate; }
     }
-    float probability=exp(score-best);
-    routes[k]=float(id); routes[p.active+k]=probability;
-    chosen+=probability; previous=score; previous_id=id;
+    float top=simd_max(id<0 ? -INFINITY : value);
+    id=int(simd_min(id>=0 && value==top ? uint(id) : UINT_MAX));
+    float probability=sigmoid ? infer_sigmoid(scores[id]) : exp(top-best);
+    if(lane==0) { routes[k]=float(id); routes[p.active+k]=probability; }
+    chosen+=probability; previous=top; previous_id=id;
   }
-  float denominator=p.normalize!=0 ? chosen : total;
-  for(uint k=0;k<p.active;k++) routes[p.active+k]/=denominator;
+  if(lane!=0) return;
+  float denominator=sigmoid ? (p.normalize!=0 ? chosen+1e-20f : 1.0f) : (p.normalize!=0 ? chosen : total);
+  float scale=sigmoid ? p.scale : 1.0f;
+  for(uint k=0;k<p.active;k++) routes[p.active+k]=routes[p.active+k]/denominator*scale;
 }
 // One threadgroup computes GEMV_OUTPUTS outputs per SIMD group for one (row, rank) task.
 template<typename W>
@@ -77,13 +69,16 @@ kernel void expert_blocks(BUFFERS(ExpertLinearArgs), GROUP) {
   float sums[GEMV_OUTPUTS]={};
   for(uint chunk=lane;chunk<p.inputs/32;chunk+=32) {
     device const float4* a=reinterpret_cast<device const float4*>(input+chunk*32);
+    // Only formats that factor offsets out of the sum read it; the rest leave it unused.
+    float asum=0;
+    for(uint q=0;q<8;q++) asum+=(a[q].x+a[q].y)+(a[q].z+a[q].w);
+    float4 held[8];
+    if(Q::preload()) for(uint q=0;q<8;q++) held[q]=a[q];
     for(uint o=0;o<GEMV_OUTPUTS;o++) {
       if(column+o>=p.outputs) break;
-      float values[32];
-      Q::decode(bank+(id*p.outputs+column+o)*row_bytes, chunk, values);
-      float sum=sums[o];
-      for(uint q=0;q<8;q++) sum=accumulate4(sum,a[q],float4(values[4*q],values[4*q+1],values[4*q+2],values[4*q+3]));
-      sums[o]=sum;
+      device const uchar* weights=bank+(id*p.outputs+column+o)*row_bytes;
+      sums[o]=Q::preload() ? Q::accumulate(weights, chunk, held, asum, sums[o])
+                           : Q::accumulate(weights, chunk, a, asum, sums[o]);
     }
   }
   float scale=p.scaled!=0 ? z[id] : 1.0f;

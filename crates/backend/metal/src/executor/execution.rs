@@ -115,6 +115,8 @@ impl MetalBackend {
         autoreleasepool(|| {
             let command = self.gpu.queue.new_command_buffer().to_owned();
             let undo = self.begin_encoding(tasks)?;
+            self.timer
+                .begin_step(&self.gpu.device, step.role, tasks.len());
             let encoded = match self.encode_batch(&command, program, step, tasks) {
                 Ok(encoded) => encoded,
                 Err(error) => {
@@ -152,6 +154,7 @@ impl MetalBackend {
                 dispatches: encoded.dispatches,
                 done: false,
                 pending_cache: encoded.pending_cache,
+                device_timing: None,
             })
         })
     }

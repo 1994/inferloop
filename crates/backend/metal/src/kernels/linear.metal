@@ -29,9 +29,6 @@ struct F16Weights {
     return float4(*reinterpret_cast<device const half4*>(reinterpret_cast<device const half*>(data)+at));
   }
 };
-inline float accumulate4(float sum, float4 a, float4 b) {
-  return fma(a.w,b.w,fma(a.z,b.z,fma(a.y,b.y,fma(a.x,b.x,sum))));
-}
 template<typename W, uint R>
 kernel void linear_vector(BUFFERS(LinearArgs), GROUP) {
   uint per_group=sgs*GEMV_OUTPUTS, groups_per_block=(p.outputs+per_group-1)/per_group;
