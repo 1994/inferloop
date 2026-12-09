@@ -1,0 +1,44 @@
+# 低比特 GGUF 编码（IQ1/IQ2/IQ3、Q2_0、MXFP4、NVFP4）
+
+状态：方案（2026-12-08）。目标模型是 unsloth 的 Inkling-2-Mini UD-Q2_K_XL（`Mainline_Support/` 下的 mainline 布局，9.1 GB）。这是能放进 16 GB Mac（GPU 工作集约 10.7 GB）的最小一档；更高的档位 MLX 4bit 是 17.0 GB，Q4_K_M 是 17.5 GB，都放不下。
+
+## 1. 现状与缺口
+
+这个文件的张量名和已经支持的 ggml-org Q8_0 完全一致，差别只在编码和一组新张量：
+
+| 张量 | 编码 | 体积 | 现状 |
+|---|---|---|---|
+| `ffn_gate_up_exps` | IQ1_S（6 层）、IQ2_XXS（5）、IQ2_XS（2）、IQ2_S（11） | 4.5 GB | 加载器不认识 |
+| `ffn_down_exps` | Q2_0（ggml 类型 42，12 层）、NVFP4（40，11 层）、MXFP4（39，1 层） | 3.4 GB | 加载器归为 `Other` |
+| `ffn_*_exps.scale` | F32，每层 `[128]`，第 0–19 层 | 很小 | 没有对应语义 |
+| `attn_q`（3 层） | IQ3_XXS | 0.01 GB | 加载器不认识 |
+| 其余 | Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/F32/BF16 | 1.2 GB | 已支持 |
+
+`.scale` 的语义取自 mainline llama.cpp（`create_tensor` 给 `MUL_MAT_ID` 权重挂 `scale`，`ggml_mul_mat_ext` 用它乘输出）：专家 `e` 的投影输出乘 `scale[e]`，也就是原始 NVFP4 checkpoint 里每个专家的全局 scale。gate_up 的 scale 在 `SoftcapGlu` 之前，所以不能折进路由权重。
+
+## 2. 关键约束：低比特格式不能展开成"每值一个 code"
+
+平台层现在把 GGML block 解成每值一个 code 加每组一个 f32 factor（`decode_span`），CUDA 的 dense 投影再重排成 tiled 布局。IQ 系列是向量量化：8 个值共用一个 8–11 位的码本索引，再加符号位。展开成 8-bit code 加 f32 factor 后约 9 bits/值，这个模型会从 9.1 GB 变成 35 GB 以上。因此：
+
+- **专家权重保留原始 GGML block**，由 kernel 直接解码。CUDA 的专家 kernel 本来就读 raw GGML bank（`expert-ops` 已覆盖 Q8_0/K-quant/IQ4），Metal 的 `storage.metal` 也是按格式解原始 block。
+- **dense 投影**里出现的新格式只有 3 个 IQ3_XXS `attn_q`（0.01 GB），走现有"解码 → 8-bit code"的路径，膨胀可以接受。
+- 平台层的 `decode_span` 仍然要给每种新格式写一个分支：它是 CPU 参考和 dense 路径的唯一来源。
+
+## 3. 方案
+
+| 步骤 | 内容 | 验收 |
+|---|---|---|
+| L1 平台层 | `GroupedIntFormat` 增加 `Q2_0`、`Mxfp4`、`Nvfp4`、`Iq1S`、`Iq2Xxs`、`Iq2Xs`、`Iq2S`、`Iq3Xxs`，几何沿用"code + factor（+ bias）"模型（LUT 格式为 8-bit 有符号 code，IQ1_S 的 delta 用 bias 表示）；`decode_span` 各一个分支，码本表只在 `infer_format::gguf` 里定义一次；`GgufType` 认识类型 39/40/42；GGUF 的 `*.scale` 绑定为专家视图的输出 scale | 每种格式的解码与 `gguf-py`（llama.cpp 自带的 numpy 实现，独立参考）逐值一致；一个合成 tiny GGUF 包能加载 |
+| L2 IR 与 CPU 参考 | 专家投影支持每专家输出 scale（缺省为 1），CPU 参考按 `scale[e] * (W_e x)` 实现；覆盖门禁不变（不新增算子） | reference-ops 测试 |
+| L3 Metal | `storage.metal` 为每种格式加原始 block 解码（码本表作为 `constant` 数组，由 kernel-api 生成，避免手抄第二份）；专家 kernel 在输出上乘 scale；先保证正确，再按 profile 优化 IQ2 的 GEMV | tiny 包对照 CPU 参考；在 M4 上跑通 UD-Q2_K_XL，和 llama.cpp（Metal）比较输出与 TPOT |
+| L4 CUDA | `expert-ops` 增加这些格式的 raw bank 解码和输出 scale；PTX 重新生成，已有格式的 PTX 指令不变 | device 测试对照 CPU 参考；在 5090 上和 llama.cpp 比较 TPOT 与 top-1 一致率 |
+
+顺序：L1 → L2 → L3 → L4。L3 先于 L4，因为这次的目标平台是 Mac。
+
+## 4. 自审
+
+- **为什么不在加载时把低比特格式转成已支持的格式？** 转成 Q4_K 之类会让专家体积翻倍，16 GB Mac 放不下，正是这次要解决的问题；转成 8-bit 更大。
+- **为什么码本表要生成而不是手抄？** IQ1_S 的表有 2048 项、IQ2_S 有 1024 项。Rust 参考、MSL、CUDA 各抄一份，任何一处抄错都只会表现为"输出略差"，很难查。表只在 Rust 里定义一次，由 kernel-api 生成 MSL/CUDA 的 `constant` 数组；Rust 那份由 `gguf-py` 参考测试锁定。
+- **为什么 `.scale` 不折进 block 的 factor？** NVFP4 的 block scale 是 UE4M3，乘上任意系数后无法精确表示；IQ 的 f16 `d` 乘系数会多一次舍入。单独保留每专家 scale，和 mainline 语义一致，也和 HF NVFP4 的全局 scale 是同一个概念。
+- **质量**：专家只有约 2 bit，输出质量会明显下降。这一档用来验证能在 Mac 上跑通、测性能；准确性仍以 Q8_0/HF 为基准。
+- **被否决**：专家 offload 到 SSD（这次不需要，而且引擎里还没有分层 offload 的基础设施）；支持 unsloth 根目录下的 "looped layout" 文件（只有 Unsloth 自己的 llama.cpp 能读，mainline 布局的内容逐字节相同）。
