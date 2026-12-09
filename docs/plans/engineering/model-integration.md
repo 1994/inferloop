@@ -60,6 +60,7 @@
 | MI3 | **融合 pass**（即 [metal.md](metal.md) 的 G6）：把 CUDA capture 里的匹配器迁到 compiler，产出带组合语义的融合 IR 节点；后端注册了对应 kernel 就用融合版本，否则保持未融合。先迁通用模式（SiLU×Mul、Sigmoid×Mul 门控、Norm-Sigmoid-Mul），再迁 HC/MoE 专属模式 | CUDA 现有约 11 个匹配器；Metal | CUDA 的 dispatch 序列和 TPOT 不变；Metal 拿到融合后 dispatch 数下降 |
 | MI4 | **CUDA 参数走公共 ABI**（metal.md G10 的第一步）：CUDA capture 从 `NodeArgs` 取参数和形状，不再自己计算 | CUDA、Metal | 一个算子的 lowering 只有一份；CUDA 行为不变 |
 | MI5 | **接入工具**：一条命令完成"导入模型 → CPU 参考逐层对照 HF golden → 各后端逐层对照"（在已有的 `tools/fixtures/check-dataflow-graph.py` 上扩展） | 每个新模型 | 新模型出问题时，能直接定位到第一层出现偏差的算子 |
+| MI6 | **共享逐元素数学**：长尾算子的标量数学（激活、softcap、门控更新、头裁剪增益、短卷积组合等）写成一份可移植 device 函数头 `kernel-api/include/infer_math.h`，CUDA `.cu` 和 MSL 都 include；索引、归约和启动仍由各后端自己写 | Inkling 2 的 7 个长尾 kernel；以后新后端 | 两个后端的这些函数只有一份定义；CUDA PTX 指令不变；Metal golden 通过 |
 
 顺序：MI1 → MI2 → MI3 → MI4，MI5 可以并行。MI1 风险最低，并且后面每一步的进度都由它来度量。
 
@@ -77,6 +78,19 @@ MI2 审计（2026-12-07）——Metal 缺的 8 个算子能否用已有原语精
 结论：已有算子改写成组合，必须等 MI3 能把组合识别回 CUDA 的融合 kernel（例如 `SoftcapGlu`），否则 CUDA 会变慢。在此之前，让 Inkling 2 跑上 Metal，直接按 kernel ABI 补这 8 个 Metal kernel 更省事。组合优先目前只作为新模型的规则执行。
 
 MI3 进度（第一步）：融合模式定义在 `infer_ir::FusedRun`（`crates/foundation/ir/src/fusion.rs`），没有放在 compiler 里。原因有两个：kernel ABI（`infer-kernel-api`）要 lower 融合 run，而它不依赖 compiler；后端在 capture 时匹配的是自己绑定的图，包括派生出来的 prompt 图和 draft 图。融合 run 不是新的 `TensorOp`，它的语义就是被覆盖节点的组合，所以 CPU 参考和覆盖门禁都不受影响。识别规则（结构、形状一致、中间张量在 run 之后无读者、输入都来自 run 之前）只写一份；适用性（模式、缓冲区长度）留给后端判断。已迁移的模式是 `GatedProduct`（SiLU×Mul、Sigmoid×Mul）和 `SigmoidGatedNorm`（Norm-Sigmoid-Mul）。CUDA 的对应三个匹配器改为调用 `FusedRun::at`；Metal 新增 `gated_product` kernel，`gated_norm` 改为可选门控函数。实测（M4，Qwen3.5-2B，128 输入 / 128 输出）：每次 forward 少 30 个 dispatch（共 435 个节点）；C1 的 TPOT 从 43.81 降到 43.75 ms，C4 从 91.55 降到 91.41 ms，都在噪声内；两组 token 逐位一致。下一步迁移 HC 和 MoE 的专属模式，然后把 MI2 的组合改写（`Subtract`、`Softcap*`）接上来。
+
+MI6 方案（2026-12-08）。对照 CUDA `inkling_ops.cu` 和 Metal 的同名 kernel，同一个算子的数学已经各写各的，并且开始出现分歧：Metal 的 `gated_update` 用 `fma` 合并了乘加，违反 IR "每步运算后舍入" 的约定（CUDA 以 `--fmad=false` 编译，是逐步舍入的）；`head_clip` 对负位置的处理不同；`short_conv` 的除数 CUDA 写死、Metal 走参数。新后端照这个方式接入，每个算子都要再抄一遍、再分歧一次。
+
+- **范围**：只共享标量函数（输入输出都是 `float`，不碰指针和地址空间），由各后端 kernel 在自己的索引和归约里调用。热点 kernel（GEMV/GEMM、attention、MoE）不动，因为它们的性能取决于各平台的数据搬运和矩阵指令，没法共享。
+- **可移植层**：`infer_math.h` 用一个限定符宏（CUDA 为 `__device__ __forceinline__`，MSL 为 `inline`）和一组数学原语（`tanh`、`exp`、`log`、`sqrt`、`min`/`max`）把 CUDA C++ 和 MSL 的差别收在头部十几行里，函数体只写一份。新后端（比如 HIP、Vulkan GLSL 以外的 C++ 方言）只需要补这十几行。
+- **接入**：Metal 运行时编译，`shader_source` 把它拼在 `infer_abi.h` 之后（`infer_kernel_api::MATH_HEADER`）。CUDA 用 `nvcc -I` include；kernel 目录登记它为该 kernel 的输入，`provenance.json` 记录它的哈希，头文件改动后不重新生成 PTX 会被 `verify` 拦下。
+- **验收**：CUDA 改写后重新生成的 PTX 与原 PTX 指令一致（函数内联后表达式相同），因此没有性能风险，也不需要 A/B；Metal 的 `gated_update` 改为逐步舍入后，`inkling2-tiny` golden 和 device 测试通过，Qwen3.5-2B 的 TPOT 不受影响（它不用这些算子）。
+- **试点之后**：`hyper_ops.cu`、`expert_ops.cu`、`dense_gemv.cu` 里重复的 `sigmoid`/`silu` 等逐个迁入，每次都以 PTX 一致为判据；PTX 改变的迁移单独做 A/B。
+
+自审：
+- **为什么不用模板/宏生成整个 kernel？** 整 kernel 的差别主要在线程组织（warp 与 simdgroup、cluster、PDL、threadgroup 内存声明）和地址空间，抽象它等于写一个小 DSL，代价高、调试难。标量数学是两边真正重复且容易分歧的部分，共享它收益最高、风险最低。
+- **为什么放在 kernel-api？** 它已经拥有两边共用的 `infer_abi.h`，是 kernel 契约的所在层；放在任一后端里都会让另一个后端反向依赖。
+- **数值契约**：共享函数按 IR 的逐步舍入写，不用 `fma`；两边编译都关闭快速数学（CUDA `--fmad=false`，Metal `fastMathEnabled = false`）。
 
 ## 6. MLX 专项（Mac 优先格式）
 
