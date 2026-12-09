@@ -53,3 +53,10 @@ L3 性能第一轮（M4 16 GB，同一请求 3 次，128 token）：TPOT 66 → 
 - `moe_route` 改为每行一个 SIMD group，并行取最大值，选择顺序（值降序、id 升序）不变：每层 105 µs 降到几微秒。
 - 低比特格式的专家 GEMV 原先受 ALU 限制：每个 32 值 chunk 逐值查码本、逐值乘 scale，耗时几乎与字节数无关。现在每种格式提供向量化的 `accumulate`：每 8 个值读一次码本项，用 float4 点积，把 scale 和偏移（IQ1_S 的 delta、Q2_0 的 −1）提到求和之外（偏移项用 Σa）。微基准（16 个专家、激活 8 个，输入 2304/1152，输出 2304）：低比特格式快 8–41%；Q4_0/Q4_1/Q5_0/Q5_1 在 1152 输入下快 11–27%（激活放寄存器）；其余格式不变（±2%）。IQ4_NL/IQ4_XS 放寄存器反而慢约 10%，所以每种格式用 `preload()` 自己声明。
 - 剩余瓶颈：专家仍接近 ALU 上限（每 chunk 约 120 条指令）；dense Q6_K 投影约 60 GB/s；约 2000 个节点，小 kernel 的固定开销合计数毫秒；每步 host 编码约 2–4 ms，和 GPU 串行。
+
+第二轮（#402、#404）：
+- 完成唤醒：Metal 实现 SPI 的 `set_waker`，step 完成时立刻唤醒 runtime，不再等退避轮询。
+- 设备端 greedy：plain-greedy 任务在 GPU 上直接选出 token，只回读 token。
+- Q6_K 解码：一次读两个值，输出逐位不变。
+
+Inkling Q2 的 TPOT 降到约 51 ms（llama.cpp 54 ms）。剩下的瓶颈主要是约 2000 个小 kernel 的固定开销，这一项归入[架构 review](architecture-review.md) 的 AR1（融合 pass）。L4 之前先做 AR4（共用块格式解码）。
