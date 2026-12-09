@@ -1,7 +1,9 @@
 //! Opening GGUF files: adapter resolution and mmproj discovery.
-use super::support::{architecture, container, metadata, scratch, strings, with};
+use super::support::{
+    StoredTensor, architecture, container, container_with, metadata, scratch, strings, with,
+};
 use infer_core::ErrorCode;
-use infer_format::{Metadata, MetadataValue};
+use infer_format::{GgufType, Metadata, MetadataValue};
 use infer_models::gguf::{GgufArchitecture, GgufPackage, LayerPlan, MappedTensor, TensorSpec};
 use infer_models::{ModelRegistry, default_registry};
 use std::fs::{create_dir_all, write};
@@ -10,6 +12,10 @@ use std::os::unix::fs::symlink;
 /// A complete `dflash` draft declaration with no tensors: the smallest file every platform stage
 /// accepts, and an architecture that takes no mmproj.
 fn draft() -> Vec<u8> {
+    container(&draft_metadata())
+}
+
+fn draft_metadata() -> Metadata {
     let u = MetadataValue::U64;
     let key = |name: &str| format!("dflash.{name}");
     let mut entries: Vec<(String, MetadataValue)> = [
@@ -67,7 +73,7 @@ fn draft() -> Vec<u8> {
     for (name, value) in entries {
         file = with(&file, &name, Some(value));
     }
-    container(&file)
+    file
 }
 
 #[test]
@@ -83,6 +89,54 @@ fn a_file_opens_through_its_adapter() {
         config["dflash_config"]["target_layer_ids"],
         serde_json::json!([1, 4])
     );
+}
+
+/// `fc.weight` (dense F32, two rows of four) beside an output scale stored as `ty`.
+fn scaled_draft(scale: &str, ty: GgufType) -> Vec<u8> {
+    let floats = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let scale_payload = if ty == GgufType::F32 {
+        floats(&[0.5])
+    } else {
+        vec![0; 2]
+    };
+    container_with(
+        &draft_metadata(),
+        &[
+            StoredTensor {
+                name: "fc.weight",
+                dims: &[4, 2],
+                ty: GgufType::F32,
+                payload: floats(&[1.0; 8]),
+            },
+            StoredTensor {
+                name: scale,
+                dims: &[1],
+                ty,
+                payload: scale_payload,
+            },
+        ],
+    )
+}
+
+#[test]
+fn an_output_scale_maps_beside_the_weight_it_scales() {
+    let root = scratch();
+    let path = root.join("scaled.gguf");
+    write(&path, scaled_draft("fc.scale", GgufType::F32)).unwrap();
+    let package = GgufPackage::open(&path).unwrap();
+    let scale = &package.slots()["fc.weight.output_scale"];
+    assert_eq!(scale.source, "fc.scale");
+    assert_eq!(scale.dtype, GgufType::F32);
+    assert_eq!(scale.shape, [1]);
+
+    write(&path, scaled_draft("fc.scale", GgufType::F16)).unwrap();
+    let error = GgufPackage::open(&path).map(|_| ()).unwrap_err();
+    assert!(error.message.contains("must be F32"), "{error:?}");
+
+    // A `.scale` beside no weight is an ordinary tensor, which this adapter does not map.
+    write(&path, scaled_draft("other.scale", GgufType::F32)).unwrap();
+    let error = GgufPackage::open(&path).map(|_| ()).unwrap_err();
+    assert!(error.message.contains("unmapped"), "{error:?}");
 }
 
 #[test]

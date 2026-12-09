@@ -11,6 +11,8 @@ use super::{
 
 /// The bound slot of an expert projection's bank (after the activation and the routes).
 pub const EXPERT_BANK_SLOT: usize = 2;
+/// The slot a backend binds an expert bank's per-expert output scales to (`ExpertLinearArgs::scaled`).
+pub const EXPERT_SCALE_SLOT: usize = EXPERT_BANK_SLOT + 1;
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{
     FusedRun, GateActivation, RouteScoring, TensorNode, TensorOp, TensorSpec, TensorStorage,
@@ -299,6 +301,7 @@ impl NodeArgs {
                     experts: word(*experts)?,
                     active: word(*active)?,
                     routed: u32::from(*routed_input),
+                    scaled: 0,
                     encodings,
                 })
             }

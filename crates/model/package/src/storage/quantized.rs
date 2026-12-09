@@ -1,6 +1,6 @@
 //! Validated native storage bindings for mixed FP8/NVFP4 packages.
 use crate::constants::CONFIG_MAX_BYTES;
-use crate::storage::gguf::GgufPackage;
+use crate::storage::gguf::{GgufPackage, output_scale_slot};
 use crate::storage::mlx::MlxQuantization;
 use crate::storage::ple::PleHostTable;
 use crate::storage::source::TensorFiles;
@@ -114,6 +114,10 @@ pub enum DeviceWeight {
     GroupedInt {
         data: WeightSource,
         format: GroupedIntFormat,
+        /// One F32 the projection's output is multiplied by: the per-expert scale llama.cpp
+        /// stores beside banks quantized from NVFP4 checkpoints. Backends without the epilogue
+        /// must reject a weight that has one.
+        output_scale: Option<WeightSource>,
     },
     /// MLX affine codes packed little-endian in 32-bit words, with one scale and one bias per
     /// group of each row.
@@ -152,6 +156,15 @@ impl DeviceWeight {
             Self::MlxAffine { format, .. } => WeightEncoding::MlxAffine(*format),
             Self::Nvfp4Amax { .. } => WeightEncoding::Nvfp4Amax,
             Self::Mxfp8 { .. } => WeightEncoding::Mxfp8,
+        }
+    }
+
+    /// The F32 the projection's output is multiplied by, when the weight stores one.
+    #[must_use]
+    pub const fn output_scale(&self) -> Option<&WeightSource> {
+        match self {
+            Self::GroupedInt { output_scale, .. } => output_scale.as_ref(),
+            _ => None,
         }
     }
 
@@ -522,9 +535,13 @@ impl QuantizedPackage {
                 let offset = expert
                     .checked_mul(elements)
                     .ok_or_else(|| Error::invalid("GGUF expert offset overflow"))?;
-                gguf_view(package, &bank, offset, &spec.shape)?
+                let mut weight = gguf_view(package, &bank, offset, &spec.shape)?;
+                bind_output_scale(package, &bank, Some(expert), &mut weight)?;
+                weight
             } else {
-                gguf_weight(package, &source_name)?
+                let mut weight = gguf_weight(package, &source_name)?;
+                bind_output_scale(package, &source_name, None, &mut weight)?;
+                weight
             };
             weights.insert(slot.clone(), weight);
         }
@@ -1474,6 +1491,32 @@ fn gguf_view(
     Ok(weight)
 }
 
+/// Attach the output scale stored for `slot` to `weight`: element `expert` of a bank's per-expert
+/// scales. A dense weight with a scale, or a scaled weight that is not grouped-int, is refused.
+fn bind_output_scale(
+    package: &GgufPackage,
+    slot: &str,
+    expert: Option<usize>,
+    weight: &mut DeviceWeight,
+) -> Result<()> {
+    let scale_slot = output_scale_slot(slot);
+    if !package.slots().contains_key(&scale_slot) {
+        return Ok(());
+    }
+    let (Some(expert), DeviceWeight::GroupedInt { output_scale, .. }) = (expert, weight) else {
+        return Err(Error::unsupported(format!(
+            "{slot}: output scales are bound only for grouped-int expert banks"
+        )));
+    };
+    let DeviceWeight::Float { data } = gguf_weight(package, &scale_slot)? else {
+        return Err(Error::invalid(format!(
+            "{scale_slot}: output scales must be F32"
+        )));
+    };
+    *output_scale = Some(element_view(data, expert)?);
+    Ok(())
+}
+
 /// The device weight one canonical GGUF slot binds to.
 fn gguf_weight(package: &GgufPackage, name: &str) -> Result<DeviceWeight> {
     let source = package
@@ -1510,7 +1553,11 @@ fn gguf_weight(package: &GgufPackage, name: &str) -> Result<DeviceWeight> {
         view: None,
     };
     match (stored.grouped_int(), stored) {
-        (Some(format), _) => Ok(DeviceWeight::GroupedInt { data, format }),
+        (Some(format), _) => Ok(DeviceWeight::GroupedInt {
+            data,
+            format,
+            output_scale: None,
+        }),
         (
             None,
             infer_format::GgufType::F32

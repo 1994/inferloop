@@ -204,6 +204,8 @@ pub struct MetalBackend {
     weights: BTreeMap<TensorId, Buffer>,
     slots: BTreeMap<TensorId, usize>,
     weight_formats: BTreeMap<TensorId, StorageEncoding>,
+    /// Per-expert output scales by bank (its first expert), bound to scaled expert projections.
+    expert_scales: BTreeMap<TensorId, Buffer>,
     load_plan: WeightLoadPlan,
     forward_nodes: Vec<ForwardNode>,
     step_tables: pass::StepTables,

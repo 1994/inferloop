@@ -182,6 +182,12 @@ fn packed(
             )?)?,
             scales: runtime.upload(concatenated(package, parts.iter().map(scales))?)?,
         }),
+        DeviceWeight::GroupedInt {
+            output_scale: Some(_),
+            ..
+        } => Err(Error::unsupported(
+            "CUDA expert banks with per-expert output scales",
+        )),
         DeviceWeight::GroupedInt { format, .. } => match format {
             GroupedIntFormat::Q8_0
             | GroupedIntFormat::Q4K

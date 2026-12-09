@@ -19,6 +19,7 @@ pub use arch::{
     Block, GgufArchitecture, GgufProjector, LayerPlan, bool_array, common_block_field, count,
     token_id, trim_trailing_zeros, u64_array,
 };
+pub(crate) use package::output_scale_slot;
 pub use package::{GgufPackage, GgufSlot};
 pub use requirements::{PackageRequirements, encoding_for, gguf_requirements};
 pub use tensor::{ExpectedTensors, MappedTensor, TensorSpec, VisionTensor, is_float};

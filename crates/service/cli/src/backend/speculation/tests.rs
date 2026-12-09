@@ -106,6 +106,7 @@ fn automatic_mtp_drafts_for_grouped_int_targets() -> Result<()> {
         DeviceWeight::GroupedInt {
             data,
             format: GroupedIntFormat::Q4K,
+            output_scale: None,
         },
     );
     assert_eq!(resolve(SpeculativeTokens::Auto, None, &package), 2);

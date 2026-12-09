@@ -162,6 +162,7 @@ typedef struct ExpertLinearArgs {
   infer_u32 experts;
   infer_u32 active;
   infer_u32 routed;
+  infer_u32 scaled;
   infer_u32 encodings;
 } ExpertLinearArgs;
 typedef struct MoeCombineArgs {

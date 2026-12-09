@@ -293,9 +293,20 @@ impl ProjectionWeight {
         package: &mut QuantizedPackage,
         weight: &DeviceWeight,
     ) -> Result<Self> {
-        let DeviceWeight::GroupedInt { data, format } = weight else {
+        let DeviceWeight::GroupedInt {
+            data,
+            format,
+            output_scale,
+        } = weight
+        else {
             return Err(Error::invalid("grouped-int weight descriptor"));
         };
+        if output_scale.is_some() {
+            return Err(Error::unsupported(format!(
+                "{}: CUDA has no output-scale epilogue",
+                data.name
+            )));
+        }
         let shape = weight.shape();
         let [rows, columns] = shape.as_slice() else {
             return Err(Error::invalid("grouped-int weight must be a matrix"));

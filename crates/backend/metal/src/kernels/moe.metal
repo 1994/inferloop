@@ -59,9 +59,10 @@ kernel void expert_dense(BUFFERS(ExpertLinearArgs), GROUP) {
       if(column+o<p.outputs) sums[o]=accumulate4(sums[o],a,W::load(v,(id*p.outputs+column+o)*p.inputs+k));
     }
   }
+  float scale=p.scaled!=0 ? z[id] : 1.0f;
   for(uint o=0;o<GEMV_OUTPUTS;o++) {
     float sum=simd_sum(sums[o]);
-    if(lane==0 && column+o<p.outputs) out[task*p.outputs+column+o]=sum;
+    if(lane==0 && column+o<p.outputs) out[task*p.outputs+column+o]=p.scaled!=0 ? sum*scale : sum;
   }
 }
 template<typename Q>
@@ -85,9 +86,10 @@ kernel void expert_blocks(BUFFERS(ExpertLinearArgs), GROUP) {
       sums[o]=sum;
     }
   }
+  float scale=p.scaled!=0 ? z[id] : 1.0f;
   for(uint o=0;o<GEMV_OUTPUTS;o++) {
     float sum=simd_sum(sums[o]);
-    if(lane==0 && column+o<p.outputs) out[task*p.outputs+column+o]=sum;
+    if(lane==0 && column+o<p.outputs) out[task*p.outputs+column+o]=p.scaled!=0 ? sum*scale : sum;
   }
 }
 #define EXPERT_DENSE(NAME, TYPE) \
@@ -97,22 +99,8 @@ template [[host_name("expert_" NAME)]] kernel void expert_blocks<TYPE>(BUFFERS(E
 EXPERT_DENSE("f32", F32Weights)
 EXPERT_DENSE("bf16", Bf16Weights)
 EXPERT_DENSE("f16", F16Weights)
-EXPERT_BLOCKS("q4_0", Q4_0Blocks)
-EXPERT_BLOCKS("q4_1", Q4_1Blocks)
-EXPERT_BLOCKS("q5_0", Q5_0Blocks)
-EXPERT_BLOCKS("q5_1", Q5_1Blocks)
-EXPERT_BLOCKS("q8_0", Q8_0Blocks)
-EXPERT_BLOCKS("q4_k", Q4_KBlocks)
-EXPERT_BLOCKS("q5_k", Q5_KBlocks)
-EXPERT_BLOCKS("q6_k", Q6_KBlocks)
-EXPERT_BLOCKS("iq4_nl", IQ4_NLBlocks)
-EXPERT_BLOCKS("iq4_xs", IQ4_XSBlocks)
-EXPERT_BLOCKS("affine4g32", Affine4G32Blocks)
-EXPERT_BLOCKS("affine4g64", Affine4G64Blocks)
-EXPERT_BLOCKS("affine4g128", Affine4G128Blocks)
-EXPERT_BLOCKS("affine8g32", Affine8G32Blocks)
-EXPERT_BLOCKS("affine8g64", Affine8G64Blocks)
-EXPERT_BLOCKS("affine8g128", Affine8G128Blocks)
+#define EXPERT_FORMAT(NAME, TYPE, CODE) EXPERT_BLOCKS(NAME, TYPE)
+BLOCK_FORMATS(EXPERT_FORMAT)
 kernel void moe_combine(BUFFERS(MoeCombineArgs), THREAD) {
   if(t>=p.hidden*s.rows) return;
   uint row=t/p.hidden, i=t%p.hidden;

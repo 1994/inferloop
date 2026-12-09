@@ -11,8 +11,8 @@ use crate::device::{Bindings, Bound, Dispatch, Pipeline, RowTables};
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{FusedRun, GroupedIntFormat, OutputReadout, Pooling, TensorNode, TensorOp};
 use infer_kernel_api::abi::{
-    EXPERT_BANK_SLOT, ExpertLinearArgs, INPUT_SLOTS, LinearArgs, NodeArgs, PageGeometry, RowSpan,
-    ScaleConstArgs, StorageEncoding,
+    EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, ExpertLinearArgs, INPUT_SLOTS, LinearArgs, NodeArgs,
+    PageGeometry, RowSpan, ScaleConstArgs, StorageEncoding,
 };
 use metal::{Buffer, MTLResourceUsage, ResourceRef};
 use std::array::from_fn;
@@ -192,12 +192,18 @@ impl MetalBackend {
             .logits
             .is_some_and(|id| node.outputs.contains(&id))
             .then_some(HeadRow::Last);
-        let (inputs, storage) = self.bind(bound)?;
+        let (mut inputs, storage) = self.bind(bound)?;
         let outputs = self.outputs(&node.outputs);
-        let dispatches = self.dispatches(
-            NodeArgs::lower(node, &self.specs, &storage, pages)?,
-            &outputs,
-        )?;
+        let mut args = NodeArgs::lower(node, &self.specs, &storage, pages)?;
+        if let NodeArgs::ExpertLinear(expert) = &mut args
+            && let Some(scales) = bound
+                .get(EXPERT_BANK_SLOT)
+                .and_then(|bank| self.expert_scales.get(bank))
+        {
+            expert.scaled = 1;
+            inputs[EXPERT_SCALE_SLOT] = scales.clone();
+        }
+        let dispatches = self.dispatches(args, &outputs)?;
         Ok(ForwardNode {
             inputs,
             dispatches,

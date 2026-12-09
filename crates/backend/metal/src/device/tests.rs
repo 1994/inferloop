@@ -2,7 +2,10 @@ use super::*;
 use crate::constants::{GEMV_OUTPUTS, GEMV_SIMDGROUPS, SIMD_LANES};
 use infer_format::{dequantize, dequantize_affine, span_bytes, stored_type};
 use infer_ir::{AffineFormat, GROUPED_INT_SPAN};
-use infer_kernel_api::abi::{EmbeddingArgs, LinearArgs, MoeRouteArgs, RowInfo, StorageEncoding};
+use infer_kernel_api::abi::{
+    EXPERT_BANK_SLOT, EmbeddingArgs, ExpertLinearArgs, LinearArgs, MoeRouteArgs, RowInfo,
+    StorageEncoding,
+};
 use infer_reference_ops::reference_operation;
 use objc::rc::autoreleasepool;
 #[test]
@@ -218,6 +221,93 @@ fn grouped_gather(
     command.commit();
     command.wait_until_completed();
     MetalDevice::read_idle(&gathered, tokens.len() * width)
+}
+
+#[test]
+fn scaled_expert_banks_match_the_reference_decoder() -> Result<()> {
+    if Device::system_default().is_none() {
+        return Ok(());
+    }
+    autoreleasepool(|| {
+        let gpu = MetalDevice::open()?;
+        let (inputs, outputs, experts) = (512usize, 13usize, 3usize);
+        let x = values(inputs, 11)?;
+        let input = gpu.upload(&x)?;
+        // Rank 0 routes to expert 2 and rank 1 to expert 0; the weights do not enter projections.
+        let ids = [2usize, 0];
+        let routes = gpu.upload(&[2.0, 0.0, 0.7, 0.3])?;
+        let scales = [0.5f32, 2.0, -1.5];
+        let scale_buffer = gpu.upload(&scales)?;
+        let dummy = gpu.zeros(1)?;
+        for format in metal_formats() {
+            let blocks = grouped_blocks(format, experts * outputs, inputs)?;
+            let mut weights = vec![0.0f32; experts * outputs * inputs];
+            dequantize(stored_type(format), &blocks, &mut weights)?;
+            let bank = gpu.allocate_bytes(blocks.len() as u64)?;
+            MetalDevice::write_bytes_idle(&bank, 0, &blocks)?;
+            let mut encodings = [StorageEncoding::F32; 4];
+            encodings[EXPERT_BANK_SLOT] = StorageEncoding::Grouped(format);
+            let args = ExpertLinearArgs {
+                inputs: u32::try_from(inputs).map_err(|_| Error::invalid("inputs"))?,
+                outputs: u32::try_from(outputs).map_err(|_| Error::invalid("outputs"))?,
+                experts: u32::try_from(experts).map_err(|_| Error::invalid("experts"))?,
+                active: 2,
+                routed: 0,
+                scaled: 1,
+                encodings: StorageEncoding::pack(&encodings)?,
+            };
+            let per_group = usize::try_from(GEMV_SIMDGROUPS * GEMV_OUTPUTS)
+                .map_err(|_| Error::invalid("group"))?;
+            let groups = outputs.div_ceil(per_group) * ids.len();
+            let dispatch = Dispatch::grouped(
+                Pipeline::ExpertLinear(StorageEncoding::Grouped(format)),
+                &args.words(),
+                groups,
+                GEMV_SIMDGROUPS * SIMD_LANES,
+            )?;
+            let output = gpu.zeros(ids.len() * outputs)?;
+            let command = gpu.queue.new_command_buffer();
+            let encoder = command.new_compute_command_encoder();
+            gpu.encode(
+                encoder,
+                &dispatch,
+                &bindings(
+                    &[&input, &routes, &bank, &scale_buffer],
+                    &output,
+                    &dummy,
+                    &dummy,
+                ),
+                RowSpan {
+                    rows: 1,
+                    first_row: 0,
+                    runs: 1,
+                },
+            )?;
+            encoder.end_encoding();
+            command.commit();
+            command.wait_until_completed();
+            let actual = MetalDevice::read_idle(&output, ids.len() * outputs)?;
+            for (rank, expert) in ids.iter().enumerate() {
+                for column in 0..outputs {
+                    let row = &weights[(expert * outputs + column) * inputs..][..inputs];
+                    let terms = x
+                        .iter()
+                        .zip(row)
+                        .map(|(a, b)| f64::from(*a) * f64::from(*b));
+                    let expected = f64::from(scales[*expert]) * terms.clone().sum::<f64>();
+                    let bound =
+                        1e-5 * f64::from(scales[*expert].abs()) * terms.map(f64::abs).sum::<f64>();
+                    let got = f64::from(actual[rank * outputs + column]);
+                    assert!(
+                        (got - expected).abs() <= bound.max(1e-6),
+                        "{} expert {expert} column {column}: {got} vs {expected}",
+                        format.label()
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 #[test]
