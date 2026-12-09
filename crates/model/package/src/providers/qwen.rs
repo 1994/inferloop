@@ -186,9 +186,27 @@ struct TextConfig {
     /// Optional QSA sparse-attention token budget (`indexer_budget`).
     #[serde(default)]
     indexer_budget: Option<usize>,
+    /// Optional sparse-attention indexer query head count (`indexer_n_heads`).
+    #[serde(default)]
+    indexer_n_heads: Option<usize>,
+    /// Optional sparse-attention indexer key head count (`indexer_kv_heads`, defaults to 1).
+    #[serde(default)]
+    indexer_kv_heads: Option<usize>,
+    /// Optional sparse-attention indexer head dimension (`indexer_head_dim`).
+    #[serde(default)]
+    indexer_head_dim: Option<usize>,
+    /// Optional sparse-attention block compression ratio (`indexer_compress_ratio`).
+    #[serde(default)]
+    indexer_compress_ratio: Option<usize>,
+    /// Whether sparse-attention indexer Q and K projections are stored fused (`index_qk_proj`).
+    #[serde(default = "default_true")]
+    fused_indexer_qk: bool,
     /// Optional Engram / PLE n-gram embedding specification.
     #[serde(default)]
     ple: Option<PleNgram>,
+}
+const fn default_true() -> bool {
+    true
 }
 const fn default_sparse_step() -> usize {
     1
@@ -514,6 +532,26 @@ impl TextConfig {
         if layer_types.len() != self.num_hidden_layers {
             return Err(Error::invalid("layer_types must cover every layer"));
         }
+        let sparse_indexer = match (
+            self.indexer_n_heads,
+            self.indexer_head_dim,
+            self.indexer_compress_ratio,
+            self.indexer_budget,
+        ) {
+            (Some(query_heads), Some(head_dim), Some(compress_ratio), Some(budget)) => {
+                let indexer = infer_ir::SparseIndexer {
+                    query_heads,
+                    kv_heads: self.indexer_kv_heads.unwrap_or(1),
+                    head_dim,
+                    compress_ratio,
+                    budget,
+                    fused_qk: self.fused_indexer_qk,
+                };
+                indexer.validate()?;
+                Some(indexer)
+            }
+            _ => None,
+        };
         let mut mixers = Vec::with_capacity(self.num_hidden_layers);
         for kind in &layer_types {
             match kind.as_str() {
@@ -524,6 +562,7 @@ impl TextConfig {
                     sliding_window: None,
                     output_gate: self.attn_output_gate,
                     qk_norm: true,
+                    sparse_indexer,
                 }),
                 "linear_attention" if hybrid => mixers.push(Mixer::LinearAttention {
                     key_heads: self.linear_num_key_heads,

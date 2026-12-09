@@ -7,16 +7,24 @@ use super::{
     },
     attention_lowering::{Lowering, Mode, lower},
     batch::{BatchBuilder, States},
-    buffers::buffer,
+    buffers::{buffer, kv_cache},
     capture::{Capture, CaptureMode, error},
+    capture_sparse_attention::sparse_plan,
     narrow_kv::{NarrowCaches, NarrowState},
     slot_recurrent::row_buffer,
 };
-use crate::constants::KV_BLOCK_TOKENS;
-use infer_core::Result;
-use infer_cuda_kernels::contract::{DecodePlan, Recording, VerifyDecodeBuffers};
+use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
+use infer_core::{Result, TensorId};
+use infer_cuda_kernels::contract::{
+    AppendBuffers, Buffer, DecodePlan, KvCache, LanesAppendPlan, Recording, SparseAttentionBuffers,
+    VerifyDecodeBuffers,
+};
 use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{TensorNode, TensorOp};
+
+fn slice_buf(buf: Buffer<'_, f32>, slot: usize, stride: usize) -> Result<Buffer<'_, f32>> {
+    buf.slice(slot * stride..(slot + 1) * stride).map_err(error)
+}
 
 impl BatchBuilder<'_> {
     /// How this attention node lowers across `verify` candidates of each slot.
@@ -30,6 +38,7 @@ impl BatchBuilder<'_> {
             query_heads,
             head_dim,
             window,
+            sparse: None,
             ..
         } = node.op
         else {
@@ -60,6 +69,23 @@ impl BatchBuilder<'_> {
         (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
         verify: usize,
     ) -> Result<bool> {
+        if matches!(
+            node.op,
+            TensorOp::Attention {
+                sparse: Some(_),
+                ..
+            }
+        ) {
+            self.record_slot_verify_sparse_attention(
+                scope,
+                node,
+                arena,
+                (states, caches),
+                (metadata, metadata_owner),
+                verify,
+            )?;
+            return Ok(true);
+        }
         if self.slot_verify_lowering(node, caches, verify) == Some(Lowering::Grouped) {
             self.record_slot_verify_attention(
                 scope,
@@ -71,6 +97,177 @@ impl BatchBuilder<'_> {
             return Ok(true);
         }
         self.record_lanes_attention(scope, node, arena, caches, (metadata_owner, verify))
+    }
+
+    /// Batch all `verify` candidate lanes of each slot into one `sparse_attention` launch
+    /// (scoring all candidate lanes in parallel and attending with `verify * query_heads` CTAs).
+    fn record_slot_verify_sparse_attention(
+        &mut self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &mut ActivationArena,
+        (states, caches): (&mut [States], &mut [NarrowCaches]),
+        (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
+        verify: usize,
+    ) -> Result<()> {
+        let plan = sparse_plan(&node.op, 0, verify)?;
+        let kv_id = *node
+            .states
+            .first()
+            .ok_or_else(|| error("missing KV state binding"))?;
+        let sparse_id = *node
+            .states
+            .get(1)
+            .ok_or_else(|| error("missing sparse-index state binding"))?;
+        let slots = states.len();
+        if slots == 0 || metadata.len() != slots * verify {
+            return Err(error("sparse verify lane geometry"));
+        }
+        self.append_verify_sparse_kv(
+            scope,
+            node,
+            arena,
+            (states, caches),
+            (metadata, metadata_owner),
+            (kv_id, plan.kv_heads, verify),
+        )?;
+        let out_all = arena.activation(node.outputs[0]).map_err(error)?;
+        let query_all = arena.activation(node.inputs[0]).map_err(error)?;
+        let index_queries = arena.activation(node.inputs[3]).map_err(error)?;
+        let raw_index_keys = arena.activation(node.inputs[4]).map_err(error)?;
+        let k_norm_weight = match self.weights.constants.get(&node.inputs[5]) {
+            Some(c) => buffer(c)?,
+            None => arena.activation(node.inputs[5]).map_err(error)?,
+        };
+        let meta_all = buffer(metadata_owner)?;
+        let (selected_blocks, selected_counts) =
+            self.attention.sparse_scratch(verify, plan.top_blocks)?;
+        let strides = (
+            verify * plan.query_heads * plan.head_dim,
+            verify * plan.idx_heads * plan.idx_dim,
+            verify * plan.idx_dim,
+            verify * METADATA_FIELDS,
+        );
+        for slot in 0..slots {
+            let [k_raw_ring, k_pool] = states[slot]
+                .get(&sparse_id)
+                .ok_or_else(|| error("missing slot sparse-index state"))?
+                .as_slice()
+            else {
+                return Err(error("slot sparse-index state layout"));
+            };
+            let cache = self.slot_kv_cache(
+                &states[slot],
+                &caches[slot],
+                kv_id,
+                (plan.kv_heads, plan.head_dim),
+            )?;
+            let buffers = SparseAttentionBuffers {
+                out: slice_buf(out_all, slot, strides.0)?,
+                query: slice_buf(query_all, slot, strides.0)?,
+                cache,
+                q_idx: slice_buf(index_queries, slot, strides.1)?,
+                k_idx_raw: slice_buf(raw_index_keys, slot, strides.2)?,
+                k_norm_weight,
+                k_raw_ring: buffer(k_raw_ring.f32()?)?,
+                k_pool: buffer(k_pool.bf16()?)?,
+                selected_blocks: buffer(selected_blocks)?,
+                selected_counts: buffer(selected_counts)?,
+                metadata: meta_all
+                    .slice(slot * strides.3..(slot + 1) * strides.3)
+                    .map_err(error)?,
+                table: buffer(&self.tables[slot])?,
+            };
+            self.weights
+                .kernels
+                .hyper_connection
+                .sparse_attention(scope, plan, buffers)
+                .map_err(error)?;
+        }
+        Ok(())
+    }
+
+    fn slot_kv_cache<'a>(
+        &self,
+        slot_state: &'a States,
+        slot_cache: &'a NarrowCaches,
+        kv_id: TensorId,
+        (kv_heads, head_dim): (usize, usize),
+    ) -> Result<KvCache<'a>> {
+        if let Some(narrow) = slot_cache.get(&kv_id) {
+            return Ok(narrow.cache(self.weights.kv_scales[&kv_id]));
+        }
+        let kv_state = slot_state
+            .get(&kv_id)
+            .ok_or_else(|| error("missing slot F32 KV state"))?;
+        let [keys, values] = kv_state.as_slice() else {
+            return Err(error("slot F32 KV layout"));
+        };
+        kv_cache((keys, values), kv_heads, head_dim, [1.0, 1.0])
+    }
+
+    fn append_verify_sparse_kv(
+        &mut self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &mut ActivationArena,
+        (states, caches): (&mut [States], &mut [NarrowCaches]),
+        (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
+        (kv_id, kv_heads, verify): (TensorId, usize, usize),
+    ) -> Result<()> {
+        if let Some(table) = self.table_root
+            && let Some(scales) = self.weights.kv_scales.get(&kv_id).copied()
+            && let Some((first, rest)) = caches.split_first()
+            && let Some(shared) = first.get(&kv_id)
+            && rest.iter().all(|slot| {
+                slot.get(&kv_id)
+                    .is_some_and(|cache| cache.same_memory(shared))
+            })
+        {
+            let cache: KvCache<'_> = shared.cache(scales);
+            return self
+                .weights
+                .kernels
+                .attention
+                .append_lanes(
+                    scope,
+                    LanesAppendPlan {
+                        kv_heads,
+                        lanes: metadata.len(),
+                        per_lane: false,
+                        table_rows: table.rows,
+                        table_group: verify,
+                    },
+                    AppendBuffers {
+                        cache,
+                        keys: arena.activation(node.inputs[1]).map_err(error)?,
+                        values: arena.activation(node.inputs[2]).map_err(error)?,
+                        metadata: buffer(metadata_owner)?,
+                        table: table.buffer,
+                    },
+                )
+                .map_err(error);
+        }
+        for (lane, meta) in metadata.iter().enumerate() {
+            let slot = lane / verify;
+            Capture {
+                scope,
+                arena,
+                weights: self.weights,
+                nvfp4: self.nvfp4,
+                attention: self.attention,
+                states: &mut states[slot],
+                fp8_states: &mut caches[slot],
+                metadata: buffer(meta)?,
+                table: buffer(&self.tables[slot])?,
+                external: buffer(&self.lane_external[lane])?,
+                capacity: self.capacity,
+                fusion: &mut self.lane_fusion[lane],
+                mode: CaptureMode::Row(lane),
+            }
+            .record_attention_append(node)?;
+        }
+        Ok(())
     }
 
     /// Append all candidates before attending; per-lane metadata still enforces causality.
@@ -165,7 +362,7 @@ impl BatchBuilder<'_> {
         arena: &ActivationArena,
         caches: &[NarrowCaches],
         metadata_owner: &Allocation<i32>,
-        state: infer_core::TensorId,
+        state: TensorId,
     ) -> Result<usize> {
         // The pooled kernels read FP8 pages; other caches take one launch per slot.
         let shared = caches.first().is_some_and(|first| {

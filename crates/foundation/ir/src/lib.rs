@@ -17,8 +17,8 @@ mod tokens;
 mod topology;
 mod workload;
 pub use dataflow::{
-    BufferLifetime, DataflowGraph, LogScale, RelativeBias, RouteScoring, TensorNode, TensorOp,
-    TensorSpec, TensorStorage,
+    BufferLifetime, DataflowGraph, LogScale, RelativeBias, RouteScoring, SparseAttention,
+    TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
 pub use device_timing::{
     DeviceTimingConfig, DeviceTimingMode, DeviceTimingSample, OpClass, TimedGraph, TimedInterval,
@@ -47,8 +47,8 @@ pub use image::{
     ImagePatchLayout, ImageTransform,
 };
 pub use model::{
-    BackboneKind, FeedForward, Head, Mixer, ModelIr, PositionSpec, Rotary, StateKind,
-    StateRequirement, ValueHeadOrder,
+    BackboneKind, FeedForward, Head, Mixer, ModelIr, PositionSpec, Rotary, SparseIndexer,
+    StateKind, StateRequirement, ValueHeadOrder,
 };
 pub use multimodal::{
     MediaInput, MediaItem, MediaNode, MediaPixels, MediaPlan, MediaStage, Modality, MultimodalGraph,

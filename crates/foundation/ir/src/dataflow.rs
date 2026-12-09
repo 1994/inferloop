@@ -70,6 +70,11 @@ pub enum TensorOp {
         /// Explicit score scale; `None` uses `1 / sqrt(head_dim)`.
         #[serde(default)]
         scale: Option<f32>,
+        /// Optional block-pooled sparse indexer over causal KV blocks.
+        /// When set, the node takes three additional inputs (`indexer_q`, `indexer_k_raw`,
+        /// `indexer_k_norm_weight`) and a second state binding (`StateKind::SparseIndex`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sparse: Option<SparseAttention>,
     },
     Conv {
         channels: usize,
@@ -276,6 +281,29 @@ impl TensorOp {
 pub struct RelativeBias {
     pub rank: usize,
     pub extent: usize,
+}
+
+/// Block-pooled sparse indexer parameters carried on a [`TensorOp::Attention`] node.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SparseAttention {
+    /// Number of indexer query heads.
+    pub query_heads: usize,
+    /// Number of indexer key heads (1).
+    pub kv_heads: usize,
+    /// Width of each indexer query/key head.
+    pub head_dim: usize,
+    /// Tokens mean-pooled into one index block.
+    pub compress_ratio: usize,
+    /// Attended key-token budget before top-block selection engages.
+    pub budget: usize,
+    /// Rotary prefix dimension applied to pooled indexer keys (matches main attention `n_rot`).
+    pub rotary_dim: usize,
+    /// Rotary frequency base applied to pooled indexer keys.
+    pub rope_theta: f64,
+    /// `RMSNorm` epsilon applied to pooled indexer keys before rotation.
+    pub norm_epsilon: f32,
+    /// Additive `RMSNorm` gamma offset (`1.0` for zero-centered checkpoints, `0.0` when pre-folded).
+    pub norm_offset: f32,
 }
 
 /// Position-dependent gain `1 + alpha * ln(max((position + 1) / floor, 1))`.

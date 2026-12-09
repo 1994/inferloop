@@ -4,10 +4,11 @@ use crate::device::asynchronous::block_on;
 use crate::{
     device::CudaDevice,
     resident::{
-        DeviceProgram, attention_states,
+        DeviceProgram, SharedPagedKv, attention_states,
         narrow_kv::{KvLayout, KvState, NarrowCaches, NarrowState},
         shaped::{Shaped, StateTensor},
         slot_batch::SlotPool,
+        sparse_index_states,
     },
 };
 use infer_core::{Error, Result, TensorId};
@@ -25,6 +26,7 @@ type States = BTreeMap<TensorId, Vec<StateTensor>>;
 pub struct ProgramSnapshot {
     states: States,
     kv: BTreeSet<TensorId>,
+    sparse: BTreeMap<TensorId, usize>,
     fp8: NarrowCaches,
     /// The paged KV stays in the slot pool's pages, published in its ledger under the
     /// snapshot's tokens; only a slot-resident sequence of that pool can restore it.
@@ -59,18 +61,18 @@ impl ProgramSnapshot {
         let position = program.position();
         async move {
             let kv = attention_states(graph);
+            let sparse = sparse_index_states(graph);
             let mut states = BTreeMap::new();
             let mut bytes = 0_u64;
             for (id, tensors) in live_states {
                 let mut copies = Vec::with_capacity(tensors.len());
-                for tensor in tensors {
-                    let mut shape = tensor.dims().to_vec();
-                    if kv.contains(id) {
-                        if shape.len() != KV_CACHE_RANK || shape[1] < covered {
-                            return Err(Error::invariant("prefix KV shape"));
-                        }
-                        shape[1] = covered;
-                    }
+                for (index, tensor) in tensors.iter().enumerate() {
+                    let shape = snapshot_shape(
+                        tensor.dims(),
+                        kv.contains(id),
+                        (index == 1).then(|| sparse.get(id).copied()).flatten(),
+                        covered,
+                    )?;
                     let len = shape.iter().product::<usize>();
                     let copy = match tensor {
                         StateTensor::F32(_) => {
@@ -111,10 +113,16 @@ impl ProgramSnapshot {
             let mut copied = Ok(());
             'copies: {
                 for (id, copies) in &mut states {
-                    for (dst, src) in copies.iter().zip(&live_states[id]) {
-                        if let Err(error) =
-                            copy_state(device, dst, src, kv.contains(id), covered).await
-                        {
+                    let ratio = sparse.get(id).copied();
+                    for (index, (dst, src)) in copies.iter().zip(&live_states[id]).enumerate() {
+                        let rows = if kv.contains(id) {
+                            Some(covered)
+                        } else if index == 1 {
+                            ratio.map(|r| covered / r)
+                        } else {
+                            None
+                        };
+                        if let Err(error) = copy_state(device, dst, src, rows).await {
                             copied = Err(error);
                             break 'copies;
                         }
@@ -137,6 +145,7 @@ impl ProgramSnapshot {
             Ok(Self {
                 states,
                 kv,
+                sparse,
                 fp8,
                 pages: false,
                 position,
@@ -154,6 +163,7 @@ impl ProgramSnapshot {
         position: usize,
     ) -> Result<Self> {
         let kv = attention_states(graph);
+        let sparse = sparse_index_states(graph);
         let float = states
             .values()
             .flatten()
@@ -168,6 +178,7 @@ impl ProgramSnapshot {
         Ok(Self {
             states,
             kv,
+            sparse,
             fp8,
             pages: false,
             position,
@@ -246,8 +257,16 @@ impl ProgramSnapshot {
             if tensors.len() != cached.len() {
                 return Err(Error::invariant("prefix state arity"));
             }
-            for (dst, src) in tensors.iter().zip(cached) {
-                copy_state(device, dst, src, self.kv.contains(id), covered).await?;
+            let ratio = self.sparse.get(id).copied();
+            for (index, (dst, src)) in tensors.iter().zip(cached).enumerate() {
+                let rows = if self.kv.contains(id) {
+                    Some(covered)
+                } else if index == 1 {
+                    ratio.map(|r| covered / r)
+                } else {
+                    None
+                };
+                copy_state(device, dst, src, rows).await?;
             }
         }
         let live = program.fp8_states();
@@ -266,23 +285,49 @@ impl ProgramSnapshot {
     }
 }
 
+fn snapshot_shape(
+    dims: &[usize],
+    is_kv: bool,
+    sparse_ratio: Option<usize>,
+    covered: usize,
+) -> Result<Vec<usize>> {
+    let mut shape = dims.to_vec();
+    if is_kv {
+        if shape.len() != KV_CACHE_RANK || shape[1] < covered {
+            return Err(Error::invariant("prefix KV shape"));
+        }
+        shape[1] = covered;
+    } else if let Some(compress_ratio) = sparse_ratio {
+        let pooled = covered / compress_ratio;
+        if shape.len() != KV_CACHE_RANK || shape[1] < pooled {
+            return Err(Error::invariant("prefix sparse-index pool shape"));
+        }
+        shape[1] = pooled;
+    }
+    Ok(shape)
+}
+
 async fn copy_state(
     device: &CudaDevice,
     dst: &StateTensor,
     src: &StateTensor,
-    kv: bool,
-    covered: usize,
+    prefix_rows: Option<usize>,
 ) -> Result<()> {
-    if !kv {
+    let Some(rows) = prefix_rows else {
         if dst.dims() != src.dims() {
             return Err(Error::invariant("prefix recurrent shape"));
         }
         return dst.copy_from(device, src);
-    }
+    };
     if dst.dims().len() != KV_CACHE_RANK || src.dims().len() != KV_CACHE_RANK {
         return Err(Error::invariant("prefix KV stride mismatch"));
     }
-    if let Err(error) = dst.f32()?.copy_head_prefix(device, src.f32()?, covered) {
+    let result = match (dst, src) {
+        (StateTensor::F32(dst), StateTensor::F32(src)) => dst.copy_head_prefix(device, src, rows),
+        (StateTensor::Bf16(dst), StateTensor::Bf16(src)) => dst.copy_head_prefix(device, src, rows),
+        _ => Err(Error::invariant("prefix state storage mismatch")),
+    };
+    if let Err(error) = result {
         device.fence().await?;
         return Err(error);
     }
@@ -326,20 +371,21 @@ impl ProgramSnapshot {
     pub(super) fn to_host(
         &self,
         device: &CudaDevice,
-        published_kv: Option<&NarrowCaches>,
+        published_kv: Option<&SharedPagedKv>,
     ) -> Result<Option<HostProgramSnapshot>> {
-        let narrow_source = if self.pages {
-            let Some(kv) = published_kv else {
+        let (narrow_source, published_sparse) = if self.pages {
+            let Some((kv, sparse)) = published_kv else {
                 return Ok(None);
             };
-            kv
+            (kv, Some(sparse))
         } else {
-            &self.fp8
+            (&self.fp8, None)
         };
         let runtime = device.runtime();
         let mut states = BTreeMap::new();
+        let mut extra_sparse_bytes = 0_u64;
         for (id, tensors) in &self.states {
-            let mut host_tensors = Vec::with_capacity(tensors.len());
+            let mut host_tensors = Vec::with_capacity(tensors.len() + 1);
             for tensor in tensors {
                 let host = match tensor {
                     StateTensor::F32(shaped) => HostStateTensor::F32 {
@@ -352,6 +398,14 @@ impl ProgramSnapshot {
                     },
                 };
                 host_tensors.push(host);
+            }
+            if let Some(pool) = published_sparse.and_then(|map| map.get(id)) {
+                extra_sparse_bytes = extra_sparse_bytes.saturating_add(pool.bytes());
+                let shaped = pool.bf16()?;
+                host_tensors.push(HostStateTensor::Bf16 {
+                    data: runtime.read(shaped.memory())?,
+                    dims: shaped.dims().to_vec(),
+                });
             }
             states.insert(*id, host_tensors);
         }
@@ -374,13 +428,16 @@ impl ProgramSnapshot {
             fp8.insert(*id, host);
         }
         let bytes = if self.pages {
-            self.bytes.saturating_add(narrow_bytes)
+            self.bytes
+                .saturating_add(narrow_bytes)
+                .saturating_add(extra_sparse_bytes)
         } else {
             self.bytes
         };
         Ok(Some(HostProgramSnapshot {
             states,
             kv: self.kv.clone(),
+            sparse: self.sparse.clone(),
             fp8,
             position: self.position,
             bytes,
@@ -410,6 +467,7 @@ enum HostNarrowState {
 pub struct HostProgramSnapshot {
     states: BTreeMap<TensorId, Vec<HostStateTensor>>,
     kv: BTreeSet<TensorId>,
+    sparse: BTreeMap<TensorId, usize>,
     fp8: BTreeMap<TensorId, HostNarrowState>,
     position: usize,
     pub bytes: u64,
@@ -465,6 +523,7 @@ impl HostProgramSnapshot {
         Ok(ProgramSnapshot {
             states,
             kv: self.kv.clone(),
+            sparse: self.sparse.clone(),
             fp8,
             pages: false,
             position: self.position,

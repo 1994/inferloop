@@ -82,6 +82,15 @@ struct TextConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     indexer_budget: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    indexer_n_heads: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    indexer_kv_heads: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    indexer_head_dim: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    indexer_compress_ratio: Option<usize>,
+    fused_indexer_qk: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ple: Option<PleNgram>,
     tie_word_embeddings: bool,
     rope_parameters: RopeParameters,
@@ -254,10 +263,33 @@ fn parse_ple(text: &Metadata, backbone: usize) -> Result<Option<PleNgram>> {
     Ok(Some(ple))
 }
 
-fn has_compress_ratio(text: &Metadata) -> bool {
-    text.get("qwen4exp.attention.compress_ratios")
+fn uniform_compress_ratio(text: &Metadata) -> Result<Option<usize>> {
+    let Some(arr) = text
+        .get("qwen4exp.attention.compress_ratios")
         .and_then(MetadataValue::as_array)
-        .is_some_and(|arr| arr.iter().any(|v| v.as_u64().is_some_and(|r| r > 0)))
+    else {
+        return Ok(None);
+    };
+    let mut ratio: Option<usize> = None;
+    for v in arr {
+        let Some(r) = v.as_u64() else {
+            continue;
+        };
+        if r == 0 {
+            continue;
+        }
+        let r = usize::try_from(r)
+            .map_err(|_| Error::invalid("qwen4exp.attention.compress_ratios exceeds usize"))?;
+        if let Some(prev) = ratio
+            && prev != r
+        {
+            return Err(Error::unsupported(format!(
+                "sparse attention layers must share one compress_ratio, got {prev} and {r}"
+            )));
+        }
+        ratio = Some(r);
+    }
+    Ok(ratio)
 }
 
 impl GgufArchitecture for Qwen4Gguf {
@@ -295,11 +327,15 @@ impl GgufArchitecture for Qwen4Gguf {
         let fused_linear_projections = tensors
             .iter()
             .any(|t| t.name.ends_with(".attn_qkv_gate.weight"));
-        let indexer_budget = if has_compress_ratio(text) {
+        let indexer_compress_ratio = uniform_compress_ratio(text)?;
+        let indexer_budget = if indexer_compress_ratio.is_some() {
             optional_count(text, "qwen4exp.attention.indexer.top_k")?
         } else {
             None
         };
+        let indexer_n_heads = optional_count(text, "qwen4exp.attention.indexer.head_count")?;
+        let indexer_head_dim = optional_count(text, "qwen4exp.attention.indexer.key_length")?;
+        let indexer_kv_heads = indexer_n_heads.map(|_| 1);
         let ple = parse_ple(text, layers.backbone)?;
         let interval = optional_count(text, "qwen4exp.full_attention_interval")?
             .unwrap_or(DEFAULT_FULL_ATTENTION_INTERVAL);
@@ -343,6 +379,11 @@ impl GgufArchitecture for Qwen4Gguf {
                 fused_down_inject,
                 fused_linear_projections,
                 indexer_budget,
+                indexer_n_heads,
+                indexer_kv_heads,
+                indexer_head_dim,
+                indexer_compress_ratio,
+                fused_indexer_qk: false,
                 ple,
                 tie_word_embeddings: tied,
                 rope_parameters: RopeParameters {

@@ -1071,6 +1071,7 @@ impl BatchBuilder<'_> {
             query_heads,
             head_dim,
             window,
+            sparse: None,
             ..
         } = node.op
         else {

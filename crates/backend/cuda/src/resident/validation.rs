@@ -1,11 +1,12 @@
 use super::ProgramWeights;
 use super::moe;
 use super::recurrent_lowering::Recurrence;
-use crate::constants::MAX_HIDDEN_SIZE;
+use crate::constants::{KV_BLOCK_TOKENS, MAX_HIDDEN_SIZE};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     GATED_UPDATE_OPERANDS, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM,
-    MAX_PLE_CONV_HISTORY, MAX_UNIT_NORM_SOURCES, SHORT_CONV_TAPS,
+    MAX_PLE_CONV_HISTORY, MAX_UNIT_NORM_SOURCES, QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM,
+    QSA_MAX_TOP_BLOCKS, SHORT_CONV_TAPS,
 };
 use infer_ir::{DataflowGraph, RouteScoring, TensorNode, TensorOp, TensorStorage};
 use std::collections::BTreeMap;
@@ -15,8 +16,10 @@ use std::collections::BTreeSet;
 const GATED_NORM_INPUTS: usize = 3;
 /// Delta-rule mixer binds qkv, beta, alpha, log-decay and bias inputs.
 const DELTA_INPUTS: usize = 5;
-/// Attention binds query, key and value inputs, before any relative bias or sinks.
+/// Attention binds query, key and value inputs, before any relative bias, sinks or sparse inputs.
 const ATTENTION_INPUTS: usize = 3;
+/// Sparse-indexed attention appends `q_idx`, `k_raw` and `k_norm_weight` after Q/K/V.
+const SPARSE_ATTENTION_EXTRA_INPUTS: usize = 3;
 /// Biased attention keeps a head in one warp's registers.
 const WARP: usize = 32;
 /// Experts one block of the sigmoid routing kernel selects at once.
@@ -35,6 +38,21 @@ pub fn require_kernel_geometry(graph: &DataflowGraph) -> Result<()> {
 
 fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
     match *op {
+        TensorOp::Attention {
+            query_heads,
+            kv_heads,
+            head_dim,
+            sparse: Some(sparse),
+            bias,
+            sinks,
+            ..
+        } => check_sparse_attention_geometry(
+            query_heads,
+            kv_heads,
+            head_dim,
+            sparse,
+            bias.is_some() || sinks,
+        ),
         TensorOp::Attention {
             head_dim,
             bias,
@@ -167,10 +185,18 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
         }
         TensorOp::Conv { .. } | TensorOp::DilatedConv { .. } => (2, 1, 1),
         TensorOp::Delta { .. } => (DELTA_INPUTS, 1, 1),
-        TensorOp::Attention { bias, sinks, .. } => (
-            ATTENTION_INPUTS + usize::from(bias.is_some()) * 2 + usize::from(*sinks),
+        TensorOp::Attention {
+            bias,
+            sinks,
+            sparse,
+            ..
+        } => (
+            ATTENTION_INPUTS
+                + usize::from(bias.is_some()) * 2
+                + usize::from(*sinks)
+                + usize::from(sparse.is_some()) * SPARSE_ATTENTION_EXTRA_INPUTS,
             1,
-            1,
+            1 + usize::from(sparse.is_some()),
         ),
         TensorOp::ShortConv { dynamic_heads, .. } => {
             (2 + usize::from(dynamic_heads.is_some()), 1, 1)
@@ -242,7 +268,10 @@ pub(super) fn validate(graph: &DataflowGraph, weights: &ProgramWeights) -> Resul
             validate_norm(head_dim, input, output, epsilon, 0.0)?;
         }
         if let TensorOp::Attention {
-            kv_heads, head_dim, ..
+            kv_heads,
+            head_dim,
+            sparse,
+            ..
         } = node.op
         {
             let state = specs[&node.states[0]];
@@ -250,6 +279,12 @@ pub(super) fn validate(graph: &DataflowGraph, weights: &ProgramWeights) -> Resul
                 || kv_heads.checked_mul(head_dim) != state.shape.get(1).copied()
             {
                 return Err(Error::invalid("resident KV geometry"));
+            }
+            if let Some(sparse) = sparse {
+                let idx_state = specs[&node.states[1]];
+                if idx_state.shape != [sparse.compress_ratio, sparse.head_dim] {
+                    return Err(Error::invalid("resident sparse-index geometry"));
+                }
             }
         }
     }
@@ -288,6 +323,42 @@ fn validate_norm(
         || !offset.is_finite()
     {
         return Err(Error::invalid("resident normalization geometry"));
+    }
+    Ok(())
+}
+
+fn check_sparse_attention_geometry(
+    query_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    sparse: infer_ir::SparseAttention,
+    has_bias_or_sinks: bool,
+) -> Result<()> {
+    let top_blocks = sparse.budget / sparse.compress_ratio.max(1);
+    if has_bias_or_sinks
+        || kv_heads == 0
+        || !query_heads.is_multiple_of(kv_heads)
+        || !head_dim.is_power_of_two()
+        || head_dim > QSA_MAX_HEAD_DIM
+        || sparse.kv_heads != 1
+        || sparse.query_heads == 0
+        || sparse.head_dim == 0
+        || sparse.head_dim > QSA_MAX_IDX_DIM
+        || !sparse.head_dim.is_multiple_of(2)
+        || sparse.compress_ratio == 0
+        || !KV_BLOCK_TOKENS.is_multiple_of(sparse.compress_ratio)
+        || sparse.budget == 0
+        || !sparse.budget.is_multiple_of(sparse.compress_ratio)
+        || top_blocks == 0
+        || top_blocks > QSA_MAX_TOP_BLOCKS
+        || sparse.rotary_dim == 0
+        || sparse.rotary_dim > sparse.head_dim
+        || !sparse.rotary_dim.is_multiple_of(2)
+    {
+        return Err(Error::unsupported(format!(
+            "CUDA sparse attention requires head_dim <= {QSA_MAX_HEAD_DIM}, idx_dim <= {QSA_MAX_IDX_DIM}, \
+             top_blocks <= {QSA_MAX_TOP_BLOCKS}, single-head indexer K and compress_ratio dividing {KV_BLOCK_TOKENS}"
+        )));
     }
     Ok(())
 }

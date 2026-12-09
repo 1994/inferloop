@@ -44,6 +44,7 @@ fn omni_model(id: ModelId) -> ModelIr {
             sliding_window: None,
             output_gate: false,
             qk_norm: false,
+            sparse_indexer: None,
         }],
         feed_forward: FeedForward::Dense { intermediate: 8 },
         position: PositionSpec::Rotary(Rotary {

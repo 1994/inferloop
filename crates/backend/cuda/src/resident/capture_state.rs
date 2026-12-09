@@ -89,6 +89,11 @@ impl Capture<'_> {
             TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => {
                 return self.record_biased_attention(node, output, id);
             }
+            TensorOp::Attention {
+                sparse: Some(_), ..
+            } => {
+                return self.record_sparse_attention(node, output, id);
+            }
             _ => {}
         }
         if let Some(recurrence) = Recurrence::of(&node.op)? {

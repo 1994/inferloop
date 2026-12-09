@@ -30,6 +30,7 @@ use crate::{
     resident::{ProgramGeometry, ProgramWeights},
 };
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::QSA_RAW_RING_SLOTS;
 use infer_cuda_kernels::runtime::bf16;
 use infer_ir::TensorSpec;
 use infer_ir::{DataflowGraph, OutputReadout, StateKind, TensorOp, TensorStorage};
@@ -543,22 +544,29 @@ fn missing_prompt_scratch_bytes(
     Ok(bytes)
 }
 
-/// Bytes of one sequence's convolution and gated-delta states at their storage.
+/// Bytes of one sequence's fixed non-paged states: convolution, gated-delta, and sparse-index
+/// raw-key rings.
 fn recurrent_state_bytes(graph: &DataflowGraph, weights: &ProgramWeights) -> Result<u64> {
     graph
         .tensors
         .iter()
-        .filter(|spec| {
-            matches!(
-                spec.storage,
-                TensorStorage::State {
-                    kind: StateKind::Conv | StateKind::LinearAttention,
-                    ..
-                }
-            )
-        })
-        .try_fold(0, |bytes, spec| {
-            add(bytes, spec_state_bytes(spec, weights)?)
+        .try_fold(0, |bytes, spec| match spec.storage {
+            TensorStorage::State {
+                kind: StateKind::Conv | StateKind::LinearAttention,
+                ..
+            } => add(bytes, spec_state_bytes(spec, weights)?),
+            TensorStorage::State {
+                kind: StateKind::SparseIndex,
+                ..
+            } => {
+                let idx_dim = *spec
+                    .shape
+                    .get(1)
+                    .ok_or_else(|| Error::invalid("sparse-index state shape"))?
+                    as u64;
+                add(bytes, mul(mul(QSA_RAW_RING_SLOTS as u64, idx_dim)?, F32)?)
+            }
+            _ => Ok(bytes),
         })
 }
 
@@ -609,26 +617,51 @@ fn pool_storage(
     let lanes = width * verify;
     let recurrent = mul(recurrent_state_bytes(graph, weights)?, width as u64)?;
     let mut kv = 0;
+    let paged = !weights.kv_scales.is_empty();
+    let sparse_tokens = if paged { kv_tokens } else { width * capacity };
     for spec in &graph.tensors {
-        if !matches!(
-            spec.storage,
+        match spec.storage {
             TensorStorage::State {
                 kind: StateKind::AttentionKv,
                 ..
+            } => {
+                let columns = *spec
+                    .shape
+                    .get(1)
+                    .ok_or_else(|| Error::invalid("pooled KV shape"))?
+                    as u64;
+                let (tokens, size) = if weights.kv_scales.contains_key(&spec.id) {
+                    (kv_tokens, narrow_bytes(weights))
+                } else {
+                    (width * capacity, F32)
+                };
+                kv = add(kv, mul(columns, mul(tokens as u64, 2 * size)?)?)?;
             }
-        ) {
-            continue;
+            TensorStorage::State {
+                kind: StateKind::SparseIndex,
+                ..
+            } => {
+                let compress = *spec
+                    .shape
+                    .first()
+                    .ok_or_else(|| Error::invalid("pooled sparse-index shape"))?;
+                let idx_dim = *spec
+                    .shape
+                    .get(1)
+                    .ok_or_else(|| Error::invalid("pooled sparse-index shape"))?
+                    as u64;
+                if compress == 0 || !KV_BLOCK_TOKENS.is_multiple_of(compress) {
+                    return Err(Error::invalid("pooled sparse-index compress ratio"));
+                }
+                let blocks = sparse_tokens
+                    .div_ceil(KV_BLOCK_TOKENS)
+                    .checked_mul(KV_BLOCK_TOKENS / compress)
+                    .ok_or_else(|| Error::invalid("pooled sparse-index block overflow"))?
+                    as u64;
+                kv = add(kv, mul(mul(blocks, idx_dim)?, size_of::<bf16>() as u64)?)?;
+            }
+            _ => {}
         }
-        let columns = *spec
-            .shape
-            .get(1)
-            .ok_or_else(|| Error::invalid("pooled KV shape"))? as u64;
-        let (tokens, size) = if weights.kv_scales.contains_key(&spec.id) {
-            (kv_tokens, narrow_bytes(weights))
-        } else {
-            (width * capacity, F32)
-        };
-        kv = add(kv, mul(columns, mul(tokens as u64, 2 * size)?)?)?;
     }
     let arena = ActivationArena::required_bytes(graph, lanes)? as u64;
     let rollback = SlotPool::rollback_bytes(graph, weights, width, verify)?;
@@ -750,22 +783,48 @@ fn worker_storage_bytes(
         geometry,
         profile,
     )?;
-    // The worker reads and writes its pool's shared paged caches instead of owning KV.
-    let shared = graph
-        .tensors
-        .iter()
-        .filter(|spec| weights.kv_scales.contains_key(&spec.id))
-        .try_fold(0, |sum, spec| {
+    // The worker reads and writes its pool's shared paged caches instead of owning KV or
+    // sparse-index key pools.
+    let shared_kv = !weights.kv_scales.is_empty();
+    let shared = graph.tensors.iter().try_fold(0, |sum, spec| {
+        if weights.kv_scales.contains_key(&spec.id) {
             let columns = *spec
                 .shape
                 .get(1)
                 .ok_or_else(|| Error::invalid("shared worker KV shape"))?
                 as u64;
-            add(
+            return add(
                 sum,
                 mul(columns, 2 * capacity as u64 * narrow_bytes(weights))?,
+            );
+        }
+        if shared_kv
+            && matches!(
+                spec.storage,
+                TensorStorage::State {
+                    kind: StateKind::SparseIndex,
+                    ..
+                }
             )
-        })?;
+        {
+            let compress = *spec
+                .shape
+                .first()
+                .ok_or_else(|| Error::invalid("shared worker sparse shape"))?;
+            let idx_dim = *spec
+                .shape
+                .get(1)
+                .ok_or_else(|| Error::invalid("shared worker sparse shape"))?
+                as u64;
+            let blocks = capacity
+                .div_ceil(KV_BLOCK_TOKENS)
+                .checked_mul(KV_BLOCK_TOKENS / compress.max(1))
+                .ok_or_else(|| Error::invalid("shared worker sparse overflow"))?
+                as u64;
+            return add(sum, mul(mul(blocks, idx_dim)?, size_of::<bf16>() as u64)?);
+        }
+        Ok(sum)
+    })?;
     // Its attention staging spans only the positions those pages hold.
     let unreached = if shared > 0 {
         capacity.saturating_sub(kv_tokens)
@@ -787,31 +846,54 @@ const fn narrow_bytes(weights: &ProgramWeights) -> u64 {
     weights.kv_element.bytes() as u64
 }
 
-/// One KV block's bytes over the graph's attention states: `columns` per position, keys and
-/// values, at the narrow element's width where the program holds scales for the state.
+/// One KV block's bytes over the graph's attention and sparse-index states: `columns` per
+/// position (keys and values) plus `(KV_BLOCK_TOKENS / compress_ratio) * idx_dim` BF16 pooled
+/// index keys per sparse layer.
 pub fn kv_block_bytes(graph: &DataflowGraph, weights: &ProgramWeights) -> Result<u64> {
     let block = u64::try_from(KV_BLOCK_TOKENS).map_err(|_| Error::invalid("KV block size"))?;
     let mut bytes = 0;
     for spec in &graph.tensors {
-        if !matches!(
-            spec.storage,
+        match spec.storage {
             TensorStorage::State {
                 kind: StateKind::AttentionKv,
                 ..
+            } => {
+                let columns = *spec
+                    .shape
+                    .get(1)
+                    .ok_or_else(|| Error::invalid("KV shape"))?
+                    as u64;
+                let size = if weights.kv_scales.contains_key(&spec.id) {
+                    narrow_bytes(weights)
+                } else {
+                    F32
+                };
+                bytes = add(bytes, mul(mul(block, columns)?, 2 * size)?)?;
             }
-        ) {
-            continue;
+            TensorStorage::State {
+                kind: StateKind::SparseIndex,
+                ..
+            } => {
+                let compress = *spec
+                    .shape
+                    .first()
+                    .ok_or_else(|| Error::invalid("sparse-index shape"))?;
+                let idx_dim = *spec
+                    .shape
+                    .get(1)
+                    .ok_or_else(|| Error::invalid("sparse-index shape"))?
+                    as u64;
+                if compress == 0 || !KV_BLOCK_TOKENS.is_multiple_of(compress) {
+                    return Err(Error::invalid("sparse-index compress ratio"));
+                }
+                let pooled_per_page = (KV_BLOCK_TOKENS / compress) as u64;
+                bytes = add(
+                    bytes,
+                    mul(mul(pooled_per_page, idx_dim)?, size_of::<bf16>() as u64)?,
+                )?;
+            }
+            _ => {}
         }
-        let columns = *spec
-            .shape
-            .get(1)
-            .ok_or_else(|| Error::invalid("KV shape"))? as u64;
-        let size = if weights.kv_scales.contains_key(&spec.id) {
-            narrow_bytes(weights)
-        } else {
-            F32
-        };
-        bytes = add(bytes, mul(mul(block, columns)?, 2 * size)?)?;
     }
     Ok(bytes)
 }
@@ -855,8 +937,9 @@ fn program_price(
         u64::try_from(other_arenas).map_err(|_| Error::invalid("activation budget"))?,
     )?;
     for spec in &graph.tensors {
-        // KV is priced by pages below; other state is whole per sequence and per verify lane,
-        // each copy at the state's storage.
+        // KV and sparse-index key pools are priced by pages below; sparse raw-key rings are fixed
+        // per sequence (no verify rollback copies); recurrent state is whole per sequence and per
+        // verify lane.
         let amount = match spec.storage {
             TensorStorage::Activation
             | TensorStorage::Weight { .. }
@@ -864,6 +947,17 @@ fn program_price(
                 kind: StateKind::AttentionKv,
                 ..
             } => 0,
+            TensorStorage::State {
+                kind: StateKind::SparseIndex,
+                ..
+            } => {
+                let idx_dim = *spec
+                    .shape
+                    .get(1)
+                    .ok_or_else(|| Error::invalid("sparse-index shape"))?
+                    as u64;
+                mul(mul(QSA_RAW_RING_SLOTS as u64, idx_dim)?, F32)?
+            }
             TensorStorage::State { .. } => mul(spec_state_bytes(spec, weights)?, 1 + verify)?,
         };
         bytes = add(bytes, amount)?;
@@ -1009,6 +1103,7 @@ fn attention_scratch(graph: &DataflowGraph) -> Result<u64> {
             query_heads,
             kv_heads,
             head_dim,
+            sparse: None,
             ..
         } = node.op
             && shapes.insert((query_heads, head_dim))

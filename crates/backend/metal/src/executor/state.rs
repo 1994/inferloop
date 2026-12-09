@@ -126,6 +126,10 @@ impl MetalBackend {
                 kind: StateKind::LinearAttention,
                 ..
             } => Some(spec.elements()?),
+            TensorStorage::State {
+                kind: StateKind::SparseIndex,
+                ..
+            } => Some(1),
             _ => return Err(Error::unsupported("Metal state provider required")),
         };
         elements.ok_or_else(|| Error::invalid("Metal state shape overflow"))

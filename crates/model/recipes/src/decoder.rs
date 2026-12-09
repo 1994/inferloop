@@ -1,8 +1,8 @@
 use crate::ple;
 use infer_core::{Error, IdAllocator, Result, TensorId};
 use infer_ir::{
-    BackboneKind, DType, DataflowGraph, FeedForward, Head, Mixer, ModelIr, Rotary, StateKind,
-    TensorNode, TensorOp, TensorSpec, TensorStorage, ValueHeadOrder,
+    BackboneKind, DType, DataflowGraph, FeedForward, Head, Mixer, ModelIr, Rotary, SparseAttention,
+    SparseIndexer, StateKind, TensorNode, TensorOp, TensorSpec, TensorStorage, ValueHeadOrder,
 };
 use std::collections::BTreeMap;
 
@@ -13,6 +13,9 @@ pub(crate) struct Builder {
     /// Declared weight slots: a slot read again (a looped layer's next pass) binds the same tensor.
     slots: BTreeMap<String, (TensorId, Vec<usize>)>,
 }
+/// Extra inputs bound to sparse-indexed attention (`q_idx`, `k_raw`, `k_norm_weight`).
+const SPARSE_INDEX_INPUTS: usize = 3;
+
 impl Builder {
     pub(crate) fn new() -> Self {
         Self {
@@ -203,6 +206,7 @@ pub(crate) struct AttentionLayout {
     pub(crate) sliding_window: Option<usize>,
     pub(crate) output_gate: bool,
     pub(crate) qk_norm: bool,
+    pub(crate) sparse_indexer: Option<SparseIndexer>,
 }
 #[derive(Clone, Copy)]
 struct DeltaLayout {
@@ -213,6 +217,7 @@ struct DeltaLayout {
     conv_kernel: usize,
     value_order: ValueHeadOrder,
 }
+
 impl Builder {
     fn mixer(
         &mut self,
@@ -230,6 +235,7 @@ impl Builder {
                 sliding_window,
                 output_gate,
                 qk_norm,
+                sparse_indexer,
             } => self.attention(
                 norm,
                 prefix,
@@ -242,6 +248,7 @@ impl Builder {
                     sliding_window,
                     output_gate,
                     qk_norm,
+                    sparse_indexer,
                 },
             ),
             Mixer::LinearAttention {
@@ -386,6 +393,17 @@ impl Builder {
                 kind: StateKind::AttentionKv,
             },
         )?;
+        let mut inputs = vec![q, k, vocab_size];
+        let mut states = vec![state];
+        let sparse = if let Some(indexer) = layout.sparse_indexer {
+            let (idx_inputs, idx_state, sparse_op) =
+                self.sparse_indexer(norm, prefix, model, layer, indexer, rotary, rotary_dim)?;
+            inputs.extend(idx_inputs);
+            states.push(idx_state);
+            Some(sparse_op)
+        } else {
+            None
+        };
         let mut attention = self.node(
             TensorOp::Attention {
                 query_heads,
@@ -396,10 +414,11 @@ impl Builder {
                 sinks: false,
                 bidirectional: false,
                 scale: None,
+                sparse,
             },
-            vec![q, k, vocab_size],
+            inputs,
             &[qsize],
-            vec![state],
+            states,
         )?[0];
         if let Some(gate) = gate {
             let gate = self.one(TensorOp::Sigmoid, vec![gate], qsize)?;
@@ -411,6 +430,110 @@ impl Builder {
             qsize,
             model.hidden_size,
         )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the enclosing attention layer geometry without introducing a throwaway wrapper"
+    )]
+    fn sparse_indexer(
+        &mut self,
+        norm: TensorId,
+        prefix: &str,
+        model: &ModelIr,
+        layer: usize,
+        indexer: SparseIndexer,
+        rotary: &Rotary,
+        rotary_dim: usize,
+    ) -> Result<([TensorId; SPARSE_INDEX_INPUTS], TensorId, SparseAttention)> {
+        indexer.validate()?;
+        if rotary_dim > indexer.head_dim {
+            return Err(Error::invalid(
+                "sparse indexer rotary dimension exceeds indexer head dimension",
+            ));
+        }
+        let qsize = mul(indexer.query_heads, indexer.head_dim)?;
+        let ksize = mul(indexer.kv_heads, indexer.head_dim)?;
+        let idx_prefix = format!("{prefix}.self_attn.indexer");
+        let (q_raw, k_raw, q_norm_slot, k_norm_slot) = if indexer.fused_qk {
+            let total = qsize
+                .checked_add(ksize)
+                .ok_or_else(|| Error::invalid("sparse indexer projection overflow"))?;
+            let qk = self.linear(
+                norm,
+                format!("{idx_prefix}.index_qk_proj.weight"),
+                model.hidden_size,
+                total,
+            )?;
+            let split = self.node(
+                TensorOp::Split {
+                    widths: vec![qsize, ksize],
+                    heads: 1,
+                },
+                vec![qk],
+                &[qsize, ksize],
+                vec![],
+            )?;
+            (
+                split[0],
+                split[1],
+                format!("{idx_prefix}.q_layernorm.weight"),
+                format!("{idx_prefix}.k_layernorm.weight"),
+            )
+        } else {
+            let q = self.linear(
+                norm,
+                format!("{idx_prefix}.q_proj.weight"),
+                model.hidden_size,
+                qsize,
+            )?;
+            let k = self.linear(
+                norm,
+                format!("{idx_prefix}.k_proj.weight"),
+                model.hidden_size,
+                ksize,
+            )?;
+            (
+                q,
+                k,
+                format!("{idx_prefix}.q_norm.weight"),
+                format!("{idx_prefix}.k_norm.weight"),
+            )
+        };
+        let q_normed = self.norm(q_raw, q_norm_slot, qsize, indexer.head_dim, model)?;
+        let q_idx = self.one(
+            TensorOp::Rope {
+                heads: indexer.query_heads,
+                head_dim: indexer.head_dim,
+                rotary_dim,
+                theta: rotary.rope_theta,
+            },
+            vec![q_normed],
+            qsize,
+        )?;
+        let k_norm_weight = self.weight(k_norm_slot, vec![indexer.head_dim])?;
+        let state = self.tensor(
+            vec![indexer.compress_ratio, indexer.head_dim],
+            TensorStorage::State {
+                layer,
+                kind: StateKind::SparseIndex,
+            },
+        )?;
+        Ok((
+            [q_idx, k_raw, k_norm_weight],
+            state,
+            SparseAttention {
+                query_heads: indexer.query_heads,
+                kv_heads: indexer.kv_heads,
+                head_dim: indexer.head_dim,
+                compress_ratio: indexer.compress_ratio,
+                budget: indexer.budget,
+                rotary_dim,
+                rope_theta: rotary.rope_theta,
+                norm_epsilon: model.norm_epsilon,
+                norm_offset: model.norm_weight_offset,
+            },
+        ))
     }
     fn delta(
         &mut self,

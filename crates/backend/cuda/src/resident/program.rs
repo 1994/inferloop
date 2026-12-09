@@ -10,6 +10,7 @@ use crate::tuning::resident_gemm::ResidentTuningSession;
 use greedy::ProgramReadouts;
 use infer_cuda_kernels::contract::Kernels;
 use infer_cuda_kernels::contract::Owner;
+use infer_cuda_kernels::contract::QSA_RAW_RING_SLOTS;
 use infer_cuda_kernels::runtime::Graph;
 use infer_model_input::mrope::ROTARY_AXES;
 use std::collections::BTreeSet;
@@ -34,8 +35,8 @@ use super::token_readout;
 use super::validation;
 use crate::{
     constants::{
-        CONV_KERNEL_SIZE, CONV_STATE_TENSORS, KV_CACHE_RANK, MAX_HIDDEN_SIZE, METADATA_FIELDS, MIB,
-        PREFILL_LANES,
+        CONV_KERNEL_SIZE, CONV_STATE_TENSORS, KV_BLOCK_TOKENS, KV_CACHE_RANK, MAX_HIDDEN_SIZE,
+        METADATA_FIELDS, MIB, PREFILL_LANES,
     },
     device::{CudaDevice, device_error},
     mlp::ProjectionWeight,
@@ -53,6 +54,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 type SlotState = (batch::States, narrow_kv::NarrowCaches, Allocation<i32>);
+/// Shared paged KV caches and sparse-index key pools viewed by a slot pool's prompt worker.
+pub type SharedPagedKv = (narrow_kv::NarrowCaches, BTreeMap<TensorId, StateTensor>);
 
 /// Positions a program over `kv` can reach: its capacity, or fewer when the caches are a paged
 /// pool's shared pages, which no sequence outgrows ([`super::slot_batch::SlotPool::admits`]).
@@ -275,6 +278,7 @@ pub struct DeviceProgram {
     // and prefix caching reads them back for snapshots.
     states: batch::States,
     kv_states: BTreeSet<TensorId>,
+    sparse_states: BTreeMap<TensorId, usize>,
     fp8_states: narrow_kv::NarrowCaches,
     lane_external: Vec<Allocation<f32>>,
     // The allocation the external rows view, which a prompt burst views too.
@@ -732,16 +736,23 @@ impl DeviceProgram {
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         geometry: (usize, usize, usize),
-        kv: Option<narrow_kv::NarrowCaches>,
+        kv: Option<SharedPagedKv>,
         prompt_width: usize,
     ) -> Result<Self> {
-        // A paged pool's worker reads and writes the shared KV blocks of whichever sequence it
-        // runs, through a table it copies from that sequence; its recurrent state is its own.
+        // A paged pool's worker reads and writes the shared KV blocks and sparse key pools of
+        // whichever sequence it runs, through a table it copies from that sequence; its recurrent
+        // state and sparse raw-key ring are its own.
         let slot = match kv {
-            Some(kv) => {
+            Some((kv, shared_sparse)) => {
                 let capacity = capacity::padded(geometry.0)?;
                 Some((
-                    allocate_states(device, graph, capacity, weights)?,
+                    allocate_states_with_shared(
+                        device,
+                        graph,
+                        capacity,
+                        weights,
+                        Some(&shared_sparse),
+                    )?,
                     kv,
                     metadata::identity_table(device, capacity)?,
                 ))
@@ -771,6 +782,22 @@ impl DeviceProgram {
                 .ok_or_else(|| Error::invariant("program state copy source"))?;
             if from.len() != tensors.len() {
                 return Err(Error::invariant("program state copy layout"));
+            }
+            if let Some(&compress_ratio) = self.sparse_states.get(id) {
+                let ([dst_ring, dst_pool], [src_ring, src_pool]) =
+                    (tensors.as_slice(), from.as_slice())
+                else {
+                    return Err(Error::invariant("program sparse-index copy layout"));
+                };
+                copy_prefix(device, dst_ring, src_ring, None)?;
+                if !dst_pool.same_memory(src_pool) {
+                    dst_pool.bf16()?.copy_head_prefix(
+                        device,
+                        src_pool.bf16()?,
+                        rows / compress_ratio,
+                    )?;
+                }
+                continue;
             }
             // StateKind supplies the layout contract for unscaled KV as well as FP8.
             // Recurrent state moves whole; untouched KV tails are never read by attention.
@@ -848,16 +875,88 @@ impl DeviceProgram {
         device.runtime().zeros(hidden)
     }
 
+    #[expect(
+        clippy::type_complexity,
+        reason = "Private capture helper groups disjoint mutable workspaces during construction"
+    )]
+    fn capture_program_graphs(
+        (device, graph, weights, geometry, capacity, forward_captured): (
+            &CudaDevice,
+            &DataflowGraph,
+            &ProgramWeights,
+            ProgramGeometry,
+            usize,
+            bool,
+        ),
+        (nvfp4, delegated, attention): (
+            &mut nvfp4_gemm::Workspace,
+            &mut Support,
+            &mut attention_decode::Workspace,
+        ),
+        (states, fp8_states): (&mut batch::States, &mut narrow_kv::NarrowCaches),
+        (arena, metadata, external, table): (
+            &mut ActivationArena,
+            &Allocation<i32>,
+            &Allocation<f32>,
+            &Allocation<i32>,
+        ),
+        (fusion, lane_external_memory, lane_external, lane_fusion, media): (
+            &mut Option<FusionWorkspace>,
+            &Allocation<f32>,
+            &mut Vec<Allocation<f32>>,
+            &mut Vec<Option<FusionWorkspace>>,
+            &MediaFeatureStore,
+        ),
+    ) -> Result<batch::ProgramCaptures> {
+        batch::BatchBuilder {
+            device,
+            graph,
+            weights,
+            nvfp4,
+            delegated: Some(delegated),
+            attention,
+            states,
+            fp8_states,
+            external,
+            lane_external,
+            lane_external_owner: Some(lane_external_memory),
+            media_features: media.memory(),
+            lane_fusion,
+            tables: from_ref(table),
+            capacity,
+            width: weights.batch_width,
+            table_root: None,
+            lanes_attention: None,
+            burst: None,
+        }
+        .build_program(geometry, arena, metadata, fusion, forward_captured)
+    }
+
+    fn finalize_reset(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        states: &batch::States,
+    ) -> Result<(BTreeSet<TensorId>, BTreeMap<TensorId, usize>, Graph)> {
+        let kv_states = attention_states(graph);
+        let sparse_states = sparse_index_states(graph);
+        let sparse_ids: BTreeSet<_> = sparse_states.keys().copied().collect();
+        let reset_graph = reset::capture(device, states, &kv_states, &sparse_ids)?;
+        Ok((kv_states, sparse_states, reset_graph))
+    }
+
     fn constant_inputs(
         device: &CudaDevice,
         hidden: usize,
         capacity: usize,
+        slot_table: Option<Allocation<i32>>,
     ) -> Result<(Allocation<i32>, Allocation<f32>, Allocation<i32>)> {
         let metadata = device.runtime().zeros(METADATA_FIELDS * 2)?;
         load_rotary(device.tile(), metadata.buffer())?;
         let external = Self::zero_row(device, hidden)?;
-        // The program owns its cache, so its block table is the identity.
-        let table = metadata::identity_table(device, capacity)?;
+        let table = match slot_table {
+            Some(table) => table,
+            None => metadata::identity_table(device, capacity)?,
+        };
         Ok((metadata, external, table))
     }
 
@@ -891,13 +990,9 @@ impl DeviceProgram {
         let captured_graph = if forward_captured { graph } else { &empty };
         let mut attention = attention_decode::Workspace::new(device, captured_graph, capacity)?;
         let (nvfp4, delegated) = if forward_captured {
-            attention.prepare_mma(
-                device,
-                graph,
-                weights,
-                reach,
-                geometry.prompts.into_iter().max().unwrap_or(0),
-            )?;
+            let max_prompt = geometry.prompts.into_iter().max().unwrap_or(0);
+            attention.prepare_mma(device, graph, weights, reach, max_prompt)?;
+            attention.prepare_sparse(device, graph, max_prompt.max(1))?;
             prepare(device, graph, weights, &geometry.prompt_widths());
             let nvfp4 = nvfp4_gemm::Workspace::program(device, graph, weights, geometry)?;
             let mut delegated = Support::new(device);
@@ -957,47 +1052,38 @@ impl DeviceProgram {
             Self::program_workspaces(device, graph, weights, geometry, lengths, forward_captured)?;
         let (mut states, mut fp8_states, slot_table) =
             initial_state(device, graph, weights, capacity, slot)?;
-        let (metadata, external, identity) = Self::constant_inputs(device, hidden, capacity)?;
-        // A slot program addresses its slot's KV blocks through the slot's own table.
-        let table = slot_table.unwrap_or(identity);
+        let (metadata, external, table) =
+            Self::constant_inputs(device, hidden, capacity, slot_table)?;
         let mut fusion = FusionWorkspace::allocate(device, hidden, weights.fusion.is_some())?;
         let (lane_external_memory, mut lane_external, mut lane_fusion) =
             allocate_lane_fusion(device, hidden, weights, geometry)?;
         let media = MediaFeatureStore::allocate(device, graph, hidden, geometry)?;
-        let mut builder = batch::BatchBuilder {
-            device,
-            graph,
-            weights,
-            nvfp4: &mut nvfp4,
-            delegated: Some(&mut delegated),
-            attention: &mut attention,
-            states: &mut states,
-            fp8_states: &mut fp8_states,
-            external: &external,
-            lane_external: &mut lane_external,
-            lane_external_owner: Some(&lane_external_memory),
-            media_features: media.memory(),
-            lane_fusion: &mut lane_fusion,
-            tables: from_ref(&table),
-            capacity,
-            width: weights.batch_width,
-            table_root: None,
-            lanes_attention: None,
-            burst: None,
-        };
-        let captures = builder.build_program(
-            geometry,
-            &mut arena,
-            &metadata,
-            &mut fusion,
-            forward_captured,
+        let captures = Self::capture_program_graphs(
+            (device, graph, weights, geometry, capacity, forward_captured),
+            (&mut nvfp4, &mut delegated, &mut attention),
+            (&mut states, &mut fp8_states),
+            (&mut arena, &metadata, &external, &table),
+            (
+                &mut fusion,
+                &lane_external_memory,
+                &mut lane_external,
+                &mut lane_fusion,
+                &media,
+            ),
         )?;
-        // Forward captures finalize the resident state bindings before reset records them.
-        let reset_graph = reset::capture(device, &states, &attention_states(graph))?;
+        let (kv_states, sparse_states, reset_graph) = Self::finalize_reset(device, graph, &states)?;
         let reclaimable_bytes =
             Self::program_retained_bytes(graph, &states, &fp8_states, activation_bytes, &captures);
         let readouts =
             ProgramReadouts::new(device, &arena, graph, weights, vocabulary, forward_captured)?;
+        let uploads = ProgramUploads::new(
+            device,
+            external.len(),
+            lane_external_memory.len(),
+            weights.fusion.as_ref(),
+        )?;
+        let readbacks = Readbacks::pair(device, &readouts.hidden, &readouts.logits)?;
+        let prime_previous = Self::zero_row(device, hidden)?;
         Ok(Self {
             _weights: weights.owners(),
             forward_captured,
@@ -1012,22 +1098,18 @@ impl DeviceProgram {
             graph: captures.forward,
             greedy: readouts.greedy,
             token_readout: readouts.token_readout,
-            readbacks: Readbacks::pair(device, &readouts.hidden, &readouts.logits)?,
+            readbacks,
             prefill: captures.prefill,
             metadata,
-            uploads: ProgramUploads::new(
-                device,
-                external.len(),
-                lane_external_memory.len(),
-                weights.fusion.as_ref(),
-            )?,
+            uploads,
             external,
             lane_external,
             lane_external_memory,
             media,
-            prime_previous: Self::zero_row(device, hidden)?,
+            prime_previous,
             states,
-            kv_states: attention_states(graph),
+            kv_states,
+            sparse_states,
             fp8_states,
             lane_fusion,
             _fusion: fusion,
@@ -1882,12 +1964,18 @@ impl DeviceProgram {
     }
 }
 
+/// Shape and storage profile of one allocated resident state tensor.
+pub(super) struct StateTensorPlan {
+    pub shape: Vec<usize>,
+    pub profile: RecurrentProfile,
+}
+
 /// Allocation shapes shared by private and pooled state storage.
 pub(super) fn state_shapes(
     graph: &DataflowGraph,
     capacity: usize,
     weights: &ProgramWeights,
-) -> Result<Vec<(TensorId, Vec<Vec<usize>>)>> {
+) -> Result<Vec<(TensorId, Vec<StateTensorPlan>)>> {
     let mut plan = Vec::new();
     for spec in &graph.tensors {
         let TensorStorage::State { kind, .. } = &spec.storage else {
@@ -1896,14 +1984,25 @@ pub(super) fn state_shapes(
         if weights.kv_scales.contains_key(&spec.id) {
             continue;
         }
-        let shapes = match kind {
-            StateKind::Conv if spec.shape.len() == 2 && spec.shape[1] == CONV_KERNEL_SIZE => {
-                vec![vec![spec.shape[0]]; CONV_STATE_TENSORS]
-            }
+        let profile = spec_profile(spec, weights);
+        let tensors = match kind {
+            StateKind::Conv if spec.shape.len() == 2 && spec.shape[1] == CONV_KERNEL_SIZE => (0
+                ..CONV_STATE_TENSORS)
+                .map(|_| StateTensorPlan {
+                    shape: vec![spec.shape[0]],
+                    profile,
+                })
+                .collect(),
             StateKind::Conv if spec.shape.len() == 2 && spec.shape[1] > 1 => {
-                vec![vec![spec.shape[0] * (spec.shape[1] - 1)]]
+                vec![StateTensorPlan {
+                    shape: vec![spec.shape[0] * (spec.shape[1] - 1)],
+                    profile,
+                }]
             }
-            StateKind::LinearAttention => vec![spec.shape.clone()],
+            StateKind::LinearAttention => vec![StateTensorPlan {
+                shape: spec.shape.clone(),
+                profile,
+            }],
             // Head-major `[kv_heads, capacity, head_dim]` from the start, so every program
             // holding this state agrees on its layout whichever path recorded its attention.
             StateKind::AttentionKv if spec.shape.len() == 2 => {
@@ -1918,13 +2017,81 @@ pub(super) fn state_shapes(
                     })
                     .filter(|&(heads, dim)| heads.checked_mul(dim) == Some(spec.shape[1]))
                     .ok_or_else(|| Error::invalid("KV state without its attention geometry"))?;
-                vec![vec![kv_heads, capacity, head_dim]; 2]
+                vec![
+                    StateTensorPlan {
+                        shape: vec![kv_heads, capacity, head_dim],
+                        profile,
+                    },
+                    StateTensorPlan {
+                        shape: vec![kv_heads, capacity, head_dim],
+                        profile,
+                    },
+                ]
+            }
+            StateKind::SparseIndex if spec.shape.len() == 2 => {
+                let compress_ratio = spec.shape[0];
+                let idx_dim = spec.shape[1];
+                if compress_ratio == 0
+                    || !KV_BLOCK_TOKENS.is_multiple_of(compress_ratio)
+                    || idx_dim == 0
+                {
+                    return Err(Error::invalid("sparse-index state geometry"));
+                }
+                let blocks = capacity
+                    .div_ceil(KV_BLOCK_TOKENS)
+                    .checked_mul(KV_BLOCK_TOKENS / compress_ratio)
+                    .ok_or_else(|| Error::invalid("sparse-index block count overflow"))?;
+                vec![
+                    StateTensorPlan {
+                        shape: vec![QSA_RAW_RING_SLOTS, idx_dim],
+                        profile: RecurrentProfile::F32,
+                    },
+                    StateTensorPlan {
+                        shape: vec![1, blocks, idx_dim],
+                        profile: RecurrentProfile::Bf16,
+                    },
+                ]
             }
             _ => return Err(Error::unsupported("resident state recipe")),
         };
-        plan.push((spec.id, shapes));
+        plan.push((spec.id, tensors));
     }
     Ok(plan)
+}
+
+/// Allocate shared paged sparse-index key pools `[1, kv_pages * blocks_per_page, idx_dim]` (BF16).
+pub(super) fn allocate_sparse_pools(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    kv_pages: usize,
+) -> Result<BTreeMap<TensorId, StateTensor>> {
+    let mut pools = BTreeMap::new();
+    for spec in &graph.tensors {
+        let TensorStorage::State {
+            kind: StateKind::SparseIndex,
+            ..
+        } = spec.storage
+        else {
+            continue;
+        };
+        if spec.shape.len() != 2
+            || spec.shape[0] == 0
+            || !KV_BLOCK_TOKENS.is_multiple_of(spec.shape[0])
+            || spec.shape[1] == 0
+        {
+            return Err(Error::invalid("sparse-index state geometry"));
+        }
+        let blocks = kv_pages
+            .checked_mul(KV_BLOCK_TOKENS / spec.shape[0])
+            .ok_or_else(|| Error::invalid("shared sparse-index pool overflow"))?;
+        let pool = StateTensor::zeros(
+            device,
+            vec![1, blocks, spec.shape[1]],
+            RecurrentProfile::Bf16,
+        )?;
+        pools.insert(spec.id, pool);
+    }
+    Ok(pools)
 }
 
 pub fn allocate_states(
@@ -1933,17 +2100,31 @@ pub fn allocate_states(
     capacity: usize,
     weights: &ProgramWeights,
 ) -> Result<batch::States> {
+    allocate_states_with_shared(device, graph, capacity, weights, None)
+}
+
+fn allocate_states_with_shared(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    capacity: usize,
+    weights: &ProgramWeights,
+    shared_sparse: Option<&BTreeMap<TensorId, StateTensor>>,
+) -> Result<batch::States> {
     let plan = state_shapes(graph, capacity, weights)?;
     let mut total = 0u64;
     let budget = device
         .allocatable_memory_bytes()?
         .saturating_sub(device.profile()?.device_headroom_bytes());
-    for (id, shapes) in &plan {
-        let profile = state_profile(graph, *id, weights);
-        for shape in shapes {
-            let bytes = shape
+    for (id, tensors) in &plan {
+        let shared = shared_sparse.is_some_and(|map| map.contains_key(id));
+        for (index, item) in tensors.iter().enumerate() {
+            if shared && index == 1 {
+                continue;
+            }
+            let bytes = item
+                .shape
                 .iter()
-                .try_fold(profile.element_bytes(), |a, b| a.checked_mul(*b))
+                .try_fold(item.profile.element_bytes(), |a, b| a.checked_mul(*b))
                 .ok_or_else(|| Error::invalid("state overflow"))?;
             total = total
                 .checked_add(bytes as u64)
@@ -1962,32 +2143,24 @@ pub fn allocate_states(
         }
     }
     let mut states = BTreeMap::new();
-    for (id, shapes) in plan {
-        let profile = state_profile(graph, id, weights);
-        let tensors = shapes
-            .into_iter()
-            .map(|shape| StateTensor::zeros(device, shape, profile))
-            .collect::<Result<Vec<_>>>()?;
-        states.insert(id, tensors);
+    for (id, tensors) in plan {
+        let shared_pool = shared_sparse.and_then(|map| map.get(&id));
+        let mut allocated = Vec::with_capacity(tensors.len());
+        for (index, item) in tensors.into_iter().enumerate() {
+            if let Some(pool) = shared_pool
+                && index == 1
+            {
+                allocated.push(pool.clone());
+            } else {
+                allocated.push(StateTensor::zeros(device, item.shape, item.profile)?);
+            }
+        }
+        states.insert(id, allocated);
     }
     Ok(states)
 }
 
-/// The storage of state `id`: the program's recurrent profile for a gated-delta state, F32 for
-/// every other.
-pub(super) fn state_profile(
-    graph: &DataflowGraph,
-    id: TensorId,
-    weights: &ProgramWeights,
-) -> RecurrentProfile {
-    graph
-        .tensors
-        .iter()
-        .find(|spec| spec.id == id)
-        .map_or(RecurrentProfile::F32, |spec| spec_profile(spec, weights))
-}
-
-/// The storage of `spec`'s state, as [`state_profile`] chooses it.
+/// The storage of `spec`'s state.
 pub const fn spec_profile(spec: &TensorSpec, weights: &ProgramWeights) -> RecurrentProfile {
     match spec.storage {
         TensorStorage::State {
@@ -2109,6 +2282,25 @@ pub fn attention_states(graph: &DataflowGraph) -> BTreeSet<TensorId> {
                 }
             )
             .then_some(spec.id)
+        })
+        .collect()
+}
+
+/// The graph's sparse-index state tensors mapped to their `compress_ratio`.
+pub fn sparse_index_states(graph: &DataflowGraph) -> BTreeMap<TensorId, usize> {
+    graph
+        .tensors
+        .iter()
+        .filter_map(|spec| {
+            matches!(
+                spec.storage,
+                TensorStorage::State {
+                    kind: StateKind::SparseIndex,
+                    ..
+                }
+            )
+            .then(|| spec.shape.first().copied().map(|ratio| (spec.id, ratio)))
+            .flatten()
         })
         .collect()
 }

@@ -23,6 +23,7 @@ fn model(layers: usize) -> ModelIr {
                 sliding_window: None,
                 output_gate: false,
                 qk_norm: false,
+                sparse_indexer: None,
             };
             layers
         ],

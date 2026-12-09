@@ -140,6 +140,7 @@ fn blueprints(
             kv_heads,
             head_dim,
             window,
+            sparse: None,
             ..
         } = node.op
         else {

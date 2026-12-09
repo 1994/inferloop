@@ -95,6 +95,7 @@ fn hf_import_and_lowering_match_embeddinggemma2_geometry() {
             sliding_window: Some(512),
             output_gate: false,
             qk_norm: true,
+            sparse_indexer: None,
         }
     );
     assert_eq!(
@@ -106,6 +107,7 @@ fn hf_import_and_lowering_match_embeddinggemma2_geometry() {
             sliding_window: None,
             output_gate: false,
             qk_norm: true,
+            sparse_indexer: None,
         }
     );
     let Some(Topology::PleEncoder(topo)) = &model.topology else {
@@ -280,6 +282,7 @@ fn gguf_config_and_tensor_mapping_halve_bidirectional_window() {
             sliding_window: Some(512),
             output_gate: false,
             qk_norm: true,
+            sparse_indexer: None,
         }
     );
 

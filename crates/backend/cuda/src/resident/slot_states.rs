@@ -21,6 +21,8 @@ pub(super) struct SlotStates {
     lanes: Vec<States>,
     pub(super) roots: States,
     families: BTreeMap<TensorId, Vec<Family>>,
+    /// Shared paged sparse-index key pools appended as tensor `[1]` of each slot's sparse state.
+    shared_sparse: BTreeMap<TensorId, StateTensor>,
 }
 
 /// One pooled state tensor: `width` concatenated lanes of `lane` shape, viewed whole as `root`.
@@ -42,15 +44,21 @@ impl SlotStates {
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         geometry: (usize, usize),
+        shared_sparse: Option<&BTreeMap<TensorId, StateTensor>>,
         budget: u64,
     ) -> Result<Self> {
         let (width, capacity) = geometry;
         let plan = program::state_shapes(graph, capacity, weights)?;
         let mut bytes = 0_u64;
-        for (id, shapes) in &plan {
-            let element = program::state_profile(graph, *id, weights).element_bytes();
-            for shape in shapes {
-                let elements = shape
+        for (id, tensors) in &plan {
+            let shared = shared_sparse.is_some_and(|map| map.contains_key(id));
+            for (index, item) in tensors.iter().enumerate() {
+                if shared && index == 1 {
+                    continue;
+                }
+                let element = item.profile.element_bytes();
+                let elements = item
+                    .shape
                     .iter()
                     .try_fold(width, |n, &dim| n.checked_mul(dim))
                     .ok_or_else(|| Error::invalid("pooled state overflow"))?;
@@ -73,14 +81,24 @@ impl SlotStates {
             lanes: (0..width).map(|_| States::new()).collect(),
             roots: States::new(),
             families: BTreeMap::new(),
+            shared_sparse: shared_sparse.cloned().unwrap_or_default(),
         };
-        for (id, shapes) in plan {
-            let profile = program::state_profile(graph, id, weights);
+        for (id, tensors) in plan {
+            let shared_pool = result.shared_sparse.get(&id).cloned();
             let mut owners = Vec::new();
             let mut families = Vec::new();
-            for shape in shapes {
+            for (index, item) in tensors.into_iter().enumerate() {
+                if let Some(pool) = &shared_pool
+                    && index == 1
+                {
+                    for lane in &mut result.lanes {
+                        lane.entry(id).or_default().push(pool.clone());
+                    }
+                    continue;
+                }
+                let shape = item.shape;
                 let size = shape.iter().product::<usize>();
-                let memory = StateTensor::zeros(device, vec![width * size], profile)?;
+                let memory = StateTensor::zeros(device, vec![width * size], item.profile)?;
                 for (slot, lane) in result.lanes.iter_mut().enumerate() {
                     lane.entry(id)
                         .or_default()
@@ -149,6 +167,9 @@ impl SlotStates {
                         .memory
                         .view(slot * size..(slot + 1) * size, family.lane.clone())?,
                 );
+            }
+            if let Some(pool) = self.shared_sparse.get(id) {
+                views.push(pool.clone());
             }
             lane.insert(*id, views);
         }

@@ -134,6 +134,7 @@ fn mixer(text: &TextConfig, layer: usize) -> Mixer {
             sliding_window: Some(text.sliding_window_size),
             output_gate: true,
             qk_norm: false,
+            sparse_indexer: None,
         }
     } else {
         Mixer::Attention {
@@ -143,6 +144,7 @@ fn mixer(text: &TextConfig, layer: usize) -> Mixer {
             sliding_window: None,
             output_gate: true,
             qk_norm: false,
+            sparse_indexer: None,
         }
     }
 }

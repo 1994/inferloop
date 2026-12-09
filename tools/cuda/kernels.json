@@ -479,7 +479,12 @@
         "ple_gather_f32",
         "ple_gather_fp8",
         "ple_gather_iq4_nl",
-        "ple_gather_q8_0"
+        "ple_gather_q8_0",
+        "qsa_attend_f16",
+        "qsa_attend_f32",
+        "qsa_attend_fp8",
+        "qsa_score_topk",
+        "qsa_update_kpool"
       ],
       "profile": "canonical-f32",
       "rebuild_scope": "complete-ptx",
@@ -491,7 +496,8 @@
         "--ftz=false",
         "--prec-div=true",
         "--prec-sqrt=true"
-      ]
+      ],
+      "source_sha256": "8aa1864c833cd18cb0c64ef9d7207b85049dfe778f48bde5e7c87697fbf18c4d"
     },
     {
       "name": "hyper-ops-portable",
@@ -523,7 +529,12 @@
         "ple_gather_f32",
         "ple_gather_fp8",
         "ple_gather_iq4_nl",
-        "ple_gather_q8_0"
+        "ple_gather_q8_0",
+        "qsa_attend_f16",
+        "qsa_attend_f32",
+        "qsa_attend_fp8",
+        "qsa_score_topk",
+        "qsa_update_kpool"
       ],
       "profile": "canonical-f32",
       "rebuild_scope": "complete-ptx",
@@ -535,7 +546,8 @@
         "--ftz=false",
         "--prec-div=true",
         "--prec-sqrt=true"
-      ]
+      ],
+      "source_sha256": "8aa1864c833cd18cb0c64ef9d7207b85049dfe778f48bde5e7c87697fbf18c4d"
     },
     {
       "name": "dense-gemv",

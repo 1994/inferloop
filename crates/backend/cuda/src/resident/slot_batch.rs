@@ -35,7 +35,7 @@ use crate::loading::kv_block_bytes;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_cuda_kernels::contract::{KvElement, Owner, VERIFY_LANES, Width};
 use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::{DType, Element};
+use infer_cuda_kernels::runtime::{DType, Element, bf16};
 use infer_cuda_kernels::runtime::{Staging, Transfers};
 use infer_ir::KvCacheInspection;
 use infer_ir::{DataflowGraph, StateKind, TensorStorage};
@@ -43,6 +43,7 @@ use infer_state::blocks::BlockLease;
 use infer_state::kv::{KvCacheConfig, KvPages, KvPrefix};
 #[cfg(test)]
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::iter::successors;
 
 /// Widest plain-decode rung; above it the full-width graph's batched state kernels win.
@@ -224,6 +225,13 @@ type LaneInputs = (
     Vec<Option<program::FusionWorkspace>>,
 );
 type SlotStorage = (SlotStates, Fp8Slots, Tables);
+type PoolGraphs = (
+    Option<SlotDecodeGraph>,
+    Option<SlotVerifyGraph>,
+    Vec<SlotDecodeGraph>,
+    Vec<SlotVerifyGraph>,
+    Vec<States>,
+);
 /// Each slot's FP8 KV caches and the allocations they view.
 type Fp8Slots = Vec<NarrowCaches>;
 /// Each slot's block table row and the allocation they share, the whole `[slots, blocks]` table.
@@ -252,6 +260,7 @@ impl Tables {
 enum SlotCopy {
     Kv,
     KvNarrow,
+    SparseIndex { compress_ratio: usize },
     Whole,
 }
 
@@ -269,12 +278,64 @@ fn copy_plan(graph: &DataflowGraph, weights: &ProgramWeights) -> Result<Vec<(Ten
         let copy = match (kind, narrow) {
             (StateKind::AttentionKv, false) if spec.shape.len() == 2 => SlotCopy::Kv,
             (StateKind::AttentionKv, true) if spec.shape.len() == 2 => SlotCopy::KvNarrow,
+            (StateKind::SparseIndex, false)
+                if spec.shape.len() == 2
+                    && spec.shape[0] > 0
+                    && KV_BLOCK_TOKENS.is_multiple_of(spec.shape[0]) =>
+            {
+                SlotCopy::SparseIndex {
+                    compress_ratio: spec.shape[0],
+                }
+            }
             (StateKind::Conv | StateKind::LinearAttention, false) => SlotCopy::Whole,
             _ => return Err(Error::unsupported("slot pool state recipe")),
         };
         plan.push((spec.id, copy));
     }
     Ok(plan)
+}
+
+/// Gather the first `pooled_blocks` entries of a `[1, physical_blocks, idx_dim]` BF16 sparse-index
+/// key pool into a contiguous `[1, pooled_blocks, idx_dim]` tensor, paging through `blocks` (each
+/// KV page holds `KV_BLOCK_TOKENS / compress_ratio` contiguous pooled blocks) when paged.
+fn gather_sparse_pool(
+    src: &Shaped<bf16>,
+    pooled_blocks: usize,
+    compress_ratio: usize,
+    blocks: Option<&[i32]>,
+    device: &CudaDevice,
+) -> Result<Shaped<bf16>> {
+    let &[1, physical, dim] = src.dims() else {
+        return Err(Error::invariant("slot export sparse-index pool layout"));
+    };
+    let dst = Shaped::zeros(device, vec![1, pooled_blocks, dim])?;
+    if pooled_blocks == 0 {
+        return Ok(dst);
+    }
+    let blocks_per_page = KV_BLOCK_TOKENS / compress_ratio;
+    if blocks.is_none() && physical < pooled_blocks
+        || blocks.is_some_and(|b| pooled_blocks.div_ceil(blocks_per_page) > b.len())
+    {
+        return Err(Error::invariant("slot export beyond sparse-index pool"));
+    }
+    let mut runs = Vec::new();
+    match blocks {
+        None => runs.push((0, 0, pooled_blocks * dim)),
+        Some(blocks) => {
+            for (index, &page) in blocks
+                .iter()
+                .enumerate()
+                .take(pooled_blocks.div_ceil(blocks_per_page))
+            {
+                let start = index * blocks_per_page;
+                let count = blocks_per_page.min(pooled_blocks - start);
+                let page = usize::try_from(page).map_err(device_error)?;
+                runs.push((start * dim, page * blocks_per_page * dim, count * dim));
+            }
+        }
+    }
+    device.copy_d2d_runs(&dst, src, runs)?;
+    Ok(dst)
 }
 
 /// Gather the first `rows` positions of a head-major `[kv_heads, rows, head_dim]` KV state into
@@ -415,6 +476,8 @@ impl SlotLedger {
 struct Paging {
     /// Allocations of the shared caches; each slot's entry in `SlotPool::fp8` views them.
     shared: NarrowCaches,
+    /// Shared paged sparse-index key pools; each slot's sparse state `[1]` views them.
+    shared_sparse: BTreeMap<TensorId, StateTensor>,
     /// The engine's page ledger; this pool only maps its leases to device rows.
     pages: KvPages<PagePrefix>,
     /// Bytes one page occupies, the unit cached prefixes are charged in.
@@ -677,8 +740,9 @@ impl SlotPool {
         }
         reject_fused_verification(weights, verify)?;
         let plan = copy_plan(graph, weights)?;
-        let headroom = device.profile()?.device_headroom_bytes();
-        let budget = device.allocatable_memory_bytes()?.saturating_sub(headroom);
+        let budget = device
+            .allocatable_memory_bytes()?
+            .saturating_sub(device.profile()?.device_headroom_bytes());
         let paging = Self::paging(device, graph, weights, width, kv_tokens)?;
         let (mut states, mut fp8, tables) = Self::allocate_slots(
             device,
@@ -691,16 +755,19 @@ impl SlotPool {
         let lanes = if verify >= 2 { width * verify } else { width };
         let (external, mut lane_external, pinned_external, mut lane_fusion) =
             Self::lane_inputs(device, weights.fusion.is_some(), lanes, hidden)?;
-        let mut attention = attention_decode::Workspace::new(device, graph, capacity)?;
-        let geometry = (width, verify, capacity);
-        attention.prepare_pooled(device, graph, weights, geometry, paging.is_some())?;
+        let mut attention = Self::pool_attention(
+            device,
+            graph,
+            weights,
+            (width, verify, capacity),
+            paging.is_some(),
+        )?;
         let narrow_slots = narrow_widths(graph, width, verify);
         let mut nvfp4 = pool_workspace(device, graph, weights, (lanes, verify), &narrow_slots)?;
-        let mut placeholder_states = States::new();
-        let mut placeholder_fp8 = NarrowCaches::new();
+        let (mut placeholder_states, mut placeholder_fp8) = (States::new(), NarrowCaches::new());
         let mut lanes_attention = lanes_workspace(device, graph, width, verify)?;
-        let (decode, verify_graph, decode_narrow, narrow, narrow_roots) = {
-            let mut builder = batch::BatchBuilder {
+        let (decode, verify_graph, decode_narrow, narrow, narrow_roots) = Self::build_pool_graphs(
+            &mut batch::BatchBuilder {
                 device,
                 graph,
                 weights,
@@ -720,28 +787,10 @@ impl SlotPool {
                 table_root: None,
                 lanes_attention: None,
                 burst: None,
-            };
-            if verify >= 2 {
-                let lanes = lanes_enabled().then_some((&mut lanes_attention, tables.root()?));
-                let (full, graphs, roots) = build_verify_graphs(
-                    &mut builder,
-                    (&mut states, &mut fp8),
-                    (verify, &narrow_slots),
-                    lanes,
-                )?;
-                (None, Some(full), Vec::new(), graphs, roots)
-            } else {
-                builder.lanes_attention = Some(&mut lanes_attention);
-                let (decode, decode_narrow) = build_pool_decode(
-                    &mut builder,
-                    &mut states,
-                    &mut fp8,
-                    &narrow_slots,
-                    tables.root()?,
-                )?;
-                (Some(decode), None, decode_narrow, Vec::new(), Vec::new())
-            }
-        };
+            },
+            (&mut states, &mut fp8, &mut lanes_attention),
+            (verify, &narrow_slots, tables.root()?),
+        )?;
         Ok(Self {
             _weights: weights.owners(),
             decode,
@@ -772,6 +821,42 @@ impl SlotPool {
         })
     }
 
+    fn build_pool_graphs<'a>(
+        builder: &mut batch::BatchBuilder<'a>,
+        (states, fp8, lanes_attention): (
+            &'a mut SlotStates,
+            &mut [NarrowCaches],
+            &'a mut attention_lanes::Workspace,
+        ),
+        (verify, narrow_slots, table_root): (usize, &[usize], RowMajor<'a, i32>),
+    ) -> Result<PoolGraphs> {
+        if verify >= 2 {
+            let lanes = lanes_enabled().then_some((lanes_attention, table_root));
+            let (full, graphs, roots) =
+                build_verify_graphs(builder, (states, fp8), (verify, narrow_slots), lanes)?;
+            Ok((None, Some(full), Vec::new(), graphs, roots))
+        } else {
+            builder.lanes_attention = Some(lanes_attention);
+            let (decode, decode_narrow) =
+                build_pool_decode(builder, states, fp8, narrow_slots, table_root)?;
+            Ok((Some(decode), None, decode_narrow, Vec::new(), Vec::new()))
+        }
+    }
+
+    fn pool_attention(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        geometry: (usize, usize, usize),
+        paged: bool,
+    ) -> Result<attention_decode::Workspace> {
+        let (_, verify, capacity) = geometry;
+        let mut attention = attention_decode::Workspace::new(device, graph, capacity)?;
+        attention.prepare_sparse(device, graph, verify.max(1))?;
+        attention.prepare_pooled(device, graph, weights, geometry, paged)?;
+        Ok(attention)
+    }
+
     /// The shared external row, each lane's own row and each lane's fusion workspace.
     fn lane_inputs(
         device: &CudaDevice,
@@ -797,12 +882,22 @@ impl SlotPool {
         paging: Option<&Paging>,
         budget: u64,
     ) -> Result<SlotStorage> {
-        let paging_bytes = paging.map_or(0, |paging| narrow_kv::bytes(&paging.shared));
+        let shared_sparse_bytes = paging.map_or(0, |paging| {
+            paging
+                .shared_sparse
+                .values()
+                .map(StateTensor::bytes)
+                .sum::<u64>()
+        });
+        let paging_bytes = paging
+            .map_or(0, |paging| narrow_kv::bytes(&paging.shared))
+            .saturating_add(shared_sparse_bytes);
         let states = SlotStates::allocate(
             device,
             graph,
             weights,
             (width, capacity),
+            paging.map(|p| &p.shared_sparse),
             budget.saturating_sub(paging_bytes),
         )?;
         let mut fp8 = Vec::with_capacity(width);
@@ -821,7 +916,10 @@ impl SlotPool {
             };
             let slot_bytes = paging.map_or_else(
                 || state_bytes(slot_states, &slot_fp8),
-                |_| state_bytes(slot_states, &NarrowCaches::new()),
+                |_| {
+                    state_bytes(slot_states, &NarrowCaches::new())
+                        .saturating_sub(shared_sparse_bytes)
+                },
             );
             bytes = bytes
                 .checked_add(slot_bytes)
@@ -1231,7 +1329,7 @@ impl SlotPool {
         &mut self,
         tokens: &[u32],
         device: &CudaDevice,
-    ) -> Result<Option<NarrowCaches>> {
+    ) -> Result<Option<program::SharedPagedKv>> {
         self.wait_pending_commits(device)?;
         let Some(paging) = self.paging.as_mut() else {
             return Ok(None);
@@ -1254,16 +1352,34 @@ impl SlotPool {
             .first()
             .ok_or_else(|| Error::invariant("slot pool has no slot caches"))?;
         let mut out_fp8 = NarrowCaches::new();
+        let mut out_sparse = BTreeMap::new();
         let gathered = (|| -> Result<()> {
             for (id, copy) in &self.plan {
-                if matches!(*copy, SlotCopy::KvNarrow) {
-                    let cache = caches
-                        .get(id)
-                        .ok_or_else(|| Error::invariant("slot export fp8 cache"))?;
-                    out_fp8.insert(
-                        *id,
-                        gather_narrow(cache, tokens.len(), Some(&blocks), device)?,
-                    );
+                match *copy {
+                    SlotCopy::KvNarrow => {
+                        let cache = caches
+                            .get(id)
+                            .ok_or_else(|| Error::invariant("slot export fp8 cache"))?;
+                        out_fp8.insert(
+                            *id,
+                            gather_narrow(cache, tokens.len(), Some(&blocks), device)?,
+                        );
+                    }
+                    SlotCopy::SparseIndex { compress_ratio } => {
+                        let pool = paging
+                            .shared_sparse
+                            .get(id)
+                            .ok_or_else(|| Error::invariant("slot export sparse pool"))?;
+                        let gathered_pool = gather_sparse_pool(
+                            pool.bf16()?,
+                            tokens.len() / compress_ratio,
+                            compress_ratio,
+                            Some(&blocks),
+                            device,
+                        )?;
+                        out_sparse.insert(*id, StateTensor::Bf16(gathered_pool));
+                    }
+                    SlotCopy::Kv | SlotCopy::Whole => {}
                 }
             }
             Ok(())
@@ -1274,7 +1390,7 @@ impl SlotPool {
         drained?;
         released?;
         gathered?;
-        Ok(Some(out_fp8))
+        Ok(Some((out_fp8, out_sparse)))
     }
 
     /// Point a slot's table at the pages it owns.
@@ -1297,14 +1413,14 @@ impl SlotPool {
         Ok(true)
     }
 
-    /// Views of the shared paged KV caches, for the prompt worker; `None` when unpaged.
-    /// The views hold the caches' memory, so they stay valid on their own.
+    /// Views of the shared paged KV caches and sparse-index key pools, for the prompt worker;
+    /// `None` when unpaged. The views hold the memory, so they stay valid on their own.
     /// # Errors
     /// Propagates view failures.
-    pub(crate) fn kv_views(&self) -> Result<Option<NarrowCaches>> {
+    pub(crate) fn kv_views(&self) -> Result<Option<program::SharedPagedKv>> {
         self.paging
             .as_ref()
-            .map(|paging| Ok(paging.shared.clone()))
+            .map(|paging| Ok((paging.shared.clone(), paging.shared_sparse.clone())))
             .transpose()
     }
 
@@ -1329,6 +1445,7 @@ impl SlotPool {
             blocks * block,
             (&weights.kv_scales, weights.kv_element),
         )?;
+        let shared_sparse = program::allocate_sparse_pools(device, graph, blocks)?;
         let bytes_per_block = kv_block_bytes(graph, weights)?;
         // The ledger prices pages in the unit the pool quote uses.
         let pages = KvPages::new(KvCacheConfig {
@@ -1342,6 +1459,7 @@ impl SlotPool {
         })?;
         Ok(Some(Paging {
             shared,
+            shared_sparse,
             pages,
             page_bytes: bytes_per_block,
             leases: vec![Vec::new(); width],
@@ -1459,6 +1577,24 @@ impl SlotPool {
                                 )?;
                             }
                         }
+                    }
+                    SlotCopy::SparseIndex { compress_ratio } => {
+                        let dst = self
+                            .states
+                            .get_mut(slot)
+                            .ok_or_else(|| Error::invariant("slot states"))?;
+                        let blocks = self
+                            .paging
+                            .as_ref()
+                            .map(|paging| paging.owned[slot].as_slice());
+                        Self::copy_sparse_states(
+                            dst,
+                            source,
+                            *id,
+                            (rows, compress_ratio, source_fp8.is_some()),
+                            blocks,
+                            transfers,
+                        )?;
                     }
                     SlotCopy::Whole => Self::copy_whole(
                         self.states
@@ -1585,6 +1721,28 @@ impl SlotPool {
                         .get(id)
                         .ok_or_else(|| Error::invariant("slot export fp8 cache"))?;
                     out_fp8.insert(*id, gather_narrow(cache, rows, blocks, device)?);
+                }
+                SlotCopy::SparseIndex { compress_ratio } => {
+                    let tensors = states
+                        .get(id)
+                        .ok_or_else(|| Error::invariant("slot export state"))?;
+                    let [ring, pool] = tensors.as_slice() else {
+                        return Err(Error::invariant("slot export sparse-index layout"));
+                    };
+                    let ring_copy = ring.zeros_like(device)?;
+                    ring_copy.copy_from(device, ring)?;
+                    let mut copies = vec![ring_copy];
+                    if with_kv {
+                        let gathered = gather_sparse_pool(
+                            pool.bf16()?,
+                            rows / compress_ratio,
+                            compress_ratio,
+                            blocks,
+                            device,
+                        )?;
+                        copies.push(StateTensor::Bf16(gathered));
+                    }
+                    out.insert(*id, copies);
                 }
                 SlotCopy::Whole => {
                     let tensors = states
@@ -1990,6 +2148,87 @@ impl SlotPool {
             transfers,
             buffer(dst).map_err(device_error)?,
             buffer(src).map_err(device_error)?,
+            runs,
+        )
+    }
+
+    /// Copy one sparse-index state family: always copy `k_raw_ring`, and copy/scatter `k_pool`
+    /// unless `with_pool` is false (pages already attached in the shared pool).
+    fn copy_sparse_states(
+        dst: &mut States,
+        src: &States,
+        id: TensorId,
+        (rows, compress_ratio, with_pool): (usize, usize, bool),
+        blocks: Option<&[i32]>,
+        transfers: &Transfers<'_>,
+    ) -> Result<()> {
+        let src_tensors = src
+            .get(&id)
+            .ok_or_else(|| Error::invariant("slot bind source sparse state"))?;
+        let dst_tensors = dst
+            .get_mut(&id)
+            .ok_or_else(|| Error::invariant("slot bind target sparse state"))?;
+        let [dst_ring, dst_pool] = dst_tensors.as_slice() else {
+            return Err(Error::invariant("slot bind target sparse layout"));
+        };
+        let src_ring = src_tensors
+            .first()
+            .ok_or_else(|| Error::invariant("slot bind source sparse ring"))?;
+        if src_ring.len() != dst_ring.len() {
+            return Err(Error::invariant("slot bind sparse ring size"));
+        }
+        if !dst_ring.same_memory(src_ring) {
+            dst_ring.copy_in(transfers, src_ring)?;
+        }
+        if !with_pool {
+            return Ok(());
+        }
+        let src_pool = src_tensors
+            .get(1)
+            .ok_or_else(|| Error::invariant("slot bind source sparse pool"))?;
+        if dst_pool.same_memory(src_pool) {
+            return Ok(());
+        }
+        let pooled_blocks = rows / compress_ratio;
+        if pooled_blocks == 0 {
+            return Ok(());
+        }
+        let (to, from) = (dst_pool.bf16()?, src_pool.bf16()?);
+        let (&[1, dst_blocks, dim], &[1, src_blocks, src_dim]) = (to.dims(), from.dims()) else {
+            return Err(Error::invariant("slot bind sparse pool layout"));
+        };
+        if dim != src_dim || src_blocks < pooled_blocks {
+            return Err(Error::invariant("slot bind sparse pool dimensions"));
+        }
+        let blocks_per_page = KV_BLOCK_TOKENS / compress_ratio;
+        let mut runs = Vec::new();
+        match blocks {
+            None => {
+                if dst_blocks < pooled_blocks {
+                    return Err(Error::invariant("slot bind unpaged sparse pool capacity"));
+                }
+                runs.push((0, 0, pooled_blocks * dim));
+            }
+            Some(pages) => {
+                if pooled_blocks.div_ceil(blocks_per_page) > pages.len() {
+                    return Err(Error::invariant("slot bind sparse pool beyond pages"));
+                }
+                for (index, &page) in pages
+                    .iter()
+                    .enumerate()
+                    .take(pooled_blocks.div_ceil(blocks_per_page))
+                {
+                    let start = index * blocks_per_page;
+                    let count = blocks_per_page.min(pooled_blocks - start);
+                    let page = usize::try_from(page).map_err(device_error)?;
+                    runs.push((page * blocks_per_page * dim, start * dim, count * dim));
+                }
+            }
+        }
+        copy_runs(
+            transfers,
+            buffer(to).map_err(device_error)?,
+            buffer(from).map_err(device_error)?,
             runs,
         )
     }

@@ -396,6 +396,7 @@ pub fn run() -> Result<()> {
                 sinks: false,
                 bidirectional: false,
                 scale: None,
+                sparse: None,
             },
             vec![values(64, 0.0), values(32, 1.0), values(32, 2.0)],
             64,

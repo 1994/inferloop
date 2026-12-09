@@ -144,6 +144,7 @@ fn attention_appends_one_kv_row_of_all_kv_heads() -> Result<()> {
             sinks: false,
             bidirectional: false,
             scale: None,
+            sparse: None,
         },
         &[1, 2, 3],
         &[(4, 128)],
@@ -279,6 +280,7 @@ fn causal_attention_carries_its_relative_bias_and_sinks() -> Result<()> {
         sinks,
         bidirectional,
         scale: None,
+        sparse: None,
     };
     let bias = Some(RelativeBias { rank: 3, extent: 6 });
     let bound = [

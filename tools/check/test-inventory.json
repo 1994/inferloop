@@ -33,7 +33,7 @@
     "cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 570,
+      "src_near": 571,
       "tests": 0
     },
     "cuda-kernels": {
@@ -249,6 +249,7 @@
     "requires CUDA and safe-run; AOT ABI, full BF16-profile F64 sanity and measured architecture/cluster selection": 1,
     "requires CUDA and safe-run; F32 paged KV, complete short F64 outputs, long F64 rows, paired cold/warm and cache reuse": 1,
     "requires CUDA and safe-run; exact full-output/KV and cold/warm AB/BA tuning": 1,
+    "requires CUDA device": 1,
     "requires CUDA hardware": 3,
     "requires CUDA hardware and a real FP8 channel checkpoint; root runs release serially": 1,
     "requires CUDA hardware and a writable tuning cache; run under safe-run": 1,
@@ -351,11 +352,11 @@
     }
   ],
   "totals": {
-    "all": 1592,
+    "all": 1593,
     "benches": 0,
-    "src": 1187,
+    "src": 1188,
     "src_inline": 0,
-    "src_near": 1187,
+    "src_near": 1188,
     "tests": 405
   }
 }

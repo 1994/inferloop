@@ -18,6 +18,7 @@ fn attention_serialized_before_bias_and_sinks_reads_as_plain_attention()
             sinks: false,
             bidirectional: false,
             scale: None,
+            sparse: None,
         }
     );
     Ok(())
