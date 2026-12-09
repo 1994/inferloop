@@ -609,6 +609,12 @@ fn define(out: &mut String, name: &str, value: u32) {
     let _ = writeln!(out, "#define {name} {value}u");
 }
 
+/// Scalar element math shared by every backend's kernels, valid MSL and CUDA C++.
+///
+/// Runtime-compiled backends prepend it after [`header`]; ahead-of-time CUDA kernels include the
+/// same file from `include/`, so an operator's per-element arithmetic has one definition.
+pub const MATH_HEADER: &str = include_str!("../include/infer_math.h");
+
 /// C declarations of the kernel ABI, valid MSL, CUDA C++ and HIP C++.
 #[must_use]
 pub fn header() -> String {

@@ -280,11 +280,15 @@
       "arguments": [
         "--ptx",
         "-arch=compute_90",
+        "-I../../../kernel-api/include",
         "-O3",
         "--fmad=false",
         "--ftz=false",
         "--prec-div=true",
         "--prec-sqrt=true"
+      ],
+      "includes": [
+        "crates/backend/kernel-api/include/infer_math.h"
       ]
     },
     {
@@ -316,11 +320,15 @@
         "--ptx",
         "-arch=compute_75",
         "-DINFER_NO_CLUSTER",
+        "-I../../../kernel-api/include",
         "-O3",
         "--fmad=false",
         "--ftz=false",
         "--prec-div=true",
         "--prec-sqrt=true"
+      ],
+      "includes": [
+        "crates/backend/kernel-api/include/infer_math.h"
       ]
     },
     {

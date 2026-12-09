@@ -29,22 +29,20 @@ kernel void binary(BUFFERS(BinaryArgs), THREAD) {
 kernel void gated_product(BUFFERS(GatedProductArgs), THREAD) {
   if(t<p.width*s.rows) out[t]=activate(p.activation,x[t])*w[t];
 }
-inline float capped(float value, float cap) { return tanh(value/cap)*cap; }
 kernel void softcap(BUFFERS(SoftcapArgs), THREAD) {
   // As the logits head of a pass, it reads the pass's last row.
-  if(t<p.width*s.rows) out[t]=capped(x[s.first_row*p.width+t],p.cap);
+  if(t<p.width*s.rows) out[t]=infer_softcap(x[s.first_row*p.width+t],p.cap);
 }
 // Output t pairs gate and up values `run` apart within each 2*run input stride.
 kernel void softcap_glu(BUFFERS(SoftcapGluArgs), THREAD) {
   if(t>=p.width*s.rows) return;
   uint at=t/p.run*2*p.run+t%p.run;
-  float gate=x[at], up=x[at+p.run];
-  out[t]=capped(gate,p.gate_cap)*sig(gate)*capped(up,p.up_cap);
+  out[t]=infer_softcap_glu(x[at],x[at+p.run],p.gate_cap,p.up_cap);
 }
 kernel void gated_update(BUFFERS(GatedUpdateArgs), THREAD) {
   if(t>=p.width*s.rows) return;
-  float value=x[t];
-  out[t]=fma(tanh(z[t]),w[t],fma(tanh(v[t]),-value,value));
+  // Slots: x the state, w the message, v the forget gate, z the gain gate.
+  out[t]=infer_gated_update(x[t],w[t],v[t],z[t]);
 }
 // Embedding gathers decode the table row in its storage encoding (dense or grouped).
 kernel void embedding(BUFFERS(EmbeddingArgs), THREAD) {

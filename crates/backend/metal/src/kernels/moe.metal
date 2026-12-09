@@ -12,11 +12,11 @@ kernel void moe_route(BUFFERS(MoeRouteArgs), THREAD) {
     for(uint k=0;k<p.active;k++) {
       int id=-1; float best=-INFINITY;
       for(uint e=0;e<p.experts;e++) {
-        float candidate=sig(scores[e])+weight(w,e,1,p.encodings);
+        float candidate=infer_sigmoid(scores[e])+weight(w,e,1,p.encodings);
         bool below=candidate<previous || (candidate==previous && int(e)>previous_id);
         if(below && (id<0 || candidate>best)) { id=int(e); best=candidate; }
       }
-      float probability=sig(scores[id]);
+      float probability=infer_sigmoid(scores[id]);
       routes[k]=float(id); routes[p.active+k]=probability;
       chosen+=probability; previous=best; previous_id=id;
     }

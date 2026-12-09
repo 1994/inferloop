@@ -11,11 +11,11 @@ kernel void head_clip(BUFFERS(HeadClipArgs), GROUP) {
     sum+=value*value;
   }
   float norm=sqrt(group_sum(sum,partials,sg,lane,sgs));
-  float clip=min(p.threshold/(norm+1e-6f),1.0f);
-  float gain=p.alpha!=0.0f ? 1.0f+p.alpha*log(max(float(row_info[row].position+1)/p.floor,1.0f)) : 1.0f;
+  float factor=infer_clip_factor(norm,p.threshold);
+  if(p.alpha!=0.0f) factor*=infer_position_gain(int(row_info[row].position),p.alpha,p.floor);
   for(uint i=tid;i<p.head_dim;i+=threads) {
     float value=x[start+i]*(p.scaled!=0 ? weight(w,column+i,1,p.encodings) : 1.0f);
-    out[start+i]=value*clip*gain;
+    out[start+i]=value*factor;
   }
 }
 // MAX_DEPTH_SOURCES (host-defined) bounds the sources one mix scores. One threadgroup per row

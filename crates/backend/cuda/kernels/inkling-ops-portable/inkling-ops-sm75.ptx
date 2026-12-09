@@ -457,10 +457,15 @@ $L__BB4_13:
 	@%p1 bra 	$L__BB5_2;
 
 	cvta.to.global.u64 	%rd6, %rd2;
-	cvta.to.global.u64 	%rd7, %rd4;
-	mul.wide.s32 	%rd8, %r1, 4;
-	add.s64 	%rd9, %rd7, %rd8;
-	ld.global.f32 	%f1, [%rd9];
+	mul.wide.s32 	%rd7, %r1, 4;
+	add.s64 	%rd8, %rd6, %rd7;
+	cvta.to.global.u64 	%rd9, %rd3;
+	add.s64 	%rd10, %rd9, %rd7;
+	cvta.to.global.u64 	%rd11, %rd4;
+	add.s64 	%rd12, %rd11, %rd7;
+	cvta.to.global.u64 	%rd13, %rd5;
+	add.s64 	%rd14, %rd13, %rd7;
+	ld.global.f32 	%f1, [%rd12];
 	abs.f32 	%f2, %f1;
 	mul.rn.f32 	%f3, %f2, 0f4038AA3B;
 	ex2.approx.ftz.f32 	%f4, %f3;
@@ -485,13 +490,10 @@ $L__BB4_13:
 	fma.rn.f32 	%f22, %f21, %f1, %f1;
 	setp.ge.f32 	%p3, %f2, 0f3F19999A;
 	selp.f32 	%f23, %f11, %f22, %p3;
-	add.s64 	%rd10, %rd6, %rd8;
-	ld.global.f32 	%f24, [%rd10];
-	mul.rn.f32 	%f25, %f23, %f24;
+	ld.global.f32 	%f24, [%rd8];
+	mul.rn.f32 	%f25, %f24, %f23;
 	sub.rn.f32 	%f26, %f24, %f25;
-	cvta.to.global.u64 	%rd11, %rd5;
-	add.s64 	%rd12, %rd11, %rd8;
-	ld.global.f32 	%f27, [%rd12];
+	ld.global.f32 	%f27, [%rd14];
 	abs.f32 	%f28, %f27;
 	mul.rn.f32 	%f29, %f28, 0f4038AA3B;
 	ex2.approx.ftz.f32 	%f30, %f29;
@@ -509,13 +511,11 @@ $L__BB4_13:
 	fma.rn.f32 	%f41, %f40, %f27, %f27;
 	setp.ge.f32 	%p5, %f28, 0f3F19999A;
 	selp.f32 	%f42, %f35, %f41, %p5;
-	cvta.to.global.u64 	%rd13, %rd3;
-	add.s64 	%rd14, %rd13, %rd8;
-	ld.global.f32 	%f43, [%rd14];
-	mul.rn.f32 	%f44, %f42, %f43;
+	ld.global.f32 	%f43, [%rd10];
+	mul.rn.f32 	%f44, %f43, %f42;
 	add.rn.f32 	%f45, %f26, %f44;
 	cvta.to.global.u64 	%rd15, %rd1;
-	add.s64 	%rd16, %rd15, %rd8;
+	add.s64 	%rd16, %rd15, %rd7;
 	st.global.f32 	[%rd16], %f45;
 
 $L__BB5_2:
