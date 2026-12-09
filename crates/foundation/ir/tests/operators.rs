@@ -34,3 +34,27 @@ fn routing_serialized_before_scoring_reads_as_softmax() -> Result<(), Box<dyn Er
     assert_eq!(scoring, RouteScoring::Softmax);
     Ok(())
 }
+
+#[test]
+fn operator_labels_name_each_operator_once() {
+    // Profiles and censuses group by these names; products and scales stay distinct.
+    assert_eq!(TensorOp::Linear.label(), "linear");
+    assert_eq!(TensorOp::Multiply.label(), "multiply");
+    assert_eq!(TensorOp::Scale.label(), "scale");
+    assert_eq!(
+        TensorOp::GatedNorm {
+            head_dim: 1,
+            epsilon: 0.0
+        }
+        .label(),
+        "gated_norm"
+    );
+    assert_eq!(
+        TensorOp::Split {
+            widths: vec![],
+            heads: 0
+        }
+        .label(),
+        "split"
+    );
+}

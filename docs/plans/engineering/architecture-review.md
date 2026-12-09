@@ -62,3 +62,7 @@ AR2（第一步）：
   - CUDA 不支持执行状态检查点和控制面检查点，也没有 `state_recipe`（admission 走 `state_reservation_bytes`）；
   - Metal 不支持多模态和推测解码。
 - **顺带发现**：前缀复用有两套 API，CUDA 用 `reuse_prefix_shared`，Metal 用 `reuse_prefix`。合成一套留作后续。
+
+AR3（第一步）：
+- **Metal pipeline 元数据**：Metal `Pipeline` 的 launch 形态改由一个穷举的 `launch()` 给出（重复单位：按行还是按 run；工作项：线程还是线程组），不再用两个带隐式 else 的 `matches!`；`DENSE` 改成切片，不用再手写长度。
+- **算子名字**：IR 新增 `TensorOp::label()`，作为算子名字的唯一来源。CUDA profile 的 `category()` 和 `provider_check` 的 `op_census` 两份手写映射都改为直接用它（顺带把 `Scale`、`ScaleConst` 从 "multiply" 里分了出来）。

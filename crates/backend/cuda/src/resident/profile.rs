@@ -15,7 +15,7 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Recording;
 use infer_cuda_kernels::runtime::{CudaEvent, Device as Runtime};
 use infer_cuda_kernels::runtime::{record_event, timing_event};
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::TensorNode;
 use std::collections::BTreeMap;
 use std::env::var;
 use std::env::var_os;
@@ -71,7 +71,7 @@ impl GraphProfile {
             op: if self.graph_only {
                 "graph"
             } else {
-                category(&op.op)
+                op.op.label()
             },
             layer: op.layer,
         });
@@ -217,46 +217,3 @@ fn append(path: &Path, line: &serde_json::Value) -> Result<()> {
         .map_err(|error| device_error(format!("prefill profile write: {error}")))?;
     Ok(())
 }
-
-/// Op category labels, matching the provider-check op census naming.
-const fn category(op: &TensorOp) -> &'static str {
-    match op {
-        TensorOp::Embedding => "embedding",
-        TensorOp::Linear => "linear",
-        TensorOp::Norm { .. } => "norm",
-        TensorOp::Split { .. } => "split",
-        TensorOp::Rope { .. } => "rope",
-        TensorOp::Attention { .. } => "attention",
-        TensorOp::Conv { .. } => "conv",
-        TensorOp::Delta { .. } => "delta",
-        TensorOp::GatedNorm { .. } => "gated_norm",
-        TensorOp::Silu => "silu",
-        TensorOp::GeluTanh => "gelu_tanh",
-        TensorOp::Sigmoid => "sigmoid",
-        TensorOp::Multiply | TensorOp::Scale | TensorOp::ScaleConst { .. } => "multiply",
-        TensorOp::MoeRoute { .. } => "moe_route",
-        TensorOp::ExpertLinear { .. } => "expert_linear",
-        TensorOp::MoeCombine { .. } => "moe_combine",
-        TensorOp::Add => "add",
-        TensorOp::MediaFeature { .. } => "media_feature",
-        TensorOp::ShortConv { .. } => "short_conv",
-        TensorOp::DepthMix { .. } => "depth_mix",
-        TensorOp::HeadClip { .. } => "head_clip",
-        TensorOp::UnitNorm { .. } => "unit_norm",
-        TensorOp::Softcap { .. } => "softcap",
-        TensorOp::Concat => "concat",
-        TensorOp::Subtract => "subtract",
-        TensorOp::GatedUpdate => "gated_update",
-        TensorOp::SoftcapGlu { .. } => "softcap_glu",
-        TensorOp::StreamBroadcast { .. } => "stream_broadcast",
-        TensorOp::GroupedRmsNorm { .. } => "grouped_rms_norm",
-        TensorOp::StreamGateMean { .. } => "stream_gate_mean",
-        TensorOp::StreamScatterAdd { .. } => "stream_scatter_add",
-        TensorOp::PleEmbed { .. } => "ple_embed",
-        TensorOp::PleGate { .. } => "ple_gate",
-        TensorOp::DilatedConv { .. } => "dilated_conv",
-    }
-}
-
-#[cfg(test)]
-mod tests;

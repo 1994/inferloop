@@ -12,6 +12,7 @@ use infer_core::{Error, ModelId, ProgramId, RequestId, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, OutputReadout};
 use infer_model_input::{ChatMessage, ChatOptions, TextAssets};
 use infer_spi::{BackendProvider, StateReservation};
+use std::collections::BTreeMap;
 use std::env::args as env_args;
 use std::error::Error as StdError;
 use std::time::Instant;
@@ -247,21 +248,13 @@ fn prime_draft(
     Ok(Some((steps, started.elapsed().as_micros())))
 }
 
-/// Dispatch census by op kind: the fusion opportunity is the count of small per-layer ops.
+/// Dispatch census by operator label: the fusion opportunity is the count of small per-layer ops.
 fn op_census(program: &infer_ir::ExecutionProgram) -> serde_json::Value {
-    let nodes = &program.dataflow.nodes;
-    let count =
-        |kind: fn(&infer_ir::TensorOp) -> bool| nodes.iter().filter(|n| kind(&n.op)).count();
-    serde_json::json!({
-        "linear": count(|op| matches!(op, infer_ir::TensorOp::Linear)),
-        "norm": count(|op| matches!(op, infer_ir::TensorOp::Norm { .. })),
-        "gated_norm": count(|op| matches!(op, infer_ir::TensorOp::GatedNorm { .. })),
-        "silu": count(|op| matches!(op, infer_ir::TensorOp::Silu)),
-        "multiply": count(|op| matches!(op, infer_ir::TensorOp::Multiply)),
-        "add": count(|op| matches!(op, infer_ir::TensorOp::Add)),
-        "split": count(|op| matches!(op, infer_ir::TensorOp::Split { .. })),
-        "embedding": count(|op| matches!(op, infer_ir::TensorOp::Embedding)),
-    })
+    let mut census = BTreeMap::<&str, usize>::new();
+    for node in &program.dataflow.nodes {
+        *census.entry(node.op.label()).or_default() += 1;
+    }
+    serde_json::json!(census)
 }
 
 /// `--mtp-depth N` selects the speculative draft depth; absent or unparsable means disabled.
