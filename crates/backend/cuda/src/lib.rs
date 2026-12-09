@@ -20,6 +20,7 @@ pub mod tuning;
 pub mod vision;
 
 pub mod executor;
+mod features;
 pub mod registry;
 
 // Fixtures shared by tests in different module trees.

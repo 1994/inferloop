@@ -5,7 +5,7 @@ use infer_ir::{
     DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming, FinishedState,
     KvCacheInspection, ModelIr, PageGrowth, StepPlan, TaskOutput,
 };
-use infer_spi::BackendProvider;
+use infer_spi::{BackendFeature, BackendProvider, FeatureSupport};
 use std::{sync::Arc, sync::atomic::Ordering};
 
 impl<B: BackendProvider + Send + 'static> BackendProvider for ThreadedBackend<B>
@@ -144,6 +144,9 @@ where
     }
     fn supports_recompute_preemption(&self) -> bool {
         self.recompute
+    }
+    fn feature(&self, feature: BackendFeature) -> FeatureSupport {
+        self.features[feature.index()]
     }
     fn state_reservation_bytes(
         &self,

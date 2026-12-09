@@ -1,5 +1,5 @@
 //! Backend extension contract.
-use super::{ResourceCommand, ResourceTicket, execute_resource};
+use super::{BackendFeature, FeatureSupport, ResourceCommand, ResourceTicket, execute_resource};
 use infer_core::{Error, Result, SessionId, StateId};
 use infer_ir::{
     DeviceCapabilities, DeviceTimingSample, ExecutionProgram, ExecutionTask, ExecutionTiming,
@@ -283,6 +283,13 @@ pub trait BackendProvider {
     }
     fn supports_recompute_preemption(&self) -> bool {
         false
+    }
+    /// Whether this backend implements `feature`. Production backends declare every feature;
+    /// adapters and test doubles leave the default.
+    fn feature(&self, _feature: BackendFeature) -> FeatureSupport {
+        FeatureSupport::Unsupported {
+            reason: "the backend declares no optional features",
+        }
     }
     /// Only actual completed execution timing; caller logical clocks are not samples.
     fn completion_timing(&self, _ticket: &Self::Ticket) -> Option<ExecutionTiming> {

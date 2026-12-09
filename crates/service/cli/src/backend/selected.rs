@@ -361,6 +361,9 @@ impl BackendProvider for SelectedBackend {
     fn supports_recompute_preemption(&self) -> bool {
         forward!(self, supports_recompute_preemption)
     }
+    fn feature(&self, feature: infer_spi::BackendFeature) -> infer_spi::FeatureSupport {
+        forward!(self, feature, feature)
+    }
     fn completion_timing(&self, t: &SelectedTicket) -> Option<ExecutionTiming> {
         forward_ticket!(self, t, completion_timing)
     }

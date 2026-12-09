@@ -100,6 +100,14 @@ impl BackendProvider for MaintainedBackend {
             Err(_) => self.observed.failure.store(true, Ordering::Release),
         }
     }
+    fn feature(&self, feature: infer_spi::BackendFeature) -> infer_spi::FeatureSupport {
+        match feature {
+            infer_spi::BackendFeature::CompletionWaker => infer_spi::FeatureSupport::Implemented,
+            _ => infer_spi::FeatureSupport::Unsupported {
+                reason: "test double",
+            },
+        }
+    }
     fn maintenance(&mut self) -> Result<()> {
         self.observed.record_owner(self.caller)?;
         self.observed
@@ -369,5 +377,22 @@ fn maintenance_failure_preserves_flight_and_release_until_the_fence() -> Result<
         wait(deadline)?;
     }
     assert_eq!(observed.backend_drops.load(Ordering::Acquire), 1);
+    Ok(())
+}
+
+#[test]
+fn the_threaded_backend_reports_the_owned_backend_features() -> Result<()> {
+    let fixture = Fixture::new(false)?;
+    let backend = fixture.engine.backend();
+    assert_eq!(
+        backend.feature(infer_spi::BackendFeature::CompletionWaker),
+        infer_spi::FeatureSupport::Implemented
+    );
+    assert_eq!(
+        backend.feature(infer_spi::BackendFeature::Speculation),
+        infer_spi::FeatureSupport::Unsupported {
+            reason: "test double"
+        }
+    );
     Ok(())
 }
