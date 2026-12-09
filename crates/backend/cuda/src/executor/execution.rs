@@ -232,18 +232,30 @@ pub(super) struct PoolPlan {
     pub(super) memory_bound: usize,
 }
 
+/// Prefix snapshot queued during step execution with its follower-attach pin intent.
+struct PendingSnapshot {
+    snapshot: prefix::CachedPrefix,
+    coalesce_pin: bool,
+}
+
 impl CudaExecutor {
     pub(super) async fn execute(&mut self, tasks: &[ExecutionTask]) -> Result<Vec<TaskOutput>> {
         self.busy = true;
         if let Some(runner) = self.encoder_runner.as_mut() {
             return runner.run_batch(tasks, &mut self.encoder_states).await;
         }
-        let mut snapshots: Vec<prefix::CachedPrefix> = Vec::new();
+        let mut snapshots: Vec<PendingSnapshot> = Vec::new();
         let result = self.run_grouped(tasks, &mut snapshots).await;
         let device = self.loaded.device();
-        let published = snapshots
-            .into_iter()
-            .try_for_each(|snapshot| self.prefix.publish(device, self.slots.as_mut(), snapshot));
+        let published = snapshots.into_iter().try_for_each(|pending| {
+            if pending.coalesce_pin {
+                self.prefix
+                    .publish_pinned(device, self.slots.as_mut(), pending.snapshot)
+            } else {
+                self.prefix
+                    .publish(device, self.slots.as_mut(), pending.snapshot)
+            }
+        });
         let result = result.and_then(|outputs| published.map(|()| outputs));
         if result.is_err() {
             for task in tasks {
@@ -274,7 +286,7 @@ impl CudaExecutor {
     async fn run_grouped(
         &mut self,
         tasks: &[ExecutionTask],
-        snapshots: &mut Vec<prefix::CachedPrefix>,
+        snapshots: &mut Vec<PendingSnapshot>,
     ) -> Result<Vec<TaskOutput>> {
         let mut outputs: Vec<Option<TaskOutput>> = tasks.iter().map(|_| None).collect();
         let eligible: Vec<bool> = tasks
@@ -839,7 +851,7 @@ impl CudaExecutor {
         &mut self,
         tasks: &[ExecutionTask],
         outputs: &mut [Option<TaskOutput>],
-        snapshots: &mut Vec<prefix::CachedPrefix>,
+        snapshots: &mut Vec<PendingSnapshot>,
     ) -> Result<()> {
         if self.loaded.has_ple() || self.worker.as_ref().is_none_or(|w| w.bursts.is_empty()) {
             return Ok(());
@@ -925,7 +937,10 @@ impl CudaExecutor {
                     (slot, covered, SnapshotPositions::programs(state)),
                 )?
             {
-                snapshots.push(snapshot);
+                snapshots.push(PendingSnapshot {
+                    snapshot,
+                    coalesce_pin: task.publish_prefix,
+                });
             }
             outputs[index] = Some(TaskOutput {
                 request: task.request,
@@ -1029,7 +1044,7 @@ impl CudaExecutor {
         tasks: &[ExecutionTask],
         segment: Range<usize>,
         outputs: &mut [Option<TaskOutput>],
-        snapshots: &mut Vec<prefix::CachedPrefix>,
+        snapshots: &mut Vec<PendingSnapshot>,
     ) -> Result<()> {
         if self.slots.is_none() {
             for index in segment {
@@ -1167,7 +1182,7 @@ impl CudaExecutor {
         tasks: &[ExecutionTask],
         index: usize,
         outputs: &mut [Option<TaskOutput>],
-        snapshots: &mut Vec<prefix::CachedPrefix>,
+        snapshots: &mut Vec<PendingSnapshot>,
     ) -> Result<()> {
         let task = &tasks[index];
         let state = self
@@ -1231,7 +1246,10 @@ impl CudaExecutor {
             (None, _) => None,
         };
         if let Some(snapshot) = snapshot {
-            snapshots.push(snapshot);
+            snapshots.push(PendingSnapshot {
+                snapshot,
+                coalesce_pin: task.publish_prefix,
+            });
         }
         outputs[index] = Some(TaskOutput {
             request: task.request,

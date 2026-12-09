@@ -42,6 +42,15 @@ pub struct RequestRecord {
     /// behind this leader; cleared once the chunk reaching it completes.
     #[serde(skip)]
     pub coalesce_stop: Option<usize>,
+    /// Prompt token position the currently running prefill chunk will reach when it finishes.
+    #[serde(skip)]
+    pub inflight_prefill_end: Option<usize>,
+    /// Whether the currently running prefill chunk requested backend prefix publication.
+    #[serde(skip)]
+    pub inflight_publish_prefix: bool,
+    /// Cumulative microseconds this request waited deferred behind a shared-prefix leader.
+    #[serde(skip)]
+    pub coalesce_wait_us: u64,
     /// The request's prefix boundary rounded down to a page: the prompt chunk that reaches it
     /// stops there so the backend can keep the covered prefix.
     #[serde(default)]

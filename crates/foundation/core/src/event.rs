@@ -30,9 +30,14 @@ pub enum EventKind {
     ResourceAcknowledged,
     LaunchAcknowledged,
     CpuStageTiming,
+    PrefixCoalesced,
 }
+/// `SemanticEvent::reserved` tag for a follower that resumed after waiting behind a leader.
+pub const COALESCE_OUTCOME_RESUMED: u32 = 0;
+/// `SemanticEvent::reserved` tag for a follower that fell back to independent prefill on timeout.
+pub const COALESCE_OUTCOME_FALLBACK: u32 = 1;
 impl EventKind {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Accepted,
         Self::Deferred,
         Self::Scheduled,
@@ -59,6 +64,7 @@ impl EventKind {
         Self::ResourceAcknowledged,
         Self::LaunchAcknowledged,
         Self::CpuStageTiming,
+        Self::PrefixCoalesced,
     ];
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -89,6 +95,7 @@ impl EventKind {
             Self::ResourceAcknowledged => "resource_acknowledged",
             Self::LaunchAcknowledged => "launch_acknowledged",
             Self::CpuStageTiming => "cpu_stage_timing",
+            Self::PrefixCoalesced => "prefix_coalesced",
         }
     }
 }

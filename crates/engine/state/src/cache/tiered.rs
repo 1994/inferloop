@@ -6,8 +6,13 @@
 //! demoter on unified-memory devices).
 use super::{PrefixCache, PrefixPolicy, PrefixReuse, PrefixSnapshot, RetiredPrefixes};
 use infer_core::Result;
+use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::result::Result as StdResult;
+
+/// Maximum freshly published coalesced prefixes held pinned while waiting for followers to attach.
+/// Bounded FIFO rotation guarantees cancelled followers can never permanently leak cache pins.
+const COALESCE_PIN_CAPACITY: usize = 8;
 
 /// Backend hook that optionally demotes an evicted hot-tier snapshot into the cold tier.
 ///
@@ -104,6 +109,7 @@ impl<Hot, Cold, B: PrefixTier<Hot, Cold>> PrefixReuse<Cold> for ColdReuseAdapter
 pub struct TieredPrefixCache<Hot, Cold, M: PrefixPolicy = super::BlockHash> {
     hot: PrefixCache<Hot, M>,
     cold: PrefixCache<Cold, M>,
+    coalesce_pins: VecDeque<Vec<u32>>,
     /// Successful restores served directly from the hot tier.
     pub hot_hits: u64,
     /// Successful restores served from the cold tier.
@@ -139,6 +145,7 @@ impl<Hot, Cold, M: PrefixPolicy + Clone> TieredPrefixCache<Hot, Cold, M> {
         Ok(Self {
             hot,
             cold,
+            coalesce_pins: VecDeque::with_capacity(COALESCE_PIN_CAPACITY),
             hot_hits: 0,
             cold_hits: 0,
             demotions: 0,
@@ -185,6 +192,50 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
     /// Release one active pin on an exact hot-tier entry.
     pub fn unpin_hot(&mut self, tokens: &[u32]) -> bool {
         self.hot.unpin(tokens)
+    }
+
+    /// Whether the hot tier holds at least one unpinned entry eligible for eviction.
+    #[must_use]
+    pub fn has_evictable_hot(&self) -> bool {
+        self.hot.has_evictable()
+    }
+
+    /// Publish a freshly coalesced prefix into the hot tier and protect it with a bounded
+    /// follower-attach pin that automatically releases on first hot reuse or ring displacement.
+    ///
+    /// # Errors
+    /// Propagates cache validation or backend demotion errors.
+    pub fn publish_pinned_with<D>(
+        &mut self,
+        snapshot: PrefixSnapshot<Hot>,
+        demoter: &mut D,
+    ) -> StdResult<RetiredPrefixes<Cold>, D::Error>
+    where
+        D: PrefixDemote<Hot, Cold>,
+        D::Error: From<infer_core::Error>,
+    {
+        let already_pinned = self
+            .coalesce_pins
+            .iter()
+            .any(|pinned| pinned.as_slice() == snapshot.tokens.as_slice());
+        if !already_pinned
+            && self.coalesce_pins.len() >= COALESCE_PIN_CAPACITY
+            && let Some(oldest) = self.coalesce_pins.pop_front()
+        {
+            self.hot.unpin(&oldest);
+        }
+        let tokens = if already_pinned {
+            None
+        } else {
+            Some(snapshot.tokens.clone())
+        };
+        let retired = self.publish_with(snapshot, demoter)?;
+        if let Some(tokens) = tokens
+            && self.hot.pin(&tokens)
+        {
+            self.coalesce_pins.push_back(tokens);
+        }
+        Ok(retired)
     }
 
     /// Publish a snapshot into the hot tier, demoting any evicted hot victims into the cold tier
@@ -277,6 +328,15 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
             let output = self.hot.reuse(tokens, maximum, &mut adapter)?;
             if output.is_some() {
                 self.hot_hits = self.hot_hits.saturating_add(1);
+                if !self.coalesce_pins.is_empty()
+                    && let Some(pos) = self
+                        .coalesce_pins
+                        .iter()
+                        .position(|pinned| pinned.len() == hot_len && tokens.starts_with(pinned))
+                    && let Some(released) = self.coalesce_pins.remove(pos)
+                {
+                    self.hot.unpin(&released);
+                }
             }
             return Ok(output);
         }

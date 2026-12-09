@@ -113,6 +113,7 @@ quarantine 后编排恢复的演练测试。
 | `output_tokens` / `cached_tokens` | usize | 生成的 token 数 / 复用前缀命中的 token 数 |
 | `ttft_us` / `max_tpot_us` / `e2e_us` | u64 | 来自现有的 measurement |
 | `queue_us` | u64 | 从接收到首次 dispatch 的时间；从未离开队列的请求没有这个字段 |
+| `coalesce_wait_us` | u64 | 请求因共享前缀合并（prefix coalescing）等待 leader 发布的累计微秒数 |
 | `last_token_age_us` | u64 | 最后一个 token 到终态的时间，可以区分请求是卡住了还是客户端刚走 |
 | `elapsed_us` / `bytes` | u64 / usize | 仅准备阶段的行有：准备耗时，以及仍占用的 ingress 字节数 |
 

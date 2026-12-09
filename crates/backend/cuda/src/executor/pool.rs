@@ -121,7 +121,7 @@ impl CudaExecutor {
                 sequences: self.states.len() + self.pool.entries.len(),
                 maximum_sequences: self.maximum_states,
                 has_cached: !self.pool.entries.is_empty(),
-                has_prefix: !self.prefix.is_empty(),
+                has_prefix: self.prefix.has_evictable(),
             };
             match next_room_step(&facts) {
                 RoomStep::Fits => return Ok(()),
@@ -129,8 +129,12 @@ impl CudaExecutor {
                     self.pool.evict();
                 }
                 RoomStep::EvictPrefix => {
-                    self.prefix
-                        .evict_hot(self.loaded.device(), self.slots.as_mut());
+                    if !self
+                        .prefix
+                        .evict_hot(self.loaded.device(), self.slots.as_mut())
+                    {
+                        return Err(self.room_refusal(&facts));
+                    }
                 }
                 RoomStep::Refuse => return Err(self.room_refusal(&facts)),
             }

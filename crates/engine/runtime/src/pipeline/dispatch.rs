@@ -187,19 +187,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             output_credit,
         });
         self.host.queues.dispatch(step.id, &prepared.ids)?;
-        for work in &step.work {
-            let record = self
-                .host
-                .requests
-                .get_mut(work.request)
-                .ok_or_else(|| Error::invariant("dispatched request disappeared"))?;
-            record.status = RequestStatus::Running { step: step.id };
-            record.last_service_us = self.now_us;
-            record
-                .termination
-                .first_dispatch_us
-                .get_or_insert(self.now_us);
-        }
+        self.mark_dispatched_records(step, prepared)?;
         for (index, work) in step.work.iter().enumerate() {
             let record = self
                 .host
@@ -235,5 +223,32 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             0,
         );
         Ok(Vec::new())
+    }
+    fn mark_dispatched_records(
+        &mut self,
+        step: &StepPlan,
+        prepared: &PreparedDispatch,
+    ) -> Result<()> {
+        for (index, work) in step.work.iter().enumerate() {
+            let record = self
+                .host
+                .requests
+                .get_mut(work.request)
+                .ok_or_else(|| Error::invariant("dispatched request disappeared"))?;
+            record.status = RequestStatus::Running { step: step.id };
+            record.last_service_us = self.now_us;
+            if work.role == ExecutionRole::Decode {
+                record.inflight_prefill_end = None;
+                record.inflight_publish_prefix = false;
+            } else {
+                record.inflight_prefill_end = record.prefill_done.checked_add(work.token_count);
+                record.inflight_publish_prefix = prepared.tasks[index].publish_prefix;
+            }
+            record
+                .termination
+                .first_dispatch_us
+                .get_or_insert(self.now_us);
+        }
+        Ok(())
     }
 }

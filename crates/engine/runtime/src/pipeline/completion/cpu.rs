@@ -251,12 +251,14 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         emitted: &mut Vec<EngineOutput>,
     ) -> Result<()> {
         self.host.queues.complete(work.request, step.id)?;
-        self.host
+        let record = self
+            .host
             .requests
             .get_mut(work.request)
-            .ok_or_else(|| Error::invariant("output owner lost"))?
-            .status
-            .transition(RequestStatus::Runnable)?;
+            .ok_or_else(|| Error::invariant("output owner lost"))?;
+        record.status.transition(RequestStatus::Runnable)?;
+        record.inflight_prefill_end = None;
+        record.inflight_publish_prefix = false;
         let mut tokens = DecidedTokens::default();
         for token in output.tokens.drain(..) {
             tokens.push(token);
@@ -358,12 +360,14 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             emitted.push(self.finish(work.request, reason, None)?);
             return Ok(());
         }
-        self.host
+        let record = self
+            .host
             .requests
             .get_mut(work.request)
-            .ok_or_else(|| Error::invariant("CPU output request lost"))?
-            .status
-            .transition(RequestStatus::Runnable)?;
+            .ok_or_else(|| Error::invariant("CPU output request lost"))?;
+        record.status.transition(RequestStatus::Runnable)?;
+        record.inflight_prefill_end = None;
+        record.inflight_publish_prefix = false;
         // A plan prepared while this request was awaiting CPU sampling cannot
         // include its next decode. Rebuild so newly ready rows can join the batch.
         self.discard_prepared();

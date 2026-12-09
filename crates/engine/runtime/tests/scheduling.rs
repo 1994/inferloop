@@ -454,6 +454,9 @@ impl BackendProvider for TimedBackend {
     fn release_state(&mut self, state: StateId) -> Result<()> {
         self.inner.release_state(state)
     }
+    fn reuse_prefix(&mut self, state: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
+        self.inner.reuse_prefix(state, tokens, maximum)
+    }
     fn capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
         self.inner.capture_execution_state()
     }
@@ -779,6 +782,9 @@ impl BackendProvider for PressureBackend {
     }
     fn release_state(&mut self, state: StateId) -> Result<()> {
         self.inner.release_state(state)
+    }
+    fn reuse_prefix(&mut self, state: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
+        self.inner.reuse_prefix(state, tokens, maximum)
     }
     fn submit(
         &mut self,
@@ -1218,5 +1224,259 @@ fn partial_cached_header_does_not_block_longer_prefix_coalescing() {
         follower_cached, long_shared,
         "follower must upgrade from {page}-token warmup hit to full {long_shared}-token prefix without double-counting"
     );
+    e.check_invariants().unwrap();
+}
+
+#[test]
+fn running_gpu_leader_exceeding_stall_budget_keeps_followers_coalesced_and_records_metrics() {
+    let mut cfg = RuntimeConfig {
+        max_num_batched_tokens: 16,
+        ..Default::default()
+    };
+    cfg.scheduler.prefill_chunk_tokens = 16;
+    let b = backend().with_published_prefix_reuse();
+    let m = support::model(ModelId::ONE);
+    let mut e = Engine::new(
+        TimedBackend {
+            inner: b,
+            elapsed: 10,
+            held: true,
+        },
+        m,
+        PrecisionPlan::f32(),
+        &registry(),
+        cfg,
+    )
+    .unwrap();
+    let page = e.config().block_size;
+    let shared_len = 4 * page;
+    let prompt: Vec<u32> = (0..shared_len + 4)
+        .map(|i| u32::try_from(i % 7 + 1).unwrap())
+        .collect();
+    for id in [50_u64, 51_u64] {
+        let mut req = request(id, 100);
+        req.prefix_boundary = Some(prompt.len() - 1);
+        req.input = RequestInput::Sequence {
+            tokens: prompt.clone().into(),
+            media: Vec::new(),
+        };
+        e.submit(req).unwrap();
+    }
+    // Tick 0 dispatches leader (50) on GPU (held) and defers follower (51).
+    let _ = e.tick(0).unwrap();
+    assert!(matches!(
+        e.request(RequestId::new(50).unwrap()).unwrap().status,
+        RequestStatus::Running { .. }
+    ));
+    // Advance 6 seconds (> 4s queued stall budget) while leader is actively Running on GPU:
+    // follower must NOT falsely fall back because an active GPU step is not queue starvation.
+    for step in 1..=6_u64 {
+        let _ = e.tick(step * 1_000_000).unwrap();
+    }
+    assert_eq!(
+        e.metrics().coalesce_fallbacks,
+        0,
+        "actively Running GPU leader must not trigger stall fallback"
+    );
+    // Release GPU and let both requests finish; follower must coalesce and hit the full prefix.
+    e.backend_mut().held = false;
+    let mut t = 6_000_100_u64;
+    while e.inspect().active_requests > 0 && t < 6_500_000 {
+        let _ = e.tick(t).unwrap();
+        t += 100;
+    }
+    assert_eq!(e.inspect().active_requests, 0);
+    let follower = e.request(RequestId::new(51).unwrap()).unwrap();
+    assert_eq!(
+        follower
+            .completed
+            .as_ref()
+            .unwrap()
+            .measurement
+            .cached_tokens,
+        shared_len
+    );
+    assert!(follower.coalesce_wait_us >= 6_000_000);
+    assert_eq!(e.metrics().coalesce_resumes, 1);
+    assert_eq!(e.metrics().coalesce_fallbacks, 0);
+    assert_eq!(e.metrics().coalesce_wait.count, 1);
+    e.check_invariants().unwrap();
+}
+
+#[test]
+fn overshoot_running_leader_without_publish_does_not_trap_followers() {
+    let mut cfg = RuntimeConfig {
+        max_num_batched_tokens: 128,
+        ..Default::default()
+    };
+    cfg.scheduler.prefill_chunk_tokens = 128;
+    let mut e = timed_engine(cfg, 10);
+    let page = e.config().block_size;
+    let prompt: Vec<u32> = (0..4 * page + 4)
+        .map(|i| u32::try_from(i % 7 + 1).unwrap())
+        .collect();
+    // Leader (60) has no prefix_boundary, so its single full-prompt chunk runs with publish_prefix=false.
+    let mut leader = request(60, 100);
+    leader.prefix_boundary = None;
+    leader.input = RequestInput::Sequence {
+        tokens: prompt.clone().into(),
+        media: Vec::new(),
+    };
+    e.submit(leader).unwrap();
+    e.backend_mut().held = true;
+    let _ = e.tick(0).unwrap();
+    assert!(matches!(
+        e.request(RequestId::new(60).unwrap()).unwrap().status,
+        RequestStatus::Running { .. }
+    ));
+    // Follower (61) arrives after leader is already dispatched past their shared prefix without publishing.
+    let mut follower = request(61, 100);
+    follower.prefix_boundary = None;
+    follower.input = RequestInput::Sequence {
+        tokens: prompt.into(),
+        media: Vec::new(),
+    };
+    e.submit(follower).unwrap();
+    let _ = e.tick(1_000).unwrap();
+    e.backend_mut().held = false;
+    let mut t = 2_000_u64;
+    while e.inspect().active_requests > 0 && t < 50_000 {
+        let _ = e.tick(t).unwrap();
+        t += 100;
+    }
+    assert_eq!(e.inspect().active_requests, 0);
+    assert_eq!(
+        e.request(RequestId::new(61).unwrap())
+            .unwrap()
+            .coalesce_wait_us,
+        0,
+        "follower must not defer behind a running leader chunk that overshoots without publishing"
+    );
+    assert_eq!(e.metrics().coalesce_resumes, 0);
+    assert_eq!(e.metrics().coalesce_fallbacks, 0);
+    e.check_invariants().unwrap();
+}
+
+#[test]
+fn follower_deadline_caps_coalesce_wait_and_records_fallback_telemetry() {
+    let mut cfg = RuntimeConfig {
+        max_num_batched_tokens: 16,
+        ..Default::default()
+    };
+    cfg.scheduler.prefill_chunk_tokens = 16;
+    let mut e = timed_engine(cfg, 10);
+    let page = e.config().block_size;
+    let prompt: Vec<u32> = (0..4 * page + 4)
+        .map(|i| u32::try_from(i % 7 + 1).unwrap())
+        .collect();
+    let mut leader = request(70, 100);
+    leader.prefix_boundary = Some(prompt.len() - 1);
+    leader.input = RequestInput::Sequence {
+        tokens: prompt.clone().into(),
+        media: Vec::new(),
+    };
+    let mut follower = request(71, 100);
+    follower.prefix_boundary = Some(prompt.len() - 1);
+    follower.qos.deadline_us = Some(20_000);
+    follower.input = RequestInput::Sequence {
+        tokens: prompt.into(),
+        media: Vec::new(),
+    };
+    e.submit(leader).unwrap();
+    e.submit(follower).unwrap();
+    e.backend_mut().held = true;
+    let _ = e.tick(0).unwrap();
+    // At half of the follower's 20ms deadline (10ms), follower must fall back even though leader is Running.
+    let _ = e.tick(10_000).unwrap();
+    assert_eq!(e.metrics().coalesce_fallbacks, 1);
+    assert_eq!(e.metrics().coalesce_wait.count, 1);
+    assert!(
+        e.request(RequestId::new(71).unwrap())
+            .unwrap()
+            .coalesce_wait_us
+            >= 10_000
+    );
+    e.backend_mut().held = false;
+    let mut t = 10_100_u64;
+    while e.inspect().active_requests > 0 && t < 19_000 {
+        let _ = e.tick(t).unwrap();
+        t += 100;
+    }
+    assert_eq!(e.inspect().active_requests, 0);
+    e.check_invariants().unwrap();
+}
+
+#[test]
+fn async_output_worker_multi_chunk_leader_coalesces_all_followers() {
+    use std::thread::sleep;
+    use std::time::Duration;
+    let mut cfg = RuntimeConfig {
+        max_num_batched_tokens: 16,
+        ..Default::default()
+    };
+    cfg.scheduler.prefill_chunk_tokens = 16;
+    let backend = backend().with_published_prefix_reuse();
+    let model = support::model(ModelId::ONE);
+    let mut e = Engine::new(backend, model, PrecisionPlan::f32(), &registry(), cfg)
+        .unwrap()
+        .into_threaded(32, Duration::from_secs(5))
+        .unwrap();
+    let page = e.config().block_size;
+    let shared_len = 4 * page;
+    let base: Vec<u32> = (0..shared_len)
+        .map(|i| u32::try_from(i % 7 + 1).unwrap())
+        .collect();
+    let preparer = e.request_preparer().unwrap();
+    for (idx, id) in [80_u64, 81, 82, 83].into_iter().enumerate() {
+        let mut tokens = base.clone();
+        tokens.extend([10 + u32::try_from(idx).unwrap(), 11, 12, 13]);
+        let mut req = request(id, 100);
+        req.prefix_boundary = Some(tokens.len() - 1);
+        req.input = RequestInput::Sequence {
+            tokens: tokens.into(),
+            media: Vec::new(),
+        };
+        let ready_req = preparer.prepare(req).unwrap();
+        let mut quote = e.admission_quote(&ready_req).unwrap();
+        let bytes = loop {
+            if let Some(infer_spi::ResourceReply::ReservationBytes(bytes)) = quote.poll().unwrap() {
+                break bytes;
+            }
+            sleep(Duration::from_micros(200));
+        };
+        e.submit_quoted_with_trace(ready_req, bytes, None).unwrap();
+    }
+    let mut now = 1_u64;
+    for _ in 0..40_000 {
+        let _ = e.tick(now).unwrap();
+        if e.is_idle() {
+            break;
+        }
+        // Advance the logical clock past the output-stage coalescing window on every tick so
+        // `schedule_next()` actively runs while the leader is parked in `Waiting(BackendBusy)`.
+        now += 1_000;
+    }
+    assert!(
+        e.is_idle(),
+        "engine must complete all 4 concurrent requests"
+    );
+    let cached: Vec<usize> = [80_u64, 81, 82, 83]
+        .into_iter()
+        .map(|id| {
+            e.request(RequestId::new(id).unwrap())
+                .unwrap()
+                .completed
+                .as_ref()
+                .unwrap()
+                .measurement
+                .cached_tokens
+        })
+        .collect();
+    let hits = cached.iter().filter(|&&c| c == shared_len).count();
+    assert_eq!(
+        hits, 3,
+        "exactly 3 of 4 concurrent requests must coalesce and hit full {shared_len}-token prefix under async output worker; got cached={cached:?}"
+    );
+    assert_eq!(e.metrics().coalesce_fallbacks, 0);
     e.check_invariants().unwrap();
 }

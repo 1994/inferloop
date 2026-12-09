@@ -1,7 +1,12 @@
 use super::index;
-use super::prefix_flight::{DEFAULT_COALESCE_STALL_BUDGET_US, FollowDecision};
+use super::prefix_flight::{
+    CoalesceBudget, DEFAULT_COALESCE_STALL_BUDGET_US, FollowDecision, MAX_COALESCE_WAIT_US,
+};
 use crate::{Engine, RequestRecord};
-use infer_core::event::CpuStage;
+use infer_core::event::{
+    COALESCE_OUTCOME_FALLBACK, COALESCE_OUTCOME_RESUMED, CpuStage, EventKind, ObjectKind,
+    SemanticEvent,
+};
 use infer_core::{Error, RequestId, Result};
 use infer_ir::{ExecutionRole, PageGrowth, ReadyWork, Workload};
 use infer_spi::{BackendProvider, SchedulingPolicy};
@@ -18,15 +23,39 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         self.host.requests.restore_dirty(dirty);
         result
     }
+    fn record_coalesce_outcome(
+        &mut self,
+        id: RequestId,
+        leader: RequestId,
+        waited_us: u64,
+        shared_tokens: usize,
+        outcome: u32,
+    ) -> Result<()> {
+        let record = self
+            .host
+            .requests
+            .get_mut(id)
+            .ok_or_else(|| Error::invariant("coalesced follower lost"))?;
+        record.coalesce_wait_us = record.coalesce_wait_us.saturating_add(waited_us);
+        self.emit_semantic(SemanticEvent {
+            timestamp_us: self.now_us,
+            kind: EventKind::PrefixCoalesced,
+            object_kind: ObjectKind::Request,
+            reserved: outcome,
+            object_id: id.get(),
+            correlation_id: leader.get(),
+            arg0: waited_us,
+            arg1: shared_tokens as u64,
+        });
+        Ok(())
+    }
     fn coalesce_prefix_candidates(&mut self, candidates: &[RequestId]) -> Result<()> {
         let page = self.config.block_size;
-        // Bound coalescing stall waits to half the queue-wait limit so coalescing never pushes a
-        // follower past its own queue deadline while defaulting to DEFAULT_COALESCE_STALL_BUDGET_US.
+        // Bound coalescing waits to half the queue-wait limit (and half any request deadline) so
+        // coalescing never pushes a follower past its own deadline.
         let half_queue_wait = (self.config.max_queue_wait_us / 2).max(1);
-        let stall_budget_us = DEFAULT_COALESCE_STALL_BUDGET_US.min(half_queue_wait);
-        let timing = (self.now_us, stall_budget_us);
         for &id in candidates {
-            let Some(anchor) = self
+            let Some((anchor, deadline_half)) = self
                 .host
                 .requests
                 .known(id)
@@ -34,21 +63,58 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 .filter(|record| {
                     record.prefill_done == record.cached_tokens && record.media.is_none()
                 })
-                .and_then(|record| record.prefix_anchor)
+                .and_then(|record| {
+                    let deadline_half =
+                        record.request.qos.deadline_us.map_or(u64::MAX, |deadline| {
+                            (deadline.saturating_sub(record.accepted_us) / 2).max(1)
+                        });
+                    record.prefix_anchor.map(|anchor| (anchor, deadline_half))
+                })
             else {
                 continue;
             };
+            let max_wait_us = MAX_COALESCE_WAIT_US.min(half_queue_wait).min(deadline_half);
+            let budget = CoalesceBudget {
+                now: self.now_us,
+                stall_budget: DEFAULT_COALESCE_STALL_BUDGET_US.min(max_wait_us),
+                max_wait: max_wait_us,
+            };
             match self
                 .prefix_flights
-                .claim_or_follow(id, anchor, page, timing, &self.host.requests)
+                .claim_or_follow(id, anchor, page, budget, &self.host.requests)
             {
                 FollowDecision::Run => {}
-                FollowDecision::TimedOutFallback { leader, waited_us } => {
+                FollowDecision::Resumed {
+                    leader,
+                    waited_us,
+                    shared_tokens,
+                } => {
+                    self.record_coalesce_outcome(
+                        id,
+                        leader,
+                        waited_us,
+                        shared_tokens,
+                        COALESCE_OUTCOME_RESUMED,
+                    )?;
+                }
+                FollowDecision::TimedOutFallback {
+                    leader,
+                    waited_us,
+                    shared_tokens,
+                } => {
+                    self.record_coalesce_outcome(
+                        id,
+                        leader,
+                        waited_us,
+                        shared_tokens,
+                        COALESCE_OUTCOME_FALLBACK,
+                    )?;
                     tracing::debug!(
                         target: "infer::runtime",
                         request = id.get(),
                         leader = leader.get(),
                         waited_us,
+                        shared_tokens,
                         "prefix coalescing wait budget reached; falling back to independent prefill"
                     );
                 }

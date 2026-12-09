@@ -240,3 +240,121 @@ fn tiered_prefix_cache_demotes_hot_victims_and_promotes_cold_hits() {
     assert_eq!(hot_hit, Some(1));
     assert_eq!(tiered.hot_hits, 1);
 }
+
+#[test]
+fn reuse_aware_eviction_prefers_evicting_shorter_cold_prefix_over_longer_prefix() {
+    let mut cache = PrefixCache::with_policy(b"cost-aware", 4, 300, 2, SnapshotScan)
+        .unwrap()
+        .with_eviction_policy(EvictionPolicy::ReuseAware);
+    let long_prefix: Vec<u32> = (1..=16).collect();
+    let short_prefix: Vec<u32> = vec![101, 102, 103, 104];
+    let newcomer: Vec<u32> = vec![201, 202, 203, 204];
+    // Insert the expensive 16-token prefix first (older in LRU), then the cheap 4-token prefix.
+    assert_eq!(
+        cache.insert(long_prefix.clone(), 1_u32, 100).unwrap(),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        cache.insert(short_prefix, 2_u32, 100).unwrap(),
+        Vec::<u32>::new()
+    );
+    assert!(cache.has_evictable());
+    // Neither entry has hits yet; cost-weighted ReuseAware must evict the cheaper 4-token entry.
+    let evicted = cache.insert(newcomer.clone(), 3, 100).unwrap();
+    assert_eq!(evicted, vec![2]);
+    assert!(cache.contains(&long_prefix));
+    assert!(cache.contains(&newcomer));
+    // Pinning all entries rejects new publications and tracks pin_rejections.
+    assert!(cache.pin(&long_prefix));
+    assert!(cache.pin(&newcomer));
+    assert!(!cache.has_evictable());
+    let rejected = cache.insert(vec![301, 302, 303, 304], 4, 100).unwrap();
+    assert_eq!(rejected, vec![4]);
+    assert_eq!(cache.pin_rejections, 1);
+}
+
+#[test]
+fn tiered_publish_pinned_protects_until_follower_reuse_and_bounds_ring() {
+    struct NoColdDemote;
+    impl PrefixDemote<u32, u32> for NoColdDemote {
+        type Error = infer_core::Error;
+        fn demote(&mut self, _: &[u32], _: u32) -> Result<Option<(u32, u64)>, Self::Error> {
+            Ok(None)
+        }
+    }
+    struct DirectHotTier;
+    impl PrefixTier<u32, u32> for DirectHotTier {
+        type Output = u32;
+        type Error = infer_core::Error;
+        fn compatible_hot(&self, _: &[u32], _: &u32) -> bool {
+            true
+        }
+        fn compatible_cold(&self, _: &[u32], _: &u32) -> bool {
+            false
+        }
+        fn reuse_hot(&mut self, _: &[u32], hot: &u32) -> Result<u32, Self::Error> {
+            Ok(*hot)
+        }
+        fn reuse_cold(&mut self, _: &[u32], _: &u32) -> Result<ColdRestore<u32, u32>, Self::Error> {
+            unreachable!("cold tier unused in this test")
+        }
+    }
+
+    let mut tiered =
+        TieredPrefixCache::with_policy(b"pin-ring", 4, (20, 2), (100, 4), SnapshotScan).unwrap();
+    let mut demoter = NoColdDemote;
+    let shared = vec![1, 2, 3, 4];
+    let _ = tiered
+        .publish_pinned_with(
+            PrefixSnapshot {
+                tokens: shared.clone(),
+                value: 11,
+                bytes: 10,
+            },
+            &mut demoter,
+        )
+        .unwrap();
+    assert_eq!(tiered.hot().pinned_count(), 1);
+    // Two unrelated unpinned publishes fill and evict each other without evicting the pinned shared prefix.
+    for (idx, val) in [(20_u32, 22_u32), (30_u32, 33_u32)] {
+        let _ = tiered
+            .publish_with(
+                PrefixSnapshot {
+                    tokens: vec![idx, idx + 1, idx + 2, idx + 3],
+                    value: val,
+                    bytes: 10,
+                },
+                &mut demoter,
+            )
+            .unwrap();
+    }
+    assert!(tiered.hot().contains(&shared));
+    assert!(tiered.has_evictable_hot());
+    // First follower hot reuse automatically releases the coalesce pin.
+    let mut tier = DirectHotTier;
+    assert_eq!(
+        tiered
+            .reuse_tiered(&[1, 2, 3, 4, 99], 5, &mut tier)
+            .unwrap(),
+        Some(11)
+    );
+    assert_eq!(tiered.hot().pinned_count(), 0);
+
+    // Bounded pin ring rotates oldest pins out so cancelled followers never leak pins.
+    let mut wide =
+        TieredPrefixCache::with_policy(b"ring-cap", 4, (200, 20), (100, 4), SnapshotScan).unwrap();
+    for idx in 0..12_u32 {
+        let _ = wide
+            .publish_pinned_with(
+                PrefixSnapshot {
+                    tokens: vec![idx, idx + 1, idx + 2, idx + 3],
+                    value: idx,
+                    bytes: 10,
+                },
+                &mut demoter,
+            )
+            .unwrap();
+    }
+    assert_eq!(wide.hot().pinned_count(), 8);
+    assert!(wide.has_evictable_hot());
+}
