@@ -134,6 +134,21 @@ struct Q6_KBlocks {
   struct Span {
     device const uchar* low; device const uchar* high; device const char* scales; float d; uint part;
     void decode(uint at, uint n, thread float* out) const {
+      // Whole aligned pairs read both bytes of low and high as one 16-bit load each (the block
+      // keeps every field at an even offset); the arithmetic per value is unchanged.
+      if((at|n)%2==0) {
+        device const ushort* low2=reinterpret_cast<device const ushort*>(low);
+        device const ushort* high2=reinterpret_cast<device const ushort*>(high);
+        uint shift=part<2 ? 0 : 4, hshift=2*part;
+        for(uint i=at;i<at+n;i+=2) {
+          uint l=low2[i/2], h=high2[i/2];
+          float scale=d*float(scales[i/16]);
+          uint c0=((l>>shift)&15)|((h>>hshift)&3)<<4, c1=((l>>(8+shift))&15)|((h>>(8+hshift))&3)<<4;
+          out[i-at]=scale*float(int(c0)-32);
+          out[i-at+1]=scale*float(int(c1)-32);
+        }
+        return;
+      }
       for(uint i=at;i<at+n;i++) {
         uint code=(part<2 ? low[i]&15 : low[i]>>4)|((high[i]>>(2*part))&3)<<4;
         out[i-at]=d*float(scales[i/16])*float(int(code)-32);
