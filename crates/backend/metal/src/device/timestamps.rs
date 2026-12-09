@@ -5,8 +5,8 @@
 use infer_core::{Error, ErrorCode, Result};
 use metal::{
     CommandBufferRef, ComputeCommandEncoderRef, ComputePassDescriptor, CounterSampleBuffer,
-    CounterSampleBufferDescriptor, Device, MTLCounterSamplingPoint, MTLStorageMode, NSRange,
-    objc::runtime::Object,
+    CounterSampleBufferDescriptor, Device, DeviceRef, MTLCounterSamplingPoint, MTLStorageMode,
+    NSRange, objc::runtime::Object,
 };
 use objc::{msg_send, sel, sel_impl};
 use std::slice::from_raw_parts;
@@ -29,14 +29,23 @@ impl PassTimestamps {
     /// Returns an unsupported error when the device cannot sample timestamps at compute-pass
     /// boundaries, and a capacity error when it refuses a buffer of this size.
     pub fn new(device: &Device, passes: usize) -> Result<Self> {
+        let unsupported =
+            || Error::unsupported("Metal device cannot sample timestamps at pass boundaries");
+        if !device.supports_counter_sampling(MTLCounterSamplingPoint::AtStageBoundary) {
+            return Err(unsupported());
+        }
+        // `counter_sets` dereferences the array unchecked; virtualized GPUs return nil.
+        let device_ref: &DeviceRef = device;
+        // SAFETY: `counterSets` is a documented MTLDevice selector returning an NSArray or nil.
+        let sets: *mut Object = unsafe { msg_send![device_ref, counterSets] };
+        if sets.is_null() {
+            return Err(unsupported());
+        }
         let set = device
             .counter_sets()
             .into_iter()
             .find(|set| set.name() == TIMESTAMP_SET)
-            .filter(|_| device.supports_counter_sampling(MTLCounterSamplingPoint::AtStageBoundary))
-            .ok_or_else(|| {
-                Error::unsupported("Metal device cannot sample timestamps at pass boundaries")
-            })?;
+            .ok_or_else(unsupported)?;
         let count = passes
             .checked_mul(SAMPLES_PER_PASS)
             .and_then(|n| u64::try_from(n).ok())

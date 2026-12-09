@@ -579,7 +579,14 @@ fn node_timing_attributes_every_dispatching_node_inside_the_step() -> TestResult
         },
         ..Default::default()
     };
-    let mut timed = MetalBackend::from_package(&mut package, timing(DeviceTimingMode::Node))?;
+    let mut timed = match MetalBackend::from_package(&mut package, timing(DeviceTimingMode::Node)) {
+        Err(error) if error.code == ErrorCode::Unsupported => {
+            // Virtualized GPUs (hosted CI) cannot sample timestamps; loading must say so.
+            eprintln!("skipping: {error}");
+            return Ok(());
+        }
+        loaded => loaded?,
+    };
     let mut plain = MetalBackend::from_package(&mut package, timing(DeviceTimingMode::Off))?;
     let program = program(&timed)?;
     timed.reserve_state(StateId::ONE, StateReservation::new(32))?;
