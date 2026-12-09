@@ -94,6 +94,14 @@ pub fn prometheus_retention(
             "infer_prefix_tokens_reused_total",
             metrics.prefix_tokens_reused,
         ),
+        (
+            "infer_prefix_coalesce_resumes_total",
+            metrics.coalesce_resumes,
+        ),
+        (
+            "infer_prefix_coalesce_fallbacks_total",
+            metrics.coalesce_fallbacks,
+        ),
         ("infer_event_ring_dropped_total", gauges.event_ring_dropped),
         (
             "infer_collector_metadata_dropped_total",
@@ -122,6 +130,7 @@ pub fn prometheus_retention(
             "infer_resource_preparation_seconds",
             &metrics.resource_preparation,
         ),
+        ("infer_prefix_coalesce_wait_seconds", &metrics.coalesce_wait),
     ] {
         histogram_lines(&mut lines, name, &backend, histogram);
     }

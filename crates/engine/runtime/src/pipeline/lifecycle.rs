@@ -1,5 +1,6 @@
 //! Cancellation and terminal ownership converge through one finish operation.
-use crate::{CompletedRequest, Engine, EngineOutput, Termination};
+use crate::{CompletedRequest, Engine, EngineOutput, TenantShare, Termination};
+use infer_core::map::BoundedMap;
 use infer_core::{
     CancelSource, Error, ErrorCode, FinishReason, RequestId, RequestStage, RequestStatus, Result,
     event::EventKind, event::ObjectKind, event::SemanticEvent,
@@ -9,6 +10,7 @@ use infer_observe::DiagnosticCode;
 use infer_quality::RequestMeasurement;
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use std::mem::take;
+use std::sync::Arc;
 
 impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     /// # Errors
@@ -258,23 +260,17 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         }
         self.host.queues.remove(id)?;
         self.state.release(state)?;
-        let tenant = self
-            .tenants
-            .get_mut(r.request.qos.tenant.as_str())
-            .ok_or_else(|| Error::invariant("finishing tenant disappeared"))?;
-        tenant.active = tenant
-            .active
-            .checked_sub(1)
-            .ok_or_else(|| Error::invariant("tenant active count underflow"))?;
-        tenant.tokens = tenant
-            .tokens
-            .checked_sub(r.plan.reserved_tokens)
-            .ok_or_else(|| Error::invariant("tenant token count underflow"))?;
-        tenant.pages = tenant
-            .pages
-            .checked_sub(r.plan.reserved_tokens.div_ceil(self.config.block_size))
-            .ok_or_else(|| Error::invariant("tenant page count underflow"))?;
+        let reserved_tokens = r.plan.reserved_tokens;
+        let tenant_name = r.request.qos.tenant.as_str();
+        release_tenant_active(
+            &mut self.tenants,
+            tenant_name,
+            reserved_tokens,
+            self.config.block_size,
+        )?;
         r.state = None;
+        r.inflight_prefill_end = None;
+        r.inflight_publish_prefix = false;
         r.status
             .transition(RequestStatus::Finished(reason.clone()))?;
         r.pending_finish = None;
@@ -311,6 +307,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             queue_us: termination
                 .first_dispatch_us
                 .map(|t| t.saturating_sub(r.accepted_us)),
+            coalesce_wait_us: r.coalesce_wait_us,
             last_token_age_us: r.last_token_us.map(|t| self.now_us.saturating_sub(t)),
         });
         r.completed = Some(completed.clone());
@@ -417,6 +414,8 @@ struct TerminalLine<'a> {
     termination: Termination,
     /// Acceptance to first dispatch; absent for a request that never left its queue.
     queue_us: Option<u64>,
+    /// Cumulative microseconds spent deferred behind a shared-prefix leader.
+    coalesce_wait_us: u64,
     /// Last token to the ending: a stalled request and a requester that just left differ here.
     last_token_age_us: Option<u64>,
 }
@@ -447,6 +446,7 @@ fn log_finish(line: &TerminalLine<'_>) {
             max_tpot_us = measurement.max_tpot_us,
             e2e_us = measurement.e2e_us,
             queue_us = line.queue_us,
+            coalesce_wait_us = line.coalesce_wait_us,
             last_token_age_us = line.last_token_age_us,
             "request finished"
         );
@@ -465,6 +465,7 @@ fn log_finish(line: &TerminalLine<'_>) {
             max_tpot_us = measurement.max_tpot_us,
             e2e_us = measurement.e2e_us,
             queue_us = line.queue_us,
+            coalesce_wait_us = line.coalesce_wait_us,
             last_token_age_us = line.last_token_age_us,
             "request finished unsuccessfully"
         );
@@ -480,4 +481,28 @@ const fn kept_on_finish(reason: &FinishReason, requested: FinishedState) -> Fini
             FinishedState::Release
         }
     }
+}
+
+fn release_tenant_active(
+    tenants: &mut BoundedMap<Arc<str>, TenantShare>,
+    tenant_name: &str,
+    reserved_tokens: usize,
+    block_size: usize,
+) -> Result<()> {
+    let tenant = tenants
+        .get_mut(tenant_name)
+        .ok_or_else(|| Error::invariant("finishing tenant disappeared"))?;
+    tenant.active = tenant
+        .active
+        .checked_sub(1)
+        .ok_or_else(|| Error::invariant("tenant active count underflow"))?;
+    tenant.tokens = tenant
+        .tokens
+        .checked_sub(reserved_tokens)
+        .ok_or_else(|| Error::invariant("tenant token count underflow"))?;
+    tenant.pages = tenant
+        .pages
+        .checked_sub(reserved_tokens.div_ceil(block_size))
+        .ok_or_else(|| Error::invariant("tenant page count underflow"))?;
+    Ok(())
 }

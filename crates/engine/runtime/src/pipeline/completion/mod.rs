@@ -279,6 +279,8 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         }
         self.host.queues.complete(work.request, step.id)?;
         r.status.transition(RequestStatus::Runnable)?;
+        r.inflight_prefill_end = None;
+        r.inflight_publish_prefix = false;
         let output = self
             .output_job(work, output)?
             .process(self.workloads.as_ref(), &mut self.host.sampling)?;
@@ -305,6 +307,8 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             .get_mut(work.request)
             .ok_or_else(|| Error::invariant("completion request lost"))?;
         r.constraint = output.constraint.take();
+        r.inflight_prefill_end = None;
+        r.inflight_publish_prefix = false;
         if r.status != RequestStatus::Runnable {
             return Err(Error::invariant("completion owner is not runnable"));
         }

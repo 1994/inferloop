@@ -243,6 +243,58 @@ fn finish_causes_count_by_cancel_source_and_error_code() {
 }
 
 #[test]
+fn coalesce_metrics_record_resumes_fallbacks_and_export_prometheus() {
+    use infer_core::event::{COALESCE_OUTCOME_FALLBACK, COALESCE_OUTCOME_RESUMED};
+    let mut metrics = RuntimeMetrics::default();
+    metrics.record(&SemanticEvent {
+        timestamp_us: 100,
+        kind: EventKind::PrefixCoalesced,
+        object_kind: ObjectKind::Request,
+        reserved: COALESCE_OUTCOME_RESUMED,
+        object_id: 2,
+        correlation_id: 1,
+        arg0: 2_500,
+        arg1: 8192,
+    });
+    metrics.record(&SemanticEvent {
+        timestamp_us: 200,
+        kind: EventKind::PrefixCoalesced,
+        object_kind: ObjectKind::Request,
+        reserved: COALESCE_OUTCOME_FALLBACK,
+        object_id: 3,
+        correlation_id: 1,
+        arg0: 4_000_000,
+        arg1: 8192,
+    });
+    assert_eq!(metrics.count(EventKind::PrefixCoalesced), 2);
+    assert_eq!(metrics.coalesce_resumes, 1);
+    assert_eq!(metrics.coalesce_fallbacks, 1);
+    assert_eq!(metrics.coalesce_wait.count, 2);
+    assert_eq!(metrics.coalesce_wait.max_us, 4_000_000);
+    let gauges = export::ResourceGauges {
+        backend: "cuda".into(),
+        ready: true,
+        active_requests: 0,
+        inflight_steps: 0,
+        resource_waiters: 0,
+        output_waiters: 0,
+        output_batches: 0,
+        logical_pages: 0,
+        free_logical_pages: 0,
+        active_kv_blocks: 0,
+        cached_kv_blocks: 0,
+        available_kv_blocks: 0,
+        kv_pool_bytes: 0,
+        event_ring_dropped: 0,
+        collector_metadata_dropped: 0,
+    };
+    let output = export::prometheus(&metrics, &gauges, &ObservationStore::new(2).unwrap());
+    assert!(output.contains("infer_prefix_coalesce_resumes_total{backend=\"cuda\"} 1\n"));
+    assert!(output.contains("infer_prefix_coalesce_fallbacks_total{backend=\"cuda\"} 1\n"));
+    assert!(output.contains("infer_prefix_coalesce_wait_seconds_count{backend=\"cuda\"} 2\n"));
+}
+
+#[test]
 fn shared_window_survives_tail_mutation_and_multiple_page_evictions() -> Result<()> {
     for capacity in [1, 2, 127, 128, 129, 257] {
         let mut store = ObservationStore::new(capacity)?;

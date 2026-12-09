@@ -179,6 +179,11 @@ impl PrefixStore {
     }
 
     #[must_use]
+    pub fn has_evictable(&self) -> bool {
+        self.cache.has_evictable_hot()
+    }
+
+    #[must_use]
     pub const fn cached_tokens(&self) -> usize {
         self.cache.hot().cached_tokens()
     }
@@ -219,8 +224,45 @@ impl PrefixStore {
         slots: Option<&mut SlotPool>,
         snapshot: CachedPrefix,
     ) -> Result<()> {
+        let before_demotions = self.cache.demotions;
         let mut demoter = HostDemoter { device, slots };
         let _ = self.cache.publish_with(snapshot, &mut demoter)?;
+        if self.cache.demotions > before_demotions {
+            tracing::debug!(
+                target: "infer::cuda",
+                demotions = self.cache.demotions,
+                hot_entries = self.cache.hot().len(),
+                cold_entries = self.cache.cold().len(),
+                "demoted evicted GPU prefix snapshot to host RAM"
+            );
+        }
+        Ok(())
+    }
+
+    /// Publish a freshly coalesced device snapshot with bounded follower-attach pin protection so
+    /// concurrent bursts cannot evict it before waiting followers attach.
+    ///
+    /// # Errors
+    /// Propagates cache publication or host demotion errors.
+    pub fn publish_pinned(
+        &mut self,
+        device: &CudaDevice,
+        slots: Option<&mut SlotPool>,
+        snapshot: CachedPrefix,
+    ) -> Result<()> {
+        let before_demotions = self.cache.demotions;
+        let mut demoter = HostDemoter { device, slots };
+        let _ = self.cache.publish_pinned_with(snapshot, &mut demoter)?;
+        if self.cache.demotions > before_demotions {
+            tracing::debug!(
+                target: "infer::cuda",
+                demotions = self.cache.demotions,
+                pinned = self.cache.hot().pinned_count(),
+                hot_entries = self.cache.hot().len(),
+                cold_entries = self.cache.cold().len(),
+                "demoted evicted GPU prefix snapshot to host RAM during pinned publish"
+            );
+        }
         Ok(())
     }
 
@@ -246,7 +288,18 @@ impl PrefixStore {
         maximum: usize,
         restore: &mut Restore<'_>,
     ) -> Result<Option<usize>> {
-        self.cache.reuse_tiered(tokens, maximum, restore)
+        let before_cold = self.cache.cold_hits;
+        let matched = self.cache.reuse_tiered(tokens, maximum, restore)?;
+        if self.cache.cold_hits > before_cold {
+            tracing::debug!(
+                target: "infer::cuda",
+                cold_hits = self.cache.cold_hits,
+                promotions = self.cache.promotions,
+                matched_tokens = matched.unwrap_or(0),
+                "restored prefix snapshot from host RAM cold tier"
+            );
+        }
+        Ok(matched)
     }
 }
 

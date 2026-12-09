@@ -11,6 +11,7 @@ pub struct PreparedNext {
     decision: SchedulingDecision,
     versions: Vec<u64>,
     cost_epoch: u64,
+    prefix_publish_epoch: u64,
 }
 impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     pub(crate) fn discard_prepared(&mut self) {
@@ -57,6 +58,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                     decision,
                     versions,
                     cost_epoch: self.host.cost_epoch,
+                    prefix_publish_epoch: self.prefix_publish_epoch,
                 });
                 Ok(())
             }
@@ -75,6 +77,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             return Ok(false);
         };
         let valid = self.host.cost_epoch == prepared.cost_epoch
+            && self.prefix_publish_epoch == prepared.prefix_publish_epoch
             && self.preemption_focus.is_none()
             && prepared
                 .ready

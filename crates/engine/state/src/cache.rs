@@ -22,6 +22,8 @@ const FINGERPRINT_LANES: usize = 2;
 type Fingerprint = [u64; FINGERPRINT_LANES];
 /// Fraction divisor applied to reuse heat during a second-chance eviction scan.
 const REUSE_HEAT_DECAY_DIVISOR: u64 = 2;
+/// Bounded lookahead window of oldest unpinned entries compared during cost/reuse-aware eviction.
+const REUSE_EVICTION_WINDOW: usize = 8;
 
 /// Eviction strategy over unpinned cache entries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -64,6 +66,8 @@ pub struct PrefixCache<V, M: PrefixPolicy = BlockHash> {
     pub hits: u64,
     pub reused_tokens: u64,
     pub evictions: u64,
+    /// Publications rejected because every resident entry was actively pinned.
+    pub pin_rejections: u64,
 }
 impl<V> PrefixCache<V> {
     /// # Errors
@@ -109,6 +113,7 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
             hits: 0,
             reused_tokens: 0,
             evictions: 0,
+            pin_rejections: 0,
         })
     }
     // Both publication and lookup hash the same block boundaries. The state stays local to this
@@ -335,6 +340,11 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
     pub fn pinned_count(&self) -> usize {
         self.entries.values().filter(|entry| entry.pins > 0).count()
     }
+    /// Whether at least one unpinned entry can be evicted to reclaim space.
+    #[must_use]
+    pub fn has_evictable(&self) -> bool {
+        self.entries.values().any(|entry| entry.pins == 0)
+    }
     /// Publish a backend's completed snapshot through the same budget and eviction policy.
     /// Returned values own the rejected/replaced/evicted backend storage for caller cleanup.
     /// # Errors
@@ -346,45 +356,86 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
         }
         Ok(retired)
     }
-    /// Evict the least-valuable unpinned entry, giving previously reused prefixes a second
-    /// chance before eviction, and return its full snapshot for optional tier demotion.
+    /// Evict the least-valuable unpinned entry, giving previously reused and longer prefixes a
+    /// second chance under [`EvictionPolicy::ReuseAware`], and return its full snapshot for
+    /// optional tier demotion.
     pub fn evict_oldest_snapshot(&mut self) -> Option<PrefixSnapshot<V>> {
-        let total = self.entries.len();
-        if total == 0 {
+        if self.entries.is_empty() {
             return None;
         }
-        // Pass 1: second-chance scan that skips pinned entries and decays reuse heat once.
-        let mut fallback: Option<Fingerprint> = None;
+        match self.eviction {
+            EvictionPolicy::Lru => self.evict_lru_unpinned(),
+            EvictionPolicy::ReuseAware => self.evict_reuse_aware_unpinned(),
+        }
+    }
+    fn requeue_entry(&mut self, key: Fingerprint, decay_heat: bool) {
+        let tick = self.tick();
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if decay_heat {
+                entry.hits /= REUSE_HEAT_DECAY_DIVISOR;
+            }
+            entry.touched = tick;
+            self.lru.insert(PrefixId(key), tick);
+        }
+    }
+    fn evict_lru_unpinned(&mut self) -> Option<PrefixSnapshot<V>> {
+        let total = self.entries.len();
         for _ in 0..total {
             let PrefixId(key) = self.lru.pop_oldest()?;
-            let Some(entry) = self.entries.get_mut(&key) else {
+            let Some(entry) = self.entries.get(&key) else {
                 continue;
             };
             if entry.pins > 0 {
-                let tick = self.tick();
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.touched = tick;
-                    self.lru.insert(PrefixId(key), tick);
-                }
-                continue;
-            }
-            if self.eviction == EvictionPolicy::ReuseAware && entry.hits > 0 {
-                entry.hits /= REUSE_HEAT_DECAY_DIVISOR;
-                let tick = self.tick();
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.touched = tick;
-                    self.lru.insert(PrefixId(key), tick);
-                }
-                fallback.get_or_insert(key);
+                self.requeue_entry(key, false);
                 continue;
             }
             return self.remove_evicted(key);
         }
-        // Pass 2: every unpinned entry had reuse heat; evict the oldest unpinned candidate.
-        let victim = fallback?;
-        if let Some(entry) = self.entries.get(&victim) {
-            self.lru.remove(PrefixId(victim), entry.touched);
+        None
+    }
+    fn evict_reuse_aware_unpinned(&mut self) -> Option<PrefixSnapshot<V>> {
+        let total = self.entries.len();
+        let mut candidates: [Option<(Fingerprint, u64, usize)>; REUSE_EVICTION_WINDOW] =
+            [None; REUSE_EVICTION_WINDOW];
+        let mut count = 0_usize;
+        for _ in 0..total {
+            if count == REUSE_EVICTION_WINDOW {
+                break;
+            }
+            let Some(PrefixId(key)) = self.lru.pop_oldest() else {
+                break;
+            };
+            let Some(entry) = self.entries.get(&key) else {
+                continue;
+            };
+            if entry.pins > 0 {
+                self.requeue_entry(key, false);
+                continue;
+            }
+            candidates[count] = Some((key, entry.hits, entry.tokens.len()));
+            count += 1;
         }
+        if count == 0 {
+            return None;
+        }
+        let mut victim_index = 0_usize;
+        let mut best_score = (u64::MAX, usize::MAX);
+        for (index, candidate) in candidates.iter().enumerate().take(count) {
+            if let Some((_, hits, tokens_len)) = *candidate
+                && (hits, tokens_len) < best_score
+            {
+                best_score = (hits, tokens_len);
+                victim_index = index;
+            }
+        }
+        for (index, candidate) in candidates.iter().enumerate().take(count) {
+            if index != victim_index
+                && let Some((key, _, _)) = *candidate
+            {
+                self.requeue_entry(key, true);
+            }
+        }
+        let (victim, _, _) = candidates[victim_index]?;
         self.remove_evicted(victim)
     }
     fn remove_evicted(&mut self, key: Fingerprint) -> Option<PrefixSnapshot<V>> {
@@ -458,6 +509,7 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
             let Some(victim) = self.evict_oldest_snapshot() else {
                 // Every resident entry is actively pinned: reject this publication without
                 // disturbing pinned prefixes.
+                self.pin_rejections = self.pin_rejections.saturating_add(1);
                 removed.push(PrefixSnapshot {
                     tokens,
                     value,

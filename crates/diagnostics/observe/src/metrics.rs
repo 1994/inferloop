@@ -1,6 +1,6 @@
 use crate::store::{FINISH_CODE_CANCELLED, FINISH_CODE_FAILED};
-use infer_core::event::CpuStage;
-use infer_core::{CancelSource, ErrorCode, event::EventKind, event::SemanticEvent};
+use infer_core::event::{COALESCE_OUTCOME_FALLBACK, CpuStage, EventKind, SemanticEvent};
+use infer_core::{CancelSource, ErrorCode};
 use serde::{Deserialize, Serialize};
 
 pub const LATENCY_BOUNDS_US: [u64; 16] = [
@@ -67,6 +67,15 @@ pub struct RuntimeMetrics {
     #[serde(default)]
     pub failed_by: [u64; ErrorCode::ALL.len()],
     pub prefix_tokens_reused: u64,
+    /// Followers that resumed after waiting for a leader's shared prefix publication.
+    #[serde(default)]
+    pub coalesce_resumes: u64,
+    /// Followers that exceeded their coalescing wait budget and fell back to independent prefill.
+    #[serde(default)]
+    pub coalesce_fallbacks: u64,
+    /// Time followers spent deferred behind a shared-prefix leader, in microseconds.
+    #[serde(default)]
+    pub coalesce_wait: LatencyHistogram,
     pub e2e: LatencyHistogram,
     pub ttft: LatencyHistogram,
     pub tpot: LatencyHistogram,
@@ -121,6 +130,14 @@ impl RuntimeMetrics {
             EventKind::ResourceAcknowledged => self.resource_preparation.record(event.arg1),
             EventKind::PrefixHit => {
                 self.prefix_tokens_reused = self.prefix_tokens_reused.saturating_add(event.arg0);
+            }
+            EventKind::PrefixCoalesced => {
+                self.coalesce_wait.record(event.arg0);
+                if event.reserved == COALESCE_OUTCOME_FALLBACK {
+                    self.coalesce_fallbacks = self.coalesce_fallbacks.saturating_add(1);
+                } else {
+                    self.coalesce_resumes = self.coalesce_resumes.saturating_add(1);
+                }
             }
             _ => {}
         }
