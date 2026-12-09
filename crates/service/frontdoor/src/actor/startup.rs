@@ -25,12 +25,17 @@ impl RuntimeHandle {
     where
         B::Ticket: Send,
     {
+        let defaults = CpuConfig::default();
         let config = CpuConfig {
             device_control_timeout_ms: engine
                 .config()
                 .resource_timeout_us
                 .div_ceil(MICROS_PER_MILLI),
-            ..CpuConfig::default()
+            // Requests prepare before admission. A preparing budget sized by CPU workers alone
+            // (six on a ten-core Mac) rejects a batch-sized burst while the engine has room, so
+            // it covers at least one engine batch.
+            max_jobs: defaults.max_jobs.max(engine.config().max_num_seqs),
+            ..defaults
         };
         Self::start_with_config(engine, config)
     }
