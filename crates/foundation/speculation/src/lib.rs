@@ -11,7 +11,7 @@ mod pooling;
 mod rejection;
 mod timeline;
 
-pub use adaptive::AdaptiveSpeculation;
+pub use adaptive::{AdaptiveSpeculation, StepTimingCalibrator};
 pub use budget::{ProposalGate, draft_budget, draft_may_propose};
 pub use decision::{TargetChoices, Verdict, accepted_prefix, decide};
 pub use pooling::DraftPooling;

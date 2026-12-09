@@ -1110,3 +1110,113 @@ fn concurrent_divergent_suffixes_coalesce_on_longest_common_page_prefix() {
     );
     e.check_invariants().unwrap();
 }
+
+#[test]
+fn prefix_coalescing_falls_back_when_leader_stalls_but_waits_for_progressing_leader() {
+    // Bounded queue wait sets stall_budget_us = max_queue_wait_us / 2 = 500us so a held leader
+    // triggers fallback at t=500us without hitting queue expiry at t=1000us.
+    let mut cfg = RuntimeConfig {
+        max_queue_wait_us: 1_000,
+        max_num_batched_tokens: 16,
+        ..Default::default()
+    };
+    cfg.scheduler.prefill_chunk_tokens = 16;
+    let mut e = timed_engine(cfg, 10);
+    let page = e.config().block_size;
+    let shared_len = 4 * page + 3;
+    let prompt: Vec<u32> = (0..shared_len)
+        .map(|i| u32::try_from(i % 7 + 1).unwrap())
+        .collect();
+    for id in [30_u64, 31_u64] {
+        let mut req = request(id, 100);
+        req.prefix_boundary = Some(prompt.len() - 1);
+        req.input = RequestInput::Sequence {
+            tokens: prompt.clone().into(),
+            media: Vec::new(),
+        };
+        e.submit(req).unwrap();
+    }
+    // Hold the backend so leader (30) stays stuck at prefill_done=0 past stall_budget_us (500us).
+    e.backend_mut().held = true;
+    let _ = e.tick(0).unwrap();
+    // After 500us with zero leader progress, follower (31) must fall back (no longer deferred).
+    let _ = e.tick(500).unwrap();
+    e.backend_mut().held = false;
+    let mut t = 600_u64;
+    while e.inspect().active_requests > 0 && t < 50_000 {
+        let _ = e.tick(t).unwrap();
+        t += 50;
+    }
+    assert_eq!(e.inspect().active_requests, 0);
+    for id in [30_u64, 31_u64] {
+        assert!(
+            e.request(RequestId::new(id).unwrap())
+                .unwrap()
+                .completed
+                .is_some(),
+            "request {id} must complete after stall fallback"
+        );
+    }
+    e.check_invariants().unwrap();
+}
+
+#[test]
+fn partial_cached_header_does_not_block_longer_prefix_coalescing() {
+    let backend = backend().with_published_prefix_reuse();
+    let published = backend.published_prefixes();
+    let model = support::model(ModelId::ONE);
+    let mut cfg = RuntimeConfig::default();
+    cfg.scheduler.prefill_chunk_tokens = 16;
+    cfg.max_num_batched_tokens = 16;
+    let mut e = Engine::new(backend, model, PrecisionPlan::f32(), &registry(), cfg).unwrap();
+    let page = e.config().block_size;
+    let long_shared = 5 * page;
+    let base_tokens: Vec<u32> = (0..long_shared + 6)
+        .map(|i| u32::try_from(i % 7 + 1).unwrap())
+        .collect();
+    // Warmup publishes only a short 1-page header prefix (simulating an earlier short turn).
+    let mut warmup = request(40, 100);
+    warmup.prefix_boundary = Some(page);
+    warmup.input = RequestInput::Sequence {
+        tokens: base_tokens[..page + 2].to_vec().into(),
+        media: Vec::new(),
+    };
+    e.submit(warmup).unwrap();
+    finish(&mut e, 1);
+    assert!(published.lock().unwrap().contains(&page));
+
+    // Now two concurrent long agents share the 1-page cached header PLUS 4 more shared pages.
+    // Both initially hit the 1-page header, yet must still coalesce on the full 5-page prefix.
+    let mut prompt_a = base_tokens[..long_shared].to_vec();
+    prompt_a.extend([9, 10, 11, 12]);
+    let mut prompt_b = base_tokens[..long_shared].to_vec();
+    prompt_b.extend([12, 11, 10, 9, 8]);
+    for (id, tokens) in [(41_u64, prompt_a), (42_u64, prompt_b)] {
+        let mut req = request(id, 100);
+        req.prefix_boundary = Some(tokens.len() - 1);
+        req.input = RequestInput::Sequence {
+            tokens: tokens.into(),
+            media: Vec::new(),
+        };
+        e.submit(req).unwrap();
+    }
+    finish(&mut e, 10_000);
+    assert!(
+        published.lock().unwrap().contains(&long_shared),
+        "leader must publish full {long_shared}-token shared prefix despite {page}-token warmup hit; saw {:?}",
+        *published.lock().unwrap()
+    );
+    let follower_cached = e
+        .request(RequestId::new(42).unwrap())
+        .unwrap()
+        .completed
+        .as_ref()
+        .unwrap()
+        .measurement
+        .cached_tokens;
+    assert_eq!(
+        follower_cached, long_shared,
+        "follower must upgrade from {page}-token warmup hit to full {long_shared}-token prefix without double-counting"
+    );
+    e.check_invariants().unwrap();
+}

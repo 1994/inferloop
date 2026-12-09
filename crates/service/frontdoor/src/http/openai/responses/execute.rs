@@ -67,6 +67,7 @@ async fn respond(
     let completed_at = (status == "completed").then(now).transpose()?;
     let usage = Usage {
         input: prepared.prompt_tokens.load(Ordering::Relaxed),
+        cached: result.measurement.cached_tokens,
         output: completion_tokens,
         reasoning: 0,
     };

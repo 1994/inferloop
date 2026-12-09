@@ -1,0 +1,312 @@
+//! Two-tier prefix cache (`Hot` fast device tier + `Cold` secondary host/external tier).
+//!
+//! Lifecycle, lookup arbitration, LRU/cost-aware eviction, and accounting stay in this platform
+//! module; backends implement [`PrefixDemote`] and [`PrefixTier`] according to their own device
+//! topology (for example, GPU VRAM + pinned host RAM on discrete GPUs, or a pass-through/no-op
+//! demoter on unified-memory devices).
+use super::{PrefixCache, PrefixPolicy, PrefixReuse, PrefixSnapshot, RetiredPrefixes};
+use infer_core::Result;
+use std::marker::PhantomData;
+use std::result::Result as StdResult;
+
+/// Backend hook that optionally demotes an evicted hot-tier snapshot into the cold tier.
+///
+/// Returning `Ok(None)` opts a snapshot (or unified-memory device) out of cold-tier storage and
+/// releases the hot payload immediately.
+pub trait PrefixDemote<Hot, Cold> {
+    /// Backend transfer or allocation error.
+    type Error;
+
+    /// Convert an evicted hot payload into a cold-tier payload and its accounted byte size.
+    ///
+    /// # Errors
+    /// Returns a backend error if device drainage or host copy fails.
+    fn demote(&mut self, tokens: &[u32], hot: Hot) -> StdResult<Option<(Cold, u64)>, Self::Error>;
+}
+
+/// Result of restoring a prefix from the cold tier, with an optional hot-tier promotion.
+pub struct ColdRestore<Output, Hot> {
+    /// Value returned to the caller (typically matched token count).
+    pub output: Output,
+    /// Optional promoted hot-tier payload and accounted byte size to retain in the hot tier.
+    pub promoted: Option<(Hot, u64)>,
+}
+
+/// Backend hook that restores a matched prefix from either the hot tier or the cold tier.
+pub trait PrefixTier<Hot, Cold> {
+    /// Value returned to the caller after a successful restore (typically matched token count).
+    type Output;
+    /// Backend restore or transfer error.
+    type Error;
+
+    /// Whether a hot-tier snapshot can restore directly into the destination state.
+    fn compatible_hot(&self, tokens: &[u32], hot: &Hot) -> bool;
+
+    /// Whether a cold-tier snapshot can restore into the destination state.
+    fn compatible_cold(&self, tokens: &[u32], cold: &Cold) -> bool;
+
+    /// Restore directly from a hot-tier snapshot.
+    ///
+    /// # Errors
+    /// Returns a backend error if device restore fails; the cache entry stays intact.
+    fn reuse_hot(&mut self, tokens: &[u32], hot: &Hot) -> StdResult<Self::Output, Self::Error>;
+
+    /// Restore from a cold-tier snapshot, optionally returning a promoted hot-tier copy for the
+    /// cache to retain in the hot tier.
+    ///
+    /// # Errors
+    /// Returns a backend error if host-to-device restore fails; the cold entry stays intact.
+    fn reuse_cold(
+        &mut self,
+        tokens: &[u32],
+        cold: &Cold,
+    ) -> StdResult<ColdRestore<Self::Output, Hot>, Self::Error>;
+}
+
+struct HotReuseAdapter<'a, B, Cold>(&'a mut B, PhantomData<fn() -> Cold>);
+
+impl<Hot, Cold, B: PrefixTier<Hot, Cold>> PrefixReuse<Hot> for HotReuseAdapter<'_, B, Cold> {
+    type Output = B::Output;
+    type Error = B::Error;
+
+    fn compatible(&self, tokens: &[u32], value: &Hot) -> bool {
+        self.0.compatible_hot(tokens, value)
+    }
+
+    fn reuse(&mut self, tokens: &[u32], value: &Hot) -> StdResult<Self::Output, Self::Error> {
+        self.0.reuse_hot(tokens, value)
+    }
+}
+
+struct ColdReuseAdapter<'a, B, Hot> {
+    backend: &'a mut B,
+    matched_tokens: Vec<u32>,
+    marker: PhantomData<fn() -> Hot>,
+}
+
+impl<Hot, Cold, B: PrefixTier<Hot, Cold>> PrefixReuse<Cold> for ColdReuseAdapter<'_, B, Hot> {
+    type Output = ColdRestore<B::Output, Hot>;
+    type Error = B::Error;
+
+    fn compatible(&self, tokens: &[u32], value: &Cold) -> bool {
+        self.backend.compatible_cold(tokens, value)
+    }
+
+    fn reuse(&mut self, tokens: &[u32], value: &Cold) -> StdResult<Self::Output, Self::Error> {
+        let result = self.backend.reuse_cold(tokens, value)?;
+        self.matched_tokens.clear();
+        self.matched_tokens.extend_from_slice(tokens);
+        Ok(result)
+    }
+}
+
+/// Platform-layer two-tier prefix cache coordinating a fast device tier and a cold secondary tier.
+pub struct TieredPrefixCache<Hot, Cold, M: PrefixPolicy = super::BlockHash> {
+    hot: PrefixCache<Hot, M>,
+    cold: PrefixCache<Cold, M>,
+    /// Successful restores served directly from the hot tier.
+    pub hot_hits: u64,
+    /// Successful restores served from the cold tier.
+    pub cold_hits: u64,
+    /// Hot-tier victims demoted into the cold tier.
+    pub demotions: u64,
+    /// Cold-tier hits promoted back into the hot tier.
+    pub promotions: u64,
+}
+
+impl<Hot, Cold, M: PrefixPolicy + Clone> TieredPrefixCache<Hot, Cold, M> {
+    /// Construct a tiered prefix cache with separate hot and cold byte/entry budgets.
+    ///
+    /// # Errors
+    /// Rejects an empty namespace, zero block size, or zero entry limit.
+    pub fn with_policy(
+        binding: &[u8],
+        block_size: usize,
+        hot_budget: (u64, usize),
+        cold_budget: (u64, usize),
+        policy: M,
+    ) -> Result<Self> {
+        let hot = PrefixCache::with_policy(
+            binding,
+            block_size,
+            hot_budget.0,
+            hot_budget.1,
+            policy.clone(),
+        )?
+        .with_eviction_policy(super::EvictionPolicy::ReuseAware);
+        let cold =
+            PrefixCache::with_policy(binding, block_size, cold_budget.0, cold_budget.1, policy)?;
+        Ok(Self {
+            hot,
+            cold,
+            hot_hits: 0,
+            cold_hits: 0,
+            demotions: 0,
+            promotions: 0,
+        })
+    }
+}
+
+impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
+    /// Read-only view of the hot tier.
+    #[must_use]
+    pub const fn hot(&self) -> &PrefixCache<Hot, M> {
+        &self.hot
+    }
+
+    /// Mutable access to the hot tier.
+    pub const fn hot_mut(&mut self) -> &mut PrefixCache<Hot, M> {
+        &mut self.hot
+    }
+
+    /// Read-only view of the cold tier.
+    #[must_use]
+    pub const fn cold(&self) -> &PrefixCache<Cold, M> {
+        &self.cold
+    }
+
+    /// Hot-tier bytes currently resident.
+    #[must_use]
+    pub const fn hot_bytes(&self) -> u64 {
+        self.hot.bytes()
+    }
+
+    /// Cold-tier bytes currently resident.
+    #[must_use]
+    pub const fn cold_bytes(&self) -> u64 {
+        self.cold.bytes()
+    }
+
+    /// Pin an exact hot-tier entry so eviction will not reclaim it while followers depend on it.
+    pub fn pin_hot(&mut self, tokens: &[u32]) -> bool {
+        self.hot.pin(tokens)
+    }
+
+    /// Release one active pin on an exact hot-tier entry.
+    pub fn unpin_hot(&mut self, tokens: &[u32]) -> bool {
+        self.hot.unpin(tokens)
+    }
+
+    /// Publish a snapshot into the hot tier, demoting any evicted hot victims into the cold tier
+    /// through `demoter`.
+    ///
+    /// # Errors
+    /// Propagates cache validation errors or backend demotion errors.
+    pub fn publish_with<D>(
+        &mut self,
+        snapshot: PrefixSnapshot<Hot>,
+        demoter: &mut D,
+    ) -> StdResult<RetiredPrefixes<Cold>, D::Error>
+    where
+        D: PrefixDemote<Hot, Cold>,
+        D::Error: From<infer_core::Error>,
+    {
+        let evicted = self.hot.publish_returning_snapshots(snapshot)?;
+        let mut cold_retired = RetiredPrefixes::new();
+        for victim in evicted {
+            if let Some((cold_value, cold_bytes)) = demoter.demote(&victim.tokens, victim.value)?
+                && self.cold.can_publish(&victim.tokens, cold_bytes)?
+            {
+                let retired = self.cold.publish(PrefixSnapshot {
+                    tokens: victim.tokens,
+                    value: cold_value,
+                    bytes: cold_bytes,
+                })?;
+                for item in retired {
+                    cold_retired.push(item);
+                }
+                self.demotions = self.demotions.saturating_add(1);
+            }
+        }
+        Ok(cold_retired)
+    }
+
+    /// Reclaim one unpinned hot-tier snapshot and demote it into the cold tier if supported.
+    /// Returns `Ok(true)` when a hot entry was reclaimed.
+    ///
+    /// # Errors
+    /// Propagates cache validation or backend demotion errors.
+    pub fn evict_hot_with<D>(&mut self, demoter: &mut D) -> StdResult<bool, D::Error>
+    where
+        D: PrefixDemote<Hot, Cold>,
+        D::Error: From<infer_core::Error>,
+    {
+        let Some(victim) = self.hot.evict_oldest_snapshot() else {
+            return Ok(false);
+        };
+        if let Some((cold_value, cold_bytes)) = demoter.demote(&victim.tokens, victim.value)?
+            && self.cold.can_publish(&victim.tokens, cold_bytes)?
+        {
+            let _ = self.cold.publish(PrefixSnapshot {
+                tokens: victim.tokens,
+                value: cold_value,
+                bytes: cold_bytes,
+            })?;
+            self.demotions = self.demotions.saturating_add(1);
+        }
+        Ok(true)
+    }
+
+    /// Match the longest compatible prefix across both tiers, preferring the hot tier on ties.
+    ///
+    /// # Errors
+    /// Propagates the backend's restore error without mutating cache metadata.
+    pub fn reuse_tiered<B: PrefixTier<Hot, Cold>>(
+        &mut self,
+        tokens: &[u32],
+        maximum: usize,
+        backend: &mut B,
+    ) -> StdResult<Option<B::Output>, B::Error> {
+        let hot_len = self
+            .hot
+            .matched_prefix(tokens, maximum, |prefix, value| {
+                backend.compatible_hot(prefix, value)
+            })
+            .map_or(0, |candidate| candidate.tokens.len());
+        let cold_len = self
+            .cold
+            .matched_prefix(tokens, maximum, |prefix, value| {
+                backend.compatible_cold(prefix, value)
+            })
+            .map_or(0, |candidate| candidate.tokens.len());
+        if hot_len == 0 && cold_len == 0 {
+            return Ok(None);
+        }
+        if hot_len >= cold_len {
+            let mut adapter = HotReuseAdapter(backend, PhantomData);
+            let output = self.hot.reuse(tokens, maximum, &mut adapter)?;
+            if output.is_some() {
+                self.hot_hits = self.hot_hits.saturating_add(1);
+            }
+            return Ok(output);
+        }
+        let mut adapter = ColdReuseAdapter {
+            backend,
+            matched_tokens: Vec::new(),
+            marker: PhantomData,
+        };
+        let Some(ColdRestore { output, promoted }) =
+            self.cold.reuse(tokens, maximum, &mut adapter)?
+        else {
+            return Ok(None);
+        };
+        self.cold_hits = self.cold_hits.saturating_add(1);
+        if let Some((hot_value, hot_bytes)) = promoted
+            && self
+                .hot
+                .can_publish(&adapter.matched_tokens, hot_bytes)
+                .unwrap_or(false)
+            && self
+                .hot
+                .publish(PrefixSnapshot {
+                    tokens: adapter.matched_tokens,
+                    value: hot_value,
+                    bytes: hot_bytes,
+                })
+                .is_ok()
+        {
+            self.promotions = self.promotions.saturating_add(1);
+        }
+        Ok(Some(output))
+    }
+}

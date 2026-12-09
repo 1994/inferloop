@@ -12,7 +12,7 @@ use crate::{
 };
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::KvElement;
-use infer_cuda_kernels::runtime::{DType, Element, bf16};
+use infer_cuda_kernels::runtime::{DType, Element, bf16, f8e4m3fn, f16};
 use infer_ir::DataflowGraph;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -317,9 +317,192 @@ async fn copy_kv(
     Ok(())
 }
 
+impl ProgramSnapshot {
+    /// Demote a device snapshot into host RAM. When `self.pages` is set, the caller supplies the
+    /// gathered `published_kv` from the owning slot pool; otherwise `Ok(None)` opts out cleanly.
+    ///
+    /// # Errors
+    /// Propagates device-to-host readback failures.
+    pub(super) fn to_host(
+        &self,
+        device: &CudaDevice,
+        published_kv: Option<&NarrowCaches>,
+    ) -> Result<Option<HostProgramSnapshot>> {
+        let narrow_source = if self.pages {
+            let Some(kv) = published_kv else {
+                return Ok(None);
+            };
+            kv
+        } else {
+            &self.fp8
+        };
+        let runtime = device.runtime();
+        let mut states = BTreeMap::new();
+        for (id, tensors) in &self.states {
+            let mut host_tensors = Vec::with_capacity(tensors.len());
+            for tensor in tensors {
+                let host = match tensor {
+                    StateTensor::F32(shaped) => HostStateTensor::F32 {
+                        data: runtime.read(shaped.memory())?,
+                        dims: shaped.dims().to_vec(),
+                    },
+                    StateTensor::Bf16(shaped) => HostStateTensor::Bf16 {
+                        data: runtime.read(shaped.memory())?,
+                        dims: shaped.dims().to_vec(),
+                    },
+                };
+                host_tensors.push(host);
+            }
+            states.insert(*id, host_tensors);
+        }
+        let mut fp8 = BTreeMap::new();
+        let mut narrow_bytes = 0_u64;
+        for (id, narrow) in narrow_source {
+            narrow_bytes = narrow_bytes.saturating_add(narrow.bytes());
+            let host = match narrow {
+                NarrowState::Fp8(kv) => HostNarrowState::Fp8 {
+                    keys: runtime.read(&kv.keys)?,
+                    values: runtime.read(&kv.values)?,
+                    layout: kv.layout,
+                },
+                NarrowState::F16(kv) => HostNarrowState::F16 {
+                    keys: runtime.read(&kv.keys)?,
+                    values: runtime.read(&kv.values)?,
+                    layout: kv.layout,
+                },
+            };
+            fp8.insert(*id, host);
+        }
+        let bytes = if self.pages {
+            self.bytes.saturating_add(narrow_bytes)
+        } else {
+            self.bytes
+        };
+        Ok(Some(HostProgramSnapshot {
+            states,
+            kv: self.kv.clone(),
+            fp8,
+            position: self.position,
+            bytes,
+        }))
+    }
+}
+
+enum HostStateTensor {
+    F32 { data: Vec<f32>, dims: Vec<usize> },
+    Bf16 { data: Vec<bf16>, dims: Vec<usize> },
+}
+
+enum HostNarrowState {
+    Fp8 {
+        keys: Vec<f8e4m3fn>,
+        values: Vec<f8e4m3fn>,
+        layout: KvLayout,
+    },
+    F16 {
+        keys: Vec<f16>,
+        values: Vec<f16>,
+        layout: KvLayout,
+    },
+}
+
+/// Host-resident mirror of a self-contained [`ProgramSnapshot`] for tiered cold prefix storage.
+pub struct HostProgramSnapshot {
+    states: BTreeMap<TensorId, Vec<HostStateTensor>>,
+    kv: BTreeSet<TensorId>,
+    fp8: BTreeMap<TensorId, HostNarrowState>,
+    position: usize,
+    pub bytes: u64,
+}
+
+impl HostProgramSnapshot {
+    /// Promote this host-resident snapshot back into device memory.
+    ///
+    /// # Errors
+    /// Propagates device allocation or host-to-device upload failures.
+    pub(super) fn to_device(&self, device: &CudaDevice) -> Result<ProgramSnapshot> {
+        let runtime = device.runtime();
+        let mut states = BTreeMap::new();
+        for (id, tensors) in &self.states {
+            let mut dev_tensors = Vec::with_capacity(tensors.len());
+            for tensor in tensors {
+                let dev = match tensor {
+                    HostStateTensor::F32 { data, dims } => {
+                        Shaped::new(runtime.upload(data.clone())?, dims.clone())?.into()
+                    }
+                    HostStateTensor::Bf16 { data, dims } => {
+                        StateTensor::Bf16(Shaped::new(runtime.upload(data.clone())?, dims.clone())?)
+                    }
+                };
+                dev_tensors.push(dev);
+            }
+            states.insert(*id, dev_tensors);
+        }
+        let mut fp8 = BTreeMap::new();
+        for (id, narrow) in &self.fp8 {
+            let dev = match narrow {
+                HostNarrowState::Fp8 {
+                    keys,
+                    values,
+                    layout,
+                } => NarrowState::Fp8(KvState {
+                    keys: runtime.upload(keys.clone())?,
+                    values: runtime.upload(values.clone())?,
+                    layout: *layout,
+                }),
+                HostNarrowState::F16 {
+                    keys,
+                    values,
+                    layout,
+                } => NarrowState::F16(KvState {
+                    keys: runtime.upload(keys.clone())?,
+                    values: runtime.upload(values.clone())?,
+                    layout: *layout,
+                }),
+            };
+            fp8.insert(*id, dev);
+        }
+        Ok(ProgramSnapshot {
+            states,
+            kv: self.kv.clone(),
+            fp8,
+            pages: false,
+            position: self.position,
+            bytes: self.bytes,
+        })
+    }
+}
+
 pub struct DraftSnapshot {
     pub program: ProgramSnapshot,
     pub hidden: Vec<f32>,
+}
+
+impl DraftSnapshot {
+    pub(super) fn to_host(&self, device: &CudaDevice) -> Result<Option<HostDraftSnapshot>> {
+        let Some(program) = self.program.to_host(device, None)? else {
+            return Ok(None);
+        };
+        Ok(Some(HostDraftSnapshot {
+            program,
+            hidden: self.hidden.clone(),
+        }))
+    }
+}
+
+/// Host-resident mirror of [`DraftSnapshot`].
+pub struct HostDraftSnapshot {
+    pub program: HostProgramSnapshot,
+    pub hidden: Vec<f32>,
+}
+
+impl HostDraftSnapshot {
+    pub(super) fn to_device(&self, device: &CudaDevice) -> Result<DraftSnapshot> {
+        Ok(DraftSnapshot {
+            program: self.program.to_device(device)?,
+            hidden: self.hidden.clone(),
+        })
+    }
 }
 
 #[cfg(test)]

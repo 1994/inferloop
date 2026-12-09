@@ -114,6 +114,7 @@ fn the_response_object_reports_usage_and_the_requested_limits() {
     let output = items("7", &parsed("hello", None, Vec::new()), "completed");
     let usage = Usage {
         input: 5,
+        cached: 3,
         output: 2,
         reasoning: 0,
     };
@@ -145,7 +146,7 @@ fn the_response_object_reports_usage_and_the_requested_limits() {
     assert_eq!(value["usage"]["output_tokens"], 2);
     assert_eq!(
         value["usage"]["input_tokens_details"],
-        json!({"cached_tokens":0,"cache_write_tokens":0})
+        json!({"cached_tokens":3,"cache_write_tokens":0})
     );
     assert_eq!(value["temperature"], 0.5);
     assert_eq!(value["reasoning"]["effort"], "low");

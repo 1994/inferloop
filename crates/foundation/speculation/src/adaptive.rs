@@ -15,6 +15,13 @@ const MAX_COOLDOWN_STEPS: u32 = 32;
 const COOLDOWN_GROWTH: u32 = 2;
 /// Active sequence count above which draft depth scales down linearly to preserve verify bandwidth.
 const BATCH_SCALE_THRESHOLD: usize = 2;
+/// Smoothing weight for device step-timing calibration.
+const TIMING_EWMA_ALPHA: f64 = 0.2;
+/// Minimum samples of both speculative and plain decode steps before overriding default break-even.
+const MIN_TIMING_SAMPLES: u32 = 2;
+/// Upper clamp on derived break-even tokens/step so transient scheduling jitter never disables
+/// speculation permanently.
+const MAX_DERIVED_BREAKEVEN: f64 = 4.0;
 
 /// Per-sequence adaptive controller that pauses low-ROI speculation and re-engages automatically.
 ///
@@ -133,6 +140,14 @@ impl AdaptiveSpeculation {
         self.observations = 0;
     }
 
+    /// Update the break-even threshold from newly measured device step timings, ignoring
+    /// non-finite or negative values.
+    pub fn set_breakeven(&mut self, breakeven_accepted: f64) {
+        if breakeven_accepted.is_finite() && breakeven_accepted >= 0.0 {
+            self.breakeven_accepted = breakeven_accepted.min(MAX_DERIVED_BREAKEVEN);
+        }
+    }
+
     /// Break-even accepted candidates configured for this controller.
     #[must_use]
     pub const fn breakeven_accepted(&self) -> f64 {
@@ -167,5 +182,67 @@ impl AdaptiveSpeculation {
         let divisor = active_sequences / BATCH_SCALE_THRESHOLD;
         let scaled = base_depth / divisor;
         if scaled == 0 { 1 } else { scaled }
+    }
+}
+
+/// Device-neutral moving-average calibrator deriving [`AdaptiveSpeculation`] break-even thresholds
+/// from a backend's actual measured speculative vs. plain single-token decode step durations.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StepTimingCalibrator {
+    speculative_us: f64,
+    plain_us: f64,
+    speculative_samples: u32,
+    plain_samples: u32,
+}
+
+impl StepTimingCalibrator {
+    /// Record the wall or device duration (in microseconds) of a single-sequence speculative
+    /// propose+verify step.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Microsecond step durations stay far below f64 exact-integer precision (2^53)"
+    )]
+    pub fn record_speculative(&mut self, elapsed_us: u64) {
+        if elapsed_us == 0 {
+            return;
+        }
+        let sample = elapsed_us as f64;
+        self.speculative_us = if self.speculative_samples == 0 {
+            sample
+        } else {
+            (1.0 - TIMING_EWMA_ALPHA).mul_add(self.speculative_us, TIMING_EWMA_ALPHA * sample)
+        };
+        self.speculative_samples = self.speculative_samples.saturating_add(1);
+    }
+
+    /// Record the wall or device duration (in microseconds) of a single-sequence plain decode step.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Microsecond step durations stay far below f64 exact-integer precision (2^53)"
+    )]
+    pub fn record_plain(&mut self, elapsed_us: u64) {
+        if elapsed_us == 0 {
+            return;
+        }
+        let sample = elapsed_us as f64;
+        self.plain_us = if self.plain_samples == 0 {
+            sample
+        } else {
+            (1.0 - TIMING_EWMA_ALPHA).mul_add(self.plain_us, TIMING_EWMA_ALPHA * sample)
+        };
+        self.plain_samples = self.plain_samples.saturating_add(1);
+    }
+
+    /// Derived break-even accepted draft tokens per step (`speculative_us / plain_us - 1.0`),
+    /// returning `None` until both paths have enough samples.
+    #[must_use]
+    pub fn derived_breakeven(&self) -> Option<f64> {
+        if self.speculative_samples < MIN_TIMING_SAMPLES
+            || self.plain_samples < MIN_TIMING_SAMPLES
+            || self.plain_us <= 0.0
+        {
+            return None;
+        }
+        Some((self.speculative_us / self.plain_us - 1.0).clamp(0.0, MAX_DERIVED_BREAKEVEN))
     }
 }

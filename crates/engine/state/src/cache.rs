@@ -3,6 +3,7 @@
 mod index;
 mod recency;
 mod reuse;
+mod tiered;
 use ahash::{AHashMap, AHasher, RandomState};
 pub use index::{
     BlockHash, PrefixCandidate, PrefixIdentity, PrefixPolicy, PrefixSearch, SnapshotScan,
@@ -14,18 +15,36 @@ pub use reuse::{PrefixReuse, PrefixSnapshot, RetiredPrefixes};
 use std::array::from_fn;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::result::Result as StdResult;
+pub use tiered::{ColdRestore, PrefixDemote, PrefixTier, TieredPrefixCache};
 
 /// Independently seeded hash lanes keep the process-local prefix index at 128 bits.
 const FINGERPRINT_LANES: usize = 2;
 type Fingerprint = [u64; FINGERPRINT_LANES];
+/// Fraction divisor applied to reuse heat during a second-chance eviction scan.
+const REUSE_HEAT_DECAY_DIVISOR: u64 = 2;
+
+/// Eviction strategy over unpinned cache entries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EvictionPolicy {
+    /// Strict least-recently-used ordering over unpinned entries.
+    #[default]
+    Lru,
+    /// Second-chance reuse-aware eviction: entries that were reused at least once survive one
+    /// cold scan before becoming eviction candidates.
+    ReuseAware,
+}
+
 struct Entry<V> {
     tokens: Vec<u32>,
     value: V,
     bytes: u64,
     touched: u64,
+    hits: u64,
+    pins: u32,
 }
 pub struct PrefixCache<V, M: PrefixPolicy = BlockHash> {
     policy: M,
+    eviction: EvictionPolicy,
     root: [AHasher; FINGERPRINT_LANES],
     next_id: Fingerprint,
     block_size: usize,
@@ -74,6 +93,7 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
         let next_id = root.each_ref().map(Hasher::finish);
         Ok(Self {
             policy,
+            eviction: EvictionPolicy::Lru,
             next_id,
             root,
             block_size,
@@ -260,6 +280,7 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
         if let Some(entry) = self.entries.get_mut(&key) {
             self.lru.touch(PrefixId(key), entry.touched, tick);
             entry.touched = tick;
+            entry.hits = entry.hits.saturating_add(1);
         }
         self.hits = self.hits.saturating_add(1);
         self.reused_tokens = self.reused_tokens.saturating_add(length as u64);
@@ -279,15 +300,94 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
         }
         Ok(self.budget != 0 && bytes <= self.budget)
     }
+    /// Configure the eviction strategy over unpinned entries (default: [`EvictionPolicy::Lru`]).
+    #[must_use]
+    pub const fn with_eviction_policy(mut self, eviction: EvictionPolicy) -> Self {
+        self.eviction = eviction;
+        self
+    }
+    /// Pin an exact cached prefix so eviction skips it while concurrent followers depend on it.
+    pub fn pin(&mut self, tokens: &[u32]) -> bool {
+        let Some((key, _)) = self.exact_entry(tokens) else {
+            return false;
+        };
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.pins = entry.pins.saturating_add(1);
+            return true;
+        }
+        false
+    }
+    /// Release one active pin on an exact cached prefix.
+    pub fn unpin(&mut self, tokens: &[u32]) -> bool {
+        let Some((key, _)) = self.exact_entry(tokens) else {
+            return false;
+        };
+        if let Some(entry) = self.entries.get_mut(&key)
+            && entry.pins > 0
+        {
+            entry.pins -= 1;
+            return true;
+        }
+        false
+    }
+    /// Number of currently pinned entries protected from eviction.
+    #[must_use]
+    pub fn pinned_count(&self) -> usize {
+        self.entries.values().filter(|entry| entry.pins > 0).count()
+    }
     /// Publish a backend's completed snapshot through the same budget and eviction policy.
     /// Returned values own the rejected/replaced/evicted backend storage for caller cleanup.
     /// # Errors
     /// Rejects empty or incomplete prefixes, exhausted local identities, or inconsistent eviction metadata.
     pub fn publish(&mut self, snapshot: PrefixSnapshot<V>) -> Result<RetiredPrefixes<V>> {
-        self.insert_owned(snapshot.tokens, snapshot.value, snapshot.bytes)
+        let mut retired = RetiredPrefixes::new();
+        for evicted in self.publish_returning_snapshots(snapshot)? {
+            retired.push(evicted.value);
+        }
+        Ok(retired)
     }
-    pub fn evict_oldest(&mut self) -> Option<V> {
-        let PrefixId(key) = self.lru.pop_oldest()?;
+    /// Evict the least-valuable unpinned entry, giving previously reused prefixes a second
+    /// chance before eviction, and return its full snapshot for optional tier demotion.
+    pub fn evict_oldest_snapshot(&mut self) -> Option<PrefixSnapshot<V>> {
+        let total = self.entries.len();
+        if total == 0 {
+            return None;
+        }
+        // Pass 1: second-chance scan that skips pinned entries and decays reuse heat once.
+        let mut fallback: Option<Fingerprint> = None;
+        for _ in 0..total {
+            let PrefixId(key) = self.lru.pop_oldest()?;
+            let Some(entry) = self.entries.get_mut(&key) else {
+                continue;
+            };
+            if entry.pins > 0 {
+                let tick = self.tick();
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.touched = tick;
+                    self.lru.insert(PrefixId(key), tick);
+                }
+                continue;
+            }
+            if self.eviction == EvictionPolicy::ReuseAware && entry.hits > 0 {
+                entry.hits /= REUSE_HEAT_DECAY_DIVISOR;
+                let tick = self.tick();
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.touched = tick;
+                    self.lru.insert(PrefixId(key), tick);
+                }
+                fallback.get_or_insert(key);
+                continue;
+            }
+            return self.remove_evicted(key);
+        }
+        // Pass 2: every unpinned entry had reuse heat; evict the oldest unpinned candidate.
+        let victim = fallback?;
+        if let Some(entry) = self.entries.get(&victim) {
+            self.lru.remove(PrefixId(victim), entry.touched);
+        }
+        self.remove_evicted(victim)
+    }
+    fn remove_evicted(&mut self, key: Fingerprint) -> Option<PrefixSnapshot<V>> {
         let e = self.entries.remove(&key)?;
         self.bytes -= e.bytes;
         self.cached_tokens -= e.tokens.len();
@@ -295,41 +395,77 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
             self.minimum_tokens_hint = usize::MAX;
         }
         self.evictions = self.evictions.saturating_add(1);
-        Some(e.value)
+        Some(PrefixSnapshot {
+            tokens: e.tokens,
+            value: e.value,
+            bytes: e.bytes,
+        })
+    }
+    pub fn evict_oldest(&mut self) -> Option<V> {
+        self.evict_oldest_snapshot().map(|snapshot| snapshot.value)
     }
     /// # Errors
     /// Returns an invalid-input error for empty or partial token blocks, or an invariant error if eviction metadata is inconsistent.
     pub fn insert(&mut self, tokens: Vec<u32>, value: V, bytes: u64) -> Result<Vec<V>> {
-        self.insert_owned(tokens, value, bytes)
-            .map(|retired| retired.into_iter().collect())
+        self.publish(PrefixSnapshot {
+            tokens,
+            value,
+            bytes,
+        })
+        .map(|retired| retired.into_iter().collect())
     }
-    fn insert_owned(
+    /// Publish a snapshot and return every evicted or replaced snapshot (preserving tokens and
+    /// byte sizes so a tiered cache can demote victims to a colder tier).
+    /// # Errors
+    /// Rejects empty or incomplete prefixes, or exhausted local identities.
+    pub(super) fn publish_returning_snapshots(
         &mut self,
-        tokens: Vec<u32>,
-        value: V,
-        bytes: u64,
-    ) -> Result<RetiredPrefixes<V>> {
-        let mut removed = RetiredPrefixes::new();
+        snapshot: PrefixSnapshot<V>,
+    ) -> Result<Vec<PrefixSnapshot<V>>> {
+        let PrefixSnapshot {
+            tokens,
+            value,
+            bytes,
+        } = snapshot;
+        let mut removed = Vec::new();
         if !self.can_publish(&tokens, bytes)? {
-            removed.push(value);
+            removed.push(PrefixSnapshot {
+                tokens,
+                value,
+                bytes,
+            });
             return Ok(removed);
         }
         let key = self.publication_key(&tokens)?;
-        if let Some(old) = self.entries.remove(&key) {
+        let preserved_pins = if let Some(old) = self.entries.remove(&key) {
             self.lru.remove(PrefixId(key), old.touched);
             self.bytes -= old.bytes;
             self.cached_tokens -= old.tokens.len();
-            removed.push(old.value);
-        }
+            let pins = old.pins;
+            removed.push(PrefixSnapshot {
+                tokens: old.tokens,
+                value: old.value,
+                bytes: old.bytes,
+            });
+            pins
+        } else {
+            0
+        };
         if self.entries.is_empty() {
             self.minimum_tokens_hint = usize::MAX;
         }
         while self.entries.len() >= self.max_entries || self.bytes > self.budget - bytes {
-            removed.push(
-                self.evict_oldest().ok_or_else(|| {
-                    Error::invariant("prefix cache eviction index is inconsistent")
-                })?,
-            );
+            let Some(victim) = self.evict_oldest_snapshot() else {
+                // Every resident entry is actively pinned: reject this publication without
+                // disturbing pinned prefixes.
+                removed.push(PrefixSnapshot {
+                    tokens,
+                    value,
+                    bytes,
+                });
+                return Ok(removed);
+            };
+            removed.push(victim);
         }
         let touched = self.tick();
         self.bytes += bytes;
@@ -342,6 +478,8 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
                 value,
                 bytes,
                 touched,
+                hits: 0,
+                pins: preserved_pins,
             },
         );
         self.lru.insert(PrefixId(key), touched);

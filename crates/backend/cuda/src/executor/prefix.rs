@@ -1,21 +1,23 @@
-//! CUDA payload and reuse adapter for the shared prefix lifecycle.
+//! CUDA payload and tiered reuse adapter for the shared prefix lifecycle.
 use super::{
     Sequence,
-    prefix_state::{DraftSnapshot, ProgramSnapshot},
+    prefix_state::{DraftSnapshot, HostDraftSnapshot, HostProgramSnapshot, ProgramSnapshot},
 };
 use crate::{
     constants::MTP_KV_OFFSET,
     device::CudaDevice,
     resident::{
-        dflash2::{Engine as DraftEngine, RingSnapshot},
+        dflash2::{Engine as DraftEngine, HostRingSnapshot, RingSnapshot},
         slot_batch::SlotPool,
     },
 };
 use infer_core::{Error, Result};
 use infer_ir::OutputReadout;
 use infer_state::cache::{
-    PrefixCache as SharedPrefixCache, PrefixReuse, PrefixSnapshot, SnapshotScan,
+    ColdRestore, PrefixCache as SharedPrefixCache, PrefixDemote, PrefixReuse, PrefixSnapshot,
+    PrefixTier, SnapshotScan, TieredPrefixCache,
 };
+use std::result::Result as StdResult;
 
 /// Prompt positions between prefix-cache snapshots, where a prefill state becomes a reusable
 /// prompt prefix. Each snapshot copies the covered KV and
@@ -23,13 +25,230 @@ use infer_state::cache::{
 /// of a 32K prompt's TTFT; at 4096 a later turn recomputes at most one interval.
 pub(super) const PREFIX_GRANULARITY: usize = 4096;
 
+/// Multiplier applied to the device state budget when sizing the secondary host prefix tier.
+const HOST_PREFIX_BUDGET_FACTOR: u64 = 2;
+/// Upper bound on host-RAM secondary prefix storage per executor instance (4 GiB).
+const MAX_HOST_PREFIX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Host-RAM cold prefix budget derived from the device state budget, disabled when hot caching is
+/// disabled.
+#[must_use]
+pub(super) const fn host_prefix_cache_bytes(hot_budget: u64, state_budget: u64) -> u64 {
+    if hot_budget == 0 {
+        return 0;
+    }
+    let derived = state_budget.saturating_mul(HOST_PREFIX_BUDGET_FACTOR);
+    if derived > MAX_HOST_PREFIX_BYTES {
+        MAX_HOST_PREFIX_BYTES
+    } else {
+        derived
+    }
+}
+
 pub struct Snapshot {
     pub target: ProgramSnapshot,
     pub draft: Option<DraftSnapshot>,
     pub ring: Option<RingSnapshot>,
 }
+
+/// Host-resident cold snapshot for evicted non-paged CUDA prefixes.
+pub struct HostSnapshot {
+    pub target: HostProgramSnapshot,
+    pub draft: Option<HostDraftSnapshot>,
+    pub ring: Option<HostRingSnapshot>,
+    pub bytes: u64,
+}
+
+impl HostSnapshot {
+    fn to_device(&self, device: &CudaDevice) -> Result<Snapshot> {
+        let target = self.target.to_device(device)?;
+        let draft = self
+            .draft
+            .as_ref()
+            .map(|draft| draft.to_device(device))
+            .transpose()?;
+        let ring = self
+            .ring
+            .as_ref()
+            .map(|ring| ring.to_device(device))
+            .transpose()?;
+        Ok(Snapshot {
+            target,
+            draft,
+            ring,
+        })
+    }
+}
+
 pub type CachedPrefix = PrefixSnapshot<Snapshot>;
 pub type PrefixCache = SharedPrefixCache<Snapshot, SnapshotScan>;
+
+/// CUDA demoter that copies evicted GPU snapshots (including page-backed slot prefixes when
+/// the owning slot pool is provided) into host RAM.
+struct HostDemoter<'a> {
+    device: &'a CudaDevice,
+    slots: Option<&'a mut SlotPool>,
+}
+
+impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
+    type Error = Error;
+
+    fn demote(
+        &mut self,
+        tokens: &[u32],
+        hot: Snapshot,
+    ) -> StdResult<Option<(HostSnapshot, u64)>, Error> {
+        let published_kv = if hot.target.pages() {
+            match self.slots.as_deref_mut() {
+                Some(pool) => pool.export_published_kv(tokens, self.device)?,
+                None => return Ok(None),
+            }
+        } else {
+            None
+        };
+        let Some(target) = hot.target.to_host(self.device, published_kv.as_ref())? else {
+            return Ok(None);
+        };
+        let draft = match hot.draft {
+            Some(draft) => match draft.to_host(self.device)? {
+                Some(demoted) => Some(demoted),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let ring = hot
+            .ring
+            .as_ref()
+            .map(|ring| ring.to_host(self.device))
+            .transpose()?;
+        let bytes = target
+            .bytes
+            .saturating_add(draft.as_ref().map_or(0, |d| d.program.bytes))
+            .saturating_add(ring.as_ref().map_or(0, |r| r.bytes));
+        Ok(Some((
+            HostSnapshot {
+                target,
+                draft,
+                ring,
+                bytes,
+            },
+            bytes,
+        )))
+    }
+}
+
+/// Two-tier CUDA prefix store backed by the platform [`TieredPrefixCache`].
+pub struct PrefixStore {
+    cache: TieredPrefixCache<Snapshot, HostSnapshot, SnapshotScan>,
+}
+
+impl PrefixStore {
+    /// Construct a CUDA tiered prefix store with device hot budget and host cold budget.
+    ///
+    /// # Errors
+    /// Propagates cache budget/namespace validation errors.
+    pub fn new(
+        binding: &[u8],
+        block_size: usize,
+        hot_budget: u64,
+        cold_budget: u64,
+    ) -> Result<Self> {
+        let cache = TieredPrefixCache::with_policy(
+            binding,
+            block_size,
+            (hot_budget, usize::MAX),
+            (cold_budget, usize::MAX),
+            SnapshotScan,
+        )?;
+        Ok(Self { cache })
+    }
+
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.cache.hot_bytes()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cache.hot().is_empty()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.cache.hot().len()
+    }
+
+    #[must_use]
+    pub const fn cached_tokens(&self) -> usize {
+        self.cache.hot().cached_tokens()
+    }
+
+    #[must_use]
+    pub const fn hits(&self) -> u64 {
+        self.cache.hot_hits.saturating_add(self.cache.cold_hits)
+    }
+
+    #[must_use]
+    pub const fn lookups(&self) -> u64 {
+        let hot = self.cache.hot().lookups;
+        let cold = self.cache.cold().lookups;
+        if hot > cold { hot } else { cold }
+    }
+
+    #[must_use]
+    pub const fn evictions(&self) -> u64 {
+        self.cache.hot().evictions
+    }
+
+    #[must_use]
+    pub const fn reused_tokens(&self) -> u64 {
+        self.cache
+            .hot()
+            .reused_tokens
+            .saturating_add(self.cache.cold().reused_tokens)
+    }
+
+    /// Publish a completed device snapshot into the hot tier, demoting evicted victims to host
+    /// RAM when the cold tier has budget.
+    ///
+    /// # Errors
+    /// Propagates cache publication or host demotion errors.
+    pub fn publish(
+        &mut self,
+        device: &CudaDevice,
+        slots: Option<&mut SlotPool>,
+        snapshot: CachedPrefix,
+    ) -> Result<()> {
+        let mut demoter = HostDemoter { device, slots };
+        let _ = self.cache.publish_with(snapshot, &mut demoter)?;
+        Ok(())
+    }
+
+    /// Reclaim one unpinned hot-tier snapshot from VRAM, demoting it to host RAM if supported.
+    pub fn evict_hot(&mut self, device: &CudaDevice, slots: Option<&mut SlotPool>) -> bool {
+        let mut demoter = HostDemoter { device, slots };
+        match self.cache.evict_hot_with(&mut demoter) {
+            Ok(reclaimed) => reclaimed,
+            Err(error) => {
+                tracing::warn!(target: "infer::cuda", %error, "host prefix demotion failed; dropping GPU prefix");
+                self.cache.hot_mut().evict_oldest().is_some()
+            }
+        }
+    }
+
+    /// Restore the longest compatible prefix across GPU hot tier and host cold tier.
+    ///
+    /// # Errors
+    /// Propagates backend restore or host-to-device promotion errors.
+    pub(super) fn reuse(
+        &mut self,
+        tokens: &[u32],
+        maximum: usize,
+        restore: &mut Restore<'_>,
+    ) -> Result<Option<usize>> {
+        self.cache.reuse_tiered(tokens, maximum, restore)
+    }
+}
 
 pub(super) struct Restore<'a> {
     pub device: &'a CudaDevice,
@@ -62,6 +281,7 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
             _ => false,
         };
         pages
+            && tokens.len() > self.sequence.history.len()
             && tokens.len() <= self.sequence.capacity
             && self.sequence.speculation.is_some() == snapshot.draft.is_some()
             && ring_matches
@@ -131,6 +351,44 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
         self.sequence.history.clear();
         self.sequence.history.extend_from_slice(tokens);
         Ok(matched)
+    }
+}
+
+impl PrefixTier<Snapshot, HostSnapshot> for Restore<'_> {
+    type Output = usize;
+    type Error = Error;
+
+    fn compatible_hot(&self, tokens: &[u32], hot: &Snapshot) -> bool {
+        self.compatible(tokens, hot)
+    }
+
+    fn compatible_cold(&self, tokens: &[u32], cold: &HostSnapshot) -> bool {
+        let ring_matches = match (&self.sequence.draft, &cold.ring) {
+            (Some(_), Some(ring)) => self.draft_model.is_some() && ring.context() == tokens.len(),
+            (None, None) => true,
+            _ => false,
+        };
+        tokens.len() > self.sequence.history.len()
+            && tokens.len() <= self.sequence.capacity
+            && self.sequence.speculation.is_some() == cold.draft.is_some()
+            && ring_matches
+    }
+
+    fn reuse_hot(&mut self, tokens: &[u32], hot: &Snapshot) -> Result<usize> {
+        self.reuse(tokens, hot)
+    }
+
+    fn reuse_cold(
+        &mut self,
+        tokens: &[u32],
+        cold: &HostSnapshot,
+    ) -> Result<ColdRestore<usize, Snapshot>> {
+        let promoted = cold.to_device(self.device)?;
+        let matched = self.reuse(tokens, &promoted)?;
+        Ok(ColdRestore {
+            output: matched,
+            promoted: Some((promoted, cold.bytes)),
+        })
     }
 }
 

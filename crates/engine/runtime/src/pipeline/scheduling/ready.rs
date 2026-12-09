@@ -1,5 +1,5 @@
 use super::index;
-use super::prefix_flight::FollowDecision;
+use super::prefix_flight::{DEFAULT_COALESCE_STALL_BUDGET_US, FollowDecision};
 use crate::{Engine, RequestRecord};
 use infer_core::event::CpuStage;
 use infer_core::{Error, RequestId, Result};
@@ -20,33 +20,52 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     }
     fn coalesce_prefix_candidates(&mut self, candidates: &[RequestId]) -> Result<()> {
         let page = self.config.block_size;
+        // Bound coalescing stall waits to half the queue-wait limit so coalescing never pushes a
+        // follower past its own queue deadline while defaulting to DEFAULT_COALESCE_STALL_BUDGET_US.
+        let half_queue_wait = (self.config.max_queue_wait_us / 2).max(1);
+        let stall_budget_us = DEFAULT_COALESCE_STALL_BUDGET_US.min(half_queue_wait);
+        let timing = (self.now_us, stall_budget_us);
         for &id in candidates {
             let Some(anchor) = self
                 .host
                 .requests
                 .known(id)
                 .ok()
-                .filter(|record| record.prefill_done == 0 && record.media.is_none())
+                .filter(|record| {
+                    record.prefill_done == record.cached_tokens && record.media.is_none()
+                })
                 .and_then(|record| record.prefix_anchor)
             else {
                 continue;
             };
-            if let FollowDecision::Defer { leader, stop } =
-                self.prefix_flights
-                    .claim_or_follow(id, anchor, page, &self.host.requests)
+            match self
+                .prefix_flights
+                .claim_or_follow(id, anchor, page, timing, &self.host.requests)
             {
-                let leader_record = self
-                    .host
-                    .requests
-                    .get_mut(leader)
-                    .ok_or_else(|| Error::invariant("prefix leader lost"))?;
-                if leader_record
-                    .coalesce_stop
-                    .is_none_or(|existing| stop < existing)
-                {
-                    leader_record.coalesce_stop = Some(stop);
-                    if let Some(slot) = self.host.requests.slot(leader) {
-                        self.host.ready_index.invalidate(slot)?;
+                FollowDecision::Run => {}
+                FollowDecision::TimedOutFallback { leader, waited_us } => {
+                    tracing::debug!(
+                        target: "infer::runtime",
+                        request = id.get(),
+                        leader = leader.get(),
+                        waited_us,
+                        "prefix coalescing wait budget reached; falling back to independent prefill"
+                    );
+                }
+                FollowDecision::Defer { leader, stop } => {
+                    let leader_record = self
+                        .host
+                        .requests
+                        .get_mut(leader)
+                        .ok_or_else(|| Error::invariant("prefix leader lost"))?;
+                    if leader_record
+                        .coalesce_stop
+                        .is_none_or(|existing| stop < existing)
+                    {
+                        leader_record.coalesce_stop = Some(stop);
+                        if let Some(slot) = self.host.requests.slot(leader) {
+                            self.host.ready_index.invalidate(slot)?;
+                        }
                     }
                 }
             }

@@ -129,7 +129,8 @@ impl CudaExecutor {
                     self.pool.evict();
                 }
                 RoomStep::EvictPrefix => {
-                    self.prefix.evict_oldest();
+                    self.prefix
+                        .evict_hot(self.loaded.device(), self.slots.as_mut());
                 }
                 RoomStep::Refuse => return Err(self.room_refusal(&facts)),
             }

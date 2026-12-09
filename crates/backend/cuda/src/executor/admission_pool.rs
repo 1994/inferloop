@@ -183,13 +183,15 @@ impl CudaExecutor {
 
     fn retire_request_pool(&mut self) -> Result<()> {
         tracing::info!(target: "infer::cuda_admission", "retired idle CUDA request pool");
+        let device = self.loaded.device();
+        // Demote live hot prefixes (including page-backed KV) to host RAM before dropping the pool.
+        while self.prefix.evict_hot(device, self.slots.as_mut()) {}
         self.worker = None;
         self.homes.clear();
         self.drafter.detach();
         drop(self.slots.take());
         self.pool_quote = None;
         while self.pool.evict() {}
-        while self.prefix.evict_oldest().is_some() {}
         if let Err(error) = self.loaded.device().reclaim_barrier() {
             self.fatal = Some(error.clone());
             return Err(error);

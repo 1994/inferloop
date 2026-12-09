@@ -46,7 +46,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let record = self.host.requests.known(id)?;
         let already_tried =
             record.prefix_attempted && record.prefix_retry_epoch == self.prefix_publish_epoch;
-        if record.prefill_done != 0
+        if record.prefill_done != record.cached_tokens
             || already_tried
             || record.media.is_some()
             || self.preemption_focus.is_some_and(|focus| focus != id)
@@ -56,7 +56,13 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         if let Some(anchor) = record.prefix_anchor
             && self
                 .prefix_flights
-                .active_leader(id, anchor, self.config.block_size, &self.host.requests)
+                .active_leader(
+                    id,
+                    anchor,
+                    self.config.block_size,
+                    self.now_us,
+                    &self.host.requests,
+                )
                 .is_some()
         {
             return Ok(());
