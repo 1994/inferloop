@@ -524,6 +524,7 @@ fn published_but_unconsumed_reservation_is_compensated_on_ticket_drop() -> Resul
             capacity: 16,
             readout: OutputReadout::Full,
             media: None,
+            session: None,
         })?;
     fixture
         .entered
@@ -564,6 +565,7 @@ fn batch_metadata_is_shared_across_the_device_owner_handoff() -> Result<()> {
             capacity: 16,
             readout: OutputReadout::Full,
             media: None,
+            session: None,
         })?;
     let limit = Instant::now() + Duration::from_secs(3);
     while reserve.poll()?.is_none() {
@@ -624,6 +626,7 @@ fn dropped_compute_ticket_waits_for_fence_then_allows_next_submission() -> Resul
             capacity: 16,
             readout: OutputReadout::Full,
             media: None,
+            session: None,
         })?;
     let limit = Instant::now() + Duration::from_secs(3);
     while reserve.poll()?.is_none() {

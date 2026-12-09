@@ -1,6 +1,6 @@
 //! Resource commands carry typed acknowledgements and cancellation ownership.
 use crate::{BackendProvider, StateReservation};
-use infer_core::{Error, ErrorCode, Result, StateId};
+use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
 use infer_ir::{MediaPlan, OutputReadout, TokenBuffer};
 use std::result::Result as StdResult;
 use std::{sync::Arc, sync::atomic::AtomicBool, sync::atomic::Ordering, sync::mpsc};
@@ -34,6 +34,7 @@ pub enum ResourceCommand {
         capacity: usize,
         readout: OutputReadout,
         media: Option<Arc<MediaPlan>>,
+        session: Option<SessionId>,
     },
     Reset {
         state: StateId,
@@ -194,9 +195,11 @@ pub fn execute_resource<B: BackendProvider + ?Sized>(
             capacity,
             readout,
             media,
+            session,
         } => {
-            let request =
-                StateReservation::for_readout(capacity, readout).with_media_opt(media.as_deref());
+            let request = StateReservation::for_readout(capacity, readout)
+                .with_media_opt(media.as_deref())
+                .with_session(session);
             backend
                 .reserve_state(state, request)
                 .map(|()| ResourceReply::Reserved)

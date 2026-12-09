@@ -4,7 +4,7 @@ use crate::{
     blocks::BlockPool,
     cache::{PrefixReuse, PrefixSnapshot},
 };
-use infer_core::{Error, Result};
+use infer_core::{Error, Result, SessionId};
 
 struct PageReuse<'a, F> {
     pool: &'a mut BlockPool,
@@ -62,6 +62,17 @@ impl<P: KvPrefix> KvPages<P> {
     /// # Errors
     /// Returns invalid-prefix or ownership errors. A prefix exceeding the cache budget is declined.
     pub fn publish_prefix(&mut self, prefix: P) -> Result<bool> {
+        self.publish_prefix_for_session(prefix, None)
+    }
+    /// Publish a completed device snapshot tagged with an optional workspace `session`, retiring
+    /// superseded shorter turns of the same session and releasing their physical page leases.
+    /// # Errors
+    /// Returns invalid-prefix or ownership errors. A prefix exceeding the cache budget is declined.
+    pub fn publish_prefix_for_session(
+        &mut self,
+        prefix: P,
+        session: Option<SessionId>,
+    ) -> Result<bool> {
         let tokens = prefix.tokens();
         if tokens.is_empty()
             || !tokens.len().is_multiple_of(self.config.block_size)
@@ -74,15 +85,21 @@ impl<P: KvPrefix> KvPages<P> {
         if !self.prefixes.can_publish(tokens, prefix.bytes())? {
             return Ok(false);
         }
+        if session.is_some() {
+            self.release_superseded_pins(tokens);
+        }
         let tokens = tokens.to_vec();
         let bytes = prefix.bytes();
         let leases = prefix.blocks().to_vec();
         self.pool.retain(&leases)?;
-        let removed = match self.prefixes.publish(PrefixSnapshot {
-            tokens,
-            value: prefix,
-            bytes,
-        }) {
+        let removed = match self.prefixes.publish_for_session(
+            PrefixSnapshot {
+                tokens,
+                value: prefix,
+                bytes,
+            },
+            session,
+        ) {
             Ok(removed) => removed,
             Err(error) => {
                 self.pool.release(&leases)?;
@@ -99,6 +116,20 @@ impl<P: KvPrefix> KvPages<P> {
     /// # Errors
     /// Returns invalid-prefix or ownership errors. A prefix exceeding the cache budget is declined.
     pub fn publish_pinned_prefix(&mut self, prefix: P) -> Result<bool> {
+        self.publish_pinned_prefix_for_session(prefix, None)
+    }
+    /// Publish a freshly coalesced prefix tagged with an optional workspace `session` and bounded
+    /// follower-attach pin protection.
+    /// # Errors
+    /// Returns invalid-prefix or ownership errors. A prefix exceeding the cache budget is declined.
+    pub fn publish_pinned_prefix_for_session(
+        &mut self,
+        prefix: P,
+        session: Option<SessionId>,
+    ) -> Result<bool> {
+        if session.is_some() {
+            self.release_superseded_pins(prefix.tokens());
+        }
         let already_pinned = self
             .coalesce_pins
             .iter()
@@ -114,7 +145,7 @@ impl<P: KvPrefix> KvPages<P> {
         } else {
             Some(prefix.tokens().to_vec())
         };
-        let published = self.publish_prefix(prefix)?;
+        let published = self.publish_prefix_for_session(prefix, session)?;
         if published
             && let Some(tokens) = tokens
             && self.prefixes.pin(&tokens)
@@ -122,6 +153,31 @@ impl<P: KvPrefix> KvPages<P> {
             self.coalesce_pins.push_back(tokens);
         }
         Ok(published)
+    }
+    /// Retire every unpinned cached prefix belonging to `session` and release their physical page
+    /// references.
+    /// # Errors
+    /// Returns stale-lease or reference underflow errors if page ownership is inconsistent.
+    pub fn invalidate_session(&mut self, session: SessionId) -> Result<usize> {
+        let removed = self.prefixes.invalidate_session(session);
+        let mut count = 0_usize;
+        for entry in removed {
+            self.pool.release(entry.blocks())?;
+            count = count.saturating_add(1);
+        }
+        Ok(count)
+    }
+    fn release_superseded_pins(&mut self, new_tokens: &[u32]) {
+        let mut idx = 0;
+        while idx < self.coalesce_pins.len() {
+            let is_strict_prefix = self.coalesce_pins[idx].len() < new_tokens.len()
+                && new_tokens.starts_with(&self.coalesce_pins[idx]);
+            if is_strict_prefix && let Some(released) = self.coalesce_pins.remove(idx) {
+                self.prefixes.unpin(&released);
+            } else {
+                idx += 1;
+            }
+        }
     }
     /// Pin an exact cached prefix so cold eviction skips it.
     pub fn pin_prefix(&mut self, tokens: &[u32]) -> bool {

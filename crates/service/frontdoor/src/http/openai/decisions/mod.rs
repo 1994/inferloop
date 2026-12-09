@@ -12,11 +12,12 @@ mod tests;
 pub(super) use request::DecisionRequest;
 
 use super::execution::finish_reason;
+use super::ids::prompt_cache_session;
 use super::{ApiResult, TextState};
 use crate::constants::{TEXT_STAGING_EXPANSION, TEXT_STAGING_OVERHEAD_BYTES};
 use axum::http::HeaderMap;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use infer_core::{Error, ErrorCode, ModelId, RequestId};
+use infer_core::{Error, ErrorCode, ModelId, RequestId, SessionId};
 use infer_ir::{
     CanonicalRequest, DecisionQuestion, DecisionReadout, DecisionSchema, FinishedState,
     RequestInput, Workload, WorkloadOutput,
@@ -295,6 +296,8 @@ pub(super) async fn decide(
             .await?,
     );
     let trace = super::super::trace_parent(&headers);
+    let session = prompt_cache_session(request.prompt_cache_key.as_deref());
+    let target = (inspection.model, session);
     // The first question publishes the shared prefix; the rest start from it. Starting them
     // together would prefill the evidence once per question before any snapshot exists.
     let mut reads = Vec::with_capacity(plan.questions.len());
@@ -302,7 +305,7 @@ pub(super) async fn decide(
         reads.push(
             read(
                 &state,
-                inspection.model,
+                target,
                 Arc::clone(&plan),
                 Arc::clone(&labels),
                 0,
@@ -318,7 +321,7 @@ pub(super) async fn decide(
         .map(|index| {
             read(
                 &state,
-                inspection.model,
+                target,
                 Arc::clone(&plan),
                 Arc::clone(&labels),
                 index,
@@ -362,7 +365,7 @@ fn probe_bytes(plan: &ReadPlan) -> infer_core::Result<usize> {
 /// Submit one question and wait for its answer.
 async fn read(
     state: &TextState,
-    model: ModelId,
+    (model, session): (ModelId, Option<SessionId>),
     plan: Arc<ReadPlan>,
     labels: Arc<ReplyLabels>,
     index: usize,
@@ -398,7 +401,12 @@ async fn read(
             count.store(tokens.len(), Ordering::Relaxed);
             context.check()?;
             let boundary = labels.shared_prefix.filter(|prefix| *prefix < tokens.len());
-            Ok(decision_request(id, model, (tokens, boundary), options))
+            Ok(decision_request(
+                id,
+                (model, session),
+                (tokens, boundary),
+                options,
+            ))
         })
         .await?;
     while let Some(event) = receiver.recv().await {
@@ -431,14 +439,14 @@ async fn read(
 
 fn decision_request(
     id: RequestId,
-    model: ModelId,
+    (model, session): (ModelId, Option<SessionId>),
     (tokens, prefix_boundary): (Vec<u32>, Option<usize>),
     options: Vec<u32>,
 ) -> CanonicalRequest {
     CanonicalRequest {
         id,
         model,
-        session: None,
+        session,
         input: RequestInput::Sequence {
             tokens: tokens.into(),
             media: Vec::new(),

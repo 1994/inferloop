@@ -16,7 +16,7 @@ use crate::resident::MediaRows;
 use crate::resident::dflash2::{Engine, RingSnapshot, VerifiedRows};
 use crate::resident::prefill_burst::{self, PromptBurst, SEGMENT_ROWS};
 use crate::resident::slot_batch::SlotPool;
-use infer_core::{Error, ErrorCode, Result, StateId};
+use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, MediaPixels, MediaPlan, OutputReadout, TaskOutput};
 use infer_model_input::media_plan_layout;
 use infer_model_input::mrope::ROTARY_AXES;
@@ -232,10 +232,11 @@ pub(super) struct PoolPlan {
     pub(super) memory_bound: usize,
 }
 
-/// Prefix snapshot queued during step execution with its follower-attach pin intent.
+/// Prefix snapshot queued during step execution with its follower-attach pin and session intent.
 struct PendingSnapshot {
     snapshot: prefix::CachedPrefix,
     coalesce_pin: bool,
+    session: Option<SessionId>,
 }
 
 impl CudaExecutor {
@@ -249,11 +250,19 @@ impl CudaExecutor {
         let device = self.loaded.device();
         let published = snapshots.into_iter().try_for_each(|pending| {
             if pending.coalesce_pin {
-                self.prefix
-                    .publish_pinned(device, self.slots.as_mut(), pending.snapshot)
+                self.prefix.publish_pinned_for_session(
+                    device,
+                    self.slots.as_mut(),
+                    pending.snapshot,
+                    pending.session,
+                )
             } else {
-                self.prefix
-                    .publish(device, self.slots.as_mut(), pending.snapshot)
+                self.prefix.publish_for_session(
+                    device,
+                    self.slots.as_mut(),
+                    pending.snapshot,
+                    pending.session,
+                )
             }
         });
         let result = result.and_then(|outputs| published.map(|()| outputs));
@@ -940,6 +949,7 @@ impl CudaExecutor {
                 snapshots.push(PendingSnapshot {
                     snapshot,
                     coalesce_pin: task.publish_prefix,
+                    session: state.session,
                 });
             }
             outputs[index] = Some(TaskOutput {
@@ -1249,6 +1259,7 @@ impl CudaExecutor {
             snapshots.push(PendingSnapshot {
                 snapshot,
                 coalesce_pin: task.publish_prefix,
+                session: state.session,
             });
         }
         outputs[index] = Some(TaskOutput {

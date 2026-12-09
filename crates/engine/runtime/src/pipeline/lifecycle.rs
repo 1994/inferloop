@@ -3,7 +3,7 @@ use crate::{CompletedRequest, Engine, EngineOutput, TenantShare, Termination};
 use infer_core::map::BoundedMap;
 use infer_core::{
     CancelSource, Error, ErrorCode, FinishReason, RequestId, RequestStage, RequestStatus, Result,
-    event::EventKind, event::ObjectKind, event::SemanticEvent,
+    SessionId, event::EventKind, event::ObjectKind, event::SemanticEvent,
 };
 use infer_ir::{FinishedState, WorkloadOutput};
 use infer_observe::DiagnosticCode;
@@ -304,6 +304,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         log_finish(&TerminalLine {
             completed: &completed,
             termination,
+            session: r.request.session.map(SessionId::get),
             queue_us: termination
                 .first_dispatch_us
                 .map(|t| t.saturating_sub(r.accepted_us)),
@@ -412,6 +413,8 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
 struct TerminalLine<'a> {
     completed: &'a CompletedRequest,
     termination: Termination,
+    /// Optional derived workspace/cache session anchor identifier (no raw keys).
+    session: Option<u64>,
     /// Acceptance to first dispatch; absent for a request that never left its queue.
     queue_us: Option<u64>,
     /// Cumulative microseconds spent deferred behind a shared-prefix leader.
@@ -435,6 +438,7 @@ fn log_finish(line: &TerminalLine<'_>) {
         tracing::info!(
             target: "infer::request",
             request = completed.request.get(),
+            session = line.session,
             phase = "finished",
             reason = ?completed.reason,
             cancel,
@@ -454,6 +458,7 @@ fn log_finish(line: &TerminalLine<'_>) {
         tracing::warn!(
             target: "infer::request",
             request = completed.request.get(),
+            session = line.session,
             phase = "finished",
             reason = ?completed.reason,
             cancel,

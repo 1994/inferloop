@@ -1,8 +1,16 @@
 use infer_core::*;
 use infer_ir::*;
-use infer_state::{SequenceStates, blocks::BlockPool, cache::PrefixCache};
+use infer_state::{
+    SequenceStates,
+    blocks::BlockPool,
+    cache::{
+        ColdRestore, PrefixCache, PrefixDemote, PrefixSnapshot, PrefixTier, SnapshotScan,
+        TieredPrefixCache,
+    },
+};
 use std::iter::empty;
 use std::iter::once;
+use std::result::Result as StdResult;
 
 #[test]
 fn pool_capacity_stale_leases_and_cow_have_exact_ownership() {
@@ -199,4 +207,170 @@ fn cache_churn_matches_lru_oracle_across_hash_iteration_orders() {
         assert_eq!(cache.evict_oldest(), Some(value));
     }
     assert!(cache.evict_oldest().is_none());
+}
+
+struct CountDemote {
+    calls: u64,
+}
+
+impl PrefixDemote<u32, u32> for CountDemote {
+    type Error = Error;
+
+    fn demote(&mut self, _: &[u32], hot: u32) -> StdResult<Option<(u32, u64)>, Error> {
+        self.calls += 1;
+        Ok(Some((hot + 1_000, 10)))
+    }
+}
+
+struct DummyTier;
+
+impl PrefixTier<u32, u32> for DummyTier {
+    type Output = u32;
+    type Error = Error;
+
+    fn compatible_hot(&self, _: &[u32], _: &u32) -> bool {
+        true
+    }
+
+    fn compatible_cold(&self, _: &[u32], _: &u32) -> bool {
+        true
+    }
+
+    fn reuse_hot(&mut self, _: &[u32], hot: &u32) -> StdResult<u32, Error> {
+        Ok(*hot)
+    }
+
+    fn reuse_cold(&mut self, _: &[u32], cold: &u32) -> StdResult<ColdRestore<u32, u32>, Error> {
+        Ok(ColdRestore {
+            output: *cold,
+            promoted: None,
+        })
+    }
+}
+
+#[test]
+fn session_prefix_supersession_retires_obsolete_turns_and_preserves_other_sessions() -> Result<()> {
+    let workspace_a = SessionId::new(101)?;
+    let workspace_b = SessionId::new(202)?;
+    let mut cache = PrefixCache::with_policy(b"workspace-v1", 2, 1_000, 16, SnapshotScan)?;
+
+    // Workspace B caches its prefix first; Workspace A then advances across 3 turns.
+    assert!(
+        cache
+            .publish_for_session(
+                PrefixSnapshot {
+                    tokens: vec![50, 51, 52, 53],
+                    value: 900_u32,
+                    bytes: 40,
+                },
+                Some(workspace_b),
+            )?
+            .is_empty()
+    );
+    assert!(
+        cache
+            .publish_for_session(
+                PrefixSnapshot {
+                    tokens: vec![1, 2, 3, 4],
+                    value: 1,
+                    bytes: 40,
+                },
+                Some(workspace_a),
+            )?
+            .is_empty()
+    );
+    let retired_t2: Vec<u32> = cache
+        .publish_for_session(
+            PrefixSnapshot {
+                tokens: vec![1, 2, 3, 4, 5, 6],
+                value: 2,
+                bytes: 60,
+            },
+            Some(workspace_a),
+        )?
+        .into_iter()
+        .collect();
+    assert_eq!(retired_t2, vec![1]);
+    let retired_t3: Vec<u32> = cache
+        .publish_for_session(
+            PrefixSnapshot {
+                tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                value: 3,
+                bytes: 80,
+            },
+            Some(workspace_a),
+        )?
+        .into_iter()
+        .collect();
+    assert_eq!(retired_t3, vec![2]);
+    assert_eq!(cache.superseded_evictions, 2);
+    assert_eq!(cache.len(), 2);
+    assert!(cache.contains(&[50, 51, 52, 53]));
+    assert!(cache.contains(&[1, 2, 3, 4, 5, 6, 7, 8]));
+
+    // A divergent branch in Workspace A must NOT supersede the longer linear turn.
+    assert!(
+        cache
+            .publish_for_session(
+                PrefixSnapshot {
+                    tokens: vec![1, 2, 99, 100],
+                    value: 4,
+                    bytes: 40,
+                },
+                Some(workspace_a),
+            )?
+            .is_empty()
+    );
+    assert_eq!(cache.len(), 3);
+
+    // Explicit session invalidation drops only Workspace A entries and preserves Workspace B.
+    let mut dropped: Vec<u32> = cache.invalidate_session(workspace_a).into_iter().collect();
+    dropped.sort_unstable();
+    assert_eq!(dropped, vec![3, 4]);
+    assert_eq!(cache.len(), 1);
+    assert!(cache.contains(&[50, 51, 52, 53]));
+    Ok(())
+}
+
+#[test]
+fn tiered_session_supersession_skips_cold_demotion() -> Result<()> {
+    let workspace_a = SessionId::new(101)?;
+    let mut tiered =
+        TieredPrefixCache::with_policy(b"tier-session", 2, (200, 4), (200, 4), SnapshotScan)?;
+    let mut demoter = CountDemote { calls: 0 };
+    let _ = tiered.publish_pinned_with_session(
+        PrefixSnapshot {
+            tokens: vec![1, 2, 3, 4],
+            value: 10,
+            bytes: 40,
+        },
+        Some(workspace_a),
+        &mut demoter,
+    )?;
+    assert_eq!(tiered.hot().pinned_count(), 1);
+    let _ = tiered.publish_pinned_with_session(
+        PrefixSnapshot {
+            tokens: vec![1, 2, 3, 4, 5, 6],
+            value: 20,
+            bytes: 60,
+        },
+        Some(workspace_a),
+        &mut demoter,
+    )?;
+    assert_eq!(
+        demoter.calls, 0,
+        "superseded turns of the same session must not pollute cold RAM"
+    );
+    assert_eq!(tiered.hot().len(), 1);
+    assert_eq!(tiered.hot().pinned_count(), 1);
+    assert_eq!(tiered.hot().superseded_evictions, 1);
+    let mut tier = DummyTier;
+    assert_eq!(
+        tiered.reuse_tiered(&[1, 2, 3, 4, 5, 6, 7], 6, &mut tier)?,
+        Some(20)
+    );
+    let (hot_removed, _) = tiered.invalidate_session(workspace_a);
+    assert_eq!(hot_removed, 1);
+    assert!(tiered.hot().is_empty());
+    Ok(())
 }

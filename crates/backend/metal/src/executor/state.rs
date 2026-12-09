@@ -181,6 +181,7 @@ impl MetalBackend {
             }),
             hidden_spares: Vec::with_capacity(rows),
             readout,
+            session: None,
             capacity,
             reserved_bytes: layout.private_bytes,
             tokens: Vec::with_capacity(capacity),

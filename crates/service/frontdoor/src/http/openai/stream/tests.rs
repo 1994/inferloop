@@ -127,7 +127,7 @@ fn a_tool_call_delta_carries_the_complete_reply_identifier() {
         name: "ping".into(),
         arguments: "{}".into(),
     }));
-    stream.finish("tool_calls");
+    stream.finish("tool_calls", 0);
     let chunks = chunks(&stream);
     let first = &chunks[0]["choices"][0]["delta"]["tool_calls"][0];
     assert_eq!(first["index"], 0);
@@ -154,13 +154,17 @@ fn usage_is_published_once_when_requested() {
     let mut stream = stream();
     stream.include_usage = true;
     stream.completion_tokens = 4;
-    stream.finish("stop");
+    stream.finish("stop", 2);
     let chunks = chunks(&stream);
     assert!(chunks[0].get("usage").unwrap().is_null());
     assert_eq!(chunks[1]["choices"].as_array().unwrap().len(), 0);
     assert_eq!(chunks[1]["usage"]["prompt_tokens"], 3);
     assert_eq!(chunks[1]["usage"]["completion_tokens"], 4);
     assert_eq!(chunks[1]["usage"]["total_tokens"], 7);
+    assert_eq!(
+        chunks[1]["usage"]["prompt_tokens_details"]["cached_tokens"],
+        2
+    );
 }
 
 #[test]
@@ -208,7 +212,7 @@ async fn streamed_tool_calls_are_decoded_parsed_and_published() {
             .await
             .expect("token advances");
     }
-    stream.finish("tool_calls");
+    stream.finish("tool_calls", 0);
     let chunks = chunks(&stream);
     let content: String = chunks
         .iter()
@@ -263,7 +267,7 @@ async fn a_streamed_call_that_is_not_declared_stays_in_the_content() {
             .await
             .expect("token advances");
     }
-    stream.finish("stop");
+    stream.finish("stop", 0);
     let chunks = chunks(&stream);
     assert!(
         chunks

@@ -1480,3 +1480,64 @@ fn async_output_worker_multi_chunk_leader_coalesces_all_followers() {
     assert_eq!(e.metrics().coalesce_fallbacks, 0);
     e.check_invariants().unwrap();
 }
+
+#[test]
+fn same_session_leader_is_preferred_for_workspace_prefix_coalescing() {
+    let backend = backend().with_published_prefix_reuse();
+    let published = backend.published_prefixes();
+    let model = support::model(ModelId::ONE);
+    let mut cfg = RuntimeConfig {
+        max_num_batched_tokens: 16,
+        ..Default::default()
+    };
+    cfg.scheduler.prefill_chunk_tokens = 16;
+    let mut e = Engine::new(backend, model, PrecisionPlan::f32(), &registry(), cfg).unwrap();
+    let page = e.config().block_size;
+    // Both workspaces share the opening 2-page system header, while Workspace A shares 4 pages.
+    let header: Vec<u32> = (0..2 * page)
+        .map(|i| u32::try_from(i % 5 + 1).unwrap())
+        .collect();
+    let mut prompt_b = header.clone();
+    prompt_b.extend(vec![6_u32; 2 * page + 4]);
+    let mut prompt_a1 = header;
+    prompt_a1.extend(vec![7_u32; 2 * page]);
+    let mut prompt_a2 = prompt_a1.clone();
+    prompt_a1.extend([1, 2, 3, 4]);
+    prompt_a2.extend([4, 3, 2, 1]);
+
+    let session_a = SessionId::new(10).unwrap();
+    let session_b = SessionId::new(20).unwrap();
+    for (id, session, tokens) in [
+        (90_u64, session_b, prompt_b),
+        (91_u64, session_a, prompt_a1),
+        (92_u64, session_a, prompt_a2),
+    ] {
+        let mut req = request(id, 100);
+        req.session = Some(session);
+        req.prefix_boundary = Some(tokens.len() - 1);
+        req.input = RequestInput::Sequence {
+            tokens: tokens.into(),
+            media: Vec::new(),
+        };
+        e.submit(req).unwrap();
+    }
+    finish(&mut e, 1);
+    let cached_a: Vec<usize> = [91_u64, 92_u64]
+        .into_iter()
+        .map(|id| {
+            e.request(RequestId::new(id).unwrap())
+                .unwrap()
+                .completed
+                .as_ref()
+                .unwrap()
+                .measurement
+                .cached_tokens
+        })
+        .collect();
+    assert!(
+        cached_a.contains(&(4 * page)),
+        "Workspace A follower must coalesce behind Workspace A's 4-page leader rather than stopping at Workspace B's 2-page header; cached_a={cached_a:?} published={:?}",
+        *published.lock().unwrap()
+    );
+    e.check_invariants().unwrap();
+}

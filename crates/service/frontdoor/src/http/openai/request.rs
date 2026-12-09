@@ -17,6 +17,8 @@ const DEFAULT_MAX_COMPLETION_TOKENS: usize = 16;
 const MAX_TOOLS: usize = 128;
 /// `OpenAI` function names contain at most 64 ASCII characters.
 const MAX_TOOL_NAME_BYTES: usize = 64;
+/// Longest `prompt_cache_key` accepted on `OpenAI` generation routes.
+const MAX_CACHE_KEY_BYTES: usize = 256;
 
 /// An opaque protocol-defined JSON value (tool schema, request input item, ...).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -98,6 +100,7 @@ pub(super) struct GenerationRequest {
     pub parallel_tool_calls: Option<bool>,
     pub stream_options: Option<StreamOptions>,
     pub mm_processor_kwargs: Option<crate::ImageProcessingOptions>,
+    pub prompt_cache_key: Option<String>,
 }
 
 /// Streaming modifiers accepted alongside `stream=true`.
@@ -112,6 +115,15 @@ impl GenerationRequest {
     pub(super) fn validate(&self, chat: bool) -> Result<RequestedOutput> {
         if let Some(options) = &self.mm_processor_kwargs {
             options.validate()?;
+        }
+        if self
+            .prompt_cache_key
+            .as_ref()
+            .is_some_and(|key| key.len() > MAX_CACHE_KEY_BYTES)
+        {
+            return Err(Error::invalid(format!(
+                "prompt_cache_key must be at most {MAX_CACHE_KEY_BYTES} bytes"
+            )));
         }
         if self.model.is_empty() {
             return Err(Error::invalid("model must not be empty"));

@@ -496,6 +496,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             capacity: prepared.plan.reserved_tokens,
             readout: retained_readout(&prepared.request.workload, &self.model.backbone),
             media: prepared.media.clone(),
+            session: prepared.request.session,
         };
         let attempt =
             self.backend

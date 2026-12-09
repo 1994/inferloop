@@ -5,7 +5,7 @@
 //! pool: each committed token is detokenized once and fed to the parser once, and no published
 //! delta is ever rewritten.
 use super::error::ApiError;
-use super::execution::{completion_reason, finish_reason, prepare};
+use super::execution::{CompletionUsage, completion_reason, finish_reason, prepare};
 use super::ids;
 use super::{ApiResult, GenerationRequest, TextState};
 use crate::cpu::CpuPool;
@@ -66,20 +66,10 @@ struct Stream {
 }
 
 #[derive(Serialize)]
-struct Usage {
-    #[serde(rename = "prompt_tokens")]
-    prompt: usize,
-    #[serde(rename = "completion_tokens")]
-    completion: usize,
-    #[serde(rename = "total_tokens")]
-    total: usize,
-}
-
-#[derive(Serialize)]
 #[serde(untagged)]
 enum UsageValue {
     Null(()),
-    Present(Usage),
+    Present(CompletionUsage),
 }
 
 #[derive(Serialize, Default)]
@@ -290,7 +280,7 @@ impl Stream {
         self.phase = Phase::Done;
     }
     /// Terminal chunks: the finish reason, optional usage, and the stream terminator.
-    fn finish(&mut self, reason: &str) {
+    fn finish(&mut self, reason: &str, cached_tokens: usize) {
         if self.chat {
             self.queue_chat(ChatDelta::default(), Some(reason));
         } else {
@@ -298,11 +288,7 @@ impl Stream {
         }
         if self.include_usage {
             let prompt = self.prompt_tokens.load(Ordering::Relaxed);
-            let usage = Usage {
-                prompt,
-                completion: self.completion_tokens,
-                total: prompt + self.completion_tokens,
-            };
+            let usage = CompletionUsage::new(prompt, self.completion_tokens, cached_tokens);
             self.queue.push_back(encode(&ChatChunk {
                 id: &self.id,
                 object: self.object,
@@ -407,7 +393,7 @@ impl Stream {
                         .is_some_and(OutputStreamParser::truncated),
                     self.call_index > 0,
                 )?;
-                self.finish(reason);
+                self.finish(reason, result.measurement.cached_tokens);
             }
         }
         Ok(())

@@ -8,7 +8,7 @@
 //! Followers wait up to a bounded time budget behind an active leader and automatically fall back
 //! to independent prefill if the leader stalls or takes too long, bounding P99 tail latency.
 use crate::requests::RequestArena;
-use infer_core::{RequestId, RequestStatus, WaitReason};
+use infer_core::{RequestId, RequestStatus, SessionId, WaitReason};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -123,6 +123,7 @@ pub enum FollowDecision {
 #[derive(Debug, Clone, Copy)]
 struct LeaderFlight {
     anchor: PrefixAnchor,
+    session: Option<SessionId>,
     leader: RequestId,
     stop: usize,
     last_prefill_done: usize,
@@ -298,6 +299,7 @@ impl PrefixFlights {
         if stop >= anchor.tokens && record.prefill_done < stop {
             self.leaders.push(LeaderFlight {
                 anchor,
+                session: record.request.session,
                 leader: id,
                 stop,
                 last_prefill_done: record.prefill_done,
@@ -320,6 +322,8 @@ impl PrefixFlights {
     ) -> Option<(RequestId, usize)> {
         self.prune(requests, now_us);
         let follower = requests.get(id)?;
+        let follower_session = follower.request.session;
+        let mut best: Option<(RequestId, usize, bool)> = None;
         for flight in &self.leaders {
             if flight.anchor != anchor || flight.leader == id || self.is_bypassed(id, flight.leader)
             {
@@ -341,10 +345,16 @@ impl PrefixFlights {
                 && leader.prefill_done < common
                 && !overshoots_without_publish
             {
-                return Some((flight.leader, common));
+                let same_session = follower_session.is_some() && flight.session == follower_session;
+                let better = best.is_none_or(|(_, best_common, best_same)| {
+                    (same_session, common) > (best_same, best_common)
+                });
+                if better {
+                    best = Some((flight.leader, common, same_session));
+                }
             }
         }
-        None
+        best.map(|(leader, common, _)| (leader, common))
     }
 
     /// Claim leadership for `(anchor, id)` if no active leader shares its prefix, defer `id`

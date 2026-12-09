@@ -235,6 +235,7 @@ impl ResponsesRequest {
             parallel_tool_calls: self.parallel_tool_calls,
             stream_options: None,
             mm_processor_kwargs: None,
+            prompt_cache_key: self.prompt_cache_key,
         };
         Ok(Prepared {
             generation,

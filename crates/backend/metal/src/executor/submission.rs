@@ -171,6 +171,7 @@ impl MetalBackend {
             pending.entries.push(PendingPrefix {
                 cached,
                 coalesce_pin: task.publish_prefix && end == task.tokens.len(),
+                session: s.session,
             });
         }
         Ok(())

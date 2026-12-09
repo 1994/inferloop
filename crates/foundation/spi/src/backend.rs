@@ -1,6 +1,6 @@
 //! Backend extension contract.
 use super::{ResourceCommand, ResourceTicket, execute_resource};
-use infer_core::{Error, Result, StateId};
+use infer_core::{Error, Result, SessionId, StateId};
 use infer_ir::{
     DeviceCapabilities, DeviceTimingSample, ExecutionProgram, ExecutionTask, ExecutionTiming,
     FinishedState, KvCacheInspection, MediaPlan, ModelIr, OutputReadout, PageGrowth, StepPlan,
@@ -22,6 +22,8 @@ pub struct StateReservation<'a> {
     /// Optional multimodal prefill plan; when present, backends size and bind media storage
     /// without allocating speculative draft state.
     pub media: Option<&'a MediaPlan>,
+    /// Optional workspace/cache session anchor associating published prefixes across turns.
+    pub session: Option<SessionId>,
 }
 
 impl<'a> StateReservation<'a> {
@@ -32,6 +34,7 @@ impl<'a> StateReservation<'a> {
             capacity_tokens,
             readout: OutputReadout::Full,
             media: None,
+            session: None,
         }
     }
 
@@ -42,6 +45,7 @@ impl<'a> StateReservation<'a> {
             capacity_tokens,
             readout,
             media: None,
+            session: None,
         }
     }
 
@@ -56,6 +60,13 @@ impl<'a> StateReservation<'a> {
     #[must_use]
     pub const fn with_media_opt(mut self, media: Option<&'a MediaPlan>) -> Self {
         self.media = media;
+        self
+    }
+
+    /// Attach an optional workspace/cache session anchor to this reservation.
+    #[must_use]
+    pub const fn with_session(mut self, session: Option<SessionId>) -> Self {
+        self.session = session;
         self
     }
 }
