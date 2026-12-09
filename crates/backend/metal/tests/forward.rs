@@ -130,13 +130,24 @@ fn complete(
     tokens: &[u32],
     added: usize,
 ) -> TestResult<(MetalTicket, ModelOutput)> {
+    complete_task(backend, program, tokens.to_vec().into(), added, false)
+}
+/// [`complete`] for any input, optionally letting the backend decide a plain-greedy token.
+fn complete_task(
+    backend: &mut MetalBackend,
+    program: &ExecutionProgram,
+    input: ExecutionInput,
+    added: usize,
+    plain_greedy: bool,
+) -> TestResult<(MetalTicket, ModelOutput)> {
+    let step_id = StepId::new(NEXT.fetch_add(1, Ordering::Relaxed) + 1)?;
     let role = if added == 1 {
         ExecutionRole::Decode
     } else {
         ExecutionRole::Prefill
     };
     let step = StepPlan {
-        id: StepId::new(tokens.len() as u64)?,
+        id: step_id,
         decision: DecisionId::ONE,
         program: program.id,
         role,
@@ -154,11 +165,11 @@ fn complete(
         program,
         &step,
         vec![ExecutionTask {
-            plain_greedy: false,
+            plain_greedy,
             publish_prefix: false,
             request: RequestId::ONE,
             state: StateId::ONE,
-            tokens: tokens.to_vec().into(),
+            tokens: input,
 
             sampling: None,
 
@@ -644,6 +655,61 @@ fn a_completed_step_wakes_the_owner() -> TestResult {
     while wakes.load(Ordering::Relaxed) == 0 {
         assert!(Instant::now() < limit, "completion never woke the owner");
         sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_plain_greedy_step_returns_the_logits_argmax_instead_of_logits() -> TestResult {
+    if !MetalBackend::available() {
+        return Ok(());
+    }
+    let mut package = ModelPackage::open(original("qwen-hybrid-tiny"), ModelId::ONE)?;
+    let mut greedy = MetalBackend::from_package(&mut package, MetalConfig::default())?;
+    let mut full = MetalBackend::from_package(&mut package, MetalConfig::default())?;
+    let program = program(&greedy)?;
+    for backend in [&mut greedy, &mut full] {
+        backend.reserve_state(
+            StateId::ONE,
+            StateReservation::for_readout(32, OutputReadout::Logits),
+        )?;
+    }
+    let prompt: TokenBuffer = vec![1, 2, 3, 5, 8].into();
+    let inputs = || -> Result<[(ExecutionInput, usize); 2]> {
+        Ok([
+            (
+                ExecutionInput::Prefill {
+                    span: prompt.span(0..5)?,
+                    readout: OutputReadout::Logits,
+                },
+                5,
+            ),
+            (
+                ExecutionInput::Decode {
+                    position: 5,
+                    token: 13,
+                },
+                1,
+            ),
+        ])
+    };
+    for ((input, added), (same, _)) in inputs()?.into_iter().zip(inputs()?) {
+        let (_, decided) = complete_task(&mut greedy, &program, input, added, true)?;
+        let (_, expected) = complete_task(&mut full, &program, same, added, false)?;
+        assert_eq!(decided.logits.len(), 0);
+        assert!(expected.next_token.is_none());
+        let argmax = expected
+            .logits
+            .iter()
+            .enumerate()
+            .fold(0, |best, (index, value)| {
+                if value.total_cmp(&expected.logits[best]).is_gt() {
+                    index
+                } else {
+                    best
+                }
+            });
+        assert_eq!(decided.next_token, Some(u32::try_from(argmax)?));
     }
     Ok(())
 }

@@ -3,16 +3,16 @@ use super::{MetalBackend, Sequence};
 use crate::constants::{
     ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, BIDIR_ATTENTION_LANE_DIMS,
     BIDIR_ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_SIMDGROUPS, GEMV_VECTOR,
-    K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, MAX_DEPTH_SOURCES, MMA_DEPTH, NORM_MAX_THREADS,
-    SIMD_LANES, WIDE_BLOCK_VALUES,
+    K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH,
+    NORM_MAX_THREADS, SIMD_LANES, WIDE_BLOCK_VALUES,
 };
 use crate::device::MetalDevice;
 use crate::device::{Bindings, Bound, Dispatch, Pipeline, RowTables};
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{FusedRun, GroupedIntFormat, OutputReadout, Pooling, TensorNode, TensorOp};
 use infer_kernel_api::abi::{
-    EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, ExpertLinearArgs, INPUT_SLOTS, LinearArgs, NodeArgs,
-    PageGeometry, RowSpan, ScaleConstArgs, StorageEncoding,
+    EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, ExpertLinearArgs, GreedyTokenArgs, INPUT_SLOTS,
+    LinearArgs, NodeArgs, PageGeometry, RowSpan, ScaleConstArgs, StorageEncoding,
 };
 use metal::{Buffer, MTLResourceUsage, ResourceRef};
 use std::array::from_fn;
@@ -108,6 +108,15 @@ fn block_residual_dispatch(args: &NodeArgs) -> Result<Vec<DispatchStep>> {
         }
         _ => return Err(Error::invariant("unexpected block-residual dispatch")),
     })
+}
+
+/// What one run of a pass reads back: its hidden rows, and the logits of pass row `row` when
+/// `logits` is set, reduced on the device to a plain-greedy token in slot `greedy` when present.
+pub(super) struct Readout {
+    pub chunk: Range<usize>,
+    pub row: usize,
+    pub logits: bool,
+    pub greedy: Option<usize>,
 }
 
 impl MetalBackend {
@@ -504,10 +513,14 @@ impl MetalBackend {
         &self,
         command: &metal::CommandBufferRef,
         s: &Sequence,
-        chunk: Range<usize>,
-        logits: bool,
-        row: usize,
+        readout: Readout,
     ) -> Result<()> {
+        let Readout {
+            chunk,
+            row,
+            logits,
+            greedy,
+        } = readout;
         let hidden = self
             .graph
             .hidden
@@ -580,8 +593,51 @@ impl MetalBackend {
                 0,
                 self.model.vocab_size,
             )?;
+            if let Some(slot) = greedy {
+                self.encode_greedy(command, &self.scratch[self.slots[&id]], row, slot)?;
+            }
         }
         Ok(())
+    }
+
+    /// Reduces logits row `row` of `logits` to its plain-greedy token in `slot` of `greedy`.
+    fn encode_greedy(
+        &self,
+        command: &metal::CommandBufferRef,
+        logits: &Buffer,
+        row: usize,
+        slot: usize,
+    ) -> Result<()> {
+        let args = GreedyTokenArgs {
+            vocab: super::u32_size(self.model.vocab_size)?,
+            slot: super::u32_size(slot)?,
+        };
+        let threads = MAX_SIMDGROUPS * SIMD_LANES;
+        let dispatch = Dispatch::grouped(Pipeline::GreedyToken, &args.words(), 1, threads)?;
+        let dummy = Bound::whole(&self.dummy);
+        let encoder = command.new_compute_command_encoder();
+        let result = self.gpu.encode(
+            encoder,
+            &dispatch,
+            &Bindings {
+                inputs: &[logits],
+                state: dummy,
+                output: &self.greedy,
+                dummy: &self.dummy,
+                tables: RowTables {
+                    pages: dummy,
+                    rows: dummy,
+                    runs: dummy,
+                },
+            },
+            RowSpan {
+                rows: 1,
+                first_row: super::u32_size(row)?,
+                runs: 1,
+            },
+        );
+        encoder.end_encoding();
+        result
     }
 
     /// The next layer-major chunk of `start..end`. With prefix caching, a chunk ends at the last

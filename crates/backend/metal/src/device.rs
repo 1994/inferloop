@@ -95,6 +95,7 @@ pub enum Pipeline {
     UnitNorm,
     BidirectionalAttention,
     PoolMean,
+    GreedyToken,
     StreamBroadcast,
     GroupedRmsNorm,
     StreamGateMean,
@@ -130,7 +131,7 @@ fn block_encodings() -> impl Iterator<Item = StorageEncoding> {
         .chain(AffineFormat::ALL.into_iter().map(StorageEncoding::Affine))
 }
 impl Pipeline {
-    const DENSE: [Self; 38] = [
+    const DENSE: [Self; 39] = [
         Self::Embedding,
         Self::Linear,
         Self::LinearVectorF32,
@@ -162,6 +163,7 @@ impl Pipeline {
         Self::UnitNorm,
         Self::BidirectionalAttention,
         Self::PoolMean,
+        Self::GreedyToken,
         Self::StreamBroadcast,
         Self::GroupedRmsNorm,
         Self::StreamGateMean,
@@ -226,6 +228,7 @@ impl Pipeline {
                 | Self::LinearBlocksRows(_)
                 | Self::ExpertLinear(_)
                 | Self::MoeRoute
+                | Self::GreedyToken
                 | Self::Norm
                 | Self::UnitNorm
                 | Self::GatedNorm
@@ -281,6 +284,7 @@ impl Pipeline {
             Self::UnitNorm => "unit_norm",
             Self::BidirectionalAttention => "bidirectional_attention",
             Self::PoolMean => "pool_mean",
+            Self::GreedyToken => "greedy_token",
             Self::StreamBroadcast => "stream_broadcast",
             Self::GroupedRmsNorm => "grouped_rms_norm",
             Self::StreamGateMean => "stream_gate_mean",

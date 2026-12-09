@@ -188,6 +188,8 @@ struct TicketWork {
     request: RequestId,
     state: StateId,
     readout: infer_ir::OutputReadout,
+    /// The step left this task's plain-greedy token in its slot of `greedy`.
+    greedy: bool,
 }
 /// Prefix snapshot queued during step encoding with its follower-attach pin intent.
 struct PendingPrefix {
@@ -259,6 +261,8 @@ pub struct MetalBackend {
     timer: timing::DeviceTimer,
     /// Wakes the runtime owner when a step's command buffer completes.
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Per-task plain-greedy results of the step in flight: token bits and an all-finite flag.
+    greedy: Buffer,
 }
 fn bytes(n: usize) -> Result<u64> {
     (n as u64)

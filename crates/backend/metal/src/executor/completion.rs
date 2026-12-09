@@ -1,11 +1,15 @@
 //! Completion lifecycle.
 use super::{CommandTrace, MetalBackend, MetalDevice, MetalTicket};
-use crate::constants::MAX_TICKET_TASKS;
+use crate::constants::{GREEDY_WORDS, MAX_TICKET_TASKS};
 use crate::device::command_timing;
 use infer_core::{Error, ErrorCode, Result};
 use std::mem::take;
 mod probes;
 use infer_ir::{Head, ModelOutput, OutputReadout, TaskOutput};
+use metal::Buffer;
+
+/// The flag a greedy readout writes when every logit was finite.
+const ALL_FINITE: f32 = 1.0;
 use metal::MTLCommandBufferStatus;
 use std::sync::Arc;
 
@@ -37,7 +41,7 @@ impl MetalBackend {
             .completion_pool
             .pop()
             .unwrap_or_else(|| Vec::with_capacity(MAX_TICKET_TASKS));
-        for (task, start) in t.tasks.iter().zip(&t.starts) {
+        for (slot, (task, start)) in t.tasks.iter().zip(&t.starts).enumerate() {
             let s = self
                 .sequences
                 .get_mut(&task.state)
@@ -89,10 +93,8 @@ impl MetalBackend {
             } else {
                 self.model.vocab_size
             };
-            output.logits.resize(logits_len, 0.0);
-            if logits_len > 0 {
-                MetalDevice::read_into_idle(&s.logits, 0, &mut output.logits)?;
-            }
+            let greedy = task.greedy.then_some((&self.greedy, slot));
+            read_decision(greedy, &s.logits, logits_len, &mut output)?;
             probes::ProbeCapture {
                 config: &self.config,
                 model: &self.model,
@@ -141,4 +143,30 @@ impl MetalBackend {
         });
         Ok(())
     }
+}
+
+/// Fills `output`'s decision: the step's device plain-greedy token from slot `greedy` when it
+/// found every logit finite, else the first `width` logits (none without a logits readout), so
+/// non-finite logits still reach the engine's validation.
+fn read_decision(
+    greedy: Option<(&Buffer, usize)>,
+    logits: &Buffer,
+    width: usize,
+    output: &mut ModelOutput,
+) -> Result<()> {
+    output.next_token = None;
+    if let Some((buffer, slot)) = greedy {
+        let mut words = [0.0f32; GREEDY_WORDS];
+        MetalDevice::read_into_idle(buffer, slot * GREEDY_WORDS, &mut words)?;
+        if words[1].to_bits() == ALL_FINITE.to_bits() {
+            output.next_token = Some(words[0].to_bits());
+            output.logits.clear();
+            return Ok(());
+        }
+    }
+    output.logits.resize(width, 0.0);
+    if width > 0 {
+        MetalDevice::read_into_idle(logits, 0, &mut output.logits)?;
+    }
+    Ok(())
 }

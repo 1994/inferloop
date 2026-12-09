@@ -4,8 +4,8 @@
 //! token from each of several sequences (a decode batch). Every node launches once over all rows:
 //! kernels read each row's position, token and page-table offset from the row table, and
 //! recurrent kernels advance each run through the state its entry of the address table names.
-use super::forward::HeadRow;
-use super::{EncodedOp, MetalBackend};
+use super::forward::{HeadRow, Readout};
+use super::{EncodedOp, MetalBackend, Sequence};
 use crate::device::{MetalDevice, PassTimestamps};
 use infer_core::{Error, Result};
 use infer_ir::{
@@ -20,6 +20,8 @@ use std::{ops::Range, time::Instant};
 /// Token positions `chunk` of `task`'s sequence, covered by one pass.
 pub(super) struct PassRun<'a> {
     pub task: &'a ExecutionTask,
+    /// The task's position in its step, which indexes per-task readout slots.
+    pub slot: usize,
     pub chunk: Range<usize>,
 }
 
@@ -367,13 +369,30 @@ impl MetalBackend {
             );
         }
         pass.close();
-        let mut row_offset = 0usize;
+        self.encode_readouts(command, runs, logits)?;
+        Ok(dispatches)
+    }
+
+    /// Reads back each run's rows of the pass, in pass row order.
+    fn encode_readouts(
+        &self,
+        command: &metal::CommandBufferRef,
+        runs: &[PassRun<'_>],
+        logits: bool,
+    ) -> Result<()> {
+        let mut row = 0usize;
         for run in runs {
             let s = &self.sequences[&run.task.state];
-            self.encode_readout(command, s, run.chunk.clone(), logits, row_offset)?;
-            row_offset += run.chunk.len();
+            let readout = Readout {
+                chunk: run.chunk.clone(),
+                row,
+                logits,
+                greedy: (logits && greedy_readout(run.task, s)).then_some(run.slot),
+            };
+            self.encode_readout(command, s, readout)?;
+            row += run.chunk.len();
         }
-        Ok(dispatches)
+        Ok(())
     }
 }
 
@@ -450,6 +469,14 @@ impl<'a> NodePasses<'a> {
         }
         self.timed = false;
     }
+}
+
+/// Whether `task` takes its plain-greedy token from the device instead of reading logits back:
+/// only a logits-only readout, since the engine accepts a backend token with no hidden rows.
+pub(super) fn greedy_readout(task: &ExecutionTask, sequence: &Sequence) -> bool {
+    task.plain_greedy
+        && task.tokens.readout() == OutputReadout::Logits
+        && sequence.readout == OutputReadout::Logits
 }
 
 /// Opens a compute pass with the state buffers that kernels reach only by address made resident;
