@@ -21,7 +21,7 @@ use std::process::id as process_id;
 use std::result::Result as StdResult;
 use std::thread::sleep;
 use std::{
-    collections::BTreeMap, collections::BTreeSet, path::Path, path::PathBuf,
+    collections::BTreeMap, collections::BTreeSet, path::Path, path::PathBuf, sync::Arc,
     sync::atomic::AtomicU64, sync::atomic::Ordering, time::Duration, time::Instant,
 };
 
@@ -620,6 +620,30 @@ fn node_timing_attributes_every_dispatching_node_inside_the_step() -> TestResult
                 "{segment:?} beyond {total}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_completed_step_wakes_the_owner() -> TestResult {
+    if !MetalBackend::available() {
+        return Ok(());
+    }
+    let mut package = ModelPackage::open(original("qwen-hybrid-tiny"), ModelId::ONE)?;
+    let mut backend = MetalBackend::from_package(&mut package, MetalConfig::default())?;
+    let wakes = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&wakes);
+    backend.set_waker(Arc::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }));
+    let program = program(&backend)?;
+    backend.reserve_state(StateId::ONE, StateReservation::new(32))?;
+    complete(&mut backend, &program, &[1, 2, 3], 3)?;
+    // The handler runs on a Metal thread right after completion; allow it a bounded moment.
+    let limit = Instant::now() + Duration::from_secs(5);
+    while wakes.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < limit, "completion never woke the owner");
+        sleep(Duration::from_millis(1));
     }
     Ok(())
 }

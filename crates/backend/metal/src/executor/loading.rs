@@ -413,6 +413,7 @@ impl MetalBackend {
         let mut backend = Self {
             owner: Arc::new(()),
             timer,
+            waker: None,
             step_tables,
             table_scratch: Vec::new(),
             ple_table,

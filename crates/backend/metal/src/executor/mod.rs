@@ -257,6 +257,8 @@ pub struct MetalBackend {
     layer_outputs: BTreeMap<OpId, usize>,
     origin: Instant,
     timer: timing::DeviceTimer,
+    /// Wakes the runtime owner when a step's command buffer completes.
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 fn bytes(n: usize) -> Result<u64> {
     (n as u64)
