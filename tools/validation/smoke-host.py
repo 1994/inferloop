@@ -10,6 +10,10 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+# Attempts and pause for a request the ingress budget rejects with 429 (backpressure).
+CAPACITY_RETRIES = 200
+CAPACITY_RETRY_SECONDS = 0.01
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--binary", type=Path, default=Path("target/release/infer"))
 parser.add_argument("--output", type=Path, default=Path("artifacts/host-acceptance"))
@@ -360,11 +364,17 @@ if args.server_url:
     def generate(id):
         payload = copy.deepcopy(request)
         payload["id"] = id
-        status, body = http(
-            "/native/v1/requests",
-            payload,
-            {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
-        )
+        # The ingress budget scales with CPU workers (six on a ten-core Mac), below this pool's
+        # eight requests; a 429 is backpressure, which a client retries rather than a failure.
+        for _ in range(CAPACITY_RETRIES):
+            status, body = http(
+                "/native/v1/requests",
+                payload,
+                {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
+            )
+            if status != 429:
+                break
+            time.sleep(CAPACITY_RETRY_SECONDS)
         result = json.loads(body)
         assert status == 200 and result["output"]["Tokens"] == golden["greedy_tokens"]
         return result
