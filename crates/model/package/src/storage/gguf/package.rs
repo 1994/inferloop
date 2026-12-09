@@ -5,7 +5,7 @@
 //! reference or small auxiliary tensors. No intermediate safetensors package is written.
 use super::arch::{GgufArchitecture, LayerPlan};
 use super::requirements::encoding_for;
-use super::tensor::TensorSpec;
+use super::tensor::{MappedTensor, TensorSpec};
 use super::tokenizer::{tokenizer_config, tokenizer_json};
 use super::vision::GgufVisionPackage;
 use crate::storage::transform::ValueTransform;
@@ -84,8 +84,8 @@ impl GgufPackage {
         architecture.validate(file.metadata(), &tensors)?;
         let layers = LayerPlan::of(file.metadata(), architecture.name())?;
         let mut slots = BTreeMap::new();
-        for tensor in &tensors {
-            let mapped = architecture
+        let map = |tensor: &TensorSpec| {
+            architecture
                 .tensor(tensor, &layers, file.metadata())
                 .ok_or_else(|| {
                     Error::invalid(format!(
@@ -93,7 +93,21 @@ impl GgufPackage {
                         architecture.name(),
                         tensor.name
                     ))
-                })?;
+                })
+        };
+        for tensor in &tensors {
+            let mapped = match scaled_weight(tensor, &tensors) {
+                Some(weight) => {
+                    if tensor.ty != GgufType::F32 {
+                        return Err(Error::invalid(format!(
+                            "GGUF output scale {} must be F32",
+                            tensor.name
+                        )));
+                    }
+                    MappedTensor::named(output_scale_slot(&map(weight)?.slot))
+                }
+                None => map(tensor)?,
+            };
             if mapped.transform != ValueTransform::Identity && tensor.ty.grouped_int().is_some() {
                 return Err(Error::unsupported(format!(
                     "GGUF tensor {} needs a value transform its quantized type cannot take",
@@ -316,6 +330,25 @@ pub(super) fn specs(file: &GgufFile) -> Result<Vec<TensorSpec>> {
             })
         })
         .collect()
+}
+
+/// Suffix of the output scale llama.cpp stores beside a matrix weight (`X.scale` for `X.weight`).
+const SCALE_SUFFIX: &str = ".scale";
+/// Suffix of a stored matrix weight.
+const WEIGHT_SUFFIX: &str = ".weight";
+
+/// The slot holding the output scale of the weight bound at `weight_slot`: the projection's
+/// output is multiplied by it, one value per expert of a stacked bank.
+pub fn output_scale_slot(weight_slot: &str) -> String {
+    format!("{weight_slot}.output_scale")
+}
+
+/// The weight `tensor` scales, when it is an output scale stored beside a weight.
+fn scaled_weight<'a>(tensor: &TensorSpec, tensors: &'a [TensorSpec]) -> Option<&'a TensorSpec> {
+    let base = tensor.name.strip_suffix(SCALE_SUFFIX)?;
+    tensors
+        .iter()
+        .find(|candidate| candidate.name.strip_suffix(WEIGHT_SUFFIX) == Some(base))
 }
 
 fn sibling(path: &Path) -> Option<PathBuf> {

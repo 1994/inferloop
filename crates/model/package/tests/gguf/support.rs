@@ -98,15 +98,44 @@ pub fn scratch() -> PathBuf {
 
 /// A GGUF v3 container holding `metadata` and no tensors.
 pub fn container(metadata: &Metadata) -> Vec<u8> {
+    container_with(metadata, &[])
+}
+
+/// One stored tensor of a synthetic file: name, GGML dimensions (fastest first), type, payload.
+pub struct StoredTensor<'a> {
+    pub name: &'a str,
+    pub dims: &'a [u64],
+    pub ty: GgufType,
+    pub payload: Vec<u8>,
+}
+
+/// A GGUF v3 container holding `metadata` and `tensors`, each payload aligned.
+pub fn container_with(metadata: &Metadata, tensors: &[StoredTensor<'_>]) -> Vec<u8> {
     let mut bytes = b"GGUF".to_vec();
     bytes.extend_from_slice(&3u32.to_le_bytes());
-    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
     bytes.extend_from_slice(&(metadata.keys().count() as u64).to_le_bytes());
     for key in metadata.keys() {
         push_str(&mut bytes, key);
         push_value(&mut bytes, metadata.get(key).expect("listed key"));
     }
+    let mut offset = 0usize;
+    for tensor in tensors {
+        push_str(&mut bytes, tensor.name);
+        let rank = u32::try_from(tensor.dims.len()).expect("tensor rank");
+        bytes.extend_from_slice(&rank.to_le_bytes());
+        for dim in tensor.dims {
+            bytes.extend_from_slice(&dim.to_le_bytes());
+        }
+        bytes.extend_from_slice(&tensor.ty.id().to_le_bytes());
+        bytes.extend_from_slice(&(offset as u64).to_le_bytes());
+        offset = (offset + tensor.payload.len()).next_multiple_of(ALIGNMENT);
+    }
     bytes.resize(bytes.len().next_multiple_of(ALIGNMENT), 0);
+    for tensor in tensors {
+        bytes.extend_from_slice(&tensor.payload);
+        bytes.resize(bytes.len().next_multiple_of(ALIGNMENT), 0);
+    }
     bytes
 }
 

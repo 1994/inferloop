@@ -40,6 +40,8 @@ const BYTE_BITS: u32 = 8;
 pub(super) struct ResidentWeights {
     pub buffers: BTreeMap<TensorId, Buffer>,
     pub formats: BTreeMap<TensorId, StorageEncoding>,
+    /// One F32 per expert, keyed by the bank's first expert, for banks that store output scales.
+    pub expert_scales: BTreeMap<TensorId, Buffer>,
     pub plan: WeightLoadPlan,
     pub identity: String,
 }
@@ -134,6 +136,19 @@ fn preflight(
     }
     Ok(())
 }
+/// The encoding Metal keeps `weight` in: its stored one, decoded by the kernels that read it.
+fn storage_encoding(weight: &DeviceWeight, slot: &str) -> Result<StorageEncoding> {
+    match weight {
+        DeviceWeight::Float { data } => dense_encoding(data.dtype),
+        DeviceWeight::GroupedInt { format, .. } => Ok(StorageEncoding::Grouped(*format)),
+        DeviceWeight::MlxAffine { format, .. } => Ok(StorageEncoding::Affine(*format)),
+        other => Err(Error::unsupported(format!(
+            "Metal has no kernel for {:?} weights ({slot})",
+            other.encoding()
+        ))),
+    }
+}
+
 /// The checkpoint and prefix-cache namespace: kernels, weights, page geometry and KV precision
 /// must all match for saved pages to be reused.
 fn identity(model: &ModelIr, payload: &str, config: &MetalConfig) -> Result<String> {
@@ -199,6 +214,7 @@ impl MetalBackend {
             ResidentWeights {
                 buffers,
                 formats,
+                expert_scales: BTreeMap::new(),
                 plan: loaded.plan,
                 identity,
             },
@@ -224,17 +240,7 @@ impl MetalBackend {
                     .weights
                     .get(slot)
                     .ok_or_else(|| Error::invalid(format!("unbound Metal weight {slot}")))?;
-                let encoding = match weight {
-                    DeviceWeight::Float { data } => dense_encoding(data.dtype)?,
-                    DeviceWeight::GroupedInt { format, .. } => StorageEncoding::Grouped(*format),
-                    DeviceWeight::MlxAffine { format, .. } => StorageEncoding::Affine(*format),
-                    other => {
-                        return Err(Error::unsupported(format!(
-                            "Metal has no kernel for {:?} weights ({slot})",
-                            other.encoding()
-                        )));
-                    }
-                };
+                let encoding = storage_encoding(weight, slot)?;
                 weights.push((spec.id, slot.clone(), weight.clone(), encoding));
             }
         }
@@ -248,6 +254,7 @@ impl MetalBackend {
         let mut resident = ResidentWeights {
             buffers: BTreeMap::new(),
             formats: BTreeMap::new(),
+            expert_scales: BTreeMap::new(),
             plan: WeightLoadPlan {
                 tensors: Vec::with_capacity(weights.len()),
                 source_bytes,
@@ -308,6 +315,7 @@ impl MetalBackend {
             resident.formats.insert(id, encoding);
             resident.plan.tensors.push(plan);
         }
+        resident.expert_scales = expert_scales(&gpu, &graph, package, &mut digest)?;
         resident.identity = identity(&model, &lower_hex(&digest.finalize()), &config)?;
         let ple_table = package.ple_table.take();
         Self::assemble(model, graph, gpu, resident, ple_table, config)
@@ -412,6 +420,7 @@ impl MetalBackend {
             specs,
             weights: weights.buffers,
             weight_formats: weights.formats,
+            expert_scales: weights.expert_scales,
             load_plan: weights.plan,
             identity: weights.identity,
             slots,
@@ -530,6 +539,7 @@ fn upload_host(
     Ok(ResidentWeights {
         buffers,
         formats,
+        expert_scales: BTreeMap::new(),
         plan,
         identity,
     })
@@ -636,6 +646,64 @@ fn affine_blocks(
         )));
     }
     Ok(blocks)
+}
+
+/// Uploads the per-expert output scales of every expert projection whose experts store them, keyed
+/// by the bank's first expert; a bank must scale all of its experts or none.
+fn expert_scales(
+    gpu: &MetalDevice,
+    graph: &DataflowGraph,
+    package: &mut QuantizedPackage,
+    digest: &mut Sha256,
+) -> Result<BTreeMap<TensorId, Buffer>> {
+    let slots: BTreeMap<TensorId, &str> = graph
+        .tensors
+        .iter()
+        .filter_map(|spec| match &spec.storage {
+            TensorStorage::Weight { slot } => Some((spec.id, slot.as_str())),
+            _ => None,
+        })
+        .collect();
+    let mut banks = BTreeMap::new();
+    for node in &graph.nodes {
+        if !matches!(node.op, TensorOp::ExpertLinear { .. }) {
+            continue;
+        }
+        let experts = node
+            .inputs
+            .get(EXPERT_BANK_SLOT..)
+            .filter(|experts| !experts.is_empty())
+            .ok_or_else(|| Error::invalid("expert projection without experts"))?;
+        let sources = experts
+            .iter()
+            .map(|id| {
+                slots
+                    .get(id)
+                    .and_then(|slot| package.weights.get(*slot))
+                    .map(|weight| weight.output_scale().cloned())
+                    .ok_or_else(|| Error::invalid("unbound expert weight"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if sources.iter().all(Option::is_none) {
+            continue;
+        }
+        let mut values = Vec::with_capacity(sources.len());
+        for source in &sources {
+            let source = source
+                .as_ref()
+                .ok_or_else(|| Error::invalid("expert bank mixes scaled and unscaled experts"))?;
+            let bytes = package.read(source, F32_BYTES as u64)?;
+            let word = bytes
+                .as_chunks::<{ F32_BYTES }>()
+                .0
+                .first()
+                .ok_or_else(|| Error::invalid("expert output scale payload"))?;
+            digest.update(word);
+            values.push(f32::from_le_bytes(*word));
+        }
+        banks.insert(experts[0], gpu.upload(&values)?);
+    }
+    Ok(banks)
 }
 
 /// Concatenates each expert projection's expert matrices into one bank, stored under its first

@@ -120,22 +120,8 @@ kernel void linear_grouped(BUFFERS(LinearArgs), GROUP) {
 #define GROUPED(NAME, TYPE) \
 template [[host_name("linear_grouped_" NAME)]] kernel void linear_grouped<TYPE,1>(BUFFERS(LinearArgs), GROUP); \
 template [[host_name("linear_grouped_rows_" NAME)]] kernel void linear_grouped<TYPE,GEMV_ROWS>(BUFFERS(LinearArgs), GROUP);
-GROUPED("q4_0", Q4_0Blocks)
-GROUPED("q4_1", Q4_1Blocks)
-GROUPED("q5_0", Q5_0Blocks)
-GROUPED("q5_1", Q5_1Blocks)
-GROUPED("q8_0", Q8_0Blocks)
-GROUPED("q4_k", Q4_KBlocks)
-GROUPED("q5_k", Q5_KBlocks)
-GROUPED("q6_k", Q6_KBlocks)
-GROUPED("iq4_nl", IQ4_NLBlocks)
-GROUPED("iq4_xs", IQ4_XSBlocks)
-GROUPED("affine4g32", Affine4G32Blocks)
-GROUPED("affine4g64", Affine4G64Blocks)
-GROUPED("affine4g128", Affine4G128Blocks)
-GROUPED("affine8g32", Affine8G32Blocks)
-GROUPED("affine8g64", Affine8G64Blocks)
-GROUPED("affine8g128", Affine8G128Blocks)
+#define GROUPED_FORMAT(NAME, TYPE, CODE) GROUPED(NAME, TYPE)
+BLOCK_FORMATS(GROUPED_FORMAT)
 // Matrix-unit projection for prefill: C[token][output] = sum_k X[token][k] * W[output][k].
 // A 128-thread threadgroup computes MMA_OUTPUTS outputs x MMA_TOKENS tokens per MMA_DEPTH-wide K
 // step; each SIMD group owns a 32-output x 16-token quadrant as 4 x 2 accumulators of 8 x 8.
@@ -208,22 +194,8 @@ template [[host_name("linear_matrix_" NAME)]] kernel void linear_matrix<STAGE,GR
 MATRIX("f32", DenseF32, false)
 MATRIX("bf16", DenseBf16, false)
 MATRIX("f16", DenseF16, false)
-MATRIX("q4_0", GroupedStage<Q4_0Blocks>, true)
-MATRIX("q4_1", GroupedStage<Q4_1Blocks>, true)
-MATRIX("q5_0", GroupedStage<Q5_0Blocks>, true)
-MATRIX("q5_1", GroupedStage<Q5_1Blocks>, true)
-MATRIX("q8_0", GroupedStage<Q8_0Blocks>, true)
-MATRIX("q4_k", GroupedStage<Q4_KBlocks>, true)
-MATRIX("q5_k", GroupedStage<Q5_KBlocks>, true)
-MATRIX("q6_k", GroupedStage<Q6_KBlocks>, true)
-MATRIX("iq4_nl", GroupedStage<IQ4_NLBlocks>, true)
-MATRIX("iq4_xs", GroupedStage<IQ4_XSBlocks>, true)
-MATRIX("affine4g32", GroupedStage<Affine4G32Blocks>, true)
-MATRIX("affine4g64", GroupedStage<Affine4G64Blocks>, true)
-MATRIX("affine4g128", GroupedStage<Affine4G128Blocks>, true)
-MATRIX("affine8g32", GroupedStage<Affine8G32Blocks>, true)
-MATRIX("affine8g64", GroupedStage<Affine8G64Blocks>, true)
-MATRIX("affine8g128", GroupedStage<Affine8G128Blocks>, true)
+#define MATRIX_FORMAT(NAME, TYPE, CODE) MATRIX(NAME, GroupedStage<TYPE>, true)
+BLOCK_FORMATS(MATRIX_FORMAT)
 
 // 4 token rows x 4 output columns; shared tiles reuse both operands.
 // Each SIMD lane preserves the same K-strided accumulation order as decode.

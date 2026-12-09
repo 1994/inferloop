@@ -19,6 +19,7 @@ impl MetalBackend {
             loading::ResidentWeights {
                 buffers: self.weights.clone(),
                 formats: self.weight_formats.clone(),
+                expert_scales: self.expert_scales.clone(),
                 plan: self.load_plan.clone(),
                 identity: self.identity.clone(),
             },

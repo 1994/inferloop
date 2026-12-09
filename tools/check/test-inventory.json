@@ -75,7 +75,7 @@
     "kernel-api": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 20,
+      "src_near": 21,
       "tests": 0
     },
     "media": {
@@ -87,7 +87,7 @@
     "metal": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 7,
+      "src_near": 8,
       "tests": 24
     },
     "observe": {
@@ -100,7 +100,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 87,
-      "tests": 81
+      "tests": 82
     },
     "quality": {
       "benches": 0,
@@ -352,11 +352,11 @@
     }
   ],
   "totals": {
-    "all": 1606,
+    "all": 1609,
     "benches": 0,
-    "src": 1188,
+    "src": 1190,
     "src_inline": 0,
-    "src_near": 1188,
-    "tests": 418
+    "src_near": 1190,
+    "tests": 419
   }
 }

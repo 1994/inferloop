@@ -8,13 +8,15 @@
 //!
 //! Buffer bindings follow one convention for all kernels, named by [`Binding`]. Stored weights are
 //! read through [`StorageEncoding`], packed per input slot into an `encodings` word.
+mod codebooks;
 mod lowering;
 
 use infer_core::{Error, Result};
 use infer_ir::{AffineFormat, DType, GroupedIntFormat};
 use std::fmt::Write as _;
 
-pub use lowering::{EXPERT_BANK_SLOT, NodeArgs, PageGeometry};
+pub use codebooks::{CODEBOOK_HEADER, codebook_header};
+pub use lowering::{EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, NodeArgs, PageGeometry};
 
 /// Bits one input slot's [`StorageEncoding`] occupies in a packed `encodings` word.
 pub const ENCODING_BITS: u32 = 5;
@@ -233,13 +235,16 @@ parameter_blocks! {
     ///
     /// Slot 0 binds the activation (`active` rows of `inputs` values when `routed` is nonzero,
     /// else one shared row), slot 1 the routes, and slot 2 the expert bank: the node's `experts`
-    /// matrices of `[outputs, inputs]` concatenated in order.
+    /// matrices of `[outputs, inputs]` concatenated in order. When `scaled` is nonzero, slot 3
+    /// binds one F32 per expert that multiplies its outputs; lowering leaves it zero and a
+    /// backend that binds the bank's output scales sets it.
     ExpertLinearArgs {
         inputs: u32,
         outputs: u32,
         experts: u32,
         active: u32,
         routed: u32,
+        scaled: u32,
         encodings: u32,
     }
     /// Sum of the `active` expert rows of `hidden` values, each weighted by its route

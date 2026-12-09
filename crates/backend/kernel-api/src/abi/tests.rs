@@ -60,6 +60,15 @@ fn committed_header_matches_the_rust_definitions() {
 }
 
 #[test]
+fn committed_codebooks_match_the_rust_tables() {
+    assert_eq!(
+        CODEBOOK_HEADER,
+        codebook_header(),
+        "regenerate with `cargo run -q -p infer-kernel-api --example codebook_header > crates/backend/kernel-api/include/infer_codebooks.h`"
+    );
+}
+
+#[test]
 fn parameter_blocks_have_no_padding() {
     assert_eq!(size_of::<RowSpan>(), RowSpan::WORDS * size_of::<u32>());
     assert_eq!(

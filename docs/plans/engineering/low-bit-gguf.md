@@ -1,6 +1,6 @@
 # 低比特 GGUF 编码（IQ1/IQ2/IQ3、Q2_0、MXFP4、NVFP4）
 
-状态：L1 实现中（2026-12-08）。目标模型是 unsloth 的 Inkling-2-Mini UD-Q2_K_XL（`Mainline_Support/` 下的 mainline 布局，9.1 GB）。这是能放进 16 GB Mac（GPU 工作集约 10.7 GB）的最小一档；更高的档位 MLX 4bit 是 17.0 GB，Q4_K_M 是 17.5 GB，都放不下。
+状态：L1–L3 已实现，L4（CUDA）未开始（2026-12-09）。目标模型是 unsloth 的 Inkling-2-Mini UD-Q2_K_XL（`Mainline_Support/` 下的 mainline 布局，9.1 GB）。这是能放进 16 GB Mac（GPU 工作集约 10.7 GB）的最小一档；更高的档位 MLX 4bit 是 17.0 GB，Q4_K_M 是 17.5 GB，都放不下。
 
 ## 1. 现状与缺口
 
@@ -44,3 +44,5 @@
 - **为什么 `.scale` 不折进 block 的 factor？** NVFP4 的 block scale 是 UE4M3，乘上任意系数后无法精确表示；IQ 的 f16 `d` 乘系数会多一次舍入。单独保留每专家 scale，和 mainline 语义一致，也和 HF NVFP4 的全局 scale 是同一个概念。
 - **质量**：专家只有约 2 bit，输出质量会明显下降。这一档用来验证能在 Mac 上跑通、测性能；准确性仍以 Q8_0/HF 为基准。
 - **被否决**：专家 offload 到 SSD（这次不需要，而且引擎里还没有分层 offload 的基础设施）；支持 unsloth 根目录下的 "looped layout" 文件（只有 Unsloth 自己的 llama.cpp 能读，mainline 布局的内容逐字节相同）。
+
+L2/L3 进展：每专家 scale 不改 IR 算子，作为权重元数据处理（和 HF NVFP4 的每专家 `amax` 同一类）。GGUF 存储层把任意 `X.scale`（`X.weight` 旁边的 F32 张量）映射到 `X.weight` 槽位的 `.output_scale`，专家 bank 按专家取对应元素绑定到 `DeviceWeight::GroupedInt::output_scale`；dense 权重带 scale 时显式拒绝。kernel ABI 的 `ExpertLinearArgs` 增加 `scaled`，后端绑定 scale 表（槽位 3）时置 1。Metal 为 8 种新格式实现了原始 block 解码；码本表由 kernel-api 生成为 `include/infer_codebooks.h`，MSL 和 CUDA 共用。四处实例化（GEMV、多行 GEMV、MMA、专家）统一从 `BLOCK_FORMATS` 清单展开。device 测试覆盖全部格式的 GEMV、embedding、MMA 和带 scale 的专家投影。实测（M4 16 GB）：Inkling-2-Mini UD-Q2_K_XL 加载并服务，中英文问答正确；单请求 TTFT 0.97 s，190 个输出 token，平均 TPOT 约 66 ms。新格式还是逐值查表解码，下一步按 profile 优化 IQ2 的专家 GEMV，并与 llama.cpp（Metal）对照。
