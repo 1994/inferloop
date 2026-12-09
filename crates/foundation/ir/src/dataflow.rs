@@ -231,6 +231,48 @@ pub enum TensorOp {
     },
 }
 impl TensorOp {
+    /// Stable snake-case name of the operator, for profiles, traces and censuses.
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Embedding => "embedding",
+            Self::Linear => "linear",
+            Self::Norm { .. } => "norm",
+            Self::Split { .. } => "split",
+            Self::Rope { .. } => "rope",
+            Self::Attention { .. } => "attention",
+            Self::Conv { .. } => "conv",
+            Self::Delta { .. } => "delta",
+            Self::GatedNorm { .. } => "gated_norm",
+            Self::Silu => "silu",
+            Self::GeluTanh => "gelu_tanh",
+            Self::Sigmoid => "sigmoid",
+            Self::Multiply => "multiply",
+            Self::Scale => "scale",
+            Self::ScaleConst { .. } => "scale_const",
+            Self::MoeRoute { .. } => "moe_route",
+            Self::ExpertLinear { .. } => "expert_linear",
+            Self::MoeCombine { .. } => "moe_combine",
+            Self::Add => "add",
+            Self::MediaFeature { .. } => "media_feature",
+            Self::ShortConv { .. } => "short_conv",
+            Self::DepthMix { .. } => "depth_mix",
+            Self::HeadClip { .. } => "head_clip",
+            Self::UnitNorm { .. } => "unit_norm",
+            Self::Softcap { .. } => "softcap",
+            Self::Concat => "concat",
+            Self::Subtract => "subtract",
+            Self::GatedUpdate => "gated_update",
+            Self::SoftcapGlu { .. } => "softcap_glu",
+            Self::StreamBroadcast { .. } => "stream_broadcast",
+            Self::GroupedRmsNorm { .. } => "grouped_rms_norm",
+            Self::StreamGateMean { .. } => "stream_gate_mean",
+            Self::StreamScatterAdd { .. } => "stream_scatter_add",
+            Self::PleEmbed { .. } => "ple_embed",
+            Self::PleGate { .. } => "ple_gate",
+            Self::DilatedConv { .. } => "dilated_conv",
+        }
+    }
     #[must_use]
     pub const fn operation(&self, lm_head: bool) -> crate::Operation {
         use crate::Operation as O;

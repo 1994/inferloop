@@ -130,8 +130,25 @@ fn block_encodings() -> impl Iterator<Item = StorageEncoding> {
         .map(StorageEncoding::Grouped)
         .chain(AffineFormat::ALL.into_iter().map(StorageEncoding::Affine))
 }
+/// What a pipeline's launch count repeats over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Repeat {
+    /// One set of work items per token row.
+    Row,
+    /// One set per run (sequence): the kernel advances through its rows in order itself.
+    Run,
+}
+
+/// What one work item of a pipeline is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Item {
+    Thread,
+    /// A cooperating threadgroup (`items` counts threadgroups).
+    Threadgroup,
+}
+
 impl Pipeline {
-    const DENSE: [Self; 39] = [
+    const DENSE: &[Self] = &[
         Self::Embedding,
         Self::Linear,
         Self::LinearVectorF32,
@@ -175,7 +192,8 @@ impl Pipeline {
     /// Every compiled entry point, in table order.
     fn all() -> impl Iterator<Item = Self> {
         Self::DENSE
-            .into_iter()
+            .iter()
+            .copied()
             .chain(
                 KvElement::ALL
                     .into_iter()
@@ -206,40 +224,64 @@ impl Pipeline {
             .position(|candidate| candidate == self)
             .ok_or_else(|| Error::invariant("pipeline missing from the compiled table"))
     }
+    /// How the pipeline's work items map onto the grid. Exhaustive, so a new pipeline states its
+    /// launch shape here rather than falling into a default.
+    const fn launch(self) -> (Repeat, Item) {
+        match self {
+            Self::Conv | Self::PoolMean | Self::DilatedConv | Self::ShortConv => {
+                (Repeat::Run, Item::Thread)
+            }
+            Self::Delta => (Repeat::Run, Item::Threadgroup),
+            Self::LinearVectorF32
+            | Self::LinearVectorBf16
+            | Self::LinearVectorF16
+            | Self::LinearRowsF32
+            | Self::LinearRowsBf16
+            | Self::LinearRowsF16
+            | Self::LinearBlocks(_)
+            | Self::LinearBlocksRows(_)
+            | Self::ExpertLinear(_)
+            | Self::MoeRoute
+            | Self::GreedyToken
+            | Self::Norm
+            | Self::UnitNorm
+            | Self::GatedNorm
+            | Self::GroupedRmsNorm
+            | Self::PleGate
+            | Self::Attention(_)
+            | Self::BidirectionalAttention
+            | Self::DepthMix
+            | Self::HeadClip => (Repeat::Row, Item::Threadgroup),
+            Self::Embedding
+            | Self::Linear
+            | Self::LinearPrefill
+            | Self::LinearMatrix(_)
+            | Self::Split
+            | Self::Rope
+            | Self::Unary
+            | Self::Binary
+            | Self::GatedProduct
+            | Self::Softcap
+            | Self::SoftcapGlu
+            | Self::GatedUpdate
+            | Self::MoeCombine
+            | Self::Scale
+            | Self::ScaleConst
+            | Self::StreamBroadcast
+            | Self::StreamGateMean
+            | Self::StreamScatterAdd
+            | Self::PleEmbed
+            | Self::KvAppend(_) => (Repeat::Row, Item::Thread),
+        }
+    }
     /// Whether every work item advances its run's token rows itself, so the grid grows with the
     /// run count rather than the row count (recurrent kernels that must see rows in order).
     const fn sequential(self) -> bool {
-        matches!(
-            self,
-            Self::Conv | Self::Delta | Self::PoolMean | Self::DilatedConv | Self::ShortConv
-        )
+        matches!(self.launch().0, Repeat::Run)
     }
     /// Whether one threadgroup cooperates on each work item (`items` counts threadgroups).
     const fn grouped(self) -> bool {
-        matches!(
-            self,
-            Self::LinearVectorF32
-                | Self::LinearVectorBf16
-                | Self::LinearVectorF16
-                | Self::LinearRowsF32
-                | Self::LinearRowsBf16
-                | Self::LinearRowsF16
-                | Self::LinearBlocks(_)
-                | Self::LinearBlocksRows(_)
-                | Self::ExpertLinear(_)
-                | Self::MoeRoute
-                | Self::GreedyToken
-                | Self::Norm
-                | Self::UnitNorm
-                | Self::GatedNorm
-                | Self::GroupedRmsNorm
-                | Self::PleGate
-                | Self::Attention(_)
-                | Self::BidirectionalAttention
-                | Self::Delta
-                | Self::DepthMix
-                | Self::HeadClip
-        )
+        matches!(self.launch().1, Item::Threadgroup)
     }
     /// The kernel a multi-row dispatch runs instead, with the token rows one threadgroup covers:
     /// each projection pairs with a multi-row kernel of the same accumulation order.
