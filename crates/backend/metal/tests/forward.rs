@@ -1,5 +1,5 @@
 #![cfg(target_os = "macos")]
-use infer_backend_metal::{MetalBackend, MetalConfig, MetalKernels};
+use infer_backend_metal::{MetalBackend, MetalConfig, MetalKernels, MetalTicket};
 use infer_core::*;
 use infer_ir::*;
 use infer_kernel_api::KernelRegistry;
@@ -21,8 +21,8 @@ use std::process::id as process_id;
 use std::result::Result as StdResult;
 use std::thread::sleep;
 use std::{
-    collections::BTreeMap, path::Path, path::PathBuf, sync::atomic::AtomicU64,
-    sync::atomic::Ordering, time::Duration, time::Instant,
+    collections::BTreeMap, collections::BTreeSet, path::Path, path::PathBuf,
+    sync::atomic::AtomicU64, sync::atomic::Ordering, time::Duration, time::Instant,
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -121,6 +121,15 @@ fn execute(
     tokens: &[u32],
     added: usize,
 ) -> TestResult<ModelOutput> {
+    Ok(complete(backend, program, tokens, added)?.1)
+}
+/// Runs one step to completion and returns its ticket with the output.
+fn complete(
+    backend: &mut MetalBackend,
+    program: &ExecutionProgram,
+    tokens: &[u32],
+    added: usize,
+) -> TestResult<(MetalTicket, ModelOutput)> {
     let role = if added == 1 {
         ExecutionRole::Decode
     } else {
@@ -159,7 +168,7 @@ fn execute(
     let limit = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(mut outputs) = backend.poll(&mut ticket)? {
-            return Ok(outputs.remove(0).output);
+            return Ok((ticket, outputs.remove(0).output));
         }
         assert!(Instant::now() < limit, "GPU completion timeout");
         sleep(Duration::from_micros(100));
@@ -553,6 +562,57 @@ fn hyper_connection_ple_matches_scalar_reference_and_enforces_sparse_budget() ->
             err.to_string().contains("sparse attention budget"),
             "unexpected error: {err}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn node_timing_attributes_every_dispatching_node_inside_the_step() -> TestResult {
+    if !MetalBackend::available() {
+        return Ok(());
+    }
+    let mut package = ModelPackage::open(original("qwen-hybrid-tiny"), ModelId::ONE)?;
+    let timing = |mode| MetalConfig {
+        device_timing: DeviceTimingConfig {
+            mode,
+            sample_every: 1,
+        },
+        ..Default::default()
+    };
+    let mut timed = MetalBackend::from_package(&mut package, timing(DeviceTimingMode::Node))?;
+    let mut plain = MetalBackend::from_package(&mut package, timing(DeviceTimingMode::Off))?;
+    let program = program(&timed)?;
+    timed.reserve_state(StateId::ONE, StateReservation::new(32))?;
+    plain.reserve_state(StateId::ONE, StateReservation::new(32))?;
+    let nodes = timed.execution_graph(timed.model())?.nodes.len();
+    for (tokens, added, phase) in [
+        (vec![1, 2, 3, 5, 8], 5, TimedPhase::Prefill),
+        (vec![1, 2, 3, 5, 8, 13], 1, TimedPhase::Decode),
+    ] {
+        let (ticket, output) = complete(&mut timed, &program, &tokens, added)?;
+        // Separate timed passes change no result.
+        let (unmeasured, expected) = complete(&mut plain, &program, &tokens, added)?;
+        assert_eq!(output.logits, expected.logits);
+        assert!(plain.device_timing(&unmeasured).is_none());
+        let sample = timed
+            .device_timing(&ticket)
+            .ok_or("sampled step has a timeline")?;
+        assert_eq!(sample.rows, 1);
+        assert_eq!(sample.intervals.len(), 1);
+        assert_eq!(sample.intervals[0].phase, phase);
+        let total = sample.total_ns();
+        assert!(total > 0);
+        assert!(!sample.segments.is_empty() && sample.segments.len() <= nodes);
+        let mut seen = BTreeSet::new();
+        for segment in &sample.segments {
+            assert_eq!(segment.phase, phase);
+            assert!(seen.insert(segment.node), "one segment per node");
+            assert!(segment.duration_ns > 0, "{segment:?}");
+            assert!(
+                segment.start_ns + segment.duration_ns <= total,
+                "{segment:?} beyond {total}"
+            );
+        }
     }
     Ok(())
 }

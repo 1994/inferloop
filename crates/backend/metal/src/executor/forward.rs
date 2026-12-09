@@ -365,7 +365,7 @@ impl MetalBackend {
             NodeArgs::GatedProduct(a) => {
                 vec![(Pipeline::GatedProduct, a.words().into(), a.width, 0)]
             }
-            NodeArgs::MoeRoute(a) => vec![(Pipeline::MoeRoute, a.words().into(), 1, 0)],
+            NodeArgs::MoeRoute(a) => vec![(Pipeline::MoeRoute, a.words().into(), 1, SIMD_LANES)],
             NodeArgs::ExpertLinear(a) => vec![expert(a)?],
             NodeArgs::MoeCombine(a) => vec![(Pipeline::MoeCombine, a.words().into(), a.hidden, 0)],
             NodeArgs::Scale(a) => vec![(Pipeline::Scale, a.words().into(), a.width, 0)],

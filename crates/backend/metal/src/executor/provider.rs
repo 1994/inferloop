@@ -169,6 +169,12 @@ impl BackendProvider for MetalBackend {
         self.provider_reuse_prefix(id, tokens, maximum)
     }
 
+    fn device_timing(&self, ticket: &MetalTicket) -> Option<infer_ir::DeviceTimingSample> {
+        (ticket.done && Arc::ptr_eq(&self.owner, &ticket.owner))
+            .then(|| ticket.device_timing.clone())
+            .flatten()
+    }
+
     fn completion_timing(&self, ticket: &MetalTicket) -> Option<ExecutionTiming> {
         if !ticket.done
             || !Arc::ptr_eq(&self.owner, &ticket.owner)

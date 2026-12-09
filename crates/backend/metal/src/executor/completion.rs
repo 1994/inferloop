@@ -32,7 +32,7 @@ impl MetalBackend {
         self.inflight_states.clear();
         t.done = true;
         self.transfers.clear();
-        self.record_command(t);
+        self.record_command(t)?;
         let mut outputs = self
             .completion_pool
             .pop()
@@ -114,7 +114,11 @@ impl MetalBackend {
         self.ticket_work = take(&mut t.tasks);
         Ok(Some(outputs))
     }
-    fn record_command(&mut self, t: &MetalTicket) {
+    /// Records the completed command's GPU timing, and its timeline when the step was sampled.
+    fn record_command(&mut self, t: &mut MetalTicket) -> Result<()> {
+        t.device_timing = self
+            .timer
+            .finish(&self.gpu.device, &t.command, &self.graph)?;
         let (gpu_start_ns, gpu_duration_ns) = command_timing(&t.command);
         if self.commands.len() == self.config.trace_capacity {
             self.commands.pop_front();
@@ -127,5 +131,6 @@ impl MetalBackend {
             encoded_dispatches: t.dispatches,
             elapsed_wall_ns: u64::try_from(t.submitted.elapsed().as_nanos()).unwrap_or(u64::MAX),
         });
+        Ok(())
     }
 }

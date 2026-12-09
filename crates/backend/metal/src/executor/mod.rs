@@ -12,6 +12,7 @@ mod state;
 #[cfg(test)]
 mod state_tests;
 mod submission;
+mod timing;
 use crate::constants::F32_BYTES_U64;
 use crate::constants::MIB;
 use crate::constants::MIB_U64;
@@ -20,7 +21,8 @@ use crate::{MetalKernels, device::MetalDevice};
 use forward::ForwardNode;
 use infer_core::{Error, ErrorCode, OpId, RequestId, Result, StateId, StepId, TensorId};
 use infer_ir::{
-    DataflowGraph, KvCacheEncoding, LayerProbe, ModelIr, StateKind, TensorSpec, TensorStorage,
+    DataflowGraph, DeviceTimingConfig, DeviceTimingSample, KvCacheEncoding, LayerProbe, ModelIr,
+    StateKind, TensorSpec, TensorStorage,
 };
 use infer_kernel_api::abi::StorageEncoding;
 use infer_models::{PleHostTable, WeightLoadPlan};
@@ -66,6 +68,9 @@ pub struct MetalConfig {
     /// Stored precision of attention keys and values: F32 or F16 (FP8 is rejected at load).
     #[serde(default = "default_kv_cache")]
     pub kv_cache: KvCacheEncoding,
+    /// Device time measured per step; node mode times every dataflow node of sampled steps.
+    #[serde(default)]
+    pub device_timing: DeviceTimingConfig,
 }
 const fn default_kv_cache() -> KvCacheEncoding {
     KvCacheEncoding::F32
@@ -88,6 +93,7 @@ impl Default for MetalConfig {
             prefill_chunk_tokens: default_prefill_chunk(),
             upload_staging_bytes: default_staging_bytes(),
             kv_cache: default_kv_cache(),
+            device_timing: DeviceTimingConfig::default(),
         }
     }
 }
@@ -193,6 +199,7 @@ pub struct MetalTicket {
     dispatches: usize,
     done: bool,
     pending_cache: Vec<CachedPrefix>,
+    device_timing: Option<DeviceTimingSample>,
 }
 pub struct MetalBackend {
     owner: Arc<()>,
@@ -244,6 +251,7 @@ pub struct MetalBackend {
     transfers: Vec<CommandBuffer>,
     layer_outputs: BTreeMap<OpId, usize>,
     origin: Instant,
+    timer: timing::DeviceTimer,
 }
 fn bytes(n: usize) -> Result<u64> {
     (n as u64)

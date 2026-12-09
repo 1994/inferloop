@@ -1,4 +1,5 @@
 use super::pass::StepTables;
+use super::timing::DeviceTimer;
 use super::{MetalBackend, MetalConfig, MetalDevice, allocate_kv, bytes};
 use crate::constants::COMPLETION_POOL_SIZE;
 use crate::constants::F32_BYTES;
@@ -406,8 +407,10 @@ impl MetalBackend {
             size_of::<BlockLease>(),
         )?;
         let step_tables = StepTables::new(&gpu)?;
+        let timer = DeviceTimer::new(&gpu.device, config.device_timing)?;
         let mut backend = Self {
             owner: Arc::new(()),
+            timer,
             step_tables,
             table_scratch: Vec::new(),
             ple_table,

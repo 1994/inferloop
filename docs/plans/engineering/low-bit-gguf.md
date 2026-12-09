@@ -1,6 +1,6 @@
 # 低比特 GGUF 编码（IQ1/IQ2/IQ3、Q2_0、MXFP4、NVFP4）
 
-状态：L1–L3 已实现，L4（CUDA）未开始（2026-12-09）。目标模型是 unsloth 的 Inkling-2-Mini UD-Q2_K_XL（`Mainline_Support/` 下的 mainline 布局，9.1 GB）。这是能放进 16 GB Mac（GPU 工作集约 10.7 GB）的最小一档；更高的档位 MLX 4bit 是 17.0 GB，Q4_K_M 是 17.5 GB，都放不下。
+状态：L1–L3 已实现，Metal 解码已做第一轮优化，L4（CUDA）未开始（2026-12-09）。目标模型是 unsloth 的 Inkling-2-Mini UD-Q2_K_XL（`Mainline_Support/` 下的 mainline 布局，9.1 GB）。这是能放进 16 GB Mac（GPU 工作集约 10.7 GB）的最小一档；更高的档位 MLX 4bit 是 17.0 GB，Q4_K_M 是 17.5 GB，都放不下。
 
 ## 1. 现状与缺口
 
@@ -46,3 +46,10 @@
 - **被否决**：专家 offload 到 SSD（这次不需要，而且引擎里还没有分层 offload 的基础设施）；支持 unsloth 根目录下的 "looped layout" 文件（只有 Unsloth 自己的 llama.cpp 能读，mainline 布局的内容逐字节相同）。
 
 L2/L3 进展：每专家 scale 不改 IR 算子，作为权重元数据处理（和 HF NVFP4 的每专家 `amax` 同一类）。GGUF 存储层把任意 `X.scale`（`X.weight` 旁边的 F32 张量）映射到 `X.weight` 槽位的 `.output_scale`，专家 bank 按专家取对应元素绑定到 `DeviceWeight::GroupedInt::output_scale`；dense 权重带 scale 时显式拒绝。kernel ABI 的 `ExpertLinearArgs` 增加 `scaled`，后端绑定 scale 表（槽位 3）时置 1。Metal 为 8 种新格式实现了原始 block 解码；码本表由 kernel-api 生成为 `include/infer_codebooks.h`，MSL 和 CUDA 共用。四处实例化（GEMV、多行 GEMV、MMA、专家）统一从 `BLOCK_FORMATS` 清单展开。device 测试覆盖全部格式的 GEMV、embedding、MMA 和带 scale 的专家投影。实测（M4 16 GB）：Inkling-2-Mini UD-Q2_K_XL 加载并服务，中英文问答正确；单请求 TTFT 0.97 s，190 个输出 token，平均 TPOT 约 66 ms。新格式还是逐值查表解码，下一步按 profile 优化 IQ2 的专家 GEMV，并与 llama.cpp（Metal）对照。
+
+L3 性能第一轮（M4 16 GB，同一请求 3 次，128 token）：TPOT 66 → 53.0 ms；llama.cpp（Homebrew build 12774，Metal）`llama-bench tg64` 为 18.5 tok/s，约 54 ms。
+
+- 先给 Metal 补了节点级设备计时（`--device-timing node`，每个节点一个带时间戳采样的 compute pass，结果在 `/native/v1/device/timelines`）。优化前一个 decode step 的节点时间约 61 ms：专家投影 21.6 ms（IQ1_S/IQ2/Q2_0 只有 28–35 GB/s），dense 注意力投影约 17 ms（Q6_K 约 60 GB/s），`moe_route` 5 ms（每行单线程做 8 轮 × 128 次 sigmoid），lm_head 3.4 ms，norm 4.4 ms。
+- `moe_route` 改为每行一个 SIMD group，并行取最大值，选择顺序（值降序、id 升序）不变：每层 105 µs 降到几微秒。
+- 低比特格式的专家 GEMV 原先受 ALU 限制：每个 32 值 chunk 逐值查码本、逐值乘 scale，耗时几乎与字节数无关。现在每种格式提供向量化的 `accumulate`：每 8 个值读一次码本项，用 float4 点积，把 scale 和偏移（IQ1_S 的 delta、Q2_0 的 −1）提到求和之外（偏移项用 Σa）。微基准（16 个专家、激活 8 个，输入 2304/1152，输出 2304）：低比特格式快 8–41%；Q4_0/Q4_1/Q5_0/Q5_1 在 1152 输入下快 11–27%（激活放寄存器）；其余格式不变（±2%）。IQ4_NL/IQ4_XS 放寄存器反而慢约 10%，所以每种格式用 `preload()` 自己声明。
+- 剩余瓶颈：专家仍接近 ALU 上限（每 chunk 约 120 条指令）；dense Q6_K 投影约 60 GB/s；约 2000 个节点，小 kernel 的固定开销合计数毫秒；每步 host 编码约 2–4 ms，和 GPU 串行。

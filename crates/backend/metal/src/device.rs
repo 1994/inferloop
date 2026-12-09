@@ -33,10 +33,12 @@ use metal::{
     ComputePipelineState, Device, MTLResourceOptions, MTLSize, objc,
 };
 use std::borrow::Cow;
+mod timestamps;
 use std::fmt::Write as _;
 use std::ptr::copy_nonoverlapping;
 use std::ptr::write_bytes;
 use std::slice::from_raw_parts;
+pub use timestamps::{PassTimestamps, clock_pair};
 
 /// The kernel-name suffix of a weight storage.
 fn storage_label(encoding: StorageEncoding) -> String {
@@ -221,6 +223,7 @@ impl Pipeline {
                 | Self::LinearBlocks(_)
                 | Self::LinearBlocksRows(_)
                 | Self::ExpertLinear(_)
+                | Self::MoeRoute
                 | Self::Norm
                 | Self::UnitNorm
                 | Self::GatedNorm
@@ -1050,6 +1053,7 @@ fn shader_source() -> String {
         ("MMA_THREADS", MMA_THREADS),
         ("MAX_SIMDGROUPS", MAX_SIMDGROUPS),
         ("MAX_DEPTH_SOURCES", MAX_DEPTH_SOURCES),
+        ("SIMD_LANES", SIMD_LANES),
     ] {
         // Writing to a String cannot fail.
         let _ = writeln!(source, "#define {name} {value}");

@@ -6,7 +6,7 @@
 //! recurrent kernels advance each run through the state its entry of the address table names.
 use super::forward::HeadRow;
 use super::{EncodedOp, MetalBackend};
-use crate::device::MetalDevice;
+use crate::device::{MetalDevice, PassTimestamps};
 use infer_core::{Error, Result};
 use infer_ir::{
     BackboneKind, ExecutionProgram, ExecutionTask, OutputReadout, PleNgram, StepPlan, TensorOp,
@@ -303,7 +303,7 @@ impl MetalBackend {
             .then(|| self.sequences[&runs[0].task.state].probes.clone())
             .flatten();
         let mut dispatches = 0;
-        let mut pass: Option<&metal::ComputeCommandEncoderRef> = None;
+        let mut pass = NodePasses::default();
         for (index, ((node, prepared), compiled)) in self
             .graph
             .nodes
@@ -317,7 +317,7 @@ impl MetalBackend {
             }
             let timestamp_ns = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
             let start = Instant::now();
-            let compute = *pass.get_or_insert_with(|| open_compute(command, &tables.resident));
+            let compute = pass.open(command, &tables.resident, self.timer.time_node(index))?;
             let full = RowSpan {
                 rows,
                 first_row: 0,
@@ -334,13 +334,13 @@ impl MetalBackend {
                     },
                     runs: 1,
                 });
-            dispatches += self.encode_node(compute, prepared, &tables, index, span)?;
+            let encoded = self.encode_node(compute, prepared, &tables, index, span)?;
+            self.timer.encoded(index, encoded);
+            dispatches += encoded;
             if let Some(probes) = &probes
                 && let Some(layer) = self.layer_outputs.get(&node.id)
             {
-                if let Some(encoder) = pass.take() {
-                    encoder.end_encoding();
-                }
+                pass.close();
                 for (row, position) in runs[0].chunk.clone().enumerate() {
                     MetalDevice::copy_range(
                         command,
@@ -366,9 +366,7 @@ impl MetalBackend {
                 timestamp_ns,
             );
         }
-        if let Some(encoder) = pass.take() {
-            encoder.end_encoding();
-        }
+        pass.close();
         let mut row_offset = 0usize;
         for run in runs {
             let s = &self.sequences[&run.task.state];
@@ -418,15 +416,56 @@ fn record_pass_traces(
     }
 }
 
-/// Opens a compute pass with the state buffers that kernels reach only by address made resident.
+/// The compute pass the nodes of one graph pass encode into. A timed node gets a pass of its
+/// own whose boundaries sample timestamps, so no other node shares its measurement.
+#[derive(Default)]
+struct NodePasses<'a> {
+    open: Option<&'a metal::ComputeCommandEncoderRef>,
+    timed: bool,
+}
+
+impl<'a> NodePasses<'a> {
+    /// The pass the next node encodes into: the open one, or a new one when there is none or
+    /// either node is timed.
+    fn open(
+        &mut self,
+        command: &'a metal::CommandBufferRef,
+        resident: &[Buffer],
+        timed: Option<(&PassTimestamps, usize)>,
+    ) -> Result<&'a metal::ComputeCommandEncoderRef> {
+        if self.timed || timed.is_some() {
+            self.close();
+        }
+        self.timed = timed.is_some();
+        match self.open {
+            Some(encoder) => Ok(encoder),
+            None => Ok(*self.open.insert(open_compute(command, resident, timed)?)),
+        }
+    }
+
+    /// Ends the open pass, if any.
+    fn close(&mut self) {
+        if let Some(encoder) = self.open.take() {
+            encoder.end_encoding();
+        }
+        self.timed = false;
+    }
+}
+
+/// Opens a compute pass with the state buffers that kernels reach only by address made resident;
+/// a `timed` pass writes its boundary timestamps into that sample buffer slot.
 fn open_compute<'a>(
     command: &'a metal::CommandBufferRef,
     resident: &[Buffer],
-) -> &'a metal::ComputeCommandEncoderRef {
-    let encoder = command.new_compute_command_encoder();
+    timed: Option<(&PassTimestamps, usize)>,
+) -> Result<&'a metal::ComputeCommandEncoderRef> {
+    let encoder = match timed {
+        Some((stamps, slot)) => stamps.open(command, slot)?,
+        None => command.new_compute_command_encoder(),
+    };
     if !resident.is_empty() {
         let resources: Vec<&ResourceRef> = resident.iter().map(|buffer| &***buffer).collect();
         encoder.use_resources(&resources, MTLResourceUsage::Read | MTLResourceUsage::Write);
     }
-    encoder
+    Ok(encoder)
 }

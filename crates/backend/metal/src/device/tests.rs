@@ -606,7 +606,7 @@ fn check_routing(
     let encoder = command.new_compute_command_encoder();
     gpu.encode(
         encoder,
-        &Dispatch::new(Pipeline::MoeRoute, &args.words(), 1)?,
+        &Dispatch::grouped(Pipeline::MoeRoute, &args.words(), 1, SIMD_LANES)?,
         &bindings(&[input, bias_buffer], &output, dummy, dummy),
         RowSpan {
             rows: 2,
@@ -671,6 +671,43 @@ fn moe_routing_matches_the_reference_including_ties() -> Result<()> {
         ];
         for scoring in scorings {
             for (active, normalize) in [(3usize, true), (3, false), (1, true), (8, false)] {
+                check_routing(
+                    &gpu,
+                    (&input, &bias_buffer, &dummy),
+                    &scores,
+                    &bias,
+                    scoring,
+                    (experts, active, normalize),
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn moe_routing_spreads_many_experts_across_lanes_with_ties() -> Result<()> {
+    if Device::system_default().is_none() {
+        return Ok(());
+    }
+    autoreleasepool(|| {
+        let gpu = MetalDevice::open()?;
+        let dummy = gpu.zeros(1)?;
+        // 128 experts over 32 lanes; scores repeat with period 17, so each value is shared by
+        // experts on different lanes and the (value desc, id asc) order decides every round.
+        let experts = 128usize;
+        let level = |index: usize, period: usize| {
+            f32::from(u8::try_from(index * 37 % period).unwrap_or(0)).mul_add(0.25, -2.0)
+        };
+        let scores: Vec<f32> = (0..2 * experts).map(|i| level(i, 17)).collect();
+        let bias: Vec<f32> = (0..experts).map(|i| level(i, 5) * 0.125).collect();
+        let input = gpu.upload(&scores)?;
+        let bias_buffer = gpu.upload(&bias)?;
+        for scoring in [
+            infer_ir::RouteScoring::Softmax,
+            infer_ir::RouteScoring::Sigmoid { scale: 8.0 },
+        ] {
+            for (active, normalize) in [(8usize, true), (8, false), (33, true)] {
                 check_routing(
                     &gpu,
                     (&input, &bias_buffer, &dummy),

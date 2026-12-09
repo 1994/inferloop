@@ -89,6 +89,7 @@ attention、recurrent、norm、greedy 的独立 allowance 保持原有边界。
 | `tools/bench/score-task-quality.py` | 配对正确率非劣质量门禁 |
 | `tools/bench/safe-run.sh` | 带主机内存上限、并发互斥与时长保护地运行 GPU 进程（每个进程最长 30 分钟） |
 | `INFER_CUDA_PREFILL_PROFILE` / `INFER_CUDA_EXECUTION_PROFILE` | 逐节点 CUDA 事件 / host 阶段记录（由 `--profile` 设置） |
+| `--device-timing node` | CUDA 与 Metal 都支持：每个采样 step 给每个数据流节点单独计时（Metal 每个节点一个带时间戳采样的 compute pass），从 `/native/v1/device/timelines` 读取；节点之间不再重叠，只用于定位瓶颈 |
 | `INFER_CUDA_TUNING_TABLE` | 指定调优缓存文件，用于冷启动调优和隔离实验 |
 
 ## 内部诊断开关与生产边界
