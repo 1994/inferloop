@@ -203,3 +203,27 @@ async fn inspection_in_the_same_command_batch_observes_retired_cancellation() ->
     assert_eq!(generated, [] as [EngineOutput; 0]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_full_engine_batch_can_prepare_at_once() -> Result<()> {
+    let ir = support::model(ModelId::ONE);
+    let mut registry = KernelRegistry::default();
+    registry.register(&support::DeclaredKernels)?;
+    let config = RuntimeConfig::default();
+    let batch = config.max_num_seqs;
+    let handle = RuntimeHandle::start(Engine::new(
+        support::ProtocolBackend::new(16, 8, &ir)?,
+        ir,
+        PrecisionPlan::f32(),
+        &registry,
+        config,
+    )?)?;
+    // Hold `batch` requests in preparation at once, more than CPU workers alone would admit on
+    // a small host; none may be refused as over capacity.
+    let pending = (1..=batch)
+        .map(|id| handle.ingress.reserve(RequestId::new(id as u64)?, 0))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(pending.len(), batch);
+    drop(pending);
+    handle.shutdown().await
+}
