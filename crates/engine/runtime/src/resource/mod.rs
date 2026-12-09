@@ -183,6 +183,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                     capacity: record.plan.reserved_tokens,
                     readout: retained_readout(&record.request.workload, &self.model.backbone),
                     media: record.media.clone(),
+                    session: record.request.session,
                 },
                 ResourcePhase::Reset => ResourceCommand::Reset { state },
                 ResourcePhase::Prefix => {

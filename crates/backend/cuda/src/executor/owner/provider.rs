@@ -146,6 +146,7 @@ impl BackendProvider for CudaBackend {
             } else {
                 executor.reserve(state, request.capacity_tokens, request.readout, true)?;
             }
+            executor.set_session(state, request.session);
             if let Err(error) = executor.prepare_execution() {
                 executor.release(state)?;
                 return Err(error);

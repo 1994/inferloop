@@ -220,6 +220,7 @@ fn threaded_reservation_publishes_and_retires_actual_prompt_geometry() -> Result
             capacity: 16,
             readout: OutputReadout::Logits,
             media: None,
+            session: None,
         })?;
     let limit = Instant::now() + Duration::from_secs(3);
     while reserve.poll()?.is_none() {

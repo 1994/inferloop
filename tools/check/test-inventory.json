@@ -118,7 +118,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 27,
-      "tests": 107
+      "tests": 108
     },
     "sampling": {
       "benches": 0,
@@ -148,7 +148,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 17,
-      "tests": 22
+      "tests": 25
     },
     "storage": {
       "benches": 0,
@@ -352,11 +352,11 @@
     }
   ],
   "totals": {
-    "all": 1623,
+    "all": 1627,
     "benches": 0,
     "src": 1194,
     "src_inline": 0,
     "src_near": 1194,
-    "tests": 429
+    "tests": 433
   }
 }

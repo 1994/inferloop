@@ -5,7 +5,7 @@
 //! topology (for example, GPU VRAM + pinned host RAM on discrete GPUs, or a pass-through/no-op
 //! demoter on unified-memory devices).
 use super::{PrefixCache, PrefixPolicy, PrefixReuse, PrefixSnapshot, RetiredPrefixes};
-use infer_core::Result;
+use infer_core::{Result, SessionId};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::result::Result as StdResult;
@@ -214,6 +214,30 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
         D: PrefixDemote<Hot, Cold>,
         D::Error: From<infer_core::Error>,
     {
+        self.publish_pinned_with_session(snapshot, None, demoter)
+    }
+
+    /// Publish a freshly coalesced prefix tagged with an optional workspace `session` and bounded
+    /// follower-attach pin protection.
+    ///
+    /// Any earlier pinned prefix superseded by a strict extension in the same session is unpinned
+    /// first so obsolete turns never occupy the pin ring or resist supersession.
+    ///
+    /// # Errors
+    /// Propagates cache validation or backend demotion errors.
+    pub fn publish_pinned_with_session<D>(
+        &mut self,
+        snapshot: PrefixSnapshot<Hot>,
+        session: Option<SessionId>,
+        demoter: &mut D,
+    ) -> StdResult<RetiredPrefixes<Cold>, D::Error>
+    where
+        D: PrefixDemote<Hot, Cold>,
+        D::Error: From<infer_core::Error>,
+    {
+        if session.is_some() {
+            self.release_superseded_pins(&snapshot.tokens);
+        }
         let already_pinned = self
             .coalesce_pins
             .iter()
@@ -229,7 +253,7 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
         } else {
             Some(snapshot.tokens.clone())
         };
-        let retired = self.publish_with(snapshot, demoter)?;
+        let retired = self.publish_with_session(snapshot, session, demoter)?;
         if let Some(tokens) = tokens
             && self.hot.pin(&tokens)
         {
@@ -252,17 +276,47 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
         D: PrefixDemote<Hot, Cold>,
         D::Error: From<infer_core::Error>,
     {
-        let evicted = self.hot.publish_returning_snapshots(snapshot)?;
+        self.publish_with_session(snapshot, None, demoter)
+    }
+
+    /// Publish a snapshot tagged with an optional workspace `session` into the hot tier.
+    ///
+    /// Superseded shorter turns from the same session are retired immediately without occupying
+    /// cold-tier storage; budget-evicted victims are demoted through `demoter`.
+    ///
+    /// # Errors
+    /// Propagates cache validation errors or backend demotion errors.
+    pub fn publish_with_session<D>(
+        &mut self,
+        snapshot: PrefixSnapshot<Hot>,
+        session: Option<SessionId>,
+        demoter: &mut D,
+    ) -> StdResult<RetiredPrefixes<Cold>, D::Error>
+    where
+        D: PrefixDemote<Hot, Cold>,
+        D::Error: From<infer_core::Error>,
+    {
+        if session.is_some() {
+            self.release_superseded_pins(&snapshot.tokens);
+        }
+        let outcome = self
+            .hot
+            .publish_returning_snapshots_for_session(snapshot, session)?;
         let mut cold_retired = RetiredPrefixes::new();
-        for victim in evicted {
+        for victim in outcome.evicted {
+            let victim_session = victim.session;
+            let victim = victim.snapshot;
             if let Some((cold_value, cold_bytes)) = demoter.demote(&victim.tokens, victim.value)?
                 && self.cold.can_publish(&victim.tokens, cold_bytes)?
             {
-                let retired = self.cold.publish(PrefixSnapshot {
-                    tokens: victim.tokens,
-                    value: cold_value,
-                    bytes: cold_bytes,
-                })?;
+                let retired = self.cold.publish_for_session(
+                    PrefixSnapshot {
+                        tokens: victim.tokens,
+                        value: cold_value,
+                        bytes: cold_bytes,
+                    },
+                    victim_session,
+                )?;
                 for item in retired {
                     cold_retired.push(item);
                 }
@@ -270,6 +324,26 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
             }
         }
         Ok(cold_retired)
+    }
+
+    /// Retire every unpinned entry tagged with `session` from both hot and cold tiers.
+    pub fn invalidate_session(&mut self, session: SessionId) -> (usize, RetiredPrefixes<Cold>) {
+        let hot_removed = self.hot.invalidate_session_snapshots(session).len();
+        let cold_retired = self.cold.invalidate_session(session);
+        (hot_removed, cold_retired)
+    }
+
+    fn release_superseded_pins(&mut self, new_tokens: &[u32]) {
+        let mut idx = 0;
+        while idx < self.coalesce_pins.len() {
+            let is_strict_prefix = self.coalesce_pins[idx].len() < new_tokens.len()
+                && new_tokens.starts_with(&self.coalesce_pins[idx]);
+            if is_strict_prefix && let Some(released) = self.coalesce_pins.remove(idx) {
+                self.hot.unpin(&released);
+            } else {
+                idx += 1;
+            }
+        }
     }
 
     /// Reclaim one unpinned hot-tier snapshot and demote it into the cold tier if supported.
@@ -282,17 +356,22 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
         D: PrefixDemote<Hot, Cold>,
         D::Error: From<infer_core::Error>,
     {
-        let Some(victim) = self.hot.evict_oldest_snapshot() else {
+        let Some(victim) = self.hot.evict_oldest_retired() else {
             return Ok(false);
         };
+        let victim_session = victim.session;
+        let victim = victim.snapshot;
         if let Some((cold_value, cold_bytes)) = demoter.demote(&victim.tokens, victim.value)?
             && self.cold.can_publish(&victim.tokens, cold_bytes)?
         {
-            let _ = self.cold.publish(PrefixSnapshot {
-                tokens: victim.tokens,
-                value: cold_value,
-                bytes: cold_bytes,
-            })?;
+            let _ = self.cold.publish_for_session(
+                PrefixSnapshot {
+                    tokens: victim.tokens,
+                    value: cold_value,
+                    bytes: cold_bytes,
+                },
+                victim_session,
+            )?;
             self.demotions = self.demotions.saturating_add(1);
         }
         Ok(true)

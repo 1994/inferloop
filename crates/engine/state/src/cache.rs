@@ -8,7 +8,7 @@ use ahash::{AHashMap, AHasher, RandomState};
 pub use index::{
     BlockHash, PrefixCandidate, PrefixIdentity, PrefixPolicy, PrefixSearch, SnapshotScan,
 };
-use infer_core::{Error, ErrorCode, Result};
+use infer_core::{Error, ErrorCode, Result, SessionId};
 pub use recency::{PrefixId, PrefixRecency, SnapshotRecency, TreeRecency};
 use reuse::CloneReuse;
 pub use reuse::{PrefixReuse, PrefixSnapshot, RetiredPrefixes};
@@ -43,6 +43,20 @@ struct Entry<V> {
     touched: u64,
     hits: u64,
     pins: u32,
+    session: Option<SessionId>,
+}
+
+/// Snapshot evicted or retired from the cache along with its originating workspace session.
+pub(super) struct RetiredSnapshot<V> {
+    pub snapshot: PrefixSnapshot<V>,
+    pub session: Option<SessionId>,
+}
+
+/// Retired snapshots produced by one publication, separating superseded earlier turns of the same
+/// workspace session from budget-evicted victims.
+pub(super) struct PublishRetirement<V> {
+    pub superseded: Vec<RetiredSnapshot<V>>,
+    pub evicted: Vec<RetiredSnapshot<V>>,
 }
 pub struct PrefixCache<V, M: PrefixPolicy = BlockHash> {
     policy: M,
@@ -66,6 +80,8 @@ pub struct PrefixCache<V, M: PrefixPolicy = BlockHash> {
     pub hits: u64,
     pub reused_tokens: u64,
     pub evictions: u64,
+    /// Shorter resident prefixes retired when the same session published a strict extension.
+    pub superseded_evictions: u64,
     /// Publications rejected because every resident entry was actively pinned.
     pub pin_rejections: u64,
 }
@@ -113,6 +129,7 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
             hits: 0,
             reused_tokens: 0,
             evictions: 0,
+            superseded_evictions: 0,
             pin_rejections: 0,
         })
     }
@@ -350,16 +367,97 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
     /// # Errors
     /// Rejects empty or incomplete prefixes, exhausted local identities, or inconsistent eviction metadata.
     pub fn publish(&mut self, snapshot: PrefixSnapshot<V>) -> Result<RetiredPrefixes<V>> {
+        self.publish_for_session(snapshot, None)
+    }
+    /// Publish a completed snapshot tagged with an optional workspace `session`.
+    ///
+    /// When `session` is `Some`, any unpinned resident prefix belonging to the same session that
+    /// is a strict prefix of the new snapshot is retired immediately before budget eviction so
+    /// multi-turn agent histories do not accumulate obsolete intermediate turns.
+    /// # Errors
+    /// Rejects empty or incomplete prefixes, exhausted local identities, or inconsistent eviction metadata.
+    pub fn publish_for_session(
+        &mut self,
+        snapshot: PrefixSnapshot<V>,
+        session: Option<SessionId>,
+    ) -> Result<RetiredPrefixes<V>> {
         let mut retired = RetiredPrefixes::new();
-        for evicted in self.publish_returning_snapshots(snapshot)? {
-            retired.push(evicted.value);
+        let outcome = self.publish_returning_snapshots_for_session(snapshot, session)?;
+        for entry in outcome.superseded.into_iter().chain(outcome.evicted) {
+            retired.push(entry.snapshot.value);
         }
         Ok(retired)
+    }
+    /// Retire every unpinned cached prefix tagged with `session`.
+    pub fn invalidate_session(&mut self, session: SessionId) -> RetiredPrefixes<V> {
+        let mut retired = RetiredPrefixes::new();
+        for entry in self.invalidate_session_snapshots(session) {
+            retired.push(entry.snapshot.value);
+        }
+        retired
+    }
+    pub(super) fn invalidate_session_snapshots(
+        &mut self,
+        session: SessionId,
+    ) -> Vec<RetiredSnapshot<V>> {
+        let keys: Vec<Fingerprint> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.session == Some(session) && entry.pins == 0)
+            .map(|(key, _)| *key)
+            .collect();
+        self.remove_keys(&keys, false)
+    }
+    fn retire_superseded_for_session(
+        &mut self,
+        session: SessionId,
+        new_tokens: &[u32],
+    ) -> Vec<RetiredSnapshot<V>> {
+        let keys: Vec<Fingerprint> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.session == Some(session)
+                    && entry.pins == 0
+                    && entry.tokens.len() < new_tokens.len()
+                    && new_tokens.starts_with(&entry.tokens)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        self.remove_keys(&keys, true)
+    }
+    fn remove_keys(&mut self, keys: &[Fingerprint], superseded: bool) -> Vec<RetiredSnapshot<V>> {
+        let mut removed = Vec::with_capacity(keys.len());
+        for &key in keys {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.lru.remove(PrefixId(key), entry.touched);
+                self.bytes -= entry.bytes;
+                self.cached_tokens -= entry.tokens.len();
+                if superseded {
+                    self.superseded_evictions = self.superseded_evictions.saturating_add(1);
+                }
+                removed.push(RetiredSnapshot {
+                    snapshot: PrefixSnapshot {
+                        tokens: entry.tokens,
+                        value: entry.value,
+                        bytes: entry.bytes,
+                    },
+                    session: entry.session,
+                });
+            }
+        }
+        if self.entries.is_empty() {
+            self.minimum_tokens_hint = usize::MAX;
+        }
+        removed
     }
     /// Evict the least-valuable unpinned entry, giving previously reused and longer prefixes a
     /// second chance under [`EvictionPolicy::ReuseAware`], and return its full snapshot for
     /// optional tier demotion.
     pub fn evict_oldest_snapshot(&mut self) -> Option<PrefixSnapshot<V>> {
+        self.evict_oldest_retired().map(|entry| entry.snapshot)
+    }
+    pub(super) fn evict_oldest_retired(&mut self) -> Option<RetiredSnapshot<V>> {
         if self.entries.is_empty() {
             return None;
         }
@@ -378,7 +476,7 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
             self.lru.insert(PrefixId(key), tick);
         }
     }
-    fn evict_lru_unpinned(&mut self) -> Option<PrefixSnapshot<V>> {
+    fn evict_lru_unpinned(&mut self) -> Option<RetiredSnapshot<V>> {
         let total = self.entries.len();
         for _ in 0..total {
             let PrefixId(key) = self.lru.pop_oldest()?;
@@ -393,7 +491,7 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
         }
         None
     }
-    fn evict_reuse_aware_unpinned(&mut self) -> Option<PrefixSnapshot<V>> {
+    fn evict_reuse_aware_unpinned(&mut self) -> Option<RetiredSnapshot<V>> {
         let total = self.entries.len();
         let mut candidates: [Option<(Fingerprint, u64, usize)>; REUSE_EVICTION_WINDOW] =
             [None; REUSE_EVICTION_WINDOW];
@@ -438,7 +536,7 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
         let (victim, _, _) = candidates[victim_index]?;
         self.remove_evicted(victim)
     }
-    fn remove_evicted(&mut self, key: Fingerprint) -> Option<PrefixSnapshot<V>> {
+    fn remove_evicted(&mut self, key: Fingerprint) -> Option<RetiredSnapshot<V>> {
         let e = self.entries.remove(&key)?;
         self.bytes -= e.bytes;
         self.cached_tokens -= e.tokens.len();
@@ -446,10 +544,13 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
             self.minimum_tokens_hint = usize::MAX;
         }
         self.evictions = self.evictions.saturating_add(1);
-        Some(PrefixSnapshot {
-            tokens: e.tokens,
-            value: e.value,
-            bytes: e.bytes,
+        Some(RetiredSnapshot {
+            snapshot: PrefixSnapshot {
+                tokens: e.tokens,
+                value: e.value,
+                bytes: e.bytes,
+            },
+            session: e.session,
         })
     }
     pub fn evict_oldest(&mut self) -> Option<V> {
@@ -465,59 +566,79 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
         })
         .map(|retired| retired.into_iter().collect())
     }
-    /// Publish a snapshot and return every evicted or replaced snapshot (preserving tokens and
-    /// byte sizes so a tiered cache can demote victims to a colder tier).
+    /// Publish a snapshot tagged with an optional `session`, separating superseded earlier turns
+    /// of the same session from budget-evicted victims.
     /// # Errors
     /// Rejects empty or incomplete prefixes, or exhausted local identities.
-    pub(super) fn publish_returning_snapshots(
+    pub(super) fn publish_returning_snapshots_for_session(
         &mut self,
         snapshot: PrefixSnapshot<V>,
-    ) -> Result<Vec<PrefixSnapshot<V>>> {
+        session: Option<SessionId>,
+    ) -> Result<PublishRetirement<V>> {
         let PrefixSnapshot {
             tokens,
             value,
             bytes,
         } = snapshot;
-        let mut removed = Vec::new();
+        let mut evicted = Vec::new();
         if !self.can_publish(&tokens, bytes)? {
-            removed.push(PrefixSnapshot {
-                tokens,
-                value,
-                bytes,
+            evicted.push(RetiredSnapshot {
+                snapshot: PrefixSnapshot {
+                    tokens,
+                    value,
+                    bytes,
+                },
+                session,
             });
-            return Ok(removed);
+            return Ok(PublishRetirement {
+                superseded: Vec::new(),
+                evicted,
+            });
         }
         let key = self.publication_key(&tokens)?;
-        let preserved_pins = if let Some(old) = self.entries.remove(&key) {
+        let (preserved_pins, preserved_session) = if let Some(old) = self.entries.remove(&key) {
             self.lru.remove(PrefixId(key), old.touched);
             self.bytes -= old.bytes;
             self.cached_tokens -= old.tokens.len();
             let pins = old.pins;
-            removed.push(PrefixSnapshot {
-                tokens: old.tokens,
-                value: old.value,
-                bytes: old.bytes,
+            let prior_session = old.session;
+            evicted.push(RetiredSnapshot {
+                snapshot: PrefixSnapshot {
+                    tokens: old.tokens,
+                    value: old.value,
+                    bytes: old.bytes,
+                },
+                session: prior_session,
             });
-            pins
+            (pins, prior_session)
         } else {
-            0
+            (0, None)
         };
         if self.entries.is_empty() {
             self.minimum_tokens_hint = usize::MAX;
         }
+        let superseded = session.map_or_else(Vec::new, |sid| {
+            self.retire_superseded_for_session(sid, &tokens)
+        });
         while self.entries.len() >= self.max_entries || self.bytes > self.budget - bytes {
-            let Some(victim) = self.evict_oldest_snapshot() else {
+            let Some(victim) = self.evict_oldest_retired() else {
                 // Every resident entry is actively pinned: reject this publication without
                 // disturbing pinned prefixes.
                 self.pin_rejections = self.pin_rejections.saturating_add(1);
-                removed.push(PrefixSnapshot {
-                    tokens,
-                    value,
-                    bytes,
+                evicted.push(RetiredSnapshot {
+                    snapshot: PrefixSnapshot {
+                        tokens,
+                        value,
+                        bytes,
+                    },
+                    session,
                 });
-                return Ok(removed);
+                return Ok(PublishRetirement {
+                    superseded,
+                    evicted,
+                });
             };
-            removed.push(victim);
+            evicted.push(victim);
         }
         let touched = self.tick();
         self.bytes += bytes;
@@ -532,10 +653,14 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
                 touched,
                 hits: 0,
                 pins: preserved_pins,
+                session: session.or(preserved_session),
             },
         );
         self.lru.insert(PrefixId(key), touched);
-        Ok(removed)
+        Ok(PublishRetirement {
+            superseded,
+            evicted,
+        })
     }
 }
 

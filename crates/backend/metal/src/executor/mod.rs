@@ -101,6 +101,8 @@ struct Sequence {
     readback: Option<infer_ir::ModelOutput>,
     hidden_spares: Vec<Vec<f32>>,
     readout: infer_ir::OutputReadout,
+    /// Optional workspace/cache session anchor for multi-turn prefix supersession.
+    session: Option<infer_core::SessionId>,
     capacity: usize,
     reserved_bytes: u64,
     tokens: Vec<u32>,
@@ -191,10 +193,11 @@ struct TicketWork {
     /// The step left this task's plain-greedy token in its slot of `greedy`.
     greedy: bool,
 }
-/// Prefix snapshot queued during step encoding with its follower-attach pin intent.
+/// Prefix snapshot queued during step encoding with its follower-attach pin and session intent.
 struct PendingPrefix {
     cached: CachedPrefix,
     coalesce_pin: bool,
+    session: Option<infer_core::SessionId>,
 }
 pub struct MetalTicket {
     owner: Arc<()>,

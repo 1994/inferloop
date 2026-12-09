@@ -5,7 +5,7 @@ use crate::constants::TOKEN_STAGING_BYTES;
 use crate::cpu::CpuContext;
 use crate::media::{MediaIngest, MediaRequest, ResolvedMedia};
 use axum::http::HeaderMap;
-use infer_core::{Error, ErrorCode, FinishReason, RequestId};
+use infer_core::{Error, ErrorCode, FinishReason, RequestId, SessionId};
 use infer_ir::{CanonicalRequest, FinishedState, RequestInput, Workload, WorkloadOutput};
 use infer_observe::trace::TraceContext;
 use infer_runtime::{CompletedRequest, EngineOutput};
@@ -54,6 +54,7 @@ struct Encoding {
     count: Arc<AtomicUsize>,
     id: RequestId,
     model: infer_core::ModelId,
+    session: Option<SessionId>,
     max_new_tokens: usize,
     sampling: infer_ir::Sampling,
 }
@@ -128,7 +129,7 @@ impl Encoding {
             .transpose()?;
         context.check()?;
         let prefix_boundary = conversation_breakpoint(chat, media.is_empty(), tokens.len());
-        let on_finish = if chat && tool_turn && media.is_empty() {
+        let on_finish = if chat && (tool_turn || self.session.is_some()) && media.is_empty() {
             FinishedState::PublishPrefix
         } else {
             FinishedState::Release
@@ -137,7 +138,7 @@ impl Encoding {
             CanonicalRequest {
                 id: self.id,
                 model: self.model,
-                session: None,
+                session: self.session,
                 input: RequestInput::Sequence {
                     tokens: tokens.into(),
                     media,
@@ -256,6 +257,7 @@ pub(super) async fn prepare(
     let temperature = resolved.sampling.temperature;
     let top_p = resolved.sampling.top_p;
     let id = state.handle.allocate_request_id()?;
+    let session = ids::prompt_cache_session(request.prompt_cache_key.as_deref());
     // Which layer produced each effective sampling parameter is the difference between two
     // apparently identical baselines, so it is recorded per request rather than inferred.
     tracing::debug!(
@@ -279,6 +281,7 @@ pub(super) async fn prepare(
         count,
         id,
         model,
+        session,
         max_new_tokens,
         sampling: resolved.sampling,
     };
@@ -393,6 +396,11 @@ async fn submit_encoding(
 }
 
 #[derive(Serialize)]
+pub(super) struct PromptTokensDetails {
+    cached_tokens: usize,
+}
+
+#[derive(Serialize)]
 pub(super) struct CompletionUsage {
     #[serde(rename = "prompt_tokens")]
     prompt: usize,
@@ -400,6 +408,24 @@ pub(super) struct CompletionUsage {
     completion: usize,
     #[serde(rename = "total_tokens")]
     total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+impl CompletionUsage {
+    pub(super) const fn new(prompt: usize, completion: usize, cached_tokens: usize) -> Self {
+        let prompt_tokens_details = if cached_tokens > 0 {
+            Some(PromptTokensDetails { cached_tokens })
+        } else {
+            None
+        };
+        Self {
+            prompt,
+            completion,
+            total: prompt + completion,
+            prompt_tokens_details,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -540,11 +566,11 @@ async fn response(
     // Text is only split when the request could have produced a structured region: a declared
     // tool set for calls, or thinking mode for reasoning. Otherwise the decoded text is the
     // content, exactly as before.
-    let usage = CompletionUsage {
-        prompt: prompt_tokens,
-        completion: completion_tokens,
-        total: prompt_tokens + completion_tokens,
-    };
+    let usage = CompletionUsage::new(
+        prompt_tokens,
+        completion_tokens,
+        result.measurement.cached_tokens,
+    );
     if chat {
         let choice = chat_choice(
             &text,

@@ -112,6 +112,8 @@ struct Sequence {
     speculation: Option<Speculation>,
     capacity: usize,
     readout: OutputReadout,
+    /// Optional workspace/cache session anchor for multi-turn prefix supersession.
+    session: Option<infer_core::SessionId>,
     history: Vec<u32>,
     hidden: Vec<Vec<f32>>,
     media: Option<CachedMedia>,

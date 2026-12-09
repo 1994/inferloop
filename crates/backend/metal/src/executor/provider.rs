@@ -203,7 +203,11 @@ impl BackendProvider for MetalBackend {
     }
 
     fn reserve_state(&mut self, id: StateId, request: StateReservation<'_>) -> Result<()> {
-        self.provider_reserve_state_for(id, request.capacity_tokens, request.readout)
+        self.provider_reserve_state_for(id, request.capacity_tokens, request.readout)?;
+        if let Some(sequence) = self.sequences.get_mut(&id) {
+            sequence.session = request.session;
+        }
+        Ok(())
     }
 
     fn reset_state(&mut self, id: StateId) -> Result<()> {

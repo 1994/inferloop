@@ -209,6 +209,7 @@ impl Fixture {
                 capacity: 16,
                 readout: OutputReadout::Full,
                 media: None,
+                session: None,
             })?;
         while reserve.poll()?.is_none() {
             wait(deadline)?;

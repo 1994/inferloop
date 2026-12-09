@@ -7,7 +7,7 @@ use crate::device::asynchronous::block_on;
 use crate::resident::DeviceProgram;
 use crate::resident::dflash2::Engine;
 use crate::resident::encoder::EncoderState;
-use infer_core::{Error, ErrorCode, Result, StateId};
+use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
 use infer_ir::{FinishedState, OutputReadout};
 use std::collections::BTreeSet;
 
@@ -320,6 +320,7 @@ impl CudaExecutor {
                 speculation,
                 capacity,
                 readout,
+                session: None,
                 budget,
                 media_budget: media_bytes,
                 history: Vec::new(),
@@ -562,9 +563,11 @@ impl CudaExecutor {
                 },
             ),
         };
+        let session = state.session;
         let published = snapshot.and_then(|snapshot| {
             snapshot.map_or(Ok(()), |snapshot| {
-                self.prefix.publish(device, self.slots.as_mut(), snapshot)
+                self.prefix
+                    .publish_for_session(device, self.slots.as_mut(), snapshot, session)
             })
         });
         match published {
@@ -574,6 +577,12 @@ impl CudaExecutor {
             Err(error) => {
                 tracing::warn!(target: "infer::cuda", %error, covered, "finished-turn prefix was not kept");
             }
+        }
+    }
+
+    pub(super) fn set_session(&mut self, id: StateId, session: Option<SessionId>) {
+        if let Some(sequence) = self.states.get_mut(&id) {
+            sequence.session = session;
         }
     }
 
@@ -747,6 +756,7 @@ impl CudaExecutor {
                     .map(|program| super::Speculation::new(program, depth)),
                 capacity,
                 readout,
+                session: None,
                 // The pool paid for the slot's storage and programs when it was built.
                 budget: 0,
                 media_budget: 0,

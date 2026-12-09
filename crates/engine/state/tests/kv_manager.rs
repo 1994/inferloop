@@ -189,3 +189,71 @@ fn pinned_and_reuse_aware_kv_pages_protect_coalesced_prefixes_without_oom_deadlo
     manager.check_owners(empty())?;
     Ok(())
 }
+
+#[test]
+fn session_kv_prefix_supersession_and_invalidation_release_physical_blocks() -> Result<()> {
+    use infer_core::SessionId;
+    use infer_state::cache::EvictionPolicy;
+    let session_a = SessionId::new(11)?;
+    let session_b = SessionId::new(22)?;
+    let mut manager = KvPages::new(KvCacheConfig {
+        namespace: b"kv-session-v1".to_vec(),
+        block_size: 2,
+        blocks: 6,
+        bytes_per_block: 32,
+        prefix_bytes: 192,
+        max_prefixes: 6,
+    })?
+    .with_eviction_policy(EvictionPolicy::ReuseAware);
+
+    let b_pages = manager.allocate(1)?;
+    assert!(manager.publish_prefix_for_session(
+        Prefix {
+            tokens: vec![90, 91],
+            blocks: b_pages.clone(),
+            bytes: 32,
+        },
+        Some(session_b),
+    )?);
+
+    let a_turn1 = manager.allocate(1)?;
+    assert!(manager.publish_pinned_prefix_for_session(
+        Prefix {
+            tokens: vec![1, 2],
+            blocks: a_turn1.clone(),
+            bytes: 32,
+        },
+        Some(session_a),
+    )?);
+    let a_turn2_extra = manager.allocate(1)?;
+    let a_turn2 = vec![a_turn1[0], a_turn2_extra[0]];
+    assert!(manager.publish_pinned_prefix_for_session(
+        Prefix {
+            tokens: vec![1, 2, 3, 4],
+            blocks: a_turn2,
+            bytes: 64,
+        },
+        Some(session_a),
+    )?);
+    // Turn 1 of session A was superseded and unpinned; only session B and turn 2 of session A remain.
+    assert_eq!(manager.prefix_count(), 2);
+    assert!(!manager.contains_prefix(&[1, 2]));
+    assert!(manager.contains_prefix(&[1, 2, 3, 4]));
+    assert!(manager.contains_prefix(&[90, 91]));
+
+    // Release active leases, attach turn 2 once to clear coalesce pin, then invalidate session A.
+    let attached = manager
+        .attach_prefix(&[1, 2, 3, 4, 5], 4)?
+        .ok_or_else(|| infer_core::Error::invariant("turn 2 expected"))?;
+    manager.release(attached.blocks())?;
+    manager.release(&a_turn1)?;
+    manager.release(&a_turn2_extra)?;
+    manager.release(&b_pages)?;
+
+    assert_eq!(manager.invalidate_session(session_a)?, 1);
+    assert!(!manager.contains_prefix(&[1, 2, 3, 4]));
+    assert!(manager.contains_prefix(&[90, 91]));
+    assert_eq!(manager.free_blocks(), 5);
+    manager.check_owners(empty())?;
+    Ok(())
+}

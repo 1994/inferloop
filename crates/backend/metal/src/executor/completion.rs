@@ -117,9 +117,11 @@ impl MetalBackend {
     fn publish_pending_prefixes(&mut self, pending: &mut Vec<super::PendingPrefix>) -> Result<()> {
         for entry in pending.drain(..) {
             if entry.coalesce_pin {
-                self.kv.publish_pinned_prefix(entry.cached)?;
+                self.kv
+                    .publish_pinned_prefix_for_session(entry.cached, entry.session)?;
             } else {
-                self.kv.publish_prefix(entry.cached)?;
+                self.kv
+                    .publish_prefix_for_session(entry.cached, entry.session)?;
             }
         }
         Ok(())

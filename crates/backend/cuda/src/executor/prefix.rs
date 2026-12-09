@@ -11,7 +11,7 @@ use crate::{
         slot_batch::SlotPool,
     },
 };
-use infer_core::{Error, Result};
+use infer_core::{Error, Result, SessionId};
 use infer_ir::OutputReadout;
 use infer_state::cache::{
     ColdRestore, PrefixCache as SharedPrefixCache, PrefixDemote, PrefixReuse, PrefixSnapshot,
@@ -224,9 +224,25 @@ impl PrefixStore {
         slots: Option<&mut SlotPool>,
         snapshot: CachedPrefix,
     ) -> Result<()> {
+        self.publish_for_session(device, slots, snapshot, None)
+    }
+
+    /// Publish a completed device snapshot tagged with an optional workspace `session`.
+    ///
+    /// # Errors
+    /// Propagates cache publication or host demotion errors.
+    pub fn publish_for_session(
+        &mut self,
+        device: &CudaDevice,
+        slots: Option<&mut SlotPool>,
+        snapshot: CachedPrefix,
+        session: Option<SessionId>,
+    ) -> Result<()> {
         let before_demotions = self.cache.demotions;
         let mut demoter = HostDemoter { device, slots };
-        let _ = self.cache.publish_with(snapshot, &mut demoter)?;
+        let _ = self
+            .cache
+            .publish_with_session(snapshot, session, &mut demoter)?;
         if self.cache.demotions > before_demotions {
             tracing::debug!(
                 target: "infer::cuda",
@@ -244,15 +260,18 @@ impl PrefixStore {
     ///
     /// # Errors
     /// Propagates cache publication or host demotion errors.
-    pub fn publish_pinned(
+    pub fn publish_pinned_for_session(
         &mut self,
         device: &CudaDevice,
         slots: Option<&mut SlotPool>,
         snapshot: CachedPrefix,
+        session: Option<SessionId>,
     ) -> Result<()> {
         let before_demotions = self.cache.demotions;
         let mut demoter = HostDemoter { device, slots };
-        let _ = self.cache.publish_pinned_with(snapshot, &mut demoter)?;
+        let _ = self
+            .cache
+            .publish_pinned_with_session(snapshot, session, &mut demoter)?;
         if self.cache.demotions > before_demotions {
             tracing::debug!(
                 target: "infer::cuda",

@@ -105,6 +105,7 @@ quarantine 后编排恢复的演练测试。
 | 字段 | 取值 | 含义 |
 |---|---|---|
 | `request` | u64 | 请求 ID，同时出现在 `infer::http` 行上 |
+| `session` | u64 | 可选的工作区/缓存会话锚点 ID（由 `prompt_cache_key` 确定性派生，不含原始密钥） |
 | `phase` | `finished` / `rejected` / `abandoned` | `finished`：引擎里的请求到达终态；`rejected`：请求在准备阶段或准入时被拒，引擎里没有记录；`abandoned`：请求在准备阶段被放弃 |
 | `reason` | `Length` / `Eos` / `Completed` / `Cancelled` / `Deadline` / `Failed(..)` | 仅 `finished` 行有，即 `FinishReason` |
 | `cancel` | `client_disconnected` / `shutdown` / `requested` / `backpressure` / `none` | 谁取消了请求：输出流被关闭 / 运行时关停 / 显式调用 cancel 端点 / 客户端读得太慢导致有界输出队列溢出 |
