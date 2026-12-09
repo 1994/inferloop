@@ -2,7 +2,9 @@
 //!
 //! Every format decodes to one unsigned code per value plus one F32 factor per group. A value is
 //! `factor * (code - zero)` for symmetric formats and `factor * code - bias` for formats that
-//! carry a per-group minimum. Backends choose their own code packing and kernels from this
+//! carry a per-group minimum. Codebook formats (`IQ*`, FP4) decode each value through their table
+//! to a signed byte code (`zero = 128`); the stored blocks stay far smaller than that form, so
+//! backends that keep a format's raw blocks decode them in the kernel. Backends choose their own code packing and kernels from this
 //! geometry; container decoders produce codes, factors and biases in this form.
 use serde::{Deserialize, Serialize};
 
@@ -11,15 +13,20 @@ pub const GROUPED_INT_SPAN: usize = 256;
 
 /// Values sharing one factor in the 32-value formats.
 const WIDE_GROUP: usize = 32;
-/// Values sharing one factor in `Q6_K`.
+/// Values sharing one factor in `Q6_K`, `IQ2_XS`, `IQ2_S` and `NVFP4`.
 const NARROW_GROUP: usize = 16;
+/// Values sharing one factor in `Q2_0`.
+const Q2_0_GROUP: usize = 64;
 /// Most groups any format places in one span.
 pub const GROUPED_INT_MAX_GROUPS: usize = GROUPED_INT_SPAN / NARROW_GROUP;
 /// Code widths, in bits.
+const TWO_BITS: u32 = 2;
 const NIBBLE_BITS: u32 = 4;
 const FIVE_BITS: u32 = 5;
 const SIX_BITS: u32 = 6;
 const BYTE_BITS: u32 = 8;
+/// Zero point of `Q2_0`, whose codes 0..=3 stand for -1..=2.
+const Q2_0_ZERO: u8 = 1;
 /// Zero points of the symmetric formats: the midpoint of each code range.
 const NIBBLE_ZERO: u8 = 1 << (NIBBLE_BITS - 1);
 const FIVE_BIT_ZERO: u8 = 1 << (FIVE_BITS - 1);
@@ -50,6 +57,24 @@ pub enum GroupedIntFormat {
     Iq4Nl,
     /// 256-value super-blocks, 4-bit non-linear LUT codes (`kvalues_iq4nl`), 32-value signed scales.
     Iq4Xs,
+    /// 256-value super-blocks of eight-value `iq2xxs_grid` entries with stored signs, 32-value
+    /// scales (2.06 bits per value).
+    Iq2Xxs,
+    /// 256-value super-blocks of eight-value `iq2xs_grid` entries, 16-value scales (2.31 bits).
+    Iq2Xs,
+    /// 256-value super-blocks of four-value `iq3xxs_grid` entries, 32-value scales (3.06 bits).
+    Iq3Xxs,
+    /// 256-value super-blocks of eight-value ternary `iq1s_grid` entries shifted by a signed
+    /// 1/8 per 32 values, 32-value scales (1.56 bits).
+    Iq1S,
+    /// 256-value super-blocks of eight-value `iq2s_grid` entries, 16-value scales (2.56 bits).
+    Iq2S,
+    /// 32-value blocks of FP4 (E2M1) codes with one E8M0 power-of-two scale.
+    Mxfp4,
+    /// 64-value blocks of FP4 (E2M1) codes with one UE4M3 scale per 16 values.
+    Nvfp4,
+    /// 64-value blocks of 2-bit codes for -1..=2 with one F16 scale.
+    Q2_0,
 }
 
 /// How a group's codes map back to values.
@@ -63,7 +88,7 @@ pub enum CodeOffset {
 
 impl GroupedIntFormat {
     /// Every format, in GGML type order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 18] = [
         Self::Q4_0,
         Self::Q4_1,
         Self::Q5_0,
@@ -72,8 +97,16 @@ impl GroupedIntFormat {
         Self::Q4K,
         Self::Q5K,
         Self::Q6K,
+        Self::Iq2Xxs,
+        Self::Iq2Xs,
+        Self::Iq3Xxs,
+        Self::Iq1S,
         Self::Iq4Nl,
+        Self::Iq2S,
         Self::Iq4Xs,
+        Self::Mxfp4,
+        Self::Nvfp4,
+        Self::Q2_0,
     ];
 
     /// GGML type name, used in errors, diagnostics and tuning keys.
@@ -90,6 +123,14 @@ impl GroupedIntFormat {
             Self::Q6K => "q6_k",
             Self::Iq4Nl => "iq4_nl",
             Self::Iq4Xs => "iq4_xs",
+            Self::Iq2Xxs => "iq2_xxs",
+            Self::Iq2Xs => "iq2_xs",
+            Self::Iq3Xxs => "iq3_xxs",
+            Self::Iq1S => "iq1_s",
+            Self::Iq2S => "iq2_s",
+            Self::Mxfp4 => "mxfp4",
+            Self::Nvfp4 => "nvfp4",
+            Self::Q2_0 => "q2_0",
         }
     }
 
@@ -100,7 +141,17 @@ impl GroupedIntFormat {
             Self::Q4_0 | Self::Q4_1 | Self::Q4K => NIBBLE_BITS,
             Self::Q5_0 | Self::Q5_1 | Self::Q5K => FIVE_BITS,
             Self::Q6K => SIX_BITS,
-            Self::Q8_0 | Self::Iq4Nl | Self::Iq4Xs => BYTE_BITS,
+            Self::Q2_0 => TWO_BITS,
+            Self::Q8_0
+            | Self::Iq4Nl
+            | Self::Iq4Xs
+            | Self::Iq2Xxs
+            | Self::Iq2Xs
+            | Self::Iq3Xxs
+            | Self::Iq1S
+            | Self::Iq2S
+            | Self::Mxfp4
+            | Self::Nvfp4 => BYTE_BITS,
         }
     }
 
@@ -108,7 +159,8 @@ impl GroupedIntFormat {
     #[must_use]
     pub const fn group_values(self) -> usize {
         match self {
-            Self::Q6K => NARROW_GROUP,
+            Self::Q6K | Self::Iq2Xs | Self::Iq2S | Self::Nvfp4 => NARROW_GROUP,
+            Self::Q2_0 => Q2_0_GROUP,
             _ => WIDE_GROUP,
         }
     }
@@ -126,7 +178,17 @@ impl GroupedIntFormat {
             Self::Q4_0 => CodeOffset::Zero(NIBBLE_ZERO),
             Self::Q5_0 => CodeOffset::Zero(FIVE_BIT_ZERO),
             Self::Q6K => CodeOffset::Zero(SIX_BIT_ZERO),
-            Self::Q8_0 | Self::Iq4Nl | Self::Iq4Xs => CodeOffset::Zero(BYTE_ZERO),
+            Self::Q2_0 => CodeOffset::Zero(Q2_0_ZERO),
+            Self::Q8_0
+            | Self::Iq4Nl
+            | Self::Iq4Xs
+            | Self::Iq2Xxs
+            | Self::Iq2Xs
+            | Self::Iq3Xxs
+            | Self::Iq1S
+            | Self::Iq2S
+            | Self::Mxfp4
+            | Self::Nvfp4 => CodeOffset::Zero(BYTE_ZERO),
             Self::Q4_1 | Self::Q5_1 | Self::Q4K | Self::Q5K => CodeOffset::Bias,
         }
     }

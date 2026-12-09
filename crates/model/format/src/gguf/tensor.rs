@@ -41,6 +41,26 @@ const Q8_1_BYTES: u64 = 36;
 const IQ4_NL_BYTES: u64 = 18;
 /// Stored bytes of one `IQ4_XS` super-block (`f16` scale + `u16` high scales + 4 low-scale bytes + 128 nibble bytes).
 const IQ4_XS_BYTES: u64 = 136;
+/// Stored bytes of one `IQ2_XXS` super-block (`f16` scale + 32 `u16` grid/sign words).
+const IQ2_XXS_BYTES: u64 = 66;
+/// Stored bytes of one `IQ2_XS` super-block (`IQ2_XXS` layout + 8 scale bytes).
+const IQ2_XS_BYTES: u64 = 74;
+/// Stored bytes of one `IQ3_XXS` super-block (`f16` scale + 64 grid bytes + 32 scale/sign bytes).
+const IQ3_XXS_BYTES: u64 = 98;
+/// Stored bytes of one `IQ1_S` super-block (`f16` scale + 32 grid bytes + 8 `u16` high words).
+const IQ1_S_BYTES: u64 = 50;
+/// Stored bytes of one `IQ2_S` super-block (`f16` scale + 32 grid + 32 sign + 8 high + 8 scale bytes).
+const IQ2_S_BYTES: u64 = 82;
+/// Elements in one `MXFP4` block.
+const QK_MXFP4: u64 = 32;
+/// Stored bytes of one `MXFP4` block (E8M0 scale + 16 nibble bytes).
+const MXFP4_BYTES: u64 = 17;
+/// Elements in one `NVFP4` or `Q2_0` block.
+const QK_64: u64 = 64;
+/// Stored bytes of one `NVFP4` block (4 UE4M3 scales + 32 nibble bytes).
+const NVFP4_BYTES: u64 = 36;
+/// Stored bytes of one `Q2_0` block (`f16` scale + 16 bytes of 2-bit codes).
+const Q2_0_BYTES: u64 = 18;
 
 /// A tensor type id from the GGUF specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +79,12 @@ pub enum GgufType {
     Q5K,
     Q6K,
     Q8K,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq3Xxs,
+    Iq1S,
     Iq4Nl,
+    Iq2S,
     Iq4Xs,
     I8,
     I16,
@@ -67,6 +92,9 @@ pub enum GgufType {
     I64,
     F64,
     Bf16,
+    Mxfp4,
+    Nvfp4,
+    Q2_0,
     /// A type this crate does not name, kept so a file can still be inspected.
     Other(u32),
 }
@@ -88,7 +116,12 @@ const TYPE_TABLE: &[(GgufType, u32, u64, u64)] = &[
     (GgufType::Q5K, 13, QK_K, Q5_K_BYTES),
     (GgufType::Q6K, 14, QK_K, Q6_K_BYTES),
     (GgufType::Q8K, 15, QK_K, Q8_K_BYTES),
+    (GgufType::Iq2Xxs, 16, QK_K, IQ2_XXS_BYTES),
+    (GgufType::Iq2Xs, 17, QK_K, IQ2_XS_BYTES),
+    (GgufType::Iq3Xxs, 18, QK_K, IQ3_XXS_BYTES),
+    (GgufType::Iq1S, 19, QK_K, IQ1_S_BYTES),
     (GgufType::Iq4Nl, 20, QK_LEGACY, IQ4_NL_BYTES),
+    (GgufType::Iq2S, 22, QK_K, IQ2_S_BYTES),
     (GgufType::Iq4Xs, 23, QK_K, IQ4_XS_BYTES),
     (GgufType::I8, 24, 1, I8_BYTES),
     (GgufType::I16, 25, 1, F16_BYTES),
@@ -96,6 +129,9 @@ const TYPE_TABLE: &[(GgufType, u32, u64, u64)] = &[
     (GgufType::I64, 27, 1, F64_BYTES),
     (GgufType::F64, 28, 1, F64_BYTES),
     (GgufType::Bf16, 30, 1, F16_BYTES),
+    (GgufType::Mxfp4, 39, QK_MXFP4, MXFP4_BYTES),
+    (GgufType::Nvfp4, 40, QK_64, NVFP4_BYTES),
+    (GgufType::Q2_0, 42, QK_64, Q2_0_BYTES),
 ];
 
 impl GgufType {
@@ -142,7 +178,12 @@ impl GgufType {
             Self::Q5K => "q5_k",
             Self::Q6K => "q6_k",
             Self::Q8K => "q8_k",
+            Self::Iq2Xxs => "iq2_xxs",
+            Self::Iq2Xs => "iq2_xs",
+            Self::Iq3Xxs => "iq3_xxs",
+            Self::Iq1S => "iq1_s",
             Self::Iq4Nl => "iq4_nl",
+            Self::Iq2S => "iq2_s",
             Self::Iq4Xs => "iq4_xs",
             Self::I8 => "i8",
             Self::I16 => "i16",
@@ -150,6 +191,9 @@ impl GgufType {
             Self::I64 => "i64",
             Self::F64 => "f64",
             Self::Bf16 => "bf16",
+            Self::Mxfp4 => "mxfp4",
+            Self::Nvfp4 => "nvfp4",
+            Self::Q2_0 => "q2_0",
             Self::Other(_) => "unknown",
         }
     }
@@ -183,8 +227,16 @@ impl GgufType {
                 | Self::Q5K
                 | Self::Q6K
                 | Self::Q8K
+                | Self::Iq2Xxs
+                | Self::Iq2Xs
+                | Self::Iq3Xxs
+                | Self::Iq1S
                 | Self::Iq4Nl
+                | Self::Iq2S
                 | Self::Iq4Xs
+                | Self::Mxfp4
+                | Self::Nvfp4
+                | Self::Q2_0
         )
     }
 

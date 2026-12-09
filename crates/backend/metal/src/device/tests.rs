@@ -106,7 +106,22 @@ fn grouped_blocks(format: GroupedIntFormat, rows: usize, columns: usize) -> Resu
         GroupedIntFormat::Q4_1 | GroupedIntFormat::Q5_1 => (span / 8, &[0, 2]),
         GroupedIntFormat::Q4K | GroupedIntFormat::Q5K => (span, &[0, 2]),
         GroupedIntFormat::Q6K => (span, &[208]),
-        GroupedIntFormat::Iq4Xs => (span, &[0]),
+        GroupedIntFormat::Iq4Xs
+        | GroupedIntFormat::Iq2Xxs
+        | GroupedIntFormat::Iq2Xs
+        | GroupedIntFormat::Iq2S
+        | GroupedIntFormat::Iq3Xxs
+        | GroupedIntFormat::Iq1S => (span, &[0]),
+        GroupedIntFormat::Q2_0 => (span / 4, &[0]),
+        // Every UE4M3 byte is a finite scale.
+        GroupedIntFormat::Nvfp4 => (span, &[]),
+        GroupedIntFormat::Mxfp4 => {
+            // E8M0 exponents 120..=127 keep the scales in [2^-8, 0.5].
+            for (index, block) in bytes.chunks_mut(span / 8).enumerate() {
+                block[0] = 120 + u8::try_from(index % 8).map_err(|_| Error::invalid("exponent"))?;
+            }
+            (span, &[])
+        }
     };
     for (index, chunk) in bytes.chunks_mut(block).enumerate() {
         for (field, at) in fields.iter().enumerate() {
@@ -118,6 +133,15 @@ fn grouped_blocks(format: GroupedIntFormat, rows: usize, columns: usize) -> Resu
         }
     }
     Ok(bytes)
+}
+
+/// The grouped formats this backend declares.
+fn metal_formats() -> impl Iterator<Item = GroupedIntFormat> {
+    GroupedIntFormat::ALL.into_iter().filter(|format| {
+        MetalBackend::FORMATS
+            .encodings
+            .contains(&ExecutableEncoding::GroupedInt(*format))
+    })
 }
 
 /// One grouped projection dispatch over `rows` input rows starting at `first_row`.
@@ -206,7 +230,7 @@ fn grouped_projections_and_embeddings_match_the_reference_decoder() -> Result<()
         let (inputs, outputs, rows) = (512usize, 13usize, 5usize);
         let x = values(rows * inputs, 11)?;
         let input = gpu.upload(&x)?;
-        for format in GroupedIntFormat::ALL {
+        for format in metal_formats() {
             let blocks = grouped_blocks(format, outputs, inputs)?;
             let mut weights = vec![0.0f32; outputs * inputs];
             dequantize(stored_type(format), &blocks, &mut weights)?;
@@ -307,7 +331,7 @@ fn matrix_projections_match_the_reference_across_tile_tails() -> Result<()> {
                     .collect(),
             ),
         ];
-        for format in GroupedIntFormat::ALL {
+        for format in metal_formats() {
             let blocks = grouped_blocks(format, outputs, inputs)?;
             let mut weights = vec![0.0f32; outputs * inputs];
             dequantize(stored_type(format), &blocks, &mut weights)?;

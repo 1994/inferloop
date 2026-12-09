@@ -21,11 +21,12 @@ use crate::constants::{
     MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS,
     MMA_TOKENS, SIMD_LANES,
 };
+use crate::executor::MetalBackend;
 use crate::kv_element::KvElement;
 use crate::shaders::SOURCES;
 use half::f16;
 use infer_core::{Error, ErrorCode, Result};
-use infer_ir::{AffineFormat, GroupedIntFormat};
+use infer_ir::{AffineFormat, ExecutableEncoding, GroupedIntFormat};
 use infer_kernel_api::abi::{Binding, INPUT_SLOTS, RowSpan, StorageEncoding, header};
 use metal::{
     Buffer, BufferRef, CommandBufferRef, CommandQueue, CompileOptions, ComputeCommandEncoderRef,
@@ -111,10 +112,16 @@ pub enum Pipeline {
     /// Matrix-unit projection tile for multi-row dispatches, by weight storage.
     LinearMatrix(StorageEncoding),
 }
-/// Weight storages stored as whole blocks per row, in pipeline-table order.
+/// Weight storages stored as whole blocks per row, in pipeline-table order: the grouped formats
+/// this backend declares, then every MLX affine format.
 fn block_encodings() -> impl Iterator<Item = StorageEncoding> {
     GroupedIntFormat::ALL
         .into_iter()
+        .filter(|format| {
+            MetalBackend::FORMATS
+                .encodings
+                .contains(&ExecutableEncoding::GroupedInt(*format))
+        })
         .map(StorageEncoding::Grouped)
         .chain(AffineFormat::ALL.into_iter().map(StorageEncoding::Affine))
 }

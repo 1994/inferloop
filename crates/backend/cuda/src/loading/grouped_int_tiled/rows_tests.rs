@@ -3,12 +3,13 @@
 //! kernel, checked against the same int8 rounding of the activations.
 use super::GroupedIntTiled;
 use crate::device::{CudaDevice, asynchronous::block_on};
+use crate::executor::CudaBackend;
 use crate::mlp::{Matrix, ProjectionWeight};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{RowsKernel, RowsPlan};
 use infer_cuda_kernels::runtime::Allocation;
 use infer_format::{GroupedSpan, decode_span, span_bytes};
-use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
+use infer_ir::{ExecutableEncoding, GROUPED_INT_SPAN, GroupedIntFormat};
 
 const OUTPUTS: usize = 64;
 const COLUMNS: usize = 8 * GROUPED_INT_SPAN;
@@ -192,7 +193,13 @@ fn check_rows(
 fn every_format_projects_each_row_like_the_scalar_reference() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    for format in GroupedIntFormat::ALL {
+    // The formats this backend declares; the others never reach its projections.
+    let declared = GroupedIntFormat::ALL.into_iter().filter(|format| {
+        CudaBackend::FORMATS
+            .encodings
+            .contains(&ExecutableEncoding::GroupedInt(*format))
+    });
+    for format in declared {
         let (weight, reference) = upload_weight(&device, format)?;
         for rows in ROWS {
             let output = project(&device, &weight, rows)?;

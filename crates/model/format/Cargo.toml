@@ -20,6 +20,10 @@ path = "tests/quant.rs"
 name = "mlx"
 path = "tests/mlx.rs"
 
+[[test]]
+name = "low_bit"
+path = "tests/low_bit.rs"
+
 [lints]
 workspace = true
 

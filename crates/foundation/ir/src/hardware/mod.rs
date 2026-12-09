@@ -1,5 +1,6 @@
 mod affine;
 pub mod cuda;
+pub mod ggml_codebooks;
 pub mod grouped_int;
 pub mod kv_cache;
 pub mod metal;

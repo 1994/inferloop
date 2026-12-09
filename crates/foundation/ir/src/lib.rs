@@ -35,6 +35,7 @@ pub use execution::{
     TaskOutput,
 };
 pub use fusion::{FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm};
+pub use hardware::ggml_codebooks;
 pub use hardware::{
     AffineFormat, BackendFormats, BackendKind, BackendRequirements, CapabilityRequirements,
     CheckpointFormat, CodeOffset, CudaRequirements, DeviceBackend, DeviceCapabilities,
