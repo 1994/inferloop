@@ -14,6 +14,35 @@ kernel void pool_mean(BUFFERS(ScaleConstArgs), THREAD) {
   for(uint r=0;r<s.rows;r++) sum+=x[(s.first_row+r)*p.width+t];
   out[t]=sum*p.scale;
 }
+// F32 total order as a signed integer: negative values reverse, and -0 sorts below +0.
+inline int total_order(float value) { int bits=as_type<int>(value); return bits^((bits>>31)&0x7fffffff); }
+// One threadgroup per logits row (span row): each thread scans a stride, keeping its first
+// maximum, then SIMD groups and the threadgroup reduce to the lowest index of the maximum.
+kernel void greedy_token(BUFFERS(GreedyTokenArgs), GROUP) {
+  threadgroup int keys[MAX_SIMDGROUPS];
+  threadgroup uint ids[MAX_SIMDGROUPS];
+  threadgroup uint finite[MAX_SIMDGROUPS];
+  device const float* logits=x+s.first_row*p.vocab;
+  int best=INT_MIN; uint id=UINT_MAX; bool all=true;
+  for(uint i=tid;i<p.vocab;i+=threads) {
+    float value=logits[i]; all=all && isfinite(value);
+    int key=total_order(value);
+    if(id==UINT_MAX || key>best) { best=key; id=i; }
+  }
+  int top=simd_max(best);
+  uint pick=simd_min(best==top ? id : UINT_MAX);
+  bool group_all=simd_all(all);
+  if(lane==0) { keys[sg]=top; ids[sg]=pick; finite[sg]=group_all ? 1u : 0u; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if(sg!=0) return;
+  int key=lane<sgs ? keys[lane] : INT_MIN;
+  uint index=lane<sgs ? ids[lane] : UINT_MAX;
+  bool ok=lane<sgs ? finite[lane]!=0 : true;
+  int maximum=simd_max(key);
+  uint chosen=simd_min(key==maximum ? index : UINT_MAX);
+  bool every=simd_all(ok);
+  if(lane==0) { out[2*p.slot]=as_type<float>(chosen); out[2*p.slot+1]=every ? 1.0f : 0.0f; }
+}
 kernel void split(BUFFERS(SplitArgs), THREAD) {
   if(t>=p.width*s.rows) return;
   uint row=t/p.width, col=t%p.width;

@@ -100,6 +100,7 @@ impl MetalBackend {
         self.weights.values().try_fold(
             self.scratch_bytes
                 .checked_add(F32_BYTES_U64)
+                .and_then(|n| n.checked_add(self.greedy.length()))
                 .ok_or_else(|| Error::invalid("Metal base budget overflow"))?
                 .checked_add(self.config.prefix_cache_bytes.saturating_mul(2))
                 .and_then(|n| n.checked_add(self.kv_block_bytes * self.kv.capacity() as u64))

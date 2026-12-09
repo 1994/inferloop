@@ -1,6 +1,8 @@
 //! Execution responsibilities.
+use super::pass::greedy_readout;
 use super::{MetalBackend, MetalTicket, TicketWork};
 use crate::constants::MAX_TICKET_TASKS;
+use crate::device::wake_on_completion;
 use infer_core::{Error, ErrorCode, Result};
 use infer_ir::{ExecutionProgram, ExecutionTask, StepPlan, Topology};
 use infer_spi::BackendProvider;
@@ -136,11 +138,16 @@ impl MetalBackend {
             }
             let mut metadata = take(&mut self.ticket_work);
             metadata.clear();
+            let greedy_head = self.graph.logits.is_some();
             metadata.extend(tasks.iter().map(|task| TicketWork {
                 request: task.request,
                 state: task.state,
                 readout: task.tokens.readout(),
+                greedy: greedy_head && greedy_readout(task, &self.sequences[&task.state]),
             }));
+            if let Some(wake) = &self.waker {
+                wake_on_completion(&command, Arc::clone(wake));
+            }
             command.commit();
             self.busy = Some(step.id);
             self.inflight_states = tasks.iter().map(|t| t.state).collect();

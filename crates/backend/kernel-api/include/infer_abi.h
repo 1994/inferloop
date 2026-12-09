@@ -174,6 +174,10 @@ typedef struct ScaleArgs {
   infer_u32 scalar;
   infer_u32 encodings;
 } ScaleArgs;
+typedef struct GreedyTokenArgs {
+  infer_u32 vocab;
+  infer_u32 slot;
+} GreedyTokenArgs;
 typedef struct ScaleConstArgs {
   infer_u32 width;
   float scale;

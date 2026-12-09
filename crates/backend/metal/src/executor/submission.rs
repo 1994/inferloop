@@ -95,6 +95,7 @@ impl MetalBackend {
                 }
                 batch.push(PassRun {
                     task,
+                    slot: index,
                     chunk: start..task.tokens.len(),
                 });
                 rows += len;
@@ -118,6 +119,7 @@ impl MetalBackend {
                 .iter()
                 .map(|&index| PassRun {
                     task: &tasks[index],
+                    slot: index,
                     chunk: starts[index]..starts[index] + 1,
                 })
                 .collect();
@@ -134,8 +136,16 @@ impl MetalBackend {
             while position < task.tokens.len() {
                 let chunk = self.next_chunk(position, task.tokens.len());
                 let end = chunk.end;
-                dispatches +=
-                    self.encode_pass(command, program, step, &[PassRun { task, chunk }])?;
+                dispatches += self.encode_pass(
+                    command,
+                    program,
+                    step,
+                    &[PassRun {
+                        task,
+                        slot: index,
+                        chunk,
+                    }],
+                )?;
                 self.cache_after(command, task, end, &mut pending)?;
                 position = end;
             }

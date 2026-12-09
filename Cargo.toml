@@ -131,6 +131,8 @@ minijinja = { version = "3", features = ["json", "fuel", "serde"] }
 minijinja-contrib = { version = "3", features = ["pycompat"] }
 memmap2 = "0.9"
 objc = "0.2"
+# Objective-C blocks for Metal completion handlers; the version metal 0.33 already uses.
+block = "0.1.6"
 regex = "1"
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 tower = { version = "0.5", features = ["util"] }

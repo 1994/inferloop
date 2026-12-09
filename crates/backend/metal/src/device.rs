@@ -24,6 +24,7 @@ use crate::constants::{
 use crate::executor::MetalBackend;
 use crate::kv_element::KvElement;
 use crate::shaders::SOURCES;
+use block::ConcreteBlock;
 use half::f16;
 use infer_core::{Error, ErrorCode, Result};
 use infer_ir::{AffineFormat, ExecutableEncoding, GroupedIntFormat};
@@ -33,6 +34,7 @@ use metal::{
     ComputePipelineState, Device, MTLResourceOptions, MTLSize, objc,
 };
 use std::borrow::Cow;
+use std::sync::Arc;
 mod timestamps;
 use std::fmt::Write as _;
 use std::ptr::copy_nonoverlapping;
@@ -93,6 +95,7 @@ pub enum Pipeline {
     UnitNorm,
     BidirectionalAttention,
     PoolMean,
+    GreedyToken,
     StreamBroadcast,
     GroupedRmsNorm,
     StreamGateMean,
@@ -128,7 +131,7 @@ fn block_encodings() -> impl Iterator<Item = StorageEncoding> {
         .chain(AffineFormat::ALL.into_iter().map(StorageEncoding::Affine))
 }
 impl Pipeline {
-    const DENSE: [Self; 38] = [
+    const DENSE: [Self; 39] = [
         Self::Embedding,
         Self::Linear,
         Self::LinearVectorF32,
@@ -160,6 +163,7 @@ impl Pipeline {
         Self::UnitNorm,
         Self::BidirectionalAttention,
         Self::PoolMean,
+        Self::GreedyToken,
         Self::StreamBroadcast,
         Self::GroupedRmsNorm,
         Self::StreamGateMean,
@@ -224,6 +228,7 @@ impl Pipeline {
                 | Self::LinearBlocksRows(_)
                 | Self::ExpertLinear(_)
                 | Self::MoeRoute
+                | Self::GreedyToken
                 | Self::Norm
                 | Self::UnitNorm
                 | Self::GatedNorm
@@ -279,6 +284,7 @@ impl Pipeline {
             Self::UnitNorm => "unit_norm",
             Self::BidirectionalAttention => "bidirectional_attention",
             Self::PoolMean => "pool_mean",
+            Self::GreedyToken => "greedy_token",
             Self::StreamBroadcast => "stream_broadcast",
             Self::GroupedRmsNorm => "grouped_rms_norm",
             Self::StreamGateMean => "stream_gate_mean",
@@ -391,6 +397,11 @@ impl Dispatch {
     fn args(&self) -> &[u32] {
         &self.words[..self.len]
     }
+}
+/// Calls `wake` on a Metal thread once `command` completes or fails, so its owner need not poll.
+pub fn wake_on_completion(command: &CommandBufferRef, wake: Arc<dyn Fn() + Send + Sync>) {
+    let handler = ConcreteBlock::new(move |_: &CommandBufferRef| wake()).copy();
+    command.add_completed_handler(&handler);
 }
 #[expect(
     clippy::cast_possible_truncation,

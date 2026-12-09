@@ -169,6 +169,10 @@ impl BackendProvider for MetalBackend {
         self.provider_reuse_prefix(id, tokens, maximum)
     }
 
+    fn set_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.waker = Some(wake);
+    }
+
     fn device_timing(&self, ticket: &MetalTicket) -> Option<infer_ir::DeviceTimingSample> {
         (ticket.done && Arc::ptr_eq(&self.owner, &ticket.owner))
             .then(|| ticket.device_timing.clone())

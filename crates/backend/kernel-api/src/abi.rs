@@ -260,6 +260,14 @@ parameter_blocks! {
         scalar: u32,
         encodings: u32,
     }
+    /// Plain-greedy readout of one `vocab`-wide logits row.
+    ///
+    /// Output words `2 * slot` and `2 * slot + 1` receive the lowest index of the largest value
+    /// in F32 total order (as `u32` bits) and 1.0 when every value is finite, else 0.0.
+    GreedyTokenArgs {
+        vocab: u32,
+        slot: u32,
+    }
     /// Elementwise multiplication by a fixed scalar `scale`.
     ScaleConstArgs {
         width: u32,

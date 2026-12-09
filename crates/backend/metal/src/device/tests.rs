@@ -1,10 +1,10 @@
 use super::*;
-use crate::constants::{GEMV_OUTPUTS, GEMV_SIMDGROUPS, SIMD_LANES};
+use crate::constants::{GEMV_OUTPUTS, GEMV_SIMDGROUPS, GREEDY_WORDS, MAX_SIMDGROUPS, SIMD_LANES};
 use infer_format::{dequantize, dequantize_affine, span_bytes, stored_type};
 use infer_ir::{AffineFormat, GROUPED_INT_SPAN};
 use infer_kernel_api::abi::{
-    EXPERT_BANK_SLOT, EmbeddingArgs, ExpertLinearArgs, LinearArgs, MoeRouteArgs, RowInfo,
-    StorageEncoding,
+    EXPERT_BANK_SLOT, EmbeddingArgs, ExpertLinearArgs, GreedyTokenArgs, LinearArgs, MoeRouteArgs,
+    RowInfo, StorageEncoding,
 };
 use infer_reference_ops::reference_operation;
 use objc::rc::autoreleasepool;
@@ -716,6 +716,94 @@ fn moe_routing_spreads_many_experts_across_lanes_with_ties() -> Result<()> {
                     scoring,
                     (experts, active, normalize),
                 )?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The greedy readout of row 1 of `rows` (two rows of `vocab` values) into slot 3.
+fn greedy_readout(gpu: &MetalDevice, rows: &[f32], vocab: usize) -> Result<(u32, bool)> {
+    let input = gpu.upload(rows)?;
+    let output = gpu.zeros(GREEDY_WORDS * 4)?;
+    let dummy = gpu.zeros(1)?;
+    let args = GreedyTokenArgs {
+        vocab: u32::try_from(vocab).map_err(|_| Error::invalid("vocab"))?,
+        slot: 3,
+    };
+    let command = gpu.queue.new_command_buffer();
+    let encoder = command.new_compute_command_encoder();
+    gpu.encode(
+        encoder,
+        &Dispatch::grouped(
+            Pipeline::GreedyToken,
+            &args.words(),
+            1,
+            MAX_SIMDGROUPS * SIMD_LANES,
+        )?,
+        &bindings(&[&input], &output, &dummy, &dummy),
+        RowSpan {
+            rows: 1,
+            first_row: 1,
+            runs: 1,
+        },
+    )?;
+    encoder.end_encoding();
+    command.commit();
+    command.wait_until_completed();
+    let words = MetalDevice::read_idle(&output, GREEDY_WORDS * 4)?;
+    Ok((words[6].to_bits(), words[7].to_bits() == 1.0f32.to_bits()))
+}
+
+#[test]
+fn greedy_readout_takes_the_first_total_order_maximum_and_flags_non_finite_rows() -> Result<()> {
+    if Device::system_default().is_none() {
+        return Ok(());
+    }
+    autoreleasepool(|| {
+        let gpu = MetalDevice::open()?;
+        // The independent reference: the first index whose value is greatest by `total_cmp`.
+        let reference = |row: &[f32]| {
+            row.iter().enumerate().fold(0, |best, (index, value)| {
+                if value.total_cmp(&row[best]).is_gt() {
+                    index
+                } else {
+                    best
+                }
+            })
+        };
+        for vocab in [1usize, 7, 1000, 201_024] {
+            let level = |index: usize| {
+                f32::from(u8::try_from(index * 7919 % 251).unwrap_or(0)).mul_add(-0.5, 3.0)
+            };
+            let mut cases: Vec<Vec<f32>> = vec![(0..vocab).map(level).collect()];
+            // Every value equal except a tie for the maximum at two late positions.
+            let mut ties = vec![-4.0f32; vocab];
+            ties[vocab - 1] = 2.0;
+            ties[vocab / 2] = 2.0;
+            cases.push(ties);
+            // +0 is above -0 in total order even though they compare equal.
+            let mut zeros = vec![-1.0f32; vocab];
+            zeros[0] = -0.0;
+            zeros[vocab - 1] = 0.0;
+            cases.push(zeros);
+            for row in cases {
+                let rows: Vec<f32> = vec![9.0f32; vocab]
+                    .into_iter()
+                    .chain(row.iter().copied())
+                    .collect();
+                let (token, finite) = greedy_readout(&gpu, &rows, vocab)?;
+                assert!(finite, "vocab {vocab}");
+                assert_eq!(token as usize, reference(&row), "vocab {vocab}");
+            }
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut row: Vec<f32> = (0..vocab).map(level).collect();
+                row[vocab / 3] = bad;
+                let rows: Vec<f32> = vec![0.0f32; vocab].into_iter().chain(row).collect();
+                assert!(
+                    !greedy_readout(&gpu, &rows, vocab)?.1,
+                    "{bad} in vocab {vocab}"
+                );
             }
         }
         Ok(())

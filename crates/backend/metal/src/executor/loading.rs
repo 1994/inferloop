@@ -4,6 +4,7 @@ use super::{MetalBackend, MetalConfig, MetalDevice, allocate_kv, bytes};
 use crate::constants::COMPLETION_POOL_SIZE;
 use crate::constants::F32_BYTES;
 use crate::constants::F32_BYTES_U64;
+use crate::constants::GREEDY_WORDS;
 use crate::constants::MAX_DECODE_BATCH;
 use crate::constants::MAX_PREFIX_ENTRIES;
 use crate::constants::MAX_TICKET_TASKS;
@@ -410,9 +411,12 @@ impl MetalBackend {
         )?;
         let step_tables = StepTables::new(&gpu)?;
         let timer = DeviceTimer::new(&gpu.device, config.device_timing)?;
+        let greedy = gpu.zeros(GREEDY_WORDS * MAX_TICKET_TASKS)?;
         let mut backend = Self {
             owner: Arc::new(()),
             timer,
+            waker: None,
+            greedy,
             step_tables,
             table_scratch: Vec::new(),
             ple_table,
