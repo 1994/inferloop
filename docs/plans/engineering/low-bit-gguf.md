@@ -1,6 +1,6 @@
 # 低比特 GGUF 编码（IQ1/IQ2/IQ3、Q2_0、MXFP4、NVFP4）
 
-状态：方案（2026-12-08）。目标模型是 unsloth 的 Inkling-2-Mini UD-Q2_K_XL（`Mainline_Support/` 下的 mainline 布局，9.1 GB）。这是能放进 16 GB Mac（GPU 工作集约 10.7 GB）的最小一档；更高的档位 MLX 4bit 是 17.0 GB，Q4_K_M 是 17.5 GB，都放不下。
+状态：L1 实现中（2026-12-08）。目标模型是 unsloth 的 Inkling-2-Mini UD-Q2_K_XL（`Mainline_Support/` 下的 mainline 布局，9.1 GB）。这是能放进 16 GB Mac（GPU 工作集约 10.7 GB）的最小一档；更高的档位 MLX 4bit 是 17.0 GB，Q4_K_M 是 17.5 GB，都放不下。
 
 ## 1. 现状与缺口
 
@@ -34,6 +34,8 @@
 | L4 CUDA | `expert-ops` 增加这些格式的 raw bank 解码和输出 scale；PTX 重新生成，已有格式的 PTX 指令不变 | device 测试对照 CPU 参考；在 5090 上和 llama.cpp 比较 TPOT 与 top-1 一致率 |
 
 顺序：L1 → L2 → L3 → L4。L3 先于 L4，因为这次的目标平台是 Mac。
+
+进度：L1 的格式部分已完成。`GroupedIntFormat` 新增 8 个变体，按 GGML 类型序排在 `ALL` 里（kernel ABI 的编码号随之重排，`infer_abi.h` 已重新生成）。码本表在 `infer_ir::ggml_codebooks`，由脚本从 ggml 源码转出，测试锁定它们的结构（每项只含该格式的取值、各项互不相同、符号掩码为偶校验）。各格式的解码由 `crates/model/format/tests/low_bit.rs` 对照 ggml 公式逐值验证。原计划用 `gguf-py` 生成参考数据，但执行下载的外部代码不在允许范围内，所以改成手工构造 block，期望值写成字面量。Metal 和 CUDA 只为自己在 `FORMATS` 里声明的格式建 pipeline 或跑 device 测试，新格式在 L3/L4 声明之前都会被显式拒绝。顺带发现一个 L4 要修的问题：CUDA dense 投影的多行 kernel 在"16 值一组 + 字节存 code"（IQ2_XS、IQ2_S、NVFP4）时结果错误；单行和其它组合正确。每专家 `.scale` 放在 L2 一起做。
 
 ## 4. 自审
 

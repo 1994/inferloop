@@ -68,7 +68,9 @@ pub const GEMV_ROWS: u64 = 4;
 pub const BLOCK_PASS: u64 = 2;
 /// Values in one legacy GGML block (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`).
 pub const LEGACY_BLOCK_VALUES: u32 = 32;
-/// Values in one GGML k-quant super-block (`Q4_K`, `Q5_K`, `Q6_K`); equals `GROUPED_INT_SPAN`.
+/// Values in one 64-value GGML block (`NVFP4`, `Q2_0`).
+pub const WIDE_BLOCK_VALUES: u32 = 64;
+/// Values in one GGML super-block (k-quants and `IQ*`); equals `GROUPED_INT_SPAN`.
 pub const K_BLOCK_VALUES: u32 = 256;
 const _: () = assert!(K_BLOCK_VALUES as usize == infer_ir::GROUPED_INT_SPAN);
 /// Outputs one matrix-unit projection threadgroup computes.

@@ -4,7 +4,7 @@ use crate::constants::{
     ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, BIDIR_ATTENTION_LANE_DIMS,
     BIDIR_ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_SIMDGROUPS, GEMV_VECTOR,
     K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, MAX_DEPTH_SOURCES, MMA_DEPTH, NORM_MAX_THREADS,
-    SIMD_LANES,
+    SIMD_LANES, WIDE_BLOCK_VALUES,
 };
 use crate::device::MetalDevice;
 use crate::device::{Bindings, Bound, Dispatch, Pipeline, RowTables};
@@ -633,7 +633,7 @@ fn linear(args: LinearArgs) -> Result<(Pipeline, Vec<u32>, u32, u64)> {
     ))
 }
 
-/// Values in one stored block: a k-quant super-block, a legacy 32-value block or an MLX group;
+/// Values in one stored block: a 256-value super-block, a 32- or 64-value block or an MLX group;
 /// `None` for dense storage.
 const fn block_values(encoding: StorageEncoding) -> Option<u32> {
     match encoding {
@@ -642,15 +642,24 @@ const fn block_values(encoding: StorageEncoding) -> Option<u32> {
             GroupedIntFormat::Q4K
             | GroupedIntFormat::Q5K
             | GroupedIntFormat::Q6K
-            | GroupedIntFormat::Iq4Xs,
+            | GroupedIntFormat::Iq4Xs
+            | GroupedIntFormat::Iq2Xxs
+            | GroupedIntFormat::Iq2Xs
+            | GroupedIntFormat::Iq2S
+            | GroupedIntFormat::Iq3Xxs
+            | GroupedIntFormat::Iq1S,
         ) => Some(K_BLOCK_VALUES),
+        StorageEncoding::Grouped(GroupedIntFormat::Nvfp4 | GroupedIntFormat::Q2_0) => {
+            Some(WIDE_BLOCK_VALUES)
+        }
         StorageEncoding::Grouped(
             GroupedIntFormat::Q4_0
             | GroupedIntFormat::Q4_1
             | GroupedIntFormat::Q5_0
             | GroupedIntFormat::Q5_1
             | GroupedIntFormat::Q8_0
-            | GroupedIntFormat::Iq4Nl,
+            | GroupedIntFormat::Iq4Nl
+            | GroupedIntFormat::Mxfp4,
         ) => Some(LEGACY_BLOCK_VALUES),
         StorageEncoding::Affine(format) => Some(format.group()),
     }

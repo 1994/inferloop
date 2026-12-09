@@ -5,6 +5,8 @@
 //! [`GroupedIntFormat::group_values`] values, so the reference decoder and every device packer
 //! share one decode and differ only in how they lay the result out.
 use super::quant::half_to_f32;
+
+mod codebook;
 use super::tensor::GgufType;
 use infer_core::{Error, Result};
 use infer_ir::{GROUPED_INT_MAX_GROUPS, GROUPED_INT_SPAN, GroupedIntFormat};
@@ -108,6 +110,14 @@ impl GgufType {
             Self::Q6K => GroupedIntFormat::Q6K,
             Self::Iq4Nl => GroupedIntFormat::Iq4Nl,
             Self::Iq4Xs => GroupedIntFormat::Iq4Xs,
+            Self::Iq2Xxs => GroupedIntFormat::Iq2Xxs,
+            Self::Iq2Xs => GroupedIntFormat::Iq2Xs,
+            Self::Iq3Xxs => GroupedIntFormat::Iq3Xxs,
+            Self::Iq1S => GroupedIntFormat::Iq1S,
+            Self::Iq2S => GroupedIntFormat::Iq2S,
+            Self::Mxfp4 => GroupedIntFormat::Mxfp4,
+            Self::Nvfp4 => GroupedIntFormat::Nvfp4,
+            Self::Q2_0 => GroupedIntFormat::Q2_0,
             _ => return None,
         })
     }
@@ -127,6 +137,14 @@ pub const fn stored_type(format: GroupedIntFormat) -> GgufType {
         GroupedIntFormat::Q6K => GgufType::Q6K,
         GroupedIntFormat::Iq4Nl => GgufType::Iq4Nl,
         GroupedIntFormat::Iq4Xs => GgufType::Iq4Xs,
+        GroupedIntFormat::Iq2Xxs => GgufType::Iq2Xxs,
+        GroupedIntFormat::Iq2Xs => GgufType::Iq2Xs,
+        GroupedIntFormat::Iq3Xxs => GgufType::Iq3Xxs,
+        GroupedIntFormat::Iq1S => GgufType::Iq1S,
+        GroupedIntFormat::Iq2S => GgufType::Iq2S,
+        GroupedIntFormat::Mxfp4 => GgufType::Mxfp4,
+        GroupedIntFormat::Nvfp4 => GgufType::Nvfp4,
+        GroupedIntFormat::Q2_0 => GgufType::Q2_0,
     }
 }
 
@@ -159,6 +177,14 @@ pub fn decode_span(format: GroupedIntFormat, bytes: &[u8], span: &mut GroupedSpa
         GroupedIntFormat::Q6K => q6_k(bytes, span),
         GroupedIntFormat::Iq4Nl => iq4_nl(bytes, span),
         GroupedIntFormat::Iq4Xs => iq4_xs(bytes, span),
+        GroupedIntFormat::Iq2Xxs => codebook::iq2_xxs(bytes, span),
+        GroupedIntFormat::Iq2Xs => codebook::iq2_xs(bytes, span),
+        GroupedIntFormat::Iq2S => codebook::iq2_s(bytes, span),
+        GroupedIntFormat::Iq3Xxs => codebook::iq3_xxs(bytes, span),
+        GroupedIntFormat::Iq1S => codebook::iq1_s(bytes, span),
+        GroupedIntFormat::Mxfp4 => codebook::mxfp4(bytes, span),
+        GroupedIntFormat::Nvfp4 => codebook::nvfp4(bytes, span),
+        GroupedIntFormat::Q2_0 => codebook::q2_0(bytes, span),
     }
     Ok(())
 }
