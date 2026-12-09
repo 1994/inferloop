@@ -1,3 +1,4 @@
+use super::hazards::Hazards;
 use super::pass::StepTables;
 use super::timing::DeviceTimer;
 use super::{MetalBackend, MetalConfig, MetalDevice, allocate_kv, bytes};
@@ -417,6 +418,7 @@ impl MetalBackend {
             timer,
             waker: None,
             greedy,
+            hazards: Hazards::default(),
             step_tables,
             table_scratch: Vec::new(),
             ple_table,

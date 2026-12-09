@@ -1,3 +1,4 @@
+use super::hazards::{Access, Hazards};
 use super::pass::PassTables;
 use super::{MetalBackend, Sequence};
 use crate::constants::{
@@ -6,8 +7,8 @@ use crate::constants::{
     K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH,
     NORM_MAX_THREADS, SIMD_LANES, WIDE_BLOCK_VALUES,
 };
-use crate::device::MetalDevice;
 use crate::device::{Bindings, Bound, Dispatch, Pipeline, RowTables};
+use crate::device::{MetalDevice, buffer_barrier};
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{FusedRun, GroupedIntFormat, OutputReadout, Pooling, TensorNode, TensorOp};
 use infer_kernel_api::abi::{
@@ -35,10 +36,14 @@ pub(super) struct ForwardNode {
     pub(super) head: Option<HeadRow>,
     /// Buffers the node's kernels reach only through an address table (a depth mix's sources).
     indirect: Vec<Buffer>,
+    /// What every launch of the node reads: its bound inputs, indirect sources and state.
+    reads: Box<[Access]>,
 }
 struct NodeDispatch {
     dispatch: Dispatch,
     output: Buffer,
+    /// What the launch writes: its output (unless the shared dummy) and the node's state.
+    writes: Box<[Access]>,
 }
 type DispatchStep = (Pipeline, Vec<u32>, u32, u64);
 
@@ -213,13 +218,13 @@ impl MetalBackend {
             inputs[EXPERT_SCALE_SLOT] = scales.clone();
         }
         let dispatches = self.dispatches(args, &outputs)?;
-        Ok(ForwardNode {
+        Ok(self.forward_node(
             inputs,
             dispatches,
-            state: node.states.first().copied(),
+            node.states.first().copied(),
             head,
-            indirect: Vec::new(),
-        })
+            Vec::new(),
+        ))
     }
 
     /// A depth mix binds its query weights and a table of its sources' device addresses, since
@@ -249,13 +254,7 @@ impl MetalBackend {
             NodeArgs::lower(node, &self.specs, &storage, pages)?,
             &outputs,
         )?;
-        Ok(ForwardNode {
-            inputs,
-            dispatches,
-            state: None,
-            head: None,
-            indirect,
-        })
+        Ok(self.forward_node(inputs, dispatches, None, None, indirect))
     }
 
     /// One kernel for a whole fused run, bound to the run's inputs and output.
@@ -264,13 +263,42 @@ impl MetalBackend {
         let outputs = self.outputs(&[run.output()]);
         let dispatches =
             self.dispatches(NodeArgs::lower_fused(run, &self.specs, &storage)?, &outputs)?;
-        Ok(ForwardNode {
+        Ok(self.forward_node(inputs, dispatches, None, None, Vec::new()))
+    }
+
+    /// Assembles a prepared node with the accesses its launches make, for concurrent passes.
+    fn forward_node(
+        &self,
+        inputs: [Buffer; INPUT_SLOTS],
+        mut dispatches: Vec<NodeDispatch>,
+        state: Option<TensorId>,
+        head: Option<HeadRow>,
+        indirect: Vec<Buffer>,
+    ) -> ForwardNode {
+        let dummy = Access::buffer(&self.dummy);
+        let state_access = state.map(Access::State);
+        let reads = inputs
+            .iter()
+            .chain(&indirect)
+            .map(Access::buffer)
+            .filter(|access| *access != dummy)
+            .chain(state_access)
+            .collect();
+        for launch in &mut dispatches {
+            launch.writes = Some(Access::buffer(&launch.output))
+                .filter(|access| *access != dummy)
+                .into_iter()
+                .chain(state_access)
+                .collect();
+        }
+        ForwardNode {
             inputs,
             dispatches,
-            state: None,
-            head: None,
-            indirect: Vec::new(),
-        })
+            state,
+            head,
+            indirect,
+            reads,
+        }
     }
 
     /// A node whose work an earlier fused run already launched.
@@ -281,6 +309,7 @@ impl MetalBackend {
             state: None,
             head: None,
             indirect: Vec::new(),
+            reads: Box::default(),
         }
     }
 
@@ -446,7 +475,11 @@ impl MetalBackend {
                 if let Some(matrix) = matrix {
                     dispatch = dispatch.with_matrix(matrix)?;
                 }
-                Ok(NodeDispatch { dispatch, output })
+                Ok(NodeDispatch {
+                    dispatch,
+                    output,
+                    writes: Box::default(),
+                })
             })
             .collect()
     }
@@ -459,6 +492,7 @@ impl MetalBackend {
         tables: &PassTables,
         index: usize,
         span: RowSpan,
+        hazards: &mut Hazards,
     ) -> Result<usize> {
         let inputs = node.inputs.each_ref().map(|b| &**b);
         if !node.indirect.is_empty() {
@@ -491,6 +525,9 @@ impl MetalBackend {
             },
         };
         for launch in &node.dispatches {
+            if hazards.admit(&node.reads, &launch.writes) {
+                buffer_barrier(encoder);
+            }
             self.gpu.encode(
                 encoder,
                 &launch.dispatch,
