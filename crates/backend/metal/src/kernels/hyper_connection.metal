@@ -21,7 +21,7 @@ kernel void stream_gate_mean(BUFFERS(StreamGateMeanArgs), THREAD) {
     float acc=0;
     for(uint st=0;st<p.streams;st++) {
       uint at=base+st*p.hidden;
-      acc+=x[at]*sig(w[at]);
+      acc+=x[at]*infer_sigmoid(w[at]);
     }
     out[t]=acc/float(p.streams);
   }
@@ -30,7 +30,7 @@ kernel void stream_scatter_add(BUFFERS(StreamScatterAddArgs), THREAD) {
   uint total=p.streams*p.hidden;
   if(t<total*s.rows) {
     uint row=t/total, rem=t%total, st=rem/p.hidden, d=rem%p.hidden;
-    float g=2.0f*sig(v[row*p.streams+st]);
+    float g=2.0f*infer_sigmoid(v[row*p.streams+st]);
     out[t]=x[t]+g*w[row*p.hidden+d];
   }
 }
@@ -44,7 +44,7 @@ kernel void ple_gate(BUFFERS(PleGateArgs), GROUP) {
   for(uint i=tid;i<p.hidden;i+=threads) dot+=x[start+i]*w[start+i];
   float sc=group_sum(dot,partials,sg,lane,sgs)*rsqrt(float(p.hidden));
   float sgn=sc>0.0f ? 1.0f : (sc<0.0f ? -1.0f : 0.0f);
-  float g=sig(sgn*sqrt(max(fabs(sc),1e-6f)));
+  float g=infer_sigmoid(sgn*sqrt(max(fabs(sc),1e-6f)));
   uint vbase=row*p.hidden;
   for(uint i=tid;i<p.hidden;i+=threads) out[start+i]=g*v[vbase+i];
 }
@@ -59,7 +59,7 @@ kernel void dilated_conv(RECURRENT(DilatedConvArgs), THREAD) {
     float cur=x[row*p.channels+t];
     float sum=cur*weight(w,t*p.taps+(p.taps-1),1,p.encodings);
     for(uint k=0;k+1<p.taps;k++) sum+=state[start+k*p.dilation]*weight(w,t*p.taps+k,1,p.encodings);
-    out[row*p.channels+t]=sil(sum);
+    out[row*p.channels+t]=infer_silu(sum);
     for(uint i=0;i+1<hist;i++) state[start+i]=state[start+i+1];
     if(hist>0) state[start+hist-1]=cur;
   }

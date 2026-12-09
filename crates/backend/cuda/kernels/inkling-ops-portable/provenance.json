@@ -6,14 +6,18 @@
     "--ptx",
     "-arch=compute_75",
     "-DINFER_NO_CLUSTER",
+    "-I../../../kernel-api/include",
     "-O3",
     "--fmad=false",
     "--ftz=false",
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "source_sha256": "5523ef9221a65d79b4c6b77ee0c55bbfc32932b731edb7d6eb855d419215d6ea",
-  "ptx_sha256": "9c26f89ea1b8a3c3a0b5e10e53da150d3251d7f155cf6dbdd5cbc98893b85673",
+  "source_sha256": "42675d87d315e87c6662ec69bb6a54b43208ef7658f440e6860ec98540b96342",
+  "include_sha256": {
+    "crates/backend/kernel-api/include/infer_math.h": "ac0bd4f03c9e20e04e908b9fb12596ddf6c1aaefe5a4d24d5370bf29f4645b1e"
+  },
+  "ptx_sha256": "fdd14c343afeda3694398736beba4aa8edab616b5b0cf87b6360304e5d84a34e",
   "numeric_evidence": "crates/backend/cuda/src/resident/inkling_ops_tests.rs against infer-reference-ops",
   "contract": "Block-residual decoder operators on F32 rows with F32 accumulation (portable SM75+ tier without PDL or thread-block clusters for Turing, Ampere, and Ada)"
 }

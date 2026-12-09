@@ -83,6 +83,11 @@ def normalize(text, entry):
     return SHARED.sub(lambda match: f"__shared_mem_CANONICAL_{order[match.group(2)]}", text)
 
 
+def includes(entry):
+    """Repository-relative path and digest of each header the entry's source includes."""
+    return {path: sha(REPO / path) for path in entry.get("includes", [])}
+
+
 def check_hash(path, expected):
     require(sha(path) == expected, f"Identity mismatch: {path}")
 
@@ -114,6 +119,11 @@ def verify(entry, generated=None):
                 verified_files.add(base / file)
     require(
         {source, ptx} <= verified_files, "Missing source/PTX identity in provenance or manifest"
+    )
+    # Headers a source includes are inputs too: the PTX must be regenerated when one changes.
+    require(
+        provenance.get("include_sha256", {}) == includes(entry),
+        "Included header identity differs; regenerate the PTX",
     )
     require(
         entry["target"] != "sm_120" or entry["name"] in LEGACY_SM120_KERNELS,
@@ -231,6 +241,7 @@ def rebuild(entry, args, version):
                 Path(__file__).with_name("fa4.py"),
                 Path(__file__).with_name("compile_f16.py"),
                 directory / entry["source"],
+                *[REPO / path for path in entry.get("includes", [])],
                 *[
                     p
                     for p in (directory / "provenance.json", directory / "manifest.json")
@@ -321,6 +332,7 @@ def rebuild(entry, args, version):
                     generated,
                 ]
                 record["source_sha256"] = sha(source_path)
+                record["include_sha256"] = includes(entry)
                 run(command, directory, out / "build.log")
         record["verification"] = verify(entry, generated)
         record["completed"] = True

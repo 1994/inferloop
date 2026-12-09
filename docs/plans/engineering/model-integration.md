@@ -60,7 +60,7 @@
 | MI3 | **融合 pass**（即 [metal.md](metal.md) 的 G6）：把 CUDA capture 里的匹配器迁到 compiler，产出带组合语义的融合 IR 节点；后端注册了对应 kernel 就用融合版本，否则保持未融合。先迁通用模式（SiLU×Mul、Sigmoid×Mul 门控、Norm-Sigmoid-Mul），再迁 HC/MoE 专属模式 | CUDA 现有约 11 个匹配器；Metal | CUDA 的 dispatch 序列和 TPOT 不变；Metal 拿到融合后 dispatch 数下降 |
 | MI4 | **CUDA 参数走公共 ABI**（metal.md G10 的第一步）：CUDA capture 从 `NodeArgs` 取参数和形状，不再自己计算 | CUDA、Metal | 一个算子的 lowering 只有一份；CUDA 行为不变 |
 | MI5 | **接入工具**：一条命令完成"导入模型 → CPU 参考逐层对照 HF golden → 各后端逐层对照"（在已有的 `tools/fixtures/check-dataflow-graph.py` 上扩展） | 每个新模型 | 新模型出问题时，能直接定位到第一层出现偏差的算子 |
-| MI6 | **共享逐元素数学**：长尾算子的标量数学（激活、softcap、门控更新、头裁剪增益、短卷积组合等）写成一份可移植 device 函数头 `kernel-api/include/infer_math.h`，CUDA `.cu` 和 MSL 都 include；索引、归约和启动仍由各后端自己写 | Inkling 2 的 7 个长尾 kernel；以后新后端 | 两个后端的这些函数只有一份定义；CUDA PTX 指令不变；Metal golden 通过 |
+| MI6 | **共享逐元素数学**：长尾算子的标量数学（激活、softcap、门控更新、头裁剪系数等）写成一份可移植 device 函数头 `kernel-api/include/infer_math.h`，CUDA `.cu` 和 MSL 都 include；索引、归约和启动仍由各后端自己写 | Inkling 2 的 7 个长尾 kernel；以后新后端 | 两个后端的这些函数只有一份定义；CUDA PTX 的算术指令不变；Metal golden 通过 |
 
 顺序：MI1 → MI2 → MI3 → MI4，MI5 可以并行。MI1 风险最低，并且后面每一步的进度都由它来度量。
 
@@ -85,6 +85,7 @@ MI6 方案（2026-12-08）。对照 CUDA `inkling_ops.cu` 和 Metal 的同名 ke
 - **可移植层**：`infer_math.h` 用一个限定符宏（CUDA 为 `__device__ __forceinline__`，MSL 为 `inline`）和一组数学原语（`tanh`、`exp`、`log`、`sqrt`、`min`/`max`）把 CUDA C++ 和 MSL 的差别收在头部十几行里，函数体只写一份。新后端（比如 HIP、Vulkan GLSL 以外的 C++ 方言）只需要补这十几行。
 - **接入**：Metal 运行时编译，`shader_source` 把它拼在 `infer_abi.h` 之后（`infer_kernel_api::MATH_HEADER`）。CUDA 用 `nvcc -I` include；kernel 目录登记它为该 kernel 的输入，`provenance.json` 记录它的哈希，头文件改动后不重新生成 PTX 会被 `verify` 拦下。
 - **验收**：CUDA 改写后重新生成的 PTX 与原 PTX 指令一致（函数内联后表达式相同），因此没有性能风险，也不需要 A/B；Metal 的 `gated_update` 改为逐步舍入后，`inkling2-tiny` golden 和 device 测试通过，Qwen3.5-2B 的 TPOT 不受影响（它不用这些算子）。
+- **进展（第一步）**：`infer_math.h` 定义 `infer_sigmoid`、`infer_silu`、`infer_gelu_tanh`、`infer_softcap`、`infer_softcap_glu`、`infer_gated_update`、`infer_clip_factor`、`infer_position_gain`。Metal 的全部 kernel 改用它们（`common.metal` 删掉了自己的 `sig`/`sil`/`gelu_tanh`）；CUDA 的 `inkling_ops.cu`（SM90 与可移植两档）改为 include。重新生成的两份 PTX 算术指令条数和顺序都不变，只有 `gated_update` 的四次加载被提前到计算之前、两条乘法交换了操作数（IEEE 乘法可交换，结果逐位相同）；CUDA 的 12 个 Inkling device 测试通过。Metal 的 `gated_update` 改为逐步舍入，`head_clip` 改为与 CUDA 相同的 `value * (clip * gain)` 次序，Metal golden（含 `inkling2-tiny`）通过。短卷积没有迁移：两边共有的只剩 `(sum + current) / divisor` 一行，抽出来没有收益。
 - **试点之后**：`hyper_ops.cu`、`expert_ops.cu`、`dense_gemv.cu` 里重复的 `sigmoid`/`silu` 等逐个迁入，每次都以 PTX 一致为判据；PTX 改变的迁移单独做 A/B。
 
 自审：

@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include "infer_math.h"
 #if !defined(INFER_NO_CLUSTER)
 #include <cooperative_groups.h>
 #endif
@@ -32,7 +33,6 @@ __device__ __forceinline__ void await_predecessor() {
 constexpr int WARP = 32;
 constexpr int METADATA_FIELDS = 4;
 constexpr int POSITION_FIELD = 2;
-constexpr float CLIP_EPSILON = 1e-6f;
 constexpr float NORMALIZE_EPSILON = 1e-20f;
 constexpr float MASKED = -1.0e30f;
 // The route of a row that is not a real token; expert-major gathers never match it.
@@ -116,14 +116,6 @@ __device__ __forceinline__ int row_position(const int* metadata, int rule, int r
     const int offset = metadata[2];
     const int first = base + offset < 0 ? -(base + offset) : 0;
     return row >= first && row < count ? base + row + offset : -1;
-}
-
-__device__ __forceinline__ float sigmoid(float x) {
-    if (x >= 0.0f) {
-        return 1.0f / (1.0f + expf(-x));
-    }
-    const float e = expf(x);
-    return e / (1.0f + e);
 }
 
 template <typename E>
@@ -580,11 +572,9 @@ __device__ __forceinline__ void head_clip(
         sum += value * value;
     }
     const float norm = sqrtf(warp_sum(sum));
-    float factor = fminf(threshold / (norm + CLIP_EPSILON), 1.0f);
+    float factor = infer_clip_factor(norm, threshold);
     if (log_scale) {
-        const int position = row_position(metadata, rule, row);
-        const float ratio = (static_cast<float>(position < 0 ? 0 : position) + 1.0f) / floor;
-        factor *= 1.0f + alpha * logf(fmaxf(ratio, 1.0f));
+        factor *= infer_position_gain(row_position(metadata, rule, row), alpha, floor);
     }
     for (int i = lane; i < dim; i += WARP) {
         out[base + i] = x[base + i] * (scale ? scale[head * dim + i] : 1.0f) * factor;
@@ -599,7 +589,7 @@ __global__ void inkling_softcap(float* out, const float* x, int n, float cap) {
     await_predecessor();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        out[i] = tanhf(x[i] / cap) * cap;
+        out[i] = infer_softcap(x[i], cap);
     }
 }
 
@@ -668,10 +658,7 @@ __global__ void inkling_gated_update(
     await_predecessor();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        const float forgotten = tanhf(forget[i]) * x[i];
-        const float kept = x[i] - forgotten;
-        const float gained = tanhf(gain[i]) * message[i];
-        out[i] = kept + gained;
+        out[i] = infer_gated_update(x[i], message[i], forget[i], gain[i]);
     }
 }
 
@@ -684,11 +671,7 @@ __global__ void inkling_softcap_glu(
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const int64_t base = static_cast<int64_t>(i / run) * 2 * run + i % run;
-        const float gate = x[base];
-        const float up = x[base + run];
-        const float capped_gate = tanhf(gate / gate_cap) * gate_cap;
-        const float capped_up = tanhf(up / up_cap) * up_cap;
-        out[i] = capped_gate * sigmoid(gate) * capped_up;
+        out[i] = infer_softcap_glu(x[base], x[base + run], gate_cap, up_cap);
     }
 }
 
@@ -1104,7 +1087,7 @@ __global__ void inkling_sigmoid_route(
         return;
     }
     const bool live = e < experts;
-    const float score = live ? sigmoid(row[e]) : 0.0f;
+    const float score = live ? infer_sigmoid(row[e]) : 0.0f;
     const float mine = live ? score + bias[e] : -INFINITY;
     if (live) {
         chosen[e] = mine;

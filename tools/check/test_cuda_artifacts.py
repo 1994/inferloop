@@ -56,6 +56,19 @@ class ArtifactTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "byte-identical"):
                 kernels.verify(entry, generated)
 
+    def test_changed_included_header_rejected(self):
+        entry = self.entries["inkling-ops"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for path in entry["includes"]:
+                copy = Path(tmp) / path
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                copy.write_bytes((kernels.REPO / path).read_bytes() + b"\n")
+            with (
+                patch.object(kernels, "REPO", Path(tmp)),
+                self.assertRaisesRegex(ValueError, "regenerate the PTX"),
+            ):
+                kernels.verify(entry)
+
     def test_unregistered_ptx_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

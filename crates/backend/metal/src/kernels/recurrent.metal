@@ -9,7 +9,7 @@ kernel void conv(RECURRENT(ConvArgs), THREAD) {
   for(uint row=run.first_row;row<run.first_row+run.rows;row++) {
     float sum=x[row*p.channels+t]*weight(w,t*p.taps+p.taps-1,1,p.encodings);
     for(uint i=0;i<p.taps-1;i++) sum+=state[start+i]*weight(w,t*p.taps+i,1,p.encodings);
-    out[row*p.channels+t]=sil(sum);
+    out[row*p.channels+t]=infer_silu(sum);
     for(uint i=0;i+1<p.taps-1;i++) state[start+i]=state[start+i+1];
     if(p.taps>1) state[start+p.taps-2]=x[row*p.channels+t];
   }
@@ -39,7 +39,7 @@ kernel void delta(RECURRENT(DeltaArgs), GROUP) {
       key[i]=x[kstart+i]*kscale;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float beta=sig(w[row*p.value_heads+head]), a=v[row*p.value_heads+head]+weight(bias,head,4,p.encodings);
+    float beta=infer_sigmoid(w[row*p.value_heads+head]), a=v[row*p.value_heads+head]+weight(bias,head,4,p.encodings);
     float soft=a>20 ? a : log(1.0f+exp(a));
     float decay=exp(-exp(weight(z,head,3,p.encodings))*soft);
     if(d<p.value_dim) {

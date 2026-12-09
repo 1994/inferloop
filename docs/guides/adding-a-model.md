@@ -230,7 +230,7 @@ let quantized = QuantizedPackage::open_with(&registry, root, ModelId::ONE)?;
    cargo run -p infer-cli -- inspect-model --config path/to/config.json --index path/to/model.safetensors.index.json
    cargo run -p infer-cli -- inspect-package --package path/to/package
    ```
-4. **算子覆盖**：模型尽量只用已有的 `TensorOp`，这样第一天就能在所有后端上正确运行（组合优先，见[降低新模型接入成本](../plans/engineering/model-integration.md)）。确实需要新算子时，必须同时提供 CPU 参考（`crates/testing/cpu/reference-ops`）；还没实现它的后端要登记在 `tools/check/coverage.py` 的 `UNSUPPORTED` 里。`python3 tools/check/coverage.py` 会打印每个后端的覆盖数，并拒绝未登记的缺口。组合出的节点序列如果是热点，不要在后端 capture 里手写模式匹配，而是在 `infer_ir::FusedRun` 里加一种融合模式：它的语义就是被覆盖节点的组合，CPU 参考不用改，各后端通过 `FusedRun::at` 识别，有对应 kernel 就融合，没有就逐节点执行。
+4. **算子覆盖**：模型尽量只用已有的 `TensorOp`，这样第一天就能在所有后端上正确运行（组合优先，见[降低新模型接入成本](../plans/engineering/model-integration.md)）。确实需要新算子时，必须同时提供 CPU 参考（`crates/testing/cpu/reference-ops`）；还没实现它的后端要登记在 `tools/check/coverage.py` 的 `UNSUPPORTED` 里。`python3 tools/check/coverage.py` 会打印每个后端的覆盖数，并拒绝未登记的缺口。新算子的逐元素数学（激活、截断、门控之类）写进 `crates/backend/kernel-api/include/infer_math.h`，CUDA 和 Metal 的 kernel 都调用它，只各自写索引、归约和启动；CUDA kernel 引用它时要在 `tools/cuda/kernels.json` 的 `includes` 里登记，头文件改动后必须重新生成 PTX。组合出的节点序列如果是热点，不要在后端 capture 里手写模式匹配，而是在 `infer_ir::FusedRun` 里加一种融合模式：它的语义就是被覆盖节点的组合，CPU 参考不用改，各后端通过 `FusedRun::at` 识别，有对应 kernel 就融合，没有就逐节点执行。
 5. **门禁与真机验收**：
    - 运行 `make check-tools` 与 `make check-rust`（更新 `tools/check/test-inventory.json`）；
    - 按 [模型执行](model-execution.md) 与 [硬件与模型调优指南](tuning-new-hardware-and-models.md) 完成 Metal / CUDA 真机数值与性能验收。

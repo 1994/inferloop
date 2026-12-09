@@ -1,5 +1,6 @@
 // Compiled after the generated kernel ABI header (infer_abi.h), which declares the parameter
-// blocks, binding slots and encoding codes used below.
+// blocks, binding slots and encoding codes used below, and the shared element math
+// (infer_math.h).
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -42,16 +43,8 @@ inline float group_sum(float value, threadgroup float* partials, uint sg, uint l
   threadgroup_barrier(mem_flags::mem_threadgroup);
   return total;
 }
-inline float sig(float x) { return x>=0 ? 1.0f/(1.0f+exp(-x)) : exp(x)/(1.0f+exp(x)); }
-inline float sil(float x) { return x*sig(x); }
-inline float gelu_tanh(float x) {
-  if(x>20.0f) return x;
-  if(x<-20.0f) return 0.0f;
-  float inner=0.7978845608028654f*(x+0.044715f*x*x*x);
-  return 0.5f*x*(1.0f+tanh(inner));
-}
 inline float activate(uint function, float value) {
-  return function==INFER_UNARY_SILU ? sil(value)
-       : function==INFER_UNARY_GELU_TANH ? gelu_tanh(value)
-       : sig(value);
+  return function==INFER_UNARY_SILU ? infer_silu(value)
+       : function==INFER_UNARY_GELU_TANH ? infer_gelu_tanh(value)
+       : infer_sigmoid(value);
 }
