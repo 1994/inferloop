@@ -189,6 +189,11 @@ struct TicketWork {
     state: StateId,
     readout: infer_ir::OutputReadout,
 }
+/// Prefix snapshot queued during step encoding with its follower-attach pin intent.
+struct PendingPrefix {
+    cached: CachedPrefix,
+    coalesce_pin: bool,
+}
 pub struct MetalTicket {
     owner: Arc<()>,
     command: CommandBuffer,
@@ -198,7 +203,7 @@ pub struct MetalTicket {
     submitted: Instant,
     dispatches: usize,
     done: bool,
-    pending_cache: Vec<CachedPrefix>,
+    pending_cache: Vec<PendingPrefix>,
     device_timing: Option<DeviceTimingSample>,
 }
 pub struct MetalBackend {

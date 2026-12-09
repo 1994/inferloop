@@ -107,12 +107,20 @@ impl MetalBackend {
             });
         }
 
-        for cached in t.pending_cache.drain(..) {
-            self.kv.publish_prefix(cached)?;
-        }
+        self.publish_pending_prefixes(&mut t.pending_cache)?;
         t.tasks.clear();
         self.ticket_work = take(&mut t.tasks);
         Ok(Some(outputs))
+    }
+    fn publish_pending_prefixes(&mut self, pending: &mut Vec<super::PendingPrefix>) -> Result<()> {
+        for entry in pending.drain(..) {
+            if entry.coalesce_pin {
+                self.kv.publish_pinned_prefix(entry.cached)?;
+            } else {
+                self.kv.publish_prefix(entry.cached)?;
+            }
+        }
+        Ok(())
     }
     /// Records the completed command's GPU timing, and its timeline when the step was sampled.
     fn record_command(&mut self, t: &mut MetalTicket) -> Result<()> {

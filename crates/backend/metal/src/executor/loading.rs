@@ -21,6 +21,7 @@ use infer_models::{
     convert_float_bytes, load_weights,
 };
 use infer_state::blocks::BlockLease;
+use infer_state::cache::EvictionPolicy;
 use infer_state::{kv::KvCacheConfig, kv::KvPages};
 use metal::Buffer;
 use objc::rc::autoreleasepool;
@@ -395,7 +396,8 @@ impl MetalBackend {
             bytes_per_block: kv.block_bytes,
             prefix_bytes: config.prefix_cache_bytes,
             max_prefixes: MAX_PREFIX_ENTRIES,
-        })?;
+        })?
+        .with_eviction_policy(EvictionPolicy::ReuseAware);
         let dummy = gpu.zeros(1)?;
         let state_recipe = infer_ir::StateRecipe::compile(
             &model,
