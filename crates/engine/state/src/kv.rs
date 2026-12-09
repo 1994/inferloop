@@ -1,9 +1,17 @@
 //! Physical KV ownership and prefix lifecycle. Device buffers and GPU copies live in the backend.
-use crate::{blocks::BlockLease, blocks::BlockPool, cache::PrefixCache};
+use crate::{
+    blocks::BlockLease,
+    blocks::BlockPool,
+    cache::{EvictionPolicy, PrefixCache},
+};
 use infer_core::{Error, ErrorCode, Result};
 use infer_ir::{KvCacheInspection, PageGrowth};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 mod prefix;
+
+/// Maximum freshly published coalesced prefixes held pinned while waiting for followers to attach.
+/// Bounded FIFO rotation guarantees cancelled followers can never permanently leak cache pins.
+pub(super) const COALESCE_PIN_CAPACITY: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct KvCacheConfig {
@@ -34,6 +42,7 @@ pub struct KvPages<P: KvPrefix> {
     config: KvCacheConfig,
     pool: BlockPool,
     prefixes: PrefixCache<P>,
+    coalesce_pins: VecDeque<Vec<u32>>,
     allocation: Vec<BlockLease>,
 }
 impl<P: KvPrefix> KvPages<P> {
@@ -62,8 +71,20 @@ impl<P: KvPrefix> KvPages<P> {
             config,
             pool,
             prefixes,
+            coalesce_pins: VecDeque::with_capacity(COALESCE_PIN_CAPACITY),
             allocation,
         })
+    }
+    /// Configure the eviction policy applied to unpinned cached prefixes.
+    #[must_use]
+    pub fn with_eviction_policy(mut self, eviction: EvictionPolicy) -> Self {
+        self.prefixes = self.prefixes.with_eviction_policy(eviction);
+        self
+    }
+    /// Number of currently pinned prefix entries protected from cold eviction.
+    #[must_use]
+    pub fn pinned_prefix_count(&self) -> usize {
+        self.prefixes.pinned_count()
     }
     #[must_use]
     pub const fn capacity(&self) -> usize {
@@ -177,12 +198,18 @@ impl<P: KvPrefix> KvPages<P> {
             ));
         }
         while self.pool.free_blocks() < count {
-            let entry = self.prefixes.evict_oldest().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Capacity,
-                    "active KV owners exhaust physical pool",
-                )
-            })?;
+            let Some(entry) = self.prefixes.evict_oldest() else {
+                // If only bounded follower-attach pins remain and an active sequence needs
+                // physical blocks, release the oldest coalesce pin before returning Capacity.
+                let Some(oldest) = self.coalesce_pins.pop_front() else {
+                    return Err(Error::new(
+                        ErrorCode::Capacity,
+                        "active KV owners exhaust physical pool",
+                    ));
+                };
+                self.prefixes.unpin(&oldest);
+                continue;
+            };
             self.pool.release(entry.blocks())?;
         }
         Ok(())

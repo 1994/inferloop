@@ -130,3 +130,62 @@ fn invalid_prefix_and_budget_rejection_do_not_leak_cache_references() -> Result<
     manager.check_owners(once(pages.as_slice()))?;
     Ok(())
 }
+
+#[test]
+fn pinned_and_reuse_aware_kv_pages_protect_coalesced_prefixes_without_oom_deadlock() -> Result<()> {
+    use infer_state::cache::EvictionPolicy;
+    let mut manager = KvPages::new(KvCacheConfig {
+        namespace: b"metal-and-cuda-pages-v1".to_vec(),
+        block_size: 2,
+        blocks: 3,
+        bytes_per_block: 32,
+        prefix_bytes: 64,
+        max_prefixes: 2,
+    })?
+    .with_eviction_policy(EvictionPolicy::ReuseAware);
+    let shared_pages = manager.allocate(1)?;
+    let other_pages = manager.allocate(1)?;
+    let third_pages = manager.allocate(1)?;
+    // Publish a coalesced prefix with follower-attach pin protection.
+    assert!(manager.publish_pinned_prefix(Prefix {
+        tokens: vec![1, 2],
+        blocks: shared_pages.clone(),
+        bytes: 32,
+    })?);
+    assert_eq!(manager.pinned_prefix_count(), 1);
+    // Unrelated publishes evict each other without evicting the pinned coalesced prefix.
+    assert!(manager.publish_prefix(Prefix {
+        tokens: vec![3, 4],
+        blocks: other_pages.clone(),
+        bytes: 32,
+    })?);
+    assert!(manager.publish_prefix(Prefix {
+        tokens: vec![5, 6],
+        blocks: third_pages.clone(),
+        bytes: 32,
+    })?);
+    assert!(manager.contains_prefix(&[1, 2]));
+    // First follower attachment automatically releases the coalesce pin.
+    let attached = manager
+        .attach_prefix(&[1, 2, 9], 2)?
+        .ok_or_else(|| infer_core::Error::invariant("pinned prefix must survive"))?;
+    assert_eq!(manager.pinned_prefix_count(), 0);
+    manager.release(attached.blocks())?;
+    manager.release(&shared_pages)?;
+    manager.release(&other_pages)?;
+    manager.release(&third_pages)?;
+    // Even if a freshly pinned prefix is the only resident entry, physical reclamation releases
+    // its coalesce pin before returning Capacity so active sequences never deadlock on small pools.
+    let single = manager.allocate(1)?;
+    assert!(manager.publish_pinned_prefix(Prefix {
+        tokens: vec![7, 8],
+        blocks: single.clone(),
+        bytes: 32,
+    })?);
+    manager.release(&single)?;
+    manager.reclaim(3)?;
+    assert_eq!(manager.free_blocks(), 3);
+    assert_eq!(manager.prefix_count(), 0);
+    manager.check_owners(empty())?;
+    Ok(())
+}

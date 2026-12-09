@@ -36,6 +36,7 @@ pub fn suite<B: BackendProvider>(
     check_prefix_bounds(backend)?;
     check_checkpoint_contract(backend)?;
     check_state_and_execution_cycle(backend, program)?;
+    check_prefix_publish_and_non_speculative_cycle(backend, program)?;
     Ok(())
 }
 
@@ -164,6 +165,63 @@ fn check_state_and_execution_cycle<B: BackendProvider>(
     Ok(())
 }
 
+fn check_prefix_publish_and_non_speculative_cycle<B: BackendProvider>(
+    backend: &mut B,
+    program: &ExecutionProgram,
+) -> Result<()> {
+    let state = StateId::new(TEST_STATE_ID)?;
+    let reservation = StateReservation::new(CONFORMANCE_CAPACITY);
+    backend.reserve_state(state, reservation)?;
+
+    // Explicit `publish_prefix: true` with `sampling: None` (constrained/non-speculative path)
+    // must commit cleanly without panicking, leaking state, or violating prefix query bounds.
+    let prefill = run_task_step(
+        backend,
+        program,
+        StepId::new(3)?,
+        ExecutionRole::Prefill,
+        state,
+        vec![1_u32, 2, 1, 2].into(),
+        4,
+        true,
+    )?;
+    recycle_all(backend, state, prefill)?;
+
+    let decode = run_task_step(
+        backend,
+        program,
+        StepId::new(4)?,
+        ExecutionRole::Decode,
+        state,
+        ExecutionInput::Decode {
+            token: 3,
+            position: 4,
+        },
+        1,
+        false,
+    )?;
+    recycle_all(backend, state, decode)?;
+
+    if backend.reusable_prefix(&[1, 2, 1, 2], 3) > 3 {
+        return Err(Error::invariant(
+            "reusable_prefix exceeded maximum after publish_prefix step",
+        ));
+    }
+    backend.finish_state(state, FinishedState::PublishPrefix)?;
+
+    // A fresh state probing the published prefix must remain within requested bounds and clean up.
+    let follower = StateId::new(TEST_STATE_ID + 1)?;
+    backend.reserve_state(follower, reservation)?;
+    let matched = backend.reuse_prefix(follower, &[1, 2, 1, 2, 3], 4)?;
+    if matched > 4 {
+        return Err(Error::invariant(
+            "reuse_prefix exceeded caller-supplied maximum",
+        ));
+    }
+    backend.finish_state(follower, FinishedState::Release)?;
+    Ok(())
+}
+
 fn run_step<B: BackendProvider>(
     backend: &mut B,
     program: &ExecutionProgram,
@@ -172,6 +230,32 @@ fn run_step<B: BackendProvider>(
     state: StateId,
     tokens: ExecutionInput,
     token_count: usize,
+) -> Result<Vec<TaskOutput>> {
+    run_task_step(
+        backend,
+        program,
+        step_id,
+        role,
+        state,
+        tokens,
+        token_count,
+        false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal conformance helper forwarding one ExecutionTask specification"
+)]
+fn run_task_step<B: BackendProvider>(
+    backend: &mut B,
+    program: &ExecutionProgram,
+    step_id: StepId,
+    role: ExecutionRole,
+    state: StateId,
+    tokens: ExecutionInput,
+    token_count: usize,
+    publish_prefix: bool,
 ) -> Result<Vec<TaskOutput>> {
     let step = StepPlan {
         id: step_id,
@@ -194,7 +278,7 @@ fn run_step<B: BackendProvider>(
         tokens,
         sampling: None,
         plain_greedy: false,
-        publish_prefix: false,
+        publish_prefix,
         media: None,
     }];
     let mut ticket = backend.submit(program, &step, tasks)?;

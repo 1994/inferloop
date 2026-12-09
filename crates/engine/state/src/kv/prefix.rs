@@ -1,5 +1,5 @@
 //! Page-backed adapter for the common prefix publication/reuse lifecycle.
-use super::{KvPages, KvPrefix};
+use super::{COALESCE_PIN_CAPACITY, KvPages, KvPrefix};
 use crate::{
     blocks::BlockPool,
     cache::{PrefixReuse, PrefixSnapshot},
@@ -32,14 +32,25 @@ impl<P: KvPrefix> KvPages<P> {
         maximum: usize,
         compatible: impl Fn(&P) -> bool,
     ) -> Result<Option<P>> {
-        self.prefixes.reuse(
+        let attached = self.prefixes.reuse(
             tokens,
             maximum,
             &mut PageReuse {
                 pool: &mut self.pool,
                 compatible,
             },
-        )
+        )?;
+        if let Some(prefix) = &attached
+            && !self.coalesce_pins.is_empty()
+            && let Some(pos) = self
+                .coalesce_pins
+                .iter()
+                .position(|pinned| pinned.as_slice() == prefix.tokens())
+            && let Some(released) = self.coalesce_pins.remove(pos)
+        {
+            self.prefixes.unpin(&released);
+        }
+        Ok(attached)
     }
     /// Acquire active ownership before returning a cached prefix to a sequence.
     /// # Errors
@@ -82,6 +93,43 @@ impl<P: KvPrefix> KvPages<P> {
             self.pool.release(entry.blocks())?;
         }
         Ok(true)
+    }
+    /// Publish a freshly coalesced prefix and protect it with a bounded follower-attach pin that
+    /// automatically releases on first attachment or FIFO ring displacement.
+    /// # Errors
+    /// Returns invalid-prefix or ownership errors. A prefix exceeding the cache budget is declined.
+    pub fn publish_pinned_prefix(&mut self, prefix: P) -> Result<bool> {
+        let already_pinned = self
+            .coalesce_pins
+            .iter()
+            .any(|pinned| pinned.as_slice() == prefix.tokens());
+        if !already_pinned
+            && self.coalesce_pins.len() >= COALESCE_PIN_CAPACITY
+            && let Some(oldest) = self.coalesce_pins.pop_front()
+        {
+            self.prefixes.unpin(&oldest);
+        }
+        let tokens = if already_pinned {
+            None
+        } else {
+            Some(prefix.tokens().to_vec())
+        };
+        let published = self.publish_prefix(prefix)?;
+        if published
+            && let Some(tokens) = tokens
+            && self.prefixes.pin(&tokens)
+        {
+            self.coalesce_pins.push_back(tokens);
+        }
+        Ok(published)
+    }
+    /// Pin an exact cached prefix so cold eviction skips it.
+    pub fn pin_prefix(&mut self, tokens: &[u32]) -> bool {
+        self.prefixes.pin(tokens)
+    }
+    /// Release one explicit pin on an exact cached prefix.
+    pub fn unpin_prefix(&mut self, tokens: &[u32]) -> bool {
+        self.prefixes.unpin(tokens)
     }
 }
 

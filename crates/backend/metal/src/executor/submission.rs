@@ -1,5 +1,5 @@
 use super::pass::PassRun;
-use super::{CachedPrefix, MetalBackend};
+use super::{MetalBackend, PendingPrefix};
 use crate::constants::MAX_DECODE_BATCH;
 use crate::constants::MAX_PREFIX_ENTRIES;
 use infer_core::{Error, Result, StateId};
@@ -13,7 +13,7 @@ pub(super) struct EncodingUndo {
 pub(super) struct EncodedBatch {
     pub starts: Vec<usize>,
     pub dispatches: usize,
-    pub pending_cache: Vec<CachedPrefix>,
+    pub pending_cache: Vec<PendingPrefix>,
 }
 impl MetalBackend {
     pub(super) fn begin_encoding(&mut self, tasks: &[ExecutionTask]) -> Result<EncodingUndo> {
@@ -168,7 +168,10 @@ impl MetalBackend {
             )?
         {
             pending.bytes += cached.bytes;
-            pending.entries.push(cached);
+            pending.entries.push(PendingPrefix {
+                cached,
+                coalesce_pin: task.publish_prefix && end == task.tokens.len(),
+            });
         }
         Ok(())
     }
@@ -177,7 +180,7 @@ impl MetalBackend {
 /// Prefix snapshots one step publishes, within the cache's byte budget.
 #[derive(Default)]
 struct PendingCache {
-    entries: Vec<CachedPrefix>,
+    entries: Vec<PendingPrefix>,
     bytes: u64,
 }
 

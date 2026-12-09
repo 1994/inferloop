@@ -40,6 +40,7 @@ use infer_cuda_kernels::runtime::{Staging, Transfers};
 use infer_ir::KvCacheInspection;
 use infer_ir::{DataflowGraph, StateKind, TensorStorage};
 use infer_state::blocks::BlockLease;
+use infer_state::cache::EvictionPolicy;
 use infer_state::kv::{KvCacheConfig, KvPages, KvPrefix};
 #[cfg(test)]
 use std::cell::Cell;
@@ -1456,7 +1457,8 @@ impl SlotPool {
             // Every page may hold a cached prefix; allocation reclaims them before refusing.
             prefix_bytes: bytes_per_block.saturating_mul(blocks as u64),
             max_prefixes: blocks,
-        })?;
+        })?
+        .with_eviction_policy(EvictionPolicy::ReuseAware);
         Ok(Some(Paging {
             shared,
             shared_sparse,
