@@ -560,6 +560,7 @@ impl Recipe<'_> {
                 sinks: true,
                 bidirectional: false,
                 scale: None,
+                sparse: None,
             },
             vec![q, k, v, relative, bank, sinks],
             &[query_width],

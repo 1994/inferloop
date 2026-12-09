@@ -189,13 +189,23 @@ impl StateTensor {
         (self.len() * self.profile().element_bytes()) as u64
     }
 
-    /// The tensor as F32, which every state but a gated-delta one is.
+    /// The tensor as F32, which every state but a gated-delta or sparse-index one is.
     /// # Errors
-    /// Rejects a BF16 state, which only the recurrence kernels read.
+    /// Rejects a BF16 state.
     pub fn f32(&self) -> Result<&Shaped<f32>> {
         match self {
             Self::F32(tensor) => Ok(tensor),
             Self::Bf16(_) => Err(Error::invariant("an F32 state is stored in BF16")),
+        }
+    }
+
+    /// The tensor as BF16, used by BF16 gated-delta and sparse-index key pools.
+    /// # Errors
+    /// Rejects an F32 state.
+    pub fn bf16(&self) -> Result<&Shaped<bf16>> {
+        match self {
+            Self::Bf16(tensor) => Ok(tensor),
+            Self::F32(_) => Err(Error::invariant("a BF16 state is stored in F32")),
         }
     }
 

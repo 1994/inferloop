@@ -218,6 +218,7 @@ impl Recipe<'_> {
                 sliding_window,
                 output_gate,
                 qk_norm,
+                sparse_indexer,
             } => self.b.attention(
                 input,
                 prefix,
@@ -230,6 +231,7 @@ impl Recipe<'_> {
                     sliding_window,
                     output_gate,
                     qk_norm,
+                    sparse_indexer,
                 },
             ),
             Mixer::LinearAttention {

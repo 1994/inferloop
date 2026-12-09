@@ -1,7 +1,71 @@
 //! Kernel contract for multi-stream hyper-connection decoder operators.
-use crate::contract::buffer::Buffer;
+use crate::contract::attention::KvCache;
+use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
+
+/// Fixed ring-buffer slots retained for raw sparse-indexer keys (covers incomplete tail + max
+/// speculative verify width without aliasing during rollback).
+pub const QSA_RAW_RING_SLOTS: usize = 32;
+/// Maximum indexer head width supported by the `qsa_*` CUDA kernels.
+pub const QSA_MAX_IDX_DIM: usize = 256;
+/// Maximum top-k complete blocks supported by `qsa_score_topk` shared-memory bitonic merge.
+pub const QSA_MAX_TOP_BLOCKS: usize = 512;
+/// Maximum attention head width supported by `qsa_attend_*` warp-per-head registers.
+pub const QSA_MAX_HEAD_DIM: usize = 256;
+
+/// Geometry and numeric contract for one block-pooled sparse attention step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SparseAttentionPlan {
+    /// Row-position metadata rule: `0` for per-lane decode/verify, `1` for contiguous prefill.
+    pub rule: usize,
+    /// Query lanes in this capture.
+    pub rows: usize,
+    /// Main attention query heads.
+    pub query_heads: usize,
+    /// Main attention KV heads.
+    pub kv_heads: usize,
+    /// Main attention head dimension (`<= QSA_MAX_HEAD_DIM`).
+    pub head_dim: usize,
+    /// Optional sliding window (`0` = full causal).
+    pub window: usize,
+    /// Attention score scale (`1 / sqrt(head_dim)` or explicit).
+    pub attn_scale: f32,
+    /// KV page token count (must be divisible by `compress_ratio`).
+    pub kv_block: usize,
+    /// Indexer query heads.
+    pub idx_heads: usize,
+    /// Indexer head dimension (`<= QSA_MAX_IDX_DIM`).
+    pub idx_dim: usize,
+    /// Consecutive tokens pooled into one index block.
+    pub compress_ratio: usize,
+    /// Top-scoring complete blocks selected (`budget / compress_ratio`, `<= QSA_MAX_TOP_BLOCKS`).
+    pub top_blocks: usize,
+    /// Rotary prefix dimension applied to pooled indexer keys.
+    pub rotary_dim: usize,
+    /// Rotary frequency base applied to pooled indexer keys.
+    pub rope_theta: f32,
+    /// `RMSNorm` epsilon applied to pooled indexer keys.
+    pub norm_eps: f32,
+    /// Additive `RMSNorm` weight offset (`1.0` zero-centered, `0.0` pre-folded).
+    pub norm_offset: f32,
+}
+
+/// Device buffers bound to one block-pooled sparse attention step.
+pub struct SparseAttentionBuffers<'a> {
+    pub out: Buffer<'a, f32>,
+    pub query: Buffer<'a, f32>,
+    pub cache: KvCache<'a>,
+    pub q_idx: Buffer<'a, f32>,
+    pub k_idx_raw: Buffer<'a, f32>,
+    pub k_norm_weight: Buffer<'a, f32>,
+    pub k_raw_ring: Buffer<'a, f32>,
+    pub k_pool: Buffer<'a, Bf16>,
+    pub selected_blocks: Buffer<'a, i32>,
+    pub selected_counts: Buffer<'a, i32>,
+    pub metadata: Buffer<'a, i32>,
+    pub table: Buffer<'a, i32>,
+}
 
 /// Common `[rows, streams, width]` geometry for multi-stream residual launches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +265,20 @@ pub trait HyperConnectionOps: Send + Sync {
             recording, out, residual, moe_out, shexp_out, shexp_gate, inject, shape,
         );
         Err(unsupported("HyperConnectionOps::gated_add_scatter"))
+    }
+
+    /// Block-pooled sparse causal attention: update indexer K-pool, score & select top blocks,
+    /// and attend over selected blocks plus the incomplete trailing tokens.
+    /// # Errors
+    /// Fails when buffer extents or geometry invariants are invalid or the launch is rejected.
+    fn sparse_attention(
+        &self,
+        recording: &Recording<'_>,
+        plan: SparseAttentionPlan,
+        buffers: SparseAttentionBuffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("HyperConnectionOps::sparse_attention"))
     }
 }
 

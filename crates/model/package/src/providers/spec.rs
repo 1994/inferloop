@@ -35,7 +35,10 @@ pub fn derive_decoder_state(mixers: &[Mixer]) -> Result<Vec<StateRequirement>> {
     for (layer, mixer) in mixers.iter().enumerate() {
         match *mixer {
             Mixer::Attention {
-                kv_heads, head_dim, ..
+                kv_heads,
+                head_dim,
+                sparse_indexer,
+                ..
             } => {
                 let elements = kv_heads
                     .checked_mul(head_dim)
@@ -48,6 +51,17 @@ pub fn derive_decoder_state(mixers: &[Mixer]) -> Result<Vec<StateRequirement>> {
                     elements,
                     per_token: true,
                 });
+                if let Some(indexer) = sparse_indexer {
+                    indexer.validate()?;
+                    let pooled_per_token = indexer.head_dim / indexer.compress_ratio;
+                    state.push(StateRequirement {
+                        layer,
+                        kind: StateKind::SparseIndex,
+                        dtype: DType::Bf16,
+                        elements: pooled_per_token.max(1),
+                        per_token: true,
+                    });
+                }
             }
             Mixer::LinearAttention {
                 key_heads,

@@ -1,0 +1,403 @@
+use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
+use crate::device::CudaDevice;
+use crate::resident::buffers::{buffer, kv_cache};
+use crate::resident::narrow_kv::{KvLayout, KvState, NarrowState};
+use crate::resident::shaped::{Shaped, StateTensor};
+use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::{
+    AppendBuffers, KvCache, PrefillAppendPlan, QSA_RAW_RING_SLOTS, SparseAttentionBuffers,
+    SparseAttentionPlan,
+};
+use infer_cuda_kernels::runtime::{Allocation, bf16};
+use infer_ir::{SparseAttention, TensorOp};
+use infer_reference_ops::{SparseIndexReference, reference_sparse_attention};
+use infer_state::physical::{PagedRows, PhysicalTensor};
+
+const QUERY_HEADS: usize = 8;
+const KV_HEADS: usize = 2;
+const HEAD_DIM: usize = 64;
+const Q_ROW_ELEMS: usize = QUERY_HEADS * HEAD_DIM;
+const IDX_HEADS: usize = 4;
+const IDX_DIM: usize = 32;
+const COMPRESS_RATIO: usize = 4;
+const BUDGET: usize = 16;
+const TOP_BLOCKS: usize = BUDGET / COMPRESS_RATIO;
+const ROTARY_DIM: usize = 16;
+const ROPE_THETA: f32 = 10_000.0;
+const NORM_EPS: f32 = 1e-6;
+const NORM_OFFSET: f32 = 1.0;
+const PREFILL_LEN: usize = 32;
+const DECODE_STEPS: usize = 6;
+const TOTAL_STEPS: usize = PREFILL_LEN + DECODE_STEPS;
+const CAPACITY: usize = 128;
+const MAX_ABS_ERR_F32: f32 = 1e-4;
+const MAX_ABS_ERR_F16: f32 = 2e-3;
+/// Half-ULP E4M3 rounding bound at magnitude ~1.5 (3 mantissa bits => 6.25% max relative step).
+const MAX_ABS_ERR_FP8: f32 = 0.10;
+
+#[derive(Clone, Copy, Debug)]
+enum KvMode {
+    F32,
+    F16,
+    Fp8,
+}
+
+fn synth(len: usize, seed: usize) -> Vec<f32> {
+    (0..len)
+        .map(|i| {
+            let bucket =
+                u16::try_from((i.wrapping_mul(31).wrapping_add(seed.wrapping_mul(97))) % 199)
+                    .unwrap_or(0);
+            (f32::from(bucket) - 99.0) * 0.015
+        })
+        .collect()
+}
+
+fn sparse_op() -> TensorOp {
+    TensorOp::Attention {
+        query_heads: QUERY_HEADS,
+        kv_heads: KV_HEADS,
+        head_dim: HEAD_DIM,
+        window: None,
+        bias: None,
+        sinks: false,
+        bidirectional: false,
+        scale: None,
+        sparse: Some(SparseAttention {
+            query_heads: IDX_HEADS,
+            kv_heads: 1,
+            head_dim: IDX_DIM,
+            compress_ratio: COMPRESS_RATIO,
+            budget: BUDGET,
+            rotary_dim: ROTARY_DIM,
+            rope_theta: f64::from(ROPE_THETA),
+            norm_epsilon: NORM_EPS,
+            norm_offset: NORM_OFFSET,
+        }),
+    }
+}
+
+struct SequenceInputs {
+    q: Vec<Vec<f32>>,
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    q_idx: Vec<Vec<f32>>,
+    k_raw: Vec<Vec<f32>>,
+    k_norm_weight: Vec<f32>,
+}
+
+impl SequenceInputs {
+    fn build() -> Self {
+        let mut q = Vec::with_capacity(TOTAL_STEPS);
+        let mut k = Vec::with_capacity(TOTAL_STEPS);
+        let mut v = Vec::with_capacity(TOTAL_STEPS);
+        let mut q_idx = Vec::with_capacity(TOTAL_STEPS);
+        let mut k_raw = Vec::with_capacity(TOTAL_STEPS);
+        for t in 0..TOTAL_STEPS {
+            q.push(synth(Q_ROW_ELEMS, 100 + t));
+            k.push(synth(KV_HEADS * HEAD_DIM, 200 + t));
+            v.push(synth(KV_HEADS * HEAD_DIM, 300 + t));
+            let mut qi = synth(IDX_HEADS * IDX_DIM, 400 + t);
+            let mut kr = synth(IDX_DIM, 500 + t);
+            let block = t / COMPRESS_RATIO;
+            if block == 1 || block == 5 {
+                kr.fill(0.8);
+            }
+            if t >= BUDGET {
+                qi.fill(0.5);
+            }
+            q_idx.push(qi);
+            k_raw.push(kr);
+        }
+        Self {
+            q,
+            k,
+            v,
+            q_idx,
+            k_raw,
+            k_norm_weight: synth(IDX_DIM, 777),
+        }
+    }
+
+    fn cpu_reference(&self) -> Result<Vec<Vec<f32>>> {
+        let op = sparse_op();
+        let mut kv_state = PhysicalTensor::Kv {
+            keys: PagedRows::new(KV_HEADS * HEAD_DIM, KV_BLOCK_TOKENS, CAPACITY)?,
+            values: PagedRows::new(KV_HEADS * HEAD_DIM, KV_BLOCK_TOKENS, CAPACITY)?,
+        };
+        let mut idx_state = SparseIndexReference::default();
+        let mut outputs = Vec::with_capacity(TOTAL_STEPS);
+        for t in 0..TOTAL_STEPS {
+            let inputs: [&[f32]; 6] = [
+                &self.q[t],
+                &self.k[t],
+                &self.v[t],
+                &self.q_idx[t],
+                &self.k_raw[t],
+                &self.k_norm_weight,
+            ];
+            let mut out =
+                reference_sparse_attention(&op, &inputs, &mut kv_state, &mut idx_state, t)?;
+            outputs.push(out.remove(0));
+        }
+        Ok(outputs)
+    }
+}
+
+fn concat_rows(rows: &[Vec<f32>]) -> Vec<f32> {
+    rows.iter().flat_map(|r| r.iter().copied()).collect()
+}
+
+fn plan_for(rule: usize, rows: usize) -> SparseAttentionPlan {
+    SparseAttentionPlan {
+        rule,
+        rows,
+        query_heads: QUERY_HEADS,
+        kv_heads: KV_HEADS,
+        head_dim: HEAD_DIM,
+        window: 0,
+        attn_scale: 1.0 / f32::from(u16::try_from(HEAD_DIM).unwrap_or(1)).sqrt(),
+        kv_block: KV_BLOCK_TOKENS,
+        idx_heads: IDX_HEADS,
+        idx_dim: IDX_DIM,
+        compress_ratio: COMPRESS_RATIO,
+        top_blocks: TOP_BLOCKS,
+        rotary_dim: ROTARY_DIM,
+        rope_theta: ROPE_THETA,
+        norm_eps: NORM_EPS,
+        norm_offset: NORM_OFFSET,
+    }
+}
+
+fn upload_f32(device: &CudaDevice, dst: &Allocation<f32>, data: &[f32]) -> Result<()> {
+    let src = device.runtime().upload(data.to_vec())?;
+    device.copy_d2d_at(dst, &src, 0, 0, data.len())
+}
+
+fn upload_i32(device: &CudaDevice, dst: &Allocation<i32>, data: &[i32]) -> Result<()> {
+    let src = device.runtime().upload(data.to_vec())?;
+    device.copy_d2d_at(dst, &src, 0, 0, data.len())
+}
+
+struct GpuFixture {
+    table: Allocation<i32>,
+    k_raw_ring: Allocation<f32>,
+    k_pool: Allocation<bf16>,
+    k_norm_weight: Allocation<f32>,
+    selected_blocks: Allocation<i32>,
+    selected_counts: Allocation<i32>,
+    f32_keys: StateTensor,
+    f32_values: StateTensor,
+    narrow_kv: Option<NarrowState>,
+    kv_scales: [f32; 2],
+}
+
+impl GpuFixture {
+    fn new(device: &CudaDevice, k_norm_weight: &[f32], mode: KvMode) -> Result<Self> {
+        let runtime = device.runtime();
+        let blocks_per_page = KV_BLOCK_TOKENS / COMPRESS_RATIO;
+        let total_pages = CAPACITY / KV_BLOCK_TOKENS;
+        let layout = KvLayout {
+            heads: KV_HEADS,
+            rows: CAPACITY,
+            dim: HEAD_DIM,
+        };
+        let (narrow_kv, kv_scales) = match mode {
+            KvMode::F32 => (None, [1.0_f32, 1.0]),
+            KvMode::F16 => (
+                Some(NarrowState::F16(KvState::zeros(device, layout)?)),
+                [1.0, 1.0],
+            ),
+            KvMode::Fp8 => (
+                Some(NarrowState::Fp8(KvState::zeros(device, layout)?)),
+                [1.5 / 448.0, 1.5 / 448.0],
+            ),
+        };
+        Ok(Self {
+            // Non-identity page permutation verifies paged addressing for both KV and k_pool.
+            table: runtime.upload(vec![3_i32, 1, 0, 2])?,
+            k_raw_ring: runtime.zeros(QSA_RAW_RING_SLOTS * IDX_DIM)?,
+            k_pool: runtime.zeros(total_pages * blocks_per_page * IDX_DIM)?,
+            k_norm_weight: runtime.upload(k_norm_weight.to_vec())?,
+            selected_blocks: runtime.zeros(PREFILL_LEN * TOP_BLOCKS)?,
+            selected_counts: runtime.zeros(PREFILL_LEN)?,
+            f32_keys: StateTensor::F32(Shaped::zeros(device, vec![KV_HEADS, CAPACITY, HEAD_DIM])?),
+            f32_values: StateTensor::F32(Shaped::zeros(
+                device,
+                vec![KV_HEADS, CAPACITY, HEAD_DIM],
+            )?),
+            narrow_kv,
+            kv_scales,
+        })
+    }
+
+    fn cache(&self) -> Result<KvCache<'_>> {
+        self.narrow_kv.as_ref().map_or_else(
+            || {
+                kv_cache(
+                    (&self.f32_keys, &self.f32_values),
+                    KV_HEADS,
+                    HEAD_DIM,
+                    [1.0, 1.0],
+                )
+            },
+            |narrow| Ok(narrow.cache(self.kv_scales)),
+        )
+    }
+}
+
+fn run_prefill(
+    device: &CudaDevice,
+    fixture: &GpuFixture,
+    inputs: &SequenceInputs,
+) -> Result<Vec<Vec<f32>>> {
+    let runtime = device.runtime();
+    let kernels = device.kernels();
+    let q: Allocation<f32> = runtime.upload(concat_rows(&inputs.q[..PREFILL_LEN]))?;
+    let k: Allocation<f32> = runtime.upload(concat_rows(&inputs.k[..PREFILL_LEN]))?;
+    let v: Allocation<f32> = runtime.upload(concat_rows(&inputs.v[..PREFILL_LEN]))?;
+    let qi: Allocation<f32> = runtime.upload(concat_rows(&inputs.q_idx[..PREFILL_LEN]))?;
+    let kr: Allocation<f32> = runtime.upload(concat_rows(&inputs.k_raw[..PREFILL_LEN]))?;
+    let out: Allocation<f32> = runtime.zeros(PREFILL_LEN * Q_ROW_ELEMS)?;
+    let prefill_i32 = i32::try_from(PREFILL_LEN).map_err(|_| Error::invalid("prefill len"))?;
+    let meta: Allocation<i32> = runtime.upload(vec![0_i32, prefill_i32, 0, 0])?;
+
+    let graph = device.tile().capture(|scope| {
+        let cache = fixture.cache()?;
+        kernels.attention.append_prefill(
+            scope,
+            PrefillAppendPlan {
+                lanes: PREFILL_LEN,
+                rows: CAPACITY,
+                block: KV_BLOCK_TOKENS,
+            },
+            AppendBuffers {
+                cache,
+                keys: buffer(&k)?,
+                values: buffer(&v)?,
+                metadata: buffer(&meta)?,
+                table: buffer(&fixture.table)?,
+            },
+        )?;
+        kernels.hyper_connection.sparse_attention(
+            scope,
+            plan_for(1, PREFILL_LEN),
+            SparseAttentionBuffers {
+                out: buffer(&out)?,
+                query: buffer(&q)?,
+                cache,
+                q_idx: buffer(&qi)?,
+                k_idx_raw: buffer(&kr)?,
+                k_norm_weight: buffer(&fixture.k_norm_weight)?,
+                k_raw_ring: buffer(&fixture.k_raw_ring)?,
+                k_pool: buffer(&fixture.k_pool)?,
+                selected_blocks: buffer(&fixture.selected_blocks)?,
+                selected_counts: buffer(&fixture.selected_counts)?,
+                metadata: buffer(&meta)?,
+                table: buffer(&fixture.table)?,
+            },
+        )
+    })?;
+    device.tile().sync(graph.launch())?;
+    let host = runtime.read(&out)?;
+    Ok(host
+        .as_chunks::<Q_ROW_ELEMS>()
+        .0
+        .iter()
+        .map(|row| row.to_vec())
+        .collect())
+}
+
+fn run_decode(
+    device: &CudaDevice,
+    fixture: &GpuFixture,
+    inputs: &SequenceInputs,
+) -> Result<Vec<Vec<f32>>> {
+    let runtime = device.runtime();
+    let kernels = device.kernels();
+    let dec_q: Allocation<f32> = runtime.zeros(Q_ROW_ELEMS)?;
+    let dec_k: Allocation<f32> = runtime.zeros(KV_HEADS * HEAD_DIM)?;
+    let dec_v: Allocation<f32> = runtime.zeros(KV_HEADS * HEAD_DIM)?;
+    let dec_qi: Allocation<f32> = runtime.zeros(IDX_HEADS * IDX_DIM)?;
+    let dec_kr: Allocation<f32> = runtime.zeros(IDX_DIM)?;
+    let dec_out: Allocation<f32> = runtime.zeros(Q_ROW_ELEMS)?;
+    let dec_meta: Allocation<i32> = runtime.zeros(METADATA_FIELDS)?;
+
+    let graph = device.tile().capture(|scope| {
+        let cache = fixture.cache()?;
+        kernels.attention.append(
+            scope,
+            AppendBuffers {
+                cache,
+                keys: buffer(&dec_k)?,
+                values: buffer(&dec_v)?,
+                metadata: buffer(&dec_meta)?,
+                table: buffer(&fixture.table)?,
+            },
+        )?;
+        kernels.hyper_connection.sparse_attention(
+            scope,
+            plan_for(0, 1),
+            SparseAttentionBuffers {
+                out: buffer(&dec_out)?,
+                query: buffer(&dec_q)?,
+                cache,
+                q_idx: buffer(&dec_qi)?,
+                k_idx_raw: buffer(&dec_kr)?,
+                k_norm_weight: buffer(&fixture.k_norm_weight)?,
+                k_raw_ring: buffer(&fixture.k_raw_ring)?,
+                k_pool: buffer(&fixture.k_pool)?,
+                selected_blocks: buffer(&fixture.selected_blocks)?,
+                selected_counts: buffer(&fixture.selected_counts)?,
+                metadata: buffer(&dec_meta)?,
+                table: buffer(&fixture.table)?,
+            },
+        )
+    })?;
+    let mut outputs = Vec::with_capacity(DECODE_STEPS);
+    for step in PREFILL_LEN..TOTAL_STEPS {
+        let step_i32 = i32::try_from(step).map_err(|_| Error::invalid("step overflow"))?;
+        upload_f32(device, &dec_q, &inputs.q[step])?;
+        upload_f32(device, &dec_k, &inputs.k[step])?;
+        upload_f32(device, &dec_v, &inputs.v[step])?;
+        upload_f32(device, &dec_qi, &inputs.q_idx[step])?;
+        upload_f32(device, &dec_kr, &inputs.k_raw[step])?;
+        upload_i32(device, &dec_meta, &[0_i32, 0, step_i32, 0])?;
+        device.tile().sync(graph.launch())?;
+        outputs.push(runtime.read(&dec_out)?);
+    }
+    Ok(outputs)
+}
+
+#[test]
+#[ignore = "requires CUDA device"]
+fn cuda_sparse_attention_matches_scalar_reference_across_prefill_decode_and_paging() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let inputs = SequenceInputs::build();
+    let expected = inputs.cpu_reference()?;
+    for (mode, tol) in [
+        (KvMode::F32, MAX_ABS_ERR_F32),
+        (KvMode::F16, MAX_ABS_ERR_F16),
+        (KvMode::Fp8, MAX_ABS_ERR_FP8),
+    ] {
+        let fixture = GpuFixture::new(&device, &inputs.k_norm_weight, mode)?;
+        let mut actual = run_prefill(&device, &fixture, &inputs)?;
+        actual.extend(run_decode(&device, &fixture, &inputs)?);
+        assert_eq!(actual.len(), expected.len());
+        let mut worst = 0.0_f32;
+        for (step, (got, want)) in actual.iter().zip(&expected).enumerate() {
+            for (idx, (&g, &w)) in got.iter().zip(want).enumerate() {
+                assert!(g.is_finite(), "non-finite output at step {step}, idx {idx}");
+                let err = (g - w).abs();
+                worst = worst.max(err);
+                assert!(
+                    err <= tol,
+                    "mode={mode:?} step={step} idx={idx}: got {g}, want {w} (err {err} > {tol})"
+                );
+            }
+        }
+        eprintln!("QSA GPU vs CPU scalar reference (mode={mode:?}): worst_abs_err={worst:.6}");
+    }
+    Ok(())
+}

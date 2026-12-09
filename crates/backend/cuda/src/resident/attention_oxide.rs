@@ -67,6 +67,7 @@ impl Support {
                         query_heads: HEADS,
                         kv_heads: KV_HEADS,
                         head_dim: DIM,
+                        sparse: None,
                         ..
                     }
                 )

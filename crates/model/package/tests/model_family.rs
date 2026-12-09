@@ -41,6 +41,7 @@ fn causal_spec_derives_hybrid_backbone_and_layer_states() -> Result<()> {
             sliding_window: None,
             output_gate: false,
             qk_norm: true,
+            sparse_indexer: None,
         },
         Mixer::LinearAttention {
             key_heads: 2,
@@ -123,6 +124,7 @@ fn model_spec_rejects_missing_heads_and_invalid_modality_encoder() {
         sliding_window: None,
         output_gate: false,
         qk_norm: false,
+        sparse_indexer: None,
     }]);
     assert!(
         ModelSpec::causal(ModelId::ONE, geometry.clone())
@@ -172,6 +174,7 @@ fn bidirectional_spec_enforces_encoder_contract_and_ple_vision_modality() -> Res
         sliding_window: Some(128),
         output_gate: false,
         qk_norm: true,
+        sparse_indexer: None,
     }]);
     let ple = PleEncoder {
         embed_scale: 8.0,
@@ -267,6 +270,7 @@ fn register_family_installs_formats_atomically_and_rolls_back_on_conflict() -> R
                 sliding_window: None,
                 output_gate: false,
                 qk_norm: false,
+                sparse_indexer: None,
             }]);
             ModelSpec::causal(id, geometry)
                 .with_language_model(true)

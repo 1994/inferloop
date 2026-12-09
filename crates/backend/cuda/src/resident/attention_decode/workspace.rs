@@ -57,6 +57,45 @@ struct Partials {
     sums: Allocation<f32>,
 }
 
+/// Scratch for block-pooled sparse indexed attention (`selected_blocks` and `selected_counts`).
+struct SparseScratch {
+    selected_blocks: Allocation<i32>,
+    selected_counts: Allocation<i32>,
+    rows: usize,
+    top_blocks: usize,
+}
+
+impl SparseScratch {
+    fn new(device: &CudaDevice, rows: usize, top_blocks: usize) -> Result<Self> {
+        let runtime = device.runtime();
+        let total = rows
+            .checked_mul(top_blocks)
+            .ok_or_else(|| infer_core::Error::invalid("sparse attention scratch overflow"))?;
+        Ok(Self {
+            selected_blocks: runtime.zeros(total)?,
+            selected_counts: runtime.zeros(rows)?,
+            rows,
+            top_blocks,
+        })
+    }
+}
+
+/// Largest `top_blocks` across all sparse attention nodes in `graph`, or `None` if none exist.
+fn max_sparse_top_blocks(graph: &DataflowGraph) -> Option<usize> {
+    graph
+        .nodes
+        .iter()
+        .filter_map(|node| match node.op {
+            TensorOp::Attention {
+                sparse: Some(sparse),
+                ..
+            } => Some(sparse.budget / sparse.compress_ratio.max(1)),
+            _ => None,
+        })
+        .max()
+        .filter(|&top| top > 0)
+}
+
 pub struct Workspace {
     oxide_available: bool,
     mma: Option<attention_mma::Workspace>,
@@ -65,6 +104,7 @@ pub struct Workspace {
     pub(in crate::resident) shared: Option<attention_oxide::Support>,
     vector: Option<attention_oxide::Support>,
     combined: Option<attention_oxide::Support>,
+    sparse: Option<SparseScratch>,
     #[cfg(test)]
     pub taps: taps_tests::Taps,
     buffers: BTreeMap<(usize, usize), Buffers>,
@@ -89,6 +129,7 @@ impl Workspace {
                 kv_heads,
                 head_dim,
                 window,
+                sparse: None,
                 ..
             } = node.op
             else {
@@ -136,6 +177,9 @@ impl Workspace {
             };
             buffers.insert((query_heads, head_dim), entry);
         }
+        let sparse = max_sparse_top_blocks(graph)
+            .map(|top_blocks| SparseScratch::new(device, 1, top_blocks))
+            .transpose()?;
         Ok(Self {
             #[cfg(test)]
             taps: taps_tests::Taps::default(),
@@ -146,12 +190,54 @@ impl Workspace {
             shared: None,
             vector: None,
             combined: None,
+            sparse,
             buffers,
             pooled: None,
             prefill: BTreeMap::new(),
             precise_prefill: BTreeMap::new(),
             precise_active: false,
         })
+    }
+
+    /// Ensure block-selection scratch covers `rows` concurrent rows for every sparse attention
+    /// node in `graph`.
+    /// # Errors
+    /// Reports CUDA allocation failures or overflow.
+    pub(crate) fn prepare_sparse(
+        &mut self,
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        rows: usize,
+    ) -> Result<()> {
+        let Some(top_blocks) = max_sparse_top_blocks(graph) else {
+            return Ok(());
+        };
+        let rows = rows.max(1);
+        if self
+            .sparse
+            .as_ref()
+            .is_some_and(|s| s.rows >= rows && s.top_blocks >= top_blocks)
+        {
+            return Ok(());
+        }
+        self.sparse = Some(SparseScratch::new(device, rows, top_blocks)?);
+        Ok(())
+    }
+
+    /// Borrow sparse attention block-selection scratch for `rows` rows and `top_blocks` entries.
+    pub(in crate::resident) fn sparse_scratch(
+        &self,
+        rows: usize,
+        top_blocks: usize,
+    ) -> Result<(&Allocation<i32>, &Allocation<i32>)> {
+        let scratch = self
+            .sparse
+            .as_ref()
+            .ok_or_else(|| error("missing sparse attention scratch"))?;
+        if scratch.rows < rows || scratch.top_blocks < top_blocks {
+            return Err(error("sparse attention scratch smaller than capture"));
+        }
+        Ok((&scratch.selected_blocks, &scratch.selected_counts))
     }
 
     pub(crate) fn prepare_mma(
@@ -184,6 +270,7 @@ impl Workspace {
                     kv_heads,
                     head_dim,
                     window,
+                    sparse: None,
                     ..
                 } = node.op
                 else {
@@ -264,6 +351,7 @@ impl Workspace {
                 kv_heads,
                 head_dim,
                 window,
+                sparse: None,
                 ..
             } = node.op
             else {

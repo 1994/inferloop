@@ -129,6 +129,7 @@ pub fn node_eligible(
         kv_heads,
         head_dim,
         window,
+        sparse: None,
         ..
     } = node.op
     else {
@@ -196,7 +197,7 @@ impl Workspace {
         if arithmetic == Arithmetic::Bf16
             && weights.fusion.is_some()
             && graph.nodes.iter().any(|node| {
-                matches!(node.op, TensorOp::Attention { .. })
+                matches!(node.op, TensorOp::Attention { sparse: None, .. })
                     && node
                         .states
                         .first()

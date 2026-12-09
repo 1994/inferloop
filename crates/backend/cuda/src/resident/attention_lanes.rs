@@ -48,6 +48,7 @@ fn geometries(
             kv_heads,
             head_dim,
             window,
+            sparse: None,
             ..
         } = node.op
         else {
@@ -150,6 +151,7 @@ impl BatchBuilder<'_> {
             sinks: false,
             bidirectional: false,
             scale: None,
+            sparse: None,
         } = node.op
         else {
             return Ok(false);
@@ -222,6 +224,7 @@ impl BatchBuilder<'_> {
             kv_heads,
             head_dim,
             window,
+            sparse: None,
             ..
         } = node.op
         else {

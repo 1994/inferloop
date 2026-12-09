@@ -20,6 +20,7 @@ mod capture_checkpoint;
 mod capture_hyper_connection;
 pub(crate) mod capture_ple;
 mod capture_rope;
+mod capture_sparse_attention;
 mod capture_state;
 mod dense_group;
 pub(crate) mod dflash2;
@@ -63,7 +64,10 @@ mod validation;
 pub use arena::ActivationArena;
 pub use narrow_kv::NarrowElement;
 pub use program::{DeviceProgram, FusionWeights, ProgramWeights};
-pub(crate) use program::{MediaRows, ProgramGeometry, attention_states, spec_state_bytes};
+pub(crate) use program::{
+    MediaRows, ProgramGeometry, SharedPagedKv, attention_states, sparse_index_states,
+    spec_state_bytes,
+};
 pub use prompt_scratch::Registry as PromptScratchRegistry;
 pub(crate) use validation::require_kernel_geometry;
 

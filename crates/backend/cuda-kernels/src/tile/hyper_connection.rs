@@ -3,9 +3,13 @@
     unsafe_code,
     reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
 )]
+use crate::contract::attention::KvBuffers;
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::draft::DraftWalk;
-use crate::contract::hyper_connection::{HyperConnectionOps, StreamShape};
+use crate::contract::hyper_connection::{
+    HyperConnectionOps, QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
+    SparseAttentionBuffers, SparseAttentionPlan, StreamShape,
+};
 use crate::contract::kernels::{ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBuffers, StateBuffer};
 use crate::contract::plan::PoolDeltaPlan;
 use crate::contract::recording::{Foreign, Recording};
@@ -31,7 +35,7 @@ const MAX_ROW_THREADS: u32 = 1024;
 /// Vector lane width for `float4` elementwise hyper-connection kernels.
 const VEC4: usize = 4;
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 23] = [
+const ENTRIES: [&str; 28] = [
     "hc_scale_const",
     "hc_stream_broadcast",
     "hc_grouped_rms_norm",
@@ -55,7 +59,14 @@ const ENTRIES: [&str; 23] = [
     "gdn_delta_verify_lanes_bf16",
     "gdn_delta_verify_lanes_f32",
     "dflash_select_walk",
+    "qsa_update_kpool",
+    "qsa_score_topk",
+    "qsa_attend_f32",
+    "qsa_attend_f16",
+    "qsa_attend_fp8",
 ];
+/// Warps per CTA in `qsa_attend_*` (matches `QSA_ATTEND_WARPS` in `hyper_ops.cu`).
+const QSA_ATTEND_WARPS: u32 = 4;
 /// Head dimension supported by the hand-written PDL GDN verify kernel.
 const GDN_VERIFY_DIM: usize = 128;
 /// Value column chunks per head (`128 / 16`) in `gdn_delta_verify_lanes_*`.
@@ -607,6 +618,241 @@ impl HyperConnectionOps for TileHyperConnection {
                 Argument::I32(idx(rows)?),
                 Argument::I32(idx(streams)?),
                 Argument::I32(idx(hidden)?),
+            ],
+        )
+    }
+
+    fn sparse_attention(
+        &self,
+        recording: &Recording<'_>,
+        plan: SparseAttentionPlan,
+        buffers: SparseAttentionBuffers<'_>,
+    ) -> Result<()> {
+        validate_qsa_plan(plan, &buffers)?;
+        retain_qsa_buffers(recording, &buffers);
+        self.record_qsa_kpool(recording, plan, &buffers)?;
+        self.record_qsa_score(recording, plan, &buffers)?;
+        self.record_qsa_attend(recording, plan, &buffers)
+    }
+}
+
+fn validate_qsa_plan(
+    plan: SparseAttentionPlan,
+    buffers: &SparseAttentionBuffers<'_>,
+) -> Result<()> {
+    let valid_dims = plan.rows > 0
+        && plan.query_heads > 0
+        && plan.kv_heads > 0
+        && plan.query_heads.is_multiple_of(plan.kv_heads)
+        && plan.head_dim > 0
+        && plan.head_dim <= QSA_MAX_HEAD_DIM
+        && plan.idx_heads > 0
+        && plan.idx_dim > 0
+        && plan.idx_dim <= QSA_MAX_IDX_DIM
+        && plan.compress_ratio > 1
+        && plan.kv_block > 0
+        && plan.kv_block.is_multiple_of(plan.compress_ratio)
+        && plan.top_blocks > 0
+        && plan.top_blocks <= QSA_MAX_TOP_BLOCKS
+        && plan.rotary_dim <= plan.idx_dim
+        && plan.rule <= 1;
+    if !valid_dims {
+        return Err(Error::unsupported("unsupported sparse attention geometry"));
+    }
+    let q_len = plan.rows * plan.query_heads * plan.head_dim;
+    if buffers.out.len() != q_len
+        || buffers.query.len() != q_len
+        || buffers.q_idx.len() != plan.rows * plan.idx_heads * plan.idx_dim
+        || buffers.k_idx_raw.len() != plan.rows * plan.idx_dim
+        || buffers.k_norm_weight.len() != plan.idx_dim
+        || buffers.k_raw_ring.len() != QSA_RAW_RING_SLOTS * plan.idx_dim
+        || buffers.selected_blocks.len() < plan.rows * plan.top_blocks
+        || buffers.selected_counts.len() < plan.rows
+        || buffers.cache.rows().is_none()
+    {
+        return Err(Error::invalid("sparse attention buffer lengths disagree"));
+    }
+    Ok(())
+}
+
+fn retain_qsa_buffers(recording: &Recording<'_>, buffers: &SparseAttentionBuffers<'_>) {
+    recording.retain(buffers.out);
+    recording.retain(buffers.query);
+    match buffers.cache.buffers {
+        KvBuffers::F32 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+        }
+        KvBuffers::F16 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+        }
+        KvBuffers::Fp8 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+        }
+    }
+    recording.retain(buffers.q_idx);
+    recording.retain(buffers.k_idx_raw);
+    recording.retain(buffers.k_norm_weight);
+    recording.retain(buffers.k_raw_ring);
+    recording.retain(buffers.k_pool);
+    recording.retain(buffers.selected_blocks);
+    recording.retain(buffers.selected_counts);
+    recording.retain(buffers.metadata);
+    recording.retain(buffers.table);
+}
+
+impl TileHyperConnection {
+    fn record_qsa_kpool(
+        &self,
+        recording: &Recording<'_>,
+        plan: SparseAttentionPlan,
+        buffers: &SparseAttentionBuffers<'_>,
+    ) -> Result<()> {
+        let threads = row_threads(plan.idx_dim);
+        let make_args = |phase: i32| -> Result<Vec<Argument>> {
+            Ok(vec![
+                Argument::buffer(buffers.k_raw_ring),
+                Argument::buffer(buffers.k_pool),
+                Argument::buffer(buffers.k_idx_raw),
+                Argument::buffer(buffers.k_norm_weight),
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(plan.rule)?),
+                Argument::I32(phase),
+                Argument::I32(idx(plan.rows)?),
+                Argument::I32(idx(plan.idx_dim)?),
+                Argument::I32(idx(plan.compress_ratio)?),
+                Argument::I32(idx(plan.kv_block)?),
+                Argument::I32(idx(plan.rotary_dim)?),
+                Argument::F32(plan.rope_theta),
+                Argument::F32(plan.norm_eps),
+                Argument::F32(plan.norm_offset),
+            ])
+        };
+        if plan.rule == 0 {
+            let blocks =
+                u32::try_from(plan.rows).map_err(|_| Error::invalid("qsa grid overflow"))?;
+            self.record(
+                recording,
+                "qsa_update_kpool",
+                blocks,
+                threads,
+                make_args(0)?,
+            )?;
+            if plan.rows > 1 {
+                self.record(
+                    recording,
+                    "qsa_update_kpool",
+                    blocks,
+                    threads,
+                    make_args(1)?,
+                )?;
+            }
+            return Ok(());
+        }
+        // Prefill phase 0: compute every completed block covered by the chunk (at most
+        // `rows / compress_ratio + 1` blocks). Phase 1: write the trailing incomplete tail.
+        let max_blocks = plan.rows / plan.compress_ratio + 1;
+        let blocks = u32::try_from(max_blocks).map_err(|_| Error::invalid("qsa grid overflow"))?;
+        self.record(
+            recording,
+            "qsa_update_kpool",
+            blocks,
+            threads,
+            make_args(0)?,
+        )?;
+        self.record(recording, "qsa_update_kpool", 1, threads, make_args(1)?)
+    }
+
+    fn record_qsa_score(
+        &self,
+        recording: &Recording<'_>,
+        plan: SparseAttentionPlan,
+        buffers: &SparseAttentionBuffers<'_>,
+    ) -> Result<()> {
+        let blocks = u32::try_from(plan.rows).map_err(|_| Error::invalid("qsa grid overflow"))?;
+        self.record(
+            recording,
+            "qsa_score_topk",
+            blocks,
+            THREADS,
+            vec![
+                Argument::buffer(buffers.selected_blocks),
+                Argument::buffer(buffers.selected_counts),
+                Argument::buffer(buffers.q_idx),
+                Argument::buffer(buffers.k_pool),
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(plan.rule)?),
+                Argument::I32(idx(plan.rows)?),
+                Argument::I32(idx(plan.idx_heads)?),
+                Argument::I32(idx(plan.idx_dim)?),
+                Argument::I32(idx(plan.compress_ratio)?),
+                Argument::I32(idx(plan.top_blocks)?),
+                Argument::I32(idx(plan.kv_block)?),
+            ],
+        )
+    }
+
+    fn record_qsa_attend(
+        &self,
+        recording: &Recording<'_>,
+        plan: SparseAttentionPlan,
+        buffers: &SparseAttentionBuffers<'_>,
+    ) -> Result<()> {
+        let cache_rows = buffers
+            .cache
+            .rows()
+            .ok_or_else(|| Error::invalid("sparse attention cache layout"))?;
+        let blocks = u32::try_from(plan.rows * plan.query_heads)
+            .map_err(|_| Error::invalid("qsa attend grid overflow"))?;
+        let threads = QSA_ATTEND_WARPS * WARP;
+        let (entry, keys_arg, vals_arg) = match buffers.cache.buffers {
+            KvBuffers::F32 { keys, values } => (
+                "qsa_attend_f32",
+                Argument::buffer(keys),
+                Argument::buffer(values),
+            ),
+            KvBuffers::F16 { keys, values } => (
+                "qsa_attend_f16",
+                Argument::buffer(keys),
+                Argument::buffer(values),
+            ),
+            KvBuffers::Fp8 { keys, values } => (
+                "qsa_attend_fp8",
+                Argument::buffer(keys),
+                Argument::buffer(values),
+            ),
+        };
+        self.record(
+            recording,
+            entry,
+            blocks,
+            threads,
+            vec![
+                Argument::buffer(buffers.out),
+                Argument::buffer(buffers.query),
+                keys_arg,
+                vals_arg,
+                Argument::buffer(buffers.selected_blocks),
+                Argument::buffer(buffers.selected_counts),
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(plan.rule)?),
+                Argument::I32(idx(plan.rows)?),
+                Argument::I32(idx(plan.query_heads)?),
+                Argument::I32(idx(plan.kv_heads)?),
+                Argument::I32(idx(plan.head_dim)?),
+                Argument::I32(idx(plan.window)?),
+                Argument::I32(idx(plan.compress_ratio)?),
+                Argument::I32(idx(plan.top_blocks)?),
+                Argument::I32(idx(plan.kv_block)?),
+                Argument::I32(idx(cache_rows)?),
+                Argument::F32(plan.attn_scale),
+                Argument::F32(buffers.cache.scales[0]),
+                Argument::F32(buffers.cache.scales[1]),
             ],
         )
     }

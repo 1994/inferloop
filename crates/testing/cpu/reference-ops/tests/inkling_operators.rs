@@ -279,6 +279,7 @@ fn biased_attention_with_sinks_matches_eager_attention() -> TestResult {
             sinks: true,
             bidirectional: false,
             scale: None,
+            sparse: None,
         };
         let tokens = case.query.len();
         let width = case.kv_heads * case.head_dim;

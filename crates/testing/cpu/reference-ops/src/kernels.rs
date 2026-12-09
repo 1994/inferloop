@@ -273,6 +273,7 @@ struct Heads {
     window: Option<usize>,
     bias: Option<RelativeBias>,
     sinks: bool,
+    sparse_budget: Option<usize>,
 }
 
 impl Heads {
@@ -284,6 +285,7 @@ impl Heads {
             window,
             bias,
             sinks,
+            sparse,
             ..
         } = *op
         else {
@@ -296,6 +298,7 @@ impl Heads {
             window,
             bias,
             sinks,
+            sparse_budget: sparse.map(|s| s.budget),
         })
     }
 }
@@ -319,7 +322,15 @@ fn attention(
     };
     let dim = heads.dim;
     let bias_inputs = usize::from(heads.bias.is_some()) * 2;
-    let expected = 3 + bias_inputs + usize::from(heads.sinks);
+    let sparse_inputs = usize::from(heads.sparse_budget.is_some()) * 3;
+    let expected = 3 + bias_inputs + usize::from(heads.sinks) + sparse_inputs;
+    if let Some(budget) = heads.sparse_budget
+        && position + 1 > budget
+    {
+        return Err(Error::invalid(
+            "sparse attention past budget requires SparseIndexReference",
+        ));
+    }
     if keys.rows != position
         || values.rows != position
         || inputs.len() != expected

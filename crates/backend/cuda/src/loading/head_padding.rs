@@ -289,6 +289,7 @@ fn widen(
         sinks,
         bidirectional,
         scale,
+        sparse,
     } = node.op
     else {
         return Err(Error::invariant("attention node"));
@@ -359,6 +360,7 @@ fn widen(
         sinks,
         bidirectional,
         scale,
+        sparse,
     };
     tensors.insert(state);
     record(graph, &tensors, pads, (real, stored), padding)

@@ -59,8 +59,20 @@ impl MetalBackend {
         {
             return Err(Error::invalid("Metal submission/cursor mismatch"));
         }
-        if let Some(Topology::HyperConnection(hc)) = &self.model.topology
-            && let Some(budget) = hc.sparse_attention_budget
+        let sparse_budget = match &self.model.topology {
+            Some(Topology::HyperConnection(hc)) => hc.sparse_attention_budget,
+            _ => None,
+        }
+        .or_else(|| {
+            self.model.mixers.iter().find_map(|mixer| match mixer {
+                infer_ir::Mixer::Attention {
+                    sparse_indexer: Some(indexer),
+                    ..
+                } => Some(indexer.budget),
+                _ => None,
+            })
+        });
+        if let Some(budget) = sparse_budget
             && tasks.iter().any(|t| t.tokens.len() > budget)
         {
             return Err(Error::unsupported(format!(

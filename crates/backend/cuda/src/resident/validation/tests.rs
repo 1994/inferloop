@@ -23,6 +23,7 @@ const fn attention(query_heads: usize, kv_heads: usize, head_dim: usize) -> Tens
         sinks: false,
         bidirectional: false,
         scale: None,
+        sparse: None,
     }
 }
 

@@ -286,6 +286,7 @@ fn lower_attention(
             sinks: false,
             bidirectional: true,
             scale: Some(topology.attention_scale),
+            sparse: None,
         },
         vec![q, k, v],
         &[qsize],

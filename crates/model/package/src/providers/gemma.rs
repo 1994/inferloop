@@ -237,6 +237,7 @@ fn import_config(id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
             sliding_window,
             output_gate: false,
             qk_norm: true,
+            sparse_indexer: None,
         });
         layer_rope_thetas.push(rope.rope_theta);
     }

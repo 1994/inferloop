@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use infer_core::{Error, ModelId, Result};
-use std::{env::var, fs::read};
+use std::{collections::BTreeMap, env::var, fs::read};
 
 #[test]
 #[ignore = "requires CUDA/checkpoint/frozen511tokens/safe-run; complete model output and state equivalence"]
@@ -170,7 +170,11 @@ fn checkpoint_bits(pooled: bool, width: usize) -> Result<()> {
     let build = || {
         if pooled {
             loaded
-                .prompt_worker(4096, (Some(pooled_caches(&loaded)?), None), width)
+                .prompt_worker(
+                    4096,
+                    (Some((pooled_caches(&loaded)?, BTreeMap::new())), None),
+                    width,
+                )
                 .map(|(program, _)| program)
         } else {
             loaded.sequence(4096)

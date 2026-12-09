@@ -8,6 +8,9 @@ const AUXILIARY_REGION_RESERVE: usize = 9;
 /// Bytes per token id or page id in the auxiliary token and page-table state regions.
 const ID_ELEMENT_BYTES: usize = size_of::<u32>();
 
+/// Stored element width of BF16 pooled sparse-indexer keys, in bytes.
+const SPARSE_INDEX_ELEMENT_BYTES: usize = 2;
+
 impl StateRecipe {
     /// Compile the backend's actual storage width, which can differ from graph compute precision.
     ///
@@ -83,6 +86,22 @@ impl StateRecipe {
                         StateReset::ReleaseLease,
                     )
                 }
+                StateKind::SparseIndex => {
+                    let compress = spec.shape.first().copied().filter(|&n| n > 1);
+                    let dim = spec
+                        .shape
+                        .get(1)
+                        .copied()
+                        .filter(|&n| n > 0 && spec.shape.len() == 2);
+                    let blocks = compress
+                        .filter(|&c| block_size.is_multiple_of(c))
+                        .map(|c| block_size / c);
+                    (
+                        StateMemory::KvBlock,
+                        blocks.zip(dim).and_then(|(b, d)| b.checked_mul(d)),
+                        StateReset::ReleaseLease,
+                    )
+                }
                 StateKind::Conv => {
                     let channels = spec.shape.first().copied();
                     let history = spec.shape.get(1).copied().and_then(|n| n.checked_sub(1));
@@ -114,10 +133,10 @@ impl StateRecipe {
                 },
                 memory,
                 extent: StateExtent::Fixed(elements.max(1)),
-                element_bytes: if kind == StateKind::AttentionKv {
-                    kv_bytes
-                } else {
-                    state_bytes
+                element_bytes: match kind {
+                    StateKind::AttentionKv => kv_bytes,
+                    StateKind::SparseIndex => SPARSE_INDEX_ELEMENT_BYTES,
+                    _ => state_bytes,
                 },
                 reset,
             });

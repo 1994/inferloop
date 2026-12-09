@@ -910,6 +910,7 @@ impl AttentionCase {
             sinks: true,
             bidirectional: false,
             scale: None,
+            sparse: None,
         };
         let mut state = PhysicalTensor::Kv {
             keys: PagedRows::new(width, BLOCK, STEPS)?,

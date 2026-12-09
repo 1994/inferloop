@@ -347,6 +347,7 @@ fn synthetic_qwen4_model() -> (ModelIr, PleNgram) {
                 sliding_window: None,
                 output_gate: true,
                 qk_norm: true,
+                sparse_indexer: None,
             },
         ],
         heads: vec![Head::LanguageModel],

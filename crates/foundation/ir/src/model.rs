@@ -41,6 +41,55 @@ pub enum BackboneKind {
     Recurrent,
     Multimodal,
 }
+/// Block-pooled sparse attention indexer parameters attached to a causal attention layer.
+///
+/// Sequences up to `budget` tokens attend densely over every causal position; beyond `budget`,
+/// complete blocks of `compress_ratio` raw indexer keys are mean-pooled, RMS-normalized, rotated
+/// at the block's opening position, and scored against `query_heads` indexer queries to select
+/// the top `budget / compress_ratio` blocks plus any incomplete trailing tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparseIndexer {
+    /// Number of indexer query heads (for example, 4).
+    pub query_heads: usize,
+    /// Number of indexer key heads (must currently be 1).
+    pub kv_heads: usize,
+    /// Width of each indexer query/key head (for example, 128).
+    pub head_dim: usize,
+    /// Consecutive token keys pooled into one index block (must be > 1 and divide `budget`).
+    pub compress_ratio: usize,
+    /// Maximum attended key tokens before sparse block selection engages (for example, 2048).
+    pub budget: usize,
+    /// Whether `q_proj` and `k_proj` are stored as one fused `index_qk_proj.weight` matrix.
+    #[serde(default)]
+    pub fused_qk: bool,
+}
+
+impl SparseIndexer {
+    /// Validate indexer geometry invariants.
+    ///
+    /// # Errors
+    /// Rejects zero dimensions, unsupported key-head counts, or budgets not divisible by
+    /// `compress_ratio`.
+    pub fn validate(&self) -> Result<()> {
+        if self.query_heads == 0
+            || self.kv_heads != 1
+            || self.head_dim == 0
+            || self.compress_ratio <= 1
+            || self.budget < self.compress_ratio
+            || !self.budget.is_multiple_of(self.compress_ratio)
+        {
+            return Err(Error::invalid("invalid sparse attention indexer geometry"));
+        }
+        Ok(())
+    }
+
+    /// Number of top-scoring complete blocks selected once causal history exceeds `budget`.
+    #[must_use]
+    pub const fn top_blocks(&self) -> usize {
+        self.budget / self.compress_ratio
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mixer {
     Attention {
@@ -50,6 +99,8 @@ pub enum Mixer {
         sliding_window: Option<usize>,
         output_gate: bool,
         qk_norm: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sparse_indexer: Option<SparseIndexer>,
     },
     LinearAttention {
         key_heads: usize,
@@ -137,6 +188,7 @@ impl PositionSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateKind {
     AttentionKv,
+    SparseIndex,
     LinearAttention,
     Recurrent,
     Ssm,
@@ -256,14 +308,20 @@ impl ModelIr {
                     kv_heads,
                     head_dim,
                     sliding_window,
+                    sparse_indexer,
                     ..
-                } if *query_heads == 0
-                    || *kv_heads == 0
-                    || *head_dim == 0
-                    || query_heads % kv_heads != 0
-                    || *sliding_window == Some(0) =>
-                {
-                    return Err(Error::invalid("invalid attention dimensions"));
+                } => {
+                    if *query_heads == 0
+                        || *kv_heads == 0
+                        || *head_dim == 0
+                        || query_heads % kv_heads != 0
+                        || *sliding_window == Some(0)
+                    {
+                        return Err(Error::invalid("invalid attention dimensions"));
+                    }
+                    if let Some(indexer) = sparse_indexer {
+                        indexer.validate()?;
+                    }
                 }
                 Mixer::LinearAttention {
                     key_heads,

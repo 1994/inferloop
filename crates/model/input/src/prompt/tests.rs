@@ -22,6 +22,7 @@ fn multimodal_stub() -> ImportedModel {
             sliding_window: None,
             output_gate: false,
             qk_norm: false,
+            sparse_indexer: None,
         }],
         feed_forward: FeedForward::Dense { intermediate: 32 },
         position: PositionSpec::Rotary(Rotary {

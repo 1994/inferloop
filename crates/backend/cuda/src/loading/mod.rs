@@ -24,7 +24,7 @@ use crate::device::DeviceProfile;
 
 use crate::device::image_preprocess::Capability as ImageCapability;
 use crate::device::{CudaImageProcessor as ImageProcessor, ImageBatch};
-use crate::resident::narrow_kv::NarrowCaches;
+use crate::resident::SharedPagedKv;
 use crate::resident::slot_batch::SlotPool;
 use crate::tuning::attention::mma::prepare;
 use crate::tuning::encoder as encoder_tuning;
@@ -54,7 +54,8 @@ use crate::{
 use infer_core::{Error, ModelId, Result};
 use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{
-    BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, ModelIr, Topology,
+    BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, Mixer, ModelIr,
+    Topology,
 };
 use infer_models::QuantizedPackage;
 use infer_spi::ImagePreprocessing;
@@ -627,7 +628,7 @@ impl LoadedModel {
         self.ple.is_some()
     }
 
-    /// Sparse-attention indexer token budget for Qwen4 QSA models, if configured.
+    /// Sparse-attention indexer token budget for models with sparse attention, if configured.
     #[must_use]
     pub(crate) const fn sparse_attention_budget(&self) -> Option<usize> {
         match &self.model.topology {
@@ -636,17 +637,35 @@ impl LoadedModel {
         }
     }
 
-    /// Reject sequences that exceed the QSA sparse-attention budget (dense execution is exact up
-    /// to `budget` tokens, and sparse selection beyond `budget` is not yet enabled).
+    /// Whether the loaded model lowered its sparse-attention indexer into the execution graph.
+    #[must_use]
+    pub(crate) fn has_sparse_indexer(&self) -> bool {
+        self.model.mixers.iter().any(|mixer| {
+            matches!(
+                mixer,
+                Mixer::Attention {
+                    sparse_indexer: Some(_),
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Reject sequences that exceed a model's sparse-attention budget when sparse selection is not
+    /// lowered into the execution graph.
     /// # Errors
-    /// Returns an unsupported error when `end_position` exceeds the configured budget.
+    /// Returns an unsupported error when `end_position` exceeds the configured budget without an
+    /// active sparse indexer.
     pub(crate) fn check_sparse_budget(&self, end_position: usize) -> Result<()> {
+        if self.has_sparse_indexer() {
+            return Ok(());
+        }
         if let Some(budget) = self.sparse_attention_budget()
             && end_position > budget
         {
             return Err(Error::unsupported(format!(
-                "Qwen4 sparse attention beyond indexer budget ({budget} tokens) is not yet \
-                 supported; sequence reached {end_position} tokens"
+                "sparse attention beyond indexer budget ({budget} tokens) requires a lowered \
+                 sparse indexer; sequence reached {end_position} tokens"
             )));
         }
         Ok(())
@@ -880,7 +899,7 @@ impl LoadedModel {
     pub(crate) fn prompt_worker(
         &self,
         capacity: usize,
-        (kv, draft_kv): (Option<NarrowCaches>, Option<NarrowCaches>),
+        (kv, draft_kv): (Option<SharedPagedKv>, Option<SharedPagedKv>),
         prompt_width: usize,
     ) -> Result<(DeviceProgram, Option<DeviceProgram>)> {
         self.validate_capacity(capacity)?;

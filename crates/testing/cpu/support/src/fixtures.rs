@@ -50,6 +50,7 @@ pub fn model(id: ModelId) -> ModelIr {
                 sliding_window: None,
                 output_gate: false,
                 qk_norm: false,
+                sparse_indexer: None,
             };
             LAYERS
         ],

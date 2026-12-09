@@ -197,9 +197,9 @@ impl SlotPool {
                         capacity,
                         transfers,
                     )?,
-                    SlotCopy::Whole => {
+                    SlotCopy::SparseIndex { .. } | SlotCopy::Whole => {
                         return Err(Error::unsupported(
-                            "recurrent slot export requires checkpoints",
+                            "recurrent or sparse slot export requires full slot export",
                         ));
                     }
                 }
