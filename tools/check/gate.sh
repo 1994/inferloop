@@ -25,6 +25,8 @@ rust_lint_checks() {
     python3 tools/check/policy.py
     # Every IR operator has a CPU reference; each backend's missing operators are listed.
     python3 tools/check/coverage.py
+    # Every production backend declares every optional feature, consistently with its methods.
+    python3 tools/check/features.py
     # The test-migration ratchet: test bodies only leave src/, and no new consumer of the CPU
     # test executors appears while E1 proceeds.
     python3 tools/check/test-inventory.py

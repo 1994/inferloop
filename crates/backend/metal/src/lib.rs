@@ -7,6 +7,8 @@ mod device;
 #[cfg(target_os = "macos")]
 mod executor;
 #[cfg(target_os = "macos")]
+mod features;
+#[cfg(target_os = "macos")]
 mod kv_element;
 #[cfg(target_os = "macos")]
 mod shaders;

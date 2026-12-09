@@ -1,5 +1,6 @@
 use super::CudaBackend;
 use crate::executor::{CudaTicket, submission::TicketState, validation::check_program};
+use crate::features;
 use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_ir::ExecutableEncoding::GroupedInt;
 use infer_ir::{
@@ -135,6 +136,9 @@ impl BackendProvider for CudaBackend {
     /// by resetting a sequence and prefilling it again later; reset returns its pages.
     fn supports_recompute_preemption(&self) -> bool {
         true
+    }
+    fn feature(&self, feature: infer_spi::BackendFeature) -> infer_spi::FeatureSupport {
+        features::feature(feature)
     }
     fn state_prefill_geometry(&self, state: StateId) -> Result<Option<PrefillGeometry>> {
         self.prefill_geometry_for(state).map(Some)

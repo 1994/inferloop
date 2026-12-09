@@ -52,3 +52,13 @@ AR2 → AR1 → AR3 → AR4 → AR6 → AR5，AR7 按 G1 的原计划推进。
 - **为什么不先做 G1（通用执行器）？** 它降低的是"接入新后端"的成本，对现有两个后端的性能没有直接作用。AR1 和 AR2 两项既有性能收益，又能把平台层做厚。
 - **融合 pass 会不会让 CUDA 变慢？** 迁移规则保持"识别出同一组节点、选同一个 kernel"。每迁一个模式，都对照 CUDA 的 dispatch 序列和 TPOT。
 - **能力声明会不会变成繁文缛节？** 声明只有两种状态，矩阵自动生成。目的是让"缺能力"变成可见的事实，而不是新增一层抽象。
+
+## 6. 进度
+
+AR2（第一步）：
+- **声明**：可选能力定义为 `infer_spi::BackendFeature`，共 12 项。Metal 和 CUDA 在各自的 `features.rs` 里用穷举 `match` 声明，SPI 新增 `BackendProvider::feature`，`ThreadedBackend` 和 `SelectedBackend` 原样转发。
+- **门禁**：`tools/check/features.py` 生成"后端 × 能力"矩阵，同时核对两件事：声明支持的能力确实覆盖了对应的 SPI 方法，声明不支持的没有覆盖；不支持项的数量按棘轮只减不增。
+- **当前矩阵里的缺口**：
+  - CUDA 不支持执行状态检查点和控制面检查点，也没有 `state_recipe`（admission 走 `state_reservation_bytes`）；
+  - Metal 不支持多模态和推测解码。
+- **顺带发现**：前缀复用有两套 API，CUDA 用 `reuse_prefix_shared`，Metal 用 `reuse_prefix`。合成一套留作后续。

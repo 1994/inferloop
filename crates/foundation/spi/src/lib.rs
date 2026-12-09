@@ -8,6 +8,7 @@ mod backend;
 mod constraint;
 mod cost;
 mod extensions;
+mod features;
 mod generation;
 mod kernel;
 mod model;
@@ -26,6 +27,7 @@ pub use extensions::{
     FeatureProvider, FusionProvider, ModalityProvider, PrecisionProvider, PreparedMedia,
     SpeculationProvider,
 };
+pub use features::{BackendFeature, FeatureSupport};
 pub use generation::{GenerationPolicy, GenerationPreset, GreedyPreset};
 pub use kernel::{KernelProvider, KernelRegistration, SourceLocation};
 pub use model::{

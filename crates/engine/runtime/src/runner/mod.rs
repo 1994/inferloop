@@ -11,7 +11,7 @@ use infer_ir::{
     DeviceCapabilities, ExecutionProgram, ExecutionTiming, FinishedState, KvCacheInspection,
     ModelIr, PageGrowth, TaskOutput,
 };
-use infer_spi::BackendProvider;
+use infer_spi::{BackendFeature, BackendProvider, FeatureSupport};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::OnceLock;
@@ -214,6 +214,8 @@ pub struct ThreadedBackend<B: BackendProvider> {
     multimodal: Multimodal,
     image_preprocessing: Option<Arc<dyn infer_spi::ImagePreprocessing>>,
     recompute: bool,
+    /// The backend's feature declarations, by [`BackendFeature::index`].
+    features: [FeatureSupport; BackendFeature::ALL.len()],
     checkpoint: bool,
     active: Option<StepId>,
     state_ids: BoundedSet<StateId>,
@@ -303,12 +305,7 @@ where
                 return Err(Error::invalid("duplicate restored device states"));
             }
         }
-        let mut snapshot = Snapshot::new(config.max_states)?;
-        snapshot.free_bytes = backend.free_state_bytes()?;
-        snapshot.state_capacity_bytes = backend.state_capacity_bytes()?;
-        snapshot.kv = backend.kv_cache();
-        snapshot.execution_profile = backend.execution_profile().map(Arc::new);
-        let snapshot = Arc::new(snapshot);
+        let snapshot = initial_snapshot(&backend, config.max_states)?;
         let snapshots = [
             snapshot.clone(),
             Arc::new(Snapshot::new(config.max_states)?),
@@ -364,6 +361,7 @@ where
             },
             image_preprocessing: backend.image_preprocessing(),
             recompute: backend.supports_recompute_preemption(),
+            features: BackendFeature::ALL.map(|feature| backend.feature(feature)),
             checkpoint: backend.supports_control_checkpoint(),
             jobs,
             submissions,
@@ -442,4 +440,14 @@ impl Drop for RunnerTicket {
             }
         }
     }
+}
+
+/// The first published snapshot: the backend's state budget, KV pool and execution profile.
+fn initial_snapshot<B: BackendProvider>(backend: &B, max_states: usize) -> Result<Arc<Snapshot>> {
+    let mut snapshot = Snapshot::new(max_states)?;
+    snapshot.free_bytes = backend.free_state_bytes()?;
+    snapshot.state_capacity_bytes = backend.state_capacity_bytes()?;
+    snapshot.kv = backend.kv_cache();
+    snapshot.execution_profile = backend.execution_profile().map(Arc::new);
+    Ok(Arc::new(snapshot))
 }

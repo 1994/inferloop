@@ -3,6 +3,7 @@ use super::{MetalBackend, MetalTicket};
 use crate::constants::COMPLETION_POOL_SIZE;
 use crate::constants::NANOS_PER_MICROSECOND;
 use crate::device::command_timing;
+use crate::features;
 use infer_core::{DeviceId, Error, ErrorCode, Result, StateId};
 use infer_ir::GroupedIntFormat;
 use infer_ir::{
@@ -143,6 +144,9 @@ impl BackendProvider for MetalBackend {
     }
     fn supports_recompute_preemption(&self) -> bool {
         true
+    }
+    fn feature(&self, feature: infer_spi::BackendFeature) -> infer_spi::FeatureSupport {
+        features::feature(feature)
     }
     fn reusable_prefix_for(&self, state: StateId, tokens: &[u32], maximum: usize) -> usize {
         if self.kv_buffers.is_empty() {
