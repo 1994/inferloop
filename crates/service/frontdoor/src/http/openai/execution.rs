@@ -213,7 +213,7 @@ pub(super) async fn prepare(
     chat: bool,
 ) -> ApiResult<Prepared> {
     let requested = request.validate(chat)?;
-    let policy = request.tool_policy(chat)?;
+    let mut policy = request.tool_policy(chat)?;
     validate_capabilities(state, &request, &policy)?;
     let inspection = state.handle.inspect().await?;
     let limits = inspection.lengths;
@@ -243,7 +243,7 @@ pub(super) async fn prepare(
     }
     let model = inspection.model;
     let prompt = request.prompt.take();
-    let tools = policy.template();
+    let tools = policy.take_template();
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| Error::new(ErrorCode::Backend, e.to_string()))?
@@ -267,7 +267,7 @@ pub(super) async fn prepare(
         "resolved sampling parameters"
     );
     let encoding = Encoding {
-        constraint: policy.constraint(),
+        constraint: policy.take_constraint(),
         vocabulary: state.handle.vocabulary(),
         assets,
         messages,

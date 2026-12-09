@@ -27,6 +27,8 @@ use tokio::sync::mpsc;
 
 /// Terminal marker of an `OpenAI` event stream.
 const DONE: &str = "[DONE]";
+/// Initial byte capacity for one serialized SSE JSON chunk.
+const SSE_JSON_CAPACITY: usize = 256;
 
 /// Lifecycle of one event stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,38 +75,38 @@ enum UsageValue {
 }
 
 #[derive(Serialize, Default)]
-struct ChatDelta {
+struct ChatDelta<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    content: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<ToolCallDelta>>,
+    reasoning_content: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    tool_calls: &'a [ToolCallDelta<'a>],
 }
 
 #[derive(Serialize)]
-struct ToolCallDelta {
+struct ToolCallDelta<'a> {
     index: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
+    id: Option<&'a str>,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     kind: Option<&'static str>,
-    function: ToolFunctionDelta,
+    function: ToolFunctionDelta<'a>,
 }
 
 #[derive(Serialize)]
-struct ToolFunctionDelta {
+struct ToolFunctionDelta<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    arguments: String,
+    name: Option<&'a str>,
+    arguments: &'a str,
 }
 
 #[derive(Serialize)]
 struct ChatChunkChoice<'a> {
     index: usize,
-    delta: ChatDelta,
+    delta: ChatDelta<'a>,
     finish_reason: Option<&'a str>,
     logprobs: Option<()>,
 }
@@ -112,7 +114,7 @@ struct ChatChunkChoice<'a> {
 #[derive(Serialize)]
 struct TextChunkChoice<'a> {
     index: usize,
-    text: String,
+    text: &'a str,
     finish_reason: Option<&'a str>,
     logprobs: Option<()>,
 }
@@ -123,7 +125,7 @@ struct ChatChunk<'a> {
     object: &'a str,
     created: u64,
     model: &'a str,
-    choices: Vec<ChatChunkChoice<'a>>,
+    choices: &'a [ChatChunkChoice<'a>],
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<UsageValue>,
 }
@@ -134,13 +136,17 @@ struct TextChunk<'a> {
     object: &'a str,
     created: u64,
     model: &'a str,
-    choices: Vec<TextChunkChoice<'a>>,
+    choices: &'a [TextChunkChoice<'a>],
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<UsageValue>,
 }
 
 fn encode<T: Serialize>(value: &T) -> String {
-    serde_json::to_string(value).unwrap_or_default()
+    let mut out = Vec::with_capacity(SSE_JSON_CAPACITY);
+    if serde_json::to_writer(&mut out, value).is_err() {
+        return String::new();
+    }
+    String::from_utf8(out).unwrap_or_default()
 }
 
 impl Stream {
@@ -148,39 +154,41 @@ impl Stream {
         self.include_usage.then_some(UsageValue::Null(()))
     }
 
-    fn chat_chunk(&self, delta: ChatDelta, finish_reason: Option<&str>) -> String {
+    fn chat_chunk(&self, delta: ChatDelta<'_>, finish_reason: Option<&str>) -> String {
+        let choices = [ChatChunkChoice {
+            index: 0,
+            delta,
+            finish_reason,
+            logprobs: None,
+        }];
         encode(&ChatChunk {
             id: &self.id,
             object: self.object,
             created: self.created,
             model: &self.model,
-            choices: vec![ChatChunkChoice {
-                index: 0,
-                delta,
-                finish_reason,
-                logprobs: None,
-            }],
+            choices: &choices,
             usage: self.usage_field(),
         })
     }
 
     fn text_chunk(&self, text: &str, finish_reason: Option<&str>) -> String {
+        let choices = [TextChunkChoice {
+            index: 0,
+            text,
+            finish_reason,
+            logprobs: None,
+        }];
         encode(&TextChunk {
             id: &self.id,
             object: self.object,
             created: self.created,
             model: &self.model,
-            choices: vec![TextChunkChoice {
-                index: 0,
-                text: text.to_string(),
-                finish_reason,
-                logprobs: None,
-            }],
+            choices: &choices,
             usage: self.usage_field(),
         })
     }
 
-    fn queue_chat(&mut self, delta: ChatDelta, finish_reason: Option<&str>) {
+    fn queue_chat(&mut self, delta: ChatDelta<'_>, finish_reason: Option<&str>) {
         self.queue.push_back(self.chat_chunk(delta, finish_reason));
     }
 
@@ -195,7 +203,7 @@ impl Stream {
                 if self.chat {
                     self.queue_chat(
                         ChatDelta {
-                            content: Some(text),
+                            content: Some(&text),
                             ..Default::default()
                         },
                         None,
@@ -207,41 +215,44 @@ impl Stream {
             StreamEvent::Reasoning(text) => {
                 self.queue_chat(
                     ChatDelta {
-                        reasoning_content: Some(text),
+                        reasoning_content: Some(&text),
                         ..Default::default()
                     },
                     None,
                 );
             }
             StreamEvent::CallStart { index, name } => {
+                let id = ids::tool_call();
+                let calls = [ToolCallDelta {
+                    index,
+                    id: Some(&id),
+                    kind: Some("function"),
+                    function: ToolFunctionDelta {
+                        name: Some(&name),
+                        arguments: "",
+                    },
+                }];
                 self.queue_chat(
                     ChatDelta {
-                        tool_calls: Some(vec![ToolCallDelta {
-                            index,
-                            id: Some(ids::tool_call()),
-                            kind: Some("function"),
-                            function: ToolFunctionDelta {
-                                name: Some(name),
-                                arguments: String::new(),
-                            },
-                        }]),
+                        tool_calls: &calls,
                         ..Default::default()
                     },
                     None,
                 );
             }
             StreamEvent::CallArguments { index, arguments } => {
+                let calls = [ToolCallDelta {
+                    index,
+                    id: None,
+                    kind: None,
+                    function: ToolFunctionDelta {
+                        name: None,
+                        arguments: &arguments,
+                    },
+                }];
                 self.queue_chat(
                     ChatDelta {
-                        tool_calls: Some(vec![ToolCallDelta {
-                            index,
-                            id: None,
-                            kind: None,
-                            function: ToolFunctionDelta {
-                                name: None,
-                                arguments,
-                            },
-                        }]),
+                        tool_calls: &calls,
                         ..Default::default()
                     },
                     None,
@@ -252,17 +263,19 @@ impl Stream {
             }
             StreamEvent::Call(call) => {
                 // Completed-only fallback, for string-wrapped JSON argument objects.
+                let id = ids::tool_call();
+                let calls = [ToolCallDelta {
+                    index: self.call_index,
+                    id: Some(&id),
+                    kind: Some("function"),
+                    function: ToolFunctionDelta {
+                        name: Some(&call.name),
+                        arguments: &call.arguments,
+                    },
+                }];
                 self.queue_chat(
                     ChatDelta {
-                        tool_calls: Some(vec![ToolCallDelta {
-                            index: self.call_index,
-                            id: Some(ids::tool_call()),
-                            kind: Some("function"),
-                            function: ToolFunctionDelta {
-                                name: Some(call.name),
-                                arguments: call.arguments,
-                            },
-                        }]),
+                        tool_calls: &calls,
                         ..Default::default()
                     },
                     None,
@@ -294,7 +307,7 @@ impl Stream {
                 object: self.object,
                 created: self.created,
                 model: &self.model,
-                choices: Vec::new(),
+                choices: &[],
                 usage: Some(UsageValue::Present(usage)),
             }));
         }

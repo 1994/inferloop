@@ -4,6 +4,7 @@ use crate::tool::{MAX_TOOL_CALLS, ToolCall, ToolDialect};
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result};
 use minijinja::value::Serde;
+use minijinja::{Environment, UndefinedBehavior};
 use minijinja_contrib::pycompat::unknown_method_callback;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -72,40 +73,91 @@ where
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Build the template view of the message history.
+#[derive(Serialize)]
+struct TemplateToolFunction<'a> {
+    name: &'a str,
+    arguments: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct TemplateToolCall<'a> {
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: TemplateToolFunction<'a>,
+}
+
+#[derive(Serialize)]
+struct TemplateMessage<'a> {
+    role: &'a str,
+    content: &'a str,
+    tool_calls: Vec<TemplateToolCall<'a>>,
+    tool_call_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct TemplateContext<'a> {
+    #[serde(flatten)]
+    special: &'a BTreeMap<String, serde_json::Value>,
+    messages: Vec<TemplateMessage<'a>>,
+    add_generation_prompt: bool,
+    enable_thinking: bool,
+    tools: Option<&'a serde_json::Value>,
+}
+
+/// Build the borrowed template view of the message history without copying message text.
 ///
 /// The wire protocol carries tool arguments as a JSON string, but both shipped templates require
 /// an object: they iterate its entries to render `<parameter=>` blocks. Decoding here keeps the
 /// prompt format and the parser dialect in agreement without changing the published contract.
-fn template_messages(messages: &[ChatMessage]) -> Result<serde_json::Value> {
+fn template_messages(messages: &[ChatMessage]) -> Result<Vec<TemplateMessage<'_>>> {
     let mut out = Vec::with_capacity(messages.len());
     for message in messages {
-        let mut calls = Vec::with_capacity(message.tool_calls.len());
+        let mut tool_calls = Vec::with_capacity(message.tool_calls.len());
         for call in &message.tool_calls {
-            let arguments = call.argument_object()?;
-            calls.push(serde_json::json!({
-                "id": call.id,
-                "type": "function",
-                "function": {"name": call.name, "arguments": arguments},
-            }));
+            tool_calls.push(TemplateToolCall {
+                id: call.id.as_str(),
+                kind: "function",
+                function: TemplateToolFunction {
+                    name: call.name.as_str(),
+                    arguments: call.argument_object()?,
+                },
+            });
         }
-        let mut view = serde_json::json!({
-            "role": message.role,
-            "content": message.content,
-            "tool_calls": calls,
-            "tool_call_id": message.tool_call_id,
+        out.push(TemplateMessage {
+            role: message.role.as_str(),
+            content: message.content.as_str(),
+            tool_calls,
+            tool_call_id: message.tool_call_id.as_deref(),
+            // Absent rather than null: templates test `reasoning_content is string` and otherwise
+            // recover reasoning from the content, which is what they do without history.
+            reasoning_content: message.reasoning.as_deref(),
         });
-        // Absent rather than null: templates test `reasoning_content is string` and otherwise
-        // recover reasoning from the content, which is what they do without history.
-        if let (Some(reasoning), Some(fields)) = (&message.reasoning, view.as_object_mut()) {
-            fields.insert(
-                "reasoning_content".to_owned(),
-                serde_json::Value::String(reasoning.clone()),
-            );
-        }
-        out.push(view);
     }
-    Ok(serde_json::Value::Array(out))
+    Ok(out)
+}
+
+/// Pre-compile a package's Jinja chat template once at load time.
+fn compile_chat_template(template: &str) -> StdResult<Environment<'static>, String> {
+    let mut env = Environment::new();
+    env.set_undefined_behavior(UndefinedBehavior::Strict);
+    env.set_fuel(Some(TEMPLATE_FUEL));
+    env.set_unknown_method_callback(unknown_method_callback);
+    env.add_function(
+        "raise_exception",
+        |message: String| -> StdResult<String, minijinja::Error> {
+            Err(minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                message,
+            ))
+        },
+    );
+    env.add_filter("tojson", tojson::tojson);
+    env.add_template_owned("chat", generation_blocks(template))
+        .map_err(|e| e.to_string())?;
+    Ok(env)
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -126,7 +178,7 @@ impl Default for ChatOptions {
 pub struct TextAssets {
     pub(super) constraint_cache: Mutex<GrammarCache>,
     pub(super) tokenizer: Arc<Tokenizer>,
-    template: Option<String>,
+    template: Option<StdResult<Environment<'static>, String>>,
     special: BTreeMap<String, serde_json::Value>,
     pub fingerprint: String,
     max_tokens: usize,
@@ -209,13 +261,15 @@ impl TextAssets {
         if let Some(bytes) = raw.chat_template_jinja {
             hash.update(bytes);
         }
-        let template = raw.chat_template;
-        let tool_supported = template
+        let tool_supported = raw
+            .chat_template
             .as_deref()
             .is_some_and(|template| ToolDialect::from_template(template).is_some());
-        let tool_dialect = template
+        let tool_dialect = raw
+            .chat_template
             .as_deref()
             .map_or(ToolDialect::JsonBlock, ToolDialect::detect);
+        let template = raw.chat_template.as_deref().map(compile_chat_template);
         // Word-piece style decoders insert a separator between consecutive tokens, so decoding
         // pieces independently loses it. Only byte-level concatenation is decomposable.
         let streaming_decode = byte_level_decoder(raw.tokenizer_json);
@@ -311,10 +365,11 @@ impl TextAssets {
     /// # Errors
     /// Returns an invalid-input or unsupported error for invalid messages, template errors, or exhausted template fuel.
     pub fn render_chat(&self, messages: &[ChatMessage], options: &ChatOptions) -> Result<String> {
-        let template = self
-            .template
-            .as_ref()
-            .ok_or_else(|| Error::unsupported("package has no chat template"))?;
+        let env = match self.template.as_ref() {
+            Some(Ok(env)) => env,
+            Some(Err(message)) => return Err(Error::invalid(message.clone())),
+            None => return Err(Error::unsupported("package has no chat template")),
+        };
         let bytes = messages
             .iter()
             .try_fold(0usize, |sum, m| {
@@ -345,34 +400,13 @@ impl TextAssets {
         {
             return Err(Error::invalid("invalid/budget-exceeding chat messages"));
         }
-        let mut env = minijinja::Environment::new();
-        env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
-        env.set_fuel(Some(TEMPLATE_FUEL));
-        env.set_unknown_method_callback(unknown_method_callback);
-        env.add_function(
-            "raise_exception",
-            |message: String| -> StdResult<String, minijinja::Error> {
-                Err(minijinja::Error::new(
-                    minijinja::ErrorKind::InvalidOperation,
-                    message,
-                ))
-            },
-        );
-        env.add_filter("tojson", tojson::tojson);
-        let template = generation_blocks(template);
-        env.add_template("chat", &template)
-            .map_err(|e| Error::invalid(e.to_string()))?;
-        let mut context = self.special.clone();
-        context.insert("messages".into(), template_messages(messages)?);
-        context.insert(
-            "add_generation_prompt".into(),
-            options.add_generation_prompt.into(),
-        );
-        context.insert("enable_thinking".into(), options.enable_thinking.into());
-        context.insert(
-            "tools".into(),
-            options.tools.clone().unwrap_or(serde_json::Value::Null),
-        );
+        let context = TemplateContext {
+            special: &self.special,
+            messages: template_messages(messages)?,
+            add_generation_prompt: options.add_generation_prompt,
+            enable_thinking: options.enable_thinking,
+            tools: options.tools.as_ref(),
+        };
         let rendered = env
             .get_template("chat")
             .map_err(|e| Error::invalid(e.to_string()))?

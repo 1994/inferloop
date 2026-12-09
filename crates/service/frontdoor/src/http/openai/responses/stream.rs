@@ -68,7 +68,7 @@ struct Stream {
     /// Set by prompt encoding before the first engine event; consumed once.
     prompt_reasoning: Option<Arc<AtomicBool>>,
     /// SSE event name and serialized payload waiting to be written.
-    queue: VecDeque<(String, String)>,
+    queue: VecDeque<(&'static str, String)>,
     sequence: u64,
     model: String,
     created: u64,
@@ -91,8 +91,15 @@ struct Stream {
     phase: Phase,
 }
 
+/// Initial byte capacity for one serialized Responses SSE event payload.
+const SSE_EVENT_CAPACITY: usize = 256;
+
 fn encode<T: serde::Serialize>(value: &T) -> String {
-    serde_json::to_string(value).unwrap_or_default()
+    let mut out = Vec::with_capacity(SSE_EVENT_CAPACITY);
+    if serde_json::to_writer(&mut out, value).is_err() {
+        return String::new();
+    }
+    String::from_utf8(out).unwrap_or_default()
 }
 
 impl Stream {
@@ -102,7 +109,7 @@ impl Stream {
         self.sequence += 1;
         let event = build(sequence_number);
         let name = event.kind();
-        self.queue.push_back((name.to_string(), encode(&event)));
+        self.queue.push_back((name, encode(&event)));
     }
 
     /// The response object at this point in the lifecycle.

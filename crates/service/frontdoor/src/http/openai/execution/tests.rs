@@ -10,7 +10,7 @@ fn policy(names: &[&str]) -> ToolPolicy {
             .iter()
             .map(|name| (*name).to_string())
             .collect::<BTreeSet<_>>(),
-        template: OpaqueJson(serde_json::json!([])),
+        template: Some(OpaqueJson(serde_json::json!([]))),
     }
 }
 
