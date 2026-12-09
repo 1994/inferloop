@@ -23,4 +23,3 @@ sha2.workspace = true
 # source, so they need no CPU inference executor and no IR test feature.
 [dev-dependencies]
 infer-test-support.workspace = true
-infer-model-recipes.workspace = true

@@ -13,9 +13,8 @@ infer-core.workspace = true
 infer-ir.workspace = true
 infer-spi.workspace = true
 infer-models.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
 infer-sampling.workspace = true
+serde_json.workspace = true

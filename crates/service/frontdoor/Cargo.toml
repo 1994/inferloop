@@ -50,5 +50,4 @@ image.workspace = true
 crc32fast.workspace = true
 infer-workloads.workspace = true
 tower.workspace = true
-infer-model-recipes.workspace = true
 infer-kernel-api.workspace = true

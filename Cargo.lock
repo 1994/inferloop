@@ -1774,7 +1774,6 @@ dependencies = [
  "infer-core",
  "infer-ir",
  "infer-kernel-api",
- "infer-model-recipes",
  "infer-quality",
  "infer-runtime",
  "infer-spi",
@@ -1808,7 +1807,6 @@ dependencies = [
  "infer-kernel-api",
  "infer-media-input",
  "infer-model-input",
- "infer-model-recipes",
  "infer-models",
  "infer-observe",
  "infer-runtime",
@@ -1853,7 +1851,6 @@ dependencies = [
  "infer-core",
  "infer-ir",
  "infer-spi",
- "serde",
 ]
 
 [[package]]
@@ -1899,7 +1896,6 @@ dependencies = [
 name = "infer-models"
 version = "0.1.0"
 dependencies = [
- "infer-compiler",
  "infer-core",
  "infer-format",
  "infer-ir",
@@ -1931,7 +1927,6 @@ version = "0.1.0"
 dependencies = [
  "infer-core",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1956,7 +1951,6 @@ dependencies = [
  "infer-gpu-api",
  "infer-ir",
  "infer-kernel-api",
- "infer-model-recipes",
  "infer-observe",
  "infer-quality",
  "infer-sampling",
@@ -2089,7 +2083,6 @@ dependencies = [
  "infer-models",
  "infer-sampling",
  "infer-spi",
- "serde",
  "serde_json",
  "sha2 0.11.1",
 ]
