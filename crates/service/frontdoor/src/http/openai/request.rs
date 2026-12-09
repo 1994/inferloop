@@ -7,7 +7,31 @@ use infer_ir::Modality;
 use infer_model_input::{ChatMessage, ToolCall};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::io;
 use std::result::Result as StdResult;
+
+/// Zero-allocation writer that counts serialized UTF-8 byte lengths.
+struct ByteCounter(usize);
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_len<T: serde::Serialize>(value: &T) -> usize {
+    let mut counter = ByteCounter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        0
+    }
+}
 
 /// Maximum chat messages accepted in one generation request.
 const MAX_CHAT_MESSAGES: usize = 256;
@@ -44,16 +68,24 @@ pub(super) enum ToolPolicy {
     Auto {
         declared: BTreeSet<String>,
         /// The declared tools as the chat template expects them.
-        template: OpaqueJson,
+        template: Option<OpaqueJson>,
         constraint: Option<infer_model_input::ToolConstraints>,
     },
 }
 
 impl ToolPolicy {
-    pub(super) fn constraint(&self) -> Option<infer_model_input::ToolConstraints> {
+    pub(super) const fn constraint(&self) -> Option<&infer_model_input::ToolConstraints> {
         match self {
             Self::Disabled => None,
-            Self::Auto { constraint, .. } => constraint.clone(),
+            Self::Auto { constraint, .. } => constraint.as_ref(),
+        }
+    }
+
+    /// Take ownership of the generation constraint without cloning the tool schema tree.
+    pub(super) const fn take_constraint(&mut self) -> Option<infer_model_input::ToolConstraints> {
+        match self {
+            Self::Disabled => None,
+            Self::Auto { constraint, .. } => constraint.take(),
         }
     }
 
@@ -65,10 +97,18 @@ impl ToolPolicy {
         }
     }
     /// Declared tools for the chat template.
-    pub(super) fn template(&self) -> Option<OpaqueJson> {
+    #[cfg(test)]
+    pub(super) const fn template(&self) -> Option<&OpaqueJson> {
         match self {
             Self::Disabled => None,
-            Self::Auto { template, .. } => Some(template.clone()),
+            Self::Auto { template, .. } => template.as_ref(),
+        }
+    }
+    /// Take ownership of the template tools without cloning the tool schema tree.
+    pub(super) const fn take_template(&mut self) -> Option<OpaqueJson> {
+        match self {
+            Self::Disabled => None,
+            Self::Auto { template, .. } => template.take(),
         }
     }
     /// Whether a completed response should be parsed for calls.
@@ -272,7 +312,7 @@ impl GenerationRequest {
         });
         Ok(ToolPolicy::Auto {
             declared: names,
-            template: OpaqueJson(template),
+            template: Some(OpaqueJson(template)),
             constraint,
         })
     }
@@ -301,14 +341,14 @@ impl GenerationRequest {
             }
             history.reasoning = message
                 .reasoning_content
-                .clone()
+                .take()
                 .filter(|reasoning| !reasoning.is_empty());
             if !message.tool_calls.is_empty() && message.role != "assistant" {
                 return Err(Error::invalid(
                     "only an assistant message may carry tool_calls",
                 ));
             }
-            for call in &message.tool_calls {
+            for call in message.tool_calls {
                 if call.id.trim().is_empty() {
                     return Err(Error::invalid("tool call id must not be empty"));
                 }
@@ -322,23 +362,23 @@ impl GenerationRequest {
                     return Err(Error::invalid("tool call ids must be unique"));
                 }
                 history.tool_calls.push(ToolCall {
-                    id: call.id.clone(),
-                    name: call.function.name.clone(),
-                    arguments: call.function.arguments.clone(),
+                    id: call.id,
+                    name: call.function.name,
+                    arguments: call.function.arguments,
                 });
             }
-            if let Some(id) = &message.tool_call_id {
+            if let Some(id) = message.tool_call_id.take() {
                 if message.role != "tool" {
                     return Err(Error::invalid("only a tool message may carry tool_call_id"));
                 }
                 // A result must answer a call the same history contains. History may reference
                 // tools that are no longer declared; it just cannot invent an association.
-                if !call_ids.contains(id) {
+                if !call_ids.contains(&id) {
                     return Err(Error::invalid(
                         "tool result must answer an earlier assistant tool call",
                     ));
                 }
-                history.tool_call_id = Some(id.clone());
+                history.tool_call_id = Some(id);
             } else if message.role == "tool" {
                 return Err(Error::invalid("a tool message requires tool_call_id"));
             }
@@ -363,7 +403,7 @@ impl GenerationRequest {
             .and_then(|bytes| {
                 bytes.checked_add(self.tools.as_deref().map_or(0, |tools| {
                     tools.iter().fold(0usize, |sum, tool| {
-                        sum.saturating_add(serde_json::to_string(tool).map_or(0, |s| s.len()))
+                        sum.saturating_add(serialized_json_len(tool))
                     })
                 }))
             });

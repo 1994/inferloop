@@ -56,7 +56,6 @@ futures-channel = { workspace = true, optional = true }
 
 [dev-dependencies]
 infer-cuda-acceptance.workspace = true
-infer-models.workspace = true
 infer-runtime.workspace = true
 infer-workloads.workspace = true
 clap.workspace = true

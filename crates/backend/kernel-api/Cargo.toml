@@ -12,7 +12,3 @@ workspace = true
 infer-core.workspace = true
 infer-ir.workspace = true
 infer-spi.workspace = true
-serde.workspace = true
-
-[dev-dependencies]
-infer-ir.workspace = true

@@ -34,9 +34,6 @@ tokenizers.workspace = true
 memmap2.workspace = true
 regex.workspace = true
 
-[dev-dependencies]
-infer-compiler.workspace = true
-
 [[example]]
 name = "config-graph"
 
