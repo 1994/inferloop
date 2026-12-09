@@ -5,6 +5,7 @@
 //! kernels read each row's position, token and page-table offset from the row table, and
 //! recurrent kernels advance each run through the state its entry of the address table names.
 use super::forward::{HeadRow, Readout};
+use super::hazards::Hazards;
 use super::{EncodedOp, MetalBackend, Sequence};
 use crate::device::{MetalDevice, PassTimestamps};
 use infer_core::{Error, Result};
@@ -12,7 +13,7 @@ use infer_ir::{
     BackboneKind, ExecutionProgram, ExecutionTask, OutputReadout, PleNgram, StepPlan, TensorOp,
 };
 use infer_kernel_api::abi::{RowInfo, RowSpan, RunInfo};
-use metal::{Buffer, MTLResourceUsage, ResourceRef};
+use metal::{Buffer, MTLDispatchType, MTLResourceUsage, ResourceRef};
 use std::collections::VecDeque;
 use std::mem::take;
 use std::{ops::Range, time::Instant};
@@ -305,7 +306,11 @@ impl MetalBackend {
             .then(|| self.sequences[&runs[0].task.state].probes.clone())
             .flatten();
         let mut dispatches = 0;
-        let mut pass = NodePasses::default();
+        let mut pass = NodePasses {
+            open: None,
+            timed: false,
+            hazards: take(&mut self.hazards),
+        };
         for (index, ((node, prepared), compiled)) in self
             .graph
             .nodes
@@ -336,7 +341,8 @@ impl MetalBackend {
                     },
                     runs: 1,
                 });
-            let encoded = self.encode_node(compute, prepared, &tables, index, span)?;
+            let encoded =
+                self.encode_node(compute, prepared, &tables, index, span, &mut pass.hazards)?;
             self.timer.encoded(index, encoded);
             dispatches += encoded;
             if let Some(probes) = &probes
@@ -369,6 +375,7 @@ impl MetalBackend {
             );
         }
         pass.close();
+        self.hazards = take(&mut pass.hazards);
         self.encode_readouts(command, runs, logits)?;
         Ok(dispatches)
     }
@@ -437,10 +444,11 @@ fn record_pass_traces(
 
 /// The compute pass the nodes of one graph pass encode into. A timed node gets a pass of its
 /// own whose boundaries sample timestamps, so no other node shares its measurement.
-#[derive(Default)]
 struct NodePasses<'a> {
     open: Option<&'a metal::ComputeCommandEncoderRef>,
     timed: bool,
+    /// Accesses since the open pass's last barrier; a new pass starts with none.
+    hazards: Hazards,
 }
 
 impl<'a> NodePasses<'a> {
@@ -468,6 +476,7 @@ impl<'a> NodePasses<'a> {
             encoder.end_encoding();
         }
         self.timed = false;
+        self.hazards.reset();
     }
 }
 
@@ -488,7 +497,8 @@ fn open_compute<'a>(
 ) -> Result<&'a metal::ComputeCommandEncoderRef> {
     let encoder = match timed {
         Some((stamps, slot)) => stamps.open(command, slot)?,
-        None => command.new_compute_command_encoder(),
+        // Launches overlap unless a barrier orders them (see `hazards`).
+        None => command.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent),
     };
     if !resident.is_empty() {
         let resources: Vec<&ResourceRef> = resident.iter().map(|buffer| &***buffer).collect();

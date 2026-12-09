@@ -2,6 +2,7 @@ mod checkpoint;
 mod completion;
 mod execution;
 mod forward;
+mod hazards;
 mod inspection;
 mod loading;
 mod pass;
@@ -266,6 +267,8 @@ pub struct MetalBackend {
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Per-task plain-greedy results of the step in flight: token bits and an all-finite flag.
     greedy: Buffer,
+    /// Reused access record of a concurrent pass, kept between steps for its capacity.
+    hazards: hazards::Hazards,
 }
 fn bytes(n: usize) -> Result<u64> {
     (n as u64)

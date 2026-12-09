@@ -440,6 +440,17 @@ impl Dispatch {
         &self.words[..self.len]
     }
 }
+/// Orders every buffer access encoded before this point in a concurrent pass before every access
+/// encoded after it.
+pub fn buffer_barrier(encoder: &ComputeCommandEncoderRef) {
+    use objc::{msg_send, sel, sel_impl};
+    /// `MTLBarrierScopeBuffers`.
+    const BUFFERS: u64 = 1;
+    // SAFETY: `memoryBarrierWithScope:` is a documented MTLComputeCommandEncoder selector taking
+    // an MTLBarrierScope bit mask; the encoder is open (callers hold it between creation and
+    // `end_encoding`).
+    let () = unsafe { msg_send![encoder, memoryBarrierWithScope: BUFFERS] };
+}
 /// Calls `wake` on a Metal thread once `command` completes or fails, so its owner need not poll.
 pub fn wake_on_completion(command: &CommandBufferRef, wake: Arc<dyn Fn() + Send + Sync>) {
     let handler = ConcreteBlock::new(move |_: &CommandBufferRef| wake()).copy();
