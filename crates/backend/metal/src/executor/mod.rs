@@ -1,4 +1,5 @@
 mod checkpoint;
+mod chunking;
 mod completion;
 mod execution;
 mod forward;
