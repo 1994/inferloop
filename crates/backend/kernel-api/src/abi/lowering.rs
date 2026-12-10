@@ -141,21 +141,7 @@ impl NodeArgs {
                 taps: word(*kernel)?,
                 encodings,
             }),
-            TensorOp::Delta {
-                key_heads,
-                value_heads,
-                key_dim,
-                value_dim,
-                value_order,
-            } => Self::Delta(DeltaArgs {
-                width,
-                key_heads: word(*key_heads)?,
-                value_heads: word(*value_heads)?,
-                key_dim: word(*key_dim)?,
-                value_dim: word(*value_dim)?,
-                key_run: word(value_order.key_run(*key_heads, *value_heads))?,
-                encodings,
-            }),
+            TensorOp::Delta { .. } => Self::delta(&node.op, width, encodings)?,
             TensorOp::GatedNorm { head_dim, epsilon } => Self::GatedNorm(GatedNormArgs {
                 width,
                 head_dim: word(*head_dim)?,
@@ -204,6 +190,28 @@ impl NodeArgs {
             | TensorOp::LayerNorm { .. }
             | TensorOp::Bias => Self::unsupported(&node.op)?,
         })
+    }
+
+    fn delta(op: &TensorOp, width: u32, encodings: u32) -> Result<Self> {
+        let TensorOp::Delta {
+            key_heads,
+            value_heads,
+            key_dim,
+            value_dim,
+            value_order,
+        } = op
+        else {
+            return Self::unsupported(op);
+        };
+        Ok(Self::Delta(DeltaArgs {
+            width,
+            key_heads: word(*key_heads)?,
+            value_heads: word(*value_heads)?,
+            key_dim: word(*key_dim)?,
+            value_dim: word(*value_dim)?,
+            key_run: word(value_order.key_run(*key_heads, *value_heads))?,
+            encodings,
+        }))
     }
 
     fn unsupported(op: &TensorOp) -> Result<Self> {

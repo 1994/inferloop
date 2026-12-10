@@ -50,7 +50,7 @@ pub fn erf(x: f64) -> f64 {
     clippy::cast_possible_truncation,
     reason = "references compute in f64 and round once to the f32 tensors"
 )]
-fn round(value: f64) -> f32 {
+const fn round(value: f64) -> f32 {
     value as f32
 }
 
@@ -74,12 +74,14 @@ fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32], epsilon: f32) -> Result<V
     let inverse = 1.0 / (variance + f64::from(epsilon)).sqrt();
     Ok(x.iter()
         .zip(weight.iter().zip(bias))
-        .map(|(v, (w, b))| round((f64::from(*v) - mean) * inverse * f64::from(*w) + f64::from(*b)))
+        .map(|(v, (w, b))| {
+            round(((f64::from(*v) - mean) * inverse).mul_add(f64::from(*w), f64::from(*b)))
+        })
         .collect())
 }
 
 /// One row of an encoder operator; `None` for operators this module does not own.
-pub(crate) fn execute(op: &TensorOp, inputs: &[&[f32]]) -> Option<Result<Vec<f32>>> {
+pub fn execute(op: &TensorOp, inputs: &[&[f32]]) -> Option<Result<Vec<f32>>> {
     Some(match op {
         TensorOp::GeluErf => Ok(inputs[0].iter().map(|x| gelu_erf(*x)).collect()),
         TensorOp::LayerNorm { epsilon } => layer_norm(inputs[0], inputs[1], inputs[2], *epsilon),

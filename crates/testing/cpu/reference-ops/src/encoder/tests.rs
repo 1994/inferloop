@@ -42,7 +42,7 @@ fn layer_norm_centers_scales_and_shifts_each_row() -> Result<()> {
         -1.5 * unit,
         -0.5 * unit,
         2.0 * 0.5 * unit,
-        2.0 * 1.5 * unit + 1.0,
+        (2.0 * 1.5f64).mul_add(unit, 1.0),
     ]
     .map(|v| v as f32);
     for (got, want) in rows.iter().zip(expected) {
@@ -62,7 +62,7 @@ fn exact_gelu_and_bias_follow_their_definitions() -> Result<()> {
         .transpose()?
         .unwrap_or_default();
     // 0.5 * x * (1 + erf(x / sqrt(2))) with erf(1/sqrt(2)) = 0.682689492137086.
-    let expected = [0.0, 0.841_344_75, -0.158_655_25, 6.0];
+    let expected = [0.0, 0.841_344_7, -0.158_655_3, 6.0];
     for (got, want) in gelu.iter().zip(expected) {
         assert!((got - want).abs() < 1e-6, "{got} vs {want}");
     }
