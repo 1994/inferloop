@@ -96,6 +96,53 @@ EXPERT_DENSE("bf16", Bf16Weights)
 EXPERT_DENSE("f16", F16Weights)
 #define EXPERT_FORMAT(NAME, TYPE, CODE) EXPERT_BLOCKS(NAME, TYPE)
 BLOCK_FORMATS(EXPERT_FORMAT)
+// Routed expert projection for multi-row passes: one threadgroup per (output tile, expert)
+// gathers the tasks (row, rank) that chose its expert, then multiplies them EXPERT_MMA_TOKENS at a time
+// through the shared matrix tile, so each expert's weights are read once per token tile instead
+// of once per task. Its tile is EXPERT_MMA_OUTPUTS wide and EXPERT_MMA_TOKENS tall: a prompt
+// chunk gives an expert only a few tasks, and a wide tile lets every thread decode a weight row.
+// Tasks of one expert are independent, so the gather order does not change
+// any result. At most EXPERT_MATRIX_MAX_ROWS rows (an expert appears once per row).
+struct TaskRows {
+  device const float* x; device float* out; threadgroup const uint* tasks;
+  uint first, count, active, inputs, outputs, routed; float scale;
+  device const float* input(uint i) const {
+    if(first+i>=count) return nullptr;
+    uint task=tasks[first+i];
+    return x+(routed!=0 ? task*inputs : (task/active)*inputs);
+  }
+  void store(uint i, uint output, float value) const { out[tasks[first+i]*outputs+output]=value*scale; }
+};
+template<typename S, bool GROUPED>
+kernel void expert_matrix(BUFFERS(ExpertLinearArgs), uint2 tile [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float weights[EXPERT_MMA_OUTPUTS*MMA_DEPTH];
+  threadgroup float staged[EXPERT_MMA_TOKENS*MMA_DEPTH];
+  threadgroup uint tasks[EXPERT_MATRIX_MAX_ROWS];
+  threadgroup atomic_uint count;
+  uint expert=tile.y;
+  if(tid==0) atomic_store_explicit(&count,0,memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint total=s.rows*p.active;
+  for(uint task=tid;task<total;task+=MMA_THREADS) {
+    uint row=task/p.active, rank=task%p.active;
+    if(uint(w[row*2*p.active+rank])==expert) tasks[atomic_fetch_add_explicit(&count,1,memory_order_relaxed)]=task;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint found=atomic_load_explicit(&count,memory_order_relaxed);
+  float scale=p.scaled!=0 ? z[expert] : 1.0f;
+  for(uint first=0;first<found;first+=EXPERT_MMA_TOKENS) {
+    TaskRows rows{x, out, tasks, first, found, p.active, p.inputs, p.outputs, p.routed, scale};
+    matrix_tile<S,GROUPED,EXPERT_MMA_OUTPUTS>(v, expert*p.outputs, tile.x*EXPERT_MMA_OUTPUTS, p.outputs, p.inputs, rows, weights, staged, tid, sg);
+  }
+}
+#define EXPERT_MATRIX(NAME, STAGE, GROUPED_FLAG) \
+template [[host_name("expert_matrix_" NAME)]] kernel void expert_matrix<STAGE,GROUPED_FLAG>(BUFFERS(ExpertLinearArgs), uint2, uint, uint);
+EXPERT_MATRIX("f32", DenseF32, false)
+EXPERT_MATRIX("bf16", DenseBf16, false)
+EXPERT_MATRIX("f16", DenseF16, false)
+#define EXPERT_MATRIX_FORMAT(NAME, TYPE, CODE) EXPERT_MATRIX(NAME, GroupedStage<TYPE>, true)
+BLOCK_FORMATS(EXPERT_MATRIX_FORMAT)
 kernel void moe_combine(BUFFERS(MoeCombineArgs), THREAD) {
   if(t>=p.hidden*s.rows) return;
   uint row=t/p.hidden, i=t%p.hidden;

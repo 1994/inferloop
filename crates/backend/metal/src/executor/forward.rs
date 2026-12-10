@@ -449,7 +449,7 @@ impl MetalBackend {
     /// Metal launch geometry for a lowered node: per token row, either grid work items or
     /// threadgroups of a chosen width for the cooperative kernels.
     fn dispatches(&self, args: NodeArgs, outputs: &[Buffer]) -> Result<Vec<NodeDispatch>> {
-        let (columns, matrix) = match &args {
+        let (columns, matrix, experts) = match &args {
             NodeArgs::Linear(a) => (
                 a.outputs as usize,
                 u64::from(a.inputs)
@@ -457,8 +457,18 @@ impl MetalBackend {
                     .then(|| StorageEncoding::unpack(a.encodings, 1))
                     .transpose()?
                     .map(Pipeline::LinearMatrix),
+                None,
             ),
-            _ => (0, None),
+            NodeArgs::ExpertLinear(a) => (
+                a.outputs as usize,
+                u64::from(a.inputs)
+                    .is_multiple_of(MMA_DEPTH)
+                    .then(|| StorageEncoding::unpack(a.encodings, EXPERT_BANK_SLOT))
+                    .transpose()?
+                    .map(Pipeline::ExpertMatrix),
+                Some(a.experts),
+            ),
+            _ => (0, None, None),
         };
         let plan = self.dispatch_plan(args)?;
         let mut next_output = outputs.iter();
@@ -489,9 +499,13 @@ impl MetalBackend {
                     Dispatch::grouped(pipeline, &words, items as usize, threads)?
                 }
                 .with_columns(columns);
-                if let Some(matrix) = matrix {
-                    dispatch = dispatch.with_matrix(matrix)?;
-                }
+                dispatch = match (matrix, experts) {
+                    (Some(matrix), Some(experts)) => {
+                        dispatch.with_expert_matrix(matrix, experts)?
+                    }
+                    (Some(matrix), None) => dispatch.with_matrix(matrix)?,
+                    (None, _) => dispatch,
+                };
                 Ok(NodeDispatch {
                     dispatch,
                     output,

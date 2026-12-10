@@ -18,9 +18,9 @@ use crate::constants::TILED_PREFILL_TILE_ROWS;
 use crate::constants::{
     ATTENTION_BLOCK_DIM_STEP, ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_ROWS, ATTENTION_BLOCK_THREADS,
     ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, ATTENTION_TILE_VALUES, BIDIR_ATTENTION_LANE_DIMS,
-    BIDIR_ATTENTION_SIMDGROUPS, BLOCK_PASS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_ROWS,
-    MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS,
-    MMA_TOKENS, SIMD_LANES,
+    BIDIR_ATTENTION_SIMDGROUPS, BLOCK_PASS, DELTA_MAX_KEY_DIM, EXPERT_MATRIX_MAX_ROWS,
+    EXPERT_MMA_OUTPUTS, EXPERT_MMA_TOKENS, GEMV_OUTPUTS, GEMV_ROWS, MAX_DEPTH_SOURCES,
+    MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS, MMA_TOKENS, SIMD_LANES,
 };
 use crate::executor::MetalBackend;
 use crate::kv_element::KvElement;
@@ -120,6 +120,9 @@ pub enum Pipeline {
     LinearBlocksRows(StorageEncoding),
     /// Matrix-unit projection tile for multi-row dispatches, by weight storage.
     LinearMatrix(StorageEncoding),
+    /// Matrix-unit routed expert projection for multi-row dispatches: one threadgroup per
+    /// (output tile, expert) gathers the tasks routed to its expert, by bank storage.
+    ExpertMatrix(StorageEncoding),
 }
 /// Weight storages stored as whole blocks per row, in pipeline-table order: the grouped formats
 /// this backend declares, then every MLX affine format.
@@ -226,6 +229,12 @@ impl Pipeline {
                     .chain(block_encodings())
                     .map(Self::ExpertLinear),
             )
+            .chain(
+                MATRIX_DENSE
+                    .into_iter()
+                    .chain(block_encodings())
+                    .map(Self::ExpertMatrix),
+            )
     }
     /// Position in the compiled pipeline table; resolved when a dispatch is prepared.
     fn slot(self) -> Result<usize> {
@@ -266,6 +275,7 @@ impl Pipeline {
             | Self::Linear
             | Self::LinearPrefill
             | Self::LinearMatrix(_)
+            | Self::ExpertMatrix(_)
             | Self::Split
             | Self::Rope
             | Self::Unary
@@ -326,6 +336,9 @@ impl Pipeline {
             }
             Self::ExpertLinear(encoding) => {
                 return Cow::Owned(format!("expert_{}", storage_label(encoding)));
+            }
+            Self::ExpertMatrix(encoding) => {
+                return Cow::Owned(format!("expert_matrix_{}", storage_label(encoding)));
             }
             Self::KvAppend(element) => {
                 return Cow::Owned(format!("kv_append_{}", element.label()));
@@ -396,6 +409,9 @@ pub struct Dispatch {
     /// The matrix-unit projection (and its slot) a dispatch of at least `MMA_MIN_ROWS` rows
     /// runs instead.
     matrix: Option<usize>,
+    /// Threadgroup rows of the matrix launch when they do not follow the token rows: one per
+    /// expert for routed expert projections.
+    matrix_experts: Option<u64>,
 }
 impl Dispatch {
     /// A launch of `items` work items per row.
@@ -437,6 +453,7 @@ impl Dispatch {
             group_threads,
             columns: 0,
             matrix: None,
+            matrix_experts: None,
         })
     }
     /// Records a projection's output columns for the tiled multi-row GEMM.
@@ -451,6 +468,16 @@ impl Dispatch {
     /// Rejects a pipeline missing from the compiled table.
     pub fn with_matrix(mut self, matrix: Pipeline) -> Result<Self> {
         self.matrix = Some(matrix.slot()?);
+        Ok(self)
+    }
+    /// Records the matrix-unit expert projection that serves multi-row dispatches of a routed
+    /// expert projection over `experts` experts.
+    ///
+    /// # Errors
+    /// Rejects a pipeline missing from the compiled table.
+    pub fn with_expert_matrix(mut self, matrix: Pipeline, experts: u32) -> Result<Self> {
+        self.matrix = Some(matrix.slot()?);
+        self.matrix_experts = Some(u64::from(experts));
         Ok(self)
     }
     fn args(&self) -> &[u32] {
@@ -845,7 +872,11 @@ impl MetalDevice {
         if blocked && u64::from(span.rows) < ATTENTION_BLOCK_ROWS {
             return Ok(());
         }
-        if let Some(matrix) = dispatch.matrix.filter(|_| span.rows >= MMA_MIN_ROWS) {
+        let gathers = dispatch.matrix_experts.is_none() || span.rows <= EXPERT_MATRIX_MAX_ROWS;
+        if let Some(matrix) = dispatch
+            .matrix
+            .filter(|_| span.rows >= MMA_MIN_ROWS && gathers)
+        {
             return self.encode_matrix(encoder, matrix, dispatch, bindings, span);
         }
         let multi_row = dispatch.multi_row.filter(|(pipeline, ..)| {
@@ -974,8 +1005,14 @@ impl MetalDevice {
         Self::bind(encoder, dispatch, bindings, span)?;
         encoder.dispatch_thread_groups(
             MTLSize::new(
-                (dispatch.columns as u64).div_ceil(MMA_OUTPUTS),
-                u64::from(span.rows).div_ceil(MMA_TOKENS),
+                (dispatch.columns as u64).div_ceil(if dispatch.matrix_experts.is_some() {
+                    EXPERT_MMA_OUTPUTS
+                } else {
+                    MMA_OUTPUTS
+                }),
+                dispatch
+                    .matrix_experts
+                    .unwrap_or_else(|| u64::from(span.rows).div_ceil(MMA_TOKENS)),
                 1,
             ),
             MTLSize::new(MMA_THREADS, 1, 1),
@@ -1153,6 +1190,9 @@ fn shader_source() -> String {
         ("MMA_TOKENS", MMA_TOKENS),
         ("MMA_DEPTH", MMA_DEPTH),
         ("MMA_THREADS", MMA_THREADS),
+        ("EXPERT_MATRIX_MAX_ROWS", u64::from(EXPERT_MATRIX_MAX_ROWS)),
+        ("EXPERT_MMA_OUTPUTS", EXPERT_MMA_OUTPUTS),
+        ("EXPERT_MMA_TOKENS", EXPERT_MMA_TOKENS),
         ("MAX_SIMDGROUPS", MAX_SIMDGROUPS),
         ("MAX_DEPTH_SOURCES", MAX_DEPTH_SOURCES),
         ("SIMD_LANES", SIMD_LANES),
