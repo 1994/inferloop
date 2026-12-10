@@ -59,6 +59,7 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
                 block_size: selection.block_size.unwrap_or(DEFAULT_KV_PAGE_TOKENS),
                 kv_cache_blocks: selection.num_gpu_blocks_override,
                 prefill_chunk_tokens: selection.max_num_batched_tokens.unwrap_or(default_chunk),
+                explicit_prefill_chunk: selection.max_num_batched_tokens.is_some(),
                 upload_staging_bytes: selection
                     .upload_staging_mib
                     .unwrap_or(DEFAULT_STAGING_MIB)

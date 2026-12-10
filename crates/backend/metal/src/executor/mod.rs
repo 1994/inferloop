@@ -64,6 +64,11 @@ pub struct MetalConfig {
     /// Maximum rows in a layer-major prefill chunk. Decode uses one row.
     #[serde(default = "default_prefill_chunk")]
     pub prefill_chunk_tokens: usize,
+    /// Whether the operator chose `prefill_chunk_tokens` rather than taking
+    /// [`MetalBackend::default_prefill_chunk_tokens`]. A derived width is reported as automatic,
+    /// so serving funds each round's decodes beside a full prompt chunk.
+    #[serde(default)]
+    pub explicit_prefill_chunk: bool,
     /// Temporary upload buffer budget, independent of device-resident weight memory.
     #[serde(default = "default_staging_bytes")]
     pub upload_staging_bytes: usize,
@@ -93,6 +98,7 @@ impl Default for MetalConfig {
             probe_bytes: 0,
             kv_cache_blocks: None,
             prefill_chunk_tokens: default_prefill_chunk(),
+            explicit_prefill_chunk: false,
             upload_staging_bytes: default_staging_bytes(),
             kv_cache: default_kv_cache(),
             device_timing: DeviceTimingConfig::default(),
