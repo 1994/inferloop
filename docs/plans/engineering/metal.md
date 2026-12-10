@@ -168,6 +168,7 @@ Apple GPU 的分层远少于 CUDA：一家厂商、统一内存、M1 起都有 `
 | M6 | PR #341：MoE（专家库 ABI：激活、路由、拼接专家库三槽）；两个 MoE tiny 包与官方 golden 一致 |
 | G4 + M5（二） | PR #343：`RowInfo`/`RunInfo` 行表 + 递归状态地址表，embedding/RoPE/KV/attention/conv/delta 也一次 launch；0.6B C16 143 → 152，2B Q4_K_M C4 51 → 54 tok/s |
 | 调整 | 合批先于设备端采样（G3）：前者是 N 倍权重读取，后者每 token 节省亚毫秒回读 |
+| M3（二） | PR #410–#412：decode attention 的相对位置偏置改为按 lane 分 rank 归约；prompt 行走分块矩阵单元 attention（32 行 × 1 head，跨 run 的块留给逐行 kernel）；多行 pass 的路由专家按专家收集任务后走矩阵单元 tile。Inkling Q2 约 2.5k token TTFT 89.5 → 27.1 s（llama.cpp pp512 约 146 tok/s，约 17 s），长上下文 TPOT 85.8 → 67 ms；Qwen3.5-2B TTFT 8.67 → 7.0 s。剩余瓶颈：专家 FP32 tile 约 1.2 TFLOPS，半精度 tile 需要数值契约决定 |
 | 下一步（性能） | 2–15 行的投影：现有 4 行块 kernel 每 4 行解码一次权重、按输出重读激活，8 行一步约为 1 行的 4 倍。已试：降低矩阵单元阈值（4 行时 2B C8 58.9 → 39.3）与 8 token 矩阵瓦片（C4 56 → 34）都更差，未合入。方向：激活常驻 threadgroup、每个权重只解码一次的小批 GEMV |
 
 ## 8. 复现命令

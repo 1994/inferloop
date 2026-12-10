@@ -83,3 +83,9 @@ AR1（第一步，调度侧）：
 AR6（第一步）：
 - **改动**：frontdoor 的 ingress 预算（处于准备阶段的请求数上限）原来只按 CPU worker 数算（`2 × workers`，10 核 Mac 上是 6），一个批次大小的突发就会被 429 拒掉，而引擎其实还有余量。现在至少覆盖引擎的一个批次（`max_num_seqs`），和 engine submission 队列的定界方式一致。
 - **暂不改的**：`DEFAULT_WORKER_RESERVE` 本身没动，它影响的是 CPU 线程争用，需要单独测量。
+
+Prefill（M3 第二半，#410–#412）：
+- **现象**：Inkling 约 2.5k token 的 prompt TTFT 89.5 s。节点计时显示，每个 256 行 chunk 5.5 s 里有 4.3 s 花在路由专家投影上。原因是 prefill 也按"行 × 激活专家"逐个任务跑 GEMV，每个任务都重读整块专家权重。
+- **架构根因**：kernel 选择只看"是否多行"，不看任务结构。专家投影多行时，应该按专家分组成 GEMM。
+- **改法**：矩阵单元 tile 抽成按"token 行来源"参数化的模板，dense 投影和专家投影共用；专家路径每个 threadgroup 从路由表里收集自己专家的任务。attention 同理：prompt 行走分块 kernel，跨 run 的块仍由逐行 kernel 处理，两边用同一个覆盖判定。
+- **结果**：TTFT 89.5 → 27.1 s。
