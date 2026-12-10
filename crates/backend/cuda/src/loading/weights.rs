@@ -172,13 +172,15 @@ impl ProjectionWeight {
                     device.runtime().upload(scaling)?,
                 ))
             }
-            WeightEncoding::Nvfp4 => Self::load_nvfp4(device, package, weight),
+            WeightEncoding::Nvfp4 | WeightEncoding::Nvfp4Amax => {
+                Self::load_nvfp4(device, package, weight)
+            }
             WeightEncoding::GroupedInt(_) => Self::load_grouped_int(device, package, weight),
             WeightEncoding::MlxAffine(_) => Err(Error::unsupported(
                 "MLX affine weights have no CUDA kernel; run them on Metal",
             )),
-            WeightEncoding::Nvfp4Amax | WeightEncoding::Mxfp8 => Err(Error::unsupported(
-                "weight-only NVFP4 and MXFP8 bind as expert banks, not projections",
+            WeightEncoding::Mxfp8 => Err(Error::unsupported(
+                "MXFP8 binds as expert banks, not projections",
             )),
             WeightEncoding::Fp8Block => {
                 let values = codes(package, weight.data())?;
@@ -365,16 +367,7 @@ impl ProjectionWeight {
         let scale = weight
             .scale()
             .ok_or_else(|| Error::invalid("missing NVFP4 block scale"))?;
-        let global = weight
-            .global_scale()
-            .ok_or_else(|| Error::invalid("missing NVFP4 global scale"))?;
-        let global = floats(package, global)?;
-        let [global] = global.as_slice() else {
-            return Err(Error::invalid("NVFP4 global scale must be scalar"));
-        };
-        if !global.is_finite() || *global <= 0.0 {
-            return Err(Error::invalid("invalid NVFP4 global scale"));
-        }
+        let global = &inverse_global_scale(package, weight)?;
         let values = package.read_view(weight.data(), STAGING)?;
         let scaling = package.read_view(scale, STAGING)?;
         if native {
@@ -432,6 +425,56 @@ impl ProjectionWeight {
         };
         device.runtime().read(&output)
     }
+}
+
+/// The per-matrix factor of a weight-only NVFP4 tensor: `amax`, divided by its outer
+/// denominator when the checkpoint stores one. A decoded value is `code * block_scale * factor`.
+///
+/// # Errors
+/// Rejects a non-NVFP4 weight, a non-scalar factor, or a factor that is not finite and positive.
+pub(crate) fn nvfp4_factor(package: &mut QuantizedPackage, weight: &DeviceWeight) -> Result<f32> {
+    let DeviceWeight::Nvfp4Amax {
+        amax, denominator, ..
+    } = weight
+    else {
+        return Err(Error::invalid(
+            "weight-only NVFP4 factor of another encoding",
+        ));
+    };
+    let mut factor = scalar(package, amax, "NVFP4 factor")?;
+    if let Some(denominator) = denominator {
+        factor /= scalar(package, denominator, "NVFP4 denominator")?;
+    }
+    if !factor.is_finite() || factor <= 0.0 {
+        return Err(Error::invalid("invalid NVFP4 factor"));
+    }
+    Ok(factor)
+}
+
+/// The inverse global scale the FP4 projection kernels divide by, for either NVFP4 encoding:
+/// stored directly by compressed-tensors, or the reciprocal of a modelopt factor.
+fn inverse_global_scale(package: &mut QuantizedPackage, weight: &DeviceWeight) -> Result<f32> {
+    let global = match weight.encoding() {
+        WeightEncoding::Nvfp4Amax => 1.0 / nvfp4_factor(package, weight)?,
+        _ => {
+            let global = weight
+                .global_scale()
+                .ok_or_else(|| Error::invalid("missing NVFP4 global scale"))?;
+            scalar(package, global, "NVFP4 global scale")?
+        }
+    };
+    if !global.is_finite() || global <= 0.0 {
+        return Err(Error::invalid("invalid NVFP4 global scale"));
+    }
+    Ok(global)
+}
+
+fn scalar(package: &mut QuantizedPackage, source: &WeightSource, what: &str) -> Result<f32> {
+    let values = floats(package, source)?;
+    let [value] = values.as_slice() else {
+        return Err(Error::invalid(format!("{what} must be scalar")));
+    };
+    Ok(*value)
 }
 
 #[cfg(test)]
