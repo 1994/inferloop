@@ -8,7 +8,7 @@
 )]
 use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::encoder::{
-    ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers, EncoderAttentionSpec,
+    Conv2dGeometry, ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers, EncoderAttentionSpec,
     EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode,
     EncoderQkvBuffers, EncoderQkvNormRope, EncoderQkvVariant,
 };
@@ -51,7 +51,7 @@ const HEAD_DIM_256: usize = 256;
 /// Supported full-attention head dimension.
 const HEAD_DIM_512: usize = 512;
 /// Every entry point in the encoder PTX module.
-const ENTRIES: [&str; 25] = [
+const ENTRIES: [&str; 31] = [
     "encoder_embed_scale_bf16",
     "encoder_rmsnorm_bf16",
     "encoder_rmsnorm_bf16_v128",
@@ -77,6 +77,12 @@ const ENTRIES: [&str; 25] = [
     "encoder_vision_qkv_rope2d_bf16",
     "encoder_vision_pool_unit_norm_bf16",
     "encoder_scatter_rows_bf16",
+    "encoder_layernorm_bias_bf16",
+    "encoder_gelu_erf_bf16",
+    "encoder_bias_add_bf16",
+    "encoder_add_bf16",
+    "encoder_im2col_bf16",
+    "encoder_map_tokens_bf16",
 ];
 
 struct Entries(BTreeMap<&'static str, Arc<Function>>);
@@ -844,6 +850,206 @@ impl Encoder for TileEncoder {
                 Argument::I32(index(start_row)?),
                 Argument::I32(index(count)?),
                 Argument::I32(index(hidden)?),
+            ],
+        )
+    }
+
+    fn layernorm_bias(
+        &self,
+        stream: usize,
+        (out, x): (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        (weight, bias): (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        (rows, dim): (usize, usize),
+        eps: f32,
+    ) -> Result<()> {
+        let total = rows
+            .checked_mul(dim)
+            .ok_or_else(|| Error::invalid("encoder layer norm extent overflow"))?;
+        check_len(out, total, "layer norm out")?;
+        check_len(x, total, "layer norm input")?;
+        check_len(weight, dim, "layer norm weight")?;
+        check_len(bias, dim, "layer norm bias")?;
+        if total == 0 {
+            return Ok(());
+        }
+        self.launch(
+            stream,
+            "encoder_layernorm_bias_bf16",
+            (
+                u32::try_from(rows).map_err(|_| Error::invalid("encoder rows exceed u32"))?,
+                BLOCK_THREADS_256,
+            ),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::buffer(weight),
+                Argument::buffer(bias),
+                Argument::I32(index(rows)?),
+                Argument::I32(index(dim)?),
+                Argument::F32(eps),
+            ],
+        )
+    }
+
+    fn gelu_erf(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        count: usize,
+    ) -> Result<()> {
+        check_len(out, count, "gelu out")?;
+        check_len(x, count, "gelu input")?;
+        if count == 0 {
+            return Ok(());
+        }
+        self.launch(
+            stream,
+            "encoder_gelu_erf_bf16",
+            (grid(count, BLOCK_THREADS_256)?, BLOCK_THREADS_256),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::I32(index(count)?),
+            ],
+        )
+    }
+
+    fn bias_add(
+        &self,
+        stream: usize,
+        (out, x): (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        bias: Buffer<'_, Bf16>,
+        (rows, dim): (usize, usize),
+    ) -> Result<()> {
+        let total = rows
+            .checked_mul(dim)
+            .ok_or_else(|| Error::invalid("encoder bias extent overflow"))?;
+        check_len(out, total, "bias out")?;
+        check_len(x, total, "bias input")?;
+        check_len(bias, dim, "bias vector")?;
+        if total == 0 {
+            return Ok(());
+        }
+        self.launch(
+            stream,
+            "encoder_bias_add_bf16",
+            (grid(total, BLOCK_THREADS_256)?, BLOCK_THREADS_256),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::buffer(bias),
+                Argument::I32(index(rows)?),
+                Argument::I32(index(dim)?),
+            ],
+        )
+    }
+
+    fn add(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        (a, b): (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        count: usize,
+    ) -> Result<()> {
+        check_len(out, count, "add out")?;
+        check_len(a, count, "add left")?;
+        check_len(b, count, "add right")?;
+        if count == 0 {
+            return Ok(());
+        }
+        self.launch(
+            stream,
+            "encoder_add_bf16",
+            (grid(count, BLOCK_THREADS_256)?, BLOCK_THREADS_256),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(a),
+                Argument::buffer(b),
+                Argument::I32(index(count)?),
+            ],
+        )
+    }
+
+    fn im2col(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        geometry: Conv2dGeometry,
+    ) -> Result<()> {
+        let [out_h, out_w] = geometry.output()?;
+        let input = [
+            geometry.maps,
+            geometry.height,
+            geometry.width,
+            geometry.channels,
+        ]
+        .into_iter()
+        .try_fold(1usize, usize::checked_mul)
+        .ok_or_else(|| Error::invalid("encoder im2col input overflow"))?;
+        let total = [geometry.maps, out_h, out_w, geometry.columns()?]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .ok_or_else(|| Error::invalid("encoder im2col output overflow"))?;
+        check_len(out, total, "im2col out")?;
+        check_len(x, input, "im2col input")?;
+        if total == 0 {
+            return Ok(());
+        }
+        let [kernel_h, kernel_w] = geometry.kernel;
+        let [stride_h, stride_w] = geometry.stride;
+        let [pad_h, pad_w] = geometry.padding;
+        self.launch(
+            stream,
+            "encoder_im2col_bf16",
+            (grid(total, BLOCK_THREADS_256)?, BLOCK_THREADS_256),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::I32(index(geometry.maps)?),
+                Argument::I32(index(geometry.height)?),
+                Argument::I32(index(geometry.width)?),
+                Argument::I32(index(geometry.channels)?),
+                Argument::I32(index(kernel_h)?),
+                Argument::I32(index(kernel_w)?),
+                Argument::I32(index(stride_h)?),
+                Argument::I32(index(stride_w)?),
+                Argument::I32(index(pad_h)?),
+                Argument::I32(index(pad_w)?),
+                Argument::I32(index(out_h)?),
+                Argument::I32(index(out_w)?),
+            ],
+        )
+    }
+
+    fn map_tokens(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        (maps, height, width, channels): (usize, usize, usize, usize),
+    ) -> Result<()> {
+        let total = [maps, height, width, channels]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .ok_or_else(|| Error::invalid("encoder token map overflow"))?;
+        check_len(out, total, "token map out")?;
+        check_len(x, total, "token map input")?;
+        if total == 0 {
+            return Ok(());
+        }
+        self.launch(
+            stream,
+            "encoder_map_tokens_bf16",
+            (grid(total, BLOCK_THREADS_256)?, BLOCK_THREADS_256),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::I32(index(maps)?),
+                Argument::I32(index(height)?),
+                Argument::I32(index(width)?),
+                Argument::I32(index(channels)?),
             ],
         )
     }

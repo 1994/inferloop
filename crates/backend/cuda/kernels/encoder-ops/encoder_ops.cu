@@ -1853,3 +1853,134 @@ extern "C" __global__ void encoder_pool_bf16(
   }
   out[idx] = f32_to_bf16(sum / static_cast<float>(end - start));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Generic encoder-graph row operators: layer norm with bias, exact GELU, bias and residual add,
+// plus the 2-D convolution stem's im2col and token layout. One block of 256 threads per row for
+// the norm, one thread per element elsewhere; F32 arithmetic on BF16 storage.
+// ---------------------------------------------------------------------------------------------
+
+// LayerNorm on BF16 rows with the biased variance: (x - mean) * rsqrt(var + eps) * w + b.
+extern "C" __global__ void encoder_layernorm_bias_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ weight,
+    const uint16_t* __restrict__ bias,
+    int rows,
+    int dim,
+    float eps) {
+  int row = blockIdx.x;
+  if (row >= rows) return;
+  __shared__ float partials[BLOCK_WARPS];
+  const uint16_t* src = x + static_cast<size_t>(row) * dim;
+  uint16_t* dst = out + static_cast<size_t>(row) * dim;
+  float sum = 0.0f;
+  for (int c = threadIdx.x; c < dim; c += BLOCK_THREADS) {
+    sum += bf16_to_f32(src[c]);
+  }
+  float mean = block_sum_256(sum, partials) / static_cast<float>(dim);
+  float sum_sq = 0.0f;
+  for (int c = threadIdx.x; c < dim; c += BLOCK_THREADS) {
+    float d = bf16_to_f32(src[c]) - mean;
+    sum_sq = __fmaf_rn(d, d, sum_sq);
+  }
+  float inv = rsqrtf(block_sum_256(sum_sq, partials) / static_cast<float>(dim) + eps);
+  for (int c = threadIdx.x; c < dim; c += BLOCK_THREADS) {
+    float d = (bf16_to_f32(src[c]) - mean) * inv;
+    dst[c] = f32_to_bf16(__fmaf_rn(d, bf16_to_f32(weight[c]), bf16_to_f32(bias[c])));
+  }
+}
+
+// Exact GELU: 0.5 * x * (1 + erf(x / sqrt(2))).
+extern "C" __global__ void encoder_gelu_erf_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ x,
+    int count) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= count) return;
+  float v = bf16_to_f32(x[idx]);
+  out[idx] = f32_to_bf16(0.5f * v * (1.0f + erff(v * 0.70710678118654752f)));
+}
+
+// out[r, c] = x[r, c] + bias[c].
+extern "C" __global__ void encoder_bias_add_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ bias,
+    int rows,
+    int dim) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= rows * dim) return;
+  out[idx] = f32_to_bf16(bf16_to_f32(x[idx]) + bf16_to_f32(bias[idx % dim]));
+}
+
+// out = a + b elementwise.
+extern "C" __global__ void encoder_add_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ a,
+    const uint16_t* __restrict__ b,
+    int count) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= count) return;
+  out[idx] = f32_to_bf16(bf16_to_f32(a[idx]) + bf16_to_f32(b[idx]));
+}
+
+// im2col of channel-last maps x[n, h, w, c] into rows (n, oh, ow) of columns ordered (c, kh, kw),
+// the memory order of a [out, in, kh, kw] convolution weight. Out-of-range taps read zero.
+extern "C" __global__ void encoder_im2col_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ x,
+    int maps,
+    int height,
+    int width,
+    int channels,
+    int kernel_h,
+    int kernel_w,
+    int stride_h,
+    int stride_w,
+    int pad_h,
+    int pad_w,
+    int out_h,
+    int out_w) {
+  long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  long long columns = static_cast<long long>(channels) * kernel_h * kernel_w;
+  long long total = static_cast<long long>(maps) * out_h * out_w * columns;
+  if (idx >= total) return;
+  long long row = idx / columns;
+  int column = static_cast<int>(idx - row * columns);
+  int kw = column % kernel_w;
+  int kh = (column / kernel_w) % kernel_h;
+  int c = column / (kernel_w * kernel_h);
+  int ow = static_cast<int>(row % out_w);
+  int oh = static_cast<int>((row / out_w) % out_h);
+  int n = static_cast<int>(row / (static_cast<long long>(out_w) * out_h));
+  int h = oh * stride_h - pad_h + kh;
+  int w = ow * stride_w - pad_w + kw;
+  uint16_t value = 0;
+  if (h >= 0 && h < height && w >= 0 && w < width) {
+    value = x[((static_cast<size_t>(n) * height + h) * width + w) * channels + c];
+  }
+  out[idx] = value;
+}
+
+// Token rows from channel-last maps: out[n * width + w, c * height + h] = x[n, h, w, c], the
+// (channels, height) flattening of each time step that a projection over the stem reads.
+extern "C" __global__ void encoder_map_tokens_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ x,
+    int maps,
+    int height,
+    int width,
+    int channels) {
+  long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  long long features = static_cast<long long>(channels) * height;
+  long long total = static_cast<long long>(maps) * width * features;
+  if (idx >= total) return;
+  long long token = idx / features;
+  int feature = static_cast<int>(idx - token * features);
+  int h = feature % height;
+  int c = feature / height;
+  int w = static_cast<int>(token % width);
+  int n = static_cast<int>(token / width);
+  out[idx] = x[((static_cast<size_t>(n) * height + h) * width + w) * channels + c];
+}

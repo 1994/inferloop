@@ -135,6 +135,49 @@ pub struct EncoderQkvBuffers<'a> {
     pub pos_ids: Buffer<'a, u32>,
 }
 
+/// A 2-D convolution over `maps` channel-last feature maps `[height, width, channels]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Conv2dGeometry {
+    pub maps: usize,
+    pub height: usize,
+    pub width: usize,
+    pub channels: usize,
+    /// `[height, width]` of the kernel, the stride and the zero padding on each side.
+    pub kernel: [usize; 2],
+    pub stride: [usize; 2],
+    pub padding: [usize; 2],
+}
+
+impl Conv2dGeometry {
+    /// Output `[height, width]`: `(input + 2 * padding - kernel) / stride + 1` on each axis.
+    ///
+    /// # Errors
+    /// Rejects a zero stride or a kernel larger than the padded input.
+    pub fn output(&self) -> Result<[usize; 2]> {
+        let axis = |input: usize, axis: usize| {
+            let padded = input
+                .checked_add(2 * self.padding[axis])
+                .ok_or_else(|| Error::invalid("convolution extent overflow"))?;
+            if self.stride[axis] == 0 || self.kernel[axis] == 0 || padded < self.kernel[axis] {
+                return Err(Error::invalid("convolution geometry"));
+            }
+            Ok((padded - self.kernel[axis]) / self.stride[axis] + 1)
+        };
+        Ok([axis(self.height, 0)?, axis(self.width, 1)?])
+    }
+
+    /// Columns of one im2col row: `channels * kernel_height * kernel_width`.
+    ///
+    /// # Errors
+    /// Rejects an overflowing column count.
+    pub fn columns(&self) -> Result<usize> {
+        self.channels
+            .checked_mul(self.kernel[0])
+            .and_then(|c| c.checked_mul(self.kernel[1]))
+            .ok_or_else(|| Error::invalid("convolution column overflow"))
+    }
+}
+
 /// Dimensions and masking parameters for packed bidirectional `FlashAttention`.
 #[derive(Clone, Copy, Debug)]
 pub struct EncoderAttentionSpec {
@@ -437,6 +480,93 @@ pub trait Encoder: Send + Sync {
     ) -> Result<()> {
         let _ = (stream, dst, src, start_row, count, hidden, block_threads);
         Err(unsupported("Encoder::scatter_rows"))
+    }
+
+    /// Layer normalization of BF16 rows with a learned weight and bias (biased variance).
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn layernorm_bias(
+        &self,
+        stream: usize,
+        (out, x): (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        (weight, bias): (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        (rows, dim): (usize, usize),
+        eps: f32,
+    ) -> Result<()> {
+        let _ = (stream, out, x, weight, bias, rows, dim, eps);
+        Err(unsupported("Encoder::layernorm_bias"))
+    }
+
+    /// Exact (erf) GELU of `count` BF16 values.
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn gelu_erf(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        count: usize,
+    ) -> Result<()> {
+        let _ = (stream, out, x, count);
+        Err(unsupported("Encoder::gelu_erf"))
+    }
+
+    /// Add a learned `[dim]` vector to every one of `rows` BF16 rows.
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn bias_add(
+        &self,
+        stream: usize,
+        (out, x): (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        bias: Buffer<'_, Bf16>,
+        (rows, dim): (usize, usize),
+    ) -> Result<()> {
+        let _ = (stream, out, x, bias, rows, dim);
+        Err(unsupported("Encoder::bias_add"))
+    }
+
+    /// Elementwise sum of `count` BF16 values.
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn add(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        (a, b): (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        count: usize,
+    ) -> Result<()> {
+        let _ = (stream, out, a, b, count);
+        Err(unsupported("Encoder::add"))
+    }
+
+    /// im2col of channel-last maps: one row per output position, columns in the
+    /// `(channel, kernel row, kernel column)` order of a convolution weight.
+    /// # Errors
+    /// Fails on invalid geometry, buffer extent mismatches or kernel launch failures.
+    fn im2col(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        geometry: Conv2dGeometry,
+    ) -> Result<()> {
+        let _ = (stream, out, x, geometry);
+        Err(unsupported("Encoder::im2col"))
+    }
+
+    /// Token rows from channel-last maps `[maps, height, width, channels]`: row `n * width + w`
+    /// holds that time step's values in `(channel, height)` order.
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn map_tokens(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        (maps, height, width, channels): (usize, usize, usize, usize),
+    ) -> Result<()> {
+        let _ = (stream, out, x, maps, height, width, channels);
+        Err(unsupported("Encoder::map_tokens"))
     }
 }
 
