@@ -38,6 +38,9 @@ struct Quantization {
     quant_algo: String,
     #[serde(default)]
     quantized_layers: BTreeMap<String, LayerQuant>,
+    /// Group size of a package-wide algorithm.
+    #[serde(default)]
+    group_size: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -102,10 +105,21 @@ impl LayerQuant {
     }
 }
 
-/// The encoding of every tensor or module prefix `hf_quant_config.json` lists for the model.
+/// Suffix of the per-matrix factor every weight-only NVFP4 module stores beside its weight.
+const NVFP4_SCALE_2: &str = ".weight_scale_2";
+
+/// The encoding of every tensor or module prefix of a modelopt package.
+///
+/// Listed forms (`parameter_groups`, `MIXED_PRECISION` layers) name their modules. A package-wide
+/// algorithm (`quant_algo: NVFP4`) names only what it excluded, so its modules are the ones that
+/// store the NVFP4 factor among `stored` tensor names; every other module keeps its stored float
+/// type, which is exactly what an excluded module holds.
 /// # Errors
 /// Rejects malformed JSON, an unsupported group or layer algorithm, or a duplicate tensor entry.
-pub fn formats(bytes: &[u8]) -> Result<BTreeMap<String, Format>> {
+pub fn formats<'a>(
+    bytes: &[u8],
+    stored: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeMap<String, Format>> {
     let config: Config =
         serde_json::from_slice(bytes).map_err(|error| Error::invalid(error.to_string()))?;
     let mut formats = BTreeMap::new();
@@ -120,17 +134,27 @@ pub fn formats(bytes: &[u8]) -> Result<BTreeMap<String, Format>> {
                 }
             }
         }
-        Config::MixedPrecision { quantization } => {
-            if quantization.quant_algo != "MIXED_PRECISION" {
-                return Err(Error::unsupported(format!(
-                    "modelopt quant_algo {}",
-                    quantization.quant_algo
-                )));
+        Config::MixedPrecision { quantization } => match quantization.quant_algo.as_str() {
+            "MIXED_PRECISION" => {
+                for (prefix, layer) in &quantization.quantized_layers {
+                    formats.insert(prefix.clone(), layer.format()?);
+                }
             }
-            for (prefix, layer) in &quantization.quantized_layers {
-                formats.insert(prefix.clone(), layer.format()?);
+            algorithm @ "NVFP4" => {
+                let format = LayerQuant {
+                    quant_algo: algorithm.to_owned(),
+                    group_size: quantization.group_size,
+                }
+                .format()?;
+                for module in stored
+                    .into_iter()
+                    .filter_map(|name| name.strip_suffix(NVFP4_SCALE_2))
+                {
+                    formats.insert(module.to_owned(), format);
+                }
             }
-        }
+            other => return Err(Error::unsupported(format!("modelopt quant_algo {other}"))),
+        },
     }
     Ok(formats)
 }

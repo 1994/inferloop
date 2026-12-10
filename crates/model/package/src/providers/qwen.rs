@@ -2,6 +2,7 @@ pub mod gguf;
 pub mod mlx;
 
 mod generation;
+pub mod omni;
 use crate::providers::family::ModelFamily;
 use crate::providers::spec::{BackboneGeometry, ModelSpec};
 use crate::storage::gguf::{GgufArchitecture, GgufProjector};
@@ -32,6 +33,7 @@ pub struct VisionConfig {
     pub patch_size: usize,
     pub temporal_patch_size: usize,
     pub spatial_merge_size: usize,
+    #[serde(default = "position_embeddings")]
     pub num_position_embeddings: usize,
     #[serde(default)]
     pub hidden_act: Option<String>,
@@ -87,6 +89,12 @@ const DEFAULT_ROPE_THETA: f64 = 10000.0;
 const DEFAULT_RMS_NORM_EPS: f32 = 1e-6;
 /// Attention head dimension applied when the model configuration omits it.
 const DEFAULT_HEAD_DIM: usize = 128;
+/// Learned vision position table size when the configuration omits it (a 48 x 48 grid), the
+/// Hugging Face default of every Qwen3 vision tower.
+const DEFAULT_VISION_POSITION_EMBEDDINGS: usize = 2304;
+const fn position_embeddings() -> usize {
+    DEFAULT_VISION_POSITION_EMBEDDINGS
+}
 const fn theta() -> f64 {
     DEFAULT_ROPE_THETA
 }
@@ -232,13 +240,18 @@ fn populate_hybrid_layers(text: &mut TextConfig) -> Result<()> {
     Ok(())
 }
 
-impl QwenProvider {
-    /// # Errors
-    /// Returns an invalid-input or unsupported error for malformed configuration or an unsupported Qwen architecture.
-    pub fn import_manifest(&self, id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
-        let config: HfConfig =
-            serde_json::from_slice(bytes).map_err(|e| Error::invalid(e.to_string()))?;
-        let (hybrid, is_qwen4) = match config.model_type.as_str() {
+/// Text backbone family selected by a Qwen `model_type`.
+#[derive(Clone, Copy)]
+struct Family {
+    hybrid: bool,
+    qwen4: bool,
+    /// Hybrid layouts that derive `layer_types` from `full_attention_interval`.
+    interval_layers: bool,
+}
+
+impl Family {
+    fn of(model_type: &str) -> Result<Self> {
+        let (hybrid, qwen4) = match model_type {
             "qwen4exp" | "qwen4_moe" | "qwen4_moe_text" | "qwen4" | "qwen4_text" => (true, true),
             "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_next" => {
                 (true, false)
@@ -246,98 +259,155 @@ impl QwenProvider {
             "qwen3" | "qwen3_moe" | "qwen3_vl" | "qwen3_vl_text" => (false, false),
             other => return Err(Error::unsupported(format!("model type {other}"))),
         };
+        Ok(Self {
+            hybrid,
+            qwen4,
+            interval_layers: model_type == "qwen3_next" || qwen4,
+        })
+    }
+    /// The plain attention decoder that Qwen3 text, MoE and multimodal backbones share.
+    const DECODER: Self = Self {
+        hybrid: false,
+        qwen4: false,
+        interval_layers: false,
+    };
+}
+
+/// A Qwen text backbone and its optional vision tower, unwrapped from any container config.
+struct Backbone<'a> {
+    architectures: &'a [String],
+    family: Family,
+    text: TextConfig,
+    vision: Option<VisionConfig>,
+    /// Package prefix of the vision tower tensors.
+    vision_prefix: &'static str,
+    placeholders: Vec<ModalityPlan>,
+    format: WeightFormat,
+}
+
+impl QwenProvider {
+    /// # Errors
+    /// Returns an invalid-input or unsupported error for malformed configuration or an unsupported Qwen architecture.
+    pub fn import_manifest(&self, id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
+        let config: HfConfig =
+            serde_json::from_slice(bytes).map_err(|e| Error::invalid(e.to_string()))?;
+        let family = Family::of(&config.model_type)?;
         // Read the family description before the configuration fields are moved into `text`.
         let placeholders = modality_placeholders(&config.text);
         let format = weight_format(config.quantization_config.as_ref());
-        let mut text = if let Some(text) = config.text_config {
+        let text = if let Some(text) = config.text_config {
             text
         } else {
             serde_json::from_value(serde_json::Value::Object(config.text))
                 .map_err(|e| Error::invalid(e.to_string()))?
         };
-        if config.model_type == "qwen3_next" || is_qwen4 {
-            populate_hybrid_layers(&mut text)?;
-        }
-        let mixers = text.import_layers(hybrid, is_qwen4)?;
-        let feed_forward = text.import_feed_forward(is_qwen4)?;
-        let rope = text
-            .rope_parameters
-            .or(text.rope_scaling)
-            .unwrap_or(RopeConfig {
-                rope_theta: Some(text.rope_theta),
-                partial_rotary_factor: text.partial_rotary_factor,
-                mrope_section: vec![],
-                mrope_interleaved: false,
-                rope_type: None,
-            });
-        if rope.rope_type.as_deref().is_some_and(|s| s != "default") {
-            return Err(Error::unsupported("RoPE scaling provider required"));
-        }
         let vision = if config.language_model_only {
             None
         } else {
             config.vision_config
         };
-        validate_vision(vision.as_ref(), text.hidden_size)?;
-        let encoder = vision_encoder(vision.as_ref())?;
-        let geometry = BackboneGeometry {
-            vocab_size: text.vocab_size,
-            hidden_size: text.hidden_size,
-            max_sequence: text.max_position_embeddings,
-            mixers,
-            feed_forward,
-            position: PositionSpec::Rotary(Rotary {
-                rope_theta: rope.rope_theta.unwrap_or(text.rope_theta),
-                rotary_fraction: rope.partial_rotary_factor,
-                multimodal_sections: rope.mrope_section,
-                interleaved: rope.mrope_interleaved,
-            }),
-            norm_epsilon: text.rms_norm_eps,
-        };
-        let norm_offset = text
-            .rms_norm_offset
-            .unwrap_or(if hybrid { 1.0 } else { 0.0 });
-        let mut spec = ModelSpec::causal(id, geometry)
-            .with_backbone(if hybrid {
-                BackboneKind::Hybrid
-            } else {
-                BackboneKind::Decoder
-            })
-            .with_norm_weight_offset(norm_offset)
-            .with_precision(precision_policy(format));
-        if is_qwen4 {
-            spec = spec.with_topology(Topology::HyperConnection(HyperConnection {
-                streams: text.hc_count,
-                low_rank: text.hc_lowrank,
-                fused_down_inject: text.fused_down_inject,
-                fused_linear_projections: text.fused_linear_projections,
-                sparse_attention_budget: text.indexer_budget,
-            }));
-        }
-        if let Some(ple) = text.ple {
-            spec = spec.with_ple(ple);
-        }
-        spec = if is_embedding_variant(config.architectures.as_deref().unwrap_or(&[])) {
-            spec.with_embedding(None, Pooling::Last)
-        } else {
-            spec.with_language_model(text.tie_word_embeddings)
-        };
-        if !is_qwen4 && text.mtp_num_hidden_layers > 0 {
-            spec = spec.with_speculation(mtp_draft_head(text.mtp_num_hidden_layers));
-        }
-        if let Some(encoder) = encoder {
-            spec = spec
-                .with_input_modality(Modality::Image)
-                .with_input_modality(Modality::Video);
-            for mut plan in placeholders {
-                if matches!(plan.modality, Modality::Image | Modality::Video) {
-                    plan.encoder = Some(encoder.clone());
-                }
-                spec = spec.with_modality_plan(plan);
-            }
-        }
-        spec.build()
+        import_backbone(
+            id,
+            Backbone {
+                architectures: config.architectures.as_deref().unwrap_or(&[]),
+                family,
+                text,
+                vision,
+                vision_prefix: VISION_PREFIX,
+                placeholders,
+                format,
+            },
+        )
     }
+}
+
+fn import_backbone(id: ModelId, backbone: Backbone<'_>) -> Result<ImportedModel> {
+    let Backbone {
+        architectures,
+        family,
+        mut text,
+        vision,
+        vision_prefix,
+        placeholders,
+        format,
+    } = backbone;
+    if family.interval_layers {
+        populate_hybrid_layers(&mut text)?;
+    }
+    let mixers = text.import_layers(family.hybrid, family.qwen4)?;
+    let feed_forward = text.import_feed_forward(family.qwen4)?;
+    let rope = text
+        .rope_parameters
+        .or(text.rope_scaling)
+        .unwrap_or(RopeConfig {
+            rope_theta: Some(text.rope_theta),
+            partial_rotary_factor: text.partial_rotary_factor,
+            mrope_section: vec![],
+            mrope_interleaved: false,
+            rope_type: None,
+        });
+    if rope.rope_type.as_deref().is_some_and(|s| s != "default") {
+        return Err(Error::unsupported("RoPE scaling provider required"));
+    }
+    validate_vision(vision.as_ref(), text.hidden_size)?;
+    let encoder = vision_encoder(vision.as_ref(), vision_prefix)?;
+    let geometry = BackboneGeometry {
+        vocab_size: text.vocab_size,
+        hidden_size: text.hidden_size,
+        max_sequence: text.max_position_embeddings,
+        mixers,
+        feed_forward,
+        position: PositionSpec::Rotary(Rotary {
+            rope_theta: rope.rope_theta.unwrap_or(text.rope_theta),
+            rotary_fraction: rope.partial_rotary_factor,
+            multimodal_sections: rope.mrope_section,
+            interleaved: rope.mrope_interleaved,
+        }),
+        norm_epsilon: text.rms_norm_eps,
+    };
+    let norm_offset = text
+        .rms_norm_offset
+        .unwrap_or(if family.hybrid { 1.0 } else { 0.0 });
+    let mut spec = ModelSpec::causal(id, geometry)
+        .with_backbone(if family.hybrid {
+            BackboneKind::Hybrid
+        } else {
+            BackboneKind::Decoder
+        })
+        .with_norm_weight_offset(norm_offset)
+        .with_precision(precision_policy(format));
+    if family.qwen4 {
+        spec = spec.with_topology(Topology::HyperConnection(HyperConnection {
+            streams: text.hc_count,
+            low_rank: text.hc_lowrank,
+            fused_down_inject: text.fused_down_inject,
+            fused_linear_projections: text.fused_linear_projections,
+            sparse_attention_budget: text.indexer_budget,
+        }));
+    }
+    if let Some(ple) = text.ple {
+        spec = spec.with_ple(ple);
+    }
+    spec = if is_embedding_variant(architectures) {
+        spec.with_embedding(None, Pooling::Last)
+    } else {
+        spec.with_language_model(text.tie_word_embeddings)
+    };
+    if !family.qwen4 && text.mtp_num_hidden_layers > 0 {
+        spec = spec.with_speculation(mtp_draft_head(text.mtp_num_hidden_layers));
+    }
+    if let Some(encoder) = encoder {
+        spec = spec
+            .with_input_modality(Modality::Image)
+            .with_input_modality(Modality::Video);
+        for mut plan in placeholders {
+            if matches!(plan.modality, Modality::Image | Modality::Video) {
+                plan.encoder = Some(encoder.clone());
+            }
+            spec = spec.with_modality_plan(plan);
+        }
+    }
+    spec.build()
 }
 
 /// Weight storage declared by the checkpoint's compressed-tensors groups.
@@ -622,7 +692,10 @@ const VISION_ROPE_THETA: f64 = 10_000.0;
 const VISION_NORM_EPS: f32 = 1e-6;
 
 /// Vision encoder geometry declared to backends, or `None` for a text-only checkpoint.
-fn vision_encoder(vision: Option<&VisionConfig>) -> Result<Option<ModalityEncoder>> {
+fn vision_encoder(
+    vision: Option<&VisionConfig>,
+    prefix: &str,
+) -> Result<Option<ModalityEncoder>> {
     let Some(vision) = vision else {
         return Ok(None);
     };
@@ -633,7 +706,7 @@ fn vision_encoder(vision: Option<&VisionConfig>) -> Result<Option<ModalityEncode
         other => return Err(Error::unsupported(format!("vision activation {other}"))),
     };
     Ok(Some(ModalityEncoder {
-        prefix: VISION_PREFIX.into(),
+        prefix: prefix.into(),
         depth: vision.depth,
         hidden_size: vision.hidden_size,
         intermediate_size: vision.intermediate_size,

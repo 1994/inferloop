@@ -249,6 +249,9 @@ type Asset = StdResult<Option<Vec<u8>>, Error>;
 /// the recorded error.
 pub struct PackageSource {
     root: PathBuf,
+    /// Directory holding `config.json`, the quantization metadata and the shards: the root
+    /// itself, or the model component of a component-directory package.
+    weights: PathBuf,
     config: Option<Vec<u8>>,
     generation_config: OnceLock<Asset>,
     readme: OnceLock<Asset>,
@@ -272,15 +275,30 @@ impl fmt::Debug for PackageSource {
 }
 
 impl PackageSource {
-    /// Canonicalize the package root and read its required configuration.
+    /// Canonicalize the package root and read its configuration, resolving a component
+    /// directory against the default provider registry.
     ///
     /// Every other metadata asset is validated on first use, so opening a package for weights
     /// does not pay for text or multimodal assets it will never read.
     ///
     /// # Errors
     /// Returns an I/O, invalid-input, or capacity error for an inaccessible or oversized
-    /// configuration, or a root that cannot be canonicalized.
+    /// configuration, a root that cannot be canonicalized, or a component-directory package
+    /// with more than one registered model component.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(default_registry(), root)
+    }
+
+    /// Open with an explicit provider registry.
+    ///
+    /// A root without `config.json` whose subdirectories each carry one is a component-directory
+    /// package: the model is the one component whose configuration a registered provider claims,
+    /// and the other components belong to it. Text and preprocessor assets are read from the
+    /// root first and from that component second.
+    ///
+    /// # Errors
+    /// See [`Self::open`].
+    pub fn open_with(registry: &ModelRegistry, root: impl AsRef<Path>) -> Result<Self> {
         let given = root.as_ref();
         let root = given
             .canonicalize()
@@ -311,11 +329,18 @@ impl PackageSource {
                 gguf: Some(package),
                 gguf_preprocessor: preprocessor,
                 gguf_video_preprocessor: video_preprocessor,
+                weights: root.clone(),
                 root,
             });
         }
+        let (weights, config) = match read_optional(&root, "config.json", PREPROCESSOR_MAX_BYTES)? {
+            Some(config) => (root.clone(), Some(config)),
+            None => model_component(registry, &root)?
+                .map_or_else(|| (root.clone(), None), |(dir, config)| (dir, Some(config))),
+        };
         Ok(Self {
-            config: read_optional(&root, "config.json", PREPROCESSOR_MAX_BYTES)?,
+            weights,
+            config,
             generation_config: OnceLock::new(),
             readme: OnceLock::new(),
             preprocessor_config: OnceLock::new(),
@@ -334,7 +359,7 @@ impl PackageSource {
     /// # Errors
     /// Returns an I/O or capacity error for an unreadable or oversized file.
     pub fn hf_quant_config(&self) -> Result<Option<Vec<u8>>> {
-        read_optional(&self.root, "hf_quant_config.json", CONFIG_MAX_BYTES)
+        read_optional(&self.weights, "hf_quant_config.json", CONFIG_MAX_BYTES)
     }
 
     /// Canonicalized package root.
@@ -358,7 +383,7 @@ impl PackageSource {
         name: &str,
         max: u64,
     ) -> Result<Option<&'a [u8]>> {
-        match cell.get_or_init(|| read_optional(&self.root, name, max)) {
+        match cell.get_or_init(|| self.read_asset(name, max)) {
             Ok(Some(bytes)) => Ok(Some(bytes)),
             Ok(None) => Ok(None),
             Err(error) => Err(error.clone()),
@@ -460,12 +485,27 @@ impl PackageSource {
     const TOKENIZER_COMPAT_DIR: &'static str = "tokenizer-compat";
 
     fn uses_tokenizer_compat(&self) -> bool {
-        !self.root.join("tokenizer.json").exists()
-            && self
-                .root
-                .join(Self::TOKENIZER_COMPAT_DIR)
-                .join("tokenizer.json")
-                .exists()
+        !self.has_asset("tokenizer.json")
+            && self.has_asset(&format!("{}/tokenizer.json", Self::TOKENIZER_COMPAT_DIR))
+    }
+
+    /// Asset directories in lookup order: the root, then a distinct model component.
+    fn asset_dirs(&self) -> impl Iterator<Item = &Path> {
+        let component = (self.weights != self.root).then_some(self.weights.as_path());
+        std::iter::once(self.root.as_path()).chain(component)
+    }
+
+    fn has_asset(&self, name: &str) -> bool {
+        self.asset_dirs().any(|dir| dir.join(name).exists())
+    }
+
+    fn read_asset(&self, name: &str, max: u64) -> Result<Option<Vec<u8>>> {
+        for dir in self.asset_dirs() {
+            if let Some(bytes) = read_optional(dir, name, max)? {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
     }
 
     fn asset_fallback<'a>(
@@ -476,10 +516,8 @@ impl PackageSource {
         max: u64,
     ) -> Result<Option<&'a [u8]>> {
         let resolved = cell.get_or_init(|| {
-            read_optional(&self.root, primary, max)?.map_or_else(
-                || read_optional(&self.root, fallback, max),
-                |bytes| Ok(Some(bytes)),
-            )
+            self.read_asset(primary, max)?
+                .map_or_else(|| self.read_asset(fallback, max), |bytes| Ok(Some(bytes)))
         });
         match resolved {
             Ok(Some(bytes)) => Ok(Some(bytes)),
@@ -555,7 +593,7 @@ impl PackageSource {
         if self.gguf.is_some() {
             return true;
         }
-        self.root.join("tokenizer.json").exists() || self.uses_tokenizer_compat()
+        self.has_asset("tokenizer.json") || self.uses_tokenizer_compat()
     }
 
     /// Resolve the chat template with the package's existing precedence: a
@@ -588,8 +626,43 @@ impl PackageSource {
                 "GGUF tensors are read through GgufPackage",
             ));
         }
-        load_tensor_files(&self.root)
+        load_tensor_files(&self.weights)
     }
+}
+
+/// The registered model component of a component-directory package, with its configuration.
+///
+/// `None` when no subdirectory carries a configuration a registered provider claims, which
+/// leaves the package without a configuration exactly as a bare asset directory.
+fn model_component(registry: &ModelRegistry, root: &Path) -> Result<Option<(PathBuf, Vec<u8>)>> {
+    let entries = std::fs::read_dir(root).map_err(|e| Error::invalid(e.to_string()))?;
+    let mut components = Vec::new();
+    for entry in entries {
+        let dir = entry.map_err(|e| Error::invalid(e.to_string()))?.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(name) = dir.file_name().and_then(|name| name.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        let Some(config) = read_optional(root, &format!("{name}/config.json"), CONFIG_MAX_BYTES)?
+        else {
+            continue;
+        };
+        if registry.resolve(&config).is_ok() {
+            components.push((name, dir, config));
+        }
+    }
+    if components.len() > 1 {
+        let mut names: Vec<_> = components.iter().map(|(name, ..)| name.as_str()).collect();
+        names.sort_unstable();
+        return Err(Error::invalid(format!(
+            "package has several model components {names:?}; open one of them directly"
+        )));
+    }
+    Ok(components
+        .pop()
+        .map(|(name, _, config)| (root.join(name), config)))
 }
 
 /// The `chat_template` field of `tokenizer_config.json`, if present.
@@ -643,7 +716,7 @@ impl PackageProbe {
         root: impl AsRef<Path>,
         id: ModelId,
     ) -> Result<Self> {
-        let source = PackageSource::open(root)?;
+        let source = PackageSource::open_with(registry, root)?;
         let config = source.require_config()?;
         let provider = registry.resolve(config)?;
         let imported = provider.import(id, config)?;

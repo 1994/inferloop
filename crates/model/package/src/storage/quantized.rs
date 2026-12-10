@@ -346,21 +346,22 @@ impl QuantizedPackage {
         {
             return Self::open_gguf(registry, root.as_ref(), id);
         }
-        let source = PackageSource::open(root.as_ref())?;
+        let source = PackageSource::open_with(registry, root.as_ref())?;
         let config = source.require_config_bounded(CONFIG_MAX_BYTES)?;
         let mut value: serde_json::Value =
             serde_json::from_slice(config).map_err(|e| Error::invalid(e.to_string()))?;
         if let Some(quantization) = MlxQuantization::parse(&value)? {
             return Self::open_mlx(registry, &source, config, &value, id, &quantization);
         }
-        let mut modelopt = BTreeMap::new();
+        let mut modelopt_groups = None;
         if let Some(quant) = value.get("quantization_config")
             && quant["quant_method"] == "modelopt"
         {
-            let groups = source
-                .hf_quant_config()?
-                .ok_or_else(|| Error::invalid("modelopt package without hf_quant_config.json"))?;
-            modelopt = modelopt::formats(&groups)?;
+            modelopt_groups = Some(
+                source.hf_quant_config()?.ok_or_else(|| {
+                    Error::invalid("modelopt package without hf_quant_config.json")
+                })?,
+            );
             value["quantization_config"] = serde_json::Value::Null;
         }
         if let Some(quant) = value
@@ -382,6 +383,10 @@ impl QuantizedPackage {
         let provider = registry.resolve(config)?;
         let mut imported = provider.import(id, config)?;
         let TensorFiles { shards, tensor_map } = source.tensor_files()?;
+        let modelopt = modelopt_groups
+            .map(|groups| modelopt::formats(&groups, tensor_map.keys().map(String::as_str)))
+            .transpose()?
+            .unwrap_or_default();
         ple::hydrate_safetensors_ple(
             &value,
             &mut imported.model,
@@ -869,6 +874,12 @@ impl QuantizedPackage {
         if let Some(source) = self.vision_sources.get(name) {
             return Ok(source.clone());
         }
+        let stored = if self.tensor_map.contains_key(name) {
+            None
+        } else {
+            self.provider.stored_tensor_name(name)
+        };
+        let name = stored.as_deref().unwrap_or(name);
         let shard = self
             .tensor_map
             .get(name)
