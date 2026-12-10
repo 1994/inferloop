@@ -76,6 +76,8 @@ AR4（方案）：
   - 宏会不会让 MSL 难读？宏只出现在函数签名和少数内建函数上，解码逻辑本身是普通 C++。
   - Rust 参考实现仍独立，作为两个后端的对照。
 
+AR4（第一步，#419）：块解码器已搬进 `infer_formats.h`。Metal 输出逐位不变（Qwen、Inkling 各 64 个 prompt 全部一致），TTFT/TPOT 在噪声内；该头文件在 45 号机上用 nvcc 13.5（sm_120，`-Werror`）编译通过。CUDA kernel 随 L4 开始使用它。
+
 AR1（第一步，调度侧）：
 - **改动**：Metal 的 compute pass 改用并发 dispatch。每个 launch 的读写集合在准备阶段算好（buffer 按设备地址区分，序列状态按状态张量 id 区分）；只有和上次屏障之后的访问冲突时才插 buffer 屏障，同一输入上的几个投影、attention 前的两个卷积这类独立节点可以重叠执行。
 - **定位**：这是对"小 kernel 固定开销"的调度侧处理；融合 pass 减少 dispatch 数，两者互补。冲突判定（`executor/hazards.rs`）与设备无关，等第二个后端需要时再上移到平台层。
@@ -102,4 +104,4 @@ Prefill（M3 第二半，#410–#412）：
 - **chunk 大小（#415）**：256 行的 chunk 让 Inkling 每个专家平均只有 16 个任务（256 × 8 / 128），刚好一个 token tile。默认值改为按模型推导：MoE 模型放大到每个专家平均两个 tile（Inkling 为 512），上限是 expert kernel 接受的行数；dense 模型保持 256。Inkling TTFT 22.0 → 18.8 s。
 - **decode 余量（#417）**：测 #415 时发现，Metal 每轮的 token 预算等于一个 prompt chunk，长 prompt 会占满每一轮，并发 decode 要等整个 prompt 做完（Inkling 停顿 18 s）。Metal 现在如实报告 chunk 宽度是否为推导值，serving 给推导宽度的每一轮都留出 decode 余量（和 CUDA 一致）。Inkling 停顿 18.3 → 4.1 s；Qwen 混合负载 token 间隔 p99 3.6 → 0.6 s，最晚到达请求的 TTFT +6%。
 - **dense GEMV（decode）实验**：Qwen3.5-2B Q4_K_M 的 TPOT 16.6–17.0 ms，llama.cpp tg128 15.65 ms（慢约 6%）。层内投影约 82–86 GB/s，LM head（Q6_K）约 106 GB/s。三个实验：每个 SIMD group 8 个输出更慢（+0.7 ms），2 个输出持平；给 Q4_K 加提出 scale/min 的向量化点积只快约 0.3 ms。所以瓶颈不在解码 ALU，而在访存结构：每 4 个输出重读一遍激活，FFN gate 的激活重读（约 12.6 MB）超过权重（7 MB）。要改就得让多个输出从 threadgroup 内存共享激活，同时保持单行与多行逐位一致；收益上限约 6%，暂缓。
-- **待办**：Inkling 在 16 GB 上 KV 只有约 3.8k token，8 路并发时请求排队等页，token 间隔 30 s 以上，属于容量问题。
+- **待办：滑动窗口 KV**：Inkling 在 16 GB 上 KV 只有约 3.8k token，8 路并发时请求排队等页，token 间隔 30 s 以上。原因是所有 attention 都按全长存 KV：24 层里 20 层是窗口 1024 的滑动窗口层，算上第 6–18 层循环 3 次，48 次 attention 里只有 8 次是全局的。如果滑动窗口层只保留窗口内的 KV，长上下文每 token 从约 192 KB 降到约 32 KB，另加每条序列固定约 160 MB。这需要 IR 的 `StateRequirement` 带上窗口、state 层按窗口回收页（并处理前缀复用），后端 attention 按窗口读，属于跨层功能，先写方案。
