@@ -128,7 +128,7 @@ fn the_mixed_radix_fft_matches_a_direct_transform() -> Result<()> {
             .map(|j| {
                 let x = super::index(j);
                 Complex {
-                    re: (x * 0.37).sin() + 0.1 * x,
+                    re: 0.1f64.mul_add(x, (x * 0.37).sin()),
                     im: (x * 1.3).cos(),
                 }
             })

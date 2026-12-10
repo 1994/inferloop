@@ -91,7 +91,7 @@ impl LogMel {
         }
         let fft = Fft::new(n_fft)?;
         let window = (0..n_fft)
-            .map(|n| HANN_HALF - HANN_HALF * (2.0 * PI * index(n) / index(n_fft)).cos())
+            .map(|n| HANN_HALF.mul_add(-(2.0 * PI * index(n) / index(n_fft)).cos(), HANN_HALF))
             .collect();
         let filters = mel_filters(bins, n_fft / 2 + 1, sampling_rate)?;
         Ok(Self {
@@ -190,7 +190,7 @@ impl LogMel {
 
 /// The sample at padded position `position`, reflecting `pad` samples at both ends without
 /// repeating the edge sample.
-fn reflected(samples: &[f32], position: usize, pad: usize) -> f32 {
+const fn reflected(samples: &[f32], position: usize, pad: usize) -> f32 {
     let last = samples.len() - 1;
     let index = if position < pad {
         pad - position
@@ -227,7 +227,7 @@ impl AudioChunking {
     }
 }
 
-fn index(value: usize) -> f64 {
+const fn index(value: usize) -> f64 {
     #[expect(
         clippy::cast_precision_loss,
         reason = "frame and bin indices are far below 2^52"
