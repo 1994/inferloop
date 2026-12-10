@@ -74,12 +74,6 @@ impl StemProgram {
         })
     }
 
-    /// The stem this program runs.
-    #[must_use]
-    pub const fn stem(&self) -> &ConvStem {
-        &self.stem
-    }
-
     /// Write the rows of the row-major `[height, frames]` `features` into `out`, which holds at
     /// least `stem.rows(frames) * stem.width` values, and return the row count. Work is enqueued
     /// on the device stream.
