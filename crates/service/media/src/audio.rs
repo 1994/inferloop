@@ -1,12 +1,24 @@
 //! In-process decoding of WAV audio into mono `f32` samples.
 use infer_core::{Error, Result};
 
+/// A RIFF four-character code.
+const FOURCC_BYTES: usize = 4;
 /// RIFF chunk header: four-byte identifier and little-endian length.
 const CHUNK_HEADER_BYTES: usize = 8;
+/// Offset of the `WAVE` form type after `RIFF` and the file length.
+const FORM_OFFSET: usize = 8;
 /// `RIFF` header plus the `WAVE` form type.
 const RIFF_HEADER_BYTES: usize = 12;
 /// Smallest `fmt ` chunk: format tag, channels, rate, byte rate, block align, bits.
 const FMT_MIN_BYTES: usize = 16;
+/// `fmt ` field offsets of the channel count, sample rate and bits per sample.
+const FMT_CHANNELS_OFFSET: usize = 2;
+const FMT_RATE_OFFSET: usize = 4;
+const FMT_BITS_OFFSET: usize = 14;
+/// Bits per sample of the accepted encodings.
+const BITS_16: u16 = 16;
+const BITS_24: u16 = 24;
+const BITS_32: u16 = 32;
 /// `fmt ` chunk of `WAVE_FORMAT_EXTENSIBLE`, whose subformat GUID starts at this offset.
 const EXTENSIBLE_SUBFORMAT_OFFSET: usize = 24;
 /// Integer PCM format tag.
@@ -57,11 +69,12 @@ enum Encoding {
 
 impl Encoding {
     const fn bytes(self) -> usize {
-        match self {
-            Self::Pcm16 => 2,
-            Self::Pcm24 => 3,
-            Self::Pcm32 | Self::Float32 => 4,
-        }
+        let bits = match self {
+            Self::Pcm16 => BITS_16,
+            Self::Pcm24 => BITS_24,
+            Self::Pcm32 | Self::Float32 => BITS_32,
+        };
+        (bits / 8) as usize
     }
 
     fn sample(self, bytes: &[u8]) -> f32 {
@@ -72,7 +85,8 @@ impl Encoding {
         match self {
             Self::Pcm16 => f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / PCM16_SCALE,
             Self::Pcm24 => {
-                let value = i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 8;
+                // Place the three bytes high and shift back to sign-extend them.
+                let value = i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> u8::BITS;
                 value as f32 / PCM24_SCALE
             }
             Self::Pcm32 => {
@@ -98,7 +112,7 @@ fn u16_at(bytes: &[u8], offset: usize) -> Result<u16> {
 
 fn u32_at(bytes: &[u8], offset: usize) -> Result<u32> {
     bytes
-        .get(offset..offset + 4)
+        .get(offset..offset + size_of::<u32>())
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .ok_or_else(|| Error::invalid("truncated WAV header"))
 }
@@ -111,14 +125,14 @@ fn parse_format(chunk: &[u8]) -> Result<Format> {
     if tag == FORMAT_EXTENSIBLE {
         tag = u16_at(chunk, EXTENSIBLE_SUBFORMAT_OFFSET)?;
     }
-    let channels = usize::from(u16_at(chunk, 2)?);
-    let sample_rate = u32_at(chunk, 4)?;
-    let bits = u16_at(chunk, 14)?;
+    let channels = usize::from(u16_at(chunk, FMT_CHANNELS_OFFSET)?);
+    let sample_rate = u32_at(chunk, FMT_RATE_OFFSET)?;
+    let bits = u16_at(chunk, FMT_BITS_OFFSET)?;
     let encoding = match (tag, bits) {
-        (FORMAT_PCM, 16) => Encoding::Pcm16,
-        (FORMAT_PCM, 24) => Encoding::Pcm24,
-        (FORMAT_PCM, 32) => Encoding::Pcm32,
-        (FORMAT_FLOAT, 32) => Encoding::Float32,
+        (FORMAT_PCM, BITS_16) => Encoding::Pcm16,
+        (FORMAT_PCM, BITS_24) => Encoding::Pcm24,
+        (FORMAT_PCM, BITS_32) => Encoding::Pcm32,
+        (FORMAT_FLOAT, BITS_32) => Encoding::Float32,
         _ => {
             return Err(Error::unsupported(format!(
                 "WAV format {tag} with {bits}-bit samples"
@@ -144,14 +158,17 @@ fn parse_format(chunk: &[u8]) -> Result<Format> {
 /// Rejects a non-WAV or truncated file, a missing `fmt ` or `data` chunk, other sample
 /// encodings, and non-finite float samples.
 pub fn decode_wav(bytes: &[u8]) -> Result<DecodedAudio> {
-    if bytes.len() < RIFF_HEADER_BYTES || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+    if bytes.len() < RIFF_HEADER_BYTES
+        || &bytes[..FOURCC_BYTES] != b"RIFF"
+        || &bytes[FORM_OFFSET..RIFF_HEADER_BYTES] != b"WAVE"
+    {
         return Err(Error::invalid("not a RIFF/WAVE file"));
     }
     let mut format = None;
     let mut offset = RIFF_HEADER_BYTES;
     while offset + CHUNK_HEADER_BYTES <= bytes.len() {
-        let id = &bytes[offset..offset + 4];
-        let length = usize::try_from(u32_at(bytes, offset + 4)?)
+        let id = &bytes[offset..offset + FOURCC_BYTES];
+        let length = usize::try_from(u32_at(bytes, offset + FOURCC_BYTES)?)
             .map_err(|_| Error::invalid("WAV chunk length"))?;
         let body = offset + CHUNK_HEADER_BYTES;
         // A writer that streamed the file may leave the data length open; take what is there.

@@ -20,6 +20,8 @@ const SLANEY_LINEAR_LIMIT_HZ: f64 = 1000.0;
 const SLANEY_HZ_PER_MEL: f64 = 200.0 / 3.0;
 /// Slaney mel scale: the logarithmic region spans a factor of 6.4 over 27 mels.
 const SLANEY_LOG_STEP: f64 = 0.068_751_777_420_949_12;
+/// Both coefficients of the Hann window `0.5 - 0.5 cos(2 pi n / N)`.
+const HANN_HALF: f64 = 0.5;
 /// Largest prime factor the frame FFT decomposes directly.
 const MAX_RADIX: usize = 7;
 
@@ -89,7 +91,7 @@ impl LogMel {
         }
         let fft = Fft::new(n_fft)?;
         let window = (0..n_fft)
-            .map(|n| 0.5 - 0.5 * (2.0 * PI * index(n) / index(n_fft)).cos())
+            .map(|n| HANN_HALF - HANN_HALF * (2.0 * PI * index(n) / index(n_fft)).cos())
             .collect();
         let filters = mel_filters(bins, n_fft / 2 + 1, sampling_rate)?;
         Ok(Self {
