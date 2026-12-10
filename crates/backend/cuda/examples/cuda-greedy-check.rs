@@ -12,6 +12,8 @@ use infer_backend_cuda::resident::DeviceProgram;
 use infer_core::{Error, Result};
 #[cfg(cuda_backend)]
 use std::error::Error as StdError;
+#[cfg(cuda_backend)]
+use std::result::Result as StdResult;
 
 #[cfg(cuda_backend)]
 #[derive(serde::Deserialize)]
@@ -88,7 +90,7 @@ fn teacher_forced(
 }
 
 #[cfg(cuda_backend)]
-fn main() -> std::result::Result<(), Box<dyn StdError>> {
+fn main() -> StdResult<(), Box<dyn StdError>> {
     use cutile::jit_cache::enable_default;
     use infer_backend_cuda::{
         device::CudaDevice,
