@@ -111,7 +111,7 @@ fn check(node: &TensorNode) -> Result<()> {
     } else {
         Err(Error::unsupported(format!(
             "CUDA encoder graphs do not execute {}",
-            node.op.name()
+            node.op.label()
         )))
     }
 }
