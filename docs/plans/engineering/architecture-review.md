@@ -92,4 +92,5 @@ Prefill（M3 第二半，#410–#412）：
 - **半精度 tile（#413）**：非 F32 权重在 tile 里存成 half，激活和累加保持 F32；权重 tile、激活 tile 和结果暂存共用一块 threadgroup 内存，expert kernel 从 22 KB 降到 14 KB，每核驻留的 threadgroup 从 1 个变成 2 个（主要收益来自这一点）。Inkling TTFT 27.1 → 22.4 s，Qwen3.5-2B 7.28 → 6.97 s。数值约定经用户确认。
 - **chunk 大小（#415）**：256 行的 chunk 让 Inkling 每个专家平均只有 16 个任务（256 × 8 / 128），刚好一个 token tile。默认值改为按模型推导：MoE 模型放大到每个专家平均两个 tile（Inkling 为 512），上限是 expert kernel 接受的行数；dense 模型保持 256。Inkling TTFT 22.0 → 18.8 s。
 - **decode 余量（#417）**：测 #415 时发现，Metal 每轮的 token 预算等于一个 prompt chunk，长 prompt 会占满每一轮，并发 decode 要等整个 prompt 做完（Inkling 停顿 18 s）。Metal 现在如实报告 chunk 宽度是否为推导值，serving 给推导宽度的每一轮都留出 decode 余量（和 CUDA 一致）。Inkling 停顿 18.3 → 4.1 s；Qwen 混合负载 token 间隔 p99 3.6 → 0.6 s，最晚到达请求的 TTFT +6%。
+- **dense GEMV（decode）实验**：Qwen3.5-2B Q4_K_M 的 TPOT 16.6–17.0 ms，llama.cpp tg128 15.65 ms（慢约 6%）。层内投影约 82–86 GB/s，LM head（Q6_K）约 106 GB/s。三个实验：每个 SIMD group 8 个输出更慢（+0.7 ms），2 个输出持平；给 Q4_K 加提出 scale/min 的向量化点积只快约 0.3 ms。所以瓶颈不在解码 ALU，而在访存结构：每 4 个输出重读一遍激活，FFN gate 的激活重读（约 12.6 MB）超过权重（7 MB）。要改就得让多个输出从 threadgroup 内存共享激活，同时保持单行与多行逐位一致；收益上限约 6%，暂缓。
 - **待办**：Inkling 在 16 GB 上 KV 只有约 3.8k token，8 路并发时请求排队等页，token 间隔 30 s 以上，属于容量问题。
