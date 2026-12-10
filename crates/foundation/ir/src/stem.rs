@@ -67,15 +67,15 @@ impl ConvStem {
             if layer.in_channels != channels || layer.out_channels == 0 {
                 return Err(Error::invalid("stem channels do not chain"));
             }
-            for axis in 0..2 {
-                let padded = shape[axis]
-                    .checked_add(2 * layer.padding[axis])
+            let axes = layer.padding.iter().zip(&layer.stride).zip(&layer.kernel);
+            for (extent, ((padding, stride), kernel)) in shape.iter_mut().zip(axes) {
+                let padded = extent
+                    .checked_add(2 * padding)
                     .ok_or_else(|| Error::invalid("stem extent overflow"))?;
-                if layer.stride[axis] == 0 || layer.kernel[axis] == 0 || padded < layer.kernel[axis]
-                {
+                if *stride == 0 || *kernel == 0 || padded < *kernel {
                     return Err(Error::invalid("stem convolution geometry"));
                 }
-                shape[axis] = (padded - layer.kernel[axis]) / layer.stride[axis] + 1;
+                *extent = (padded - kernel) / stride + 1;
             }
             channels = layer.out_channels;
             shapes.push(shape);
