@@ -240,7 +240,7 @@ fn an_encoder_layer_matches_the_scalar_reference_across_packed_sequences() -> Re
         .read_buffer(output)
         .map_err(device_error)?
         .iter()
-        .map(|v| v.to_f32())
+        .map(|v: &bf16| v.to_f32())
         .collect();
     let x: Vec<Vec<f64>> = input
         .chunks(HIDDEN)
