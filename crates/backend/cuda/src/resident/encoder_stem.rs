@@ -22,6 +22,15 @@ pub struct StemWorkspace {
     buffers: Vec<Allocation<bf16>>,
 }
 
+impl StemWorkspace {
+    /// Upload `values` into a buffer this workspace owns and return its index.
+    fn keep(&mut self, device: &CudaDevice, values: Vec<bf16>) -> Result<usize> {
+        self.buffers
+            .push(device.runtime().upload(values).map_err(device_error)?);
+        Ok(self.buffers.len() - 1)
+    }
+}
+
 impl StemProgram {
     /// Bind `stem`, reading each slot's row-major `f32` values of the given shape through `read`.
     ///
@@ -103,12 +112,6 @@ impl StemProgram {
         let kernels = device.kernels();
         let stream = device.tile().stream_id();
         workspace.buffers.clear();
-        let mut keep = |values: Vec<bf16>| -> Result<usize> {
-            workspace
-                .buffers
-                .push(runtime.upload(values).map_err(device_error)?);
-            Ok(workspace.buffers.len() - 1)
-        };
         // Channel-last `[maps, height, width, 1]`, the last chunk zero-padded.
         let mut input = vec![bf16::ZERO; maps * stem.height * width];
         for map in 0..maps {
@@ -122,7 +125,7 @@ impl StemProgram {
                 }
             }
         }
-        let mut current = keep(input)?;
+        let mut current = workspace.keep(device, input)?;
         let (mut height, mut columns, mut channels) = (stem.height, width, 1);
         for (layer, (weight, bias)) in stem.layers.iter().zip(&self.layers) {
             let geometry = Conv2dGeometry {
@@ -136,8 +139,10 @@ impl StemProgram {
             };
             let [out_h, out_w] = geometry.output()?;
             let positions = maps * out_h * out_w;
-            let unfolded = keep(vec![bf16::ZERO; positions * geometry.columns()?])?;
-            let mapped = keep(vec![bf16::ZERO; positions * layer.out_channels])?;
+            let unfolded =
+                workspace.keep(device, vec![bf16::ZERO; positions * geometry.columns()?])?;
+            let mapped =
+                workspace.keep(device, vec![bf16::ZERO; positions * layer.out_channels])?;
             let ws = &workspace.buffers;
             kernels.encoder.im2col(
                 stream,
@@ -170,11 +175,16 @@ impl StemProgram {
             (current, height, columns, channels) = (mapped, out_h, out_w, layer.out_channels);
         }
         let flattened = channels * height;
-        let tokens = keep(vec![bf16::ZERO; maps * columns * flattened])?;
-        let projected = keep(vec![bf16::ZERO; maps * columns * stem.width])?;
+        let tokens = workspace.keep(device, vec![bf16::ZERO; maps * columns * flattened])?;
+        let projected = workspace.keep(device, vec![bf16::ZERO; maps * columns * stem.width])?;
         let positions = stem
             .positions
-            .map(|positions| keep(chunk_positions(positions, columns, rows, stem.width)))
+            .map(|positions| {
+                workspace.keep(
+                    device,
+                    chunk_positions(positions, columns, rows, stem.width),
+                )
+            })
             .transpose()?;
         let ws = &workspace.buffers;
         kernels.encoder.map_tokens(
