@@ -90,4 +90,6 @@ Prefill（M3 第二半，#410–#412）：
 - **改法**：矩阵单元 tile 抽成按"token 行来源"参数化的模板，dense 投影和专家投影共用；专家路径每个 threadgroup 从路由表里收集自己专家的任务。attention 同理：prompt 行走分块 kernel，跨 run 的块仍由逐行 kernel 处理，两边用同一个覆盖判定。
 - **结果**：TTFT 89.5 → 27.1 s。
 - **半精度 tile（#413）**：非 F32 权重在 tile 里存成 half，激活和累加保持 F32；权重 tile、激活 tile 和结果暂存共用一块 threadgroup 内存，expert kernel 从 22 KB 降到 14 KB，每核驻留的 threadgroup 从 1 个变成 2 个（主要收益来自这一点）。Inkling TTFT 27.1 → 22.4 s，Qwen3.5-2B 7.28 → 6.97 s。数值约定经用户确认。
-- **下一步：chunk 大小**：256 行的 chunk 让 Inkling 每个专家平均只有 16 个任务（256 × 8 / 128），刚好一个 token tile。512 行实测 TTFT 再降 15%（21.8 → 18.6 s），但单个 chunk 耗时翻倍，会拉长并发 decode 的尾延迟。默认值应从模型（激活专家数 / 专家数）和设备推导，取舍待定。
+- **chunk 大小（#415）**：256 行的 chunk 让 Inkling 每个专家平均只有 16 个任务（256 × 8 / 128），刚好一个 token tile。默认值改为按模型推导：MoE 模型放大到每个专家平均两个 tile（Inkling 为 512），上限是 expert kernel 接受的行数；dense 模型保持 256。Inkling TTFT 22.0 → 18.8 s。
+- **decode 余量（#417）**：测 #415 时发现，Metal 每轮的 token 预算等于一个 prompt chunk，长 prompt 会占满每一轮，并发 decode 要等整个 prompt 做完（Inkling 停顿 18 s）。Metal 现在如实报告 chunk 宽度是否为推导值，serving 给推导宽度的每一轮都留出 decode 余量（和 CUDA 一致）。Inkling 停顿 18.3 → 4.1 s；Qwen 混合负载 token 间隔 p99 3.6 → 0.6 s，最晚到达请求的 TTFT +6%。
+- **待办**：Inkling 在 16 GB 上 KV 只有约 3.8k token，8 路并发时请求排队等页，token 间隔 30 s 以上，属于容量问题。
