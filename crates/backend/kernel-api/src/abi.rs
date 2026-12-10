@@ -628,6 +628,13 @@ fn define(out: &mut String, name: &str, value: u32) {
 /// same file from `include/`, so an operator's per-element arithmetic has one definition.
 pub const MATH_HEADER: &str = include_str!("../include/infer_math.h");
 
+/// Block-quantized weight decoders shared by every backend's kernels, valid MSL and CUDA C++.
+///
+/// Runtime-compiled backends prepend it after [`CODEBOOK_HEADER`], which it requires;
+/// ahead-of-time CUDA kernels include the same file from `include/`, so a format's decoding has
+/// one definition. Each backend keeps its own indexing, launch shape and reductions.
+pub const FORMATS_HEADER: &str = include_str!("../include/infer_formats.h");
+
 /// C declarations of the kernel ABI, valid MSL, CUDA C++ and HIP C++.
 #[must_use]
 pub fn header() -> String {
