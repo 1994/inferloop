@@ -184,6 +184,16 @@ Listening ──(VAD 检测到说话结束或客户端 commit)──► Respondi
 
 thinker lane 的文本 token 沿用现有交付路径。code2wav lane 产出 `WorkloadOutput::Audio`（PCM 采样，附 credit），经同一套背压送到 frontdoor 编码。慢读者只会让自己的链路缓冲变满、自己的阶段延后，不影响其他请求。
 
+### 4.9 编码器：前端走描述符，主体走图
+
+编码器分成三段：前端把媒体特征下采样成行，主体是若干 Transformer 层，输出头把行投影到 thinker 的宽度。
+
+- **前端走描述符。** 卷积下采样前端会同时在频率和时间方向收缩，改变行数，不是逐行运算，没法用“每个 token 一次调用”的图表达。它的描述放在 `kernel-api`：各层的输入输出通道、kernel、stride、padding，激活函数，分块帧数，以及可选的正弦位置编码和展平后的投影宽度。每个 backend 实现一次（im2col 加 GEMM 加激活）。这与 attention 用通用描述符、不用图的做法一致。Whisper 系、Qwen2-Audio、AuT 的前端都落在这个描述里。分块规则：每 `chunk_frames` 帧独立卷积；当总帧数不少于一个块时，尾块补零到整块，与 HF 处理单条音频的行为一致。
+- **主体和输出头走图。** provider 给出 `DataflowGraph`，节点都是逐行运算，注意力为 `bidirectional: true`。每个注意力窗口（AuT 为 800 帧，即 104 个 token）作为一条序列做变长打包，块对角注意力就是序列内的完整双向注意力。新增三个通用算子：带 bias 的 LayerNorm、erf GELU、Bias（行加常量向量）。
+- **CUDA 执行。** 一个无 KV 状态的“编码器图程序”，复用现有 kernel 契约：Linear 加 Bias 走 `dense_bias`（cuBLASLt），LayerNorm 和 GELU 走视觉契约里的 kernel，注意力走编码器契约的变长双向 FlashAttention（head_dim 64/256/512）。首版逐节点发射；是否 capture 成 CUDA graph 由测量决定。
+- **输出。** 得到 `[tokens, thinker_hidden]` 的行，沿用 `MediaPlan` 路径放到占位符位置。
+- **迁移。** 现有三个手写编码器（EmbeddingGemma 文本编码器、Gemma 视觉塔、Qwen3-VL 视觉塔）按 OM-V 迁到同一个程序上，迁完删除手写版本。
+
 ## 5. 自审：否决与推迟的方案
 
 | 方案 | 结论 | 理由 |
@@ -198,6 +208,7 @@ thinker lane 的文本 token 沿用现有交付路径。code2wav lane 产出 `Wo
 | 全双工接口采用 OpenAI Realtime 协议 | 否决作为主接口 | Realtime 用 JSON 里的 base64 传音频，事件树为它自己的产品形态设计；omni 接口按全双工的实际需要设计（二进制帧、带回复编号的下行帧、按播放位置截断）。兼容层可以作为适配器后加 |
 | 音频输出走 chat completions SSE | 否决 | 语音回复属于会话接口；chat completions 只承担音频理解（音频进、文本出） |
 | 音频塔在 CUDA backend 里手写（与现有三个编码器一样） | 否决 | 每个新编码器都要在每个 backend 各写一遍；改为补齐通用图编码器执行器（OM1b），音频塔只是 provider 的一份配方 |
+| 卷积前端也写成图 | 否决 | 需要引入改变行数的序列算子，并让图的语义从“每个 token 一次调用”扩展到二维特征图，代价远大于一个通用前端描述符；见 4.9 |
 | 打断时保留状态到截断点（取消但发布 prefix） | 推迟 | 首期重算被打断的回复尾部，只有几百个 token。触发条件：实测打断后下一轮的 TTFT 主要耗在这次重算上 |
 | talker 专家量化到 FP8 | 推迟 | 属于数值契约变更，需要用户决定 |
 
@@ -209,7 +220,7 @@ thinker lane 的文本 token 沿用现有交付路径。code2wav lane 产出 `Wo
 |---|---|---|
 | OM0 | provider 与包布局：`Qwen3OmniMoeForConditionalGeneration` 导入；thinker 走 qwen3_moe 加交错 mRoPE 加 Qwen3-VL 视觉塔（deepstack 第 8/16/24 层）；兼容分目录 NVFP4 包；文本和图像输入、文本输出 | tiny-random 的 thinker logits 与 HF FP32 逐值对照；NVFP4 真实模型文本问答和看图问答正确；纯文本模型不回退 |
 | OM1a | 音频输入准备：log-mel（Whisper 语义，CPU）、音频占位符数量、音频的 mRoPE 位置（与文本相同的一维位置）、WAV/PCM 解码 | log-mel 与 HF `WhisperFeatureExtractor` 逐值对照（固定参考数据入库）；占位符数量与 HF 处理器一致 |
-| OM1b | 通用图编码器执行器（CUDA）：执行 provider 给出的双向 Transformer 主体，变长序列打包为批，每条序列内完整双向注意力；补齐通用算子 LayerNorm（带 bias）、erf GELU、Linear bias，以及卷积下采样前端（im2col 加 GEMM） | 每个新算子对照 `reference-ops` 标量参考（含尾部和空序列）；一个合成的小编码器图与 CPU 参考逐值一致 |
+| OM1b | 通用编码器（CUDA，见 4.9）：IR 增加 LayerNorm（带 bias）、erf GELU、Bias；无 KV 的编码器图程序（变长序列打包，序列内完整双向注意力）；`kernel-api` 的卷积前端描述符及其 CUDA 实现 | 每个新算子对照 `reference-ops` 标量参考（含尾部和空序列）；一个合成的小编码器图与 CPU 参考逐值一致 |
 | OM1c | 音频塔配方（`model/recipes`）接入 thinker 的媒体 prefill；chat completions 支持 `input_audio` | 音频塔与 HF 对照（tiny-random 用 FP32，真实模型用 BF16 组件）；若干 LibriSpeech 片段的 ASR 结果合理；记录编码器耗时 |
 | OM2 | 媒体感知 prefix 身份与 `Workload::Extend` | 同长度不同音频不命中（测试先失败再修复）；带音频的多轮对话复用 prefix；Extend 之后的提交只计算尾部 |
 | OM3 | `Pipeline` IR、多 program runtime/scheduler/state、链路；talker 单步图（含 code predictor） | tiny-random 贪心模式下码本序列与 HF 一致；取消和失败时三个 lane 全部回收；2B 和 35B-A3B 纯文本 A/B 不回退 |
@@ -228,4 +239,5 @@ Metal：新算子在 kernel-api 中声明覆盖情况，Metal 未实现的返回
 - **社区量化的质量**：thinker 的 NVFP4 来自第三方。OM0 要用同一组问题对照官方 BF16 的组件输出和公开基准成绩，偏差明显就换包或另行决定。
 - **vllm-omni 基线能否在 sm_120 上跑 NVFP4 未知**：跑不了就改为组件级对比（编码器、talker 每帧、code2wav），并如实说明。
 - **采样语义**：talker 的重复惩罚作用在 codec 历史上，code predictor 的采样参数与 talker 不同，都要逐项对齐 HF；对齐前不报告质量结论。
+- **说话期间逐窗预填的特征与整段处理不完全一致**：log-mel 的动态范围按整段音频的最大值截断（最大值减 8 个数量级），后面更响的音频会抬高截断线，改变前面窗口里比峰值低 80 dB 以上的频点。OM5 要在两种做法里选一种并测量影响：接受这点差异（这些频点基本是静音），或者改为按窗口固定截断线。
 - **对话记录中的说话人和音色**：`speaker_id`（chelsie/ethan/aiden）是 talker prompt 的一部分，换音色会使 talker 的 prefix 失效，但不影响 thinker 的 prefix。
