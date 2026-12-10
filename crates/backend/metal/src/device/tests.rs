@@ -1,12 +1,15 @@
 use super::*;
-use crate::constants::{GEMV_OUTPUTS, GEMV_SIMDGROUPS, GREEDY_WORDS, MAX_SIMDGROUPS, SIMD_LANES};
+use crate::constants::{
+    ATTENTION_SIMDGROUPS, GEMV_OUTPUTS, GEMV_SIMDGROUPS, GREEDY_WORDS, MAX_SIMDGROUPS, SIMD_LANES,
+};
 use infer_format::{dequantize, dequantize_affine, span_bytes, stored_type};
 use infer_ir::{AffineFormat, GROUPED_INT_SPAN};
 use infer_kernel_api::abi::{
-    EXPERT_BANK_SLOT, EmbeddingArgs, ExpertLinearArgs, GreedyTokenArgs, LinearArgs, MoeRouteArgs,
-    RowInfo, StorageEncoding,
+    AttentionArgs, EXPERT_BANK_SLOT, EmbeddingArgs, ExpertLinearArgs, GreedyTokenArgs, LinearArgs,
+    MoeRouteArgs, RowInfo, StorageEncoding,
 };
 use infer_reference_ops::reference_operation;
+use infer_state::physical::{PagedRows, PhysicalTensor};
 use objc::rc::autoreleasepool;
 #[test]
 fn tiled_prefill_and_decode_cover_partial_rows_columns_and_k_tiles() -> Result<()> {
@@ -804,6 +807,269 @@ fn greedy_readout_takes_the_first_total_order_maximum_and_flags_non_finite_rows(
                     !greedy_readout(&gpu, &rows, vocab)?.1,
                     "{bad} in vocab {vocab}"
                 );
+            }
+        }
+        Ok(())
+    })
+}
+
+/// One attention pass: its geometry and score terms, and the runs (sequences) it decodes, each
+/// as `(rows, first_position)`: consecutive query rows from `first_position` on, after every
+/// earlier position of that run is already in the pool.
+struct AttentionCase {
+    heads: (usize, usize, usize),
+    runs: Vec<(usize, usize)>,
+    window: Option<usize>,
+    bias: Option<infer_ir::RelativeBias>,
+    sinks: bool,
+}
+
+/// Rows per page of the test pools.
+const PAGE_TOKENS: usize = 16;
+
+/// A deterministic value in `[-scale / 2, scale / 2)` for index `i` of stream `seed`.
+fn spread(seed: usize, i: usize, scale: f32) -> f32 {
+    let level = u16::try_from((i * 7919 + seed * 104_729) % 251).unwrap_or(0);
+    (f32::from(level) / 251.0 - 0.5) * scale
+}
+
+/// The inputs of one attention pass, shared by the device run and the reference.
+struct AttentionInputs {
+    query: Vec<f32>,
+    states: Vec<f32>,
+    bank: Vec<f32>,
+    sinks: Vec<f32>,
+}
+
+impl AttentionCase {
+    fn rows(&self) -> usize {
+        self.runs.iter().map(|run| run.0).sum()
+    }
+    fn kv_width(&self) -> usize {
+        self.heads.1 * self.heads.2
+    }
+    /// The key (stream 0) or value (stream 1) row of run `run` at `position`.
+    fn kv(&self, stream: usize, run: usize, position: usize) -> Vec<f32> {
+        let width = self.kv_width();
+        (0..width)
+            .map(|i| spread(10 * run + stream + 1, position * width + i, 2.0))
+            .collect()
+    }
+    fn inputs(&self) -> AttentionInputs {
+        let (query_heads, _, head_dim) = self.heads;
+        let rows = self.rows();
+        let (rank, extent) = self.bias.map_or((1, 1), |bias| (bias.rank, bias.extent));
+        AttentionInputs {
+            query: (0..rows * query_heads * head_dim)
+                .map(|i| spread(3, i, 4.0))
+                .collect(),
+            states: (0..rows * query_heads * rank)
+                .map(|i| spread(4, i, 2.0))
+                .collect(),
+            bank: (0..rank * extent).map(|i| spread(5, i, 2.0)).collect(),
+            sinks: (0..rows * query_heads).map(|i| spread(6, i, 4.0)).collect(),
+        }
+    }
+}
+
+/// Runs the pass on the device over one paged F32 pool holding every run's history.
+fn device_attention(
+    gpu: &MetalDevice,
+    case: &AttentionCase,
+    inputs: &AttentionInputs,
+) -> Result<Vec<f32>> {
+    let (query_heads, kv_heads, head_dim) = case.heads;
+    let kv_width = case.kv_width();
+    let word = |n: usize| u32::try_from(n).map_err(|_| Error::invalid("attention test size"));
+    let run_pages: Vec<usize> = case
+        .runs
+        .iter()
+        .map(|&(rows, first)| (first + rows).div_ceil(PAGE_TOKENS))
+        .collect();
+    let pages: usize = run_pages.iter().sum();
+    // Pages are handed out in reverse so the page table, not the position, locates each row.
+    let table: Vec<u32> = (0..pages)
+        .map(|page| word(pages - 1 - page))
+        .collect::<Result<_>>()?;
+    let mut pool = vec![0.0f32; 2 * pages * PAGE_TOKENS * kv_width];
+    let (mut infos, mut offset) = (Vec::new(), 0);
+    for (run, &(rows, first)) in case.runs.iter().enumerate() {
+        for position in 0..first + rows {
+            let page = table[offset + position / PAGE_TOKENS] as usize;
+            let row = page * PAGE_TOKENS + position % PAGE_TOKENS;
+            pool[row * kv_width..][..kv_width].copy_from_slice(&case.kv(0, run, position));
+            pool[(pages * PAGE_TOKENS + row) * kv_width..][..kv_width]
+                .copy_from_slice(&case.kv(1, run, position));
+        }
+        for position in first..first + rows {
+            infos.extend(
+                RowInfo {
+                    position: word(position)?,
+                    token: 0,
+                    pages: word(offset)?,
+                    run: word(run)?,
+                }
+                .words(),
+            );
+        }
+        offset += run_pages[run];
+    }
+    let (rank, extent) = case.bias.map_or((0, 0), |bias| (bias.rank, bias.extent));
+    let args = AttentionArgs {
+        width: word(query_heads * head_dim)?,
+        query_heads: word(query_heads)?,
+        kv_heads: word(kv_heads)?,
+        head_dim: word(head_dim)?,
+        window: word(case.window.unwrap_or(0))?,
+        page_tokens: word(PAGE_TOKENS)?,
+        pool_pages: word(pages)?,
+        rank: word(rank)?,
+        extent: word(extent)?,
+        sinks: u32::from(case.sinks),
+        encodings: 0,
+    };
+    let (q, unused) = (gpu.upload(&inputs.query)?, gpu.zeros(1)?);
+    let z = gpu.upload(&inputs.states)?;
+    let (bias, u) = (gpu.upload(&inputs.bank)?, gpu.upload(&inputs.sinks)?);
+    let (state, page_table) = (gpu.upload(&pool)?, gpu.upload_indices(&table)?);
+    let rows = gpu.upload_indices(&infos)?;
+    let output = gpu.zeros(inputs.query.len())?;
+    let slots: [&BufferRef; 6] = [&q, &unused, &unused, &z, &bias, &u];
+    let command = gpu.queue.new_command_buffer();
+    let encoder = command.new_compute_command_encoder();
+    gpu.encode(
+        encoder,
+        &Dispatch::grouped(
+            Pipeline::Attention(KvElement::F32),
+            &args.words(),
+            query_heads,
+            ATTENTION_SIMDGROUPS * SIMD_LANES,
+        )?,
+        &Bindings {
+            inputs: &slots,
+            state: Bound::whole(&state),
+            output: &output,
+            dummy: &unused,
+            tables: RowTables {
+                pages: Bound::whole(&page_table),
+                rows: Bound::whole(&rows),
+                runs: Bound::whole(&unused),
+            },
+        },
+        RowSpan {
+            rows: word(case.rows())?,
+            first_row: 0,
+            runs: word(case.runs.len())?,
+        },
+    )?;
+    encoder.end_encoding();
+    command.commit();
+    command.wait_until_completed();
+    MetalDevice::read_idle(&output, inputs.query.len())
+}
+
+/// The reference operation applied row by row, each run over its own history.
+fn reference_attention(case: &AttentionCase, inputs: &AttentionInputs) -> Result<Vec<f32>> {
+    let (query_heads, kv_heads, head_dim) = case.heads;
+    let op = infer_ir::TensorOp::Attention {
+        query_heads,
+        kv_heads,
+        head_dim,
+        window: case.window,
+        bias: case.bias,
+        sinks: case.sinks,
+        bidirectional: false,
+        scale: None,
+        sparse: None,
+    };
+    let (width, rank) = (
+        query_heads * head_dim,
+        case.bias.map_or(0, |bias| bias.rank),
+    );
+    let (mut expected, mut row) = (Vec::with_capacity(inputs.query.len()), 0);
+    for (run, &(rows, first)) in case.runs.iter().enumerate() {
+        let capacity = first + rows;
+        let mut keys = PagedRows::new(case.kv_width(), PAGE_TOKENS, capacity)?;
+        let mut values = PagedRows::new(case.kv_width(), PAGE_TOKENS, capacity)?;
+        for position in 0..first {
+            keys.push(&case.kv(0, run, position))?;
+            values.push(&case.kv(1, run, position))?;
+        }
+        let mut history = PhysicalTensor::Kv { keys, values };
+        for position in first..first + rows {
+            let (key, value) = (case.kv(0, run, position), case.kv(1, run, position));
+            let heads = row * query_heads..(row + 1) * query_heads;
+            let mut operands: Vec<&[f32]> =
+                vec![&inputs.query[row * width..][..width], &key, &value];
+            if case.bias.is_some() {
+                operands.extend([
+                    &inputs.states[heads.start * rank..heads.end * rank],
+                    inputs.bank.as_slice(),
+                ]);
+            }
+            if case.sinks {
+                operands.push(&inputs.sinks[heads]);
+            }
+            expected.extend(
+                reference_operation(&op, &operands, Some(&mut history), 0, position)?.remove(0),
+            );
+            row += 1;
+        }
+    }
+    Ok(expected)
+}
+
+#[test]
+fn paged_attention_matches_the_reference_with_relative_bias_and_sinks() -> Result<()> {
+    if Device::system_default().is_none() {
+        return Ok(());
+    }
+    autoreleasepool(|| {
+        let gpu = MetalDevice::open()?;
+        let biases = [
+            None,
+            // Fewer ranks than lanes, with distances both inside and past the extent.
+            Some(infer_ir::RelativeBias {
+                rank: 16,
+                extent: 24,
+            }),
+            // More ranks than lanes and an extent beyond every distance.
+            Some(infer_ir::RelativeBias {
+                rank: 37,
+                extent: 200,
+            }),
+        ];
+        let passes = [
+            // Single decode rows.
+            vec![(1, 0)],
+            vec![(1, 70)],
+            // Two decode rows of different sequences.
+            vec![(1, 23), (1, 5)],
+            // A prompt chunk after a cached prefix, then a decode row of another sequence.
+            vec![(45, 30), (1, 9)],
+        ];
+        for heads in [(4, 2, 64), (6, 3, 128)] {
+            for runs in &passes {
+                for (bias, window) in biases.into_iter().zip([None, Some(20), None]) {
+                    for sinks in [false, true] {
+                        let case = AttentionCase {
+                            heads,
+                            runs: runs.clone(),
+                            window,
+                            bias,
+                            sinks,
+                        };
+                        let inputs = case.inputs();
+                        let actual = device_attention(&gpu, &case, &inputs)?;
+                        let expected = reference_attention(&case, &inputs)?;
+                        for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                            assert!(
+                                (a - e).abs() <= 1e-4 * (1.0 + e.abs()),
+                                "{heads:?} {runs:?} {window:?} {bias:?} sinks {sinks}: [{i}] {a} vs {e}"
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())

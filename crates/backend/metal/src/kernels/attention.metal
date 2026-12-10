@@ -39,6 +39,7 @@ template<typename KV> kernel void attention(BUFFERS(AttentionArgs), GROUP) {
     query[j]=d<p.head_dim ? x[q+d] : 0.0f;
     acc[j]=0;
   }
+  device const float* states=z+(batch*p.query_heads+head)*p.rank;
   for(uint pos=first+sg;pos<=position;pos+=sgs) {
     uint base=(page_table[info.pages+pos/p.page_tokens]*p.page_tokens+pos%p.page_tokens)*width+kh*p.head_dim;
     float dot=0;
@@ -46,14 +47,14 @@ template<typename KV> kernel void attention(BUFFERS(AttentionArgs), GROUP) {
       uint d=lane+32*j;
       if(d<p.head_dim) dot+=query[j]*float(pool[base+d]);
     }
-    float score=simd_sum(dot)*scale;
-    if(p.rank>0 && position-pos<p.extent) {
-      // Relative bias: this head's states (slot 3) against the bank column of the distance.
-      float term=0;
-      for(uint r=0;r<p.rank;r++)
-        term+=z[(batch*p.query_heads+head)*p.rank+r]*weight(bias,r*p.extent+position-pos,4,p.encodings);
-      score+=term;
-    }
+    // Relative bias: this head's states (slot 3) against the bank column of the distance. Lanes
+    // split the ranks and reduce them with the dot product, so each position costs one
+    // reduction instead of a serial rank loop on every lane.
+    float term=0;
+    if(position-pos<p.extent)
+      for(uint r=lane;r<p.rank;r+=32) term+=states[r]*weight(bias,r*p.extent+position-pos,4,p.encodings);
+    float2 sums=simd_sum(float2(dot,term));
+    float score=sums.x*scale+sums.y;
     float next=max(running,score);
     float rescale=exp(running-next), prob=exp(score-next);
     denominator=denominator*rescale+prob;
