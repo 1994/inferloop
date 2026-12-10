@@ -15,6 +15,8 @@ const FMT_MIN_BYTES: usize = 16;
 const FMT_CHANNELS_OFFSET: usize = 2;
 const FMT_RATE_OFFSET: usize = 4;
 const FMT_BITS_OFFSET: usize = 14;
+/// Bits in one stored byte.
+const BITS_PER_BYTE: u16 = 8;
 /// Bits per sample of the accepted encodings.
 const BITS_16: u16 = 16;
 const BITS_24: u16 = 24;
@@ -74,7 +76,7 @@ impl Encoding {
             Self::Pcm24 => BITS_24,
             Self::Pcm32 | Self::Float32 => BITS_32,
         };
-        (bits / 8) as usize
+        (bits / BITS_PER_BYTE) as usize
     }
 
     fn sample(self, bytes: &[u8]) -> f32 {
