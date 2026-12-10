@@ -1,3 +1,4 @@
+use crate::encoder::execute as encoder_execute;
 use crate::hyper_connection::execute as hc_execute;
 use crate::mixing::execute as mixing_execute;
 use crate::moe::execute as moe_execute;
@@ -153,6 +154,12 @@ pub fn execute(
         TensorOp::MediaFeature { .. } => one(inputs[0].to_vec()),
         TensorOp::Silu => one(inputs[0].iter().map(|x| silu(*x)).collect()),
         TensorOp::GeluTanh => one(inputs[0].iter().map(|x| gelu_tanh(*x)).collect()),
+        TensorOp::GeluErf | TensorOp::LayerNorm { .. } | TensorOp::Bias => {
+            encoder_execute(op, inputs).map_or_else(
+                || Err(Error::invariant("encoder operator without a reference")),
+                |row| row.map(|row| vec![row]),
+            )
+        }
         TensorOp::ScaleConst { scale } => one(inputs[0].iter().map(|x| *x * scale).collect()),
         TensorOp::Sigmoid => one(inputs[0].iter().map(|x| sigmoid(*x)).collect()),
         TensorOp::Concat => one(inputs.concat()),

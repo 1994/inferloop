@@ -197,9 +197,12 @@ impl NodeArgs {
             | TensorOp::Softcap { .. }
             | TensorOp::GatedUpdate
             | TensorOp::SoftcapGlu { .. } => Self::block_residual(node, width, encodings)?,
-            TensorOp::MediaFeature { .. } | TensorOp::Concat | TensorOp::Subtract => {
-                Self::unsupported(&node.op)?
-            }
+            TensorOp::MediaFeature { .. }
+            | TensorOp::Concat
+            | TensorOp::Subtract
+            | TensorOp::GeluErf
+            | TensorOp::LayerNorm { .. }
+            | TensorOp::Bias => Self::unsupported(&node.op)?,
         })
     }
 

@@ -30,6 +30,9 @@ UNSUPPORTED = {
     "metal": {
         "Concat": "no model on Metal uses it yet",
         "Subtract": "no model on Metal uses it yet",
+        "GeluErf": "encoder graphs run only on the CUDA encoder program so far",
+        "LayerNorm": "encoder graphs run only on the CUDA encoder program so far",
+        "Bias": "encoder graphs run only on the CUDA encoder program so far",
     },
 }
 # Operators whose `Operation` a backend registers but whose lowering still rejects them, with why
