@@ -167,7 +167,7 @@ impl Reference<'_> {
                 let inv = 1.0 / (var + f64::from(EPSILON)).sqrt();
                 row.iter()
                     .enumerate()
-                    .map(|(c, v)| (v - mean) * inv * w[c] + b[c])
+                    .map(|(c, v)| ((v - mean) * inv).mul_add(w[c], b[c]))
                     .collect()
             })
             .collect()

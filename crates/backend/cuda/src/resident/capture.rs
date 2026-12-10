@@ -425,11 +425,7 @@ impl Capture<'_> {
             TensorOp::GeluTanh
             | TensorOp::GeluErf
             | TensorOp::LayerNorm { .. }
-            | TensorOp::Bias => {
-                return Err(Error::unsupported(
-                    "encoder-only operator runs on a CUDA encoder path, not in resident capture",
-                ));
-            }
+            | TensorOp::Bias => return Err(encoder_only()),
         }
         Ok(())
     }
@@ -731,3 +727,8 @@ mod cell_tests;
 #[cfg(test)]
 #[cfg(feature = "cuda")]
 mod inkling_tests;
+
+/// Resident capture records decoder programs; encoder operators run on an encoder path.
+fn encoder_only() -> Error {
+    Error::unsupported("encoder-only operator runs on a CUDA encoder path, not in resident capture")
+}

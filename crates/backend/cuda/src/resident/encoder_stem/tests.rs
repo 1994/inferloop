@@ -76,7 +76,7 @@ fn conv(
     out_channels: usize,
 ) -> Vec<Vec<Vec<f64>>> {
     let (inputs, height, width) = (x.len(), x[0].len(), x[0][0].len());
-    let (out_h, out_w) = ((height + 1) / 2, (width + 1) / 2);
+    let (out_h, out_w) = (height.div_ceil(2), width.div_ceil(2));
     let mut out = vec![vec![vec![0.0; out_w]; out_h]; out_channels];
     for (o, plane) in out.iter_mut().enumerate() {
         for (oh, line) in plane.iter_mut().enumerate() {
@@ -92,7 +92,7 @@ fn conv(
                                 && w < width
                             {
                                 let tap = ((o * inputs + c) * 3 + kh) * 3 + kw;
-                                sum += f64::from(weight[tap]) * input[h][w];
+                                sum = f64::from(weight[tap]).mul_add(input[h][w], sum);
                             }
                         }
                     }
@@ -140,7 +140,7 @@ fn reference(features: &[f32], weights: &BTreeMap<String, Vec<f32>>) -> Vec<f64>
         let valid = real.div_ceil(2).div_ceil(2);
         let projection = &weights["out.weight"];
         let flattened = CHANNELS * second[0].len();
-        for column in 0..valid {
+        for (column, _) in second[0][0].iter().enumerate().take(valid) {
             let row: Vec<f64> = (0..flattened)
                 .map(|f| second[f / second[0].len()][f % second[0].len()][column])
                 .collect();
