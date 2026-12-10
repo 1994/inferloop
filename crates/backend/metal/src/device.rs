@@ -19,8 +19,8 @@ use crate::constants::{
     ATTENTION_BLOCK_DIM_STEP, ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_ROWS, ATTENTION_BLOCK_THREADS,
     ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, ATTENTION_TILE_VALUES, BIDIR_ATTENTION_LANE_DIMS,
     BIDIR_ATTENTION_SIMDGROUPS, BLOCK_PASS, DELTA_MAX_KEY_DIM, EXPERT_MATRIX_MAX_ROWS,
-    GEMV_OUTPUTS, GEMV_ROWS, MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS,
-    MMA_OUTPUTS, MMA_THREADS, MMA_TOKENS, SIMD_LANES,
+    EXPERT_MMA_OUTPUTS, EXPERT_MMA_TOKENS, GEMV_OUTPUTS, GEMV_ROWS, MAX_DEPTH_SOURCES,
+    MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS, MMA_TOKENS, SIMD_LANES,
 };
 use crate::executor::MetalBackend;
 use crate::kv_element::KvElement;
@@ -1005,7 +1005,11 @@ impl MetalDevice {
         Self::bind(encoder, dispatch, bindings, span)?;
         encoder.dispatch_thread_groups(
             MTLSize::new(
-                (dispatch.columns as u64).div_ceil(MMA_OUTPUTS),
+                (dispatch.columns as u64).div_ceil(if dispatch.matrix_experts.is_some() {
+                    EXPERT_MMA_OUTPUTS
+                } else {
+                    MMA_OUTPUTS
+                }),
                 dispatch
                     .matrix_experts
                     .unwrap_or_else(|| u64::from(span.rows).div_ceil(MMA_TOKENS)),
@@ -1187,6 +1191,8 @@ fn shader_source() -> String {
         ("MMA_DEPTH", MMA_DEPTH),
         ("MMA_THREADS", MMA_THREADS),
         ("EXPERT_MATRIX_MAX_ROWS", u64::from(EXPERT_MATRIX_MAX_ROWS)),
+        ("EXPERT_MMA_OUTPUTS", EXPERT_MMA_OUTPUTS),
+        ("EXPERT_MMA_TOKENS", EXPERT_MMA_TOKENS),
         ("MAX_SIMDGROUPS", MAX_SIMDGROUPS),
         ("MAX_DEPTH_SOURCES", MAX_DEPTH_SOURCES),
         ("SIMD_LANES", SIMD_LANES),

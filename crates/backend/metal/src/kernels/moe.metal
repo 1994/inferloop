@@ -97,9 +97,11 @@ EXPERT_DENSE("f16", F16Weights)
 #define EXPERT_FORMAT(NAME, TYPE, CODE) EXPERT_BLOCKS(NAME, TYPE)
 BLOCK_FORMATS(EXPERT_FORMAT)
 // Routed expert projection for multi-row passes: one threadgroup per (output tile, expert)
-// gathers the tasks (row, rank) that chose its expert, then multiplies them MMA_TOKENS at a time
+// gathers the tasks (row, rank) that chose its expert, then multiplies them EXPERT_MMA_TOKENS at a time
 // through the shared matrix tile, so each expert's weights are read once per token tile instead
-// of once per task. Tasks of one expert are independent, so the gather order does not change
+// of once per task. Its tile is EXPERT_MMA_OUTPUTS wide and EXPERT_MMA_TOKENS tall: a prompt
+// chunk gives an expert only a few tasks, and a wide tile lets every thread decode a weight row.
+// Tasks of one expert are independent, so the gather order does not change
 // any result. At most EXPERT_MATRIX_MAX_ROWS rows (an expert appears once per row).
 struct TaskRows {
   device const float* x; device float* out; threadgroup const uint* tasks;
@@ -114,8 +116,8 @@ struct TaskRows {
 template<typename S, bool GROUPED>
 kernel void expert_matrix(BUFFERS(ExpertLinearArgs), uint2 tile [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float weights[MMA_OUTPUTS*MMA_DEPTH];
-  threadgroup float staged[MMA_TOKENS*MMA_DEPTH];
+  threadgroup float weights[EXPERT_MMA_OUTPUTS*MMA_DEPTH];
+  threadgroup float staged[EXPERT_MMA_TOKENS*MMA_DEPTH];
   threadgroup uint tasks[EXPERT_MATRIX_MAX_ROWS];
   threadgroup atomic_uint count;
   uint expert=tile.y;
@@ -129,9 +131,9 @@ kernel void expert_matrix(BUFFERS(ExpertLinearArgs), uint2 tile [[threadgroup_po
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint found=atomic_load_explicit(&count,memory_order_relaxed);
   float scale=p.scaled!=0 ? z[expert] : 1.0f;
-  for(uint first=0;first<found;first+=MMA_TOKENS) {
+  for(uint first=0;first<found;first+=EXPERT_MMA_TOKENS) {
     TaskRows rows{x, out, tasks, first, found, p.active, p.inputs, p.outputs, p.routed, scale};
-    matrix_tile<S,GROUPED>(v, expert*p.outputs, tile.x*MMA_OUTPUTS, p.outputs, p.inputs, rows, weights, staged, tid, sg);
+    matrix_tile<S,GROUPED,EXPERT_MMA_OUTPUTS>(v, expert*p.outputs, tile.x*EXPERT_MMA_OUTPUTS, p.outputs, p.inputs, rows, weights, staged, tid, sg);
   }
 }
 #define EXPERT_MATRIX(NAME, STAGE, GROUPED_FLAG) \
