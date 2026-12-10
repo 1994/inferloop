@@ -3,6 +3,7 @@
 //!
 //! Kept independent of checkpoint containers (Safetensors, GGUF, MLX) and weight loading so
 //! service layers such as `infer-frontdoor` never compile against weight storage stacks.
+mod audio;
 mod constants;
 mod constraint;
 mod generation;
@@ -16,6 +17,7 @@ mod tool;
 mod video;
 pub mod vision;
 
+pub use audio::{AudioChunking, LogMel};
 pub use constraint::{CONSTRAINT_REQUEST_BYTES, ToolConstraints};
 pub use generation::{GenerationDefaults, ResolvedGeneration, SamplingOverrides, apply_preset};
 pub use image::{ImageProcessor, PreprocessedImage, RgbImage, SharedPreprocessedImage};
