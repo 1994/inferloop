@@ -89,3 +89,5 @@ Prefill（M3 第二半，#410–#412）：
 - **架构根因**：kernel 选择只看"是否多行"，不看任务结构。专家投影多行时，应该按专家分组成 GEMM。
 - **改法**：矩阵单元 tile 抽成按"token 行来源"参数化的模板，dense 投影和专家投影共用；专家路径每个 threadgroup 从路由表里收集自己专家的任务。attention 同理：prompt 行走分块 kernel，跨 run 的块仍由逐行 kernel 处理，两边用同一个覆盖判定。
 - **结果**：TTFT 89.5 → 27.1 s。
+- **半精度 tile（#413）**：非 F32 权重在 tile 里存成 half，激活和累加保持 F32；权重 tile、激活 tile 和结果暂存共用一块 threadgroup 内存，expert kernel 从 22 KB 降到 14 KB，每核驻留的 threadgroup 从 1 个变成 2 个（主要收益来自这一点）。Inkling TTFT 27.1 → 22.4 s，Qwen3.5-2B 7.28 → 6.97 s。数值约定经用户确认。
+- **下一步：chunk 大小**：256 行的 chunk 让 Inkling 每个专家平均只有 16 个任务（256 × 8 / 128），刚好一个 token tile。512 行实测 TTFT 再降 15%（21.8 → 18.6 s），但单个 chunk 耗时翻倍，会拉长并发 decode 的尾延迟。默认值应从模型（激活专家数 / 专家数）和设备推导，取舍待定。
