@@ -409,6 +409,10 @@ pub struct DataflowGraph {
     /// Per-token features a speculative draft reads from the target, when one is attached.
     #[serde(default)]
     pub features: Option<TensorId>,
+    /// Rows the caller supplies in place of a token embedding: the input of an encoder body
+    /// whose rows come from a media stem. No node produces it.
+    #[serde(default)]
+    pub input: Option<TensorId>,
     pub lifetimes: Vec<BufferLifetime>,
     pub scratch_elements: usize,
 }
@@ -434,6 +438,15 @@ impl DataflowGraph {
             .filter(|s| matches!(s.storage, TensorStorage::Weight { .. }))
             .map(|s| s.id)
             .collect();
+        if let Some(input) = self.input {
+            if !specs
+                .get(&input)
+                .is_some_and(|t| t.storage == TensorStorage::Activation)
+            {
+                return Err(Error::invalid("graph input must be an activation"));
+            }
+            available.insert(input);
+        }
         let mut node_ids = BTreeSet::new();
         for node in &self.nodes {
             if !node_ids.insert(node.id) || node.outputs.is_empty() {
@@ -501,6 +514,9 @@ impl DataflowGraph {
     pub fn plan_lifetimes(&mut self) -> Result<()> {
         self.validate()?;
         let mut bounds = BTreeMap::new();
+        if let Some(input) = self.input {
+            bounds.insert(input, (0, 0));
+        }
         for (index, node) in self.nodes.iter().enumerate() {
             for id in &node.outputs {
                 bounds.insert(*id, (index, index));

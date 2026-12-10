@@ -122,6 +122,7 @@ fn layer() -> Result<Spec> {
             tensors: g.tensors,
             nodes: g.nodes,
             hidden: Some(out),
+            input: Some(x),
             ..DataflowGraph::default()
         },
         weights: g.weights,

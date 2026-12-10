@@ -1,8 +1,8 @@
 //! KV-free execution of a provider's encoder graph over packed variable-length sequences.
 //!
-//! The graph's one activation that no node produces is the input rows; `graph.hidden` is the
-//! output. Every node runs over all packed rows at once in BF16 storage with F32 accumulation,
-//! and attention is bidirectional within each sequence (block-diagonal across the batch).
+//! `graph.input` holds the rows the caller supplies and `graph.hidden` the output. Every node
+//! runs over all packed rows at once in BF16 storage with F32 accumulation, and attention is
+//! bidirectional within each sequence (block-diagonal across the batch).
 //! Activations reuse the slots `DataflowGraph::plan_lifetimes` assigns.
 use crate::device::cublaslt::gemm_bf16_out;
 use crate::device::{CudaDevice, device_error};
@@ -36,7 +36,6 @@ pub struct EncoderGraph {
 /// waited for the stream.
 pub struct EncoderGraphWorkspace {
     rows: usize,
-    input: Allocation<bf16>,
     slots: Vec<Allocation<bf16>>,
     packing: Option<DevicePacking>,
 }
@@ -120,9 +119,8 @@ impl EncoderGraph {
     /// Bind `graph`, reading each weight's values in row-major `f32` through `read`.
     ///
     /// # Errors
-    /// Rejects a graph with an operator the program cannot run, without exactly one input
-    /// activation or an output, a weight whose values disagree with its shape, or a failed
-    /// upload.
+    /// Rejects a graph with an operator the program cannot run, without an input or an output,
+    /// a weight whose values disagree with its shape, or a failed upload.
     pub fn new(
         device: &CudaDevice,
         graph: &DataflowGraph,
@@ -134,14 +132,11 @@ impl EncoderGraph {
         let output = graph
             .hidden
             .ok_or_else(|| Error::invalid("encoder graph has no output"))?;
-        let produced: Vec<TensorId> = graph
-            .nodes
-            .iter()
-            .flat_map(|node| node.outputs.iter().copied())
-            .collect();
+        let input = graph
+            .input
+            .ok_or_else(|| Error::invalid("encoder graph has no input rows"))?;
         let mut weights = BTreeMap::new();
         let mut widths = BTreeMap::new();
-        let mut inputs = Vec::new();
         for spec in &graph.tensors {
             match &spec.storage {
                 TensorStorage::Weight { slot } => {
@@ -157,20 +152,12 @@ impl EncoderGraph {
                 }
                 TensorStorage::Activation => {
                     widths.insert(spec.id, elements(spec)?);
-                    if !produced.contains(&spec.id) {
-                        inputs.push(spec.id);
-                    }
                 }
                 TensorStorage::State { .. } => {
                     return Err(Error::unsupported("encoder graphs carry no state"));
                 }
             }
         }
-        let [input] = inputs.as_slice() else {
-            return Err(Error::invalid(
-                "encoder graph needs exactly one input activation",
-            ));
-        };
         let mut slots = BTreeMap::new();
         let mut slot_widths = Vec::new();
         for lifetime in &graph.lifetimes {
@@ -185,7 +172,7 @@ impl EncoderGraph {
             slots.insert(lifetime.tensor, lifetime.slot);
         }
         Ok(Self {
-            input: *input,
+            input,
             output,
             graph,
             weights,
@@ -229,7 +216,7 @@ impl EncoderGraph {
             };
             *workspace = Some(EncoderGraphWorkspace {
                 rows,
-                input: zeros(self.width(self.input)?)?,
+
                 slots: self
                     .slot_widths
                     .iter()
@@ -241,7 +228,7 @@ impl EncoderGraph {
         let ws = workspace
             .as_ref()
             .ok_or_else(|| Error::invariant("encoder workspace allocated"))?;
-        ws.input.operand().slice(0..rows * self.width(self.input)?)
+        self.rows(ws, self.input, rows)
     }
 
     fn rows<'w>(
@@ -251,9 +238,7 @@ impl EncoderGraph {
         rows: usize,
     ) -> Result<Buffer<'w, Bf16>> {
         let extent = rows * self.width(id)?;
-        if id == self.input {
-            return ws.input.operand().slice(0..extent);
-        }
+
         let slot = *self
             .slots
             .get(&id)
