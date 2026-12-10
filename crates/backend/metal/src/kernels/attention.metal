@@ -23,6 +23,8 @@ template<typename KV> kernel void kv_append(BUFFERS(KvAppendArgs), THREAD) {
 // threadgroup memory; scores and the value sum use the matrix units, and each row keeps an
 // online softmax whose rescale reaches the output matrices as a diagonal multiply. A block whose
 // rows span runs is left to the per-row kernel (`block_covers`), which skips every other row.
+// Every threadgroup-memory handoff, including one SIMD group's own scratch, uses a threadgroup
+// barrier (all threads reach each one), so no handoff relies on SIMD-group barrier ordering.
 inline bool blocked_dim(uint d) {
   uint bit=d/ATTENTION_BLOCK_DIM_STEP;
   return d%ATTENTION_BLOCK_DIM_STEP==0 && bit<64 && ((ulong(ATTENTION_BLOCK_DIM_MASK)>>bit)&1)!=0;
@@ -119,7 +121,7 @@ inline void stage_kv(threadgroup float* tile, device const KV* pool, uint offset
       uint base=(page_table[pages+at/p.page_tokens]*p.page_tokens+at%p.page_tokens)*width+kh*D+d;
       v=float4(*reinterpret_cast<device const vec<KV,4>*>(pool+offset+base));
     }
-    *reinterpret_cast<threadgroup float4*>(tile+j*D+d)=v;
+    for(uint c=0;c<4;c++) tile[j*D+d+c]=v[c];
   }
 }
 template<typename KV, uint D>
@@ -154,9 +156,9 @@ kernel void attention_block(BUFFERS(AttentionArgs), uint group [[threadgroup_pos
       uint r=min(first_row+sg*8+e/8,last_row);
       own[e]=x[r*p.width+head*D+d*8+e%8]*scale;
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_load(q[d],own,8);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     o[d]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
   }
   for(uint e=lane*2;e<lane*2+2;e++) own[e]=0.0f;
@@ -173,7 +175,7 @@ kernel void attention_block(BUFFERS(AttentionArgs), uint group [[threadgroup_pos
       }
       simdgroup_store(acc,scores[sg]+c*8,K);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float* line=scores[sg]+(lane/4)*K+(lane%4)*C;
     float vals[C], local=-INFINITY;
     for(uint j=0;j<C;j++) {
@@ -203,7 +205,7 @@ kernel void attention_block(BUFFERS(AttentionArgs), uint group [[threadgroup_pos
     denominator=denominator*rescale+sum;
     running=next;
     if(lane%4==0) own[(lane/4)*9]=rescale;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_float8x8 diagonal;
     simdgroup_load(diagonal,own,8);
     for(uint d=0;d<D/8;d++) simdgroup_multiply(o[d],diagonal,o[d]);
@@ -225,12 +227,12 @@ kernel void attention_block(BUFFERS(AttentionArgs), uint group [[threadgroup_pos
   float best=max(running,sink);
   float total=denominator*exp(running-best)+(p.sinks!=0 ? exp(sink-best) : 0.0f);
   float norm=live ? exp(running-best)/total : 0.0f;
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   for(uint d=0;d<D/8;d++) {
     simdgroup_store(o[d],own,8);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if(live) for(uint e=lane*2;e<lane*2+2;e++) out[row*p.width+head*D+d*8+e%8]=own[e]*norm;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 #define ATTENTION_BLOCK(NAME, TYPE, DIM) \

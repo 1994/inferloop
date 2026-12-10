@@ -1079,12 +1079,20 @@ fn paged_attention_matches_the_reference_with_relative_bias_and_sinks() -> Resul
                         let inputs = case.inputs();
                         let actual = device_attention(&gpu, &case, &inputs)?;
                         let expected = reference_attention(&case, &inputs)?;
-                        for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
-                            assert!(
-                                (a - e).abs() <= 1e-4 * (1.0 + e.abs()),
-                                "{heads:?} {runs:?} {window:?} {bias:?} sinks {sinks}: [{i}] {a} vs {e}"
-                            );
-                        }
+                        let width = heads.0 * heads.2;
+                        let wrong: Vec<(usize, usize)> = actual
+                            .iter()
+                            .zip(&expected)
+                            .enumerate()
+                            .filter(|(_, (a, e))| (*a - *e).abs() > 1e-4 * (1.0 + e.abs()))
+                            .map(|(i, _)| (i / width, i % width))
+                            .collect();
+                        assert!(
+                            wrong.is_empty(),
+                            "{heads:?} {runs:?} {window:?} {bias:?} sinks {sinks}: {} wrong values, (row, column) {:?}",
+                            wrong.len(),
+                            &wrong[..wrong.len().min(24)]
+                        );
                     }
                 }
             }
