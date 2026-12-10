@@ -87,7 +87,9 @@ impl StemProgram {
     ) -> Result<usize> {
         let stem = &self.stem;
         if features.len() != stem.height * frames {
-            return Err(Error::invalid("stem features disagree with height and frames"));
+            return Err(Error::invalid(
+                "stem features disagree with height and frames",
+            ));
         }
         let rows = stem.rows(frames)?;
         let output = rows
@@ -207,7 +209,12 @@ impl StemProgram {
 }
 
 /// `rows` rows of sinusoidal positions that restart every `columns` rows.
-fn chunk_positions(positions: StemPositions, columns: usize, rows: usize, width: usize) -> Vec<bf16> {
+fn chunk_positions(
+    positions: StemPositions,
+    columns: usize,
+    rows: usize,
+    width: usize,
+) -> Vec<bf16> {
     let half = width / 2;
     let increment = positions.max_timescale.ln() / index(half.saturating_sub(1).max(1));
     let mut table = Vec::with_capacity(rows * width);
