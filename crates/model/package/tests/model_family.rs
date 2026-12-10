@@ -223,7 +223,13 @@ fn bidirectional_spec_enforces_encoder_contract_and_ple_vision_modality() -> Res
 #[test]
 fn builtin_registry_registers_every_family_without_conflicts() -> Result<()> {
     let registry = ModelRegistry::try_builtin()?;
-    assert_eq!(registry.providers().len(), 3);
+    let names: Vec<_> = registry
+        .providers()
+        .into_iter()
+        .map(|provider| provider.name)
+        .collect();
+    assert_eq!(names.len(), 4);
+    assert!(names.iter().any(|name| name == "qwen-omni-hf-config"));
     assert!(registry.gguf().architecture("qwen35").is_ok());
     assert!(registry.gguf().architecture("qwen3vl").is_ok());
     assert!(registry.gguf().architecture("inkling2_loop").is_ok());
