@@ -2,10 +2,10 @@ use super::hazards::{Access, Hazards};
 use super::pass::PassTables;
 use super::{MetalBackend, Sequence};
 use crate::constants::{
-    ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, BIDIR_ATTENTION_LANE_DIMS,
-    BIDIR_ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_SIMDGROUPS, GEMV_VECTOR,
-    K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH,
-    NORM_MAX_THREADS, SIMD_LANES, WIDE_BLOCK_VALUES,
+    ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_THREADS, ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS,
+    BIDIR_ATTENTION_LANE_DIMS, BIDIR_ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS,
+    GEMV_SIMDGROUPS, GEMV_VECTOR, K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, MAX_DEPTH_SOURCES,
+    MAX_SIMDGROUPS, MMA_DEPTH, NORM_MAX_THREADS, SIMD_LANES, WIDE_BLOCK_VALUES,
 };
 use crate::device::{Bindings, Bound, Dispatch, Pipeline, RowTables};
 use crate::device::{MetalDevice, buffer_barrier};
@@ -365,7 +365,7 @@ impl MetalBackend {
                 if u64::from(attention.head_dim) > ATTENTION_LANE_DIMS * SIMD_LANES {
                     return Err(Error::unsupported("Metal attention head_dim above 256"));
                 }
-                vec![
+                let mut steps = vec![
                     (
                         Pipeline::KvAppend(self.kv_element),
                         append.words().into(),
@@ -378,7 +378,18 @@ impl MetalBackend {
                         attention.query_heads,
                         ATTENTION_SIMDGROUPS * SIMD_LANES,
                     ),
-                ]
+                ];
+                // Prompt rows: blocks of one run go to the blocked kernel, which the per-row
+                // kernel then skips; both decide coverage from the same row tables.
+                if ATTENTION_BLOCK_DIMS.contains(&attention.head_dim) {
+                    steps.push((
+                        Pipeline::AttentionBlock(self.kv_element, attention.head_dim),
+                        attention.words().into(),
+                        attention.query_heads,
+                        ATTENTION_BLOCK_THREADS,
+                    ));
+                }
+                steps
             }
             NodeArgs::Conv(a) => vec![(Pipeline::Conv, a.words().into(), a.channels, 0)],
             NodeArgs::Delta(a) => {
@@ -451,6 +462,7 @@ impl MetalBackend {
         };
         let plan = self.dispatch_plan(args)?;
         let mut next_output = outputs.iter();
+        let mut previous: Option<Buffer> = None;
         plan.into_iter()
             .map(|(pipeline, words, items, threads)| {
                 if threads > self.gpu.max_threads(pipeline) {
@@ -460,12 +472,17 @@ impl MetalBackend {
                 }
                 let output = if pipeline.writes_state_only() {
                     self.dummy.clone()
+                } else if pipeline.shares_output() {
+                    previous
+                        .clone()
+                        .ok_or_else(|| Error::invariant("shared launch output"))?
                 } else {
                     next_output
                         .next()
                         .cloned()
                         .ok_or_else(|| Error::invariant("dataflow node output"))?
                 };
+                previous = Some(output.clone());
                 let mut dispatch = if threads == 0 {
                     Dispatch::new(pipeline, &words, items as usize)?
                 } else {

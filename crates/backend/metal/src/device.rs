@@ -16,7 +16,8 @@ use crate::constants::TILED_PREFILL_THREADGROUP;
 use crate::constants::TILED_PREFILL_TILE_COLUMNS;
 use crate::constants::TILED_PREFILL_TILE_ROWS;
 use crate::constants::{
-    ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, BIDIR_ATTENTION_LANE_DIMS,
+    ATTENTION_BLOCK_DIM_STEP, ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_ROWS, ATTENTION_BLOCK_THREADS,
+    ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, ATTENTION_TILE_VALUES, BIDIR_ATTENTION_LANE_DIMS,
     BIDIR_ATTENTION_SIMDGROUPS, BLOCK_PASS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS, GEMV_ROWS,
     MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS,
     MMA_TOKENS, SIMD_LANES,
@@ -107,6 +108,9 @@ pub enum Pipeline {
     KvAppend(KvElement),
     /// Paged attention over a KV pool of this precision.
     Attention(KvElement),
+    /// Blocked prompt attention over a KV pool of this precision, compiled per head width
+    /// (one of [`ATTENTION_BLOCK_DIMS`]); it shares the output of the node's [`Self::Attention`].
+    AttentionBlock(KvElement, u32),
     /// Routed expert projection over an expert bank, by bank storage.
     ExpertLinear(StorageEncoding),
     /// Block-quantized (GGML grouped or MLX affine) projection over one token row per
@@ -137,6 +141,8 @@ enum Repeat {
     Row,
     /// One set per run (sequence): the kernel advances through its rows in order itself.
     Run,
+    /// One set per [`ATTENTION_BLOCK_ROWS`] token rows, launched only when the rows fill a block.
+    Block,
 }
 
 /// What one work item of a pipeline is.
@@ -199,6 +205,9 @@ impl Pipeline {
                     .into_iter()
                     .flat_map(|element| [Self::KvAppend(element), Self::Attention(element)]),
             )
+            .chain(KvElement::ALL.into_iter().flat_map(|element| {
+                ATTENTION_BLOCK_DIMS.map(|dim| Self::AttentionBlock(element, dim))
+            }))
             .chain(block_encodings().flat_map(|encoding| {
                 [
                     Self::LinearBlocks(encoding),
@@ -232,6 +241,7 @@ impl Pipeline {
                 (Repeat::Run, Item::Thread)
             }
             Self::Delta => (Repeat::Run, Item::Threadgroup),
+            Self::AttentionBlock(..) => (Repeat::Block, Item::Threadgroup),
             Self::LinearVectorF32
             | Self::LinearVectorBf16
             | Self::LinearVectorF16
@@ -299,6 +309,10 @@ impl Pipeline {
     pub const fn writes_state_only(self) -> bool {
         matches!(self, Self::KvAppend(_))
     }
+    /// Whether the kernel writes the previous launch's output (other rows of the same node).
+    pub const fn shares_output(self) -> bool {
+        matches!(self, Self::AttentionBlock(..))
+    }
     fn function(self) -> Cow<'static, str> {
         Cow::Borrowed(match self {
             Self::LinearBlocks(encoding) => {
@@ -318,6 +332,9 @@ impl Pipeline {
             }
             Self::Attention(element) => {
                 return Cow::Owned(format!("attention_{}", element.label()));
+            }
+            Self::AttentionBlock(element, dim) => {
+                return Cow::Owned(format!("attention_block_{}_{dim}", element.label()));
             }
             Self::MoeRoute => "moe_route",
             Self::MoeCombine => "moe_combine",
@@ -824,6 +841,10 @@ impl MetalDevice {
         span: RowSpan,
     ) -> Result<()> {
         let rows = span.rows as usize;
+        let blocked = matches!(dispatch.pipeline.launch().0, Repeat::Block);
+        if blocked && u64::from(span.rows) < ATTENTION_BLOCK_ROWS {
+            return Ok(());
+        }
         if let Some(matrix) = dispatch.matrix.filter(|_| span.rows >= MMA_MIN_ROWS) {
             return self.encode_matrix(encoder, matrix, dispatch, bindings, span);
         }
@@ -842,6 +863,10 @@ impl MetalDevice {
                     .map_err(|_| Error::invalid("row block exceeds address space"))?,
             ),
             None if dispatch.pipeline.sequential() => span.runs as usize,
+            None if blocked => rows.div_ceil(
+                usize::try_from(ATTENTION_BLOCK_ROWS)
+                    .map_err(|_| Error::invalid("row block exceeds address space"))?,
+            ),
             None => rows,
         };
         let threads = dispatch
@@ -1100,6 +1125,19 @@ fn shader_source() -> String {
     for (name, value) in [
         ("ATTENTION_LANE_DIMS", ATTENTION_LANE_DIMS),
         ("ATTENTION_SIMDGROUPS", ATTENTION_SIMDGROUPS),
+        ("ATTENTION_BLOCK_ROWS", ATTENTION_BLOCK_ROWS),
+        ("ATTENTION_BLOCK_THREADS", ATTENTION_BLOCK_THREADS),
+        ("ATTENTION_TILE_VALUES", ATTENTION_TILE_VALUES),
+        (
+            "ATTENTION_BLOCK_DIM_STEP",
+            u64::from(ATTENTION_BLOCK_DIM_STEP),
+        ),
+        (
+            "ATTENTION_BLOCK_DIM_MASK",
+            ATTENTION_BLOCK_DIMS
+                .iter()
+                .fold(0, |mask, dim| mask | 1 << (dim / ATTENTION_BLOCK_DIM_STEP)),
+        ),
         ("ATTENTION_MAX_HEAD_DIM", ATTENTION_LANE_DIMS * SIMD_LANES),
         ("BIDIR_ATTENTION_LANE_DIMS", BIDIR_ATTENTION_LANE_DIMS),
         ("BIDIR_ATTENTION_SIMDGROUPS", BIDIR_ATTENTION_SIMDGROUPS),

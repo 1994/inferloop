@@ -1,6 +1,7 @@
 use super::*;
 use crate::constants::{
-    ATTENTION_SIMDGROUPS, GEMV_OUTPUTS, GEMV_SIMDGROUPS, GREEDY_WORDS, MAX_SIMDGROUPS, SIMD_LANES,
+    ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_THREADS, ATTENTION_SIMDGROUPS, GEMV_OUTPUTS,
+    GEMV_SIMDGROUPS, GREEDY_WORDS, MAX_SIMDGROUPS, SIMD_LANES,
 };
 use infer_format::{dequantize, dequantize_affine, span_bytes, stored_type};
 use infer_ir::{AffineFormat, GROUPED_INT_SPAN};
@@ -935,33 +936,42 @@ fn device_attention(
     let rows = gpu.upload_indices(&infos)?;
     let output = gpu.zeros(inputs.query.len())?;
     let slots: [&BufferRef; 6] = [&q, &unused, &unused, &z, &bias, &u];
-    let command = gpu.queue.new_command_buffer();
-    let encoder = command.new_compute_command_encoder();
-    gpu.encode(
-        encoder,
-        &Dispatch::grouped(
-            Pipeline::Attention(KvElement::F32),
+    let bindings = Bindings {
+        inputs: &slots,
+        state: Bound::whole(&state),
+        output: &output,
+        dummy: &unused,
+        tables: RowTables {
+            pages: Bound::whole(&page_table),
+            rows: Bound::whole(&rows),
+            runs: Bound::whole(&unused),
+        },
+    };
+    let span = RowSpan {
+        rows: word(case.rows())?,
+        first_row: 0,
+        runs: word(case.runs.len())?,
+    };
+    // The node's launches as the executor plans them: per-row, then blocked for supported widths.
+    let mut launches = vec![Dispatch::grouped(
+        Pipeline::Attention(KvElement::F32),
+        &args.words(),
+        query_heads,
+        ATTENTION_SIMDGROUPS * SIMD_LANES,
+    )?];
+    if ATTENTION_BLOCK_DIMS.contains(&args.head_dim) {
+        launches.push(Dispatch::grouped(
+            Pipeline::AttentionBlock(KvElement::F32, args.head_dim),
             &args.words(),
             query_heads,
-            ATTENTION_SIMDGROUPS * SIMD_LANES,
-        )?,
-        &Bindings {
-            inputs: &slots,
-            state: Bound::whole(&state),
-            output: &output,
-            dummy: &unused,
-            tables: RowTables {
-                pages: Bound::whole(&page_table),
-                rows: Bound::whole(&rows),
-                runs: Bound::whole(&unused),
-            },
-        },
-        RowSpan {
-            rows: word(case.rows())?,
-            first_row: 0,
-            runs: word(case.runs.len())?,
-        },
-    )?;
+            ATTENTION_BLOCK_THREADS,
+        )?);
+    }
+    let command = gpu.queue.new_command_buffer();
+    let encoder = command.new_compute_command_encoder();
+    for launch in &launches {
+        gpu.encode(encoder, launch, &bindings, span)?;
+    }
     encoder.end_encoding();
     command.commit();
     command.wait_until_completed();
@@ -1045,10 +1055,17 @@ fn paged_attention_matches_the_reference_with_relative_bias_and_sinks() -> Resul
             vec![(1, 70)],
             // Two decode rows of different sequences.
             vec![(1, 23), (1, 5)],
-            // A prompt chunk after a cached prefix, then a decode row of another sequence.
+            // A prompt chunk after a cached prefix, then a decode row of another sequence: the
+            // first block holds one run, the second spans both.
             vec![(45, 30), (1, 9)],
+            // Whole prompt chunks, with a partial last block, at and past a page boundary.
+            vec![(64, 0)],
+            vec![(70, 100)],
+            // Decode rows of many sequences fill blocks that each span runs.
+            (0..33).map(|run| (1, run + 3)).collect(),
         ];
-        for heads in [(4, 2, 64), (6, 3, 128)] {
+        // Widths with and without a blocked kernel.
+        for heads in [(4, 2, 64), (6, 3, 128), (2, 1, 256), (3, 1, 96)] {
             for runs in &passes {
                 for (bias, window) in biases.into_iter().zip([None, Some(20), None]) {
                     for sinks in [false, true] {
@@ -1062,12 +1079,20 @@ fn paged_attention_matches_the_reference_with_relative_bias_and_sinks() -> Resul
                         let inputs = case.inputs();
                         let actual = device_attention(&gpu, &case, &inputs)?;
                         let expected = reference_attention(&case, &inputs)?;
-                        for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
-                            assert!(
-                                (a - e).abs() <= 1e-4 * (1.0 + e.abs()),
-                                "{heads:?} {runs:?} {window:?} {bias:?} sinks {sinks}: [{i}] {a} vs {e}"
-                            );
-                        }
+                        let width = heads.0 * heads.2;
+                        let wrong: Vec<(usize, usize)> = actual
+                            .iter()
+                            .zip(&expected)
+                            .enumerate()
+                            .filter(|(_, (a, e))| (*a - *e).abs() > 1e-4 * (1.0 + e.abs()))
+                            .map(|(i, _)| (i / width, i % width))
+                            .collect();
+                        assert!(
+                            wrong.is_empty(),
+                            "{heads:?} {runs:?} {window:?} {bias:?} sinks {sinks}: {} wrong values, (row, column) {:?}",
+                            wrong.len(),
+                            &wrong[..wrong.len().min(24)]
+                        );
                     }
                 }
             }

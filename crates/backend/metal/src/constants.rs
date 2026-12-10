@@ -43,6 +43,27 @@ pub const SIMD_LANES: u64 = 32;
 pub const ATTENTION_SIMDGROUPS: u64 = 16;
 /// Head dimensions one attention lane holds, bounding `head_dim` at `SIMD_LANES` times this.
 pub const ATTENTION_LANE_DIMS: u64 = 8;
+/// Consecutive rows of one run a blocked (prompt) attention threadgroup attends: four SIMD groups
+/// of eight matrix rows. Narrower passes use only the per-row kernel.
+pub const ATTENTION_BLOCK_ROWS: u64 = 32;
+/// Threads per blocked attention threadgroup (one SIMD group per eight rows).
+pub const ATTENTION_BLOCK_THREADS: u64 = ATTENTION_BLOCK_ROWS / 8 * SIMD_LANES;
+/// F32 values of the key/value tile a blocked attention threadgroup stages (16 KiB): a tile
+/// covers `ATTENTION_TILE_VALUES / head_dim` positions.
+pub const ATTENTION_TILE_VALUES: u64 = 4096;
+/// Head widths the blocked attention kernel is compiled for; other widths use the per-row kernel.
+pub const ATTENTION_BLOCK_DIMS: [u32; 3] = [64, 128, 256];
+/// Granularity of the head-width mask that tells kernels which widths the blocked attention
+/// covers: bit `head_dim / ATTENTION_BLOCK_DIM_STEP` per compiled width.
+pub const ATTENTION_BLOCK_DIM_STEP: u32 = 32;
+const _: () = {
+    let mut i = 0;
+    while i < ATTENTION_BLOCK_DIMS.len() {
+        assert!(ATTENTION_BLOCK_DIMS[i].is_multiple_of(ATTENTION_BLOCK_DIM_STEP));
+        assert!(ATTENTION_BLOCK_DIMS[i] / ATTENTION_BLOCK_DIM_STEP < u64::BITS);
+        i += 1;
+    }
+};
 /// SIMD groups per bidirectional-attention threadgroup (8 groups keep threadgroup memory <= 16 KiB
 /// at `head_dim = 512`).
 pub const BIDIR_ATTENTION_SIMDGROUPS: u64 = 8;
