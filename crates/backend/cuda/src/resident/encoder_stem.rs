@@ -108,7 +108,7 @@ impl StemProgram {
         workspace.buffers.clear();
         let input = self.chunk_map(features, frames, (width, maps));
         let current = workspace.keep(device, input)?;
-        let (current, [height, columns, channels]) =
+        let (current, (height, columns, channels)) =
             self.convolve(device, workspace, maps, (current, width))?;
         let flattened = channels * height;
         let tokens = workspace.keep(device, vec![bf16::ZERO; maps * columns * flattened])?;
@@ -177,14 +177,14 @@ impl StemProgram {
     }
 
     /// Enqueue every layer over the maps in buffer `current` of `width` columns; return the
-    /// buffer holding the last map and its `[height, columns, channels]`.
+    /// buffer holding the last map and its `(height, columns, channels)`.
     fn convolve(
         &self,
         device: &CudaDevice,
         workspace: &mut StemWorkspace,
         maps: usize,
         (mut current, width): (usize, usize),
-    ) -> Result<(usize, [usize; 3])> {
+    ) -> Result<(usize, (usize, usize, usize))> {
         let stem = &self.stem;
         let kernels = device.kernels();
         let stream = device.tile().stream_id();
@@ -236,7 +236,7 @@ impl StemProgram {
             }
             (current, height, columns, channels) = (mapped, out_h, out_w, layer.out_channels);
         }
-        Ok((current, [height, columns, channels]))
+        Ok((current, (height, columns, channels)))
     }
 }
 
