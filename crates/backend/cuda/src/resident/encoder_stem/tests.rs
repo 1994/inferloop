@@ -1,5 +1,9 @@
 //! A small two-layer stem through the CUDA program against an independent `f64` reference of
 //! the chunked convolution, the row projection and the chunk-local positions.
+#![expect(
+    clippy::cast_precision_loss,
+    reason = "test patterns, widths and positions are small integers"
+)]
 use super::{StemProgram, StemWorkspace};
 use crate::device::{CudaDevice, device_error};
 use infer_core::Result;

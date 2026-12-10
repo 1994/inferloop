@@ -172,13 +172,13 @@ impl EncoderGraph {
             slots.insert(lifetime.tensor, lifetime.slot);
         }
         Ok(Self {
-            input,
-            output,
             graph,
             weights,
             widths,
             slots,
             slot_widths,
+            input,
+            output,
         })
     }
 
@@ -216,7 +216,6 @@ impl EncoderGraph {
             };
             *workspace = Some(EncoderGraphWorkspace {
                 rows,
-
                 slots: self
                     .slot_widths
                     .iter()
@@ -238,7 +237,6 @@ impl EncoderGraph {
         rows: usize,
     ) -> Result<Buffer<'w, Bf16>> {
         let extent = rows * self.width(id)?;
-
         let slot = *self
             .slots
             .get(&id)
@@ -292,82 +290,95 @@ impl EncoderGraph {
             .packing
             .as_ref()
             .ok_or_else(|| Error::invariant("encoder packing uploaded"))?;
-        let kernels = device.kernels();
-        let stream = device.tile().stream_id();
         for node in &self.graph.nodes {
-            let [out] = node.outputs.as_slice() else {
-                return Err(Error::invalid("encoder operators have one output"));
-            };
-            let width = self.width(*out)?;
-            let out = self.rows(ws, *out, rows)?;
-            let data = |index: usize| self.rows(ws, node.inputs[index], rows);
-            match &node.op {
-                TensorOp::Linear => {
-                    let input = self.width(node.inputs[0])?;
-                    gemm_bf16_out(
-                        device,
-                        [rows, width, input],
-                        data(0)?,
-                        self.weight(node.inputs[1])?,
-                        out,
-                    )?;
-                }
-                TensorOp::Bias => kernels.encoder.bias_add(
-                    stream,
-                    (out, data(0)?),
-                    self.weight(node.inputs[1])?,
-                    (rows, width),
-                )?,
-                TensorOp::LayerNorm { epsilon } => kernels.encoder.layernorm_bias(
-                    stream,
-                    (out, data(0)?),
-                    (self.weight(node.inputs[1])?, self.weight(node.inputs[2])?),
-                    (rows, width),
-                    *epsilon,
-                )?,
-                TensorOp::GeluErf => {
-                    kernels
-                        .encoder
-                        .gelu_erf(stream, out, data(0)?, rows * width)?;
-                }
-                TensorOp::Add => {
-                    kernels
-                        .encoder
-                        .add(stream, out, (data(0)?, data(1)?), rows * width)?;
-                }
-                TensorOp::Attention {
-                    query_heads,
-                    kv_heads,
-                    head_dim,
-                    window,
-                    scale,
-                    ..
-                } => kernels.encoder.bidirectional_attention(
-                    stream,
-                    EncoderAttentionBuffers {
-                        out,
-                        q: data(0)?,
-                        k: data(1)?,
-                        v: data(2)?,
-                        cu_seqlens: packed.cu_seqlens.operand(),
-                        work_seq: packed.work_seq.operand(),
-                        work_qtile: packed.work_qtile.operand(),
-                    },
-                    EncoderAttentionSpec {
-                        rows,
-                        num_tiles: packed.tiles,
-                        q_heads: *query_heads,
-                        kv_heads: *kv_heads,
-                        head_dim: *head_dim,
-                        window: window.unwrap_or(0),
-                        scale: scale.unwrap_or_else(|| attention_scale(*head_dim)),
-                        tile: EncoderAttentionTile::default(),
-                    },
-                )?,
-                _ => return Err(Error::invariant("encoder operator passed the load check")),
-            }
+            self.execute(device, ws, packed, node, rows)?;
         }
         self.rows(ws, self.output, rows)
+    }
+
+    /// Enqueue one node over `rows` packed rows.
+    fn execute(
+        &self,
+        device: &CudaDevice,
+        ws: &EncoderGraphWorkspace,
+        packed: &DevicePacking,
+        node: &TensorNode,
+        rows: usize,
+    ) -> Result<()> {
+        let kernels = device.kernels();
+        let stream = device.tile().stream_id();
+        let [out] = node.outputs.as_slice() else {
+            return Err(Error::invalid("encoder operators have one output"));
+        };
+        let width = self.width(*out)?;
+        let out = self.rows(ws, *out, rows)?;
+        let data = |index: usize| self.rows(ws, node.inputs[index], rows);
+        match &node.op {
+            TensorOp::Linear => {
+                let input = self.width(node.inputs[0])?;
+                gemm_bf16_out(
+                    device,
+                    [rows, width, input],
+                    data(0)?,
+                    self.weight(node.inputs[1])?,
+                    out,
+                )?;
+            }
+            TensorOp::Bias => kernels.encoder.bias_add(
+                stream,
+                (out, data(0)?),
+                self.weight(node.inputs[1])?,
+                (rows, width),
+            )?,
+            TensorOp::LayerNorm { epsilon } => kernels.encoder.layernorm_bias(
+                stream,
+                (out, data(0)?),
+                (self.weight(node.inputs[1])?, self.weight(node.inputs[2])?),
+                (rows, width),
+                *epsilon,
+            )?,
+            TensorOp::GeluErf => {
+                kernels
+                    .encoder
+                    .gelu_erf(stream, out, data(0)?, rows * width)?;
+            }
+            TensorOp::Add => {
+                kernels
+                    .encoder
+                    .add(stream, out, (data(0)?, data(1)?), rows * width)?;
+            }
+            TensorOp::Attention {
+                query_heads,
+                kv_heads,
+                head_dim,
+                window,
+                scale,
+                ..
+            } => kernels.encoder.bidirectional_attention(
+                stream,
+                EncoderAttentionBuffers {
+                    out,
+                    q: data(0)?,
+                    k: data(1)?,
+                    v: data(2)?,
+                    cu_seqlens: packed.cu_seqlens.operand(),
+                    work_seq: packed.work_seq.operand(),
+                    work_qtile: packed.work_qtile.operand(),
+                },
+                EncoderAttentionSpec {
+                    rows,
+                    num_tiles: packed.tiles,
+                    q_heads: *query_heads,
+                    kv_heads: *kv_heads,
+                    head_dim: *head_dim,
+                    window: window.unwrap_or(0),
+                    scale: scale.unwrap_or_else(|| attention_scale(*head_dim)),
+                    tile: EncoderAttentionTile::default(),
+                },
+            )?,
+            _ => return Err(Error::invariant("encoder operator passed the load check")),
+        }
+        Ok(())
     }
 }
 

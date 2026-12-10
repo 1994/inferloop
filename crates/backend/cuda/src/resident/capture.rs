@@ -422,14 +422,12 @@ impl Capture<'_> {
             TensorOp::PleEmbed { .. } | TensorOp::PleGate { .. } => {
                 self.record_ple(node, output)?;
             }
-            TensorOp::GeluTanh => {
+            TensorOp::GeluTanh
+            | TensorOp::GeluErf
+            | TensorOp::LayerNorm { .. }
+            | TensorOp::Bias => {
                 return Err(Error::unsupported(
-                    "encoder-only operator is executed by the bidirectional CUDA encoder path",
-                ));
-            }
-            TensorOp::GeluErf | TensorOp::LayerNorm { .. } | TensorOp::Bias => {
-                return Err(Error::unsupported(
-                    "encoder-only operator is executed by the CUDA encoder graph program",
+                    "encoder-only operator runs on a CUDA encoder path, not in resident capture",
                 ));
             }
         }

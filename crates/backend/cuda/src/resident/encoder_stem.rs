@@ -106,20 +106,88 @@ impl StemProgram {
         let kernels = device.kernels();
         let stream = device.tile().stream_id();
         workspace.buffers.clear();
-        // Channel-last `[maps, height, width, 1]`, the last chunk zero-padded.
-        let mut input = vec![bf16::ZERO; maps * stem.height * width];
+        let input = self.chunk_map(features, frames, (width, maps));
+        let current = workspace.keep(device, input)?;
+        let (current, [height, columns, channels]) =
+            self.convolve(device, workspace, maps, (current, width))?;
+        let flattened = channels * height;
+        let tokens = workspace.keep(device, vec![bf16::ZERO; maps * columns * flattened])?;
+        let projected = workspace.keep(device, vec![bf16::ZERO; maps * columns * stem.width])?;
+        let positions = stem
+            .positions
+            .map(|positions| {
+                workspace.keep(
+                    device,
+                    chunk_positions(positions, columns, rows, stem.width),
+                )
+            })
+            .transpose()?;
+        let ws = &workspace.buffers;
+        kernels.encoder.map_tokens(
+            stream,
+            ws[tokens].operand(),
+            ws[current].operand(),
+            (maps, height, columns, channels),
+        )?;
+        gemm_bf16_out(
+            device,
+            [maps * columns, stem.width, flattened],
+            ws[tokens].operand(),
+            self.projection.operand(),
+            ws[projected].operand(),
+        )?;
+        // Rows owed only to the last chunk's padding come last, so the kept rows are a prefix.
+        let kept = ws[projected].operand().slice(0..output)?;
+        let out = out.slice(0..output)?;
+        match positions {
+            Some(table) => kernels.encoder.add(
+                stream,
+                out,
+                (kept, ws[table].operand().slice(0..output)?),
+                output,
+            )?,
+            None => runtime
+                .enqueue(|transfers| transfers.copy(out, kept))
+                .map_err(device_error)?,
+        }
+        Ok(rows)
+    }
+
+    /// Channel-last `[maps, height, width, 1]` chunks of `features`, the last zero-padded.
+    fn chunk_map(
+        &self,
+        features: &[f32],
+        frames: usize,
+        (width, maps): (usize, usize),
+    ) -> Vec<bf16> {
+        let height = self.stem.height;
+        let mut input = vec![bf16::ZERO; maps * height * width];
         for map in 0..maps {
-            for row in 0..stem.height {
+            for row in 0..height {
                 for column in 0..width {
                     let frame = map * width + column;
                     if frame < frames {
-                        input[(map * stem.height + row) * width + column] =
+                        input[(map * height + row) * width + column] =
                             bf16::from_f32(features[row * frames + frame]);
                     }
                 }
             }
         }
-        let mut current = workspace.keep(device, input)?;
+        input
+    }
+
+    /// Enqueue every layer over the maps in buffer `current` of `width` columns; return the
+    /// buffer holding the last map and its `[height, columns, channels]`.
+    fn convolve(
+        &self,
+        device: &CudaDevice,
+        workspace: &mut StemWorkspace,
+        maps: usize,
+        (mut current, width): (usize, usize),
+    ) -> Result<(usize, [usize; 3])> {
+        let stem = &self.stem;
+        let kernels = device.kernels();
+        let stream = device.tile().stream_id();
         let (mut height, mut columns, mut channels) = (stem.height, width, 1);
         for (layer, (weight, bias)) in stem.layers.iter().zip(&self.layers) {
             let geometry = Conv2dGeometry {
@@ -168,47 +236,7 @@ impl StemProgram {
             }
             (current, height, columns, channels) = (mapped, out_h, out_w, layer.out_channels);
         }
-        let flattened = channels * height;
-        let tokens = workspace.keep(device, vec![bf16::ZERO; maps * columns * flattened])?;
-        let projected = workspace.keep(device, vec![bf16::ZERO; maps * columns * stem.width])?;
-        let positions = stem
-            .positions
-            .map(|positions| {
-                workspace.keep(
-                    device,
-                    chunk_positions(positions, columns, rows, stem.width),
-                )
-            })
-            .transpose()?;
-        let ws = &workspace.buffers;
-        kernels.encoder.map_tokens(
-            stream,
-            ws[tokens].operand(),
-            ws[current].operand(),
-            (maps, height, columns, channels),
-        )?;
-        gemm_bf16_out(
-            device,
-            [maps * columns, stem.width, flattened],
-            ws[tokens].operand(),
-            self.projection.operand(),
-            ws[projected].operand(),
-        )?;
-        // Rows owed only to the last chunk's padding come last, so the kept rows are a prefix.
-        let kept = ws[projected].operand().slice(0..output)?;
-        let out = out.slice(0..output)?;
-        match positions {
-            Some(table) => kernels.encoder.add(
-                stream,
-                out,
-                (kept, ws[table].operand().slice(0..output)?),
-                output,
-            )?,
-            None => runtime
-                .enqueue(|transfers| transfers.copy(out, kept))
-                .map_err(device_error)?,
-        }
-        Ok(rows)
+        Ok((current, [height, columns, channels]))
     }
 }
 

@@ -1,5 +1,9 @@
 //! One pre-norm Whisper-style encoder layer through the CUDA encoder graph program against an
 //! independent `f64` scalar reference, over two packed sequences of different lengths.
+#![expect(
+    clippy::cast_precision_loss,
+    reason = "test patterns, widths and positions are small integers"
+)]
 use super::EncoderGraph;
 use crate::device::{CudaDevice, device_error};
 use infer_core::{OpId, Result, TensorId};
