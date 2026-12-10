@@ -314,6 +314,41 @@ fn layer_major_chunks_match_official_golden_and_reduce_dispatches() -> TestResul
     Ok(())
 }
 
+#[test]
+fn moe_models_default_to_prefill_chunks_that_fill_expert_tiles() {
+    let (model, _) = synthetic_qwen4_model();
+    let dense_chunk = MetalConfig::default().prefill_chunk_tokens;
+    let moe = |experts: usize, active: usize| FeedForward::Moe {
+        experts,
+        active,
+        intermediate: 16,
+        normalize_topk: true,
+        shared_intermediate: None,
+        dense_layers: Vec::new(),
+        dense_intermediate: 0,
+    };
+    let chunk = |backbone: &BackboneKind, feed_forward: FeedForward| {
+        let model = ModelIr {
+            backbone: backbone.clone(),
+            feed_forward,
+            ..model.clone()
+        };
+        MetalBackend::default_prefill_chunk_tokens(&model)
+    };
+    let decoder = BackboneKind::Hybrid;
+    let dense = FeedForward::Dense { intermediate: 16 };
+    assert_eq!(chunk(&decoder, dense.clone()), dense_chunk);
+    // Few experts per active one already fill tiles at the dense default.
+    assert_eq!(chunk(&decoder, moe(4, 2)), dense_chunk);
+    // 128 experts, 8 active (Inkling-2-Mini): 512 rows give each expert 32 tasks on average.
+    assert_eq!(chunk(&decoder, moe(128, 8)), 512);
+    // Sparser routing asks for longer chunks, up to the rows the expert kernel accepts.
+    let sparse = chunk(&decoder, moe(256, 8));
+    assert!(sparse > 512, "{sparse}");
+    assert_eq!(chunk(&decoder, moe(4096, 1)), chunk(&decoder, moe(8192, 1)));
+    assert!(chunk(&BackboneKind::Encoder, dense) > dense_chunk);
+}
+
 fn synthetic_qwen4_model() -> (ModelIr, PleNgram) {
     let ple = PleNgram {
         layer: 1,
