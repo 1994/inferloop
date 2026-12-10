@@ -37,7 +37,10 @@ fn layer_norm_centers_scales_and_shifts_each_row() -> Result<()> {
     .transpose()?
     .unwrap_or_default();
     let unit = 1.0 / 1.25f64.sqrt();
-    #[expect(clippy::cast_possible_truncation, reason = "comparison at f32")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the f64 expectations are compared at the f32 output precision"
+    )]
     let expected = [
         -1.5 * unit,
         -0.5 * unit,
