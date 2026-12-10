@@ -195,14 +195,6 @@ impl EncoderGraph {
         })
     }
 
-    /// Elements per row of the input and output.
-    ///
-    /// # Errors
-    /// Fails only on an inconsistent graph, which construction rejects.
-    pub fn widths(&self) -> Result<(usize, usize)> {
-        Ok((self.width(self.input)?, self.width(self.output)?))
-    }
-
     fn width(&self, id: TensorId) -> Result<usize> {
         self.widths
             .get(&id)
