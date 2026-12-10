@@ -1,5 +1,11 @@
-//! Greedy decoding of a loaded package against a llama.cpp reference export
-//! (`tools/fixtures/export-inkling-reference.py`): prompt tokens in, greedy tokens compared.
+//! Greedy decoding of a loaded package against a reference export
+//! (`tools/fixtures/export-inkling-reference.py` for llama.cpp): prompt tokens in, greedy tokens
+//! compared.
+//!
+//! A reference that also carries `step_logits` (the full logits of every step along its own
+//! greedy path) is compared teacher-forced instead: each step consumes the reference token, so
+//! one near-tie flip does not invalidate the rest, and every step reports its largest absolute
+//! logit error. Argmax must agree wherever the reference's top-1 margin exceeds `margin`.
 #[cfg(cuda_backend)]
 use std::error::Error as StdError;
 
@@ -23,6 +29,17 @@ fn main() -> Result<(), Box<dyn StdError>> {
     struct Case {
         prompt_tokens: Vec<u32>,
         tokens: Vec<u32>,
+        #[serde(default)]
+        step_logits: Vec<Vec<f32>>,
+        #[serde(default)]
+        margins: Vec<f32>,
+    }
+    /// Largest absolute difference between two logit rows of the same width.
+    fn max_abs(left: &[f32], right: &[f32]) -> f32 {
+        left.iter()
+            .zip(right)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max)
     }
     fn top(values: &[f32]) -> u32 {
         let index = values
@@ -35,9 +52,10 @@ fn main() -> Result<(), Box<dyn StdError>> {
 
     let mut arguments = args().skip(1);
     let (model, reference) = arguments.next().zip(arguments.next()).ok_or_else(|| {
-        Error::invalid("usage: cuda-greedy-check <model> <reference.json> [steps]")
+        Error::invalid("usage: cuda-greedy-check <model> <reference.json> [steps] [margin]")
     })?;
     let steps: usize = arguments.next().map_or(Ok(16), |s| s.parse())?;
+    let margin: f32 = arguments.next().map_or(Ok(0.05), |s| s.parse())?;
     let reference: Reference = serde_json::from_slice(&read(reference)?)?;
     enable_default()?;
     let started = Instant::now();
@@ -57,6 +75,36 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let mut total = (0usize, 0usize);
     for case in &reference.cases {
         sequence.reset()?;
+        if !case.step_logits.is_empty() {
+            let rows = sequence.prefill_batch(&case.prompt_tokens, 0, true)?;
+            let mut logits = rows
+                .last()
+                .ok_or_else(|| Error::invalid("no prefill rows"))?
+                .1
+                .clone();
+            let mut errors = Vec::with_capacity(case.step_logits.len());
+            let mut decisive = (0usize, 0usize);
+            for (step, expected) in case.step_logits.iter().enumerate().take(steps) {
+                errors.push(max_abs(&logits, expected));
+                if case.margins.get(step).is_some_and(|m| *m > margin) {
+                    decisive.1 += 1;
+                    decisive.0 += usize::from(top(&logits) == case.tokens[step]);
+                }
+                if step + 1 < case.step_logits.len().min(steps) {
+                    let position = case.prompt_tokens.len() + step;
+                    let (_, next) =
+                        sequence.step(case.tokens[step], position, position, None, true)?;
+                    logits = next;
+                }
+            }
+            total = (total.0 + decisive.0, total.1 + decisive.1);
+            println!(
+                "{}",
+                serde_json::json!({"teacher_forced": true, "max_abs_error": errors,
+                    "decisive_argmax_matches": decisive.0, "decisive_steps": decisive.1})
+            );
+            continue;
+        }
         let rows = sequence.prefill_batch(&case.prompt_tokens, 0, true)?;
         let mut token = top(&rows
             .last()
