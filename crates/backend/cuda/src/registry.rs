@@ -37,6 +37,9 @@ impl KernelProvider for CudaKernels {
             Operation::Silu,
             Operation::Sigmoid,
             Operation::GeluTanh,
+            Operation::GeluErf,
+            Operation::LayerNorm,
+            Operation::Bias,
             Operation::Multiply,
             Operation::Residual,
             Operation::LmHead,
@@ -96,6 +99,9 @@ const fn lowering(operation: Operation) -> (&'static str, &'static str) {
             ("moe.rs", "Capture::record_moe")
         }
         Operation::TokenEmbedding => ("capture.rs", "Capture::embedding"),
+        Operation::GeluErf | Operation::LayerNorm | Operation::Bias => {
+            ("encoder_graph.rs", "EncoderGraph::run")
+        }
         Operation::Split => ("capture.rs", "Capture::record_split"),
         Operation::Silu
         | Operation::Sigmoid

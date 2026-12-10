@@ -427,6 +427,11 @@ impl Capture<'_> {
                     "encoder-only operator is executed by the bidirectional CUDA encoder path",
                 ));
             }
+            TensorOp::GeluErf | TensorOp::LayerNorm { .. } | TensorOp::Bias => {
+                return Err(Error::unsupported(
+                    "encoder-only operator is executed by the CUDA encoder graph program",
+                ));
+            }
         }
         Ok(())
     }

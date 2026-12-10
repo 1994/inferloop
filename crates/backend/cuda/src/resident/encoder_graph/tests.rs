@@ -231,7 +231,9 @@ fn an_encoder_layer_matches_the_scalar_reference_across_packed_sequences() -> Re
     let host = runtime
         .upload(input.iter().map(|v| bf16::from_f32(*v)).collect())
         .map_err(device_error)?;
-    runtime.copy(staged, host.operand()).map_err(device_error)?;
+    runtime
+        .enqueue(|transfers| transfers.copy(staged, host.operand()))
+        .map_err(device_error)?;
     let output = program.run(&device, &mut workspace, &SEQUENCES)?;
     runtime.synchronize().map_err(device_error)?;
     let got: Vec<f32> = runtime

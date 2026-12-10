@@ -142,6 +142,7 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
         TensorOp::Embedding
         | TensorOp::Silu
         | TensorOp::GeluTanh
+        | TensorOp::GeluErf
         | TensorOp::Sigmoid
         | TensorOp::ScaleConst { .. }
         | TensorOp::Rope { .. }
@@ -162,6 +163,7 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
         | TensorOp::Scale
         | TensorOp::Subtract
         | TensorOp::Concat
+        | TensorOp::Bias
         | TensorOp::MoeCombine { .. }
         | TensorOp::MoeRoute {
             scoring: RouteScoring::Sigmoid { .. },
@@ -170,6 +172,7 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
         TensorOp::ExpertLinear { experts, .. } => (2 + experts, 1, 0),
         TensorOp::Split { widths, .. } => (1, widths.len(), 0),
         TensorOp::GatedNorm { .. }
+        | TensorOp::LayerNorm { .. }
         | TensorOp::StreamScatterAdd { .. }
         | TensorOp::PleGate { .. } => (GATED_NORM_INPUTS, 1, 0),
         TensorOp::PleEmbed { .. } => (0, 1, 0),
