@@ -107,6 +107,9 @@ pub const MMA_THREADS: u64 = 128;
 /// Fewest token rows a projection dispatch runs on the matrix units; fewer rows stay on the
 /// vector kernels, which read each weight once without tile padding.
 pub const MMA_MIN_ROWS: u32 = 16;
+/// Most token rows a matrix-unit expert projection gathers per expert (an expert takes at most
+/// one task per row); wider passes keep the per-task vector kernel.
+pub const EXPERT_MATRIX_MAX_ROWS: u32 = 1024;
 /// Decode rows one batched layer-major pass covers; the LM-head logits slot holds this many
 /// vocabulary rows (32 x 248K F32 is 32 MiB), and larger decode sets split into several passes.
 pub const MAX_DECODE_BATCH: usize = 32;

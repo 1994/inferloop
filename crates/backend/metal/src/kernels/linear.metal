@@ -141,31 +141,32 @@ template<typename Q> struct GroupedStage { static void stage(device const float*
   float values[32];
   Q::decode(reinterpret_cast<device const uchar*>(w)+row*(inputs/Q::values())*Q::bytes(), k/32, values);
   for(uint i=0;i<32;i++) out[i]=values[i]; } };
-template<typename S, bool GROUPED>
-kernel void linear_matrix(BUFFERS(LinearArgs), uint2 tile [[threadgroup_position_in_grid]],
-                          uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float weights[MMA_OUTPUTS*MMA_DEPTH];
-  threadgroup float staged[MMA_TOKENS*MMA_DEPTH];
-  uint output0=tile.x*MMA_OUTPUTS, token0=tile.y*MMA_TOKENS;
+// The shared matrix-unit tile: weight rows `bank_row + output0 ..` (MMA_OUTPUTS of them, up to
+// `outputs`) times the MMA_TOKENS token rows `R` supplies. `R::input(i)` is token `i`'s activation
+// row or null past the tile, and `R::store(i, output, value)` writes one result.
+template<typename S, bool GROUPED, typename R>
+inline void matrix_tile(device const float* w, uint bank_row, uint output0, uint outputs, uint inputs,
+                        thread const R& rows, threadgroup float* weights, threadgroup float* staged,
+                        uint tid, uint sg) {
   uint quadrant_outputs=(sg%2)*32, quadrant_tokens=(sg/2)*16;
   simdgroup_float8x8 acc[4][2];
   for(uint i=0;i<4;i++) for(uint j=0;j<2;j++) acc[i][j]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
-  for(uint k0=0;k0<p.inputs;k0+=MMA_DEPTH) {
+  device const float* source=rows.input(tid/4);
+  for(uint k0=0;k0<inputs;k0+=MMA_DEPTH) {
     if(GROUPED) {
       if(tid<MMA_OUTPUTS) {
         uint row=output0+tid;
-        if(row<p.outputs) S::stage(w,row,k0,p.inputs,weights+tid*MMA_DEPTH);
+        if(row<outputs) S::stage(w,bank_row+row,k0,inputs,weights+tid*MMA_DEPTH);
         else for(uint i=0;i<MMA_DEPTH;i++) weights[tid*MMA_DEPTH+i]=0.0f;
       }
     } else {
       uint row=output0+tid/2, part=(tid%2)*16;
-      if(row<p.outputs) S::stage(w,row,k0+part,p.inputs,weights+(tid/2)*MMA_DEPTH+part);
+      if(row<outputs) S::stage(w,bank_row+row,k0+part,inputs,weights+(tid/2)*MMA_DEPTH+part);
       else for(uint i=0;i<16;i++) weights[(tid/2)*MMA_DEPTH+part+i]=0.0f;
     }
     {
-      uint token=token0+tid/4, part=(tid%4)*8;
-      for(uint i=0;i<8;i++)
-        staged[(tid/4)*MMA_DEPTH+part+i]=token<s.rows ? x[(token+s.first_row)*p.inputs+k0+part+i] : 0.0f;
+      uint part=(tid%4)*8;
+      for(uint i=0;i<8;i++) staged[(tid/4)*MMA_DEPTH+part+i]=source ? source[k0+part+i] : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for(uint k=0;k<MMA_DEPTH;k+=8) {
@@ -182,9 +183,24 @@ kernel void linear_matrix(BUFFERS(LinearArgs), uint2 tile [[threadgroup_position
     simdgroup_store(acc[i][j], result+(quadrant_tokens+8*j)*MMA_OUTPUTS+quadrant_outputs+8*i, MMA_OUTPUTS, ulong2(0, 0), true);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for(uint i=tid;i<MMA_TOKENS*MMA_OUTPUTS;i+=MMA_THREADS) {
-    uint token=token0+i/MMA_OUTPUTS, output=output0+i%MMA_OUTPUTS;
-    if(token<s.rows && output<p.outputs) out[token*p.outputs+output]=result[i];
+    uint token=i/MMA_OUTPUTS, output=output0+i%MMA_OUTPUTS;
+    if(output<outputs && rows.input(token)) rows.store(token,output,result[i]);
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+// Consecutive token rows of a projection pass.
+struct PassRows {
+  device const float* x; device float* out; uint first, rows, offset, inputs, outputs;
+  device const float* input(uint i) const { return first+i<rows ? x+(first+i+offset)*inputs : nullptr; }
+  void store(uint i, uint output, float value) const { out[(first+i)*outputs+output]=value; }
+};
+template<typename S, bool GROUPED>
+kernel void linear_matrix(BUFFERS(LinearArgs), uint2 tile [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float weights[MMA_OUTPUTS*MMA_DEPTH];
+  threadgroup float staged[MMA_TOKENS*MMA_DEPTH];
+  PassRows rows{x, out, tile.y*MMA_TOKENS, s.rows, s.first_row, p.inputs, p.outputs};
+  matrix_tile<S,GROUPED>(w, 0, tile.x*MMA_OUTPUTS, p.outputs, p.inputs, rows, weights, staged, tid, sg);
 }
 #define MATRIX(NAME, STAGE, GROUPED_FLAG) \
 template [[host_name("linear_matrix_" NAME)]] kernel void linear_matrix<STAGE,GROUPED_FLAG>(BUFFERS(LinearArgs), uint2, uint, uint);

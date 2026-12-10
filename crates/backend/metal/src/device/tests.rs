@@ -1100,3 +1100,139 @@ fn paged_attention_matches_the_reference_with_relative_bias_and_sinks() -> Resul
         Ok(())
     })
 }
+
+/// Expert `rank` of `row` among `experts`: rank 0 concentrates on expert 1 (every even row), so
+/// it takes more tasks than one token tile; rank 1 is always a different expert.
+fn routed_expert(row: usize, rank: usize, experts: usize) -> usize {
+    let first = if row.is_multiple_of(2) {
+        1
+    } else {
+        row % experts
+    };
+    if rank == 0 {
+        return first;
+    }
+    let second = (row * 3 + 2) % experts;
+    if second == first {
+        (second + 1) % experts
+    } else {
+        second
+    }
+}
+
+/// Runs a multi-row routed expert projection over one stored bank and checks every task against
+/// the F64 product of its input row and its expert's decoded weights.
+fn check_expert_matrix(
+    gpu: &MetalDevice,
+    encoding: StorageEncoding,
+    (bank, weights): (&Buffer, &[f32]),
+    (rows, routed): (usize, bool),
+) -> Result<()> {
+    let (inputs, outputs, experts, active) = (512usize, 70usize, 5usize, 2usize);
+    let word = |n: usize| u32::try_from(n).map_err(|_| Error::invalid("expert test size"));
+    let x = values(rows * if routed { active } else { 1 } * inputs, 23)?;
+    let mut table = Vec::with_capacity(rows * 2 * active);
+    for row in 0..rows {
+        table.extend(
+            (0..active).map(|rank| {
+                f32::from(u8::try_from(routed_expert(row, rank, experts)).unwrap_or(0))
+            }),
+        );
+        table.extend([0.6f32, 0.4]);
+    }
+    let scales = [0.5f32, 2.0, -1.5, 1.0, 0.25];
+    let (input, route_buffer) = (gpu.upload(&x)?, gpu.upload(&table)?);
+    let (scale_buffer, dummy) = (gpu.upload(&scales)?, gpu.zeros(1)?);
+    let mut encodings = [StorageEncoding::F32; 4];
+    encodings[EXPERT_BANK_SLOT] = encoding;
+    let args = ExpertLinearArgs {
+        inputs: word(inputs)?,
+        outputs: word(outputs)?,
+        experts: word(experts)?,
+        active: word(active)?,
+        routed: u32::from(routed),
+        scaled: 1,
+        encodings: StorageEncoding::pack(&encodings)?,
+    };
+    let dispatch = Dispatch::grouped(
+        Pipeline::ExpertLinear(encoding),
+        &args.words(),
+        outputs.div_ceil(
+            usize::try_from(GEMV_SIMDGROUPS * GEMV_OUTPUTS).map_err(|_| Error::invalid("group"))?,
+        ) * active,
+        GEMV_SIMDGROUPS * SIMD_LANES,
+    )?
+    .with_columns(outputs)
+    .with_expert_matrix(Pipeline::ExpertMatrix(encoding), args.experts)?;
+    let output = gpu.zeros(rows * active * outputs)?;
+    let command = gpu.queue.new_command_buffer();
+    let encoder = command.new_compute_command_encoder();
+    gpu.encode(
+        encoder,
+        &dispatch,
+        &bindings(
+            &[&input, &route_buffer, bank, &scale_buffer],
+            &output,
+            &dummy,
+            &dummy,
+        ),
+        RowSpan {
+            rows: word(rows)?,
+            first_row: 0,
+            runs: 1,
+        },
+    )?;
+    encoder.end_encoding();
+    command.commit();
+    command.wait_until_completed();
+    let actual = MetalDevice::read_idle(&output, rows * active * outputs)?;
+    for task in 0..rows * active {
+        let expert = routed_expert(task / active, task % active, experts);
+        let a = &x[if routed { task } else { task / active } * inputs..][..inputs];
+        for column in 0..outputs {
+            let row = &weights[(expert * outputs + column) * inputs..][..inputs];
+            let terms = a
+                .iter()
+                .zip(row)
+                .map(|(a, b)| f64::from(*a) * f64::from(*b));
+            let expected = f64::from(scales[expert]) * terms.clone().sum::<f64>();
+            let bound = 1e-5 * f64::from(scales[expert].abs()) * terms.map(f64::abs).sum::<f64>();
+            let got = f64::from(actual[task * outputs + column]);
+            assert!(
+                (got - expected).abs() <= bound.max(1e-6),
+                "{encoding:?} rows {rows} routed {routed} task {task} column {column}: {got} vs {expected}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_row_expert_projections_gather_tasks_by_expert() -> Result<()> {
+    if Device::system_default().is_none() {
+        return Ok(());
+    }
+    autoreleasepool(|| {
+        let gpu = MetalDevice::open()?;
+        let (inputs, outputs, experts) = (512usize, 70usize, 5usize);
+        let mut banks = Vec::new();
+        for format in metal_formats() {
+            let blocks = grouped_blocks(format, experts * outputs, inputs)?;
+            let mut weights = vec![0.0f32; experts * outputs * inputs];
+            dequantize(stored_type(format), &blocks, &mut weights)?;
+            let bank = gpu.allocate_bytes(blocks.len() as u64)?;
+            MetalDevice::write_bytes_idle(&bank, 0, &blocks)?;
+            banks.push((StorageEncoding::Grouped(format), bank, weights));
+        }
+        let dense = values(experts * outputs * inputs, 19)?;
+        banks.push((StorageEncoding::F32, gpu.upload(&dense)?, dense));
+        for (encoding, bank, weights) in &banks {
+            for rows in [16, 40, 70] {
+                for routed in [false, true] {
+                    check_expert_matrix(&gpu, *encoding, (bank, weights), (rows, routed))?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
