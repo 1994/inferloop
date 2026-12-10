@@ -92,12 +92,12 @@ impl Graph {
 }
 
 fn layer() -> Result<Spec> {
-    let mut g = Graph::default();
-    let x = g.tensor(vec![HIDDEN], TensorStorage::Activation)?;
-    let n1 = g.norm("ln1", x)?;
-    let q = g.linear("q", n1, HIDDEN, HIDDEN)?;
-    let k = g.linear("k", n1, HIDDEN, HIDDEN)?;
-    let v = g.linear("v", n1, HIDDEN, HIDDEN)?;
+    let mut builder = Graph::default();
+    let rows = builder.tensor(vec![HIDDEN], TensorStorage::Activation)?;
+    let n1 = builder.norm("ln1", rows)?;
+    let query = builder.linear("query", n1, HIDDEN, HIDDEN)?;
+    let key = builder.linear("key", n1, HIDDEN, HIDDEN)?;
+    let value = builder.linear("value", n1, HIDDEN, HIDDEN)?;
     let attention = TensorOp::Attention {
         query_heads: HEADS,
         kv_heads: HEADS,
@@ -109,23 +109,23 @@ fn layer() -> Result<Spec> {
         scale: None,
         sparse: None,
     };
-    let a = g.node(attention, vec![q, k, v], HIDDEN)?;
-    let o = g.linear("o", a, HIDDEN, HIDDEN)?;
-    let r = g.node(TensorOp::Add, vec![x, o], HIDDEN)?;
-    let n2 = g.norm("ln2", r)?;
-    let f1 = g.linear("fc1", n2, HIDDEN, FFN)?;
-    let act = g.node(TensorOp::GeluErf, vec![f1], FFN)?;
-    let f2 = g.linear("fc2", act, FFN, HIDDEN)?;
-    let out = g.node(TensorOp::Add, vec![r, f2], HIDDEN)?;
+    let attended = builder.node(attention, vec![query, key, value], HIDDEN)?;
+    let projected = builder.linear("projected", attended, HIDDEN, HIDDEN)?;
+    let residual = builder.node(TensorOp::Add, vec![rows, projected], HIDDEN)?;
+    let n2 = builder.norm("ln2", residual)?;
+    let f1 = builder.linear("fc1", n2, HIDDEN, FFN)?;
+    let act = builder.node(TensorOp::GeluErf, vec![f1], FFN)?;
+    let f2 = builder.linear("fc2", act, FFN, HIDDEN)?;
+    let out = builder.node(TensorOp::Add, vec![residual, f2], HIDDEN)?;
     Ok(Spec {
         graph: DataflowGraph {
-            tensors: g.tensors,
-            nodes: g.nodes,
+            tensors: builder.tensors,
+            nodes: builder.nodes,
             hidden: Some(out),
-            input: Some(x),
+            input: Some(rows),
             ..DataflowGraph::default()
         },
-        weights: g.weights,
+        weights: builder.weights,
     })
 }
 
@@ -204,11 +204,11 @@ impl Reference<'_> {
         };
         let n1 = self.norm("ln1", x);
         let attended = Self::attention(
-            &self.linear("q", &n1, HIDDEN),
-            &self.linear("k", &n1, HIDDEN),
-            &self.linear("v", &n1, HIDDEN),
+            &self.linear("query", &n1, HIDDEN),
+            &self.linear("key", &n1, HIDDEN),
+            &self.linear("value", &n1, HIDDEN),
         );
-        let r = add(x, &self.linear("o", &attended, HIDDEN));
+        let r = add(x, &self.linear("projected", &attended, HIDDEN));
         let mut f = self.linear("fc1", &self.norm("ln2", &r), FFN);
         for value in f.iter_mut().flatten() {
             *value = 0.5 * *value * (1.0 + infer_reference_ops::erf(*value / 2f64.sqrt()));
