@@ -67,6 +67,15 @@ AR3（第一步）：
 - **Metal pipeline 元数据**：Metal `Pipeline` 的 launch 形态改由一个穷举的 `launch()` 给出（重复单位：按行还是按 run；工作项：线程还是线程组），不再用两个带隐式 else 的 `matches!`；`DENSE` 改成切片，不用再手写长度。
 - **算子名字**：IR 新增 `TensorOp::label()`，作为算子名字的唯一来源。CUDA profile 的 `category()` 和 `provider_check` 的 `op_census` 两份手写映射都改为直接用它（顺带把 `Scale`、`ScaleConst` 从 "multiply" 里分了出来）。
 
+AR4（方案）：
+- **第一步，只搬 Metal**：新建 `crates/backend/kernel-api/include/infer_formats.h`，放块布局常量、每种格式的 `Span`（一次解析一个 32 值 chunk 的 scale）、`decode`/`value`，以及 `accumulate`/`preload` 契约。`storage.metal` 只保留 MSL 专属部分：格式列表 `BLOCK_FORMATS` 和 `matrix_value`。头文件和 `infer_math.h`、`infer_codebooks.h` 的写法一致：用 `__METAL_VERSION__` 区分，地址空间（`device`/`thread`）、函数修饰、`float4` 构造、half/位转换都走宏。
+- **验收**：Metal 生成的计算逐位不变（`make test-metal` 和 golden 全过，Qwen/Inkling 输出逐字一致，TPOT/TTFT 不变）。另在 45 号机上用 nvcc 单独编译一个 include 该头文件的测试 `.cu`，确认它也是合法的 CUDA C++。这一步 CUDA 现有 kernel 不 include 它，所以不用重建 CUDA 预编译产物。
+- **第二步（L4）**：CUDA 新的低比特 kernel include 这个头文件，只写自己的索引和 launch；CUDA 已有的 Q4_K/Q6_K/IQ4 解码等 L4 时再迁，迁一个对照一个（微基准和 golden）。
+- **自审**：
+  - 为什么不一步到位把 CUDA 也迁过来？CUDA 的解码是按各自 kernel 的访存手写优化的（如 `__byte_perm` 查表），硬换成共用实现有性能风险，必须逐个测；第一步先把单一来源立起来。
+  - 宏会不会让 MSL 难读？宏只出现在函数签名和少数内建函数上，解码逻辑本身是普通 C++。
+  - Rust 参考实现仍独立，作为两个后端的对照。
+
 AR1（第一步，调度侧）：
 - **改动**：Metal 的 compute pass 改用并发 dispatch。每个 launch 的读写集合在准备阶段算好（buffer 按设备地址区分，序列状态按状态张量 id 区分）；只有和上次屏障之后的访问冲突时才插 buffer 屏障，同一输入上的几个投影、attention 前的两个卷积这类独立节点可以重叠执行。
 - **定位**：这是对"小 kernel 固定开销"的调度侧处理；融合 pass 减少 dispatch 数，两者互补。冲突判定（`executor/hazards.rs`）与设备无关，等第二个后端需要时再上移到平台层。
