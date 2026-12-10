@@ -92,7 +92,9 @@ fn assert_thinker(imported: &ImportedModel) -> Result<()> {
         ..
     } = &model.feed_forward
     else {
-        return Err(Error::invariant("thinker feed-forward is a mixture of experts"));
+        return Err(Error::invariant(
+            "thinker feed-forward is a mixture of experts",
+        ));
     };
     assert_eq!((*experts, *active), (128, 8));
     assert_eq!(*shared_intermediate, None);
@@ -184,7 +186,10 @@ fn canonical_merger_tensors_map_to_the_omni_spelling() {
             "thinker.visual.merger.linear_fc1.bias",
             "thinker.visual.merger.mlp.0.bias",
         ),
-        ("visual.merger.linear_fc2.weight", "visual.merger.mlp.2.weight"),
+        (
+            "visual.merger.linear_fc2.weight",
+            "visual.merger.mlp.2.weight",
+        ),
         (
             "thinker.visual.deepstack_merger_list.2.norm.bias",
             "thinker.visual.merger_list.2.ln_q.bias",

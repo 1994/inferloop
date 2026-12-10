@@ -6,6 +6,7 @@ use crate::{
 use infer_core::{ErrorCode, ModelId};
 use infer_model_input::SamplingOverrides;
 use std::env::temp_dir;
+use std::error::Error;
 use std::fs::{create_dir_all, read, remove_dir_all, remove_file, write};
 use std::path::PathBuf;
 use std::process::id;
@@ -224,13 +225,16 @@ const UNCLAIMED: &str = r#"{"architectures": ["Qwen3OmniMoeTalkerForConditionalG
 
 #[test]
 fn a_component_directory_package_reads_the_claimed_component_and_root_assets()
--> Result<(), Box<dyn std::error::Error>> {
+-> Result<(), Box<dyn Error>> {
     let root = temp();
     for (dir, config) in [("thinker", CLAIMED), ("talker", UNCLAIMED)] {
         create_dir_all(root.join(dir))?;
         write(root.join(dir).join("config.json"), config)?;
     }
-    write(root.join("thinker/generation_config.json"), r#"{"top_k": 7}"#)?;
+    write(
+        root.join("thinker/generation_config.json"),
+        r#"{"top_k": 7}"#,
+    )?;
     write(root.join("thinker/hf_quant_config.json"), "{}")?;
     write(root.join("tokenizer.json"), "{}")?;
     let source = PackageSource::open(&root)?;
@@ -246,7 +250,7 @@ fn a_component_directory_package_reads_the_claimed_component_and_root_assets()
 
 #[test]
 fn a_package_with_two_claimed_components_names_them_instead_of_guessing()
--> Result<(), Box<dyn std::error::Error>> {
+-> Result<(), Box<dyn Error>> {
     let root = temp();
     for dir in ["a", "b"] {
         create_dir_all(root.join(dir))?;

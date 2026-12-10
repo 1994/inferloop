@@ -265,7 +265,7 @@ impl Family {
             interval_layers: model_type == "qwen3_next" || qwen4,
         })
     }
-    /// The plain attention decoder that Qwen3 text, MoE and multimodal backbones share.
+    /// The plain attention decoder that Qwen3 text, `MoE` and multimodal backbones share.
     const DECODER: Self = Self {
         hybrid: false,
         qwen4: false,
@@ -692,10 +692,7 @@ const VISION_ROPE_THETA: f64 = 10_000.0;
 const VISION_NORM_EPS: f32 = 1e-6;
 
 /// Vision encoder geometry declared to backends, or `None` for a text-only checkpoint.
-fn vision_encoder(
-    vision: Option<&VisionConfig>,
-    prefix: &str,
-) -> Result<Option<ModalityEncoder>> {
+fn vision_encoder(vision: Option<&VisionConfig>, prefix: &str) -> Result<Option<ModalityEncoder>> {
     let Some(vision) = vision else {
         return Ok(None);
     };

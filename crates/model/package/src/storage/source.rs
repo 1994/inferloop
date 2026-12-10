@@ -14,6 +14,8 @@ use infer_core::{Error, ErrorCode, ModelId, Result};
 use infer_spi::{ImportedModel, ModelProvider};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::read_dir;
+use std::iter::once;
 use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
 use std::str;
@@ -492,7 +494,7 @@ impl PackageSource {
     /// Asset directories in lookup order: the root, then a distinct model component.
     fn asset_dirs(&self) -> impl Iterator<Item = &Path> {
         let component = (self.weights != self.root).then_some(self.weights.as_path());
-        std::iter::once(self.root.as_path()).chain(component)
+        once(self.root.as_path()).chain(component)
     }
 
     fn has_asset(&self, name: &str) -> bool {
@@ -635,14 +637,18 @@ impl PackageSource {
 /// `None` when no subdirectory carries a configuration a registered provider claims, which
 /// leaves the package without a configuration exactly as a bare asset directory.
 fn model_component(registry: &ModelRegistry, root: &Path) -> Result<Option<(PathBuf, Vec<u8>)>> {
-    let entries = std::fs::read_dir(root).map_err(|e| Error::invalid(e.to_string()))?;
+    let entries = read_dir(root).map_err(|e| Error::invalid(e.to_string()))?;
     let mut components = Vec::new();
     for entry in entries {
         let dir = entry.map_err(|e| Error::invalid(e.to_string()))?.path();
         if !dir.is_dir() {
             continue;
         }
-        let Some(name) = dir.file_name().and_then(|name| name.to_str()).map(str::to_owned) else {
+        let Some(name) = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+        else {
             continue;
         };
         let Some(config) = read_optional(root, &format!("{name}/config.json"), CONFIG_MAX_BYTES)?

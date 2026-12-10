@@ -357,11 +357,10 @@ impl QuantizedPackage {
         if let Some(quant) = value.get("quantization_config")
             && quant["quant_method"] == "modelopt"
         {
-            modelopt_groups = Some(
-                source.hf_quant_config()?.ok_or_else(|| {
+            modelopt_groups =
+                Some(source.hf_quant_config()?.ok_or_else(|| {
                     Error::invalid("modelopt package without hf_quant_config.json")
-                })?,
-            );
+                })?);
             value["quantization_config"] = serde_json::Value::Null;
         }
         if let Some(quant) = value
