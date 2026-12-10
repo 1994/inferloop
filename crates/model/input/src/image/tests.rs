@@ -416,3 +416,35 @@ fn custom_rescale_preserves_original_float_semantics() {
         }
     }
 }
+
+/// Shared fields of a Qwen image processor configuration, without its pixel bounds.
+const PROCESSOR_FIELDS: &str = r#""patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+    "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]"#;
+
+#[test]
+fn pixel_bounds_come_from_size_or_from_the_top_level_fields_that_override_it() -> Result<()> {
+    let sized = format!(
+        r#"{{{PROCESSOR_FIELDS}, "size": {{"shortest_edge": 3136, "longest_edge": 12845056}}}}"#
+    );
+    let processor = ImageProcessor::from_json(sized.as_bytes())?;
+    assert_eq!(
+        (processor.min_pixels, processor.max_pixels),
+        (3136, 12_845_056)
+    );
+    // Qwen3-Omni publishes only the top-level fields.
+    let legacy = format!(r#"{{{PROCESSOR_FIELDS}, "min_pixels": 3136, "max_pixels": 1003520}}"#);
+    let processor = ImageProcessor::from_json(legacy.as_bytes())?;
+    assert_eq!(
+        (processor.min_pixels, processor.max_pixels),
+        (3136, 1_003_520)
+    );
+    let both = format!(
+        r#"{{{PROCESSOR_FIELDS}, "max_pixels": 50176,
+            "size": {{"shortest_edge": 3136, "longest_edge": 12845056}}}}"#
+    );
+    let processor = ImageProcessor::from_json(both.as_bytes())?;
+    assert_eq!((processor.min_pixels, processor.max_pixels), (3136, 50_176));
+    let neither = format!("{{{PROCESSOR_FIELDS}}}");
+    assert!(ImageProcessor::from_json(neither.as_bytes()).is_err());
+    Ok(())
+}
