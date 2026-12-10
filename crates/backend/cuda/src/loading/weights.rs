@@ -432,7 +432,7 @@ impl ProjectionWeight {
 ///
 /// # Errors
 /// Rejects a non-NVFP4 weight, a non-scalar factor, or a factor that is not finite and positive.
-pub(crate) fn nvfp4_factor(package: &mut QuantizedPackage, weight: &DeviceWeight) -> Result<f32> {
+pub fn nvfp4_factor(package: &mut QuantizedPackage, weight: &DeviceWeight) -> Result<f32> {
     let DeviceWeight::Nvfp4Amax {
         amax, denominator, ..
     } = weight
@@ -454,14 +454,13 @@ pub(crate) fn nvfp4_factor(package: &mut QuantizedPackage, weight: &DeviceWeight
 /// The inverse global scale the FP4 projection kernels divide by, for either NVFP4 encoding:
 /// stored directly by compressed-tensors, or the reciprocal of a modelopt factor.
 fn inverse_global_scale(package: &mut QuantizedPackage, weight: &DeviceWeight) -> Result<f32> {
-    let global = match weight.encoding() {
-        WeightEncoding::Nvfp4Amax => 1.0 / nvfp4_factor(package, weight)?,
-        _ => {
-            let global = weight
-                .global_scale()
-                .ok_or_else(|| Error::invalid("missing NVFP4 global scale"))?;
-            scalar(package, global, "NVFP4 global scale")?
-        }
+    let global = if weight.encoding() == WeightEncoding::Nvfp4Amax {
+        1.0 / nvfp4_factor(package, weight)?
+    } else {
+        let global = weight
+            .global_scale()
+            .ok_or_else(|| Error::invalid("missing NVFP4 global scale"))?;
+        scalar(package, global, "NVFP4 global scale")?
     };
     if !global.is_finite() || global <= 0.0 {
         return Err(Error::invalid("invalid NVFP4 global scale"));
