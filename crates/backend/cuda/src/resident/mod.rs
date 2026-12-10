@@ -25,6 +25,7 @@ mod capture_state;
 mod dense_group;
 pub(crate) mod dflash2;
 pub(crate) mod encoder;
+pub(crate) mod encoder_graph;
 #[cfg(test)]
 #[cfg(feature = "cuda")]
 mod encoder_tests;

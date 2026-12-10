@@ -10,6 +10,7 @@ mod kernels;
 mod mixing;
 mod sparse_attention;
 
+pub use encoder::erf;
 pub use kernels::{execute as reference_operation, sigmoid};
 pub use sparse_attention::{SparseIndexReference, reference_sparse_attention, select_positions};
 
