@@ -39,7 +39,7 @@ P0 优先消除正确性和测量阻塞；P1 交付工程、服务与公共协�
 | P1 · MI | [降低新模型接入成本](engineering/model-integration.md) | MI1 可立即启动；MI3 与 MT 的 G6 是同一项 | 新模型的主要工作落在 `model/`；每个算子在各后端的覆盖状态由门禁给出；CUDA 匹配器迁入 compiler 融合 pass 后 TPOT 不回退 | 方案（2026-12-07）；Qwen4 接入盘点与 Metal 覆盖矩阵见第 2–3 节 |
 | P1 · AR | [架构 review：性能问题背后的平台层缺口](engineering/architecture-review.md) | 可立即启动；AR4 先于 LB 的 L4 | 能力声明矩阵进 CI；融合 pass 让 Inkling Metal dispatch 降 40% 以上且 CUDA 不回退；一个算子只有一份描述；块格式解码一份共用 | 方案（2026-12-09） |
 | P2 · LB | [低比特 GGUF 编码](engineering/low-bit-gguf.md) | 可立即启动；L3 需要 Mac，L4 需要 CUDA 设备 | IQ1/IQ2/IQ3、Q2_0、MXFP4、NVFP4 与每专家输出 scale 各有一份平台定义；Inkling-2-Mini UD-Q2_K_XL 在 16 GB Mac 上运行 | L1–L3 已完成（#395、#398）；Metal 优化 #400/#402/#404：Inkling Q2 TPOT 66 → 约 51 ms（llama.cpp 54 ms）；L4 未开始 |
-| P1 · OM | [Omni 模型与全双工语音接口](serving/omni.md) | OM0、OM1 可立即启动；OM3 起需要 Pipeline IR；验证用 Qwen3-Omni-30B-A3B（NVFP4 运行、tiny-random 对照） | 阶段流水线进入 IR 且单阶段路径不回退；`/v1/realtime` 全双工会话（VAD、打断、截断）可用；首包延迟、RTF、实时会话并发有同机证据 | 方案（2026-12-10） |
+| P1 · OM | [Omni 模型与全双工语音接口](serving/omni.md) | OM0、OM1 可立即启动；OM3 起需要 Pipeline IR；验证用 Qwen3-Omni-30B-A3B（NVFP4 运行、tiny-random 对照） | 阶段流水线进入 IR 且单阶段路径不回退；独立的 omni 全双工会话接口 `/v1/omni/sessions`（VAD、打断、截断）可用；首包延迟、RTF、实时会话并发有同机证据 | 方案（2026-12-10） |
 
 B3 不等待全部 E2 或完整 Agent 能力完成。先用经过修正的固定制品和当前实际配置建立基线；S1 或后续策略改变共同约束时，按基线合同创建新 profile 和交接结果。I1 不必等待整套 CI、打包和不相关 crate 的目录整理，但其涉及的测试、feature、构建合同必须已经稳定。共享 IR 的测试 feature 删除需要相关消费者一并迁移，不能只在某个局部构建中隐藏旧分叉。
 

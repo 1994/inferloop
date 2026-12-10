@@ -8,10 +8,10 @@
 
 1. **平台能力，不是 omni 特例。** 多阶段模型（thinker → talker → 声码器）用通用的阶段流水线描述。provider 声明阶段和连接，compiler、state、scheduler、runtime、backend 各按现有职责处理。单阶段模型的执行路径保持不变，并用测量证明。
 2. **流式到底。** 用户还在说话时，音频就逐窗编码并预填进 thinker；回复的文本一出来，talker 隔一个 token 就跟上；声码器逐帧增量解码，流式输出与整段解码的结果一致。
-3. **全双工。** 一条 WebSocket 会话上同时收发音频；支持服务端语音活动检测（VAD）、打断（barge-in）、按实际播放位置截断回复，并保留对话状态。
+3. **全双工，独立接口。** omni 有自己的会话接口（[4.7](#47-全双工会话接口)），不塞进 chat completions，也不受 OpenAI Realtime 协议约束：一条 WebSocket 会话上同时收发音频；支持服务端语音活动检测（VAD）、打断（barge-in）、按实际播放位置截断回复，并保留对话状态。
 4. **性能可证。** 对外的性能口径是“用户提交 → 首个 PCM 帧”的延迟、实时率（RTF）和实时会话并发数；在同一台机器上与 vllm-omni 对比（见[风险](#风险与未决项)）。
 
-非目标：首期不做语音识别转写事件（Realtime 协议中的 `input_audio_transcription`）、不做视频里的音频（`use_audio_in_video`）、不做多卡阶段放置，也不在 Mac 上跑完整模型（Metal 只用随机小模型验证算子与接线）。
+非目标：首期不做用户语音的转写事件、不做视频里的音频（`use_audio_in_video`）、不做多卡阶段放置，也不在 Mac 上跑完整模型（Metal 只用随机小模型验证算子与接线）。OpenAI Realtime 兼容层不在首期范围，需要时作为独立接口之上的适配器加入。
 
 ## 1. 验证模型与资产
 
@@ -114,7 +114,7 @@ pub enum Tap {
 | runtime | 一个请求对应一条流水线实例；各阶段 lane 的准入一次全部预留（不会部分准入后死锁）；取消向所有 lane 扇出；终止阶段完成时请求才完成 | 不从 `ModelIr` 重建拓扑 |
 | backend | 绑定多个 program；链路是设备上的环形缓冲，按 credit 管理；流式阶段的携带状态由 backend 分配 | 不含模型特有分支 |
 | 服务层（新 crate `infer-realtime`） | 会话状态机、VAD、预填策略、打断与截断、对话记录 | 不依赖 HTTP 与 backend |
-| frontdoor | `/v1/realtime` WebSocket 适配（typed 事件 enum）；chat completions 支持 `input_audio` 和 `modalities: ["text","audio"]` | 不含会话策略 |
+| frontdoor | omni 会话接口 `/v1/omni/sessions`（WebSocket，二进制音频帧加 typed 控制事件）；chat completions 只增加 `input_audio`（音频理解、文本输出） | 不含会话策略 |
 
 ### 4.3 请求与链路
 
@@ -156,14 +156,18 @@ pub enum Tap {
 
 这与 agentic 方案的原则一致：语义无状态（对话记录是唯一事实来源，任何一轮都能完整重算），实现有状态（KV 只是缓存）。语音请求的 prefix 条目同时包含 thinker 和 talker 两个阶段的状态，按条目整体淘汰。原因是 talker prefill 需要 thinker 第 24 层的 hidden，而 thinker 命中缓存时不会重新算出这些 hidden。只剩 thinker 状态的半个条目没有用处。所以 Extend 在流水线模型上同时预填 talker 的 user 段：talker prompt 只包含各轮 user 段加上本轮的 assistant 前导，system 和历史 assistant 回复都不进入 talker，因此 talker 的 prefix 只随 user 内容增长。
 
-### 4.7 全双工会话
+### 4.7 全双工会话接口
 
-协议采用 OpenAI Realtime 兼容子集，事件全部用 typed serde enum，遵守 frontdoor 禁用 `json!` 的规则：
+omni 使用独立接口 `GET /v1/omni/sessions`（升级为 WebSocket）。一条连接就是一个会话，两个方向同时收发：
 
-- 客户端事件：`session.update`、`input_audio_buffer.append/commit/clear`、`response.create/cancel`、`conversation.item.truncate`；
-- 服务端事件：`input_audio_buffer.speech_started/speech_stopped/committed`、`response.created`、`response.audio.delta`、`response.audio_transcript.delta`、`response.done`、`error`。
+- **音频走二进制帧。** 上行是 16 kHz 单声道 PCM16，与音频塔的输入采样率一致，服务端无需重采样；下行是 24 kHz 单声道 PCM16，即 code2wav 的原生采样率。下行帧带 8 字节头：回复编号 `u32` 加帧序号 `u32`。客户端收到取消或新回复后，凭回复编号丢弃过期音频，不必等服务端排空。不用 JSON 里的 base64：省掉约 33% 的带宽和每帧的编解码。
+- **控制走文本帧**，事件都是 typed serde enum，遵守 frontdoor 禁用 `json!` 的规则：
+  - 客户端：`session.configure`（音色、VAD 参数、生成参数、`turn_detection` 开关）、`input.commit`（关闭 VAD 时由客户端提交一轮）、`input.text`（文字输入）、`response.cancel`、`playback.position`（已播放到的毫秒数，用于截断）；
+  - 服务端：`session.ready`、`speech.started`、`speech.stopped`、`response.started`、`transcript.delta`（回复的文字）、`response.done`（附结束原因）、`error`。
 
-`infer-realtime` 中的会话状态机：
+事件集合以这条接口的实际消费者为准，不照搬 Realtime 的完整事件树。有客户需要 OpenAI Realtime 兼容时，在同一个会话核心上加一个适配器，会话语义不重复实现。
+
+会话核心在 `infer-realtime`，与 HTTP 解耦，可以不经网络直接测试。它的状态机：
 
 ```text
 Listening ──(VAD 检测到说话结束或客户端 commit)──► Responding ──(response.done)──► Listening
@@ -173,8 +177,8 @@ Listening ──(VAD 检测到说话结束或客户端 commit)──► Respondi
 
 - **监听**：音频追加进缓冲；每收满一个窗口就发一个 Extend 请求。
 - **回复**：发一个带音频输出的 Generate 请求，文本和音频增量交错推送。
-- **打断**：取消请求，取消会扇出到三个阶段；客户端用 `conversation.item.truncate`（`audio_end_ms`）报告实际播放到的位置。talker 每帧恰好消费一个文本 token，所以“播放到第 `f` 帧”能确定地映射到“说到第 `f − 前导长度` 个文本 token”。对话记录按这个位置截断，下一轮按截断后的记录重算，prefix 复用会接住截断点之前的部分。
-- **VAD**：首期用能量阈值加挂起时长；`turn_detection: null` 时由客户端负责提交。语义 VAD 留到有实测需求时再做。
+- **打断**：取消请求，取消会扇出到三个阶段；客户端用 `playback.position` 报告实际播放到的位置。talker 每帧恰好消费一个文本 token，所以“播放到第 `f` 帧”能确定地映射到“说到第 `f − 前导长度` 个文本 token”。对话记录按这个位置截断，下一轮按截断后的记录重算，prefix 复用会接住截断点之前的部分。
+- **VAD**：首期用能量阈值加挂起时长；`turn_detection` 关闭时由客户端负责提交。语义 VAD 留到有实测需求时再做。
 
 ### 4.8 输出交付
 
@@ -191,6 +195,9 @@ thinker lane 的文本 token 沿用现有交付路径。code2wav lane 产出 `Wo
 | 视觉塔保留在 backend 专用程序 | 过渡期保留 | 音频塔首先走图降级路径；视觉塔迁移单列为 OM-V。触发条件是 OM1 证明图降级的编码器性能不低于手写塔；在此之前，两套机制并存是已知的技术债 |
 | 阶段分到不同 CUDA stream 并行执行 | 推迟 | 首期由一个调度器串行发射。触发条件：profile 显示设备在 talker 或 code2wav 小核之间有可观的空闲，或者语音截止时间错过率不达标 |
 | 服务端语音转写 | 推迟 | 需要额外跑一次 thinker；有客户需求再做 |
+| 全双工接口采用 OpenAI Realtime 协议 | 否决作为主接口 | Realtime 用 JSON 里的 base64 传音频，事件树为它自己的产品形态设计；omni 接口按全双工的实际需要设计（二进制帧、带回复编号的下行帧、按播放位置截断）。兼容层可以作为适配器后加 |
+| 音频输出走 chat completions SSE | 否决 | 语音回复属于会话接口；chat completions 只承担音频理解（音频进、文本出） |
+| 音频塔在 CUDA backend 里手写（与现有三个编码器一样） | 否决 | 每个新编码器都要在每个 backend 各写一遍；改为补齐通用图编码器执行器（OM1b），音频塔只是 provider 的一份配方 |
 | 打断时保留状态到截断点（取消但发布 prefix） | 推迟 | 首期重算被打断的回复尾部，只有几百个 token。触发条件：实测打断后下一轮的 TTFT 主要耗在这次重算上 |
 | talker 专家量化到 FP8 | 推迟 | 属于数值契约变更，需要用户决定 |
 
@@ -201,13 +208,15 @@ thinker lane 的文本 token 沿用现有交付路径。code2wav lane 产出 `Wo
 | 编号 | 内容 | 验收 |
 |---|---|---|
 | OM0 | provider 与包布局：`Qwen3OmniMoeForConditionalGeneration` 导入；thinker 走 qwen3_moe 加交错 mRoPE 加 Qwen3-VL 视觉塔（deepstack 第 8/16/24 层）；兼容分目录 NVFP4 包；文本和图像输入、文本输出 | tiny-random 的 thinker logits 与 HF FP32 逐值对照；NVFP4 真实模型文本问答和看图问答正确；纯文本模型不回退 |
-| OM1 | 音频输入：log-mel、媒体解码、音频塔走图降级（新增 conv2d 和窗口化变长注意力）、占位符与 mRoPE、chat `input_audio` | 音频塔与 HF 对照（tiny-random 用 FP32，真实模型用 BF16 组件）；对若干 LibriSpeech 片段做 ASR，结果合理；记录编码器耗时 |
+| OM1a | 音频输入准备：log-mel（Whisper 语义，CPU）、音频占位符数量、音频的 mRoPE 位置（与文本相同的一维位置）、WAV/PCM 解码 | log-mel 与 HF `WhisperFeatureExtractor` 逐值对照（固定参考数据入库）；占位符数量与 HF 处理器一致 |
+| OM1b | 通用图编码器执行器（CUDA）：执行 provider 给出的双向 Transformer 主体，变长序列打包为批，每条序列内完整双向注意力；补齐通用算子 LayerNorm（带 bias）、erf GELU、Linear bias，以及卷积下采样前端（im2col 加 GEMM） | 每个新算子对照 `reference-ops` 标量参考（含尾部和空序列）；一个合成的小编码器图与 CPU 参考逐值一致 |
+| OM1c | 音频塔配方（`model/recipes`）接入 thinker 的媒体 prefill；chat completions 支持 `input_audio` | 音频塔与 HF 对照（tiny-random 用 FP32，真实模型用 BF16 组件）；若干 LibriSpeech 片段的 ASR 结果合理；记录编码器耗时 |
 | OM2 | 媒体感知 prefix 身份与 `Workload::Extend` | 同长度不同音频不命中（测试先失败再修复）；带音频的多轮对话复用 prefix；Extend 之后的提交只计算尾部 |
 | OM3 | `Pipeline` IR、多 program runtime/scheduler/state、链路；talker 单步图（含 code predictor） | tiny-random 贪心模式下码本序列与 HF 一致；取消和失败时三个 lane 全部回收；2B 和 35B-A3B 纯文本 A/B 不回退 |
-| OM4 | code2wav 流式阶段与音频输出（chat completions SSE） | 任意切块方式下流式输出等于整段解码；真实模型的语音可懂（用本引擎的 thinker 做 ASR 回读）；测量首包延迟和 RTF |
-| OM5 | `infer-realtime` 加 `/v1/realtime` | 脚本化的双工客户端：说话 → 收到语音回复；打断后音频在规定时间内停止；截断后下一轮上下文正确；测量 N 个并发会话下的实时率 |
+| OM4 | code2wav 流式阶段；`/v1/omni/sessions` 先交付按轮次的语音回复（客户端提交、服务端流式回音频） | 任意切块方式下流式输出等于整段解码；真实模型的语音可懂（用本引擎的 thinker 做 ASR 回读）；测量首包延迟和 RTF |
+| OM5 | 全双工：服务端 VAD、说话期间的 Extend 预填、打断与按播放位置截断 | 脚本化的双工客户端：说话 → 收到语音回复；打断后音频在规定时间内停止；截断后下一轮上下文正确；测量 N 个并发会话下的实时率 |
 | OM6 | 性能：talker 和 code2wav 跨会话合批、按 batch 档位 capture、EDF 参数（由测量推导）、与 vllm-omni 同机对比 | 每个 case 单独报告；不能用总体加速掩盖某个负载变慢 |
-| OM-V | 视觉塔迁到图降级路径并删除手写塔 | Qwen3-VL-2B 视觉编码耗时不回退，输出一致 |
+| OM-V | 视觉塔迁到 OM1b 的图编码器执行器并删除手写塔 | Qwen3-VL-2B 视觉编码耗时不回退，输出一致 |
 
 性能目标（待 OM4/OM6 实测确认）：单会话下，“提交 → 首个 PCM 帧”的引擎侧 P50 ≤ 150 ms，RTF ≤ 0.1；在 5090 上尽量提高实时会话并发数（目标 ≥ 16）。
 
