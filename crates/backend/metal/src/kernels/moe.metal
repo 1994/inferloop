@@ -116,8 +116,7 @@ struct TaskRows {
 template<typename S, bool GROUPED>
 kernel void expert_matrix(BUFFERS(ExpertLinearArgs), uint2 tile [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float weights[EXPERT_MMA_OUTPUTS*MMA_DEPTH];
-  threadgroup float staged[EXPERT_MMA_TOKENS*MMA_DEPTH];
+  threadgroup float scratch[matrix_scratch<S>(EXPERT_MMA_OUTPUTS)];
   threadgroup uint tasks[EXPERT_MATRIX_MAX_ROWS];
   threadgroup atomic_uint count;
   uint expert=tile.y;
@@ -133,7 +132,7 @@ kernel void expert_matrix(BUFFERS(ExpertLinearArgs), uint2 tile [[threadgroup_po
   float scale=p.scaled!=0 ? z[expert] : 1.0f;
   for(uint first=0;first<found;first+=EXPERT_MMA_TOKENS) {
     TaskRows rows{x, out, tasks, first, found, p.active, p.inputs, p.outputs, p.routed, scale};
-    matrix_tile<S,GROUPED,EXPERT_MMA_OUTPUTS>(v, expert*p.outputs, tile.x*EXPERT_MMA_OUTPUTS, p.outputs, p.inputs, rows, weights, staged, tid, sg);
+    matrix_tile<S,GROUPED,EXPERT_MMA_OUTPUTS>(v, expert*p.outputs, tile.x*EXPERT_MMA_OUTPUTS, p.outputs, p.inputs, rows, scratch, tid, sg);
   }
 }
 #define EXPERT_MATRIX(NAME, STAGE, GROUPED_FLAG) \

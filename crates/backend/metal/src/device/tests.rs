@@ -3,6 +3,7 @@ use crate::constants::{
     ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_THREADS, ATTENTION_SIMDGROUPS, GEMV_OUTPUTS,
     GEMV_SIMDGROUPS, GREEDY_WORDS, MAX_SIMDGROUPS, SIMD_LANES,
 };
+use half::f16;
 use infer_format::{dequantize, dequantize_affine, span_bytes, stored_type};
 use infer_ir::{AffineFormat, GROUPED_INT_SPAN};
 use infer_kernel_api::abi::{
@@ -149,6 +150,16 @@ fn metal_formats() -> impl Iterator<Item = GroupedIntFormat> {
             .encodings
             .contains(&ExecutableEncoding::GroupedInt(*format))
     })
+}
+
+/// The weights a matrix-unit tile multiplies: F32 weights as stored, every other encoding rounded
+/// to half when it is staged (the tile contract in `linear.metal`). Activations and accumulation
+/// stay F32, so a reference over these weights keeps the F32 tolerance.
+fn tile_weights(encoding: StorageEncoding, weights: &[f32]) -> Vec<f32> {
+    if encoding == StorageEncoding::F32 {
+        return weights.to_vec();
+    }
+    weights.iter().map(|w| f16::from_f32(*w).to_f32()).collect()
 }
 
 /// One grouped projection dispatch over `rows` input rows starting at `first_row`.
@@ -443,6 +454,7 @@ fn matrix_projections_match_the_reference_across_tile_tails() -> Result<()> {
                 .with_columns(outputs)
                 .with_matrix(Pipeline::LinearMatrix(encoding))?;
             let actual = grouped_projection(&gpu, &dispatch, &input, &matrix, outputs, rows, 0)?;
+            let weights = tile_weights(encoding, &weights);
             for row in 0..rows {
                 for column in 0..outputs {
                     let terms = (0..inputs).map(|k| {
@@ -540,7 +552,7 @@ fn affine_projections_and_embeddings_match_the_mlx_reference() -> Result<()> {
             .with_columns(outputs)
             .with_matrix(Pipeline::LinearMatrix(encoding))?;
             let label = format.label();
-            let check = |actual: &[f32], row: usize, first: usize| {
+            let check = |actual: &[f32], row: usize, first: usize, weights: &[f32]| {
                 for (column, got) in actual.iter().enumerate() {
                     let terms = (0..inputs).map(|k| {
                         f64::from(x[(first + row) * inputs + k])
@@ -563,12 +575,13 @@ fn affine_projections_and_embeddings_match_the_mlx_reference() -> Result<()> {
                     few[row * outputs..][..outputs],
                     "{label} row {row}: decode differs"
                 );
-                check(&single, 0, row);
+                check(&single, 0, row, &weights);
             }
             // 37 rows run on the matrix units.
             let many = grouped_projection(&gpu, &dispatch, &input, &matrix, outputs, rows, 0)?;
+            let tiled = tile_weights(encoding, &weights);
             for row in 0..rows {
-                check(&many[row * outputs..][..outputs], row, 0);
+                check(&many[row * outputs..][..outputs], row, 0, &tiled);
             }
             let tokens = [3u32, 0, 12];
             let gathered = grouped_gather(&gpu, encoding, &matrix, inputs, &tokens)?;
@@ -1186,6 +1199,7 @@ fn check_expert_matrix(
     command.commit();
     command.wait_until_completed();
     let actual = MetalDevice::read_idle(&output, rows * active * outputs)?;
+    let weights = tile_weights(encoding, weights);
     for task in 0..rows * active {
         let expert = routed_expert(task / active, task % active, experts);
         let a = &x[if routed { task } else { task / active } * inputs..][..inputs];
