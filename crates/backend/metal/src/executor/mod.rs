@@ -299,11 +299,15 @@ struct KvAllocation {
     element: KvElement,
     block_bytes: u64,
 }
+/// Allocate the KV pool: `config.kv_cache_blocks`, or else every block the device budget holds
+/// after the `fixed` device bytes (see `fixed_device_bytes`), probes and `private_reserve` bytes of
+/// per-sequence private state, up to [`MAX_AUTO_KV_BLOCKS`].
 fn allocate_kv(
     gpu: &MetalDevice,
     graph: &DataflowGraph,
     config: &MetalConfig,
-    retained: u64,
+    fixed: u64,
+    private_reserve: u64,
 ) -> Result<KvAllocation> {
     let element = KvElement::try_from(config.kv_cache)?;
     let kv_block_bytes = graph.tensors.iter().try_fold(0u64, |sum, spec| {
@@ -338,13 +342,16 @@ fn allocate_kv(
     }
     let remaining = config
         .memory_bytes
-        .saturating_sub(retained)
-        .saturating_sub(config.prefix_cache_bytes.saturating_mul(2))
+        .saturating_sub(fixed)
         .saturating_sub(config.probe_bytes);
     let max_blocks = remaining.checked_div(kv_block_bytes).unwrap_or(0);
+    let automatic = remaining
+        .saturating_sub(private_reserve)
+        .checked_div(kv_block_bytes)
+        .unwrap_or(0);
     let blocks = config
         .kv_cache_blocks
-        .unwrap_or_else(|| (max_blocks / 2).min(MAX_AUTO_KV_BLOCKS) as usize);
+        .unwrap_or_else(|| automatic.min(MAX_AUTO_KV_BLOCKS) as usize);
     if blocks as u64 > max_blocks || blocks >= u32::MAX as usize {
         return Err(Error::new(
             ErrorCode::Capacity,
