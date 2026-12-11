@@ -16,9 +16,10 @@ use std::sync::Arc;
 /// Experts, active experts, rows and input columns of every case. The input spans five
 /// expert-major steps; the rows end mid-tile.
 const SHAPE: (usize, usize, usize, usize) = (4, 2, 48, 640);
-/// Tokens of the cases: few routed rows (one warp per output) and two expert-major launches,
-/// with 16 pairs per expert (one partial pass) and 40 (a full pass of 32 and a partial one).
-const TOKENS: [usize; 3] = [3, 32, 80];
+/// Tokens of the cases: few routed rows (one warp per output), two expert-major launches with
+/// 16 pairs per expert (one partial pass) and 40 (a full pass of 32 and a partial one), and more
+/// routed rows than one expert-major launch gathers (2,050 pairs over two launches).
+const TOKENS: [usize; 4] = [3, 32, 80, 1025];
 /// F32 accumulation against F64: relative to the largest output, floored at one.
 const TOLERANCE: f64 = 1e-4;
 /// Routed rows from which the launcher takes the expert-major form, whose inputs round to BF16.

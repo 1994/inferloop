@@ -31,9 +31,10 @@ fn routing_matches_independent_reference() -> Result<(), Box<dyn Error>> {
         };
         for active in active_counts {
             for normalize in [false, true] {
-                let x = device.upload(scores.clone(), &[scores.len()])?;
+                // One routed row, shaped as the contract launches it.
+                let x = device.upload(scores.clone(), &[1, scores.len()])?;
                 let output = kernels::route(
-                    api::zeros::<f32>(&[2 * active]).partition([1]),
+                    api::zeros::<f32>(&[1, 2 * active]).partition([1, 1]),
                     &x,
                     f32::NEG_INFINITY,
                 )
