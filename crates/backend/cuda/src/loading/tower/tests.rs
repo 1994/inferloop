@@ -28,9 +28,9 @@ fn compare(got: &[f32], expected: &[f32]) -> (f64, f64) {
     let (mut dot, mut a, mut b, mut worst) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     for (g, e) in got.iter().zip(expected) {
         let (g, e) = (f64::from(*g), f64::from(*e));
-        dot += g * e;
-        a += g * g;
-        b += e * e;
+        dot = g.mul_add(e, dot);
+        a = g.mul_add(g, a);
+        b = e.mul_add(e, b);
         worst = worst.max((g - e).abs());
     }
     (dot / (a.sqrt() * b.sqrt()), worst)

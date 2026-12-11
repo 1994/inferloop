@@ -378,7 +378,7 @@ impl StemProgram {
             Some(table) => {
                 kernels
                     .encoder
-                    .add(stream, out, (kept, part(table, output)?), output)?
+                    .add(stream, out, (kept, part(table, output)?), output)?;
             }
             None => device
                 .runtime()
