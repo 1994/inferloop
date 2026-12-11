@@ -348,13 +348,11 @@ impl StemProgram {
         let kernels = device.kernels();
         let stream = device.tile().stream_id();
         let ws = &workspace.buffers;
-        let current =
-            pass.layers
-                .last()
-                .map_or(
-                    Err(Error::invariant("stem has layers")),
-                    |layer| Ok(layer.1),
-                )?;
+        let current = pass
+            .layers
+            .last()
+            .map(|layer| layer.1)
+            .ok_or_else(|| Error::invariant("stem has layers"))?;
         let flattened = channels * height;
         kernels.encoder.map_tokens(
             stream,

@@ -33,15 +33,11 @@ impl LoadedTower {
     /// body with an operator the encoder graph program cannot run, or a body whose output is not
     /// the language model's width.
     pub fn bind_all(device: &CudaDevice, package: &mut QuantizedPackage) -> Result<Vec<Self>> {
-        let declared: Vec<_> = package
-            .imported
-            .modalities
-            .iter()
-            .filter_map(|plan| Some((plan.modality.clone(), plan.tower.clone()?)))
-            .collect();
+        let declared = package.imported.modalities.clone();
         let hidden = package.imported.model.hidden_size;
         declared
             .into_iter()
+            .filter_map(|plan| Some((plan.modality, plan.tower?)))
             .map(|(modality, tower)| Self::bind(device, package, modality, tower, hidden))
             .collect()
     }
