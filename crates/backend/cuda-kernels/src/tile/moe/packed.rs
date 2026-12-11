@@ -348,24 +348,9 @@ pub(super) fn experts(
     {
         return Err(Error::invalid("packed expert operands"));
     }
-    let common = |arguments: &mut Vec<Argument>| -> Result<()> {
-        arguments.extend([
-            Argument::I32(index(tokens)?),
-            Argument::I32(index(active)?),
-            Argument::I32(index(rows)?),
-            Argument::I32(index(input)?),
-            Argument::I32(i32::from(routed_input)),
-            Argument::I32(index(experts)?),
-        ]);
-        Ok(())
-    };
-    let head = [
-        Argument::buffer(out),
-        Argument::buffer(x),
-        Argument::buffer(routes),
-    ];
-    let (name, mut arguments) = bank_arguments(recording, weight, (experts, cells, input), &head)?;
-    common(&mut arguments)?;
+    if tokens == 0 {
+        return Ok(());
+    }
     recording.retain(out);
     recording.retain(x);
     recording.retain(routes);
@@ -375,37 +360,64 @@ pub(super) fn experts(
     // product: the weights decode exactly and the inputs round to BF16, with F32 accumulation.
     // Only amortize across all experts once routed pairs reach at least one expected row per
     // expert (or `EXPERT_MAJOR_ROWS` for small-expert models); sparser batches stay on the
-    // warp-per-output kernels.
-    let major_min = experts.max(EXPERT_MAJOR_ROWS);
-    let major = (major_min..=EXPERT_MAJOR_PAIRS).contains(&(tokens * active))
+    // warp-per-output kernels. One launch gathers at most `EXPERT_MAJOR_PAIRS` routed rows, so a
+    // larger batch splits into even token ranges, each still reading every weight once.
+    let major_tokens = EXPERT_MAJOR_PAIRS / active;
+    let major = tokens * active >= experts.max(EXPERT_MAJOR_ROWS)
+        && major_tokens > 0
         && input.is_multiple_of(EXPERT_MAJOR_COLUMNS);
-    // Expert-major blocks take one expert and a tile of rows; the others, one output per warp.
-    let (name, threads) = if major {
-        let blocks = experts * rows.div_ceil(EXPERT_MAJOR_TILE);
-        (
-            name.replacen("expert_", "expert_major_", 1),
-            blocks * THREADS as usize,
-        )
+    let span = if major {
+        tokens.div_ceil(tokens.div_ceil(major_tokens))
     } else {
-        (name.to_owned(), out.len() * WARP)
+        tokens
     };
-    let function = entries
-        .functions
-        .get(name.as_str())
-        .ok_or_else(|| Error::invariant("expert entry missing from its module"))?;
-    let grid = u32::try_from(threads.div_ceil(THREADS as usize))
-        .map_err(|_| Error::invalid("packed expert grid"))?;
-    let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid,
-            threads: THREADS,
-            arguments,
-            dependent: entries.pdl,
-        },
-        keep,
-    )
+    let x_width = if routed_input { active } else { 1 } * input;
+    for first in (0..tokens).step_by(span) {
+        let count = span.min(tokens - first);
+        let head = [
+            Argument::buffer(out.slice(first * per_token..(first + count) * per_token)?),
+            Argument::buffer(x.slice(first * x_width..(first + count) * x_width)?),
+            Argument::buffer(routes.slice(first * active * 2..(first + count) * active * 2)?),
+        ];
+        let (name, mut arguments) =
+            bank_arguments(recording, weight, (experts, cells, input), &head)?;
+        arguments.extend([
+            Argument::I32(index(count)?),
+            Argument::I32(index(active)?),
+            Argument::I32(index(rows)?),
+            Argument::I32(index(input)?),
+            Argument::I32(i32::from(routed_input)),
+            Argument::I32(index(experts)?),
+        ]);
+        // Expert-major blocks take one expert and a tile of rows; the others, one output per warp.
+        let (name, threads) = if major {
+            let blocks = experts * rows.div_ceil(EXPERT_MAJOR_TILE);
+            (
+                name.replacen("expert_", "expert_major_", 1),
+                blocks * THREADS as usize,
+            )
+        } else {
+            (name.to_owned(), count * per_token * WARP)
+        };
+        let function = entries
+            .functions
+            .get(name.as_str())
+            .ok_or_else(|| Error::invariant("expert entry missing from its module"))?;
+        let grid = u32::try_from(threads.div_ceil(THREADS as usize))
+            .map_err(|_| Error::invalid("packed expert grid"))?;
+        let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
+        recording.foreign(
+            Launch {
+                function: Arc::clone(function),
+                grid,
+                threads: THREADS,
+                arguments,
+                dependent: entries.pdl,
+            },
+            keep,
+        )?;
+    }
+    Ok(())
 }
 
 /// Format suffix and block extents for raw GGML expert banks.
