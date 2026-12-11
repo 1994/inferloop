@@ -3,6 +3,7 @@
 //! Decoding and network access stay in this input layer; the engine receives prepared patches or
 //! RGB8 payloads accepted by its image processor, plus prompt spans. Malformed inputs are explicit
 //! errors, never text-only fallbacks.
+mod audio;
 mod images;
 mod options;
 mod source;
@@ -115,12 +116,14 @@ pub enum ResolvedMedia {
     Image(Option<Vec<u8>>),
     /// Independently preprocessed temporal groups of one video clip, in timestamp order.
     Video(Vec<PreprocessedVideo>),
+    /// Fetched audio file bytes, or `None` when the inline source is decoded on a worker.
+    Audio(Option<Vec<u8>>),
 }
 
 impl ResolvedMedia {
     pub(crate) fn retained_bytes(&self) -> Result<usize> {
         match self {
-            Self::Image(bytes) => Ok(bytes.as_ref().map_or(0, Vec::len)),
+            Self::Image(bytes) | Self::Audio(bytes) => Ok(bytes.as_ref().map_or(0, Vec::len)),
             Self::Video(groups) => groups.iter().try_fold(0usize, |total, group| {
                 group
                     .image
@@ -226,6 +229,8 @@ impl MediaIngest {
                         ResolvedMedia::Video(
                             video::resolve(url, self.source, processor, pool).await?,
                         )
+                    } else if request.modality == Modality::Audio {
+                        ResolvedMedia::Audio(bytes)
                     } else {
                         ResolvedMedia::Image(bytes)
                     };
@@ -255,7 +260,8 @@ impl MediaIngest {
         if downloads.len() != requests.len()
             || requests.iter().zip(&downloads).any(|(request, value)| {
                 match (request.modality.clone(), value) {
-                    (Modality::Image, ResolvedMedia::Image(bytes)) => {
+                    (Modality::Image, ResolvedMedia::Image(bytes))
+                    | (Modality::Audio, ResolvedMedia::Audio(bytes)) => {
                         (request.url.starts_with("http://") || request.url.starts_with("https://"))
                             && bytes.is_none()
                     }
@@ -266,12 +272,30 @@ impl MediaIngest {
         {
             return Err(Error::invariant("remote media sources were not resolved"));
         }
-        if self.validate_requests(requests)? == Modality::Image {
+        let modality = self.validate_requests(requests)?;
+        if modality == Modality::Audio {
+            if options.is_some() {
+                return Err(Error::unsupported(
+                    "image processor options require image inputs",
+                ));
+            }
+            let bytes = downloads
+                .into_iter()
+                .map(|value| match value {
+                    ResolvedMedia::Audio(bytes) => Ok(bytes),
+                    ResolvedMedia::Image(_) | ResolvedMedia::Video(_) => {
+                        Err(Error::invariant("audio source modality changed"))
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return self.prepare_audio_from(assets, prompt, requests, bytes, context);
+        }
+        if modality == Modality::Image {
             let bytes = downloads
                 .into_iter()
                 .map(|value| match value {
                     ResolvedMedia::Image(bytes) => Ok(bytes),
-                    ResolvedMedia::Video(_) => {
+                    ResolvedMedia::Video(_) | ResolvedMedia::Audio(_) => {
                         Err(Error::invariant("image source modality changed"))
                     }
                 })
@@ -294,7 +318,9 @@ impl MediaIngest {
             .into_iter()
             .map(|value| match value {
                 ResolvedMedia::Video(groups) => Ok(groups),
-                ResolvedMedia::Image(_) => Err(Error::invariant("video source modality changed")),
+                ResolvedMedia::Image(_) | ResolvedMedia::Audio(_) => {
+                    Err(Error::invariant("video source modality changed"))
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         let prepared = self
@@ -440,7 +466,7 @@ impl MediaIngest {
             .clone();
         if requests.iter().any(|request| request.modality != modality) {
             return Err(Error::unsupported(
-                "mixed image and video in one prompt is not supported",
+                "mixed media modalities in one prompt are not supported",
             ));
         }
         self.limits.check(&modality, requests.len())?;
