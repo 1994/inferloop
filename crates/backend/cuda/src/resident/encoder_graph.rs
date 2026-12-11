@@ -15,6 +15,9 @@ use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
 use std::collections::BTreeMap;
 
+/// Sequence boundary, tile sequence and tile index lists of one packed batch.
+const PACKING_LISTS: usize = 3;
+
 /// Immutable encoder graph with its resident BF16 weights.
 pub struct EncoderGraph {
     graph: DataflowGraph,
@@ -187,6 +190,37 @@ impl EncoderGraph {
             .get(&id)
             .copied()
             .ok_or_else(|| Error::invariant("encoder activation width"))
+    }
+
+    /// Elements of every output row.
+    ///
+    /// # Errors
+    /// Reports an output without a planned width.
+    pub fn output_width(&self) -> Result<usize> {
+        self.width(self.output)
+    }
+
+    /// Device bytes a workspace for `rows` rows holds, its sequence metadata included.
+    ///
+    /// # Errors
+    /// Rejects overflow.
+    pub fn workspace_bytes(&self, rows: usize) -> Result<u64> {
+        let activations = self
+            .slot_widths
+            .iter()
+            .try_fold(0usize, |sum, width| sum.checked_add(*width))
+            .and_then(|width| width.checked_mul(rows))
+            .and_then(|n| n.checked_mul(size_of::<bf16>()));
+        // Every sequence holds a row and every tile at least one: three `u32` lists of at most
+        // `rows + 1` entries.
+        let packing = rows
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(PACKING_LISTS * size_of::<u32>()));
+        activations
+            .zip(packing)
+            .and_then(|(a, p)| a.checked_add(p))
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| Error::invalid("encoder workspace overflow"))
     }
 
     /// An empty workspace; [`Self::input_rows`] grows it.

@@ -160,6 +160,7 @@ fn model_spec_rejects_missing_heads_and_invalid_modality_encoder() {
             modality: Modality::Image,
             placeholder_tokens: vec![10],
             encoder: Some(bad_encoder),
+            tower: None,
         })
         .build();
     assert!(result.is_err());

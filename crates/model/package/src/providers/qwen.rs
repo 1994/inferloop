@@ -445,6 +445,7 @@ fn modality_placeholders(map: &serde_json::Map<String, serde_json::Value>) -> Ve
                 modality: modality.clone(),
                 placeholder_tokens: vec![token],
                 encoder: None,
+                tower: None,
             })
         })
         .collect()

@@ -783,6 +783,7 @@ fn limits_are_per_modality_and_all_zero_is_text_only() {
     let text_only = MediaLimits {
         images: 0,
         videos: 0,
+        audios: 0,
     };
     assert!(text_only.text_only());
     assert!(text_only.check(&Modality::Image, 1).is_err());

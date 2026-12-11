@@ -10,7 +10,7 @@ use crate::constants::MTP_KV_OFFSET;
 use crate::constants::PREFILL_LANES;
 use crate::constants::WIDER_PREFILL_LANES;
 use crate::device::CudaDevice;
-use crate::loading::{LoadedModel, PooledServingQuote};
+use crate::loading::{LoadedModel, LoadedTower, PooledServingQuote};
 use crate::resident::DeviceProgram;
 use crate::resident::MediaRows;
 use crate::resident::dflash2::{Engine, RingSnapshot, VerifiedRows};
@@ -2130,6 +2130,9 @@ impl Sequence {
     }
 
     async fn prepare_media(&mut self, plan: &MediaPlan, loaded: &LoadedModel) -> Result<()> {
+        if let Some(tower) = loaded.tower(&plan.modality) {
+            return self.prepare_tower_media(plan, loaded, tower);
+        }
         let tower = loaded
             .vision()
             .ok_or_else(|| Error::unsupported("model has no bound vision encoder"))?;
@@ -2183,6 +2186,40 @@ impl Sequence {
             None
         } else {
             Some(loaded.device().runtime().upload(features.concat())?)
+        };
+        self.media = Some(CachedMedia {
+            tensor,
+            features,
+            layout,
+            bases,
+        });
+        Ok(())
+    }
+
+    /// Encode media through its graph-described tower. Tower media add no features of their own,
+    /// so a graph that adds media features (deepstack) gets zero rows for them.
+    fn prepare_tower_media(
+        &mut self,
+        plan: &MediaPlan,
+        loaded: &LoadedModel,
+        tower: &LoadedTower,
+    ) -> Result<()> {
+        let layout = media_plan_layout(plan, loaded.imported())?;
+        if layout.spans.len() != plan.items.len() {
+            return Err(Error::invalid("media layout does not cover every item"));
+        }
+        let (rows, bases) = tower.encode(loaded.device(), plan)?;
+        let hidden = loaded.model().hidden_size;
+        let count = rows.len() / hidden;
+        let levels = loaded.graph().media_features();
+        tracing::debug!(target: "infer::executor", modality = ?plan.modality, rows = count,
+            bases = ?bases, "prepared CUDA tower media embeddings");
+        let runtime = loaded.device().runtime();
+        let tensor = runtime.upload(rows)?;
+        let features = if levels == 0 {
+            None
+        } else {
+            Some(runtime.zeros(levels * count * hidden)?)
         };
         self.media = Some(CachedMedia {
             tensor,

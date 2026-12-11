@@ -1,7 +1,10 @@
 //! Model extension contract.
 use super::{GenerationPolicy, ProviderMetadata};
+use infer_core::Error;
 use infer_core::{ModelId, Result};
-use infer_ir::{CapabilityRequirements, DType, Modality, ModelIr, PrecisionPlan};
+use infer_ir::{
+    CapabilityRequirements, ConvStem, DType, DataflowGraph, Modality, ModelIr, PrecisionPlan,
+};
 use serde::{Deserialize, Serialize};
 
 /// Everything one model family customizes, produced once from its configuration.
@@ -107,6 +110,56 @@ pub struct ModalityPlan {
     /// Encoder that turns raw media into text-aligned embeddings.
     #[serde(default)]
     pub encoder: Option<ModalityEncoder>,
+    /// Graph-described encoder; a modality declares it instead of [`Self::encoder`].
+    #[serde(default)]
+    pub tower: Option<EncoderTower>,
+}
+
+/// An encoder a backend runs without knowing the model: a convolution stem that turns a feature
+/// map into rows, then a body graph over those rows.
+///
+/// The stem's rows are the body's input (`DataflowGraph::input`) and the body's hidden state is
+/// one row per placeholder token at the language model's width. Bidirectional attention in the
+/// body sees only its own window: the rows of each media item are cut into windows of
+/// [`Self::window_chunks`] stem chunks, and every window attends as one independent sequence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EncoderTower {
+    /// Package prefix of every stem slot and body weight slot, for example `audio_tower.`.
+    pub prefix: String,
+    pub stem: ConvStem,
+    pub body: DataflowGraph,
+    /// Stem chunks one attention window spans.
+    pub window_chunks: usize,
+}
+
+impl EncoderTower {
+    /// Rows one attention window holds: `window_chunks` whole stem chunks.
+    ///
+    /// # Errors
+    /// Rejects invalid stem geometry, a zero window, or overflow.
+    pub fn window_rows(&self) -> Result<usize> {
+        if self.window_chunks == 0 {
+            return Err(Error::invalid("encoder window spans no chunks"));
+        }
+        self.stem
+            .rows(self.stem.chunk_frames)?
+            .checked_mul(self.window_chunks)
+            .ok_or_else(|| Error::invalid("encoder window overflow"))
+    }
+
+    /// Lengths of the attention windows of one item of `frames` frames, in row order.
+    ///
+    /// # Errors
+    /// See [`Self::window_rows`] and [`ConvStem::rows`].
+    pub fn windows(&self, frames: usize) -> Result<Vec<usize>> {
+        let rows = self.stem.rows(frames)?;
+        let window = self.window_rows()?;
+        let mut windows = vec![window; rows / window];
+        if !rows.is_multiple_of(window) {
+            windows.push(rows % window);
+        }
+        Ok(windows)
+    }
 }
 
 /// Encoder geometry of one modality, declared by the model provider and consumed by backends.
@@ -193,18 +246,14 @@ pub trait ModelProvider: Send + Sync {
     /// Define execution topology, independently of the device implementation.
     /// # Errors
     /// Rejects a model for which this provider has no execution recipe.
-    fn graph(&self, _model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
-        Err(infer_core::Error::unsupported(
-            "model provider has no execution recipe",
-        ))
+    fn graph(&self, _model: &ModelIr) -> Result<DataflowGraph> {
+        Err(Error::unsupported("model provider has no execution recipe"))
     }
     /// Define the speculative draft topology and its model geometry.
     /// # Errors
     /// Rejects providers without a supported draft recipe.
-    fn draft_graph(&self, _model: &ModelIr) -> Result<(ModelIr, infer_ir::DataflowGraph)> {
-        Err(infer_core::Error::unsupported(
-            "model provider has no draft recipe",
-        ))
+    fn draft_graph(&self, _model: &ModelIr) -> Result<(ModelIr, DataflowGraph)> {
+        Err(Error::unsupported("model provider has no draft recipe"))
     }
     /// Candidate Hugging Face prefixes for canonical weight slots, most specific first. The
     /// prefix whose [`Self::anchor_slot`] tensor exists in the package is the one used.

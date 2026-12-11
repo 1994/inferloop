@@ -158,6 +158,7 @@ fn parse_media_limits(value: &str) -> Result<infer_model_input::MediaLimits, Str
         match modality.as_str() {
             "image" => parsed.images = limit,
             "video" => parsed.videos = limit,
+            "audio" => parsed.audios = limit,
             _ => return Err(format!("unsupported modality limit `{modality}`")),
         }
         seen = true;

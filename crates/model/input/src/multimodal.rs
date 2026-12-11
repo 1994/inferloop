@@ -3,8 +3,12 @@
 //! URL/network/decode work belongs to the service input layer; this module owns only the
 //! provider-declared model geometry and the deterministic preprocessors that turn RGB8 media
 //! into prompt-aligned patches.
+use crate::audio::LogMel;
 use crate::image::ImageProcessor;
-use crate::prompt::{prepare, prepare_preprocessed_video, prepare_shared, prepare_video};
+use crate::prompt::{
+    PreparedAudio, prepare, prepare_audio, prepare_preprocessed_video, prepare_shared,
+    prepare_video,
+};
 use crate::text::TextAssets;
 use crate::video::VideoProcessor;
 use infer_core::{Error, Result};
@@ -15,25 +19,29 @@ use infer_spi::ImportedModel;
 const DEFAULT_IMAGE_LIMIT: usize = usize::MAX;
 /// Default per-prompt video limit.
 const DEFAULT_VIDEO_LIMIT: usize = 1;
+/// Audio clips are unrestricted by default, like images: the request body bounds their bytes.
+const DEFAULT_AUDIO_LIMIT: usize = usize::MAX;
 
 /// Per-prompt media item limits, matching the `--limit-mm-per-prompt` contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaLimits {
     pub images: usize,
     pub videos: usize,
+    pub audios: usize,
 }
 impl Default for MediaLimits {
     fn default() -> Self {
         Self {
             images: DEFAULT_IMAGE_LIMIT,
             videos: DEFAULT_VIDEO_LIMIT,
+            audios: DEFAULT_AUDIO_LIMIT,
         }
     }
 }
 impl MediaLimits {
     #[must_use]
     pub const fn text_only(self) -> bool {
-        self.images == 0 && self.videos == 0
+        self.images == 0 && self.videos == 0 && self.audios == 0
     }
     /// # Errors
     /// Rejects an unbounded video limit; images may be unlimited by default.
@@ -44,12 +52,13 @@ impl MediaLimits {
         Ok(())
     }
     /// # Errors
-    /// Rejects a request above the configured image or video limit.
+    /// Rejects a request above the configured image, video or audio limit.
     pub fn check(self, modality: &Modality, count: usize) -> Result<()> {
         let limit = match modality {
             Modality::Image => self.images,
             Modality::Video => self.videos,
-            Modality::Text | Modality::Audio | Modality::Extension(_) => {
+            Modality::Audio => self.audios,
+            Modality::Text | Modality::Extension(_) => {
                 return Err(Error::unsupported("unsupported media modality"));
             }
         };
@@ -63,11 +72,13 @@ impl MediaLimits {
     }
 }
 
-/// Provider import and the two deterministic processors declared by a multimodal package.
+/// Provider import and the deterministic processors declared by a multimodal package.
 pub struct MultimodalAssets {
     pub imported: ImportedModel,
     pub images: ImageProcessor,
     pub video: Option<VideoProcessor>,
+    /// Log-mel extractor, present when the model declares audio.
+    pub audio: Option<LogMel>,
 }
 impl MultimodalAssets {
     /// Construct multimodal assets from imported model geometry and its preprocessors.
@@ -81,7 +92,34 @@ impl MultimodalAssets {
             imported,
             images,
             video,
+            audio: None,
         }
+    }
+
+    /// Attach the audio feature extractor.
+    #[must_use]
+    pub fn with_audio(mut self, extractor: LogMel) -> Self {
+        self.audio = Some(extractor);
+        self
+    }
+
+    /// Extract audio features and expand their placeholders in `prompt`.
+    ///
+    /// `clips` hold mono samples at [`LogMel::sampling_rate`], in prompt order.
+    /// # Errors
+    /// Rejects a package without an audio extractor or tower, short clips and mismatched
+    /// placeholder counts.
+    pub fn prepare_audio(
+        &self,
+        assets: &TextAssets,
+        prompt: &str,
+        clips: &[&[f32]],
+    ) -> Result<PreparedAudio> {
+        let extractor = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| Error::unsupported("package declares no audio feature extractor"))?;
+        prepare_audio(assets, extractor, &self.imported, prompt, clips)
     }
 
     /// Preprocess images and expand their placeholders in `prompt`.

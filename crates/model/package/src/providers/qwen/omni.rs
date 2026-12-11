@@ -6,6 +6,7 @@
 //! configuration, so the thinker directory holds a `qwen3_omni_moe_thinker` configuration and
 //! unprefixed tensors. The configuration's `model_type` tells the two apart before any tensor
 //! is read, so the import fixes the vision prefix and the head name from it.
+use self::audio::AudioConfig;
 use super::{
     Backbone, Family, QuantizationConfig, TextConfig, VisionConfig, generation, import_backbone,
     modality_placeholders, weight_format,
@@ -28,6 +29,12 @@ const COMBINED: &str = "qwen3_omni_moe";
 /// `model_type` of a thinker component directory.
 const THINKER: &str = "qwen3_omni_moe_thinker";
 
+mod audio;
+
+/// Audio tower prefix in the combined package.
+const COMBINED_AUDIO_PREFIX: &str = "thinker.audio_tower.";
+/// Audio tower prefix in a thinker component directory.
+const THINKER_AUDIO_PREFIX: &str = "audio_tower.";
 /// Vision tower prefix in the combined package.
 const COMBINED_VISION_PREFIX: &str = "thinker.visual.";
 /// Vision tower prefix in a thinker component directory.
@@ -68,6 +75,8 @@ struct Thinker {
     #[serde(default)]
     vision_config: Option<VisionConfig>,
     #[serde(default)]
+    audio_config: Option<AudioConfig>,
+    #[serde(default)]
     quantization_config: Option<QuantizationConfig>,
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
@@ -85,29 +94,43 @@ impl QwenOmniProvider {
     pub fn import_manifest(&self, id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         let header: Header =
             serde_json::from_slice(bytes).map_err(|e| Error::invalid(e.to_string()))?;
-        let (thinker, vision_prefix) = match header.model_type.as_str() {
+        let (thinker, vision_prefix, audio_prefix) = match header.model_type.as_str() {
             COMBINED => {
                 let combined: Combined =
                     serde_json::from_slice(bytes).map_err(|e| Error::invalid(e.to_string()))?;
-                (combined.thinker_config, COMBINED_VISION_PREFIX)
+                (
+                    combined.thinker_config,
+                    COMBINED_VISION_PREFIX,
+                    COMBINED_AUDIO_PREFIX,
+                )
             }
             THINKER => (
                 serde_json::from_slice(bytes).map_err(|e| Error::invalid(e.to_string()))?,
                 THINKER_VISION_PREFIX,
+                THINKER_AUDIO_PREFIX,
             ),
             other => return Err(Error::unsupported(format!("model type {other}"))),
         };
         let Thinker {
             text_config,
             vision_config,
+            audio_config,
             quantization_config,
             rest,
         } = thinker;
-        // Audio is not declared: the family has no audio encoder recipe, so an audio request
-        // fails at admission as an unsupported modality instead of reaching the thinker.
+        // Audio is declared only with its tower: without one an audio request fails at admission
+        // as an unsupported modality instead of reaching the thinker as text.
+        let tower = audio_config
+            .map(|audio| audio.tower(audio_prefix))
+            .transpose()?;
         let placeholders = modality_placeholders(&rest)
             .into_iter()
-            .filter(|plan| plan.modality != Modality::Audio)
+            .filter_map(|mut plan| {
+                if plan.modality == Modality::Audio {
+                    plan.tower = Some(tower.clone()?);
+                }
+                Some(plan)
+            })
             .collect();
         import_backbone(
             id,

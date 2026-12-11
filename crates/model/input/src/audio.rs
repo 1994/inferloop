@@ -202,31 +202,6 @@ const fn reflected(samples: &[f32], position: usize, pad: usize) -> f32 {
     samples[index]
 }
 
-/// Encoder tokens of an audio clip whose encoder convolves fixed chunks of feature frames.
-///
-/// Each full chunk of `chunk_frames` frames and the trailing partial chunk pass through
-/// `stride2_layers` convolutions of kernel 3, stride 2 and padding 1, each of which maps `n`
-/// frames to `ceil(n / 2)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AudioChunking {
-    pub chunk_frames: usize,
-    pub stride2_layers: usize,
-}
-
-impl AudioChunking {
-    /// Tokens the encoder emits for `frames` feature frames.
-    #[must_use]
-    pub fn tokens(self, frames: usize) -> usize {
-        if self.chunk_frames == 0 {
-            return 0;
-        }
-        let downsample =
-            |frames: usize| (0..self.stride2_layers).fold(frames, |frames, _| frames.div_ceil(2));
-        (frames / self.chunk_frames) * downsample(self.chunk_frames)
-            + downsample(frames % self.chunk_frames)
-    }
-}
-
 const fn index(value: usize) -> f64 {
     #[expect(
         clippy::cast_precision_loss,

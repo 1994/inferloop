@@ -185,11 +185,7 @@ impl CudaExecutor {
     }
 
     fn media_footprint(&self, media: Option<&infer_ir::MediaPlan>) -> Result<u64> {
-        media.map_or(Ok(0), |plan| {
-            self.loaded
-                .vision()
-                .map_or(Ok(0), |vision| vision.footprint(plan))
-        })
+        media.map_or(Ok(0), |plan| self.loaded.media_footprint(plan))
     }
 
     fn reserve_encoder_state(

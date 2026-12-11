@@ -105,16 +105,19 @@ impl ModelProvider for Omni {
                 modality: Modality::Image,
                 placeholder_tokens: vec![100],
                 encoder: None,
+                tower: None,
             },
             ModalityPlan {
                 modality: Modality::Audio,
                 placeholder_tokens: vec![200],
                 encoder: None,
+                tower: None,
             },
             ModalityPlan {
                 modality: Modality::Video,
                 placeholder_tokens: vec![300],
                 encoder: None,
+                tower: None,
             },
         ];
         Ok(imported)

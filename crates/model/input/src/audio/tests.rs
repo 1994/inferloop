@@ -1,4 +1,4 @@
-use super::{AudioChunking, Complex, Fft, LogMel};
+use super::{Complex, Fft, LogMel};
 use infer_core::{Error, Result};
 use serde::Deserialize;
 use std::f64::consts::PI;
@@ -149,29 +149,4 @@ fn the_mixed_radix_fft_matches_a_direct_transform() -> Result<()> {
     }
     assert!(Fft::new(22).is_err(), "11 is not a supported radix");
     Ok(())
-}
-
-#[test]
-fn chunked_token_counts_match_the_reference_processor() {
-    let chunking = AudioChunking {
-        chunk_frames: 100,
-        stride2_layers: 3,
-    };
-    // `_get_feat_extract_output_lengths` of the Qwen3-Omni processor for these frame counts.
-    let reference = [
-        (0, 0),
-        (1, 1),
-        (2, 1),
-        (37, 5),
-        (99, 13),
-        (100, 13),
-        (101, 14),
-        (199, 26),
-        (250, 33),
-        (1000, 130),
-        (3001, 391),
-    ];
-    for (frames, tokens) in reference {
-        assert_eq!(chunking.tokens(frames), tokens, "{frames} frames");
-    }
 }
