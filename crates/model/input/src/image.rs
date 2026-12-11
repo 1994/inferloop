@@ -349,9 +349,17 @@ impl ImageProcessor {
                 .and_then(|value| usize::try_from(value).ok())
                 .ok_or_else(|| Error::invalid(format!("preprocessor config lacks {key}")))
         };
-        let size = parsed
-            .get("size")
-            .ok_or_else(|| Error::invalid("preprocessor config lacks size"))?;
+        // As in the Hugging Face processor, top-level `min_pixels` / `max_pixels` override the
+        // `size` bounds, and older configurations declare only them.
+        let bound = |pixels: &str, edge: &str| -> Result<usize> {
+            if parsed.get(pixels).is_some() {
+                return number(&parsed, pixels);
+            }
+            let size = parsed
+                .get("size")
+                .ok_or_else(|| Error::invalid("preprocessor config lacks size"))?;
+            number(size, edge)
+        };
         let triplet = |key: &str| -> Result<[f32; RGB_CHANNELS]> {
             let values = parsed
                 .get(key)
@@ -377,8 +385,8 @@ impl ImageProcessor {
             patch_size: number(&parsed, "patch_size")?,
             temporal_patch_size: number(&parsed, "temporal_patch_size")?,
             merge_size: number(&parsed, "merge_size")?,
-            min_pixels: number(size, "shortest_edge")?,
-            max_pixels: number(size, "longest_edge")?,
+            min_pixels: bound("min_pixels", "shortest_edge")?,
+            max_pixels: bound("max_pixels", "longest_edge")?,
             mean: triplet("image_mean")?,
             std: triplet("image_std")?,
             rescale: RESCALE,

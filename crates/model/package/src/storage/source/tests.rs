@@ -6,6 +6,7 @@ use crate::{
 use infer_core::{ErrorCode, ModelId};
 use infer_model_input::SamplingOverrides;
 use std::env::temp_dir;
+use std::error::Error;
 use std::fs::{create_dir_all, read, remove_dir_all, remove_file, write};
 use std::path::PathBuf;
 use std::process::id;
@@ -215,4 +216,51 @@ fn package_source_reads_tokenizer_compat_fallback() {
         Some("{{ messages }}")
     );
     remove_dir_all(root).unwrap();
+}
+
+/// Minimal configuration a registered provider claims as a whole model.
+const CLAIMED: &str = r#"{"architectures": ["Qwen3OmniMoeThinkerForConditionalGeneration"]}"#;
+/// A sibling component no provider claims on its own.
+const UNCLAIMED: &str = r#"{"architectures": ["Qwen3OmniMoeTalkerForConditionalGeneration"]}"#;
+
+#[test]
+fn a_component_directory_package_reads_the_claimed_component_and_root_assets()
+-> Result<(), Box<dyn Error>> {
+    let root = temp();
+    for (dir, config) in [("thinker", CLAIMED), ("talker", UNCLAIMED)] {
+        create_dir_all(root.join(dir))?;
+        write(root.join(dir).join("config.json"), config)?;
+    }
+    write(
+        root.join("thinker/generation_config.json"),
+        r#"{"top_k": 7}"#,
+    )?;
+    write(root.join("thinker/hf_quant_config.json"), "{}")?;
+    write(root.join("tokenizer.json"), "{}")?;
+    let source = PackageSource::open(&root)?;
+    assert_eq!(source.require_config()?, CLAIMED.as_bytes());
+    assert!(source.has_text_assets());
+    assert_eq!(source.tokenizer_json()?, Some(b"{}".as_slice()));
+    // What the root lacks comes from the model component.
+    assert_eq!(source.generation_config()?["top_k"], 7);
+    assert_eq!(source.hf_quant_config()?.as_deref(), Some(b"{}".as_slice()));
+    remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn a_package_with_two_claimed_components_names_them_instead_of_guessing()
+-> Result<(), Box<dyn Error>> {
+    let root = temp();
+    for dir in ["a", "b"] {
+        create_dir_all(root.join(dir))?;
+        write(root.join(dir).join("config.json"), CLAIMED)?;
+    }
+    let error = PackageSource::open(&root).err();
+    assert!(
+        error.is_some_and(|error| error.message.contains(r#"["a", "b"]"#)),
+        "ambiguous components are reported by name"
+    );
+    remove_dir_all(&root)?;
+    Ok(())
 }

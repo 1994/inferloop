@@ -216,7 +216,8 @@ let quantized = QuantizedPackage::open_with(&registry, root, ModelId::ONE)?;
 
 ## 5. 权重命名与输入扩展
 
-- **HF 权重命名**：通用包层不假设前缀，由 `ModelProvider` 的 4 个钩子声明：`weight_prefixes()`、`anchor_slot()`、`weight_source(slot, prefix)`、`padded_rows(slot)`。
+- **HF 权重命名**：通用包层不假设前缀，由 `ModelProvider` 的 5 个钩子声明：`weight_prefixes()`、`anchor_slot()`、`weight_source(slot, prefix)`、`padded_rows(slot)`，以及 `stored_tensor_name(canonical)`。最后一个钩子只在包里找不到规范名时才会被查询，用于检查点给同一个张量起了不同名字的情况（例如 Qwen3-Omni 把视觉 merger 存为 `ln_q`/`mlp.0`/`mlp.2`/`merger_list`）。这样改名只发生在包这一层，backend 始终按规范名读取。
+- **分组件目录的包**：根目录没有 `config.json`、各子目录各带一份配置时，`PackageSource` 会选出唯一一个被已注册 provider 认领的组件作为模型，配置、量化元数据和分片都从该组件目录读取；tokenizer、chat 模板和预处理配置先在根目录找，再到该组件目录找。若有多个组件被认领，打开时报错并列出它们的名字。
 - **输入准备与工具方言**：新的 chat 模板行为、工具方言或视觉预处理器扩展在轻量 crate [crates/model/input](../../crates/model/input/src/lib.rs)；`frontdoor` 通过 `infer-model-input` 消费模型无关接口，禁止在 HTTP 层写具体模型分支（由 `tools/check/layout.py` 强制门禁）。
 
 ---

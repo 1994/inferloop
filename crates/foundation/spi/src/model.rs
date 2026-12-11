@@ -221,6 +221,16 @@ pub trait ModelProvider: Send + Sync {
     fn padded_rows(&self, _slot: &str) -> bool {
         false
     }
+    /// Stored name of a canonical tensor that this family's checkpoints spell differently, or
+    /// `None` when the canonical name is the stored one.
+    ///
+    /// The package consults it only for names it does not store, so a checkpoint that already
+    /// uses the canonical spelling never reaches it. Encoder tensors are canonical in the
+    /// spelling of [`ModalityEncoder`]'s reference family; a family whose checkpoints name the
+    /// same tensors differently maps them here instead of in every backend.
+    fn stored_tensor_name(&self, _canonical: &str) -> Option<String> {
+        None
+    }
     /// Hugging Face tensor name for one canonical weight slot under the resolved prefix.
     /// The language-model head is stored at the package root, outside the backbone prefix.
     fn weight_source(&self, slot: &str, prefix: &str) -> String {

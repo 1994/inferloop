@@ -147,7 +147,7 @@ impl ModelPackage {
         root: impl AsRef<Path>,
         id: ModelId,
     ) -> Result<Self> {
-        let source = PackageSource::open(root)?;
+        let source = PackageSource::open_with(registry, root)?;
         let config = source.require_config_bounded(CONFIG_MAX_BYTES)?;
         let provider = registry.resolve(config)?;
         let imported = provider.import(id, config)?;

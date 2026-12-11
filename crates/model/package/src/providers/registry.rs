@@ -6,6 +6,7 @@ use crate::providers::gguf::GgufAdapters;
 use crate::providers::inkling::InklingProvider;
 use crate::providers::mlx::MlxAdapters;
 use crate::providers::qwen::QwenProvider;
+use crate::providers::qwen::omni::QwenOmniProvider;
 use infer_core::{Error, Result};
 use infer_spi::{ModelProvider, ProviderMetadata};
 use serde::Deserialize;
@@ -253,6 +254,7 @@ impl ModelRegistry {
 fn builtin_families() -> Vec<Arc<dyn ModelFamily>> {
     vec![
         Arc::new(QwenProvider),
+        Arc::new(QwenOmniProvider),
         Arc::new(InklingProvider),
         Arc::new(GemmaProvider),
     ]
