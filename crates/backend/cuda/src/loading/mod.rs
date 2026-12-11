@@ -775,7 +775,7 @@ impl LoadedModel {
     /// # Errors
     /// Rejects media that disagree with the bound encoder, and overflow.
     pub fn media_footprint(&self, media: &infer_ir::MediaPlan) -> Result<u64> {
-        if let Some(tower) = self.tower(&media.modality) {
+        if let Some(tower) = self.tower(media.modality()) {
             let features = media
                 .media_tokens()
                 .checked_mul(self.graph.media_features())

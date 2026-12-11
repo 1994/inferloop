@@ -128,8 +128,8 @@ impl Encoding {
             })
             .transpose()?;
         context.check()?;
-        let prefix_boundary = conversation_breakpoint(chat, media.is_empty(), tokens.len());
-        let on_finish = if chat && (tool_turn || self.session.is_some()) && media.is_empty() {
+        let prefix_boundary = conversation_breakpoint(chat, tokens.len());
+        let on_finish = if chat && (tool_turn || self.session.is_some()) {
             FinishedState::PublishPrefix
         } else {
             FinishedState::Release
@@ -162,10 +162,11 @@ impl Encoding {
 /// input. The engine rounds the position down to a page and keeps the snapshot only while the
 /// prefix cache has room, so a conversation that never continues costs one snapshot publish.
 ///
-/// Media prompts are left alone: their placeholder tokens are the same for different images.
-fn conversation_breakpoint(chat: bool, text_only: bool, tokens: usize) -> Option<usize> {
+/// Media prompts qualify too: their prefix keys carry each item's content identity, so a snapshot
+/// never serves a prompt whose media differ.
+fn conversation_breakpoint(chat: bool, tokens: usize) -> Option<usize> {
     // The boundary must fall strictly inside the prompt.
-    (chat && text_only && tokens > 1).then(|| tokens - 1)
+    (chat && tokens > 1).then(|| tokens - 1)
 }
 
 /// Parse and validate chat media before an identity is consumed.
@@ -192,7 +193,7 @@ fn chat_media(
             .any(|request| request.modality != first.modality)
         {
             return Err(Error::unsupported(
-                "mixed image and video in one prompt is not supported",
+                "mixed media modalities in one prompt are not supported",
             ));
         }
         if let Some(service) = &state.media {

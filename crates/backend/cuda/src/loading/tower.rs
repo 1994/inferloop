@@ -81,7 +81,7 @@ impl LoadedTower {
 
     /// Stem frames and attention windows of every item of `plan`, in item order.
     fn items(&self, plan: &MediaPlan) -> Result<Vec<(usize, Vec<usize>)>> {
-        plan.items
+        plan.items()
             .iter()
             .map(|item| {
                 let (temporal, height, frames) = item.grid;
@@ -125,33 +125,47 @@ impl LoadedTower {
             .ok_or_else(|| Error::invalid("tower footprint overflow"))
     }
 
-    /// Encode every item of `plan` and return its rows, `[rows, hidden]` in item order, with the
-    /// first row of each item. Waits for the device before returning.
+    /// Encode the items of `plan` that reach `from` or later and return their rows,
+    /// `[rows, hidden]` in item order, with the first row of each item. An item that ends before
+    /// `from` already sits in a reused prefix, so it is not encoded and its base row is where the
+    /// next encoded item starts. Waits for the device before returning.
     ///
     /// # Errors
     /// Rejects items that disagree with the tower or their payload, and reports device failures.
-    pub fn encode(&self, device: &CudaDevice, plan: &MediaPlan) -> Result<(Vec<f32>, Vec<usize>)> {
-        let items = self.items(plan)?;
+    pub fn encode(
+        &self,
+        device: &CudaDevice,
+        plan: &MediaPlan,
+        from: usize,
+    ) -> Result<(Vec<f32>, Vec<usize>)> {
         let mut sequences = Vec::new();
-        let mut bases = Vec::with_capacity(items.len());
-        for (_, windows) in &items {
-            bases.push(sequences.iter().sum());
-            sequences.extend_from_slice(windows);
+        let mut bases = Vec::with_capacity(plan.items().len());
+        let mut encoded = Vec::with_capacity(plan.items().len());
+        for ((frames, windows), item) in self.items(plan)?.into_iter().zip(plan.items()) {
+            let base = sequences.iter().sum();
+            bases.push(base);
+            if item.span.end > from {
+                sequences.extend_from_slice(&windows);
+                encoded.push((frames, item, base));
+            }
         }
         let rows: usize = sequences.iter().sum();
+        if rows == 0 {
+            return Ok((Vec::new(), bases));
+        }
         let mut stem_workspace = StemWorkspace::default();
         let mut workspace = EncoderGraph::workspace();
         let input = self.body.input_rows(device, &mut workspace, rows)?;
         let width = self.tower.stem.width;
-        for ((frames, _), (item, base)) in items.iter().zip(plan.items.iter().zip(&bases)) {
+        for (frames, item, base) in encoded {
             let features = item
                 .pixels
                 .patches()
                 .ok_or_else(|| Error::invalid("audio media carries no features"))?;
-            let item_rows = self.tower.stem.rows(*frames)?;
+            let item_rows = self.tower.stem.rows(frames)?;
             let out = input.slice(base * width..(base + item_rows) * width)?;
             self.stem
-                .run(device, &mut stem_workspace, (features, *frames), out)?;
+                .run(device, &mut stem_workspace, (features, frames), out)?;
         }
         let output = self.body.run(device, &mut workspace, &sequences)?;
         let runtime = device.runtime();

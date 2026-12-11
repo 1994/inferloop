@@ -323,16 +323,18 @@ fn media_position_fixture(
         "test needs the pooled decode path"
     );
     let prompt = TokenBuffer::from((1..=64).collect::<Vec<u32>>());
-    let plan = MediaPlan {
-        modality: Modality::Image,
-        prompt: prompt.clone(),
-        items: vec![MediaItem {
-            modality: Modality::Image,
-            pixels: Arc::<[f32]>::from([1.0_f32]).into(),
-            grid: (1, 2, 2),
-            span: 1..2,
-        }],
-    };
+    let plan = MediaPlan::from_items(
+        &prompt,
+        [(
+            MediaItem {
+                modality: Modality::Image,
+                pixels: Arc::<[f32]>::from([1.0_f32]).into(),
+                grid: (1, 2, 2),
+                span: 1..2,
+            },
+            "image",
+        )],
+    )?;
     let states = [StateId::ONE, StateId::new(2)?, StateId::new(3)?];
     let state_count = if mtp_depth == 0 { states.len() } else { 1 };
     for (index, &state) in states.iter().take(state_count).enumerate() {
@@ -460,16 +462,18 @@ fn failed_media_chunk_retains_its_device_source_until_the_fence() -> Result<(), 
     let hidden = executor.loaded.model().hidden_size;
     let owner = device.upload(vec![0.0; hidden], &[1, hidden])?;
     let prompt = TokenBuffer::from((1..=66).collect::<Vec<u32>>());
-    let plan = MediaPlan {
-        modality: Modality::Image,
-        prompt: prompt.clone(),
-        items: vec![MediaItem {
-            modality: Modality::Image,
-            pixels: Arc::<[f32]>::from([1.0_f32]).into(),
-            grid: (1, 2, 2),
-            span: 64..66,
-        }],
-    };
+    let plan = MediaPlan::from_items(
+        &prompt,
+        [(
+            MediaItem {
+                modality: Modality::Image,
+                pixels: Arc::<[f32]>::from([1.0_f32]).into(),
+                grid: (1, 2, 2),
+                span: 64..66,
+            },
+            "image",
+        )],
+    )?;
     let task = media_position_task(
         states[0],
         RequestId::ONE,

@@ -338,21 +338,22 @@ fn media_plan_layout_matches_prepared_layout_and_rejects_invalid_geometry() -> R
         ],
         spans: expanded.spans,
     };
-    let mut plan = MediaPlan {
-        modality: Modality::Image,
-        prompt: prepared.tokens.clone().into(),
-        items: prepared
-            .images
-            .iter()
-            .zip(&prepared.spans)
-            .map(|(image, span)| MediaItem {
-                modality: Modality::Image,
-                pixels: Arc::<[f32]>::from(image.pixels.as_slice()).into(),
-                grid: image.grid,
-                span: span.clone(),
-            })
-            .collect(),
+    let items: Vec<MediaItem> = prepared
+        .images
+        .iter()
+        .zip(&prepared.spans)
+        .map(|(image, span)| MediaItem {
+            modality: Modality::Image,
+            pixels: Arc::<[f32]>::from(image.pixels.as_slice()).into(),
+            grid: image.grid,
+            span: span.clone(),
+        })
+        .collect();
+    let build = |tokens: &[u32], items: &[MediaItem]| {
+        let digests = ["first", "second"];
+        MediaPlan::from_items(&tokens.to_vec().into(), items.iter().cloned().zip(digests))
     };
+    let plan = build(&prepared.tokens, &items)?;
     assert_eq!(
         media_plan_layout(&plan, &imported)?,
         media_layout(&prepared, &imported, &Modality::Image)?
@@ -364,21 +365,18 @@ fn media_plan_layout_matches_prepared_layout_and_rejects_invalid_geometry() -> R
         media_plan_layout(&plan, &imported)?,
         media_layout(&prepared, &imported, &Modality::Image)?
     );
-    plan.items[1].span = 2..8;
-    assert!(media_plan_layout(&plan, &imported).is_err());
-    plan.items[1].span = prepared.spans[1].clone();
-    plan.items[1].grid = (1, 4, 4);
-    assert!(media_plan_layout(&plan, &imported).is_err());
-    plan.items[1].grid = (1, 4, 6);
-    plan.prompt = vec![VISION_START; prepared.tokens.len()].into();
-    assert!(media_plan_layout(&plan, &imported).is_err());
-    plan.items.clear();
-    assert_eq!(
-        media_plan_layout(&plan, &imported)?.next_rotary,
-        prepared.tokens.len()
-    );
-    plan.prompt = vec![VISION_START, IMAGE, VISION_END].into();
-    assert!(media_plan_layout(&plan, &imported).is_err());
+    let rejected = |tokens: &[u32], items: &[MediaItem]| {
+        build(tokens, items).and_then(|plan| media_plan_layout(&plan, &imported))
+    };
+    let mut changed = items.clone();
+    changed[1].span = 2..8;
+    assert!(rejected(&prepared.tokens, &changed).is_err());
+    let mut changed = items.clone();
+    changed[1].grid = (1, 4, 4);
+    assert!(rejected(&prepared.tokens, &changed).is_err());
+    assert!(rejected(&vec![VISION_START; prepared.tokens.len()], &items).is_err());
+    assert!(build(&prepared.tokens, &[]).is_err());
+    assert!(rejected(&[VISION_START, IMAGE, VISION_END], &items).is_err());
     Ok(())
 }
 

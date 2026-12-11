@@ -60,7 +60,11 @@ impl PreparedAdmission {
             .and_then(|boundary| boundary.checked_div(page))
             .map(|pages| pages * page)
             .filter(|stop| *stop > 0);
-        let prefix_anchor = PrefixAnchor::from_prompt(&self.context, page);
+        let key = self
+            .media
+            .as_ref()
+            .map_or(&self.context, |media| media.identity());
+        let prefix_anchor = PrefixAnchor::from_prompt(key, page);
         self.generated.attach_credit(credit.clone());
         self.generated.attach_byte_credit(byte_credit.clone());
         self.context.attach_byte_credit(byte_credit.clone());
