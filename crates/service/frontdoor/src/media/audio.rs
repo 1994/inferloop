@@ -61,7 +61,7 @@ impl MediaIngest {
 fn audio_inputs(
     prepared: &PreparedAudio,
     sources: impl ExactSizeIterator<Item = [u8; SOURCE_DIGEST_BYTES]>,
-    (rate, bins): (usize, usize),
+    geometry: (usize, usize),
 ) -> Result<Vec<MediaInput>> {
     if sources.len() != prepared.clips.len() || prepared.spans.len() != prepared.clips.len() {
         return Err(Error::invariant("audio clips, spans and sources disagree"));
@@ -81,7 +81,7 @@ fn audio_inputs(
         let mut digest = Sha256::new();
         digest.update(AUDIO_IDENTITY_DOMAIN);
         digest.update(source);
-        for value in [rate, bins] {
+        for value in <[usize; 2]>::from(geometry) {
             digest.update(
                 u64::try_from(value)
                     .map_err(|_| Error::invalid("audio identity geometry overflow"))?
