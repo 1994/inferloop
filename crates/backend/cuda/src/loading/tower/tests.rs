@@ -7,11 +7,18 @@ use super::LoadedTower;
 use crate::device::CudaDevice;
 use infer_core::{Error, ModelId};
 use infer_ir::{MediaItem, MediaPlan, Modality, TokenBuffer};
+use infer_model_input::LogMel;
 use infer_models::{QuantizedPackage, SafetensorsFile};
 use std::env::var;
 use std::error::Error as StdError;
 use std::fs::read_dir;
 use std::time::Instant;
+
+/// The Qwen3-Omni extractor: 128 mel bins, a 400-point FFT and a 160-sample hop at 16 kHz.
+const MEL_BINS: usize = 128;
+const FFT_POINTS: usize = 400;
+const HOP: usize = 160;
+const SAMPLE_RATE: usize = 16_000;
 
 /// Fixture tensors are small; this only bounds a corrupt header.
 const FIXTURE_BYTES: u64 = 256 << 20;
@@ -50,7 +57,18 @@ fn the_audio_tower_matches_the_reference_rows() -> Result<(), Box<dyn StdError>>
         let features = fixture.read_f32("features", FIXTURE_BYTES)?;
         let fp32 = fixture.read_f32("fp32", FIXTURE_BYTES)?;
         let bf16 = fixture.read_f32("bf16", FIXTURE_BYTES)?;
+        let samples = fixture.read_f32("samples", FIXTURE_BYTES)?;
         let (bins, frames) = (features.shape[0], features.shape[1]);
+        let mut ours = Vec::new();
+        let extracted = LogMel::new(MEL_BINS, FFT_POINTS, HOP, SAMPLE_RATE)?
+            .extract_into(&samples.data, &mut ours)?;
+        assert_eq!(extracted, frames, "{}", path.display());
+        let (feature_cosine, feature_worst) = compare(&ours, &features.data);
+        eprintln!(
+            "{}: features cosine {feature_cosine:.7} max {feature_worst:.6}",
+            path.display()
+        );
+        assert!(feature_worst < 1e-3, "features max {feature_worst}");
         let rows = fp32.shape[0];
         let plan = MediaPlan {
             modality: Modality::Audio,
