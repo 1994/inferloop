@@ -5,10 +5,11 @@
 //! `features` and the reference tower's `fp32` and `bf16` rows for one clip.
 use super::LoadedTower;
 use crate::device::CudaDevice;
-use infer_core::{Error, ModelId, Result};
+use infer_core::{Error, ModelId};
 use infer_ir::{MediaItem, MediaPlan, Modality, TokenBuffer};
 use infer_models::{QuantizedPackage, SafetensorsFile};
 use std::env::var;
+use std::error::Error as StdError;
 use std::fs::read_dir;
 use std::time::Instant;
 
@@ -30,7 +31,7 @@ fn compare(got: &[f32], expected: &[f32]) -> (f64, f64) {
 
 #[test]
 #[ignore = "real Qwen3-Omni thinker, reference rows and CUDA; run inside safe-run with INFER_TEST_MODEL and INFER_TEST_AUDIO_REFERENCE"]
-fn the_audio_tower_matches_the_reference_rows() -> Result<()> {
+fn the_audio_tower_matches_the_reference_rows() -> Result<(), Box<dyn StdError>> {
     let device = CudaDevice::new(0)?;
     let mut package = QuantizedPackage::open(var("INFER_TEST_MODEL")?, ModelId::ONE)?;
     let towers = LoadedTower::bind_all(&device, &mut package)?;
