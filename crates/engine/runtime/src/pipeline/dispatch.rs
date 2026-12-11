@@ -84,8 +84,9 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                     infer_ir::Workload::Generate { .. }
                 ) && record.constraint.is_none()
                     && record.request.sampling.uses_plain_greedy(),
-                publish_prefix: work.role != ExecutionRole::Decode
-                    && record.chunk_reaches_prefix_stop(work.token_count),
+                publish_prefix: (work.role != ExecutionRole::Decode)
+                    .then(|| record.chunk_prefix_publish(work.token_count))
+                    .flatten(),
                 request: work.request,
                 state: work.state,
                 tokens,
@@ -242,7 +243,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 record.inflight_publish_prefix = false;
             } else {
                 record.inflight_prefill_end = record.prefill_done.checked_add(work.token_count);
-                record.inflight_publish_prefix = prepared.tasks[index].publish_prefix;
+                record.inflight_publish_prefix = prepared.tasks[index].publish_prefix.is_some();
             }
             record
                 .termination

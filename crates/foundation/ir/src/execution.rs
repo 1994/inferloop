@@ -268,9 +268,11 @@ pub struct ExecutionTask {
     /// Allows a backend to replace a generation logits readout with an exact plain-greedy token.
     /// This flag does not change speculative acceptance or the committed input timeline.
     pub plain_greedy: bool,
-    /// This prompt chunk ends at the request's prefix boundary: the backend may keep the
-    /// covered prefix as a reusable snapshot for later requests that repeat it.
-    pub publish_prefix: bool,
+    /// Prompt position this chunk reaches at the request's prefix boundary: the backend may
+    /// keep the prompt up to it as a reusable snapshot for later requests that repeat it. It is
+    /// the chunk's end unless the backend snapshots inside a chunk
+    /// (`Backend::snapshots_inside_chunk`), in which case the chunk may run past it.
+    pub publish_prefix: Option<usize>,
     pub request: RequestId,
     pub state: StateId,
     pub tokens: crate::ExecutionInput,

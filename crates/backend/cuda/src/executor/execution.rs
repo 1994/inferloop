@@ -43,8 +43,10 @@ const MAX_SEGMENTS_PER_PROMPT: usize = 4;
 /// The prompt rows a just-finished chunk leaves as a reusable prefix, if any.
 ///
 /// Only a logits-readout generation that consumed prefill tokens qualifies, at the regular
-/// cadence or at the request's prefix boundary, and always on whole KV blocks.
-fn reusable_prefix(state: &Sequence, task: &ExecutionTask) -> Option<usize> {
+/// cadence or at the request's prefix boundary, and always on whole KV blocks. A boundary
+/// inside the chunk qualifies only for a sequence whose state is all positional, so the rows
+/// before it are its whole state there.
+fn reusable_prefix(state: &Sequence, task: &ExecutionTask, inside: bool) -> Option<usize> {
     if state.poisoned
         || state.readout != OutputReadout::Logits
         || !matches!(
@@ -54,12 +56,15 @@ fn reusable_prefix(state: &Sequence, task: &ExecutionTask) -> Option<usize> {
     {
         return None;
     }
-    let covered = state.history.len();
-    (covered > 0
-        && covered <= state.capacity
-        && covered.is_multiple_of(KV_BLOCK_TOKENS)
-        && (task.publish_prefix || covered.is_multiple_of(prefix::PREFIX_GRANULARITY)))
-    .then_some(covered)
+    let end = state.history.len();
+    let covered = match task.publish_prefix {
+        Some(boundary) if boundary == end => boundary,
+        Some(boundary) if boundary < end && inside && state.speculation.is_none() => boundary,
+        _ if end.is_multiple_of(prefix::PREFIX_GRANULARITY) => end,
+        _ => return None,
+    };
+    (covered > 0 && covered <= state.capacity && covered.is_multiple_of(KV_BLOCK_TOKENS))
+        .then_some(covered)
 }
 
 /// `(chunk row, media row)` pairs for the media tokens inside one prompt chunk.
@@ -139,7 +144,7 @@ pub(super) async fn cacheable_prefix(
     } else {
         None
     };
-    Some(cached(state, target, draft, ring))
+    Some(cached((state, covered), target, draft, ring))
 }
 
 /// Snapshot a slot-resident sequence's covered prefix by exporting it from its target and draft
@@ -162,6 +167,17 @@ impl SnapshotPositions {
                 .speculation
                 .as_ref()
                 .map_or(0, |speculation| speculation.program.position()),
+        }
+    }
+
+    /// The positions of a snapshot at `covered` taken as a prompt chunk ends: the programs' own
+    /// when the chunk ends there, else (a boundary inside the chunk of a sequence that does not
+    /// speculate) the target position `covered`.
+    pub fn chunk(state: &Sequence, covered: usize) -> Self {
+        if covered == state.history.len() {
+            Self::programs(state)
+        } else {
+            Self::after(covered)
         }
     }
 
@@ -223,14 +239,14 @@ pub(super) fn slot_prefix(
             (Some(_), _) => return Ok(None),
             (None, _) => None,
         };
-        Ok(Some(cached(state, target, draft, ring)))
+        Ok(Some(cached((state, covered), target, draft, ring)))
     })();
     device.drain()?;
     Ok(built.ok().flatten())
 }
 
 fn cached(
-    state: &Sequence,
+    (state, covered): (&Sequence, usize),
     target: ProgramSnapshot,
     draft: Option<DraftSnapshot>,
     ring: Option<RingSnapshot>,
@@ -240,7 +256,7 @@ fn cached(
         .saturating_add(draft.as_ref().map_or(0, |d| d.program.bytes))
         .saturating_add(ring.as_ref().map_or(0, |r| r.bytes));
     prefix::CachedPrefix {
-        tokens: state.history.clone(),
+        tokens: state.history[..covered].to_vec(),
         value: prefix::Snapshot {
             target,
             draft,
@@ -948,6 +964,7 @@ impl CudaExecutor {
             burst.run_async(device, &lanes),
         )
         .await?;
+        let inside = self.snapshots_inside_chunk();
         for ((&(index, slot), lane), logits) in selected.iter().zip(&lanes).zip(logits) {
             let task = &tasks[index];
             let state = self
@@ -957,7 +974,7 @@ impl CudaExecutor {
             state.program.note_burst(lane.position + lane.tokens.len());
             task.tokens.commit(&mut state.history)?;
             let output = state.output(task.tokens.readout(), None, logits);
-            if let Some(covered) = reusable_prefix(state, task)
+            if let Some(covered) = reusable_prefix(state, task, inside)
                 && let Some(snapshot) = slot_prefix(
                     self.loaded.device(),
                     &self.loaded,
@@ -967,12 +984,12 @@ impl CudaExecutor {
                         self.drafter.model_ref(),
                     ),
                     state,
-                    (slot, covered, SnapshotPositions::programs(state)),
+                    (slot, covered, SnapshotPositions::chunk(state, covered)),
                 )?
             {
                 snapshots.push(PendingSnapshot {
                     snapshot,
-                    coalesce_pin: task.publish_prefix,
+                    coalesce_pin: task.publish_prefix.is_some(),
                     session: state.session,
                 });
             }
@@ -1218,6 +1235,7 @@ impl CudaExecutor {
         outputs: &mut [Option<TaskOutput>],
         snapshots: &mut Vec<PendingSnapshot>,
     ) -> Result<()> {
+        let inside = self.snapshots_inside_chunk();
         let task = &tasks[index];
         let state = self
             .states
@@ -1244,7 +1262,7 @@ impl CudaExecutor {
             Some(worker) if wide => run_on_worker(state, worker, task, &self.loaded, draft).await?,
             _ => state.run(task, &self.loaded, draft).await?,
         };
-        let snapshot = match (reusable_prefix(state, task), state.home) {
+        let snapshot = match (reusable_prefix(state, task, inside), state.home) {
             (Some(covered), Some(slot)) => slot_prefix(
                 self.loaded.device(),
                 &self.loaded,
@@ -1254,7 +1272,7 @@ impl CudaExecutor {
                     self.drafter.model_ref(),
                 ),
                 state,
-                (slot, covered, SnapshotPositions::programs(state)),
+                (slot, covered, SnapshotPositions::chunk(state, covered)),
             )?,
             (Some(covered), None) => match export_draft_ring(
                 self.loaded.device(),
@@ -1282,7 +1300,7 @@ impl CudaExecutor {
         if let Some(snapshot) = snapshot {
             snapshots.push(PendingSnapshot {
                 snapshot,
-                coalesce_pin: task.publish_prefix,
+                coalesce_pin: task.publish_prefix.is_some(),
                 session: state.session,
             });
         }

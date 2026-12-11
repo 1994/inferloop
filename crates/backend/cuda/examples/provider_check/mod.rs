@@ -130,7 +130,7 @@ fn check_reset_replay(
         program,
         &[ExecutionTask {
             plain_greedy: false,
-            publish_prefix: false,
+            publish_prefix: None,
             request: RequestId::ONE,
             state,
             tokens: prompt.to_vec().into(),
@@ -151,7 +151,7 @@ fn prefill_tasks(prompt: &[u32], states: [StateId; 2]) -> Result<Vec<ExecutionTa
     Ok(vec![
         ExecutionTask {
             plain_greedy: false,
-            publish_prefix: false,
+            publish_prefix: None,
             request: RequestId::ONE,
             state: states[0],
             tokens: prompt.to_vec().into(),
@@ -161,7 +161,7 @@ fn prefill_tasks(prompt: &[u32], states: [StateId; 2]) -> Result<Vec<ExecutionTa
         },
         ExecutionTask {
             plain_greedy: false,
-            publish_prefix: false,
+            publish_prefix: None,
             request: RequestId::new(2)?,
             state: states[1],
             tokens: ExecutionInput::Prefill {
@@ -198,7 +198,7 @@ fn generate(
                 program,
                 &[ExecutionTask {
                     plain_greedy: false,
-                    publish_prefix: false,
+                    publish_prefix: None,
                     request: RequestId::new(index as u64 + 1)?,
                     state: states[index],
                     tokens: ExecutionInput::Decode {

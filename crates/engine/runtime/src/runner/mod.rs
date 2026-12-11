@@ -214,6 +214,7 @@ pub struct ThreadedBackend<B: BackendProvider> {
     multimodal: Multimodal,
     image_preprocessing: Option<Arc<dyn infer_spi::ImagePreprocessing>>,
     recompute: bool,
+    prefix_cut: crate::PrefixCut,
     /// The backend's feature declarations, by [`BackendFeature::index`].
     features: [FeatureSupport; BackendFeature::ALL.len()],
     checkpoint: bool,
@@ -361,6 +362,7 @@ where
             },
             image_preprocessing: backend.image_preprocessing(),
             recompute: backend.supports_recompute_preemption(),
+            prefix_cut: crate::PrefixCut::from_backend(backend.snapshots_inside_chunk()),
             features: BackendFeature::ALL.map(|feature| backend.feature(feature)),
             checkpoint: backend.supports_control_checkpoint(),
             jobs,

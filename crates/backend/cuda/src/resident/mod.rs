@@ -67,8 +67,8 @@ pub use arena::ActivationArena;
 pub use narrow_kv::NarrowElement;
 pub use program::{DeviceProgram, FusionWeights, ProgramWeights};
 pub(crate) use program::{
-    MediaRows, ProgramGeometry, SharedPagedKv, attention_states, sparse_index_states,
-    spec_state_bytes,
+    MediaRows, ProgramGeometry, SharedPagedKv, attention_states, positional_states,
+    sparse_index_states, spec_state_bytes,
 };
 pub use prompt_scratch::Registry as PromptScratchRegistry;
 pub(crate) use validation::require_kernel_geometry;

@@ -51,10 +51,11 @@ fn chunk(
     tokens: ExecutionInput,
     publish_prefix: bool,
 ) -> Result<Vec<f32>> {
+    let end = tokens.len();
     backend.prepare_execution()?;
     let result = block_on(backend.execute(&[ExecutionTask {
         plain_greedy: false,
-        publish_prefix,
+        publish_prefix: publish_prefix.then_some(end),
         request: RequestId::ONE,
         state,
         tokens,

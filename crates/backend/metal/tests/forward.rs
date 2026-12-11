@@ -166,7 +166,7 @@ fn complete_task(
         &step,
         vec![ExecutionTask {
             plain_greedy,
-            publish_prefix: false,
+            publish_prefix: None,
             request: RequestId::ONE,
             state: StateId::ONE,
             tokens: input,

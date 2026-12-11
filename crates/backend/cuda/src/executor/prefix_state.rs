@@ -6,6 +6,7 @@ use crate::{
     resident::{
         DeviceProgram, SharedPagedKv, attention_states,
         narrow_kv::{KvLayout, KvState, NarrowCaches, NarrowState},
+        positional_states,
         shaped::{Shaped, StateTensor},
         slot_batch::SlotPool,
         sparse_index_states,
@@ -58,8 +59,20 @@ impl ProgramSnapshot {
     ) -> impl Future<Output = Result<Self>> + Send + 'a {
         let live_states = program.states();
         let live_fp8 = program.fp8_states();
-        let position = program.position();
+        let live_position = program.position();
         async move {
+            // Rows before a position inside the forwarded history are that position's whole
+            // state only when every state is positional.
+            let position = if covered < live_position {
+                if !positional_states(graph) {
+                    return Err(Error::invariant(
+                        "prefix inside the forwarded history of non-positional state",
+                    ));
+                }
+                covered
+            } else {
+                live_position
+            };
             let kv = attention_states(graph);
             let sparse = sparse_index_states(graph);
             let mut states = BTreeMap::new();

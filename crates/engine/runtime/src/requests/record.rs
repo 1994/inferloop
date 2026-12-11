@@ -55,6 +55,9 @@ pub struct RequestRecord {
     /// stops there so the backend can keep the covered prefix.
     #[serde(default)]
     pub prefix_stop: Option<usize>,
+    /// How the backend keeps a snapshot at `prefix_stop`.
+    #[serde(default)]
+    pub prefix_cut: PrefixCut,
     pub context: TokenContext,
     pub generated: infer_ir::TokenBuffer,
     pub outputs: Vec<ModelOutput>,
@@ -76,6 +79,28 @@ pub struct RequestRecord {
     /// yet. Checkpoints are taken with no reservation pending, so a restored record never has it.
     #[serde(skip)]
     pub reservation_pending: bool,
+}
+
+/// Where a prompt chunk stands relative to the prefix snapshot the backend keeps at a boundary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrefixCut {
+    /// The snapshot is the state at the end of a chunk, so a chunk ends at the boundary.
+    #[default]
+    ChunkEnd,
+    /// The backend keeps the rows before the boundary from a chunk that runs through it.
+    InsideChunk,
+}
+
+impl PrefixCut {
+    /// The cut a backend supports, from `Backend::snapshots_inside_chunk`.
+    #[must_use]
+    pub const fn from_backend(inside: bool) -> Self {
+        if inside {
+            Self::InsideChunk
+        } else {
+            Self::ChunkEnd
+        }
+    }
 }
 
 /// Diagnostic facts about a request's ending that `FinishReason` does not hold.
@@ -119,18 +144,27 @@ impl RequestRecord {
     #[must_use]
     pub fn pending_prefix_stop(&self) -> Option<usize> {
         let coalesce = self.coalesce_stop.filter(|stop| self.prefill_done < *stop);
-        let explicit = self.prefix_stop.filter(|stop| self.prefill_done < *stop);
+        let explicit = self
+            .prefix_stop
+            .filter(|stop| self.prefix_cut == PrefixCut::ChunkEnd && self.prefill_done < *stop);
         match (coalesce, explicit) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
     }
-    /// Whether a prompt chunk of `count` tokens ends exactly at a pending prefix publish boundary.
+    /// The prefix publish boundary a prompt chunk of `count` tokens reaches: its end when that is
+    /// a pending boundary, else a prefix stop the chunk runs through when the backend snapshots
+    /// inside a chunk.
     #[must_use]
-    pub fn chunk_reaches_prefix_stop(&self, count: usize) -> bool {
-        self.prefill_done
-            .checked_add(count)
-            .is_some_and(|end| self.coalesce_stop == Some(end) || self.prefix_stop == Some(end))
+    pub fn chunk_prefix_publish(&self, count: usize) -> Option<usize> {
+        let end = self.prefill_done.checked_add(count)?;
+        if self.coalesce_stop == Some(end) || self.prefix_stop == Some(end) {
+            return Some(end);
+        }
+        self.prefix_stop.filter(|stop| {
+            self.prefix_cut == PrefixCut::InsideChunk
+                && (self.prefill_done + 1..=end).contains(stop)
+        })
     }
 }
 

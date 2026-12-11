@@ -361,6 +361,9 @@ impl BackendProvider for SelectedBackend {
     fn supports_recompute_preemption(&self) -> bool {
         forward!(self, supports_recompute_preemption)
     }
+    fn snapshots_inside_chunk(&self) -> bool {
+        forward!(self, snapshots_inside_chunk)
+    }
     fn feature(&self, feature: infer_spi::BackendFeature) -> infer_spi::FeatureSupport {
         forward!(self, feature, feature)
     }
