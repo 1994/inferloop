@@ -1,5 +1,6 @@
 //! Bind expert banks once; kernels read only the selected matrices.
 use super::floats;
+use super::weights::nvfp4_factor;
 use crate::constants::GIB;
 /// Bytes one expert part's read may stage.
 const EXPERT_STAGING: u64 = GIB as u64;
@@ -144,27 +145,10 @@ fn packed(
         DeviceWeight::Nvfp4Amax { .. } => {
             let mut factors = Vec::with_capacity(parts.len());
             for part in parts {
-                let DeviceWeight::Nvfp4Amax {
-                    amax, denominator, ..
-                } = part
-                else {
+                if !matches!(part, DeviceWeight::Nvfp4Amax { .. }) {
                     return Err(Error::invalid("mixed expert bank encodings"));
-                };
-                let amax_values = floats(package, amax)?;
-                let Some(&amax_val) = amax_values.first() else {
-                    return Err(Error::invalid("NVFP4 expert factor"));
-                };
-                let factor = match denominator {
-                    Some(den) => {
-                        let den_values = floats(package, den)?;
-                        let Some(&den_val) = den_values.first() else {
-                            return Err(Error::invalid("NVFP4 expert denominator"));
-                        };
-                        amax_val / den_val
-                    }
-                    None => amax_val,
-                };
-                factors.push(factor);
+                }
+                factors.push(nvfp4_factor(package, part)?);
             }
             Ok(ExpertStorage::Nvfp4 {
                 codes: runtime.upload(concatenated(

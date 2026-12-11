@@ -21,6 +21,7 @@ pub use providers::dflash2::{
 pub use providers::family::ModelFamily;
 pub use providers::gguf::GgufAdapters;
 pub use providers::mlx::MlxAdapters;
+pub use providers::qwen::omni::QwenOmniProvider;
 pub use providers::qwen::{QwenProvider, VisionConfig};
 pub use providers::registry::{ModelRegistry, default_registry};
 pub use providers::spec::{BackboneGeometry, ModelSpec, derive_decoder_state};
