@@ -156,6 +156,14 @@ pub enum Tap {
 
 这与 agentic 方案的原则一致：语义无状态（对话记录是唯一事实来源，任何一轮都能完整重算），实现有状态（KV 只是缓存）。语音请求的 prefix 条目同时包含 thinker 和 talker 两个阶段的状态，按条目整体淘汰。原因是 talker prefill 需要 thinker 第 24 层的 hidden，而 thinker 命中缓存时不会重新算出这些 hidden。只剩 thinker 状态的半个条目没有用处。所以 Extend 在流水线模型上同时预填 talker 的 user 段：talker prompt 只包含各轮 user 段加上本轮的 assistant 前导，system 和历史 assistant 回复都不进入 talker，因此 talker 的 prefix 只随 user 内容增长。
 
+#### OM2 实现要点
+
+- **身份键。** `MediaPlan` 在构造时生成与 prompt 等长的 `identity`：文本位置就是 token id；媒体位置是 `2^31 | (mix(种子, 段内偏移) & (2^31-1))`，种子由媒体项的 `content_digest` 导出。构造时拒绝 ≥ 2^31 的 token id，所以身份键不会与真实 token 混淆。runtime 的 prefix 查找、anchor、prefix flight，以及后端的 history 和快照键，对媒体请求一律使用 `identity`。媒体之前的文本前缀仍与纯文本请求共享。
+- **后端续算。** 媒体序列的 `history` 存身份键。`run_media` 可以从任意复用位置继续，只编码与未计算区间重叠的媒体项；`reusable_prefix` 不再排除媒体请求，分块快照和结束快照都按身份键发布。
+- **分段音频。** Whisper 的 log-mel 对整段取 `max - 8` 截断，STFT 边界帧也依赖整段，所以同一段话变长后，前面的特征会变，不能拿来复用。会话层因此把用户语音表示为分段音频：一个音频项（一个 span）由若干段组成，每段单独算 log-mel。除最后一段外，每段都是 800 帧（8 s），正好对齐编码塔的注意力窗口，token 数可以逐段相加。段 s 的身份种子是 `H(种子_{s-1}, 段摘要)`，话变长时前面各段的键不变。这就是“对话记录是唯一事实来源”的精确含义：重算时按同样方式分段，结果完全一致。chat completions 的 `input_audio` 只有一段。
+- **`Workload::Extend`。** 只做 prefill，完成时以 `FinishedState::PublishPrefix` 结束，发布到 prompt 末尾的快照，不读出也不采样。
+- **拆分。** OM2a：身份键、续算、带媒体的多轮复用。OM2b：分段音频和 `Workload::Extend`。
+
 ### 4.7 全双工会话接口
 
 omni 使用独立接口 `GET /v1/omni/sessions`（升级为 WebSocket）。一条连接就是一个会话，两个方向同时收发：
