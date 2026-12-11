@@ -66,7 +66,10 @@ fn keys_within_one_item_differ_by_offset() -> Result<()> {
     let plan = plan("sha256:aa")?;
     let keys = &plan.identity()[SPAN];
     for (index, key) in keys.iter().enumerate() {
-        assert!(!keys[index + 1..].contains(key), "repeated key at offset {index}");
+        assert!(
+            !keys[index + 1..].contains(key),
+            "repeated key at offset {index}"
+        );
     }
     Ok(())
 }

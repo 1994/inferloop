@@ -903,7 +903,7 @@ fn scatter_task_media(
             continue;
         };
         let seq_start = cu_seqlens[seq_idx] as usize;
-        for item in &plan.items {
+        for item in plan.items() {
             if item.modality != Modality::Image {
                 return Err(Error::unsupported(format!(
                     "encoder modality {:?} is not supported",

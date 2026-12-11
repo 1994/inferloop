@@ -81,7 +81,7 @@ impl LoadedTower {
 
     /// Stem frames and attention windows of every item of `plan`, in item order.
     fn items(&self, plan: &MediaPlan) -> Result<Vec<(usize, Vec<usize>)>> {
-        plan.items
+        plan.items()
             .iter()
             .map(|item| {
                 let (temporal, height, frames) = item.grid;

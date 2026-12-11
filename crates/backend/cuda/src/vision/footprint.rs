@@ -266,12 +266,12 @@ fn merger_peak(encoder: &ModalityEncoder, patches: usize, hidden: usize) -> Resu
 /// # Errors
 /// Rejects empty/overflowing grids or grid/encoder geometry mismatches.
 pub fn footprint(encoder: &ModalityEncoder, media: &MediaPlan) -> Result<u64> {
-    if media.items.is_empty() {
+    if media.items().is_empty() {
         return Err(Error::invalid("media plan has no items"));
     }
     let mut peak = 0_u64;
     let mut retained = 0_u64;
-    for item in &media.items {
+    for item in media.items() {
         peak = peak.max(one_item_peak(encoder, item.grid)?);
         match &item.pixels {
             MediaPixels::Image(image) => {

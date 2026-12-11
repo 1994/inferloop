@@ -64,16 +64,18 @@ fn repeated_media_reservations_do_not_accumulate_transient_bytes() -> infer_core
         .encoder();
     let patch_width = 3 * encoder.temporal_patch_size * encoder.patch_size * encoder.patch_size;
     let rows = GRID_SIDE * GRID_SIDE / (encoder.spatial_merge_size * encoder.spatial_merge_size);
-    let plan = MediaPlan {
-        modality: Modality::Image,
-        prompt: TokenBuffer::from(vec![0; rows]),
-        items: vec![MediaItem {
-            modality: Modality::Image,
-            pixels: vec![0.0; GRID_SIDE * GRID_SIDE * patch_width].into(),
-            grid: (1, GRID_SIDE, GRID_SIDE),
-            span: 0..rows,
-        }],
-    };
+    let plan = MediaPlan::from_items(
+        &TokenBuffer::from(vec![0; rows]),
+        [(
+            MediaItem {
+                modality: Modality::Image,
+                pixels: vec![0.0; GRID_SIDE * GRID_SIDE * patch_width].into(),
+                grid: (1, GRID_SIDE, GRID_SIDE),
+                span: 0..rows,
+            },
+            "image",
+        )],
+    )?;
     let budget = loaded.device().allocatable_memory_bytes()?;
     let mut executor = CudaExecutor::new_bounded(loaded, budget, 2)?;
     let initial = executor

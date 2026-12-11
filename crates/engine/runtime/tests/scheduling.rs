@@ -728,6 +728,8 @@ fn media_payload_remains_available_and_charged_when_prefill_is_replayed() -> Res
 
 #[test]
 fn a_media_prompt_looks_up_its_prefix_by_content_identity() -> Result<()> {
+    use std::sync::Arc;
+
     let backend = backend().multimodal().with_cached_prefix(4);
     let lookups = backend.prefix_lookups();
     let model = support::model(ModelId::ONE);
@@ -744,7 +746,7 @@ fn a_media_prompt_looks_up_its_prefix_by_content_identity() -> Result<()> {
     let tokens: Vec<u32> = (0..12_u32).map(|i| i % 5 + 1).collect();
     let item = MediaItem {
         modality: Modality::Audio,
-        pixels: std::sync::Arc::<[f32]>::from(vec![0.5; 8]).into(),
+        pixels: Arc::<[f32]>::from(vec![0.5; 8]).into(),
         grid: (1, 2, 4),
         span: 2..8,
     };

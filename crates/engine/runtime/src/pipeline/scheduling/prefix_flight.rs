@@ -332,8 +332,7 @@ impl PrefixFlights {
             let Some(leader) = requests.get(flight.leader) else {
                 continue;
             };
-            let common =
-                longest_common_pages(leader.prefix_key(), follower.prefix_key(), page);
+            let common = longest_common_pages(leader.prefix_key(), follower.prefix_key(), page);
             let overshoots_without_publish =
                 matches!(
                     leader.status,

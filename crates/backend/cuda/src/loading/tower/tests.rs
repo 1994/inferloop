@@ -70,18 +70,20 @@ fn the_audio_tower_matches_the_reference_rows() -> Result<(), Box<dyn StdError>>
         );
         assert!(feature_worst < 1e-3, "features max {feature_worst}");
         let rows = fp32.shape[0];
-        let plan = MediaPlan {
-            modality: Modality::Audio,
-            prompt: TokenBuffer::from(vec![0; rows]),
-            items: vec![MediaItem {
-                modality: Modality::Audio,
-                pixels: features.data.into(),
-                grid: (1, bins, frames),
-                span: 0..rows,
-            }],
-        };
+        let plan = MediaPlan::from_items(
+            &TokenBuffer::from(vec![0; rows]),
+            [(
+                MediaItem {
+                    modality: Modality::Audio,
+                    pixels: features.data.into(),
+                    grid: (1, bins, frames),
+                    span: 0..rows,
+                },
+                "clip",
+            )],
+        )?;
         let start = Instant::now();
-        let (got, bases) = tower.encode(&device, &plan)?;
+        let (got, bases) = tower.encode(&device, &plan, 0)?;
         let elapsed = start.elapsed();
         assert_eq!(bases, [0]);
         assert_eq!(got.len(), fp32.data.len(), "{}", path.display());
