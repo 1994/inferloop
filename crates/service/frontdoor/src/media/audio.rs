@@ -1,6 +1,6 @@
 //! Audio inputs: WAV clips decoded to mono samples, then log-mel features and expanded audio
 //! placeholders.
-use super::{MediaIngest, MediaRequest, read_url, source_digest};
+use super::{MediaIngest, MediaRequest, SOURCE_DIGEST_BYTES, read_url, source_digest};
 use crate::cpu::CpuContext;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, MediaId, Result};
@@ -60,7 +60,7 @@ impl MediaIngest {
 /// One media input per clip, identified by its source bytes and the extraction geometry.
 fn audio_inputs(
     prepared: &PreparedAudio,
-    sources: impl ExactSizeIterator<Item = [u8; 32]>,
+    sources: impl ExactSizeIterator<Item = [u8; SOURCE_DIGEST_BYTES]>,
     (rate, bins): (usize, usize),
 ) -> Result<Vec<MediaInput>> {
     if sources.len() != prepared.clips.len() || prepared.spans.len() != prepared.clips.len() {

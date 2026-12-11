@@ -173,13 +173,13 @@ fn read(package: &mut QuantizedPackage, name: &str) -> Result<Vec<f32>> {
     let bytes = package.read(&source, STAGING_BYTES)?;
     match source.dtype {
         TensorDtype::BF16 => Ok(bytes
-            .as_chunks::<2>()
+            .as_chunks::<{ size_of::<u16>() }>()
             .0
             .iter()
             .map(|pair| bf16::from_bits(u16::from_le_bytes(*pair)).to_f32())
             .collect()),
         TensorDtype::F32 => Ok(bytes
-            .as_chunks::<4>()
+            .as_chunks::<{ size_of::<f32>() }>()
             .0
             .iter()
             .map(|quad| f32::from_le_bytes(*quad))
