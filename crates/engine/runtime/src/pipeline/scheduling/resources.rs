@@ -48,7 +48,6 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             record.prefix_attempted && record.prefix_retry_epoch == self.prefix_publish_epoch;
         if record.prefill_done != record.cached_tokens
             || already_tried
-            || record.media.is_some()
             || self.preemption_focus.is_some_and(|focus| focus != id)
         {
             return Ok(());
@@ -74,7 +73,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             .backend
             .begin_resource(infer_spi::ResourceCommand::Prefix {
                 state,
-                tokens: record.context.prompt.clone(),
+                tokens: record.prefix_key().clone(),
                 maximum: record
                     .context
                     .len()

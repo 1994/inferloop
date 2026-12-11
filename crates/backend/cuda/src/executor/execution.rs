@@ -42,8 +42,7 @@ const MAX_SEGMENTS_PER_PROMPT: usize = 4;
 /// Only a logits-readout generation that consumed prefill tokens qualifies, at the regular
 /// cadence or at the request's prefix boundary, and always on whole KV blocks.
 fn reusable_prefix(state: &Sequence, task: &ExecutionTask) -> Option<usize> {
-    if task.media.is_some()
-        || state.poisoned
+    if state.poisoned
         || state.readout != OutputReadout::Logits
         || !matches!(
             task.tokens,
@@ -58,6 +57,15 @@ fn reusable_prefix(state: &Sequence, task: &ExecutionTask) -> Option<usize> {
         && covered.is_multiple_of(KV_BLOCK_TOKENS)
         && (task.publish_prefix || covered.is_multiple_of(prefix::PREFIX_GRANULARITY)))
     .then_some(covered)
+}
+
+/// Upload media rows for one prompt. When every item already sits in a reused prefix there are
+/// none, and one zero row stands in so the prompt still owns a buffer it never reads.
+fn upload_rows(loaded: &LoadedModel, mut rows: Vec<f32>) -> Result<Allocation<f32>> {
+    if rows.is_empty() {
+        rows.resize(loaded.model().hidden_size, 0.0);
+    }
+    Ok(loaded.device().runtime().upload(rows)?)
 }
 
 /// Result of exporting a sequence's optional `DFlash2` context ring before async prefix capture.
@@ -2040,7 +2048,7 @@ impl Sequence {
                 "multimodal full-hidden readout is not supported",
             ));
         }
-        let prompt_len = plan.prompt.len();
+        let prompt_len = plan.prompt().len();
         if tokens.is_empty()
             || self
                 .history
@@ -2050,15 +2058,15 @@ impl Sequence {
         {
             return Err(Error::invalid("media prefill token range"));
         }
-        if self.history.is_empty() && self.media.is_none() {
+        if self.media.is_none() {
             self.prepare_media(plan, loaded).await?;
         }
         // On error, keep the source with the sequence until the submission fences or is isolated.
         let media = self
             .media
             .as_ref()
-            .ok_or_else(|| Error::invalid("media prefill did not start at position zero"))?;
-        if media.bases.len() != plan.items.len() {
+            .ok_or_else(|| Error::invariant("media prefill has no prepared media"))?;
+        if media.bases.len() != plan.items().len() {
             return Err(Error::invariant("cached media does not match its plan"));
         }
         let width = self.program.prefill_width();
@@ -2069,7 +2077,7 @@ impl Sequence {
         }
         let hidden = loaded.model().hidden_size;
         tracing::debug!(target: "infer::executor", prompt_len, tokens = tokens.len(), width,
-            bases = ?media.bases, spans = ?plan.items.iter().map(|item| item.span.clone()).collect::<Vec<_>>(),
+            bases = ?media.bases, spans = ?plan.items().iter().map(|item| item.span.clone()).collect::<Vec<_>>(),
             "running CUDA media prefill");
         let mut offset = 0usize;
         let mut logits = Vec::new();
@@ -2079,7 +2087,7 @@ impl Sequence {
             let chunk = &tokens[offset..offset + count];
             let last = self.history.len() + offset + count == prompt_len;
             let mut rows = Vec::new();
-            for (index, item) in plan.items.iter().enumerate() {
+            for (index, item) in plan.items().iter().enumerate() {
                 let start = item.span.start.max(position);
                 let stop = item.span.end.min(position + count);
                 for token in start..stop {
@@ -2125,27 +2133,39 @@ impl Sequence {
             self.media_prompt_len = prompt_len;
             self.media = None;
         }
-        task.tokens.commit(&mut self.history)?;
+        // A media sequence's history holds the prompt's identity keys, so its snapshots never
+        // match a prompt whose media content differs.
+        let start = self.history.len();
+        let keys = plan
+            .identity()
+            .get(start..start + tokens.len())
+            .ok_or_else(|| Error::invariant("media identity is shorter than its prompt"))?;
+        self.history.extend_from_slice(keys);
         Ok(self.output(readout, None, logits))
     }
 
     async fn prepare_media(&mut self, plan: &MediaPlan, loaded: &LoadedModel) -> Result<()> {
-        if let Some(tower) = loaded.tower(&plan.modality) {
+        if let Some(tower) = loaded.tower(plan.modality()) {
             return self.prepare_tower_media(plan, loaded, tower);
         }
         let tower = loaded
             .vision()
             .ok_or_else(|| Error::unsupported("model has no bound vision encoder"))?;
         let layout = media_plan_layout(plan, loaded.imported())?;
-        if layout.spans.len() != plan.items.len() {
+        if layout.spans.len() != plan.items().len() {
             return Err(Error::invalid("media layout does not cover every item"));
         }
         let hidden = loaded.model().hidden_size;
         let levels = loaded.graph().media_features();
         let mut data = Vec::new();
         let mut features = vec![Vec::new(); levels];
-        let mut bases = Vec::with_capacity(plan.items.len());
-        for image in &plan.items {
+        let mut bases = Vec::with_capacity(plan.items().len());
+        let from = self.history.len();
+        for image in plan.items() {
+            bases.push(data.len() / hidden);
+            if image.span.end <= from {
+                continue;
+            }
             let encoded = match &image.pixels {
                 MediaPixels::Patches(pixels) => {
                     tower.encode_pixels(loaded.device(), image.grid, pixels)?
@@ -2171,7 +2191,6 @@ impl Sequence {
                     "vision deepstack features do not match the text graph",
                 ));
             }
-            bases.push(data.len() / hidden);
             data.extend(encoded.embeddings);
             for (level, rows) in features.iter_mut().zip(encoded.features) {
                 level.extend(rows);
@@ -2181,11 +2200,11 @@ impl Sequence {
         tracing::debug!(target: "infer::executor", rows, bases = ?bases,
             spans = ?layout.spans, positions = layout.positions.as_ref().map(Vec::len),
             "prepared CUDA media embeddings");
-        let tensor = loaded.device().runtime().upload(data)?;
+        let tensor = upload_rows(loaded, data)?;
         let features = if levels == 0 {
             None
         } else {
-            Some(loaded.device().runtime().upload(features.concat())?)
+            Some(upload_rows(loaded, features.concat())?)
         };
         self.media = Some(CachedMedia {
             tensor,
@@ -2205,21 +2224,21 @@ impl Sequence {
         tower: &LoadedTower,
     ) -> Result<()> {
         let layout = media_plan_layout(plan, loaded.imported())?;
-        if layout.spans.len() != plan.items.len() {
+        if layout.spans.len() != plan.items().len() {
             return Err(Error::invalid("media layout does not cover every item"));
         }
-        let (rows, bases) = tower.encode(loaded.device(), plan)?;
+        let (rows, bases) = tower.encode(loaded.device(), plan, self.history.len())?;
         let hidden = loaded.model().hidden_size;
         let count = rows.len() / hidden;
         let levels = loaded.graph().media_features();
-        tracing::debug!(target: "infer::executor", modality = ?plan.modality, rows = count,
+        tracing::debug!(target: "infer::executor", modality = ?plan.modality(), rows = count,
             bases = ?bases, "prepared CUDA tower media embeddings");
-        let runtime = loaded.device().runtime();
-        let tensor = runtime.upload(rows)?;
+        let tensor = upload_rows(loaded, rows)?;
         let features = if levels == 0 {
             None
         } else {
-            Some(runtime.zeros(levels * count * hidden)?)
+            // One row at least, matching the stand-in row `upload_rows` keeps.
+            Some(loaded.device().runtime().zeros(levels * count.max(1) * hidden)?)
         };
         self.media = Some(CachedMedia {
             tensor,

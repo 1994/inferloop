@@ -152,6 +152,8 @@ pub struct ProtocolBackend {
     /// Grow `cached_prefix` whenever a submitted chunk sets `publish_prefix`.
     promote_published_prefixes: bool,
     attached_prefixes: Arc<Mutex<Vec<usize>>>,
+    /// Keys of every prefix lookup, in order.
+    prefix_lookups: Arc<Mutex<Vec<Vec<u32>>>>,
     host_sampling_draft_depth: usize,
     media_prefill: bool,
     multimodal: bool,
@@ -194,6 +196,11 @@ impl ProtocolBackend {
     #[must_use]
     pub fn attached_prefixes(&self) -> Arc<Mutex<Vec<usize>>> {
         self.attached_prefixes.clone()
+    }
+    /// Keys of every prefix lookup, in order.
+    #[must_use]
+    pub fn prefix_lookups(&self) -> Arc<Mutex<Vec<Vec<u32>>>> {
+        self.prefix_lookups.clone()
     }
     /// Sequences currently reserved.
     #[must_use]
@@ -277,6 +284,7 @@ impl ProtocolBackend {
             cached_prefix: 0,
             promote_published_prefixes: false,
             attached_prefixes: Arc::new(Mutex::new(Vec::new())),
+            prefix_lookups: Arc::new(Mutex::new(Vec::new())),
             host_sampling_draft_depth: 0,
             media_prefill: true,
             multimodal: false,
@@ -513,6 +521,10 @@ impl BackendProvider for ProtocolBackend {
         self.cached_prefix.min(maximum).min(tokens.len())
     }
     fn reuse_prefix(&mut self, state: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
+        self.prefix_lookups
+            .lock()
+            .map_err(|_| Error::invariant("prefix lookup log poisoned"))?
+            .push(tokens.to_vec());
         let attached = self.reusable_prefix(tokens, maximum);
         let entry = self
             .states

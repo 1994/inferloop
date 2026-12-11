@@ -95,6 +95,14 @@ pub struct Termination {
 }
 
 impl RequestRecord {
+    /// The prompt's prefix-cache key: a media prompt's identity, whose media positions carry
+    /// content keys, or the prompt tokens themselves.
+    #[must_use]
+    pub fn prefix_key(&self) -> &infer_ir::TokenBuffer {
+        self.media
+            .as_ref()
+            .map_or(&self.context.prompt, |media| media.identity())
+    }
     /// Where the next prompt chunk must stop: the prefix stop while it is still ahead, then the
     /// end of the prompt, then the end of the context.
     #[must_use]

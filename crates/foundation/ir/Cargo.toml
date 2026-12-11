@@ -41,6 +41,10 @@ path = "tests/position.rs"
 name = "tokens"
 path = "tests/tokens.rs"
 
+[[test]]
+name = "media_identity"
+path = "tests/media_identity.rs"
+
 [lints]
 workspace = true
 

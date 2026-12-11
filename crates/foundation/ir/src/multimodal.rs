@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+mod identity;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Modality {
     Text,
@@ -96,92 +98,93 @@ impl MediaInput {
 /// `prompt` is the expanded token stream the backend executes; items carry either prepared patches
 /// or decoded image data and its transform, not model topology. Keeping the whole prompt lets a
 /// chunked scheduler replay media chunks without re-tokenizing or re-preprocessing.
+///
+/// `identity` is the prompt's prefix-cache key: text positions keep their token ids and every
+/// media position carries a key derived from its item's content digest, so two prompts share a
+/// prefix only where their tokens and their media content agree.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaPlan {
-    pub modality: Modality,
-    pub prompt: TokenBuffer,
-    pub items: Vec<MediaItem>,
+    modality: Modality,
+    prompt: TokenBuffer,
+    items: Vec<MediaItem>,
+    identity: TokenBuffer,
 }
 impl MediaPlan {
     /// Validate the media descriptors and retain their prepared payloads.
     /// # Errors
-    /// Rejects missing payloads, mixed modalities, empty/inverted/overlapping spans, out-of-range
-    /// spans, empty grids and empty pixel buffers.
+    /// Rejects missing payloads plus everything [`Self::from_items`] rejects.
     pub fn from_sequence(prompt: &TokenBuffer, media: &[MediaInput]) -> Result<Option<Self>> {
         if media.is_empty() {
             return Ok(None);
         }
-        if prompt.is_empty() {
-            return Err(Error::invalid("media prompt has no tokens"));
-        }
-        let first = media
-            .first()
-            .ok_or_else(|| Error::invalid("media prompt is empty"))?
-            .modality
-            .clone();
-        if first == Modality::Text {
-            return Err(Error::invalid("media input cannot use the text modality"));
-        }
         let mut items = Vec::with_capacity(media.len());
-        let mut previous_end = 0usize;
         for input in media {
-            if input.modality != first {
-                return Err(Error::unsupported(
-                    "mixed image and video in one prompt is not supported",
-                ));
-            }
             let item = input
                 .item
                 .clone()
                 .ok_or_else(|| Error::invalid("media input has no prepared payload"))?;
-            if item.modality != first {
+            if item.modality != input.modality {
                 return Err(Error::invalid(
                     "media payload modality differs from its input",
                 ));
             }
-            if item.span.is_empty()
-                || item.span.start < previous_end
-                || item.span.end > prompt.len()
-            {
-                return Err(Error::invalid(
-                    "media spans must be ordered, disjoint and inside the prompt",
-                ));
-            }
-            let (temporal, height, width) = item.grid;
-            if temporal == 0
-                || height == 0
-                || width == 0
-                || temporal
-                    .checked_mul(height)
-                    .and_then(|n| n.checked_mul(width))
-                    .is_none_or(|patches| patches == 0)
-            {
-                return Err(Error::invalid("media patch grid is empty or overflows"));
-            }
-            match &item.pixels {
-                MediaPixels::Patches(pixels) if pixels.is_empty() => {
-                    return Err(Error::invalid("media pixel payload is empty"));
-                }
-                MediaPixels::Image(image)
-                    if first != Modality::Image || image.transform().grid() != item.grid =>
-                {
-                    return Err(Error::invalid("raw image grid or modality mismatch"));
-                }
-                MediaPixels::EncodedImage(image)
-                    if first != Modality::Image || image.transform().grid() != item.grid =>
-                {
-                    return Err(Error::invalid("compressed image grid or modality mismatch"));
-                }
-                MediaPixels::Patches(_) | MediaPixels::Image(_) | MediaPixels::EncodedImage(_) => {}
-            }
-            previous_end = item.span.end;
-            items.push(item);
+            items.push((item, input.content_digest.as_str()));
         }
-        Ok(Some(Self {
-            modality: first,
+        Self::from_items(prompt, items).map(Some)
+    }
+    /// Build a plan from prepared items, each paired with its opaque content digest.
+    /// # Errors
+    /// Rejects an empty prompt or item list, prompt tokens that collide with media keys, the text
+    /// modality, mixed modalities, empty/inverted/overlapping spans, out-of-range spans, empty
+    /// grids and empty pixel buffers.
+    pub fn from_items<'a>(
+        prompt: &TokenBuffer,
+        items: impl IntoIterator<Item = (MediaItem, &'a str)>,
+    ) -> Result<Self> {
+        if prompt.is_empty() {
+            return Err(Error::invalid("media prompt has no tokens"));
+        }
+        let mut identity = identity::text_keys(prompt)?;
+        let mut validated = Vec::new();
+        let mut previous_end = 0usize;
+        for (item, digest) in items {
+            let first = validated
+                .first()
+                .map_or(&item.modality, |first: &MediaItem| &first.modality);
+            validate_item(&item, first, previous_end, prompt.len())?;
+            identity::fill_media(&mut identity[item.span.clone()], digest);
+            previous_end = item.span.end;
+            validated.push(item);
+        }
+        let modality = validated
+            .first()
+            .ok_or_else(|| Error::invalid("media prompt is empty"))?
+            .modality
+            .clone();
+        Ok(Self {
+            modality,
             prompt: prompt.clone(),
-            items,
-        }))
+            items: validated,
+            identity: identity.into(),
+        })
+    }
+    #[must_use]
+    pub const fn modality(&self) -> &Modality {
+        &self.modality
+    }
+    /// The expanded token stream the backend executes.
+    #[must_use]
+    pub const fn prompt(&self) -> &TokenBuffer {
+        &self.prompt
+    }
+    #[must_use]
+    pub fn items(&self) -> &[MediaItem] {
+        &self.items
+    }
+    /// The prompt's prefix-cache key, one entry per prompt token.
+    #[must_use]
+    pub const fn identity(&self) -> &TokenBuffer {
+        &self.identity
     }
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -201,6 +204,51 @@ impl MediaPlan {
                     .map(|item| item.pixels.retained_bytes())
                     .fold(0usize, usize::saturating_add),
             )
+    }
+}
+/// Check one item against the plan's modality, the previous span end and the prompt length.
+fn validate_item(
+    item: &MediaItem,
+    modality: &Modality,
+    previous_end: usize,
+    prompt_len: usize,
+) -> Result<()> {
+    if *modality == Modality::Text {
+        return Err(Error::invalid("media input cannot use the text modality"));
+    }
+    if item.modality != *modality {
+        return Err(Error::unsupported(
+            "mixed media modalities in one prompt are not supported",
+        ));
+    }
+    if item.span.is_empty() || item.span.start < previous_end || item.span.end > prompt_len {
+        return Err(Error::invalid(
+            "media spans must be ordered, disjoint and inside the prompt",
+        ));
+    }
+    let (temporal, height, width) = item.grid;
+    if temporal
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(width))
+        .is_none_or(|patches| patches == 0)
+    {
+        return Err(Error::invalid("media patch grid is empty or overflows"));
+    }
+    match &item.pixels {
+        MediaPixels::Patches(pixels) if pixels.is_empty() => {
+            Err(Error::invalid("media pixel payload is empty"))
+        }
+        MediaPixels::Image(image)
+            if *modality != Modality::Image || image.transform().grid() != item.grid =>
+        {
+            Err(Error::invalid("raw image grid or modality mismatch"))
+        }
+        MediaPixels::EncodedImage(image)
+            if *modality != Modality::Image || image.transform().grid() != item.grid =>
+        {
+            Err(Error::invalid("compressed image grid or modality mismatch"))
+        }
+        MediaPixels::Patches(_) | MediaPixels::Image(_) | MediaPixels::EncodedImage(_) => Ok(()),
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

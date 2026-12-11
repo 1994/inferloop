@@ -333,7 +333,7 @@ impl PrefixFlights {
                 continue;
             };
             let common =
-                longest_common_pages(&leader.context.prompt, &follower.context.prompt, page);
+                longest_common_pages(leader.prefix_key(), follower.prefix_key(), page);
             let overshoots_without_publish =
                 matches!(
                     leader.status,

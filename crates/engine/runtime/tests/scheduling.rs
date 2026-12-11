@@ -704,7 +704,7 @@ fn media_payload_remains_available_and_charged_when_prefill_is_replayed() -> Res
     assert_eq!(replaying.preemptions, 1);
     assert_eq!(replaying.prefill_done, 0);
     assert_eq!(
-        replaying.media.as_ref().unwrap().items[0]
+        replaying.media.as_ref().unwrap().items()[0]
             .pixels
             .patches()
             .unwrap(),
@@ -723,6 +723,57 @@ fn media_payload_remains_available_and_charged_when_prefill_is_replayed() -> Res
             .measurement
             .successful
     );
+    Ok(())
+}
+
+#[test]
+fn a_media_prompt_looks_up_its_prefix_by_content_identity() -> Result<()> {
+    let backend = backend().multimodal().with_cached_prefix(4);
+    let lookups = backend.prefix_lookups();
+    let model = support::model(ModelId::ONE);
+    let mut engine = Engine::new(
+        backend,
+        model,
+        PrecisionPlan::f32(),
+        &registry(),
+        RuntimeConfig {
+            block_size: 4,
+            ..Default::default()
+        },
+    )?;
+    let tokens: Vec<u32> = (0..12_u32).map(|i| i % 5 + 1).collect();
+    let item = MediaItem {
+        modality: Modality::Audio,
+        pixels: std::sync::Arc::<[f32]>::from(vec![0.5; 8]).into(),
+        grid: (1, 2, 4),
+        span: 2..8,
+    };
+    let mut req = request(7, 4);
+    req.input = RequestInput::Sequence {
+        tokens: tokens.clone().into(),
+        media: vec![MediaInput {
+            id: MediaId::ONE,
+            modality: Modality::Audio,
+            content_digest: "sha256:clip".into(),
+            item: Some(item.clone()),
+        }],
+    };
+    engine.submit(req)?;
+    finish(&mut engine, 1);
+    let expected = MediaPlan::from_items(&tokens.clone().into(), [(item, "sha256:clip")])?;
+    let seen = lookups.lock().map_err(|_| Error::invariant("lookup log"))?;
+    assert_eq!(
+        seen.first().map(Vec::as_slice),
+        Some(&expected.identity()[..]),
+        "a media prompt must look up its prefix by token and media identity"
+    );
+    assert_ne!(expected.identity()[2..8], tokens[2..8]);
+    let cached = engine
+        .request(RequestId::new(7).unwrap())?
+        .completed
+        .as_ref()
+        .map(|done| done.measurement.cached_tokens);
+    assert_eq!(cached, Some(4));
     Ok(())
 }
 

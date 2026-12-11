@@ -232,8 +232,8 @@ pub fn media_layout(
 /// # Errors
 /// Rejects invalid spans, placeholders, or media geometry.
 pub fn media_plan_layout(plan: &MediaPlan, imported: &ImportedModel) -> Result<MediaLayout> {
-    let grids = plan.items.iter().map(|item| (&item.span, item.grid));
-    media_layout_from_grids(&plan.prompt, grids, imported, &plan.modality)
+    let grids = plan.items().iter().map(|item| (&item.span, item.grid));
+    media_layout_from_grids(&plan.prompt(), grids, imported, &plan.modality())
 }
 
 fn media_layout_from_grids<'a, I>(
