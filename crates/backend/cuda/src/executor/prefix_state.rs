@@ -20,6 +20,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::mem::forget;
 
+/// The position a snapshot of `covered` rows records: the program's own, or `covered` when that is
+/// inside the forwarded history, where the rows before it are its whole state only when every
+/// state is positional.
+fn snapshot_position(graph: &DataflowGraph, covered: usize, live: usize) -> Result<usize> {
+    if covered >= live {
+        Ok(live)
+    } else if positional_states(graph) {
+        Ok(covered)
+    } else {
+        Err(Error::invariant(
+            "prefix inside the forwarded history of non-positional state",
+        ))
+    }
+}
+
 /// Unquantized state by id, as a program holds it.
 type States = BTreeMap<TensorId, Vec<StateTensor>>;
 
@@ -61,18 +76,7 @@ impl ProgramSnapshot {
         let live_fp8 = program.fp8_states();
         let live_position = program.position();
         async move {
-            // Rows before a position inside the forwarded history are that position's whole
-            // state only when every state is positional.
-            let position = if covered < live_position {
-                if !positional_states(graph) {
-                    return Err(Error::invariant(
-                        "prefix inside the forwarded history of non-positional state",
-                    ));
-                }
-                covered
-            } else {
-                live_position
-            };
+            let position = snapshot_position(graph, covered, live_position)?;
             let kv = attention_states(graph);
             let sparse = sparse_index_states(graph);
             let mut states = BTreeMap::new();
