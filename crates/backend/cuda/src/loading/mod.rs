@@ -36,8 +36,10 @@ use crate::vision::program::patch_embed_device_pixels;
 use crate::vision::program::patch_embed_device_positions;
 use infer_model_input::vision::position_taps;
 pub use kv_scales::load as load_kv_scales;
+pub use tower::LoadedTower;
 mod bindings;
 mod budget;
+mod tower;
 pub(crate) use budget::PooledServingQuote;
 pub(crate) use budget::kv_block_bytes;
 mod experts;
@@ -184,6 +186,8 @@ pub struct LoadedModel {
     /// Host-mapped Engram/PLE table and pinned uploader, present for Qwen4 models with PLE.
     ple: Option<Mutex<PleUploader>>,
     vision: Option<LoadedVision>,
+    /// Graph-described encoder towers, one per modality that declares one.
+    towers: Vec<LoadedTower>,
     imported: infer_spi::ImportedModel,
     mtp_depth: usize,
     /// Whether the prompt graph width was chosen automatically at load time.
@@ -527,6 +531,7 @@ impl LoadedModel {
         )?;
         let requirements = package.imported.requirements.clone();
         let vision = bind_vision_phase(&device, &mut package, options.vision)?;
+        let towers = bind_towers_phase(&device, &mut package, options.vision)?;
         let imported = package.imported.clone();
         let ple = match (&package.imported.model.ple, package.ple_table.take()) {
             (Some(spec), Some(table)) => {
@@ -560,6 +565,7 @@ impl LoadedModel {
             encoder: None,
             ple,
             vision,
+            towers,
             imported,
             mtp_depth: options.mtp_depth,
             automatic_prefill,
@@ -615,6 +621,7 @@ impl LoadedModel {
             encoder: Some(encoder),
             ple: None,
             vision: None,
+            towers: Vec::new(),
             imported,
             mtp_depth: 0,
             automatic_prefill: false,
@@ -761,6 +768,35 @@ impl LoadedModel {
     #[must_use]
     pub const fn vision(&self) -> Option<&LoadedVision> {
         self.vision.as_ref()
+    }
+    /// Request-owned device bytes of encoding `media`: the encoder's transient peak and the rows
+    /// the request retains, plus the zero media features a tower-encoded modality stages for a
+    /// graph that adds them.
+    /// # Errors
+    /// Rejects media that disagree with the bound encoder, and overflow.
+    pub fn media_footprint(&self, media: &infer_ir::MediaPlan) -> Result<u64> {
+        if let Some(tower) = self.tower(&media.modality) {
+            let features = media
+                .media_tokens()
+                .checked_mul(self.graph.media_features())
+                .and_then(|rows| rows.checked_mul(self.model.hidden_size * size_of::<f32>()))
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .ok_or_else(|| Error::invalid("media feature footprint overflow"))?;
+            return tower
+                .footprint(media)?
+                .checked_add(features)
+                .ok_or_else(|| Error::invalid("media footprint overflow"));
+        }
+        self.vision
+            .as_ref()
+            .map_or(Ok(0), |vision| vision.footprint(media))
+    }
+    /// Bound encoder tower of `modality`, if the family declares one.
+    #[must_use]
+    pub fn tower(&self, modality: &infer_ir::Modality) -> Option<&LoadedTower> {
+        self.towers
+            .iter()
+            .find(|tower| tower.modality() == modality)
     }
     /// Device capabilities this model's provider declared as required.
     #[must_use]
@@ -1268,6 +1304,26 @@ fn bind_vision_phase(
     let vision = bind_vision(device, package, true, &phase)?;
     phase.finish();
     Ok(vision)
+}
+
+/// Bind the declared encoder towers in one phase, unless the service is text only.
+fn bind_towers_phase(
+    device: &CudaDevice,
+    package: &mut QuantizedPackage,
+    enabled: bool,
+) -> Result<Vec<LoadedTower>> {
+    let declared = package
+        .imported
+        .modalities
+        .iter()
+        .any(|plan| plan.tower.is_some());
+    if !enabled || !declared {
+        return Ok(Vec::new());
+    }
+    let phase = phase::Phase::start("towers", "binding the encoder towers");
+    let towers = LoadedTower::bind_all(device, package).map_err(|e| phase.fail(&e))?;
+    phase.finish();
+    Ok(towers)
 }
 
 /// The vision tower, unless the service is text only.

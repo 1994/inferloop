@@ -1794,8 +1794,8 @@ impl DeviceProgram {
     /// Ingest one prompt chunk whose media lanes carry precomputed embeddings.
     ///
     /// Row copies and the replay share the device stream, so the chunk runs once instead of one
-    /// decode step per media token. The wide prompt graph is used deliberately: the narrow graph
-    /// would split media chunks at its own fixed width.
+    /// decode step per media token. Chunks are cut at the widest graph's width and each replays
+    /// on the narrowest graph that holds it.
     pub(crate) fn prefill_media_chunk(
         &mut self,
         tokens: &[u32],
@@ -1864,9 +1864,11 @@ impl DeviceProgram {
             overrides[lane] = true;
         }
         self.media.stage(&self.device, features, rows, hidden)?;
+        // The narrowest graph that holds the chunk: a fixed-width replay spends every row it
+        // does not need on masked work, as on the text path.
         let prompt = self
-            .prompts
-            .last_mut()
+            .prompt_index(tokens.len())
+            .and_then(|index| self.prompts.get_mut(index))
             .ok_or_else(|| Error::invariant("media prefill requires a prompt graph"))?;
         let output = prompt
             .run_media_async(

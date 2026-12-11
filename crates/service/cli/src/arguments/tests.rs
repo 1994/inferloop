@@ -207,27 +207,28 @@ fn multimodal_limits_are_parsed_and_all_zero_means_text_only() {
         "infer",
         "/models/example",
         "--limit-mm-per-prompt",
-        r#"{"image":2,"video":1}"#,
+        r#"{"image":2,"video":1,"audio":3}"#,
     ])
     .unwrap();
     assert_eq!(
         cli.limit_mm_per_prompt,
         Some(infer_model_input::MediaLimits {
             images: 2,
-            videos: 1
+            videos: 1,
+            audios: 3,
         })
     );
     let text_only = Cli::try_parse_from([
         "infer",
         "/models/example",
         "--limit-mm-per-prompt",
-        r#"{"image":0,"video":0}"#,
+        r#"{"image":0,"video":0,"audio":0}"#,
     ])
     .unwrap();
     assert!(text_only.limit_mm_per_prompt.unwrap().text_only());
     for invalid in [
-        r#"{"audio":1}"#,
-        r#"{"image":1,"video":1,"audio":0}"#,
+        r#"{"speech":1}"#,
+        r#"{"image":1,"video":1,"text":0}"#,
         r#"{"image":-1}"#,
         r#"{"image":"one"}"#,
         "{}",

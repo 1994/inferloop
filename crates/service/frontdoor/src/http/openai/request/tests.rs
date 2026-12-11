@@ -223,6 +223,39 @@ fn text_content_parts_are_joined_and_other_parts_are_refused() {
 }
 
 #[test]
+fn audio_parts_render_the_audio_placeholder_and_carry_a_wav_source() {
+    let inline = json!([{"role": "user", "content": [
+        {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+        {"type": "text", "text": "transcribe"}
+    ]}]);
+    let (messages, media) = chat(&inline, &json!({})).chat_messages().unwrap();
+    assert_eq!(
+        messages[0].content,
+        "<|audio_start|><|audio_pad|><|audio_end|>transcribe"
+    );
+    assert_eq!(media.len(), 1);
+    assert_eq!(media[0].modality, Modality::Audio);
+    assert_eq!(media[0].url, "data:audio/wav;base64,UklGRg==");
+    let linked = json!([{"role": "user", "content": [
+        {"type": "audio_url", "audio_url": {"url": "https://example.invalid/clip.wav"}}
+    ]}]);
+    let (_, media) = chat(&linked, &json!({})).chat_messages().unwrap();
+    assert_eq!(media[0].url, "https://example.invalid/clip.wav");
+    for refused in [
+        json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "mp3"}}),
+        json!({"type": "input_audio", "input_audio": {"data": "AAAA"}}),
+        json!({"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}),
+        json!({"type": "audio_url", "audio_url": {"url": "/etc/passwd"}}),
+    ] {
+        let messages = json!([{"role": "user", "content": [refused]}]);
+        assert!(
+            chat(&messages, &json!({})).chat_messages().is_err(),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
 fn completions_refuse_the_chat_only_tool_fields() {
     for extra in [
         json!({"tools": weather_tool()}),

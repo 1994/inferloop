@@ -261,6 +261,12 @@ where
             positions: None,
         });
     }
+    if let Ok(tower) = require_tower(imported, modality) {
+        let placeholder = *placeholders(imported, modality)?
+            .first()
+            .ok_or_else(|| Error::invalid("media modality declares no placeholder token"))?;
+        return audio_layout(tokens, grids, tower, placeholder);
+    }
     let encoder = require_encoder(imported, modality)?;
     let merge = encoder.spatial_merge_size;
     if merge == 0 {
@@ -841,5 +847,9 @@ pub fn place_visual_embeddings(
     Ok(placements)
 }
 
+mod audio;
 #[cfg(test)]
 mod tests;
+
+use audio::audio_layout;
+pub use audio::{PreparedAudio, PromptAudio, prepare_audio, require_tower};

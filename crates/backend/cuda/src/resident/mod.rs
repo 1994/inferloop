@@ -25,21 +25,7 @@ mod capture_state;
 mod dense_group;
 pub(crate) mod dflash2;
 pub(crate) mod encoder;
-#[cfg_attr(
-    not(all(test, feature = "cuda")),
-    expect(
-        dead_code,
-        reason = "the audio tower (omni plan OM1c) is the first production caller"
-    )
-)]
 pub(crate) mod encoder_graph;
-#[cfg_attr(
-    not(all(test, feature = "cuda")),
-    expect(
-        dead_code,
-        reason = "the audio tower (omni plan OM1c) is the first production caller"
-    )
-)]
 pub(crate) mod encoder_stem;
 #[cfg(test)]
 #[cfg(feature = "cuda")]

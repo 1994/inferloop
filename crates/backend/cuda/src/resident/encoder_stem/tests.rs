@@ -163,9 +163,8 @@ fn reference(features: &[f32], weights: &BTreeMap<String, Vec<f32>>) -> Vec<f64>
     rows
 }
 
-#[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
-fn a_chunked_stem_matches_the_scalar_reference() -> Result<()> {
+/// Run the stem with a scratch budget of `budget` elements and compare with the reference.
+fn check(budget: usize) -> Result<()> {
     let device = CudaDevice::new(0)?;
     let stem = stem();
     let weights = weights();
@@ -175,7 +174,13 @@ fn a_chunked_stem_matches_the_scalar_reference() -> Result<()> {
     let runtime = device.runtime();
     let out = runtime.zeros::<bf16>(rows * WIDTH).map_err(device_error)?;
     let mut workspace = StemWorkspace::default();
-    let written = program.run(&device, &mut workspace, (&features, FRAMES), out.operand())?;
+    let written = program.run_in_passes(
+        &device,
+        &mut workspace,
+        (&features, FRAMES),
+        out.operand(),
+        budget,
+    )?;
     runtime.synchronize().map_err(device_error)?;
     assert_eq!(written, rows);
     let got = runtime.read(&out).map_err(device_error)?;
@@ -188,4 +193,28 @@ fn a_chunked_stem_matches_the_scalar_reference() -> Result<()> {
         .fold(0.0f64, f64::max);
     assert!(worst < 2e-2, "worst {worst}");
     Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA hardware; run inside safe-run"]
+fn a_chunked_stem_matches_the_scalar_reference() -> Result<()> {
+    check(super::PASS_ELEMENTS)
+}
+
+#[test]
+#[ignore = "requires CUDA hardware; run inside safe-run"]
+fn a_last_pass_shorter_than_the_others_matches_the_scalar_reference() -> Result<()> {
+    // Three chunks in passes of two: the last pass holds only the padded chunk.
+    let device = CudaDevice::new(0)?;
+    let weights = weights();
+    let program = StemProgram::new(&device, &stem(), |slot, _| Ok(weights[slot].clone()))?;
+    let (per_map, _) = program.map_elements(CHUNK)?;
+    check(2 * per_map)
+}
+
+#[test]
+#[ignore = "requires CUDA hardware; run inside safe-run"]
+fn a_stem_split_into_one_chunk_passes_matches_the_scalar_reference() -> Result<()> {
+    // A one-element budget forces one chunk per pass, so the padded chunk is a pass of its own.
+    check(1)
 }

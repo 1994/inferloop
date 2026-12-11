@@ -50,10 +50,7 @@ impl CudaExecutor {
         // Media prefill bypasses slot/home programs and additionally retains encoded rows plus
         // the bounded encoder transient peak; price the same allowance reserve_media charges.
         let private = true;
-        let encoded = self
-            .loaded
-            .vision()
-            .map_or(Ok(0), |vision| vision.footprint(media))?;
+        let encoded = self.loaded.media_footprint(media)?;
         self.reservation_budget(capacity, readout, private)
             .and_then(|bytes| {
                 bytes

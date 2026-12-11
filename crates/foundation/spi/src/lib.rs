@@ -31,8 +31,8 @@ pub use features::{BackendFeature, FeatureSupport};
 pub use generation::{GenerationPolicy, GenerationPreset, GreedyPreset};
 pub use kernel::{KernelProvider, KernelRegistration, SourceLocation};
 pub use model::{
-    DraftHead, FusionPlan, HiddenActivation, ImportedModel, ModalityEncoder, ModalityPlan,
-    ModelProvider, PrecisionPolicy,
+    DraftHead, EncoderTower, FusionPlan, HiddenActivation, ImportedModel, ModalityEncoder,
+    ModalityPlan, ModelProvider, PrecisionPolicy,
 };
 pub use observer::Observer;
 pub use planning::DecisionStorage;

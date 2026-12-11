@@ -4,7 +4,8 @@ use crate::{ModelRegistry, PackageSource, default_registry};
 use infer_core::{Error, ModelId, Result};
 use infer_ir::Modality;
 use infer_model_input::{
-    GenerationDefaults, ImageProcessor, MultimodalAssets, RawTextAssets, TextAssets, VideoProcessor,
+    GenerationDefaults, ImageProcessor, LogMel, MultimodalAssets, RawTextAssets, TextAssets,
+    VideoProcessor,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -93,9 +94,17 @@ pub fn multimodal_assets_from_source(
     } else {
         None
     };
-    Ok(Some(Arc::new(MultimodalAssets::new(
-        imported, images, video,
-    ))))
+    let declares_audio = imported
+        .modalities
+        .iter()
+        .any(|plan| plan.modality == Modality::Audio && plan.tower.is_some());
+    let assets = MultimodalAssets::new(imported, images, video);
+    let assets = if declares_audio {
+        assets.with_audio(LogMel::from_json(source.preprocessor_config()?)?)
+    } else {
+        assets
+    };
+    Ok(Some(Arc::new(assets)))
 }
 
 /// Open generation defaults for `root` using the default built-in model registry.

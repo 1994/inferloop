@@ -1,7 +1,13 @@
 use super::{QwenOmniProvider, stored_merger_name};
 use infer_core::{Error, ModelId, Result};
+use infer_ir::TensorStorage;
 use infer_ir::{FeedForward, Modality};
-use infer_spi::{ImportedModel, ModalityEncoder, ModelProvider};
+use infer_spi::{EncoderTower, ImportedModel, ModalityEncoder, ModelProvider};
+use std::collections::BTreeSet;
+
+/// Audio tensors of the released thinker: 16 per layer over 32 layers, the three convolutions
+/// with their biases, `conv_out`, and the `ln_post`, `proj1` and `proj2` pairs.
+const AUDIO_TENSORS: usize = 525;
 
 /// The thinker fields of `Qwen/Qwen3-Omni-30B-A3B-Instruct`, shared by both layouts.
 const THINKER_FIELDS: &str = r#"
@@ -49,7 +55,21 @@ const THINKER_FIELDS: &str = r#"
         "hidden_act": "gelu_pytorch_tanh",
         "deepstack_visual_indexes": [8, 16, 24]
     },
-    "audio_config": {"d_model": 1280, "encoder_layers": 32}
+    "audio_config": {
+        "activation_function": "gelu",
+        "conv_chunksize": 500,
+        "d_model": 1280,
+        "downsample_hidden_size": 480,
+        "encoder_attention_heads": 20,
+        "encoder_ffn_dim": 5120,
+        "encoder_layers": 32,
+        "max_source_positions": 1500,
+        "n_window": 50,
+        "n_window_infer": 800,
+        "num_mel_bins": 128,
+        "output_dim": 2048,
+        "scale_embedding": false
+    }
 "#;
 
 fn combined() -> String {
@@ -77,6 +97,18 @@ fn image_encoder(imported: &ImportedModel) -> Result<&ModalityEncoder> {
         .find(|plan| plan.modality == Modality::Image)
         .and_then(|plan| plan.encoder.as_ref())
         .ok_or_else(|| Error::invariant("image encoder declared"))
+}
+
+fn audio_tower(imported: &ImportedModel) -> Result<&EncoderTower> {
+    let plan = imported
+        .modalities
+        .iter()
+        .find(|plan| plan.modality == Modality::Audio)
+        .ok_or_else(|| Error::invariant("audio declared"))?;
+    assert_eq!(plan.placeholder_tokens, [151_675]);
+    plan.tower
+        .as_ref()
+        .ok_or_else(|| Error::invariant("audio tower declared"))
 }
 
 fn assert_thinker(imported: &ImportedModel) -> Result<()> {
@@ -110,14 +142,86 @@ fn assert_thinker(imported: &ImportedModel) -> Result<()> {
     assert_eq!(encoder.deepstack_layers, [8, 16, 24]);
     // The released configuration omits the table size; the Hugging Face default is a 48 x 48 grid.
     assert_eq!(encoder.position_embeddings, 2304);
-    assert!(
-        imported
-            .modalities
-            .iter()
-            .all(|plan| plan.modality != Modality::Audio),
-        "audio stays undeclared until the family has an audio encoder"
-    );
+    audio_tower(imported)?;
     Ok(())
+}
+
+/// `_get_feat_extract_output_lengths` of the Hugging Face model for `n_window = 50`.
+const fn hf_audio_tokens(frames: usize) -> usize {
+    let leave = frames % 100;
+    let tail = if leave == 0 {
+        0
+    } else {
+        (((leave - 1) / 2) / 2) / 2 + 1
+    };
+    tail + frames / 100 * 13
+}
+
+#[test]
+fn the_audio_tower_matches_the_reference_token_counts_and_windows() -> Result<()> {
+    let config = combined();
+    let imported = QwenOmniProvider.import(ModelId::ONE, config.as_bytes())?;
+    let tower = audio_tower(&imported)?;
+    assert_eq!(tower.prefix, "thinker.audio_tower.");
+    for frames in [
+        1, 2, 37, 99, 100, 101, 199, 250, 799, 800, 1000, 1234, 3000, 3001,
+    ] {
+        assert_eq!(
+            tower.stem.rows(frames)?,
+            hf_audio_tokens(frames),
+            "{frames}"
+        );
+    }
+    // 800-frame windows of 104 tokens; the last one holds the remainder.
+    assert_eq!(tower.windows(3000)?, [104, 104, 104, 78]);
+    assert_eq!(tower.windows(800)?, [104]);
+    assert_eq!(tower.windows(37)?, [5]);
+    Ok(())
+}
+
+#[test]
+fn the_audio_tower_binds_every_released_audio_tensor_once() -> Result<()> {
+    let config = component();
+    let imported = QwenOmniProvider.import(ModelId::ONE, config.as_bytes())?;
+    let tower = audio_tower(&imported)?;
+    assert_eq!(tower.prefix, "audio_tower.");
+    let mut slots: BTreeSet<&str> = tower
+        .stem
+        .layers
+        .iter()
+        .flat_map(|layer| [layer.weight.as_str(), layer.bias.as_str()])
+        .chain([tower.stem.projection.as_str()])
+        .collect();
+    for spec in &tower.body.tensors {
+        if let TensorStorage::Weight { slot } = &spec.storage {
+            assert!(slots.insert(slot), "{slot} bound twice");
+        }
+    }
+    assert_eq!(slots.len(), AUDIO_TENSORS);
+    for name in [
+        "conv2d1.weight",
+        "conv_out.weight",
+        "layers.31.self_attn.k_proj.bias",
+        "layers.0.final_layer_norm.weight",
+        "ln_post.bias",
+        "proj2.weight",
+    ] {
+        assert!(slots.contains(name), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_audio_encoder_with_another_activation_is_unsupported() {
+    let config = component().replace(
+        r#""activation_function": "gelu""#,
+        r#""activation_function": "relu""#,
+    );
+    let error = QwenOmniProvider
+        .import(ModelId::ONE, config.as_bytes())
+        .err()
+        .map(|error| error.code);
+    assert_eq!(error, Some(infer_core::ErrorCode::Unsupported));
 }
 
 #[test]

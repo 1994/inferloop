@@ -49,11 +49,13 @@ fn multimodal_stub() -> ImportedModel {
             modality: Modality::Image,
             placeholder_tokens: vec![IMAGE],
             encoder: None,
+            tower: None,
         },
         ModalityPlan {
             modality: Modality::Video,
             placeholder_tokens: vec![VIDEO],
             encoder: None,
+            tower: None,
         },
     ];
     imported

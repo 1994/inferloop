@@ -39,6 +39,15 @@ impl Builder {
         self.graph.plan_lifetimes()?;
         Ok(self.graph)
     }
+    /// Close a graph that starts from external `input` rows instead of token embeddings.
+    pub(crate) fn finish_body(
+        mut self,
+        input: TensorId,
+        hidden: TensorId,
+    ) -> Result<DataflowGraph> {
+        self.graph.input = Some(input);
+        self.finish_encoder(hidden)
+    }
     pub(crate) fn tensor(&mut self, shape: Vec<usize>, storage: TensorStorage) -> Result<TensorId> {
         let id = self.ids.allocate()?;
         self.graph.tensors.push(TensorSpec {

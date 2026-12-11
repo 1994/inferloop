@@ -498,16 +498,25 @@ impl WireMessage {
                 }
                 WirePart::Media(request) => request.modality,
             };
-            let field = match modality {
-                Modality::Image => "image_url",
-                Modality::Video => "video_url",
+            let (field, key) = match modality {
+                Modality::Image => ("image_url", "url"),
+                Modality::Video => ("video_url", "url"),
+                Modality::Audio if part.get(INPUT_AUDIO).is_some() => (INPUT_AUDIO, "data"),
+                Modality::Audio => ("audio_url", "url"),
                 _ => return Err(Error::invariant("validated media modality changed")),
             };
             let url = part
                 .as_object_mut()
                 .and_then(|object| object.get_mut(field))
                 .and_then(Value::as_object_mut)
-                .and_then(|object| object.remove("url"));
+                .and_then(|object| object.remove(key))
+                .map(|value| match value {
+                    // Inline audio is bare base64; a data URI lets it share the URL decoder.
+                    Value::String(data) if field == INPUT_AUDIO => {
+                        Value::String(format!("{WAV_DATA_URI}{data}"))
+                    }
+                    other => other,
+                });
             if let Some(Value::String(url)) = url {
                 text.push_str(placeholder(&modality));
                 media.push(MediaRequest { modality, url });
@@ -534,9 +543,15 @@ const fn placeholder(modality: &Modality) -> &'static str {
     match modality {
         Modality::Image => "<|vision_start|><|image_pad|><|vision_end|>",
         Modality::Video => "<|vision_start|><|video_pad|><|vision_end|>",
-        Modality::Text | Modality::Audio | Modality::Extension(_) => "",
+        Modality::Audio => "<|audio_start|><|audio_pad|><|audio_end|>",
+        Modality::Text | Modality::Extension(_) => "",
     }
 }
+
+/// The `OpenAI` inline audio part and its object field.
+const INPUT_AUDIO: &str = "input_audio";
+/// Data URI prefix of an inline base64 WAV clip.
+const WAV_DATA_URI: &str = "data:audio/wav;base64,";
 
 /// Validate one content part and return its text or media reference.
 fn wire_part(part: &Value, index: usize) -> Result<WirePart<'_>> {
@@ -566,9 +581,10 @@ fn wire_part(part: &Value, index: usize) -> Result<WirePart<'_>> {
         }
         "image_url" | "input_image" => Ok(WirePart::Media(image_request(object, index)?)),
         "video_url" | "input_video" => Ok(WirePart::Media(video_request(object, index)?)),
-        "audio" | "input_audio" => Err(Error::unsupported("audio input is not supported")),
+        INPUT_AUDIO => Ok(WirePart::Media(input_audio_request(object, index)?)),
+        "audio_url" => Ok(WirePart::Media(audio_url_request(object, index)?)),
         _ => Err(Error::unsupported(
-            "only text, image_url and video_url message content parts are supported",
+            "only text, image_url, video_url, input_audio and audio_url message content parts are supported",
         )),
     }
 }
@@ -612,6 +628,69 @@ fn image_request(object: &serde_json::Map<String, Value>, index: usize) -> Resul
     validate_public_media_url(url)?;
     Ok(WireMedia {
         modality: Modality::Image,
+        url,
+    })
+}
+
+/// `{"type": "input_audio", "input_audio": {"data": <base64>, "format": "wav"}}`.
+fn input_audio_request(
+    object: &serde_json::Map<String, Value>,
+    index: usize,
+) -> Result<WireMedia<'_>> {
+    let detail = object
+        .get(INPUT_AUDIO)
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::invalid(format!("input_audio part {index} must be an object")))?;
+    if let Some(key) = detail
+        .keys()
+        .find(|key| !["data", "format"].contains(&key.as_str()))
+    {
+        return Err(Error::invalid(format!("unknown input_audio field {key:?}")));
+    }
+    match detail.get("format").and_then(Value::as_str) {
+        Some("wav") => {}
+        Some(other) => {
+            return Err(Error::unsupported(format!(
+                "input_audio format {other:?} is not supported; send wav"
+            )));
+        }
+        None => {
+            return Err(Error::invalid(format!(
+                "input_audio part {index} requires a format"
+            )));
+        }
+    }
+    let data = detail
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|data| !data.is_empty())
+        .ok_or_else(|| Error::invalid(format!("input_audio part {index} requires data")))?;
+    Ok(WireMedia {
+        modality: Modality::Audio,
+        url: data,
+    })
+}
+
+/// `{"type": "audio_url", "audio_url": {"url": ...}}`, the vLLM spelling of a linked clip.
+fn audio_url_request(
+    object: &serde_json::Map<String, Value>,
+    index: usize,
+) -> Result<WireMedia<'_>> {
+    let detail = object
+        .get("audio_url")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::invalid(format!("audio_url part {index} must be an object")))?;
+    if let Some(key) = detail.keys().find(|key| key.as_str() != "url") {
+        return Err(Error::invalid(format!("unknown audio_url field {key:?}")));
+    }
+    let url = detail
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| Error::invalid(format!("audio_url part {index} requires a URL")))?;
+    validate_public_media_url(url)?;
+    Ok(WireMedia {
+        modality: Modality::Audio,
         url,
     })
 }
