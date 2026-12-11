@@ -286,8 +286,10 @@ impl StemProgram {
         }
         let kernels = device.kernels();
         let stream = device.tile().stream_id();
-        let ws = &workspace.buffers;
+        // Pass buffers fit the largest pass; a shorter last pass reads exact-length prefixes.
+        let part = |index: usize, len: usize| workspace.buffers[index].operand().slice(0..len);
         let (mut height, mut columns, mut channels) = (stem.height, width, 1);
+        let mut current_len = maps * height * width;
         let layers = stem.layers.iter().zip(&self.layers).zip(&pass.layers);
         for ((layer, (weight, bias)), &(unfolded, mapped)) in layers {
             let geometry = Conv2dGeometry {
@@ -301,35 +303,37 @@ impl StemProgram {
             };
             let [out_h, out_w] = geometry.output()?;
             let positions = maps * out_h * out_w;
+            let unfolded_len = positions * geometry.columns()?;
+            let values = positions * layer.out_channels;
             kernels.encoder.im2col(
                 stream,
-                ws[unfolded].operand(),
-                ws[current].operand(),
+                part(unfolded, unfolded_len)?,
+                part(current, current_len)?,
                 geometry,
             )?;
             gemm_bf16_out(
                 device,
                 [positions, layer.out_channels, geometry.columns()?],
-                ws[unfolded].operand(),
+                part(unfolded, unfolded_len)?,
                 weight.operand(),
-                ws[mapped].operand(),
+                part(mapped, values)?,
             )?;
-            let values = positions * layer.out_channels;
             kernels.encoder.bias_add(
                 stream,
-                (ws[mapped].operand(), ws[mapped].operand()),
+                (part(mapped, values)?, part(mapped, values)?),
                 bias.operand(),
                 (positions, layer.out_channels),
             )?;
             match stem.activation {
                 StemActivation::GeluErf => kernels.encoder.gelu_erf(
                     stream,
-                    ws[mapped].operand(),
-                    ws[mapped].operand(),
+                    part(mapped, values)?,
+                    part(mapped, values)?,
                     values,
                 )?,
             }
             (current, height, columns, channels) = (mapped, out_h, out_w, layer.out_channels);
+            current_len = values;
         }
         Ok((height, columns, channels))
     }
@@ -347,35 +351,35 @@ impl StemProgram {
         let stem = &self.stem;
         let kernels = device.kernels();
         let stream = device.tile().stream_id();
-        let ws = &workspace.buffers;
+        let part = |index: usize, len: usize| workspace.buffers[index].operand().slice(0..len);
         let current = pass
             .layers
             .last()
             .map(|layer| layer.1)
             .ok_or_else(|| Error::invariant("stem has layers"))?;
         let flattened = channels * height;
+        let tokens = maps * columns * flattened;
         kernels.encoder.map_tokens(
             stream,
-            ws[pass.tokens].operand(),
-            ws[current].operand(),
+            part(pass.tokens, tokens)?,
+            part(current, tokens)?,
             (maps, height, columns, channels),
         )?;
         gemm_bf16_out(
             device,
             [maps * columns, stem.width, flattened],
-            ws[pass.tokens].operand(),
+            part(pass.tokens, tokens)?,
             self.projection.operand(),
-            ws[pass.projected].operand(),
+            part(pass.projected, maps * columns * stem.width)?,
         )?;
         let output = out.len();
-        let kept = ws[pass.projected].operand().slice(0..output)?;
+        let kept = part(pass.projected, output)?;
         match pass.positions {
-            Some(table) => kernels.encoder.add(
-                stream,
-                out,
-                (kept, ws[table].operand().slice(0..output)?),
-                output,
-            )?,
+            Some(table) => {
+                kernels
+                    .encoder
+                    .add(stream, out, (kept, part(table, output)?), output)?
+            }
             None => device
                 .runtime()
                 .enqueue(|transfers| transfers.copy(out, kept))
