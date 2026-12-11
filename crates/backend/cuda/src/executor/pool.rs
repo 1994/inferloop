@@ -35,20 +35,86 @@ impl Sequence {
     }
 }
 
-impl StatePool {
-    fn matching(&self, capacity: usize, readout: OutputReadout) -> Option<usize> {
-        self.entries.iter().position(|s| {
-            !s.poisoned
-                && s.capacity.next_power_of_two() == capacity.next_power_of_two()
-                && s.readout == readout
+/// How many times a fresh program's charge a retained shell may charge and still serve a
+/// request. Power-of-two capacity padding already accepts a program up to twice the positions it
+/// needs; this keeps the same bound in bytes, where most of a shell's charge is its prompt
+/// graphs and does not depend on capacity at all.
+const SHELL_OVERCHARGE: u64 = 2;
+
+/// What shell selection reads from one retained sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Shell {
+    /// Positions every program of the shell can hold.
+    pub capacity: usize,
+    /// The charge the shell keeps when reused.
+    pub budget: u64,
+    pub readout: OutputReadout,
+    pub poisoned: bool,
+}
+
+/// The retained shell a request should reuse: one that holds `capacity` positions with this
+/// readout and charges less than [`SHELL_OVERCHARGE`] times `fresh`, the charge of a newly
+/// captured program. The cheapest such shell wins; ties keep the oldest.
+pub(super) fn select_shell(
+    shells: impl IntoIterator<Item = Shell>,
+    capacity: usize,
+    readout: OutputReadout,
+    fresh: u64,
+) -> Option<usize> {
+    let limit = fresh.saturating_mul(SHELL_OVERCHARGE);
+    shells
+        .into_iter()
+        .enumerate()
+        .filter(|(_, shell)| {
+            !shell.poisoned
+                && shell.readout == readout
+                && shell.capacity >= capacity
+                && shell.budget < limit
         })
+        .min_by_key(|(index, shell)| (shell.budget, *index))
+        .map(|(index, _)| index)
+}
+
+impl Sequence {
+    fn shell(&self) -> Shell {
+        let target = self.program.capacity();
+        let capacity = self.speculation.as_ref().map_or(target, |speculation| {
+            speculation.program.capacity().min(target)
+        });
+        Shell {
+            capacity,
+            budget: self.budget,
+            readout: self.readout,
+            poisoned: self.poisoned,
+        }
     }
-    pub(super) fn cached_budget(&self, capacity: usize, readout: OutputReadout) -> Option<u64> {
-        self.matching(capacity, readout)
+}
+
+impl StatePool {
+    fn matching(&self, capacity: usize, readout: OutputReadout, fresh: u64) -> Option<usize> {
+        select_shell(
+            self.entries.iter().map(Sequence::shell),
+            capacity,
+            readout,
+            fresh,
+        )
+    }
+    pub(super) fn cached_budget(
+        &self,
+        capacity: usize,
+        readout: OutputReadout,
+        fresh: u64,
+    ) -> Option<u64> {
+        self.matching(capacity, readout, fresh)
             .map(|index| self.entries[index].budget)
     }
-    pub fn take(&mut self, capacity: usize, readout: OutputReadout) -> Option<Sequence> {
-        let index = self.matching(capacity, readout)?;
+    pub fn take(
+        &mut self,
+        capacity: usize,
+        readout: OutputReadout,
+        fresh: u64,
+    ) -> Option<Sequence> {
+        let index = self.matching(capacity, readout, fresh)?;
         let sequence = self.entries.remove(index)?;
         self.bytes -= sequence.budget;
         self.reclaimable_bytes -= sequence.reclaimable_bytes();
@@ -72,6 +138,21 @@ impl StatePool {
 }
 
 impl CudaExecutor {
+    /// Take the retained shell [`select_shell`] picks for this request, if any.
+    ///
+    /// # Errors
+    /// Rejects a capacity the loaded model cannot price.
+    pub(super) fn take_shell(
+        &mut self,
+        capacity: usize,
+        readout: OutputReadout,
+        private_verification: bool,
+    ) -> Result<Option<Sequence>> {
+        let fresh = self
+            .loaded
+            .sequence_budget(capacity, readout, private_verification)?;
+        Ok(self.pool.take(capacity, readout, fresh))
+    }
     /// Cached programs can retain wider prompt graphs than a newly captured pooled program.
     /// Reuse keeps their original charge; a requested private recapture must also be covered.
     pub(super) fn reservation_budget(
@@ -85,7 +166,7 @@ impl CudaExecutor {
             .sequence_budget(capacity, readout, private_verification)?;
         Ok(self
             .pool
-            .cached_budget(capacity, readout)
+            .cached_budget(capacity, readout, fresh)
             .map_or(fresh, |retained| retained.max(fresh)))
     }
     #[must_use]
@@ -189,3 +270,6 @@ impl CudaExecutor {
         self.loaded.device().reclaim_barrier()
     }
 }
+
+#[cfg(test)]
+mod tests;
