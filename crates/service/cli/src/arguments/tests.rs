@@ -227,8 +227,8 @@ fn multimodal_limits_are_parsed_and_all_zero_means_text_only() {
     .unwrap();
     assert!(text_only.limit_mm_per_prompt.unwrap().text_only());
     for invalid in [
-        r#"{"audio":1}"#,
-        r#"{"image":1,"video":1,"audio":0}"#,
+        r#"{"speech":1}"#,
+        r#"{"image":1,"video":1,"text":0}"#,
         r#"{"image":-1}"#,
         r#"{"image":"one"}"#,
         "{}",
