@@ -1,7 +1,8 @@
-//! Body of a media encoder tower: pre-norm bidirectional transformer layers over the rows a
-//! convolution stem produced, then a norm and a two-layer projection head to the language
-//! model's width. Whisper, Qwen2-Audio and the Qwen3-Omni audio transformer share this shape and
-//! its checkpoint names.
+//! Body of a media encoder tower.
+//!
+//! Pre-norm bidirectional transformer layers run over the rows a convolution stem produced,
+//! then a norm and a two-layer projection head reach the language model's width. Whisper,
+//! Qwen2-Audio and the Qwen3-Omni audio transformer share this shape and its checkpoint names.
 use crate::decoder::Builder;
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{DataflowGraph, TensorOp, TensorStorage};

@@ -5,6 +5,7 @@ use infer_ir::{
     Modality, ModelIr, PositionSpec, Rotary, StemActivation, StemLayer, TokenBuffer,
 };
 use infer_spi::{EncoderTower, ImportedModel, ModalityPlan};
+use std::iter::repeat_n;
 
 const AUDIO: u32 = 151_675;
 const TEXT: u32 = 11;
@@ -83,11 +84,11 @@ fn imported() -> ImportedModel {
 }
 
 /// `TEXT x2, AUDIO x rows, TEXT` with one clip of `frames` frames, and its plan.
-fn plan(frames: usize, rows: usize) -> Result<MediaPlan> {
+fn plan(frames: usize, rows: usize) -> MediaPlan {
     let mut tokens = vec![TEXT, TEXT];
-    tokens.extend(std::iter::repeat_n(AUDIO, rows));
+    tokens.extend(repeat_n(AUDIO, rows));
     tokens.push(TEXT);
-    Ok(MediaPlan {
+    MediaPlan {
         modality: Modality::Audio,
         prompt: TokenBuffer::from(tokens),
         items: vec![MediaItem {
@@ -96,7 +97,7 @@ fn plan(frames: usize, rows: usize) -> Result<MediaPlan> {
             grid: (1, BINS, frames),
             span: 2..2 + rows,
         }],
-    })
+    }
 }
 
 #[test]
@@ -104,7 +105,7 @@ fn an_audio_span_advances_positions_like_text() -> Result<()> {
     // 23 frames: two whole chunks (5 rows each) and a 3-frame tail (2 rows).
     let rows = tower().stem.rows(23)?;
     assert_eq!(rows, 12);
-    let layout = media_plan_layout(&plan(23, rows)?, &imported())?;
+    let layout = media_plan_layout(&plan(23, rows), &imported())?;
     assert_eq!(layout.spans.len(), 1);
     assert_eq!(layout.spans[0].range, 2..2 + rows);
     assert!(layout.spans[0].rotary.is_none());
@@ -114,22 +115,20 @@ fn an_audio_span_advances_positions_like_text() -> Result<()> {
 }
 
 #[test]
-fn an_audio_span_that_disagrees_with_its_features_is_rejected() -> Result<()> {
-    assert!(media_plan_layout(&plan(23, 11)?, &imported()).is_err());
-    let mut wrong_bins = plan(23, 12)?;
+fn an_audio_span_that_disagrees_with_its_features_is_rejected() {
+    assert!(media_plan_layout(&plan(23, 11), &imported()).is_err());
+    let mut wrong_bins = plan(23, 12);
     wrong_bins.items[0].grid = (1, BINS + 1, 23);
     assert!(media_plan_layout(&wrong_bins, &imported()).is_err());
-    Ok(())
 }
 
 #[test]
-fn a_stray_audio_placeholder_outside_every_span_is_rejected() -> Result<()> {
-    let mut stray = plan(23, 12)?;
+fn a_stray_audio_placeholder_outside_every_span_is_rejected() {
+    let mut stray = plan(23, 12);
     let mut tokens = stray.prompt.to_vec();
     tokens.push(AUDIO);
     stray.prompt = TokenBuffer::from(tokens);
     assert!(media_plan_layout(&stray, &imported()).is_err());
-    Ok(())
 }
 
 #[test]
