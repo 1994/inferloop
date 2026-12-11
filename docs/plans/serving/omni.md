@@ -188,7 +188,7 @@ thinker lane 的文本 token 沿用现有交付路径。code2wav lane 产出 `Wo
 
 编码器分成三段：前端把媒体特征下采样成行，主体是若干 Transformer 层，输出头把行投影到 thinker 的宽度。
 
-- **前端走描述符。** 卷积下采样前端会同时在频率和时间方向收缩，改变行数，不是逐行运算，没法用“每个 token 一次调用”的图表达。它的描述放在 `kernel-api`：各层的输入输出通道、kernel、stride、padding，激活函数，分块帧数，以及可选的正弦位置编码和展平后的投影宽度。每个 backend 实现一次（im2col 加 GEMM 加激活）。这与 attention 用通用描述符、不用图的做法一致。Whisper 系、Qwen2-Audio、AuT 的前端都落在这个描述里。分块规则：每 `chunk_frames` 帧独立卷积；当总帧数不少于一个块时，尾块补零到整块，与 HF 处理单条音频的行为一致。
+- **前端走描述符。** 卷积下采样前端会同时在频率和时间方向收缩，改变行数，不是逐行运算，没法用“每个 token 一次调用”的图表达。它的描述（`ConvStem`）放在 `infer-ir`，provider 声明、各 backend 读取：各层的输入输出通道、kernel、stride、padding，激活函数，分块帧数，以及可选的正弦位置编码和展平后的投影宽度。每个 backend 实现一次（im2col 加 GEMM 加激活）。这与 attention 用通用描述符、不用图的做法一致。Whisper 系、Qwen2-Audio、AuT 的前端都落在这个描述里。分块规则：每 `chunk_frames` 帧独立卷积；当总帧数不少于一个块时，尾块补零到整块，与 HF 处理单条音频的行为一致。
 - **主体和输出头走图。** provider 给出 `DataflowGraph`，节点都是逐行运算，注意力为 `bidirectional: true`。每个注意力窗口（AuT 为 800 帧，即 104 个 token）作为一条序列做变长打包，块对角注意力就是序列内的完整双向注意力。新增三个通用算子：带 bias 的 LayerNorm、erf GELU、Bias（行加常量向量）。
 - **CUDA 执行。** 一个无 KV 状态的“编码器图程序”，复用现有 kernel 契约：Linear 加 Bias 走 `dense_bias`（cuBLASLt），LayerNorm 和 GELU 走视觉契约里的 kernel，注意力走编码器契约的变长双向 FlashAttention（head_dim 64/256/512）。首版逐节点发射；是否 capture 成 CUDA graph 由测量决定。
 - **输出。** 得到 `[tokens, thinker_hidden]` 的行，沿用 `MediaPlan` 路径放到占位符位置。
@@ -220,7 +220,7 @@ thinker lane 的文本 token 沿用现有交付路径。code2wav lane 产出 `Wo
 |---|---|---|
 | OM0 | provider 与包布局：`Qwen3OmniMoeForConditionalGeneration` 导入；thinker 走 qwen3_moe 加交错 mRoPE 加 Qwen3-VL 视觉塔（deepstack 第 8/16/24 层）；兼容分目录 NVFP4 包；文本和图像输入、文本输出 | tiny-random 的 thinker logits 与 HF FP32 逐值对照；NVFP4 真实模型文本问答和看图问答正确；纯文本模型不回退 |
 | OM1a | 音频输入准备：log-mel（Whisper 语义，CPU）、音频占位符数量、音频的 mRoPE 位置（与文本相同的一维位置）、WAV/PCM 解码 | log-mel 与 HF `WhisperFeatureExtractor` 逐值对照（固定参考数据入库）；占位符数量与 HF 处理器一致 |
-| OM1b | 通用编码器（CUDA，见 4.9）：IR 增加 LayerNorm（带 bias）、erf GELU、Bias；无 KV 的编码器图程序（变长序列打包，序列内完整双向注意力）；`kernel-api` 的卷积前端描述符及其 CUDA 实现 | 每个新算子对照 `reference-ops` 标量参考（含尾部和空序列）；一个合成的小编码器图与 CPU 参考逐值一致 |
+| OM1b | 通用编码器（CUDA，见 4.9）：IR 增加 LayerNorm（带 bias）、erf GELU、Bias 与 `DataflowGraph::input`；无 KV 的编码器图程序（变长序列打包，序列内完整双向注意力）；`ConvStem` 前端描述符及其 CUDA 实现 | 每个新算子对照 `reference-ops` 标量参考（含尾部和空序列）；一个合成的小编码器图与 CPU 参考逐值一致 |
 | OM1c | 音频塔配方（`model/recipes`）接入 thinker 的媒体 prefill；chat completions 支持 `input_audio` | 音频塔与 HF 对照（tiny-random 用 FP32，真实模型用 BF16 组件）；若干 LibriSpeech 片段的 ASR 结果合理；记录编码器耗时 |
 | OM2 | 媒体感知 prefix 身份与 `Workload::Extend` | 同长度不同音频不命中（测试先失败再修复）；带音频的多轮对话复用 prefix；Extend 之后的提交只计算尾部 |
 | OM3 | `Pipeline` IR、多 program runtime/scheduler/state、链路；talker 单步图（含 code predictor） | tiny-random 贪心模式下码本序列与 HF 一致；取消和失败时三个 lane 全部回收；2B 和 35B-A3B 纯文本 A/B 不回退 |

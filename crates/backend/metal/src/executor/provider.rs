@@ -59,7 +59,7 @@ impl BackendProvider for MetalBackend {
             pooled_prefill_width: None,
             batch_width: 1,
             draft_depth: 0,
-            automatic_prefill: false,
+            automatic_prefill: !self.config.explicit_prefill_chunk,
             arena_budget_bytes: self.scratch_bytes,
             attention_profile: String::new(),
             precise_prefix_positions: None,

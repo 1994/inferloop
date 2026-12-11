@@ -74,7 +74,13 @@ pub fn derive_config(
         let automatic = profile
             .as_ref()
             .is_some_and(|profile| profile.automatic_prefill);
-        prefill_limits(config, width.max(1), automatic);
+        // Only CUDA replays several prompts through one multi-sequence graph.
+        let segment = if capabilities.backend_kind() == BackendKind::Cuda {
+            CUDA_PROMPT_SEGMENT_TOKENS
+        } else {
+            0
+        };
+        prefill_limits(config, width.max(1), automatic, segment);
     }
     // A device step often exceeds the generic 10 ms budget, and the cost model prices an unseen
     // batch shape linearly, so a second decode was always deferred and a prompt chunk was cut to
@@ -97,8 +103,11 @@ pub fn derive_config(
 
 /// Keep one fixed-width prompt replay whole beside the round's ready decode requests.
 /// Without this headroom a single decode trims a full chunk by one token and creates
-/// another padded prompt replay for the remainder. Explicit token limits are retained.
-fn prefill_limits(config: &mut RuntimeConfig, width: usize, automatic: bool) {
+/// another padded prompt replay for the remainder, or, when the chunk fills the whole
+/// budget, every decode waits until the prompt finishes. Explicit token limits are retained.
+/// An automatic round also funds `segment` prompt tokens per sequence when the backend
+/// replays several prompts through one graph (zero otherwise).
+fn prefill_limits(config: &mut RuntimeConfig, width: usize, automatic: bool, segment: usize) {
     config.scheduler.prefill_chunk_tokens = config.scheduler.prefill_chunk_tokens.max(width);
     let decode_slots = if automatic {
         config.max_num_seqs.saturating_sub(1)
@@ -113,7 +122,7 @@ fn prefill_limits(config: &mut RuntimeConfig, width: usize, automatic: bool) {
         complete_round.max(
             config
                 .max_num_seqs
-                .saturating_mul(CUDA_PROMPT_SEGMENT_TOKENS)
+                .saturating_mul(segment)
                 .saturating_add(decode_slots),
         )
     } else {

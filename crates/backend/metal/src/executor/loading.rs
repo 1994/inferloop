@@ -1,5 +1,6 @@
 use super::hazards::Hazards;
 use super::pass::StepTables;
+use super::state::fixed_device_bytes;
 use super::timing::DeviceTimer;
 use super::{MetalBackend, MetalConfig, MetalDevice, allocate_kv, bytes};
 use crate::constants::COMPLETION_POOL_SIZE;
@@ -11,6 +12,7 @@ use crate::constants::MAX_PREFIX_ENTRIES;
 use crate::constants::MAX_TICKET_TASKS;
 use crate::constants::MIB;
 use crate::device::pack_affine;
+use crate::kv_element::KvElement;
 use crate::shaders::SOURCES;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result, TensorId};
@@ -85,6 +87,35 @@ pub(super) fn scratch_layout(graph: &DataflowGraph, rows: usize) -> Result<Vec<u
         sizes[life.slot] = sizes[life.slot].max(elements);
     }
     Ok(sizes)
+}
+/// The physical state contract for `config`'s page size, KV precision and probes.
+fn state_recipe(
+    model: &ModelIr,
+    graph: &DataflowGraph,
+    config: &MetalConfig,
+) -> Result<infer_ir::StateRecipe> {
+    infer_ir::StateRecipe::compile(
+        model,
+        graph,
+        config.block_size,
+        F32_BYTES,
+        KvElement::try_from(config.kv_cache)?.bytes(),
+        config.probe_bytes > 0,
+        size_of::<BlockLease>(),
+    )
+}
+/// Device bytes the automatic KV pool leaves for per-sequence private state: one decode batch of
+/// sequences ([`MAX_DECODE_BATCH`]), each at the model's longest context with a logits readout
+/// (token ids, page table, recurrent and readout state). Longer readouts and larger batches are
+/// still admitted against the remaining budget, request by request.
+fn private_state_reserve(recipe: &infer_ir::StateRecipe, model: &ModelIr) -> Result<u64> {
+    let per_sequence = recipe
+        .layout(model.max_sequence, infer_ir::OutputReadout::Logits)?
+        .private_bytes;
+    u64::try_from(MAX_DECODE_BATCH)
+        .ok()
+        .and_then(|batch| per_sequence.checked_mul(batch))
+        .ok_or_else(|| Error::invalid("Metal private state reserve overflow"))
 }
 fn retained_bytes(graph: &DataflowGraph, weights: u64, config: &MetalConfig) -> Result<u64> {
     scratch_layout(graph, config.prefill_chunk_tokens)?
@@ -377,11 +408,20 @@ impl MetalBackend {
             .into_iter()
             .map(|n| gpu.zeros(n))
             .collect::<Result<_>>()?;
+        let state_recipe = state_recipe(&model, &graph, &config)?;
+        let greedy = gpu.zeros(GREEDY_WORDS * MAX_TICKET_TASKS)?;
+        let fixed = fixed_device_bytes(
+            weights.buffers.values(),
+            scratch_bytes,
+            greedy.length(),
+            config.prefix_cache_bytes,
+        )?;
         let kv = allocate_kv(
             &gpu,
             &graph,
             &config,
-            retained_bytes(&graph, weights.plan.resident_bytes, &config)?,
+            fixed,
+            private_state_reserve(&state_recipe, &model)?,
         )?;
         let specs = graph.tensors.iter().map(|t| (t.id, t.clone())).collect();
         let slots = graph.lifetimes.iter().map(|l| (l.tensor, l.slot)).collect();
@@ -401,18 +441,8 @@ impl MetalBackend {
         })?
         .with_eviction_policy(EvictionPolicy::ReuseAware);
         let dummy = gpu.zeros(1)?;
-        let state_recipe = infer_ir::StateRecipe::compile(
-            &model,
-            &graph,
-            config.block_size,
-            F32_BYTES,
-            kv.element.bytes(),
-            config.probe_bytes > 0,
-            size_of::<BlockLease>(),
-        )?;
         let step_tables = StepTables::new(&gpu)?;
         let timer = DeviceTimer::new(&gpu.device, config.device_timing)?;
-        let greedy = gpu.zeros(GREEDY_WORDS * MAX_TICKET_TASKS)?;
         let mut backend = Self {
             owner: Arc::new(()),
             timer,
