@@ -1473,6 +1473,12 @@ impl DeviceProgram {
         &self.device
     }
 
+    /// Positions this program was captured for, after power-of-two padding.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     #[must_use]
     pub fn prefill_width(&self) -> usize {
         let widest = self.prompts.last().map_or(0, |prompt| prompt.width);

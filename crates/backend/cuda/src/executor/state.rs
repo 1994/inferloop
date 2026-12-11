@@ -262,7 +262,7 @@ impl CudaExecutor {
         {
             return Err(self.reservation_rejection(id, capacity, private_verification, budget)?);
         }
-        if let Some(mut state) = self.pool.take(capacity, readout) {
+        if let Some(mut state) = self.take_shell(capacity, readout, private_verification)? {
             state.draft = self.lease_draft(allow_speculation);
             return self.reuse_pooled(
                 id,
