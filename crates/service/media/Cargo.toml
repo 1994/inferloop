@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [[test]]
+name = "audio"
+path = "tests/audio.rs"
+
+[[test]]
 name = "source"
 path = "tests/source.rs"
 
