@@ -164,6 +164,7 @@ fn reference(features: &[f32], weights: &BTreeMap<String, Vec<f32>>) -> Vec<f64>
 }
 
 #[test]
+#[ignore = "requires CUDA hardware; run inside safe-run"]
 fn a_chunked_stem_matches_the_scalar_reference() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let stem = stem();

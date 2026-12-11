@@ -222,6 +222,7 @@ impl Reference<'_> {
 }
 
 #[test]
+#[ignore = "requires CUDA hardware; run inside safe-run"]
 fn an_encoder_layer_matches_the_scalar_reference_across_packed_sequences() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let spec = layer()?;
@@ -270,6 +271,7 @@ fn an_encoder_layer_matches_the_scalar_reference_across_packed_sequences() -> Re
 }
 
 #[test]
+#[ignore = "requires CUDA hardware; run inside safe-run"]
 fn unsupported_operators_are_rejected_when_the_graph_binds() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let mut spec = layer()?;
