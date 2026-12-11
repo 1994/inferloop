@@ -7,6 +7,7 @@ use infer_ir::{
     StateKind, TensorSpec, TensorStorage,
 };
 use infer_spi::{BackendProvider, KernelProvider};
+use metal::Buffer;
 use std::collections::BTreeMap;
 use std::mem::take;
 
@@ -97,19 +98,14 @@ impl MetalBackend {
         Ok(())
     }
     pub(super) fn base_bytes(&self) -> Result<u64> {
-        self.weights.values().try_fold(
-            self.scratch_bytes
-                .checked_add(F32_BYTES_U64)
-                .and_then(|n| n.checked_add(self.greedy.length()))
-                .ok_or_else(|| Error::invalid("Metal base budget overflow"))?
-                .checked_add(self.config.prefix_cache_bytes.saturating_mul(2))
-                .and_then(|n| n.checked_add(self.kv_block_bytes * self.kv.capacity() as u64))
-                .ok_or_else(|| Error::invalid("Metal base budget overflow"))?,
-            |n, b| {
-                n.checked_add(b.length())
-                    .ok_or_else(|| Error::invalid("Metal base budget overflow"))
-            },
-        )
+        fixed_device_bytes(
+            self.weights.values(),
+            self.scratch_bytes,
+            self.greedy.length(),
+            self.config.prefix_cache_bytes,
+        )?
+        .checked_add(self.kv_block_bytes * self.kv.capacity() as u64)
+        .ok_or_else(|| Error::invalid("Metal base budget overflow"))
     }
     pub(super) fn state_elements(spec: &TensorSpec, capacity: usize) -> Result<usize> {
         let elements = match &spec.storage {
@@ -391,4 +387,26 @@ impl MetalBackend {
         }
         Ok(())
     }
+}
+
+/// Device bytes the backend holds for its lifetime apart from the KV pool and per-sequence state:
+/// resident weight buffers, activation scratch, the greedy readback and the prefix cache's copy
+/// budget. Loading sizes the KV pool against the same sum that admission later checks.
+pub(super) fn fixed_device_bytes<'a>(
+    weights: impl IntoIterator<Item = &'a Buffer>,
+    scratch_bytes: u64,
+    greedy_bytes: u64,
+    prefix_cache_bytes: u64,
+) -> Result<u64> {
+    weights.into_iter().try_fold(
+        scratch_bytes
+            .checked_add(F32_BYTES_U64)
+            .and_then(|n| n.checked_add(greedy_bytes))
+            .and_then(|n| n.checked_add(prefix_cache_bytes.saturating_mul(2)))
+            .ok_or_else(|| Error::invalid("Metal base budget overflow"))?,
+        |n, b| {
+            n.checked_add(b.length())
+                .ok_or_else(|| Error::invalid("Metal base budget overflow"))
+        },
+    )
 }

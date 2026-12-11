@@ -411,3 +411,50 @@ fn metal_passes_shared_backend_conformance_suite() {
     lifecycle::suite(engine.backend_mut(), &model, &program).unwrap();
     assert_eq!(engine.backend().inspect().allocated_bytes, 0);
 }
+
+#[test]
+fn automatic_kv_pool_leaves_one_decode_batch_of_private_state() {
+    // Metal decodes up to 32 sequences in one step; the pool keeps their private state.
+    const DECODE_BATCH: u64 = 32;
+    if !MetalBackend::available() {
+        return;
+    }
+    let open = |memory_bytes: u64| {
+        let mut package = ModelPackage::open(root(), ModelId::new(1).unwrap()).unwrap();
+        let model = package.imported.model.clone();
+        let weights = package.load_host_weights(1024 * 1024).unwrap();
+        let backend = MetalBackend::new(
+            model.clone(),
+            package.graph.clone(),
+            weights,
+            MetalConfig {
+                memory_bytes,
+                prefill_chunk_tokens: 1,
+                prefix_cache_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (backend, model)
+    };
+    let (probe, model) = open(1 << 30);
+    let longest = StateReservation::for_readout(model.max_sequence, OutputReadout::Logits);
+    let per_sequence = probe.state_reservation_bytes(longest).unwrap().unwrap();
+    let kv = probe.kv_cache().unwrap();
+    let base = (1u64 << 30) - probe.free_state_bytes().unwrap().unwrap() - kv.pool_bytes;
+    let budget = base + DECODE_BATCH * per_sequence + 100 * kv.bytes_per_block;
+    let (mut backend, _) = open(budget);
+    let pool = backend.kv_cache().unwrap();
+    assert!(pool.total_blocks > 0, "{pool:?}");
+    for id in 1..=DECODE_BATCH {
+        backend
+            .reserve_state(StateId::new(id).unwrap(), longest)
+            .unwrap();
+    }
+    // Everything beyond the decode batch went to KV pages.
+    let free = backend.free_state_bytes().unwrap().unwrap();
+    assert!(
+        free < 2 * pool.bytes_per_block,
+        "free {free}, pool {pool:?}"
+    );
+}
