@@ -178,10 +178,13 @@ impl OpClass {
             | TensorOp::GatedNorm { .. }
             | TensorOp::UnitNorm { .. }
             | TensorOp::HeadClip { .. }
-            | TensorOp::DepthMix { .. } => Self::Norm,
+            | TensorOp::DepthMix { .. }
+            | TensorOp::LayerNorm { .. } => Self::Norm,
             TensorOp::Rope { .. } => Self::Rope,
             TensorOp::Silu
             | TensorOp::GeluTanh
+            | TensorOp::GeluErf
+            | TensorOp::Bias
             | TensorOp::Sigmoid
             | TensorOp::Softcap { .. }
             | TensorOp::Subtract

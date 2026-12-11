@@ -13,6 +13,7 @@ mod precision;
 mod request;
 mod scheduling;
 mod state_recipe;
+mod stem;
 mod tokens;
 mod topology;
 mod workload;
@@ -62,6 +63,7 @@ pub use scheduling::{
     CostModelInspection, CostObservation, CostQuery, ExecutionTiming, PageGrowth, PrefillGeometry,
     SchedulerConfig, SelectionEvidence, SelectionReason, TenantQuota, TimingSource,
 };
+pub use stem::{ConvStem, StemActivation, StemLayer, StemPositions};
 pub use tokens::{ExecutionInput, OutputReadout, TokenBuffer, TokenSpan};
 pub use topology::{
     Application, BlockResidual, GateUpRows, HyperConnection, Loop, MessageQueries, PleEncoder,

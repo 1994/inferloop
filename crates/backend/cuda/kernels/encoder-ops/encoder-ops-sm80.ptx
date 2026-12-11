@@ -17,24 +17,25 @@
 // _ZZ26encoder_qkv_norm_rope_bf16E8partials has been demoted
 // _ZZ31encoder_qkv_norm_rope_head_bf16E8partials has been demoted
 // _ZZ34encoder_vision_pool_unit_norm_bf16E8partials has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db19rmsnorm_vec128_implILi1EEEvPtPKtS4_iiffE8partials has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db19rmsnorm_vec128_implILi2EEEvPtPKtS4_iiffE8partials has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db30post_norm_residual_vec128_implILi1EEEvPtPKtS4_S4_iifE8partials has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db30post_norm_residual_vec128_implILi2EEEvPtPKtS4_S4_iifE8partials has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db33post_norm_res_rmsnorm_vec128_implILi1EEEvPtS2_PKtS4_S4_S4_iifE8partials has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db33post_norm_res_rmsnorm_vec128_implILi2EEEvPtS2_PKtS4_S4_S4_iifE8partials has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q has been demoted
-// _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv has been demoted
+// _ZZ27encoder_layernorm_bias_bf16E8partials has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db19rmsnorm_vec128_implILi1EEEvPtPKtS4_iiffE8partials has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db19rmsnorm_vec128_implILi2EEEvPtPKtS4_iiffE8partials has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db30post_norm_residual_vec128_implILi1EEEvPtPKtS4_S4_iifE8partials has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db30post_norm_residual_vec128_implILi2EEEvPtPKtS4_S4_iifE8partials has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db33post_norm_res_rmsnorm_vec128_implILi1EEEvPtS2_PKtS4_S4_S4_iifE8partials has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db33post_norm_res_rmsnorm_vec128_implILi2EEEvPtS2_PKtS4_S4_S4_iifE8partials has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q has been demoted
+// _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv has been demoted
 
 .visible .entry encoder_embed_scale_bf16(
 	.param .u64 encoder_embed_scale_bf16_param_0,
@@ -593,7 +594,7 @@ $L__BB1_28:
 	.reg .b32 	%r<353>;
 	.reg .b64 	%rd<98>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db19rmsnorm_vec128_implILi1EEEvPtPKtS4_iiffE8partials[16];
+	.shared .align 4 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db19rmsnorm_vec128_implILi1EEEvPtPKtS4_iiffE8partials[16];
 
 	ld.param.u64 	%rd55, [encoder_rmsnorm_bf16_v128_param_0];
 	ld.param.u64 	%rd56, [encoder_rmsnorm_bf16_v128_param_1];
@@ -621,7 +622,7 @@ $L__BB1_28:
 	and.pred  	%p4, %p3, %p2;
 	shr.u32 	%r50, %r1, 3;
 	and.b32  	%r51, %r50, 536870908;
-	mov.u32 	%r52, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db19rmsnorm_vec128_implILi1EEEvPtPKtS4_iiffE8partials;
+	mov.u32 	%r52, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db19rmsnorm_vec128_implILi1EEEvPtPKtS4_iiffE8partials;
 	add.s32 	%r5, %r52, %r51;
 	and.b32  	%r6, %r1, 31;
 	shl.b32 	%r53, %r1, 2;
@@ -1582,7 +1583,7 @@ $L__BB2_51:
 	.reg .b32 	%r<357>;
 	.reg .b64 	%rd<98>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db19rmsnorm_vec128_implILi2EEEvPtPKtS4_iiffE8partials[32];
+	.shared .align 4 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db19rmsnorm_vec128_implILi2EEEvPtPKtS4_iiffE8partials[32];
 
 	ld.param.u64 	%rd55, [encoder_rmsnorm_bf16_p256_param_0];
 	ld.param.u64 	%rd56, [encoder_rmsnorm_bf16_p256_param_1];
@@ -1613,7 +1614,7 @@ $L__BB2_51:
 	and.pred  	%p4, %p3, %p2;
 	shr.u32 	%r53, %r1, 3;
 	and.b32  	%r54, %r53, 536870908;
-	mov.u32 	%r55, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db19rmsnorm_vec128_implILi2EEEvPtPKtS4_iiffE8partials;
+	mov.u32 	%r55, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db19rmsnorm_vec128_implILi2EEEvPtPKtS4_iiffE8partials;
 	add.s32 	%r5, %r55, %r54;
 	and.b32  	%r6, %r1, 31;
 	shl.b32 	%r56, %r50, 2;
@@ -3082,7 +3083,7 @@ $L__BB4_32:
 	.reg .b32 	%r<241>;
 	.reg .b64 	%rd<58>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db30post_norm_residual_vec128_implILi1EEEvPtPKtS4_S4_iifE8partials[16];
+	.shared .align 4 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db30post_norm_residual_vec128_implILi1EEEvPtPKtS4_S4_iifE8partials[16];
 
 	ld.param.u64 	%rd33, [encoder_post_norm_residual_bf16_v128_param_0];
 	ld.param.u64 	%rd34, [encoder_post_norm_residual_bf16_v128_param_1];
@@ -3111,7 +3112,7 @@ $L__BB4_32:
 	and.pred  	%p5, %p4, %p3;
 	shr.u32 	%r42, %r1, 3;
 	and.b32  	%r43, %r42, 536870908;
-	mov.u32 	%r44, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db30post_norm_residual_vec128_implILi1EEEvPtPKtS4_S4_iifE8partials;
+	mov.u32 	%r44, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db30post_norm_residual_vec128_implILi1EEEvPtPKtS4_S4_iifE8partials;
 	add.s32 	%r4, %r44, %r43;
 	and.b32  	%r5, %r1, 31;
 	shl.b32 	%r45, %r1, 2;
@@ -3691,7 +3692,7 @@ $L__BB5_37:
 	.reg .b32 	%r<245>;
 	.reg .b64 	%rd<58>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db30post_norm_residual_vec128_implILi2EEEvPtPKtS4_S4_iifE8partials[32];
+	.shared .align 4 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db30post_norm_residual_vec128_implILi2EEEvPtPKtS4_S4_iifE8partials[32];
 
 	ld.param.u64 	%rd33, [encoder_post_norm_residual_bf16_p256_param_0];
 	ld.param.u64 	%rd34, [encoder_post_norm_residual_bf16_p256_param_1];
@@ -3723,7 +3724,7 @@ $L__BB5_37:
 	and.pred  	%p5, %p4, %p3;
 	shr.u32 	%r45, %r1, 3;
 	and.b32  	%r46, %r45, 536870908;
-	mov.u32 	%r47, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db30post_norm_residual_vec128_implILi2EEEvPtPKtS4_S4_iifE8partials;
+	mov.u32 	%r47, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db30post_norm_residual_vec128_implILi2EEEvPtPKtS4_S4_iifE8partials;
 	add.s32 	%r4, %r47, %r46;
 	and.b32  	%r5, %r1, 31;
 	shl.b32 	%r48, %r41, 2;
@@ -5137,7 +5138,7 @@ $L__BB7_49:
 	.reg .b32 	%r<417>;
 	.reg .b64 	%rd<94>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db33post_norm_res_rmsnorm_vec128_implILi1EEEvPtS2_PKtS4_S4_S4_iifE8partials[16];
+	.shared .align 4 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db33post_norm_res_rmsnorm_vec128_implILi1EEEvPtS2_PKtS4_S4_S4_iifE8partials[16];
 
 	ld.param.u64 	%rd55, [encoder_post_norm_res_rmsnorm_bf16_v128_param_0];
 	ld.param.u64 	%rd56, [encoder_post_norm_res_rmsnorm_bf16_v128_param_1];
@@ -5172,7 +5173,7 @@ $L__BB7_49:
 	and.pred  	%p5, %p4, %p3;
 	shr.u32 	%r63, %r1, 3;
 	and.b32  	%r64, %r63, 536870908;
-	mov.u32 	%r65, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db33post_norm_res_rmsnorm_vec128_implILi1EEEvPtS2_PKtS4_S4_S4_iifE8partials;
+	mov.u32 	%r65, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db33post_norm_res_rmsnorm_vec128_implILi1EEEvPtS2_PKtS4_S4_S4_iifE8partials;
 	add.s32 	%r4, %r65, %r64;
 	and.b32  	%r5, %r1, 31;
 	shl.b32 	%r66, %r1, 2;
@@ -6173,7 +6174,7 @@ $L__BB8_57:
 	.reg .b32 	%r<421>;
 	.reg .b64 	%rd<94>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db33post_norm_res_rmsnorm_vec128_implILi2EEEvPtS2_PKtS4_S4_S4_iifE8partials[32];
+	.shared .align 4 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db33post_norm_res_rmsnorm_vec128_implILi2EEEvPtS2_PKtS4_S4_S4_iifE8partials[32];
 
 	ld.param.u64 	%rd55, [encoder_post_norm_res_rmsnorm_bf16_p256_param_0];
 	ld.param.u64 	%rd56, [encoder_post_norm_res_rmsnorm_bf16_p256_param_1];
@@ -6211,7 +6212,7 @@ $L__BB8_57:
 	and.pred  	%p5, %p4, %p3;
 	shr.u32 	%r66, %r1, 3;
 	and.b32  	%r67, %r66, 536870908;
-	mov.u32 	%r68, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db33post_norm_res_rmsnorm_vec128_implILi2EEEvPtS2_PKtS4_S4_S4_iifE8partials;
+	mov.u32 	%r68, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db33post_norm_res_rmsnorm_vec128_implILi2EEEvPtS2_PKtS4_S4_S4_iifE8partials;
 	add.s32 	%r4, %r68, %r67;
 	and.b32  	%r5, %r1, 31;
 	shl.b32 	%r69, %r62, 2;
@@ -8870,9 +8871,9 @@ $L__BB13_32:
 	.reg .b32 	%r<2305>;
 	.reg .b64 	%rd<200>;
 	// demoted variable
-	.shared .align 16 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q[32768];
+	.shared .align 16 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q[32768];
 	// demoted variable
-	.shared .align 16 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv[16384];
+	.shared .align 16 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv[16384];
 
 	ld.param.u64 	%rd16, [encoder_bidir_attn_bf16_d256_param_1];
 	ld.param.u64 	%rd11, [encoder_bidir_attn_bf16_d256_param_2];
@@ -8957,7 +8958,7 @@ $L__BB14_7:
 	and.b32  	%r268, %r13, 7;
 	xor.b32  	%r269, %r268, %r12;
 	shl.b32 	%r270, %r13, 9;
-	mov.u32 	%r271, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
+	mov.u32 	%r271, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
 	add.s32 	%r272, %r271, %r270;
 	shl.b32 	%r273, %r269, 4;
 	add.s32 	%r274, %r272, %r273;
@@ -9001,7 +9002,7 @@ $L__BB14_12:
 	and.b32  	%r290, %r28, 7;
 	xor.b32  	%r291, %r290, %r26;
 	shl.b32 	%r292, %r28, 9;
-	mov.u32 	%r293, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
+	mov.u32 	%r293, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
 	add.s32 	%r294, %r293, %r292;
 	shl.b32 	%r295, %r291, 4;
 	add.s32 	%r296, %r294, %r295;
@@ -9280,7 +9281,7 @@ $L__BB14_23:
 	and.b32  	%r365, %r362, 31;
 	xor.b32  	%r366, %r364, %r365;
 	shl.b32 	%r367, %r363, 9;
-	mov.u32 	%r368, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r368, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	add.s32 	%r369, %r368, %r367;
 	shl.b32 	%r370, %r366, 4;
 	add.s32 	%r81, %r369, %r370;
@@ -9554,7 +9555,7 @@ $L__BB14_45:
 	and.b32  	%r1168, %r1167, 7;
 	xor.b32  	%r1169, %r1164, %r1168;
 	shl.b32 	%r1170, %r1167, 9;
-	mov.u32 	%r1171, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
+	mov.u32 	%r1171, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
 	add.s32 	%r1172, %r1171, %r1170;
 	shl.b32 	%r1173, %r1169, 4;
 	add.s32 	%r1114, %r1172, %r1173;
@@ -10275,7 +10276,7 @@ $L__BB14_58:
 	ld.global.nc.v4.u32 	{%r2289, %r2290, %r2291, %r2292}, [%rd155];
 
 $L__BB14_60:
-	mov.u32 	%r2214, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r2214, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	and.b32  	%r1345, %r193, 7;
 	xor.b32  	%r1346, %r1345, %r191;
 	shl.b32 	%r1347, %r193, 9;
@@ -10305,7 +10306,7 @@ $L__BB14_60:
 	ld.global.nc.v4.u32 	{%r2293, %r2294, %r2295, %r2296}, [%rd164];
 
 $L__BB14_62:
-	mov.u32 	%r2215, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r2215, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	and.b32  	%r1363, %r203, 7;
 	xor.b32  	%r1364, %r1363, %r191;
 	shl.b32 	%r1365, %r203, 9;
@@ -10337,7 +10338,7 @@ $L__BB14_62:
 	ld.global.nc.v4.u32 	{%r2297, %r2298, %r2299, %r2300}, [%rd173];
 
 $L__BB14_64:
-	mov.u32 	%r2216, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r2216, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	and.b32  	%r1381, %r213, 7;
 	xor.b32  	%r1382, %r1381, %r191;
 	shl.b32 	%r1383, %r213, 9;
@@ -10367,7 +10368,7 @@ $L__BB14_64:
 	ld.global.nc.v4.u32 	{%r2301, %r2302, %r2303, %r2304}, [%rd182];
 
 $L__BB14_66:
-	mov.u32 	%r2217, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r2217, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	and.b32  	%r1395, %r223, 7;
 	xor.b32  	%r1396, %r1395, %r191;
 	shl.b32 	%r1397, %r223, 9;
@@ -10936,7 +10937,7 @@ $L__BB14_139:
 	ex2.approx.f32 	%f2296, %f1454;
 
 $L__BB14_141:
-	mov.u32 	%r2213, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r2213, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	mov.u32 	%r2207, %tid.x;
 	and.b32  	%r2206, %r2207, 31;
 	shr.u32 	%r2205, %r2206, 4;
@@ -12714,9 +12715,9 @@ $L__BB14_274:
 	.reg .b32 	%r<2309>;
 	.reg .b64 	%rd<200>;
 	// demoted variable
-	.shared .align 16 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q[16384];
+	.shared .align 16 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q[16384];
 	// demoted variable
-	.shared .align 16 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv[16384];
+	.shared .align 16 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv[16384];
 
 	ld.param.u64 	%rd16, [encoder_bidir_attn_bf16_d256_br32_param_1];
 	ld.param.u64 	%rd11, [encoder_bidir_attn_bf16_d256_br32_param_2];
@@ -12805,7 +12806,7 @@ $L__BB15_7:
 	and.b32  	%r272, %r14, 7;
 	xor.b32  	%r273, %r272, %r13;
 	shl.b32 	%r274, %r14, 9;
-	mov.u32 	%r275, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
+	mov.u32 	%r275, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
 	add.s32 	%r276, %r275, %r274;
 	shl.b32 	%r277, %r273, 4;
 	add.s32 	%r278, %r276, %r277;
@@ -12849,7 +12850,7 @@ $L__BB15_12:
 	and.b32  	%r294, %r29, 7;
 	xor.b32  	%r295, %r294, %r27;
 	shl.b32 	%r296, %r29, 9;
-	mov.u32 	%r297, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
+	mov.u32 	%r297, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
 	add.s32 	%r298, %r297, %r296;
 	shl.b32 	%r299, %r295, 4;
 	add.s32 	%r300, %r298, %r299;
@@ -13128,7 +13129,7 @@ $L__BB15_23:
 	and.b32  	%r369, %r366, 31;
 	xor.b32  	%r370, %r368, %r369;
 	shl.b32 	%r371, %r367, 9;
-	mov.u32 	%r372, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r372, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	add.s32 	%r373, %r372, %r371;
 	shl.b32 	%r374, %r370, 4;
 	add.s32 	%r82, %r373, %r374;
@@ -13402,7 +13403,7 @@ $L__BB15_45:
 	and.b32  	%r1172, %r1171, 7;
 	xor.b32  	%r1173, %r1168, %r1172;
 	shl.b32 	%r1174, %r1171, 9;
-	mov.u32 	%r1175, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
+	mov.u32 	%r1175, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
 	add.s32 	%r1176, %r1175, %r1174;
 	shl.b32 	%r1177, %r1173, 4;
 	add.s32 	%r1118, %r1176, %r1177;
@@ -14123,7 +14124,7 @@ $L__BB15_58:
 	ld.global.nc.v4.u32 	{%r2293, %r2294, %r2295, %r2296}, [%rd155];
 
 $L__BB15_60:
-	mov.u32 	%r2218, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r2218, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	and.b32  	%r1349, %r194, 7;
 	xor.b32  	%r1350, %r1349, %r192;
 	shl.b32 	%r1351, %r194, 9;
@@ -14153,7 +14154,7 @@ $L__BB15_60:
 	ld.global.nc.v4.u32 	{%r2297, %r2298, %r2299, %r2300}, [%rd164];
 
 $L__BB15_62:
-	mov.u32 	%r2219, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r2219, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	and.b32  	%r1367, %r204, 7;
 	xor.b32  	%r1368, %r1367, %r192;
 	shl.b32 	%r1369, %r204, 9;
@@ -14185,7 +14186,7 @@ $L__BB15_62:
 	ld.global.nc.v4.u32 	{%r2301, %r2302, %r2303, %r2304}, [%rd173];
 
 $L__BB15_64:
-	mov.u32 	%r2220, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r2220, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	and.b32  	%r1385, %r214, 7;
 	xor.b32  	%r1386, %r1385, %r192;
 	shl.b32 	%r1387, %r214, 9;
@@ -14215,7 +14216,7 @@ $L__BB15_64:
 	ld.global.nc.v4.u32 	{%r2305, %r2306, %r2307, %r2308}, [%rd182];
 
 $L__BB15_66:
-	mov.u32 	%r2221, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r2221, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	and.b32  	%r1399, %r224, 7;
 	xor.b32  	%r1400, %r1399, %r192;
 	shl.b32 	%r1401, %r224, 9;
@@ -14784,7 +14785,7 @@ $L__BB15_139:
 	ex2.approx.f32 	%f2296, %f1454;
 
 $L__BB15_141:
-	mov.u32 	%r2217, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r2217, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi256ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	mov.u32 	%r2211, %tid.x;
 	and.b32  	%r2210, %r2211, 31;
 	shr.u32 	%r2209, %r2210, 4;
@@ -16562,9 +16563,9 @@ $L__BB15_274:
 	.reg .b32 	%r<1752>;
 	.reg .b64 	%rd<466>;
 	// demoted variable
-	.shared .align 16 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv[32768];
+	.shared .align 16 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv[32768];
 	// demoted variable
-	.shared .align 4 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s[16384];
+	.shared .align 4 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s[16384];
 
 	ld.param.u64 	%rd9, [encoder_bidir_attn_bf16_d512_param_0];
 	ld.param.u64 	%rd15, [encoder_bidir_attn_bf16_d512_param_1];
@@ -16654,7 +16655,7 @@ $L__BB16_7:
 	and.b32  	%r356, %r14, 7;
 	xor.b32  	%r357, %r356, %r13;
 	shl.b32 	%r358, %r14, 10;
-	mov.u32 	%r359, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r359, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	add.s32 	%r360, %r359, %r358;
 	shl.b32 	%r361, %r357, 4;
 	add.s32 	%r362, %r360, %r361;
@@ -16698,7 +16699,7 @@ $L__BB16_12:
 	and.b32  	%r378, %r29, 7;
 	xor.b32  	%r379, %r378, %r27;
 	shl.b32 	%r380, %r29, 10;
-	mov.u32 	%r381, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r381, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	add.s32 	%r382, %r381, %r380;
 	shl.b32 	%r383, %r379, 4;
 	add.s32 	%r384, %r382, %r383;
@@ -16806,7 +16807,7 @@ $L__BB16_19:
 	xor.b32  	%r481, %r479, %r480;
 	shl.b32 	%r482, %r481, 4;
 	shl.b32 	%r483, %r475, 10;
-	mov.u32 	%r484, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r484, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	add.s32 	%r485, %r484, %r483;
 	add.s32 	%r434, %r485, %r482;
 	// begin inline asm
@@ -17481,7 +17482,7 @@ $L__BB16_45:
 	or.b32  	%r986, %r984, %r985;
 	shl.b32 	%r987, %r1662, 6;
 	and.b32  	%r988, %r987, -8192;
-	mov.u32 	%r989, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s;
+	mov.u32 	%r989, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s;
 	add.s32 	%r990, %r989, %r988;
 	and.b32  	%r991, %r987, 6144;
 	add.s32 	%r992, %r990, %r991;
@@ -17775,7 +17776,7 @@ $L__BB16_69:
 	and.b32  	%r1638, %r1639, 896;
 	shl.b32 	%r1637, %r1654, 6;
 	and.b32  	%r1636, %r1637, -8192;
-	mov.u32 	%r1635, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s;
+	mov.u32 	%r1635, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi32ELi256ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s;
 	add.s32 	%r1634, %r1635, %r1636;
 	add.s32 	%r1142, %r1634, %r1638;
 	add.s32 	%r301, %r1142, %r1640;
@@ -19755,9 +19756,9 @@ $L__BB16_240:
 	.reg .b32 	%r<1740>;
 	.reg .b64 	%rd<466>;
 	// demoted variable
-	.shared .align 16 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv[32768];
+	.shared .align 16 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv[32768];
 	// demoted variable
-	.shared .align 4 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s[8192];
+	.shared .align 4 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s[8192];
 
 	ld.param.u64 	%rd9, [encoder_bidir_attn_bf16_d512_br16_param_0];
 	ld.param.u64 	%rd15, [encoder_bidir_attn_bf16_d512_br16_param_1];
@@ -19847,7 +19848,7 @@ $L__BB17_7:
 	and.b32  	%r356, %r14, 7;
 	xor.b32  	%r357, %r356, %r13;
 	shl.b32 	%r358, %r14, 10;
-	mov.u32 	%r359, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r359, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	add.s32 	%r360, %r359, %r358;
 	shl.b32 	%r361, %r357, 4;
 	add.s32 	%r362, %r360, %r361;
@@ -19891,7 +19892,7 @@ $L__BB17_12:
 	and.b32  	%r378, %r29, 7;
 	xor.b32  	%r379, %r378, %r27;
 	shl.b32 	%r380, %r29, 10;
-	mov.u32 	%r381, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r381, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	add.s32 	%r382, %r381, %r380;
 	shl.b32 	%r383, %r379, 4;
 	add.s32 	%r384, %r382, %r383;
@@ -19995,7 +19996,7 @@ $L__BB17_19:
 	xor.b32  	%r477, %r475, %r476;
 	shl.b32 	%r478, %r8, 10;
 	and.b32  	%r479, %r478, 15360;
-	mov.u32 	%r480, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r480, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	add.s32 	%r481, %r480, %r479;
 	shl.b32 	%r482, %r477, 4;
 	add.s32 	%r434, %r481, %r482;
@@ -20670,7 +20671,7 @@ $L__BB17_45:
 	or.b32  	%r982, %r980, %r981;
 	shl.b32 	%r983, %r1650, 6;
 	and.b32  	%r984, %r983, 6144;
-	mov.u32 	%r985, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s;
+	mov.u32 	%r985, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s;
 	add.s32 	%r986, %r985, %r984;
 	shl.b32 	%r987, %r1650, 5;
 	and.b32  	%r988, %r987, 896;
@@ -20960,7 +20961,7 @@ $L__BB17_69:
 	shl.b32 	%r1628, %r1629, 2;
 	shl.b32 	%r1627, %r1642, 5;
 	and.b32  	%r1626, %r1627, 896;
-	mov.u32 	%r1625, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s;
+	mov.u32 	%r1625, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db20bidir_attn_d512_implILi16ELi128ELi4EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_s;
 	add.s32 	%r1133, %r1625, %r1626;
 	add.s32 	%r301, %r1133, %r1628;
 	add.s32 	%r302, %r1133, %r1630;
@@ -22939,9 +22940,9 @@ $L__BB17_240:
 	.reg .b32 	%r<1150>;
 	.reg .b64 	%rd<182>;
 	// demoted variable
-	.shared .align 16 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q[8192];
+	.shared .align 16 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q[8192];
 	// demoted variable
-	.shared .align 16 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv[4096];
+	.shared .align 16 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv[4096];
 
 	ld.param.u64 	%rd19, [encoder_bidir_attn_bf16_d64_param_1];
 	ld.param.u64 	%rd20, [encoder_bidir_attn_bf16_d64_param_2];
@@ -23030,7 +23031,7 @@ $L__BB18_7:
 	and.b32  	%r299, %r15, 7;
 	xor.b32  	%r300, %r299, %r14;
 	shl.b32 	%r301, %r15, 7;
-	mov.u32 	%r302, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
+	mov.u32 	%r302, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
 	add.s32 	%r303, %r302, %r301;
 	shl.b32 	%r304, %r300, 4;
 	add.s32 	%r305, %r303, %r304;
@@ -23074,7 +23075,7 @@ $L__BB18_12:
 	and.b32  	%r321, %r30, 7;
 	xor.b32  	%r322, %r321, %r28;
 	shl.b32 	%r323, %r30, 7;
-	mov.u32 	%r324, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
+	mov.u32 	%r324, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
 	add.s32 	%r325, %r324, %r323;
 	shl.b32 	%r326, %r322, 4;
 	add.s32 	%r327, %r325, %r326;
@@ -23261,14 +23262,14 @@ $L__BB18_21:
 	shl.b32 	%r405, %r404, 4;
 	shl.b32 	%r406, %r7, 7;
 	and.b32  	%r407, %r406, 1920;
-	mov.u32 	%r408, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r408, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	add.s32 	%r409, %r408, %r407;
 	add.s32 	%r410, %r409, 2048;
 	add.s32 	%r85, %r410, %r405;
 	and.b32  	%r86, %r403, 3;
 	xor.b32  	%r411, %r390, %r389;
 	shl.b32 	%r412, %r388, 7;
-	mov.u32 	%r413, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
+	mov.u32 	%r413, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi64ELi128ELi1EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
 	add.s32 	%r414, %r413, %r412;
 	shl.b32 	%r415, %r411, 4;
 	add.s32 	%r87, %r414, %r415;
@@ -24942,9 +24943,9 @@ $L__BB18_178:
 	.reg .b32 	%r<1154>;
 	.reg .b64 	%rd<182>;
 	// demoted variable
-	.shared .align 16 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q[4096];
+	.shared .align 16 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q[4096];
 	// demoted variable
-	.shared .align 16 .b8 _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv[4096];
+	.shared .align 16 .b8 _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv[4096];
 
 	ld.param.u64 	%rd19, [encoder_bidir_attn_bf16_d64_br32_param_1];
 	ld.param.u64 	%rd20, [encoder_bidir_attn_bf16_d64_br32_param_2];
@@ -25037,7 +25038,7 @@ $L__BB19_7:
 	and.b32  	%r303, %r16, 7;
 	xor.b32  	%r304, %r303, %r15;
 	shl.b32 	%r305, %r16, 7;
-	mov.u32 	%r306, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
+	mov.u32 	%r306, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
 	add.s32 	%r307, %r306, %r305;
 	shl.b32 	%r308, %r304, 4;
 	add.s32 	%r309, %r307, %r308;
@@ -25081,7 +25082,7 @@ $L__BB19_12:
 	and.b32  	%r325, %r31, 7;
 	xor.b32  	%r326, %r325, %r29;
 	shl.b32 	%r327, %r31, 7;
-	mov.u32 	%r328, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
+	mov.u32 	%r328, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
 	add.s32 	%r329, %r328, %r327;
 	shl.b32 	%r330, %r326, 4;
 	add.s32 	%r331, %r329, %r330;
@@ -25268,14 +25269,14 @@ $L__BB19_21:
 	shl.b32 	%r409, %r408, 4;
 	shl.b32 	%r410, %r8, 7;
 	and.b32  	%r411, %r410, 1920;
-	mov.u32 	%r412, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
+	mov.u32 	%r412, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE7smem_kv;
 	add.s32 	%r413, %r412, %r411;
 	add.s32 	%r414, %r413, 2048;
 	add.s32 	%r86, %r414, %r409;
 	and.b32  	%r87, %r407, 3;
 	xor.b32  	%r415, %r394, %r393;
 	shl.b32 	%r416, %r392, 7;
-	mov.u32 	%r417, _ZZN45_INTERNAL_c57a22ff_14_encoder_ops_cu_049d34db47_GLOBAL__N__c57a22ff_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
+	mov.u32 	%r417, _ZZN45_INTERNAL_30f9d2b8_14_encoder_ops_cu_049d34db47_GLOBAL__N__30f9d2b8_14_encoder_ops_cu_049d34db22bidir_attn_full_d_implILi64ELi32ELi64ELi2EEEvPtPKtS4_S4_PKjS6_S6_iiiifE6smem_q;
 	add.s32 	%r418, %r417, %r416;
 	shl.b32 	%r419, %r415, 4;
 	add.s32 	%r88, %r418, %r419;
@@ -27993,6 +27994,951 @@ $L__BB24_9:
 	st.global.u16 	[%rd2], %rs7;
 
 $L__BB24_11:
+	ret;
+
+}
+	// .globl	encoder_layernorm_bias_bf16
+.visible .entry encoder_layernorm_bias_bf16(
+	.param .u64 encoder_layernorm_bias_bf16_param_0,
+	.param .u64 encoder_layernorm_bias_bf16_param_1,
+	.param .u64 encoder_layernorm_bias_bf16_param_2,
+	.param .u64 encoder_layernorm_bias_bf16_param_3,
+	.param .u32 encoder_layernorm_bias_bf16_param_4,
+	.param .u32 encoder_layernorm_bias_bf16_param_5,
+	.param .f32 encoder_layernorm_bias_bf16_param_6
+)
+{
+	.reg .pred 	%p<41>;
+	.reg .b16 	%rs<31>;
+	.reg .f32 	%f<138>;
+	.reg .b32 	%r<179>;
+	.reg .b64 	%rd<83>;
+	// demoted variable
+	.shared .align 4 .b8 _ZZ27encoder_layernorm_bias_bf16E8partials[32];
+
+	ld.param.u64 	%rd42, [encoder_layernorm_bias_bf16_param_0];
+	ld.param.u64 	%rd43, [encoder_layernorm_bias_bf16_param_1];
+	ld.param.u64 	%rd44, [encoder_layernorm_bias_bf16_param_2];
+	ld.param.u64 	%rd45, [encoder_layernorm_bias_bf16_param_3];
+	ld.param.u32 	%r34, [encoder_layernorm_bias_bf16_param_4];
+	ld.param.u32 	%r33, [encoder_layernorm_bias_bf16_param_5];
+	ld.param.f32 	%f24, [encoder_layernorm_bias_bf16_param_6];
+	cvta.to.global.u64 	%rd1, %rd42;
+	cvta.to.global.u64 	%rd2, %rd45;
+	cvta.to.global.u64 	%rd3, %rd44;
+	cvta.to.global.u64 	%rd4, %rd43;
+	mov.u32 	%r1, %ctaid.x;
+	setp.ge.s32 	%p1, %r1, %r34;
+	@%p1 bra 	$L__BB25_30;
+
+	cvt.s64.s32 	%rd5, %r1;
+	cvt.s64.s32 	%rd6, %r33;
+	mov.u32 	%r177, %tid.x;
+	setp.ge.s32 	%p2, %r177, %r33;
+	mov.f32 	%f130, 0f00000000;
+	@%p2 bra 	$L__BB25_8;
+
+	not.b32 	%r35, %r177;
+	add.s32 	%r3, %r35, %r33;
+	shr.u32 	%r36, %r3, 8;
+	add.s32 	%r37, %r36, 1;
+	and.b32  	%r168, %r37, 3;
+	setp.eq.s32 	%p3, %r168, 0;
+	mov.f32 	%f130, 0f00000000;
+	mov.u32 	%r169, %r177;
+	@%p3 bra 	$L__BB25_5;
+
+	mul.lo.s64 	%rd46, %rd5, %rd6;
+	cvt.s64.s32 	%rd47, %r177;
+	add.s64 	%rd48, %rd46, %rd47;
+	shl.b64 	%rd49, %rd48, 1;
+	add.s64 	%rd72, %rd4, %rd49;
+	mov.f32 	%f130, 0f00000000;
+	mov.u32 	%r169, %r177;
+
+$L__BB25_4:
+	.pragma "nounroll";
+	ld.global.nc.u16 	%rs1, [%rd72];
+	cvt.u32.u16 	%r38, %rs1;
+	shl.b32 	%r39, %r38, 16;
+	mov.b32 	%f29, %r39;
+	add.rn.f32 	%f130, %f130, %f29;
+	add.s32 	%r169, %r169, 256;
+	add.s64 	%rd72, %rd72, 512;
+	add.s32 	%r168, %r168, -1;
+	setp.ne.s32 	%p4, %r168, 0;
+	@%p4 bra 	$L__BB25_4;
+
+$L__BB25_5:
+	setp.lt.u32 	%p5, %r3, 768;
+	@%p5 bra 	$L__BB25_8;
+
+	mul.lo.s64 	%rd50, %rd5, %rd6;
+	cvt.s64.s32 	%rd51, %r169;
+	add.s64 	%rd52, %rd50, %rd51;
+	shl.b64 	%rd53, %rd52, 1;
+	add.s64 	%rd73, %rd4, %rd53;
+
+$L__BB25_7:
+	ld.global.nc.u16 	%rs2, [%rd73];
+	cvt.u32.u16 	%r40, %rs2;
+	shl.b32 	%r41, %r40, 16;
+	mov.b32 	%f30, %r41;
+	add.rn.f32 	%f31, %f130, %f30;
+	ld.global.nc.u16 	%rs3, [%rd73+512];
+	cvt.u32.u16 	%r42, %rs3;
+	shl.b32 	%r43, %r42, 16;
+	mov.b32 	%f32, %r43;
+	add.rn.f32 	%f33, %f31, %f32;
+	ld.global.nc.u16 	%rs4, [%rd73+1024];
+	cvt.u32.u16 	%r44, %rs4;
+	shl.b32 	%r45, %r44, 16;
+	mov.b32 	%f34, %r45;
+	add.rn.f32 	%f35, %f33, %f34;
+	ld.global.nc.u16 	%rs5, [%rd73+1536];
+	cvt.u32.u16 	%r46, %rs5;
+	shl.b32 	%r47, %r46, 16;
+	mov.b32 	%f36, %r47;
+	add.rn.f32 	%f130, %f35, %f36;
+	add.s64 	%rd73, %rd73, 2048;
+	add.s32 	%r169, %r169, 1024;
+	setp.lt.s32 	%p6, %r169, %r33;
+	@%p6 bra 	$L__BB25_7;
+
+$L__BB25_8:
+	mov.b32 	%r48, %f130;
+	mov.u32 	%r49, 31;
+	mov.u32 	%r50, 16;
+	mov.u32 	%r51, -1;
+	shfl.sync.bfly.b32 	%r52|%p7, %r48, %r50, %r49, %r51;
+	mov.b32 	%f37, %r52;
+	add.rn.f32 	%f38, %f130, %f37;
+	mov.b32 	%r53, %f38;
+	mov.u32 	%r54, 8;
+	shfl.sync.bfly.b32 	%r55|%p8, %r53, %r54, %r49, %r51;
+	mov.b32 	%f39, %r55;
+	add.rn.f32 	%f40, %f38, %f39;
+	mov.b32 	%r56, %f40;
+	mov.u32 	%r57, 4;
+	shfl.sync.bfly.b32 	%r58|%p9, %r56, %r57, %r49, %r51;
+	mov.b32 	%f41, %r58;
+	add.rn.f32 	%f42, %f40, %f41;
+	mov.b32 	%r59, %f42;
+	mov.u32 	%r60, 2;
+	shfl.sync.bfly.b32 	%r61|%p10, %r59, %r60, %r49, %r51;
+	mov.b32 	%f43, %r61;
+	add.rn.f32 	%f44, %f42, %f43;
+	mov.b32 	%r62, %f44;
+	mov.u32 	%r63, 1;
+	shfl.sync.bfly.b32 	%r64|%p11, %r62, %r63, %r49, %r51;
+	mov.b32 	%f45, %r64;
+	add.rn.f32 	%f8, %f44, %f45;
+	and.b32  	%r12, %r177, 31;
+	setp.ne.s32 	%p12, %r12, 0;
+	shr.u32 	%r65, %r177, 3;
+	and.b32  	%r66, %r65, 536870908;
+	mov.u32 	%r67, _ZZ27encoder_layernorm_bias_bf16E8partials;
+	add.s32 	%r13, %r67, %r66;
+	@%p12 bra 	$L__BB25_10;
+
+	st.shared.f32 	[%r13], %f8;
+
+$L__BB25_10:
+	bar.sync 	0;
+	shl.b32 	%r68, %r12, 2;
+	add.s32 	%r14, %r67, %r68;
+	setp.gt.u32 	%p13, %r12, 7;
+	mov.f32 	%f136, 0f00000000;
+	mov.f32 	%f131, %f136;
+	@%p13 bra 	$L__BB25_12;
+
+	ld.shared.f32 	%f131, [%r14];
+
+$L__BB25_12:
+	bar.sync 	0;
+	mov.b32 	%r70, %f131;
+	mov.u32 	%r71, 31;
+	mov.u32 	%r72, 16;
+	mov.u32 	%r73, -1;
+	shfl.sync.bfly.b32 	%r74|%p14, %r70, %r72, %r71, %r73;
+	mov.b32 	%f48, %r74;
+	add.rn.f32 	%f49, %f131, %f48;
+	mov.b32 	%r75, %f49;
+	mov.u32 	%r76, 8;
+	shfl.sync.bfly.b32 	%r77|%p15, %r75, %r76, %r71, %r73;
+	mov.b32 	%f50, %r77;
+	add.rn.f32 	%f51, %f49, %f50;
+	mov.b32 	%r78, %f51;
+	mov.u32 	%r79, 4;
+	shfl.sync.bfly.b32 	%r80|%p16, %r78, %r79, %r71, %r73;
+	mov.b32 	%f52, %r80;
+	add.rn.f32 	%f53, %f51, %f52;
+	mov.b32 	%r81, %f53;
+	mov.u32 	%r82, 2;
+	shfl.sync.bfly.b32 	%r83|%p17, %r81, %r82, %r71, %r73;
+	mov.b32 	%f54, %r83;
+	add.rn.f32 	%f55, %f53, %f54;
+	mov.b32 	%r84, %f55;
+	mov.u32 	%r85, 1;
+	shfl.sync.bfly.b32 	%r86|%p18, %r84, %r85, %r71, %r73;
+	mov.b32 	%f56, %r86;
+	add.rn.f32 	%f57, %f55, %f56;
+	cvt.rn.f32.s32 	%f11, %r33;
+	div.rn.f32 	%f12, %f57, %f11;
+	@%p2 bra 	$L__BB25_19;
+
+	not.b32 	%r87, %r177;
+	add.s32 	%r15, %r87, %r33;
+	shr.u32 	%r88, %r15, 8;
+	add.s32 	%r89, %r88, 1;
+	and.b32  	%r172, %r89, 3;
+	setp.eq.s32 	%p20, %r172, 0;
+	mov.f32 	%f136, 0f00000000;
+	mov.u32 	%r173, %r177;
+	@%p20 bra 	$L__BB25_16;
+
+	mul.lo.s64 	%rd54, %rd5, %rd6;
+	cvt.s64.s32 	%rd55, %r177;
+	add.s64 	%rd56, %rd54, %rd55;
+	shl.b64 	%rd57, %rd56, 1;
+	add.s64 	%rd74, %rd4, %rd57;
+	mov.f32 	%f136, 0f00000000;
+	mov.u32 	%r173, %r177;
+
+$L__BB25_15:
+	.pragma "nounroll";
+	ld.global.nc.u16 	%rs6, [%rd74];
+	cvt.u32.u16 	%r90, %rs6;
+	shl.b32 	%r91, %r90, 16;
+	mov.b32 	%f61, %r91;
+	sub.rn.f32 	%f62, %f61, %f12;
+	fma.rn.f32 	%f136, %f62, %f62, %f136;
+	add.s32 	%r173, %r173, 256;
+	add.s64 	%rd74, %rd74, 512;
+	add.s32 	%r172, %r172, -1;
+	setp.ne.s32 	%p21, %r172, 0;
+	@%p21 bra 	$L__BB25_15;
+
+$L__BB25_16:
+	setp.lt.u32 	%p22, %r15, 768;
+	@%p22 bra 	$L__BB25_19;
+
+	mul.lo.s64 	%rd58, %rd5, %rd6;
+	cvt.s64.s32 	%rd59, %r173;
+	add.s64 	%rd60, %rd58, %rd59;
+	shl.b64 	%rd61, %rd60, 1;
+	add.s64 	%rd75, %rd4, %rd61;
+
+$L__BB25_18:
+	ld.global.nc.u16 	%rs7, [%rd75];
+	cvt.u32.u16 	%r92, %rs7;
+	shl.b32 	%r93, %r92, 16;
+	mov.b32 	%f63, %r93;
+	sub.rn.f32 	%f64, %f63, %f12;
+	fma.rn.f32 	%f65, %f64, %f64, %f136;
+	ld.global.nc.u16 	%rs8, [%rd75+512];
+	cvt.u32.u16 	%r94, %rs8;
+	shl.b32 	%r95, %r94, 16;
+	mov.b32 	%f66, %r95;
+	sub.rn.f32 	%f67, %f66, %f12;
+	fma.rn.f32 	%f68, %f67, %f67, %f65;
+	ld.global.nc.u16 	%rs9, [%rd75+1024];
+	cvt.u32.u16 	%r96, %rs9;
+	shl.b32 	%r97, %r96, 16;
+	mov.b32 	%f69, %r97;
+	sub.rn.f32 	%f70, %f69, %f12;
+	fma.rn.f32 	%f71, %f70, %f70, %f68;
+	ld.global.nc.u16 	%rs10, [%rd75+1536];
+	cvt.u32.u16 	%r98, %rs10;
+	shl.b32 	%r99, %r98, 16;
+	mov.b32 	%f72, %r99;
+	sub.rn.f32 	%f73, %f72, %f12;
+	fma.rn.f32 	%f136, %f73, %f73, %f71;
+	add.s64 	%rd75, %rd75, 2048;
+	add.s32 	%r173, %r173, 1024;
+	setp.lt.s32 	%p23, %r173, %r33;
+	@%p23 bra 	$L__BB25_18;
+
+$L__BB25_19:
+	mov.b32 	%r100, %f136;
+	shfl.sync.bfly.b32 	%r104|%p24, %r100, %r72, %r71, %r73;
+	mov.b32 	%f74, %r104;
+	add.rn.f32 	%f75, %f136, %f74;
+	mov.b32 	%r105, %f75;
+	shfl.sync.bfly.b32 	%r107|%p25, %r105, %r76, %r71, %r73;
+	mov.b32 	%f76, %r107;
+	add.rn.f32 	%f77, %f75, %f76;
+	mov.b32 	%r108, %f77;
+	shfl.sync.bfly.b32 	%r110|%p26, %r108, %r79, %r71, %r73;
+	mov.b32 	%f78, %r110;
+	add.rn.f32 	%f79, %f77, %f78;
+	mov.b32 	%r111, %f79;
+	shfl.sync.bfly.b32 	%r113|%p27, %r111, %r82, %r71, %r73;
+	mov.b32 	%f80, %r113;
+	add.rn.f32 	%f81, %f79, %f80;
+	mov.b32 	%r114, %f81;
+	shfl.sync.bfly.b32 	%r116|%p28, %r114, %r85, %r71, %r73;
+	mov.b32 	%f82, %r116;
+	add.rn.f32 	%f20, %f81, %f82;
+	@%p12 bra 	$L__BB25_21;
+
+	st.shared.f32 	[%r13], %f20;
+
+$L__BB25_21:
+	bar.sync 	0;
+	mov.f32 	%f137, 0f00000000;
+	@%p13 bra 	$L__BB25_23;
+
+	ld.shared.f32 	%f137, [%r14];
+
+$L__BB25_23:
+	bar.sync 	0;
+	mov.b32 	%r117, %f137;
+	mov.u32 	%r118, 31;
+	mov.u32 	%r119, 16;
+	mov.u32 	%r120, -1;
+	shfl.sync.bfly.b32 	%r121|%p31, %r117, %r119, %r118, %r120;
+	mov.b32 	%f84, %r121;
+	add.rn.f32 	%f85, %f137, %f84;
+	mov.b32 	%r122, %f85;
+	mov.u32 	%r123, 8;
+	shfl.sync.bfly.b32 	%r124|%p32, %r122, %r123, %r118, %r120;
+	mov.b32 	%f86, %r124;
+	add.rn.f32 	%f87, %f85, %f86;
+	mov.b32 	%r125, %f87;
+	mov.u32 	%r126, 4;
+	shfl.sync.bfly.b32 	%r127|%p33, %r125, %r126, %r118, %r120;
+	mov.b32 	%f88, %r127;
+	add.rn.f32 	%f89, %f87, %f88;
+	mov.b32 	%r128, %f89;
+	mov.u32 	%r129, 2;
+	shfl.sync.bfly.b32 	%r130|%p34, %r128, %r129, %r118, %r120;
+	mov.b32 	%f90, %r130;
+	add.rn.f32 	%f91, %f89, %f90;
+	mov.b32 	%r131, %f91;
+	mov.u32 	%r132, 1;
+	shfl.sync.bfly.b32 	%r133|%p35, %r131, %r132, %r118, %r120;
+	mov.b32 	%f92, %r133;
+	add.rn.f32 	%f93, %f91, %f92;
+	div.rn.f32 	%f94, %f93, %f11;
+	add.rn.f32 	%f95, %f94, %f24;
+	rsqrt.approx.f32 	%f23, %f95;
+	@%p2 bra 	$L__BB25_30;
+
+	not.b32 	%r134, %r177;
+	add.s32 	%r24, %r134, %r33;
+	shr.u32 	%r135, %r24, 8;
+	add.s32 	%r136, %r135, 1;
+	and.b32  	%r176, %r136, 3;
+	setp.eq.s32 	%p37, %r176, 0;
+	@%p37 bra 	$L__BB25_27;
+
+	cvt.s64.s32 	%rd62, %r177;
+	mul.wide.s32 	%rd63, %r177, 2;
+	add.s64 	%rd79, %rd2, %rd63;
+	add.s64 	%rd78, %rd3, %rd63;
+	mul.lo.s64 	%rd64, %rd5, %rd6;
+	add.s64 	%rd65, %rd64, %rd62;
+	shl.b64 	%rd66, %rd65, 1;
+	add.s64 	%rd77, %rd1, %rd66;
+	add.s64 	%rd76, %rd4, %rd66;
+
+$L__BB25_26:
+	.pragma "nounroll";
+	ld.global.nc.u16 	%rs12, [%rd76];
+	cvt.u32.u16 	%r137, %rs12;
+	shl.b32 	%r138, %r137, 16;
+	mov.b32 	%f97, %r138;
+	sub.rn.f32 	%f98, %f97, %f12;
+	mul.rn.f32 	%f99, %f23, %f98;
+	ld.global.nc.u16 	%rs13, [%rd78];
+	cvt.u32.u16 	%r139, %rs13;
+	shl.b32 	%r140, %r139, 16;
+	mov.b32 	%f100, %r140;
+	ld.global.nc.u16 	%rs14, [%rd79];
+	cvt.u32.u16 	%r141, %rs14;
+	shl.b32 	%r142, %r141, 16;
+	mov.b32 	%f101, %r142;
+	fma.rn.f32 	%f96, %f99, %f100, %f101;
+	// begin inline asm
+	{  cvt.rn.bf16.f32 %rs11, %f96;}
+
+	// end inline asm
+	st.global.u16 	[%rd77], %rs11;
+	add.s32 	%r177, %r177, 256;
+	add.s64 	%rd79, %rd79, 512;
+	add.s64 	%rd78, %rd78, 512;
+	add.s64 	%rd77, %rd77, 512;
+	add.s64 	%rd76, %rd76, 512;
+	add.s32 	%r176, %r176, -1;
+	setp.ne.s32 	%p38, %r176, 0;
+	@%p38 bra 	$L__BB25_26;
+
+$L__BB25_27:
+	setp.lt.u32 	%p39, %r24, 768;
+	@%p39 bra 	$L__BB25_30;
+
+	mul.lo.s64 	%rd67, %rd5, %rd6;
+	shl.b64 	%rd82, %rd67, 1;
+	mul.wide.s32 	%rd68, %r177, 2;
+	add.s64 	%rd32, %rd1, %rd68;
+	add.s64 	%rd33, %rd4, %rd68;
+	add.s64 	%rd69, %rd68, 1024;
+	add.s64 	%rd81, %rd3, %rd69;
+	add.s64 	%rd80, %rd2, %rd69;
+
+$L__BB25_29:
+	add.s64 	%rd70, %rd33, %rd82;
+	ld.global.nc.u16 	%rs19, [%rd70];
+	cvt.u32.u16 	%r143, %rs19;
+	shl.b32 	%r144, %r143, 16;
+	mov.b32 	%f106, %r144;
+	sub.rn.f32 	%f107, %f106, %f12;
+	mul.rn.f32 	%f108, %f23, %f107;
+	ld.global.nc.u16 	%rs20, [%rd81+-1024];
+	cvt.u32.u16 	%r145, %rs20;
+	shl.b32 	%r146, %r145, 16;
+	mov.b32 	%f109, %r146;
+	ld.global.nc.u16 	%rs21, [%rd80+-1024];
+	cvt.u32.u16 	%r147, %rs21;
+	shl.b32 	%r148, %r147, 16;
+	mov.b32 	%f110, %r148;
+	fma.rn.f32 	%f102, %f108, %f109, %f110;
+	// begin inline asm
+	{  cvt.rn.bf16.f32 %rs15, %f102;}
+
+	// end inline asm
+	add.s64 	%rd71, %rd32, %rd82;
+	st.global.u16 	[%rd71], %rs15;
+	ld.global.nc.u16 	%rs22, [%rd70+512];
+	cvt.u32.u16 	%r149, %rs22;
+	shl.b32 	%r150, %r149, 16;
+	mov.b32 	%f111, %r150;
+	sub.rn.f32 	%f112, %f111, %f12;
+	mul.rn.f32 	%f113, %f23, %f112;
+	ld.global.nc.u16 	%rs23, [%rd81+-512];
+	cvt.u32.u16 	%r151, %rs23;
+	shl.b32 	%r152, %r151, 16;
+	mov.b32 	%f114, %r152;
+	ld.global.nc.u16 	%rs24, [%rd80+-512];
+	cvt.u32.u16 	%r153, %rs24;
+	shl.b32 	%r154, %r153, 16;
+	mov.b32 	%f115, %r154;
+	fma.rn.f32 	%f103, %f113, %f114, %f115;
+	// begin inline asm
+	{  cvt.rn.bf16.f32 %rs16, %f103;}
+
+	// end inline asm
+	st.global.u16 	[%rd71+512], %rs16;
+	ld.global.nc.u16 	%rs25, [%rd70+1024];
+	cvt.u32.u16 	%r155, %rs25;
+	shl.b32 	%r156, %r155, 16;
+	mov.b32 	%f116, %r156;
+	sub.rn.f32 	%f117, %f116, %f12;
+	mul.rn.f32 	%f118, %f23, %f117;
+	ld.global.nc.u16 	%rs26, [%rd81];
+	cvt.u32.u16 	%r157, %rs26;
+	shl.b32 	%r158, %r157, 16;
+	mov.b32 	%f119, %r158;
+	ld.global.nc.u16 	%rs27, [%rd80];
+	cvt.u32.u16 	%r159, %rs27;
+	shl.b32 	%r160, %r159, 16;
+	mov.b32 	%f120, %r160;
+	fma.rn.f32 	%f104, %f118, %f119, %f120;
+	// begin inline asm
+	{  cvt.rn.bf16.f32 %rs17, %f104;}
+
+	// end inline asm
+	st.global.u16 	[%rd71+1024], %rs17;
+	ld.global.nc.u16 	%rs28, [%rd70+1536];
+	cvt.u32.u16 	%r161, %rs28;
+	shl.b32 	%r162, %r161, 16;
+	mov.b32 	%f121, %r162;
+	sub.rn.f32 	%f122, %f121, %f12;
+	mul.rn.f32 	%f123, %f23, %f122;
+	ld.global.nc.u16 	%rs29, [%rd81+512];
+	cvt.u32.u16 	%r163, %rs29;
+	shl.b32 	%r164, %r163, 16;
+	mov.b32 	%f124, %r164;
+	ld.global.nc.u16 	%rs30, [%rd80+512];
+	cvt.u32.u16 	%r165, %rs30;
+	shl.b32 	%r166, %r165, 16;
+	mov.b32 	%f125, %r166;
+	fma.rn.f32 	%f105, %f123, %f124, %f125;
+	// begin inline asm
+	{  cvt.rn.bf16.f32 %rs18, %f105;}
+
+	// end inline asm
+	st.global.u16 	[%rd71+1536], %rs18;
+	add.s64 	%rd82, %rd82, 2048;
+	add.s64 	%rd81, %rd81, 2048;
+	add.s64 	%rd80, %rd80, 2048;
+	add.s32 	%r177, %r177, 1024;
+	setp.lt.s32 	%p40, %r177, %r33;
+	@%p40 bra 	$L__BB25_29;
+
+$L__BB25_30:
+	ret;
+
+}
+	// .globl	encoder_gelu_erf_bf16
+.visible .entry encoder_gelu_erf_bf16(
+	.param .u64 encoder_gelu_erf_bf16_param_0,
+	.param .u64 encoder_gelu_erf_bf16_param_1,
+	.param .u32 encoder_gelu_erf_bf16_param_2
+)
+{
+	.reg .pred 	%p<4>;
+	.reg .b16 	%rs<3>;
+	.reg .f32 	%f<31>;
+	.reg .b32 	%r<8>;
+	.reg .b64 	%rd<10>;
+
+
+	ld.param.u64 	%rd2, [encoder_gelu_erf_bf16_param_0];
+	ld.param.u64 	%rd3, [encoder_gelu_erf_bf16_param_1];
+	ld.param.u32 	%r2, [encoder_gelu_erf_bf16_param_2];
+	mov.u32 	%r3, %ctaid.x;
+	mov.u32 	%r4, %ntid.x;
+	mov.u32 	%r5, %tid.x;
+	mad.lo.s32 	%r1, %r3, %r4, %r5;
+	setp.ge.s32 	%p1, %r1, %r2;
+	@%p1 bra 	$L__BB26_4;
+
+	cvta.to.global.u64 	%rd4, %rd3;
+	cvt.s64.s32 	%rd1, %r1;
+	mul.wide.s32 	%rd5, %r1, 2;
+	add.s64 	%rd6, %rd4, %rd5;
+	ld.global.nc.u16 	%rs1, [%rd6];
+	cvt.u32.u16 	%r6, %rs1;
+	shl.b32 	%r7, %r6, 16;
+	mov.b32 	%f1, %r7;
+	mul.rn.f32 	%f2, %f1, 0f3F3504F3;
+	abs.f32 	%f6, %f2;
+	setp.ltu.f32 	%p2, %f6, 0f3F807B28;
+	setp.ge.f32 	%p3, %f6, 0f3F807B28;
+	mul.rn.f32 	%f7, %f2, %f2;
+	selp.f32 	%f8, %f6, %f7, %p3;
+	selp.f32 	%f9, 0f388E49B7, 0f388D8E09, %p3;
+	selp.f32 	%f10, 0fBA73C723, 0fBA487A7D, %p3;
+	fma.rn.f32 	%f11, %f9, %f8, %f10;
+	selp.f32 	%f12, 0f3BE3E044, 0f3BA886C1, %p3;
+	fma.rn.f32 	%f13, %f11, %f8, %f12;
+	selp.f32 	%f14, 0fBD19B6F7, 0fBCDBC4CF, %p3;
+	fma.rn.f32 	%f15, %f13, %f8, %f14;
+	selp.f32 	%f16, 0f3E2072AB, 0f3DE712BB, %p3;
+	fma.rn.f32 	%f17, %f15, %f8, %f16;
+	selp.f32 	%f18, 0f3F6A18F3, 0fBEC09388, %p3;
+	fma.rn.f32 	%f19, %f17, %f8, %f18;
+	selp.f32 	%f20, 0f3F20F3EB, 0f3E0375D4, %p3;
+	fma.rn.f32 	%f21, %f19, %f8, %f20;
+	fma.rn.f32 	%f30, %f21, %f2, %f2;
+	@%p2 bra 	$L__BB26_3;
+
+	abs.f32 	%f22, %f30;
+	neg.f32 	%f23, %f22;
+	ex2.approx.ftz.f32 	%f24, %f23;
+	mov.f32 	%f25, 0f3F800000;
+	sub.rn.f32 	%f26, %f25, %f24;
+	copysign.f32 	%f30, %f2, %f26;
+
+$L__BB26_3:
+	add.rn.f32 	%f28, %f30, 0f3F800000;
+	mul.rn.f32 	%f29, %f1, 0f3F000000;
+	mul.rn.f32 	%f27, %f29, %f28;
+	// begin inline asm
+	{  cvt.rn.bf16.f32 %rs2, %f27;}
+
+	// end inline asm
+	cvta.to.global.u64 	%rd7, %rd2;
+	shl.b64 	%rd8, %rd1, 1;
+	add.s64 	%rd9, %rd7, %rd8;
+	st.global.u16 	[%rd9], %rs2;
+
+$L__BB26_4:
+	ret;
+
+}
+	// .globl	encoder_bias_add_bf16
+.visible .entry encoder_bias_add_bf16(
+	.param .u64 encoder_bias_add_bf16_param_0,
+	.param .u64 encoder_bias_add_bf16_param_1,
+	.param .u64 encoder_bias_add_bf16_param_2,
+	.param .u32 encoder_bias_add_bf16_param_3,
+	.param .u32 encoder_bias_add_bf16_param_4
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .b16 	%rs<4>;
+	.reg .f32 	%f<4>;
+	.reg .b32 	%r<13>;
+	.reg .b64 	%rd<12>;
+
+
+	ld.param.u64 	%rd1, [encoder_bias_add_bf16_param_0];
+	ld.param.u64 	%rd2, [encoder_bias_add_bf16_param_1];
+	ld.param.u64 	%rd3, [encoder_bias_add_bf16_param_2];
+	ld.param.u32 	%r3, [encoder_bias_add_bf16_param_3];
+	ld.param.u32 	%r2, [encoder_bias_add_bf16_param_4];
+	mov.u32 	%r4, %ctaid.x;
+	mov.u32 	%r5, %ntid.x;
+	mov.u32 	%r6, %tid.x;
+	mad.lo.s32 	%r1, %r4, %r5, %r6;
+	mul.lo.s32 	%r7, %r2, %r3;
+	setp.ge.s32 	%p1, %r1, %r7;
+	@%p1 bra 	$L__BB27_2;
+
+	cvta.to.global.u64 	%rd4, %rd2;
+	mul.wide.s32 	%rd5, %r1, 2;
+	add.s64 	%rd6, %rd4, %rd5;
+	ld.global.nc.u16 	%rs2, [%rd6];
+	cvt.u32.u16 	%r8, %rs2;
+	shl.b32 	%r9, %r8, 16;
+	mov.b32 	%f2, %r9;
+	rem.s32 	%r10, %r1, %r2;
+	cvta.to.global.u64 	%rd7, %rd3;
+	mul.wide.s32 	%rd8, %r10, 2;
+	add.s64 	%rd9, %rd7, %rd8;
+	ld.global.nc.u16 	%rs3, [%rd9];
+	cvt.u32.u16 	%r11, %rs3;
+	shl.b32 	%r12, %r11, 16;
+	mov.b32 	%f3, %r12;
+	add.rn.f32 	%f1, %f2, %f3;
+	// begin inline asm
+	{  cvt.rn.bf16.f32 %rs1, %f1;}
+
+	// end inline asm
+	cvta.to.global.u64 	%rd10, %rd1;
+	add.s64 	%rd11, %rd10, %rd5;
+	st.global.u16 	[%rd11], %rs1;
+
+$L__BB27_2:
+	ret;
+
+}
+	// .globl	encoder_add_bf16
+.visible .entry encoder_add_bf16(
+	.param .u64 encoder_add_bf16_param_0,
+	.param .u64 encoder_add_bf16_param_1,
+	.param .u64 encoder_add_bf16_param_2,
+	.param .u32 encoder_add_bf16_param_3
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .b16 	%rs<4>;
+	.reg .f32 	%f<4>;
+	.reg .b32 	%r<10>;
+	.reg .b64 	%rd<11>;
+
+
+	ld.param.u64 	%rd1, [encoder_add_bf16_param_0];
+	ld.param.u64 	%rd2, [encoder_add_bf16_param_1];
+	ld.param.u64 	%rd3, [encoder_add_bf16_param_2];
+	ld.param.u32 	%r2, [encoder_add_bf16_param_3];
+	mov.u32 	%r3, %ctaid.x;
+	mov.u32 	%r4, %ntid.x;
+	mov.u32 	%r5, %tid.x;
+	mad.lo.s32 	%r1, %r3, %r4, %r5;
+	setp.ge.s32 	%p1, %r1, %r2;
+	@%p1 bra 	$L__BB28_2;
+
+	cvta.to.global.u64 	%rd4, %rd2;
+	mul.wide.s32 	%rd5, %r1, 2;
+	add.s64 	%rd6, %rd4, %rd5;
+	ld.global.nc.u16 	%rs2, [%rd6];
+	cvt.u32.u16 	%r6, %rs2;
+	shl.b32 	%r7, %r6, 16;
+	mov.b32 	%f2, %r7;
+	cvta.to.global.u64 	%rd7, %rd3;
+	add.s64 	%rd8, %rd7, %rd5;
+	ld.global.nc.u16 	%rs3, [%rd8];
+	cvt.u32.u16 	%r8, %rs3;
+	shl.b32 	%r9, %r8, 16;
+	mov.b32 	%f3, %r9;
+	add.rn.f32 	%f1, %f2, %f3;
+	// begin inline asm
+	{  cvt.rn.bf16.f32 %rs1, %f1;}
+
+	// end inline asm
+	cvta.to.global.u64 	%rd9, %rd1;
+	add.s64 	%rd10, %rd9, %rd5;
+	st.global.u16 	[%rd10], %rs1;
+
+$L__BB28_2:
+	ret;
+
+}
+	// .globl	encoder_im2col_bf16
+.visible .entry encoder_im2col_bf16(
+	.param .u64 encoder_im2col_bf16_param_0,
+	.param .u64 encoder_im2col_bf16_param_1,
+	.param .u32 encoder_im2col_bf16_param_2,
+	.param .u32 encoder_im2col_bf16_param_3,
+	.param .u32 encoder_im2col_bf16_param_4,
+	.param .u32 encoder_im2col_bf16_param_5,
+	.param .u32 encoder_im2col_bf16_param_6,
+	.param .u32 encoder_im2col_bf16_param_7,
+	.param .u32 encoder_im2col_bf16_param_8,
+	.param .u32 encoder_im2col_bf16_param_9,
+	.param .u32 encoder_im2col_bf16_param_10,
+	.param .u32 encoder_im2col_bf16_param_11,
+	.param .u32 encoder_im2col_bf16_param_12,
+	.param .u32 encoder_im2col_bf16_param_13
+)
+{
+	.reg .pred 	%p<11>;
+	.reg .b16 	%rs<5>;
+	.reg .b32 	%r<43>;
+	.reg .b64 	%rd<66>;
+
+
+	ld.param.u64 	%rd22, [encoder_im2col_bf16_param_0];
+	ld.param.u64 	%rd23, [encoder_im2col_bf16_param_1];
+	ld.param.s32 	%rd24, [encoder_im2col_bf16_param_2];
+	ld.param.u32 	%r4, [encoder_im2col_bf16_param_3];
+	ld.param.u32 	%r5, [encoder_im2col_bf16_param_4];
+	ld.param.u32 	%r12, [encoder_im2col_bf16_param_5];
+	ld.param.u32 	%r6, [encoder_im2col_bf16_param_6];
+	ld.param.u32 	%r7, [encoder_im2col_bf16_param_7];
+	ld.param.u32 	%r8, [encoder_im2col_bf16_param_8];
+	ld.param.u32 	%r9, [encoder_im2col_bf16_param_9];
+	ld.param.u32 	%r10, [encoder_im2col_bf16_param_10];
+	ld.param.u32 	%r11, [encoder_im2col_bf16_param_11];
+	ld.param.s32 	%rd4, [encoder_im2col_bf16_param_12];
+	ld.param.s32 	%rd5, [encoder_im2col_bf16_param_13];
+	mov.u32 	%r13, %ctaid.x;
+	mov.u32 	%r14, %ntid.x;
+	mul.wide.u32 	%rd25, %r13, %r14;
+	mov.u32 	%r15, %tid.x;
+	cvt.u64.u32 	%rd26, %r15;
+	add.s64 	%rd1, %rd25, %rd26;
+	cvt.s64.s32 	%rd2, %r12;
+	mul.wide.s32 	%rd27, %r6, %r12;
+	cvt.s64.s32 	%rd28, %r7;
+	mul.lo.s64 	%rd3, %rd27, %rd28;
+	mul.lo.s64 	%rd29, %rd3, %rd24;
+	mul.lo.s64 	%rd30, %rd29, %rd4;
+	mul.lo.s64 	%rd31, %rd30, %rd5;
+	setp.ge.s64 	%p1, %rd1, %rd31;
+	@%p1 bra 	$L__BB29_16;
+
+	or.b64  	%rd32, %rd1, %rd3;
+	and.b64  	%rd33, %rd32, -4294967296;
+	setp.eq.s64 	%p2, %rd33, 0;
+	@%p2 bra 	$L__BB29_3;
+
+	div.s64 	%rd61, %rd1, %rd3;
+	bra.uni 	$L__BB29_4;
+
+$L__BB29_3:
+	cvt.u32.u64 	%r16, %rd3;
+	cvt.u32.u64 	%r17, %rd1;
+	div.u32 	%r18, %r17, %r16;
+	cvt.u64.u32 	%rd61, %r18;
+
+$L__BB29_4:
+	or.b64  	%rd34, %rd61, %rd5;
+	and.b64  	%rd35, %rd34, -4294967296;
+	setp.eq.s64 	%p3, %rd35, 0;
+	@%p3 bra 	$L__BB29_6;
+
+	div.s64 	%rd62, %rd61, %rd5;
+	mul.lo.s64 	%rd36, %rd62, %rd5;
+	sub.s64 	%rd63, %rd61, %rd36;
+	bra.uni 	$L__BB29_7;
+
+$L__BB29_6:
+	cvt.u32.u64 	%r19, %rd5;
+	cvt.u32.u64 	%r20, %rd61;
+	div.u32 	%r21, %r20, %r19;
+	mul.lo.s32 	%r22, %r21, %r19;
+	sub.s32 	%r23, %r20, %r22;
+	cvt.u64.u32 	%rd62, %r21;
+	cvt.u64.u32 	%rd63, %r23;
+
+$L__BB29_7:
+	or.b64  	%rd37, %rd62, %rd4;
+	and.b64  	%rd38, %rd37, -4294967296;
+	setp.eq.s64 	%p4, %rd38, 0;
+	@%p4 bra 	$L__BB29_9;
+
+	rem.s64 	%rd64, %rd62, %rd4;
+	bra.uni 	$L__BB29_10;
+
+$L__BB29_9:
+	cvt.u32.u64 	%r24, %rd4;
+	cvt.u32.u64 	%r25, %rd62;
+	rem.u32 	%r26, %r25, %r24;
+	cvt.u64.u32 	%rd64, %r26;
+
+$L__BB29_10:
+	mul.lo.s64 	%rd18, %rd5, %rd4;
+	or.b64  	%rd39, %rd61, %rd18;
+	and.b64  	%rd40, %rd39, -4294967296;
+	setp.eq.s64 	%p5, %rd40, 0;
+	@%p5 bra 	$L__BB29_12;
+
+	div.s64 	%rd65, %rd61, %rd18;
+	bra.uni 	$L__BB29_13;
+
+$L__BB29_12:
+	cvt.u32.u64 	%r27, %rd18;
+	cvt.u32.u64 	%r28, %rd61;
+	div.u32 	%r29, %r28, %r27;
+	cvt.u64.u32 	%rd65, %r29;
+
+$L__BB29_13:
+	mul.lo.s64 	%rd41, %rd61, %rd3;
+	sub.s64 	%rd42, %rd1, %rd41;
+	cvt.u32.u64 	%r1, %rd42;
+	cvt.u32.u64 	%r30, %rd64;
+	mul.lo.s32 	%r31, %r30, %r8;
+	sub.s32 	%r32, %r31, %r10;
+	div.s32 	%r33, %r1, %r7;
+	rem.s32 	%r34, %r33, %r6;
+	add.s32 	%r2, %r32, %r34;
+	cvt.u32.u64 	%r35, %rd63;
+	mul.lo.s32 	%r36, %r35, %r9;
+	sub.s32 	%r37, %r36, %r11;
+	mul.lo.s32 	%r38, %r33, %r7;
+	sub.s32 	%r39, %r1, %r38;
+	add.s32 	%r3, %r37, %r39;
+	setp.ge.s32 	%p6, %r2, %r4;
+	or.b32  	%r40, %r2, %r3;
+	setp.lt.s32 	%p7, %r40, 0;
+	or.pred  	%p8, %p6, %p7;
+	setp.ge.s32 	%p9, %r3, %r5;
+	mov.u16 	%rs4, 0;
+	or.pred  	%p10, %p9, %p8;
+	@%p10 bra 	$L__BB29_15;
+
+	cvt.s64.s32 	%rd43, %rd65;
+	cvt.s64.s32 	%rd44, %r4;
+	mul.lo.s64 	%rd45, %rd43, %rd44;
+	cvt.s64.s32 	%rd46, %r2;
+	add.s64 	%rd47, %rd45, %rd46;
+	cvt.s64.s32 	%rd48, %r5;
+	mul.lo.s64 	%rd49, %rd47, %rd48;
+	cvt.s64.s32 	%rd50, %r3;
+	add.s64 	%rd51, %rd49, %rd50;
+	mul.lo.s64 	%rd52, %rd51, %rd2;
+	mul.lo.s32 	%r41, %r7, %r6;
+	div.s32 	%r42, %r1, %r41;
+	cvt.s64.s32 	%rd53, %r42;
+	add.s64 	%rd54, %rd52, %rd53;
+	cvta.to.global.u64 	%rd55, %rd23;
+	shl.b64 	%rd56, %rd54, 1;
+	add.s64 	%rd57, %rd55, %rd56;
+	ld.global.nc.u16 	%rs4, [%rd57];
+
+$L__BB29_15:
+	cvta.to.global.u64 	%rd58, %rd22;
+	shl.b64 	%rd59, %rd1, 1;
+	add.s64 	%rd60, %rd58, %rd59;
+	st.global.u16 	[%rd60], %rs4;
+
+$L__BB29_16:
+	ret;
+
+}
+	// .globl	encoder_map_tokens_bf16
+.visible .entry encoder_map_tokens_bf16(
+	.param .u64 encoder_map_tokens_bf16_param_0,
+	.param .u64 encoder_map_tokens_bf16_param_1,
+	.param .u32 encoder_map_tokens_bf16_param_2,
+	.param .u32 encoder_map_tokens_bf16_param_3,
+	.param .u32 encoder_map_tokens_bf16_param_4,
+	.param .u32 encoder_map_tokens_bf16_param_5
+)
+{
+	.reg .pred 	%p<4>;
+	.reg .b16 	%rs<2>;
+	.reg .b32 	%r<20>;
+	.reg .b64 	%rd<47>;
+
+
+	ld.param.u64 	%rd15, [encoder_map_tokens_bf16_param_0];
+	ld.param.u64 	%rd16, [encoder_map_tokens_bf16_param_1];
+	ld.param.u32 	%r2, [encoder_map_tokens_bf16_param_2];
+	ld.param.u32 	%r1, [encoder_map_tokens_bf16_param_3];
+	ld.param.u32 	%r3, [encoder_map_tokens_bf16_param_4];
+	ld.param.u32 	%r4, [encoder_map_tokens_bf16_param_5];
+	mov.u32 	%r5, %ctaid.x;
+	mov.u32 	%r6, %ntid.x;
+	mul.wide.u32 	%rd17, %r5, %r6;
+	mov.u32 	%r7, %tid.x;
+	cvt.u64.u32 	%rd18, %r7;
+	add.s64 	%rd1, %rd17, %rd18;
+	cvt.s64.s32 	%rd2, %r1;
+	cvt.s64.s32 	%rd3, %r4;
+	mul.wide.s32 	%rd4, %r4, %r1;
+	cvt.s64.s32 	%rd5, %r3;
+	mul.wide.s32 	%rd19, %r3, %r2;
+	mul.lo.s64 	%rd20, %rd19, %rd4;
+	setp.ge.s64 	%p1, %rd1, %rd20;
+	@%p1 bra 	$L__BB30_8;
+
+	or.b64  	%rd21, %rd1, %rd4;
+	and.b64  	%rd22, %rd21, -4294967296;
+	setp.eq.s64 	%p2, %rd22, 0;
+	@%p2 bra 	$L__BB30_3;
+
+	div.s64 	%rd44, %rd1, %rd4;
+	bra.uni 	$L__BB30_4;
+
+$L__BB30_3:
+	cvt.u32.u64 	%r8, %rd4;
+	cvt.u32.u64 	%r9, %rd1;
+	div.u32 	%r10, %r9, %r8;
+	cvt.u64.u32 	%rd44, %r10;
+
+$L__BB30_4:
+	or.b64  	%rd23, %rd44, %rd5;
+	and.b64  	%rd24, %rd23, -4294967296;
+	setp.eq.s64 	%p3, %rd24, 0;
+	@%p3 bra 	$L__BB30_6;
+
+	div.s64 	%rd45, %rd44, %rd5;
+	mul.lo.s64 	%rd25, %rd45, %rd5;
+	sub.s64 	%rd46, %rd44, %rd25;
+	bra.uni 	$L__BB30_7;
+
+$L__BB30_6:
+	cvt.u32.u64 	%r11, %rd5;
+	cvt.u32.u64 	%r12, %rd44;
+	div.u32 	%r13, %r12, %r11;
+	mul.lo.s32 	%r14, %r13, %r11;
+	sub.s32 	%r15, %r12, %r14;
+	cvt.u64.u32 	%rd45, %r13;
+	cvt.u64.u32 	%rd46, %r15;
+
+$L__BB30_7:
+	mul.lo.s64 	%rd26, %rd44, %rd4;
+	sub.s64 	%rd27, %rd1, %rd26;
+	cvt.u32.u64 	%r16, %rd27;
+	cvt.s64.s32 	%rd28, %rd45;
+	mul.lo.s64 	%rd29, %rd28, %rd2;
+	div.s32 	%r17, %r16, %r1;
+	mul.lo.s32 	%r18, %r17, %r1;
+	sub.s32 	%r19, %r16, %r18;
+	cvt.s64.s32 	%rd30, %r19;
+	add.s64 	%rd31, %rd29, %rd30;
+	mul.lo.s64 	%rd32, %rd31, %rd5;
+	cvt.s64.s32 	%rd33, %rd46;
+	add.s64 	%rd34, %rd32, %rd33;
+	mul.lo.s64 	%rd35, %rd34, %rd3;
+	cvt.s64.s32 	%rd36, %r17;
+	add.s64 	%rd37, %rd35, %rd36;
+	cvta.to.global.u64 	%rd38, %rd16;
+	shl.b64 	%rd39, %rd37, 1;
+	add.s64 	%rd40, %rd38, %rd39;
+	ld.global.nc.u16 	%rs1, [%rd40];
+	cvta.to.global.u64 	%rd41, %rd15;
+	shl.b64 	%rd42, %rd1, 1;
+	add.s64 	%rd43, %rd41, %rd42;
+	st.global.u16 	[%rd43], %rs1;
+
+$L__BB30_8:
 	ret;
 
 }

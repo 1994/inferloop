@@ -116,6 +116,16 @@ pub enum TensorOp {
     Silu,
     /// Tanh-approximated GELU (`0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`).
     GeluTanh,
+    /// Exact GELU `0.5 * x * (1 + erf(x / sqrt(2)))`.
+    GeluErf,
+    /// Layer normalization of each row over its whole width with the biased variance:
+    /// `(x - mean) / sqrt(variance + epsilon) * weight + bias`. Inputs are the rows, then the
+    /// `[width]` weight and bias.
+    LayerNorm {
+        epsilon: f32,
+    },
+    /// Adds a learned `[width]` vector to every row. Inputs are the rows, then the vector.
+    Bias,
     Sigmoid,
     Multiply,
     Scale,
@@ -246,6 +256,9 @@ impl TensorOp {
             Self::GatedNorm { .. } => "gated_norm",
             Self::Silu => "silu",
             Self::GeluTanh => "gelu_tanh",
+            Self::GeluErf => "gelu_erf",
+            Self::LayerNorm { .. } => "layer_norm",
+            Self::Bias => "bias",
             Self::Sigmoid => "sigmoid",
             Self::Multiply => "multiply",
             Self::Scale => "scale",
@@ -301,6 +314,9 @@ impl TensorOp {
             Self::MoeCombine { .. } => O::MoeCombine,
             Self::Silu => O::Silu,
             Self::GeluTanh => O::GeluTanh,
+            Self::GeluErf => O::GeluErf,
+            Self::LayerNorm { .. } => O::LayerNorm,
+            Self::Bias => O::Bias,
             Self::Sigmoid => O::Sigmoid,
             Self::Multiply | Self::Scale | Self::ScaleConst { .. } => O::Multiply,
             Self::Add | Self::MediaFeature { .. } => O::Residual,
@@ -393,6 +409,10 @@ pub struct DataflowGraph {
     /// Per-token features a speculative draft reads from the target, when one is attached.
     #[serde(default)]
     pub features: Option<TensorId>,
+    /// Rows the caller supplies in place of a token embedding: the input of an encoder body
+    /// whose rows come from a media stem. No node produces it.
+    #[serde(default)]
+    pub input: Option<TensorId>,
     pub lifetimes: Vec<BufferLifetime>,
     pub scratch_elements: usize,
 }
@@ -418,6 +438,15 @@ impl DataflowGraph {
             .filter(|s| matches!(s.storage, TensorStorage::Weight { .. }))
             .map(|s| s.id)
             .collect();
+        if let Some(input) = self.input {
+            if !specs
+                .get(&input)
+                .is_some_and(|t| t.storage == TensorStorage::Activation)
+            {
+                return Err(Error::invalid("graph input must be an activation"));
+            }
+            available.insert(input);
+        }
         let mut node_ids = BTreeSet::new();
         for node in &self.nodes {
             if !node_ids.insert(node.id) || node.outputs.is_empty() {
@@ -485,6 +514,9 @@ impl DataflowGraph {
     pub fn plan_lifetimes(&mut self) -> Result<()> {
         self.validate()?;
         let mut bounds = BTreeMap::new();
+        if let Some(input) = self.input {
+            bounds.insert(input, (0, 0));
+        }
         for (index, node) in self.nodes.iter().enumerate() {
             for id in &node.outputs {
                 bounds.insert(*id, (index, index));

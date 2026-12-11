@@ -4,11 +4,13 @@
 //! and the state layout. This crate is that reference: it executes no model, and the CUDA checks
 //! compare against it rather than against a backend.
 
+mod encoder;
 mod hyper_connection;
 mod kernels;
 mod mixing;
 mod sparse_attention;
 
+pub use encoder::erf;
 pub use kernels::{execute as reference_operation, sigmoid};
 pub use sparse_attention::{SparseIndexReference, reference_sparse_attention, select_positions};
 

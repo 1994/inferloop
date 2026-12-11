@@ -14,6 +14,10 @@ name = "fusion"
 path = "tests/fusion.rs"
 
 [[test]]
+name = "graph_input"
+path = "tests/graph_input.rs"
+
+[[test]]
 name = "ggml_codebooks"
 path = "tests/ggml_codebooks.rs"
 

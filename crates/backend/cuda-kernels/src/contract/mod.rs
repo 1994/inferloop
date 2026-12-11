@@ -38,9 +38,10 @@ pub use draft::{
     DraftProjection, DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk, DraftWeight,
 };
 pub use encoder::{
-    ENCODER_ATTN_BR, ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers, EncoderAttentionSpec,
-    EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode,
-    EncoderQkvBuffers, EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps,
+    Conv2dGeometry, ENCODER_ATTN_BR, ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers,
+    EncoderAttentionSpec, EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant,
+    EncoderPoolMode, EncoderQkvBuffers, EncoderQkvNormRope, EncoderQkvVariant,
+    EncoderVisionRopeWarps,
 };
 pub use geometry::{
     AttentionShape, DenseSearch, Fp4Search, GEMM_RANK, MatvecGeometry, ProbeGeometry,
