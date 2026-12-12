@@ -11,7 +11,7 @@ GROUPS = {"foundation", "backend", "model", "engine", "diagnostics", "service", 
 TESTING_KINDS = {"backend", "cpu", "storage"}
 # Development tools live outside the responsibility groups: they are members so they share the
 # workspace's lock, versions and lints, but they are not part of the product crate layout.
-TOOL_MEMBERS = {"tools/bench/cpu"}
+TOOL_MEMBERS = {"tools/bench/cpu", "tools/build"}
 # Standalone reference/sidecar build trees kept outside the root workspace resolution graph.
 DEVICE_BUILD_MEMBERS = set()
 SERVICE = {

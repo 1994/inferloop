@@ -33,6 +33,7 @@ def planner():
     source = ROOT / "build.rs"
     key = hashlib.sha256(
         source.read_bytes()
+        + (ROOT / "tools/build/src/plan/mod.rs").read_bytes()
         + (ROOT / "tools/build/backend_cfg.rs").read_bytes()
         + output(["rustc", "-vV"]).encode()
     ).hexdigest()[:16]
@@ -50,17 +51,42 @@ def resolve(name="auto", target=None):
     return json.loads(output([str(planner()), "--plan", target or rust_host(), name]))
 
 
+def needs_zig(plan):
+    return not (plan["target"].endswith("-apple-darwin") and platform.system() == "Darwin")
+
+
 def zigbuild_version():
     binary = shutil.which("cargo-zigbuild") or str(
         Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "bin/cargo-zigbuild"
     )
-    return output([binary, "--version"])
+    try:
+        return output([binary, "--version"])
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ValueError(
+            "cargo-zigbuild is required for cross/package builds but was not found or failed "
+            f"to run ({binary}): {error}. Run 'make setup-build' to install it, or use "
+            "'make local-build' for a native build without Zig."
+        ) from error
+
+
+def zig_version():
+    zig_bin = os.environ.get("CARGO_ZIGBUILD_ZIG_PATH", "zig")
+    try:
+        return output([zig_bin, "version"])
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ValueError(
+            "zig is required for cross/package builds but was not found or failed to run "
+            f"({zig_bin}): {error}. Install Zig (e.g. 'brew install zig' or "
+            "'python3 -m pip install ziglang') or set CARGO_ZIGBUILD_ZIG_PATH; "
+            "'make local-build' does not require Zig."
+        ) from error
 
 
 def preflight(plan):
     run([str(planner()), "--preflight", plan["zig_target"], rust_host()])
-    zigbuild_version()
-    output([os.environ.get("CARGO_ZIGBUILD_ZIG_PATH", "zig"), "version"])
+    if needs_zig(plan):
+        zigbuild_version()
+        zig_version()
 
 
 def build_env(plan):
@@ -110,37 +136,10 @@ def target_validation(plan):
     return "cross-cli-tests-compiled-not-executed"
 
 
-def native_cargo(plan):
-    """Cargo for a native build: the plan's features and package, without a cross target."""
-    command = ["cargo", "build", "--locked", "-p", "infer-cli", "--no-default-features"]
-    if plan["features"]:
-        command.extend(["--features", ",".join(plan["features"])])
-    return command
-
-
-def native_env(plan):
-    """The environment a native build needs, discovered in the same place as the preflight.
-
-    `BINDGEN_EXTRA_CLANG_ARGS` is the discovery the Makefile used to hand-roll per platform:
-    bindgen cannot find the host C standard headers on its own, and the path must not be copied
-    from another machine. Reporting what was found keeps the failure legible when it is absent.
-    """
-    env = {**os.environ, "INFER_PACKAGE_BUILD": "1"}
-    if plan["backend"] != "cuda":
-        return env
-    include = output(["gcc", "-print-file-name=include"]).strip()
-    if include and (Path(include) / "stddef.h").is_file():
-        existing = env.get("BINDGEN_EXTRA_CLANG_ARGS", "")
-        if include not in existing:
-            env["BINDGEN_EXTRA_CLANG_ARGS"] = f"{existing} -isystem {include}".strip()
-    return env
-
-
-def native(plan):
-    """`make local-build`: the host release CLI, from the same plan and preflight as packaging."""
-    preflight(plan)
-    run([*native_cargo(plan), "--release"], env=native_env(plan))
-    return f"native-{plan['backend']}-release-cli"
+def native():
+    """`make local-build`: delegate native release build to the zero-dep Rust `infer-build`."""
+    run(["cargo", "run", "--locked", "--quiet", "-p", "infer-build", "--", "local-build"])
+    return "native-release-cli"
 
 
 def test(plan):
@@ -308,6 +307,15 @@ def package(plan, out):
             "See manifest.json for build provenance and file checksums. "
             "Package smoke tests do not certify GPU inference or performance.\n"
         )
+
+        def optional_tool(probe):
+            if needs_zig(plan):
+                return probe()
+            try:
+                return probe()
+            except ValueError:
+                return "not-used"
+
         manifest = {
             **plan,
             "version": version,
@@ -315,8 +323,8 @@ def package(plan, out):
             "build_system": platform.platform(),
             "host_libc": platform.libc_ver(),
             "host": rust_host(),
-            "cargo_zigbuild": zigbuild_version(),
-            "zig": output([os.environ.get("CARGO_ZIGBUILD_ZIG_PATH", "zig"), "version"]),
+            "cargo_zigbuild": optional_tool(zigbuild_version),
+            "zig": optional_tool(zig_version),
             "commit": output(["git", "rev-parse", "HEAD"]),
             "dirty": bool(output(["git", "status", "--porcelain"])),
             "validation": [validation, "binary-architecture", "archive-integrity"],
@@ -362,6 +370,8 @@ def main():
         if args.action == "accept" and (not args.model or not args.golden):
             raise ValueError("GPU acceptance requires --model and --golden")
         verify(args.archive, args.model if args.action == "accept" else None, args.golden)
+    elif args.action == "native":
+        print(native())
     else:
         plan = resolve(args.platform, args.target)
         preflight(plan)
@@ -369,8 +379,6 @@ def main():
             package(plan, args.out)
         elif args.action == "build":
             print(build(plan))
-        elif args.action == "native":
-            print(native(plan))
         else:
             test(plan)
 

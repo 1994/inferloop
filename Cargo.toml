@@ -35,9 +35,10 @@ members = [
     "crates/testing/cpu/cuda-acceptance",
     "crates/testing/backend/conformance",
     "crates/testing/storage/conformance",
-    # Development tool: a member so it shares the lock, versions and lints, but not part of the
+    # Development tools: members so they share the lock, versions and lints, but not part of the
     # default product build set.
     "tools/bench/cpu",
+    "tools/build",
 ]
 
 default-members = [

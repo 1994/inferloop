@@ -39,33 +39,48 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(mac["backend"], "metal")
         self.assertEqual(mac["features"], [])
 
-    def test_native_entry_uses_the_plan_and_discovers_host_headers(self):
-        plan = package.resolve("auto", "x86_64-unknown-linux-gnu")
-        command = package.native_cargo(plan)
-        # The native build takes the plan's features but no cross target, so its artifact stays at
-        # the conventional path.
-        self.assertEqual(command[:3], ["cargo", "build", "--locked"])
-        self.assertNotIn("--target", command)
-        self.assertIn("cuda", command)
-        with tempfile.TemporaryDirectory() as temporary:
-            (Path(temporary) / "stddef.h").write_text("")
-            with (
-                patch.dict(os.environ, {}, clear=True),
-                patch.object(package, "output", return_value=temporary),
-            ):
-                env = package.native_env(plan)
-        self.assertIn(f"-isystem {temporary}", env["BINDGEN_EXTRA_CLANG_ARGS"])
-        # The same production feature contract as packaging applies to a native build.
-        self.assertEqual(env["INFER_PACKAGE_BUILD"], "1")
-
-    def test_native_env_does_not_probe_gcc_for_metal(self):
-        plan = package.resolve("auto", "aarch64-apple-darwin")
+    def test_native_entry_delegates_to_infer_build_without_zig_preflight(self):
         with (
-            patch.dict(os.environ, {}, clear=True),
-            patch.object(package, "output", side_effect=AssertionError("no gcc probe")),
+            patch.object(package, "run") as run,
+            patch.object(
+                package, "preflight", side_effect=AssertionError("native skips zig preflight")
+            ),
         ):
-            env = package.native_env(plan)
-        self.assertNotIn("BINDGEN_EXTRA_CLANG_ARGS", env)
+            result = package.native()
+        self.assertEqual(result, "native-release-cli")
+        run.assert_called_once_with(
+            ["cargo", "run", "--locked", "--quiet", "-p", "infer-build", "--", "local-build"]
+        )
+
+    def test_preflight_skips_zig_on_macos_host_and_reports_clear_error_for_linux(self):
+        mac_plan = package.resolve("auto", "aarch64-apple-darwin")
+        with (
+            patch.object(package.platform, "system", return_value="Darwin"),
+            patch.object(package, "run"),
+            patch.object(package, "zigbuild_version", side_effect=AssertionError("no zigbuild")),
+            patch.object(package, "zig_version", side_effect=AssertionError("no zig")),
+        ):
+            package.preflight(mac_plan)
+
+        linux_plan = package.resolve("auto", "x86_64-unknown-linux-gnu")
+        with (
+            patch.object(package, "planner", return_value=Path("build-contract")),
+            patch.object(package, "rust_host", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(package, "run"),
+            patch.object(package, "output", side_effect=FileNotFoundError("no cargo-zigbuild")),
+            self.assertRaisesRegex(ValueError, "make setup-build.*make local-build"),
+        ):
+            package.preflight(linux_plan)
+
+        with (
+            patch.object(package, "planner", return_value=Path("build-contract")),
+            patch.object(package, "rust_host", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(package, "run"),
+            patch.object(package, "zigbuild_version", return_value="cargo-zigbuild 0.23.4"),
+            patch.object(package, "output", side_effect=FileNotFoundError("no zig")),
+            self.assertRaisesRegex(ValueError, "make local-build"),
+        ):
+            package.preflight(linux_plan)
 
     def test_production_features_and_zig_abi_are_explicit(self):
         plan = package.resolve("auto", "x86_64-unknown-linux-gnu")

@@ -10,13 +10,14 @@
 cargo build --locked --release -p infer-cli
 ```
 
-直接调用 Cargo 时，feature 仍由调用方负责：Linux CUDA 需要 `--features cuda` 和 [CUDA 环境](../../crates/backend/cuda/README.md)。如果希望按本机平台自动选择生产 backend，使用：
+直接调用 Cargo 时，feature 仍由调用方负责：Linux CUDA 需要 `--features cuda` 和 [CUDA 环境](../../crates/backend/cuda/README.md)。如果希望按本机平台自动选择生产 backend 并自动探测宿主环境，使用：
 
 ```sh
-make local-build
+make check-env    # 检查宿主编译器、CUDA Toolkit / macOS SDK 与可选项状态
+make local-build  # 构建本机 release CLI（不依赖 Python 或 Zig）
 ```
 
-它在 Linux 上启用 CUDA，在 macOS 上使用 Metal；Linux 还会自动把 GCC 的标准头目录加入 bindgen 的 include 路径。`auto` 只选择已编译且可用的 GPU，不会回退到 CPU；Cargo 本身不会根据运行时 GPU 自动启用 feature。没有 CPU 推理后端；无 GPU 的协议、单元与数值参考检查由 `make test` 运行。
+它由零依赖的 Rust 构建工具 crate [infer-build](../../tools/build/Cargo.toml) 驱动，在 Linux 上启用 CUDA（自动探测 `CUDA_HOME`、`CUDA_NVCC`、C 标准头 `BINDGEN_EXTRA_CLANG_ARGS` 与 `LIBCLANG_PATH`），在 macOS 上使用 Metal（自动通过 `xcrun` 校验 `SDKROOT`）。`auto` 只选择已编译且可用的 GPU，不会回退到 CPU；Cargo 本身不会根据运行时 GPU 自动启用 feature。没有 CPU 推理后端；无 GPU 的协议、单元与数值参考检查由 `make test` 运行。
 
 完整检查见 `make check`，提交前至少运行 `make check-rust`。
 

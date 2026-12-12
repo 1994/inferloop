@@ -120,6 +120,7 @@ def check_exceptions():
     paths = [
         *(ROOT / "crates").rglob("*.rs"),
         *(ROOT / "tools/bench/cpu/src").rglob("*.rs"),
+        *(ROOT / "tools/build/src").rglob("*.rs"),
         *(ROOT / "tools/bench/attention/src").rglob("*.rs"),
         *(ROOT / "tools/bench/containers/src").rglob("*.rs"),
     ]

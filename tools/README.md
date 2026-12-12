@@ -4,7 +4,7 @@
 
 | 目录 | 入口 | 用途 |
 |---|---|---|
-| `build` | [backend_cfg.rs](build/backend_cfg.rs) | CLI 与 CUDA crate 共用的后端编译能力条件 |
+| `build` | [Cargo.toml](build/Cargo.toml)、[backend_cfg.rs](build/backend_cfg.rs) | 零依赖本机/交叉构建驱动 `infer-build`、共享 `Plan` 契约与后端编译能力条件 |
 | `cuda` | [kernels.py](cuda/kernels.py) | CUDA AOT 制品统一清单、完整性校验和固定工具链重建，见 [Kernel 工程](../crates/backend/cuda/kernels/README.md) |
 | `check` | [gate.sh](check/gate.sh) | 本地与 CI 共用的 fail-fast 门禁 |
 | `check` | [layout.py](check/layout.py)、[policy.py](check/policy.py) | 目录与依赖边界、文档链接、lint/feature 与闲置依赖规则 |

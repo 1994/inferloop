@@ -1,0 +1,285 @@
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+struct FakeProbe {
+    envs: BTreeMap<String, String>,
+    path_entries: Vec<PathBuf>,
+    files: BTreeMap<PathBuf, String>,
+    dirs: BTreeSet<PathBuf>,
+    dir_listings: BTreeMap<PathBuf, Vec<String>>,
+    canonical: BTreeMap<PathBuf, PathBuf>,
+    commands: BTreeMap<(String, Vec<String>), Result<CommandOutput, String>>,
+}
+
+impl FakeProbe {
+    fn add_file(&mut self, path: impl Into<PathBuf>, content: impl Into<String>) {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            self.dirs.insert(parent.to_path_buf());
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                self.dir_listings
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .push(name.to_owned());
+            }
+        }
+        self.files.insert(path, content.into());
+    }
+
+    fn add_dir(&mut self, path: impl Into<PathBuf>) {
+        self.dirs.insert(path.into());
+    }
+
+    fn set_cmd(&mut self, prog: &str, args: &[&str], result: Result<CommandOutput, String>) {
+        self.commands.insert(
+            (
+                prog.to_owned(),
+                args.iter().map(|s| (*s).to_owned()).collect(),
+            ),
+            result,
+        );
+    }
+
+    fn ok_cmd(&mut self, prog: &str, args: &[&str], stdout: &str) {
+        self.set_cmd(
+            prog,
+            args,
+            Ok(CommandOutput {
+                success: true,
+                stdout: stdout.to_owned(),
+                stderr: String::new(),
+            }),
+        );
+    }
+}
+
+impl Probe for FakeProbe {
+    fn env(&self, key: &str) -> Option<String> {
+        self.envs.get(key).filter(|v| !v.is_empty()).cloned()
+    }
+
+    fn path_var(&self) -> Option<OsString> {
+        (!self.path_entries.is_empty())
+            .then(|| env::join_paths(&self.path_entries).expect("join path entries"))
+    }
+
+    fn run(&self, program: &Path, args: &[&str]) -> Result<CommandOutput, String> {
+        let key = (
+            program.to_string_lossy().into_owned(),
+            args.iter().map(|s| (*s).to_owned()).collect(),
+        );
+        self.commands
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| Err(format!("not found: {}", program.display())))
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        self.files.contains_key(path)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        self.dirs.contains(path)
+    }
+
+    fn read_to_string(&self, path: &Path) -> Result<String, String> {
+        self.files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| format!("missing: {}", path.display()))
+    }
+
+    fn read_dir_names(&self, path: &Path) -> Vec<String> {
+        self.dir_listings.get(path).cloned().unwrap_or_default()
+    }
+
+    fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
+        self.canonical.get(path).cloned()
+    }
+}
+
+#[test]
+fn prepare_native_linux_cuda_auto_discovers_toolkit_nvcc_headers_and_libclang() {
+    let mut probe = FakeProbe::default();
+    probe.add_file(
+        "/usr/local/cuda-13.2/include/cuda.h",
+        "#define CUDA_VERSION 13020\n",
+    );
+    probe.add_file("/usr/local/cuda-13.2/bin/nvcc", "");
+    probe
+        .dir_listings
+        .insert(PathBuf::from("/usr/local"), vec!["cuda-13.2".to_owned()]);
+    probe.add_file("/usr/lib/gcc/x86_64-linux-gnu/14/include/stddef.h", "");
+    probe.ok_cmd(
+        "gcc",
+        &["-print-file-name=include"],
+        "/usr/lib/gcc/x86_64-linux-gnu/14/include\n",
+    );
+    probe.add_file("/usr/lib/llvm-19/lib/libclang.so", "");
+
+    let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(!report.has_errors(), "{}", report.format_errors());
+
+    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    assert_eq!(
+        envs.get("INFER_PACKAGE_BUILD").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        envs.get("CUDA_HOME").map(String::as_str),
+        Some("/usr/local/cuda-13.2")
+    );
+    assert_eq!(
+        envs.get("CUDA_NVCC").map(String::as_str),
+        Some("/usr/local/cuda-13.2/bin/nvcc")
+    );
+    assert_eq!(
+        envs.get("BINDGEN_EXTRA_CLANG_ARGS").map(String::as_str),
+        Some("-isystem /usr/lib/gcc/x86_64-linux-gnu/14/include")
+    );
+    assert_eq!(
+        envs.get("LIBCLANG_PATH").map(String::as_str),
+        Some("/usr/lib/llvm-19/lib")
+    );
+}
+
+#[test]
+fn prepare_native_linux_cuda_falls_back_to_clang_when_gcc_is_absent() {
+    let mut probe = FakeProbe::default();
+    probe
+        .envs
+        .insert("CUDA_HOME".to_owned(), "/opt/cuda".to_owned());
+    probe
+        .envs
+        .insert("BINDGEN_EXTRA_CLANG_ARGS".to_owned(), "-DFOO=1".to_owned());
+    probe.add_file("/opt/cuda/include/cuda.h", "#define CUDA_VERSION 13040\n");
+    probe.add_file("/opt/cuda/bin/nvcc", "");
+    probe.path_entries.push(PathBuf::from("/opt/cuda/bin"));
+    probe.add_file("/usr/lib/clang/19/include/stddef.h", "");
+    probe.ok_cmd("clang", &["-print-resource-dir"], "/usr/lib/clang/19\n");
+    probe.add_file("/usr/lib/x86_64-linux-gnu/libclang-19.so.1", "");
+
+    let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(!report.has_errors(), "{}", report.format_errors());
+
+    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    assert!(!envs.contains_key("CUDA_HOME"));
+    assert!(!envs.contains_key("CUDA_NVCC"));
+    assert_eq!(
+        envs.get("BINDGEN_EXTRA_CLANG_ARGS").map(String::as_str),
+        Some("-DFOO=1 -isystem /usr/lib/clang/19/include")
+    );
+    assert!(!envs.contains_key("LIBCLANG_PATH"));
+}
+
+#[test]
+fn prepare_native_linux_cuda_propagates_cuda_path_to_cuda_home() {
+    let mut probe = FakeProbe::default();
+    probe
+        .envs
+        .insert("CUDA_PATH".to_owned(), "/opt/cuda-13.2".to_owned());
+    probe.add_file(
+        "/opt/cuda-13.2/include/cuda.h",
+        "#define CUDA_VERSION 13020\n",
+    );
+    probe.add_file("/opt/cuda-13.2/bin/nvcc", "");
+    probe.path_entries.push(PathBuf::from("/opt/cuda-13.2/bin"));
+    probe.add_file("/usr/lib/gcc/x86_64-linux-gnu/14/include/stddef.h", "");
+    probe.ok_cmd(
+        "gcc",
+        &["-print-file-name=include"],
+        "/usr/lib/gcc/x86_64-linux-gnu/14/include\n",
+    );
+    probe.add_file("/usr/lib/x86_64-linux-gnu/libclang-19.so.1", "");
+
+    let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(!report.has_errors(), "{}", report.format_errors());
+
+    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    assert_eq!(
+        envs.get("CUDA_HOME").map(String::as_str),
+        Some("/opt/cuda-13.2")
+    );
+}
+
+#[test]
+fn prepare_native_linux_cuda_reports_actionable_errors_when_missing() {
+    let probe = FakeProbe::default();
+    let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(report.has_errors());
+    let text = report.format_errors();
+    assert!(text.contains("cuda-toolkit"), "{text}");
+    assert!(text.contains("nvcc"), "{text}");
+    assert!(text.contains("c-headers"), "{text}");
+}
+
+#[test]
+fn prepare_native_macos_metal_never_probes_gcc_or_cuda() {
+    let mut probe = FakeProbe::default();
+    let sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
+    probe.add_dir(format!("{sdk}/System/Library/Frameworks/Metal.framework"));
+    probe.add_dir(format!(
+        "{sdk}/System/Library/Frameworks/Foundation.framework"
+    ));
+    probe.ok_cmd(
+        "xcrun",
+        &["--sdk", "macosx", "--show-sdk-path"],
+        &format!("{sdk}\n"),
+    );
+
+    let plan = Plan::new("aarch64-apple-darwin", "auto").expect("mac plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(!report.has_errors(), "{}", report.format_errors());
+    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    assert_eq!(
+        envs.get("INFER_PACKAGE_BUILD").map(String::as_str),
+        Some("1")
+    );
+    assert!(!envs.contains_key("BINDGEN_EXTRA_CLANG_ARGS"));
+    assert!(!envs.contains_key("CUDA_HOME"));
+    assert!(
+        report
+            .checks
+            .iter()
+            .all(|entry| entry.component == "macos-sdk")
+    );
+}
+
+#[test]
+fn needs_zig_only_for_cross_or_glibc_targets() {
+    let mac = Plan::new("x86_64-apple-darwin", "auto").expect("mac");
+    assert!(!needs_zig(&mac, "aarch64-apple-darwin", false));
+    assert!(!needs_zig(&mac, "aarch64-apple-darwin", true));
+    assert!(needs_zig(&mac, "x86_64-unknown-linux-gnu", true));
+
+    let linux = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux");
+    assert!(!needs_zig(&linux, "x86_64-unknown-linux-gnu", false));
+    assert!(needs_zig(&linux, "x86_64-unknown-linux-gnu", true));
+}
+
+#[test]
+fn zig_toolchain_reports_clear_fix_hints_when_absent() {
+    let probe = FakeProbe::default();
+    let checks = check_zig_toolchain(&probe);
+    assert_eq!(checks.len(), 2);
+    assert!(checks.iter().all(|c| c.severity == CheckSeverity::Error));
+    assert!(
+        checks[0]
+            .fix
+            .as_deref()
+            .unwrap_or("")
+            .contains("make setup-build")
+    );
+    assert!(
+        checks[1]
+            .fix
+            .as_deref()
+            .unwrap_or("")
+            .contains("make local-build")
+    );
+}
