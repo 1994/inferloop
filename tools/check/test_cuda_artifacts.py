@@ -26,28 +26,8 @@ class ArtifactTests(unittest.TestCase):
             for entry in self.entries.values():
                 self.assertFalse(kernels.verify(entry)["regenerated"])
 
-    def test_shared_symbol_rename_is_the_only_allowed_oxide_difference(self):
-        entry = self.entries["oxide-attention"]
-        original = (kernels.ROOT / entry["name"] / entry["ptx"]).read_text()
-        renamed = kernels.SHARED.sub(
-            lambda m: "__shared_mem_0123456789abcdef_" + m.group(2), original
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            generated = Path(tmp) / "kernel.ptx"
-            generated.write_text(renamed)
-            self.assertTrue(kernels.verify(entry, generated)["regenerated"])
-            generated.write_text(renamed.replace(".target sm_120", ".target sm_90"))
-            with self.assertRaisesRegex(ValueError, "differs beyond"):
-                kernels.verify(entry, generated)
-
-    def test_changed_shared_allocation_rejected(self):
-        entry = self.entries["oxide-attention"]
-        text = (kernels.ROOT / entry["name"] / entry["ptx"]).read_text()
-        with self.assertRaisesRegex(ValueError, "allocation"):
-            kernels.normalize(text.replace("[16]", "[32]"), entry)
-
     def test_nvcc_output_must_be_byte_identical(self):
-        entry = self.entries["vector-attention"]
+        entry = self.entries["image-preprocess-portable"]
         with tempfile.TemporaryDirectory() as tmp:
             generated = Path(tmp) / "kernel.ptx"
             generated.write_bytes(
@@ -98,7 +78,7 @@ class ArtifactTests(unittest.TestCase):
                 kernels.catalog()
 
     def test_missing_provenance_cannot_bypass_source_and_ptx_identity(self):
-        entry = self.entries["shared-attention"]
+        entry = self.entries["image-preprocess-portable"]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             directory = root / entry["name"]
@@ -138,15 +118,24 @@ class ArtifactTests(unittest.TestCase):
     def test_failed_rebuild_keeps_failure_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "build"
-            args = type("Args", (), {"output": out, "oxide_backend": None})()
-            with self.assertRaisesRegex(ValueError, "oxide-backend"):
-                kernels.rebuild(self.entries["oxide-attention"], args, "13.4.92")
+            args = type(
+                "Args",
+                (),
+                {
+                    "output": out,
+                    "cuda_root": Path(tmp) / "missing-cuda",
+                    "upstream": None,
+                    "sdk_site": None,
+                },
+            )()
+            with self.assertRaises(FileNotFoundError):
+                kernels.rebuild(self.entries["fa4-attention"], args, "13.2.0")
             result = json.loads((out / "result.json").read_text())
             self.assertFalse(result["completed"])
             self.assertFalse(result["GPU_execution"])
-            self.assertIn("oxide-backend", result["error"])
+            self.assertTrue(result["error"])
             with self.assertRaises(FileExistsError):
-                kernels.rebuild(self.entries["oxide-attention"], args, "13.4.92")
+                kernels.rebuild(self.entries["fa4-attention"], args, "13.2.0")
 
     def test_new_sm120_ptx_target_rejected(self):
         entry = {**self.entries["fa4-attention-f32"], "target": "sm_120"}

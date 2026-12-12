@@ -71,8 +71,13 @@ fn native_fp4_is_a_capability_not_a_storage_policy() {
 
 #[test]
 fn specialized_facts_stay_unknown_until_sourced() {
+    assert!(!Arch::Sm70.has_simt_artifacts());
+    assert!(!Arch::Sm75.has_simt_artifacts());
+    assert!(Arch::Sm80.has_simt_artifacts());
+    assert!(Arch::Sm89.has_simt_artifacts());
+    assert!(Arch::Sm90.has_simt_artifacts());
+    assert!(Arch::Sm100.has_simt_artifacts());
     assert!(Arch::Sm120.has_simt_artifacts());
-    assert!(!Arch::Sm89.has_simt_artifacts());
     assert!(Arch::Sm89.tensor_rates().is_none());
 }
 
@@ -100,8 +105,9 @@ fn hardware_support_table_reports_kernel_tiers_and_roofline_rates() {
     assert_eq!(b200_rates.fp8, b300_rates.fp8);
 
     let rtx5090 = Arch::Sm120.hardware_support();
-    assert!(rtx5090.kernels.fa4_bf16 && rtx5090.kernels.fa4_f16 && rtx5090.kernels.oxide_simt);
+    assert!(rtx5090.kernels.fa4_bf16 && rtx5090.kernels.fa4_f16 && rtx5090.kernels.simt_attention);
     assert!(rtx5090.kernels.native_nvfp4);
+    assert!(h200.kernels.simt_attention && a100.kernels.simt_attention);
 
     let future = Arch::from_sm(13, 0).hardware_support();
     assert!(

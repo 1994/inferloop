@@ -17,6 +17,7 @@ use std::thread;
 type BuildResult<T> = StdResult<T, Box<dyn Error + Send + Sync>>;
 
 const NVCC_BIN: &str = "nvcc";
+const KERNELS_DIR: &str = "../cuda/kernels";
 const INCLUDE_DIR: &str = "../kernel-api/include";
 const SHARED_HEADER: &str = "../kernel-api/include/infer_math.h";
 const OPT_FLAGS: [&str; 8] = [
@@ -32,67 +33,89 @@ const OPT_FLAGS: [&str; 8] = [
 /// Preferred native SASS cubin targets embedded in each fatbin, intersected with what the active
 /// `nvcc` reports via `--list-gpu-code`.
 const TARGET_SMS: [u32; 7] = [75, 80, 86, 89, 90, 100, 120];
+/// Architecture version introducing Turing tensor/INT8 instructions.
+const SM75: u32 = 75;
+/// Architecture version introducing Ampere async copy and BF16 instructions.
+const SM80: u32 = 80;
 /// Architecture version introducing Hopper features (PDL and thread-block clusters).
 const SM90: u32 = 90;
 
+#[derive(Clone, Copy)]
+enum VirtualArch {
+    /// Compile Blackwell cubins from `compute_90` to avoid cicc register inflation.
+    CapSm90,
+    /// Compile each cubin from its matching virtual ISA (`compute_<sm>`).
+    Native,
+}
+
+#[derive(Clone, Copy)]
 struct KernelTarget {
+    name: &'static str,
     source: &'static str,
-    output: &'static str,
     min_sm: u32,
     sm90_ptx: bool,
+    virtual_arch: VirtualArch,
     needs_include: bool,
 }
 
-const KERNEL_TARGETS: [KernelTarget; 7] = [
-    KernelTarget {
-        source: "../cuda/kernels/grouped-int-dot/grouped_int_dot.cu",
-        output: "grouped-int-dot.fatbin",
-        min_sm: 75,
-        sm90_ptx: false,
-        needs_include: false,
-    },
-    KernelTarget {
-        source: "../cuda/kernels/inkling-ops/inkling_ops.cu",
-        output: "inkling-ops.fatbin",
-        min_sm: 75,
-        sm90_ptx: true,
-        needs_include: true,
-    },
-    KernelTarget {
-        source: "../cuda/kernels/expert-ops/expert_ops.cu",
-        output: "expert-ops.fatbin",
-        min_sm: 80,
-        sm90_ptx: true,
-        needs_include: false,
-    },
-    KernelTarget {
-        source: "../cuda/kernels/hyper-ops/hyper_ops.cu",
-        output: "hyper-ops.fatbin",
-        min_sm: 75,
-        sm90_ptx: true,
-        needs_include: false,
-    },
-    KernelTarget {
-        source: "../cuda/kernels/dense-gemv/dense_gemv.cu",
-        output: "dense-gemv.fatbin",
-        min_sm: 80,
-        sm90_ptx: true,
-        needs_include: false,
-    },
-    KernelTarget {
-        source: "../cuda/kernels/encoder-ops/encoder_ops.cu",
-        output: "encoder-ops.fatbin",
-        min_sm: 80,
-        sm90_ptx: false,
-        needs_include: false,
-    },
-    KernelTarget {
-        source: "../cuda/kernels/image-preprocess/preprocess_batch.cu",
-        output: "image-preprocess.fatbin",
-        min_sm: 75,
-        sm90_ptx: false,
-        needs_include: false,
-    },
+impl KernelTarget {
+    const fn new(name: &'static str, source: &'static str, min_sm: u32) -> Self {
+        Self {
+            name,
+            source,
+            min_sm,
+            sm90_ptx: false,
+            virtual_arch: VirtualArch::CapSm90,
+            needs_include: false,
+        }
+    }
+
+    const fn with_sm90_ptx(mut self) -> Self {
+        self.sm90_ptx = true;
+        self
+    }
+
+    const fn with_native_arch(mut self) -> Self {
+        self.virtual_arch = VirtualArch::Native;
+        self
+    }
+
+    const fn with_include(mut self) -> Self {
+        self.needs_include = true;
+        self
+    }
+
+    fn source_path(self, kernels_dir: &Path) -> PathBuf {
+        kernels_dir.join(self.name).join(self.source)
+    }
+
+    fn output_path(self, out_dir: &Path) -> PathBuf {
+        out_dir.join(format!("{}.fatbin", self.name))
+    }
+}
+
+const KERNEL_TARGETS: [KernelTarget; 11] = [
+    KernelTarget::new("grouped-int-dot", "grouped_int_dot.cu", SM75),
+    KernelTarget::new("inkling-ops", "inkling_ops.cu", SM75)
+        .with_sm90_ptx()
+        .with_include(),
+    KernelTarget::new("expert-ops", "expert_ops.cu", SM80).with_sm90_ptx(),
+    KernelTarget::new("hyper-ops", "hyper_ops.cu", SM75).with_sm90_ptx(),
+    KernelTarget::new("dense-gemv", "dense_gemv.cu", SM80).with_sm90_ptx(),
+    KernelTarget::new("encoder-ops", "encoder_ops.cu", SM80),
+    KernelTarget::new("image-preprocess", "preprocess_batch.cu", SM75),
+    KernelTarget::new("simt-attention", "simt_attention.cu", SM80)
+        .with_sm90_ptx()
+        .with_native_arch(),
+    KernelTarget::new("shared-attention", "shared_attention.cu", SM80)
+        .with_sm90_ptx()
+        .with_native_arch(),
+    KernelTarget::new("vector-attention", "vector_attention.cu", SM80)
+        .with_sm90_ptx()
+        .with_native_arch(),
+    KernelTarget::new("vector-attention-combined", "v-combined.cu", SM80)
+        .with_sm90_ptx()
+        .with_native_arch(),
 ];
 
 fn main() -> StdResult<(), Box<dyn Error>> {
@@ -111,8 +134,9 @@ fn main() -> StdResult<(), Box<dyn Error>> {
     }
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+    let kernels_dir = manifest_dir.join(KERNELS_DIR);
     let include_dir = manifest_dir.join(INCLUDE_DIR);
-    emit_rerun_sources(&manifest_dir);
+    emit_rerun_sources(&manifest_dir, &kernels_dir);
 
     let nvcc = find_nvcc().map_err(|err| -> Box<dyn Error> { err })?;
     let supported_sms = supported_gpu_codes(&nvcc).map_err(|err| -> Box<dyn Error> { err })?;
@@ -126,16 +150,16 @@ fn main() -> StdResult<(), Box<dyn Error>> {
 
     let results: Vec<BuildResult<()>> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(KERNEL_TARGETS.len());
-        for target in &KERNEL_TARGETS {
+        for target in KERNEL_TARGETS {
             let nvcc = &nvcc;
-            let manifest_dir = &manifest_dir;
+            let kernels_dir = &kernels_dir;
             let out_dir = &out_dir;
             let include_dir = &include_dir;
             let supported_sms = &supported_sms;
             handles.push(scope.spawn(move || {
                 compile_target(
                     nvcc,
-                    manifest_dir,
+                    kernels_dir,
                     out_dir,
                     include_dir,
                     supported_sms,
@@ -158,7 +182,7 @@ fn main() -> StdResult<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn emit_rerun_sources(manifest_dir: &Path) {
+fn emit_rerun_sources(manifest_dir: &Path, kernels_dir: &Path) {
     println!(
         "cargo:rerun-if-changed={}",
         manifest_dir.join(SHARED_HEADER).display()
@@ -166,7 +190,7 @@ fn emit_rerun_sources(manifest_dir: &Path) {
     for target in KERNEL_TARGETS {
         println!(
             "cargo:rerun-if-changed={}",
-            manifest_dir.join(target.source).display()
+            target.source_path(kernels_dir).display()
         );
     }
 }
@@ -197,7 +221,7 @@ fn supported_gpu_codes(nvcc: &Path) -> BuildResult<BTreeSet<u32>> {
     Ok(codes)
 }
 
-fn gencode_specs(target: &KernelTarget, supported_sms: &BTreeSet<u32>) -> BuildResult<Vec<String>> {
+fn gencode_specs(target: KernelTarget, supported_sms: &BTreeSet<u32>) -> BuildResult<Vec<String>> {
     let cubins: Vec<u32> = TARGET_SMS
         .into_iter()
         .filter(|&sm| sm >= target.min_sm && supported_sms.contains(&sm))
@@ -205,17 +229,16 @@ fn gencode_specs(target: &KernelTarget, supported_sms: &BTreeSet<u32>) -> BuildR
     let Some(&lowest) = cubins.first() else {
         return Err(format!(
             "nvcc supports no target SM >= {} for {}",
-            target.min_sm, target.output
+            target.min_sm, target.name
         )
         .into());
     };
     let mut specs = Vec::with_capacity(cubins.len());
     for sm in cubins {
-        // Hand-written `.cu` kernels use at most SM90 PTX features (PDL/clusters); compiling
-        // Blackwell cubins (`sm_100`/`sm_120`) from the `compute_90` virtual ISA avoids cicc's
-        // register inflation on `dense_gemv`/`expert_ops`/`hyper_ops` while still embedding native
-        // SASS cubins for zero-JIT loading.
-        let virtual_arch = sm.min(SM90);
+        let virtual_arch = match target.virtual_arch {
+            VirtualArch::CapSm90 => sm.min(SM90),
+            VirtualArch::Native => sm,
+        };
         let emit_ptx = sm == lowest || (target.sm90_ptx && sm == SM90);
         if emit_ptx {
             specs.push(format!(
@@ -230,14 +253,14 @@ fn gencode_specs(target: &KernelTarget, supported_sms: &BTreeSet<u32>) -> BuildR
 
 fn compile_target(
     nvcc: &Path,
-    manifest_dir: &Path,
+    kernels_dir: &Path,
     out_dir: &Path,
     include_dir: &Path,
     supported_sms: &BTreeSet<u32>,
-    target: &KernelTarget,
+    target: KernelTarget,
 ) -> BuildResult<()> {
-    let source = manifest_dir.join(target.source);
-    let output = out_dir.join(target.output);
+    let source = target.source_path(kernels_dir);
+    let output = target.output_path(out_dir);
     let specs = gencode_specs(target, supported_sms)?;
     let mut command = Command::new(nvcc);
     for flag in OPT_FLAGS {
@@ -254,7 +277,7 @@ fn compile_target(
         format!(
             "failed to launch {} for {}: {err}",
             nvcc.display(),
-            target.output
+            target.name
         )
     })?;
     if !result.status.success() {

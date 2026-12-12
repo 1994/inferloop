@@ -1122,7 +1122,7 @@ fn log_hardware_support(profile: &DeviceProfile, support: HardwareSupport) {
         pdl_and_clusters = kernels.pdl_and_clusters,
         fa4_bf16 = kernels.fa4_bf16,
         fa4_f16 = kernels.fa4_f16,
-        oxide_simt = kernels.oxide_simt,
+        simt_attention = kernels.simt_attention,
         native_fp8 = kernels.native_fp8,
         native_nvfp4 = kernels.native_nvfp4,
         has_roofline_rates = support.tensor_rates.is_some(),

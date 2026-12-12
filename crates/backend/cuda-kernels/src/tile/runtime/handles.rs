@@ -45,11 +45,53 @@ const FATBIN_ALIGNMENT: usize = 8;
 /// `preprocess_batch.cu` during Linux `tile` builds.
 const IMAGE_PREPROCESS_FATBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/image-preprocess.fatbin"));
+/// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + PTX fallback) built from
+/// `simt_attention.cu` during Linux `tile` builds.
+const SIMT_ATTENTION_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/simt-attention.fatbin"));
+/// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + PTX fallback) built from
+/// `shared_attention.cu` during Linux `tile` builds.
+const SHARED_ATTENTION_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shared-attention.fatbin"));
+/// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + PTX fallback) built from
+/// `vector_attention.cu` during Linux `tile` builds.
+const VECTOR_ATTENTION_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/vector-attention.fatbin"));
+/// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + PTX fallback) built from
+/// `v-combined.cu` during Linux `tile` builds.
+const COMBINED_ATTENTION_FATBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/vector-attention-combined.fatbin"
+));
 
 /// Embedded multi-architecture fatbin for CUDA image preprocessing when built with `tile`.
 #[must_use]
 pub const fn image_preprocess_image() -> Option<&'static [u8]> {
     Some(IMAGE_PREPROCESS_FATBIN)
+}
+
+/// Embedded multi-architecture fatbin for canonical FP8 SIMT attention when built with `tile`.
+#[must_use]
+pub const fn simt_attention_image() -> Option<&'static [u8]> {
+    Some(SIMT_ATTENTION_FATBIN)
+}
+
+/// Embedded multi-architecture fatbin for shared-KV FP8 SIMT attention when built with `tile`.
+#[must_use]
+pub const fn shared_attention_image() -> Option<&'static [u8]> {
+    Some(SHARED_ATTENTION_FATBIN)
+}
+
+/// Embedded multi-architecture fatbin for vector-key FP8 SIMT attention when built with `tile`.
+#[must_use]
+pub const fn vector_attention_image() -> Option<&'static [u8]> {
+    Some(VECTOR_ATTENTION_FATBIN)
+}
+
+/// Embedded multi-architecture fatbin for combined vector FP8 SIMT attention when built with `tile`.
+#[must_use]
+pub const fn combined_attention_image() -> Option<&'static [u8]> {
+    Some(COMBINED_ATTENTION_FATBIN)
 }
 
 impl Device {

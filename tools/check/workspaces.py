@@ -19,10 +19,6 @@ REGISTERED = {
         "candidate containers: bbtree/Verus and hashbrown comparisons stay outside the "
         "production lock and dependency graph; benchmarks use actual production wrappers"
     ),
-    "crates/backend/cuda/kernels/oxide-attention/Cargo.toml": (
-        "device-only Rust SIMT artifact: pins nightly-2026-10-11 and the NVIDIA cuda-oxide "
-        "Git SDK; host builds remain stable and consume the verified embedded PTX"
-    ),
     "tools/bench/attention/Cargo.toml": (
         "heavy reference framework: the Candle attention comparison pins its own CUDA-enabled "
         "candle crates and must stay out of the production lock and resolution graph"

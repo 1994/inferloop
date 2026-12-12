@@ -20,7 +20,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-const SCHEMA: &str = "oxide-sm120:fp8-e4m3-kv:f32-q-out:canonical-d256:original-append:full-bits-and-f64:fixtures4:history-cold-warm-ab-ba-v1";
+const SCHEMA: &str = "simt-cu:fp8-e4m3-kv:f32-q-out:canonical-d256:original-append:full-bits-and-f64:fixtures4:history-cold-warm-ab-ba-v1";
 const SUPPORTED_GEOMETRY: (usize, usize, usize) = (24, 4, 256);
 const SUPPORTED_LANES: [usize; 4] = [64, 256, 1024, 2048];
 const SHA256_HEX_LEN: usize = 64;

@@ -124,6 +124,30 @@ pub const fn image_preprocess_image() -> Option<&'static [u8]> {
     None
 }
 
+/// Embedded multi-architecture fatbin for canonical FP8 SIMT attention (`None` in toolkit-free AOT builds).
+#[must_use]
+pub const fn simt_attention_image() -> Option<&'static [u8]> {
+    None
+}
+
+/// Embedded multi-architecture fatbin for shared-KV FP8 SIMT attention (`None` in toolkit-free AOT builds).
+#[must_use]
+pub const fn shared_attention_image() -> Option<&'static [u8]> {
+    None
+}
+
+/// Embedded multi-architecture fatbin for vector-key FP8 SIMT attention (`None` in toolkit-free AOT builds).
+#[must_use]
+pub const fn vector_attention_image() -> Option<&'static [u8]> {
+    None
+}
+
+/// Embedded multi-architecture fatbin for combined vector FP8 SIMT attention (`None` in toolkit-free AOT builds).
+#[must_use]
+pub const fn combined_attention_image() -> Option<&'static [u8]> {
+    None
+}
+
 impl Device {
     /// Load an in-memory CUDA module image (fatbin, cubin, or PTX) for this device.
     /// # Errors
