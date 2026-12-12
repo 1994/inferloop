@@ -1,4 +1,3 @@
-use cutile::half::bf16;
 use infer_backend_cuda::mlp::Matrix;
 use infer_backend_cuda::resident::NarrowElement;
 use infer_backend_cuda::strategy::default_tiling;
@@ -9,6 +8,7 @@ use infer_backend_cuda::{
     resident::{DeviceProgram, FusionWeights, ProgramWeights, PromptScratchRegistry},
 };
 use infer_core::{Error, OpId, Result, TensorId};
+use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

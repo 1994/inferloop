@@ -7,6 +7,7 @@
 use super::encoder_vision::{EncoderVisionWeights, VisionImage, VisionWorkspace};
 use crate::device::cublaslt::{gemm_bf16, gemm_bf16_out};
 use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error};
+use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::loading::floats;
 use crate::tuning::encoder::{EncoderKernelPlan, Shape};
 use infer_core::{Error, Result, StateId};
@@ -15,7 +16,6 @@ use infer_cuda_kernels::contract::{
     EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode, EncoderQkvBuffers,
     EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps, Kernels,
 };
-use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{
     BackboneKind, ExecutionTask, FeedForward, MediaPixels, Mixer, Modality, ModelIr, ModelOutput,
     OutputReadout, PleEncoder, Pooling, TaskOutput, Topology,

@@ -1,9 +1,9 @@
 //! Eager transfers keep their owners alive until the stream passes them, and copy exactly the
 //! ranges they name.
 use super::super::{CudaDevice, device_error};
+use crate::kernel_source::runtime::{Allocation, HeadMajor};
 use cutile::prelude::*;
 use infer_core::Result;
-use infer_cuda_kernels::runtime::{Allocation, HeadMajor};
 use std::sync::Arc;
 
 /// Large enough that the copy is still running when the host drops its source.

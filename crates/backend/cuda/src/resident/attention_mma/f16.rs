@@ -3,13 +3,13 @@
 //! Uses `flashinfer-prefill.fatbin` with FP16 Q/K/V/O staging and F32 accumulation.
 //! The artifact identity and tuning schema are independent from BF16 so cache entries never cross.
 use super::catalog;
+use crate::kernel_source::runtime::flashinfer_prefill_image;
 use crate::{
     device::CudaDevice,
     tuning::attention::{Choice, Shape},
 };
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::runtime::flashinfer_prefill_image;
 use sha2::{Digest, Sha256};
 
 pub const PROFILE: &str = "flashinfer-f16-qkv:f32-acc:f16-output:gpu-seqlen-v1";

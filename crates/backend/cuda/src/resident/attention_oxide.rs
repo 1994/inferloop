@@ -2,10 +2,10 @@
 use super::capture;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::{Argument, Function, KernelLaunch, simt_attention_image};
 use infer_core::Result;
 use infer_core::digest::lower_hex;
 use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Owner, Recording};
-use infer_cuda_kernels::runtime::{Argument, Function, KernelLaunch, simt_attention_image};
 use infer_ir::{DataflowGraph, TensorOp};
 #[cfg(test)]
 use std::cell::Cell;
@@ -99,7 +99,7 @@ impl Support {
     }
 
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) fn load_test_ptx(device: &CudaDevice, ptx: &str) -> Result<Self> {
         let module = device.tile().load_ptx(ptx).map_err(device_error)?;
         Ok(Self {
@@ -241,5 +241,5 @@ pub fn vector_identity() -> &'static str {
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod tests;

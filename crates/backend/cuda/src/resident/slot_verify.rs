@@ -25,10 +25,10 @@ use crate::constants::MIB;
 use crate::device::PinnedUpload;
 use crate::device::Readbacks;
 use crate::device::{CudaDevice, ReadbackSource, device_error};
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::Graph;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{LMHEAD_MAX_BATCH_ROWS, Recording};
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::Graph;
 use infer_ir::{DataflowGraph, StateKind, TensorNode, TensorOp, TensorStorage};
 use std::collections::BTreeSet;
 use std::slice::from_ref;
@@ -972,7 +972,7 @@ impl SlotVerifyGraph {
     }
 
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(super) const fn has_batched_commit(&self) -> bool {
         self.batched_commit.is_some()
     }

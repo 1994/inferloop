@@ -1,7 +1,7 @@
 //! Token-chunk recurrent execution: keep the state in registers across prompt rows.
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub use infer_cuda_kernels::tile::recurrent::recurrent_prefill as kernels;
+#[cfg(feature = "cuda-tile")]
+pub use crate::kernel_source::tile::recurrent::recurrent_prefill as kernels;
 
 /// Key/value dimension whose scalar F32 reduction trees are preserved.
 pub(super) const ORDERED_DIM: usize = 128;

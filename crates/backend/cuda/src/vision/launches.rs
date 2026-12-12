@@ -1,12 +1,12 @@
 //! Where one vision capture's launches go.
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::kernels;
+use crate::kernel_source::runtime::Graph;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
     Attention, Buffer, DenseBuffers, DensePlan, Gelu, Pack, PositionTaps, Recording, State, Vision,
     VisionDense, VisionNorm, VisionRope,
 };
-use infer_cuda_kernels::kernels;
-use infer_cuda_kernels::runtime::Graph;
 
 /// Capture one vision graph; it keeps every allocation it records alive.
 ///

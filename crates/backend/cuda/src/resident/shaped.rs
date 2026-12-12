@@ -2,9 +2,9 @@
 use super::buffers::Operand;
 use crate::RecurrentProfile;
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::{Allocation, DType, Element, HeadMajor, Transfers, bf16};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Buffer, Recording, StateBuffer, Width};
-use infer_cuda_kernels::runtime::{Allocation, DType, Element, HeadMajor, Transfers, bf16};
 use std::ops::Range;
 
 /// An allocation and its logical dimensions. State copies and checks read the dimensions; kernels

@@ -205,5 +205,5 @@ fn selected_fp8_experts_match_pytorch() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod packed;

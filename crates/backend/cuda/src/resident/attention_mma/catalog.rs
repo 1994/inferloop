@@ -1,8 +1,8 @@
 //! `FlashInfer` FA2 Tensor-Core prefill numerical profile and hardware candidates.
+use crate::kernel_source::runtime::bf16;
 use crate::resident::ProgramWeights;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Arch;
-use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{DataflowGraph, TensorOp};
 use serde::{Deserialize, Serialize};
 use std::mem::size_of;

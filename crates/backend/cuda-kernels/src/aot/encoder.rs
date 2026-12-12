@@ -6,7 +6,7 @@
     unsafe_code,
     reason = "Launches loaded encoder PTX kernels over buffers whose extents are checked here"
 )]
-use super::fatbin::{LoadedFatbin, MIN_SM80};
+use super::fatbin::{LoadedFatbin, MIN_SM80, embedded};
 use super::runtime::{Argument, Function, KernelLaunch};
 use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::encoder::{
@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + PTX fallback) built from
 /// `encoder_ops.cu` during CUDA `tile` builds.
-const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/encoder-ops.fatbin"));
+const FATBIN: &[u8] = embedded::ENCODER_OPS;
 /// Threads per block for 256-thread row kernels.
 const BLOCK_THREADS_256: u32 = 256;
 /// Threads per block for 128-thread row/head kernels.

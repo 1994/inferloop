@@ -1,6 +1,7 @@
 //! Prefix snapshots preserve head-major KV strides and whole recurrent state.
 use crate::constants::KV_CACHE_RANK;
 use crate::device::asynchronous::block_on;
+use crate::kernel_source::runtime::{DType, Element, bf16, f8e4m3fn, f16};
 use crate::{
     device::CudaDevice,
     resident::{
@@ -14,7 +15,6 @@ use crate::{
 };
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::KvElement;
-use infer_cuda_kernels::runtime::{DType, Element, bf16, f8e4m3fn, f16};
 use infer_ir::DataflowGraph;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;

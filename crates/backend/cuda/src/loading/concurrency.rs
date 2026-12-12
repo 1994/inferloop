@@ -2,11 +2,11 @@
 //! Memory funding remains the complete pooled serving quote, not a weights-only estimate.
 use super::LoadedModel;
 use crate::device::device_error;
+use crate::kernel_source::runtime::Attribute;
 use crate::mlp::{ComputeFormat, ProjectionWeight};
 use crate::tuning::pool_dense;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::target::TensorRates;
-use infer_cuda_kernels::runtime::Attribute;
 use infer_ir::TensorOp;
 use std::collections::BTreeMap;
 

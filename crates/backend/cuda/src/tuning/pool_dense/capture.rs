@@ -1,6 +1,10 @@
 //! Own every temporary until the captured graph is destroyed.
 use super::{Choice, Key};
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::identity;
+use crate::kernel_source::jit::JitOptions;
+use crate::kernel_source::runtime::bf16;
+use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::mlp::Matrix;
 use crate::resident::buffers::RowMajor;
 use crate::strategy::LinearTiling;
@@ -9,10 +13,6 @@ use crate::tuning::projection_budget::ProjectionShape;
 use crate::tuning::resident_gemm::{ResidentGemmKey, kernel_environment};
 use crate::tuning::tiles::SMALL_GEMM_TILE;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::identity;
-use infer_cuda_kernels::jit::JitOptions;
-use infer_cuda_kernels::runtime::bf16;
-use infer_cuda_kernels::runtime::{Allocation, Graph};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 

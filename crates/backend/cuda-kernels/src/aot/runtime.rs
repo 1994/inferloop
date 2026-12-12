@@ -10,9 +10,7 @@
 )]
 use super::driver;
 use crate::contract::buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
-#[cfg(not(all(feature = "tile", target_os = "linux")))]
-use crate::contract::recording::Foreign;
-use crate::contract::recording::Recording;
+use crate::contract::recording::{Foreign, Recording};
 use crate::contract::target::Arch;
 use infer_core::{Error, Result};
 use std::any::Any;
@@ -702,7 +700,8 @@ pub enum Attribute {
 
 impl Attribute {
     /// The driver's `CUdevice_attribute` value, from `cuda.h`.
-    const fn driver(self) -> i32 {
+    #[must_use]
+    pub const fn driver(self) -> i32 {
         match self {
             Self::ComputeMajor => COMPUTE_MAJOR,
             Self::ComputeMinor => COMPUTE_MINOR,
@@ -866,9 +865,7 @@ impl<'a, T> HeadMajor<'a, T> {
     }
 }
 
-/// The cuTile build records copies through its own transfer module; this one serves AOT-only
-/// builds.
-#[cfg(not(all(feature = "tile", target_os = "linux")))]
+/// Record device-to-device copies through [`Recording::foreign`] backed by the driver binding.
 impl Recording<'_> {
     /// Copy `src` into `dst` in order with the kernels around it; a graph keeps owned buffers
     /// alive as it does for a kernel. Copying a buffer onto itself records nothing.
@@ -893,14 +890,12 @@ impl Recording<'_> {
 }
 
 /// One checked device-to-device copy, as a recorded node.
-#[cfg(not(all(feature = "tile", target_os = "linux")))]
 struct Memcpy {
     dst: u64,
     src: u64,
     bytes: usize,
 }
 
-#[cfg(not(all(feature = "tile", target_os = "linux")))]
 impl Foreign for Memcpy {
     fn enqueue(self, stream: *mut c_void) -> Result<()> {
         // SAFETY: `copy_bytes` checked both ranges for length and overlap; the recording retains

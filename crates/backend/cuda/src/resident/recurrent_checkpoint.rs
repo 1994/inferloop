@@ -3,5 +3,5 @@
 //! so exact output, state and rollback tests compare against the original kernels.
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub(super) use infer_cuda_kernels::tile::recurrent::recurrent_checkpoint as checkpoint;
+#[cfg(feature = "cuda-tile")]
+pub(super) use crate::kernel_source::tile::recurrent::recurrent_checkpoint as checkpoint;

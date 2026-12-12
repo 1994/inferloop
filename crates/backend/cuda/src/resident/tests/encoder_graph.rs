@@ -6,8 +6,8 @@
 )]
 use super::super::encoder_graph::EncoderGraph;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::bf16;
 use infer_core::{OpId, Result, TensorId};
-use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
 use std::collections::BTreeMap;
 

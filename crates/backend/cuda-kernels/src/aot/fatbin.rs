@@ -136,3 +136,31 @@ fn load_aligned_image(device: &Device, image: &[u8]) -> Result<Module> {
         device.load_module(&aligned)
     }
 }
+
+/// Shared multi-architecture CUDA fatbins compiled once by `infer-cuda-kernels` and reused by
+/// both `aot` and optional future kernel crates (`infer-cuda-cutile`) without duplicate embeds.
+pub mod embedded {
+    pub const INKLING_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inkling-ops.fatbin"));
+    pub const ENCODER_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/encoder-ops.fatbin"));
+    pub const HYPER_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hyper-ops.fatbin"));
+    pub const FLASHINFER_QSA: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/flashinfer-qsa.fatbin"));
+    pub const EXPERT_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert-ops.fatbin"));
+    pub const DENSE_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dense-gemv.fatbin"));
+    pub const GROUPED_INT_DOT: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/grouped-int-dot.fatbin"));
+    pub const IMAGE_PREPROCESS: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/image-preprocess.fatbin"));
+    pub const SIMT_ATTENTION: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/simt-attention.fatbin"));
+    pub const SHARED_ATTENTION: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/shared-attention.fatbin"));
+    pub const VECTOR_ATTENTION: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/vector-attention.fatbin"));
+    pub const COMBINED_ATTENTION: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/vector-attention-combined.fatbin"
+    ));
+    pub const FLASHINFER_PREFILL: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/flashinfer-prefill.fatbin"));
+}

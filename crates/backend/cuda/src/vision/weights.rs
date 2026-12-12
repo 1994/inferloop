@@ -4,9 +4,9 @@
 //! from the declaration fails here — before any kernel runs — instead of producing a partially
 //! bound encoder. Vision tensors are BF16 in this family, so no quantized path is involved.
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::bf16;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::bf16;
 use infer_model_input::vision::head_dim;
 use infer_model_input::vision::merge_unit;
 use infer_model_input::vision::merged_width;

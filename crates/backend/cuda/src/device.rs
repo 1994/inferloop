@@ -1,6 +1,12 @@
 //! Safe CUDA memory and kernel launch boundary.
 use crate::constants::MATVEC_TILE_COLUMNS;
 use crate::constants::MATVEC_TILE_ROWS;
+use crate::kernel_source::jit;
+use crate::kernel_source::kernels;
+use crate::kernel_source::ops::dense_matvec;
+use crate::kernel_source::runtime::DeviceCopy;
+use crate::kernel_source::runtime::{Allocation, DType, Device as Runtime, Element, Transfers};
+use crate::kernel_source::runtime::{Attribute, driver_version};
 use crate::mlp::Matrix;
 use crate::resident::buffers::{Operand, buffer};
 use crate::strategy::LinearTiling;
@@ -10,12 +16,6 @@ use infer_core::{Error as InferError, ErrorCode, Result};
 use infer_cuda_kernels::contract::MatvecGeometry;
 use infer_cuda_kernels::contract::target::Arch;
 use infer_cuda_kernels::contract::{Buffer, Kernels, Width};
-use infer_cuda_kernels::jit;
-use infer_cuda_kernels::kernels;
-use infer_cuda_kernels::ops::dense_matvec;
-use infer_cuda_kernels::runtime::DeviceCopy;
-use infer_cuda_kernels::runtime::{Allocation, DType, Device as Runtime, Element, Transfers};
-use infer_cuda_kernels::runtime::{Attribute, driver_version};
 use infer_ir::HardwareKernelMatrix;
 use serde::Serialize;
 use std::any::Any;
@@ -159,12 +159,12 @@ pub(crate) mod step_clock;
 mod upload;
 pub(crate) mod vision_position;
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 pub(crate) use readback::queue_test_gate;
 pub(crate) use upload::PinnedUpload;
 // Exercised by its own device test today; the projection path adopts it in a following change.
 #[cfg_attr(
-    not(all(test, feature = "cuda")),
+    not(all(test, feature = "cuda-tile")),
     expect(
         dead_code,
         reason = "adopted by the projection path in a following change"

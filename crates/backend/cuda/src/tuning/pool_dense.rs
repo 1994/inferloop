@@ -7,6 +7,9 @@ use crate::constants::{
 };
 use crate::device::CudaDevice;
 use crate::device::device_error;
+use crate::kernel_source::jit::JitOptions;
+use crate::kernel_source::runtime::Watch;
+use crate::kernel_source::runtime::bf16;
 use crate::mlp::Matrix;
 use crate::resident::buffers::RowMajor;
 use crate::resident::tensor_buffer as buffer;
@@ -23,9 +26,6 @@ use evidence::protocol;
 pub use evidence::{Entry, Trial};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Buffer, DenseKernel, DenseRowsPlan, Kernels, Recording};
-use infer_cuda_kernels::jit::JitOptions;
-use infer_cuda_kernels::runtime::Watch;
-use infer_cuda_kernels::runtime::bf16;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::cell::Cell;

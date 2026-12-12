@@ -5,13 +5,13 @@
     reason = "Scalar test references intentionally narrow F64 intermediates and bounded test dimensions to F32/F64"
 )]
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::bf16;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
     ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec, EncoderAttentionTile,
     EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode, EncoderQkvBuffers,
     EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps,
 };
-use infer_cuda_kernels::runtime::bf16;
 
 fn to_bf16(values: &[f32]) -> Vec<bf16> {
     values.iter().copied().map(bf16::from_f32).collect()

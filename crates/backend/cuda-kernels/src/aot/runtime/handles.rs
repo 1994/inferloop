@@ -5,6 +5,8 @@
     reason = "Typed views of page-locked memory this buffer owns, for element types that promise every bit pattern is valid"
 )]
 use super::super::driver::{self, Function};
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+use super::super::fatbin::embedded;
 use super::{Device, DeviceCopy};
 use infer_core::{Error, Result};
 use std::ffi::CString;
@@ -134,10 +136,7 @@ impl<T: DeviceCopy> PinnedHostBuffer<T> {
 #[must_use]
 pub const fn image_preprocess_image() -> Option<&'static [u8]> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/image-preprocess.fatbin"
-    )));
+    return Some(embedded::IMAGE_PREPROCESS);
     #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }
@@ -146,10 +145,7 @@ pub const fn image_preprocess_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn simt_attention_image() -> Option<&'static [u8]> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/simt-attention.fatbin"
-    )));
+    return Some(embedded::SIMT_ATTENTION);
     #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }
@@ -158,10 +154,7 @@ pub const fn simt_attention_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn shared_attention_image() -> Option<&'static [u8]> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/shared-attention.fatbin"
-    )));
+    return Some(embedded::SHARED_ATTENTION);
     #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }
@@ -170,10 +163,7 @@ pub const fn shared_attention_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn vector_attention_image() -> Option<&'static [u8]> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/vector-attention.fatbin"
-    )));
+    return Some(embedded::VECTOR_ATTENTION);
     #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }
@@ -182,10 +172,7 @@ pub const fn vector_attention_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn combined_attention_image() -> Option<&'static [u8]> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/vector-attention-combined.fatbin"
-    )));
+    return Some(embedded::COMBINED_ATTENTION);
     #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }
@@ -194,10 +181,7 @@ pub const fn combined_attention_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn flashinfer_prefill_image() -> Option<&'static [u8]> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/flashinfer-prefill.fatbin"
-    )));
+    return Some(embedded::FLASHINFER_PREFILL);
     #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }
@@ -206,10 +190,7 @@ pub const fn flashinfer_prefill_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn flashinfer_qsa_image() -> Option<&'static [u8]> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/flashinfer-qsa.fatbin"
-    )));
+    return Some(embedded::FLASHINFER_QSA);
     #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }

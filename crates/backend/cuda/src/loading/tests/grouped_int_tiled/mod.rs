@@ -88,5 +88,5 @@ fn rejects_partial_tiles_and_short_payloads() {
     assert!(GroupedIntTiled::from_blocks(format, ROWS, COLUMNS, &blocks[1..]).is_err());
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod rows;

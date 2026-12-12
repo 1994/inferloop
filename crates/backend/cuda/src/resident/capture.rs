@@ -7,7 +7,7 @@ use super::program;
 use super::projection_lowering::{Format, Lowering, Mode, lower};
 #[cfg(test)]
 use super::small_gemm;
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, feature = "cuda-tile"))]
 use super::tests::gated_norm_discovery;
 use super::{
     ActivationArena, ProgramWeights,
@@ -21,6 +21,7 @@ use crate::constants::DEFAULT_TILE_ROWS;
 #[cfg(test)]
 use crate::constants::GEMV_WIDE_OUTPUT_RATIO;
 use crate::device::device_error;
+use crate::kernel_source::jit::JitOptions;
 use crate::strategy::LinearTiling;
 use crate::tuning::gated_norm::options as gated_norm_options;
 use infer_core::Error;
@@ -32,7 +33,6 @@ use infer_cuda_kernels::contract::{
 };
 #[cfg(test)]
 use infer_cuda_kernels::contract::{DenseKernel, DenseRowsPlan};
-use infer_cuda_kernels::jit::JitOptions;
 use infer_ir::{DataflowGraph, FusedRun, GateActivation, GatedProduct, TensorNode, TensorOp};
 use std::fmt::Display;
 
@@ -668,7 +668,7 @@ impl Capture<'_> {
             JitOptions::default()
         };
         #[cfg(test)]
-        #[cfg(feature = "cuda")]
+        #[cfg(feature = "cuda-tile")]
         let options = gated_norm_discovery::model_options(dimension, gated, heads, options);
         // Physical funding must not change the automatic target's arithmetic.
         // Match the established full serving pool even when fewer slots fit.

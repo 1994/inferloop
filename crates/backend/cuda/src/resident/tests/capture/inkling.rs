@@ -1173,7 +1173,7 @@ fn gather_lane_rows(values: &[f32], width: usize, lanes: &[Option<usize>]) -> Ve
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn bf16_biased_attention_matches_reference_in_prefill_and_lanes() -> Result<()> {
-    use infer_cuda_kernels::runtime::bf16;
+    use crate::kernel_source::runtime::bf16;
 
     let bench = Bench::new()?;
     let (heads, kv_heads, dim, rank) = HEADS;

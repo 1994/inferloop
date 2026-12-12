@@ -9,10 +9,10 @@ use super::phase::LoadProgress;
 use super::staging::drain_on_err;
 use crate::constants::{MAX_VERIFICATION_WIDTH, MIB, PREFILL_LANES};
 use crate::device::{CudaDevice, DeviceProfile, PinnedUpload};
+use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{PleGatherFormat, PleGatherPlan};
-use infer_cuda_kernels::runtime::{Allocation, Graph};
 use infer_ir::{MAX_PLE_NGRAM, PleNgram};
 use infer_models::{PleDeviceFormat, PleHostTable};
 
@@ -245,7 +245,7 @@ impl PleUploader {
     }
 
     /// Active residency mode chosen at load time.
-    #[cfg(all(test, feature = "cuda"))]
+    #[cfg(all(test, feature = "cuda-tile"))]
     #[must_use]
     pub const fn residency(&self) -> PleResidency {
         match self.storage {

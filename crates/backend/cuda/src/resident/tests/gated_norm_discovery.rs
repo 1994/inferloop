@@ -1,5 +1,7 @@
 //! Same-address gated-norm compiler occupancy discovery; no production policy.
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::jit::JitOptions;
+use crate::kernel_source::runtime::Graph;
 use crate::resident::buffers::cutile;
 use crate::resident::kernels::aux::norm;
 use cutile::bench::BenchOptions;
@@ -7,8 +9,6 @@ use cutile::bench::do_bench_paired;
 use cutile::error::tensor_error;
 use cutile::{prelude::*, tile_kernel::CompileOptions};
 use infer_core::Result;
-use infer_cuda_kernels::jit::JitOptions;
-use infer_cuda_kernels::runtime::Graph;
 use std::cell::Cell;
 use std::time::Duration;
 

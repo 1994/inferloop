@@ -1,16 +1,16 @@
 //! Device weights of an attached `DFlash2` draft, with the target tensors it shares.
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::bf16;
 use crate::loading::floats;
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{DataflowGraph, TensorOp};
 use infer_models::{DFlash2Package, DeviceWeight, QuantizedPackage, TensorDtype};
 
 use super::super::ProgramWeights;
 use super::super::exact_lm_head::ExactLmHeadIndex;
-use infer_cuda_kernels::runtime::DType;
+use crate::kernel_source::runtime::DType;
 use std::sync::Arc;
 
 /// Read budget for one BF16 selector codebook.

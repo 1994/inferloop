@@ -1,11 +1,11 @@
 use super::super::slot_recurrent::{ValueDevice, fused};
 use crate::constants::CONV_KERNEL_TILE;
+use crate::kernel_source::runtime::Graph;
 use crate::tests::support::f32_state;
 use crate::tuning::median;
 use cutile::bench::{BenchOptions, do_bench_paired};
 use cutile::cutile_compiler::hints::CompileOptions;
 use cutile::error::tensor_error;
-use infer_cuda_kernels::runtime::Graph;
 use infer_workloads::DeltaGeometry;
 use std::error::Error;
 use std::iter::once;
@@ -916,5 +916,5 @@ fn wave_derived_head_grid_performance_screen() -> TestResult {
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod staging;

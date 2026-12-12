@@ -5,7 +5,6 @@
 //! decodes greedily. Two different images are generated from to show the media actually reaches the
 //! language model rather than being silently dropped.
 #[cfg(cuda_backend)]
-use cutile::jit_cache::enable_default;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::loading::LoadedModel as LoadingLoadedModel;
 #[cfg(cuda_backend)]
@@ -39,7 +38,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
             .map_err(|error| Error::invalid(format!("generation budget: {error}")))?,
         None => 8,
     };
-    enable_default()?;
+    CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let options = LoadOptions {
         // A prompt graph turns the media prefill into fused chunks instead of one decode step

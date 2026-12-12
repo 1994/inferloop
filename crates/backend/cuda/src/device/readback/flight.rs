@@ -1,9 +1,9 @@
 //! Split submission and completion. The future retains all DMA and graph owners.
 use super::{ReadbackSource, Readbacks, Rows, device_error};
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::{Allocation, Flight as Completion, Graph};
+use crate::kernel_source::runtime::{DType, DeviceCopy};
 use infer_core::{Error, ErrorCode, Result};
-use infer_cuda_kernels::runtime::{Allocation, Flight as Completion, Graph};
-use infer_cuda_kernels::runtime::{DType, DeviceCopy};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -173,7 +173,7 @@ impl Readbacks<f32> {
     }
 
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) fn poll_with_tokens(
         &mut self,
         tokens: &mut Readbacks<i32>,

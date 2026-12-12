@@ -1,4 +1,4 @@
-//! Native CUDA execution with GPU kernels authored in Rust through cuTile.
+//! Native CUDA execution with precompiled multi-architecture fatbin GPU kernels.
 #![cfg(cuda_backend)]
 
 mod attention_profile;
@@ -9,6 +9,7 @@ pub mod attention;
 pub mod benchmark;
 pub(crate) mod constants;
 pub mod device;
+pub(crate) mod kernel_source;
 pub mod loading;
 pub mod mlp;
 pub mod nvfp4;

@@ -7,21 +7,21 @@ use super::{
     weights::{AttentionLayer, MergerLayer, half_tile},
 };
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 use crate::attention::tests::benchmark::REPEATS;
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 use crate::attention::tests::benchmark::measure;
 use crate::attention::tile_rows;
 use crate::device::vision_position::DeviceTaps;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::bf16;
 use crate::resident::buffers::buffer;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     DenseBuffers, DensePlan, Gelu, Pack, VisionDense, VisionNorm, VisionRope,
 };
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::bf16;
 use infer_model_input::vision::PositionTaps;
 use infer_model_input::vision::head_dim;
 use infer_model_input::vision::merge_unit;
@@ -39,7 +39,7 @@ pub(super) const COLUMN_TILE: usize = 64;
 
 /// Column tile of every vision projection; test-only audit hook.
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 #[must_use]
 pub(super) const fn column_tile() -> usize {
     COLUMN_TILE
@@ -1295,7 +1295,7 @@ pub fn tower_with_deepstack(
 /// # Errors
 /// Rejects shapes that do not tile by the kernel's block sizes or failed CUDA execution.
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 #[expect(
     clippy::too_many_arguments,
     reason = "The regression test supplies every kernel operand explicitly"
@@ -1449,7 +1449,7 @@ pub const fn attention_tiles(tokens: usize) -> [usize; ATTENTION_CONFIG_FIELDS] 
 /// # Errors
 /// Rejects invalid half-width/row geometry or failed CUDA execution.
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 pub fn rope_compact_kernel(
     device: &CudaDevice,
     query: &[f32],
@@ -1517,7 +1517,7 @@ pub fn rope_compact_kernel(
 /// # Errors
 /// Rejects invalid fixture geometry or failed CUDA execution.
 #[cfg_attr(
-    not(all(test, feature = "cuda")),
+    not(all(test, feature = "cuda-tile")),
     expect(
         dead_code,
         reason = "The compact attention block is staged until the full compact encoder selects it"

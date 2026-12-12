@@ -4,12 +4,12 @@ use super::super::{buffers::buffer, capture::error};
 use super::{ORDERED_DIM, ORDERED_WIDTHS, chunk};
 use crate::constants::F32_BYTES;
 use crate::constants::GDN_PROJECTED_INPUTS;
+use crate::kernel_source::runtime::Allocation;
 use crate::{device::CudaDevice, resident::ProgramWeights};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     Buffer, GateBuffers, PreparedDeltaBuffers, Recording, Recurrent, RecurrentShape, StateBuffer,
 };
-use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::{BTreeMap, BTreeSet};
 

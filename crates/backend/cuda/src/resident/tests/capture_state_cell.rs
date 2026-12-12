@@ -3,6 +3,7 @@
 pub use infer_cuda_acceptance::recurrent as acceptance;
 
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::{DType, Element, Graph, bf16};
 use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use acceptance::{CONV_WIDTH, Conv, Delta};
@@ -11,7 +12,6 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     Buffer, ConvBuffers, ConvKernel, DeltaBuffers, DeltaStepPlan, StateBuffer,
 };
-use infer_cuda_kernels::runtime::{DType, Element, Graph, bf16};
 use std::time::Instant;
 
 /// Replays timed per case after the checked one.

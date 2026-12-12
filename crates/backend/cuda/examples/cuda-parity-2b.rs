@@ -8,7 +8,6 @@
 //! Both sides run the released configuration, `DeepStack` included: the dump's per-level features
 //! are compared with this tower's, and the logits and continuation follow from both.
 #[cfg(cuda_backend)]
-use cutile::jit_cache::enable_default;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::device::CudaDevice;
 #[cfg(cuda_backend)]
@@ -35,7 +34,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     use infer_model_input::prepare;
 
     let (root, reference_path) = paths()?;
-    enable_default()?;
+    CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(device_of(&root)?, &root, ModelId::ONE, load_options())?;
     let imported = loaded.imported().clone();
     let vision = loaded

@@ -1,5 +1,6 @@
 use super::super::slot_verify::*;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::kernels as tile_kernels;
 use crate::mlp::Matrix;
 use crate::resident::NarrowElement;
 use crate::tuning::resident_gemm::ResidentTuningSession;
@@ -13,7 +14,6 @@ use cutile::prelude::*;
 use infer_core::OpId;
 use infer_core::Result;
 use infer_core::TensorId;
-use infer_cuda_kernels::kernels as tile_kernels;
 use infer_ir::{DType, DataflowGraph, TensorNode, TensorSpec};
 use infer_ir::{StateKind, TensorOp, TensorStorage};
 use std::collections::BTreeMap;

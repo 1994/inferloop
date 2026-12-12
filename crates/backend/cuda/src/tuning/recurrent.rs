@@ -5,11 +5,11 @@ use super::resident_gemm::{MeasurementOrder, PairedTimes, ResidentTuningSession,
 use super::search::{self, Evidence, FormerTrial, Protocol, Record};
 use super::{MAX_REPS, MIN_REPS, REP_MS, WARMUP_MS};
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::jit::JitOptions;
+use crate::kernel_source::runtime::Timing;
 use crate::tuning::preparation::driver_build;
 use capture::{Captured, fingerprint};
 use infer_core::{Error, Result};
-use infer_cuda_kernels::jit::JitOptions;
-use infer_cuda_kernels::runtime::Timing;
 use reference::Fixture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

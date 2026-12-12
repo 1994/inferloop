@@ -21,16 +21,18 @@ use crate::tuning::fp8_gemm::WeightKey;
 use crate::tuning::resident_gemm::native_tile;
 
 use crate::constants::{DEFAULT_TILE_COLUMNS, DEFAULT_TILE_ROWS};
+use crate::kernel_source::runtime::bf16;
 use crate::strategy::LinearTiling;
 use crate::tuning::pool_dense::{self, Binding as PoolDenseBinding, Choice as PoolDenseChoice};
 use crate::tuning::projection_budget::ProjectionShape;
 use crate::tuning::resident_gemm::GemmConfig;
 use crate::tuning::resident_gemm::swiglu::{self, Binding as SwigluBinding};
-use infer_cuda_kernels::runtime::bf16;
 
 use super::super::capture;
 use super::super::fp8_quant_reduction;
 use super::super::norm_maximum;
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::tuning::resident_gemm::QUANTIZATION_ROWS;
 use crate::tuning::resident_gemm::WeightKey as ResidentGemmWeightKey;
 use crate::{
@@ -39,8 +41,6 @@ use crate::{
     resident::ProgramWeights,
 };
 use infer_core::Result;
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::{f4e2m1fnx2, f8e4m3fn};
 use infer_ir::DataflowGraph;
 use std::collections::BTreeMap;
 #[cfg(test)]
@@ -108,12 +108,12 @@ impl Workspace {
         self.quant_reuse.clear();
     }
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) const fn set_quant_reuse_enabled(&mut self, enabled: bool) {
         self.quant_reuse.set_enabled(enabled);
     }
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) const fn quant_reuse_stats(&self) -> (usize, usize) {
         let stats = self.quant_reuse.stats();
         (stats.recorded, stats.reused)
@@ -124,7 +124,7 @@ impl Workspace {
         (stats.recorded, stats.reused)
     }
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) fn quantized_fp8(
         &self,
         rows: usize,
@@ -135,7 +135,7 @@ impl Workspace {
             .map(|(codes, scales)| (codes, scales))
     }
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) fn quantized_fp4(
         &self,
         rows: usize,
@@ -851,5 +851,5 @@ fn vendor_diagnostic_enabled() -> bool {
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod tests;

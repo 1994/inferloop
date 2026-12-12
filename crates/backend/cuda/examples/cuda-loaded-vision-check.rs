@@ -3,7 +3,6 @@
 //! The text model is loaded alongside the tower, so this exercises the real binding path rather
 //! than a standalone weight map.
 #[cfg(cuda_backend)]
-use cutile::jit_cache::enable_default;
 #[cfg(cuda_backend)]
 use std::env;
 #[cfg(cuda_backend)]
@@ -29,7 +28,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let golden = args
         .next()
         .ok_or_else(|| Error::invalid("golden safetensors path required"))?;
-    enable_default()?;
+    CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let options = LoadOptions {
         autotune: false,

@@ -1,5 +1,6 @@
 use super::super::ProgramGeometry;
 use crate::device::CudaDevice;
+use crate::kernel_source::kernels as tile_kernels;
 use crate::mlp::Matrix;
 use crate::resident::BatchOutput;
 use crate::resident::NarrowElement;
@@ -15,7 +16,6 @@ use crate::{mlp::ProjectionWeight, resident::FusionWeights};
 use cutile::half::bf16;
 use infer_core::TensorId;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::kernels as tile_kernels;
 use infer_ir::{DType, Sampling, StateKind, TensorSpec, TensorStorage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

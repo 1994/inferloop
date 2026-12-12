@@ -5,6 +5,7 @@ use super::{
     capture::Captured,
     reference::{self, Fixture},
 };
+use crate::kernel_source::jit::JitOptions;
 use crate::resident::attention_oxide::shared_identity;
 use crate::resident::attention_oxide::vector_identity;
 use crate::tuning::MIN_CONFIRM_SPEEDUP;
@@ -16,7 +17,6 @@ use crate::tuning::table_path;
 use crate::{device::CudaDevice, tuning::resident_gemm::ResidentTuningSession};
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::jit::JitOptions;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,

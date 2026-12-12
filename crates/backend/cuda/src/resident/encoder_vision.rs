@@ -6,6 +6,7 @@
 //! allocations or mid-step host synchronization.
 use crate::device::cublaslt::gemm_bf16_out;
 use crate::device::{CudaDevice, PinnedUpload, device_error};
+use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::loading::floats;
 use crate::tuning::encoder::{EncoderKernelPlan, Shape};
 use infer_core::{Error, Result};
@@ -14,7 +15,6 @@ use infer_cuda_kernels::contract::{
     EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant, EncoderQkvBuffers,
     EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps, Kernels,
 };
-use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::PleVision;
 use infer_models::{QuantizedPackage, TensorDtype};
 use std::collections::BTreeSet;

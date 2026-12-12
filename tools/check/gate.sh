@@ -162,8 +162,10 @@ cuda_hosted_lint_checks() {
     cargo clippy --locked -p infer-backend-cuda -p infer-cli \
         --features infer-backend-cuda/cuda,infer-cli/cuda --all-targets -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo doc --locked -p infer-backend-cuda --features cuda --no-deps
-    # Both kernel sources must keep building together; only this job has the headers for it.
-    cargo clippy --locked -p infer-cuda-kernels --features tile,aot --all-targets -- -D warnings
+    # Keep both fatbin and opt-in future cuTile sources compiling cleanly.
+    cargo clippy --locked -p infer-cuda-kernels --features fatbin --all-targets -- -D warnings
+    cargo clippy --locked -p infer-cuda-cutile --features tile --all-targets -- -D warnings
+    cargo clippy --locked -p infer-backend-cuda --no-default-features --features cuda-tile --all-targets -- -D warnings
 }
 
 cuda_hosted_test_checks() {

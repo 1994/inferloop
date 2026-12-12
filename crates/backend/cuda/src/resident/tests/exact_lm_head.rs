@@ -4,12 +4,12 @@
 use super::super::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch};
 use crate::device::asynchronous::block_on;
 use crate::device::{CudaDevice, PinnedUpload};
+use crate::kernel_source::runtime::bf16;
 use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use crate::resident::greedy::Greedy;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{LMHEAD_TOP_BLOCKS, LmHeadTopKBuffers};
-use infer_cuda_kernels::runtime::bf16;
 use std::cmp::Ordering;
 use std::num::NonZeroU64;
 use std::sync::Arc;

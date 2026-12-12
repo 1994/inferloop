@@ -7,5 +7,5 @@ mod prefix_capacity;
 mod prefix_state;
 mod profiling;
 mod provider;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod state;

@@ -1,6 +1,5 @@
 //! Full reduced-model parity against independent Transformers prefix goldens.
 #[cfg(cuda_backend)]
-use cutile::jit_cache::enable_default;
 #[cfg(cuda_backend)]
 use std::env::args;
 #[cfg(cuda_backend)]
@@ -26,7 +25,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     }
     let golden: Golden = serde_json::from_slice(&read(Path::new(&root).join("golden.json"))?)?;
     reference_graph(&root, &golden)?;
-    enable_default()?;
+    CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
         CudaDevice::new(0)?,
         &root,

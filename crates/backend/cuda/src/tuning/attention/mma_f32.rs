@@ -5,6 +5,8 @@ use super::{
     Choice, Key, Shape, Times,
     mma::{self, Case, Trial},
 };
+use crate::kernel_source::jit::JitOptions;
+use crate::kernel_source::runtime::Timing;
 use crate::tuning::MAX_REPS;
 use crate::tuning::MIN_REPS;
 use crate::tuning::REP_MS;
@@ -20,8 +22,6 @@ use crate::{
 };
 use capture::{Captured, Proof};
 use infer_core::{Error, Result};
-use infer_cuda_kernels::jit::JitOptions;
-use infer_cuda_kernels::runtime::Timing;
 use reference::Fixture;
 use serde::{Deserialize, Serialize};
 use std::{

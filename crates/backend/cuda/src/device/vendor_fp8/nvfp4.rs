@@ -7,6 +7,9 @@ use super::{
 };
 use super::{LibraryIdentity, algorithm_config};
 use crate::constants::NVFP4_GROUP_SIZE;
+use crate::kernel_source::identity;
+use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
 use crate::resident::buffers::RowMajor;
 use crate::tuning::projection_budget::ProjectionKind;
@@ -17,9 +20,6 @@ use infer_core::Result;
 use infer_cuda_kernels::contract::{
     Buffer, Foreign, Fp4Pair, Fp4ScalePlan, Fp8, Kernels, Owner, Recording,
 };
-use infer_cuda_kernels::identity;
-use infer_cuda_kernels::runtime::{Allocation, Graph};
-use infer_cuda_kernels::runtime::{f4e2m1fnx2, f8e4m3fn};
 #[cfg(test)]
 use std::{
     cell::Cell,
@@ -739,5 +739,5 @@ pub fn confirmations() -> usize {
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod tests;

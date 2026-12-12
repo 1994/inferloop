@@ -1,7 +1,6 @@
 mod engine;
 mod lifecycle;
 mod pool;
-use cutile::jit_cache::enable_default;
 use infer_backend_cuda::{
     device::CudaDevice,
     executor::CudaBackend,
@@ -26,7 +25,7 @@ pub fn run() -> Result<(), Box<dyn StdError>> {
     let root = env_args()
         .nth(1)
         .ok_or_else(|| Error::invalid("model path required"))?;
-    enable_default()?;
+    CudaDevice::enable_kernel_cache()?;
     let assets = infer_models::open_text_assets(&root, 4096)?;
     let prompt = prompt(&assets)?;
     let loaded = LoadedModel::open(

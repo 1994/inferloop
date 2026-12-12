@@ -1,5 +1,6 @@
 //! The device contract keeps recorded memory alive, and replay costs what raw cuTile replay costs.
 use crate::device::{CudaDevice, asynchronous::block_on, device_error};
+use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::pool_gemv::kernels as pool_gemv;
 use crate::resident::tests::pool_gemv_cell::acceptance::{Case, OUTPUTS, ROWS};
 use cutile::cuda_async::device_future::DeviceFuture;
@@ -8,7 +9,6 @@ use cutile::half::bf16;
 use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::PoolGemvPlan;
-use infer_cuda_kernels::runtime::{Allocation, Graph};
 use std::sync::Arc;
 use std::time::Instant;
 

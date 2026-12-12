@@ -9,6 +9,8 @@
 //! is bound to a slot.
 pub mod budget;
 mod weights;
+use crate::kernel_source::kernels as tile_kernels;
+use crate::kernel_source::runtime::{Allocation, Graph};
 use infer_cuda_kernels::contract::{
     Buffer, DRAFT_KEY_TILE as KEY_TILE, DRAFT_ROW_TILE as ROW_TILE, DenseSegment, Draft,
     DraftAddNorm, DraftAttention, DraftConv, DraftNorm, DraftProjection, DraftRingStore, DraftRope,
@@ -16,8 +18,6 @@ use infer_cuda_kernels::contract::{
     LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS, Projection, Recording, RowsKernel, RowsPlan,
     SegmentWeight,
 };
-use infer_cuda_kernels::kernels as tile_kernels;
-use infer_cuda_kernels::runtime::{Allocation, Graph};
 pub use weights::DraftWeights;
 
 use super::buffers::buffer;
@@ -25,10 +25,10 @@ use super::capture::error;
 use super::projection_lowering::{Format, Lowering, Mode, lower};
 use crate::constants::WIDEST_PREFILL_LANES;
 use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error};
+use crate::kernel_source::runtime::DType;
+use crate::kernel_source::runtime::bf16;
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::runtime::DType;
-use infer_cuda_kernels::runtime::bf16;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;

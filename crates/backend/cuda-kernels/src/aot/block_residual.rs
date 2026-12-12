@@ -7,7 +7,7 @@
     unsafe_code,
     reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
 )]
-use super::fatbin::{LoadedFatbin, MIN_SM75};
+use super::fatbin::{LoadedFatbin, MIN_SM75, embedded};
 use super::runtime::{Argument, Function, KernelLaunch};
 use crate::contract::attention::KvBuffers;
 use crate::contract::block_residual::{
@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
 /// `inkling_ops.cu`, enabling PDL and thread-block clusters on `SM_90+`.
-const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inkling-ops.fatbin"));
+const FATBIN: &[u8] = embedded::INKLING_OPS;
 /// Threads of element-wise and row launches.
 const THREADS: u32 = 256;
 /// Values of each source one depth-mix thread keeps in registers (the entry's `MIX_VALUES`).

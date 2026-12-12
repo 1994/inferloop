@@ -2,9 +2,9 @@
 mod combined;
 use super::{Support, device_error};
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::shared_attention_image;
 use infer_core::Result;
 use infer_core::digest::lower_hex;
-use infer_cuda_kernels::runtime::shared_attention_image;
 use std::sync::{Arc, OnceLock};
 pub(super) const LANES: [usize; 3] = [256, 1024, 2048];
 const THREADS: u32 = 384;

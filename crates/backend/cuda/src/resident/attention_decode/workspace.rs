@@ -2,6 +2,7 @@
 
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::{Allocation, bf16, flashinfer_qsa_image};
 use crate::resident::attention_lowering::Prepared;
 use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
@@ -21,7 +22,6 @@ use infer_cuda_kernels::contract::{
     Arch, Attention, DecodeBuffers, DecodePlan, Partials as ContractPartials, QSA_MAX_SPLITS,
     Recording, SparseQsaScratch, SplitDecodePlan, VerifyDecodeBuffers,
 };
-use infer_cuda_kernels::runtime::{Allocation, bf16, flashinfer_qsa_image};
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

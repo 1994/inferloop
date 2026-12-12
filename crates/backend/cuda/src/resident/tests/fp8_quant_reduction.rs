@@ -1,4 +1,5 @@
 use super::super::fp8_quant_reduction::kernels;
+use crate::kernel_source::runtime::Graph;
 use crate::resident::buffers::cutile;
 use crate::{device::CudaDevice, resident::fp8_gemm};
 use cuda_core::f8e4m3fn;
@@ -7,7 +8,6 @@ use cutile::{
     bench::{BenchOptions, do_bench_paired},
     prelude::*,
 };
-use infer_cuda_kernels::runtime::Graph;
 use std::error::Error;
 use std::time::Duration;
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;

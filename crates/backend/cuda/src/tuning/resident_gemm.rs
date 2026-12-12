@@ -9,6 +9,11 @@ use crate::constants::NVFP4_GROUP_SIZE;
 use crate::constants::NVFP4_QUANT_CODES_TILE;
 use crate::constants::NVFP4_QUANT_SCALES_TILE;
 use crate::device::vendor_fp8::nvfp4::ModelCache;
+use crate::kernel_source::identity;
+use crate::kernel_source::jit::JitOptions;
+use crate::kernel_source::runtime::Timing;
+use crate::kernel_source::runtime::{Allocation, Graph, Watch};
+use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::resident::buffers::RowMajor;
 use crate::resident::tensor_buffer as buffer;
 use crate::tuning::preparation::driver_build;
@@ -25,11 +30,6 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     Buffer, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8, GemmLoop, GemmPlan, Kernels, Recording,
 };
-use infer_cuda_kernels::identity;
-use infer_cuda_kernels::jit::JitOptions;
-use infer_cuda_kernels::runtime::Timing;
-use infer_cuda_kernels::runtime::{Allocation, Graph, Watch};
-use infer_cuda_kernels::runtime::{f4e2m1fnx2, f8e4m3fn};
 use serde::{Deserialize, Serialize};
 use std::env::var_os;
 use std::fmt::Display;
@@ -449,7 +449,7 @@ fn sample_median(samples: &[f32]) -> Option<f32> {
     sorted.sort_by(f32::total_cmp);
     let lo = sorted.len().saturating_sub(1) / 2;
     let hi = sorted.len() / 2;
-    // Preserve cutile Measurement::quantile_ms(0.5)'s separate f32 multiplies and sum.
+    // Preserve quantile_ms(0.5)'s separate f32 multiplies and sum.
     let median = if lo == hi {
         sorted[lo]
     } else {
@@ -556,7 +556,7 @@ fn verifications() -> &'static Verifications {
 
 /// Frontend-only identities: no cubin compilation or kernel execution is requested here.
 pub(super) fn kernel_environment(device: &CudaDevice) -> Result<String> {
-    use infer_cuda_kernels::jit as compiler;
+    use crate::kernel_source::jit as compiler;
     let compile = JitOptions::default();
     Ok(format!(
         "{}:{}:{:?}:{:?}:{:?}:{:?}",

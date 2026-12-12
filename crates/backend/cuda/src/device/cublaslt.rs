@@ -10,6 +10,8 @@
 //! (`lda = k`), `B` is the weight with `OP_N` (`ldb = k`), and `C` is the output with `ldc = m`.
 use crate::device::CudaDevice;
 use crate::device::device_error;
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::bf16;
 use crate::mlp::Matrix;
 use crate::resident::tensor_buffer;
 use crate::tuning::prefill::delegate_dense;
@@ -18,8 +20,6 @@ use infer_core::{Error, ErrorCode};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, Foreign, Kernels, NARROW_GRANULE, Owner, Recording,
 };
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::bf16;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::Display;

@@ -112,5 +112,5 @@ fn hardware_float_kv_mma_full_oracle_and_cache() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod capture_append_header;

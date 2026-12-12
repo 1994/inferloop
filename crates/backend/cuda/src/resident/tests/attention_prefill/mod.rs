@@ -2,6 +2,8 @@ use super::super::attention_prefill::kernels;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::METADATA_FIELDS;
 use crate::device::CudaDevice;
+use crate::kernel_source::kernels as tile_kernels;
+use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::kernels::aux::prefill_rope;
 use cutile::cutile_compiler::hints::CompileOptions;
 use cutile::error::tensor_error;
@@ -11,8 +13,6 @@ use infer_cuda_kernels::contract::{
     AppendBuffers, DecodeBuffers, DecodePlan, KvBuffers, KvCache, PrefillAppendPlan,
     PrefillDecodePlan,
 };
-use infer_cuda_kernels::kernels as tile_kernels;
-use infer_cuda_kernels::runtime::{Allocation, Graph};
 use std::error::Error;
 
 const HEADS: usize = 4;
@@ -1483,5 +1483,5 @@ fn bf16_kv_prefill_append_and_decode_match_f32_reference_with_paging_and_tails()
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod page;

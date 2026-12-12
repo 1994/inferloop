@@ -17,6 +17,8 @@ pub mod search;
 pub(crate) mod tiles;
 
 use crate::device::DeviceProfile;
+use crate::kernel_source::runtime::Timing;
+use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::tensor_buffer as buffer;
 use crate::strategy::default_tiling;
 use crate::{
@@ -32,8 +34,6 @@ use attention::shared;
 use attention::vector;
 use attention::vector_combined;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::runtime::Timing;
-use infer_cuda_kernels::runtime::{Allocation, Graph};
 use resident_gemm::swiglu;
 use serde::{Deserialize, Serialize};
 use std::env::var_os;

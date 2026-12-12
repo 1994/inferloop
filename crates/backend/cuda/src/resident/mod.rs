@@ -80,7 +80,7 @@ pub(crate) mod greedy;
 mod token_readout;
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 pub(crate) use attention_decode::tests::taps as attention_prefill_taps;
 
 #[cfg(test)]
@@ -91,7 +91,7 @@ pub(crate) mod fp8_quant_reduction;
 pub(crate) mod pool_gemv;
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 pub(crate) use small_gemm::kernels as small_gemm_kernels;
 
 #[cfg(test)]
@@ -114,11 +114,11 @@ pub(crate) use norm_fp4::{
 };
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 pub(crate) use tests::norm_fp4_kernel::kernels::norm_fp4 as norm_fp4_kernel_entry;
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 pub(crate) use norm_fp4::eligible_columns as norm_fp4_columns;
 
 #[cfg(test)]

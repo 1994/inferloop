@@ -1,10 +1,10 @@
 //! Validate BF16 activation rounding after a non-linear F32 operation.
-use cutile::half::bf16;
 use infer_backend_cuda::{
     device::CudaDevice,
     resident::{DeviceProgram, ProgramWeights},
 };
 use infer_core::{Error, OpId, Result, TensorId};
+use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
 
 pub fn run(

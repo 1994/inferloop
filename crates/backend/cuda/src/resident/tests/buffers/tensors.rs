@@ -1,10 +1,10 @@
 //! Rank-2 cuTile tensors as row-major operands, for tests that still launch over tensors.
 use super::super::super::buffers::{RowMajor, buffer, error};
 use crate::device::device_error;
+use crate::kernel_source::runtime::{Element, cutile_scope};
 use cutile::prelude::*;
 use infer_core::Result;
 use infer_cuda_kernels::contract::Recording;
-use infer_cuda_kernels::runtime::Element;
 
 /// A rank-2 tensor as the [`RowMajor`] it holds.
 /// # Errors
@@ -21,8 +21,7 @@ pub fn tensor_rows<E: DType + Element>(tensor: &Tensor<E>) -> Result<RowMajor<'_
 /// # Errors
 /// Rejects a recording that is not a cuTile capture.
 pub fn cutile<'a>(recording: &Recording<'a>) -> Result<Reference<'a>> {
-    recording
-        .cutile_scope()
+    cutile_scope(recording)
         .map(Reference)
         .ok_or_else(|| device_error("reference kernels need a cuTile capture"))
 }

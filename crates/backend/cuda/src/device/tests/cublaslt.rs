@@ -1,8 +1,8 @@
 use super::super::cublaslt::*;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::bf16;
 use crate::resident::tensor_buffer;
 use cutile::prelude::*;
-use infer_cuda_kernels::runtime::bf16;
 use std::error::Error;
 use std::result::Result;
 use std::time::Instant;

@@ -21,8 +21,8 @@ fn main() -> infer_core::Result<()> {
 
 #[cfg(cuda_backend)]
 fn quantized(device: &CudaDevice) -> infer_core::Result<()> {
-    use cuda_core::{f4e2m1fnx2, f8e4m3fn};
     use infer_backend_cuda::strategy::{DecodeSearch, LinearStrategy};
+    use infer_cuda_kernels::runtime::{f4e2m1fnx2, f8e4m3fn};
     let runtime = device.runtime();
     let x = runtime.upload(vec![1.0f32; 32])?;
     let fp8 = Matrix::upload(device, vec![f8e4m3fn(0x38); 7 * 32], &[7, 32])?;

@@ -1,10 +1,10 @@
 use super::super::vision_position::{DeviceTaps, TOKEN_TILE};
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::kernels;
 use crate::resident::tensor_buffer;
 use cutile::half::bf16;
 use cutile::prelude::*;
 use infer_core::Result;
-use infer_cuda_kernels::kernels;
 use infer_model_input::vision::PositionTaps;
 use std::sync::Arc;
 

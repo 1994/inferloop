@@ -12,6 +12,7 @@ use crate::constants::PREFILL_SPLIT_K;
 use crate::constants::{DEFAULT_TILE_COLUMNS, DEFAULT_TILE_ROWS};
 use crate::device::CudaDevice;
 use crate::device::cublaslt::Support;
+use crate::kernel_source::runtime::bf16;
 use crate::mlp::Matrix;
 use crate::strategy::LinearTiling;
 use crate::tuning::pool_dense::Choice as PromptChoice;
@@ -21,7 +22,6 @@ use infer_cuda_kernels::contract::{
     Bf16, Buffer, DenseKernel, DenseRowsPlan, Kernels, PromptPlan, Recording, RowsKernel, RowsPlan,
     SplitGemmPlan,
 };
-use infer_cuda_kernels::runtime::bf16;
 use infer_ir::TensorNode;
 pub(super) use norm::record as record_fused_norm;
 #[cfg(test)]
@@ -551,16 +551,8 @@ fn record_prompt_dense(
     (width, rows, columns): (usize, usize, usize),
     (nvfp4, delegated): (&nvfp4_gemm::Workspace, Option<&mut Support>),
 ) -> Result<()> {
-    if records_precise_sparse(
-        (&weights.kernels, scope),
-        weights,
-        (output.buffer, input, buffer(w)?),
-        columns,
-    )? {
-        return Ok(());
-    }
-    // Wide projections are worth a vendor GEMM, square ones are not: `record_dense` decides from
-    // the measured shape table.
+    // Wide projections are worth a vendor GEMM, square or small router projections fall back
+    // to exact sparse or native kernels: `record_dense` checks `delegate_dense` first.
     if records_vendor_gemm(
         (&weights.kernels, scope),
         delegated,
@@ -568,6 +560,14 @@ fn record_prompt_dense(
         w,
         output.buffer,
         (width, rows, columns),
+    )? {
+        return Ok(());
+    }
+    if records_precise_sparse(
+        (&weights.kernels, scope),
+        weights,
+        (output.buffer, input, buffer(w)?),
+        columns,
     )? {
         return Ok(());
     }

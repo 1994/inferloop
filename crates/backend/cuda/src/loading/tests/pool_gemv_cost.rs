@@ -1,4 +1,6 @@
 use super::super::{LoadOptions, LoadedModel};
+use crate::kernel_source::runtime::Graph;
+use crate::kernel_source::tile::projection::linear::dense;
 use crate::mlp::Matrix;
 use crate::resident::buffers::cutile;
 use crate::resident::buffers::tensor_rows;
@@ -18,8 +20,6 @@ use cutile::{
 };
 use infer_core::{Error, ModelId, Result};
 use infer_cuda_kernels::contract::Recording;
-use infer_cuda_kernels::runtime::Graph;
-use infer_cuda_kernels::tile::projection::linear::dense;
 use infer_ir::TensorStorage;
 use std::env::var;
 use std::error::Error as StdError;

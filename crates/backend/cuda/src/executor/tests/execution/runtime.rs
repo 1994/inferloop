@@ -2,8 +2,8 @@ use super::super::super::execution::{
     SlotPool, candidate_pool_capacity, pool_retry_budget, pooled_envelope,
 };
 use crate::executor::{CachedMedia, CudaBackend, CudaExecutor};
+use crate::kernel_source::runtime::Allocation;
 use infer_core::{RequestId, StateId};
-use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{
     CanonicalRequest, ExecutionInput, ExecutionTask, OutputReadout, TaskOutput, TokenBuffer,
     Workload,

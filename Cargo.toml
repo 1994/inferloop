@@ -9,6 +9,7 @@ members = [
     "crates/backend/api",
     "crates/backend/kernel-api",
     "crates/backend/cuda-kernels",
+    "crates/backend/cuda-cutile",
     "crates/backend/metal",
     "crates/backend/cuda",
     "crates/model/input",
@@ -87,6 +88,7 @@ license = "Apache-2.0"
 llguidance = { version = "=1.9.1", default-features = false, features = ["lark"] }
 infer-backend-cuda = { version = "=0.1.0", path = "crates/backend/cuda" }
 infer-cuda-kernels = { version = "=0.1.0", path = "crates/backend/cuda-kernels" }
+infer-cuda-cutile = { version = "=0.1.0", path = "crates/backend/cuda-cutile" }
 infer-media-input = { version = "=0.1.0", path = "crates/service/media" }
 libc = "0.2"
 half = "2.7.1"

@@ -5,8 +5,8 @@
 //! one phase, and the intervals of a step add up to its device time: work outside any phase is
 //! [`TimedPhase::Other`]. Only sampled steps record; the rest touch nothing.
 use super::{CudaDevice, device_error};
+use crate::kernel_source::runtime::Event;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::runtime::Event;
 use infer_ir::{DeviceTimingConfig, DeviceTimingSample, TimedInterval, TimedPhase};
 use std::time::Duration;
 

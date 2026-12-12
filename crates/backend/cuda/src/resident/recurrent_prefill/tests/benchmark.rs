@@ -2,6 +2,8 @@ use super::super::kernels;
 use super::prefill::values;
 use crate::device::CudaDevice;
 use crate::device::device_error;
+use crate::kernel_source::kernels as contract_kernels;
+use crate::kernel_source::runtime::Graph;
 use crate::resident::buffers::buffer as operand;
 use crate::resident::buffers::cutile;
 use crate::tests::support::f32_state;
@@ -12,8 +14,6 @@ use cutile::{
     prelude::*,
 };
 use infer_cuda_kernels::contract::RecurrentShape;
-use infer_cuda_kernels::kernels as contract_kernels;
-use infer_cuda_kernels::runtime::Graph;
 use std::error::Error;
 use std::slice::from_ref;
 use std::time::Duration;

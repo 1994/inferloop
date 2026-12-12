@@ -155,13 +155,13 @@ fn gather_prev_collects_oldest_first_across_history_prior_and_chunk() {
     assert_eq!(short, 0);
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod gpu {
     use super::super::super::ple::{PLE_INACTIVE_ROW, PleBudget, PleResidency, PleUploader};
     use crate::device::CudaDevice;
+    use crate::kernel_source::runtime::Allocation;
     use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
     use infer_cuda_kernels::contract::{PleGatherFormat, PleGatherPlan};
-    use infer_cuda_kernels::runtime::Allocation;
     use infer_format::{GgufType, dequantize};
     use infer_ir::PleNgram;
     use infer_models::PleHostTable;

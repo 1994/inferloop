@@ -3,14 +3,14 @@
 use std::env::args;
 #[cfg(cuda_backend)]
 fn main() -> infer_core::Result<()> {
-    use cuda_core::{f4e2m1fnx2, f8e4m3fn};
-    use cutile::half::bf16;
     use infer_backend_cuda::mlp::Matrix;
     use infer_backend_cuda::{
         device::CudaDevice,
         mlp::{MlpConfig, MlpGraph, MlpWeights, ProjectionWeight},
         strategy::LinearTiling,
     };
+    use infer_cuda_kernels::runtime::bf16;
+    use infer_cuda_kernels::runtime::{f4e2m1fnx2, f8e4m3fn};
     let device = CudaDevice::new(0)?;
     let d = 48;
     for (encoding, (n, down_scale)) in (0..3)

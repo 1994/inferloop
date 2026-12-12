@@ -464,17 +464,17 @@ __global__ void rec_delta_step(
     int blocks,
     int state_is_bf16) {
     const int blk = static_cast<int>(blockIdx.x);
-    const int v_col = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
-    if (blk >= blocks || v_col >= dim) {
+    const int v_col = static_cast<int>(blockIdx.y) * WARP_SIZE + tid;
+    if (blk >= blocks) {
         return;
     }
     const int lane = blk / vh;
     const int head = blk % vh;
-    const int64_t out_idx = static_cast<int64_t>(blk) * dim + v_col;
+    const int64_t out_base = static_cast<int64_t>(blk) * dim;
     if (metadata[static_cast<int64_t>(lane) * 4 + 2] < 0) {
-        if (tid == 0) {
-            out[out_idx] = 0.0f;
+        if (v_col < dim) {
+            out[out_base + v_col] = 0.0f;
         }
         return;
     }
@@ -482,35 +482,55 @@ __global__ void rec_delta_step(
     const int qkv_stride = 2 * kh + vh;
     const float* q_ptr = qkv + (static_cast<int64_t>(lane) * qkv_stride + key) * dim;
     const float* k_ptr = qkv + (static_cast<int64_t>(lane) * qkv_stride + kh + key) * dim;
-    const float v_val = qkv[(static_cast<int64_t>(lane) * qkv_stride + 2 * kh + head) * dim + v_col];
 
-    float q_reg[MAX_K_CHUNKS];
-    float k_reg[MAX_K_CHUNKS];
-    load_qk_norm(q_ptr, k_ptr, dim, tid, q_reg, k_reg);
+    __shared__ float sq[MAX_K_CHUNKS * WARP_SIZE];
+    __shared__ float sk[MAX_K_CHUNKS * WARP_SIZE];
 
-    const float bt = 1.0f / (1.0f + expf(-beta[blk]));
-    const float d_val = compute_decay(alpha[blk], bias[head], decay[head]);
-
-    const int k_chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
-    const int64_t st_base = static_cast<int64_t>(blk) * dim * dim + v_col;
-    float s_reg[MAX_K_CHUNKS];
-    for (int i = 0; i < k_chunks; ++i) {
-        const int d = i * WARP_SIZE + tid;
-        s_reg[i] = (d < dim) ? state_load(state, st_base + static_cast<int64_t>(d) * dim, state_is_bf16) : 0.0f;
+    float qs = 0.0f;
+    float ks = 0.0f;
+    for (int d = tid; d < dim; d += WARP_SIZE) {
+        const float qv = q_ptr[d];
+        const float kv = k_ptr[d];
+        sq[d] = qv;
+        sk[d] = kv;
+        qs += qv * qv;
+        ks += kv * kv;
     }
-    const float out_val = delta_column_update(s_reg, q_reg, k_reg, v_val, bt, d_val, dim, tid);
-    for (int i = 0; i < k_chunks; ++i) {
-        const int d = i * WARP_SIZE + tid;
-        if (d < dim) {
-            const int64_t off = st_base + static_cast<int64_t>(d) * dim;
-            state_store(state, off, s_reg[i], state_is_bf16);
-            if (snapshot != nullptr) {
-                state_store(snapshot, off, s_reg[i], state_is_bf16);
-            }
+    qs = warp_sum(qs);
+    ks = warp_sum(ks);
+    const float q_scale = rsqrtf(qs + 1.0e-6f) * rsqrtf(static_cast<float>(dim));
+    const float k_scale = rsqrtf(ks + 1.0e-6f);
+    for (int d = tid; d < dim; d += WARP_SIZE) {
+        sq[d] *= q_scale;
+        sk[d] *= k_scale;
+    }
+    __syncwarp();
+
+    if (v_col < dim) {
+        const float bt = 1.0f / (1.0f + expf(-beta[blk]));
+        const float d_val = compute_decay(alpha[blk], bias[head], decay[head]);
+        const int64_t st_base = static_cast<int64_t>(blk) * dim * dim + v_col;
+        const float v_val =
+            qkv[(static_cast<int64_t>(lane) * qkv_stride + 2 * kh + head) * dim + v_col];
+        float pred = 0.0f;
+        for (int d = 0; d < dim; ++d) {
+            const float s =
+                state_load(state, st_base + static_cast<int64_t>(d) * dim, state_is_bf16);
+            pred += (s * d_val) * sk[d];
         }
-    }
-    if (tid == 0) {
-        out[out_idx] = out_val;
+        const float diff = (v_val - pred) * bt;
+        float out_val = 0.0f;
+        for (int d = 0; d < dim; ++d) {
+            const int64_t off = st_base + static_cast<int64_t>(d) * dim;
+            const float s = state_load(state, off, state_is_bf16);
+            const float s_new = s * d_val + diff * sk[d];
+            state_store(state, off, s_new, state_is_bf16);
+            if (snapshot != nullptr) {
+                state_store(snapshot, off, s_new, state_is_bf16);
+            }
+            out_val += s_new * sq[d];
+        }
+        out[out_base + v_col] = out_val;
     }
 }
 

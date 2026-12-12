@@ -4,10 +4,10 @@
 //! workspace lives only for one encode and is dropped after the rows are read back, so the bytes a
 //! request quotes ([`LoadedTower::footprint`]) are exactly the bytes it allocates.
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::bf16;
 use crate::resident::encoder_graph::EncoderGraph;
 use crate::resident::encoder_stem::{StemProgram, StemWorkspace};
 use infer_core::{Error, Result};
-use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{MediaPlan, Modality, TensorSpec};
 use infer_models::{QuantizedPackage, TensorDtype};
 use infer_spi::EncoderTower;

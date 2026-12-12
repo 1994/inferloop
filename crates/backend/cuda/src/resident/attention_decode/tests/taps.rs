@@ -2,10 +2,10 @@
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::METADATA_FIELDS;
 use crate::device::device_error;
+use crate::kernel_source::runtime::Allocation;
 use crate::{device::CudaDevice, resident::ProgramWeights, tuning::attention::Choice};
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{Buffer, Recording};
-use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{DataflowGraph, TensorOp};
 use std::{cell::Cell, collections::BTreeMap};
 thread_local! {
@@ -15,7 +15,7 @@ pub fn forced_choice() -> Option<Choice> {
     FORCED.get()
 }
 /// Forces a choice for the cuTile attention checks, which build under `cuda` only.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 pub fn with_choice<T>(choice: Choice, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<Choice>);
     impl Drop for Restore {
@@ -27,7 +27,7 @@ pub fn with_choice<T>(choice: Choice, run: impl FnOnce() -> T) -> T {
     run()
 }
 #[cfg_attr(
-    not(feature = "cuda"),
+    not(feature = "cuda-tile"),
     expect(
         dead_code,
         reason = "Read by the cuTile attention checks, which build under cuda only"

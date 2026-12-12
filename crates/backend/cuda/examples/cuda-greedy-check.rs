@@ -91,7 +91,6 @@ fn teacher_forced(
 
 #[cfg(cuda_backend)]
 fn main() -> StdResult<(), Box<dyn StdError>> {
-    use cutile::jit_cache::enable_default;
     use infer_backend_cuda::{
         device::CudaDevice,
         loading::{LoadOptions, LoadedModel},
@@ -108,7 +107,7 @@ fn main() -> StdResult<(), Box<dyn StdError>> {
     let steps: usize = arguments.next().map_or(Ok(16), |s| s.parse())?;
     let margin: f32 = arguments.next().map_or(Ok(0.05), |s| s.parse())?;
     let reference: Reference = serde_json::from_slice(&read(reference)?)?;
-    enable_default()?;
+    CudaDevice::enable_kernel_cache()?;
     let started = Instant::now();
     let loaded = LoadedModel::open(
         CudaDevice::new(0)?,

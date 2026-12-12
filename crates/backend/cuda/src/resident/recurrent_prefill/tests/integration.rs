@@ -1,4 +1,5 @@
 use super::prefill::values;
+use crate::kernel_source::kernels as tile_kernels;
 use crate::mlp::Matrix;
 use crate::resident::NarrowElement;
 use crate::tuning::resident_gemm::ResidentTuningSession;
@@ -9,7 +10,6 @@ use crate::{
 };
 use cutile::half::bf16;
 use infer_core::{OpId, Result, TensorId};
-use infer_cuda_kernels::kernels as tile_kernels;
 use infer_ir::ValueHeadOrder;
 use infer_ir::{DType, DataflowGraph, StateKind, TensorNode, TensorOp, TensorSpec, TensorStorage};
 use std::collections::{BTreeMap, BTreeSet};

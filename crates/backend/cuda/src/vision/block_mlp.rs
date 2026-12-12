@@ -3,10 +3,10 @@ use super::launches::capture;
 use super::program::{COLUMN_TILE, TOKEN_TILE, activation, projection_output};
 pub(super) use super::weights::MlpLayer;
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Allocation;
 use crate::resident::buffers::buffer;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Gelu, VisionDense};
-use infer_cuda_kernels::runtime::Allocation;
 
 /// Keep both projections and the GELU output on the device until the residual is added.
 pub(super) fn run(

@@ -5,11 +5,11 @@ use super::slot_recurrent::{LANES, Staging, ValueDevice, covers, fused_block, va
 use super::{ActivationArena, buffers::buffer, capture::error};
 use super::{batch::States, program::ProgramWeights};
 use crate::constants::METADATA_FIELDS;
+use crate::kernel_source::ops::pack_parameters;
+use crate::kernel_source::runtime::Allocation;
 use crate::{constants::F32_BYTES, device::CudaDevice};
 use infer_core::{Error, OpId, Result, TensorId};
 use infer_cuda_kernels::contract::{Kernels, PoolDeltaBuffers, PoolDeltaPlan, Recording};
-use infer_cuda_kernels::ops::pack_parameters;
-use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};

@@ -1637,6 +1637,7 @@ dependencies = [
  "infer-compiler",
  "infer-core",
  "infer-cuda-acceptance",
+ "infer-cuda-cutile",
  "infer-cuda-kernels",
  "infer-format",
  "infer-gpu-api",
@@ -1769,11 +1770,21 @@ name = "infer-cuda-acceptance"
 version = "0.1.0"
 
 [[package]]
-name = "infer-cuda-kernels"
+name = "infer-cuda-cutile"
 version = "0.1.0"
 dependencies = [
  "cuda-core",
  "cutile",
+ "infer-core",
+ "infer-cuda-kernels",
+ "infer-ir",
+ "sha2 0.11.1",
+]
+
+[[package]]
+name = "infer-cuda-kernels"
+version = "0.1.0"
+dependencies = [
  "half",
  "infer-core",
  "infer-cuda-acceptance",

@@ -7,6 +7,7 @@ use crate::constants::MTP_FUSION_ROWS;
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::constants::PREFILL_LANES;
 use crate::constants::PREFILL_SPLIT_K;
+use crate::kernel_source::runtime::bf16;
 use crate::mlp::ProjectionWeight;
 use crate::resident::arena::ActivationArena;
 use crate::resident::attention_mma::catalog::{max_eligible_widths, workspace_bytes_for};
@@ -29,7 +30,6 @@ use crate::{
 };
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::QSA_RAW_RING_SLOTS;
-use infer_cuda_kernels::runtime::bf16;
 use infer_ir::TensorSpec;
 use infer_ir::{DataflowGraph, OutputReadout, StateKind, TensorOp, TensorStorage};
 use std::array::from_fn;

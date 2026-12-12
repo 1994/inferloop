@@ -1,5 +1,5 @@
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod decode;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod pooled;
 pub mod taps;

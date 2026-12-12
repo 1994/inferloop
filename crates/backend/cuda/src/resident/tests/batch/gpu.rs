@@ -2,6 +2,8 @@
 use super::{fixture, id};
 use crate::AttentionProfile;
 use crate::device::device_error;
+use crate::kernel_source::kernels as tile_kernels;
+use crate::kernel_source::runtime::Graph;
 use crate::mlp::Matrix;
 use crate::resident::NarrowElement;
 use crate::resident::buffers::cutile;
@@ -23,8 +25,6 @@ use cutile::{
     prelude::*,
 };
 use infer_core::OpId;
-use infer_cuda_kernels::kernels as tile_kernels;
-use infer_cuda_kernels::runtime::Graph;
 use infer_ir::{DType as IrDType, TensorNode, TensorOp, TensorSpec, TensorStorage};
 use std::{
     collections::{BTreeMap, BTreeSet},

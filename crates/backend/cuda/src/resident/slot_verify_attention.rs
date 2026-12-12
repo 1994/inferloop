@@ -14,12 +14,12 @@ use super::{
     slot_recurrent::row_buffer,
 };
 use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
+use crate::kernel_source::runtime::Allocation;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBuffers, Buffer, DecodePlan, KvCache, LanesAppendPlan, Recording, SparseAttentionBuffers,
     VerifyDecodeBuffers,
 };
-use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{TensorNode, TensorOp};
 
 fn slice_buf(buf: Buffer<'_, f32>, slot: usize, stride: usize) -> Result<Buffer<'_, f32>> {

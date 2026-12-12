@@ -7,6 +7,9 @@ use super::{
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::METADATA_FIELDS;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::identity::{AttentionShape, attention_candidates};
+use crate::kernel_source::runtime::f8e4m3fn;
+use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::attention_mma::Arithmetic;
 use crate::resident::attention_mma::Support;
 use crate::resident::attention_oxide::Support as AttentionOxideSupport;
@@ -19,9 +22,6 @@ use infer_cuda_kernels::contract::{
     AppendBuffers, DecodeBuffers, DecodePlan, Kernels, PrefillAppendPlan, PrefillDecodePlan,
     Recording,
 };
-use infer_cuda_kernels::identity::{AttentionShape, attention_candidates};
-use infer_cuda_kernels::runtime::f8e4m3fn;
-use infer_cuda_kernels::runtime::{Allocation, Graph};
 use std::env::var_os;
 struct Operands {
     query: Allocation<f32>,
@@ -218,7 +218,7 @@ impl Captured {
         })
     }
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub fn candidate(
         device: &CudaDevice,
         fixture: &Fixture,
@@ -227,7 +227,7 @@ impl Captured {
         Self::new_with_support(device, fixture, Choice::RustSimt, Some(support))
     }
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub fn graph_variant(
         &self,
         device: &CudaDevice,
@@ -241,7 +241,7 @@ impl Captured {
         })
     }
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub fn verify_variant(&self, device: &CudaDevice, f: &Fixture, graph: &Graph) -> Result<usize> {
         self.verify(device, f)?;
         let expected = device.runtime().read(&self.operands.output)?;
@@ -334,7 +334,7 @@ impl Captured {
     }
 }
 pub(super) fn fingerprint(device: &CudaDevice, shape: Shape) -> Result<String> {
-    use infer_cuda_kernels::jit::{self as compiler, JitOptions};
+    use crate::kernel_source::jit::{self as compiler, JitOptions};
     use std::{
         collections::BTreeMap,
         sync::{Mutex, OnceLock},
@@ -384,7 +384,7 @@ pub(super) fn fingerprint(device: &CudaDevice, shape: Shape) -> Result<String> {
 }
 
 pub(super) fn native_fingerprint(device: &CudaDevice, shape: Shape) -> Result<String> {
-    use infer_cuda_kernels::jit::{self as compiler, JitOptions};
+    use crate::kernel_source::jit::{self as compiler, JitOptions};
     use sha2::{Digest, Sha256};
     use std::{
         collections::BTreeMap,

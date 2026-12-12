@@ -1,12 +1,12 @@
 //! Parallel causal convolution across a prompt chunk, followed by one state commit.
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub use infer_cuda_kernels::tile::recurrent::conv_prefill as kernels;
+#[cfg(feature = "cuda-tile")]
+pub use crate::kernel_source::tile::recurrent::conv_prefill as kernels;
 
 use super::{ActivationArena, ProgramWeights, batch::States, buffers::buffer, capture::error};
+use crate::kernel_source::runtime::Allocation;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{ConvBuffers, ConvKernel, Recording};
-use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::TensorNode;
 
 pub(super) fn record(

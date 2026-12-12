@@ -5,8 +5,8 @@
 //! accepted prefix. Rolling back therefore needs no per-lane state snapshot, which was two full
 //! recurrent state copies (about 300 MB on the 27B) per slot.
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub use infer_cuda_kernels::tile::recurrent::slot_recurrent as fused;
+#[cfg(feature = "cuda-tile")]
+pub use crate::kernel_source::tile::recurrent::slot_recurrent as fused;
 
 use super::recurrent_lowering::Recurrence;
 use super::{
@@ -17,13 +17,13 @@ use super::{
 };
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::Attribute;
 use infer_core::Result;
 use infer_core::{Error, TensorId};
 use infer_cuda_kernels::contract::{
     Buffer, DeltaStepPlan, FusedConvBuffers, FusedDeltaBuffers, LaneBuffers, Recording,
 };
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::Attribute;
 use infer_ir::{TensorNode, TensorOp};
 use std::collections::BTreeMap;
 

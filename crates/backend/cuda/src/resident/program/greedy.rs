@@ -1,16 +1,16 @@
 //! Draft readout and external-hidden reuse on the program's owned CUDA stream.
 use super::{CudaDevice, DeviceProgram, ExternalInput, ProgramWeights};
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 use crate::device::asynchronous::block_on;
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::Graph;
 use crate::resident::ActivationArena;
 use crate::resident::batch::take_result;
 use crate::resident::greedy::Greedy;
 use crate::resident::token_readout::TokenReadout;
 use crate::tuning::greedy::select;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::Graph;
 use infer_model_input::mrope::ROTARY_AXES;
 #[cfg(test)]
 use std::env::var;
@@ -95,7 +95,7 @@ impl DeviceProgram {
     }
     /// The first draft consumes a target hidden row; later drafts reuse their own resident output.
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) fn step_greedy(
         &mut self,
         token: u32,

@@ -1,5 +1,6 @@
 use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::buffers::{buffer, kv_cache};
 use crate::resident::narrow_kv::{KvLayout, KvState, NarrowState};
 use crate::resident::shaped::{Shaped, StateTensor};
@@ -8,7 +9,6 @@ use infer_cuda_kernels::contract::{
     AppendBuffers, KvCache, PrefillAppendPlan, QSA_MAX_SPLITS, QSA_RAW_RING_SLOTS,
     SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch,
 };
-use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{SparseAttention, TensorOp};
 use infer_reference_ops::{SparseIndexReference, reference_sparse_attention};
 use infer_state::physical::{PagedRows, PhysicalTensor};

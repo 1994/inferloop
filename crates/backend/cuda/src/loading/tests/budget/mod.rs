@@ -1,5 +1,6 @@
 use super::super::budget::*;
 use crate::constants::KV_BLOCK_TOKENS;
+use crate::kernel_source::kernels as tile_kernels;
 use crate::resident::NarrowElement;
 use crate::resident::PromptScratchRegistry;
 use crate::resident::arena::ActivationArena;
@@ -20,7 +21,6 @@ use crate::{
 use cutile::half::bf16;
 use infer_core::{Error, Result};
 use infer_core::{OpId, TensorId};
-use infer_cuda_kernels::kernels as tile_kernels;
 use infer_ir::{DType, TensorNode, TensorSpec};
 use infer_ir::{DataflowGraph, OutputReadout, StateKind, TensorOp, TensorStorage};
 use std::collections::BTreeMap;

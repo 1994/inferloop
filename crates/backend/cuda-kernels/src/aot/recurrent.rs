@@ -222,10 +222,11 @@ impl FatbinRecurrent {
         recording.retain(buffers.metadata);
 
         let func = recurrent_function(self.ordinal, "rec_delta_step")?;
+        let col_tiles = u32_of(dim.div_ceil(WARP_THREADS as usize))?;
         record_3d(
             recording,
             &func,
-            (u32_of(blocks)?, u32_of(dim)?, 1),
+            (u32_of(blocks)?, col_tiles, 1),
             WARP_THREADS,
             false,
             vec![

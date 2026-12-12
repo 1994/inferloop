@@ -6,7 +6,6 @@
 //! checks that both images occupy their own spans, the clip pair checks that timestamped
 //! temporal groups carry real motion instead of a repeated still.
 #[cfg(cuda_backend)]
-use cutile::jit_cache::enable_default;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::loading::LoadedModel as LoadingLoadedModel;
 #[cfg(cuda_backend)]
@@ -37,7 +36,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     use infer_model_input::{ImageProcessor, VideoProcessor};
 
     let (root, budget) = arguments()?;
-    enable_default()?;
+    CudaDevice::enable_kernel_cache()?;
     // A prompt graph turns the media prefill into fused chunks; `INFER_MEDIA_PREFILL_WIDTH=1`
     // selects the per-token fallback so the two paths can be timed against each other.
     let prefill_width = var("INFER_MEDIA_PREFILL_WIDTH")

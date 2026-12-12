@@ -5,13 +5,13 @@
 )]
 use super::arena::SlotMemory;
 pub(super) use super::capture::error;
+use crate::kernel_source::runtime::DType;
+use crate::kernel_source::runtime::{Allocation, Element};
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 use cutile::prelude::Tensor;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{Buffer, KvCache, KvElement};
-use infer_cuda_kernels::runtime::DType;
-use infer_cuda_kernels::runtime::{Allocation, Element};
 use std::sync::Arc;
 
 /// Device memory a launch can take as an operand, while the host still holds two kinds of it.
@@ -31,7 +31,7 @@ pub trait Operand {
 /// [`Buffer::new`] requires. It stays here rather than in the test support modules because the
 /// policy keeps `unsafe` out of test files.
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 impl<T: DType + Element> Operand for Tensor<T> {
     type Marker = T::Marker;
 
@@ -121,5 +121,5 @@ pub(super) const fn region<T>(address: u64, len: usize) -> Buffer<'static, T> {
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 pub use super::tests::buffers::tensors::{cutile, tensor_rows};

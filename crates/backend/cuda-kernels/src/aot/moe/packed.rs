@@ -6,7 +6,7 @@
     reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
 )]
 use crate::aot::driver::Function;
-use crate::aot::fatbin::{LoadedFatbin, MIN_SM80};
+use crate::aot::fatbin::{LoadedFatbin, MIN_SM80, embedded};
 use crate::aot::runtime::{Argument, KernelLaunch};
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::kernels::{ExpertSwigluRecorded, ExpertWeight, RouteCompaction};
@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + PTX fallback) built from
 /// `expert_ops.cu`, enabling PDL on `SM_90+`.
-const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert-ops.fatbin"));
+const FATBIN: &[u8] = embedded::EXPERT_OPS;
 /// Threads of one block: eight warps, one output each.
 const THREADS: u32 = 256;
 /// Threads of one fused down+combine block: four warps so narrow row counts fill all SMs.

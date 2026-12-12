@@ -49,6 +49,7 @@ mod head_padding;
 mod phase;
 mod ple;
 mod staging;
+use crate::kernel_source::runtime::Allocation;
 use crate::resident::dflash2::{DraftWeights, budget::fixed_bytes as dflash_fixed_bytes};
 use crate::resident::encoder::EncoderWeights;
 use crate::{
@@ -57,7 +58,6 @@ use crate::{
     tuning::TuningReport,
 };
 use infer_core::{Error, ModelId, Result, enter_step};
-use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{
     BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, KvCacheEncoding,
     Mixer, ModelIr, Topology,
