@@ -4,16 +4,20 @@ use super::{Support, device_error};
 use crate::device::CudaDevice;
 use infer_core::Result;
 use infer_core::digest::lower_hex;
+use infer_cuda_kernels::runtime::shared_attention_image;
 use std::sync::{Arc, OnceLock};
-const PTX: &str = include_str!("../../../kernels/shared-attention/attention-sm120.ptx");
 pub(super) const LANES: [usize; 3] = [256, 1024, 2048];
 const THREADS: u32 = 384;
 const ROWS_PER_CTA: usize = 12;
+const HOST_CONTRACT: &str = "shared-attention-launch-v1";
 pub(super) fn load(device: &CudaDevice) -> Result<Option<Support>> {
     if !device.target().has_simt_artifacts() {
         return Ok(None);
     }
-    let module = device.tile().load_ptx(PTX).map_err(device_error)?;
+    let Some(image) = shared_attention_image() else {
+        return Ok(None);
+    };
+    let module = device.tile().load_image(image).map_err(device_error)?;
     Ok(Some(Support {
         function: Arc::new(module.function("attention_fp8_256").map_err(device_error)?),
         stream: device.tile().stream_id(),
@@ -26,13 +30,14 @@ pub(super) fn artifact_identity() -> &'static str {
     use sha2::{Digest, Sha256};
     static IDENTITY: OnceLock<String> = OnceLock::new();
     IDENTITY.get_or_init(|| {
-        let source = include_str!("../../../kernels/shared-attention/attention-sm120.cu");
-        let provenance = include_str!("../../../kernels/shared-attention/provenance.json");
+        let source = include_str!("../../../kernels/shared-attention/shared_attention.cu");
+        let image = shared_attention_image().unwrap_or(b"aot-unavailable");
+        let launch = format!("{HOST_CONTRACT}:{THREADS}:{ROWS_PER_CTA}:{LANES:?}");
         format!(
             "{}:{}:{}",
-            lower_hex(&Sha256::digest(PTX)),
+            lower_hex(&Sha256::digest(image)),
             lower_hex(&Sha256::digest(source)),
-            lower_hex(&Sha256::digest(provenance))
+            lower_hex(&Sha256::digest(launch)),
         )
     })
 }

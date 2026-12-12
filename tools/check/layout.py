@@ -12,11 +12,8 @@ TESTING_KINDS = {"backend", "cpu", "storage"}
 # Development tools live outside the responsibility groups: they are members so they share the
 # workspace's lock, versions and lints, but they are not part of the product crate layout.
 TOOL_MEMBERS = {"tools/bench/cpu"}
-# Device-only artifact builders pin a separate nightly CUDA backend and Git SDK.
-# They are reviewed by workspaces.py and never enter the stable host resolution graph.
-DEVICE_BUILD_MEMBERS = {
-    "crates/backend/cuda/kernels/oxide-attention",
-}
+# Standalone reference/sidecar build trees kept outside the root workspace resolution graph.
+DEVICE_BUILD_MEMBERS = set()
 SERVICE = {
     "infer-frontdoor",
     "infer-media-input",

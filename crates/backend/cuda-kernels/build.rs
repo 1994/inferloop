@@ -40,15 +40,17 @@ struct KernelTarget {
     output: &'static str,
     min_sm: u32,
     sm90_ptx: bool,
+    cap_virtual_arch_sm90: bool,
     needs_include: bool,
 }
 
-const KERNEL_TARGETS: [KernelTarget; 7] = [
+const KERNEL_TARGETS: [KernelTarget; 11] = [
     KernelTarget {
         source: "../cuda/kernels/grouped-int-dot/grouped_int_dot.cu",
         output: "grouped-int-dot.fatbin",
         min_sm: 75,
         sm90_ptx: false,
+        cap_virtual_arch_sm90: true,
         needs_include: false,
     },
     KernelTarget {
@@ -56,6 +58,7 @@ const KERNEL_TARGETS: [KernelTarget; 7] = [
         output: "inkling-ops.fatbin",
         min_sm: 75,
         sm90_ptx: true,
+        cap_virtual_arch_sm90: true,
         needs_include: true,
     },
     KernelTarget {
@@ -63,6 +66,7 @@ const KERNEL_TARGETS: [KernelTarget; 7] = [
         output: "expert-ops.fatbin",
         min_sm: 80,
         sm90_ptx: true,
+        cap_virtual_arch_sm90: true,
         needs_include: false,
     },
     KernelTarget {
@@ -70,6 +74,7 @@ const KERNEL_TARGETS: [KernelTarget; 7] = [
         output: "hyper-ops.fatbin",
         min_sm: 75,
         sm90_ptx: true,
+        cap_virtual_arch_sm90: true,
         needs_include: false,
     },
     KernelTarget {
@@ -77,6 +82,7 @@ const KERNEL_TARGETS: [KernelTarget; 7] = [
         output: "dense-gemv.fatbin",
         min_sm: 80,
         sm90_ptx: true,
+        cap_virtual_arch_sm90: true,
         needs_include: false,
     },
     KernelTarget {
@@ -84,6 +90,7 @@ const KERNEL_TARGETS: [KernelTarget; 7] = [
         output: "encoder-ops.fatbin",
         min_sm: 80,
         sm90_ptx: false,
+        cap_virtual_arch_sm90: true,
         needs_include: false,
     },
     KernelTarget {
@@ -91,6 +98,39 @@ const KERNEL_TARGETS: [KernelTarget; 7] = [
         output: "image-preprocess.fatbin",
         min_sm: 75,
         sm90_ptx: false,
+        cap_virtual_arch_sm90: true,
+        needs_include: false,
+    },
+    KernelTarget {
+        source: "../cuda/kernels/simt-attention/simt_attention.cu",
+        output: "simt-attention.fatbin",
+        min_sm: 80,
+        sm90_ptx: true,
+        cap_virtual_arch_sm90: false,
+        needs_include: false,
+    },
+    KernelTarget {
+        source: "../cuda/kernels/shared-attention/shared_attention.cu",
+        output: "shared-attention.fatbin",
+        min_sm: 80,
+        sm90_ptx: true,
+        cap_virtual_arch_sm90: false,
+        needs_include: false,
+    },
+    KernelTarget {
+        source: "../cuda/kernels/vector-attention/vector_attention.cu",
+        output: "vector-attention.fatbin",
+        min_sm: 80,
+        sm90_ptx: true,
+        cap_virtual_arch_sm90: false,
+        needs_include: false,
+    },
+    KernelTarget {
+        source: "../cuda/kernels/vector-attention-combined/v-combined.cu",
+        output: "vector-attention-combined.fatbin",
+        min_sm: 80,
+        sm90_ptx: true,
+        cap_virtual_arch_sm90: false,
         needs_include: false,
     },
 ];
@@ -211,11 +251,15 @@ fn gencode_specs(target: &KernelTarget, supported_sms: &BTreeSet<u32>) -> BuildR
     };
     let mut specs = Vec::with_capacity(cubins.len());
     for sm in cubins {
-        // Hand-written `.cu` kernels use at most SM90 PTX features (PDL/clusters); compiling
-        // Blackwell cubins (`sm_100`/`sm_120`) from the `compute_90` virtual ISA avoids cicc's
-        // register inflation on `dense_gemv`/`expert_ops`/`hyper_ops` while still embedding native
-        // SASS cubins for zero-JIT loading.
-        let virtual_arch = sm.min(SM90);
+        // Capping Blackwell cubins to `compute_90` avoids cicc's register inflation on
+        // `dense_gemv`/`expert_ops`/`hyper_ops`, while the SIMT FP8 attention kernels compile
+        // directly from their native virtual arch (`compute_120` on SM120) to match their
+        // validated SASS schedules alongside SM90 PTX for unlisted future GPUs.
+        let virtual_arch = if target.cap_virtual_arch_sm90 {
+            sm.min(SM90)
+        } else {
+            sm
+        };
         let emit_ptx = sm == lowest || (target.sm90_ptx && sm == SM90);
         if emit_ptx {
             specs.push(format!(

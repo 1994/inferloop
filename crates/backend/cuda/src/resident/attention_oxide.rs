@@ -1,13 +1,11 @@
-//! Exact F32 prefill attention compiled from the pinned Rust SIMT source.
-//! The generated PTX is embedded so host builds keep their stable toolchain.
+//! Exact F32 prefill attention built into a portable SM80+ multi-arch CUDA fatbin.
 use super::capture;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::{CudaDevice, device_error};
 use infer_core::Result;
 use infer_core::digest::lower_hex;
 use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Owner, Recording};
-use infer_cuda_kernels::runtime::Function;
-use infer_cuda_kernels::runtime::{Argument, KernelLaunch};
+use infer_cuda_kernels::runtime::{Argument, Function, KernelLaunch, simt_attention_image};
 use infer_ir::{DataflowGraph, TensorOp};
 #[cfg(test)]
 use std::cell::Cell;
@@ -16,13 +14,13 @@ use std::sync::OnceLock;
 mod shared;
 mod vector;
 
-const PTX: &str = include_str!("../../kernels/oxide-attention/attention-sm120.ptx");
 const HEADS: usize = 24;
 const KV_HEADS: usize = 4;
 const DIM: usize = 256;
 const THREADS: u32 = 256;
 const SUPPORTED_LANES: [usize; 5] = [64, 256, 512, 1024, 2048];
 const REQUIRED_METADATA_FIELDS: usize = 3;
+const HOST_CONTRACT: &str = "simt-attention-launch-v1";
 
 pub struct Support {
     function: Arc<Function>,
@@ -59,7 +57,8 @@ impl Support {
         if DISABLED.get() {
             return false;
         }
-        device.target().has_simt_artifacts()
+        simt_attention_image().is_some()
+            && device.target().has_simt_artifacts()
             && graph.nodes.iter().any(|node| {
                 matches!(
                     node.op,
@@ -78,7 +77,10 @@ impl Support {
         if !device.target().has_simt_artifacts() {
             return Ok(None);
         }
-        let module = device.tile().load_ptx(PTX).map_err(device_error)?;
+        let Some(image) = simt_attention_image() else {
+            return Ok(None);
+        };
+        let module = device.tile().load_image(image).map_err(device_error)?;
         Ok(Some(Self {
             function: Arc::new(module.function("attention_fp8_256").map_err(device_error)?),
             stream: device.tile().stream_id(),
@@ -218,13 +220,14 @@ pub fn artifact_identity() -> &'static str {
     use sha2::{Digest, Sha256};
     static IDENTITY: OnceLock<String> = OnceLock::new();
     IDENTITY.get_or_init(|| {
-        let source = include_str!("../../kernels/oxide-attention/src/main.rs");
-        let provenance = include_str!("../../kernels/oxide-attention/provenance.json");
+        let source = include_str!("../../kernels/simt-attention/simt_attention.cu");
+        let image = simt_attention_image().unwrap_or(b"aot-unavailable");
+        let launch = format!("{HOST_CONTRACT}:{THREADS}:{SUPPORTED_LANES:?}");
         format!(
             "{}:{}:{}",
-            lower_hex(&Sha256::digest(PTX)),
+            lower_hex(&Sha256::digest(image)),
             lower_hex(&Sha256::digest(source)),
-            lower_hex(&Sha256::digest(provenance))
+            lower_hex(&Sha256::digest(launch)),
         )
     })
 }

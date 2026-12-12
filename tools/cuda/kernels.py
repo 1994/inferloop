@@ -6,10 +6,8 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 from fa4 import rebuild_f16
@@ -20,18 +18,9 @@ CATALOG = Path(__file__).with_name("kernels.json")
 # Frozen pre-existing SM120-only artifacts tracked by portable-cuda-targets.md.
 # This set may only shrink: every new or updated PTX kernel must target the lowest compute
 # capability required by its instructions (sm_75 / sm_80 / sm_90), never sm_120.
-LEGACY_SM120_KERNELS = frozenset(
-    {
-        "image-preprocess",
-        "oxide-attention",
-        "shared-attention",
-        "vector-attention",
-        "vector-attention-combined",
-    }
-)
+LEGACY_SM120_KERNELS = frozenset({"image-preprocess"})
 # Portable PTX kernels must stay loadable under the CUDA 13.2 minimum toolkit/driver (PTX 9.2).
 MAX_PORTABLE_PTX_VERSION = (9, 2)
-SHARED = re.compile(r"__shared_mem_([a-f0-9]{16})_([0-9a-f]+)\b")
 
 
 def require(condition, message):
@@ -53,7 +42,7 @@ def catalog():
     require(set(names) == discovered, "Kernel catalog and artifact directories differ")
     registered = set()
     for entry in entries:
-        require(entry["builder"] in {"oxide", "nvcc", "fa4", "fa4-f16"}, "Unknown kernel builder")
+        require(entry["builder"] in {"nvcc", "fa4", "fa4-f16"}, "Unknown kernel builder")
         directory = ROOT / entry["name"]
         registered.add(directory / entry["ptx"])
         # FA4 contains both a bridge and architecture-specific generated PTX.
@@ -68,21 +57,6 @@ def catalog():
     for entry in data["sidecar"]["kernels"]:
         require((REPO / entry["source"]).is_file(), f"Missing sidecar source: {entry['name']}")
     return data
-
-
-def normalize(text, entry):
-    matches = SHARED.findall(text)
-    require(len({namespace for namespace, _ in matches}) == 1, "Expected one shared namespace")
-    declared = re.findall(
-        r"^\.visible \.shared \.align 4 \.b8 __shared_mem_[a-f0-9]{16}_([0-9a-f]+)\[([0-9]+)\];$",
-        text,
-        re.M,
-    )
-    sizes = sorted(int(size) for _, size in declared)
-    require(sizes == sorted(entry["shared_bytes"]), "Shared allocation layout differs")
-    order = {name: index for index, (name, _) in enumerate(declared)}
-    require({name for _, name in matches} == set(order), "Unexpected shared reference")
-    return SHARED.sub(lambda match: f"__shared_mem_CANONICAL_{order[match.group(2)]}", text)
 
 
 def includes(entry):
@@ -148,42 +122,10 @@ def verify(entry, generated=None):
         )
     symbols = re.findall(r"\.visible\s+\.entry\s+(\w+)\(", text)
     require(sorted(symbols) == sorted(entry["symbols"]), "Unexpected PTX entry points")
-    if entry["builder"] == "oxide":
-        lock = tomllib.loads((directory / "Cargo.lock").read_text())
-        toolchain = tomllib.loads((directory / "rust-toolchain.toml").read_text())
-        dependencies = tomllib.loads((directory / "Cargo.toml").read_text())["dependencies"]
-        require(
-            toolchain["toolchain"]["channel"] == provenance["toolchain"], "Unpinned Rust toolchain"
-        )
-        for name in ("cuda-core", "cuda-device", "cuda-host"):
-            require(
-                dependencies[name].get("rev") == provenance["cuda_rust_commit"]
-                and dependencies[name].get("git") == "https://github.com/NVIDIA/cuda-rust",
-                f"Unpinned SDK manifest: {name}",
-            )
-            packages = [p for p in lock["package"] if p["name"] == name]
-            require(
-                len(packages) == 1
-                and packages[0].get("source", "").endswith("#" + provenance["cuda_rust_commit"]),
-                f"Unpinned SDK: {name}",
-            )
-        normalize(text, entry)
-    if entry["builder"] != "oxide":
-        for symbol in entry["symbols"]:
-            require(source.read_text().count(symbol + "(") == 1, "Unexpected device source entry")
+    for symbol in entry["symbols"]:
+        require(source.read_text().count(symbol + "(") == 1, "Unexpected device source entry")
     if "arguments" in provenance:
         require(provenance["arguments"] == entry["arguments"], "Compile contract differs")
-    if "canonical_attention_ptx_sha256" in provenance:
-        base = ROOT / (
-            "vector-attention" if entry["name"].endswith("combined") else "oxide-attention"
-        )
-        check_hash(base / "attention-sm120.ptx", provenance["canonical_attention_ptx_sha256"])
-        if "base_source_sha256" in provenance:
-            check_hash(base / "attention-sm120.cu", provenance["base_source_sha256"])
-            require(
-                provenance["base_ptx_sha256"] == provenance["canonical_attention_ptx_sha256"],
-                "Base PTX identities diverged",
-            )
     # Frozen FA4 verifiers additionally inspect ABI, numerical profile and ELF dependencies.
     # Preserve these receipts; they are themselves part of the AOT manifest identity.
     abi = "not-applicable"
@@ -200,16 +142,7 @@ def verify(entry, generated=None):
         else:
             abi = "requires-linux-readelf"
     if generated is not None:
-        actual = generated.read_text()
-        if entry["builder"] == "oxide":
-            require(
-                normalize(text, entry) == normalize(actual, entry),
-                "Regenerated PTX differs beyond shared symbol renaming",
-            )
-        else:
-            require(
-                ptx.read_bytes() == generated.read_bytes(), "Regenerated PTX is not byte-identical"
-            )
+        require(ptx.read_bytes() == generated.read_bytes(), "Regenerated PTX is not byte-identical")
     return {
         "kernel": entry["name"],
         "ptx_sha256": sha(ptx),
@@ -266,85 +199,56 @@ def rebuild(entry, args, version):
         "GPU_execution": False,
     }
     try:
-        if entry["builder"] == "oxide":
+        nvcc = args.cuda_root.resolve() / "bin/nvcc"
+        compiler = subprocess.check_output([str(nvcc), "--version"], text=True)
+        require(
+            re.search(r"V" + re.escape(version) + r"(?:\s|$)", compiler),
+            f"Expected nvcc {version}",
+        )
+        record["compiler"] = compiler
+        if entry["builder"] == "fa4-f16":
+            generated = rebuild_f16(entry, args, directory, out, run, check_hash, require)
+        elif entry["builder"] == "fa4":
             require(
-                args.oxide_backend is not None,
-                "--oxide-backend must identify the pinned compiler library",
+                args.upstream is not None and args.sdk_site is not None,
+                "FA4 requires --upstream and --sdk-site",
             )
-            provenance = json.loads((directory / "provenance.json").read_text())
-            check_hash(args.oxide_backend, provenance["compiler_backend_sha256"])
-            build = out / "source"
-            shutil.copytree(
-                directory, build, ignore=shutil.ignore_patterns("target", "__pycache__")
-            )
-            env = {
-                **os.environ,
-                "CUDA_OXIDE_BACKEND": str(args.oxide_backend.resolve()),
-                "CARGO_TARGET_DIR": str(out / "target"),
-            }
             command = [
-                args.cargo,
-                "oxide",
-                "build",
-                "--arch",
-                entry["target"],
-                "--no-fmad",
+                args.python,
+                directory / "regenerate.py",
+                "--upstream",
+                args.upstream.resolve(),
+                "--sdk-site",
+                args.sdk_site.resolve(),
+                "--cuda-root",
+                args.cuda_root.resolve(),
+                "--cxx",
+                args.cxx,
+                "--output",
+                out / "aot",
             ]
-            run(command, build, out / "build.log", env)
-            check_hash(build / "Cargo.lock", sha(directory / "Cargo.lock"))
-            package = tomllib.loads((build / "Cargo.toml").read_text())["package"]["name"]
-            generated = build / (package + ".ptx")
+            env = dict(os.environ)
+            extra = [str(p.resolve()) for p in (args.quack, args.tvm_ffi) if p is not None]
+            env["PYTHONPATH"] = os.pathsep.join([*extra, env.get("PYTHONPATH", "")])
+            run(command, directory, out / "build.log", env)
+            # The existing generator verifies its new bundle. Compare reviewed outputs too.
+            manifest = json.loads((directory / "manifest.json").read_text())
+            for variant in manifest["entries"]:
+                for file, digest in variant["files"].items():
+                    check_hash(out / "aot" / variant["name"] / file, digest)
+            generated = out / "aot/bridge.ptx"
         else:
-            nvcc = args.cuda_root.resolve() / "bin/nvcc"
-            compiler = subprocess.check_output([str(nvcc), "--version"], text=True)
-            require(
-                re.search(r"V" + re.escape(version) + r"(?:\s|$)", compiler),
-                f"Expected nvcc {version}",
-            )
-            record["compiler"] = compiler
-            if entry["builder"] == "fa4-f16":
-                generated = rebuild_f16(entry, args, directory, out, run, check_hash, require)
-            elif entry["builder"] == "fa4":
-                require(
-                    args.upstream is not None and args.sdk_site is not None,
-                    "FA4 requires --upstream and --sdk-site",
-                )
-                command = [
-                    args.python,
-                    directory / "regenerate.py",
-                    "--upstream",
-                    args.upstream.resolve(),
-                    "--sdk-site",
-                    args.sdk_site.resolve(),
-                    "--cuda-root",
-                    args.cuda_root.resolve(),
-                    "--cxx",
-                    args.cxx,
-                    "--output",
-                    out / "aot",
-                ]
-                env = dict(os.environ)
-                extra = [str(p.resolve()) for p in (args.quack, args.tvm_ffi) if p is not None]
-                env["PYTHONPATH"] = os.pathsep.join([*extra, env.get("PYTHONPATH", "")])
-                run(command, directory, out / "build.log", env)
-                # The existing generator verifies its new bundle. Compare reviewed outputs too.
-                manifest = json.loads((directory / "manifest.json").read_text())
-                for variant in manifest["entries"]:
-                    for file, digest in variant["files"].items():
-                        check_hash(out / "aot" / variant["name"] / file, digest)
-                generated = out / "aot/bridge.ptx"
-            else:
-                generated = out / entry["ptx"]
-                command = [
-                    nvcc,
-                    *entry["arguments"],
-                    source_path := directory / entry["source"],
-                    "-o",
-                    generated,
-                ]
-                record["source_sha256"] = sha(source_path)
-                record["include_sha256"] = includes(entry)
-                run(command, directory, out / "build.log")
+            generated = out / entry["ptx"]
+            command = [
+                nvcc,
+                *entry["arguments"],
+                source_path := directory / entry["source"],
+                "-o",
+                generated,
+            ]
+            record["source_sha256"] = sha(source_path)
+            record["include_sha256"] = includes(entry)
+            run(command, directory, out / "build.log")
         record["verification"] = verify(entry, generated)
         record["completed"] = True
     except Exception as error:
@@ -374,7 +278,6 @@ def main():
     parser.add_argument("--cxx", default="g++")
     parser.add_argument("--quack", type=Path)
     parser.add_argument("--tvm-ffi", type=Path)
-    parser.add_argument("--oxide-backend", type=Path)
     parser.add_argument("--upstream", type=Path)
     parser.add_argument("--sdk-site", type=Path)
     args = parser.parse_args()

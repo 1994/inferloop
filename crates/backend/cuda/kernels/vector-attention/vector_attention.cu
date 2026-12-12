@@ -9,8 +9,20 @@
 #include <cuda_runtime.h>
 #include <math.h>
 
+__device__ __forceinline__ float fp8_scalar(unsigned char x) {
+    const unsigned sign = (unsigned(x) & 0x80u) << 24u;
+    const unsigned exponent = (unsigned(x) & 0x7fu) >> 3u;
+    const unsigned mantissa = unsigned(x) & 0x7u;
+    if (exponent == 0u) {
+        const float magnitude = float(mantissa) * (1.0f / 512.0f);
+        return sign == 0u ? magnitude : -magnitude;
+    }
+    return __uint_as_float(sign | ((exponent + 120u) << 23u) | (mantissa << 20u));
+}
+
 // Preserve all 256 existing FP8 code meanings, including reserved +/-480.
 __device__ __forceinline__ unsigned widen_pair(unsigned short raw) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     union { __half2_raw half; unsigned bits; } packed;
     packed.half=__nv_cvt_fp8x2_to_halfraw2(raw,__NV_E4M3);
     if((raw&0x7fu)==0x7fu)
@@ -18,6 +30,14 @@ __device__ __forceinline__ unsigned widen_pair(unsigned short raw) {
     if((raw&0x7f00u)==0x7f00u)
         packed.bits=(packed.bits&0x0000ffffu)|0x5f800000u|((unsigned(raw)&0x8000u)<<16u);
     return packed.bits;
+#else
+    const __half2 h2 = __floats2half2_rn(
+        fp8_scalar(static_cast<unsigned char>(raw & 0xffu)),
+        fp8_scalar(static_cast<unsigned char>((raw >> 8u) & 0xffu)));
+    union { __half2 half; unsigned bits; } packed;
+    packed.half = h2;
+    return packed.bits;
+#endif
 }
 // Preserve the pinned Rust/PTX exponential, including its explicit range reduction.
 // Using expf or __expf here would change the numerical contract independently of layout.

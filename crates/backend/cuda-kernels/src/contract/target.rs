@@ -88,9 +88,9 @@ pub struct TensorRates {
 
 /// Kernel family support matrix for one CUDA compute capability.
 ///
-/// Centralizes what every kernel tier (multi-arch fatbins, Hopper+ PDL/clusters, FA4, oxide SIMT,
-/// and native low-precision tensor cores) supports on an architecture so loading, tuning, and
-/// diagnostics read one source of truth.
+/// Centralizes what every kernel tier (multi-arch fatbins, Hopper+ PDL/clusters, FA4,
+/// canonical FP8 SIMT attention, and native low-precision tensor cores) supports on an
+/// architecture so loading, tuning, and diagnostics read one source of truth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -99,7 +99,7 @@ pub struct TensorRates {
 pub struct KernelSupport {
     /// Multi-arch fatbins targeting `sm_75+` (`grouped-int-dot`, `hyper-ops`, `inkling-ops`, `image-preprocess`).
     pub fatbins_sm75: bool,
-    /// Multi-arch fatbins targeting `sm_80+` (`dense-gemv`, `expert-ops`, `encoder-ops`).
+    /// Multi-arch fatbins targeting `sm_80+` (`dense-gemv`, `expert-ops`, `encoder-ops`, and SIMT attention).
     pub fatbins_sm80: bool,
     /// Hopper+ programmatic dependent launch and thread-block clusters (`sm_90+`).
     pub pdl_and_clusters: bool,
@@ -107,8 +107,8 @@ pub struct KernelSupport {
     pub fa4_bf16: bool,
     /// Precompiled Tensor-Core FP16 FA4 attention bundle (`sm_120`).
     pub fa4_f16: bool,
-    /// Pinned Rust SIMT (`cuda-oxide`) canonical attention artifact (`sm_120`).
-    pub oxide_simt: bool,
+    /// Multi-arch CUDA C++ canonical FP8 SIMT attention fatbins (`sm_80+`).
+    pub simt_attention: bool,
     /// Native FP8 Tensor Core compute (`sm_89+`).
     pub native_fp8: bool,
     /// Native FP4 Tensor Core compute (`sm_100`, `sm_103`, `sm_120`).
@@ -202,10 +202,10 @@ impl Arch {
         }
     }
 
-    /// Whether the Rust SIMT attention, GDN and recurrent artifacts were built for this device.
+    /// Whether the portable `sm_80+` canonical FP8 SIMT attention fatbins support this device.
     #[must_use]
     pub const fn has_simt_artifacts(self) -> bool {
-        matches!(self, Self::Sm120)
+        self.compute_capability() >= FATBIN_SM80_MIN
     }
 
     /// Whether the fused draft projection has been qualified on this device.
@@ -272,7 +272,7 @@ impl Arch {
             pdl_and_clusters: sm >= SM90_MIN,
             fa4_bf16: matches!(self, Self::Sm90 | Self::Sm100 | Self::Sm103 | Self::Sm120),
             fa4_f16: matches!(self, Self::Sm120),
-            oxide_simt: self.has_simt_artifacts(),
+            simt_attention: self.has_simt_artifacts(),
             native_fp8: matches!(
                 self,
                 Self::Sm89 | Self::Sm90 | Self::Sm100 | Self::Sm103 | Self::Sm120
@@ -324,7 +324,7 @@ impl Arch {
                 tier("pdl_and_clusters", kernels.pdl_and_clusters),
                 fa4_bf16,
                 tier("fa4_f16", kernels.fa4_f16),
-                tier("oxide_simt", kernels.oxide_simt),
+                tier("simt_attention", kernels.simt_attention),
                 tier("native_fp8", kernels.native_fp8),
                 tier("native_nvfp4", kernels.native_nvfp4),
                 roofline,
