@@ -8,7 +8,7 @@ use crate::constants::GIB;
 use crate::mlp::{Matrix, ProjectionWeight};
 use crate::nvfp4::to_bf16;
 use crate::{device::CudaDevice, strategy::LinearTiling};
-use infer_core::{Error, Result};
+use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::GROUPED_INT_TILE_ROWS;
 use infer_cuda_kernels::runtime::bf16;
 use infer_cuda_kernels::runtime::{f4e2m1fnx2, f8e4m3fn};
@@ -19,6 +19,8 @@ use infer_models::{
     convert_float_bytes, validate_float_bytes,
 };
 
+/// Host-copy limit for one weight that must be materialized on the host (gathered or GGUF views,
+/// float conversion). Contiguous tensors streamed from the file mapping are not bounded by it.
 const STAGING: u64 = 2 * 1024 * 1024 * 1024;
 /// Decoded BF16 byte budget for one NVFP4 projection falling back to host decoding.
 const NVFP4_DECODE_BUDGET: usize = GIB;
@@ -79,7 +81,18 @@ fn codes(package: &mut QuantizedPackage, source: &WeightSource) -> Result<Vec<f8
 }
 
 /// Read BF16 weights directly into `bf16` without a `BF16 -> F32 -> BF16` round-trip.
+///
+/// The result is a host copy, so even a borrowed contiguous tensor stays under [`STAGING`].
 fn bf16_vec(package: &mut QuantizedPackage, source: &WeightSource) -> Result<Vec<bf16>> {
+    if source.bytes > STAGING {
+        return Err(Error::new(
+            ErrorCode::Capacity,
+            format!(
+                "host copy of {} ({} bytes) exceeds the {STAGING}-byte host staging limit",
+                source.name, source.bytes
+            ),
+        ));
+    }
     visit_source_bytes(package, source, STAGING, |bytes| {
         validate_float_bytes(bytes, TensorDtype::BF16)?;
         Ok(bytes

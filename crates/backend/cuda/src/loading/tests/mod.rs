@@ -90,6 +90,7 @@ mod prefill_width;
 mod prompt_width_bucket;
 mod quant_reuse_model;
 mod shape_ab;
+mod staging;
 mod support;
 #[cfg(feature = "cuda")]
 mod tower;

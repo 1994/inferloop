@@ -170,7 +170,10 @@ impl SafetensorsFile {
         if header.byte_len() > budget_bytes {
             return Err(Error::new(
                 ErrorCode::Capacity,
-                "raw tensor exceeds staging budget",
+                format!(
+                    "raw tensor {name} ({} bytes) exceeds the {budget_bytes}-byte staging budget",
+                    header.byte_len()
+                ),
             ));
         }
         self.payload(header.data_offsets[0], header.byte_len())
