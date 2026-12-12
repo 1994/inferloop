@@ -169,7 +169,9 @@ pub fn node_eligible(
     let fp8 = node.states.first().is_some_and(|id| weights.fp8_kv(id));
     match weights.attention_profile {
         AttentionProfile::Canonical => false,
-        AttentionProfile::Bf16 => fp8,
+        // The BF16 profile runs the checkpoint's own KV dtype (FP8 or F32): a package without
+        // kv_cache_scheme has no FP8 scales and must not fall back to canonical attention.
+        AttentionProfile::Bf16 => true,
         AttentionProfile::Fp16 => {
             fp8 && mma_f16::supported(
                 architecture,
