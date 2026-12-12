@@ -1,99 +1,153 @@
-//! AOT FA4 prefill: GPU page gathering, architecture-specific MMA, then F32 readout.
-//! The BF16 and SM120-FP16 profiles are distinct from the canonical F32 exact attention profile.
+//! In-repo `FlashInfer` FA2 prefill: GPU page gathering, Tensor-Core MMA, then F32 readout.
+//!
+//! The BF16 and FP16 profiles are distinct from canonical F32 exact attention.
 pub mod catalog;
 pub mod f16;
-mod host;
-mod recorded;
 mod workspace;
 use super::attention_oxide::{Geometry, owners};
 use super::capture;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::{CudaDevice, device_error};
-use catalog::{DIM, HEADS, KV_HEADS, Variant};
+use catalog::Variant;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Owner, Recording};
-use infer_cuda_kernels::runtime::Function;
-use infer_cuda_kernels::runtime::{Argument, KernelLaunch};
-use std::collections::BTreeMap;
+use infer_cuda_kernels::contract::{DecodeBuffers, Foreign, KvBuffers, Recording};
+use infer_cuda_kernels::runtime::{Argument, Function, KernelLaunch, flashinfer_prefill_image};
+use std::ffi::c_void;
 use std::sync::Arc;
-pub use workspace::{Workspace, eligible};
 #[cfg(test)]
 #[cfg(feature = "cuda")]
-pub use workspace::{eligible_with_role, node_eligible};
+pub use workspace::eligible_with_role;
+pub use workspace::{Workspace, eligible, node_eligible};
 
-const PTX: &str = include_str!("../../../../cuda-kernels/kernels/fa4-attention/bridge.ptx");
-const F32_PTX: &str = include_str!("../../../../cuda-kernels/kernels/fa4-attention-f32/bridge.ptx");
 const THREADS: u32 = 256;
 const RESIDENT_BLOCKS_PER_SM: u32 = 8;
-/// Version of the F32 readout's host launch contract: the bridge parameters, their order, the
-/// gather and readout grids. A measured choice stays valid across host refactors, so bump this
-/// only when a launch of the same artifacts would run differently.
-const F32_HOST_CONTRACT: &str = "fa4-attention-f32-launch-v1";
+const CTA_TILE_Q: u32 = 64;
+const PREFILL_WARPS_Q: u32 = 4;
+const WARP_THREADS: u32 = 32;
+/// Pipeline stages per `FlashInfer` prefill launch (`prepare`, `prefill`, `finish`).
+const LAUNCH_STAGES: usize = 3;
+/// Version of the `FlashInfer` host launch contract.
+const HOST_CONTRACT: &str = "flashinfer-prefill-launch-v1";
+/// Version of the F32-cache bridge contract.
+const F32_HOST_CONTRACT: &str = "flashinfer-prefill-f32-launch-v1";
 
-/// Arithmetic of one AOT attention support instance. The draft program stays on BF16.
+/// Arithmetic of one `FlashInfer` attention support instance. The draft program stays on BF16.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arithmetic {
     Bf16,
     F16,
 }
+
+struct LaunchTriple([KernelLaunch; LAUNCH_STAGES]);
+
+impl Foreign for LaunchTriple {
+    fn enqueue(self, stream: *mut c_void) -> Result<()> {
+        for launch in self.0 {
+            launch.enqueue_on(stream)?;
+        }
+        Ok(())
+    }
+}
+
 pub struct Support {
     arithmetic: Arithmetic,
-    prepare: Arc<Function>,
+    prepare_fp8: Arc<Function>,
     prepare_f32: Option<Arc<Function>>,
+    prepare_bf16: Option<Arc<Function>>,
     finish: Arc<Function>,
-    apis: BTreeMap<Variant, Arc<host::Api>>,
-    f16_api: Option<Arc<host::Api>>,
+    prefill_d64: Arc<Function>,
+    prefill_d128: Arc<Function>,
+    prefill_d256: Arc<Function>,
     scratch: workspace::Scratch,
     stream: usize,
     grid: u32,
     capacity: usize,
     lanes: usize,
+    q_width: usize,
+    kv_width: usize,
 }
+
 fn rejected() -> Error {
     capture::error("selected MMA cannot record these operands")
 }
 
 impl Support {
+    /// Load `flashinfer-prefill.fatbin` and allocate shared Q/K/V/O staging buffers.
     pub fn load(
         device: &CudaDevice,
         capacity: usize,
         lanes: usize,
+        q_width: usize,
+        kv_width: usize,
         arithmetic: Arithmetic,
     ) -> Result<Self> {
         if capacity == 0
             || !capacity.is_multiple_of(KV_BLOCK_TOKENS)
+            || q_width == 0
+            || kv_width == 0
             || i32::try_from(capacity).is_err()
             || i32::try_from(lanes).is_err()
         {
             return Err(Error::invalid("MMA scratch dimensions"));
         }
-        if arithmetic == Arithmetic::F16 && device.profile()?.architecture != f16::ARCHITECTURE {
-            return Err(Error::invalid(
-                "FP16 target attention artifact is only validated for SM120",
-            ));
-        }
-        catalog::workspace_bytes(capacity, lanes)?;
-        let (ptx, prepare_name, finish_name) = match arithmetic {
-            Arithmetic::Bf16 => (PTX, "prepare_fa4", "finish_fa4"),
-            Arithmetic::F16 => (f16::PTX, "prepare_fa4_f16", "finish_fa4_f16"),
+        let image = flashinfer_prefill_image()
+            .ok_or_else(|| Error::unsupported("FlashInfer prefill fatbin requires tile build"))?;
+        catalog::workspace_bytes_for(capacity, lanes, q_width, kv_width)?;
+        let module = device.tile().load_image(image).map_err(device_error)?;
+        let (prepare_fp8_name, finish_name, d64_name, d128_name, d256_name) = match arithmetic {
+            Arithmetic::Bf16 => (
+                "prepare_fi_fp8_bf16",
+                "finish_fi_bf16",
+                "fi_prefill_bf16_d64",
+                "fi_prefill_bf16_d128",
+                "fi_prefill_bf16_d256",
+            ),
+            Arithmetic::F16 => (
+                "prepare_fi_fp8_f16",
+                "finish_fi_f16",
+                "fi_prefill_f16_d64",
+                "fi_prefill_f16_d128",
+                "fi_prefill_f16_d256",
+            ),
         };
-        let module = device.tile().load_ptx(ptx).map_err(device_error)?;
+        let prepare_bf16 = match arithmetic {
+            Arithmetic::Bf16 => Some(Arc::new(
+                module
+                    .function("prepare_fi_bf16_bf16")
+                    .map_err(device_error)?,
+            )),
+            Arithmetic::F16 => None,
+        };
+        let load_prefill = |name, bytes| -> Result<Arc<Function>> {
+            Ok(Arc::new(
+                module
+                    .function_with_shared_memory(name, bytes)
+                    .map_err(device_error)?,
+            ))
+        };
         let sms = device.profile()?.multiprocessors;
         Ok(Self {
             arithmetic,
-            prepare: Arc::new(module.function(prepare_name).map_err(device_error)?),
+            prepare_fp8: Arc::new(module.function(prepare_fp8_name).map_err(device_error)?),
             prepare_f32: None,
+            prepare_bf16,
             finish: Arc::new(module.function(finish_name).map_err(device_error)?),
-            apis: BTreeMap::new(),
-            f16_api: None,
-            scratch: workspace::Scratch::new(device, capacity, lanes, arithmetic)?,
+            prefill_d64: load_prefill(d64_name, catalog::SMEM_D64_BYTES)?,
+            prefill_d128: load_prefill(d128_name, catalog::SMEM_D128_BYTES)?,
+            prefill_d256: load_prefill(d256_name, catalog::SMEM_D256_BYTES)?,
+            scratch: workspace::Scratch::new(
+                device, capacity, lanes, q_width, kv_width, arithmetic,
+            )?,
             stream: device.tile().stream_id(),
             grid: sms.saturating_mul(RESIDENT_BLOCKS_PER_SM).max(1),
             capacity,
             lanes,
+            q_width,
+            kv_width,
         })
     }
+
     pub fn prepare_float_cache(&mut self, device: &CudaDevice) -> Result<()> {
         if self.arithmetic != Arithmetic::Bf16 {
             return Err(Error::invalid(
@@ -101,53 +155,49 @@ impl Support {
             ));
         }
         if self.prepare_f32.is_none() {
-            let module = device.tile().load_ptx(F32_PTX).map_err(device_error)?;
+            let image = flashinfer_prefill_image().ok_or_else(|| {
+                Error::unsupported("FlashInfer prefill fatbin requires tile build")
+            })?;
+            let module = device.tile().load_image(image).map_err(device_error)?;
             self.prepare_f32 = Some(Arc::new(
-                module.function("prepare_fa4_f32").map_err(device_error)?,
+                module
+                    .function("prepare_fi_f32_bf16")
+                    .map_err(device_error)?,
             ));
         }
         Ok(())
     }
-    pub fn prepare_variant(&mut self, device: &CudaDevice, variant: Variant) -> Result<()> {
-        let ordinal = i32::try_from(device.ordinal()).map_err(device_error)?;
-        if self.arithmetic == Arithmetic::F16 {
-            if variant != Variant::Sm120 || device.profile()?.architecture != f16::ARCHITECTURE {
-                return Err(Error::invalid(
-                    "FP16 attention variant architecture mismatch",
-                ));
-            }
-            self.f16_api = Some(host::Api::load_artifact(f16::VARIANT, f16::SO, ordinal)?);
-            return Ok(());
-        }
+
+    pub fn prepare_variant(device: &CudaDevice, variant: Variant) -> Result<()> {
         if !Variant::candidates(&device.profile()?.architecture).contains(&variant) {
             return Err(Error::invalid("MMA variant architecture mismatch"));
         }
-        self.apis
-            .insert(variant, host::Api::load(variant, ordinal)?);
         Ok(())
     }
+
     fn operands_valid(
         &self,
         b: &DecodeBuffers<'_>,
         (heads, kv_heads, dim, lanes, capacity): Geometry,
         window: i32,
     ) -> bool {
-        catalog::geometry(
-            heads,
-            kv_heads,
-            dim,
-            lanes,
-            usize::try_from(window).unwrap_or(usize::MAX),
-        ) && lanes <= self.lanes
-            // The staging holds every position a sequence reaches: its capacity, or a paged
-            // pool's physical rows when they are fewer. The bridge clamps to those rows.
-            && b.cache.rows().is_some_and(|rows| capacity.min(rows) == self.capacity)
-            && b.query.len() == lanes * HEADS * DIM
-            && (b.cache.groups, b.cache.dim) == (KV_HEADS, DIM)
-            && b.output.len() == lanes * HEADS * DIM
+        let Ok(win) = usize::try_from(window) else {
+            return false;
+        };
+        catalog::geometry(heads, kv_heads, dim, lanes, win)
+            && lanes <= self.lanes
+            && heads * dim <= self.q_width
+            && kv_heads * dim <= self.kv_width
+            && b.cache
+                .rows()
+                .is_some_and(|rows| capacity.min(rows) == self.capacity)
+            && b.query.len() == lanes * heads * dim
+            && (b.cache.groups, b.cache.dim) == (kv_heads, dim)
+            && b.output.len() == lanes * heads * dim
             && b.metadata.len() >= catalog::METADATA_FIELDS
             && b.table.len() >= capacity / KV_BLOCK_TOKENS
     }
+
     #[must_use]
     pub fn accepts(&self, b: &DecodeBuffers<'_>, shape: Geometry, window: i32) -> bool {
         let scales = b.cache.scales;
@@ -156,22 +206,98 @@ impl Support {
             (Arithmetic::Bf16, KvBuffers::F32 { .. }) => {
                 self.prepare_f32.is_some() && scales.iter().all(|v| v.to_bits() == 1.0f32.to_bits())
             }
-            // The bridges stage FP8 or F32 caches; a half-precision cache takes the cuTile path.
-            (Arithmetic::F16, KvBuffers::F32 { .. })
-            | (_, KvBuffers::F16 { .. } | KvBuffers::Bf16 { .. }) => false,
+            (Arithmetic::Bf16, KvBuffers::Bf16 { .. }) => {
+                self.prepare_bf16.is_some()
+                    && scales.iter().all(|v| v.to_bits() == 1.0f32.to_bits())
+            }
+            (Arithmetic::F16, KvBuffers::F32 { .. } | KvBuffers::Bf16 { .. })
+            | (_, KvBuffers::F16 { .. }) => false,
         };
         bridge
             && scales.iter().all(|v| v.is_finite() && *v > 0.0)
             && self.operands_valid(b, shape, window)
     }
-    /// Record conversion, the variant's AOT attention and readout over `b`; the graph keeps
-    /// every owned buffer, the scratch, both modules and the AOT library alive.
-    /// # Errors
-    /// Rejects operands [`Self::accepts`] refuses or an unprepared variant, or returns a capture
-    /// failure.
+
+    fn prefill_kernel(&self, dim: usize) -> Result<(&Arc<Function>, u32)> {
+        let smem = catalog::shared_memory_bytes(dim)
+            .ok_or_else(|| capture::error("unsupported head dim"))?;
+        let kernel = match dim {
+            catalog::HEAD_DIM_64 => &self.prefill_d64,
+            catalog::HEAD_DIM_128 => &self.prefill_d128,
+            catalog::HEAD_DIM_256 => &self.prefill_d256,
+            _ => return Err(capture::error("unsupported head dim")),
+        };
+        Ok((kernel, smem))
+    }
+
     #[expect(
         unsafe_code,
-        reason = "checked operand addresses and the program's scratch are marshalled into the embedded bridges; the graph keeps every owner"
+        reason = "Checked operand extents and scratch buffers match the fatbin entry-point ABIs"
+    )]
+    fn build_prepare_launch(
+        &self,
+        b: &DecodeBuffers<'_>,
+        (heads, kv_heads, dim, lanes, _capacity): Geometry,
+        rows: usize,
+        [q_ptr, k_ptr, v_ptr, _, used_ptr]: [u64; catalog::OPERANDS],
+    ) -> Result<KernelLaunch> {
+        let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
+        let [keys, values] = b.cache.buffers.addresses();
+        let [key_scale, value_scale] = b.cache.scales;
+        let (prepare_fn, has_scales) = match (self.arithmetic, b.cache.buffers) {
+            (_, KvBuffers::Fp8 { .. }) => (&self.prepare_fp8, true),
+            (Arithmetic::Bf16, KvBuffers::F32 { .. }) => (
+                self.prepare_f32
+                    .as_ref()
+                    .ok_or_else(|| capture::error("F32 cache preparation missing"))?,
+                false,
+            ),
+            (Arithmetic::Bf16, KvBuffers::Bf16 { .. }) => (
+                self.prepare_bf16
+                    .as_ref()
+                    .ok_or_else(|| capture::error("BF16 cache preparation missing"))?,
+                false,
+            ),
+            _ => return Err(rejected()),
+        };
+        let mut args = vec![
+            Argument::buffer(b.query),
+            Argument::Address(keys),
+            Argument::Address(values),
+            Argument::buffer(b.metadata),
+            Argument::buffer(b.table),
+            Argument::Address(q_ptr),
+            Argument::Address(k_ptr),
+            Argument::Address(v_ptr),
+            Argument::Address(used_ptr),
+            Argument::U32(u32_of(rows)?),
+            Argument::U32(u32_of(lanes)?),
+            Argument::U32(u32_of(heads)?),
+            Argument::U32(u32_of(kv_heads)?),
+            Argument::U32(u32_of(dim)?),
+        ];
+        if has_scales {
+            args.push(Argument::F32(key_scale));
+            args.push(Argument::F32(value_scale));
+        }
+        // SAFETY: `prepare_fi_*` arguments match `flashinfer_prefill.cu` parameter order and extents.
+        Ok(unsafe {
+            KernelLaunch::new(
+                Arc::clone(prepare_fn),
+                self.stream,
+                self.grid,
+                THREADS,
+                args,
+            )
+        })
+    }
+
+    /// Record gather, `FlashInfer` FA2 prefill, and F32 readout into `recording`.
+    /// # Errors
+    /// Rejects operands [`Self::accepts`] refuses or returns a capture failure.
+    #[expect(
+        unsafe_code,
+        reason = "Checked operand extents and scratch buffers match the fatbin entry-point ABIs"
     )]
     pub fn record(
         &self,
@@ -179,81 +305,62 @@ impl Support {
         b: DecodeBuffers<'_>,
         shape: Geometry,
         window: i32,
-        variant: Variant,
+        _variant: Variant,
     ) -> Result<()> {
-        let (_, _, _, lanes, _) = shape;
-        let capacity = self.capacity;
+        let (heads, kv_heads, dim, lanes, capacity) = shape;
         if !self.accepts(&b, shape, window) {
             return Err(rejected());
         }
         let rows = b.cache.rows().ok_or_else(rejected)?;
-        let api = match self.arithmetic {
-            Arithmetic::Bf16 => self
-                .apis
-                .get(&variant)
-                .ok_or_else(|| capture::error("MMA variant not prepared before capture"))?,
-            Arithmetic::F16 => self
-                .f16_api
-                .as_ref()
-                .ok_or_else(|| capture::error("FP16 MMA artifact not prepared before capture"))?,
-        };
         let pointers = self.scratch.pointers();
-        let [
-            q_pointer,
-            k_pointer,
-            v_pointer,
-            o_pointer,
-            used_q_pointer,
-            _,
-        ] = pointers;
-        let prepare_function = match (self.arithmetic, b.cache.buffers) {
-            (Arithmetic::Bf16, KvBuffers::F32 { .. }) => self
-                .prepare_f32
-                .as_ref()
-                .ok_or_else(|| capture::error("F32 cache preparation missing"))?,
-            _ => &self.prepare,
-        };
-        let [keys, values] = b.cache.buffers.addresses();
-        let [key_scale, value_scale] = b.cache.scales;
+        let [q_ptr, k_ptr, v_ptr, o_ptr, used_ptr] = pointers;
         let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
-        // SAFETY: the bridge's parameters in order. `accepts` checked every operand extent and the
-        // scratch was sized for this capacity and lane count; the graph keeps both alive. Physical
-        // rows, not logical capacity, are the bridge's head stride; lengths bound it.
-        let prepare = unsafe {
+        let i32_of = |value: usize| i32::try_from(value).map_err(capture::error);
+        let prepare = self.build_prepare_launch(&b, shape, rows, pointers)?;
+        let (prefill_fn, smem_bytes) = self.prefill_kernel(dim)?;
+        let group_size = u32_of(heads / kv_heads)?;
+        let prefill_grid_x = u32_of(lanes)?
+            .saturating_mul(group_size)
+            .div_ceil(CTA_TILE_Q);
+        let window_left = if window > 0 { window - 1 } else { -1 };
+        let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(capture::error)?).sqrt();
+        // SAFETY: `fi_prefill_*` arguments match `flashinfer_prefill.cu` parameter order and extents.
+        let prefill = unsafe {
             KernelLaunch::new(
-                Arc::clone(prepare_function),
+                Arc::clone(prefill_fn),
                 self.stream,
-                self.grid,
-                THREADS,
+                1,
+                1,
                 vec![
-                    Argument::buffer(b.query),
-                    Argument::Address(keys),
-                    Argument::Address(values),
-                    Argument::buffer(b.metadata),
-                    Argument::buffer(b.table),
-                    Argument::Address(q_pointer),
-                    Argument::Address(k_pointer),
-                    Argument::Address(v_pointer),
-                    Argument::Address(used_q_pointer),
-                    Argument::U32(u32_of(rows)?),
-                    Argument::U32(u32_of(lanes)?),
-                    Argument::F32(key_scale),
-                    Argument::F32(value_scale),
+                    Argument::Address(q_ptr),
+                    Argument::Address(k_ptr),
+                    Argument::Address(v_ptr),
+                    Argument::Address(o_ptr),
+                    Argument::Address(used_ptr),
+                    Argument::I32(i32_of(heads)?),
+                    Argument::I32(i32_of(kv_heads)?),
+                    Argument::I32(window_left),
+                    Argument::F32(sm_scale),
                 ],
             )
-        };
-        // SAFETY: the readout's parameters in order, over the same checked output and metadata.
+        }
+        .with_grid_3d((prefill_grid_x.max(1), 1, u32_of(kv_heads)?))
+        .with_threads_3d((WARP_THREADS, PREFILL_WARPS_Q, 1))
+        .with_shared_mem(smem_bytes);
+        // SAFETY: `finish_fi_*` arguments match `flashinfer_prefill.cu` parameter order and extents.
         let finish = unsafe {
             KernelLaunch::new(
                 Arc::clone(&self.finish),
                 self.stream,
-                u32_of((lanes * HEADS * DIM).div_ceil(THREADS as usize))?,
+                u32_of((lanes * heads * dim).div_ceil(THREADS as usize))?,
                 THREADS,
                 vec![
-                    Argument::Address(o_pointer),
+                    Argument::Address(o_ptr),
                     Argument::buffer(b.output),
                     Argument::buffer(b.metadata),
                     Argument::U32(u32_of(lanes)?),
+                    Argument::U32(u32_of(heads)?),
+                    Argument::U32(u32_of(dim)?),
                 ],
             )
         };
@@ -265,56 +372,39 @@ impl Support {
                 variant = f16::VARIANT,
                 lanes,
                 capacity,
-                "MMA F16 attention recorded"
+                heads,
+                kv_heads,
+                dim,
+                window,
+                "FlashInfer F16 prefill recorded"
             );
         }
         let mut keep = owners(&b);
         keep.extend(self.scratch.owners());
-        keep.extend([prepare.owner(), finish.owner(), Arc::clone(api) as Owner]);
+        keep.extend([prepare.owner(), prefill.owner(), finish.owner()]);
         recording
-            .foreign(
-                recorded::Recorded {
-                    prepare,
-                    finish,
-                    api: Arc::clone(api),
-                    pointers,
-                    lanes,
-                    capacity,
-                },
-                keep,
-            )
+            .foreign(LaunchTriple([prepare, prefill, finish]), keep)
             .map_err(capture::error)
     }
 }
+
+#[must_use]
 pub fn artifact_identity() -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(PTX);
-    hash.update(include_bytes!(
-        "../../../../cuda-kernels/kernels/fa4-attention/bridge.cu"
-    ));
-    hash.update(include_bytes!(
-        "../../../../cuda-kernels/kernels/fa4-attention/manifest.json"
-    ));
+    hash.update(flashinfer_prefill_image().unwrap_or(b"aot-unavailable"));
     hash.update(catalog::PROFILE);
-    for arch in ["sm_90", "sm_100", "sm_103", "sm_120"] {
-        for variant in Variant::candidates(arch) {
-            hash.update(variant.bytes());
-        }
-    }
+    hash.update(HOST_CONTRACT);
+    hash.update(format!("{THREADS}:{RESIDENT_BLOCKS_PER_SM}"));
     lower_hex(&hash.finalize())
 }
 
+#[must_use]
 pub fn f32_artifact_identity() -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(artifact_identity());
-    hash.update(F32_PTX);
     hash.update(F32_HOST_CONTRACT);
-    hash.update(format!("{THREADS}:{RESIDENT_BLOCKS_PER_SM}"));
-    hash.update(include_bytes!(
-        "../../../../cuda-kernels/kernels/fa4-attention-f32/bridge.cu"
-    ));
     lower_hex(&hash.finalize())
 }
 

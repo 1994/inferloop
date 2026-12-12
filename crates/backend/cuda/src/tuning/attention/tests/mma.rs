@@ -63,22 +63,22 @@ fn entry() -> Entry {
         profile: catalog::PROFILE.into(),
         baseline: Choice::Simt,
         selected: Choice::Mma {
-            variant: Variant::Sm100,
+            variant: Variant::FlashInfer,
         },
-        trials: vec![trial(Variant::Sm100), trial(Variant::Sm100Pair)],
+        trials: vec![trial(Variant::FlashInfer)],
     }
 }
 #[test]
 fn bf16_profile_has_its_own_tuning_identity() {
-    // The BF16 FA4 choice reuses its independent schema/table section, never the canonical
+    // The BF16 FlashInfer choice uses its independent schema/table section, never the canonical
     // FP8-KV cache. A canonical entry therefore cannot satisfy this profile.
     assert_ne!(SCHEMA, ATTENTION_SCHEMA);
-    assert!(SCHEMA.contains("fa4-bf16"));
+    assert!(SCHEMA.contains("flashinfer-bf16"));
     assert!(ATTENTION_SCHEMA.contains("prefill-fp8-kv"));
-    assert!(catalog::PROFILE.contains("fa4-bf16-qkv"));
+    assert!(catalog::PROFILE.contains("flashinfer-bf16-qkv"));
     // FP16 has its own schema and artifact identity; a BF16 entry can never satisfy it.
     assert_ne!(f16::SCHEMA, SCHEMA);
-    assert!(f16::SCHEMA.contains("fa4-f16"));
+    assert!(f16::SCHEMA.contains("flashinfer-f16"));
     assert_ne!(f16::artifact_identity(), attention_mma::artifact_identity());
     let mut entry = entry();
     entry.key.schema = ATTENTION_SCHEMA.into();
@@ -92,7 +92,7 @@ fn cluster_selection_requires_complete_independent_profile_evidence() {
     e.trials.pop();
     assert!(!e.valid());
     let mut e = entry();
-    e.trials[1].variant = Variant::Sm103Pair;
+    e.architecture = "sm_70".into();
     assert!(!e.valid());
     let mut e = entry();
     e.trials[0].reverse.pop();
@@ -112,9 +112,7 @@ fn fast_long_case_cannot_hide_a_short_regression() {
     let mut e = entry();
     e.trials[0].forward[0].cold.candidate_ms.fill(1.2);
     assert!(!e.valid());
-    e.selected = Choice::Mma {
-        variant: Variant::Sm100Pair,
-    };
+    e.selected = Choice::Simt;
     assert!(e.valid());
 }
 

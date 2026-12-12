@@ -63,7 +63,7 @@ fn verification_groups_exactly_three_lanes_with_shared_operands() {
 #[test]
 fn a_selected_prefill_kernel_records_only_when_it_fits_the_pool() {
     let mma = Choice::Mma {
-        variant: Variant::Sm120,
+        variant: Variant::FlashInfer,
     };
     for kernel in [mma, Choice::MmaF16] {
         assert_eq!(prefill(kernel, true, true), Lowering::Mma);

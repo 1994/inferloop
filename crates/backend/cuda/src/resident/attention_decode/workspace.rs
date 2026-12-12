@@ -18,10 +18,10 @@ use crate::tuning::attention::vector::select as vector_select;
 use crate::tuning::attention::vector_combined::select as vector_combined_select;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
-    Attention, DecodeBuffers, DecodePlan, Partials as ContractPartials, Recording, SplitDecodePlan,
-    VerifyDecodeBuffers,
+    Arch, Attention, DecodeBuffers, DecodePlan, Partials as ContractPartials, QSA_MAX_SPLITS,
+    Recording, SparseQsaScratch, SplitDecodePlan, VerifyDecodeBuffers,
 };
-use infer_cuda_kernels::runtime::Allocation;
+use infer_cuda_kernels::runtime::{Allocation, bf16, flashinfer_qsa_image};
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -57,43 +57,141 @@ struct Partials {
     sums: Allocation<f32>,
 }
 
+/// Scratch for `FlashInfer` Tensor-Core QSA when `head_dim == 256` on `SM80+`.
+struct SparseQsaAlloc {
+    q_bf16: Allocation<bf16>,
+    indices: Allocation<i32>,
+    token_to_req: Allocation<i32>,
+    partial_out: Allocation<f32>,
+    partial_lse: Allocation<f32>,
+    topk_tokens: usize,
+    max_splits: usize,
+    query_heads: usize,
+}
+
+impl SparseQsaAlloc {
+    fn new(
+        device: &CudaDevice,
+        rows: usize,
+        query_heads: usize,
+        topk_tokens: usize,
+    ) -> Result<Self> {
+        let runtime = device.runtime();
+        let head_dim = catalog::HEAD_DIM_256;
+        let max_splits = QSA_MAX_SPLITS;
+        let q_elems = rows
+            .checked_mul(query_heads)
+            .and_then(|n| n.checked_mul(head_dim))
+            .ok_or_else(|| infer_core::Error::invalid("QSA Q scratch overflow"))?;
+        let idx_elems = rows
+            .checked_mul(topk_tokens + 1)
+            .ok_or_else(|| infer_core::Error::invalid("QSA indices scratch overflow"))?;
+        let partial_heads = max_splits
+            .checked_mul(rows)
+            .and_then(|n| n.checked_mul(query_heads))
+            .ok_or_else(|| infer_core::Error::invalid("QSA partial LSE scratch overflow"))?;
+        let partial_elems = partial_heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| infer_core::Error::invalid("QSA partial out scratch overflow"))?;
+        Ok(Self {
+            q_bf16: runtime.zeros(q_elems)?,
+            indices: runtime.zeros(idx_elems)?,
+            token_to_req: runtime.zeros(rows)?,
+            partial_out: runtime.zeros(partial_elems)?,
+            partial_lse: runtime.zeros(partial_heads)?,
+            topk_tokens,
+            max_splits,
+            query_heads,
+        })
+    }
+
+    fn as_buffers(&self) -> Result<SparseQsaScratch<'_>> {
+        Ok(SparseQsaScratch {
+            q_bf16: buffer(&self.q_bf16)?,
+            indices: buffer(&self.indices)?,
+            token_to_req: buffer(&self.token_to_req)?,
+            partial_out: buffer(&self.partial_out)?,
+            partial_lse: buffer(&self.partial_lse)?,
+            topk_tokens: self.topk_tokens,
+            max_splits: self.max_splits,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SparseSpec {
+    top_blocks: usize,
+    qsa_query_heads: usize,
+    qsa_topk_tokens: usize,
+}
+
 /// Scratch for block-pooled sparse indexed attention (`selected_blocks` and `selected_counts`).
 struct SparseScratch {
     selected_blocks: Allocation<i32>,
     selected_counts: Allocation<i32>,
     rows: usize,
     top_blocks: usize,
+    qsa: Option<SparseQsaAlloc>,
 }
 
 impl SparseScratch {
-    fn new(device: &CudaDevice, rows: usize, top_blocks: usize) -> Result<Self> {
+    fn new(device: &CudaDevice, rows: usize, spec: SparseSpec) -> Result<Self> {
         let runtime = device.runtime();
         let total = rows
-            .checked_mul(top_blocks)
+            .checked_mul(spec.top_blocks)
             .ok_or_else(|| infer_core::Error::invalid("sparse attention scratch overflow"))?;
+        let qsa_enabled = spec.qsa_query_heads > 0
+            && flashinfer_qsa_image().is_some()
+            && Arch::from_sm_name(&device.profile()?.architecture)
+                .is_some_and(|arch| arch.hardware_support().kernels.flashinfer_qsa);
+        let qsa = if qsa_enabled {
+            Some(SparseQsaAlloc::new(
+                device,
+                rows,
+                spec.qsa_query_heads,
+                spec.qsa_topk_tokens,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             selected_blocks: runtime.zeros(total)?,
             selected_counts: runtime.zeros(rows)?,
             rows,
-            top_blocks,
+            top_blocks: spec.top_blocks,
+            qsa,
         })
     }
 }
 
-/// Largest `top_blocks` across all sparse attention nodes in `graph`, or `None` if none exist.
-fn max_sparse_top_blocks(graph: &DataflowGraph) -> Option<usize> {
-    graph
-        .nodes
-        .iter()
-        .filter_map(|node| match node.op {
-            TensorOp::Attention {
-                sparse: Some(sparse),
-                ..
-            } => Some(sparse.budget / sparse.compress_ratio.max(1)),
-            _ => None,
-        })
-        .max()
-        .filter(|&top| top > 0)
+/// Peak sparse attention scratch dimensions across `graph`, or `None` if none exist.
+fn max_sparse_spec(graph: &DataflowGraph) -> Option<SparseSpec> {
+    let mut top_blocks = 0usize;
+    let mut qsa_query_heads = 0usize;
+    let mut qsa_topk_tokens = 0usize;
+    for node in &graph.nodes {
+        let TensorOp::Attention {
+            query_heads,
+            head_dim,
+            sparse: Some(sparse),
+            ..
+        } = node.op
+        else {
+            continue;
+        };
+        let compress = sparse.compress_ratio.max(1);
+        let node_top = sparse.budget / compress;
+        top_blocks = top_blocks.max(node_top);
+        if head_dim == catalog::HEAD_DIM_256 && node_top > 0 {
+            qsa_query_heads = qsa_query_heads.max(query_heads);
+            qsa_topk_tokens = qsa_topk_tokens.max(node_top * compress + compress);
+        }
+    }
+    (top_blocks > 0).then_some(SparseSpec {
+        top_blocks,
+        qsa_query_heads,
+        qsa_topk_tokens,
+    })
 }
 
 pub struct Workspace {
@@ -177,8 +275,8 @@ impl Workspace {
             };
             buffers.insert((query_heads, head_dim), entry);
         }
-        let sparse = max_sparse_top_blocks(graph)
-            .map(|top_blocks| SparseScratch::new(device, 1, top_blocks))
+        let sparse = max_sparse_spec(graph)
+            .map(|spec| SparseScratch::new(device, 1, spec))
             .transpose()?;
         Ok(Self {
             #[cfg(test)]
@@ -209,27 +307,37 @@ impl Workspace {
         graph: &DataflowGraph,
         rows: usize,
     ) -> Result<()> {
-        let Some(top_blocks) = max_sparse_top_blocks(graph) else {
+        let Some(spec) = max_sparse_spec(graph) else {
             return Ok(());
         };
         let rows = rows.max(1);
+        let qsa_ok = |s: &SparseScratch| {
+            spec.qsa_query_heads == 0
+                || s.qsa.as_ref().is_none_or(|q| {
+                    q.query_heads >= spec.qsa_query_heads && q.topk_tokens >= spec.qsa_topk_tokens
+                })
+        };
         if self
             .sparse
             .as_ref()
-            .is_some_and(|s| s.rows >= rows && s.top_blocks >= top_blocks)
+            .is_some_and(|s| s.rows >= rows && s.top_blocks >= spec.top_blocks && qsa_ok(s))
         {
             return Ok(());
         }
-        self.sparse = Some(SparseScratch::new(device, rows, top_blocks)?);
+        self.sparse = Some(SparseScratch::new(device, rows, spec)?);
         Ok(())
     }
 
-    /// Borrow sparse attention block-selection scratch for `rows` rows and `top_blocks` entries.
+    /// Borrow sparse attention block-selection and optional `FlashInfer` QSA scratch.
     pub(in crate::resident) fn sparse_scratch(
         &self,
         rows: usize,
         top_blocks: usize,
-    ) -> Result<(&Allocation<i32>, &Allocation<i32>)> {
+    ) -> Result<(
+        &Allocation<i32>,
+        &Allocation<i32>,
+        Option<SparseQsaScratch<'_>>,
+    )> {
         let scratch = self
             .sparse
             .as_ref()
@@ -237,7 +345,12 @@ impl Workspace {
         if scratch.rows < rows || scratch.top_blocks < top_blocks {
             return Err(error("sparse attention scratch smaller than capture"));
         }
-        Ok((&scratch.selected_blocks, &scratch.selected_counts))
+        let qsa = scratch
+            .qsa
+            .as_ref()
+            .map(SparseQsaAlloc::as_buffers)
+            .transpose()?;
+        Ok((&scratch.selected_blocks, &scratch.selected_counts, qsa))
     }
 
     pub(crate) fn prepare_mma(
@@ -297,10 +410,11 @@ impl Workspace {
             )
             .and_then(|workspace| {
                 workspace
-                    .map(|mut workspace| {
-                        workspace
-                            .support
-                            .prepare_variant(device, catalog::Variant::Sm120)?;
+                    .map(|workspace| {
+                        attention_mma::Support::prepare_variant(
+                            device,
+                            catalog::Variant::FlashInfer,
+                        )?;
                         Ok(workspace)
                     })
                     .transpose()
@@ -462,7 +576,7 @@ impl Workspace {
     }
 
     fn prepare_mma_modules(&mut self, device: &CudaDevice) {
-        if let Some(mma) = self.mma.as_mut() {
+        if self.mma.is_some() {
             let variants = self
                 .prefill
                 .values()
@@ -475,7 +589,7 @@ impl Workspace {
                 })
                 .collect::<BTreeSet<_>>();
             for variant in variants {
-                if let Err(error) = mma.support.prepare_variant(device, variant) {
+                if let Err(error) = attention_mma::Support::prepare_variant(device, variant) {
                     tracing::warn!(target:"infer::tuning",%error,?variant,"MMA launch module unavailable: canonical fallback");
                     for choice in self.prefill.values_mut() {
                         if *choice == (Choice::Mma { variant }) {
@@ -601,7 +715,10 @@ impl Workspace {
     ) -> Option<(&mut attention_mma::Support, catalog::Variant)> {
         match *self.prefill_choice(output, lanes)? {
             Choice::Mma { variant } => Some((&mut self.mma.as_mut()?.support, variant)),
-            Choice::MmaF16 => Some((&mut self.mma_f16.as_mut()?.support, catalog::Variant::Sm120)),
+            Choice::MmaF16 => Some((
+                &mut self.mma_f16.as_mut()?.support,
+                catalog::Variant::FlashInfer,
+            )),
             _ => None,
         }
     }

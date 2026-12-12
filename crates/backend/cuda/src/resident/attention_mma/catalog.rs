@@ -1,83 +1,56 @@
-//! FA4 numerical profile and hardware candidates, separate from canonical F32 attention.
+//! `FlashInfer` FA2 Tensor-Core prefill numerical profile and hardware candidates.
+use crate::resident::ProgramWeights;
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::Arch;
+use infer_cuda_kernels::runtime::bf16;
+use infer_ir::{DataflowGraph, TensorOp};
 use serde::{Deserialize, Serialize};
+use std::mem::size_of;
 
+#[cfg(test)]
 pub const HEADS: usize = 24;
+#[cfg(test)]
 pub const KV_HEADS: usize = 4;
+#[cfg(test)]
 pub const DIM: usize = 256;
+pub const HEAD_DIM_64: usize = 64;
+pub const HEAD_DIM_128: usize = 128;
+pub const HEAD_DIM_256: usize = 256;
 pub const LANE_MULTIPLE: usize = 64;
-pub const OPERANDS: usize = 6;
+pub const OPERANDS: usize = 5;
 pub const METADATA_FIELDS: usize = 3;
-const BF16_PAIR_BYTES: usize = 4;
-pub const PROFILE: &str = "fa4-bf16-qkv:f32-acc:bf16-output:gpu-seqlen-v1";
+/// Exact `PrefillTraits::SharedStorage` sizes verified in `flashinfer_prefill.cu`.
+pub const SMEM_D64_BYTES: u32 = 16_384;
+pub const SMEM_D128_BYTES: u32 = 32_768;
+pub const SMEM_D256_BYTES: u32 = 65_536;
+pub const PROFILE: &str = "flashinfer-bf16-qkv:f32-acc:bf16-output:gpu-seqlen-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Variant {
-    Sm120,
-    Hopper,
-    Sm100,
-    Sm100Pair,
-    Sm103,
-    Sm103Pair,
+    FlashInfer,
 }
+
 impl Variant {
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Sm120 => "sm120",
-            Self::Hopper => "sm90a",
-            Self::Sm100 => "sm100a-1cta",
-            Self::Sm100Pair => "sm100a-2cta",
-            Self::Sm103 => "sm103a-1cta",
-            Self::Sm103Pair => "sm103a-2cta",
+            Self::FlashInfer => "flashinfer",
         }
     }
-    #[cfg(test)]
-    pub const fn cluster(self) -> usize {
-        match self {
-            Self::Sm100Pair | Self::Sm103Pair => 2,
-            _ => 1,
-        }
-    }
+
+    #[must_use]
     pub fn candidates(architecture: &str) -> &'static [Self] {
-        match architecture {
-            "sm_120" => &[Self::Sm120],
-            "sm_90" => &[Self::Hopper],
-            "sm_100" => &[Self::Sm100, Self::Sm100Pair],
-            "sm_103" => &[Self::Sm103, Self::Sm103Pair],
-            _ => &[],
-        }
-    }
-    pub const fn bytes(self) -> &'static [u8] {
-        match self {
-            Self::Sm120 => {
-                include_bytes!("../../../../cuda-kernels/kernels/fa4-attention/sm120/attention.so")
-            }
-            Self::Hopper => {
-                include_bytes!("../../../../cuda-kernels/kernels/fa4-attention/sm90a/attention.so")
-            }
-            Self::Sm100 => {
-                include_bytes!(
-                    "../../../../cuda-kernels/kernels/fa4-attention/sm100a-1cta/attention.so"
-                )
-            }
-            Self::Sm100Pair => {
-                include_bytes!(
-                    "../../../../cuda-kernels/kernels/fa4-attention/sm100a-2cta/attention.so"
-                )
-            }
-            Self::Sm103 => {
-                include_bytes!(
-                    "../../../../cuda-kernels/kernels/fa4-attention/sm103a-1cta/attention.so"
-                )
-            }
-            Self::Sm103Pair => {
-                include_bytes!(
-                    "../../../../cuda-kernels/kernels/fa4-attention/sm103a-2cta/attention.so"
-                )
-            }
+        if Arch::from_sm_name(architecture)
+            .is_some_and(|arch| arch.hardware_support().kernels.flashinfer_prefill)
+        {
+            &[Self::FlashInfer]
+        } else {
+            &[]
         }
     }
 }
+
+#[must_use]
 pub fn supported(
     architecture: &str,
     heads: usize,
@@ -86,28 +59,85 @@ pub fn supported(
     lanes: usize,
     window: usize,
 ) -> bool {
-    cfg!(all(target_os = "linux", target_arch = "x86_64"))
+    cfg!(target_os = "linux")
         && !Variant::candidates(architecture).is_empty()
         && geometry(heads, kv_heads, dim, lanes, window)
 }
+
+#[must_use]
 pub fn geometry(heads: usize, kv_heads: usize, dim: usize, lanes: usize, window: usize) -> bool {
-    (heads, kv_heads, dim) == (HEADS, KV_HEADS, DIM)
+    heads > 0
+        && kv_heads > 0
+        && heads.is_multiple_of(kv_heads)
+        && matches!(dim, HEAD_DIM_64 | HEAD_DIM_128 | HEAD_DIM_256)
         && lanes > 0
         && lanes.is_multiple_of(LANE_MULTIPLE)
         && i32::try_from(lanes).is_ok()
+        && i32::try_from(window).is_ok()
         && lanes
-            .checked_mul(HEADS)
-            .and_then(|n| n.checked_mul(DIM))
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(dim))
             .is_some()
-        && window == 0
 }
-/// One Q/O pair and one K/V pair per program, shared across its attention layers.
+
+/// Shared memory bytes required by `fi_prefill_*_d{64,128,256}`.
+#[must_use]
+pub const fn shared_memory_bytes(dim: usize) -> Option<u32> {
+    match dim {
+        HEAD_DIM_64 => Some(SMEM_D64_BYTES),
+        HEAD_DIM_128 => Some(SMEM_D128_BYTES),
+        HEAD_DIM_256 => Some(SMEM_D256_BYTES),
+        _ => None,
+    }
+}
+
+/// One 16-bit Q/O pair and one 16-bit K/V pair per program, shared across its attention layers.
+#[cfg(test)]
 pub fn workspace_bytes(capacity: usize, lanes: usize) -> Result<usize> {
+    workspace_bytes_for(capacity, lanes, HEADS * DIM, KV_HEADS * DIM)
+}
+
+/// Sized scratch bytes for arbitrary `q_width = heads * dim` and `kv_width = kv_heads * dim`.
+pub fn workspace_bytes_for(
+    capacity: usize,
+    lanes: usize,
+    q_width: usize,
+    kv_width: usize,
+) -> Result<usize> {
+    let pair_bytes = 2usize * size_of::<bf16>();
     capacity
-        .checked_mul(KV_HEADS)
-        .and_then(|n| n.checked_mul(DIM))
-        .and_then(|n| n.checked_add(lanes.checked_mul(HEADS)?.checked_mul(DIM)?))
-        .and_then(|n| n.checked_mul(BF16_PAIR_BYTES))
+        .checked_mul(kv_width)
+        .and_then(|n| n.checked_add(lanes.checked_mul(q_width)?))
+        .and_then(|n| n.checked_mul(pair_bytes))
         .and_then(|n| n.checked_add(2 * size_of::<i32>()))
         .ok_or_else(|| Error::invalid("MMA attention workspace size overflow"))
+}
+
+/// Maximum `(query_heads * dim, kv_heads * dim)` across eligible dense attention nodes in `graph`.
+#[must_use]
+pub fn max_eligible_widths(
+    architecture: &str,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    draft: bool,
+    lanes: usize,
+) -> Option<(usize, usize)> {
+    let mut max_q = 0usize;
+    let mut max_kv = 0usize;
+    for node in &graph.nodes {
+        if !super::node_eligible(architecture, node, weights, draft, lanes) {
+            continue;
+        }
+        if let TensorOp::Attention {
+            query_heads,
+            kv_heads,
+            head_dim,
+            ..
+        } = node.op
+        {
+            max_q = max_q.max(query_heads * head_dim);
+            max_kv = max_kv.max(kv_heads * head_dim);
+        }
+    }
+    (max_q > 0 && max_kv > 0).then_some((max_q, max_kv))
 }

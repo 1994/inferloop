@@ -84,9 +84,9 @@ pub struct TensorRates {
 
 /// Kernel family support matrix for one CUDA compute capability.
 ///
-/// Centralizes what every kernel tier (multi-arch fatbins, Hopper+ PDL/clusters, FA4,
-/// canonical FP8 SIMT attention, and native low-precision tensor cores) supports on an
-/// architecture so loading, tuning, and diagnostics read one source of truth.
+/// Centralizes what every kernel tier (multi-arch fatbins, Hopper+ PDL/clusters, `FlashInfer`
+/// prefill/QSA, canonical FP8 SIMT attention, and native low-precision tensor cores) supports on
+/// an architecture so loading, tuning, and diagnostics read one source of truth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -99,10 +99,10 @@ pub struct KernelSupport {
     pub fatbins_sm80: bool,
     /// Hopper+ programmatic dependent launch and thread-block clusters (`sm_90+`).
     pub pdl_and_clusters: bool,
-    /// Precompiled Tensor-Core BF16 FA4 attention bundles (`sm_90`, `sm_100`, `sm_103`, `sm_120`).
-    pub fa4_bf16: bool,
-    /// Precompiled Tensor-Core FP16 FA4 attention bundle (`sm_120`).
-    pub fa4_f16: bool,
+    /// Build-time `FlashInfer` Tensor-Core prefill fatbin (`sm_80+`).
+    pub flashinfer_prefill: bool,
+    /// Build-time `FlashInfer` Tensor-Core QSA sparse paged attention fatbin (`sm_80+`).
+    pub flashinfer_qsa: bool,
     /// Multi-arch CUDA C++ canonical FP8 SIMT attention fatbins (`sm_80+`).
     pub simt_attention: bool,
     /// Native FP8 Tensor Core compute (`sm_89+`).
@@ -266,8 +266,8 @@ impl Arch {
             fatbins_sm75: sm >= FATBIN_SM75_MIN,
             fatbins_sm80: sm >= FATBIN_SM80_MIN,
             pdl_and_clusters: sm >= SM90_MIN,
-            fa4_bf16: matches!(self, Self::Sm90 | Self::Sm100 | Self::Sm103 | Self::Sm120),
-            fa4_f16: matches!(self, Self::Sm120),
+            flashinfer_prefill: sm >= FATBIN_SM80_MIN,
+            flashinfer_qsa: sm >= FATBIN_SM80_MIN,
             simt_attention: self.has_simt_artifacts(),
             native_fp8: matches!(
                 self,
@@ -296,9 +296,9 @@ impl Arch {
                 KernelTierStatus::Unsupported
             },
         };
-        let fa4_bf16 = KernelTierCapability {
-            tier: "fa4_bf16".to_owned(),
-            status: if kernels.fa4_bf16 {
+        let flashinfer_prefill = KernelTierCapability {
+            tier: "flashinfer_prefill".to_owned(),
+            status: if kernels.flashinfer_prefill {
                 KernelTierStatus::Active
             } else {
                 KernelTierStatus::Fallback
@@ -318,8 +318,8 @@ impl Arch {
                 tier("fatbins_sm75", kernels.fatbins_sm75),
                 tier("fatbins_sm80", kernels.fatbins_sm80),
                 tier("pdl_and_clusters", kernels.pdl_and_clusters),
-                fa4_bf16,
-                tier("fa4_f16", kernels.fa4_f16),
+                flashinfer_prefill,
+                tier("flashinfer_qsa", kernels.flashinfer_qsa),
                 tier("simt_attention", kernels.simt_attention),
                 tier("native_fp8", kernels.native_fp8),
                 tier("native_nvfp4", kernels.native_nvfp4),

@@ -8,21 +8,37 @@ use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::draft::DraftWalk;
 use crate::contract::hyper_connection::{
     HyperConnectionOps, QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
-    SparseAttentionBuffers, SparseAttentionPlan, StreamShape,
+    SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamShape,
 };
 use crate::contract::kernels::{ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBuffers, StateBuffer};
 use crate::contract::plan::PoolDeltaPlan;
 use crate::contract::recording::{Foreign, Recording};
-use crate::tile::fatbin::{LoadedFatbin, MIN_SM75};
+use crate::tile::fatbin::{LoadedFatbin, MIN_SM75, MIN_SM80};
 use crate::tile::runtime::{Argument, Function, KernelLaunch};
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
+use std::f32::consts::LOG2_E;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
 /// `hyper_ops.cu`, enabling PDL on `SM_90+`.
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hyper-ops.fatbin"));
+/// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + `SM_90` PTX) built from
+/// `flashinfer_qsa.cu`.
+const QSA_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flashinfer-qsa.fatbin"));
+/// `FlashInfer` QSA kernel constants and verified dynamic shared-memory sizes.
+const QSA_HEAD_DIM: usize = 256;
+const QSA_MAX_GROUP_SIZE: usize = 16;
+const QSA_FI_THREADS: u32 = 128;
+const QSA_FI_HELPER_THREADS: u32 = 256;
+const QSA_SMEM_FP8_BYTES: u32 = 80_384;
+const QSA_SMEM_BF16_BYTES: u32 = 75_264;
+const QSA_TILE_TOKENS_FP8: usize = 64;
+const QSA_TILE_TOKENS_BF16: usize = 32;
+const QSA_PARAMS_BYTES: usize = 240;
+const QSA_FP8_SYMBOL: &str = "_ZN10flashinfer16qsa_sparse_paged26SparsePagedAttentionKernelILNS0_8KvFormatE1EEEvNS0_6ParamsE";
+const QSA_BF16_SYMBOL: &str = "_ZN10flashinfer16qsa_sparse_paged26SparsePagedAttentionKernelILNS0_8KvFormatE2EEEvNS0_6ParamsE";
 /// Threads per block for elementwise launches.
 pub(super) const THREADS: u32 = 256;
 /// Warp width.
@@ -110,6 +126,44 @@ fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         .clone())
 }
 
+struct QsaEntries {
+    prepare: Arc<Function>,
+    fp8: Arc<Function>,
+    bf16: Arc<Function>,
+    merge: Arc<Function>,
+    multiprocessors: usize,
+}
+
+fn load_qsa_module(ordinal: usize) -> Result<Option<Arc<QsaEntries>>> {
+    let Some(module) = LoadedFatbin::load(ordinal, "flashinfer-qsa", MIN_SM80, QSA_FATBIN)? else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(QsaEntries {
+        prepare: module.function("fi_qsa_prepare_input")?,
+        fp8: module.function_with_shared_memory(QSA_FP8_SYMBOL, QSA_SMEM_FP8_BYTES)?,
+        bf16: module.function_with_shared_memory(QSA_BF16_SYMBOL, QSA_SMEM_BF16_BYTES)?,
+        merge: module.function("fi_qsa_merge_f32")?,
+        multiprocessors: module.multiprocessors(),
+    })))
+}
+
+fn qsa_entries(ordinal: usize) -> Result<Option<Arc<QsaEntries>>> {
+    static LOADED: OnceLock<Mutex<BTreeMap<usize, Option<Arc<QsaEntries>>>>> = OnceLock::new();
+    let cache = LOADED.get_or_init(Mutex::default);
+    let poisoned = || Error::invariant("flashinfer-qsa module cache poisoned");
+    let cached = cache.lock().map_err(|_| poisoned())?.get(&ordinal).cloned();
+    if let Some(entries) = cached {
+        return Ok(entries);
+    }
+    let loaded = load_qsa_module(ordinal)?;
+    Ok(cache
+        .lock()
+        .map_err(|_| poisoned())?
+        .entry(ordinal)
+        .or_insert(loaded)
+        .clone())
+}
+
 struct Launch {
     function: Arc<Function>,
     grid: u32,
@@ -136,6 +190,31 @@ impl Foreign for Launch {
         } else {
             launch
         };
+        launch.enqueue_on(stream)
+    }
+}
+
+struct QsaLaunch {
+    function: Arc<Function>,
+    grid: (u32, u32, u32),
+    threads: (u32, u32, u32),
+    shared_mem_bytes: u32,
+    arguments: Vec<Argument>,
+    struct_arg: Option<Vec<u8>>,
+}
+
+impl Foreign for QsaLaunch {
+    fn enqueue(self, stream: *mut c_void) -> Result<()> {
+        // SAFETY: arguments and optional struct payload match the verified CUDA kernel ABI.
+        let mut launch =
+            unsafe { KernelLaunch::new(self.function, stream as usize, 1, 1, self.arguments) }
+                .with_grid_3d(self.grid)
+                .with_threads_3d(self.threads)
+                .with_shared_mem(self.shared_mem_bytes);
+        if let Some(bytes) = self.struct_arg {
+            // SAFETY: serialized `qsa::Params` matches `static_assert(sizeof(Params) == 240)`.
+            launch = unsafe { launch.with_struct_argument(&bytes) };
+        }
         launch.enqueue_on(stream)
     }
 }
@@ -665,6 +744,17 @@ fn validate_qsa_plan(
     {
         return Err(Error::invalid("sparse attention buffer lengths disagree"));
     }
+    if let Some(qsa) = &buffers.flashinfer_qsa
+        && (qsa.max_splits < 2
+            || qsa.topk_tokens < plan.top_blocks * plan.compress_ratio + plan.compress_ratio
+            || qsa.q_bf16.len() < q_len
+            || qsa.indices.len() < plan.rows * (qsa.topk_tokens + 1)
+            || qsa.token_to_req.len() < plan.rows
+            || qsa.partial_out.len() < qsa.max_splits * q_len
+            || qsa.partial_lse.len() < qsa.max_splits * plan.rows * plan.query_heads)
+    {
+        return Err(Error::invalid("FlashInfer QSA scratch lengths disagree"));
+    }
     Ok(())
 }
 
@@ -698,6 +788,13 @@ fn retain_qsa_buffers(recording: &Recording<'_>, buffers: &SparseAttentionBuffer
     recording.retain(buffers.selected_counts);
     recording.retain(buffers.metadata);
     recording.retain(buffers.table);
+    if let Some(qsa) = &buffers.flashinfer_qsa {
+        recording.retain(qsa.q_bf16);
+        recording.retain(qsa.indices);
+        recording.retain(qsa.token_to_req);
+        recording.retain(qsa.partial_out);
+        recording.retain(qsa.partial_lse);
+    }
 }
 
 impl TileHyperConnection {
@@ -803,6 +900,17 @@ impl TileHyperConnection {
             .cache
             .rows()
             .ok_or_else(|| Error::invalid("sparse attention cache layout"))?;
+        if plan.head_dim == QSA_HEAD_DIM
+            && plan.query_heads / plan.kv_heads <= QSA_MAX_GROUP_SIZE
+            && matches!(
+                buffers.cache.buffers,
+                KvBuffers::Fp8 { .. } | KvBuffers::Bf16 { .. }
+            )
+            && let Some(qsa) = &buffers.flashinfer_qsa
+            && let Some(entries) = qsa_entries(self.ordinal)?
+        {
+            return record_flashinfer_qsa(recording, plan, buffers, qsa, cache_rows, &entries);
+        }
         let blocks = u32::try_from(plan.rows * plan.query_heads)
             .map_err(|_| Error::invalid("qsa attend grid overflow"))?;
         let threads = QSA_ATTEND_WARPS * WARP;
@@ -858,6 +966,174 @@ impl TileHyperConnection {
             ],
         )
     }
+}
+
+fn record_flashinfer_qsa(
+    recording: &Recording<'_>,
+    plan: SparseAttentionPlan,
+    buffers: &SparseAttentionBuffers<'_>,
+    qsa: &SparseQsaScratch<'_>,
+    cache_rows: usize,
+    entries: &QsaEntries,
+) -> Result<()> {
+    let u32_of = |v: usize| u32::try_from(v).map_err(|_| Error::invalid("qsa grid overflow"));
+    let (elem_bytes, tile_tokens, smem_bytes, attend_fn) = match buffers.cache.buffers {
+        KvBuffers::Fp8 { .. } => (
+            1usize,
+            QSA_TILE_TOKENS_FP8,
+            QSA_SMEM_FP8_BYTES,
+            &entries.fp8,
+        ),
+        KvBuffers::Bf16 { .. } => (
+            2usize,
+            QSA_TILE_TOKENS_BF16,
+            QSA_SMEM_BF16_BYTES,
+            &entries.bf16,
+        ),
+        _ => {
+            return Err(Error::unsupported(
+                "FlashInfer QSA supports FP8 and BF16 KV only",
+            ));
+        }
+    };
+    let num_tiles = qsa.topk_tokens.div_ceil(tile_tokens).max(1);
+    let target_ctas = entries.multiprocessors.saturating_mul(2).max(2);
+    let base_ctas = (plan.rows * plan.kv_heads).max(1);
+    let num_splits = target_ctas
+        .div_ceil(base_ctas)
+        .clamp(2, qsa.max_splits.min(num_tiles.max(2)));
+    recording.foreign(
+        QsaLaunch {
+            function: Arc::clone(&entries.prepare),
+            grid: (u32_of(plan.rows)?, 1, 1),
+            threads: (QSA_FI_HELPER_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+            arguments: vec![
+                Argument::buffer(qsa.q_bf16),
+                Argument::buffer(qsa.indices),
+                Argument::buffer(qsa.token_to_req),
+                Argument::buffer(buffers.query),
+                Argument::buffer(buffers.selected_blocks),
+                Argument::buffer(buffers.selected_counts),
+                Argument::buffer(buffers.metadata),
+                Argument::I32(idx(plan.rule)?),
+                Argument::I32(idx(plan.rows)?),
+                Argument::I32(idx(plan.query_heads)?),
+                Argument::I32(idx(plan.head_dim)?),
+                Argument::I32(idx(plan.window)?),
+                Argument::I32(idx(plan.compress_ratio)?),
+                Argument::I32(idx(plan.top_blocks)?),
+                Argument::I32(idx(qsa.topk_tokens)?),
+            ],
+            struct_arg: None,
+        },
+        vec![Arc::clone(&entries.prepare) as Owner],
+    )?;
+    let params = encode_qsa_params(
+        plan, buffers, qsa, cache_rows, elem_bytes, num_tiles, num_splits,
+    )?;
+    recording.foreign(
+        QsaLaunch {
+            function: Arc::clone(attend_fn),
+            grid: (
+                u32_of(plan.rows)?,
+                u32_of(plan.kv_heads)?,
+                u32_of(num_splits)?,
+            ),
+            threads: (QSA_FI_THREADS, 1, 1),
+            shared_mem_bytes: smem_bytes,
+            arguments: Vec::new(),
+            struct_arg: Some(params),
+        },
+        vec![Arc::clone(attend_fn) as Owner],
+    )?;
+    recording.foreign(
+        QsaLaunch {
+            function: Arc::clone(&entries.merge),
+            grid: (u32_of(plan.rows)?, u32_of(plan.query_heads)?, 1),
+            threads: (QSA_FI_HELPER_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+            arguments: vec![
+                Argument::buffer(buffers.out),
+                Argument::buffer(qsa.partial_out),
+                Argument::buffer(qsa.partial_lse),
+                Argument::buffer(buffers.metadata),
+                Argument::I32(idx(plan.rule)?),
+                Argument::I32(idx(plan.rows)?),
+                Argument::I32(idx(plan.query_heads)?),
+                Argument::I32(idx(num_splits)?),
+            ],
+            struct_arg: None,
+        },
+        vec![Arc::clone(&entries.merge) as Owner],
+    )
+}
+
+fn encode_qsa_params(
+    plan: SparseAttentionPlan,
+    buffers: &SparseAttentionBuffers<'_>,
+    qsa: &SparseQsaScratch<'_>,
+    cache_rows: usize,
+    elem_bytes: usize,
+    num_tiles: usize,
+    num_splits: usize,
+) -> Result<Vec<u8>> {
+    let i64_of = |v: usize| i64::try_from(v).map_err(|_| Error::invalid("qsa stride overflow"));
+    let [k_addr, v_addr] = buffers.cache.buffers.addresses();
+    let mut out = Vec::with_capacity(QSA_PARAMS_BYTES);
+    for word in [
+        qsa.q_bf16.address(),
+        k_addr,
+        v_addr,
+        0,
+        0,
+        qsa.indices.address(),
+        buffers.table.address(),
+        qsa.token_to_req.address(),
+        0,
+        0,
+        qsa.partial_out.address(),
+        qsa.partial_lse.address(),
+    ] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    for stride in [
+        i64_of(plan.query_heads * QSA_HEAD_DIM)?,
+        i64_of(QSA_HEAD_DIM)?,
+        i64_of(plan.kv_block * QSA_HEAD_DIM * elem_bytes)?,
+        i64_of(QSA_HEAD_DIM * elem_bytes)?,
+        i64_of(cache_rows * QSA_HEAD_DIM * elem_bytes)?,
+        0,
+        0,
+        0,
+        i64_of(qsa.topk_tokens + 1)?,
+        i64_of(buffers.table.len())?,
+        0,
+        0,
+    ] {
+        out.extend_from_slice(&stride.to_le_bytes());
+    }
+    out.extend_from_slice(&(LOG2_E * plan.attn_scale * buffers.cache.scales[0]).to_le_bytes());
+    out.extend_from_slice(&buffers.cache.scales[1].to_le_bytes());
+    for scalar in [
+        idx(plan.rows)?,
+        1,
+        idx(cache_rows / plan.kv_block)?,
+        idx(plan.kv_block)?,
+        idx(buffers.table.len())?,
+        idx(qsa.topk_tokens)?,
+        idx(plan.query_heads / plan.kv_heads)?,
+        idx(plan.query_heads)?,
+        idx(num_tiles)?,
+        idx(num_splits)?,
+    ] {
+        out.extend_from_slice(&scalar.to_le_bytes());
+    }
+
+    if out.len() != QSA_PARAMS_BYTES {
+        return Err(Error::invariant("qsa::Params ABI byte length mismatch"));
+    }
+    Ok(out)
 }
 
 /// Record PDL causal Conv1d + `SiLU` verification across candidate lanes (`kernel == 4`),

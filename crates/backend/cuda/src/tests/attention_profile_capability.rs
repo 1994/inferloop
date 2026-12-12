@@ -43,27 +43,30 @@ fn graph() -> DataflowGraph {
 #[test]
 fn fast_prefill_requires_an_available_artifact_and_every_attention_geometry() {
     let mut g = graph();
-    assert_eq!(
-        AttentionProfile::supports_bf16_prefill("sm_120", &g, 0),
-        cfg!(target_arch = "x86_64")
-    );
-    assert_eq!(
-        AttentionProfile::supports_bf16_prefill("sm_120", &g, 1024),
-        cfg!(target_arch = "x86_64")
-    );
-    assert_eq!(
-        AttentionProfile::supports_bf16_prefill("sm_120", &g, 2048),
-        cfg!(target_arch = "x86_64")
-    );
+    let compiled = cfg!(target_os = "linux");
+    for arch in ["sm_80", "sm_89", "sm_90", "sm_100", "sm_120"] {
+        assert_eq!(
+            AttentionProfile::supports_bf16_prefill(arch, &g, 0),
+            compiled
+        );
+        assert_eq!(
+            AttentionProfile::supports_bf16_prefill(arch, &g, 1024),
+            compiled
+        );
+        assert_eq!(
+            AttentionProfile::supports_bf16_prefill(arch, &g, 2048),
+            compiled
+        );
+    }
     for width in [1, 2, 3, 32, 65] {
         assert!(!AttentionProfile::supports_bf16_prefill(
             "sm_120", &g, width
         ));
     }
-    assert!(!AttentionProfile::supports_bf16_prefill("sm_80", &g, 2048));
+    assert!(!AttentionProfile::supports_bf16_prefill("sm_75", &g, 2048));
     let mut unsupported = g.nodes[0].clone();
     unsupported.op = TensorOp::Attention {
-        query_heads: 8,
+        query_heads: 7,
         kv_heads: 4,
         head_dim: 256,
         window: None,
@@ -89,6 +92,21 @@ fn sliding_attention_and_missing_state_do_not_opt_targets_into_the_fast_pair() {
         kv_heads: 4,
         head_dim: 256,
         window: Some(4096),
+        bias: None,
+        sinks: false,
+        bidirectional: false,
+        scale: None,
+        sparse: None,
+    };
+    assert_eq!(
+        AttentionProfile::supports_bf16_prefill("sm_120", &g, 2048),
+        cfg!(target_os = "linux")
+    );
+    g.nodes[0].op = TensorOp::Attention {
+        query_heads: 24,
+        kv_heads: 4,
+        head_dim: 192,
+        window: None,
         bias: None,
         sinks: false,
         bidirectional: false,

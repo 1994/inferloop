@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "repo": "https://github.com/flashinfer-ai/flashinfer.git",
+  "rev": "v0.7.7",
+  "commit": "7ac8e6a88583dbb9ca027ba25e1787a8305cfd08",
+  "files": {
+    "LICENSE": "dc0db549d8bce24355964e74f56f4709819ffc3549618af3f2595ae2833f5a9c",
+    "include/flashinfer/attention/cascade.cuh": "ea98bbbb1cc386c964bfb5fde9417ec9466fe2b6d0c534e4845eb9c35ccd3be9",
+    "include/flashinfer/attention/decode.cuh": "bd89cc409e8a476beb1f1448f698012d01dc58a7b4422d9accbe6d8af456bfb0",
+    "include/flashinfer/attention/default_decode_params.cuh": "92388eb0b2c19cc01eb937d1dc7d45a46e512d25ac64e03cce91677f8cda6c4c",
+    "include/flashinfer/attention/default_prefill_params.cuh": "5b0545df7e134dc031e6a1179ec9c64a6d6b0e4d41b2cd98d3826165b3ed3615",
+    "include/flashinfer/attention/mask.cuh": "aecde488616cbf433347534ba3d3862d7576eb35d50e3640f425e31dc95ef7a0",
+    "include/flashinfer/attention/prefill.cuh": "30b27d0b237ee155e25990b11893d5a5b026c86e7f02cf476d6ab5c621d22f72",
+    "include/flashinfer/attention/qsa_sparse_paged.cuh": "e3b4241a4dc80de1e126fb05cacd10c3a7eead560dfa2b0475fa4feeb5cb8a3b",
+    "include/flashinfer/attention/state.cuh": "6fae7056b7a7ac787c5efbf4339ef8d194d1ec745833adf1ea728cc7a148a61c",
+    "include/flashinfer/attention/variant_helper.cuh": "326c32f7722027da5002ca9297c84f74b604255f01e59263f193b2aee3edb159",
+    "include/flashinfer/attention/variants.cuh": "90a228dd71b3ce8030d663e2b16f67f840fe4a3e99912f8b47774d3fd905a080",
+    "include/flashinfer/cp_async.cuh": "957a02a9d471280d333d7a2a98729f3753de69041870526e73a4f47bc6c94f06",
+    "include/flashinfer/exception.h": "83126766f5b3ef24586eca68bcd3ebe45b1f8b1c5952fb55940421618175f271",
+    "include/flashinfer/fastdiv.cuh": "5d79e2d63bd133f9da4fd3236342999cb585812eb07326ce55775d353ae62832",
+    "include/flashinfer/frag_layout_swizzle.cuh": "cae96de0e3fd9a4b7dbcdc1e0a6e9fdddd3b1d79f67a83de3b7e1cd4549b175a",
+    "include/flashinfer/layout.cuh": "f000e64b9c718b0659fff1acf3c3fa0c2cdf5c75862cede645b16014bfa7aa2b",
+    "include/flashinfer/math.cuh": "3f5b94b1d7589cedd4ac389d958510343bf2c976e11bcaf567cb2b64d7ae30f5",
+    "include/flashinfer/mma.cuh": "f6df5d6475bf2fc33932399b7063894a2a4ed27cfabe45ae7cd239a1c61943e9",
+    "include/flashinfer/page.cuh": "36c8d77aa1668165e38dd6d3a596295ba1064c1cc1d020d4d5c9d8c79f260297",
+    "include/flashinfer/permuted_smem.cuh": "1929a5d1ebb27c67b1e9be3308adf5083957443448d73b6529c0e46c01d7ee84",
+    "include/flashinfer/pos_enc.cuh": "7b12ec5decd6a3066a7a6a3d3ac4d8dc55cbe23a06147d7f33eacaafcd00f5e7",
+    "include/flashinfer/utils.cuh": "2d086ca15fffe652cefa6f9e64228f64b1b4b3387a3cb64e1ed0c66754c43b35",
+    "include/flashinfer/vec_dtypes.cuh": "bca1ed936c2a34195058fdfa3bd1922e98b92bc82213e995be5b0ffc615a2a3d"
+  }
+}

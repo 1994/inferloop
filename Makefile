@@ -11,6 +11,7 @@ MODEL ?=
 GOLDEN ?=
 ARCH ?= sm_89
 KERNELS_OUT ?= target/kernels/aot
+FLASHINFER_REV ?= v0.7.7
 
 .PHONY: help build local-build check-env test test-package package verify-package accept clean-artifacts
 help:
@@ -27,6 +28,7 @@ help:
 	@echo '  make accept PACKAGE_FILE=... MODEL=... GOLDEN=...'
 	@echo '  DIST_DIR=artifacts/packages overrides the artifact directory.'
 	@echo 'CUDA artifacts: make check-cuda-artifacts | list-cuda-kernels | build-kernels-aot ARCH=sm_89'
+	@echo 'FlashInfer headers: make check-flashinfer | check-flashinfer-latest | update-flashinfer FLASHINFER_REV=$(FLASHINFER_REV)'
 	@echo 'Iteration: check-iteration (performance + 64 tasks, <=10min); release: check-release'
 	@echo 'Quality gates: check, check-rust, check-tools, check-security,'
 	@echo '  test-cuda, test-cuda-hosted (CUDA compile/lint/tests, no GPU), test-kernels-aot, test-metal, bench'
@@ -129,6 +131,17 @@ list-cuda-kernels:
 # Build one AOT artifact set (cubins + manifest). Produces a package sidecar, not a source file.
 build-kernels-aot:
 	$(PYTHON) tools/cuda/build_aot.py --arch $(ARCH) --out $(KERNELS_OUT)
+
+# FlashInfer vendored C++ header lifecycle.
+.PHONY: check-flashinfer check-flashinfer-latest update-flashinfer
+check-flashinfer:
+	$(PYTHON) tools/cuda/sync_flashinfer.py --verify
+
+check-flashinfer-latest:
+	$(PYTHON) tools/cuda/sync_flashinfer.py --check-latest
+
+update-flashinfer:
+	$(PYTHON) tools/cuda/sync_flashinfer.py --rev "$(FLASHINFER_REV)"
 
 # Iteration snapshots use prebuilt binaries and never start formal release measurement.
 ITERATION_ARGS ?=

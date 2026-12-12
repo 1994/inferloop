@@ -1,43 +1,42 @@
 use crate::resident::attention_mma::catalog::*;
 use infer_core::Result;
 #[test]
-fn hardware_candidates_cannot_cross_instruction_families() {
-    assert_eq!(Variant::candidates("sm_90"), &[Variant::Hopper]);
-    assert_eq!(
-        Variant::candidates("sm_100"),
-        &[Variant::Sm100, Variant::Sm100Pair]
-    );
-    assert_eq!(
-        Variant::candidates("sm_103"),
-        &[Variant::Sm103, Variant::Sm103Pair]
-    );
-    assert_eq!(Variant::candidates("sm_120"), &[Variant::Sm120]);
-    for unknown in ["sm_80", "sm_89", "sm_101", "sm_121", ""] {
-        assert_eq!(Variant::candidates(unknown), []);
+fn hardware_candidates_cover_sm80_plus_architectures() {
+    for supported_arch in [
+        "sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_103", "sm_120", "sm_130",
+    ] {
+        assert_eq!(Variant::candidates(supported_arch), &[Variant::FlashInfer]);
     }
-    assert_eq!(Variant::Sm100Pair.cluster(), 2);
-    assert_eq!(Variant::Sm103Pair.cluster(), 2);
-    assert_eq!(Variant::Hopper.cluster(), 1);
+    for unsupported in ["sm_70", "sm_75", "sm_", "invalid", ""] {
+        assert_eq!(Variant::candidates(unsupported), []);
+    }
+    assert_eq!(Variant::FlashInfer.name(), "flashinfer");
 }
+
 #[test]
-fn dynamic_width_has_geometry_and_abi_bounds_without_context_ceiling() {
+fn dynamic_width_supports_gqa_and_head_dims_64_128_256() {
     for lanes in [64, 128, 256, 512, 1024, 4096, 65536] {
         assert!(geometry(24, 4, 256, lanes, 0));
+        assert!(geometry(16, 2, 256, lanes, 2048));
+        assert!(geometry(16, 2, 128, lanes, 2048));
+        assert!(geometry(8, 2, 64, lanes, 0));
     }
     for (heads, kv, dim, lanes, window) in [
         (24, 4, 256, 0, 0),
         (24, 4, 256, 63, 0),
-        (24, 4, 256, 256, 1),
-        (32, 4, 256, 256, 0),
-        (24, 8, 256, 256, 0),
-        (24, 4, 128, 256, 0),
+        (24, 7, 256, 256, 0),
+        (0, 4, 256, 256, 0),
+        (24, 0, 256, 256, 0),
+        (24, 4, 192, 256, 0),
+        (24, 4, 256, 256, usize::MAX),
     ] {
         assert!(!geometry(heads, kv, dim, lanes, window));
     }
     assert!(!geometry(24, 4, 256, usize::MAX, 0));
 }
+
 #[test]
-fn scratch_charge_is_one_pair_with_checked_overflow() -> Result<()> {
+fn scratch_charge_scales_with_geometry_and_rejects_overflow() -> Result<()> {
     let fixed = workspace_bytes(0, 256)?;
     let one = workspace_bytes(32768, 256)?;
     let two = workspace_bytes(65536, 256)?;
@@ -46,6 +45,10 @@ fn scratch_charge_is_one_pair_with_checked_overflow() -> Result<()> {
     assert_eq!(
         workspace_bytes(131_072, 128)?,
         131_072 * 4 * 256 * 4 + 128 * 24 * 256 * 4 + 8
+    );
+    assert_eq!(
+        workspace_bytes_for(1024, 64, 16 * 128, 2 * 128)?,
+        1024 * 2 * 128 * 4 + 64 * 16 * 128 * 4 + 8
     );
     assert!(workspace_bytes(usize::MAX, 256).is_err());
     assert!(workspace_bytes(32768, usize::MAX).is_err());

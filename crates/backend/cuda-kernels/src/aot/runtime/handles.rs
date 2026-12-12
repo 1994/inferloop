@@ -23,6 +23,18 @@ impl Module {
         let name = CString::new(name).map_err(|_| Error::invalid("kernel name holds a NUL"))?;
         self.0.function(&name)
     }
+
+    /// Resolve `name` and opt it into `max_bytes` of dynamic shared memory per block.
+    /// # Errors
+    /// Fails when `name` holds a NUL, is missing from the module, or the driver rejects the
+    /// shared-memory attribute.
+    pub fn function_with_shared_memory(&self, name: &str, max_bytes: u32) -> Result<Function> {
+        let function = self.function(name)?;
+        if max_bytes > 0 {
+            function.set_max_dynamic_shared_memory(max_bytes)?;
+        }
+        Ok(function)
+    }
 }
 
 /// A stream event for device timing; recording it only enqueues.
@@ -145,6 +157,18 @@ pub const fn vector_attention_image() -> Option<&'static [u8]> {
 /// Embedded multi-architecture fatbin for combined vector FP8 SIMT attention (`None` in toolkit-free AOT builds).
 #[must_use]
 pub const fn combined_attention_image() -> Option<&'static [u8]> {
+    None
+}
+
+/// Embedded multi-architecture fatbin for `FlashInfer` FA2 prefill attention (`None` in toolkit-free AOT builds).
+#[must_use]
+pub const fn flashinfer_prefill_image() -> Option<&'static [u8]> {
+    None
+}
+
+/// Embedded multi-architecture fatbin for `FlashInfer` QSA sparse paged attention (`None` in toolkit-free AOT builds).
+#[must_use]
+pub const fn flashinfer_qsa_image() -> Option<&'static [u8]> {
     None
 }
 

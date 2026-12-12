@@ -33,6 +33,8 @@ const ATTRIBUTE_SM_MINOR: i32 = 76;
 const NAME_BYTES: usize = 256;
 /// `CU_STREAM_CAPTURE_MODE_GLOBAL`.
 const CAPTURE_MODE_GLOBAL: u32 = 0;
+/// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`.
+const ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
 /// `CU_EVENT_DEFAULT`: an event that records timing.
 const EVENT_DEFAULT: u32 = 0;
 /// `CU_EVENT_RECORD_DEFAULT`.
@@ -66,6 +68,7 @@ type StreamSync = unsafe extern "C" fn(CuStream) -> CuResult;
 type ModuleLoad = unsafe extern "C" fn(*mut CuModule, *const c_void) -> CuResult;
 type ModuleGetFunction = unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult;
 type ModuleUnload = unsafe extern "C" fn(CuModule) -> CuResult;
+type FunctionSetAttribute = unsafe extern "C" fn(CuFunction, i32, i32) -> CuResult;
 type Launch = unsafe extern "C" fn(
     CuFunction,
     u32,
@@ -116,6 +119,7 @@ struct Driver {
     module_load: ModuleLoad,
     module_get_function: ModuleGetFunction,
     module_unload: ModuleUnload,
+    function_set_attribute: FunctionSetAttribute,
     launch: Launch,
     device_attribute: DeviceAttribute,
     begin_capture: BeginCapture,
@@ -160,6 +164,7 @@ impl Driver {
             module_load: symbol(&library, b"cuModuleLoadData\0")?,
             module_get_function: symbol(&library, b"cuModuleGetFunction\0")?,
             module_unload: symbol(&library, b"cuModuleUnload\0")?,
+            function_set_attribute: symbol(&library, b"cuFuncSetAttribute\0")?,
             launch: symbol(&library, b"cuLaunchKernel\0")?,
             device_attribute: symbol(&library, b"cuDeviceGetAttribute\0")?,
             begin_capture: symbol(&library, b"cuStreamBeginCapture_v2\0")?,
@@ -787,6 +792,25 @@ pub struct Function {
 }
 
 impl Function {
+    /// Set the maximum dynamic shared memory allocation allowed per block for this kernel.
+    /// # Errors
+    /// Fails if `bytes` exceeds `i32::MAX` or the driver rejects the attribute.
+    pub fn set_max_dynamic_shared_memory(&self, bytes: u32) -> Result<()> {
+        let session = &self.module.session;
+        session.bind()?;
+        let bytes = i32::try_from(bytes)
+            .map_err(|_| backend("shared memory limit exceeds i32".to_owned()))?;
+        // SAFETY: `self.function` is live while `self.module` is retained.
+        let status = unsafe {
+            (session.driver.function_set_attribute)(
+                self.function,
+                ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                bytes,
+            )
+        };
+        session.driver.check(status)
+    }
+
     /// Launch on `recording`: captured when the stream is capturing, enqueued otherwise.
     ///
     /// # Safety
@@ -823,6 +847,24 @@ impl Function {
         block: (u32, u32, u32),
         parameters: &mut [*mut c_void],
     ) -> Result<()> {
+        // SAFETY: forwarded to `launch_on_with_shared_memory` with zero dynamic shared memory.
+        unsafe { self.launch_on_with_shared_memory(stream, grid, block, 0, parameters) }
+    }
+
+    /// Launch on `stream` with `shared_mem_bytes` bytes of dynamic shared memory.
+    ///
+    /// # Safety
+    /// As for [`Self::launch_on`].
+    /// # Errors
+    /// Fails when the driver rejects the launch.
+    pub unsafe fn launch_on_with_shared_memory(
+        &self,
+        stream: *mut c_void,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared_mem_bytes: u32,
+        parameters: &mut [*mut c_void],
+    ) -> Result<()> {
         let session = &self.module.session;
         session.bind()?;
         // SAFETY: the caller upholds the parameter contract and names a live stream of this
@@ -836,7 +878,7 @@ impl Function {
                 block.0,
                 block.1,
                 block.2,
-                0,
+                shared_mem_bytes,
                 stream,
                 parameters.as_mut_ptr(),
                 ptr::null_mut(),
