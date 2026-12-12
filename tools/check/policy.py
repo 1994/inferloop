@@ -209,6 +209,12 @@ def check_exceptions():
                         # AOT readback: checked ranges into pinned memory locked until the copy
                         # has completed.
                         ROOT / "crates/backend/cuda-kernels/src/aot/runtime/readback.rs",
+                        # AOT eager transfers: extents and overlap are checked, and each batch
+                        # retains its owners until the event recorded after it has passed.
+                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/transfer.rs",
+                        # AOT pinned staging: a slot is refilled only after the event behind its
+                        # last copy has passed, and dropping the ring waits for every pending read.
+                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/staging.rs",
                         # Fatbin PTX boundaries: checked buffer extents, owning stream, and
                         # retained operands/modules for each captured replay.
                         ROOT / "crates/backend/cuda-kernels/src/aot/block_residual.rs",

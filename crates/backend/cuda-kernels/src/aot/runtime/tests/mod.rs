@@ -214,6 +214,22 @@ fn readbacks_and_uploads_move_through_pinned_memory() -> Result<()> {
         unsafe { operation.upload(&target, &host, 3) }
     }))?;
     assert_eq!(device.read(&target)?, [5, 6, 7, 4]);
+
+    for base in 1..=5u32 {
+        let slice = [base, base + 1, base + 2, base + 3];
+        device.enqueue(|transfers| transfers.upload(&mut staging, target.operand(), &slice))?;
+    }
+    assert_eq!(device.read(&target)?, [5, 6, 7, 8]);
+    device.reap()?;
+
+    let retained_src = device.upload(vec![9u32, 8, 7, 6])?;
+    let watch = retained_src.watch();
+    device.enqueue(|transfers| transfers.copy(target.operand(), retained_src.operand()))?;
+    drop(retained_src);
+    assert!(watch.is_live());
+    device.synchronize()?;
+    assert!(!watch.is_live());
+    assert_eq!(device.read(&target)?, [9, 8, 7, 6]);
     Ok(())
 }
 

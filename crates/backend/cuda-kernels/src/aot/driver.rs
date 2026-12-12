@@ -45,6 +45,10 @@ const ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
 const SM90_MAJOR: i32 = 9;
 /// `CU_EVENT_DEFAULT`: an event that records timing.
 const EVENT_DEFAULT: u32 = 0;
+/// `CU_EVENT_DISABLE_TIMING`: an event used only for ordering and completion queries.
+const EVENT_DISABLE_TIMING: u32 = 2;
+/// `CUDA_ERROR_NOT_READY` in the driver API's `CUresult`.
+const CUDA_ERROR_NOT_READY: CuResult = 600;
 /// `CU_EVENT_RECORD_DEFAULT`.
 const RECORD_DEFAULT: u32 = 0;
 /// `CU_EVENT_RECORD_EXTERNAL`: a record inside a capture stays observable from the host.
@@ -139,6 +143,8 @@ type DriverGetVersion = unsafe extern "C" fn(*mut i32) -> CuResult;
 type EventCreate = unsafe extern "C" fn(*mut CuEvent, u32) -> CuResult;
 type EventDestroy = unsafe extern "C" fn(CuEvent) -> CuResult;
 type EventRecord = unsafe extern "C" fn(CuEvent, CuStream, u32) -> CuResult;
+type EventQuery = unsafe extern "C" fn(CuEvent) -> CuResult;
+type EventSync = unsafe extern "C" fn(CuEvent) -> CuResult;
 type EventElapsed = unsafe extern "C" fn(*mut f32, CuEvent, CuEvent) -> CuResult;
 type MemAllocHost = unsafe extern "C" fn(*mut *mut c_void, usize) -> CuResult;
 type MemFreeHost = unsafe extern "C" fn(*mut c_void) -> CuResult;
@@ -180,6 +186,8 @@ struct Driver {
     event_create: EventCreate,
     event_destroy: EventDestroy,
     event_record: EventRecord,
+    event_query: EventQuery,
+    event_sync: EventSync,
     event_elapsed: EventElapsed,
     mem_alloc_host: MemAllocHost,
     mem_free_host: MemFreeHost,
@@ -230,6 +238,8 @@ impl Driver {
             event_create: symbol(&library, b"cuEventCreate\0")?,
             event_destroy: symbol(&library, b"cuEventDestroy_v2\0")?,
             event_record: symbol(&library, b"cuEventRecordWithFlags\0")?,
+            event_query: symbol(&library, b"cuEventQuery\0")?,
+            event_sync: symbol(&library, b"cuEventSynchronize\0")?,
             event_elapsed: symbol(&library, b"cuEventElapsedTime\0")?,
             mem_alloc_host: symbol(&library, b"cuMemAllocHost_v2\0")?,
             mem_free_host: symbol(&library, b"cuMemFreeHost\0")?,
@@ -639,10 +649,21 @@ impl Device {
     /// # Errors
     /// Fails when the driver cannot create it.
     pub fn event(&self) -> Result<Event> {
+        self.event_with_flags(EVENT_DEFAULT)
+    }
+
+    /// A synchronization-only event in this device's context with timing disabled.
+    /// # Errors
+    /// Fails when the driver cannot create it.
+    pub(crate) fn sync_event(&self) -> Result<Event> {
+        self.event_with_flags(EVENT_DISABLE_TIMING)
+    }
+
+    fn event_with_flags(&self, flags: u32) -> Result<Event> {
         self.session.bind()?;
         let mut event = ptr::null_mut();
         // SAFETY: `event` is writable and the context is current; ownership moves into `Event`.
-        let status = unsafe { (self.session.driver.event_create)(&raw mut event, EVENT_DEFAULT) };
+        let status = unsafe { (self.session.driver.event_create)(&raw mut event, flags) };
         self.session.driver.check(status)?;
         Ok(Event {
             session: Arc::clone(&self.session),
@@ -1111,6 +1132,32 @@ impl Event {
         };
         // SAFETY: the event is live and the caller guarantees the stream.
         let status = unsafe { (self.session.driver.event_record)(self.event, stream, flags) };
+        self.session.driver.check(status)
+    }
+
+    /// Whether everything recorded before this event's last record has completed.
+    /// # Errors
+    /// Fails on driver errors other than `CUDA_ERROR_NOT_READY`.
+    pub(crate) fn query(&self) -> Result<bool> {
+        self.session.bind()?;
+        // SAFETY: `self.event` is live while `self` is alive and its context is current.
+        let status = unsafe { (self.session.driver.event_query)(self.event) };
+        if status == 0 {
+            Ok(true)
+        } else if status == CUDA_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            self.session.driver.check(status).map(|()| false)
+        }
+    }
+
+    /// Wait until everything recorded before this event's last record has completed.
+    /// # Errors
+    /// Returns the driver's failure.
+    pub(crate) fn synchronize(&self) -> Result<()> {
+        self.session.bind()?;
+        // SAFETY: `self.event` is live while `self` is alive and its context is current.
+        let status = unsafe { (self.session.driver.event_sync)(self.event) };
         self.session.driver.check(status)
     }
 

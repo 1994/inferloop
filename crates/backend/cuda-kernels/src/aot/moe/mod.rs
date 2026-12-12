@@ -11,6 +11,9 @@ use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 
 const THREADS: u32 = 256;
+const WARP_THREADS: u32 = 32;
+const MAX_WARP_ROUTE_EXPERTS: usize = 512;
+const VEC_WIDTH: usize = 4;
 const WARPS_PER_BLOCK: usize = 8;
 const ROUTE_PAIR: usize = 2;
 
@@ -237,11 +240,16 @@ impl Moe for FatbinMoe {
         recording.retain(scores);
         let entries = core_entries(self.ordinal)?;
         let function = entries.function("core_moe_route")?;
+        let threads = if plan.experts <= MAX_WARP_ROUTE_EXPERTS {
+            WARP_THREADS
+        } else {
+            THREADS
+        };
         record_3d(
             recording,
             function,
             (u32_of(rows)?, 1, 1),
-            THREADS,
+            threads,
             false,
             vec![
                 Argument::buffer(out),
@@ -308,11 +316,11 @@ impl Moe for FatbinMoe {
         recording.retain(routes);
         let entries = core_entries(self.ordinal)?;
         let function = entries.function("core_moe_combine")?;
-        let blocks = u32_of(out.len().div_ceil(THREADS as usize))?;
+        let blocks_x = u32_of(hidden.div_ceil(THREADS as usize * VEC_WIDTH).max(1))?;
         record_3d(
             recording,
             function,
-            (blocks, 1, 1),
+            (blocks_x, u32_of(rows)?, 1),
             THREADS,
             false,
             vec![

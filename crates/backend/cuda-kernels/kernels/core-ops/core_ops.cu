@@ -12,6 +12,18 @@ constexpr int WARP_SIZE = 32;
 constexpr int BLOCK_THREADS = 256;
 constexpr int WARPS_PER_BLOCK = BLOCK_THREADS / WARP_SIZE;
 constexpr int FP4_GROUP_ELEMS = 16;
+constexpr int NORM_CACHE_VECS = 8;
+constexpr int MAX_COMBINE_ACTIVE = 32;
+constexpr int MAX_WARP_ROUTE_EXPERTS = 512;
+constexpr int MAX_ROUTE_PER_LANE = MAX_WARP_ROUTE_EXPERTS / WARP_SIZE;
+
+__device__ __forceinline__ bool aligned16(const void* ptr) {
+    return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
+}
+
+__device__ __forceinline__ float silu_f32(float x) {
+    return x / (1.0f + expf(-x));
+}
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
     return __uint_as_float(static_cast<uint32_t>(bits) << 16);
@@ -62,16 +74,28 @@ __device__ __forceinline__ float warp_sum(float val) {
     return val;
 }
 
+__device__ __forceinline__ float warp_max(float val) {
+#pragma unroll
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
+    }
+    return val;
+}
+
 __device__ __forceinline__ float block_sum(float val, float* shared) {
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid / WARP_SIZE;
     const int lane = tid % WARP_SIZE;
     val = warp_sum(val);
+    if (static_cast<int>(blockDim.x) <= WARP_SIZE) {
+        return val;
+    }
+    const int active_warps = static_cast<int>(blockDim.x) / WARP_SIZE;
     if (lane == 0) {
         shared[warp] = val;
     }
     __syncthreads();
-    val = (tid < WARPS_PER_BLOCK) ? shared[tid] : 0.0f;
+    val = (tid < active_warps) ? shared[tid] : 0.0f;
     if (warp == 0) {
         val = warp_sum(val);
         if (lane == 0) {
@@ -86,20 +110,18 @@ __device__ __forceinline__ float block_max(float val, float* shared) {
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid / WARP_SIZE;
     const int lane = tid % WARP_SIZE;
-#pragma unroll
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-        val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
+    val = warp_max(val);
+    if (static_cast<int>(blockDim.x) <= WARP_SIZE) {
+        return val;
     }
+    const int active_warps = static_cast<int>(blockDim.x) / WARP_SIZE;
     if (lane == 0) {
         shared[warp] = val;
     }
     __syncthreads();
-    val = (tid < WARPS_PER_BLOCK) ? shared[tid] : 0.0f;
+    val = (tid < active_warps) ? shared[tid] : -3.4e38f;
     if (warp == 0) {
-#pragma unroll
-        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-            val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
-        }
+        val = warp_max(val);
         if (lane == 0) {
             shared[0] = val;
         }
@@ -185,19 +207,20 @@ __global__ void core_rope(
     }
     const float* src = x + static_cast<int64_t>(row) * dim;
     float* dst = out + static_cast<int64_t>(row) * dim;
-    for (int i = static_cast<int>(threadIdx.x); i < dim; i += static_cast<int>(blockDim.x)) {
-        if (i < half * 2) {
-            const int pair = i % half;
-            const float angle =
-                rope_angle_for_pair(mode, row, heads, half, meta_fields, pair, freqs, metadata, axes);
-            const float c = cosf(angle);
-            const float s = sinf(angle);
-            const float a = src[pair];
-            const float b = src[pair + half];
-            dst[i] = (i < half) ? (a * c - b * s) : (b * c + a * s);
-        } else {
-            dst[i] = src[i];
-        }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(blockDim.x);
+    for (int pair = tid; pair < half; pair += stride) {
+        const float angle =
+            rope_angle_for_pair(mode, row, heads, half, meta_fields, pair, freqs, metadata, axes);
+        float s, c;
+        sincosf(angle, &s, &c);
+        const float a = src[pair];
+        const float b = src[pair + half];
+        dst[pair] = a * c - b * s;
+        dst[pair + half] = b * c + a * s;
+    }
+    for (int i = 2 * half + tid; i < dim; i += stride) {
+        dst[i] = src[i];
     }
 }
 
@@ -232,21 +255,45 @@ __global__ void core_greedy_partials(
     int local_idx = 0x7fffffff;
     int local_bad = 0;
 
-    for (int col = start + static_cast<int>(threadIdx.x); col < end;
-         col += static_cast<int>(blockDim.x)) {
-        const float v = row_logits[col];
-        const uint32_t bits = __float_as_uint(v);
-        if ((bits & 0x7fffffffu) >= 0x7f800000u) {
-            local_bad = 1;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bdim = static_cast<int>(blockDim.x);
+    if ((start & 3) == 0 && (end & 3) == 0 && aligned16(row_logits)) {
+        const float4* logits4 = reinterpret_cast<const float4*>(row_logits);
+        const int start4 = start >> 2;
+        const int end4 = end >> 2;
+        auto scan = [&](float v, int col) {
+            const uint32_t bits = __float_as_uint(v);
+            if ((bits & 0x7fffffffu) >= 0x7f800000u) {
+                local_bad = 1;
+            }
+            const uint32_t k = ordered_f32_key(v);
+            if (k > local_key || (k == local_key && col < local_idx)) {
+                local_key = k;
+                local_idx = col;
+            }
+        };
+        for (int c4 = start4 + tid; c4 < end4; c4 += bdim) {
+            const float4 v = logits4[c4];
+            const int col = c4 << 2;
+            scan(v.x, col);
+            scan(v.y, col + 1);
+            scan(v.z, col + 2);
+            scan(v.w, col + 3);
         }
-        const uint32_t k = ordered_f32_key(v);
-        if (k > local_key || (k == local_key && col < local_idx)) {
-            local_key = k;
-            local_idx = col;
+    } else {
+        for (int col = start + tid; col < end; col += bdim) {
+            const float v = row_logits[col];
+            const uint32_t bits = __float_as_uint(v);
+            if ((bits & 0x7fffffffu) >= 0x7f800000u) {
+                local_bad = 1;
+            }
+            const uint32_t k = ordered_f32_key(v);
+            if (k > local_key || (k == local_key && col < local_idx)) {
+                local_key = k;
+                local_idx = col;
+            }
         }
     }
-
-    const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid / WARP_SIZE;
     const int lane = tid % WARP_SIZE;
 
@@ -391,18 +438,56 @@ __global__ void core_rms_norm(
         return;
     }
     const int64_t base = static_cast<int64_t>(row) * dim;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(blockDim.x);
+    const int vec_dim = dim >> 2;
+    const int n_vec = (vec_dim + stride - 1) / stride;
+    if ((dim & 3) == 0 && aligned16(out) && aligned16(x) && aligned16(weight)
+        && (gated == 0 || aligned16(gate)) && n_vec <= NORM_CACHE_VECS) {
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+        const float4* w4 = reinterpret_cast<const float4*>(weight);
+        const float4* g4 = (gated != 0) ? reinterpret_cast<const float4*>(gate + base) : nullptr;
+        float4* out4 = reinterpret_cast<float4*>(out + base);
+        float4 cached[NORM_CACHE_VECS];
+        float acc = 0.0f;
+        for (int iter = 0, v = tid; v < vec_dim; ++iter, v += stride) {
+            const float4 vx = x4[v];
+            cached[iter] = vx;
+            acc += vx.x * vx.x + vx.y * vx.y + vx.z * vx.z + vx.w * vx.w;
+        }
+        const float total = block_sum(acc, s_sum);
+        const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+        for (int iter = 0, v = tid; v < vec_dim; ++iter, v += stride) {
+            const float4 vx = cached[iter];
+            const float4 vw = w4[v];
+            float4 vo;
+            vo.x = vx.x * inv * (vw.x + offset);
+            vo.y = vx.y * inv * (vw.y + offset);
+            vo.z = vx.z * inv * (vw.z + offset);
+            vo.w = vx.w * inv * (vw.w + offset);
+            if (g4 != nullptr) {
+                const float4 vg = g4[v];
+                vo.x *= silu_f32(vg.x);
+                vo.y *= silu_f32(vg.y);
+                vo.z *= silu_f32(vg.z);
+                vo.w *= silu_f32(vg.w);
+            }
+            out4[v] = vo;
+        }
+        return;
+    }
+
     float acc = 0.0f;
-    for (int col = static_cast<int>(threadIdx.x); col < dim; col += static_cast<int>(blockDim.x)) {
+    for (int col = tid; col < dim; col += stride) {
         const float v = x[base + col];
         acc += v * v;
     }
     const float total = block_sum(acc, s_sum);
     const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
-    for (int col = static_cast<int>(threadIdx.x); col < dim; col += static_cast<int>(blockDim.x)) {
+    for (int col = tid; col < dim; col += stride) {
         float val = x[base + col] * inv * (weight[col] + offset);
         if (gated != 0) {
-            const float z = gate[base + col];
-            val = val * z / (1.0f + expf(-z));
+            val *= silu_f32(gate[base + col]);
         }
         out[base + col] = val;
     }
@@ -427,15 +512,44 @@ __global__ void core_fusion_norm(
     const float* src = (which == 0 ? embedding : hidden) + static_cast<int64_t>(lane) * dim;
     const float* w = norms + static_cast<int64_t>(which) * dim;
     float* dst = out + static_cast<int64_t>(row) * dim;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(blockDim.x);
+    const int vec_dim = dim >> 2;
+    const int n_vec = (vec_dim + stride - 1) / stride;
+    if ((dim & 3) == 0 && aligned16(dst) && aligned16(src) && aligned16(w)
+        && n_vec <= NORM_CACHE_VECS) {
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4* dst4 = reinterpret_cast<float4*>(dst);
+        float4 cached[NORM_CACHE_VECS];
+        float acc = 0.0f;
+        for (int iter = 0, v = tid; v < vec_dim; ++iter, v += stride) {
+            const float4 vs = src4[v];
+            cached[iter] = vs;
+            acc += vs.x * vs.x + vs.y * vs.y + vs.z * vs.z + vs.w * vs.w;
+        }
+        const float total = block_sum(acc, s_sum);
+        const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+        for (int iter = 0, v = tid; v < vec_dim; ++iter, v += stride) {
+            const float4 vs = cached[iter];
+            const float4 vw = w4[v];
+            dst4[v] = make_float4(
+                vs.x * inv * (vw.x + offset),
+                vs.y * inv * (vw.y + offset),
+                vs.z * inv * (vw.z + offset),
+                vs.w * inv * (vw.w + offset));
+        }
+        return;
+    }
 
     float acc = 0.0f;
-    for (int col = static_cast<int>(threadIdx.x); col < dim; col += static_cast<int>(blockDim.x)) {
+    for (int col = tid; col < dim; col += stride) {
         const float v = src[col];
         acc += v * v;
     }
     const float total = block_sum(acc, s_sum);
     const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
-    for (int col = static_cast<int>(threadIdx.x); col < dim; col += static_cast<int>(blockDim.x)) {
+    for (int col = tid; col < dim; col += stride) {
         dst[col] = src[col] * inv * (w[col] + offset);
     }
 }
@@ -455,8 +569,49 @@ __global__ void core_norm_maximum(
         return;
     }
     const int64_t base = static_cast<int64_t>(row) * dim;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(blockDim.x);
+    const int vec_dim = dim >> 2;
+    const int n_vec = (vec_dim + stride - 1) / stride;
+    if ((dim & 3) == 0 && aligned16(out) && aligned16(x) && aligned16(weight)
+        && n_vec <= NORM_CACHE_VECS) {
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+        const float4* w4 = reinterpret_cast<const float4*>(weight);
+        float4* out4 = reinterpret_cast<float4*>(out + base);
+        float4 cached[NORM_CACHE_VECS];
+        float acc = 0.0f;
+        for (int iter = 0, v = tid; v < vec_dim; ++iter, v += stride) {
+            const float4 vx = x4[v];
+            cached[iter] = vx;
+            acc += vx.x * vx.x + vx.y * vx.y + vx.z * vx.z + vx.w * vx.w;
+        }
+        const float total = block_sum(acc, s_buf);
+        const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+
+        float local_max = 0.0f;
+        for (int iter = 0, v = tid; v < vec_dim; ++iter, v += stride) {
+            const float4 vx = cached[iter];
+            const float4 vw = w4[v];
+            const float4 vo = make_float4(
+                vx.x * inv * (vw.x + offset),
+                vx.y * inv * (vw.y + offset),
+                vx.z * inv * (vw.z + offset),
+                vx.w * inv * (vw.w + offset));
+            out4[v] = vo;
+            local_max = fmaxf(local_max, fabsf(vo.x));
+            local_max = fmaxf(local_max, fabsf(vo.y));
+            local_max = fmaxf(local_max, fabsf(vo.z));
+            local_max = fmaxf(local_max, fabsf(vo.w));
+        }
+        const float max_abs = block_max(local_max, s_buf);
+        if (tid == 0) {
+            scale[row] = fmaxf(max_abs / 448.0f, 1.0e-12f);
+        }
+        return;
+    }
+
     float acc = 0.0f;
-    for (int col = static_cast<int>(threadIdx.x); col < dim; col += static_cast<int>(blockDim.x)) {
+    for (int col = tid; col < dim; col += stride) {
         const float v = x[base + col];
         acc += v * v;
     }
@@ -464,13 +619,13 @@ __global__ void core_norm_maximum(
     const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
 
     float local_max = 0.0f;
-    for (int col = static_cast<int>(threadIdx.x); col < dim; col += static_cast<int>(blockDim.x)) {
+    for (int col = tid; col < dim; col += stride) {
         const float val = x[base + col] * inv * (weight[col] + offset);
         out[base + col] = val;
         local_max = fmaxf(local_max, fabsf(val));
     }
     const float max_abs = block_max(local_max, s_buf);
-    if (threadIdx.x == 0) {
+    if (tid == 0) {
         scale[row] = fmaxf(max_abs / 448.0f, 1.0e-12f);
     }
 }
@@ -541,10 +696,12 @@ __global__ void core_mlp_silu_mul(
     const float* __restrict__ gate,
     const float* __restrict__ up,
     int len) {
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
     if (idx < len) {
-        const float x = gate[idx];
-        out[idx] = (x / (1.0f + expf(-x))) * up[idx];
+        const float g = gate[idx];
+        const float silu = g / (1.0f + expf(-g));
+        out[idx] = silu * up[idx];
     }
 }
 
@@ -553,10 +710,12 @@ __global__ void core_mlp_silu_mul_pdl(
     const float* __restrict__ gate,
     const float* __restrict__ up,
     int len) {
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
     if (idx < len) {
-        const float x = gate[idx];
-        out[idx] = (x / (1.0f + expf(-x))) * up[idx];
+        const float g = gate[idx];
+        const float silu = g / (1.0f + expf(-g));
+        out[idx] = silu * up[idx];
     }
     pdl_signal();
 }
@@ -566,7 +725,8 @@ __global__ void core_mlp_residual(
     const float* __restrict__ down,
     const float* __restrict__ x,
     int len) {
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
     if (idx < len) {
         out[idx] = down[idx] + x[idx];
     }
@@ -718,7 +878,8 @@ __global__ void core_unary(
     const float* __restrict__ x,
     int len,
     int op) {
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
     if (idx >= len) {
         return;
     }
@@ -733,14 +894,17 @@ __global__ void core_binary(
     const float* __restrict__ b,
     int len,
     int op) {
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-    if (idx < len) {
-        out[idx] = (op == 0) ? (a[idx] + b[idx]) : (a[idx] * b[idx]);
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
+    if (idx >= len) {
+        return;
     }
+    out[idx] = (op == 0) ? (a[idx] + b[idx]) : (a[idx] * b[idx]);
 }
 
 __global__ void core_copy(float* __restrict__ out, const float* __restrict__ x, int len) {
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
     if (idx < len) {
         out[idx] = x[idx];
     }
@@ -771,7 +935,8 @@ __global__ void core_scale(
     const float* __restrict__ x,
     const float* __restrict__ scalar,
     int len) {
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
     if (idx < len) {
         out[idx] = x[idx] * scalar[0];
     }
@@ -796,7 +961,8 @@ __global__ void core_split(
 }
 
 __global__ void core_zero(float* __restrict__ out, int len) {
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
     if (idx < len) {
         out[idx] = 0.0f;
     }
@@ -823,21 +989,92 @@ __global__ void core_moe_route(
     const float* row_scores = scores + static_cast<int64_t>(row) * experts;
     float* row_out = out + static_cast<int64_t>(row) * (2 * active);
 
+    if (static_cast<int>(blockDim.x) == WARP_SIZE && experts <= MAX_WARP_ROUTE_EXPERTS) {
+        const int lane = static_cast<int>(threadIdx.x);
+        const int count = (lane < experts) ? ((experts - 1 - lane) / WARP_SIZE + 1) : 0;
+        float vals[MAX_ROUTE_PER_LANE];
+        float local_max = -3.4e38f;
+        for (int i = 0; i < count; ++i) {
+            const float v = row_scores[lane + i * WARP_SIZE];
+            vals[i] = v;
+            local_max = fmaxf(local_max, v);
+        }
+        float row_max = 0.0f;
+        float total_exp = 0.0f;
+        if (normalize == 0) {
+            row_max = warp_max(local_max);
+            float local_exp = 0.0f;
+            for (int i = 0; i < count; ++i) {
+                local_exp += expf(vals[i] - row_max);
+            }
+            total_exp = warp_sum(local_exp);
+        }
+        uint32_t used = 0u;
+        float selected_sum = 0.0f;
+        for (int rank = 0; rank < active; ++rank) {
+            float best_val = -3.4e38f;
+            int best_id = 0x7fffffff;
+            int best_slot = -1;
+            for (int i = 0; i < count; ++i) {
+                if ((used & (1u << i)) == 0u) {
+                    const int col = lane + i * WARP_SIZE;
+                    const float val = vals[i];
+                    if (val > best_val || (val == best_val && col < best_id)) {
+                        best_val = val;
+                        best_id = col;
+                        best_slot = i;
+                    }
+                }
+            }
+#pragma unroll
+            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best_val, offset);
+                const int oi = __shfl_xor_sync(0xffffffffu, best_id, offset);
+                if (ov > best_val || (ov == best_val && oi < best_id)) {
+                    best_val = ov;
+                    best_id = oi;
+                }
+            }
+            if (normalize != 0 && rank == 0) {
+                row_max = best_val;
+            }
+            if (best_slot >= 0 && (lane + best_slot * WARP_SIZE) == best_id) {
+                used |= (1u << best_slot);
+            }
+            if (lane == 0) {
+                const float prob = expf(best_val - row_max);
+                row_out[rank] = static_cast<float>(best_id);
+                row_out[active + rank] = prob;
+                selected_sum += prob;
+            }
+        }
+        float denom = (normalize != 0) ? selected_sum : total_exp;
+        denom = __shfl_sync(0xffffffffu, denom, 0);
+        for (int rank = lane; rank < active; rank += WARP_SIZE) {
+            row_out[active + rank] = row_out[active + rank] / denom;
+        }
+        return;
+    }
+
     float local_max = -3.4e38f;
     for (int col = static_cast<int>(threadIdx.x); col < experts; col += static_cast<int>(blockDim.x)) {
         local_max = fmaxf(local_max, row_scores[col]);
     }
     const float row_max = block_max(local_max, s_buf);
 
-    float local_exp = 0.0f;
-    for (int col = static_cast<int>(threadIdx.x); col < experts; col += static_cast<int>(blockDim.x)) {
-        local_exp += expf(row_scores[col] - row_max);
+    float total_exp = 0.0f;
+    if (normalize == 0) {
+        float local_exp = 0.0f;
+        for (int col = static_cast<int>(threadIdx.x); col < experts; col += static_cast<int>(blockDim.x)) {
+            local_exp += expf(row_scores[col] - row_max);
+        }
+        total_exp = block_sum(local_exp, s_buf);
     }
-    const float total_exp = block_sum(local_exp, s_buf);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid / WARP_SIZE;
     const int lane = tid % WARP_SIZE;
+    const int active_warps = static_cast<int>(blockDim.x) / WARP_SIZE;
     float selected_sum = 0.0f;
 
     for (int rank = 0; rank < active; ++rank) {
@@ -874,8 +1111,8 @@ __global__ void core_moe_route(
         }
         __syncthreads();
         if (warp == 0) {
-            float wb = (lane < WARPS_PER_BLOCK) ? s_buf[lane] : -3.4e38f;
-            int wi = (lane < WARPS_PER_BLOCK) ? s_idx[lane] : 0x7fffffff;
+            float wb = (lane < active_warps) ? s_buf[lane] : -3.4e38f;
+            int wi = (lane < active_warps) ? s_idx[lane] : 0x7fffffff;
 #pragma unroll
             for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
                 const float ov = __shfl_xor_sync(0xffffffffu, wb, offset);
@@ -909,21 +1146,60 @@ __global__ void core_moe_combine(
     int rows,
     int active,
     int hidden) {
-    const int total = rows * hidden;
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-    if (idx >= total) {
+    const int row = static_cast<int>(blockIdx.y);
+    if (row >= rows) {
         return;
     }
-    const int row = idx / hidden;
-    const int col = idx % hidden;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int col_tid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;
+    const int col_stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
     const float* row_routes = routes + static_cast<int64_t>(row) * (2 * active);
-    float sum = 0.0f;
-    for (int a = 0; a < active; ++a) {
-        const float weight = row_routes[active + a];
-        const float val = x[(static_cast<int64_t>(row) * active + a) * hidden + col];
-        sum += val * weight;
+    float* row_out = out + static_cast<int64_t>(row) * hidden;
+    const float* row_x = x + static_cast<int64_t>(row) * active * hidden;
+
+    if (active <= MAX_COMBINE_ACTIVE) {
+        __shared__ float s_weights[MAX_COMBINE_ACTIVE];
+        if (tid < active) {
+            s_weights[tid] = row_routes[active + tid];
+        }
+        __syncthreads();
+        const int vec_hidden = hidden >> 2;
+        if ((hidden & 3) == 0 && aligned16(out) && aligned16(x)) {
+            float4* out4 = reinterpret_cast<float4*>(row_out);
+            for (int v = col_tid; v < vec_hidden; v += col_stride) {
+                float sx = 0.0f;
+                float sy = 0.0f;
+                float sz = 0.0f;
+                float sw = 0.0f;
+                for (int a = 0; a < active; ++a) {
+                    const float w = s_weights[a];
+                    const float4 vx = reinterpret_cast<const float4*>(row_x + static_cast<int64_t>(a) * hidden)[v];
+                    sx += vx.x * w;
+                    sy += vx.y * w;
+                    sz += vx.z * w;
+                    sw += vx.w * w;
+                }
+                out4[v] = make_float4(sx, sy, sz, sw);
+            }
+            return;
+        }
+        for (int col = col_tid; col < hidden; col += col_stride) {
+            float sum = 0.0f;
+            for (int a = 0; a < active; ++a) {
+                sum += row_x[static_cast<int64_t>(a) * hidden + col] * s_weights[a];
+            }
+            row_out[col] = sum;
+        }
+        return;
     }
-    out[idx] = sum;
+
+    for (int col = col_tid; col < hidden; col += col_stride) {
+        float sum = 0.0f;
+        for (int a = 0; a < active; ++a) {
+            sum += row_x[static_cast<int64_t>(a) * hidden + col] * row_routes[active + a];
+        }
+        row_out[col] = sum;
+    }
 }
 
 __global__ void core_moe_expert_dense_bf16(

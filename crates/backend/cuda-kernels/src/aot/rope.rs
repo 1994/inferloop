@@ -94,8 +94,9 @@ impl Rope for FatbinRope {
 
         let entries = core_entries(self.ordinal)?;
         let function = entries.function("core_rope")?;
+        let work_items = half.max(head_dim.saturating_sub(half * 2));
         let threads = u32_of(
-            head_dim
+            work_items
                 .next_power_of_two()
                 .clamp(MIN_ROPE_THREADS, MAX_ROPE_THREADS),
         )?;
