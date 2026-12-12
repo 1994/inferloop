@@ -87,16 +87,17 @@ impl AttentionProfile {
             } = node.op
             {
                 found = true;
-                if node.states.is_empty()
-                    || !catalog::supported(
-                        architecture,
-                        query_heads,
-                        kv_heads,
-                        head_dim,
-                        width,
-                        window.unwrap_or(0),
-                    )
-                {
+                // vLLM's FlashAttention backend gates on head size, dtype and capability
+                // only; a node whose KV state is attached elsewhere must not force the
+                // canonical fallback.
+                if !catalog::supported(
+                    architecture,
+                    query_heads,
+                    kv_heads,
+                    head_dim,
+                    width,
+                    window.unwrap_or(0),
+                ) {
                     return false;
                 }
             }
