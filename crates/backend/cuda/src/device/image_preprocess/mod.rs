@@ -19,9 +19,8 @@ use self::staging::UploadPool;
 use self::tables::TableCache;
 use crate::device::{CudaDevice, device_error};
 use infer_core::{Error, ErrorCode, Result};
-use infer_cuda_kernels::contract::target::ImageKernel;
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::Function;
+use infer_cuda_kernels::contract::target::{Arch, ImageKernel};
+use infer_cuda_kernels::runtime::{Allocation, Function, Module, image_preprocess_image};
 use infer_ir::{EncodedImageInput, ImageTransform};
 use infer_spi::ImagePreprocessing;
 use std::sync::Arc;
@@ -90,12 +89,32 @@ impl Processor {
     /// Returns an error when a qualified device cannot load its embedded CUDA kernel.
     pub fn load(device: &CudaDevice) -> Result<Option<Self>> {
         let driver = CudaDevice::driver_version()?;
-        let ptx = match device.target().image_kernel(driver)? {
-            Some(ImageKernel::Sm120) => PTX,
-            Some(ImageKernel::Portable) => PORTABLE_PTX,
-            None => return Ok(None),
+        let Some(selected) = device.target().image_kernel(driver)? else {
+            return Ok(None);
+        };
+        if device.target() != Arch::Sm70
+            && let Some(fatbin) = image_preprocess_image()
+        {
+            return Self::load_image(device, fatbin).map(Some);
+        }
+        let ptx = match selected {
+            ImageKernel::Sm120 => PTX,
+            ImageKernel::Portable => PORTABLE_PTX,
         };
         Self::load_kernel(device, ptx).map(Some)
+    }
+
+    fn load_image(device: &CudaDevice, image: &[u8]) -> Result<Self> {
+        let module = device.tile().load_image(image).map_err(|error| {
+            Error::new(
+                ErrorCode::Backend,
+                format!(
+                    "failed to load CUDA image preprocessing fatbin on {:?}: {error}",
+                    device.target()
+                ),
+            )
+        })?;
+        Self::from_module(device, &module)
     }
 
     fn load_kernel(device: &CudaDevice, ptx: &str) -> Result<Self> {
@@ -108,6 +127,10 @@ impl Processor {
                 ),
             )
         })?;
+        Self::from_module(device, &module)
+    }
+
+    fn from_module(device: &CudaDevice, module: &Module) -> Result<Self> {
         let context = device.runtime();
         let decoder = Arc::new(LazyDecoder::new(context.clone(), device.target()));
         let capability = Arc::new(capability::DeviceCapability::new(Arc::clone(&decoder)));

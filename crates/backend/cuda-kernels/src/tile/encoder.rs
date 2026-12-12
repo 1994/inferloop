@@ -12,9 +12,8 @@ use crate::contract::encoder::{
     EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode,
     EncoderQkvBuffers, EncoderQkvNormRope, EncoderQkvVariant,
 };
-use crate::tile::backend_error;
-use crate::tile::runtime::{Argument, KernelLaunch};
-use cuda_core::{Device, Function};
+use crate::tile::fatbin::{LoadedFatbin, MIN_SM80};
+use crate::tile::runtime::{Argument, Function, KernelLaunch};
 use infer_core::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -22,8 +21,9 @@ use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Compiled portable `SM_80+` PTX built from `encoder_ops.cu` during CUDA `tile` builds.
-const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/encoder-ops-sm80.ptx"));
+/// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + PTX fallback) built from
+/// `encoder_ops.cu` during CUDA `tile` builds.
+const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/encoder-ops.fatbin"));
 /// Threads per block for 256-thread row kernels.
 const BLOCK_THREADS_256: u32 = 256;
 /// Threads per block for 128-thread row/head kernels.
@@ -90,7 +90,7 @@ struct Entries(BTreeMap<&'static str, Arc<Function>>);
 fn ptx_sha256_hex() -> &'static str {
     static DIGEST: OnceLock<String> = OnceLock::new();
     DIGEST.get_or_init(|| {
-        let bytes = Sha256::digest(PTX.as_bytes());
+        let bytes = Sha256::digest(FATBIN);
         let mut hex = String::with_capacity(bytes.len() * 2);
         for byte in bytes {
             let _ = write!(&mut hex, "{byte:02x}");
@@ -107,17 +107,15 @@ fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     if let Some(entries) = cached {
         return Ok(entries);
     }
-    let device = Device::new(ordinal).map_err(backend_error)?;
-    let loaded = match device.load_module_from_ptx_src(PTX) {
-        Ok(module) => {
+    let loaded = match LoadedFatbin::load(ordinal, "encoder-ops", MIN_SM80, FATBIN)? {
+        Some(module) => {
             let mut functions = BTreeMap::new();
             for name in ENTRIES {
-                let function = module.load_function(name).map_err(backend_error)?;
-                functions.insert(name, Arc::new(function));
+                functions.insert(name, module.function(name)?);
             }
             Some(Arc::new(Entries(functions)))
         }
-        Err(_) => None,
+        None => None,
     };
     Ok(cache
         .lock()

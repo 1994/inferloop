@@ -13,7 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include "infer_math.h"
-#if !defined(INFER_NO_CLUSTER)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #include <cooperative_groups.h>
 #endif
 
@@ -45,11 +45,13 @@ constexpr int MAX_EXPERTS = 1024;
 constexpr int MAX_SOURCES = 8;
 // Values of each source one depth-mix thread keeps in registers.
 constexpr int MIX_VALUES = 8;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // CTAs that share one decode row of a clustered depth mix, and the values each thread keeps.
 constexpr int MIX_CLUSTER = 8;
 constexpr int CLUSTER_VALUES = 4;
 // Queries one clustered depth-mix launch takes (a looped layer's four message queries).
 constexpr int MAX_MIX_QUERIES = 4;
+#endif
 constexpr int MAX_HEAD_DIM = 256;
 // Attention launches up to MAX_ATTENTION_THREADS per (row, head), a multiple of 2 * KEY_LANES:
 // groups of KEY_LANES lanes share one key.
@@ -60,10 +62,12 @@ constexpr int MAX_PER_LANE = MAX_HEAD_DIM / KEY_LANES;
 // The merge folds the upper half of the groups onto the lower half, so shared memory holds half
 // of the groups' partial outputs.
 constexpr int MAX_MERGED_GROUPS = MAX_ATTENTION_GROUPS / 2;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // CTAs that share one decode (row, head) of the clustered attention, and the threads of each.
 constexpr int ATTENTION_CLUSTER = 8;
 constexpr int CLUSTER_ATTENTION_THREADS = 256;
 constexpr int CLUSTER_GROUPS = CLUSTER_ATTENTION_THREADS / KEY_LANES;
+#endif
 
 // Shared state of one attention block: the bias profile and each group's partial softmax.
 struct AttentionScratch {
@@ -280,7 +284,7 @@ __device__ __forceinline__ void attend(
 }
 
 
-#if !defined(INFER_NO_CLUSTER)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // Shared state of one clustered attention CTA: its groups' running softmax states, then the
 // CTA's merged state, which the other CTAs of the cluster read.
 struct ClusterScratch {
@@ -832,7 +836,7 @@ __global__ void inkling_depth_mix(
     }
 }
 
-#if !defined(INFER_NO_CLUSTER)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // The depth mixes of a few decode rows by up to MAX_MIX_QUERIES queries, each row spread over a
 // cluster of MIX_CLUSTER CTAs: CTA r keeps the r-th slice of the row of every source in registers,
 // the CTAs exchange their partial squares and per-query dots through distributed shared memory
@@ -1114,7 +1118,7 @@ __global__ void inkling_sigmoid_route(
     }
 }
 
-#if !defined(INFER_NO_CLUSTER)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // The clustered form of `inkling_attention_f32` for decode lanes; launched as
 // ATTENTION_CLUSTER CTAs of CLUSTER_ATTENTION_THREADS per (row, head).
 __global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_f32_cluster(
@@ -1143,7 +1147,7 @@ __global__ void inkling_attention_f32(
                  key_scale, value_scale);
 }
 
-#if !defined(INFER_NO_CLUSTER)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // The clustered form of `inkling_attention_f16` for decode lanes; launched as
 // ATTENTION_CLUSTER CTAs of CLUSTER_ATTENTION_THREADS per (row, head).
 __global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_f16_cluster(
@@ -1172,7 +1176,7 @@ __global__ void inkling_attention_f16(
                  key_scale, value_scale);
 }
 
-#if !defined(INFER_NO_CLUSTER)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // The clustered form of `inkling_attention_fp8` for decode lanes; launched as
 // ATTENTION_CLUSTER CTAs of CLUSTER_ATTENTION_THREADS per (row, head).
 __global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_fp8_cluster(

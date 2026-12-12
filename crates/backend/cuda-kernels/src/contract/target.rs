@@ -114,14 +114,14 @@ impl Arch {
     #[must_use]
     pub const fn compute_dtypes(self) -> &'static [DType] {
         match self {
-            Self::Sm120 => &[
+            Self::Sm100 | Self::Sm103 | Self::Sm120 => &[
                 DType::F32,
                 DType::Bf16,
                 DType::Fp8E4M3,
                 DType::Fp8E5M2,
                 DType::Fp4E2M1,
             ],
-            Self::Sm90 => &[DType::F32, DType::Bf16, DType::Fp8E4M3, DType::Fp8E5M2],
+            Self::Sm89 | Self::Sm90 => &[DType::F32, DType::Bf16, DType::Fp8E4M3, DType::Fp8E5M2],
             _ => &[DType::F32, DType::Bf16],
         }
     }
@@ -137,7 +137,7 @@ impl Arch {
     /// Hopper cannot execute native FP4; other profiles require validation.
     pub fn require_native_nvfp4(self) -> Result<()> {
         match self {
-            Self::Sm120 => Ok(()),
+            Self::Sm100 | Self::Sm103 | Self::Sm120 => Ok(()),
             Self::Sm90 => Err(Error::unsupported(
                 "sm_90 has no native FP4 type; use the DecodedBf16 model-loading policy",
             )),

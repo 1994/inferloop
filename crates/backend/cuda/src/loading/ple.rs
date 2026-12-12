@@ -6,6 +6,7 @@
 //! kernel. When VRAM is tight (for example a 32 GiB GPU hosting a 26 GiB backbone and a 20 GiB
 //! PLE table), residency falls back automatically to host `mmap` with pinned F32 row staging.
 use super::phase::LoadProgress;
+use super::staging::drain_on_err;
 use crate::constants::{MAX_VERIFICATION_WIDTH, MIB, PREFILL_LANES};
 use crate::device::{CudaDevice, DeviceProfile, PinnedUpload};
 use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
@@ -374,13 +375,14 @@ impl DevicePle {
         let chunk_cap = raw_bytes.clamp(1, PLE_UPLOAD_CHUNK_BYTES);
         let mut chunk_upload: PinnedUpload<u8> = PinnedUpload::double(device, chunk_cap)?;
         let mut offset = 0usize;
-        table.for_each_raw_chunk(chunk_cap, |chunk| {
+        let upload = table.for_each_raw_chunk(chunk_cap, |chunk| {
             chunk_upload.copy_at(device, &dev_table, offset, chunk)?;
             offset += chunk.len();
             progress.advance_bytes(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
             Ok(())
-        })?;
-        // Drain chunk uploads before dropping the temporary double-buffered pinned ring.
+        });
+        // Drain chunk uploads before dropping the temporary double-buffered pinned ring, even on error.
+        drain_on_err(device, upload)?;
         device.drain()?;
         if offset != raw_bytes {
             return Err(Error::invariant("PLE chunked upload byte count mismatch"));

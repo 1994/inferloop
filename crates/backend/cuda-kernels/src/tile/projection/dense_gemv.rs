@@ -18,23 +18,17 @@ use crate::contract::kernels::{
 };
 use crate::contract::recording::{Foreign, Recording};
 use crate::tile::backend_error;
-use crate::tile::runtime::{Argument, KernelLaunch};
-use cuda_core::sys::{
-    CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT as MULTIPROCESSORS,
-    cuDeviceGetAttribute, cuOccupancyMaxActiveBlocksPerMultiprocessor,
-    cudaError_enum_CUDA_SUCCESS as CUDA_SUCCESS,
-};
-use cuda_core::{Device, Function};
+use crate::tile::fatbin::{LoadedFatbin, MIN_SM80};
+use crate::tile::runtime::{Argument, Function, KernelLaunch};
 use infer_core::{Error, Result};
 use infer_ir::{CodeOffset, GROUPED_INT_SPAN};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// SM90+ PTX with programmatic dependent launch (Hopper and Blackwell).
-const PTX_SM90: &str = include_str!(concat!(env!("OUT_DIR"), "/dense-gemv-sm90.ptx"));
-/// Portable SM80+ PTX without programmatic dependent launch (Ampere and Ada).
-const PTX_PORTABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/dense-gemv-sm80.ptx"));
+/// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + PTX fallback) built from
+/// `dense_gemv.cu`, enabling PDL on `SM_90+`.
+const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dense-gemv.fatbin"));
 /// Threads of one CTA for splits 1, 2 and 4: four warps.
 const THREADS: u32 = 128;
 /// Threads of one split-8 CTA: eight warps per narrow output row.
@@ -185,20 +179,13 @@ fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         .clone())
 }
 
-/// Load every entry on `ordinal`; a module the driver refuses means the device lacks the kernel.
+/// Load every entry on `ordinal`; returns `Ok(None)` on devices below `SM_80`.
 fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
-    let device = Device::new(ordinal).map_err(backend_error)?;
-    let (module, pdl) = match device.load_module_from_ptx_src(PTX_SM90) {
-        Ok(module) => (module, true),
-        Err(_) => match device.load_module_from_ptx_src(PTX_PORTABLE) {
-            Ok(module) => (module, false),
-            Err(_) => return Ok(None),
-        },
+    let Some(module) = LoadedFatbin::load(ordinal, "dense-gemv", MIN_SM80, FATBIN)? else {
+        return Ok(None);
     };
-    let multiprocessors = query(|value| {
-        // SAFETY: `device` is live and `value` is a live output.
-        unsafe { cuDeviceGetAttribute(value, MULTIPROCESSORS, device.cu_device()) }
-    })?;
+    let pdl = module.has_pdl();
+    let multiprocessors = module.multiprocessors();
     let mut functions = BTreeMap::new();
     for kind in [
         EntryKind::SingleBf16,
@@ -208,35 +195,18 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     ] {
         for &split in kind.splits() {
             let threads = cta_threads(split);
-            let function = Arc::new(
-                module
-                    .load_function(&format!("{}s{split}", kind.prefix()))
+            let function = module.function(&format!("{}s{split}", kind.prefix()))?;
+            let resident = usize::try_from(
+                function
+                    .max_active_blocks_per_multiprocessor(threads, 0)
                     .map_err(backend_error)?,
-            );
-            // SAFETY: `function` belongs to the live module, which it keeps loaded.
-            let handle = unsafe { function.cu_function() };
-            let resident = query(|value| {
-                // SAFETY: `handle` belongs to the live module and `value` is a live output; the
-                // entry takes no dynamic shared memory.
-                unsafe {
-                    cuOccupancyMaxActiveBlocksPerMultiprocessor(
-                        value,
-                        handle,
-                        threads.cast_signed(),
-                        0,
-                    )
-                }
-            })?;
+            )
+            .map_err(|_| Error::invalid("dense GEMV active blocks exceed usize"))?;
             let wave = multiprocessors * resident.max(1);
             functions.insert((kind, split), Entry { function, wave });
         }
     }
-    let fetch = |name: &str| -> Result<Arc<Function>> {
-        module
-            .load_function(name)
-            .map(Arc::new)
-            .map_err(backend_error)
-    };
+    let fetch = |name: &str| -> Result<Arc<Function>> { module.function(name) };
     let extra = ExtraEntries {
         mma_rows8: fetch("dense_mma_rows8")?,
         mma_rows16: fetch("dense_mma_rows16")?,
@@ -262,18 +232,6 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         multiprocessors,
         pdl,
     })))
-}
-
-/// One positive integer the driver writes through `call`.
-fn query(call: impl FnOnce(*mut i32) -> u32) -> Result<usize> {
-    let mut value = 0;
-    let status = call(&raw mut value);
-    if status != CUDA_SUCCESS {
-        return Err(Error::invariant(format!(
-            "dense GEMV device query failed: {status}"
-        )));
-    }
-    usize::try_from(value).map_err(|_| Error::invalid("negative dense GEMV device query"))
 }
 
 const fn cta_threads(split: usize) -> u32 {

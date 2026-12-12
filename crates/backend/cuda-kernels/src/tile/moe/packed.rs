@@ -9,19 +9,17 @@ use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::kernels::{ExpertSwigluRecorded, ExpertWeight, RouteCompaction};
 use crate::contract::plan::{ExpertPlan, RoutePlan};
 use crate::contract::recording::{Foreign, Recording};
-use crate::tile::backend_error;
-use crate::tile::runtime::{Argument, KernelLaunch};
-use cuda_core::{Device, Function};
+use crate::tile::fatbin::{LoadedFatbin, MIN_SM80};
+use crate::tile::runtime::{Argument, Function, KernelLaunch};
 use infer_core::{Error, Result};
 use infer_ir::GroupedIntFormat;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// SM90+ PTX with programmatic dependent launch (Hopper and Blackwell).
-const PTX_SM90: &str = include_str!(concat!(env!("OUT_DIR"), "/expert-ops-sm90.ptx"));
-/// Portable SM80+ PTX without programmatic dependent launch (Ampere and Ada).
-const PTX_PORTABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/expert-ops-sm80.ptx"));
+/// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + PTX fallback) built from
+/// `expert_ops.cu`, enabling PDL on `SM_90+`.
+const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert-ops.fatbin"));
 /// Threads of one block: eight warps, one output each.
 const THREADS: u32 = 256;
 /// Threads of one fused down+combine block: four warps so narrow row counts fill all SMs.
@@ -132,22 +130,15 @@ struct Entries {
 /// The loaded entries of one device; `None` when it cannot load either PTX tier.
 type Loaded = Option<Arc<Entries>>;
 
-/// Load the highest PTX tier accepted by device `ordinal`.
+/// Load the embedded multi-architecture fatbin on device `ordinal`.
 fn load_module(ordinal: usize) -> Result<Loaded> {
-    let device = Device::new(ordinal).map_err(backend_error)?;
-    let (module, pdl) = match device.load_module_from_ptx_src(PTX_SM90) {
-        Ok(module) => (module, true),
-        Err(_) => match device.load_module_from_ptx_src(PTX_PORTABLE) {
-            Ok(module) => (module, false),
-            Err(_) => return Ok(None),
-        },
+    let Some(module) = LoadedFatbin::load(ordinal, "expert-ops", MIN_SM80, FATBIN)? else {
+        return Ok(None);
     };
+    let pdl = module.has_pdl();
     let mut functions = BTreeMap::new();
     for name in ENTRIES {
-        functions.insert(
-            name,
-            Arc::new(module.load_function(name).map_err(backend_error)?),
-        );
+        functions.insert(name, module.function(name)?);
     }
     Ok(Some(Arc::new(Entries { functions, pdl })))
 }

@@ -2,7 +2,7 @@ use super::experts;
 use super::head_padding::{HeadPadding, Pad, rotary_frequencies};
 use super::kv_scales;
 use super::phase::{self, LoadProgress};
-use super::staging::{WeightStager, visit_source_bytes};
+use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
 use super::{Draft, LoadOptions, floats};
 use crate::constants::FUSED_VERIFY_LANES;
 use crate::constants::GIB;
@@ -249,7 +249,7 @@ fn bind_tensors(
     };
     bind_non_bank_tensors(package, &mut targets, &bank_ids, &mut stager, &mut progress)
         .map_err(|e| progress.fail(&e))?;
-    WeightStager::finish(device).map_err(|e| progress.fail(&e))?;
+    stager.finish().map_err(|e| progress.fail(&e))?;
     progress.finish();
     Ok(())
 }
@@ -258,7 +258,7 @@ fn bind_non_bank_tensors(
     package: &mut QuantizedPackage,
     targets: &mut BindingTargets<'_>,
     bank_ids: &BTreeSet<TensorId>,
-    stager: &mut WeightStager,
+    stager: &mut WeightStager<'_>,
     progress: &mut LoadProgress,
 ) -> Result<()> {
     let projections = graph_input_set(&package.graph, |op| *op == TensorOp::Linear, 1);
@@ -341,7 +341,7 @@ fn bind_non_bank_tensors(
 fn bind_projection_tensor(
     package: &mut QuantizedPackage,
     targets: &mut BindingTargets<'_>,
-    stager: &mut WeightStager,
+    stager: &mut WeightStager<'_>,
     progress: &mut LoadProgress,
     tensor_id: TensorId,
     shape: &[usize],
@@ -360,34 +360,38 @@ fn bind_projection_tensor(
             progress.advance_bytes(n);
         })?,
     };
-    bind_activation(package, source, targets.weights, tensor_id)?;
-    let tiling = select_tiling(
-        targets.device,
-        &projection,
-        targets.profile,
-        targets.tuning_source,
-        targets.tuning,
-    )?;
-    targets.weights.tiling.insert(tensor_id, tiling);
-    // A tied output projection shares its storage with the input embedding, so the very same weight
-    // must also be reachable by the embedding lookup.
-    if is_tied_embedding {
-        if let Some(shared) = projection.dense() {
-            targets
-                .weights
-                .embeddings
-                .insert(tensor_id, shared.allocation().clone());
-        } else {
-            let values = package
-                .decoded(&source.data().name)?
-                .ok_or_else(|| Error::unsupported("tied grouped-int embedding"))?;
-            let values = values.into_iter().map(bf16::from_f32).collect();
-            targets
-                .weights
-                .embeddings
-                .insert(tensor_id, targets.device.runtime().upload(values)?);
+    let finalize = (|| -> Result<()> {
+        bind_activation(package, source, targets.weights, tensor_id)?;
+        let tiling = select_tiling(
+            targets.device,
+            &projection,
+            targets.profile,
+            targets.tuning_source,
+            targets.tuning,
+        )?;
+        targets.weights.tiling.insert(tensor_id, tiling);
+        // A tied output projection shares its storage with the input embedding, so the very same weight
+        // must also be reachable by the embedding lookup.
+        if is_tied_embedding {
+            if let Some(shared) = projection.dense() {
+                targets
+                    .weights
+                    .embeddings
+                    .insert(tensor_id, shared.allocation().clone());
+            } else {
+                let values = package
+                    .decoded(&source.data().name)?
+                    .ok_or_else(|| Error::unsupported("tied grouped-int embedding"))?;
+                let values = values.into_iter().map(bf16::from_f32).collect();
+                targets
+                    .weights
+                    .embeddings
+                    .insert(tensor_id, targets.device.runtime().upload(values)?);
+            }
         }
-    }
+        Ok(())
+    })();
+    drain_on_err(targets.device, finalize)?;
     targets.weights.projections.insert(tensor_id, projection);
     progress.mark_item_done();
     Ok(())
@@ -397,12 +401,12 @@ fn upload_embedding(
     device: &CudaDevice,
     package: &mut QuantizedPackage,
     data: &WeightSource,
-    stager: &mut WeightStager,
+    stager: &mut WeightStager<'_>,
     on_chunk: &mut impl FnMut(u64),
 ) -> Result<Allocation<bf16>> {
     if data.dtype == TensorDtype::BF16 {
         return visit_source_bytes(package, data, MAX_EMBEDDING_READ_BYTES, |bytes| {
-            stager.upload_bf16(device, bytes, on_chunk)
+            stager.upload_bf16(bytes, on_chunk)
         });
     }
     let values = embedding_rows(package, data)?;

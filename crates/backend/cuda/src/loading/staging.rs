@@ -13,19 +13,26 @@ const WEIGHT_UPLOAD_CHUNK_BYTES: usize = 16 * MIB;
 const BF16_BYTES: usize = size_of::<bf16>();
 
 /// Reusable double-buffered pinned uploader shared across a checkpoint load.
-pub(super) struct WeightStager {
+///
+/// Any enqueued asynchronous transfers are drained either explicitly via [`Self::finish`] or on
+/// drop before the underlying pinned host ring is released.
+pub(super) struct WeightStager<'a> {
+    device: &'a CudaDevice,
     upload: PinnedUpload<u8>,
     chunk_bytes: usize,
+    drained: bool,
 }
 
-impl WeightStager {
-    /// Allocate a double-buffered `16 MiB` pinned staging ring for this device.
+impl<'a> WeightStager<'a> {
+    /// Allocate a double-buffered `16 MiB` pinned staging ring for `device`.
     /// # Errors
     /// Rejects failed pinned host memory or CUDA event allocation.
-    pub(super) fn new(device: &CudaDevice) -> Result<Self> {
+    pub(super) fn new(device: &'a CudaDevice) -> Result<Self> {
         Ok(Self {
+            device,
             upload: PinnedUpload::double(device, WEIGHT_UPLOAD_CHUNK_BYTES)?,
             chunk_bytes: WEIGHT_UPLOAD_CHUNK_BYTES,
+            drained: true,
         })
     }
 
@@ -34,7 +41,6 @@ impl WeightStager {
     /// Rejects byte-offset overflows, out-of-range slices, or failed CUDA transfers.
     pub(super) fn write_bytes<O>(
         &mut self,
-        device: &CudaDevice,
         dst: &O,
         byte_offset: &mut usize,
         bytes: &[u8],
@@ -45,8 +51,9 @@ impl WeightStager {
         O::Marker: Width,
     {
         for chunk in bytes.chunks(self.chunk_bytes) {
+            self.drained = false;
             self.upload
-                .copy_bytes_at(device, dst, *byte_offset, chunk)?;
+                .copy_bytes_at(self.device, dst, *byte_offset, chunk)?;
             *byte_offset = byte_offset
                 .checked_add(chunk.len())
                 .ok_or_else(|| Error::invalid("staged weight byte offset overflow"))?;
@@ -60,7 +67,6 @@ impl WeightStager {
     /// Rejects non-little-endian hosts, unaligned/non-finite BF16 payloads, or failed transfers.
     pub(super) fn write_bf16_bytes<O>(
         &mut self,
-        device: &CudaDevice,
         dst: &O,
         byte_offset: &mut usize,
         bytes: &[u8],
@@ -80,8 +86,9 @@ impl WeightStager {
         }
         for chunk in bytes.chunks(self.chunk_bytes) {
             validate_float_bytes(chunk, TensorDtype::BF16)?;
+            self.drained = false;
             self.upload
-                .copy_bytes_at(device, dst, *byte_offset, chunk)?;
+                .copy_bytes_at(self.device, dst, *byte_offset, chunk)?;
             *byte_offset = byte_offset
                 .checked_add(chunk.len())
                 .ok_or_else(|| Error::invalid("staged BF16 byte offset overflow"))?;
@@ -95,7 +102,6 @@ impl WeightStager {
     /// Rejects unaligned lengths or failed device allocations and transfers.
     pub(super) fn upload_raw<T: DType + Element>(
         &mut self,
-        device: &CudaDevice,
         bytes: &[u8],
         on_chunk: &mut impl FnMut(u64),
     ) -> Result<Allocation<T>> {
@@ -105,10 +111,12 @@ impl WeightStager {
                 "raw weight byte length is not element-aligned",
             ));
         }
-        let dst = device.runtime().zeros::<T>(bytes.len() / elem_bytes)?;
+        let dst = self.device.runtime().zeros::<T>(bytes.len() / elem_bytes)?;
         let mut byte_offset = 0usize;
-        self.write_bytes(device, &dst, &mut byte_offset, bytes, on_chunk)?;
-        device.runtime().reap()?;
+        let staged = self
+            .write_bytes(&dst, &mut byte_offset, bytes, on_chunk)
+            .and_then(|()| self.device.runtime().reap());
+        drain_on_err(self.device, staged)?;
         Ok(dst)
     }
 
@@ -117,26 +125,61 @@ impl WeightStager {
     /// Rejects unaligned or non-finite BF16 payloads, or failed allocations and transfers.
     pub(super) fn upload_bf16(
         &mut self,
-        device: &CudaDevice,
         bytes: &[u8],
         on_chunk: &mut impl FnMut(u64),
     ) -> Result<Allocation<bf16>> {
         if !bytes.len().is_multiple_of(BF16_BYTES) {
             return Err(Error::invalid("unaligned BF16 weight payload"));
         }
-        let dst = device.runtime().zeros::<bf16>(bytes.len() / BF16_BYTES)?;
+        let dst = self
+            .device
+            .runtime()
+            .zeros::<bf16>(bytes.len() / BF16_BYTES)?;
         let mut byte_offset = 0usize;
-        self.write_bf16_bytes(device, &dst, &mut byte_offset, bytes, on_chunk)?;
-        device.runtime().reap()?;
+        let staged = self
+            .write_bf16_bytes(&dst, &mut byte_offset, bytes, on_chunk)
+            .and_then(|()| self.device.runtime().reap());
+        drain_on_err(self.device, staged)?;
         Ok(dst)
     }
 
     /// Drain all enqueued chunk transfers before releasing the pinned staging ring.
     /// # Errors
     /// Reports stream synchronization or transfer tracking failures.
-    pub(super) fn finish(device: &CudaDevice) -> Result<()> {
-        device.drain()
+    pub(super) fn finish(mut self) -> Result<()> {
+        let result = self.device.drain();
+        self.drained = true;
+        result
     }
+}
+
+impl Drop for WeightStager<'_> {
+    fn drop(&mut self) {
+        if !self.drained {
+            if let Err(drain_error) = self.device.drain() {
+                tracing::warn!(
+                    target: "infer::load",
+                    %drain_error,
+                    "failed to drain CUDA stream while dropping weight stager"
+                );
+            }
+            self.drained = true;
+        }
+    }
+}
+
+/// Drain in-flight asynchronous transfers on `Err` before callers drop device or pinned buffers.
+pub(super) fn drain_on_err<T>(device: &CudaDevice, result: Result<T>) -> Result<T> {
+    if result.is_err()
+        && let Err(drain_error) = device.drain()
+    {
+        tracing::warn!(
+            target: "infer::load",
+            %drain_error,
+            "failed to drain CUDA stream while recovering from weight load error"
+        );
+    }
+    result
 }
 
 /// Borrow contiguous safetensors bytes without copying, or materialize gathered/GGUF views.

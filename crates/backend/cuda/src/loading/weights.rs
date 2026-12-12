@@ -1,6 +1,6 @@
 use super::grouped_int_tiled::GroupedIntTiled;
 use super::head_padding::Pad;
-use super::staging::{WeightStager, visit_source_bytes};
+use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
 use crate::constants::DEFAULT_TILE_COLUMNS;
 use crate::constants::DEFAULT_TILE_ROWS;
 use crate::constants::F32_BYTES;
@@ -257,7 +257,7 @@ impl ProjectionWeight {
         device: &CudaDevice,
         package: &mut QuantizedPackage,
         weight: &DeviceWeight,
-        stager: &mut WeightStager,
+        stager: &mut WeightStager<'_>,
         on_chunk: &mut impl FnMut(u64),
     ) -> Result<Self> {
         let scale = || {
@@ -269,7 +269,7 @@ impl ProjectionWeight {
             WeightEncoding::Float if weight.data().dtype == TensorDtype::BF16 => {
                 let shape = weight.shape();
                 let memory = visit_source_bytes(package, weight.data(), STAGING, |bytes| {
-                    stager.upload_bf16(device, bytes, on_chunk)
+                    stager.upload_bf16(bytes, on_chunk)
                 })?;
                 Ok(Self::Dense(Matrix::from_allocation(memory, &shape)?))
             }
@@ -280,21 +280,24 @@ impl ProjectionWeight {
                     return Err(Error::invalid("FP8 channel scales"));
                 }
                 let codes = visit_source_bytes(package, weight.data(), STAGING, |bytes| {
-                    stager.upload_raw::<f8e4m3fn>(device, bytes, on_chunk)
+                    stager.upload_raw::<f8e4m3fn>(bytes, on_chunk)
                 })?;
+                let uploaded_scales = drain_on_err(device, device.runtime().upload(scaling))?;
                 Ok(Self::Fp8(
                     Matrix::from_allocation(codes, &shape)?,
-                    device.runtime().upload(scaling)?,
+                    uploaded_scales,
                 ))
             }
             WeightEncoding::Fp8Block => {
                 let (expanded, scale_shape) = expand_fp8_block_scales(package, weight, scale()?)?;
                 let codes = visit_source_bytes(package, weight.data(), STAGING, |bytes| {
-                    stager.upload_raw::<f8e4m3fn>(device, bytes, on_chunk)
+                    stager.upload_raw::<f8e4m3fn>(bytes, on_chunk)
                 })?;
+                let uploaded_scales =
+                    drain_on_err(device, Matrix::upload(device, expanded, &scale_shape))?;
                 Ok(Self::Fp8Block(
                     Matrix::from_allocation(codes, &weight.shape())?,
-                    Matrix::upload(device, expanded, &scale_shape)?,
+                    uploaded_scales,
                 ))
             }
             WeightEncoding::Nvfp4 | WeightEncoding::Nvfp4Amax if native_nvfp4(device, package) => {
@@ -501,7 +504,7 @@ impl ProjectionWeight {
         device: &CudaDevice,
         package: &mut QuantizedPackage,
         weight: &DeviceWeight,
-        stager: &mut WeightStager,
+        stager: &mut WeightStager<'_>,
         on_chunk: &mut impl FnMut(u64),
     ) -> Result<Self> {
         let scale = weight
@@ -509,11 +512,14 @@ impl ProjectionWeight {
             .ok_or_else(|| Error::invalid("missing NVFP4 block scale"))?;
         let global = inverse_global_scale(package, weight)?;
         let codes = visit_source_bytes(package, weight.data(), STAGING, |bytes| {
-            stager.upload_raw::<f4e2m1fnx2>(device, bytes, on_chunk)
+            stager.upload_raw::<f4e2m1fnx2>(bytes, on_chunk)
         })?;
-        let scales = visit_source_bytes(package, scale, STAGING, |bytes| {
-            stager.upload_raw::<f8e4m3fn>(device, bytes, &mut |_| {})
-        })?;
+        let scales = drain_on_err(
+            device,
+            visit_source_bytes(package, scale, STAGING, |bytes| {
+                stager.upload_raw::<f8e4m3fn>(bytes, &mut |_| {})
+            }),
+        )?;
         Ok(Self::Fp4(
             Matrix::from_allocation(codes, &weight.data().shape)?,
             Matrix::from_allocation(scales, &scale.shape)?,

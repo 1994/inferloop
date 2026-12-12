@@ -1,6 +1,11 @@
-//! Compile the active hand-written CUDA C++ kernel sources to PTX during Linux `tile` builds.
-//! Only the PTX virtual ISA is emitted here; the GPU driver JIT-compiles it for the active device.
+//! Compile the active hand-written CUDA C++ kernel sources into compressed multi-architecture
+//! fatbins during Linux `tile` builds.
+//!
+//! Each fatbin embeds precompiled native SASS cubins for supported SM architectures (eliminating
+//! runtime JIT latency on Turing through Blackwell) alongside portable PTX for forward
+//! compatibility on unlisted and future GPUs.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -14,91 +19,78 @@ type BuildResult<T> = StdResult<T, Box<dyn Error + Send + Sync>>;
 const NVCC_BIN: &str = "nvcc";
 const INCLUDE_DIR: &str = "../kernel-api/include";
 const SHARED_HEADER: &str = "../kernel-api/include/infer_math.h";
-const OPT_FLAGS: [&str; 5] = [
+const OPT_FLAGS: [&str; 8] = [
     "-O3",
     "--fmad=false",
     "--ftz=false",
     "--prec-div=true",
     "--prec-sqrt=true",
+    "--fatbin",
+    "--compress-mode=size",
+    "--threads=0",
 ];
+/// Preferred native SASS cubin targets embedded in each fatbin, intersected with what the active
+/// `nvcc` reports via `--list-gpu-code`.
+const TARGET_SMS: [u32; 7] = [75, 80, 86, 89, 90, 100, 120];
+/// Architecture version introducing Hopper features (PDL and thread-block clusters).
+const SM90: u32 = 90;
 
 struct KernelTarget {
     source: &'static str,
-    arch_flag: &'static str,
     output: &'static str,
-    no_cluster: bool,
+    min_sm: u32,
+    sm90_ptx: bool,
     needs_include: bool,
 }
 
-const KERNEL_TARGETS: [KernelTarget; 10] = [
+const KERNEL_TARGETS: [KernelTarget; 7] = [
     KernelTarget {
         source: "../cuda/kernels/grouped-int-dot/grouped_int_dot.cu",
-        arch_flag: "-arch=compute_75",
-        output: "grouped-int-dot-sm75.ptx",
-        no_cluster: false,
+        output: "grouped-int-dot.fatbin",
+        min_sm: 75,
+        sm90_ptx: false,
         needs_include: false,
     },
     KernelTarget {
         source: "../cuda/kernels/inkling-ops/inkling_ops.cu",
-        arch_flag: "-arch=compute_90",
-        output: "inkling-ops-sm90.ptx",
-        no_cluster: false,
-        needs_include: true,
-    },
-    KernelTarget {
-        source: "../cuda/kernels/inkling-ops/inkling_ops.cu",
-        arch_flag: "-arch=compute_75",
-        output: "inkling-ops-sm75.ptx",
-        no_cluster: true,
+        output: "inkling-ops.fatbin",
+        min_sm: 75,
+        sm90_ptx: true,
         needs_include: true,
     },
     KernelTarget {
         source: "../cuda/kernels/expert-ops/expert_ops.cu",
-        arch_flag: "-arch=compute_90",
-        output: "expert-ops-sm90.ptx",
-        no_cluster: false,
-        needs_include: false,
-    },
-    KernelTarget {
-        source: "../cuda/kernels/expert-ops/expert_ops.cu",
-        arch_flag: "-arch=compute_80",
-        output: "expert-ops-sm80.ptx",
-        no_cluster: false,
+        output: "expert-ops.fatbin",
+        min_sm: 80,
+        sm90_ptx: true,
         needs_include: false,
     },
     KernelTarget {
         source: "../cuda/kernels/hyper-ops/hyper_ops.cu",
-        arch_flag: "-arch=compute_90",
-        output: "hyper-ops-sm90.ptx",
-        no_cluster: false,
-        needs_include: false,
-    },
-    KernelTarget {
-        source: "../cuda/kernels/hyper-ops/hyper_ops.cu",
-        arch_flag: "-arch=compute_75",
-        output: "hyper-ops-sm75.ptx",
-        no_cluster: false,
+        output: "hyper-ops.fatbin",
+        min_sm: 75,
+        sm90_ptx: true,
         needs_include: false,
     },
     KernelTarget {
         source: "../cuda/kernels/dense-gemv/dense_gemv.cu",
-        arch_flag: "-arch=compute_90",
-        output: "dense-gemv-sm90.ptx",
-        no_cluster: false,
-        needs_include: false,
-    },
-    KernelTarget {
-        source: "../cuda/kernels/dense-gemv/dense_gemv.cu",
-        arch_flag: "-arch=compute_80",
-        output: "dense-gemv-sm80.ptx",
-        no_cluster: false,
+        output: "dense-gemv.fatbin",
+        min_sm: 80,
+        sm90_ptx: true,
         needs_include: false,
     },
     KernelTarget {
         source: "../cuda/kernels/encoder-ops/encoder_ops.cu",
-        arch_flag: "-arch=compute_80",
-        output: "encoder-ops-sm80.ptx",
-        no_cluster: false,
+        output: "encoder-ops.fatbin",
+        min_sm: 80,
+        sm90_ptx: false,
+        needs_include: false,
+    },
+    KernelTarget {
+        source: "../cuda/kernels/image-preprocess/preprocess_batch.cu",
+        output: "image-preprocess.fatbin",
+        min_sm: 75,
+        sm90_ptx: false,
         needs_include: false,
     },
 ];
@@ -123,27 +115,43 @@ fn main() -> StdResult<(), Box<dyn Error>> {
     emit_rerun_sources(&manifest_dir);
 
     let nvcc = find_nvcc().map_err(|err| -> Box<dyn Error> { err })?;
-    let results: Vec<BuildResult<()>> =
-        thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(KERNEL_TARGETS.len());
-            for target in &KERNEL_TARGETS {
-                let nvcc = &nvcc;
-                let manifest_dir = &manifest_dir;
-                let out_dir = &out_dir;
-                let include_dir = &include_dir;
-                handles.push(scope.spawn(move || {
-                    compile_target(nvcc, manifest_dir, out_dir, include_dir, target)
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err("nvcc build thread terminated unexpectedly".into()))
-                })
-                .collect()
-        });
+    let supported_sms = supported_gpu_codes(&nvcc).map_err(|err| -> Box<dyn Error> { err })?;
+    if !supported_sms.contains(&SM90) {
+        return Err(format!(
+            "{} does not report sm_{SM90} in `--list-gpu-code`; install CUDA Toolkit 13.2+",
+            nvcc.display()
+        )
+        .into());
+    }
+
+    let results: Vec<BuildResult<()>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(KERNEL_TARGETS.len());
+        for target in &KERNEL_TARGETS {
+            let nvcc = &nvcc;
+            let manifest_dir = &manifest_dir;
+            let out_dir = &out_dir;
+            let include_dir = &include_dir;
+            let supported_sms = &supported_sms;
+            handles.push(scope.spawn(move || {
+                compile_target(
+                    nvcc,
+                    manifest_dir,
+                    out_dir,
+                    include_dir,
+                    supported_sms,
+                    target,
+                )
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("nvcc build thread terminated unexpectedly".into()))
+            })
+            .collect()
+    });
     for result in results {
         result.map_err(|err| -> Box<dyn Error> { err })?;
     }
@@ -155,16 +163,62 @@ fn emit_rerun_sources(manifest_dir: &Path) {
         "cargo:rerun-if-changed={}",
         manifest_dir.join(SHARED_HEADER).display()
     );
-    let mut seen = Vec::new();
     for target in KERNEL_TARGETS {
-        if !seen.contains(&target.source) {
-            seen.push(target.source);
-            println!(
-                "cargo:rerun-if-changed={}",
-                manifest_dir.join(target.source).display()
-            );
+        println!(
+            "cargo:rerun-if-changed={}",
+            manifest_dir.join(target.source).display()
+        );
+    }
+}
+
+fn supported_gpu_codes(nvcc: &Path) -> BuildResult<BTreeSet<u32>> {
+    let output = Command::new(nvcc)
+        .arg("--list-gpu-code")
+        .output()
+        .map_err(|err| format!("failed to launch {} --list-gpu-code: {err}", nvcc.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "{} --list-gpu-code failed ({}): {stderr}",
+            nvcc.display(),
+            output.status
+        )
+        .into());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut codes = BTreeSet::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim().strip_prefix("sm_")
+            && let Ok(code) = rest.parse::<u32>()
+        {
+            codes.insert(code);
         }
     }
+    Ok(codes)
+}
+
+fn gencode_specs(target: &KernelTarget, supported_sms: &BTreeSet<u32>) -> BuildResult<Vec<String>> {
+    let cubins: Vec<u32> = TARGET_SMS
+        .into_iter()
+        .filter(|&sm| sm >= target.min_sm && supported_sms.contains(&sm))
+        .collect();
+    let Some(&lowest) = cubins.first() else {
+        return Err(format!(
+            "nvcc supports no target SM >= {} for {}",
+            target.min_sm, target.output
+        )
+        .into());
+    };
+    let mut specs = Vec::with_capacity(cubins.len());
+    for sm in cubins {
+        let emit_ptx = sm == lowest || (target.sm90_ptx && sm == SM90);
+        if emit_ptx {
+            specs.push(format!("arch=compute_{sm},code=[sm_{sm},compute_{sm}]"));
+        } else {
+            specs.push(format!("arch=compute_{sm},code=sm_{sm}"));
+        }
+    }
+    Ok(specs)
 }
 
 fn compile_target(
@@ -172,20 +226,21 @@ fn compile_target(
     manifest_dir: &Path,
     out_dir: &Path,
     include_dir: &Path,
+    supported_sms: &BTreeSet<u32>,
     target: &KernelTarget,
 ) -> BuildResult<()> {
     let source = manifest_dir.join(target.source);
     let output = out_dir.join(target.output);
+    let specs = gencode_specs(target, supported_sms)?;
     let mut command = Command::new(nvcc);
-    command.arg("--ptx").arg(target.arch_flag);
-    if target.no_cluster {
-        command.arg("-DINFER_NO_CLUSTER");
+    for flag in OPT_FLAGS {
+        command.arg(flag);
+    }
+    for spec in &specs {
+        command.arg("-gencode").arg(spec);
     }
     if target.needs_include {
         command.arg("-I").arg(include_dir);
-    }
-    for flag in OPT_FLAGS {
-        command.arg(flag);
     }
     command.arg(&source).arg("-o").arg(&output);
     let result = command.output().map_err(|err| {

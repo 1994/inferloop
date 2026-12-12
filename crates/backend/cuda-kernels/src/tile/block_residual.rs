@@ -16,18 +16,16 @@ use crate::contract::block_residual::{
 };
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::recording::{Foreign, Recording};
-use crate::tile::backend_error;
-use crate::tile::runtime::{Argument, KernelLaunch};
-use cuda_core::{Device, Function};
+use crate::tile::fatbin::{LoadedFatbin, MIN_SM75};
+use crate::tile::runtime::{Argument, Function, KernelLaunch};
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// SM90+ PTX with programmatic dependent launch and thread-block clusters (Hopper and Blackwell).
-const PTX_SM90: &str = include_str!(concat!(env!("OUT_DIR"), "/inkling-ops-sm90.ptx"));
-/// Portable SM75+ PTX without PDL or thread-block clusters (Turing, Ampere, Ada).
-const PTX_PORTABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/inkling-ops-sm75.ptx"));
+/// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
+/// `inkling_ops.cu`, enabling PDL and thread-block clusters on `SM_90+`.
+const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inkling-ops.fatbin"));
 /// Threads of element-wise and row launches.
 const THREADS: u32 = 256;
 /// Values of each source one depth-mix thread keeps in registers (the entry's `MIX_VALUES`).
@@ -93,23 +91,18 @@ struct Entries {
 }
 
 fn load_module(ordinal: usize) -> Result<Option<Arc<Entries>>> {
-    let device = Device::new(ordinal).map_err(backend_error)?;
-    let (module, pdl, clustered) = match device.load_module_from_ptx_src(PTX_SM90) {
-        Ok(module) => (module, true, true),
-        Err(_) => match device.load_module_from_ptx_src(PTX_PORTABLE) {
-            Ok(module) => (module, false, false),
-            Err(_) => return Ok(None),
-        },
+    let Some(module) = LoadedFatbin::load(ordinal, "inkling-ops", MIN_SM75, FATBIN)? else {
+        return Ok(None);
     };
+    let pdl = module.has_pdl();
+    let clustered = module.has_clusters();
     let mut functions = BTreeMap::new();
     for name in BASE_ENTRIES {
-        let function = module.load_function(name).map_err(backend_error)?;
-        functions.insert(name, Arc::new(function));
+        functions.insert(name, module.function(name)?);
     }
     if clustered {
         for name in CLUSTER_ENTRIES {
-            let function = module.load_function(name).map_err(backend_error)?;
-            functions.insert(name, Arc::new(function));
+            functions.insert(name, module.function(name)?);
         }
     }
     Ok(Some(Arc::new(Entries {

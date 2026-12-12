@@ -54,13 +54,18 @@ fn image_program_selection_uses_compute_capability_and_driver() -> Result<()> {
 
 #[test]
 fn native_fp4_is_a_capability_not_a_storage_policy() {
-    assert!(Arch::Sm120.supports_compute(DType::Fp4E2M1));
-    assert!(!Arch::Sm90.supports_compute(DType::Fp4E2M1));
+    for blackwell in [Arch::Sm100, Arch::Sm103, Arch::Sm120] {
+        assert!(blackwell.supports_compute(DType::Fp4E2M1));
+        assert!(blackwell.supports_compute(DType::Fp8E4M3));
+        assert!(blackwell.require_native_nvfp4().is_ok());
+    }
+    for fp8_only in [Arch::Sm89, Arch::Sm90] {
+        assert!(fp8_only.supports_compute(DType::Fp8E4M3));
+        assert!(!fp8_only.supports_compute(DType::Fp4E2M1));
+        assert!(fp8_only.require_native_nvfp4().is_err());
+    }
     assert!(!Arch::from_sm(99, 9).supports_compute(DType::Fp4E2M1));
-    assert!(Arch::Sm90.supports_compute(DType::Fp8E4M3));
     assert!(Arch::from_sm(99, 9).supports_compute(DType::Bf16));
-    assert!(Arch::Sm120.require_native_nvfp4().is_ok());
-    assert!(Arch::Sm90.require_native_nvfp4().is_err());
     assert!(Arch::from_sm(99, 9).require_native_nvfp4().is_err());
 }
 

@@ -1,7 +1,7 @@
 //! Bind expert banks once; kernels read only the selected matrices.
 use super::floats;
 use super::phase::LoadProgress;
-use super::staging::{WeightStager, visit_source_bytes};
+use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
 use super::weights::nvfp4_factor;
 use crate::constants::{F32_BYTES, FP8_BLOCK_COLUMNS, GIB};
 use crate::device::CudaDevice;
@@ -28,7 +28,7 @@ struct ExpertBankSpec {
 pub(super) fn load(
     device: &CudaDevice,
     package: &mut QuantizedPackage,
-    stager: &mut WeightStager,
+    stager: &mut WeightStager<'_>,
 ) -> Result<(BTreeMap<TensorId, ExpertBank>, BTreeSet<TensorId>)> {
     let (specs, bank_ids) = collect_specs(package)?;
     if specs.is_empty() {
@@ -120,7 +120,7 @@ fn validate_bank_parts(
 fn load_specs(
     device: &CudaDevice,
     package: &mut QuantizedPackage,
-    stager: &mut WeightStager,
+    stager: &mut WeightStager<'_>,
     specs: &[ExpertBankSpec],
     progress: &mut LoadProgress,
 ) -> Result<BTreeMap<TensorId, ExpertBank>> {
@@ -184,7 +184,7 @@ fn load_specs(
 fn load_float_bank(
     device: &CudaDevice,
     package: &mut QuantizedPackage,
-    stager: &mut WeightStager,
+    stager: &mut WeightStager<'_>,
     parts: &[DeviceWeight],
     rows: usize,
     input: usize,
@@ -202,17 +202,20 @@ fn load_float_bank(
             .ok_or_else(|| Error::invalid("expert bank byte overflow"))?;
         let dst = device.runtime().zeros::<bf16>(elements)?;
         let mut byte_offset = 0usize;
-        for part in parts {
-            visit_source_bytes(package, part.data(), EXPERT_STAGING, |bytes| {
-                stager.write_bf16_bytes(device, &dst, &mut byte_offset, bytes, &mut |n| {
-                    progress.advance_bytes(n);
-                })
-            })?;
-        }
-        if byte_offset != expected_bytes {
-            return Err(Error::invariant("expert BF16 byte count mismatch"));
-        }
-        device.runtime().reap()?;
+        let upload = (|| -> Result<()> {
+            for part in parts {
+                visit_source_bytes(package, part.data(), EXPERT_STAGING, |bytes| {
+                    stager.write_bf16_bytes(&dst, &mut byte_offset, bytes, &mut |n| {
+                        progress.advance_bytes(n);
+                    })
+                })?;
+            }
+            if byte_offset != expected_bytes {
+                return Err(Error::invariant("expert BF16 byte count mismatch"));
+            }
+            device.runtime().reap()
+        })();
+        drain_on_err(device, upload)?;
         return Ok(ExpertStorage::Projection(ProjectionWeight::Dense(
             Matrix::from_allocation(dst, &[rows, input])?,
         )));
@@ -235,7 +238,7 @@ fn load_float_bank(
 fn upload_concatenated(
     device: &CudaDevice,
     package: &mut QuantizedPackage,
-    stager: &mut WeightStager,
+    stager: &mut WeightStager<'_>,
     sources: impl Iterator<Item = Result<WeightSource>>,
     on_chunk: &mut impl FnMut(u64),
 ) -> Result<Allocation<u8>> {
@@ -248,15 +251,18 @@ fn upload_concatenated(
         .map_err(|_| Error::invalid("concatenated expert bank exceeds address space"))?;
     let dst = device.runtime().zeros::<u8>(total_len)?;
     let mut byte_offset = 0usize;
-    for source in &collected {
-        visit_source_bytes(package, source, EXPERT_STAGING, |bytes| {
-            stager.write_bytes(device, &dst, &mut byte_offset, bytes, on_chunk)
-        })?;
-    }
-    if byte_offset != total_len {
-        return Err(Error::invariant("concatenated expert byte count mismatch"));
-    }
-    device.runtime().reap()?;
+    let upload = (|| -> Result<()> {
+        for source in &collected {
+            visit_source_bytes(package, source, EXPERT_STAGING, |bytes| {
+                stager.write_bytes(&dst, &mut byte_offset, bytes, on_chunk)
+            })?;
+        }
+        if byte_offset != total_len {
+            return Err(Error::invariant("concatenated expert byte count mismatch"));
+        }
+        device.runtime().reap()
+    })();
+    drain_on_err(device, upload)?;
     Ok(dst)
 }
 
@@ -264,7 +270,7 @@ fn upload_concatenated(
 fn packed(
     device: &CudaDevice,
     package: &mut QuantizedPackage,
-    stager: &mut WeightStager,
+    stager: &mut WeightStager<'_>,
     parts: &[DeviceWeight],
     progress: &mut LoadProgress,
 ) -> Result<ExpertStorage> {
@@ -285,35 +291,43 @@ fn packed(
                 parts.iter().map(|p| Ok(p.data().clone())),
                 &mut |n| progress.advance_bytes(n),
             )?;
-            let scales = upload_concatenated(
+            let scales = drain_on_err(
                 device,
-                package,
-                stager,
-                parts.iter().map(scales),
-                &mut ignore_scale_bytes,
+                upload_concatenated(
+                    device,
+                    package,
+                    stager,
+                    parts.iter().map(scales),
+                    &mut ignore_scale_bytes,
+                ),
             )?;
+            let factors = drain_on_err(device, runtime.upload(factors))?;
             Ok(ExpertStorage::Nvfp4 {
                 codes,
                 scales,
-                factors: runtime.upload(factors)?,
+                factors,
             })
         }
-        DeviceWeight::Mxfp8 { .. } => Ok(ExpertStorage::Mxfp8 {
-            weight: upload_concatenated(
+        DeviceWeight::Mxfp8 { .. } => {
+            let weight = upload_concatenated(
                 device,
                 package,
                 stager,
                 parts.iter().map(|p| Ok(p.data().clone())),
                 &mut |n| progress.advance_bytes(n),
-            )?,
-            scales: upload_concatenated(
+            )?;
+            let scales = drain_on_err(
                 device,
-                package,
-                stager,
-                parts.iter().map(scales),
-                &mut ignore_scale_bytes,
-            )?,
-        }),
+                upload_concatenated(
+                    device,
+                    package,
+                    stager,
+                    parts.iter().map(scales),
+                    &mut ignore_scale_bytes,
+                ),
+            )?;
+            Ok(ExpertStorage::Mxfp8 { weight, scales })
+        }
         DeviceWeight::GroupedInt {
             output_scale: Some(_),
             ..
@@ -401,7 +415,7 @@ fn admit(device: &CudaDevice, encoding: WeightEncoding, rows: usize, columns: us
 fn fp8(
     device: &CudaDevice,
     package: &mut QuantizedPackage,
-    stager: &mut WeightStager,
+    stager: &mut WeightStager<'_>,
     parts: &[DeviceWeight],
     rows: usize,
     input: usize,
@@ -423,28 +437,36 @@ fn fp8(
     let data = device.runtime().zeros::<f8e4m3fn>(elements)?;
     let mut byte_offset = 0usize;
     let mut scaling = Vec::with_capacity(scale_elems);
-    for part in parts {
-        visit_source_bytes(package, part.data(), 2 * GIB as u64, |bytes| {
-            stager.write_bytes(device, &data, &mut byte_offset, bytes, &mut |n| {
-                progress.advance_bytes(n);
-            })
-        })?;
-        append_fp8_part_scales(package, part, encoding, input, output, &mut scaling)?;
-    }
-    if byte_offset != elements {
-        return Err(Error::invariant("expert FP8 byte count mismatch"));
-    }
-    device.runtime().reap()?;
+    let upload = (|| -> Result<()> {
+        for part in parts {
+            visit_source_bytes(package, part.data(), 2 * GIB as u64, |bytes| {
+                stager.write_bytes(&data, &mut byte_offset, bytes, &mut |n| {
+                    progress.advance_bytes(n);
+                })
+            })?;
+            append_fp8_part_scales(package, part, encoding, input, output, &mut scaling)?;
+        }
+        if byte_offset != elements {
+            return Err(Error::invariant("expert FP8 byte count mismatch"));
+        }
+        device.runtime().reap()
+    })();
+    drain_on_err(device, upload)?;
     let data = Matrix::from_allocation(data, &[rows, input])?;
     if encoding == WeightEncoding::Fp8Channel {
+        let uploaded_scales = drain_on_err(device, device.runtime().upload(scaling))?;
         Ok(ExpertStorage::Projection(ProjectionWeight::Fp8(
             data,
-            device.runtime().upload(scaling)?,
+            uploaded_scales,
         )))
     } else {
+        let uploaded_scales = drain_on_err(
+            device,
+            Matrix::upload(device, scaling, &[rows, input / FP8_BLOCK_COLUMNS]),
+        )?;
         Ok(ExpertStorage::Projection(ProjectionWeight::Fp8Block(
             data,
-            Matrix::upload(device, scaling, &[rows, input / FP8_BLOCK_COLUMNS])?,
+            uploaded_scales,
         )))
     }
 }

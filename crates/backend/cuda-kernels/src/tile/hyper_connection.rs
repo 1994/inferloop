@@ -13,18 +13,16 @@ use crate::contract::hyper_connection::{
 use crate::contract::kernels::{ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBuffers, StateBuffer};
 use crate::contract::plan::PoolDeltaPlan;
 use crate::contract::recording::{Foreign, Recording};
-use crate::tile::backend_error;
-use crate::tile::runtime::{Argument, KernelLaunch};
-use cuda_core::{Device, Function};
-use infer_core::{Error, ErrorCode, Result};
+use crate::tile::fatbin::{LoadedFatbin, MIN_SM75};
+use crate::tile::runtime::{Argument, Function, KernelLaunch};
+use infer_core::{Error, Result};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// SM90+ PTX with programmatic dependent launch (Hopper and Blackwell).
-const PTX_SM90: &str = include_str!(concat!(env!("OUT_DIR"), "/hyper-ops-sm90.ptx"));
-/// Portable SM75+ PTX without programmatic dependent launch (Turing, Ampere, Ada).
-const PTX_PORTABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/hyper-ops-sm75.ptx"));
+/// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
+/// `hyper_ops.cu`, enabling PDL on `SM_90+`.
+const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hyper-ops.fatbin"));
 /// Threads per block for elementwise launches.
 pub(super) const THREADS: u32 = 256;
 /// Warp width.
@@ -83,25 +81,13 @@ struct Entries {
 }
 
 fn load_module(ordinal: usize) -> Result<Option<Arc<Entries>>> {
-    let device = Device::new(ordinal).map_err(backend_error)?;
-    let (module, pdl) = match device.load_module_from_ptx_src(PTX_SM90) {
-        Ok(module) => (module, true),
-        Err(sm90_err) => match device.load_module_from_ptx_src(PTX_PORTABLE) {
-            Ok(module) => (module, false),
-            Err(portable_err) => {
-                return Err(Error::new(
-                    ErrorCode::Backend,
-                    format!(
-                        "failed to load hyper-ops PTX module (sm_90: {sm90_err}; portable sm_75: {portable_err}); ensure the NVIDIA driver supports CUDA 13.2+ (PTX 9.2+)"
-                    ),
-                ));
-            }
-        },
+    let Some(module) = LoadedFatbin::load(ordinal, "hyper-ops", MIN_SM75, FATBIN)? else {
+        return Ok(None);
     };
+    let pdl = module.has_pdl();
     let mut functions = BTreeMap::new();
     for name in ENTRIES {
-        let function = module.load_function(name).map_err(backend_error)?;
-        functions.insert(name, Arc::new(function));
+        functions.insert(name, module.function(name)?);
     }
     Ok(Some(Arc::new(Entries { functions, pdl })))
 }

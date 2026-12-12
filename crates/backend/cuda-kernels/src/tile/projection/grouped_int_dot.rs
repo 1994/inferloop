@@ -13,21 +13,17 @@ use super::contract::{RowsShape, split_codes, validate_grouped_int};
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::grouped_int::{CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntWeight};
 use crate::contract::recording::{Foreign, Recording};
-use crate::tile::backend_error;
-use crate::tile::runtime::{Argument, KernelLaunch};
-use cuda_core::sys::{
-    CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT as MULTIPROCESSORS,
-    cuDeviceGetAttribute, cudaError_enum_CUDA_SUCCESS as CUDA_SUCCESS,
-};
-use cuda_core::{Device, Function};
+use crate::tile::fatbin::{LoadedFatbin, MIN_SM75};
+use crate::tile::runtime::{Argument, Function, KernelLaunch};
 use infer_core::{Error, Result};
 use infer_ir::{CodeOffset, GROUPED_INT_SPAN, GroupedIntFormat};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// The portable SM75+ PTX built from `grouped_int_dot.cu` during CUDA `tile` builds.
-const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/grouped-int-dot-sm75.ptx"));
+/// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
+/// `grouped_int_dot.cu` during CUDA `tile` builds.
+const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grouped-int-dot.fatbin"));
 /// Threads of one CTA: eight warps.
 const THREADS: u32 = 256;
 /// Output tiles one wide CTA covers, sharing each quantized span; a narrow CTA covers one tile
@@ -147,41 +143,24 @@ fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         .clone())
 }
 
-/// Load every entry on `ordinal`; a module the driver refuses means the device lacks the kernel.
+/// Load every entry on `ordinal`; returns `Ok(None)` on devices below `SM_75`.
 fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
-    let device = Device::new(ordinal).map_err(backend_error)?;
-    let Ok(module) = device.load_module_from_ptx_src(PTX) else {
+    let Some(module) = LoadedFatbin::load(ordinal, "grouped-int-dot", MIN_SM75, FATBIN)? else {
         return Ok(None);
     };
     let mut functions = BTreeMap::new();
     for (name, kind) in ENTRIES {
         for rows in ROW_VARIANTS {
             for width in [Width::Wide, Width::Narrow] {
-                let function = module
-                    .load_function(&format!("{name}_r{rows}{}", width.suffix()))
-                    .map_err(backend_error)?;
-                functions.insert((kind, rows, width), Arc::new(function));
+                let function = module.function(&format!("{name}_r{rows}{}", width.suffix()))?;
+                functions.insert((kind, rows, width), function);
             }
         }
     }
     Ok(Some(Arc::new(Entries {
         functions,
-        multiprocessors: multiprocessors(&device)?,
+        multiprocessors: module.multiprocessors(),
     })))
-}
-
-/// The multiprocessor count of `device`.
-fn multiprocessors(device: &Device) -> Result<usize> {
-    let mut value = 0;
-    // SAFETY: `device` is live and `value` is a live output.
-    let status =
-        unsafe { cuDeviceGetAttribute(&raw mut value, MULTIPROCESSORS, device.cu_device()) };
-    if status != CUDA_SUCCESS {
-        return Err(Error::invariant(format!(
-            "multiprocessor count query failed: {status}"
-        )));
-    }
-    usize::try_from(value).map_err(|_| Error::invalid("negative multiprocessor count"))
 }
 
 /// Whether the dot-product kernel takes `rows` rows of `format` on `ordinal`.
