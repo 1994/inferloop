@@ -591,7 +591,7 @@ pub(super) fn close(actual: &[f32], expected: &[f32]) -> Result<()> {
         energy += f64::from(*b).powi(2);
     }
     let relative = (error / energy.max(f64::MIN_POSITIVE)).sqrt();
-    if !(relative <= TOLERANCE) {
+    if !relative.is_finite() || relative > TOLERANCE {
         return Err(Error::invariant(format!(
             "FP8 candidate relative L2 {relative} exceeds {TOLERANCE}"
         )));
