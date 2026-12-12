@@ -605,7 +605,9 @@ fn fatbin_dense_experts_match_reference() {
                             } else {
                                 value
                             };
-                            sum += weights[(expert * ROWS + row) * INPUT + column].to_f32() * value;
+                            sum = weights[(expert * ROWS + row) * INPUT + column]
+                                .to_f32()
+                                .mul_add(value, sum);
                         }
                         expected.push(sum);
                     }
