@@ -19,9 +19,9 @@ use crate::{
     device::CudaDevice,
     resident::{FusionWeights, ProgramWeights, PromptScratchRegistry},
 };
-use infer_core::{Error, OpId, Result, TensorId};
+use infer_core::{Error, OpId, Result, ResultExt, TensorId};
 use infer_cuda_kernels::runtime::{Allocation, bf16};
-use infer_ir::{DataflowGraph, KvCacheEncoding, TensorOp, TensorStorage};
+use infer_ir::{DataflowGraph, KvCacheEncoding, TensorOp, TensorSpec, TensorStorage};
 use infer_model_input::mrope::axes as mrope_axes;
 use infer_models::{DeviceWeight, QuantizedPackage, TensorDtype, WeightSource};
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,7 +75,7 @@ pub(super) fn load(
     match options.kv_cache {
         Some(KvCacheEncoding::Fp8E4m3) => {
             let kv_phase = phase::Phase::start("kv_scales", "uploading KV scales");
-            weights.kv_scales = kv_scales::load(package).map_err(|e| kv_phase.fail(&e))?;
+            weights.kv_scales = kv_scales::load(package).map_err(|e| kv_phase.fail(e))?;
             kv_phase.finish();
         }
         Some(encoding @ (KvCacheEncoding::F16 | KvCacheEncoding::Bf16)) => {
@@ -99,7 +99,7 @@ pub(super) fn load(
             &tuning_source,
             &mut tuning,
         )
-        .map_err(|e| draft_phase.fail(&e))?;
+        .map_err(|e| draft_phase.fail(e))?;
         draft_phase.finish();
         Some(draft)
     } else {
@@ -252,10 +252,17 @@ fn bind_tensors(
         padding,
     };
     bind_non_bank_tensors(package, &mut targets, &bank_ids, &mut stager, &mut progress)
-        .map_err(|e| progress.fail(&e))?;
-    stager.finish().map_err(|e| progress.fail(&e))?;
+        .map_err(|e| progress.fail(e))?;
+    stager.finish().map_err(|e| progress.fail(e))?;
     progress.finish();
     Ok(())
+}
+
+/// How the graph consumes each weight, which decides how it is bound.
+struct WeightRoles {
+    projections: BTreeSet<TensorId>,
+    embeddings: BTreeSet<TensorId>,
+    grouped_norm_offsets: BTreeMap<TensorId, f32>,
 }
 
 fn bind_non_bank_tensors(
@@ -265,9 +272,11 @@ fn bind_non_bank_tensors(
     stager: &mut WeightStager<'_>,
     progress: &mut LoadProgress,
 ) -> Result<()> {
-    let projections = graph_input_set(&package.graph, |op| *op == TensorOp::Linear, 1);
-    let embeddings = graph_input_set(&package.graph, |op| *op == TensorOp::Embedding, 0);
-    let grouped_norm_offsets = grouped_norm_offsets(&package.graph);
+    let roles = WeightRoles {
+        projections: graph_input_set(&package.graph, |op| *op == TensorOp::Linear, 1),
+        embeddings: graph_input_set(&package.graph, |op| *op == TensorOp::Embedding, 0),
+        grouped_norm_offsets: grouped_norm_offsets(&package.graph),
+    };
     let total = package
         .graph
         .tensors
@@ -278,7 +287,7 @@ fn bind_non_bank_tensors(
         .count();
     let mut done = 0;
     for tensor in package.graph.tensors.clone() {
-        let TensorStorage::Weight { slot } = tensor.storage else {
+        let TensorStorage::Weight { slot } = &tensor.storage else {
             continue;
         };
         if bank_ids.contains(&tensor.id) {
@@ -286,45 +295,11 @@ fn bind_non_bank_tensors(
         }
         let source = package
             .weights
-            .get(&slot)
-            .ok_or_else(|| Error::invalid("missing graph weight"))?
+            .get(slot)
+            .ok_or_else(|| Error::invalid(format!("graph weight {slot} is not in the package")))?
             .clone();
-        let pad = targets.padding.weights.get(&tensor.id);
-        if projections.contains(&tensor.id) {
-            bind_projection_tensor(
-                package,
-                targets,
-                stager,
-                progress,
-                tensor.id,
-                &tensor.shape,
-                &source,
-                pad,
-                embeddings.contains(&tensor.id),
-            )?;
-        } else if embeddings.contains(&tensor.id) {
-            let uploaded =
-                upload_embedding(targets.device, package, source.data(), stager, &mut |n| {
-                    progress.advance_bytes(n);
-                })?;
-            targets.weights.embeddings.insert(tensor.id, uploaded);
-            progress.mark_item_done();
-        } else {
-            let mut values = floats(package, source.data())?;
-            if let Some(pad) = pad {
-                values = pad.gain(&values)?;
-            }
-            if let Some(&offset) = grouped_norm_offsets.get(&tensor.id) {
-                for value in &mut values {
-                    *value += offset;
-                }
-            }
-            targets
-                .weights
-                .constants
-                .insert(tensor.id, targets.device.runtime().upload(values)?);
-            progress.advance_item(1, source.data().bytes);
-        }
+        bind_weight(package, targets, stager, progress, &roles, &tensor, &source)
+            .context(|| format!("bind weight {}", source.data().name))?;
         done += 1;
         tracing::debug!(
             target: "infer::load",
@@ -336,6 +311,56 @@ fn bind_non_bank_tensors(
         );
     }
     Ok(())
+}
+
+/// Bind one graph weight as a projection, an embedding table or a constant.
+fn bind_weight(
+    package: &mut QuantizedPackage,
+    targets: &mut BindingTargets<'_>,
+    stager: &mut WeightStager<'_>,
+    progress: &mut LoadProgress,
+    roles: &WeightRoles,
+    tensor: &TensorSpec,
+    source: &DeviceWeight,
+) -> Result<()> {
+    let pad = targets.padding.weights.get(&tensor.id);
+    if roles.projections.contains(&tensor.id) {
+        bind_projection_tensor(
+            package,
+            targets,
+            stager,
+            progress,
+            tensor.id,
+            &tensor.shape,
+            source,
+            pad,
+            roles.embeddings.contains(&tensor.id),
+        )
+    } else if roles.embeddings.contains(&tensor.id) {
+        let uploaded =
+            upload_embedding(targets.device, package, source.data(), stager, &mut |n| {
+                progress.advance_bytes(n);
+            })?;
+        targets.weights.embeddings.insert(tensor.id, uploaded);
+        progress.mark_item_done();
+        Ok(())
+    } else {
+        let mut values = floats(package, source.data())?;
+        if let Some(pad) = pad {
+            values = pad.gain(&values)?;
+        }
+        if let Some(&offset) = roles.grouped_norm_offsets.get(&tensor.id) {
+            for value in &mut values {
+                *value += offset;
+            }
+        }
+        targets
+            .weights
+            .constants
+            .insert(tensor.id, targets.device.runtime().upload(values)?);
+        progress.advance_item(1, source.data().bytes);
+        Ok(())
+    }
 }
 
 #[expect(

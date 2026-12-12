@@ -49,16 +49,12 @@ impl Phase {
     }
 
     /// Name this phase in a failure, so the error says which step ran out of room or failed.
-    pub(super) fn fail(&self, error: &Error) -> Error {
-        Error::new(
-            error.code,
-            format!(
-                "{} failed after {:.1}s: {}",
-                self.description,
-                self.started.elapsed().as_secs_f64(),
-                error.message
-            ),
-        )
+    pub(super) fn fail(&self, error: Error) -> Error {
+        error.with_context(format!(
+            "{} (failed after {:.1}s)",
+            self.description,
+            self.started.elapsed().as_secs_f64()
+        ))
     }
 }
 
@@ -140,16 +136,12 @@ impl LoadProgress {
     }
 
     /// Name this phase and elapsed time in a failure.
-    pub(super) fn fail(&self, error: &Error) -> Error {
-        Error::new(
-            error.code,
-            format!(
-                "{} failed after {:.1}s: {}",
-                self.description,
-                self.started.elapsed().as_secs_f64(),
-                error.message
-            ),
-        )
+    pub(super) fn fail(&self, error: Error) -> Error {
+        error.with_context(format!(
+            "{} (failed after {:.1}s)",
+            self.description,
+            self.started.elapsed().as_secs_f64()
+        ))
     }
 
     fn maybe_report(&mut self) {

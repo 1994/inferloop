@@ -5,7 +5,7 @@ use crate::storage::mlx::MlxQuantization;
 use crate::storage::ple::PleHostTable;
 use crate::storage::source::TensorFiles;
 use crate::{ModelRegistry, PackageSource, TensorDtype, TensorFile, default_registry};
-use infer_core::{Error, ErrorCode, ModelId, Result};
+use infer_core::{Error, ErrorCode, Fault, ModelId, Result};
 use infer_ir::{AffineFormat, DataflowGraph, GroupedIntFormat, KvCacheEncoding, TensorStorage};
 use infer_spi::{ImportedModel, ModelProvider};
 use serde::{Deserialize, Serialize};
@@ -752,12 +752,7 @@ impl QuantizedPackage {
             return Err(Error::invalid("gathered weight descriptor changed"));
         }
         if bytes > budget {
-            return Err(over_staging_budget(
-                "gathered weight",
-                &source.name,
-                bytes,
-                budget,
-            ));
+            return Err(over_staging_budget(&source.name, bytes, budget));
         }
         let element =
             usize::try_from(source.dtype.bytes()).map_err(|e| Error::invalid(e.to_string()))?;
@@ -786,7 +781,6 @@ impl QuantizedPackage {
                 .ok_or_else(|| Error::invalid("unknown decoded tensor"))?;
             if bytes.len() as u64 > budget {
                 return Err(over_staging_budget(
-                    "decoded tensor",
                     &source.name,
                     bytes.len() as u64,
                     budget,
@@ -801,7 +795,6 @@ impl QuantizedPackage {
                 .ok_or_else(|| Error::unsupported("GGUF dense tensor is not cached"))?;
             if bytes.len() as u64 > budget {
                 return Err(over_staging_budget(
-                    "GGUF tensor",
                     &source.name,
                     bytes.len() as u64,
                     budget,
@@ -844,12 +837,7 @@ impl QuantizedPackage {
                 return Err(Error::invalid("weight view descriptor changed"));
             }
             if bytes > budget {
-                return Err(over_staging_budget(
-                    "weight view",
-                    &source.name,
-                    bytes,
-                    budget,
-                ));
+                return Err(over_staging_budget(&source.name, bytes, budget));
             }
             let start = usize::try_from(start).map_err(|e| Error::invalid(e.to_string()))?;
             let end = usize::try_from(end).map_err(|e| Error::invalid(e.to_string()))?;
@@ -1788,12 +1776,13 @@ fn declared_kv_dtype(scheme: &serde_json::Value) -> Result<Option<TensorDtype>> 
     }
 }
 
-/// A host read larger than its caller's staging budget, naming the tensor and both sizes.
-fn over_staging_budget(kind: &str, name: &str, bytes: u64, budget: u64) -> Error {
-    Error::new(
-        ErrorCode::Capacity,
-        format!("{kind} {name} ({bytes} bytes) exceeds the {budget}-byte staging budget"),
-    )
+/// A host read larger than its caller's staging budget, as the typed fault people read.
+fn over_staging_budget(name: &str, bytes: u64, limit: u64) -> Error {
+    Error::from_fault(Fault::HostStagingExceeded {
+        tensor: name.to_owned(),
+        bytes,
+        limit,
+    })
 }
 
 #[cfg(test)]

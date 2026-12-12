@@ -1,6 +1,6 @@
 # 面向人的错误报告
 
-状态：**方案待评审**（2026-12-11）。起因：H200 上加载 Qwen3.8-27B FP8 在权重绑定阶段失败，启动日志只有几条
+状态：**H0 已完成（#441）；方案已确认（2026-12-11：独立 crate、英文报告），H1 进行中**。起因：H200 上加载 Qwen3.8-27B FP8 在权重绑定阶段失败，启动日志只有几条
 warning 就退出，必须读代码才能定位原因。
 
 ## 1. 事故还原：为什么看不懂
@@ -12,10 +12,26 @@ warning 就退出，必须读代码才能定位原因。
 | 存储 `SafetensorsFile::bytes` | `Capacity: "raw tensor exceeds staging budget"` | 哪个 tensor、多大、上限多少 |
 | 加载阶段 `LoadProgress::fail` | 把阶段名拼进字符串前缀 | 结构：阶段、对象、数值都成了一句话 |
 | 调优子进程 `tuning_worker` | 子进程失败只记 `WARN "CUDA preparation failed; serving retains validated cache or conservative defaults"`，原因只剩 `exited with exit status: 1` | 失败的性质：确定性的模型/配置错误被说成"可以继续"，父进程再加载一遍 27B、再失败一次 |
+| CLI `backend/cuda.rs::load` | 见 `ErrorCode::Capacity` 就当成显存不够：关掉 MTP、换 canonical attention 重载一遍，并 WARN "free device memory or lower --gpu-memory-utilization" | 失败的类别：host staging 超限与显存无关，重试白做，提示把人引向错误方向 |
 | CLI `dispatch::run` | stderr 最后一行 `{"code":"Capacity","message":"..."}` | 这行 JSON 夹在 info/warn 日志后面，看起来不像致命错误；没有"该做什么" |
 
 根因不只是文案：`infer_core::Error` 只有 `code + message`，上下文靠字符串拼接，没有一个地方能回答"这类失败对人意味着什么、
 下一步做什么"。
+
+更深一层：**决策和文案都建立在同一份贫乏的信息上**。`ErrorCode` 只有 7 个值，`Capacity` 同时表示"请求排队满了"
+（HTTP 429）、"显存不够"和"host staging 超限"；于是重试、回退、提示、HTTP 状态码要么按 code 一刀切，要么去
+`message.contains("out of memory")` / `contains("tileiras")` 里猜。猜错一次，人看到的就是一串互相矛盾的 warning。
+
+## 1.1 系统化原则
+
+1. **事实先于文案**：失败的类别和数值是类型化数据（`Fault`），文案是它的一个视图。决策（重试、回退、提示、状态码）
+   和文案读同一份事实，不读 `message`。新增的 `message.contains` 判断由 `tools/check/policy.py` 拒绝，现有的只减不增（H3 清零）。
+2. **穷尽匹配是维护机制**：`Fault` 不加 `#[non_exhaustive]`。`infer-explain` 的文案、CLI 的重试判断都对它穷尽 `match`，
+   新增一种失败时，编译器列出每个必须表态的地方。
+3. **上下文在边界上自动获得**：对象名（哪个权重、哪个文件、哪个阶段）不靠 4700 个构造点各自记得写，而由少数边界
+   （加载阶段、逐权重绑定循环、启动步骤）用 `Result::context` 附加；只在错误路径分配。
+4. **一个出口**：进程级失败只经过一个渲染器；子进程只上报结构化错误，由父进程渲染，不各说各话。
+5. **人读输出有回归测试**：每个 `Fault` 有 golden 报告测试；CLI 用坏掉的 fixture（缺 tensor、超限、非法参数）端到端断言报告内容。
 
 ## 2. 目标与非目标
 
@@ -52,7 +68,7 @@ struct Detail {
 }
 ```
 
-- `Error::from(Fault)`：`code` 由 `Fault::code()` 推出，`message` 由 fault 的一行摘要生成，两者不会不一致。
+- `Error::from_fault(Fault)`：`code` 由 `Fault::code()` 推出，`message` 由 fault 的一行摘要生成，两者不会不一致。不做成 `From` impl：第二个到 `Error` 的转换会让闭包与 async 块里的 `?` 类型推断出现歧义，波及整个 workspace。
 - `ResultExt::context(self, step)`：在阶段边界压入步骤，替换 `LoadProgress::fail` 这类字符串前缀拼接。
 - `Display` 输出 `step › step › message`，现有只读 `message` 的调用方（日志、HTTP）行为不变。
 - 细节放在一个 `Box` 里：`Error` 从 32 字节变为 40 字节（只多一个指针），`Result<T>` 在热路径上的尺寸几乎不变；
@@ -134,9 +150,9 @@ error: weight model.language_model.embed_tokens.weight does not fit the host sta
 | 步 | 内容 | 验收 |
 |---|---|---|
 | H0 | 修 H200 事故本身：连续 tensor 从 mmap 流式上传，不受 host staging 上限约束；超限错误带 tensor 名与大小（PR `fix/cuda-staging-borrowed-views`） | 复现测试修复前失败、修复后通过 |
-| H1 | `Detail`/`Fault`/`ResultExt::context`；`infer-explain` 与通用文案；CLI 出口契约；H200 场景的 `HostStagingExceeded` | 报告的 golden 测试；CLI 集成测试解析最后一行 JSON；`Error` 尺寸断言 40 字节 |
+| H1 | `Detail`/`Fault`/`ResultExt::context`；`infer-explain` 与通用文案；CLI 出口契约；H200 场景的 `HostStagingExceeded`；加载阶段与逐权重绑定改用 `context`；CUDA 重载只对未分类的容量错误生效，类型化的 `Fault` 由穷尽匹配决定；HTTP 错误体改为只含 `code/message` 的 DTO，不外泄 detail | 报告的 golden 测试；CLI 集成测试解析最后一行 JSON；`Error` 尺寸断言 40 字节 |
 | H2 | 调优子进程按 3.5 处理 | 测试：子进程类型化失败 → 父进程一次失败且带子进程原因；子进程崩溃 → 回退并 WARN |
-| H3 | 加载路径迁移：显存预算、缺 tensor、checkpoint 损坏、不支持的权重、设备不可用、参数非法；`LoadProgress::fail` 改为 `context` | 每个变体一个从真实入口触发的测试，断言报告包含对象名与数值 |
+| H3 | 加载路径迁移：显存预算（`DeviceMemoryShort`，CUDA 重载判断改由它决定）、缺 tensor、checkpoint 损坏、不支持的权重、设备不可用、参数非法；`message.contains` 清零并由 policy 禁止；panic 也经同一出口渲染 | 每个变体一个从真实入口触发的测试，断言报告包含对象名与数值 |
 | H4 | HTTP 用 wire DTO 输出 `code/message/kind`，不把 host 路径等内部细节发给客户端 | frontdoor 现有错误测试不变，新增 kind 字段测试 |
 
 性能：只影响错误路径。`Error` 增加 8 字节；正常路径不分配、不格式化。H1 合入时在 PR 里给出 `size_of::<Error>()` 与

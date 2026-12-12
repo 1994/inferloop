@@ -37,7 +37,14 @@ fn cuda_remains_primary_and_explicit_unavailable_backend_does_not_fallback() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report = stderr.lines().find(|line| line.starts_with("error: "));
+    assert!(
+        report.is_some(),
+        "a failure starts its report with `error:`: {stderr}"
+    );
+    let last = stderr.lines().last().unwrap_or_default();
+    let error: serde_json::Value = serde_json::from_str(last).unwrap();
     let expected_code = if cfg!(all(target_os = "linux", feature = "cuda")) {
         "Backend"
     } else {

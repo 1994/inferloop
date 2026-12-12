@@ -5,10 +5,11 @@ use crate::support::flush_logs;
 use crate::support::init_logging;
 use crate::{arguments::Cli, arguments::Command, backend, commands, support::print};
 use clap::Parser;
-use infer_core::Result;
+use infer_core::{Error, Result};
+use infer_explain::explain;
 use std::env::consts::ARCH;
 use std::env::consts::OS;
-use std::io;
+use std::io::{self, Write};
 use std::process::exit;
 
 pub fn run() {
@@ -42,11 +43,19 @@ pub fn run() {
         cli.into_command().unwrap_or_else(|error| error.exit()),
         selection,
     ) {
-        let _ = serde_json::to_writer(io::stderr().lock(), &error);
-        eprintln!();
+        report_failure(&error);
         flush_logs();
         exit(1);
     }
+}
+
+/// The process's one failure exit: a report a person can act on, then the error as one JSON line
+/// that scripts read as the last line of stderr.
+fn report_failure(error: &Error) {
+    let mut stderr = io::stderr().lock();
+    let _ = write!(stderr, "{}", explain(error));
+    let _ = serde_json::to_writer(&mut stderr, error);
+    let _ = writeln!(stderr);
 }
 
 // Host-only builds route the selection into subcommands that take it by value but never

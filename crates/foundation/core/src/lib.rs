@@ -5,12 +5,14 @@ pub mod credits;
 pub mod digest;
 mod error;
 pub mod event;
+mod fault;
 mod id;
 mod lifecycle;
 pub mod map;
 pub mod placement;
 pub mod set;
-pub use error::{Error, ErrorCode, Result};
+pub use error::{Error, ErrorCode, Result, ResultExt};
+pub use fault::Fault;
 pub use id::{
     AllocationId, BatchHandle, DecisionId, DeviceId, ExperimentId, IdAllocator, KernelId, MediaId,
     ModelId, OpId, OwnerId, ProgramId, ProviderId, RequestHandle, RequestId, SessionId, SnapshotId,

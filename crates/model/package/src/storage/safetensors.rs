@@ -1,6 +1,6 @@
 use crate::constants::F32_BYTES;
 use crate::constants::F32_BYTES_U64;
-use infer_core::{Error, ErrorCode, Result};
+use infer_core::{Error, ErrorCode, Fault, Result};
 #[cfg(unix)]
 use memmap2::Advice;
 use serde::de::Error as DeError;
@@ -168,13 +168,11 @@ impl SafetensorsFile {
             .get(name)
             .ok_or_else(|| Error::invalid(format!("missing tensor {name}")))?;
         if header.byte_len() > budget_bytes {
-            return Err(Error::new(
-                ErrorCode::Capacity,
-                format!(
-                    "raw tensor {name} ({} bytes) exceeds the {budget_bytes}-byte staging budget",
-                    header.byte_len()
-                ),
-            ));
+            return Err(Error::from_fault(Fault::HostStagingExceeded {
+                tensor: name.to_owned(),
+                bytes: header.byte_len(),
+                limit: budget_bytes,
+            }));
         }
         self.payload(header.data_offsets[0], header.byte_len())
     }

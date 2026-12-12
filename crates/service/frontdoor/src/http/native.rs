@@ -1,4 +1,5 @@
 //! Native HTTP adapter.
+use super::error::ErrorBody;
 use super::{
     HttpError, HttpResult, RuntimeHandle, device_timelines, diagnostics, events, metrics,
     observability, otlp, timeline,
@@ -143,7 +144,7 @@ pub(super) async fn stream(
                     };
                     (name, serde_json::to_string(&event))
                 }
-                Err(error) => ("error", serde_json::to_string(&error)),
+                Err(error) => ("error", serde_json::to_string(&ErrorBody::from(&error))),
             };
             let (name, data) = match data {
                 Ok(data) => (name, data),

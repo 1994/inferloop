@@ -27,6 +27,7 @@
 | `crates/diagnostics/observe` | `infer-observe` | 指标、trace、事件、源码映射与诊断视图 |
 | `crates/diagnostics/diagnose` | `infer-diagnose` | 诊断控制面：工具、证据查询、实验与建议；只依赖引擎与诊断 crate，与服务层的 `infer-agentic` 无关 |
 | `crates/diagnostics/quality` | `infer-quality` | golden、进展检测、校准与性能测量 |
+| `crates/diagnostics/explain` | `infer-explain` | 面向人的失败报告：把 `Error`（`Fault` 与上下文）翻译成对象、数值、原因与下一步；所有面向人的错误文案只在这里维护，只依赖 `infer-core` |
 | `crates/service/spi` | `infer-service-spi` | 服务层扩展接口：协议适配器、Responses 状态存储、记录原语与工具执行契约；与引擎/后端完全解耦 |
 | `crates/service/media` | `infer-media-input` | 可复用的多模态来源读取和媒体解码 |
 | `crates/service/agentic` | `infer-agentic` | Responses 生命周期编排（store 租约、链式校验、后台任务、取消）与工具 loop；不依赖 HTTP 与 backend |

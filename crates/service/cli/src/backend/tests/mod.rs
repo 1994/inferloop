@@ -1,5 +1,7 @@
 #[cfg(any(test, cuda_backend))]
 mod defaults;
+#[cfg(cuda_backend)]
+mod device_shortage;
 #[cfg(native_backend)]
 #[cfg(all(test, metal_backend))]
 mod selected_readout;

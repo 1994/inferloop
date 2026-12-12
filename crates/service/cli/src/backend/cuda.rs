@@ -8,14 +8,14 @@ use infer_backend_cuda::{
     executor::CudaBackend,
     loading::{LoadOptions, LoadedModel},
 };
-use infer_core::{Error, ErrorCode, ModelId, Result};
+use infer_core::{Error, ErrorCode, Fault, ModelId, Result};
 use infer_ir::{BackboneKind, DType};
 use infer_models::{QuantizedPackage, TensorDtype, WeightEncoding};
 use std::path::Path;
 
 use super::defaults;
 use super::speculation;
-use crate::support::human_bytes;
+use infer_explain::human_bytes;
 use std::time::Instant;
 
 /// Divisor extracting the major CUDA driver API version from `cuDriverGetVersion`.
@@ -28,7 +28,7 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
     let result = load_once(path, memory_bytes, selection, &mut automatic_fast);
     if automatic_fast
         && let Err(error) = &result
-        && (error.code == ErrorCode::Capacity || out_of_memory(&error.message))
+        && may_be_device_shortage(error)
     {
         tracing::warn!(target: "infer::load", %error,
             "automatic execution profile did not fit; retrying canonical attention without MTP");
@@ -281,37 +281,46 @@ struct LoadBudget {
     total: u64,
 }
 
-/// Report an operator hint for a capacity failure and attach the budget only to capacity/OOM
-/// errors so non-capacity errors (draft model, missing `tileiras`, invalid config) stay concise.
+/// Report an operator hint for a device-memory failure and attach the budget only to those, so
+/// other failures (draft model, missing `tileiras`, invalid config, host staging) stay concise.
+/// The failure keeps its fault and the steps it already records.
 fn load_failure(error: &Error, budget: LoadBudget, selection: &Selection) -> Error {
-    if error.code == ErrorCode::Capacity || out_of_memory(&error.message) {
+    if may_be_device_shortage(error) {
         tracing::warn!(
             target: "infer::load",
             gpu_memory_utilization = selection.gpu_memory_utilization,
             "hint: the engine keeps the whole payload resident plus request state; free device \
              memory or lower --gpu-memory-utilization"
         );
-        return Error::new(
-            error.code,
-            format!(
-                "{}; budget was {} of {} total, {} free before the load",
-                error.message,
-                human_bytes(budget.limit),
-                human_bytes(budget.total),
-                human_bytes(budget.free)
-            ),
+        let mut failure = error.clone();
+        failure.message = format!(
+            "{}; budget was {} of {} total, {} free before the load",
+            error.message,
+            human_bytes(budget.limit),
+            human_bytes(budget.total),
+            human_bytes(budget.free)
         );
+        return failure;
     }
     if error.message.contains("tileiras") {
-        return Error::new(
-            error.code,
-            format!(
-                "{}; ensure CUDA Toolkit 13.2+ (`bin/tileiras`) is installed and on PATH",
-                error.message
-            ),
+        let mut failure = error.clone();
+        failure.message = format!(
+            "{}; ensure CUDA Toolkit 13.2+ (`bin/tileiras`) is installed and on PATH",
+            error.message
         );
+        return failure;
     }
     error.clone()
+}
+
+/// Whether a failure may be the device running out of memory, which a smaller budget or a
+/// conservative profile can fix. A typed fault answers for itself; only unclassified errors are
+/// judged by their code and the driver's text.
+pub(super) fn may_be_device_shortage(error: &Error) -> bool {
+    match error.fault() {
+        Some(Fault::HostStagingExceeded { .. }) => false,
+        None => error.code == ErrorCode::Capacity || out_of_memory(&error.message),
+    }
 }
 
 /// Whether a driver message reports an allocation failure.

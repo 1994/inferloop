@@ -506,7 +506,7 @@ impl LoadedModel {
                 root.as_ref().display()
             ),
         );
-        let package = QuantizedPackage::open(root, id).map_err(|e| package_phase.fail(&e))?;
+        let package = QuantizedPackage::open(root, id).map_err(|e| package_phase.fail(e))?;
         package_phase.finish();
         Self::open_package(device, package, options)
     }
@@ -528,9 +528,9 @@ impl LoadedModel {
             return Self::open_encoder(device, profile, package, &options);
         }
         let prep_phase = phase::Phase::start("prepare_graph", "lowering and padding model graph");
-        attach_draft(&mut package, &mut options).map_err(|e| prep_phase.fail(&e))?;
-        let padding = pad_package(&mut package, &options).map_err(|e| prep_phase.fail(&e))?;
-        require_kernel_geometry(&package.graph).map_err(|e| prep_phase.fail(&e))?;
+        attach_draft(&mut package, &mut options).map_err(|e| prep_phase.fail(e))?;
+        let padding = pad_package(&mut package, &options).map_err(|e| prep_phase.fail(e))?;
+        require_kernel_geometry(&package.graph).map_err(|e| prep_phase.fail(e))?;
         prep_phase.finish();
         options.kv_cache = Some(match options.kv_cache {
             Some(explicit) => explicit,
@@ -617,7 +617,7 @@ impl LoadedModel {
         }
         let encoder_phase = phase::Phase::start("weights", "binding bidirectional encoder weights");
         let mut encoder = EncoderWeights::load(&device, &mut package, options.media.vision())
-            .map_err(|e| encoder_phase.fail(&e))?;
+            .map_err(|e| encoder_phase.fail(e))?;
         encoder_phase.finish();
         let tuning_phase = phase::Phase::start(
             "encoder_tuning",
@@ -770,9 +770,9 @@ impl LoadedModel {
 
     fn prepare_attention(&self) -> Result<()> {
         let phase = phase::Phase::start("attention_tuning", "preparing hardware attention choices");
-        prepare(&self.device, &self.graph, &self.weights).map_err(|e| phase.fail(&e))?;
+        prepare(&self.device, &self.graph, &self.weights).map_err(|e| phase.fail(e))?;
         if let Some(draft) = &self.draft {
-            prepare(&self.device, &draft.graph, &draft.weights).map_err(|e| phase.fail(&e))?;
+            prepare(&self.device, &draft.graph, &draft.weights).map_err(|e| phase.fail(e))?;
         }
         phase.finish();
         Ok(())
@@ -1155,7 +1155,7 @@ fn bind_dflash2(
         return Ok(None);
     }
     let phase = phase::Phase::start("dflash2", "binding the DFlash2 draft");
-    let draft = DraftWeights::load(device, package, weights).map_err(|e| phase.fail(&e))?;
+    let draft = DraftWeights::load(device, package, weights).map_err(|e| phase.fail(e))?;
     phase.finish();
     tracing::info!(target: "infer::load", bytes = draft.bytes(), "DFlash2 draft bound");
     Ok(Some(Arc::new(draft)))
@@ -1363,7 +1363,7 @@ fn bind_towers_phase(
     }
     let phase = phase::Phase::start("towers", "binding the encoder towers");
     let towers = LoadedTower::bind_all(device, package, |modality| media.allows(modality))
-        .map_err(|e| phase.fail(&e))?;
+        .map_err(|e| phase.fail(e))?;
     phase.finish();
     Ok(towers)
 }
@@ -1379,7 +1379,7 @@ fn bind_vision(
         tracing::info!(target: "infer::load", "text-only serving: vision tower not loaded");
         return Ok(None);
     }
-    LoadedVision::bind(device, package).map_err(|e| phase.fail(&e))
+    LoadedVision::bind(device, package).map_err(|e| phase.fail(e))
 }
 
 fn dflash_reserve_bytes(dflash2: Option<&DraftWeights>, profile: &DeviceProfile) -> Result<u64> {

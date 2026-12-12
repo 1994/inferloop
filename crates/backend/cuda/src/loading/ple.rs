@@ -356,7 +356,7 @@ impl DevicePle {
             raw_bytes,
             &mut progress,
         )
-        .map_err(|e| progress.fail(&e))?;
+        .map_err(|e| progress.fail(e))?;
         progress.mark_item_done();
         progress.finish();
         Ok(built)
