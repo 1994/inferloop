@@ -163,10 +163,7 @@ impl SafetensorsFile {
     /// # Errors
     /// Rejects missing tensors, invalid bounds or an exceeded byte budget.
     pub fn bytes(&self, name: &str, budget_bytes: u64) -> Result<&[u8]> {
-        let header = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| Error::invalid(format!("missing tensor {name}")))?;
+        let header = self.tensors.get(name).ok_or_else(|| missing_tensor(name))?;
         if header.byte_len() > budget_bytes {
             return Err(Error::from_fault(Fault::HostStagingExceeded {
                 tensor: name.to_owned(),
@@ -199,10 +196,7 @@ impl SafetensorsFile {
         chunk_bytes: usize,
         mut consume: impl FnMut(u64, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let header = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| Error::invalid(format!("missing tensor {name}")))?;
+        let header = self.tensors.get(name).ok_or_else(|| missing_tensor(name))?;
         let width = usize::try_from(header.dtype.bytes())
             .map_err(|_| Error::invalid("weight byte width"))?;
         if !header.dtype.is_host_float() || chunk_bytes < width {
@@ -329,7 +323,7 @@ impl SafetensorsFile {
             .tensors
             .get(name)
             .cloned()
-            .ok_or_else(|| Error::invalid(format!("missing tensor {name}")))?;
+            .ok_or_else(|| missing_tensor(name))?;
         let data = self.read_elements(name, 0, header.elements()?, budget_bytes)?;
         Ok(HostTensor {
             shape: header.shape,
@@ -339,10 +333,7 @@ impl SafetensorsFile {
     /// # Errors
     /// Returns an I/O, invalid-input, unsupported, or capacity error for invalid rows, tensor formats, or an insufficient byte budget.
     pub fn read_row_f32(&mut self, name: &str, row: usize, budget_bytes: u64) -> Result<Vec<f32>> {
-        let h = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| Error::invalid(format!("missing tensor {name}")))?;
+        let h = self.tensors.get(name).ok_or_else(|| missing_tensor(name))?;
         if h.shape.len() != 2 || row >= h.shape[0] {
             return Err(Error::invalid("invalid tensor row"));
         }
@@ -570,4 +561,11 @@ pub fn map_weights(file: &File) -> Result<memmap2::Mmap> {
     // tied to its lifetime. Model assets must not be modified or truncated while
     // loaded (the SafetensorsFile contract); deploy replacements by rename.
     unsafe { memmap2::MmapOptions::new().map(file) }.map_err(io_error)
+}
+
+/// A tensor the caller needs that the file does not hold.
+fn missing_tensor(name: &str) -> Error {
+    Error::from_fault(Fault::TensorMissing {
+        tensor: name.to_owned(),
+    })
 }

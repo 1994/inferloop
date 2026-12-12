@@ -78,7 +78,7 @@ pub(super) struct Capture<'a> {
 /// Narrowest split part the tiled split kernel takes.
 const TILED_SPLIT_WIDTH: usize = 32;
 
-pub(super) fn error(message: impl Display) -> Error {
+pub(super) fn error(message: impl Display + 'static) -> Error {
     device_error(message)
 }
 

@@ -1,7 +1,7 @@
 //! Error HTTP adapter.
 use axum::extract::rejection::JsonRejection;
 use axum::{Json, http::StatusCode, response::IntoResponse, response::Response};
-use infer_core::{Error, ErrorCode};
+use infer_core::{Error, ErrorCode, Fault};
 use serde::Serialize;
 
 pub(super) type HttpResult<T> = Result<T, HttpError>;
@@ -26,12 +26,15 @@ impl IntoResponse for HttpError {
     }
 }
 
-/// The wire error: code and message only. Steps and faults stay in the server's own report,
-/// since they can name host paths and internal stages.
+/// The wire error: code, message and fault kind. Steps and fault facts stay in the server's own
+/// report, since they can name host paths and internal stages.
+/// A classified failure adds its stable `kind` so clients can branch on it without parsing text.
 #[derive(Serialize)]
 pub(super) struct ErrorBody<'a> {
     code: ErrorCode,
     message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
 }
 
 impl<'a> From<&'a Error> for ErrorBody<'a> {
@@ -39,6 +42,7 @@ impl<'a> From<&'a Error> for ErrorBody<'a> {
         Self {
             code: error.code,
             message: &error.message,
+            kind: error.fault().map(Fault::kind),
         }
     }
 }

@@ -3,7 +3,7 @@
 use crate::storage::ple::{PleHostTable, PleShardSlice};
 use crate::storage::safetensors::{TensorDtype, convert_float_bytes};
 use crate::storage::source::TensorFile;
-use infer_core::{Error, Result};
+use infer_core::{Error, Fault, Result};
 use infer_ir::{DType, MAX_PLE_NGRAM, ModelIr, PleNgram, StateKind, StateRequirement, Topology};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -68,7 +68,11 @@ pub(super) fn hydrate_safetensors_ple(
         .iter()
         .copied()
         .find(|prefix| tensor_map.contains_key(&format!("{prefix}{anchor}")))
-        .ok_or_else(|| Error::invalid(format!("missing {anchor} tensor")))?;
+        .ok_or_else(|| {
+            Error::from_fault(Fault::TensorMissing {
+                tensor: anchor.to_string(),
+            })
+        })?;
     let layer = resolve_ple_layer(prefix, raw_id, tensor_map)?;
     let ple = parse_ple_metadata(config, text, prefix, layer, shards, tensor_map)?;
     ple.validate(model.mixers.len())?;

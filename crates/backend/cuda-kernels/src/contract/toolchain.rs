@@ -1,5 +1,5 @@
 //! CUDA JIT compiler (`tileiras`) preflight discovery and actionable diagnostics.
-use infer_core::{Error, ErrorCode, Result};
+use infer_core::{Error, Fault, Result};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -20,7 +20,7 @@ const EXEC_MASK: u32 = 0o111;
 
 /// Verify that `tileiras` is executable on `PATH`, or fail with an actionable install/PATH hint.
 /// # Errors
-/// Returns `ErrorCode::Backend` when `tileiras` cannot be executed from `PATH`.
+/// Returns [`Fault::ToolMissing`] when `tileiras` cannot be executed from `PATH`.
 pub fn check_tileiras() -> Result<()> {
     let mut candidates = Vec::new();
     for var in ["CUDA_TOOLKIT_PATH", "CUDA_HOME", "CUDA_PATH"] {
@@ -55,7 +55,7 @@ pub fn check_tileiras() -> Result<()> {
 
 /// Pure, environment-injected `tileiras` check against `path_env` and fallback `candidates`.
 /// # Errors
-/// Returns `ErrorCode::Backend` naming a discovered fallback binary or installation requirements.
+/// Returns [`Fault::ToolMissing`], naming an installed copy outside `PATH` when one exists.
 pub fn check_tileiras_in(path_env: Option<&OsStr>, candidates: &[PathBuf]) -> Result<()> {
     if let Some(paths) = path_env {
         for dir in env::split_paths(paths) {
@@ -64,28 +64,14 @@ pub fn check_tileiras_in(path_env: Option<&OsStr>, candidates: &[PathBuf]) -> Re
             }
         }
     }
-    if let Some(found) = candidates.iter().find(|path| is_executable(path))
-        && let Some(bin_dir) = found.parent()
-    {
-        return Err(Error::new(
-            ErrorCode::Backend,
-            format!(
-                "CUDA JIT compiler `tileiras` was not found in PATH, but exists at {}; add it to \
-                 PATH before running `infer` (for example: `export PATH=\"{}:$PATH\"`)",
-                found.display(),
-                bin_dir.display()
-            ),
-        ));
-    }
-    Err(Error::new(
-        ErrorCode::Backend,
-        concat!(
-            "CUDA JIT compiler `tileiras` was not found in PATH or standard CUDA Toolkit ",
-            "directories (/usr/local/cuda, /opt/cuda). The CUDA cuTile backend requires CUDA ",
-            "Toolkit 13.2+ (which provides `bin/tileiras`) and a matching NVIDIA driver; install ",
-            "CUDA Toolkit 13.2+ and add its `bin` directory to PATH.",
-        ),
-    ))
+    let found_at = candidates
+        .iter()
+        .find(|path| is_executable(path))
+        .map(|path| path.display().to_string());
+    Err(Error::from_fault(Fault::ToolMissing {
+        tool: TILEIRAS_BIN.to_owned(),
+        found_at,
+    }))
 }
 
 pub(super) fn parse_cuda_dir_version(name: &str) -> Option<(u32, u32)> {

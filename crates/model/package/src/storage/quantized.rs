@@ -726,7 +726,7 @@ impl QuantizedPackage {
         let header = file
             .tensors()
             .get(&source.name)
-            .ok_or_else(|| Error::invalid("unknown weight tensor"))?;
+            .ok_or_else(|| missing_tensor(&source.name))?;
         let [stored_rows, columns] = header.shape.as_slice() else {
             return Err(Error::invalid("gathered weight rank"));
         };
@@ -809,7 +809,7 @@ impl QuantizedPackage {
         let header = file
             .tensors()
             .get(&source.name)
-            .ok_or_else(|| Error::invalid("unknown weight tensor"))?;
+            .ok_or_else(|| missing_tensor(&source.name))?;
         if header.dtype != source.dtype {
             return Err(Error::invalid("weight source dtype changed"));
         }
@@ -902,7 +902,7 @@ impl QuantizedPackage {
         let shard = self
             .tensor_map
             .get(name)
-            .ok_or_else(|| Error::invalid(format!("missing weight {name}")))?;
+            .ok_or_else(|| missing_tensor(name))?;
         let header = &self.shards[shard].tensors()[name];
         Ok(WeightSource {
             name: name.into(),
@@ -922,7 +922,11 @@ impl QuantizedPackage {
             .iter()
             .copied()
             .find(|prefix| self.tensor_map.contains_key(&format!("{prefix}{anchor}")))
-            .ok_or_else(|| Error::invalid(format!("missing {anchor} tensor")))?;
+            .ok_or_else(|| {
+                Error::from_fault(Fault::TensorMissing {
+                    tensor: anchor.to_string(),
+                })
+            })?;
         let mut weights = BTreeMap::new();
         for spec in &self.graph.tensors {
             if let TensorStorage::Weight { slot } = &spec.storage {
@@ -959,7 +963,11 @@ impl QuantizedPackage {
             .iter()
             .copied()
             .find(|prefix| self.tensor_map.contains_key(&format!("{prefix}{anchor}")))
-            .ok_or_else(|| Error::invalid(format!("missing {anchor} tensor")))?;
+            .ok_or_else(|| {
+                Error::from_fault(Fault::TensorMissing {
+                    tensor: anchor.to_string(),
+                })
+            })?;
         self.ple_table = Some(ple::bind_safetensors_ple(
             ple,
             prefix,
@@ -1774,6 +1782,13 @@ fn declared_kv_dtype(scheme: &serde_json::Value) -> Result<Option<TensorDtype>> 
             "unsupported checkpoint KV quantization scheme",
         ))
     }
+}
+
+/// A tensor a weight source names that the package does not hold.
+fn missing_tensor(name: &str) -> Error {
+    Error::from_fault(Fault::TensorMissing {
+        tensor: name.to_owned(),
+    })
 }
 
 /// A host read larger than its caller's staging budget, as the typed fault people read.

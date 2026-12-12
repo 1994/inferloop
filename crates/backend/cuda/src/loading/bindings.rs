@@ -19,7 +19,7 @@ use crate::{
     device::CudaDevice,
     resident::{FusionWeights, ProgramWeights, PromptScratchRegistry},
 };
-use infer_core::{Error, OpId, Result, ResultExt, TensorId};
+use infer_core::{Error, Fault, OpId, Result, ResultExt, TensorId};
 use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{DataflowGraph, KvCacheEncoding, TensorOp, TensorSpec, TensorStorage};
 use infer_model_input::mrope::axes as mrope_axes;
@@ -296,7 +296,11 @@ fn bind_non_bank_tensors(
         let source = package
             .weights
             .get(slot)
-            .ok_or_else(|| Error::invalid(format!("graph weight {slot} is not in the package")))?
+            .ok_or_else(|| {
+                Error::from_fault(Fault::TensorMissing {
+                    tensor: slot.clone(),
+                })
+            })?
             .clone();
         bind_weight(package, targets, stager, progress, &roles, &tensor, &source)
             .context(|| format!("bind weight {}", source.data().name))?;

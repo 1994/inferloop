@@ -15,8 +15,8 @@
     "cli": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 39,
-      "tests": 2
+      "src_near": 40,
+      "tests": 3
     },
     "compiler": {
       "benches": 0,
@@ -27,7 +27,7 @@
     "core": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 23,
+      "src_near": 24,
       "tests": 0
     },
     "cuda": {
@@ -51,7 +51,7 @@
     "explain": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 3,
+      "src_near": 5,
       "tests": 0
     },
     "format": {
@@ -63,7 +63,7 @@
     "frontdoor": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 180,
+      "src_near": 182,
       "tests": 18
     },
     "input": {
@@ -249,11 +249,11 @@
     }
   ],
   "totals": {
-    "all": 1780,
+    "all": 1787,
     "benches": 0,
-    "src": 1287,
+    "src": 1293,
     "src_inline": 0,
-    "src_near": 1287,
-    "tests": 493
+    "src_near": 1293,
+    "tests": 494
   }
 }

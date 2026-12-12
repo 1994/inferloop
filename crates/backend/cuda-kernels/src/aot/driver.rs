@@ -11,7 +11,7 @@
 use crate::contract::buffer::Owner;
 use crate::contract::recording::Recording;
 use crate::contract::target::Arch;
-use infer_core::{Error, ErrorCode, Result};
+use infer_core::{Error, ErrorCode, Fault, Result};
 use libloading::Library;
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_void};
@@ -199,9 +199,19 @@ impl Driver {
         } else {
             format!("driver code {code}")
         };
-        Err(backend(format!("CUDA driver error: {message}")))
+        let report = format!("CUDA driver error: {message}");
+        if code == CUDA_ERROR_OUT_OF_MEMORY {
+            return Err(Error::from_fault(Fault::DeviceOutOfMemory {
+                requested: None,
+                driver: report,
+            }));
+        }
+        Err(backend(report))
     }
 }
+
+/// `CUDA_ERROR_OUT_OF_MEMORY` in the driver API's `CUresult`.
+const CUDA_ERROR_OUT_OF_MEMORY: CuResult = 2;
 
 /// Primary context and stream shared by everything created from one [`Device`].
 ///

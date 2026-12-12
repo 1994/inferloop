@@ -65,3 +65,34 @@ fn context_reads_outermost_first_and_only_runs_on_failure() {
         Ok(1)
     );
 }
+
+#[test]
+fn a_fault_kind_is_its_serialized_tag() -> serde_json::Result<()> {
+    let faults = [
+        staging(),
+        Fault::DeviceMemoryShort {
+            what: "w".to_owned(),
+            needed: 2,
+            available: 1,
+        },
+        Fault::DeviceOutOfMemory {
+            requested: None,
+            driver: "d".to_owned(),
+        },
+        Fault::DeviceUnavailable {
+            device: 0,
+            reason: "r".to_owned(),
+        },
+        Fault::ToolMissing {
+            tool: "t".to_owned(),
+            found_at: None,
+        },
+        Fault::TensorMissing {
+            tensor: "t".to_owned(),
+        },
+    ];
+    for fault in faults {
+        assert_eq!(serde_json::to_value(&fault)?["kind"], fault.kind());
+    }
+    Ok(())
+}

@@ -307,7 +307,7 @@ impl Drop for Inflight {
 
 /// Wait for the stream before dropping `owners` after a failure left their batch untracked, or
 /// leak them when even that fails.
-fn settle(stream: &Stream, owners: Vec<Owner>, error: impl Display) -> Error {
+fn settle(stream: &Stream, owners: Vec<Owner>, error: impl Display + 'static) -> Error {
     // SAFETY: the stream is live and owned by its device; this only waits for its work.
     if unsafe { stream.synchronize() }.is_err() {
         leak(owners);

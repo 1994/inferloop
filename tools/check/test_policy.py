@@ -76,6 +76,27 @@ class ProductionUnwrapTest(unittest.TestCase):
         policy.check_production_unwraps()
 
 
+class ErrorTextDecisionTest(unittest.TestCase):
+    def test_matching_on_a_message_is_reported(self):
+        root = Path(tempfile.mkdtemp())
+        source = root / "crates/example/src/lib.rs"
+        source.parent.mkdir(parents=True)
+        source.write_text('fn oom(e: &Error) -> bool { e.message.contains("memory") }\n')
+        with self.assertRaises(SystemExit) as raised:
+            policy.check_error_text_decisions(root)
+        self.assertIn("decide on the error's `Fault`", str(raised.exception))
+
+    def test_a_test_source_may_assert_on_text(self):
+        root = Path(tempfile.mkdtemp())
+        source = root / "crates/example/tests/case.rs"
+        source.parent.mkdir(parents=True)
+        source.write_text('fn case() { assert!(e.message.contains("x")); }\n')
+        policy.check_error_text_decisions(root)
+
+    def test_the_tree_decides_on_faults(self):
+        policy.check_error_text_decisions()
+
+
 class EmbeddedPathTest(unittest.TestCase):
     def test_a_three_segment_call_is_reported(self):
         found = list(policy.embedded_paths("fn f() {\n    super::batch::run();\n}\n"))
