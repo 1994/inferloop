@@ -325,29 +325,36 @@ def check_orphans(root=REPO_ROOT):
                 for td in sorted(tests_dirs):
                     mod_rs = td / "mod.rs"
                     if not mod_rs.is_file():
-                        problems.append(f"{crate.name}: {td.relative_to(crate)} must contain `mod.rs`")
+                        problems.append(
+                            f"{crate.name}: {td.relative_to(crate)} must contain `mod.rs`"
+                        )
                     parent = td.parent
                     prod_siblings = [
                         p
                         for p in parent.iterdir()
                         if p.is_file()
                         and p.suffix == ".rs"
-                        and not (p.name == "tests.rs" or p.name.endswith(("_tests.rs", "_check.rs")))
+                        and not (
+                            p.name == "tests.rs" or p.name.endswith(("_tests.rs", "_check.rs"))
+                        )
                     ]
                     leaf_prod = parent != src and (parent.parent / f"{parent.name}.rs").is_file()
                     if parent != src and not prod_siblings and not leaf_prod:
                         problems.append(
-                            f"{crate.name}: {td.relative_to(crate)} has no production `.rs` files in "
-                            "its parent directory; merge it into the owning module's `tests/`"
+                            f"{crate.name}: {td.relative_to(crate)} has no production `.rs` "
+                            "files in its parent directory; merge it into the owning module's "
+                            "`tests/`"
                         )
                     if parent == src:
                         owners = [src / "lib.rs", src / "main.rs"]
                     else:
                         owners = [parent.parent / f"{parent.name}.rs", parent / "mod.rs"]
-                    if not any(o.is_file() and mod_decl("tests").search(o.read_text()) for o in owners):
+                    if not any(
+                        o.is_file() and mod_decl("tests").search(o.read_text()) for o in owners
+                    ):
                         problems.append(
-                            f"{crate.name}: {td.relative_to(crate)} is not declared with `mod tests;` "
-                            "by its parent module, so its cases never run"
+                            f"{crate.name}: {td.relative_to(crate)} is not declared with "
+                            "`mod tests;` by its parent module, so its cases never run"
                         )
                     for path in sorted(td.rglob("*.rs")):
                         if path == mod_rs:
@@ -366,8 +373,9 @@ def check_orphans(root=REPO_ROOT):
                             for owner in sub_owners
                         ):
                             problems.append(
-                                f"{crate.name}: {path.relative_to(crate)} is a submodule no module "
-                                f"mounts (`{sub_owners[0].relative_to(crate)}`), so its cases never run"
+                                f"{crate.name}: {path.relative_to(crate)} is a submodule no "
+                                f"module mounts (`{sub_owners[0].relative_to(crate)}`), so its "
+                                "cases never run"
                             )
         for target in ("integration", "device"):
             base = crate / "tests" / target
