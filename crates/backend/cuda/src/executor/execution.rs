@@ -89,6 +89,28 @@ fn upload_rows(loaded: &LoadedModel, mut rows: Vec<f32>) -> Result<Allocation<f3
     loaded.device().runtime().upload(rows)
 }
 
+/// `(chunk row, media row)` pairs for the media tokens inside one prompt chunk.
+fn chunk_rows(items: &[MediaItem], bases: &[usize], chunk: Range<usize>) -> Vec<(usize, usize)> {
+    let mut rows = Vec::new();
+    for (item, base) in items.iter().zip(bases) {
+        let start = item.span.start.max(chunk.start);
+        let stop = item.span.end.min(chunk.end);
+        rows.extend(
+            (start..stop).map(|token| (token - chunk.start, base + (token - item.span.start))),
+        );
+    }
+    rows
+}
+
+/// Upload media rows for one prompt. When every item already sits in a reused prefix there are
+/// none, and one zero row stands in so the prompt still owns a buffer it never reads.
+fn upload_rows(loaded: &LoadedModel, mut rows: Vec<f32>) -> Result<Allocation<f32>> {
+    if rows.is_empty() {
+        rows.resize(loaded.model().hidden_size, 0.0);
+    }
+    loaded.device().runtime().upload(rows)
+}
+
 /// Result of exporting a sequence's optional `DFlash2` context ring before async prefix capture.
 pub(super) enum DraftRingExport {
     /// The sequence has no external draft context ring; prefix capture proceeds without one.
