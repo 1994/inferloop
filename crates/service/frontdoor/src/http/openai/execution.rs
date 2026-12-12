@@ -1,3 +1,4 @@
+use super::error::RequestError;
 use super::ids;
 use super::request::OpaqueJson;
 use super::{ApiResult, GenerationRequest, TextState, ToolPolicy};
@@ -11,6 +12,7 @@ use infer_observe::trace::TraceContext;
 use infer_runtime::{CompletedRequest, EngineOutput};
 use serde::Serialize;
 use std::mem::take;
+use std::result::Result as StdResult;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 use std::{
@@ -174,10 +176,13 @@ fn chat_media(
     state: &TextState,
     request: &mut GenerationRequest,
     chat: bool,
-) -> infer_core::Result<(
-    Option<Vec<infer_model_input::ChatMessage>>,
-    Vec<MediaRequest>,
-)> {
+) -> StdResult<
+    (
+        Option<Vec<infer_model_input::ChatMessage>>,
+        Vec<MediaRequest>,
+    ),
+    RequestError,
+> {
     let (messages, media) = if chat {
         let (messages, media) = request.chat_messages()?;
         (Some(messages), media)
@@ -185,14 +190,18 @@ fn chat_media(
         (None, Vec::new())
     };
     if !media.is_empty() && state.media.is_none() {
-        return Err(Error::unsupported("this deployment is text-only"));
+        return Err(RequestError::unsupported(
+            "messages",
+            "this deployment is text-only",
+        ));
     }
     if let Some(first) = media.first() {
         if media
             .iter()
             .any(|request| request.modality != first.modality)
         {
-            return Err(Error::unsupported(
+            return Err(RequestError::unsupported(
+                "messages",
                 "mixed media modalities in one prompt are not supported",
             ));
         }
@@ -221,10 +230,16 @@ pub(super) async fn prepare(
     // An explicit budget over the service cap is a parameter error; an omitted budget uses the
     // bounded default and is only lowered by the cap. Neither silently truncates the prompt.
     if requested.explicit && requested.tokens > limits.output_cap {
-        return Err(Error::invalid(format!(
-            "requested output of {} tokens exceeds the service output cap {}",
-            requested.tokens, limits.output_cap
-        ))
+        let param = if request.max_completion_tokens.is_some() {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        return Err(RequestError::value(
+            param,
+            format!("at most {} tokens", limits.output_cap),
+            requested.tokens,
+        )
         .into());
     }
     let max_new_tokens = requested.tokens.min(limits.output_cap);
@@ -332,24 +347,29 @@ async fn prepare_media_on_cpu(
     mut request: GenerationRequest,
     chat: bool,
     bytes: usize,
-) -> infer_core::Result<(
-    GenerationRequest,
-    Option<Vec<infer_model_input::ChatMessage>>,
-    Vec<MediaRequest>,
-)> {
+) -> StdResult<
+    (
+        GenerationRequest,
+        Option<Vec<infer_model_input::ChatMessage>>,
+        Vec<MediaRequest>,
+    ),
+    RequestError,
+> {
     if !chat {
         return Ok((request, None, Vec::new()));
     }
     let state_for_work = state.clone();
+    // The pool reports its own deadline and cancellation failures as `infer_core::Error`; the
+    // closure therefore returns the body rejection nested inside the pool's success value.
     state
         .handle
         .cpu_pool()
         .run(bytes, move |context| {
             context.check()?;
-            let (messages, media) = chat_media(&state_for_work, &mut request, true)?;
-            Ok((request, messages, media))
+            Ok(chat_media(&state_for_work, &mut request, true)
+                .map(|(messages, media)| (request, messages, media)))
         })
-        .await
+        .await?
 }
 
 async fn submit_encoding(
@@ -727,19 +747,20 @@ fn validate_capabilities(
     state: &TextState,
     request: &GenerationRequest,
     policy: &ToolPolicy,
-) -> ApiResult<()> {
+) -> StdResult<(), RequestError> {
     if policy.parses() && !state.assets.supports_tool_calls() {
-        return Err(
-            Error::unsupported("the model template has no supported tool-call dialect").into(),
-        );
+        return Err(RequestError::unsupported(
+            "tools",
+            "the model template has no supported tool-call dialect",
+        ));
     }
     // Streaming publishes text incrementally, so it needs a decoder that never rewrites a
     // published prefix. Packages without one are refused rather than degraded silently.
     if request.stream == Some(true) && !state.assets.supports_streaming_decode() {
-        return Err(Error::unsupported(
+        return Err(RequestError::unsupported(
+            "stream",
             "streaming needs a byte-level tokenizer decoder; this package cannot publish a stable incremental decode",
-        )
-        .into());
+        ));
     }
     Ok(())
 }

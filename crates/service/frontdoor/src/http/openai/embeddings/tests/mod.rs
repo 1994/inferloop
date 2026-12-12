@@ -1,5 +1,6 @@
 use super::encode_base64;
 use super::request::{EmbeddingRequest, EncodingFormat, PreparedInputs};
+use crate::http::openai::error::{ParameterProblem, RequestError};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use infer_ir::Pooling;
@@ -47,28 +48,96 @@ fn request_accepts_single_and_batch_text_and_tokens() {
     assert!(matches!(inputs, PreparedInputs::Messages(v) if v.len() == 1));
 }
 
+fn rejected(error: RequestError) -> super::super::error::InvalidParameter {
+    match error {
+        RequestError::Parameter(error) => error,
+        RequestError::Other(error) => panic!("expected a parameter error, got {error:?}"),
+    }
+}
+
 #[test]
 fn request_rejects_empty_and_zero_dimensions() {
     let zero_dim: EmbeddingRequest =
         serde_json::from_str(r#"{"model":"m","input":"hi","dimensions":0}"#).expect("parses");
-    assert!(zero_dim.validate(Pooling::Mean).is_err());
+    let error = rejected(
+        zero_dim
+            .validate(Pooling::Mean)
+            .err()
+            .expect("validation must fail"),
+    );
+    assert_eq!(error.param, "dimensions");
+    assert_eq!(error.problem, ParameterProblem::InvalidValue);
 
     let empty_batch: EmbeddingRequest =
         serde_json::from_str(r#"{"model":"m","input":[]}"#).expect("parses");
-    assert!(empty_batch.validate(Pooling::Mean).is_err());
+    let error = rejected(
+        empty_batch
+            .validate(Pooling::Mean)
+            .err()
+            .expect("validation must fail"),
+    );
+    assert_eq!(error.param, "input");
+    assert_eq!(error.problem, ParameterProblem::InvalidValue);
 
     let both: EmbeddingRequest = serde_json::from_str(
         r#"{"model":"m","input":"hi","messages":[{"role":"user","content":"hi"}]}"#,
     )
     .expect("parses");
-    assert!(both.validate(Pooling::Mean).is_err());
+    let error = rejected(
+        both.validate(Pooling::Mean)
+            .err()
+            .expect("validation must fail"),
+    );
+    assert_eq!(error.param, "messages");
+    assert_eq!(error.problem, ParameterProblem::InvalidValue);
 
     let neither: EmbeddingRequest = serde_json::from_str(r#"{"model":"m"}"#).expect("parses");
-    assert!(neither.validate(Pooling::Mean).is_err());
+    let error = rejected(
+        neither
+            .validate(Pooling::Mean)
+            .err()
+            .expect("validation must fail"),
+    );
+    assert_eq!(error.param, "input");
+    assert_eq!(error.problem, ParameterProblem::Missing);
+
+    let empty_sequence: EmbeddingRequest =
+        serde_json::from_str(r#"{"model":"m","input":[[1,2],[]]}"#).expect("parses");
+    let error = rejected(
+        empty_sequence
+            .validate(Pooling::Mean)
+            .err()
+            .expect("validation must fail"),
+    );
+    assert_eq!(error.param, "input[1]");
+    assert_eq!(error.problem, ParameterProblem::Missing);
 
     assert!(
         serde_json::from_str::<EmbeddingRequest>(
             r#"{"model":"m","input":"hi","encoding_format":"int8"}"#
+        )
+        .is_err()
+    );
+    // Unknown parameters are refused instead of silently ignored.
+    assert!(
+        serde_json::from_str::<EmbeddingRequest>(r#"{"model":"m","input":"hi","bogus":1}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<EmbeddingRequest>(
+            r#"{"model":"m","messages":[{"role":"user","content":"hi","bogus":1}]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<EmbeddingRequest>(
+            r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi","bogus":1}]}]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<EmbeddingRequest>(
+            r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA","bogus":1}}]}]}"#
         )
         .is_err()
     );

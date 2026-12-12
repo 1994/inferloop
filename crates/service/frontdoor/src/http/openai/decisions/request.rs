@@ -3,10 +3,14 @@
 //! Validation turns the request into the text a language model reads: the shared evidence once,
 //! and each question as the options it must label. Nothing here touches the tokenizer, so a
 //! malformed request is rejected before any request identity or CPU credit is spent.
-use infer_core::{Error, Result};
+use super::super::error::RequestError;
+use infer_core::Error;
+use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
+use std::fmt;
+use std::result::Result as StdResult;
 
 /// Questions one request may ask, as the published contract allows.
 const MAX_QUESTIONS: usize = 400;
@@ -82,11 +86,44 @@ pub(in super::super) enum WireQuestion {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 pub(in super::super) enum Instructions {
     Text(String),
     Parts(Vec<Value>),
+}
+
+impl<'de> Deserialize<'de> for Instructions {
+    fn deserialize<D>(deserializer: D) -> StdResult<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct InstructionsVisitor;
+
+        impl<'de> Visitor<'de> for InstructionsVisitor {
+            type Value = Instructions;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string or a list of content parts")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> StdResult<Self::Value, E> {
+                Ok(Instructions::Text(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> StdResult<Self::Value, E> {
+                Ok(Instructions::Text(value))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> StdResult<Self::Value, A::Error> {
+                let mut parts = Vec::new();
+                while let Some(part) = seq.next_element::<Value>()? {
+                    parts.push(part);
+                }
+                Ok(Instructions::Parts(parts))
+            }
+        }
+
+        deserializer.deserialize_any(InstructionsVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -97,11 +134,42 @@ pub(in super::super) struct WireChoice {
 }
 
 /// A choice value keeps its JSON type: the string `"true"` and the boolean `true` differ.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(untagged)]
 pub(in super::super) enum ChoiceValue {
     Bool(bool),
     Text(String),
+}
+
+impl<'de> Deserialize<'de> for ChoiceValue {
+    fn deserialize<D>(deserializer: D) -> StdResult<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ChoiceValueVisitor;
+
+        impl Visitor<'_> for ChoiceValueVisitor {
+            type Value = ChoiceValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a boolean or a string")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> StdResult<Self::Value, E> {
+                Ok(ChoiceValue::Bool(value))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> StdResult<Self::Value, E> {
+                Ok(ChoiceValue::Text(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> StdResult<Self::Value, E> {
+                Ok(ChoiceValue::Text(value))
+            }
+        }
+
+        deserializer.deserialize_any(ChoiceValueVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -156,20 +224,22 @@ impl DecisionRequest {
     /// Validate the request and render what each question reads.
     ///
     /// # Errors
-    /// Returns an invalid-input error for a malformed request or one over this backend's label
-    /// limit, and an unsupported error for image inputs, which this release does not read.
-    pub(in super::super) fn plan(&self) -> Result<ReadPlan> {
+    /// Returns a parameter error naming the offending wire field for a malformed request or one
+    /// over this backend's label limit, and an unsupported error for image inputs, which this
+    /// release does not read.
+    pub(in super::super) fn plan(&self) -> StdResult<ReadPlan, RequestError> {
         if self.model.is_empty() {
-            return Err(Error::invalid("model must not be empty"));
+            return Err(RequestError::new("model", "model must not be empty"));
         }
         if self
             .prompt_cache_key
             .as_ref()
             .is_some_and(|key| key.len() > MAX_CACHE_KEY_BYTES)
         {
-            return Err(Error::invalid(format!(
-                "prompt_cache_key exceeds {MAX_CACHE_KEY_BYTES} bytes"
-            )));
+            return Err(RequestError::new(
+                "prompt_cache_key",
+                format!("prompt_cache_key exceeds {MAX_CACHE_KEY_BYTES} bytes"),
+            ));
         }
         if self
             .prompt_cache_options
@@ -177,23 +247,32 @@ impl DecisionRequest {
             .and_then(|options| options.ttl.as_deref())
             .is_some_and(|ttl| ttl != CACHE_TTL)
         {
-            return Err(Error::invalid(format!(
-                "prompt_cache_options.ttl must be {CACHE_TTL:?}"
-            )));
+            return Err(RequestError::new(
+                "prompt_cache_options.ttl",
+                format!("prompt_cache_options.ttl must be {CACHE_TTL:?}"),
+            ));
         }
         if self
             .safety_identifier
             .as_ref()
             .is_some_and(|id| id.len() > MAX_SAFETY_IDENTIFIER_BYTES)
         {
-            return Err(Error::invalid(format!(
-                "safety_identifier exceeds {MAX_SAFETY_IDENTIFIER_BYTES} bytes"
-            )));
+            return Err(RequestError::new(
+                "safety_identifier",
+                format!("safety_identifier exceeds {MAX_SAFETY_IDENTIFIER_BYTES} bytes"),
+            ));
         }
-        if self.questions.is_empty() || self.questions.len() > MAX_QUESTIONS {
-            return Err(Error::invalid(format!(
-                "questions must contain 1 to {MAX_QUESTIONS} items"
-            )));
+        if self.questions.is_empty() {
+            return Err(RequestError::missing(
+                "questions",
+                format!("questions must contain 1 to {MAX_QUESTIONS} items"),
+            ));
+        }
+        if self.questions.len() > MAX_QUESTIONS {
+            return Err(RequestError::new(
+                "questions",
+                format!("questions must contain 1 to {MAX_QUESTIONS} items"),
+            ));
         }
         let (system, evidence) = evidence(&self.input)?;
         let questions = self
@@ -201,7 +280,7 @@ impl DecisionRequest {
             .iter()
             .enumerate()
             .map(|(index, question)| read_question(index, question))
-            .collect::<Result<_>>()?;
+            .collect::<StdResult<Vec<_>, _>>()?;
         Ok(ReadPlan {
             system,
             evidence,
@@ -210,7 +289,7 @@ impl DecisionRequest {
     }
 }
 
-fn read_question(index: usize, question: &WireQuestion) -> Result<ReadQuestion> {
+fn read_question(index: usize, question: &WireQuestion) -> StdResult<ReadQuestion, RequestError> {
     let (name, instructions, answering, options) = match question {
         WireQuestion::Predicate { instructions, name } => (
             name,
@@ -224,17 +303,21 @@ fn read_question(index: usize, question: &WireQuestion) -> Result<ReadQuestion> 
             name,
         } => {
             if !(MIN_OPTIONS..=MAX_PROTOCOL_CHOICES).contains(&choices.len()) {
-                return Err(Error::invalid(format!(
-                    "question {index}: choices must contain {MIN_OPTIONS} to {MAX_PROTOCOL_CHOICES} items"
-                )));
+                return Err(RequestError::new(
+                    format!("questions[{index}].choices"),
+                    format!(
+                        "question {index}: choices must contain {MIN_OPTIONS} to {MAX_PROTOCOL_CHOICES} items"
+                    ),
+                ));
             }
             let mut seen = BTreeSet::new();
             let mut options = Vec::with_capacity(choices.len());
-            for choice in choices {
+            for (choice_index, choice) in choices.iter().enumerate() {
                 if !seen.insert(&choice.value) {
-                    return Err(Error::invalid(format!(
-                        "question {index}: choice values must be unique"
-                    )));
+                    return Err(RequestError::new(
+                        format!("questions[{index}].choices[{choice_index}].value"),
+                        format!("question {index}: choice values must be unique"),
+                    ));
                 }
                 // The value is shown as JSON so a string and a boolean of the same text stay
                 // distinguishable to the model as they are to the caller.
@@ -255,9 +338,12 @@ fn read_question(index: usize, question: &WireQuestion) -> Result<ReadQuestion> 
             name,
         } => {
             if !(MIN_OPTIONS..=MAX_LEVELS).contains(&levels.len()) {
-                return Err(Error::invalid(format!(
-                    "question {index}: levels must contain {MIN_OPTIONS} to {MAX_LEVELS} items"
-                )));
+                return Err(RequestError::new(
+                    format!("questions[{index}].levels"),
+                    format!(
+                        "question {index}: levels must contain {MIN_OPTIONS} to {MAX_LEVELS} items"
+                    ),
+                ));
             }
             (
                 name,
@@ -271,19 +357,38 @@ fn read_question(index: usize, question: &WireQuestion) -> Result<ReadQuestion> 
         }
     };
     if options.len() > LABELS.len() {
-        return Err(Error::invalid(format!(
-            "question {index}: this deployment labels at most {} options",
-            LABELS.len()
-        )));
+        let param = match question {
+            WireQuestion::Predicate { .. } => format!("questions[{index}]"),
+            WireQuestion::Choice { .. } => format!("questions[{index}].choices"),
+            WireQuestion::Score { .. } => format!("questions[{index}].levels"),
+        };
+        return Err(RequestError::new(
+            param,
+            format!(
+                "question {index}: this deployment labels at most {} options",
+                LABELS.len()
+            ),
+        ));
     }
     let instructions = instruction_text(index, instructions)?;
+    let text = question_text(&instructions, &options);
+    Ok(ReadQuestion {
+        name: name.clone(),
+        answering,
+        text,
+        options: options.len(),
+    })
+}
+
+/// Render the question, its lettered options and the reply instruction.
+fn question_text(instructions: &str, options: &[(String, Option<String>)]) -> String {
     let mut text = String::new();
     if !instructions.is_empty() {
         text.push_str("Question: ");
-        text.push_str(&instructions);
+        text.push_str(instructions);
         text.push('\n');
     }
-    for (label, (option, description)) in LABELS.iter().zip(&options) {
+    for (label, (option, description)) in LABELS.iter().zip(options) {
         text.push_str(label);
         text.push_str(": ");
         text.push_str(option);
@@ -294,39 +399,38 @@ fn read_question(index: usize, question: &WireQuestion) -> Result<ReadQuestion> 
         text.push('\n');
     }
     text.push_str("Answer with the letter of one option only.");
-    Ok(ReadQuestion {
-        name: name.clone(),
-        answering,
-        text,
-        options: options.len(),
-    })
+    text
 }
 
-fn instruction_text(index: usize, instructions: &Instructions) -> Result<String> {
+fn instruction_text(index: usize, instructions: &Instructions) -> StdResult<String, RequestError> {
     match instructions {
         Instructions::Text(text) => Ok(text.clone()),
         Instructions::Parts(parts) => {
             if parts.is_empty() {
-                return Err(Error::invalid(format!(
-                    "question {index}: instructions parts must not be empty"
-                )));
+                return Err(RequestError::missing(
+                    format!("questions[{index}].instructions"),
+                    format!("question {index}: instructions parts must not be empty"),
+                ));
             }
             let texts = parts
                 .iter()
-                .map(|part| {
-                    let object = part_object(part)?;
-                    match part_type(object)? {
+                .enumerate()
+                .map(|(part_index, part)| {
+                    let at = format!("questions[{index}].instructions[{part_index}]");
+                    let object = part_object(part, &at)?;
+                    match part_type(object, &at)? {
                         "input_text" => {
-                            known_fields(object, &["type", "text"])?;
-                            string_field(object, "text")
+                            known_fields(object, &["type", "text"], &at)?;
+                            string_field(object, "text", &at)
                         }
-                        "input_image" => Err(image_unsupported()),
-                        other => Err(Error::invalid(format!(
-                            "question {index}: unknown instructions part type {other:?}"
-                        ))),
+                        "input_image" => Err(image_unsupported(&at)),
+                        other => Err(RequestError::new(
+                            format!("{at}.type"),
+                            format!("question {index}: unknown instructions part type {other:?}"),
+                        )),
                     }
                 })
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<StdResult<Vec<_>, _>>()?;
             Ok(texts.join("\n"))
         }
     }
@@ -350,12 +454,13 @@ enum Entry {
 }
 
 /// The system turn and the evidence text from `input`.
-fn evidence(input: &Value) -> Result<(Option<String>, String)> {
+fn evidence(input: &Value) -> StdResult<(Option<String>, String), RequestError> {
     let items = match input {
         Value::String(text) => return Ok((None, text.clone())),
         Value::Array(items) => items,
         _ => {
-            return Err(Error::invalid(
+            return Err(RequestError::new(
+                "input",
                 "input must be a string or an array of input items",
             ));
         }
@@ -364,23 +469,32 @@ fn evidence(input: &Value) -> Result<(Option<String>, String)> {
     let mut entries = Vec::with_capacity(items.len());
     let mut calls = BTreeSet::new();
     for (index, item) in items.iter().enumerate() {
-        let object = item
-            .as_object()
-            .ok_or_else(|| Error::invalid(format!("input item {index} must be an object")))?;
+        let at = format!("input[{index}]");
+        let object = item.as_object().ok_or_else(|| {
+            RequestError::new(&at, format!("input item {index} must be an object"))
+        })?;
         let kind = match object.get("type") {
             Some(Value::String(kind)) => kind.as_str(),
             None if object.contains_key("role") => "message",
-            _ => {
-                return Err(Error::invalid(format!(
-                    "input item {index} requires a string type"
-                )));
+            None => {
+                return Err(RequestError::missing(
+                    format!("{at}.type"),
+                    format!("input item {index} requires a string type"),
+                ));
+            }
+            Some(_) => {
+                return Err(RequestError::new(
+                    format!("{at}.type"),
+                    format!("input item {index} requires a string type"),
+                ));
             }
         };
         match kind {
-            "message" => message(index, object, &mut system, &mut entries)?,
+            "message" => message(index, &at, object, &mut system, &mut entries)?,
             "function_call" | "custom_tool_call" => {
                 entries.push(tool_call(
                     index,
+                    &at,
                     object,
                     kind == "custom_tool_call",
                     &mut calls,
@@ -388,17 +502,19 @@ fn evidence(input: &Value) -> Result<(Option<String>, String)> {
             }
             "function_call_output" | "custom_tool_call_output" => {
                 let custom = kind == "custom_tool_call_output";
-                entries.push(tool_result(index, object, custom, &calls)?);
+                entries.push(tool_result(index, &at, object, custom, &calls)?);
             }
             "item_reference" => {
-                return Err(Error::unsupported(
+                return Err(RequestError::unsupported(
+                    format!("{at}.type"),
                     "item references are not supported by /v1/decisions",
                 ));
             }
             other => {
-                return Err(Error::invalid(format!(
-                    "input item {index} has unknown type {other:?}"
-                )));
+                return Err(RequestError::new(
+                    format!("{at}.type"),
+                    format!("input item {index} has unknown type {other:?}"),
+                ));
             }
         }
     }
@@ -409,20 +525,23 @@ fn evidence(input: &Value) -> Result<(Option<String>, String)> {
 /// One tool call, whose identifier later outputs must name.
 fn tool_call(
     index: usize,
+    at: &str,
     object: &Map<String, Value>,
     custom: bool,
     calls: &mut BTreeSet<(bool, String)>,
-) -> Result<Entry> {
+) -> StdResult<Entry, RequestError> {
     let body = if custom { "input" } else { "arguments" };
     known_fields(
         object,
         &["type", "call_id", "name", body, "id", "namespace", "status"],
+        at,
     )?;
-    let id = string_field(object, "call_id")?;
+    let id = string_field(object, "call_id", at)?;
     if id.is_empty() || !calls.insert((custom, id.clone())) {
-        return Err(Error::invalid(format!(
-            "input item {index}: call_id must be nonempty and unique"
-        )));
+        return Err(RequestError::new(
+            format!("{at}.call_id"),
+            format!("input item {index}: call_id must be nonempty and unique"),
+        ));
     }
     Ok(Entry::Call {
         kind: if custom {
@@ -430,25 +549,27 @@ fn tool_call(
         } else {
             "Function call"
         },
-        name: string_field(object, "name")?,
+        name: string_field(object, "name", at)?,
         id,
-        body: string_field(object, body)?,
+        body: string_field(object, body, at)?,
     })
 }
 
 /// One tool output, which must answer an earlier call of the same kind.
 fn tool_result(
     index: usize,
+    at: &str,
     object: &Map<String, Value>,
     custom: bool,
     calls: &BTreeSet<(bool, String)>,
-) -> Result<Entry> {
-    known_fields(object, &["type", "call_id", "output", "id", "status"])?;
-    let id = string_field(object, "call_id")?;
+) -> StdResult<Entry, RequestError> {
+    known_fields(object, &["type", "call_id", "output", "id", "status"], at)?;
+    let id = string_field(object, "call_id", at)?;
     if !calls.contains(&(custom, id.clone())) {
-        return Err(Error::invalid(format!(
-            "input item {index}: output call_id {id:?} matches no earlier call"
-        )));
+        return Err(RequestError::new(
+            format!("{at}.call_id"),
+            format!("input item {index}: output call_id {id:?} matches no earlier call"),
+        ));
     }
     Ok(Entry::Output {
         kind: if custom {
@@ -457,7 +578,7 @@ fn tool_result(
             "Function output"
         },
         id,
-        body: tool_output(index, object.get("output"))?,
+        body: tool_output(index, at, object.get("output"))?,
     })
 }
 
@@ -492,39 +613,46 @@ fn transcript(entries: &[Entry]) -> String {
 
 fn message(
     index: usize,
+    at: &str,
     object: &Map<String, Value>,
     system: &mut Vec<String>,
     entries: &mut Vec<Entry>,
-) -> Result<()> {
-    let role = string_field(object, "role")?;
+) -> StdResult<(), RequestError> {
+    let role = string_field(object, "role", at)?;
     let allowed: &[&str] = if role == "assistant" {
         &["type", "role", "content", "phase", "id", "status"]
     } else {
         &["type", "role", "content"]
     };
-    known_fields(object, allowed)?;
-    let content = object
-        .get("content")
-        .ok_or_else(|| Error::invalid(format!("input item {index} requires content")))?;
+    known_fields(object, allowed, at)?;
+    let content = object.get("content").ok_or_else(|| {
+        RequestError::missing(
+            format!("{at}.content"),
+            format!("input item {index} requires content"),
+        )
+    })?;
     match role.as_str() {
         "user" => entries.push(Entry::User(content_text(
             index,
+            at,
             content,
             ContentRole::User,
         )?)),
         // System messages are treated as developer messages, which instruct the reader.
         "developer" | "system" => {
-            system.push(content_text(index, content, ContentRole::Developer)?);
+            system.push(content_text(index, at, content, ContentRole::Developer)?);
         }
         "assistant" => entries.push(Entry::Assistant(content_text(
             index,
+            at,
             content,
             ContentRole::Assistant,
         )?)),
         other => {
-            return Err(Error::invalid(format!(
-                "input item {index} has unsupported role {other:?}"
-            )));
+            return Err(RequestError::new(
+                format!("{at}.role"),
+                format!("input item {index} has unsupported role {other:?}"),
+            ));
         }
     }
     Ok(())
@@ -537,100 +665,140 @@ enum ContentRole {
     Assistant,
 }
 
-fn content_text(index: usize, content: &Value, role: ContentRole) -> Result<String> {
+fn content_text(
+    index: usize,
+    at: &str,
+    content: &Value,
+    role: ContentRole,
+) -> StdResult<String, RequestError> {
     let parts = match content {
         Value::String(text) => return Ok(text.clone()),
         Value::Array(parts) => parts,
         _ => {
-            return Err(Error::invalid(format!(
-                "input item {index} content must be a string or an array of parts"
-            )));
+            return Err(RequestError::new(
+                format!("{at}.content"),
+                format!("input item {index} content must be a string or an array of parts"),
+            ));
         }
     };
     let texts = parts
         .iter()
-        .map(|part| {
-            let object = part_object(part)?;
-            match (role, part_type(object)?) {
+        .enumerate()
+        .map(|(part_index, part)| {
+            let part_at = format!("{at}.content[{part_index}]");
+            let object = part_object(part, &part_at)?;
+            match (role, part_type(object, &part_at)?) {
                 (ContentRole::User | ContentRole::Developer, "input_text") => {
-                    known_fields(object, &["type", "text", "prompt_cache_breakpoint"])?;
-                    breakpoint(object)?;
-                    string_field(object, "text")
+                    known_fields(
+                        object,
+                        &["type", "text", "prompt_cache_breakpoint"],
+                        &part_at,
+                    )?;
+                    breakpoint(object, &part_at)?;
+                    string_field(object, "text", &part_at)
                 }
                 (ContentRole::User, "input_json") => {
-                    known_fields(object, &["type", "data"])?;
-                    json_text(index, object.get("data"))
+                    known_fields(object, &["type", "data"], &part_at)?;
+                    json_text(index, &part_at, object.get("data"))
                 }
-                (ContentRole::User, "input_image") => Err(image_unsupported()),
+                (ContentRole::User, "input_image") => Err(image_unsupported(&part_at)),
                 (ContentRole::Assistant, "output_text") => {
-                    known_fields(object, &["type", "text", "annotations", "logprobs"])?;
-                    string_field(object, "text")
+                    known_fields(
+                        object,
+                        &["type", "text", "annotations", "logprobs"],
+                        &part_at,
+                    )?;
+                    string_field(object, "text", &part_at)
                 }
                 (ContentRole::Assistant, "refusal") => {
-                    known_fields(object, &["type", "refusal"])?;
-                    Ok(format!("(refused) {}", string_field(object, "refusal")?))
+                    known_fields(object, &["type", "refusal"], &part_at)?;
+                    Ok(format!(
+                        "(refused) {}",
+                        string_field(object, "refusal", &part_at)?
+                    ))
                 }
-                (_, kind) => Err(Error::invalid(format!(
-                    "input item {index}: content part {kind:?} is not accepted for this role"
-                ))),
+                (_, kind) => Err(RequestError::new(
+                    format!("{part_at}.type"),
+                    format!(
+                        "input item {index}: content part {kind:?} is not accepted for this role"
+                    ),
+                )),
             }
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<StdResult<Vec<_>, _>>()?;
     Ok(texts.join("\n"))
 }
 
-fn tool_output(index: usize, output: Option<&Value>) -> Result<String> {
+fn tool_output(index: usize, at: &str, output: Option<&Value>) -> StdResult<String, RequestError> {
+    let param = || format!("{at}.output");
+    let message = || format!("input item {index} output must be a string or an array of parts");
     match output {
         Some(Value::String(text)) => Ok(text.clone()),
         Some(Value::Array(parts)) => Ok(parts
             .iter()
-            .map(|part| {
-                let object = part_object(part)?;
-                match part_type(object)? {
+            .enumerate()
+            .map(|(part_index, part)| {
+                let part_at = format!("{at}.output[{part_index}]");
+                let object = part_object(part, &part_at)?;
+                match part_type(object, &part_at)? {
                     "input_text" => {
-                        known_fields(object, &["type", "text", "prompt_cache_breakpoint"])?;
-                        breakpoint(object)?;
-                        string_field(object, "text")
+                        known_fields(
+                            object,
+                            &["type", "text", "prompt_cache_breakpoint"],
+                            &part_at,
+                        )?;
+                        breakpoint(object, &part_at)?;
+                        string_field(object, "text", &part_at)
                     }
-                    "input_image" => Err(image_unsupported()),
-                    other => Err(Error::invalid(format!(
-                        "input item {index}: tool output part {other:?} is not accepted"
-                    ))),
+                    "input_image" => Err(image_unsupported(&part_at)),
+                    other => Err(RequestError::new(
+                        format!("{part_at}.type"),
+                        format!("input item {index}: tool output part {other:?} is not accepted"),
+                    )),
                 }
             })
-            .collect::<Result<Vec<_>>>()?
+            .collect::<StdResult<Vec<_>, _>>()?
             .join("\n")),
-        _ => Err(Error::invalid(format!(
-            "input item {index} output must be a string or an array of parts"
-        ))),
+        Some(_) => Err(RequestError::new(param(), message())),
+        None => Err(RequestError::missing(param(), message())),
     }
 }
 
 /// Render `input_json` data as compact text, within the contract's size bounds.
-fn json_text(index: usize, data: Option<&Value>) -> Result<String> {
-    let data = data
-        .ok_or_else(|| Error::invalid(format!("input item {index}: input_json requires data")))?;
+fn json_text(index: usize, at: &str, data: Option<&Value>) -> StdResult<String, RequestError> {
+    let param = || format!("{at}.data");
+    let data = data.ok_or_else(|| {
+        RequestError::missing(
+            param(),
+            format!("input item {index}: input_json requires data"),
+        )
+    })?;
     let objects = match data {
         Value::Object(_) => true,
         Value::Array(items) => items.iter().all(Value::is_object),
         _ => false,
     };
     if !objects {
-        return Err(Error::invalid(format!(
-            "input item {index}: input_json data must be an object or an array of objects"
-        )));
+        return Err(RequestError::new(
+            param(),
+            format!("input item {index}: input_json data must be an object or an array of objects"),
+        ));
     }
     let mut values = 0usize;
     if !json_within(data, 1, &mut values) {
-        return Err(Error::invalid(format!(
-            "input item {index}: input_json exceeds {MAX_JSON_DEPTH} levels or {MAX_JSON_VALUES} values"
-        )));
+        return Err(RequestError::new(
+            param(),
+            format!(
+                "input item {index}: input_json exceeds {MAX_JSON_DEPTH} levels or {MAX_JSON_VALUES} values"
+            ),
+        ));
     }
     let text = serde_json::to_string(data).map_err(|error| Error::invalid(error.to_string()))?;
     if text.len() > MAX_JSON_BYTES {
-        return Err(Error::invalid(format!(
-            "input item {index}: input_json exceeds {MAX_JSON_BYTES} bytes"
-        )));
+        return Err(RequestError::new(
+            param(),
+            format!("input item {index}: input_json exceeds {MAX_JSON_BYTES} bytes"),
+        ));
     }
     Ok(text)
 }
@@ -653,7 +821,7 @@ fn json_within(value: &Value, depth: usize, values: &mut usize) -> bool {
 }
 
 /// A breakpoint is accepted where the contract allows one; it marks no boundary here.
-fn breakpoint(object: &Map<String, Value>) -> Result<()> {
+fn breakpoint(object: &Map<String, Value>, at: &str) -> StdResult<(), RequestError> {
     match object.get("prompt_cache_breakpoint") {
         None | Some(Value::Null) => Ok(()),
         Some(Value::Object(fields))
@@ -661,41 +829,57 @@ fn breakpoint(object: &Map<String, Value>) -> Result<()> {
         {
             Ok(())
         }
-        Some(_) => Err(Error::invalid(
+        Some(_) => Err(RequestError::new(
+            format!("{at}.prompt_cache_breakpoint"),
             "prompt_cache_breakpoint must be {\"mode\":\"explicit\"}",
         )),
     }
 }
 
-fn part_object(part: &Value) -> Result<&Map<String, Value>> {
+fn part_object<'a>(part: &'a Value, at: &str) -> StdResult<&'a Map<String, Value>, RequestError> {
     part.as_object()
-        .ok_or_else(|| Error::invalid("content parts must be objects"))
+        .ok_or_else(|| RequestError::new(at, "content parts must be objects"))
 }
 
-fn part_type(object: &Map<String, Value>) -> Result<&str> {
-    object
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::invalid("content parts require a string type"))
+fn part_type<'a>(object: &'a Map<String, Value>, at: &str) -> StdResult<&'a str, RequestError> {
+    object.get("type").and_then(Value::as_str).ok_or_else(|| {
+        RequestError::new(format!("{at}.type"), "content parts require a string type")
+    })
 }
 
-fn string_field(object: &Map<String, Value>, field: &str) -> Result<String> {
+fn string_field(
+    object: &Map<String, Value>,
+    field: &str,
+    at: &str,
+) -> StdResult<String, RequestError> {
     object
         .get(field)
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .ok_or_else(|| Error::invalid(format!("{field} must be a string")))
+        .ok_or_else(|| {
+            RequestError::new(format!("{at}.{field}"), format!("{field} must be a string"))
+        })
 }
 
-fn known_fields(object: &Map<String, Value>, allowed: &[&str]) -> Result<()> {
+fn known_fields(
+    object: &Map<String, Value>,
+    allowed: &[&str],
+    at: &str,
+) -> StdResult<(), RequestError> {
     object
         .keys()
         .find(|key| !allowed.contains(&key.as_str()))
         .map_or(Ok(()), |key| {
-            Err(Error::invalid(format!("unknown field {key:?}")))
+            Err(RequestError::unknown(
+                format!("{at}.{key}"),
+                format!("unknown field {key:?}"),
+            ))
         })
 }
 
-fn image_unsupported() -> Error {
-    Error::unsupported("image inputs are not supported by /v1/decisions in this release")
+fn image_unsupported(at: &str) -> RequestError {
+    RequestError::unsupported(
+        format!("{at}.type"),
+        "image inputs are not supported by /v1/decisions in this release",
+    )
 }

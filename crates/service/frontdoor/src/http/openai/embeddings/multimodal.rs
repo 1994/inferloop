@@ -1,4 +1,5 @@
 //! Multimodal message preprocessing for `POST /v1/embeddings` (`image_url` + `text` parts).
+use super::super::error::RequestError;
 use super::request::{EmbeddingContent, EmbeddingMessage, EmbeddingPart};
 use super::{ApiResult, TextState};
 use crate::cpu::CpuContext;
@@ -8,6 +9,7 @@ use infer_ir::{MediaInput, MediaItem, MediaPixels, Modality, PleVision};
 use infer_media_input::{decode_data_uri, decode_rgb8};
 use infer_model_input::{TextAssets, vision::prepare_encoder_image};
 use sha2::{Digest, Sha256};
+use std::result::Result as StdResult;
 
 /// Maximum decoded image bytes accepted per inline `data:` URI (32 MiB).
 const MAX_INLINE_IMAGE_BYTES: usize = 32 << 20;
@@ -43,9 +45,15 @@ pub(super) async fn prepare_messages(
         .handle
         .cpu_pool()
         .run(budget, move |context| {
-            build_multimodal_sequence(&messages, &assets, vision.as_ref(), context)
+            context.check()?;
+            Ok(build_multimodal_sequence(
+                &messages,
+                &assets,
+                vision.as_ref(),
+                context,
+            ))
         })
-        .await?;
+        .await??;
     Ok(vec![prepared])
 }
 
@@ -54,7 +62,7 @@ fn build_multimodal_sequence(
     assets: &TextAssets,
     vision: Option<&PleVision>,
     context: &CpuContext,
-) -> Result<PreparedSequence> {
+) -> StdResult<PreparedSequence, RequestError> {
     let has_images = messages.iter().any(|msg| match &msg.content {
         EmbeddingContent::Text(_) => false,
         EmbeddingContent::Parts(parts) => parts
@@ -78,7 +86,10 @@ fn build_multimodal_sequence(
         }
         let tokens = assets.encode(&combined, true)?;
         if tokens.is_empty() {
-            return Err(Error::invalid("embedding messages encoded to zero tokens"));
+            return Err(RequestError::new(
+                "messages",
+                "embedding messages encoded to zero tokens",
+            ));
         }
         return Ok(PreparedSequence {
             tokens,
@@ -86,27 +97,38 @@ fn build_multimodal_sequence(
         });
     }
     let vision = vision.ok_or_else(|| {
-        Error::unsupported("loaded embedding model does not declare vision modality support")
+        RequestError::unsupported(
+            "messages",
+            "loaded embedding model does not declare vision modality support",
+        )
     })?;
     let mut tokens = vec![vision.bos_token_id];
     let mut media = Vec::new();
     let mut next_media_id = 1u64;
-    for msg in messages {
+    for (message_index, msg) in messages.iter().enumerate() {
         context.check()?;
         let _ = msg.role.as_str();
         match &msg.content {
             EmbeddingContent::Text(text) => {
                 if !text.is_empty() {
-                    tokens.extend(assets.encode(text, false)?);
+                    let path = format!("messages[{message_index}].content");
+                    tokens.extend(
+                        assets
+                            .encode(text, false)
+                            .map_err(|error| RequestError::at(path, error))?,
+                    );
                 }
             }
             EmbeddingContent::Parts(parts) => {
-                for part in parts {
+                for (part_index, part) in parts.iter().enumerate() {
                     context.check()?;
+                    let path = format!("messages[{message_index}].content[{part_index}]");
                     match part {
                         EmbeddingPart::Text { text } => {
                             if !text.is_empty() {
-                                tokens.extend(assets.encode(text, false)?);
+                                tokens.extend(assets.encode(text, false).map_err(|error| {
+                                    RequestError::at(format!("{path}.text"), error)
+                                })?);
                             }
                         }
                         EmbeddingPart::ImageUrl { image_url } => {
@@ -115,7 +137,10 @@ fn build_multimodal_sequence(
                                 vision,
                                 next_media_id,
                                 &mut tokens,
-                            )?;
+                            )
+                            .map_err(|error| {
+                                RequestError::at(format!("{path}.image_url"), error)
+                            })?;
                             next_media_id = next_media_id.saturating_add(1);
                             media.push(item);
                         }

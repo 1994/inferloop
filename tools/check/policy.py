@@ -12,6 +12,7 @@ API_ROOT = ROOT / "crates/service/frontdoor/src/http"
 # is unavoidable. Every response object and SSE event must use a typed struct instead.
 API_VALUE_ALLOWED = {
     "openai/request.rs": "OpenAI wire request DTOs",
+    "openai/embeddings/request.rs": "Embeddings wire request DTOs",
     "openai/responses/request.rs": "Responses wire request DTOs and opaque tool schemas",
     "openai/decisions/request.rs": "Decisions wire request DTOs",
     "observability.rs": "observation payload owned by infer-observe",

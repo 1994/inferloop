@@ -3,6 +3,7 @@
 //! The Responses protocol describes the same generation the chat route runs, with a different
 //! request and output vocabulary. Validation therefore happens here, once, and the result is the
 //! internal [`GenerationRequest`] the existing admission and encoding path already understands.
+use super::super::error::RequestError;
 use super::super::request::OpaqueJson;
 use super::super::request::{
     GenerationRequest, WireMessage, WireTool, WireToolCall, WireToolCallFunction, WireToolChoice,
@@ -13,6 +14,7 @@ use infer_service_spi::ResponseStoreCapabilities;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::result::Result as StdResult;
 
 /// Metadata entries one request may attach.
 const MAX_METADATA_ENTRIES: usize = 16;
@@ -159,22 +161,24 @@ impl ResponsesRequest {
         self,
         store: StoreOptions,
         prior: Option<PriorState>,
-    ) -> Result<Prepared> {
+    ) -> StdResult<Prepared, RequestError> {
         self.reject_unimplemented(store)?;
         self.validate_hints()?;
         let instructions = instructions(self.instructions)?;
         let input = self
             .input
-            .ok_or_else(|| Error::invalid("responses requires an input"))?;
+            .ok_or_else(|| RequestError::missing("input", "responses requires an input"))?;
         let mut input_items = normalize_input(input)?;
         if let Some(previous_id) = self.previous_response_id.as_deref() {
             let prior = prior.ok_or_else(|| {
-                Error::invalid(format!(
-                    "previous response {previous_id:?} has no retained input"
-                ))
+                RequestError::new(
+                    "previous_response_id",
+                    format!("previous response {previous_id:?} has no retained input"),
+                )
             })?;
             if prior.model != self.model {
-                return Err(Error::invalid(
+                return Err(RequestError::new(
+                    "previous_response_id",
                     "previous_response_id belongs to a different model",
                 ));
             }
@@ -188,7 +192,10 @@ impl ResponsesRequest {
         let messages = input_messages(Value::Array(input_items), instructions.as_deref())?;
         let stream = self.stream.unwrap_or(false);
         if self.stream_options.is_some() && !stream {
-            return Err(Error::invalid("stream_options requires stream=true"));
+            return Err(RequestError::new(
+                "stream_options",
+                "stream_options requires stream=true",
+            ));
         }
         let (tools, declared) = declared_tools(self.tools)?;
         let tool_choice = tool_choice(self.tool_choice.as_ref())?;
@@ -245,60 +252,83 @@ impl ResponsesRequest {
     }
 
     /// Refuse current fields whose behavior this deployment does not implement.
-    fn reject_unimplemented(&self, store: StoreOptions) -> Result<()> {
+    fn reject_unimplemented(&self, store: StoreOptions) -> StdResult<(), RequestError> {
         let store_ready = store.installed && store.capabilities.retrieve;
         if self.previous_response_id.is_some()
             && !(store_ready && store.capabilities.previous_response_id)
         {
-            return Err(Error::unsupported(
+            return Err(RequestError::unsupported(
+                "previous_response_id",
                 "previous_response_id needs an installed response store with chaining support",
             ));
         }
         if present(self.conversation.as_ref()) {
-            return Err(Error::unsupported(
+            return Err(RequestError::unsupported(
+                "conversation",
                 "conversation needs server-side response storage",
             ));
         }
         if self.background == Some(true) {
             if !(store_ready && store.capabilities.background) {
-                return Err(Error::unsupported(
+                return Err(RequestError::unsupported(
+                    "background",
                     "background responses need an installed response store with background support",
                 ));
             }
             if self.store == Some(false) {
-                return Err(Error::invalid("background=true requires store=true"));
+                return Err(RequestError::new(
+                    "background",
+                    "background=true requires store=true",
+                ));
             }
             if self.stream == Some(true) {
-                return Err(Error::unsupported(
+                return Err(RequestError::unsupported(
+                    "background",
                     "background streaming is not supported; poll the stored response instead",
                 ));
             }
         }
         if self.store == Some(true) && !store_ready {
-            return Err(Error::unsupported(
+            return Err(RequestError::unsupported(
+                "store",
                 "store=true needs an installed response store",
             ));
         }
+        self.reject_unsupported_options()
+    }
+
+    /// Refuse optional fields whose behavior this deployment does not implement.
+    fn reject_unsupported_options(&self) -> StdResult<(), RequestError> {
         if self
             .include
             .as_ref()
             .is_some_and(|include| !include.is_empty())
         {
-            return Err(Error::unsupported("include is not supported"));
+            return Err(RequestError::unsupported(
+                "include",
+                "include is not supported",
+            ));
         }
         match self.truncation.as_deref() {
             None | Some("disabled") => {}
             Some("auto") => {
-                return Err(Error::unsupported(
+                return Err(RequestError::unsupported(
+                    "truncation",
                     "truncation=auto needs input truncation; this deployment rejects oversized input",
                 ));
             }
-            Some(_) => return Err(Error::invalid("truncation must be auto or disabled")),
+            Some(_) => {
+                return Err(RequestError::new(
+                    "truncation",
+                    "truncation must be auto or disabled",
+                ));
+            }
         }
         match self.service_tier.as_deref() {
             None | Some("auto" | "default") => {}
             Some(_) => {
-                return Err(Error::unsupported(
+                return Err(RequestError::unsupported(
+                    "service_tier",
                     "only the default service tier is supported",
                 ));
             }
@@ -310,7 +340,10 @@ impl ResponsesRequest {
             ("access_programs", &self.access_programs),
         ] {
             if present(value.as_ref()) {
-                return Err(Error::unsupported(format!("{field} is not supported")));
+                return Err(RequestError::unsupported(
+                    field,
+                    format!("{field} is not supported"),
+                ));
             }
         }
         for (field, set) in [
@@ -318,7 +351,10 @@ impl ResponsesRequest {
             ("max_tool_calls", self.max_tool_calls.is_some()),
         ] {
             if set {
-                return Err(Error::unsupported(format!("{field} is not supported")));
+                return Err(RequestError::unsupported(
+                    field,
+                    format!("{field} is not supported"),
+                ));
             }
         }
         let unsupported_reasoning = self.reasoning.as_ref().is_some_and(|reasoning| {
@@ -328,7 +364,8 @@ impl ResponsesRequest {
                 || reasoning.mode.is_some()
         });
         if unsupported_reasoning {
-            return Err(Error::unsupported(
+            return Err(RequestError::unsupported(
+                "reasoning",
                 "reasoning summaries and reasoning context are not supported; reasoning text is returned as a reasoning item",
             ));
         }
@@ -337,26 +374,33 @@ impl ResponsesRequest {
             .as_ref()
             .is_some_and(|text| text.verbosity.is_some())
         {
-            return Err(Error::unsupported("text.verbosity is not supported"));
+            return Err(RequestError::unsupported(
+                "text.verbosity",
+                "text.verbosity is not supported",
+            ));
         }
         Ok(())
     }
 
     /// Validate advisory identifiers that do not change the generation.
-    fn validate_hints(&self) -> Result<()> {
+    fn validate_hints(&self) -> StdResult<(), RequestError> {
         if self
             .prompt_cache_options
             .as_ref()
             .is_some_and(|options| !options.is_object() && !options.is_null())
         {
-            return Err(Error::invalid("prompt_cache_options must be an object"));
+            return Err(RequestError::new(
+                "prompt_cache_options",
+                "prompt_cache_options must be an object",
+            ));
         }
         if self
             .stream_options
             .as_ref()
             .is_some_and(|options| options.include_obfuscation == Some(true))
         {
-            return Err(Error::unsupported(
+            return Err(RequestError::unsupported(
+                "stream_options.include_obfuscation",
                 "stream obfuscation is not supported; set include_obfuscation to false",
             ));
         }
@@ -365,23 +409,26 @@ impl ResponsesRequest {
             .as_ref()
             .is_some_and(|key| key.len() > MAX_CACHE_KEY_BYTES)
         {
-            return Err(Error::invalid(format!(
-                "prompt_cache_key must be at most {MAX_CACHE_KEY_BYTES} bytes"
-            )));
+            return Err(RequestError::new(
+                "prompt_cache_key",
+                format!("prompt_cache_key must be at most {MAX_CACHE_KEY_BYTES} bytes"),
+            ));
         }
         if self
             .safety_identifier
             .as_ref()
             .is_some_and(|identifier| identifier.len() > MAX_SAFETY_IDENTIFIER_BYTES)
         {
-            return Err(Error::invalid(format!(
-                "safety_identifier must be at most {MAX_SAFETY_IDENTIFIER_BYTES} bytes"
-            )));
+            return Err(RequestError::new(
+                "safety_identifier",
+                format!("safety_identifier must be at most {MAX_SAFETY_IDENTIFIER_BYTES} bytes"),
+            ));
         }
         match self.prompt_cache_retention.as_deref() {
             None | Some("in_memory" | "24h") => {}
             Some(_) => {
-                return Err(Error::invalid(
+                return Err(RequestError::new(
+                    "prompt_cache_retention",
                     "prompt_cache_retention must be in_memory or 24h",
                 ));
             }
@@ -391,14 +438,18 @@ impl ResponsesRequest {
 }
 
 /// Instructions are a system message in front of the input.
-pub(super) fn instructions(value: Option<Value>) -> Result<Option<String>> {
+pub(super) fn instructions(value: Option<Value>) -> StdResult<Option<String>, RequestError> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text)),
-        Some(Value::Array(_)) => Err(Error::unsupported(
+        Some(Value::Array(_)) => Err(RequestError::unsupported(
+            "instructions",
             "instructions as a list of input items is not supported",
         )),
-        Some(_) => Err(Error::invalid("instructions must be a string")),
+        Some(_) => Err(RequestError::new(
+            "instructions",
+            "instructions must be a string",
+        )),
     }
 }
 
@@ -466,22 +517,29 @@ pub(super) fn to_value<T: Serialize>(value: T) -> Result<Value> {
 }
 
 /// Normalize the wire input into an item list. A bare string is one user message.
-fn normalize_input(input: Value) -> Result<Vec<Value>> {
+fn normalize_input(input: Value) -> StdResult<Vec<Value>, RequestError> {
     match input {
         Value::String(text) => Ok(vec![to_value(UserInputEcho {
             role: "user",
             content: &text,
         })?]),
         Value::Array(items) if !items.is_empty() => Ok(items),
-        Value::Array(_) => Err(Error::invalid("input requires at least one item")),
-        _ => Err(Error::invalid(
+        Value::Array(_) => Err(RequestError::missing(
+            "input",
+            "input requires at least one item",
+        )),
+        _ => Err(RequestError::new(
+            "input",
             "input must be a string or a list of input items",
         )),
     }
 }
 
 /// One complete request's messages: instructions, then the input items.
-fn input_messages(input: Value, instructions: Option<&str>) -> Result<Vec<WireMessage>> {
+fn input_messages(
+    input: Value,
+    instructions: Option<&str>,
+) -> StdResult<Vec<WireMessage>, RequestError> {
     let mut messages = Vec::new();
     if let Some(text) = instructions.filter(|text| !text.is_empty()) {
         messages.push(message("system", Value::String(text.to_string())));
@@ -490,20 +548,25 @@ fn input_messages(input: Value, instructions: Option<&str>) -> Result<Vec<WireMe
         Value::String(text) => messages.push(message("user", Value::String(text))),
         Value::Array(items) => {
             if items.is_empty() {
-                return Err(Error::invalid("input requires at least one item"));
+                return Err(RequestError::missing(
+                    "input",
+                    "input requires at least one item",
+                ));
             }
             for (index, item) in items.iter().enumerate() {
                 push_item(item, index, &mut messages)?;
             }
         }
         _ => {
-            return Err(Error::invalid(
+            return Err(RequestError::new(
+                "input",
                 "input must be a string or a list of input items",
             ));
         }
     }
     if !messages.iter().any(|message| message.role != "system") {
-        return Err(Error::invalid(
+        return Err(RequestError::missing(
+            "input",
             "input requires at least one user, assistant or tool item",
         ));
     }
@@ -521,10 +584,15 @@ pub(super) fn message(role: &str, content: Value) -> WireMessage {
 }
 
 /// Dispatch one input item by its `type`. A missing type is the plain message form.
-fn push_item(item: &Value, index: usize, messages: &mut Vec<WireMessage>) -> Result<()> {
+fn push_item(
+    item: &Value,
+    index: usize,
+    messages: &mut Vec<WireMessage>,
+) -> StdResult<(), RequestError> {
+    let path = format!("input[{index}]");
     let object = item
         .as_object()
-        .ok_or_else(|| Error::invalid(format!("input item {index} must be an object")))?;
+        .ok_or_else(|| RequestError::new(&path, format!("input item {index} must be an object")))?;
     match object.get("type") {
         None | Some(Value::Null) => push_message(object, index, messages),
         Some(Value::String(kind)) => match kind.as_str() {
@@ -532,16 +600,19 @@ fn push_item(item: &Value, index: usize, messages: &mut Vec<WireMessage>) -> Res
             "function_call" => push_function_call(object, index, messages),
             "function_call_output" => push_function_call_output(object, index, messages),
             "reasoning" => push_reasoning(object, index, messages),
-            "item_reference" => Err(Error::unsupported(
+            "item_reference" => Err(RequestError::unsupported(
+                format!("{path}.type"),
                 "item_reference needs server-side response storage",
             )),
-            other => Err(Error::unsupported(format!(
-                "input item type {other:?} is not supported"
-            ))),
+            other => Err(RequestError::unsupported(
+                format!("{path}.type"),
+                format!("input item type {other:?} is not supported"),
+            )),
         },
-        Some(_) => Err(Error::invalid(format!(
-            "input item {index} type must be a string"
-        ))),
+        Some(_) => Err(RequestError::new(
+            format!("{path}.type"),
+            format!("input item {index} type must be a string"),
+        )),
     }
 }
 
@@ -549,19 +620,22 @@ fn push_message(
     object: &Map<String, Value>,
     index: usize,
     messages: &mut Vec<WireMessage>,
-) -> Result<()> {
+) -> StdResult<(), RequestError> {
+    let path = format!("input[{index}]");
     check_keys(
         object,
         &["type", "role", "content", "id", "status", "phase"],
         index,
+        &path,
     )?;
-    let role = match string_field(object, "role", index)? {
+    let role = match string_field(object, "role", index, &path)? {
         "developer" => "system",
         role @ ("system" | "user" | "assistant") => role,
         _ => {
-            return Err(Error::invalid(format!(
-                "input item {index} role must be user, assistant, system or developer"
-            )));
+            return Err(RequestError::new(
+                format!("{path}.role"),
+                format!("input item {index} role must be user, assistant, system or developer"),
+            ));
         }
     };
     let content = message_content(object.get("content"), index)?;
@@ -597,7 +671,7 @@ fn push_reasoning(
     object: &Map<String, Value>,
     index: usize,
     messages: &mut Vec<WireMessage>,
-) -> Result<()> {
+) -> StdResult<(), RequestError> {
     check_reasoning(object, index)?;
     let text: String = object
         .get("content")
@@ -626,33 +700,41 @@ fn push_reasoning(
 }
 
 /// A message's content as chat wire content: a string, or text and media parts.
-fn message_content(content: Option<&Value>, index: usize) -> Result<Value> {
+fn message_content(content: Option<&Value>, index: usize) -> StdResult<Value, RequestError> {
     match content {
         None | Some(Value::Null) => Ok(Value::String(String::new())),
         Some(Value::String(text)) => Ok(Value::String(text.clone())),
         Some(Value::Array(parts)) => content_parts(parts, index),
-        Some(_) => Err(Error::invalid(format!(
-            "input item {index} content must be a string, null or a list of parts"
-        ))),
+        Some(_) => Err(RequestError::new(
+            format!("input[{index}].content"),
+            format!("input item {index} content must be a string, null or a list of parts"),
+        )),
     }
 }
 
-fn content_parts(parts: &[Value], item: usize) -> Result<Value> {
+fn content_parts(parts: &[Value], item: usize) -> StdResult<Value, RequestError> {
     let mut converted = Vec::with_capacity(parts.len());
     let mut text = String::new();
     let mut has_media = false;
     for (index, part) in parts.iter().enumerate() {
+        let path = format!("input[{item}].content[{index}]");
         let object = part.as_object().ok_or_else(|| {
-            Error::invalid(format!(
-                "input item {item} content part {index} must be an object"
-            ))
+            RequestError::new(
+                &path,
+                format!("input item {item} content part {index} must be an object"),
+            )
         })?;
-        let kind = string_field(object, "type", index)?;
+        let kind = string_field(object, "type", index, &path)?;
         match kind {
             "output_text" => {
                 // A message item copied from `response.output` carries these two fields.
-                check_keys(object, &["type", "text", "annotations", "logprobs"], index)?;
-                let value = string_field(object, "text", index)?;
+                check_keys(
+                    object,
+                    &["type", "text", "annotations", "logprobs"],
+                    index,
+                    &path,
+                )?;
+                let value = string_field(object, "text", index, &path)?;
                 text.push_str(value);
                 converted.push(to_value(ChatTextPartEcho {
                     kind: "text",
@@ -660,8 +742,8 @@ fn content_parts(parts: &[Value], item: usize) -> Result<Value> {
                 })?);
             }
             "input_text" | "text" => {
-                check_keys(object, &["type", "text"], index)?;
-                let value = string_field(object, "text", index)?;
+                check_keys(object, &["type", "text"], index, &path)?;
+                let value = string_field(object, "text", index, &path)?;
                 text.push_str(value);
                 converted.push(to_value(ChatTextPartEcho {
                     kind: "text",
@@ -670,17 +752,19 @@ fn content_parts(parts: &[Value], item: usize) -> Result<Value> {
             }
             "input_image" => {
                 has_media = true;
-                converted.push(image_part(object, index)?);
+                converted.push(image_part(object, index, &path)?);
             }
             "input_file" | "input_audio" | "input_video" => {
-                return Err(Error::unsupported(format!(
-                    "input content type {kind:?} is not supported"
-                )));
+                return Err(RequestError::unsupported(
+                    format!("{path}.type"),
+                    format!("input content type {kind:?} is not supported"),
+                ));
             }
             other => {
-                return Err(Error::unsupported(format!(
-                    "input content type {other:?} is not supported"
-                )));
+                return Err(RequestError::unsupported(
+                    format!("{path}.type"),
+                    format!("input content type {other:?} is not supported"),
+                ));
             }
         }
     }
@@ -692,36 +776,69 @@ fn content_parts(parts: &[Value], item: usize) -> Result<Value> {
 }
 
 /// Normalize a Responses image part into the chat image part the media path accepts.
-fn image_part(object: &Map<String, Value>, index: usize) -> Result<Value> {
-    check_keys(object, &["type", "image_url", "detail", "file_id"], index)?;
+fn image_part(
+    object: &Map<String, Value>,
+    index: usize,
+    path: &str,
+) -> StdResult<Value, RequestError> {
+    check_keys(
+        object,
+        &["type", "image_url", "detail", "file_id"],
+        index,
+        path,
+    )?;
     if object.get("file_id").is_some_and(|value| !value.is_null()) {
-        return Err(Error::unsupported("input_image.file_id is not supported"));
+        return Err(RequestError::unsupported(
+            format!("{path}.file_id"),
+            "input_image.file_id is not supported",
+        ));
     }
     let url = match object.get("image_url") {
         Some(Value::String(url)) => url.as_str(),
-        Some(Value::Object(detail)) => detail
-            .get("url")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::invalid("input_image.image_url requires a URL"))?,
-        _ => return Err(Error::invalid("input_image requires an image_url")),
+        Some(Value::Object(detail)) => {
+            detail.get("url").and_then(Value::as_str).ok_or_else(|| {
+                RequestError::missing(
+                    format!("{path}.image_url.url"),
+                    "input_image.image_url requires a URL",
+                )
+            })?
+        }
+        None | Some(Value::Null) => {
+            return Err(RequestError::missing(
+                format!("{path}.image_url"),
+                "input_image requires an image_url",
+            ));
+        }
+        Some(_) => {
+            return Err(RequestError::new(
+                format!("{path}.image_url"),
+                "input_image requires an image_url",
+            ));
+        }
     };
     let detail = match object.get("detail") {
         None | Some(Value::Null) => None,
         Some(Value::String(detail)) => Some(detail.as_str()),
-        Some(_) => return Err(Error::invalid("input_image.detail must be a string")),
+        Some(_) => {
+            return Err(RequestError::new(
+                format!("{path}.detail"),
+                "input_image.detail must be a string",
+            ));
+        }
     };
     let image = ImageUrlEcho { url, detail };
-    to_value(ChatImagePartEcho {
+    Ok(to_value(ChatImagePartEcho {
         kind: "image_url",
         image_url: image,
-    })
+    })?)
 }
 
 fn push_function_call(
     object: &Map<String, Value>,
     index: usize,
     messages: &mut Vec<WireMessage>,
-) -> Result<()> {
+) -> StdResult<(), RequestError> {
+    let path = format!("input[{index}]");
     check_keys(
         object,
         &[
@@ -734,18 +851,29 @@ fn push_function_call(
             "caller",
         ],
         index,
+        &path,
     )?;
     if object.get("caller").is_some_and(|caller| !caller.is_null()) {
-        return Err(Error::unsupported("function_call.caller is not supported"));
+        return Err(RequestError::unsupported(
+            format!("{path}.caller"),
+            "function_call.caller is not supported",
+        ));
     }
-    let call_id = string_field(object, "call_id", index)?;
-    let name = string_field(object, "name", index)?;
-    if call_id.trim().is_empty() || name.trim().is_empty() {
-        return Err(Error::invalid(format!(
-            "function_call item {index} requires a call_id and name"
-        )));
+    let call_id = string_field(object, "call_id", index, &path)?;
+    let name = string_field(object, "name", index, &path)?;
+    if call_id.trim().is_empty() {
+        return Err(RequestError::missing(
+            format!("{path}.call_id"),
+            format!("function_call item {index} requires a call_id and name"),
+        ));
     }
-    let arguments = string_field(object, "arguments", index)?;
+    if name.trim().is_empty() {
+        return Err(RequestError::missing(
+            format!("{path}.name"),
+            format!("function_call item {index} requires a call_id and name"),
+        ));
+    }
+    let arguments = string_field(object, "arguments", index, &path)?;
     let call = WireToolCall {
         id: call_id.to_string(),
         kind: Some("function".to_string()),
@@ -770,37 +898,43 @@ fn push_function_call_output(
     object: &Map<String, Value>,
     index: usize,
     messages: &mut Vec<WireMessage>,
-) -> Result<()> {
+) -> StdResult<(), RequestError> {
+    let path = format!("input[{index}]");
     check_keys(
         object,
         &[
             "type", "id", "call_id", "output", "status", "name", "caller",
         ],
         index,
+        &path,
     )?;
     if object.get("caller").is_some_and(|caller| !caller.is_null()) {
-        return Err(Error::unsupported(
+        return Err(RequestError::unsupported(
+            format!("{path}.caller"),
             "function_call_output.caller is not supported",
         ));
     }
-    let call_id = string_field(object, "call_id", index)?;
+    let call_id = string_field(object, "call_id", index, &path)?;
     if call_id.trim().is_empty() {
-        return Err(Error::invalid(format!(
-            "function_call_output item {index} requires a call_id"
-        )));
+        return Err(RequestError::missing(
+            format!("{path}.call_id"),
+            format!("function_call_output item {index} requires a call_id"),
+        ));
     }
     let output = match object.get("output") {
         Some(Value::String(output)) => output.clone(),
-        Some(Value::Array(parts)) => output_text(parts, index)?,
+        Some(Value::Array(parts)) => output_text(parts, index, &path)?,
         Some(_) => {
-            return Err(Error::invalid(format!(
-                "function_call_output item {index} output must be a string or text parts"
-            )));
+            return Err(RequestError::new(
+                format!("{path}.output"),
+                format!("function_call_output item {index} output must be a string or text parts"),
+            ));
         }
         None => {
-            return Err(Error::invalid(format!(
-                "function_call_output item {index} requires an output"
-            )));
+            return Err(RequestError::missing(
+                format!("{path}.output"),
+                format!("function_call_output item {index} requires an output"),
+            ));
         }
     };
     let mut result = message("tool", Value::String(output));
@@ -809,23 +943,30 @@ fn push_function_call_output(
     Ok(())
 }
 
-pub(super) fn output_text(parts: &[Value], item: usize) -> Result<String> {
+pub(super) fn output_text(
+    parts: &[Value],
+    item: usize,
+    item_path: &str,
+) -> StdResult<String, RequestError> {
     let mut text = String::new();
     for (index, part) in parts.iter().enumerate() {
+        let path = format!("{item_path}.output[{index}]");
         let object = part.as_object().ok_or_else(|| {
-            Error::invalid(format!(
-                "function_call_output item {item} output part {index} must be an object"
-            ))
+            RequestError::new(
+                &path,
+                format!("function_call_output item {item} output part {index} must be an object"),
+            )
         })?;
-        match string_field(object, "type", index)? {
+        match string_field(object, "type", index, &path)? {
             "input_text" | "output_text" | "text" => {
-                check_keys(object, &["type", "text"], index)?;
-                text.push_str(string_field(object, "text", index)?);
+                check_keys(object, &["type", "text"], index, &path)?;
+                text.push_str(string_field(object, "text", index, &path)?);
             }
             other => {
-                return Err(Error::unsupported(format!(
-                    "function_call_output content type {other:?} is not supported"
-                )));
+                return Err(RequestError::unsupported(
+                    format!("{path}.type"),
+                    format!("function_call_output content type {other:?} is not supported"),
+                ));
             }
         }
     }
@@ -834,7 +975,8 @@ pub(super) fn output_text(parts: &[Value], item: usize) -> Result<String> {
 
 /// A reasoning item carries no prompt content for this model family. It is accepted for a full
 /// output round trip and skipped, because the package templates have no reasoning-history slot.
-fn check_reasoning(object: &Map<String, Value>, index: usize) -> Result<()> {
+fn check_reasoning(object: &Map<String, Value>, index: usize) -> StdResult<(), RequestError> {
+    let path = format!("input[{index}]");
     check_keys(
         object,
         &[
@@ -846,24 +988,27 @@ fn check_reasoning(object: &Map<String, Value>, index: usize) -> Result<()> {
             "status",
         ],
         index,
+        &path,
     )?;
     for field in ["summary", "content"] {
         if object
             .get(field)
             .is_some_and(|value| !value.is_array() && !value.is_null())
         {
-            return Err(Error::invalid(format!(
-                "reasoning item {index} {field} must be a list"
-            )));
+            return Err(RequestError::new(
+                format!("{path}.{field}"),
+                format!("reasoning item {index} {field} must be a list"),
+            ));
         }
     }
     if object
         .get("encrypted_content")
         .is_some_and(|value| !value.is_string() && !value.is_null())
     {
-        return Err(Error::invalid(format!(
-            "reasoning item {index} encrypted_content must be a string"
-        )));
+        return Err(RequestError::new(
+            format!("{path}.encrypted_content"),
+            format!("reasoning item {index} encrypted_content must be a string"),
+        ));
     }
     Ok(())
 }
@@ -871,15 +1016,18 @@ fn check_reasoning(object: &Map<String, Value>, index: usize) -> Result<()> {
 /// Convert the declared tools into the internal form and the response echo.
 fn declared_tools(
     tools: Option<Vec<ResponsesTool>>,
-) -> Result<(Vec<FunctionToolEcho>, Vec<WireTool>)> {
+) -> StdResult<(Vec<FunctionToolEcho>, Vec<WireTool>), RequestError> {
     let mut echo = Vec::new();
     let mut wire = Vec::new();
     for (index, tool) in tools.unwrap_or_default().into_iter().enumerate() {
         if tool.kind != "function" {
-            return Err(Error::unsupported(format!(
-                "tool type {:?} is not supported; only function tools are supported",
-                tool.kind
-            )));
+            return Err(RequestError::unsupported(
+                format!("tools[{index}].type"),
+                format!(
+                    "tool type {:?} is not supported; only function tools are supported",
+                    tool.kind
+                ),
+            ));
         }
         if tool
             .output_schema
@@ -892,12 +1040,33 @@ fn declared_tools(
                 .is_some_and(|value| !value.is_null())
             || tool.asynchronous == Some(true)
         {
-            return Err(Error::unsupported(
+            let field = if tool
+                .output_schema
+                .as_ref()
+                .is_some_and(|value| !value.is_null())
+            {
+                "output_schema"
+            } else if tool.defer_loading == Some(true) {
+                "defer_loading"
+            } else if tool
+                .allowed_callers
+                .as_ref()
+                .is_some_and(|value| !value.is_null())
+            {
+                "allowed_callers"
+            } else {
+                "async"
+            };
+            return Err(RequestError::unsupported(
+                format!("tools[{index}].{field}"),
                 "function tool output_schema, defer_loading, allowed_callers and async are not supported",
             ));
         }
         let name = tool.name.ok_or_else(|| {
-            Error::invalid(format!("declared tool {index} requires a function name"))
+            RequestError::missing(
+                format!("tools[{index}].name"),
+                format!("declared tool {index} requires a function name"),
+            )
         })?;
         let strict = tool.strict;
         echo.push(FunctionToolEcho {
@@ -957,50 +1126,56 @@ impl Choice {
 
 /// Validate `tool_choice`. The declaration itself is checked together with the tools by the
 /// shared chat policy.
-pub(super) fn tool_choice(value: Option<&Value>) -> Result<Choice> {
+pub(super) fn tool_choice(value: Option<&Value>) -> StdResult<Choice, RequestError> {
     match value {
         None | Some(Value::Null) => Ok(Choice::Auto),
         Some(Value::String(mode)) => match mode.as_str() {
             "none" => Ok(Choice::Disabled),
             "auto" => Ok(Choice::Auto),
             "required" => Ok(Choice::Required),
-            _ => Err(Error::invalid("unknown tool_choice mode")),
+            _ => Err(RequestError::new("tool_choice", "unknown tool_choice mode")),
         },
         Some(Value::Object(object)) => {
-            check_keys(object, &["type", "name", "allowed_tools"], 0)?;
+            check_keys(object, &["type", "name", "allowed_tools"], 0, "tool_choice")?;
             if object
                 .get("allowed_tools")
                 .is_some_and(|allowed| !allowed.is_null())
             {
-                return Err(Error::unsupported(
+                return Err(RequestError::unsupported(
+                    "tool_choice.allowed_tools",
                     "tool_choice.allowed_tools is not supported",
                 ));
             }
-            if string_field(object, "type", 0)? != "function" {
-                return Err(Error::unsupported(
+            if string_field(object, "type", 0, "tool_choice")? != "function" {
+                return Err(RequestError::unsupported(
+                    "tool_choice.type",
                     "only a named function tool_choice is supported",
                 ));
             }
-            Ok(Choice::Named(string_field(object, "name", 0)?.to_string()))
+            Ok(Choice::Named(
+                string_field(object, "name", 0, "tool_choice")?.to_string(),
+            ))
         }
-        Some(_) => Err(Error::invalid(
+        Some(_) => Err(RequestError::new(
+            "tool_choice",
             "tool_choice must be a mode string or a function object",
         )),
     }
 }
 
-fn thinking_override(effort: Option<&str>) -> Result<Option<bool>> {
+fn thinking_override(effort: Option<&str>) -> StdResult<Option<bool>, RequestError> {
     match effort {
         None => Ok(None),
         Some("none" | "minimal") => Ok(Some(false)),
         Some("low" | "medium" | "high" | "xhigh" | "max") => Ok(Some(true)),
-        Some(_) => Err(Error::invalid(
+        Some(_) => Err(RequestError::new(
+            "reasoning.effort",
             "reasoning.effort must be none, minimal, low, medium, high, xhigh or max",
         )),
     }
 }
 
-fn text_config(value: Option<&TextRequest>) -> Result<TextConfigEcho> {
+fn text_config(value: Option<&TextRequest>) -> StdResult<TextConfigEcho, RequestError> {
     let Some(text) = value else {
         return Ok(TextConfigEcho {
             format: TextFormatEcho {
@@ -1017,65 +1192,90 @@ fn text_config(value: Option<&TextRequest>) -> Result<TextConfigEcho> {
                 object,
                 &["type", "name", "schema", "strict", "description"],
                 0,
+                "text.format",
             )?;
-            match string_field(object, "type", 0)? {
+            match string_field(object, "type", 0, "text.format")? {
                 "text" => TextFormatEcho {
                     kind: "text".to_string(),
                 },
                 "json_object" | "json_schema" => {
-                    return Err(Error::unsupported(
+                    return Err(RequestError::unsupported(
+                        "text.format.type",
                         "structured text formats are not supported; only text is available",
                     ));
                 }
-                _ => return Err(Error::invalid("unknown text.format type")),
+                _ => {
+                    return Err(RequestError::new(
+                        "text.format.type",
+                        "unknown text.format type",
+                    ));
+                }
             }
         }
-        Some(_) => return Err(Error::invalid("text.format must be an object")),
+        Some(_) => {
+            return Err(RequestError::new(
+                "text.format",
+                "text.format must be an object",
+            ));
+        }
     };
     Ok(TextConfigEcho { format })
 }
 
-pub(super) fn metadata(value: Option<Map<String, Value>>) -> Result<BTreeMap<String, String>> {
+pub(super) fn metadata(
+    value: Option<Map<String, Value>>,
+) -> StdResult<BTreeMap<String, String>, RequestError> {
     let Some(metadata) = value else {
         return Ok(BTreeMap::new());
     };
     if metadata.len() > MAX_METADATA_ENTRIES {
-        return Err(Error::invalid(format!(
-            "metadata allows at most {MAX_METADATA_ENTRIES} entries"
-        )));
+        return Err(RequestError::new(
+            "metadata",
+            format!("metadata allows at most {MAX_METADATA_ENTRIES} entries"),
+        ));
     }
     for (key, value) in &metadata {
         if key.len() > MAX_METADATA_KEY_BYTES {
-            return Err(Error::invalid(format!(
-                "metadata keys must be at most {MAX_METADATA_KEY_BYTES} bytes"
-            )));
+            return Err(RequestError::new(
+                format!("metadata.{key}"),
+                format!("metadata keys must be at most {MAX_METADATA_KEY_BYTES} bytes"),
+            ));
         }
-        let value = value
-            .as_str()
-            .ok_or_else(|| Error::invalid("metadata values must be strings"))?;
+        let value = value.as_str().ok_or_else(|| {
+            RequestError::new(format!("metadata.{key}"), "metadata values must be strings")
+        })?;
         if value.len() > MAX_METADATA_VALUE_BYTES {
-            return Err(Error::invalid(format!(
-                "metadata values must be at most {MAX_METADATA_VALUE_BYTES} bytes"
-            )));
+            return Err(RequestError::new(
+                format!("metadata.{key}"),
+                format!("metadata values must be at most {MAX_METADATA_VALUE_BYTES} bytes"),
+            ));
         }
     }
     metadata
         .into_iter()
         .map(|(key, value)| {
-            value
-                .as_str()
-                .map(|value| (key, value.to_string()))
-                .ok_or_else(|| Error::invalid("metadata values must be strings"))
+            let value = value.as_str().ok_or_else(|| {
+                RequestError::new(format!("metadata.{key}"), "metadata values must be strings")
+            })?;
+            Ok((key, value.to_string()))
         })
-        .collect::<Result<BTreeMap<_, _>>>()
+        .collect::<StdResult<BTreeMap<_, _>, _>>()
 }
 
-fn string_field<'a>(object: &'a Map<String, Value>, field: &str, index: usize) -> Result<&'a str> {
-    object.get(field).and_then(Value::as_str).ok_or_else(|| {
-        Error::invalid(format!(
-            "input item {index} requires a string {field} field"
-        ))
-    })
+fn string_field<'a>(
+    object: &'a Map<String, Value>,
+    field: &str,
+    index: usize,
+    path: &str,
+) -> StdResult<&'a str, RequestError> {
+    let message = || format!("input item {index} requires a string {field} field");
+    match object.get(field) {
+        Some(Value::String(value)) => Ok(value),
+        None | Some(Value::Null) => {
+            Err(RequestError::missing(format!("{path}.{field}"), message()))
+        }
+        Some(_) => Err(RequestError::new(format!("{path}.{field}"), message())),
+    }
 }
 
 /// Whether an optional JSON field was actually supplied.
@@ -1083,11 +1283,17 @@ fn present(value: Option<&Value>) -> bool {
     value.is_some_and(|value| !value.is_null())
 }
 
-fn check_keys(object: &Map<String, Value>, allowed: &[&str], index: usize) -> Result<()> {
+fn check_keys(
+    object: &Map<String, Value>,
+    allowed: &[&str],
+    index: usize,
+    path: &str,
+) -> StdResult<(), RequestError> {
     if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-        return Err(Error::invalid(format!(
-            "input item {index} has unknown field {key:?}"
-        )));
+        return Err(RequestError::unknown(
+            format!("{path}.{key}"),
+            format!("input item {index} has unknown field {key:?}"),
+        ));
     }
     Ok(())
 }
