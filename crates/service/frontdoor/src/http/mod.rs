@@ -13,6 +13,7 @@ mod error;
 mod logging;
 mod native;
 mod observability;
+mod omni;
 mod openai;
 mod protocol;
 mod server;
@@ -20,6 +21,7 @@ mod text;
 
 pub use error::HttpError;
 pub use native::router;
+pub use omni::OmniSessionBackend;
 pub use protocol::NativeJsonAdapter;
 pub use server::{FrontdoorServer, serve};
 pub use text::NativeTextRequest;

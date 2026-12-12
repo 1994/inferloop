@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 infer-agentic.workspace = true
+infer-realtime.workspace = true
 infer-core.workspace = true
 infer-media-input.workspace = true
 infer-ir.workspace = true
@@ -21,7 +22,7 @@ infer-observe.workspace = true
 serde.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["ws"] }
 tokio.workspace = true
 futures-util.workspace = true
 mime.workspace = true
@@ -38,4 +39,5 @@ image.workspace = true
 crc32fast.workspace = true
 infer-workloads.workspace = true
 tower.workspace = true
+tokio-tungstenite.workspace = true
 infer-kernel-api.workspace = true
