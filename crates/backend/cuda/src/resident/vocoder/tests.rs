@@ -1,7 +1,13 @@
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::many_single_char_names,
+    reason = "test patterns and independent reference scalar math use short math symbols"
+)]
 use super::{VocoderProgram, VocoderState};
 use crate::device::CudaDevice;
 use crate::loading::LoadedVocoder;
-use infer_core::Result;
+use infer_core::{Error, Result};
 use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{
     CausalConv1dLayer, CausalTransConv1dLayer, CodebookEmbed, ConvNeXtBlockSpec, DecoderBlockSpec,
@@ -652,7 +658,7 @@ fn run_chunked(
 #[test]
 #[ignore = "cuda-device: requires a CUDA GPU"]
 fn synthetic_vocoder_matches_cpu_reference() -> Result<()> {
-    let device = CudaDevice::open(0)?;
+    let device = CudaDevice::new(0)?;
     let spec = synthetic_spec();
     let weights = synthetic_weights(&spec);
     let program = VocoderProgram::new_with_chunk(
@@ -689,7 +695,7 @@ fn synthetic_vocoder_matches_cpu_reference() -> Result<()> {
 #[test]
 #[ignore = "cuda-device: requires a CUDA GPU"]
 fn synthetic_vocoder_streaming_equivalence() -> Result<()> {
-    let device = CudaDevice::open(0)?;
+    let device = CudaDevice::new(0)?;
     let spec = synthetic_spec();
     let weights = synthetic_weights(&spec);
     let program = VocoderProgram::new_with_chunk(
@@ -722,7 +728,7 @@ fn qwen3_omni_code2wav_streaming_equivalence_and_hf_parity() -> Result<()> {
         eprintln!("skipping: {} missing", root.display());
         return Ok(());
     }
-    let device = CudaDevice::open(0)?;
+    let device = CudaDevice::new(0)?;
     let program = LoadedVocoder::open(&device, root)?;
     let mut state = program.new_state(&device)?;
     eprintln!(
@@ -757,7 +763,7 @@ fn qwen3_omni_code2wav_streaming_equivalence_and_hf_parity() -> Result<()> {
     ] {
         let path = Path::new(path);
         if path.exists() {
-            let raw = std::fs::read(path)?;
+            let raw = std::fs::read(path).map_err(|err| Error::invalid(err.to_string()))?;
             let hf: Vec<f32> = raw
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))

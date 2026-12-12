@@ -1,14 +1,12 @@
 //! Streaming execution pipeline and load-time chunk sizing for [`super::VocoderProgram`].
 use super::VocoderProgram;
 use super::state::{VocoderState, VocoderWorkspace};
-use super::weights::{
-    Conv1dWeights, ConvNeXtWeights, DecoderBlockWeights, DecoderResWeights, SnakeWeights,
-    UpsampleWeights,
-};
+use super::weights::{Conv1dWeights, ConvNeXtWeights, DecoderResWeights, SnakeWeights};
 use crate::device::cublaslt::gemm_bf16_out;
 use crate::device::{CudaDevice, device_error};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Bf16, Buffer, VocoderAttnSpec, VocoderQkvBuffers};
+use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{CausalConv1dLayer, CausalTransConv1dLayer, ConvNeXtBlockSpec};
 use std::ops::Range;
 use std::time::Instant;
@@ -140,7 +138,7 @@ fn run_causal_conv(
 
 fn run_transconv(
     device: &CudaDevice,
-    state: &VocoderState,
+    state_buf: &Allocation<bf16>,
     ws: &VocoderWorkspace,
     spec: &CausalTransConv1dLayer,
     weights: &Conv1dWeights,
@@ -163,7 +161,7 @@ fn run_transconv(
     let Some(range) = prev_range else {
         return Err(Error::invariant("overlap transconv missing prev_x state"));
     };
-    let prev_x = state.buffer.operand().slice(range.clone())?;
+    let prev_x = state_buf.operand().slice(range.clone())?;
     let has_prev = *primed;
     let num_pairs = if has_prev { len } else { len.saturating_sub(1) };
     if num_pairs > 0 {
@@ -495,7 +493,7 @@ fn run_upsample_stages(
         };
         let next_len = run_transconv(
             device,
-            state,
+            &state.buffer,
             ws,
             &spec.transconv,
             &w.transconv,
@@ -594,7 +592,7 @@ fn run_decoder_pipeline(
         )?;
         let next_len = run_transconv(
             device,
-            state,
+            &state.buffer,
             ws,
             &spec.transconv,
             &w.transconv,
