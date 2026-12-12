@@ -19,6 +19,7 @@ SERVICE = {
     "infer-media-input",
     "infer-cli",
     "infer-agentic",
+    "infer-realtime",
     "infer-storage",
     "infer-storage-sql",
 }

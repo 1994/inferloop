@@ -1934,6 +1934,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "infer-realtime"
+version = "0.1.0"
+dependencies = [
+ "infer-core",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "infer-reference-ops"
 version = "0.1.0"
 dependencies = [
