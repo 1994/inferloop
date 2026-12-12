@@ -1,5 +1,7 @@
 //! Server HTTP adapter and builder.
-use super::{RuntimeHandle, logging::log_request, router, text::text_router};
+use super::{
+    OmniSessionBackend, RuntimeHandle, logging::log_request, omni, router, text::text_router,
+};
 use crate::media::MediaIngest;
 use axum::{Router, middleware::from_fn};
 use infer_core::{Error, ErrorCode, Result};
@@ -14,6 +16,7 @@ pub struct FrontdoorServer {
     assets: Option<Arc<TextAssets>>,
     media: Option<Arc<MediaIngest>>,
     responses: ResponsesExtensions,
+    omni: Option<Arc<dyn OmniSessionBackend>>,
 }
 
 impl FrontdoorServer {
@@ -25,6 +28,7 @@ impl FrontdoorServer {
             assets: None,
             media: None,
             responses: ResponsesExtensions::default(),
+            omni: None,
         }
     }
 
@@ -49,11 +53,18 @@ impl FrontdoorServer {
         self
     }
 
+    /// Install an optional full-duplex omni voice backend for `GET /v1/omni/sessions`.
+    #[must_use]
+    pub fn with_omni(mut self, backend: Arc<dyn OmniSessionBackend>) -> Self {
+        self.omni = Some(backend);
+        self
+    }
+
     /// Build the Axum router with the configured capabilities.
     pub fn into_router(self) -> Router {
         match self.assets {
-            Some(assets) => text_router(self.handle, assets, self.media, self.responses),
-            None => router(self.handle),
+            Some(assets) => text_router(self.handle, assets, self.media, self.responses, self.omni),
+            None => router(self.handle).merge(omni::routes(self.omni)),
         }
     }
 

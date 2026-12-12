@@ -1,6 +1,8 @@
 //! Text HTTP adapter.
 use super::openai;
-use super::{HttpError, HttpResult, RuntimeHandle, cpu, router, trace_parent};
+use super::{
+    HttpError, HttpResult, OmniSessionBackend, RuntimeHandle, cpu, omni, router, trace_parent,
+};
 use crate::constants::MAX_REQUEST_BODY_BYTES;
 use crate::constants::TEXT_STAGING_EXPANSION;
 use crate::constants::TEXT_STAGING_OVERHEAD_BYTES;
@@ -47,6 +49,7 @@ pub(super) fn text_router(
     assets: Arc<infer_model_input::TextAssets>,
     media: Option<Arc<MediaIngest>>,
     responses: ResponsesExtensions,
+    omni_backend: Option<Arc<dyn OmniSessionBackend>>,
 ) -> Router {
     let state = TextState {
         handle: handle.clone(),
@@ -55,7 +58,7 @@ pub(super) fn text_router(
         delivery: handle.delivery_pool(),
         responses: Responses::new(responses),
     };
-    router(handle).merge(
+    router(handle).merge(omni::routes(omni_backend)).merge(
         Router::new()
             .route("/native/v1/text", post(text_infer))
             .merge(openai::routes())

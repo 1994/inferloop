@@ -110,6 +110,7 @@ btree-slab = "=0.6.1"
 sha2 = "0.11"
 uuid = { version = "1.29", features = ["v7"] }
 axum = "0.8"
+tokio-tungstenite = "0.29"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 futures-util = "0.3"
 futures-channel = "0.3"
@@ -172,6 +173,7 @@ infer-quality = { version = "=0.1.0", path = "crates/diagnostics/quality" }
 # Services
 infer-service-spi = { version = "=0.1.0", path = "crates/service/spi" }
 infer-agentic = { version = "=0.1.0", path = "crates/service/agentic" }
+infer-realtime = { version = "=0.1.0", path = "crates/service/realtime" }
 infer-storage = { version = "=0.1.0", path = "crates/service/storage" }
 infer-storage-sql = { version = "=0.1.0", path = "crates/service/storage-sql" }
 infer-backend-conformance = { version = "=0.1.0", path = "crates/testing/backend/conformance" }
