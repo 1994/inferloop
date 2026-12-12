@@ -3,6 +3,7 @@
 PYTHON ?= python3
 CARGO ?= cargo
 TARGET ?=
+LOCAL_BUILD_ARGS ?=
 CARGO_ZIGBUILD_VERSION := 0.23.4
 DIST_DIR ?= artifacts/packages
 PACKAGE_FILE ?=
@@ -11,14 +12,17 @@ GOLDEN ?=
 ARCH ?= sm_89
 KERNELS_OUT ?= target/kernels/aot
 
-.PHONY: help build local-build test test-package package verify-package accept clean-artifacts
+.PHONY: help build local-build check-env test test-package package verify-package accept clean-artifacts
 help:
 	@echo 'Tests: make test  # the workspace test entries, nothing else'
-	@echo 'Zig target pipelines (Linux/CUDA or macOS/Metal):'
-	@echo '  make build | test-package | package TARGET=<rust-target>[.<glibc>]'
-	@echo '  make local-build  # native release CLI with the platform backend'
+	@echo 'Native developer build (no Python or Zig required):'
+	@echo '  make local-build  # native release CLI with auto-discovered host SDK/CUDA'
+	@echo '  make check-env    # verify host toolchain, SDK/CUDA headers, and optional Zig'
+	@echo 'Target & packaging pipelines (Linux/CUDA or macOS/Metal):'
+	@echo '  make build TARGET=<rust-target>[.<glibc>]'
+	@echo '  make test-package | package TARGET=<rust-target>[.<glibc>]'
 	@echo '  make package-linux-cuda | package-macos-metal TARGET=<target>'
-	@echo '  make setup-build  # install cargo-zigbuild; requires Zig'
+	@echo '  make setup-build  # install cargo-zigbuild for cross/package builds; requires Zig'
 	@echo '  make verify-package PACKAGE_FILE=/path/to/archive.tar.gz'
 	@echo '  make accept PACKAGE_FILE=... MODEL=... GOLDEN=...'
 	@echo '  DIST_DIR=artifacts/packages overrides the artifact directory.'
@@ -34,20 +38,29 @@ help:
 test:
 	./tools/check/gate.sh test
 
-build test-package package:
+build:
+	$(CARGO) run --locked --quiet -p infer-build -- build --platform auto --target "$(TARGET)"
+
+test-package package:
 	$(PYTHON) tools/package/package.py $(patsubst test-package,test,$@) --platform auto --target "$(TARGET)" --out "$(DIST_DIR)"
 
-# Cargo features are compile-time and cannot be selected by the CLI at runtime. The native entry
-# point resolves the same plan and preflight as packaging, so a native build and a package of the
-# same host cannot disagree about backend or features.
+# Cargo features are compile-time and cannot be selected by the CLI at runtime. `infer-build`
+# shares `tools/build/src/plan/mod.rs` with root `build.rs` and auto-discovers host CUDA/SDK paths
+# without requiring Python or Zig.
 local-build:
-	$(PYTHON) tools/package/package.py native
+	$(CARGO) run --locked --quiet -p infer-build -- local-build $(LOCAL_BUILD_ARGS)
+
+check-env:
+	$(CARGO) run --locked --quiet -p infer-build -- check-env
 
 # Recursive Make expansion is deliberately avoided: each package action sequences
 # target checks -> Zig release -> archive -> integrity/native smoke -> publication.
 define platform_targets
 .PHONY: build-$(1) test-$(1) package-$(1)
-build-$(1) test-$(1) package-$(1):
+build-$(1):
+	$$(CARGO) run --locked --quiet -p infer-build -- build --platform $(1) --target "$$(TARGET)"
+
+test-$(1) package-$(1):
 	$$(PYTHON) tools/package/package.py $$(word 1,$$(subst -, ,$$@)) --platform $(1) --target "$$(TARGET)" --out "$$(DIST_DIR)"
 endef
 $(eval $(call platform_targets,linux-cuda))
@@ -99,6 +112,10 @@ clean-artifacts:
 .PHONY: setup-build
 setup-build:
 	cargo install --locked cargo-zigbuild --version $(CARGO_ZIGBUILD_VERSION)
+	@command -v "$${CARGO_ZIGBUILD_ZIG_PATH:-zig}" >/dev/null 2>&1 || { \
+		echo "zig not found; install Zig (e.g. 'brew install zig' or 'python3 -m pip install ziglang') or set CARGO_ZIGBUILD_ZIG_PATH. Note: 'make local-build' does not require Zig." >&2; \
+		exit 1; \
+	}
 	"$${CARGO_ZIGBUILD_ZIG_PATH:-zig}" version
 
 # Artifact integrity is portable and does not require a CUDA Toolkit or GPU.

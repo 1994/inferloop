@@ -1677,6 +1677,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "infer-build"
+version = "0.1.0"
+
+[[package]]
 name = "infer-cli"
 version = "0.1.0"
 dependencies = [

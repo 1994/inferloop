@@ -1,6 +1,6 @@
 # Zig 跨平台构建与打包
 
-平台契约统一在根目录 [`build.rs`](../../build.rs)。CLI 的 Cargo manifest 将它注册为 build script；打包入口还将同一文件编译为宿主机工具，提前获取 target/backend/features 计划和 SDK 检查结果。不存在另一份 Python 平台矩阵。
+平台契约统一在 [`tools/build/src/plan/mod.rs`](../../tools/build/src/plan/mod.rs) 与根目录 [`build.rs`](../../build.rs)。CLI 的 Cargo manifest 将 `build.rs` 注册为 build script；本机构建工具 `infer-build` 直接在 Rust 中复用同一份 `Plan`，打包入口 `tools/package/package.py` 则将 `build.rs` 编译为宿主机工具获取同一份计划。不存在另一份 Python 平台矩阵。
 
 `build.rs` 负责目标平台、glibc 参数、生产 feature 组合、macOS SDK 前置条件和 `OUT_DIR/infer-build.json`。它不递归启动 Cargo，也不在二进制链接前制作归档。Makefile 只传参数；`tools/package/package.py` 负责调用目标构建命令、核对 Cargo 回传的构建契约、组装归档和验证产物。
 
@@ -54,13 +54,13 @@ make test-package TARGET=aarch64-unknown-linux-gnu
 
 ## 本机开发构建
 
-`make local-build` 走与打包同一条路径：用同一个计划源解析宿主 target 的 backend 与 features，
-跑同一个 preflight，再由同一个驱动按计划构建 release CLI。因此"本机构建"与"同一宿主 target 的包"
-不会在 backend/features 上产生分歧——这正是方案要求的 native/cross 共用一个计划来源。
+`make local-build` 与 `make build`（以及 `make check-env`）直接由零依赖的 Rust workspace 工具 crate [`infer-build`](../../tools/build/Cargo.toml) 执行，**不依赖 Python、Zig 或 `cargo-zigbuild`**（macOS 本机打包同样直接走 Apple 链接器，不要求安装 Zig）。
 
-具体实现里只有一处环境发现：Linux + CUDA 时把 `gcc -print-file-name=include` 交给
-`BINDGEN_EXTRA_CLANG_ARGS`（bindgen 自己找不到主机 C 标准头）。它现在在驱动的 preflight 旁边，
-不再由 Makefile 按平台手写；找不到 `stddef.h` 时不注入，行为与之前一致。
+`infer-build` 与 `build.rs` 直接共享 [`tools/build/src/plan/mod.rs`](../../tools/build/src/plan/mod.rs)，因此"本机构建"与"同一宿主 target 的包"在 target、backend 与 features 上使用同一份契约，并在启动 Cargo 前完成清晰报错与自动环境修复：
+
+- Linux + CUDA：自动探测 `CUDA_HOME` / `CUDA_TOOLKIT_PATH`、`CUDA_NVCC`、C 编译器（`CC` / `gcc` / `cc` / `clang`）的 `stddef.h` 目录（注入 `BINDGEN_EXTRA_CLANG_ARGS`）以及 `LIBCLANG_PATH`，缺失时给出可执行的安装或环境变量提示。
+- macOS + Metal：校验 `SDKROOT`（未设置时通过 `xcrun --sdk macosx --show-sdk-path` 自动发现），不探测 GCC 或 CUDA。
+- `make check-env` 可单独输出上述每一项的检查结果（`[ok]` / `[auto]` / `[warn]` / `[FAIL]`），仅在需要交叉编译或打包时提示 Zig / `cargo-zigbuild`。
 
 ## CUDA 与 Metal 的边界
 

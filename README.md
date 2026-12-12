@@ -121,7 +121,7 @@ Run `infer --help` for the full CLI reference and `infer doctor` to inspect dete
 | Linux / CUDA | NVIDIA GPU (Ampere `sm_80` or newer) + driver, and the cuTile JIT toolchain (`tileiras`) to run; CUDA Toolkit headers, C compiler, and `libclang` to build |
 | macOS / Metal | Metal-capable Apple Silicon / Apple GPU |
 | Rust | `1.99.1`, pinned by `rust-toolchain.toml` (MSRV `1.90`) |
-| Build helper | Python 3.12+ for `make` gates; plain `cargo build` does not require Python |
+| Build helper | `make local-build` / `make check-env` require only Rust and the host GPU SDK (no Python or Zig); Python 3.12+ is only needed for `make check*` and packaging archives |
 | Video input | `ffmpeg` and `ffprobe` on the host |
 
 Hosts without a supported GPU can still build, lint, and run host reference tests, but cannot execute models.
