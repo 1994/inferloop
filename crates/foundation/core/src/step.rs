@@ -14,7 +14,7 @@ use tracing_subscriber::fmt::format::debug_fn;
 use tracing_subscriber::registry::LookupSpan;
 
 /// Target of step spans; errors record only spans on it.
-pub(crate) const STEP_TARGET: &str = "infer::step";
+pub const STEP_TARGET: &str = "infer::step";
 
 /// Enter the step `description` names until the returned guard drops.
 ///

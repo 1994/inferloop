@@ -1342,7 +1342,7 @@ fn bind_vision_phase(
         return Ok(None);
     }
     let phase = phase::Phase::start("vision", "binding the vision tower");
-    let vision = bind_vision(device, package, true, &phase)?;
+    let vision = bind_vision(device, package, true)?;
     phase.finish();
     Ok(vision)
 }
@@ -1372,7 +1372,6 @@ fn bind_vision(
     device: &CudaDevice,
     package: &mut QuantizedPackage,
     enabled: bool,
-    phase: &phase::Phase,
 ) -> Result<Option<LoadedVision>> {
     if !enabled {
         tracing::info!(target: "infer::load", "text-only serving: vision tower not loaded");

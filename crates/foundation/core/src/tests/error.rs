@@ -124,7 +124,7 @@ fn an_error_names_the_steps_running_when_it_was_created() -> serde_json::Result<
 #[test]
 fn an_error_outside_any_step_carries_no_detail() -> serde_json::Result<()> {
     let error = with_steps(|| Error::invalid("bad"));
-    assert!(error.context().is_empty());
+    assert_eq!(error.context(), Vec::<String>::new());
     assert_eq!(
         serde_json::to_string(&error)?,
         r#"{"code":"InvalidInput","message":"bad"}"#
