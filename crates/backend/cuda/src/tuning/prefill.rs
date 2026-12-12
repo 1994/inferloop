@@ -2,8 +2,9 @@
 use crate::constants::{MID_PREFILL_LANES, PREFILL_GEMM_TILE_N};
 use infer_cuda_kernels::contract::target::Arch;
 
-/// Vendor BF16 projection wins from 2048x8192 weights upwards in prompt measurements.
-const MIN_DELEGATED_WEIGHT_ELEMENTS: usize = 8 * 1024 * 1024;
+/// Vendor BF16 projection wins from medium-large dense weights (`2048x1024+`) upwards while
+/// keeping small `MoE` routers (`<= 1M` elements) on `records_precise_sparse`.
+const MIN_DELEGATED_WEIGHT_ELEMENTS: usize = 2 * 1024 * 1024;
 
 pub const fn delegate_dense(m: usize, n: usize, k: usize) -> bool {
     m.saturating_mul(k) > 0 && n.saturating_mul(k) >= MIN_DELEGATED_WEIGHT_ELEMENTS

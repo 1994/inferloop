@@ -1,9 +1,8 @@
 //! The host's runtime over the CUDA driver alone, under the names the cuTile build gives it.
 //!
 //! An AOT build has no cuTile and no CUDA toolkit, so this runtime talks to `libcuda` through
-//! the driver bindings. Device memory, copies, graph capture and replay are real driver work.
-//! Operations the cuTile build completes asynchronously complete here before they return:
-//! correct, but the host waits on the stream where the cuTile build would not.
+//! the driver bindings. Device memory, copies, graph capture, replay, and pinned staging are real
+//! asynchronous driver work tracked by completion events.
 #![expect(
     unsafe_code,
     reason = "Typed views of driver memory whose element types promise every bit pattern is valid"
@@ -17,11 +16,11 @@ use std::any::Any;
 use std::ffi::c_void;
 use std::future::{Future, ready};
 use std::marker::PhantomData;
-use std::mem::{size_of, size_of_val};
+use std::mem::size_of;
 use std::ops::Range;
 use std::result::Result as StdResult;
 use std::slice;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 mod events;
 mod handles;
@@ -30,6 +29,7 @@ mod operation;
 mod readback;
 mod staging;
 mod timing;
+mod transfer;
 
 pub use super::driver::Function;
 pub use events::{SyncEvent, record_event, timing_event};
@@ -44,6 +44,7 @@ pub use operation::{Operation, Pending};
 pub use readback::{Copies, Flight, Pinned, Readback};
 pub use staging::Staging;
 pub use timing::{Samples, Timing};
+pub use transfer::{HeadMajor, Transfers};
 
 /// An element type device memory holds.
 ///
@@ -333,6 +334,7 @@ impl Watch {
 pub struct Device {
     driver: Arc<driver::Device>,
     ordinal: usize,
+    inflight: Arc<Mutex<transfer::Inflight>>,
 }
 
 impl Device {
@@ -346,6 +348,7 @@ impl Device {
             Self {
                 driver: Arc::new(driver),
                 ordinal,
+                inflight: Arc::new(Mutex::new(transfer::Inflight::default())),
             },
             arch,
         ))
@@ -388,23 +391,11 @@ impl Device {
         }
     }
 
-    /// Copy `values` into `dst` after the work already on the stream, and wait.
-    fn write<T: DType, M: Width>(&self, dst: Buffer<'_, M>, values: &[T]) -> Result<()> {
-        let bytes = size_of_val(values);
-        if dst.len().checked_mul(M::BYTES) != Some(bytes) {
-            return Err(Error::invalid("host write extent"));
-        }
-        // SAFETY: `DType` promises plain bytes, so the values read as their bytes.
-        let source = unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), bytes) };
-        // SAFETY: the buffer's contract guarantees `bytes` live bytes at its address, as checked.
-        unsafe { self.driver.write(dst.address(), source) }
-    }
-
-    /// A staging ring of `depth` slots of `elements` values each, for [`Transfers::upload`].
+    /// A staging ring of `depth` pinned slots of `elements` values each, for [`Transfers::upload`].
     /// # Errors
-    /// Rejects an empty ring.
+    /// Rejects an empty ring or a failed pinned/event allocation.
     pub fn staging<T: DeviceCopy>(&self, elements: usize, depth: usize) -> Result<Staging<T>> {
-        Staging::new(elements, depth)
+        Staging::new(self, elements, depth)
     }
 
     /// `len` zeroed elements; the future resolves once the device has written them.
@@ -536,39 +527,37 @@ impl Device {
         Ok(())
     }
 
-    /// Wait until this device's stream has finished everything queued on it.
+    /// Wait until this device's stream has finished everything queued on it and release completed
+    /// transfer retentions.
     /// # Errors
     /// Returns device failures.
     pub fn drain_stream(&self) -> Result<()> {
-        self.driver.synchronize()
+        self.driver.synchronize()?;
+        self.reap()
     }
 
-    /// Wait until the device has finished its work; this runtime uses one stream per device.
+    /// Wait until the device has finished its work and release completed transfer retentions; this
+    /// runtime uses one stream per device.
     /// # Errors
     /// Returns device failures.
     pub fn synchronize(&self) -> Result<()> {
-        self.driver.synchronize()
+        self.driver.synchronize()?;
+        self.reap()
     }
 
-    /// Enqueue `work`'s copies on this stream; they complete before this returns, so whatever
-    /// they read or write may be released afterwards.
+    /// Enqueue `work`'s copies on this stream without blocking; any operand owners remain
+    /// retained until the stream passes the batch.
     /// # Errors
     /// Returns what `work` returns, or a device failure.
     pub fn enqueue<R>(&self, work: impl FnOnce(&Transfers<'_>) -> Result<R>) -> Result<R> {
-        let result = work(&Transfers { device: self });
-        self.driver.synchronize()?;
-        result
+        transfer::enqueue(&self.inflight, self, work)
     }
 
-    /// Release what finished transfers retained; transfers here complete before they return.
+    /// Release any transfer owners whose stream batch has already completed.
     /// # Errors
-    /// Never fails; the signature matches the cuTile build's.
-    #[expect(
-        clippy::missing_const_for_fn,
-        reason = "Not const in the cuTile build, so host callers compile under either source"
-    )]
+    /// Returns driver event-query errors or a poisoned queue error.
     pub fn reap(&self) -> Result<()> {
-        Ok(())
+        transfer::reap(&self.inflight)
     }
 
     /// `attribute` of this device.
@@ -774,97 +763,6 @@ impl Launch {
     }
 }
 
-/// Copies enqueued together on one stream; see [`Device::enqueue`].
-pub struct Transfers<'a> {
-    device: &'a Device,
-}
-
-impl Transfers<'_> {
-    /// Copy `src` into `dst` after the work already on the stream. Copying a buffer onto itself
-    /// does nothing.
-    /// # Errors
-    /// Rejects buffers of different lengths or partly overlapping memory, and a copy the driver
-    /// does not enqueue.
-    pub fn copy<T: Width>(&self, dst: Buffer<'_, T>, src: Buffer<'_, T>) -> Result<()> {
-        let Some(bytes) = copy_bytes(dst, src)? else {
-            return Ok(());
-        };
-        // SAFETY: both buffers' contracts guarantee `bytes` live bytes, disjoint as checked above.
-        unsafe { self.device.driver.copy(dst.address(), src.address(), bytes) }
-    }
-
-    /// Copy the first `rows` positions of every head; the capacities may differ.
-    /// # Errors
-    /// Rejects layouts with different heads or widths, `rows` beyond either capacity, a buffer
-    /// partly overlapping the other, and a copy the driver does not enqueue.
-    pub fn copy_heads<T: Width>(
-        &self,
-        dst: HeadMajor<'_, T>,
-        src: HeadMajor<'_, T>,
-        rows: usize,
-    ) -> Result<()> {
-        if dst.heads != src.heads
-            || dst.dim != src.dim
-            || rows > dst.capacity
-            || rows > src.capacity
-        {
-            return Err(Error::invalid("head prefix copy layout or range"));
-        }
-        let run = rows * src.dim;
-        for head in 0..src.heads {
-            self.copy(
-                dst.buffer
-                    .slice(head * dst.capacity * dst.dim..head * dst.capacity * dst.dim + run)?,
-                src.buffer
-                    .slice(head * src.capacity * src.dim..head * src.capacity * src.dim + run)?,
-            )?;
-        }
-        Ok(())
-    }
-}
-
-/// Extents of a head-major layout: heads, positions, width.
-const HEAD_MAJOR_RANK: usize = 3;
-
-/// A head-major `[heads, capacity, dim]` buffer, as a KV cache lays out its positions.
-#[derive(Debug)]
-pub struct HeadMajor<'a, T> {
-    buffer: Buffer<'a, T>,
-    heads: usize,
-    capacity: usize,
-    dim: usize,
-}
-
-impl<T> Clone for HeadMajor<'_, T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for HeadMajor<'_, T> {}
-
-impl<'a, T> HeadMajor<'a, T> {
-    /// # Errors
-    /// Rejects a buffer that is not exactly `heads * capacity * dim` elements.
-    pub fn new(
-        buffer: Buffer<'a, T>,
-        [heads, capacity, dim]: [usize; HEAD_MAJOR_RANK],
-    ) -> Result<Self> {
-        let len = heads
-            .checked_mul(capacity)
-            .and_then(|positions| positions.checked_mul(dim));
-        if len != Some(buffer.len()) {
-            return Err(Error::invalid("head-major buffer extent"));
-        }
-        Ok(Self {
-            buffer,
-            heads,
-            capacity,
-            dim,
-        })
-    }
-}
-
 /// Record device-to-device copies through [`Recording::foreign`] backed by the driver binding.
 impl Recording<'_> {
     /// Copy `src` into `dst` in order with the kernels around it; a graph keeps owned buffers
@@ -873,7 +771,7 @@ impl Recording<'_> {
     /// Rejects buffers of different lengths or partly overlapping memory, and a copy the driver
     /// does not enqueue.
     pub fn copy<T: Width>(&self, dst: Buffer<'_, T>, src: Buffer<'_, T>) -> Result<()> {
-        let Some(bytes) = copy_bytes(dst, src)? else {
+        let Some(bytes) = transfer::copy_bytes(dst, src)? else {
             return Ok(());
         };
         self.retain(dst);
@@ -903,35 +801,6 @@ impl Foreign for Memcpy {
         // recording hands its calls a live stream whose context is current.
         unsafe { driver::copy_on(stream, self.dst, self.src, self.bytes) }
     }
-}
-
-/// The bytes a copy of `src` into `dst` moves, or `None` when it moves nothing.
-fn copy_bytes<T: Width>(dst: Buffer<'_, T>, src: Buffer<'_, T>) -> Result<Option<usize>> {
-    if dst.len() != src.len() {
-        return Err(Error::invalid("device copy lengths differ"));
-    }
-    let bytes = src
-        .len()
-        .checked_mul(T::BYTES)
-        .ok_or_else(|| Error::invalid("device copy size overflow"))?;
-    if dst.address() == src.address() || bytes == 0 {
-        return Ok(None);
-    }
-    if overlaps((dst.address(), bytes), (src.address(), bytes)) {
-        return Err(Error::invalid("device copy ranges overlap"));
-    }
-    Ok(Some(bytes))
-}
-
-/// Whether two `(address, bytes)` ranges share a byte.
-fn overlaps((left, left_bytes): (u64, usize), (right, right_bytes): (u64, usize)) -> bool {
-    let end = |address: u64, bytes: usize| {
-        u64::try_from(bytes)
-            .ok()
-            .and_then(|bytes| address.checked_add(bytes))
-            .unwrap_or(u64::MAX)
-    };
-    left < end(right, right_bytes) && right < end(left, left_bytes)
 }
 
 #[cfg(test)]

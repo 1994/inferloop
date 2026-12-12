@@ -12,8 +12,20 @@ use infer_core::{Error, Result};
 const FP4_GROUP: usize = 16;
 /// Two vectors normalized per token for Qwen/Gemma fusion norm.
 const FUSION_ROWS_PER_LANE: usize = 2;
+/// Reduction CTA width for single-warp small normalizations.
+const WARP_THREADS: u32 = 32;
+/// Dimensions up to this threshold use one warp with zero `__syncthreads()`.
+const SMALL_NORM_DIM: usize = 128;
 /// Reduction CTA width matching `core_ops.cu` (`BLOCK_THREADS`).
 const NORM_THREADS: u32 = 256;
+
+const fn norm_threads(dimension: usize) -> u32 {
+    if dimension <= SMALL_NORM_DIM {
+        WARP_THREADS
+    } else {
+        NORM_THREADS
+    }
+}
 
 /// Normalization kernels backed by `core-ops.fatbin`.
 pub struct FatbinNorm {
@@ -54,7 +66,7 @@ impl Norm for FatbinNorm {
             recording,
             function,
             (u32_of(rows)?, 1, 1),
-            NORM_THREADS,
+            norm_threads(dimension),
             false,
             vec![
                 Argument::buffer(buffers.out),
@@ -113,7 +125,7 @@ impl Norm for FatbinNorm {
             recording,
             function,
             (u32_of(rows_times_two)?, 1, 1),
-            NORM_THREADS,
+            norm_threads(dimension),
             false,
             vec![
                 Argument::buffer(buffers.out),
@@ -155,7 +167,7 @@ impl Norm for FatbinNorm {
             recording,
             function,
             (u32_of(rows)?, 1, 1),
-            NORM_THREADS,
+            norm_threads(dimension),
             false,
             vec![
                 Argument::buffer(buffers.out),
