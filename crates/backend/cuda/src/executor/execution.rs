@@ -30,6 +30,7 @@ use infer_speculation::{
     DraftPooling, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices, decide,
 };
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::mem::swap;
 use std::mem::take;
 use std::ops::Range;
@@ -1130,6 +1131,40 @@ impl CudaExecutor {
         segment: Range<usize>,
         outputs: &mut [Option<TaskOutput>],
     ) -> Result<Vec<usize>> {
+        // Pack leased slots into the lowest indices so a shrunken tail replays a narrow rung
+        // instead of the full-width graph. Only slots every busy sequence leases may move; a
+        // prefill home stays where its prompt graph writes it.
+        let device = self.loaded.device();
+        let compacted = {
+            let Some(pool) = self.slots.as_mut() else {
+                return Err(Error::invariant("CUDA slot pool"));
+            };
+            let busy = pool.busy_slots();
+            let leased: BTreeSet<usize> = self
+                .states
+                .values()
+                .filter_map(|state| state.slot.as_ref().map(|lease| lease.slot))
+                .collect();
+            let movable = busy.iter().all(|slot| leased.contains(slot))
+                && leased.len() == busy.len()
+                && !matches!(self.drafter, Drafter::Head(Some(_)))
+                && pool.verify().is_some();
+            if movable {
+                pool.compact(device)?
+            } else {
+                Vec::new()
+            }
+        };
+        if !compacted.is_empty() {
+            for state in self.states.values_mut() {
+                if let Some(lease) = state.slot.as_mut()
+                    && let Some(&(_, to)) = compacted.iter().find(|&&(from, _)| from == lease.slot)
+                {
+                    lease.slot = to;
+                }
+            }
+            self.drafter.remap_slots(device, &compacted)?;
+        }
         let pool = self
             .slots
             .as_mut()
@@ -1152,7 +1187,6 @@ impl CudaExecutor {
         // Slots lease pages as their sequences reach them, so every bound sequence first grows
         // to cover this step's rows.
         let lanes = pool.verify().unwrap_or(1);
-        let device = self.loaded.device();
         for &(index, slot) in participants.iter().chain(&homed) {
             let state = &self.states[&tasks[index].state];
             let tokens = reach(&tasks[index], lanes, state.capacity);

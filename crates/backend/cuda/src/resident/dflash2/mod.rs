@@ -308,6 +308,8 @@ pub struct Engine {
     /// Verified blocks and the tokens they committed, for the acceptance-length report.
     verified_blocks: u64,
     committed_tokens: u64,
+    /// The verified-lane upload the current pooled graph reads: `(slots, lanes, rows)`.
+    verified_meta: Option<(usize, usize, Vec<i32>)>,
     // Graphs drop before the buffers and rings their kernels reference.
     /// One proposal and ingestion pair per pooled verify graph, narrowest first.
     pooled: Vec<Pooled>,
@@ -361,6 +363,7 @@ impl Engine {
         Ok(Self {
             verified_blocks: 0,
             committed_tokens: 0,
+            verified_meta: None,
             pooled: Vec::new(),
             prompt,
             rings,
@@ -662,8 +665,52 @@ impl Engine {
         verified
             .uploads
             .copy(device, &verified.work.meta, &upload)?;
+        self.verified_meta = Some((slots, rows / slots.max(1), upload));
         device.tile().submit(&verified.graph)?;
         self.record_acceptance(runs);
+        Ok(())
+    }
+
+    /// Rewrite the verified-lane rows after the target pool packed its slots into lower
+    /// indices, so the next proposal reads each sequence's own ring and position.
+    pub fn remap_verified(
+        &mut self,
+        device: &CudaDevice,
+        mapping: &[(usize, usize)],
+    ) -> Result<()> {
+        let Some((slots, lanes, previous)) = self.verified_meta.take() else {
+            return Ok(());
+        };
+        let rows = slots * lanes;
+        if lanes == 0 || previous.len() != 2 * rows {
+            return Err(Error::invariant("DFlash2 verified meta shape"));
+        }
+        let mut upload = vec![-1i32; 2 * rows];
+        upload[..rows].fill(0);
+        for old in 0..rows {
+            let slot = old / lanes;
+            let lane = old % lanes;
+            let target = mapping
+                .iter()
+                .find(|&&(from, _)| from == slot)
+                .map_or(slot, |&(_, to)| to);
+            let new = target * lanes + lane;
+            if new >= rows {
+                return Err(Error::invalid("DFlash2 verified lane remap"));
+            }
+            upload[new] = previous[old];
+            upload[rows + new] = previous[rows + old];
+        }
+        let verified = &mut self
+            .pooled
+            .iter_mut()
+            .find(|graphs| graphs.slots == slots)
+            .ok_or_else(|| Error::invalid("DFlash2 pool is not attached at this width"))?
+            .verified;
+        verified
+            .uploads
+            .copy(device, &verified.work.meta, &upload)?;
+        self.verified_meta = Some((slots, lanes, upload));
         Ok(())
     }
 

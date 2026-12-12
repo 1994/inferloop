@@ -1237,8 +1237,7 @@ impl SlotPool {
         let busy = self.busy_slots();
         let mut mapping = Vec::new();
         for (target, from) in busy.into_iter().enumerate() {
-            if from != target {
-                self.move_slot(from, target, device)?;
+            if from != target && self.move_slot(from, target, device)? {
                 mapping.push((from, target));
             }
         }
@@ -1247,7 +1246,7 @@ impl SlotPool {
 
     /// Move one leased slot to a free slot: transfer its paged KV ownership and block table,
     /// copy its unpaged state, and seed the destination cursor. The source is released.
-    fn move_slot(&mut self, from: usize, to: usize, device: &CudaDevice) -> Result<()> {
+    fn move_slot(&mut self, from: usize, to: usize, device: &CudaDevice) -> Result<bool> {
         if self.paging.is_none()
             || from >= self.width()
             || to >= self.width()
@@ -1255,16 +1254,16 @@ impl SlotPool {
             || self.leases.free.contains(&to)
             || self.leases.free.contains(&from)
         {
-            return Err(Error::invalid("slot move arguments"));
+            return Ok(false);
         }
         self.wait_pending_commits(device)?;
-        let rows = self.cursors[from];
+        let Some(graph) = self.verify.as_ref() else {
+            return Ok(false);
+        };
+        let rows = graph.cursors()[from];
         if rows == 0 {
             self.release(from);
-            return Ok(());
-        }
-        if self.pending[to] != 0 || self.pending[from] != 0 {
-            return Err(Error::invalid("slot move with uncommitted verification"));
+            return Ok(true);
         }
         // Copy the unpaged state first: the export reads the source's pages, so ownership must
         // not move before the copy starts.
@@ -1277,10 +1276,12 @@ impl SlotPool {
         paging.leases[to] = mem::take(&mut paging.leases[from]);
         self.upload_table(to, device)?;
         self.bind_attached(to, &states, rows, device)?;
-        self.cursors[from] = 0;
-        self.pending[from] = 0;
+        if let Some(graph) = self.verify.as_mut() {
+            graph.move_features(from, to, device)?;
+            graph.set_cursor(from, 0)?;
+        }
         self.release(from);
-        Ok(())
+        Ok(true)
     }
 
     /// Give a leased slot the KV blocks for `tokens` positions and point its table at them.

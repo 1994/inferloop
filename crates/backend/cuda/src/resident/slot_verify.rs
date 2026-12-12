@@ -1055,6 +1055,24 @@ impl SlotVerifyGraph {
         }
     }
 
+    /// Move one slot's draft feature rows after the pool packed it into another slot.
+    pub(crate) fn move_features(
+        &mut self,
+        from: usize,
+        to: usize,
+        device: &CudaDevice,
+    ) -> Result<()> {
+        let Some(features) = self.features.as_ref() else {
+            return Ok(());
+        };
+        let hidden = features.len() / (self.slots * self.verify);
+        let stride = self.verify * hidden;
+        let source = buffer(features)?.slice(from * stride..(from + 1) * stride)?;
+        let target = buffer(features)?.slice(to * stride..(to + 1) * stride)?;
+        device.enqueue(|transfers| transfers.copy(target, source))?;
+        Ok(())
+    }
+
     /// Device draft features of every lane, valid after a replay; lane `slot * verify + i`
     /// holds the feature of the slot's `i`-th verified token.
     pub(crate) fn features(&self) -> Option<Allocation<f32>> {

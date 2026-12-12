@@ -119,6 +119,21 @@ impl Drafter {
             .map_or(Ok(true), |pool| pool.grow(slot, tokens, device))
     }
 
+    /// Rewrite the draft's per-lane rows after the target pool packed its slots.
+    /// # Errors
+    /// Rejects a draft head pool, which keeps its own slot layout.
+    pub(super) fn remap_slots(
+        &mut self,
+        device: &CudaDevice,
+        mapping: &[(usize, usize)],
+    ) -> Result<()> {
+        match self {
+            Self::Model(engine) => engine.remap_verified(device, mapping),
+            Self::None => Ok(()),
+            Self::Head(_) => Err(Error::invalid("draft head pool slot remap")),
+        }
+    }
+
     /// Return the draft slot's pages when its target slot is released or reset.
     pub(super) fn release_pages(&mut self, slot: usize) {
         if let Some(pool) = self.pool_mut()
