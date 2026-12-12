@@ -79,6 +79,7 @@ pub fn execute(command: Command, backend_choice: backend::Selection) -> Result<(
         Command::InspectModel(options) => commands::inspect_model(options),
         Command::InspectPackage(options) => commands::inspect_package(options),
         Command::Tokenize(options) => commands::tokenize(options),
+        Command::Tuning(options) => commands::tuning(&options, &backend_choice),
         Command::Doctor => print(
             &serde_json::json!({"host_arch":ARCH,"host_os":OS,"backends":backend::catalog(),"qwen38_config_import":true,"safetensors_weight_binding":true,"native_tokenizer":true,"incremental_hybrid_state":true,"cuda_execution":"resident CUDA BackendProvider; requires Linux --features cuda","qwen38_27b_execution_validated":false,"native_workloads":["generate","embed","rerank","decision"]}),
         ),

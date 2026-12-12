@@ -2,8 +2,8 @@ use crate::device::CudaDevice;
 use infer_core::{DeviceId, Result};
 use infer_cuda_kernels::runtime::Attribute;
 use infer_ir::{
-    DeviceBackend, DeviceCapabilities, DeviceIdentity, NvidiaArchitecture, NvidiaCapabilities,
-    SpeculationCapability,
+    DeviceBackend, DeviceCapabilities, DeviceIdentity, HardwareKernelMatrix, NvidiaArchitecture,
+    NvidiaCapabilities, SpeculationCapability,
 };
 
 /// Compute capability major of Ampere.
@@ -61,6 +61,11 @@ pub(super) fn query(device: &CudaDevice) -> Result<DeviceCapabilities> {
 
         speculation: SpeculationCapability::default(),
     })
+}
+
+/// Platform kernel-tier readiness matrix derived from the device's architecture support table.
+pub(super) fn kernel_matrix(device: &CudaDevice) -> HardwareKernelMatrix {
+    device.kernel_matrix()
 }
 
 /// The device's identity as `/health` and inspection report it.

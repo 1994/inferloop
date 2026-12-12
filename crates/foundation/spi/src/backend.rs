@@ -189,6 +189,11 @@ pub trait BackendProvider {
     fn device_identity(&self) -> Option<infer_ir::DeviceIdentity> {
         None
     }
+    /// Kernel-tier readiness matrix for the active hardware, populated from each backend's own
+    /// capability table for diagnostics and cross-backend inspection. Opaque drivers return None.
+    fn kernel_matrix(&self) -> Option<infer_ir::HardwareKernelMatrix> {
+        None
+    }
     /// # Errors
     /// Returns an invalid-input or capacity error if the reservation size overflows or the state layout is unsupported.
     /// Cold compiled complete physical layout. Opaque compatibility drivers return None.

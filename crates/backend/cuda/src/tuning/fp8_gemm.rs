@@ -14,9 +14,10 @@ pub use crate::device::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
 use crate::resident::tensor_buffer as buffer;
 use crate::tuning::preparation::driver_build;
 use crate::tuning::resident_gemm::prompt_tile_rows;
-use crate::tuning::tiles::PROMPT_GEMM_TILE_ROWS;
-use crate::tuning::tiles::QUANT_GEMM_TILE;
-use crate::tuning::tiles::WIDE_PROMPT_GEMM_TILE_ROWS;
+use crate::tuning::tiles::{
+    COLUMN_TILES, QUANT_GEMM_TILE, ROW_TILES, derived_tile, feasible_column_tiles,
+    feasible_row_tiles,
+};
 use crate::{
     device::vendor_fp8::Gemm,
     device::{CudaDevice, device_error, vendor_fp8},
@@ -46,15 +47,11 @@ use std::{
 pub(crate) mod probe_inputs;
 
 const CONTRACT: &str = "fp8-channel-exact-v2:row-pad-pow2:maxabs/448:floor1e-12:clip448:e4m3-rne:mma-k128-f32:lt-scalar32f-scales1:fastaccum0:col-tn:raw*xs*ws:rn-ftz0:align256:workspace0:four-fixtures:exact-native-or-verified-lt-optin:search-ab-confirm-ba:tile-m128";
-const ROW_TILES: [usize; 3] = [
-    QUANT_GEMM_TILE[0],
-    PROMPT_GEMM_TILE_ROWS,
-    WIDE_PROMPT_GEMM_TILE_ROWS,
-];
-const COLUMN_TILES: [usize; 2] = [QUANT_GEMM_TILE[1], QUANT_GEMM_TILE[1] * 2];
-/// Each non-baseline tile can need AB and BA trials; native has one BA fallback.
-pub(crate) const fn search_trials() -> usize {
-    ROW_TILES.len() * COLUMN_TILES.len() * 2 - 1
+/// Each non-dominated native tile can need AB and BA trials; native has one BA fallback.
+pub(crate) const fn search_trials(shape: [usize; GEMM_RANK]) -> usize {
+    let native = feasible_row_tiles(shape[0]).len() * feasible_column_tiles(shape[1]).len();
+    let trials = (native * 2).saturating_sub(1);
+    if trials == 0 { 1 } else { trials }
 }
 const PERIOD: usize = 131;
 const STRIDE: usize = 17;
@@ -80,6 +77,10 @@ impl NativeConfig {
             tile_m: prompt_tile_rows(rows),
             tile_n: QUANT_GEMM_TILE[1],
         }
+    }
+    pub(crate) const fn derived(rows: usize, outputs: usize, multiprocessors: u32) -> Self {
+        let [tile_m, tile_n] = derived_tile(rows, outputs, multiprocessors);
+        Self { tile_m, tile_n }
     }
     fn valid(self) -> bool {
         ROW_TILES.contains(&self.tile_m) && COLUMN_TILES.contains(&self.tile_n)
@@ -196,13 +197,17 @@ pub const FAMILY: &str = "fp8_gemm";
 pub type Trial = search::Trial<Choice>;
 pub type Entry = Record<Key, Choice>;
 
-/// The native tiles searched for `rows`, in search order, without the baseline.
-fn native_candidates(rows: usize) -> impl Iterator<Item = Choice> {
+/// The non-dominated native tiles searched for `(rows, outputs)`, in search order, without the baseline.
+fn native_candidates(rows: usize, outputs: usize) -> impl Iterator<Item = Choice> {
     let baseline = Choice::baseline(rows);
-    ROW_TILES
-        .into_iter()
-        .flat_map(|tile_m| {
-            COLUMN_TILES.map(|tile_n| Choice::Native(NativeConfig { tile_m, tile_n }))
+    feasible_row_tiles(rows)
+        .iter()
+        .copied()
+        .flat_map(move |tile_m| {
+            feasible_column_tiles(outputs)
+                .iter()
+                .copied()
+                .map(move |tile_n| Choice::Native(NativeConfig { tile_m, tile_n }))
         })
         .filter(move |choice| *choice != baseline)
 }
@@ -227,7 +232,7 @@ impl Entry {
             .filter(|choice| matches!(choice, Choice::Lt(_)));
         let protocol = Protocol {
             baseline: Choice::baseline(key.m),
-            candidates: native_candidates(key.m).chain(library).collect(),
+            candidates: native_candidates(key.m, key.n).chain(library).collect(),
         };
         !key.kernel_fingerprint.is_empty()
             && key.contract == CONTRACT
@@ -729,8 +734,8 @@ fn candidates(
     vendor_candidates: bool,
 ) -> Option<Vec<Choice>> {
     let mut choices = Vec::new();
-    for tile_m in ROW_TILES {
-        for tile_n in COLUMN_TILES {
+    for &tile_m in feasible_row_tiles(shape[0]) {
+        for &tile_n in feasible_column_tiles(shape[1]) {
             choices.push(Choice::Native(NativeConfig { tile_m, tile_n }));
         }
     }
@@ -801,7 +806,7 @@ fn tune(
     session: &ResidentTuningSession,
 ) -> Result<Option<Entry>> {
     let shape = [key.m, key.n, key.k];
-    session.plan_projection(ProjectionKind::Fp8, shape, search_trials())?;
+    session.plan_projection(ProjectionKind::Fp8, shape, search_trials(shape))?;
     let _search = session.projection_search()?;
     if !permits(session, shape) {
         return Ok(None);
@@ -833,13 +838,18 @@ fn tune(
     ) else {
         return Ok(None);
     };
-    session.plan_projection(ProjectionKind::Fp8, shape, choices.len() * 2 - 1)?;
+    let candidate_list: Vec<Choice> = choices
+        .iter()
+        .copied()
+        .filter(|choice| *choice != baseline)
+        .collect();
+    if candidate_list.is_empty() {
+        return Ok(None);
+    }
+    session.plan_projection(ProjectionKind::Fp8, shape, (choices.len() * 2 - 1).max(1))?;
     let protocol = Protocol {
         baseline,
-        candidates: choices
-            .into_iter()
-            .filter(|choice| *choice != baseline)
-            .collect(),
+        candidates: candidate_list,
     };
     let Some(evidence) = search::run(
         &protocol,
@@ -920,7 +930,12 @@ fn resolve(
         selected
     } else {
         if !autotune {
-            return Ok(baseline);
+            let derived = Choice::Native(NativeConfig::derived(
+                shape[0],
+                shape[1],
+                device.profile()?.multiprocessors,
+            ));
+            return Ok(derived);
         }
         let Some(entry) = tune(device, support, weight, key.clone(), session)? else {
             return Ok(baseline);

@@ -75,8 +75,8 @@ impl Workspace {
         let fused = self.live_swiglu(graph, weights, widths)?;
         for projection in &projections {
             let trials = match projection.kind {
-                ProjectionKind::Fp4 => resident_gemm::search_trials(),
-                ProjectionKind::Fp8 => fp8_gemm::search_trials(),
+                ProjectionKind::Fp4 => resident_gemm::search_trials(projection.shape),
+                ProjectionKind::Fp8 => fp8_gemm::search_trials(projection.shape),
                 ProjectionKind::Fp4Lt
                 | ProjectionKind::Swiglu
                 | ProjectionKind::PoolDense { .. } => {

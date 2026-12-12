@@ -15,7 +15,7 @@ mod options;
 pub use options::{
     AgentOptions, BenchmarkOptions, CompareOptions, ImageDecoder, InspectModelOptions,
     InspectPackageOptions, ProfileOptions, ReplayOptions, RunOptions, ServeOptions,
-    TokenizeOptions, VerifyOptions,
+    TokenizeOptions, TuningOptions, VerifyOptions,
 };
 
 #[cfg(any(all(test, unix), cuda_backend))]
@@ -35,6 +35,7 @@ mod replay;
 mod measurement;
 
 mod models;
+mod tuning;
 
 #[cfg(native_backend)]
 pub use inference::run;
@@ -46,4 +47,5 @@ pub use models::{inspect_model, inspect_package, tokenize};
 pub use replay::replay;
 #[cfg(native_backend)]
 pub use server::serve;
+pub use tuning::tuning;
 pub use verification::verify;

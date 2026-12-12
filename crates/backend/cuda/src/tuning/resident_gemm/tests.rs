@@ -174,8 +174,16 @@ fn autotune_disabled_never_requests_measurement_but_keeps_valid_cached_choices()
     assert!(decision(Some(&table), &key, true).is_err());
     let expired = ResidentTuningSession::without_search_budget();
     let fresh = ResidentTuningSession::default();
-    expired.plan_projection(ProjectionKind::Fp4, [64, 67, 272], search_trials())?;
-    fresh.plan_projection(ProjectionKind::Fp4, [64, 67, 272], search_trials())?;
+    expired.plan_projection(
+        ProjectionKind::Fp4,
+        [64, 67, 272],
+        search_trials([64, 67, 272]),
+    )?;
+    fresh.plan_projection(
+        ProjectionKind::Fp4,
+        [64, 67, 272],
+        search_trials([64, 67, 272]),
+    )?;
     assert!(!expired.permits_search());
     assert!(fresh.permits_search());
     assert!(!expired.permits_norm_search());
@@ -276,7 +284,7 @@ fn complete_searches_cover_every_candidate_and_former_entries_keep_their_choice(
     // A complete search covers every candidate, measured or rejected, exactly once.
     let mut covering = complete.clone();
     covering.evidence.rejected = Some(
-        protocol(covering.key.m)
+        protocol(covering.key.m, covering.key.n)
             .candidates
             .into_iter()
             .filter(|config| *config != covering.evidence.selected)

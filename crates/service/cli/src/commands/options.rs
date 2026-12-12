@@ -197,3 +197,12 @@ pub struct TokenizeOptions {
     #[arg(long, default_value_t = false)]
     pub enable_thinking: bool,
 }
+#[derive(clap::Args)]
+pub struct TuningOptions {
+    /// Inspect an explicit tuning table file instead of the user cache path.
+    #[arg(long, value_name = "PATH", conflicts_with = "shipped")]
+    pub table: Option<PathBuf>,
+    /// Inspect the repository's shipped baseline tuning table instead of the local cache.
+    #[arg(long, default_value_t = false, conflicts_with = "table")]
+    pub shipped: bool,
+}

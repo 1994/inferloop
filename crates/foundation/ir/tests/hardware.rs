@@ -128,3 +128,31 @@ fn backend_formats_cover_containers_and_encodings() {
     assert!(!formats.supports_encoding(ExecutableEncoding::Nvfp4));
     assert!(formats.supports_format(CheckpointFormat::Safetensors));
 }
+
+#[test]
+fn hardware_kernel_matrix_round_trips_and_looks_up_tiers() {
+    let matrix = HardwareKernelMatrix {
+        architecture: "sm_90".into(),
+        tiers: vec![
+            KernelTierCapability {
+                tier: "fa4_bf16".into(),
+                status: KernelTierStatus::Active,
+            },
+            KernelTierCapability {
+                tier: "native_nvfp4".into(),
+                status: KernelTierStatus::Unsupported,
+            },
+        ],
+    };
+    assert_eq!(matrix.status("fa4_bf16"), Some(KernelTierStatus::Active));
+    assert_eq!(
+        matrix.status("native_nvfp4"),
+        Some(KernelTierStatus::Unsupported)
+    );
+    assert_eq!(matrix.status("unknown"), None);
+    let encoded = serde_json::to_vec(&matrix).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<HardwareKernelMatrix>(&encoded).unwrap(),
+        matrix
+    );
+}

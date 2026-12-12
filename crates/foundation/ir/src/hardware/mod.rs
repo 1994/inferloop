@@ -156,6 +156,48 @@ pub struct DeviceIdentity {
     pub memory_bytes: u64,
 }
 
+/// Readiness of one backend kernel tier on the active hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelTierStatus {
+    /// Native precompiled or hardware-accelerated kernel path is active.
+    Active,
+    /// Portable fallback path is used rather than a specialized artifact.
+    Fallback,
+    /// Not supported on this hardware or backend.
+    Unsupported,
+}
+
+/// Support status of one named backend kernel tier on the active device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KernelTierCapability {
+    pub tier: String,
+    pub status: KernelTierStatus,
+}
+
+/// Platform-level summary of which kernel tiers a backend activates on the current hardware.
+///
+/// Each backend populates its own tier names from its internal hardware capability table without
+/// leaking backend-private ISA details into shared runtime or service code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardwareKernelMatrix {
+    pub architecture: String,
+    pub tiers: Vec<KernelTierCapability>,
+}
+
+impl HardwareKernelMatrix {
+    /// Look up the reported status for `tier`, if declared by the backend.
+    #[must_use]
+    pub fn status(&self, tier: &str) -> Option<KernelTierStatus> {
+        self.tiers
+            .iter()
+            .find(|entry| entry.tier == tier)
+            .map(|entry| entry.status)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceCapabilities {

@@ -34,6 +34,7 @@ use crate::vision::footprint;
 use crate::vision::patch_width;
 use crate::vision::program::patch_embed_device_pixels;
 use crate::vision::program::patch_embed_device_positions;
+use infer_cuda_kernels::contract::target::HardwareSupport;
 use infer_model_input::MediaLimits;
 use infer_model_input::vision::position_taps;
 pub use kv_scales::load as load_kv_scales;
@@ -521,6 +522,7 @@ impl LoadedModel {
         // Query hardware once: the profile keys machine-local tuning artifacts and derives the
         // device budget policy, so no per-model or per-board table needs maintaining here.
         let profile = device.profile()?.clone();
+        log_hardware_support(&profile, device.target().hardware_support());
         if package.imported.model.backbone == BackboneKind::Encoder {
             return Self::open_encoder(device, profile, package, &options);
         }
@@ -1107,6 +1109,26 @@ impl LoadedModel {
 mod tests;
 
 /// Attach `options.draft_model` to `package` and verify with its block width.
+fn log_hardware_support(profile: &DeviceProfile, support: HardwareSupport) {
+    let kernels = support.kernels;
+    tracing::info!(
+        target: "infer::load",
+        device = %profile.name,
+        arch = %profile.architecture,
+        multiprocessors = profile.multiprocessors,
+        fatbins_sm75 = kernels.fatbins_sm75,
+        fatbins_sm80 = kernels.fatbins_sm80,
+        pdl_and_clusters = kernels.pdl_and_clusters,
+        fa4_bf16 = kernels.fa4_bf16,
+        fa4_f16 = kernels.fa4_f16,
+        oxide_simt = kernels.oxide_simt,
+        native_fp8 = kernels.native_fp8,
+        native_nvfp4 = kernels.native_nvfp4,
+        has_roofline_rates = support.tensor_rates.is_some(),
+        "CUDA hardware capability matrix"
+    );
+}
+
 fn attach_draft(package: &mut QuantizedPackage, options: &mut LoadOptions) -> Result<()> {
     let Some(draft) = &options.draft_model else {
         return Ok(());

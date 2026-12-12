@@ -3,8 +3,8 @@ use super::super::{CudaExecutor, PoolInspection};
 use crate::loading::LoadedVision;
 use infer_core::{Error, ProgramId, Result, StateId};
 use infer_ir::{
-    DeviceCapabilities, ExecutionProfileInspection, ExecutionProgram, KvCacheInspection, ModelIr,
-    PageGrowth, PrefillGeometry, TaskOutput,
+    DeviceCapabilities, ExecutionProfileInspection, ExecutionProgram, HardwareKernelMatrix,
+    KvCacheInspection, ModelIr, PageGrowth, PrefillGeometry, TaskOutput,
 };
 use infer_spi::ImagePreprocessing;
 use std::collections::BTreeMap;
@@ -24,6 +24,7 @@ pub(super) struct View {
     pub identity: String,
     pub capabilities: DeviceCapabilities,
     pub device: infer_ir::DeviceIdentity,
+    pub kernel_matrix: HardwareKernelMatrix,
     pub profile: ExecutionProfileInspection,
     pub free: Option<u64>,
     pub capacity: Option<u64>,
@@ -47,6 +48,7 @@ impl View {
             identity: executor.identity.clone(),
             capabilities: executor.capabilities.clone(),
             device: executor.device_identity()?,
+            kernel_matrix: executor.kernel_matrix(),
             profile: executor.execution_profile(),
             free: None,
             capacity: None,

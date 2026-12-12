@@ -16,6 +16,7 @@ use infer_cuda_kernels::ops::dense_matvec;
 use infer_cuda_kernels::runtime::DeviceCopy;
 use infer_cuda_kernels::runtime::{Allocation, DType, Device as Runtime, Element, Transfers};
 use infer_cuda_kernels::runtime::{Attribute, driver_version};
+use infer_ir::HardwareKernelMatrix;
 use serde::Serialize;
 use std::fmt::Display;
 use std::sync::{Arc, OnceLock};
@@ -262,6 +263,12 @@ impl CudaDevice {
     #[must_use]
     pub const fn target(&self) -> Arch {
         self.target
+    }
+
+    /// Platform kernel-tier readiness matrix derived from this device's architecture support table.
+    #[must_use]
+    pub fn kernel_matrix(&self) -> HardwareKernelMatrix {
+        self.target.kernel_matrix()
     }
 
     /// # Errors
