@@ -401,11 +401,13 @@ async fn an_explicit_output_budget_over_the_service_cap_is_a_parameter_error() {
     });
     let (status, body) = call(app, "/v1/chat/completions", Some(payload)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["param"], "max_completion_tokens", "{body}");
+    assert_eq!(body["error"]["code"], "invalid_value", "{body}");
     assert!(
         body["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("output cap"),
+            .contains("at most 3 tokens"),
         "{body}"
     );
     // The rejected request never consumed a request identity.
@@ -945,6 +947,12 @@ async fn chat_parameters_name_the_field_and_the_reason() {
             "at least 1",
         ),
         (
+            json!({"model":"1","messages":messages,"tool_choice":3}),
+            StatusCode::BAD_REQUEST,
+            "tool_choice",
+            "tool choice mode string",
+        ),
+        (
             json!({"model":"1","messages":messages,"mm_processor_kwargs":{"bogus":1}}),
             StatusCode::BAD_REQUEST,
             "mm_processor_kwargs.bogus",
@@ -969,6 +977,98 @@ async fn chat_parameters_name_the_field_and_the_reason() {
         .await;
     }
     assert_eq!(handle.inspect().await.unwrap().active_requests, 0);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn parameter_codes_distinguish_unknown_missing_and_invalid_values() {
+    let (handle, assets) = fixture();
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    let cases = [
+        (
+            json!({"model":"1","messages":messages,"bogus":true}),
+            "unknown_parameter",
+            "bogus",
+        ),
+        (
+            json!({"messages":messages}),
+            "missing_required_parameter",
+            "model",
+        ),
+        (
+            json!({"model":"1","messages":messages,"temperature":3.5}),
+            "invalid_value",
+            "temperature",
+        ),
+    ];
+    for (payload, code, param) in cases {
+        let (status, body) = call(app.clone(), "/v1/chat/completions", Some(payload.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}: {body}");
+        assert_eq!(body["error"]["code"], code, "{payload}: {body}");
+        assert_eq!(body["error"]["param"], param, "{payload}: {body}");
+    }
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn embeddings_reject_unknown_and_missing_fields() {
+    let (handle, assets) = fixture();
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
+    let (status, body) = call(
+        app.clone(),
+        "/v1/embeddings",
+        Some(json!({"model":"1","input":"hi","bogus":true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["param"], "bogus", "{body}");
+    assert_eq!(body["error"]["code"], "unknown_parameter", "{body}");
+
+    let (status, body) = call(
+        app.clone(),
+        "/v1/embeddings",
+        Some(json!({
+            "model":"1",
+            "messages":[{"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA","bogus":1}}
+            ]}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"]["param"], "messages[0].content[0].bogus",
+        "{body}"
+    );
+    assert_eq!(body["error"]["code"], "unknown_parameter", "{body}");
+
+    let (status, body) = call(
+        app.clone(),
+        "/v1/embeddings",
+        Some(json!({"model":"1","input":3})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["param"], "input", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("a string, a list of strings")),
+        "{body}"
+    );
+
+    let (status, body) = call(app, "/v1/embeddings", Some(json!({"model":"1"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["param"], "input", "{body}");
+    assert_eq!(
+        body["error"]["code"], "missing_required_parameter",
+        "{body}"
+    );
     handle.shutdown().await.unwrap();
 }
 

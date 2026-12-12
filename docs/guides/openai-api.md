@@ -272,7 +272,14 @@ reasoning 使用 `response.reasoning_text.delta` 与 `response.reasoning_text.do
 }
 ```
 
-请求参数被拒绝时，`param` 指出出错的线上字段（嵌套位置用 `messages[0].role`、`mm_processor_kwargs.bogus` 这样的路径），`message` 给出具体原因和接受的值。无法识别的参数也在 `param` 中点名，并在 `message` 中列出该请求接受的参数：
+请求参数被拒绝时，`param` 指出出错的线上字段（嵌套位置用 `messages[0].role`、`mm_processor_kwargs.bogus` 这样的路径），`message` 给出具体原因和接受的值，`code` 区分失败类别：
+
+| `code` | 含义 |
+|---|---|
+| `unknown_parameter` | 请求带有该接口不认识的字段；`message` 列出该请求接受的字段 |
+| `missing_required_parameter` | 必填字段缺失或为空 |
+| `invalid_value` | 字段存在但类型、范围或取值不合法；`message` 给出实际值与接受范围 |
+| `unsupported_feature` | 字段属于已知但本部署未实现的选项（501） |
 
 ```json
 {
@@ -280,12 +287,23 @@ reasoning 使用 `response.reasoning_text.delta` 与 `response.reasoning_text.do
     "message": "temperature must be a finite number between 0 and 2, got 3.5",
     "type": "invalid_request_error",
     "param": "temperature",
-    "code": "invalid_request"
+    "code": "invalid_value"
   }
 }
 ```
 
-`param` 为 `null` 表示失败不属于某个请求字段（例如模型不存在或 backend 失败）。
+```json
+{
+  "error": {
+    "message": "unknown field `bogus`, expected one of `model`, `messages`, ...",
+    "type": "invalid_request_error",
+    "param": "bogus",
+    "code": "unknown_parameter"
+  }
+}
+```
+
+所有 JSON 接口（`/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/v1/responses`、`/v1/decisions`）都会拒绝请求对象中不认识的字段（工具 schema 等协议规定的不透明 JSON 除外），不会静默忽略。`param` 为 `null` 表示失败不属于某个请求字段（例如模型不存在或 backend 失败），此时沿用原有的 `code`。
 
 schema 或输入错误返回 400，模型不存在 404，body 超限 413，容量不足 429，已知未实现选项 501，backend 失败 503，无效 Content-Type 保留 415。body 上限为 2 MiB。
 

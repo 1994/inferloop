@@ -10,7 +10,7 @@ mod tests;
 
 pub(super) use request::EmbeddingRequest;
 
-use super::error::ApiError;
+use super::error::{ApiError, RequestError};
 use super::execution::finish_reason;
 use super::{ApiResult, TextState};
 use crate::constants::{TEXT_STAGING_EXPANSION, TEXT_STAGING_OVERHEAD_BYTES};
@@ -194,17 +194,20 @@ async fn tokenize_chunk(state: &TextState, texts: Vec<String>) -> ApiResult<Vec<
         .cpu_pool()
         .run(budget, move |context| {
             let mut out = Vec::with_capacity(texts.len());
-            for text in &texts {
+            for (index, text) in texts.iter().enumerate() {
                 context.check()?;
                 let ids = assets.encode(text, true)?;
                 if ids.is_empty() {
-                    return Err(Error::invalid("embedding text encoded to zero tokens"));
+                    return Ok(Err(RequestError::new(
+                        format!("input[{index}]"),
+                        "text encoded to zero tokens",
+                    )));
                 }
                 out.push(ids);
             }
-            Ok(out)
+            Ok(Ok(out))
         })
-        .await?;
+        .await??;
     Ok(tokenized)
 }
 

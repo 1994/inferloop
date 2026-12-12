@@ -21,7 +21,7 @@ fn an_unknown_parameter_names_the_field_and_drops_the_adapter_boilerplate() {
         r#"{"model":"1","messages":[{"role":"user","content":"hi"}],"bogus":true}"#,
     ));
     assert_eq!(body["error"]["param"], "bogus");
-    assert_eq!(body["error"]["code"], "invalid_request");
+    assert_eq!(body["error"]["code"], "unknown_parameter");
     assert_eq!(body["error"]["type"], "invalid_request_error");
     let message = body["error"]["message"].as_str().expect("message is text");
     assert!(message.contains("unknown field `bogus`"), "{message}");
@@ -34,6 +34,7 @@ fn a_nested_parameter_failure_reports_its_body_path() {
         r#"{"model":"1","messages":[{"role":"user","content":"hi"}],"mm_processor_kwargs":{"bogus":1}}"#,
     ));
     assert_eq!(body["error"]["param"], "mm_processor_kwargs.bogus");
+    assert_eq!(body["error"]["code"], "unknown_parameter");
     assert!(
         body["error"]["message"]
             .as_str()
@@ -43,6 +44,7 @@ fn a_nested_parameter_failure_reports_its_body_path() {
 
     let body = envelope(rejection(r#"{"model":"1","messages":[{"role":3}]}"#));
     assert_eq!(body["error"]["param"], "messages[0].role");
+    assert_eq!(body["error"]["code"], "invalid_value");
     assert!(
         body["error"]["message"]
             .as_str()
@@ -60,6 +62,21 @@ fn a_syntax_error_keeps_its_reason_and_reports_no_parameter() {
         body["error"]["message"]
             .as_str()
             .is_some_and(|message| message.contains("EOF while parsing")),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_missing_field_reports_its_name_and_the_missing_code() {
+    let body = envelope(rejection(
+        r#"{"messages":[{"role":"user","content":"hi"}]}"#,
+    ));
+    assert_eq!(body["error"]["param"], "model");
+    assert_eq!(body["error"]["code"], "missing_required_parameter");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("missing field `model`")),
         "{body}"
     );
 }

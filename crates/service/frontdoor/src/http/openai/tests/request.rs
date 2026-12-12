@@ -1,7 +1,16 @@
+use super::super::error::{InvalidParameter, ParameterProblem, RequestError};
 use super::super::request::*;
 use infer_ir::Modality;
 use serde_json::Value;
 use serde_json::json;
+
+/// The parameter rejection a validation call must return.
+fn rejected(error: RequestError) -> InvalidParameter {
+    match error {
+        RequestError::Parameter(error) => error,
+        RequestError::Other(error) => panic!("expected a parameter error, got {error:?}"),
+    }
+}
 
 fn parse(value: Value) -> GenerationRequest {
     serde_json::from_value(value).expect("fixture request must deserialize")
@@ -111,8 +120,8 @@ fn malformed_tool_declarations_are_parameter_errors() {
         json!({"tools": weather_tool(), "tool_choice": "sometimes"}),
     ] {
         let request = chat(&json!([{"role": "user", "content": "x"}]), &extra);
-        let error = request.tool_policy(true).unwrap_err();
-        assert_eq!(error.code, infer_core::ErrorCode::InvalidInput, "{extra}");
+        let error = rejected(request.tool_policy(true).unwrap_err());
+        assert_eq!(error.problem, ParameterProblem::InvalidValue, "{extra}");
     }
     // A tool kind the service does not implement is reported as unsupported, not invalid.
     let other = chat(
@@ -120,8 +129,8 @@ fn malformed_tool_declarations_are_parameter_errors() {
         &json!({"tools": [{"type": "other", "function": {"name": "f"}}]}),
     );
     assert_eq!(
-        other.tool_policy(true).unwrap_err().code,
-        infer_core::ErrorCode::Unsupported
+        rejected(other.tool_policy(true).unwrap_err()).problem,
+        ParameterProblem::Unsupported
     );
 }
 
@@ -318,10 +327,9 @@ fn replayed_reasoning_content_reaches_the_reasoning_slot() {
         &json!([{"role":"user", "content":"hi", "reasoning_content":"why"}]),
         &json!({}),
     );
-    assert_eq!(
-        misplaced.chat_messages().unwrap_err().code,
-        infer_core::ErrorCode::InvalidInput
-    );
+    let error = rejected(misplaced.chat_messages().unwrap_err());
+    assert_eq!(error.problem, ParameterProblem::InvalidValue);
+    assert_eq!(error.param, "messages[0].reasoning_content");
 }
 
 #[test]
@@ -339,8 +347,8 @@ fn invalid_function_names_and_choices_are_parameter_errors() {
             &json!({"tools":[{"type":"function", "function":{"name":name}}]}),
         );
         assert_eq!(
-            request.tool_policy(true).unwrap_err().code,
-            infer_core::ErrorCode::InvalidInput
+            rejected(request.tool_policy(true).unwrap_err()).problem,
+            ParameterProblem::InvalidValue
         );
     }
     for choice in [
@@ -352,8 +360,8 @@ fn invalid_function_names_and_choices_are_parameter_errors() {
             &json!({"tools":weather_tool(), "tool_choice":choice}),
         );
         assert_eq!(
-            request.tool_policy(true).unwrap_err().code,
-            infer_core::ErrorCode::InvalidInput
+            rejected(request.tool_policy(true).unwrap_err()).problem,
+            ParameterProblem::InvalidValue
         );
     }
 }

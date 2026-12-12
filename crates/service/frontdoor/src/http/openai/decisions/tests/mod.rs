@@ -1,19 +1,24 @@
+use super::super::error::{InvalidParameter, ParameterProblem, RequestError};
 use super::request::{Answering, ChoiceValue, DecisionRequest, ReadPlan};
 use super::{answer, shared_prefix};
 use infer_core::ErrorCode;
 use serde_json::{Value, json};
 use std::path::Path;
+use std::result::Result as StdResult;
 
 fn parse(body: Value) -> DecisionRequest {
     serde_json::from_value(body).unwrap()
 }
 
-fn plan(body: Value) -> infer_core::Result<ReadPlan> {
+fn plan(body: Value) -> StdResult<ReadPlan, RequestError> {
     parse(body).plan()
 }
 
-fn error(body: Value) -> infer_core::Error {
-    plan(body).unwrap_err()
+fn rejected(body: Value) -> InvalidParameter {
+    match plan(body).unwrap_err() {
+        RequestError::Parameter(error) => error,
+        RequestError::Other(error) => panic!("expected a parameter error, got {error:?}"),
+    }
 }
 
 fn predicate() -> Value {
@@ -105,37 +110,90 @@ fn user_only_messages_read_as_plain_evidence() {
 #[test]
 fn malformed_requests_are_parameter_errors() {
     let base = |questions: Value| json!({"model": "m", "input": "x", "questions": questions});
-    for body in [
-        base(json!([])),
-        base(json!([{"type": "choice", "instructions": "", "choices": [{"value": "a"}]}])),
-        base(json!([{"type": "choice", "instructions": "", "choices": [
-            {"value": "a"}, {"value": "a"},
-        ]}])),
-        base(
-            json!([{"type": "score", "instructions": "", "levels": (0..11)
-            .map(|i| json!({"label": i.to_string()})).collect::<Vec<_>>()}]),
+    let cases = [
+        (base(json!([])), "questions", ParameterProblem::Missing),
+        (
+            base(json!([{"type": "choice", "instructions": "", "choices": [{"value": "a"}]}])),
+            "questions[0].choices",
+            ParameterProblem::InvalidValue,
+        ),
+        (
+            base(json!([{"type": "choice", "instructions": "", "choices": [
+                {"value": "a"}, {"value": "a"},
+            ]}])),
+            "questions[0].choices[1].value",
+            ParameterProblem::InvalidValue,
+        ),
+        (
+            base(
+                json!([{"type": "score", "instructions": "", "levels": (0..11)
+                .map(|i| json!({"label": i.to_string()})).collect::<Vec<_>>()}]),
+            ),
+            "questions[0].levels",
+            ParameterProblem::InvalidValue,
         ),
         // Wider than the label alphabet the backend reads.
-        base(
-            json!([{"type": "choice", "instructions": "", "choices": (0..27)
-            .map(|i| json!({"value": i.to_string()})).collect::<Vec<_>>()}]),
+        (
+            base(
+                json!([{"type": "choice", "instructions": "", "choices": (0..27)
+                .map(|i| json!({"value": i.to_string()})).collect::<Vec<_>>()}]),
+            ),
+            "questions[0].choices",
+            ParameterProblem::InvalidValue,
         ),
-        json!({"model": "m", "input": [
-            {"type": "function_call_output", "call_id": "missing", "output": "x"},
-        ], "questions": [predicate()]}),
-        json!({"model": "m", "input": [
-            {"role": "developer", "content": [{"type": "input_json", "data": {}}]},
-        ], "questions": [predicate()]}),
-        json!({"model": "m", "input": [
-            {"role": "user", "content": [{"type": "input_json", "data": [1]}]},
-        ], "questions": [predicate()]}),
-        json!({"model": "m", "input": [{"role": "user", "content": "x", "extra": 1}],
+        (
+            json!({"model": "m", "input": [
+                {"type": "function_call_output", "call_id": "missing", "output": "x"},
+            ], "questions": [predicate()]}),
+            "input[0].call_id",
+            ParameterProblem::InvalidValue,
+        ),
+        (
+            json!({"model": "m", "input": [{"role": "user"}], "questions": [predicate()]}),
+            "input[0].content",
+            ParameterProblem::Missing,
+        ),
+        (
+            json!({"model": "m", "input": [{"content": "x"}], "questions": [predicate()]}),
+            "input[0].type",
+            ParameterProblem::Missing,
+        ),
+        (
+            json!({"model": "m", "input": [
+                {"role": "developer", "content": [{"type": "input_json", "data": {}}]},
+            ], "questions": [predicate()]}),
+            "input[0].content[0].type",
+            ParameterProblem::InvalidValue,
+        ),
+        (
+            json!({"model": "m", "input": [
+                {"role": "user", "content": [{"type": "input_json", "data": [1]}]},
+            ], "questions": [predicate()]}),
+            "input[0].content[0].data",
+            ParameterProblem::InvalidValue,
+        ),
+        (
+            json!({"model": "m", "input": [{"role": "user", "content": "x", "extra": 1}],
             "questions": [predicate()]}),
-        json!({"model": "m", "input": 7, "questions": [predicate()]}),
-        json!({"model": "m", "input": "x", "questions": [predicate()],
+            "input[0].extra",
+            ParameterProblem::Unknown,
+        ),
+        (
+            json!({"model": "m", "input": 7, "questions": [predicate()]}),
+            "input",
+            ParameterProblem::InvalidValue,
+        ),
+        (
+            json!({"model": "m", "input": "x", "questions": [predicate()],
             "prompt_cache_options": {"ttl": "1h"}}),
-    ] {
-        assert_eq!(error(body).code, ErrorCode::InvalidInput);
+            "prompt_cache_options.ttl",
+            ParameterProblem::InvalidValue,
+        ),
+    ];
+    for (body, param, problem) in cases {
+        let error = rejected(body);
+        assert_eq!(error.param, param);
+        assert_eq!(error.problem, problem);
     }
     let unknown = serde_json::from_value::<DecisionRequest>(
         json!({"model": "m", "input": "x", "questions": [predicate()], "stream": true}),
@@ -152,20 +210,30 @@ fn json_input_respects_the_published_depth_bound() {
     let body = json!({"model": "m", "input": [
         {"role": "user", "content": [{"type": "input_json", "data": deep}]},
     ], "questions": [predicate()]});
-    assert_eq!(error(body).code, ErrorCode::InvalidInput);
+    let error = rejected(body);
+    assert_eq!(error.param, "input[0].content[0].data");
+    assert_eq!(error.problem, ParameterProblem::InvalidValue);
 }
 
 #[test]
 fn images_are_explicitly_unsupported_in_input_and_instructions() {
     let image = json!({"type": "input_image", "image_url": "https://example.com/a.png"});
-    for body in [
-        json!({"model": "m", "input": [{"role": "user", "content": [image]}],
+    for (body, param) in [
+        (
+            json!({"model": "m", "input": [{"role": "user", "content": [image]}],
             "questions": [predicate()]}),
-        json!({"model": "m", "input": "x", "questions": [
-            {"type": "predicate", "instructions": [{"type": "input_text", "text": "Same?"}, image]},
-        ]}),
+            "input[0].content[0].type",
+        ),
+        (
+            json!({"model": "m", "input": "x", "questions": [
+                {"type": "predicate", "instructions": [{"type": "input_text", "text": "Same?"}, image]},
+            ]}),
+            "questions[0].instructions[1].type",
+        ),
     ] {
-        assert_eq!(error(body).code, ErrorCode::Unsupported);
+        let error = rejected(body);
+        assert_eq!(error.param, param);
+        assert_eq!(error.problem, ParameterProblem::Unsupported);
     }
 }
 
@@ -250,4 +318,30 @@ fn the_shared_prefix_covers_the_evidence_only_when_questions_can_share_it() {
         shared_prefix(&assets, &plan(body("", 2)).unwrap()).unwrap(),
         None
     );
+}
+
+#[test]
+fn malformed_untagged_shapes_report_the_field_instead_of_a_variant_mismatch() {
+    let instructions = serde_json::from_value::<DecisionRequest>(json!({
+        "model": "m",
+        "input": "x",
+        "questions": [{"type": "predicate", "instructions": 3}]
+    }))
+    .err()
+    .expect("instructions must be a string or a list of parts")
+    .to_string();
+    assert!(
+        instructions.contains("a string or a list of content parts"),
+        "{instructions}"
+    );
+
+    let value = serde_json::from_value::<DecisionRequest>(json!({
+        "model": "m",
+        "input": "x",
+        "questions": [{"type": "choice", "instructions": "pick", "choices": [{"value": 3}]}]
+    }))
+    .err()
+    .expect("choice values are booleans or strings")
+    .to_string();
+    assert!(value.contains("a boolean or a string"), "{value}");
 }

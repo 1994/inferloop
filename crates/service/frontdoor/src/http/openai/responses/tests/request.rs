@@ -1,3 +1,4 @@
+use super::super::super::error::{InvalidParameter, ParameterProblem, RequestError};
 use super::super::super::request::OpaqueJson;
 use super::super::request::*;
 use infer_service_spi::ResponseStoreCapabilities;
@@ -12,6 +13,22 @@ fn prepared(value: Value) -> Prepared {
     parse(value)
         .prepare(StoreOptions::default(), None)
         .expect("fixture request must prepare")
+}
+
+/// Prepare a request that must be rejected and return the parameter error it named.
+fn rejected(value: Value) -> InvalidParameter {
+    rejected_with(value, StoreOptions::default())
+}
+
+fn rejected_with(value: Value, store: StoreOptions) -> InvalidParameter {
+    match parse(value)
+        .prepare(store, None)
+        .err()
+        .expect("fixture request must be rejected")
+    {
+        RequestError::Parameter(error) => error,
+        RequestError::Other(error) => panic!("expected a parameter error, got {}", error.message),
+    }
 }
 
 #[test]
@@ -160,34 +177,75 @@ fn function_output_must_answer_an_earlier_call() {
         ]
     }));
     let error = prepared.generation.chat_messages().unwrap_err();
+    let RequestError::Parameter(error) = error else {
+        panic!("expected a parameter error");
+    };
     assert!(error.message.contains("answer an earlier"));
+    assert_eq!(error.param, "messages[1].tool_call_id");
 }
 
 #[test]
 fn unsupported_current_options_are_refused() {
     let cases = [
-        json!({"model":"1","input":"hi","store":true}),
-        json!({"model":"1","input":"hi","previous_response_id":"resp_1"}),
-        json!({"model":"1","input":"hi","conversation":"conv_1"}),
-        json!({"model":"1","input":"hi","background":true}),
-        json!({"model":"1","input":"hi","include":["message.output_text.logprobs"]}),
-        json!({"model":"1","input":"hi","truncation":"auto"}),
-        json!({"model":"1","input":"hi","service_tier":"flex"}),
-        json!({"model":"1","input":"hi","text":{"format":{"type":"json_schema","name":"x","schema":{}}}}),
-        json!({"model":"1","input":"hi","text":{"verbosity":"high"}}),
-        json!({"model":"1","input":"hi","reasoning":{"summary":"auto"}}),
-        json!({"model":"1","input":"hi","tools":[{"type":"web_search"}]}),
-        json!({"model":"1","input":"hi","stream":true,"stream_options":{"include_obfuscation":true}}),
-        json!({"model":"1","input":"hi","top_logprobs":1}),
-        json!({"model":"1","input":"hi","max_tool_calls":1}),
-        json!({"model":"1","input":"hi","prompt":"p"}),
+        (json!({"model":"1","input":"hi","store":true}), "store"),
+        (
+            json!({"model":"1","input":"hi","previous_response_id":"resp_1"}),
+            "previous_response_id",
+        ),
+        (
+            json!({"model":"1","input":"hi","conversation":"conv_1"}),
+            "conversation",
+        ),
+        (
+            json!({"model":"1","input":"hi","background":true}),
+            "background",
+        ),
+        (
+            json!({"model":"1","input":"hi","include":["message.output_text.logprobs"]}),
+            "include",
+        ),
+        (
+            json!({"model":"1","input":"hi","truncation":"auto"}),
+            "truncation",
+        ),
+        (
+            json!({"model":"1","input":"hi","service_tier":"flex"}),
+            "service_tier",
+        ),
+        (
+            json!({"model":"1","input":"hi","text":{"format":{"type":"json_schema","name":"x","schema":{}}}}),
+            "text.format.type",
+        ),
+        (
+            json!({"model":"1","input":"hi","text":{"verbosity":"high"}}),
+            "text.verbosity",
+        ),
+        (
+            json!({"model":"1","input":"hi","reasoning":{"summary":"auto"}}),
+            "reasoning",
+        ),
+        (
+            json!({"model":"1","input":"hi","tools":[{"type":"web_search"}]}),
+            "tools[0].type",
+        ),
+        (
+            json!({"model":"1","input":"hi","stream":true,"stream_options":{"include_obfuscation":true}}),
+            "stream_options.include_obfuscation",
+        ),
+        (
+            json!({"model":"1","input":"hi","top_logprobs":1}),
+            "top_logprobs",
+        ),
+        (
+            json!({"model":"1","input":"hi","max_tool_calls":1}),
+            "max_tool_calls",
+        ),
+        (json!({"model":"1","input":"hi","prompt":"p"}), "prompt"),
     ];
-    for case in cases {
-        let error = parse(case.clone())
-            .prepare(StoreOptions::default(), None)
-            .err()
-            .unwrap();
-        assert_eq!(error.code, infer_core::ErrorCode::Unsupported, "{case}");
+    for (case, param) in cases {
+        let error = rejected(case.clone());
+        assert_eq!(error.problem, ParameterProblem::Unsupported, "{case}");
+        assert_eq!(error.param, param, "{case}");
     }
 }
 
@@ -212,20 +270,43 @@ fn null_optional_options_are_treated_as_absent() {
 
 #[test]
 fn malformed_input_items_are_parameter_errors() {
-    for case in [
-        json!({"model":"1"}),
-        json!({"model":"1","input":[]}),
-        json!({"model":"1","input":[{"role":"tool","content":"x"}]}),
-        json!({"model":"1","input":[{"role":"user","content":"x","unknown":true}]}),
-        json!({"model":"1","input":[{"type":"function_call","name":"f","arguments":"{}"}]}),
-        json!({"model":"1","input":[{"role":"user","content":"x"}],"metadata":{"a":1}}),
-        json!({"model":"1","input":"x","text":{"format":{"type":"unknown"}}}),
-    ] {
-        let error = parse(case.clone())
-            .prepare(StoreOptions::default(), None)
-            .err()
-            .unwrap();
-        assert_eq!(error.code, infer_core::ErrorCode::InvalidInput, "{case}");
+    let cases = [
+        (json!({"model":"1"}), "input", ParameterProblem::Missing),
+        (
+            json!({"model":"1","input":[]}),
+            "input",
+            ParameterProblem::Missing,
+        ),
+        (
+            json!({"model":"1","input":[{"role":"tool","content":"x"}]}),
+            "input[0].role",
+            ParameterProblem::InvalidValue,
+        ),
+        (
+            json!({"model":"1","input":[{"role":"user","content":"x","unknown":true}]}),
+            "input[0].unknown",
+            ParameterProblem::Unknown,
+        ),
+        (
+            json!({"model":"1","input":[{"type":"function_call","name":"f","arguments":"{}"}]}),
+            "input[0].call_id",
+            ParameterProblem::Missing,
+        ),
+        (
+            json!({"model":"1","input":[{"role":"user","content":"x"}],"metadata":{"a":1}}),
+            "metadata.a",
+            ParameterProblem::InvalidValue,
+        ),
+        (
+            json!({"model":"1","input":"x","text":{"format":{"type":"unknown"}}}),
+            "text.format.type",
+            ParameterProblem::InvalidValue,
+        ),
+    ];
+    for (case, param, problem) in cases {
+        let error = rejected(case.clone());
+        assert_eq!(error.param, param, "{case}");
+        assert_eq!(error.problem, problem, "{case}");
     }
 }
 
@@ -275,11 +356,9 @@ fn reasoning_effort_selects_thinking() {
         }));
         assert_eq!(prepared.generation.enable_thinking, thinking, "{effort}");
     }
-    let error = parse(json!({"model":"1","input":"hi","reasoning":{"effort":"extreme"}}))
-        .prepare(StoreOptions::default(), None)
-        .err()
-        .unwrap();
-    assert_eq!(error.code, infer_core::ErrorCode::InvalidInput);
+    let error = rejected(json!({"model":"1","input":"hi","reasoning":{"effort":"extreme"}}));
+    assert_eq!(error.param, "reasoning.effort");
+    assert_eq!(error.problem, ParameterProblem::InvalidValue);
 }
 
 fn installed() -> StoreOptions {
@@ -351,40 +430,44 @@ fn previous_response_id_combines_prior_input_and_output() {
 
 #[test]
 fn background_needs_store_and_rejects_streaming() {
-    let error = parse(json!({
-        "model":"1", "input":"hello", "background":true, "store":false
-    }))
-    .prepare(installed(), None)
-    .err()
-    .unwrap();
-    assert_eq!(error.code, infer_core::ErrorCode::InvalidInput);
+    let error = rejected_with(
+        json!({
+            "model":"1", "input":"hello", "background":true, "store":false
+        }),
+        installed(),
+    );
+    assert_eq!(error.param, "background");
+    assert_eq!(error.problem, ParameterProblem::InvalidValue);
 
-    let error = parse(json!({
-        "model":"1", "input":"hello", "background":true, "stream":true
-    }))
-    .prepare(installed(), None)
-    .err()
-    .unwrap();
-    assert_eq!(error.code, infer_core::ErrorCode::Unsupported);
+    let error = rejected_with(
+        json!({
+            "model":"1", "input":"hello", "background":true, "stream":true
+        }),
+        installed(),
+    );
+    assert_eq!(error.param, "background");
+    assert_eq!(error.problem, ParameterProblem::Unsupported);
 
-    let error = parse(json!({"model":"1", "input":"hello", "background":true}))
-        .prepare(StoreOptions::default(), None)
-        .err()
-        .unwrap();
-    assert_eq!(error.code, infer_core::ErrorCode::Unsupported);
+    let error = rejected(json!({"model":"1", "input":"hello", "background":true}));
+    assert_eq!(error.param, "background");
+    assert_eq!(error.problem, ParameterProblem::Unsupported);
 }
 
 #[test]
 fn stateful_options_without_a_store_stay_unsupported() {
-    for request in [
-        json!({"model":"1", "input":"hello", "store":true}),
-        json!({"model":"1", "input":"hello", "previous_response_id":"resp_1"}),
-        json!({"model":"1", "input":"hello", "background":true}),
+    for (request, param) in [
+        (json!({"model":"1", "input":"hello", "store":true}), "store"),
+        (
+            json!({"model":"1", "input":"hello", "previous_response_id":"resp_1"}),
+            "previous_response_id",
+        ),
+        (
+            json!({"model":"1", "input":"hello", "background":true}),
+            "background",
+        ),
     ] {
-        let error = parse(request)
-            .prepare(StoreOptions::default(), None)
-            .err()
-            .unwrap();
-        assert_eq!(error.code, infer_core::ErrorCode::Unsupported);
+        let error = rejected(request);
+        assert_eq!(error.param, param);
+        assert_eq!(error.problem, ParameterProblem::Unsupported);
     }
 }
