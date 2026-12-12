@@ -214,6 +214,30 @@ impl Projection for AotProjection {
         Err(not_compiled("gemm_fp8"))
     }
 
+    fn gemm_fp8_mma(
+        &self,
+        _recording: &Recording<'_>,
+        _plan: &GemmPlan,
+        _out: Buffer<'_, f32>,
+        _codes: (Buffer<'_, Fp8>, Buffer<'_, f32>),
+        _weight: WeightRef<'_>,
+        _block: Option<usize>,
+    ) -> Result<()> {
+        Err(not_compiled("gemm_fp8_mma"))
+    }
+
+    fn gemm_fp4_mma(
+        &self,
+        _recording: &Recording<'_>,
+        _plan: &GemmPlan,
+        _out: Buffer<'_, f32>,
+        _codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        _weight: WeightRef<'_>,
+        _inverse_scale: f32,
+    ) -> Result<()> {
+        Err(not_compiled("gemm_fp4_mma"))
+    }
+
     fn rows(
         &self,
         _recording: &Recording<'_>,

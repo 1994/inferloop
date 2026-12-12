@@ -259,6 +259,11 @@ fn fused_mlp_plan(
         .filter_map(|tensor| Some((tensor.id, tensor.elements().ok()?)))
         .collect();
     let mut plan = BTreeMap::new();
+    // A prompt pass lets the gate and up projections run as two tensor-core GEMMs instead of the
+    // fused scalar kernel; the down projection keeps its fused quantizer below.
+    if rows >= PREFILL_LANES {
+        return plan;
+    }
     for (&down, &(silu, multiply, gate_output, up_output)) in swiglu {
         let (Some(&gate), Some(&up)) = (producer.get(&gate_output), producer.get(&up_output))
         else {

@@ -8,6 +8,7 @@ use super::{MAX_REPS, MIN_REPS, REP_MS, TilingTable, WARMUP_MS};
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::constants::NVFP4_QUANT_CODES_TILE;
 use crate::constants::NVFP4_QUANT_SCALES_TILE;
+use crate::constants::PREFILL_LANES;
 use crate::device::vendor_fp8::nvfp4::ModelCache;
 use crate::kernel_source::identity;
 use crate::kernel_source::jit::JitOptions;
@@ -348,25 +349,36 @@ impl GemmConfig {
         let ProjectionWeight::Fp4(_, _, global) = weight else {
             return Err(device_error("resident tuning requires FP4 weights"));
         };
-        contract
-            .projection
-            .gemm_fp4(
+        let plan = GemmPlan {
+            main_loop: match self.main_loop {
+                MainLoop::Plain => GemmLoop::Plain,
+                MainLoop::Prefetch8 => GemmLoop::Prefetch,
+            },
+            rows: out.rows,
+            outputs: out.columns,
+            columns,
+            tile: self.tile(),
+        };
+        let inverse = 1.0 / (global * scale);
+        // Prompt rows decode both operands to BF16 and reduce on tensor cores; verify lanes and
+        // backends without the MMA kernel keep the scalar tiled path.
+        if out.rows >= PREFILL_LANES {
+            match contract.projection.gemm_fp4_mma(
                 scope,
-                &GemmPlan {
-                    main_loop: match self.main_loop {
-                        MainLoop::Plain => GemmLoop::Plain,
-                        MainLoop::Prefetch8 => GemmLoop::Prefetch,
-                    },
-                    rows: out.rows,
-                    outputs: out.columns,
-                    columns,
-                    tile: self.tile(),
-                },
+                &plan,
                 out.buffer,
                 q,
                 weight.weight_ref()?,
-                1.0 / (global * scale),
-            )
+                inverse,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.code == infer_core::ErrorCode::Unsupported => {}
+                Err(error) => return Err(device_launch(error)),
+            }
+        }
+        contract
+            .projection
+            .gemm_fp4(scope, &plan, out.buffer, q, weight.weight_ref()?, inverse)
             .map_err(device_launch)
     }
 }
