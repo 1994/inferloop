@@ -95,7 +95,7 @@ fn contiguous_staging_preserves_rows_after_arena_reuse() -> Result<()> {
         device.copy_host_slice(&mut target, &data)?;
         expected.insert(id, data);
     }
-    let mut staging = allocate_staging(&device, &nodes, &arena, (slots, LANES), None)?;
+    let mut staging = allocate_staging(&device, &nodes, &arena, (slots, LANES), (None, false))?;
     assert_eq!(staging.roots.len(), 4);
     assert_eq!(staging.entries.len(), slots * nodes.len());
     // A narrower graph over the low slots stages into the same rows instead of its own.
@@ -107,7 +107,7 @@ fn contiguous_staging_preserves_rows_after_arena_reuse() -> Result<()> {
         &nodes,
         &narrow_arena,
         (narrow_slots, LANES),
-        Some(&staging),
+        (Some(&staging), false),
     )?;
     drop(narrow_arena);
     let copy = device.tile().capture(|scope| {

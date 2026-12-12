@@ -2,6 +2,7 @@
 use super::program;
 use super::shaped::StateTensor;
 use super::slot_recurrent::{LANES, Staging, ValueDevice, covers, fused_block, value_split};
+use super::slot_replay::{self, ReplayRings};
 use super::{ActivationArena, buffers::buffer, capture::error};
 use super::{batch::States, program::ProgramWeights};
 use crate::constants::METADATA_FIELDS;
@@ -9,7 +10,7 @@ use crate::kernel_source::ops::pack_parameters;
 use crate::kernel_source::runtime::Allocation;
 use crate::{constants::F32_BYTES, device::CudaDevice};
 use infer_core::{Error, OpId, Result, TensorId};
-use infer_cuda_kernels::contract::{Kernels, PoolDeltaBuffers, PoolDeltaPlan, Recording};
+use infer_cuda_kernels::contract::{Buffer, Kernels, PoolDeltaBuffers, PoolDeltaPlan, Recording};
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
@@ -260,17 +261,14 @@ pub(super) fn prepare_parameters(
     Ok(result)
 }
 
-/// Record pooled delta verification while staging `(qkv, beta, alpha)` inline for commit.
-/// Returns `Ok(true)` only when both the verify kernel and inline staging were recorded.
-pub(super) fn record_batch_staged(
-    scope: &Recording<'_>,
+/// Operands of a pooled delta node: its plan, output rows and buffers, or `None` for another
+/// op or a node without prepacked parameters.
+fn pool_delta<'a>(
     node: &TensorNode,
-    arena: &ActivationArena,
-    batch: &VerifyBatch<'_>,
+    arena: &'a ActivationArena,
+    batch: &'a VerifyBatch<'_>,
     hardware: ValueDevice,
-    staging: &Staging,
-    node_index: usize,
-) -> Result<bool> {
+) -> Result<Option<(PoolDeltaPlan, Buffer<'a, f32>, PoolDeltaBuffers<'a>)>> {
     let TensorOp::Delta {
         key_heads,
         value_heads,
@@ -279,17 +277,10 @@ pub(super) fn record_batch_staged(
         value_order,
     } = node.op
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(parameters) = batch.parameters.get(&node.id) else {
-        return Ok(false);
-    };
-    let (Some(sq), Some(sb), Some(sa)) = (
-        staging.root(node_index, 0),
-        staging.root(node_index, 1),
-        staging.root(node_index, 2),
-    ) else {
-        return Ok(false);
+        return Ok(None);
     };
     let roots = batch
         .roots
@@ -301,7 +292,6 @@ pub(super) fn record_batch_staged(
     let lanes = batch.lanes;
     let slots = arena.lanes() / lanes;
     let split = value_split(hardware, value_heads, value_dim, slots).map_err(error)?;
-    let block = fused_block(value_dim, split);
     let index = arena.slot(node.outputs[0]).map_err(error)?;
     let output = arena
         .buffer(index)
@@ -312,31 +302,81 @@ pub(super) fn record_batch_staged(
             )
         })
         .map_err(error)?;
+    let plan = PoolDeltaPlan {
+        key_heads,
+        value_heads,
+        key_run: value_order.key_run(key_heads, value_heads),
+        dim: key_dim,
+        block: fused_block(value_dim, split),
+        slots,
+        lanes,
+        fields: METADATA_FIELDS,
+        fused: lanes == LANES,
+    };
+    let buffers = PoolDeltaBuffers {
+        state: state.buffer(),
+        qkv: arena.activation(node.inputs[0]).map_err(error)?,
+        beta: arena.activation(node.inputs[1]).map_err(error)?,
+        alpha: arena.activation(node.inputs[2]).map_err(error)?,
+        parameters: buffer(parameters)?,
+        metadata: buffer(batch.metadata)?,
+    };
+    Ok(Some((plan, output, buffers)))
+}
+
+/// Record pooled delta verification over the node's `ReplaySSM` ring. Returns `Ok(false)` for
+/// a node the rings do not cover.
+/// # Errors
+/// Rejects a covered node the kernels cannot replay and rejected launches.
+pub(super) fn record_batch_replay(
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    (arena, batch, hardware): (&ActivationArena, &VerifyBatch<'_>, ValueDevice),
+    rings: &ReplayRings,
+    node_index: usize,
+) -> Result<bool> {
+    let Some((plan, output, buffers)) = pool_delta(node, arena, batch, hardware)? else {
+        return Ok(false);
+    };
+    slot_replay::record_verify(
+        scope,
+        node_index,
+        (rings, batch.kernels),
+        &plan,
+        (output, buffers),
+    )?;
+    Ok(true)
+}
+
+/// Record pooled delta verification while staging `(qkv, beta, alpha)` inline for commit.
+/// Returns `Ok(true)` only when both the verify kernel and inline staging were recorded.
+pub(super) fn record_batch_staged(
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    arena: &ActivationArena,
+    batch: &VerifyBatch<'_>,
+    hardware: ValueDevice,
+    staging: &Staging,
+    node_index: usize,
+) -> Result<bool> {
+    let (Some(sq), Some(sb), Some(sa)) = (
+        staging.root(node_index, 0),
+        staging.root(node_index, 1),
+        staging.root(node_index, 2),
+    ) else {
+        return Ok(false);
+    };
+    let Some((plan, output, buffers)) = pool_delta(node, arena, batch, hardware)? else {
+        return Ok(false);
+    };
     batch
         .kernels
         .recurrent_pool
         .delta_verify_pool_staged(
             scope,
-            &PoolDeltaPlan {
-                key_heads,
-                value_heads,
-                key_run: value_order.key_run(key_heads, value_heads),
-                dim: key_dim,
-                block,
-                slots,
-                lanes,
-                fields: METADATA_FIELDS,
-                fused: lanes == LANES,
-            },
+            &plan,
             output,
-            PoolDeltaBuffers {
-                state: state.buffer(),
-                qkv: arena.activation(node.inputs[0]).map_err(error)?,
-                beta: arena.activation(node.inputs[1]).map_err(error)?,
-                alpha: arena.activation(node.inputs[2]).map_err(error)?,
-                parameters: buffer(parameters)?,
-                metadata: buffer(batch.metadata)?,
-            },
+            buffers,
             [buffer(sq)?, buffer(sb)?, buffer(sa)?],
         )
         .map_err(error)

@@ -12,7 +12,10 @@ use crate::contract::hyper_connection::{
     HyperConnectionOps, QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
     SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamShape,
 };
-use crate::contract::kernels::{ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBuffers, StateBuffer};
+use crate::contract::kernels::{
+    ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBuffers, REPLAY_CURSOR_FIELDS, ReplayBuffers,
+    StateBuffer,
+};
 use crate::contract::plan::PoolDeltaPlan;
 use crate::contract::recording::{Foreign, Recording};
 use infer_core::{Error, Result};
@@ -48,7 +51,7 @@ const MAX_ROW_THREADS: u32 = 1024;
 /// Vector lane width for `float4` elementwise hyper-connection kernels.
 const VEC4: usize = 4;
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 29] = [
+const ENTRIES: [&str; 33] = [
     "hc_scale_const",
     "hc_stream_broadcast",
     "hc_grouped_rms_norm",
@@ -71,6 +74,10 @@ const ENTRIES: [&str; 29] = [
     "gdn_conv_verify_lanes",
     "gdn_delta_verify_lanes_bf16",
     "gdn_delta_verify_lanes_f32",
+    "gdn_delta_verify_replay_bf16",
+    "gdn_delta_verify_replay_f32",
+    "gdn_replay_flush_bf16",
+    "gdn_replay_flush_f32",
     "dflash_select_walk",
     "qsa_update_kpool",
     "qsa_score_topk",
@@ -1308,6 +1315,175 @@ pub(in crate::aot) fn gdn_delta_verify_lanes(
                 Argument::I32(idx(plan.key_run)?),
                 Argument::I32(idx(plan.fields)?),
             ],
+            dependent: loaded.pdl,
+        },
+        vec![Arc::clone(function) as Owner],
+    )?;
+    Ok(true)
+}
+
+/// Check a replay ring against the pooled geometry it serves.
+fn replay_geometry(plan: &PoolDeltaPlan, replay: &ReplayBuffers<'_>) -> Result<()> {
+    let records = plan
+        .slots
+        .checked_mul(replay.capacity)
+        .ok_or_else(|| Error::invalid("gdn replay ring overflow"))?;
+    let values = records * plan.value_heads;
+    let fits = replay.capacity >= plan.lanes
+        && replay.u.len() == values * GDN_VERIFY_DIM
+        && replay.k.len() == records * plan.key_heads * GDN_VERIFY_DIM
+        && replay.g.len() == values
+        && replay.cursors.len() >= plan.slots * REPLAY_CURSOR_FIELDS;
+    if fits {
+        Ok(())
+    } else {
+        Err(Error::invalid("gdn replay ring geometry"))
+    }
+}
+
+/// Whether the hand-written GDN kernels cover `plan`.
+const fn gdn_supported(plan: &PoolDeltaPlan) -> bool {
+    plan.dim == GDN_VERIFY_DIM
+        && plan.slots != 0
+        && plan.lanes != 0
+        && plan.key_heads != 0
+        && plan.value_heads != 0
+        && plan.key_run != 0
+}
+
+/// Append a replay ring's operands in kernel argument order.
+fn push_replay_arguments(
+    recording: &Recording<'_>,
+    replay: &ReplayBuffers<'_>,
+    arguments: &mut Vec<Argument>,
+) -> Result<()> {
+    recording.retain(replay.u);
+    recording.retain(replay.k);
+    recording.retain(replay.g);
+    recording.retain(replay.cursors);
+    arguments.extend([
+        Argument::buffer(replay.u),
+        Argument::buffer(replay.k),
+        Argument::buffer(replay.g),
+        Argument::buffer(replay.cursors),
+        Argument::I32(idx(replay.capacity)?),
+    ]);
+    Ok(())
+}
+
+/// Record PDL `ReplaySSM` GDN verification (`dim == 128`): rebuild each slot's state from its
+/// checkpoint and committed records, verify read-only, and log every lane's record.
+pub(in crate::aot) fn gdn_delta_verify_replay(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &PoolDeltaPlan,
+    output: Buffer<'_, f32>,
+    buffers: &PoolDeltaBuffers<'_>,
+    replay: &ReplayBuffers<'_>,
+) -> Result<bool> {
+    if !gdn_supported(plan) {
+        return Ok(false);
+    }
+    replay_geometry(plan, replay)?;
+    let Some(loaded) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let (name, state_arg) = match buffers.state {
+        StateBuffer::Bf16(state) => {
+            recording.retain(state);
+            ("gdn_delta_verify_replay_bf16", Argument::buffer(state))
+        }
+        StateBuffer::F32(state) => {
+            recording.retain(state);
+            ("gdn_delta_verify_replay_f32", Argument::buffer(state))
+        }
+    };
+    let Some(function) = loaded.functions.get(name) else {
+        return Ok(false);
+    };
+    let blocks = u32::try_from(plan.slots * plan.value_heads * GDN_VERIFY_CHUNKS)
+        .map_err(|_| Error::invalid("gdn delta verify grid overflow"))?;
+    recording.retain(output);
+    recording.retain(buffers.qkv);
+    recording.retain(buffers.beta);
+    recording.retain(buffers.alpha);
+    recording.retain(buffers.parameters);
+    recording.retain(buffers.metadata);
+    let mut arguments = vec![
+        Argument::buffer(output),
+        state_arg,
+        Argument::buffer(buffers.qkv),
+        Argument::buffer(buffers.beta),
+        Argument::buffer(buffers.alpha),
+        Argument::buffer(buffers.parameters),
+        Argument::buffer(buffers.metadata),
+    ];
+    push_replay_arguments(recording, replay, &mut arguments)?;
+    arguments.extend([
+        Argument::I32(idx(plan.slots)?),
+        Argument::I32(idx(plan.lanes)?),
+        Argument::I32(idx(plan.key_heads)?),
+        Argument::I32(idx(plan.value_heads)?),
+        Argument::I32(idx(plan.key_run)?),
+        Argument::I32(idx(plan.fields)?),
+    ]);
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid: blocks,
+            threads: COMPACT_THREADS,
+            arguments,
+            dependent: loaded.pdl,
+        },
+        vec![Arc::clone(function) as Owner],
+    )?;
+    Ok(true)
+}
+
+/// Record the fold of every flagged slot's committed records into its GDN checkpoint.
+pub(in crate::aot) fn gdn_replay_flush(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &PoolDeltaPlan,
+    state: StateBuffer<'_>,
+    replay: &ReplayBuffers<'_>,
+) -> Result<bool> {
+    if !gdn_supported(plan) {
+        return Ok(false);
+    }
+    replay_geometry(plan, replay)?;
+    let Some(loaded) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let (name, state_arg) = match state {
+        StateBuffer::Bf16(state) => {
+            recording.retain(state);
+            ("gdn_replay_flush_bf16", Argument::buffer(state))
+        }
+        StateBuffer::F32(state) => {
+            recording.retain(state);
+            ("gdn_replay_flush_f32", Argument::buffer(state))
+        }
+    };
+    let Some(function) = loaded.functions.get(name) else {
+        return Ok(false);
+    };
+    let blocks = u32::try_from(plan.slots * plan.value_heads * GDN_VERIFY_CHUNKS)
+        .map_err(|_| Error::invalid("gdn replay flush grid overflow"))?;
+    let mut arguments = vec![state_arg];
+    push_replay_arguments(recording, replay, &mut arguments)?;
+    arguments.extend([
+        Argument::I32(idx(plan.slots)?),
+        Argument::I32(idx(plan.key_heads)?),
+        Argument::I32(idx(plan.value_heads)?),
+        Argument::I32(idx(plan.key_run)?),
+    ]);
+    recording.foreign(
+        Launch {
+            function: Arc::clone(function),
+            grid: blocks,
+            threads: COMPACT_THREADS,
+            arguments,
             dependent: loaded.pdl,
         },
         vec![Arc::clone(function) as Owner],

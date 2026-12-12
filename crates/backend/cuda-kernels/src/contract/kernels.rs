@@ -1382,6 +1382,25 @@ pub struct PoolDeltaBuffers<'a> {
     pub metadata: Buffer<'a, i32>,
 }
 
+/// Per-slot fields of a `ReplaySSM` cursor: ring start, committed records and flush flag.
+pub const REPLAY_CURSOR_FIELDS: usize = 3;
+
+/// `ReplaySSM` record ring of one delta node across the slot axis.
+///
+/// Each slot keeps `capacity` record positions after its checkpoint: the corrected write
+/// `u` (`[slots, capacity, value_heads, dim]`), the normalized key `k`
+/// (`[slots, capacity, key_heads, dim]`) and the decay `g` (`[slots, capacity, value_heads]`).
+/// `cursors` (`[slots, REPLAY_CURSOR_FIELDS]`) gives each slot's ring start, its committed
+/// record count, and whether the launch folds those records into the checkpoint.
+#[derive(Clone, Copy)]
+pub struct ReplayBuffers<'a> {
+    pub u: Buffer<'a, f32>,
+    pub k: Buffer<'a, f32>,
+    pub g: Buffer<'a, f32>,
+    pub cursors: Buffer<'a, i32>,
+    pub capacity: usize,
+}
+
 /// Fused and pool-wide speculative verification of the recurrence.
 pub trait RecurrentPool: Send + Sync {
     /// Read-only three-candidate convolution of one slot.
@@ -1468,6 +1487,39 @@ pub trait RecurrentPool: Send + Sync {
         staged: [Buffer<'_, f32>; DELTA_STAGED_INPUTS],
     ) -> Result<bool> {
         let _ = (recording, plan, output, buffers, staged);
+        Ok(false)
+    }
+
+    /// Pooled delta verification over a `ReplaySSM` ring: each slot's live state is its
+    /// checkpoint plus its committed records, flagged slots store that state back, and every
+    /// active lane appends its record after the committed ones. Returns `false` when the kernel
+    /// source or geometry has no replay kernel.
+    /// # Errors
+    /// Fails when the ring disagrees with the plan, or the launch is rejected.
+    fn delta_verify_pool_replay(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PoolDeltaPlan,
+        output: Buffer<'_, f32>,
+        buffers: PoolDeltaBuffers<'_>,
+        replay: ReplayBuffers<'_>,
+    ) -> Result<bool> {
+        let _ = (recording, plan, output, buffers, replay);
+        Ok(false)
+    }
+
+    /// Fold every flagged slot's committed `ReplaySSM` records into its checkpoint. Returns
+    /// `false` when the kernel source or geometry has no replay kernel.
+    /// # Errors
+    /// Fails when the ring disagrees with the plan, or the launch is rejected.
+    fn delta_replay_flush(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PoolDeltaPlan,
+        state: StateBuffer<'_>,
+        replay: ReplayBuffers<'_>,
+    ) -> Result<bool> {
+        let _ = (recording, plan, state, replay);
         Ok(false)
     }
 

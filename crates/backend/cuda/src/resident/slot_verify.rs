@@ -5,6 +5,7 @@ use super::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
 use super::slot_convolution;
 use super::slot_recurrent;
 use super::slot_recurrent::ValueDevice;
+use super::slot_replay::{self, ReplayLog, ReplayRings};
 use super::slot_rope;
 use super::slot_states;
 use super::token_readout;
@@ -102,26 +103,31 @@ struct VerifyRestores {
     checkpoint_restore: Vec<Vec<Graph>>,
 }
 
-/// Captured verification and commits retain all recurrent scratch and staged inputs.
+/// Captured verification and commits retain all recurrent scratch, staged inputs and the
+/// `ReplaySSM` rings of replayed delta nodes.
 struct RecurrentCapture {
     staging: slot_recurrent::Staging,
     parameters: slot_states::RecurrentParameters,
+    replay: Option<ReplayLog>,
 }
 impl RecurrentCapture {
+    /// Allocate commit inputs; a replaying graph also views or allocates the pool's rings, and
+    /// the pool-wide graph (`shared` is `None`) captures their settle graph over `roots`.
     fn new(
         builder: &BatchBuilder<'_>,
-        arena: &ActivationArena,
+        (arena, roots): (&ActivationArena, &States),
         (slots, verify): (usize, usize),
         fused: bool,
-        shared: Option<&slot_recurrent::Staging>,
+        shared: Option<&Self>,
     ) -> Result<Self> {
+        let replays = fused && slot_replay::replays(&builder.graph.nodes, verify);
         let staging = if fused {
             slot_recurrent::allocate_staging(
                 builder.device,
                 &builder.graph.nodes,
                 arena,
                 (slots, verify),
-                shared,
+                (shared.map(|full| &full.staging), replays),
             )?
         } else {
             slot_recurrent::Staging::new()
@@ -131,9 +137,33 @@ impl RecurrentCapture {
         } else {
             slot_states::RecurrentParameters::new()
         };
+        let replay = if replays {
+            let full = shared.and_then(|full| full.replay.as_ref());
+            let rings = ReplayRings::allocate(
+                builder.device,
+                &builder.graph.nodes,
+                (slots, verify),
+                full.map(|log| &log.rings),
+            )?;
+            let settle = if full.is_none() {
+                Some(slot_replay::capture_settle(
+                    builder.device,
+                    &builder.weights.kernels,
+                    &builder.graph.nodes,
+                    roots,
+                    &rings,
+                )?)
+            } else {
+                None
+            };
+            Some(ReplayLog::new(builder.device, rings, settle)?)
+        } else {
+            None
+        };
         Ok(Self {
             staging,
             parameters,
+            replay,
         })
     }
 }
@@ -347,13 +377,20 @@ impl BatchBuilder<'_> {
         node: &TensorNode,
         arena: &ActivationArena,
         (states, metadata): (&[States], &[Allocation<i32>]),
-        (staging, index, hardware, batch): (
-            &mut slot_recurrent::Staging,
-            usize,
-            ValueDevice,
-            &slot_states::VerifyBatch<'_>,
-        ),
+        (staging, rings, index): (&mut slot_recurrent::Staging, Option<&ReplayRings>, usize),
+        (hardware, batch): (ValueDevice, &slot_states::VerifyBatch<'_>),
     ) -> Result<()> {
+        if let Some(rings) = rings
+            && slot_states::record_batch_replay(
+                scope,
+                node,
+                (arena, batch, hardware),
+                rings,
+                index,
+            )?
+        {
+            return Ok(());
+        }
         if slot_convolution::record_staged(scope, node, arena, batch, self.weights, staging, index)?
             || slot_states::record_batch_staged(
                 scope, node, arena, batch, hardware, staging, index,
@@ -492,7 +529,11 @@ impl BatchBuilder<'_> {
         (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
         geometry: (usize, &[Allocation<i32>], &slot_states::VerifyBatch<'_>),
         arena: &mut ActivationArena,
-        (checkpoints, staging): (&mut [Vec<States>], &mut slot_recurrent::Staging),
+        (checkpoints, staging, rings): (
+            &mut [Vec<States>],
+            &mut slot_recurrent::Staging,
+            Option<&ReplayRings>,
+        ),
         profile: &mut Option<profile::SlotProfile>,
         logits_capture: LogitsCapture,
     ) -> Result<Graph> {
@@ -570,7 +611,8 @@ impl BatchBuilder<'_> {
                             node,
                             arena,
                             (lane_states, metadata),
-                            (staging, index, hardware, batch),
+                            (staging, rings, index),
+                            (hardware, batch),
                         )?;
                     }
                     Dispatch32::Row => self.record_verify_row_lanes(
@@ -632,16 +674,21 @@ impl BatchBuilder<'_> {
         (recurrent, checkpoints, has_checkpoints): (&RecurrentCapture, &[Vec<States>], bool),
         (slots, verify, fused): (usize, usize, bool),
     ) -> Result<VerifyRestores> {
+        let replay = recurrent.replay.is_some();
         let batched_commit = if fused
-            && CapturedCommit::supported(&self.graph.nodes, &recurrent.parameters, roots, slots)
-        {
+            && CapturedCommit::supported(
+                &self.graph.nodes,
+                &recurrent.parameters,
+                roots,
+                (slots, replay),
+            ) {
             Some(CapturedCommit::new(
                 self.device,
                 &self.weights.kernels,
                 &self.graph.nodes,
                 roots,
                 (&recurrent.staging, &recurrent.parameters, metadata_owner),
-                (slots, verify),
+                (slots, verify, replay),
             )?)
         } else {
             None
@@ -727,8 +774,9 @@ impl BatchBuilder<'_> {
         )?;
         let (metadata_owner, metadata) = batch::batched_metadata(self.device, lanes)?;
         let mut profile = profile::SlotProfile::from_env(self.device);
-        let shared = full.map(|graph| &graph.recurrent.staging);
-        let mut recurrent = RecurrentCapture::new(self, &arena, (slots, verify), fused, shared)?;
+        let shared = full.map(|graph| &graph.recurrent);
+        let mut recurrent =
+            RecurrentCapture::new(self, (&arena, roots), (slots, verify), fused, shared)?;
         let batch = slot_states::VerifyBatch {
             kernels: &self.weights.kernels,
             roots,
@@ -736,11 +784,13 @@ impl BatchBuilder<'_> {
             metadata: &metadata_owner,
             lanes: verify,
         };
+        // Field borrows: the rings stay shared while the staging is recorded into.
+        let rings = recurrent.replay.as_ref().map(|log| &log.rings);
         let graph = self.capture_slot_verify(
             (lane_states, lane_fp8),
             (verify, &metadata, &batch),
             &mut arena,
-            (&mut checkpoints, &mut recurrent.staging),
+            (&mut checkpoints, &mut recurrent.staging, rings),
             &mut profile,
             LogitsCapture::Include,
         )?;
@@ -759,7 +809,7 @@ impl BatchBuilder<'_> {
                 (lane_states, lane_fp8),
                 (verify, &metadata, &batch),
                 &mut arena,
-                (&mut checkpoints, &mut recurrent.staging),
+                (&mut checkpoints, &mut recurrent.staging, rings),
                 &mut profile,
                 LogitsCapture::Skip,
             )?)
@@ -846,6 +896,9 @@ impl SlotVerifyGraph {
         }
         self.metadata_staging
             .copy(device, &self.metadata_owner, &self.metadata_upload)?;
+        if let Some(replay) = self.recurrent.replay.as_mut() {
+            replay.begin_round(device, self.verify)?;
+        }
         let hidden_size = self.hidden.len() / total;
         let vocabulary = self.logits.len() / total;
         let mut sources = Vec::with_capacity(2 * total);
@@ -938,6 +991,11 @@ impl SlotVerifyGraph {
         if commits.is_empty() {
             return Ok(());
         }
+        if let Some(replay) = self.recurrent.replay.as_mut() {
+            for &(slot, accepted) in commits {
+                replay.cursors.commit(slot, accepted + 1)?;
+            }
+        }
         // Wide pools capture no per-slot commit graphs: every commit runs batched.
         let batched = commits.len() > 1 || self.restore.is_empty();
         if let Some(batch) = self.batched_commit.as_mut().filter(|_| batched) {
@@ -989,6 +1047,12 @@ impl SlotVerifyGraph {
         let slots = self.slots.min(source.slots);
         self.cursors[..slots].copy_from_slice(&source.cursors[..slots]);
         self.pending[..slots].copy_from_slice(&source.pending[..slots]);
+        if let (Some(target), Some(origin)) = (
+            self.recurrent.replay.as_mut(),
+            source.recurrent.replay.as_ref(),
+        ) {
+            target.cursors.sync_from(&origin.cursors);
+        }
     }
 
     /// Device draft features of every lane, valid after a replay; lane `slot * verify + i`
@@ -1043,7 +1107,30 @@ impl SlotVerifyGraph {
             .ok_or_else(|| Error::invalid("slot verify cursor"))?;
         *cursor = position;
         self.pending[slot] = 0;
+        if let Some(replay) = self.recurrent.replay.as_mut() {
+            replay.cursors.reset(slot);
+        }
         Ok(())
+    }
+
+    /// Records `slot` holds beyond its recurrent checkpoint; nonzero means readers outside
+    /// verification must [`Self::settle`] it first.
+    pub(super) fn replay_held(&self, slot: usize) -> usize {
+        self.recurrent
+            .replay
+            .as_ref()
+            .map_or(0, |replay| replay.cursors.held(slot))
+    }
+
+    /// Fold `slot`'s committed records (every slot's with `None`) into the recurrent
+    /// checkpoints on `device`'s stream.
+    /// # Errors
+    /// Rejects a narrow graph holding records and launch failures.
+    pub(super) fn settle(&mut self, device: &CudaDevice, slot: Option<usize>) -> Result<()> {
+        self.recurrent
+            .replay
+            .as_mut()
+            .map_or(Ok(()), |replay| replay.settle(device, slot))
     }
 }
 

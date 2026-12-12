@@ -58,8 +58,8 @@ pub use kernels::{
     LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS, LaneBuffers, LmHeadExactScratch, LmHeadIndexBuffers,
     LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, Mlp, Moe, Norm, NormBuffers,
     NormFp4Buffers, NormMaximumBuffers, PoolDeltaBuffers, PreparedDeltaBuffers, ProductBuffers,
-    Projection, Recurrent, RecurrentPool, Rope, RopeBuffers, RouteCompaction, Sampling,
-    SegmentInput, SegmentWeight, State, StateBuffer, WeightRef,
+    Projection, REPLAY_CURSOR_FIELDS, Recurrent, RecurrentPool, ReplayBuffers, Rope, RopeBuffers,
+    RouteCompaction, Sampling, SegmentInput, SegmentWeight, State, StateBuffer, WeightRef,
 };
 pub use plan::{
     BinaryOp, ConvKernel, DeltaKernel, DeltaStepPlan, DenseKernel, DenseRowsPlan, DownPlan,

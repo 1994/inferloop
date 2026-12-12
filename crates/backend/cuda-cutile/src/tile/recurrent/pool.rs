@@ -9,7 +9,7 @@ use infer_core::Result;
 use infer_cuda_kernels::contract::buffer::Buffer;
 use infer_cuda_kernels::contract::kernels::{
     CONV_HISTORY, DELTA_STAGED_INPUTS, FusedConvBuffers, FusedDeltaBuffers, LaneBuffers,
-    PoolDeltaBuffers, RecurrentPool,
+    PoolDeltaBuffers, RecurrentPool, ReplayBuffers, StateBuffer,
 };
 use infer_cuda_kernels::contract::plan::{DeltaStepPlan, PoolConvPlan, PoolDeltaPlan};
 use infer_cuda_kernels::contract::recording::Recording;
@@ -383,6 +383,34 @@ impl RecurrentPool for TileRecurrentPool {
             &buffers,
             Some(staged),
         )
+    }
+
+    fn delta_verify_pool_replay(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PoolDeltaPlan,
+        output: Buffer<'_, f32>,
+        buffers: PoolDeltaBuffers<'_>,
+        replay: ReplayBuffers<'_>,
+    ) -> Result<bool> {
+        hyper_connection::gdn_delta_verify_replay(
+            self.ordinal,
+            recording,
+            plan,
+            output,
+            &buffers,
+            &replay,
+        )
+    }
+
+    fn delta_replay_flush(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PoolDeltaPlan,
+        state: StateBuffer<'_>,
+        replay: ReplayBuffers<'_>,
+    ) -> Result<bool> {
+        hyper_connection::gdn_replay_flush(self.ordinal, recording, plan, state, &replay)
     }
 
     fn delta_commit_pool(

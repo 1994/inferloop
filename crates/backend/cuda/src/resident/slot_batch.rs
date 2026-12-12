@@ -10,6 +10,7 @@ use super::metadata;
 use super::nvfp4_gemm;
 use super::program;
 use super::slot_recurrent;
+use super::slot_replay;
 use super::slot_states;
 use super::slot_verify;
 use super::{
@@ -690,11 +691,17 @@ impl SlotPool {
         if !fused {
             return Ok(snapshots);
         }
+        let replay = slot_replay::replays(&graph.nodes, verify);
+        let rings = if replay {
+            slot_replay::ring_bytes(&graph.nodes, width, verify)?
+        } else {
+            0
+        };
         let mut elements = 0_u64;
         for node in graph
             .nodes
             .iter()
-            .filter(|node| slot_recurrent::covers(node))
+            .filter(|node| slot_recurrent::stages(node, replay))
         {
             for id in slot_recurrent::commit_inputs(node) {
                 let spec = graph
@@ -712,6 +719,7 @@ impl SlotPool {
             .and_then(|n| n.checked_mul(F32_BYTES as u64))
             .and_then(|n| n.checked_mul(width as u64))
             .and_then(|n| n.checked_add(snapshots))
+            .and_then(|n| n.checked_add(rings))
             .ok_or_else(|| Error::invalid("pooled rollback overflow"))
     }
 
@@ -1024,10 +1032,26 @@ impl SlotPool {
 
     #[cfg(test)]
     pub(crate) fn test_states(&self, slot: usize) -> (&States, &NarrowCaches) {
+        if self
+            .verify
+            .as_ref()
+            .is_some_and(|graph| graph.replay_held(slot) > 0)
+        {
+            tracing::error!(target: "infer::cuda", slot, "test_states before test_settle");
+        }
         if let Err(error) = self.drain_pending_commits() {
             tracing::error!(target: "infer::cuda", %error, "test_states commit drain failed");
         }
         (&self.states[slot], &self.fp8[slot])
+    }
+
+    /// Fold every slot's replay records so [`Self::test_states`] reads committed state.
+    #[cfg(test)]
+    pub(crate) fn test_settle(&mut self, device: &CudaDevice) -> Result<()> {
+        if let Some(graph) = self.verify.as_mut() {
+            graph.settle(device, None)?;
+        }
+        device.drain()
     }
 
     #[cfg(test)]
@@ -1660,6 +1684,16 @@ impl SlotPool {
             .map(|(states, _)| states)
     }
 
+    /// Fold `slot`'s `ReplaySSM` records into its recurrent checkpoints, so [`Self::export`]
+    /// and other readers outside verification see the committed state.
+    /// # Errors
+    /// Returns the driver error when the settle launch is rejected.
+    pub(crate) fn settle(&mut self, slot: usize, device: &CudaDevice) -> Result<()> {
+        self.verify
+            .as_mut()
+            .map_or(Ok(()), |graph| graph.settle(device, Some(slot)))
+    }
+
     fn export_with(
         &self,
         slot: usize,
@@ -1667,6 +1701,15 @@ impl SlotPool {
         with_kv: bool,
         device: &CudaDevice,
     ) -> Result<(States, NarrowCaches)> {
+        if self
+            .verify
+            .as_ref()
+            .is_some_and(|graph| graph.replay_held(slot) > 0)
+        {
+            return Err(Error::invariant(
+                "export of a slot with unsettled replay records",
+            ));
+        }
         self.wait_pending_commits(device)?;
         let exported = self.export_queued(slot, rows, with_kv, device);
         // A partial export has queued copies into tensors it is about to drop; settle them first.
