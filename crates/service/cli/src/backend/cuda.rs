@@ -168,7 +168,6 @@ fn preflight_and_report(
     );
     *automatic_fast = selection.num_speculative_tokens.is_none()
         && selection.attention_profile.is_none()
-        && summary.mtp_depth == 2
         && summary.attention_profile == super::CudaAttentionProfile::Bf16;
     report_environment(device.profile()?, budget, selection, memory_bytes, &summary);
     report_model(path, &summary);
@@ -481,16 +480,13 @@ fn preflight(
             available: budget,
         }));
     }
-    // The automatic BF16 attention profile is admitted only with its MTP depth: under a DFlash2
-    // draft it measured 441/512 on GSM8K against 474 for canonical attention.
-    let fast_supported = selection.draft_model.is_none()
-        && native_fp4
+    // vLLM serves the model-dtype attention kernel (FlashInfer/FA) for every prefill and never
+    // gates that choice on speculation, so the only admission gates left are the ones a backend
+    // can actually fail: a native FP4 target, declared FP8-KV scales and a supported geometry.
+    // DFlash2 under BF16 attention measured 441/512 on GSM8K against 474 canonical, which is the
+    // trade-off vLLM's default also carries; `--cuda-attention-profile canonical` opts out.
+    let fast_supported = native_fp4
         && package.kv_cache_dtype == Some(TensorDtype::F8E4m3)
-        && speculation::resolve(
-            super::SpeculativeTokens::Auto,
-            selection.max_num_batched_tokens,
-            &package,
-        ) == 2
         && infer_backend_cuda::AttentionProfile::supports_bf16_prefill(
             architecture,
             &package.graph,
