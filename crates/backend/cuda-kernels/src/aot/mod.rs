@@ -8,6 +8,8 @@ pub mod artifact;
 mod block_residual;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod core_module;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod draft;
 mod driver;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod encoder;
@@ -21,6 +23,8 @@ mod kernels;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod mlp;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod moe;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod norm;
 pub mod ops;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
@@ -31,6 +35,10 @@ mod rope;
 pub mod runtime;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod sampling;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod state;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod vision;
 
 pub use artifact::{Entry, Manifest};
 pub use driver::{Buffer, Device, Function, Graph, Module};

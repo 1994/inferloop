@@ -2,9 +2,19 @@
 //! remaining families report unsupported until migrated off `tile`.
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 use super::{
-    block_residual::FatbinBlockResidual, core_module::core_entries, encoder::FatbinEncoder,
-    hyper_connection::FatbinHyperConnection, mlp::FatbinMlp, norm::FatbinNorm, ple::FatbinPle,
-    rope::FatbinRope, sampling::FatbinSampling,
+    block_residual::FatbinBlockResidual,
+    core_module::core_entries,
+    draft::{FatbinDraft, preload as preload_draft},
+    encoder::FatbinEncoder,
+    hyper_connection::{FatbinHyperConnection, preload as preload_hyper},
+    mlp::FatbinMlp,
+    moe::{FatbinMoe, preload as preload_moe},
+    norm::FatbinNorm,
+    ple::FatbinPle,
+    rope::FatbinRope,
+    sampling::FatbinSampling,
+    state::FatbinState,
+    vision::{FatbinVision, preload as preload_vision},
 };
 use crate::contract::{
     Attention, BlockResidual, Draft, Encoder, HyperConnectionOps, Kernels, Mlp, Moe, Norm, PleOps,
@@ -35,11 +45,23 @@ impl PleOps for Unavailable {}
 #[must_use]
 pub fn kernels(ordinal: usize) -> Kernels {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    let _ = core_entries(ordinal);
+    {
+        let _ = core_entries(ordinal);
+        preload_vision(ordinal);
+        preload_draft(ordinal);
+        preload_moe(ordinal);
+        preload_hyper(ordinal);
+    }
     #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     let _ = ordinal;
     Kernels {
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        vision: Box::new(FatbinVision::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         vision: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        draft: Box::new(FatbinDraft::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         draft: Box::new(Unavailable),
         attention: Box::new(Unavailable),
         projection: Box::new(Unavailable),
@@ -55,9 +77,15 @@ pub fn kernels(ordinal: usize) -> Kernels {
         mlp: Box::new(FatbinMlp::new(ordinal)),
         #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         mlp: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        state: Box::new(FatbinState::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         state: Box::new(Unavailable),
         recurrent: Box::new(Unavailable),
         recurrent_pool: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        moe: Box::new(FatbinMoe::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         moe: Box::new(Unavailable),
         #[cfg(all(feature = "fatbin", target_os = "linux"))]
         sampling: Box::new(FatbinSampling::new(ordinal)),

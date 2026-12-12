@@ -109,6 +109,10 @@ fn load_module(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     Ok(Some(Arc::new(Entries { functions, pdl })))
 }
 
+pub(super) fn preload(ordinal: usize) {
+    let _ = entries(ordinal);
+}
+
 fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     static LOADED: OnceLock<Mutex<BTreeMap<usize, Option<Arc<Entries>>>>> = OnceLock::new();
     let cache = LOADED.get_or_init(Mutex::default);
@@ -1320,10 +1324,6 @@ pub(in crate::aot) fn gdn_delta_verify_lanes(
 }
 
 /// Record PDL warp-parallel greedy walk over the `DFlash2` candidate lattice.
-#[expect(
-    dead_code,
-    reason = "Used by Wave 2/3 Draft and RecurrentPool fatbin families"
-)]
 pub(in crate::aot) fn dflash_select_walk(
     ordinal: usize,
     recording: &Recording<'_>,

@@ -709,4 +709,350 @@ __global__ void core_mlp_down_nvfp4(
     }
 }
 
+// ---------------------------------------------------------------------------
+// State family (`unary`, `binary`, `copy`, `media_feature_rows`, `scale`, `split`, `zero`)
+// ---------------------------------------------------------------------------
+
+__global__ void core_unary(
+    float* __restrict__ out,
+    const float* __restrict__ x,
+    int len,
+    int op) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx >= len) {
+        return;
+    }
+    const float val = x[idx];
+    const float denom = 1.0f + expf(-val);
+    out[idx] = (op == 0) ? (val / denom) : (1.0f / denom);
+}
+
+__global__ void core_binary(
+    float* __restrict__ out,
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    int len,
+    int op) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx < len) {
+        out[idx] = (op == 0) ? (a[idx] + b[idx]) : (a[idx] * b[idx]);
+    }
+}
+
+__global__ void core_copy(float* __restrict__ out, const float* __restrict__ x, int len) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx < len) {
+        out[idx] = x[idx];
+    }
+}
+
+__global__ void core_media_feature_rows(
+    float* __restrict__ out,
+    const float* __restrict__ a,
+    const float* __restrict__ feature,
+    const int* __restrict__ metadata,
+    int rows,
+    int dim,
+    int fields) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    const int is_media = (metadata[static_cast<int64_t>(row) * fields + 3] == 1) ? 1 : 0;
+    const int64_t base = static_cast<int64_t>(row) * dim;
+    for (int col = static_cast<int>(threadIdx.x); col < dim; col += static_cast<int>(blockDim.x)) {
+        const float v = a[base + col];
+        out[base + col] = (is_media != 0) ? (v + feature[base + col]) : v;
+    }
+}
+
+__global__ void core_scale(
+    float* __restrict__ out,
+    const float* __restrict__ x,
+    const float* __restrict__ scalar,
+    int len) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx < len) {
+        out[idx] = x[idx] * scalar[0];
+    }
+}
+
+__global__ void core_split(
+    float* __restrict__ out,
+    const float* __restrict__ x,
+    int rows,
+    int stride,
+    int width,
+    int part) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    const int64_t dst_base = static_cast<int64_t>(row) * width;
+    const int64_t src_base = static_cast<int64_t>(row) * stride + static_cast<int64_t>(part) * width;
+    for (int col = static_cast<int>(threadIdx.x); col < width; col += static_cast<int>(blockDim.x)) {
+        out[dst_base + col] = x[src_base + col];
+    }
+}
+
+__global__ void core_zero(float* __restrict__ out, int len) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx < len) {
+        out[idx] = 0.0f;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MoE fallback kernels (`route`, `combine`, `dense_bf16`, `fp8`)
+// ---------------------------------------------------------------------------
+
+__global__ void core_moe_route(
+    float* __restrict__ out,
+    const float* __restrict__ scores,
+    int rows,
+    int experts,
+    int active,
+    int normalize) {
+    __shared__ float s_buf[WARPS_PER_BLOCK];
+    __shared__ int s_idx[WARPS_PER_BLOCK];
+
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    const float* row_scores = scores + static_cast<int64_t>(row) * experts;
+    float* row_out = out + static_cast<int64_t>(row) * (2 * active);
+
+    float local_max = -3.4e38f;
+    for (int col = static_cast<int>(threadIdx.x); col < experts; col += static_cast<int>(blockDim.x)) {
+        local_max = fmaxf(local_max, row_scores[col]);
+    }
+    const float row_max = block_max(local_max, s_buf);
+
+    float local_exp = 0.0f;
+    for (int col = static_cast<int>(threadIdx.x); col < experts; col += static_cast<int>(blockDim.x)) {
+        local_exp += expf(row_scores[col] - row_max);
+    }
+    const float total_exp = block_sum(local_exp, s_buf);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    float selected_sum = 0.0f;
+
+    for (int rank = 0; rank < active; ++rank) {
+        float best_val = -3.4e38f;
+        int best_id = 0x7fffffff;
+        for (int col = tid; col < experts; col += static_cast<int>(blockDim.x)) {
+            bool already = false;
+            for (int prev = 0; prev < rank; ++prev) {
+                if (static_cast<int>(row_out[prev]) == col) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) {
+                const float val = row_scores[col];
+                if (val > best_val || (val == best_val && col < best_id)) {
+                    best_val = val;
+                    best_id = col;
+                }
+            }
+        }
+#pragma unroll
+        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_val, offset);
+            const int oi = __shfl_xor_sync(0xffffffffu, best_id, offset);
+            if (ov > best_val || (ov == best_val && oi < best_id)) {
+                best_val = ov;
+                best_id = oi;
+            }
+        }
+        if (lane == 0) {
+            s_buf[warp] = best_val;
+            s_idx[warp] = best_id;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float wb = (lane < WARPS_PER_BLOCK) ? s_buf[lane] : -3.4e38f;
+            int wi = (lane < WARPS_PER_BLOCK) ? s_idx[lane] : 0x7fffffff;
+#pragma unroll
+            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, wb, offset);
+                const int oi = __shfl_xor_sync(0xffffffffu, wi, offset);
+                if (ov > wb || (ov == wb && oi < wi)) {
+                    wb = ov;
+                    wi = oi;
+                }
+            }
+            if (lane == 0) {
+                const float prob = expf(wb - row_max);
+                row_out[rank] = static_cast<float>(wi);
+                row_out[active + rank] = prob;
+                s_buf[0] = selected_sum + prob;
+            }
+        }
+        __syncthreads();
+        selected_sum = s_buf[0];
+    }
+
+    const float denom = (normalize != 0) ? selected_sum : total_exp;
+    for (int rank = tid; rank < active; rank += static_cast<int>(blockDim.x)) {
+        row_out[active + rank] = row_out[active + rank] / denom;
+    }
+}
+
+__global__ void core_moe_combine(
+    float* __restrict__ out,
+    const float* __restrict__ x,
+    const float* __restrict__ routes,
+    int rows,
+    int active,
+    int hidden) {
+    const int total = rows * hidden;
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const int row = idx / hidden;
+    const int col = idx % hidden;
+    const float* row_routes = routes + static_cast<int64_t>(row) * (2 * active);
+    float sum = 0.0f;
+    for (int a = 0; a < active; ++a) {
+        const float weight = row_routes[active + a];
+        const float val = x[(static_cast<int64_t>(row) * active + a) * hidden + col];
+        sum += val * weight;
+    }
+    out[idx] = sum;
+}
+
+__global__ void core_moe_expert_dense_bf16(
+    float* __restrict__ out,
+    const float* __restrict__ x,
+    const float* __restrict__ routes,
+    const uint16_t* __restrict__ weights,
+    int tokens,
+    int active,
+    int rows,
+    int input,
+    int routed_input) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    const int out_row = static_cast<int>(blockIdx.x) * WARPS_PER_BLOCK + warp;
+    const int act_idx = static_cast<int>(blockIdx.y);
+    if (act_idx >= tokens * active || out_row >= rows) {
+        return;
+    }
+    const int token = act_idx / active;
+    const int slot = act_idx % active;
+    const int chosen = static_cast<int>(routes[static_cast<int64_t>(token) * (2 * active) + slot]);
+    const int expert = (chosen < 0) ? 0 : chosen;
+    const int x_row = (routed_input != 0) ? act_idx : token;
+    const float* x_ptr = x + static_cast<int64_t>(x_row) * input;
+    const uint16_t* w_ptr =
+        weights + (static_cast<int64_t>(expert) * rows + out_row) * input;
+    float acc = 0.0f;
+    for (int col = lane; col < input; col += WARP_SIZE) {
+        acc += bf16_to_f32(w_ptr[col]) * x_ptr[col];
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        out[static_cast<int64_t>(act_idx) * rows + out_row] = acc;
+    }
+}
+
+__global__ void core_moe_expert_fp8(
+    float* __restrict__ out,
+    const float* __restrict__ x,
+    const float* __restrict__ routes,
+    const uint8_t* __restrict__ weights,
+    const float* __restrict__ scales,
+    int tokens,
+    int active,
+    int rows,
+    int input,
+    int routed_input,
+    int block_cols,
+    int quantized_inputs) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    const int out_row = static_cast<int>(blockIdx.x) * WARPS_PER_BLOCK + warp;
+    const int act_idx = static_cast<int>(blockIdx.y);
+    if (act_idx >= tokens * active || out_row >= rows) {
+        return;
+    }
+    const int token = act_idx / active;
+    const int slot = act_idx % active;
+    const int chosen = static_cast<int>(routes[static_cast<int64_t>(token) * (2 * active) + slot]);
+    const int expert = (chosen < 0) ? 0 : chosen;
+    const int x_row = (routed_input != 0) ? act_idx : token;
+    const float* x_ptr = x + static_cast<int64_t>(x_row) * input;
+    const uint8_t* w_ptr =
+        weights + (static_cast<int64_t>(expert) * rows + out_row) * input;
+
+    float total = 0.0f;
+    if (block_cols <= 0) {
+        float input_scale = 1.0f;
+        if (quantized_inputs != 0) {
+            float local_max = 0.0f;
+            for (int col = lane; col < input; col += WARP_SIZE) {
+                local_max = fmaxf(local_max, fabsf(x_ptr[col]));
+            }
+#pragma unroll
+            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, offset));
+            }
+            input_scale = fmaxf(local_max / 448.0f, 1.0e-12f);
+        }
+        float acc = 0.0f;
+        for (int col = lane; col < input; col += WARP_SIZE) {
+            float a = x_ptr[col];
+            if (quantized_inputs != 0) {
+                const float clamped = fminf(fmaxf(a / input_scale, -448.0f), 448.0f);
+                a = fp8_e4m3_to_f32(f32_to_fp8_e4m3(clamped));
+            }
+            acc += fp8_e4m3_to_f32(w_ptr[col]) * a;
+        }
+        acc = warp_sum(acc);
+        const float w_scale = scales[static_cast<int64_t>(expert) * rows + out_row];
+        total = acc * w_scale * input_scale;
+    } else {
+        const int blocks = input / block_cols;
+        const float* s_ptr =
+            scales + (static_cast<int64_t>(expert) * rows + out_row) * blocks;
+        for (int b = 0; b < blocks; ++b) {
+            const int start = b * block_cols;
+            const int end = start + block_cols;
+            float input_scale = 1.0f;
+            if (quantized_inputs != 0) {
+                float local_max = 0.0f;
+                for (int col = start + lane; col < end; col += WARP_SIZE) {
+                    local_max = fmaxf(local_max, fabsf(x_ptr[col]));
+                }
+#pragma unroll
+                for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, offset));
+                }
+                input_scale = fmaxf(local_max / 448.0f, 1.0e-12f);
+            }
+            float acc = 0.0f;
+            for (int col = start + lane; col < end; col += WARP_SIZE) {
+                float a = x_ptr[col];
+                if (quantized_inputs != 0) {
+                    const float clamped = fminf(fmaxf(a / input_scale, -448.0f), 448.0f);
+                    a = fp8_e4m3_to_f32(f32_to_fp8_e4m3(clamped));
+                }
+                acc += fp8_e4m3_to_f32(w_ptr[col]) * a;
+            }
+            acc = warp_sum(acc);
+            total += acc * s_ptr[b] * input_scale;
+        }
+    }
+    if (lane == 0) {
+        out[static_cast<int64_t>(act_idx) * rows + out_row] = total;
+    }
+}
+
 }  // extern "C"

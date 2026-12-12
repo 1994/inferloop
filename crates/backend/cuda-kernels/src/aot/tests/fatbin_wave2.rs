@@ -1,0 +1,830 @@
+use crate::aot::kernels;
+use crate::aot::runtime::{Allocation, Device, bf16, f8e4m3fn};
+use crate::contract::draft::{
+    DRAFT_ROW_TILE, DraftAddNorm, DraftAttention, DraftConv, DraftNorm, DraftProjection,
+    DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk,
+};
+use crate::contract::kernels::ExpertWeight;
+use crate::contract::plan::{
+    BinaryOp, ExpertPlan, MediaFeatureRowsPlan, RoutePlan, SplitPlan, UnaryOp,
+};
+use crate::contract::recording::Recording;
+use crate::contract::vision::{Gelu, Pack, VisionDense, VisionNorm, VisionRope};
+use infer_core::Result;
+
+const TOL: f32 = 1e-4;
+const COARSE_TOL: f32 = 5e-3;
+const EPS: f32 = 1e-5;
+
+fn idx_f32(index: usize) -> f32 {
+    f32::from(u16::try_from(index).expect("small test index"))
+}
+
+fn route_expert_idx(value: f32, experts: usize) -> usize {
+    (0..experts)
+        .find(|&expert| (idx_f32(expert) - value).abs() < 0.01)
+        .expect("valid routed expert index")
+}
+
+fn run_graph(device: &Device, record: impl FnOnce(&Recording<'_>) -> Result<()>) -> Result<()> {
+    let graph = device.capture(record)?;
+    device.submit(&graph)?;
+    device.synchronize()
+}
+
+fn assert_close(actual: &[f32], expected: &[f32], tol: f32, label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+    for (idx, (&got, &want)) in actual.iter().zip(expected.iter()).enumerate() {
+        let diff = (got - want).abs();
+        assert!(
+            diff <= tol,
+            "{label} mismatch at {idx}: got {got}, expected {want} (diff {diff} > {tol})"
+        );
+    }
+}
+
+fn fp8_e4m3_to_f32(raw: u8) -> f32 {
+    let sign = if (raw & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (raw >> 3) & 0x0f;
+    let mant = raw & 0x07;
+    if (raw & 0x7f) == 0x7f {
+        return sign * 448.0;
+    }
+    if exp == 0 {
+        return sign * f32::from(mant) * (1.0 / 512.0);
+    }
+    let bits =
+        ((u32::from(raw & 0x80)) << 24) | ((u32::from(exp) + 120) << 23) | (u32::from(mant) << 20);
+    f32::from_bits(bits)
+}
+
+fn rms_norm_ref(input: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
+    let mean_sq = input.iter().map(|val| val * val).sum::<f32>() / idx_f32(input.len());
+    let inv = 1.0 / (mean_sq + eps).sqrt();
+    input
+        .iter()
+        .zip(weight.iter())
+        .map(|(&val, &scale)| val * inv * scale)
+        .collect()
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_state_ops() {
+    const ROWS: usize = 3;
+    const DIM: usize = 8;
+    const FIELDS: usize = 5;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let state = &kernels(0).state;
+
+    let input: Vec<f32> = (0..ROWS * DIM)
+        .map(|i| idx_f32(i).mul_add(0.15, -1.5))
+        .collect();
+    let other: Vec<f32> = (0..ROWS * DIM)
+        .map(|i| idx_f32(i).mul_add(0.1, 0.25))
+        .collect();
+    let metadata = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+    let d_in = device.upload(input.clone()).expect("in");
+    let d_other = device.upload(other.clone()).expect("other");
+    let d_feat = device.upload(vec![2.5f32; ROWS * DIM]).expect("feat");
+    let d_meta = device.upload(metadata).expect("meta");
+    let d_scalar = device.upload(vec![2.5f32]).expect("scalar");
+    let d_out = device.zeros::<f32>(ROWS * DIM).expect("out");
+    let d_split_out = device.zeros::<f32>(ROWS * 4).expect("split_out");
+
+    run_graph(&device, |rec| {
+        state.unary(rec, UnaryOp::Silu, d_out.buffer(), d_in.buffer())
+    })
+    .expect("unary silu");
+    let silu_ref: Vec<f32> = input.iter().map(|&v| v / (1.0 + (-v).exp())).collect();
+    assert_close(&device.read(&d_out).expect("read"), &silu_ref, TOL, "silu");
+
+    run_graph(&device, |rec| {
+        state.binary(
+            rec,
+            BinaryOp::Multiply,
+            d_out.buffer(),
+            d_in.buffer(),
+            d_other.buffer(),
+        )
+    })
+    .expect("binary mul");
+    let mul_ref: Vec<f32> = input
+        .iter()
+        .zip(other.iter())
+        .map(|(&a, &b)| a * b)
+        .collect();
+    assert_close(&device.read(&d_out).expect("read"), &mul_ref, TOL, "mul");
+
+    run_graph(&device, |rec| {
+        state.media_feature_rows(
+            rec,
+            &MediaFeatureRowsPlan {
+                rows: ROWS,
+                dimension: DIM,
+                fields: FIELDS,
+            },
+            d_out.buffer(),
+            d_in.buffer(),
+            (d_feat.buffer(), d_meta.buffer()),
+        )
+    })
+    .expect("media_feature_rows");
+    let got_media = device.read(&d_out).expect("read media");
+    for row in 0..ROWS {
+        let delta = if row == 1 { 0.0 } else { 2.5 };
+        for col in 0..DIM {
+            let idx = row * DIM + col;
+            assert!((got_media[idx] - (input[idx] + delta)).abs() <= TOL);
+        }
+    }
+
+    run_graph(&device, |rec| {
+        state.scale(rec, d_out.buffer(), d_in.buffer(), d_scalar.buffer())?;
+        state.split(
+            rec,
+            &SplitPlan {
+                rows: ROWS,
+                stride: DIM,
+                width: 4,
+                part: 1,
+            },
+            d_split_out.buffer(),
+            d_out.buffer(),
+        )?;
+        state.clear(rec, d_out.buffer())
+    })
+    .expect("scale + split + clear");
+    let got_split = device.read(&d_split_out).expect("read split");
+    for row in 0..ROWS {
+        for col in 0..4 {
+            let expected = input[row * DIM + 4 + col] * 2.5;
+            assert!((got_split[row * 4 + col] - expected).abs() <= TOL);
+        }
+    }
+    assert_eq!(
+        device.read(&d_out).expect("read clear"),
+        vec![0.0f32; ROWS * DIM]
+    );
+}
+
+fn verify_vision_dense_and_gelu(device: &Device) {
+    const ROWS: usize = 2;
+    const COLS: usize = 20;
+    const OUTS: usize = 6;
+
+    let vision = &kernels(0).vision;
+    let x_host: Vec<f32> = (0..ROWS * COLS)
+        .map(|i| idx_f32(i).mul_add(0.05, -0.8))
+        .collect();
+    let w_host: Vec<bf16> = (0..OUTS * COLS)
+        .map(|i| bf16::from_f32((idx_f32(i) * 0.1).sin()))
+        .collect();
+    let b_host: Vec<bf16> = (0..OUTS)
+        .map(|i| bf16::from_f32(idx_f32(i) * 0.1))
+        .collect();
+
+    let d_x = device.upload(x_host.clone()).expect("x");
+    let d_w = device.upload(w_host.clone()).expect("w");
+    let d_b = device.upload(b_host.clone()).expect("b");
+    let d_dense_out = device.zeros::<f32>(ROWS * OUTS).expect("dense_out");
+
+    run_graph(device, |rec| {
+        vision.dense_bias(
+            rec,
+            VisionDense {
+                out: d_dense_out.buffer(),
+                input: d_x.buffer(),
+                weight: d_w.bf16_buffer(),
+                bias: d_b.bf16_buffer(),
+                columns: COLS,
+            },
+        )
+    })
+    .expect("dense_bias");
+    let mut dense_ref = vec![0.0f32; ROWS * OUTS];
+    for row in 0..ROWS {
+        for col in 0..OUTS {
+            let dot: f32 = (0..COLS)
+                .map(|k| x_host[row * COLS + k] * w_host[col * COLS + k].to_f32())
+                .sum();
+            dense_ref[row * OUTS + col] = dot + b_host[col].to_f32();
+        }
+    }
+    assert_close(
+        &device.read(&d_dense_out).expect("read dense"),
+        &dense_ref,
+        COARSE_TOL,
+        "vision_dense_bias",
+    );
+
+    let d_gelu = device.zeros::<f32>(ROWS * COLS).expect("gelu");
+    run_graph(device, |rec| {
+        vision.gelu(rec, Gelu::Tanh, COLS, d_gelu.buffer(), d_x.buffer())
+    })
+    .expect("gelu tanh");
+    let gelu_ref: Vec<f32> = x_host
+        .iter()
+        .map(|&v| {
+            let cubic = 0.044_715f32 * v * v * v;
+            0.5 * v * (1.0 + ((v + cubic) * 0.797_884_6f32).tanh())
+        })
+        .collect();
+    assert_close(
+        &device.read(&d_gelu).expect("read gelu"),
+        &gelu_ref,
+        TOL,
+        "vision_gelu_tanh",
+    );
+}
+
+fn verify_vision_layernorm_and_rope(device: &Device) {
+    const ROWS: usize = 2;
+    const TILE: usize = 32;
+    const LN_DIM: usize = 18;
+    const HALF: usize = 16;
+
+    let vision = &kernels(0).vision;
+    let mut ln_in = vec![0.0f32; ROWS * TILE];
+    for row in 0..ROWS {
+        for col in 0..LN_DIM {
+            ln_in[row * TILE + col] = idx_f32(row * LN_DIM + col).mul_add(0.1, -0.5);
+        }
+    }
+    let mut ln_w = vec![bf16::ZERO; TILE];
+    let mut ln_b = vec![bf16::ZERO; TILE];
+    for col in 0..LN_DIM {
+        ln_w[col] = bf16::from_f32(idx_f32(col).mul_add(0.02, 1.0));
+        ln_b[col] = bf16::from_f32(0.1);
+    }
+    let d_ln_in = device.upload(ln_in.clone()).expect("ln_in");
+    let d_ln_w = device.upload(ln_w.clone()).expect("ln_w");
+    let d_ln_b = device.upload(ln_b.clone()).expect("ln_b");
+    let d_ln_out = device.zeros::<f32>(ROWS * TILE).expect("ln_out");
+    run_graph(device, |rec| {
+        vision.layernorm(
+            rec,
+            VisionNorm {
+                out: d_ln_out.buffer(),
+                input: d_ln_in.buffer(),
+                weight: d_ln_w.bf16_buffer(),
+                bias: d_ln_b.bf16_buffer(),
+                dim: LN_DIM,
+                tile: TILE,
+                epsilon: EPS,
+            },
+        )
+    })
+    .expect("layernorm");
+    let got_ln = device.read(&d_ln_out).expect("read ln");
+    for row in 0..ROWS {
+        let slice = &ln_in[row * TILE..row * TILE + LN_DIM];
+        let mean = slice.iter().sum::<f32>() / idx_f32(LN_DIM);
+        let var = slice.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / idx_f32(LN_DIM);
+        let inv = 1.0 / (var + EPS).sqrt();
+        for col in 0..LN_DIM {
+            let want = ((slice[col] - mean) * inv).mul_add(ln_w[col].to_f32(), ln_b[col].to_f32());
+            assert!((got_ln[row * TILE + col] - want).abs() <= COARSE_TOL);
+        }
+        assert!((got_ln[row * TILE + TILE - 1]).abs() <= TOL);
+    }
+
+    let rope_in = vec![1.0f32; ROWS * 2 * HALF];
+    let cos_tbl = vec![0.0f32; ROWS * 2 * HALF];
+    let sin_tbl = vec![1.0f32; ROWS * 2 * HALF];
+    let d_rope_in = device.upload(rope_in).expect("rin");
+    let d_cos_tbl = device.upload(cos_tbl).expect("cos");
+    let d_sin_tbl = device.upload(sin_tbl).expect("sin");
+    let d_rope_out = device.zeros::<f32>(ROWS * 2 * HALF).expect("rout");
+    run_graph(device, |rec| {
+        vision.rope(
+            rec,
+            VisionRope {
+                out: d_rope_out.buffer(),
+                input: d_rope_in.buffer(),
+                cosines: d_cos_tbl.buffer(),
+                sines: d_sin_tbl.buffer(),
+                rows: ROWS,
+                half: HALF,
+                real_half: Some(4),
+            },
+        )
+    })
+    .expect("vision rope");
+    let got_rope = device.read(&d_rope_out).expect("read rope");
+    assert!((got_rope[0] + 1.0).abs() <= TOL);
+    assert!((got_rope[HALF] - 1.0).abs() <= TOL);
+    assert!((got_rope[4]).abs() <= TOL);
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_vision_ops() {
+    const COMPACT_W: usize = 96;
+    const WIDE_W: usize = 128;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let vision = &kernels(0).vision;
+    verify_vision_dense_and_gelu(&device);
+    verify_vision_layernorm_and_rope(&device);
+
+    let compact_in: Vec<f32> = (0..2 * COMPACT_W)
+        .map(|i| idx_f32(i % COMPACT_W) + 1.0)
+        .collect();
+    let d_cmp = device.upload(compact_in.clone()).expect("cmp");
+    let d_wide = device.zeros::<f32>(2 * WIDE_W).expect("wide");
+    let d_roundtrip = device.zeros::<f32>(2 * COMPACT_W).expect("rt");
+    run_graph(&device, |rec| {
+        vision.pack(rec, Pack::Wide, 2, d_wide.buffer(), d_cmp.buffer())?;
+        vision.pack(rec, Pack::Compact, 2, d_roundtrip.buffer(), d_wide.buffer())
+    })
+    .expect("pack wide/compact");
+    let got_wide = device.read(&d_wide).expect("read wide");
+    let got_roundtrip = device.read(&d_roundtrip).expect("read rt");
+    for row in 0..2 {
+        for col in 0..36 {
+            assert!(
+                (got_wide[row * WIDE_W + col] - compact_in[row * COMPACT_W + col]).abs() <= TOL
+            );
+            assert!(
+                (got_roundtrip[row * COMPACT_W + col] - compact_in[row * COMPACT_W + col]).abs()
+                    <= TOL
+            );
+        }
+        assert!((got_wide[row * WIDE_W + 40]).abs() <= TOL);
+        for col in 48..84 {
+            assert!(
+                (got_wide[row * WIDE_W + col + 16] - compact_in[row * COMPACT_W + col]).abs()
+                    <= TOL
+            );
+            assert!(
+                (got_roundtrip[row * COMPACT_W + col] - compact_in[row * COMPACT_W + col]).abs()
+                    <= TOL
+            );
+        }
+    }
+}
+
+fn verify_moe_fp8_block(
+    device: &Device,
+    d_x: &Allocation<f32>,
+    d_routes: &Allocation<f32>,
+    x_host: &[f32],
+    got_routes: &[f32],
+    plan: &ExpertPlan,
+) {
+    let moe = &kernels(0).moe;
+    let d_exp_out = device
+        .zeros::<f32>(2 * plan.active * plan.rows)
+        .expect("exp_out");
+    let fp8_w = vec![f8e4m3fn::from_bits(0x38); plan.experts * plan.rows * plan.input];
+    let fp8_s: Vec<f32> = (0..plan.experts * plan.rows * 2)
+        .map(|i| idx_f32(i).mul_add(0.1, 0.5))
+        .collect();
+    let d_fp8_w = device.upload(fp8_w).expect("fp8_w");
+    let d_fp8_s = device.upload(fp8_s.clone()).expect("fp8_s");
+    for quantized_inputs in [false, true] {
+        run_graph(device, |rec| {
+            moe.experts(
+                rec,
+                plan,
+                d_exp_out.buffer(),
+                d_x.buffer(),
+                d_routes.buffer(),
+                ExpertWeight::Fp8Block {
+                    weight: d_fp8_w.operand(),
+                    scales: d_fp8_s.buffer(),
+                    block_columns: 16,
+                    quantized_inputs,
+                },
+            )
+        })
+        .expect("moe fp8 block");
+        let got_fp8 = device.read(&d_exp_out).expect("read fp8");
+        for token in 0..2 {
+            for slot in 0..plan.active {
+                let exp = route_expert_idx(got_routes[token * 4 + slot], plan.experts);
+                let act_idx = token * plan.active + slot;
+                for out_r in 0..plan.rows {
+                    let mut ref_val = 0.0f32;
+                    let mut abs_bound = 0.0f32;
+                    for blk in 0..2 {
+                        let s = &x_host[act_idx * plan.input + blk * 16
+                            ..act_idx * plan.input + (blk + 1) * 16];
+                        let scale = fp8_s[(exp * plan.rows + out_r) * 2 + blk];
+                        let dot: f32 = s.iter().map(|&v| fp8_e4m3_to_f32(0x38) * v).sum();
+                        let blk_max = s.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                        let err = blk_max * scale * 1.28;
+                        abs_bound += err;
+                        ref_val = dot.mul_add(scale, ref_val);
+                    }
+                    let tol = if quantized_inputs {
+                        abs_bound.max(0.05)
+                    } else {
+                        TOL
+                    };
+                    let got = got_fp8[act_idx * plan.rows + out_r];
+                    assert!(
+                        (got - ref_val).abs() <= tol,
+                        "moe fp8 block (quant={quantized_inputs}) tok={token} slot={slot} row={out_r}: got {got}, ref {ref_val} (tol {tol})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_moe_ops() {
+    const TOKENS: usize = 2;
+    const EXPERTS: usize = 4;
+    const ACTIVE: usize = 2;
+    const ROWS: usize = 3;
+    const INPUT: usize = 32;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let moe = &kernels(0).moe;
+
+    let scores = vec![1.0, 2.0, 2.0, 0.5, 0.1, 0.2, 3.0, 1.5];
+    let d_scores = device.upload(scores).expect("scores");
+    let d_routes = device.zeros::<f32>(TOKENS * ACTIVE * 2).expect("routes");
+    run_graph(&device, |rec| {
+        moe.route(
+            rec,
+            &RoutePlan {
+                experts: EXPERTS,
+                active: ACTIVE,
+                normalize: true,
+            },
+            d_routes.buffer(),
+            d_scores.buffer(),
+        )
+    })
+    .expect("moe route");
+    let got_routes = device.read(&d_routes).expect("read routes");
+    assert!((got_routes[0] - 1.0).abs() <= TOL && (got_routes[1] - 2.0).abs() <= TOL);
+    assert!((got_routes[2] - 0.5).abs() <= TOL && (got_routes[3] - 0.5).abs() <= TOL);
+    assert!((got_routes[4] - 2.0).abs() <= TOL && (got_routes[5] - 3.0).abs() <= TOL);
+
+    let x_host: Vec<f32> = (0..TOKENS * ACTIVE * INPUT)
+        .map(|i| idx_f32(i).mul_add(0.02, -0.4))
+        .collect();
+    let w_bf16: Vec<bf16> = (0..EXPERTS * ROWS * INPUT)
+        .map(|i| bf16::from_f32((idx_f32(i % 29) * 0.1).sin()))
+        .collect();
+    let d_x = device.upload(x_host.clone()).expect("x");
+    let d_w_bf16 = device.upload(w_bf16.clone()).expect("w_bf16");
+    let d_exp_out = device
+        .zeros::<f32>(TOKENS * ACTIVE * ROWS)
+        .expect("exp_out");
+    let d_comb_out = device.zeros::<f32>(TOKENS * ROWS).expect("comb_out");
+    let plan = ExpertPlan {
+        experts: EXPERTS,
+        active: ACTIVE,
+        rows: ROWS,
+        input: INPUT,
+        routed_input: true,
+    };
+    run_graph(&device, |rec| {
+        moe.experts(
+            rec,
+            &plan,
+            d_exp_out.buffer(),
+            d_x.buffer(),
+            d_routes.buffer(),
+            ExpertWeight::Dense(d_w_bf16.bf16_buffer()),
+        )?;
+        moe.combine(
+            rec,
+            (ACTIVE, ROWS),
+            d_comb_out.buffer(),
+            d_exp_out.buffer(),
+            d_routes.buffer(),
+        )
+    })
+    .expect("moe dense + combine");
+    let got_comb = device.read(&d_comb_out).expect("read combine");
+    for token in 0..TOKENS {
+        for out_r in 0..ROWS {
+            let mut sum = 0.0f32;
+            for slot in 0..ACTIVE {
+                let exp = route_expert_idx(got_routes[token * 4 + slot], EXPERTS);
+                let wt = got_routes[token * 4 + ACTIVE + slot];
+                let act_idx = token * ACTIVE + slot;
+                let dot: f32 = (0..INPUT)
+                    .map(|col| {
+                        w_bf16[(exp * ROWS + out_r) * INPUT + col].to_f32()
+                            * x_host[act_idx * INPUT + col]
+                    })
+                    .sum();
+                sum = dot.mul_add(wt, sum);
+            }
+            assert!((got_comb[token * ROWS + out_r] - sum).abs() <= COARSE_TOL);
+        }
+    }
+
+    verify_moe_fp8_block(&device, &d_x, &d_routes, &x_host, &got_routes, &plan);
+}
+
+fn verify_draft_part1(device: &Device) {
+    const ROWS: usize = 4;
+    const COLS: usize = 16;
+    const OUTS: usize = 8;
+
+    let draft = &kernels(0).draft;
+    let x_host: Vec<f32> = (0..ROWS * COLS)
+        .map(|i| idx_f32(i).mul_add(0.03, -0.5))
+        .collect();
+    let res_host = vec![0.25f32; ROWS * COLS];
+    let norm_w = vec![1.0f32; COLS];
+    let w_fp8 = vec![f8e4m3fn::from_bits(0x38); OUTS * COLS];
+    let scales = vec![0.5f32; OUTS];
+
+    let d_x = device.upload(x_host.clone()).expect("x");
+    let d_res = device.upload(res_host.clone()).expect("res");
+    let d_nw = device.upload(norm_w.clone()).expect("nw");
+    let d_stream = device.zeros::<f32>(ROWS * COLS).expect("stream");
+    let d_norm_out = device.zeros::<f32>(ROWS * COLS).expect("norm_out");
+    let d_fp8 = device.upload(w_fp8).expect("fp8");
+    let d_scales = device.upload(scales).expect("scales");
+    let d_proj = device.zeros::<f32>(ROWS * OUTS).expect("proj");
+    let d_parts = device
+        .zeros::<f32>(2 * DRAFT_ROW_TILE * OUTS)
+        .expect("parts");
+
+    run_graph(device, |rec| {
+        draft.add_norm(
+            rec,
+            DraftAddNorm {
+                norm: DraftNorm {
+                    out: d_norm_out.buffer(),
+                    input: d_res.buffer(),
+                    weight: d_nw.buffer(),
+                    dim: COLS,
+                    tile: COLS,
+                    epsilon: EPS,
+                },
+                stream: d_stream.buffer(),
+                delta: d_x.buffer(),
+            },
+        )?;
+        draft.project_split(
+            rec,
+            DraftSplit {
+                projection: DraftProjection {
+                    out: d_proj.buffer(),
+                    input: d_x.buffer(),
+                    rows: ROWS,
+                    columns: COLS,
+                },
+                weight: d_fp8.operand(),
+                scales: d_scales.buffer(),
+                partials: d_parts.buffer(),
+                splits: 2,
+                k_tiles: 1,
+            },
+        )
+    })
+    .expect("draft add_norm + split");
+
+    let got_stream = device.read(&d_stream).expect("read stream");
+    let got_norm = device.read(&d_norm_out).expect("read norm");
+    let got_proj = device.read(&d_proj).expect("read proj");
+    for row in 0..ROWS {
+        let sum_slice: Vec<f32> = (0..COLS)
+            .map(|c| res_host[row * COLS + c] + x_host[row * COLS + c])
+            .collect();
+        assert_close(
+            &got_stream[row * COLS..(row + 1) * COLS],
+            &sum_slice,
+            TOL,
+            "add_norm_stream",
+        );
+        let n_ref = rms_norm_ref(&sum_slice, &norm_w, EPS);
+        assert_close(
+            &got_norm[row * COLS..(row + 1) * COLS],
+            &n_ref,
+            TOL,
+            "add_norm_out",
+        );
+        let dot: f32 = x_host[row * COLS..(row + 1) * COLS].iter().sum::<f32>() * 0.5;
+        for c in 0..OUTS {
+            assert!((got_proj[row * OUTS + c] - dot).abs() <= COARSE_TOL);
+        }
+    }
+}
+
+fn verify_draft_conv_rope(device: &Device) {
+    let draft = &kernels(0).draft;
+    let conv_in = vec![1.0f32, 2.0, 3.0, 4.0];
+    let d_cin = device.upload(conv_in).expect("cin");
+    let d_coeffs = device.upload(vec![0.5f32; 2 * 4]).expect("coeffs");
+    let d_cbase = device.upload(vec![1.0f32; 4 * 2]).expect("cbase");
+    let d_conv_out = device.zeros::<f32>(4).expect("conv_out");
+    let d_rpos = device.upload(vec![1i32]).expect("rpos");
+    let d_rfreq = device.upload(vec![0.5f32]).expect("rfreq");
+    let d_rope_out = device.zeros::<f32>(4).expect("rope_out");
+    run_graph(device, |rec| {
+        draft.conv(
+            rec,
+            DraftConv {
+                out: d_conv_out.buffer(),
+                input: d_cin.buffer(),
+                coefficients: d_coeffs.buffer(),
+                base: d_cbase.buffer(),
+                rows: 2,
+                hidden: 2,
+                tile: 2,
+                group_size: 2,
+                groups: 1,
+                block: 2,
+                side: 0,
+            },
+        )?;
+        draft.rope(
+            rec,
+            DraftRope {
+                out: d_rope_out.buffer(),
+                input: d_cin.buffer(),
+                frequencies: d_rfreq.buffer(),
+                positions: d_rpos.buffer(),
+                dim: 2,
+                heads: 2,
+            },
+        )
+    })
+    .expect("draft conv + rope");
+    assert_close(
+        &device.read(&d_conv_out).expect("conv_out"),
+        &[1.5, 3.0, 6.0, 9.0],
+        TOL,
+        "conv",
+    );
+    let (sine, cosine) = 0.5f32.sin_cos();
+    assert_close(
+        &device.read(&d_rope_out).expect("rope_out"),
+        &[
+            1.0f32.mul_add(cosine, -(2.0 * sine)),
+            2.0f32.mul_add(cosine, 1.0 * sine),
+            3.0f32.mul_add(cosine, -(4.0 * sine)),
+            4.0f32.mul_add(cosine, 3.0 * sine),
+        ],
+        TOL,
+        "draft_rope",
+    );
+}
+
+fn verify_draft_ring_and_attend(device: &Device) {
+    let draft = &kernels(0).draft;
+    let dim = 4;
+    let ring_rows = 4;
+    let ring_in = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0];
+    let d_ring_in = device.upload(ring_in).expect("ring_in");
+    let d_key_ring = device.zeros::<bf16>(ring_rows * dim).expect("key_ring");
+    let d_val_ring = device.zeros::<bf16>(ring_rows * dim).expect("val_ring");
+    let d_rings = device.upload(vec![0i32, 0]).expect("rings");
+    let d_pos = device.upload(vec![0i32, 1]).expect("pos");
+    let d_q = device.upload(vec![1.0f32; 2 * dim]).expect("q");
+    let d_attn_out = device.zeros::<f32>(2 * dim).expect("attn_out");
+    let d_bases = device.upload(vec![0i32]).expect("bases");
+    let d_slot_rings = device.upload(vec![0i32]).expect("slot_rings");
+
+    run_graph(device, |rec| {
+        draft.ring_store(
+            rec,
+            DraftRingStore {
+                ring: d_key_ring.bf16_buffer(),
+                input: d_ring_in.buffer(),
+                rings: d_rings.buffer(),
+                positions: d_pos.buffer(),
+                rows: 2,
+                heads: 1,
+                dim,
+                capacity: ring_rows,
+                ring_rows,
+            },
+        )?;
+        draft.ring_store(
+            rec,
+            DraftRingStore {
+                ring: d_val_ring.bf16_buffer(),
+                input: d_ring_in.buffer(),
+                rings: d_rings.buffer(),
+                positions: d_pos.buffer(),
+                rows: 2,
+                heads: 1,
+                dim,
+                capacity: ring_rows,
+                ring_rows,
+            },
+        )?;
+        draft.attend(
+            rec,
+            DraftAttention {
+                out: d_attn_out.buffer(),
+                queries: d_q.buffer(),
+                keys: d_key_ring.bf16_buffer(),
+                values: d_val_ring.bf16_buffer(),
+                bases: d_bases.buffer(),
+                rings: d_slot_rings.buffer(),
+                rows: 2,
+                kv_heads: 1,
+                group: 1,
+                dim,
+                capacity: ring_rows,
+                block: 2,
+                ring_rows,
+                window: 4,
+                causal: true,
+            },
+        )
+    })
+    .expect("draft ring_store + attend");
+
+    let got_attn = device.read(&d_attn_out).expect("read attn");
+    assert_close(&got_attn[0..4], &[1.0, 0.0, 0.0, 0.0], TOL, "causal_pos0");
+    let w1 = 1.0f32.exp();
+    let w0 = 0.5f32.exp();
+    let denom = w0 + w1;
+    assert_close(
+        &got_attn[4..8],
+        &[w0 / denom, 2.0 * w1 / denom, 0.0, 0.0],
+        COARSE_TOL,
+        "causal_pos1",
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_draft_ops() {
+    const SLOTS: usize = 1;
+    const BLOCK: usize = 3;
+    const RANK: usize = 4;
+    const TOP_K: usize = 2;
+    const VOCAB: usize = 6;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let draft = &kernels(0).draft;
+    verify_draft_part1(&device);
+    verify_draft_conv_rope(&device);
+    verify_draft_ring_and_attend(&device);
+
+    let rows = SLOTS * BLOCK;
+    let logits = vec![
+        0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, // row 0
+        0.0, 3.0, 2.0, 0.0, 0.0, 0.0, // row 1
+        0.0, 0.0, 1.0, 4.0, 0.0, 0.0, // row 2
+    ];
+    let d_logits = device.upload(logits).expect("logits");
+    let d_part_vals = device.zeros::<f32>(rows * 2 * TOP_K).expect("part_vals");
+    let d_part_ids = device.zeros::<i32>(rows * 2 * TOP_K).expect("part_ids");
+    let d_unary = device.zeros::<f32>(rows * TOP_K).expect("unary");
+    let d_cands = device.zeros::<i32>(rows * TOP_K).expect("cands");
+    let d_tokens = device.zeros::<i32>(SLOTS * BLOCK).expect("tokens");
+    let d_sel = device.upload(vec![1.0f32; rows * RANK]).expect("sel");
+    let d_pred = device
+        .upload(vec![bf16::from_f32(0.1); VOCAB * RANK])
+        .expect("pred");
+    let d_succ = device
+        .upload(vec![bf16::from_f32(0.1); VOCAB * RANK])
+        .expect("succ");
+    let d_anc = device.upload(vec![0i32; SLOTS]).expect("anc");
+
+    run_graph(&device, |rec| {
+        draft.top_candidates(
+            rec,
+            DraftTop {
+                partial_values: d_part_vals.buffer(),
+                partial_ids: d_part_ids.buffer(),
+                unary: d_unary.buffer(),
+                candidates: d_cands.buffer(),
+                logits: d_logits.buffer(),
+                rows,
+                vocabulary: VOCAB,
+                top_block: 4,
+                top_k: TOP_K,
+            },
+        )?;
+        draft.walk(
+            rec,
+            DraftWalk {
+                tokens: d_tokens.buffer(),
+                candidates: d_cands.buffer(),
+                unary: d_unary.buffer(),
+                selector: d_sel.buffer(),
+                predecessor: d_pred.bf16_buffer(),
+                successor: d_succ.bf16_buffer(),
+                anchors: d_anc.buffer(),
+                rows,
+                slots: SLOTS,
+                rank: RANK,
+                top_k: TOP_K,
+                block: BLOCK,
+            },
+        )
+    })
+    .expect("draft top + walk");
+    assert_eq!(device.read(&d_tokens).expect("read walk"), vec![0, 1, 3]);
+}

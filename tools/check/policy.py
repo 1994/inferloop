@@ -215,6 +215,7 @@ def check_exceptions():
                         ROOT / "crates/backend/cuda-kernels/src/aot/core_module.rs",
                         ROOT / "crates/backend/cuda-kernels/src/aot/encoder.rs",
                         ROOT / "crates/backend/cuda-kernels/src/aot/hyper_connection.rs",
+                        ROOT / "crates/backend/cuda-kernels/src/aot/moe/packed.rs",
                         # Contract buffers: the constructor holds the only obligation, so family
                         # methods are safe; the host makes buffers in one file, over tensors a
                         # resident program owns until its graphs are destroyed.
