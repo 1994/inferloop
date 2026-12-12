@@ -49,19 +49,31 @@ impl Variant {
     }
     pub const fn bytes(self) -> &'static [u8] {
         match self {
-            Self::Sm120 => include_bytes!("../../../kernels/fa4-attention/sm120/attention.so"),
-            Self::Hopper => include_bytes!("../../../kernels/fa4-attention/sm90a/attention.so"),
+            Self::Sm120 => {
+                include_bytes!("../../../../cuda-kernels/kernels/fa4-attention/sm120/attention.so")
+            }
+            Self::Hopper => {
+                include_bytes!("../../../../cuda-kernels/kernels/fa4-attention/sm90a/attention.so")
+            }
             Self::Sm100 => {
-                include_bytes!("../../../kernels/fa4-attention/sm100a-1cta/attention.so")
+                include_bytes!(
+                    "../../../../cuda-kernels/kernels/fa4-attention/sm100a-1cta/attention.so"
+                )
             }
             Self::Sm100Pair => {
-                include_bytes!("../../../kernels/fa4-attention/sm100a-2cta/attention.so")
+                include_bytes!(
+                    "../../../../cuda-kernels/kernels/fa4-attention/sm100a-2cta/attention.so"
+                )
             }
             Self::Sm103 => {
-                include_bytes!("../../../kernels/fa4-attention/sm103a-1cta/attention.so")
+                include_bytes!(
+                    "../../../../cuda-kernels/kernels/fa4-attention/sm103a-1cta/attention.so"
+                )
             }
             Self::Sm103Pair => {
-                include_bytes!("../../../kernels/fa4-attention/sm103a-2cta/attention.so")
+                include_bytes!(
+                    "../../../../cuda-kernels/kernels/fa4-attention/sm103a-2cta/attention.so"
+                )
             }
         }
     }

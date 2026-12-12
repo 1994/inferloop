@@ -30,10 +30,10 @@
 | 交付 | 适用 | 制品 | 校验 |
 |---|---|---|---|
 | 构建期编译（`build.rs`） | `dense-gemv`、`encoder-ops`、`expert-ops`、`grouped-int-dot`、`hyper-ops`、`inkling-ops`、`image-preprocess`、`simt-attention`、`shared-attention`、`vector-attention`、`vector-attention-combined` | 源码入库，Linux `tile` 构建时由 `nvcc --fatbin --compress-mode=size` 编入 `OUT_DIR` 并以 `include_bytes!` 嵌入（含主流 SM 原生 SASS cubin + PTX 兜底） | 确定性浮点参数；CI 用 CUDA 13.2 保证 cubin/PTX 9.2 向下兼容 |
-| 冻结内嵌（`kernels`） | `fa4-attention*`、`image-preprocess*` | PTX / AOT bundle 入库，编译时嵌入 | `kernels.py verify` 校验哈希、来源与便携 PTX ≤ 9.2 |
-| Sidecar（`sidecar`） | 需要 SASS 的设备，比如 sm_89 / 驱动 550 | cubin 是构建产物，不入库 | 最低工具链基线，加载时校验 manifest 与 digest |
+| 冻结内嵌（`kernels`） | `fa4-attention*`、`image-preprocess-portable` | PTX / AOT bundle 入库，编译时嵌入 | `kernels.py verify` 校验哈希、来源与便携 PTX ≤ 9.2 |
+| Sidecar（`sidecar`） | `pool_gemv_bf16` 及需要按架构独立加载的 AOT cubin | 源码位于 `kernels/`，cubin 是构建产物，不入库 | 最低工具链基线，加载时校验 manifest 与 digest |
 
-活跃手写 CUDA C++ 内核通过 `crates/backend/cuda-kernels/build.rs` 在构建期直接由本机/CI 的 `nvcc --fatbin --compress-mode=size` 编译为压缩多架构 fatbin（内含 `sm_75`～`sm_120` 原生 SASS cubin，零冷启动 JIT，并附带便携 PTX 作为未来架构兜底），不再签入 `.ptx` 产物，从而无需在清单中锁死单一 `nvcc` 版本；`FA4` 与便携 `image-preprocess-portable` 仍保留冻结内嵌制品。
+活跃手写 CUDA C++ 内核通过 `crates/backend/cuda-kernels/build.rs` 在构建期直接由本机/CI 的 `nvcc --fatbin --compress-mode=size` 编译为压缩多架构 fatbin（内含 `sm_75`～`sm_120` 原生 SASS cubin，零冷启动 JIT，并附带便携 PTX 作为未来架构兜底），不再签入 `.ptx` 产物，从而无需在清单中锁死单一 `nvcc` 版本；`FA4` 与 Volta/AOT 兜底 `image-preprocess-portable` 仍保留冻结内嵌制品。
 
 ## 清单与验收
 
@@ -43,7 +43,7 @@ make check-cuda-artifacts
 python3 tools/cuda/kernels.py verify --kernel fa4-attention-f32
 ```
 
-`tools/cuda/kernels.json` 登记 5 组冻结/便携制品的生成器、源文件、PTX、目标架构、符号和数值 profile。
+`tools/cuda/kernels.json` 登记 4 组冻结/便携制品的生成器、源文件、PTX、目标架构、符号和数值 profile。
 新增制品目录或 PTX 未登记会失败。源码和产物 SHA256 继续由原有 provenance/manifest
 持有，避免复制第二套哈希。
 

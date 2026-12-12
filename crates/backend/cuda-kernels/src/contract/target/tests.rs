@@ -36,17 +36,17 @@ fn parses_driver_names_and_rejects_anything_else() {
 
 #[test]
 fn image_program_selection_uses_compute_capability_and_driver() -> Result<()> {
-    for sm in [
-        "sm_70", "sm_75", "sm_80", "sm_89", "sm_90", "sm_100", "sm_130",
-    ] {
-        let arch = Arch::from_sm_name(sm).ok_or_else(|| infer_core::Error::invalid(sm))?;
-        assert_eq!(arch.image_kernel(13_040)?, Some(ImageKernel::Portable));
-    }
-    assert_eq!(Arch::Sm120.image_kernel(13_040)?, Some(ImageKernel::Sm120));
     assert_eq!(
-        Arch::Sm120.image_kernel(12_000)?,
+        Arch::Sm70.image_kernel(13_040)?,
         Some(ImageKernel::Portable)
     );
+    for sm in [
+        "sm_75", "sm_80", "sm_89", "sm_90", "sm_100", "sm_120", "sm_130",
+    ] {
+        let arch = Arch::from_sm_name(sm).ok_or_else(|| infer_core::Error::invalid(sm))?;
+        assert_eq!(arch.image_kernel(13_040)?, Some(ImageKernel::Fatbin));
+    }
+    assert_eq!(Arch::Sm120.image_kernel(12_000)?, Some(ImageKernel::Fatbin));
     assert!(Arch::Sm80.image_kernel(11_070).is_err());
     assert_eq!(Arch::from_sm(6, 9).image_kernel(13_040)?, None);
     Ok(())

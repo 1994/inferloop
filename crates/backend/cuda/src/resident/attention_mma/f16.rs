@@ -17,11 +17,15 @@ pub const PROFILE: &str = "fa4-f16-qkv:f32-acc:f16-output:gpu-seqlen-v1";
 pub const SCHEMA: &str = "fa4-f16:plain-f16-qkv:f32-acc:f16-output:sm120-fixed:v1";
 pub const ARCHITECTURE: &str = "sm_120";
 pub const VARIANT: &str = "sm120-f16";
-pub const PTX: &str = include_str!("../../../kernels/fa4-attention-f16/bridge.ptx");
-const BRIDGE_CU: &[u8] = include_bytes!("../../../kernels/fa4-attention-f16/bridge.cu");
-const MANIFEST: &[u8] = include_bytes!("../../../kernels/fa4-attention-f16/manifest.json");
-const PROVENANCE: &[u8] = include_bytes!("../../../kernels/fa4-attention-f16/provenance.json");
-pub const SO: &[u8] = include_bytes!("../../../kernels/fa4-attention-f16/sm120/attention.so");
+pub const PTX: &str = include_str!("../../../../cuda-kernels/kernels/fa4-attention-f16/bridge.ptx");
+const BRIDGE_CU: &[u8] =
+    include_bytes!("../../../../cuda-kernels/kernels/fa4-attention-f16/bridge.cu");
+const MANIFEST: &[u8] =
+    include_bytes!("../../../../cuda-kernels/kernels/fa4-attention-f16/manifest.json");
+const PROVENANCE: &[u8] =
+    include_bytes!("../../../../cuda-kernels/kernels/fa4-attention-f16/provenance.json");
+pub const SO: &[u8] =
+    include_bytes!("../../../../cuda-kernels/kernels/fa4-attention-f16/sm120/attention.so");
 
 /// Whether this exact architecture and geometry has a validated FP16 artifact.
 #[must_use]

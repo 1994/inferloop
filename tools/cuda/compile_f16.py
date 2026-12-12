@@ -1,6 +1,6 @@
 """Compile one pinned FA4 SM120 artifact with plain Float16 operands.
 
-Minimal adaptation of crates/backend/cuda/kernels/fa4-attention/compile.py:
+Minimal adaptation of crates/backend/cuda-kernels/kernels/fa4-attention/compile.py:
 the only semantic changes are the operand/output dtype (Float16 instead of
 BFloat16), the profile string, the host prefix, and extra PTX dtype checks.
 The upstream source, tile/tiling, SDK and architecture are unchanged.
