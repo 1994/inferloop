@@ -267,14 +267,15 @@ pub fn retained_bytes(
             .checked_mul(size_of::<f32>())
             .and_then(|bytes| bytes.checked_add(size_of::<Vec<f32>>()))
             .ok_or_else(|| Error::invalid("host readout width overflow"))?;
-        let logits_bytes = if has_lm_head && !matches!(readout, OutputReadout::Pooled(_)) {
-            model
-                .vocab_size
-                .checked_mul(size_of::<f32>())
-                .ok_or_else(|| Error::invalid("host readout logits overflow"))?
-        } else {
-            0
-        };
+        let logits_bytes =
+            if has_lm_head && !matches!(readout, OutputReadout::None | OutputReadout::Pooled(_)) {
+                model
+                    .vocab_size
+                    .checked_mul(size_of::<f32>())
+                    .ok_or_else(|| Error::invalid("host readout logits overflow"))?
+            } else {
+                0
+            };
         total = rows
             .checked_mul(row_bytes)
             .and_then(|bytes| bytes.checked_add(logits_bytes))

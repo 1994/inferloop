@@ -55,6 +55,8 @@ pub enum Workload {
     Generate {
         max_new_tokens: usize,
     },
+    /// Prefill the prompt and publish a reusable prefix snapshot without decoding or readout.
+    Extend,
     Embed {
         pooling: Pooling,
         dimensions: Option<usize>,
@@ -79,6 +81,7 @@ impl Workload {
     pub const fn head(&self) -> Option<Head> {
         Some(match self {
             Self::Generate { .. }
+            | Self::Extend
             | Self::Decision(DecisionSchema {
                 readout: DecisionReadout::LanguageModel,
                 ..
@@ -115,6 +118,7 @@ impl Workload {
     #[must_use]
     pub const fn final_readout(&self) -> OutputReadout {
         match self {
+            Self::Extend => OutputReadout::None,
             Self::Generate { .. }
             | Self::Decision(DecisionSchema {
                 readout: DecisionReadout::LanguageModel,

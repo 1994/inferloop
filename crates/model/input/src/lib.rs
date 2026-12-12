@@ -23,11 +23,13 @@ pub use generation::{GenerationDefaults, ResolvedGeneration, SamplingOverrides, 
 pub use image::{ImageProcessor, PreprocessedImage, RgbImage, SharedPreprocessedImage};
 pub use multimodal::{MediaLimits, MultimodalAssets};
 pub use prompt::{
-    ExpandedPrompt, MediaLayout, MediaSpan, PreparedAudio, PreparedPrompt, PromptAudio,
-    PromptImage, RawImage, SharedPreparedPrompt, VisualPlacement, expand_placeholders,
-    image_token_counts, media_layout, media_plan_layout, place_visual_embeddings, placeholders,
-    prepare, prepare_audio, prepare_image_geometry, prepare_preprocessed_video, prepare_shared,
-    prepare_video, require_encoder, require_tower, visual_tokens,
+    ExpandedPrompt, MediaLayout, MediaSpan, PreparedAudio, PreparedAudioSegment, PreparedPrompt,
+    PreparedSegmentedAudio, PromptAudio, PromptImage, RawImage, SegmentedAudio, SegmentedClip,
+    SharedPreparedPrompt, VisualPlacement, expand_placeholders, image_token_counts, media_layout,
+    media_plan_layout, place_visual_embeddings, placeholders, prepare, prepare_audio,
+    prepare_image_geometry, prepare_preprocessed_video, prepare_segmented_audio,
+    prepare_segmented_audio_prompt, prepare_shared, prepare_video, require_encoder, require_tower,
+    visual_tokens,
 };
 pub use text::{ChatMessage, ChatOptions, RawTextAssets, TextAssets, TextStreamDecoder};
 pub use tool::{

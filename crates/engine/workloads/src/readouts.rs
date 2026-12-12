@@ -159,7 +159,7 @@ impl WorkloadProvider for ProjectionWorkloads {
     }
     fn supports(&self, w: &Workload) -> bool {
         match w {
-            Workload::Generate { .. } => true,
+            Workload::Generate { .. } | Workload::Extend => true,
             Workload::Embed { .. } => self.weights.contains_key("embedding.weight"),
             Workload::Rerank { .. } => self.weights.contains_key("rank.weight"),
             Workload::Decision(schema) => {

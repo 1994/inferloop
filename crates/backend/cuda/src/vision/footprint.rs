@@ -280,7 +280,7 @@ pub fn footprint(encoder: &ModalityEncoder, media: &MediaPlan) -> Result<u64> {
             MediaPixels::EncodedImage(image) => {
                 peak = peak.max(image_preprocessing_bytes(image.transform(), encoder)?);
             }
-            MediaPixels::Patches(_) => {}
+            MediaPixels::Patches(_) | MediaPixels::Segments(_) => {}
         }
         let patches = item
             .grid

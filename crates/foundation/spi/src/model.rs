@@ -133,6 +133,20 @@ pub struct EncoderTower {
 }
 
 impl EncoderTower {
+    /// Mel frames one attention window spans: `window_chunks * stem.chunk_frames`.
+    ///
+    /// # Errors
+    /// Rejects zero window or chunk frame counts, or overflow.
+    pub fn window_frames(&self) -> Result<usize> {
+        if self.window_chunks == 0 || self.stem.chunk_frames == 0 {
+            return Err(Error::invalid("encoder window spans no frames"));
+        }
+        self.stem
+            .chunk_frames
+            .checked_mul(self.window_chunks)
+            .ok_or_else(|| Error::invalid("encoder window frames overflow"))
+    }
+
     /// Rows one attention window holds: `window_chunks` whole stem chunks.
     ///
     /// # Errors

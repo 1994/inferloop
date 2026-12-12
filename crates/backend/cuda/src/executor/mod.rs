@@ -139,6 +139,11 @@ const DFLASH_BREAKEVEN_MILLIS: u32 = 600;
 /// (`verify / decode - 1`, `0.40` tokens/step).
 const MTP_BREAKEVEN_MILLIS: u32 = 400;
 
+/// Readouts that retain no per-token hidden history (`Logits` and `None`).
+pub(super) const fn is_compact_readout(readout: OutputReadout) -> bool {
+    matches!(readout, OutputReadout::Logits | OutputReadout::None)
+}
+
 /// A sequence's `DFlash2` ring and the sampling state its acceptance needs.
 pub(super) struct DraftState {
     cursor: Cursor,

@@ -84,7 +84,7 @@ impl CudaExecutor {
         readout: OutputReadout,
     ) -> Result<()> {
         let capacity = self.slot_capacity();
-        if readout != OutputReadout::Logits
+        if !super::is_compact_readout(readout)
             || tokens > capacity
             || self
                 .draft_pooling()
@@ -150,7 +150,7 @@ impl CudaExecutor {
     fn pool_demand(&self, state: StateId, tokens: usize) -> PoolDemand {
         let live = match (self.states.len(), self.states.values().next()) {
             (0, _) => LiveStates::Empty,
-            (1, Some(solo)) if solo.readout == OutputReadout::Logits && solo.media.is_none() => {
+            (1, Some(solo)) if super::is_compact_readout(solo.readout) && solo.media.is_none() => {
                 LiveStates::Solo {
                     capacity: solo.capacity,
                 }

@@ -75,3 +75,25 @@ fn poisoned_shells_and_other_readouts_are_skipped() {
         Some(1)
     );
 }
+
+#[test]
+fn compact_readouts_reuse_each_others_shells_while_full_stays_isolated() {
+    let logits = shell(512, GIB);
+    let mut none = shell(512, GIB);
+    none.readout = OutputReadout::None;
+    let mut full = shell(512, GIB);
+    full.readout = OutputReadout::Full;
+    assert_eq!(
+        select_shell([logits], 100, OutputReadout::None, GIB),
+        Some(0)
+    );
+    assert_eq!(
+        select_shell([none], 100, OutputReadout::Logits, GIB),
+        Some(0)
+    );
+    assert_eq!(
+        select_shell([logits, none], 100, OutputReadout::Full, GIB),
+        None
+    );
+    assert_eq!(select_shell([full], 100, OutputReadout::None, GIB), None);
+}

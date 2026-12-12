@@ -19,6 +19,7 @@ impl WorkloadProvider for NativeWorkloads {
         matches!(
             workload,
             Workload::Generate { .. }
+                | Workload::Extend
                 | Workload::Embed { .. }
                 | Workload::Rerank { .. }
                 | Workload::Decision(_)

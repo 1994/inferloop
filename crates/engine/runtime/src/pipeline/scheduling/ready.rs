@@ -233,9 +233,10 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             tenant
         });
         let generate = matches!(r.request.workload, Workload::Generate { .. });
+        let prefill = generate || matches!(r.request.workload, Workload::Extend);
         let role = if generate && r.prefill_done == r.prefill_target {
             ExecutionRole::Decode
-        } else if generate {
+        } else if prefill {
             ExecutionRole::Prefill
         } else {
             ExecutionRole::Forward
@@ -339,9 +340,10 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     fn queue_timing(&self, id: RequestId) -> Result<infer_scheduler::QueueTiming> {
         let r = self.host.requests.known(id)?;
         let generate = matches!(r.request.workload, Workload::Generate { .. });
-        let phase = if !generate {
+        let prefill = generate || matches!(r.request.workload, Workload::Extend);
+        let phase = if !prefill {
             ExecutionRole::Forward
-        } else if r.prefill_done == r.prefill_target {
+        } else if generate && r.prefill_done == r.prefill_target {
             ExecutionRole::Decode
         } else {
             ExecutionRole::Prefill

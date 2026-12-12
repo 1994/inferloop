@@ -295,7 +295,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     ) -> Result<()> {
         if matches!(
             self.host.requests.known(work.request)?.request.workload,
-            Workload::Generate { .. }
+            Workload::Generate { .. } | Workload::Extend
         ) && let Some(buffer) = output.output.take()
         {
             self.backend.recycle_output(work.state, buffer)?;
@@ -341,6 +341,8 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 return Err(Error::invariant("generation step produced no token"));
             }
             self.complete_generation(step, work, decided.as_slice(), max_new_tokens, emitted)?;
+        } else if matches!(r.request.workload, Workload::Extend) {
+            emitted.push(self.finish(work.request, FinishReason::Completed, None)?);
         } else {
             if let Some(output) = output.output {
                 r.outputs.push(output);

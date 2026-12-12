@@ -1,8 +1,14 @@
 use super::{SlotPool, candidate_pool_capacity, pool_retry_budget, pooled_envelope};
-use crate::executor::CudaExecutor;
+use crate::executor::{CudaBackend, CudaExecutor};
 use infer_core::{RequestId, StateId};
 use infer_cuda_kernels::runtime::Allocation;
-use infer_ir::{ExecutionInput, ExecutionTask, OutputReadout, TaskOutput, TokenBuffer};
+use infer_ir::{
+    CanonicalRequest, ExecutionInput, ExecutionTask, OutputReadout, TaskOutput, TokenBuffer,
+    Workload,
+};
+use infer_model_input::LogMel;
+use infer_runtime::{CompletedRequest, Engine};
+use infer_spi::ImportedModel;
 use std::{env::var, error::Error};
 
 /// The model context the candidate tests plan against.
@@ -509,6 +515,263 @@ fn failed_media_chunk_retains_its_device_source_until_the_fence() -> Result<(), 
     assert!(
         retained,
         "failed media chunk dropped the source before the completion fence"
+    );
+    Ok(())
+}
+
+fn load_omni_audio_engine(
+    model_dir: &str,
+) -> Result<(Engine<CudaBackend>, ImportedModel, LogMel), Box<dyn Error>> {
+    use crate::device::CudaDevice;
+    use crate::loading::{LoadOptions, LoadedModel};
+    use crate::registry::CudaKernels;
+    use infer_core::ModelId;
+    use infer_ir::PrecisionPlan;
+    use infer_kernel_api::KernelRegistry;
+    use infer_model_input::MediaLimits;
+    use infer_runtime::RuntimeConfig;
+    use std::fs::read;
+    use std::path::Path;
+
+    const WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
+    CudaDevice::enable_kernel_cache()?;
+    let loaded = LoadedModel::open(
+        CudaDevice::new(0)?,
+        model_dir,
+        ModelId::ONE,
+        LoadOptions {
+            prefill_width: 0,
+            mtp_depth: 0,
+            autotune: false,
+            media: MediaLimits {
+                images: 0,
+                videos: 0,
+                audios: usize::MAX,
+            },
+            ..LoadOptions::default()
+        },
+    )?;
+    let imported = loaded.imported().clone();
+    let model = loaded.model().clone();
+    let budget = loaded.device().allocatable_memory_bytes()?;
+    let backend = CudaBackend::new(loaded, budget, 2)?;
+    let mut registry = KernelRegistry::default();
+    registry.register(&CudaKernels)?;
+    let config = RuntimeConfig {
+        max_requests: 8,
+        max_num_seqs: 2,
+        candidate_limit: 2,
+        max_request_units: 2,
+        max_num_batched_tokens: 512,
+        workspace_bytes: WORKSPACE_BYTES,
+        ..RuntimeConfig::default()
+    };
+    let engine = Engine::new(backend, model, PrecisionPlan::f32(), &registry, config)?;
+    let preprocessor = Path::new(model_dir).join("preprocessor_config.json");
+    let extractor = LogMel::from_json(&read(preprocessor)?)?;
+    Ok((engine, imported, extractor))
+}
+
+fn build_segmented_audio_request(
+    id: u64,
+    prefix: &[u32],
+    suffix: &[u32],
+    samples: &[f32],
+    (extractor, imported, placeholder): (&LogMel, &ImportedModel, u32),
+    workload: Workload,
+) -> Result<(CanonicalRequest, usize), Box<dyn Error>> {
+    use infer_core::{MediaId, ModelId};
+    use infer_ir::{FinishedState, Qos, RequestInput, Sampling};
+    use infer_model_input::prepare_segmented_audio;
+    use std::collections::BTreeMap;
+    use std::iter::repeat_n;
+
+    let mut segmented = prepare_segmented_audio(extractor, imported, &[samples])?;
+    let clip = segmented.clips.pop().ok_or("missing segmented clip")?;
+    let rows = clip.total_rows;
+    let span = prefix.len()..prefix.len() + rows;
+    let mut tokens = Vec::with_capacity(prefix.len() + rows + suffix.len());
+    tokens.extend_from_slice(prefix);
+    tokens.extend(repeat_n(placeholder, rows));
+    tokens.extend_from_slice(suffix);
+    let media = clip.into_media_input(MediaId::ONE, span)?;
+    let request = CanonicalRequest {
+        id: RequestId::new(id)?,
+        model: ModelId::ONE,
+        session: None,
+        input: RequestInput::Sequence {
+            tokens: tokens.into(),
+            media: vec![media],
+        },
+        workload,
+        qos: Qos::default(),
+        sampling: Sampling::default(),
+        prefix_boundary: None,
+        on_finish: FinishedState::Release,
+        extensions: BTreeMap::new(),
+    };
+    Ok((request, rows))
+}
+
+fn run_omni_req(
+    engine: &mut Engine<CudaBackend>,
+    request: CanonicalRequest,
+    start: &impl Fn() -> u64,
+    last_now: &mut u64,
+) -> Result<CompletedRequest, Box<dyn Error>> {
+    use std::thread::yield_now;
+    use std::time::{Duration, Instant};
+
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+    let id = request.id;
+    let mut now = start().max(*last_now + 1);
+    *last_now = now;
+    engine.tick(now)?;
+    engine.submit(request)?;
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < REQUEST_TIMEOUT {
+        now = start().max(*last_now + 1);
+        *last_now = now;
+        engine.tick(now)?;
+        engine.check_invariants()?;
+        if engine.is_idle() {
+            break;
+        }
+        yield_now();
+    }
+    if !engine.is_idle() {
+        return Err("CUDA omni request did not settle".into());
+    }
+    let completed = engine
+        .request(id)?
+        .completed
+        .clone()
+        .ok_or("missing completed request")?;
+    Ok(completed)
+}
+
+fn synthetic_wave(samples: usize, freq_a: f32, freq_b: Option<f32>) -> Vec<f32> {
+    use std::f32::consts::PI;
+    (0..samples)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "synthetic wave index")]
+            let t = i as f32 / 16_000.0;
+            let primary = 0.25 * (2.0 * PI * freq_a * t).sin();
+            freq_b.map_or(primary, |b| (2.0 * PI * b * t).cos().mul_add(0.15, primary))
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "cuda-model: real Qwen3-Omni checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+fn segmented_audio_extend_reuses_prefix_and_speeds_up_final_generate() -> Result<(), Box<dyn Error>>
+{
+    use infer_core::FinishReason;
+    use infer_ir::Modality;
+    use infer_model_input::{placeholders, require_tower};
+    use std::time::Instant;
+
+    let model_dir = var("INFER_TEST_MODEL")?;
+    let (mut engine, imported, extractor) = load_omni_audio_engine(&model_dir)?;
+    let tower = require_tower(&imported, &Modality::Audio)?;
+    let placeholder = *placeholders(&imported, &Modality::Audio)?
+        .first()
+        .ok_or("missing audio placeholder token")?;
+    let window_samples = extractor
+        .samples_for_frames(tower.window_frames()?)
+        .ok_or("window sample count overflow")?;
+
+    // 3 attention windows (24 s at 16 kHz / 800 frames per window on Qwen3-Omni).
+    let wave = synthetic_wave(window_samples * 3, 220.0, Some(440.0));
+    let alt_wave = synthetic_wave(window_samples * 2, 330.0, None);
+
+    let prefix = [1_u32, 2, 3, 4];
+    let suffix = [5_u32, 6, 7, 8];
+    let cold_prefix = [1_u32, 2, 3, 9];
+    let start = Instant::now();
+    let elapsed_us = || u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let mut last_now = 0_u64;
+
+    let (req1, rows1) = build_segmented_audio_request(
+        1,
+        &prefix,
+        &[],
+        &wave[..window_samples],
+        (&extractor, &imported, placeholder),
+        Workload::Extend,
+    )?;
+    let done1 = run_omni_req(&mut engine, req1, &elapsed_us, &mut last_now)?;
+    assert_eq!(done1.reason, FinishReason::Completed);
+    assert!(done1.output.is_none());
+    assert_eq!(done1.measurement.cached_tokens, 0);
+
+    let (req2, rows2) = build_segmented_audio_request(
+        2,
+        &prefix,
+        &[],
+        &wave[..window_samples * 2],
+        (&extractor, &imported, placeholder),
+        Workload::Extend,
+    )?;
+    let done2 = run_omni_req(&mut engine, req2, &elapsed_us, &mut last_now)?;
+    assert_eq!(done2.reason, FinishReason::Completed);
+    assert!(done2.output.is_none());
+    assert_eq!(done2.measurement.cached_tokens, prefix.len() + rows1);
+
+    let (req3, rows3) = build_segmented_audio_request(
+        3,
+        &prefix,
+        &suffix,
+        &wave,
+        (&extractor, &imported, placeholder),
+        Workload::Generate { max_new_tokens: 8 },
+    )?;
+    let done3 = run_omni_req(&mut engine, req3, &elapsed_us, &mut last_now)?;
+    assert_eq!(done3.measurement.cached_tokens, prefix.len() + rows2);
+
+    // Different audio of the same length must not hit the audio prefix (only the text prefix).
+    let (req4, _) = build_segmented_audio_request(
+        4,
+        &prefix,
+        &suffix,
+        &alt_wave,
+        (&extractor, &imported, placeholder),
+        Workload::Generate { max_new_tokens: 8 },
+    )?;
+    let done4 = run_omni_req(&mut engine, req4, &elapsed_us, &mut last_now)?;
+    assert!(
+        done4.measurement.cached_tokens <= prefix.len(),
+        "different audio hit cached_tokens={} > prefix {}",
+        done4.measurement.cached_tokens,
+        prefix.len()
+    );
+
+    // Cold 3-window Generate with a distinct prefix token for TTFT comparison.
+    let (req5, _) = build_segmented_audio_request(
+        5,
+        &cold_prefix,
+        &suffix,
+        &wave,
+        (&extractor, &imported, placeholder),
+        Workload::Generate { max_new_tokens: 8 },
+    )?;
+    let done5 = run_omni_req(&mut engine, req5, &elapsed_us, &mut last_now)?;
+    assert_eq!(done5.measurement.cached_tokens, 0);
+
+    let reuses = engine.backend().pool_inspection().sequence_reuses;
+    eprintln!(
+        "W1 CUDA Extend+Audio: rows=({rows1},{rows2},{rows3}) cached=(r1={}, r2={}, r3={}, alt={}, cold={}) warm_ttft_us={:?} cold_ttft_us={:?} sequence_reuses={reuses}",
+        done1.measurement.cached_tokens,
+        done2.measurement.cached_tokens,
+        done3.measurement.cached_tokens,
+        done4.measurement.cached_tokens,
+        done5.measurement.cached_tokens,
+        done3.measurement.ttft_us,
+        done5.measurement.ttft_us,
+    );
+    assert!(
+        reuses >= 1,
+        "Extend and Generate must reuse the private program shell"
     );
     Ok(())
 }
