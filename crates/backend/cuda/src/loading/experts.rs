@@ -46,8 +46,7 @@ pub(super) fn load(
         specs.len(),
         total_bytes,
     );
-    let banks =
-        load_specs(device, package, stager, &specs, &mut progress).map_err(|e| progress.fail(e))?;
+    let banks = load_specs(device, package, stager, &specs, &mut progress)?;
     progress.finish();
     Ok((banks, bank_ids))
 }

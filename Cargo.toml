@@ -125,6 +125,7 @@ tokio-postgres-rustls = "0.14.0"
 rustls-native-certs = "0.8"
 mimalloc = { version = "0.1.52", default-features = false }
 tracing = "0.1"
+tracing-error = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Version source for the few dependencies that also need platform- or feature-specific

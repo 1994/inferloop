@@ -19,7 +19,7 @@ use crate::{
     device::CudaDevice,
     resident::{FusionWeights, ProgramWeights, PromptScratchRegistry},
 };
-use infer_core::{Error, Fault, OpId, Result, ResultExt, TensorId};
+use infer_core::{Error, Fault, OpId, Result, TensorId, enter_step};
 use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{DataflowGraph, KvCacheEncoding, TensorOp, TensorSpec, TensorStorage};
 use infer_model_input::mrope::axes as mrope_axes;
@@ -75,7 +75,7 @@ pub(super) fn load(
     match options.kv_cache {
         Some(KvCacheEncoding::Fp8E4m3) => {
             let kv_phase = phase::Phase::start("kv_scales", "uploading KV scales");
-            weights.kv_scales = kv_scales::load(package).map_err(|e| kv_phase.fail(e))?;
+            weights.kv_scales = kv_scales::load(package)?;
             kv_phase.finish();
         }
         Some(encoding @ (KvCacheEncoding::F16 | KvCacheEncoding::Bf16)) => {
@@ -98,8 +98,7 @@ pub(super) fn load(
             &weights,
             &tuning_source,
             &mut tuning,
-        )
-        .map_err(|e| draft_phase.fail(e))?;
+        )?;
         draft_phase.finish();
         Some(draft)
     } else {
@@ -251,9 +250,8 @@ fn bind_tensors(
         weights,
         padding,
     };
-    bind_non_bank_tensors(package, &mut targets, &bank_ids, &mut stager, &mut progress)
-        .map_err(|e| progress.fail(e))?;
-    stager.finish().map_err(|e| progress.fail(e))?;
+    bind_non_bank_tensors(package, &mut targets, &bank_ids, &mut stager, &mut progress)?;
+    stager.finish()?;
     progress.finish();
     Ok(())
 }
@@ -302,8 +300,8 @@ fn bind_non_bank_tensors(
                 })
             })?
             .clone();
-        bind_weight(package, targets, stager, progress, &roles, &tensor, &source)
-            .context(|| format!("bind weight {}", source.data().name))?;
+        let _weight = enter_step(format_args!("bind weight {}", source.data().name));
+        bind_weight(package, targets, stager, progress, &roles, &tensor, &source)?;
         done += 1;
         tracing::debug!(
             target: "infer::load",

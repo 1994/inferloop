@@ -11,7 +11,8 @@ mod lifecycle;
 pub mod map;
 pub mod placement;
 pub mod set;
-pub use error::{Error, ErrorCode, Result, ResultExt};
+mod step;
+pub use error::{Error, ErrorCode, Result};
 pub use fault::Fault;
 pub use id::{
     AllocationId, BatchHandle, DecisionId, DeviceId, ExperimentId, IdAllocator, KernelId, MediaId,
@@ -19,6 +20,7 @@ pub use id::{
     StableId, StageId, StateId, StatePageId, StepId, TensorId, WorkloadId, new_owner_id,
 };
 pub use lifecycle::{CancelSource, FinishReason, RequestStage, RequestStatus, WaitReason};
+pub use step::{enter_step, step_layer};
 
 #[cfg(test)]
 mod tests;

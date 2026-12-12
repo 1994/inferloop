@@ -1,5 +1,7 @@
-use crate::{Error, ErrorCode, Fault, Result, ResultExt};
+use crate::{Error, ErrorCode, Fault};
 use std::mem::size_of;
+use tracing::subscriber::with_default;
+use tracing_subscriber::layer::SubscriberExt;
 
 fn staging() -> Fault {
     Fault::HostStagingExceeded {
@@ -48,21 +50,14 @@ fn a_fault_decides_code_and_message_and_round_trips() -> serde_json::Result<()> 
 }
 
 #[test]
-fn context_reads_outermost_first_and_only_runs_on_failure() {
-    let failed: Result<()> = Err(Error::invalid("inner"));
-    let error = failed
-        .context(|| "bind weight w")
-        .context(|| "load model")
-        .unwrap_err();
+fn boundary_steps_read_outermost_first() {
+    let error = Error::invalid("inner")
+        .with_context("bind weight w")
+        .with_context("load model");
     assert_eq!(error.context(), ["load model", "bind weight w"]);
     assert_eq!(
         error.to_string(),
         "InvalidInput: load model: bind weight w: inner"
-    );
-    let ok: Result<u8> = Ok(1);
-    assert_eq!(
-        ok.context(|| -> String { unreachable!("success must not build a step") }),
-        Ok(1)
     );
 }
 
@@ -94,5 +89,45 @@ fn a_fault_kind_is_its_serialized_tag() -> serde_json::Result<()> {
     for fault in faults {
         assert_eq!(serde_json::to_value(&fault)?["kind"], fault.kind());
     }
+    Ok(())
+}
+
+/// Run `work` under a subscriber that records steps, as the CLI installs it.
+fn with_steps<T>(work: impl FnOnce() -> T) -> T {
+    let subscriber = tracing_subscriber::registry().with(crate::step_layer());
+    with_default(subscriber, work)
+}
+
+#[test]
+fn an_error_names_the_steps_running_when_it_was_created() -> serde_json::Result<()> {
+    let error = with_steps(|| {
+        let _load = crate::enter_step("load /models/q");
+        let _bind = crate::enter_step(format_args!("bind weight {}", "lm_head.weight"));
+        Error::invalid("bad shape")
+    })
+    .with_context("serve");
+    // The steps outlive their spans: the report reads them after the stack has unwound.
+    assert_eq!(
+        error.context(),
+        ["serve", "load /models/q", "bind weight lm_head.weight"]
+    );
+    let wire = serde_json::to_value(&error)?;
+    assert_eq!(
+        wire["detail"]["context"],
+        serde_json::json!(["serve", "load /models/q", "bind weight lm_head.weight"])
+    );
+    let decoded: Error = serde_json::from_value(wire)?;
+    assert_eq!(decoded, error);
+    Ok(())
+}
+
+#[test]
+fn an_error_outside_any_step_carries_no_detail() -> serde_json::Result<()> {
+    let error = with_steps(|| Error::invalid("bad"));
+    assert!(error.context().is_empty());
+    assert_eq!(
+        serde_json::to_string(&error)?,
+        r#"{"code":"InvalidInput","message":"bad"}"#
+    );
     Ok(())
 }

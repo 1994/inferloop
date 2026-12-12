@@ -28,8 +28,15 @@ warning 就退出，必须读代码才能定位原因。
    和文案读同一份事实，不读 `message`。新增的 `message.contains` 判断由 `tools/check/policy.py` 拒绝，现有的只减不增（H3 清零）。
 2. **穷尽匹配是维护机制**：`Fault` 不加 `#[non_exhaustive]`。`infer-explain` 的文案、CLI 的重试判断都对它穷尽 `match`，
    新增一种失败时，编译器列出每个必须表态的地方。
-3. **上下文在边界上自动获得**：对象名（哪个权重、哪个文件、哪个阶段）不靠 4700 个构造点各自记得写，而由少数边界
-   （加载阶段、逐权重绑定循环、启动步骤）用 `Result::context` 附加；只在错误路径分配。
+3. **横切，而不是侵入**（2026-12-11 用户要求："加在平台层，横向切入，不然每加一个逻辑都要改"）：
+   - 上下文由平台对象自动提供：加载阶段（`Phase`、`LoadProgress`）、逐权重绑定循环、各后端加载入口进入一个
+     *step*（TRACE 级 `tracing` span）。之后任何 `Error` 在创建时自动捕获当时正在运行的 step 链，报告读出
+     "while"。新加的逻辑只要运行在平台的 step 里，就不用写任何错误处理代码。
+   - 分类在边界上完成：驱动边界（cuTile、AOT）、存储平台（safetensors、包索引）、预算规划、工具预检。新增的
+     kernel、模型 provider 或流程经过这些平台，自动得到类型化的 fault。
+   - 出口唯一：CLI 失败、主线程 panic、调优子进程都经同一个渲染器。
+   新增逻辑需要改动的只有一种情况：出现一种**新的失败类别**，此时在 `Fault` 加一个变体、在 `infer-explain`
+   写一段文案，编译器列出其余必须表态的地方。
 4. **一个出口**：进程级失败只经过一个渲染器；子进程只上报结构化错误，由父进程渲染，不各说各话。
 5. **人读输出有回归测试**：每个 `Fault` 有 golden 报告测试；CLI 用坏掉的 fixture（缺 tensor、超限、非法参数）端到端断言报告内容。
 
@@ -56,23 +63,26 @@ warning 就退出，必须读代码才能定位原因。
 pub struct Error {
     pub code: ErrorCode,
     pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    detail: Option<Box<Detail>>,
+    detail: Option<Box<Detail>>,   // 只多一个指针
 }
 
 struct Detail {
-    /// 外层到内层的步骤，例如 ["load Qwen3.8-27B-FP8", "bind 851 backbone weights"]。
-    context: Vec<String>,
-    /// 已知失败的类型化描述；None 表示还没有迁移的普通错误。
-    fault: Option<Fault>,
+    context: Vec<String>,          // 外层边界用 with_context 加的步骤
+    fault: Option<Fault>,          // 已分类的失败
+    trace: Option<SpanTrace>,      // 创建时正在运行的 step，读取或序列化时解析成文字
 }
 ```
 
-- `Error::from_fault(Fault)`：`code` 由 `Fault::code()` 推出，`message` 由 fault 的一行摘要生成，两者不会不一致。不做成 `From` impl：第二个到 `Error` 的转换会让闭包与 async 块里的 `?` 类型推断出现歧义，波及整个 workspace。
-- `ResultExt::context(self, step)`：在阶段边界压入步骤，替换 `LoadProgress::fail` 这类字符串前缀拼接。
-- `Display` 输出 `step › step › message`，现有只读 `message` 的调用方（日志、HTTP）行为不变。
-- 细节放在一个 `Box` 里：`Error` 从 32 字节变为 40 字节（只多一个指针），`Result<T>` 在热路径上的尺寸几乎不变；
-  正常路径不分配。
+- `Error::new` / `Error::from_fault` 创建时调用 `SpanTrace::capture()`：不在任何 step 里、或进程没装 step layer 时
+  不分配；在 step 里时分配一个 `Box`。step 的文字在 span 创建时格式化一次，错误被读出时 span 已经退出也仍可解析。
+- `infer_core::enter_step(description)` 是平台对象进入 step 的唯一入口；`infer_core::step_layer()` 由进程装在
+  subscriber 上（CLI 的 `logging::init`）。日志 layer 有自己的过滤器，TRACE 级的 step 默认不出现在日志里。
+- `Error::from_fault(Fault)`：`code` 与 `message` 都由 fault 推出。不做成 `From` impl：第二个到 `Error` 的转换
+  会让闭包与 async 块里的 `?` 推断失败。
+- 序列化把 step 解析成 `detail.context` 文字，所以调优子进程的错误到父进程后 step 仍在；没有 detail 的错误保持
+  原来的 `{"code","message"}`。
+- 不再提供 `Result::context`：平台 step 取代了逐调用点的上下文；`with_context` 只留给少数外层边界（CLI 预算、
+  打开设备、调优子进程）。
 
 ### 3.2 `Fault`：已知失败的类型化清单（在 `infer-core`）
 
@@ -157,13 +167,12 @@ error: weight model.language_model.embed_tokens.weight does not fit the host sta
 | 步 | 内容 | 验收 |
 |---|---|---|
 | H0 | 修 H200 事故本身：连续 tensor 从 mmap 流式上传，不受 host staging 上限约束（#441） | 复现测试修复前失败、修复后通过 |
-| H1 | `Detail`/`Fault`/`ResultExt::context`；`infer-explain`；CLI 出口契约；加载阶段与逐权重绑定用 `context` | 报告 golden；`Error` 尺寸断言；CLI 集成测试读最后一行 JSON |
+| H1 | `Detail`/`Fault`/平台 step（`enter_step` + `step_layer`）；`infer-explain`；CLI 出口契约；加载阶段、逐权重绑定与各后端加载入口是 step | 报告 golden；`Error` 尺寸断言；CLI 集成测试读最后一行 JSON |
 | H2 | 调优子进程按 3.5 处理 | 探针子进程：类型化失败原样到达父进程且判定直接失败；超时、非零退出被隔离 |
 | H3 | 3.2 表中的产生点；CUDA 重载由 `Fault::is_device_memory` 决定；`message.contains` 清零并由 `policy.py` 禁止；panic 经同一出口 | 每个 fault 的报告测试；CLI 对坏 checkpoint（改名一个 tensor）端到端断言报告与 JSON |
 | H4 | HTTP 与原生 SSE 错误体为 `ErrorBody { code, message, kind }`，步骤与事实留在服务端 | 有 fault 时带 `kind`、无 detail；普通错误保持原形状 |
 
-性能：只影响错误路径。`Error` 增加 8 字节；正常路径不分配、不格式化。H1 合入时在 PR 里给出 `size_of::<Error>()` 与
-`make check-iteration` 结果。
+性能：只影响错误路径与 step 边界。`Error` 多一个指针；`Error::new` 多一次当前 span 的线程局部查询，不在 step 里时不分配。step 只放在平台边界（阶段、逐权重、加载入口），每个 step 创建时格式化一次描述；不放进逐 token、逐 kernel 的循环。
 
 ## 5. 自查与否决的方案
 
@@ -171,6 +180,8 @@ error: weight model.language_model.embed_tokens.weight does not fit the host sta
 - **给 `ErrorCode` 加更多变体**：code 是 HTTP 状态与指标的稳定标签，细化它会改变 wire 契约，且承载不了数值。否决。
 - **`Fault` 放在 diagnostics**：存储、后端要构造它，就会反向依赖 diagnostics，形成层次倒置。改为：事实（`Fault`）在 core，
   文案（`explain`）在 diagnostics。
+- **逐调用点 `.context(...)`**：每加一段逻辑都要记得写，正是要避免的侵入式做法。改为平台对象进入 step，错误自动捕获。
+- **自己维护 thread-local 步骤栈**：跨 `.await` 会错位，且与现有 `tracing` 重复。用 `tracing` span 加 `tracing-error` 的 `SpanTrace`。
 - **用 `tracing::error!` 打印致命错误**：会被 `INFER_LOG` 过滤，且和 JSON 重复。致命报告不走日志过滤。
 - **按是否 TTY 切换人读/JSON**：nohup 和 CI 日志也是人在读，H200 正是这种场景。否决，两种都输出。
 - **context 用 `Vec<&'static str>`**：阶段描述里有数量与路径（"bind 851 backbone weights"），需要 `String`；只在错误路径分配。

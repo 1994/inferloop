@@ -1,9 +1,11 @@
 //! Typed error codes and results shared by engine layers.
 use crate::Fault;
+use crate::step::STEP_TARGET;
 use serde::{Deserialize, Serialize};
 use std::error::Error as StdError;
 use std::fmt;
 use std::result::Result as StdResult;
+use tracing_error::{SpanTrace, SpanTraceStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorCode {
@@ -49,9 +51,11 @@ impl ErrorCode {
 
 /// The engine's one error type: a stable code, a message, and optional structured detail.
 ///
-/// The detail (the steps that were running and a typed [`Fault`]) lives behind one box, so an
-/// `Error` is one pointer larger than its code and message, and the success path never allocates
-/// for it.
+/// The detail lives behind one box, so an `Error` is one pointer larger than its code and
+/// message. It holds a typed [`Fault`] when the failure is classified, steps added by
+/// [`Error::with_context`] at outer boundaries, and the [steps](crate::enter_step) that were running
+/// when the error was created. Those are captured from the current span automatically, so code
+/// running inside a platform step needs no error plumbing of its own to be named in a report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Error {
     pub code: ErrorCode,
@@ -60,13 +64,81 @@ pub struct Error {
     detail: Option<Box<Detail>>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(into = "DetailWire", from = "DetailWire")]
 struct Detail {
-    /// Steps that were running, outermost first.
+    /// Steps added at outer boundaries, outermost first.
+    context: Vec<String>,
+    fault: Option<Fault>,
+    /// The steps that were running at creation; resolved to text when read or serialized.
+    trace: Option<SpanTrace>,
+}
+
+impl Detail {
+    /// Every step, outermost first: boundary steps enclose the steps captured at creation.
+    fn steps(&self) -> Vec<String> {
+        let mut steps = self.context.clone();
+        if let Some(trace) = &self.trace {
+            let start = steps.len();
+            trace.with_spans(|metadata, fields| {
+                if metadata.target() == STEP_TARGET {
+                    steps.push(fields.to_owned());
+                }
+                true
+            });
+            steps[start..].reverse();
+        }
+        steps
+    }
+
+    /// Detail for an error created now: the running steps, if a step layer records them.
+    fn captured(fault: Option<Fault>) -> Option<Box<Self>> {
+        let trace = SpanTrace::capture();
+        let trace = (trace.status() == SpanTraceStatus::CAPTURED).then_some(trace);
+        (trace.is_some() || fault.is_some()).then(|| {
+            Box::new(Self {
+                context: Vec::new(),
+                fault,
+                trace,
+            })
+        })
+    }
+}
+
+impl PartialEq for Detail {
+    fn eq(&self, other: &Self) -> bool {
+        self.fault == other.fault && self.steps() == other.steps()
+    }
+}
+
+impl Eq for Detail {}
+
+/// The serialized detail: steps resolved to text, so a parent process or a log keeps them.
+#[derive(Serialize, Deserialize)]
+struct DetailWire {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     context: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fault: Option<Fault>,
+}
+
+impl From<Detail> for DetailWire {
+    fn from(detail: Detail) -> Self {
+        Self {
+            context: detail.steps(),
+            fault: detail.fault,
+        }
+    }
+}
+
+impl From<DetailWire> for Detail {
+    fn from(wire: DetailWire) -> Self {
+        Self {
+            context: wire.context,
+            fault: wire.fault,
+            trace: None,
+        }
+    }
 }
 
 impl Error {
@@ -74,7 +146,7 @@ impl Error {
         Self {
             code,
             message: message.into(),
-            detail: None,
+            detail: Detail::captured(None),
         }
     }
     pub fn invalid(message: impl Into<String>) -> Self {
@@ -95,10 +167,7 @@ impl Error {
         Self {
             code: fault.code(),
             message: fault.summary(),
-            detail: Some(Box::new(Detail {
-                context: Vec::new(),
-                fault: Some(fault),
-            })),
+            detail: Detail::captured(Some(fault)),
         }
     }
     /// The typed fault, when this failure is one the engine classifies.
@@ -110,10 +179,10 @@ impl Error {
     }
     /// Steps that were running when the failure happened, outermost first.
     #[must_use]
-    pub fn context(&self) -> &[String] {
+    pub fn context(&self) -> Vec<String> {
         self.detail
             .as_ref()
-            .map_or(&[], |detail| detail.context.as_slice())
+            .map_or_else(Vec::new, |detail| detail.steps())
     }
     /// Record that the failure happened while `step` was running, outside any step already noted.
     #[must_use]
@@ -129,7 +198,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{:?}: ", self.code)?;
-        for step in self.context() {
+        for step in &self.context() {
             write!(formatter, "{step}: ")?;
         }
         formatter.write_str(&self.message)
@@ -139,17 +208,3 @@ impl fmt::Display for Error {
 impl StdError for Error {}
 
 pub type Result<T> = StdResult<T, Error>;
-
-/// Attach the running step to a failure at a boundary, without allocating on success.
-pub trait ResultExt<T> {
-    /// Note that a failure happened while the step `step` names was running.
-    /// # Errors
-    /// Returns the original error with the step added outside any step it already records.
-    fn context<S: Into<String>>(self, step: impl FnOnce() -> S) -> Result<T>;
-}
-
-impl<T> ResultExt<T> for Result<T> {
-    fn context<S: Into<String>>(self, step: impl FnOnce() -> S) -> Self {
-        self.map_err(|error| error.with_context(step()))
-    }
-}

@@ -6,7 +6,7 @@ use std::path::Path;
 /// Explain `error` for a person: classified faults get their own text, the rest text by code.
 #[must_use]
 pub fn explain(error: &Error) -> Report {
-    let context = error.context().to_vec();
+    let context = error.context();
     match error.fault() {
         Some(fault) => explain_fault(fault, context),
         None => explain_code(error, context),
