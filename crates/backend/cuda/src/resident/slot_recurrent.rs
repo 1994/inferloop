@@ -93,7 +93,14 @@ pub(super) fn commit_inputs(node: &TensorNode) -> &[TensorId] {
     }
 }
 
-/// Allocate the staging rows of every covered node for `slots` slots.
+/// Whether a covered node's commit re-reads staged inputs: a replayed delta node commits by
+/// cursor alone.
+pub(super) fn stages(node: &TensorNode, replay: bool) -> bool {
+    covers(node) && !(replay && matches!(node.op, TensorOp::Delta { .. }))
+}
+
+/// Allocate the staging rows of every covered node for `slots` slots; with `replay`, delta
+/// nodes keep `ReplaySSM` rings instead.
 /// # Errors
 /// Rejects unbatched activations and failed device allocation.
 ///
@@ -105,7 +112,7 @@ pub(super) fn allocate_staging(
     nodes: &[TensorNode],
     arena: &ActivationArena,
     (slots, verify): (usize, usize),
-    shared: Option<&Staging>,
+    (shared, replay): (Option<&Staging>, bool),
 ) -> Result<Staging> {
     let lanes = slots
         .checked_mul(verify)
@@ -114,7 +121,11 @@ pub(super) fn allocate_staging(
         return Err(Error::invalid("batched recurrent staging lanes"));
     }
     let mut staging = Staging::new();
-    for (index, node) in nodes.iter().enumerate().filter(|(_, node)| covers(node)) {
+    for (index, node) in nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| stages(node, replay))
+    {
         for (input, &id) in commit_inputs(node).iter().enumerate() {
             let len = arena.get(id)?.len();
             let memory = match shared {

@@ -4,7 +4,7 @@ use super::{
     batch::States,
     buffers::buffer,
     capture::error,
-    slot_recurrent::{LANES, Staging, ValueDevice, covers, fused_block, value_split},
+    slot_recurrent::{LANES, Staging, ValueDevice, covers, fused_block, stages, value_split},
     slot_states::RecurrentParameters,
 };
 use crate::kernel_source::runtime::{Allocation, Graph, SyncEvent};
@@ -43,35 +43,40 @@ pub(super) struct Inputs<'a> {
 }
 
 impl CapturedCommit {
+    /// Whether one pooled commit covers every staged node; `replay` delta nodes commit by
+    /// cursor and need no launch.
     pub(super) fn supported(
         nodes: &[TensorNode],
         parameters: &RecurrentParameters,
         roots: &States,
-        slots: usize,
+        (slots, replay): (usize, bool),
     ) -> bool {
         nodes.iter().any(covers)
-            && nodes.iter().filter(|node| covers(node)).all(|node| {
-                let Some(state) = roots.get(&node.states[0]) else {
-                    return false;
-                };
-                match node.op {
-                    TensorOp::Conv { channels, .. } => {
-                        state.len() == CONV_STATE_TENSORS
-                            && state.iter().all(|s| has_shape(s, &[slots, channels]))
+            && nodes
+                .iter()
+                .filter(|node| stages(node, replay))
+                .all(|node| {
+                    let Some(state) = roots.get(&node.states[0]) else {
+                        return false;
+                    };
+                    match node.op {
+                        TensorOp::Conv { channels, .. } => {
+                            state.len() == CONV_STATE_TENSORS
+                                && state.iter().all(|s| has_shape(s, &[slots, channels]))
+                        }
+                        TensorOp::Delta {
+                            value_heads,
+                            key_dim,
+                            value_dim,
+                            ..
+                        } => {
+                            state.len() == 1
+                                && has_shape(&state[0], &[slots, value_heads * key_dim, value_dim])
+                                && parameters.contains_key(&node.id)
+                        }
+                        _ => false,
                     }
-                    TensorOp::Delta {
-                        value_heads,
-                        key_dim,
-                        value_dim,
-                        ..
-                    } => {
-                        state.len() == 1
-                            && has_shape(&state[0], &[slots, value_heads * key_dim, value_dim])
-                            && parameters.contains_key(&node.id)
-                    }
-                    _ => false,
-                }
-            })
+                })
     }
 
     pub(super) fn new(
@@ -80,7 +85,7 @@ impl CapturedCommit {
         nodes: &[TensorNode],
         roots: &mut States,
         (staging, parameters, metadata): (&Staging, &RecurrentParameters, &Allocation<i32>),
-        (slots, lanes): (usize, usize),
+        (slots, lanes, replay): (usize, usize, bool),
     ) -> Result<Self> {
         let aux = device.with_new_stream()?;
         let verify_done = device.tile().sync_event()?;
@@ -97,7 +102,11 @@ impl CapturedCommit {
             hardware: ValueDevice::new(device)?,
         };
         let graph = aux.tile().capture(|scope| {
-            for (index, node) in nodes.iter().enumerate().filter(|(_, node)| covers(node)) {
+            for (index, node) in nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| stages(node, replay))
+            {
                 record_node(scope, node, index, roots, &inputs).map_err(error)?;
             }
             Ok(())

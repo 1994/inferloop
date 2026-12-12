@@ -131,12 +131,19 @@ fn compare_pool(loaded: &LoadedModel, width: usize) -> Result<()> {
             bits(a_logits, b_logits);
         }
         assert_eq!(candidate.cursors(), reference.cursors());
-        compare_states(loaded.device(), &candidate, &reference, width)?;
+        compare_states(loaded.device(), &mut candidate, &mut reference, width)?;
     }
     Ok(())
 }
 
-fn compare_states(device: &CudaDevice, a: &SlotPool, b: &SlotPool, width: usize) -> Result<()> {
+fn compare_states(
+    device: &CudaDevice,
+    a: &mut SlotPool,
+    b: &mut SlotPool,
+    width: usize,
+) -> Result<()> {
+    a.test_settle(device)?;
+    b.test_settle(device)?;
     for slot in 0..width {
         bits(
             &a.test_hidden(device, slot, width)?,

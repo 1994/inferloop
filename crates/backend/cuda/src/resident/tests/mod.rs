@@ -62,6 +62,7 @@ mod reset;
 mod slot_convolution;
 #[cfg(feature = "cuda-tile")]
 mod slot_recurrent;
+mod slot_replay;
 #[cfg(feature = "cuda-tile")]
 mod slot_rope;
 #[cfg(feature = "cuda-tile")]
