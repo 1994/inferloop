@@ -91,15 +91,11 @@ impl Processor {
         let Some(selected) = device.target().image_kernel(driver)? else {
             return Ok(None);
         };
-        match selected {
-            ImageKernel::Fatbin => {
-                if let Some(fatbin) = image_preprocess_image() {
-                    Self::load_image(device, fatbin).map(Some)
-                } else {
-                    Self::load_kernel(device, PORTABLE_PTX).map(Some)
-                }
+        match (selected, image_preprocess_image()) {
+            (ImageKernel::Fatbin, Some(fatbin)) => Self::load_image(device, fatbin).map(Some),
+            (ImageKernel::Fatbin | ImageKernel::Portable, _) => {
+                Self::load_kernel(device, PORTABLE_PTX).map(Some)
             }
-            ImageKernel::Portable => Self::load_kernel(device, PORTABLE_PTX).map(Some),
         }
     }
 
