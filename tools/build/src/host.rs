@@ -805,7 +805,7 @@ fn dir_has_libclang(dir: &Path, probe: &dyn Probe) -> bool {
 
 fn discover_macos_sdk(probe: &dyn Probe, report: &mut NativeReport) {
     if let Some(sdk_root) = probe.env("SDKROOT") {
-        match Plan::validate_macos_sdk(Path::new(&sdk_root)) {
+        match Plan::validate_macos_sdk_with(Path::new(&sdk_root), |path| probe.is_dir(path)) {
             Ok(()) => report.checks.push(CheckEntry {
                 severity: CheckSeverity::Ok,
                 component: "macos-sdk",
@@ -825,7 +825,7 @@ fn discover_macos_sdk(probe: &dyn Probe, report: &mut NativeReport) {
     match probe.run(Path::new("xcrun"), &["--sdk", "macosx", "--show-sdk-path"]) {
         Ok(out) if out.success && !out.stdout.trim().is_empty() => {
             let sdk = out.stdout.trim();
-            match Plan::validate_macos_sdk(Path::new(sdk)) {
+            match Plan::validate_macos_sdk_with(Path::new(sdk), |path| probe.is_dir(path)) {
                 Ok(()) => report.checks.push(CheckEntry {
                     severity: CheckSeverity::Ok,
                     component: "macos-sdk",

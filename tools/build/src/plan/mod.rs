@@ -111,6 +111,28 @@ impl<'a> Plan<'a> {
         )
     }
 
+    /// Validates that `sdk` contains `Metal.framework` and `Foundation.framework` using `is_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either required framework directory is missing under `sdk`.
+    pub fn validate_macos_sdk_with<F>(sdk: &Path, mut is_dir: F) -> Result<(), String>
+    where
+        F: FnMut(&Path) -> bool,
+    {
+        let frameworks = sdk.join("System/Library/Frameworks");
+        for name in ["Metal.framework", "Foundation.framework"] {
+            let framework = frameworks.join(name);
+            if !is_dir(&framework) {
+                return Err(format!(
+                    "SDKROOT has no {name} (checked {})",
+                    framework.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Validates that `sdk` points to a macOS SDK containing `Metal.framework` and
     /// `Foundation.framework`.
     ///
@@ -118,16 +140,7 @@ impl<'a> Plan<'a> {
     ///
     /// Returns an error if either required framework directory is missing under `sdk`.
     pub fn validate_macos_sdk(sdk: &Path) -> Result<(), String> {
-        let frameworks = sdk.join("System/Library/Frameworks");
-        for name in ["Metal.framework", "Foundation.framework"] {
-            if !frameworks.join(name).is_dir() {
-                return Err(format!(
-                    "SDKROOT has no {name} (checked {})",
-                    frameworks.join(name).display()
-                ));
-            }
-        }
-        Ok(())
+        Self::validate_macos_sdk_with(sdk, Path::is_dir)
     }
 
     /// Validates target/host SDK prerequisites before invoking Cargo.
