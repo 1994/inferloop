@@ -46,7 +46,6 @@ pub fn serve(options: ServeOptions, backend_choice: backend::Selection) -> Resul
         .map(infer_frontdoor::ImageProcessingOptions::parse)
         .transpose()?;
     let media_limits = backend_choice.media_limits;
-    let text_only = backend_choice.text_only;
     let engine = configured_engine(
         config_path.as_deref().map(read_json).transpose()?,
         None,
@@ -73,6 +72,9 @@ pub fn serve(options: ServeOptions, backend_choice: backend::Selection) -> Resul
         .map(infer_models::PackageSource::open)
         .transpose()?;
     let assets = text_assets(engine.model().max_sequence, source.as_ref())?;
+    // Text only when the loaded model encodes no media: it has no encoder, or every one it has
+    // was left unloaded because its modalities are limited to zero.
+    let text_only = !engine.backend().supports_multimodal();
     let image_preprocessing = engine.backend().image_preprocessing();
     if !text_only
         && image_decoder == super::ImageDecoder::Auto

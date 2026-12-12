@@ -152,7 +152,7 @@ fn build_load_options(selection: &Selection, summary: &PackageSummary) -> LoadOp
             ..infer_ir::DeviceTimingConfig::default()
         },
         attention_profile: summary.attention_profile.into(),
-        vision: !selection.text_only,
+        media: selection.media_limits,
         kv_cache: selection.kv_cache_dtype,
         ..LoadOptions::default()
     }

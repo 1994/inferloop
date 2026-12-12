@@ -21,7 +21,7 @@ fn fixture() -> Result<CudaExecutor> {
             mtp_depth: 2,
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
-            vision: false,
+            media: infer_model_input::MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;
@@ -429,7 +429,7 @@ fn cold_dflash2_keeps_its_draft_timeline() -> Result<()> {
                     .into(),
             ),
             autotune: false,
-            vision: false,
+            media: infer_model_input::MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

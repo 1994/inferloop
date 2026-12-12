@@ -25,7 +25,7 @@ fn fixture(recurrent_profile: RecurrentProfile) -> Result<CudaExecutor> {
             prefill_width: 0,
             autotune: false,
             recurrent_profile,
-            vision: false,
+            media: infer_model_input::MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

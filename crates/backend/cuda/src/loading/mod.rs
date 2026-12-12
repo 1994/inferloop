@@ -34,6 +34,7 @@ use crate::vision::footprint;
 use crate::vision::patch_width;
 use crate::vision::program::patch_embed_device_pixels;
 use crate::vision::program::patch_embed_device_positions;
+use infer_model_input::MediaLimits;
 use infer_model_input::vision::position_taps;
 pub use kv_scales::load as load_kv_scales;
 pub use tower::LoadedTower;
@@ -90,9 +91,10 @@ pub struct LoadOptions {
     /// Storage of the target's gated-delta states; `F32` unless a numerical acceptance run selects
     /// BF16. Resolved once here like the attention profile.
     pub recurrent_profile: crate::RecurrentProfile,
-    /// Bind the vision tower; false serves text only, as vLLM does with all-zero multimodal
-    /// limits, and rejects image inputs.
-    pub vision: bool,
+    /// Per-prompt media limits: an encoder is bound only for modalities they allow, as vLLM
+    /// skips an encoder whose modalities are all limited to zero. Inputs of a modality without
+    /// its encoder are rejected.
+    pub media: MediaLimits,
     /// Separate `DFlash2` draft package to speculate with; excludes an MTP depth.
     pub draft_model: Option<PathBuf>,
     /// How much device time to measure; fixed here because measurement points are captured.
@@ -109,7 +111,7 @@ impl Default for LoadOptions {
             chunked_recurrent: false,
             attention_profile: crate::AttentionProfile::Canonical,
             recurrent_profile: crate::RecurrentProfile::Bf16,
-            vision: true,
+            media: MediaLimits::default(),
             draft_model: None,
             device_timing: infer_ir::DeviceTimingConfig::default(),
         }
@@ -530,8 +532,8 @@ impl LoadedModel {
             draft.as_mut(),
         )?;
         let requirements = package.imported.requirements.clone();
-        let vision = bind_vision_phase(&device, &mut package, options.vision)?;
-        let towers = bind_towers_phase(&device, &mut package, options.vision)?;
+        let vision = bind_vision_phase(&device, &mut package, options.media.vision())?;
+        let towers = bind_towers_phase(&device, &mut package, options.media)?;
         let imported = package.imported.clone();
         let ple = match (&package.imported.model.ple, package.ple_table.take()) {
             (Some(spec), Some(table)) => {
@@ -597,7 +599,7 @@ impl LoadedModel {
             )));
         }
         let encoder_phase = phase::Phase::start("weights", "binding bidirectional encoder weights");
-        let mut encoder = EncoderWeights::load(&device, &mut package, options.vision)
+        let mut encoder = EncoderWeights::load(&device, &mut package, options.media.vision())
             .map_err(|e| encoder_phase.fail(&e))?;
         encoder_phase.finish();
         let tuning_phase = phase::Phase::start(
@@ -790,6 +792,11 @@ impl LoadedModel {
         self.vision
             .as_ref()
             .map_or(Ok(0), |vision| vision.footprint(media))
+    }
+    /// Whether any media encoder is bound: a vision tower or encoder, or a graph-described tower.
+    #[must_use]
+    pub fn encodes_media(&self) -> bool {
+        self.vision.is_some() || self.encoder_has_vision() || !self.towers.is_empty()
     }
     /// Bound encoder tower of `modality`, if the family declares one.
     #[must_use]
@@ -1306,22 +1313,23 @@ fn bind_vision_phase(
     Ok(vision)
 }
 
-/// Bind the declared encoder towers in one phase, unless the service is text only.
+/// Bind, in one phase, the declared encoder towers of the modalities `media` allows.
 fn bind_towers_phase(
     device: &CudaDevice,
     package: &mut QuantizedPackage,
-    enabled: bool,
+    media: MediaLimits,
 ) -> Result<Vec<LoadedTower>> {
-    let declared = package
+    let wanted = package
         .imported
         .modalities
         .iter()
-        .any(|plan| plan.tower.is_some());
-    if !enabled || !declared {
+        .any(|plan| plan.tower.is_some() && media.allows(&plan.modality));
+    if !wanted {
         return Ok(Vec::new());
     }
     let phase = phase::Phase::start("towers", "binding the encoder towers");
-    let towers = LoadedTower::bind_all(device, package).map_err(|e| phase.fail(&e))?;
+    let towers = LoadedTower::bind_all(device, package, |modality| media.allows(modality))
+        .map_err(|e| phase.fail(&e))?;
     phase.finish();
     Ok(towers)
 }

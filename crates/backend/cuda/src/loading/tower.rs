@@ -32,11 +32,16 @@ impl LoadedTower {
     /// Rejects a tower whose weights are missing, of an unsupported dtype or of the wrong size, a
     /// body with an operator the encoder graph program cannot run, or a body whose output is not
     /// the language model's width.
-    pub fn bind_all(device: &CudaDevice, package: &mut QuantizedPackage) -> Result<Vec<Self>> {
+    pub fn bind_all(
+        device: &CudaDevice,
+        package: &mut QuantizedPackage,
+        wanted: impl Fn(&Modality) -> bool,
+    ) -> Result<Vec<Self>> {
         let declared = package.imported.modalities.clone();
         let hidden = package.imported.model.hidden_size;
         declared
             .into_iter()
+            .filter(|plan| wanted(&plan.modality))
             .filter_map(|plan| Some((plan.modality, plan.tower?)))
             .map(|(modality, tower)| Self::bind(device, package, modality, tower, hidden))
             .collect()

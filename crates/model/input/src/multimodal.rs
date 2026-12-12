@@ -39,9 +39,29 @@ impl Default for MediaLimits {
     }
 }
 impl MediaLimits {
+    /// No media of any modality: a text-only deployment.
+    pub const NONE: Self = Self {
+        images: 0,
+        videos: 0,
+        audios: 0,
+    };
+
+    /// Whether `modality` may appear in a prompt at all; an encoder whose modalities are all
+    /// limited to zero is never needed. A model without a modality ignores its limit.
     #[must_use]
-    pub const fn text_only(self) -> bool {
-        self.images == 0 && self.videos == 0 && self.audios == 0
+    pub const fn allows(self, modality: &Modality) -> bool {
+        match modality {
+            Modality::Image => self.images > 0,
+            Modality::Video => self.videos > 0,
+            Modality::Audio => self.audios > 0,
+            Modality::Text | Modality::Extension(_) => false,
+        }
+    }
+
+    /// Whether images or videos may appear, the inputs a vision tower encodes.
+    #[must_use]
+    pub const fn vision(self) -> bool {
+        self.allows(&Modality::Image) || self.allows(&Modality::Video)
     }
     /// # Errors
     /// Rejects an unbounded video limit; images may be unlimited by default.

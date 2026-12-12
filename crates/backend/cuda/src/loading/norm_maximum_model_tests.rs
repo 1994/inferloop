@@ -50,7 +50,7 @@ fn checkpoint_bits(profile: AttentionProfile, width: usize, narrow: usize) -> Re
             autotune: false,
             chunked_recurrent: true,
             attention_profile: profile,
-            vision: false,
+            media: infer_model_input::MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;
@@ -156,7 +156,7 @@ fn bf16_precise_prefix_matches_canonical_checkpoint_bits() -> Result<()> {
             mtp_depth: 0,
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
-            vision: false,
+            media: infer_model_input::MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

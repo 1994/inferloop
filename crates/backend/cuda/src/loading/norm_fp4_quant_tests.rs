@@ -262,7 +262,7 @@ fn actual_norm_fp4_quant_screen() -> TestResult {
         ModelId::ONE,
         LoadOptions {
             autotune: false,
-            vision: false,
+            media: infer_model_input::MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;
