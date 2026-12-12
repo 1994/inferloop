@@ -46,10 +46,11 @@ const IQ4_NL_BYTES: usize = 18;
 /// Stored bytes of one `IQ4_XS` super-block.
 const IQ4_XS_BYTES: usize = 136;
 /// Every entry of the module.
-const ENTRIES: [&str; 38] = [
+const ENTRIES: [&str; 40] = [
     "expert_nvfp4",
     "expert_mxfp8",
     "expert_q8_0",
+    "expert_bf16",
     "expert_q4_k",
     "expert_q5_k",
     "expert_q6_k",
@@ -58,6 +59,7 @@ const ENTRIES: [&str; 38] = [
     "expert_major_nvfp4",
     "expert_major_mxfp8",
     "expert_major_q8_0",
+    "expert_major_bf16",
     "expert_major_q4_k",
     "expert_major_q5_k",
     "expert_major_q6_k",
@@ -338,9 +340,10 @@ pub(super) fn experts(
     let tokens = out.len() / per_token;
     let x_rows = tokens * if routed_input { active } else { 1 };
     let cells = experts * rows;
+    let dense = matches!(weight, ExpertWeight::Dense(_));
     if x.len() != x_rows * input
         || routes.len() != tokens * active * 2
-        || !input.is_multiple_of(BLOCK)
+        || (!dense && !input.is_multiple_of(BLOCK))
     {
         return Err(Error::invalid("packed expert operands"));
     }
@@ -1061,6 +1064,15 @@ fn bank_arguments(
     head: &[Argument],
 ) -> Result<(&'static str, Vec<Argument>)> {
     Ok(match weight {
+        ExpertWeight::Dense(weights) => {
+            if weights.len() != cells * input {
+                return Err(Error::invalid("dense expert bank extents"));
+            }
+            recording.retain(weights);
+            let mut arguments = head.to_vec();
+            arguments.push(Argument::buffer(weights));
+            ("expert_bf16", arguments)
+        }
         ExpertWeight::Nvfp4 {
             codes,
             scales,

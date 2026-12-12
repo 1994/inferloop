@@ -528,6 +528,102 @@ fn fatbin_moe_ops() {
     verify_moe_fp8_block(&device, &d_x, &d_routes, &x_host, &got_routes, &plan);
 }
 
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_dense_experts_match_reference() {
+    const EXPERTS: usize = 4;
+    const ACTIVE: usize = 2;
+    const ROWS: usize = 48;
+    const INPUT: usize = 256;
+    // Routed pairs from which the launcher takes the expert-major form.
+    const MAJOR_PAIRS: usize = 64;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let moe = &kernels(0).moe;
+    // A bank whose BF16 values are exactly the F32 reference's operands.
+    let weights: Vec<bf16> = (0..EXPERTS * ROWS * INPUT)
+        .map(|index| bf16::from_f32((idx_f32(index % 29) * 0.1).sin()))
+        .collect();
+    let d_weights = device.upload(weights.clone()).expect("dense expert bank");
+    // Three routed pairs stay on the warp-per-output path; eighty take expert-major.
+    for tokens in [3usize, 40] {
+        for routed_input in [false, true] {
+            let x_rows = tokens * if routed_input { ACTIVE } else { 1 };
+            let x: Vec<f32> = (0..x_rows * INPUT)
+                .map(|index| idx_f32(index % 97).mul_add(0.013, -0.6))
+                .collect();
+            let routes: Vec<f32> = (0..tokens)
+                .flat_map(|token| {
+                    [
+                        idx_f32((token + 1) % EXPERTS),
+                        idx_f32((token + 3) % EXPERTS),
+                        1.0,
+                        1.0,
+                    ]
+                })
+                .collect();
+            let d_x = device.upload(x.clone()).expect("x");
+            let d_routes = device.upload(routes).expect("routes");
+            let d_out = device
+                .zeros::<f32>(tokens * ACTIVE * ROWS)
+                .expect("expert output");
+            run_graph(&device, |record| {
+                moe.experts(
+                    record,
+                    &ExpertPlan {
+                        experts: EXPERTS,
+                        active: ACTIVE,
+                        rows: ROWS,
+                        input: INPUT,
+                        routed_input,
+                    },
+                    d_out.buffer(),
+                    d_x.buffer(),
+                    d_routes.buffer(),
+                    ExpertWeight::Dense(d_weights.bf16_buffer()),
+                )
+            })
+            .expect("dense expert projection");
+            let actual = device.read(&d_out).expect("read dense expert output");
+            let major = tokens * ACTIVE >= MAJOR_PAIRS;
+            let mut expected = Vec::with_capacity(actual.len());
+            for token in 0..tokens {
+                for slot in 0..ACTIVE {
+                    let expert = (token + if slot == 0 { 1 } else { 3 }) % EXPERTS;
+                    let x_row = if routed_input {
+                        token * ACTIVE + slot
+                    } else {
+                        token
+                    };
+                    for row in 0..ROWS {
+                        let mut sum = 0.0f32;
+                        for column in 0..INPUT {
+                            let value = x[x_row * INPUT + column];
+                            // Expert-major stages every input row in BF16.
+                            let value = if major {
+                                bf16::from_f32(value).to_f32()
+                            } else {
+                                value
+                            };
+                            sum += weights[(expert * ROWS + row) * INPUT + column].to_f32() * value;
+                        }
+                        expected.push(sum);
+                    }
+                }
+            }
+            let peak = expected.iter().fold(1.0f32, |peak, v| peak.max(v.abs()));
+            for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
+                let diff = (got - want).abs();
+                assert!(
+                    diff <= 1e-4 * peak,
+                    "dense expert output {index} at {tokens} tokens (routed {routed_input}, \
+                     major {major}): {got} vs {want} (diff {diff})"
+                );
+            }
+        }
+    }
+}
+
 fn verify_draft_part1(device: &Device) {
     const ROWS: usize = 4;
     const COLS: usize = 16;

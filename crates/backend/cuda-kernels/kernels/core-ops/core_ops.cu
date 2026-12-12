@@ -1202,42 +1202,6 @@ __global__ void core_moe_combine(
     }
 }
 
-__global__ void core_moe_expert_dense_bf16(
-    float* __restrict__ out,
-    const float* __restrict__ x,
-    const float* __restrict__ routes,
-    const uint16_t* __restrict__ weights,
-    int tokens,
-    int active,
-    int rows,
-    int input,
-    int routed_input) {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid / WARP_SIZE;
-    const int lane = tid % WARP_SIZE;
-    const int out_row = static_cast<int>(blockIdx.x) * WARPS_PER_BLOCK + warp;
-    const int act_idx = static_cast<int>(blockIdx.y);
-    if (act_idx >= tokens * active || out_row >= rows) {
-        return;
-    }
-    const int token = act_idx / active;
-    const int slot = act_idx % active;
-    const int chosen = static_cast<int>(routes[static_cast<int64_t>(token) * (2 * active) + slot]);
-    const int expert = (chosen < 0) ? 0 : chosen;
-    const int x_row = (routed_input != 0) ? act_idx : token;
-    const float* x_ptr = x + static_cast<int64_t>(x_row) * input;
-    const uint16_t* w_ptr =
-        weights + (static_cast<int64_t>(expert) * rows + out_row) * input;
-    float acc = 0.0f;
-    for (int col = lane; col < input; col += WARP_SIZE) {
-        acc += bf16_to_f32(w_ptr[col]) * x_ptr[col];
-    }
-    acc = warp_sum(acc);
-    if (lane == 0) {
-        out[static_cast<int64_t>(act_idx) * rows + out_row] = acc;
-    }
-}
-
 __global__ void core_moe_expert_fp8(
     float* __restrict__ out,
     const float* __restrict__ x,
