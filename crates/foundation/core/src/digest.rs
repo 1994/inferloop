@@ -18,6 +18,3 @@ pub fn lower_hex(bytes: &[u8]) -> String {
     }
     text
 }
-
-#[cfg(test)]
-mod tests;

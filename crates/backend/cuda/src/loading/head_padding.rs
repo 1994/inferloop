@@ -184,12 +184,12 @@ pub fn rotary_frequencies(half: usize, real: usize, theta: f64) -> Vec<f32> {
     clippy::cast_precision_loss,
     reason = "head widths are far below the f32 mantissa"
 )]
-fn width_ratio(real: usize, stored: usize) -> f32 {
+pub(super) fn width_ratio(real: usize, stored: usize) -> f32 {
     real as f32 / stored as f32
 }
 
 /// Lanes of one head: real lanes in order, each half followed by its padding when `halves`.
-fn layout(real: usize, stored: usize, halves: bool) -> Layout {
+pub(super) fn layout(real: usize, stored: usize, halves: bool) -> Layout {
     if halves {
         let (real, stored) = (real / 2, stored / 2);
         (0..2)
@@ -612,6 +612,3 @@ fn chain(
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

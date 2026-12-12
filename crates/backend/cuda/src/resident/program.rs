@@ -20,7 +20,7 @@ mod geometry;
 mod greedy;
 use super::attention_decode;
 #[cfg(all(test, feature = "cuda"))]
-use super::attention_decode::taps_tests;
+use super::attention_decode::tests::taps;
 use super::batch;
 use super::capacity;
 use super::exact_lm_head::ExactLmHeadIndex;
@@ -1491,7 +1491,7 @@ impl DeviceProgram {
 
     #[cfg(test)]
     #[cfg(feature = "cuda")]
-    pub(crate) const fn attention_taps(&self) -> &taps_tests::Taps {
+    pub(crate) const fn attention_taps(&self) -> &taps::Taps {
         &self.attention.taps
     }
 
@@ -2330,3 +2330,7 @@ const fn retained_prompt_lanes(prompts: &[batch::BatchGraph]) -> usize {
         [narrow, .., widest] => narrow.width + widest.width,
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "cuda")]
+mod tests;

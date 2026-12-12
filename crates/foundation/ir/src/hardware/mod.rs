@@ -297,3 +297,6 @@ impl BackendKind {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

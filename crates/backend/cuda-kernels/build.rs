@@ -17,7 +17,7 @@ use std::thread;
 type BuildResult<T> = StdResult<T, Box<dyn Error + Send + Sync>>;
 
 const NVCC_BIN: &str = "nvcc";
-const KERNELS_DIR: &str = "../cuda/kernels";
+const KERNELS_DIR: &str = "kernels";
 const INCLUDE_DIR: &str = "../kernel-api/include";
 const SHARED_HEADER: &str = "../kernel-api/include/infer_math.h";
 const OPT_FLAGS: [&str; 8] = [

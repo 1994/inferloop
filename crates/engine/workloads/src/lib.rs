@@ -5,8 +5,6 @@ mod native;
 mod outputs;
 mod readouts;
 mod recurrent;
-#[cfg(test)]
-mod recurrent_reference_tests;
 mod registry;
 #[cfg(test)]
 mod tests;

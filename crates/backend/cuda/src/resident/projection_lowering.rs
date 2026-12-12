@@ -242,6 +242,3 @@ const fn rows_lowering(
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

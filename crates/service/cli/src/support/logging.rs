@@ -55,6 +55,3 @@ pub fn human_bytes(bytes: u64) -> String {
         format!("{mib:.0} MiB")
     }
 }
-
-#[cfg(all(test, cuda_backend))]
-mod tests;

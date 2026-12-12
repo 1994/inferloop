@@ -80,10 +80,3 @@ pub(super) fn fusion(norm: Norm, consumer: Consumer) -> Option<Fusion> {
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod cell_tests;

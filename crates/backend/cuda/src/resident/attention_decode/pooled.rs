@@ -20,20 +20,20 @@ use std::collections::BTreeMap;
 const MAX_BATCH: usize = 4;
 const ATTENTION_INPUTS: usize = 3;
 const CONTROL_ROWS: usize = 6;
-const CONTROL_TILE: usize = 32;
+pub(super) const CONTROL_TILE: usize = 32;
 const ALIGNMENT: usize = 256;
 
 type Header = [i32; CONTROL_TILE];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Geometry {
-    heads: usize,
-    kv_heads: usize,
-    dim: usize,
+pub(super) struct Geometry {
+    pub(super) heads: usize,
+    pub(super) kv_heads: usize,
+    pub(super) dim: usize,
 }
 
 #[derive(Clone, Copy)]
-struct Layout {
+pub(super) struct Layout {
     geometry: Geometry,
     slots: usize,
     batch: usize,
@@ -60,7 +60,12 @@ fn aligned(bytes: usize) -> Result<u64> {
 }
 
 impl Layout {
-    fn new(geometry: Geometry, slots: usize, capacity: usize, parts: usize) -> Result<Self> {
+    pub(super) fn new(
+        geometry: Geometry,
+        slots: usize,
+        capacity: usize,
+        parts: usize,
+    ) -> Result<Self> {
         let batch = slots.min(MAX_BATCH);
         if batch == 0 {
             return Err(Error::invalid("empty pooled attention"));
@@ -113,9 +118,9 @@ impl Layout {
     }
 }
 
-struct Blueprint {
-    layout: Layout,
-    parameters: BTreeMap<OpId, Header>,
+pub(super) struct Blueprint {
+    pub(super) layout: Layout,
+    pub(super) parameters: BTreeMap<OpId, Header>,
 }
 
 fn blueprints(
@@ -216,7 +221,7 @@ pub(super) fn required_bytes(
         })
 }
 
-struct Buffers {
+pub(super) struct Buffers {
     layout: Layout,
     numerator: Allocation<f32>,
     maxima: Allocation<f32>,
@@ -226,7 +231,7 @@ struct Buffers {
 }
 
 impl Buffers {
-    fn new(device: &CudaDevice, plan: Blueprint) -> Result<Self> {
+    pub(super) fn new(device: &CudaDevice, plan: Blueprint) -> Result<Self> {
         let l = plan.layout;
         l.bytes(plan.parameters.len())?;
         let runtime = device.runtime();
@@ -266,8 +271,8 @@ impl Buffers {
 }
 
 pub(super) struct Workspace {
-    buffers: BTreeMap<Geometry, Buffers>,
-    nodes: BTreeMap<OpId, Geometry>,
+    pub(super) buffers: BTreeMap<Geometry, Buffers>,
+    pub(super) nodes: BTreeMap<OpId, Geometry>,
 }
 
 pub struct Append<'a> {
@@ -486,10 +491,6 @@ impl workspace::Workspace {
             .attend(attention, recording, args)
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
 
 #[cfg(test)]
 thread_local! {

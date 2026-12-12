@@ -76,17 +76,4 @@ fn record_input(
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
 mod tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod pipeline_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod vendor_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod quant_reuse_tests;

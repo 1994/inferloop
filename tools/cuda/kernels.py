@@ -13,12 +13,8 @@ from pathlib import Path
 from fa4 import rebuild_f16
 
 REPO = Path(__file__).resolve().parents[2]
-ROOT = REPO / "crates/backend/cuda/kernels"
+ROOT = REPO / "crates/backend/cuda-kernels/kernels"
 CATALOG = Path(__file__).with_name("kernels.json")
-# Frozen pre-existing SM120-only artifacts tracked by portable-cuda-targets.md.
-# This set may only shrink: every new or updated PTX kernel must target the lowest compute
-# capability required by its instructions (sm_75 / sm_80 / sm_90), never sm_120.
-LEGACY_SM120_KERNELS = frozenset({"image-preprocess"})
 # Portable PTX kernels must stay loadable under the CUDA 13.2 minimum toolkit/driver (PTX 9.2).
 MAX_PORTABLE_PTX_VERSION = (9, 2)
 
@@ -102,7 +98,7 @@ def verify(entry, generated=None):
         "Included header identity differs; regenerate the PTX",
     )
     require(
-        entry["target"] != "sm_120" or entry["name"] in LEGACY_SM120_KERNELS,
+        entry["target"] != "sm_120",
         f"PTX kernel {entry['name']} targets sm_120; compile for the lowest required "
         "compute capability (sm_75/sm_80/sm_90) instead",
     )
@@ -111,7 +107,7 @@ def verify(entry, generated=None):
         re.search(r"\.target\s+" + re.escape(entry["target"]) + r"\b", text),
         "Unexpected PTX target",
     )
-    if entry["name"] not in LEGACY_SM120_KERNELS and entry["builder"] in {"nvcc", "fa4"}:
+    if entry["builder"] in {"nvcc", "fa4"}:
         version_match = re.search(r"^\.version\s+(\d+)\.(\d+)\b", text, re.M)
         require(version_match is not None, "Missing PTX ISA version directive")
         ptx_version = (int(version_match.group(1)), int(version_match.group(2)))

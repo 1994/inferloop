@@ -116,6 +116,3 @@ fn e4m3(code: u8) -> f32 {
             * 2.0f32.powi(i32::from(exponent) - i32::from(E4M3_EXPONENT_BIAS))
     }
 }
-
-#[cfg(test)]
-mod tests;

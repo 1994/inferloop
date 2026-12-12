@@ -67,6 +67,3 @@ fn complete_head(package: &QuantizedPackage) -> bool {
         weight.is_some_and(|weight| weight.shape() == tensor.shape)
     })
 }
-
-#[cfg(test)]
-mod tests;

@@ -12,8 +12,6 @@ use super::fusion_batch;
 use super::metadata;
 use super::nvfp4_gemm;
 use super::prefill_burst;
-#[cfg(test)]
-use super::prefill_demand_tests;
 use super::prefill_projection;
 use super::prefill_projection::{DensePlan, record_fused_norm, record_narrow};
 use super::program;
@@ -22,6 +20,8 @@ use super::recurrent_lowering::Lowering as RecurrentLowering;
 use super::recurrent_prefill;
 use super::shaped::StateTensor;
 use super::slot_rope;
+#[cfg(test)]
+use super::tests::prefill_demand;
 use super::token_readout;
 use super::{
     ActivationArena, ProgramWeights,
@@ -936,7 +936,7 @@ impl BatchBuilder<'_> {
             prompt_row,
         )?;
         #[cfg(test)]
-        let state_prefill = if prefill_demand_tests::enabled() {
+        let state_prefill = if prefill_demand::enabled() {
             Some(self.capture32(
                 arena,
                 metadata,
@@ -1459,7 +1459,7 @@ impl BatchBuilder<'_> {
         let last = readout == PromptReadout::Logits;
         #[cfg(test)]
         let demand = (readout == PromptReadout::StateOnly)
-            .then(|| prefill_demand_tests::StateDemand::new(self.graph));
+            .then(|| prefill_demand::StateDemand::new(self.graph));
         let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
         let dense = DensePlan::new(self.graph, prompt_row.and(self.graph.logits));
         let mlp = prefill_projection::MlpPlan::new(
@@ -2255,7 +2255,7 @@ impl BatchGraph {
         match readout {
             Some(false) => {
                 #[cfg(test)]
-                if !read_hidden && prefill_demand_tests::enabled() {
+                if !read_hidden && prefill_demand::enabled() {
                     let state = selected.map_or(state, |graphs| graphs.state_prefill.as_ref());
                     return Ok(state.unwrap_or(prefill));
                 }
@@ -2506,7 +2506,7 @@ impl BatchGraph {
     }
 }
 
-fn prompt_rotary_values(
+pub(super) fn prompt_rotary_values(
     width: usize,
     lanes: usize,
     position: usize,
@@ -2546,7 +2546,7 @@ fn prompt_rotary_values(
     clippy::too_many_arguments,
     reason = "The staging contract names each launch scalar explicitly instead of hiding them"
 )]
-fn stage_metadata_batch(
+pub(super) fn stage_metadata_batch(
     device: &CudaDevice,
     owner: &Allocation<i32>,
     (upload, staging): (&mut Vec<i32>, &mut PinnedUpload<i32>),
@@ -2836,9 +2836,3 @@ fn slot_arena(device: &CudaDevice, graph: &DataflowGraph, width: usize) -> Resul
         usize::try_from(device.profile()?.arena_budget_bytes()).map_err(device_error)?,
     )
 }
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod metadata_batch_tests;

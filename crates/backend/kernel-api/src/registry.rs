@@ -74,6 +74,3 @@ impl KernelRegistry {
             })
     }
 }
-
-#[cfg(test)]
-mod tests;

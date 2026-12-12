@@ -17,7 +17,7 @@ use infer_ir::{MAX_PLE_NGRAM, PleNgram};
 use infer_models::{PleDeviceFormat, PleHostTable};
 
 /// Sentinel row index instructing the device gather kernel to zero-fill an inactive lane.
-const PLE_INACTIVE_ROW: u32 = u32::MAX;
+pub(super) const PLE_INACTIVE_ROW: u32 = u32::MAX;
 /// Bounded pinned chunk size (16 MiB) used when streaming a raw PLE table into VRAM.
 const PLE_UPLOAD_CHUNK_BYTES: usize = 16 * MIB;
 /// Fraction (`1 / 5 = 20%`) of the effective VRAM budget kept free for KV pages and serving
@@ -682,7 +682,7 @@ impl HostPle {
 
 /// Collect up to `n_prev` oldest-first predecessor tokens for position `index` inside `chunk`,
 /// reading backwards through `chunk[..index]`, `prior`, and `history`.
-fn gather_prev(
+pub(super) fn gather_prev(
     history: &[u32],
     prior: &[u32],
     chunk: &[u32],
@@ -704,6 +704,3 @@ fn gather_prev(
     }
     take
 }
-
-#[cfg(test)]
-mod tests;

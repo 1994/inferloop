@@ -11,8 +11,6 @@ use std::{
     sync::atomic::AtomicUsize, sync::atomic::Ordering, sync::mpsc,
 };
 
-#[cfg(test)]
-mod tests;
 /// Number of concurrent CPU output completion leases.
 const OUTPUT_LEASES: usize = 2;
 

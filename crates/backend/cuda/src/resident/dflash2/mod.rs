@@ -8,11 +8,6 @@
 //! Rings belong to sequences, not pool slots, because a prompt is ingested before its sequence
 //! is bound to a slot.
 pub mod budget;
-#[cfg(test)]
-mod budget_tests;
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod kernels_tests;
 mod weights;
 use infer_cuda_kernels::contract::{
     Buffer, DRAFT_KEY_TILE as KEY_TILE, DRAFT_ROW_TILE as ROW_TILE, DenseSegment, Draft,
@@ -1542,3 +1537,6 @@ fn record_candidates(r: &Recorder<'_>, weights: &DraftWeights, w: &ProposeBuffer
         )
         .map_err(error)
 }
+
+#[cfg(test)]
+mod tests;

@@ -248,16 +248,11 @@ def check_crates():
 
 
 def is_test_source(path, base):
-    """Whether a file under `src/` is a unit test next to its module rather than production code.
+    """Whether a file under `src/` is a unit test inside a module's `tests/` tree.
 
-    The test layout names those files `tests.rs` or `*_tests.rs`, or nests them under a
-    `tests/` module directory; the host scans below hold production code only.
+    Every private unit test sits under `src/**/tests/`, so scans below hold production code only.
     """
-    return (
-        path.name == "tests.rs"
-        or path.stem.endswith("_tests")
-        or "tests" in path.relative_to(base).parts
-    )
+    return "tests" in path.relative_to(base).parts
 
 
 def production_sources(base):

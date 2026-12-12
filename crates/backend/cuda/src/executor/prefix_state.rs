@@ -36,18 +36,18 @@ fn snapshot_position(graph: &DataflowGraph, covered: usize, live: usize) -> Resu
 }
 
 /// Unquantized state by id, as a program holds it.
-type States = BTreeMap<TensorId, Vec<StateTensor>>;
+pub(super) type States = BTreeMap<TensorId, Vec<StateTensor>>;
 
 #[derive(Default)]
 pub struct ProgramSnapshot {
-    states: States,
-    kv: BTreeSet<TensorId>,
-    sparse: BTreeMap<TensorId, usize>,
-    fp8: NarrowCaches,
+    pub(super) states: States,
+    pub(super) kv: BTreeSet<TensorId>,
+    pub(super) sparse: BTreeMap<TensorId, usize>,
+    pub(super) fp8: NarrowCaches,
     /// The paged KV stays in the slot pool's pages, published in its ledger under the
     /// snapshot's tokens; only a slot-resident sequence of that pool can restore it.
-    pages: bool,
-    position: usize,
+    pub(super) pages: bool,
+    pub(super) position: usize,
     pub bytes: u64,
 }
 
@@ -367,7 +367,7 @@ async fn zeroed<T: DType + Element<Marker: KvElement>>(
 
 /// Copy the first `covered` positions of a narrow cache; a failed enqueue fences first, since
 /// earlier copies of the batch may still be running.
-async fn copy_kv(
+pub(super) async fn copy_kv(
     device: &CudaDevice,
     dst: &NarrowState,
     src: &NarrowState,
@@ -600,6 +600,3 @@ impl HostDraftSnapshot {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

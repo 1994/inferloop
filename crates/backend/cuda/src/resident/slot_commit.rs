@@ -31,7 +31,7 @@ pub(super) struct CapturedCommit {
     staging: PinnedUpload<i32>,
 }
 
-struct Inputs<'a> {
+pub(super) struct Inputs<'a> {
     kernels: &'a Kernels,
     staging: &'a Staging,
     parameters: &'a RecurrentParameters,

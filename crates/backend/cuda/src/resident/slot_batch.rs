@@ -2281,4 +2281,4 @@ mod draft;
 
 #[cfg(test)]
 #[cfg(feature = "cuda")]
-mod draft_tests;
+mod tests;

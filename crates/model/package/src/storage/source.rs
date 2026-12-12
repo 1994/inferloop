@@ -255,6 +255,8 @@ pub struct PackageSource {
     /// itself, or the model component of a component-directory package.
     weights: PathBuf,
     config: Option<Vec<u8>>,
+    /// Sibling component configurations keyed by subdirectory name in a component-directory package.
+    components: BTreeMap<String, Vec<u8>>,
     generation_config: OnceLock<Asset>,
     readme: OnceLock<Asset>,
     preprocessor_config: OnceLock<Asset>,
@@ -321,6 +323,7 @@ impl PackageSource {
             let video_preprocessor = preprocessor.clone();
             return Ok(Self {
                 config,
+                components: BTreeMap::new(),
                 generation_config: OnceLock::new(),
                 readme: OnceLock::new(),
                 preprocessor_config: OnceLock::new(),
@@ -335,14 +338,18 @@ impl PackageSource {
                 root,
             });
         }
-        let (weights, config) = match read_optional(&root, "config.json", PREPROCESSOR_MAX_BYTES)? {
-            Some(config) => (root.clone(), Some(config)),
-            None => model_component(registry, &root)?
-                .map_or_else(|| (root.clone(), None), |(dir, config)| (dir, Some(config))),
-        };
+        let (weights, config, components) =
+            match read_optional(&root, "config.json", PREPROCESSOR_MAX_BYTES)? {
+                Some(config) => (root.clone(), Some(config), BTreeMap::new()),
+                None => model_component(registry, &root)?.map_or_else(
+                    || (root.clone(), None, BTreeMap::new()),
+                    |found| (found.weights, Some(found.config), found.siblings),
+                ),
+            };
         Ok(Self {
             weights,
             config,
+            components,
             generation_config: OnceLock::new(),
             readme: OnceLock::new(),
             preprocessor_config: OnceLock::new(),
@@ -396,6 +403,42 @@ impl PackageSource {
     #[must_use]
     pub fn config(&self) -> Option<&[u8]> {
         self.config.as_deref()
+    }
+
+    /// Sibling component `config.json` bytes keyed by subdirectory name for split-directory
+    /// packages; empty for single-directory or GGUF packages.
+    #[must_use]
+    pub const fn component_configs(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.components
+    }
+
+    /// Canonicalized subdirectory for one named component of a split-directory package.
+    ///
+    /// # Errors
+    /// Returns an invalid-input or I/O error if `name` escapes the package root or is not a
+    /// directory.
+    pub fn component_dir(&self, name: &str) -> Result<PathBuf> {
+        let dir = package_path(&self.root, name)?;
+        if !dir.is_dir() {
+            return Err(Error::invalid(format!(
+                "package component {name} is not a directory"
+            )));
+        }
+        Ok(dir)
+    }
+
+    /// Shard files and stored-name map for one named component subdirectory.
+    ///
+    /// # Errors
+    /// Returns an I/O or invalid-input error for missing, escaping, malformed, or inconsistent
+    /// shards.
+    pub fn component_tensor_files(&self, name: &str) -> Result<TensorFiles> {
+        if self.gguf.is_some() {
+            return Err(Error::unsupported(
+                "GGUF tensors are read through GgufPackage",
+            ));
+        }
+        load_tensor_files(&self.component_dir(name)?)
     }
 
     /// `config.json` bytes, which every executable package must provide.
@@ -632,13 +675,21 @@ impl PackageSource {
     }
 }
 
-/// The registered model component of a component-directory package, with its configuration.
+struct DiscoveredComponents {
+    weights: PathBuf,
+    config: Vec<u8>,
+    siblings: BTreeMap<String, Vec<u8>>,
+}
+
+/// The registered model component of a component-directory package, its configuration, and
+/// sibling component configurations keyed by subdirectory name.
 ///
 /// `None` when no subdirectory carries a configuration a registered provider claims, which
 /// leaves the package without a configuration exactly as a bare asset directory.
-fn model_component(registry: &ModelRegistry, root: &Path) -> Result<Option<(PathBuf, Vec<u8>)>> {
+fn model_component(registry: &ModelRegistry, root: &Path) -> Result<Option<DiscoveredComponents>> {
     let entries = read_dir(root).map_err(|e| Error::invalid(e.to_string()))?;
-    let mut components = Vec::new();
+    let mut claimed = Vec::new();
+    let mut siblings = BTreeMap::new();
     for entry in entries {
         let dir = entry.map_err(|e| Error::invalid(e.to_string()))?.path();
         if !dir.is_dir() {
@@ -656,19 +707,23 @@ fn model_component(registry: &ModelRegistry, root: &Path) -> Result<Option<(Path
             continue;
         };
         if registry.resolve(&config).is_ok() {
-            components.push((name, dir, config));
+            claimed.push((name, dir, config));
+        } else {
+            siblings.insert(name, config);
         }
     }
-    if components.len() > 1 {
-        let mut names: Vec<_> = components.iter().map(|(name, ..)| name.as_str()).collect();
+    if claimed.len() > 1 {
+        let mut names: Vec<_> = claimed.iter().map(|(name, ..)| name.as_str()).collect();
         names.sort_unstable();
         return Err(Error::invalid(format!(
             "package has several model components {names:?}; open one of them directly"
         )));
     }
-    Ok(components
-        .pop()
-        .map(|(name, _, config)| (root.join(name), config)))
+    Ok(claimed.pop().map(|(name, _, config)| DiscoveredComponents {
+        weights: root.join(name),
+        config,
+        siblings,
+    }))
 }
 
 /// The `chat_template` field of `tokenizer_config.json`, if present.
@@ -725,7 +780,7 @@ impl PackageProbe {
         let source = PackageSource::open_with(registry, root)?;
         let config = source.require_config()?;
         let provider = registry.resolve(config)?;
-        let imported = provider.import(id, config)?;
+        let imported = provider.import_components(id, config, source.component_configs())?;
         Ok(Self {
             source,
             provider,
@@ -757,6 +812,3 @@ impl PackageProbe {
         self.source.has_text_assets()
     }
 }
-
-#[cfg(test)]
-mod tests;

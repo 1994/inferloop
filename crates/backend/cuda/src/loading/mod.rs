@@ -1106,9 +1106,6 @@ impl LoadedModel {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 /// Attach `options.draft_model` to `package` and verify with its block width.
 fn log_hardware_support(profile: &DeviceProfile, support: HardwareSupport) {
     let kernels = support.kernels;
@@ -1428,68 +1425,4 @@ fn bind_ple(
 }
 
 #[cfg(test)]
-mod support_tests;
-
-#[cfg(test)]
-mod shape_ab_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod prefill_width_tests;
-
-#[cfg(test)]
-mod quant_reuse_model_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod attention_prefill_model_tests;
-
-#[cfg(test)]
-mod decode_path_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod prefill_demand_model_tests;
-
-#[cfg(test)]
-mod parallel_quant_tests;
-
-#[cfg(test)]
-mod parallel_quant_pool_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod pool_gemv_cost_tests;
-
-#[cfg(test)]
-mod pool_gemv_model_tests;
-
-#[cfg(test)]
-mod pool_greedy_lifecycle_tests;
-
-#[cfg(test)]
-mod oxide_attention_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod gated_norm_model_tests;
-
-#[cfg(test)]
-mod prompt_width_bucket_tests;
-
-#[cfg(test)]
-mod norm_maximum_model_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod norm_fp4_quant_tests;
-
-#[cfg(test)]
-mod norm_fp4_model_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-pub(crate) mod nvfp4_fixture_tests;
-
-#[cfg(test)]
-mod vendor_fp4_model_tests;
+pub(crate) mod tests;

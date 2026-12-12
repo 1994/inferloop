@@ -44,8 +44,8 @@ type StagedInputs = Vec<StagedRow>;
 /// each input once for all slots; commits keep the same per-slot/candidate row layout.
 #[derive(Default)]
 pub(super) struct Staging {
-    entries: BTreeMap<(usize, usize), StagedInputs>,
-    roots: BTreeMap<(usize, usize), Allocation<f32>>,
+    pub(super) entries: BTreeMap<(usize, usize), StagedInputs>,
+    pub(super) roots: BTreeMap<(usize, usize), Allocation<f32>>,
 }
 
 impl Staging {
@@ -159,8 +159,8 @@ pub(super) const fn fused_block(value_dim: usize, split: usize) -> usize {
 /// Device facts used by pooled recurrent launch geometry.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ValueDevice {
-    multiprocessors: u32,
-    warp_size: u32,
+    pub(super) multiprocessors: u32,
+    pub(super) warp_size: u32,
 }
 impl ValueDevice {
     pub(super) fn new(device: &CudaDevice) -> Result<Self> {
@@ -456,11 +456,3 @@ pub(super) fn record_commit(
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod staging_tests;

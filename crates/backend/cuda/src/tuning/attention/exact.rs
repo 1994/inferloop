@@ -20,13 +20,13 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-const SCHEMA: &str = "simt-cu:fp8-e4m3-kv:f32-q-out:canonical-d256:original-append:full-bits-and-f64:fixtures4:history-cold-warm-ab-ba-v1";
+pub(super) const SCHEMA: &str = "simt-cu:fp8-e4m3-kv:f32-q-out:canonical-d256:original-append:full-bits-and-f64:fixtures4:history-cold-warm-ab-ba-v1";
 const SUPPORTED_GEOMETRY: (usize, usize, usize) = (24, 4, 256);
 const SUPPORTED_LANES: [usize; 4] = [64, 256, 1024, 2048];
 const SHA256_HEX_LEN: usize = 64;
-const TIMED_FIXTURES: [usize; 2] = [0, 1];
+pub(super) const TIMED_FIXTURES: [usize; 2] = [0, 1];
 
-fn supported(s: Shape) -> bool {
+pub(super) fn supported(s: Shape) -> bool {
     (s.heads, s.kv_heads, s.dim) == SUPPORTED_GEOMETRY
         && SUPPORTED_LANES.contains(&s.lanes)
         && i32::try_from(s.window).is_ok()
@@ -34,7 +34,7 @@ fn supported(s: Shape) -> bool {
 /// The family's records in the shared table section.
 pub const FAMILY: &str = "exact_attention";
 pub type Entry = Qualification<Key, Choice>;
-fn valid(entry: &Entry) -> bool {
+pub(super) fn valid(entry: &Entry) -> bool {
     supported(entry.key.shape)
         && entry.key.schema == SCHEMA
         && !entry.key.hardware.is_empty()
@@ -57,7 +57,7 @@ fn valid(entry: &Entry) -> bool {
             || entry.selected == Choice::RustSimt && entry.confirmed())
 }
 type Memo = Mutex<BTreeMap<Key, Entry>>;
-fn memo() -> &'static Memo {
+pub(super) fn memo() -> &'static Memo {
     static MEMO: OnceLock<Memo> = OnceLock::new();
     MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
@@ -179,7 +179,11 @@ fn cases(
     }
     Ok(Some(cases))
 }
-fn tune(device: &CudaDevice, key: Key, session: &ResidentTuningSession) -> Result<Option<Entry>> {
+pub(super) fn tune(
+    device: &CudaDevice,
+    key: Key,
+    session: &ResidentTuningSession,
+) -> Result<Option<Entry>> {
     let options = JitOptions::default();
     if cfg!(debug_assertions)
         || options.device_debug()
@@ -233,12 +237,6 @@ fn tune(device: &CudaDevice, key: Key, session: &ResidentTuningSession) -> Resul
     }
     Ok(Some(entry))
 }
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod fp8_convert_tests;
 
 #[cfg(test)]
 pub(crate) fn validate_and_cache(

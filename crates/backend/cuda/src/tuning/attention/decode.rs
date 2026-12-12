@@ -50,6 +50,3 @@ pub fn grouped_parts_for(
         .clamp(1, MAX_GROUPED_PARTS);
     Some(limit.next_power_of_two())
 }
-
-#[cfg(test)]
-mod tests;

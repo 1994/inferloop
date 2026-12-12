@@ -20,13 +20,13 @@ use std::process::{Command, Stdio, abort, id};
 use std::thread::{Builder, sleep};
 use std::time::{Duration, Instant};
 
-const WORKER_ENV: &str = "INFER_INTERNAL_CUDA_TUNING_WORKER";
+pub(super) const WORKER_ENV: &str = "INFER_INTERNAL_CUDA_TUNING_WORKER";
 /// The width a preparation reports when it captured no pool and served each sequence on its
 /// own private program (`ConcurrencyInspection::selected`).
 #[cfg(any(cuda_backend, test))]
-const SERIAL_WIDTH: usize = 1;
+pub(super) const SERIAL_WIDTH: usize = 1;
 /// The marker's mode; the launcher appends `:<allocatable bytes>` it measured before starting.
-const WORKER_VALUE: &str = "prepare";
+pub(super) const WORKER_VALUE: &str = "prepare";
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(600);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Bound on waiting for a sent group SIGKILL to arrive before aborting instead.
@@ -36,7 +36,7 @@ const SELF_KILL_GRACE: Duration = Duration::from_secs(1);
 /// its launcher saw before starting it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Launch {
-    free_bytes: u64,
+    pub(super) free_bytes: u64,
 }
 
 /// Returns the selection to serve with, and the launch when this process is the preparation
@@ -77,7 +77,7 @@ pub(super) fn prepare(mut selection: Selection) -> Result<(Selection, Option<Lau
 /// pool measured no pooled shapes, so it bounds nothing: private programs serve concurrently up to
 /// the memory bound, and clamping to its serial width would serve one request at a time.
 #[cfg(any(cuda_backend, test))]
-const fn pool_bound(width: usize) -> Option<usize> {
+pub(super) const fn pool_bound(width: usize) -> Option<usize> {
     if width > SERIAL_WIDTH {
         Some(width)
     } else {
@@ -161,7 +161,7 @@ pub(super) fn record_prepared(device: usize, launch: Launch, width: Option<usize
 
 /// The command line without [`HOST_ONLY_OPTIONS`], in either `--name value` or `--name=value`
 /// form. Anything else, including options this list does not know, still keys the preparation.
-fn geometry_arguments(arguments: impl IntoIterator<Item = OsString>) -> Vec<Vec<u8>> {
+pub(super) fn geometry_arguments(arguments: impl IntoIterator<Item = OsString>) -> Vec<Vec<u8>> {
     let mut kept = Vec::new();
     let mut skip_value = false;
     for argument in arguments {
@@ -188,13 +188,13 @@ fn geometry_arguments(arguments: impl IntoIterator<Item = OsString>) -> Vec<Vec<
 
 impl Launch {
     /// The worker marker that carries this launch.
-    fn marker(self) -> String {
+    pub(super) fn marker(self) -> String {
         format!("{WORKER_VALUE}:{}", self.free_bytes)
     }
 }
 
 /// The launch a worker marker carries; `None` for a process that is not a preparation worker.
-fn worker_mode(value: Option<&OsStr>) -> Result<Option<Launch>> {
+pub(super) fn worker_mode(value: Option<&OsStr>) -> Result<Option<Launch>> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -207,7 +207,7 @@ fn worker_mode(value: Option<&OsStr>) -> Result<Option<Launch>> {
 }
 
 /// Test atomic-cache replacement permissions without creating an empty tuning table.
-fn writable_cache(path: &Path) -> bool {
+pub(super) fn writable_cache(path: &Path) -> bool {
     if path.file_name().is_none() {
         return false;
     }
@@ -227,11 +227,11 @@ fn writable_cache(path: &Path) -> bool {
 }
 
 /// The pipe stays open through wait; closing it cancels an orphaned preparation group.
-fn run_worker(command: &mut Command) -> Result<()> {
+pub(super) fn run_worker(command: &mut Command) -> Result<()> {
     run_worker_for(command, PREPARATION_TIMEOUT)
 }
 
-fn run_worker_for(command: &mut Command, timeout: Duration) -> Result<()> {
+pub(super) fn run_worker_for(command: &mut Command, timeout: Duration) -> Result<()> {
     let mut child = command
         .process_group(0)
         .stdin(Stdio::piped())
@@ -274,7 +274,7 @@ fn run_worker_for(command: &mut Command, timeout: Duration) -> Result<()> {
 
 /// The child owns its process group, including any JIT compiler subprocesses. Returns whether
 /// the signal was sent.
-fn kill_group(group: u32) -> bool {
+pub(super) fn kill_group(group: u32) -> bool {
     // `kill` runs in its own process group: inside the target group it would kill itself too and
     // report failure, so the caller would abort before the group's SIGKILL arrives.
     Command::new("/bin/kill")
@@ -286,7 +286,7 @@ fn kill_group(group: u32) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn monitor_parent() -> Result<()> {
+pub(super) fn monitor_parent() -> Result<()> {
     let monitor = Builder::new()
         .name("cuda-tuning-parent".into())
         .spawn(|| {
@@ -307,6 +307,3 @@ fn monitor_parent() -> Result<()> {
 fn io_error(error: &io::Error) -> Error {
     Error::new(ErrorCode::Backend, error.to_string())
 }
-
-#[cfg(test)]
-mod tests;

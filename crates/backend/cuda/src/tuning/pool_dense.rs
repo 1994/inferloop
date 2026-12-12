@@ -456,7 +456,7 @@ impl Search<'_> {
         verify(&self.baseline.output(self.device)?, self.legacy_expected)
     }
 }
-fn tune(
+pub(super) fn tune(
     device: &CudaDevice,
     weight: &Matrix<bf16>,
     key: Key,
@@ -519,9 +519,6 @@ fn tune(
 }
 
 #[cfg(test)]
-mod tests;
-
-#[cfg(test)]
 std::thread_local! {
     static PRIVATE_REFERENCE: Cell<bool> = const { Cell::new(false) };
 }
@@ -544,3 +541,6 @@ pub(crate) fn with_private_reference<T>(run: impl FnOnce() -> T) -> T {
     let _restore = Restore(PRIVATE_REFERENCE.with(|enabled| enabled.replace(true)));
     run()
 }
+
+#[cfg(test)]
+mod tests;

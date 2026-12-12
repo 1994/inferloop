@@ -78,7 +78,7 @@ pub fn multimodal_assets_from_source(
 ) -> Result<Option<Arc<MultimodalAssets>>> {
     let config = source.require_config()?;
     let provider = default_registry().resolve(config)?;
-    let imported = provider.import(ModelId::ONE, config)?;
+    let imported = provider.import_components(ModelId::ONE, config, source.component_configs())?;
     if imported.modalities.is_empty() {
         return Ok(None);
     }

@@ -81,6 +81,3 @@ impl fmt::Debug for StorageLocation {
         write!(formatter, "StorageLocation({self})")
     }
 }
-
-#[cfg(test)]
-mod tests;

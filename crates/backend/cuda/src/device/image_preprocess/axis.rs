@@ -216,6 +216,3 @@ fn cubic(value: f64) -> f64 {
         0.0
     }
 }
-
-#[cfg(test)]
-mod tests;

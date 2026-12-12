@@ -316,6 +316,3 @@ fn rgb_bytes(dimensions: [usize; 2]) -> Result<usize> {
         .and_then(|value| value.checked_mul(RGB_CHANNELS))
         .ok_or_else(|| Error::invalid("image dimensions overflow"))
 }
-
-#[cfg(test)]
-mod tests;

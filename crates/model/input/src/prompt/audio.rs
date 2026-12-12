@@ -382,6 +382,3 @@ pub(super) fn audio_layout<'a>(
         positions: None,
     })
 }
-
-#[cfg(test)]
-mod tests;

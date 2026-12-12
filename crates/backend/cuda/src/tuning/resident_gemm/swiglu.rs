@@ -253,7 +253,7 @@ impl Search<'_> {
         verify(&self.base.bytes(self.device)?, self.expected)
     }
 }
-fn tune(
+pub(super) fn tune(
     device: &CudaDevice,
     weights: (&ProjectionWeight, &ProjectionWeight),
     scales: (f32, f32),

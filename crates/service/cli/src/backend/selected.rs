@@ -470,6 +470,3 @@ pub fn load(path: &Path, memory_mib: u64, selection: &Selection) -> Result<Selec
         )),
     }
 }
-
-#[cfg(all(test, metal_backend))]
-mod readout_tests;

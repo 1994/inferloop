@@ -1,16 +1,12 @@
 //! Device-resident projection, activation and residual for one vision block.
 use super::launches::capture;
 use super::program::{COLUMN_TILE, TOKEN_TILE, activation, projection_output};
-use super::weights::MlpLayer;
+pub(super) use super::weights::MlpLayer;
 use crate::device::CudaDevice;
 use crate::resident::buffers::buffer;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Gelu, VisionDense};
 use infer_cuda_kernels::runtime::Allocation;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
 
 /// Keep both projections and the GELU output on the device until the residual is added.
 pub(super) fn run(

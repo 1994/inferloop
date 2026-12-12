@@ -9,15 +9,15 @@ use std::sync::{Arc, Condvar, Mutex};
 const DEVICE_WORKER: usize = 0;
 
 #[derive(Default)]
-struct Worker {
-    idle: bool,
+pub(super) struct Worker {
+    pub(super) idle: bool,
     notified: bool,
 }
 
-struct State {
+pub(super) struct State {
     jobs: VecDeque<Job>,
     device_jobs: VecDeque<Job>,
-    workers: Vec<Worker>,
+    pub(super) workers: Vec<Worker>,
     preferred: usize,
     closed: bool,
 }
@@ -29,7 +29,7 @@ enum Lane {
 }
 
 pub(super) struct WorkQueue {
-    state: Mutex<State>,
+    pub(super) state: Mutex<State>,
     ready: Vec<Condvar>,
     capacity: usize,
 }
@@ -172,6 +172,3 @@ impl Drop for WorkSender {
         self.0.close();
     }
 }
-
-#[cfg(test)]
-mod tests;

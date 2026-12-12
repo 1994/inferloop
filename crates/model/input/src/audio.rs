@@ -220,7 +220,7 @@ const fn reflected(samples: &[f32], position: usize, pad: usize) -> f32 {
     samples[index]
 }
 
-const fn index(value: usize) -> f64 {
+pub const fn index(value: usize) -> f64 {
     #[expect(
         clippy::cast_precision_loss,
         reason = "frame and bin indices are far below 2^52"
@@ -283,41 +283,41 @@ fn mel_filters(bins: usize, frequencies: usize, sampling_rate: usize) -> Result<
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Complex {
-    re: f64,
-    im: f64,
+pub struct Complex {
+    pub(super) re: f64,
+    pub(super) im: f64,
 }
 
 impl Complex {
-    const ZERO: Self = Self { re: 0.0, im: 0.0 };
-    const fn real(re: f64) -> Self {
+    pub(super) const ZERO: Self = Self { re: 0.0, im: 0.0 };
+    pub(super) const fn real(re: f64) -> Self {
         Self { re, im: 0.0 }
     }
-    fn mul(self, other: Self) -> Self {
+    pub(super) fn mul(self, other: Self) -> Self {
         Self {
             re: self.re.mul_add(other.re, -self.im * other.im),
             im: self.re.mul_add(other.im, self.im * other.re),
         }
     }
-    fn add(self, other: Self) -> Self {
+    pub(super) fn add(self, other: Self) -> Self {
         Self {
             re: self.re + other.re,
             im: self.im + other.im,
         }
     }
-    fn norm_sqr(self) -> f64 {
+    pub(super) fn norm_sqr(self) -> f64 {
         self.re.mul_add(self.re, self.im * self.im)
     }
 }
 
 /// Mixed-radix decimation-in-time FFT for lengths whose prime factors are at most 7.
-struct Fft {
+pub struct Fft {
     /// `exp(-2 pi i j / n)` for `j` in `0..n`.
     twiddles: Box<[Complex]>,
 }
 
 impl Fft {
-    fn new(n: usize) -> Result<Self> {
+    pub(super) fn new(n: usize) -> Result<Self> {
         let mut rest = n;
         for radix in 2..=MAX_RADIX {
             while rest.is_multiple_of(radix) {
@@ -342,7 +342,7 @@ impl Fft {
     }
 
     /// `out[k] = sum_n input[n] exp(-2 pi i k n / N)`.
-    fn transform(&self, input: &[Complex], out: &mut [Complex]) {
+    pub(super) fn transform(&self, input: &[Complex], out: &mut [Complex]) {
         self.step(input, 0, 1, out);
     }
 
@@ -380,6 +380,3 @@ impl Fft {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

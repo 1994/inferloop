@@ -157,7 +157,7 @@ fn slot_lanes(slot: usize, metadata: &[Allocation<i32>]) -> Result<slot_recurren
     })
 }
 
-fn validate_commits(pending: &[usize], commits: &[(usize, usize)]) -> Result<()> {
+pub(super) fn validate_commits(pending: &[usize], commits: &[(usize, usize)]) -> Result<()> {
     let mut seen = vec![false; pending.len()];
     for &(slot, accepted) in commits {
         let Some(&count) = pending.get(slot) else {
@@ -609,7 +609,7 @@ impl BatchBuilder<'_> {
     }
 
     /// Lanes of a `slots`-slot, `verify`-wide graph, after checking the geometry fits.
-    fn verify_lanes(&self, slots: usize, verify: usize, caches: usize) -> Result<usize> {
+    pub(super) fn verify_lanes(&self, slots: usize, verify: usize, caches: usize) -> Result<usize> {
         let lanes = slots
             .checked_mul(verify)
             .ok_or_else(|| Error::invalid("slot verify width overflow"))?;
@@ -1051,7 +1051,7 @@ type VerifyMetadata = Option<(u32, usize, usize)>;
 
 /// Validate each active slot's state cursor before updating device metadata. Rotary
 /// coordinates are independent of the state cursor for multimodal prompts.
-fn verify_lanes(
+pub(super) fn verify_lanes(
     lanes: &[SlotVerifyLane],
     cursors: &[usize],
     verify: usize,
@@ -1085,7 +1085,3 @@ fn verify_lanes(
     }
     Ok(per_lane)
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;

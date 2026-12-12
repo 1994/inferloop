@@ -25,6 +25,3 @@ pub fn for_model(capacity: usize, model_limit: usize) -> Result<usize> {
     }
     padded(capacity)
 }
-
-#[cfg(test)]
-mod tests;

@@ -99,6 +99,3 @@ impl DeviceTimelines {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

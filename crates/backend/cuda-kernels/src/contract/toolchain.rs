@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// Executable name of the cuTile PTX/TileIR assembler.
-const TILEIRAS_BIN: &str = if cfg!(windows) {
+pub(super) const TILEIRAS_BIN: &str = if cfg!(windows) {
     "tileiras.exe"
 } else {
     "tileiras"
@@ -88,7 +88,7 @@ pub fn check_tileiras_in(path_env: Option<&OsStr>, candidates: &[PathBuf]) -> Re
     ))
 }
 
-fn parse_cuda_dir_version(name: &str) -> Option<(u32, u32)> {
+pub(super) fn parse_cuda_dir_version(name: &str) -> Option<(u32, u32)> {
     let suffix = name.strip_prefix("cuda-")?;
     let (major, minor) = suffix.split_once('.')?;
     Some((major.parse().ok()?, minor.parse().ok()?))
@@ -110,6 +110,3 @@ fn is_executable(path: &Path) -> bool {
 fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
-
-#[cfg(test)]
-mod tests;

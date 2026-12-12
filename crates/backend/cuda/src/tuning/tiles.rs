@@ -106,6 +106,3 @@ const fn grid_ctas(rows: usize, outputs: usize, tile_m: usize, tile_n: usize) ->
     rows.div_ceil(tile_m)
         .saturating_mul(outputs.div_ceil(tile_n))
 }
-
-#[cfg(test)]
-mod tests;

@@ -183,6 +183,3 @@ thread_local! {
     pub(super) static LEGACY_FLAT_CAPTURE: Cell<bool> =
         const { Cell::new(false) };
 }
-
-#[cfg(test)]
-mod tests;

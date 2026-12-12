@@ -101,6 +101,3 @@ impl QueryPool {
         ))
     }
 }
-
-#[cfg(test)]
-mod tests;

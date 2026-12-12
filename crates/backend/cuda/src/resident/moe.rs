@@ -530,11 +530,4 @@ pub(super) fn validate_node(
 
 #[cfg(test)]
 #[cfg(feature = "cuda")]
-use infer_cuda_kernels::tile::moe::moe as kernels;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod packed_tests;
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
+pub(super) use infer_cuda_kernels::tile::moe::moe as kernels;

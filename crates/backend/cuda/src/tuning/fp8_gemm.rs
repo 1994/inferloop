@@ -1,9 +1,6 @@
 //! Hardware-scoped FP8 channel GEMM tuning on immutable loaded weights.
 //! Every candidate uses the original quantizer and passes full-output finite/bitwise gates.
 
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-use super::TilingTable;
 use super::projection_budget::{GEMM_RANK, ProjectionKind};
 use super::resident_gemm::{MeasurementOrder, PairedTimes, ResidentTuningSession};
 use super::search::{self, Protocol, Record};
@@ -46,7 +43,7 @@ use std::{
 
 pub(crate) mod probe_inputs;
 
-const CONTRACT: &str = "fp8-channel-exact-v2:row-pad-pow2:maxabs/448:floor1e-12:clip448:e4m3-rne:mma-k128-f32:lt-scalar32f-scales1:fastaccum0:col-tn:raw*xs*ws:rn-ftz0:align256:workspace0:four-fixtures:exact-native-or-verified-lt-optin:search-ab-confirm-ba:tile-m128";
+pub(super) const CONTRACT: &str = "fp8-channel-exact-v2:row-pad-pow2:maxabs/448:floor1e-12:clip448:e4m3-rne:mma-k128-f32:lt-scalar32f-scales1:fastaccum0:col-tn:raw*xs*ws:rn-ftz0:align256:workspace0:four-fixtures:exact-native-or-verified-lt-optin:search-ab-confirm-ba:tile-m128";
 /// Each non-dominated native tile can need AB and BA trials; native has one BA fallback.
 pub(crate) const fn search_trials(shape: [usize; GEMM_RANK]) -> usize {
     let native = feasible_row_tiles(shape[0]).len() * feasible_column_tiles(shape[1]).len();
@@ -57,8 +54,8 @@ const PERIOD: usize = 131;
 const STRIDE: usize = 17;
 const CENTER: f32 = 65.0;
 const DIVISOR: f32 = 37.0;
-const FIXTURES: usize = 4;
-const FIXTURE_RANDOM: usize = 3;
+pub(super) const FIXTURES: usize = 4;
+pub(super) const FIXTURE_RANDOM: usize = 3;
 const RANDOM_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
 const RANDOM_SEED: u64 = 0xd1b5_4a32_d192_ed03;
 const RANDOM_SHIFT: u32 = 29;
@@ -301,7 +298,11 @@ fn proofs() -> &'static Proofs {
     static PROOFS: OnceLock<Proofs> = OnceLock::new();
     PROOFS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
-fn remembered(weight: &ProjectionWeight, key: &Key, choice: Choice) -> Result<Option<bool>> {
+pub(super) fn remembered(
+    weight: &ProjectionWeight,
+    key: &Key,
+    choice: Choice,
+) -> Result<Option<bool>> {
     let ProjectionWeight::Fp8(codes, scales) = weight else {
         return Err(Error::invalid("FP8 channel proof weight"));
     };
@@ -391,7 +392,7 @@ fn memo() -> &'static Memo {
     MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-struct Captured {
+pub(super) struct Captured {
     graph: Graph,
     output: Allocation<f32>,
     _vendor: Option<vendor_fp8::CaptureOwner>,
@@ -400,7 +401,7 @@ struct Captured {
     _xs: Allocation<f32>,
     _weight: ProjectionWeight,
 }
-fn inputs(m: usize, k: usize, fixture: usize) -> Result<Vec<f32>> {
+pub(super) fn inputs(m: usize, k: usize, fixture: usize) -> Result<Vec<f32>> {
     let length = m
         .checked_mul(k)
         .ok_or_else(|| Error::invalid("FP8 tuning input overflow"))?;
@@ -542,7 +543,7 @@ impl Captured {
         Ok(())
     }
 }
-fn bitwise(actual: &[f32], expected: &[f32]) -> Result<()> {
+pub(super) fn bitwise(actual: &[f32], expected: &[f32]) -> Result<()> {
     if actual.is_empty()
         || actual.len() != expected.len()
         || actual
@@ -556,7 +557,7 @@ fn bitwise(actual: &[f32], expected: &[f32]) -> Result<()> {
     }
     Ok(())
 }
-fn verify(
+pub(super) fn verify(
     device: &CudaDevice,
     support: &mut vendor_fp8::Support,
     weight: &ProjectionWeight,
@@ -649,7 +650,7 @@ fn trial(
     }
     Ok(measured)
 }
-fn cached_gate(
+pub(super) fn cached_gate(
     device: &CudaDevice,
     support: &mut vendor_fp8::Support,
     weight: &ProjectionWeight,
@@ -798,7 +799,7 @@ fn paired_trial(
     measured
 }
 
-fn tune(
+pub(super) fn tune(
     device: &CudaDevice,
     support: &mut vendor_fp8::Support,
     weight: &ProjectionWeight,
@@ -1010,6 +1011,6 @@ pub(crate) fn select(
         }
     }
 }
+
 #[cfg(test)]
-#[cfg(feature = "cuda")]
 mod tests;

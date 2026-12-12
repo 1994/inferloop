@@ -5,11 +5,11 @@ use infer_core::{Error, Result};
 use serde::Serialize;
 
 /// Tile row choices supported by the decode GEMV kernels.
-const SUPPORTED_TILE_ROWS: [usize; 5] = [1, 2, 4, 8, 16];
+pub(super) const SUPPORTED_TILE_ROWS: [usize; 5] = [1, 2, 4, 8, 16];
 /// Tile column bounds supported by the decode GEMV kernels.
-const MIN_TILE_COLUMNS: usize = 64;
+pub(super) const MIN_TILE_COLUMNS: usize = 64;
 /// Tile column bounds supported by the decode GEMV kernels.
-const MAX_TILE_COLUMNS: usize = 32768;
+pub(super) const MAX_TILE_COLUMNS: usize = 32768;
 /// Bounded candidate set for decode tiling search; the original tile stays first.
 const DECODE_TILE_CANDIDATES: [(usize, usize); 15] = [
     (4, 128),
@@ -100,6 +100,3 @@ impl LinearStrategy for DecodeSearch {
 pub fn default_tiling() -> Result<LinearTiling> {
     LinearTiling::new(DEFAULT_TILE_ROWS, DEFAULT_TILE_COLUMNS)
 }
-
-#[cfg(test)]
-mod tests;

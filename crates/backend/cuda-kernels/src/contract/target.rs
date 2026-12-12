@@ -24,12 +24,8 @@ pub enum Arch {
 const PORTABLE_IMAGE_MIN_SM: u32 = 70;
 /// Bidirectional encoder Tensor-Core kernels require Ampere (`sm_80`) or newer.
 const ENCODER_OPS_MIN_SM: u32 = 80;
-/// The image program compiled for the measured Blackwell compute capability.
-const SPECIALIZED_IMAGE_SM: u32 = 120;
 /// Driver API version needed to JIT the CUDA 11.8 portable PTX.
 const PORTABLE_IMAGE_MIN_DRIVER: u32 = 11_080;
-/// Driver API version needed to JIT the CUDA 13.4 specialized PTX.
-const SPECIALIZED_IMAGE_MIN_DRIVER: u32 = 13_040;
 /// Compute capability digits: `sm_<major><minor>` reads as `major * 10 + minor`.
 const SM_MAJOR_SCALE: u32 = 10;
 /// Dense Ampere (`sm_80`) BF16/F32-accumulate operations per SM per clock (A100 whitepaper).
@@ -64,10 +60,10 @@ const DENSE_PRODUCTS: u128 = 2;
 /// Image preprocessing program an architecture and driver can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageKernel {
-    /// CUDA 11.8 PTX, for compute capability 7.0 or later.
+    /// CUDA 11.8 PTX, for Volta (`sm_70`) or AOT fallback when no fatbin is embedded.
     Portable,
-    /// CUDA 13.4 PTX specialized for SM120.
-    Sm120,
+    /// Multi-architecture (`sm_75+`) build-time fatbin compiled by `nvcc`.
+    Fatbin,
 }
 
 /// Architectural operations per SM per clock, not a table indexed by GPU marketing names.
@@ -351,13 +347,11 @@ impl Arch {
                 "CUDA driver API {driver} cannot load the image processor; CUDA 11.8 or newer is required"
             )));
         }
-        Ok(Some(
-            if sm == SPECIALIZED_IMAGE_SM && driver >= SPECIALIZED_IMAGE_MIN_DRIVER {
-                ImageKernel::Sm120
-            } else {
-                ImageKernel::Portable
-            },
-        ))
+        Ok(Some(if sm >= FATBIN_SM75_MIN {
+            ImageKernel::Fatbin
+        } else {
+            ImageKernel::Portable
+        }))
     }
 
     const fn compute_capability(self) -> u32 {
@@ -393,6 +387,3 @@ impl Arch {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -16,10 +16,6 @@ use infer_models::{QuantizedPackage, TensorDtype};
 use infer_spi::ModalityEncoder;
 use std::collections::BTreeMap;
 
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod device_tower_tests;
-
 /// Encoded staging limit for one vision tensor; the largest is a 4608×4608 merger projection.
 const STAGING_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -114,14 +110,14 @@ pub struct MergerLayer {
 
 /// Resident vision-encoder weights keyed by canonical slot.
 pub struct VisionWeights {
-    tensors: BTreeMap<String, Allocation<bf16>>,
-    attention: Vec<AttentionLayer>,
-    mlp: Vec<MlpLayer>,
-    merger: Option<MergerLayer>,
+    pub(super) tensors: BTreeMap<String, Allocation<bf16>>,
+    pub(super) attention: Vec<AttentionLayer>,
+    pub(super) mlp: Vec<MlpLayer>,
+    pub(super) merger: Option<MergerLayer>,
     /// Deepstack mergers, in encoder declaration order.
-    deepstack: Vec<MergerLayer>,
+    pub(super) deepstack: Vec<MergerLayer>,
     /// Host copy of the learned position table, gathered per image without a device round trip.
-    positions: Vec<f32>,
+    pub(super) positions: Vec<f32>,
 }
 
 impl VisionWeights {

@@ -49,11 +49,12 @@ rust_lint_checks() {
     cargo clippy --locked -p infer-backend-cuda --no-default-features --all-targets -- -D warnings
     cargo clippy --locked --workspace --exclude infer-backend-cuda --all-targets -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --exclude infer-backend-cuda --no-deps
-    cpu_checks
 }
 
 rust_release_checks() {
     cargo build --locked --release -p infer-cli --no-default-features
+    mkdir -p artifacts/cpu-completion
+    cargo run --locked --release -p infer-cpu-bench > artifacts/cpu-completion/allocation.json
 }
 
 # The workspace test entries, the one place they are listed: `make test` runs these and nothing
@@ -99,11 +100,20 @@ PY
     fi
 }
 
+# Narrowed macOS/Metal test and lint gate for CI: covers the crates with macOS- or
+# Metal-specific code (`infer-core` placement, `infer-backend-metal`, `infer-cli` Metal
+# selection, `infer-build` macOS SDK discovery). Cross-platform workspace crates run on Linux.
+test_macos_checks() {
+    python3 tools/check/test-report.py --entry macos -- \
+        cargo test --locked -p infer-core -p infer-backend-metal -p infer-cli -p infer-build --lib --bins --tests
+    cargo clippy --locked -p infer-core -p infer-backend-metal -p infer-cli -p infer-build --all-targets -- -D warnings
+}
+
 cpu_checks() {
     cargo fmt -p infer-cpu-bench --check
-    CARGO_TARGET_DIR=target/cpu-bench cargo clippy --locked -p infer-cpu-bench --all-targets -- -D warnings
+    cargo clippy --locked -p infer-cpu-bench --all-targets -- -D warnings
     mkdir -p artifacts/cpu-completion
-    CARGO_TARGET_DIR=target/cpu-bench cargo run --locked --release -p infer-cpu-bench > artifacts/cpu-completion/allocation.json
+    cargo run --locked --release -p infer-cpu-bench > artifacts/cpu-completion/allocation.json
 }
 
 tool_checks() {
@@ -148,22 +158,31 @@ cuda_bindgen_env() {
 # Headless CUDA half. Needs the Toolkit headers and libclang to compile, but never opens a device,
 # so it runs on a hosted runner. This is the only check that compiles the cuda-gated `#[cfg(test)]`
 # modules: without it a test-only break stays invisible to every other gate.
-cuda_hosted_checks() {
+cuda_hosted_lint_checks() {
     cuda_bindgen_env
-    python3 tools/cuda/kernels.py verify
-    cargo clippy --locked -p infer-backend-cuda --features cuda --all-targets -- -D warnings
-    cargo clippy --locked -p infer-cli --features cuda --all-targets -- -D warnings
+    cargo clippy --locked -p infer-backend-cuda -p infer-cli \
+        --features infer-backend-cuda/cuda,infer-cli/cuda --all-targets -- -D warnings
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked -p infer-backend-cuda --features cuda --no-deps
+    # Both kernel sources must keep building together; only this job has the headers for it.
+    cargo clippy --locked -p infer-cuda-kernels --features tile,aot --all-targets -- -D warnings
+}
+
+cuda_hosted_test_checks() {
+    cuda_bindgen_env
     # Release optimization and assertions, reporting what it collected. The suite branches on
     # `cfg!(debug_assertions)` where the two differ; `hosted-test` keeps them and skips LTO.
     python3 tools/check/test-report.py --entry cuda -- \
         cargo test --locked --profile hosted-test -p infer-backend-cuda --features cuda
     python3 tools/check/test-report.py --entry cli-cuda -- \
-        cargo test --locked -p infer-cli --features cuda
-    RUSTDOCFLAGS="-D warnings" cargo doc --locked -p infer-backend-cuda --features cuda --no-deps
-    # Both kernel sources must keep building together; only this job has the headers for it.
-    cargo clippy --locked -p infer-cuda-kernels --features tile,aot --all-targets -- -D warnings
+        cargo test --locked --profile hosted-test -p infer-cli --features cuda
     # Compile the device example without running it: the kernels need a GPU on the next step.
     cargo build --locked --profile hosted-test -p infer-backend-cuda --features cuda --example cuda-kernels
+}
+
+cuda_hosted_checks() {
+    python3 tools/cuda/kernels.py verify
+    cuda_hosted_lint_checks
+    cuda_hosted_test_checks
 }
 
 # Device acceptance. Requires a driver plus a `tileiras` that supports the installed device.
@@ -200,8 +219,8 @@ metal_checks() {
 
 msrv_checks() {
     CARGO_TARGET_DIR=target/msrv cargo +1.90.0 check --locked -p infer-cli --no-default-features
+    # `infer-cpu-bench` and `infer-build` are workspace members checked here under MSRV.
     CARGO_TARGET_DIR=target/msrv cargo +1.90.0 check --locked --workspace --exclude infer-backend-cuda --all-targets
-    CARGO_TARGET_DIR=target/cpu-bench-msrv cargo +1.90.0 check --locked --manifest-path tools/bench/cpu/Cargo.toml --all-targets
 }
 
 linux_checks() {
@@ -220,7 +239,7 @@ linux_numa_checks() {
         exit 1
     fi
     python3 tools/check/test-report.py --entry numa -- \
-        cargo test --locked --release -p infer-core placement::native::numa:: -- \
+        cargo test --locked --release -p infer-core placement::native::tests::numa:: -- \
         --ignored --test-threads=1
 }
 
@@ -237,17 +256,20 @@ case "${1:-all}" in
     rust-lint) rust_lint_checks ;;
     rust-release) rust_release_checks ;;
     test) test_checks ;;
+    test-macos) test_macos_checks ;;
     tools) tool_checks ;;
     security) security_checks ;;
     secrets) secrets_checks ;;
     metal) metal_checks ;;
     cuda) cuda_checks ;;
     cuda-hosted) cuda_hosted_checks ;;
+    cuda-hosted-lint) cuda_hosted_lint_checks ;;
+    cuda-hosted-test) cuda_hosted_test_checks ;;
     cuda-aot) cuda_aot_checks ;;
     cpu) cpu_checks ;;
     msrv) msrv_checks ;;
     linux) linux_checks ;;
     linux-numa) linux_numa_checks ;;
     attention) bash tools/bench/safe-run.sh --memory-gib 16 bash tools/bench/attention.sh ;;
-    *) echo "usage: $0 [all|rust|rust-lint|rust-release|test|tools|security|metal|cuda|cuda-hosted|cuda-aot|cpu|msrv|linux|linux-numa|attention]" >&2; exit 2 ;;
+    *) echo "usage: $0 [all|rust|rust-lint|rust-release|test|test-macos|tools|security|metal|cuda|cuda-hosted|cuda-hosted-lint|cuda-hosted-test|cuda-aot|cpu|msrv|linux|linux-numa|attention]" >&2; exit 2 ;;
 esac

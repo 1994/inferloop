@@ -366,6 +366,3 @@ pub(super) fn terminal(
         Ok(("completed", None))
     }
 }
-
-#[cfg(test)]
-mod tests;

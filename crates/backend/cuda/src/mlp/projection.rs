@@ -21,9 +21,9 @@ use std::sync::Arc;
 
 /// A row-major `[rows, columns]` matrix in device memory; a graph that records it keeps it alive.
 pub struct Matrix<T: DType> {
-    memory: Allocation<T>,
-    rows: usize,
-    columns: usize,
+    pub(super) memory: Allocation<T>,
+    pub(super) rows: usize,
+    pub(super) columns: usize,
 }
 
 impl<T: DType> Clone for Matrix<T> {
@@ -363,7 +363,3 @@ impl ProjectionWeight {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tensors_tests;

@@ -8,3 +8,6 @@ pub mod hyper_connection;
 
 mod moe;
 mod ple;
+
+#[cfg(test)]
+mod tests;

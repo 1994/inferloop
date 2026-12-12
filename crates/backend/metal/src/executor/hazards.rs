@@ -51,6 +51,3 @@ impl Hazards {
         self.written.clear();
     }
 }
-
-#[cfg(test)]
-mod tests;

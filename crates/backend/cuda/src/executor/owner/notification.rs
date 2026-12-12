@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Bound fault detection when a failed stream cannot deliver its completion callback.
-const FAULT_PROBE_INTERVAL: Duration = Duration::from_millis(2);
+pub(super) const FAULT_PROBE_INTERVAL: Duration = Duration::from_millis(2);
 
 struct Signal {
     ready: Arc<AtomicBool>,
@@ -30,7 +30,7 @@ impl Wake for Signal {
 pub(super) struct Notification {
     ready: Arc<AtomicBool>,
     waker: Waker,
-    last_probe: Instant,
+    pub(super) last_probe: Instant,
 }
 impl Notification {
     pub(super) fn new() -> Self {
@@ -62,7 +62,7 @@ impl Notification {
     pub(super) fn should_poll(&mut self) -> bool {
         self.should_poll_at(Instant::now())
     }
-    fn should_poll_at(&mut self, now: Instant) -> bool {
+    pub(super) fn should_poll_at(&mut self, now: Instant) -> bool {
         // This flag only schedules a poll. The device future must still establish DMA /
         // stream completion before any result or physical owner can be published.
         let signaled = self.ready.swap(false, Ordering::Acquire);
@@ -73,6 +73,3 @@ impl Notification {
         true
     }
 }
-
-#[cfg(test)]
-mod tests;

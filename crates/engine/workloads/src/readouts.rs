@@ -17,10 +17,10 @@ const READOUT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Explicit installed readouts. No fabricated rank/decision score from an unrelated LM channel.
 #[derive(Clone)]
 pub struct ProjectionWorkloads {
-    weights: BTreeMap<String, HostTensor>,
-    hidden: usize,
-    vocab: usize,
-    identity: String,
+    pub(super) weights: BTreeMap<String, HostTensor>,
+    pub(super) hidden: usize,
+    pub(super) vocab: usize,
+    pub(super) identity: String,
 }
 impl ProjectionWorkloads {
     /// # Errors
@@ -260,6 +260,3 @@ impl WorkloadProvider for ProjectionWorkloads {
         crate::NativeWorkloads.postprocess(r, &transformed)
     }
 }
-
-#[cfg(test)]
-mod tests;

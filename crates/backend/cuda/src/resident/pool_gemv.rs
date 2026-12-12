@@ -92,7 +92,3 @@ pub fn with_pool_gemv<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
     let _restore = Restore(ENABLED.with(|n| n.replace(enabled)));
     run()
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-pub(super) mod cell_tests;

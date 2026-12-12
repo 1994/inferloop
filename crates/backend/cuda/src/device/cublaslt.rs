@@ -564,7 +564,3 @@ impl Foreign for GemmBf16 {
         status.map_err(|code| Error::new(ErrorCode::Backend, format!("cublasGemmEx status {code}")))
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;

@@ -360,7 +360,7 @@ impl ActivationArena {
         Ok(self.at(index)?.row(self.lanes, lane)?.memory())
     }
 
-    fn at(&self, index: usize) -> Result<&Slot> {
+    pub(super) fn at(&self, index: usize) -> Result<&Slot> {
         self.slots
             .get(index)
             .ok_or_else(|| Error::invalid("activation slot index"))
@@ -406,10 +406,10 @@ impl SlotMemory {
 }
 
 /// Elements `offset..offset + len` of an allocation that every view of the slot shares.
-struct Slot {
-    memory: Allocation<f32>,
-    offset: usize,
-    len: usize,
+pub(super) struct Slot {
+    pub(super) memory: Allocation<f32>,
+    pub(super) offset: usize,
+    pub(super) len: usize,
 }
 
 impl Slot {
@@ -503,7 +503,3 @@ impl Fp4Scratch {
         Ok(Some(Self { floats, bytes }))
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tensors_tests;

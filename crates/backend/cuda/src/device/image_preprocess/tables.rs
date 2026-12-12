@@ -106,6 +106,3 @@ impl Tables {
 fn to_usize(value: i32) -> Result<usize> {
     usize::try_from(value).map_err(|_| Error::invalid("image dimension out of range"))
 }
-
-#[cfg(test)]
-mod tests;

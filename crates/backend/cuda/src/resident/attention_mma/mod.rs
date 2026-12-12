@@ -22,8 +22,8 @@ pub use workspace::{Workspace, eligible};
 #[cfg(feature = "cuda")]
 pub use workspace::{eligible_with_role, node_eligible};
 
-const PTX: &str = include_str!("../../../kernels/fa4-attention/bridge.ptx");
-const F32_PTX: &str = include_str!("../../../kernels/fa4-attention-f32/bridge.ptx");
+const PTX: &str = include_str!("../../../../cuda-kernels/kernels/fa4-attention/bridge.ptx");
+const F32_PTX: &str = include_str!("../../../../cuda-kernels/kernels/fa4-attention-f32/bridge.ptx");
 const THREADS: u32 = 256;
 const RESIDENT_BLOCKS_PER_SM: u32 = 8;
 /// Version of the F32 readout's host launch contract: the bridge parameters, their order, the
@@ -290,9 +290,11 @@ pub fn artifact_identity() -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(PTX);
-    hash.update(include_bytes!("../../../kernels/fa4-attention/bridge.cu"));
     hash.update(include_bytes!(
-        "../../../kernels/fa4-attention/manifest.json"
+        "../../../../cuda-kernels/kernels/fa4-attention/bridge.cu"
+    ));
+    hash.update(include_bytes!(
+        "../../../../cuda-kernels/kernels/fa4-attention/manifest.json"
     ));
     hash.update(catalog::PROFILE);
     for arch in ["sm_90", "sm_100", "sm_103", "sm_120"] {
@@ -311,7 +313,10 @@ pub fn f32_artifact_identity() -> String {
     hash.update(F32_HOST_CONTRACT);
     hash.update(format!("{THREADS}:{RESIDENT_BLOCKS_PER_SM}"));
     hash.update(include_bytes!(
-        "../../../kernels/fa4-attention-f32/bridge.cu"
+        "../../../../cuda-kernels/kernels/fa4-attention-f32/bridge.cu"
     ));
     lower_hex(&hash.finalize())
 }
+
+#[cfg(test)]
+mod tests;

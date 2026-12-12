@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 use std::mem::swap;
 
 #[cfg(test)]
-pub mod taps_tests;
+use super::tests::taps;
 
 use super::super::attention_mma;
 use super::super::attention_mma::catalog;
@@ -106,7 +106,7 @@ pub struct Workspace {
     combined: Option<attention_oxide::Support>,
     sparse: Option<SparseScratch>,
     #[cfg(test)]
-    pub taps: taps_tests::Taps,
+    pub taps: taps::Taps,
     buffers: BTreeMap<(usize, usize), Buffers>,
     pub(super) pooled: Option<pooled::Workspace>,
     prefill: BTreeMap<(TensorId, usize), Choice>,
@@ -182,7 +182,7 @@ impl Workspace {
             .transpose()?;
         Ok(Self {
             #[cfg(test)]
-            taps: taps_tests::Taps::default(),
+            taps: taps::Taps::default(),
             oxide_available: attention_oxide::Support::eligible(device, graph),
             mma: None,
             mma_f16: None,
@@ -334,7 +334,7 @@ impl Workspace {
     ) {
         let enabled = attention_enabled();
         #[cfg(test)]
-        let enabled = enabled || taps_tests::forced_choice().is_some();
+        let enabled = enabled || taps::forced_choice().is_some();
         if !enabled && !self.oxide_available && self.mma.is_none() && self.mma_f16.is_none() {
             self.prefill.retain(|(_, width), _| *width != lanes);
             self.precise_prefill.retain(|(_, width), _| *width != lanes);
@@ -401,8 +401,8 @@ impl Workspace {
             });
             #[cfg(test)]
             let (choice, precise) = (
-                taps_tests::forced_choice().unwrap_or(choice),
-                taps_tests::forced_choice().unwrap_or(precise),
+                taps::forced_choice().unwrap_or(choice),
+                taps::forced_choice().unwrap_or(precise),
             );
             self.prefill.insert((node.outputs[0], lanes), choice);
             self.precise_prefill
@@ -438,7 +438,7 @@ impl Workspace {
         let baseline = vector_select(device, shape, false, &weights.resident_tuning, baseline);
         let baseline = vector_combined_select(device, shape, baseline);
         #[cfg(test)]
-        if taps_tests::forced_choice().is_some() {
+        if taps::forced_choice().is_some() {
             return (baseline, baseline);
         }
         let selected = if self.mma.is_some() {

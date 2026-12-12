@@ -130,7 +130,7 @@ fn native_nvfp4(device: &CudaDevice, package: &QuantizedPackage) -> bool {
 /// Normal magnitudes round the f32 fraction to three bits in place: the carry of a rounded-up
 /// fraction moves into the exponent, which is the next code. Magnitudes below the smallest normal
 /// are multiples of the subnormal step, scaled exactly by a power of two.
-fn e4m3_code(value: f32) -> u8 {
+pub(super) fn e4m3_code(value: f32) -> u8 {
     let magnitude = value.abs().min(E4M3_MAX);
     let code = if magnitude < E4M3_MIN_NORMAL {
         // At most eight steps, and exact: a power-of-two scale of a value below 2^-6.
@@ -597,6 +597,3 @@ fn scalar(package: &mut QuantizedPackage, source: &WeightSource, what: &str) -> 
     };
     Ok(*value)
 }
-
-#[cfg(test)]
-mod tests;

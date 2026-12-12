@@ -149,6 +149,3 @@ pub fn placed_positions(
     }
     Ok((result, next))
 }
-
-#[cfg(test)]
-mod tests;

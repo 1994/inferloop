@@ -144,7 +144,3 @@ impl DeviceProgram {
         Ok(token)
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;

@@ -1,11 +1,12 @@
 //! Model extension contract.
 use super::{GenerationPolicy, ProviderMetadata};
-use infer_core::Error;
-use infer_core::{ModelId, Result};
+use infer_core::{Error, ModelId, Result, StageId};
 use infer_ir::{
-    CapabilityRequirements, ConvStem, DType, DataflowGraph, Modality, ModelIr, PrecisionPlan,
+    CapabilityRequirements, ConvStem, DType, DataflowGraph, Modality, ModelIr, Pipeline,
+    PrecisionPlan, Stage,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Everything one model family customizes, produced once from its configuration.
 ///
@@ -30,6 +31,10 @@ pub struct ImportedModel {
     /// Non-text modalities the family can encode.
     #[serde(default)]
     pub modalities: Vec<ModalityPlan>,
+    /// Multi-stage execution pipeline when the model executes as linked programs;
+    /// `None` for single-stage models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<Pipeline>,
 }
 
 impl ImportedModel {
@@ -43,6 +48,7 @@ impl ImportedModel {
             precision: PrecisionPolicy::default(),
             speculation: None,
             modalities: Vec::new(),
+            pipeline: None,
         }
     }
 }
@@ -257,11 +263,61 @@ pub trait ModelProvider: Send + Sync {
     /// # Errors
     /// Returns an invalid-input or unsupported error for malformed or unsupported configuration.
     fn import(&self, id: ModelId, config: &[u8]) -> Result<ImportedModel>;
+    /// Import one configuration alongside sibling component configurations discovered in a
+    /// component-directory package (such as `talker/config.json` and `code2wav/config.json`).
+    ///
+    /// Defaults to [`Self::import`], ignoring sibling components.
+    ///
+    /// # Errors
+    /// Returns an invalid-input or unsupported error for malformed or incomplete component
+    /// configurations.
+    fn import_components(
+        &self,
+        id: ModelId,
+        config: &[u8],
+        _components: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<ImportedModel> {
+        self.import(id, config)
+    }
+    /// Execution pipeline for an imported model.
+    ///
+    /// Defaults to the pipeline declared on `imported`, or a single [`infer_ir::StageKind::Autoregressive`]
+    /// stage wrapping [`ImportedModel::model`].
+    ///
+    /// # Errors
+    /// Returns an invalid-input error if the declared pipeline or model IR is invalid.
+    fn pipeline(&self, imported: &ImportedModel) -> Result<Pipeline> {
+        if let Some(pipeline) = &imported.pipeline {
+            pipeline.validate()?;
+            Ok(pipeline.clone())
+        } else {
+            let pipeline = Pipeline::single(imported.model.clone());
+            pipeline.validate()?;
+            Ok(pipeline)
+        }
+    }
     /// Define execution topology, independently of the device implementation.
     /// # Errors
     /// Rejects a model for which this provider has no execution recipe.
     fn graph(&self, _model: &ModelIr) -> Result<DataflowGraph> {
         Err(Error::unsupported("model provider has no execution recipe"))
+    }
+    /// Define execution topology for one stage of a [`Pipeline`].
+    ///
+    /// Defaults to delegating stage 1 ([`StageId::ONE`]) to [`Self::graph`] and rejecting any
+    /// additional stage as unsupported.
+    ///
+    /// # Errors
+    /// Returns an unsupported or invalid-input error when the stage has no execution recipe.
+    fn stage_graph(&self, stage: &Stage) -> Result<DataflowGraph> {
+        if stage.id == StageId::ONE {
+            self.graph(&stage.model)
+        } else {
+            Err(Error::unsupported(format!(
+                "model provider has no execution recipe for stage {}",
+                stage.id
+            )))
+        }
     }
     /// Define the speculative draft topology and its model geometry.
     /// # Errors

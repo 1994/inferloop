@@ -43,7 +43,7 @@ pub(super) struct SearchBudget {
     work: BTreeMap<Work, (Duration, bool)>,
     estimate: Duration,
     elapsed: Duration,
-    active: Option<Instant>,
+    pub(super) active: Option<Instant>,
     reported: bool,
     #[cfg(test)]
     limit: Option<Duration>,
@@ -170,6 +170,3 @@ impl Drop for SearchScope<'_> {
         drop(state);
     }
 }
-
-#[cfg(test)]
-mod tests;

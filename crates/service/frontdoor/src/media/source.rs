@@ -54,6 +54,3 @@ pub(super) async fn stream(url: &str, pool: &CpuPool) -> Result<HttpDownload> {
 pub(super) async fn fetch(url: &str, limit: Option<usize>) -> Result<Vec<u8>> {
     client(None).await?.fetch(url, limit).await
 }
-
-#[cfg(test)]
-mod tests;

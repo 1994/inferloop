@@ -516,12 +516,4 @@ impl CudaDevice {
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tensors_tests;
-
-#[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod transfer_tests;

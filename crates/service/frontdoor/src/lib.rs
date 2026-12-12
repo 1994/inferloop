@@ -11,3 +11,6 @@ pub use http::{
     serve,
 };
 pub use media::{ImageDecoder, ImageProcessingOptions, MediaIngest, MediaRequest};
+
+#[cfg(test)]
+mod tests;

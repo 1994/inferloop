@@ -817,7 +817,7 @@ impl CudaExecutor {
 }
 
 /// Shared scratch consumes physical memory once, independently of per-state admission.
-fn private_funding(
+pub(super) fn private_funding(
     budget: u64,
     active: u64,
     physical: u64,
@@ -830,7 +830,3 @@ fn private_funding(
         budget.min(active.saturating_add(headroom)),
     )
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;

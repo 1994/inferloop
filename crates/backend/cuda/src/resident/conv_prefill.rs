@@ -51,7 +51,3 @@ pub(super) fn record(
         )
         .map_err(error)
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;

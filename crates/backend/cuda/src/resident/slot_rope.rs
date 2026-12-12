@@ -70,8 +70,4 @@ pub(super) fn record(
 use infer_core::Result;
 #[cfg(test)]
 #[cfg(feature = "cuda")]
-use infer_cuda_kernels::tile::rope::slot_rope as kernels;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
+pub(super) use infer_cuda_kernels::tile::rope::slot_rope as kernels;
