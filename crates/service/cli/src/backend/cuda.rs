@@ -481,12 +481,12 @@ fn preflight(
         }));
     }
     // vLLM serves the model-dtype attention kernel (FlashInfer/FA) for every prefill and never
-    // gates that choice on speculation, so the only admission gates left are the ones a backend
-    // can actually fail: a native FP4 target, declared FP8-KV scales and a supported geometry.
-    // DFlash2 under BF16 attention measured 441/512 on GSM8K against 474 canonical, which is the
-    // trade-off vLLM's default also carries; `--cuda-attention-profile canonical` opts out.
-    let fast_supported = native_fp4
-        && package.kv_cache_dtype == Some(TensorDtype::F8E4m3)
+    // gates that choice on speculation or on the weight format, so the only admission gates
+    // left are the ones a backend can actually fail: declared FP8-KV scales and a supported
+    // geometry. DFlash2 under BF16 attention measured 441/512 on GSM8K against 474 canonical,
+    // which is the trade-off vLLM's default also carries; `--cuda-attention-profile canonical`
+    // opts out.
+    let fast_supported = package.kv_cache_dtype == Some(TensorDtype::F8E4m3)
         && infer_backend_cuda::AttentionProfile::supports_bf16_prefill(
             architecture,
             &package.graph,
