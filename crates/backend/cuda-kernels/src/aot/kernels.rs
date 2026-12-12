@@ -1,5 +1,11 @@
-//! The AOT kernel families: every method reports it is not provided until its family ships a
-//! precompiled artifact, which the contract's defaults do.
+//! The AOT / fatbin kernel families: implemented families launch driver-only multi-arch fatbins;
+//! remaining families report unsupported until migrated off `tile`.
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+use super::{
+    block_residual::FatbinBlockResidual, core_module::core_entries, encoder::FatbinEncoder,
+    hyper_connection::FatbinHyperConnection, mlp::FatbinMlp, norm::FatbinNorm, ple::FatbinPle,
+    rope::FatbinRope, sampling::FatbinSampling,
+};
 use crate::contract::{
     Attention, BlockResidual, Draft, Encoder, HyperConnectionOps, Kernels, Mlp, Moe, Norm, PleOps,
     Projection, Recurrent, RecurrentPool, Rope, Sampling, State, Vision,
@@ -25,25 +31,53 @@ impl Encoder for Unavailable {}
 impl HyperConnectionOps for Unavailable {}
 impl PleOps for Unavailable {}
 
-/// The AOT kernels of one device.
+/// The AOT / fatbin kernels of one device.
 #[must_use]
-pub fn kernels(_ordinal: usize) -> Kernels {
+pub fn kernels(ordinal: usize) -> Kernels {
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    let _ = core_entries(ordinal);
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    let _ = ordinal;
     Kernels {
         vision: Box::new(Unavailable),
         draft: Box::new(Unavailable),
         attention: Box::new(Unavailable),
         projection: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        rope: Box::new(FatbinRope::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         rope: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        norm: Box::new(FatbinNorm::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         norm: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        mlp: Box::new(FatbinMlp::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         mlp: Box::new(Unavailable),
         state: Box::new(Unavailable),
         recurrent: Box::new(Unavailable),
         recurrent_pool: Box::new(Unavailable),
         moe: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        sampling: Box::new(FatbinSampling::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         sampling: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        block_residual: Box::new(FatbinBlockResidual::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         block_residual: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        encoder: Box::new(FatbinEncoder::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         encoder: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        hyper_connection: Box::new(FatbinHyperConnection::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         hyper_connection: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        ple: Box::new(FatbinPle::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         ple: Box::new(Unavailable),
     }
 }

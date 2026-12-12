@@ -4,13 +4,33 @@
 //! runtime, so the crate has no headers, no `cudart` and no `tileiras` dependency. Artifacts are
 //! loaded as cubins and launched through the driver.
 pub mod artifact;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod block_residual;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod core_module;
 mod driver;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod encoder;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod fatbin;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod hyper_connection;
 pub mod identity;
 pub mod jit;
 mod kernels;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod mlp;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod norm;
 pub mod ops;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod ple;
 mod projection;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod rope;
 pub mod runtime;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod sampling;
 
 pub use artifact::{Entry, Manifest};
 pub use driver::{Buffer, Device, Function, Graph, Module};

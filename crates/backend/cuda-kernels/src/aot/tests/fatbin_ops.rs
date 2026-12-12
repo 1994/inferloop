@@ -1,0 +1,654 @@
+use crate::aot::kernels;
+use crate::aot::runtime::{Allocation, Device, bf16, f4e2m1fnx2, f8e4m3fn};
+use crate::contract::kernels::{
+    FusionNormBuffers, GreedyPartials, NormBuffers, NormFp4Buffers, NormMaximumBuffers,
+    ProductBuffers, RopeBuffers, WeightRef,
+};
+use crate::contract::plan::{
+    DownPlan, FusionNormPlan, FusionShape, GreedyPlan, NormLayout, NormPlan, QuantNormPlan,
+    RopeMode, RopePlan, RowNormPlan,
+};
+use crate::contract::recording::Recording;
+use infer_core::Result;
+
+const EPSILON: f32 = 1e-5;
+const PARITY_TOL: f32 = 1e-4;
+const ONE: f32 = 1.0;
+
+fn idx_f32(index: usize) -> f32 {
+    f32::from(u16::try_from(index).expect("small test index"))
+}
+
+fn small_i32_f32(value: i32) -> f32 {
+    f32::from(i16::try_from(value).expect("small test int"))
+}
+
+fn run_graph(device: &Device, record: impl FnOnce(&Recording<'_>) -> Result<()>) -> Result<()> {
+    let graph = device.capture(record)?;
+    device.submit(&graph)?;
+    device.synchronize()
+}
+
+fn fp8_e4m3_to_f32(raw: u8) -> f32 {
+    let sign = if (raw & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (raw >> 3) & 0x0f;
+    let mant = raw & 0x07;
+    if (raw & 0x7f) == 0x7f {
+        return sign * 448.0;
+    }
+    if exp == 0 {
+        return sign * f32::from(mant) * (1.0 / 512.0);
+    }
+    let bits =
+        ((u32::from(raw & 0x80)) << 24) | ((u32::from(exp) + 120) << 23) | (u32::from(mant) << 20);
+    f32::from_bits(bits)
+}
+
+fn e2m1_nibble_to_f32(nibble: u8) -> f32 {
+    const LUT: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let mag = LUT[usize::from(nibble & 0x07)];
+    if (nibble & 0x08) != 0 { -mag } else { mag }
+}
+
+fn assert_close(actual: &[f32], expected: &[f32], tol: f32, label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+    for (idx, (&got, &want)) in actual.iter().zip(expected.iter()).enumerate() {
+        let diff = (got - want).abs();
+        assert!(
+            diff <= tol,
+            "{label} mismatch at {idx}: got {got}, expected {want} (diff {diff} > {tol})"
+        );
+    }
+}
+
+fn rms_norm_ref(input: &[f32], weight: &[f32], eps: f32, offset: f32) -> Vec<f32> {
+    let mean_sq = input.iter().map(|val| val * val).sum::<f32>() / idx_f32(input.len());
+    let inv = 1.0 / (mean_sq + eps).sqrt();
+    input
+        .iter()
+        .zip(weight.iter())
+        .map(|(&val, &scale)| val * inv * (scale + offset))
+        .collect()
+}
+
+fn rope_reference(
+    input: &[f32],
+    freqs: &[f32],
+    positions: &[f32],
+    rows: usize,
+    head_dim: usize,
+    half: usize,
+) -> Vec<f32> {
+    let mut out = input.to_vec();
+    for row in 0..rows {
+        let base = row * head_dim;
+        for pair in 0..half {
+            let angle = freqs[pair] * positions[row * half + pair];
+            let (sine, cosine) = angle.sin_cos();
+            let first = input[base + pair];
+            let second = input[base + pair + half];
+            out[base + pair] = first.mul_add(cosine, -(second * sine));
+            out[base + pair + half] = second.mul_add(cosine, first * sine);
+        }
+    }
+    out
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_rope_matches_scalar_reference() {
+    const HEADS: usize = 2;
+    const ROWS: usize = 4;
+    const DIM: usize = 10;
+    const HALF: usize = 4;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let rope = &kernels(0).rope;
+
+    let x_host: Vec<f32> = (0..ROWS * DIM)
+        .map(|i| idx_f32(i).mul_add(0.15, -1.2))
+        .collect();
+    let freq_host = vec![0.25f32, 0.5, 0.125, 0.75];
+    let axes_host = vec![0i32, 1, 2, 0];
+    let meta_host = vec![3i32, 10, 20, 30, 5, 7, 11, 0];
+
+    let d_x = device.upload(x_host.clone()).expect("upload x");
+    let d_freq = device.upload(freq_host.clone()).expect("upload freqs");
+    let d_axes = device.upload(axes_host.clone()).expect("upload axes");
+    let d_meta = device.upload(meta_host.clone()).expect("upload metadata");
+
+    let cases = [
+        (RopeMode::Single, vec![3.0f32; ROWS * HALF], "single"),
+        (
+            RopeMode::Prompt,
+            (0..ROWS * HALF)
+                .map(|i| 3.0 + idx_f32((i / HALF) / HEADS))
+                .collect(),
+            "prompt",
+        ),
+        (
+            RopeMode::SingleAxes,
+            (0..ROWS * HALF)
+                .map(|i| match axes_host[i % HALF] {
+                    1 => small_i32_f32(meta_host[5]),
+                    2 => small_i32_f32(meta_host[6]),
+                    _ => small_i32_f32(meta_host[4]),
+                })
+                .collect(),
+            "single_axes",
+        ),
+        (
+            RopeMode::Pooled { fields: 2 },
+            (0..ROWS * HALF)
+                .map(|i| small_i32_f32(meta_host[((i / HALF) / HEADS) * 2]))
+                .collect(),
+            "pooled",
+        ),
+    ];
+
+    for (mode, positions, label) in cases {
+        let d_out = device.zeros::<f32>(ROWS * DIM).expect("alloc out");
+        let plan = RopePlan {
+            mode,
+            rows: ROWS,
+            heads: HEADS,
+            head_dim: DIM,
+            half: HALF,
+        };
+        let axes_buf = if matches!(mode, RopeMode::SingleAxes | RopeMode::PromptAxes) {
+            Some(d_axes.buffer())
+        } else {
+            None
+        };
+        run_graph(&device, |rec| {
+            rope.rope(
+                rec,
+                &plan,
+                RopeBuffers {
+                    out: d_out.buffer(),
+                    x: d_x.buffer(),
+                    frequencies: d_freq.buffer(),
+                    axes: axes_buf,
+                    metadata: d_meta.buffer(),
+                },
+            )
+        })
+        .expect("run rope");
+
+        let got = device.read(&d_out).expect("read out");
+        let want = rope_reference(&x_host, &freq_host, &positions, ROWS, DIM, HALF);
+        assert_close(&got, &want, PARITY_TOL, label);
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_sampling_greedy_ties_and_non_finite() {
+    const ROWS: usize = 3;
+    const VOCAB: usize = 20;
+    const TILE: usize = 8;
+    const BLOCKS: usize = 3;
+    const OFFSET_ROWS: usize = 1;
+    const TOTAL_OUT_ROWS: usize = 4;
+    const COLS_PER_OUT: usize = 2;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let sampling = &kernels(0).sampling;
+
+    let mut logits = vec![-10.0f32; ROWS * VOCAB];
+    logits[2] = 3.5;
+    logits[14] = 3.5;
+    logits[7] = 1.25;
+    for val in &mut logits[VOCAB..2 * VOCAB] {
+        *val = -8.0;
+    }
+    logits[VOCAB + 11] = -1.25;
+    logits[2 * VOCAB + 3] = f32::NEG_INFINITY;
+    logits[2 * VOCAB + 17] = f32::NAN;
+
+    let d_logits = device.upload(logits).expect("upload logits");
+    let d_keys = device.zeros::<u32>(ROWS * BLOCKS).expect("keys");
+    let d_indices = device.zeros::<i32>(ROWS * BLOCKS).expect("indices");
+    let d_invalid = device.zeros::<i32>(ROWS * BLOCKS).expect("invalid");
+    let d_out = device
+        .upload(vec![-99i32; TOTAL_OUT_ROWS * COLS_PER_OUT])
+        .expect("out");
+
+    let plan = GreedyPlan {
+        rows: ROWS,
+        vocabulary: VOCAB,
+        tile: TILE,
+        blocks: BLOCKS,
+    };
+
+    run_graph(&device, |rec| {
+        let partials = GreedyPartials {
+            keys: d_keys.buffer(),
+            indices: d_indices.buffer(),
+            invalid: d_invalid.buffer(),
+        };
+        sampling.greedy_partials(rec, &plan, partials, d_logits.buffer())?;
+        sampling.greedy_finish(rec, &plan, OFFSET_ROWS, d_out.buffer(), partials)
+    })
+    .expect("run sampling");
+
+    let got = device.read(&d_out).expect("read out");
+    assert_eq!(&got[0..2], &[-99, -99]);
+    assert_eq!(&got[2..4], &[2, 0]);
+    assert_eq!(&got[4..6], &[11, 0]);
+    assert_eq!(got[7], 1);
+}
+
+fn verify_gated_and_fusion_norm(
+    device: &Device,
+    x_host: &[f32],
+    w_host: &[f32],
+    gate_host: &[f32],
+    rows: usize,
+    dim: usize,
+) {
+    let norm = &kernels(0).norm;
+    let d_x = device.upload(x_host.to_vec()).expect("x");
+    let d_w = device.upload(w_host.to_vec()).expect("w");
+    let d_gate = device.upload(gate_host.to_vec()).expect("gate");
+    let d_out = device.zeros::<f32>(rows * dim).expect("out");
+
+    run_graph(device, |rec| {
+        norm.norm(
+            rec,
+            &NormPlan {
+                layout: NormLayout::Block,
+                rows,
+                dimension: dim,
+                gated: true,
+                epsilon: EPSILON,
+                offset: ONE,
+                occupancy: Some(1),
+            },
+            NormBuffers {
+                out: d_out.buffer(),
+                x: d_x.buffer(),
+                weight: d_w.buffer(),
+                gate: d_gate.buffer(),
+            },
+        )
+    })
+    .expect("gated norm");
+    let got_gated = device.read(&d_out).expect("read gated");
+    let mut want_gated = Vec::with_capacity(rows * dim);
+    for row in 0..rows {
+        let base = rms_norm_ref(&x_host[row * dim..(row + 1) * dim], w_host, EPSILON, ONE);
+        for (col, &val) in base.iter().enumerate() {
+            let gate_val = gate_host[row * dim + col];
+            want_gated.push(val * (gate_val / (1.0 + (-gate_val).exp())));
+        }
+    }
+    assert_close(&got_gated, &want_gated, PARITY_TOL, "gated_norm");
+
+    let d_norms = device.upload([w_host, w_host].concat()).expect("norms");
+    let d_fusion_out = device.zeros::<f32>(rows * 2 * dim).expect("fusion_out");
+    run_graph(device, |rec| {
+        norm.fusion(
+            rec,
+            &FusionNormPlan {
+                shape: FusionShape::Lanes { lanes: rows },
+                dimension: dim,
+                epsilon: EPSILON,
+                offset: 0.0,
+            },
+            FusionNormBuffers {
+                out: d_fusion_out.buffer(),
+                embedding: d_x.buffer(),
+                hidden: d_gate.buffer(),
+                norms: d_norms.buffer(),
+            },
+        )
+    })
+    .expect("fusion norm");
+    let got_fusion = device.read(&d_fusion_out).expect("read fusion");
+    for lane in 0..rows {
+        let emb_ref = rms_norm_ref(&x_host[lane * dim..(lane + 1) * dim], w_host, EPSILON, 0.0);
+        let hid_ref = rms_norm_ref(
+            &gate_host[lane * dim..(lane + 1) * dim],
+            w_host,
+            EPSILON,
+            0.0,
+        );
+        assert_close(
+            &got_fusion[(lane * 2) * dim..(lane * 2 + 1) * dim],
+            &emb_ref,
+            PARITY_TOL,
+            "fusion_emb",
+        );
+        assert_close(
+            &got_fusion[(lane * 2 + 1) * dim..(lane * 2 + 2) * dim],
+            &hid_ref,
+            PARITY_TOL,
+            "fusion_hid",
+        );
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_norm_variants_and_fp4_quantization() {
+    const ROWS: usize = 2;
+    const DIM: usize = 32;
+    const FP4_GROUP: usize = 16;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let norm = &kernels(0).norm;
+
+    let x_host: Vec<f32> = (0..ROWS * DIM)
+        .map(|i| (idx_f32(i) * 0.23).sin() * 2.5)
+        .collect();
+    let w_host: Vec<f32> = (0..DIM).map(|i| idx_f32(i).mul_add(0.02, 0.5)).collect();
+    let gate_host: Vec<f32> = (0..ROWS * DIM)
+        .map(|i| idx_f32(i).mul_add(0.05, -0.8))
+        .collect();
+
+    verify_gated_and_fusion_norm(&device, &x_host, &w_host, &gate_host, ROWS, DIM);
+
+    let d_x = device.upload(x_host.clone()).expect("x");
+    let d_w = device.upload(w_host.clone()).expect("w");
+    let d_out = device.zeros::<f32>(ROWS * DIM).expect("out");
+    let d_max = device.zeros::<f32>(ROWS).expect("max");
+    let d_codes = device.zeros::<f4e2m1fnx2>(ROWS * (DIM / 2)).expect("codes");
+    let d_scales = device
+        .zeros::<f8e4m3fn>(ROWS * (DIM / FP4_GROUP))
+        .expect("scales");
+    let input_global = 2.0f32;
+    run_graph(&device, |rec| {
+        let qplan = QuantNormPlan {
+            rows: ROWS,
+            dimension: DIM,
+            epsilon: EPSILON,
+            offset: 0.0,
+        };
+        norm.maximum(
+            rec,
+            &qplan,
+            NormMaximumBuffers {
+                out: d_out.buffer(),
+                maximum: d_max.buffer(),
+                x: d_x.buffer(),
+                weight: d_w.buffer(),
+            },
+        )?;
+        norm.fp4(
+            rec,
+            &qplan,
+            input_global,
+            NormFp4Buffers {
+                out: d_out.buffer(),
+                codes: d_codes.operand(),
+                scales: d_scales.operand(),
+                x: d_x.buffer(),
+                weight: d_w.buffer(),
+            },
+        )
+    })
+    .expect("maximum + fp4");
+
+    let got_max = device.read(&d_max).expect("read max");
+    let got_out = device.read(&d_out).expect("read norm out");
+    let got_codes = device.read(&d_codes).expect("read codes");
+    let got_scales = device.read(&d_scales).expect("read scales");
+    for row in 0..ROWS {
+        let row_ref = rms_norm_ref(&x_host[row * DIM..(row + 1) * DIM], &w_host, EPSILON, 0.0);
+        assert_close(
+            &got_out[row * DIM..(row + 1) * DIM],
+            &row_ref,
+            PARITY_TOL,
+            "fp4_norm",
+        );
+        let row_max = row_ref.iter().map(|val| val.abs()).fold(0.0f32, f32::max);
+        let want_max = (row_max / 448.0f32).max(1.0e-12f32);
+        assert!(
+            (got_max[row] - want_max).abs() <= PARITY_TOL,
+            "norm maximum mismatch at row {row}: got {}, expected {want_max}",
+            got_max[row]
+        );
+
+        for grp in 0..(DIM / FP4_GROUP) {
+            let scale =
+                fp8_e4m3_to_f32(got_scales[row * (DIM / FP4_GROUP) + grp].to_bits()) / input_global;
+            for pair in 0..(FP4_GROUP / 2) {
+                let packed = got_codes[row * (DIM / 2) + grp * (FP4_GROUP / 2) + pair].to_bits();
+                let dec0 = e2m1_nibble_to_f32(packed & 0x0f) * scale;
+                let dec1 = e2m1_nibble_to_f32((packed >> 4) & 0x0f) * scale;
+                let col0 = grp * FP4_GROUP + pair * 2;
+                assert!((dec0 - row_ref[col0]).abs() <= 0.55 * row_ref[col0].abs().max(0.25));
+                assert!(
+                    (dec1 - row_ref[col0 + 1]).abs() <= 0.55 * row_ref[col0 + 1].abs().max(0.25)
+                );
+            }
+        }
+    }
+}
+
+fn verify_quant_mlp_down(
+    device: &Device,
+    down_plan: &DownPlan,
+    prod_ref: &[f32],
+    d_prod: &Allocation<f32>,
+    out_rows: usize,
+    cols: usize,
+    fp4_group: usize,
+) {
+    let mlp = &kernels(0).mlp;
+    let d_down = device.zeros::<f32>(out_rows).expect("down");
+
+    let fp8_w: Vec<f8e4m3fn> = (0..out_rows * cols)
+        .map(|i| f8e4m3fn::from_bits(if i % 3 == 0 { 0x38 } else { 0xc0 }))
+        .collect();
+    let fp8_scales = vec![0.5f32, 1.0, 1.5, 2.0];
+    let d_fp8_w = device.upload(fp8_w.clone()).expect("fp8_w");
+    let d_fp8_s = device.upload(fp8_scales.clone()).expect("fp8_s");
+    run_graph(device, |rec| {
+        mlp.down_after_product(
+            rec,
+            down_plan,
+            d_down.buffer(),
+            d_prod.buffer(),
+            WeightRef::Fp8 {
+                weight: d_fp8_w.operand(),
+                scales: d_fp8_s.buffer(),
+            },
+        )
+    })
+    .expect("fp8 down");
+    let fp8_ref: Vec<f32> = (0..out_rows)
+        .map(|row| {
+            let dot: f32 = (0..cols)
+                .map(|col| fp8_e4m3_to_f32(fp8_w[row * cols + col].to_bits()) * prod_ref[col])
+                .sum();
+            dot * fp8_scales[row]
+        })
+        .collect();
+    assert_close(
+        &device.read(&d_down).expect("read fp8"),
+        &fp8_ref,
+        PARITY_TOL,
+        "fp8_down",
+    );
+
+    let fp4_codes = vec![f4e2m1fnx2::from_bits(0x92); out_rows * (cols / 2)];
+    let fp4_scales = vec![f8e4m3fn::from_bits(0x38); out_rows * (cols / fp4_group)];
+    let inv_global = 0.25f32;
+    let d_fp4_w = device.upload(fp4_codes.clone()).expect("fp4_w");
+    let d_fp4_s = device.upload(fp4_scales.clone()).expect("fp4_s");
+    run_graph(device, |rec| {
+        mlp.down_after_product(
+            rec,
+            down_plan,
+            d_down.buffer(),
+            d_prod.buffer(),
+            WeightRef::Fp4 {
+                weight: d_fp4_w.operand(),
+                scales: d_fp4_s.operand(),
+                inverse_global: inv_global,
+            },
+        )
+    })
+    .expect("nvfp4 down");
+    let fp4_ref: Vec<f32> = (0..out_rows)
+        .map(|row| {
+            let mut dot = 0.0f32;
+            for pair in 0..(cols / 2) {
+                let byte = fp4_codes[row * (cols / 2) + pair].to_bits();
+                let scale = fp8_e4m3_to_f32(
+                    fp4_scales[row * (cols / fp4_group) + (pair * 2) / fp4_group].to_bits(),
+                );
+                let lo = e2m1_nibble_to_f32(byte & 0x0f) * scale;
+                let hi = e2m1_nibble_to_f32((byte >> 4) & 0x0f) * scale;
+                dot = lo.mul_add(prod_ref[pair * 2], dot);
+                dot = hi.mul_add(prod_ref[pair * 2 + 1], dot);
+            }
+            dot * inv_global
+        })
+        .collect();
+    assert_close(
+        &device.read(&d_down).expect("read fp4"),
+        &fp4_ref,
+        PARITY_TOL,
+        "nvfp4_down",
+    );
+}
+
+fn verify_bf16_mlp_sequence(
+    device: &Device,
+    down_plan: &DownPlan,
+    prod_ref: &[f32],
+    d_prod_pdl: &Allocation<f32>,
+    out_rows: usize,
+    cols: usize,
+) {
+    let mlp = &kernels(0).mlp;
+    let res_in = vec![0.25f32; out_rows];
+    let d_down = device.zeros::<f32>(out_rows).expect("down");
+    let d_res_in = device.upload(res_in.clone()).expect("res_in");
+    let d_res_out = device.zeros::<f32>(out_rows).expect("res_out");
+    let bf16_w: Vec<bf16> = (0..out_rows * cols)
+        .map(|i| bf16::from_f32((idx_f32(i) * 0.07).sin()))
+        .collect();
+    let d_bf16_w = device.upload(bf16_w.clone()).expect("bf16_w");
+
+    run_graph(device, |rec| {
+        mlp.down_after_product(
+            rec,
+            down_plan,
+            d_down.buffer(),
+            d_prod_pdl.buffer(),
+            WeightRef::Dense(d_bf16_w.bf16_buffer()),
+        )?;
+        mlp.residual(rec, d_res_out.buffer(), d_down.buffer(), d_res_in.buffer())
+    })
+    .expect("bf16 down + residual");
+
+    let bf16_ref: Vec<f32> = (0..out_rows)
+        .map(|row| {
+            (0..cols)
+                .map(|col| bf16_w[row * cols + col].to_f32() * prod_ref[col])
+                .sum::<f32>()
+                + res_in[row]
+        })
+        .collect();
+    assert_close(
+        &device.read(&d_res_out).expect("read res"),
+        &bf16_ref,
+        5e-3,
+        "bf16_down_res",
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_mlp_sequence_bf16_fp8_nvfp4() {
+    const COLS: usize = 32;
+    const OUT_ROWS: usize = 4;
+    const FP4_GROUP: usize = 16;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let mlp = &kernels(0).mlp;
+
+    let x_in: Vec<f32> = (0..COLS).map(|i| idx_f32(i).mul_add(0.1, -1.5)).collect();
+    let norm_w = vec![1.25f32; COLS];
+    let gate_in: Vec<f32> = (0..COLS).map(|i| (idx_f32(i) * 0.2).cos()).collect();
+    let up_in: Vec<f32> = (0..COLS).map(|i| idx_f32(i).mul_add(0.03, 0.5)).collect();
+
+    let d_x = device.upload(x_in.clone()).expect("x");
+    let d_nw = device.upload(norm_w.clone()).expect("nw");
+    let d_norm = device.zeros::<f32>(COLS).expect("norm");
+    let d_gate = device.upload(gate_in.clone()).expect("gate");
+    let d_up = device.upload(up_in.clone()).expect("up");
+    let d_prod = device.zeros::<f32>(COLS).expect("prod");
+    let d_prod_pdl = device.zeros::<f32>(COLS).expect("prod_pdl");
+
+    let norm_ref = rms_norm_ref(&x_in, &norm_w, EPSILON, 0.0);
+    let prod_ref: Vec<f32> = gate_in
+        .iter()
+        .zip(up_in.iter())
+        .map(|(&gate_v, &up_v)| (gate_v / (1.0 + (-gate_v).exp())) * up_v)
+        .collect();
+
+    run_graph(&device, |rec| {
+        mlp.row_norm(
+            rec,
+            &RowNormPlan {
+                dimension: COLS,
+                epsilon: EPSILON,
+                offset: 0.0,
+            },
+            d_norm.buffer(),
+            d_x.buffer(),
+            d_nw.buffer(),
+        )?;
+        mlp.product(
+            rec,
+            ProductBuffers {
+                out: d_prod.buffer(),
+                gate: d_gate.buffer(),
+                up: d_up.buffer(),
+            },
+        )?;
+        mlp.signalling_product(
+            rec,
+            ProductBuffers {
+                out: d_prod_pdl.buffer(),
+                gate: d_gate.buffer(),
+                up: d_up.buffer(),
+            },
+        )
+    })
+    .expect("norm + product");
+
+    assert_close(
+        &device.read(&d_norm).expect("read norm"),
+        &norm_ref,
+        PARITY_TOL,
+        "row_norm",
+    );
+    assert_close(
+        &device.read(&d_prod).expect("read prod"),
+        &prod_ref,
+        PARITY_TOL,
+        "product",
+    );
+    assert_close(
+        &device.read(&d_prod_pdl).expect("read pdl"),
+        &prod_ref,
+        PARITY_TOL,
+        "signalling_product",
+    );
+
+    let down_plan = DownPlan {
+        tile_rows: 16,
+        tile_columns: 32,
+        columns: COLS,
+    };
+    verify_bf16_mlp_sequence(&device, &down_plan, &prod_ref, &d_prod_pdl, OUT_ROWS, COLS);
+    verify_quant_mlp_down(
+        &device, &down_plan, &prod_ref, &d_prod, OUT_ROWS, COLS, FP4_GROUP,
+    );
+}

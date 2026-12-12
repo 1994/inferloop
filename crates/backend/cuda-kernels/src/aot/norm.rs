@@ -1,0 +1,222 @@
+//! Driver-only fatbin implementation of the normalization family (`core-ops.fatbin`).
+use super::core_module::{core_entries, idx, record_3d, u32_of};
+use super::runtime::Argument;
+use crate::contract::kernels::{
+    FusionNormBuffers, Norm, NormBuffers, NormFp4Buffers, NormMaximumBuffers,
+};
+use crate::contract::plan::{FusionNormPlan, FusionShape, NormPlan, QuantNormPlan};
+use crate::contract::recording::Recording;
+use infer_core::{Error, Result};
+
+/// Elements per NVFP4 block scale.
+const FP4_GROUP: usize = 16;
+/// Two vectors normalized per token for Qwen/Gemma fusion norm.
+const FUSION_ROWS_PER_LANE: usize = 2;
+/// Reduction CTA width matching `core_ops.cu` (`BLOCK_THREADS`).
+const NORM_THREADS: u32 = 256;
+
+/// Normalization kernels backed by `core-ops.fatbin`.
+pub struct FatbinNorm {
+    ordinal: usize,
+}
+
+impl FatbinNorm {
+    /// Build the normalization launcher for `ordinal`.
+    #[must_use]
+    pub const fn new(ordinal: usize) -> Self {
+        Self { ordinal }
+    }
+}
+
+impl Norm for FatbinNorm {
+    fn norm(
+        &self,
+        recording: &Recording<'_>,
+        plan: &NormPlan,
+        buffers: NormBuffers<'_>,
+    ) -> Result<()> {
+        let (rows, dimension) = (plan.rows, plan.dimension);
+        if rows == 0 || dimension == 0 {
+            return Err(Error::invalid("norm rows and dimension must be positive"));
+        }
+        let elements = rows * dimension;
+        let _ = buffers.out.require("norm output", elements)?;
+        let _ = buffers.x.require("norm input", elements)?;
+        let _ = buffers.gate.require("norm gate", elements)?;
+        let _ = buffers.weight.require("norm weight", dimension)?;
+        for buffer in [buffers.out, buffers.x, buffers.weight, buffers.gate] {
+            recording.retain(buffer);
+        }
+
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_rms_norm")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(rows)?, 1, 1),
+            NORM_THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.out),
+                Argument::buffer(buffers.x),
+                Argument::buffer(buffers.weight),
+                Argument::buffer(buffers.gate),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(dimension)?),
+                Argument::I32(i32::from(plan.gated)),
+                Argument::F32(plan.epsilon),
+                Argument::F32(plan.offset),
+            ],
+        )
+    }
+
+    fn fusion(
+        &self,
+        recording: &Recording<'_>,
+        plan: &FusionNormPlan,
+        buffers: FusionNormBuffers<'_>,
+    ) -> Result<()> {
+        let dimension = plan.dimension;
+        if dimension == 0 {
+            return Err(Error::invalid("fusion norm dimension must be positive"));
+        }
+        let lanes = match plan.shape {
+            FusionShape::Single => 1,
+            FusionShape::Lanes { lanes } => lanes,
+        };
+        if lanes == 0 {
+            return Err(Error::invalid("fusion norm lanes must be positive"));
+        }
+        let rows_times_two = FUSION_ROWS_PER_LANE * lanes;
+        let _ = buffers
+            .norms
+            .require("fusion norms", FUSION_ROWS_PER_LANE * dimension)?;
+        let _ = buffers
+            .out
+            .require("fusion output", rows_times_two * dimension)?;
+        let _ = buffers
+            .embedding
+            .require("fusion embedding", lanes * dimension)?;
+        let _ = buffers.hidden.require("fusion hidden", lanes * dimension)?;
+        for buffer in [
+            buffers.out,
+            buffers.embedding,
+            buffers.hidden,
+            buffers.norms,
+        ] {
+            recording.retain(buffer);
+        }
+
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_fusion_norm")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(rows_times_two)?, 1, 1),
+            NORM_THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.out),
+                Argument::buffer(buffers.embedding),
+                Argument::buffer(buffers.hidden),
+                Argument::buffer(buffers.norms),
+                Argument::I32(idx(rows_times_two)?),
+                Argument::I32(idx(dimension)?),
+                Argument::F32(plan.epsilon),
+                Argument::F32(plan.offset),
+            ],
+        )
+    }
+
+    fn maximum(
+        &self,
+        recording: &Recording<'_>,
+        plan: &QuantNormPlan,
+        buffers: NormMaximumBuffers<'_>,
+    ) -> Result<()> {
+        let (rows, dimension) = (plan.rows, plan.dimension);
+        if rows == 0 || dimension == 0 {
+            return Err(Error::invalid(
+                "norm maximum rows/dimension must be positive",
+            ));
+        }
+        let elements = rows * dimension;
+        let _ = buffers.out.require("norm output", elements)?;
+        let _ = buffers.maximum.require("norm maximum", rows)?;
+        let _ = buffers.x.require("norm input", elements)?;
+        let _ = buffers.weight.require("norm weight", dimension)?;
+        for buffer in [buffers.out, buffers.maximum, buffers.x, buffers.weight] {
+            recording.retain(buffer);
+        }
+
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_norm_maximum")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(rows)?, 1, 1),
+            NORM_THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.out),
+                Argument::buffer(buffers.maximum),
+                Argument::buffer(buffers.x),
+                Argument::buffer(buffers.weight),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(dimension)?),
+                Argument::F32(plan.epsilon),
+                Argument::F32(plan.offset),
+            ],
+        )
+    }
+
+    fn fp4(
+        &self,
+        recording: &Recording<'_>,
+        plan: &QuantNormPlan,
+        input_global: f32,
+        buffers: NormFp4Buffers<'_>,
+    ) -> Result<()> {
+        let (rows, dimension) = (plan.rows, plan.dimension);
+        if rows == 0 || dimension == 0 || !dimension.is_multiple_of(FP4_GROUP) {
+            return Err(Error::invalid(
+                "norm fp4 dimension must be positive multiple of 16",
+            ));
+        }
+        let elements = rows * dimension;
+        let (code_cols, scale_cols) = (dimension / 2, dimension / FP4_GROUP);
+        let _ = buffers.out.require("norm output", elements)?;
+        let _ = buffers.codes.require("norm codes", rows * code_cols)?;
+        let _ = buffers.scales.require("norm scales", rows * scale_cols)?;
+        let _ = buffers.x.require("norm input", elements)?;
+        let _ = buffers.weight.require("norm weight", dimension)?;
+
+        for buffer in [buffers.out, buffers.x, buffers.weight] {
+            recording.retain(buffer);
+        }
+        recording.retain(buffers.codes);
+        recording.retain(buffers.scales);
+
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_norm_fp4")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(rows)?, 1, 1),
+            NORM_THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.out),
+                Argument::buffer(buffers.codes),
+                Argument::buffer(buffers.scales),
+                Argument::buffer(buffers.x),
+                Argument::buffer(buffers.weight),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(dimension)?),
+                Argument::F32(plan.epsilon),
+                Argument::F32(plan.offset),
+                Argument::F32(input_global),
+            ],
+        )
+    }
+}

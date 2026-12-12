@@ -25,14 +25,22 @@ use std::sync::Arc;
 #[cfg(not(all(feature = "tile", target_os = "linux")))]
 use std::sync::OnceLock;
 
+/// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
+const ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR`.
 const ATTRIBUTE_SM_MAJOR: i32 = 75;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`.
 const ATTRIBUTE_SM_MINOR: i32 = 76;
+/// `CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH`.
+const ATTRIBUTE_CLUSTER_LAUNCH: i32 = 120;
+/// `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`.
+const LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: i32 = 6;
+/// Size in `u64` words of `CUlaunchAttributeValue` (64 bytes).
+const LAUNCH_ATTR_VALUE_WORDS: usize = 8;
 /// Bytes a device name query may write, NUL included.
 const NAME_BYTES: usize = 256;
-/// `CU_STREAM_CAPTURE_MODE_GLOBAL`.
-const CAPTURE_MODE_GLOBAL: u32 = 0;
+/// `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`.
+const CAPTURE_MODE_THREAD_LOCAL: u32 = 1;
 /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`.
 const ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
 /// `CU_EVENT_DEFAULT`: an event that records timing.
@@ -82,6 +90,38 @@ type Launch = unsafe extern "C" fn(
     *mut *mut c_void,
     *mut *mut c_void,
 ) -> CuResult;
+type LaunchEx = unsafe extern "C" fn(
+    *const CuLaunchConfig,
+    CuFunction,
+    *mut *mut c_void,
+    *mut *mut c_void,
+) -> CuResult;
+
+#[repr(C)]
+struct CuLaunchAttribute {
+    id: i32,
+    _pad: u32,
+    value: [u64; LAUNCH_ATTR_VALUE_WORDS],
+}
+
+#[repr(C)]
+struct CuLaunchConfig {
+    grid_x: u32,
+    grid_y: u32,
+    grid_z: u32,
+    block_x: u32,
+    block_y: u32,
+    block_z: u32,
+    shared_mem_bytes: u32,
+    _pad0: u32,
+    stream: CuStream,
+    attrs: *mut CuLaunchAttribute,
+    num_attrs: u32,
+    _pad1: u32,
+}
+
+const CU_LAUNCH_ATTRIBUTE_BYTES: usize = 72;
+const CU_LAUNCH_CONFIG_BYTES: usize = 56;
 type DeviceAttribute = unsafe extern "C" fn(*mut i32, i32, CuDevice) -> CuResult;
 type BeginCapture = unsafe extern "C" fn(CuStream, u32) -> CuResult;
 type EndCapture = unsafe extern "C" fn(CuStream, *mut CuGraph) -> CuResult;
@@ -121,6 +161,7 @@ struct Driver {
     module_unload: ModuleUnload,
     function_set_attribute: FunctionSetAttribute,
     launch: Launch,
+    launch_ex: Option<LaunchEx>,
     device_attribute: DeviceAttribute,
     begin_capture: BeginCapture,
     end_capture: EndCapture,
@@ -166,6 +207,7 @@ impl Driver {
             module_unload: symbol(&library, b"cuModuleUnload\0")?,
             function_set_attribute: symbol(&library, b"cuFuncSetAttribute\0")?,
             launch: symbol(&library, b"cuLaunchKernel\0")?,
+            launch_ex: optional_symbol(&library, b"cuLaunchKernelEx\0"),
             device_attribute: symbol(&library, b"cuDeviceGetAttribute\0")?,
             begin_capture: symbol(&library, b"cuStreamBeginCapture_v2\0")?,
             end_capture: symbol(&library, b"cuStreamEndCapture\0")?,
@@ -297,13 +339,41 @@ impl Device {
         self.ordinal
     }
 
+    /// Raw `(major, minor)` compute capability reported by the driver.
+    /// # Errors
+    /// Fails when the driver cannot answer or reports a negative capability.
+    pub fn compute_capability(&self) -> Result<(i32, i32)> {
+        let major = i32::try_from(self.attribute(ATTRIBUTE_SM_MAJOR)?)
+            .map_err(|_| backend("SM major exceeds i32".to_owned()))?;
+        let minor = i32::try_from(self.attribute(ATTRIBUTE_SM_MINOR)?)
+            .map_err(|_| backend("SM minor exceeds i32".to_owned()))?;
+        Ok((major, minor))
+    }
+
+    /// Streaming multiprocessor count reported by the driver.
+    /// # Errors
+    /// Fails when the driver cannot answer or reports a negative count.
+    pub fn multiprocessor_count(&self) -> Result<usize> {
+        let count = self.attribute(ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
+        usize::try_from(count).map_err(|_| backend("SM count exceeds usize".to_owned()))
+    }
+
+    /// Whether the driver supports thread-block cluster launches on this device.
+    /// # Errors
+    /// Fails when the driver cannot report cluster capability.
+    pub fn supports_cluster_launch(&self) -> Result<bool> {
+        Ok(self.attribute(ATTRIBUTE_CLUSTER_LAUNCH)? != 0)
+    }
+
     /// Compute capability reported by the driver.
     /// # Errors
     /// Fails when the driver cannot answer or reports a negative capability.
     pub fn arch(&self) -> Result<Arch> {
-        let major = self.attribute(ATTRIBUTE_SM_MAJOR)?;
-        let minor = self.attribute(ATTRIBUTE_SM_MINOR)?;
-        Ok(Arch::from_sm(major, minor))
+        let (major, minor) = self.compute_capability()?;
+        Ok(Arch::from_sm(
+            u32::try_from(major).map_err(|_| backend("negative SM major".to_owned()))?,
+            u32::try_from(minor).map_err(|_| backend("negative SM minor".to_owned()))?,
+        ))
     }
 
     pub(crate) fn attribute(&self, attribute: i32) -> Result<u32> {
@@ -325,7 +395,8 @@ impl Device {
         let session = &self.session;
         session.bind()?;
         // SAFETY: the stream belongs to this session and its context is current.
-        let status = unsafe { (session.driver.begin_capture)(session.stream, CAPTURE_MODE_GLOBAL) };
+        let status =
+            unsafe { (session.driver.begin_capture)(session.stream, CAPTURE_MODE_THREAD_LOCAL) };
         session.driver.check(status)?;
         let owners = RefCell::new(Vec::new());
         let recorded = record(&Recording::Stream {
@@ -851,22 +922,59 @@ impl Function {
         unsafe { self.launch_on_with_shared_memory(stream, grid, block, 0, parameters) }
     }
 
-    /// Launch on `stream` with `shared_mem_bytes` bytes of dynamic shared memory.
+    /// Launch on `stream` with `shared_mem_bytes` dynamic shared memory and optional PDL serialization.
     ///
     /// # Safety
-    /// As for [`Self::launch_on`].
+    /// As for [`Self::launch_on`]; when `dependent` is true on `SM_90+`, the kernel must obey PDL
+    /// stream serialization constraints before reading dependent inputs.
     /// # Errors
     /// Fails when the driver rejects the launch.
-    pub unsafe fn launch_on_with_shared_memory(
+    pub unsafe fn launch_on_with_options(
         &self,
         stream: *mut c_void,
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
         shared_mem_bytes: u32,
+        dependent: bool,
         parameters: &mut [*mut c_void],
     ) -> Result<()> {
         let session = &self.module.session;
         session.bind()?;
+        if dependent && let Some(launch_ex) = session.driver.launch_ex {
+            const {
+                assert!(size_of::<CuLaunchAttribute>() == CU_LAUNCH_ATTRIBUTE_BYTES);
+                assert!(size_of::<CuLaunchConfig>() == CU_LAUNCH_CONFIG_BYTES);
+            }
+            let mut attr = CuLaunchAttribute {
+                id: LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+                _pad: 0,
+                value: [1, 0, 0, 0, 0, 0, 0, 0],
+            };
+            let config = CuLaunchConfig {
+                grid_x: grid.0,
+                grid_y: grid.1,
+                grid_z: grid.2,
+                block_x: block.0,
+                block_y: block.1,
+                block_z: block.2,
+                shared_mem_bytes,
+                _pad0: 0,
+                stream,
+                attrs: &raw mut attr,
+                num_attrs: 1,
+                _pad1: 0,
+            };
+            // SAFETY: `config` and `parameters` match the live `cuLaunchKernelEx` ABI contract.
+            let status = unsafe {
+                launch_ex(
+                    &raw const config,
+                    self.function,
+                    parameters.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            };
+            return session.driver.check(status);
+        }
         // SAFETY: the caller upholds the parameter contract and names a live stream of this
         // context; `self.module` keeps the function loaded.
         let status = unsafe {
@@ -885,6 +993,26 @@ impl Function {
             )
         };
         session.driver.check(status)
+    }
+
+    /// Launch on `stream` with `shared_mem_bytes` bytes of dynamic shared memory.
+    ///
+    /// # Safety
+    /// As for [`Self::launch_on`].
+    /// # Errors
+    /// Fails when the driver rejects the launch.
+    pub unsafe fn launch_on_with_shared_memory(
+        &self,
+        stream: *mut c_void,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared_mem_bytes: u32,
+        parameters: &mut [*mut c_void],
+    ) -> Result<()> {
+        // SAFETY: forwarded with `dependent = false`.
+        unsafe {
+            self.launch_on_with_options(stream, grid, block, shared_mem_bytes, false, parameters)
+        }
     }
 }
 
@@ -1049,6 +1177,11 @@ fn symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T> {
     // outlives every copied function pointer.
     unsafe { library.get::<T>(name).map(|symbol| *symbol) }
         .map_err(|error| backend(format!("CUDA driver symbol unavailable: {error}")))
+}
+
+fn optional_symbol<T: Copy>(library: &Library, name: &[u8]) -> Option<T> {
+    // SAFETY: optional symbol lookup checked against the driver library lifetime.
+    unsafe { library.get::<T>(name).ok().map(|symbol| *symbol) }
 }
 
 fn backend(message: String) -> Error {

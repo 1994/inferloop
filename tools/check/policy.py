@@ -209,6 +209,12 @@ def check_exceptions():
                         # AOT readback: checked ranges into pinned memory locked until the copy
                         # has completed.
                         ROOT / "crates/backend/cuda-kernels/src/aot/runtime/readback.rs",
+                        # Fatbin PTX boundaries: checked buffer extents, owning stream, and
+                        # retained operands/modules for each captured replay.
+                        ROOT / "crates/backend/cuda-kernels/src/aot/block_residual.rs",
+                        ROOT / "crates/backend/cuda-kernels/src/aot/core_module.rs",
+                        ROOT / "crates/backend/cuda-kernels/src/aot/encoder.rs",
+                        ROOT / "crates/backend/cuda-kernels/src/aot/hyper_connection.rs",
                         # Contract buffers: the constructor holds the only obligation, so family
                         # methods are safe; the host makes buffers in one file, over tensors a
                         # resident program owns until its graphs are destroyed.
