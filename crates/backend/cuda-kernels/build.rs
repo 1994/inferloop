@@ -211,11 +211,18 @@ fn gencode_specs(target: &KernelTarget, supported_sms: &BTreeSet<u32>) -> BuildR
     };
     let mut specs = Vec::with_capacity(cubins.len());
     for sm in cubins {
+        // Hand-written `.cu` kernels use at most SM90 PTX features (PDL/clusters); compiling
+        // Blackwell cubins (`sm_100`/`sm_120`) from the `compute_90` virtual ISA avoids cicc's
+        // register inflation on `dense_gemv`/`expert_ops`/`hyper_ops` while still embedding native
+        // SASS cubins for zero-JIT loading.
+        let virtual_arch = sm.min(SM90);
         let emit_ptx = sm == lowest || (target.sm90_ptx && sm == SM90);
         if emit_ptx {
-            specs.push(format!("arch=compute_{sm},code=[sm_{sm},compute_{sm}]"));
+            specs.push(format!(
+                "arch=compute_{virtual_arch},code=[sm_{sm},compute_{virtual_arch}]"
+            ));
         } else {
-            specs.push(format!("arch=compute_{sm},code=sm_{sm}"));
+            specs.push(format!("arch=compute_{virtual_arch},code=sm_{sm}"));
         }
     }
     Ok(specs)
