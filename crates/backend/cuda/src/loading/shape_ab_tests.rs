@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::result::Result as StdResult;
 
 #[test]
-#[ignore = "opt-in projection-only shape A/B with real checkpoint and CUDA; run inside safe-run"]
+#[ignore = "cuda-model: opt-in projection-only shape A/B with real checkpoint and CUDA; run inside safe-run"]
 fn prefill_projection_shape_ab() -> StdResult<(), Box<dyn StdError>> {
     let model = var("INFER_TEST_MODEL")?;
     let table = PathBuf::from(var("INFER_CUDA_TUNING_TABLE")?);

@@ -10,7 +10,7 @@ use std::env::var;
 use std::error::Error;
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn small_mma_matches_f64_oracle() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -49,7 +49,7 @@ fn small_mma_matches_f64_oracle() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn small_mma_performance() -> Result<(), Box<dyn Error>> {
     use cutile::bench::{BenchOptions, do_bench_paired};
     use std::time::Duration;
@@ -123,7 +123,7 @@ fn small_mma_performance() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn small_scaled_mma_matches_f64_oracle() -> Result<(), Box<dyn Error>> {
     use cuda_core::f8e4m3fn;
     CudaDevice::enable_kernel_cache()?;
@@ -357,13 +357,13 @@ fn checkpoint_small_outputs_f32(
 }
 
 #[test]
-#[ignore = "requires CUDA, INFER_TEST_MODEL, safe-run; all 96 real GDN small weights, full unchanged F64 gate"]
+#[ignore = "cuda-model: requires CUDA, INFER_TEST_MODEL, safe-run; all 96 real GDN small weights, full unchanged F64 gate"]
 fn checkpoint_small_dense_full_f64_and_row_equivalence() -> Result<(), Box<dyn Error>> {
     checkpoint_small_reference(false)
 }
 
 #[test]
-#[ignore = "requires CUDA, INFER_TEST_MODEL, safe-run; existing native F32 GEMV, all real weights and complete outputs"]
+#[ignore = "cuda-model: requires CUDA, INFER_TEST_MODEL, safe-run; existing native F32 GEMV, all real weights and complete outputs"]
 fn checkpoint_small_f32_full_f64_and_row_equivalence() -> Result<(), Box<dyn Error>> {
     checkpoint_small_reference(true)
 }
@@ -548,7 +548,7 @@ fn checkpoint_pool_outputs(
 }
 
 #[test]
-#[ignore = "requires CUDA, INFER_TEST_MODEL, safe-run; four slot matrix rows, all 96 weights and complete original F64/bit gates"]
+#[ignore = "cuda-model: requires CUDA, INFER_TEST_MODEL, safe-run; four slot matrix rows, all 96 weights and complete original F64/bit gates"]
 fn checkpoint_pool_four_dense_full_f64_and_private_bits() -> Result<(), Box<dyn Error>> {
     use infer_models::QuantizedPackage;
     CudaDevice::enable_kernel_cache()?;
@@ -614,7 +614,7 @@ fn checkpoint_pool_four_dense_full_f64_and_private_bits() -> Result<(), Box<dyn 
 }
 
 #[test]
-#[ignore = "requires CUDA/checkpoint/release/safe-run; CI first, original frozen tile; projection-only cost diagnostic"]
+#[ignore = "cuda-model: requires CUDA/checkpoint/release/safe-run; CI first, original frozen tile; projection-only cost diagnostic"]
 fn checkpoint_pool_small_f32_projection_cost() -> Result<(), Box<dyn Error>> {
     use cutile::bench::{BenchOptions, do_bench_paired};
     use infer_models::QuantizedPackage;

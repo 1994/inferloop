@@ -63,7 +63,7 @@ fn greedy(logits: &[f32]) -> Result<u32> {
     u32::try_from(best).map_err(|e| Error::invalid(e.to_string()))
 }
 #[test]
-#[ignore = "requires CUDA, INFER_TEST_MODEL, frozen INFER_TEST_TOKENS/table; full private/pool arithmetic diagnostic, safe-run"]
+#[ignore = "cuda-model: requires CUDA, INFER_TEST_MODEL, frozen INFER_TEST_TOKENS/table; full private/pool arithmetic diagnostic, safe-run"]
 fn checkpoint_private_pool_first_step_arithmetic_census() -> Result<()> {
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
     let tokens_path = var("INFER_TEST_TOKENS").map_err(|e| Error::invalid(e.to_string()))?;
@@ -241,7 +241,7 @@ fn pool_checkpoint() -> Result<PoolCheckpoint> {
 }
 
 #[test]
-#[ignore = "requires CUDA, INFER_TEST_MODEL/frozen tokens/table, safe-run; four distinct trajectories, inactive/rebind, complete private F32/pool equality"]
+#[ignore = "cuda-model: requires CUDA, INFER_TEST_MODEL/frozen tokens/table, safe-run; four distinct trajectories, inactive/rebind, complete private F32/pool equality"]
 fn checkpoint_pool_four_slots_private_f32_census() -> Result<()> {
     let PoolCheckpoint {
         mut controls,

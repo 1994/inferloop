@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::time::Duration;
 
 #[test]
-#[ignore = "requires CUDA/safe-run; bit equality before same-address AB/BA cold/warm discovery"]
+#[ignore = "cuda-bench: requires CUDA/safe-run; bit equality before same-address AB/BA cold/warm discovery"]
 fn gated_norm_occupancy_bits_and_cost() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

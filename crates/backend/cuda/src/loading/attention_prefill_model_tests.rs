@@ -218,7 +218,7 @@ fn check(
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA, INFER_TEST_MODEL, frozen 511-token INFER_TEST_TOKENS; safe-run"]
+#[ignore = "cuda-model: requires CUDA, INFER_TEST_MODEL, frozen 511-token INFER_TEST_TOKENS; safe-run"]
 fn checkpoint_attention_full_f64_and_original_append() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;

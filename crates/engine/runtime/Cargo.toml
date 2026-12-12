@@ -5,42 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[[test]]
-name = "capacity"
-path = "tests/capacity.rs"
-
-[[test]]
-name = "checkpoint_owner"
-path = "tests/checkpoint_owner.rs"
-
-[[test]]
-name = "control_path"
-path = "tests/control_path.rs"
-
-[[test]]
-name = "cpu_storage"
-path = "tests/cpu_storage.rs"
-
-[[test]]
-name = "finish_state"
-path = "tests/finish_state.rs"
-
-[[test]]
-name = "providers"
-path = "tests/providers.rs"
-
-[[test]]
-name = "rank_group"
-path = "tests/rank_group.rs"
-
-[[test]]
-name = "runner"
-path = "tests/runner/main.rs"
-
-[[test]]
-name = "scheduling"
-path = "tests/scheduling.rs"
-
 [lints]
 workspace = true
 

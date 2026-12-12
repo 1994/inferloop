@@ -7,7 +7,7 @@ use infer_core::Result;
 use std::time::Instant;
 
 #[test]
-#[ignore = "requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn metadata_ordering_and_overhead() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -84,7 +84,7 @@ fn metadata_ordering_and_overhead() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn rotary_metadata_preserves_independent_axes() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

@@ -81,7 +81,7 @@ impl Drop for Pages {
     }
 }
 #[test]
-#[ignore = "requires Linux NUMA policy and move_pages query permission; make check-linux-numa"]
+#[ignore = "linux-numa: requires Linux NUMA policy and move_pages query permission; make check-linux-numa"]
 fn bind_first_touch_is_verified_on_physical_pages() -> Result<()> {
     let node = *CpuTopology::discover()?
         .allowed_nodes

@@ -254,7 +254,7 @@ fn case(device: &CudaDevice, slots: usize, timing: bool) -> TestResult {
 }
 
 #[test]
-#[ignore = "CUDA release; original scalar tolerance and split error bounds, then bounded performance screen"]
+#[ignore = "cuda-bench: CUDA release; original scalar tolerance and split error bounds, then bounded performance screen"]
 fn global_wave_matches_scalar_and_split_contract() -> TestResult {
     if cfg!(debug_assertions) {
         return Err("release profile required".into());
@@ -271,7 +271,7 @@ fn global_wave_matches_scalar_and_split_contract() -> TestResult {
 }
 
 #[test]
-#[ignore = "CUDA release; extended slots, complete scalar reference and committed states"]
+#[ignore = "cuda-device: CUDA release; extended slots, complete scalar reference and committed states"]
 fn extended_concurrency_preserves_recurrent_scalar_and_commit_contract() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

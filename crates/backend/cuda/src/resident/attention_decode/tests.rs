@@ -25,7 +25,7 @@ fn decoded(code: u8) -> f32 {
     if code & 128 == 0 { x } else { -x }
 }
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn split_kv_matches_independent_causal_window_reference() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -126,7 +126,7 @@ fn check_geometry(
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn stacked_verification_matches_split_reference() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -275,7 +275,7 @@ fn run<E: DType>(
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn split_kv_performance() -> Result<(), Box<dyn Error>> {
     use cutile::bench::BenchOptions;
     use std::time::Duration;

@@ -65,7 +65,7 @@ fn measured_step(
 }
 
 #[test]
-#[ignore = "real MTP2 checkpoint/CUDA; fixed-batch diagnostic under safe-run with profile paths"]
+#[ignore = "cuda-model: real MTP2 checkpoint/CUDA; fixed-batch diagnostic under safe-run with profile paths"]
 fn fixed_groups_measure_host_polling_and_device_graphs() -> TestResult {
     let output = var("INFER_TEST_PROFILE_OUT")?;
     let mut report = OpenOptions::new()

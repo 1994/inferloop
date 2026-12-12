@@ -131,7 +131,7 @@ fn coded_segment(device: &CudaDevice, seed: usize, rows: usize, columns: usize) 
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn shared_input_projections_match_the_reference() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -218,7 +218,7 @@ const NORMALIZED: [(f32, usize, &[Kind]); 2] = [
 const EPSILON: f32 = 1e-6;
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn normalized_inputs_match_the_reference() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -326,7 +326,7 @@ fn check_normalized(
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn multi_row_shared_input_projections_match_reference() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -438,7 +438,7 @@ fn check_multi_row(
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fused_hc_up_gate_matches_reference() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

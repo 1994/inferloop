@@ -94,7 +94,7 @@ fn legacy_cache_and_rejected_shared_candidate_remain_exact() -> Result<()> {
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA/safe-run; complete F64/bitwise and short/long cold/warm AB/BA gates"]
+#[ignore = "cuda-bench: requires CUDA/safe-run; complete F64/bitwise and short/long cold/warm AB/BA gates"]
 fn hardware_shared_search_and_cache_reuse() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -140,7 +140,7 @@ fn wide_shared_evidence_requires_the_complete_width_and_tail_history() {
 }
 
 #[test]
-#[ignore = "requires CUDA/safe-run; wide full F64/bitwise and history cold/warm AB/BA gates"]
+#[ignore = "cuda-bench: requires CUDA/safe-run; wide full F64/bitwise and history cold/warm AB/BA gates"]
 fn hardware_wide_shared_search_and_cache_reuse() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

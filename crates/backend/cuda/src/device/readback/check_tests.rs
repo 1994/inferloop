@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 type Tensors = Vec<Tensor<f32>>;
 
 #[test]
-#[ignore = "requires NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn tensor_readback_poll_does_not_wait_for_prior_stream_work() -> Result<()> {
     use std::future::{Future, poll_fn};
     use std::pin::pin;
@@ -51,7 +51,7 @@ fn tensor_readback_poll_does_not_wait_for_prior_stream_work() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn large_logit_geometry_preserves_hidden_only_readback() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let hidden = device.upload(vec![1.0_f32; 2], &[2])?;
@@ -139,7 +139,7 @@ fn fixtures(device: &CudaDevice) -> Result<(Tensors, Tensors)> {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn pinned_readbacks_ordering_and_overhead() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let (mut inputs, mut outputs) = fixtures(&device)?;
@@ -299,7 +299,7 @@ fn measure(
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn pinned_float_and_integer_graphs_complete_in_order_and_reuse_buffers() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let float_input = device.upload(vec![3.5_f32; 5], &[5])?;
@@ -399,7 +399,7 @@ fn pinned_float_and_integer_graphs_complete_in_order_and_reuse_buffers() -> Resu
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn split_readback_is_pending_until_stream_completion_and_rejects_reuse() -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::yield_now;

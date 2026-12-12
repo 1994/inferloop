@@ -91,7 +91,7 @@ fn float_reference_keeps_fractional_cache_values_and_negative_offset_mask() -> R
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA and safe-run; F32 paged KV, complete short F64 outputs, long F64 rows, paired cold/warm and cache reuse"]
+#[ignore = "cuda-bench: requires CUDA and safe-run; F32 paged KV, complete short F64 outputs, long F64 rows, paired cold/warm and cache reuse"]
 fn hardware_float_kv_mma_full_oracle_and_cache() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

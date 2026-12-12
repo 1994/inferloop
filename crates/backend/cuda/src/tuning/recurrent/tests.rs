@@ -100,7 +100,7 @@ fn numerical_gate_rejects_nonfinite_or_partial_results() {
     assert!(reference::maximum_error(&[1.0], &[1.1]).is_err());
 }
 #[test]
-#[ignore = "requires CUDA hardware; finite hardware tuning with independent F64 references"]
+#[ignore = "cuda-bench: requires CUDA hardware; finite hardware tuning with independent F64 references"]
 fn hardware_search_passes_independent_reference_and_reverse_confirmation() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

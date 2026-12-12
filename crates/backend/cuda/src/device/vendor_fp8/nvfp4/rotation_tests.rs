@@ -212,7 +212,7 @@ fn measure(device: &CudaDevice, a: &Graph, b: &Graph, algorithm: usize) -> TestR
 }
 
 #[test]
-#[ignore = "actual 27B checkpoint, CUDA, release and protected runner"]
+#[ignore = "cuda-model: actual 27B checkpoint, CUDA, release and protected runner"]
 fn actual_down_cublas_fp4_screen() -> TestResult {
     let options = CompileOptions::default();
     if cfg!(debug_assertions) || options.device_debug || options.opt_level.is_some_and(|v| v != 3) {

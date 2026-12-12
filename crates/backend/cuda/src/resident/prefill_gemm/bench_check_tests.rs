@@ -31,7 +31,7 @@ fn sample(seed: u64, index: usize) -> f32 {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn cublas_versus_the_prompt_gemm_on_model_shapes() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

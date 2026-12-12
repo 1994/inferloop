@@ -1,4 +1,3 @@
-mod gguf;
 use infer_core::*;
 use infer_ir::*;
 use infer_model_input::*;
@@ -147,14 +146,18 @@ fn host_package_binds_payload_and_respects_budget() {
 }
 #[test]
 fn qwen38_required_bindings_exist_in_pinned_official_index() {
-    let config = include_bytes!("../../../../examples/qwen3.8-27b/config.json");
+    let config = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../examples/qwen3.8-27b/config.json"
+    ));
     let model = QwenProvider
         .import_manifest(ModelId::new(1).unwrap(), config)
         .unwrap()
         .model;
-    let index = SafetensorsIndex::parse(include_bytes!(
-        "../../../../examples/qwen3.8-27b/model.safetensors.index.json"
-    ))
+    let index = SafetensorsIndex::parse(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../examples/qwen3.8-27b/model.safetensors.index.json"
+    )))
     .unwrap();
     let graph = lower(&model).unwrap();
     let expected: BTreeMap<_, _> = graph
@@ -195,9 +198,10 @@ fn official_qwen_text_parity_when_assets_are_supplied() {
         return;
     };
     let assets = open_text_assets(root, 262_144).unwrap();
-    let golden: serde_json::Value = serde_json::from_slice(include_bytes!(
-        "../../../../examples/qwen3.8-27b/text-golden.json"
-    ))
+    let golden: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../examples/qwen3.8-27b/text-golden.json"
+    )))
     .unwrap();
     for case in golden["cases"].as_array().unwrap() {
         let messages: Vec<ChatMessage> = serde_json::from_value(case["messages"].clone()).unwrap();
@@ -380,9 +384,10 @@ fn streaming_decode_matches_on_the_served_package() {
         assets.supports_streaming_decode(),
         "the served packages must be stream-decodable"
     );
-    let golden: serde_json::Value = serde_json::from_slice(include_bytes!(
-        "../../../../examples/qwen3.8-27b/text-golden.json"
-    ))
+    let golden: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../examples/qwen3.8-27b/text-golden.json"
+    )))
     .unwrap();
     for case in golden["cases"].as_array().unwrap() {
         for text in [

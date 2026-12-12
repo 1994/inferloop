@@ -139,7 +139,7 @@ fn replay(loaded: &LoadedModel, case: &mut Case, slots: usize) -> Result<()> {
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA/checkpoint/frozen511tokens/safe-run; original private versus default pool full-model bits"]
+#[ignore = "cuda-model: requires CUDA/checkpoint/frozen511tokens/safe-run; original private versus default pool full-model bits"]
 fn checkpoint_pool_gemv_private_model_bits() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;

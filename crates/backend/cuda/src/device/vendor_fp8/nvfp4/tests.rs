@@ -33,7 +33,7 @@ fn element(codes: &[u8], scales: &[u8], row: usize, column: usize, k: usize) -> 
     fp4(code) * fp8(scales[row * (k / 16) + column / 16])
 }
 #[test]
-#[ignore = "requires CUDA/Lt FP4 hardware, release, and protected runner"]
+#[ignore = "cuda-device: requires CUDA/Lt FP4 hardware, release, and protected runner"]
 fn vendor_fp4_matches_independent_full_scalar_output() -> TestResult {
     if cfg!(debug_assertions) {
         return Err("release required".into());
@@ -123,7 +123,7 @@ fn vendor_fp4_matches_independent_full_scalar_output() -> TestResult {
 }
 
 #[test]
-#[ignore = "requires CUDA; rejected operands must record no vendor nodes"]
+#[ignore = "cuda-device: requires CUDA; rejected operands must record no vendor nodes"]
 fn vendor_fp4_rejects_overlap_and_unprepared_operands() -> TestResult {
     let device = CudaDevice::new(0)?;
     let (m, n, k) = (128usize, 128usize, 128usize);

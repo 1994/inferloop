@@ -63,7 +63,7 @@ fn resource_contract(device: &CudaDevice, support: &Support, lanes: usize) -> Re
 }
 
 #[test]
-#[ignore = "requires CUDA/safe-run; graph operand lifetime"]
+#[ignore = "cuda-device: requires CUDA/safe-run; graph operand lifetime"]
 fn rust_attention_graph_retains_operands() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let support =
@@ -71,7 +71,7 @@ fn rust_attention_graph_retains_operands() -> Result<()> {
     resource_contract(&device, &support, 64)
 }
 #[test]
-#[ignore = "requires CUDA/safe-run; shared KV graph operand lifetime"]
+#[ignore = "cuda-device: requires CUDA/safe-run; shared KV graph operand lifetime"]
 fn shared_attention_graph_retains_operands() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let support = Support::load_shared(&device)?
@@ -82,7 +82,7 @@ fn shared_attention_graph_retains_operands() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA/safe-run; vector KV graph operand lifetime"]
+#[ignore = "cuda-device: requires CUDA/safe-run; vector KV graph operand lifetime"]
 fn vector_attention_graph_retains_operands() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let support = Support::load_vector(&device)?
@@ -92,7 +92,7 @@ fn vector_attention_graph_retains_operands() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA/safe-run; combined KV graph operand lifetime"]
+#[ignore = "cuda-device: requires CUDA/safe-run; combined KV graph operand lifetime"]
 fn combined_attention_graph_retains_operands() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let support = Support::load_combined(&device)?

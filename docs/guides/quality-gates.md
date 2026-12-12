@@ -201,6 +201,7 @@ make check
 - `tools/check/policy.py` 另外校验 workspace lint 继承、闲置依赖，以及 API 响应的 typed JSON 规则。
 - Metal 间接依赖 `block 0.1.6` 有已知 future-incompatibility 报告，作为上游迁移项保留，不用全局 `RUSTFLAGS` 隐藏。
 - 测试代码允许 `unwrap` / `expect` / `panic` 用于断言，helper 仍返回 `Result`；其他数值或接口例外需在局部说明。
+- 所有 `#[ignore]` 必须带标准分类前缀（`#[ignore = "<category>: <detail>"]`，由 `tools/check/test-inventory.py` 校验），可用 `python3 tools/check/test-inventory.py --list-category <category>` 按资源类别导出测试过滤清单。
 - 可选的官方 tokenizer parity 测试通过 `INFER_QWEN_TEXT_PACKAGE` 指向外部包，普通 CI 使用仓库内微型资产。
 
 ## 验收口径

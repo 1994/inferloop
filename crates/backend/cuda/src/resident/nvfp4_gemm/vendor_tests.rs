@@ -480,7 +480,7 @@ fn device(performance: bool) -> TestResult<CudaDevice> {
     Ok(device)
 }
 #[test]
-#[ignore = "requires CUDA; run serially inside safe-run"]
+#[ignore = "cuda-device: requires CUDA; run serially inside safe-run"]
 fn vendor_fp8_same_quantized_correctness() -> TestResult {
     let device = device(false)?;
     for (n, k) in [(64, 256), (128, 512)] {
@@ -492,7 +492,7 @@ fn vendor_fp8_same_quantized_correctness() -> TestResult {
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA; run release serially inside safe-run"]
+#[ignore = "cuda-device: requires CUDA; run release serially inside safe-run"]
 fn vendor_fp8_synthetic_performance_comparison() -> TestResult {
     let device = device(true)?;
     for (n, k) in [(17408, 5120), (5120, 17408), (5120, 5120)] {
@@ -504,7 +504,7 @@ fn vendor_fp8_synthetic_performance_comparison() -> TestResult {
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA and INFER_TEST_MODEL; run release serially inside safe-run"]
+#[ignore = "cuda-model: requires CUDA and INFER_TEST_MODEL; run release serially inside safe-run"]
 fn vendor_fp8_checkpoint_comparison() -> TestResult {
     let root = var("INFER_TEST_MODEL")?;
     let package = QuantizedPackage::open(root, infer_core::ModelId::ONE)?;
@@ -549,7 +549,7 @@ fn vendor_fp8_checkpoint_comparison() -> TestResult {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware and a real FP8 channel checkpoint; root runs release serially"]
+#[ignore = "cuda-model: requires CUDA hardware and a real FP8 channel checkpoint; root runs release serially"]
 fn vendor_fp8_verified_chooser_checkpoint_comparison() -> TestResult {
     use crate::{
         mlp::ProjectionWeight,
@@ -622,7 +622,7 @@ fn vendor_fp8_verified_chooser_checkpoint_comparison() -> TestResult {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; root runs release serially"]
+#[ignore = "cuda-device: requires CUDA hardware; root runs release serially"]
 fn vendor_fp8_typed_algorithm_restore_roundtrip() -> TestResult {
     use crate::tuning::fp8_gemm::AlgorithmConfig;
     let device = device(true)?;

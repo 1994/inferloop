@@ -9,7 +9,7 @@ use std::error::Error as StdError;
 const SHAPE: (usize, usize) = (512, 8);
 
 #[test]
-#[ignore = "requires a CUDA device; run inside safe-run"]
+#[ignore = "cuda-device: requires a CUDA device; run inside safe-run"]
 fn media_lanes_add_their_feature_row_and_text_lanes_pass_through() -> Result<(), Box<dyn StdError>>
 {
     CudaDevice::enable_kernel_cache()?;

@@ -65,7 +65,7 @@ fn reference(
 }
 
 #[test]
-#[ignore = "requires CUDA; run inside safe-run with --test-threads 1"]
+#[ignore = "cuda-device: requires CUDA; run inside safe-run with --test-threads 1"]
 fn chunk_attention_matches_reference_with_tails_windows_and_draft_offset()
 -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
@@ -195,7 +195,7 @@ fn check_case(device: &CudaDevice, case: (i32, i32, i32, i32)) -> Result<(), Box
 }
 
 #[test]
-#[ignore = "requires CUDA; run inside safe-run with --test-threads 1"]
+#[ignore = "cuda-device: requires CUDA; run inside safe-run with --test-threads 1"]
 fn chunk_rotary_uses_each_token_position_and_preserves_unrotated_tail() -> Result<(), Box<dyn Error>>
 {
     const WIDTH: usize = 128;
@@ -1198,7 +1198,7 @@ fn check_model_case(device: &CudaDevice, case: ChunkCase) -> NumericResult {
 }
 
 #[test]
-#[ignore = "requires CUDA; smoke before full numerical gate; safe-run --test-threads 1"]
+#[ignore = "cuda-device: requires CUDA; smoke before full numerical gate; safe-run --test-threads 1"]
 fn fp8_model_geometry_causal_bound_smoke() -> NumericResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -1219,7 +1219,7 @@ fn fp8_model_geometry_causal_bound_smoke() -> NumericResult {
 }
 
 #[test]
-#[ignore = "requires CUDA; complete FP8/F64/bitwise gate; safe-run --test-threads 1"]
+#[ignore = "cuda-device: requires CUDA; complete FP8/F64/bitwise gate; safe-run --test-threads 1"]
 fn fp8_model_geometry_causal_tiles_match_full_reference_and_baseline_bits() -> NumericResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -1306,7 +1306,7 @@ fn cost_model_case(device: &CudaDevice, case: ChunkCase) -> NumericResult {
 }
 
 #[test]
-#[ignore = "requires CUDA; only after complete numerical gate; diagnostic costs, no service claim"]
+#[ignore = "cuda-bench: requires CUDA; only after complete numerical gate; diagnostic costs, no service claim"]
 fn fp8_model_geometry_append_and_compute_paired_cold_warm_ab_ba() -> NumericResult {
     if cfg!(debug_assertions) {
         return Err("attention costs require release".into());

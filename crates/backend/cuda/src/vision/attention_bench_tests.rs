@@ -6,7 +6,7 @@ use infer_core::{Error, Result};
 use std::env::var;
 
 #[test]
-#[ignore = "requires GPU and INFER_ATTENTION_BENCH fixtures; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-bench: requires GPU and INFER_ATTENTION_BENCH fixtures; run under tools/bench/safe-run.sh"]
 fn attention_benchmark_against_sdpa() -> Result<()> {
     let path = var("INFER_ATTENTION_BENCH")
         .map_err(|_| Error::invalid("INFER_ATTENTION_BENCH safetensors path required"))?;

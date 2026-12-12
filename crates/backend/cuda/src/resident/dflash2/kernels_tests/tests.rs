@@ -32,13 +32,13 @@ fn upload<T: DType>(device: &CudaDevice, data: Vec<T>, shape: &[usize]) -> TestR
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn block_attention_reads_every_tile_of_its_window() -> TestResult {
     check_block_attention(false)
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn causal_block_attention_masks_future_block_positions() -> TestResult {
     check_block_attention(true)
 }

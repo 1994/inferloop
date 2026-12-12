@@ -193,7 +193,7 @@ fn restore_after_private(backend: &mut CudaExecutor) -> Result<usize> {
 
 /// Exercise the real owner-facing reservation path and complete live-state readbacks.
 #[test]
-#[ignore = "real CUDA/MTP2 checkpoint; run under safe-run with an explicit fixture"]
+#[ignore = "cuda-model: real CUDA/MTP2 checkpoint; run under safe-run with an explicit fixture"]
 fn request_length_pool_preserves_live_state_and_restores_after_long_request() -> Result<()> {
     let mut backend = fixture()?;
     let short = StateId::ONE;
@@ -264,7 +264,7 @@ fn request_length_pool_preserves_live_state_and_restores_after_long_request() ->
 /// A pool captured at load serves the first short request from a slot instead of a private
 /// program, and two concurrent requests bind without waiting for a capture.
 #[test]
-#[ignore = "real CUDA/MTP2 checkpoint; run under safe-run with an explicit fixture"]
+#[ignore = "cuda-model: real CUDA/MTP2 checkpoint; run under safe-run with an explicit fixture"]
 fn pool_captured_at_load_binds_the_first_requests_to_slots() -> Result<()> {
     let mut backend = fixture()?;
     let quoted = backend.pool_quote.unwrap().width;
@@ -325,7 +325,7 @@ fn chunk(
 /// A slot-resident sequence keeps its prompt prefix at a requested boundary, and another slot
 /// restored from it continues to the same logits as the sequence that computed the prefix.
 #[test]
-#[ignore = "real CUDA/MTP2 checkpoint; run under safe-run with an explicit fixture"]
+#[ignore = "cuda-model: real CUDA/MTP2 checkpoint; run under safe-run with an explicit fixture"]
 fn slot_prefix_snapshot_restores_into_another_slot() -> Result<()> {
     let mut backend = fixture()?;
     backend.capture_funded_pool();
@@ -414,7 +414,7 @@ fn draft_rows(backend: &CudaExecutor, slot: usize, rows: usize) -> Result<Vec<Ve
 
 /// A single cold request must retain a usable draft timeline after its first decode.
 #[test]
-#[ignore = "requires CUDA and explicit target/draft checkpoints"]
+#[ignore = "cuda-model: requires CUDA and explicit target/draft checkpoints"]
 fn cold_dflash2_keeps_its_draft_timeline() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(

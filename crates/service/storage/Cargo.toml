@@ -4,15 +4,6 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-autotests = false
-
-[[test]]
-name = "memory"
-path = "tests/memory.rs"
-
-[[test]]
-name = "backends"
-path = "tests/backends.rs"
 
 [lints]
 workspace = true

@@ -69,7 +69,7 @@ fn assert_bits(label: &str, actual: &[f32], expected: &[f32]) {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn wide_delta_lanes_match_three_lane_reference() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -169,7 +169,7 @@ fn wide_delta_lanes_match_three_lane_reference() -> TestResult {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn wide_convolution_lanes_match_three_lane_bits() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

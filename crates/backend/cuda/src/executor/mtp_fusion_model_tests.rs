@@ -795,7 +795,7 @@ fn fixture() -> Result<(String, Vec<u32>)> {
 }
 
 #[test]
-#[ignore = "real MTP2 checkpoint, CUDA, frozen table/tokens and protected serial runner required"]
+#[ignore = "cuda-model: real MTP2 checkpoint, CUDA, frozen table/tokens and protected serial runner required"]
 fn default_fc128_preserves_real_mtp2_model_bits() -> Result<()> {
     let (path, tokens) = fixture()?;
     let table_path =

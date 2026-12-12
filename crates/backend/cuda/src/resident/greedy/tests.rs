@@ -3,7 +3,7 @@ use cutile::prelude::DeviceOp;
 use infer_ir::Sampling;
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn greedy_matches_host_total_order_across_tiles_and_padding() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -54,7 +54,7 @@ fn greedy_matches_host_total_order_across_tiles_and_padding() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn greedy_rejects_nonfinite_values_outside_the_winning_block() -> Result<()> {
     let device = CudaDevice::new(0)?;
     for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -78,7 +78,7 @@ fn greedy_rejects_nonfinite_values_outside_the_winning_block() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn greedy_scattered_rows_preserve_offsets_and_invalid_inactive_rows() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let vocabulary = 257;

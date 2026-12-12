@@ -33,7 +33,7 @@ fn unimplemented_prompt_widths_stay_rejected() {
 }
 
 #[test]
-#[ignore = "requires CUDA, Qwen checkpoint and safe-run"]
+#[ignore = "cuda-model: requires CUDA, Qwen checkpoint and safe-run"]
 fn explicit_wide_prompt_retains_narrow_tail_and_matching_mtp_draft() -> Result<()> {
     use super::LoadedModel;
     use crate::{AttentionProfile, device::CudaDevice};

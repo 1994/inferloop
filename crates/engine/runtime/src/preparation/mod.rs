@@ -10,9 +10,6 @@ use std::sync::Arc;
 
 pub use memory::request_bytes;
 
-#[cfg(test)]
-mod media_plan_tests;
-
 /// Fixed retained overhead beyond token, page and projection storage.
 const RETAINED_OVERHEAD_BYTES: usize = 4096;
 

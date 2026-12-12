@@ -143,7 +143,7 @@ fn close(a: &(Vec<f32>, Vec<f32>), b: &(Vec<f32>, Vec<f32>)) {
     }
 }
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn external_hidden_batch_preserves_private_kv_and_rollback() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -239,7 +239,7 @@ fn external_hidden_batch_preserves_private_kv_and_rollback() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn accepted_draft_tokens_refresh_kv_with_target_hidden_rows() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -318,7 +318,7 @@ fn check_state_only(
 /// Non-identity block tables must scatter a private prefix, isolate live slots, and
 /// overwrite a released slot's old data before its blocks serve another request.
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn paged_kv_scatter_survives_exhaustion_and_block_reuse() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -525,7 +525,7 @@ fn paged_verify_matches_serial(verify: usize, rounds: Vec<VerifyRound>) -> Resul
 
 /// Three candidates take the grouped verification kernel.
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn paged_verify_attention_matches_scalar_causality_and_reuse() -> Result<()> {
     paged_verify_matches_serial(
         3,
@@ -552,7 +552,7 @@ fn paged_verify_attention_matches_scalar_causality_and_reuse() -> Result<()> {
 /// A wider block attends every candidate lane in one lane-batched launch, each through its own
 /// slot's page table, in the pool-wide and the narrower verify graphs.
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn wide_paged_verify_attends_every_lane_in_one_launch() -> Result<()> {
     let before = attention_lanes::recorded();
     paged_verify_matches_serial(
@@ -583,7 +583,7 @@ fn wide_paged_verify_attends_every_lane_in_one_launch() -> Result<()> {
 /// Kernels address weights by device pointer, so a program must keep them alive itself: a sequence
 /// can outlive the `LoadedModel` that built it, and a pool drops after its executor's model.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn programs_and_pools_keep_their_weights_after_the_owner_drops_them() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

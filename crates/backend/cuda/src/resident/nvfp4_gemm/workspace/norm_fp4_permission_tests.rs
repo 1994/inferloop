@@ -162,7 +162,7 @@ fn run_case(device: &CudaDevice, action: &str) -> TestResult<(Vec<u8>, Vec<u8>)>
 }
 
 #[test]
-#[ignore = "CUDA release and protected runner"]
+#[ignore = "cuda-device: CUDA release and protected runner"]
 fn norm_fp4_capture_permissions_expire_and_match_all_bindings() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

@@ -19,7 +19,7 @@ fn ramp(len: usize) -> Vec<f32> {
 }
 
 #[test]
-#[ignore = "requires CUDA; run release serially inside safe-run"]
+#[ignore = "cuda-device: requires CUDA; run release serially inside safe-run"]
 fn enqueued_copy_retains_a_dropped_source_until_reaped() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let runtime = device.runtime();
@@ -44,7 +44,7 @@ fn enqueued_copy_retains_a_dropped_source_until_reaped() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA; run release serially inside safe-run"]
+#[ignore = "cuda-device: requires CUDA; run release serially inside safe-run"]
 fn copy_moves_disjoint_ranges_and_rejects_partial_overlap() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let runtime = device.runtime();
@@ -68,7 +68,7 @@ fn copy_moves_disjoint_ranges_and_rejects_partial_overlap() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA; run release serially inside safe-run"]
+#[ignore = "cuda-device: requires CUDA; run release serially inside safe-run"]
 fn head_copy_moves_the_prefix_of_every_head_and_keeps_the_tails() -> Result<()> {
     const HEADS: usize = 2;
     const DIM: usize = 3;
@@ -109,7 +109,7 @@ fn head_copy_moves_the_prefix_of_every_head_and_keeps_the_tails() -> Result<()> 
 }
 
 #[test]
-#[ignore = "requires CUDA; run release serially inside safe-run"]
+#[ignore = "cuda-device: requires CUDA; run release serially inside safe-run"]
 fn staging_refills_a_slot_only_after_the_device_read_it() -> Result<()> {
     const UPLOADS: usize = 4;
     let device = CudaDevice::new(0)?;
@@ -146,7 +146,7 @@ fn staging_refills_a_slot_only_after_the_device_read_it() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA; run release serially inside safe-run"]
+#[ignore = "cuda-device: requires CUDA; run release serially inside safe-run"]
 fn recorded_copy_replays_from_a_source_only_the_graph_holds() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let runtime = device.runtime();

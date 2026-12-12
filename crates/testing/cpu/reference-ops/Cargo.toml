@@ -8,14 +8,6 @@ license.workspace = true
 [lints]
 workspace = true
 
-[[test]]
-name = "inkling_operators"
-path = "tests/inkling_operators.rs"
-
-[[test]]
-name = "inkling_tiny"
-path = "tests/inkling_tiny.rs"
-
 [dependencies]
 infer-core.workspace = true
 infer-ir.workspace = true

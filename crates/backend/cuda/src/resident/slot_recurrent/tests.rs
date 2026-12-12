@@ -321,7 +321,7 @@ fn delta_reference(
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run explicitly inside tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires CUDA hardware; run explicitly inside tools/bench/safe-run.sh"]
 fn conv_verify_and_commit_match_sequential_lanes() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -523,7 +523,7 @@ impl DeltaFixture {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run explicitly inside tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires CUDA hardware; run explicitly inside tools/bench/safe-run.sh"]
 fn delta_verify_and_commit_match_sequential_lanes() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -531,7 +531,7 @@ fn delta_verify_and_commit_match_sequential_lanes() -> TestResult {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; derived head grids, unchanged existing reference tolerance"]
+#[ignore = "cuda-device: requires CUDA hardware; derived head grids, unchanged existing reference tolerance"]
 fn wave_derived_delta_matches_existing_reference() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -888,7 +888,7 @@ fn wave_perf_case(
 }
 
 #[test]
-#[ignore = "requires CUDA release, 170-SM baseline; no serving acceptance from this operator screen"]
+#[ignore = "cuda-bench: requires CUDA release, 170-SM baseline; no serving acceptance from this operator screen"]
 fn wave_derived_head_grid_performance_screen() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     if cfg!(debug_assertions) {

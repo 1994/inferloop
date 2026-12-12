@@ -87,7 +87,7 @@ fn pooled_attention_kernels_compile_without_a_device() -> TestResult {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn pooled_attention_preserves_output_bits_and_cache_bytes() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -420,7 +420,7 @@ impl Fixture {
 }
 
 #[test]
-#[ignore = "CUDA/safe-run; short bounded context, extended slot groups, full output/cache bytes"]
+#[ignore = "cuda-device: CUDA/safe-run; short bounded context, extended slot groups, full output/cache bytes"]
 fn extended_concurrency_preserves_attention_outputs_and_pages() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

@@ -4,7 +4,10 @@ use infer_ir::AffineFormat;
 use serde_json::Value;
 use std::error::Error;
 
-const FIXTURE: &str = include_str!("fixtures/mlx_affine.json");
+const FIXTURE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/mlx_affine.json"
+));
 
 #[expect(
     clippy::cast_possible_truncation,

@@ -158,7 +158,7 @@ fn attention_comparison_handles_zero_reference_without_division() -> Result<()> 
 
 /// Every streaming form must agree with the host oracle at one, two and four key blocks.
 #[test]
-#[ignore = "requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn attention_matches_the_host_oracle_across_key_blocks() -> Result<()> {
     let device = CudaDevice::new(0)?;
     // 100 tokens span four blocks, the last of them partially masked; 32 and 64 are exact.
@@ -201,7 +201,7 @@ fn attention_matches_the_host_oracle_across_key_blocks() -> Result<()> {
 
 /// Cancellation exposes input bits that would disappear in a single BF16 conversion.
 #[test]
-#[ignore = "requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn projection_preserves_sub_bf16_residuals() -> Result<()> {
     use cutile::half::bf16;
     let device = CudaDevice::new(0)?;
@@ -235,7 +235,7 @@ fn projection_preserves_sub_bf16_residuals() -> Result<()> {
 /// Legal power-of-two indexed `RoPE` over compact physical half48/head96, with old128 and 2B
 /// controls. This is an F32 host/device comparison, not an attention-stage claim.
 #[test]
-#[ignore = "requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
 #[expect(
     clippy::cast_precision_loss,
     reason = "Fixture indices are small exact integers"
@@ -520,7 +520,7 @@ fn compact_attention_case(device: &CudaDevice, tokens: usize, frame_tokens: usiz
 }
 
 #[test]
-#[ignore = "requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn compact_attention_head72_matches_host_and_old128_on_sm120() -> Result<()> {
     let device = CudaDevice::new(0)?;
     for (tokens, frame_tokens) in [(37usize, 8usize), (65, 16)] {

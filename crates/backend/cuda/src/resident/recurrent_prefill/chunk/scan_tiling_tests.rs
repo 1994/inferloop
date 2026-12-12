@@ -239,7 +239,7 @@ fn compare_case(device: &CudaDevice, shape: [usize; 3]) -> TestResult {
     Ok(())
 }
 #[test]
-#[ignore = "CUDA release, protected runner; GDN complete output/state and original-tile performance comparison"]
+#[ignore = "cuda-bench: CUDA release, protected runner; GDN complete output/state and original-tile performance comparison"]
 fn chunk_scan_tiling_screen() -> TestResult {
     if cfg!(debug_assertions) {
         return Err("release required".into());

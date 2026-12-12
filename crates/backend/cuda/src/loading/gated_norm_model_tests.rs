@@ -5,7 +5,7 @@ use infer_core::{Error, ModelId, Result};
 use std::env::var;
 
 #[test]
-#[ignore = "requires CUDA/checkpoint/safe-run; full states/logits/hidden before service timing"]
+#[ignore = "cuda-model: requires CUDA/checkpoint/safe-run; full states/logits/hidden before service timing"]
 fn gated_norm_occupancy_preserves_full_model_bits() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;

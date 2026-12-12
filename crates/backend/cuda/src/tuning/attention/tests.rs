@@ -172,7 +172,7 @@ fn attention_cache_round_trip_preserves_hardware_scope_and_old_tables() -> Resul
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA; full F64/cache numerical gate and hardware AB/BA tuning"]
+#[ignore = "cuda-bench: requires CUDA; full F64/cache numerical gate and hardware AB/BA tuning"]
 fn hardware_query_sharing_search_and_cached_reuse() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

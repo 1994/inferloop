@@ -36,7 +36,7 @@ fn pooled_convolution_kernel_compiles_without_a_device() -> TestResult {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn pooled_convolution_preserves_per_slot_bits() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

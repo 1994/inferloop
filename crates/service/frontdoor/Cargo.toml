@@ -5,18 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[[test]]
-name = "cpu"
-path = "tests/cpu.rs"
-
-[[test]]
-name = "isolation"
-path = "tests/isolation.rs"
-
-[[test]]
-name = "output"
-path = "tests/output.rs"
-
 [lints]
 workspace = true
 

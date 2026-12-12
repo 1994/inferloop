@@ -5,18 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[[test]]
-name = "loader"
-path = "tests/loader.rs"
-
-[[test]]
-name = "package"
-path = "tests/package.rs"
-
-[[test]]
-name = "mlx"
-path = "tests/mlx.rs"
-
 [lints]
 workspace = true
 

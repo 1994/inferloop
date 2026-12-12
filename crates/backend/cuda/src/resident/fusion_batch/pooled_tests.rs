@@ -11,7 +11,7 @@ use infer_core::{Error, ModelId, Result};
 use std::env::var;
 
 #[test]
-#[ignore = "requires CUDA and INFER_TEST_MODEL; run release inside safe-run"]
+#[ignore = "cuda-model: requires CUDA and INFER_TEST_MODEL; run release inside safe-run"]
 fn pooled_fusion_preserves_checkpoint_model_bits() -> Result<()> {
     let loaded = checkpoint_fixture()?;
     for width in [2, 5, 16] {
@@ -40,7 +40,7 @@ fn checkpoint_fixture() -> Result<LoadedModel> {
     Ok(loaded)
 }
 #[test]
-#[ignore = "CUDA/checkpoint/safe-run; extended draft pool complete output/state bits and reuse"]
+#[ignore = "cuda-model: CUDA/checkpoint/safe-run; extended draft pool complete output/state bits and reuse"]
 fn extended_concurrency_preserves_checkpoint_draft_states() -> Result<()> {
     let loaded = checkpoint_fixture()?;
     let bound = loaded

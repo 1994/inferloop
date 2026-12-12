@@ -374,7 +374,7 @@ mod gpu {
     }
 
     #[test]
-    #[ignore = "requires a CUDA device"]
+    #[ignore = "cuda-device: requires a CUDA device"]
     fn device_ple_gather_matches_reference_across_all_formats() {
         let device = CudaDevice::new(0).unwrap();
         let indices = [4, 0, PLE_INACTIVE_ROW, 5, 7];
@@ -387,7 +387,7 @@ mod gpu {
     }
 
     #[test]
-    #[ignore = "requires a CUDA device"]
+    #[ignore = "cuda-device: requires a CUDA device"]
     fn ple_uploader_uses_device_residency_for_small_table_and_matches_host_lookup() {
         let device = CudaDevice::new(0).unwrap();
         let profile = device.profile().unwrap().clone();

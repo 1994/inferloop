@@ -303,7 +303,7 @@ fn lane_rows<T: DType>(
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn batch_verify_matches_per_slot_bits_at_model_geometry() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -314,7 +314,7 @@ fn batch_verify_matches_per_slot_bits_at_model_geometry() -> TestResult {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn batch_commit_matches_per_slot_bits_at_model_geometry() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

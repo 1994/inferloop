@@ -66,7 +66,7 @@ fn fixture_weights(device: &CudaDevice, width: usize) -> Result<ProgramWeights> 
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn worker_copy_moves_committed_kv_rows_and_whole_recurrent_state() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -145,7 +145,7 @@ fn worker_copy_moves_committed_kv_rows_and_whole_recurrent_state() -> Result<()>
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn draft_device_hidden_reuse_matches_host_roundtrips_bitwise() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -224,7 +224,7 @@ fn assert_selected_rows(expected: &[(Vec<f32>, Vec<f32>)], actual: &BatchReadout
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn target_device_readout_matches_host_for_continuation_and_partial_verification() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let width = 48;
@@ -260,7 +260,7 @@ fn target_device_readout_matches_host_for_continuation_and_partial_verification(
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn pooled_device_readout_matches_host_for_inactive_slots_and_partial_commits() -> Result<()> {
     use crate::resident::slot_batch::SlotPool;
     let device = CudaDevice::new(0)?;
@@ -341,7 +341,7 @@ fn pooled_device_readout_matches_host_for_inactive_slots_and_partial_commits() -
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn fresh_pooled_prompt_and_retained_wide_prompt_match_for_continuation() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let width = 48;
@@ -394,7 +394,7 @@ fn fresh_pooled_prompt_and_retained_wide_prompt_match_for_continuation() -> Resu
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn slot_program_external_rows_follow_captured_geometry() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -428,7 +428,7 @@ fn slot_program_external_rows_follow_captured_geometry() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn slot_target_handle_runs_only_through_the_pool() -> Result<()> {
     use crate::resident::slot_batch::SlotPool;
     CudaDevice::enable_kernel_cache()?;
@@ -463,7 +463,7 @@ fn slot_target_handle_runs_only_through_the_pool() -> Result<()> {
 /// A shared worker can capture fewer prompt rows than the model's global preference.
 /// Every delegated scratch must be prepared before capture at that actual geometry.
 #[test]
-#[ignore = "requires CUDA hardware and cuBLAS; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware and cuBLAS; run under safe-run"]
 fn delegated_worker_prewarms_its_actual_prompt_geometry() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -487,7 +487,7 @@ fn delegated_worker_prewarms_its_actual_prompt_geometry() -> Result<()> {
 
 /// Eviction must not invalidate another program's captured shared prompt storage.
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn prompt_scratch_reclaims_only_after_all_captured_users_drop() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -522,7 +522,7 @@ fn prompt_scratch_reclaims_only_after_all_captured_users_drop() -> Result<()> {
 
 /// Shrinking pooled workers must leave private/long-context prompt geometry unchanged.
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn pooled_worker_width_is_independent_of_private_capture() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

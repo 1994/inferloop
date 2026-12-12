@@ -69,7 +69,7 @@ fn pool_envelope_is_capped_by_physical_storage_and_saturates() {
 }
 
 #[test]
-#[ignore = "real MTP2 checkpoint and CUDA; run inside safe-run"]
+#[ignore = "cuda-model: real MTP2 checkpoint and CUDA; run inside safe-run"]
 fn lazy_pool_retries_after_a_live_private_reservation_is_released() -> Result<(), Box<dyn Error>> {
     use crate::{
         device::CudaDevice,
@@ -357,7 +357,7 @@ fn media_position_fixture(
 }
 
 #[test]
-#[ignore = "real Qwen3-VL text checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+#[ignore = "cuda-model: real Qwen3-VL text checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
 fn pooled_decode_preserves_multimodal_rotary_position() -> Result<(), Box<dyn Error>> {
     let (mut executor, prompt, states) = media_position_fixture(0)?;
     let decode = |state, request| {
@@ -411,7 +411,7 @@ fn pooled_decode_preserves_multimodal_rotary_position() -> Result<(), Box<dyn Er
 }
 
 #[test]
-#[ignore = "real MTP2 checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+#[ignore = "cuda-model: real MTP2 checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
 fn pooled_verification_preserves_multimodal_rotary_position() -> Result<(), Box<dyn Error>> {
     let (mut executor, prompt, states) = media_position_fixture(2)?;
     assert_eq!(executor.slots.as_ref().and_then(SlotPool::verify), Some(3));
@@ -450,7 +450,7 @@ fn pooled_verification_preserves_multimodal_rotary_position() -> Result<(), Box<
     Ok(())
 }
 #[test]
-#[ignore = "real Qwen text checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+#[ignore = "cuda-model: real Qwen text checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
 fn failed_media_chunk_retains_its_device_source_until_the_fence() -> Result<(), Box<dyn Error>> {
     use crate::device::asynchronous::block_on;
     use infer_ir::{MediaItem, MediaPlan, Modality};

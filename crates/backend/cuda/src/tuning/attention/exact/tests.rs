@@ -111,7 +111,7 @@ fn unqualified_geometry_stays_on_the_general_kernel() {
     }
 }
 #[test]
-#[ignore = "requires CUDA and safe-run; exact full-output/KV and cold/warm AB/BA tuning"]
+#[ignore = "cuda-bench: requires CUDA and safe-run; exact full-output/KV and cold/warm AB/BA tuning"]
 fn hardware_exact_search_and_cache_reuse() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

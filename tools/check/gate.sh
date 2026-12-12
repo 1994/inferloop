@@ -31,14 +31,6 @@ rust_lint_checks() {
     # test executors appears while E1 proceeds.
     python3 tools/check/test-inventory.py
     cargo fmt --all --check
-    # Isolated production checks prevent test features from merging into the CLI.
-    cargo clippy --locked -p infer-cli --no-default-features --all-targets -- -D warnings
-    cargo clippy --locked -p infer-ir --no-default-features --all-targets -- -D warnings
-    cargo clippy --locked --all-targets -- -D warnings
-    # Hosted CI has no CUDA Toolkit for this job. Excluding the CUDA package alone is not
-    # enough: --all-features also enables it through infer-cli/cuda.
-    # CUDA builds belong to the package matrix, header-only checks to check-cuda-hosted and
-    # device checks to check-cuda.
     # Every registered golden records what produced it, so it can be regenerated rather than trusted.
     python3 tools/check/golden-provenance.py
     # All embedded device artifacts, including Rust SIMT, share one CPU-only gate.
@@ -51,6 +43,9 @@ rust_lint_checks() {
     # Production dependency graphs, not just the host CLI's: each target resolves its own feature
     # set, and the plan asks for build edges, duplicates and lockfile identity to be recorded.
     python3 tools/check/release-dependencies.py
+    # Hosted CI has no CUDA Toolkit for this job. Excluding the CUDA package alone is not
+    # enough: --all-features also enables it through infer-cli/cuda. Every workspace crate has
+    # `default = []`, so these two passes lint every target once without redundant clippy runs.
     cargo clippy --locked -p infer-backend-cuda --no-default-features --all-targets -- -D warnings
     cargo clippy --locked --workspace --exclude infer-backend-cuda --all-targets -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --exclude infer-backend-cuda --no-deps
@@ -66,16 +61,42 @@ rust_release_checks() {
 test_checks() {
     # Every test entry reports what it collected, ran, ignored and failed; an entry that only
     # compiles says `compiled` instead of leaving the reader to infer it from a long log.
-    python3 tools/check/test-report.py --entry cli -- \
-        cargo test --locked -p infer-cli --no-default-features
-    python3 tools/check/test-report.py --entry ir -- \
-        cargo test --locked -p infer-ir --no-default-features
     # The entire CUDA library is gated off here; this checks isolation, not test execution.
     # Its pure host cases run with the rest of the suite in cuda_hosted_checks.
     python3 tools/check/test-report.py --entry cuda-no-default -- \
         cargo check --locked -p infer-backend-cuda --no-default-features --all-targets
+    # Every workspace crate declares `default = []`, so one workspace pass covers `infer-cli`,
+    # `infer-ir` and all remaining host crates without duplicating runs.
     python3 tools/check/test-report.py --entry workspace -- \
-        cargo test --locked --workspace --exclude infer-backend-cuda
+        cargo test --locked --workspace --exclude infer-backend-cuda --lib --bins --tests
+    # Only spawn `rustdoc --test` for crates whose `src/` actually contains doc-test code fences,
+    # avoiding 30+ empty rustdoc invocations while still running any newly added doctest.
+    doctest_crates=$(python3 - <<'PY'
+import re, tomllib
+from pathlib import Path
+
+root = Path(".")
+fence = re.compile(r"^\s*(?:///|//!).*\x60\x60\x60", re.MULTILINE)
+names = []
+for member in tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["members"]:
+    if member == "crates/backend/cuda":
+        continue
+    src = root / member / "src"
+    if src.is_dir() and any(fence.search(p.read_text(errors="ignore")) for p in src.rglob("*.rs")):
+        names.append(tomllib.loads((root / member / "Cargo.toml").read_text())["package"]["name"])
+print(" ".join(names))
+PY
+    )
+    if [ -n "$doctest_crates" ]; then
+        set --
+        for crate in $doctest_crates; do
+            set -- "$@" -p "$crate"
+        done
+        python3 tools/check/test-report.py --entry doctests -- \
+            cargo test --locked --doc "$@"
+    else
+        echo "doctests: skipped, 0 crates with doc examples"
+    fi
 }
 
 cpu_checks() {

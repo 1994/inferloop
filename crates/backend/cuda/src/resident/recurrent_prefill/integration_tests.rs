@@ -97,7 +97,7 @@ fn fixture_at(
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn recurrent_prefill_preserves_state_tail_and_verification_rollback() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -151,7 +151,7 @@ fn close(a: &[f32], b: &[f32]) {
 /// actually uses, which needs no checkpoint and finishes in milliseconds — a fixture this cheap
 /// is the place to instrument until the binding is found.
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn chunked_recurrence_matches_per_lane_at_model_geometry() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -188,7 +188,7 @@ fn chunked_recurrence_matches_per_lane_at_model_geometry() -> Result<()> {
 /// The default dense-model admission must exercise the split kernel without loader options.
 /// Captures otherwise share projection, padding and readout policy.
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn default_ordered_prefill_matches_legacy_capture_bits() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -263,7 +263,7 @@ fn assert_checkpoint_hidden_bits(actual: &[f32], expected: &[f32], label: &str) 
 /// Pooled rollback must preserve the exact scalar recurrence, including slots and
 /// candidate suffixes that were inactive in the preceding replay.
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn pooled_recurrent_checkpoints_preserve_exact_prefixes() -> Result<()> {
     use crate::resident::slot_batch::SlotPool;
 
@@ -530,7 +530,7 @@ fn assert_serial_states(
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn serial_recurrent_checkpoints_preserve_exact_prefixes() -> Result<()> {
     use crate::resident::capture_checkpoint::LEGACY_FLAT_CAPTURE;
     CudaDevice::enable_kernel_cache()?;

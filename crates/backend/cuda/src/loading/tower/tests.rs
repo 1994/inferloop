@@ -37,7 +37,7 @@ fn compare(got: &[f32], expected: &[f32]) -> (f64, f64) {
 }
 
 #[test]
-#[ignore = "real Qwen3-Omni thinker, reference rows and CUDA; run inside safe-run with INFER_TEST_MODEL and INFER_TEST_AUDIO_REFERENCE"]
+#[ignore = "cuda-model: real Qwen3-Omni thinker, reference rows and CUDA; run inside safe-run with INFER_TEST_MODEL and INFER_TEST_AUDIO_REFERENCE"]
 fn the_audio_tower_matches_the_reference_rows() -> Result<(), Box<dyn StdError>> {
     let device = CudaDevice::new(0)?;
     let mut package = QuantizedPackage::open(var("INFER_TEST_MODEL")?, ModelId::ONE)?;

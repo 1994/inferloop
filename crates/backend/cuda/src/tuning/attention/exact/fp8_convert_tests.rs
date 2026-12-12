@@ -72,7 +72,7 @@ fn ptx() -> Result<String> {
     read_to_string(path).map_err(|e| Error::invalid(e.to_string()))
 }
 #[test]
-#[ignore = "requires CUDA/safe-run; exhaustive codes and full bits/F64 before any timing"]
+#[ignore = "cuda-bench: requires CUDA/safe-run; exhaustive codes and full bits/F64 before any timing"]
 fn fp8_hardware_complete_bits_gate() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -102,7 +102,7 @@ fn fp8_hardware_complete_bits_gate() -> Result<()> {
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA/safe-run; complete pipeline cold/warm AB/BA with pre/post bits"]
+#[ignore = "cuda-bench: requires CUDA/safe-run; complete pipeline cold/warm AB/BA with pre/post bits"]
 fn fp8_hardware_complete_pipeline_cost() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

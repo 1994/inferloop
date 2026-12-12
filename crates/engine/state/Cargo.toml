@@ -5,22 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[[test]]
-name = "cache"
-path = "tests/cache.rs"
-
-[[test]]
-name = "kv_manager"
-path = "tests/kv_manager.rs"
-
-[[test]]
-name = "prefix_reuse"
-path = "tests/prefix_reuse.rs"
-
-[[test]]
-name = "recurrent_reference"
-path = "tests/recurrent_reference.rs"
-
 [lints]
 workspace = true
 

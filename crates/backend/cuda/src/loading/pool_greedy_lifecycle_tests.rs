@@ -176,7 +176,7 @@ fn trajectory(
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA/checkpoint/failing52token inputs/safe-run; GPUselected versus full logits/crosscapacity join"]
+#[ignore = "cuda-model: requires CUDA/checkpoint/failing52token inputs/safe-run; GPUselected versus full logits/crosscapacity join"]
 fn original_private_pool_gpu_greedy_lifecycle() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let model = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;

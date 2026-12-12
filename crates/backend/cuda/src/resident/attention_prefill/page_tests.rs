@@ -35,7 +35,7 @@ fn physical_page_append_headers_compile_without_a_device() -> TestResult {
 }
 
 #[test]
-#[ignore = "requires CUDA; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA; run inside safe-run"]
 fn physical_page_append_matches_head_loop_after_reassignment() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -189,7 +189,7 @@ impl Fixture {
 }
 
 #[test]
-#[ignore = "release CUDA performance diagnostic; run inside safe-run"]
+#[ignore = "cuda-bench: release CUDA performance diagnostic; run inside safe-run"]
 fn physical_page_append_paired_identity_and_fragmented_cost() -> TestResult {
     use cutile::{
         bench::{BenchOptions, do_bench_paired},

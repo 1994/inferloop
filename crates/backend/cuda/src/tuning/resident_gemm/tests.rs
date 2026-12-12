@@ -392,7 +392,7 @@ fn scalar_and_resident_sections_round_trip_and_share_atomic_updates() -> Result<
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; root runs release serially"]
+#[ignore = "cuda-bench: requires CUDA hardware; root runs release serially"]
 fn resident_gemm_candidates_preserve_quantization_and_output_bits_on_tails() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

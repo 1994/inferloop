@@ -45,7 +45,7 @@ fn quantize(value: f32) -> u8 {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn fp8_token_mma_matches_independent_quantization() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -140,7 +140,7 @@ fn fp8_token_mma_matches_independent_quantization() -> Result<(), Box<dyn Error>
 /// the activation scale is indexed per input block and the weight scale per (channel block,
 /// input block), unlike the per-channel path the other tests cover.
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn fp8_block_mma_matches_independent_block_quantization() -> Result<(), Box<dyn Error>> {
     const BLOCK: usize = 128;
     CudaDevice::enable_kernel_cache()?;
@@ -235,7 +235,7 @@ fn fp8_block_mma_matches_independent_block_quantization() -> Result<(), Box<dyn 
 /// Split-K over the K axis must reproduce the unsplit kernel exactly, and must be faster
 /// on the narrow-row geometries the verification path actually runs.
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn fp8_small_m_split_k_preserves_values_and_measures_better() -> Result<(), Box<dyn Error>> {
     use cutile::bench::{BenchOptions, do_bench_paired};
     use std::time::Duration;

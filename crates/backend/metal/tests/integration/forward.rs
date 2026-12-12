@@ -1,4 +1,3 @@
-#![cfg(target_os = "macos")]
 use infer_backend_metal::{MetalBackend, MetalConfig, MetalKernels, MetalTicket};
 use infer_core::*;
 use infer_ir::*;

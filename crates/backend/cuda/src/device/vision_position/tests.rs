@@ -31,7 +31,7 @@ fn fixture_taps(tokens: usize) -> Result<PositionTaps> {
 }
 
 #[test]
-#[ignore = "requires a reserved CUDA device"]
+#[ignore = "cuda-device: requires a reserved CUDA device"]
 fn device_positions_match_scalar_interpolation_and_padding() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let table: Vec<bf16> = (0..ROWS * HIDDEN)
