@@ -1,6 +1,7 @@
-//! Routed projections over weight-only packed expert banks (NVFP4, MXFP8, `Q8_0`), through the
-//! hand-written `expert-ops` kernels of the CUDA backend, embedded as nvcc PTX. Each launch checks
-//! its operands against the bank's extents and records without waiting.
+//! Routed projections over packed weight-only expert banks (NVFP4, MXFP8, `Q8_0`) and dense
+//! BF16 banks, through the hand-written `expert-ops` kernels of the CUDA backend, embedded as
+//! nvcc PTX. Each launch checks its operands against the bank's extents and records without
+//! waiting.
 #![expect(
     unsafe_code,
     reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
@@ -313,7 +314,7 @@ pub(super) fn route_and_compact(
     Ok(true)
 }
 
-/// Record the routed projection of `(out, x, routes)` by a packed bank.
+/// Record the routed projection of `(out, x, routes)` by an expert bank.
 /// # Errors
 /// Rejects extents that disagree with the plan or the bank, or a device without the kernels.
 pub(super) fn experts(
@@ -333,9 +334,9 @@ pub(super) fn experts(
     let per_token = active
         .checked_mul(rows)
         .filter(|&n| n > 0)
-        .ok_or_else(|| Error::invalid("packed expert plan"))?;
+        .ok_or_else(|| Error::invalid("expert plan"))?;
     if !out.len().is_multiple_of(per_token) || experts == 0 {
-        return Err(Error::invalid("packed expert output"));
+        return Err(Error::invalid("expert output"));
     }
     let tokens = out.len() / per_token;
     let x_rows = tokens * if routed_input { active } else { 1 };
@@ -345,7 +346,7 @@ pub(super) fn experts(
         || routes.len() != tokens * active * 2
         || (!dense && !input.is_multiple_of(BLOCK))
     {
-        return Err(Error::invalid("packed expert operands"));
+        return Err(Error::invalid("expert operands"));
     }
     if tokens == 0 {
         return Ok(());
@@ -353,8 +354,8 @@ pub(super) fn experts(
     recording.retain(out);
     recording.retain(x);
     recording.retain(routes);
-    let entries = entries(ordinal)?
-        .ok_or_else(|| Error::unsupported("packed expert kernels on this device"))?;
+    let entries =
+        entries(ordinal)?.ok_or_else(|| Error::unsupported("expert kernels on this device"))?;
     // Many routed rows read each weight once through the expert-major form, a BF16 tensor-core
     // product: the weights decode exactly and the inputs round to BF16, with F32 accumulation.
     // Only amortize across all experts once routed pairs reach at least one expected row per
@@ -403,7 +404,7 @@ pub(super) fn experts(
             .get(name.as_str())
             .ok_or_else(|| Error::invariant("expert entry missing from its module"))?;
         let grid = u32::try_from(threads.div_ceil(THREADS as usize))
-            .map_err(|_| Error::invalid("packed expert grid"))?;
+            .map_err(|_| Error::invalid("expert grid"))?;
         let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
         recording.foreign(
             Launch {

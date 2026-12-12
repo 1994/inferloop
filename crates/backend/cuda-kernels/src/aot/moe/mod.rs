@@ -1,5 +1,5 @@
-//! Driver-only fatbin implementation of mixture-of-experts kernels (`expert-ops.fatbin` +
-//! `core-ops.fatbin` fallbacks for dense BF16, FP8, and combine).
+//! Driver-only fatbin implementation of mixture-of-experts kernels (`expert-ops.fatbin` for
+//! dense BF16 and packed banks, `core-ops.fatbin` for FP8, routing, and combine).
 mod packed;
 
 use super::core_module::{CoreEntries, core_entries, idx, record_3d, u32_of};
@@ -121,9 +121,7 @@ impl FatbinMoe {
             | ExpertWeight::Mxfp8 { .. }
             | ExpertWeight::Q8_0 { .. }
             | ExpertWeight::GroupedInt { .. }
-            | ExpertWeight::Dense(_) => {
-                Err(Error::invariant("packed expert weights handled earlier"))
-            }
+            | ExpertWeight::Dense(_) => Err(Error::invariant("expert weight handled earlier")),
         }
     }
 
