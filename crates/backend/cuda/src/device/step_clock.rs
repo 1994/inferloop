@@ -1,7 +1,7 @@
 //! Device time of one execution step, reported to the engine's cost model.
 use super::CudaDevice;
+use crate::kernel_source::runtime::Event;
 use infer_core::Error;
-use infer_cuda_kernels::runtime::Event;
 use std::time::Duration;
 
 /// Milliseconds per second, the unit conversion for `cuEventElapsedTime`.

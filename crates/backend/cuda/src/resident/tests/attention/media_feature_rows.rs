@@ -1,8 +1,8 @@
 //! Batched media feature rows against an independent host sum.
 use crate::constants::METADATA_FIELDS;
 use crate::device::CudaDevice;
+use crate::kernel_source::tile::state::aux;
 use cutile::prelude::*;
-use infer_cuda_kernels::tile::state::aux;
 use std::error::Error as StdError;
 
 /// Hidden width (two 256-column tiles) and prompt lanes.

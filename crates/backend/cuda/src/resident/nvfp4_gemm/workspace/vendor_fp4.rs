@@ -2,6 +2,7 @@
 use super::Workspace;
 use crate::constants::{NVFP4_QUANT_CODES_TILE, NVFP4_QUANT_SCALES_TILE};
 use crate::device::{CudaDevice, vendor_fp8::nvfp4};
+use crate::kernel_source::ops::initialize_fp4_probe;
 use crate::mlp::ProjectionWeight;
 use crate::resident::ActivationArena;
 use crate::resident::arena::Fp4Scratch;
@@ -13,7 +14,6 @@ use infer_core::Result;
 use infer_cuda_kernels::contract::Buffer;
 use infer_cuda_kernels::contract::ProbeGeometry;
 use infer_cuda_kernels::contract::Recording;
-use infer_cuda_kernels::ops::initialize_fp4_probe;
 
 impl Workspace {
     /// Screen and warm the vendor FP4 down projection that reads arena slot `input`, an F32

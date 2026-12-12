@@ -5,6 +5,7 @@ use crate::constants::{
 };
 use crate::device::vendor_fp8::Gemm;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
 use crate::resident::projection_lowering::single_lane;
 use crate::resident::tensor_buffer as buffer;
@@ -18,7 +19,6 @@ use crate::tuning::{
 };
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::MAX_DENSE_SEGMENT_ROWS;
-use infer_cuda_kernels::runtime::{f4e2m1fnx2, f8e4m3fn};
 
 /// Elements reserved for deterministic multi-row BF16 MMA Split-K partials (`8 * 16 * 4096` = 2 MiB).
 const DENSE_SPLIT_SCRATCH_ELEMENTS: usize = 8 * MAX_DENSE_SEGMENT_ROWS * 4096;

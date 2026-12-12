@@ -3,7 +3,7 @@
 //! Zero `unsafe`: launches delegate to `aot::core_module::record_3d` over checked operand buffers.
 use super::super::core_module::record_3d;
 use super::super::driver::Function;
-use super::super::fatbin::{LoadedFatbin, MIN_SM75};
+use super::super::fatbin::{LoadedFatbin, MIN_SM75, embedded};
 use super::super::runtime::Argument;
 use crate::contract::buffer::Buffer;
 use crate::contract::grouped_int::{
@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
 /// `grouped_int_dot.cu`.
-const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grouped-int-dot.fatbin"));
+const FATBIN: &[u8] = embedded::GROUPED_INT_DOT;
 /// Threads of one CTA: eight warps.
 const THREADS: u32 = 256;
 /// Output tiles one wide CTA covers, sharing each quantized span; a narrow CTA covers one tile

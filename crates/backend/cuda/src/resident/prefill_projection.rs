@@ -12,6 +12,7 @@ use crate::constants::PREFILL_SPLIT_K;
 use crate::constants::{DEFAULT_TILE_COLUMNS, DEFAULT_TILE_ROWS};
 use crate::device::CudaDevice;
 use crate::device::cublaslt::Support;
+use crate::kernel_source::runtime::bf16;
 use crate::mlp::Matrix;
 use crate::strategy::LinearTiling;
 use crate::tuning::pool_dense::Choice as PromptChoice;
@@ -21,7 +22,6 @@ use infer_cuda_kernels::contract::{
     Bf16, Buffer, DenseKernel, DenseRowsPlan, Kernels, PromptPlan, Recording, RowsKernel, RowsPlan,
     SplitGemmPlan,
 };
-use infer_cuda_kernels::runtime::bf16;
 use infer_ir::TensorNode;
 pub(super) use norm::record as record_fused_norm;
 #[cfg(test)]

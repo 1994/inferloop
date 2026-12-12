@@ -5,13 +5,13 @@ use crate::device::ReadbackSource;
 use crate::device::asynchronous::block_on;
 use crate::device::cublaslt::Support;
 use crate::device::{PinnedUpload, Readbacks};
+use crate::kernel_source::runtime::Graph;
 use crate::tuning::gated_norm::prepare;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use greedy::ProgramReadouts;
 use infer_cuda_kernels::contract::Kernels;
 use infer_cuda_kernels::contract::Owner;
 use infer_cuda_kernels::contract::QSA_RAW_RING_SLOTS;
-use infer_cuda_kernels::runtime::Graph;
 use infer_model_input::mrope::ROTARY_AXES;
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -19,7 +19,7 @@ use std::slice::from_ref;
 mod geometry;
 mod greedy;
 use super::attention_decode;
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, feature = "cuda-tile"))]
 use super::attention_decode::tests::taps;
 use super::batch;
 use super::capacity;
@@ -33,6 +33,10 @@ use super::prompt_scratch;
 use super::reset;
 use super::token_readout;
 use super::validation;
+use crate::kernel_source::ops::load_rotary;
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::DType;
+use crate::kernel_source::runtime::bf16;
 use crate::{
     constants::{
         CONV_KERNEL_SIZE, CONV_STATE_TENSORS, KV_BLOCK_TOKENS, KV_CACHE_RANK, MAX_HIDDEN_SIZE,
@@ -44,10 +48,6 @@ use crate::{
 };
 pub use geometry::ProgramGeometry;
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::ops::load_rotary;
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::DType;
-use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{DataflowGraph, StateKind, TensorOp, TensorSpec, TensorStorage};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1367,7 +1367,7 @@ impl DeviceProgram {
     }
 
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) fn step_batch_readout(
         &mut self,
         tokens: &[u32],
@@ -1490,7 +1490,7 @@ impl DeviceProgram {
     }
 
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) const fn attention_taps(&self) -> &taps::Taps {
         &self.attention.taps
     }
@@ -1736,7 +1736,7 @@ impl DeviceProgram {
     }
 
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) fn prefill_batch_readout(
         &mut self,
         tokens: &[u32],
@@ -2332,5 +2332,5 @@ const fn retained_prompt_lanes(prompts: &[batch::BatchGraph]) -> usize {
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod tests;

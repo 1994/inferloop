@@ -1,10 +1,10 @@
 //! Scalar launch arguments update resident metadata without temporary device allocations.
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Allocation;
 use infer_core::Result;
-use infer_cuda_kernels::runtime::Allocation;
 
-pub(super) use infer_cuda_kernels::ops::{update_metadata as update, update_rotary};
+pub(super) use crate::kernel_source::ops::{update_metadata as update, update_rotary};
 
 /// Identity block table for one sequence's own KV cache: logical block `b` is physical block `b`.
 /// One identity table per lane in a single `[lanes, blocks]` tensor.

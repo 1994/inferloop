@@ -1,7 +1,7 @@
 //! Reusable pinned uploads returned to their pool only after device completion.
+use crate::kernel_source::runtime::{DType, DeviceCopy};
+use crate::kernel_source::runtime::{Device as Runtime, PinnedHostBuffer};
 use infer_core::{Error, Result};
-use infer_cuda_kernels::runtime::{DType, DeviceCopy};
-use infer_cuda_kernels::runtime::{Device as Runtime, PinnedHostBuffer};
 use std::sync::{Arc, Mutex};
 
 type Available<T> = Arc<Mutex<Vec<PinnedHostBuffer<T>>>>;

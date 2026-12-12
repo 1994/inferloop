@@ -1,9 +1,9 @@
 //! Aligned128bit shared-key loads preserve all canonical F32 arithmetic.
 use super::{Support, device_error};
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::vector_attention_image;
 use infer_core::Result;
 use infer_core::digest::lower_hex;
-use infer_cuda_kernels::runtime::vector_attention_image;
 use std::sync::{Arc, OnceLock};
 const THREADS: u32 = 384;
 const ROWS_PER_CTA: usize = 12;

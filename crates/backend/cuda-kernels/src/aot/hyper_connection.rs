@@ -3,7 +3,7 @@
     unsafe_code,
     reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
 )]
-use super::fatbin::{LoadedFatbin, MIN_SM75, MIN_SM80};
+use super::fatbin::{LoadedFatbin, MIN_SM75, MIN_SM80, embedded};
 use super::runtime::{Argument, Function, KernelLaunch};
 use crate::contract::attention::KvBuffers;
 use crate::contract::buffer::{Buffer, Owner};
@@ -23,10 +23,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
 /// `hyper_ops.cu`, enabling PDL on `SM_90+`.
-const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hyper-ops.fatbin"));
+const FATBIN: &[u8] = embedded::HYPER_OPS;
 /// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + `SM_90` PTX) built from
 /// `flashinfer_qsa.cu`.
-const QSA_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flashinfer-qsa.fatbin"));
+const QSA_FATBIN: &[u8] = embedded::FLASHINFER_QSA;
 /// `FlashInfer` QSA kernel constants and verified dynamic shared-memory sizes.
 const QSA_HEAD_DIM: usize = 256;
 const QSA_MAX_GROUP_SIZE: usize = 16;

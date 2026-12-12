@@ -18,11 +18,9 @@ use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::mem::size_of_val;
 use std::ptr;
-#[cfg(not(all(feature = "tile", target_os = "linux")))]
 use std::result::Result as StdResult;
 use std::slice;
 use std::sync::Arc;
-#[cfg(not(all(feature = "tile", target_os = "linux")))]
 use std::sync::OnceLock;
 
 /// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
@@ -1198,10 +1196,8 @@ unsafe impl Sync for Pinned {}
 
 /// The driver every foreign call shares: a recording hands such a call only a stream, and the
 /// entry points do not depend on which session loaded them.
-#[cfg(not(all(feature = "tile", target_os = "linux")))]
 static SHARED: OnceLock<StdResult<Driver, String>> = OnceLock::new();
 
-#[cfg(not(all(feature = "tile", target_os = "linux")))]
 fn shared() -> Result<&'static Driver> {
     SHARED
         .get_or_init(|| Driver::load().map_err(|error| error.to_string()))
@@ -1213,7 +1209,6 @@ fn shared() -> Result<&'static Driver> {
 /// # Safety
 /// `stream` must be a live stream whose context is current, and both ranges live device memory of
 /// that context that do not overlap, until the copy or every replay of its graph has run.
-#[cfg(not(all(feature = "tile", target_os = "linux")))]
 pub unsafe fn copy_on(
     stream: *mut c_void,
     destination: u64,

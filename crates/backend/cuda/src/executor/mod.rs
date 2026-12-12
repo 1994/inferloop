@@ -11,7 +11,7 @@ mod owner;
 mod submission;
 use crate::device::device_timer::DeviceTimer;
 use crate::device::step_clock::StepClock;
-use infer_cuda_kernels::runtime::Allocation;
+use crate::kernel_source::runtime::Allocation;
 pub use owner::CudaBackend;
 mod pool;
 pub mod prefix;
@@ -288,7 +288,7 @@ impl CudaExecutor {
     /// # Errors
     /// Rejects an empty state limit/budget or unavailable device attributes.
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub fn new(loaded: LoadedModel, state_budget: u64, maximum_states: usize) -> Result<Self> {
         let mut backend = Self::with_roofline(loaded, state_budget, maximum_states, None)?;
         backend.pool_quote = None;

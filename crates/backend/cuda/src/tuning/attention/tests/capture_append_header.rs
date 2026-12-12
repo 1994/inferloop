@@ -1,9 +1,9 @@
 use crate::constants::KV_BLOCK_TOKENS;
+use crate::kernel_source::runtime::f8e4m3fn;
+use crate::kernel_source::tile::attention::resident_attention_prefill as kernels;
 use crate::tuning::attention::Shape;
 use cutile::cutile_compiler::compile_api::KernelCompiler;
 use cutile::prelude::DType;
-use infer_cuda_kernels::runtime::f8e4m3fn;
-use infer_cuda_kernels::tile::attention::resident_attention_prefill as kernels;
 use std::error::Error as StdError;
 use std::result::Result as StdResult;
 

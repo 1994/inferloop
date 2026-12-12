@@ -8,10 +8,10 @@ use self::{
 use super::resident_gemm::ResidentTuningSession;
 use super::search;
 use crate::constants::PREFILL_LANES;
+use crate::kernel_source::jit::JitOptions;
 use crate::{device::CudaDevice, resident::ProgramWeights};
 pub(super) use evidence::{FAMILY as NORM_FAMILY, legacy};
 use infer_core::{Error, Result};
-use infer_cuda_kernels::jit::JitOptions;
 use infer_ir::{DataflowGraph, TensorOp};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -214,5 +214,5 @@ pub(super) fn tune(
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod tests;

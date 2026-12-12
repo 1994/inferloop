@@ -41,6 +41,7 @@ BACKENDS = {
     "infer-backend-metal",
     "infer-backend-cuda",
     "infer-cuda-kernels",
+    "infer-cuda-cutile",
 }
 # Direct cuTile use in the CUDA host, counted at main ef4d662 plus the O1 step clock. The counts may
 # only fall: each lowering moved behind `infer-cuda-kernels` lowers them, and that commit lowers the
@@ -55,7 +56,7 @@ CUDA_HOST_TOKENS = {
     # Every remaining mention of cuTile; M6 ends when the host builds without it.
     "cutile": 5,
     # Host reach into the cuTile implementation rather than the shared runtime facade.
-    "cuda_kernels::tile": 22,
+    "cuda_kernels::tile": 0,
 }
 # Artifact catalogs name the architectures they ship; everything else asks `Arch` what it can do.
 ARCHITECTURE_CATALOGS = ("resident/attention_mma/",)
@@ -116,6 +117,12 @@ def check_ownership(member, dependencies):
         require(
             not internal - {"infer-core", "infer-ir"},
             f"{member}: kernel libraries depend only on infer-core and infer-ir",
+        )
+    elif member == "crates/backend/cuda-cutile":
+        require(
+            not internal - {"infer-core", "infer-ir", "infer-cuda-kernels"},
+            f"{member}: future cuTile crate depends only on infer-core, infer-ir, and "
+            "infer-cuda-kernels",
         )
     elif member.startswith("crates/backend/") and member not in {
         "crates/backend/api",
@@ -238,7 +245,7 @@ def check_crates():
                     allowed_companion,
                     f"{member}: do not re-export sibling crate {target} from lib.rs",
                 )
-            if member != "crates/backend/cuda-kernels":
+            if member not in {"crates/backend/cuda-kernels", "crates/backend/cuda-cutile"}:
                 check_single_public_paths(member, source)
     for name, value in workspace["dependencies"].items():
         if isinstance(value, dict) and "path" in value:
@@ -268,7 +275,7 @@ def check_kernel_boundary():
         if "#[cutile::module]" in path.read_text() and path not in allowed:
             raise SystemExit(
                 f"{path.relative_to(ROOT)}: "
-                "move the kernel module to crates/backend/cuda-kernels/src/tile"
+                "move the kernel module to crates/backend/cuda-cutile/src/tile"
             )
     for path in production_sources(host):
         if "infer_cuda_kernels::aot" in path.read_text():
@@ -285,10 +292,20 @@ def check_kernel_boundary():
     for path in kernels.rglob("*.rs"):
         profile = path.relative_to(kernels).parts[0]
         text = path.read_text()
-        if "use cutile::" in text and profile != "tile":
-            raise SystemExit(f"{path.relative_to(ROOT)}: cuTile belongs to the tile source")
+        if "use cutile::" in text:
+            raise SystemExit(
+                f"{path.relative_to(ROOT)}: cuTile belongs to crates/backend/cuda-cutile"
+            )
         if ("cuLaunchKernel" in text or "cuModuleLoadData" in text) and profile != "aot":
             raise SystemExit(f"{path.relative_to(ROOT)}: driver launches belong to the aot source")
+    cutile_kernels = ROOT / "crates/backend/cuda-cutile/src"
+    if cutile_kernels.is_dir():
+        for path in cutile_kernels.rglob("*.rs"):
+            text = path.read_text()
+            if "cuLaunchKernel" in text or "cuModuleLoadData" in text:
+                raise SystemExit(
+                    f"{path.relative_to(ROOT)}: driver launches belong to the aot source"
+                )
     print("Kernel boundary: host has no kernels; source dependencies are separated")
 
 

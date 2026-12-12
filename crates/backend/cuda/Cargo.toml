@@ -10,15 +10,13 @@ workspace = true
 
 [features]
 default = []
-# The cuTile build, for CUDA 13.x toolchains.
+# Default production CUDA build: driver-only multi-arch fatbins, cuBLASLt, and FlashInfer (zero cuTile or tileiras).
 cuda = [
-    "dep:cutile",
-    "dep:cuda-core",
     "dep:sha2",
     "dep:infer-state",
     "dep:futures-channel",
     "dep:infer-cuda-kernels",
-    "infer-cuda-kernels/tile",
+    "infer-cuda-kernels/fatbin",
 ]
 # The host over precompiled kernels alone: no cuTile and no CUDA toolkit at build time.
 cuda-aot = [
@@ -28,13 +26,16 @@ cuda-aot = [
     "dep:infer-cuda-kernels",
     "infer-cuda-kernels/aot",
 ]
-# The driver-only host over nvcc fatbins, cuBLASLt, and FlashInfer: zero cuTile or tileiras.
-cuda-fatbin = [
+# Opt-in future cuTile build (`infer-cuda-cutile`), requiring CUDA 13.x headers, libclang, and tileiras.
+cuda-tile = [
+    "dep:cutile",
+    "dep:cuda-core",
     "dep:sha2",
     "dep:infer-state",
     "dep:futures-channel",
     "dep:infer-cuda-kernels",
-    "infer-cuda-kernels/fatbin",
+    "dep:infer-cuda-cutile",
+    "infer-cuda-cutile/tile",
 ]
 
 [dependencies]
@@ -56,6 +57,7 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 infer-state = { workspace = true, optional = true }
+infer-cuda-cutile = { workspace = true, optional = true }
 cutile = { workspace = true, optional = true }
 cuda-core = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
@@ -100,7 +102,7 @@ required-features = ["cuda"]
 
 [[example]]
 name = "cuda-mma-probe"
-required-features = ["cuda"]
+required-features = ["cuda-tile"]
 
 [[example]]
 name = "cuda-resident-check"
@@ -148,7 +150,7 @@ required-features = ["cuda"]
 
 [[example]]
 name = "cuda-resident-memory-components"
-required-features = ["cuda"]
+required-features = ["cuda-tile"]
 
 [[example]]
 name = "cuda-tuning-report"

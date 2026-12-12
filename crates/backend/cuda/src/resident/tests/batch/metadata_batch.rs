@@ -1,10 +1,10 @@
 use super::super::super::batch::{PromptOverrides, prompt_rotary_values, stage_metadata_batch};
+use crate::kernel_source::runtime::Allocation;
 use crate::{
     constants::{METADATA_FIELDS, PREFILL_LANES},
     device::{CudaDevice, PinnedUpload, device_error},
 };
 use infer_core::Result;
-use infer_cuda_kernels::runtime::Allocation;
 
 const CAPACITY: usize = 4096;
 const STATE_OFFSET: i32 = -1;

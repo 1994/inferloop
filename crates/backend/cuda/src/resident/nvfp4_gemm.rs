@@ -1,7 +1,7 @@
 //! Model-declared W4A4 projection with block-16 E4M3 activation scales.
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub use infer_cuda_kernels::tile::projection::nvfp4_gemm as kernels;
+#[cfg(feature = "cuda-tile")]
+pub use crate::kernel_source::tile::projection::nvfp4_gemm as kernels;
 mod quant_reuse;
 mod workspace;
 use super::projection_lowering::Quantized;

@@ -1,12 +1,12 @@
 use super::super::prefix_state::*;
 use crate::device::asynchronous::block_on;
+use crate::kernel_source::runtime::{bf16, f8e4m3fn, f16};
 use crate::resident::narrow_kv::NarrowElement;
 use crate::{
     device::CudaDevice,
     resident::narrow_kv::{KvLayout, KvState, NarrowState},
 };
 use infer_core::{Result, TensorId};
-use infer_cuda_kernels::runtime::{bf16, f8e4m3fn, f16};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]

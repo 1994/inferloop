@@ -2,6 +2,7 @@
 use super::super::{BenchOptions, Duration, assert_close, upload, wave_perf_pair};
 use super::{D, Fixture, KH, KR, QKV, TestResult, VH};
 use crate::device::device_error;
+use crate::kernel_source::runtime::Graph;
 use crate::resident::buffers::cutile;
 use crate::tests::support::f32_state;
 use crate::{
@@ -9,7 +10,6 @@ use crate::{
     resident::slot_recurrent::{ValueDevice, fused, value_split},
 };
 use cutile::prelude::*;
-use infer_cuda_kernels::runtime::Graph;
 use infer_workloads::DeltaGeometry;
 
 struct Reference {

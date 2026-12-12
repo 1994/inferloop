@@ -1,6 +1,6 @@
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Attribute;
 use infer_core::{DeviceId, Result};
-use infer_cuda_kernels::runtime::Attribute;
 use infer_ir::{
     DeviceBackend, DeviceCapabilities, DeviceIdentity, HardwareKernelMatrix, NvidiaArchitecture,
     NvidiaCapabilities, SpeculationCapability,

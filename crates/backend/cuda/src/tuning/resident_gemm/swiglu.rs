@@ -6,6 +6,8 @@ use super::{
     ResidentTuningSession, Verification, WeightKey, ordered_times,
 };
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::jit::JitOptions;
+use crate::kernel_source::runtime::Timing;
 use crate::mlp::ProjectionWeight;
 use crate::tuning::projection_budget::{ProjectionKind, ProjectionShape};
 use crate::tuning::search::{self, Record};
@@ -16,8 +18,6 @@ pub use evidence::Entry;
 pub use evidence::{baseline, compatible};
 use evidence::{candidates, protocol, valid};
 use infer_core::{Error, Result};
-use infer_cuda_kernels::jit::JitOptions;
-use infer_cuda_kernels::runtime::Timing;
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::BTreeMap;

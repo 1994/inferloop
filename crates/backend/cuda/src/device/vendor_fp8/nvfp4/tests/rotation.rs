@@ -1,5 +1,6 @@
 //! Actual-weight FP4 cuBLASLt screen, including both GPU scale packs and preserving F32 output.
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Graph;
 use crate::loading::{LoadOptions, LoadedModel};
 use crate::mlp::ProjectionWeight;
 use crate::resident::nvfp4_gemm::kernels;
@@ -10,7 +11,6 @@ use cutile::error::tensor_error;
 use cutile::prelude::*;
 use cutile::tile_kernel::CompileOptions;
 use infer_core::ModelId;
-use infer_cuda_kernels::runtime::Graph;
 use std::env::var;
 use std::error::Error as StdError;
 use std::time::Duration;

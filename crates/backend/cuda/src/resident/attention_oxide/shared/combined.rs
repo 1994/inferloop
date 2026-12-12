@@ -1,9 +1,9 @@
 //! Combined vector staging and PV consumer artifact loader.
 use super::super::Support;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::combined_attention_image;
 use infer_core::Result;
 use infer_core::digest::lower_hex;
-use infer_cuda_kernels::runtime::combined_attention_image;
 use std::sync::{Arc, OnceLock};
 
 const THREADS: u32 = 384;

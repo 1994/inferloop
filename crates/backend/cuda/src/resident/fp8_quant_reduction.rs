@@ -1,7 +1,7 @@
 //! Exact token FP8 quantization with parallel conversion for large aligned rows.
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub use infer_cuda_kernels::tile::projection::fp8_quant_reduction as kernels;
+#[cfg(feature = "cuda-tile")]
+pub use crate::kernel_source::tile::projection::fp8_quant_reduction as kernels;
 
 use infer_cuda_kernels::contract::Fp8QuantKind;
 #[cfg(test)]

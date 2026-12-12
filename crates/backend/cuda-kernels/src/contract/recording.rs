@@ -2,26 +2,41 @@
 //!
 //! The resident graph captures launches once and replays them, so a family method records and never
 //! waits. The forms differ only in how an implementation reaches the capture: cuTile records
-//! through its scope, a driver launch goes to a stream in capture mode.
+//! through an abstract [`CaptureScope`], while a driver launch goes to a stream in capture mode.
 use crate::contract::buffer::Buffer;
 use crate::contract::buffer::Owner;
-#[cfg(all(feature = "tile", target_os = "linux"))]
-use crate::tile::Scope;
-#[cfg(all(feature = "tile", target_os = "linux"))]
-use crate::tile::runtime::record_foreign;
-use infer_core::Result;
+use infer_core::{Error, Result};
+use std::any::TypeId;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::marker::PhantomData;
+use std::ptr::NonNull;
 use std::sync::Arc;
+
+/// Synchronous capture scope hook supplied by an external runtime (such as `infer-cuda-cutile`)
+/// without creating a dependency on `cutile`.
+pub trait CaptureScope {
+    /// Enqueue a synchronous [`Foreign`] thunk onto this capture scope, retaining `keep` for the
+    /// lifetime of the captured graph.
+    ///
+    /// # Errors
+    /// Returns the capture scope failure.
+    fn record_foreign(
+        &self,
+        enqueue: &mut (dyn FnMut(*mut c_void) -> Result<()> + Send),
+        keep: Vec<Owner>,
+    ) -> Result<()>;
+
+    /// Raw scope handle together with the private type token created by its owner.
+    fn scope_raw(&self) -> (NonNull<c_void>, TypeId);
+}
 
 /// Destination of one kernel launch.
 pub enum Recording<'a> {
-    /// A cuTile graph being captured.
-    #[cfg(all(feature = "tile", target_os = "linux"))]
+    /// An external capture scope (e.g., a cuTile graph being captured).
     Scope {
-        /// The graph's capture scope.
-        scope: &'a Scope,
+        /// Type-erased capture scope.
+        scope: &'a dyn CaptureScope,
         /// Filled with what the finished graph must keep alive; `None` when the caller owns it.
         owners: Option<&'a RefCell<Vec<Owner>>>,
     },
@@ -36,11 +51,10 @@ pub enum Recording<'a> {
     },
 }
 
-#[cfg(all(feature = "tile", target_os = "linux"))]
 impl<'a> Recording<'a> {
-    /// A capture whose caller keeps every buffer alive, as resident programs do today.
+    /// A capture whose caller keeps every buffer alive.
     #[must_use]
-    pub const fn scope(scope: &'a Scope) -> Self {
+    pub const fn scope(scope: &'a dyn CaptureScope) -> Self {
         Self::Scope {
             scope,
             owners: None,
@@ -49,18 +63,18 @@ impl<'a> Recording<'a> {
 
     /// A capture whose graph keeps every buffer alive.
     #[must_use]
-    pub const fn retaining(scope: &'a Scope, owners: &'a RefCell<Vec<Owner>>) -> Self {
+    pub const fn retaining(scope: &'a dyn CaptureScope, owners: &'a RefCell<Vec<Owner>>) -> Self {
         Self::Scope {
             scope,
             owners: Some(owners),
         }
     }
 
-    /// The capture scope, for recordings that have not moved behind a family yet.
+    /// Raw scope handle and owner token, when this recording targets an external capture scope.
     #[must_use]
-    pub const fn cutile_scope(&self) -> Option<&'a Scope> {
+    pub fn scope_raw(&self) -> Option<(NonNull<c_void>, TypeId)> {
         match self {
-            Self::Scope { scope, .. } => Some(*scope),
+            Self::Scope { scope, .. } => Some(scope.scope_raw()),
             Self::Stream { .. } => None,
         }
     }
@@ -89,9 +103,7 @@ impl Recording<'_> {
     /// Where a capturing graph collects what it must keep alive, when it does.
     const fn owners(&self) -> Option<&RefCell<Vec<Owner>>> {
         match self {
-            Self::Stream { owners, .. } => *owners,
-            #[cfg(all(feature = "tile", target_os = "linux"))]
-            Self::Scope { owners, .. } => *owners,
+            Self::Stream { owners, .. } | Self::Scope { owners, .. } => *owners,
         }
     }
 
@@ -109,8 +121,16 @@ impl Recording<'_> {
                 }
                 enqueued
             }
-            #[cfg(all(feature = "tile", target_os = "linux"))]
-            Self::Scope { scope, .. } => record_foreign(scope, call, keep),
+            Self::Scope { scope, .. } => {
+                let mut pending = Some(call);
+                let mut enqueue = |stream: *mut c_void| {
+                    pending
+                        .take()
+                        .ok_or_else(|| Error::invariant("foreign call invoked more than once"))?
+                        .enqueue(stream)
+                };
+                scope.record_foreign(&mut enqueue, keep)
+            }
         }
     }
 
@@ -119,7 +139,6 @@ impl Recording<'_> {
     pub const fn stream(&self) -> Option<*mut c_void> {
         match self {
             Self::Stream { handle, .. } => Some(*handle),
-            #[cfg(all(feature = "tile", target_os = "linux"))]
             Self::Scope { .. } => None,
         }
     }

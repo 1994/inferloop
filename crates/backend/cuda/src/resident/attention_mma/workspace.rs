@@ -1,10 +1,10 @@
 //! One reusable 16-bit staging allocation per program, shared across layers and widths.
 use super::f16 as mma_f16;
 use super::{Arithmetic, Support, catalog};
+use crate::kernel_source::runtime::{Allocation, DType, bf16, f16};
 use crate::{AttentionProfile, device::CudaDevice};
 use infer_core::Result;
 use infer_cuda_kernels::contract::Owner;
-use infer_cuda_kernels::runtime::{Allocation, DType, bf16, f16};
 use infer_ir::{DataflowGraph, TensorOp};
 
 /// The query and key lengths the bridge writes for the `FlashInfer` prefill kernel.

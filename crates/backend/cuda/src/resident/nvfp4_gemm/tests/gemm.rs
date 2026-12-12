@@ -1,5 +1,6 @@
 use super::super::kernels;
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Graph;
 use crate::mlp::Matrix;
 use crate::resident::buffers::cutile;
 use crate::resident::tensor_buffer as buffer;
@@ -8,7 +9,6 @@ use cutile::bench::BenchOptions as CutileBenchOptions;
 use cutile::cutile_compiler::hints::CompileOptions;
 use cutile::error::tensor_error;
 use cutile::prelude::*;
-use infer_cuda_kernels::runtime::Graph;
 use std::error::Error as StdError;
 use std::sync::Arc;
 

@@ -5,15 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-# Kernel bodies live in their own crate, separate from host graphs and tuning. `tile` needs CUDA
-# 13.x; `aot` needs no toolkit, so a device without cuTile builds with `aot` alone.
+# Kernel bodies and contracts live in their own crate, separate from host graphs and tuning.
+# `aot` needs no toolkit; `fatbin` compiles the multi-architecture CUDA C++ fatbins via `nvcc`.
+# The legacy opt-in cuTile implementation lives in the separate future crate `infer-cuda-cutile`.
 
 [lints]
 workspace = true
 
 [features]
 default = []
-tile = ["dep:cutile", "dep:cuda-core", "dep:sha2"]
 aot = ["dep:half", "dep:libloading", "dep:serde", "dep:serde_json", "dep:sha2"]
 fatbin = ["aot"]
 
@@ -25,10 +25,6 @@ serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 half = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-cutile = { workspace = true, optional = true }
-cuda-core = { workspace = true, optional = true }
 
 [dev-dependencies]
 infer-cuda-acceptance.workspace = true

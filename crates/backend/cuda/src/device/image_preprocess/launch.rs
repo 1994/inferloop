@@ -5,9 +5,9 @@ use super::{
     staging::Staged,
     tables::Tables,
 };
+use crate::kernel_source::runtime::Function;
+use crate::kernel_source::runtime::{Allocation, Argument, KernelLaunch, Operation};
 use infer_core::{Error, Result};
-use infer_cuda_kernels::runtime::Function;
-use infer_cuda_kernels::runtime::{Allocation, Argument, KernelLaunch, Operation};
 use std::sync::Arc;
 
 /// Threads per one-dimensional image kernel block.

@@ -1,10 +1,10 @@
 //! Independent, nonuniform fixtures exercise row/column layout and block scale indexing.
-use cuda_core::{f4e2m1fnx2, f8e4m3fn};
-use cutile::half::bf16;
 use infer_backend_cuda::mlp::Matrix;
 use infer_backend_cuda::nvfp4::to_bf16;
 use infer_backend_cuda::{device::CudaDevice, mlp::ProjectionWeight};
 use infer_core::{Error, Result};
+use infer_cuda_kernels::runtime::bf16;
+use infer_cuda_kernels::runtime::{f4e2m1fnx2, f8e4m3fn};
 
 pub fn make(
     device: &CudaDevice,

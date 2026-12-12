@@ -3,7 +3,6 @@
 //! Every stage is compared against the official `transformers` implementation's output for the
 //! same input, so a wrong op is localized instead of surfacing as a wrong final embedding.
 #[cfg(cuda_backend)]
-use cutile::jit_cache::enable_default;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::device::CudaDevice as DeviceCudaDevice;
 #[cfg(cuda_backend)]
@@ -20,9 +19,9 @@ use std::error::Error as StdError;
 use std::fs::read;
 #[cfg(cuda_backend)]
 fn main() -> Result<(), Box<dyn StdError>> {
-    use cutile::half::bf16;
     use infer_backend_cuda::{device::CudaDevice, vision::VisionWeights};
     use infer_core::{Error, ModelId};
+    use infer_cuda_kernels::runtime::bf16;
     use infer_model_input::vision as inventory;
     use infer_models::QuantizedPackage;
 
@@ -40,7 +39,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
             .map_err(|error| Error::invalid(format!("golden case index: {error}")))?,
         None => 0,
     };
-    enable_default()?;
+    CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let mut package = QuantizedPackage::open(&root, ModelId::ONE)?;
     let encoder = package

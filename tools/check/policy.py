@@ -6,7 +6,7 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-TILE_KERNELS = ROOT / "crates/backend/cuda-kernels/src/tile"
+TILE_KERNELS = ROOT / "crates/backend/cuda-cutile/src/tile"
 API_ROOT = ROOT / "crates/service/frontdoor/src/http"
 # Wire parsing and opaque protocol payloads are the only places a dynamically shaped JSON value
 # is unavoidable. Every response object and SSE event must use a typed struct instead.

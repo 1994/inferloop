@@ -8,6 +8,11 @@ use super::{MAX_REPS, MIN_REPS, REP_MS, WARMUP_MS};
 use crate::constants::AUX_KERNEL_TILE;
 use crate::constants::WIDE_PREFILL_LANES;
 pub use crate::device::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
+use crate::kernel_source::identity;
+use crate::kernel_source::jit::JitOptions;
+use crate::kernel_source::runtime::Timing;
+use crate::kernel_source::runtime::f8e4m3fn;
+use crate::kernel_source::runtime::{Allocation, Graph, Watch};
 use crate::resident::tensor_buffer as buffer;
 use crate::tuning::preparation::driver_build;
 use crate::tuning::resident_gemm::prompt_tile_rows;
@@ -24,11 +29,6 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     Buffer, Fp8, Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, Kernels, Recording, WeightRef,
 };
-use infer_cuda_kernels::identity;
-use infer_cuda_kernels::jit::JitOptions;
-use infer_cuda_kernels::runtime::Timing;
-use infer_cuda_kernels::runtime::f8e4m3fn;
-use infer_cuda_kernels::runtime::{Allocation, Graph, Watch};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
@@ -352,7 +352,7 @@ fn permits(session: &ResidentTuningSession, shape: [usize; GEMM_RANK]) -> bool {
 }
 type Identities = Mutex<BTreeMap<(String, [usize; GEMM_RANK]), String>>;
 fn fingerprint(device: &CudaDevice, shape: [usize; GEMM_RANK]) -> Result<String> {
-    use infer_cuda_kernels::jit as compiler;
+    use crate::kernel_source::jit as compiler;
     static IDENTITIES: OnceLock<Identities> = OnceLock::new();
     let environment = format!(
         "{}:{}:{:?}:{:?}:{:?}:{:?}",

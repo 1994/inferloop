@@ -4,10 +4,10 @@
 use super::super::super::grouped_int_tiled::GroupedIntTiled;
 use crate::device::{CudaDevice, asynchronous::block_on};
 use crate::executor::CudaBackend;
+use crate::kernel_source::runtime::Allocation;
 use crate::mlp::{Matrix, ProjectionWeight};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{RowsKernel, RowsPlan};
-use infer_cuda_kernels::runtime::Allocation;
 use infer_format::{GroupedSpan, decode_span, span_bytes};
 use infer_ir::{ExecutableEncoding, GROUPED_INT_SPAN, GroupedIntFormat};
 

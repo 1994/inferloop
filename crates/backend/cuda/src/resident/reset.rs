@@ -2,9 +2,9 @@
 use super::batch;
 pub(super) use super::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::Graph;
 use infer_core::Result;
 use infer_core::TensorId;
-use infer_cuda_kernels::runtime::Graph;
 use std::collections::BTreeSet;
 
 /// Record a clear of every state tensor except the attention caches in `kv` and the pooled key

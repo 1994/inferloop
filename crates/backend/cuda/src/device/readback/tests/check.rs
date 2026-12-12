@@ -1,10 +1,10 @@
 use super::super::*;
 use crate::device::device_error;
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::Graph;
 use crate::resident::buffers::cutile;
 use cutile::prelude::*;
 use infer_core::Error;
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::Graph;
 use std::hint::black_box;
 use std::thread::yield_now;
 use std::time::{Duration, Instant};

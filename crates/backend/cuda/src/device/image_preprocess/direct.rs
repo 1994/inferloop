@@ -4,9 +4,9 @@ use super::{
     launch::{THREADS, blocks},
     source::Source,
 };
+use crate::kernel_source::runtime::Function;
+use crate::kernel_source::runtime::{Allocation, Argument, KernelLaunch, Operation};
 use infer_core::Result;
-use infer_cuda_kernels::runtime::Function;
-use infer_cuda_kernels::runtime::{Allocation, Argument, KernelLaunch, Operation};
 use std::sync::Arc;
 
 /// Mean and standard deviation in the supported symmetric normalization.

@@ -3,13 +3,13 @@ use super::{
     evidence::{Key, Shape, Trial},
 };
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::identity;
+use crate::kernel_source::runtime::Timing;
+use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::tuning::preparation::driver_build;
 use crate::tuning::resident_gemm::{MeasurementOrder, PairedTimes, paired_times};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{NormBuffers, NormLayout, NormPlan};
-use infer_cuda_kernels::identity;
-use infer_cuda_kernels::runtime::Timing;
-use infer_cuda_kernels::runtime::{Allocation, Graph};
 use std::iter::once;
 use std::time::Duration;
 pub(super) const JIT_OPT_LEVEL: u8 = 3;
@@ -61,7 +61,7 @@ impl Buffers {
         })
     }
     pub fn key(device: &CudaDevice, shape: Shape) -> Result<Key> {
-        use infer_cuda_kernels::jit as compiler;
+        use crate::kernel_source::jit as compiler;
         let occupancies: Vec<_> = once(0)
             .chain(CANDIDATES)
             .map(|occupancy| compile_options(occupancy).occupancy_hint())

@@ -4,10 +4,10 @@
     reason = "Construction validates every table index, which the position taps operand requires"
 )]
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::bf16;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::PositionTaps;
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::bf16;
 
 /// Bilinear interpolation takes two taps on each image axis.
 const TAPS: usize = 4;

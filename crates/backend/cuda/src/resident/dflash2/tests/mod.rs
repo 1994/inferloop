@@ -1,3 +1,3 @@
 mod budget;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod kernels;

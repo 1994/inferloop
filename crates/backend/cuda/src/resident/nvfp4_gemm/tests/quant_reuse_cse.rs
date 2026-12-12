@@ -2,6 +2,8 @@
 //! No observer kernels enter either arm; snapshots and input updates stay outside replay.
 use super::super::{QuantPairPlan, Workspace, record_certified};
 use crate::device::device_error;
+use crate::kernel_source::kernels as tile_kernels;
+use crate::kernel_source::runtime::Graph;
 use crate::resident::NarrowElement;
 use crate::resident::buffers::{Operand, buffer, region, tensor_rows};
 use crate::resident::projection_lowering::{Format, quantized};
@@ -19,8 +21,6 @@ use cutile::error::tensor_error;
 use cutile::prelude::*;
 use infer_core::{ModelId, OpId, TensorId};
 use infer_cuda_kernels::contract::Buffer;
-use infer_cuda_kernels::kernels as tile_kernels;
-use infer_cuda_kernels::runtime::Graph;
 use infer_ir::{DType as IrDType, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
 use infer_models::{DeviceWeight, QuantizedPackage, WeightEncoding};
 use std::env::var;

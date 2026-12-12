@@ -2,9 +2,9 @@
 //! projection and chunk positions, written straight into an encoder graph's input rows.
 use crate::device::cublaslt::gemm_bf16_out;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::{Allocation, bf16};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Bf16, Buffer, Conv2dGeometry};
-use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{ConvStem, StemActivation, StemPositions};
 use std::ops::Range;
 

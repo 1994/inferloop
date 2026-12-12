@@ -1,7 +1,7 @@
 //! Split long KV reductions across independent CTAs before stable softmax merging.
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub use infer_cuda_kernels::tile::attention::resident_attention_decode as kernels;
+#[cfg(feature = "cuda-tile")]
+pub use crate::kernel_source::tile::attention::resident_attention_decode as kernels;
 
 pub(super) mod pooled;
 mod workspace;

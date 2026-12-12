@@ -16,7 +16,7 @@ mod driver;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod encoder;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
-mod fatbin;
+pub mod fatbin;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod hyper_connection;
 pub mod identity;

@@ -1,6 +1,6 @@
 use super::super::state::private_funding;
+use crate::kernel_source::runtime::Allocation;
 use infer_core::ErrorCode;
-use infer_cuda_kernels::runtime::Allocation;
 
 #[test]
 fn private_request_cannot_be_admitted_without_its_shared_workspace() {

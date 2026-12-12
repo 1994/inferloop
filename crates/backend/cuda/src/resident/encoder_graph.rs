@@ -6,12 +6,12 @@
 //! Activations reuse the slots `DataflowGraph::plan_lifetimes` assigns.
 use crate::device::cublaslt::gemm_bf16_out;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::{Allocation, bf16};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec,
     EncoderAttentionTile,
 };
-use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
 use std::collections::BTreeMap;
 

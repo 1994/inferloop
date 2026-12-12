@@ -1,6 +1,5 @@
 //! GGUF multimodal generation: native text blocks + native mmproj drive one image prompt.
 #[cfg(cuda_backend)]
-use cutile::jit_cache::enable_default;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::device::CudaDevice;
 #[cfg(cuda_backend)]
@@ -23,7 +22,7 @@ use std::ops::Range;
 #[cfg(cuda_backend)]
 fn main() -> Result<(), Box<dyn StdError>> {
     let root = args().nth(1).ok_or_else(|| Error::invalid("gguf path"))?;
-    enable_default()?;
+    CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let loaded = LoadedModel::open(
         device,

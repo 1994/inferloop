@@ -5,5 +5,5 @@ pub use plan::DenseAttentionPlan;
 pub(crate) use plan::tile_rows;
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 pub(crate) mod tests;

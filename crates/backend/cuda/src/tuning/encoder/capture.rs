@@ -2,6 +2,7 @@
 //! packed bidirectional encoder kernel families.
 use super::evidence::{Choice, Key, NORM_MAX_ERROR, SCHEMA, Shape, Trial};
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::{Allocation, Graph, Timing, bf16};
 use crate::tuning::preparation::driver_build;
 use crate::tuning::resident_gemm::{MeasurementOrder, PairedTimes, paired_times};
 use crate::tuning::{MAX_REPS, MIN_REPS, REP_MS, WARMUP_MS};
@@ -11,7 +12,6 @@ use infer_cuda_kernels::contract::{
     EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode, EncoderQkvBuffers,
     EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps, Kernels,
 };
-use infer_cuda_kernels::runtime::{Allocation, Graph, Timing, bf16};
 use std::time::Duration;
 
 /// Representative packed text sequence count during load-time kernel timing.

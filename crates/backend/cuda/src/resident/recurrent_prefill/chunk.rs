@@ -13,18 +13,18 @@
 use super::super::buffers::buffer;
 use super::super::capture::error;
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::bf16;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
     Buffer, ChunkBuffers, Recording, Recurrent, RecurrentShape, StateBuffer,
 };
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::bf16;
 
 /// Tokens per chunk.
 pub(super) const CHUNK: usize = 64;
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub(super) use infer_cuda_kernels::tile::recurrent::recurrent_chunk as kernels;
+#[cfg(feature = "cuda-tile")]
+pub(super) use crate::kernel_source::tile::recurrent::recurrent_chunk as kernels;
 
 /// Scratch for one prompt width.
 pub(super) struct Scratch {

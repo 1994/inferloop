@@ -9,6 +9,8 @@ use super::{
 use crate::constants::AUX_KERNEL_TILE;
 use crate::constants::CB_DECODE_SLOTS;
 use crate::constants::METADATA_FIELDS;
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::bf16;
 use crate::tuning::prefill::fused_draft;
 use crate::{
     device::{CudaDevice, DeviceProfile},
@@ -20,8 +22,6 @@ use infer_cuda_kernels::contract::{
     Buffer, EmbeddingBatchPlan, FusionNormBuffers, FusionNormPlan, FusionShape, LinearRowsPlan,
     Recording,
 };
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{TensorNode, TensorOp};
 #[cfg(test)]
 use std::cell::Cell;

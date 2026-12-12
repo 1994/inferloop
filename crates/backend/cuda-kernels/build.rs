@@ -1,5 +1,5 @@
 //! Compile the active hand-written CUDA C++ kernel sources into compressed multi-architecture
-//! fatbins during Linux `tile` builds.
+//! fatbins during Linux `fatbin` builds.
 //!
 //! Each fatbin embeds precompiled native SASS cubins for supported SM architectures (eliminating
 //! runtime JIT latency on Turing through Blackwell) alongside portable PTX for forward
@@ -141,12 +141,10 @@ const KERNEL_TARGETS: [KernelTarget; 19] = [
 
 fn main() -> BuildResult<()> {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_TILE");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_FATBIN");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     emit_flashinfer_metadata(&manifest_dir)?;
-    let wants_fatbins = env::var_os("CARGO_FEATURE_TILE").is_some()
-        || env::var_os("CARGO_FEATURE_FATBIN").is_some();
+    let wants_fatbins = env::var_os("CARGO_FEATURE_FATBIN").is_some();
     if env::var("CARGO_CFG_TARGET_OS")? != "linux" || !wants_fatbins {
         return Ok(());
     }
@@ -430,7 +428,7 @@ fn find_nvcc() -> BuildResult<PathBuf> {
             concat!(
                 "CUDA compiler `nvcc` was not found in CUDA_NVCC, CUDA_TOOLKIT_PATH, CUDA_HOME, ",
                 "CUDA_PATH, PATH, /usr/local/cuda*, or /opt/cuda; install CUDA Toolkit 13.2+ to ",
-                "build `infer-cuda-kernels` with feature `tile`",
+                "build `infer-cuda-kernels` with feature `fatbin`",
             )
             .into()
         })

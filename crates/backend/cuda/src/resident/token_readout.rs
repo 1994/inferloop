@@ -4,10 +4,10 @@ use super::buffers::buffer;
 use super::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch};
 use super::{ProgramWeights, greedy::Greedy};
 use crate::device::{CudaDevice, ReadbackSource, Readbacks};
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::Graph;
 use crate::tuning::greedy::select;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::Graph;
 #[cfg(test)]
 use std::env::var;
 use std::slice::from_ref;

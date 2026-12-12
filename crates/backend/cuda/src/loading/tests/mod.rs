@@ -58,41 +58,41 @@ fn mtp_depth_bounds_are_validated() {
     );
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod attention_prefill_model;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod budget;
 mod concurrency;
 mod decode_path;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod gated_norm_model;
 mod grouped_int_tiled;
 mod head_padding;
 mod norm_fp4_model;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod norm_fp4_quant;
 mod norm_maximum_model;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 pub mod nvfp4_fixture;
 mod oxide_attention;
 mod parallel_quant;
 mod parallel_quant_pool;
 mod phase;
 mod ple;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod pool_gemv_cost;
 mod pool_gemv_model;
 mod pool_greedy_lifecycle;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod prefill_demand_model;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod prefill_width;
 mod prompt_width_bucket;
 mod quant_reuse_model;
 mod shape_ab;
 mod staging;
 mod support;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod tower;
 mod vendor_fp4_model;
 mod weights;

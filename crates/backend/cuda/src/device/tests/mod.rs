@@ -33,13 +33,13 @@ fn profile_derives_bandwidth_headroom_and_identity() {
     assert_ne!(device.identity(), profile(24 * 1024 * MIB).identity());
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod cublaslt;
 mod device_timer;
 mod step_clock;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod tensors;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod transfer;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod vision_position;

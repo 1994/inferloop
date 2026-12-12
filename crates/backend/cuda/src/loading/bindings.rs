@@ -8,6 +8,7 @@ use crate::constants::FUSED_VERIFY_LANES;
 use crate::constants::GIB;
 use crate::constants::MAX_PREFILL_LANES;
 use crate::device::DeviceProfile;
+use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::mlp::ProjectionWeight;
 use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
 use crate::resident::exact_lm_head::ExactLmHeadIndex;
@@ -20,7 +21,6 @@ use crate::{
     resident::{FusionWeights, ProgramWeights, PromptScratchRegistry},
 };
 use infer_core::{Error, Fault, OpId, Result, TensorId, enter_step};
-use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{DataflowGraph, KvCacheEncoding, TensorOp, TensorSpec, TensorStorage};
 use infer_model_input::mrope::axes as mrope_axes;
 use infer_models::{DeviceWeight, QuantizedPackage, TensorDtype, WeightSource};

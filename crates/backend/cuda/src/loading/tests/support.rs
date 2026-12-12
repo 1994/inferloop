@@ -145,9 +145,9 @@ pub(super) fn widened(device: &CudaDevice, state: &StateTensor) -> Result<Vec<f3
             .collect()),
     }
 }
+use crate::kernel_source::runtime::bf16;
 pub(super) use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::shaped::StateTensor;
-use infer_cuda_kernels::runtime::bf16;
 
 pub(super) fn states(
     device: &CudaDevice,

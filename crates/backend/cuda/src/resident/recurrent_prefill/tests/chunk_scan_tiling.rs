@@ -1,6 +1,11 @@
 //! Compare production chunk scans with the original 32-column arithmetic and state.
 use super::super::chunk::{Scratch, kernels, record};
 use crate::device::CudaDevice;
+use crate::kernel_source::kernels as contract_kernels;
+use crate::kernel_source::runtime::Graph;
+use crate::kernel_source::tile::recurrent::{
+    SCAN_COLUMNS, WIDE_SCAN_COLUMNS, WIDE_SCAN_VALUE_HEADS,
+};
 use crate::resident::buffers::buffer;
 use crate::resident::buffers::cutile;
 use cutile::bench::{BenchOptions, do_bench_paired};
@@ -8,9 +13,6 @@ use cutile::error::tensor_error;
 use cutile::half::bf16;
 use cutile::prelude::*;
 use infer_cuda_kernels::contract::RecurrentShape;
-use infer_cuda_kernels::kernels as contract_kernels;
-use infer_cuda_kernels::runtime::Graph;
-use infer_cuda_kernels::tile::recurrent::{SCAN_COLUMNS, WIDE_SCAN_COLUMNS, WIDE_SCAN_VALUE_HEADS};
 use std::error::Error as StdError;
 use std::time::Duration;
 

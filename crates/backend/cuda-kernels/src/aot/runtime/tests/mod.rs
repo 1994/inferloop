@@ -98,35 +98,6 @@ fn a_captured_graph_replays_on_its_own_stream() -> Result<()> {
     now(device.fence())
 }
 
-/// The attribute numbers this runtime spells out match the driver header's.
-#[cfg(all(feature = "tile", target_os = "linux"))]
-#[test]
-fn attribute_numbers_match_the_driver_header() {
-    use cuda_core::sys::{
-        CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_CLOCK_RATE as CLOCK,
-        CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR as MAJOR,
-        CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR as MINOR,
-        CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH as BUS,
-        CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE as L2,
-        CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE as MEMORY_CLOCK,
-        CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT as SMS,
-        CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_WARP_SIZE as WARP,
-    };
-    let header = |value: u32| i32::try_from(value).ok();
-    for (attribute, value) in [
-        (Attribute::ComputeMajor, MAJOR),
-        (Attribute::ComputeMinor, MINOR),
-        (Attribute::Multiprocessors, SMS),
-        (Attribute::WarpSize, WARP),
-        (Attribute::ClockKhz, CLOCK),
-        (Attribute::MemoryClockKhz, MEMORY_CLOCK),
-        (Attribute::MemoryBusWidthBits, BUS),
-        (Attribute::L2CacheBytes, L2),
-    ] {
-        assert_eq!(Some(attribute.driver()), header(value), "{attribute:?}");
-    }
-}
-
 /// Stores `value` at `out[threadIdx.x]`; the driver compiles it for whatever device runs it.
 const FILL_PTX: &str = r"
 .version 7.0

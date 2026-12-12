@@ -3,10 +3,10 @@ use super::buffers::{Operand, buffer};
 use super::capture::error;
 use crate::device::Readbacks;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::identity;
+use crate::kernel_source::runtime::Allocation;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Buffer, GreedyPartials, GreedyPlan, Kernels, Recording};
-use infer_cuda_kernels::identity;
-use infer_cuda_kernels::runtime::Allocation;
 use std::sync::Arc;
 
 /// Values each selected row writes: the token and its validation flag.

@@ -145,8 +145,8 @@ pub(super) fn record(
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub use infer_cuda_kernels::tile::recurrent::slot_convolution as kernels;
+#[cfg(feature = "cuda-tile")]
+pub use crate::kernel_source::tile::recurrent::slot_convolution as kernels;
 
 #[cfg(test)]
 thread_local! {

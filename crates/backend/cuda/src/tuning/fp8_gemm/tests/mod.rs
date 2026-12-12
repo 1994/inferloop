@@ -1,3 +1,3 @@
 mod probe_inputs;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod table;

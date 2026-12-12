@@ -7,9 +7,9 @@ use std::env::args;
 use std::error::Error as StdError;
 #[cfg(cuda_backend)]
 fn main() -> Result<(), Box<dyn StdError>> {
-    use cutile::half::bf16;
     use infer_backend_cuda::{device::CudaDevice, mlp::Matrix, strategy::LinearTiling};
     use infer_core::{Error, ModelId};
+    use infer_cuda_kernels::runtime::bf16;
     use infer_models::{QuantizedPackage, WeightEncoding, convert_float_bytes};
     let root = args()
         .nth(1)

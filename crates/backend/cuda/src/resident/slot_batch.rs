@@ -31,12 +31,12 @@ use crate::device::PinnedUpload;
 use crate::device::asynchronous::block_on;
 use crate::device::copy_runs;
 use crate::device::{CudaDevice, DeviceProfile, device_error};
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::{DType, Element, bf16};
+use crate::kernel_source::runtime::{Staging, Transfers};
 use crate::loading::kv_block_bytes;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_cuda_kernels::contract::{KvElement, Owner, VERIFY_LANES, Width};
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::{DType, Element, bf16};
-use infer_cuda_kernels::runtime::{Staging, Transfers};
 use infer_ir::KvCacheInspection;
 use infer_ir::{DataflowGraph, StateKind, TensorStorage};
 use infer_state::blocks::BlockLease;
@@ -1015,7 +1015,7 @@ impl SlotPool {
     }
 
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) fn test_batched_commit(&self) -> bool {
         self.verify
             .as_ref()
@@ -1880,7 +1880,7 @@ impl SlotPool {
     }
 
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) fn run_verify_readout(
         &mut self,
         device: &CudaDevice,
@@ -2280,5 +2280,5 @@ impl Drop for SlotPool {
 mod draft;
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod tests;

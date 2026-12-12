@@ -1,15 +1,15 @@
 //! Owned pinned destinations; host slices are exposed only after submission completion.
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, feature = "cuda-tile"))]
 use super::asynchronous;
 use super::{CudaDevice, device_error};
 use crate::constants::MIB;
-use infer_core::{Error, ErrorCode, Result};
-use infer_cuda_kernels::runtime::Copies;
+use crate::kernel_source::runtime::Copies;
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-use infer_cuda_kernels::runtime::Graph;
-use infer_cuda_kernels::runtime::{Allocation, Pinned, Readback};
-use infer_cuda_kernels::runtime::{DType, DeviceCopy};
+#[cfg(feature = "cuda-tile")]
+use crate::kernel_source::runtime::Graph;
+use crate::kernel_source::runtime::{Allocation, Pinned, Readback};
+use crate::kernel_source::runtime::{DType, DeviceCopy};
+use infer_core::{Error, ErrorCode, Result};
 use std::sync::{Arc, Mutex};
 
 /// Total pinned bytes admitted across one batch of readback copies.
@@ -95,7 +95,7 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
     }
 
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) fn run(
         &mut self,
         device: &CudaDevice,
@@ -248,7 +248,7 @@ impl Readbacks<f32> {
     /// Execute the model and token selector on one stream, then expose both readouts
     /// after one completion fence. Either owner stays poisoned on submission failure.
     #[cfg(test)]
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda-tile")]
     pub(crate) fn run_with_tokens(
         &mut self,
         device: &CudaDevice,
@@ -262,7 +262,7 @@ impl Readbacks<f32> {
 
 /// Queue a bounded host gate for device-completion tests.
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 #[expect(
     unsafe_code,
     reason = "Test-only stream callback: closure owns its data, is bounded and calls no CUDA APIs"
@@ -379,5 +379,5 @@ impl Readbacks {
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod tests;

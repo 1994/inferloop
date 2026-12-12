@@ -13,6 +13,7 @@ use crate::constants::MTP_KV_OFFSET;
 use crate::constants::PREFILL_LANES;
 use crate::constants::WIDER_PREFILL_LANES;
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Allocation;
 use crate::loading::{LoadedModel, LoadedTower, PooledServingQuote};
 use crate::resident::DeviceProgram;
 use crate::resident::MediaRows;
@@ -20,7 +21,6 @@ use crate::resident::dflash2::{Engine, RingSnapshot, VerifiedRows};
 use crate::resident::prefill_burst::{self, PromptBurst, SEGMENT_ROWS};
 pub(super) use crate::resident::slot_batch::SlotPool;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
-use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{
     ExecutionInput, ExecutionTask, MediaItem, MediaPixels, MediaPlan, OutputReadout, TaskOutput,
 };

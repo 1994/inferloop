@@ -1,12 +1,12 @@
 //! Quantized storage launch adapters; precision policy stays explicit.
 use crate::constants::NVFP4_GROUP_SIZE;
+use crate::kernel_source::ops;
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::{DType, f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::Matrix;
 use crate::{device::CudaDevice, strategy::LinearTiling};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::MatvecGeometry;
-use infer_cuda_kernels::ops;
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::{DType, f4e2m1fnx2, f8e4m3fn};
 
 impl CudaDevice {
     /// FP8 channel-scaled weights with F32 activations and accumulation.

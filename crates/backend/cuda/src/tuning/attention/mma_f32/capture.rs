@@ -6,6 +6,9 @@ use super::{
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::METADATA_FIELDS;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::identity::{AttentionShape, attention_candidates};
+use crate::kernel_source::jit::{self as compiler, JitOptions};
+use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::attention_mma;
 use crate::resident::buffers::kv_cache;
 use crate::resident::tensor_buffer as buffer;
@@ -15,9 +18,6 @@ use infer_cuda_kernels::contract::{
     AppendBuffers, DecodeBuffers, DecodePlan, Kernels, PrefillAppendPlan, PrefillDecodePlan,
     Recording,
 };
-use infer_cuda_kernels::identity::{AttentionShape, attention_candidates};
-use infer_cuda_kernels::jit::{self as compiler, JitOptions};
-use infer_cuda_kernels::runtime::{Allocation, Graph};
 use std::env::var_os;
 struct Operands {
     query: Allocation<f32>,

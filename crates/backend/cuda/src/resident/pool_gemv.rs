@@ -1,7 +1,7 @@
 //! Row-independent F32 GEMV with the original private accumulation and reduction tree.
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub use infer_cuda_kernels::tile::projection::pool_gemv as kernels;
+#[cfg(feature = "cuda-tile")]
+pub use crate::kernel_source::tile::projection::pool_gemv as kernels;
 
 use super::buffers::{RowMajor, buffer};
 use super::capture::error;

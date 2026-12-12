@@ -3,9 +3,9 @@ use super::{
     SHAPE_RANK,
     reference::{Fixture, maximum_error},
 };
+use crate::kernel_source::identity;
+use crate::kernel_source::runtime::{Allocation, Graph};
 use infer_cuda_kernels::contract::{DeltaBuffers, DeltaKernel, RecurrentShape};
-use infer_cuda_kernels::identity;
-use infer_cuda_kernels::runtime::{Allocation, Graph};
 use infer_ir::ValueHeadOrder;
 use std::env::var_os;
 
@@ -90,7 +90,7 @@ fn kernel_identities(device: &CudaDevice, shape: [usize; SHAPE_RANK]) -> Result<
 }
 
 pub(super) fn fingerprint(device: &CudaDevice, shape: [usize; SHAPE_RANK]) -> Result<String> {
-    use infer_cuda_kernels::jit::{self as compiler, JitOptions};
+    use crate::kernel_source::jit::{self as compiler, JitOptions};
     use std::{
         collections::BTreeMap,
         sync::{Mutex, OnceLock},

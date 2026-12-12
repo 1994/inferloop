@@ -7,6 +7,7 @@ use super::{
     slot_recurrent::{LANES, Staging, ValueDevice, covers, fused_block, value_split},
     slot_states::RecurrentParameters,
 };
+use crate::kernel_source::runtime::{Allocation, Graph, SyncEvent};
 use crate::{
     constants::{CONV_STATE_TENSORS, METADATA_FIELDS},
     device::{CudaDevice, PinnedUpload, device_error},
@@ -15,7 +16,6 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     Buffer, Kernels, PoolConvPlan, PoolDeltaBuffers, PoolDeltaPlan, Recording,
 };
-use infer_cuda_kernels::runtime::{Allocation, Graph, SyncEvent};
 use infer_ir::{TensorNode, TensorOp};
 use std::sync::atomic::{AtomicBool, Ordering};
 

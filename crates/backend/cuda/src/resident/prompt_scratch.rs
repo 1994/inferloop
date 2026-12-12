@@ -10,9 +10,9 @@ use super::fusion_batch;
 use super::recurrent_prefill;
 use crate::constants::PREFILL_SPLIT_K;
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Allocation;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Buffer;
-use infer_cuda_kernels::runtime::Allocation;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 

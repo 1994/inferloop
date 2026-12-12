@@ -1,6 +1,5 @@
 //! Native library loader and independent request state, using an actual model package.
 #[cfg(cuda_backend)]
-use cutile::jit_cache::enable_default;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::resident::DeviceProgram;
 #[cfg(cuda_backend)]
@@ -18,7 +17,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let root = args()
         .nth(1)
         .ok_or_else(|| Error::invalid("model path is required"))?;
-    enable_default()?;
+    CudaDevice::enable_kernel_cache()?;
     let assets = infer_models::open_text_assets(&root, 4096)?;
     let input = assets.encode_chat(
         &[ChatMessage::new("user", "只输出17乘23的结果。")],

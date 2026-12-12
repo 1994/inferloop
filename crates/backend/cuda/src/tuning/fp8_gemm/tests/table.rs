@@ -1,6 +1,7 @@
 use super::super::*;
+use crate::kernel_source::runtime::f8e4m3fn;
 use crate::mlp::Matrix;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 use crate::tuning::TilingTable;
 use crate::tuning::resident_gemm::prompt_tile_rows;
 use crate::tuning::resident_gemm::{MeasurementOrder, PairedTimes, ResidentTuningSession};
@@ -13,7 +14,6 @@ use crate::{
     mlp::ProjectionWeight,
 };
 use infer_core::{Error, Result};
-use infer_cuda_kernels::runtime::f8e4m3fn;
 use serde_json::Value;
 use std::env::temp_dir;
 use std::fs::remove_file;

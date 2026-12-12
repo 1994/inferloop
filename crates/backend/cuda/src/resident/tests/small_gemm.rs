@@ -1,11 +1,11 @@
 use super::super::small_gemm::kernels;
 use crate::device::CudaDevice;
+use crate::kernel_source::tile::projection::compensated_gemm;
+use crate::kernel_source::tile::projection::linear::dense;
 use crate::resident::buffers::cutile;
 use cutile::cutile_compiler::hints::CompileOptions;
 use cutile::error::tensor_error;
 use cutile::{half::bf16, prelude::*};
-use infer_cuda_kernels::tile::projection::compensated_gemm;
-use infer_cuda_kernels::tile::projection::linear::dense;
 use std::env::var;
 use std::error::Error;
 

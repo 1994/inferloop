@@ -50,6 +50,7 @@ use crate::constants::WIDEST_PREFILL_LANES;
 use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, ReadbackSource, device_error};
 use crate::device::{PinnedUpload, Readbacks};
+use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_cuda_kernels::contract::MediaFeatureRowsPlan;
@@ -57,7 +58,6 @@ use infer_cuda_kernels::contract::{DecodePlan, VerifyDecodeBuffers};
 use infer_cuda_kernels::contract::{
     EmbeddingBatchPlan, LMHEAD_MAX_BATCH_ROWS, LastRowsKind, LastRowsPlan, Recording,
 };
-use infer_cuda_kernels::runtime::{Allocation, Graph};
 use infer_ir::{DataflowGraph, RouteScoring, StateKind, TensorNode, TensorOp, TensorStorage};
 use infer_model_input::mrope::ROTARY_AXES;
 use std::collections::{BTreeMap, BTreeSet};

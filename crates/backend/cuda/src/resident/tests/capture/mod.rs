@@ -1,4 +1,4 @@
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod cell;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod inkling;

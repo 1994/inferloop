@@ -1,8 +1,8 @@
 //! One rotary launch across verification rows, using each row's original position.
 use super::{ActivationArena, buffers::buffer, capture::error, program::ProgramWeights};
 use crate::constants::METADATA_FIELDS;
+use crate::kernel_source::runtime::Allocation;
 use infer_cuda_kernels::contract::{Recording, RopeBuffers, RopeMode, RopePlan};
-use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{TensorNode, TensorOp};
 
 pub(super) fn record(
@@ -67,7 +67,7 @@ pub(super) fn record(
     Ok(true)
 }
 
-use infer_core::Result;
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub(super) use infer_cuda_kernels::tile::rope::slot_rope as kernels;
+#[cfg(feature = "cuda-tile")]
+pub(super) use crate::kernel_source::tile::rope::slot_rope as kernels;
+use infer_core::Result;

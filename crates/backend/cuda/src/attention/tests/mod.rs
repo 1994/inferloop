@@ -1,10 +1,10 @@
 use super::DenseAttentionPlan;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::tile::attention::TileAttention;
 use crate::resident::buffers::buffer;
 use cutile::prelude::*;
 use infer_core::Result;
 use infer_cuda_kernels::contract::DenseBuffers;
-use infer_cuda_kernels::tile::attention::TileAttention;
 use infer_kernel_api::attention::{AttentionDescriptor, AttentionMask};
 
 fn descriptor() -> AttentionDescriptor {

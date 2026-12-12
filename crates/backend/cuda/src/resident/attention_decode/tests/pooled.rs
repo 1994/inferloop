@@ -2,6 +2,11 @@ use super::super::pooled::*;
 use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::device::CudaDevice;
 use crate::device::device_error;
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::f8e4m3fn;
+use crate::kernel_source::tile::attention::{
+    TileAttention, grouped_options, pooled_device as kernels,
+};
 use crate::resident::attention::attention;
 use crate::resident::attention_decode::workspace::{STACKED_LANE_ROWS, STACKED_ROWS, VERIFY_LANES};
 use crate::resident::buffers::buffer as operand;
@@ -10,11 +15,6 @@ use crate::resident::capture::error;
 use cutile::cutile_compiler::compile_api::KernelCompiler;
 use cutile::prelude::*;
 use infer_core::{OpId, Result};
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::f8e4m3fn;
-use infer_cuda_kernels::tile::attention::{
-    TileAttention, grouped_options, pooled_device as kernels,
-};
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::result::Result as StdResult;

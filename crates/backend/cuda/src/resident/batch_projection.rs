@@ -16,6 +16,7 @@ use crate::constants::F32_BYTES;
 use crate::constants::FUSED_VERIFY_LANES;
 #[cfg(test)]
 use crate::constants::GEMV_WIDE_OUTPUT_RATIO;
+use crate::kernel_source::runtime::Allocation;
 use crate::strategy::LinearTiling;
 use crate::{
     device::{CudaDevice, device_error},
@@ -25,7 +26,6 @@ use infer_core::{Error, OpId, Result};
 use infer_cuda_kernels::contract::{Buffer, Kernels, Recording, RowsKernel, RowsPlan};
 #[cfg(test)]
 use infer_cuda_kernels::contract::{DenseKernel, DenseRowsPlan, LinearRowsPlan};
-use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeMap;
 use std::result::Result as StdResult;

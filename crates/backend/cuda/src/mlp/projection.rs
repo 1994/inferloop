@@ -3,6 +3,10 @@ use crate::constants::FP8_BLOCK_COLUMNS;
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::device::CudaDevice;
 use crate::device::device_error;
+use crate::kernel_source::runtime::DType;
+use crate::kernel_source::runtime::bf16;
+use crate::kernel_source::runtime::{Allocation, Element, Watch};
+use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::loading::grouped_int_tiled::code_shape;
 use crate::resident::buffers::Operand;
 use crate::resident::tensor_buffer as buffer;
@@ -12,10 +16,6 @@ use infer_cuda_kernels::contract::{
     Buffer, CodePacking, DownPlan, DraftWeight, ExpertWeight, GroupedIntWeight, Kernels, Owner,
     Recording, WeightRef,
 };
-use infer_cuda_kernels::runtime::DType;
-use infer_cuda_kernels::runtime::bf16;
-use infer_cuda_kernels::runtime::{Allocation, Element, Watch};
-use infer_cuda_kernels::runtime::{f4e2m1fnx2, f8e4m3fn};
 use infer_ir::GroupedIntFormat;
 use std::sync::Arc;
 

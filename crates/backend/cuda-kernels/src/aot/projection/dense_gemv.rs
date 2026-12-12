@@ -4,7 +4,7 @@
 //! capability queried from the loaded fatbin.
 use super::super::core_module::record_3d;
 use super::super::driver::Function;
-use super::super::fatbin::{LoadedFatbin, MIN_SM80};
+use super::super::fatbin::{LoadedFatbin, MIN_SM80, embedded};
 use super::super::runtime::Argument;
 use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntLayout};
@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + PTX fallback) built from
 /// `dense_gemv.cu`, enabling PDL on `SM_90+`.
-const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dense-gemv.fatbin"));
+const FATBIN: &[u8] = embedded::DENSE_GEMV;
 const THREADS: u32 = 128;
 const THREADS_S8: u32 = 256;
 const WARPS: usize = 4;

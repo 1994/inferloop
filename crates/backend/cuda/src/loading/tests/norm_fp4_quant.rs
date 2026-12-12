@@ -1,5 +1,6 @@
 //! Actual-checkpoint RMS normalization followed by the existing FP4 quantizer.
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Graph;
 use crate::loading::{LoadOptions, LoadedModel};
 use crate::mlp::ProjectionWeight;
 use crate::resident::buffers::cutile;
@@ -12,7 +13,6 @@ use cutile::error::tensor_error;
 use cutile::prelude::*;
 use cutile::tile_kernel::CompileOptions;
 use infer_core::{Error, ModelId};
-use infer_cuda_kernels::runtime::Graph;
 use infer_ir::TensorOp;
 use std::env::var;
 use std::error::Error as StdError;

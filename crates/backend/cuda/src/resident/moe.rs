@@ -2,12 +2,12 @@
 use super::arena::SlotMemory;
 use super::buffers::buffer;
 use super::capture::{Capture, CaptureMode, error};
+use crate::kernel_source::runtime::Allocation;
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     ExpertPlan, ExpertSwigluRecorded, ExpertWeight, Owner, RouteCompaction, RoutePlan,
 };
-use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{DataflowGraph, GroupedIntFormat, RouteScoring, TensorNode, TensorOp};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -529,5 +529,5 @@ pub(super) fn validate_node(
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub(super) use infer_cuda_kernels::tile::moe::moe as kernels;
+#[cfg(feature = "cuda-tile")]
+pub(super) use crate::kernel_source::tile::moe::moe as kernels;

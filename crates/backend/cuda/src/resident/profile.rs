@@ -11,10 +11,10 @@
 //! reducing instrumentation overhead when separating host time from device time.
 
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::{CudaEvent, Device as Runtime};
+use crate::kernel_source::runtime::{record_event, timing_event};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Recording;
-use infer_cuda_kernels::runtime::{CudaEvent, Device as Runtime};
-use infer_cuda_kernels::runtime::{record_event, timing_event};
 use infer_ir::TensorNode;
 use std::collections::BTreeMap;
 use std::env::var;

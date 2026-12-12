@@ -1,8 +1,8 @@
 //! Shared attention benchmark timing; amortize host graph submission over device repeats.
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::Graph;
 use cutile::prelude::*;
 use infer_core::Result;
-use infer_cuda_kernels::runtime::Graph;
 
 pub const REPEATS: usize = 8;
 

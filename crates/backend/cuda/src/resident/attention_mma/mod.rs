@@ -8,15 +8,15 @@ use super::attention_oxide::{Geometry, owners};
 use super::capture;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::{Argument, Function, KernelLaunch, flashinfer_prefill_image};
 use catalog::Variant;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{DecodeBuffers, Foreign, KvBuffers, Recording};
-use infer_cuda_kernels::runtime::{Argument, Function, KernelLaunch, flashinfer_prefill_image};
 use std::ffi::c_void;
 use std::sync::Arc;
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 pub use workspace::eligible_with_role;
 pub use workspace::{Workspace, eligible, node_eligible};
 

@@ -6,8 +6,8 @@
 )]
 use super::super::encoder_stem::{StemProgram, StemWorkspace};
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::bf16;
 use infer_core::Result;
-use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{ConvStem, StemActivation, StemLayer, StemPositions};
 use std::collections::BTreeMap;
 

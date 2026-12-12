@@ -1,14 +1,14 @@
 //! Allocation-free MLP graph replay with resident intermediate activations.
 mod projection;
 use crate::constants::MAX_HIDDEN_SIZE;
+use crate::kernel_source::jit::validate_dependent_launch;
+use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::{
     device::{CudaDevice, device_error},
     strategy::LinearTiling,
 };
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{DownPlan, Kernels, ProductBuffers, Recording, RowNormPlan};
-use infer_cuda_kernels::jit::validate_dependent_launch;
-use infer_cuda_kernels::runtime::{Allocation, Graph};
 pub(crate) use projection::ComputeFormat;
 pub use projection::{Matrix, ProjectionWeight};
 use std::fmt::Display;
@@ -226,5 +226,5 @@ fn record_down(
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod tests;

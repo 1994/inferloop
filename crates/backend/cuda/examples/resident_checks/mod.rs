@@ -5,8 +5,6 @@ mod projection_weights;
 mod quantization;
 mod rounded_projection;
 
-use cutile::half::bf16;
-use cutile::jit_cache::enable_default;
 use infer_backend_cuda::mlp::ProjectionWeight;
 use infer_backend_cuda::resident::NarrowElement;
 use infer_backend_cuda::tuning::resident_gemm::ResidentTuningSession;
@@ -15,6 +13,7 @@ use infer_backend_cuda::{
     resident::{DeviceProgram, ProgramWeights, PromptScratchRegistry},
 };
 use infer_core::{Error, OpId, Result, TensorId};
+use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{
     DType, DataflowGraph, StateKind, TensorNode, TensorOp, TensorSpec, TensorStorage,
     ValueHeadOrder,
@@ -334,7 +333,7 @@ fn add_rope(device: &CudaDevice, op: &TensorOp, weights: &mut ProgramWeights) ->
 }
 
 pub fn run() -> Result<()> {
-    enable_default().map_err(|e| Error::invalid(e.to_string()))?;
+    CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     fusion::run(&device)?;
     projections(&device)?;

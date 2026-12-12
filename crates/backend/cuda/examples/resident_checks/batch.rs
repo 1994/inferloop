@@ -1,8 +1,8 @@
-use cutile::half::bf16;
 use infer_backend_cuda::device::CudaDevice;
 use infer_backend_cuda::resident::DeviceProgram;
 use infer_backend_cuda::resident::ProgramWeights;
 use infer_core::{Error, Result};
+use infer_cuda_kernels::runtime::bf16;
 use infer_ir::TensorOp;
 use infer_state::physical::PhysicalTensor;
 

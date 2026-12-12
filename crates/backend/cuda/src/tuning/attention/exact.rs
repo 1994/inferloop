@@ -6,6 +6,7 @@ use super::{
     reference::{self, Fixture},
 };
 use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::jit::JitOptions;
 use crate::tuning::preparation::driver_build;
 use crate::tuning::qualify::{Case, Qualification};
 use crate::tuning::resident_gemm::ResidentTuningSession;
@@ -14,7 +15,6 @@ use crate::tuning::search;
 use crate::tuning::shipped_table;
 use crate::tuning::table_path;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::jit::JitOptions;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},

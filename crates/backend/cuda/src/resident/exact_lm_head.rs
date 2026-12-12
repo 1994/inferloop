@@ -14,12 +14,12 @@ use super::buffers::buffer;
 use super::capture::error;
 use crate::device::CudaDevice;
 use crate::device::asynchronous::block_on;
+use crate::kernel_source::runtime::{Allocation, bf16};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     Buffer, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS, LmHeadExactScratch, LmHeadIndexBuffers,
     Recording,
 };
-use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{DataflowGraph, TensorOp};
 use std::sync::Arc;
 use std::time::Instant;

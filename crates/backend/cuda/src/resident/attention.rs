@@ -1,3 +1,3 @@
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub use infer_cuda_kernels::tile::attention::attention;
+#[cfg(feature = "cuda-tile")]
+pub use crate::kernel_source::tile::attention::attention;

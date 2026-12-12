@@ -5,13 +5,13 @@ use crate::constants::DEFAULT_TILE_COLUMNS;
 use crate::constants::DEFAULT_TILE_ROWS;
 use crate::constants::F32_BYTES;
 use crate::constants::GIB;
+use crate::kernel_source::runtime::bf16;
+use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::{Matrix, ProjectionWeight};
 use crate::nvfp4::to_bf16;
 use crate::{device::CudaDevice, strategy::LinearTiling};
 use infer_core::{Error, Fault, Result};
 use infer_cuda_kernels::contract::GROUPED_INT_TILE_ROWS;
-use infer_cuda_kernels::runtime::bf16;
-use infer_cuda_kernels::runtime::{f4e2m1fnx2, f8e4m3fn};
 use infer_ir::DType;
 use infer_ir::GROUPED_INT_SPAN;
 use infer_models::{

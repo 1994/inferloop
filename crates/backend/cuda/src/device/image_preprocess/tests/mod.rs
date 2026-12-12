@@ -1,6 +1,6 @@
 mod axis;
 mod capability;
 mod geometry;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-tile")]
 mod preprocess;
 mod tables;

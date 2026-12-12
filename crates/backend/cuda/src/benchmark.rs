@@ -1,13 +1,13 @@
 //! Reproducible paired measurements of the synchronous dense launch path.
+use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::Timing;
+use crate::kernel_source::runtime::bf16;
 use crate::mlp::Matrix;
 use crate::{
     device::{CudaDevice, device_error},
     strategy::{LinearStrategy, LinearTiling},
 };
 use infer_core::{Error, Result};
-use infer_cuda_kernels::runtime::Allocation;
-use infer_cuda_kernels::runtime::Timing;
-use infer_cuda_kernels::runtime::bf16;
 use serde::Serialize;
 use std::time::Duration;
 

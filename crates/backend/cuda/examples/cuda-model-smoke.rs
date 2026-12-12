@@ -1,5 +1,5 @@
 #[cfg(cuda_backend)]
-use cutile::jit_cache::enable_default;
+use infer_backend_cuda::device::CudaDevice;
 #[cfg(cuda_backend)]
 use std::error::Error;
 #[cfg(cuda_backend)]
@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     use model_smoke::{mtp::Mtp, options::Options};
     use std::time::Instant;
     let options = Options::parse();
-    enable_default()?;
+    CudaDevice::enable_kernel_cache()?;
     if options.dataset.is_some() {
         return model_smoke::suite::run(&options);
     }
