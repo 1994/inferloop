@@ -47,6 +47,7 @@ use infer_state::kv::{KvCacheConfig, KvPages, KvPrefix};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::iter::successors;
+use std::mem;
 
 /// Widest plain-decode rung; above it the full-width graph's batched state kernels win.
 const MAX_NARROW_DECODE_SLOTS: usize = 4;
@@ -1216,6 +1217,70 @@ impl SlotPool {
                 tracing::error!(target: "infer::executor", %error, slot, "slot pages not released");
             }
         }
+    }
+
+    /// The slots that currently hold a lease, lowest first.
+    pub(crate) fn busy_slots(&self) -> Vec<usize> {
+        (0..self.width())
+            .filter(|slot| !self.leases.free.contains(slot))
+            .collect()
+    }
+
+    /// Pack the leased slots into the lowest indices of a paged pool so the next verify step
+    /// replays a narrow rung. Returns the `(from, to)` moves; the caller remaps its leases and
+    /// the draft's per-lane rows. Paged pools move page ownership instead of copying KV.
+    pub(crate) fn compact(&mut self, device: &CudaDevice) -> Result<Vec<(usize, usize)>> {
+        self.wait_pending_commits(device)?;
+        if self.paging.is_none() {
+            return Ok(Vec::new());
+        }
+        let busy = self.busy_slots();
+        let mut mapping = Vec::new();
+        for (target, from) in busy.into_iter().enumerate() {
+            if from != target {
+                self.move_slot(from, target, device)?;
+                mapping.push((from, target));
+            }
+        }
+        Ok(mapping)
+    }
+
+    /// Move one leased slot to a free slot: transfer its paged KV ownership and block table,
+    /// copy its unpaged state, and seed the destination cursor. The source is released.
+    fn move_slot(&mut self, from: usize, to: usize, device: &CudaDevice) -> Result<()> {
+        if self.paging.is_none()
+            || from >= self.width()
+            || to >= self.width()
+            || from == to
+            || self.leases.free.contains(&to)
+            || self.leases.free.contains(&from)
+        {
+            return Err(Error::invalid("slot move arguments"));
+        }
+        self.wait_pending_commits(device)?;
+        let rows = self.cursors[from];
+        if rows == 0 {
+            self.release(from);
+            return Ok(());
+        }
+        if self.pending[to] != 0 || self.pending[from] != 0 {
+            return Err(Error::invalid("slot move with uncommitted verification"));
+        }
+        // Copy the unpaged state first: the export reads the source's pages, so ownership must
+        // not move before the copy starts.
+        let states = self.export_unpaged(from, rows, device)?;
+        let paging = self
+            .paging
+            .as_mut()
+            .ok_or_else(|| Error::invariant("slot move without paging"))?;
+        paging.owned[to] = mem::take(&mut paging.owned[from]);
+        paging.leases[to] = mem::take(&mut paging.leases[from]);
+        self.upload_table(to, device)?;
+        self.bind_attached(to, &states, rows, device)?;
+        self.cursors[from] = 0;
+        self.pending[from] = 0;
+        self.release(from);
+        Ok(())
     }
 
     /// Give a leased slot the KV blocks for `tokens` positions and point its table at them.
