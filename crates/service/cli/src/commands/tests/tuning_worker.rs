@@ -1,9 +1,10 @@
 use super::super::tuning_worker::*;
-use infer_core::Result;
+use infer_core::{Error, Fault, Result};
 use std::env::{current_exe, temp_dir, var_os};
 use std::error::Error as StdError;
 use std::ffi::{OsStr, OsString};
 use std::fs::{read_to_string, remove_dir_all, write};
+use std::io::{Write, stderr};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::exit;
 use std::process::{Command, Stdio, id};
@@ -43,10 +44,17 @@ fn parent_link_survives_wait() -> StdResult<(), Box<dyn StdError>> {
         if var_os(PROBE_ENV).as_deref() == Some(OsStr::new("fail")) {
             exit(7);
         }
+        if var_os(PROBE_ENV).as_deref() == Some(OsStr::new("report")) {
+            // Through the raw handle: the test harness captures `eprintln!`.
+            let mut stderr = stderr();
+            writeln!(stderr, "a worker log line")?;
+            writeln!(stderr, "{}", serde_json::to_string(&reported())?)?;
+            exit(1);
+        }
         sleep(PROBE_LIFETIME);
         return Ok(());
     }
-    run_worker(&mut probe_command()?)?;
+    run_worker(&mut probe_command()?).map_err(|failure| format!("{failure:?}"))?;
     Ok(())
 }
 
@@ -121,13 +129,44 @@ fn cache_probe_preserves_table_and_detects_unusable_parent() -> StdResult<(), Bo
 fn preparation_timeout_and_nonzero_exit_are_bounded_failures() -> StdResult<(), Box<dyn StdError>> {
     let mut blocked = probe_command()?;
     blocked.env(PROBE_ENV, "wait");
-    let error = run_worker_for(&mut blocked, Duration::from_millis(30))
-        .err()
-        .ok_or("preparation did not time out")?;
+    let Err(WorkerFailure::Contained(error)) =
+        run_worker_for(&mut blocked, Duration::from_millis(30))
+    else {
+        return Err("a timed-out preparation is contained".into());
+    };
     assert!(error.to_string().contains("timed out"));
     let mut failed = probe_command()?;
     failed.env(PROBE_ENV, "fail");
-    assert!(run_worker(&mut failed).is_err());
+    assert!(matches!(
+        run_worker(&mut failed),
+        Err(WorkerFailure::Contained(_))
+    ));
+    Ok(())
+}
+
+/// The failure a reporting probe writes, as a worker whose model lacks a tensor would.
+fn reported() -> Error {
+    Error::from_fault(Fault::TensorMissing {
+        tensor: "lm_head.weight".to_owned(),
+    })
+}
+
+#[test]
+fn a_reported_failure_reaches_the_parent_typed_and_fails_serving()
+-> StdResult<(), Box<dyn StdError>> {
+    let mut reporting = probe_command()?;
+    reporting.env(PROBE_ENV, "report");
+    let Err(WorkerFailure::Reported(error)) = run_worker(&mut reporting) else {
+        return Err("a typed worker failure is reported".into());
+    };
+    assert_eq!(error, reported());
+    assert!(fails_serving(&error));
+    let memory = Error::from_fault(Fault::DeviceOutOfMemory {
+        requested: None,
+        driver: "CUDA_ERROR_OUT_OF_MEMORY".to_owned(),
+    });
+    assert!(!fails_serving(&memory));
+    assert!(!fails_serving(&Error::invalid("unclassified")));
     Ok(())
 }
 

@@ -2,7 +2,7 @@
  "configurations": [
   {
    "backend": "cuda",
-   "crates": 338,
+   "crates": 340,
    "duplicates": {
     "base64": [
      "0.13.1",
@@ -96,7 +96,7 @@
      "2.0.21"
     ]
    },
-   "edges": 1115,
+   "edges": 1121,
    "features": [
     "cuda"
    ],
@@ -105,7 +105,7 @@
   },
   {
    "backend": "metal",
-   "crates": 318,
+   "crates": 320,
    "duplicates": {
     "base64": [
      "0.13.1",
@@ -162,12 +162,12 @@
      "3.0.10"
     ]
    },
-   "edges": 870,
+   "edges": 876,
    "features": [],
    "name": "macos-metal",
    "target": "aarch64-apple-darwin"
   }
  ],
- "lockfile_sha256": "d63a657d620acb9a1b27145378081eae3f7540e6bcfd4628982bc2c94f9ea21f",
+ "lockfile_sha256": "90713b218feabca4f9f835364a6b2f9d8ace551f606922863c2fd68ba6ac9a8c",
  "schema": 1
 }

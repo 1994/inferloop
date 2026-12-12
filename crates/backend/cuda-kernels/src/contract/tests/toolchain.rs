@@ -1,7 +1,7 @@
 use super::super::toolchain::{
     TILEIRAS_BIN, check_tileiras, check_tileiras_in, parse_cuda_dir_version,
 };
-use infer_core::ErrorCode;
+use infer_core::{ErrorCode, Fault};
 use std::env::{join_paths, temp_dir};
 use std::fs::{File, create_dir_all, metadata, remove_dir_all, set_permissions};
 #[cfg(unix)]
@@ -46,11 +46,13 @@ fn reports_discovered_candidate_when_missing_from_path() {
     let path_env = join_paths([&empty_dir]).unwrap();
     let err = check_tileiras_in(Some(&path_env), slice::from_ref(&candidate)).unwrap_err();
     assert_eq!(err.code, ErrorCode::Backend);
-    assert!(
-        err.message.contains(&candidate.display().to_string()),
-        "{err}"
+    assert_eq!(
+        err.fault(),
+        Some(&Fault::ToolMissing {
+            tool: TILEIRAS_BIN.to_owned(),
+            found_at: Some(candidate.display().to_string()),
+        })
     );
-    assert!(err.message.contains("export PATH="), "{err}");
 
     remove_dir_all(root).unwrap();
 }
@@ -59,8 +61,13 @@ fn reports_discovered_candidate_when_missing_from_path() {
 fn reports_install_instructions_when_missing_everywhere() {
     let err = check_tileiras_in(None, &[]).unwrap_err();
     assert_eq!(err.code, ErrorCode::Backend);
-    assert!(err.message.contains("tileiras"), "{err}");
-    assert!(err.message.contains("CUDA Toolkit 13.2+"), "{err}");
+    assert_eq!(
+        err.fault(),
+        Some(&Fault::ToolMissing {
+            tool: TILEIRAS_BIN.to_owned(),
+            found_at: None,
+        })
+    );
 
     if let Err(err) = check_tileiras() {
         assert_eq!(err.code, ErrorCode::Backend);

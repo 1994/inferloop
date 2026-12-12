@@ -15,7 +15,7 @@ use crate::device::pack_affine;
 use crate::kv_element::KvElement;
 use crate::shaders::SOURCES;
 use infer_core::digest::lower_hex;
-use infer_core::{Error, ErrorCode, Result, TensorId};
+use infer_core::{Error, ErrorCode, Result, TensorId, enter_step};
 use infer_ir::AffineFormat;
 use infer_ir::{DataflowGraph, ModelIr, TensorOp, TensorStorage};
 use infer_kernel_api::abi::{EXPERT_BANK_SLOT, StorageEncoding};
@@ -207,6 +207,7 @@ impl MetalBackend {
     /// # Errors
     /// Returns metadata, budget, shader, payload, or upload errors before publishing a backend.
     pub fn from_package(package: &mut ModelPackage, config: MetalConfig) -> Result<Self> {
+        let _model = enter_step("load the model on Metal");
         package.validate_weight_bindings()?;
         let model = package.imported.model.clone();
         let graph = package.graph.clone();
@@ -265,6 +266,7 @@ impl MetalBackend {
     /// Returns an unsupported error for an encoding Metal has no kernel for (FP8, NVFP4), and
     /// metadata, budget, shader, payload or upload errors before publishing a backend.
     pub fn from_quantized(package: &mut QuantizedPackage, config: MetalConfig) -> Result<Self> {
+        let _model = enter_step("load the model on Metal");
         let model = package.imported.model.clone();
         let graph = package.graph.clone();
         let gpu = autoreleasepool(MetalDevice::open)?;
@@ -310,6 +312,7 @@ impl MetalBackend {
             })
             .collect();
         for (id, slot, weight, encoding) in weights {
+            let _weight = enter_step(format_args!("bind weight {slot}"));
             let data = weight.data();
             let (buffer, encoding, res_bytes, dtype) =
                 if let Some(&offset) = grouped_norm_offsets.get(&id) {

@@ -12,8 +12,6 @@ mod json;
 pub use json::write_json;
 pub use json::{print, read_json};
 mod logging;
-#[cfg(cuda_backend)]
-pub use logging::human_bytes;
 pub use logging::{flush as flush_logs, init as init_logging};
 #[cfg(native_backend)]
 mod fixtures;

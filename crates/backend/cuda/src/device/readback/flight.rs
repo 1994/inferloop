@@ -203,7 +203,11 @@ impl Readbacks<f32> {
                 let buffer = buffer
                     .as_ref()
                     .ok_or_else(|| Error::invariant("token pinned buffer"))?;
-                Ok(buffer.lock().map_err(device_error)?.as_slice().to_vec())
+                Ok(buffer
+                    .lock()
+                    .map_err(|poisoned| device_error(poisoned.to_string()))?
+                    .as_slice()
+                    .to_vec())
             })
             .collect::<Result<_>>()?;
         self.flight

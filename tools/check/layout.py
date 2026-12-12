@@ -32,6 +32,7 @@ BACKEND_FORBIDDEN = {
     "infer-observe",
     "infer-quality",
     "infer-diagnose",
+    "infer-explain",
     *SERVICE,
     *SERVICE_SPI,
 }

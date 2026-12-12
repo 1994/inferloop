@@ -5,7 +5,7 @@ use crate::storage::source::TensorFiles;
 use crate::storage::source::load_tensor_files;
 use crate::{HostTensor, ModelRegistry, PackageSource, TensorDtype, TensorFile, default_registry};
 use infer_core::digest::lower_hex;
-use infer_core::{Error, ErrorCode, ModelId, Result};
+use infer_core::{Error, ErrorCode, Fault, ModelId, Result};
 use infer_ir::{DataflowGraph, TensorStorage};
 use infer_spi::{ImportedModel, ModelProvider};
 use serde::{Deserialize, Serialize};
@@ -234,7 +234,11 @@ fn bind_weights(
         .iter()
         .copied()
         .find(|prefix| tensor_map.contains_key(&format!("{prefix}{anchor}")))
-        .ok_or_else(|| Error::invalid(format!("missing {anchor} tensor")))?;
+        .ok_or_else(|| {
+            Error::from_fault(Fault::TensorMissing {
+                tensor: anchor.to_string(),
+            })
+        })?;
     let mut bindings = Vec::new();
     let mut used = BTreeSet::new();
     let mut host_bytes = 0u64;

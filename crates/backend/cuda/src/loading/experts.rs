@@ -7,7 +7,7 @@ use crate::constants::{F32_BYTES, FP8_BLOCK_COLUMNS, GIB};
 use crate::device::CudaDevice;
 use crate::mlp::{Matrix, ProjectionWeight};
 use crate::resident::moe::{ExpertBank, ExpertStorage};
-use infer_core::{Error, ErrorCode, Result, TensorId};
+use infer_core::{Error, Fault, Result, TensorId};
 use infer_cuda_kernels::runtime::{Allocation, bf16, f8e4m3fn};
 use infer_ir::{GroupedIntFormat, TensorOp, TensorStorage};
 use infer_models::{DeviceWeight, QuantizedPackage, TensorDtype, WeightEncoding, WeightSource};
@@ -46,8 +46,7 @@ pub(super) fn load(
         specs.len(),
         total_bytes,
     );
-    let banks = load_specs(device, package, stager, &specs, &mut progress)
-        .map_err(|e| progress.fail(&e))?;
+    let banks = load_specs(device, package, stager, &specs, &mut progress)?;
     progress.finish();
     Ok((banks, bank_ids))
 }
@@ -400,10 +399,11 @@ fn admit(device: &CudaDevice, encoding: WeightEncoding, rows: usize, columns: us
         .0
         .saturating_sub(device.profile()?.device_headroom_bytes());
     if bytes as u64 > available {
-        return Err(Error::new(
-            ErrorCode::Capacity,
-            format!("expert bank needs {bytes} bytes, available {available} after device headroom"),
-        ));
+        return Err(Error::from_fault(Fault::DeviceMemoryShort {
+            what: "the expert bank".to_owned(),
+            needed: bytes as u64,
+            available,
+        }));
     }
     Ok(())
 }

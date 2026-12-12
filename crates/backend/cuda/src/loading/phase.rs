@@ -1,12 +1,13 @@
 //! Load-phase logging and error attribution.
 //!
 //! A checkpoint load can take minutes, so every phase reports when it starts and how long it
-//! took, and names itself in any error it returns. That is what makes a bare driver failure
-//! actionable: `out of memory` alone does not say whether the weights, the KV scales or the
-//! vision tower ran out. Phase progress below the phase name (individual weights) is emitted at
+//! took, and is a step for its whole duration: any error created inside names the phase without
+//! the code in it doing anything. That is what makes a bare driver failure actionable: `out of
+//! memory` alone does not say whether the weights, the KV scales or the vision tower ran out. Phase progress below the phase name (individual weights) is emitted at
 //! `debug`, so a caller chooses how much detail it wants.
-use infer_core::Error;
+use infer_core::enter_step;
 use std::time::{Duration, Instant};
+use tracing::span::EnteredSpan;
 
 /// Minimum wall-clock interval between periodic `info` progress logs inside a large upload phase.
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(5);
@@ -22,6 +23,7 @@ pub(super) struct Phase {
     name: &'static str,
     description: String,
     started: Instant,
+    _step: EnteredSpan,
 }
 
 impl Phase {
@@ -32,6 +34,7 @@ impl Phase {
         tracing::info!(target: "infer::load", phase = name, "{description}");
         Self {
             name,
+            _step: enter_step(&description),
             description,
             started: Instant::now(),
         }
@@ -47,19 +50,6 @@ impl Phase {
             self.description
         );
     }
-
-    /// Name this phase in a failure, so the error says which step ran out of room or failed.
-    pub(super) fn fail(&self, error: &Error) -> Error {
-        Error::new(
-            error.code,
-            format!(
-                "{} failed after {:.1}s: {}",
-                self.description,
-                self.started.elapsed().as_secs_f64(),
-                error.message
-            ),
-        )
-    }
 }
 
 /// Time-throttled progress tracker for multi-GiB weight and table upload phases.
@@ -72,6 +62,7 @@ pub(super) struct LoadProgress {
     uploaded_bytes: u64,
     started: Instant,
     last_report: Instant,
+    _step: EnteredSpan,
 }
 
 impl LoadProgress {
@@ -91,6 +82,7 @@ impl LoadProgress {
             total_mib = bytes_to_mib(total_bytes),
             "{description}"
         );
+        let step = enter_step(&description);
         Self {
             name,
             description,
@@ -100,6 +92,7 @@ impl LoadProgress {
             uploaded_bytes: 0,
             started: now,
             last_report: now,
+            _step: step,
         }
     }
 
@@ -137,19 +130,6 @@ impl LoadProgress {
             "{} finished",
             self.description
         );
-    }
-
-    /// Name this phase and elapsed time in a failure.
-    pub(super) fn fail(&self, error: &Error) -> Error {
-        Error::new(
-            error.code,
-            format!(
-                "{} failed after {:.1}s: {}",
-                self.description,
-                self.started.elapsed().as_secs_f64(),
-                error.message
-            ),
-        )
     }
 
     fn maybe_report(&mut self) {

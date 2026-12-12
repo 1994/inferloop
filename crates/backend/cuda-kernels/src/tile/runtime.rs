@@ -4,7 +4,7 @@
 //! inference hot path, and here it compiles to exactly the cuTile future it wraps.
 use crate::contract::buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
 use crate::contract::recording::{Foreign, Recording};
-use crate::tile::backend_error;
+use crate::tile::{allocation_error, backend_error};
 use cuda_core::DTypeId;
 use cuda_core::sys::{
     CUdeviceptr, cuMemsetD8Async, cuStreamQuery, cudaError_enum_CUDA_ERROR_NOT_READY,
@@ -395,7 +395,7 @@ impl Device {
     pub fn zeros<T: DType>(&self, len: usize) -> Result<Allocation<T>> {
         let tensor = api::zeros::<T>(&[len])
             .sync_on(&self.stream)
-            .map_err(backend_error)?;
+            .map_err(|error| allocation_error(error, len.saturating_mul(size_of::<T>())))?;
         Allocation::adopt(Arc::new(tensor))
     }
 
@@ -403,9 +403,10 @@ impl Device {
     /// # Errors
     /// Reports a failed allocation or transfer.
     pub fn upload<T: DType>(&self, values: Vec<T>) -> Result<Allocation<T>> {
+        let bytes = values.len().saturating_mul(size_of::<T>());
         let tensor = api::copy_host_vec_to_device(&Arc::new(values))
             .sync_on(&self.stream)
-            .map_err(backend_error)?;
+            .map_err(|error| allocation_error(error, bytes))?;
         Allocation::adopt(Arc::new(tensor))
     }
 
@@ -474,7 +475,7 @@ impl Device {
     pub async fn run<O: DeviceOp<Output = ()>>(&self, launch: Launch<O>) -> Result<()> {
         DeviceFuture::scheduled(launch.0, ExecutionContext::new(Arc::clone(&self.stream)))
             .await
-            .map_err(|error| Error::new(ErrorCode::Backend, error.to_string()))
+            .map_err(backend_error)
     }
 
     /// Enqueue a replay of `graph` and return without waiting. Work enqueued later on this stream

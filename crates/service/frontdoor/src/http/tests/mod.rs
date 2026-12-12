@@ -1,3 +1,4 @@
+mod error;
 mod logging;
 
 use axum::body::Body;

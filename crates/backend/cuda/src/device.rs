@@ -18,6 +18,7 @@ use infer_cuda_kernels::runtime::{Allocation, DType, Device as Runtime, Element,
 use infer_cuda_kernels::runtime::{Attribute, driver_version};
 use infer_ir::HardwareKernelMatrix;
 use serde::Serialize;
+use std::any::Any;
 use std::fmt::Display;
 use std::sync::{Arc, OnceLock};
 
@@ -182,8 +183,14 @@ pub struct CudaDevice {
     ordinal: usize,
 }
 
-pub(crate) fn device_error(error: impl Display) -> InferError {
-    InferError::new(ErrorCode::Backend, error.to_string())
+/// Convert a failure into the engine error; an engine error passes through with its fault and
+/// steps instead of being flattened into a backend message.
+pub(crate) fn device_error<E: Display + 'static>(error: E) -> InferError {
+    let any: &dyn Any = &error;
+    any.downcast_ref::<InferError>().map_or_else(
+        || InferError::new(ErrorCode::Backend, error.to_string()),
+        Clone::clone,
+    )
 }
 
 impl CudaDevice {

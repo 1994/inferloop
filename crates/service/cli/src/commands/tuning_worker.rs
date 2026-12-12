@@ -13,11 +13,12 @@ use std::ffi::{OsStr, OsString};
 #[cfg(cuda_backend)]
 use std::fs::metadata;
 use std::fs::{OpenOptions, create_dir_all, remove_file};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio, abort, id};
-use std::thread::{Builder, sleep};
+use std::process::{ChildStderr, Command, Stdio, abort, id};
+use std::result::Result as StdResult;
+use std::thread::{Builder, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
 pub(super) const WORKER_ENV: &str = "INFER_INTERNAL_CUDA_TUNING_WORKER";
@@ -64,7 +65,7 @@ pub(super) fn prepare(mut selection: Selection) -> Result<(Selection, Option<Lau
         tracing::info!(target: "infer::tuning", width, "reusing completed CUDA tuning preparation");
         return Ok((selection, None));
     }
-    run_preparation(selection.device);
+    run_preparation(selection.device)?;
     // The serving process still validates cached choices against its own live weights.
     selection.autotune = false;
     selection.tuned_pool_width =
@@ -85,9 +86,13 @@ pub(super) const fn pool_bound(width: usize) -> Option<usize> {
     }
 }
 
-/// Fill the tuning cache in a child; failure leaves the server its validated cache or defaults.
+/// Fill the tuning cache in a child. A crash or timeout leaves the server its validated cache or
+/// defaults; a classified failure the server would meet too (a missing tensor, a tool, a host
+/// limit) fails here once instead of loading the model a second time.
+/// # Errors
+/// Returns the worker's reported error when its fault is not one more device memory could fix.
 #[cfg(cuda_backend)]
-fn run_preparation(device: usize) {
+fn run_preparation(device: usize) -> Result<()> {
     tracing::info!(
         target: "infer::tuning",
         "preparing CUDA tuning cache in an isolated process (first run measures kernels; subsequent starts reuse the cache)"
@@ -96,9 +101,15 @@ fn run_preparation(device: usize) {
     // Measured here, as before a reuse, so the stamp compares readings of one process state.
     let launch = allocatable_bytes(device)
         .map(|free_bytes| Launch { free_bytes })
-        .ok_or_else(|| Error::new(ErrorCode::Backend, "CUDA device memory unavailable"));
+        .ok_or_else(|| {
+            WorkerFailure::Contained(Error::new(
+                ErrorCode::Backend,
+                "CUDA device memory unavailable",
+            ))
+        });
     let prepared = launch.and_then(|launch| {
-        let executable = current_exe().map_err(|error| io_error(&error))?;
+        let executable =
+            current_exe().map_err(|error| WorkerFailure::Contained(io_error(&error)))?;
         let mut command = Command::new(executable);
         command
             .args(args_os().skip(1))
@@ -106,23 +117,41 @@ fn run_preparation(device: usize) {
         run_worker(&mut command)
     });
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match prepared {
+    let error = match prepared {
         Ok(()) => {
             tracing::info!(
                 target: "infer::tuning",
                 elapsed_ms,
                 "CUDA tuning preparation finished"
             );
+            return Ok(());
         }
-        Err(error) => {
-            tracing::warn!(
-                target: "infer::tuning",
-                %error,
-                elapsed_ms,
-                "CUDA preparation failed; serving retains validated cache or conservative defaults"
-            );
+        Err(WorkerFailure::Reported(error)) if fails_serving(&error) => {
+            return Err(error.with_context("prepare CUDA tuning in an isolated process"));
         }
-    }
+        Err(WorkerFailure::Reported(error) | WorkerFailure::Contained(error)) => error,
+    };
+    tracing::warn!(
+        target: "infer::tuning",
+        %error,
+        elapsed_ms,
+        "CUDA tuning preparation did not finish; serving continues with the validated cache or conservative defaults"
+    );
+    Ok(())
+}
+
+/// Whether a worker's reported failure would recur in the server: a classified fault that more
+/// device memory cannot fix. Memory faults may be the worker's measurements alone, and an
+/// unclassified error may be too, so those keep the fallback.
+#[cfg(any(cuda_backend, test))]
+pub(super) fn fails_serving(error: &Error) -> bool {
+    error.fault().is_some_and(|fault| !fault.is_device_memory())
+}
+
+/// Whether this process is a preparation worker, whose failures its parent reports.
+#[cfg(cuda_backend)]
+pub(super) fn is_worker() -> bool {
+    var_os(WORKER_ENV).is_some()
 }
 
 /// Serving options that never reach the device: changing one must not discard a preparation.
@@ -226,23 +255,39 @@ pub(super) fn writable_cache(path: &Path) -> bool {
     remove_file(probe).is_ok()
 }
 
+/// Why a preparation worker did not finish.
+#[derive(Debug)]
+pub(super) enum WorkerFailure {
+    /// The worker failed with the typed error it reported on its last stderr line.
+    Reported(Error),
+    /// The worker crashed, timed out or could not start: isolation contained the failure.
+    Contained(Error),
+}
+
 /// The pipe stays open through wait; closing it cancels an orphaned preparation group.
-pub(super) fn run_worker(command: &mut Command) -> Result<()> {
+pub(super) fn run_worker(command: &mut Command) -> StdResult<(), WorkerFailure> {
     run_worker_for(command, PREPARATION_TIMEOUT)
 }
 
-pub(super) fn run_worker_for(command: &mut Command, timeout: Duration) -> Result<()> {
+pub(super) fn run_worker_for(
+    command: &mut Command,
+    timeout: Duration,
+) -> StdResult<(), WorkerFailure> {
     let mut child = command
         .process_group(0)
         .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| io_error(&error))?;
-    let Some(keepalive) = child.stdin.take() else {
+        .map_err(|error| WorkerFailure::Contained(io_error(&error)))?;
+    let (Some(keepalive), Some(stderr)) = (child.stdin.take(), child.stderr.take()) else {
         kill_group(child.id());
         let _ = child.kill();
         let _ = child.wait();
-        return Err(Error::invariant("CUDA preparation parent pipe missing"));
+        return Err(WorkerFailure::Contained(Error::invariant(
+            "CUDA preparation pipes missing",
+        )));
     };
+    let relay = relay_stderr(stderr);
     let started = Instant::now();
     let result = loop {
         match child.try_wait() {
@@ -269,7 +314,35 @@ pub(super) fn run_worker_for(command: &mut Command, timeout: Duration) -> Result
         let _ = child.wait();
     }
     drop(keepalive);
-    result
+    // The group is gone, so every writer of the pipe has closed it and the relay ends.
+    let reported = relay.ok().and_then(|relay| relay.join().ok()).flatten();
+    result.map_err(|contained| {
+        reported.map_or(WorkerFailure::Contained(contained), WorkerFailure::Reported)
+    })
+}
+
+/// Forward a worker's stderr line by line, keeping back the typed error it reports so the
+/// parent renders that failure once instead of echoing it.
+fn relay_stderr(stderr: ChildStderr) -> Result<JoinHandle<Option<Error>>> {
+    Builder::new()
+        .name("cuda-tuning-stderr".into())
+        .spawn(move || {
+            let mut reported = None;
+            let mut forward = io::stderr();
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                match serde_json::from_str::<Error>(&line) {
+                    Ok(error) => reported = Some(error),
+                    Err(_) => {
+                        let _ = writeln!(forward, "{line}");
+                    }
+                }
+            }
+            reported
+        })
+        .map_err(|error| io_error(&error))
 }
 
 /// The child owns its process group, including any JIT compiler subprocesses. Returns whether

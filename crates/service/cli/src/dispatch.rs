@@ -5,14 +5,18 @@ use crate::support::flush_logs;
 use crate::support::init_logging;
 use crate::{arguments::Cli, arguments::Command, backend, commands, support::print};
 use clap::Parser;
-use infer_core::Result;
+use infer_core::{Error, Result};
+use infer_explain::explain;
 use std::env::consts::ARCH;
 use std::env::consts::OS;
-use std::io;
+use std::io::{self, Write};
+use std::panic::{set_hook, take_hook};
 use std::process::exit;
+use std::thread::current;
 
 pub fn run() {
     init_logging();
+    report_main_thread_panics();
     let cli = Cli::parse();
     let selection = backend::Selection {
         kind: cli.backend,
@@ -42,11 +46,45 @@ pub fn run() {
         cli.into_command().unwrap_or_else(|error| error.exit()),
         selection,
     ) {
-        let _ = serde_json::to_writer(io::stderr().lock(), &error);
-        eprintln!();
+        report_failure(&error);
         flush_logs();
         exit(1);
     }
+}
+
+/// Route a main-thread panic through the same failure exit as an error, after the default
+/// message. Worker threads may catch and survive their panics, so only the main thread, whose
+/// panic ends the process, reports one.
+fn report_main_thread_panics() {
+    let default = take_hook();
+    set_hook(Box::new(move |info| {
+        default(info);
+        if current().name() != Some("main") {
+            return;
+        }
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-text payload");
+        let location = info
+            .location()
+            .map_or_else(String::new, |at| format!(" at {}:{}", at.file(), at.line()));
+        report_failure(&Error::invariant(format!("panic{location}: {payload}")));
+    }));
+}
+
+/// The process's one failure exit: a report a person can act on, then the error as one JSON line
+/// that scripts read as the last line of stderr. A preparation worker writes only the JSON line;
+/// its parent renders the report.
+fn report_failure(error: &Error) {
+    let mut stderr = io::stderr().lock();
+    if !commands::reports_to_parent() {
+        let _ = write!(stderr, "{}", explain(error));
+    }
+    let _ = serde_json::to_writer(&mut stderr, error);
+    let _ = writeln!(stderr);
 }
 
 // Host-only builds route the selection into subcommands that take it by value but never
@@ -61,9 +99,9 @@ pub fn run() {
 pub fn execute(command: Command, backend_choice: backend::Selection) -> Result<()> {
     match command {
         #[cfg(not(native_backend))]
-        Command::Run(options) if options.package.is_none() => Err(infer_core::Error::invalid(
-            "a device backend requires --package",
-        )),
+        Command::Run(options) if options.package.is_none() => {
+            Err(Error::invalid("a device backend requires --package"))
+        }
         #[cfg(native_backend)]
         Command::Serve(options) => commands::serve(options, backend_choice),
         #[cfg(native_backend)]
@@ -91,7 +129,7 @@ pub fn execute(command: Command, backend_choice: backend::Selection) -> Result<(
             backend_choice,
         ),
         #[cfg(not(native_backend))]
-        _ => Err(infer_core::Error::unsupported(match backend_choice.kind {
+        _ => Err(Error::unsupported(match backend_choice.kind {
             backend::BackendChoice::Cuda => {
                 "CUDA execution requires Linux and a build with --features cuda"
             }

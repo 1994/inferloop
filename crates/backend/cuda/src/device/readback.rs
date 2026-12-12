@@ -137,8 +137,10 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
                     return Ok(Vec::new());
                 };
                 let (buffer, start) = self.destination(index, offset)?;
-                let result = buffer.lock().map_err(device_error)?.as_slice()
-                    [start..start + source.len]
+                let result = buffer
+                    .lock()
+                    .map_err(|poisoned| device_error(poisoned.to_string()))?
+                    .as_slice()[start..start + source.len]
                     .to_vec();
                 offset += source.len;
                 Ok(result)
@@ -163,7 +165,10 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
         sources: &[Option<ReadbackSource<T>>],
     ) -> Result<usize> {
         if let Some(arena) = &self.arena {
-            let capacity = arena.lock().map_err(device_error)?.num_bytes();
+            let capacity = arena
+                .lock()
+                .map_err(|poisoned| device_error(poisoned.to_string()))?
+                .num_bytes();
             let requested = sources.iter().flatten().try_fold(0usize, |sum, source| {
                 sum.checked_add(source_bytes(device, source)?)
                     .ok_or_else(|| Error::invalid("pinned size overflow"))
@@ -186,7 +191,7 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
                     buffer
                         .lock()
                         .map(|buffer| buffer.num_bytes())
-                        .map_err(device_error)
+                        .map_err(|poisoned| device_error(poisoned.to_string()))
                 })
                 .transpose()?
                 .unwrap_or(0);
@@ -225,7 +230,11 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
                 continue;
             };
             if let Some(buffer) = slot
-                && buffer.lock().map_err(device_error)?.len() >= source.len
+                && buffer
+                    .lock()
+                    .map_err(|poisoned| device_error(poisoned.to_string()))?
+                    .len()
+                    >= source.len
             {
                 continue;
             }

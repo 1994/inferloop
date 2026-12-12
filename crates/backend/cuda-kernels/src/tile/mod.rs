@@ -6,12 +6,13 @@ use crate::contract::buffer::Buffer;
 use crate::contract::recording::Recording;
 use attention::TileAttention;
 use block_residual::TileBlockResidual;
-use cuda_core::DType;
+use cuda_core::{DType, DriverError, sys};
+use cutile::cuda_async::error::DeviceError;
 pub use cutile::prelude::Scope;
 use cutile::prelude::Tensor;
 use encoder::TileEncoder;
 use hyper_connection::TileHyperConnection;
-use infer_core::{Error, ErrorCode, Result};
+use infer_core::{Error, ErrorCode, Fault, Result};
 use mlp::TileMlp;
 use moe::TileMoe;
 use norm::TileNorm;
@@ -22,6 +23,7 @@ use rope::TileRope;
 use sampling::TileSampling;
 use speculation::TileDraft;
 use state::TileState;
+use std::any::Any;
 use std::fmt::Display;
 use vision::TileVision;
 
@@ -96,8 +98,44 @@ fn capture_scope<'a>(recording: &Recording<'a>) -> Result<&'a Scope> {
         .ok_or_else(|| Error::unsupported("cuTile launches record through a scope"))
 }
 
-fn backend_error(error: impl Display) -> Error {
+/// Convert a cuTile or driver failure into the engine error at the one place they cross.
+///
+/// An engine error passes through unchanged, keeping its fault and steps. A driver
+/// out-of-memory result becomes [`Fault::DeviceOutOfMemory`], so callers decide on retries from
+/// the fault rather than from driver text; everything else is a backend error.
+fn backend_error<E: Display + 'static>(error: E) -> Error {
+    let any: &dyn Any = &error;
+    if let Some(error) = any.downcast_ref::<Error>() {
+        return error.clone();
+    }
+    let driver = any.downcast_ref::<DriverError>().copied().or_else(|| {
+        match any.downcast_ref::<DeviceError>() {
+            Some(DeviceError::Driver(driver)) => Some(*driver),
+            _ => None,
+        }
+    });
+    if driver.is_some_and(|driver| driver.0 == sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY) {
+        return Error::from_fault(Fault::DeviceOutOfMemory {
+            requested: None,
+            driver: error.to_string(),
+        });
+    }
     Error::new(ErrorCode::Backend, error.to_string())
+}
+
+/// [`backend_error`] for an allocation of `bytes`, naming the size when the device is out of
+/// memory.
+fn allocation_error<E: Display + 'static>(error: E, bytes: usize) -> Error {
+    let error = backend_error(error);
+    match error.fault() {
+        Some(Fault::DeviceOutOfMemory { driver, .. }) => {
+            Error::from_fault(Fault::DeviceOutOfMemory {
+                requested: u64::try_from(bytes).ok(),
+                driver: driver.clone(),
+            })
+        }
+        _ => error,
+    }
 }
 
 #[cfg(test)]

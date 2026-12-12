@@ -21,6 +21,21 @@ pub use options::{
 #[cfg(any(all(test, unix), cuda_backend))]
 mod tuning_worker;
 
+/// Whether this process is a CUDA preparation worker, whose failures its parent reports: the
+/// worker then writes only the machine-readable error line.
+#[cfg(cuda_backend)]
+#[must_use]
+pub fn reports_to_parent() -> bool {
+    tuning_worker::is_worker()
+}
+
+/// Whether this process is a CUDA preparation worker; without CUDA it never is.
+#[cfg(not(cuda_backend))]
+#[must_use]
+pub const fn reports_to_parent() -> bool {
+    false
+}
+
 #[cfg(native_backend)]
 mod server;
 

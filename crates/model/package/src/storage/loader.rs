@@ -4,7 +4,7 @@ use crate::constants::F32_BYTES_U64;
 use crate::storage::safetensors::convert_float_bytes;
 use crate::{ModelPackage, TensorDtype, WeightBinding};
 use infer_core::digest::lower_hex;
-use infer_core::{Error, ErrorCode, Result};
+use infer_core::{Error, ErrorCode, Result, enter_step};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -164,6 +164,7 @@ pub fn load_weights<T: WeightTarget>(
     let mut digest = Sha256::new();
     let mut tensors = BTreeMap::new();
     for (binding, spec) in package.manifest.bindings.iter().zip(&plan.tensors) {
+        let _weight = enter_step(format_args!("bind weight {}", binding.source));
         digest.update(serde_json::to_vec(spec).map_err(|e| Error::invalid(e.to_string()))?);
         let mut tensor = target.allocate(spec)?;
         let file = package

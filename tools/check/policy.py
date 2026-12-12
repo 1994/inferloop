@@ -526,6 +526,36 @@ def check_production_unwraps(root=ROOT):
     print("Production: no unwrap outside test sources")
 
 
+# Reading an error's text to decide what to do: a decision belongs on the typed `Fault`.
+ERROR_TEXT_DECISION = re.compile(
+    r"\.message\s*\.\s*(?:contains|starts_with|ends_with|find)\s*\("
+    r"|\b(?:error|err|e)\.to_string\(\)\s*\.\s*(?:contains|starts_with|ends_with)\s*\("
+)
+
+
+def check_error_text_decisions(root=ROOT):
+    """Production code decides on failures from their `Fault`, never from their message.
+
+    Matching on message text is how a host staging limit was once retried as a device-memory
+    shortage: the words matched, the meaning did not. Classify the failure where it happens (a
+    `Fault` variant) and match on that; tests may still assert on text.
+    """
+    paths = [path for name in PRODUCTION_ROOTS for path in (root / name).rglob("*.rs")]
+    for path in sorted(paths):
+        if not path.is_file() or is_test_source(path, root):
+            continue
+        lines = magic_masked_lines(path.read_text().splitlines())
+        for lineno, line in enumerate(lines, 1):
+            code = line.split("//", 1)[0]
+            if ERROR_TEXT_DECISION.search(code):
+                location = path.relative_to(root)
+                raise SystemExit(
+                    f"{location}:{lineno}: decide on the error's `Fault`, not its text: "
+                    f"`{line.strip()[:80]}`"
+                )
+    print("Errors: no decision reads an error message")
+
+
 EMBEDDED_PATH = re.compile(
     r"(?<![\w:$])((?:(?:crate|super|self|[a-z_][a-z0-9_]*)::){2,})([A-Za-z_]\w*)"
 )
@@ -635,6 +665,7 @@ if __name__ == "__main__":
     check_strategy_neutrality()
     check_algorithm_neutrality()
     check_production_unwraps()
+    check_error_text_decisions()
     check_embedded_paths()
     check_typed_api_json()
     check_production_dependencies()

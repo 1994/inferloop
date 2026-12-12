@@ -38,7 +38,7 @@ P0 优先消除正确性和测量阻塞；P1 交付工程、服务与公共协�
 | P2 · MT | [Metal 追赶与 backend 填空化](engineering/metal.md) | M0 可立即启动；G0–G2 先建平台层（ABI、`Device`、通用执行器、一致性套件），M1 kernel 可与之并行 | 新 backend 只需实现设备原语与 ABI kernel；Metal 单流接近带宽下限，批处理、MoE、半精度与 GGUF 量化按 G/M 项逐项验收 | 方案；M0 进行中 |
 | P1 · MI | [降低新模型接入成本](engineering/model-integration.md) | MI1 可立即启动；MI3 与 MT 的 G6 是同一项 | 新模型的主要工作落在 `model/`；每个算子在各后端的覆盖状态由门禁给出；CUDA 匹配器迁入 compiler 融合 pass 后 TPOT 不回退 | 方案（2026-12-07）；Qwen4 接入盘点与 Metal 覆盖矩阵见第 2–3 节 |
 | P1 · AR | [架构 review：性能问题背后的平台层缺口](engineering/architecture-review.md) | 可立即启动；AR4 先于 LB 的 L4 | 能力声明矩阵进 CI；融合 pass 让 Inkling Metal dispatch 降 40% 以上且 CUDA 不回退；一个算子只有一份描述；块格式解码一份共用 | 方案（2026-12-09） |
-| P1 · HE | [面向人的错误报告](engineering/human-errors.md) | H0 已随 staging 修复提交；H1 可立即启动 | 进程失败时 stderr 末尾有人能读懂的报告（对象、数值、原因、下一步），文案集中在 `infer-explain` 穷尽维护；确定性加载失败不再被调优子进程吞掉重试 | 方案待评审（2026-12-11） |
+| P1 · HE | [面向人的错误报告](engineering/human-errors.md) | H0 #441；H1–H4 #443 | 进程失败时 stderr 末尾有人能读懂的报告（对象、数值、原因、下一步），文案集中在 `infer-explain` 穷尽维护；确定性加载失败不再被调优子进程吞掉重试 | 实现中：#443 一次完成 H1–H4 |
 | P2 · LB | [低比特 GGUF 编码](engineering/low-bit-gguf.md) | 可立即启动；L3 需要 Mac，L4 需要 CUDA 设备 | IQ1/IQ2/IQ3、Q2_0、MXFP4、NVFP4 与每专家输出 scale 各有一份平台定义；Inkling-2-Mini UD-Q2_K_XL 在 16 GB Mac 上运行 | L1–L3 已完成（#395、#398）；Metal 优化 #400/#402/#404：Inkling Q2 TPOT 66 → 约 51 ms（llama.cpp 54 ms）；L4 未开始 |
 | P1 · OM | [Omni 模型与全双工语音接口](serving/omni.md) | OM0、OM1 可立即启动；OM3 起需要 Pipeline IR；验证用 Qwen3-Omni-30B-A3B（NVFP4 运行、tiny-random 对照） | 阶段流水线进入 IR 且单阶段路径不回退；独立的 omni 全双工会话接口 `/v1/omni/sessions`（VAD、打断、截断）可用；首包延迟、RTF、实时会话并发有同机证据 | 方案（2026-12-10） |
 

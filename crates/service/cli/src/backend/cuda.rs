@@ -8,14 +8,14 @@ use infer_backend_cuda::{
     executor::CudaBackend,
     loading::{LoadOptions, LoadedModel},
 };
-use infer_core::{Error, ErrorCode, ModelId, Result};
+use infer_core::{Error, ErrorCode, Fault, ModelId, Result};
 use infer_ir::{BackboneKind, DType};
 use infer_models::{QuantizedPackage, TensorDtype, WeightEncoding};
 use std::path::Path;
 
 use super::defaults;
 use super::speculation;
-use crate::support::human_bytes;
+use infer_explain::human_bytes;
 use std::time::Instant;
 
 /// Divisor extracting the major CUDA driver API version from `cuDriverGetVersion`.
@@ -28,7 +28,7 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
     let result = load_once(path, memory_bytes, selection, &mut automatic_fast);
     if automatic_fast
         && let Err(error) = &result
-        && (error.code == ErrorCode::Capacity || out_of_memory(&error.message))
+        && may_be_device_shortage(error)
     {
         tracing::warn!(target: "infer::load", %error,
             "automatic execution profile did not fit; retrying canonical attention without MTP");
@@ -93,14 +93,11 @@ fn load_once(
         .saturating_sub(loaded.device().allocatable_memory_bytes()?)
         .saturating_add(loaded.shared_scratch_bytes()?);
     let Some(state_budget) = limit.checked_sub(used).filter(|bytes| *bytes > 0) else {
-        let error = Error::new(
-            ErrorCode::Capacity,
-            format!(
-                "weights used {} of the {} budget, leaving no room for request state",
-                human_bytes(used),
-                human_bytes(limit)
-            ),
-        );
+        let error = Error::from_fault(Fault::DeviceMemoryShort {
+            what: "the weights plus room for request state".to_owned(),
+            needed: used,
+            available: limit,
+        });
         return Err(load_failure(&error, budget, selection));
     };
     let device_states = if loaded.is_encoder() {
@@ -208,10 +205,14 @@ fn build_load_options(
 /// driver's generic "invalid device ordinal".
 fn open_device(ordinal: usize) -> Result<CudaDevice> {
     CudaDevice::new(ordinal).map_err(|error| {
-        Error::new(
-            error.code,
-            format!("CUDA device {ordinal} is not available: {}", error.message),
-        )
+        if error.fault().is_some() {
+            error.with_context(format!("open CUDA device {ordinal}"))
+        } else {
+            Error::from_fault(Fault::DeviceUnavailable {
+                device: ordinal,
+                reason: error.message,
+            })
+        }
     })
 }
 
@@ -281,42 +282,27 @@ struct LoadBudget {
     total: u64,
 }
 
-/// Report an operator hint for a capacity failure and attach the budget only to capacity/OOM
-/// errors so non-capacity errors (draft model, missing `tileiras`, invalid config) stay concise.
+/// Attach the load budget to a failure more device memory could fix, so its report shows what
+/// the plan had to work with; other failures pass through unchanged.
 fn load_failure(error: &Error, budget: LoadBudget, selection: &Selection) -> Error {
-    if error.code == ErrorCode::Capacity || out_of_memory(&error.message) {
-        tracing::warn!(
-            target: "infer::load",
-            gpu_memory_utilization = selection.gpu_memory_utilization,
-            "hint: the engine keeps the whole payload resident plus request state; free device \
-             memory or lower --gpu-memory-utilization"
-        );
-        return Error::new(
-            error.code,
-            format!(
-                "{}; budget was {} of {} total, {} free before the load",
-                error.message,
-                human_bytes(budget.limit),
-                human_bytes(budget.total),
-                human_bytes(budget.free)
-            ),
-        );
+    if !may_be_device_shortage(error) {
+        return error.clone();
     }
-    if error.message.contains("tileiras") {
-        return Error::new(
-            error.code,
-            format!(
-                "{}; ensure CUDA Toolkit 13.2+ (`bin/tileiras`) is installed and on PATH",
-                error.message
-            ),
-        );
-    }
-    error.clone()
+    error.clone().with_context(format!(
+        "load within {} (--gpu-memory-utilization {}) of {} total, {} free before the load",
+        human_bytes(budget.limit),
+        selection.gpu_memory_utilization,
+        human_bytes(budget.total),
+        human_bytes(budget.free)
+    ))
 }
 
-/// Whether a driver message reports an allocation failure.
-fn out_of_memory(message: &str) -> bool {
-    message.contains("out of memory") || message.contains("OUT_OF_MEMORY")
+/// Whether more device memory could fix a failure, so a conservative profile is worth a retry.
+/// A typed fault answers for itself; an unclassified error only by its code.
+pub(super) fn may_be_device_shortage(error: &Error) -> bool {
+    error
+        .fault()
+        .map_or(error.code == ErrorCode::Capacity, Fault::is_device_memory)
 }
 
 fn format_driver_version(version: Option<u32>) -> String {
@@ -489,14 +475,11 @@ fn preflight(
             .ok_or_else(|| Error::invalid("CUDA weight budget overflow"))?;
     }
     if minimum >= budget {
-        return Err(Error::new(
-            ErrorCode::Capacity,
-            format!(
-                "the checkpoint payload needs at least {} but the device budget is {}",
-                human_bytes(minimum),
-                human_bytes(budget)
-            ),
-        ));
+        return Err(Error::from_fault(Fault::DeviceMemoryShort {
+            what: "the checkpoint payload".to_owned(),
+            needed: minimum,
+            available: budget,
+        }));
     }
     // The automatic BF16 attention profile is admitted only with its MTP depth: under a DFlash2
     // draft it measured 441/512 on GSM8K against 474 for canonical attention.

@@ -1699,6 +1699,7 @@ dependencies = [
  "infer-compiler",
  "infer-core",
  "infer-diagnose",
+ "infer-explain",
  "infer-frontdoor",
  "infer-ir",
  "infer-kernel-api",
@@ -1737,7 +1738,10 @@ dependencies = [
  "libc",
  "rtrb",
  "serde",
- "thiserror 2.0.21",
+ "serde_json",
+ "tracing",
+ "tracing-error",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1794,6 +1798,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+]
+
+[[package]]
+name = "infer-explain"
+version = "0.1.0"
+dependencies = [
+ "infer-core",
 ]
 
 [[package]]
@@ -3846,6 +3857,16 @@ checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
  "valuable",
+]
+
+[[package]]
+name = "tracing-error"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b1581020d7a273442f5b45074a6a57d5757ad0a47dac0e9f0bd57b81936f3db"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

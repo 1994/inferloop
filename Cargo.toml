@@ -22,6 +22,7 @@ members = [
     "crates/engine/runtime",
     "crates/diagnostics/observe",
     "crates/diagnostics/quality",
+    "crates/diagnostics/explain",
     "crates/service/spi",
     "crates/service/media",
     "crates/service/agentic",
@@ -62,6 +63,7 @@ default-members = [
     "crates/engine/runtime",
     "crates/diagnostics/observe",
     "crates/diagnostics/quality",
+    "crates/diagnostics/explain",
     "crates/service/spi",
     "crates/service/media",
     "crates/service/agentic",
@@ -102,7 +104,6 @@ fast_image_resize = { version = "=6.2.0", default-features = false, features = [
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "system-proxy"] }
 # reqwest 0.13 bundles aws-lc-rs with `rustls`; ring stays the one TLS provider (`infer-media-input`).
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
-thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 rtrb = "0.4"
 ahash = "=0.8.12"
@@ -124,6 +125,7 @@ tokio-postgres-rustls = "0.14.0"
 rustls-native-certs = "0.8"
 mimalloc = { version = "0.1.52", default-features = false }
 tracing = "0.1"
+tracing-error = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Version source for the few dependencies that also need platform- or feature-specific
@@ -169,6 +171,7 @@ infer-runtime = { version = "=0.1.0", path = "crates/engine/runtime" }
 # Diagnostics
 infer-observe = { version = "=0.1.0", path = "crates/diagnostics/observe" }
 infer-quality = { version = "=0.1.0", path = "crates/diagnostics/quality" }
+infer-explain = { version = "=0.1.0", path = "crates/diagnostics/explain" }
 
 # Services
 infer-service-spi = { version = "=0.1.0", path = "crates/service/spi" }

@@ -444,13 +444,7 @@ pub fn load(path: &Path, memory_mib: u64, selection: &Selection) -> Result<Selec
         if selection.device == 0 {
             error
         } else {
-            Error::new(
-                error.code,
-                format!(
-                    "{}; device {} was requested",
-                    error.message, selection.device
-                ),
-            )
+            error.with_context(format!("select a backend for device {}", selection.device))
         }
     })?;
     // Zero means "derive the budget from the device"; every backend resolves it locally.
