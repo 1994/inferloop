@@ -51,7 +51,7 @@ fn unreserved_fixture(
             prefill_width,
             mtp_depth: depth,
             autotune: false,
-            vision: false,
+            media: infer_model_input::MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

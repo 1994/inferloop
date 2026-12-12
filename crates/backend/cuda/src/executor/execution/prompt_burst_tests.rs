@@ -34,7 +34,7 @@ fn fixture() -> Result<CudaExecutor> {
             mtp_depth: 0,
             autotune: false,
             attention_profile: AttentionProfile::Canonical,
-            vision: false,
+            media: infer_model_input::MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

@@ -305,7 +305,7 @@ fn media_position_fixture(
             prefill_width: 32,
             mtp_depth,
             autotune: false,
-            vision: false,
+            media: infer_model_input::MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;
