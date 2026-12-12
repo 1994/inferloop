@@ -21,6 +21,10 @@ use std::thread::{Builder, sleep};
 use std::time::{Duration, Instant};
 
 const WORKER_ENV: &str = "INFER_INTERNAL_CUDA_TUNING_WORKER";
+/// The width a preparation reports when it captured no pool and served each sequence on its
+/// own private program (`ConcurrencyInspection::selected`).
+#[cfg(any(cuda_backend, test))]
+const SERIAL_WIDTH: usize = 1;
 /// The marker's mode; the launcher appends `:<allocatable bytes>` it measured before starting.
 const WORKER_VALUE: &str = "prepare";
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(600);
@@ -56,16 +60,29 @@ pub(super) fn prepare(mut selection: Selection) -> Result<(Selection, Option<Lau
     // than the server, and a wider server pool would replay shapes nothing measured.
     if let Some(width) = prepared_width(&invocation(), selection.device) {
         selection.autotune = false;
-        selection.tuned_pool_width = Some(width);
+        selection.tuned_pool_width = pool_bound(width);
         tracing::info!(target: "infer::tuning", width, "reusing completed CUDA tuning preparation");
         return Ok((selection, None));
     }
     run_preparation(selection.device);
     // The serving process still validates cached choices against its own live weights.
     selection.autotune = false;
-    selection.tuned_pool_width = prepared_width(&invocation(), selection.device);
+    selection.tuned_pool_width =
+        prepared_width(&invocation(), selection.device).and_then(pool_bound);
     tracing::info!(target: "infer::tuning", "CUDA preparation exited; serving reuses validated tuning cache");
     Ok((selection, None))
+}
+
+/// The serving concurrency a preparation's measured width bounds. A preparation that captured no
+/// pool measured no pooled shapes, so it bounds nothing: private programs serve concurrently up to
+/// the memory bound, and clamping to its serial width would serve one request at a time.
+#[cfg(any(cuda_backend, test))]
+const fn pool_bound(width: usize) -> Option<usize> {
+    if width > SERIAL_WIDTH {
+        Some(width)
+    } else {
+        None
+    }
 }
 
 /// Fill the tuning cache in a child; failure leaves the server its validated cache or defaults.

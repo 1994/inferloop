@@ -166,3 +166,10 @@ fn host_only_options_do_not_key_a_preparation() {
         base
     );
 }
+
+#[test]
+fn a_preparation_without_a_pool_does_not_serialize_serving() {
+    assert_eq!(pool_bound(SERIAL_WIDTH), None);
+    assert_eq!(pool_bound(0), None);
+    assert_eq!(pool_bound(28), Some(28));
+}
