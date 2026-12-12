@@ -1,3 +1,4 @@
+use super::error::InvalidParameter;
 use crate::constants::GENERATED_TOKEN_STAGING_BYTES;
 use crate::constants::TEXT_STAGING_EXPANSION;
 use crate::constants::TEXT_STAGING_OVERHEAD_BYTES;
@@ -42,7 +43,7 @@ const MAX_TOOLS: usize = 128;
 /// `OpenAI` function names contain at most 64 ASCII characters.
 const MAX_TOOL_NAME_BYTES: usize = 64;
 /// Longest `prompt_cache_key` accepted on `OpenAI` generation routes.
-const MAX_CACHE_KEY_BYTES: usize = 256;
+pub(super) const MAX_CACHE_KEY_BYTES: usize = 256;
 
 /// An opaque protocol-defined JSON value (tool schema, request input item, ...).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -152,76 +153,179 @@ pub(super) struct StreamOptions {
 }
 
 impl GenerationRequest {
-    pub(super) fn validate(&self, chat: bool) -> Result<RequestedOutput> {
+    /// Check the wire parameters and return the requested output budget.
+    ///
+    /// # Errors
+    /// Rejects a prompt shape the route does not accept, a role the template cannot render, an
+    /// out-of-range sampling value, and a token limit the service cannot honour. Each rejection
+    /// names the offending wire field and states the accepted value.
+    pub(super) fn validate(&self, chat: bool) -> StdResult<RequestedOutput, InvalidParameter> {
         if let Some(options) = &self.mm_processor_kwargs {
-            options.validate()?;
+            options
+                .validate()
+                .map_err(|error| InvalidParameter::new("mm_processor_kwargs", error.message))?;
         }
-        if self
-            .prompt_cache_key
-            .as_ref()
-            .is_some_and(|key| key.len() > MAX_CACHE_KEY_BYTES)
+        if let Some(key) = &self.prompt_cache_key
+            && key.len() > MAX_CACHE_KEY_BYTES
         {
-            return Err(Error::invalid(format!(
-                "prompt_cache_key must be at most {MAX_CACHE_KEY_BYTES} bytes"
-            )));
-        }
-        if self.model.is_empty() {
-            return Err(Error::invalid("model must not be empty"));
-        }
-        if chat {
-            if self.prompt.is_some() || self.messages.as_ref().is_none_or(Vec::is_empty) {
-                return Err(Error::invalid(
-                    "chat requires nonempty messages and no prompt",
-                ));
-            }
-            if self.messages.as_ref().is_some_and(|messages| {
-                messages.len() > MAX_CHAT_MESSAGES
-                    || messages.iter().any(|m| {
-                        !["system", "user", "assistant", "tool"].contains(&m.role.as_str())
-                    })
-            }) {
-                return Err(Error::invalid(
-                    "at most 256 text messages with system/user/assistant/tool roles are supported",
-                ));
-            }
-        } else if self.messages.is_some()
-            || self.prompt.as_ref().is_none_or(String::is_empty)
-            || self.max_completion_tokens.is_some()
-            || self.tools.is_some()
-            || self.tool_choice.is_some()
-            || self.parallel_tool_calls.is_some()
-            || self.mm_processor_kwargs.is_some()
-        {
-            return Err(Error::invalid(
-                "completions require a nonempty string prompt; use max_tokens",
+            return Err(InvalidParameter::value(
+                "prompt_cache_key",
+                format!("at most {MAX_CACHE_KEY_BYTES} bytes"),
+                key.len(),
             ));
         }
+        if self.model.is_empty() {
+            return Err(InvalidParameter::new("model", "model must not be empty"));
+        }
+        if chat {
+            self.check_chat()?;
+        } else {
+            self.check_completions()?;
+        }
+        let (explicit, tokens) = self.check_token_limit()?;
+        self.check_sampling()?;
+        if self.stream_options.is_some() && self.stream != Some(true) {
+            return Err(InvalidParameter::new(
+                "stream_options",
+                "stream_options requires stream=true",
+            ));
+        }
+        Ok(RequestedOutput { tokens, explicit })
+    }
+
+    /// Reject a chat body the template cannot render.
+    fn check_chat(&self) -> StdResult<(), InvalidParameter> {
+        if self.prompt.is_some() {
+            return Err(InvalidParameter::new(
+                "prompt",
+                "the chat route accepts messages and rejects prompt",
+            ));
+        }
+        let messages = self.messages.as_deref().unwrap_or_default();
+        if messages.is_empty() {
+            return Err(InvalidParameter::new(
+                "messages",
+                "messages must contain at least one message",
+            ));
+        }
+        if messages.len() > MAX_CHAT_MESSAGES {
+            return Err(InvalidParameter::value(
+                "messages",
+                format!("at most {MAX_CHAT_MESSAGES} entries"),
+                messages.len(),
+            ));
+        }
+        if let Some((index, message)) = messages.iter().enumerate().find(|(_, message)| {
+            !["system", "user", "assistant", "tool"].contains(&message.role.as_str())
+        }) {
+            return Err(InvalidParameter::value(
+                format!("messages[{index}].role"),
+                "one of system, user, assistant or tool",
+                &message.role,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reject generation fields that only the chat route accepts, and a missing prompt.
+    fn check_completions(&self) -> StdResult<(), InvalidParameter> {
+        if self.messages.is_some() {
+            return Err(InvalidParameter::new(
+                "messages",
+                "the completions route accepts prompt and rejects messages",
+            ));
+        }
+        if self.prompt.as_ref().is_none_or(String::is_empty) {
+            return Err(InvalidParameter::new(
+                "prompt",
+                "prompt must be a nonempty string",
+            ));
+        }
+        for (present, param, message) in [
+            (
+                self.max_completion_tokens.is_some(),
+                "max_completion_tokens",
+                "use max_tokens on the completions route",
+            ),
+            (
+                self.tools.is_some(),
+                "tools",
+                "tools are only accepted on the chat route",
+            ),
+            (
+                self.tool_choice.is_some(),
+                "tool_choice",
+                "tool_choice is only accepted on the chat route",
+            ),
+            (
+                self.parallel_tool_calls.is_some(),
+                "parallel_tool_calls",
+                "parallel_tool_calls is only accepted on the chat route",
+            ),
+            (
+                self.mm_processor_kwargs.is_some(),
+                "mm_processor_kwargs",
+                "mm_processor_kwargs is only accepted on the chat route",
+            ),
+        ] {
+            if present {
+                return Err(InvalidParameter::new(param, message));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve the generated-token budget and reject an ambiguous or empty limit.
+    fn check_token_limit(&self) -> StdResult<(bool, usize), InvalidParameter> {
         if self.max_tokens.is_some() && self.max_completion_tokens.is_some() {
-            return Err(Error::invalid("provide only one token limit"));
+            return Err(InvalidParameter::new(
+                "max_tokens",
+                "provide only one of max_tokens and max_completion_tokens",
+            ));
         }
         let explicit = self.max_tokens.is_some() || self.max_completion_tokens.is_some();
         let tokens = self
             .max_completion_tokens
             .or(self.max_tokens)
             .unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS);
-        if tokens == 0
-            || self.n == Some(0)
-            || self
-                .temperature
-                .is_some_and(|t| !t.is_finite() || !(0.0..=2.0).contains(&t))
-            || self
-                .top_p
-                .is_some_and(|p| !p.is_finite() || !(0.0..=1.0).contains(&p))
+        if tokens == 0 {
+            let param = if self.max_completion_tokens.is_some() {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            return Err(InvalidParameter::value(param, "at least 1", tokens));
+        }
+        Ok((explicit, tokens))
+    }
+
+    /// Reject sampling values the sampler cannot honour.
+    fn check_sampling(&self) -> StdResult<(), InvalidParameter> {
+        if self.n == Some(0) {
+            return Err(InvalidParameter::value("n", "at least 1", 0));
+        }
+        if let Some(temperature) = self.temperature
+            && (!temperature.is_finite() || !(0.0..=2.0).contains(&temperature))
         {
-            return Err(Error::invalid("invalid generation parameters"));
+            return Err(InvalidParameter::value(
+                "temperature",
+                "a finite number between 0 and 2",
+                temperature,
+            ));
+        }
+        if let Some(top_p) = self.top_p
+            && (!top_p.is_finite() || !(0.0..=1.0).contains(&top_p))
+        {
+            return Err(InvalidParameter::value(
+                "top_p",
+                "a finite number between 0 and 1",
+                top_p,
+            ));
         }
         if self.n.is_some_and(|n| n != 1) {
-            return Err(Error::unsupported("only n=1 is supported"));
+            return Err(InvalidParameter::unsupported("n", "only n=1 is supported"));
         }
-        if self.stream_options.is_some() && self.stream != Some(true) {
-            return Err(Error::invalid("stream_options requires stream=true"));
-        }
-        Ok(RequestedOutput { tokens, explicit })
+        Ok(())
     }
 
     /// Resolve the request's tool-calling mode.

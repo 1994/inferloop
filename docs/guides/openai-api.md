@@ -272,6 +272,21 @@ reasoning 使用 `response.reasoning_text.delta` 与 `response.reasoning_text.do
 }
 ```
 
+请求参数被拒绝时，`param` 指出出错的线上字段（嵌套位置用 `messages[0].role`、`mm_processor_kwargs.bogus` 这样的路径），`message` 给出具体原因和接受的值。无法识别的参数也在 `param` 中点名，并在 `message` 中列出该请求接受的参数：
+
+```json
+{
+  "error": {
+    "message": "temperature must be a finite number between 0 and 2, got 3.5",
+    "type": "invalid_request_error",
+    "param": "temperature",
+    "code": "invalid_request"
+  }
+}
+```
+
+`param` 为 `null` 表示失败不属于某个请求字段（例如模型不存在或 backend 失败）。
+
 schema 或输入错误返回 400，模型不存在 404，body 超限 413，容量不足 429，已知未实现选项 501，backend 失败 503，无效 Content-Type 保留 415。body 上限为 2 MiB。
 
 ## 流式

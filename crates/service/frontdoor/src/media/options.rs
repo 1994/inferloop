@@ -74,9 +74,14 @@ impl ImageProcessingOptions {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        validate_fields(self.min_pixels, self.max_pixels, self.size)?;
+        validate_fields("", self.min_pixels, self.max_pixels, self.size)?;
         if let Some(scoped) = &self.images_kwargs {
-            validate_fields(scoped.min_pixels, scoped.max_pixels, scoped.size)?;
+            validate_fields(
+                "images_kwargs.",
+                scoped.min_pixels,
+                scoped.max_pixels,
+                scoped.size,
+            )?;
         }
         Ok(())
     }
@@ -246,14 +251,41 @@ impl ResolvedOptions {
     }
 }
 
-fn validate_fields(min: Option<usize>, max: Option<usize>, size: Option<ImageSize>) -> Result<()> {
-    if min == Some(0)
-        || max == Some(0)
-        || min.zip(max).is_some_and(|(min, max)| min > max)
-        || size
-            .is_some_and(|size| size.shortest_edge == 0 || size.shortest_edge > size.longest_edge)
+fn validate_fields(
+    prefix: &str,
+    min: Option<usize>,
+    max: Option<usize>,
+    size: Option<ImageSize>,
+) -> Result<()> {
+    if min == Some(0) {
+        return Err(Error::invalid(format!(
+            "{prefix}min_pixels must be at least 1"
+        )));
+    }
+    if max == Some(0) {
+        return Err(Error::invalid(format!(
+            "{prefix}max_pixels must be at least 1"
+        )));
+    }
+    if let (Some(min), Some(max)) = (min, max)
+        && min > max
     {
-        return Err(Error::invalid("invalid image pixel range"));
+        return Err(Error::invalid(format!(
+            "{prefix}min_pixels ({min}) must not exceed {prefix}max_pixels ({max})"
+        )));
+    }
+    if let Some(size) = size {
+        if size.shortest_edge == 0 {
+            return Err(Error::invalid(format!(
+                "{prefix}size.shortest_edge must be at least 1"
+            )));
+        }
+        if size.shortest_edge > size.longest_edge {
+            return Err(Error::invalid(format!(
+                "{prefix}size.shortest_edge ({}) must not exceed {prefix}size.longest_edge ({})",
+                size.shortest_edge, size.longest_edge
+            )));
+        }
     }
     Ok(())
 }
