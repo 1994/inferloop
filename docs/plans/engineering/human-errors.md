@@ -1,0 +1,158 @@
+# 面向人的错误报告
+
+状态：**方案待评审**（2026-12-11）。起因：H200 上加载 Qwen3.8-27B FP8 在权重绑定阶段失败，启动日志只有几条
+warning 就退出，必须读代码才能定位原因。
+
+## 1. 事故还原：为什么看不懂
+
+一次失败经过了四层，每层都丢掉一部分信息：
+
+| 层 | 现在的行为 | 丢掉了什么 |
+|---|---|---|
+| 存储 `SafetensorsFile::bytes` | `Capacity: "raw tensor exceeds staging budget"` | 哪个 tensor、多大、上限多少 |
+| 加载阶段 `LoadProgress::fail` | 把阶段名拼进字符串前缀 | 结构：阶段、对象、数值都成了一句话 |
+| 调优子进程 `tuning_worker` | 子进程失败只记 `WARN "CUDA preparation failed; serving retains validated cache or conservative defaults"`，原因只剩 `exited with exit status: 1` | 失败的性质：确定性的模型/配置错误被说成"可以继续"，父进程再加载一遍 27B、再失败一次 |
+| CLI `dispatch::run` | stderr 最后一行 `{"code":"Capacity","message":"..."}` | 这行 JSON 夹在 info/warn 日志后面，看起来不像致命错误；没有"该做什么" |
+
+根因不只是文案：`infer_core::Error` 只有 `code + message`，上下文靠字符串拼接，没有一个地方能回答"这类失败对人意味着什么、
+下一步做什么"。
+
+## 2. 目标与非目标
+
+目标：
+
+- 进程因错误退出时，stderr 末尾一定有一个人能直接读懂的报告：**什么失败了、在做什么时失败、关键数值、可能原因、下一步**。
+- 所有面向人的文案集中在 `crates/diagnostics` 下一处维护；新增一种已知失败时，编译器强制补上文案。
+- 机器可读输出保留：报告之后仍有一行 JSON，字段兼容现有 `{"code","message"}`。
+- 确定性失败（模型、配置、容量）只失败一次，不被调优子进程吞掉再重来。
+
+非目标：
+
+- 不迁移全部 ~4700 处 `Error::*` 构造。未迁移的错误走按 `ErrorCode` 的通用文案，按需逐步迁移。
+- 不引入 `anyhow`/`eyre` 等第二套错误框架（AGENTS.md 明确禁止）。
+- 不改变 HTTP 状态码映射；HTTP 部分只在 H4 收口为 wire DTO。
+
+## 3. 设计
+
+### 3.1 `infer_core::Error`：仍是唯一错误类型，加一个可选的结构化细节
+
+```rust
+pub struct Error {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<Box<Detail>>,
+}
+
+struct Detail {
+    /// 外层到内层的步骤，例如 ["load Qwen3.8-27B-FP8", "bind 851 backbone weights"]。
+    context: Vec<String>,
+    /// 已知失败的类型化描述；None 表示还没有迁移的普通错误。
+    fault: Option<Fault>,
+}
+```
+
+- `Error::from(Fault)`：`code` 由 `Fault::code()` 推出，`message` 由 fault 的一行摘要生成，两者不会不一致。
+- `ResultExt::context(self, step)`：在阶段边界压入步骤，替换 `LoadProgress::fail` 这类字符串前缀拼接。
+- `Display` 输出 `step › step › message`，现有只读 `message` 的调用方（日志、HTTP）行为不变。
+- 细节放在一个 `Box` 里：`Error` 从 32 字节变为 40 字节（只多一个指针），`Result<T>` 在热路径上的尺寸几乎不变；
+  正常路径不分配。
+
+### 3.2 `Fault`：已知失败的类型化清单（在 `infer-core`）
+
+放在 core，因为存储、后端、runtime、CLI 都要能构造它，而它们都不该依赖 diagnostics。每个变体只带人需要的事实：
+
+```rust
+#[non_exhaustive]
+pub enum Fault {
+    HostStagingExceeded { tensor: String, bytes: u64, limit: u64 },
+    DeviceMemoryShort { phase: LoadPhase, needed: u64, available: u64 },
+    DeviceUnavailable { backend: BackendKind, device: usize, reason: String },
+    CheckpointTensorMissing { file: PathBuf, tensor: String },
+    CheckpointInvalid { file: PathBuf, reason: String },
+    UnsupportedWeight { tensor: String, dtype: String, backend: BackendKind },
+    InvalidOption { option: &'static str, value: String, expected: String },
+    PreparationCrashed { status: String },
+}
+```
+
+首批只收录启动路径上真实出现过、且有消费方的失败（H200 事故、显存不足、缺 tensor、设备不可用、不支持的权重格式、
+参数非法、调优子进程崩溃）。其余变体等到有对应事故或测试时再加。
+
+### 3.3 文案目录：`crates/diagnostics/explain`（新 crate `infer-explain`）
+
+只依赖 `infer-core`，只做一件事：`Error → Report`。
+
+```rust
+pub struct Report {
+    pub headline: String,          // 一句话：什么失败了
+    pub context: Vec<String>,      // 在做什么时失败
+    pub facts: Vec<(&'static str, String)>, // 关键数值，已转为人可读单位
+    pub cause: String,             // 可能原因
+    pub next: Vec<String>,         // 下一步，可以照着做
+}
+pub fn explain(error: &Error) -> Report;
+impl Display for Report { /* 多行文本 */ }
+```
+
+- `explain` 对 `Fault` 做穷尽 `match`：新增变体却没写文案，编译失败。这就是"所有面向人的异常信息在一处维护"的落点。
+- 没有 fault 的旧错误按 `ErrorCode` 给通用的原因和下一步（例如 `Invariant` → "这是 inferloop 的 bug，请带上下面的 JSON 报告"）。
+- 字节数统一转成 GiB/MiB；`human_bytes` 从 CLI 挪到这里，CLI 日志复用。
+
+为什么单独一个 crate：`infer-diagnose` 依赖 runtime，frontdoor 不能为了文案引入它；`infer-observe` 管运行期遥测记录，
+不是展示层。若希望少一个 crate，可放进 `infer-observe` 的 `explain` 模块，接口不变（见第 6 节问题 1）。
+
+### 3.4 出口：进程失败时的 stderr 契约
+
+`dispatch::run` 失败时依次写：
+
+```
+error: weight model.language_model.embed_tokens.weight does not fit the host staging limit
+  while: load /models/Qwen3.8-27B-FP8 › bind 851 backbone weights
+  tensor: model.language_model.embed_tokens.weight
+  size:   2.4 GiB
+  limit:  2.0 GiB per weight copied through host memory
+  cause:  this weight is copied to host memory before upload, and the copy is larger than the per-weight limit.
+  next:   this is an inferloop limitation for this checkpoint; report it with the JSON line below.
+{"code":"Capacity","message":"...","detail":{...}}
+```
+
+- 报告总是输出（交互终端、nohup 日志、CI 都需要人读）；JSON 固定是最后一行，脚本取最后一行解析。
+  `crates/service/cli/tests/integration.rs` 改为解析最后一行。
+- 报告用 `error:` 开头，和前面的 `INFO`/`WARN` 日志在视觉上区分；终端支持时加颜色，规则与现有 `with_ansi` 一致。
+
+### 3.5 调优子进程：确定性失败直接失败
+
+- 子进程（worker 模式）失败时只写 JSON 最后一行，不写人读报告；父进程把子进程 stderr 原样转发，同时保留最后一行。
+- 子进程以 **类型化错误** 退出（读到了合法 JSON）：说明模型或配置有确定性问题，父进程直接以该错误失败，
+  context 加上 "CUDA tuning preparation"。不再 WARN 后再加载一遍。
+- 子进程被信号杀死、超时、或没有留下 JSON：这正是隔离子进程要挡住的情况，父进程保留现有回退，但 WARN 改为
+  `Fault::PreparationCrashed` 的一行摘要，说清"调优测量崩溃，使用已验证缓存或保守默认值继续"。
+
+## 4. 分步
+
+| 步 | 内容 | 验收 |
+|---|---|---|
+| H0 | 修 H200 事故本身：连续 tensor 从 mmap 流式上传，不受 host staging 上限约束；超限错误带 tensor 名与大小（PR `fix/cuda-staging-borrowed-views`） | 复现测试修复前失败、修复后通过 |
+| H1 | `Detail`/`Fault`/`ResultExt::context`；`infer-explain` 与通用文案；CLI 出口契约；H200 场景的 `HostStagingExceeded` | 报告的 golden 测试；CLI 集成测试解析最后一行 JSON；`Error` 尺寸断言 40 字节 |
+| H2 | 调优子进程按 3.5 处理 | 测试：子进程类型化失败 → 父进程一次失败且带子进程原因；子进程崩溃 → 回退并 WARN |
+| H3 | 加载路径迁移：显存预算、缺 tensor、checkpoint 损坏、不支持的权重、设备不可用、参数非法；`LoadProgress::fail` 改为 `context` | 每个变体一个从真实入口触发的测试，断言报告包含对象名与数值 |
+| H4 | HTTP 用 wire DTO 输出 `code/message/kind`，不把 host 路径等内部细节发给客户端 | frontdoor 现有错误测试不变，新增 kind 字段测试 |
+
+性能：只影响错误路径。`Error` 增加 8 字节；正常路径不分配、不格式化。H1 合入时在 PR 里给出 `size_of::<Error>()` 与
+`make check-iteration` 结果。
+
+## 5. 自查与否决的方案
+
+- **只改文案字符串**：H200 这次就能看懂，但下一次仍要读代码；文案散在 4700 处，无法维护。否决。
+- **给 `ErrorCode` 加更多变体**：code 是 HTTP 状态与指标的稳定标签，细化它会改变 wire 契约，且承载不了数值。否决。
+- **`Fault` 放在 diagnostics**：存储、后端要构造它，就会反向依赖 diagnostics，形成层次倒置。改为：事实（`Fault`）在 core，
+  文案（`explain`）在 diagnostics。
+- **用 `tracing::error!` 打印致命错误**：会被 `INFER_LOG` 过滤，且和 JSON 重复。致命报告不走日志过滤。
+- **按是否 TTY 切换人读/JSON**：nohup 和 CI 日志也是人在读，H200 正是这种场景。否决，两种都输出。
+- **context 用 `Vec<&'static str>`**：阶段描述里有数量与路径（"bind 851 backbone weights"），需要 `String`；只在错误路径分配。
+
+## 6. 待决问题
+
+1. `infer-explain` 独立 crate，还是放进 `infer-observe`？建议独立：依赖只有 core，frontdoor 和 CLI 都能用。
+2. 报告语言：现有日志是英文，建议报告也用英文；如需中文，`explain` 的文案集中一处，后续加一层语言选择不影响接口。
