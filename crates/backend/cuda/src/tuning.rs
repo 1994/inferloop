@@ -728,6 +728,7 @@ pub(crate) fn select_tiling(
     if let Some(tiling) = cached {
         return Ok(tiling);
     }
+    tracing::info!(target: "infer::load", phase = "tuning", tile = %key, "autotuning projection tile");
     let trial = match tune(device, weight) {
         Ok(trial) => trial,
         Err(error) => {

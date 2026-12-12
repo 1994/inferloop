@@ -26,8 +26,8 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// The portable SM75+ PTX, built by `tools/cuda/kernels.py` from the registered source.
-const PTX: &str = include_str!("../../../../cuda/kernels/grouped-int-dot/grouped-int-dot-sm75.ptx");
+/// The portable SM75+ PTX built from `grouped_int_dot.cu` during CUDA `tile` builds.
+const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/grouped-int-dot-sm75.ptx"));
 /// Threads of one CTA: eight warps.
 const THREADS: u32 = 256;
 /// Output tiles one wide CTA covers, sharing each quantized span; a narrow CTA covers one tile

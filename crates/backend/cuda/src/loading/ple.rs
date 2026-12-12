@@ -5,7 +5,8 @@
 //! bounded chunks and each step uploads only `u32` row indices before replaying a captured gather
 //! kernel. When VRAM is tight (for example a 32 GiB GPU hosting a 26 GiB backbone and a 20 GiB
 //! PLE table), residency falls back automatically to host `mmap` with pinned F32 row staging.
-use crate::constants::{GIB, MAX_VERIFICATION_WIDTH, MIB, PREFILL_LANES};
+use super::phase::LoadProgress;
+use crate::constants::{MAX_VERIFICATION_WIDTH, MIB, PREFILL_LANES};
 use crate::device::{CudaDevice, DeviceProfile, PinnedUpload};
 use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
 use infer_core::{Error, Result};
@@ -18,12 +19,24 @@ use infer_models::{PleDeviceFormat, PleHostTable};
 const PLE_INACTIVE_ROW: u32 = u32::MAX;
 /// Bounded pinned chunk size (16 MiB) used when streaming a raw PLE table into VRAM.
 const PLE_UPLOAD_CHUNK_BYTES: usize = 16 * MIB;
-/// Upper cap on the extra KV/state VRAM reserve kept free when promoting PLE to device memory.
-const PLE_KV_RESERVE_CAP_BYTES: u64 = 4 * GIB as u64;
-/// Fraction (`1 / 5 = 20%`) of total VRAM reserved for KV/state on cards smaller than 20 GiB.
+/// Fraction (`1 / 5 = 20%`) of the effective VRAM budget kept free for KV pages and serving
+/// concurrency before promoting an optional PLE table into VRAM.
 const PLE_KV_RESERVE_DIVISOR: u64 = 5;
 /// GGML block width required by device `Q8_0` and `IQ4_NL` gather kernels.
 const GGML_BLOCK_ELEMS: usize = 32;
+
+/// VRAM budget context available when deciding PLE residency after backbone loading.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct PleBudget {
+    /// Total device-memory budget admitted by the caller (`None` uses all allocatable VRAM).
+    pub memory_budget: Option<u64>,
+    /// VRAM already consumed by backbone, draft, and vision weights during this load.
+    pub backbone_used_bytes: u64,
+    /// Shared prompt scratch charged against `memory_budget` after weight loading finishes.
+    pub shared_scratch_bytes: u64,
+    /// Additional fixed request-state reserve (such as `DFlash2` KV rings) charged before admission.
+    pub extra_state_reserve_bytes: u64,
+}
 
 /// Resolved residency for a model's Engram/PLE embedding table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,17 +59,42 @@ impl PleResidency {
 }
 
 /// Reserve kept free for runtime arenas, checkpoints, graphs, and KV pages before placing PLE in
-/// VRAM. Derived strictly from the queried device profile.
+/// VRAM. Derived strictly from the queried device profile and the caller's VRAM budget.
 #[must_use]
-pub fn ple_vram_reserve_bytes(profile: &DeviceProfile) -> u64 {
-    let kv_reserve =
-        (profile.total_memory_bytes / PLE_KV_RESERVE_DIVISOR).min(PLE_KV_RESERVE_CAP_BYTES);
+pub fn ple_vram_reserve_bytes(profile: &DeviceProfile, memory_budget: Option<u64>) -> u64 {
+    let budget_basis = memory_budget
+        .unwrap_or(profile.total_memory_bytes)
+        .min(profile.total_memory_bytes);
+    let kv_reserve = budget_basis / PLE_KV_RESERVE_DIVISOR;
     profile
         .device_headroom_bytes()
         .saturating_add(profile.graph_headroom_bytes())
         .saturating_add(profile.arena_budget_bytes())
         .saturating_add(profile.checkpoint_budget_bytes())
         .saturating_add(kv_reserve)
+}
+
+/// Effective VRAM still available for an optional PLE table plus serving state after accounting
+/// for the caller's memory budget, already-loaded weights, and shared prompt scratch.
+#[must_use]
+pub const fn effective_ple_vram_budget(
+    memory_budget: Option<u64>,
+    backbone_used_bytes: u64,
+    shared_scratch_bytes: u64,
+    allocatable_vram_bytes: u64,
+) -> u64 {
+    let capped = match memory_budget {
+        Some(limit) => {
+            let remaining = limit.saturating_sub(backbone_used_bytes);
+            if remaining < allocatable_vram_bytes {
+                remaining
+            } else {
+                allocatable_vram_bytes
+            }
+        }
+        None => allocatable_vram_bytes,
+    };
+    capped.saturating_sub(shared_scratch_bytes)
 }
 
 /// Pure residency decision: choose GPU VRAM whenever the format has a device gather kernel and
@@ -132,8 +170,9 @@ pub struct PleUploader {
 }
 
 impl PleUploader {
-    /// Construct a PLE uploader, automatically placing the raw table in VRAM when free memory
-    /// covers it plus serving headroom and falling back to host `mmap` otherwise.
+    /// Construct a PLE uploader, automatically placing the raw table in VRAM when the caller's
+    /// remaining VRAM budget covers it plus serving headroom and falling back to host `mmap`
+    /// otherwise.
     /// # Errors
     /// Rejects invalid staging extents or failed pinned-memory allocation for host fallback.
     pub fn new(
@@ -142,13 +181,21 @@ impl PleUploader {
         ple: PleNgram,
         table: PleHostTable,
         staging: &Allocation<f32>,
+        budget: PleBudget,
     ) -> Result<Self> {
         let ple_bytes = u64::try_from(table.raw_byte_len()).unwrap_or(u64::MAX);
-        let reserve_bytes = ple_vram_reserve_bytes(profile);
         let allocatable_vram = device.allocatable_memory_bytes().unwrap_or(0);
+        let effective_vram = effective_ple_vram_budget(
+            budget.memory_budget,
+            budget.backbone_used_bytes,
+            budget.shared_scratch_bytes,
+            allocatable_vram,
+        );
+        let reserve_bytes = ple_vram_reserve_bytes(profile, budget.memory_budget)
+            .saturating_add(budget.extra_state_reserve_bytes);
         let format = device_gather_format(&table);
         let decision =
-            choose_ple_residency(allocatable_vram, ple_bytes, reserve_bytes, format.is_some());
+            choose_ple_residency(effective_vram, ple_bytes, reserve_bytes, format.is_some());
         if decision == PleResidency::Device
             && let Some(gather_format) = format
         {
@@ -158,6 +205,7 @@ impl PleUploader {
                         target: "infer::load",
                         ple_residency = PleResidency::Device.label(),
                         ple_bytes,
+                        effective_vram_bytes = effective_vram,
                         allocatable_vram_bytes = allocatable_vram,
                         reserve_bytes,
                         "PLE table loaded into GPU VRAM"
@@ -172,6 +220,7 @@ impl PleUploader {
                         target: "infer::load",
                         %error,
                         ple_bytes,
+                        effective_vram_bytes = effective_vram,
                         allocatable_vram_bytes = allocatable_vram,
                         "GPU PLE upload failed; falling back to host mmap"
                     );
@@ -183,6 +232,7 @@ impl PleUploader {
             target: "infer::load",
             ple_residency = PleResidency::HostMmap.label(),
             ple_bytes,
+            effective_vram_bytes = effective_vram,
             allocatable_vram_bytes = allocatable_vram,
             reserve_bytes,
             "PLE table kept on host mmap"
@@ -290,6 +340,36 @@ impl DevicePle {
         staging: &Allocation<f32>,
     ) -> Result<Self> {
         let raw_bytes = table.raw_byte_len();
+        let mut progress = LoadProgress::start(
+            "ple",
+            "uploading PLE embedding table into GPU VRAM",
+            1,
+            u64::try_from(raw_bytes).unwrap_or(u64::MAX),
+        );
+        let built = Self::build_inner(
+            device,
+            ple,
+            table,
+            format,
+            staging,
+            raw_bytes,
+            &mut progress,
+        )
+        .map_err(|e| progress.fail(&e))?;
+        progress.mark_item_done();
+        progress.finish();
+        Ok(built)
+    }
+
+    fn build_inner(
+        device: &CudaDevice,
+        ple: &PleNgram,
+        table: &PleHostTable,
+        format: PleGatherFormat,
+        staging: &Allocation<f32>,
+        raw_bytes: usize,
+        progress: &mut LoadProgress,
+    ) -> Result<Self> {
         let dev_table: Allocation<u8> = device.runtime().zeros(raw_bytes)?;
         let chunk_cap = raw_bytes.clamp(1, PLE_UPLOAD_CHUNK_BYTES);
         let mut chunk_upload: PinnedUpload<u8> = PinnedUpload::double(device, chunk_cap)?;
@@ -297,6 +377,7 @@ impl DevicePle {
         table.for_each_raw_chunk(chunk_cap, |chunk| {
             chunk_upload.copy_at(device, &dev_table, offset, chunk)?;
             offset += chunk.len();
+            progress.advance_bytes(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
             Ok(())
         })?;
         // Drain chunk uploads before dropping the temporary double-buffered pinned ring.

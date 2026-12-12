@@ -16,16 +16,15 @@ use crate::contract::recording::{Foreign, Recording};
 use crate::tile::backend_error;
 use crate::tile::runtime::{Argument, KernelLaunch};
 use cuda_core::{Device, Function};
-use infer_core::{Error, Result};
+use infer_core::{Error, ErrorCode, Result};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// SM90+ PTX with programmatic dependent launch (Hopper and Blackwell).
-const PTX_SM90: &str = include_str!("../../../cuda/kernels/hyper-ops/hyper-ops-sm90.ptx");
+const PTX_SM90: &str = include_str!(concat!(env!("OUT_DIR"), "/hyper-ops-sm90.ptx"));
 /// Portable SM75+ PTX without programmatic dependent launch (Turing, Ampere, Ada).
-const PTX_PORTABLE: &str =
-    include_str!("../../../cuda/kernels/hyper-ops-portable/hyper-ops-sm75.ptx");
+const PTX_PORTABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/hyper-ops-sm75.ptx"));
 /// Threads per block for elementwise launches.
 pub(super) const THREADS: u32 = 256;
 /// Warp width.
@@ -87,9 +86,16 @@ fn load_module(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     let device = Device::new(ordinal).map_err(backend_error)?;
     let (module, pdl) = match device.load_module_from_ptx_src(PTX_SM90) {
         Ok(module) => (module, true),
-        Err(_) => match device.load_module_from_ptx_src(PTX_PORTABLE) {
+        Err(sm90_err) => match device.load_module_from_ptx_src(PTX_PORTABLE) {
             Ok(module) => (module, false),
-            Err(_) => return Ok(None),
+            Err(portable_err) => {
+                return Err(Error::new(
+                    ErrorCode::Backend,
+                    format!(
+                        "failed to load hyper-ops PTX module (sm_90: {sm90_err}; portable sm_75: {portable_err}); ensure the NVIDIA driver supports CUDA 13.2+ (PTX 9.2+)"
+                    ),
+                ));
+            }
         },
     };
     let mut functions = BTreeMap::new();

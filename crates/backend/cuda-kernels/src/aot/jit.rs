@@ -24,6 +24,17 @@ pub fn bytecode_override() -> Option<OsString> {
     None
 }
 
+/// Precompiled kernels never invoke a JIT compiler, so no runtime compiler binary is needed.
+/// # Errors
+/// Never fails; the signature matches the cuTile build's.
+#[expect(
+    clippy::missing_const_for_fn,
+    reason = "Not const in the cuTile build, so host callers compile under either source"
+)]
+pub fn check_compiler() -> Result<()> {
+    Ok(())
+}
+
 /// Nothing compiles at runtime, so there is no kernel cache to enable.
 /// # Errors
 /// Never fails; the signature matches the cuTile build's.

@@ -139,7 +139,7 @@ impl Arch {
         match self {
             Self::Sm120 => Ok(()),
             Self::Sm90 => Err(Error::unsupported(
-                "Hopper/H200 has no native FP4 type; use the DecodedBf16 model-loading policy",
+                "sm_90 has no native FP4 type; use the DecodedBf16 model-loading policy",
             )),
             other => Err(Error::unsupported(format!(
                 "native NVFP4 target {} has not been validated by this backend",

@@ -8,7 +8,9 @@ use infer_backend_cuda::{
     executor::CudaBackend,
     loading::{LoadOptions, LoadedModel},
 };
-use infer_core::{Error, Result};
+use infer_core::{Error, ErrorCode, ModelId, Result};
+use infer_ir::{BackboneKind, DType};
+use infer_models::{QuantizedPackage, TensorDtype, WeightEncoding};
 use std::path::Path;
 
 use super::defaults;
@@ -16,12 +18,17 @@ use super::speculation;
 use crate::support::human_bytes;
 use std::time::Instant;
 
+/// Divisor extracting the major CUDA driver API version from `cuDriverGetVersion`.
+const DRIVER_MAJOR_DIVISOR: u32 = 1000;
+/// Divisor extracting the minor CUDA driver API version from the remainder.
+const DRIVER_MINOR_DIVISOR: u32 = 10;
+
 pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<SelectedBackend> {
     let mut automatic_fast = false;
     let result = load_once(path, memory_bytes, selection, &mut automatic_fast);
     if automatic_fast
         && let Err(error) = &result
-        && (error.code == infer_core::ErrorCode::Capacity || out_of_memory(&error.message))
+        && (error.code == ErrorCode::Capacity || out_of_memory(&error.message))
     {
         tracing::warn!(target: "infer::load", %error,
             "automatic execution profile did not fit; retrying canonical attention without MTP");
@@ -50,6 +57,7 @@ fn load_once(
         ));
     }
     let started = Instant::now();
+    CudaDevice::check_runtime_prerequisites()?;
     CudaDevice::enable_kernel_cache()?;
     let device = open_device(selection.device)?;
     let (_, total) = device.memory_info()?;
@@ -64,25 +72,19 @@ fn load_once(
     });
     let limit = requested.min(free.saturating_sub(GIB_U64));
     let budget = LoadBudget { limit, free, total };
-    let summary = preflight(
+    let (summary, package) = preflight_and_report(
         path,
-        device.target(),
-        &device.profile()?.architecture,
+        &device,
+        budget,
         limit,
+        memory_bytes,
         selection,
-    )
-    .map_err(|error| load_failure(&error, budget, selection))?;
-    *automatic_fast = selection.num_speculative_tokens.is_none()
-        && selection.attention_profile.is_none()
-        && summary.mtp_depth == 2
-        && summary.attention_profile == super::CudaAttentionProfile::Bf16;
-    report_environment(device.profile()?, budget, selection, memory_bytes, &summary);
-    report_model(path, &summary);
-    let loaded = LoadedModel::open(
+        automatic_fast,
+    )?;
+    let loaded = LoadedModel::open_package(
         device,
-        path,
-        infer_core::ModelId::ONE,
-        build_load_options(selection, &summary),
+        package,
+        build_load_options(selection, &summary, limit),
     )
     .map_err(|error| load_failure(&error, budget, selection))?;
     report_tuning(loaded.tuning());
@@ -92,7 +94,7 @@ fn load_once(
         .saturating_add(loaded.shared_scratch_bytes()?);
     let Some(state_budget) = limit.checked_sub(used).filter(|bytes| *bytes > 0) else {
         let error = Error::new(
-            infer_core::ErrorCode::Capacity,
+            ErrorCode::Capacity,
             format!(
                 "weights used {} of the {} budget, leaving no room for request state",
                 human_bytes(used),
@@ -137,7 +139,50 @@ fn load_once(
     Ok(SelectedBackend::Cuda(Box::new(backend)))
 }
 
-fn build_load_options(selection: &Selection, summary: &PackageSummary) -> LoadOptions {
+fn preflight_and_report(
+    path: &Path,
+    device: &CudaDevice,
+    budget: LoadBudget,
+    limit: u64,
+    memory_bytes: u64,
+    selection: &Selection,
+    automatic_fast: &mut bool,
+) -> Result<(PackageSummary, QuantizedPackage)> {
+    tracing::info!(
+        target: "infer::load",
+        phase = "package",
+        path = %path.display(),
+        "reading checkpoint metadata"
+    );
+    let metadata_started = Instant::now();
+    let (summary, package) = preflight(
+        path,
+        device.target(),
+        &device.profile()?.architecture,
+        limit,
+        selection,
+    )
+    .map_err(|error| load_failure(&error, budget, selection))?;
+    tracing::info!(
+        target: "infer::load",
+        phase = "package",
+        elapsed_ms = u64::try_from(metadata_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "reading checkpoint metadata finished"
+    );
+    *automatic_fast = selection.num_speculative_tokens.is_none()
+        && selection.attention_profile.is_none()
+        && summary.mtp_depth == 2
+        && summary.attention_profile == super::CudaAttentionProfile::Bf16;
+    report_environment(device.profile()?, budget, selection, memory_bytes, &summary);
+    report_model(path, &summary);
+    Ok((summary, package))
+}
+
+fn build_load_options(
+    selection: &Selection,
+    summary: &PackageSummary,
+    memory_budget: u64,
+) -> LoadOptions {
     LoadOptions {
         prefill_width: if summary.is_encoder {
             0
@@ -146,6 +191,7 @@ fn build_load_options(selection: &Selection, summary: &PackageSummary) -> LoadOp
         },
         mtp_depth: summary.mtp_depth,
         draft_model: selection.draft_model.clone(),
+        memory_budget: Some(memory_budget),
         autotune: selection.autotune,
         device_timing: infer_ir::DeviceTimingConfig {
             mode: selection.device_timing,
@@ -184,7 +230,23 @@ fn resident_backend(
         CudaBackend::new(loaded, budget, maximum)?
     };
     let backend = match capture {
-        super::PoolCapture::AtLoad => backend.with_pool_captured()?,
+        super::PoolCapture::AtLoad => {
+            let capture_started = Instant::now();
+            tracing::info!(
+                target: "infer::load",
+                phase = "pool_capture",
+                "capturing CUDA serving graphs"
+            );
+            let captured = backend.with_pool_captured()?;
+            tracing::info!(
+                target: "infer::load",
+                phase = "pool_capture",
+                elapsed_ms = u64::try_from(capture_started.elapsed().as_millis())
+                    .unwrap_or(u64::MAX),
+                "capturing CUDA serving graphs finished"
+            );
+            captured
+        }
         super::PoolCapture::OnDemand => backend,
     };
     let profile = backend.execution_profile();
@@ -201,7 +263,7 @@ fn resident_backend(
     if require_pool && profile.pooled_prefill_width.is_none() && !serial_roofline && !funded_pending
     {
         return Err(Error::new(
-            infer_core::ErrorCode::Capacity,
+            ErrorCode::Capacity,
             "automatic fast execution could not fund a complete pooled serving plan",
         ));
     }
@@ -219,32 +281,53 @@ struct LoadBudget {
     total: u64,
 }
 
-/// Report an operator hint for a capacity failure and attach the budget to the error, so the
-/// final JSON failure says what bound the load instead of only that it ran out.
+/// Report an operator hint for a capacity failure and attach the budget only to capacity/OOM
+/// errors so non-capacity errors (draft model, missing `tileiras`, invalid config) stay concise.
 fn load_failure(error: &Error, budget: LoadBudget, selection: &Selection) -> Error {
-    if error.code == infer_core::ErrorCode::Capacity || out_of_memory(&error.message) {
+    if error.code == ErrorCode::Capacity || out_of_memory(&error.message) {
         tracing::warn!(
             target: "infer::load",
             gpu_memory_utilization = selection.gpu_memory_utilization,
             "hint: the engine keeps the whole payload resident plus request state; free device \
              memory or lower --gpu-memory-utilization"
         );
+        return Error::new(
+            error.code,
+            format!(
+                "{}; budget was {} of {} total, {} free before the load",
+                error.message,
+                human_bytes(budget.limit),
+                human_bytes(budget.total),
+                human_bytes(budget.free)
+            ),
+        );
     }
-    Error::new(
-        error.code,
-        format!(
-            "{}; budget was {} of {} total, {} free before the load",
-            error.message,
-            human_bytes(budget.limit),
-            human_bytes(budget.total),
-            human_bytes(budget.free)
-        ),
-    )
+    if error.message.contains("tileiras") {
+        return Error::new(
+            error.code,
+            format!(
+                "{}; ensure CUDA Toolkit 13.2+ (`bin/tileiras`) is installed and on PATH",
+                error.message
+            ),
+        );
+    }
+    error.clone()
 }
 
 /// Whether a driver message reports an allocation failure.
 fn out_of_memory(message: &str) -> bool {
     message.contains("out of memory") || message.contains("OUT_OF_MEMORY")
+}
+
+fn format_driver_version(version: Option<u32>) -> String {
+    version.map_or_else(
+        || "unknown".to_owned(),
+        |raw| {
+            let major = raw / DRIVER_MAJOR_DIVISOR;
+            let minor = (raw % DRIVER_MAJOR_DIVISOR) / DRIVER_MINOR_DIVISOR;
+            format!("{major}.{minor}")
+        },
+    )
 }
 
 /// Announce the device, the budget derived from it and the operator's effective options, so the
@@ -256,11 +339,13 @@ fn report_environment(
     memory_bytes: u64,
     summary: &PackageSummary,
 ) {
+    let driver = format_driver_version(CudaDevice::driver_version().ok());
     tracing::info!(
         target: "infer::load",
         device = selection.device,
         gpu = %profile.name,
         architecture = %profile.architecture,
+        driver = %driver,
         sms = profile.multiprocessors,
         "cuda device {}: {} total, {} free",
         selection.device,
@@ -378,9 +463,8 @@ fn preflight(
     architecture: &str,
     budget: u64,
     selection: &Selection,
-) -> Result<PackageSummary> {
-    use infer_models::{QuantizedPackage, WeightEncoding};
-    let package = QuantizedPackage::open(path, infer_core::ModelId::ONE)?;
+) -> Result<(PackageSummary, QuantizedPackage)> {
+    let package = QuantizedPackage::open(path, ModelId::ONE)?;
     // The checkpoint's provider declares the precision preference; the device answers what it can
     // compute. A decoded fallback costs two bytes per element instead of the packed storage.
     let native_fp4 = package
@@ -388,7 +472,7 @@ fn preflight(
         .precision
         .resolve(|dtype| target.supports_compute(dtype))
         .storage
-        == infer_ir::DType::Fp4E2M1;
+        == DType::Fp4E2M1;
     let mut minimum = 0_u64;
     for weight in package.weights.values() {
         let bytes = if weight.encoding() == WeightEncoding::Nvfp4 && !native_fp4 {
@@ -406,7 +490,7 @@ fn preflight(
     }
     if minimum >= budget {
         return Err(Error::new(
-            infer_core::ErrorCode::Capacity,
+            ErrorCode::Capacity,
             format!(
                 "the checkpoint payload needs at least {} but the device budget is {}",
                 human_bytes(minimum),
@@ -418,7 +502,7 @@ fn preflight(
     // draft it measured 441/512 on GSM8K against 474 for canonical attention.
     let fast_supported = selection.draft_model.is_none()
         && native_fp4
-        && package.kv_cache_dtype == Some(infer_models::TensorDtype::F8E4m3)
+        && package.kv_cache_dtype == Some(TensorDtype::F8E4m3)
         && speculation::resolve(
             super::SpeculativeTokens::Auto,
             selection.max_num_batched_tokens,
@@ -434,9 +518,9 @@ fn preflight(
         selection.attention_profile,
         fast_supported,
     );
-    Ok(PackageSummary {
+    let summary = PackageSummary {
         provider: package.provider.metadata().name,
-        is_encoder: package.imported.model.backbone == infer_ir::BackboneKind::Encoder,
+        is_encoder: package.imported.model.backbone == BackboneKind::Encoder,
         layers: package.imported.model.mixers.len(),
         hidden: package.imported.model.hidden_size,
         vocab: package.imported.model.vocab_size,
@@ -453,16 +537,16 @@ fn preflight(
         payload_bytes: minimum,
         native_fp4,
         kv_cache: kv_cache_label(&package, selection.kv_cache_dtype),
-    })
+    };
+    Ok((summary, package))
 }
 
 /// KV storage the load selects, in operator terms: the explicit `--kv-cache-dtype`, else the
 /// package's declaration, else F32.
 const fn kv_cache_label(
-    package: &infer_models::QuantizedPackage,
+    package: &QuantizedPackage,
     explicit: Option<infer_ir::KvCacheEncoding>,
 ) -> &'static str {
-    use infer_models::TensorDtype;
     match (explicit, package.kv_cache_dtype) {
         (Some(encoding), _) => encoding.label(),
         (None, Some(TensorDtype::F8E4m3)) => "fp8",

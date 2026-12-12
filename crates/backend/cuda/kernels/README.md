@@ -37,10 +37,11 @@ cuTile 和 cuda-oxide 属于 [NVIDIA CUDA Rust](https://nvidia.github.io/cuda-ru
 
 | 交付 | 适用 | 制品 | 校验 |
 |---|---|---|---|
-| 内嵌（`kernels`） | 13.x 上已验证的 kernel | PTX 入库，编译时嵌入 | `kernels.py verify` 校验哈希与来源 |
-| Sidecar（`sidecar`） | 需要 SASS 的设备，比如 sm_89 / 驱动 550 | cubin 是构建产物，不入库 | 工具链 pin，加载时校验 manifest 与 digest |
+| 构建期编译（`build.rs`） | `dense-gemv`、`encoder-ops`、`expert-ops`、`grouped-int-dot`、`hyper-ops`、`inkling-ops` | 源码入库，Linux `tile` 构建时由 `nvcc --ptx` 编译到 `OUT_DIR` | 确定性浮点参数；CI 用 CUDA 13.2 保证 PTX 9.2 向下兼容 |
+| 冻结内嵌（`kernels`） | `oxide-attention`、`fa4-attention*`、`shared/vector-attention`、`image-preprocess*` | PTX / AOT bundle 入库，编译时嵌入 | `kernels.py verify` 校验哈希、来源与便携 PTX ≤ 9.2 |
+| Sidecar（`sidecar`） | 需要 SASS 的设备，比如 sm_89 / 驱动 550 | cubin 是构建产物，不入库 | 最低工具链基线，加载时校验 manifest 与 digest |
 
-内嵌制品保持入库：打包 CI 没有 nvcc，oxide 和 FA4 的生成器也难以进入 CI，而且制品哈希是调优缓存身份的一部分。
+活跃手写 CUDA C++ 内核通过 `crates/backend/cuda-kernels/build.rs` 在构建期直接由本机/CI 的 `nvcc` 编译为 PTX，不再签入 `.ptx` 产物，从而无需在清单中锁死单一 `nvcc` 版本；`oxide` 和 `FA4` 仍保留冻结内嵌制品。
 
 ## 清单与验收
 
@@ -50,7 +51,7 @@ make check-cuda-artifacts
 python3 tools/cuda/kernels.py verify --kernel oxide-attention
 ```
 
-一个清单登记 14 组制品的生成器、源文件、PTX、目标架构、符号和数值 profile。
+`tools/cuda/kernels.json` 登记 9 组冻结/legacy 制品的生成器、源文件、PTX、目标架构、符号和数值 profile。
 新增制品目录或 PTX 未登记会失败。源码和产物 SHA256 继续由原有 provenance/manifest
 持有，避免复制第二套哈希。6 个 `verify-artifact.py` 仅兼容转发到统一入口。
 

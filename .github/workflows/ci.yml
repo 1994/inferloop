@@ -199,13 +199,13 @@ jobs:
           sudo dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
           bounded_apt update
           bounded_apt install --yes --no-install-recommends \
-            libclang-dev cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2
+            libclang-dev cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 cuda-nvcc-13-2
           test -f /usr/local/cuda-13.2/include/crt/host_config.h
           echo 'CUDA_HOME=/usr/local/cuda-13.2' >> "$GITHUB_ENV"
           # cuda-bindings generates bindings from cuda.h without a rerun-if-changed on the
           # header; salt the cache with the installed toolkit package versions so an apt
           # update at the same path cannot reuse bindings generated from older headers.
-          echo "CUDA_TOOLKIT_CACHE_KEY=$(dpkg-query -W -f='${Package}=${Version}\n' cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 | sort | paste -sd, -)" >> "$GITHUB_ENV"
+          echo "CUDA_TOOLKIT_CACHE_KEY=$(dpkg-query -W -f='${Package}=${Version}\n' cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 cuda-nvcc-13-2 | sort | paste -sd, -)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: cuda-hosted
@@ -302,13 +302,13 @@ jobs:
           sudo dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
           bounded_apt update
           bounded_apt install --yes --no-install-recommends \
-            libclang-dev cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2
+            libclang-dev cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 cuda-nvcc-13-2
           test -f /usr/local/cuda-13.2/include/crt/host_config.h
           echo 'CUDA_HOME=/usr/local/cuda-13.2' >> "$GITHUB_ENV"
           # cuda-bindings generates bindings from cuda.h without a rerun-if-changed on the
           # header; salt the cache with the installed toolkit package versions so an apt
           # update at the same path cannot reuse bindings generated from older headers.
-          echo "CUDA_TOOLKIT_CACHE_KEY=$(dpkg-query -W -f='${Package}=${Version}\n' cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 | sort | paste -sd, -)" >> "$GITHUB_ENV"
+          echo "CUDA_TOOLKIT_CACHE_KEY=$(dpkg-query -W -f='${Package}=${Version}\n' cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 cuda-nvcc-13-2 | sort | paste -sd, -)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: ${{ matrix.target }}

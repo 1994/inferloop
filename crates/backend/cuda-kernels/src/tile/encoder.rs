@@ -22,8 +22,8 @@ use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Compiled portable `SM_80+` PTX built by `tools/cuda/kernels.py` from `encoder_ops.cu`.
-const PTX: &str = include_str!("../../../cuda/kernels/encoder-ops/encoder-ops-sm80.ptx");
+/// Compiled portable `SM_80+` PTX built from `encoder_ops.cu` during CUDA `tile` builds.
+const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/encoder-ops-sm80.ptx"));
 /// Threads per block for 256-thread row kernels.
 const BLOCK_THREADS_256: u32 = 256;
 /// Threads per block for 128-thread row/head kernels.

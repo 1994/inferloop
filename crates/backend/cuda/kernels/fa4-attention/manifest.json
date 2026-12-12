@@ -312,7 +312,7 @@
   ],
   "common_files": {
     "bridge.cu": "6f49f107cd4a400b47338658fc6cc974c14733df8e34ec68444bbb8790978c80",
-    "bridge.ptx": "128ff94a670760115d6cfa125e716f258a5f37ea08f889b5ad9fb44c8e714977",
+    "bridge.ptx": "8d501c214d892147c16ea7aa3fcdd5d590db743bec31a318e126f60319db36dd",
     "host.cpp.in": "d545c484619424ad1f975c2da01ce0cc047bdb053ff408180b15af1d7d5765b7",
     "LICENSE.upstream": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73",
     "upstream-files.json": "5cdef6bccd14cc6b95ad6935afba58abd266e8ecdc1e339929008d32fbd5f9ea",

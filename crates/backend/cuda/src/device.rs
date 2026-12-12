@@ -186,6 +186,13 @@ pub(crate) fn device_error(error: impl Display) -> InferError {
 }
 
 impl CudaDevice {
+    /// Verify external CUDA runtime prerequisites (`tileiras` for cuTile JIT) before loading.
+    /// # Errors
+    /// Returns `ErrorCode::Backend` with installation or PATH guidance if missing.
+    pub fn check_runtime_prerequisites() -> Result<()> {
+        jit::check_compiler()
+    }
+
     /// Enable cuTile's persistent compiled-kernel cache for subsequent captures, and the kernel
     /// identities tuning records are keyed by, scoped to this driver; each identity names its
     /// device, so any ordinal reuses its own.
@@ -355,7 +362,7 @@ impl CudaDevice {
     /// CUDA driver API version, used to invalidate measured kernel decisions.
     /// # Errors
     /// Returns a driver error when the installed driver cannot report its version.
-    pub(crate) fn driver_version() -> Result<u32> {
+    pub fn driver_version() -> Result<u32> {
         driver_version()
     }
 

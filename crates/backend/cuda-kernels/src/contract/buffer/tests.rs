@@ -1,4 +1,14 @@
-use super::{disjoint, span};
+use super::{Bf16, Fp8, Width, checked_byte_len, disjoint, span};
+
+#[test]
+fn checked_byte_len_scales_widths_and_rejects_overflow() {
+    assert_eq!(checked_byte_len(8, u8::BYTES).unwrap(), 8);
+    assert_eq!(checked_byte_len(8, Fp8::BYTES).unwrap(), 8);
+    assert_eq!(checked_byte_len(8, Bf16::BYTES).unwrap(), 16);
+    assert_eq!(checked_byte_len(8, f32::BYTES).unwrap(), 32);
+    assert!(checked_byte_len(usize::MAX, Bf16::BYTES).is_err());
+    assert!(checked_byte_len(usize::MAX, f32::BYTES).is_err());
+}
 
 #[test]
 fn a_span_covers_whole_elements() {

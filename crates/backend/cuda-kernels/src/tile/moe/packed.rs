@@ -19,10 +19,9 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// SM90+ PTX with programmatic dependent launch (Hopper and Blackwell).
-const PTX_SM90: &str = include_str!("../../../../cuda/kernels/expert-ops/expert-ops-sm90.ptx");
+const PTX_SM90: &str = include_str!(concat!(env!("OUT_DIR"), "/expert-ops-sm90.ptx"));
 /// Portable SM80+ PTX without programmatic dependent launch (Ampere and Ada).
-const PTX_PORTABLE: &str =
-    include_str!("../../../../cuda/kernels/expert-ops-portable/expert-ops-sm80.ptx");
+const PTX_PORTABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/expert-ops-sm80.ptx"));
 /// Threads of one block: eight warps, one output each.
 const THREADS: u32 = 256;
 /// Threads of one fused down+combine block: four warps so narrow row counts fill all SMs.

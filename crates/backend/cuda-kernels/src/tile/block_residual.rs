@@ -25,10 +25,9 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// SM90+ PTX with programmatic dependent launch and thread-block clusters (Hopper and Blackwell).
-const PTX_SM90: &str = include_str!("../../../cuda/kernels/inkling-ops/inkling-ops-sm90.ptx");
+const PTX_SM90: &str = include_str!(concat!(env!("OUT_DIR"), "/inkling-ops-sm90.ptx"));
 /// Portable SM75+ PTX without PDL or thread-block clusters (Turing, Ampere, Ada).
-const PTX_PORTABLE: &str =
-    include_str!("../../../cuda/kernels/inkling-ops-portable/inkling-ops-sm75.ptx");
+const PTX_PORTABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/inkling-ops-sm75.ptx"));
 /// Threads of element-wise and row launches.
 const THREADS: u32 = 256;
 /// Values of each source one depth-mix thread keeps in registers (the entry's `MIX_VALUES`).

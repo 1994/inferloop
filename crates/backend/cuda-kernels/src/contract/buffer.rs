@@ -186,7 +186,7 @@ impl<'a> Buffer<'a, u8> {
     }
 }
 
-impl<T: Width> Buffer<'_, T> {
+impl<'a, T: Width> Buffer<'a, T> {
     /// Elements `range` of this memory, kept alive by the same owner.
     /// # Errors
     /// Rejects a range that is reversed or runs past the end.
@@ -214,6 +214,18 @@ impl<T: Width> Buffer<'_, T> {
         })
     }
 
+    /// This memory viewed as raw bytes, kept alive by the same owner.
+    /// # Errors
+    /// Rejects a byte extent that overflows `usize`.
+    pub fn as_bytes(self) -> Result<Buffer<'a, u8>> {
+        Ok(Buffer {
+            address: self.address,
+            len: checked_byte_len(self.len, T::BYTES)?,
+            owner: self.owner,
+            element: PhantomData,
+        })
+    }
+
     /// Whether this memory and `other`'s share no byte; a span that overflows the address space
     /// counts as shared.
     #[must_use]
@@ -223,6 +235,12 @@ impl<T: Width> Buffer<'_, T> {
             span(other.address, other.len, U::BYTES),
         )
     }
+}
+
+/// Checked byte length for `len` elements of `width` bytes each.
+fn checked_byte_len(len: usize, width: usize) -> Result<usize> {
+    len.checked_mul(width)
+        .ok_or_else(|| Error::invalid("buffer byte extent overflows"))
 }
 
 /// The bytes of `len` elements of `width` bytes from `address`, if they fit the address space.

@@ -18,6 +18,7 @@ use std::fmt;
 use std::fs::File;
 use std::mem::size_of_val;
 use std::path::PathBuf;
+use std::ptr;
 use std::sync::Arc;
 
 /// Byte budget for reading the single-float optional PLE scale tensor.
@@ -151,6 +152,36 @@ fn map_ple_file(file: &File) -> Result<Mmap> {
         // Best-effort OS hint: random hash lookups still work without MADV_RANDOM.
     }
     Ok(mmap)
+}
+
+/// Temporarily switches `MADV_SEQUENTIAL` while streaming raw PLE tables, restoring `MADV_RANDOM`
+/// on drop so host-mmap lookups still avoid unnecessary readahead.
+#[cfg(unix)]
+struct SequentialAdvice<'a> {
+    maps: Vec<&'a Mmap>,
+}
+
+#[cfg(unix)]
+impl<'a> SequentialAdvice<'a> {
+    fn new(maps: Vec<&'a Mmap>) -> Self {
+        for map in &maps {
+            if map.advise(Advice::Sequential).is_err() {
+                // Best-effort OS hint for sequential streaming.
+            }
+        }
+        Self { maps }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SequentialAdvice<'_> {
+    fn drop(&mut self) {
+        for map in &self.maps {
+            if map.advise(Advice::Random).is_err() {
+                // Best-effort OS hint restoration.
+            }
+        }
+    }
 }
 
 fn decode_safetensors_row(dtype: TensorDtype, raw: &[u8], dst: &mut [f32]) -> Result<()> {
@@ -445,12 +476,28 @@ impl PleHostTable {
                 byte_len,
                 ..
             } => {
+                #[cfg(unix)]
+                let _advice = SequentialAdvice::new(vec![mmap]);
                 let bytes = &mmap[*offset..*offset + *byte_len];
                 for chunk in bytes.chunks(chunk_bytes) {
                     visit(chunk)?;
                 }
             }
             TableBacking::MappedShards { shards, .. } => {
+                #[cfg(unix)]
+                let _advice = {
+                    let mut unique = Vec::new();
+                    for shard in shards {
+                        let ptr = Arc::as_ptr(&shard.mmap);
+                        if !unique
+                            .iter()
+                            .any(|existing: &&Mmap| ptr::eq(*existing, ptr))
+                        {
+                            unique.push(shard.mmap.as_ref());
+                        }
+                    }
+                    SequentialAdvice::new(unique)
+                };
                 for shard in shards {
                     let bytes = &shard.mmap[shard.offset..shard.offset + shard.byte_len];
                     for chunk in bytes.chunks(chunk_bytes) {

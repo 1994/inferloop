@@ -29,6 +29,8 @@ LEGACY_SM120_KERNELS = frozenset(
         "vector-attention-combined",
     }
 )
+# Portable PTX kernels must stay loadable under the CUDA 13.2 minimum toolkit/driver (PTX 9.2).
+MAX_PORTABLE_PTX_VERSION = (9, 2)
 SHARED = re.compile(r"__shared_mem_([a-f0-9]{16})_([0-9a-f]+)\b")
 
 
@@ -135,6 +137,15 @@ def verify(entry, generated=None):
         re.search(r"\.target\s+" + re.escape(entry["target"]) + r"\b", text),
         "Unexpected PTX target",
     )
+    if entry["name"] not in LEGACY_SM120_KERNELS and entry["builder"] in {"nvcc", "fa4"}:
+        version_match = re.search(r"^\.version\s+(\d+)\.(\d+)\b", text, re.M)
+        require(version_match is not None, "Missing PTX ISA version directive")
+        ptx_version = (int(version_match.group(1)), int(version_match.group(2)))
+        require(
+            ptx_version <= MAX_PORTABLE_PTX_VERSION,
+            f"PTX kernel {entry['name']} emits .version {ptx_version[0]}.{ptx_version[1]}; "
+            "portable kernels must target PTX 9.2 or lower (CUDA 13.2+) for driver portability",
+        )
     symbols = re.findall(r"\.visible\s+\.entry\s+(\w+)\(", text)
     require(sorted(symbols) == sorted(entry["symbols"]), "Unexpected PTX entry points")
     if entry["builder"] == "oxide":

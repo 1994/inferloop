@@ -32,10 +32,9 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// SM90+ PTX with programmatic dependent launch (Hopper and Blackwell).
-const PTX_SM90: &str = include_str!("../../../../cuda/kernels/dense-gemv/dense-gemv-sm90.ptx");
+const PTX_SM90: &str = include_str!(concat!(env!("OUT_DIR"), "/dense-gemv-sm90.ptx"));
 /// Portable SM80+ PTX without programmatic dependent launch (Ampere and Ada).
-const PTX_PORTABLE: &str =
-    include_str!("../../../../cuda/kernels/dense-gemv-portable/dense-gemv-sm80.ptx");
+const PTX_PORTABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/dense-gemv-sm80.ptx"));
 /// Threads of one CTA for splits 1, 2 and 4: four warps.
 const THREADS: u32 = 128;
 /// Threads of one split-8 CTA: eight warps per narrow output row.

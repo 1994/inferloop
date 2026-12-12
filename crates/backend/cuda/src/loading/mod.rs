@@ -47,7 +47,8 @@ mod experts;
 mod head_padding;
 mod phase;
 mod ple;
-use crate::resident::dflash2::DraftWeights;
+mod staging;
+use crate::resident::dflash2::{DraftWeights, budget::fixed_bytes as dflash_fixed_bytes};
 use crate::resident::encoder::EncoderWeights;
 use crate::{
     device::CudaDevice,
@@ -62,7 +63,7 @@ use infer_ir::{
 };
 use infer_models::QuantizedPackage;
 use infer_spi::ImagePreprocessing;
-use ple::PleUploader;
+use ple::{PleBudget, PleUploader};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 /// Interleaved channels in a decoded RGB image.
@@ -97,6 +98,8 @@ pub struct LoadOptions {
     pub media: MediaLimits,
     /// Separate `DFlash2` draft package to speculate with; excludes an MTP depth.
     pub draft_model: Option<PathBuf>,
+    /// Total device-memory budget admitted by the caller (`None` uses all allocatable VRAM).
+    pub memory_budget: Option<u64>,
     /// How much device time to measure; fixed here because measurement points are captured.
     pub device_timing: infer_ir::DeviceTimingConfig,
 }
@@ -113,6 +116,7 @@ impl Default for LoadOptions {
             recurrent_profile: crate::RecurrentProfile::Bf16,
             media: MediaLimits::default(),
             draft_model: None,
+            memory_budget: None,
             device_timing: infer_ir::DeviceTimingConfig::default(),
         }
     }
@@ -493,9 +497,6 @@ impl LoadedModel {
         mut options: LoadOptions,
     ) -> Result<Self> {
         options.resolve_verification()?;
-        // Query hardware once: the profile keys machine-local tuning artifacts and derives the
-        // device budget policy, so no per-model or per-board table needs maintaining here.
-        let profile = device.profile()?.clone();
         let package_phase = phase::Phase::start(
             "package",
             format!(
@@ -503,15 +504,31 @@ impl LoadedModel {
                 root.as_ref().display()
             ),
         );
-        let mut package = QuantizedPackage::open(root, id).map_err(|e| package_phase.fail(&e))?;
+        let package = QuantizedPackage::open(root, id).map_err(|e| package_phase.fail(&e))?;
+        package_phase.finish();
+        Self::open_package(device, package, options)
+    }
+
+    /// Load an already-opened checkpoint package onto `device`.
+    /// # Errors
+    /// Rejects unsupported formats, invalid policies, budgets or CUDA loading errors.
+    pub fn open_package(
+        device: CudaDevice,
+        mut package: QuantizedPackage,
+        mut options: LoadOptions,
+    ) -> Result<Self> {
+        options.resolve_verification()?;
+        // Query hardware once: the profile keys machine-local tuning artifacts and derives the
+        // device budget policy, so no per-model or per-board table needs maintaining here.
+        let profile = device.profile()?.clone();
         if package.imported.model.backbone == BackboneKind::Encoder {
-            package_phase.finish();
             return Self::open_encoder(device, profile, package, &options);
         }
-        attach_draft(&mut package, &mut options).map_err(|e| package_phase.fail(&e))?;
-        let padding = pad_package(&mut package, &options).map_err(|e| package_phase.fail(&e))?;
-        require_kernel_geometry(&package.graph).map_err(|e| package_phase.fail(&e))?;
-        package_phase.finish();
+        let prep_phase = phase::Phase::start("prepare_graph", "lowering and padding model graph");
+        attach_draft(&mut package, &mut options).map_err(|e| prep_phase.fail(&e))?;
+        let padding = pad_package(&mut package, &options).map_err(|e| prep_phase.fail(&e))?;
+        require_kernel_geometry(&package.graph).map_err(|e| prep_phase.fail(&e))?;
+        prep_phase.finish();
         options.kv_cache = Some(match options.kv_cache {
             Some(explicit) => explicit,
             None => package.declared_kv_cache()?,
@@ -520,6 +537,7 @@ impl LoadedModel {
         if automatic_prefill {
             options.prefill_width = PREFILL_LANES;
         }
+        let free_before_load = device.allocatable_memory_bytes()?;
         let (mut weights, mut draft, tuning) =
             bindings::load(&device, &profile, &mut package, &options, &padding)?;
         let dflash2 = bind_dflash2(&device, &mut package, &weights)?;
@@ -535,27 +553,23 @@ impl LoadedModel {
         let vision = bind_vision_phase(&device, &mut package, options.media.vision())?;
         let towers = bind_towers_phase(&device, &mut package, options.media)?;
         let imported = package.imported.clone();
-        let ple = match (&package.imported.model.ple, package.ple_table.take()) {
-            (Some(spec), Some(table)) => {
-                let staging = weights
-                    .ple_staging
-                    .as_ref()
-                    .ok_or_else(|| Error::invariant("PLE staging allocation missing"))?;
-                Some(Mutex::new(PleUploader::new(
-                    &device,
+        let ple_budget = if package.imported.model.ple.is_some() {
+            PleBudget {
+                memory_budget: options.memory_budget,
+                backbone_used_bytes: free_before_load
+                    .saturating_sub(device.allocatable_memory_bytes()?),
+                shared_scratch_bytes: budget::shared_scratch_bytes(
+                    &package.graph,
+                    &weights,
+                    draft.as_ref(),
                     &profile,
-                    spec.clone(),
-                    table,
-                    staging,
-                )?))
+                )?,
+                extra_state_reserve_bytes: dflash_reserve_bytes(dflash2.as_deref(), &profile)?,
             }
-            (Some(_), None) => {
-                return Err(Error::invalid(
-                    "PLE capability requires a loaded per-layer embedding table",
-                ));
-            }
-            (None, _) => None,
+        } else {
+            PleBudget::default()
         };
+        let ple = bind_ple(&device, &profile, &mut package, &weights, ple_budget)?;
         let loaded = Self {
             device,
             profile,
@@ -1346,6 +1360,48 @@ fn bind_vision(
         return Ok(None);
     }
     LoadedVision::bind(device, package).map_err(|e| phase.fail(&e))
+}
+
+fn dflash_reserve_bytes(dflash2: Option<&DraftWeights>, profile: &DeviceProfile) -> Result<u64> {
+    dflash2
+        .map(|draft| {
+            dflash_fixed_bytes(
+                &draft.geometry,
+                draft.layers.len(),
+                profile.resident_states(),
+            )
+        })
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+fn bind_ple(
+    device: &CudaDevice,
+    profile: &DeviceProfile,
+    package: &mut QuantizedPackage,
+    weights: &ProgramWeights,
+    ple_budget: PleBudget,
+) -> Result<Option<Mutex<PleUploader>>> {
+    match (&package.imported.model.ple, package.ple_table.take()) {
+        (Some(spec), Some(table)) => {
+            let staging = weights
+                .ple_staging
+                .as_ref()
+                .ok_or_else(|| Error::invariant("PLE staging allocation missing"))?;
+            Ok(Some(Mutex::new(PleUploader::new(
+                device,
+                profile,
+                spec.clone(),
+                table,
+                staging,
+                ple_budget,
+            )?)))
+        }
+        (Some(_), None) => Err(Error::invalid(
+            "PLE capability requires a loaded per-layer embedding table",
+        )),
+        (None, _) => Ok(None),
+    }
 }
 
 #[cfg(test)]

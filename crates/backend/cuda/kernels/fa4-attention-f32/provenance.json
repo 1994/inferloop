@@ -25,9 +25,9 @@
     "/home/r/benchmarks/inference.rs/exact-shared-attention-2026-10-16/source-v8/crates/backend/cuda/kernels/fa4-attention-f32/bridge.ptx"
   ],
   "returncode": 0,
-  "compiler_version": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Tue_Sep_01_08:45:21_PDT_2026\nCuda compilation tools, release 13.4, V13.4.92\nBuild cuda_13.4.r13.4/compiler.38855100_0\n",
+  "compiler_version": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Fri_May_08_10:53:34_AM_PDT_2026\nCuda compilation tools, release 13.2, V13.2.86\nBuild cuda_13.2.r13.2/compiler.37953736_0\n",
   "source_sha256": "09ae42d2b2b45d4e8db4f3fb322e3298daaafdeee83bcd1092c61966b6436b9d",
-  "ptx_sha256": "b58c0e0e3cdb1ca8ee336004dfafa9761dcc326e16d967d06b4b8bb735c06fc6",
+  "ptx_sha256": "af62339a387b3d9169d05ecee27d136a137af32cd87f2ccccc3856396b65fcc3",
   "argument_count": 13,
   "profile": "F32 paged KV to BF16 RNE; existing BF16 AOT cores and readout unchanged"
 }

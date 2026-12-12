@@ -3,6 +3,7 @@ use super::{CudaDevice, device_error};
 use crate::constants::MAX_VERIFICATION_WIDTH;
 use crate::resident::buffers::{Operand, buffer};
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::Width;
 use infer_cuda_kernels::runtime::{DType, DeviceCopy};
 use infer_cuda_kernels::runtime::{Element, Staging};
 
@@ -65,5 +66,32 @@ impl<T: DType + DeviceCopy + Element> PinnedUpload<T> {
             .map_err(device_error)?
             .slice(offset..end)?;
         device.enqueue(|transfers| transfers.upload(&mut self.staging, destination, values))
+    }
+}
+
+impl PinnedUpload<u8> {
+    /// Enqueue a copy of raw `bytes` into `destination` starting at `byte_offset`.
+    /// # Errors
+    /// Rejects an out-of-range slice, more bytes than a staging slot holds, or a copy the driver
+    /// does not enqueue.
+    pub(crate) fn copy_bytes_at<O>(
+        &mut self,
+        device: &CudaDevice,
+        destination: &O,
+        byte_offset: usize,
+        bytes: &[u8],
+    ) -> Result<()>
+    where
+        O: Operand + ?Sized,
+        O::Marker: Width,
+    {
+        let end = byte_offset
+            .checked_add(bytes.len())
+            .ok_or_else(|| Error::invalid("staged upload byte offset overflow"))?;
+        let destination = buffer(destination)
+            .map_err(device_error)?
+            .as_bytes()?
+            .slice(byte_offset..end)?;
+        device.enqueue(|transfers| transfers.upload(&mut self.staging, destination, bytes))
     }
 }

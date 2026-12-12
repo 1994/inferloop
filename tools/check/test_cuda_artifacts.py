@@ -57,12 +57,17 @@ class ArtifactTests(unittest.TestCase):
                 kernels.verify(entry, generated)
 
     def test_changed_included_header_rejected(self):
-        entry = self.entries["inkling-ops"]
+        entry = {
+            **self.entries["fa4-attention-f32"],
+            "includes": ["crates/backend/kernel-api/include/infer_math.h"],
+        }
         with tempfile.TemporaryDirectory() as tmp:
-            for path in entry["includes"]:
-                copy = Path(tmp) / path
-                copy.parent.mkdir(parents=True, exist_ok=True)
-                copy.write_bytes((kernels.REPO / path).read_bytes() + b"\n")
+            header = Path(tmp) / "crates/backend/kernel-api/include/infer_math.h"
+            header.parent.mkdir(parents=True, exist_ok=True)
+            header.write_bytes(
+                (kernels.REPO / "crates/backend/kernel-api/include/infer_math.h").read_bytes()
+                + b"\n"
+            )
             with (
                 patch.object(kernels, "REPO", Path(tmp)),
                 self.assertRaisesRegex(ValueError, "regenerate the PTX"),
@@ -144,9 +149,33 @@ class ArtifactTests(unittest.TestCase):
                 kernels.rebuild(self.entries["oxide-attention"], args, "13.4.92")
 
     def test_new_sm120_ptx_target_rejected(self):
-        entry = {**self.entries["hyper-ops"], "target": "sm_120"}
+        entry = {**self.entries["fa4-attention-f32"], "target": "sm_120"}
         with self.assertRaisesRegex(ValueError, "targets sm_120"):
             kernels.verify(entry)
+
+    def test_excessive_ptx_version_rejected(self):
+        entry = self.entries["fa4-attention-f32"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / entry["name"]
+            shutil.copytree(kernels.ROOT / entry["name"], directory)
+            ptx_path = directory / entry["ptx"]
+            ptx_text = kernels.re.sub(
+                r"^\.version\s+\d+\.\d+\b",
+                ".version 9.5",
+                ptx_path.read_text(),
+                count=1,
+                flags=kernels.re.M,
+            )
+            ptx_path.write_text(ptx_text)
+            provenance = json.loads((directory / "provenance.json").read_text())
+            provenance["ptx_sha256"] = kernels.sha(ptx_path)
+            (directory / "provenance.json").write_text(json.dumps(provenance))
+            with (
+                patch.object(kernels, "ROOT", root),
+                self.assertRaisesRegex(ValueError, "PTX 9.2 or lower"),
+            ):
+                kernels.verify(entry)
 
 
 if __name__ == "__main__":

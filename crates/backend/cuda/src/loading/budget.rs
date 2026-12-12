@@ -195,24 +195,7 @@ impl LoadedModel {
             return Ok(0);
         }
         let profile = self.device().profile()?;
-        let mut bytes = prompt_scratch_bytes(
-            &self.graph,
-            &self.weights,
-            ProgramGeometry::new(&self.weights, true),
-            profile,
-        )?;
-        if let Some(draft) = &self.draft {
-            bytes = add(
-                bytes,
-                prompt_scratch_bytes(
-                    &draft.graph,
-                    &draft.weights,
-                    ProgramGeometry::new(&draft.weights, true),
-                    profile,
-                )?,
-            )?;
-        }
-        Ok(bytes)
+        shared_scratch_bytes(&self.graph, &self.weights, self.draft.as_ref(), profile)
     }
 
     /// KV bytes one block of `KV_BLOCK_TOKENS` positions occupies across every attention
@@ -227,6 +210,29 @@ impl LoadedModel {
         }
         kv_block_bytes(&self.graph, &self.weights)
     }
+}
+
+/// Device bytes of shared prompt scratch across the target and any attached MTP draft program.
+pub(super) fn shared_scratch_bytes(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    draft: Option<&super::Draft>,
+    profile: &DeviceProfile,
+) -> Result<u64> {
+    let mut bytes =
+        prompt_scratch_bytes(graph, weights, ProgramGeometry::new(weights, true), profile)?;
+    if let Some(draft) = draft {
+        bytes = add(
+            bytes,
+            prompt_scratch_bytes(
+                &draft.graph,
+                &draft.weights,
+                ProgramGeometry::new(&draft.weights, true),
+                profile,
+            )?,
+        )?;
+    }
+    Ok(bytes)
 }
 
 /// Joint quote for the pooled target, draft, prompt worker and resident slot homes.

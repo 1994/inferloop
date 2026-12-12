@@ -88,7 +88,11 @@ const fn pool_bound(width: usize) -> Option<usize> {
 /// Fill the tuning cache in a child; failure leaves the server its validated cache or defaults.
 #[cfg(cuda_backend)]
 fn run_preparation(device: usize) {
-    tracing::info!(target: "infer::tuning", "preparing CUDA tuning cache in an isolated process");
+    tracing::info!(
+        target: "infer::tuning",
+        "preparing CUDA tuning cache in an isolated process (first run measures kernels; subsequent starts reuse the cache)"
+    );
+    let started = Instant::now();
     // Measured here, as before a reuse, so the stamp compares readings of one process state.
     let launch = allocatable_bytes(device)
         .map(|free_bytes| Launch { free_bytes })
@@ -101,9 +105,23 @@ fn run_preparation(device: usize) {
             .env(WORKER_ENV, launch.marker());
         run_worker(&mut command)
     });
-    if let Err(error) = prepared {
-        tracing::warn!(target: "infer::tuning", %error,
-            "CUDA preparation failed; serving retains validated cache or conservative defaults");
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match prepared {
+        Ok(()) => {
+            tracing::info!(
+                target: "infer::tuning",
+                elapsed_ms,
+                "CUDA tuning preparation finished"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "infer::tuning",
+                %error,
+                elapsed_ms,
+                "CUDA preparation failed; serving retains validated cache or conservative defaults"
+            );
+        }
     }
 }
 
