@@ -1145,11 +1145,16 @@ impl CudaExecutor {
                 .values()
                 .filter_map(|state| state.slot.as_ref().map(|lease| lease.slot))
                 .collect();
+            // A homed sequence that has not leased yet keeps its prefill slot reserved; that
+            // slot is not in the busy set, so compaction must not target it.
+            let parked = self
+                .states
+                .values()
+                .any(|state| state.home.is_some() && state.slot.is_none());
             let movable = busy.iter().all(|slot| leased.contains(slot))
                 && leased.len() == busy.len()
-                // The draft engine keys its proposal requests by slot; until those rows move
-                // with the lease, only a draft without per-slot requests may compact.
-                && matches!(self.drafter, Drafter::None)
+                && !parked
+                && !matches!(self.drafter, Drafter::Head(Some(_)))
                 && pool.verify().is_some();
             if movable {
                 pool.compact(device)?
