@@ -5,6 +5,8 @@
 //! loaded as cubins and launched through the driver.
 pub mod artifact;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod attention;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod block_residual;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod core_module;

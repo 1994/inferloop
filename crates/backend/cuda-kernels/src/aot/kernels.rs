@@ -2,6 +2,7 @@
 //! remaining families report unsupported until migrated off `tile`.
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 use super::{
+    attention::{FatbinAttention, preload as preload_attention},
     block_residual::FatbinBlockResidual,
     core_module::core_entries,
     draft::{FatbinDraft, preload as preload_draft},
@@ -47,6 +48,7 @@ pub fn kernels(ordinal: usize) -> Kernels {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
     {
         let _ = core_entries(ordinal);
+        preload_attention(ordinal);
         preload_vision(ordinal);
         preload_draft(ordinal);
         preload_moe(ordinal);
@@ -63,6 +65,9 @@ pub fn kernels(ordinal: usize) -> Kernels {
         draft: Box::new(FatbinDraft::new(ordinal)),
         #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         draft: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        attention: Box::new(FatbinAttention::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         attention: Box::new(Unavailable),
         projection: Box::new(Unavailable),
         #[cfg(all(feature = "fatbin", target_os = "linux"))]

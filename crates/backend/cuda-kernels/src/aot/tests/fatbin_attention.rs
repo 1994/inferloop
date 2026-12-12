@@ -1,0 +1,719 @@
+use crate::aot::kernels;
+use crate::aot::runtime::{Allocation, Device, bf16, f8e4m3fn, f16};
+use crate::contract::attention::{
+    AppendBuffers, DecodeBuffers, DecodePlan, DenseBuffers, DensePlan, GROUPED_ROWS, KvBuffers,
+    KvCache, LanesAppendPlan, LanesDecodePlan, Partials, PooledAppendBuffers, PooledDecodeBuffers,
+    PooledPlan, PrefillAppendPlan, PrefillDecodePlan, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES,
+    VerifyDecodeBuffers,
+};
+use crate::contract::recording::Recording;
+use infer_core::Result;
+
+const TOL_F32: f32 = 1e-4;
+const TOL_HALF: f32 = 5e-4;
+const TOL_FP8: f32 = 5e-4;
+const BLOCK_CAP: usize = 32;
+
+fn idx_f32(index: usize) -> f32 {
+    f32::from(u16::try_from(index).expect("small test index"))
+}
+
+fn run_graph(device: &Device, record: impl FnOnce(&Recording<'_>) -> Result<()>) -> Result<()> {
+    let graph = device.capture(record)?;
+    device.submit(&graph)?;
+    device.synchronize()
+}
+
+fn assert_close(actual: &[f32], expected: &[f32], tol: f32, label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+    for (idx, (&got, &want)) in actual.iter().zip(expected.iter()).enumerate() {
+        let diff = (got - want).abs();
+        assert!(
+            diff <= tol,
+            "{label} mismatch at {idx}: got {got}, expected {want} (diff {diff} > {tol})"
+        );
+    }
+}
+
+fn scalar_gqa_ref(
+    q: &[f32],
+    k_hist: &[f32],
+    v_hist: &[f32],
+    [heads, kv_heads, dim]: [usize; 3],
+    [start_pos, end_pos]: [usize; 2],
+) -> Vec<f32> {
+    let group = heads / kv_heads;
+    let scale = 1.0 / idx_f32(dim).sqrt();
+    let mut out = vec![0.0f32; heads * dim];
+    for head in 0..heads {
+        let kv = head / group;
+        let q_vec = &q[head * dim..(head + 1) * dim];
+        let scores: Vec<f32> = (start_pos..=end_pos)
+            .map(|pos| {
+                let k_vec = &k_hist[(kv * BLOCK_CAP + pos) * dim..(kv * BLOCK_CAP + pos + 1) * dim];
+                let dot: f32 = q_vec.iter().zip(k_vec.iter()).map(|(&a, &b)| a * b).sum();
+                dot * scale
+            })
+            .collect();
+        let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+        let sum_w: f32 = weights.iter().sum();
+        for col in 0..dim {
+            let mut acc = 0.0f32;
+            for (step, pos) in (start_pos..=end_pos).enumerate() {
+                let v_val = v_hist[(kv * BLOCK_CAP + pos) * dim + col];
+                acc = weights[step].mul_add(v_val, acc);
+            }
+            out[head * dim + col] = acc / sum_w;
+        }
+    }
+    out
+}
+
+fn fp8_e4m3_round(val: f32) -> f32 {
+    let sign = if val.is_sign_negative() { -1.0 } else { 1.0 };
+    let mag = val.abs().min(448.0);
+    let rounded = if mag < (1.0 / 64.0) {
+        (mag * 512.0).round_ties_even() / 512.0
+    } else {
+        let exp = mag.log2().floor().clamp(-6.0, 8.0);
+        let step = (exp - 3.0).exp2();
+        ((mag / step).round_ties_even() * step).min(448.0)
+    };
+    sign * rounded
+}
+
+fn quantize_ref(buffers: KvBuffers<'_>, value: f32, scale: f32) -> f32 {
+    match buffers {
+        KvBuffers::Bf16 { .. } => bf16::from_f32(value).to_f32(),
+        KvBuffers::F16 { .. } => f16::from_f32(value).to_f32(),
+        KvBuffers::Fp8 { .. } => fp8_e4m3_round(value / scale) * scale,
+        KvBuffers::F32 { .. } => value,
+    }
+}
+
+fn assert_cache_parity(
+    device: &Device,
+    cache: KvCache<'_>,
+    (dec_buf, split_buf): (&Allocation<f32>, &Allocation<f32>),
+    (k_in, v_in, q_host): (&[f32], &[f32], &[f32]),
+    [heads, kv_heads, dim]: [usize; 3],
+    tol: f32,
+) {
+    let mut hist_k = vec![0.0f32; kv_heads * BLOCK_CAP * dim];
+    let mut hist_v = vec![0.0f32; kv_heads * BLOCK_CAP * dim];
+    for kv in 0..kv_heads {
+        for pos in 0..2 {
+            let src_off = (pos * kv_heads + kv) * dim;
+            let dst_off = (kv * BLOCK_CAP + pos) * dim;
+            for col in 0..dim {
+                hist_k[dst_off + col] =
+                    quantize_ref(cache.buffers, k_in[src_off + col], cache.scales[0]);
+                hist_v[dst_off + col] =
+                    quantize_ref(cache.buffers, v_in[src_off + col], cache.scales[1]);
+            }
+        }
+    }
+    let want = scalar_gqa_ref(q_host, &hist_k, &hist_v, [heads, kv_heads, dim], [0, 1]);
+    assert_close(
+        &device.read(dec_buf).expect("read decode"),
+        &want,
+        tol,
+        "decode_fmt",
+    );
+    assert_close(
+        &device.read(split_buf).expect("read split"),
+        &want,
+        tol,
+        "split_fmt",
+    );
+}
+
+fn verify_cache_ops(
+    device: &Device,
+    cache: KvCache<'_>,
+    (k_in, v_in, q_host): (&[f32], &[f32], &[f32]),
+    [heads, kv_heads, dim]: [usize; 3],
+    tol: f32,
+) {
+    let attn = &kernels(0).attention;
+    let first_k = device.upload(k_in[..kv_heads * dim].to_vec()).expect("fk");
+    let first_v = device.upload(v_in[..kv_heads * dim].to_vec()).expect("fv");
+    let second_k = device.upload(k_in[kv_heads * dim..].to_vec()).expect("sk");
+    let second_v = device.upload(v_in[kv_heads * dim..].to_vec()).expect("sv");
+    let pos_zero_meta = device.upload(vec![0i32, 1, 0, 0]).expect("mz");
+    let pos_one_meta = device.upload(vec![0i32, 1, 1, 0]).expect("mo");
+    let page_table = device.upload(vec![0i32]).expect("tbl");
+    let query_dev = device.upload(q_host.to_vec()).expect("q");
+    let dec_dev = device.zeros::<f32>(heads * dim).expect("out");
+    let split_dev = device.zeros::<f32>(heads * dim).expect("split_out");
+    let parts = 2;
+    let p_blocks = kv_heads * parts * GROUPED_ROWS;
+    let part_num = device.zeros::<f32>(p_blocks * dim).expect("num");
+    let part_max = device.zeros::<f32>(p_blocks).expect("max");
+    let part_den = device.zeros::<f32>(p_blocks).expect("sum");
+    let plan = DecodePlan {
+        heads,
+        kv_heads,
+        dim,
+        window: 2,
+        block: BLOCK_CAP,
+    };
+    let s_plan = SplitDecodePlan {
+        decode: plan,
+        parts,
+        groups: Some(kv_heads),
+    };
+    run_graph(device, |rec| {
+        attn.append(
+            rec,
+            AppendBuffers {
+                cache,
+                keys: first_k.buffer(),
+                values: first_v.buffer(),
+                metadata: pos_zero_meta.buffer(),
+                table: page_table.buffer(),
+            },
+        )?;
+        attn.append(
+            rec,
+            AppendBuffers {
+                cache,
+                keys: second_k.buffer(),
+                values: second_v.buffer(),
+                metadata: pos_one_meta.buffer(),
+                table: page_table.buffer(),
+            },
+        )?;
+        attn.decode(
+            rec,
+            plan,
+            DecodeBuffers {
+                output: dec_dev.buffer(),
+                query: query_dev.buffer(),
+                cache,
+                metadata: pos_one_meta.buffer(),
+                table: page_table.buffer(),
+            },
+        )?;
+        attn.decode_split(
+            rec,
+            s_plan,
+            Partials {
+                numerator: part_num.buffer(),
+                maxima: part_max.buffer(),
+                sums: part_den.buffer(),
+            },
+            DecodeBuffers {
+                output: split_dev.buffer(),
+                query: query_dev.buffer(),
+                cache,
+                metadata: pos_one_meta.buffer(),
+                table: page_table.buffer(),
+            },
+        )
+    })
+    .expect("append+decode+split");
+
+    assert_cache_parity(
+        device,
+        cache,
+        (&dec_dev, &split_dev),
+        (k_in, v_in, q_host),
+        [heads, kv_heads, dim],
+        tol,
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_attention_append_and_decode_all_kv_formats() {
+    const HEADS: usize = 4;
+    const KV_HEADS: usize = 2;
+    const DIM: usize = 8;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let total_kv = KV_HEADS * BLOCK_CAP * DIM;
+    let k_in: Vec<f32> = (0..2 * KV_HEADS * DIM)
+        .map(|i| idx_f32(i).mul_add(0.08, -0.5))
+        .collect();
+    let v_in: Vec<f32> = (0..2 * KV_HEADS * DIM)
+        .map(|i| idx_f32(i).mul_add(0.11, -0.4))
+        .collect();
+    let q_host: Vec<f32> = (0..HEADS * DIM)
+        .map(|i| idx_f32(i).mul_add(0.05, 0.2))
+        .collect();
+
+    let f32_keys = device.zeros::<f32>(total_kv).expect("kf");
+    let f32_vals = device.zeros::<f32>(total_kv).expect("vf");
+    verify_cache_ops(
+        &device,
+        KvCache {
+            buffers: KvBuffers::F32 {
+                keys: f32_keys.buffer(),
+                values: f32_vals.buffer(),
+            },
+            groups: KV_HEADS,
+            dim: DIM,
+            scales: [1.0, 1.0],
+        },
+        (&k_in, &v_in, &q_host),
+        [HEADS, KV_HEADS, DIM],
+        TOL_F32,
+    );
+
+    let bf16_keys = device.zeros::<bf16>(total_kv).expect("kb");
+    let bf16_vals = device.zeros::<bf16>(total_kv).expect("vb");
+    verify_cache_ops(
+        &device,
+        KvCache {
+            buffers: KvBuffers::Bf16 {
+                keys: bf16_keys.bf16_buffer(),
+                values: bf16_vals.bf16_buffer(),
+            },
+            groups: KV_HEADS,
+            dim: DIM,
+            scales: [1.0, 1.0],
+        },
+        (&k_in, &v_in, &q_host),
+        [HEADS, KV_HEADS, DIM],
+        TOL_HALF,
+    );
+
+    let half_keys = device.zeros::<f16>(total_kv).expect("kh");
+    let half_vals = device.zeros::<f16>(total_kv).expect("vh");
+    verify_cache_ops(
+        &device,
+        KvCache {
+            buffers: KvBuffers::F16 {
+                keys: half_keys.operand(),
+                values: half_vals.operand(),
+            },
+            groups: KV_HEADS,
+            dim: DIM,
+            scales: [1.0, 1.0],
+        },
+        (&k_in, &v_in, &q_host),
+        [HEADS, KV_HEADS, DIM],
+        TOL_HALF,
+    );
+
+    let quant8_keys = device.zeros::<f8e4m3fn>(total_kv).expect("k8");
+    let quant8_vals = device.zeros::<f8e4m3fn>(total_kv).expect("v8");
+    verify_cache_ops(
+        &device,
+        KvCache {
+            buffers: KvBuffers::Fp8 {
+                keys: quant8_keys.operand(),
+                values: quant8_vals.operand(),
+            },
+            groups: KV_HEADS,
+            dim: DIM,
+            scales: [0.25, 0.25],
+        },
+        (&k_in, &v_in, &q_host),
+        [HEADS, KV_HEADS, DIM],
+        TOL_FP8,
+    );
+}
+
+fn verify_decode_verify(
+    device: &Device,
+    cache: KvCache<'_>,
+    page_table: &Allocation<i32>,
+    got_pref: &[f32],
+    dplan: DecodePlan,
+) {
+    let attn = &kernels(0).attention;
+    let v_queries = [
+        device
+            .upload(vec![0.5f32; dplan.heads * dplan.dim])
+            .expect("vq0"),
+        device
+            .upload(vec![0.5f32; dplan.heads * dplan.dim])
+            .expect("vq1"),
+        device
+            .upload(vec![0.5f32; dplan.heads * dplan.dim])
+            .expect("vq2"),
+    ];
+    let v_outs = [
+        device.zeros::<f32>(dplan.heads * dplan.dim).expect("vo0"),
+        device.zeros::<f32>(dplan.heads * dplan.dim).expect("vo1"),
+        device.zeros::<f32>(dplan.heads * dplan.dim).expect("vo2"),
+    ];
+    let v_metas = [
+        device.upload(vec![0, 0, 0, 0]).expect("vm0"),
+        device.upload(vec![0, 0, 1, 0]).expect("vm1"),
+        device.upload(vec![0, 0, -1, 0]).expect("vm2"),
+    ];
+    let v_blocks = dplan.kv_heads * STACKED_ROWS;
+    let ver_num = device.zeros::<f32>(v_blocks * dplan.dim).expect("vn");
+    let ver_max = device.zeros::<f32>(v_blocks).expect("vx");
+    let ver_den = device.zeros::<f32>(v_blocks).expect("vs");
+    run_graph(device, |rec| {
+        attn.decode_verify(
+            rec,
+            SplitDecodePlan {
+                decode: dplan,
+                parts: 1,
+                groups: Some(dplan.kv_heads),
+            },
+            Partials {
+                numerator: ver_num.buffer(),
+                maxima: ver_max.buffer(),
+                sums: ver_den.buffer(),
+            },
+            VerifyDecodeBuffers {
+                outputs: [v_outs[0].buffer(), v_outs[1].buffer(), v_outs[2].buffer()],
+                queries: [
+                    v_queries[0].buffer(),
+                    v_queries[1].buffer(),
+                    v_queries[2].buffer(),
+                ],
+                metadata: [
+                    v_metas[0].buffer(),
+                    v_metas[1].buffer(),
+                    v_metas[2].buffer(),
+                ],
+                cache,
+                table: page_table.buffer(),
+            },
+        )
+    })
+    .expect("verify");
+    let stride = dplan.heads * dplan.dim;
+    assert_close(
+        &device.read(&v_outs[0]).expect("vo0"),
+        &got_pref[0..stride],
+        TOL_F32,
+        "ver0",
+    );
+    assert_close(
+        &device.read(&v_outs[1]).expect("vo1"),
+        &got_pref[stride..2 * stride],
+        TOL_F32,
+        "ver1",
+    );
+    assert_eq!(device.read(&v_outs[2]).expect("vo2"), vec![0.0f32; stride]);
+}
+
+fn verify_decode_lanes(
+    device: &Device,
+    cache: KvCache<'_>,
+    [key_rows, val_rows, query_dev]: [&Allocation<f32>; 3],
+    page_table: &Allocation<i32>,
+    got_pref: &[f32],
+    dplan: DecodePlan,
+) {
+    let attn = &kernels(0).attention;
+    let stride = dplan.heads * dplan.dim;
+    let lane_meta = device.upload(vec![0, 0, 0, 0, 0, 0, 1, 0]).expect("lmeta");
+    let l_blocks = 2 * dplan.kv_heads * GROUPED_ROWS;
+    let lane_num = device.zeros::<f32>(l_blocks * dplan.dim).expect("ln");
+    let lane_max = device.zeros::<f32>(l_blocks).expect("lx");
+    let lane_den = device.zeros::<f32>(l_blocks).expect("ls");
+    let lane_out = device.zeros::<f32>(2 * stride).expect("lout");
+    run_graph(device, |rec| {
+        attn.append_lanes(
+            rec,
+            LanesAppendPlan {
+                kv_heads: dplan.kv_heads,
+                lanes: 2,
+                per_lane: false,
+                table_rows: 1,
+                table_group: 2,
+            },
+            AppendBuffers {
+                cache,
+                keys: key_rows.buffer(),
+                values: val_rows.buffer(),
+                metadata: lane_meta.buffer(),
+                table: page_table.buffer(),
+            },
+        )?;
+        attn.decode_lanes(
+            rec,
+            LanesDecodePlan {
+                decode: dplan,
+                parts: 1,
+                lanes: 2,
+                per_lane: false,
+                table_rows: 1,
+                table_group: 2,
+            },
+            Partials {
+                numerator: lane_num.buffer(),
+                maxima: lane_max.buffer(),
+                sums: lane_den.buffer(),
+            },
+            DecodeBuffers {
+                output: lane_out.buffer(),
+                query: query_dev.buffer(),
+                cache,
+                metadata: lane_meta.buffer(),
+                table: page_table.buffer(),
+            },
+        )
+    })
+    .expect("lanes");
+    assert_close(
+        &device.read(&lane_out).expect("read lanes"),
+        got_pref,
+        TOL_F32,
+        "lanes",
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_attention_prefill_lanes_and_verify() {
+    const HEADS: usize = 2;
+    const KV_HEADS: usize = 1;
+    const DIM: usize = 8;
+    const LANES: usize = 2;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let attn = &kernels(0).attention;
+    let key_cache = device.zeros::<f32>(KV_HEADS * BLOCK_CAP * DIM).expect("kc");
+    let val_cache = device.zeros::<f32>(KV_HEADS * BLOCK_CAP * DIM).expect("vc");
+    let k_rows = vec![1.0f32; LANES * KV_HEADS * DIM];
+    let v_rows: Vec<f32> = (0..LANES * KV_HEADS * DIM)
+        .map(|i| idx_f32(i % DIM) + 1.0)
+        .collect();
+    let key_rows = device.upload(k_rows).expect("kr");
+    let val_rows = device.upload(v_rows).expect("vr");
+    let meta_buf = device.upload(vec![0i32, 2, 0, 0]).expect("meta");
+    let page_table = device.upload(vec![0i32]).expect("tbl");
+    let query_dev = device.upload(vec![0.5f32; LANES * HEADS * DIM]).expect("q");
+    let out_dev = device.zeros::<f32>(LANES * HEADS * DIM).expect("out");
+    let tiled_dev = device.zeros::<f32>(LANES * HEADS * DIM).expect("tiled");
+    let cache = KvCache {
+        buffers: KvBuffers::F32 {
+            keys: key_cache.buffer(),
+            values: val_cache.buffer(),
+        },
+        groups: KV_HEADS,
+        dim: DIM,
+        scales: [1.0, 1.0],
+    };
+    let dplan = DecodePlan {
+        heads: HEADS,
+        kv_heads: KV_HEADS,
+        dim: DIM,
+        window: 0,
+        block: BLOCK_CAP,
+    };
+    run_graph(&device, |rec| {
+        attn.append_prefill(
+            rec,
+            PrefillAppendPlan {
+                lanes: LANES,
+                rows: BLOCK_CAP,
+                block: BLOCK_CAP,
+            },
+            AppendBuffers {
+                cache,
+                keys: key_rows.buffer(),
+                values: val_rows.buffer(),
+                metadata: meta_buf.buffer(),
+                table: page_table.buffer(),
+            },
+        )?;
+        attn.decode_prefill(
+            rec,
+            PrefillDecodePlan {
+                decode: dplan,
+                lanes: LANES,
+            },
+            DecodeBuffers {
+                output: out_dev.buffer(),
+                query: query_dev.buffer(),
+                cache,
+                metadata: meta_buf.buffer(),
+                table: page_table.buffer(),
+            },
+        )?;
+        attn.decode_prefill_tiled(
+            rec,
+            PrefillDecodePlan {
+                decode: dplan,
+                lanes: LANES,
+            },
+            LANES,
+            DecodeBuffers {
+                output: tiled_dev.buffer(),
+                query: query_dev.buffer(),
+                cache,
+                metadata: meta_buf.buffer(),
+                table: page_table.buffer(),
+            },
+        )
+    })
+    .expect("prefill");
+    let got_pref = device.read(&out_dev).expect("read pref");
+    assert_close(
+        &got_pref,
+        &device.read(&tiled_dev).expect("read tiled"),
+        TOL_F32,
+        "prefill_tiled",
+    );
+    verify_decode_verify(&device, cache, &page_table, &got_pref, dplan);
+    verify_decode_lanes(
+        &device,
+        cache,
+        [&key_rows, &val_rows, &query_dev],
+        &page_table,
+        &got_pref,
+        dplan,
+    );
+}
+
+fn verify_dense_sdpa(device: &Device, heads: usize, kv_heads: usize, dim: usize) {
+    let attn = &kernels(0).attention;
+    let q_dense = vec![1.0f32; 2 * heads * dim];
+    let k_dense = vec![0.5f32; 2 * kv_heads * dim];
+    let mut v_dense = vec![0.0f32; 2 * kv_heads * dim];
+    v_dense[0..dim].fill(1.0);
+    v_dense[dim..2 * dim].fill(3.0);
+    let queries_dev = device.upload(q_dense).expect("qd");
+    let keys_dev = device.upload(k_dense).expect("kd");
+    let vals_dev = device.upload(v_dense).expect("vd");
+    let out_dev = device.zeros::<f32>(2 * heads * dim).expect("od");
+    run_graph(device, |rec| {
+        attn.dense(
+            rec,
+            DensePlan {
+                head_width: dim,
+                online: true,
+                tiles: [1, 1, 1],
+                group: heads / kv_heads,
+                value_width: dim,
+                mask: 1,
+                query_rows: 2,
+                key_rows: 2,
+                tokens: 2,
+                scale: 1.0 / idx_f32(dim).sqrt(),
+                frame_tokens: 2,
+                queries: 2,
+                query_start: 0,
+                left: 0,
+                right: 0,
+            },
+            DenseBuffers {
+                out: out_dev.buffer(),
+                query: queries_dev.buffer(),
+                key: keys_dev.buffer(),
+                value: vals_dev.buffer(),
+            },
+        )
+    })
+    .expect("dense");
+    let got_d = device.read(&out_dev).expect("read dense");
+    assert_close(&got_d[0..heads * dim], &[1.0f32; 16], TOL_F32, "dense_row0");
+    assert_close(&got_d[heads * dim..], &[2.0f32; 16], TOL_F32, "dense_row1");
+}
+
+fn verify_pooled_slot(device: &Device, heads: usize, kv_heads: usize, dim: usize) {
+    let attn = &kernels(0).attention;
+    let (cols, fields, tbl_slots) = (16, 4, 4);
+    let ctrl_dev = device.zeros::<i32>(6 * cols).expect("ctrl");
+    let t0 = device.zeros::<i32>(tbl_slots).expect("t0");
+    let t1 = device.zeros::<i32>(tbl_slots).expect("t1");
+    let t2 = device.zeros::<i32>(tbl_slots).expect("t2");
+    let t3 = device.zeros::<i32>(tbl_slots).expect("t3");
+    let hdr_bits = i32::from_ne_bytes(0.25f32.to_ne_bytes());
+    let hdr_dev = device.upload(vec![hdr_bits, hdr_bits, 4]).expect("hdr");
+    let mut meta = vec![-1i32; VERIFY_LANES * fields];
+    meta[2] = 0;
+    meta[fields + 2] = 1;
+    let meta_dev = device.upload(meta).expect("pmeta");
+    let kv_elems = kv_heads * BLOCK_CAP * dim;
+    let k_cache = device.zeros::<f8e4m3fn>(kv_elems).expect("pk");
+    let v_cache = device.zeros::<f8e4m3fn>(kv_elems).expect("pv");
+    let k_rows = device
+        .upload(vec![1.0f32; VERIFY_LANES * kv_heads * dim])
+        .expect("pkr");
+    let mut pv_vals = vec![2.0f32; VERIFY_LANES * kv_heads * dim];
+    pv_vals[kv_heads * dim..2 * kv_heads * dim].fill(4.0);
+    let v_rows = device.upload(pv_vals).expect("pvr");
+    let q_dev = device
+        .upload(vec![0.5f32; VERIFY_LANES * heads * dim])
+        .expect("pq");
+    let out_dev = device.zeros::<f32>(VERIFY_LANES * heads * dim).expect("po");
+    let p_blocks = kv_heads * STACKED_ROWS;
+    let num_part = device.zeros::<f32>(p_blocks * dim).expect("pnum");
+    let max_part = device.zeros::<f32>(p_blocks).expect("pmax");
+    let den_part = device.zeros::<f32>(p_blocks).expect("psum");
+
+    let pooled_plan = PooledPlan {
+        heads,
+        kv_heads,
+        dim,
+        parts: 1,
+        columns: cols,
+        fields,
+        full_batch: 1,
+        first: 0,
+        batch: 1,
+    };
+    run_graph(device, |rec| {
+        attn.append_pooled(
+            rec,
+            pooled_plan,
+            PooledAppendBuffers {
+                control: ctrl_dev.buffer(),
+                tables: [t0.buffer(), t1.buffer(), t2.buffer(), t3.buffer()],
+                header: hdr_dev.buffer(),
+                metadata: meta_dev.buffer(),
+                keys: k_cache.operand(),
+                values: v_cache.operand(),
+                key_rows: k_rows.buffer(),
+                value_rows: v_rows.buffer(),
+            },
+        )?;
+        attn.decode_pooled(
+            rec,
+            pooled_plan,
+            PooledDecodeBuffers {
+                output: out_dev.buffer(),
+                partials: Partials {
+                    numerator: num_part.buffer(),
+                    maxima: max_part.buffer(),
+                    sums: den_part.buffer(),
+                },
+                queries: q_dev.buffer(),
+                keys: k_cache.operand(),
+                values: v_cache.operand(),
+                control: ctrl_dev.buffer(),
+            },
+        )
+    })
+    .expect("pooled");
+    let got_po = device.read(&out_dev).expect("read po");
+    let row_elems = heads * dim;
+    assert_close(
+        &got_po[0..row_elems],
+        &vec![2.0f32; row_elems],
+        TOL_FP8,
+        "pooled_l0",
+    );
+    assert_close(
+        &got_po[row_elems..2 * row_elems],
+        &vec![3.0f32; row_elems],
+        TOL_FP8,
+        "pooled_l1",
+    );
+    assert_eq!(&got_po[2 * row_elems..], &vec![0.0f32; row_elems]);
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_attention_dense_and_pooled() {
+    const HEADS: usize = 2;
+    const KV_HEADS: usize = 1;
+    const DIM: usize = 8;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    verify_dense_sdpa(&device, HEADS, KV_HEADS, DIM);
+    verify_pooled_slot(&device, HEADS, KV_HEADS, DIM);
+}
