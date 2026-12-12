@@ -493,8 +493,8 @@ fn attention_graph(lanes: usize) -> Result<(DataflowGraph, TensorId)> {
 #[test]
 fn target_attention_profile_eligibility_matrix_is_explicit() -> Result<()> {
     let (graph, state) = attention_graph(128)?;
-    let compiled = cfg!(all(target_os = "linux", target_arch = "x86_64"));
-    for architecture in ["sm_90", "sm_100", "sm_103", "sm_120"] {
+    let compiled = cfg!(target_os = "linux");
+    for architecture in ["sm_80", "sm_89", "sm_90", "sm_100", "sm_103", "sm_120"] {
         for fp8 in [false, true] {
             let mut weights = fixture_weights();
             weights.prefill_width = 128;
@@ -507,13 +507,8 @@ fn target_attention_profile_eligibility_matrix_is_explicit() -> Result<()> {
                 crate::AttentionProfile::Fp16,
             ] {
                 weights.attention_profile = profile;
-                let target = compiled
-                    && fp8
-                    && match profile {
-                        crate::AttentionProfile::Bf16 => true,
-                        crate::AttentionProfile::Fp16 => architecture == "sm_120",
-                        crate::AttentionProfile::Canonical => false,
-                    };
+                let target =
+                    compiled && fp8 && !matches!(profile, crate::AttentionProfile::Canonical);
                 assert_eq!(eligible(architecture, &graph, &weights, 128,), target);
                 for draft in [false, true] {
                     assert_eq!(
@@ -531,7 +526,7 @@ fn target_attention_profile_eligibility_matrix_is_explicit() -> Result<()> {
     weights.attention_profile = crate::AttentionProfile::Bf16;
     let mut unsupported = graph;
     if let TensorOp::Attention { query_heads, .. } = &mut unsupported.nodes[3].op {
-        *query_heads = 8;
+        *query_heads = 7;
     }
     assert!(!eligible("sm_120", &unsupported, &weights, 128,));
     assert!(!eligible_with_role(

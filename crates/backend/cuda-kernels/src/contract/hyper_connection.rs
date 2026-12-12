@@ -13,6 +13,8 @@ pub const QSA_MAX_IDX_DIM: usize = 256;
 pub const QSA_MAX_TOP_BLOCKS: usize = 512;
 /// Maximum attention head width supported by `qsa_attend_*` warp-per-head registers.
 pub const QSA_MAX_HEAD_DIM: usize = 256;
+/// Maximum KV splits used by `FlashInfer` QSA sparse paged attention (`>= 2` skips output gate).
+pub const QSA_MAX_SPLITS: usize = 16;
 
 /// Geometry and numeric contract for one block-pooled sparse attention step.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +53,17 @@ pub struct SparseAttentionPlan {
     pub norm_offset: f32,
 }
 
+/// Scratch buffers for `FlashInfer` Tensor-Core QSA (`head_dim == 256`, `Fp8`/`Bf16` KV).
+pub struct SparseQsaScratch<'a> {
+    pub q_bf16: Buffer<'a, Bf16>,
+    pub indices: Buffer<'a, i32>,
+    pub token_to_req: Buffer<'a, i32>,
+    pub partial_out: Buffer<'a, f32>,
+    pub partial_lse: Buffer<'a, f32>,
+    pub topk_tokens: usize,
+    pub max_splits: usize,
+}
+
 /// Device buffers bound to one block-pooled sparse attention step.
 pub struct SparseAttentionBuffers<'a> {
     pub out: Buffer<'a, f32>,
@@ -65,6 +78,7 @@ pub struct SparseAttentionBuffers<'a> {
     pub selected_counts: Buffer<'a, i32>,
     pub metadata: Buffer<'a, i32>,
     pub table: Buffer<'a, i32>,
+    pub flashinfer_qsa: Option<SparseQsaScratch<'a>>,
 }
 
 /// Common `[rows, streams, width]` geometry for multi-stream residual launches.

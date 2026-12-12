@@ -158,7 +158,7 @@ impl Capture<'_> {
             }
         }
         .map_err(error)?;
-        let (selected_blocks, selected_counts) =
+        let (selected_blocks, selected_counts, flashinfer_qsa) =
             self.attention.sparse_scratch(row_count, plan.top_blocks)?;
         let buffers = SparseAttentionBuffers {
             out: buffer(output)?,
@@ -173,6 +173,7 @@ impl Capture<'_> {
             selected_counts: buffer(selected_counts)?,
             metadata: self.metadata,
             table: self.table,
+            flashinfer_qsa,
         };
         self.weights
             .kernels

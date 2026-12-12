@@ -85,27 +85,51 @@ fn specialized_facts_stay_unknown_until_sourced() {
 fn hardware_support_table_reports_kernel_tiers_and_roofline_rates() {
     let a100 = Arch::Sm80.hardware_support();
     assert!(a100.kernels.fatbins_sm75 && a100.kernels.fatbins_sm80);
-    assert!(!a100.kernels.pdl_and_clusters && !a100.kernels.fa4_bf16 && !a100.kernels.native_fp8);
+    assert!(
+        !a100.kernels.pdl_and_clusters
+            && a100.kernels.flashinfer_prefill
+            && a100.kernels.flashinfer_qsa
+            && !a100.kernels.native_fp8
+    );
     let a100_rates = a100.tensor_rates.expect("Sm80 tensor rates");
     assert!(a100_rates.fp8.is_none() && a100_rates.fp4.is_none());
 
     let h200 = Arch::Sm90.hardware_support();
-    assert!(h200.kernels.pdl_and_clusters && h200.kernels.fa4_bf16 && h200.kernels.native_fp8);
-    assert!(!h200.kernels.native_nvfp4 && !h200.kernels.fa4_f16);
+    assert!(
+        h200.kernels.pdl_and_clusters
+            && h200.kernels.flashinfer_prefill
+            && h200.kernels.flashinfer_qsa
+            && h200.kernels.native_fp8
+    );
+    assert!(!h200.kernels.native_nvfp4);
     let h200_rates = h200.tensor_rates.expect("Sm90 tensor rates");
     assert!(h200_rates.fp8.is_some() && h200_rates.fp4.is_none());
 
     let b200 = Arch::Sm100.hardware_support();
     let b300 = Arch::Sm103.hardware_support();
-    assert!(b200.kernels.fa4_bf16 && b200.kernels.native_nvfp4 && b200.kernels.pdl_and_clusters);
-    assert!(b300.kernels.fa4_bf16 && b300.kernels.native_nvfp4 && b300.kernels.pdl_and_clusters);
+    assert!(
+        b200.kernels.flashinfer_prefill
+            && b200.kernels.flashinfer_qsa
+            && b200.kernels.native_nvfp4
+            && b200.kernels.pdl_and_clusters
+    );
+    assert!(
+        b300.kernels.flashinfer_prefill
+            && b300.kernels.flashinfer_qsa
+            && b300.kernels.native_nvfp4
+            && b300.kernels.pdl_and_clusters
+    );
     let b200_rates = b200.tensor_rates.expect("Sm100 tensor rates");
     let b300_rates = b300.tensor_rates.expect("Sm103 tensor rates");
     assert!(b300_rates.fp4.expect("Sm103 fp4") > b200_rates.fp4.expect("Sm100 fp4"));
     assert_eq!(b200_rates.fp8, b300_rates.fp8);
 
     let rtx5090 = Arch::Sm120.hardware_support();
-    assert!(rtx5090.kernels.fa4_bf16 && rtx5090.kernels.fa4_f16 && rtx5090.kernels.simt_attention);
+    assert!(
+        rtx5090.kernels.flashinfer_prefill
+            && rtx5090.kernels.flashinfer_qsa
+            && rtx5090.kernels.simt_attention
+    );
     assert!(rtx5090.kernels.native_nvfp4);
     assert!(h200.kernels.simt_attention && a100.kernels.simt_attention);
 
@@ -116,14 +140,17 @@ fn hardware_support_table_reports_kernel_tiers_and_roofline_rates() {
             && future.kernels.pdl_and_clusters
     );
     assert!(future.tensor_rates.is_none());
+}
 
+#[test]
+fn kernel_matrix_reports_flashinfer_and_roofline_tiers() {
     let h200_matrix = Arch::Sm90.kernel_matrix();
     assert_eq!(h200_matrix.architecture, "sm_90");
     assert_eq!(
         h200_matrix
             .tiers
             .iter()
-            .find(|t| t.tier == "fa4_bf16")
+            .find(|t| t.tier == "flashinfer_prefill")
             .map(|t| t.status),
         Some(KernelTierStatus::Active)
     );
@@ -150,15 +177,24 @@ fn hardware_support_table_reports_kernel_tiers_and_roofline_rates() {
         ada_matrix
             .tiers
             .iter()
-            .find(|t| t.tier == "fa4_bf16")
+            .find(|t| t.tier == "flashinfer_prefill")
             .map(|t| t.status),
-        Some(KernelTierStatus::Fallback)
+        Some(KernelTierStatus::Active)
     );
     assert_eq!(
         ada_matrix
             .tiers
             .iter()
             .find(|t| t.tier == "roofline_concurrency")
+            .map(|t| t.status),
+        Some(KernelTierStatus::Fallback)
+    );
+    let volta_matrix = Arch::Sm70.kernel_matrix();
+    assert_eq!(
+        volta_matrix
+            .tiers
+            .iter()
+            .find(|t| t.tier == "flashinfer_prefill")
             .map(|t| t.status),
         Some(KernelTierStatus::Fallback)
     );

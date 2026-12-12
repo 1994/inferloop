@@ -9,9 +9,7 @@ use crate::constants::PREFILL_LANES;
 use crate::constants::PREFILL_SPLIT_K;
 use crate::mlp::ProjectionWeight;
 use crate::resident::arena::ActivationArena;
-use crate::resident::attention_mma::catalog::DIM;
-use crate::resident::attention_mma::catalog::KV_HEADS;
-use crate::resident::attention_mma::catalog::workspace_bytes;
+use crate::resident::attention_mma::catalog::{max_eligible_widths, workspace_bytes_for};
 use crate::resident::attention_mma::eligible;
 use crate::resident::capacity::for_model;
 use crate::resident::dflash2::budget::pooled_bytes;
@@ -924,14 +922,22 @@ pub(super) fn program_price(
     let mut per_token = 0;
     bytes = add(bytes, attention_scratch(graph)?)?;
     let max_prompt = geometry.prompts.into_iter().max().unwrap_or(0);
-    if eligible(&profile.architecture, graph, weights, max_prompt) {
-        let fixed = workspace_bytes(0, max_prompt)?;
+    if eligible(&profile.architecture, graph, weights, max_prompt)
+        && let Some((q_width, kv_width)) = max_eligible_widths(
+            &profile.architecture,
+            graph,
+            weights,
+            weights.fusion.is_some(),
+            max_prompt,
+        )
+    {
+        let fixed = workspace_bytes_for(0, max_prompt, q_width, kv_width)?;
         bytes = add(
             bytes,
             u64::try_from(fixed).map_err(|_| Error::invalid("MMA scratch budget"))?,
         )?;
         // One BF16 K/V pair shared across every attention layer, not one pair per layer.
-        let token = KV_HEADS * DIM * 2 * size_of::<bf16>();
+        let token = kv_width * 2 * size_of::<bf16>();
         per_token = add(
             per_token,
             u64::try_from(token).map_err(|_| Error::invalid("MMA token budget"))?,

@@ -50,8 +50,8 @@ pub use geometry::{
     RECURRENT_RANK, SwigluSearch,
 };
 pub use hyper_connection::{
-    HyperConnectionOps, QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
-    SparseAttentionBuffers, SparseAttentionPlan, StreamShape,
+    HyperConnectionOps, QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_SPLITS, QSA_MAX_TOP_BLOCKS,
+    QSA_RAW_RING_SLOTS, SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamShape,
 };
 pub use kernels::{
     CONV_HISTORY, ChunkBuffers, ConvBuffers, DeltaBuffers, DenseSegment, ExpertSwigluRecorded,

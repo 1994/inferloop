@@ -31,10 +31,10 @@ fn entry() -> Entry {
         architecture: "sm_120".into(),
         profile: PROFILE.into(),
         selected: Choice::Mma {
-            variant: Variant::Sm120,
+            variant: Variant::FlashInfer,
         },
         trials: vec![Trial {
-            variant: Variant::Sm120,
+            variant: Variant::FlashInfer,
             fixtures: 4,
             elements: 4 * 128 * 24 * 256,
             max_f64_error: 0.002,
@@ -64,9 +64,7 @@ fn float_cache_evidence_cannot_reuse_fp8_or_short_only_proofs() {
     e.trials[0].reverse.pop();
     assert!(!e.valid());
     let mut e = entry();
-    e.selected = Choice::Mma {
-        variant: Variant::Hopper,
-    };
+    e.architecture = "sm_70".into();
     assert!(!e.valid());
 }
 #[test]

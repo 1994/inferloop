@@ -20,16 +20,16 @@ const NVCC_BIN: &str = "nvcc";
 const KERNELS_DIR: &str = "kernels";
 const INCLUDE_DIR: &str = "../kernel-api/include";
 const SHARED_HEADER: &str = "../kernel-api/include/infer_math.h";
-const OPT_FLAGS: [&str; 8] = [
-    "-O3",
+const FLASHINFER_INCLUDE_DIR: &str = "third_party/flashinfer/include";
+const FLASHINFER_MANIFEST: &str = "third_party/flashinfer/upstream.json";
+const COMMON_FLAGS: [&str; 4] = ["-O3", "--fatbin", "--compress-mode=size", "--threads=0"];
+const STRICT_FP_FLAGS: [&str; 4] = [
     "--fmad=false",
     "--ftz=false",
     "--prec-div=true",
     "--prec-sqrt=true",
-    "--fatbin",
-    "--compress-mode=size",
-    "--threads=0",
 ];
+const FLASHINFER_FLAGS: [&str; 2] = ["-std=c++17", "--use_fast_math"];
 /// Preferred native SASS cubin targets embedded in each fatbin, intersected with what the active
 /// `nvcc` reports via `--list-gpu-code`.
 const TARGET_SMS: [u32; 7] = [75, 80, 86, 89, 90, 100, 120];
@@ -56,6 +56,7 @@ struct KernelTarget {
     sm90_ptx: bool,
     virtual_arch: VirtualArch,
     needs_include: bool,
+    flashinfer: bool,
 }
 
 impl KernelTarget {
@@ -67,6 +68,7 @@ impl KernelTarget {
             sm90_ptx: false,
             virtual_arch: VirtualArch::CapSm90,
             needs_include: false,
+            flashinfer: false,
         }
     }
 
@@ -85,6 +87,11 @@ impl KernelTarget {
         self
     }
 
+    const fn with_flashinfer(mut self) -> Self {
+        self.flashinfer = true;
+        self
+    }
+
     fn source_path(self, kernels_dir: &Path) -> PathBuf {
         kernels_dir.join(self.name).join(self.source)
     }
@@ -94,7 +101,7 @@ impl KernelTarget {
     }
 }
 
-const KERNEL_TARGETS: [KernelTarget; 11] = [
+const KERNEL_TARGETS: [KernelTarget; 13] = [
     KernelTarget::new("grouped-int-dot", "grouped_int_dot.cu", SM75),
     KernelTarget::new("inkling-ops", "inkling_ops.cu", SM75)
         .with_sm90_ptx()
@@ -116,13 +123,23 @@ const KERNEL_TARGETS: [KernelTarget; 11] = [
     KernelTarget::new("vector-attention-combined", "v-combined.cu", SM80)
         .with_sm90_ptx()
         .with_native_arch(),
+    KernelTarget::new("flashinfer-prefill", "flashinfer_prefill.cu", SM80)
+        .with_sm90_ptx()
+        .with_native_arch()
+        .with_flashinfer(),
+    KernelTarget::new("flashinfer-qsa", "flashinfer_qsa.cu", SM80)
+        .with_sm90_ptx()
+        .with_native_arch()
+        .with_flashinfer(),
 ];
 
-fn main() -> StdResult<(), Box<dyn Error>> {
+fn main() -> BuildResult<()> {
+    println!("cargo:rerun-if-changed=build.rs");
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
+    emit_flashinfer_metadata(&manifest_dir)?;
     if env::var("CARGO_CFG_TARGET_OS")? != "linux" || env::var_os("CARGO_FEATURE_TILE").is_none() {
         return Ok(());
     }
-    println!("cargo:rerun-if-changed=build.rs");
     for var in [
         "CUDA_NVCC",
         "CUDA_TOOLKIT_PATH",
@@ -132,14 +149,15 @@ fn main() -> StdResult<(), Box<dyn Error>> {
     ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let kernels_dir = manifest_dir.join(KERNELS_DIR);
     let include_dir = manifest_dir.join(INCLUDE_DIR);
-    emit_rerun_sources(&manifest_dir, &kernels_dir);
+    let flashinfer_include = manifest_dir.join(FLASHINFER_INCLUDE_DIR);
+    ensure_flashinfer_headers(&flashinfer_include)?;
+    emit_rerun_sources(&manifest_dir, &kernels_dir, &flashinfer_include)?;
 
-    let nvcc = find_nvcc().map_err(|err| -> Box<dyn Error> { err })?;
-    let supported_sms = supported_gpu_codes(&nvcc).map_err(|err| -> Box<dyn Error> { err })?;
+    let nvcc = find_nvcc()?;
+    let supported_sms = supported_gpu_codes(&nvcc)?;
     if !supported_sms.contains(&SM90) {
         return Err(format!(
             "{} does not report sm_{SM90} in `--list-gpu-code`; install CUDA Toolkit 13.2+",
@@ -155,6 +173,7 @@ fn main() -> StdResult<(), Box<dyn Error>> {
             let kernels_dir = &kernels_dir;
             let out_dir = &out_dir;
             let include_dir = &include_dir;
+            let flashinfer_include = &flashinfer_include;
             let supported_sms = &supported_sms;
             handles.push(scope.spawn(move || {
                 compile_target(
@@ -162,6 +181,7 @@ fn main() -> StdResult<(), Box<dyn Error>> {
                     kernels_dir,
                     out_dir,
                     include_dir,
+                    flashinfer_include,
                     supported_sms,
                     target,
                 )
@@ -177,22 +197,80 @@ fn main() -> StdResult<(), Box<dyn Error>> {
             .collect()
     });
     for result in results {
-        result.map_err(|err| -> Box<dyn Error> { err })?;
+        result?;
     }
     Ok(())
 }
 
-fn emit_rerun_sources(manifest_dir: &Path, kernels_dir: &Path) {
+fn emit_rerun_sources(
+    manifest_dir: &Path,
+    kernels_dir: &Path,
+    flashinfer_include: &Path,
+) -> BuildResult<()> {
     println!(
         "cargo:rerun-if-changed={}",
         manifest_dir.join(SHARED_HEADER).display()
     );
+    emit_rerun_tree(flashinfer_include)?;
     for target in KERNEL_TARGETS {
         println!(
             "cargo:rerun-if-changed={}",
             target.source_path(kernels_dir).display()
         );
     }
+    Ok(())
+}
+
+fn emit_rerun_tree(dir: &Path) -> BuildResult<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|err| format!("failed to scan {}: {err}", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|item| item.path()))
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            emit_rerun_tree(&path)?;
+        } else if path.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn emit_flashinfer_metadata(manifest_dir: &Path) -> BuildResult<()> {
+    let manifest_path = manifest_dir.join(FLASHINFER_MANIFEST);
+    println!("cargo:rerun-if-changed={}", manifest_path.display());
+    let contents = fs::read_to_string(&manifest_path)
+        .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
+    let rev = extract_json_string(&contents, "rev")
+        .ok_or_else(|| format!("missing FlashInfer `rev` in {}", manifest_path.display()))?;
+    let commit = extract_json_string(&contents, "commit")
+        .ok_or_else(|| format!("missing FlashInfer `commit` in {}", manifest_path.display()))?;
+    println!("cargo:rustc-env=INFER_FLASHINFER_REV={rev}");
+    println!("cargo:rustc-env=INFER_FLASHINFER_COMMIT={commit}");
+    Ok(())
+}
+
+fn ensure_flashinfer_headers(include_dir: &Path) -> BuildResult<()> {
+    let sentinel = include_dir.join("flashinfer/attention/prefill.cuh");
+    if !is_file(&sentinel) {
+        return Err(format!(
+            "missing vendored FlashInfer headers at {} (expected {}); run `make update-flashinfer FLASHINFER_REV=v0.7.7`",
+            include_dir.display(),
+            sentinel.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn extract_json_string<'a>(contents: &'a str, key: &str) -> Option<&'a str> {
+    let marker = format!("\"{key}\"");
+    let (_, after_key) = contents.split_once(&marker)?;
+    let (_, after_colon) = after_key.split_once(':')?;
+    let (_, after_open_quote) = after_colon.split_once('"')?;
+    let (value, _) = after_open_quote.split_once('"')?;
+    Some(value)
 }
 
 fn supported_gpu_codes(nvcc: &Path) -> BuildResult<BTreeSet<u32>> {
@@ -256,6 +334,7 @@ fn compile_target(
     kernels_dir: &Path,
     out_dir: &Path,
     include_dir: &Path,
+    flashinfer_include: &Path,
     supported_sms: &BTreeSet<u32>,
     target: KernelTarget,
 ) -> BuildResult<()> {
@@ -263,8 +342,18 @@ fn compile_target(
     let output = target.output_path(out_dir);
     let specs = gencode_specs(target, supported_sms)?;
     let mut command = Command::new(nvcc);
-    for flag in OPT_FLAGS {
+    for flag in COMMON_FLAGS {
         command.arg(flag);
+    }
+    if target.flashinfer {
+        for flag in FLASHINFER_FLAGS {
+            command.arg(flag);
+        }
+        command.arg("-I").arg(flashinfer_include);
+    } else {
+        for flag in STRICT_FP_FLAGS {
+            command.arg(flag);
+        }
     }
     for spec in &specs {
         command.arg("-gencode").arg(spec);

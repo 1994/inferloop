@@ -33,8 +33,7 @@ rust_lint_checks() {
     cargo fmt --all --check
     # Every registered golden records what produced it, so it can be regenerated rather than trusted.
     python3 tools/check/golden-provenance.py
-    # All embedded device artifacts, including Rust SIMT, share one CPU-only gate.
-    # Linux additionally validates the frozen FA4 ELF/host ABI dependencies.
+    # All embedded device artifacts and vendored FlashInfer headers share CPU-only gates.
     python3 tools/cuda/kernels.py verify
     # Each workspace boundary states the dependency or toolchain isolation it exists for.
     python3 tools/check/workspaces.py

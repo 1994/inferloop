@@ -140,7 +140,7 @@ impl BatchBuilder<'_> {
             None => arena.activation(node.inputs[5]).map_err(error)?,
         };
         let meta_all = buffer(metadata_owner)?;
-        let (selected_blocks, selected_counts) =
+        let (selected_blocks, selected_counts, _) =
             self.attention.sparse_scratch(verify, plan.top_blocks)?;
         let strides = (
             verify * plan.query_heads * plan.head_dim,
@@ -177,6 +177,7 @@ impl BatchBuilder<'_> {
                     .slice(slot * strides.3..(slot + 1) * strides.3)
                     .map_err(error)?,
                 table: buffer(&self.tables[slot])?,
+                flashinfer_qsa: None,
             };
             self.weights
                 .kernels

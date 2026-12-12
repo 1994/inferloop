@@ -3,69 +3,6 @@
   "nvcc_version": "13.4.92",
   "kernels": [
     {
-      "name": "fa4-attention",
-      "builder": "fa4",
-      "source": "bridge.cu",
-      "ptx": "bridge.ptx",
-      "target": "sm_90",
-      "symbols": [
-        "prepare_fa4",
-        "finish_fa4"
-      ],
-      "profile": "bf16-qkv-f32-acc-bf16-out",
-      "rebuild_scope": "complete-aot",
-      "arguments": [
-        "--ptx",
-        "-arch=compute_90",
-        "-O3",
-        "--fmad=false",
-        "--ftz=false",
-        "--prec-div=true"
-      ]
-    },
-    {
-      "name": "fa4-attention-f32",
-      "builder": "nvcc",
-      "source": "bridge.cu",
-      "ptx": "bridge.ptx",
-      "target": "sm_90",
-      "symbols": [
-        "prepare_fa4_f32"
-      ],
-      "profile": "bf16-qkv-f32-acc-bf16-out",
-      "rebuild_scope": "complete-bridge",
-      "arguments": [
-        "--ptx",
-        "-arch=compute_90",
-        "-O3",
-        "--fmad=false",
-        "--ftz=false",
-        "--prec-div=true"
-      ],
-      "nvcc_version": "13.2.86"
-    },
-    {
-      "name": "fa4-attention-f16",
-      "builder": "fa4-f16",
-      "source": "bridge.cu",
-      "ptx": "bridge.ptx",
-      "target": "sm_90",
-      "symbols": [
-        "prepare_fa4_f16",
-        "finish_fa4_f16"
-      ],
-      "profile": "fp16-qkv-f32-acc-fp16-out",
-      "rebuild_scope": "complete-aot",
-      "arguments": [
-        "--ptx",
-        "-arch=compute_90",
-        "-O3",
-        "--fmad=false",
-        "--ftz=false",
-        "--prec-div=true"
-      ]
-    },
-    {
       "name": "image-preprocess-portable",
       "builder": "nvcc",
       "source": "../image-preprocess/preprocess_batch.cu",

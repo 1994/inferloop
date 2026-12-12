@@ -31,7 +31,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 pub(super) const MAX_ERROR: f64 = 0.01;
-pub(crate) const SCHEMA: &str = "fa4-bf16:full-f64-operator-sanity1e-2:original-append:history0-8k-32k:cluster-search:cold-warm-ab-ba-v1";
+pub(crate) const SCHEMA: &str = "flashinfer-bf16:full-f64-operator-sanity1e-2:original-append:history0-8k-32k:search:cold-warm-ab-ba-v1";
 const SHA256_HEX_LEN: usize = 64;
 const HISTORY_CASES: usize = 3;
 const HISTORY_DIVISOR: usize = 4;

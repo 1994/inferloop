@@ -135,7 +135,7 @@ fn hardware_kernel_matrix_round_trips_and_looks_up_tiers() {
         architecture: "sm_90".into(),
         tiers: vec![
             KernelTierCapability {
-                tier: "fa4_bf16".into(),
+                tier: "flashinfer_prefill".into(),
                 status: KernelTierStatus::Active,
             },
             KernelTierCapability {
@@ -144,7 +144,10 @@ fn hardware_kernel_matrix_round_trips_and_looks_up_tiers() {
             },
         ],
     };
-    assert_eq!(matrix.status("fa4_bf16"), Some(KernelTierStatus::Active));
+    assert_eq!(
+        matrix.status("flashinfer_prefill"),
+        Some(KernelTierStatus::Active)
+    );
     assert_eq!(
         matrix.status("native_nvfp4"),
         Some(KernelTierStatus::Unsupported)
