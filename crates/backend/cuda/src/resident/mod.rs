@@ -52,6 +52,7 @@ pub(crate) mod slot_batch;
 mod slot_commit;
 mod slot_convolution;
 mod slot_recurrent;
+mod slot_replay;
 mod slot_rope;
 mod slot_states;
 mod slot_verify;

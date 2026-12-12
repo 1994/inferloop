@@ -1,13 +1,13 @@
 //! Driver-only fatbin implementation of fused and pool-wide speculative recurrent verification
 //! (`recurrent-ops.fatbin` + `hyper-ops.fatbin`).
 use super::core_module::{idx, record_3d, u32_of};
-use super::hyper_connection::gdn_delta_verify_lanes;
+use super::hyper_connection::{gdn_delta_verify_lanes, gdn_delta_verify_replay, gdn_replay_flush};
 use super::recurrent::{recurrent_function, require_min, state_arg};
 use super::runtime::Argument;
 use crate::contract::buffer::Buffer;
 use crate::contract::kernels::{
     CONV_HISTORY, DELTA_STAGED_INPUTS, FusedConvBuffers, FusedDeltaBuffers, LaneBuffers,
-    PoolDeltaBuffers, RecurrentPool,
+    PoolDeltaBuffers, RecurrentPool, ReplayBuffers, StateBuffer,
 };
 use crate::contract::plan::{DeltaStepPlan, PoolConvPlan, PoolDeltaPlan};
 use crate::contract::recording::Recording;
@@ -370,6 +370,27 @@ impl RecurrentPool for FatbinRecurrentPool {
             &buffers,
             Some(staged),
         )
+    }
+
+    fn delta_verify_pool_replay(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PoolDeltaPlan,
+        output: Buffer<'_, f32>,
+        buffers: PoolDeltaBuffers<'_>,
+        replay: ReplayBuffers<'_>,
+    ) -> Result<bool> {
+        gdn_delta_verify_replay(self.ordinal, recording, plan, output, &buffers, &replay)
+    }
+
+    fn delta_replay_flush(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PoolDeltaPlan,
+        state: StateBuffer<'_>,
+        replay: ReplayBuffers<'_>,
+    ) -> Result<bool> {
+        gdn_replay_flush(self.ordinal, recording, plan, state, &replay)
     }
 
     fn delta_commit_pool(

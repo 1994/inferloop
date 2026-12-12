@@ -210,6 +210,8 @@ pub(super) fn slot_prefix(
         let Some(target_pool) = target_pool else {
             return Ok(None);
         };
+        // Snapshots read the checkpoint, so committed replay records fold into it first.
+        target_pool.settle(slot, device)?;
         // A paged pool keeps the prefix's KV in its pages; only unpaged state is copied out.
         let target = if target_pool.publish_pages(slot, &state.history[..covered])? {
             let states = target_pool.export_unpaged(slot, covered, device)?;
@@ -1251,6 +1253,9 @@ impl CudaExecutor {
         }
         if let (Some(slot), Some(pool)) = (state.home, self.slots.as_mut()) {
             let (tokens, device) = (reach(task, 1, state.capacity), self.loaded.device());
+            // The home program reads the slot's checkpoint in place, so pooled verification's
+            // committed records fold into it first.
+            pool.settle(slot, device)?;
             if !pool.grow(slot, tokens, device)?
                 || !self.drafter.grow_pages(slot, tokens, device)?
             {

@@ -98,12 +98,12 @@ fn compare_pool(loaded: &LoadedModel, width: usize, operation: Operation) -> Res
             "reference must retain the original operation"
         ),
     }
-    compare_states(loaded.device(), &candidate, &reference, width)?;
+    compare_states(loaded.device(), &mut candidate, &mut reference, width)?;
     let mut worker = loaded.sequence_pooled(64)?;
     drop(worker.prefill_batch(&[101, 102, 103], 0, false)?);
     bind_worker(loaded, &mut candidate, &worker, width)?;
     bind_worker(loaded, &mut reference, &worker, width)?;
-    compare_states(loaded.device(), &candidate, &reference, width)?;
+    compare_states(loaded.device(), &mut candidate, &mut reference, width)?;
     for round in 0..4 {
         if round == 3 {
             for slot in 0..width {
@@ -146,16 +146,23 @@ fn compare_pool(loaded: &LoadedModel, width: usize, operation: Operation) -> Res
             bits(&actual[index].0, &expected[index].0);
             bits(&actual[index].1, &expected[index].1);
         }
-        compare_states(loaded.device(), &candidate, &reference, width)?;
+        compare_states(loaded.device(), &mut candidate, &mut reference, width)?;
         candidate.commit_verify_many(loaded.device(), &commits)?;
         reference.commit_verify_many(loaded.device(), &commits)?;
         assert_eq!(candidate.cursors(), reference.cursors());
-        compare_states(loaded.device(), &candidate, &reference, width)?;
+        compare_states(loaded.device(), &mut candidate, &mut reference, width)?;
     }
     Ok(())
 }
 
-fn compare_states(device: &CudaDevice, a: &SlotPool, b: &SlotPool, width: usize) -> Result<()> {
+fn compare_states(
+    device: &CudaDevice,
+    a: &mut SlotPool,
+    b: &mut SlotPool,
+    width: usize,
+) -> Result<()> {
+    a.test_settle(device)?;
+    b.test_settle(device)?;
     for slot in 0..width {
         let (a, a_packed) = a.test_states(slot);
         let (b, b_packed) = b.test_states(slot);

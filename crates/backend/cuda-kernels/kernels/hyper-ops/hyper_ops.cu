@@ -816,14 +816,94 @@ namespace {
 
 constexpr int GDN_DIM = 128;
 constexpr int GDN_SW = 16;
+constexpr int GDN_ROWS = 16;
+// Per-slot replay cursor fields: ring start, committed records, flush flag.
+constexpr int REPLAY_CURSOR_FIELDS = 3;
+
+// ReplaySSM record ring of one delta node: each slot keeps `capacity` positions of the
+// corrected write `u = beta * (v - S k)` per value head, the normalized key per key head, and
+// the decay per value head, so S_t = decay_t * S_{t-1} + k_t u_t^T needs no reduction.
+struct GdnReplay {
+    float* u;
+    float* k;
+    float* g;
+    const int* cursors;
+    int capacity;
+};
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rne(float value) {
+    const uint32_t bits = __float_as_uint(value);
+    if ((bits & 0x7fffffffU) > 0x7f800000U) {
+        return static_cast<uint16_t>((bits >> 16) | 0x40U);
+    }
+    const uint32_t rounding = 0x7fffU + ((bits >> 16) & 1U);
+    return static_cast<uint16_t>((bits + rounding) >> 16);
+}
+
+// Load this thread's 16 key rows of one value column of the slot's checkpoint.
+template <bool IS_BF16>
+__device__ __forceinline__ void gdn_load_state(float (&s)[GDN_ROWS], const void* state_ptr,
+                                               int64_t state_base, int d_grp) {
+    if constexpr (IS_BF16) {
+        const uint16_t* st = static_cast<const uint16_t*>(state_ptr) + state_base;
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS; ++r) {
+            s[r] = bf16_to_f32(st[(d_grp + (r << 3)) * GDN_DIM]);
+        }
+    } else {
+        const float* st = static_cast<const float*>(state_ptr) + state_base;
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS; ++r) {
+            s[r] = st[(d_grp + (r << 3)) * GDN_DIM];
+        }
+    }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void gdn_store_state(const float (&s)[GDN_ROWS], void* state_ptr,
+                                                int64_t state_base, int d_grp) {
+    if constexpr (IS_BF16) {
+        uint16_t* st = static_cast<uint16_t*>(state_ptr) + state_base;
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS; ++r) {
+            st[(d_grp + (r << 3)) * GDN_DIM] = f32_to_bf16_rne(s[r]);
+        }
+    } else {
+        float* st = static_cast<float*>(state_ptr) + state_base;
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS; ++r) {
+            st[(d_grp + (r << 3)) * GDN_DIM] = s[r];
+        }
+    }
+}
+
+// Apply the slot's `held` committed records to the checkpoint held in registers. Each record
+// is a decayed rank-one update, so the replay has no dependent reduction.
+__device__ __forceinline__ void gdn_replay_apply(float (&s)[GDN_ROWS], const GdnReplay& replay,
+                                                 int slot, int head, int key, int column,
+                                                 int d_grp, int start, int held, int key_heads,
+                                                 int value_heads) {
+    for (int j = 0; j < held; ++j) {
+        int pos = start + j;
+        pos -= (pos >= replay.capacity) ? replay.capacity : 0;
+        const int64_t record = static_cast<int64_t>(slot) * replay.capacity + pos;
+        const float decay = __ldg(replay.g + record * value_heads + head);
+        const float u = __ldg(replay.u + (record * value_heads + head) * GDN_DIM + column);
+        const float* kr = replay.k + (record * key_heads + key) * GDN_DIM + d_grp;
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS; ++r) {
+            s[r] = s[r] * decay + __ldg(kr + (r << 3)) * u;
+        }
+    }
+}
 
 template <bool IS_BF16>
 __device__ __forceinline__ void gdn_delta_verify_lanes_impl(
     float* __restrict__ out, float* __restrict__ staged_qkv, float* __restrict__ staged_beta,
-    float* __restrict__ staged_alpha, const void* __restrict__ state_ptr,
+    float* __restrict__ staged_alpha, void* __restrict__ state_ptr,
     const float* __restrict__ qkv, const float* __restrict__ beta, const float* __restrict__ alpha,
     const float* __restrict__ parameters, const int* __restrict__ metadata, int slots, int lanes,
-    int key_heads, int value_heads, int key_run, int fields) {
+    int key_heads, int value_heads, int key_run, int fields, const GdnReplay replay) {
     const int chunk = static_cast<int>(blockIdx.x) & 7;
     const int sh = static_cast<int>(blockIdx.x) >> 3;
     const int slot = sh / value_heads;
@@ -841,19 +921,21 @@ __device__ __forceinline__ void gdn_delta_verify_lanes_impl(
     const float head_bias = parameters[value_heads + head];
 
     const int64_t state_base = static_cast<int64_t>(sh) * GDN_DIM * GDN_DIM + chunk * GDN_SW + v_col;
-    float s[16];
-    if constexpr (IS_BF16) {
-        const uint16_t* st = static_cast<const uint16_t*>(state_ptr) + state_base;
-#pragma unroll
-        for (int r = 0; r < 16; ++r) {
-            s[r] = bf16_to_f32(st[(d_grp + (r << 3)) * GDN_DIM]);
+    float s[GDN_ROWS];
+    gdn_load_state<IS_BF16>(s, state_ptr, state_base, d_grp);
+    // With a replay ring, the live state is the checkpoint plus the committed records; a
+    // flushing slot writes it back so the next round starts from an empty log.
+    int record_base = 0;
+    if (replay.u != nullptr) {
+        const int* cursor = replay.cursors + slot * REPLAY_CURSOR_FIELDS;
+        const int start = cursor[0];
+        const int held = cursor[1];
+        gdn_replay_apply(s, replay, slot, head, key, chunk * GDN_SW + v_col, d_grp, start, held,
+                         key_heads, value_heads);
+        if (cursor[2] != 0) {
+            gdn_store_state<IS_BF16>(s, state_ptr, state_base, d_grp);
         }
-    } else {
-        const float* st = static_cast<const float*>(state_ptr) + state_base;
-#pragma unroll
-        for (int r = 0; r < 16; ++r) {
-            s[r] = st[(d_grp + (r << 3)) * GDN_DIM];
-        }
+        record_base = start + held;
     }
 
     __shared__ float s_k[GDN_DIM];
@@ -938,6 +1020,20 @@ __device__ __forceinline__ void gdn_delta_verify_lanes_impl(
                            ((s_red[0][4][v_col] + s_red[0][5][v_col]) +
                             (s_red[0][6][v_col] + s_red[0][7][v_col]));
         const float diff = (v_val - pred) * bt;
+        if (replay.u != nullptr) {
+            int pos = record_base + lane;
+            pos -= (pos >= replay.capacity) ? replay.capacity : 0;
+            const int64_t record = static_cast<int64_t>(slot) * replay.capacity + pos;
+            if (d_grp == 0) {
+                replay.u[(record * value_heads + head) * GDN_DIM + chunk * GDN_SW + v_col] = diff;
+            }
+            if (stage_qk) {
+                replay.k[(record * key_heads + key) * GDN_DIM + tid] = s_k[tid];
+            }
+            if (chunk == 0 && tid == 0) {
+                replay.g[record * value_heads + head] = decay;
+            }
+        }
 
         float out_part = 0.0f;
 #pragma unroll
@@ -1008,9 +1104,10 @@ __global__ void __launch_bounds__(128, 6) gdn_delta_verify_lanes_bf16(
     const float* __restrict__ parameters, const int* __restrict__ metadata, int slots, int lanes,
     int key_heads, int value_heads, int key_run, int fields) {
     await_predecessor();
-    gdn_delta_verify_lanes_impl<true>(out, staged_qkv, staged_beta, staged_alpha, state, qkv, beta,
-                                      alpha, parameters, metadata, slots, lanes, key_heads,
-                                      value_heads, key_run, fields);
+    gdn_delta_verify_lanes_impl<true>(out, staged_qkv, staged_beta, staged_alpha,
+                                      const_cast<uint16_t*>(state), qkv, beta, alpha, parameters,
+                                      metadata, slots, lanes, key_heads, value_heads, key_run,
+                                      fields, GdnReplay{nullptr, nullptr, nullptr, nullptr, 0});
 }
 
 // Read-only Gated-DeltaNet verification across candidate lanes (`dim == 128`, F32 state),
@@ -1022,9 +1119,96 @@ __global__ void __launch_bounds__(128, 6) gdn_delta_verify_lanes_f32(
     const float* __restrict__ parameters, const int* __restrict__ metadata, int slots, int lanes,
     int key_heads, int value_heads, int key_run, int fields) {
     await_predecessor();
-    gdn_delta_verify_lanes_impl<false>(out, staged_qkv, staged_beta, staged_alpha, state, qkv, beta,
-                                       alpha, parameters, metadata, slots, lanes, key_heads,
-                                       value_heads, key_run, fields);
+    gdn_delta_verify_lanes_impl<false>(out, staged_qkv, staged_beta, staged_alpha,
+                                       const_cast<float*>(state), qkv, beta, alpha, parameters,
+                                       metadata, slots, lanes, key_heads, value_heads, key_run,
+                                       fields, GdnReplay{nullptr, nullptr, nullptr, nullptr, 0});
+}
+
+// ReplaySSM verification (`dim == 128`): rebuild each slot's live state from its checkpoint and
+// committed records, verify the candidate lanes read-only, and log each lane's `(u, k, decay)`
+// after the committed records. Slots flagged to flush first store the live state.
+__global__ void __launch_bounds__(128, 6) gdn_delta_verify_replay_bf16(
+    float* __restrict__ out, uint16_t* __restrict__ state, const float* __restrict__ qkv,
+    const float* __restrict__ beta, const float* __restrict__ alpha,
+    const float* __restrict__ parameters, const int* __restrict__ metadata, float* __restrict__ u,
+    float* __restrict__ k, float* __restrict__ g, const int* __restrict__ cursors, int capacity,
+    int slots, int lanes, int key_heads, int value_heads, int key_run, int fields) {
+    await_predecessor();
+    gdn_delta_verify_lanes_impl<true>(out, nullptr, nullptr, nullptr, state, qkv, beta, alpha,
+                                      parameters, metadata, slots, lanes, key_heads, value_heads,
+                                      key_run, fields, GdnReplay{u, k, g, cursors, capacity});
+}
+
+__global__ void __launch_bounds__(128, 6) gdn_delta_verify_replay_f32(
+    float* __restrict__ out, float* __restrict__ state, const float* __restrict__ qkv,
+    const float* __restrict__ beta, const float* __restrict__ alpha,
+    const float* __restrict__ parameters, const int* __restrict__ metadata, float* __restrict__ u,
+    float* __restrict__ k, float* __restrict__ g, const int* __restrict__ cursors, int capacity,
+    int slots, int lanes, int key_heads, int value_heads, int key_run, int fields) {
+    await_predecessor();
+    gdn_delta_verify_lanes_impl<false>(out, nullptr, nullptr, nullptr, state, qkv, beta, alpha,
+                                       parameters, metadata, slots, lanes, key_heads, value_heads,
+                                       key_run, fields, GdnReplay{u, k, g, cursors, capacity});
+}
+
+}  // extern "C"
+
+namespace {
+
+template <bool IS_BF16>
+__device__ __forceinline__ void gdn_replay_flush_impl(void* state, const GdnReplay& replay,
+                                                      int slots, int key_heads, int value_heads,
+                                                      int key_run) {
+    const int chunk = static_cast<int>(blockIdx.x) & 7;
+    const int sh = static_cast<int>(blockIdx.x) >> 3;
+    const int slot = sh / value_heads;
+    const int head = sh % value_heads;
+    if (slot >= slots) {
+        return;
+    }
+    const int* cursor = replay.cursors + slot * REPLAY_CURSOR_FIELDS;
+    const int held = cursor[1];
+    if (cursor[2] == 0 || held == 0) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int v_col = tid & 15;
+    const int d_grp = tid >> 4;
+    const int key = (head / key_run) % key_heads;
+    const int64_t state_base = static_cast<int64_t>(sh) * GDN_DIM * GDN_DIM + chunk * GDN_SW + v_col;
+    float s[GDN_ROWS];
+    gdn_load_state<IS_BF16>(s, state, state_base, d_grp);
+    gdn_replay_apply(s, replay, slot, head, key, chunk * GDN_SW + v_col, d_grp, cursor[0], held,
+                     key_heads, value_heads);
+    gdn_store_state<IS_BF16>(s, state, state_base, d_grp);
+}
+
+}  // namespace
+
+extern "C" {
+
+// Fold flagged slots' committed records into their checkpoints (`dim == 128`).
+__global__ void __launch_bounds__(128) gdn_replay_flush_bf16(
+    uint16_t* __restrict__ state, const float* __restrict__ u, const float* __restrict__ k,
+    const float* __restrict__ g, const int* __restrict__ cursors, int capacity, int slots,
+    int key_heads, int value_heads, int key_run) {
+    await_predecessor();
+    gdn_replay_flush_impl<true>(state,
+                                GdnReplay{const_cast<float*>(u), const_cast<float*>(k),
+                                          const_cast<float*>(g), cursors, capacity},
+                                slots, key_heads, value_heads, key_run);
+}
+
+__global__ void __launch_bounds__(128) gdn_replay_flush_f32(
+    float* __restrict__ state, const float* __restrict__ u, const float* __restrict__ k,
+    const float* __restrict__ g, const int* __restrict__ cursors, int capacity, int slots,
+    int key_heads, int value_heads, int key_run) {
+    await_predecessor();
+    gdn_replay_flush_impl<false>(state,
+                                 GdnReplay{const_cast<float*>(u), const_cast<float*>(k),
+                                           const_cast<float*>(g), cursors, capacity},
+                                 slots, key_heads, value_heads, key_run);
 }
 
 // Warp-parallel greedy walk over the DFlash2 candidate lattice (`top_k <= 16`, `rank <= 4096`).
