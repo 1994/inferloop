@@ -52,7 +52,7 @@ fn loaded_model(
             autotune: true,
             chunked_recurrent: true,
             attention_profile: profile,
-            vision: false,
+            media: infer_model_input::MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

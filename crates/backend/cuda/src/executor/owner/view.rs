@@ -54,7 +54,7 @@ impl View {
             kv: None,
             pool: executor.pool_inspection(),
             prefix: executor.prefix_inspection(),
-            multimodal: executor.loaded.vision().is_some() || executor.loaded.encoder_has_vision(),
+            multimodal: executor.loaded.encodes_media(),
             snapshots_inside_chunk: executor.snapshots_inside_chunk(),
             image_preprocessing: executor
                 .loaded
@@ -85,8 +85,7 @@ impl View {
         };
         self.pool = executor.pool_inspection();
         self.prefix = executor.prefix_inspection();
-        self.multimodal =
-            executor.loaded.vision().is_some() || executor.loaded.encoder_has_vision();
+        self.multimodal = executor.loaded.encodes_media();
         self.profile = executor.execution_profile();
         self.refresh_states(executor)
     }

@@ -769,9 +769,9 @@ fn source_fps_is_preserved_not_clamped() {
 }
 
 #[test]
-fn limits_are_per_modality_and_all_zero_is_text_only() {
+fn limits_are_per_modality_and_zero_disallows_a_modality() {
     let limits = MediaLimits::default();
-    assert!(!limits.text_only());
+    assert!(limits.vision() && limits.allows(&Modality::Audio));
     assert!(limits.check(&Modality::Image, 1).is_ok());
     assert!(limits.check(&Modality::Image, 64).is_ok());
     assert!(limits.check(&Modality::Video, 2).is_err());
@@ -780,12 +780,15 @@ fn limits_are_per_modality_and_all_zero_is_text_only() {
         ..limits
     };
     assert!(configured.check(&Modality::Image, 3).is_err());
-    let text_only = MediaLimits {
-        images: 0,
+    let images_only = MediaLimits {
         videos: 0,
         audios: 0,
+        ..limits
     };
-    assert!(text_only.text_only());
+    assert!(images_only.vision());
+    assert!(!images_only.allows(&Modality::Video) && !images_only.allows(&Modality::Audio));
+    let text_only = MediaLimits::NONE;
+    assert!(!text_only.vision() && !text_only.allows(&Modality::Audio));
     assert!(text_only.check(&Modality::Image, 1).is_err());
 }
 

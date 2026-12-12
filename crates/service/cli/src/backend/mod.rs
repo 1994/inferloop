@@ -202,9 +202,7 @@ pub struct Selection {
     pub autotune: bool,
     /// Device time the backend measures (`--device-timing`).
     pub device_timing: infer_ir::DeviceTimingMode,
-    /// Serve text only (`--limit-mm-per-prompt` with every limit zero): skip the vision tower.
-    pub text_only: bool,
-    /// Per-prompt media item limits; all-zero limits are equivalent to `text_only`.
+    /// Per-prompt media item limits; a modality limited to zero loads no encoder for it.
     pub media_limits: infer_model_input::MediaLimits,
     /// A server captures before it listens; one-shot commands and tuning workers on demand.
     pub pool_capture: PoolCapture,

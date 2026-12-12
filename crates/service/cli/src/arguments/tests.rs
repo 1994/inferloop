@@ -202,7 +202,7 @@ fn capacity_and_identity_overrides_are_parsed() {
 }
 
 #[test]
-fn multimodal_limits_are_parsed_and_all_zero_means_text_only() {
+fn multimodal_limits_are_parsed_per_modality() {
     let cli = Cli::try_parse_from([
         "infer",
         "/models/example",
@@ -218,14 +218,19 @@ fn multimodal_limits_are_parsed_and_all_zero_means_text_only() {
             audios: 3,
         })
     );
-    let text_only = Cli::try_parse_from([
+    // Zero image and video limits drop the vision tower whatever the audio limit: a vision model
+    // has no audio encoder, so it need not be named.
+    let no_vision = Cli::try_parse_from([
         "infer",
         "/models/example",
         "--limit-mm-per-prompt",
-        r#"{"image":0,"video":0,"audio":0}"#,
+        r#"{"image":0,"video":0}"#,
     ])
+    .unwrap()
+    .limit_mm_per_prompt
     .unwrap();
-    assert!(text_only.limit_mm_per_prompt.unwrap().text_only());
+    assert!(!no_vision.vision());
+    assert!(no_vision.allows(&infer_ir::Modality::Audio));
     for invalid in [
         r#"{"speech":1}"#,
         r#"{"image":1,"video":1,"text":0}"#,

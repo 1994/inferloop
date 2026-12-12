@@ -50,7 +50,7 @@ fn explicit_wide_prompt_retains_narrow_tail_and_matching_mtp_draft() -> Result<(
             mtp_depth: 2,
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
-            vision: false,
+            media: infer_model_input::MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;
