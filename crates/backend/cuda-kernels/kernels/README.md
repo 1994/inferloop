@@ -40,23 +40,25 @@
 ```sh
 make list-cuda-kernels
 make check-cuda-artifacts
-python3 tools/cuda/sync_flashinfer.py --verify
+make check-flashinfer
 ```
 
 `tools/cuda/kernels.json` 登记便携兜底制品的生成器、源文件、PTX、目标架构、符号和数值 profile；
 `crates/backend/cuda-kernels/third_party/flashinfer/upstream.json` 登记 vendored FlashInfer
-头文件清单与 SHA256。新增制品目录或文件未登记会失败。
+头文件清单与 SHA256，并在构建期由 `build.rs` 递归注册所有头文件的 `rerun-if-changed` 与 `INFER_FLASHINFER_REV`。
 
 所有平台检查源文件、PTX 与 vendored 上游头文件哈希，不要求本机安装 CUDA Toolkit 或 GPU。
 `make check-rust` 和 `make test-cuda-hosted` 都调用同一入口。
 
 ## 重建与同步
 
-重同步上游 FlashInfer 头文件只更新 `crates/backend/cuda-kernels/third_party/flashinfer/` 并
-写入 `upstream.json`；任何 `build.rs` 内核修改都在独立验证环境完成：
+升级或重同步上游 FlashInfer 时，`sync_flashinfer.py` 会从 `kernels/flashinfer-*/*.cu` 的
+`#include <flashinfer/...>` 自动解析完整头文件依赖闭包并更新 `upstream.json`（支持 `--check-latest`
+检查新版、`--from-local` 离线同步及 `--compile-check` 本地 `nvcc` 冒烟）：
 
 ```sh
-python3 tools/cuda/sync_flashinfer.py --rev v0.7.7 --verify
+make check-flashinfer-latest
+make update-flashinfer FLASHINFER_REV=v0.7.7
 ```
 
 活跃手写 CUDA C++ 内核固定不使用 fast-math，见 [NVIDIA 浮点说明](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/mathematical-functions.html)；

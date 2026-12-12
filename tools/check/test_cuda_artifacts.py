@@ -99,6 +99,45 @@ class ArtifactTests(unittest.TestCase):
         summary = sync_mod.verify()
         self.assertGreaterEqual(summary["verified"], 20)
 
+    def test_flashinfer_closure_and_tamper_detection(self):
+        sync_spec = importlib.util.spec_from_file_location(
+            "sync_flashinfer", TOOLS / "sync_flashinfer.py"
+        )
+        sync_mod = importlib.util.module_from_spec(sync_spec)
+        sync_spec.loader.exec_module(sync_mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream = root / "upstream"
+            dest = root / "vendored"
+            kernels_dir = root / "kernels"
+            (upstream / "include/flashinfer/attention").mkdir(parents=True)
+            (kernels_dir / "flashinfer-prefill").mkdir(parents=True)
+            (upstream / "LICENSE").write_text("Apache-2.0")
+            (upstream / "include/flashinfer/attention/decode.cuh").write_text("// decode")
+            (upstream / "include/flashinfer/attention/prefill.cuh").write_text(
+                '#include <cuda_runtime.h>\n#include "../math.cuh"\n'
+            )
+            (upstream / "include/flashinfer/math.cuh").write_text("// math")
+            (kernels_dir / "flashinfer-prefill/test.cu").write_text(
+                "#include <flashinfer/attention/prefill.cuh>\n"
+            )
+            summary = sync_mod.apply_sync(
+                upstream,
+                "v9.9.9",
+                "deadbeef",
+                sync_mod.DEFAULT_UPSTREAM_URL,
+                dest=dest,
+                kernels_root=kernels_dir,
+            )
+            self.assertEqual(summary["file_count"], 4)
+            self.assertEqual(
+                sync_mod.verify(dest=dest, kernels_root=kernels_dir)["rev"],
+                "v9.9.9",
+            )
+            (dest / "include/flashinfer/math.cuh").write_text("// tampered")
+            with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
+                sync_mod.verify(dest=dest, kernels_root=kernels_dir)
+
     def test_hash_corruption_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "source.cu"

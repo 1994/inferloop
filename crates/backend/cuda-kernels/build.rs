@@ -133,11 +133,13 @@ const KERNEL_TARGETS: [KernelTarget; 13] = [
         .with_flashinfer(),
 ];
 
-fn main() -> StdResult<(), Box<dyn Error>> {
+fn main() -> BuildResult<()> {
+    println!("cargo:rerun-if-changed=build.rs");
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
+    emit_flashinfer_metadata(&manifest_dir)?;
     if env::var("CARGO_CFG_TARGET_OS")? != "linux" || env::var_os("CARGO_FEATURE_TILE").is_none() {
         return Ok(());
     }
-    println!("cargo:rerun-if-changed=build.rs");
     for var in [
         "CUDA_NVCC",
         "CUDA_TOOLKIT_PATH",
@@ -147,15 +149,15 @@ fn main() -> StdResult<(), Box<dyn Error>> {
     ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let kernels_dir = manifest_dir.join(KERNELS_DIR);
     let include_dir = manifest_dir.join(INCLUDE_DIR);
     let flashinfer_include = manifest_dir.join(FLASHINFER_INCLUDE_DIR);
-    emit_rerun_sources(&manifest_dir, &kernels_dir);
+    ensure_flashinfer_headers(&flashinfer_include)?;
+    emit_rerun_sources(&manifest_dir, &kernels_dir, &flashinfer_include)?;
 
-    let nvcc = find_nvcc().map_err(|err| -> Box<dyn Error> { err })?;
-    let supported_sms = supported_gpu_codes(&nvcc).map_err(|err| -> Box<dyn Error> { err })?;
+    let nvcc = find_nvcc()?;
+    let supported_sms = supported_gpu_codes(&nvcc)?;
     if !supported_sms.contains(&SM90) {
         return Err(format!(
             "{} does not report sm_{SM90} in `--list-gpu-code`; install CUDA Toolkit 13.2+",
@@ -195,30 +197,80 @@ fn main() -> StdResult<(), Box<dyn Error>> {
             .collect()
     });
     for result in results {
-        result.map_err(|err| -> Box<dyn Error> { err })?;
+        result?;
     }
     Ok(())
 }
 
-fn emit_rerun_sources(manifest_dir: &Path, kernels_dir: &Path) {
+fn emit_rerun_sources(
+    manifest_dir: &Path,
+    kernels_dir: &Path,
+    flashinfer_include: &Path,
+) -> BuildResult<()> {
     println!(
         "cargo:rerun-if-changed={}",
         manifest_dir.join(SHARED_HEADER).display()
     );
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest_dir.join(FLASHINFER_MANIFEST).display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest_dir.join(FLASHINFER_INCLUDE_DIR).display()
-    );
+    emit_rerun_tree(flashinfer_include)?;
     for target in KERNEL_TARGETS {
         println!(
             "cargo:rerun-if-changed={}",
             target.source_path(kernels_dir).display()
         );
     }
+    Ok(())
+}
+
+fn emit_rerun_tree(dir: &Path) -> BuildResult<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|err| format!("failed to scan {}: {err}", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|item| item.path()))
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            emit_rerun_tree(&path)?;
+        } else if path.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn emit_flashinfer_metadata(manifest_dir: &Path) -> BuildResult<()> {
+    let manifest_path = manifest_dir.join(FLASHINFER_MANIFEST);
+    println!("cargo:rerun-if-changed={}", manifest_path.display());
+    let contents = fs::read_to_string(&manifest_path)
+        .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
+    let rev = extract_json_string(&contents, "rev")
+        .ok_or_else(|| format!("missing FlashInfer `rev` in {}", manifest_path.display()))?;
+    let commit = extract_json_string(&contents, "commit")
+        .ok_or_else(|| format!("missing FlashInfer `commit` in {}", manifest_path.display()))?;
+    println!("cargo:rustc-env=INFER_FLASHINFER_REV={rev}");
+    println!("cargo:rustc-env=INFER_FLASHINFER_COMMIT={commit}");
+    Ok(())
+}
+
+fn ensure_flashinfer_headers(include_dir: &Path) -> BuildResult<()> {
+    let sentinel = include_dir.join("flashinfer/attention/prefill.cuh");
+    if !is_file(&sentinel) {
+        return Err(format!(
+            "missing vendored FlashInfer headers at {} (expected {}); run `make update-flashinfer FLASHINFER_REV=v0.7.7`",
+            include_dir.display(),
+            sentinel.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn extract_json_string<'a>(contents: &'a str, key: &str) -> Option<&'a str> {
+    let marker = format!("\"{key}\"");
+    let (_, after_key) = contents.split_once(&marker)?;
+    let (_, after_colon) = after_key.split_once(':')?;
+    let (_, after_open_quote) = after_colon.split_once('"')?;
+    let (value, _) = after_open_quote.split_once('"')?;
+    Some(value)
 }
 
 fn supported_gpu_codes(nvcc: &Path) -> BuildResult<BTreeSet<u32>> {
