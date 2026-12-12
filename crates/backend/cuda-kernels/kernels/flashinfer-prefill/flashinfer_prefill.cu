@@ -1,0 +1,540 @@
+// Paged KV bridge kernels + FlashInfer FA2 prefill launchers compiled into a multi-arch fatbin.
+// Uses FlashInfer's unmodified SinglePrefillWithKVCacheDevice with GPU-resident lengths (`used`)
+// so CUDA Graph capture/replay requires zero CPU readback across SM80+ architectures.
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+// Override FlashInfer's host-only `uint_fastdiv(uint32_t)` constructor so GPU-resident
+// prefill wrappers can build `GpuPrefillParams` inside device kernels without CPU readback.
+#define FLASHINFER_FASTDIV_CUH_
+namespace flashinfer {
+struct uint_fastdiv {
+    uint32_t d;
+    uint32_t shift;
+    bool is_pow2;
+
+    __host__ __device__ constexpr uint_fastdiv() : d(0), shift(0), is_pow2(false) {}
+
+    __host__ __device__ __forceinline__ explicit uint_fastdiv(uint32_t divisor) : d(divisor) {
+        const uint32_t safe = divisor ? divisor : 1u;
+        is_pow2 = (safe & (safe - 1u)) == 0u;
+#if defined(__CUDA_ARCH__)
+        shift = 31u - static_cast<uint32_t>(__clz(safe));
+#else
+        uint32_t s = 0u;
+        for (uint32_t x = safe; x > 1u; x >>= 1u) {
+            ++s;
+        }
+        shift = s;
+#endif
+    }
+
+    __host__ __device__ __forceinline__ operator unsigned int() const { return d; }
+
+    __host__ __device__ __forceinline__ void divmod(uint32_t n, uint32_t& q, uint32_t& r) const {
+        if (is_pow2) {
+            q = n >> shift;
+            r = n & (d - 1u);
+        } else {
+            q = n / d;
+            r = n - q * d;
+        }
+    }
+};
+
+__host__ __device__ __forceinline__ uint32_t operator/(const uint32_t n, const uint_fastdiv& div) {
+    uint32_t q, r;
+    div.divmod(n, q, r);
+    return q;
+}
+
+__host__ __device__ __forceinline__ uint32_t operator%(const uint32_t n, const uint_fastdiv& div) {
+    uint32_t q, r;
+    div.divmod(n, q, r);
+    return r;
+}
+}  // namespace flashinfer
+
+#include <flashinfer/attention/prefill.cuh>
+#include <flashinfer/attention/variants.cuh>
+
+namespace {
+
+constexpr int KV_BLOCK_TOKENS = 32;
+
+[[maybe_unused]] __device__ __forceinline__ float fp8_scalar(unsigned char x) {
+    const unsigned sign = (unsigned(x) & 0x80u) << 24u;
+    const unsigned exponent = (unsigned(x) & 0x7fu) >> 3u;
+    const unsigned mantissa = unsigned(x) & 0x7u;
+    if (exponent == 0u) {
+        const float magnitude = float(mantissa) * (1.0f / 512.0f);
+        return sign == 0u ? magnitude : -magnitude;
+    }
+    return __uint_as_float(sign | ((exponent + 120u) << 23u) | (mantissa << 20u));
+}
+
+// Preserve all 256 canonical FP8 E4M3 codes, mapping 0x7f/0xff to +/-480 without branches on SM89+.
+__device__ __forceinline__ float2 fp8_pair_f32(unsigned short raw) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    union {
+        __half2_raw raw;
+        __half2 half;
+    } cvt;
+    cvt.raw = __nv_cvt_fp8x2_to_halfraw2(raw, __NV_E4M3);
+    const float lo_finite = __low2float(cvt.half);
+    const float hi_finite = __high2float(cvt.half);
+    const float lo_reserved = (unsigned(raw) & 0x80u) != 0u ? -480.0f : 480.0f;
+    const float hi_reserved = (unsigned(raw) & 0x8000u) != 0u ? -480.0f : 480.0f;
+    const float lo = ((unsigned(raw) & 0x7fu) == 0x7fu) ? lo_reserved : lo_finite;
+    const float hi = ((unsigned(raw) & 0x7f00u) == 0x7f00u) ? hi_reserved : hi_finite;
+    return make_float2(lo, hi);
+#else
+    return make_float2(
+        fp8_scalar(static_cast<unsigned char>(raw & 0xffu)),
+        fp8_scalar(static_cast<unsigned char>((raw >> 8u) & 0xffu)));
+#endif
+}
+
+__device__ __forceinline__ unsigned bf16_rn(float x) {
+    const unsigned bits = __float_as_uint(x);
+    return (bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u;
+}
+
+__device__ __forceinline__ unsigned pack_bf16x2(float lo, float hi) {
+    return bf16_rn(lo) | (bf16_rn(hi) << 16u);
+}
+
+__device__ __forceinline__ unsigned pack_f16x2(float lo, float hi) {
+    const __half2 h2 = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const unsigned*>(&h2);
+}
+
+template <typename DType>
+struct GpuPrefillParams {
+    using DTypeQ = DType;
+    using DTypeKV = DType;
+    using DTypeO = DType;
+    using IdType = int32_t;
+
+    DTypeQ* q;
+    DTypeKV* k;
+    DTypeKV* v;
+    uint8_t* maybe_custom_mask;
+    DTypeO* o;
+    float* lse;
+    float* maybe_alibi_slopes;
+    flashinfer::uint_fastdiv group_size;
+    uint32_t qo_len;
+    uint32_t kv_len;
+    uint32_t num_qo_heads;
+    uint32_t num_kv_heads;
+    uint32_t q_stride_n;
+    uint32_t q_stride_h;
+    uint32_t k_stride_n;
+    uint32_t k_stride_h;
+    uint32_t v_stride_n;
+    uint32_t v_stride_h;
+    uint32_t head_dim;
+    int32_t window_left;
+    float logits_soft_cap;
+    float sm_scale;
+    float rope_rcp_scale;
+    float rope_rcp_theta;
+    uint32_t partition_kv;
+
+    __device__ __forceinline__ uint32_t get_qo_len(uint32_t) const { return qo_len; }
+    __device__ __forceinline__ uint32_t get_kv_len(uint32_t) const { return kv_len; }
+};
+
+// Shared-memory sizes matching `PrefillTraits::SharedStorage` (verified by static_assert below).
+constexpr uint32_t SMEM_D64_BYTES = 16384;
+constexpr uint32_t SMEM_D128_BYTES = 32768;
+constexpr uint32_t SMEM_D256_BYTES = 65536;
+
+template <typename DType, uint32_t HEAD_DIM, uint32_t NUM_MMA_KV>
+using PrefillTraits = flashinfer::KernelTraits<
+    flashinfer::MaskMode::kCausal,
+    64,                // CTA_TILE_Q
+    1,                 // NUM_MMA_Q
+    NUM_MMA_KV,        // NUM_MMA_KV
+    HEAD_DIM / 16,     // NUM_MMA_D_QK
+    HEAD_DIM / 16,     // NUM_MMA_D_VO
+    4,                 // NUM_WARPS_Q
+    1,                 // NUM_WARPS_KV
+    flashinfer::PosEncodingMode::kNone,
+    DType,
+    DType,
+    DType,
+    float,
+    int32_t,
+    flashinfer::DefaultAttention<false, true, false, false>,
+    false,
+    false,
+    false>;
+
+static_assert(sizeof(PrefillTraits<__nv_bfloat16, 64, 2>::SharedStorage) == SMEM_D64_BYTES);
+static_assert(sizeof(PrefillTraits<__nv_bfloat16, 128, 2>::SharedStorage) == SMEM_D128_BYTES);
+static_assert(sizeof(PrefillTraits<__nv_bfloat16, 256, 2>::SharedStorage) == SMEM_D256_BYTES);
+static_assert(sizeof(PrefillTraits<half, 64, 2>::SharedStorage) == SMEM_D64_BYTES);
+static_assert(sizeof(PrefillTraits<half, 128, 2>::SharedStorage) == SMEM_D128_BYTES);
+static_assert(sizeof(PrefillTraits<half, 256, 2>::SharedStorage) == SMEM_D256_BYTES);
+
+template <typename Traits>
+__device__ __forceinline__ void launch_prefill_impl(
+    const typename Traits::DTypeQ* q,
+    const typename Traits::DTypeKV* k,
+    const typename Traits::DTypeKV* v,
+    typename Traits::DTypeO* o,
+    const int* used,
+    int num_qo_heads,
+    int num_kv_heads,
+    int window_left,
+    float sm_scale) {
+    const int qo_len = used[0];
+    const int kv_len = used[1];
+    if (qo_len <= 0 || kv_len < qo_len) {
+        return;
+    }
+    const uint32_t group_size = uint32_t(num_qo_heads / num_kv_heads);
+    if (blockIdx.x * Traits::CTA_TILE_Q >= uint32_t(qo_len) * group_size) {
+        return;
+    }
+    constexpr uint32_t HEAD_DIM = Traits::HEAD_DIM_QK;
+    using DType = typename Traits::DTypeQ;
+    GpuPrefillParams<DType> params{
+        const_cast<DType*>(q),
+        const_cast<DType*>(k),
+        const_cast<DType*>(v),
+        nullptr,
+        o,
+        nullptr,
+        nullptr,
+        flashinfer::uint_fastdiv(group_size),
+        uint32_t(qo_len),
+        uint32_t(kv_len),
+        uint32_t(num_qo_heads),
+        uint32_t(num_kv_heads),
+        uint32_t(num_qo_heads) * HEAD_DIM,
+        HEAD_DIM,
+        uint32_t(num_kv_heads) * HEAD_DIM,
+        HEAD_DIM,
+        uint32_t(num_kv_heads) * HEAD_DIM,
+        HEAD_DIM,
+        HEAD_DIM,
+        window_left >= 0 ? window_left : kv_len,
+        0.0f,
+        sm_scale,
+        1.0f,
+        1.0f,
+        0u,
+    };
+    extern __shared__ __align__(16) uint8_t smem[];
+    flashinfer::SinglePrefillWithKVCacheDevice<Traits>(
+        params, *reinterpret_cast<typename Traits::SharedStorage*>(smem));
+}
+
+}  // namespace
+
+extern "C" {
+
+__global__ void prepare_fi_fp8_bf16(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k,
+    const unsigned char* __restrict__ v,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    unsigned* __restrict__ qo,
+    unsigned* __restrict__ ko,
+    unsigned* __restrict__ vo,
+    int* __restrict__ used,
+    unsigned capacity,
+    unsigned lanes,
+    unsigned heads,
+    unsigned kv_heads,
+    unsigned dim,
+    float ks,
+    float vs) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    const int count = max(0, min(int(lanes), metadata[1]));
+    const int end = count > 0 ? max(0, min(int(capacity), metadata[0] + metadata[2] + count)) : 0;
+    if (index == 0) {
+        used[0] = count;
+        used[1] = end;
+    }
+    const size_t half_dim = dim / 2u;
+    const size_t q_pairs = size_t(lanes) * heads * half_dim;
+    for (size_t pair = index; pair < q_pairs; pair += stride) {
+        qo[pair] = pack_bf16x2(q[pair * 2u], q[pair * 2u + 1u]);
+    }
+    const size_t kv_token_pairs = size_t(kv_heads) * half_dim;
+    const size_t kv_pairs = size_t(end) * kv_token_pairs;
+    for (size_t pair = index; pair < kv_pairs; pair += stride) {
+        const unsigned position = unsigned(pair / kv_token_pairs);
+        const unsigned head = unsigned((pair / half_dim) % kv_heads);
+        const unsigned dim_pair = unsigned(pair % half_dim);
+        const unsigned physical =
+            unsigned(table[position / KV_BLOCK_TOKENS]) * KV_BLOCK_TOKENS + (position % KV_BLOCK_TOKENS);
+        const size_t input = (size_t(head) * capacity + physical) * half_dim + dim_pair;
+        const float2 kh = fp8_pair_f32(reinterpret_cast<const unsigned short*>(k)[input]);
+        const float2 vh = fp8_pair_f32(reinterpret_cast<const unsigned short*>(v)[input]);
+        ko[pair] = pack_bf16x2(__fmul_rn(kh.x, ks), __fmul_rn(kh.y, ks));
+        vo[pair] = pack_bf16x2(__fmul_rn(vh.x, vs), __fmul_rn(vh.y, vs));
+    }
+}
+
+__global__ void prepare_fi_fp8_f16(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k,
+    const unsigned char* __restrict__ v,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    unsigned* __restrict__ qo,
+    unsigned* __restrict__ ko,
+    unsigned* __restrict__ vo,
+    int* __restrict__ used,
+    unsigned capacity,
+    unsigned lanes,
+    unsigned heads,
+    unsigned kv_heads,
+    unsigned dim,
+    float ks,
+    float vs) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    const int count = max(0, min(int(lanes), metadata[1]));
+    const int end = count > 0 ? max(0, min(int(capacity), metadata[0] + metadata[2] + count)) : 0;
+    if (index == 0) {
+        used[0] = count;
+        used[1] = end;
+    }
+    const size_t half_dim = dim / 2u;
+    const size_t q_pairs = size_t(lanes) * heads * half_dim;
+    for (size_t pair = index; pair < q_pairs; pair += stride) {
+        qo[pair] = pack_f16x2(q[pair * 2u], q[pair * 2u + 1u]);
+    }
+    const size_t kv_token_pairs = size_t(kv_heads) * half_dim;
+    const size_t kv_pairs = size_t(end) * kv_token_pairs;
+    for (size_t pair = index; pair < kv_pairs; pair += stride) {
+        const unsigned position = unsigned(pair / kv_token_pairs);
+        const unsigned head = unsigned((pair / half_dim) % kv_heads);
+        const unsigned dim_pair = unsigned(pair % half_dim);
+        const unsigned physical =
+            unsigned(table[position / KV_BLOCK_TOKENS]) * KV_BLOCK_TOKENS + (position % KV_BLOCK_TOKENS);
+        const size_t input = (size_t(head) * capacity + physical) * half_dim + dim_pair;
+        const float2 kh = fp8_pair_f32(reinterpret_cast<const unsigned short*>(k)[input]);
+        const float2 vh = fp8_pair_f32(reinterpret_cast<const unsigned short*>(v)[input]);
+        ko[pair] = pack_f16x2(__fmul_rn(kh.x, ks), __fmul_rn(kh.y, ks));
+        vo[pair] = pack_f16x2(__fmul_rn(vh.x, vs), __fmul_rn(vh.y, vs));
+    }
+}
+
+__global__ void prepare_fi_f32_bf16(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    unsigned* __restrict__ qo,
+    unsigned* __restrict__ ko,
+    unsigned* __restrict__ vo,
+    int* __restrict__ used,
+    unsigned capacity,
+    unsigned lanes,
+    unsigned heads,
+    unsigned kv_heads,
+    unsigned dim) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    const int count = max(0, min(int(lanes), metadata[1]));
+    const int end = count > 0 ? max(0, min(int(capacity), metadata[0] + metadata[2] + count)) : 0;
+    if (index == 0) {
+        used[0] = count;
+        used[1] = end;
+    }
+    const size_t half_dim = dim / 2u;
+    const size_t q_pairs = size_t(lanes) * heads * half_dim;
+    for (size_t pair = index; pair < q_pairs; pair += stride) {
+        qo[pair] = pack_bf16x2(q[pair * 2u], q[pair * 2u + 1u]);
+    }
+    const size_t kv_token_pairs = size_t(kv_heads) * half_dim;
+    const size_t kv_pairs = size_t(end) * kv_token_pairs;
+    for (size_t pair = index; pair < kv_pairs; pair += stride) {
+        const unsigned position = unsigned(pair / kv_token_pairs);
+        const unsigned head = unsigned((pair / half_dim) % kv_heads);
+        const unsigned dim_pair = unsigned(pair % half_dim);
+        const unsigned physical =
+            unsigned(table[position / KV_BLOCK_TOKENS]) * KV_BLOCK_TOKENS + (position % KV_BLOCK_TOKENS);
+        const size_t input = (size_t(head) * capacity + physical) * dim + size_t(dim_pair) * 2u;
+        ko[pair] = pack_bf16x2(k[input], k[input + 1u]);
+        vo[pair] = pack_bf16x2(v[input], v[input + 1u]);
+    }
+}
+
+__global__ void prepare_fi_bf16_bf16(
+    const float* __restrict__ q,
+    const unsigned short* __restrict__ k,
+    const unsigned short* __restrict__ v,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    unsigned* __restrict__ qo,
+    unsigned* __restrict__ ko,
+    unsigned* __restrict__ vo,
+    int* __restrict__ used,
+    unsigned capacity,
+    unsigned lanes,
+    unsigned heads,
+    unsigned kv_heads,
+    unsigned dim) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    const int count = max(0, min(int(lanes), metadata[1]));
+    const int end = count > 0 ? max(0, min(int(capacity), metadata[0] + metadata[2] + count)) : 0;
+    if (index == 0) {
+        used[0] = count;
+        used[1] = end;
+    }
+    const size_t half_dim = dim / 2u;
+    const size_t q_pairs = size_t(lanes) * heads * half_dim;
+    for (size_t pair = index; pair < q_pairs; pair += stride) {
+        qo[pair] = pack_bf16x2(q[pair * 2u], q[pair * 2u + 1u]);
+    }
+    const size_t kv_token_pairs = size_t(kv_heads) * half_dim;
+    const size_t kv_pairs = size_t(end) * kv_token_pairs;
+    for (size_t pair = index; pair < kv_pairs; pair += stride) {
+        const unsigned position = unsigned(pair / kv_token_pairs);
+        const unsigned head = unsigned((pair / half_dim) % kv_heads);
+        const unsigned dim_pair = unsigned(pair % half_dim);
+        const unsigned physical =
+            unsigned(table[position / KV_BLOCK_TOKENS]) * KV_BLOCK_TOKENS + (position % KV_BLOCK_TOKENS);
+        const size_t input = (size_t(head) * capacity + physical) * half_dim + dim_pair;
+        ko[pair] = reinterpret_cast<const unsigned*>(k)[input];
+        vo[pair] = reinterpret_cast<const unsigned*>(v)[input];
+    }
+}
+
+__global__ void finish_fi_bf16(
+    const unsigned short* __restrict__ input,
+    float* __restrict__ output,
+    const int* __restrict__ metadata,
+    unsigned lanes,
+    unsigned heads,
+    unsigned dim) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t row_elems = size_t(heads) * dim;
+    if (index >= size_t(lanes) * row_elems) {
+        return;
+    }
+    const int row = int(index / row_elems);
+    const int position = metadata[0] + metadata[2] + row;
+    output[index] =
+        (row < metadata[1] && position >= 0) ? __uint_as_float(unsigned(input[index]) << 16u) : 0.0f;
+}
+
+__global__ void finish_fi_f16(
+    const unsigned short* __restrict__ input,
+    float* __restrict__ output,
+    const int* __restrict__ metadata,
+    unsigned lanes,
+    unsigned heads,
+    unsigned dim) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t row_elems = size_t(heads) * dim;
+    if (index >= size_t(lanes) * row_elems) {
+        return;
+    }
+    const int row = int(index / row_elems);
+    const int position = metadata[0] + metadata[2] + row;
+    output[index] = (row < metadata[1] && position >= 0)
+        ? __half2float(__ushort_as_half(input[index]))
+        : 0.0f;
+}
+
+__global__ __launch_bounds__(128) void fi_prefill_bf16_d64(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    __nv_bfloat16* o,
+    const int* used,
+    int num_qo_heads,
+    int num_kv_heads,
+    int window_left,
+    float sm_scale) {
+    launch_prefill_impl<PrefillTraits<__nv_bfloat16, 64, 2>>(
+        q, k, v, o, used, num_qo_heads, num_kv_heads, window_left, sm_scale);
+}
+
+__global__ __launch_bounds__(128) void fi_prefill_bf16_d128(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    __nv_bfloat16* o,
+    const int* used,
+    int num_qo_heads,
+    int num_kv_heads,
+    int window_left,
+    float sm_scale) {
+    launch_prefill_impl<PrefillTraits<__nv_bfloat16, 128, 2>>(
+        q, k, v, o, used, num_qo_heads, num_kv_heads, window_left, sm_scale);
+}
+
+__global__ __launch_bounds__(128) void fi_prefill_bf16_d256(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    __nv_bfloat16* o,
+    const int* used,
+    int num_qo_heads,
+    int num_kv_heads,
+    int window_left,
+    float sm_scale) {
+    launch_prefill_impl<PrefillTraits<__nv_bfloat16, 256, 2>>(
+        q, k, v, o, used, num_qo_heads, num_kv_heads, window_left, sm_scale);
+}
+
+__global__ __launch_bounds__(128) void fi_prefill_f16_d64(
+    const half* q,
+    const half* k,
+    const half* v,
+    half* o,
+    const int* used,
+    int num_qo_heads,
+    int num_kv_heads,
+    int window_left,
+    float sm_scale) {
+    launch_prefill_impl<PrefillTraits<half, 64, 2>>(
+        q, k, v, o, used, num_qo_heads, num_kv_heads, window_left, sm_scale);
+}
+
+__global__ __launch_bounds__(128) void fi_prefill_f16_d128(
+    const half* q,
+    const half* k,
+    const half* v,
+    half* o,
+    const int* used,
+    int num_qo_heads,
+    int num_kv_heads,
+    int window_left,
+    float sm_scale) {
+    launch_prefill_impl<PrefillTraits<half, 128, 2>>(
+        q, k, v, o, used, num_qo_heads, num_kv_heads, window_left, sm_scale);
+}
+
+__global__ __launch_bounds__(128) void fi_prefill_f16_d256(
+    const half* q,
+    const half* k,
+    const half* v,
+    half* o,
+    const int* used,
+    int num_qo_heads,
+    int num_kv_heads,
+    int window_left,
+    float sm_scale) {
+    launch_prefill_impl<PrefillTraits<half, 256, 2>>(
+        q, k, v, o, used, num_qo_heads, num_kv_heads, window_left, sm_scale);
+}
+
+}  // extern "C"

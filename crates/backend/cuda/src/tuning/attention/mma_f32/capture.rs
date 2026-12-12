@@ -135,10 +135,12 @@ impl Captured {
                 device,
                 f.capacity,
                 f.shape.lanes,
+                f.shape.heads * f.shape.dim,
+                f.shape.kv_heads * f.shape.dim,
                 attention_mma::Arithmetic::Bf16,
             )?;
             module.prepare_float_cache(device)?;
-            module.prepare_variant(device, variant)?;
+            attention_mma::Support::prepare_variant(device, variant)?;
             Some(module)
         } else {
             None

@@ -29,7 +29,7 @@ use std::{
     sync::{Mutex, OnceLock},
     time::Duration,
 };
-const SCHEMA: &str = "fa4-bf16-from-f32-kv:full-f64-normalized1e-2-l2-2e-2:permuted-pages:long-rows:original-append:cold-warm-ab-ba-v1";
+const SCHEMA: &str = "flashinfer-bf16-from-f32-kv:full-f64-normalized1e-2-l2-2e-2:permuted-pages:long-rows:original-append:cold-warm-ab-ba-v1";
 const PROFILE: &str = "f32-cache-bf16-qkv:f32-acc:bf16-output:gpu-seqlen-v1";
 const SHA256_HEX_LEN: usize = 64;
 const HISTORY_CASES: usize = 3;

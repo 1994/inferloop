@@ -20,16 +20,16 @@ const NVCC_BIN: &str = "nvcc";
 const KERNELS_DIR: &str = "kernels";
 const INCLUDE_DIR: &str = "../kernel-api/include";
 const SHARED_HEADER: &str = "../kernel-api/include/infer_math.h";
-const OPT_FLAGS: [&str; 8] = [
-    "-O3",
+const FLASHINFER_INCLUDE_DIR: &str = "third_party/flashinfer/include";
+const FLASHINFER_MANIFEST: &str = "third_party/flashinfer/upstream.json";
+const COMMON_FLAGS: [&str; 4] = ["-O3", "--fatbin", "--compress-mode=size", "--threads=0"];
+const STRICT_FP_FLAGS: [&str; 4] = [
     "--fmad=false",
     "--ftz=false",
     "--prec-div=true",
     "--prec-sqrt=true",
-    "--fatbin",
-    "--compress-mode=size",
-    "--threads=0",
 ];
+const FLASHINFER_FLAGS: [&str; 2] = ["-std=c++17", "--use_fast_math"];
 /// Preferred native SASS cubin targets embedded in each fatbin, intersected with what the active
 /// `nvcc` reports via `--list-gpu-code`.
 const TARGET_SMS: [u32; 7] = [75, 80, 86, 89, 90, 100, 120];
@@ -56,6 +56,7 @@ struct KernelTarget {
     sm90_ptx: bool,
     virtual_arch: VirtualArch,
     needs_include: bool,
+    flashinfer: bool,
 }
 
 impl KernelTarget {
@@ -67,6 +68,7 @@ impl KernelTarget {
             sm90_ptx: false,
             virtual_arch: VirtualArch::CapSm90,
             needs_include: false,
+            flashinfer: false,
         }
     }
 
@@ -85,6 +87,11 @@ impl KernelTarget {
         self
     }
 
+    const fn with_flashinfer(mut self) -> Self {
+        self.flashinfer = true;
+        self
+    }
+
     fn source_path(self, kernels_dir: &Path) -> PathBuf {
         kernels_dir.join(self.name).join(self.source)
     }
@@ -94,7 +101,7 @@ impl KernelTarget {
     }
 }
 
-const KERNEL_TARGETS: [KernelTarget; 11] = [
+const KERNEL_TARGETS: [KernelTarget; 13] = [
     KernelTarget::new("grouped-int-dot", "grouped_int_dot.cu", SM75),
     KernelTarget::new("inkling-ops", "inkling_ops.cu", SM75)
         .with_sm90_ptx()
@@ -116,6 +123,14 @@ const KERNEL_TARGETS: [KernelTarget; 11] = [
     KernelTarget::new("vector-attention-combined", "v-combined.cu", SM80)
         .with_sm90_ptx()
         .with_native_arch(),
+    KernelTarget::new("flashinfer-prefill", "flashinfer_prefill.cu", SM80)
+        .with_sm90_ptx()
+        .with_native_arch()
+        .with_flashinfer(),
+    KernelTarget::new("flashinfer-qsa", "flashinfer_qsa.cu", SM80)
+        .with_sm90_ptx()
+        .with_native_arch()
+        .with_flashinfer(),
 ];
 
 fn main() -> StdResult<(), Box<dyn Error>> {
@@ -136,6 +151,7 @@ fn main() -> StdResult<(), Box<dyn Error>> {
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let kernels_dir = manifest_dir.join(KERNELS_DIR);
     let include_dir = manifest_dir.join(INCLUDE_DIR);
+    let flashinfer_include = manifest_dir.join(FLASHINFER_INCLUDE_DIR);
     emit_rerun_sources(&manifest_dir, &kernels_dir);
 
     let nvcc = find_nvcc().map_err(|err| -> Box<dyn Error> { err })?;
@@ -155,6 +171,7 @@ fn main() -> StdResult<(), Box<dyn Error>> {
             let kernels_dir = &kernels_dir;
             let out_dir = &out_dir;
             let include_dir = &include_dir;
+            let flashinfer_include = &flashinfer_include;
             let supported_sms = &supported_sms;
             handles.push(scope.spawn(move || {
                 compile_target(
@@ -162,6 +179,7 @@ fn main() -> StdResult<(), Box<dyn Error>> {
                     kernels_dir,
                     out_dir,
                     include_dir,
+                    flashinfer_include,
                     supported_sms,
                     target,
                 )
@@ -186,6 +204,14 @@ fn emit_rerun_sources(manifest_dir: &Path, kernels_dir: &Path) {
     println!(
         "cargo:rerun-if-changed={}",
         manifest_dir.join(SHARED_HEADER).display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest_dir.join(FLASHINFER_MANIFEST).display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest_dir.join(FLASHINFER_INCLUDE_DIR).display()
     );
     for target in KERNEL_TARGETS {
         println!(
@@ -256,6 +282,7 @@ fn compile_target(
     kernels_dir: &Path,
     out_dir: &Path,
     include_dir: &Path,
+    flashinfer_include: &Path,
     supported_sms: &BTreeSet<u32>,
     target: KernelTarget,
 ) -> BuildResult<()> {
@@ -263,8 +290,18 @@ fn compile_target(
     let output = target.output_path(out_dir);
     let specs = gencode_specs(target, supported_sms)?;
     let mut command = Command::new(nvcc);
-    for flag in OPT_FLAGS {
+    for flag in COMMON_FLAGS {
         command.arg(flag);
+    }
+    if target.flashinfer {
+        for flag in FLASHINFER_FLAGS {
+            command.arg(flag);
+        }
+        command.arg("-I").arg(flashinfer_include);
+    } else {
+        for flag in STRICT_FP_FLAGS {
+            command.arg(flag);
+        }
     }
     for spec in &specs {
         command.arg("-gencode").arg(spec);

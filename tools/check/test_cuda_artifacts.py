@@ -38,7 +38,7 @@ class ArtifactTests(unittest.TestCase):
 
     def test_changed_included_header_rejected(self):
         entry = {
-            **self.entries["fa4-attention-f32"],
+            **self.entries["image-preprocess-portable"],
             "includes": ["crates/backend/kernel-api/include/infer_math.h"],
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -90,21 +90,14 @@ class ArtifactTests(unittest.TestCase):
             ):
                 kernels.verify(entry)
 
-    def test_manifest_must_bind_bridge_source_and_ptx(self):
-        entry = self.entries["fa4-attention-f16"]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            directory = root / entry["name"]
-            shutil.copytree(kernels.ROOT / entry["name"], directory)
-            path = directory / "manifest.json"
-            manifest = json.loads(path.read_text())
-            del manifest["entries"][0]["files"]["bridge.cu"]
-            path.write_text(json.dumps(manifest))
-            with (
-                patch.object(kernels, "ROOT", root),
-                self.assertRaisesRegex(ValueError, "Missing source/PTX identity"),
-            ):
-                kernels.verify(entry)
+    def test_flashinfer_vendored_headers_verify(self):
+        sync_spec = importlib.util.spec_from_file_location(
+            "sync_flashinfer", TOOLS / "sync_flashinfer.py"
+        )
+        sync_mod = importlib.util.module_from_spec(sync_spec)
+        sync_spec.loader.exec_module(sync_mod)
+        summary = sync_mod.verify()
+        self.assertGreaterEqual(summary["verified"], 20)
 
     def test_hash_corruption_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -129,25 +122,26 @@ class ArtifactTests(unittest.TestCase):
                 },
             )()
             with self.assertRaises(FileNotFoundError):
-                kernels.rebuild(self.entries["fa4-attention"], args, "13.2.0")
+                kernels.rebuild(self.entries["image-preprocess-portable"], args, "11.8.89")
             result = json.loads((out / "result.json").read_text())
             self.assertFalse(result["completed"])
             self.assertFalse(result["GPU_execution"])
             self.assertTrue(result["error"])
             with self.assertRaises(FileExistsError):
-                kernels.rebuild(self.entries["fa4-attention"], args, "13.2.0")
+                kernels.rebuild(self.entries["image-preprocess-portable"], args, "11.8.89")
 
     def test_new_sm120_ptx_target_rejected(self):
-        entry = {**self.entries["fa4-attention-f32"], "target": "sm_120"}
+        entry = {**self.entries["image-preprocess-portable"], "target": "sm_120"}
         with self.assertRaisesRegex(ValueError, "targets sm_120"):
             kernels.verify(entry)
 
     def test_excessive_ptx_version_rejected(self):
-        entry = self.entries["fa4-attention-f32"]
+        entry = self.entries["image-preprocess-portable"]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             directory = root / entry["name"]
             shutil.copytree(kernels.ROOT / entry["name"], directory)
+            shutil.copytree(kernels.ROOT / "image-preprocess", root / "image-preprocess")
             ptx_path = directory / entry["ptx"]
             ptx_text = kernels.re.sub(
                 r"^\.version\s+\d+\.\d+\b",

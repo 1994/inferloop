@@ -1,5 +1,6 @@
 //! Embedded multi-architecture CUDA fatbin loading and device capability queries.
 use crate::tile::backend_error;
+use crate::tile::runtime::set_max_dynamic_shared_memory;
 use cuda_core::{CudaContext, CudaFunction, CudaModule, DriverError};
 use infer_core::{Error, ErrorCode, Result};
 use std::result::Result as StdResult;
@@ -71,6 +72,17 @@ impl LoadedFatbin {
             .load_function(name)
             .map(Arc::new)
             .map_err(backend_error)
+    }
+
+    /// Resolve `name` and opt it into `max_bytes` of dynamic shared memory per block.
+    pub(super) fn function_with_shared_memory(
+        &self,
+        name: &str,
+        max_bytes: u32,
+    ) -> Result<Arc<CudaFunction>> {
+        let function = self.module.load_function(name).map_err(backend_error)?;
+        set_max_dynamic_shared_memory(&function, max_bytes)?;
+        Ok(Arc::new(function))
     }
 
     /// Whether the active device supports programmatic dependent launch (`SM_90+`).

@@ -11,7 +11,7 @@
 
 ## Kernel 工程入口
 
-通用算子沿用 Rust/cuTile；手写 SIMT 全部以 CUDA C++ 源码维护并在构建期编成多架构 fatbin，FA4 按固定版本的第三方 AOT 库管理。具体技术边界、清单、重建和准入流程见
+通用算子沿用 Rust/cuTile；手写 SIMT 与 FlashInfer attention wrapper 全部以 CUDA C++ 源码维护并在构建期编成多架构 fatbin。具体技术边界、清单、重建和准入流程见
 [Kernel 制品工程](../cuda-kernels/kernels/README.md)。`make check-cuda-artifacts` 在无 GPU 主机验证全部
 嵌入制品，`make list-cuda-kernels` 查看统一登记。
 
@@ -42,7 +42,7 @@ CLI 在模块入口选择完整 CUDA 加载实现或不可用实现，已受父�
 由 `test-cuda-hosted` 在启用 CUDA 后实际执行。
 
 新增平台时先补齐依赖与平台适配，再更新共享能力条件和 Cargo 的 target 依赖。
-FA4 内嵌 ELF、动态库名称、FFI 与进程管理等真实 OS/ABI 限制仍留在各自边界，
+FlashInfer multi-arch fatbins (`flashinfer-prefill`、`flashinfer-qsa`) 随构建内嵌进二进制，不再依赖离线 FA4 动态库；FFI 与进程管理等真实 OS/ABI 限制仍留在各自边界，
 不能仅扩大 `cuda_backend` 条件就声明支持 Windows。
 
 ## 执行边界

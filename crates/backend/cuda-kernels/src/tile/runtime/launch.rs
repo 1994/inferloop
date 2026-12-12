@@ -19,6 +19,8 @@ pub enum Argument {
     U32(u32),
     I32(i32),
     F32(f32),
+    /// Index into `KernelLaunch::blobs` for a by-value struct parameter.
+    Blob(usize),
 }
 
 impl Argument {
@@ -33,9 +35,11 @@ impl Argument {
 pub struct KernelLaunch {
     function: Arc<Function>,
     stream: usize,
-    grid: u32,
-    threads: u32,
+    grid: (u32, u32, u32),
+    threads: (u32, u32, u32),
+    shared_mem_bytes: u32,
     arguments: Vec<Argument>,
+    blobs: Vec<Vec<u64>>,
     /// Launch with programmatic stream serialization; see [`Self::dependent`].
     dependent: bool,
 }
@@ -63,11 +67,50 @@ impl KernelLaunch {
         Self {
             function,
             stream,
-            grid,
-            threads,
+            grid: (grid, 1, 1),
+            threads: (threads, 1, 1),
+            shared_mem_bytes: 0,
             arguments,
+            blobs: Vec::new(),
             dependent: false,
         }
+    }
+
+    /// Override the grid dimensions for 2D/3D launches.
+    #[must_use]
+    pub const fn with_grid_3d(mut self, grid: (u32, u32, u32)) -> Self {
+        self.grid = grid;
+        self
+    }
+
+    /// Override the thread-block dimensions for 2D/3D thread layouts.
+    #[must_use]
+    pub const fn with_threads_3d(mut self, threads: (u32, u32, u32)) -> Self {
+        self.threads = threads;
+        self
+    }
+
+    /// Request `bytes` of dynamic shared memory on launch.
+    #[must_use]
+    pub const fn with_shared_mem(mut self, bytes: u32) -> Self {
+        self.shared_mem_bytes = bytes;
+        self
+    }
+
+    /// Append a by-value struct parameter blob to the kernel argument list (8-byte aligned).
+    ///
+    /// # Safety
+    /// `bytes` must match the next expected kernel parameter in size, alignment and layout.
+    #[expect(
+        unsafe_code,
+        reason = "The caller states the by-value struct layout contract, so enqueueing can be safe"
+    )]
+    #[must_use]
+    pub unsafe fn with_struct_argument(mut self, bytes: &[u8]) -> Self {
+        let index = self.blobs.len();
+        self.blobs.push(pack_aligned_words(bytes));
+        self.arguments.push(Argument::Blob(index));
+        self
     }
 
     /// Launch with programmatic stream serialization: the grid may be scheduled while the
@@ -100,35 +143,45 @@ impl KernelLaunch {
         unsafe_code,
         reason = "Each parameter pointer addresses a live argument of this call, whose signature `new` made the caller vouch for"
     )]
-    pub fn enqueue_on(mut self, stream: *mut c_void) -> Result<()> {
-        if stream as usize != self.stream {
+    pub fn enqueue_on(self, stream: *mut c_void) -> Result<()> {
+        let Self {
+            function,
+            stream: expected_stream,
+            grid,
+            threads,
+            shared_mem_bytes,
+            mut arguments,
+            mut blobs,
+            dependent,
+        } = self;
+        if stream as usize != expected_stream {
             return Err(Error::invalid("kernel launch stream mismatch"));
         }
-        let mut parameters: Vec<*mut c_void> = self
-            .arguments
+        let mut parameters: Vec<*mut c_void> = arguments
             .iter_mut()
             .map(|argument| match argument {
                 Argument::Address(value) => ptr::from_mut(value).cast(),
                 Argument::U32(value) => ptr::from_mut(value).cast(),
                 Argument::I32(value) => ptr::from_mut(value).cast(),
                 Argument::F32(value) => ptr::from_mut(value).cast(),
+                Argument::Blob(index) => blobs[*index].as_mut_ptr().cast(),
             })
             .collect();
-        // SAFETY: `self.function` keeps the module loaded for as long as the handle is used.
-        let function = unsafe { self.function.cu_function() };
-        let launch = if self.dependent {
+        // SAFETY: `function` keeps the module loaded for as long as the handle is used.
+        let raw_function = unsafe { function.cu_function() };
+        let launch = if dependent {
             launch_kernel_pdl
         } else {
             launch_kernel
         };
-        // SAFETY: `parameters` points into `self.arguments`, alive for the call, and `new`'s
+        // SAFETY: `parameters` points into `arguments` and `blobs`, alive for the call, and `new`'s
         // contract covers their types and addresses; `dependent` covers the predecessor wait.
         unsafe {
             launch(
-                function,
-                (self.grid, 1, 1),
-                (self.threads, 1, 1),
-                0,
+                raw_function,
+                grid,
+                threads,
+                shared_mem_bytes,
                 stream.cast(),
                 &mut parameters,
             )
@@ -141,4 +194,22 @@ impl Foreign for KernelLaunch {
     fn enqueue(self, stream: *mut c_void) -> Result<()> {
         self.enqueue_on(stream)
     }
+}
+
+fn pack_aligned_words(bytes: &[u8]) -> Vec<u64> {
+    let word_bytes = size_of::<u64>();
+    let mut words = Vec::with_capacity(bytes.len().div_ceil(word_bytes));
+    let mut chunks = bytes.chunks_exact(word_bytes);
+    for chunk in &mut chunks {
+        let mut word = [0u8; size_of::<u64>()];
+        word.copy_from_slice(chunk);
+        words.push(u64::from_ne_bytes(word));
+    }
+    let remainder = chunks.remainder();
+    if !remainder.is_empty() {
+        let mut word = [0u8; size_of::<u64>()];
+        word[..remainder.len()].copy_from_slice(remainder);
+        words.push(u64::from_ne_bytes(word));
+    }
+    words
 }

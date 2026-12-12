@@ -10,8 +10,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-from fa4 import rebuild_f16
-
 REPO = Path(__file__).resolve().parents[2]
 ROOT = REPO / "crates/backend/cuda-kernels/kernels"
 CATALOG = Path(__file__).with_name("kernels.json")
@@ -38,17 +36,9 @@ def catalog():
     require(set(names) == discovered, "Kernel catalog and artifact directories differ")
     registered = set()
     for entry in entries:
-        require(entry["builder"] in {"nvcc", "fa4", "fa4-f16"}, "Unknown kernel builder")
+        require(entry["builder"] == "nvcc", "Unknown kernel builder")
         directory = ROOT / entry["name"]
         registered.add(directory / entry["ptx"])
-        # FA4 contains both a bridge and architecture-specific generated PTX.
-        manifest = directory / "manifest.json"
-        if manifest.exists():
-            document = json.loads(manifest.read_text())
-            for variant in document["entries"]:
-                registered.update(
-                    directory / variant["name"] / f for f in variant["files"] if f.endswith(".ptx")
-                )
     require(set(ROOT.rglob("*.ptx")) <= registered, "Unregistered embedded PTX")
     for entry in data["sidecar"]["kernels"]:
         require((REPO / entry["source"]).is_file(), f"Missing sidecar source: {entry['name']}")
@@ -78,19 +68,8 @@ def verify(entry, generated=None):
         check_hash(source, provenance["source_sha256"])
         check_hash(ptx, provenance["ptx_sha256"])
         verified_files.update((source, ptx))
-    manifest_path = directory / "manifest.json"
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text())
-        for file, digest in manifest.get("common_files", {}).items():
-            check_hash(directory / file, digest)
-            verified_files.add(directory / file)
-        for variant in manifest["entries"]:
-            base = directory if entry["name"].endswith("f16") else directory / variant["name"]
-            for file, digest in variant["files"].items():
-                check_hash(base / file, digest)
-                verified_files.add(base / file)
     require(
-        {source, ptx} <= verified_files, "Missing source/PTX identity in provenance or manifest"
+        {source, ptx} <= verified_files, "Missing source/PTX identity in provenance"
     )
     # Headers a source includes are inputs too: the PTX must be regenerated when one changes.
     require(
@@ -107,43 +86,27 @@ def verify(entry, generated=None):
         re.search(r"\.target\s+" + re.escape(entry["target"]) + r"\b", text),
         "Unexpected PTX target",
     )
-    if entry["builder"] in {"nvcc", "fa4"}:
-        version_match = re.search(r"^\.version\s+(\d+)\.(\d+)\b", text, re.M)
-        require(version_match is not None, "Missing PTX ISA version directive")
-        ptx_version = (int(version_match.group(1)), int(version_match.group(2)))
-        require(
-            ptx_version <= MAX_PORTABLE_PTX_VERSION,
-            f"PTX kernel {entry['name']} emits .version {ptx_version[0]}.{ptx_version[1]}; "
-            "portable kernels must target PTX 9.2 or lower (CUDA 13.2+) for driver portability",
-        )
+    version_match = re.search(r"^\.version\s+(\d+)\.(\d+)\b", text, re.M)
+    require(version_match is not None, "Missing PTX ISA version directive")
+    ptx_version = (int(version_match.group(1)), int(version_match.group(2)))
+    require(
+        ptx_version <= MAX_PORTABLE_PTX_VERSION,
+        f"PTX kernel {entry['name']} emits .version {ptx_version[0]}.{ptx_version[1]}; "
+        "portable kernels must target PTX 9.2 or lower (CUDA 13.2+) for driver portability",
+    )
     symbols = re.findall(r"\.visible\s+\.entry\s+(\w+)\(", text)
     require(sorted(symbols) == sorted(entry["symbols"]), "Unexpected PTX entry points")
     for symbol in entry["symbols"]:
         require(source.read_text().count(symbol + "(") == 1, "Unexpected device source entry")
     if "arguments" in provenance:
         require(provenance["arguments"] == entry["arguments"], "Compile contract differs")
-    # Frozen FA4 verifiers additionally inspect ABI, numerical profile and ELF dependencies.
-    # Preserve these receipts; they are themselves part of the AOT manifest identity.
-    abi = "not-applicable"
-    if entry["name"].startswith("fa4-"):
-        if entry["name"].endswith("f32") or sys.platform.startswith("linux"):
-            env = {**os.environ, "PYTHONOPTIMIZE": "0"}
-            subprocess.run(
-                [sys.executable, str(directory / "verify-artifact.py")],
-                check=True,
-                env=env,
-                stdout=subprocess.DEVNULL,
-            )
-            abi = "verified"
-        else:
-            abi = "requires-linux-readelf"
     if generated is not None:
         require(ptx.read_bytes() == generated.read_bytes(), "Regenerated PTX is not byte-identical")
     return {
         "kernel": entry["name"],
         "ptx_sha256": sha(ptx),
         "regenerated": generated is not None,
-        "abi": abi,
+        "abi": "not-applicable",
     }
 
 
@@ -178,15 +141,9 @@ def rebuild(entry, args, version):
             for p in [
                 CATALOG,
                 Path(__file__),
-                Path(__file__).with_name("fa4.py"),
-                Path(__file__).with_name("compile_f16.py"),
                 directory / entry["source"],
                 *[REPO / path for path in entry.get("includes", [])],
-                *[
-                    p
-                    for p in (directory / "provenance.json", directory / "manifest.json")
-                    if p.exists()
-                ],
+                *[p for p in (directory / "provenance.json",) if p.exists()],
             ]
         },
         "kernel": entry["name"],
@@ -202,49 +159,17 @@ def rebuild(entry, args, version):
             f"Expected nvcc {version}",
         )
         record["compiler"] = compiler
-        if entry["builder"] == "fa4-f16":
-            generated = rebuild_f16(entry, args, directory, out, run, check_hash, require)
-        elif entry["builder"] == "fa4":
-            require(
-                args.upstream is not None and args.sdk_site is not None,
-                "FA4 requires --upstream and --sdk-site",
-            )
-            command = [
-                args.python,
-                directory / "regenerate.py",
-                "--upstream",
-                args.upstream.resolve(),
-                "--sdk-site",
-                args.sdk_site.resolve(),
-                "--cuda-root",
-                args.cuda_root.resolve(),
-                "--cxx",
-                args.cxx,
-                "--output",
-                out / "aot",
-            ]
-            env = dict(os.environ)
-            extra = [str(p.resolve()) for p in (args.quack, args.tvm_ffi) if p is not None]
-            env["PYTHONPATH"] = os.pathsep.join([*extra, env.get("PYTHONPATH", "")])
-            run(command, directory, out / "build.log", env)
-            # The existing generator verifies its new bundle. Compare reviewed outputs too.
-            manifest = json.loads((directory / "manifest.json").read_text())
-            for variant in manifest["entries"]:
-                for file, digest in variant["files"].items():
-                    check_hash(out / "aot" / variant["name"] / file, digest)
-            generated = out / "aot/bridge.ptx"
-        else:
-            generated = out / entry["ptx"]
-            command = [
-                nvcc,
-                *entry["arguments"],
-                source_path := directory / entry["source"],
-                "-o",
-                generated,
-            ]
-            record["source_sha256"] = sha(source_path)
-            record["include_sha256"] = includes(entry)
-            run(command, directory, out / "build.log")
+        generated = out / entry["ptx"]
+        command = [
+            nvcc,
+            *entry["arguments"],
+            source_path := directory / entry["source"],
+            "-o",
+            generated,
+        ]
+        record["source_sha256"] = sha(source_path)
+        record["include_sha256"] = includes(entry)
+        run(command, directory, out / "build.log")
         record["verification"] = verify(entry, generated)
         record["completed"] = True
     except Exception as error:

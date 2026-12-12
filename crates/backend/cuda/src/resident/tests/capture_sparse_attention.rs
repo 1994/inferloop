@@ -5,8 +5,8 @@ use crate::resident::narrow_kv::{KvLayout, KvState, NarrowState};
 use crate::resident::shaped::{Shaped, StateTensor};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    AppendBuffers, KvCache, PrefillAppendPlan, QSA_RAW_RING_SLOTS, SparseAttentionBuffers,
-    SparseAttentionPlan,
+    AppendBuffers, KvCache, PrefillAppendPlan, QSA_MAX_SPLITS, QSA_RAW_RING_SLOTS,
+    SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch,
 };
 use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{SparseAttention, TensorOp};
@@ -302,6 +302,7 @@ fn run_prefill(
                 selected_counts: buffer(&fixture.selected_counts)?,
                 metadata: buffer(&meta)?,
                 table: buffer(&fixture.table)?,
+                flashinfer_qsa: None,
             },
         )
     })?;
@@ -358,6 +359,7 @@ fn run_decode(
                 selected_counts: buffer(&fixture.selected_counts)?,
                 metadata: buffer(&dec_meta)?,
                 table: buffer(&fixture.table)?,
+                flashinfer_qsa: None,
             },
         )
     })?;
@@ -406,6 +408,183 @@ fn cuda_sparse_attention_matches_scalar_reference_across_prefill_decode_and_pagi
             }
         }
         eprintln!("QSA GPU vs CPU scalar reference (mode={mode:?}): worst_abs_err={worst:.6}");
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Standalone GPU test fixture comparing FlashInfer QSA and SIMT QSA on identical device inputs"
+)]
+fn run_dim256_qsa_case(
+    device: &CudaDevice,
+    kv_mode: KvMode,
+    scales: [f32; 2],
+    use_flashinfer: bool,
+    query_data: &[f32],
+    key_data: &[f32],
+    value_data: &[f32],
+    idx_query_data: &[f32],
+    idx_key_data: &[f32],
+    k_norm_weight: &[f32],
+) -> Result<Vec<f32>> {
+    const FI_Q_HEADS: usize = 16;
+    const FI_KV_HEADS: usize = 2;
+    const FI_HEAD_DIM: usize = 256;
+    const FI_Q_ROW_ELEMS: usize = FI_Q_HEADS * FI_HEAD_DIM;
+    const FI_TOPK_TOKENS: usize = TOP_BLOCKS * COMPRESS_RATIO + COMPRESS_RATIO;
+
+    let runtime = device.runtime();
+    let kernels = device.kernels();
+    let layout = KvLayout {
+        heads: FI_KV_HEADS,
+        rows: CAPACITY,
+        dim: FI_HEAD_DIM,
+    };
+    let narrow = match kv_mode {
+        KvMode::Fp8 => NarrowState::Fp8(KvState::zeros(device, layout)?),
+        _ => NarrowState::Bf16(KvState::zeros(device, layout)?),
+    };
+    let table: Allocation<i32> = runtime.upload(vec![3_i32, 1, 0, 2])?;
+    let blocks_per_page = KV_BLOCK_TOKENS / COMPRESS_RATIO;
+    let k_raw_ring: Allocation<f32> = runtime.zeros(QSA_RAW_RING_SLOTS * IDX_DIM)?;
+    let k_pool: Allocation<bf16> =
+        runtime.zeros((CAPACITY / KV_BLOCK_TOKENS) * blocks_per_page * IDX_DIM)?;
+    let k_norm_buf = runtime.upload(k_norm_weight.to_vec())?;
+    let selected_blocks: Allocation<i32> = runtime.zeros(PREFILL_LEN * TOP_BLOCKS)?;
+    let selected_counts: Allocation<i32> = runtime.zeros(PREFILL_LEN)?;
+    let q = runtime.upload(query_data.to_vec())?;
+    let k = runtime.upload(key_data.to_vec())?;
+    let v = runtime.upload(value_data.to_vec())?;
+    let qi = runtime.upload(idx_query_data.to_vec())?;
+    let kr = runtime.upload(idx_key_data.to_vec())?;
+    let out: Allocation<f32> = runtime.zeros(PREFILL_LEN * FI_Q_ROW_ELEMS)?;
+    let meta: Allocation<i32> =
+        runtime.upload(vec![0_i32, i32::try_from(PREFILL_LEN).unwrap_or(0), 0, 0])?;
+
+    let q_bf16: Allocation<bf16> = runtime.zeros(PREFILL_LEN * FI_Q_ROW_ELEMS)?;
+    let indices: Allocation<i32> = runtime.zeros(PREFILL_LEN * (FI_TOPK_TOKENS + 1))?;
+    let token_to_req: Allocation<i32> = runtime.zeros(PREFILL_LEN)?;
+    let partial_out: Allocation<f32> =
+        runtime.zeros(QSA_MAX_SPLITS * PREFILL_LEN * FI_Q_ROW_ELEMS)?;
+    let partial_lse: Allocation<f32> = runtime.zeros(QSA_MAX_SPLITS * PREFILL_LEN * FI_Q_HEADS)?;
+
+    let mut plan = plan_for(1, PREFILL_LEN);
+    plan.query_heads = FI_Q_HEADS;
+    plan.kv_heads = FI_KV_HEADS;
+    plan.head_dim = FI_HEAD_DIM;
+    plan.attn_scale = 1.0 / f32::from(u16::try_from(FI_HEAD_DIM).unwrap_or(1)).sqrt();
+
+    let graph = device.tile().capture(|scope| {
+        let cache = narrow.cache(scales);
+        kernels.attention.append_prefill(
+            scope,
+            PrefillAppendPlan {
+                lanes: PREFILL_LEN,
+                rows: CAPACITY,
+                block: KV_BLOCK_TOKENS,
+            },
+            AppendBuffers {
+                cache,
+                keys: buffer(&k)?,
+                values: buffer(&v)?,
+                metadata: buffer(&meta)?,
+                table: buffer(&table)?,
+            },
+        )?;
+        let flashinfer_qsa = use_flashinfer
+            .then(|| -> Result<SparseQsaScratch<'_>> {
+                Ok(SparseQsaScratch {
+                    q_bf16: buffer(&q_bf16)?,
+                    indices: buffer(&indices)?,
+                    token_to_req: buffer(&token_to_req)?,
+                    partial_out: buffer(&partial_out)?,
+                    partial_lse: buffer(&partial_lse)?,
+                    topk_tokens: FI_TOPK_TOKENS,
+                    max_splits: QSA_MAX_SPLITS,
+                })
+            })
+            .transpose()?;
+        kernels.hyper_connection.sparse_attention(
+            scope,
+            plan,
+            SparseAttentionBuffers {
+                out: buffer(&out)?,
+                query: buffer(&q)?,
+                cache,
+                q_idx: buffer(&qi)?,
+                k_idx_raw: buffer(&kr)?,
+                k_norm_weight: buffer(&k_norm_buf)?,
+                k_raw_ring: buffer(&k_raw_ring)?,
+                k_pool: buffer(&k_pool)?,
+                selected_blocks: buffer(&selected_blocks)?,
+                selected_counts: buffer(&selected_counts)?,
+                metadata: buffer(&meta)?,
+                table: buffer(&table)?,
+                flashinfer_qsa,
+            },
+        )
+    })?;
+    device.tile().sync(graph.launch())?;
+    runtime.read(&out)
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA device"]
+fn flashinfer_qsa_matches_simt_across_fp8_and_bf16_at_head_dim_256() -> Result<()> {
+    const FI_Q_HEADS: usize = 16;
+    const FI_KV_HEADS: usize = 2;
+    const FI_HEAD_DIM: usize = 256;
+    const FI_TOL: f32 = 2e-2;
+
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let query_data = synth(PREFILL_LEN * FI_Q_HEADS * FI_HEAD_DIM, 101);
+    let key_data = synth(PREFILL_LEN * FI_KV_HEADS * FI_HEAD_DIM, 202);
+    let value_data = synth(PREFILL_LEN * FI_KV_HEADS * FI_HEAD_DIM, 303);
+    let idx_query_data = synth(PREFILL_LEN * IDX_HEADS * IDX_DIM, 404);
+    let idx_key_data = synth(PREFILL_LEN * IDX_DIM, 505);
+    let k_norm_weight = synth(IDX_DIM, 606);
+
+    for (kv_mode, scales) in [
+        (KvMode::Fp8, [1.5_f32 / 448.0, 1.5 / 448.0]),
+        (KvMode::Bf16, [1.0, 1.0]),
+    ] {
+        let simt = run_dim256_qsa_case(
+            &device,
+            kv_mode,
+            scales,
+            false,
+            &query_data,
+            &key_data,
+            &value_data,
+            &idx_query_data,
+            &idx_key_data,
+            &k_norm_weight,
+        )?;
+        let fi = run_dim256_qsa_case(
+            &device,
+            kv_mode,
+            scales,
+            true,
+            &query_data,
+            &key_data,
+            &value_data,
+            &idx_query_data,
+            &idx_key_data,
+            &k_norm_weight,
+        )?;
+        let mut worst = 0.0_f32;
+        for (idx, (&a, &b)) in simt.iter().zip(&fi).enumerate() {
+            assert!(a.is_finite() && b.is_finite(), "non-finite at {idx}");
+            let diff = (a - b).abs();
+            worst = worst.max(diff);
+            assert!(
+                diff <= FI_TOL,
+                "mode={kv_mode:?} idx={idx}: simt={a}, flashinfer={b}, diff={diff} > {FI_TOL}"
+            );
+        }
+        eprintln!("FlashInfer QSA {kv_mode:?} max diff vs SIMT: {worst:.6}");
     }
     Ok(())
 }

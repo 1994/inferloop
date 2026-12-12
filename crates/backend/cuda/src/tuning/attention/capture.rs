@@ -185,13 +185,15 @@ impl Captured {
         oxide: Option<AttentionOxideSupport>,
     ) -> Result<Self> {
         let mma = if let Choice::Mma { variant } = choice {
-            let mut support = Support::load(
+            let support = Support::load(
                 device,
                 fixture.capacity,
                 fixture.shape.lanes,
+                fixture.shape.heads * fixture.shape.dim,
+                fixture.shape.kv_heads * fixture.shape.dim,
                 Arithmetic::Bf16,
             )?;
-            support.prepare_variant(device, variant)?;
+            Support::prepare_variant(device, variant)?;
             Some(support)
         } else {
             None
