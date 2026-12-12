@@ -1147,7 +1147,9 @@ impl CudaExecutor {
                 .collect();
             let movable = busy.iter().all(|slot| leased.contains(slot))
                 && leased.len() == busy.len()
-                && !matches!(self.drafter, Drafter::Head(Some(_)))
+                // The draft engine keys its proposal requests by slot; until those rows move
+                // with the lease, only a draft without per-slot requests may compact.
+                && matches!(self.drafter, Drafter::None)
                 && pool.verify().is_some();
             if movable {
                 pool.compact(device)?

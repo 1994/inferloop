@@ -1267,6 +1267,7 @@ impl SlotPool {
         }
         // Copy the unpaged state first: the export reads the source's pages, so ownership must
         // not move before the copy starts.
+        self.settle(from, device)?;
         let states = self.export_unpaged(from, rows, device)?;
         let paging = self
             .paging
