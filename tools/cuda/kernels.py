@@ -68,9 +68,7 @@ def verify(entry, generated=None):
         check_hash(source, provenance["source_sha256"])
         check_hash(ptx, provenance["ptx_sha256"])
         verified_files.update((source, ptx))
-    require(
-        {source, ptx} <= verified_files, "Missing source/PTX identity in provenance"
-    )
+    require({source, ptx} <= verified_files, "Missing source/PTX identity in provenance")
     # Headers a source includes are inputs too: the PTX must be regenerated when one changes.
     require(
         provenance.get("include_sha256", {}) == includes(entry),
