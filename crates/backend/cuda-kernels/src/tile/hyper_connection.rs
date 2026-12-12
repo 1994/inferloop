@@ -32,7 +32,7 @@ const MAX_ROW_THREADS: u32 = 1024;
 /// Vector lane width for `float4` elementwise hyper-connection kernels.
 const VEC4: usize = 4;
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 28] = [
+const ENTRIES: [&str; 29] = [
     "hc_scale_const",
     "hc_stream_broadcast",
     "hc_grouped_rms_norm",
@@ -60,6 +60,7 @@ const ENTRIES: [&str; 28] = [
     "qsa_score_topk",
     "qsa_attend_f32",
     "qsa_attend_f16",
+    "qsa_attend_bf16",
     "qsa_attend_fp8",
 ];
 /// Warps per CTA in `qsa_attend_*` (matches `QSA_ATTEND_WARPS` in `hyper_ops.cu`).
@@ -679,6 +680,10 @@ fn retain_qsa_buffers(recording: &Recording<'_>, buffers: &SparseAttentionBuffer
             recording.retain(keys);
             recording.retain(values);
         }
+        KvBuffers::Bf16 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+        }
         KvBuffers::Fp8 { keys, values } => {
             recording.retain(keys);
             recording.retain(values);
@@ -809,6 +814,11 @@ impl TileHyperConnection {
             ),
             KvBuffers::F16 { keys, values } => (
                 "qsa_attend_f16",
+                Argument::buffer(keys),
+                Argument::buffer(values),
+            ),
+            KvBuffers::Bf16 { keys, values } => (
+                "qsa_attend_bf16",
                 Argument::buffer(keys),
                 Argument::buffer(values),
             ),

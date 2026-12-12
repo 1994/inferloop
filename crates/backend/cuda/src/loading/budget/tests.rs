@@ -192,8 +192,10 @@ fn half_precision_kv_pages_cost_two_bytes_per_element() -> Result<()> {
     let mut weights = fixture_weights();
     weights.kv_scales.insert(state, [1.0, 1.0]);
     let fp8 = kv_block_bytes(&graph, &weights)?;
-    weights.kv_element = NarrowElement::F16;
-    assert_eq!(kv_block_bytes(&graph, &weights)?, 2 * fp8);
+    for element in [NarrowElement::F16, NarrowElement::Bf16] {
+        weights.kv_element = element;
+        assert_eq!(kv_block_bytes(&graph, &weights)?, 2 * fp8);
+    }
     Ok(())
 }
 
@@ -203,12 +205,14 @@ fn half_precision_kv_never_selects_the_fp8_only_attention_kernels() -> Result<()
     let mut weights = fixture_weights();
     weights.prefill_width = 128;
     weights.kv_scales.insert(state, [1.0, 1.0]);
-    weights.kv_element = NarrowElement::F16;
-    assert!(!weights.fp8_kv(&state));
-    for profile in [crate::AttentionProfile::Bf16, crate::AttentionProfile::Fp16] {
-        weights.attention_profile = profile;
-        for architecture in ["sm_100", "sm_120"] {
-            assert!(!eligible(architecture, &graph, &weights, 128));
+    for element in [NarrowElement::F16, NarrowElement::Bf16] {
+        weights.kv_element = element;
+        assert!(!weights.fp8_kv(&state));
+        for profile in [crate::AttentionProfile::Bf16, crate::AttentionProfile::Fp16] {
+            weights.attention_profile = profile;
+            for architecture in ["sm_100", "sm_120"] {
+                assert!(!eligible(architecture, &graph, &weights, 128));
+            }
         }
     }
     Ok(())

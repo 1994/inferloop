@@ -165,6 +165,10 @@ __device__ __forceinline__ float qsa_load_f16(const uint16_t* p, int64_t idx, fl
     return f16_to_f32(p[idx]);
 }
 
+__device__ __forceinline__ float qsa_load_bf16(const uint16_t* p, int64_t idx, float) {
+    return bf16_to_f32(p[idx]);
+}
+
 __device__ __forceinline__ float qsa_load_fp8(const uint8_t* p, int64_t idx, float scale) {
     return e4m3_to_f32(p[idx]) * scale;
 }
@@ -1500,6 +1504,35 @@ __global__ void qsa_attend_f16(
     float value_scale) {
     await_predecessor();
     qsa_attend_impl<uint16_t, qsa_load_f16>(
+        out, query, keys, values, selected_blocks, selected_counts, metadata, table, rule, rows,
+        query_heads, kv_heads, head_dim, window, compress, top_blocks, kv_block, cache_rows,
+        attn_scale, key_scale, value_scale);
+}
+
+__global__ void qsa_attend_bf16(
+    float* __restrict__ out,
+    const float* __restrict__ query,
+    const uint16_t* __restrict__ keys,
+    const uint16_t* __restrict__ values,
+    const int* __restrict__ selected_blocks,
+    const int* __restrict__ selected_counts,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int rule,
+    int rows,
+    int query_heads,
+    int kv_heads,
+    int head_dim,
+    int window,
+    int compress,
+    int top_blocks,
+    int kv_block,
+    int cache_rows,
+    float attn_scale,
+    float key_scale,
+    float value_scale) {
+    await_predecessor();
+    qsa_attend_impl<uint16_t, qsa_load_bf16>(
         out, query, keys, values, selected_blocks, selected_counts, metadata, table, rule, rows,
         query_heads, kv_heads, head_dim, window, compress, top_blocks, kv_block, cache_rows,
         attn_scale, key_scale, value_scale);

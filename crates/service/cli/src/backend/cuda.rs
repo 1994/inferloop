@@ -542,16 +542,12 @@ fn preflight(
 }
 
 /// KV storage the load selects, in operator terms: the explicit `--kv-cache-dtype`, else the
-/// package's declaration, else F32.
-const fn kv_cache_label(
+/// package's default (its declaration, else the model's dtype).
+fn kv_cache_label(
     package: &QuantizedPackage,
     explicit: Option<infer_ir::KvCacheEncoding>,
 ) -> &'static str {
-    match (explicit, package.kv_cache_dtype) {
-        (Some(encoding), _) => encoding.label(),
-        (None, Some(TensorDtype::F8E4m3)) => "fp8",
-        (None, Some(TensorDtype::F16)) => "f16",
-        (None, None | Some(TensorDtype::F32)) => "f32",
-        (None, Some(_)) => "declared",
-    }
+    explicit
+        .map_or_else(|| package.default_kv_cache(), Ok)
+        .map_or("invalid", infer_ir::KvCacheEncoding::label)
 }

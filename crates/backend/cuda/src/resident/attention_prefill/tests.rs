@@ -5,8 +5,14 @@ use crate::device::CudaDevice;
 use crate::resident::kernels::aux::prefill_rope;
 use cutile::cutile_compiler::hints::CompileOptions;
 use cutile::error::tensor_error;
+use cutile::half::bf16;
 use cutile::prelude::*;
-use infer_cuda_kernels::runtime::Graph;
+use infer_cuda_kernels::contract::{
+    AppendBuffers, DecodeBuffers, DecodePlan, KvBuffers, KvCache, PrefillAppendPlan,
+    PrefillDecodePlan,
+};
+use infer_cuda_kernels::kernels as tile_kernels;
+use infer_cuda_kernels::runtime::{Allocation, Graph};
 use std::error::Error;
 
 const HEADS: usize = 4;
@@ -1330,5 +1336,143 @@ fn fp8_model_geometry_append_and_compute_paired_cold_warm_ab_ba() -> NumericResu
             },
         )?;
     }
+    Ok(())
+}
+
+fn bf16_prefill_data(size: usize, phase: u16) -> Vec<f32> {
+    data(size, phase)
+        .into_iter()
+        .map(|v| bf16::from_f32(v * 2.0).to_f32())
+        .collect()
+}
+
+fn assert_bf16_prefill_close(expected: &[f32], cases: &[(&str, Vec<f32>)]) {
+    for (name, actual) in cases {
+        for (idx, (&got, &want)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                "{name}[{idx}]: got {got}, want {want}"
+            );
+        }
+    }
+}
+
+fn bf16_prefill_caches<'a>(
+    k_f32: &'a Allocation<f32>,
+    v_f32: &'a Allocation<f32>,
+    k_bf16: &'a Allocation<bf16>,
+    v_bf16: &'a Allocation<bf16>,
+) -> (KvCache<'a>, KvCache<'a>) {
+    (
+        KvCache {
+            buffers: KvBuffers::F32 {
+                keys: k_f32.operand(),
+                values: v_f32.operand(),
+            },
+            groups: KV_HEADS,
+            dim: DIM,
+            scales: [1.0, 1.0],
+        },
+        KvCache {
+            buffers: KvBuffers::Bf16 {
+                keys: k_bf16.operand(),
+                values: v_bf16.operand(),
+            },
+            groups: KV_HEADS,
+            dim: DIM,
+            scales: [1.0, 1.0],
+        },
+    )
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA; run inside safe-run with --test-threads 1"]
+fn bf16_kv_prefill_append_and_decode_match_f32_reference_with_paging_and_tails()
+-> Result<(), Box<dyn Error>> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let kernels = tile_kernels(device.ordinal());
+    let runtime = device.runtime();
+    let (lanes, count, base, window) = (64, 41, 0, 0);
+    let table = runtime.upload(vec![2_i32, 0, 3, 1])?;
+    let metadata = runtime.upload(vec![base, count, 0, 0])?;
+    let query = runtime.upload(data(lanes * HEADS * DIM, 1))?;
+    let k_in = runtime.upload(bf16_prefill_data(lanes * KV_HEADS * DIM, 3))?;
+    let v_in = runtime.upload(bf16_prefill_data(lanes * KV_HEADS * DIM, 11))?;
+    let (k_f32, v_f32) = (
+        runtime.zeros::<f32>(KV_HEADS * CAPACITY * DIM)?,
+        runtime.zeros::<f32>(KV_HEADS * CAPACITY * DIM)?,
+    );
+    let (k_bf16, v_bf16) = (
+        runtime.zeros::<bf16>(KV_HEADS * CAPACITY * DIM)?,
+        runtime.zeros::<bf16>(KV_HEADS * CAPACITY * DIM)?,
+    );
+    let (out_f32, out_bf16, out_tiled) = (
+        runtime.zeros::<f32>(lanes * HEADS * DIM)?,
+        runtime.zeros::<f32>(lanes * HEADS * DIM)?,
+        runtime.zeros::<f32>(lanes * HEADS * DIM)?,
+    );
+    let append_plan = PrefillAppendPlan {
+        lanes,
+        rows: CAPACITY,
+        block: KV_BLOCK_TOKENS,
+    };
+    let decode_plan = PrefillDecodePlan {
+        decode: DecodePlan {
+            heads: HEADS,
+            kv_heads: KV_HEADS,
+            dim: DIM,
+            window,
+            block: KV_BLOCK_TOKENS,
+        },
+        lanes,
+    };
+    let (f32_cache, bf16_cache) = bf16_prefill_caches(&k_f32, &v_f32, &k_bf16, &v_bf16);
+    let decode_buf = |output, cache| DecodeBuffers {
+        output,
+        query: query.operand(),
+        cache,
+        metadata: metadata.operand(),
+        table: table.operand(),
+    };
+    let graph = runtime.capture(|scope| {
+        for cache in [f32_cache, bf16_cache] {
+            kernels.attention.append_prefill(
+                scope,
+                append_plan,
+                AppendBuffers {
+                    cache,
+                    keys: k_in.operand(),
+                    values: v_in.operand(),
+                    metadata: metadata.operand(),
+                    table: table.operand(),
+                },
+            )?;
+        }
+        kernels.attention.decode_prefill(
+            scope,
+            decode_plan,
+            decode_buf(out_f32.operand(), f32_cache),
+        )?;
+        kernels.attention.decode_prefill(
+            scope,
+            decode_plan,
+            decode_buf(out_bf16.operand(), bf16_cache),
+        )?;
+        kernels.attention.decode_prefill_tiled(
+            scope,
+            decode_plan,
+            16,
+            decode_buf(out_tiled.operand(), bf16_cache),
+        )
+    })?;
+    device.tile().sync(graph.launch())?;
+    assert_bf16_prefill_close(
+        &runtime.read(&out_f32)?,
+        &[
+            ("decode_prefill", runtime.read(&out_bf16)?),
+            ("decode_prefill_tiled", runtime.read(&out_tiled)?),
+        ],
+    );
     Ok(())
 }

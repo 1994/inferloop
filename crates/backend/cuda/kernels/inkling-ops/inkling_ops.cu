@@ -136,6 +136,11 @@ __device__ __forceinline__ float decode<__half>(__half value, float scale) {
 }
 
 template <>
+__device__ __forceinline__ float decode<uint16_t>(uint16_t value, float scale) {
+    return __uint_as_float(static_cast<uint32_t>(value) << 16) * scale;
+}
+
+template <>
 __device__ __forceinline__ float decode<__nv_fp8_e4m3>(__nv_fp8_e4m3 value, float scale) {
     return static_cast<float>(value) * scale;
 }
@@ -1174,6 +1179,35 @@ __global__ void inkling_attention_f16(
     attend_width<__half>(dim / KEY_LANES, out, query, keys, values, relative, bank, sinks, metadata, table, scratch, rule,
                  table_stride, heads, kv_heads, dim, window, rank, extent, block, cache_rows,
                  key_scale, value_scale);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+// The clustered form of `inkling_attention_bf16` for decode lanes; launched as
+// ATTENTION_CLUSTER CTAs of CLUSTER_ATTENTION_THREADS per (row, head).
+__global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_bf16_cluster(
+    float* out, const float* query, const uint16_t* keys, const uint16_t* values, const float* relative,
+    const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
+    int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
+    int block, int cache_rows, float key_scale, float value_scale) {
+    await_predecessor();
+    __shared__ ClusterScratch scratch;
+    attend_cluster_width<uint16_t>(dim / KEY_LANES, out, query, keys, values, relative, bank, sinks,
+                                   metadata, table, scratch, rule, table_stride, heads, kv_heads,
+                                   dim, window, rank, extent, block, cache_rows, key_scale,
+                                   value_scale);
+}
+#endif
+
+__global__ void inkling_attention_bf16(
+    float* out, const float* query, const uint16_t* keys, const uint16_t* values, const float* relative,
+    const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
+    int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
+    int block, int cache_rows, float key_scale, float value_scale) {
+    await_predecessor();
+    __shared__ AttentionScratch scratch;
+    attend_width<uint16_t>(dim / KEY_LANES, out, query, keys, values, relative, bank, sinks, metadata, table, scratch, rule,
+                           table_stride, heads, kv_heads, dim, window, rank, extent, block, cache_rows,
+                           key_scale, value_scale);
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900

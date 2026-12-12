@@ -59,8 +59,8 @@ use crate::{
 use infer_core::{Error, ModelId, Result};
 use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{
-    BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, Mixer, ModelIr,
-    Topology,
+    BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, KvCacheEncoding,
+    Mixer, ModelIr, Topology,
 };
 use infer_models::QuantizedPackage;
 use infer_spi::ImagePreprocessing;
@@ -76,8 +76,8 @@ pub use weights::floats;
 pub struct LoadOptions {
     pub prefill_width: usize,
     pub verification_width: usize,
-    /// KV storage; `None` follows the package's declaration, then F32.
-    pub kv_cache: Option<infer_ir::KvCacheEncoding>,
+    /// KV storage; `None` resolves through [`QuantizedPackage::default_kv_cache`].
+    pub kv_cache: Option<KvCacheEncoding>,
     pub mtp_depth: usize,
     /// Measure GEMV tiles for geometries the local or shipped tables do not cover. On by default:
     /// tile size is a property of the machine, so the first load measures and caches its winners
@@ -489,6 +489,7 @@ impl LoadedModel {
             precise_prefix_positions: Some(precise_prefix_positions()),
         }
     }
+
     /// # Errors
     /// Rejects unsupported formats, invalid policies, budgets or CUDA loading errors.
     pub fn open(
@@ -533,7 +534,7 @@ impl LoadedModel {
         prep_phase.finish();
         options.kv_cache = Some(match options.kv_cache {
             Some(explicit) => explicit,
-            None => package.declared_kv_cache()?,
+            None => package.default_kv_cache()?,
         });
         let automatic_prefill = options.prefill_width == 0;
         if automatic_prefill {

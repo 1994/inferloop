@@ -43,6 +43,9 @@ impl TryFrom<KvCacheEncoding> for KvElement {
             KvCacheEncoding::Fp8E4m3 => Err(Error::unsupported(
                 "Metal stores attention KV in F32 or F16; FP8 KV has no Metal kernel",
             )),
+            KvCacheEncoding::Bf16 => Err(Error::unsupported(
+                "Metal stores attention KV in F32 or F16; BF16 KV has no Metal kernel",
+            )),
         }
     }
 }

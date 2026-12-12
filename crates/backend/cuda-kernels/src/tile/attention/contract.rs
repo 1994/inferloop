@@ -11,9 +11,9 @@ use crate::contract::attention::{
 };
 use crate::contract::buffer::Buffer;
 use crate::contract::recording::Recording;
-use crate::tile::projection::{retyped_f16, retyped_fp8};
+use crate::tile::projection::{retyped_bf16, retyped_f16, retyped_fp8};
 use crate::tile::{backend_error, borrowed, capture_scope};
-use cuda_core::DType;
+use cuda_core::{DType, f8e4m3fn};
 use cutile::prelude::*;
 use cutile::tile_kernel::CompileOptions;
 use infer_core::{Error, Result};
@@ -140,12 +140,20 @@ macro_rules! typed {
                 let $kv = $self.pair($recording, (retyped_f16(keys), retyped_f16(values)), $cache)?;
                 $self.$launch($recording, $bound, $($argument),*)
             }
+            KvBuffers::Bf16 { keys, values } => {
+                let $kv =
+                    $self.pair($recording, (retyped_bf16(keys), retyped_bf16(values)), $cache)?;
+                $self.$launch($recording, $bound, $($argument),*)
+            }
         }
     };
 }
 
+/// Whether cache writes divide by the checkpoint's static scales and clamp to FP8 E4M3's
+/// `[-448, 448]` range. Half-precision (`f16` / `bf16`) caches store values directly with unit
+/// scales and must not be clipped to FP8's dynamic range.
 fn quantized<E: DType>() -> i32 {
-    i32::from(E::DTYPE != f32::DTYPE)
+    i32::from(E::DTYPE == f8e4m3fn::DTYPE)
 }
 
 const fn query_group(plan: DecodePlan) -> usize {

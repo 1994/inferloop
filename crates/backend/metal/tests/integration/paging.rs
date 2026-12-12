@@ -611,15 +611,17 @@ fn half_kv_halves_page_bytes_and_tracks_f32_attention() {
 }
 
 #[test]
-fn fp8_kv_is_rejected_on_metal() {
+fn unsupported_kv_dtypes_are_rejected_on_metal() {
     if !MetalBackend::available() {
         return;
     }
-    let mut p = ModelPackage::open(root(), ModelId::new(1).unwrap()).unwrap();
-    let config = MetalConfig {
-        kv_cache: KvCacheEncoding::Fp8E4m3,
-        ..Default::default()
-    };
-    let error = MetalBackend::from_package(&mut p, config).err().unwrap();
-    assert_eq!(error.code, ErrorCode::Unsupported);
+    for kv_cache in [KvCacheEncoding::Fp8E4m3, KvCacheEncoding::Bf16] {
+        let mut p = ModelPackage::open(root(), ModelId::new(1).unwrap()).unwrap();
+        let config = MetalConfig {
+            kv_cache,
+            ..Default::default()
+        };
+        let error = MetalBackend::from_package(&mut p, config).err().unwrap();
+        assert_eq!(error.code, ErrorCode::Unsupported);
+    }
 }

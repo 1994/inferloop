@@ -3,7 +3,7 @@ use crate::device::CudaDevice;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{KvCache, KvElement, Width};
 use infer_cuda_kernels::runtime::DType;
-use infer_cuda_kernels::runtime::{Allocation, Element, HeadMajor, Transfers, f8e4m3fn, f16};
+use infer_cuda_kernels::runtime::{Allocation, Element, HeadMajor, Transfers, bf16, f8e4m3fn, f16};
 use infer_ir::{DataflowGraph, StateKind, TensorOp, TensorStorage};
 use std::collections::BTreeMap;
 
@@ -19,6 +19,8 @@ pub enum NarrowElement {
     Fp8,
     /// IEEE half precision, written and read through unit scales.
     F16,
+    /// Brain floating point, written and read through unit scales.
+    Bf16,
 }
 
 impl NarrowElement {
@@ -27,7 +29,7 @@ impl NarrowElement {
     pub const fn bytes(self) -> usize {
         match self {
             Self::Fp8 => 1,
-            Self::F16 => 2,
+            Self::F16 | Self::Bf16 => 2,
         }
     }
 }
@@ -37,6 +39,7 @@ impl NarrowElement {
 pub enum NarrowState {
     Fp8(KvState<f8e4m3fn>),
     F16(KvState<f16>),
+    Bf16(KvState<bf16>),
 }
 
 impl NarrowState {
@@ -47,6 +50,7 @@ impl NarrowState {
         Ok(match element {
             NarrowElement::Fp8 => Self::Fp8(KvState::zeros(device, layout)?),
             NarrowElement::F16 => Self::F16(KvState::zeros(device, layout)?),
+            NarrowElement::Bf16 => Self::Bf16(KvState::zeros(device, layout)?),
         })
     }
 
@@ -55,7 +59,7 @@ impl NarrowState {
     pub const fn as_fp8(&self) -> Option<&KvState<f8e4m3fn>> {
         match self {
             Self::Fp8(state) => Some(state),
-            Self::F16(_) => None,
+            Self::F16(_) | Self::Bf16(_) => None,
         }
     }
 
@@ -65,6 +69,7 @@ impl NarrowState {
         match self {
             Self::Fp8(_) => NarrowElement::Fp8,
             Self::F16(_) => NarrowElement::F16,
+            Self::Bf16(_) => NarrowElement::Bf16,
         }
     }
 
@@ -74,6 +79,7 @@ impl NarrowState {
         match self {
             Self::Fp8(state) => state.layout,
             Self::F16(state) => state.layout,
+            Self::Bf16(state) => state.layout,
         }
     }
 
@@ -83,6 +89,7 @@ impl NarrowState {
         match self {
             Self::Fp8(state) => state.cache(scales),
             Self::F16(state) => state.cache(scales),
+            Self::Bf16(state) => state.cache(scales),
         }
     }
 
@@ -99,6 +106,7 @@ impl NarrowState {
         match (self, other) {
             (Self::Fp8(a), Self::Fp8(b)) => a.same_memory(b),
             (Self::F16(a), Self::F16(b)) => a.same_memory(b),
+            (Self::Bf16(a), Self::Bf16(b)) => a.same_memory(b),
             _ => false,
         }
     }
@@ -124,6 +132,7 @@ impl NarrowState {
         match (self, source) {
             (Self::Fp8(to), Self::Fp8(from)) => to.copy_prefix_in(transfers, from, rows),
             (Self::F16(to), Self::F16(from)) => to.copy_prefix_in(transfers, from, rows),
+            (Self::Bf16(to), Self::Bf16(from)) => to.copy_prefix_in(transfers, from, rows),
             _ => Err(Error::invariant("KV prefix copy between cache elements")),
         }
     }

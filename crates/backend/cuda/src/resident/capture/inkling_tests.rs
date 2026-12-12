@@ -1110,3 +1110,149 @@ fn biased_attention_over_decode_lanes_matches_the_reference() -> Result<()> {
         "attention over decode lanes",
     )
 }
+
+struct BiasedLaunch<'a> {
+    qs: &'a Tensor<f32>,
+    rs: &'a Tensor<f32>,
+    bk: &'a Tensor<f32>,
+    sk: &'a Tensor<f32>,
+    md: &'a Tensor<i32>,
+    out: &'a Tensor<f32>,
+}
+
+fn run_bf16_biased_attention(
+    bench: &Bench,
+    cache: KvCache<'_>,
+    table: &Arc<Tensor<i32>>,
+    (window, extent, rows, stride): (usize, usize, Rows, usize),
+    launch: &BiasedLaunch<'_>,
+) -> Result<()> {
+    let (heads, kv_heads, dim, rank) = HEADS;
+    bench.run(|scope| {
+        let plan = BiasedAttention {
+            heads,
+            kv_heads,
+            dim,
+            window,
+            rank,
+            extent,
+            block: BLOCK,
+            table_stride: stride,
+        };
+        let operands = AttentionOperands {
+            out: buffer(launch.out)?,
+            query: buffer(launch.qs)?,
+            cache,
+            relative: buffer(launch.rs)?,
+            bank: buffer(launch.bk)?,
+            sinks: buffer(launch.sk)?,
+            table: buffer(table)?,
+        };
+        let positions = Positions {
+            metadata: buffer(launch.md)?,
+            rows,
+        };
+        bench
+            .kernels
+            .block_residual
+            .attention(scope, plan, operands, positions)
+            .map_err(error)
+    })
+}
+
+fn gather_lane_rows(values: &[f32], width: usize, lanes: &[Option<usize>]) -> Vec<f32> {
+    lanes
+        .iter()
+        .flat_map(|step| {
+            let s = step.unwrap_or(0);
+            values[s * width..(s + 1) * width].to_vec()
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn bf16_biased_attention_matches_reference_in_prefill_and_lanes() -> Result<()> {
+    use infer_cuda_kernels::runtime::bf16;
+
+    let bench = Bench::new()?;
+    let (heads, kv_heads, dim, rank) = HEADS;
+    let (window, extent) = (Some(40), 24);
+    let mut case = AttentionCase::new(extent);
+    for v in case.k.iter_mut().chain(case.v.iter_mut()) {
+        *v = bf16::from_f32(*v).to_f32();
+    }
+    let expected = case.reference(window, extent)?;
+    let (keys, vals, table) = case.paged();
+    let runtime = bench.device.runtime();
+    let ks = runtime.upload(keys.iter().copied().map(bf16::from_f32).collect())?;
+    let vs = runtime.upload(vals.iter().copied().map(bf16::from_f32).collect())?;
+    let ts = bench.i32s(table.clone())?;
+    let (qs, rs) = (
+        bench.f32s(case.q.clone())?,
+        bench.f32s(case.relative.clone())?,
+    );
+    let (bk, sk) = (
+        bench.f32s(case.bank.clone())?,
+        bench.f32s(case.sinks.clone())?,
+    );
+    let out = bench.f32s(vec![f32::NAN; STEPS * heads * dim])?;
+    let md = bench.i32s(vec![0, i32::try_from(STEPS).map_err(error)?, 0])?;
+    let cache = KvCache {
+        buffers: KvBuffers::Bf16 {
+            keys: ks.operand(),
+            values: vs.operand(),
+        },
+        groups: kv_heads,
+        dim,
+        scales: [1.0, 1.0],
+    };
+    let w = window.unwrap_or(0);
+    run_bf16_biased_attention(
+        &bench,
+        cache,
+        &ts,
+        (w, extent, Rows::Prefill, 0),
+        &BiasedLaunch {
+            qs: &qs,
+            rs: &rs,
+            bk: &bk,
+            sk: &sk,
+            md: &md,
+            out: &out,
+        },
+    )?;
+    close(&bench.read(&out)?, &expected, "bf16 prefill attention")?;
+
+    let lanes = [Some(STEPS - 1), Some(10)];
+    let mut lane_meta = vec![0; lanes.len() * LANE_FIELDS];
+    for (lane, step) in lanes.iter().enumerate() {
+        lane_meta[lane * LANE_FIELDS + LANE_POSITION] =
+            step.map_or(Ok(-1), i32::try_from).map_err(error)?;
+    }
+    let tables = bench.i32s(lanes.iter().flat_map(|_| table.clone()).collect())?;
+    let q_lanes = bench.f32s(gather_lane_rows(&case.q, heads * dim, &lanes))?;
+    let r_lanes = bench.f32s(gather_lane_rows(&case.relative, heads * rank, &lanes))?;
+    let s_lanes = bench.f32s(gather_lane_rows(&case.sinks, heads, &lanes))?;
+    let md_lanes = bench.i32s(lane_meta)?;
+    let out_lanes = bench.f32s(vec![f32::NAN; lanes.len() * heads * dim])?;
+    run_bf16_biased_attention(
+        &bench,
+        cache,
+        &tables,
+        (w, extent, Rows::Lanes, table.len()),
+        &BiasedLaunch {
+            qs: &q_lanes,
+            rs: &r_lanes,
+            bk: &bk,
+            sk: &s_lanes,
+            md: &md_lanes,
+            out: &out_lanes,
+        },
+    )?;
+    close(
+        &bench.read(&out_lanes)?,
+        &gather_lane_rows(&expected, heads * dim, &lanes),
+        "bf16 decode lanes attention",
+    )
+}
