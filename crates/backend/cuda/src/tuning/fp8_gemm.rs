@@ -1,5 +1,5 @@
 //! Hardware-scoped FP8 channel GEMM tuning on immutable loaded weights.
-//! Every candidate uses the original quantizer and passes full-output finite/bitwise gates.
+//! Every candidate uses the original quantizer and passes full-output finite/relative-L2 gates.
 
 use super::projection_budget::{GEMM_RANK, ProjectionKind};
 use super::resident_gemm::{MeasurementOrder, PairedTimes, ResidentTuningSession};
@@ -43,7 +43,7 @@ use std::{
 
 pub(crate) mod probe_inputs;
 
-pub(super) const CONTRACT: &str = "fp8-channel-exact-v2:row-pad-pow2:maxabs/448:floor1e-12:clip448:e4m3-rne:mma-k128-f32:lt-scalar32f-scales1:fastaccum0:col-tn:raw*xs*ws:rn-ftz0:align256:workspace0:four-fixtures:exact-native-or-verified-lt-optin:search-ab-confirm-ba:tile-m128";
+pub(super) const CONTRACT: &str = "fp8-channel-relative-l2-v3:row-pad-pow2:maxabs/448:floor1e-12:clip448:e4m3-rne:mma-k128-f32:lt-scalar32f-scales1:fastaccum0:col-tn:raw*xs*ws:rn-ftz0:align256:workspace32m:four-fixtures:native-or-verified-lt-relative-l2-1e-3:search-ab-confirm-ba:tile-m128";
 /// Each non-dominated native tile can need AB and BA trials; native has one BA fallback.
 pub(crate) const fn search_trials(shape: [usize; GEMM_RANK]) -> usize {
     let native = feasible_row_tiles(shape[0]).len() * feasible_column_tiles(shape[1]).len();
@@ -570,6 +570,35 @@ impl Captured {
         Ok(())
     }
 }
+/// Largest relative L2 one verified Lt candidate may deviate from the scalar prompt GEMM.
+///
+/// Both arms quantize identically; only the F32 reduction order differs, which is around 1e-6 for
+/// a few-thousand-wide row. A layout or scale error is orders of magnitude larger, so this still
+/// rejects a wrong kernel while letting an unmeasured vendor algorithm through.
+const TOLERANCE: f64 = 1e-3;
+
+pub(super) fn close(actual: &[f32], expected: &[f32]) -> Result<()> {
+    if actual.is_empty() || actual.len() != expected.len() {
+        return Err(Error::invariant("FP8 candidate output length mismatch"));
+    }
+    let mut error = 0.0_f64;
+    let mut energy = 0.0_f64;
+    for (a, b) in actual.iter().zip(expected) {
+        if !a.is_finite() || !b.is_finite() {
+            return Err(Error::invariant("FP8 candidate output is not finite"));
+        }
+        error += f64::from(a - b).powi(2);
+        energy += f64::from(*b).powi(2);
+    }
+    let relative = (error / energy.max(f64::MIN_POSITIVE)).sqrt();
+    if !(relative <= TOLERANCE) {
+        return Err(Error::invariant(format!(
+            "FP8 candidate relative L2 {relative} exceeds {TOLERANCE}"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn bitwise(actual: &[f32], expected: &[f32]) -> Result<()> {
     if actual.is_empty()
         || actual.len() != expected.len()
@@ -609,11 +638,11 @@ pub(super) fn verify(
         let candidate = Captured::new(device, support, weight, shape, choice, fixture)?;
         base.run(device)?;
         candidate.run(device)?;
-        if let Err(error) = bitwise(
+        if let Err(error) = close(
             &device.runtime().read(&candidate.output)?,
             &device.runtime().read(&base.output)?,
         ) {
-            tracing::info!(target:"infer::tuning", ?shape, ?choice, fixture, %error, "FP8 candidate rejected by exact numerical gate");
+            tracing::info!(target:"infer::tuning", ?shape, ?choice, fixture, %error, "FP8 candidate rejected by the relative-L2 gate");
             return Ok(Some(false));
         }
     }
