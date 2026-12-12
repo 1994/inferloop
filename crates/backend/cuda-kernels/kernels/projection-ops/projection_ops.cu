@@ -1135,6 +1135,189 @@ extern "C" __global__ void proj_gemm_fp8(
     }
 }
 
+// Tensor-core prompt GEMM for channel and block-scaled FP8 weights.
+//
+// Both operands are decoded into BF16 shared tiles: every E4M3 value is exactly representable in
+// BF16, so the decode adds no error of its own. A block-scaled weight keeps one MMA accumulator
+// per scale block and folds that block's row/column scale into the running total before the next
+// block, which is `proj_gemm_fp8`'s per-block sum order. Channel weights take the same path with
+// one block and the per-row/per-column factors applied to the whole sum.
+extern "C" __global__ void proj_gemm_fp8_mma(
+    float* out,
+    const uint8_t* codes,
+    const float* x_scales,
+    const uint8_t* w,
+    const float* w_scales,
+    int rows,
+    int outputs,
+    int cols,
+    int block
+) {
+#if __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    constexpr int BM = 32;
+    constexpr int BN = 64;
+    constexpr int BK = 64;
+    constexpr int STRIDE = 72;
+    __shared__ __nv_bfloat16 sa[BM][STRIDE];
+    __shared__ __nv_bfloat16 sw[BN][STRIDE];
+    __shared__ float sout[BM][BN];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int warp_m = warp_id >> 1;
+    const int warp_n = warp_id & 1;
+    const int m_base = static_cast<int>(blockIdx.y) * BM;
+    const int n_base = static_cast<int>(blockIdx.x) * BN;
+    const int blocks = block > 0 ? cols / block : 1;
+    const int span = block > 0 ? block : cols;
+
+    float total[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        total[i] = 0.0f;
+    }
+
+    for (int b = 0; b < blocks; ++b) {
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc0;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc1;
+        wmma::fill_fragment(acc0, 0.0f);
+        wmma::fill_fragment(acc1, 0.0f);
+        const int b_start = b * span;
+        const int b_end = b_start + span;
+        for (int k0 = b_start; k0 < b_end; k0 += BK) {
+            __syncthreads();
+#pragma unroll
+            for (int iter = 0; iter < 4; ++iter) {
+                const int chunk = tid + iter * 128;
+                const int rx = chunk >> 4;
+                const int cx = (chunk & 15) << 2;
+                const int gm = m_base + rx;
+                const int gk = k0 + cx;
+                if (gm < rows && gk + 3 < cols && gk + 3 < b_end) {
+                    const uint32_t p = *reinterpret_cast<const uint32_t*>(
+                        codes + static_cast<size_t>(gm) * cols + gk);
+                    sa[rx][cx + 0] = __float2bfloat16(fp8_e4m3_to_f32(p & 0xFFu));
+                    sa[rx][cx + 1] = __float2bfloat16(fp8_e4m3_to_f32((p >> 8) & 0xFFu));
+                    sa[rx][cx + 2] = __float2bfloat16(fp8_e4m3_to_f32((p >> 16) & 0xFFu));
+                    sa[rx][cx + 3] = __float2bfloat16(fp8_e4m3_to_f32((p >> 24) & 0xFFu));
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int col = gk + j;
+                        sa[rx][cx + j] = (gm < rows && col < cols && col < b_end)
+                            ? __float2bfloat16(
+                                  fp8_e4m3_to_f32(codes[static_cast<size_t>(gm) * cols + col]))
+                            : __float2bfloat16(0.0f);
+                    }
+                }
+            }
+#pragma unroll
+            for (int iter = 0; iter < 4; ++iter) {
+                const int chunk = tid + iter * 128;
+                const int rw = chunk >> 3;
+                const int cw = (chunk & 7) << 3;
+                const int gn = n_base + rw;
+                const int gk = k0 + cw;
+                if (gn < outputs && gk + 7 < cols && gk + 7 < b_end) {
+                    const uint2 p = *reinterpret_cast<const uint2*>(
+                        w + static_cast<size_t>(gn) * cols + gk);
+                    sw[rw][cw + 0] = __float2bfloat16(fp8_e4m3_to_f32(p.x & 0xFFu));
+                    sw[rw][cw + 1] = __float2bfloat16(fp8_e4m3_to_f32((p.x >> 8) & 0xFFu));
+                    sw[rw][cw + 2] = __float2bfloat16(fp8_e4m3_to_f32((p.x >> 16) & 0xFFu));
+                    sw[rw][cw + 3] = __float2bfloat16(fp8_e4m3_to_f32((p.x >> 24) & 0xFFu));
+                    sw[rw][cw + 4] = __float2bfloat16(fp8_e4m3_to_f32(p.y & 0xFFu));
+                    sw[rw][cw + 5] = __float2bfloat16(fp8_e4m3_to_f32((p.y >> 8) & 0xFFu));
+                    sw[rw][cw + 6] = __float2bfloat16(fp8_e4m3_to_f32((p.y >> 16) & 0xFFu));
+                    sw[rw][cw + 7] = __float2bfloat16(fp8_e4m3_to_f32((p.y >> 24) & 0xFFu));
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int col = gk + j;
+                        sw[rw][cw + j] = (gn < outputs && col < cols && col < b_end)
+                            ? __float2bfloat16(
+                                  fp8_e4m3_to_f32(w[static_cast<size_t>(gn) * cols + col]))
+                            : __float2bfloat16(0.0f);
+                    }
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int k_sub = 0; k_sub < BK; k_sub += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb0;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb1;
+                wmma::load_matrix_sync(fa, &sa[warp_m * 16][k_sub], STRIDE);
+                wmma::load_matrix_sync(fb0, &sw[warp_n * 32][k_sub], STRIDE);
+                wmma::load_matrix_sync(fb1, &sw[warp_n * 32 + 16][k_sub], STRIDE);
+                wmma::mma_sync(acc0, fa, fb0, acc0);
+                wmma::mma_sync(acc1, fa, fb1, acc1);
+            }
+        }
+        __syncthreads();
+        wmma::store_matrix_sync(&sout[warp_m * 16][warp_n * 32], acc0, BN, wmma::mem_row_major);
+        wmma::store_matrix_sync(
+            &sout[warp_m * 16][warp_n * 32 + 16], acc1, BN, wmma::mem_row_major);
+        __syncthreads();
+#pragma unroll
+        for (int iter = 0; iter < 16; ++iter) {
+            const int idx = tid + iter * 128;
+            const int r = idx >> 6;
+            const int c = idx & 63;
+            const int gm = m_base + r;
+            const int gn = n_base + c;
+            if (gm < rows && gn < outputs) {
+                const float scaled = block > 0
+                    ? sout[r][c] * (x_scales[static_cast<size_t>(gm) * blocks + b] *
+                                    w_scales[static_cast<size_t>(gn) * blocks + b])
+                    : (sout[r][c] * x_scales[gm]) * w_scales[gn];
+                total[iter] += scaled;
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int iter = 0; iter < 16; ++iter) {
+        const int idx = tid + iter * 128;
+        const int r = idx >> 6;
+        const int c = idx & 63;
+        const int gm = m_base + r;
+        const int gn = n_base + c;
+        if (gm < rows && gn < outputs) {
+            out[static_cast<size_t>(gm) * outputs + gn] = total[iter];
+        }
+    }
+#else
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int m = blockIdx.y * TILE_M + ty;
+    const int n = blockIdx.x * TILE_N + tx;
+    const int blocks = block > 0 ? cols / block : 1;
+    float total = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+        const int b_start = block > 0 ? b * block : 0;
+        const int b_end = block > 0 ? b_start + block : cols;
+        float part = 0.0f;
+        for (int k = b_start; k < b_end; ++k) {
+            if (m < rows && n < outputs) {
+                part += fp8_e4m3_to_f32(codes[static_cast<size_t>(m) * cols + k]) *
+                        fp8_e4m3_to_f32(w[static_cast<size_t>(n) * cols + k]);
+            }
+        }
+        if (m < rows && n < outputs) {
+            total += block > 0
+                ? part * (x_scales[static_cast<size_t>(m) * blocks + b] *
+                          w_scales[static_cast<size_t>(n) * blocks + b])
+                : (part * x_scales[m]) * w_scales[n];
+        }
+    }
+    if (m < rows && n < outputs) {
+        out[static_cast<size_t>(m) * outputs + n] = total;
+    }
+#endif
+}
+
 extern "C" __global__ void proj_nvfp4_w4a32(
     float* out,
     const float* x,

@@ -4,9 +4,9 @@ mod vendor_fp4;
 use super::super::buffers::{RowMajor, buffer};
 use super::super::capture::error as capture_error;
 use super::quant_reuse::{CaptureQuantReuse, QuantKey, QuantKind, QuantPairRole};
-use crate::constants::FP8_BLOCK_COLUMNS;
 use crate::constants::NVFP4_QUANT_CODES_TILE;
 use crate::constants::NVFP4_QUANT_SCALES_TILE;
+use crate::constants::{FP8_BLOCK_COLUMNS, PREFILL_LANES};
 use crate::resident::norm_fp4;
 use infer_cuda_kernels::contract::{
     Buffer, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8, Fp8QuantKind, Fp8QuantPlan, GemmLoop,
@@ -752,23 +752,48 @@ fn record_fp8_block(
             input,
         )
         .map_err(capture_error)?;
-    contract
-        .projection
-        .gemm_fp8(
-            recording,
-            &GemmPlan {
-                main_loop: GemmLoop::Plain,
-                rows,
-                outputs,
-                columns,
-                tile: native_tile(rows),
-            },
-            output,
-            (q, qs),
-            weight,
-            Some(FP8_BLOCK_COLUMNS),
-        )
-        .map_err(capture_error)
+    let plan = GemmPlan {
+        main_loop: GemmLoop::Plain,
+        rows,
+        outputs,
+        columns,
+        tile: native_tile(rows),
+    };
+    if rows < PREFILL_LANES {
+        return contract
+            .projection
+            .gemm_fp8(
+                recording,
+                &plan,
+                output,
+                (q, qs),
+                weight,
+                Some(FP8_BLOCK_COLUMNS),
+            )
+            .map_err(capture_error);
+    }
+    let mma = contract.projection.gemm_fp8_mma(
+        recording,
+        &plan,
+        output,
+        (q, qs),
+        weight,
+        Some(FP8_BLOCK_COLUMNS),
+    );
+    match mma {
+        Err(error) if error.code == infer_core::ErrorCode::Unsupported => contract
+            .projection
+            .gemm_fp8(
+                recording,
+                &plan,
+                output,
+                (q, qs),
+                weight,
+                Some(FP8_BLOCK_COLUMNS),
+            )
+            .map_err(capture_error),
+        other => other.map_err(capture_error),
+    }
 }
 
 /// Rows that fill whole quantization groups run them in one launch.

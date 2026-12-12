@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 28] = [
+const ENTRIES: [&str; 29] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -54,6 +54,7 @@ const ENTRIES: [&str; 28] = [
     "proj_dense_f16",
     "proj_fp8_w8a32",
     "proj_gemm_fp8",
+    "proj_gemm_fp8_mma",
     "proj_nvfp4_w4a32",
     "proj_gemm_fp4",
     "proj_gemm_swiglu_fp4",
@@ -64,6 +65,11 @@ const THREADS_1D: u32 = 256;
 const WARPS_PER_BLOCK: usize = 8;
 const TILE_DIM: usize = 16;
 const TILE_DIM_U32: u32 = 16;
+/// Rows one `proj_gemm_fp8_mma` block covers.
+const TILE_ROWS_MMA: usize = 32;
+/// Outputs one `proj_gemm_fp8_mma` block covers.
+const TILE_OUTPUTS_MMA: usize = 64;
+const THREADS_MMA_FP8: u32 = 128;
 const FP4_GROUP: usize = 16;
 const PAIR_DIVISOR: usize = 2;
 const SWIZZLE_ROW_BLOCK: usize = 128;
@@ -1420,6 +1426,74 @@ impl Projection for FatbinProjection {
             "proj_gemm_fp8",
             (gx, gy, 1),
             (TILE_DIM_U32, TILE_DIM_U32, 1),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(codes.0),
+                Argument::buffer(codes.1),
+                Argument::buffer(w_codes),
+                Argument::buffer(w_scales),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(outputs)?),
+                Argument::I32(idx(columns)?),
+                Argument::I32(block_arg),
+            ],
+        )
+    }
+
+    fn gemm_fp8_mma(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        out: Buffer<'_, f32>,
+        codes: (Buffer<'_, Fp8>, Buffer<'_, f32>),
+        weight: WeightRef<'_>,
+        block: Option<usize>,
+    ) -> Result<()> {
+        let GemmPlan {
+            rows,
+            outputs,
+            columns,
+            ..
+        } = *plan;
+        let WeightRef::Fp8 {
+            weight: w_codes,
+            scales: w_scales,
+        } = weight
+        else {
+            return Err(Error::invalid("FP8 MMA GEMM takes an FP8 weight"));
+        };
+        if rows == 0 || outputs == 0 || columns == 0 {
+            return Err(Error::invalid("FP8 MMA GEMM geometry"));
+        }
+        let _ = out.require("GEMM output", rows * outputs)?;
+        let _ = codes.0.require("FP8 codes", rows * columns)?;
+        let _ = w_codes.require("FP8 weight", outputs * columns)?;
+        let block_arg = if let Some(b) = block {
+            if b == 0 || !columns.is_multiple_of(b) {
+                return Err(Error::invalid("FP8 MMA GEMM block size"));
+            }
+            let groups = columns / b;
+            let _ = codes.1.require("FP8 scales", rows * groups)?;
+            let _ = w_scales.require("FP8 weight scales", outputs * groups)?;
+            idx(b)?
+        } else {
+            let _ = codes.1.require("FP8 scales", rows)?;
+            let _ = w_scales.require("FP8 weight scales", outputs)?;
+            0i32
+        };
+        recording.retain(out);
+        recording.retain(codes.0);
+        recording.retain(codes.1);
+        recording.retain(w_codes);
+        recording.retain(w_scales);
+        let gx = u32_of(outputs.div_ceil(TILE_OUTPUTS_MMA))?;
+        let gy = u32_of(rows.div_ceil(TILE_ROWS_MMA))?;
+        launch_record(
+            self.ordinal,
+            recording,
+            "proj_gemm_fp8_mma",
+            (gx, gy, 1),
+            (THREADS_MMA_FP8, 1, 1),
             vec![
                 Argument::buffer(out),
                 Argument::buffer(codes.0),

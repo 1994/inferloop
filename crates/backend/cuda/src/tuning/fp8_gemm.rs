@@ -6,7 +6,7 @@ use super::resident_gemm::{MeasurementOrder, PairedTimes, ResidentTuningSession}
 use super::search::{self, Protocol, Record};
 use super::{MAX_REPS, MIN_REPS, REP_MS, WARMUP_MS};
 use crate::constants::AUX_KERNEL_TILE;
-use crate::constants::WIDE_PREFILL_LANES;
+use crate::constants::{PREFILL_LANES, WIDE_PREFILL_LANES};
 pub use crate::device::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
 use crate::kernel_source::identity;
 use crate::kernel_source::jit::JitOptions;
@@ -122,27 +122,54 @@ impl Choice {
             }
         };
         let [xs, ws] = scales;
-        contract
-            .projection
-            .gemm_fp8(
-                recording,
-                &GemmPlan {
-                    main_loop: GemmLoop::Plain,
-                    rows,
-                    outputs,
-                    columns,
-                    tile: native.tile(),
-                },
-                gemm.output,
-                (gemm.input, xs),
-                WeightRef::Fp8 {
-                    weight: gemm.weight,
-                    scales: ws,
-                },
-                None,
-            )
-            .map_err(fp8_launch)?;
-        Ok(())
+        let plan = GemmPlan {
+            main_loop: GemmLoop::Plain,
+            rows,
+            outputs,
+            columns,
+            tile: native.tile(),
+        };
+        let weight = WeightRef::Fp8 {
+            weight: gemm.weight,
+            scales: ws,
+        };
+        // Prompt-width rows decode both operands to BF16 and reduce on tensor cores; verify
+        // lanes and backends without the MMA kernel keep the scalar tiled kernel.
+        if rows < PREFILL_LANES {
+            return contract
+                .projection
+                .gemm_fp8(
+                    recording,
+                    &plan,
+                    gemm.output,
+                    (gemm.input, xs),
+                    weight,
+                    None,
+                )
+                .map_err(fp8_launch);
+        }
+        match contract.projection.gemm_fp8_mma(
+            recording,
+            &plan,
+            gemm.output,
+            (gemm.input, xs),
+            weight,
+            None,
+        ) {
+            Ok(()) => Ok(()),
+            Err(error) if error.code == infer_core::ErrorCode::Unsupported => contract
+                .projection
+                .gemm_fp8(
+                    recording,
+                    &plan,
+                    gemm.output,
+                    (gemm.input, xs),
+                    weight,
+                    None,
+                )
+                .map_err(fp8_launch),
+            Err(error) => Err(fp8_launch(error)),
+        }
     }
 }
 fn fp8_launch(error: impl Display) -> Error {
