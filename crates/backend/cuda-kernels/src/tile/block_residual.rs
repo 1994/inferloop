@@ -59,7 +59,7 @@ const HEAD_CLIP_ARGUMENTS: usize = 9;
 /// channels and heads.
 const SHORT_CONV_ARGUMENTS: usize = 9;
 /// Non-clustered entries shared by both the SM90+ and portable SM75+ modules.
-const BASE_ENTRIES: [&str; 14] = [
+const BASE_ENTRIES: [&str; 15] = [
     "inkling_split_columns",
     "inkling_softcap_glu",
     "inkling_gated_update",
@@ -73,12 +73,14 @@ const BASE_ENTRIES: [&str; 14] = [
     "inkling_sigmoid_route",
     "inkling_attention_f32",
     "inkling_attention_f16",
+    "inkling_attention_bf16",
     "inkling_attention_fp8",
 ];
 /// Thread-block cluster entries present only in the SM90+ module.
-const CLUSTER_ENTRIES: [&str; 4] = [
+const CLUSTER_ENTRIES: [&str; 5] = [
     "inkling_attention_f32_cluster",
     "inkling_attention_f16_cluster",
+    "inkling_attention_bf16_cluster",
     "inkling_attention_fp8_cluster",
     "inkling_depth_mix_cluster",
 ];
@@ -259,6 +261,12 @@ fn cache_entries(
             recording.retain(keys);
             recording.retain(values);
             let entries = ["inkling_attention_f16", "inkling_attention_f16_cluster"];
+            (entries, keys.address(), values.address())
+        }
+        KvBuffers::Bf16 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+            let entries = ["inkling_attention_bf16", "inkling_attention_bf16_cluster"];
             (entries, keys.address(), values.address())
         }
         KvBuffers::Fp8 { keys, values } => {

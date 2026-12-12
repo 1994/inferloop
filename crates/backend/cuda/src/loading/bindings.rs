@@ -78,10 +78,14 @@ pub(super) fn load(
             weights.kv_scales = kv_scales::load(package).map_err(|e| kv_phase.fail(&e))?;
             kv_phase.finish();
         }
-        Some(KvCacheEncoding::F16) => {
+        Some(encoding @ (KvCacheEncoding::F16 | KvCacheEncoding::Bf16)) => {
             // Half precision needs no calibration: every attention state reads unit scales.
             weights.kv_scales = unit_kv_scales(&package.graph);
-            weights.kv_element = NarrowElement::F16;
+            weights.kv_element = if encoding == KvCacheEncoding::Bf16 {
+                NarrowElement::Bf16
+            } else {
+                NarrowElement::F16
+            };
         }
         Some(KvCacheEncoding::F32) | None => {}
     }

@@ -32,6 +32,8 @@ const TOTAL_STEPS: usize = PREFILL_LEN + DECODE_STEPS;
 const CAPACITY: usize = 128;
 const MAX_ABS_ERR_F32: f32 = 1e-4;
 const MAX_ABS_ERR_F16: f32 = 2e-3;
+/// Half-ULP BF16 rounding bound (7 mantissa bits => ~0.78% max relative step).
+const MAX_ABS_ERR_BF16: f32 = 2e-2;
 /// Half-ULP E4M3 rounding bound at magnitude ~1.5 (3 mantissa bits => 6.25% max relative step).
 const MAX_ABS_ERR_FP8: f32 = 0.10;
 
@@ -39,6 +41,7 @@ const MAX_ABS_ERR_FP8: f32 = 0.10;
 enum KvMode {
     F32,
     F16,
+    Bf16,
     Fp8,
 }
 
@@ -206,6 +209,10 @@ impl GpuFixture {
             KvMode::F32 => (None, [1.0_f32, 1.0]),
             KvMode::F16 => (
                 Some(NarrowState::F16(KvState::zeros(device, layout)?)),
+                [1.0, 1.0],
+            ),
+            KvMode::Bf16 => (
+                Some(NarrowState::Bf16(KvState::zeros(device, layout)?)),
                 [1.0, 1.0],
             ),
             KvMode::Fp8 => (
@@ -379,6 +386,7 @@ fn cuda_sparse_attention_matches_scalar_reference_across_prefill_decode_and_pagi
     for (mode, tol) in [
         (KvMode::F32, MAX_ABS_ERR_F32),
         (KvMode::F16, MAX_ABS_ERR_F16),
+        (KvMode::Bf16, MAX_ABS_ERR_BF16),
         (KvMode::Fp8, MAX_ABS_ERR_FP8),
     ] {
         let fixture = GpuFixture::new(&device, &inputs.k_norm_weight, mode)?;

@@ -182,3 +182,56 @@ fn each_encoding_carries_its_own_token_input_flag() {
     assert!(!block.token_input());
     assert!(!DeviceWeight::Float { data: source() }.token_input());
 }
+
+#[test]
+fn default_kv_cache_resolves_declaration_then_checkpoint_dtype() -> Result<()> {
+    assert_eq!(
+        checkpoint_dtype(&serde_json::json!({"dtype": "float16"})),
+        Some(TensorDtype::F16)
+    );
+    assert_eq!(
+        checkpoint_dtype(&serde_json::json!({"torch_dtype": "bfloat16"})),
+        Some(TensorDtype::BF16)
+    );
+    assert_eq!(
+        checkpoint_dtype(&serde_json::json!({"dtype": "float32"})),
+        Some(TensorDtype::F32)
+    );
+    assert_eq!(checkpoint_dtype(&serde_json::json!({})), None);
+    assert_eq!(
+        checkpoint_dtype(&serde_json::json!({"text_config": {"torch_dtype": "float16"}})),
+        Some(TensorDtype::F16)
+    );
+    assert_eq!(
+        checkpoint_dtype(&serde_json::json!({"text_config": {"dtype": "bfloat16"}})),
+        Some(TensorDtype::BF16)
+    );
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-moe-tiny");
+    let mut package = QuantizedPackage::open(root, ModelId::ONE)?;
+    let cases = [
+        (
+            Some(TensorDtype::F8E4m3),
+            Some(TensorDtype::F16),
+            Some(KvCacheEncoding::Fp8E4m3),
+            KvCacheEncoding::Fp8E4m3,
+        ),
+        (
+            Some(TensorDtype::F16),
+            None,
+            Some(KvCacheEncoding::F16),
+            KvCacheEncoding::F16,
+        ),
+        (None, Some(TensorDtype::F16), None, KvCacheEncoding::F16),
+        (None, Some(TensorDtype::BF16), None, KvCacheEncoding::Bf16),
+        (None, Some(TensorDtype::F32), None, KvCacheEncoding::Bf16),
+        (None, None, None, KvCacheEncoding::Bf16),
+    ];
+    for (declared, model_dtype, expected_declared, expected_default) in cases {
+        package.kv_cache_dtype = declared;
+        package.checkpoint_dtype = model_dtype;
+        assert_eq!(package.declared_kv_cache()?, expected_declared);
+        assert_eq!(package.default_kv_cache()?, expected_default);
+    }
+    Ok(())
+}

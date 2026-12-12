@@ -7,7 +7,14 @@ use cuda_core::f8e4m3fn;
 use cutile::bench::BenchOptions as CutileBenchOptions;
 use cutile::cutile_compiler::hints::CompileOptions;
 use cutile::error::tensor_error;
+use cutile::half::bf16;
 use cutile::prelude::*;
+use infer_cuda_kernels::contract::{
+    AppendBuffers, DecodeBuffers, DecodePlan, Kernels, KvBuffers, KvCache, LanesAppendPlan,
+    LanesDecodePlan, Partials, SplitDecodePlan,
+};
+use infer_cuda_kernels::kernels as tile_kernels;
+use infer_cuda_kernels::runtime::Allocation;
 use std::error::Error;
 
 /// Identity block table for a KV arena of `capacity` tokens.
@@ -440,7 +447,11 @@ fn grouped_decode_helpers_compile_without_a_device() -> Result<(), Box<dyn Error
             ("table", &[1]),
         ];
         strides.extend(lanes);
-        for dtype in [f32::DTYPE.as_str(), f8e4m3fn::DTYPE.as_str()] {
+        for dtype in [
+            f32::DTYPE.as_str(),
+            f8e4m3fn::DTYPE.as_str(),
+            bf16::DTYPE.as_str(),
+        ] {
             let compiled = KernelCompiler::new(kernels::__module_ast_self, "kernels", entry)
                 .target("sm_120")
                 .generics(vec![dtype.into(), "256".into(), "64".into(), "32".into()])
@@ -471,4 +482,250 @@ fn grouped_decode_helpers_compile_without_a_device() -> Result<(), Box<dyn Error
 /// A zeroed F32 tensor of `shape`, ready on the device's stream.
 fn zeros(device: &CudaDevice, shape: &[usize]) -> Result<Tensor<f32>, Box<dyn Error>> {
     Ok(api::zeros::<f32>(shape).sync_on(device.stream())?)
+}
+
+fn bf16_row(len: usize, step: usize, scale: f32, value: bool) -> Vec<f32> {
+    (0..len)
+        .map(|i| {
+            let raw = if value {
+                ((f32::from(u16::try_from((i * 3 + step) % 15).unwrap()) - 7.0) / 8.0) * scale
+            } else {
+                ((f32::from(u16::try_from((i + step * 7) % 17).unwrap()) - 8.0) / 8.0) * scale
+            };
+            bf16::from_f32(raw).to_f32()
+        })
+        .collect()
+}
+
+fn bf16_cache_pair<'a>(
+    k_f32: &'a Allocation<f32>,
+    v_f32: &'a Allocation<f32>,
+    k_bf16: &'a Allocation<bf16>,
+    v_bf16: &'a Allocation<bf16>,
+    kv_heads: usize,
+    dim: usize,
+) -> (KvCache<'a>, KvCache<'a>) {
+    (
+        KvCache {
+            buffers: KvBuffers::F32 {
+                keys: k_f32.operand(),
+                values: v_f32.operand(),
+            },
+            groups: kv_heads,
+            dim,
+            scales: [1.0, 1.0],
+        },
+        KvCache {
+            buffers: KvBuffers::Bf16 {
+                keys: k_bf16.operand(),
+                values: v_bf16.operand(),
+            },
+            groups: kv_heads,
+            dim,
+            scales: [1.0, 1.0],
+        },
+    )
+}
+
+fn check_bf16_decode_outputs(expected: &[f32], cases: &[(&str, Vec<f32>, f32)]) {
+    for (name, actual, rel_tol) in cases {
+        for (idx, (&got, &want)) in actual.iter().zip(expected).enumerate() {
+            assert!(got.is_finite(), "{name}[{idx}] not finite");
+            let bound = rel_tol * want.abs().max(1.0);
+            assert!(
+                (got - want).abs() <= bound,
+                "{name}[{idx}]: got {got}, want {want} (bound {bound})"
+            );
+        }
+    }
+}
+
+/// BF16 KV cache append, decode, split-GQA and lane-batched launches match the F32 cache
+/// reference under non-identity paging and preserve values past FP8's ±448 range.
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
+fn bf16_kv_append_and_decode_match_f32_reference_with_paging_and_tails()
+-> Result<(), Box<dyn Error>> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let kernels = tile_kernels(device.ordinal());
+    let runtime = device.runtime();
+    let (heads, kv_heads, dim, pages, tokens, parts) = (8, 2, 64, 4, 41, 2);
+    let capacity = pages * KV_BLOCK_TOKENS;
+    let table = runtime.upload(vec![2_i32, 0, 3, 1])?;
+    let query = runtime.upload(
+        (0..heads * dim)
+            .map(|i| (f32::from(u16::try_from(i % 19).unwrap()) - 9.0) / 16.0)
+            .collect(),
+    )?;
+    let k_f32 = runtime.zeros::<f32>(kv_heads * capacity * dim)?;
+    let v_f32 = runtime.zeros::<f32>(kv_heads * capacity * dim)?;
+    let k_bf16 = runtime.zeros::<bf16>(kv_heads * capacity * dim)?;
+    let v_bf16 = runtime.zeros::<bf16>(kv_heads * capacity * dim)?;
+    let (f32_cache, bf16_cache) = bf16_cache_pair(&k_f32, &v_f32, &k_bf16, &v_bf16, kv_heads, dim);
+    let mut k_step = runtime.zeros::<f32>(kv_heads * dim)?;
+    let mut v_step = runtime.zeros::<f32>(kv_heads * dim)?;
+    let mut metadata = runtime.zeros::<i32>(4)?;
+    for step in 0..tokens {
+        // Include magnitudes well above 448.0 so an accidental FP8 clamp would fail loudly.
+        let scale = if step == tokens - 1 { 520.0 } else { 0.5 };
+        k_step = runtime.upload(bf16_row(kv_heads * dim, step, scale, false))?;
+        v_step = runtime.upload(bf16_row(kv_heads * dim, step, scale, true))?;
+        metadata = runtime.upload(vec![0, 0, i32::try_from(step)?, 0])?;
+        for cache in [f32_cache, bf16_cache] {
+            let graph = runtime.capture(|scope| {
+                kernels.attention.append(
+                    scope,
+                    AppendBuffers {
+                        cache,
+                        keys: k_step.operand(),
+                        values: v_step.operand(),
+                        metadata: metadata.operand(),
+                        table: table.operand(),
+                    },
+                )
+            })?;
+            device.tile().sync(graph.launch())?;
+        }
+    }
+    let stored_k: Vec<bf16> = runtime.read(&k_bf16)?;
+    let last_phys = ((tokens - 1) % KV_BLOCK_TOKENS) * dim;
+    assert!(
+        stored_k[last_phys..last_phys + dim]
+            .iter()
+            .any(|v| v.to_f32().abs() > 450.0),
+        "BF16 KV cache must not clamp values to FP8's ±448 range"
+    );
+    let (out_f32, out_bf16, out_split, out_lanes) = run_bf16_decode_suite(
+        &device,
+        &kernels,
+        (heads, kv_heads, dim, parts),
+        &Bf16SuiteInputs {
+            query: &query,
+            k_step: &k_step,
+            v_step: &v_step,
+            metadata: &metadata,
+            table: &table,
+        },
+        (f32_cache, bf16_cache),
+    )?;
+    check_bf16_decode_outputs(
+        &out_f32,
+        &[
+            ("decode", out_bf16, 1e-4_f32),
+            ("split_gqa", out_split, 2e-2_f32),
+            ("decode_lanes", out_lanes, 2e-2_f32),
+        ],
+    );
+    Ok(())
+}
+
+type Bf16SuiteOutputs = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+
+struct Bf16SuiteInputs<'a> {
+    query: &'a Allocation<f32>,
+    k_step: &'a Allocation<f32>,
+    v_step: &'a Allocation<f32>,
+    metadata: &'a Allocation<i32>,
+    table: &'a Allocation<i32>,
+}
+
+fn run_bf16_decode_suite(
+    device: &CudaDevice,
+    kernels: &Kernels,
+    (heads, kv_heads, dim, parts): (usize, usize, usize, usize),
+    inputs: &Bf16SuiteInputs<'_>,
+    (f32_cache, bf16_cache): (KvCache<'_>, KvCache<'_>),
+) -> Result<Bf16SuiteOutputs, Box<dyn Error>> {
+    let &Bf16SuiteInputs {
+        query,
+        k_step,
+        v_step,
+        metadata,
+        table,
+    } = inputs;
+    let runtime = device.runtime();
+    let (out_f32, out_bf16, out_split, out_lanes) = (
+        runtime.zeros::<f32>(heads * dim)?,
+        runtime.zeros::<f32>(heads * dim)?,
+        runtime.zeros::<f32>(heads * dim)?,
+        runtime.zeros::<f32>(heads * dim)?,
+    );
+    let partial_num = runtime.zeros::<f32>(kv_heads * parts * 16 * dim)?;
+    let partial_max = runtime.zeros::<f32>(kv_heads * parts * 16)?;
+    let partial_den = runtime.zeros::<f32>(kv_heads * parts * 16)?;
+    let plan = DecodePlan {
+        heads,
+        kv_heads,
+        dim,
+        window: 0,
+        block: KV_BLOCK_TOKENS,
+    };
+    let partials = Partials {
+        numerator: partial_num.operand(),
+        maxima: partial_max.operand(),
+        sums: partial_den.operand(),
+    };
+    let decode_buf = |output, cache| DecodeBuffers {
+        output,
+        query: query.operand(),
+        cache,
+        metadata: metadata.operand(),
+        table: table.operand(),
+    };
+    let graph = runtime.capture(|scope| {
+        kernels
+            .attention
+            .decode(scope, plan, decode_buf(out_f32.operand(), f32_cache))?;
+        kernels
+            .attention
+            .decode(scope, plan, decode_buf(out_bf16.operand(), bf16_cache))?;
+        kernels.attention.decode_split(
+            scope,
+            SplitDecodePlan {
+                decode: plan,
+                parts,
+                groups: Some(kv_heads),
+            },
+            partials,
+            decode_buf(out_split.operand(), bf16_cache),
+        )?;
+        kernels.attention.decode_lanes(
+            scope,
+            LanesDecodePlan {
+                decode: plan,
+                parts,
+                lanes: 1,
+                per_lane: false,
+                table_rows: 1,
+                table_group: 1,
+            },
+            partials,
+            decode_buf(out_lanes.operand(), bf16_cache),
+        )?;
+        kernels.attention.append_lanes(
+            scope,
+            LanesAppendPlan {
+                kv_heads,
+                lanes: 1,
+                per_lane: false,
+                table_rows: 1,
+                table_group: 1,
+            },
+            AppendBuffers {
+                cache: bf16_cache,
+                keys: k_step.operand(),
+                values: v_step.operand(),
+                metadata: metadata.operand(),
+                table: table.operand(),
+            },
+        )
+    })?;
+    device.tile().sync(graph.launch())?;
+    Ok((
+        runtime.read(&out_f32)?,
+        runtime.read(&out_bf16)?,
+        runtime.read(&out_split)?,
+        runtime.read(&out_lanes)?,
+    ))
 }

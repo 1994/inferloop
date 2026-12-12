@@ -41,10 +41,13 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
         ));
     }
     let mut package = infer_models::QuantizedPackage::open(path, ModelId::new(1)?)?;
-    // The explicit `--kv-cache-dtype`, else the package's declaration; the backend rejects FP8.
+    // The explicit `--kv-cache-dtype`, else the package's declaration, else F32: Metal has no
+    // BF16 KV for the model-dtype default CUDA takes. The backend rejects FP8 and BF16.
     let kv_cache = match selection.kv_cache_dtype {
         Some(explicit) => explicit,
-        None => package.declared_kv_cache()?,
+        None => package
+            .declared_kv_cache()?
+            .unwrap_or(infer_ir::KvCacheEncoding::F32),
     };
     let default_chunk = MetalBackend::default_prefill_chunk_tokens(&package.imported.model);
     Ok(SelectedBackend::Metal(Box::new(

@@ -119,6 +119,7 @@ impl ProgramSnapshot {
                 let state = match source {
                     NarrowState::Fp8(_) => NarrowState::Fp8(zeroed(device, layout).await?),
                     NarrowState::F16(_) => NarrowState::F16(zeroed(device, layout).await?),
+                    NarrowState::Bf16(_) => NarrowState::Bf16(zeroed(device, layout).await?),
                 };
                 bytes = bytes
                     .checked_add(state.bytes())
@@ -441,6 +442,11 @@ impl ProgramSnapshot {
                     values: runtime.read(&kv.values)?,
                     layout: kv.layout,
                 },
+                NarrowState::Bf16(kv) => HostNarrowState::Bf16 {
+                    keys: runtime.read(&kv.keys)?,
+                    values: runtime.read(&kv.values)?,
+                    layout: kv.layout,
+                },
             };
             fp8.insert(*id, host);
         }
@@ -476,6 +482,11 @@ enum HostNarrowState {
     F16 {
         keys: Vec<f16>,
         values: Vec<f16>,
+        layout: KvLayout,
+    },
+    Bf16 {
+        keys: Vec<bf16>,
+        values: Vec<bf16>,
         layout: KvLayout,
     },
 }
@@ -530,6 +541,15 @@ impl HostProgramSnapshot {
                     values,
                     layout,
                 } => NarrowState::F16(KvState {
+                    keys: runtime.upload(keys.clone())?,
+                    values: runtime.upload(values.clone())?,
+                    layout: *layout,
+                }),
+                HostNarrowState::Bf16 {
+                    keys,
+                    values,
+                    layout,
+                } => NarrowState::Bf16(KvState {
                     keys: runtime.upload(keys.clone())?,
                     values: runtime.upload(values.clone())?,
                     layout: *layout,

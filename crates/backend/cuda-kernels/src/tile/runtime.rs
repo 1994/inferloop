@@ -420,11 +420,15 @@ impl Device {
     /// Returns what `record` returns, or a capture failure.
     pub fn capture(&self, record: impl FnOnce(&Recording<'_>) -> Result<()>) -> Result<Graph> {
         let owners = RefCell::new(Vec::new());
+        let mut recorded_error = None;
         let inner = CudaGraph::scope(&self.stream, |scope| {
-            record(&Recording::retaining(scope, &owners))
-                .map_err(|error| DeviceError::Internal(error.to_string()))
+            record(&Recording::retaining(scope, &owners)).map_err(|error| {
+                let message = error.to_string();
+                recorded_error = Some(error);
+                DeviceError::Internal(message)
+            })
         })
-        .map_err(backend_error)?;
+        .map_err(|error| recorded_error.unwrap_or_else(|| backend_error(error)))?;
         // A recording retains an owner per launch; one share of each keeps the memory alive.
         let mut owners = owners.into_inner();
         owners.sort_by_key(|owner| Arc::as_ptr(owner).cast::<()>() as usize);

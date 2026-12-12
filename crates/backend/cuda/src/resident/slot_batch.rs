@@ -366,6 +366,7 @@ fn gather_narrow(
     Ok(match src {
         NarrowState::Fp8(src) => NarrowState::Fp8(gather_typed(src, rows, blocks, device)?),
         NarrowState::F16(src) => NarrowState::F16(gather_typed(src, rows, blocks, device)?),
+        NarrowState::Bf16(src) => NarrowState::Bf16(gather_typed(src, rows, blocks, device)?),
     })
 }
 
@@ -2016,6 +2017,9 @@ impl SlotPool {
                 Self::scatter_typed(to, from, (rows, blocks), transfers)
             }
             (NarrowState::F16(to), NarrowState::F16(from)) => {
+                Self::scatter_typed(to, from, (rows, blocks), transfers)
+            }
+            (NarrowState::Bf16(to), NarrowState::Bf16(from)) => {
                 Self::scatter_typed(to, from, (rows, blocks), transfers)
             }
             _ => Err(Error::invariant("slot bind between KV cache elements")),

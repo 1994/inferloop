@@ -601,3 +601,46 @@ fn programs_and_pools_keep_their_weights_after_the_owner_drops_them() -> Result<
     assert!(held.iter().all(|weight| weight.upgrade().is_none()));
     Ok(())
 }
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn bf16_narrow_kv_scatters_and_gathers_across_paged_blocks() -> Result<()> {
+    let device = CudaDevice::new(0)?;
+    let runtime = device.runtime();
+    let (heads, dim, rows, pages) = (2, 16, 41, 4);
+    let physical = pages * KV_BLOCK_TOKENS;
+    let id = TensorId::new(7)?;
+    let src_keys: Vec<_> = (0..heads * rows * dim)
+        .map(|i| bf16::from_f32((f32::from(u16::try_from(i % 113).unwrap()) - 56.0) * 11.0))
+        .collect();
+    let src_values: Vec<_> = src_keys.iter().copied().rev().collect();
+    let src = NarrowState::Bf16(KvState {
+        keys: runtime.upload(src_keys.clone())?,
+        values: runtime.upload(src_values.clone())?,
+        layout: KvLayout { heads, rows, dim },
+    });
+    let pool_state = NarrowState::zeros(
+        &device,
+        KvLayout {
+            heads,
+            rows: physical,
+            dim,
+        },
+        NarrowElement::Bf16,
+    )?;
+    let blocks = [3_i32, 1];
+    let mut dst_map = BTreeMap::new();
+    dst_map.insert(id, pool_state);
+    let mut src_map = BTreeMap::new();
+    src_map.insert(id, src);
+    runtime.enqueue(|transfers| {
+        SlotPool::scatter_kv_narrow(&dst_map, &src_map, id, (rows, &blocks), transfers)
+    })?;
+    let gathered = gather_narrow(&dst_map[&id], rows, Some(&blocks), &device)?;
+    let NarrowState::Bf16(state) = gathered else {
+        panic!("expected a BF16 gathered cache");
+    };
+    assert_eq!(runtime.read(&state.keys)?, src_keys);
+    assert_eq!(runtime.read(&state.values)?, src_values);
+    Ok(())
+}
