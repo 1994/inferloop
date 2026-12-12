@@ -24,6 +24,7 @@ use speculation::TileDraft;
 use state::TileState;
 use std::fmt::Display;
 use vision::TileVision;
+use vocoder::TileVocoder;
 
 pub mod attention;
 mod block_residual;
@@ -46,6 +47,7 @@ pub mod sampling;
 pub mod speculation;
 pub mod state;
 pub mod vision;
+mod vocoder;
 
 /// The cuTile kernels of one device.
 #[must_use]
@@ -67,6 +69,7 @@ pub fn kernels(ordinal: usize) -> Kernels {
         encoder: Box::new(TileEncoder::new(ordinal)),
         hyper_connection: Box::new(TileHyperConnection::new(ordinal)),
         ple: Box::new(TilePle::new(ordinal)),
+        vocoder: Box::new(TileVocoder::new(ordinal)),
     }
 }
 

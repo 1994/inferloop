@@ -425,7 +425,10 @@ impl Capture<'_> {
             TensorOp::GeluTanh
             | TensorOp::GeluErf
             | TensorOp::LayerNorm { .. }
-            | TensorOp::Bias => return Err(encoder_only()),
+            | TensorOp::Bias
+            | TensorOp::CausalConv1d { .. }
+            | TensorOp::CausalTransConv1d { .. }
+            | TensorOp::SnakeBeta => return Err(encoder_only()),
         }
         Ok(())
     }

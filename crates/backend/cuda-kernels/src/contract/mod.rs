@@ -21,6 +21,7 @@ pub mod target;
 #[cfg(any(test, feature = "tile"))]
 pub(crate) mod toolchain;
 pub mod vision;
+pub mod vocoder;
 
 pub use attention::{
     AppendBuffers, Attention, DecodeBuffers, DecodePlan, DenseBuffers, DensePlan, GROUPED_ROWS,
@@ -76,3 +77,4 @@ pub use ple::{DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherP
 pub use recording::{Foreign, Recording};
 pub use target::Arch;
 pub use vision::{Gelu, Pack, PositionTaps, Vision, VisionDense, VisionNorm, VisionRope};
+pub use vocoder::{VOCODER_MAX_HEAD_DIM, Vocoder, VocoderAttnSpec, VocoderQkvBuffers};

@@ -83,6 +83,7 @@ pub(crate) mod exact_lm_head;
 pub(crate) mod greedy;
 
 mod token_readout;
+pub mod vocoder;
 
 #[cfg(test)]
 #[cfg(feature = "cuda")]

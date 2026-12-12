@@ -3,8 +3,9 @@ use super::super::{Backbone, Family, TextConfig, WeightFormat, import_backbone};
 use infer_core::{Error, ModelId, Result, StageId};
 use infer_ir::{
     BackboneKind, DType, FeedForward, Head, Link, Mixer, ModelIr, Pipeline, PositionSpec,
-    PrecisionPlan, Rotary, Stage, StageKind, StateKind, StateRequirement, Tap,
+    PrecisionPlan, Rotary, Stage, StageKind, StateKind, StateRequirement, StreamingVocoder, Tap,
 };
+use infer_model_recipes::vocoder::{Code2WavSpec, build_code2wav};
 use serde::Deserialize;
 use std::num::NonZeroU64;
 
@@ -41,12 +42,8 @@ const FRAME_LINK_CAPACITY_ROWS: usize = 64;
 const CODE2WAV_ACT: &str = "silu";
 /// Key/value pair factor for KV-state accounting.
 const KV_PAIR: usize = 2;
-/// Bytes per BF16 element in carried streaming state.
-const BF16_BYTES: usize = 2;
-/// Causal 1D convolution kernel width shared by upsample and decoder stages.
-const CAUSAL_CONV_KERNEL: usize = 7;
-/// Residual dilation schedule inside each code2wav ConvNeXt/HiFiGAN decoder block.
-const DECODER_RESIDUAL_DILATIONS: [usize; 3] = [1, 3, 9];
+/// Native PCM output sample rate of Qwen3-Omni `code2wav` (24 kHz).
+const CODE2WAV_SAMPLE_RATE: u32 = 24_000;
 /// Default layer norm weight offset for decoder stages.
 const ZERO_NORM_OFFSET: f32 = 0.0;
 /// Full rotary dimension fraction for 1D rotary embeddings.
@@ -284,7 +281,8 @@ fn build_code2wav_stage(
             per_token: false,
         })
         .collect();
-    let carried_bytes = code2wav_carried_bytes(cfg, kv_elements)?;
+    let vocoder = build_vocoder_from_config(cfg, layout)?;
+    let carried_bytes = vocoder.carried_bytes()?;
     let model = ModelIr {
         id,
         backbone: BackboneKind::Decoder,
@@ -369,51 +367,26 @@ fn validate_code2wav(cfg: &Code2WavConfig) -> Result<()> {
     Ok(())
 }
 
-fn code2wav_carried_bytes(cfg: &Code2WavConfig, kv_elements_per_layer: usize) -> Result<u64> {
-    let kv_elements = cfg
-        .num_hidden_layers
-        .checked_mul(kv_elements_per_layer)
-        .ok_or_else(|| Error::invalid("code2wav KV byte overflow"))?;
-    let conv_tail = CAUSAL_CONV_KERNEL - 1;
-    let mut elements = kv_elements;
-    for &ratio in &cfg.upsampling_ratios {
-        let stage_elements = ratio
-            .checked_add(conv_tail)
-            .and_then(|steps| steps.checked_mul(cfg.hidden_size))
-            .ok_or_else(|| Error::invalid("code2wav upsample state overflow"))?;
-        elements = elements
-            .checked_add(stage_elements)
-            .ok_or_else(|| Error::invalid("code2wav state overflow"))?;
-    }
-    let init_elements = conv_tail
-        .checked_mul(cfg.hidden_size)
-        .ok_or_else(|| Error::invalid("code2wav decoder input tail overflow"))?;
-    elements = elements
-        .checked_add(init_elements)
-        .ok_or_else(|| Error::invalid("code2wav state overflow"))?;
-    let dilation_sum: usize = DECODER_RESIDUAL_DILATIONS
-        .iter()
-        .try_fold(0usize, |acc, &d| conv_tail.checked_mul(d)?.checked_add(acc))
-        .ok_or_else(|| Error::invalid("code2wav dilation tail overflow"))?;
-    let mut out_ch = cfg.decoder_dim;
-    for &rate in &cfg.upsample_rates {
-        out_ch /= 2;
-        let block_elements = rate
-            .checked_add(dilation_sum)
-            .and_then(|steps| steps.checked_mul(out_ch))
-            .ok_or_else(|| Error::invalid("code2wav decoder block state overflow"))?;
-        elements = elements
-            .checked_add(block_elements)
-            .ok_or_else(|| Error::invalid("code2wav state overflow"))?;
-    }
-    let final_elements = conv_tail
-        .checked_mul(out_ch)
-        .ok_or_else(|| Error::invalid("code2wav decoder output tail overflow"))?;
-    let total_elements = elements
-        .checked_add(final_elements)
-        .ok_or_else(|| Error::invalid("code2wav state overflow"))?;
-    u64::try_from(total_elements)
-        .ok()
-        .and_then(|n| n.checked_mul(BF16_BYTES as u64))
-        .ok_or_else(|| Error::invalid("code2wav carried bytes overflow"))
+pub(super) fn build_vocoder_from_config(
+    cfg: &Code2WavConfig,
+    layout: PipelineLayout,
+) -> Result<StreamingVocoder> {
+    validate_code2wav(cfg)?;
+    build_code2wav(&Code2WavSpec {
+        weight_prefix: layout_prefix(layout, COMBINED_CODE2WAV_STAGE_PREFIX),
+        hidden_size: cfg.hidden_size,
+        intermediate_size: cfg.intermediate_size,
+        num_hidden_layers: cfg.num_hidden_layers,
+        num_attention_heads: cfg.num_attention_heads,
+        num_key_value_heads: cfg.num_key_value_heads,
+        sliding_window: cfg.sliding_window,
+        rms_norm_eps: cfg.rms_norm_eps,
+        rope_theta: cfg.rope_theta,
+        codebook_size: cfg.codebook_size,
+        num_quantizers: cfg.num_quantizers,
+        decoder_dim: cfg.decoder_dim,
+        upsampling_ratios: cfg.upsampling_ratios.clone(),
+        upsample_rates: cfg.upsample_rates.clone(),
+        sample_rate: CODE2WAV_SAMPLE_RATE,
+    })
 }

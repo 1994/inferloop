@@ -239,6 +239,28 @@ pub enum TensorOp {
         kernel: usize,
         dilation: usize,
     },
+    /// Causal 1-D convolution (`groups = 1` full, `groups = channels` depthwise, or grouped).
+    /// Inputs are `[x: in_channels, weight: out_channels * (in_channels / groups) * kernel, bias: out_channels]`;
+    /// state `StateKind::Conv` holds `(kernel - 1) * dilation` historical input frames (oldest first).
+    CausalConv1d {
+        in_channels: usize,
+        out_channels: usize,
+        kernel: usize,
+        dilation: usize,
+        groups: usize,
+    },
+    /// Causal 1-D transposed convolution with `kernel == stride` or `kernel == 2 * stride`.
+    /// Inputs are `[x: in_channels, weight: in_channels * out_channels * kernel, bias: out_channels]`;
+    /// state `StateKind::Conv` holds one previous input frame when `kernel == 2 * stride`.
+    CausalTransConv1d {
+        in_channels: usize,
+        out_channels: usize,
+        kernel: usize,
+        stride: usize,
+    },
+    /// Channel-wise `SnakeBeta` activation: `x + sin(x * exp(alpha))^2 / (exp(beta) + 1e-9)`.
+    /// Inputs are `[x: channels, alpha: channels, beta: channels]`.
+    SnakeBeta,
 }
 impl TensorOp {
     /// Stable snake-case name of the operator, for profiles, traces and censuses.
@@ -284,6 +306,9 @@ impl TensorOp {
             Self::PleEmbed { .. } => "ple_embed",
             Self::PleGate { .. } => "ple_gate",
             Self::DilatedConv { .. } => "dilated_conv",
+            Self::CausalConv1d { .. } => "causal_conv1d",
+            Self::CausalTransConv1d { .. } => "causal_trans_conv1d",
+            Self::SnakeBeta => "snake_beta",
         }
     }
     #[must_use]
@@ -327,6 +352,9 @@ impl TensorOp {
             Self::PleEmbed { .. } => O::PleEmbed,
             Self::PleGate { .. } => O::PleGate,
             Self::DilatedConv { .. } => O::DilatedConvolution,
+            Self::CausalConv1d { .. } => O::CausalConv1d,
+            Self::CausalTransConv1d { .. } => O::CausalTransConv1d,
+            Self::SnakeBeta => O::SnakeBeta,
         }
     }
 }

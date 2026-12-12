@@ -17,6 +17,7 @@ mod state_recipe;
 mod stem;
 mod tokens;
 mod topology;
+mod vocoder;
 mod workload;
 pub use dataflow::{
     BufferLifetime, DataflowGraph, LogScale, RelativeBias, RouteScoring, SparseAttention,
@@ -72,6 +73,11 @@ pub use tokens::{ExecutionInput, OutputReadout, TokenBuffer, TokenSpan};
 pub use topology::{
     Application, BlockResidual, GateUpRows, HyperConnection, Loop, MessageQueries, PleEncoder,
     PleVision, Topology,
+};
+pub use vocoder::{
+    CausalConv1dLayer, CausalTransConv1dLayer, CodebookEmbed, ConvNeXtBlockSpec, DecoderBlockSpec,
+    DecoderResidualSpec, SnakeBetaParams, StreamingVocoder, UpsampleStageSpec,
+    VocoderAttentionLayer, VocoderPreTransformer,
 };
 pub use workload::{
     DecisionAnswer, DecisionQuestion, DecisionReadout, DecisionSchema, FeaturePlan, Pooling,

@@ -33,6 +33,9 @@ UNSUPPORTED = {
         "GeluErf": "encoder graphs run only on the CUDA encoder program so far",
         "LayerNorm": "encoder graphs run only on the CUDA encoder program so far",
         "Bias": "encoder graphs run only on the CUDA encoder program so far",
+        "CausalConv1d": "streaming vocoder runs only on the CUDA vocoder program so far",
+        "CausalTransConv1d": "streaming vocoder runs only on the CUDA vocoder program so far",
+        "SnakeBeta": "streaming vocoder runs only on the CUDA vocoder program so far",
     },
 }
 # Operators whose `Operation` a backend registers but whose lowering still rejects them, with why

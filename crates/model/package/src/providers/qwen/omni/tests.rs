@@ -439,7 +439,9 @@ fn assert_code2wav_stage(pipeline: &infer_ir::Pipeline, prefix: &str, dir: Optio
     let code2wav = pipeline.stage(CODE2WAV_STAGE).unwrap();
     assert!(matches!(
         code2wav.kind,
-        StageKind::Streaming { carried_bytes } if carried_bytes > 0
+        StageKind::Streaming {
+            carried_bytes: 2_627_712
+        }
     ));
     assert_eq!(code2wav.weight_prefix, prefix);
     assert_eq!(code2wav.component_dir.as_deref(), dir);
@@ -608,5 +610,39 @@ fn single_stage_provider_uses_default_pipeline() -> Result<()> {
             .hidden
             .is_some()
     );
+    Ok(())
+}
+
+#[test]
+fn code2wav_vocoder_parses_combined_and_split_configs() -> Result<()> {
+    let combined_vocoder = QwenOmniProvider.code2wav_vocoder(combined().as_bytes())?;
+    assert_eq!(
+        combined_vocoder.embedding.weight,
+        "code2wav.code_embedding.weight"
+    );
+    assert_eq!(combined_vocoder.carried_bytes()?, 2_627_712);
+
+    let split_json = br#"{
+        "model_type": "",
+        "hidden_size": 1024,
+        "intermediate_size": 3072,
+        "num_hidden_layers": 8,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 16,
+        "sliding_window": 72,
+        "max_position_embeddings": 8000,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000,
+        "codebook_size": 2048,
+        "num_quantizers": 16,
+        "decoder_dim": 1536,
+        "upsampling_ratios": [2, 2],
+        "upsample_rates": [8, 5, 4, 3],
+        "hidden_act": "silu",
+        "attention_bias": false
+    }"#;
+    let split_vocoder = QwenOmniProvider.code2wav_vocoder(split_json)?;
+    assert_eq!(split_vocoder.embedding.weight, "code_embedding.weight");
+    assert_eq!(split_vocoder.samples_per_frame()?, 1920);
     Ok(())
 }

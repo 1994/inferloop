@@ -33,7 +33,7 @@
     "cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 589,
+      "src_near": 599,
       "tests": 0
     },
     "cuda-kernels": {
@@ -63,14 +63,14 @@
     "input": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 96,
+      "src_near": 97,
       "tests": 0
     },
     "ir": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 17,
-      "tests": 43
+      "src_near": 19,
+      "tests": 49
     },
     "kernel-api": {
       "benches": 0,
@@ -99,7 +99,7 @@
     "package": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 105,
+      "src_near": 113,
       "tests": 82
     },
     "quality": {
@@ -111,20 +111,20 @@
     "recipes": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 8,
+      "src_near": 9,
       "tests": 0
     },
     "reference-ops": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 3,
+      "src_near": 6,
       "tests": 10
     },
     "runtime": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 24,
-      "tests": 111
+      "tests": 114
     },
     "sampling": {
       "benches": 0,
@@ -222,8 +222,8 @@
   "ignored_categories": {
     "attention-gate": 1,
     "cuda-bench": 26,
-    "cuda-device": 183,
-    "cuda-model": 80,
+    "cuda-device": 190,
+    "cuda-model": 82,
     "cuda-nvjpeg": 3,
     "linux-numa": 2,
     "postgres": 3,
@@ -237,11 +237,11 @@
     }
   ],
   "totals": {
-    "all": 1729,
+    "all": 1763,
     "benches": 0,
-    "src": 1262,
+    "src": 1287,
     "src_inline": 0,
-    "src_near": 1262,
-    "tests": 467
+    "src_near": 1287,
+    "tests": 476
   }
 }

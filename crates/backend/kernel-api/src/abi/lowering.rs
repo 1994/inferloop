@@ -188,7 +188,10 @@ impl NodeArgs {
             | TensorOp::Subtract
             | TensorOp::GeluErf
             | TensorOp::LayerNorm { .. }
-            | TensorOp::Bias => Self::unsupported(&node.op)?,
+            | TensorOp::Bias
+            | TensorOp::CausalConv1d { .. }
+            | TensorOp::CausalTransConv1d { .. }
+            | TensorOp::SnakeBeta => Self::unsupported(&node.op)?,
         })
     }
 

@@ -9,6 +9,7 @@ mod hyper_connection;
 mod kernels;
 mod mixing;
 mod sparse_attention;
+mod vocoder;
 
 pub use encoder::erf;
 pub use kernels::{execute as reference_operation, sigmoid};

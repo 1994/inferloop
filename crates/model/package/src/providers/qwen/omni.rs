@@ -9,7 +9,7 @@
 use self::audio::AudioConfig;
 use self::pipeline::{
     CODE2WAV_DIR, CODE2WAV_STAGE, Code2WavConfig, PipelineLayout, TALKER_DIR, TALKER_STAGE,
-    THINKER_STAGE, TalkerConfig, build_omni_pipeline,
+    THINKER_STAGE, TalkerConfig, build_omni_pipeline, build_vocoder_from_config,
 };
 use super::{
     Backbone, Family, QuantizationConfig, TextConfig, VisionConfig, generation, import_backbone,
@@ -17,7 +17,7 @@ use super::{
 };
 use crate::providers::family::ModelFamily;
 use infer_core::{Error, ModelId, ProviderId, Result};
-use infer_ir::{DataflowGraph, Modality, ModelIr, Stage};
+use infer_ir::{DataflowGraph, Modality, ModelIr, Stage, StreamingVocoder};
 use infer_model_recipes::decoder::lower;
 use infer_spi::{GenerationPolicy, ImportedModel, ModelProvider, ProviderMetadata, SPI_VERSION};
 use serde::Deserialize;
@@ -94,10 +94,38 @@ struct Thinker {
     rest: serde_json::Map<String, serde_json::Value>,
 }
 
+#[derive(Deserialize)]
+struct Code2WavHeader {
+    #[serde(default)]
+    model_type: String,
+    #[serde(default)]
+    code2wav_config: Option<Code2WavConfig>,
+}
+
 /// Qwen3-Omni thinker family.
 pub struct QwenOmniProvider;
 
 impl QwenOmniProvider {
+    /// Import the `code2wav` streaming vocoder descriptor from either a combined `qwen3_omni_moe`
+    /// configuration (`code2wav.` prefix) or a standalone `code2wav/config.json` (unprefixed).
+    ///
+    /// # Errors
+    /// Returns an invalid-input or unsupported error when the configuration is malformed or lacks
+    /// valid `code2wav` geometry.
+    pub fn code2wav_vocoder(&self, config: &[u8]) -> Result<StreamingVocoder> {
+        let header: Code2WavHeader =
+            serde_json::from_slice(config).map_err(|e| Error::invalid(e.to_string()))?;
+        if header.model_type == COMBINED {
+            let cfg = header.code2wav_config.ok_or_else(|| {
+                Error::invalid("combined qwen3_omni_moe config is missing code2wav_config")
+            })?;
+            return build_vocoder_from_config(&cfg, PipelineLayout::Combined);
+        }
+        let cfg: Code2WavConfig =
+            serde_json::from_slice(config).map_err(|e| Error::invalid(e.to_string()))?;
+        build_vocoder_from_config(&cfg, PipelineLayout::SplitDirectory)
+    }
+
     /// Import the thinker of a combined or component Qwen3-Omni configuration.
     ///
     /// # Errors

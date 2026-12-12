@@ -174,7 +174,8 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
         TensorOp::GatedNorm { .. }
         | TensorOp::LayerNorm { .. }
         | TensorOp::StreamScatterAdd { .. }
-        | TensorOp::PleGate { .. } => (GATED_NORM_INPUTS, 1, 0),
+        | TensorOp::PleGate { .. }
+        | TensorOp::SnakeBeta => (GATED_NORM_INPUTS, 1, 0),
         TensorOp::PleEmbed { .. } => (0, 1, 0),
         TensorOp::GatedUpdate => (GATED_UPDATE_OPERANDS, 1, 0),
         // One unit-norm launch concatenates at most that many sources.
@@ -187,6 +188,9 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
             (node.inputs.len(), 1, 0)
         }
         TensorOp::Conv { .. } | TensorOp::DilatedConv { .. } => (2, 1, 1),
+        TensorOp::CausalConv1d { .. } | TensorOp::CausalTransConv1d { .. } => {
+            (GATED_NORM_INPUTS, 1, 1)
+        }
         TensorOp::Delta { .. } => (DELTA_INPUTS, 1, 1),
         TensorOp::Attention {
             bias,

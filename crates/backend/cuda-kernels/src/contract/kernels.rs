@@ -7,6 +7,7 @@ use super::encoder::Encoder;
 use super::hyper_connection::HyperConnectionOps;
 use super::ple::PleOps;
 use super::vision::Vision;
+use super::vocoder::Vocoder;
 use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8};
 use crate::contract::grouped_int::{
     CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight,
@@ -1641,6 +1642,7 @@ pub struct Kernels {
     pub encoder: Box<dyn Encoder>,
     pub hyper_connection: Box<dyn HyperConnectionOps>,
     pub ple: Box<dyn PleOps>,
+    pub vocoder: Box<dyn Vocoder>,
 }
 
 /// What a family method a kernel source does not provide returns.

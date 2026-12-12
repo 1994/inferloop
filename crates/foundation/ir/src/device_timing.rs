@@ -170,9 +170,11 @@ impl OpClass {
             TensorOp::Linear | TensorOp::ExpertLinear { .. } => Self::Projection,
             TensorOp::Attention { .. } => Self::Attention,
             TensorOp::Delta { .. } => Self::Recurrence,
-            TensorOp::Conv { .. } | TensorOp::ShortConv { .. } | TensorOp::DilatedConv { .. } => {
-                Self::Convolution
-            }
+            TensorOp::Conv { .. }
+            | TensorOp::ShortConv { .. }
+            | TensorOp::DilatedConv { .. }
+            | TensorOp::CausalConv1d { .. }
+            | TensorOp::CausalTransConv1d { .. } => Self::Convolution,
             TensorOp::Norm { .. }
             | TensorOp::GroupedRmsNorm { .. }
             | TensorOp::GatedNorm { .. }
@@ -198,7 +200,8 @@ impl OpClass {
             | TensorOp::StreamBroadcast { .. }
             | TensorOp::StreamGateMean { .. }
             | TensorOp::StreamScatterAdd { .. }
-            | TensorOp::PleGate { .. } => Self::Elementwise,
+            | TensorOp::PleGate { .. }
+            | TensorOp::SnakeBeta => Self::Elementwise,
             TensorOp::Split { .. } | TensorOp::Concat => Self::Layout,
             TensorOp::MoeRoute { .. } | TensorOp::MoeCombine { .. } => Self::Routing,
         }
