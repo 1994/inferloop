@@ -1,5 +1,7 @@
 //! The JIT surface of the cuTile build, answered for precompiled kernels: nothing compiles at
 //! runtime, so the compiler identity is fixed and only the options the host records remain.
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+use super::fatbin::supports_dependent_launch;
 use infer_core::{Error, Result};
 use std::ffi::OsString;
 use std::fmt;
@@ -53,13 +55,27 @@ pub fn enable_cache() -> Result<()> {
 )]
 pub fn enable_identity_cache(_scope: &[u8]) {}
 
-/// Programmatic dependent launch needs the cuTile runtime's launch attributes.
+/// Programmatic dependent launch requires `SM_90+` and driver `cuLaunchKernelEx` in `fatbin` builds.
 /// # Errors
-/// Always: this kernel source does not provide it.
-pub fn validate_dependent_launch(_ordinal: usize) -> Result<()> {
-    Err(Error::unsupported(
-        "programmatic dependent launch is not provided by the AOT kernel source",
-    ))
+/// Rejects builds without `fatbin` or devices/drivers that lack PDL support.
+pub fn validate_dependent_launch(ordinal: usize) -> Result<()> {
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    {
+        if supports_dependent_launch(ordinal)? {
+            Ok(())
+        } else {
+            Err(Error::unsupported(
+                "programmatic dependent launch requires SM_90+ hardware and cuLaunchKernelEx",
+            ))
+        }
+    }
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    {
+        let _ = ordinal;
+        Err(Error::unsupported(
+            "programmatic dependent launch is not provided by the AOT kernel source",
+        ))
+    }
 }
 
 /// The options a precompiled kernel was built with, as far as the host records them.

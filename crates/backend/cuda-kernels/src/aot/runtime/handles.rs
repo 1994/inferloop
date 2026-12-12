@@ -130,45 +130,87 @@ impl<T: DeviceCopy> PinnedHostBuffer<T> {
     }
 }
 
-/// Embedded multi-architecture fatbin for CUDA image preprocessing (`None` in toolkit-free AOT builds).
+/// Embedded multi-architecture fatbin for CUDA image preprocessing.
 #[must_use]
 pub const fn image_preprocess_image() -> Option<&'static [u8]> {
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    return Some(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/image-preprocess.fatbin"
+    )));
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }
 
-/// Embedded multi-architecture fatbin for canonical FP8 SIMT attention (`None` in toolkit-free AOT builds).
+/// Embedded multi-architecture fatbin for canonical FP8 SIMT attention.
 #[must_use]
 pub const fn simt_attention_image() -> Option<&'static [u8]> {
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    return Some(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/simt-attention.fatbin"
+    )));
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }
 
-/// Embedded multi-architecture fatbin for shared-KV FP8 SIMT attention (`None` in toolkit-free AOT builds).
+/// Embedded multi-architecture fatbin for shared-KV FP8 SIMT attention.
 #[must_use]
 pub const fn shared_attention_image() -> Option<&'static [u8]> {
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    return Some(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/shared-attention.fatbin"
+    )));
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }
 
-/// Embedded multi-architecture fatbin for vector-key FP8 SIMT attention (`None` in toolkit-free AOT builds).
+/// Embedded multi-architecture fatbin for vector-key FP8 SIMT attention.
 #[must_use]
 pub const fn vector_attention_image() -> Option<&'static [u8]> {
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    return Some(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/vector-attention.fatbin"
+    )));
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }
 
-/// Embedded multi-architecture fatbin for combined vector FP8 SIMT attention (`None` in toolkit-free AOT builds).
+/// Embedded multi-architecture fatbin for combined vector FP8 SIMT attention.
 #[must_use]
 pub const fn combined_attention_image() -> Option<&'static [u8]> {
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    return Some(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/vector-attention-combined.fatbin"
+    )));
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }
 
-/// Embedded multi-architecture fatbin for `FlashInfer` FA2 prefill attention (`None` in toolkit-free AOT builds).
+/// Embedded multi-architecture fatbin for `FlashInfer` FA2 prefill attention.
 #[must_use]
 pub const fn flashinfer_prefill_image() -> Option<&'static [u8]> {
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    return Some(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/flashinfer-prefill.fatbin"
+    )));
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }
 
-/// Embedded multi-architecture fatbin for `FlashInfer` QSA sparse paged attention (`None` in toolkit-free AOT builds).
+/// Embedded multi-architecture fatbin for `FlashInfer` QSA sparse paged attention.
 #[must_use]
 pub const fn flashinfer_qsa_image() -> Option<&'static [u8]> {
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    return Some(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/flashinfer-qsa.fatbin"
+    )));
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     None
 }
 

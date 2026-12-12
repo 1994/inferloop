@@ -15,6 +15,7 @@ workspace = true
 default = []
 tile = ["dep:cutile", "dep:cuda-core", "dep:sha2"]
 aot = ["dep:half", "dep:libloading", "dep:serde", "dep:serde_json", "dep:sha2"]
+fatbin = ["aot"]
 
 [dependencies]
 infer-core.workspace = true

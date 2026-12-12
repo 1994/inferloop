@@ -1,17 +1,28 @@
 //! Device work outside the kernel families: eager projections and probes, parameter packing, and
 //! metadata writes before a graph's replay.
 //!
-//! Each of these is a cuTile kernel launch in the cuTile build. Until an AOT artifact provides
-//! one, it reports it is not provided, like the families do.
+//! Under `--features fatbin` on Linux, each operation executes directly on the CUDA driver via the
+//! embedded multi-arch fatbins; without `fatbin`, each reports unsupported except where an AOT
+//! manifest provides it.
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+use super::projection::{
+    dense_matvec_direct, fp8_matvec_direct, initialize_fp4_probe_direct, load_rotary_direct,
+    nvfp4_matvec_direct, update_metadata_direct, update_rotary_direct,
+};
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+use super::recurrent::pack_parameters_direct;
 use super::runtime::{Allocation, DType, Device, Graph, f4e2m1fnx2, f8e4m3fn};
 use crate::contract::{Buffer, MatvecGeometry, ProbeGeometry};
-use infer_core::{Error, Result};
+#[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+use infer_core::Error;
+use infer_core::Result;
 
 /// Fields of one control-metadata row, as the cuTile build writes it.
 const METADATA_FIELDS: usize = 4;
 /// Axes of a rotary position: time, height and width.
 const ROTARY_AXES: usize = 3;
 
+#[cfg(not(all(feature = "fatbin", target_os = "linux")))]
 fn unsupported<T>(operation: &str) -> Result<T> {
     Err(Error::unsupported(format!(
         "{operation} is not provided by this kernel source"
@@ -20,92 +31,156 @@ fn unsupported<T>(operation: &str) -> Result<T> {
 
 /// `w · x` for a row-major `[rows, columns]` weight, as a fresh allocation.
 /// # Errors
-/// Always: no AOT artifact provides it yet.
+/// Fails when buffer extents disagree, `T` is unsupported, or the launch fails.
 pub fn dense_matvec<T: DType>(
-    _device: &Device,
-    _x: Buffer<'_, f32>,
-    _w: Buffer<'_, T>,
-    _geometry: MatvecGeometry,
+    device: &Device,
+    x: Buffer<'_, f32>,
+    w: Buffer<'_, T>,
+    geometry: MatvecGeometry,
 ) -> Result<Allocation<f32>> {
-    unsupported("dense_matvec")
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    {
+        dense_matvec_direct(device, x, w, geometry)
+    }
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    {
+        let _ = (device, x, w, geometry);
+        unsupported("dense_matvec")
+    }
 }
 
 /// FP8 channel-scaled weights with F32 activations and accumulation.
 /// # Errors
-/// Always: no AOT artifact provides it yet.
+/// Fails when buffer extents disagree or the launch fails.
 pub fn fp8_matvec(
-    _device: &Device,
-    _x: Buffer<'_, f32>,
-    _weights: (Buffer<'_, f8e4m3fn>, Buffer<'_, f32>),
-    _geometry: MatvecGeometry,
+    device: &Device,
+    x: Buffer<'_, f32>,
+    weights: (Buffer<'_, f8e4m3fn>, Buffer<'_, f32>),
+    geometry: MatvecGeometry,
 ) -> Result<Allocation<f32>> {
-    unsupported("fp8_matvec")
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    {
+        fp8_matvec_direct(device, x, weights, geometry)
+    }
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    {
+        let _ = (device, x, weights, geometry);
+        unsupported("fp8_matvec")
+    }
 }
 
 /// Packed NVFP4 weights with F32 activations and accumulation; `group` columns share a scale.
 /// # Errors
-/// Always: no AOT artifact provides it yet.
+/// Fails when buffer extents disagree or the launch fails.
 pub fn nvfp4_matvec(
-    _device: &Device,
-    _x: Buffer<'_, f32>,
-    _weights: (Buffer<'_, f4e2m1fnx2>, Buffer<'_, f8e4m3fn>),
-    _scaling: (f32, usize),
-    _geometry: MatvecGeometry,
+    device: &Device,
+    x: Buffer<'_, f32>,
+    weights: (Buffer<'_, f4e2m1fnx2>, Buffer<'_, f8e4m3fn>),
+    scaling: (f32, usize),
+    geometry: MatvecGeometry,
 ) -> Result<Allocation<f32>> {
-    unsupported("nvfp4_matvec")
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    {
+        nvfp4_matvec_direct(device, x, weights, scaling, geometry)
+    }
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    {
+        let _ = (device, x, weights, scaling, geometry);
+        unsupported("nvfp4_matvec")
+    }
 }
 
 /// Fill a probe input and quantize it into FP4 codes and scales.
 /// # Errors
-/// Always: no AOT artifact provides it yet.
+/// Fails when buffer extents disagree or the launch fails.
 pub fn initialize_fp4_probe(
-    _device: &Device,
-    _input: Buffer<'_, f32>,
-    _quantized: (Buffer<'_, f4e2m1fnx2>, Buffer<'_, f8e4m3fn>),
-    _scale: f32,
-    _geometry: ProbeGeometry,
+    device: &Device,
+    input: Buffer<'_, f32>,
+    quantized: (Buffer<'_, f4e2m1fnx2>, Buffer<'_, f8e4m3fn>),
+    scale: f32,
+    geometry: ProbeGeometry,
 ) -> Result<()> {
-    unsupported("initialize_fp4_probe")
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    {
+        initialize_fp4_probe_direct(device, input, quantized, scale, geometry)
+    }
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    {
+        let _ = (device, input, quantized, scale, geometry);
+        unsupported("initialize_fp4_probe")
+    }
 }
 
 /// Pack the immutable decay rate and bias of a delta node into one tensor.
 /// # Errors
-/// Always: no AOT artifact provides it yet.
+/// Fails when buffer extents disagree or the launch fails.
 pub fn pack_parameters(
-    _device: &Device,
-    _parameters: Buffer<'_, f32>,
-    _rate: Buffer<'_, f32>,
-    _bias: Buffer<'_, f32>,
+    device: &Device,
+    parameters: Buffer<'_, f32>,
+    rate: Buffer<'_, f32>,
+    bias: Buffer<'_, f32>,
 ) -> Result<()> {
-    unsupported("pack_parameters")
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    {
+        pack_parameters_direct(device, parameters, rate, bias)
+    }
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    {
+        let _ = (device, parameters, rate, bias);
+        unsupported("pack_parameters")
+    }
 }
 
 /// Write control metadata before the graph's next replay, on the graph's stream.
 /// # Errors
-/// Always: no AOT artifact provides it yet.
+/// Fails when buffer extents disagree or the launch fails.
 pub fn update_metadata(
-    _graph: &Graph,
-    _output: Buffer<'_, i32>,
-    _values: [i32; METADATA_FIELDS],
+    graph: &Graph,
+    output: Buffer<'_, i32>,
+    values: [i32; METADATA_FIELDS],
 ) -> Result<()> {
-    unsupported("update_metadata")
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    {
+        update_metadata_direct(graph, output, values)
+    }
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    {
+        let _ = (graph, output, values);
+        unsupported("update_metadata")
+    }
 }
 
 /// Write control metadata and independent rotary coordinates on the graph's stream.
 /// # Errors
-/// Always: no AOT artifact provides it yet.
+/// Fails when buffer extents disagree, coordinates overflow, or the launch fails.
 pub fn update_rotary(
-    _graph: &Graph,
-    _output: Buffer<'_, i32>,
-    _values: [i32; METADATA_FIELDS],
-    _position: [usize; ROTARY_AXES],
+    graph: &Graph,
+    output: Buffer<'_, i32>,
+    values: [i32; METADATA_FIELDS],
+    position: [usize; ROTARY_AXES],
 ) -> Result<()> {
-    unsupported("update_rotary")
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    {
+        update_rotary_direct(graph, output, values, position)
+    }
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    {
+        let _ = (graph, output, values, position);
+        unsupported("update_rotary")
+    }
 }
 
 /// Load the rotary metadata write before any submission.
 /// # Errors
-/// Always: no AOT artifact provides it yet.
-pub fn load_rotary(_device: &Device, _output: Buffer<'_, i32>) -> Result<()> {
-    unsupported("load_rotary")
+/// Fails when buffer extents disagree or the launch fails.
+pub fn load_rotary(device: &Device, output: Buffer<'_, i32>) -> Result<()> {
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    {
+        load_rotary_direct(device, output)
+    }
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    {
+        let _ = (device, output);
+        unsupported("load_rotary")
+    }
 }

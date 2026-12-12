@@ -101,7 +101,7 @@ impl KernelTarget {
     }
 }
 
-const KERNEL_TARGETS: [KernelTarget; 13] = [
+const KERNEL_TARGETS: [KernelTarget; 19] = [
     KernelTarget::new("grouped-int-dot", "grouped_int_dot.cu", SM75),
     KernelTarget::new("inkling-ops", "inkling_ops.cu", SM75)
         .with_sm90_ptx()
@@ -109,6 +109,12 @@ const KERNEL_TARGETS: [KernelTarget; 13] = [
     KernelTarget::new("expert-ops", "expert_ops.cu", SM80).with_sm90_ptx(),
     KernelTarget::new("hyper-ops", "hyper_ops.cu", SM75).with_sm90_ptx(),
     KernelTarget::new("dense-gemv", "dense_gemv.cu", SM80).with_sm90_ptx(),
+    KernelTarget::new("core-ops", "core_ops.cu", SM80).with_sm90_ptx(),
+    KernelTarget::new("vision-ops", "vision_ops.cu", SM80).with_sm90_ptx(),
+    KernelTarget::new("draft-ops", "draft_ops.cu", SM80).with_sm90_ptx(),
+    KernelTarget::new("attention-ops", "attention_ops.cu", SM80).with_sm90_ptx(),
+    KernelTarget::new("recurrent-ops", "recurrent_ops.cu", SM80).with_sm90_ptx(),
+    KernelTarget::new("projection-ops", "projection_ops.cu", SM80).with_sm90_ptx(),
     KernelTarget::new("encoder-ops", "encoder_ops.cu", SM80),
     KernelTarget::new("image-preprocess", "preprocess_batch.cu", SM75),
     KernelTarget::new("simt-attention", "simt_attention.cu", SM80)
@@ -135,9 +141,13 @@ const KERNEL_TARGETS: [KernelTarget; 13] = [
 
 fn main() -> BuildResult<()> {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_TILE");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_FATBIN");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     emit_flashinfer_metadata(&manifest_dir)?;
-    if env::var("CARGO_CFG_TARGET_OS")? != "linux" || env::var_os("CARGO_FEATURE_TILE").is_none() {
+    let wants_fatbins = env::var_os("CARGO_FEATURE_TILE").is_some()
+        || env::var_os("CARGO_FEATURE_FATBIN").is_some();
+    if env::var("CARGO_CFG_TARGET_OS")? != "linux" || !wants_fatbins {
         return Ok(());
     }
     for var in [

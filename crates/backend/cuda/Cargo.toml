@@ -28,6 +28,14 @@ cuda-aot = [
     "dep:infer-cuda-kernels",
     "infer-cuda-kernels/aot",
 ]
+# The driver-only host over nvcc fatbins, cuBLASLt, and FlashInfer: zero cuTile or tileiras.
+cuda-fatbin = [
+    "dep:sha2",
+    "dep:infer-state",
+    "dep:futures-channel",
+    "dep:infer-cuda-kernels",
+    "infer-cuda-kernels/fatbin",
+]
 
 [dependencies]
 infer-core.workspace = true

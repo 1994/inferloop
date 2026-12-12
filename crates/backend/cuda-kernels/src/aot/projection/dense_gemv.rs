@@ -1,0 +1,1160 @@
+//! Single-row and small-batch dense projections through the hand-written `dense-gemv` fatbin.
+//!
+//! Zero `unsafe`: launches delegate to `aot::core_module::record_3d` with checked operands and PDL
+//! capability queried from the loaded fatbin.
+use super::super::core_module::record_3d;
+use super::super::driver::Function;
+use super::super::fatbin::{LoadedFatbin, MIN_SM80};
+use super::super::runtime::Argument;
+use crate::contract::buffer::{Bf16, Buffer};
+use crate::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntLayout};
+use crate::contract::kernels::{
+    DenseSegment, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS, LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS,
+    LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS,
+    MAX_DENSE_SEGMENTS, SegmentInput, SegmentWeight,
+};
+use crate::contract::recording::Recording;
+use infer_core::{Error, Result};
+use infer_ir::{CodeOffset, GROUPED_INT_SPAN};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + PTX fallback) built from
+/// `dense_gemv.cu`, enabling PDL on `SM_90+`.
+const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dense-gemv.fatbin"));
+const THREADS: u32 = 128;
+const THREADS_S8: u32 = 256;
+const WARPS: usize = 4;
+const WARP_WIDTH: usize = 32;
+const VECTOR: usize = 8;
+const VECTOR_BYTES: u64 = 16;
+const INPUT_ARGUMENTS: usize = 5;
+const INPUT_VECTORS: usize = 2;
+const LEADING_ARGUMENTS: usize = 3;
+const ROWS_LEADING_ARGUMENTS: usize = 4;
+const SEGMENT_ARGUMENTS: usize = 5;
+const ROWS_SEGMENT_ARGUMENTS: usize = 3;
+const BF16_STORAGE: i32 = 0;
+const CODED_STORAGE: i32 = 1;
+const SPLITS: [usize; 3] = [1, 2, 4];
+const BF16_SPLITS: [usize; 4] = [1, 2, 4, 8];
+const SPLIT_4: usize = 4;
+const SPLIT_8: usize = 8;
+const MIN_SPLIT_8_COLUMNS: usize = SPLIT_8 * WARP_WIDTH * VECTOR;
+const ROWS_BUCKET_8: usize = 8;
+const MMA_M: usize = 16;
+const MMA_K_STEP: usize = 64;
+const MIN_MMA_SPLIT_STEPS: usize = 4;
+const MMA_SPLIT_K_CANDIDATES: [usize; 4] = [16, 8, 4, 2];
+const MMA_LAST_BLOCK_COUNTERS: usize = 2048;
+const MMA_SPLIT_LEADING_ARGUMENTS: usize = 3;
+const MMA_LAST_BLOCK_LEADING_ARGUMENTS: usize = 4;
+const MMA_REDUCE_LEADING_ARGUMENTS: usize = 5;
+const MMA_REDUCE_SEGMENT_ARGUMENTS: usize = 2;
+const MIN_BLOCKS_PER_MULTIPROCESSOR: usize = 2;
+const LMHEAD_VERIFY_THREADS: u32 = 256;
+const LMHEAD_FINISH_THREADS: u32 = 512;
+const LMHEAD_COLUMN_STEP: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EntryKind {
+    SingleBf16,
+    SingleCoded,
+    Rows8,
+    Rows16,
+}
+
+impl EntryKind {
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::SingleBf16 => "dense_gemv_",
+            Self::SingleCoded => "dense_gemv_coded_",
+            Self::Rows8 => "dense_gemv_rows8_",
+            Self::Rows16 => "dense_gemv_rows16_",
+        }
+    }
+
+    const fn splits(self) -> &'static [usize] {
+        match self {
+            Self::SingleCoded => &SPLITS,
+            Self::SingleBf16 | Self::Rows8 | Self::Rows16 => &BF16_SPLITS,
+        }
+    }
+}
+
+struct Entry {
+    function: Arc<Function>,
+    wave: usize,
+}
+
+struct ExtraEntries {
+    mma_rows8: Arc<Function>,
+    mma_rows16: Arc<Function>,
+    mma_rows8_sk: Arc<Function>,
+    mma_rows16_sk: Arc<Function>,
+    mma_rows8_sk_lb: Arc<Function>,
+    mma_rows16_sk_lb: Arc<Function>,
+    mma_reduce: Arc<Function>,
+    hc_up_gate: Arc<Function>,
+    mma_hc_up_gate_rows8: Arc<Function>,
+    mma_hc_up_gate_rows16: Arc<Function>,
+    lmhead_quantize_int8: Arc<Function>,
+    lmhead_prepare_x: Arc<Function>,
+    lmhead_jmeans_int8_scan1: Arc<Function>,
+    lmhead_jmeans_int8_scan8: Arc<Function>,
+    lmhead_jmeans_bf16_verify: Arc<Function>,
+    dflash_lmhead_topk_int8: Arc<Function>,
+    dflash_top_finish: Arc<Function>,
+}
+
+struct Entries {
+    functions: BTreeMap<(EntryKind, usize), Entry>,
+    extra: ExtraEntries,
+    multiprocessors: usize,
+    pdl: bool,
+}
+
+fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
+    static LOADED: OnceLock<Mutex<BTreeMap<usize, Option<Arc<Entries>>>>> = OnceLock::new();
+    let cache = LOADED.get_or_init(Mutex::default);
+    let poisoned = || Error::invariant("dense GEMV module cache poisoned");
+    let cached = cache.lock().map_err(|_| poisoned())?.get(&ordinal).cloned();
+    if let Some(entries) = cached {
+        return Ok(entries);
+    }
+    let entries = load(ordinal)?;
+    Ok(cache
+        .lock()
+        .map_err(|_| poisoned())?
+        .entry(ordinal)
+        .or_insert(entries)
+        .clone())
+}
+
+fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
+    let Some(module) = LoadedFatbin::load(ordinal, "dense-gemv", MIN_SM80, FATBIN)? else {
+        return Ok(None);
+    };
+    let pdl = module.has_pdl();
+    let multiprocessors = module.multiprocessors();
+    let mut functions = BTreeMap::new();
+    for kind in [
+        EntryKind::SingleBf16,
+        EntryKind::SingleCoded,
+        EntryKind::Rows8,
+        EntryKind::Rows16,
+    ] {
+        for &split in kind.splits() {
+            let threads = cta_threads(split);
+            let function = module.function(&format!("{}s{split}", kind.prefix()))?;
+            let resident = function.max_active_blocks_per_multiprocessor(threads, 0)?;
+            let wave = multiprocessors * resident.max(1);
+            functions.insert((kind, split), Entry { function, wave });
+        }
+    }
+    let fetch = |name: &str| -> Result<Arc<Function>> { module.function(name) };
+    let extra = ExtraEntries {
+        mma_rows8: fetch("dense_mma_rows8")?,
+        mma_rows16: fetch("dense_mma_rows16")?,
+        mma_rows8_sk: fetch("dense_mma_rows8_sk")?,
+        mma_rows16_sk: fetch("dense_mma_rows16_sk")?,
+        mma_rows8_sk_lb: fetch("dense_mma_rows8_sk_lb")?,
+        mma_rows16_sk_lb: fetch("dense_mma_rows16_sk_lb")?,
+        mma_reduce: fetch("dense_mma_reduce")?,
+        hc_up_gate: fetch("dense_gemv_hc_up_gate")?,
+        mma_hc_up_gate_rows8: fetch("dense_mma_hc_up_gate_rows8")?,
+        mma_hc_up_gate_rows16: fetch("dense_mma_hc_up_gate_rows16")?,
+        lmhead_quantize_int8: fetch("lmhead_quantize_int8")?,
+        lmhead_prepare_x: fetch("lmhead_prepare_x")?,
+        lmhead_jmeans_int8_scan1: fetch("lmhead_jmeans_int8_scan1")?,
+        lmhead_jmeans_int8_scan8: fetch("lmhead_jmeans_int8_scan8")?,
+        lmhead_jmeans_bf16_verify: fetch("lmhead_jmeans_bf16_verify")?,
+        dflash_lmhead_topk_int8: fetch("dflash_lmhead_topk_int8")?,
+        dflash_top_finish: fetch("dflash_top_finish")?,
+    };
+    Ok(Some(Arc::new(Entries {
+        functions,
+        extra,
+        multiprocessors,
+        pdl,
+    })))
+}
+
+/// Preload the `dense-gemv` fatbin module for `ordinal`.
+/// # Errors
+/// Returns driver or module load failures.
+pub(super) fn preload(ordinal: usize) -> Result<()> {
+    let _ = entries(ordinal)?;
+    Ok(())
+}
+
+const fn cta_threads(split: usize) -> u32 {
+    if split == SPLIT_8 {
+        THREADS_S8
+    } else {
+        THREADS
+    }
+}
+
+fn blocks(units: &[usize], split: usize) -> usize {
+    let per_block = if split == SPLIT_8 { 1 } else { WARPS / split };
+    units.iter().map(|units| units.div_ceil(per_block)).sum()
+}
+
+fn split(entries: &Entries, coded: bool, units: &[usize], columns: usize) -> Result<usize> {
+    if !coded
+        && columns >= MIN_SPLIT_8_COLUMNS
+        && blocks(units, SPLIT_4) < entries.multiprocessors * MIN_BLOCKS_PER_MULTIPROCESSOR
+    {
+        return Ok(SPLIT_8);
+    }
+    let kind = if coded {
+        EntryKind::SingleCoded
+    } else {
+        EntryKind::SingleBf16
+    };
+    let widest = (columns / GROUPED_INT_SPAN).max(1);
+    let mut chosen = SPLITS[0];
+    let mut best_fill = None;
+    for split in SPLITS.into_iter().filter(|&split| split <= widest) {
+        chosen = split;
+        let wave = entries
+            .functions
+            .get(&(kind, split))
+            .ok_or_else(|| Error::invariant("dense GEMV entry missing from its module"))?
+            .wave;
+        let blocks = blocks(units, split);
+        if blocks < entries.multiprocessors * MIN_BLOCKS_PER_MULTIPROCESSOR {
+            continue;
+        }
+        let fill = if blocks <= wave {
+            (1, 1)
+        } else {
+            (blocks, blocks.div_ceil(wave) * wave)
+        };
+        if best_fill.is_none_or(|(_, (filled, slots))| fill.0 * slots > filled * fill.1) {
+            best_fill = Some((split, fill));
+        }
+    }
+    Ok(best_fill.map_or(chosen, |(split, _)| split))
+}
+
+struct Operands {
+    storage: i32,
+    weight: u64,
+    factors: u64,
+    units: usize,
+    zero: Option<u8>,
+}
+
+fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
+    let outputs = segment.out.len();
+    if outputs == 0 {
+        return Err(Error::invalid("dense GEMV segment extents"));
+    }
+    Ok(match segment.weight {
+        SegmentWeight::Bf16(weight) => {
+            if outputs.checked_mul(columns) != Some(weight.len()) {
+                return Err(Error::invalid("dense GEMV segment extents"));
+            }
+            Operands {
+                storage: BF16_STORAGE,
+                weight: weight.address(),
+                factors: 0,
+                units: outputs,
+                zero: None,
+            }
+        }
+        SegmentWeight::Coded(weight) => {
+            let CodeOffset::Zero(zero) = weight.format.offset() else {
+                return Err(Error::invalid(
+                    "dense GEMV coded segment without a zero point",
+                ));
+            };
+            let layout = GroupedIntLayout::new(weight.format, outputs, columns)?;
+            if !SegmentWeight::takes(weight.format, outputs, columns)
+                || weight.codes.len() != layout.codes
+                || weight.factors.len() != layout.terms
+                || weight.biases.is_some()
+            {
+                return Err(Error::invalid("dense GEMV coded segment layout"));
+            }
+            Operands {
+                storage: CODED_STORAGE,
+                weight: weight.codes.address(),
+                factors: weight.factors.address(),
+                units: outputs / GROUPED_INT_TILE_ROWS,
+                zero: Some(zero),
+            }
+        }
+    })
+}
+
+fn input_operands(
+    recording: &Recording<'_>,
+    x: &SegmentInput<'_>,
+) -> Result<([Argument; INPUT_ARGUMENTS], usize, [u64; INPUT_VECTORS])> {
+    let columns = x.first.len();
+    if columns == 0
+        || !columns.is_multiple_of(VECTOR)
+        || x.norm.is_some_and(|norm| norm.scale.0.len() != columns)
+    {
+        return Err(Error::invalid("dense GEMV input"));
+    }
+    recording.retain(x.first);
+    let weight = x.norm.map_or(0, |norm| {
+        recording.retain(norm.scale.0);
+        norm.scale.0.address()
+    });
+    let arguments = [
+        Argument::buffer(x.first),
+        Argument::I32(i32::from(x.norm.is_some())),
+        Argument::F32(x.norm.map_or(0.0, |norm| norm.epsilon)),
+        Argument::Address(weight),
+        Argument::F32(x.norm.map_or(0.0, |norm| norm.scale.1)),
+    ];
+    Ok((arguments, columns, [x.first.address(), weight]))
+}
+
+fn extent_i32(value: usize) -> Result<i32> {
+    i32::try_from(value).map_err(|_| Error::invalid("dense GEMV extent"))
+}
+
+fn retain_segments(recording: &Recording<'_>, segments: &[DenseSegment<'_>]) {
+    for segment in segments {
+        match segment.weight {
+            SegmentWeight::Bf16(weight) => recording.retain(weight),
+            SegmentWeight::Coded(weight) => {
+                recording.retain(weight.codes);
+                recording.retain(weight.factors);
+            }
+        }
+        recording.retain(segment.out);
+    }
+}
+
+fn build_single_arguments(
+    input: [Argument; INPUT_ARGUMENTS],
+    columns: usize,
+    zero: Option<u8>,
+    segments: &[DenseSegment<'_>],
+    operands: &[Operands],
+) -> Result<Vec<Argument>> {
+    let mut arguments = Vec::with_capacity(
+        INPUT_ARGUMENTS + LEADING_ARGUMENTS + SEGMENT_ARGUMENTS * MAX_DENSE_SEGMENTS,
+    );
+    arguments.extend(input);
+    arguments.extend([
+        Argument::I32(extent_i32(columns)?),
+        Argument::I32(extent_i32(segments.len())?),
+        Argument::I32(i32::from(zero.unwrap_or(0))),
+    ]);
+    let slot = |s: usize| operands.get(s);
+    arguments.extend(
+        (0..MAX_DENSE_SEGMENTS)
+            .map(|s| Argument::I32(slot(s).map_or(BF16_STORAGE, |operand| operand.storage))),
+    );
+    arguments.extend(
+        (0..MAX_DENSE_SEGMENTS)
+            .map(|s| Argument::Address(slot(s).map_or(0, |operand| operand.weight))),
+    );
+    arguments.extend(
+        (0..MAX_DENSE_SEGMENTS)
+            .map(|s| Argument::Address(slot(s).map_or(0, |operand| operand.factors))),
+    );
+    arguments
+        .extend((0..MAX_DENSE_SEGMENTS).map(|s| {
+            Argument::Address(segments.get(s).map_or(0, |segment| segment.out.address()))
+        }));
+    for s in 0..MAX_DENSE_SEGMENTS {
+        arguments.push(Argument::I32(extent_i32(
+            segments.get(s).map_or(0, |segment| segment.out.len()),
+        )?));
+    }
+    Ok(arguments)
+}
+
+/// Record single-row projection of `x` across up to [`MAX_DENSE_SEGMENTS`].
+/// # Errors
+/// Rejects invalid segment counts, mismatched extents, or driver launch failures.
+pub(super) fn project(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    x: SegmentInput<'_>,
+    segments: &[DenseSegment<'_>],
+) -> Result<bool> {
+    if segments.is_empty() || segments.len() > MAX_DENSE_SEGMENTS {
+        return Err(Error::invalid("dense GEMV segment count"));
+    }
+    let (input, columns, inputs) = input_operands(recording, &x)?;
+    let operands = segments
+        .iter()
+        .map(|segment| operands(segment, columns))
+        .collect::<Result<Vec<_>>>()?;
+    for segment in segments {
+        extent_i32(segment.out.len())?;
+    }
+    let mut zeros = operands.iter().filter_map(|operand| operand.zero);
+    let zero = zeros.next();
+    let aligned = inputs
+        .into_iter()
+        .chain(
+            operands
+                .iter()
+                .flat_map(|operand| [operand.weight, operand.factors]),
+        )
+        .all(|address| address.is_multiple_of(VECTOR_BYTES));
+    let coded_columns = zero.is_none() || columns.is_multiple_of(GROUPED_INT_SPAN);
+    if !aligned || !coded_columns || zeros.any(|other| Some(other) != zero) {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let units: Vec<usize> = operands.iter().map(|operand| operand.units).collect();
+    let coded = zero.is_some();
+    let kind = if coded {
+        EntryKind::SingleCoded
+    } else {
+        EntryKind::SingleBf16
+    };
+    let split = split(&entries, coded, &units, columns)?;
+    let function = &entries
+        .functions
+        .get(&(kind, split))
+        .ok_or_else(|| Error::invariant("dense GEMV entry missing from its module"))?
+        .function;
+    let grid =
+        u32::try_from(blocks(&units, split)).map_err(|_| Error::invalid("dense GEMV grid"))?;
+    let arguments = build_single_arguments(input, columns, zero, segments, &operands)?;
+    retain_segments(recording, segments);
+    record_3d(
+        recording,
+        function,
+        (grid, 1, 1),
+        cta_threads(split),
+        entries.pdl,
+        arguments,
+    )?;
+    Ok(true)
+}
+
+fn mma_split_k(
+    multiprocessors: usize,
+    n_tiles: usize,
+    total_n: usize,
+    rows: usize,
+    columns: usize,
+    scratch: Option<Buffer<'_, f32>>,
+) -> usize {
+    let Some(scratch) = scratch else {
+        return 1;
+    };
+    let target_ctas = multiprocessors * MIN_BLOCKS_PER_MULTIPROCESSOR;
+    if n_tiles >= target_ctas {
+        return 1;
+    }
+    let k_steps = columns / MMA_K_STEP;
+    for split_k in MMA_SPLIT_K_CANDIDATES {
+        let enough_k = k_steps >= split_k * MIN_MMA_SPLIT_STEPS;
+        let needs_split = n_tiles * (split_k / 2) < target_ctas;
+        let fits_scratch = split_k
+            .checked_mul(rows)
+            .and_then(|v| v.checked_mul(total_n))
+            .is_some_and(|needed| needed <= scratch.len());
+        if enough_k && needs_split && fits_scratch {
+            return split_k;
+        }
+    }
+    1
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Binds last-block split-K MMA launch over checked operands"
+)]
+fn record_mma_last_block(
+    entries: &Entries,
+    recording: &Recording<'_>,
+    rows: usize,
+    mma_grid: u32,
+    split_k: usize,
+    total_n: usize,
+    base_args: Vec<Argument>,
+    scratch: Buffer<'_, f32>,
+) -> Result<bool> {
+    let counters = scratch.slice(scratch.len() - MMA_LAST_BLOCK_COUNTERS..scratch.len())?;
+    let mma_fn = if rows <= ROWS_BUCKET_8 {
+        &entries.extra.mma_rows8_sk_lb
+    } else {
+        &entries.extra.mma_rows16_sk_lb
+    };
+    let mut mma_args = Vec::with_capacity(MMA_LAST_BLOCK_LEADING_ARGUMENTS + base_args.len());
+    mma_args.extend([
+        Argument::buffer(scratch),
+        Argument::buffer(counters),
+        Argument::I32(extent_i32(split_k)?),
+        Argument::I32(extent_i32(total_n)?),
+    ]);
+    mma_args.extend(base_args);
+    record_3d(
+        recording,
+        mma_fn,
+        (mma_grid, 1, 1),
+        THREADS,
+        entries.pdl,
+        mma_args,
+    )?;
+    Ok(true)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Binds split-K MMA launch and deterministic reduce launch over checked operands"
+)]
+fn record_mma_split_k(
+    entries: &Entries,
+    recording: &Recording<'_>,
+    rows: usize,
+    n_tiles: usize,
+    split_k: usize,
+    total_n: usize,
+    segments: &[DenseSegment<'_>],
+    units: &[usize],
+    base_args: Vec<Argument>,
+    scratch: Buffer<'_, f32>,
+) -> Result<bool> {
+    recording.retain(scratch);
+    let mma_grid = u32::try_from(
+        n_tiles
+            .checked_mul(split_k)
+            .ok_or_else(|| Error::invalid("dense MMA split grid overflow"))?,
+    )
+    .map_err(|_| Error::invalid("dense MMA split grid"))?;
+    let needed = split_k
+        .checked_mul(rows)
+        .and_then(|v| v.checked_mul(total_n))
+        .ok_or_else(|| Error::invalid("dense MMA split scratch overflow"))?;
+    if n_tiles <= MMA_LAST_BLOCK_COUNTERS
+        && needed
+            .checked_add(MMA_LAST_BLOCK_COUNTERS)
+            .is_some_and(|total| total <= scratch.len())
+    {
+        return record_mma_last_block(
+            entries, recording, rows, mma_grid, split_k, total_n, base_args, scratch,
+        );
+    }
+    let mma_fn = if rows <= ROWS_BUCKET_8 {
+        &entries.extra.mma_rows8_sk
+    } else {
+        &entries.extra.mma_rows16_sk
+    };
+    let mut mma_args = Vec::with_capacity(MMA_SPLIT_LEADING_ARGUMENTS + base_args.len());
+    mma_args.extend([
+        Argument::buffer(scratch),
+        Argument::I32(extent_i32(split_k)?),
+        Argument::I32(extent_i32(total_n)?),
+    ]);
+    mma_args.extend(base_args);
+    record_3d(
+        recording,
+        mma_fn,
+        (mma_grid, 1, 1),
+        THREADS,
+        entries.pdl,
+        mma_args,
+    )?;
+    let reduce_fn = &entries.extra.mma_reduce;
+    let mut reduce_args = Vec::with_capacity(
+        MMA_REDUCE_LEADING_ARGUMENTS + MMA_REDUCE_SEGMENT_ARGUMENTS * MAX_DENSE_SEGMENTS,
+    );
+    reduce_args.extend([
+        Argument::buffer(scratch),
+        Argument::I32(extent_i32(rows)?),
+        Argument::I32(extent_i32(split_k)?),
+        Argument::I32(extent_i32(total_n)?),
+        Argument::I32(extent_i32(segments.len())?),
+    ]);
+    reduce_args
+        .extend((0..MAX_DENSE_SEGMENTS).map(|s| {
+            Argument::Address(segments.get(s).map_or(0, |segment| segment.out.address()))
+        }));
+    for s in 0..MAX_DENSE_SEGMENTS {
+        reduce_args.push(Argument::I32(extent_i32(
+            units.get(s).copied().unwrap_or(0),
+        )?));
+    }
+    let reduce_grid = u32::try_from((rows * total_n).div_ceil(THREADS as usize))
+        .map_err(|_| Error::invalid("dense MMA reduce grid"))?;
+    record_3d(
+        recording,
+        reduce_fn,
+        (reduce_grid, 1, 1),
+        THREADS,
+        entries.pdl,
+        reduce_args,
+    )?;
+    Ok(true)
+}
+
+fn build_rows_base_args(
+    x: Buffer<'_, f32>,
+    rows: usize,
+    columns: usize,
+    segments: &[DenseSegment<'_>],
+    weights: &[Buffer<'_, Bf16>],
+    units: &[usize],
+) -> Result<Vec<Argument>> {
+    let mut base_args =
+        Vec::with_capacity(ROWS_LEADING_ARGUMENTS + ROWS_SEGMENT_ARGUMENTS * MAX_DENSE_SEGMENTS);
+    base_args.extend([
+        Argument::buffer(x),
+        Argument::I32(extent_i32(rows)?),
+        Argument::I32(extent_i32(columns)?),
+        Argument::I32(extent_i32(segments.len())?),
+    ]);
+    base_args.extend(
+        (0..MAX_DENSE_SEGMENTS)
+            .map(|s| Argument::Address(weights.get(s).map_or(0, |weight| weight.address()))),
+    );
+    base_args
+        .extend((0..MAX_DENSE_SEGMENTS).map(|s| {
+            Argument::Address(segments.get(s).map_or(0, |segment| segment.out.address()))
+        }));
+    for s in 0..MAX_DENSE_SEGMENTS {
+        base_args.push(Argument::I32(extent_i32(
+            units.get(s).copied().unwrap_or(0),
+        )?));
+    }
+    Ok(base_args)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Records MMA projection and optional Split-K reduction over checked segment operands"
+)]
+fn record_mma_rows(
+    entries: &Entries,
+    recording: &Recording<'_>,
+    rows: usize,
+    columns: usize,
+    x: Buffer<'_, f32>,
+    segments: &[DenseSegment<'_>],
+    weights: &[Buffer<'_, Bf16>],
+    units: &[usize],
+    scratch: Option<Buffer<'_, f32>>,
+) -> Result<bool> {
+    let n_tiles: usize = units.iter().map(|n| n.div_ceil(MMA_M)).sum();
+    let total_n: usize = units.iter().sum();
+    let split_k = mma_split_k(
+        entries.multiprocessors,
+        n_tiles,
+        total_n,
+        rows,
+        columns,
+        scratch,
+    );
+    let base_args = build_rows_base_args(x, rows, columns, segments, weights, units)?;
+    recording.retain(x);
+    for (segment, weight) in segments.iter().zip(weights) {
+        recording.retain(*weight);
+        recording.retain(segment.out);
+    }
+    if split_k == 1 {
+        let function = if rows <= ROWS_BUCKET_8 {
+            &entries.extra.mma_rows8
+        } else {
+            &entries.extra.mma_rows16
+        };
+        let grid = u32::try_from(n_tiles).map_err(|_| Error::invalid("dense MMA grid"))?;
+        record_3d(
+            recording,
+            function,
+            (grid, 1, 1),
+            THREADS,
+            entries.pdl,
+            base_args,
+        )?;
+        return Ok(true);
+    }
+    let Some(scratch) = scratch else {
+        return Err(Error::invariant("MMA split-K selected without scratch"));
+    };
+    record_mma_split_k(
+        entries, recording, rows, n_tiles, split_k, total_n, segments, units, base_args, scratch,
+    )
+}
+
+/// Record a multi-row BF16 projection (`2..=MAX_DENSE_SEGMENT_ROWS`) across up to [`MAX_DENSE_SEGMENTS`].
+/// # Errors
+/// Rejects invalid row counts, segment counts, non-BF16 segments, or mismatched extents.
+pub(super) fn project_rows(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    rows: usize,
+    x: Buffer<'_, f32>,
+    segments: &[DenseSegment<'_>],
+    scratch: Option<Buffer<'_, f32>>,
+) -> Result<bool> {
+    if !(2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows)
+        || segments.is_empty()
+        || segments.len() > MAX_DENSE_SEGMENTS
+    {
+        return Err(Error::invalid("multi-row dense GEMV extents"));
+    }
+    if !x.len().is_multiple_of(rows) {
+        return Err(Error::invalid("multi-row dense GEMV input"));
+    }
+    let columns = x.len() / rows;
+    if columns == 0 || !columns.is_multiple_of(VECTOR) {
+        return Err(Error::invalid("multi-row dense GEMV columns"));
+    }
+    let mut weights = Vec::with_capacity(segments.len());
+    let mut units = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let SegmentWeight::Bf16(weight) = segment.weight else {
+            return Err(Error::invalid("multi-row dense GEMV requires BF16 weights"));
+        };
+        if !segment.out.len().is_multiple_of(rows) {
+            return Err(Error::invalid("multi-row dense GEMV output"));
+        }
+        let outputs = segment.out.len() / rows;
+        if outputs == 0 || outputs.checked_mul(columns) != Some(weight.len()) {
+            return Err(Error::invalid("multi-row dense GEMV segment extents"));
+        }
+        extent_i32(outputs)?;
+        weights.push(weight);
+        units.push(outputs);
+    }
+    let aligned = x.address().is_multiple_of(VECTOR_BYTES)
+        && weights
+            .iter()
+            .all(|weight| weight.address().is_multiple_of(VECTOR_BYTES));
+    if !aligned {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    if columns.is_multiple_of(MMA_K_STEP) {
+        return record_mma_rows(
+            &entries, recording, rows, columns, x, segments, &weights, &units, scratch,
+        );
+    }
+    let kind = if rows <= ROWS_BUCKET_8 {
+        EntryKind::Rows8
+    } else {
+        EntryKind::Rows16
+    };
+    let split = split(&entries, false, &units, columns)?;
+    let function = &entries
+        .functions
+        .get(&(kind, split))
+        .ok_or_else(|| Error::invariant("multi-row dense GEMV entry missing from its module"))?
+        .function;
+    let grid =
+        u32::try_from(blocks(&units, split)).map_err(|_| Error::invalid("dense GEMV grid"))?;
+    let arguments = build_rows_base_args(x, rows, columns, segments, &weights, &units)?;
+    recording.retain(x);
+    for (segment, weight) in segments.iter().zip(weights) {
+        recording.retain(weight);
+        recording.retain(segment.out);
+    }
+    record_3d(
+        recording,
+        function,
+        (grid, 1, 1),
+        cta_threads(split),
+        entries.pdl,
+        arguments,
+    )?;
+    Ok(true)
+}
+
+/// Record fused hyper-connection `up` BF16 projection + `stream_gate_mean` for `1..=16` rows.
+/// # Errors
+/// Rejects invalid shapes or driver failures.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fused projection + gate binds output, low-rank input, weight, streams and geometry"
+)]
+pub(super) fn project_hc_up_gate(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    rows: usize,
+    out: Buffer<'_, f32>,
+    lo: Buffer<'_, f32>,
+    weight: Buffer<'_, Bf16>,
+    xn: Buffer<'_, f32>,
+    streams: usize,
+) -> Result<bool> {
+    if !(1..=MAX_DENSE_SEGMENT_ROWS).contains(&rows)
+        || streams == 0
+        || !out.len().is_multiple_of(rows)
+        || !lo.len().is_multiple_of(rows)
+    {
+        return Err(Error::invalid("fused hc up-gate extents"));
+    }
+    let hidden = out.len() / rows;
+    let columns = lo.len() / rows;
+    let expected_xn = rows
+        .checked_mul(streams)
+        .and_then(|v| v.checked_mul(hidden));
+    let expected_weight = streams
+        .checked_mul(hidden)
+        .and_then(|v| v.checked_mul(columns));
+    if hidden == 0
+        || columns == 0
+        || expected_xn != Some(xn.len())
+        || expected_weight != Some(weight.len())
+    {
+        return Err(Error::invalid("fused hc up-gate buffer lengths disagree"));
+    }
+    let required_div = if rows == 1 { VECTOR } else { MMA_K_STEP };
+    if !columns.is_multiple_of(required_div)
+        || !lo.address().is_multiple_of(VECTOR_BYTES)
+        || !weight.address().is_multiple_of(VECTOR_BYTES)
+    {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    recording.retain(out);
+    recording.retain(lo);
+    recording.retain(weight);
+    recording.retain(xn);
+    let (function, grid, arguments) = if rows == 1 {
+        let grid =
+            u32::try_from(hidden.div_ceil(WARPS)).map_err(|_| Error::invalid("hc up-gate grid"))?;
+        (
+            &entries.extra.hc_up_gate,
+            grid,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(lo),
+                Argument::buffer(weight),
+                Argument::buffer(xn),
+                Argument::I32(extent_i32(hidden)?),
+                Argument::I32(extent_i32(columns)?),
+                Argument::I32(extent_i32(streams)?),
+            ],
+        )
+    } else {
+        let function = if rows <= ROWS_BUCKET_8 {
+            &entries.extra.mma_hc_up_gate_rows8
+        } else {
+            &entries.extra.mma_hc_up_gate_rows16
+        };
+        let grid =
+            u32::try_from(hidden.div_ceil(MMA_M)).map_err(|_| Error::invalid("hc up-gate grid"))?;
+        (
+            function,
+            grid,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(lo),
+                Argument::buffer(weight),
+                Argument::buffer(xn),
+                Argument::I32(extent_i32(rows)?),
+                Argument::I32(extent_i32(hidden)?),
+                Argument::I32(extent_i32(columns)?),
+                Argument::I32(extent_i32(streams)?),
+            ],
+        )
+    };
+    record_3d(
+        recording,
+        function,
+        (grid, 1, 1),
+        THREADS,
+        entries.pdl,
+        arguments,
+    )?;
+    Ok(true)
+}
+
+fn validate_lm_head_index(index: LmHeadIndexBuffers<'_>) -> Result<bool> {
+    if index.vocab == 0 || index.columns == 0 {
+        return Err(Error::invalid("lm_head index dimensions must be non-zero"));
+    }
+    let elements = index
+        .vocab
+        .checked_mul(index.columns)
+        .ok_or_else(|| Error::invalid("lm_head index element count overflow"))?;
+    if index.codes.len() != elements
+        || index.weight.len() != elements
+        || index.scales.len() != index.vocab
+        || index.res_norm.len() != index.vocab
+    {
+        return Err(Error::invalid("lm_head index buffer lengths disagree"));
+    }
+    Ok(index.columns.is_multiple_of(LMHEAD_COLUMN_STEP)
+        && index.codes.address().is_multiple_of(VECTOR_BYTES)
+        && index.weight.address().is_multiple_of(VECTOR_BYTES))
+}
+
+fn lm_head_i32(value: usize) -> Result<i32> {
+    i32::try_from(value).map_err(|_| Error::invalid("lm_head extent exceeds i32"))
+}
+
+/// Record one-time load-time quantization of BF16 `lm_head` to offset-INT8 plus residual norms.
+/// # Errors
+/// Rejects invalid index dimensions or driver launch failures.
+pub(super) fn quantize_lm_head_int8(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    index: LmHeadIndexBuffers<'_>,
+) -> Result<bool> {
+    if !validate_lm_head_index(index)? {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    recording.retain(index.codes);
+    recording.retain(index.scales);
+    recording.retain(index.res_norm);
+    recording.retain(index.weight);
+    let grid = u32::try_from(index.vocab.div_ceil(WARPS))
+        .map_err(|_| Error::invalid("lm_head quantize grid"))?;
+    record_3d(
+        recording,
+        &entries.extra.lmhead_quantize_int8,
+        (grid, 1, 1),
+        THREADS,
+        false,
+        vec![
+            Argument::buffer(index.codes),
+            Argument::buffer(index.scales),
+            Argument::buffer(index.res_norm),
+            Argument::buffer(index.weight),
+            Argument::I32(lm_head_i32(index.vocab)?),
+            Argument::I32(lm_head_i32(index.columns)?),
+        ],
+    )?;
+    Ok(true)
+}
+
+fn record_exact_greedy_scan(
+    recording: &Recording<'_>,
+    entries: &Entries,
+    x: Buffer<'_, f32>,
+    rows: usize,
+    index: LmHeadIndexBuffers<'_>,
+    scratch: LmHeadExactScratch<'_>,
+) -> Result<()> {
+    let vocab_i32 = lm_head_i32(index.vocab)?;
+    let cols_i32 = lm_head_i32(index.columns)?;
+    let (function, grid) = if rows == 1 {
+        let grid = u32::try_from(index.vocab.div_ceil(WARPS))
+            .map_err(|_| Error::invalid("lm_head scan1 grid"))?;
+        (&entries.extra.lmhead_jmeans_int8_scan1, grid)
+    } else {
+        let grid = u32::try_from(index.vocab.div_ceil(MMA_M))
+            .map_err(|_| Error::invalid("lm_head scan8 grid"))?;
+        (&entries.extra.lmhead_jmeans_int8_scan8, grid)
+    };
+    let mut arguments = vec![
+        Argument::buffer(scratch.max_lb_bits),
+        Argument::buffer(scratch.surv_count),
+        Argument::buffer(scratch.surv_ids),
+        Argument::buffer(scratch.surv_ubs),
+        Argument::buffer(x),
+        Argument::buffer(scratch.x_stats),
+        Argument::buffer(index.codes),
+        Argument::buffer(index.scales),
+        Argument::buffer(index.res_norm),
+    ];
+    if rows > 1 {
+        arguments.push(Argument::I32(lm_head_i32(rows)?));
+    }
+    arguments.extend([Argument::I32(vocab_i32), Argument::I32(cols_i32)]);
+    record_3d(
+        recording,
+        function,
+        (grid, 1, 1),
+        THREADS,
+        entries.pdl,
+        arguments,
+    )
+}
+
+/// Record 100% exact BF16 greedy token selection using INT8 Cauchy-Schwarz pruning + BF16 verify.
+/// # Errors
+/// Rejects invalid index/scratch shapes or driver launch failures.
+pub(super) fn exact_greedy_lm_head(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    out_tokens: Buffer<'_, i32>,
+    x: Buffer<'_, f32>,
+    rows: usize,
+    index: LmHeadIndexBuffers<'_>,
+    scratch: LmHeadExactScratch<'_>,
+) -> Result<bool> {
+    if !(1..=LMHEAD_MAX_BATCH_ROWS).contains(&rows) || !validate_lm_head_index(index)? {
+        return Ok(false);
+    }
+    if x.len() != rows * index.columns
+        || out_tokens.len() != rows * 2
+        || scratch.x_stats.len() != rows * 2
+        || scratch.max_lb_bits.len() != rows
+        || scratch.surv_count.len() != rows
+        || scratch.surv_ids.len() != rows * LMHEAD_MAX_SURVIVORS
+        || scratch.surv_ubs.len() != rows * LMHEAD_MAX_SURVIVORS
+    {
+        return Err(Error::invalid(
+            "exact greedy lm_head buffer lengths disagree",
+        ));
+    }
+    if !x.address().is_multiple_of(VECTOR_BYTES) {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    recording.retain(out_tokens);
+    recording.retain(x);
+    recording.retain(index.codes);
+    recording.retain(index.scales);
+    recording.retain(index.res_norm);
+    recording.retain(index.weight);
+    recording.retain(scratch.x_stats);
+    recording.retain(scratch.max_lb_bits);
+    recording.retain(scratch.surv_count);
+    recording.retain(scratch.surv_ids);
+    recording.retain(scratch.surv_ubs);
+    let rows_u32 = u32::try_from(rows).map_err(|_| Error::invalid("lm_head rows"))?;
+    record_3d(
+        recording,
+        &entries.extra.lmhead_prepare_x,
+        (rows_u32, 1, 1),
+        THREADS,
+        entries.pdl,
+        vec![
+            Argument::buffer(scratch.x_stats),
+            Argument::buffer(scratch.max_lb_bits),
+            Argument::buffer(scratch.surv_count),
+            Argument::buffer(x),
+            Argument::I32(lm_head_i32(rows)?),
+            Argument::I32(lm_head_i32(index.columns)?),
+        ],
+    )?;
+    record_exact_greedy_scan(recording, &entries, x, rows, index, scratch)?;
+    record_3d(
+        recording,
+        &entries.extra.lmhead_jmeans_bf16_verify,
+        (rows_u32, 1, 1),
+        LMHEAD_VERIFY_THREADS,
+        entries.pdl,
+        vec![
+            Argument::buffer(out_tokens),
+            Argument::buffer(x),
+            Argument::buffer(scratch.x_stats),
+            Argument::buffer(scratch.max_lb_bits),
+            Argument::buffer(scratch.surv_count),
+            Argument::buffer(scratch.surv_ids),
+            Argument::buffer(scratch.surv_ubs),
+            Argument::buffer(index.weight),
+            Argument::I32(lm_head_i32(index.vocab)?),
+            Argument::I32(lm_head_i32(index.columns)?),
+        ],
+    )?;
+    Ok(true)
+}
+
+/// Record fused `DFlash2` INT8 `lm_head` + top-k candidate extraction directly into `unary`/`candidates`.
+/// # Errors
+/// Rejects invalid buffer extents or driver launch failures.
+pub(super) fn dflash_lm_head_topk(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    index: LmHeadIndexBuffers<'_>,
+    buffers: LmHeadTopKBuffers<'_>,
+) -> Result<bool> {
+    if !(1..=LMHEAD_MAX_BATCH_ROWS).contains(&buffers.rows)
+        || !(1..=LMHEAD_MAX_TOPK).contains(&buffers.top_k)
+        || !validate_lm_head_index(index)?
+    {
+        return Ok(false);
+    }
+    let blocks = LMHEAD_TOP_BLOCKS.min(index.vocab.div_ceil(MMA_M));
+    let partials = buffers.rows * blocks * buffers.top_k;
+    if buffers.x.len() != buffers.rows * index.columns
+        || buffers.x_stats.len() != buffers.rows * 2
+        || buffers.unary.len() != buffers.rows * buffers.top_k
+        || buffers.candidates.len() != buffers.rows * buffers.top_k
+        || buffers.partial_values.len() < partials
+        || buffers.partial_ids.len() < partials
+    {
+        return Err(Error::invalid(
+            "dflash lm_head top-k buffer lengths disagree",
+        ));
+    }
+    if !buffers.x.address().is_multiple_of(VECTOR_BYTES) {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    recording.retain(buffers.unary);
+    recording.retain(buffers.candidates);
+    recording.retain(buffers.x);
+    recording.retain(buffers.x_stats);
+    recording.retain(buffers.partial_values);
+    recording.retain(buffers.partial_ids);
+    recording.retain(index.codes);
+    recording.retain(index.scales);
+    let rows_u32 = u32::try_from(buffers.rows).map_err(|_| Error::invalid("dflash topk rows"))?;
+    let blocks_u32 = u32::try_from(blocks).map_err(|_| Error::invalid("dflash topk blocks"))?;
+    record_3d(
+        recording,
+        &entries.extra.lmhead_prepare_x,
+        (rows_u32, 1, 1),
+        THREADS,
+        entries.pdl,
+        vec![
+            Argument::buffer(buffers.x_stats),
+            Argument::Address(0),
+            Argument::Address(0),
+            Argument::buffer(buffers.x),
+            Argument::I32(lm_head_i32(buffers.rows)?),
+            Argument::I32(lm_head_i32(index.columns)?),
+        ],
+    )?;
+    record_3d(
+        recording,
+        &entries.extra.dflash_lmhead_topk_int8,
+        (blocks_u32, 1, 1),
+        THREADS,
+        entries.pdl,
+        vec![
+            Argument::buffer(buffers.partial_values),
+            Argument::buffer(buffers.partial_ids),
+            Argument::buffer(buffers.x),
+            Argument::buffer(buffers.x_stats),
+            Argument::buffer(index.codes),
+            Argument::buffer(index.scales),
+            Argument::I32(lm_head_i32(buffers.rows)?),
+            Argument::I32(lm_head_i32(index.vocab)?),
+            Argument::I32(lm_head_i32(index.columns)?),
+            Argument::I32(lm_head_i32(buffers.top_k)?),
+        ],
+    )?;
+    record_3d(
+        recording,
+        &entries.extra.dflash_top_finish,
+        (rows_u32, 1, 1),
+        LMHEAD_FINISH_THREADS,
+        entries.pdl,
+        vec![
+            Argument::buffer(buffers.unary),
+            Argument::buffer(buffers.candidates),
+            Argument::buffer(buffers.partial_values),
+            Argument::buffer(buffers.partial_ids),
+            Argument::I32(lm_head_i32(blocks * buffers.top_k)?),
+            Argument::I32(lm_head_i32(buffers.top_k)?),
+        ],
+    )?;
+    Ok(true)
+}

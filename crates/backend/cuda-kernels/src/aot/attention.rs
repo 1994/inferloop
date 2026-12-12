@@ -1,0 +1,858 @@
+//! Driver-only fatbin implementation of KV append, dense SDPA, paged decode, split-KV
+//! verification, and pooled speculative attention (`attention-ops.fatbin`).
+use super::core_module::{CoreEntries, ModuleCache, idx, load_cached, record_3d, u32_of};
+use super::runtime::Argument;
+use crate::contract::attention::{
+    AppendBuffers, Attention, DecodeBuffers, DecodePlan, DenseBuffers, DensePlan, GROUPED_ROWS,
+    KvBuffers, KvCache, LanesAppendPlan, LanesDecodePlan, Partials, PooledAppendBuffers,
+    PooledDecodeBuffers, PooledPlan, PrefillAppendPlan, PrefillDecodePlan, STACKED_LANE_ROWS,
+    STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBuffers,
+};
+use crate::contract::buffer::Buffer;
+use crate::contract::recording::Recording;
+use infer_core::{Error, Result};
+use std::sync::{Arc, OnceLock};
+
+const ATTENTION_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention-ops.fatbin"));
+const THREADS: u32 = 256;
+const WARP_THREADS: u32 = 32;
+const POOLED_BLOCK_SIZE: usize = 32;
+const META_STRIDE: usize = 4;
+const MAX_DIM: usize = 512;
+
+const FMT_F32: i32 = 0;
+const FMT_FP8: i32 = 1;
+const FMT_F16: i32 = 2;
+const FMT_BF16: i32 = 3;
+
+const ENTRIES: [&str; 11] = [
+    "attn_append",
+    "attn_append_prefill",
+    "attn_append_lanes",
+    "attn_dense",
+    "attn_decode_paged",
+    "attn_split_partial",
+    "attn_split_merge",
+    "attn_pack_control",
+    "attn_append_pooled",
+    "attn_pooled_partial",
+    "attn_pooled_merge",
+];
+
+fn attention_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
+    static LOADED: ModuleCache = OnceLock::new();
+    load_cached(
+        &LOADED,
+        ordinal,
+        "attention-ops",
+        ATTENTION_FATBIN,
+        &ENTRIES,
+    )
+}
+
+/// Preload `attention-ops` fatbin entries on `ordinal` outside stream capture.
+pub(super) fn preload(ordinal: usize) {
+    let _ = attention_entries(ordinal);
+}
+
+fn retain_kv(
+    recording: &Recording<'_>,
+    cache: KvCache<'_>,
+) -> Result<(Argument, Argument, i32, usize)> {
+    let capacity = cache
+        .rows()
+        .ok_or_else(|| Error::invalid("attention kv cache geometry invalid"))?;
+    let (keys_arg, values_arg, fmt) = match cache.buffers {
+        KvBuffers::F32 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+            (Argument::buffer(keys), Argument::buffer(values), FMT_F32)
+        }
+        KvBuffers::Fp8 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+            (Argument::buffer(keys), Argument::buffer(values), FMT_FP8)
+        }
+        KvBuffers::F16 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+            (Argument::buffer(keys), Argument::buffer(values), FMT_F16)
+        }
+        KvBuffers::Bf16 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+            (Argument::buffer(keys), Argument::buffer(values), FMT_BF16)
+        }
+    };
+    Ok((keys_arg, values_arg, fmt, capacity))
+}
+
+fn validate_decode_plan(decode: DecodePlan) -> Result<(usize, usize, usize, usize)> {
+    if decode.heads == 0
+        || decode.kv_heads == 0
+        || !decode.heads.is_multiple_of(decode.kv_heads)
+        || decode.dim == 0
+        || decode.dim > MAX_DIM
+        || decode.block == 0
+    {
+        return Err(Error::invalid("attention decode plan invalid"));
+    }
+    Ok((decode.heads, decode.kv_heads, decode.dim, decode.block))
+}
+
+/// Attention kernels backed by `attention-ops.fatbin`.
+pub struct FatbinAttention {
+    ordinal: usize,
+}
+
+impl FatbinAttention {
+    /// Build the attention launcher for `ordinal`.
+    #[must_use]
+    pub const fn new(ordinal: usize) -> Self {
+        Self { ordinal }
+    }
+
+    fn record_dense_inner(
+        &self,
+        recording: &Recording<'_>,
+        plan: DensePlan,
+        buffers: DenseBuffers<'_>,
+    ) -> Result<()> {
+        if plan.head_width == 0
+            || plan.head_width > MAX_DIM
+            || plan.value_width == 0
+            || plan.value_width > MAX_DIM
+            || plan.group == 0
+            || plan.query_rows == 0
+            || plan.key_rows == 0
+            || !buffers
+                .query
+                .len()
+                .is_multiple_of(plan.query_rows * plan.head_width)
+            || buffers.query.is_empty()
+        {
+            return Err(Error::invalid("dense attention geometry invalid"));
+        }
+        let heads = buffers.query.len() / (plan.query_rows * plan.head_width);
+        if !heads.is_multiple_of(plan.group) {
+            return Err(Error::invalid("dense attention heads must divide by group"));
+        }
+        let kv_heads = heads / plan.group;
+        let _ = buffers
+            .out
+            .require("dense output", plan.query_rows * heads * plan.value_width)?;
+        let _ = buffers
+            .key
+            .require("dense key", plan.key_rows * kv_heads * plan.head_width)?;
+        let _ = buffers
+            .value
+            .require("dense value", plan.key_rows * kv_heads * plan.value_width)?;
+        for buf in [buffers.out, buffers.query, buffers.key, buffers.value] {
+            recording.retain(buf);
+        }
+        let entries = attention_entries(self.ordinal)?;
+        let function = entries.function("attn_dense")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(plan.query_rows)?, u32_of(heads)?, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.out),
+                Argument::buffer(buffers.query),
+                Argument::buffer(buffers.key),
+                Argument::buffer(buffers.value),
+                Argument::I32(idx(plan.query_rows)?),
+                Argument::I32(idx(plan.key_rows)?),
+                Argument::I32(idx(heads)?),
+                Argument::I32(idx(kv_heads)?),
+                Argument::I32(idx(plan.head_width)?),
+                Argument::I32(idx(plan.value_width)?),
+                Argument::I32(plan.tokens),
+                Argument::I32(plan.queries),
+                Argument::F32(plan.scale),
+                Argument::I32(plan.frame_tokens),
+                Argument::I32(plan.query_start),
+                Argument::I32(plan.left),
+                Argument::I32(plan.right),
+                Argument::I32(plan.mask),
+            ],
+        )
+    }
+
+    fn record_paged_decode(
+        &self,
+        recording: &Recording<'_>,
+        decode: DecodePlan,
+        lanes: usize,
+        prefill_mode: bool,
+        buffers: DecodeBuffers<'_>,
+    ) -> Result<()> {
+        let (heads, kv_heads, dim, block) = validate_decode_plan(decode)?;
+        if lanes == 0 || buffers.cache.groups != kv_heads || buffers.cache.dim != dim {
+            return Err(Error::invalid("paged decode cache mismatch"));
+        }
+        let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
+        let expected_qo = lanes * heads * dim;
+        let _ = buffers.output.require("decode output", expected_qo)?;
+        let _ = buffers.query.require("decode query", expected_qo)?;
+        recording.retain(buffers.output);
+        recording.retain(buffers.query);
+        recording.retain(buffers.metadata);
+        recording.retain(buffers.table);
+
+        let entries = attention_entries(self.ordinal)?;
+        let function = entries.function("attn_decode_paged")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(lanes)?, u32_of(heads)?, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.output),
+                Argument::buffer(buffers.query),
+                keys_arg,
+                values_arg,
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(heads)?),
+                Argument::I32(idx(kv_heads)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(idx(dim)?),
+                Argument::I32(decode.window),
+                Argument::F32(buffers.cache.scales[0]),
+                Argument::F32(buffers.cache.scales[1]),
+                Argument::I32(idx(block)?),
+                Argument::I32(i32::from(prefill_mode)),
+                Argument::I32(fmt),
+            ],
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Forwards split-KV partial parameters shared by split, verify, and lanes decode"
+    )]
+    fn record_split_partial_and_merge(
+        &self,
+        recording: &Recording<'_>,
+        decode: DecodePlan,
+        partials: Partials<'_>,
+        buffers: DecodeBuffers<'_>,
+        parts: usize,
+        lanes: usize,
+        row_stride: usize,
+        row_offset: usize,
+        per_lane: bool,
+        table_rows: usize,
+        table_group: usize,
+    ) -> Result<()> {
+        let (heads, kv_heads, dim, block) = validate_decode_plan(decode)?;
+        if parts == 0
+            || lanes == 0
+            || table_rows == 0
+            || table_group == 0
+            || !lanes.is_multiple_of(table_group)
+            || lanes / table_group > table_rows
+            || !buffers.table.len().is_multiple_of(table_rows)
+            || buffers.cache.dim != dim
+            || buffers.cache.groups != kv_heads * if per_lane { lanes } else { 1 }
+        {
+            return Err(Error::invalid("split decode geometry invalid"));
+        }
+        let table_cols = buffers.table.len() / table_rows;
+        let blocks = if row_stride <= 1 {
+            heads * parts
+        } else {
+            lanes * kv_heads * parts * row_stride
+        };
+        let _ = partials
+            .numerator
+            .require("split numerator", blocks * dim)?;
+        let _ = partials.maxima.require("split maxima", blocks)?;
+        let _ = partials.sums.require("split sums", blocks)?;
+        let _ = buffers
+            .output
+            .require("split output", lanes * heads * dim)?;
+        let _ = buffers.query.require("split query", lanes * heads * dim)?;
+        let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
+        for buf in [
+            partials.numerator,
+            partials.maxima,
+            partials.sums,
+            buffers.output,
+            buffers.query,
+        ] {
+            recording.retain(buf);
+        }
+        recording.retain(buffers.metadata);
+        recording.retain(buffers.table);
+
+        let entries = attention_entries(self.ordinal)?;
+        let partial_fn = entries.function("attn_split_partial")?;
+        record_3d(
+            recording,
+            partial_fn,
+            (u32_of(lanes * heads)?, u32_of(parts)?, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                Argument::buffer(partials.numerator),
+                Argument::buffer(partials.maxima),
+                Argument::buffer(partials.sums),
+                Argument::buffer(buffers.query),
+                keys_arg,
+                values_arg,
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(heads)?),
+                Argument::I32(idx(kv_heads)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(idx(dim)?),
+                Argument::I32(decode.window),
+                Argument::F32(buffers.cache.scales[0]),
+                Argument::F32(buffers.cache.scales[1]),
+                Argument::I32(idx(block)?),
+                Argument::I32(idx(parts)?),
+                Argument::I32(idx(row_stride)?),
+                Argument::I32(idx(row_offset)?),
+                Argument::I32(i32::from(per_lane)),
+                Argument::I32(idx(table_cols)?),
+                Argument::I32(idx(table_group)?),
+                Argument::I32(idx(META_STRIDE)?),
+                Argument::I32(fmt),
+            ],
+        )?;
+
+        Self::record_split_merge(
+            recording,
+            &entries,
+            partials,
+            buffers.output,
+            lanes * heads,
+            heads / kv_heads,
+            parts,
+            dim,
+            row_stride,
+            row_offset,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Forwards split-KV merge parameters matching the split partial launch"
+    )]
+    fn record_split_merge(
+        recording: &Recording<'_>,
+        entries: &CoreEntries,
+        partials: Partials<'_>,
+        output: Buffer<'_, f32>,
+        total_heads: usize,
+        group: usize,
+        parts: usize,
+        dim: usize,
+        row_stride: usize,
+        row_offset: usize,
+    ) -> Result<()> {
+        let merge_fn = entries.function("attn_split_merge")?;
+        record_3d(
+            recording,
+            merge_fn,
+            (u32_of(total_heads)?, 1, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                Argument::buffer(output),
+                Argument::buffer(partials.numerator),
+                Argument::buffer(partials.maxima),
+                Argument::buffer(partials.sums),
+                Argument::I32(idx(total_heads)?),
+                Argument::I32(idx(group)?),
+                Argument::I32(idx(parts)?),
+                Argument::I32(idx(dim)?),
+                Argument::I32(idx(row_stride)?),
+                Argument::I32(idx(row_offset)?),
+            ],
+        )
+    }
+}
+
+impl Attention for FatbinAttention {
+    fn append(&self, recording: &Recording<'_>, buffers: AppendBuffers<'_>) -> Result<()> {
+        let kv_heads = buffers.cache.groups;
+        let dim = buffers.cache.dim;
+        if kv_heads == 0 || dim == 0 {
+            return Err(Error::invalid("append kv geometry invalid"));
+        }
+        let _ = buffers.keys.require("append keys", kv_heads * dim)?;
+        let _ = buffers.values.require("append values", kv_heads * dim)?;
+        let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
+        let block = capacity.clamp(1, POOLED_BLOCK_SIZE);
+        recording.retain(buffers.keys);
+        recording.retain(buffers.values);
+        recording.retain(buffers.metadata);
+        recording.retain(buffers.table);
+        let entries = attention_entries(self.ordinal)?;
+        let function = entries.function("attn_append")?;
+        let blocks = u32_of((kv_heads * dim).div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                keys_arg,
+                values_arg,
+                Argument::buffer(buffers.keys),
+                Argument::buffer(buffers.values),
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(kv_heads)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(idx(dim)?),
+                Argument::F32(buffers.cache.scales[0]),
+                Argument::F32(buffers.cache.scales[1]),
+                Argument::I32(idx(block)?),
+                Argument::I32(fmt),
+            ],
+        )
+    }
+
+    fn append_prefill(
+        &self,
+        recording: &Recording<'_>,
+        plan: PrefillAppendPlan,
+        buffers: AppendBuffers<'_>,
+    ) -> Result<()> {
+        let kv_heads = buffers.cache.groups;
+        let dim = buffers.cache.dim;
+        if plan.lanes == 0 || plan.block == 0 || kv_heads == 0 || dim == 0 {
+            return Err(Error::invalid("append prefill plan invalid"));
+        }
+        let _ = buffers
+            .keys
+            .require("append prefill keys", plan.lanes * kv_heads * dim)?;
+        let _ = buffers
+            .values
+            .require("append prefill values", plan.lanes * kv_heads * dim)?;
+        let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
+        recording.retain(buffers.keys);
+        recording.retain(buffers.values);
+        recording.retain(buffers.metadata);
+        recording.retain(buffers.table);
+        let entries = attention_entries(self.ordinal)?;
+        let function = entries.function("attn_append_prefill")?;
+        let blocks = u32_of((plan.lanes * kv_heads * dim).div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                keys_arg,
+                values_arg,
+                Argument::buffer(buffers.keys),
+                Argument::buffer(buffers.values),
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(plan.lanes)?),
+                Argument::I32(idx(kv_heads)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(idx(dim)?),
+                Argument::F32(buffers.cache.scales[0]),
+                Argument::F32(buffers.cache.scales[1]),
+                Argument::I32(idx(plan.block)?),
+                Argument::I32(fmt),
+            ],
+        )
+    }
+
+    fn append_lanes(
+        &self,
+        recording: &Recording<'_>,
+        plan: LanesAppendPlan,
+        buffers: AppendBuffers<'_>,
+    ) -> Result<()> {
+        let dim = buffers.cache.dim;
+        if plan.kv_heads == 0
+            || plan.lanes == 0
+            || plan.table_rows == 0
+            || plan.table_group == 0
+            || dim == 0
+            || !plan.lanes.is_multiple_of(plan.table_group)
+            || plan.lanes / plan.table_group > plan.table_rows
+            || !buffers.table.len().is_multiple_of(plan.table_rows)
+            || buffers.cache.groups != plan.kv_heads * if plan.per_lane { plan.lanes } else { 1 }
+        {
+            return Err(Error::invalid("append lanes plan invalid"));
+        }
+        let table_cols = buffers.table.len() / plan.table_rows;
+        let _ = buffers
+            .keys
+            .require("append lanes keys", plan.lanes * plan.kv_heads * dim)?;
+        let _ = buffers
+            .values
+            .require("append lanes values", plan.lanes * plan.kv_heads * dim)?;
+        let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
+        let block = capacity.clamp(1, POOLED_BLOCK_SIZE);
+        recording.retain(buffers.keys);
+        recording.retain(buffers.values);
+        recording.retain(buffers.metadata);
+        recording.retain(buffers.table);
+        let entries = attention_entries(self.ordinal)?;
+        let function = entries.function("attn_append_lanes")?;
+        let blocks = u32_of((plan.lanes * plan.kv_heads * dim).div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                keys_arg,
+                values_arg,
+                Argument::buffer(buffers.keys),
+                Argument::buffer(buffers.values),
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(plan.lanes)?),
+                Argument::I32(idx(plan.kv_heads)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(idx(dim)?),
+                Argument::F32(buffers.cache.scales[0]),
+                Argument::F32(buffers.cache.scales[1]),
+                Argument::I32(idx(block)?),
+                Argument::I32(i32::from(plan.per_lane)),
+                Argument::I32(idx(table_cols)?),
+                Argument::I32(idx(plan.table_group)?),
+                Argument::I32(fmt),
+            ],
+        )
+    }
+
+    fn dense(
+        &self,
+        recording: &Recording<'_>,
+        plan: DensePlan,
+        buffers: DenseBuffers<'_>,
+    ) -> Result<()> {
+        self.record_dense_inner(recording, plan, buffers)
+    }
+
+    fn dense_decode(
+        &self,
+        recording: &Recording<'_>,
+        plan: DensePlan,
+        buffers: DenseBuffers<'_>,
+    ) -> Result<()> {
+        self.record_dense_inner(recording, plan, buffers)
+    }
+
+    fn decode(
+        &self,
+        recording: &Recording<'_>,
+        plan: DecodePlan,
+        buffers: DecodeBuffers<'_>,
+    ) -> Result<()> {
+        self.record_paged_decode(recording, plan, 1, false, buffers)
+    }
+
+    fn decode_prefill(
+        &self,
+        recording: &Recording<'_>,
+        plan: PrefillDecodePlan,
+        buffers: DecodeBuffers<'_>,
+    ) -> Result<()> {
+        self.record_paged_decode(recording, plan.decode, plan.lanes, true, buffers)
+    }
+
+    fn decode_prefill_tiled(
+        &self,
+        recording: &Recording<'_>,
+        plan: PrefillDecodePlan,
+        _query_tile: usize,
+        buffers: DecodeBuffers<'_>,
+    ) -> Result<()> {
+        self.record_paged_decode(recording, plan.decode, plan.lanes, true, buffers)
+    }
+
+    fn decode_split(
+        &self,
+        recording: &Recording<'_>,
+        plan: SplitDecodePlan,
+        partials: Partials<'_>,
+        buffers: DecodeBuffers<'_>,
+    ) -> Result<()> {
+        let row_stride = plan.groups.map_or(1, |_| GROUPED_ROWS);
+        self.record_split_partial_and_merge(
+            recording,
+            plan.decode,
+            partials,
+            buffers,
+            plan.parts,
+            1,
+            row_stride,
+            0,
+            false,
+            1,
+            1,
+        )
+    }
+
+    fn decode_verify(
+        &self,
+        recording: &Recording<'_>,
+        plan: SplitDecodePlan,
+        partials: Partials<'_>,
+        buffers: VerifyDecodeBuffers<'_>,
+    ) -> Result<()> {
+        let _ = plan
+            .groups
+            .ok_or_else(|| Error::invalid("grouped verification requires group count"))?;
+        for lane in 0..VERIFY_LANES {
+            self.record_split_partial_and_merge(
+                recording,
+                plan.decode,
+                partials,
+                DecodeBuffers {
+                    output: buffers.outputs[lane],
+                    query: buffers.queries[lane],
+                    cache: buffers.cache,
+                    metadata: buffers.metadata[lane],
+                    table: buffers.table,
+                },
+                plan.parts,
+                1,
+                STACKED_ROWS,
+                lane * STACKED_LANE_ROWS,
+                false,
+                1,
+                1,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn decode_lanes(
+        &self,
+        recording: &Recording<'_>,
+        plan: LanesDecodePlan,
+        partials: Partials<'_>,
+        buffers: DecodeBuffers<'_>,
+    ) -> Result<()> {
+        self.record_split_partial_and_merge(
+            recording,
+            plan.decode,
+            partials,
+            buffers,
+            plan.parts,
+            plan.lanes,
+            GROUPED_ROWS,
+            0,
+            plan.per_lane,
+            plan.table_rows,
+            plan.table_group,
+        )
+    }
+
+    fn append_pooled(
+        &self,
+        recording: &Recording<'_>,
+        plan: PooledPlan,
+        buffers: PooledAppendBuffers<'_>,
+    ) -> Result<()> {
+        if plan.dim == 0
+            || plan.kv_heads == 0
+            || plan.columns == 0
+            || plan.batch == 0
+            || !buffers.control.len().is_multiple_of(plan.columns)
+            || !buffers.keys.len().is_multiple_of(plan.kv_heads * plan.dim)
+        {
+            return Err(Error::invalid("pooled append plan invalid"));
+        }
+        let lanes = plan.batch * VERIFY_LANES;
+        let first_lane = plan.first * VERIFY_LANES;
+        let control_rows = buffers.control.len() / plan.columns;
+        let physical = buffers.keys.len() / (plan.kv_heads * plan.dim);
+        let meta_frag = buffers
+            .metadata
+            .slice(first_lane * plan.fields..(first_lane + lanes) * plan.fields)?;
+        let row_range =
+            first_lane * plan.kv_heads * plan.dim..(first_lane + lanes) * plan.kv_heads * plan.dim;
+        let key_rows = buffers.key_rows.slice(row_range.clone())?;
+        let value_rows = buffers.value_rows.slice(row_range)?;
+        let _ = buffers
+            .values
+            .require("pooled values", buffers.keys.len())?;
+
+        recording.retain(buffers.control);
+        for tbl in buffers.tables {
+            recording.retain(tbl);
+        }
+        recording.retain(buffers.header);
+        recording.retain(meta_frag);
+        recording.retain(buffers.keys);
+        recording.retain(buffers.values);
+        recording.retain(key_rows);
+        recording.retain(value_rows);
+
+        let entries = attention_entries(self.ordinal)?;
+        let pack_fn = entries.function("attn_pack_control")?;
+        record_3d(
+            recording,
+            pack_fn,
+            (u32_of(control_rows)?, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.control),
+                Argument::buffer(buffers.tables[0]),
+                Argument::buffer(buffers.tables[1]),
+                Argument::buffer(buffers.tables[2]),
+                Argument::buffer(buffers.tables[3]),
+                Argument::buffer(buffers.header),
+                Argument::buffer(meta_frag),
+                Argument::I32(idx(control_rows)?),
+                Argument::I32(idx(plan.columns)?),
+                Argument::I32(idx(buffers.tables[0].len())?),
+                Argument::I32(idx(buffers.tables[1].len())?),
+                Argument::I32(idx(buffers.tables[2].len())?),
+                Argument::I32(idx(buffers.tables[3].len())?),
+                Argument::I32(idx(buffers.header.len())?),
+                Argument::I32(idx(meta_frag.len())?),
+            ],
+        )?;
+
+        let append_fn = entries.function("attn_append_pooled")?;
+        let blocks = u32_of((lanes * plan.kv_heads * plan.dim).div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            append_fn,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.keys),
+                Argument::buffer(buffers.values),
+                Argument::buffer(key_rows),
+                Argument::buffer(value_rows),
+                Argument::buffer(buffers.control),
+                Argument::I32(idx(plan.columns)?),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(plan.kv_heads)?),
+                Argument::I32(idx(physical)?),
+                Argument::I32(idx(plan.dim)?),
+                Argument::I32(idx(plan.fields)?),
+            ],
+        )
+    }
+
+    fn decode_pooled(
+        &self,
+        recording: &Recording<'_>,
+        plan: PooledPlan,
+        buffers: PooledDecodeBuffers<'_>,
+    ) -> Result<()> {
+        if plan.dim == 0
+            || plan.dim > MAX_DIM
+            || plan.heads == 0
+            || plan.kv_heads == 0
+            || !plan.heads.is_multiple_of(plan.kv_heads)
+            || plan.parts == 0
+            || plan.columns == 0
+            || plan.batch == 0
+            || !buffers.keys.len().is_multiple_of(plan.kv_heads * plan.dim)
+        {
+            return Err(Error::invalid("pooled decode plan invalid"));
+        }
+        let physical = buffers.keys.len() / (plan.kv_heads * plan.dim);
+        let lanes = plan.batch * VERIFY_LANES;
+        let first_row = plan.first * VERIFY_LANES * plan.heads * plan.dim;
+        let queries = buffers
+            .queries
+            .slice(first_row..first_row + lanes * plan.heads * plan.dim)?;
+        let partial_blocks = plan.full_batch * plan.kv_heads * plan.parts * STACKED_ROWS;
+        let _ = buffers
+            .partials
+            .numerator
+            .require("pooled numerator", partial_blocks * plan.dim)?;
+        let _ = buffers
+            .partials
+            .maxima
+            .require("pooled maxima", partial_blocks)?;
+        let _ = buffers
+            .partials
+            .sums
+            .require("pooled sums", partial_blocks)?;
+        let _ = buffers
+            .values
+            .require("pooled values", buffers.keys.len())?;
+
+        for buf in [
+            buffers.partials.numerator,
+            buffers.partials.maxima,
+            buffers.partials.sums,
+            buffers.output,
+            queries,
+        ] {
+            recording.retain(buf);
+        }
+        recording.retain(buffers.keys);
+        recording.retain(buffers.values);
+        recording.retain(buffers.control);
+
+        let entries = attention_entries(self.ordinal)?;
+        let partial_fn = entries.function("attn_pooled_partial")?;
+        record_3d(
+            recording,
+            partial_fn,
+            (u32_of(lanes * plan.heads)?, u32_of(plan.parts)?, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.partials.numerator),
+                Argument::buffer(buffers.partials.maxima),
+                Argument::buffer(buffers.partials.sums),
+                Argument::buffer(queries),
+                Argument::buffer(buffers.keys),
+                Argument::buffer(buffers.values),
+                Argument::buffer(buffers.control),
+                Argument::I32(idx(plan.columns)?),
+                Argument::I32(idx(plan.batch)?),
+                Argument::I32(idx(plan.heads)?),
+                Argument::I32(idx(plan.kv_heads)?),
+                Argument::I32(idx(physical)?),
+                Argument::I32(idx(plan.dim)?),
+                Argument::I32(idx(plan.parts)?),
+                Argument::I32(idx(plan.fields)?),
+            ],
+        )?;
+
+        let merge_fn = entries.function("attn_pooled_merge")?;
+        record_3d(
+            recording,
+            merge_fn,
+            (u32_of(lanes * plan.heads)?, 1, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.output),
+                Argument::buffer(buffers.partials.numerator),
+                Argument::buffer(buffers.partials.maxima),
+                Argument::buffer(buffers.partials.sums),
+                Argument::I32(idx(plan.first)?),
+                Argument::I32(idx(plan.batch)?),
+                Argument::I32(idx(plan.heads)?),
+                Argument::I32(idx(plan.kv_heads)?),
+                Argument::I32(idx(plan.parts)?),
+                Argument::I32(idx(plan.dim)?),
+            ],
+        )
+    }
+}

@@ -39,6 +39,7 @@ pub struct KernelLaunch {
     shared_mem_bytes: u32,
     arguments: Vec<Argument>,
     blobs: Vec<Vec<u64>>,
+    dependent: bool,
 }
 
 impl KernelLaunch {
@@ -69,6 +70,7 @@ impl KernelLaunch {
             shared_mem_bytes: 0,
             arguments,
             blobs: Vec::new(),
+            dependent: false,
         }
     }
 
@@ -109,6 +111,21 @@ impl KernelLaunch {
         self
     }
 
+    /// Request programmatic dependent launch serialization on `SM_90+`.
+    ///
+    /// # Safety
+    /// As for [`Self::new`]; the kernel must execute `griddepcontrol.wait` before reading dependent
+    /// predecessor outputs.
+    #[expect(
+        unsafe_code,
+        reason = "Overlapping a grid with its predecessor is sound only for kernels that wait first"
+    )]
+    #[must_use]
+    pub const unsafe fn dependent(mut self) -> Self {
+        self.dependent = true;
+        self
+    }
+
     /// What a graph recording this launch must hold: the module behind its function.
     #[must_use]
     pub fn owner(&self) -> Owner {
@@ -131,6 +148,7 @@ impl KernelLaunch {
             shared_mem_bytes,
             mut arguments,
             mut blobs,
+            dependent,
         } = self;
         if stream as usize != expected_stream {
             return Err(Error::invalid("kernel launch stream mismatch"));
@@ -149,11 +167,12 @@ impl KernelLaunch {
         // `new` / `with_struct_argument`'s contracts cover their types and addresses; the stream
         // is the one `new` was given, which its caller took from a live device.
         unsafe {
-            function.launch_on_with_shared_memory(
+            function.launch_on_with_options(
                 stream.cast(),
                 grid,
                 threads,
                 shared_mem_bytes,
+                dependent,
                 &mut parameters,
             )
         }

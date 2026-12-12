@@ -1,0 +1,1762 @@
+//! Driver-only multi-arch fatbin implementation of [`Projection`] and eager `aot::ops` helpers.
+use super::super::core_module::{
+    ModuleCache, idx, launch_direct_on_stream, load_cached, record_3d, record_kernel, u32_of,
+};
+use super::super::driver::Function;
+use super::super::runtime::{
+    Allocation, Argument, DType, Device, Graph, bf16, f4e2m1fnx2, f8e4m3fn, f16,
+};
+use super::{dense_gemv, grouped_int_dot};
+use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8};
+use crate::contract::grouped_int::{
+    CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight,
+};
+use crate::contract::kernels::{
+    DenseSegment, LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers, Projection,
+    SegmentInput, WeightRef,
+};
+use crate::contract::plan::{
+    DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, Fp4QuantPlan, Fp4ScalePlan,
+    Fp8QuantKind, Fp8QuantPlan, GemmPlan, LastRowsKind, LastRowsPlan, LinearRowsPlan,
+    NARROW_GRANULE, PoolGemvPlan, PromptPlan, RowsPlan, SplitGemmPlan, THREE_ROWS,
+};
+use crate::contract::recording::Recording;
+use crate::contract::{MatvecGeometry, ProbeGeometry};
+use infer_core::{Error, Result};
+use infer_ir::CodeOffset;
+use std::any::{TypeId, type_name};
+use std::sync::{Arc, OnceLock};
+
+const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
+
+const ENTRIES: [&str; 26] = [
+    "proj_pack_row",
+    "proj_unpack_row",
+    "proj_pack_three",
+    "proj_unpack_three",
+    "proj_narrow_bf16",
+    "proj_channel_scale",
+    "proj_swizzle_fp4_scales",
+    "proj_embedding",
+    "proj_embedding_batch",
+    "proj_last_rows",
+    "proj_probe_input",
+    "proj_update_metadata",
+    "proj_update_rotary",
+    "proj_quantize_fp4",
+    "proj_quantize_swiglu",
+    "proj_quantize_fp8_row",
+    "proj_quantize_fp8_block",
+    "proj_dense_bf16",
+    "proj_dense_f32",
+    "proj_dense_f16",
+    "proj_fp8_w8a32",
+    "proj_gemm_fp8",
+    "proj_nvfp4_w4a32",
+    "proj_gemm_fp4",
+    "proj_gemm_swiglu_fp4",
+    "proj_grouped_int",
+];
+
+const THREADS_1D: u32 = 256;
+const WARPS_PER_BLOCK: usize = 8;
+const TILE_DIM: usize = 16;
+const TILE_DIM_U32: u32 = 16;
+const FP4_GROUP: usize = 16;
+const PAIR_DIVISOR: usize = 2;
+const SWIZZLE_ROW_BLOCK: usize = 128;
+const SWIZZLE_GROUP_BLOCK: usize = 4;
+const SWIZZLE_BLOCK_BYTES: usize = SWIZZLE_ROW_BLOCK * SWIZZLE_GROUP_BLOCK;
+const EMBEDDING_META_MIN: usize = 4;
+const ROTARY_META_MIN: usize = 8;
+const LAST_ROW_COUNT_OFFSET: usize = 1;
+const LAST_ROW_META_STRIDE: usize = 4;
+const PACKING_NIBBLE: i32 = 0;
+const PACKING_HIGH: i32 = 1;
+const PACKING_BYTE: i32 = 2;
+const MIN_GROUPED_DOT_ROWS: usize = 2;
+const MAX_GROUPED_DOT_ROWS: usize = 8;
+const VECTOR_BYTES: u64 = 16;
+const ROTARY_AXES: usize = 3;
+const METADATA_FIELDS: usize = 4;
+
+fn proj_function(ordinal: usize, name: &'static str) -> Result<Arc<Function>> {
+    static LOADED: ModuleCache = OnceLock::new();
+    load_cached(&LOADED, ordinal, "projection-ops", FATBIN, &ENTRIES)?
+        .function(name)
+        .cloned()
+}
+
+/// Preload the projection fatbins for `ordinal`.
+/// # Errors
+/// Returns driver or module load failures.
+pub fn preload(ordinal: usize) -> Result<()> {
+    let _ = proj_function(ordinal, "proj_dense_bf16")?;
+    dense_gemv::preload(ordinal)?;
+    grouped_int_dot::preload(ordinal)?;
+    Ok(())
+}
+
+fn require_min<T>(buffer: Buffer<'_, T>, label: &str, min_len: usize) -> Result<()> {
+    if buffer.len() < min_len {
+        return Err(Error::invalid(format!(
+            "{label} requires at least {min_len} elements, got {}",
+            buffer.len()
+        )));
+    }
+    Ok(())
+}
+
+type LaunchGeometry = ((u32, u32, u32), (u32, u32, u32));
+
+fn gemm_grid(rows: usize, outputs: usize) -> Result<LaunchGeometry> {
+    if rows == 1 {
+        let blocks = u32_of(outputs.div_ceil(WARPS_PER_BLOCK))?;
+        Ok(((blocks, 1, 1), (THREADS_1D, 1, 1)))
+    } else {
+        let gx = u32_of(outputs.div_ceil(TILE_DIM))?;
+        let gy = u32_of(rows.div_ceil(TILE_DIM))?;
+        Ok(((gx, gy, 1), (TILE_DIM_U32, TILE_DIM_U32, 1)))
+    }
+}
+
+fn launch_record(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    name: &'static str,
+    grid: (u32, u32, u32),
+    threads: (u32, u32, u32),
+    args: Vec<Argument>,
+) -> Result<()> {
+    let func = proj_function(ordinal, name)?;
+    record_kernel(recording, &func, grid, threads, false, args)
+}
+
+fn launch_dense_bf16_matrix(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    (rows, outputs, columns): (usize, usize, usize),
+    out: Buffer<'_, f32>,
+    x: Buffer<'_, f32>,
+    w: Buffer<'_, Bf16>,
+) -> Result<()> {
+    let _ = out.require("dense output", rows * outputs)?;
+    let _ = x.require("dense input", rows * columns)?;
+    let _ = w.require("dense weight", outputs * columns)?;
+    if rows == 0 || outputs == 0 || columns == 0 {
+        return Err(Error::invalid(
+            "dense projection dimensions must be non-zero",
+        ));
+    }
+    recording.retain(out);
+    recording.retain(x);
+    recording.retain(w);
+    let (grid, threads) = gemm_grid(rows, outputs)?;
+    launch_record(
+        ordinal,
+        recording,
+        "proj_dense_bf16",
+        grid,
+        threads,
+        vec![
+            Argument::buffer(out),
+            Argument::buffer(x),
+            Argument::buffer(w),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(outputs)?),
+            Argument::I32(idx(columns)?),
+        ],
+    )
+}
+
+fn launch_fp8_w8a32(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    (rows, outputs, columns): (usize, usize, usize),
+    out: Buffer<'_, f32>,
+    x: Buffer<'_, f32>,
+    w: Buffer<'_, Fp8>,
+    scales: Buffer<'_, f32>,
+) -> Result<()> {
+    let _ = out.require("fp8 output", rows * outputs)?;
+    let _ = x.require("fp8 input", rows * columns)?;
+    let _ = w.require("fp8 weight", outputs * columns)?;
+    let _ = scales.require("fp8 scales", outputs)?;
+    if rows == 0 || outputs == 0 || columns == 0 {
+        return Err(Error::invalid("fp8 projection dimensions must be non-zero"));
+    }
+    recording.retain(out);
+    recording.retain(x);
+    recording.retain(w);
+    recording.retain(scales);
+    let (grid, threads) = gemm_grid(rows, outputs)?;
+    launch_record(
+        ordinal,
+        recording,
+        "proj_fp8_w8a32",
+        grid,
+        threads,
+        vec![
+            Argument::buffer(out),
+            Argument::buffer(x),
+            Argument::buffer(w),
+            Argument::buffer(scales),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(outputs)?),
+            Argument::I32(idx(columns)?),
+        ],
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Binds checked W4A32 projection operands and scaling parameters"
+)]
+fn launch_nvfp4_w4a32(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    (rows, outputs, columns, group): (usize, usize, usize, usize),
+    out: Buffer<'_, f32>,
+    x: Buffer<'_, f32>,
+    w: Buffer<'_, Fp4Pair>,
+    scales: Buffer<'_, Fp8>,
+    inverse_global: f32,
+) -> Result<()> {
+    if rows == 0 || outputs == 0 || columns == 0 || group == 0 || !columns.is_multiple_of(group) {
+        return Err(Error::invalid("nvfp4 projection geometry"));
+    }
+    let _ = out.require("nvfp4 output", rows * outputs)?;
+    let _ = x.require("nvfp4 input", rows * columns)?;
+    let _ = w.require("nvfp4 weight", outputs * (columns / PAIR_DIVISOR))?;
+    let _ = scales.require("nvfp4 scales", outputs * (columns / group))?;
+    recording.retain(out);
+    recording.retain(x);
+    recording.retain(w);
+    recording.retain(scales);
+    let (grid, threads) = gemm_grid(rows, outputs)?;
+    launch_record(
+        ordinal,
+        recording,
+        "proj_nvfp4_w4a32",
+        grid,
+        threads,
+        vec![
+            Argument::buffer(out),
+            Argument::buffer(x),
+            Argument::buffer(w),
+            Argument::buffer(scales),
+            Argument::F32(inverse_global),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(outputs)?),
+            Argument::I32(idx(columns)?),
+            Argument::I32(idx(group)?),
+        ],
+    )
+}
+
+fn launch_grouped_int_general(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    (rows, outputs, columns): (usize, usize, usize),
+    out: Buffer<'_, f32>,
+    x: Buffer<'_, f32>,
+    weight: GroupedIntWeight<'_>,
+) -> Result<()> {
+    if rows == 0 {
+        return Err(Error::unsupported("grouped-int projection over zero rows"));
+    }
+    grouped_int_dot::validate_grouped_int(&weight, outputs, columns, 1)?;
+    let _ = out.require("grouped-int output", rows * outputs)?;
+    let _ = x.require("grouped-int input", rows * columns)?;
+    let (codes, high) = grouped_int_dot::split_codes(&weight, outputs * columns)?;
+    let (packing, high_bits) = match CodePacking::of(weight.format) {
+        CodePacking::Nibble => (PACKING_NIBBLE, 0i32),
+        CodePacking::NibbleHigh { high_bits } => (PACKING_HIGH, idx(high_bits as usize)?),
+        CodePacking::Byte => (PACKING_BYTE, 0i32),
+    };
+    let (zero_point, has_bias) = match weight.format.offset() {
+        CodeOffset::Zero(z) => (i32::from(z), 0i32),
+        CodeOffset::Bias => (0i32, 1i32),
+    };
+    recording.retain(out);
+    recording.retain(x);
+    recording.retain(weight.codes);
+    recording.retain(weight.factors);
+    if let Some(biases) = weight.biases {
+        recording.retain(biases);
+    }
+    let (grid, threads) = gemm_grid(rows, outputs)?;
+    launch_record(
+        ordinal,
+        recording,
+        "proj_grouped_int",
+        grid,
+        threads,
+        vec![
+            Argument::buffer(out),
+            Argument::buffer(x),
+            Argument::buffer(codes),
+            Argument::Address(high.map_or(0, Buffer::address)),
+            Argument::buffer(weight.factors),
+            Argument::Address(weight.biases.map_or(0, Buffer::address)),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(outputs)?),
+            Argument::I32(idx(columns)?),
+            Argument::I32(packing),
+            Argument::I32(high_bits),
+            Argument::I32(idx(weight.format.group_values())?),
+            Argument::I32(zero_point),
+            Argument::I32(has_bias),
+        ],
+    )
+}
+
+fn launch_quantize_fp4(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    (rows, columns): (usize, usize),
+    codes: Buffer<'_, Fp4Pair>,
+    scales: Buffer<'_, Fp8>,
+    input: Buffer<'_, f32>,
+    scale: f32,
+) -> Result<()> {
+    if rows == 0 || columns == 0 || !columns.is_multiple_of(FP4_GROUP) {
+        return Err(Error::invalid("FP4 quantize dimensions"));
+    }
+    let _ = codes.require("FP4 codes", rows * (columns / PAIR_DIVISOR))?;
+    let _ = scales.require("FP4 scales", rows * (columns / FP4_GROUP))?;
+    let _ = input.require("FP4 input", rows * columns)?;
+    recording.retain(codes);
+    recording.retain(scales);
+    recording.retain(input);
+    let gx = u32_of(columns.div_ceil(THREADS_1D as usize))?;
+    let gy = u32_of(rows)?;
+    let func = proj_function(ordinal, "proj_quantize_fp4")?;
+    record_3d(
+        recording,
+        &func,
+        (gx, gy, 1),
+        THREADS_1D,
+        false,
+        vec![
+            Argument::buffer(codes),
+            Argument::buffer(scales),
+            Argument::buffer(input),
+            Argument::F32(scale),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(columns)?),
+        ],
+    )
+}
+
+/// Multi-architecture CUDA fatbin implementation of [`Projection`].
+pub struct FatbinProjection {
+    ordinal: usize,
+}
+
+impl FatbinProjection {
+    /// Construct a fatbin projection provider for `ordinal`.
+    #[must_use]
+    pub const fn new(ordinal: usize) -> Self {
+        Self { ordinal }
+    }
+}
+
+impl Projection for FatbinProjection {
+    fn rows(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RowsPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        weight: WeightRef<'_>,
+    ) -> Result<()> {
+        let RowsPlan {
+            rows,
+            outputs,
+            columns,
+            ..
+        } = *plan;
+        match weight {
+            WeightRef::Dense(w) => launch_dense_bf16_matrix(
+                self.ordinal,
+                recording,
+                (rows, outputs, columns),
+                out,
+                x,
+                w,
+            ),
+            WeightRef::Fp8 { weight, scales } => launch_fp8_w8a32(
+                self.ordinal,
+                recording,
+                (rows, outputs, columns),
+                out,
+                x,
+                weight,
+                scales,
+            ),
+            WeightRef::Fp4 {
+                weight,
+                scales,
+                inverse_global,
+            } => launch_nvfp4_w4a32(
+                self.ordinal,
+                recording,
+                (rows, outputs, columns, FP4_GROUP),
+                out,
+                x,
+                weight,
+                scales,
+                inverse_global,
+            ),
+            WeightRef::GroupedInt(w) => {
+                let aligned = outputs.is_multiple_of(GROUPED_INT_TILE_ROWS)
+                    && x.address().is_multiple_of(VECTOR_BYTES)
+                    && w.factors.address().is_multiple_of(VECTOR_BYTES)
+                    && w.biases
+                        .is_none_or(|b| b.address().is_multiple_of(VECTOR_BYTES));
+                if (MIN_GROUPED_DOT_ROWS..=MAX_GROUPED_DOT_ROWS).contains(&rows)
+                    && aligned
+                    && grouped_int_dot::available(self.ordinal, w.format, rows)?
+                {
+                    let shape = grouped_int_dot::RowsShape {
+                        rows,
+                        outputs,
+                        columns,
+                    };
+                    return grouped_int_dot::project(self.ordinal, recording, shape, out, x, w);
+                }
+                launch_grouped_int_general(
+                    self.ordinal,
+                    recording,
+                    (rows, outputs, columns),
+                    out,
+                    x,
+                    w,
+                )
+            }
+        }
+    }
+
+    fn row(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DownPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        weight: WeightRef<'_>,
+    ) -> Result<()> {
+        let columns = plan.columns;
+        let outputs = out.len();
+        match weight {
+            WeightRef::Dense(w) => {
+                launch_dense_bf16_matrix(self.ordinal, recording, (1, outputs, columns), out, x, w)
+            }
+            WeightRef::Fp8 { weight, scales } => launch_fp8_w8a32(
+                self.ordinal,
+                recording,
+                (1, outputs, columns),
+                out,
+                x,
+                weight,
+                scales,
+            ),
+            WeightRef::Fp4 {
+                weight,
+                scales,
+                inverse_global,
+            } => launch_nvfp4_w4a32(
+                self.ordinal,
+                recording,
+                (1, outputs, columns, FP4_GROUP),
+                out,
+                x,
+                weight,
+                scales,
+                inverse_global,
+            ),
+            WeightRef::GroupedInt(w) => self.grouped_int(
+                recording,
+                &GroupedIntPlan {
+                    tile_rows: GROUPED_INT_TILE_ROWS,
+                    columns,
+                },
+                out,
+                x,
+                w,
+            ),
+        }
+    }
+
+    fn grouped_int(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GroupedIntPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        weight: GroupedIntWeight<'_>,
+    ) -> Result<()> {
+        if plan.tile_rows != GROUPED_INT_TILE_ROWS || x.len() != plan.columns {
+            return Err(Error::unsupported(format!(
+                "{} GEMV shape or layout",
+                weight.format.label()
+            )));
+        }
+        launch_grouped_int_general(
+            self.ordinal,
+            recording,
+            (1, out.len(), plan.columns),
+            out,
+            x,
+            weight,
+        )
+    }
+
+    fn dense_segments(
+        &self,
+        recording: &Recording<'_>,
+        x: SegmentInput<'_>,
+        segments: &[DenseSegment<'_>],
+    ) -> Result<bool> {
+        dense_gemv::project(self.ordinal, recording, x, segments)
+    }
+
+    fn dense_segments_rows(
+        &self,
+        recording: &Recording<'_>,
+        rows: usize,
+        x: Buffer<'_, f32>,
+        segments: &[DenseSegment<'_>],
+        scratch: Option<Buffer<'_, f32>>,
+    ) -> Result<bool> {
+        dense_gemv::project_rows(self.ordinal, recording, rows, x, segments, scratch)
+    }
+
+    fn dense_hc_up_gate(
+        &self,
+        recording: &Recording<'_>,
+        rows: usize,
+        out: Buffer<'_, f32>,
+        lo: Buffer<'_, f32>,
+        weight: Buffer<'_, Bf16>,
+        xn: Buffer<'_, f32>,
+        streams: usize,
+    ) -> Result<bool> {
+        dense_gemv::project_hc_up_gate(self.ordinal, recording, rows, out, lo, weight, xn, streams)
+    }
+
+    fn pack_row(
+        &self,
+        recording: &Recording<'_>,
+        shape: (usize, usize),
+        out: Buffer<'_, f32>,
+        input: Buffer<'_, f32>,
+        row: usize,
+    ) -> Result<()> {
+        let (rows, cols) = shape;
+        if cols == 0 || row >= rows {
+            return Err(Error::invalid("pack_row geometry"));
+        }
+        let _ = out.require("packed rows", rows * cols)?;
+        let _ = input.require("pack_row input", cols)?;
+        recording.retain(out);
+        recording.retain(input);
+        let func = proj_function(self.ordinal, "proj_pack_row")?;
+        let grid = u32_of(cols.div_ceil(THREADS_1D as usize))?;
+        record_3d(
+            recording,
+            &func,
+            (grid, 1, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(input),
+                Argument::I32(idx(row)?),
+                Argument::I32(idx(cols)?),
+            ],
+        )
+    }
+
+    fn unpack_row(
+        &self,
+        recording: &Recording<'_>,
+        shape: (usize, usize),
+        out: Buffer<'_, f32>,
+        input: Buffer<'_, f32>,
+        row: usize,
+    ) -> Result<()> {
+        let (rows, cols) = shape;
+        if cols == 0 || row >= rows {
+            return Err(Error::invalid("unpack_row geometry"));
+        }
+        let _ = out.require("unpack_row output", cols)?;
+        let _ = input.require("packed rows", rows * cols)?;
+        recording.retain(out);
+        recording.retain(input);
+        let func = proj_function(self.ordinal, "proj_unpack_row")?;
+        let grid = u32_of(cols.div_ceil(THREADS_1D as usize))?;
+        record_3d(
+            recording,
+            &func,
+            (grid, 1, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(input),
+                Argument::I32(idx(row)?),
+                Argument::I32(idx(cols)?),
+            ],
+        )
+    }
+
+    fn pack_three(
+        &self,
+        recording: &Recording<'_>,
+        columns: usize,
+        out: Buffer<'_, f32>,
+        inputs: [Buffer<'_, f32>; THREE_ROWS],
+    ) -> Result<()> {
+        if columns == 0 {
+            return Err(Error::invalid("pack_three columns must be non-zero"));
+        }
+        let _ = out.require("packed rows", THREE_ROWS * columns)?;
+        for buf in inputs {
+            let _ = buf.require("pack_three input", columns)?;
+            recording.retain(buf);
+        }
+        recording.retain(out);
+        let func = proj_function(self.ordinal, "proj_pack_three")?;
+        let grid = u32_of(columns.div_ceil(THREADS_1D as usize))?;
+        let [a, b, c] = inputs;
+        record_3d(
+            recording,
+            &func,
+            (grid, u32_of(THREE_ROWS)?, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(a),
+                Argument::buffer(b),
+                Argument::buffer(c),
+                Argument::I32(idx(columns)?),
+            ],
+        )
+    }
+
+    fn unpack_three(
+        &self,
+        recording: &Recording<'_>,
+        columns: usize,
+        outs: [Buffer<'_, f32>; THREE_ROWS],
+        input: Buffer<'_, f32>,
+    ) -> Result<()> {
+        if columns == 0 {
+            return Err(Error::invalid("unpack_three columns must be non-zero"));
+        }
+        let _ = input.require("packed rows", THREE_ROWS * columns)?;
+        for buf in outs {
+            let _ = buf.require("unpack_three output", columns)?;
+            recording.retain(buf);
+        }
+        recording.retain(input);
+        let func = proj_function(self.ordinal, "proj_unpack_three")?;
+        let grid = u32_of(columns.div_ceil(THREADS_1D as usize))?;
+        let [a, b, c] = outs;
+        record_3d(
+            recording,
+            &func,
+            (grid, 1, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(a),
+                Argument::buffer(b),
+                Argument::buffer(c),
+                Argument::buffer(input),
+                Argument::I32(idx(columns)?),
+            ],
+        )
+    }
+
+    fn narrow_bf16(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, Bf16>,
+        input: Buffer<'_, f32>,
+    ) -> Result<()> {
+        if out.len() != input.len() || !out.len().is_multiple_of(NARROW_GRANULE) {
+            return Err(Error::invalid(
+                "narrowing: lengths differ or leave a partial tile",
+            ));
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        recording.retain(out);
+        recording.retain(input);
+        let func = proj_function(self.ordinal, "proj_narrow_bf16")?;
+        let grid = u32_of(out.len().div_ceil(THREADS_1D as usize))?;
+        record_3d(
+            recording,
+            &func,
+            (grid, 1, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(input),
+                Argument::I32(idx(out.len())?),
+            ],
+        )
+    }
+
+    fn channel_scale(
+        &self,
+        recording: &Recording<'_>,
+        columns: usize,
+        out: Buffer<'_, f32>,
+        row: Buffer<'_, f32>,
+        column: Buffer<'_, f32>,
+    ) -> Result<()> {
+        let rows = out.len().checked_div(columns).unwrap_or(0);
+        if rows == 0 || out.len() != rows * columns || row.len() != rows || column.len() != columns
+        {
+            return Err(Error::invalid(
+                "channel scale: factors do not match the output",
+            ));
+        }
+        recording.retain(out);
+        recording.retain(row);
+        recording.retain(column);
+        let func = proj_function(self.ordinal, "proj_channel_scale")?;
+        let gx = u32_of(columns.div_ceil(THREADS_1D as usize))?;
+        let gy = u32_of(rows)?;
+        record_3d(
+            recording,
+            &func,
+            (gx, gy, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(row),
+                Argument::buffer(column),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(columns)?),
+            ],
+        )
+    }
+
+    fn swizzle_fp4_scales(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp4ScalePlan,
+        out: Buffer<'_, Fp8>,
+        weight: Buffer<'_, Fp8>,
+        input: Buffer<'_, Fp8>,
+    ) -> Result<()> {
+        let Fp4ScalePlan {
+            rows,
+            outputs,
+            columns,
+        } = *plan;
+        let groups = columns / FP4_GROUP;
+        if rows == 0
+            || outputs == 0
+            || !rows.is_multiple_of(SWIZZLE_ROW_BLOCK)
+            || !outputs.is_multiple_of(SWIZZLE_ROW_BLOCK)
+            || !columns.is_multiple_of(FP4_GROUP * SWIZZLE_GROUP_BLOCK)
+        {
+            return Err(Error::invalid("FP4 scale swizzle: partial SDK block"));
+        }
+        let dst_row = groups * SWIZZLE_ROW_BLOCK;
+        let out_rows = out.len() / dst_row;
+        if out.len() != out_rows * dst_row
+            || out.len() < (rows + outputs) * groups
+            || SWIZZLE_BLOCK_BYTES == 0
+        {
+            return Err(Error::invalid("FP4 scale swizzle: destination rows"));
+        }
+        let _ = weight.require("weight scales", outputs * groups)?;
+        let _ = input.require("input scales", rows * groups)?;
+        recording.retain(out);
+        recording.retain(weight);
+        recording.retain(input);
+        let func = proj_function(self.ordinal, "proj_swizzle_fp4_scales")?;
+        let gx = u32_of((outputs + rows) / SWIZZLE_ROW_BLOCK)?;
+        let gy = u32_of(groups / SWIZZLE_GROUP_BLOCK)?;
+        record_3d(
+            recording,
+            &func,
+            (gx, gy, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(weight),
+                Argument::buffer(input),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(outputs)?),
+                Argument::I32(idx(groups)?),
+            ],
+        )
+    }
+
+    fn dense(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DenseRowsPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        w: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        launch_dense_bf16_matrix(
+            self.ordinal,
+            recording,
+            (plan.rows, plan.outputs, plan.columns),
+            out,
+            x,
+            w,
+        )
+    }
+
+    fn embedding(
+        &self,
+        recording: &Recording<'_>,
+        plan: &EmbeddingPlan,
+        out: Buffer<'_, f32>,
+        weight: Buffer<'_, Bf16>,
+        external: Buffer<'_, f32>,
+        metadata: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let dim = plan.dimension;
+        if dim == 0 || !weight.len().is_multiple_of(dim) {
+            return Err(Error::invalid("embedding dimension"));
+        }
+        let _ = out.require("embedding out", dim)?;
+        if plan.external {
+            let _ = external.require("embedding external", dim)?;
+        }
+        require_min(metadata, "embedding metadata", EMBEDDING_META_MIN)?;
+        recording.retain(out);
+        recording.retain(weight);
+        recording.retain(external);
+        recording.retain(metadata);
+        let func = proj_function(self.ordinal, "proj_embedding")?;
+        let gx = u32_of(dim.div_ceil(THREADS_1D as usize))?;
+        record_3d(
+            recording,
+            &func,
+            (gx, 1, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(weight),
+                Argument::buffer(external),
+                Argument::buffer(metadata),
+                Argument::I32(idx(dim)?),
+                Argument::I32(i32::from(plan.external)),
+            ],
+        )
+    }
+
+    fn embedding_batch(
+        &self,
+        recording: &Recording<'_>,
+        plan: &EmbeddingBatchPlan,
+        out: Buffer<'_, f32>,
+        weight: Buffer<'_, Bf16>,
+        external: Option<Buffer<'_, f32>>,
+        metadata: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let EmbeddingBatchPlan {
+            dimension, fields, ..
+        } = *plan;
+        if dimension == 0
+            || fields < EMBEDDING_META_MIN
+            || !out.len().is_multiple_of(dimension)
+            || !weight.len().is_multiple_of(dimension)
+        {
+            return Err(Error::invalid("embedding_batch geometry"));
+        }
+        let rows = out.len() / dimension;
+        require_min(metadata, "embedding batch metadata", rows * fields)?;
+        if let Some(ext) = external {
+            let _ = ext.require("embedding external", rows * dimension)?;
+            recording.retain(ext);
+        }
+        recording.retain(out);
+        recording.retain(weight);
+        recording.retain(metadata);
+        let func = proj_function(self.ordinal, "proj_embedding_batch")?;
+        let gx = u32_of(dimension.div_ceil(THREADS_1D as usize))?;
+        let gy = u32_of(rows)?;
+        record_3d(
+            recording,
+            &func,
+            (gx, gy, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(weight),
+                Argument::Address(external.map_or(0, Buffer::address)),
+                Argument::buffer(metadata),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(dimension)?),
+                Argument::I32(idx(fields)?),
+                Argument::I32(i32::from(external.is_some())),
+            ],
+        )
+    }
+
+    fn linear_rows(
+        &self,
+        recording: &Recording<'_>,
+        plan: &LinearRowsPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        w: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        if plan.rows == 0 || !out.len().is_multiple_of(plan.rows) {
+            return Err(Error::invalid("linear_rows output geometry"));
+        }
+        let outputs = out.len() / plan.rows;
+        launch_dense_bf16_matrix(
+            self.ordinal,
+            recording,
+            (plan.rows, outputs, plan.columns),
+            out,
+            x,
+            w,
+        )
+    }
+
+    fn dense_pair(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PromptPlan,
+        outs: (Buffer<'_, f32>, Buffer<'_, f32>),
+        x: Buffer<'_, f32>,
+        weights: (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+    ) -> Result<()> {
+        launch_dense_bf16_matrix(
+            self.ordinal,
+            recording,
+            (plan.rows, plan.outputs, plan.columns),
+            outs.0,
+            x,
+            weights.0,
+        )?;
+        launch_dense_bf16_matrix(
+            self.ordinal,
+            recording,
+            (plan.rows, plan.outputs, plan.columns),
+            outs.1,
+            x,
+            weights.1,
+        )
+    }
+
+    fn prompt_fp8(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PromptPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        weight: WeightRef<'_>,
+    ) -> Result<()> {
+        let WeightRef::Fp8 { weight, scales } = weight else {
+            return Err(Error::invalid("prompt FP8 GEMM takes an FP8 weight"));
+        };
+        launch_fp8_w8a32(
+            self.ordinal,
+            recording,
+            (plan.rows, plan.outputs, plan.columns),
+            out,
+            x,
+            weight,
+            scales,
+        )
+    }
+
+    fn prompt_fp4_split(
+        &self,
+        recording: &Recording<'_>,
+        plan: &SplitGemmPlan,
+        out: Buffer<'_, f32>,
+        partial: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        weight: WeightRef<'_>,
+    ) -> Result<()> {
+        let PromptPlan {
+            rows,
+            outputs,
+            columns,
+            ..
+        } = plan.prompt;
+        let _ = partial.require("prompt partials", rows * outputs)?;
+        recording.retain(partial);
+        let WeightRef::Fp4 {
+            weight,
+            scales,
+            inverse_global,
+        } = weight
+        else {
+            return Err(Error::invalid("split FP4 GEMM takes an FP4 weight"));
+        };
+        launch_nvfp4_w4a32(
+            self.ordinal,
+            recording,
+            (rows, outputs, columns, FP4_GROUP),
+            out,
+            x,
+            weight,
+            scales,
+            inverse_global,
+        )
+    }
+
+    fn quantize_fp4(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp4QuantPlan,
+        codes: Buffer<'_, Fp4Pair>,
+        scales: Buffer<'_, Fp8>,
+        input: Buffer<'_, f32>,
+        scale: f32,
+    ) -> Result<()> {
+        launch_quantize_fp4(
+            self.ordinal,
+            recording,
+            (plan.rows, plan.columns),
+            codes,
+            scales,
+            input,
+            scale,
+        )
+    }
+
+    fn quantize_swiglu(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp4QuantPlan,
+        codes: Buffer<'_, Fp4Pair>,
+        scales: Buffer<'_, Fp8>,
+        inputs: (Buffer<'_, f32>, Buffer<'_, f32>),
+        scale: f32,
+    ) -> Result<()> {
+        let Fp4QuantPlan { rows, columns, .. } = *plan;
+        if rows == 0 || columns == 0 || !columns.is_multiple_of(FP4_GROUP) {
+            return Err(Error::invalid("SwiGLU quantize dimensions"));
+        }
+        let _ = codes.require("FP4 codes", rows * (columns / PAIR_DIVISOR))?;
+        let _ = scales.require("FP4 scales", rows * (columns / FP4_GROUP))?;
+        let _ = inputs.0.require("gate", rows * columns)?;
+        let _ = inputs.1.require("up", rows * columns)?;
+        recording.retain(codes);
+        recording.retain(scales);
+        recording.retain(inputs.0);
+        recording.retain(inputs.1);
+        let gx = u32_of(columns.div_ceil(THREADS_1D as usize))?;
+        let gy = u32_of(rows)?;
+        let func = proj_function(self.ordinal, "proj_quantize_swiglu")?;
+        record_3d(
+            recording,
+            &func,
+            (gx, gy, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(codes),
+                Argument::buffer(scales),
+                Argument::buffer(inputs.0),
+                Argument::buffer(inputs.1),
+                Argument::F32(scale),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(columns)?),
+            ],
+        )
+    }
+
+    fn gemm_fp4(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        out: Buffer<'_, f32>,
+        codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        weight: WeightRef<'_>,
+        inverse_scale: f32,
+    ) -> Result<()> {
+        let GemmPlan {
+            rows,
+            outputs,
+            columns,
+            ..
+        } = *plan;
+        let WeightRef::Fp4 {
+            weight: w_codes,
+            scales: w_scales,
+            ..
+        } = weight
+        else {
+            return Err(Error::invalid("FP4 GEMM takes an FP4 weight"));
+        };
+        if rows == 0 || outputs == 0 || columns == 0 || !columns.is_multiple_of(FP4_GROUP) {
+            return Err(Error::invalid("FP4 GEMM geometry"));
+        }
+        let _ = out.require("GEMM output", rows * outputs)?;
+        let _ = codes
+            .0
+            .require("FP4 codes", rows * (columns / PAIR_DIVISOR))?;
+        let _ = codes
+            .1
+            .require("FP4 scales", rows * (columns / FP4_GROUP))?;
+        let _ = w_codes.require("FP4 weight codes", outputs * (columns / PAIR_DIVISOR))?;
+        let _ = w_scales.require("FP4 weight scales", outputs * (columns / FP4_GROUP))?;
+        recording.retain(out);
+        recording.retain(codes.0);
+        recording.retain(codes.1);
+        recording.retain(w_codes);
+        recording.retain(w_scales);
+        let gx = u32_of(outputs.div_ceil(TILE_DIM))?;
+        let gy = u32_of(rows.div_ceil(TILE_DIM))?;
+        launch_record(
+            self.ordinal,
+            recording,
+            "proj_gemm_fp4",
+            (gx, gy, 1),
+            (TILE_DIM_U32, TILE_DIM_U32, 1),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(codes.0),
+                Argument::buffer(codes.1),
+                Argument::buffer(w_codes),
+                Argument::buffer(w_scales),
+                Argument::F32(inverse_scale),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(outputs)?),
+                Argument::I32(idx(columns)?),
+            ],
+        )
+    }
+
+    fn gemm_swiglu(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        out: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        weights: (WeightRef<'_>, WeightRef<'_>),
+        scales: (f32, f32, f32),
+    ) -> Result<()> {
+        let GemmPlan {
+            rows,
+            outputs,
+            columns,
+            ..
+        } = *plan;
+        let (
+            WeightRef::Fp4 {
+                weight: g_codes,
+                scales: g_scales,
+                ..
+            },
+            WeightRef::Fp4 {
+                weight: u_codes,
+                scales: u_scales,
+                ..
+            },
+        ) = weights
+        else {
+            return Err(Error::invalid("fused SwiGLU takes FP4 weights"));
+        };
+        if rows == 0
+            || outputs == 0
+            || columns == 0
+            || !outputs.is_multiple_of(FP4_GROUP)
+            || !columns.is_multiple_of(FP4_GROUP)
+        {
+            return Err(Error::invalid("fused SwiGLU GEMM geometry"));
+        }
+        let _ = out
+            .0
+            .require("SwiGLU codes", rows * (outputs / PAIR_DIVISOR))?;
+        let _ = out
+            .1
+            .require("SwiGLU scales", rows * (outputs / FP4_GROUP))?;
+        let _ = codes
+            .0
+            .require("FP4 codes", rows * (columns / PAIR_DIVISOR))?;
+        let _ = codes
+            .1
+            .require("FP4 scales", rows * (columns / FP4_GROUP))?;
+        let _ = g_codes.require("gate codes", outputs * (columns / PAIR_DIVISOR))?;
+        let _ = g_scales.require("gate scales", outputs * (columns / FP4_GROUP))?;
+        let _ = u_codes.require("up codes", outputs * (columns / PAIR_DIVISOR))?;
+        let _ = u_scales.require("up scales", outputs * (columns / FP4_GROUP))?;
+        recording.retain(out.0);
+        recording.retain(out.1);
+        recording.retain(codes.0);
+        recording.retain(codes.1);
+        recording.retain(g_codes);
+        recording.retain(g_scales);
+        recording.retain(u_codes);
+        recording.retain(u_scales);
+        let gx = u32_of(outputs / FP4_GROUP)?;
+        let gy = u32_of(rows.div_ceil(TILE_DIM))?;
+        launch_record(
+            self.ordinal,
+            recording,
+            "proj_gemm_swiglu_fp4",
+            (gx, gy, 1),
+            (TILE_DIM_U32, TILE_DIM_U32, 1),
+            vec![
+                Argument::buffer(out.0),
+                Argument::buffer(out.1),
+                Argument::buffer(codes.0),
+                Argument::buffer(codes.1),
+                Argument::buffer(g_codes),
+                Argument::buffer(g_scales),
+                Argument::buffer(u_codes),
+                Argument::buffer(u_scales),
+                Argument::F32(scales.0),
+                Argument::F32(scales.1),
+                Argument::F32(scales.2),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(outputs)?),
+                Argument::I32(idx(columns)?),
+            ],
+        )
+    }
+
+    fn quantize_fp8(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp8QuantPlan,
+        codes: Buffer<'_, Fp8>,
+        scales: Buffer<'_, f32>,
+        input: Buffer<'_, f32>,
+    ) -> Result<()> {
+        let Fp8QuantPlan {
+            kind,
+            rows,
+            columns,
+        } = *plan;
+        if rows == 0 || columns == 0 {
+            return Err(Error::invalid("FP8 quantize dimensions"));
+        }
+        let _ = codes.require("FP8 codes", rows * columns)?;
+        let _ = input.require("FP8 input", rows * columns)?;
+        recording.retain(codes);
+        recording.retain(scales);
+        recording.retain(input);
+        match kind {
+            Fp8QuantKind::Block { block } => {
+                if block == 0 || !columns.is_multiple_of(block) {
+                    return Err(Error::invalid("FP8 block quantize geometry"));
+                }
+                let groups = columns / block;
+                let _ = scales.require("FP8 scales", rows * groups)?;
+                let func = proj_function(self.ordinal, "proj_quantize_fp8_block")?;
+                record_3d(
+                    recording,
+                    &func,
+                    (u32_of(groups)?, u32_of(rows)?, 1),
+                    THREADS_1D,
+                    false,
+                    vec![
+                        Argument::buffer(codes),
+                        Argument::buffer(scales),
+                        Argument::buffer(input),
+                        Argument::I32(idx(rows)?),
+                        Argument::I32(idx(columns)?),
+                        Argument::I32(idx(block)?),
+                    ],
+                )
+            }
+            Fp8QuantKind::Whole | Fp8QuantKind::Parallel { .. } => {
+                let _ = scales.require("FP8 scales", rows)?;
+                let write_scale = match kind {
+                    Fp8QuantKind::Parallel {
+                        maximum_ready: true,
+                        ..
+                    } => 0i32,
+                    _ => 1i32,
+                };
+                let func = proj_function(self.ordinal, "proj_quantize_fp8_row")?;
+                record_3d(
+                    recording,
+                    &func,
+                    (u32_of(rows)?, 1, 1),
+                    THREADS_1D,
+                    false,
+                    vec![
+                        Argument::buffer(codes),
+                        Argument::buffer(scales),
+                        Argument::buffer(input),
+                        Argument::I32(idx(rows)?),
+                        Argument::I32(idx(columns)?),
+                        Argument::I32(write_scale),
+                    ],
+                )
+            }
+        }
+    }
+
+    fn gemm_fp8(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        out: Buffer<'_, f32>,
+        codes: (Buffer<'_, Fp8>, Buffer<'_, f32>),
+        weight: WeightRef<'_>,
+        block: Option<usize>,
+    ) -> Result<()> {
+        let GemmPlan {
+            rows,
+            outputs,
+            columns,
+            ..
+        } = *plan;
+        let WeightRef::Fp8 {
+            weight: w_codes,
+            scales: w_scales,
+        } = weight
+        else {
+            return Err(Error::invalid("FP8 GEMM takes an FP8 weight"));
+        };
+        if rows == 0 || outputs == 0 || columns == 0 {
+            return Err(Error::invalid("FP8 GEMM geometry"));
+        }
+        let _ = out.require("GEMM output", rows * outputs)?;
+        let _ = codes.0.require("FP8 codes", rows * columns)?;
+        let _ = w_codes.require("FP8 weight", outputs * columns)?;
+        let block_arg = if let Some(b) = block {
+            if b == 0 || !columns.is_multiple_of(b) {
+                return Err(Error::invalid("FP8 GEMM block size"));
+            }
+            let groups = columns / b;
+            let _ = codes.1.require("FP8 scales", rows * groups)?;
+            let _ = w_scales.require("FP8 weight scales", outputs * groups)?;
+            idx(b)?
+        } else {
+            let _ = codes.1.require("FP8 scales", rows)?;
+            let _ = w_scales.require("FP8 weight scales", outputs)?;
+            0i32
+        };
+        recording.retain(out);
+        recording.retain(codes.0);
+        recording.retain(codes.1);
+        recording.retain(w_codes);
+        recording.retain(w_scales);
+        let gx = u32_of(outputs.div_ceil(TILE_DIM))?;
+        let gy = u32_of(rows.div_ceil(TILE_DIM))?;
+        launch_record(
+            self.ordinal,
+            recording,
+            "proj_gemm_fp8",
+            (gx, gy, 1),
+            (TILE_DIM_U32, TILE_DIM_U32, 1),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(codes.0),
+                Argument::buffer(codes.1),
+                Argument::buffer(w_codes),
+                Argument::buffer(w_scales),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(outputs)?),
+                Argument::I32(idx(columns)?),
+                Argument::I32(block_arg),
+            ],
+        )
+    }
+
+    fn last_rows(
+        &self,
+        recording: &Recording<'_>,
+        plan: &LastRowsPlan,
+        out: Buffer<'_, f32>,
+        rows: Buffer<'_, f32>,
+        metadata: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let LastRowsPlan {
+            kind,
+            lanes,
+            hidden,
+        } = *plan;
+        if hidden == 0 || lanes == 0 || !out.len().is_multiple_of(hidden) {
+            return Err(Error::invalid("last_rows geometry"));
+        }
+        let picked = out.len() / hidden;
+        if picked == 0 {
+            return Err(Error::invalid("last_rows output empty"));
+        }
+        let _ = rows.require("prompt rows", lanes * hidden)?;
+        let (segment_rows, is_segments, min_meta) = match kind {
+            LastRowsKind::One => (0i32, 0i32, LAST_ROW_COUNT_OFFSET + 1),
+            LastRowsKind::Segments { segment_rows } => (
+                idx(segment_rows)?,
+                1i32,
+                (picked - 1) * LAST_ROW_META_STRIDE + LAST_ROW_COUNT_OFFSET + 1,
+            ),
+        };
+        require_min(metadata, "last_rows metadata", min_meta)?;
+        recording.retain(out);
+        recording.retain(rows);
+        recording.retain(metadata);
+        let func = proj_function(self.ordinal, "proj_last_rows")?;
+        let gx = u32_of(hidden.div_ceil(THREADS_1D as usize))?;
+        let gy = u32_of(picked)?;
+        record_3d(
+            recording,
+            &func,
+            (gx, gy, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(rows),
+                Argument::buffer(metadata),
+                Argument::I32(idx(picked)?),
+                Argument::I32(idx(hidden)?),
+                Argument::I32(segment_rows),
+                Argument::I32(is_segments),
+            ],
+        )
+    }
+
+    fn pool_gemv_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PoolGemvPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        w: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        launch_dense_bf16_matrix(
+            self.ordinal,
+            recording,
+            (plan.rows, plan.outputs, plan.columns),
+            out,
+            x,
+            w,
+        )
+    }
+
+    fn quantize_lm_head_int8(
+        &self,
+        recording: &Recording<'_>,
+        index: LmHeadIndexBuffers<'_>,
+    ) -> Result<bool> {
+        dense_gemv::quantize_lm_head_int8(self.ordinal, recording, index)
+    }
+
+    fn exact_greedy_lm_head(
+        &self,
+        recording: &Recording<'_>,
+        out_tokens: Buffer<'_, i32>,
+        x: Buffer<'_, f32>,
+        rows: usize,
+        index: LmHeadIndexBuffers<'_>,
+        scratch: LmHeadExactScratch<'_>,
+    ) -> Result<bool> {
+        dense_gemv::exact_greedy_lm_head(
+            self.ordinal,
+            recording,
+            out_tokens,
+            x,
+            rows,
+            index,
+            scratch,
+        )
+    }
+
+    fn dflash_lm_head_topk(
+        &self,
+        recording: &Recording<'_>,
+        index: LmHeadIndexBuffers<'_>,
+        buffers: LmHeadTopKBuffers<'_>,
+    ) -> Result<bool> {
+        dense_gemv::dflash_lm_head_topk(self.ordinal, recording, index, buffers)
+    }
+}
+
+/// Eager dense matrix-vector product for `aot::ops::dense_matvec`.
+/// # Errors
+/// Rejects unsupported dtypes, mismatched extents, or driver launch failures.
+pub fn dense_matvec_direct<T: DType>(
+    device: &Device,
+    x: Buffer<'_, f32>,
+    w: Buffer<'_, T>,
+    geometry: MatvecGeometry,
+) -> Result<Allocation<f32>> {
+    let MatvecGeometry { rows, columns, .. } = geometry;
+    let entry = if TypeId::of::<T>() == TypeId::of::<bf16>() {
+        "proj_dense_bf16"
+    } else if TypeId::of::<T>() == TypeId::of::<f16>() {
+        "proj_dense_f16"
+    } else if TypeId::of::<T>() == TypeId::of::<f32>() {
+        "proj_dense_f32"
+    } else {
+        return Err(Error::unsupported(format!(
+            "dense_matvec element type {} is not supported",
+            type_name::<T>()
+        )));
+    };
+    let _ = x.require("matvec input", columns)?;
+    let _ = w.require("matvec weight", rows * columns)?;
+    let out = device.zeros::<f32>(rows)?;
+    if rows == 0 || columns == 0 {
+        return Ok(out);
+    }
+    let func = proj_function(device.ordinal(), entry)?;
+    let grid = (u32_of(rows.div_ceil(WARPS_PER_BLOCK))?, 1, 1);
+    launch_direct_on_stream(
+        device.raw_stream(),
+        &func,
+        grid,
+        THREADS_1D,
+        false,
+        vec![
+            Argument::buffer(out.buffer()),
+            Argument::buffer(x),
+            Argument::buffer(w),
+            Argument::I32(1),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(columns)?),
+        ],
+    )?;
+    device.synchronize()?;
+    Ok(out)
+}
+
+/// Eager FP8 channel-scaled matrix-vector product for `aot::ops::fp8_matvec`.
+/// # Errors
+/// Rejects mismatched extents or driver launch failures.
+pub fn fp8_matvec_direct(
+    device: &Device,
+    x: Buffer<'_, f32>,
+    weights: (Buffer<'_, f8e4m3fn>, Buffer<'_, f32>),
+    geometry: MatvecGeometry,
+) -> Result<Allocation<f32>> {
+    let MatvecGeometry { rows, columns, .. } = geometry;
+    let _ = x.require("matvec input", columns)?;
+    let _ = weights.0.require("FP8 matvec weight", rows * columns)?;
+    let _ = weights.1.require("FP8 channel scales", rows)?;
+    let out = device.zeros::<f32>(rows)?;
+    if rows == 0 || columns == 0 {
+        return Ok(out);
+    }
+    let func = proj_function(device.ordinal(), "proj_fp8_w8a32")?;
+    let grid = (u32_of(rows.div_ceil(WARPS_PER_BLOCK))?, 1, 1);
+    launch_direct_on_stream(
+        device.raw_stream(),
+        &func,
+        grid,
+        THREADS_1D,
+        false,
+        vec![
+            Argument::buffer(out.buffer()),
+            Argument::buffer(x),
+            Argument::buffer(weights.0),
+            Argument::buffer(weights.1),
+            Argument::I32(1),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(columns)?),
+        ],
+    )?;
+    device.synchronize()?;
+    Ok(out)
+}
+
+/// Eager NVFP4 matrix-vector product for `aot::ops::nvfp4_matvec`.
+/// # Errors
+/// Rejects mismatched extents or driver launch failures.
+pub fn nvfp4_matvec_direct(
+    device: &Device,
+    x: Buffer<'_, f32>,
+    weights: (Buffer<'_, f4e2m1fnx2>, Buffer<'_, f8e4m3fn>),
+    scaling: (f32, usize),
+    geometry: MatvecGeometry,
+) -> Result<Allocation<f32>> {
+    let MatvecGeometry { rows, columns, .. } = geometry;
+    let (inverse_scale, group) = scaling;
+    if group == 0 || !columns.is_multiple_of(group) {
+        return Err(Error::invalid("NVFP4 matvec group size"));
+    }
+    let _ = x.require("matvec input", columns)?;
+    let _ = weights
+        .0
+        .require("NVFP4 matvec weight", rows * (columns / PAIR_DIVISOR))?;
+    let _ = weights
+        .1
+        .require("NVFP4 matvec scales", rows * (columns / group))?;
+    let out = device.zeros::<f32>(rows)?;
+    if rows == 0 || columns == 0 {
+        return Ok(out);
+    }
+    let func = proj_function(device.ordinal(), "proj_nvfp4_w4a32")?;
+    let grid = (u32_of(rows.div_ceil(WARPS_PER_BLOCK))?, 1, 1);
+    launch_direct_on_stream(
+        device.raw_stream(),
+        &func,
+        grid,
+        THREADS_1D,
+        false,
+        vec![
+            Argument::buffer(out.buffer()),
+            Argument::buffer(x),
+            Argument::buffer(weights.0),
+            Argument::buffer(weights.1),
+            Argument::F32(inverse_scale),
+            Argument::I32(1),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(columns)?),
+            Argument::I32(idx(group)?),
+        ],
+    )?;
+    device.synchronize()?;
+    Ok(out)
+}
+
+/// Fill `input` and quantize it into NVFP4 codes/scales for `aot::ops::initialize_fp4_probe`.
+/// # Errors
+/// Rejects mismatched extents or driver launch failures.
+pub fn initialize_fp4_probe_direct(
+    device: &Device,
+    input: Buffer<'_, f32>,
+    quantized: (Buffer<'_, f4e2m1fnx2>, Buffer<'_, f8e4m3fn>),
+    scale: f32,
+    geometry: ProbeGeometry,
+) -> Result<()> {
+    let columns = geometry.columns;
+    if columns == 0 || !input.len().is_multiple_of(columns) || !columns.is_multiple_of(FP4_GROUP) {
+        return Err(Error::invalid("FP4 probe operand rows"));
+    }
+    let rows = input.len() / columns;
+    let _ = quantized
+        .0
+        .require("FP4 probe codes", rows * (columns / PAIR_DIVISOR))?;
+    let _ = quantized
+        .1
+        .require("FP4 probe scales", rows * (columns / FP4_GROUP))?;
+    let probe_fn = proj_function(device.ordinal(), "proj_probe_input")?;
+    let quant_fn = proj_function(device.ordinal(), "proj_quantize_fp4")?;
+    let gx = u32_of(columns.div_ceil(THREADS_1D as usize))?;
+    let gy = u32_of(rows)?;
+    launch_direct_on_stream(
+        device.raw_stream(),
+        &probe_fn,
+        (gx, gy, 1),
+        THREADS_1D,
+        false,
+        vec![
+            Argument::buffer(input),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(columns)?),
+        ],
+    )?;
+    launch_direct_on_stream(
+        device.raw_stream(),
+        &quant_fn,
+        (gx, gy, 1),
+        THREADS_1D,
+        false,
+        vec![
+            Argument::buffer(quantized.0),
+            Argument::buffer(quantized.1),
+            Argument::buffer(input),
+            Argument::F32(scale),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(columns)?),
+        ],
+    )?;
+    device.synchronize()
+}
+
+/// Update control metadata on `graph`'s stream without synchronizing.
+/// # Errors
+/// Rejects mismatched row length or driver launch failures.
+pub fn update_metadata_direct(
+    graph: &Graph,
+    output: Buffer<'_, i32>,
+    values: [i32; METADATA_FIELDS],
+) -> Result<()> {
+    let _ = output.require("control metadata", METADATA_FIELDS)?;
+    let func = proj_function(graph.ordinal(), "proj_update_metadata")?;
+    launch_direct_on_stream(
+        graph.raw_stream(),
+        &func,
+        (1, 1, 1),
+        1,
+        false,
+        vec![
+            Argument::buffer(output),
+            Argument::I32(values[0]),
+            Argument::I32(values[1]),
+            Argument::I32(values[2]),
+            Argument::I32(values[3]),
+        ],
+    )
+}
+
+/// Update control metadata and rotary coordinates on `graph`'s stream without synchronizing.
+/// # Errors
+/// Rejects mismatched row length, overflowing coordinates, or driver launch failures.
+pub fn update_rotary_direct(
+    graph: &Graph,
+    output: Buffer<'_, i32>,
+    values: [i32; METADATA_FIELDS],
+    position: [usize; ROTARY_AXES],
+) -> Result<()> {
+    let _ = output.require("control metadata", ROTARY_META_MIN)?;
+    let height = idx(position[1])?;
+    let width = idx(position[2])?;
+    let func = proj_function(graph.ordinal(), "proj_update_rotary")?;
+    launch_direct_on_stream(
+        graph.raw_stream(),
+        &func,
+        (1, 1, 1),
+        1,
+        false,
+        vec![
+            Argument::buffer(output),
+            Argument::I32(values[0]),
+            Argument::I32(values[1]),
+            Argument::I32(values[2]),
+            Argument::I32(values[3]),
+            Argument::I32(height),
+            Argument::I32(width),
+        ],
+    )
+}
+
+/// Preload and run `proj_update_rotary` on `device` synchronously.
+/// # Errors
+/// Rejects undersized output or driver launch failures.
+pub fn load_rotary_direct(device: &Device, output: Buffer<'_, i32>) -> Result<()> {
+    require_min(output, "control metadata", ROTARY_META_MIN)?;
+    let func = proj_function(device.ordinal(), "proj_update_rotary")?;
+    launch_direct_on_stream(
+        device.raw_stream(),
+        &func,
+        (1, 1, 1),
+        1,
+        false,
+        vec![
+            Argument::buffer(output),
+            Argument::I32(0),
+            Argument::I32(0),
+            Argument::I32(0),
+            Argument::I32(0),
+            Argument::I32(0),
+            Argument::I32(0),
+        ],
+    )?;
+    device.synchronize()
+}
