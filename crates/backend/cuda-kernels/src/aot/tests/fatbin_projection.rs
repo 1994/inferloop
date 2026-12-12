@@ -270,7 +270,7 @@ fn pack_grouped_int_weights(
 }
 
 #[test]
-#[ignore = "Requires CUDA driver and GPU on Linux"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_pack_and_scale_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;
@@ -376,7 +376,7 @@ fn fatbin_projection_pack_and_scale_parity() {
 }
 
 #[test]
-#[ignore = "Requires CUDA driver and GPU on Linux"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_swizzle_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;
@@ -428,7 +428,7 @@ fn fatbin_projection_swizzle_parity() {
 }
 
 #[test]
-#[ignore = "Requires CUDA driver and GPU on Linux"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_embedding_and_last_rows_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;
@@ -518,7 +518,7 @@ fn fatbin_projection_embedding_and_last_rows_parity() {
 }
 
 #[test]
-#[ignore = "Requires CUDA driver and GPU on Linux"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_dense_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;
@@ -611,7 +611,7 @@ fn fatbin_projection_dense_parity() {
 }
 
 #[test]
-#[ignore = "Requires CUDA driver and GPU on Linux"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_dense_segments_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;
@@ -708,7 +708,7 @@ fn fatbin_projection_dense_segments_parity() {
 }
 
 #[test]
-#[ignore = "Requires CUDA driver and GPU on Linux"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_fp8_quant_and_gemm_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;
@@ -875,7 +875,7 @@ fn run_fp8_suite(
 }
 
 #[test]
-#[ignore = "Requires CUDA driver and GPU on Linux"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_fp4_quant_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;
@@ -989,7 +989,7 @@ fn scalar_gemm_fp4(
 }
 
 #[test]
-#[ignore = "Requires CUDA driver and GPU on Linux"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_fp4_gemm_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;
@@ -1085,7 +1085,7 @@ fn fatbin_projection_fp4_gemm_parity() {
 }
 
 #[test]
-#[ignore = "Requires CUDA driver and GPU on Linux"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_grouped_int_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;
@@ -1186,7 +1186,7 @@ fn fatbin_projection_grouped_int_parity() {
 }
 
 #[test]
-#[ignore = "Requires CUDA driver and GPU on Linux"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_matvec_ops_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let (rows, cols) = (5, 32);
@@ -1284,7 +1284,7 @@ fn fatbin_projection_matvec_ops_parity() {
 }
 
 #[test]
-#[ignore = "Requires CUDA driver and GPU on Linux"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_probe_and_metadata_ops_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let (rows, cols) = (5, 32);
@@ -1323,7 +1323,7 @@ fn fatbin_projection_probe_and_metadata_ops_parity() {
 }
 
 #[test]
-#[ignore = "Requires CUDA driver and GPU on Linux"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_identity_and_jit_parity() {
     let (device, arch) = Device::open(0).expect("CUDA device");
     let check = |ids: Vec<String>| assert!(ids[0].starts_with("fatbin:"));
@@ -1398,7 +1398,7 @@ fn fatbin_projection_identity_and_jit_parity() {
 }
 
 #[test]
-#[ignore = "Requires CUDA driver and GPU on Linux"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_lm_head_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;
