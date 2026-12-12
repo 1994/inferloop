@@ -19,7 +19,7 @@ use self::staging::UploadPool;
 use self::tables::TableCache;
 use crate::device::{CudaDevice, device_error};
 use infer_core::{Error, ErrorCode, Result};
-use infer_cuda_kernels::contract::target::{Arch, ImageKernel};
+use infer_cuda_kernels::contract::target::ImageKernel;
 use infer_cuda_kernels::runtime::{Allocation, Function, Module, image_preprocess_image};
 use infer_ir::{EncodedImageInput, ImageTransform};
 use infer_spi::ImagePreprocessing;
@@ -27,10 +27,9 @@ use std::sync::Arc;
 
 pub use capability::Capability;
 
-const PTX: &str =
-    include_str!("../../../kernels/image-preprocess/preprocess-batch-strict-sm120.ptx");
-const PORTABLE_PTX: &str =
-    include_str!("../../../kernels/image-preprocess-portable/preprocess-batch-strict-sm70.ptx");
+const PORTABLE_PTX: &str = include_str!(
+    "../../../../cuda-kernels/kernels/image-preprocess-portable/preprocess-batch-strict-sm70.ptx"
+);
 
 /// An equal-geometry batch of packed RGB8 images accepted by this CUDA processor.
 pub struct ImageBatch {
@@ -92,16 +91,16 @@ impl Processor {
         let Some(selected) = device.target().image_kernel(driver)? else {
             return Ok(None);
         };
-        if device.target() != Arch::Sm70
-            && let Some(fatbin) = image_preprocess_image()
-        {
-            return Self::load_image(device, fatbin).map(Some);
+        match selected {
+            ImageKernel::Fatbin => {
+                if let Some(fatbin) = image_preprocess_image() {
+                    Self::load_image(device, fatbin).map(Some)
+                } else {
+                    Self::load_kernel(device, PORTABLE_PTX).map(Some)
+                }
+            }
+            ImageKernel::Portable => Self::load_kernel(device, PORTABLE_PTX).map(Some),
         }
-        let ptx = match selected {
-            ImageKernel::Sm120 => PTX,
-            ImageKernel::Portable => PORTABLE_PTX,
-        };
-        Self::load_kernel(device, ptx).map(Some)
     }
 
     fn load_image(device: &CudaDevice, image: &[u8]) -> Result<Self> {

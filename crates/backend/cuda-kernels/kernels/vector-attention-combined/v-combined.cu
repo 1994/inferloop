@@ -1,5 +1,5 @@
 // v-combined -- bit-exact composition of the two accepted variants.
-// Base source: crates/backend/cuda/kernels/vector-attention/vector_attention.cu
+// Base source: crates/backend/cuda-kernels/kernels/vector-attention/vector_attention.cu
 //   git origin/codex/fa4-architecture-prefill, sha256 feea1072e8480a7235cfec7430aeb40e7960c00e1d3aea0b725b3b623421d2f9
 //
 // Staging side (verbatim from v-vec): 16B v4.u32 LDG.128 loads plus a per-CTA

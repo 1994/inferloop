@@ -41,8 +41,9 @@ impl Support {
         use sha2::{Digest, Sha256};
         static IDENTITY: OnceLock<String> = OnceLock::new();
         IDENTITY.get_or_init(|| {
-            let source =
-                include_str!("../../../../kernels/vector-attention-combined/v-combined.cu");
+            let source = include_str!(
+                "../../../../../cuda-kernels/kernels/vector-attention-combined/v-combined.cu"
+            );
             let image = combined_attention_image().unwrap_or(b"aot-unavailable");
             let launch = format!("{HOST_CONTRACT}:{THREADS}:{ROWS_PER_CTA}:{LANES:?}");
             format!(

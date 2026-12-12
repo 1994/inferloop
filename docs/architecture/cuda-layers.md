@@ -130,7 +130,7 @@ oxide、nvcc 和图像预处理的 PTX 由 `kernels/` 内嵌，运行时通过 `
 4. `src/resident/capture.rs` → `program.rs` → `batch.rs`（常驻图与批处理）
 5. `src/attention/` → `src/resident/attention_*`（attention 的两条路径）
 6. `src/tuning/`（如何选 tile 与配置）
-7. [kernels/README.md](../../crates/backend/cuda/kernels/README.md) → [tools/cuda](../../tools/cuda)
+7. [kernels/README.md](../../crates/backend/cuda-kernels/kernels/README.md) → [tools/cuda](../../tools/cuda)
 
 ## 8. 维护约定
 

@@ -590,7 +590,7 @@ docs/architecture/backends.md      支持矩阵
   因此不触碰 `BackendKind`、CLI 选择或一致性套件的 backend 契约。
 - [ADR-0004](../../adr/0004-performance-first.md)：AOT 覆盖是既定方向；本方案把 12.9 的 AOT 作为第一个
   完整实例，而不是第二个 backend。
-- [Kernel 制品工程](../../../crates/backend/cuda/kernels/README.md)：现有 manifest/verify/重建规则继续适用，
+- [Kernel 制品工程](../../../crates/backend/cuda-kernels/kernels/README.md)：现有 manifest/verify/重建规则继续适用，
   AOT 使用同一清单的 `sidecar` 段。
 - [CUDA 后端分层](../../architecture/cuda-layers.md)：当前目录职责、launch 路径与改动入口；本方案第 6 节
   列出它与目标分层的差异。

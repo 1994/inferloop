@@ -36,7 +36,8 @@ pub(super) fn artifact_identity() -> &'static str {
     use sha2::{Digest, Sha256};
     static IDENTITY: OnceLock<String> = OnceLock::new();
     IDENTITY.get_or_init(|| {
-        let source = include_str!("../../../kernels/vector-attention/vector_attention.cu");
+        let source =
+            include_str!("../../../../cuda-kernels/kernels/vector-attention/vector_attention.cu");
         let image = vector_attention_image().unwrap_or(b"aot-unavailable");
         let launch = format!("{HOST_CONTRACT}:{THREADS}:{ROWS_PER_CTA}:{LANES:?}");
         format!(

@@ -15,10 +15,10 @@ batching and tuning; this crate owns launches and device artifacts.
 ## Layout
 
 ```text
+kernels/<name>/               shared CUDA C++ sources, FA4 bundles, and portable fallbacks
 src/contract/                 what the host may see: arch, plans, recording, one trait per family
 src/tile/<family>/            cuTile kernels; only this source may name `cutile`
 src/aot/<family>.rs           driver launcher
-src/aot/<family>/*.cu         its kernels
 tools/cuda/kernels.json       every device artifact; `sidecar` lists AOT entries and toolchain pins
 ```
 

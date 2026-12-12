@@ -12,7 +12,7 @@
 ## Kernel 工程入口
 
 通用算子沿用 Rust/cuTile；手写 SIMT 全部以 CUDA C++ 源码维护并在构建期编成多架构 fatbin，FA4 按固定版本的第三方 AOT 库管理。具体技术边界、清单、重建和准入流程见
-[Kernel 制品工程](kernels/README.md)。`make check-cuda-artifacts` 在无 GPU 主机验证全部
+[Kernel 制品工程](../cuda-kernels/kernels/README.md)。`make check-cuda-artifacts` 在无 GPU 主机验证全部
 嵌入制品，`make list-cuda-kernels` 查看统一登记。
 
 ## 构建与运行

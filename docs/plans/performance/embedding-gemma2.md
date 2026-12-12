@@ -164,7 +164,7 @@
 
 ## 8. 架构与平台沉淀
 
-1. **全算子硬件自适应与 Autotune 体系**（[`crates/backend/cuda/src/tuning/encoder.rs`](../../../crates/backend/cuda/src/tuning/encoder.rs)、[`crates/backend/cuda/kernels/encoder-ops/encoder_ops.cu`](../../../crates/backend/cuda/kernels/encoder-ops/encoder_ops.cu)）：
+1. **全算子硬件自适应与 Autotune 体系**（[`crates/backend/cuda/src/tuning/encoder.rs`](../../../crates/backend/cuda/src/tuning/encoder.rs)、[`crates/backend/cuda-kernels/kernels/encoder-ops/encoder_ops.cu`](../../../crates/backend/cuda-kernels/kernels/encoder-ops/encoder_ops.cu)）：
    - 全部 15 类（25 个入口）编码器与视觉塔内核统一接入共享 `tuning::search` 协议与 `~/.cache/infer-cuda/tuning.json` 持久化缓存；
    - 按 `(DeviceProfile, driver_version, driver_build, PTX SHA-256, Shape)` 隔离，修改 PTX 自动失效旧缓存，支持 `--no-autotune`；
    - 运行期零查表/零锁开销（`EncoderWeights` / `EncoderLayer` / `EncoderVisionWeights` 直接持有预解析的 `Copy` 选型）。

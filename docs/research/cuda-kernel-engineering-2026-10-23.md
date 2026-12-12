@@ -15,7 +15,7 @@
 - 45 原有 quack/tvm-ffi 的 uv 缓存目录已消失；本次在独立工作目录安装固定版本构建依赖，完整重建成功。
 - 两个 oxide 原 provenance 指定的编译器后端 `.so` 已消失。统一入口校验哈希并明确失败，不自动换工具链。
 
-技术边界及后续准入方法见 [Kernel 制品工程](../../crates/backend/cuda/kernels/README.md)。
+技术边界及后续准入方法见 [Kernel 制品工程](../../crates/backend/cuda-kernels/kernels/README.md)。
 新增 tile 算子继续采用 cuTile，新增精细 SIMT 默认优先 nvcc，保留有实测优势且可复现的 Rust 实现，FA4 作为第三方离线 AOT 库。
 两个现有 oxide kernel 保留，后续逐算子迁移需要独立数值、CUDA Graph、质量和性能证据。
 

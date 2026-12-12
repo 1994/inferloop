@@ -220,7 +220,7 @@ pub fn artifact_identity() -> &'static str {
     use sha2::{Digest, Sha256};
     static IDENTITY: OnceLock<String> = OnceLock::new();
     IDENTITY.get_or_init(|| {
-        let source = include_str!("../../kernels/simt-attention/simt_attention.cu");
+        let source = include_str!("../../../cuda-kernels/kernels/simt-attention/simt_attention.cu");
         let image = simt_attention_image().unwrap_or(b"aot-unavailable");
         let launch = format!("{HOST_CONTRACT}:{THREADS}:{SUPPORTED_LANES:?}");
         format!(

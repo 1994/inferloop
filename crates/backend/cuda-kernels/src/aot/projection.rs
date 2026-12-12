@@ -1,4 +1,4 @@
-//! AOT implementation of the projection family; kernels live in `projection/*.cu`.
+//! AOT implementation of the projection family; sources live under `kernels/`.
 #![expect(
     unsafe_code,
     reason = "Passes buffers that already carry the contract's guarantee to the driver"
