@@ -37,6 +37,18 @@ impl DraftPooling {
         matches!(self, Self::Separate)
     }
 
+    /// The roofline bound that limits the slot pool's width: the private path's estimate, which
+    /// bounds a pool only when the private path may stand in for it. A pooled proposal sizes its
+    /// pool by memory alone, so the estimate bounds nothing and is not reported as a bound.
+    #[must_use]
+    pub const fn pool_roofline(self, roofline: Option<usize>) -> Option<usize> {
+        if self.serial_roofline() {
+            roofline
+        } else {
+            None
+        }
+    }
+
     /// Whether this draft only runs on a slot pool, so a request it cannot fund fails instead of
     /// running privately.
     #[must_use]

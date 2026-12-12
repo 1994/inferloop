@@ -712,8 +712,8 @@ impl CudaExecutor {
             return Ok(None);
         };
         let selected = self
-            .roofline_bound
-            .filter(|_| self.draft_pooling().serial_roofline())
+            .draft_pooling()
+            .pool_roofline(self.roofline_bound)
             .unwrap_or(maximum)
             .min(plan.quote.width);
         if selected == plan.quote.width {

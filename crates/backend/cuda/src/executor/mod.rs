@@ -31,7 +31,7 @@ use crate::{
     resident::DeviceProgram,
     resident::slot_batch::SlotPool,
 };
-use infer_core::{Error, Result, StateId};
+use infer_core::{Error, Fault, Result, StateId};
 use infer_ir::{DeviceCapabilities, ExecutionProgram, ModelOutput, OutputReadout};
 use infer_model_input::MediaLayout;
 use infer_speculation::{AdaptiveSpeculation, StepTimingCalibrator, Timeline};
@@ -270,9 +270,11 @@ impl CudaExecutor {
             });
             return profile;
         }
+        // Only the roofline that sized the pool is a bound: a pooled draft's pool ignores it, and
+        // reporting it anyway would show a selected width above its own bound.
         profile.concurrency = Some(infer_ir::ConcurrencyInspection {
             memory_bound: self.memory_bound,
-            roofline_bound: self.roofline_bound,
+            roofline_bound: self.draft_pooling().pool_roofline(self.roofline_bound),
             selected: self.slots.as_ref().map_or_else(
                 || self.pool_quote.as_ref().map_or(1, |quote| quote.width),
                 SlotPool::width,
@@ -337,10 +339,13 @@ impl CudaExecutor {
                 let rings = maximum_states;
                 let bytes = fixed_bytes(&geometry, weights.layers.len(), rings)?;
                 if bytes >= state_budget {
-                    return Err(Error::new(
-                        infer_core::ErrorCode::Capacity,
-                        "DFlash2 engine exceeds the state budget",
-                    ));
+                    return Err(Error::from_fault(Fault::DeviceMemoryShort {
+                        what: format!(
+                            "the DFlash2 draft engine (rings for {rings} resident sequences)"
+                        ),
+                        needed: bytes,
+                        available: state_budget,
+                    }));
                 }
                 let engine = Engine::new(loaded.device(), Arc::clone(weights), rings)?;
                 tracing::info!(target: "infer::executor", rings, engine_bytes = bytes,

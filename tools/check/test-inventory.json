@@ -39,13 +39,19 @@
     "cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 602,
+      "src_near": 603,
+      "tests": 0
+    },
+    "cuda-cutile": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 8,
       "tests": 0
     },
     "cuda-kernels": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 31,
+      "src_near": 50,
       "tests": 0
     },
     "diagnose": {
@@ -160,7 +166,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 0,
-      "tests": 22
+      "tests": 23
     },
     "spi": {
       "benches": 0,
@@ -232,16 +238,15 @@
     }
   ],
   "gated": {
-    "all(feature = \"tile\", target_os = \"linux\"": 1,
-    "feature = \"cuda\"": 24,
+    "feature = \"cuda-tile\"": 24,
     "target_os = \"linux\"": 6,
     "target_os = \"macos\"": 1
   },
   "ignored_categories": {
     "attention-gate": 1,
     "cuda-bench": 26,
-    "cuda-device": 189,
-    "cuda-model": 81,
+    "cuda-device": 216,
+    "cuda-model": 82,
     "cuda-nvjpeg": 3,
     "linux-numa": 2,
     "postgres": 3,
@@ -265,11 +270,11 @@
     }
   ],
   "totals": {
-    "all": 1811,
+    "all": 1840,
     "benches": 0,
-    "src": 1317,
+    "src": 1345,
     "src_inline": 0,
-    "src_near": 1317,
-    "tests": 494
+    "src_near": 1345,
+    "tests": 495
   }
 }
