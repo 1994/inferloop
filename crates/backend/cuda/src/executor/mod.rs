@@ -250,6 +250,10 @@ impl CudaExecutor {
         capabilities::identity(self.loaded.device())
     }
 
+    pub(super) fn kernel_matrix(&self) -> infer_ir::HardwareKernelMatrix {
+        capabilities::kernel_matrix(self.loaded.device())
+    }
+
     #[must_use]
     pub fn execution_profile(&self) -> infer_ir::ExecutionProfileInspection {
         let mut profile = self.loaded.execution_profile();

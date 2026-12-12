@@ -117,11 +117,11 @@ impl SelectedBackend {
         match self {
             #[cfg(metal_backend)]
             Self::Metal(b) => {
-                serde_json::json!({"kind":"metal-dataflow","device":b.device_name(),"state":b.inspect(),"capabilities":b.capabilities(),"weight_load":b.load_plan()})
+                serde_json::json!({"kind":"metal-dataflow","device":b.device_name(),"state":b.inspect(),"capabilities":b.capabilities(),"kernel_matrix":b.kernel_matrix(),"weight_load":b.load_plan()})
             }
             #[cfg(cuda_backend)]
             Self::Cuda(b) => {
-                serde_json::json!({"kind":"cuda-resident", "execution":"synchronous", "capabilities":b.capabilities(), "state_pool":b.pool_inspection(), "profile":b.execution_profile()})
+                serde_json::json!({"kind":"cuda-resident", "execution":"synchronous", "capabilities":b.capabilities(), "kernel_matrix":b.kernel_matrix(), "state_pool":b.pool_inspection(), "profile":b.execution_profile()})
             }
         }
     }
@@ -278,6 +278,9 @@ impl BackendProvider for SelectedBackend {
     }
     fn device_identity(&self) -> Option<infer_ir::DeviceIdentity> {
         forward!(self, device_identity)
+    }
+    fn kernel_matrix(&self) -> Option<infer_ir::HardwareKernelMatrix> {
+        forward!(self, kernel_matrix)
     }
     fn formats(&self) -> infer_ir::BackendFormats {
         forward!(self, formats)

@@ -1,20 +1,20 @@
-//! The device objects the host still makes directly: PTX modules, pinned host memory, timing
+//! The device objects the host still makes directly: CUDA modules, pinned host memory, timing
 //! events and the raw stream vendor libraries take.
 use super::Device;
 use crate::tile::backend_error;
-use cuda_core::{CudaContext, DeviceCopy, Function, PinnedHostBuffer};
+use cuda_core::{CudaContext, CudaFunction, CudaModule, DeviceCopy, PinnedHostBuffer};
 use infer_core::Result;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-/// A loaded PTX module; its functions keep it loaded.
-pub struct Module(Arc<cuda_core::Module>);
+/// A loaded CUDA module (fatbin, cubin, or PTX); its functions keep it loaded.
+pub struct Module(Arc<CudaModule>);
 
 impl Module {
     /// The kernel `name` in this module.
     /// # Errors
     /// Returns the driver's failure to find it.
-    pub fn function(&self, name: &str) -> Result<Function> {
+    pub fn function(&self, name: &str) -> Result<CudaFunction> {
         self.0.load_function(name).map_err(backend_error)
     }
 }
@@ -38,13 +38,41 @@ impl Event {
     }
 }
 
+/// Minimum byte alignment required for fatbin header fields read by the CUDA driver.
+const FATBIN_ALIGNMENT: usize = 8;
+
+/// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
+/// `preprocess_batch.cu` during Linux `tile` builds.
+const IMAGE_PREPROCESS_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/image-preprocess.fatbin"));
+
+/// Embedded multi-architecture fatbin for CUDA image preprocessing when built with `tile`.
+#[must_use]
+pub const fn image_preprocess_image() -> Option<&'static [u8]> {
+    Some(IMAGE_PREPROCESS_FATBIN)
+}
+
 impl Device {
+    /// Load an in-memory CUDA module image (fatbin, cubin, or PTX) for this device.
+    /// # Errors
+    /// Returns the driver's failure to load it.
+    pub fn load_image(&self, image: &[u8]) -> Result<Module> {
+        let context = CudaContext::new(self.ordinal()).map_err(backend_error)?;
+        let loaded = if (image.as_ptr() as usize).is_multiple_of(FATBIN_ALIGNMENT) {
+            context.load_module_from_image(image)
+        } else {
+            let aligned = image.to_vec();
+            context.load_module_from_image(&aligned)
+        };
+        loaded.map(Module).map_err(backend_error)
+    }
+
     /// Load `ptx`, which the driver compiles for this device.
     /// # Errors
     /// Returns the driver's failure to load it.
     pub fn load_ptx(&self, ptx: &str) -> Result<Module> {
-        self.stream()
-            .device()
+        let context = CudaContext::new(self.ordinal()).map_err(backend_error)?;
+        context
             .load_module_from_ptx_src(ptx)
             .map(Module)
             .map_err(backend_error)

@@ -15,7 +15,7 @@
     "cli": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 36,
+      "src_near": 37,
       "tests": 2
     },
     "compiler": {
@@ -33,13 +33,13 @@
     "cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 571,
+      "src_near": 584,
       "tests": 0
     },
     "cuda-kernels": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 24,
+      "src_near": 30,
       "tests": 0
     },
     "diagnose": {
@@ -57,20 +57,20 @@
     "frontdoor": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 178,
+      "src_near": 180,
       "tests": 13
     },
     "input": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 85,
+      "src_near": 96,
       "tests": 0
     },
     "ir": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 14,
-      "tests": 30
+      "src_near": 17,
+      "tests": 34
     },
     "kernel-api": {
       "benches": 0,
@@ -82,13 +82,13 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 2,
-      "tests": 10
+      "tests": 14
     },
     "metal": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 9,
-      "tests": 25
+      "src_near": 17,
+      "tests": 29
     },
     "observe": {
       "benches": 0,
@@ -99,7 +99,7 @@
     "package": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 87,
+      "src_near": 105,
       "tests": 82
     },
     "quality": {
@@ -118,7 +118,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 27,
-      "tests": 108
+      "tests": 109
     },
     "sampling": {
       "benches": 0,
@@ -238,6 +238,7 @@
     "real MTP2 checkpoint/CUDA; validates pooled quotes without resident home programs": 1,
     "real MTP2 checkpoint/CUDA; validates private slot binding, admission and reset accounting": 1,
     "real Qwen text checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL": 1,
+    "real Qwen3-Omni thinker, reference rows and CUDA; run inside safe-run with INFER_TEST_MODEL and INFER_TEST_AUDIO_REFERENCE": 1,
     "real Qwen3-VL checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL": 1,
     "real Qwen3-VL text checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL": 1,
     "release CUDA performance diagnostic; run inside safe-run": 1,
@@ -260,7 +261,7 @@
     "requires CUDA hardware; new F32-state/F64-reference contract": 1,
     "requires CUDA hardware; root runs release serially": 3,
     "requires CUDA hardware; run explicitly inside tools/bench/safe-run.sh": 5,
-    "requires CUDA hardware; run inside safe-run": 36,
+    "requires CUDA hardware; run inside safe-run": 41,
     "requires CUDA hardware; run release inside safe-run": 1,
     "requires CUDA hardware; run under safe-run": 30,
     "requires CUDA hardware; run under safe-run in release": 1,
@@ -352,11 +353,11 @@
     }
   ],
   "totals": {
-    "all": 1627,
+    "all": 1702,
     "benches": 0,
-    "src": 1194,
+    "src": 1256,
     "src_inline": 0,
-    "src_near": 1194,
-    "tests": 433
+    "src_near": 1256,
+    "tests": 446
   }
 }

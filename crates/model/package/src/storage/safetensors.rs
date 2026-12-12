@@ -1,6 +1,8 @@
 use crate::constants::F32_BYTES;
 use crate::constants::F32_BYTES_U64;
 use infer_core::{Error, ErrorCode, Result};
+#[cfg(unix)]
+use memmap2::Advice;
 use serde::de::Error as DeError;
 use serde::de::MapAccess;
 use serde::de::Visitor as DeVisitor;
@@ -47,6 +49,8 @@ const F16_SUBNORMAL_F32_EXPONENT: u32 = F16_TO_F32_EXPONENT_DELTA + 1;
 const F16_MANTISSA_TO_F32_SHIFT: u32 = F32_MANTISSA_BITS - F16_MANTISSA_BITS;
 /// Exponent field of a BF16 bit pattern.
 const BF16_EXPONENT_FIELD_MASK: u16 = 0x7f80;
+/// Block size for branchless BF16 finiteness scanning.
+const BF16_VALIDATE_BLOCK_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TensorDtype {
@@ -305,8 +309,13 @@ impl SafetensorsFile {
         if end != data_len {
             return Err(Error::invalid("unindexed trailing tensor payload"));
         }
+        let mapping = map_weights(&file)?;
+        #[cfg(unix)]
+        if mapping.advise(Advice::Sequential).is_err() {
+            // Best-effort OS readahead hint for single-pass weight loading.
+        }
         Ok(Self {
-            mapping: map_weights(&file)?,
+            mapping,
             path: path.to_owned(),
             tensors,
             data_start,
@@ -432,7 +441,28 @@ fn half_to_f32(bits: u16) -> f32 {
     f32::from_bits(output)
 }
 
-fn validate_float_bytes(input: &[u8], dtype: TensorDtype) -> Result<()> {
+fn bf16_bytes_all_finite(input: &[u8]) -> bool {
+    for block in input.chunks(BF16_VALIDATE_BLOCK_BYTES) {
+        let mut has_non_finite = false;
+        for pair in block.as_chunks::<2>().0 {
+            has_non_finite |=
+                u16::from_le_bytes(*pair) & BF16_EXPONENT_FIELD_MASK == BF16_EXPONENT_FIELD_MASK;
+        }
+        if has_non_finite {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validate that `input` is element-aligned and contains only finite floating-point values.
+/// # Errors
+/// Returns an invalid-input or unsupported error for unaligned, non-finite, or unsupported payloads.
+pub fn validate_float_bytes(input: &[u8], dtype: TensorDtype) -> Result<()> {
+    let width = usize::try_from(dtype.bytes()).map_err(|_| Error::invalid("weight byte width"))?;
+    if !input.len().is_multiple_of(width) {
+        return Err(Error::invalid("unaligned float payload"));
+    }
     let valid =
         match dtype {
             TensorDtype::F32 => input
@@ -440,9 +470,7 @@ fn validate_float_bytes(input: &[u8], dtype: TensorDtype) -> Result<()> {
                 .0
                 .iter()
                 .all(|b| f32::from_le_bytes(*b).is_finite()),
-            TensorDtype::BF16 => input.as_chunks::<2>().0.iter().all(|b| {
-                u16::from_le_bytes(*b) & BF16_EXPONENT_FIELD_MASK != BF16_EXPONENT_FIELD_MASK
-            }),
+            TensorDtype::BF16 => bf16_bytes_all_finite(input),
             TensorDtype::F16 => input.as_chunks::<2>().0.iter().all(|b| {
                 u16::from_le_bytes(*b) & F16_EXPONENT_FIELD_MASK != F16_EXPONENT_FIELD_MASK
             }),
@@ -459,10 +487,6 @@ fn validate_float_bytes(input: &[u8], dtype: TensorDtype) -> Result<()> {
 /// # Errors
 /// Returns a format, alignment, numeric, or size overflow error for invalid input.
 pub fn convert_float_bytes(input: &[u8], dtype: TensorDtype) -> Result<Vec<u8>> {
-    let width = usize::try_from(dtype.bytes()).map_err(|_| Error::invalid("weight byte width"))?;
-    if !input.len().is_multiple_of(width) {
-        return Err(Error::invalid("unaligned float payload"));
-    }
     validate_float_bytes(input, dtype)?;
     if dtype == TensorDtype::F32 {
         return Ok(input.to_vec());
@@ -546,3 +570,6 @@ pub fn map_weights(file: &File) -> Result<memmap2::Mmap> {
     // loaded (the SafetensorsFile contract); deploy replacements by rename.
     unsafe { memmap2::MmapOptions::new().map(file) }.map_err(io_error)
 }
+
+#[cfg(test)]
+mod tests;

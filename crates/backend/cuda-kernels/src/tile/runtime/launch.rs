@@ -5,7 +5,7 @@
 //! keeps their memory alive through each buffer's owner.
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::recording::Foreign;
-use cuda_core::{Function, launch_kernel, launch_kernel_pdl};
+use cuda_core::{CudaFunction as Function, launch_kernel, launch_kernel_pdl};
 use infer_core::{Error, ErrorCode, Result};
 use std::ffi::c_void;
 use std::ptr;

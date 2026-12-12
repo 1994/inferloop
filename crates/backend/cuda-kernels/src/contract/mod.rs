@@ -18,6 +18,8 @@ pub mod plan;
 pub mod ple;
 pub mod recording;
 pub mod target;
+#[cfg(any(test, feature = "tile"))]
+pub(crate) mod toolchain;
 pub mod vision;
 
 pub use attention::{

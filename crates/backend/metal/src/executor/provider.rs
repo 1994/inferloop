@@ -8,7 +8,8 @@ use infer_core::{DeviceId, Error, ErrorCode, Result, StateId};
 use infer_ir::GroupedIntFormat;
 use infer_ir::{
     DType, DeviceBackend, DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming,
-    KvCacheInspection, MetalCapabilities, ModelIr, PageGrowth, StepPlan, TaskOutput, TimingSource,
+    HardwareKernelMatrix, KernelTierCapability, KernelTierStatus, KvCacheInspection,
+    MetalCapabilities, ModelIr, PageGrowth, StepPlan, TaskOutput, TimingSource,
 };
 use infer_spi::{BackendProvider, StateReservation};
 use metal::MTLCommandBufferStatus;
@@ -94,6 +95,22 @@ impl BackendProvider for MetalBackend {
             architecture: "metal".into(),
             pci_address: None,
             memory_bytes: self.config.memory_bytes,
+        })
+    }
+    fn kernel_matrix(&self) -> Option<HardwareKernelMatrix> {
+        let tier = |name: &str, status: KernelTierStatus| KernelTierCapability {
+            tier: name.to_owned(),
+            status,
+        };
+        Some(HardwareKernelMatrix {
+            architecture: "metal".into(),
+            tiers: vec![
+                tier("metal_shaders", KernelTierStatus::Active),
+                tier("simdgroup_matrix", KernelTierStatus::Active),
+                tier("unified_memory_kv", KernelTierStatus::Active),
+                tier("speculation", KernelTierStatus::Unsupported),
+                tier("multimodal", KernelTierStatus::Unsupported),
+            ],
         })
     }
     fn capabilities(&self) -> DeviceCapabilities {

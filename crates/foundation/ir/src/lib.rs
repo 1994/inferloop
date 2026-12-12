@@ -41,7 +41,8 @@ pub use hardware::{
     AffineFormat, BackendFormats, BackendKind, BackendRequirements, CapabilityRequirements,
     CheckpointFormat, CodeOffset, CudaRequirements, DeviceBackend, DeviceCapabilities,
     DeviceIdentity, ExecutableEncoding, GROUPED_INT_MAX_GROUPS, GROUPED_INT_SPAN, GroupedIntFormat,
-    KvCacheEncoding, MetalCapabilities, MetalRequirements, NvidiaArchitecture, NvidiaCapabilities,
+    HardwareKernelMatrix, KernelTierCapability, KernelTierStatus, KvCacheEncoding,
+    MetalCapabilities, MetalRequirements, NvidiaArchitecture, NvidiaCapabilities,
     SpeculationCapability,
 };
 pub use image::{

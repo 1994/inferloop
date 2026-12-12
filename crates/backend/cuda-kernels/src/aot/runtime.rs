@@ -36,7 +36,7 @@ mod timing;
 pub use super::driver::Function;
 pub use events::{SyncEvent, record_event, timing_event};
 pub use half::{bf16, f16};
-pub use handles::{CudaEvent, Event, Module, PinnedHostBuffer};
+pub use handles::{CudaEvent, Event, Module, PinnedHostBuffer, image_preprocess_image};
 pub use launch::{Argument, KernelLaunch};
 pub use operation::{Operation, Pending};
 pub use readback::{Copies, Flight, Pinned, Readback};

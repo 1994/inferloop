@@ -1,6 +1,6 @@
 use crate::contract::target::{Arch, ImageKernel};
 use infer_core::Result;
-use infer_ir::DType;
+use infer_ir::{DType, KernelTierStatus};
 
 #[test]
 fn maps_known_and_unknown_compute_capabilities() {
@@ -54,13 +54,18 @@ fn image_program_selection_uses_compute_capability_and_driver() -> Result<()> {
 
 #[test]
 fn native_fp4_is_a_capability_not_a_storage_policy() {
-    assert!(Arch::Sm120.supports_compute(DType::Fp4E2M1));
-    assert!(!Arch::Sm90.supports_compute(DType::Fp4E2M1));
+    for blackwell in [Arch::Sm100, Arch::Sm103, Arch::Sm120] {
+        assert!(blackwell.supports_compute(DType::Fp4E2M1));
+        assert!(blackwell.supports_compute(DType::Fp8E4M3));
+        assert!(blackwell.require_native_nvfp4().is_ok());
+    }
+    for fp8_only in [Arch::Sm89, Arch::Sm90] {
+        assert!(fp8_only.supports_compute(DType::Fp8E4M3));
+        assert!(!fp8_only.supports_compute(DType::Fp4E2M1));
+        assert!(fp8_only.require_native_nvfp4().is_err());
+    }
     assert!(!Arch::from_sm(99, 9).supports_compute(DType::Fp4E2M1));
-    assert!(Arch::Sm90.supports_compute(DType::Fp8E4M3));
     assert!(Arch::from_sm(99, 9).supports_compute(DType::Bf16));
-    assert!(Arch::Sm120.require_native_nvfp4().is_ok());
-    assert!(Arch::Sm90.require_native_nvfp4().is_err());
     assert!(Arch::from_sm(99, 9).require_native_nvfp4().is_err());
 }
 
@@ -69,6 +74,88 @@ fn specialized_facts_stay_unknown_until_sourced() {
     assert!(Arch::Sm120.has_simt_artifacts());
     assert!(!Arch::Sm89.has_simt_artifacts());
     assert!(Arch::Sm89.tensor_rates().is_none());
+}
+
+#[test]
+fn hardware_support_table_reports_kernel_tiers_and_roofline_rates() {
+    let a100 = Arch::Sm80.hardware_support();
+    assert!(a100.kernels.fatbins_sm75 && a100.kernels.fatbins_sm80);
+    assert!(!a100.kernels.pdl_and_clusters && !a100.kernels.fa4_bf16 && !a100.kernels.native_fp8);
+    let a100_rates = a100.tensor_rates.expect("Sm80 tensor rates");
+    assert!(a100_rates.fp8.is_none() && a100_rates.fp4.is_none());
+
+    let h200 = Arch::Sm90.hardware_support();
+    assert!(h200.kernels.pdl_and_clusters && h200.kernels.fa4_bf16 && h200.kernels.native_fp8);
+    assert!(!h200.kernels.native_nvfp4 && !h200.kernels.fa4_f16);
+    let h200_rates = h200.tensor_rates.expect("Sm90 tensor rates");
+    assert!(h200_rates.fp8.is_some() && h200_rates.fp4.is_none());
+
+    let b200 = Arch::Sm100.hardware_support();
+    let b300 = Arch::Sm103.hardware_support();
+    assert!(b200.kernels.fa4_bf16 && b200.kernels.native_nvfp4 && b200.kernels.pdl_and_clusters);
+    assert!(b300.kernels.fa4_bf16 && b300.kernels.native_nvfp4 && b300.kernels.pdl_and_clusters);
+    let b200_rates = b200.tensor_rates.expect("Sm100 tensor rates");
+    let b300_rates = b300.tensor_rates.expect("Sm103 tensor rates");
+    assert!(b300_rates.fp4.expect("Sm103 fp4") > b200_rates.fp4.expect("Sm100 fp4"));
+    assert_eq!(b200_rates.fp8, b300_rates.fp8);
+
+    let rtx5090 = Arch::Sm120.hardware_support();
+    assert!(rtx5090.kernels.fa4_bf16 && rtx5090.kernels.fa4_f16 && rtx5090.kernels.oxide_simt);
+    assert!(rtx5090.kernels.native_nvfp4);
+
+    let future = Arch::from_sm(13, 0).hardware_support();
+    assert!(
+        future.kernels.fatbins_sm75
+            && future.kernels.fatbins_sm80
+            && future.kernels.pdl_and_clusters
+    );
+    assert!(future.tensor_rates.is_none());
+
+    let h200_matrix = Arch::Sm90.kernel_matrix();
+    assert_eq!(h200_matrix.architecture, "sm_90");
+    assert_eq!(
+        h200_matrix
+            .tiers
+            .iter()
+            .find(|t| t.tier == "fa4_bf16")
+            .map(|t| t.status),
+        Some(KernelTierStatus::Active)
+    );
+    assert_eq!(
+        h200_matrix
+            .tiers
+            .iter()
+            .find(|t| t.tier == "roofline_concurrency")
+            .map(|t| t.status),
+        Some(KernelTierStatus::Active)
+    );
+    assert_eq!(
+        h200_matrix
+            .tiers
+            .iter()
+            .find(|t| t.tier == "native_nvfp4")
+            .map(|t| t.status),
+        Some(KernelTierStatus::Unsupported)
+    );
+
+    let ada_matrix = Arch::Sm89.kernel_matrix();
+    assert_eq!(ada_matrix.architecture, "sm_89");
+    assert_eq!(
+        ada_matrix
+            .tiers
+            .iter()
+            .find(|t| t.tier == "fa4_bf16")
+            .map(|t| t.status),
+        Some(KernelTierStatus::Fallback)
+    );
+    assert_eq!(
+        ada_matrix
+            .tiers
+            .iter()
+            .find(|t| t.tier == "roofline_concurrency")
+            .map(|t| t.status),
+        Some(KernelTierStatus::Fallback)
+    );
 }
 
 #[test]

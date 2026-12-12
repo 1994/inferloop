@@ -118,6 +118,8 @@ pub enum Command {
     InspectPackage(commands::InspectPackageOptions),
     /// Encode plain text or package chat template with native Rust assets.
     Tokenize(commands::TokenizeOptions),
+    /// Inspect active GPU kernel-tier readiness and measured tuning table records.
+    Tuning(commands::TuningOptions),
 }
 
 impl Cli {

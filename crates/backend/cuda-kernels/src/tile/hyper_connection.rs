@@ -13,19 +13,16 @@ use crate::contract::hyper_connection::{
 use crate::contract::kernels::{ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBuffers, StateBuffer};
 use crate::contract::plan::PoolDeltaPlan;
 use crate::contract::recording::{Foreign, Recording};
-use crate::tile::backend_error;
-use crate::tile::runtime::{Argument, KernelLaunch};
-use cuda_core::{Device, Function};
+use crate::tile::fatbin::{LoadedFatbin, MIN_SM75};
+use crate::tile::runtime::{Argument, Function, KernelLaunch};
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// SM90+ PTX with programmatic dependent launch (Hopper and Blackwell).
-const PTX_SM90: &str = include_str!("../../../cuda/kernels/hyper-ops/hyper-ops-sm90.ptx");
-/// Portable SM75+ PTX without programmatic dependent launch (Turing, Ampere, Ada).
-const PTX_PORTABLE: &str =
-    include_str!("../../../cuda/kernels/hyper-ops-portable/hyper-ops-sm75.ptx");
+/// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
+/// `hyper_ops.cu`, enabling PDL on `SM_90+`.
+const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hyper-ops.fatbin"));
 /// Threads per block for elementwise launches.
 pub(super) const THREADS: u32 = 256;
 /// Warp width.
@@ -84,18 +81,13 @@ struct Entries {
 }
 
 fn load_module(ordinal: usize) -> Result<Option<Arc<Entries>>> {
-    let device = Device::new(ordinal).map_err(backend_error)?;
-    let (module, pdl) = match device.load_module_from_ptx_src(PTX_SM90) {
-        Ok(module) => (module, true),
-        Err(_) => match device.load_module_from_ptx_src(PTX_PORTABLE) {
-            Ok(module) => (module, false),
-            Err(_) => return Ok(None),
-        },
+    let Some(module) = LoadedFatbin::load(ordinal, "hyper-ops", MIN_SM75, FATBIN)? else {
+        return Ok(None);
     };
+    let pdl = module.has_pdl();
     let mut functions = BTreeMap::new();
     for name in ENTRIES {
-        let function = module.load_function(name).map_err(backend_error)?;
-        functions.insert(name, Arc::new(function));
+        functions.insert(name, module.function(name)?);
     }
     Ok(Some(Arc::new(Entries { functions, pdl })))
 }

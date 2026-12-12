@@ -24,10 +24,16 @@ fn incomplete_or_overflowing_roofline_facts_are_not_published() {
 #[test]
 fn unknown_architectures_do_not_inherit_another_familys_tensor_rate() {
     assert!(Arch::from_sm(99, 9).tensor_rates().is_none());
+    let ampere = Arch::Sm80.tensor_rates().unwrap();
+    assert!(ampere.fp8.is_none() && ampere.fp4.is_none());
     let hopper = Arch::Sm90.tensor_rates().unwrap();
-    assert!(hopper.fp4.is_none());
+    assert!(hopper.fp4.is_none() && hopper.fp8.is_some());
+    let b200 = Arch::Sm100.tensor_rates().unwrap();
+    let b300 = Arch::Sm103.tensor_rates().unwrap();
+    assert!(b200.fp4.unwrap() > b200.fp8.unwrap());
+    assert!(b300.fp4.unwrap() > b200.fp4.unwrap());
     let blackwell = Arch::Sm120.tensor_rates().unwrap();
-    assert!(blackwell.fp4.unwrap() > blackwell.fp8);
+    assert!(blackwell.fp4.unwrap() > blackwell.fp8.unwrap());
 }
 
 #[test]

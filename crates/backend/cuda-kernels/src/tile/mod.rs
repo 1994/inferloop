@@ -28,6 +28,7 @@ use vision::TileVision;
 pub mod attention;
 mod block_residual;
 mod encoder;
+mod fatbin;
 mod hyper_connection;
 mod identities;
 pub mod identity;

@@ -10,7 +10,7 @@
 |---|---|---|
 | 设备生命周期、buffer、CUDA Graph、调度 | Rust + CUDA Rust host runtime | 共用 stream、内存和错误处理 |
 | 通用 tile 算子、投影、融合 | cuTile Rust | 新增 tile 算子的首选，沿用现有 Cargo 工具链 |
-| 必须控制 warp、共享内存、向量访存和运算顺序的 SIMT | CUDA C++ / nvcc AOT | 新增手写 SIMT 的默认入口；只生成 PTX，无 C++ host runtime |
+| 必须控制 warp、共享内存、向量访存和运算顺序的 SIMT | CUDA C++ / nvcc Fatbin | 新增手写 SIMT 的默认入口；构建期编成多架构 fatbin（原生 cubin + PTX 兜底），无 C++ host runtime |
 | 已有 Rust SIMT attention | 固定 cuda-oxide 0.4.0（stable Rust 1.99.1） | 保留已验证实现；有实测收益且工具链可复现时允许扩展 |
 | FA4 tensor-core attention | 固定上游 CuTe DSL 离线 AOT | 作为第三方库管理；Python 只用于生成，运行时是固定 C ABI |
 | cuBLASLt 等厂商库 | 已有 Rust adapter | 使用库算法，不复制为新的自研 kernel 系统 |
@@ -37,10 +37,11 @@ cuTile 和 cuda-oxide 属于 [NVIDIA CUDA Rust](https://nvidia.github.io/cuda-ru
 
 | 交付 | 适用 | 制品 | 校验 |
 |---|---|---|---|
-| 内嵌（`kernels`） | 13.x 上已验证的 kernel | PTX 入库，编译时嵌入 | `kernels.py verify` 校验哈希与来源 |
-| Sidecar（`sidecar`） | 需要 SASS 的设备，比如 sm_89 / 驱动 550 | cubin 是构建产物，不入库 | 工具链 pin，加载时校验 manifest 与 digest |
+| 构建期编译（`build.rs`） | `dense-gemv`、`encoder-ops`、`expert-ops`、`grouped-int-dot`、`hyper-ops`、`inkling-ops`、`image-preprocess` | 源码入库，Linux `tile` 构建时由 `nvcc --fatbin --compress-mode=size` 编入 `OUT_DIR` 并以 `include_bytes!` 嵌入（含主流 SM 原生 SASS cubin + PTX 兜底） | 确定性浮点参数；CI 用 CUDA 13.2 保证 cubin/PTX 9.2 向下兼容 |
+| 冻结内嵌（`kernels`） | `oxide-attention`、`fa4-attention*`、`shared/vector-attention`、`image-preprocess*` | PTX / AOT bundle 入库，编译时嵌入 | `kernels.py verify` 校验哈希、来源与便携 PTX ≤ 9.2 |
+| Sidecar（`sidecar`） | 需要 SASS 的设备，比如 sm_89 / 驱动 550 | cubin 是构建产物，不入库 | 最低工具链基线，加载时校验 manifest 与 digest |
 
-内嵌制品保持入库：打包 CI 没有 nvcc，oxide 和 FA4 的生成器也难以进入 CI，而且制品哈希是调优缓存身份的一部分。
+活跃手写 CUDA C++ 内核通过 `crates/backend/cuda-kernels/build.rs` 在构建期直接由本机/CI 的 `nvcc --fatbin --compress-mode=size` 编译为压缩多架构 fatbin（内含 `sm_75`～`sm_120` 原生 SASS cubin，零冷启动 JIT，并附带便携 PTX 作为未来架构兜底），不再签入 `.ptx` 产物，从而无需在清单中锁死单一 `nvcc` 版本；`oxide` 和 `FA4` 仍保留冻结内嵌制品。
 
 ## 清单与验收
 
@@ -50,7 +51,7 @@ make check-cuda-artifacts
 python3 tools/cuda/kernels.py verify --kernel oxide-attention
 ```
 
-一个清单登记 14 组制品的生成器、源文件、PTX、目标架构、符号和数值 profile。
+`tools/cuda/kernels.json` 登记 9 组冻结/legacy 制品的生成器、源文件、PTX、目标架构、符号和数值 profile。
 新增制品目录或 PTX 未登记会失败。源码和产物 SHA256 继续由原有 provenance/manifest
 持有，避免复制第二套哈希。6 个 `verify-artifact.py` 仅兼容转发到统一入口。
 

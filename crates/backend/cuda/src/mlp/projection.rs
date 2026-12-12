@@ -37,22 +37,29 @@ impl<T: DType> Clone for Matrix<T> {
 }
 
 impl<T: DType> Matrix<T> {
+    /// Wrap an already-uploaded row-major `[rows, columns]` device allocation.
+    /// # Errors
+    /// Rejects a `shape` that is not a matrix covering `memory`.
+    pub fn from_allocation(memory: Allocation<T>, shape: &[usize]) -> Result<Self> {
+        let &[rows, columns] = shape else {
+            return Err(Error::invalid("weight matrix rank"));
+        };
+        if rows.checked_mul(columns) != Some(memory.len()) {
+            return Err(Error::invalid("weight matrix shape"));
+        }
+        Ok(Self {
+            memory,
+            rows,
+            columns,
+        })
+    }
+
     /// A copy of the row-major `values`, complete when this returns.
     /// # Errors
     /// Rejects a `shape` that is not a matrix covering `values`, or a failed allocation or
     /// transfer.
     pub fn upload(device: &CudaDevice, values: Vec<T>, shape: &[usize]) -> Result<Self> {
-        let &[rows, columns] = shape else {
-            return Err(Error::invalid("weight matrix rank"));
-        };
-        if rows.checked_mul(columns) != Some(values.len()) {
-            return Err(Error::invalid("weight matrix shape"));
-        }
-        Ok(Self {
-            memory: device.runtime().upload(values)?,
-            rows,
-            columns,
-        })
+        Self::from_allocation(device.runtime().upload(values)?, shape)
     }
 
     #[must_use]

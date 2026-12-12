@@ -3,6 +3,7 @@
 //! Tuning keys embed these values in their own formats, so each is exposed as the compiler reports
 //! it: changing a formatting here would invalidate every cached entry.
 use super::identities;
+use crate::contract::toolchain;
 use crate::tile::backend_error;
 use cutile::cutile_compiler::cuda_tile_runtime_utils as compiler;
 use cutile::cutile_compiler::hints::CompileOptions;
@@ -22,6 +23,13 @@ pub fn compiler() -> &'static str {
 #[must_use]
 pub fn bytecode_override() -> Option<OsString> {
     compiler::bytecode_override()
+}
+
+/// Check that `tileiras` is reachable before initializing kernels or loading weights.
+/// # Errors
+/// Returns `ErrorCode::Backend` with PATH/installation guidance when `tileiras` is missing.
+pub fn check_compiler() -> Result<()> {
+    toolchain::check_tileiras()
 }
 
 /// Keep compiled kernels in the default on-disk cache, so later processes skip the compile.

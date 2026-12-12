@@ -571,7 +571,7 @@ const SHIPPED_BASELINE: &str = include_str!("../baselines/tuning.json");
 /// Parse the shipped baseline once per process.
 /// # Errors
 /// Rejects a malformed embedded baseline, which would be a packaging mistake.
-pub(crate) fn shipped_table() -> Result<&'static TilingTable> {
+pub fn shipped_table() -> Result<&'static TilingTable> {
     static SHIPPED: OnceLock<TilingTable> = OnceLock::new();
     if let Some(table) = SHIPPED.get() {
         return Ok(table);
@@ -728,6 +728,7 @@ pub(crate) fn select_tiling(
     if let Some(tiling) = cached {
         return Ok(tiling);
     }
+    tracing::info!(target: "infer::load", phase = "tuning", tile = %key, "autotuning projection tile");
     let trial = match tune(device, weight) {
         Ok(trial) => trial,
         Err(error) => {

@@ -40,12 +40,12 @@ mod transfer;
 
 /// Element types the host names, re-exported so it does not reach into cuTile for them.
 pub use cuda_core::{
-    CudaContext, CudaEvent, DType, DeviceCopy, DriverError, Function, PinnedHostBuffer, Stream,
-    f4e2m1fnx2, f8e4m3fn,
+    CudaContext, CudaEvent, CudaFunction as Function, DType, DeviceCopy, DriverError,
+    PinnedHostBuffer, Stream, f4e2m1fnx2, f8e4m3fn,
 };
 pub use cutile::half::{bf16, f16};
 pub use events::{SyncEvent, record_event, timing_event};
-pub use handles::{Event, Module};
+pub use handles::{Event, Module, image_preprocess_image};
 pub use info::{Attribute, driver_version};
 pub use launch::{Argument, KernelLaunch};
 pub use operation::{Operation, Pending};

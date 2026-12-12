@@ -64,6 +64,9 @@ impl BackendProvider for CudaBackend {
     fn device_identity(&self) -> Option<infer_ir::DeviceIdentity> {
         Some(self.view.device.clone())
     }
+    fn kernel_matrix(&self) -> Option<infer_ir::HardwareKernelMatrix> {
+        Some(self.view.kernel_matrix.clone())
+    }
     fn control_ready(&self) -> bool {
         !self.busy && self.fatal.is_none()
     }

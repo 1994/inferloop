@@ -1,7 +1,9 @@
 use super::experts;
-use super::head_padding::{HeadPadding, rotary_frequencies};
+use super::head_padding::{HeadPadding, Pad, rotary_frequencies};
 use super::kv_scales;
-use super::{Draft, LoadOptions, floats, phase};
+use super::phase::{self, LoadProgress};
+use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
+use super::{Draft, LoadOptions, floats};
 use crate::constants::FUSED_VERIFY_LANES;
 use crate::constants::GIB;
 use crate::constants::MAX_PREFILL_LANES;
@@ -18,10 +20,10 @@ use crate::{
     resident::{FusionWeights, ProgramWeights, PromptScratchRegistry},
 };
 use infer_core::{Error, OpId, Result, TensorId};
-use infer_cuda_kernels::runtime::bf16;
+use infer_cuda_kernels::runtime::{Allocation, bf16};
 use infer_ir::{DataflowGraph, KvCacheEncoding, TensorOp, TensorStorage};
 use infer_model_input::mrope::axes as mrope_axes;
-use infer_models::{QuantizedPackage, TensorDtype, WeightSource};
+use infer_models::{DeviceWeight, QuantizedPackage, TensorDtype, WeightSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -53,10 +55,6 @@ pub(super) fn load(
         autotune: options.autotune,
     };
     let mut weights = empty_weights(device, options);
-    let weights_phase = phase::Phase::start(
-        "weights",
-        format!("binding {} checkpoint weights", package.weights.len()),
-    );
     bind_tensors(
         device,
         profile,
@@ -65,9 +63,7 @@ pub(super) fn load(
         &mut tuning,
         &mut weights,
         padding,
-    )
-    .map_err(|e| weights_phase.fail(&e))?;
-    weights_phase.finish();
+    )?;
     weights.exact_lm_head = ExactLmHeadIndex::try_build(device, &package.graph, &weights)?;
     add_rope(
         device,
@@ -189,6 +185,40 @@ fn grouped_norm_offsets(graph: &DataflowGraph) -> BTreeMap<TensorId, f32> {
         .collect()
 }
 
+struct BindingTargets<'a> {
+    device: &'a CudaDevice,
+    profile: &'a DeviceProfile,
+    tuning_source: &'a TilingSource<'a>,
+    tuning: &'a mut TuningReport,
+    weights: &'a mut ProgramWeights,
+    padding: &'a HeadPadding,
+}
+
+fn non_bank_weight_totals(
+    package: &QuantizedPackage,
+    bank_ids: &BTreeSet<TensorId>,
+) -> Result<(usize, u64)> {
+    let mut total = 0usize;
+    let mut total_bytes = 0u64;
+    for tensor in &package.graph.tensors {
+        let TensorStorage::Weight { slot } = &tensor.storage else {
+            continue;
+        };
+        if bank_ids.contains(&tensor.id) {
+            continue;
+        }
+        let source = package
+            .weights
+            .get(slot)
+            .ok_or_else(|| Error::invalid("missing graph weight"))?;
+        total += 1;
+        total_bytes = total_bytes
+            .checked_add(source.data().bytes)
+            .ok_or_else(|| Error::invalid("backbone weight byte total overflow"))?;
+    }
+    Ok((total, total_bytes))
+}
+
 fn bind_tensors(
     device: &CudaDevice,
     profile: &DeviceProfile,
@@ -198,9 +228,39 @@ fn bind_tensors(
     weights: &mut ProgramWeights,
     padding: &HeadPadding,
 ) -> Result<()> {
-    let (banks, bank_ids) = experts::load(device, package)?;
+    let mut stager = WeightStager::new(device)?;
+    let (banks, bank_ids) = experts::load(device, package, &mut stager)?;
     weights.expert_banks = banks;
     allocate_ple_staging(device, &package.graph, weights)?;
+    let (total, total_bytes) = non_bank_weight_totals(package, &bank_ids)?;
+    let mut progress = LoadProgress::start(
+        "weights",
+        format!("binding {total} backbone weights"),
+        total,
+        total_bytes,
+    );
+    let mut targets = BindingTargets {
+        device,
+        profile,
+        tuning_source,
+        tuning,
+        weights,
+        padding,
+    };
+    bind_non_bank_tensors(package, &mut targets, &bank_ids, &mut stager, &mut progress)
+        .map_err(|e| progress.fail(&e))?;
+    stager.finish().map_err(|e| progress.fail(&e))?;
+    progress.finish();
+    Ok(())
+}
+
+fn bind_non_bank_tensors(
+    package: &mut QuantizedPackage,
+    targets: &mut BindingTargets<'_>,
+    bank_ids: &BTreeSet<TensorId>,
+    stager: &mut WeightStager<'_>,
+    progress: &mut LoadProgress,
+) -> Result<()> {
     let projections = graph_input_set(&package.graph, |op| *op == TensorOp::Linear, 1);
     let embeddings = graph_input_set(&package.graph, |op| *op == TensorOp::Embedding, 0);
     let grouped_norm_offsets = grouped_norm_offsets(&package.graph);
@@ -208,7 +268,9 @@ fn bind_tensors(
         .graph
         .tensors
         .iter()
-        .filter(|tensor| matches!(tensor.storage, TensorStorage::Weight { .. }))
+        .filter(|tensor| {
+            matches!(tensor.storage, TensorStorage::Weight { .. }) && !bank_ids.contains(&tensor.id)
+        })
         .count();
     let mut done = 0;
     for tensor in package.graph.tensors.clone() {
@@ -223,40 +285,26 @@ fn bind_tensors(
             .get(&slot)
             .ok_or_else(|| Error::invalid("missing graph weight"))?
             .clone();
-        let pad = padding.weights.get(&tensor.id);
+        let pad = targets.padding.weights.get(&tensor.id);
         if projections.contains(&tensor.id) {
-            let projection = match pad {
-                Some(pad) => {
-                    ProjectionWeight::load_padded(device, package, &source, pad, &tensor.shape)?
-                }
-                None => ProjectionWeight::load(device, package, &source)?,
-            };
-            bind_activation(package, &source, weights, tensor.id)?;
-            let tiling = select_tiling(device, &projection, profile, tuning_source, tuning)?;
-            weights.tiling.insert(tensor.id, tiling);
-            // A tied output projection shares its storage with the input embedding, so the very
-            // same weight must also be reachable by the embedding lookup.
-            if embeddings.contains(&tensor.id) {
-                if let Some(shared) = projection.dense() {
-                    weights
-                        .embeddings
-                        .insert(tensor.id, shared.allocation().clone());
-                } else {
-                    let values = package
-                        .decoded(&source.data().name)?
-                        .ok_or_else(|| Error::unsupported("tied grouped-int embedding"))?;
-                    let values = values.into_iter().map(bf16::from_f32).collect();
-                    weights
-                        .embeddings
-                        .insert(tensor.id, device.runtime().upload(values)?);
-                }
-            }
-            weights.projections.insert(tensor.id, projection);
+            bind_projection_tensor(
+                package,
+                targets,
+                stager,
+                progress,
+                tensor.id,
+                &tensor.shape,
+                &source,
+                pad,
+                embeddings.contains(&tensor.id),
+            )?;
         } else if embeddings.contains(&tensor.id) {
-            let values = embedding_rows(package, source.data())?;
-            weights
-                .embeddings
-                .insert(tensor.id, device.runtime().upload(values)?);
+            let uploaded =
+                upload_embedding(targets.device, package, source.data(), stager, &mut |n| {
+                    progress.advance_bytes(n);
+                })?;
+            targets.weights.embeddings.insert(tensor.id, uploaded);
+            progress.mark_item_done();
         } else {
             let mut values = floats(package, source.data())?;
             if let Some(pad) = pad {
@@ -267,9 +315,11 @@ fn bind_tensors(
                     *value += offset;
                 }
             }
-            weights
+            targets
+                .weights
                 .constants
-                .insert(tensor.id, device.runtime().upload(values)?);
+                .insert(tensor.id, targets.device.runtime().upload(values)?);
+            progress.advance_item(1, source.data().bytes);
         }
         done += 1;
         tracing::debug!(
@@ -282,6 +332,86 @@ fn bind_tensors(
         );
     }
     Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal projection binder passing graph tensor metadata, stager, and progress"
+)]
+fn bind_projection_tensor(
+    package: &mut QuantizedPackage,
+    targets: &mut BindingTargets<'_>,
+    stager: &mut WeightStager<'_>,
+    progress: &mut LoadProgress,
+    tensor_id: TensorId,
+    shape: &[usize],
+    source: &DeviceWeight,
+    pad: Option<&Pad>,
+    is_tied_embedding: bool,
+) -> Result<()> {
+    let projection = match pad {
+        Some(pad) => {
+            let loaded =
+                ProjectionWeight::load_padded(targets.device, package, source, pad, shape)?;
+            progress.advance_bytes(source.data().bytes);
+            loaded
+        }
+        None => ProjectionWeight::load_staged(targets.device, package, source, stager, &mut |n| {
+            progress.advance_bytes(n);
+        })?,
+    };
+    let finalize = (|| -> Result<()> {
+        bind_activation(package, source, targets.weights, tensor_id)?;
+        let tiling = select_tiling(
+            targets.device,
+            &projection,
+            targets.profile,
+            targets.tuning_source,
+            targets.tuning,
+        )?;
+        targets.weights.tiling.insert(tensor_id, tiling);
+        // A tied output projection shares its storage with the input embedding, so the very same weight
+        // must also be reachable by the embedding lookup.
+        if is_tied_embedding {
+            if let Some(shared) = projection.dense() {
+                targets
+                    .weights
+                    .embeddings
+                    .insert(tensor_id, shared.allocation().clone());
+            } else {
+                let values = package
+                    .decoded(&source.data().name)?
+                    .ok_or_else(|| Error::unsupported("tied grouped-int embedding"))?;
+                let values = values.into_iter().map(bf16::from_f32).collect();
+                targets
+                    .weights
+                    .embeddings
+                    .insert(tensor_id, targets.device.runtime().upload(values)?);
+            }
+        }
+        Ok(())
+    })();
+    drain_on_err(targets.device, finalize)?;
+    targets.weights.projections.insert(tensor_id, projection);
+    progress.mark_item_done();
+    Ok(())
+}
+
+fn upload_embedding(
+    device: &CudaDevice,
+    package: &mut QuantizedPackage,
+    data: &WeightSource,
+    stager: &mut WeightStager<'_>,
+    on_chunk: &mut impl FnMut(u64),
+) -> Result<Allocation<bf16>> {
+    if data.dtype == TensorDtype::BF16 {
+        return visit_source_bytes(package, data, MAX_EMBEDDING_READ_BYTES, |bytes| {
+            stager.upload_bf16(bytes, on_chunk)
+        });
+    }
+    let values = embedding_rows(package, data)?;
+    on_chunk(data.bytes);
+    device.runtime().upload(values)
 }
 
 /// Lower the single attention block of the MTP head into a standalone draft graph.
@@ -328,7 +458,7 @@ fn draft(
 fn draft_projection(
     device: &CudaDevice,
     package: &mut QuantizedPackage,
-    source: &infer_models::DeviceWeight,
+    source: &DeviceWeight,
     weights: &mut ProgramWeights,
     id: TensorId,
 ) -> Result<ProjectionWeight> {
@@ -598,7 +728,7 @@ fn add_rope(
 /// Bind checkpoint activation encoding separately from weight storage and runtime buffers.
 fn bind_activation(
     package: &mut QuantizedPackage,
-    source: &infer_models::DeviceWeight,
+    source: &DeviceWeight,
     weights: &mut ProgramWeights,
     id: TensorId,
 ) -> Result<()> {

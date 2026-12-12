@@ -1,4 +1,7 @@
-use super::{PleResidency, choose_ple_residency, gather_prev, ple_vram_reserve_bytes};
+use super::{
+    PleResidency, choose_ple_residency, effective_ple_vram_budget, gather_prev,
+    ple_vram_reserve_bytes,
+};
 use crate::constants::GIB;
 use crate::device::DeviceProfile;
 
@@ -17,7 +20,7 @@ fn sample_profile(total_gib: u64) -> DeviceProfile {
 #[test]
 fn choose_ple_residency_promotes_to_device_when_vram_fits() {
     let profile = sample_profile(96);
-    let reserve = ple_vram_reserve_bytes(&profile);
+    let reserve = ple_vram_reserve_bytes(&profile, None);
     let ple_bytes = 21 * GIB as u64;
     let free_after_backbone = 64 * GIB as u64;
     assert_eq!(
@@ -29,11 +32,90 @@ fn choose_ple_residency_promotes_to_device_when_vram_fits() {
 #[test]
 fn choose_ple_residency_falls_back_to_host_mmap_when_vram_is_tight() {
     let profile = sample_profile(32);
-    let reserve = ple_vram_reserve_bytes(&profile);
+    let reserve = ple_vram_reserve_bytes(&profile, None);
     let ple_bytes = 21 * GIB as u64;
     let free_after_backbone = 6 * GIB as u64;
     assert_eq!(
         choose_ple_residency(free_after_backbone, ple_bytes, reserve, true),
+        PleResidency::HostMmap
+    );
+}
+
+#[test]
+fn ple_vram_reserve_scales_with_large_gpu_budget() {
+    let h200 = sample_profile(141);
+    let gib = GIB as u64;
+    let fixed_headroom = h200.device_headroom_bytes()
+        + h200.graph_headroom_bytes()
+        + h200.arena_budget_bytes()
+        + h200.checkpoint_budget_bytes();
+    assert_eq!(
+        ple_vram_reserve_bytes(&h200, None),
+        fixed_headroom + (141 * gib) / 5
+    );
+    assert_eq!(
+        ple_vram_reserve_bytes(&h200, Some(100 * gib)),
+        fixed_headroom + (100 * gib) / 5
+    );
+    assert_eq!(
+        ple_vram_reserve_bytes(&h200, Some(200 * gib)),
+        fixed_headroom + (141 * gib) / 5
+    );
+}
+
+#[test]
+fn effective_ple_vram_budget_caps_by_caller_budget_and_scratch() {
+    let gib = GIB as u64;
+    assert_eq!(
+        effective_ple_vram_budget(None, 70 * gib, 2 * gib, 71 * gib),
+        69 * gib
+    );
+    assert_eq!(
+        effective_ple_vram_budget(Some(100 * gib), 70 * gib, 2 * gib, 71 * gib),
+        28 * gib
+    );
+    assert_eq!(
+        effective_ple_vram_budget(Some(60 * gib), 70 * gib, 2 * gib, 71 * gib),
+        0
+    );
+    assert_eq!(
+        effective_ple_vram_budget(Some(127 * gib), 50 * gib, 2 * gib, 40 * gib),
+        38 * gib
+    );
+}
+
+#[test]
+fn h200_bf16_qwen4_keeps_ple_on_host_mmap_while_fp8_promotes_to_device() {
+    let h200 = sample_profile(141);
+    let gib = GIB as u64;
+    let default_limit = 127 * gib;
+    let scratch = 2 * gib;
+
+    // 70 GiB BF16 backbone + 41 GiB BF16 PLE leaves only ~16 GiB KV under default budget if
+    // promoted, below the 20% KV + runtime reserve, so PLE stays host mmap.
+    let bf16_effective =
+        effective_ple_vram_budget(Some(default_limit), 70 * gib, scratch, 71 * gib);
+    let reserve = ple_vram_reserve_bytes(&h200, Some(default_limit));
+    assert_eq!(
+        choose_ple_residency(bf16_effective, 41 * gib, reserve, true),
+        PleResidency::HostMmap
+    );
+
+    // 35 GiB FP8 backbone + 21 GiB FP8 PLE fits comfortably alongside >= 20% KV reserve.
+    let fp8_effective =
+        effective_ple_vram_budget(Some(default_limit), 35 * gib, scratch, 106 * gib);
+    assert_eq!(
+        choose_ple_residency(fp8_effective, 21 * gib, reserve, true),
+        PleResidency::Device
+    );
+
+    // Tighter --gpu-memory-utilization falls back to HostMmap instead of breaching the budget.
+    let tight_limit = 78 * gib;
+    let tight_effective =
+        effective_ple_vram_budget(Some(tight_limit), 35 * gib, scratch, 106 * gib);
+    let tight_reserve = ple_vram_reserve_bytes(&h200, Some(tight_limit));
+    assert_eq!(
+        choose_ple_residency(tight_effective, 21 * gib, tight_reserve, true),
         PleResidency::HostMmap
     );
 }
@@ -75,7 +157,7 @@ fn gather_prev_collects_oldest_first_across_history_prior_and_chunk() {
 
 #[cfg(feature = "cuda")]
 mod gpu {
-    use super::super::{PLE_INACTIVE_ROW, PleResidency, PleUploader};
+    use super::super::{PLE_INACTIVE_ROW, PleBudget, PleResidency, PleUploader};
     use crate::device::CudaDevice;
     use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
     use infer_cuda_kernels::contract::{PleGatherFormat, PleGatherPlan};
@@ -330,8 +412,15 @@ mod gpu {
             .runtime()
             .zeros(MAX_PLE_STAGING_ROWS * ple.width())
             .unwrap();
-        let mut uploader =
-            PleUploader::new(&device, &profile, ple.clone(), table.clone(), &staging).unwrap();
+        let mut uploader = PleUploader::new(
+            &device,
+            &profile,
+            ple.clone(),
+            table.clone(),
+            &staging,
+            PleBudget::default(),
+        )
+        .unwrap();
         assert_eq!(uploader.residency(), PleResidency::Device);
 
         let entries: &[(usize, &[u32], u32)] = &[(0, &[3, 4], 5), (2, &[7], 8)];

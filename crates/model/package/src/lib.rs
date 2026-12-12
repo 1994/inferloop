@@ -39,7 +39,8 @@ pub use storage::quantized::{
     DFlash2Package, DeviceWeight, QuantizedPackage, WeightEncoding, WeightSource, WeightView,
 };
 pub use storage::safetensors::{
-    HostTensor, SafetensorsFile, TensorDtype, TensorHeader, convert_float_bytes, write_safetensors,
+    HostTensor, SafetensorsFile, TensorDtype, TensorHeader, convert_float_bytes,
+    validate_float_bytes, write_safetensors,
 };
 pub use storage::source::{PackageProbe, PackageSource, TensorFile, TensorFiles, TensorSet};
 pub use storage::transform::ValueTransform;

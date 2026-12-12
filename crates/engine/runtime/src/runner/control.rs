@@ -88,6 +88,9 @@ where
     fn device_identity(&self) -> Option<infer_ir::DeviceIdentity> {
         self.device.clone()
     }
+    fn kernel_matrix(&self) -> Option<infer_ir::HardwareKernelMatrix> {
+        self.kernel_matrix.clone()
+    }
     fn formats(&self) -> infer_ir::BackendFormats {
         self.formats
     }

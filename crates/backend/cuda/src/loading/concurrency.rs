@@ -34,7 +34,10 @@ impl Rates {
                 .0
                 .fp4
                 .ok_or_else(|| Error::unsupported("native FP4 roofline on this architecture")),
-            Compute::Fp8 => Ok(self.0.fp8),
+            Compute::Fp8 => self
+                .0
+                .fp8
+                .ok_or_else(|| Error::unsupported("native FP8 roofline on this architecture")),
             Compute::Dense => Ok(self.0.dense),
             Compute::Scalar => Ok(self.0.dense.min(SCALAR_F32)),
         }

@@ -12,9 +12,11 @@ use crate::device::vendor_fp8::nvfp4::ModelCache;
 use crate::resident::buffers::RowMajor;
 use crate::resident::tensor_buffer as buffer;
 use crate::tuning::preparation::driver_build;
-use crate::tuning::tiles::PROMPT_GEMM_TILE_ROWS;
-use crate::tuning::tiles::QUANT_GEMM_TILE;
-use crate::tuning::tiles::WIDE_PROMPT_GEMM_TILE_ROWS;
+use crate::tuning::tiles::{
+    COLUMN_TILES, PROMPT_GEMM_TILE_ROWS, QUANT_GEMM_TILE, ROW_TILES, WIDE_PROMPT_COLUMNS,
+    WIDE_PROMPT_GEMM_TILE_ROWS, WIDE_PROMPT_ROWS, baseline_column_tile, derived_tile,
+    feasible_column_tiles, feasible_row_tiles,
+};
 use crate::{
     device::{CudaDevice, DeviceProfile, device_error},
     mlp::ProjectionWeight,
@@ -66,18 +68,10 @@ pub(crate) const fn native_tile(rows: usize) -> [usize; 2] {
     [prompt_tile_rows(rows), QUANT_GEMM_TILE[1]]
 }
 
-/// Prompt rows from which the baseline takes [`WIDE_PROMPT_COLUMNS`].
-const WIDE_PROMPT_ROWS: usize = 512;
-/// Output-column tile of the wide prompt baseline.
-const WIDE_PROMPT_COLUMNS: usize = 128;
 /// Supported row-tile variants of the existing native scaled MMA kernels.
-const TILE_M_SEARCH: [usize; 3] = [
-    QUANT_GEMM_TILE[0],
-    PROMPT_GEMM_TILE_ROWS,
-    WIDE_PROMPT_GEMM_TILE_ROWS,
-];
+pub(crate) const TILE_M_SEARCH: [usize; 3] = ROW_TILES;
 /// Supported output-column tile variants; the first is the conservative baseline.
-const TILE_N_SEARCH: [usize; 2] = [QUANT_GEMM_TILE[1], QUANT_GEMM_TILE[1] * 2];
+pub(crate) const TILE_N_SEARCH: [usize; 2] = COLUMN_TILES;
 /// The existing native K loop has plain and eight-stage compiler-prefetch variants.
 const LOOP_SEARCH: [MainLoop; 2] = [MainLoop::Plain, MainLoop::Prefetch8];
 /// Deterministic signed activation pattern used with the real loaded checkpoint weights.
@@ -96,9 +90,12 @@ const AUXILIARY_SEARCH_BUDGET: Duration = Duration::from_secs(30);
 /// One reverse confirmation and an optional native-baseline confirmation after rejection.
 const CONFIRMATION_TRIALS: usize = 2;
 
-/// Native candidate trials plus the independent confirmation paths.
-pub(crate) const fn search_trials() -> usize {
-    TILE_M_SEARCH.len() * TILE_N_SEARCH.len() * LOOP_SEARCH.len() - 1 + CONFIRMATION_TRIALS
+/// Native candidate trials plus the independent confirmation paths for `shape`.
+pub(crate) const fn search_trials(shape: ProjectionShape) -> usize {
+    let candidates = feasible_row_tiles(shape[0]).len()
+        * feasible_column_tiles(shape[1]).len()
+        * LOOP_SEARCH.len();
+    candidates.saturating_sub(1) + CONFIRMATION_TRIALS
 }
 #[cfg(test)]
 const HARDWARE_VALIDATION_BUDGET: Duration = Duration::from_secs(600);
@@ -305,19 +302,32 @@ pub struct GemmConfig {
 
 impl GemmConfig {
     pub(crate) const fn baseline(rows: usize) -> Self {
-        // Wide prompt graphs take a 128-column tile with the prefetching main loop: at 2048 rows
-        // it cut a 32K prefill by 0.14 s, while decode and short prompts keep the narrow tile.
-        if rows >= WIDE_PROMPT_ROWS {
-            return Self {
-                tile_m: prompt_tile_rows(rows),
-                tile_n: WIDE_PROMPT_COLUMNS,
-                main_loop: MainLoop::Prefetch8,
-            };
-        }
+        Self::baseline_for(rows, usize::MAX)
+    }
+    pub(crate) const fn baseline_for(rows: usize, outputs: usize) -> Self {
+        let tile_n = baseline_column_tile(rows, outputs);
+        let main_loop = if rows >= WIDE_PROMPT_ROWS && tile_n == WIDE_PROMPT_COLUMNS {
+            MainLoop::Prefetch8
+        } else {
+            MainLoop::Plain
+        };
         Self {
             tile_m: prompt_tile_rows(rows),
-            tile_n: QUANT_GEMM_TILE[1],
-            main_loop: MainLoop::Plain,
+            tile_n,
+            main_loop,
+        }
+    }
+    pub(crate) const fn derived(rows: usize, outputs: usize, multiprocessors: u32) -> Self {
+        let [tile_m, tile_n] = derived_tile(rows, outputs, multiprocessors);
+        let main_loop = if rows >= WIDE_PROMPT_ROWS && tile_n == WIDE_PROMPT_COLUMNS {
+            MainLoop::Prefetch8
+        } else {
+            MainLoop::Plain
+        };
+        Self {
+            tile_m,
+            tile_n,
+            main_loop,
         }
     }
     fn valid(self) -> bool {
@@ -387,19 +397,23 @@ pub enum MeasurementOrder {
 pub type GemmTrial = search::Trial<GemmConfig>;
 pub type ResidentGemmEntry = Record<ResidentGemmKey, GemmConfig>;
 
-/// Every configuration a search measures against the baseline for `rows` rows.
-fn protocol(rows: usize) -> Protocol<GemmConfig> {
-    let baseline = GemmConfig::baseline(rows);
-    let candidates = TILE_M_SEARCH
-        .into_iter()
+/// Every non-dominated configuration a search measures against the baseline for `(rows, outputs)`.
+fn protocol(rows: usize, outputs: usize) -> Protocol<GemmConfig> {
+    let baseline = GemmConfig::baseline_for(rows, outputs);
+    let candidates = feasible_row_tiles(rows)
+        .iter()
+        .copied()
         .flat_map(|tile_m| {
-            TILE_N_SEARCH.into_iter().flat_map(move |tile_n| {
-                LOOP_SEARCH.into_iter().map(move |main_loop| GemmConfig {
-                    tile_m,
-                    tile_n,
-                    main_loop,
+            feasible_column_tiles(outputs)
+                .iter()
+                .copied()
+                .flat_map(move |tile_n| {
+                    LOOP_SEARCH.into_iter().map(move |main_loop| GemmConfig {
+                        tile_m,
+                        tile_n,
+                        main_loop,
+                    })
                 })
-            })
         })
         .filter(|config| *config != baseline)
         .collect();
@@ -419,7 +433,7 @@ impl ResidentGemmEntry {
                 .is_none_or(|build| !build.is_empty())
             && self
                 .evidence
-                .valid(&protocol(self.key.m), GemmConfig::valid)
+                .valid(&protocol(self.key.m, self.key.n), GemmConfig::valid)
     }
 }
 
@@ -686,7 +700,7 @@ pub(crate) fn select(
     autotune: bool,
     session: &ResidentTuningSession,
 ) -> GemmConfig {
-    let baseline = GemmConfig::baseline(shape[0]);
+    let baseline = GemmConfig::baseline_for(shape[0], shape[1]);
     match resolve(device, weight, scale, shape, autotune, session) {
         Ok(config) => config,
         Err(error) => {
@@ -715,10 +729,11 @@ fn resolve(
     autotune: bool,
     session: &ResidentTuningSession,
 ) -> Result<GemmConfig> {
-    let baseline = GemmConfig::baseline(shape[0]);
+    let profile = device.profile()?;
+    let derived = GemmConfig::derived(shape[0], shape[1], profile.multiprocessors);
     let fingerprint = kernel_fingerprint(device, shape)?;
     let key = ResidentGemmKey::new(
-        device.profile()?,
+        profile,
         CudaDevice::driver_version()?,
         shape,
         driver_build(),
@@ -752,7 +767,7 @@ fn resolve(
         (autotune, path.as_deref()),
     )?
     else {
-        return Ok(baseline);
+        return Ok(derived);
     };
     memo()
         .lock()
@@ -787,8 +802,8 @@ fn selected_config(
             (config, "table-cache")
         }
         Decision::Baseline => {
-            let baseline = GemmConfig::baseline(key.m);
-            tracing::info!(target: "infer::tuning", ?key, ?baseline, source="autotune-disabled", "resident GEMM selected");
+            let derived = GemmConfig::derived(key.m, key.n, device.profile()?.multiprocessors);
+            tracing::info!(target: "infer::tuning", ?key, ?derived, source="autotune-disabled", "resident GEMM selected");
             return Ok(None);
         }
         Decision::Measure => {
@@ -1067,12 +1082,12 @@ fn tune(
         ));
     }
     let shape = [key.m, key.n, key.k];
-    session.plan_projection(ProjectionKind::Fp4, shape, search_trials())?;
+    session.plan_projection(ProjectionKind::Fp4, shape, search_trials(shape))?;
     let _search = session.projection_search()?;
     if session.exhausted(&key) {
         return Ok(None);
     }
-    let baseline = GemmConfig::baseline(key.m);
+    let baseline = GemmConfig::baseline_for(key.m, key.n);
     let base = Captured::new(device, weight, scale, shape, baseline)?;
     base.run(device)?;
     let expected = device.runtime().read(&base.output)?;
@@ -1086,7 +1101,7 @@ fn tune(
         expected: &expected,
     };
     let Some(evidence) = search::run(
-        &protocol(key.m),
+        &protocol(key.m, key.n),
         || !session.exhausted(&key),
         |config, order| search.trial(config, order),
         |config, error| {

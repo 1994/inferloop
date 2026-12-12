@@ -1,4 +1,5 @@
 //! Architecture to provider resolution, so opening a package never names a model family.
+use crate::providers::dflash2::ARCHITECTURE as DFLASH2_ARCHITECTURE;
 use crate::providers::dflash2::gguf::DFLASH2;
 use crate::providers::family::ModelFamily;
 use crate::providers::gemma::GemmaProvider;
@@ -10,6 +11,7 @@ use crate::providers::qwen::omni::QwenOmniProvider;
 use infer_core::{Error, Result};
 use infer_spi::{ModelProvider, ProviderMetadata};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
@@ -23,6 +25,8 @@ struct ArchitectureHints {
     model_type: Option<String>,
     #[serde(default)]
     text_config: Option<Box<Self>>,
+    #[serde(default)]
+    dflash_config: Option<IgnoredAny>,
 }
 
 impl ArchitectureHints {
@@ -46,6 +50,23 @@ fn push_unique(output: &mut Vec<String>, name: &str) {
     if !output.iter().any(|existing| existing == name) {
         output.push(name.to_owned());
     }
+}
+
+fn reject_standalone_draft(hints: &ArchitectureHints, names: &[String]) -> Result<()> {
+    if hints.dflash_config.is_some() || names.iter().any(|name| name == DFLASH2_ARCHITECTURE) {
+        return Err(Error::invalid(
+            "this package is a DFlash2 speculative draft model (DFlash2DraftModel), not a \
+             standalone language model; pass the target model to --package and attach this draft \
+             with --draft-model",
+        ));
+    }
+    if let Some(arch) = names.iter().find(|name| name.ends_with("DraftModel")) {
+        return Err(Error::invalid(format!(
+            "this package is a speculative draft model ({arch}), not a standalone language model; \
+             pass the target model to --package and attach this draft with --draft-model"
+        )));
+    }
+    Ok(())
 }
 
 /// Model families available to one process, keyed by architecture and container format names.
@@ -225,6 +246,7 @@ impl ModelRegistry {
             serde_json::from_slice(config).map_err(|error| Error::invalid(error.to_string()))?;
         let mut names = Vec::new();
         hints.collect(&mut names);
+        reject_standalone_draft(&hints, &names)?;
         self.providers
             .iter()
             .find(|provider| {

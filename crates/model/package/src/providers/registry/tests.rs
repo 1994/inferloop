@@ -1,5 +1,5 @@
 use super::*;
-use infer_core::{ModelId, ProviderId};
+use infer_core::{ErrorCode, ModelId, ProviderId};
 use infer_ir::{
     BackboneKind, CapabilityRequirements, DType, FeedForward, Head, Mixer, Modality, ModelIr,
     PositionSpec, PrecisionPlan, Rotary,
@@ -179,6 +179,34 @@ fn unknown_architecture_names_the_extension_point() {
 }
 
 #[test]
+fn dflash2_draft_config_is_rejected_with_actionable_message() {
+    let registry = ModelRegistry::builtin();
+    let Err(error) = registry.resolve(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../examples/qwen3.8-27b-dflash2/config.json"
+    ))) else {
+        panic!("DFlash2 draft package must not resolve as a standalone model");
+    };
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert!(error.message.contains("DFlash2"), "{error}");
+    assert!(error.message.contains("--package"), "{error}");
+    assert!(error.message.contains("--draft-model"), "{error}");
+}
+
+#[test]
+fn generic_draft_model_architecture_is_rejected_with_actionable_message() {
+    let registry = ModelRegistry::builtin();
+    let Err(error) =
+        registry.resolve(br#"{"architectures":["EagleDraftModel"],"model_type":"qwen3"}"#)
+    else {
+        panic!("standalone DraftModel must be rejected");
+    };
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert!(error.message.contains("EagleDraftModel"), "{error}");
+    assert!(error.message.contains("--draft-model"), "{error}");
+}
+
+#[test]
 fn duplicate_architecture_registration_is_rejected() -> Result<()> {
     let mut registry = ModelRegistry::new();
     registry.register(Arc::new(Stub))?;
@@ -202,7 +230,7 @@ fn unclaimed_architecture_is_unsupported_not_invalid() {
     let Err(error) = registry.resolve(br#"{"model_type":"stub-arch"}"#) else {
         panic!("empty registry resolves nothing");
     };
-    assert_eq!(error.code, infer_core::ErrorCode::Unsupported);
+    assert_eq!(error.code, ErrorCode::Unsupported);
 }
 
 #[test]

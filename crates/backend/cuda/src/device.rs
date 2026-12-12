@@ -16,6 +16,7 @@ use infer_cuda_kernels::ops::dense_matvec;
 use infer_cuda_kernels::runtime::DeviceCopy;
 use infer_cuda_kernels::runtime::{Allocation, DType, Device as Runtime, Element, Transfers};
 use infer_cuda_kernels::runtime::{Attribute, driver_version};
+use infer_ir::HardwareKernelMatrix;
 use serde::Serialize;
 use std::fmt::Display;
 use std::sync::{Arc, OnceLock};
@@ -186,6 +187,13 @@ pub(crate) fn device_error(error: impl Display) -> InferError {
 }
 
 impl CudaDevice {
+    /// Verify external CUDA runtime prerequisites (`tileiras` for cuTile JIT) before loading.
+    /// # Errors
+    /// Returns `ErrorCode::Backend` with installation or PATH guidance if missing.
+    pub fn check_runtime_prerequisites() -> Result<()> {
+        jit::check_compiler()
+    }
+
     /// Enable cuTile's persistent compiled-kernel cache for subsequent captures, and the kernel
     /// identities tuning records are keyed by, scoped to this driver; each identity names its
     /// device, so any ordinal reuses its own.
@@ -255,6 +263,12 @@ impl CudaDevice {
     #[must_use]
     pub const fn target(&self) -> Arch {
         self.target
+    }
+
+    /// Platform kernel-tier readiness matrix derived from this device's architecture support table.
+    #[must_use]
+    pub fn kernel_matrix(&self) -> HardwareKernelMatrix {
+        self.target.kernel_matrix()
     }
 
     /// # Errors
@@ -355,7 +369,7 @@ impl CudaDevice {
     /// CUDA driver API version, used to invalidate measured kernel decisions.
     /// # Errors
     /// Returns a driver error when the installed driver cannot report its version.
-    pub(crate) fn driver_version() -> Result<u32> {
+    pub fn driver_version() -> Result<u32> {
         driver_version()
     }
 

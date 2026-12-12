@@ -118,7 +118,20 @@ impl<T: DeviceCopy> PinnedHostBuffer<T> {
     }
 }
 
+/// Embedded multi-architecture fatbin for CUDA image preprocessing (`None` in toolkit-free AOT builds).
+#[must_use]
+pub const fn image_preprocess_image() -> Option<&'static [u8]> {
+    None
+}
+
 impl Device {
+    /// Load an in-memory CUDA module image (fatbin, cubin, or PTX) for this device.
+    /// # Errors
+    /// Returns the driver's failure to load it.
+    pub fn load_image(&self, image: &[u8]) -> Result<Module> {
+        self.driver.load_module(image).map(Module)
+    }
+
     /// Load `ptx`, which the driver compiles for this device.
     /// # Errors
     /// Rejects text holding a NUL, or returns the driver's failure to load it.
