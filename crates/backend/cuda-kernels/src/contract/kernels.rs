@@ -471,6 +471,24 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::gemm_fp8_mma"))
     }
 
+    /// Tensor-core prompt GEMM over prepared FP4 codes. Same operands as
+    /// [`Self::gemm_fp4`], with both operands decoded to BF16 and reduced on tensor cores.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, the weight is not FP4, or the backend has no
+    /// MMA prompt kernel.
+    fn gemm_fp4_mma(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        out: Buffer<'_, f32>,
+        codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        weight: WeightRef<'_>,
+        inverse_scale: f32,
+    ) -> Result<()> {
+        let _ = (recording, plan, out, codes, weight, inverse_scale);
+        Err(unsupported("Projection::gemm_fp4_mma"))
+    }
+
     /// Copy each lane's last active row into `out`.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.

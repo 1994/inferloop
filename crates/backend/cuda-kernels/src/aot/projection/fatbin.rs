@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 29] = [
+const ENTRIES: [&str; 30] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -57,6 +57,7 @@ const ENTRIES: [&str; 29] = [
     "proj_gemm_fp8_mma",
     "proj_nvfp4_w4a32",
     "proj_gemm_fp4",
+    "proj_gemm_fp4_mma",
     "proj_gemm_swiglu_fp4",
     "proj_grouped_int",
 ];
@@ -70,6 +71,11 @@ const TILE_ROWS_MMA: usize = 32;
 /// Outputs one `proj_gemm_fp8_mma` block covers.
 const TILE_OUTPUTS_MMA: usize = 64;
 const THREADS_MMA_FP8: u32 = 128;
+/// Rows one `proj_gemm_fp4_mma` block covers.
+const FP4_MMA_ROWS: usize = 128;
+/// Outputs one `proj_gemm_fp4_mma` block covers.
+const FP4_MMA_OUTPUTS: usize = 64;
+const FP4_MMA_THREADS: u32 = 256;
 const FP4_GROUP: usize = 16;
 const PAIR_DIVISOR: usize = 2;
 const SWIZZLE_ROW_BLOCK: usize = 128;
@@ -1082,6 +1088,68 @@ impl Projection for FatbinProjection {
             weight,
             scales,
             inverse_global,
+        )
+    }
+
+    fn gemm_fp4_mma(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        out: Buffer<'_, f32>,
+        codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        weight: WeightRef<'_>,
+        inverse_scale: f32,
+    ) -> Result<()> {
+        let GemmPlan {
+            rows,
+            outputs,
+            columns,
+            ..
+        } = *plan;
+        let WeightRef::Fp4 {
+            weight: w_codes,
+            scales: w_scales,
+            ..
+        } = weight
+        else {
+            return Err(Error::invalid("FP4 MMA GEMM takes an FP4 weight"));
+        };
+        if rows == 0 || outputs == 0 || columns == 0 || !columns.is_multiple_of(FP4_GROUP) {
+            return Err(Error::invalid("FP4 MMA GEMM geometry"));
+        }
+        let _ = out.require("GEMM output", rows * outputs)?;
+        let _ = codes
+            .0
+            .require("FP4 codes", rows * (columns / PAIR_DIVISOR))?;
+        let _ = codes
+            .1
+            .require("FP4 scales", rows * (columns / FP4_GROUP))?;
+        let _ = w_codes.require("FP4 weight codes", outputs * (columns / PAIR_DIVISOR))?;
+        let _ = w_scales.require("FP4 weight scales", outputs * (columns / FP4_GROUP))?;
+        recording.retain(out);
+        recording.retain(codes.0);
+        recording.retain(codes.1);
+        recording.retain(w_codes);
+        recording.retain(w_scales);
+        let gx = u32_of(outputs.div_ceil(FP4_MMA_OUTPUTS))?;
+        let gy = u32_of(rows.div_ceil(FP4_MMA_ROWS))?;
+        launch_record(
+            self.ordinal,
+            recording,
+            "proj_gemm_fp4_mma",
+            (gx, gy, 1),
+            (FP4_MMA_THREADS, 1, 1),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(codes.0),
+                Argument::buffer(codes.1),
+                Argument::buffer(w_codes),
+                Argument::buffer(w_scales),
+                Argument::F32(inverse_scale),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(outputs)?),
+                Argument::I32(idx(columns)?),
+            ],
         )
     }
 
