@@ -122,7 +122,7 @@ extern "C" __global__ void vocoder_qkv_rope_kv_append_bf16(
     int head_dim,
     int window,
     int pos_offset,
-    double rope_theta) {
+    float rope_theta) {
   int work = blockIdx.x;
   if (work >= frames * q_heads) {
     return;
@@ -136,7 +136,8 @@ extern "C" __global__ void vocoder_qkv_rope_kv_append_bf16(
   int ring_slot = pos % window;
 
   for (int i = threadIdx.x; i < half; i += blockDim.x) {
-    double inv_freq = 1.0 / pow(rope_theta, (2.0 * i) / static_cast<double>(head_dim));
+    double inv_freq =
+        1.0 / pow(static_cast<double>(rope_theta), (2.0 * i) / static_cast<double>(head_dim));
     double angle = static_cast<double>(pos) * inv_freq;
     float cos_v = static_cast<float>(cos(angle));
     float sin_v = static_cast<float>(sin(angle));

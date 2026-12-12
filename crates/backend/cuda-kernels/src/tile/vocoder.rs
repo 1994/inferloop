@@ -76,6 +76,14 @@ fn grid(work: usize, threads: u32) -> Result<u32> {
         .map_err(|_| Error::invalid("vocoder kernel grid exceeds u32"))
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "RoPE base converts to single precision before kernel dispatch"
+)]
+const fn to_f32(value: f64) -> f32 {
+    value as f32
+}
+
 fn check_len<T>(buffer: Buffer<'_, T>, expected: usize, label: &str) -> Result<()> {
     if buffer.len() < expected {
         return Err(Error::invalid(format!(
@@ -230,7 +238,7 @@ impl Vocoder for TileVocoder {
                 Argument::I32(to_i32(spec.head_dim)?),
                 Argument::I32(to_i32(spec.window)?),
                 Argument::I32(to_i32(spec.pos_offset)?),
-                Argument::F64(spec.rope_theta),
+                Argument::F32(to_f32(spec.rope_theta)),
             ],
         )
     }
