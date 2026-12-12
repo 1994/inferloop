@@ -1,9 +1,10 @@
 //! FP8 channel projections through cuBLASLt with the existing quantization.
 //! Scalar matrix scales stay one; the exact per-token/per-channel factors are applied afterwards.
-//! Descriptors and zero-workspace algorithms are warmed before graph capture. Native kernels
+//! Descriptors and workspace-bounded algorithms are warmed before graph capture. Native kernels
 //! remain the fallback for an absent library, unsupported shape or failed exact tuning gate.
 use super::CudaDevice;
 use crate::device::device_error;
+use crate::kernel_source::runtime::Allocation;
 use infer_core::Error;
 use infer_core::ErrorCode;
 use infer_core::Result;
@@ -47,6 +48,8 @@ const MAX_WORKSPACE: i32 = 1;
 // cublasLtMatmulPreferenceAttributes_t: uint32 minimum A/B/C/D pointer alignments.
 const MIN_ALIGNMENTS: [i32; 4] = [5, 6, 7, 8];
 const ALIGNMENT: u32 = 256;
+/// Largest Lt workspace one captured FP8 GEMM may own; bigger candidates keep the native kernel.
+const MAX_WORKSPACE_BYTES: usize = 32 << 20;
 const HEURISTIC_COUNT: usize = 8;
 const ALGO_WORDS: usize = 8;
 const HEURISTIC_RESERVED: usize = 4;
@@ -402,6 +405,8 @@ pub struct CaptureOwner {
 struct Prepared {
     descriptors: Arc<Descriptors>,
     algo: Algo,
+    /// Bytes the algorithm requires from the shared Lt workspace.
+    workspace: usize,
 }
 impl Deref for Prepared {
     type Target = Descriptors;
@@ -510,6 +515,7 @@ fn launch(
     context: &Context,
     prepared: &Prepared,
     [input, weight, output]: [u64; GEMM_OPERANDS],
+    (workspace, workspace_bytes): (u64, usize),
 ) -> Result<()> {
     let _guard = context
         .calls
@@ -536,8 +542,8 @@ fn launch(
                 output as *mut c_void,
                 prepared.layouts[3],
                 &raw const prepared.algo,
-                null_mut(),
-                0,
+                workspace as *mut c_void,
+                workspace_bytes,
                 context.stream,
             )
         },
@@ -676,6 +682,8 @@ pub struct Support {
     available: BTreeMap<Shape, Vec<AlgorithmConfig>>,
     /// The epilogue that applies the channel factors the Lt GEMM leaves at one.
     kernels: Arc<Kernels>,
+    /// Lt workspace shared by every captured algorithm, grown to the largest requirement.
+    scratch: Option<(Allocation<u8>, usize)>,
     rejected: BTreeSet<Shape>,
 }
 impl Support {
@@ -687,6 +695,7 @@ impl Support {
             algorithms: BTreeMap::new(),
             available: BTreeMap::new(),
             kernels: device.kernels(),
+            scratch: None,
             rejected: BTreeSet::new(),
         }
     }
@@ -746,7 +755,33 @@ impl Support {
             _prepared: Arc::clone(self.algorithms.get(&(Shape { m, n, k }, config))?),
         })
     }
-    /// Recreate a persisted typed algorithm and perform real zero-workspace warmup before capture.
+    /// Workspace pointer and byte count for one launch, growing the shared bounded buffer.
+    fn ensure_workspace(&mut self, bytes: usize) -> Result<(u64, usize)> {
+        if bytes == 0 {
+            return Ok((0, 0));
+        }
+        if bytes > MAX_WORKSPACE_BYTES {
+            return Err(error("vendor FP8 workspace exceeds the bound"));
+        }
+        let align = ALIGNMENT as usize;
+        let needed = bytes.div_ceil(align).saturating_mul(align);
+        if self.scratch.as_ref().is_none_or(|(_, len)| *len < needed) {
+            let allocation = self.device.runtime().zeros::<u8>(needed)?;
+            self.scratch = Some((allocation, needed));
+            tracing::info!(
+                target: "infer::tuning",
+                bytes = needed,
+                "FP8 Lt workspace allocated"
+            );
+        }
+        let (allocation, _) = self
+            .scratch
+            .as_ref()
+            .ok_or_else(|| error("vendor FP8 workspace"))?;
+        Ok((allocation.buffer().address(), bytes))
+    }
+
+    /// Recreate a persisted typed algorithm and perform a real warmup before capture.
     #[expect(
         unsafe_code,
         reason = "SDK AlgoCheck validates current descriptors; live guarded buffers validate the actual launch"
@@ -789,11 +824,16 @@ impl Support {
                 &raw mut checked,
             )
         };
-        if code != SUCCESS || checked.state != SUCCESS || checked.workspace != 0 {
+        if code != SUCCESS || checked.state != SUCCESS || checked.workspace > MAX_WORKSPACE_BYTES {
             return Ok(false);
         }
-        let prepared = Prepared { descriptors, algo };
-        launch(&context, &prepared, gemm.pointers())?;
+        let prepared = Prepared {
+            descriptors,
+            algo,
+            workspace: checked.workspace,
+        };
+        let workspace = self.ensure_workspace(prepared.workspace)?;
+        launch(&context, &prepared, gemm.pointers(), workspace)?;
         self.device
             .reclaim_barrier()
             .map_err(|e| error(e.to_string()))?;
@@ -828,7 +868,7 @@ impl Support {
         let api = context.api;
         let mut accepted = Vec::new();
         for candidate in &candidates {
-            if candidate.state != SUCCESS || candidate.workspace != 0 {
+            if candidate.state != SUCCESS || candidate.workspace > MAX_WORKSPACE_BYTES {
                 continue;
             }
             let Ok(config) = algorithm_config(api, &candidate.algo) else {
@@ -840,8 +880,10 @@ impl Support {
             let prepared = Prepared {
                 descriptors: Arc::clone(&descriptors),
                 algo: candidate.algo,
+                workspace: candidate.workspace,
             };
-            if launch(&context, &prepared, gemm.pointers()).is_ok() {
+            let workspace = self.ensure_workspace(prepared.workspace)?;
+            if launch(&context, &prepared, gemm.pointers(), workspace).is_ok() {
                 self.device
                     .reclaim_barrier()
                     .map_err(|e| error(e.to_string()))?;
@@ -910,6 +952,14 @@ impl Support {
         {
             same_context(context, pointer)?;
         }
+        // A candidate whose workspace no longer fits the shared buffer keeps the native kernel.
+        let workspace = match (prepared.workspace, self.scratch.as_ref()) {
+            (0, _) => (0, 0),
+            (bytes, Some((allocation, len))) if *len >= bytes => {
+                (allocation.buffer().address(), bytes)
+            }
+            _ => return Ok(false),
+        };
         // The Lt node is consumed during capture, so the graph holds what it reads instead.
         let keep = owners([
             gemm.input.owner(),
@@ -917,6 +967,9 @@ impl Support {
             gemm.output.owner(),
             xs.owner(),
             ws.owner(),
+            self.scratch
+                .as_ref()
+                .and_then(|(allocation, _)| allocation.buffer().owner()),
         ]);
         recording
             .foreign(
@@ -924,6 +977,7 @@ impl Support {
                     context: context.clone(),
                     prepared: prepared.clone(),
                     pointers: gemm.pointers(),
+                    workspace,
                 },
                 keep,
             )
@@ -939,6 +993,7 @@ struct GemmFp8 {
     context: Arc<Context>,
     prepared: Arc<Prepared>,
     pointers: [u64; GEMM_OPERANDS],
+    workspace: (u64, usize),
 }
 impl Foreign for GemmFp8 {
     fn enqueue(self, stream: *mut c_void) -> Result<()> {
@@ -948,7 +1003,7 @@ impl Foreign for GemmFp8 {
                 self.context.ordinal
             )));
         }
-        launch(&self.context, &self.prepared, self.pointers)
+        launch(&self.context, &self.prepared, self.pointers, self.workspace)
             .map_err(|error| Error::new(ErrorCode::Backend, error.to_string()))
     }
 }
