@@ -146,3 +146,61 @@ fn windows_cut_each_item_into_whole_window_sequences() -> Result<()> {
     assert_eq!(tower().windows(20)?, [10]);
     Ok(())
 }
+
+#[test]
+fn segmented_audio_matches_whole_clip_tokens_and_keeps_prefix_features_identical() -> Result<()> {
+    use super::prepare_segmented_audio;
+    use crate::audio::LogMel;
+    use infer_core::MediaId;
+
+    let extractor = LogMel::new(BINS, 40, 4, 16_000)?;
+    let imported = imported();
+    let window_frames = tower().window_frames()?;
+    assert_eq!(window_frames, 20);
+
+    // Build a deterministic 60-frame audio signal (3 full windows at hop=4 -> 240 samples).
+    let samples: Vec<f32> = (0..240_u16)
+        .map(|i| {
+            let t = f32::from(i);
+            (t * 0.03).cos().mul_add(0.2, (t * 0.13).sin() * 0.4)
+        })
+        .collect();
+
+    // Test growing prefixes: 10, 20, 30, 40, 50, 60 frames (40, 80, 120, 160, 200, 240 samples).
+    let mut prev_full_segments: Vec<Vec<f32>> = Vec::new();
+    for frames in [10usize, 20, 30, 40, 50, 60] {
+        let slice = &samples[..frames * extractor.hop()];
+        let segs = prepare_segmented_audio(&extractor, &imported, &[slice])?;
+        assert_eq!(segs.clips.len(), 1);
+        let seg_clip = &segs.clips[0];
+        let seg_tokens: usize = seg_clip.segments.iter().map(|s| s.rows).sum();
+        assert_eq!(
+            seg_tokens,
+            tower().stem.rows(frames)?,
+            "frames={frames} token count must equal whole-clip stem rows"
+        );
+        let expected_segs = frames.div_ceil(window_frames);
+        assert_eq!(seg_clip.segments.len(), expected_segs);
+        for (idx, prev_feat) in prev_full_segments.iter().enumerate() {
+            assert_eq!(
+                &seg_clip.segments[idx].features, prev_feat,
+                "segment {idx} features changed when clip grew to {frames} frames"
+            );
+        }
+        if frames.is_multiple_of(window_frames) {
+            prev_full_segments = seg_clip
+                .segments
+                .iter()
+                .map(|s| s.features.clone())
+                .collect();
+        }
+        let media = seg_clip
+            .clone()
+            .into_media_input(MediaId::ONE, 2..2 + seg_tokens)?;
+        let prompt = TokenBuffer::from(tokens(seg_tokens));
+        let plan = MediaPlan::from_sequence(&prompt, &[media])?.expect("media plan");
+        let layout = media_plan_layout(&plan, &imported)?;
+        assert_eq!(layout.next_rotary, seg_tokens + 3);
+    }
+    Ok(())
+}

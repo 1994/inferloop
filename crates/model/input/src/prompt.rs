@@ -852,4 +852,8 @@ mod audio;
 mod tests;
 
 use audio::audio_layout;
-pub use audio::{PreparedAudio, PromptAudio, prepare_audio, require_tower};
+pub use audio::{
+    PreparedAudio, PreparedAudioSegment, PreparedSegmentedAudio, PromptAudio, SegmentedAudio,
+    SegmentedClip, prepare_audio, prepare_segmented_audio, prepare_segmented_audio_prompt,
+    require_tower,
+};

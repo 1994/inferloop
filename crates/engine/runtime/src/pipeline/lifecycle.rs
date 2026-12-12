@@ -241,7 +241,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let state = r
             .state
             .ok_or_else(|| Error::invariant("active request missing state"))?;
-        let finish_policy = kept_on_finish(&reason, r.request.on_finish);
+        let finish_policy = kept_on_finish(&reason, r.request.on_finish, &r.request.workload);
         // A direct backend holds no state for a reservation it never acknowledged; an owner
         // lane tracks the intent itself and must still hear the release.
         if !r.reservation_pending || self.backend.tracks_reservation_intent() {
@@ -478,9 +478,17 @@ fn log_finish(line: &TerminalLine<'_>) {
 }
 
 /// What a request keeps of its state: only one that finished on its own leaves a reusable
-/// snapshot behind; a cancelled, expired or failed request releases everything.
-const fn kept_on_finish(reason: &FinishReason, requested: FinishedState) -> FinishedState {
+/// snapshot behind; `Workload::Extend` always publishes on completion, while a cancelled,
+/// expired or failed request releases everything.
+const fn kept_on_finish(
+    reason: &FinishReason,
+    requested: FinishedState,
+    workload: &infer_ir::Workload,
+) -> FinishedState {
     match reason {
+        FinishReason::Completed if matches!(workload, infer_ir::Workload::Extend) => {
+            FinishedState::PublishPrefix
+        }
         FinishReason::Length | FinishReason::Eos | FinishReason::Completed => requested,
         FinishReason::Cancelled | FinishReason::Deadline | FinishReason::Failed(_) => {
             FinishedState::Release

@@ -111,10 +111,28 @@ impl LogMel {
         self.bins
     }
 
+    /// Hop length in samples between consecutive frames.
+    #[must_use]
+    pub const fn hop(&self) -> usize {
+        self.hop
+    }
+
+    /// Analysis window length in samples (`n_fft`).
+    #[must_use]
+    pub const fn n_fft(&self) -> usize {
+        self.n_fft
+    }
+
     /// Sample rate the extractor expects, in hertz.
     #[must_use]
     pub const fn sampling_rate(&self) -> usize {
         self.sampling_rate
+    }
+
+    /// Samples required for exactly `frames` feature frames (`frames * hop`), or `None` on overflow.
+    #[must_use]
+    pub const fn samples_for_frames(&self, frames: usize) -> Option<usize> {
+        frames.checked_mul(self.hop)
     }
 
     /// Feature frames of a clip of `samples` samples: one per hop, the trailing partial hop

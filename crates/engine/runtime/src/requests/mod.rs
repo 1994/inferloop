@@ -224,6 +224,8 @@ impl RequestArena {
             } else {
                 ExecutionRole::Prefill
             }
+        } else if matches!(record.request.workload, Workload::Extend) {
+            ExecutionRole::Prefill
         } else {
             ExecutionRole::Forward
         };

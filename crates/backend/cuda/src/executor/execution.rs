@@ -2,7 +2,10 @@ use super::drafter::{Drafter, Verified};
 use super::prefix_state::{DraftSnapshot, ProgramSnapshot};
 use super::profiling;
 use super::profiling::ExecutionPhase;
-use super::{CachedMedia, CudaExecutor, ModelOutput, Sequence, SlotLease, Speculation, prefix};
+use super::{
+    CachedMedia, CudaExecutor, ModelOutput, Sequence, SlotLease, Speculation, is_compact_readout,
+    prefix,
+};
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::MAX_POOL_SLOTS;
 use crate::constants::MIB;
@@ -48,7 +51,7 @@ const MAX_SEGMENTS_PER_PROMPT: usize = 4;
 /// before it are its whole state there.
 fn reusable_prefix(state: &Sequence, task: &ExecutionTask, inside: bool) -> Option<usize> {
     if state.poisoned
-        || state.readout != OutputReadout::Logits
+        || !is_compact_readout(state.readout)
         || !matches!(
             task.tokens,
             ExecutionInput::Full(_) | ExecutionInput::Prefill { .. }
@@ -888,7 +891,7 @@ impl CudaExecutor {
             && state.speculation.is_none()
             && state.draft.is_none()
             && state.media_prompt_len == 0
-            && state.readout == OutputReadout::Logits
+            && is_compact_readout(state.readout)
             && task.tokens.readout() != OutputReadout::Full
             && (1..=SEGMENT_ROWS).contains(&count))
         .then_some(home)
@@ -2120,6 +2123,7 @@ impl Sequence {
             let position = self.history.len() + offset;
             let chunk = &tokens[offset..offset + count];
             let last = self.history.len() + offset + count == prompt_len;
+            let read_logits = last && readout != OutputReadout::None;
             let rows = chunk_rows(plan.items(), &media.bases, position..position + count);
             let rotary = media
                 .layout
@@ -2138,12 +2142,12 @@ impl Sequence {
                         hidden,
                     },
                     rotary,
-                    last,
+                    read_logits,
                 )
                 .await?;
-            tracing::debug!(target: "infer::executor", last, position, count, rows = output.len(),
+            tracing::debug!(target: "infer::executor", last, read_logits, position, count, rows = output.len(),
                 last_logits = output.last().map(|(_, row)| row.len()), "media chunk output");
-            if last {
+            if read_logits {
                 logits = output
                     .into_iter()
                     .next_back()
@@ -2203,6 +2207,11 @@ impl Sequence {
                     tower
                         .encode_encoded_image(loaded.device(), image.grid, input)
                         .await?
+                }
+                MediaPixels::Segments(_) => {
+                    return Err(Error::unsupported(
+                        "segmented media is not supported by the vision tower",
+                    ));
                 }
             };
             if encoded.features.len() != levels

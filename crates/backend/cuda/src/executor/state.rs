@@ -113,7 +113,7 @@ impl CudaExecutor {
             return Ok(());
         };
         if !self.states.is_empty()
-            || (readout == OutputReadout::Logits && pool.admits(capacity))
+            || (super::is_compact_readout(readout) && pool.admits(capacity))
             || pool.free_slots() != pool.width()
             || !self.drafter.idle()
         {
@@ -268,6 +268,7 @@ impl CudaExecutor {
                 id,
                 state,
                 capacity,
+                readout,
                 budget,
                 media_bytes,
                 private_verification,
@@ -277,31 +278,14 @@ impl CudaExecutor {
             .loaded
             .pending_prompt_scratch_bytes(private_verification)?;
         self.make_room(budget, scratch)?;
-        let program = match if private_verification {
+        let program = self.allocate_with_barrier(if private_verification {
             self.loaded.sequence(capacity)
         } else {
             self.loaded.sequence_pooled(capacity)
-        } {
-            Ok(program) => program,
-            Err(error) => {
-                if let Err(drain_error) = self.loaded.device().reclaim_barrier() {
-                    self.fatal = Some(drain_error);
-                }
-                return Err(error);
-            }
-        };
+        })?;
         let speculation = if allow_speculation {
-            match self.loaded.draft(capacity) {
-                Ok(draft) => {
-                    draft.map(|program| super::Speculation::new(program, self.loaded.mtp_depth()))
-                }
-                Err(error) => {
-                    if let Err(drain_error) = self.loaded.device().reclaim_barrier() {
-                        self.fatal = Some(drain_error);
-                    }
-                    return Err(error);
-                }
-            }
+            self.allocate_with_barrier(self.loaded.draft(capacity))?
+                .map(|program| super::Speculation::new(program, self.loaded.mtp_depth()))
         } else {
             None
         };
@@ -330,6 +314,15 @@ impl CudaExecutor {
             },
         );
         Ok(())
+    }
+
+    fn allocate_with_barrier<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err()
+            && let Err(drain_error) = self.loaded.device().reclaim_barrier()
+        {
+            self.fatal = Some(drain_error);
+        }
+        result
     }
 
     fn reservation_rejection(
@@ -375,11 +368,16 @@ impl CudaExecutor {
     /// speculation state, realign verification pricing with the new charge, and clear the
     /// shell's poison flag. A reset failure poisons the shell back into the pool; when even
     /// the drain after it fails, the backend records the drain as fatal.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reinitializing a pooled shell passes identity, capacity, readout and budget charges together"
+    )]
     fn reuse_pooled(
         &mut self,
         id: StateId,
         mut state: Sequence,
         capacity: usize,
+        readout: OutputReadout,
         budget: u64,
         media_budget: u64,
         private_verification: bool,
@@ -405,6 +403,7 @@ impl CudaExecutor {
             return Err(Error::invariant("pooled CUDA state holds a slot lease"));
         }
         state.capacity = capacity;
+        state.readout = readout;
         // The reused program's verification storage must match the price just charged:
         // a serial-priced program may still hold one (a later slot lease credits its
         // release), while the pooled price never included one.
@@ -514,7 +513,8 @@ impl CudaExecutor {
                 }));
         if state.poisoned
             || state.media.is_some()
-            || state.readout != OutputReadout::Logits
+            || !super::is_compact_readout(state.readout)
+            || state.rotary_base != state.media_prompt_len
             || covered == 0
             || covered > state.capacity
             || !position_agrees
@@ -653,7 +653,7 @@ impl CudaExecutor {
         readout: OutputReadout,
         allow_speculation: bool,
     ) -> bool {
-        readout == OutputReadout::Logits
+        super::is_compact_readout(readout)
             && self
                 .slots
                 .as_ref()
@@ -690,7 +690,7 @@ impl CudaExecutor {
         let Some(pool) = self.slots.as_mut() else {
             return Ok(false);
         };
-        if readout != OutputReadout::Logits
+        if !super::is_compact_readout(readout)
             || !pool.admits(capacity)
             || self.states.len() >= self.maximum_states
         {

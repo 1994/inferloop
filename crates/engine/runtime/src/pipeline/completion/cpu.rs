@@ -83,6 +83,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             prefill_readout(r, rows, &self.model.backbone)
         };
         let generate = matches!(r.request.workload, Workload::Generate { .. });
+        let extend = matches!(r.request.workload, Workload::Extend);
         let has_lm_head = self.model.heads.contains(&Head::LanguageModel);
         let (expected_rows, expected_width) = match readout {
             OutputReadout::Full => (rows, self.model.embedding_width()),
@@ -110,8 +111,11 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             },
             sample: (generate && readout == OutputReadout::Logits).then_some(r.generated.len()),
             allow_speculative_token,
-            project: (!generate && rows == r.context.len() && r.unit + 1 == r.plan.units.len())
-                .then(|| take(&mut r.outputs)),
+            project: (!generate
+                && !extend
+                && rows == r.context.len()
+                && r.unit + 1 == r.plan.units.len())
+            .then(|| take(&mut r.outputs)),
         })
     }
     pub(super) fn start_output_stage(
@@ -186,6 +190,8 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             {
                 self.backend.recycle_output(work.state, output)?;
                 emitted.push(self.finish(work.request, reason, None)?);
+            } else if self.can_complete_extend_inline(step, work, &output) {
+                self.complete_inline_step(step, work, output, DecidedTokens::default(), emitted)?;
             } else if self.can_complete_backend_token_inline(step, work, &output) {
                 self.complete_backend_token_inline(step, work, output, emitted)?;
             } else {
@@ -241,6 +247,29 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let rows = record.prefill_done + work.token_count;
         prefill_readout(record, rows, &self.model.backbone) == OutputReadout::Logits
     }
+    /// Whether a prefill-only `Workload::Extend` output carries no logits/hidden rows and can
+    /// commit directly on the scheduler thread without waking `OutputWorker`.
+    fn can_complete_extend_inline(
+        &self,
+        step: &StepPlan,
+        work: &PlannedWork,
+        output: &ModelOutput,
+    ) -> bool {
+        if work.role == ExecutionRole::Decode
+            || output.next_token.is_some()
+            || !output.logits.is_empty()
+            || !output.hidden.is_empty()
+            || !output.tokens.is_empty()
+        {
+            return false;
+        }
+        self.host.requests.get(work.request).is_some_and(|record| {
+            record.status == (RequestStatus::Running { step: step.id })
+                && record.constraint.is_none()
+                && matches!(record.request.workload, Workload::Extend)
+        })
+    }
+
     /// Commit a validated GPU-decided token inline so the next decode step dispatches in the
     /// same scheduler tick instead of waiting on an `OutputWorker` wakeup round-trip.
     fn complete_backend_token_inline(
@@ -248,6 +277,26 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         step: &StepPlan,
         work: &PlannedWork,
         mut output: ModelOutput,
+        emitted: &mut Vec<EngineOutput>,
+    ) -> Result<()> {
+        let mut tokens = DecidedTokens::default();
+        for token in output.tokens.drain(..) {
+            tokens.push(token);
+        }
+        let next = output
+            .next_token
+            .take()
+            .ok_or_else(|| Error::invariant("validated backend token missing"))?;
+        tokens.push(next);
+        self.complete_inline_step(step, work, output, tokens, emitted)
+    }
+
+    fn complete_inline_step(
+        &mut self,
+        step: &StepPlan,
+        work: &PlannedWork,
+        output: ModelOutput,
+        tokens: DecidedTokens,
         emitted: &mut Vec<EngineOutput>,
     ) -> Result<()> {
         self.host.queues.complete(work.request, step.id)?;
@@ -259,15 +308,6 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         record.status.transition(RequestStatus::Runnable)?;
         record.inflight_prefill_end = None;
         record.inflight_publish_prefix = false;
-        let mut tokens = DecidedTokens::default();
-        for token in output.tokens.drain(..) {
-            tokens.push(token);
-        }
-        let next = output
-            .next_token
-            .take()
-            .ok_or_else(|| Error::invariant("validated backend token missing"))?;
-        tokens.push(next);
         self.discard_prepared();
         self.complete_prepared_work(
             step,

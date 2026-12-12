@@ -74,6 +74,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         bytes: Option<u64>,
     ) -> Result<AdmissionDecision> {
         let generate = matches!(request.workload, Workload::Generate { .. });
+        let prefill = generate || matches!(request.workload, Workload::Extend);
         let peak_tokens = plan.reserved_tokens.saturating_sub(usize::from(generate));
         if peak_tokens.div_ceil(self.config.block_size) > self.config.num_gpu_blocks
             || self
@@ -86,7 +87,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 "request cannot fit the KV/logical page pool even in isolation",
             ));
         }
-        let role = if generate {
+        let role = if prefill {
             ExecutionRole::Prefill
         } else {
             ExecutionRole::Forward

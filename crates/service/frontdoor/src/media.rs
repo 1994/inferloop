@@ -433,7 +433,7 @@ impl MediaIngest {
             let pixels = image.into_pixels(transform)?;
             let decoder_identity = match &pixels {
                 MediaPixels::EncodedImage(image) => Some(image.info().decoder_identity()),
-                MediaPixels::Image(_) | MediaPixels::Patches(_) => None,
+                MediaPixels::Image(_) | MediaPixels::Patches(_) | MediaPixels::Segments(_) => None,
             };
             media.push(MediaInput {
                 id: MediaId::new(id)?,

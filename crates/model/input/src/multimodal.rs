@@ -6,8 +6,8 @@
 use crate::audio::LogMel;
 use crate::image::ImageProcessor;
 use crate::prompt::{
-    PreparedAudio, prepare, prepare_audio, prepare_preprocessed_video, prepare_shared,
-    prepare_video,
+    PreparedAudio, PreparedSegmentedAudio, prepare, prepare_audio, prepare_preprocessed_video,
+    prepare_segmented_audio_prompt, prepare_shared, prepare_video,
 };
 use crate::text::TextAssets;
 use crate::video::VideoProcessor;
@@ -140,6 +140,25 @@ impl MultimodalAssets {
             .as_ref()
             .ok_or_else(|| Error::unsupported("package declares no audio feature extractor"))?;
         prepare_audio(assets, extractor, &self.imported, prompt, clips)
+    }
+
+    /// Segment audio clips into attention-window chunks, extract features, and expand
+    /// placeholders in `prompt`.
+    ///
+    /// # Errors
+    /// Rejects a package without an audio extractor or tower, short clips and mismatched
+    /// placeholder counts.
+    pub fn prepare_segmented_audio(
+        &self,
+        assets: &TextAssets,
+        prompt: &str,
+        clips: &[&[f32]],
+    ) -> Result<PreparedSegmentedAudio> {
+        let extractor = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| Error::unsupported("package declares no audio feature extractor"))?;
+        prepare_segmented_audio_prompt(assets, extractor, &self.imported, prompt, clips)
     }
 
     /// Preprocess images and expand their placeholders in `prompt`.

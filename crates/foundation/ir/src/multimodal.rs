@@ -15,11 +15,26 @@ pub enum Modality {
     Audio,
     Extension(String),
 }
+/// One independently prepared segment of a segmented media item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaSegment {
+    /// Prepared features for this segment (row-major `[bins, frames]` for audio).
+    pub pixels: Arc<[f32]>,
+    /// `(temporal, height, width)` grid of this segment.
+    pub grid: (usize, usize, usize),
+    /// Prompt token positions replaced by this segment's embeddings.
+    pub span: Range<usize>,
+    /// Opaque content digest of this segment alone, chained into the item's prefix identity.
+    pub content_digest: String,
+}
+
 /// Request-owned media pixels, either prepared patches or an RGB8 image for backend preparation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaPixels {
     /// Normalized, patch-ordered floating-point values.
     Patches(Arc<[f32]>),
+    /// Segmented prepared features for incremental audio prefill and prefix reuse.
+    Segments(Arc<[MediaSegment]>),
     /// Decoded image bytes and their validated transformation.
     Image(ImageInput),
     /// Compressed image retained for a capable backend decoder.
@@ -32,7 +47,7 @@ impl MediaPixels {
     pub fn patches(&self) -> Option<&[f32]> {
         match self {
             Self::Patches(pixels) => Some(pixels),
-            Self::Image(_) | Self::EncodedImage(_) => None,
+            Self::Segments(_) | Self::Image(_) | Self::EncodedImage(_) => None,
         }
     }
 
@@ -40,6 +55,11 @@ impl MediaPixels {
     pub fn retained_bytes(&self) -> usize {
         match self {
             Self::Patches(pixels) => pixels.len().saturating_mul(size_of::<f32>()),
+            Self::Segments(segments) => segments.iter().fold(0usize, |sum, segment| {
+                sum.saturating_add(size_of::<MediaSegment>())
+                    .saturating_add(segment.content_digest.capacity())
+                    .saturating_add(segment.pixels.len().saturating_mul(size_of::<f32>()))
+            }),
             Self::Image(image) => image.retained_bytes(),
             Self::EncodedImage(image) => image.retained_bytes(),
         }
@@ -146,21 +166,33 @@ impl MediaPlan {
         }
         let mut identity = identity::text_keys(prompt)?;
         let mut validated = Vec::new();
+        let mut modality: Option<Modality> = None;
         let mut previous_end = 0usize;
         for (item, digest) in items {
-            let first = validated
-                .first()
-                .map_or(&item.modality, |first: &MediaItem| &first.modality);
-            validate_item(&item, first, previous_end, prompt.len())?;
-            identity::fill_media(&mut identity[item.span.clone()], digest);
+            let expected = modality.get_or_insert_with(|| item.modality.clone());
+            validate_item(&item, expected, previous_end, prompt.len())?;
             previous_end = item.span.end;
-            validated.push(item);
+            if let MediaPixels::Segments(segments) = &item.pixels {
+                validate_segments(&item, segments)?;
+                identity::fill_segmented_media(
+                    &mut identity[item.span.clone()],
+                    item.span.start,
+                    segments,
+                );
+                for segment in segments.iter() {
+                    validated.push(MediaItem {
+                        modality: item.modality.clone(),
+                        pixels: MediaPixels::Patches(Arc::clone(&segment.pixels)),
+                        grid: segment.grid,
+                        span: segment.span.clone(),
+                    });
+                }
+            } else {
+                identity::fill_media(&mut identity[item.span.clone()], digest);
+                validated.push(item);
+            }
         }
-        let modality = validated
-            .first()
-            .ok_or_else(|| Error::invalid("media prompt is empty"))?
-            .modality
-            .clone();
+        let modality = modality.ok_or_else(|| Error::invalid("media prompt is empty"))?;
         Ok(Self {
             modality,
             prompt: prompt.clone(),
@@ -238,6 +270,12 @@ fn validate_item(
         MediaPixels::Patches(pixels) if pixels.is_empty() => {
             Err(Error::invalid("media pixel payload is empty"))
         }
+        MediaPixels::Segments(_) if *modality != Modality::Audio => Err(Error::unsupported(
+            "segmented media items are only supported for audio",
+        )),
+        MediaPixels::Segments(segments) if segments.is_empty() => {
+            Err(Error::invalid("segmented media item has no segments"))
+        }
         MediaPixels::Image(image)
             if *modality != Modality::Image || image.transform().grid() != item.grid =>
         {
@@ -248,8 +286,47 @@ fn validate_item(
         {
             Err(Error::invalid("compressed image grid or modality mismatch"))
         }
-        MediaPixels::Patches(_) | MediaPixels::Image(_) | MediaPixels::EncodedImage(_) => Ok(()),
+        MediaPixels::Patches(_)
+        | MediaPixels::Segments(_)
+        | MediaPixels::Image(_)
+        | MediaPixels::EncodedImage(_) => Ok(()),
     }
+}
+
+/// Validate that segments partition `item.span` contiguously and sum to `item.grid`.
+fn validate_segments(item: &MediaItem, segments: &[MediaSegment]) -> Result<()> {
+    let (_, bins, _) = item.grid;
+    let mut cursor = item.span.start;
+    let mut total_frames = 0usize;
+    for segment in segments {
+        if segment.content_digest.is_empty() || segment.pixels.is_empty() {
+            return Err(Error::invalid(
+                "audio segment requires non-empty features and content digest",
+            ));
+        }
+        if segment.span.is_empty()
+            || segment.span.start != cursor
+            || segment.span.end > item.span.end
+        {
+            return Err(Error::invalid(
+                "audio segment spans must contiguously partition their item span",
+            ));
+        }
+        let (temporal, seg_bins, seg_frames) = segment.grid;
+        if temporal != 1 || seg_bins != bins || seg_frames == 0 {
+            return Err(Error::invalid("audio segment grid disagrees with its item"));
+        }
+        cursor = segment.span.end;
+        total_frames = total_frames
+            .checked_add(seg_frames)
+            .ok_or_else(|| Error::invalid("audio segment frame count overflow"))?;
+    }
+    if cursor != item.span.end || (1, bins, total_frames) != item.grid {
+        return Err(Error::invalid(
+            "audio segments do not cover the declared item span and grid",
+        ));
+    }
+    Ok(())
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MediaStage {

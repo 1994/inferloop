@@ -12,7 +12,6 @@ use crate::{
     },
 };
 use infer_core::{Error, Result, SessionId};
-use infer_ir::OutputReadout;
 use infer_state::cache::{
     ColdRestore, PrefixCache as SharedPrefixCache, PrefixDemote, PrefixReuse, PrefixSnapshot,
     PrefixTier, SnapshotScan, TieredPrefixCache,
@@ -331,10 +330,10 @@ pub(super) struct Restore<'a> {
     pub draft_model: Option<&'a DraftEngine>,
 }
 impl Restore<'_> {
-    pub(super) fn supports(sequence: &Sequence) -> bool {
+    pub(super) const fn supports(sequence: &Sequence) -> bool {
         // A leased slot's state already belongs to the pooled timeline; a slot-resident
         // sequence (`home`) owns its slot and binds the snapshot into it instead.
-        !sequence.poisoned && sequence.readout == OutputReadout::Logits && sequence.slot.is_none()
+        !sequence.poisoned && super::is_compact_readout(sequence.readout) && sequence.slot.is_none()
     }
 }
 impl PrefixReuse<Snapshot> for Restore<'_> {

@@ -54,7 +54,8 @@ pub use model::{
     StateKind, StateRequirement, ValueHeadOrder,
 };
 pub use multimodal::{
-    MediaInput, MediaItem, MediaNode, MediaPixels, MediaPlan, MediaStage, Modality, MultimodalGraph,
+    MediaInput, MediaItem, MediaNode, MediaPixels, MediaPlan, MediaSegment, MediaStage, Modality,
+    MultimodalGraph,
 };
 pub use ple::{MAX_PLE_NGRAM, PleNgram};
 pub use precision::{DType, PrecisionPlan, ScaleGranularity, ScaleSpec, TensorLayout};
