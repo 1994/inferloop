@@ -12,6 +12,8 @@ use super::{
     moe::{FatbinMoe, preload as preload_moe},
     norm::FatbinNorm,
     ple::FatbinPle,
+    recurrent::{FatbinRecurrent, preload as preload_recurrent},
+    recurrent_pool::FatbinRecurrentPool,
     rope::FatbinRope,
     sampling::FatbinSampling,
     state::FatbinState,
@@ -53,6 +55,7 @@ pub fn kernels(ordinal: usize) -> Kernels {
         preload_draft(ordinal);
         preload_moe(ordinal);
         preload_hyper(ordinal);
+        preload_recurrent(ordinal);
     }
     #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
     let _ = ordinal;
@@ -86,7 +89,13 @@ pub fn kernels(ordinal: usize) -> Kernels {
         state: Box::new(FatbinState::new(ordinal)),
         #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         state: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        recurrent: Box::new(FatbinRecurrent::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         recurrent: Box::new(Unavailable),
+        #[cfg(all(feature = "fatbin", target_os = "linux"))]
+        recurrent_pool: Box::new(FatbinRecurrentPool::new(ordinal)),
+        #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         recurrent_pool: Box::new(Unavailable),
         #[cfg(all(feature = "fatbin", target_os = "linux"))]
         moe: Box::new(FatbinMoe::new(ordinal)),

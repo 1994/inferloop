@@ -1146,10 +1146,6 @@ fn encode_qsa_params(
     clippy::too_many_arguments,
     reason = "Binds convolution verify buffers and optional inline commit staging"
 )]
-#[expect(
-    dead_code,
-    reason = "Used by Wave 2/3 Draft and RecurrentPool fatbin families"
-)]
 pub(in crate::aot) fn gdn_conv_verify_lanes(
     ordinal: usize,
     recording: &Recording<'_>,
@@ -1224,10 +1220,6 @@ pub(in crate::aot) fn gdn_conv_verify_lanes(
 
 /// Record PDL read-only GDN verification across candidate lanes (`dim == 128`), optionally staging
 /// `(qkv, beta, alpha)` inline for commit.
-#[expect(
-    dead_code,
-    reason = "Used by Wave 2/3 Draft and RecurrentPool fatbin families"
-)]
 pub(in crate::aot) fn gdn_delta_verify_lanes(
     ordinal: usize,
     recording: &Recording<'_>,

@@ -33,6 +33,10 @@ pub mod ops;
 mod ple;
 mod projection;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod recurrent;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod recurrent_pool;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod rope;
 pub mod runtime;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]

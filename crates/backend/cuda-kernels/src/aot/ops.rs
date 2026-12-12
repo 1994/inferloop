@@ -3,6 +3,8 @@
 //!
 //! Each of these is a cuTile kernel launch in the cuTile build. Until an AOT artifact provides
 //! one, it reports it is not provided, like the families do.
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+use super::recurrent::pack_parameters_direct;
 use super::runtime::{Allocation, DType, Device, Graph, f4e2m1fnx2, f8e4m3fn};
 use crate::contract::{Buffer, MatvecGeometry, ProbeGeometry};
 use infer_core::{Error, Result};
@@ -70,14 +72,22 @@ pub fn initialize_fp4_probe(
 
 /// Pack the immutable decay rate and bias of a delta node into one tensor.
 /// # Errors
-/// Always: no AOT artifact provides it yet.
+/// Fails when buffer extents disagree or the launch fails.
 pub fn pack_parameters(
-    _device: &Device,
-    _parameters: Buffer<'_, f32>,
-    _rate: Buffer<'_, f32>,
-    _bias: Buffer<'_, f32>,
+    device: &Device,
+    parameters: Buffer<'_, f32>,
+    rate: Buffer<'_, f32>,
+    bias: Buffer<'_, f32>,
 ) -> Result<()> {
-    unsupported("pack_parameters")
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    {
+        pack_parameters_direct(device, parameters, rate, bias)
+    }
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    {
+        let _ = (device, parameters, rate, bias);
+        unsupported("pack_parameters")
+    }
 }
 
 /// Write control metadata before the graph's next replay, on the graph's stream.
