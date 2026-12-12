@@ -11,7 +11,7 @@ fn identity(policy: &Policy) -> (i32, Vec<usize>) {
     )
 }
 #[test]
-#[ignore = "requires a Linux production host with get/set_mempolicy permitted; make check-linux-numa"]
+#[ignore = "linux-numa: requires a Linux production host with get/set_mempolicy permitted; make check-linux-numa"]
 fn binding_preference_scope_failure_and_worker_restore() -> Result<()> {
     let node = *CpuTopology::discover()?
         .allowed_nodes

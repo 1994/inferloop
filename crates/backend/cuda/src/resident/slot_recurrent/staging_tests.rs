@@ -66,7 +66,7 @@ fn staging_fixture(width: usize) -> Result<(DataflowGraph, [TensorId; 3], Vec<Te
 /// Batched copies must preserve every candidate's commit input after producer storage is reused,
 /// and a narrower graph sharing the staging must read the same rows for its low slots.
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn contiguous_staging_preserves_rows_after_arena_reuse() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

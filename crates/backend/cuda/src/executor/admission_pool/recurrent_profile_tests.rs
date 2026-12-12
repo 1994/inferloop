@@ -200,14 +200,14 @@ fn slot_round_trip(profile: RecurrentProfile) -> Result<()> {
 
 /// The F32 control of [`bf16_slot_prefix_restores_bit_for_bit`].
 #[test]
-#[ignore = "requires a CUDA device and INFER_TEST_MODEL with gated-delta layers"]
+#[ignore = "cuda-model: requires a CUDA device and INFER_TEST_MODEL with gated-delta layers"]
 fn f32_slot_prefix_restores_bit_for_bit() -> Result<()> {
     slot_round_trip(RecurrentProfile::F32)
 }
 
 /// BF16 pool families keep and restore a prefix bit for bit.
 #[test]
-#[ignore = "requires a CUDA device and INFER_TEST_MODEL with gated-delta layers"]
+#[ignore = "cuda-model: requires a CUDA device and INFER_TEST_MODEL with gated-delta layers"]
 fn bf16_slot_prefix_restores_bit_for_bit() -> Result<()> {
     slot_round_trip(RecurrentProfile::Bf16)
 }
@@ -215,7 +215,7 @@ fn bf16_slot_prefix_restores_bit_for_bit() -> Result<()> {
 /// A private BF16 program snapshots and restores its prefix bit for bit, and its logits stay
 /// close to the F32 states' on the same prompt.
 #[test]
-#[ignore = "requires a CUDA device and INFER_TEST_MODEL with gated-delta layers"]
+#[ignore = "cuda-model: requires a CUDA device and INFER_TEST_MODEL with gated-delta layers"]
 fn bf16_private_prefix_restores_and_tracks_f32() -> Result<()> {
     let wide = prefix_round_trip(
         &mut fixture(RecurrentProfile::F32)?,

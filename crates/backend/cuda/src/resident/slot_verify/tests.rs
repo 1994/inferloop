@@ -169,7 +169,7 @@ fn add_rotary(
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run explicitly inside tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires CUDA hardware; run explicitly inside tools/bench/safe-run.sh"]
 fn pooled_verify_preserves_independent_prefixes_and_reuse() -> Result<()> {
     for (width, verify) in [(2, 2), (2, 3), (3, 3), (4, 3), (8, 3), (16, 3), (2, 5)] {
         check_pool_width(width, verify, 32)?;
@@ -185,7 +185,7 @@ fn check_pool_width(width: usize, verify: usize, capacity: usize) -> Result<()> 
 
 /// A stateless decoder needs cursor commits, without any recurrent restore graph.
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn pooled_verify_without_recurrent_state_matches_serial() -> Result<()> {
     enable_default().map_err(device_error)?;
     let device = CudaDevice::new(0)?;
@@ -343,19 +343,19 @@ fn check_feature_decode_bits(hidden: usize, norm_dim: usize, vocab: usize) -> Re
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn feature_verification_preserves_wide_head_decode_bits() -> Result<()> {
     check_feature_decode_bits(32, 32, 512)
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn feature_verification_preserves_head_norm_decode_bits() -> Result<()> {
     check_feature_decode_bits(2048, 128, 32)
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn pooled_rotary_preserves_row_consumers_prefixes_and_reuse() -> Result<()> {
     for width in [2, 5, 16] {
         check_pool_width_rotary(width, 3, 32, true)?;
@@ -364,7 +364,7 @@ fn pooled_rotary_preserves_row_consumers_prefixes_and_reuse() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn pooled_verify_matches_positioned_steps_with_independent_coordinates() -> Result<()> {
     enable_default().map_err(device_error)?;
     let device = CudaDevice::new(0)?;
@@ -518,7 +518,7 @@ fn verify_lanes_accepts_independent_rotary_and_state_positions() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn wide_prefill_preserves_tail_and_scalar_continuation() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -584,7 +584,7 @@ fn commit_batch_rejects_duplicate_and_non_pending_slots() {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn split_decode_preserves_outputs_cursors_and_inactive_slots() -> Result<()> {
     use crate::device::asynchronous::block_on;
     enable_default().map_err(device_error)?;
@@ -644,7 +644,7 @@ fn split_decode_preserves_outputs_cursors_and_inactive_slots() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA/safe-run; complete private/pool state at extended protocol widths"]
+#[ignore = "cuda-device: requires CUDA/safe-run; complete private/pool state at extended protocol widths"]
 fn pooled_verify_covers_extended_concurrency_and_last_slot() -> Result<()> {
     for width in [17, 32, 64] {
         check_pool_width_rotary(width, 3, 32, true)?;

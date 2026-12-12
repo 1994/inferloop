@@ -183,7 +183,7 @@ fn upload<T: DType>(device: &CudaDevice, values: Vec<T>) -> Result<Arc<Tensor<T>
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn packed_expert_banks_match_the_dequantized_reference() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -392,7 +392,7 @@ fn check_close(label: &str, actual: &[f32], expected: &[f64]) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fused_grouped_int_expert_decode_matches_reference() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -635,7 +635,7 @@ fn hyper_connection_reference(
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fused_hyper_connection_kernels_match_reference() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -932,7 +932,7 @@ fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn nvfp4_fused_swiglu_and_down_combine_match_reference() -> Result<()> {
     let device = CudaDevice::new(0)?;
     for input in [512usize, 640usize] {

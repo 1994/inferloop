@@ -316,7 +316,7 @@ fn run_group(loaded: &LoadedModel, rows: usize) -> TestResult {
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA/checkpoint/safe-run; all96 real small weights, original private GEMV bits"]
+#[ignore = "cuda-model: requires CUDA/checkpoint/safe-run; all96 real small weights, original private GEMV bits"]
 fn checkpoint_row_gemv_bits_and_cost() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let model = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
@@ -338,7 +338,7 @@ fn checkpoint_row_gemv_bits_and_cost() -> TestResult {
 }
 
 #[test]
-#[ignore = "requires CUDA/checkpoint/safe-run; bounded exact row-tiled crossover probe"]
+#[ignore = "cuda-model: requires CUDA/checkpoint/safe-run; bounded exact row-tiled crossover probe"]
 fn bounded_pool_dense_crossover_probe() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let model = var("INFER_TEST_MODEL")?;
@@ -444,7 +444,7 @@ fn probe_rows(loaded: &LoadedModel, rows: usize) -> TestResult {
 }
 
 #[test]
-#[ignore = "requires CUDA/checkpoint/private tuning cache; actual geometry selection and complete outputs"]
+#[ignore = "cuda-model: requires CUDA/checkpoint/private tuning cache; actual geometry selection and complete outputs"]
 fn checkpoint_selector_measures_and_reuses_complete_choices() -> TestResult {
     use crate::tuning::{
         pool_dense, resident_gemm::ResidentTuningSession, resolve_table, search, table_path,

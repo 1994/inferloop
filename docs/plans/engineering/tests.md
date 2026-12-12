@@ -1,6 +1,6 @@
 # 测试目录与执行入口统一方案
 
-> 私有单元测试的挂载方式将改为 tokio 式布局，见 [测试布局：改为 tokio 式](test-layout.md)（已决定，未实施）。
+> 私有单元测试布局与集成测试 target 统一已按 [测试布局：改为 tokio 式](test-layout.md) 全部完成（不再使用 `#[path]` 挂载 `tests/unit/`，每个 crate 统一为单一 `tests/integration.rs` 或 `tests/integration/main.rs` target）。
 
 状态：**已交付**。测试已完成按 crate 迁移，`src/` 内测试体为 0（见"验收对照"），实现基于 `7c79d99` 起步。
 
@@ -24,7 +24,7 @@
 
 按 workspace member 的 Rust 文件中 `#[test]`、`#[tokio::test]` 声明粗统计，119 个文件包含 361 个入口。其中 80 个在普通 `src` 文件内，136 个在 `src` 内的专用 test/check/bench 文件，143 个在 crate 的 `tests/`，2 个在 examples。45 个文件只有一个声明。统计未按 cfg、ignore、平台或宏展开区分实际运行数量。
 
-例如 [waiters 测试](../../../crates/engine/runtime/src/resource/waiters/tests.rs)、[shards 测试](../../../crates/model/package/src/storage/shards_tests.rs)、[GPU 投影对照](../../../crates/backend/cuda/src/resident/prefill_gemm/bench_check_tests.rs) 和 [checkpoint owner 测试](../../../crates/engine/runtime/tests/checkpoint_owner.rs) 分别使用不同路径和执行方式。问题是同类测试没有共同规则，不能仅按文件里的函数数量判断测试价值。
+例如 [waiters 测试](../../../crates/engine/runtime/src/resource/waiters/tests.rs)、[shards 测试](../../../crates/model/package/src/storage/shards_tests.rs)、[GPU 投影对照](../../../crates/backend/cuda/src/resident/prefill_gemm/bench_check_tests.rs) 和 [checkpoint owner 测试](../../../crates/engine/runtime/tests/integration/checkpoint_owner.rs) 分别使用不同路径和执行方式。问题是同类测试没有共同规则，不能仅按文件里的函数数量判断测试价值。
 
 ## 统一目录
 

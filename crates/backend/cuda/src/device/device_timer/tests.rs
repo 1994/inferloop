@@ -43,7 +43,7 @@ fn readings_convert_to_nanoseconds_and_clamp_negative() {
 }
 
 #[test]
-#[ignore = "requires CUDA"]
+#[ignore = "cuda-device: requires CUDA"]
 fn sampled_steps_cover_nested_phases_and_unsampled_steps_record_nothing() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let mut timer = DeviceTimer::new(DeviceTimingConfig {

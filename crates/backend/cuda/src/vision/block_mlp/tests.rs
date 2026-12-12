@@ -59,7 +59,7 @@ fn oracle(input: &[f32], residual: &[f32], hidden: usize, width: usize) -> Vec<f
 }
 
 #[test]
-#[ignore = "requires a reserved CUDA device; compares full outputs with scalar and existing paths"]
+#[ignore = "cuda-device: requires a reserved CUDA device; compares full outputs with scalar and existing paths"]
 fn fused_block_mlp_matches_scalar_and_unfused_paths() -> Result<()> {
     let device = CudaDevice::new(0)?;
     for (hidden, width) in [(64, 128), (128, 192)] {

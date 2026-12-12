@@ -61,9 +61,10 @@ crates/<group>/<crate>/
       mod.rs                  #[cfg(test)] mod tests;
       tests.rs                gguf 自己的私有单元测试
   tests/
-    <crate>/main.rs           唯一的 host 集成 target，只用公开 API
-    <crate>/<domain>.rs
+    integration/main.rs       唯一的 host 集成 target（单文件时为 tests/integration.rs），只用公开 API
+    integration/<domain>.rs   按域拆分的公开接口子模块
     device/main.rs            需要时：公开接口的设备场景，具名 target
+    fixtures/                 非 Rust 测试数据文件
 crates/testing/
   cuda-acceptance/            跨 crate 共享的 CUDA 用例（host 测试与 AOT 示例共用）
   support/                    runtime / frontdoor / agent 的协议替身
@@ -84,13 +85,12 @@ Rust 默认的 `<module>/tests.rs`，非 `tests` 名的测试模块用 `<module>
    - 多个 crate 共用的用例或替身 → `crates/testing/` 下的 dev-only crate，用 dev-dependency 引入，不再
      `#[path]` 跨 crate 挂载。
 3. 不为测试提升可见性；确需公开的接口要有产品理由。只镜像实现分支、没有行为价值的用例在迁移时删除并在 PR 里列出。
-4. 每个 crate 原则上一个 host 集成 target；GPU 或需要进程隔离的场景另设具名 target。
+4. 每个 crate 原则上一个 host 集成 target（单文件 `tests/integration.rs` 或目录 `tests/integration/main.rs`），由 Cargo 自动发现，不在 `Cargo.toml` 中保留 `autotests = false` 或冗余 `[[test]]`；GPU 或需要进程隔离的场景另设 `tests/device/main.rs`。
+5. 所有 `#[ignore]` 必须采用 `#[ignore = "<category>: <detail>"]` 规范前缀（`cuda-device`、`cuda-model`、`cuda-bench`、`cuda-nvjpeg`、`attention-gate`、`linux-numa`、`postgres`、`vision-package`），禁止裸 `#[ignore]` 或未知前缀，便于通过 `tools/check/test-inventory.py --list-category <category>` 按资源需求精确筛选执行。
 
 ## 工具与门禁
 
-- `tools/check/test-inventory.py`（第 1 批已改）：测试用 `#[path]` 挂载数按 crate 与总数只减不增（迁移完成后为 0
-  并禁止新增）；生产文件内联 `#[test]` 不得增加（当前为 0），`tests.rs` / `*_tests.rs` 近旁文件不受此限；
-  剩余挂载必须解析；总用例数不得下降（删除需 `--record` 并在 PR 说明）。
+- `tools/check/test-inventory.py`：覆盖全部 workspace crate（含三层目录 `crates/testing/*/*`）；测试用 `#[path]` 挂载为 0 并禁止新增；生产文件内联 `#[test]` 为 0；强制单一 `tests/integration.rs` 或 `tests/integration/main.rs`（以及可选 `tests/device/main.rs`），禁止冗余 `[[test]]` / `autotests = false` 与未声明的孤儿模块；强制 `#[ignore = "<category>: <detail>"]` 分类前缀并在 `test-inventory.json` 按类汇总；总用例数不得下降（删除需 `--record` 并在 PR 说明）。
 - `tools/check/policy.py`（第 1 批已改）：`*_tests.rs` 与 `tests.rs` 一样按测试源码处理。
 - `tools/check/layout.py`：校验 `tests/` 下没有被 `src` 挂载的文件，`crates/testing/*` 只作 dev-dependency。
 - 更新 `docs/architecture/cuda-layers.md` 中"`tests/` 按 `#[path]` 挂载"的描述与 [测试目录方案](tests.md)。

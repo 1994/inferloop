@@ -5,18 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[[test]]
-name = "audio"
-path = "tests/audio.rs"
-
-[[test]]
-name = "source"
-path = "tests/source.rs"
-
-[[test]]
-name = "video"
-path = "tests/video.rs"
-
 [lints]
 workspace = true
 

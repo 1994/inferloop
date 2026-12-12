@@ -49,7 +49,7 @@ fn dense_plan_checks_device_index_and_mask_overflow() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn dense_attention_supports_distinct_qk_and_value_dimensions() -> Result<()> {
     let spec = descriptor();
     let plan = DenseAttentionPlan::new(spec)?;

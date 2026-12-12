@@ -118,7 +118,7 @@ fn former_greedy_records_keep_their_choice() {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware and a writable tuning cache; run under safe-run"]
+#[ignore = "cuda-bench: requires CUDA hardware and a writable tuning cache; run under safe-run"]
 fn greedy_real_vocabulary_search_records_verified_cold_and_warm_confirmation() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

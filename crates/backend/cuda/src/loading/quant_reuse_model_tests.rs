@@ -156,7 +156,7 @@ fn pooled(
 }
 
 #[test]
-#[ignore = "requires CUDA, INFER_TEST_MODEL and frozen 511-token INFER_TEST_TOKENS; safe-run"]
+#[ignore = "cuda-model: requires CUDA, INFER_TEST_MODEL and frozen 511-token INFER_TEST_TOKENS; safe-run"]
 fn shared_quantization_preserves_checkpoint_model_bits() -> Result<()> {
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
     let tokens = prompt()?;

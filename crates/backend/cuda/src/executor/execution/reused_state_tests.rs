@@ -109,7 +109,7 @@ fn trace(backend: &mut CudaExecutor, id: u64, seed: usize, length: usize) -> Res
 }
 
 #[test]
-#[ignore = "real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL"]
+#[ignore = "cuda-model: real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL"]
 fn a_sequence_on_reused_storage_matches_a_fresh_one() -> Result<()> {
     let mut backend = fixture()?;
     let fresh = trace(&mut backend, 1, 0, SHORT_PROMPT)?;

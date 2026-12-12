@@ -5,7 +5,7 @@ use cutile::prelude::*;
 use std::error::Error;
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn captured_reset_clears_every_state_shape() -> Result<(), Box<dyn Error>> {
     let device = CudaDevice::new(0)?;
     let kernels = device.kernels();

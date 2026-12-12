@@ -103,7 +103,7 @@ fn pooled(
 }
 
 #[test]
-#[ignore = "requires CUDA/checkpoint/safe-run; actual pool inactive/reactivate/rebind full states"]
+#[ignore = "cuda-model: requires CUDA/checkpoint/safe-run; actual pool inactive/reactivate/rebind full states"]
 fn full_model_pool_parallel_quantization() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;

@@ -45,7 +45,7 @@ impl infer_spi::ImagePreprocessing for TestJpegCapability {
 }
 
 #[tokio::test]
-#[ignore = "requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
+#[ignore = "vision-package: requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
 async fn image_decoder_auto_retains_supported_jpeg_and_cpu_override_decodes_it() {
     let package = PathBuf::from(var("INFER_VISION_PACKAGE").unwrap());
     let assets = infer_models::open_text_assets(&package, 4096).unwrap();
@@ -137,7 +137,7 @@ async fn image_decoder_auto_retains_supported_jpeg_and_cpu_override_decodes_it()
 }
 
 #[tokio::test]
-#[ignore = "requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
+#[ignore = "vision-package: requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
 async fn image_preparation_follows_backend_capability() {
     let package = PathBuf::from(var("INFER_VISION_PACKAGE").unwrap());
     let assets = infer_models::open_text_assets(&package, 4096).unwrap();
@@ -192,7 +192,7 @@ async fn image_preparation_follows_backend_capability() {
 }
 
 #[tokio::test]
-#[ignore = "requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
+#[ignore = "vision-package: requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
 async fn default_image_limit_accepts_multiple_images_in_one_prompt() {
     let package = PathBuf::from(var("INFER_VISION_PACKAGE").unwrap());
     let assets = infer_models::open_text_assets(&package, 8192).unwrap();
@@ -236,7 +236,7 @@ async fn default_image_limit_accepts_multiple_images_in_one_prompt() {
 }
 
 #[tokio::test]
-#[ignore = "requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
+#[ignore = "vision-package: requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
 async fn image_options_match_between_deferred_and_host_processing() {
     use super::ImageProcessingOptions;
 
@@ -443,7 +443,7 @@ fn image_source_identity_follows_content_not_the_url() {
 }
 
 #[tokio::test]
-#[ignore = "requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
+#[ignore = "vision-package: requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
 async fn prepared_images_preserve_order_and_source_identity() {
     use axum::{Router, routing::get};
     use tokio::net::TcpListener;
@@ -530,7 +530,7 @@ async fn prepared_images_preserve_order_and_source_identity() {
 }
 
 #[tokio::test]
-#[ignore = "requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
+#[ignore = "vision-package: requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
 async fn prepared_video_groups_match_the_complete_clip() {
     use std::process::Command;
     use std::time::Duration;

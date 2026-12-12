@@ -88,7 +88,7 @@ fn run_conv(
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run explicitly inside tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires CUDA hardware; run explicitly inside tools/bench/safe-run.sh"]
 fn fused_conv_checkpoints_preserve_state_output_and_inactive_tail() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -255,7 +255,7 @@ fn check_delta(
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run explicitly inside tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires CUDA hardware; run explicitly inside tools/bench/safe-run.sh"]
 fn fused_delta_checkpoints_preserve_nonzero_state_and_split_arithmetic() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

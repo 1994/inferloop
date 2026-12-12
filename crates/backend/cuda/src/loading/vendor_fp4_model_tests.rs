@@ -14,17 +14,17 @@ use infer_core::{Error, ModelId, Result};
 use std::{env::var, fs::read, sync::Arc};
 
 #[test]
-#[ignore = "requires CUDA, 27B checkpoint and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
+#[ignore = "cuda-model: requires CUDA, 27B checkpoint and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
 fn vendor_fp4_preserves_checkpoint_model_bits() -> Result<()> {
     checkpoint_bits(AttentionProfile::Bf16, 1024, 64)
 }
 #[test]
-#[ignore = "requires CUDA, 27B checkpoint and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
+#[ignore = "cuda-model: requires CUDA, 27B checkpoint and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
 fn vendor_fp4_keeps_canonical_checkpoint_bits() -> Result<()> {
     checkpoint_bits(AttentionProfile::Canonical, 2048, 64)
 }
 #[test]
-#[ignore = "requires CUDA, 27B checkpoint and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
+#[ignore = "cuda-model: requires CUDA, 27B checkpoint and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
 fn vendor_fp4_preserves_wide_bf16_checkpoint_bits() -> Result<()> {
     checkpoint_bits(AttentionProfile::Bf16, 2048, 64)
 }
@@ -121,7 +121,7 @@ fn compare_programs(
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA, 27B checkpoint and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
+#[ignore = "cuda-model: requires CUDA, 27B checkpoint and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
 fn vendor_fp4_reuses_model_session_qualifications() -> Result<()> {
     let (mut loaded, tokens) = loaded_model(AttentionProfile::Bf16, 1024, 64)?;
     let before = nvfp4::confirmations();
@@ -160,7 +160,7 @@ fn vendor_fp4_reuses_model_session_qualifications() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA, actual checkpoint and frozen prompt; safe-run"]
+#[ignore = "cuda-model: requires CUDA, actual checkpoint and frozen prompt; safe-run"]
 fn fused_prompt_excludes_standalone_gate_up_tuning() -> Result<()> {
     use crate::resident::nvfp4_gemm::Workspace;
     let (mut loaded, _) = loaded_model(AttentionProfile::Bf16, 1024, 64)?;
@@ -257,7 +257,7 @@ fn extra_consumer_retains_standalone(loaded: &LoadedModel) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA, checkpoint and private seed missing both live down geometries; safe-run"]
+#[ignore = "cuda-model: requires CUDA, checkpoint and private seed missing both live down geometries; safe-run"]
 fn live_budget_completes_uncached_down_shapes() -> Result<()> {
     use crate::resident::nvfp4_gemm::Workspace;
     use crate::tuning::resident_gemm::{FAMILY, GemmConfig, ResidentGemmKey};
@@ -300,7 +300,7 @@ fn live_budget_completes_uncached_down_shapes() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA, checkpoint and frozen1025 tokens; bounded dense layout/model regression"]
+#[ignore = "cuda-model: requires CUDA, checkpoint and frozen1025 tokens; bounded dense layout/model regression"]
 fn graph_derived_dense_preserves_short_checkpoint_bits() -> Result<()> {
     use crate::resident::{narrow_dense_captures, with_dense_reference};
     let (loaded, tokens) = loaded_model(AttentionProfile::Bf16, 1024, 64)?;
@@ -328,7 +328,7 @@ fn graph_derived_dense_preserves_short_checkpoint_bits() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA, checkpoint and frozen1025 tokens; bounded fused SwiGLU model regression"]
+#[ignore = "cuda-model: requires CUDA, checkpoint and frozen1025 tokens; bounded fused SwiGLU model regression"]
 fn tuned_swiglu_preserves_short_checkpoint_bits() -> Result<()> {
     use crate::tuning::resident_gemm::{GemmConfig, ResidentGemmKey};
     use crate::tuning::{TilingTable, resident_gemm::swiglu, search};

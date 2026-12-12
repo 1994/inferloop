@@ -319,7 +319,7 @@ fn compare(depth: usize, readouts: &[OutputReadout]) -> TestResult {
 }
 
 #[test]
-#[ignore = "real 2B checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+#[ignore = "cuda-model: real 2B checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
 fn async_prefill_first_binding_decode_and_mixed_readouts_match_serial() -> TestResult {
     compare(
         0,
@@ -332,14 +332,14 @@ fn async_prefill_first_binding_decode_and_mixed_readouts_match_serial() -> TestR
 }
 
 #[test]
-#[ignore = "real MTP2 checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+#[ignore = "cuda-model: real MTP2 checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
 fn async_mtp_pooled_and_private_match_serial() -> TestResult {
     compare(2, &[OutputReadout::Logits, OutputReadout::Logits])?;
     compare(2, &[OutputReadout::Logits])
 }
 
 #[test]
-#[ignore = "real MTP2 checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+#[ignore = "cuda-model: real MTP2 checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
 fn async_invalid_mtp_sampling_fences_before_failure() -> TestResult {
     let (mut backend, program, states) =
         fixture(2, &[OutputReadout::Logits, OutputReadout::Logits])?;
@@ -386,7 +386,7 @@ fn async_invalid_mtp_sampling_fences_before_failure() -> TestResult {
 }
 
 #[test]
-#[ignore = "real 2B checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+#[ignore = "cuda-model: real 2B checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
 fn async_abandoned_ticket_keeps_state_owned_until_backend_drop() -> TestResult {
     let (mut backend, program, states) = fixture(0, &[OutputReadout::Logits])?;
     let tasks = tasks(&backend, &states, 0)?;
@@ -405,7 +405,7 @@ fn async_abandoned_ticket_keeps_state_owned_until_backend_drop() -> TestResult {
 }
 
 #[test]
-#[ignore = "real 2B checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+#[ignore = "cuda-model: real 2B checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
 fn async_fatal_completion_reports_error_and_retains_flight() -> TestResult {
     let (mut backend, program, states) = fixture(0, &[OutputReadout::Logits])?;
     let tasks = tasks(&backend, &states, 0)?;

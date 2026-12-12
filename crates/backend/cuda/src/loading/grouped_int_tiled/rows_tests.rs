@@ -189,7 +189,7 @@ fn check_rows(
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn every_format_projects_each_row_like_the_scalar_reference() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

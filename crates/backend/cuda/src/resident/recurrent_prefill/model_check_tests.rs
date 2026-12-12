@@ -15,7 +15,7 @@ use std::fs::read;
 const MAXIMUM_PROMPT_KL: f64 = 0.25;
 
 #[test]
-#[ignore = "requires CUDA, INFER_TEST_MODEL and INFER_TEST_TOKENS (JSON token array)"]
+#[ignore = "cuda-model: requires CUDA, INFER_TEST_MODEL and INFER_TEST_TOKENS (JSON token array)"]
 fn checkpoint_ordered_recurrence_agrees_with_scalar_on_predictions() -> Result<()> {
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
     let tokens = checkpoint_tokens()?;

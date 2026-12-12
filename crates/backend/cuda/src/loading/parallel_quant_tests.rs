@@ -68,7 +68,7 @@ fn states(loaded: &LoadedModel, a: &DeviceProgram, b: &DeviceProgram, label: &st
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA/checkpoint/frozen511tokens/safe-run; actual parallel quantization and complete state equivalence"]
+#[ignore = "cuda-model: requires CUDA/checkpoint/frozen511tokens/safe-run; actual parallel quantization and complete state equivalence"]
 fn full_model_parallel_quantization_census() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let model = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;

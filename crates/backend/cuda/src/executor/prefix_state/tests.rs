@@ -4,7 +4,7 @@ use crate::resident::narrow_kv::NarrowElement;
 use infer_cuda_kernels::runtime::{f8e4m3fn, f16};
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn fp8_prefix_copy_preserves_head_strides_and_untouched_tails() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let (heads, source_capacity, target_capacity, dim, covered) = (3, 64, 128, 32, 17);
@@ -62,7 +62,7 @@ fn fp8_prefix_copy_preserves_head_strides_and_untouched_tails() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn half_precision_prefix_copy_keeps_values_and_rejects_other_elements() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let (heads, capacity, dim, covered) = (2, 32, 16, 9);

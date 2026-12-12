@@ -35,19 +35,19 @@ impl Operation {
 }
 
 #[test]
-#[ignore = "requires CUDA and INFER_TEST_MODEL; run release inside safe-run"]
+#[ignore = "cuda-model: requires CUDA and INFER_TEST_MODEL; run release inside safe-run"]
 fn pooled_attention_preserves_checkpoint_model_bits() -> Result<()> {
     compare_model(Operation::Attention)
 }
 
 #[test]
-#[ignore = "requires CUDA and INFER_TEST_MODEL; run release inside safe-run"]
+#[ignore = "cuda-model: requires CUDA and INFER_TEST_MODEL; run release inside safe-run"]
 fn pooled_convolution_preserves_checkpoint_model_bits() -> Result<()> {
     compare_model(Operation::Convolution)
 }
 
 #[test]
-#[ignore = "requires CUDA/checkpoint/private cache; full small-pool model/commit/rebind states"]
+#[ignore = "cuda-model: requires CUDA/checkpoint/private cache; full small-pool model/commit/rebind states"]
 fn measured_pool_dense_preserves_private_checkpoint_bits() -> Result<()> {
     compare_model(Operation::Dense)
 }

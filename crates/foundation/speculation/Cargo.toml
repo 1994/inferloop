@@ -12,11 +12,3 @@ workspace = true
 infer-core.workspace = true
 infer-ir.workspace = true
 infer-sampling.workspace = true
-
-[[test]]
-name = "rules"
-path = "tests/rules.rs"
-
-[[test]]
-name = "decision"
-path = "tests/decision.rs"

@@ -144,20 +144,20 @@ async fn postgres() -> Result<SqlRecordStore<Postgres>> {
 }
 
 #[tokio::test]
-#[ignore = "needs a PostgreSQL server named by INFER_TEST_POSTGRES_URL"]
+#[ignore = "postgres: needs a PostgreSQL server named by INFER_TEST_POSTGRES_URL"]
 async fn postgres_conforms() -> Result<()> {
     all_suites(Arc::new(postgres().await?)).await
 }
 
 #[tokio::test]
-#[ignore = "needs a PostgreSQL server named by INFER_TEST_POSTGRES_URL"]
+#[ignore = "postgres: needs a PostgreSQL server named by INFER_TEST_POSTGRES_URL"]
 async fn postgres_versions_are_atomic_across_stores() -> Result<()> {
     let (first, second) = (postgres().await?, postgres().await?);
     records::concurrent_versions(&first, &second).await
 }
 
 #[tokio::test]
-#[ignore = "needs a PostgreSQL server named by INFER_TEST_POSTGRES_URL"]
+#[ignore = "postgres: needs a PostgreSQL server named by INFER_TEST_POSTGRES_URL"]
 async fn postgres_debug_hides_the_password() -> Result<()> {
     let url = postgres_url()?;
     let shown = format!("{:?}", postgres().await?);

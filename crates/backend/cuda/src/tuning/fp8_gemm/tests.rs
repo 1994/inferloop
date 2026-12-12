@@ -267,7 +267,7 @@ fn fp8_table_atomic_updates_preserve_scalar_and_nvfp4_sections() -> Result<()> {
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA hardware; root runs release serially"]
+#[ignore = "cuda-bench: requires CUDA hardware; root runs release serially"]
 fn fp8_native_candidates_and_lt_exact_gate_cover_tails_and_weight_owners() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

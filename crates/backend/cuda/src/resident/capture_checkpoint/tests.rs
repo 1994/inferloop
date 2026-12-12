@@ -100,7 +100,7 @@ fn checkpoint_input() -> Result<(String, Vec<u32>)> {
 }
 
 #[test]
-#[ignore = "requires CUDA, INFER_TEST_MODEL and INFER_TEST_TOKENS; run under safe-run"]
+#[ignore = "cuda-model: requires CUDA, INFER_TEST_MODEL and INFER_TEST_TOKENS; run under safe-run"]
 fn serial_snapshot_fusion_preserves_checkpoint_model_bits() -> Result<()> {
     let (path, tokens) = checkpoint_input()?;
     CudaDevice::enable_kernel_cache()?;

@@ -105,7 +105,7 @@ fn fast_long_case_cannot_hide_a_short_regression() {
 }
 
 #[test]
-#[ignore = "requires CUDA and safe-run; AOT ABI, full BF16-profile F64 sanity and measured architecture/cluster selection"]
+#[ignore = "cuda-bench: requires CUDA and safe-run; AOT ABI, full BF16-profile F64 sanity and measured architecture/cluster selection"]
 fn hardware_mma_aot_graph_and_tuning() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

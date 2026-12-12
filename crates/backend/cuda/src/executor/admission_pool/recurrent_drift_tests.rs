@@ -293,7 +293,7 @@ fn write_reference(
 }
 
 #[test]
-#[ignore = "real CUDA checkpoint; INFER_TEST_MODEL, INFER_TEST_TRAJECTORIES, INFER_TEST_DRIFT_*"]
+#[ignore = "cuda-model: real CUDA checkpoint; INFER_TEST_MODEL, INFER_TEST_TRAJECTORIES, INFER_TEST_DRIFT_*"]
 fn teacher_forced_recurrent_profile_drift() -> Result<()> {
     let mode = env("INFER_TEST_DRIFT_MODE")?;
     let trajectories: Vec<Trajectory> = serde_json::from_slice(

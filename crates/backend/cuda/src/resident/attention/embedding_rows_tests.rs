@@ -10,7 +10,7 @@ use std::error::Error as StdError;
 const SHAPE: (usize, usize, usize) = (64, 512, 8);
 
 #[test]
-#[ignore = "requires a CUDA device; run inside safe-run"]
+#[ignore = "cuda-device: requires a CUDA device; run inside safe-run"]
 fn batched_prompt_embedding_matches_per_lane_rows() -> Result<(), Box<dyn StdError>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

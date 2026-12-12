@@ -52,7 +52,7 @@ fn report(loaded: &LoadedModel) -> Result<()> {
     Ok(())
 }
 #[test]
-#[ignore = "requires CUDA, frozen INFER_TEST_MODEL/TOKENS/table; safe-run; complete F32/FP8 state and vocabulary comparisons"]
+#[ignore = "cuda-model: requires CUDA, frozen INFER_TEST_MODEL/TOKENS/table; safe-run; complete F32/FP8 state and vocabulary comparisons"]
 fn checkpoint_state_prefill_demand_preserves_complete_bits() -> Result<()> {
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
     let tokens = prompt()?;
@@ -152,7 +152,7 @@ fn timed_prompt(
 }
 
 #[test]
-#[ignore = "requires release CUDA O3, completed CI and complete bitwise gate; safe-run; internal paired prefill cost only"]
+#[ignore = "cuda-model: requires release CUDA O3, completed CI and complete bitwise gate; safe-run; internal paired prefill cost only"]
 fn checkpoint_state_prefill_demand_paired_cost() -> Result<()> {
     if cfg!(debug_assertions) {
         return Err(Error::invalid("cost requires release"));

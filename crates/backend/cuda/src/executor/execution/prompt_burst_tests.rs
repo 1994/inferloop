@@ -315,7 +315,7 @@ fn bits(traces: &[Vec<Vec<f32>>]) -> Vec<u32> {
 
 /// Lane-batched decode must not move a quantized model further than per-lane launches do.
 #[test]
-#[ignore = "real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL"]
+#[ignore = "cuda-model: real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL"]
 fn lane_batched_decode_matches_per_lane_launches() -> Result<()> {
     let mut batched = fixture()?;
     assert!(
@@ -336,7 +336,7 @@ fn lane_batched_decode_matches_per_lane_launches() -> Result<()> {
 /// Prompts through one graph must leave the same logits and the same state as one at a time,
 /// and must not disturb a resident sequence whose segment is idle during the replay.
 #[test]
-#[ignore = "real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL"]
+#[ignore = "cuda-model: real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL"]
 fn multi_sequence_prompts_match_one_at_a_time() -> Result<()> {
     let mut backend = fixture()?;
     let dense = dense_model(&backend);
@@ -400,7 +400,7 @@ fn multi_sequence_prompts_match_one_at_a_time() -> Result<()> {
 /// Prompts prefilled in two chunks through one graph must match one at a time, and a chunk that
 /// ends no prompt must return no logits.
 #[test]
-#[ignore = "real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL"]
+#[ignore = "cuda-model: real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL"]
 fn continuing_prompts_match_one_at_a_time() -> Result<()> {
     let mut backend = fixture()?;
     let dense = dense_model(&backend);

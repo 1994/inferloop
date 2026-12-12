@@ -12,7 +12,7 @@ fn values(count: usize, salt: usize) -> Vec<f32> {
         .collect()
 }
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn parallel_conv_matches_causal_reference_and_partial_state() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -87,7 +87,7 @@ fn parallel_conv_matches_causal_reference_and_partial_state() -> Result<(), Box<
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run in release"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run in release"]
 fn parallel_conv_performance() -> Result<(), Box<dyn Error>> {
     use cutile::bench::{BenchOptions, do_bench_paired};
     use std::time::Duration;

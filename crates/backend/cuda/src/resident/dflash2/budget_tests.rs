@@ -33,7 +33,7 @@ fn bytes<T: DType>(memory: &Allocation<T>) -> u64 {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn draft_buffer_quotes_cover_allocated_tensors_at_every_width() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let g = geometry();

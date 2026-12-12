@@ -1,4 +1,3 @@
-#![cfg(target_os = "macos")]
 use infer_backend_metal::{MetalBackend, MetalConfig, MetalKernels};
 use infer_core::{Error, ModelId, RequestId, Result, StateId};
 use infer_ir::{CanonicalRequest, OutputReadout, Pooling, PrecisionPlan, Workload, WorkloadOutput};

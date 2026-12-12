@@ -370,7 +370,7 @@ fn run_decode(
 }
 
 #[test]
-#[ignore = "requires CUDA device"]
+#[ignore = "cuda-device: requires CUDA device"]
 fn cuda_sparse_attention_matches_scalar_reference_across_prefill_decode_and_paging() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

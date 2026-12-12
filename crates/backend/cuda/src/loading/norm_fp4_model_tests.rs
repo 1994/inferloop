@@ -12,19 +12,19 @@ use infer_core::{Error, ModelId, Result};
 use std::{env::var, fs::read};
 
 #[test]
-#[ignore = "requires CUDA, INFER_TEST_MODEL and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
+#[ignore = "cuda-model: requires CUDA, INFER_TEST_MODEL and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
 fn norm_fp4_preserves_checkpoint_model_bits() -> Result<()> {
     checkpoint_bits(AttentionProfile::Bf16, 1024, 0)
 }
 
 #[test]
-#[ignore = "requires CUDA, INFER_TEST_MODEL and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
+#[ignore = "cuda-model: requires CUDA, INFER_TEST_MODEL and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
 fn norm_fp4_keeps_canonical_checkpoint_bits() -> Result<()> {
     checkpoint_bits(AttentionProfile::Canonical, 2048, 64)
 }
 
 #[test]
-#[ignore = "requires CUDA, INFER_TEST_MODEL and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
+#[ignore = "cuda-model: requires CUDA, INFER_TEST_MODEL and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
 fn norm_fp4_preserves_wide_bf16_checkpoint_bits() -> Result<()> {
     checkpoint_bits(AttentionProfile::Bf16, 2048, 64)
 }

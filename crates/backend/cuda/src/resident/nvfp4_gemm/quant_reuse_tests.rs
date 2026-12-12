@@ -799,13 +799,13 @@ fn run(performance: bool) -> TestResult {
 }
 
 #[test]
-#[ignore = "requires real checkpoint and CUDA; run serially inside safe-run"]
+#[ignore = "cuda-model: requires real checkpoint and CUDA; run serially inside safe-run"]
 fn quant_reuse_checkpoint_full_bitwise() -> TestResult {
     run(false)
 }
 
 #[test]
-#[ignore = "requires real checkpoint and CUDA; run release serially inside safe-run"]
+#[ignore = "cuda-model: requires real checkpoint and CUDA; run release serially inside safe-run"]
 fn quant_reuse_checkpoint_pair_cost() -> TestResult {
     run(true)
 }

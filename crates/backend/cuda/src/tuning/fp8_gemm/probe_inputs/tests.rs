@@ -1,6 +1,6 @@
 use super::*;
 #[test]
-#[ignore = "requires CUDA, release, safe-run; validates actual probe input bits and temporary ownership"]
+#[ignore = "cuda-bench: requires CUDA, release, safe-run; validates actual probe input bits and temporary ownership"]
 fn readonly_probe_inputs_keep_fixture_bits_and_scope() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let outer = Scope::new(&device)?;

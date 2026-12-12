@@ -39,7 +39,7 @@ fn nearest(value: f32, table: &[f32]) -> usize {
 }
 
 #[test]
-#[ignore = "requires a CUDA device; run inside safe-run"]
+#[ignore = "cuda-device: requires a CUDA device; run inside safe-run"]
 fn nvfp4_mma_matches_independent_block_quantization() -> Result<(), Box<dyn StdError>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -216,7 +216,7 @@ fn operand_bytes(
 }
 
 #[test]
-#[ignore = "requires a CUDA device; run inside safe-run"]
+#[ignore = "cuda-device: requires a CUDA device; run inside safe-run"]
 fn fused_gate_up_swiglu_matches_separate_projections() -> Result<(), Box<dyn StdError>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -297,7 +297,7 @@ fn check_product(
 }
 
 #[test]
-#[ignore = "requires a CUDA device; run inside safe-run"]
+#[ignore = "cuda-device: requires a CUDA device; run inside safe-run"]
 fn nvfp4_quantization_split_performance() -> Result<(), Box<dyn StdError>> {
     use cutile::bench::{BenchOptions, do_bench_paired};
     use std::time::Duration;
@@ -417,7 +417,7 @@ const SWEEP_TILES: [(usize, usize); 4] = [(16, 64), (16, 128), (64, 128), (64, 6
 /// Measured per shape against the shipped `[16, 64]` tile with paired alternation, so a
 /// throttled host cannot flip the ranking. Informational: it prints, it does not assert.
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn nvfp4_packed_tile_sweep() -> Result<(), Box<dyn StdError>> {
     use cutile::bench::BenchOptions;
     use std::time::Duration;
@@ -587,7 +587,7 @@ fn fused_swiglu_graph(
 }
 
 #[test]
-#[ignore = "requires a CUDA device; run inside safe-run"]
+#[ignore = "cuda-device: requires a CUDA device; run inside safe-run"]
 fn fused_gate_up_swiglu_performance() -> Result<(), Box<dyn StdError>> {
     use cutile::bench::{BenchOptions, do_bench_paired};
     use std::time::Duration;
@@ -670,7 +670,7 @@ fn fused_gate_up_swiglu_performance() -> Result<(), Box<dyn StdError>> {
 }
 
 #[test]
-#[ignore = "requires CUDA and isolated INFER_CUDA_TUNING_TABLE; bounded fused tile search"]
+#[ignore = "cuda-bench: requires CUDA and isolated INFER_CUDA_TUNING_TABLE; bounded fused tile search"]
 fn fused_swiglu_tuner_preserves_complete_quantized_outputs() -> Result<(), Box<dyn StdError>> {
     use crate::mlp::ProjectionWeight;
     use crate::tuning::{

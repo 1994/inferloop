@@ -24,7 +24,7 @@ def inventory(src=10, tests=4, consumers=("a.rs",), crate="g"):
             "src": src,
             "all": src + tests,
         },
-        "ignored_reasons": {},
+        "ignored_categories": {},
         "gated": {},
         "path_mounts": [],
         "executor_consumers": [
@@ -71,12 +71,12 @@ class ScanTest(unittest.TestCase):
             root = Path(directory)
             (root / "src").mkdir()
             (root / "src" / "lib.rs").write_text(
-                '#[test]\n#[ignore = "needs a GPU"]\nfn a() {}\n'
+                '#[test]\n#[ignore = "cuda-device: needs a GPU"]\nfn a() {}\n'
                 '#[cfg(feature = "test-backends")]\n#[test]\nfn b() {}\n'
                 '#[cfg(target_os = "macos")]\n#[test]\nfn c() {}\n'
             )
             _entries, ignored, gated, _mounts = module.scan_crate(root)
-            self.assertEqual(ignored, {"needs a GPU": 1})
+            self.assertEqual(ignored, {"cuda-device": 1})
             self.assertEqual(gated, {'feature = "test-backends"': 1, 'target_os = "macos"': 1})
 
     def test_path_mounts_are_collected(self):
@@ -132,42 +132,119 @@ class TargetTest(unittest.TestCase):
         crate = root / "crates" / "group" / name
         (crate / "tests").mkdir(parents=True)
         (crate / "Cargo.toml").write_text(manifest)
-        for path in files:
+        for path, content in files.items():
             target = crate / "tests" / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("#[test]\nfn a() {}")
+            target.write_text(content)
         return crate
 
-    def test_a_helper_directory_without_autotests_off_is_reported(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            self.crate(root, "crate-a", '[package]\nname = "crate-a"\n', ["unit/a.rs"])
-            problems = module.check_targets(root)
-            self.assertTrue(any("autotests" in problem for problem in problems))
-
-    def test_an_undeclared_integration_target_is_reported(self):
+    def test_single_integration_file_and_directory_pass(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.crate(
                 root,
                 "crate-a",
-                '[package]\nname = "crate-a"\nautotests = false\n',
-                ["hardware.rs"],
+                '[package]\nname = "crate-a"\n',
+                {"integration.rs": "#[test]\nfn a() {}\n"},
+            )
+            self.crate(
+                root,
+                "crate-b",
+                '[package]\nname = "crate-b"\n',
+                {
+                    "integration/main.rs": "mod domain;\n",
+                    "integration/domain.rs": "#[test]\nfn b() {}\n",
+                    "fixtures/sample.json": "{}\n",
+                },
+            )
+            self.assertEqual(module.check_targets(root), [])
+            self.assertEqual(module.check_orphans(root), [])
+
+    def test_extra_integration_binary_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.crate(
+                root,
+                "crate-a",
+                '[package]\nname = "crate-a"\n',
+                {"extra.rs": "#[test]\nfn a() {}\n"},
             )
             problems = module.check_targets(root)
-            self.assertTrue(any("hardware.rs" in problem for problem in problems))
+            self.assertTrue(any("extra.rs" in problem for problem in problems))
 
-    def test_declared_targets_and_helpers_pass(self):
+    def test_autotests_false_and_manual_test_entries_are_reported(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.crate(
                 root,
                 "crate-a",
                 '[package]\nname = "crate-a"\nautotests = false\n\n'
-                '[[test]]\nname = "hardware"\npath = "tests/hardware.rs"\n',
-                ["hardware.rs", "unit/a.rs"],
+                '[[test]]\nname = "integration"\npath = "tests/integration.rs"\n',
+                {"integration.rs": "#[test]\nfn a() {}\n"},
             )
-            self.assertEqual(module.check_targets(root), [])
+            problems = module.check_targets(root)
+            self.assertTrue(any("autotests = false" in problem for problem in problems))
+            self.assertTrue(any("[[test]]" in problem for problem in problems))
+
+    def test_orphan_integration_submodule_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.crate(
+                root,
+                "crate-a",
+                '[package]\nname = "crate-a"\n',
+                {
+                    "integration/main.rs": "",
+                    "integration/forgotten.rs": "#[test]\nfn a() {}\n",
+                },
+            )
+            problems = module.check_orphans(root)
+            self.assertTrue(any("forgotten.rs" in problem for problem in problems))
+
+    def test_testing_group_crates_are_scanned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            crate = root / "crates" / "testing" / "cpu" / "ref-ops"
+            (crate / "tests").mkdir(parents=True)
+            (crate / "Cargo.toml").write_text('[package]\nname = "ref-ops"\n')
+            (crate / "tests" / "extra.rs").write_text("#[test]\nfn a() {}\n")
+            self.assertEqual([c.name for c in module.crates(root)], ["ref-ops"])
+            problems = module.check_targets(root)
+            self.assertTrue(any("extra.rs" in problem for problem in problems))
+
+
+class IgnoreTaxonomyTest(unittest.TestCase):
+    def build(self, directory, source):
+        root = Path(directory)
+        crate = root / "crates" / "group" / "crate-a"
+        (crate / "src" / "sub").mkdir(parents=True)
+        (crate / "Cargo.toml").write_text('[package]\nname = "crate-a"\n')
+        (crate / "src" / "sub" / "tests.rs").write_text(source)
+        return root
+
+    def test_valid_category_passes_and_is_listed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.build(
+                directory,
+                '#[test]\n#[ignore = "cuda-device: requires GPU"]\nfn runs_on_gpu() {}\n',
+            )
+            self.assertEqual(module.check_ignores(root), [])
+            self.assertEqual(
+                module.list_by_category("cuda-device", root=root),
+                [("crate-a", "sub::tests::runs_on_gpu")],
+            )
+
+    def test_bare_or_unknown_ignore_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.build(
+                directory,
+                "#[test]\n#[ignore]\nfn bare() {}\n"
+                '#[test]\n#[ignore = "requires GPU"]\nfn unprefixed() {}\n',
+            )
+            problems = module.check_ignores(root)
+            self.assertEqual(len(problems), 2)
+            self.assertTrue(any("<bare #[ignore]>" in problem for problem in problems))
+            self.assertTrue(any("'requires GPU'" in problem for problem in problems))
 
 
 class OrphanTest(unittest.TestCase):

@@ -35,7 +35,7 @@ fn pooled_rotary_kernel_compiles_without_a_device() -> TestResult {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn pooled_rotary_matches_per_lane_bits() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

@@ -4,15 +4,6 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-autotests = false
-
-[[test]]
-name = "responses"
-path = "tests/responses.rs"
-
-[[test]]
-name = "tool_loop"
-path = "tests/tool_loop.rs"
 
 [lints]
 workspace = true

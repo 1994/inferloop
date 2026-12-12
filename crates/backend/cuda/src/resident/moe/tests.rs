@@ -6,7 +6,7 @@ use infer_ir::TensorOp;
 use std::error::Error;
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn routing_matches_independent_reference() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -70,7 +70,7 @@ fn routing_matches_independent_reference() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn selected_dense_experts_match_reference() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -150,7 +150,7 @@ struct Fp8Case {
     expected: Vec<f32>,
 }
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn selected_fp8_experts_match_pytorch() -> Result<(), Box<dyn Error>> {
     let golden: Fp8Golden = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),

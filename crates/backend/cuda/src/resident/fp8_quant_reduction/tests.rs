@@ -129,7 +129,7 @@ impl Case {
     }
 }
 #[test]
-#[ignore = "requires CUDA/safe-run; exact finite row max and quantizer cost"]
+#[ignore = "cuda-bench: requires CUDA/safe-run; exact finite row max and quantizer cost"]
 fn bits_and_cost() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

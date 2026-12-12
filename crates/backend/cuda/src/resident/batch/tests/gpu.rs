@@ -344,7 +344,7 @@ fn case(device: &CudaDevice, shape: [usize; 3]) -> TestResult {
 }
 
 #[test]
-#[ignore = "CUDA release; actual graph-role capture, full Dense/scalar comparison, bounded operator timing"]
+#[ignore = "cuda-bench: CUDA release; actual graph-role capture, full Dense/scalar comparison, bounded operator timing"]
 fn graph_derived_gdn_recorders_match_reference_and_performance() -> TestResult {
     if cfg!(debug_assertions) {
         return Err("release required".into());

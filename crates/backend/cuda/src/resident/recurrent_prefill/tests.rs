@@ -16,7 +16,7 @@ pub(super) fn values(n: usize, salt: usize) -> Vec<f32> {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn chunk_delta_matches_independent_recurrence() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -206,7 +206,7 @@ fn check_case(
 /// chunked twin disagrees with it by 5% of hidden L2 on a single token, so one of the two is
 /// wrong: this decides which.
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn per_lane_delta_matches_independent_recurrence_at_model_geometry() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -304,7 +304,7 @@ fn per_lane_delta_matches_independent_recurrence_at_model_geometry() -> Result<(
 /// States come out bit-identical to the per-lane path while the hidden does not, which puts the
 /// output path under suspicion, so pin the transpose on its own.
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn chunk_delta_transpose_permutes_head_and_lane() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -451,7 +451,7 @@ fn recurrence_gap(
 /// Report the chunked-versus-per-lane gap across geometries so the lane-loop fix has a map of
 /// where the difference enters: a single lane, a masked tail, or a longer chunk.
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn chunk_and_per_lane_delta_gap_map() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -474,7 +474,7 @@ fn chunk_and_per_lane_delta_gap_map() -> Result<(), Box<dyn Error>> {
 /// The lane loop must reproduce the per-lane recurrence exactly; anything else changes a 64-layer
 /// greedy decode. Track the figure here until it is zero.
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn ordered_delta_preserves_scalar_bits() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -530,7 +530,7 @@ fn print_gap_indices(
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; new F32-state/F64-reference contract"]
+#[ignore = "cuda-device: requires CUDA hardware; new F32-state/F64-reference contract"]
 fn wy_delta_matches_independent_recurrence() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -659,7 +659,7 @@ fn check_wy_fixture(
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; actual captured prompt graph widths"]
+#[ignore = "cuda-device: requires CUDA hardware; actual captured prompt graph widths"]
 fn wy_actual_graph_widths_match_independent_recurrence() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -672,7 +672,7 @@ fn wy_actual_graph_widths_match_independent_recurrence() -> Result<(), Box<dyn E
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; weak decay and correlated K expose unstable inverse construction"]
+#[ignore = "cuda-device: requires CUDA hardware; weak decay and correlated K expose unstable inverse construction"]
 fn wy_low_decay_correlated_keys_match_f64() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -734,7 +734,7 @@ fn wy_low_decay_correlated_keys_match_f64() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-#[ignore = "requires CUDA; exact ordered recurrence at captured prompt widths"]
+#[ignore = "cuda-device: requires CUDA; exact ordered recurrence at captured prompt widths"]
 fn ordered_actual_graph_widths_agree_exactly() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

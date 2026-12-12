@@ -36,7 +36,7 @@ struct Case {
 }
 
 #[test]
-#[ignore = "requires GPU and INFER_ATTENTION_GATE; use make check-attention"]
+#[ignore = "attention-gate: requires GPU and INFER_ATTENTION_GATE; use make check-attention"]
 fn attention_native_gate() -> Result<()> {
     if cfg!(debug_assertions) {
         return Err(Error::invalid("attention gate requires release"));

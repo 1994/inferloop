@@ -66,7 +66,7 @@ fn install_host_executor(processor: &Processor) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires nvJPEG hardware and JPEG/RGB fixtures in INFER_NVJPEG_JPEG_FIXTURE and INFER_NVJPEG_RGB_FIXTURE"]
+#[ignore = "cuda-nvjpeg: requires nvJPEG hardware and JPEG/RGB fixtures in INFER_NVJPEG_JPEG_FIXTURE and INFER_NVJPEG_RGB_FIXTURE"]
 fn hardware_jpeg_preprocessing_matches_independent_rgb_reference() -> Result<()> {
     let path = var("INFER_NVJPEG_JPEG_FIXTURE")
         .map_err(|_| Error::invalid("INFER_NVJPEG_JPEG_FIXTURE is required"))?;
@@ -148,7 +148,7 @@ fn hardware_jpeg_preprocessing_matches_independent_rgb_reference() -> Result<()>
 }
 
 #[test]
-#[ignore = "requires nvJPEG hardware and JPEG fixture in INFER_NVJPEG_JPEG_FIXTURE"]
+#[ignore = "cuda-nvjpeg: requires nvJPEG hardware and JPEG fixture in INFER_NVJPEG_JPEG_FIXTURE"]
 fn jpeg_preprocessing_poll_does_not_wait_for_busy_stream() -> Result<()> {
     use std::future::{Future, poll_fn};
     use std::pin::pin;
@@ -207,7 +207,7 @@ fn jpeg_preprocessing_poll_does_not_wait_for_busy_stream() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires nvJPEG hardware and two JPEG/RGB fixtures in INFER_NVJPEG_*_FIXTURE"]
+#[ignore = "cuda-nvjpeg: requires nvJPEG hardware and two JPEG/RGB fixtures in INFER_NVJPEG_*_FIXTURE"]
 fn simultaneous_jpeg_submissions_keep_distinct_decoder_state_until_completion() -> Result<()> {
     use std::future::{Future, poll_fn};
     use std::pin::pin;
@@ -297,7 +297,7 @@ fn simultaneous_jpeg_submissions_keep_distinct_decoder_state_until_completion() 
 }
 
 #[test]
-#[ignore = "requires a qualified CUDA device"]
+#[ignore = "cuda-device: requires a qualified CUDA device"]
 fn device_image_batches_match_cpu_patches_and_zero_padding() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let processor = Processor::load(&device)?
@@ -321,7 +321,7 @@ fn device_image_batches_match_cpu_patches_and_zero_padding() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a qualified CUDA device"]
+#[ignore = "cuda-device: requires a qualified CUDA device"]
 fn image_preprocessing_poll_does_not_wait_for_busy_stream() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let processor = Processor::load(&device)?
@@ -379,7 +379,7 @@ fn check_busy_stream(device: &CudaDevice, processor: &Processor, side: usize) ->
 }
 
 #[test]
-#[ignore = "requires a qualified CUDA device"]
+#[ignore = "cuda-device: requires a qualified CUDA device"]
 fn simultaneous_image_uploads_keep_distinct_staging_until_completion() -> Result<()> {
     use std::future::{Future, poll_fn};
     use std::pin::pin;
@@ -441,7 +441,7 @@ fn simultaneous_image_uploads_keep_distinct_staging_until_completion() -> Result
 }
 
 #[test]
-#[ignore = "requires a qualified CUDA device"]
+#[ignore = "cuda-device: requires a qualified CUDA device"]
 fn image_upload_staging_reuses_capacity_without_reusing_inflight_data() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let processor = Processor::load(&device)?

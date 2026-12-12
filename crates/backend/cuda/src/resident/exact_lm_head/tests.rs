@@ -102,7 +102,7 @@ fn run_exact_greedy(
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn exact_lm_head_matches_bf16_reference_for_single_and_batched_rows() -> Result<()> {
     let device = CudaDevice::new(0)?;
     for columns in [256usize, 384usize] {
@@ -127,7 +127,7 @@ fn exact_lm_head_matches_bf16_reference_for_single_and_batched_rows() -> Result<
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn exact_lm_head_handles_ties_zero_nonfinite_and_overflow_fallback() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let columns = 256usize;
@@ -161,7 +161,7 @@ fn exact_lm_head_handles_ties_zero_nonfinite_and_overflow_fallback() -> Result<(
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn exact_lm_head_handles_extreme_outliers_and_repeated_graph_replays() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let (vocab, columns, rows) = (2048usize, 256usize, 8usize);
@@ -206,7 +206,7 @@ fn exact_lm_head_handles_extreme_outliers_and_repeated_graph_replays() -> Result
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn dflash_lm_head_topk_int8_matches_reference() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let (vocab, columns, rows, top_k) = (2048usize, 256usize, 8usize, 16usize);

@@ -64,7 +64,7 @@ fn check(device: &CudaDevice, case: Case) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn tile_source_passes_the_shared_cases() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

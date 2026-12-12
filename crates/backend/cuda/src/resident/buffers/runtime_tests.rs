@@ -62,7 +62,7 @@ fn capture(device: &CudaDevice, case: Case) -> Result<Fixture> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn a_graph_keeps_recorded_memory_alive() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -81,7 +81,7 @@ fn median(mut values: Vec<f64>) -> f64 {
 }
 
 #[test]
-#[ignore = "requires a CUDA device; timing"]
+#[ignore = "cuda-bench: requires a CUDA device; timing"]
 fn wrapped_replay_costs_what_raw_replay_costs() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

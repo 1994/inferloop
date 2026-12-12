@@ -23,7 +23,7 @@ fn sample(seed: u64, index: usize) -> f32 {
 /// cuBLAS must reproduce a projection against an f64 reference on the shapes the dense models
 /// use, before anything is allowed to delegate to it.
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn gemm_bf16_matches_reference() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -87,7 +87,7 @@ fn gemm_bf16_matches_reference() -> Result<(), Box<dyn Error>> {
 /// The engine runs captured graphs, so the launch has to be recordable and replayable, with
 /// its scalars living on the device rather than frozen into the graph.
 #[test]
-#[ignore = "requires CUDA hardware; run inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn gemm_bf16_replays_inside_a_captured_graph() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;

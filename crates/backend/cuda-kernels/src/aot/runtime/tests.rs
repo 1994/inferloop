@@ -19,7 +19,7 @@ fn ramp(len: u16) -> Vec<f32> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn memory_round_trips_through_slices_rows_and_reinterpretation() -> Result<()> {
     let (device, _) = Device::open(0)?;
     let values = device.upload(ramp(64))?;
@@ -38,7 +38,7 @@ fn memory_round_trips_through_slices_rows_and_reinterpretation() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn transfers_copy_buffers_and_head_prefixes() -> Result<()> {
     let (device, _) = Device::open(0)?;
     let source = device.upload(ramp(64))?;
@@ -63,7 +63,7 @@ fn transfers_copy_buffers_and_head_prefixes() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn queries_describe_the_device_and_driver() -> Result<()> {
     let (device, arch) = Device::open(0)?;
     assert!(device.attribute(Attribute::ComputeMajor)? >= 7);
@@ -85,7 +85,7 @@ fn queries_describe_the_device_and_driver() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn a_captured_graph_replays_on_its_own_stream() -> Result<()> {
     let (device, _) = Device::open(0)?;
     let (other, _) = Device::open(0)?;
@@ -170,7 +170,7 @@ fn fill(
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn ptx_launches_run_in_operations_and_captures() -> Result<()> {
     let (device, _) = Device::open(0)?;
     let (other, _) = Device::open(0)?;
@@ -198,7 +198,7 @@ fn ptx_launches_run_in_operations_and_captures() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn readbacks_and_uploads_move_through_pinned_memory() -> Result<()> {
     let (device, _) = Device::open(0)?;
     let source = device.upload((0..16).collect::<Vec<u32>>())?;
@@ -247,7 +247,7 @@ fn readbacks_and_uploads_move_through_pinned_memory() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn events_time_replays_and_captured_records() -> Result<()> {
     let (device, _) = Device::open(0)?;
     let function = Arc::new(device.load_ptx(FILL_PTX)?.function("fill")?);

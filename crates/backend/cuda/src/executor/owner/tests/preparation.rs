@@ -17,7 +17,7 @@ fn logit_tasks(
 }
 
 #[test]
-#[ignore = "real MTP2 checkpoint/CUDA; validates private slot binding, admission and reset accounting"]
+#[ignore = "cuda-model: real MTP2 checkpoint/CUDA; validates private slot binding, admission and reset accounting"]
 fn later_admission_keeps_bound_verification_retired_and_reset_restores_its_charge() -> TestResult {
     let (mut backend, program, mut states) = fixture(2, &[OutputReadout::Logits])?;
     let executor = backend.ready.as_mut().unwrap();
@@ -81,7 +81,7 @@ fn later_admission_keeps_bound_verification_retired_and_reset_restores_its_charg
 }
 
 #[test]
-#[ignore = "real MTP2 checkpoint/CUDA; validates pooled quotes without resident home programs"]
+#[ignore = "cuda-model: real MTP2 checkpoint/CUDA; validates pooled quotes without resident home programs"]
 fn private_fallback_quotes_cover_verification_when_resident_homes_are_unavailable() -> TestResult {
     check_private_fallback_preparation(32)?;
     check_private_fallback_preparation(1)

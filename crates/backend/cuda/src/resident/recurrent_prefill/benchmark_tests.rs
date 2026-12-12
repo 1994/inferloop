@@ -18,7 +18,7 @@ use std::slice::from_ref;
 use std::time::Duration;
 
 #[test]
-#[ignore = "requires CUDA hardware; run under safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn recurrent_chunk_performance_gate() -> Result<(), Box<dyn Error>> {
     if cfg!(debug_assertions) {
         return Err("benchmark requires release".into());

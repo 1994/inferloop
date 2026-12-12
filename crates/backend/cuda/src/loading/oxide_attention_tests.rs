@@ -12,7 +12,7 @@ use infer_core::{Error, ModelId, Result};
 use std::{collections::BTreeMap, env::var, fs::read};
 
 #[test]
-#[ignore = "requires CUDA/checkpoint/frozen511tokens/safe-run; complete model output and state equivalence"]
+#[ignore = "cuda-model: requires CUDA/checkpoint/frozen511tokens/safe-run; complete model output and state equivalence"]
 fn rust_attention_preserves_checkpoint_model_bits() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
@@ -105,13 +105,13 @@ fn rust_attention_preserves_checkpoint_model_bits() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA/checkpoint/frozen1025tokens/safe-run; default-width full chunks and state bits"]
+#[ignore = "cuda-model: requires CUDA/checkpoint/frozen1025tokens/safe-run; default-width full chunks and state bits"]
 fn wide_attention_preserves_checkpoint_model_bits() -> Result<()> {
     checkpoint_bits(false, 2048)
 }
 
 #[test]
-#[ignore = "requires CUDA/checkpoint/frozen1025tokens/safe-run; pooled physical KV stride and complete bits"]
+#[ignore = "cuda-model: requires CUDA/checkpoint/frozen1025tokens/safe-run; pooled physical KV stride and complete bits"]
 fn pooled_prefill_preserves_checkpoint_model_bits() -> Result<()> {
     for width in [1024, 2048] {
         checkpoint_bits(true, width)?;

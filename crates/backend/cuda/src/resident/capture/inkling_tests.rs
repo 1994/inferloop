@@ -81,7 +81,7 @@ fn reference(op: &TensorOp, inputs: &[&[f32]], position: usize) -> Result<Vec<f3
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn element_wise_and_row_kernels_match_the_references() -> Result<()> {
     let bench = Bench::new()?;
     let (rows, width) = (3, 384);
@@ -139,7 +139,7 @@ fn element_wise_and_row_kernels_match_the_references() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn message_gate_kernels_match_the_references() -> Result<()> {
     let bench = Bench::new()?;
     let (rows, width) = (3, 384);
@@ -195,7 +195,7 @@ fn message_gate_kernels_match_the_references() -> Result<()> {
 /// Three clips in one launch: a scaled clip whose log gain changes inside the chunk, an unscaled
 /// one and a scaled one of other head shapes.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn head_clips_read_each_rows_position() -> Result<()> {
     let bench = Bench::new()?;
     let rows = 4;
@@ -286,7 +286,7 @@ fn head_clips_read_each_rows_position() -> Result<()> {
 
 /// A static and a dynamic convolution of one prompt chunk in one launch.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn paired_short_convolutions_match_the_reference() -> Result<()> {
     let bench = Bench::new()?;
     let (channels, steps) = CONV;
@@ -361,7 +361,7 @@ fn paired_short_convolutions_match_the_reference() -> Result<()> {
 /// The softcapped gated linear unit over interleaved pairs and over runs of seven gates, three
 /// rows of 8 heads each.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn softcapped_glu_matches_the_reference() -> Result<()> {
     let bench = Bench::new()?;
     let caps = [10.0, 30.0];
@@ -392,7 +392,7 @@ fn softcapped_glu_matches_the_reference() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn depth_mix_and_sigmoid_routing_match_the_references() -> Result<()> {
     let bench = Bench::new()?;
     let (rows, hidden, sources) = (2, 512, 5);
@@ -487,7 +487,7 @@ fn depth_mix_and_sigmoid_routing_match_the_references() -> Result<()> {
 /// A depth mix that applies the following RMS norm itself, over a row whose last thread holds a
 /// partial set of values, and routing over more experts than one value per lane.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn normed_depth_mix_and_wide_routing_match_the_references() -> Result<()> {
     let bench = Bench::new()?;
     let (rows, hidden, sources) = (2, 2312, 7);
@@ -581,7 +581,7 @@ fn normed_depth_mix_and_wide_routing_match_the_references() -> Result<()> {
 /// Prompt-chunk rows take one CTA per row (decode rows a cluster each): the plain and the normed
 /// mix over 20 rows.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn depth_mix_over_prompt_rows_matches_the_reference() -> Result<()> {
     let bench = Bench::new()?;
     let (rows, hidden, sources) = (20, 2312, 5);
@@ -654,7 +654,7 @@ fn depth_mix_over_prompt_rows_matches_the_reference() -> Result<()> {
 /// Six queries of one depth mix, over decode rows (a cluster per row, four queries per launch) and
 /// over prompt rows (one launch per query).
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn multi_query_depth_mix_matches_the_reference() -> Result<()> {
     let bench = Bench::new()?;
     let (hidden, sources, queries) = (2312, 6, 6);
@@ -859,7 +859,7 @@ fn short_conv_case(bench: &Bench, dynamic: Option<usize>, rows: Rows) -> Result<
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn short_convolutions_match_the_reference_in_decode_and_prefill() -> Result<()> {
     let bench = Bench::new()?;
     for dynamic in [None, Some(4)] {
@@ -956,7 +956,7 @@ impl AttentionCase {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn biased_attention_with_sinks_matches_the_reference() -> Result<()> {
     let bench = Bench::new()?;
     let (heads, kv_heads, dim, rank) = HEADS;
@@ -1029,7 +1029,7 @@ const LANE_FIELDS: usize = 4;
 const LANE_POSITION: usize = 2;
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn biased_attention_over_decode_lanes_matches_the_reference() -> Result<()> {
     let bench = Bench::new()?;
     let (heads, kv_heads, dim, rank) = HEADS;

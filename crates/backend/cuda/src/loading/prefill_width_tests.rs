@@ -361,7 +361,7 @@ fn prompt() -> Result<(String, Vec<u32>)> {
 }
 
 #[test]
-#[ignore = "requires CUDA, INFER_TEST_MODEL and frozen 511-token INFER_TEST_TOKENS"]
+#[ignore = "cuda-model: requires CUDA, INFER_TEST_MODEL and frozen 511-token INFER_TEST_TOKENS"]
 fn checkpoint_prefill_64_and_256_agree_on_predictions() -> Result<()> {
     exact_profile()?;
     let path = var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?;

@@ -92,7 +92,7 @@ fn assert_metadata_rows(
 /// the owner back. The two phase-2 chunks have no readback or drain between them, matching
 /// `run32`'s no-metadata-readback path.
 #[test]
-#[ignore = "requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn metadata_batch_full_tail_and_media_flags_round_trip() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
@@ -150,7 +150,7 @@ fn metadata_batch_full_tail_and_media_flags_round_trip() -> Result<()> {
 /// The row tensors own the backing allocation, not just a raw pointer: dropping the outer
 /// owner handle must leave every lane readable and writable.
 #[test]
-#[ignore = "requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn batch_rows_outlive_the_owner_handle() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let owner = device.runtime().zeros::<i32>(8)?;
@@ -165,7 +165,7 @@ fn batch_rows_outlive_the_owner_handle() -> Result<()> {
 
 /// Zero lanes is a normal API error, not an unchecked unsafe precondition.
 #[test]
-#[ignore = "requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
+#[ignore = "cuda-device: requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn batch_rows_rejects_zero_lanes() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let owner = allocate_owner(&device)?;

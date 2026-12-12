@@ -38,9 +38,24 @@ PATH_MOUNT = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
 TEST_TARGET = re.compile(r'\[\[test\]\][^\[]*?name\s*=\s*"([^"]+)"', re.DOTALL)
 # Gating attributes that decide whether a case runs by default.
 GATE = re.compile(
-    r"#\[(?:cfg\(([^)]*)\)|ignore\s*=\s*\"([^\"]*)\")[^\]]*\]",
+    r"#\[(?:cfg\(([^)]*)\)|ignore(?:\s*=\s*\"([^\"]*)\")?)[^\]]*\]",
     re.MULTILINE,
 )
+# Bare `#[ignore]` without a reason string, or `#[ignore = "..."]` with a reason.
+IGNORE_ATTR = re.compile(r"#\[ignore(?:\s*=\s*\"([^\"]*)\")?\]")
+# Allowed `<category>: <detail>` prefixes for every `#[ignore = "..."]` in the workspace.
+IGNORE_CATEGORIES = (
+    "attention-gate",
+    "cuda-bench",
+    "cuda-device",
+    "cuda-model",
+    "cuda-nvjpeg",
+    "linux-numa",
+    "postgres",
+    "vision-package",
+)
+ALLOWED_TEST_ROOT_DIRS = frozenset({"integration", "device", "fixtures"})
+ALLOWED_TEST_ROOT_FILES = frozenset({"integration.rs"})
 EXECUTOR_PATTERNS = (
     "infer-backend-host",
     "infer_backend_host",
@@ -87,8 +102,24 @@ def role(path):
     return None
 
 
-def crates():
-    return sorted(path for path in REPO_ROOT.glob("crates/*/*") if (path / "Cargo.toml").is_file())
+def crates(root=REPO_ROOT):
+    found = {
+        path
+        for pattern in ("crates/*/*", "crates/testing/*/*")
+        for path in root.glob(pattern)
+        if (path / "Cargo.toml").is_file()
+    }
+    return sorted(found)
+
+
+def ignore_category(reason):
+    """Return the validated category prefix for an `#[ignore = \"<cat>: <detail>\"]` reason."""
+    if not reason or ":" not in reason:
+        return None
+    category, detail = reason.split(":", 1)
+    if category in IGNORE_CATEGORIES and detail.strip():
+        return category
+    return None
 
 
 def classify(relative):
@@ -179,7 +210,8 @@ def scan_crate(root, dirty=frozenset()):
                 for match in GATE.finditer(text):
                     condition, reason = match.group(1), match.group(2)
                     if reason is not None:
-                        ignored[reason] = ignored.get(reason, 0) + 1
+                        category = ignore_category(reason) or reason
+                        ignored[category] = ignored.get(category, 0) + 1
                     elif condition and ("target_os" in condition or "feature" in condition):
                         gated[condition] = gated.get(condition, 0) + 1
             mounts.extend(
@@ -239,7 +271,7 @@ def collect():
     return {
         "crates": inventory,
         "totals": totals,
-        "ignored_reasons": ignored,
+        "ignored_categories": ignored,
         "gated": gated,
         "path_mounts": mounts,
         "executor_consumers": consumers,
@@ -272,86 +304,182 @@ def check_orphans(root=REPO_ROOT):
 
     A file named `tests.rs`, `*_tests.rs` or `*_check.rs` can sit next to the code it tests and be
     silently omitted from the module tree, which no compiler warning reports: the cases simply do
-    not exist. The plan asks for the mount path to exist and be unique, and this is the half of
-    that rule which a missing declaration would break.
+    not exist. The same applies to submodules inside `tests/integration/` or `tests/device/`.
     """
     problems = []
-    for crate in sorted(
-        path for path in (root / "crates").glob("*/*") if (path / "Cargo.toml").is_file()
-    ):
+    for crate in crates(root):
         src = crate / "src"
-        for path in sorted(src.rglob("*.rs")):
-            name = path.name
-            if not (name == "tests.rs" or name.endswith(("_tests.rs", "_check.rs"))):
-                continue
-            text = path.read_text(errors="ignore")
-            if not TEST_ENTRY.search(text):
-                continue
-            parent, stem = path.parent, path.stem
-            candidates = (
-                [src / "lib.rs"]
-                if parent == src
-                else [parent.parent / f"{parent.name}.rs", parent / "mod.rs"]
-            )
-            mounted = any(
-                re.search(rf"(?:pub\s+)?mod\s+{re.escape(stem)}\s*;", candidate.read_text())
-                for candidate in candidates
-                if candidate.is_file()
-            )
-            if not mounted:
-                wanted = os.path.normpath(path)
+        if src.is_dir():
+            for path in sorted(src.rglob("*.rs")):
+                name = path.name
+                if not (name == "tests.rs" or name.endswith(("_tests.rs", "_check.rs"))):
+                    continue
+                text = path.read_text(errors="ignore")
+                if not TEST_ENTRY.search(text):
+                    continue
+                parent, stem = path.parent, path.stem
+                candidates = (
+                    [src / "lib.rs"]
+                    if parent == src
+                    else [parent.parent / f"{parent.name}.rs", parent / "mod.rs"]
+                )
                 mounted = any(
-                    os.path.normpath(candidate.parent / value) == wanted
-                    for candidate in src.rglob("*.rs")
-                    for value in PATH_MOUNT.findall(candidate.read_text())
+                    re.search(rf"(?:pub\s+)?mod\s+{re.escape(stem)}\s*;", candidate.read_text())
+                    for candidate in candidates
+                    if candidate.is_file()
                 )
-            if not mounted:
-                problems.append(
-                    f"{crate.name}: {path.relative_to(crate)} is a test file no module mounts, so "
-                    "its cases never run"
-                )
+                if not mounted:
+                    wanted = os.path.normpath(path)
+                    mounted = any(
+                        os.path.normpath(candidate.parent / value) == wanted
+                        for candidate in src.rglob("*.rs")
+                        for value in PATH_MOUNT.findall(candidate.read_text())
+                    )
+                if not mounted:
+                    problems.append(
+                        f"{crate.name}: {path.relative_to(crate)} is a test file no module "
+                        "mounts, so its cases never run"
+                    )
+        for target in ("integration", "device"):
+            base = crate / "tests" / target
+            if not base.is_dir():
+                continue
+            for path in sorted(base.rglob("*.rs")):
+                if path == base / "main.rs":
+                    continue
+                if path.name == "mod.rs":
+                    parent = path.parent.parent
+                    stem = path.parent.name
+                else:
+                    parent = path.parent
+                    stem = path.stem
+                owner = parent / ("main.rs" if parent == base else "mod.rs")
+                if not owner.is_file() or not re.search(
+                    rf"(?:pub\s+)?mod\s+{re.escape(stem)}\s*;", owner.read_text()
+                ):
+                    problems.append(
+                        f"{crate.name}: {path.relative_to(crate)} is not declared in "
+                        f"{owner.relative_to(crate)}, so its cases never run"
+                    )
     return problems
 
 
 def check_targets(root=REPO_ROOT):
-    """Every test file must actually be collected, and helper files must not be.
+    """Enforce one host integration target per crate with Cargo auto-discovery.
 
-    `autotests = false` is required once case bodies or helpers live under `tests/`, but it also
-    switches off discovery of the platform integration tests that live there, so each of those has
-    to be declared. Both mistakes are silent: the first removes targets from the run, the second
-    turns a helper into its own binary.
+    Every crate with integration tests uses either `tests/integration.rs` (single file) or
+    `tests/integration/main.rs` (multi-domain submodules), plus optional `tests/device/main.rs`
+    and non-Rust `tests/fixtures/`. Cargo discovers those automatically, so `autotests = false`
+    and hand-written `[[test]]` entries are not needed and may not drift from disk.
     """
     problems = []
-    for crate in sorted(
-        path for path in (root / "crates").glob("*/*") if (path / "Cargo.toml").is_file()
-    ):
+    for crate in crates(root):
         manifest = crate / "Cargo.toml"
         text = manifest.read_text()
-        declared = set(TEST_TARGET.findall(text))
-        off = re.search(r"^autotests\s*=\s*false", text, re.MULTILINE) is not None
-        tests = crate / "tests"
-        helpers = (
-            [
-                path
-                for path in list(tests.glob("unit/*.rs")) + list(tests.glob("support/*.rs"))
-                if (tests / "unit").is_dir() or (tests / "support").is_dir()
-            ]
-            if tests.is_dir()
-            else []
-        )
-        if helpers and not off:
+        declared = TEST_TARGET.findall(text)
+        if re.search(r"^autotests\s*=\s*false", text, re.MULTILINE):
             problems.append(
-                f"{crate.name}: case bodies under tests/ need `autotests = false`, otherwise "
-                "Cargo builds each of them as its own integration binary"
+                f"{crate.name}: remove `autotests = false` and rely on Cargo's standard "
+                "`tests/integration.rs` or `tests/integration/main.rs` discovery"
             )
-        if off:
-            problems.extend(
-                f"{crate.name}: tests/{path.name} is not declared as a [[test]] target "
-                "while autotests is off, so it is not collected"
-                for path in sorted(tests.glob("*.rs"))
-                if path.stem not in declared
+        if declared:
+            problems.append(
+                f"{crate.name}: remove redundant [[test]] declaration(s) {declared}; use "
+                "Cargo's auto-discovered `tests/integration.rs` or `tests/integration/main.rs`"
             )
+        tests = crate / "tests"
+        if not tests.is_dir():
+            continue
+        has_file = (tests / "integration.rs").is_file()
+        has_dir = (tests / "integration").is_dir()
+        if has_file and has_dir:
+            problems.append(
+                f"{crate.name}: keep only one host integration target, not both "
+                "`tests/integration.rs` and `tests/integration/`"
+            )
+        for child in sorted(tests.iterdir()):
+            if child.is_file() and child.suffix == ".rs":
+                if child.name not in ALLOWED_TEST_ROOT_FILES:
+                    problems.append(
+                        f"{crate.name}: tests/{child.name} creates an extra integration binary; "
+                        "fold it into `tests/integration/main.rs` (or rename to "
+                        "`tests/integration.rs` if it is the sole host target)"
+                    )
+            elif child.is_dir():
+                if child.name not in ALLOWED_TEST_ROOT_DIRS:
+                    problems.append(
+                        f"{crate.name}: unexpected directory tests/{child.name}; use "
+                        "`tests/integration/`, `tests/device/` or `tests/fixtures/`"
+                    )
+                elif child.name in ("integration", "device") and not (child / "main.rs").is_file():
+                    problems.append(
+                        f"{crate.name}: tests/{child.name}/ must contain `main.rs` so Cargo "
+                        "discovers it as one integration target"
+                    )
     return problems
+
+
+def check_ignores(root=REPO_ROOT):
+    """Every `#[ignore]` attribute must declare a known `<category>: <detail>` prefix."""
+    problems = []
+    for crate in crates(root):
+        for directory in ("src", "tests", "benches"):
+            base = crate / directory
+            if not base.is_dir():
+                continue
+            for path in sorted(base.rglob("*.rs")):
+                text = path.read_text(errors="ignore")
+                for match in IGNORE_ATTR.finditer(text):
+                    reason = match.group(1)
+                    if ignore_category(reason) is None:
+                        lineno = text.count("\n", 0, match.start()) + 1
+                        label = "<bare #[ignore]>" if reason is None else repr(reason)
+                        problems.append(
+                            f"{crate.name}: {path.relative_to(crate)}:{lineno}: invalid "
+                            f"#[ignore] {label}; prefix with one of "
+                            f"{', '.join(IGNORE_CATEGORIES)} followed by `: <detail>`"
+                        )
+    return problems
+
+
+def list_by_category(category, crate_filter=None, root=REPO_ROOT):
+    """Return `(crate_name, rust_test_filter)` entries for ignored tests in `category`."""
+    if category not in IGNORE_CATEGORIES:
+        raise SystemExit(
+            f"unknown ignore category {category!r}; choose from {', '.join(IGNORE_CATEGORIES)}"
+        )
+    entries = []
+    block_re = re.compile(
+        r"((?:\s*#\[[^\]]+\]\s*)+)\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\(",
+        re.MULTILINE,
+    )
+    for crate in crates(root):
+        if crate_filter and crate.name != crate_filter:
+            continue
+        for directory in ("src", "tests"):
+            base = crate / directory
+            if not base.is_dir():
+                continue
+            for path in sorted(base.rglob("*.rs")):
+                text = path.read_text(errors="ignore")
+                if "#[ignore" not in text:
+                    continue
+                rel = path.relative_to(base)
+                parts = list(rel.with_suffix("").parts)
+                if parts and parts[-1] in ("mod", "lib", "main"):
+                    parts.pop()
+                if directory == "tests" and parts and parts[0] in ("integration", "device"):
+                    parts = parts[1:]
+                prefix = "::".join(parts)
+                for match in block_re.finditer(text):
+                    attrs, fn_name = match.group(1), match.group(2)
+                    if not TEST_ENTRY.search(attrs):
+                        continue
+                    ign = IGNORE_ATTR.search(attrs)
+                    if ign and ignore_category(ign.group(1)) == category:
+                        full = f"{prefix}::{fn_name}" if prefix else fn_name
+                        entries.append((crate.name, full))
+    return entries
 
 
 def mount_growth(inventory, recorded):
@@ -380,7 +508,12 @@ def mount_growth(inventory, recorded):
 
 def regressions(inventory, recorded, root=REPO_ROOT):
     """The ratchet: what may not get worse while the migration proceeds."""
-    problems = check_mounts(inventory, root) + check_targets(root) + check_orphans(root)
+    problems = (
+        check_mounts(inventory, root)
+        + check_targets(root)
+        + check_orphans(root)
+        + check_ignores(root)
+    )
     if inventory["totals"]["src_inline"] > recorded["totals"]["src_inline"]:
         problems.append(
             "inline test entries in src grew to "
@@ -456,7 +589,21 @@ def main():
     parser.add_argument("--record", action="store_true", help="accept the tree as the baseline")
     parser.add_argument("--json", action="store_true", help="print the inventory")
     parser.add_argument("--table", action="store_true", help="print the per-crate table")
+    parser.add_argument(
+        "--list-category",
+        choices=IGNORE_CATEGORIES,
+        help="print `crate test_filter` lines for every ignored test in this category",
+    )
+    parser.add_argument(
+        "--crate",
+        default=None,
+        help="limit --list-category to one crate directory name",
+    )
     args = parser.parse_args()
+    if args.list_category:
+        for crate_name, test_filter in list_by_category(args.list_category, args.crate):
+            print(f"{crate_name} {test_filter}")
+        return 0
     inventory = collect()
     if args.json:
         print(json.dumps(inventory, indent=2, sort_keys=True))

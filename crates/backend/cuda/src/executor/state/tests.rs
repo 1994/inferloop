@@ -31,7 +31,7 @@ fn private_capacity_saturates_when_workspace_cannot_fit() {
 }
 
 #[test]
-#[ignore = "real Qwen3-VL checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+#[ignore = "cuda-model: real Qwen3-VL checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
 fn repeated_media_reservations_do_not_accumulate_transient_bytes() -> infer_core::Result<()> {
     use crate::{
         device::CudaDevice,
@@ -111,7 +111,7 @@ fn repeated_media_reservations_do_not_accumulate_transient_bytes() -> infer_core
 }
 
 #[test]
-#[ignore = "real CUDA/MTP checkpoint; reserve graphs only after quote acknowledgement"]
+#[ignore = "cuda-model: real CUDA/MTP checkpoint; reserve graphs only after quote acknowledgement"]
 fn quotes_do_not_recapture_a_retired_pool_and_reservation_restores_it() -> infer_core::Result<()> {
     use crate::{
         AttentionProfile,

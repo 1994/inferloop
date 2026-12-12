@@ -89,7 +89,7 @@ fn tower_selection_requires_unpadded_norm_and_noncompact_attention() -> Result<(
 }
 
 #[test]
-#[ignore = "requires a reserved CUDA device; compares every output with the prior tower"]
+#[ignore = "cuda-device: requires a reserved CUDA device; compares every output with the prior tower"]
 fn resident_tower_matches_prior_blocks() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let encoder = encoder();
@@ -130,7 +130,7 @@ fn merger(device: &CudaDevice, encoder: &ModalityEncoder, norm: usize) -> Result
 }
 
 #[test]
-#[ignore = "requires a reserved CUDA device; compares the one-graph encode with the host path"]
+#[ignore = "cuda-device: requires a reserved CUDA device; compares the one-graph encode with the host path"]
 fn one_graph_encode_matches_blockwise_tower_and_host_mergers() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let mut encoder = encoder();

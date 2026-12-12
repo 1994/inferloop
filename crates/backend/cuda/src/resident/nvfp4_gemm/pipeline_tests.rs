@@ -100,7 +100,7 @@ impl Inputs {
 }
 
 #[test]
-#[ignore = "requires CUDA hardware; run release inside safe-run"]
+#[ignore = "cuda-device: requires CUDA hardware; run release inside safe-run"]
 fn nvfp4_prefill_performance_comparison() -> TestResult {
     if cfg!(debug_assertions) {
         return Err("performance measurements require cargo test --release".into());
