@@ -10,7 +10,7 @@ use infer_backend_cuda::{
 };
 use infer_core::{Error, ErrorCode, Fault, ModelId, Result};
 use infer_ir::{BackboneKind, DType};
-use infer_models::{QuantizedPackage, TensorDtype, WeightEncoding};
+use infer_models::{QuantizedPackage, WeightEncoding};
 use std::path::Path;
 
 use super::defaults;
@@ -486,12 +486,11 @@ fn preflight(
     // geometry. DFlash2 under BF16 attention measured 441/512 on GSM8K against 474 canonical,
     // which is the trade-off vLLM's default also carries; `--cuda-attention-profile canonical`
     // opts out.
-    let fast_supported = package.kv_cache_dtype == Some(TensorDtype::F8E4m3)
-        && infer_backend_cuda::AttentionProfile::supports_bf16_prefill(
-            architecture,
-            &package.graph,
-            selection.max_num_batched_tokens.unwrap_or(0),
-        );
+    let fast_supported = infer_backend_cuda::AttentionProfile::supports_bf16_prefill(
+        architecture,
+        &package.graph,
+        selection.max_num_batched_tokens.unwrap_or(0),
+    );
     let (requested_depth, attention_profile) = defaults::resolve(
         selection.num_speculative_tokens,
         selection.attention_profile,
