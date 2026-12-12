@@ -101,7 +101,7 @@ impl KernelTarget {
     }
 }
 
-const KERNEL_TARGETS: [KernelTarget; 18] = [
+const KERNEL_TARGETS: [KernelTarget; 19] = [
     KernelTarget::new("grouped-int-dot", "grouped_int_dot.cu", SM75),
     KernelTarget::new("inkling-ops", "inkling_ops.cu", SM75)
         .with_sm90_ptx()
@@ -114,6 +114,7 @@ const KERNEL_TARGETS: [KernelTarget; 18] = [
     KernelTarget::new("draft-ops", "draft_ops.cu", SM80).with_sm90_ptx(),
     KernelTarget::new("attention-ops", "attention_ops.cu", SM80).with_sm90_ptx(),
     KernelTarget::new("recurrent-ops", "recurrent_ops.cu", SM80).with_sm90_ptx(),
+    KernelTarget::new("projection-ops", "projection_ops.cu", SM80).with_sm90_ptx(),
     KernelTarget::new("encoder-ops", "encoder_ops.cu", SM80),
     KernelTarget::new("image-preprocess", "preprocess_batch.cu", SM75),
     KernelTarget::new("simt-attention", "simt_attention.cu", SM80)

@@ -103,6 +103,14 @@ impl LoadedFatbin {
     }
 }
 
+/// Whether `ordinal` supports programmatic dependent launch (`SM_90+` and `cuLaunchKernelEx`).
+///
+/// # Errors
+/// Fails if opening the device or querying its compute capability fails.
+pub(super) fn supports_dependent_launch(ordinal: usize) -> Result<bool> {
+    cached_device(ordinal)?.supports_dependent_launch()
+}
+
 fn cached_device(ordinal: usize) -> Result<Arc<Device>> {
     static DEVICES: OnceLock<Mutex<HashMap<usize, Arc<Device>>>> = OnceLock::new();
     let cache = DEVICES.get_or_init(Mutex::default);

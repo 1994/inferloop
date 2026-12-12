@@ -4,8 +4,8 @@
     reason = "Passes buffers that already carry the contract's guarantee to the driver"
 )]
 
-use super::artifact::Manifest;
-use super::driver::{Device, Function};
+use super::super::artifact::Manifest;
+use super::super::driver::{Device, Function};
 use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8};
 use crate::contract::kernels::{Projection, WeightRef};
 use crate::contract::plan::{

@@ -182,6 +182,24 @@ pub(super) fn record_3d(
     )
 }
 
+pub(super) fn launch_direct_on_stream(
+    stream: *mut c_void,
+    function: &Arc<Function>,
+    grid: (u32, u32, u32),
+    threads: u32,
+    dependent: bool,
+    arguments: Vec<Argument>,
+) -> Result<()> {
+    CoreLaunch {
+        function: Arc::clone(function),
+        grid,
+        threads: (threads, 1, 1),
+        arguments,
+        dependent,
+    }
+    .enqueue(stream)
+}
+
 pub(super) fn idx(value: usize) -> Result<i32> {
     i32::try_from(value).map_err(|_| Error::invalid("core-ops extent exceeds i32"))
 }

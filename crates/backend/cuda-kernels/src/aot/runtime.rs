@@ -729,6 +729,26 @@ impl Graph {
         self.0.runs_on(&device.driver)
     }
 
+    /// Ordinal of the device this graph belongs to.
+    #[must_use]
+    #[cfg_attr(
+        not(all(feature = "fatbin", target_os = "linux")),
+        expect(dead_code, reason = "Used by fatbin metadata updates on Linux")
+    )]
+    pub(crate) fn ordinal(&self) -> usize {
+        self.0.ordinal()
+    }
+
+    /// Raw stream handle this graph replays on.
+    #[must_use]
+    #[cfg_attr(
+        not(all(feature = "fatbin", target_os = "linux")),
+        expect(dead_code, reason = "Used by fatbin metadata updates on Linux")
+    )]
+    pub(crate) fn raw_stream(&self) -> *mut c_void {
+        self.0.raw_stream()
+    }
+
     /// Wait until this graph's stream has finished everything queued so far.
     /// # Errors
     /// Returns device failures.

@@ -1,0 +1,1485 @@
+use crate::aot::identity::{
+    AttentionShape, DenseSearch, Fp4Search, SwigluSearch, attention_candidates, dense_candidates,
+    dense_prompt_candidates, exact_recurrence, fp4_candidates, fp4_scale_swizzle, fp8_candidates,
+    gated_norm_candidates, greedy_reductions, recurrent_wy, swiglu_candidates,
+};
+use crate::aot::jit::validate_dependent_launch;
+use crate::aot::kernels;
+use crate::aot::ops::{
+    dense_matvec, fp8_matvec, initialize_fp4_probe, load_rotary, nvfp4_matvec, update_metadata,
+    update_rotary,
+};
+use crate::aot::runtime::{Allocation, Device, bf16, f4e2m1fnx2, f8e4m3fn, f16};
+use crate::contract::grouped_int::{
+    CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntPlan, GroupedIntWeight,
+};
+use crate::contract::kernels::{
+    DenseSegment, LMHEAD_MAX_SURVIVORS, LMHEAD_TOP_BLOCKS, LmHeadExactScratch, LmHeadIndexBuffers,
+    LmHeadTopKBuffers, SegmentInput, SegmentWeight, WeightRef,
+};
+use crate::contract::plan::{
+    DenseKernel, DenseRowsPlan, EmbeddingBatchPlan, EmbeddingPlan, Fp4QuantKind, Fp4QuantPlan,
+    Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, GreedyPlan, LastRowsKind,
+    LastRowsPlan, LinearRowsPlan, NARROW_GRANULE, PoolGemvPlan, PromptPlan, RowsKernel, RowsPlan,
+    SplitGemmPlan, THREE_ROWS,
+};
+use crate::contract::recording::Recording;
+use crate::contract::target::Arch;
+use crate::contract::{Buffer, Fp8, MatvecGeometry, ProbeGeometry, Projection};
+use infer_core::Result;
+use infer_ir::{CodeOffset, GroupedIntFormat};
+
+const TOL_F32: f32 = 1e-4;
+const TOL_BF16: f32 = 2e-2;
+const TOL_FP8: f32 = 5e-2;
+const TOL_DOT_INT8: f32 = 2.0;
+
+fn idx_f32(index: usize) -> f32 {
+    f32::from(u16::try_from(index).expect("small test index"))
+}
+
+fn signed_f32(value: i32) -> f32 {
+    f32::from(i16::try_from(value).expect("small signed value"))
+}
+
+fn run_graph(device: &Device, record: impl FnOnce(&Recording<'_>) -> Result<()>) -> Result<()> {
+    let graph = device.capture(record)?;
+    device.submit(&graph)?;
+    device.synchronize()
+}
+
+fn assert_close(actual: &[f32], expected: &[f32], tol: f32, label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+    for (idx, (&got, &want)) in actual.iter().zip(expected.iter()).enumerate() {
+        let diff = (got - want).abs();
+        assert!(
+            diff <= tol,
+            "{label} mismatch at {idx}: got {got}, expected {want} (diff {diff} > {tol})"
+        );
+    }
+}
+
+fn silu(v: f32) -> f32 {
+    v / (1.0 + (-v).exp())
+}
+
+fn fp8_to_f32(bits: u8) -> f32 {
+    let sign = u32::from(bits & 0x80) << 24;
+    let exp = u32::from((bits >> 3) & 0x0f);
+    let mant = u32::from(bits & 0x07);
+    if exp == 0 && mant == 0 {
+        return f32::from_bits(sign);
+    }
+    if exp == 15 && mant == 7 {
+        return f32::from_bits(sign | 0x7fc0_0000);
+    }
+    if exp == 0 {
+        let mag = idx_f32(mant as usize) * 2.0f32.powi(-9);
+        return if sign != 0 { -mag } else { mag };
+    }
+    f32::from_bits(sign | ((exp + 120) << 23) | (mant << 20))
+}
+
+#[expect(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    reason = "Scalar E4M3FN reference mirrors exact GPU encoder bit operations"
+)]
+fn f32_to_fp8(val: f32) -> u8 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let abs_bits = bits & 0x7fff_ffff;
+    if abs_bits > 0x7f80_0000 {
+        return sign | 0x7f;
+    }
+    if val.abs() >= 448.0 {
+        return sign | 0x7e;
+    }
+    let f32_exp = ((abs_bits >> 23) & 0xff).cast_signed();
+    let f32_mant = abs_bits & 0x007f_ffff;
+    let e = f32_exp - 127;
+    if e >= -6 {
+        let mut exp4 = (e + 7) as u32;
+        let mut mant3 = f32_mant >> 20;
+        let rem = f32_mant & 0x000f_ffff;
+        let half = 0x0008_0000;
+        if rem > half || (rem == half && (mant3 & 1) != 0) {
+            mant3 += 1;
+            if mant3 == 8 {
+                mant3 = 0;
+                exp4 += 1;
+            }
+        }
+        if exp4 > 15 || (exp4 == 15 && mant3 > 6) {
+            return sign | 0x7e;
+        }
+        return sign | (((exp4 << 3) | mant3) as u8);
+    }
+    let m24 = if f32_exp == 0 {
+        f32_mant
+    } else {
+        0x0080_0000 | f32_mant
+    };
+    let shift = if f32_exp == 0 { 14 - (-126) } else { 14 - e };
+    if shift >= 25 {
+        return sign;
+    }
+    let mut quot = m24 >> shift;
+    let mask = (1u32 << shift) - 1;
+    let rem = m24 & mask;
+    let half = 1u32 << (shift - 1);
+    if rem > half || (rem == half && (quot & 1) != 0) {
+        quot += 1;
+    }
+    if quot >= 8 {
+        return sign | 0x08;
+    }
+    sign | (quot as u8)
+}
+
+fn fp4_to_f32(nibble: u8) -> f32 {
+    const LUT: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let mag = LUT[usize::from(nibble & 7)];
+    if (nibble & 8) != 0 { -mag } else { mag }
+}
+
+fn f32_to_fp4(val: f32) -> u8 {
+    let sign = u8::from(val.is_sign_negative()) << 3;
+    let mag = val.abs();
+    let code = if mag <= 0.25 {
+        0
+    } else if mag < 0.75 {
+        1
+    } else if mag <= 1.25 {
+        2
+    } else if mag < 1.75 {
+        3
+    } else if mag <= 2.5 {
+        4
+    } else if mag < 3.5 {
+        5
+    } else if mag <= 5.0 {
+        6
+    } else {
+        7
+    };
+    sign | code
+}
+
+fn scalar_quant_fp4(
+    rows: usize,
+    cols: usize,
+    input: &[f32],
+    global_scale: f32,
+) -> (Vec<u8>, Vec<u8>) {
+    let groups = cols / 16;
+    let mut codes = vec![0u8; rows * (cols / 2)];
+    let mut scales = vec![0u8; rows * groups];
+    for r in 0..rows {
+        for g in 0..groups {
+            let base = r * cols + g * 16;
+            let amax = input[base..base + 16]
+                .iter()
+                .fold(0.0f32, |acc, &v| acc.max(v.abs()));
+            let raw_scale = (amax * (global_scale / 6.0)).min(448.0);
+            let s_code = f32_to_fp8(raw_scale);
+            let s_val = fp8_to_f32(s_code);
+            let denom = if s_val == 0.0 { 1.0 } else { s_val };
+            scales[r * groups + g] = s_code;
+            for i in 0..8 {
+                let v0 = (input[base + 2 * i] * (global_scale / denom)).clamp(-6.0, 6.0);
+                let v1 = (input[base + 2 * i + 1] * (global_scale / denom)).clamp(-6.0, 6.0);
+                let c0 = f32_to_fp4(v0);
+                let c1 = f32_to_fp4(v1);
+                codes[r * (cols / 2) + g * 8 + i] = (c0 & 0x0f) | ((c1 & 0x0f) << 4);
+            }
+        }
+    }
+    (codes, scales)
+}
+
+fn pack_grouped_int_weights(
+    format: GroupedIntFormat,
+    outputs: usize,
+    columns: usize,
+    raw_codes: &[u8],
+) -> Vec<u8> {
+    let layout = GroupedIntLayout::new(format, outputs, columns).expect("grouped-int layout");
+    let tiles = outputs / GROUPED_INT_TILE_ROWS;
+    let spans = columns / 256;
+    let packing = CodePacking::of(format);
+    let mut packed = vec![0u8; layout.codes];
+    let nibble_plane = packing.nibble_plane(outputs * columns).unwrap_or(0);
+    for tile in 0..tiles {
+        for row_in_tile in 0..GROUPED_INT_TILE_ROWS {
+            let out_row = tile * GROUPED_INT_TILE_ROWS + row_in_tile;
+            for s in 0..spans {
+                let tile_span = tile * spans + s;
+                for v in 0..256 {
+                    let code = raw_codes[out_row * columns + s * 256 + v];
+                    match packing {
+                        CodePacking::Byte => {
+                            packed[(tile_span * 256 + v) * 16 + row_in_tile] = code;
+                        }
+                        CodePacking::Nibble => {
+                            let g64 = v / 64;
+                            let r64 = v % 64;
+                            let lane = r64 % 32;
+                            let dst = (tile_span * 128 + g64 * 32 + lane) * 16 + row_in_tile;
+                            if r64 >= 32 {
+                                packed[dst] |= (code & 0x0f) << 4;
+                            } else {
+                                packed[dst] |= code & 0x0f;
+                            }
+                        }
+                        CodePacking::NibbleHigh { high_bits } => {
+                            let g64 = v / 64;
+                            let r64 = v % 64;
+                            let lane = r64 % 32;
+                            let dst = (tile_span * 128 + g64 * 32 + lane) * 16 + row_in_tile;
+                            if r64 >= 32 {
+                                packed[dst] |= (code & 0x0f) << 4;
+                            } else {
+                                packed[dst] |= code & 0x0f;
+                            }
+                            let hb = usize::try_from(high_bits).expect("high_bits");
+                            let wide = 32 * hb;
+                            let wk = v / wide;
+                            let wj = v % wide;
+                            let w = row_in_tile / 4;
+                            let b = row_in_tile % 4;
+                            let hi_val = (code >> 4) & ((1u8 << hb) - 1);
+                            let shift = 4 * hb * wk + hb * b;
+                            let word_idx = (tile_span * wide + wj) * 4 + w;
+                            let byte_off = nibble_plane + word_idx * 4;
+                            let mut word = u32::from_le_bytes([
+                                packed[byte_off],
+                                packed[byte_off + 1],
+                                packed[byte_off + 2],
+                                packed[byte_off + 3],
+                            ]);
+                            word |= u32::from(hi_val) << shift;
+                            packed[byte_off..byte_off + 4].copy_from_slice(&word.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    packed
+}
+
+#[test]
+#[ignore = "Requires CUDA driver and GPU on Linux"]
+fn fatbin_projection_pack_and_scale_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+
+    let cols = 300;
+    let r0: Vec<f32> = (0..cols).map(|i| idx_f32(i).mul_add(0.25, -1.0)).collect();
+    let r1: Vec<f32> = (0..cols).map(|i| idx_f32(i).mul_add(0.5, 2.0)).collect();
+    let r2: Vec<f32> = (0..cols).map(|i| -(idx_f32(i) * 0.1)).collect();
+    let row_a = device.upload(r0.clone()).expect("r0");
+    let row_b = device.upload(r1.clone()).expect("r1");
+    let row_c = device.upload(r2).expect("r2");
+    let d_packed = device.zeros::<f32>(THREE_ROWS * cols).expect("packed");
+    let out_a = device.zeros::<f32>(cols).expect("u0");
+    let out_b = device.zeros::<f32>(cols).expect("u1");
+    let out_c = device.zeros::<f32>(cols).expect("u2");
+    let d_single = device.zeros::<f32>(cols).expect("single");
+    run_graph(&device, |rec| {
+        proj.pack_three(
+            rec,
+            cols,
+            d_packed.buffer(),
+            [row_a.buffer(), row_b.buffer(), row_c.buffer()],
+        )?;
+        proj.pack_row(
+            rec,
+            (THREE_ROWS, cols),
+            d_packed.buffer(),
+            row_b.buffer(),
+            2,
+        )?;
+        proj.unpack_row(
+            rec,
+            (THREE_ROWS, cols),
+            d_single.buffer(),
+            d_packed.buffer(),
+            2,
+        )?;
+        proj.unpack_three(
+            rec,
+            cols,
+            [out_a.buffer(), out_b.buffer(), out_c.buffer()],
+            d_packed.buffer(),
+        )
+    })
+    .expect("pack/unpack");
+    assert_close(&device.read(&out_a).expect("u0"), &r0, TOL_F32, "unpack0");
+    assert_close(&device.read(&out_b).expect("u1"), &r1, TOL_F32, "unpack1");
+    assert_close(&device.read(&out_c).expect("u2"), &r1, TOL_F32, "unpack2");
+    assert_close(
+        &device.read(&d_single).expect("single"),
+        &r1,
+        TOL_F32,
+        "unpack_single",
+    );
+
+    let narrow_in: Vec<f32> = (0..NARROW_GRANULE)
+        .map(|i| (idx_f32(i % 29) - 14.0) * 0.3)
+        .collect();
+    let d_narrow_in = device.upload(narrow_in.clone()).expect("nin");
+    let d_narrow_out = device.zeros::<bf16>(NARROW_GRANULE).expect("nout");
+    let cs_rows = 3;
+    let cs_cols = 7;
+    let cs_init: Vec<f32> = (0..cs_rows * cs_cols).map(|i| idx_f32(i) + 0.5).collect();
+    let row_s = vec![2.0f32, -1.5, 0.5];
+    let col_scale: Vec<f32> = (0..cs_cols).map(|c| 0.25 * (idx_f32(c) + 1.0)).collect();
+    let d_cs_out = device.upload(cs_init.clone()).expect("cs_out");
+    let row_factor = device.upload(row_s.clone()).expect("rs");
+    let col_factor = device.upload(col_scale.clone()).expect("cs");
+    run_graph(&device, |rec| {
+        proj.narrow_bf16(rec, d_narrow_out.bf16_buffer(), d_narrow_in.buffer())?;
+        proj.channel_scale(
+            rec,
+            cs_cols,
+            d_cs_out.buffer(),
+            row_factor.buffer(),
+            col_factor.buffer(),
+        )
+    })
+    .expect("narrow/channel_scale");
+    let got_bf16: Vec<f32> = device
+        .read(&d_narrow_out)
+        .expect("nb")
+        .into_iter()
+        .map(f32::from)
+        .collect();
+    let exp_bf16: Vec<f32> = narrow_in
+        .iter()
+        .map(|&v| f32::from(bf16::from_f32(v)))
+        .collect();
+    assert_close(&got_bf16, &exp_bf16, 1e-6, "narrow_bf16");
+    let mut exp_cs = vec![0.0f32; cs_rows * cs_cols];
+    for r in 0..cs_rows {
+        for c in 0..cs_cols {
+            exp_cs[r * cs_cols + c] = (cs_init[r * cs_cols + c] * row_s[r]) * col_scale[c];
+        }
+    }
+    assert_close(
+        &device.read(&d_cs_out).expect("cs"),
+        &exp_cs,
+        TOL_F32,
+        "channel_scale",
+    );
+}
+
+#[test]
+#[ignore = "Requires CUDA driver and GPU on Linux"]
+fn fatbin_projection_swizzle_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let sw_plan = Fp4ScalePlan {
+        rows: 128,
+        outputs: 128,
+        columns: 64,
+    };
+    let groups = sw_plan.columns / 16;
+    let w_sc: Vec<f8e4m3fn> = (0..128 * groups)
+        .map(|i| f8e4m3fn::from_bits(u8::try_from((i * 3 + 7) % 120).expect("fp8")))
+        .collect();
+    let i_sc: Vec<f8e4m3fn> = (0..128 * groups)
+        .map(|i| f8e4m3fn::from_bits(u8::try_from((i * 5 + 1) % 120).expect("fp8")))
+        .collect();
+    let w_scale_dev = device.upload(w_sc.clone()).expect("ws");
+    let in_scale_dev = device.upload(i_sc.clone()).expect("is");
+    let d_sw_out = device
+        .zeros::<f8e4m3fn>((sw_plan.rows + sw_plan.outputs) * groups)
+        .expect("sw");
+    run_graph(&device, |rec| {
+        proj.swizzle_fp4_scales(
+            rec,
+            &sw_plan,
+            d_sw_out.operand(),
+            w_scale_dev.operand(),
+            in_scale_dev.operand(),
+        )
+    })
+    .expect("swizzle");
+    let got_sw: Vec<u8> = device
+        .read(&d_sw_out)
+        .expect("sw")
+        .into_iter()
+        .map(f8e4m3fn::to_bits)
+        .collect();
+    let mut exp_sw = vec![0u8; 1024];
+    for blk in 0..2 {
+        let src = if blk == 0 { &w_sc } else { &i_sc };
+        for a in 0..32 {
+            for b in 0..4 {
+                for c in 0..4 {
+                    exp_sw[blk * 512 + a * 16 + b * 4 + c] = src[(b * 32 + a) * 4 + c].to_bits();
+                }
+            }
+        }
+    }
+    assert_eq!(got_sw, exp_sw, "swizzle_fp4_scales");
+}
+
+#[test]
+#[ignore = "Requires CUDA driver and GPU on Linux"]
+fn fatbin_projection_embedding_and_last_rows_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let dim = 260;
+    let vocab = 6;
+    let w_emb: Vec<bf16> = (0..vocab * dim)
+        .map(|i| bf16::from_f32(idx_f32(i % 41).mul_add(0.1, -1.0)))
+        .collect();
+    let ext_row: Vec<f32> = (0..dim).map(|c| 100.0 + idx_f32(c)).collect();
+    let batch_ext: Vec<f32> = (0..2 * dim).map(|i| 50.0 + idx_f32(i)).collect();
+    let d_w_emb = device.upload(w_emb.clone()).expect("w_emb");
+    let single_ext = device.upload(ext_row.clone()).expect("ext");
+    let d_meta = device.upload(vec![0i32, 3, 0, 1]).expect("meta");
+    let single_emb_out = device.zeros::<f32>(dim).expect("emb_out");
+    let batch_ext_dev = device.upload(batch_ext.clone()).expect("bext");
+    let batch_meta_dev = device
+        .upload(vec![0i32, 2, 0, 0, 0, 4, 0, 1])
+        .expect("bmeta");
+    let batch_emb_out = device.zeros::<f32>(2 * dim).expect("bemb_out");
+    let lr_rows: Vec<f32> = (0..8 * dim).map(|i| idx_f32(i) * 0.5).collect();
+    let d_lr_rows = device.upload(lr_rows.clone()).expect("lr_rows");
+    let d_lr_meta = device
+        .upload(vec![0i32, 2, 0, 0, 0, 0, 0, 0])
+        .expect("lr_meta");
+    let d_lr_out = device.zeros::<f32>(2 * dim).expect("lr_out");
+    run_graph(&device, |rec| {
+        proj.embedding(
+            rec,
+            &EmbeddingPlan {
+                dimension: dim,
+                external: true,
+            },
+            single_emb_out.buffer(),
+            d_w_emb.bf16_buffer(),
+            single_ext.buffer(),
+            d_meta.buffer(),
+        )?;
+        proj.embedding_batch(
+            rec,
+            &EmbeddingBatchPlan {
+                dimension: dim,
+                fields: 4,
+                tile: 256,
+            },
+            batch_emb_out.buffer(),
+            d_w_emb.bf16_buffer(),
+            Some(batch_ext_dev.buffer()),
+            batch_meta_dev.buffer(),
+        )?;
+        proj.last_rows(
+            rec,
+            &LastRowsPlan {
+                kind: LastRowsKind::Segments { segment_rows: 4 },
+                lanes: 8,
+                hidden: dim,
+            },
+            d_lr_out.buffer(),
+            d_lr_rows.buffer(),
+            d_lr_meta.buffer(),
+        )
+    })
+    .expect("embedding/last_rows");
+    assert_close(
+        &device.read(&single_emb_out).expect("eo"),
+        &ext_row,
+        TOL_F32,
+        "embedding_override",
+    );
+    let mut exp_bemb = Vec::with_capacity(2 * dim);
+    exp_bemb.extend((0..dim).map(|c| f32::from(w_emb[2 * dim + c])));
+    exp_bemb.extend_from_slice(&batch_ext[dim..2 * dim]);
+    assert_close(
+        &device.read(&batch_emb_out).expect("beo"),
+        &exp_bemb,
+        TOL_F32,
+        "embedding_batch",
+    );
+    let mut exp_lr = Vec::with_capacity(2 * dim);
+    exp_lr.extend_from_slice(&lr_rows[dim..2 * dim]);
+    exp_lr.extend_from_slice(&lr_rows[4 * dim..5 * dim]);
+    assert_close(
+        &device.read(&d_lr_out).expect("lro"),
+        &exp_lr,
+        TOL_F32,
+        "last_rows",
+    );
+}
+
+#[test]
+#[ignore = "Requires CUDA driver and GPU on Linux"]
+fn fatbin_projection_dense_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let (rows, outputs, cols) = (3, 19, 64);
+    let x: Vec<f32> = (0..rows * cols)
+        .map(|i| (idx_f32(i % 13) - 6.0) * 0.25)
+        .collect();
+    let w_bf16: Vec<bf16> = (0..outputs * cols)
+        .map(|i| bf16::from_f32((idx_f32(i % 11) - 5.0) * 0.125))
+        .collect();
+    let mut exp_dense = vec![0.0f32; rows * outputs];
+    for r in 0..rows {
+        for o in 0..outputs {
+            let mut sum = 0.0f32;
+            for c in 0..cols {
+                sum = x[r * cols + c].mul_add(f32::from(w_bf16[o * cols + c]), sum);
+            }
+            exp_dense[r * outputs + o] = sum;
+        }
+    }
+    let d_x = device.upload(x).expect("x");
+    let d_w = device.upload(w_bf16).expect("w");
+    let d_out = device.zeros::<f32>(rows * outputs).expect("out");
+    let d_out2 = device.zeros::<f32>(rows * outputs).expect("out2");
+    run_graph(&device, |rec| {
+        proj.dense(
+            rec,
+            &DenseRowsPlan {
+                kernel: DenseKernel::Prompt { tile: [16, 16] },
+                rows,
+                outputs,
+                columns: cols,
+            },
+            d_out.buffer(),
+            d_x.buffer(),
+            d_w.bf16_buffer(),
+        )?;
+        proj.dense_pair(
+            rec,
+            &PromptPlan {
+                rows,
+                outputs,
+                columns: cols,
+                tile: [16, 16],
+            },
+            (d_out.buffer(), d_out2.buffer()),
+            d_x.buffer(),
+            (d_w.bf16_buffer(), d_w.bf16_buffer()),
+        )?;
+        proj.pool_gemv_bf16(
+            rec,
+            &PoolGemvPlan {
+                rows,
+                outputs,
+                columns: cols,
+                tile_rows: 16,
+                tile_columns: 32,
+            },
+            d_out.buffer(),
+            d_x.buffer(),
+            d_w.bf16_buffer(),
+        )?;
+        proj.linear_rows(
+            rec,
+            &LinearRowsPlan {
+                rows,
+                row_tile: 4,
+                output_tile: 16,
+                depth: 32,
+                columns: cols,
+            },
+            d_out2.buffer(),
+            d_x.buffer(),
+            d_w.bf16_buffer(),
+        )
+    })
+    .expect("dense variants");
+    assert_close(
+        &device.read(&d_out).expect("d_out"),
+        &exp_dense,
+        TOL_BF16,
+        "dense",
+    );
+    assert_close(
+        &device.read(&d_out2).expect("d_out2"),
+        &exp_dense,
+        TOL_BF16,
+        "linear_rows",
+    );
+}
+
+#[test]
+#[ignore = "Requires CUDA driver and GPU on Linux"]
+fn fatbin_projection_dense_segments_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let (outputs, cols) = (19, 64);
+    let x: Vec<f32> = (0..2 * cols)
+        .map(|i| (idx_f32(i % 13) - 6.0) * 0.25)
+        .collect();
+    let w_bf16: Vec<bf16> = (0..outputs * cols)
+        .map(|i| bf16::from_f32((idx_f32(i % 11) - 5.0) * 0.125))
+        .collect();
+    let mut exp_dense = vec![0.0f32; 2 * outputs];
+    for r in 0..2 {
+        for o in 0..outputs {
+            let mut sum = 0.0f32;
+            for c in 0..cols {
+                sum = x[r * cols + c].mul_add(f32::from(w_bf16[o * cols + c]), sum);
+            }
+            exp_dense[r * outputs + o] = sum;
+        }
+    }
+    let d_w = device.upload(w_bf16).expect("w");
+    let d_x1 = device.upload(x[..cols].to_vec()).expect("x1");
+    let d_seg1 = device.zeros::<f32>(outputs).expect("seg1");
+    let d_seg2 = device.zeros::<f32>(outputs).expect("seg2");
+    let d_seg_rows = device.zeros::<f32>(2 * outputs).expect("seg_rows");
+    let d_x2 = device.upload(x).expect("x2");
+    let (streams, hidden) = (2, 8);
+    let d_hc_w = device
+        .upload(vec![bf16::from_f32(0.5); streams * hidden * cols])
+        .expect("hc_w");
+    let d_hc_xn = device
+        .upload(vec![1.25f32; 2 * streams * hidden])
+        .expect("hc_xn");
+    let d_hc_out = device.zeros::<f32>(2 * hidden).expect("hc_out");
+    run_graph(&device, |rec| {
+        assert!(proj.dense_segments(
+            rec,
+            SegmentInput {
+                first: d_x1.buffer(),
+                norm: None,
+            },
+            &[
+                DenseSegment {
+                    out: d_seg1.buffer(),
+                    weight: SegmentWeight::Bf16(d_w.bf16_buffer()),
+                },
+                DenseSegment {
+                    out: d_seg2.buffer(),
+                    weight: SegmentWeight::Bf16(d_w.bf16_buffer()),
+                },
+            ],
+        )?);
+        assert!(proj.dense_segments_rows(
+            rec,
+            2,
+            d_x2.buffer(),
+            &[DenseSegment {
+                out: d_seg_rows.buffer(),
+                weight: SegmentWeight::Bf16(d_w.bf16_buffer()),
+            }],
+            None,
+        )?);
+        assert!(proj.dense_hc_up_gate(
+            rec,
+            2,
+            d_hc_out.buffer(),
+            d_x2.buffer(),
+            d_hc_w.bf16_buffer(),
+            d_hc_xn.buffer(),
+            streams,
+        )?);
+        Ok(())
+    })
+    .expect("dense_segments");
+    assert_close(
+        &device.read(&d_seg1).expect("s1"),
+        &exp_dense[..outputs],
+        TOL_BF16,
+        "dense_segments",
+    );
+    assert_close(
+        &device.read(&d_seg_rows).expect("sr"),
+        &exp_dense,
+        TOL_BF16,
+        "dense_segments_rows",
+    );
+    assert!(
+        device
+            .read(&d_hc_out)
+            .expect("hc_out")
+            .iter()
+            .all(|v| v.is_finite())
+    );
+}
+
+#[test]
+#[ignore = "Requires CUDA driver and GPU on Linux"]
+fn fatbin_projection_fp8_quant_and_gemm_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let (rows, outputs, cols, block) = (3, 19, 64, 16);
+    let x: Vec<f32> = (0..rows * cols)
+        .map(|i| (idx_f32(i % 13) - 6.0) * 0.25)
+        .collect();
+    let w_fp8: Vec<f8e4m3fn> = (0..outputs * cols)
+        .map(|i| f8e4m3fn::from_bits(f32_to_fp8((idx_f32(i % 11) - 5.0) * 0.125)))
+        .collect();
+    let ch_scales = vec![0.75f32; outputs];
+    let blk_scales = vec![0.5f32; outputs * (cols / block)];
+    let d_x = device.upload(x.clone()).expect("x");
+    let d_fp8_c = device.zeros::<f8e4m3fn>(rows * cols).expect("fp8_c");
+    let row_scale_dev = device.zeros::<f32>(rows).expect("fp8_rs");
+    let blk_scale_dev = device.zeros::<f32>(rows * (cols / block)).expect("fp8_bs");
+    let d_w_fp8 = device.upload(w_fp8.clone()).expect("w_fp8");
+    let ch_scale_dev = device.upload(ch_scales.clone()).expect("w_cs");
+    let fp8_wscale_dev = device.upload(blk_scales).expect("w_bs");
+    let d_gemm_row = device.zeros::<f32>(rows * outputs).expect("g_row");
+    let d_gemm_blk = device.zeros::<f32>(rows * outputs).expect("g_blk");
+    let d_w8a32 = device.zeros::<f32>(rows * outputs).expect("w8a32");
+    run_fp8_suite(
+        &device,
+        proj.as_ref(),
+        (rows, outputs, cols, block),
+        (
+            d_x.buffer(),
+            d_fp8_c.operand(),
+            row_scale_dev.buffer(),
+            blk_scale_dev.buffer(),
+        ),
+        (
+            d_w_fp8.operand(),
+            ch_scale_dev.buffer(),
+            fp8_wscale_dev.buffer(),
+        ),
+        (d_gemm_row.buffer(), d_gemm_blk.buffer(), d_w8a32.buffer()),
+    );
+
+    let mut exp_w8a32 = vec![0.0f32; rows * outputs];
+    let mut exp_g_row = vec![0.0f32; rows * outputs];
+    for r in 0..rows {
+        let amax = x[r * cols..(r + 1) * cols]
+            .iter()
+            .fold(0.0f32, |a, &v| a.max(v.abs()));
+        let xs = (amax / 448.0).max(1.0e-12);
+        for o in 0..outputs {
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            for c in 0..cols {
+                let wv = fp8_to_f32(w_fp8[o * cols + c].to_bits());
+                s1 = x[r * cols + c].mul_add(wv, s1);
+                let xc = fp8_to_f32(f32_to_fp8((x[r * cols + c] / xs).clamp(-448.0, 448.0)));
+                s2 = xc.mul_add(wv, s2);
+            }
+            exp_w8a32[r * outputs + o] = s1 * ch_scales[o];
+            exp_g_row[r * outputs + o] = s2 * xs * ch_scales[o];
+        }
+    }
+    assert_close(
+        &device.read(&d_w8a32).expect("w8a32"),
+        &exp_w8a32,
+        TOL_F32,
+        "prompt_fp8",
+    );
+    assert_close(
+        &device.read(&d_gemm_row).expect("gr"),
+        &exp_g_row,
+        TOL_FP8,
+        "gemm_fp8_row",
+    );
+    assert!(
+        device
+            .read(&d_gemm_blk)
+            .expect("gb")
+            .iter()
+            .all(|v| v.is_finite())
+    );
+}
+
+fn run_fp8_suite(
+    device: &Device,
+    proj: &dyn Projection,
+    (rows, outputs, cols, block): (usize, usize, usize, usize),
+    act: (
+        Buffer<'_, f32>,
+        Buffer<'_, Fp8>,
+        Buffer<'_, f32>,
+        Buffer<'_, f32>,
+    ),
+    weights: (Buffer<'_, Fp8>, Buffer<'_, f32>, Buffer<'_, f32>),
+    outs: (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
+) {
+    run_graph(device, |rec| {
+        let gplan = GemmPlan {
+            main_loop: GemmLoop::Plain,
+            rows,
+            outputs,
+            columns: cols,
+            tile: [16, 16],
+        };
+        proj.quantize_fp8(
+            rec,
+            &Fp8QuantPlan {
+                kind: Fp8QuantKind::Whole,
+                rows,
+                columns: cols,
+            },
+            act.1,
+            act.2,
+            act.0,
+        )?;
+        proj.gemm_fp8(
+            rec,
+            &gplan,
+            outs.0,
+            (act.1, act.2),
+            WeightRef::Fp8 {
+                weight: weights.0,
+                scales: weights.1,
+            },
+            None,
+        )?;
+        proj.quantize_fp8(
+            rec,
+            &Fp8QuantPlan {
+                kind: Fp8QuantKind::Block { block },
+                rows,
+                columns: cols,
+            },
+            act.1,
+            act.3,
+            act.0,
+        )?;
+        proj.gemm_fp8(
+            rec,
+            &gplan,
+            outs.1,
+            (act.1, act.3),
+            WeightRef::Fp8 {
+                weight: weights.0,
+                scales: weights.2,
+            },
+            Some(block),
+        )?;
+        proj.prompt_fp8(
+            rec,
+            &PromptPlan {
+                rows,
+                outputs,
+                columns: cols,
+                tile: [16, 16],
+            },
+            outs.2,
+            act.0,
+            WeightRef::Fp8 {
+                weight: weights.0,
+                scales: weights.1,
+            },
+        )
+    })
+    .expect("fp8 gemm");
+}
+
+#[test]
+#[ignore = "Requires CUDA driver and GPU on Linux"]
+fn fatbin_projection_fp4_quant_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let (rows, cols) = (3, 32);
+    let x: Vec<f32> = (0..rows * cols)
+        .map(|i| (idx_f32(i % 9) - 4.0) * 0.5)
+        .collect();
+    let up: Vec<f32> = (0..rows * cols)
+        .map(|i| (idx_f32(i % 5) - 2.0) * 0.5)
+        .collect();
+    let (exp_q_codes, exp_q_scales) = scalar_quant_fp4(rows, cols, &x, 1.0);
+    let sw_in: Vec<f32> = x
+        .iter()
+        .zip(up.iter())
+        .map(|(&g, &u)| silu(g) * u)
+        .collect();
+    let (exp_sw_codes, exp_sw_scales) = scalar_quant_fp4(rows, cols, &sw_in, 1.0);
+    let d_x = device.upload(x).expect("x");
+    let d_up = device.upload(up).expect("up");
+    let q_codes_dev = device.zeros::<f4e2m1fnx2>(rows * (cols / 2)).expect("qc");
+    let q_scales_dev = device.zeros::<f8e4m3fn>(rows * (cols / 16)).expect("qs");
+    let sw_codes_dev = device.zeros::<f4e2m1fnx2>(rows * (cols / 2)).expect("swc");
+    let sw_scales_dev = device.zeros::<f8e4m3fn>(rows * (cols / 16)).expect("sws");
+    run_graph(&device, |rec| {
+        let qplan = Fp4QuantPlan {
+            kind: Fp4QuantKind::RowGroups { rows: 16 },
+            rows,
+            columns: cols,
+            codes_tile: [16, 16],
+            scales_tile: [16, 2],
+        };
+        proj.quantize_fp4(
+            rec,
+            &qplan,
+            q_codes_dev.operand(),
+            q_scales_dev.operand(),
+            d_x.buffer(),
+            1.0,
+        )?;
+        proj.quantize_swiglu(
+            rec,
+            &qplan,
+            sw_codes_dev.operand(),
+            sw_scales_dev.operand(),
+            (d_x.buffer(), d_up.buffer()),
+            1.0,
+        )
+    })
+    .expect("fp4 quant");
+    assert_eq!(
+        device
+            .read(&q_codes_dev)
+            .expect("qc")
+            .into_iter()
+            .map(f4e2m1fnx2::to_bits)
+            .collect::<Vec<_>>(),
+        exp_q_codes
+    );
+    assert_eq!(
+        device
+            .read(&q_scales_dev)
+            .expect("qs")
+            .into_iter()
+            .map(f8e4m3fn::to_bits)
+            .collect::<Vec<_>>(),
+        exp_q_scales
+    );
+    assert_eq!(
+        device
+            .read(&sw_codes_dev)
+            .expect("swc")
+            .into_iter()
+            .map(f4e2m1fnx2::to_bits)
+            .collect::<Vec<_>>(),
+        exp_sw_codes
+    );
+    assert_eq!(
+        device
+            .read(&sw_scales_dev)
+            .expect("sws")
+            .into_iter()
+            .map(f8e4m3fn::to_bits)
+            .collect::<Vec<_>>(),
+        exp_sw_scales
+    );
+}
+
+fn scalar_gemm_fp4(
+    (rows, outputs, cols): (usize, usize, usize),
+    (a_codes, a_scales): (&[u8], &[u8]),
+    (w_codes, w_scales): (&[u8], &[u8]),
+    alpha: f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * outputs];
+    for r in 0..rows {
+        for o in 0..outputs {
+            let mut sum = 0.0f32;
+            for k in 0..cols {
+                let ab = a_codes[r * (cols / 2) + k / 2];
+                let av = fp4_to_f32(if k % 2 == 0 { ab & 0x0f } else { ab >> 4 })
+                    * fp8_to_f32(a_scales[r * (cols / 16) + k / 16]);
+                let wb = w_codes[o * (cols / 2) + k / 2];
+                let wv = fp4_to_f32(if k % 2 == 0 { wb & 0x0f } else { wb >> 4 })
+                    * fp8_to_f32(w_scales[o * (cols / 16) + k / 16]);
+                sum = av.mul_add(wv, sum);
+            }
+            out[r * outputs + o] = sum * alpha;
+        }
+    }
+    out
+}
+
+#[test]
+#[ignore = "Requires CUDA driver and GPU on Linux"]
+fn fatbin_projection_fp4_gemm_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let (rows, outputs, cols) = (3, 16, 32);
+    let x: Vec<f32> = (0..rows * cols)
+        .map(|i| (idx_f32(i % 9) - 4.0) * 0.5)
+        .collect();
+    let w_src: Vec<f32> = (0..outputs * cols)
+        .map(|i| (idx_f32(i % 7) - 3.0) * 0.5)
+        .collect();
+    let (w_c, w_s) = scalar_quant_fp4(outputs, cols, &w_src, 1.0);
+    let (exp_q_codes, exp_q_scales) = scalar_quant_fp4(rows, cols, &x, 1.0);
+    let d_x = device.upload(x).expect("x");
+    let up_fp4 = |v: &[u8]| device.upload(v.iter().map(|&b| f4e2m1fnx2::from_bits(b)).collect());
+    let up_fp8 = |v: &[u8]| device.upload(v.iter().map(|&b| f8e4m3fn::from_bits(b)).collect());
+    let q_codes_dev = up_fp4(&exp_q_codes).expect("qc");
+    let q_scales_dev = up_fp8(&exp_q_scales).expect("qs");
+    let w_codes_dev = up_fp4(&w_c).expect("wc");
+    let d_ws = up_fp8(&w_s).expect("ws");
+    let d_fp4_out = device.zeros::<f32>(rows * outputs).expect("fp4_out");
+    let d_w4a32_out = device.zeros::<f32>(rows * outputs).expect("w4a32_out");
+    let d_partial = device.zeros::<f32>(rows * outputs).expect("partial");
+    let d_sg_c = device
+        .zeros::<f4e2m1fnx2>(rows * (outputs / 2))
+        .expect("sg_c");
+    let d_sg_s = device
+        .zeros::<f8e4m3fn>(rows * (outputs / 16))
+        .expect("sg_s");
+    run_graph(&device, |rec| {
+        let gplan = GemmPlan {
+            main_loop: GemmLoop::Plain,
+            rows,
+            outputs,
+            columns: cols,
+            tile: [16, 16],
+        };
+        let w_ref = WeightRef::Fp4 {
+            weight: w_codes_dev.operand(),
+            scales: d_ws.operand(),
+            inverse_global: 1.0,
+        };
+        proj.gemm_fp4(
+            rec,
+            &gplan,
+            d_fp4_out.buffer(),
+            (q_codes_dev.operand(), q_scales_dev.operand()),
+            w_ref,
+            0.5,
+        )?;
+        proj.prompt_fp4_split(
+            rec,
+            &SplitGemmPlan {
+                prompt: PromptPlan {
+                    rows,
+                    outputs,
+                    columns: cols,
+                    tile: [16, 16],
+                },
+                k_tiles: 1,
+                splits: 1,
+            },
+            d_w4a32_out.buffer(),
+            d_partial.buffer(),
+            d_x.buffer(),
+            WeightRef::Fp4 {
+                weight: w_codes_dev.operand(),
+                scales: d_ws.operand(),
+                inverse_global: 0.5,
+            },
+        )?;
+        proj.gemm_swiglu(
+            rec,
+            &gplan,
+            (d_sg_c.operand(), d_sg_s.operand()),
+            (q_codes_dev.operand(), q_scales_dev.operand()),
+            (w_ref, w_ref),
+            (0.5, 0.25, 1.0),
+        )
+    })
+    .expect("fp4 gemm");
+    let exp_gemm_fp4 = scalar_gemm_fp4(
+        (rows, outputs, cols),
+        (&exp_q_codes, &exp_q_scales),
+        (&w_c, &w_s),
+        0.5,
+    );
+    assert_close(
+        &device.read(&d_fp4_out).expect("f4"),
+        &exp_gemm_fp4,
+        TOL_F32,
+        "gemm_fp4",
+    );
+}
+
+#[test]
+#[ignore = "Requires CUDA driver and GPU on Linux"]
+fn fatbin_projection_grouped_int_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let gi_out = 16;
+    let gi_cols = 256;
+    for (format, gi_rows) in [
+        (GroupedIntFormat::Q4_0, 1usize),
+        (GroupedIntFormat::Q4K, 3),
+        (GroupedIntFormat::Q5_0, 3),
+        (GroupedIntFormat::Q6K, 3),
+        (GroupedIntFormat::Q8_0, 10),
+    ] {
+        let layout = GroupedIntLayout::new(format, gi_out, gi_cols).expect("gi_layout");
+        let modulus = 1usize << format.code_bits();
+        let raw_codes: Vec<u8> = (0..gi_out * gi_cols)
+            .map(|i| u8::try_from((i * 7 + 3) % modulus).expect("code"))
+            .collect();
+        let factors = vec![0.125f32; layout.terms];
+        let biases = format.has_biases().then(|| vec![0.25f32; layout.terms]);
+        let packed = pack_grouped_int_weights(format, gi_out, gi_cols, &raw_codes);
+        let d_codes = device.upload(packed).expect("gi_codes");
+        let d_factors = device.upload(factors).expect("gi_factors");
+        let d_biases = biases
+            .as_ref()
+            .map(|b| device.upload(b.clone()).expect("gi_biases"));
+        let gi_x: Vec<f32> = (0..gi_rows * gi_cols)
+            .map(|i| (idx_f32(i % 7) - 3.0) * 0.5)
+            .collect();
+        let d_gi_x = device.upload(gi_x.clone()).expect("gi_x");
+        let d_gi_out = device.zeros::<f32>(gi_rows * gi_out).expect("gi_out");
+        run_graph(&device, |rec| {
+            let weight = GroupedIntWeight {
+                format,
+                codes: d_codes.buffer(),
+                factors: d_factors.buffer(),
+                biases: d_biases.as_ref().map(Allocation::buffer),
+            };
+            if gi_rows == 1 {
+                proj.grouped_int(
+                    rec,
+                    &GroupedIntPlan {
+                        tile_rows: GROUPED_INT_TILE_ROWS,
+                        columns: gi_cols,
+                    },
+                    d_gi_out.buffer(),
+                    d_gi_x.buffer(),
+                    weight,
+                )
+            } else {
+                proj.rows(
+                    rec,
+                    &RowsPlan {
+                        kernel: RowsKernel::GroupedInt,
+                        rows: gi_rows,
+                        outputs: gi_out,
+                        columns: gi_cols,
+                    },
+                    d_gi_out.buffer(),
+                    d_gi_x.buffer(),
+                    WeightRef::GroupedInt(weight),
+                )
+            }
+        })
+        .expect("grouped_int");
+
+        let zero = match format.offset() {
+            CodeOffset::Zero(z) => i32::from(z),
+            CodeOffset::Bias => 0,
+        };
+        let mut exp_gi = vec![0.0f32; gi_rows * gi_out];
+        for r in 0..gi_rows {
+            for o in 0..gi_out {
+                let mut sum = 0.0f32;
+                for c in 0..gi_cols {
+                    let code = raw_codes[o * gi_cols + c];
+                    let wv = if format.has_biases() {
+                        0.125f32.mul_add(f32::from(code), -0.25)
+                    } else {
+                        0.125 * signed_f32(i32::from(code) - zero)
+                    };
+                    sum = gi_x[r * gi_cols + c].mul_add(wv, sum);
+                }
+                exp_gi[r * gi_out + o] = sum;
+            }
+        }
+        let tol = if (2..=8).contains(&gi_rows) {
+            TOL_DOT_INT8
+        } else {
+            TOL_F32
+        };
+        assert_close(
+            &device.read(&d_gi_out).expect("gi_out"),
+            &exp_gi,
+            tol,
+            &format!("grouped_int_{}", format.label()),
+        );
+    }
+}
+
+#[test]
+#[ignore = "Requires CUDA driver and GPU on Linux"]
+fn fatbin_projection_matvec_ops_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let (rows, cols) = (5, 32);
+    let x: Vec<f32> = (0..cols).map(|i| idx_f32(i).mul_add(0.1, -1.0)).collect();
+    let w_f32: Vec<f32> = (0..rows * cols)
+        .map(|i| (idx_f32(i % 11) - 5.0) * 0.2)
+        .collect();
+    let d_x = device.upload(x.clone()).expect("x");
+    let d_wf32 = device.upload(w_f32.clone()).expect("wf32");
+    let d_wbf16 = device
+        .upload(w_f32.iter().map(|&v| bf16::from_f32(v)).collect())
+        .expect("wbf16");
+    let w_half_dev = device
+        .upload(w_f32.iter().map(|&v| f16::from_f32(v)).collect())
+        .expect("wf16");
+    let geom = MatvecGeometry {
+        rows,
+        columns: cols,
+        tile_rows: 16,
+        tile_columns: 16,
+    };
+    let exp_f32: Vec<f32> = (0..rows)
+        .map(|r| (0..cols).fold(0.0f32, |acc, c| x[c].mul_add(w_f32[r * cols + c], acc)))
+        .collect();
+    assert_close(
+        &device
+            .read(&dense_matvec(&device, d_x.buffer(), d_wf32.buffer(), geom).expect("f32"))
+            .expect("rf32"),
+        &exp_f32,
+        TOL_F32,
+        "dense_matvec_f32",
+    );
+    assert_close(
+        &device
+            .read(&dense_matvec(&device, d_x.buffer(), d_wbf16.buffer(), geom).expect("bf16"))
+            .expect("rbf16"),
+        &exp_f32,
+        TOL_BF16,
+        "dense_matvec_bf16",
+    );
+    assert_close(
+        &device
+            .read(&dense_matvec(&device, d_x.buffer(), w_half_dev.buffer(), geom).expect("f16"))
+            .expect("rf16"),
+        &exp_f32,
+        TOL_BF16,
+        "dense_matvec_f16",
+    );
+    let fp8_mat_dev = device
+        .upload(
+            w_f32
+                .iter()
+                .map(|&v| f8e4m3fn::from_bits(f32_to_fp8(v)))
+                .collect(),
+        )
+        .expect("w_fp8");
+    let s_fp8 = device.upload(vec![0.5f32; rows]).expect("s_fp8");
+    let got_fp8_mv = device
+        .read(
+            &fp8_matvec(
+                &device,
+                d_x.buffer(),
+                (fp8_mat_dev.buffer(), s_fp8.buffer()),
+                geom,
+            )
+            .expect("m"),
+        )
+        .expect("rfp8");
+    assert_close(
+        &got_fp8_mv,
+        &exp_f32.iter().map(|v| v * 0.5).collect::<Vec<_>>(),
+        TOL_FP8,
+        "fp8_matvec",
+    );
+    let (fc, fs) = scalar_quant_fp4(rows, cols, &w_f32, 1.0);
+    let fp4_codes_dev = device
+        .upload(fc.into_iter().map(f4e2m1fnx2::from_bits).collect())
+        .expect("fc");
+    let fp4_scales_dev = device
+        .upload(fs.into_iter().map(f8e4m3fn::from_bits).collect())
+        .expect("fs");
+    let got_fp4_mv = device
+        .read(
+            &nvfp4_matvec(
+                &device,
+                d_x.buffer(),
+                (fp4_codes_dev.buffer(), fp4_scales_dev.buffer()),
+                (1.0, 16),
+                geom,
+            )
+            .expect("fp4_mv"),
+        )
+        .expect("rfp4");
+    assert!(got_fp4_mv.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+#[ignore = "Requires CUDA driver and GPU on Linux"]
+fn fatbin_projection_probe_and_metadata_ops_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let (rows, cols) = (5, 32);
+    let p_in = device.zeros::<f32>(rows * cols).expect("p_in");
+    let p_c = device.zeros::<f4e2m1fnx2>(rows * (cols / 2)).expect("p_c");
+    let p_s = device.zeros::<f8e4m3fn>(rows * (cols / 16)).expect("p_s");
+    initialize_fp4_probe(
+        &device,
+        p_in.buffer(),
+        (p_c.buffer(), p_s.buffer()),
+        1.0,
+        ProbeGeometry {
+            rows,
+            columns: cols,
+            code_tile: 16,
+            scale_tile: 2,
+        },
+    )
+    .expect("probe");
+    for (idx, &val) in device.read(&p_in).expect("p_in").iter().enumerate() {
+        let want = (idx_f32((idx * 17) % 131) - 65.0) / 37.0;
+        assert!((val - want).abs() <= TOL_F32, "probe mismatch at {idx}");
+    }
+    let d_m4 = device.zeros::<i32>(4).expect("m4");
+    let d_m8 = device.zeros::<i32>(8).expect("m8");
+    load_rotary(&device, d_m8.buffer()).expect("load_rotary");
+    let noop_graph = device.capture(|_| Ok(())).expect("noop");
+    update_metadata(&noop_graph, d_m4.buffer(), [7, 11, 13, 1]).expect("update_meta");
+    update_rotary(&noop_graph, d_m8.buffer(), [9, 21, 33, 0], [5, 19, 23]).expect("update_rot");
+    device.synchronize().expect("sync");
+    assert_eq!(device.read(&d_m4).expect("m4"), vec![7, 11, 13, 1]);
+    assert_eq!(
+        device.read(&d_m8).expect("m8"),
+        vec![9, 21, 33, 0, 9, 19, 23, 9]
+    );
+}
+
+#[test]
+#[ignore = "Requires CUDA driver and GPU on Linux"]
+fn fatbin_projection_identity_and_jit_parity() {
+    let (device, arch) = Device::open(0).expect("CUDA device");
+    let check = |ids: Vec<String>| assert!(ids[0].starts_with("fatbin:"));
+    check(recurrent_wy(&device, [2, 4, 16, 8], 2, &[1, 2]).expect("rw"));
+    check(fp8_candidates(&device, [1, 16, 32], &[16], &[16], 16).expect("f8"));
+    let fp4 = Fp4Search {
+        group: 16,
+        codes_tile: [16, 16],
+        scales_tile: [16, 2],
+        tile_m: &[16],
+        tile_n: &[16],
+    };
+    check(fp4_candidates(&device, [1, 16, 32], fp4).expect("f4"));
+    check(dense_prompt_candidates(&device, [1, 16, 32], &[[16, 16]]).expect("dp"));
+    let dense_s = DenseSearch {
+        tile_rows: 16,
+        tile_columns: 16,
+        shared_rows: 4,
+        native_tile: [16, 16],
+        wide_rows: 16,
+        wide: &[],
+    };
+    check(dense_candidates(&device, [1, 16, 32], dense_s).expect("dc"));
+    let sw_s = SwigluSearch {
+        group: 16,
+        codes_tile: [16, 16],
+        scales_tile: [16, 2],
+        tiles: &[[16, 16]],
+    };
+    check(swiglu_candidates(&device, [1, 16, 32], sw_s).expect("sg"));
+    check(gated_norm_candidates(&device, [2, 64], 1e-6, &[None, Some(2)]).expect("gn"));
+    check(exact_recurrence(&device, [2, 4, 16, 8], 2, 16, 4).expect("er"));
+    let attn_s = AttentionShape {
+        heads: 8,
+        kv_heads: 2,
+        dim: 64,
+        lanes: 4,
+        capacity: 64,
+        block: 16,
+        window: 64,
+        scales: [1.0, 1.0],
+        metadata_fields: 4,
+    };
+    check(attention_candidates::<f8e4m3fn>(&device, &attn_s, Some(16)).expect("attn"));
+    let greedy_p = GreedyPlan {
+        rows: 1,
+        vocabulary: 64,
+        tile: 16,
+        blocks: 4,
+    };
+    assert!(
+        greedy_reductions(&device, &greedy_p)
+            .expect("gr")
+            .starts_with("fatbin:")
+    );
+    let sw_p = Fp4ScalePlan {
+        rows: 128,
+        outputs: 128,
+        columns: 64,
+    };
+    assert!(
+        fp4_scale_swizzle(&device, &sw_p, 1024)
+            .expect("sw")
+            .starts_with("fatbin:")
+    );
+    if !matches!(
+        arch,
+        Arch::Sm70 | Arch::Sm75 | Arch::Sm80 | Arch::Sm86 | Arch::Sm89
+    ) {
+        validate_dependent_launch(0).expect("PDL supported on SM90+");
+    }
+}
+
+#[test]
+#[ignore = "Requires CUDA driver and GPU on Linux"]
+fn fatbin_projection_lm_head_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let vocab = 64;
+    let lh_cols = 128;
+    let lh_w: Vec<bf16> = (0..vocab * lh_cols)
+        .map(|i| bf16::from_f32((idx_f32(i % 19) - 9.0) * 0.25))
+        .collect();
+    let d_lh_w = device.upload(lh_w.clone()).expect("lh_w");
+    let d_lh_c = device.zeros::<u8>(vocab * lh_cols).expect("lh_c");
+    let d_lh_s = device.zeros::<f32>(vocab).expect("lh_s");
+    let d_lh_n = device.zeros::<f32>(vocab).expect("lh_n");
+    let idx_bufs = LmHeadIndexBuffers {
+        vocab,
+        columns: lh_cols,
+        codes: d_lh_c.buffer(),
+        scales: d_lh_s.buffer(),
+        res_norm: d_lh_n.buffer(),
+        weight: d_lh_w.bf16_buffer(),
+    };
+    let lh_x: Vec<f32> = (0..lh_cols)
+        .map(|c| if c == 0 { 4.0 } else { 0.1 * idx_f32(c % 7) })
+        .collect();
+    let d_lh_x = device.upload(lh_x.clone()).expect("lh_x");
+    let d_tok = device.zeros::<i32>(2).expect("tok");
+    let d_xs = device.zeros::<f32>(2).expect("xs");
+    let d_lb = device.zeros::<u32>(1).expect("lb");
+    let surv_count_dev = device.zeros::<i32>(1).expect("sc");
+    let surv_ids_dev = device.zeros::<i32>(LMHEAD_MAX_SURVIVORS).expect("si");
+    let surv_ubs_dev = device.zeros::<f32>(LMHEAD_MAX_SURVIVORS).expect("su");
+    let blocks = LMHEAD_TOP_BLOCKS.min(vocab.div_ceil(16));
+    let top_k = 4;
+    let d_un = device.zeros::<f32>(top_k).expect("un");
+    let d_ca = device.zeros::<i32>(top_k).expect("ca");
+    let part_vals_dev = device.zeros::<f32>(blocks * top_k).expect("pv");
+    let part_ids_dev = device.zeros::<i32>(blocks * top_k).expect("pi");
+    run_graph(&device, |rec| {
+        assert!(proj.quantize_lm_head_int8(rec, idx_bufs)?);
+        assert!(proj.exact_greedy_lm_head(
+            rec,
+            d_tok.buffer(),
+            d_lh_x.buffer(),
+            1,
+            idx_bufs,
+            LmHeadExactScratch {
+                x_stats: d_xs.buffer(),
+                max_lb_bits: d_lb.buffer(),
+                surv_count: surv_count_dev.buffer(),
+                surv_ids: surv_ids_dev.buffer(),
+                surv_ubs: surv_ubs_dev.buffer(),
+            },
+        )?);
+        assert!(proj.dflash_lm_head_topk(
+            rec,
+            idx_bufs,
+            LmHeadTopKBuffers {
+                rows: 1,
+                top_k,
+                unary: d_un.buffer(),
+                candidates: d_ca.buffer(),
+                x: d_lh_x.buffer(),
+                x_stats: d_xs.buffer(),
+                partial_values: part_vals_dev.buffer(),
+                partial_ids: part_ids_dev.buffer(),
+            },
+        )?);
+        Ok(())
+    })
+    .expect("lm_head");
+    let tok = device.read(&d_tok).expect("tok");
+    let exp_best = (0..vocab)
+        .max_by(|&a, &b| {
+            let dot = |row: usize| -> f32 {
+                (0..lh_cols).fold(0.0f32, |acc, c| {
+                    lh_x[c].mul_add(f32::from(lh_w[row * lh_cols + c]), acc)
+                })
+            };
+            dot(a).total_cmp(&dot(b)).then_with(|| b.cmp(&a))
+        })
+        .expect("best");
+    let exp_best_i32 = i32::try_from(exp_best).expect("best i32");
+    assert_eq!(tok[0], exp_best_i32);
+    assert_eq!(device.read(&d_ca).expect("ca")[0], exp_best_i32);
+}

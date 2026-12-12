@@ -43,6 +43,8 @@ const NAME_BYTES: usize = 256;
 const CAPTURE_MODE_THREAD_LOCAL: u32 = 1;
 /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`.
 const ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
+/// Minimum compute capability major version supporting programmatic dependent launch.
+const SM90_MAJOR: i32 = 9;
 /// `CU_EVENT_DEFAULT`: an event that records timing.
 const EVENT_DEFAULT: u32 = 0;
 /// `CU_EVENT_RECORD_DEFAULT`.
@@ -77,6 +79,7 @@ type ModuleLoad = unsafe extern "C" fn(*mut CuModule, *const c_void) -> CuResult
 type ModuleGetFunction = unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult;
 type ModuleUnload = unsafe extern "C" fn(CuModule) -> CuResult;
 type FunctionSetAttribute = unsafe extern "C" fn(CuFunction, i32, i32) -> CuResult;
+type OccupancyMaxActiveBlocks = unsafe extern "C" fn(*mut i32, CuFunction, i32, usize) -> CuResult;
 type Launch = unsafe extern "C" fn(
     CuFunction,
     u32,
@@ -160,6 +163,7 @@ struct Driver {
     module_get_function: ModuleGetFunction,
     module_unload: ModuleUnload,
     function_set_attribute: FunctionSetAttribute,
+    occupancy_max_active_blocks: OccupancyMaxActiveBlocks,
     launch: Launch,
     launch_ex: Option<LaunchEx>,
     device_attribute: DeviceAttribute,
@@ -206,6 +210,10 @@ impl Driver {
             module_get_function: symbol(&library, b"cuModuleGetFunction\0")?,
             module_unload: symbol(&library, b"cuModuleUnload\0")?,
             function_set_attribute: symbol(&library, b"cuFuncSetAttribute\0")?,
+            occupancy_max_active_blocks: symbol(
+                &library,
+                b"cuOccupancyMaxActiveBlocksPerMultiprocessor\0",
+            )?,
             launch: symbol(&library, b"cuLaunchKernel\0")?,
             launch_ex: optional_symbol(&library, b"cuLaunchKernelEx\0"),
             device_attribute: symbol(&library, b"cuDeviceGetAttribute\0")?,
@@ -256,6 +264,7 @@ impl Driver {
 /// outlive the context it belongs to. Each operation binds the context on the calling thread.
 struct Session {
     driver: Driver,
+    ordinal: usize,
     handle: CuDevice,
     context: CuContext,
     stream: CuStream,
@@ -317,6 +326,7 @@ impl Device {
         // The session owns the context from here, so a later failure releases it through `Drop`.
         let mut session = Session {
             driver,
+            ordinal,
             handle,
             context,
             stream: ptr::null_mut(),
@@ -363,6 +373,14 @@ impl Device {
     /// Fails when the driver cannot report cluster capability.
     pub fn supports_cluster_launch(&self) -> Result<bool> {
         Ok(self.attribute(ATTRIBUTE_CLUSTER_LAUNCH)? != 0)
+    }
+
+    /// Whether the device and driver support programmatic dependent launch (`SM_90+` + `cuLaunchKernelEx`).
+    /// # Errors
+    /// Fails when the compute capability query fails.
+    pub fn supports_dependent_launch(&self) -> Result<bool> {
+        let (major, _) = self.compute_capability()?;
+        Ok(major >= SM90_MAJOR && self.session.driver.launch_ex.is_some())
     }
 
     /// Compute capability reported by the driver.
@@ -758,6 +776,18 @@ impl Graph {
         Arc::ptr_eq(&self.session, &device.session)
     }
 
+    /// Ordinal of the device this graph replays on.
+    #[must_use]
+    pub fn ordinal(&self) -> usize {
+        self.session.ordinal
+    }
+
+    /// Stream handle this graph replays on.
+    #[must_use]
+    pub fn raw_stream(&self) -> *mut c_void {
+        self.session.stream
+    }
+
     /// Enqueue one replay; [`Device::synchronize`] waits for it.
     /// # Errors
     /// Fails when the driver rejects the launch.
@@ -880,6 +910,32 @@ impl Function {
             )
         };
         session.driver.check(status)
+    }
+
+    /// Maximum resident blocks per multiprocessor for `block_size` threads and `dynamic_smem_bytes`.
+    /// # Errors
+    /// Fails if `block_size` exceeds `i32::MAX`, the driver rejects the query, or the count is negative.
+    pub fn max_active_blocks_per_multiprocessor(
+        &self,
+        block_size: u32,
+        dynamic_smem_bytes: usize,
+    ) -> Result<usize> {
+        let session = &self.module.session;
+        session.bind()?;
+        let block_size =
+            i32::try_from(block_size).map_err(|_| backend("block size exceeds i32".to_owned()))?;
+        let mut blocks = 0i32;
+        // SAFETY: `self.function` is live while `self.module` is retained and `blocks` is writable.
+        let status = unsafe {
+            (session.driver.occupancy_max_active_blocks)(
+                &raw mut blocks,
+                self.function,
+                block_size,
+                dynamic_smem_bytes,
+            )
+        };
+        session.driver.check(status)?;
+        usize::try_from(blocks).map_err(|_| backend("negative occupancy count".to_owned()))
     }
 
     /// Launch on `recording`: captured when the stream is capturing, enqueued otherwise.

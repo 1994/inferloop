@@ -4,6 +4,8 @@ mod fatbin_attention;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_ops;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod fatbin_projection;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_recurrent;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_wave2;
