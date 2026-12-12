@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::mem::take;
 use std::sync::Arc;
 
-pub use record::{RequestRecord, Termination, TokenContext};
+pub use record::{PrefixCut, RequestRecord, Termination, TokenContext};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotStatus {

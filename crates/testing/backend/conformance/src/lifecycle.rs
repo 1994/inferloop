@@ -257,6 +257,7 @@ fn run_task_step<B: BackendProvider>(
     token_count: usize,
     publish_prefix: bool,
 ) -> Result<Vec<TaskOutput>> {
+    let end = tokens.len();
     let step = StepPlan {
         id: step_id,
         decision: DecisionId::ONE,
@@ -278,7 +279,7 @@ fn run_task_step<B: BackendProvider>(
         tokens,
         sampling: None,
         plain_greedy: false,
-        publish_prefix,
+        publish_prefix: publish_prefix.then_some(end),
         media: None,
     }];
     let mut ticket = backend.submit(program, &step, tasks)?;

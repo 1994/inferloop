@@ -180,7 +180,7 @@ impl MetalBackend {
             pending.bytes += cached.bytes;
             pending.entries.push(PendingPrefix {
                 cached,
-                coalesce_pin: task.publish_prefix && end == task.tokens.len(),
+                coalesce_pin: task.publish_prefix == Some(end),
                 session: s.session,
             });
         }

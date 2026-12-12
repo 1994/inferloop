@@ -18,7 +18,7 @@ fn greedy() -> Sampling {
 fn decode(token: u32, position: usize, sampling: Option<Sampling>) -> Result<ExecutionTask> {
     Ok(ExecutionTask {
         plain_greedy: true,
-        publish_prefix: false,
+        publish_prefix: None,
         request: RequestId::new(7)?,
         state: StateId::ONE,
         tokens: ExecutionInput::Decode { position, token },

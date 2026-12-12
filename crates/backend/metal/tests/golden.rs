@@ -125,7 +125,7 @@ fn check_prefix_within(
         &step,
         vec![ExecutionTask {
             plain_greedy: false,
-            publish_prefix: false,
+            publish_prefix: None,
             request,
             state,
             tokens: tokens.into(),

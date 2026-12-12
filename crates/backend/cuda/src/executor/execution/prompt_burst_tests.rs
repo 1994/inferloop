@@ -80,7 +80,7 @@ fn chunk_task(id: StateId, buffer: &TokenBuffer, range: Range<usize>) -> Result<
     };
     Ok(ExecutionTask {
         plain_greedy: false,
-        publish_prefix: false,
+        publish_prefix: None,
         request: RequestId::ONE,
         state: id,
         tokens: ExecutionInput::Prefill {
@@ -192,7 +192,7 @@ fn trace_from(
         for position in buffer.len()..buffer.len() + DECODE_STEPS {
             let task = ExecutionTask {
                 plain_greedy: false,
-                publish_prefix: false,
+                publish_prefix: None,
                 request: RequestId::ONE,
                 state: id,
                 tokens: ExecutionInput::Decode { token, position },
@@ -247,7 +247,7 @@ fn trace_mode(
         for (index, buffer) in buffers.iter().enumerate() {
             decode.push(ExecutionTask {
                 plain_greedy: false,
-                publish_prefix: false,
+                publish_prefix: None,
                 request: RequestId::ONE,
                 state: state(index)?,
                 tokens: ExecutionInput::Decode {
@@ -362,7 +362,7 @@ fn multi_sequence_prompts_match_one_at_a_time() -> Result<()> {
     let token = greedy(&logits)?;
     let decode = ExecutionTask {
         plain_greedy: false,
-        publish_prefix: false,
+        publish_prefix: None,
         request: RequestId::ONE,
         state: quiet,
         tokens: ExecutionInput::Decode {

@@ -284,6 +284,15 @@ pub trait BackendProvider {
     fn supports_recompute_preemption(&self) -> bool {
         false
     }
+    /// Whether this backend can keep a prefix snapshot at a position inside a prompt chunk.
+    ///
+    /// When it can, the engine runs a prompt through its prefix boundary in one chunk and names
+    /// the boundary in `ExecutionTask::publish_prefix`; otherwise it ends a chunk there, which
+    /// costs a second forward pass. Only state that is a pure function of earlier positions,
+    /// such as attention KV, can be cut that way, so a model with recurrent state cannot.
+    fn snapshots_inside_chunk(&self) -> bool {
+        false
+    }
     /// Whether this backend implements `feature`. Production backends declare every feature;
     /// adapters and test doubles leave the default.
     fn feature(&self, _feature: BackendFeature) -> FeatureSupport {

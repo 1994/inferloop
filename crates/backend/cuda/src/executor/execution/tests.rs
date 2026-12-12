@@ -169,7 +169,7 @@ fn media_position_task(
         tokens,
         sampling: None,
         plain_greedy: false,
-        publish_prefix: false,
+        publish_prefix: None,
         media: None,
     }
 }

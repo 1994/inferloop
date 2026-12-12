@@ -22,7 +22,7 @@ fn fixture() -> (Arc<StepPlan>, Vec<ExecutionTask>) {
     });
     let tasks = vec![ExecutionTask {
         plain_greedy: false,
-        publish_prefix: false,
+        publish_prefix: None,
         request: RequestId::ONE,
         state: StateId::ONE,
         tokens: vec![1, 2, 3].into(),

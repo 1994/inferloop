@@ -37,7 +37,7 @@ fn step(backend: &mut CudaExecutor, state: StateId, tokens: ExecutionInput) -> R
     backend.prepare_execution()?;
     let result = block_on(backend.execute(&[ExecutionTask {
         plain_greedy: false,
-        publish_prefix: false,
+        publish_prefix: None,
         request: RequestId::ONE,
         state,
         tokens,
@@ -305,10 +305,11 @@ fn chunk(
     tokens: ExecutionInput,
     publish_prefix: bool,
 ) -> Result<Vec<f32>> {
+    let end = tokens.len();
     backend.prepare_execution()?;
     let result = block_on(backend.execute(&[ExecutionTask {
         plain_greedy: false,
-        publish_prefix,
+        publish_prefix: publish_prefix.then_some(end),
         request: RequestId::ONE,
         state,
         tokens,
@@ -455,7 +456,7 @@ fn cold_dflash2_keeps_its_draft_timeline() -> Result<()> {
     backend.prepare_execution()?;
     let result = block_on(backend.execute(&[ExecutionTask {
         plain_greedy: true,
-        publish_prefix: false,
+        publish_prefix: None,
         request: RequestId::ONE,
         state,
         tokens: ExecutionInput::Decode {

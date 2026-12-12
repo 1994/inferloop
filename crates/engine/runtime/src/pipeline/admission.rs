@@ -9,7 +9,7 @@ use crate::preparation::validate_plan;
 use crate::resource::PendingResource;
 use crate::resource::ResourcePhase;
 use crate::stages::prefill::retained_readout;
-use crate::{Engine, RequestRecord, TenantShare};
+use crate::{Engine, PrefixCut, RequestRecord, TenantShare};
 use infer_core::credits::CreditLease;
 use infer_core::{
     Error, ErrorCode, RequestId, RequestStage, RequestStatus, Result, StateId, event::EventKind,
@@ -49,7 +49,7 @@ impl PreparedAdmission {
     fn into_record(
         mut self,
         state: StateId,
-        (now_us, page): (u64, usize),
+        (now_us, page, prefix_cut): (u64, usize, PrefixCut),
         credit: CreditLease,
         byte_credit: CreditLease,
     ) -> RequestRecord {
@@ -96,6 +96,7 @@ impl PreparedAdmission {
             inflight_publish_prefix: false,
             coalesce_wait_us: 0,
             prefix_stop,
+            prefix_cut,
             context: crate::TokenContext::new(self.context),
             generated: self.generated,
             outputs: Vec::new(),
@@ -347,7 +348,11 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         self.register_tenant(&prepared.request, prepared.tenant.clone(), &prepared.plan)?;
         let record = prepared.into_record(
             state,
-            (self.now_us, self.config.block_size),
+            (
+                self.now_us,
+                self.config.block_size,
+                PrefixCut::from_backend(self.backend.snapshots_inside_chunk()),
+            ),
             credit,
             byte_credit,
         );

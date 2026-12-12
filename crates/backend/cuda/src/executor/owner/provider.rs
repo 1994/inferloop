@@ -137,6 +137,9 @@ impl BackendProvider for CudaBackend {
     fn supports_recompute_preemption(&self) -> bool {
         true
     }
+    fn snapshots_inside_chunk(&self) -> bool {
+        self.view.snapshots_inside_chunk
+    }
     fn feature(&self, feature: infer_spi::BackendFeature) -> infer_spi::FeatureSupport {
         features::feature(feature)
     }

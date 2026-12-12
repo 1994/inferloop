@@ -32,6 +32,7 @@ pub(super) struct View {
     pub pool: PoolInspection,
     pub prefix: (u64, u64, u64, usize),
     pub multimodal: bool,
+    pub snapshots_inside_chunk: bool,
     pub image_preprocessing: Option<Arc<dyn ImagePreprocessing>>,
     pub states: BTreeMap<StateId, StateView>,
     pub result: Option<Result<Vec<TaskOutput>>>,
@@ -54,6 +55,7 @@ impl View {
             pool: executor.pool_inspection(),
             prefix: executor.prefix_inspection(),
             multimodal: executor.loaded.vision().is_some() || executor.loaded.encoder_has_vision(),
+            snapshots_inside_chunk: executor.snapshots_inside_chunk(),
             image_preprocessing: executor
                 .loaded
                 .vision()

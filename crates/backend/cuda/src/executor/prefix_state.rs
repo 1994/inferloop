@@ -6,6 +6,7 @@ use crate::{
     resident::{
         DeviceProgram, SharedPagedKv, attention_states,
         narrow_kv::{KvLayout, KvState, NarrowCaches, NarrowState},
+        positional_states,
         shaped::{Shaped, StateTensor},
         slot_batch::SlotPool,
         sparse_index_states,
@@ -18,6 +19,21 @@ use infer_ir::DataflowGraph;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::mem::forget;
+
+/// The position a snapshot of `covered` rows records: the program's own, or `covered` when that is
+/// inside the forwarded history, where the rows before it are its whole state only when every
+/// state is positional.
+fn snapshot_position(graph: &DataflowGraph, covered: usize, live: usize) -> Result<usize> {
+    if covered >= live {
+        Ok(live)
+    } else if positional_states(graph) {
+        Ok(covered)
+    } else {
+        Err(Error::invariant(
+            "prefix inside the forwarded history of non-positional state",
+        ))
+    }
+}
 
 /// Unquantized state by id, as a program holds it.
 type States = BTreeMap<TensorId, Vec<StateTensor>>;
@@ -58,8 +74,9 @@ impl ProgramSnapshot {
     ) -> impl Future<Output = Result<Self>> + Send + 'a {
         let live_states = program.states();
         let live_fp8 = program.fp8_states();
-        let position = program.position();
+        let live_position = program.position();
         async move {
+            let position = snapshot_position(graph, covered, live_position)?;
             let kv = attention_states(graph);
             let sparse = sparse_index_states(graph);
             let mut states = BTreeMap::new();

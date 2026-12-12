@@ -144,13 +144,21 @@ struct State {
     output_cursor: usize,
 }
 
+/// How the double treats the prefix boundaries submitted chunks name.
+#[derive(Debug, Clone, Copy, Default)]
+struct Publishing {
+    /// Grow `cached_prefix` whenever a submitted chunk sets `publish_prefix`.
+    promote: bool,
+    /// Accept prefix boundaries inside a chunk (`Backend::snapshots_inside_chunk`).
+    inside_chunk: bool,
+}
+
 pub struct ProtocolBackend {
     profile: Option<infer_ir::ExecutionProfileInspection>,
     device: Option<infer_ir::DeviceIdentity>,
     /// Tokens of any prompt this double already holds, so prefix reuse can attach them.
     cached_prefix: usize,
-    /// Grow `cached_prefix` whenever a submitted chunk sets `publish_prefix`.
-    promote_published_prefixes: bool,
+    publishing: Publishing,
     attached_prefixes: Arc<Mutex<Vec<usize>>>,
     /// Keys of every prefix lookup, in order.
     prefix_lookups: Arc<Mutex<Vec<Vec<u32>>>>,
@@ -160,6 +168,8 @@ pub struct ProtocolBackend {
     media_tasks: Arc<AtomicUsize>,
     /// Sequence lengths at which a submitted chunk asked the backend to keep its prefix.
     published_prefixes: Arc<Mutex<Vec<usize>>>,
+    /// Sequence length after every prompt chunk, in submission order.
+    chunk_ends: Arc<Mutex<Vec<usize>>>,
     media_reservations: Arc<AtomicUsize>,
     media_quotes: Arc<AtomicUsize>,
     normal_quotes: Arc<AtomicUsize>,
@@ -189,7 +199,13 @@ impl ProtocolBackend {
     /// Reflect published prefixes back into `cached_prefix` so later lookups reuse them.
     #[must_use]
     pub const fn with_published_prefix_reuse(mut self) -> Self {
-        self.promote_published_prefixes = true;
+        self.publishing.promote = true;
+        self
+    }
+    /// Declare that prefix snapshots can be kept inside a prompt chunk.
+    #[must_use]
+    pub const fn with_snapshots_inside_chunk(mut self) -> Self {
+        self.publishing.inside_chunk = true;
         self
     }
     /// Prefix lengths attached, in order.
@@ -282,13 +298,14 @@ impl ProtocolBackend {
             profile: None,
             device: None,
             cached_prefix: 0,
-            promote_published_prefixes: false,
+            publishing: Publishing::default(),
             attached_prefixes: Arc::new(Mutex::new(Vec::new())),
             prefix_lookups: Arc::new(Mutex::new(Vec::new())),
             host_sampling_draft_depth: 0,
             media_prefill: true,
             multimodal: false,
             media_tasks: Arc::new(AtomicUsize::new(0)),
+            chunk_ends: Arc::new(Mutex::new(Vec::new())),
             published_prefixes: Arc::new(Mutex::new(Vec::new())),
             media_reservations: Arc::new(AtomicUsize::new(0)),
             media_quotes: Arc::new(AtomicUsize::new(0)),
@@ -328,7 +345,12 @@ impl ProtocolBackend {
     pub fn media_tasks(&self) -> Arc<AtomicUsize> {
         self.media_tasks.clone()
     }
-    /// Sequence lengths at which submitted prompt chunks asked to keep their prefix.
+    /// Sequence length after every submitted prompt chunk, in order.
+    #[must_use]
+    pub fn chunk_ends(&self) -> Arc<Mutex<Vec<usize>>> {
+        self.chunk_ends.clone()
+    }
+    /// Prefix boundaries submitted chunks asked to keep, in order.
     #[must_use]
     pub fn published_prefixes(&self) -> Arc<Mutex<Vec<usize>>> {
         self.published_prefixes.clone()
@@ -476,6 +498,9 @@ impl BackendProvider for ProtocolBackend {
         }
         Ok(())
     }
+    fn snapshots_inside_chunk(&self) -> bool {
+        self.publishing.inside_chunk
+    }
     fn supports_recompute_preemption(&self) -> bool {
         // A scene that reclaims pages by recomputing needs the backend to allow it; the double has
         // no device state to lose, so it always can.
@@ -597,14 +622,23 @@ impl BackendProvider for ProtocolBackend {
             // projects a hidden output only when the rows match the context it planned for.
             task.tokens.commit(&mut state.history)?;
             let rows = state.history.len();
-            if task.publish_prefix {
-                if self.promote_published_prefixes {
-                    self.cached_prefix = self.cached_prefix.max(rows);
+            if !matches!(task.tokens, infer_ir::ExecutionInput::Decode { .. }) {
+                self.chunk_ends
+                    .lock()
+                    .map_err(|_| Error::invariant("chunk log poisoned"))?
+                    .push(rows);
+            }
+            if let Some(boundary) = task.publish_prefix {
+                if boundary > rows || (boundary < rows && !self.publishing.inside_chunk) {
+                    return Err(Error::invariant("prefix boundary outside the chunk"));
+                }
+                if self.publishing.promote {
+                    self.cached_prefix = self.cached_prefix.max(boundary);
                 }
                 self.published_prefixes
                     .lock()
                     .map_err(|_| Error::invariant("published prefix log poisoned"))?
-                    .push(rows);
+                    .push(boundary);
             }
             let readout = task.tokens.readout();
             let mut output = self.template.clone();

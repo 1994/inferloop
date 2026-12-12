@@ -1041,6 +1041,54 @@ fn a_prefix_boundary_ends_one_prompt_chunk_on_a_page_and_asks_to_keep_it() {
 }
 
 #[test]
+fn a_backend_that_snapshots_inside_a_chunk_keeps_the_boundary_without_ending_the_chunk() {
+    let run = |inside: bool| {
+        let backend = if inside {
+            backend().with_snapshots_inside_chunk()
+        } else {
+            backend()
+        };
+        let (published, chunks) = (backend.published_prefixes(), backend.chunk_ends());
+        let mut e = Engine::new(
+            backend,
+            support::model(ModelId::ONE),
+            PrecisionPlan::f32(),
+            &registry(),
+            RuntimeConfig::default(),
+        )
+        .unwrap();
+        let page = e.config().block_size;
+        let mut shared = request(1, 100);
+        shared.prefix_boundary = Some(3 * page + 3);
+        e.submit(shared).unwrap();
+        finish(&mut e, 1);
+        let output = e
+            .request(RequestId::new(1).unwrap())
+            .unwrap()
+            .completed
+            .as_ref()
+            .and_then(|done| done.output.clone());
+        let published = published.lock().unwrap().clone();
+        let chunks = chunks.lock().unwrap().clone();
+        (page, published, chunks, output)
+    };
+    let (page, split_published, split_chunks, split_output) = run(false);
+    let (_, published, chunks, output) = run(true);
+    let stop = 3 * page;
+    assert_eq!(split_published, vec![stop]);
+    // Splitting ends a chunk at the boundary; running through it does not, and never takes more
+    // chunks. The boundary is off the regular chunk grid, so only the split puts a chunk end there.
+    assert!(split_chunks.contains(&stop), "{split_chunks:?}");
+    assert!(!chunks.contains(&stop), "{chunks:?}");
+    assert!(chunks.len() <= split_chunks.len());
+    assert_eq!(chunks.last(), Some(&100));
+    // The same boundary is kept, from the chunk that runs through it.
+    assert_eq!(published, vec![stop]);
+    assert!(output.is_some());
+    assert_eq!(output, split_output);
+}
+
+#[test]
 fn concurrent_shared_prefix_requests_coalesce_on_leader_and_recover_if_leader_cancels() {
     let backend = backend();
     let published = backend.published_prefixes();

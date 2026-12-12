@@ -163,7 +163,7 @@ fn verify_prefixes(
             &step,
             vec![ExecutionTask {
                 plain_greedy: false,
-                publish_prefix: false,
+                publish_prefix: None,
                 request,
                 state,
                 tokens: prefix.tokens.clone().into(),

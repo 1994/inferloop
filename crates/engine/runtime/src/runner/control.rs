@@ -145,6 +145,9 @@ where
     fn supports_recompute_preemption(&self) -> bool {
         self.recompute
     }
+    fn snapshots_inside_chunk(&self) -> bool {
+        self.prefix_cut == crate::PrefixCut::InsideChunk
+    }
     fn feature(&self, feature: BackendFeature) -> FeatureSupport {
         self.features[feature.index()]
     }

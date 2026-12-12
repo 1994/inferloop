@@ -29,7 +29,7 @@ fn decode_task(
 ) -> Result<ExecutionTask> {
     Ok(ExecutionTask {
         plain_greedy,
-        publish_prefix: false,
+        publish_prefix: None,
         request: RequestId::new(request_id)?,
         state: StateId::ONE,
         tokens: ExecutionInput::Decode { position, token },

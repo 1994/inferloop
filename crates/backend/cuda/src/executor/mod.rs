@@ -87,6 +87,7 @@ pub(super) struct CudaExecutor {
     busy: bool,
     fatal: Option<Error>,
 }
+use crate::resident::positional_states;
 /// Wide-prompt target and draft programs shared by every slot-resident sequence. A slot's own
 /// programs capture only the narrow prompt graph (a wide one per slot does not fit), so a long
 /// prompt chunk moves the sequence's state into the worker, replays there, and moves it back:
@@ -220,6 +221,15 @@ const fn prefix_cache_bytes(state_budget: u64) -> u64 {
 }
 
 impl CudaExecutor {
+    /// Whether a prompt chunk may run through its prefix boundary and leave the rows before it
+    /// as the snapshot: every target state is positional and no draft carries state past it.
+    #[must_use]
+    pub fn snapshots_inside_chunk(&self) -> bool {
+        matches!(self.drafter, drafter::Drafter::None)
+            && self.loaded.draft_graph().is_none()
+            && !self.loaded.is_encoder()
+            && positional_states(self.loaded.graph())
+    }
     /// Prefix cache occupancy and hit counters, for observability.
     #[must_use]
     pub fn prefix_inspection(&self) -> (u64, u64, u64, usize) {

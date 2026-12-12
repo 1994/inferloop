@@ -2276,6 +2276,14 @@ impl ProgramUploads {
         })
     }
 }
+/// Whether every state tensor of the graph is attention KV, whose rows depend only on their own
+/// and earlier positions, so a prefix of them is a valid state on its own.
+pub fn positional_states(graph: &DataflowGraph) -> bool {
+    graph.tensors.iter().all(|spec| match spec.storage {
+        TensorStorage::State { kind, .. } => kind == StateKind::AttentionKv,
+        _ => true,
+    })
+}
 /// The graph's attention KV state tensors.
 pub fn attention_states(graph: &DataflowGraph) -> BTreeSet<TensorId> {
     graph
