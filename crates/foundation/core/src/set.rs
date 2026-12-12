@@ -56,5 +56,3 @@ impl<K: Eq + Hash + Ord + Clone> BoundedSet<K> {
         Some(key)
     }
 }
-#[cfg(test)]
-mod tests;

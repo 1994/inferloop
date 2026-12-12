@@ -103,6 +103,3 @@ pub fn select(device: &CudaDevice, shape: Shape) -> Result<Choice> {
     );
     Ok(Choice::MmaF16)
 }
-
-#[cfg(test)]
-mod tests;

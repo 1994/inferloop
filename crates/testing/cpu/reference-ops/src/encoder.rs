@@ -99,6 +99,3 @@ pub fn execute(op: &TensorOp, inputs: &[&[f32]]) -> Option<Result<Vec<f32>>> {
         _ => return None,
     })
 }
-
-#[cfg(test)]
-mod tests;

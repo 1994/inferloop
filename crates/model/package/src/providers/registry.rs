@@ -291,6 +291,3 @@ pub fn default_registry() -> &'static ModelRegistry {
     static REGISTRY: OnceLock<ModelRegistry> = OnceLock::new();
     REGISTRY.get_or_init(ModelRegistry::builtin)
 }
-
-#[cfg(test)]
-mod tests;

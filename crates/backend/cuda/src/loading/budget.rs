@@ -44,9 +44,9 @@ use std::sync::OnceLock;
 /// 29 MB of tensors took about 250 MB once capture, allocator and projection workspace overhead
 /// counted. Without room for them `build_burst` drops the graphs and keeps the pool.
 const BURST_QUOTE_MARGIN: u64 = 10;
-const F32: u64 = F32_BYTES as u64;
+pub(super) const F32: u64 = F32_BYTES as u64;
 /// Full-history readback stages a device copy and returns a second host copy.
-const READBACK_COPIES: u64 = 2;
+pub(super) const READBACK_COPIES: u64 = 2;
 /// Private/shared verification crossed with full/other readout.
 const PRICE_GEOMETRIES: usize = 4;
 
@@ -59,16 +59,16 @@ const GREEDY_TOKEN_WORDS: u64 = 4;
 
 /// Exact storage price for one immutable program geometry.
 #[derive(Clone, Copy, Default)]
-struct SequencePrice {
-    fixed: u64,
-    per_token: u64,
+pub(super) struct SequencePrice {
+    pub(super) fixed: u64,
+    pub(super) per_token: u64,
     /// KV bytes of one page, in the unit the page ledger and the pool quote use. KV is priced by
     /// whole pages, as the block tables address it.
-    per_page: u64,
+    pub(super) per_page: u64,
 }
 
 impl SequencePrice {
-    fn at(self, capacity: u64) -> Result<u64> {
+    pub(super) fn at(self, capacity: u64) -> Result<u64> {
         let block = u64::try_from(KV_BLOCK_TOKENS).map_err(|_| Error::invalid("KV block size"))?;
         let pages = capacity.div_ceil(block);
         add(
@@ -77,7 +77,7 @@ impl SequencePrice {
         )
     }
 
-    fn combine(self, other: Self) -> Result<Self> {
+    pub(super) fn combine(self, other: Self) -> Result<Self> {
         Ok(Self {
             fixed: add(self.fixed, other.fixed)?,
             per_token: add(self.per_token, other.per_token)?,
@@ -495,7 +495,7 @@ impl LoadedModel {
 /// bucket. Nothing funds a whole context: a sequence leases pages as it reaches them and waits
 /// when none are free, and one longer than the pool's pages never joins it
 /// ([`SlotPool::admits`]).
-fn minimum_kv_tokens(
+pub(super) fn minimum_kv_tokens(
     width: usize,
     capacity: usize,
     (request_tokens, prompt_width): (usize, usize),
@@ -513,7 +513,7 @@ fn minimum_kv_tokens(
 }
 
 /// Allocate whole physical pages after fixed programs, honoring real request demand.
-fn funded_kv_tokens(
+pub(super) fn funded_kv_tokens(
     minimum: usize,
     maximum: usize,
     block_bytes: u64,
@@ -531,7 +531,7 @@ fn funded_kv_tokens(
     (tokens >= minimum).then_some(tokens)
 }
 
-fn missing_prompt_scratch_bytes(
+pub(super) fn missing_prompt_scratch_bytes(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     geometry: ProgramGeometry,
@@ -552,7 +552,10 @@ fn missing_prompt_scratch_bytes(
 
 /// Bytes of one sequence's fixed non-paged states: convolution, gated-delta, and sparse-index
 /// raw-key rings.
-fn recurrent_state_bytes(graph: &DataflowGraph, weights: &ProgramWeights) -> Result<u64> {
+pub(super) fn recurrent_state_bytes(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+) -> Result<u64> {
     graph
         .tensors
         .iter()
@@ -612,7 +615,7 @@ impl PoolStorage {
     }
 }
 
-fn pool_storage(
+pub(super) fn pool_storage(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     (width, capacity, kv_tokens): (usize, usize, usize),
@@ -772,7 +775,7 @@ fn token_readout_bytes(graph: &DataflowGraph, lanes: usize) -> Result<u64> {
 }
 
 /// A prompt worker over its pool's `kv_tokens` shared paged positions.
-fn worker_storage_bytes(
+pub(super) fn worker_storage_bytes(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     (capacity, hidden, vocabulary): (usize, usize, usize),
@@ -905,7 +908,7 @@ pub fn kv_block_bytes(graph: &DataflowGraph, weights: &ProgramWeights) -> Result
 }
 
 /// Per-program admission: activation arenas, KV pages, projection workspaces and readout staging.
-fn program_price(
+pub(super) fn program_price(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     hidden: usize,
@@ -995,7 +998,7 @@ fn program_price(
 /// Prompt-graph scratch one program allocates once and shares across its sequences
 /// (`resident::prompt_scratch`): per prompt width, the arena with its one logits row
 /// (`prompt_logits`), the chunked recurrent workspace and the fusion workspace.
-fn prompt_scratch_bytes(
+pub(super) fn prompt_scratch_bytes(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     geometry: ProgramGeometry,
@@ -1079,7 +1082,7 @@ fn media_feature_bytes(
     )
 }
 
-fn external_bytes(
+pub(super) fn external_bytes(
     weights: &ProgramWeights,
     hidden: usize,
     geometry: ProgramGeometry,
@@ -1124,7 +1127,7 @@ fn attention_scratch(graph: &DataflowGraph) -> Result<u64> {
     Ok(bytes)
 }
 /// Projection buffers are shared by geometry; prefill views use the activation arena.
-fn projection_workspace(
+pub(super) fn projection_workspace(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     geometry: ProgramGeometry,
@@ -1198,7 +1201,3 @@ fn add(a: u64, b: u64) -> Result<u64> {
     a.checked_add(b)
         .ok_or_else(|| Error::invalid("CUDA state budget overflow"))
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;

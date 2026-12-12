@@ -4,3 +4,6 @@ pub mod prefill;
 
 pub mod output;
 pub mod worker;
+
+#[cfg(test)]
+mod tests;

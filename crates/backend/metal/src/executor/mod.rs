@@ -11,8 +11,6 @@ mod prefix;
 mod provider;
 mod setup;
 mod state;
-#[cfg(test)]
-mod state_tests;
 mod submission;
 mod timing;
 use crate::constants::F32_BYTES_U64;
@@ -389,3 +387,6 @@ fn allocate_kv(
         block_bytes: kv_block_bytes,
     })
 }
+
+#[cfg(test)]
+mod tests;

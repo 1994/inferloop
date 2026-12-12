@@ -387,6 +387,3 @@ impl Arch {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

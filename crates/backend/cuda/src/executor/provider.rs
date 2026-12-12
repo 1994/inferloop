@@ -220,7 +220,7 @@ impl CudaExecutor {
 
 /// The runtime allocates logical descriptors once, before a demand-driven pool exists.
 /// Its ceiling must cover any funded future slot layout; these are not free physical pages.
-fn logical_kv_blocks(
+pub(super) fn logical_kv_blocks(
     physical: usize,
     pending: Option<(usize, usize)>,
     private_capacity: usize,
@@ -230,6 +230,3 @@ fn logical_kv_blocks(
     });
     pooled.max(private_capacity.div_ceil(KV_BLOCK_TOKENS))
 }
-
-#[cfg(test)]
-mod tests;

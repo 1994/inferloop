@@ -24,7 +24,7 @@ use infer_cuda_kernels::runtime::bf16;
 pub(super) const CHUNK: usize = 64;
 #[cfg(test)]
 #[cfg(feature = "cuda")]
-use infer_cuda_kernels::tile::recurrent::recurrent_chunk as kernels;
+pub(super) use infer_cuda_kernels::tile::recurrent::recurrent_chunk as kernels;
 
 /// Scratch for one prompt width.
 pub(super) struct Scratch {
@@ -101,7 +101,3 @@ pub(super) fn record(
         )
         .map_err(error)
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod scan_tiling_tests;

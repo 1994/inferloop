@@ -15,10 +15,6 @@ use std::sync::{Arc, Mutex};
 /// Total pinned bytes admitted across one batch of readback copies.
 const MAX_READBACK_STAGING_BYTES: usize = 64 * MIB;
 
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod check_tests;
-
 mod flight;
 
 type Buffer<T> = Pinned<T>;
@@ -372,3 +368,7 @@ impl Readbacks {
         Self::prepared_rows(device, &sources)
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "cuda")]
+mod tests;

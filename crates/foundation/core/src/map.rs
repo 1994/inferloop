@@ -12,7 +12,7 @@ use std::{borrow::Borrow, hash::Hash};
 const MAX_MAP_CAPACITY: usize = 1_048_576;
 
 #[derive(Clone, Debug)]
-struct Bucket<K, V> {
+pub(super) struct Bucket<K, V> {
     hash: u64,
     distance: usize,
     key: K,
@@ -20,7 +20,7 @@ struct Bucket<K, V> {
 }
 #[derive(Clone, Debug)]
 pub struct BoundedMap<K, V> {
-    buckets: Vec<Option<Bucket<K, V>>>,
+    pub(super) buckets: Vec<Option<Bucket<K, V>>>,
     hash: RandomState,
     capacity: usize,
     len: usize,
@@ -211,5 +211,3 @@ impl<'de, K: Eq + Hash + Deserialize<'de>, V: Deserialize<'de>> Deserialize<'de>
         Ok(map)
     }
 }
-#[cfg(test)]
-mod tests;

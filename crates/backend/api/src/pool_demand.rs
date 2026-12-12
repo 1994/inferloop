@@ -93,6 +93,3 @@ pub fn decide_pool(demand: &PoolDemand, retry: &mut PoolRetry) -> PoolAction {
     }
     PoolAction::Fund { demand: needed }
 }
-
-#[cfg(test)]
-mod tests;

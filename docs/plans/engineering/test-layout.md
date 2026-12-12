@@ -55,11 +55,11 @@
 crates/<group>/<crate>/
   src/
     storage/gguf/
-      arch.rs                 末尾一行 #[cfg(test)] mod tests;
-      arch/
-        tests.rs              arch 的私有单元测试（模块名 arch::tests 不变，过滤串不变）
-      mod.rs                  #[cfg(test)] mod tests;
-      tests.rs                gguf 自己的私有单元测试
+      arch.rs                 叶模块（测试与同目录生产文件统一收拢到父级 tests/）
+      mod.rs                  末尾一行 #[cfg(test)] mod tests;
+      tests/
+        mod.rs                gguf 自己的私有单元测试并声明 mod arch;
+        arch.rs               arch 的私有单元测试
   tests/
     integration/main.rs       唯一的 host 集成 target（单文件时为 tests/integration.rs），只用公开 API
     integration/<domain>.rs   按域拆分的公开接口子模块
@@ -70,15 +70,11 @@ crates/testing/
   support/                    runtime / frontdoor / agent 的协议替身
 ```
 
-私有单元测试只能是被测模块的子模块（否则拿不到私有项），而 `arch.rs` 里的 `mod tests;` 只会解析到
-`arch/tests.rs` 或 `arch/tests/mod.rs`；不用 `#[path]` 就无法把正文放到同级的 `tests/arch.rs`。所以落点取
-Rust 默认的 `<module>/tests.rs`，非 `tests` 名的测试模块用 `<module>/<name>_tests.rs`：测试文件只看路径就能认出
-（`tests/` 下，或文件名是 `tests.rs` / `*_tests.rs`），生产文件里不写内联 `#[test]`。
+私有单元测试沿用 Tokio 风格，统一收拢到**已存在生产代码目录**下的 `tests/` 子目录（`src/<prod_dir>/tests/mod.rs` + 按主题拆分的 `<topic>.rs`）：禁止单独的 `tests.rs`、`*_tests.rs`、`*_check.rs` 文件，禁止只为测试建无生产 `.rs` 文件的空壳子目录，也禁止在生产文件里内联 `#[test]` 或使用测试 `#[path]`。父级模块文件末尾只需保留唯一一行 `#[cfg(test)] mod tests;`。
 
 规则：
 
-1. 不再有测试用的 `#[path]`，也就没有 `../`；生产文件只保留一行 `#[cfg(test)] mod tests;`（或具名
-   `mod <name>_tests;`，沿用现有模块名，使 `cargo test` 过滤串、设备测试清单与 CI 命令不变）。
+1. 不再有测试用的 `#[path]`，也就没有 `../`；也不保留独立的 `tests.rs` / `*_tests.rs` / 无生产代码的空壳目录；每个包含测试的生产目录仅通过唯一一行 `#[cfg(test)] mod tests;` 挂载 `tests/mod.rs`（及按主题组织的子模块）。
 2. 每个挂载文件按内容分类：
    - 只用公开 API → 移到该 crate 的 `tests/<crate>/`（参照已完成的 `crates/model/package/tests/gguf/`）；
    - 引用私有项 → 移到被测模块旁的 `tests/` 子目录；
@@ -90,8 +86,8 @@ Rust 默认的 `<module>/tests.rs`，非 `tests` 名的测试模块用 `<module>
 
 ## 工具与门禁
 
-- `tools/check/test-inventory.py`：覆盖全部 workspace crate（含三层目录 `crates/testing/*/*`）；测试用 `#[path]` 挂载为 0 并禁止新增；生产文件内联 `#[test]` 为 0；强制单一 `tests/integration.rs` 或 `tests/integration/main.rs`（以及可选 `tests/device/main.rs`），禁止冗余 `[[test]]` / `autotests = false` 与未声明的孤儿模块；强制 `#[ignore = "<category>: <detail>"]` 分类前缀并在 `test-inventory.json` 按类汇总；总用例数不得下降（删除需 `--record` 并在 PR 说明）。
-- `tools/check/policy.py`（第 1 批已改）：`*_tests.rs` 与 `tests.rs` 一样按测试源码处理。
+- `tools/check/test-inventory.py`：覆盖全部 workspace crate（含三层目录 `crates/testing/*/*`）；严格强制 Tokio 风格 `src/**/tests/{mod.rs,<topic>.rs}`，禁止生产目录外游离的 `tests.rs` / `*_tests.rs` / `*_check.rs` 与无生产代码的空壳测试目录；测试用 `#[path]` 挂载为 0 并禁止新增；生产文件内联 `#[test]` 为 0；强制单一 `tests/integration.rs` 或 `tests/integration/main.rs`（以及可选 `tests/device/main.rs`），禁止冗余 `[[test]]` / `autotests = false` 与未声明的孤儿模块；强制 `#[ignore = "<category>: <detail>"]` 分类前缀并在 `test-inventory.json` 按类汇总；总用例数不得下降（删除需 `--record` 并在 PR 说明）。
+- `tools/check/policy.py`：`src/**/tests/` 统一按测试源码处理。
 - `tools/check/layout.py`：校验 `tests/` 下没有被 `src` 挂载的文件，`crates/testing/*` 只作 dev-dependency。
 - 更新 `docs/architecture/cuda-layers.md` 中"`tests/` 按 `#[path]` 挂载"的描述与 [测试目录方案](tests.md)。
 

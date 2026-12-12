@@ -127,6 +127,3 @@ impl ConvStem {
         Ok(whole + columns(tail)?)
     }
 }
-
-#[cfg(test)]
-mod tests;

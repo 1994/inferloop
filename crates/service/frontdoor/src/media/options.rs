@@ -283,6 +283,3 @@ const fn apply_fields(
         };
     }
 }
-
-#[cfg(test)]
-mod tests;

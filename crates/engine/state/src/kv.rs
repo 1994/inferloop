@@ -349,3 +349,6 @@ impl<P: KvPrefix> KvPages<P> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

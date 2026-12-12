@@ -1,6 +1,10 @@
 //! Admission and reset must preserve the storage contract chosen for MTP execution.
-use super::*;
-use infer_spi::StateReservation;
+use super::super::*;
+use super::execution::*;
+use infer_core::StateId;
+use infer_ir::ExecutionTask;
+use infer_ir::{ExecutionInput, OutputReadout};
+use infer_spi::{BackendProvider, StateReservation};
 
 fn logit_tasks(
     backend: &CudaBackend,

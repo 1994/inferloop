@@ -173,7 +173,3 @@ pub fn with_row_reference<T>(run: impl FnOnce() -> T) -> T {
     drop(restore);
     value
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;

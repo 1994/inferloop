@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-const BASELINE_TILE: usize = TILE_SEARCH[0];
+pub(super) const BASELINE_TILE: usize = TILE_SEARCH[0];
 const SCHEMA: &str = "f32-total-cmp:lowest-index:all-finite:two-stage-u32-bounded-offset-v3";
 const SAMPLE_PERIOD: usize = 257;
 const SAMPLE_CENTER: i16 = 128;
@@ -40,14 +40,14 @@ pub const FAMILY: &str = "greedy";
 pub type Trial = search::Trial<usize>;
 pub type Entry = Record<Key, usize>;
 /// Every searched tile against the first.
-fn protocol() -> Protocol<usize> {
+pub(super) fn protocol() -> Protocol<usize> {
     Protocol {
         baseline: BASELINE_TILE,
         candidates: TILE_SEARCH[1..].to_vec(),
     }
 }
 impl Entry {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         self.evidence.sampled(MIN_REPS)
             && self
                 .evidence
@@ -103,7 +103,7 @@ fn convert(stored: &Value) -> Option<Value> {
 }
 /// Kernel code, compiler options and driver identity are immutable in a live context.
 /// Keep the full identity; only its repeated construction is memoized, not validation.
-fn key(device: &CudaDevice, rows: usize, vocabulary: usize) -> Result<Key> {
+pub(super) fn key(device: &CudaDevice, rows: usize, vocabulary: usize) -> Result<Key> {
     type Identity = (usize, usize, usize, usize);
     type Identities = Mutex<BTreeMap<Identity, Key>>;
     static KEYS: OnceLock<Identities> = OnceLock::new();
@@ -213,7 +213,7 @@ fn resolve(
     Ok(selected)
 }
 
-struct Captured {
+pub(super) struct Captured {
     graph: Graph,
     greedy: Greedy,
 }
@@ -300,7 +300,11 @@ fn fixture(rows: usize, vocabulary: usize) -> Result<(Vec<f32>, Vec<u32>)> {
         .collect::<Result<Vec<_>>>()?;
     Ok((values, expected))
 }
-fn tune(device: &CudaDevice, key: Key, session: &ResidentTuningSession) -> Result<Option<Entry>> {
+pub(super) fn tune(
+    device: &CudaDevice,
+    key: Key,
+    session: &ResidentTuningSession,
+) -> Result<Option<Entry>> {
     let compile = JitOptions::default();
     if cfg!(debug_assertions)
         || compile.device_debug()
@@ -333,6 +337,3 @@ fn tune(device: &CudaDevice, key: Key, session: &ResidentTuningSession) -> Resul
     )?;
     Ok(evidence.map(|evidence| Entry { key, evidence }))
 }
-
-#[cfg(test)]
-mod tests;

@@ -151,7 +151,3 @@ impl Greedy {
         Ok(token)
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;

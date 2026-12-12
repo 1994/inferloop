@@ -123,5 +123,3 @@ impl ResourceWaiters {
         Ok(())
     }
 }
-#[cfg(test)]
-mod tests;

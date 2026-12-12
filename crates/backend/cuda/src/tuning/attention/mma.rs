@@ -153,7 +153,7 @@ pub(super) const fn histories(shape: Shape, capacity: usize) -> [usize; HISTORY_
     [0, capacity / HISTORY_DIVISOR, capacity - shape.lanes]
 }
 type Memo = Mutex<BTreeMap<Key, Entry>>;
-fn memo() -> &'static Memo {
+pub(super) fn memo() -> &'static Memo {
     static MEMO: OnceLock<Memo> = OnceLock::new();
     MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
@@ -400,7 +400,7 @@ fn cases(
     }
     Ok(Some(result))
 }
-fn tune(
+pub(super) fn tune(
     device: &CudaDevice,
     key: Key,
     session: &ResidentTuningSession,
@@ -455,6 +455,3 @@ fn tune(
     }
     Ok(Some(entry))
 }
-
-#[cfg(test)]
-mod tests;

@@ -50,7 +50,7 @@ const F16_MANTISSA_TO_F32_SHIFT: u32 = F32_MANTISSA_BITS - F16_MANTISSA_BITS;
 /// Exponent field of a BF16 bit pattern.
 const BF16_EXPONENT_FIELD_MASK: u16 = 0x7f80;
 /// Block size for branchless BF16 finiteness scanning.
-const BF16_VALIDATE_BLOCK_BYTES: usize = 4096;
+pub(super) const BF16_VALIDATE_BLOCK_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TensorDtype {
@@ -570,6 +570,3 @@ pub fn map_weights(file: &File) -> Result<memmap2::Mmap> {
     // loaded (the SafetensorsFile contract); deploy replacements by rename.
     unsafe { memmap2::MmapOptions::new().map(file) }.map_err(io_error)
 }
-
-#[cfg(test)]
-mod tests;

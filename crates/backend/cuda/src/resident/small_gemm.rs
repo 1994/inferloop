@@ -6,10 +6,6 @@ pub use infer_cuda_kernels::tile::projection::small_gemm as kernels;
 #[cfg(test)]
 use std::cell::Cell;
 
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
-
 /// Internal A/B selection; failed candidates cannot be enabled in a production build.
 #[cfg(test)]
 pub(super) fn precise_dense_enabled() -> bool {

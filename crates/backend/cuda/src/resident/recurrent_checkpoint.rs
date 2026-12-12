@@ -4,8 +4,4 @@
 
 #[cfg(test)]
 #[cfg(feature = "cuda")]
-use infer_cuda_kernels::tile::recurrent::recurrent_checkpoint as checkpoint;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
+pub(super) use infer_cuda_kernels::tile::recurrent::recurrent_checkpoint as checkpoint;

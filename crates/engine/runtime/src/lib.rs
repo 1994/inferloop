@@ -25,3 +25,6 @@ pub use persistence::{ReplayAction, RuntimeSnapshot};
 pub use pipeline::scheduling::index::ReadyWindow as ReadyWorkBuffer;
 pub use preparation::{PreparedRequest, RequestPreparer};
 pub use requests::{PrefixCut, RequestRecord, Termination, TokenContext};
+
+#[cfg(test)]
+mod tests;

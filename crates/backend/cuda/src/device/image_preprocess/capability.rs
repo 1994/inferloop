@@ -59,6 +59,3 @@ impl ImagePreprocessing for DeviceCapability {
         self.decoder.inspect(bytes)
     }
 }
-
-#[cfg(test)]
-mod tests;

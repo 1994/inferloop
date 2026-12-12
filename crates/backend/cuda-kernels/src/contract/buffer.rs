@@ -238,21 +238,18 @@ impl<'a, T: Width> Buffer<'a, T> {
 }
 
 /// Checked byte length for `len` elements of `width` bytes each.
-fn checked_byte_len(len: usize, width: usize) -> Result<usize> {
+pub(super) fn checked_byte_len(len: usize, width: usize) -> Result<usize> {
     len.checked_mul(width)
         .ok_or_else(|| Error::invalid("buffer byte extent overflows"))
 }
 
 /// The bytes of `len` elements of `width` bytes from `address`, if they fit the address space.
-fn span(address: u64, len: usize, width: usize) -> Option<Range<u64>> {
+pub(super) fn span(address: u64, len: usize, width: usize) -> Option<Range<u64>> {
     let bytes = u64::try_from(len.checked_mul(width)?).ok()?;
     Some(address..address.checked_add(bytes)?)
 }
 
 /// Whether two spans share no byte; a span that could not be formed counts as shared.
-const fn disjoint(a: Option<Range<u64>>, b: Option<Range<u64>>) -> bool {
+pub(super) const fn disjoint(a: Option<Range<u64>>, b: Option<Range<u64>>) -> bool {
     matches!((a, b), (Some(a), Some(b)) if a.end <= b.start || b.end <= a.start)
 }
-
-#[cfg(test)]
-mod tests;

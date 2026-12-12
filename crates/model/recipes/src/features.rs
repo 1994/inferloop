@@ -205,6 +205,3 @@ fn activation(graph: &mut DataflowGraph, raw: u64, width: usize) -> Result<Tenso
     });
     Ok(id)
 }
-
-#[cfg(test)]
-mod tests;

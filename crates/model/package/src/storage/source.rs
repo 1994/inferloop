@@ -812,6 +812,3 @@ impl PackageProbe {
         self.source.has_text_assets()
     }
 }
-
-#[cfg(test)]
-mod tests;

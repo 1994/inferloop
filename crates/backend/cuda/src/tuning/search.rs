@@ -445,6 +445,3 @@ fn qualification_columns(record: &Value) -> [String; EVIDENCE_COLUMNS] {
 fn key_of<K: DeserializeOwned>(stored: &Value) -> Option<K> {
     stored.get("key").and_then(|key| K::deserialize(key).ok())
 }
-
-#[cfg(test)]
-mod tests;

@@ -220,7 +220,7 @@ linux_numa_checks() {
         exit 1
     fi
     python3 tools/check/test-report.py --entry numa -- \
-        cargo test --locked --release -p infer-core placement::native::numa:: -- \
+        cargo test --locked --release -p infer-core placement::native::tests::numa:: -- \
         --ignored --test-threads=1
 }
 

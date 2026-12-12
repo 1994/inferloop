@@ -177,6 +177,3 @@ fn held_back(buffer: &str) -> usize {
         })
         .unwrap_or(0)
 }
-
-#[cfg(test)]
-mod tests;

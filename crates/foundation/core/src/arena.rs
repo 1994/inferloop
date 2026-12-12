@@ -4,16 +4,16 @@ use std::marker::PhantomData;
 /// Bit offset of the slot generation inside a packed arena handle.
 const GENERATION_SHIFT: u32 = u32::BITS;
 
-struct Slot<T> {
-    generation: u32,
+pub(super) struct Slot<T> {
+    pub(super) generation: u32,
     value: Option<T>,
 }
 
 /// Slot generation prevents a stale handle from resolving to a newly inserted object.
 /// Arena handles are local; externally visible request/model IDs use `IdAllocator`.
 pub struct Arena<I, T> {
-    slots: Vec<Slot<T>>,
-    free: Vec<u32>,
+    pub(super) slots: Vec<Slot<T>>,
+    pub(super) free: Vec<u32>,
     len: usize,
     bounded: bool,
     id: PhantomData<I>,
@@ -133,6 +133,3 @@ impl<I: StableId, T> Arena<I, T> {
         self.len == 0
     }
 }
-
-#[cfg(test)]
-mod tests;

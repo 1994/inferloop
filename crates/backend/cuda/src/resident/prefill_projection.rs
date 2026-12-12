@@ -858,9 +858,6 @@ pub fn with_dense_reference<T>(run: impl FnOnce() -> T) -> T {
     value
 }
 
-#[cfg(test)]
-mod tests;
-
 /// The input and output slots of a fused down projection, or `None` when the
 /// last-consumer arena gave them one slot: the vendor pack needs two disjoint slots.
 fn down_operands(
@@ -871,3 +868,6 @@ fn down_operands(
     let output = arena.slot(node.outputs[0]).map_err(error)?;
     Ok((input != output).then_some((input, output)))
 }
+
+#[cfg(test)]
+mod tests;

@@ -141,7 +141,7 @@ impl DeviceTimer {
 
 /// Intervals between consecutive `(offset, owner)` marks, each owned by the earlier mark's
 /// phase; empty stretches drop and adjacent stretches of one phase merge.
-fn intervals(marks: &[(u64, TimedPhase)]) -> Vec<TimedInterval> {
+pub(super) fn intervals(marks: &[(u64, TimedPhase)]) -> Vec<TimedInterval> {
     let mut intervals: Vec<TimedInterval> = Vec::with_capacity(marks.len());
     for window in marks.windows(2) {
         let [(start, phase), (end, _)] = window else {
@@ -166,11 +166,8 @@ fn intervals(marks: &[(u64, TimedPhase)]) -> Vec<TimedInterval> {
 }
 
 /// Non-negative nanoseconds of a `cuEventElapsedTime` reading.
-fn nanos(milliseconds: f32) -> Result<u64> {
+pub(super) fn nanos(milliseconds: f32) -> Result<u64> {
     let elapsed = Duration::try_from_secs_f32(milliseconds.max(0.0) / MILLIS_PER_SECOND)
         .map_err(device_error)?;
     Ok(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX))
 }
-
-#[cfg(test)]
-mod tests;

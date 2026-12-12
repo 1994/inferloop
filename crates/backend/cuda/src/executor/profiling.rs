@@ -311,7 +311,7 @@ pub(super) fn plan(attempt: usize, envelope: u64, quote: &PooledServingQuote) {
     );
 }
 
-fn memory_increment(stage: &str, previous: Option<u64>, current: u64) -> u64 {
+pub(super) fn memory_increment(stage: &str, previous: Option<u64>, current: u64) -> u64 {
     if stage == "before_pool" {
         0
     } else {
@@ -348,7 +348,7 @@ pub(super) fn memory(attempt: usize, stage: &str, width: usize, device: &CudaDev
     );
 }
 
-fn capture_outcome_record(
+pub(super) fn capture_outcome_record(
     attempt: usize,
     outcome: &str,
     quoted: u64,
@@ -396,6 +396,3 @@ pub(super) fn capture_outcome(
         ),
     );
 }
-
-#[cfg(test)]
-mod tests;

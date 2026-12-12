@@ -21,7 +21,7 @@ const DEFAULT_MIN_FRAMES: usize = 4;
 /// Most frames a clip is sampled to, matching the reference video processor.
 const DEFAULT_MAX_FRAMES: usize = 768;
 /// Smallest clip whose frame resize is split across threads.
-const PARALLEL_FRAMES: usize = 8;
+pub const PARALLEL_FRAMES: usize = 8;
 /// Largest aspect ratio the reference processor accepts.
 const MAX_ASPECT_RATIO: usize = 200;
 
@@ -477,7 +477,7 @@ impl VideoProcessor {
 }
 
 /// Resize every sampled frame, splitting the work across cores for longer clips.
-fn resize_frames(frames: &[&RgbImage], height: usize, width: usize) -> Result<Vec<Vec<f32>>> {
+pub fn resize_frames(frames: &[&RgbImage], height: usize, width: usize) -> Result<Vec<Vec<f32>>> {
     let workers = available_parallelism()
         .map_or(1, NonZeroUsize::get)
         .min(frames.len());
@@ -509,6 +509,3 @@ fn resize_frames(frames: &[&RgbImage], height: usize, width: usize) -> Result<Ve
         Ok(resized)
     })
 }
-
-#[cfg(test)]
-mod tests;

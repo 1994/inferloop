@@ -240,7 +240,3 @@ impl Capture<'_> {
         Ok(if recorded { 1 + members.len() } else { 0 })
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;

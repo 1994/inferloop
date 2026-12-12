@@ -6,11 +6,4 @@ pub(crate) use plan::tile_rows;
 
 #[cfg(test)]
 #[cfg(feature = "cuda")]
-mod gate_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-pub(crate) mod benchmark_tests;
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
+pub(crate) mod tests;

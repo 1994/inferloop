@@ -262,7 +262,3 @@ pub(super) fn fingerprint(device: &CudaDevice, s: Shape) -> Result<String> {
     .map_err(device_error)?;
     Ok(lower_hex(&Sha256::digest(payload)))
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod append_header_tests;

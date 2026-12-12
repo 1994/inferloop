@@ -37,3 +37,6 @@ pub use tool::{
     parse as parse_model_output, parse_with as parse_model_output_with,
 };
 pub use video::{PreprocessedVideo, RawVideo, VideoPlan, VideoProcessor};
+
+#[cfg(test)]
+mod tests;

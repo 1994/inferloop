@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Inventory the Rust test corpus and hold the migration ratchet.
 
-The test-layout plan (`docs/plans/engineering/test-layout.md`) retires the `#[path]` mounts that
-hung private unit tests from `tests/unit/`: a private unit test lives next to the module it tests
-(`src/<module>/tests.rs` or `src/<module>/<name>_tests.rs`, declared with a plain
-`#[cfg(test)] mod ...;`), and a test that needs only the public API is an integration target under
-`tests/`.
+The test-layout plan (`docs/plans/engineering/test-layout.md`) retires inline `#[test]`, `#[path]`
+mounts, and standalone `tests.rs` / `*_tests.rs` / `*_check.rs` files: following Tokio's layout,
+private unit tests live in `<module_dir>/tests/mod.rs` (plus `<topic>.rs` submodules) next to the
+existing production module (`#[cfg(test)] mod tests;`), and public-API tests live under `tests/`.
 
 This tool records the corpus in `tools/check/test-inventory.json` and enforces the invariants that
 must hold while the migration proceeds:
@@ -22,7 +21,6 @@ Run with `--record` to accept the current tree as the new baseline after a delib
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
@@ -128,17 +126,7 @@ def classify(relative):
         return "tests"
     if relative.startswith("benches/"):
         return "benches"
-    name = Path(relative).name
-    if (
-        "/tests/" in f"/{relative}"
-        or name.endswith("_tests.rs")
-        or name
-        in (
-            "tests.rs",
-            "test.rs",
-            "bench_check.rs",
-        )
-    ):
+    if "/tests/" in f"/{relative}":
         return "src_near"
     return "src_inline"
 
@@ -300,46 +288,85 @@ def check_mounts(inventory, root=REPO_ROOT):
 
 
 def check_orphans(root=REPO_ROOT):
-    """Every test file must be reachable as a module, or its cases never run.
+    """Enforce Tokio-style `src/**/tests/` unit tests and integrated `tests/` modules.
 
-    A file named `tests.rs`, `*_tests.rs` or `*_check.rs` can sit next to the code it tests and be
-    silently omitted from the module tree, which no compiler warning reports: the cases simply do
-    not exist. The same applies to submodules inside `tests/integration/` or `tests/device/`.
+    Under `src/`, private unit tests live inside `<existing_prod_dir>/tests/mod.rs` (plus topic
+    submodules), never as standalone `tests.rs`, `*_tests.rs`, or `*_check.rs` files outside
+    `tests/`, nor in phantom `tests/` directories without production `.rs` siblings. Every `tests/`
+    directory and submodule must be mounted cleanly with `mod ...;` so no test case is orphaned.
     """
+
+    def mod_decl(stem):
+        return re.compile(rf"^(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(stem)}\s*;", re.MULTILINE)
+
     problems = []
     for crate in crates(root):
         src = crate / "src"
         if src.is_dir():
+            tests_dirs = set()
             for path in sorted(src.rglob("*.rs")):
+                rel_parts = path.relative_to(src).parts
                 name = path.name
-                if not (name == "tests.rs" or name.endswith(("_tests.rs", "_check.rs"))):
-                    continue
-                text = path.read_text(errors="ignore")
-                if not TEST_ENTRY.search(text):
-                    continue
-                parent, stem = path.parent, path.stem
-                candidates = (
-                    [src / "lib.rs"]
-                    if parent == src
-                    else [parent.parent / f"{parent.name}.rs", parent / "mod.rs"]
-                )
-                mounted = any(
-                    re.search(rf"(?:pub\s+)?mod\s+{re.escape(stem)}\s*;", candidate.read_text())
-                    for candidate in candidates
-                    if candidate.is_file()
-                )
-                if not mounted:
-                    wanted = os.path.normpath(path)
-                    mounted = any(
-                        os.path.normpath(candidate.parent / value) == wanted
-                        for candidate in src.rglob("*.rs")
-                        for value in PATH_MOUNT.findall(candidate.read_text())
-                    )
-                if not mounted:
+                in_tests = "tests" in rel_parts[:-1]
+                if in_tests:
+                    if name == "tests.rs" or name.endswith("_tests.rs"):
+                        problems.append(
+                            f"{crate.name}: {path.relative_to(crate)} uses legacy test naming "
+                            "inside `tests/`; use `mod.rs` or topic filenames"
+                        )
+                    tests_idx = rel_parts.index("tests")
+                    tests_dirs.add(src.joinpath(*rel_parts[: tests_idx + 1]))
+                elif name == "tests.rs" or name.endswith(("_tests.rs", "_check.rs")):
                     problems.append(
-                        f"{crate.name}: {path.relative_to(crate)} is a test file no module "
-                        "mounts, so its cases never run"
+                        f"{crate.name}: {path.relative_to(crate)} must move into the owning "
+                        "production module's `tests/` directory (`mod.rs` / `<topic>.rs`)"
                     )
+            for td in sorted(tests_dirs):
+                mod_rs = td / "mod.rs"
+                if not mod_rs.is_file():
+                    problems.append(f"{crate.name}: {td.relative_to(crate)} must contain `mod.rs`")
+                parent = td.parent
+                prod_siblings = [
+                    p
+                    for p in parent.iterdir()
+                    if p.is_file()
+                    and p.suffix == ".rs"
+                    and not (p.name == "tests.rs" or p.name.endswith(("_tests.rs", "_check.rs")))
+                ]
+                if parent != src and not prod_siblings:
+                    problems.append(
+                        f"{crate.name}: {td.relative_to(crate)} has no production `.rs` files in "
+                        "its parent directory; merge it into the owning module's `tests/`"
+                    )
+                if parent == src:
+                    owners = [src / "lib.rs", src / "main.rs"]
+                else:
+                    owners = [parent.parent / f"{parent.name}.rs", parent / "mod.rs"]
+                if not any(o.is_file() and mod_decl("tests").search(o.read_text()) for o in owners):
+                    problems.append(
+                        f"{crate.name}: {td.relative_to(crate)} is not declared with `mod tests;` "
+                        "by its parent module, so its cases never run"
+                    )
+                for path in sorted(td.rglob("*.rs")):
+                    if path == mod_rs:
+                        continue
+                    if path.name == "mod.rs":
+                        sub_owners = [path.parent.parent / "mod.rs"]
+                        stem = path.parent.name
+                    else:
+                        sub_owners = [
+                            path.parent / "mod.rs",
+                            path.parent.parent / f"{path.parent.name}.rs",
+                        ]
+                        stem = path.stem
+                    if not any(
+                        owner.is_file() and mod_decl(stem).search(owner.read_text())
+                        for owner in sub_owners
+                    ):
+                        problems.append(
+                            f"{crate.name}: {path.relative_to(crate)} is a submodule no module "
+                            f"mounts (`{sub_owners[0].relative_to(crate)}`), so its cases never run"
+                        )
         for target in ("integration", "device"):
             base = crate / "tests" / target
             if not base.is_dir():
@@ -518,7 +545,7 @@ def regressions(inventory, recorded, root=REPO_ROOT):
         problems.append(
             "inline test entries in src grew to "
             f"{inventory['totals']['src_inline']} from {recorded['totals']['src_inline']}; put "
-            "cases in the module's `tests.rs` or an integration target instead"
+            "cases in the module's `tests/` directory or an integration target instead"
         )
     for crate, entries in inventory["crates"].items():
         before = recorded["crates"].get(crate, {})

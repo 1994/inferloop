@@ -1,6 +1,6 @@
 # 代码布局与调用链
 
-目录按职责分组。`lib.rs` 只做模块声明与显式 API 导出，实现放在职责模块中；测试位于所属 crate 的 `tests/` 或 `src/**/tests.rs`。
+目录按职责分组。`lib.rs` 只做模块声明与显式 API 导出，实现放在职责模块中；测试位于所属 crate 的 `tests/` 或 `src/**/tests/`（Tokio 风格 `tests/mod.rs` 与子模块）。
 
 ## Crate 职责
 

@@ -16,3 +16,6 @@ pub use artifact::{Entry, Manifest};
 pub use driver::{Buffer, Device, Function, Graph, Module};
 pub use kernels::kernels;
 pub use projection::AotProjection;
+
+#[cfg(test)]
+mod tests;

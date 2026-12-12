@@ -69,7 +69,3 @@ impl Capture<'_> {
             .map_err(error)
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod cell_tests;

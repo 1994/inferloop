@@ -39,6 +39,3 @@ pub(super) fn prompt_cache_session(key: Option<&str>) -> Option<SessionId> {
     }
     SessionId::new(hash.max(1)).ok()
 }
-
-#[cfg(test)]
-mod tests;

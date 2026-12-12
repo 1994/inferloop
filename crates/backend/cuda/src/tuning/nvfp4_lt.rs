@@ -77,6 +77,3 @@ pub(crate) fn save(path: Option<&Path>, entry: &Entry) -> bool {
     }
     search::put(path, FAMILY, &entry.key, entry)
 }
-
-#[cfg(test)]
-mod tests;

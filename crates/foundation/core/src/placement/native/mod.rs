@@ -12,3 +12,6 @@ mod numa;
 pub(super) use linux::{Guard, allowed_cpus};
 #[cfg(target_os = "macos")]
 pub(super) use macos::{Guard, allowed_cpus};
+
+#[cfg(test)]
+mod tests;

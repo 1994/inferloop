@@ -341,3 +341,6 @@ impl infer_spi::DeviceHostExecutor for CpuPool {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests;

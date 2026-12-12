@@ -43,9 +43,11 @@ class ClassifyTest(unittest.TestCase):
     def test_the_plan_s_layout_names(self):
         self.assertEqual(module.classify("tests/integration.rs"), "tests")
         self.assertEqual(module.classify("benches/serving.rs"), "benches")
-        self.assertEqual(module.classify("src/resource/waiters/tests.rs"), "src_near")
-        self.assertEqual(module.classify("src/storage/shards_tests.rs"), "src_near")
-        self.assertEqual(module.classify("src/resident/prefill_gemm/bench_check.rs"), "src_near")
+        self.assertEqual(module.classify("src/resource/tests/waiters.rs"), "src_near")
+        self.assertEqual(module.classify("src/storage/tests/shards.rs"), "src_near")
+        self.assertEqual(
+            module.classify("src/resident/tests/prefill_gemm_bench_check.rs"), "src_near"
+        )
         self.assertEqual(module.classify("src/pipeline/lifecycle.rs"), "src_inline")
 
 
@@ -53,12 +55,12 @@ class ScanTest(unittest.TestCase):
     def test_entries_are_counted_where_they_live(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "src" / "deep").mkdir(parents=True)
+            (root / "src" / "deep" / "tests").mkdir(parents=True)
             (root / "tests").mkdir()
             (root / "src" / "lib.rs").write_text(
                 "#[test]\nfn a() {}\n#[tokio::test]\nasync fn b() {}"
             )
-            (root / "src" / "deep" / "tests.rs").write_text("#[test]\nfn c() {}")
+            (root / "src" / "deep" / "tests" / "mod.rs").write_text("#[test]\nfn c() {}")
             (root / "tests" / "integration.rs").write_text("#[test]\nfn d() {}")
             entries, _ignored, _gated, mounts = module.scan_crate(root)
             self.assertEqual(entries["src_inline"], 2)
@@ -217,9 +219,9 @@ class IgnoreTaxonomyTest(unittest.TestCase):
     def build(self, directory, source):
         root = Path(directory)
         crate = root / "crates" / "group" / "crate-a"
-        (crate / "src" / "sub").mkdir(parents=True)
+        (crate / "src" / "sub" / "tests").mkdir(parents=True)
         (crate / "Cargo.toml").write_text('[package]\nname = "crate-a"\n')
-        (crate / "src" / "sub" / "tests.rs").write_text(source)
+        (crate / "src" / "sub" / "tests" / "mod.rs").write_text(source)
         return root
 
     def test_valid_category_passes_and_is_listed(self):
@@ -255,26 +257,46 @@ class OrphanTest(unittest.TestCase):
         (root / "crates" / "group" / "crate-a" / "Cargo.toml").write_text("[package]\n")
         (crate / "lib.rs").write_text(declared)
         for path in files:
-            (crate / path).write_text("#[test]\nfn a() {}")
+            dest = crate / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text("#[test]\nfn a() {}")
         return root
 
-    def test_a_test_file_no_module_mounts_is_reported(self):
+    def test_a_legacy_or_unmounted_file_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = self.build(directory, "", ["orphan_tests.rs"])
+            root = self.build(directory, "#[cfg(test)]\nmod orphan_tests;\n", ["orphan_tests.rs"])
+            problems = module.check_orphans(root)
+            self.assertTrue(any("tests/" in problem for problem in problems))
+
+    def test_an_unmounted_tests_submodule_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.build(
+                directory, "#[cfg(test)]\nmod tests;\n", ["tests/mod.rs", "tests/orphan.rs"]
+            )
             problems = module.check_orphans(root)
             self.assertTrue(any("never run" in problem for problem in problems))
 
-    def test_a_conventionally_mounted_file_passes(self):
+    def test_a_phantom_tests_dir_without_prod_files_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = self.build(directory, "#[cfg(test)]\nmod orphan_tests;\n", ["orphan_tests.rs"])
-            self.assertEqual(module.check_orphans(root), [])
+            root = self.build(directory, "", ["deep/mod.rs", "deep/tests/mod.rs"])
+            (root / "crates" / "group" / "crate-a" / "src" / "deep" / "mod.rs").unlink()
+            problems = module.check_orphans(root)
+            self.assertTrue(any("production" in problem for problem in problems))
 
-    def test_a_path_mounted_file_passes(self):
+    def test_a_conventionally_mounted_file_passes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = self.build(
                 directory,
-                '#[cfg(test)]\n#[path = "deep/cases_tests.rs"]\nmod cases;\n',
-                ["deep/cases_tests.rs"],
+                "#[cfg(test)]\nmod tests;\n",
+                ["tests/mod.rs"],
+            )
+            self.assertEqual(module.check_orphans(root), [])
+
+    def test_a_nested_tests_submodule_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.build(directory, "#[cfg(test)]\nmod tests;\n", ["tests/nested.rs"])
+            (root / "crates" / "group" / "crate-a" / "src" / "tests" / "mod.rs").write_text(
+                "mod nested;\n"
             )
             self.assertEqual(module.check_orphans(root), [])
 

@@ -181,6 +181,3 @@ impl Capture<'_> {
             .map_err(error)
     }
 }
-
-#[cfg(all(test, feature = "cuda"))]
-mod tests;

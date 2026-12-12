@@ -170,6 +170,3 @@ impl EventWriter {
         self.dropped
     }
 }
-
-#[cfg(test)]
-mod tests;

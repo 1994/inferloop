@@ -146,9 +146,6 @@ impl Cli {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 /// Parse the vLLM-style per-prompt media limits.
 fn parse_media_limits(value: &str) -> Result<infer_model_input::MediaLimits, String> {
     let limits: BTreeMap<String, u64> =

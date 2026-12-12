@@ -159,6 +159,3 @@ fn write_string(out: &mut String, text: &str, ensure_ascii: bool) {
     }
     out.push('"');
 }
-
-#[cfg(test)]
-mod tests;

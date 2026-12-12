@@ -36,7 +36,7 @@ pub(crate) fn driver_identity() -> Option<Vec<u8>> {
 }
 
 /// Hardware of device `ordinal` and the driver identity.
-fn device_identity(ordinal: usize) -> Option<Vec<u8>> {
+pub(super) fn device_identity(ordinal: usize) -> Option<Vec<u8>> {
     let device = CudaDevice::new(ordinal).ok()?;
     let hardware = serde_json::to_string(device.profile().ok()?).ok()?;
     let mut identity = hardware.into_bytes();
@@ -46,7 +46,7 @@ fn device_identity(ordinal: usize) -> Option<Vec<u8>> {
 }
 
 /// The stamp lives beside the table it describes, so removing the cache removes both.
-fn stamp_path(table: &Path, identity: &[Vec<u8>]) -> PathBuf {
+pub(super) fn stamp_path(table: &Path, identity: &[Vec<u8>]) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     identity.hash(&mut hasher);
     table.with_file_name(format!("prepared-{:016x}", hasher.finish()))
@@ -82,19 +82,19 @@ impl Prepared {
     /// process's allocation captured a narrower pool, or none, and serving under its width would
     /// cap concurrency long after that memory was released. More free memory than one device
     /// headroom beyond what it saw makes it stale; less only narrows the server's own plan.
-    const fn covers(self, free_bytes: u64, headroom: u64) -> bool {
+    pub(super) const fn covers(self, free_bytes: u64, headroom: u64) -> bool {
         free_bytes <= self.free_bytes.saturating_add(headroom)
     }
 }
 
-fn read_stamp(table: &Path, stamp: &Path) -> Option<Prepared> {
+pub(super) fn read_stamp(table: &Path, stamp: &Path) -> Option<Prepared> {
     if !table.exists() {
         return None;
     }
     Prepared::parse(&read_to_string(stamp).ok()?)
 }
 
-fn write_stamp(stamp: &Path, prepared: Prepared) -> io::Result<()> {
+pub(super) fn write_stamp(stamp: &Path, prepared: Prepared) -> io::Result<()> {
     let temporary = stamp.with_extension(format!("{}.tmp", id()));
     write(&temporary, prepared.render())?;
     rename(&temporary, stamp)
@@ -150,6 +150,3 @@ pub fn record_prepared(invocation: &[Vec<u8>], ordinal: usize, prepared: Prepare
         tracing::warn!(target: "infer::tuning", %error, "CUDA preparation stamp not written");
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -297,5 +297,4 @@ impl Processor {
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
 mod tests;

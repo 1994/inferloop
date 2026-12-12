@@ -128,6 +128,3 @@ pub fn compile(
         dataflow: ir.dataflow,
     })
 }
-
-#[cfg(test)]
-mod tests;

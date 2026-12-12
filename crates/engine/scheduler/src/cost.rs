@@ -406,3 +406,6 @@ impl CostModelProvider for CalibratedCosts {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

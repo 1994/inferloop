@@ -62,6 +62,3 @@ impl FromStr for KvCacheEncoding {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

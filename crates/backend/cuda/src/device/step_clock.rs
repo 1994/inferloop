@@ -46,11 +46,8 @@ impl StepClock {
 }
 
 /// A sample the engine can use: positive, finite and rounded up so it never reads as zero.
-fn millis_to_micros(milliseconds: f32) -> Option<u64> {
+pub(super) fn millis_to_micros(milliseconds: f32) -> Option<u64> {
     let elapsed = Duration::try_from_secs_f32(milliseconds / MILLIS_PER_SECOND).ok()?;
     let micros = u64::try_from(elapsed.as_nanos().div_ceil(NANOS_PER_MICRO)).ok()?;
     (micros > 0).then_some(micros)
 }
-
-#[cfg(test)]
-mod tests;

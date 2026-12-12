@@ -262,7 +262,3 @@ pub fn matches_hidden_lm_head(graph: &DataflowGraph, index: &ExactLmHeadIndex) -
             && node.inputs == [hidden_id, index.weight_id]
     })
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;

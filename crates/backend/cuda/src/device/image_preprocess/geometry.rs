@@ -76,6 +76,3 @@ fn elements(dimensions: &[usize]) -> Result<usize> {
 fn checked_i32(value: usize) -> Result<i32> {
     i32::try_from(value).map_err(|_| Error::invalid("image tensor exceeds CUDA integer ABI"))
 }
-
-#[cfg(test)]
-mod tests;

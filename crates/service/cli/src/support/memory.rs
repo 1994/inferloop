@@ -27,6 +27,3 @@ pub fn utilization_bytes(total_bytes: u64, utilization: f64) -> Result<u64> {
     )]
     Ok(scaled as u64)
 }
-
-#[cfg(test)]
-mod tests;

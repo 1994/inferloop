@@ -263,7 +263,11 @@ fn cases(
     }
     Ok(Some((result, proof)))
 }
-fn tune(device: &CudaDevice, key: Key, session: &ResidentTuningSession) -> Result<Option<Entry>> {
+pub(super) fn tune(
+    device: &CudaDevice,
+    key: Key,
+    session: &ResidentTuningSession,
+) -> Result<Option<Entry>> {
     let options = JitOptions::default();
     if cfg!(debug_assertions)
         || options.device_debug()

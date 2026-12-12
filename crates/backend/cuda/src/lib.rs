@@ -24,6 +24,6 @@ mod features;
 pub mod registry;
 
 // Fixtures shared by tests in different module trees.
+
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub(crate) mod support_tests;
+pub(crate) mod tests;

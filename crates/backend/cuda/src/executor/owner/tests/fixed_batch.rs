@@ -1,11 +1,20 @@
 //! Fixed task groups isolate completion polling from scheduler/admission variability.
-use super::*;
+use super::super::*;
+use super::execution::*;
+use infer_ir::{ExecutionInput, OutputReadout, TaskOutput};
+use infer_ir::{ExecutionProgram, ExecutionTask};
+use infer_spi::BackendProvider;
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs::OpenOptions;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::sync::Arc;
 use std::thread::{current, park_timeout};
+use std::{
+    env::var,
+    time::{Duration, Instant},
+};
 
 fn digest(outputs: &[TaskOutput]) -> u64 {
     let mut hash = DefaultHasher::new();

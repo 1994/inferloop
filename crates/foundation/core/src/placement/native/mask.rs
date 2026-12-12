@@ -39,5 +39,3 @@ impl Mask {
         Ok(())
     }
 }
-#[cfg(test)]
-mod tests;

@@ -641,7 +641,7 @@ pub(super) fn parse_reply(
 /// # Errors
 /// Returns an invalid-input error when the response must be parsed but its generated region does
 /// not decode in the package dialect.
-fn chat_choice(
+pub(super) fn chat_choice(
     text: &str,
     dialect: infer_model_input::ToolDialect,
     policy: &ToolPolicy,
@@ -722,9 +722,6 @@ pub(super) fn finish_reason(reason: &FinishReason) -> infer_core::Result<&'stati
         )),
     }
 }
-
-#[cfg(test)]
-mod tests;
 
 fn validate_capabilities(
     state: &TextState,

@@ -14,36 +14,36 @@ use std::mem::replace;
 use std::mem::take;
 use std::{cmp::Ordering, collections::BinaryHeap};
 
-struct RequestProgress {
+pub(super) struct RequestProgress {
     tokens: usize,
     selected_slot: Option<usize>,
-    tenant_slot: usize,
+    pub(super) tenant_slot: usize,
     minimum: CostEstimate,
     urgent: Priority,
     regular: Priority,
 }
-struct TenantTag {
+pub(super) struct TenantTag {
     weight: u32,
-    finish: u64,
+    pub(super) finish: u64,
 }
 struct Selection {
     work: PlannedWork,
     evidence: SelectionEvidence,
 }
 #[derive(Clone, Copy)]
-enum BudgetFit {
+pub(super) enum BudgetFit {
     WithinBudget,
     AtomicOverrun,
 }
-struct Quantum {
+pub(super) struct Quantum {
     index: usize,
     tokens: usize,
-    priority: Priority,
+    pub(super) priority: Priority,
     cost: CostEstimate,
-    fit: BudgetFit,
+    pub(super) fit: BudgetFit,
 }
 // Reverse priority ordering makes the heap yield the best candidate first.
-struct Candidate {
+pub(super) struct Candidate {
     index: usize,
     tokens: usize,
     priority: Priority,
@@ -80,15 +80,15 @@ impl QueryTrial {
 }
 #[derive(Default)]
 pub struct PackingWorkspace {
-    progress: Vec<RequestProgress>,
-    tenants: Vec<TenantTag>,
+    pub(super) progress: Vec<RequestProgress>,
+    pub(super) tenants: Vec<TenantTag>,
     selections: Vec<Selection>,
-    queries: Vec<CostQuery>,
-    candidates: BinaryHeap<Candidate>,
+    pub(super) queries: Vec<CostQuery>,
+    pub(super) candidates: BinaryHeap<Candidate>,
     tried: Vec<Candidate>,
-    requests: Vec<infer_core::RequestId>,
-    states: Vec<infer_core::StateId>,
-    tenant_order: Vec<usize>,
+    pub(super) requests: Vec<infer_core::RequestId>,
+    pub(super) states: Vec<infer_core::StateId>,
+    pub(super) tenant_order: Vec<usize>,
 }
 impl PackingWorkspace {
     pub(super) fn reserve(&mut self, requests: usize, batch: usize) -> Result<()> {
@@ -122,15 +122,15 @@ impl PackingWorkspace {
     }
 }
 pub(super) struct BatchBuilder<'a> {
-    ready: &'a [ReadyWork],
-    resources: &'a ResourceSnapshot,
-    costs: &'a dyn CostModelProvider,
-    now: u64,
-    scratch: &'a mut PackingWorkspace,
-    used_tokens: usize,
-    urgent_used: u64,
+    pub(super) ready: &'a [ReadyWork],
+    pub(super) resources: &'a ResourceSnapshot,
+    pub(super) costs: &'a dyn CostModelProvider,
+    pub(super) now: u64,
+    pub(super) scratch: &'a mut PackingWorkspace,
+    pub(super) used_tokens: usize,
+    pub(super) urgent_used: u64,
     predicted: CostEstimate,
-    overrun: bool,
+    pub(super) overrun: bool,
     heap_urgent: Option<bool>,
     probes: usize,
     summary: Option<infer_spi::BatchCostSummary>,
@@ -306,7 +306,7 @@ impl<'a> BatchBuilder<'a> {
         }
         Ok(atomic)
     }
-    fn candidate(&self, index: usize) -> Option<(usize, Priority)> {
+    pub(super) fn candidate(&self, index: usize) -> Option<(usize, Priority)> {
         let item = &self.ready[index];
         let progress = &self.scratch.progress[index];
         if item
@@ -424,7 +424,12 @@ impl<'a> BatchBuilder<'a> {
         if whole < greedy { aligned } else { budget }
     }
 
-    fn probe(&mut self, index: usize, quantum: usize, rank: Priority) -> Result<Option<Quantum>> {
+    pub(super) fn probe(
+        &mut self,
+        index: usize,
+        quantum: usize,
+        rank: Priority,
+    ) -> Result<Option<Quantum>> {
         let atomic = self.resources.scheduler.atomic_forward
             && self.ready[index].role == ExecutionRole::Forward;
         let floor = if atomic { quantum } else { 1 };
@@ -494,7 +499,7 @@ impl<'a> BatchBuilder<'a> {
         trial.restore(&mut self.scratch.queries);
         estimate
     }
-    fn select(&mut self, mut quantum: Quantum) -> Result<()> {
+    pub(super) fn select(&mut self, mut quantum: Quantum) -> Result<()> {
         let item = &self.ready[quantum.index];
         let progress = &mut self.scratch.progress[quantum.index];
         progress.tokens += quantum.tokens;
@@ -625,7 +630,7 @@ impl<'a> BatchBuilder<'a> {
             self.resources.scheduler.max_planning_probes as u64,
         ))
     }
-    fn into_decision(
+    pub(super) fn into_decision(
         mut self,
         id: DecisionId,
         step: StepId,
@@ -769,6 +774,3 @@ fn validate_ready(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

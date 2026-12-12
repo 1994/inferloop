@@ -87,6 +87,3 @@ pub(super) fn lower(mode: Mode, window: Option<usize>, prepared: Prepared) -> Lo
         },
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -431,7 +431,3 @@ pub(super) fn native_fingerprint(device: &CudaDevice, shape: Shape) -> Result<St
         .insert(memo_key, identity.clone());
     Ok(identity)
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod append_header_tests;

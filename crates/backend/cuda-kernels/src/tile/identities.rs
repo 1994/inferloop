@@ -27,8 +27,8 @@ use std::time::SystemTime;
 /// Hex characters of one SHA-256 digest, the width of both fields of a line.
 const DIGEST_HEX: usize = 64;
 /// Stores kept per directory: each build of each binary writes its own, and older ones are stale.
-const RETAINED_STORES: usize = 16;
-const STORE_EXTENSION: &str = "identities";
+pub(super) const RETAINED_STORES: usize = 16;
+pub(super) const STORE_EXTENSION: &str = "identities";
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 /// Bits of one hex digit.
 const NIBBLE_BITS: u8 = 4;
@@ -106,7 +106,7 @@ fn remember(l1: String, l2: &str) {
 }
 
 /// One write per line keeps concurrent appends from interleaving within an entry.
-fn append(path: &Path, l1: &str, l2: &str) -> io::Result<()> {
+pub(super) fn append(path: &Path, l1: &str, l2: &str) -> io::Result<()> {
     OpenOptions::new()
         .create(true)
         .append(true)
@@ -114,7 +114,7 @@ fn append(path: &Path, l1: &str, l2: &str) -> io::Result<()> {
         .write_all(format!("{l1} {l2}\n").as_bytes())
 }
 
-fn read(path: &Path) -> HashMap<String, String> {
+pub(super) fn read(path: &Path) -> HashMap<String, String> {
     let Ok(file) = File::open(path) else {
         return HashMap::new();
     };
@@ -129,7 +129,7 @@ fn read(path: &Path) -> HashMap<String, String> {
 }
 
 /// Remove the oldest stores beyond [`RETAINED_STORES`], keeping `current`.
-fn prune(directory: &Path, current: &Path) {
+pub(super) fn prune(directory: &Path, current: &Path) {
     let Ok(entries) = read_dir(directory) else {
         return;
     };
@@ -186,6 +186,3 @@ fn hex(bytes: &[u8]) -> String {
     }
     out
 }
-
-#[cfg(test)]
-mod tests;

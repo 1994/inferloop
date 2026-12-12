@@ -272,6 +272,3 @@ impl CudaExecutor {
         self.loaded.device().reclaim_barrier()
     }
 }
-
-#[cfg(test)]
-mod tests;

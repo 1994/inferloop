@@ -424,7 +424,3 @@ fn attention_scale(head_dim: usize) -> f32 {
     let dim = head_dim as f32;
     dim.sqrt().recip()
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;

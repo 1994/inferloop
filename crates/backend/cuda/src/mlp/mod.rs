@@ -224,3 +224,7 @@ fn record_down(
         config.tiling,
     )
 }
+
+#[cfg(test)]
+#[cfg(feature = "cuda")]
+mod tests;

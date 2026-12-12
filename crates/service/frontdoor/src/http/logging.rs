@@ -163,6 +163,3 @@ impl Drop for Streamed {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

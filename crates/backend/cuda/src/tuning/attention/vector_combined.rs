@@ -24,13 +24,13 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-const SCHEMA: &str = "vector-combined-key128:shared-kv32:gqa6:q2:canonical-f32:original-append:short-no-regress5:history8k32k:cold-warm-ab-ba-v1";
+pub(super) const SCHEMA: &str = "vector-combined-key128:shared-kv32:gqa6:q2:canonical-f32:original-append:short-no-regress5:history8k32k:cold-warm-ab-ba-v1";
 const GEOMETRY: (usize, usize, usize, usize) = (24, 4, 256, 256);
-const HISTORIES: [usize; 3] = [0, 8192, 32512];
+pub(super) const HISTORIES: [usize; 3] = [0, 8192, 32512];
 const MAX_SHORT_REGRESSION: f32 = 1.05;
-const SHA256_HEX_LEN: usize = 64;
+pub(super) const SHA256_HEX_LEN: usize = 64;
 
-fn supported(shape: Shape) -> bool {
+pub(super) fn supported(shape: Shape) -> bool {
     (shape.heads, shape.kv_heads, shape.dim, shape.lanes) == GEOMETRY
         && i32::try_from(shape.window).is_ok()
 }
@@ -46,7 +46,7 @@ fn accepted(case: &Case) -> bool {
 /// The family's records in the shared table section.
 pub const FAMILY: &str = "vector_combined_attention";
 pub type Entry = Qualification<Key, Choice>;
-fn valid(entry: &Entry) -> bool {
+pub(super) fn valid(entry: &Entry) -> bool {
     if !supported(entry.key.shape) {
         return false;
     }
@@ -76,7 +76,7 @@ fn memo() -> &'static Memo {
 }
 /// Combined artifact identity, kept out of the vector layer's fingerprint; the method is the
 /// key's schema.
-fn fingerprint(base: &str) -> String {
+pub(super) fn fingerprint(base: &str) -> String {
     lower_hex(&Sha256::digest(format!(
         "{}:{}:{}:{}",
         base,
@@ -92,7 +92,7 @@ fn key(device: &CudaDevice, shape: Shape) -> Result<Key> {
     Ok(key)
 }
 /// The selection is decided purely by validated evidence; an absent entry keeps `baseline`.
-fn decide(baseline: Choice, entry: Option<&Entry>) -> Result<Choice> {
+pub(super) fn decide(baseline: Choice, entry: Option<&Entry>) -> Result<Choice> {
     let Some(entry) = entry else {
         return Ok(baseline);
     };
@@ -152,5 +152,3 @@ fn resolve(device: &CudaDevice, shape: Shape, baseline: Choice) -> Result<Choice
     }
     Ok(baseline)
 }
-#[cfg(test)]
-mod tests;

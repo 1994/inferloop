@@ -27,21 +27,21 @@ use infer_ir::{TensorNode, TensorOp};
 use std::cell::Cell;
 use std::ops::Range;
 
-const ROWS: usize = 128;
-const HIDDEN: usize = 5120;
-const COLUMNS: usize = HIDDEN * 2;
-const WEIGHT_SHAPE: [usize; 2] = [5120, 10240];
-const TILE: [usize; 2] = [4, 16];
-const DEPTH: usize = 256;
+pub(super) const ROWS: usize = 128;
+pub(super) const HIDDEN: usize = 5120;
+pub(super) const COLUMNS: usize = HIDDEN * 2;
+pub(super) const WEIGHT_SHAPE: [usize; 2] = [5120, 10240];
+pub(super) const TILE: [usize; 2] = [4, 16];
+pub(super) const DEPTH: usize = 256;
 #[cfg(test)]
-const SCRATCH_BYTES: u64 = (5 * 1024 * 1024) + (ROWS as u64 * HIDDEN as u64 * 4);
+pub(super) const SCRATCH_BYTES: u64 = (5 * 1024 * 1024) + (ROWS as u64 * HIDDEN as u64 * 4);
 
 /// Narrowest prompt width that takes the fully batched path: one gather, one norm launch over
 /// every row, one vendor projection.
 const WIDE_ROWS: usize = 256;
 
 /// Pool captures use the same exact four-row projection as the 128-row prompt path.
-const fn pooled(width: usize) -> bool {
+pub(super) const fn pooled(width: usize) -> bool {
     width >= 2 && width <= CB_DECODE_SLOTS
 }
 
@@ -49,7 +49,7 @@ const fn wide(width: usize) -> bool {
     width >= WIDE_ROWS && width.is_multiple_of(WIDE_ROWS)
 }
 
-fn layout_bytes(
+pub(super) fn layout_bytes(
     architecture: &str,
     width: usize,
     shape: Option<[usize; 2]>,
@@ -376,7 +376,7 @@ fn record_wide(
 
 #[cfg(test)]
 thread_local! {
-    static DISABLED: Cell<bool> = const { Cell::new(false) };
+    pub(super) static DISABLED: Cell<bool> = const { Cell::new(false) };
     static CAPTURES: Cell<usize> = const { Cell::new(0) };
 }
 #[cfg(test)]
@@ -398,15 +398,9 @@ pub fn with_row_reference<T>(run: impl FnOnce() -> T) -> T {
     value
 }
 
-#[cfg(test)]
-mod tests;
-
 /// Captured nodes per fused chunk after the batched gather: one gather, one projection,
 /// and one norm + one memcpy per lane. The IR graph node count is unchanged.
 #[cfg(test)]
 pub(super) const fn captured_nodes(width: usize) -> usize {
     2 + 2 * width
 }
-
-#[cfg(test)]
-mod pooled_tests;

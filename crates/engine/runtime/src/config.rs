@@ -223,6 +223,3 @@ impl RuntimeConfig {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod concurrency_tests;

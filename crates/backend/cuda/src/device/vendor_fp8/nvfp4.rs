@@ -732,16 +732,12 @@ pub fn with_native<T>(run: impl FnOnce() -> T) -> T {
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod rotation_tests;
-
-#[cfg(test)]
 static CONFIRMATIONS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 pub fn confirmations() -> usize {
     CONFIRMATIONS.load(Ordering::Relaxed)
 }
+
+#[cfg(test)]
+#[cfg(feature = "cuda")]
+mod tests;

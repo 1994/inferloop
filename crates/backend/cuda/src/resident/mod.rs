@@ -27,9 +27,6 @@ pub(crate) mod dflash2;
 pub(crate) mod encoder;
 pub(crate) mod encoder_graph;
 pub(crate) mod encoder_stem;
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod encoder_tests;
 mod encoder_vision;
 pub(crate) mod fp8_gemm;
 pub(crate) mod fusion_batch;
@@ -39,8 +36,6 @@ mod metadata;
 pub(crate) mod narrow_kv;
 pub(crate) mod nvfp4_gemm;
 pub(crate) mod prefill_burst;
-#[cfg(test)]
-pub(crate) mod prefill_demand_tests;
 pub(crate) mod prefill_gemm;
 mod prefill_projection;
 mod profile;
@@ -86,7 +81,7 @@ mod token_readout;
 
 #[cfg(test)]
 #[cfg(feature = "cuda")]
-pub(crate) use attention_decode::taps_tests as attention_prefill_taps;
+pub(crate) use attention_decode::tests::taps as attention_prefill_taps;
 
 #[cfg(test)]
 pub(crate) use small_gemm::{pool_f32_capture_records, with_pool_f32, with_precise_dense};
@@ -100,14 +95,7 @@ pub(crate) mod pool_gemv;
 pub(crate) use small_gemm::kernels as small_gemm_kernels;
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub(crate) mod gated_norm_discovery_tests;
-
-#[cfg(test)]
 pub(crate) use prefill_projection::{narrow_dense_captures, with_dense_reference};
-
-#[cfg(test)]
-mod pooled_verify_model_tests;
 
 mod norm_lowering;
 mod norm_maximum;
@@ -118,9 +106,6 @@ pub(crate) use norm_maximum::{
 };
 
 mod norm_fp4;
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod norm_fp4_kernel_tests;
 
 #[cfg(test)]
 pub(crate) use norm_fp4::{
@@ -130,8 +115,11 @@ pub(crate) use norm_fp4::{
 
 #[cfg(test)]
 #[cfg(feature = "cuda")]
-pub(crate) use norm_fp4_kernel_tests::kernels::norm_fp4 as norm_fp4_kernel_entry;
+pub(crate) use tests::norm_fp4_kernel::kernels::norm_fp4 as norm_fp4_kernel_entry;
 
 #[cfg(test)]
 #[cfg(feature = "cuda")]
 pub(crate) use norm_fp4::eligible_columns as norm_fp4_columns;
+
+#[cfg(test)]
+pub(crate) mod tests;

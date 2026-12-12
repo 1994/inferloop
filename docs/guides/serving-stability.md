@@ -92,7 +92,7 @@ Failed 并通知客户端）；`ttft_slo_us`/`tpot_slo_us` **只参与排序、�
 
 已有：`runtime/tests/capacity.rs`（背压重试不丢请求）、`control_path.rs`（超时隔离/
 deadline/livelock）、`frontdoor/tests/isolation.rs`（owner 阻塞下控制面存活）、
-`output.rs`（输出超时）、`http/tests.rs`（断连取消、慢消费、quarantine 健康检查）、
+`output.rs`（输出超时）、`http/tests/`（断连取消、慢消费、quarantine 健康检查）、
 `scheduler/tests/lifecycle.rs`（wait deadline）。
 
 缺口【推断】：无端到端"N 客户端打爆 → 断言 429 比例/TTFT 分布"的过载 soak；无

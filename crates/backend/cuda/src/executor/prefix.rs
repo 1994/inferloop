@@ -462,6 +462,3 @@ impl PrefixTier<Snapshot, HostSnapshot> for Restore<'_> {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;
