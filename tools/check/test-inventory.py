@@ -103,7 +103,7 @@ def role(path):
 def crates(root=REPO_ROOT):
     found = {
         path
-        for pattern in ("crates/*/*", "crates/testing/*/*")
+        for pattern in ("crates/*/*", "crates/testing/*/*", "tools/build", "tools/bench/cpu")
         for path in root.glob(pattern)
         if (path / "Cargo.toml").is_file()
     }
@@ -177,7 +177,7 @@ def scan_crate(root, dirty=frozenset()):
     ignored = {}
     gated = {}
     mounts = []
-    for directory in ("src", "tests", "benches"):
+    for directory in ("src", "tests", "benches", "examples"):
         base = root / directory
         if not base.is_dir():
             continue
@@ -301,72 +301,82 @@ def check_orphans(root=REPO_ROOT):
 
     problems = []
     for crate in crates(root):
-        src = crate / "src"
-        if src.is_dir():
-            tests_dirs = set()
-            for path in sorted(src.rglob("*.rs")):
-                rel_parts = path.relative_to(src).parts
-                name = path.name
-                in_tests = "tests" in rel_parts[:-1]
-                if in_tests:
-                    if name == "tests.rs" or name.endswith("_tests.rs"):
+        for dir_name in ("src", "examples"):
+            src = crate / dir_name
+            if src.is_dir():
+                tests_dirs = set()
+                for path in sorted(src.rglob("*.rs")):
+                    rel_parts = path.relative_to(src).parts
+                    name = path.name
+                    in_tests = "tests" in rel_parts[:-1]
+                    if in_tests:
+                        if name == "tests.rs" or name.endswith("_tests.rs"):
+                            problems.append(
+                                f"{crate.name}: {path.relative_to(crate)} uses legacy test naming "
+                                "inside `tests/`; use `mod.rs` or topic filenames"
+                            )
+                        tests_idx = rel_parts.index("tests")
+                        tests_dirs.add(src.joinpath(*rel_parts[: tests_idx + 1]))
+                    elif name == "tests.rs" or name.endswith(("_tests.rs", "_check.rs")):
                         problems.append(
-                            f"{crate.name}: {path.relative_to(crate)} uses legacy test naming "
-                            "inside `tests/`; use `mod.rs` or topic filenames"
+                            f"{crate.name}: {path.relative_to(crate)} must move into the owning "
+                            "production module's `tests/` directory (`mod.rs` / `<topic>.rs`)"
                         )
-                    tests_idx = rel_parts.index("tests")
-                    tests_dirs.add(src.joinpath(*rel_parts[: tests_idx + 1]))
-                elif name == "tests.rs" or name.endswith(("_tests.rs", "_check.rs")):
-                    problems.append(
-                        f"{crate.name}: {path.relative_to(crate)} must move into the owning "
-                        "production module's `tests/` directory (`mod.rs` / `<topic>.rs`)"
-                    )
-            for td in sorted(tests_dirs):
-                mod_rs = td / "mod.rs"
-                if not mod_rs.is_file():
-                    problems.append(f"{crate.name}: {td.relative_to(crate)} must contain `mod.rs`")
-                parent = td.parent
-                prod_siblings = [
-                    p
-                    for p in parent.iterdir()
-                    if p.is_file()
-                    and p.suffix == ".rs"
-                    and not (p.name == "tests.rs" or p.name.endswith(("_tests.rs", "_check.rs")))
-                ]
-                if parent != src and not prod_siblings:
-                    problems.append(
-                        f"{crate.name}: {td.relative_to(crate)} has no production `.rs` files in "
-                        "its parent directory; merge it into the owning module's `tests/`"
-                    )
-                if parent == src:
-                    owners = [src / "lib.rs", src / "main.rs"]
-                else:
-                    owners = [parent.parent / f"{parent.name}.rs", parent / "mod.rs"]
-                if not any(o.is_file() and mod_decl("tests").search(o.read_text()) for o in owners):
-                    problems.append(
-                        f"{crate.name}: {td.relative_to(crate)} is not declared with `mod tests;` "
-                        "by its parent module, so its cases never run"
-                    )
-                for path in sorted(td.rglob("*.rs")):
-                    if path == mod_rs:
-                        continue
-                    if path.name == "mod.rs":
-                        sub_owners = [path.parent.parent / "mod.rs"]
-                        stem = path.parent.name
+                for td in sorted(tests_dirs):
+                    mod_rs = td / "mod.rs"
+                    if not mod_rs.is_file():
+                        problems.append(
+                            f"{crate.name}: {td.relative_to(crate)} must contain `mod.rs`"
+                        )
+                    parent = td.parent
+                    prod_siblings = [
+                        p
+                        for p in parent.iterdir()
+                        if p.is_file()
+                        and p.suffix == ".rs"
+                        and not (
+                            p.name == "tests.rs" or p.name.endswith(("_tests.rs", "_check.rs"))
+                        )
+                    ]
+                    leaf_prod = parent != src and (parent.parent / f"{parent.name}.rs").is_file()
+                    if parent != src and not prod_siblings and not leaf_prod:
+                        problems.append(
+                            f"{crate.name}: {td.relative_to(crate)} has no production `.rs` "
+                            "files in its parent directory; merge it into the owning module's "
+                            "`tests/`"
+                        )
+                    if parent == src:
+                        owners = [src / "lib.rs", src / "main.rs"]
                     else:
-                        sub_owners = [
-                            path.parent / "mod.rs",
-                            path.parent.parent / f"{path.parent.name}.rs",
-                        ]
-                        stem = path.stem
+                        owners = [parent.parent / f"{parent.name}.rs", parent / "mod.rs"]
                     if not any(
-                        owner.is_file() and mod_decl(stem).search(owner.read_text())
-                        for owner in sub_owners
+                        o.is_file() and mod_decl("tests").search(o.read_text()) for o in owners
                     ):
                         problems.append(
-                            f"{crate.name}: {path.relative_to(crate)} is a submodule no module "
-                            f"mounts (`{sub_owners[0].relative_to(crate)}`), so its cases never run"
+                            f"{crate.name}: {td.relative_to(crate)} is not declared with "
+                            "`mod tests;` by its parent module, so its cases never run"
                         )
+                    for path in sorted(td.rglob("*.rs")):
+                        if path == mod_rs:
+                            continue
+                        if path.name == "mod.rs":
+                            sub_owners = [path.parent.parent / "mod.rs"]
+                            stem = path.parent.name
+                        else:
+                            sub_owners = [
+                                path.parent / "mod.rs",
+                                path.parent.parent / f"{path.parent.name}.rs",
+                            ]
+                            stem = path.stem
+                        if not any(
+                            owner.is_file() and mod_decl(stem).search(owner.read_text())
+                            for owner in sub_owners
+                        ):
+                            problems.append(
+                                f"{crate.name}: {path.relative_to(crate)} is a submodule no "
+                                f"module mounts (`{sub_owners[0].relative_to(crate)}`), so its "
+                                "cases never run"
+                            )
         for target in ("integration", "device"):
             base = crate / "tests" / target
             if not base.is_dir():
@@ -450,7 +460,7 @@ def check_ignores(root=REPO_ROOT):
     """Every `#[ignore]` attribute must declare a known `<category>: <detail>` prefix."""
     problems = []
     for crate in crates(root):
-        for directory in ("src", "tests", "benches"):
+        for directory in ("src", "tests", "benches", "examples"):
             base = crate / directory
             if not base.is_dir():
                 continue
@@ -667,7 +677,8 @@ def main():
         note = "" if delta == 0 else f"; {delta:+d} since the snapshot"
         print(
             f"{inventory['totals']['all']} test entries "
-            f"({inventory['totals']['src']} still in src){note}; ratchet holds"
+            f"({inventory['totals']['src_near']} src near-tests, "
+            f"{inventory['totals']['src_inline']} inline){note}; ratchet holds"
         )
     return 1 if problems else 0
 

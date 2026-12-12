@@ -1,13 +1,15 @@
+mod helpers;
 mod options;
 mod source;
 
 use super::{
-    MediaIngest, MediaRequest, ResolvedMedia, SourcePolicy, TempPath, image_digest, load_image,
-    load_image_with, load_video_with, parse_rate, read_url, run_bounded, source_digest,
+    MediaIngest, MediaRequest, ResolvedMedia, SourcePolicy, TempPath, read_url, run_bounded,
+    source_digest,
 };
 use crate::cpu::{CpuConfig, CpuPool, cancelled_context};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use helpers::{image_digest, load_image, load_image_with, load_video_with, parse_rate};
 use infer_ir::{EncodedImageInfo, ImageEncoding, ImageTransform, MediaPixels, Modality};
 use infer_model_input::{ImageProcessor, MediaLimits, VideoProcessor};
 use std::env::{temp_dir, var};

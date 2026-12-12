@@ -22,8 +22,6 @@ use infer_model_input::{
     ImageProcessor, MediaLimits, MultimodalAssets, PreparedPrompt, PreprocessedVideo, RawImage,
     SharedPreparedPrompt, TextAssets, prepare_image_geometry,
 };
-#[cfg(test)]
-use infer_model_input::{RawVideo, RgbImage};
 use infer_spi::ImagePreprocessing;
 use sha2::{Digest, Sha256};
 use std::env::temp_dir;
@@ -95,13 +93,6 @@ pub enum ImageDecoder {
 
 #[derive(Clone, Copy)]
 struct SourceDigest([u8; SOURCE_DIGEST_BYTES]);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameKind {
-    Image,
-    #[cfg(test)]
-    Video,
-}
 
 /// One media reference parsed from an `OpenAI` content part.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,19 +173,6 @@ impl MediaIngest {
     #[must_use]
     pub const fn limits(&self) -> MediaLimits {
         self.limits
-    }
-
-    /// Synchronous test reference path: preprocess all media and expand placeholders.
-    /// Production traffic always resolves via [`Self::resolve`] and [`Self::prepare_resolved`].
-    #[cfg(test)]
-    pub(crate) fn prepare(
-        &self,
-        assets: &TextAssets,
-        prompt: &str,
-        requests: &[MediaRequest],
-        context: &CpuContext,
-    ) -> Result<(PreparedPrompt, Vec<MediaInput>)> {
-        self.prepare_inner(assets, prompt, requests, context)
     }
 
     /// Resolve remote and video media concurrently, preserving one slot per request.
@@ -541,112 +519,6 @@ impl MediaIngest {
         }
         Ok((prepared.tokens, media))
     }
-
-    #[cfg(test)]
-    fn prepare_inner(
-        &self,
-        assets: &TextAssets,
-        prompt: &str,
-        requests: &[MediaRequest],
-        context: &CpuContext,
-    ) -> Result<(PreparedPrompt, Vec<MediaInput>)> {
-        let modality = self.validate_requests(requests)?;
-        let image_options = if modality == Modality::Image {
-            Some(
-                self.image_options
-                    .resolve(None, self.assets.image_processor())?,
-            )
-        } else {
-            None
-        };
-        let (prepared, image_sources) = match modality {
-            Modality::Image => {
-                let mut sources = Downloads(Vec::new());
-                let (images, sources) =
-                    self.load_images(requests, &mut sources, context, ImageDecoder::Cpu)?;
-                let images = images
-                    .into_iter()
-                    .map(|image| image.into_raw(context))
-                    .collect::<Result<Vec<_>>>()?;
-                let options = image_options
-                    .as_ref()
-                    .ok_or_else(|| Error::invariant("image processor options"))?;
-                (
-                    options.prepare(assets, &self.assets.imported, prompt, images)?,
-                    sources,
-                )
-            }
-            Modality::Video => {
-                let videos = requests
-                    .iter()
-                    .map(|request| load_video_with(&request.url, self.source, Some(context)))
-                    .collect::<Result<Vec<_>>>()?;
-                (
-                    self.assets.prepare_video(assets, prompt, &videos)?,
-                    Vec::new(),
-                )
-            }
-            Modality::Text | Modality::Audio | Modality::Extension(_) => {
-                return Err(Error::unsupported("unsupported media modality"));
-            }
-        };
-        tracing::debug!(target: "infer::media", prompt_tokens = prepared.tokens.len(), tokens = ?prepared.tokens,
-            spans = ?prepared.spans, grids = ?prepared.images.iter().map(|image| image.grid).collect::<Vec<_>>(),
-            "prepared HTTP media");
-        let media =
-            Self::media_inputs(&prepared, &modality, image_options.as_ref(), image_sources)?;
-        Ok((prepared, media))
-    }
-
-    #[cfg(test)]
-    fn media_inputs(
-        prepared: &PreparedPrompt,
-        modality: &Modality,
-        image_options: Option<&ResolvedOptions>,
-        image_sources: Vec<SourceDigest>,
-    ) -> Result<Vec<MediaInput>> {
-        if prepared.images.is_empty() || prepared.images.len() != prepared.spans.len() {
-            return Err(Error::invalid(
-                "prepared media is empty or has inconsistent spans",
-            ));
-        }
-        if *modality == Modality::Image && image_sources.len() != prepared.images.len() {
-            return Err(Error::invariant(
-                "image source identities do not match prepared images",
-            ));
-        }
-        let mut sources = image_sources.into_iter();
-        let mut media = Vec::with_capacity(prepared.images.len());
-        for (index, (image, span)) in prepared.images.iter().zip(&prepared.spans).enumerate() {
-            let id = u64::try_from(index)
-                .ok()
-                .and_then(|value| value.checked_add(1))
-                .ok_or_else(|| Error::invalid("media identity overflow"))?;
-            let item = MediaItem {
-                modality: modality.clone(),
-                pixels: Arc::<[f32]>::from(image.pixels.as_slice()).into(),
-                grid: image.grid,
-                span: span.clone(),
-            };
-            media.push(MediaInput {
-                id: MediaId::new(id)?,
-                modality: (*modality).clone(),
-                content_digest: if *modality == Modality::Image {
-                    let source = sources
-                        .next()
-                        .ok_or_else(|| Error::invariant("missing image source identity"))?;
-                    let options = image_options
-                        .as_ref()
-                        .ok_or_else(|| Error::invariant("image processor options"))?;
-                    image_digest_with_mode(source, &options.processor, options.resize)?
-                } else {
-                    digest(&image.pixels, image.grid)
-                },
-                item: Some(item),
-            });
-        }
-        Ok(media)
-    }
 }
 
 fn source_digest(bytes: &[u8], context: Option<&CpuContext>) -> Result<SourceDigest> {
@@ -661,11 +533,6 @@ fn source_digest(bytes: &[u8], context: Option<&CpuContext>) -> Result<SourceDig
         digest.update(chunk);
     }
     Ok(SourceDigest(digest.finalize().into()))
-}
-
-#[cfg(test)]
-fn image_digest(source: SourceDigest, processor: &ImageProcessor) -> Result<String> {
-    image_digest_with_mode(source, processor, ResizeMode::Smart)
 }
 
 fn image_digest_with_mode(
@@ -737,23 +604,6 @@ fn digest(pixels: &[f32], grid: (usize, usize, usize)) -> String {
 }
 
 /// Decode one image URL/data URI into RGB8.
-/// # Errors
-/// Rejects unsupported schemes, malformed bytes, overflowing dimensions and decode failures.
-#[cfg(test)]
-pub fn load_image(url: &str) -> Result<RawImage> {
-    load_image_with(url, SourcePolicy::Public, None).map(|(image, _)| image)
-}
-
-#[cfg(test)]
-fn load_image_with(
-    url: &str,
-    source: SourcePolicy,
-    context: Option<&CpuContext>,
-) -> Result<(RawImage, SourceDigest)> {
-    let bytes = read_url(url, None, source, context)?;
-    load_image_bytes(&bytes, context)
-}
-
 fn load_image_bytes(
     bytes: &[u8],
     context: Option<&CpuContext>,
@@ -770,56 +620,12 @@ fn load_image_bytes(
     // Try the existing external decoder for formats unavailable to the in-process decoder.
     let temp = materialize(bytes, "image")?;
     let probe = probe(&temp.path, context)?;
-    let raw = decode_frames(
-        &temp.path,
-        probe.width,
-        probe.height,
-        1,
-        context,
-        FrameKind::Image,
-    )?;
+    let raw = decode_frames(&temp.path, probe.width, probe.height, Some(1), context)?;
     let frame = raw
         .into_iter()
         .next()
         .ok_or_else(|| Error::invalid("image decoder produced no frame"))?;
     Ok((rgb_image(probe.width, probe.height, frame)?, identity))
-}
-
-/// Decode one video URL/data URI into source-rate RGB frames (test reference only; production
-/// video traffic streams through `infer-media-input` via [`MediaIngest::resolve`]).
-#[cfg(test)]
-fn load_video_with(
-    url: &str,
-    source: SourcePolicy,
-    context: Option<&CpuContext>,
-) -> Result<RawVideo> {
-    let bytes = read_url(url, None, source, context)?;
-    load_video_bytes(&bytes, context)
-}
-
-#[cfg(test)]
-fn load_video_bytes(bytes: &[u8], context: Option<&CpuContext>) -> Result<RawVideo> {
-    let temp = materialize(bytes, "video")?;
-    let probe = probe(&temp.path, context)?;
-    let frames = decode_frames(
-        &temp.path,
-        probe.width,
-        probe.height,
-        0,
-        context,
-        FrameKind::Video,
-    )?;
-    if frames.is_empty() {
-        return Err(Error::invalid("video decoder produced no frames"));
-    }
-    let frames = frames
-        .into_iter()
-        .map(|pixels| rgb_frame(probe.width, probe.height, pixels))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(RawVideo {
-        fps: probe.fps,
-        frames,
-    })
 }
 
 fn check_image_dimensions(width: u32, height: u32) -> Result<()> {
@@ -854,16 +660,6 @@ fn rgb_image(width: u32, height: u32, pixels: Vec<u8>) -> Result<RawImage> {
         height,
         width,
         pixels,
-    })
-}
-
-#[cfg(test)]
-fn rgb_frame(width: u32, height: u32, pixels: Vec<u8>) -> Result<RgbImage> {
-    let raw = rgb_image(width, height, pixels)?;
-    Ok(RgbImage {
-        height: raw.height,
-        width: raw.width,
-        pixels: raw.pixels,
     })
 }
 
@@ -1097,8 +893,6 @@ fn materialize(bytes: &[u8], kind: &str) -> Result<TempPath> {
 struct Probe {
     width: u32,
     height: u32,
-    #[cfg(test)]
-    fps: f64,
 }
 
 fn probe(path: &Path, context: Option<&CpuContext>) -> Result<Probe> {
@@ -1144,40 +938,7 @@ fn probe(path: &Path, context: Option<&CpuContext>) -> Result<Probe> {
     let width = u32::try_from(number("width")?).map_err(|_| Error::invalid("media width"))?;
     let height = u32::try_from(number("height")?).map_err(|_| Error::invalid("media height"))?;
     check_image_dimensions(width, height)?;
-    #[cfg(test)]
-    let fps = parse_rate(
-        stream
-            .get("avg_frame_rate")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("30/1"),
-    )?;
-    Ok(Probe {
-        width,
-        height,
-        #[cfg(test)]
-        fps,
-    })
-}
-
-#[cfg(test)]
-fn parse_rate(rate: &str) -> Result<f64> {
-    let (num, den) = rate.split_once('/').unwrap_or((rate, "1"));
-    let num: f64 = num
-        .parse()
-        .map_err(|_| Error::invalid("media frame rate"))?;
-    let den: f64 = den
-        .parse()
-        .map_err(|_| Error::invalid("media frame rate"))?;
-    if !num.is_finite() || !den.is_finite() || num <= 0.0 || den <= 0.0 {
-        return Err(Error::invalid("media frame rate must be positive"));
-    }
-    let fps = num / den;
-    if !fps.is_finite() || fps <= 0.0 {
-        return Err(Error::invalid(
-            "media frame rate is outside the supported range",
-        ));
-    }
-    Ok(fps)
+    Ok(Probe { width, height })
 }
 
 /// Decode RGB24 through ffmpeg for the synchronous compatibility path.
@@ -1185,9 +946,8 @@ fn decode_frames(
     path: &Path,
     width: u32,
     height: u32,
-    frames: usize,
+    frames: Option<usize>,
     context: Option<&CpuContext>,
-    kind: FrameKind,
 ) -> Result<Vec<Vec<u8>>> {
     let frame_bytes = usize::try_from(width)
         .ok()
@@ -1200,12 +960,11 @@ fn decode_frames(
             "decoded media exceeds the bounded limit",
         ));
     }
-    let total_bytes = if kind == FrameKind::Image {
-        frame_bytes
-            .checked_mul(frames)
-            .ok_or_else(|| Error::invalid("decoded media size overflow"))?
-    } else {
-        usize::MAX
+    let total_bytes = match frames {
+        Some(limit) => frame_bytes
+            .checked_mul(limit)
+            .ok_or_else(|| Error::invalid("decoded media size overflow"))?,
+        None => usize::MAX,
     };
     let mut command = Command::new("ffmpeg");
     command.args([
@@ -1220,15 +979,15 @@ fn decode_frames(
         "-fps_mode",
         "passthrough",
     ]);
-    if kind == FrameKind::Image {
-        command.args(["-frames:v", &frames.saturating_add(1).to_string()]);
+    if let Some(limit) = frames {
+        command.args(["-frames:v", &limit.saturating_add(1).to_string()]);
     }
     command.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
     let output = run_process(
         &mut command,
         total_bytes,
         SUBPROCESS_STREAM_BYTES,
-        (kind == FrameKind::Image).then_some(Duration::from_secs(DECODE_TIMEOUT_SECONDS)),
+        frames.map(|_| Duration::from_secs(DECODE_TIMEOUT_SECONDS)),
         context,
     )?;
     if !output.status.success() {
@@ -1241,7 +1000,9 @@ fn decode_frames(
         return Err(Error::invalid("decoded media byte count is inconsistent"));
     }
     let count = output.stdout.len() / frame_bytes;
-    if kind == FrameKind::Image && count > frames {
+    if let Some(limit) = frames
+        && count > limit
+    {
         return Err(Error::new(
             ErrorCode::Capacity,
             "video exceeds the bounded decoder frame limit",
@@ -1269,12 +1030,6 @@ struct TempPath {
     path: PathBuf,
 }
 impl TempPath {
-    #[cfg(test)]
-    fn create_at(path: PathBuf) -> Result<(Self, File)> {
-        let file = create_exclusive(&path)?;
-        Ok((Self { path }, file))
-    }
-
     fn create(kind: &str, extension: &str) -> Result<(Self, File)> {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()

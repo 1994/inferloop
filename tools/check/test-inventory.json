@@ -12,6 +12,12 @@
       "src_near": 17,
       "tests": 0
     },
+    "build": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 17,
+      "tests": 0
+    },
     "cli": {
       "benches": 0,
       "src_inline": 0,
@@ -33,7 +39,7 @@
     "cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 599,
+      "src_near": 602,
       "tests": 0
     },
     "cuda-kernels": {
@@ -243,17 +249,27 @@
   },
   "path_mounts": [
     {
+      "crate": "cuda",
+      "file": "examples/cuda-provider-check.rs",
+      "mount": "provider_check/mod.rs"
+    },
+    {
+      "crate": "cuda",
+      "file": "examples/cuda-resident-check.rs",
+      "mount": "resident_checks/mod.rs"
+    },
+    {
       "crate": "cli",
       "file": "src/backend/mod.rs",
       "mount": "cuda_unavailable.rs"
     }
   ],
   "totals": {
-    "all": 1791,
+    "all": 1811,
     "benches": 0,
-    "src": 1297,
+    "src": 1317,
     "src_inline": 0,
-    "src_near": 1297,
+    "src_near": 1317,
     "tests": 494
   }
 }
