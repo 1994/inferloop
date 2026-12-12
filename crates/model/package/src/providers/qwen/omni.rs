@@ -7,16 +7,21 @@
 //! unprefixed tensors. The configuration's `model_type` tells the two apart before any tensor
 //! is read, so the import fixes the vision prefix and the head name from it.
 use self::audio::AudioConfig;
+use self::pipeline::{
+    CODE2WAV_DIR, CODE2WAV_STAGE, Code2WavConfig, PipelineLayout, TALKER_DIR, TALKER_STAGE,
+    THINKER_STAGE, TalkerConfig, build_omni_pipeline,
+};
 use super::{
     Backbone, Family, QuantizationConfig, TextConfig, VisionConfig, generation, import_backbone,
     modality_placeholders, weight_format,
 };
 use crate::providers::family::ModelFamily;
 use infer_core::{Error, ModelId, ProviderId, Result};
-use infer_ir::{Modality, ModelIr};
+use infer_ir::{DataflowGraph, Modality, ModelIr, Stage};
 use infer_model_recipes::decoder::lower;
 use infer_spi::{GenerationPolicy, ImportedModel, ModelProvider, ProviderMetadata, SPI_VERSION};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 const PROVIDER: ProviderId = ProviderId::from_nonzero(match NonZeroU64::new(5) {
@@ -30,6 +35,7 @@ const COMBINED: &str = "qwen3_omni_moe";
 const THINKER: &str = "qwen3_omni_moe_thinker";
 
 mod audio;
+mod pipeline;
 
 /// Audio tower prefix in the combined package.
 const COMBINED_AUDIO_PREFIX: &str = "thinker.audio_tower.";
@@ -67,6 +73,12 @@ struct Header {
 #[derive(Deserialize)]
 struct Combined {
     thinker_config: Thinker,
+    #[serde(default)]
+    enable_audio_output: Option<bool>,
+    #[serde(default)]
+    talker_config: Option<TalkerConfig>,
+    #[serde(default)]
+    code2wav_config: Option<Code2WavConfig>,
 }
 
 #[derive(Deserialize)]
@@ -94,57 +106,94 @@ impl QwenOmniProvider {
     pub fn import_manifest(&self, id: ModelId, bytes: &[u8]) -> Result<ImportedModel> {
         let header: Header =
             serde_json::from_slice(bytes).map_err(|e| Error::invalid(e.to_string()))?;
-        let (thinker, vision_prefix, audio_prefix) = match header.model_type.as_str() {
+        let (thinker, audio_stages, vision_prefix, audio_prefix) = match header.model_type.as_str()
+        {
             COMBINED => {
                 let combined: Combined =
                     serde_json::from_slice(bytes).map_err(|e| Error::invalid(e.to_string()))?;
                 (
                     combined.thinker_config,
+                    Some((
+                        combined.enable_audio_output,
+                        combined.talker_config,
+                        combined.code2wav_config,
+                    )),
                     COMBINED_VISION_PREFIX,
                     COMBINED_AUDIO_PREFIX,
                 )
             }
             THINKER => (
                 serde_json::from_slice(bytes).map_err(|e| Error::invalid(e.to_string()))?,
+                None,
                 THINKER_VISION_PREFIX,
                 THINKER_AUDIO_PREFIX,
             ),
             other => return Err(Error::unsupported(format!("model type {other}"))),
         };
-        let Thinker {
-            text_config,
-            vision_config,
-            audio_config,
-            quantization_config,
-            rest,
-        } = thinker;
-        // Audio is declared only with its tower: without one an audio request fails at admission
-        // as an unsupported modality instead of reaching the thinker as text.
-        let tower = audio_config
-            .map(|audio| audio.tower(audio_prefix))
-            .transpose()?;
-        let placeholders = modality_placeholders(&rest)
-            .into_iter()
-            .filter_map(|mut plan| {
-                if plan.modality == Modality::Audio {
-                    plan.tower = Some(tower.clone()?);
+        let mut imported = import_thinker(id, &header, thinker, vision_prefix, audio_prefix)?;
+        if let Some((enable_audio_output, talker_cfg, code2wav_cfg)) = audio_stages
+            && enable_audio_output != Some(false)
+        {
+            imported.pipeline = match (enable_audio_output, talker_cfg, code2wav_cfg) {
+                (_, Some(talker), Some(code2wav)) => Some(build_omni_pipeline(
+                    id,
+                    imported.model.clone(),
+                    talker,
+                    &code2wav,
+                    PipelineLayout::Combined,
+                )?),
+                (Some(true), _, _) | (_, Some(_), None) | (_, None, Some(_)) => {
+                    return Err(Error::invalid(
+                        "omni audio output requires both talker_config and code2wav_config",
+                    ));
                 }
-                Some(plan)
-            })
-            .collect();
-        import_backbone(
-            id,
-            Backbone {
-                architectures: header.architectures.as_deref().unwrap_or(&[]),
-                family: Family::DECODER,
-                text: text_config,
-                vision: vision_config,
-                vision_prefix,
-                placeholders,
-                format: weight_format(quantization_config.as_ref()),
-            },
-        )
+                (Some(false) | None, None, None) => None,
+            };
+        }
+        Ok(imported)
     }
+}
+
+fn import_thinker(
+    id: ModelId,
+    header: &Header,
+    thinker: Thinker,
+    vision_prefix: &'static str,
+    audio_prefix: &str,
+) -> Result<ImportedModel> {
+    let Thinker {
+        text_config,
+        vision_config,
+        audio_config,
+        quantization_config,
+        rest,
+    } = thinker;
+    // Audio is declared only with its tower: without one an audio request fails at admission
+    // as an unsupported modality instead of reaching the thinker as text.
+    let tower = audio_config
+        .map(|audio| audio.tower(audio_prefix))
+        .transpose()?;
+    let placeholders = modality_placeholders(&rest)
+        .into_iter()
+        .filter_map(|mut plan| {
+            if plan.modality == Modality::Audio {
+                plan.tower = Some(tower.clone()?);
+            }
+            Some(plan)
+        })
+        .collect();
+    import_backbone(
+        id,
+        Backbone {
+            architectures: header.architectures.as_deref().unwrap_or(&[]),
+            family: Family::DECODER,
+            text: text_config,
+            vision: vision_config,
+            vision_prefix,
+            placeholders,
+            format: weight_format(quantization_config.as_ref()),
+        },
+    )
 }
 
 impl ModelProvider for QwenOmniProvider {
@@ -169,8 +218,59 @@ impl ModelProvider for QwenOmniProvider {
     fn import(&self, id: ModelId, config: &[u8]) -> Result<ImportedModel> {
         self.import_manifest(id, config)
     }
-    fn graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
+    fn import_components(
+        &self,
+        id: ModelId,
+        config: &[u8],
+        components: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<ImportedModel> {
+        let mut imported = self.import_manifest(id, config)?;
+        if imported.pipeline.is_some() {
+            return Ok(imported);
+        }
+        match (components.get(TALKER_DIR), components.get(CODE2WAV_DIR)) {
+            (Some(talker_bytes), Some(code2wav_bytes)) => {
+                let talker: TalkerConfig = serde_json::from_slice(talker_bytes)
+                    .map_err(|e| Error::invalid(e.to_string()))?;
+                let code2wav: Code2WavConfig = serde_json::from_slice(code2wav_bytes)
+                    .map_err(|e| Error::invalid(e.to_string()))?;
+                imported.pipeline = Some(build_omni_pipeline(
+                    id,
+                    imported.model.clone(),
+                    talker,
+                    &code2wav,
+                    PipelineLayout::SplitDirectory,
+                )?);
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(Error::invalid(
+                    "incomplete omni component package: both talker and code2wav are required",
+                ));
+            }
+            (None, None) => {}
+        }
+        Ok(imported)
+    }
+    fn graph(&self, model: &ModelIr) -> Result<DataflowGraph> {
         lower(model)
+    }
+    fn stage_graph(&self, stage: &Stage) -> Result<DataflowGraph> {
+        if stage.id == THINKER_STAGE {
+            self.graph(&stage.model)
+        } else if stage.id == TALKER_STAGE {
+            Err(Error::unsupported(
+                "Qwen3-Omni talker stage recipe is not yet implemented",
+            ))
+        } else if stage.id == CODE2WAV_STAGE {
+            Err(Error::unsupported(
+                "Qwen3-Omni code2wav stage recipe is not yet implemented",
+            ))
+        } else {
+            Err(Error::invalid(format!(
+                "unknown Qwen3-Omni pipeline stage {}",
+                stage.id
+            )))
+        }
     }
     fn weight_prefixes(&self) -> &'static [&'static str] {
         &[COMBINED_BACKBONE_PREFIX, "model."]

@@ -6,6 +6,7 @@ mod hardware;
 mod media_identity;
 mod media_plan;
 mod operators;
+mod pipeline;
 mod position;
 mod tokens;
 mod topology;

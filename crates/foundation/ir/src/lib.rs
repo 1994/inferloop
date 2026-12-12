@@ -8,6 +8,7 @@ mod hardware;
 mod image;
 mod model;
 mod multimodal;
+mod pipeline;
 mod ple;
 mod precision;
 mod request;
@@ -56,6 +57,7 @@ pub use model::{
 pub use multimodal::{
     MediaInput, MediaItem, MediaNode, MediaPixels, MediaPlan, MediaStage, Modality, MultimodalGraph,
 };
+pub use pipeline::{Link, Pipeline, Stage, StageKind, Tap};
 pub use ple::{MAX_PLE_NGRAM, PleNgram};
 pub use precision::{DType, PrecisionPlan, ScaleGranularity, ScaleSpec, TensorLayout};
 pub use request::{CanonicalRequest, FinishedState, Qos, RequestInput, Sampling};

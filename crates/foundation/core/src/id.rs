@@ -58,7 +58,8 @@ ids!(
     SnapshotId,
     ExperimentId,
     ProviderId,
-    TensorId
+    TensorId,
+    StageId
 );
 
 /// Assign an ephemeral process-wide owner namespace; never reuse it after pool teardown.
