@@ -752,9 +752,11 @@ impl QuantizedPackage {
             return Err(Error::invalid("gathered weight descriptor changed"));
         }
         if bytes > budget {
-            return Err(Error::new(
-                ErrorCode::Capacity,
-                "gathered weight exceeds staging budget",
+            return Err(over_staging_budget(
+                "gathered weight",
+                &source.name,
+                bytes,
+                budget,
             ));
         }
         let element =
@@ -783,9 +785,11 @@ impl QuantizedPackage {
                 .get(&source.name)
                 .ok_or_else(|| Error::invalid("unknown decoded tensor"))?;
             if bytes.len() as u64 > budget {
-                return Err(Error::new(
-                    ErrorCode::Capacity,
-                    "decoded tensor exceeds staging budget",
+                return Err(over_staging_budget(
+                    "decoded tensor",
+                    &source.name,
+                    bytes.len() as u64,
+                    budget,
                 ));
             }
             return Ok(bytes);
@@ -796,9 +800,11 @@ impl QuantizedPackage {
                 .get(&source.name)
                 .ok_or_else(|| Error::unsupported("GGUF dense tensor is not cached"))?;
             if bytes.len() as u64 > budget {
-                return Err(Error::new(
-                    ErrorCode::Capacity,
-                    "GGUF tensor exceeds staging budget",
+                return Err(over_staging_budget(
+                    "GGUF tensor",
+                    &source.name,
+                    bytes.len() as u64,
+                    budget,
                 ));
             }
             return Ok(bytes);
@@ -838,9 +844,11 @@ impl QuantizedPackage {
                 return Err(Error::invalid("weight view descriptor changed"));
             }
             if bytes > budget {
-                return Err(Error::new(
-                    ErrorCode::Capacity,
-                    "weight view exceeds staging budget",
+                return Err(over_staging_budget(
+                    "weight view",
+                    &source.name,
+                    bytes,
+                    budget,
                 ));
             }
             let start = usize::try_from(start).map_err(|e| Error::invalid(e.to_string()))?;
@@ -1778,6 +1786,14 @@ fn declared_kv_dtype(scheme: &serde_json::Value) -> Result<Option<TensorDtype>> 
             "unsupported checkpoint KV quantization scheme",
         ))
     }
+}
+
+/// A host read larger than its caller's staging budget, naming the tensor and both sizes.
+fn over_staging_budget(kind: &str, name: &str, bytes: u64, budget: u64) -> Error {
+    Error::new(
+        ErrorCode::Capacity,
+        format!("{kind} {name} ({bytes} bytes) exceeds the {budget}-byte staging budget"),
+    )
 }
 
 #[cfg(test)]

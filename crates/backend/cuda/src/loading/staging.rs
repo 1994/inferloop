@@ -183,19 +183,24 @@ pub(super) fn drain_on_err<T>(device: &CudaDevice, result: Result<T>) -> Result<
 }
 
 /// Borrow contiguous safetensors bytes without copying, or materialize gathered/GGUF views.
+///
+/// `host_budget` bounds only the host copy a gathered or GGUF view needs. A contiguous tensor is
+/// borrowed from the file mapping and stages nothing on the host whatever its size; its device
+/// allocation is quoted by the load budget, not here.
 /// # Errors
-/// Propagates storage bounds, format, or I/O errors from `package`.
+/// Propagates storage bounds, format, or I/O errors from `package`, and rejects a host copy
+/// larger than `host_budget`.
 pub(super) fn visit_source_bytes<R>(
     package: &mut QuantizedPackage,
     source: &WeightSource,
-    budget: u64,
+    host_budget: u64,
     visit: impl FnOnce(&[u8]) -> Result<R>,
 ) -> Result<R> {
     if source.shard != "gguf" && !source.view.as_ref().is_some_and(WeightView::gathered) {
-        let bytes = package.read_view(source, budget)?;
+        let bytes = package.read_view(source, u64::MAX)?;
         visit(bytes)
     } else {
-        let bytes = package.read(source, budget)?;
+        let bytes = package.read(source, host_budget)?;
         visit(&bytes)
     }
 }

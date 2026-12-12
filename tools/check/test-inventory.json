@@ -33,7 +33,7 @@
     "cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 596,
+      "src_near": 598,
       "tests": 0
     },
     "cuda-kernels": {
@@ -107,6 +107,12 @@
       "src_inline": 0,
       "src_near": 3,
       "tests": 0
+    },
+    "realtime": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 0,
+      "tests": 12
     },
     "recipes": {
       "benches": 0,
@@ -237,11 +243,11 @@
     }
   ],
   "totals": {
-    "all": 1753,
+    "all": 1767,
     "benches": 0,
-    "src": 1277,
+    "src": 1279,
     "src_inline": 0,
-    "src_near": 1277,
-    "tests": 476
+    "src_near": 1279,
+    "tests": 488
   }
 }
