@@ -646,6 +646,7 @@ fn make_candidate(
             Arc::new(Prepared {
                 descriptors: d,
                 algo: r.algo,
+                workspace: 0,
             })
         }))
 }
