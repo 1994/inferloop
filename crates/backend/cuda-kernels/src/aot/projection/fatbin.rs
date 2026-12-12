@@ -12,12 +12,12 @@ use crate::contract::grouped_int::{
     CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight,
 };
 use crate::contract::kernels::{
-    DenseSegment, LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers, Projection,
-    SegmentInput, WeightRef,
+    DenseSegment, LMHEAD_MAX_BATCH_ROWS, LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers,
+    Projection, SegmentInput, SegmentWeight, WeightRef,
 };
 use crate::contract::plan::{
-    DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, Fp4QuantPlan, Fp4ScalePlan,
-    Fp8QuantKind, Fp8QuantPlan, GemmPlan, LastRowsKind, LastRowsPlan, LinearRowsPlan,
+    DenseKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, Fp4QuantPlan,
+    Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan, GemmPlan, LastRowsKind, LastRowsPlan, LinearRowsPlan,
     NARROW_GRANULE, PoolGemvPlan, PromptPlan, RowsPlan, SplitGemmPlan, THREE_ROWS,
 };
 use crate::contract::recording::Recording;
@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 26] = [
+const ENTRIES: [&str; 28] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -48,6 +48,8 @@ const ENTRIES: [&str; 26] = [
     "proj_quantize_fp8_row",
     "proj_quantize_fp8_block",
     "proj_dense_bf16",
+    "proj_dense_bf16_mma",
+    "proj_dense_bf16_mma_narrow",
     "proj_dense_f32",
     "proj_dense_f16",
     "proj_fp8_w8a32",
@@ -79,6 +81,13 @@ const MAX_GROUPED_DOT_ROWS: usize = 8;
 const VECTOR_BYTES: u64 = 16;
 const ROTARY_AXES: usize = 3;
 const METADATA_FIELDS: usize = 4;
+const BF16_VECTOR: usize = 8;
+const MMA_THREADS: u32 = 128;
+const MMA_BM: usize = 32;
+const MMA_BN: usize = 64;
+const MMA_NARROW_TILE: usize = 16;
+const MMA_NARROW_MAX_OUTPUTS: usize = 32;
+const MMA_ROW_THRESHOLD: usize = LMHEAD_MAX_BATCH_ROWS + 1;
 
 fn proj_function(ordinal: usize, name: &'static str) -> Result<Arc<Function>> {
     static LOADED: ModuleCache = OnceLock::new();
@@ -136,6 +145,7 @@ fn launch_dense_bf16_matrix(
     ordinal: usize,
     recording: &Recording<'_>,
     (rows, outputs, columns): (usize, usize, usize),
+    use_mma: bool,
     out: Buffer<'_, f32>,
     x: Buffer<'_, f32>,
     w: Buffer<'_, Bf16>,
@@ -148,14 +158,50 @@ fn launch_dense_bf16_matrix(
             "dense projection dimensions must be non-zero",
         ));
     }
+    if rows == 1 && columns.is_multiple_of(BF16_VECTOR) {
+        let segment = [DenseSegment {
+            out,
+            weight: SegmentWeight::Bf16(w),
+        }];
+        if dense_gemv::project(ordinal, recording, SegmentInput::raw(x), &segment)? {
+            return Ok(());
+        }
+    }
+    if use_mma && (2..=LMHEAD_MAX_BATCH_ROWS).contains(&rows) && columns.is_multiple_of(BF16_VECTOR)
+    {
+        let segment = [DenseSegment {
+            out,
+            weight: SegmentWeight::Bf16(w),
+        }];
+        if dense_gemv::project_rows(ordinal, recording, rows, x, &segment, None)? {
+            return Ok(());
+        }
+    }
     recording.retain(out);
     recording.retain(x);
     recording.retain(w);
-    let (grid, threads) = gemm_grid(rows, outputs)?;
+    let (entry, grid, threads) = if use_mma && rows >= MMA_ROW_THRESHOLD {
+        if outputs <= MMA_NARROW_MAX_OUTPUTS {
+            let gx = u32_of(outputs.div_ceil(MMA_NARROW_TILE))?;
+            let gy = u32_of(rows.div_ceil(MMA_NARROW_TILE))?;
+            (
+                "proj_dense_bf16_mma_narrow",
+                (gx, gy, 1),
+                (MMA_THREADS, 1, 1),
+            )
+        } else {
+            let gx = u32_of(outputs.div_ceil(MMA_BN))?;
+            let gy = u32_of(rows.div_ceil(MMA_BM))?;
+            ("proj_dense_bf16_mma", (gx, gy, 1), (MMA_THREADS, 1, 1))
+        }
+    } else {
+        let (grid, threads) = gemm_grid(rows, outputs)?;
+        ("proj_dense_bf16", grid, threads)
+    };
     launch_record(
         ordinal,
         recording,
-        "proj_dense_bf16",
+        entry,
         grid,
         threads,
         vec![
@@ -382,6 +428,7 @@ impl Projection for FatbinProjection {
                 self.ordinal,
                 recording,
                 (rows, outputs, columns),
+                true,
                 out,
                 x,
                 w,
@@ -449,9 +496,15 @@ impl Projection for FatbinProjection {
         let columns = plan.columns;
         let outputs = out.len();
         match weight {
-            WeightRef::Dense(w) => {
-                launch_dense_bf16_matrix(self.ordinal, recording, (1, outputs, columns), out, x, w)
-            }
+            WeightRef::Dense(w) => launch_dense_bf16_matrix(
+                self.ordinal,
+                recording,
+                (1, outputs, columns),
+                false,
+                out,
+                x,
+                w,
+            ),
             WeightRef::Fp8 { weight, scales } => launch_fp8_w8a32(
                 self.ordinal,
                 recording,
@@ -813,10 +866,12 @@ impl Projection for FatbinProjection {
         x: Buffer<'_, f32>,
         w: Buffer<'_, Bf16>,
     ) -> Result<()> {
+        let use_mma = !matches!(plan.kernel, DenseKernel::Compensated);
         launch_dense_bf16_matrix(
             self.ordinal,
             recording,
             (plan.rows, plan.outputs, plan.columns),
+            use_mma,
             out,
             x,
             w,
@@ -930,6 +985,7 @@ impl Projection for FatbinProjection {
             self.ordinal,
             recording,
             (plan.rows, outputs, plan.columns),
+            true,
             out,
             x,
             w,
@@ -948,6 +1004,7 @@ impl Projection for FatbinProjection {
             self.ordinal,
             recording,
             (plan.rows, plan.outputs, plan.columns),
+            true,
             outs.0,
             x,
             weights.0,
@@ -956,6 +1013,7 @@ impl Projection for FatbinProjection {
             self.ordinal,
             recording,
             (plan.rows, plan.outputs, plan.columns),
+            true,
             outs.1,
             x,
             weights.1,
@@ -1442,6 +1500,7 @@ impl Projection for FatbinProjection {
             self.ordinal,
             recording,
             (plan.rows, plan.outputs, plan.columns),
+            true,
             out,
             x,
             w,

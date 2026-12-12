@@ -3,10 +3,11 @@
     unsafe_code,
     reason = "D2H copies between ranges checked here, into pinned memory locked until the stream has passed them"
 )]
-use super::{Allocation, DType, Device, DeviceCopy, Graph, PinnedHostBuffer};
+use super::{Allocation, DType, Device, DeviceCopy, Graph, PinnedHostBuffer, driver};
 use infer_core::{Error, Result};
+use std::any::Any;
 use std::future::Future;
-use std::mem::size_of;
+use std::mem::{replace, size_of};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -47,42 +48,45 @@ impl<T: DType + DeviceCopy> Readback<T> {
 
 /// One readback with its element type erased, so copies of several types run in one batch.
 trait Copyback: Send {
-    /// Copy on `device` and wait, while the destination is locked.
-    fn run(&self, device: &Device) -> Result<()>;
+    /// Validate `self`, enqueue the copy on `device` without waiting, and return handles that
+    /// keep both source and destination allocations live until the copy completes.
+    fn enqueue(&self, device: &Device) -> Result<Box<dyn Any + Send>>;
 }
 
 impl<T: DType + DeviceCopy> Copyback for Readback<T> {
-    fn run(&self, device: &Device) -> Result<()> {
+    fn enqueue(&self, device: &Device) -> Result<Box<dyn Any + Send>> {
         let len = self.range.len();
-        let mut destination = self
-            .destination
-            .lock()
-            .map_err(|_| Error::invariant("pinned readback destination poisoned"))?;
-        if self
-            .at
-            .checked_add(len)
-            .is_none_or(|end| end > destination.len())
-        {
-            return Err(Error::invalid("pinned copy size mismatch"));
-        }
-        if len == 0 {
-            return Ok(());
-        }
         let bytes = len
             .checked_mul(size_of::<T>())
             .ok_or_else(|| Error::invalid("pinned copy size overflow"))?;
         let source = self.source.slice(self.range.clone())?;
-        // SAFETY: `new` bounds the source range by the allocation and the check above bounds the
-        // destination range by the pinned buffer. Both stay alive and the destination stays locked
-        // until the stream has passed the copy below.
-        unsafe {
-            device.driver.enqueue_read(
-                destination.as_mut_ptr().wrapping_add(self.at).cast(),
-                source.address(),
-                bytes,
-            )
-        }?;
-        device.synchronize()
+        {
+            let mut destination = self
+                .destination
+                .lock()
+                .map_err(|_| Error::invariant("pinned readback destination poisoned"))?;
+            if self
+                .at
+                .checked_add(len)
+                .is_none_or(|end| end > destination.len())
+            {
+                return Err(Error::invalid("pinned copy size mismatch"));
+            }
+            if len > 0 {
+                // SAFETY: `new` bounds the source range by the allocation and the check above
+                // bounds the destination range by the pinned buffer. `source` and `destination`
+                // are retained inside `Flight` until the completion event finishes or `Drop`
+                // synchronizes the stream.
+                unsafe {
+                    device.driver.enqueue_read(
+                        destination.as_mut_ptr().wrapping_add(self.at).cast(),
+                        source.address(),
+                        bytes,
+                    )
+                }?;
+            }
+        }
+        Ok(Box::new((source, Arc::clone(&self.destination))))
     }
 }
 
@@ -100,23 +104,68 @@ impl Copies {
         self.0.push(Box::new(copy));
     }
 
-    fn run(&self, device: &Device) -> Result<()> {
-        self.0.iter().try_for_each(|copy| copy.run(device))
+    fn enqueue_all(&self, device: &Device, retained: &mut Vec<Box<dyn Any + Send>>) -> Result<()> {
+        retained.reserve(self.0.len());
+        for copy in &self.0 {
+            retained.push(copy.enqueue(device)?);
+        }
+        Ok(())
     }
 }
 
-/// Work submitted by [`Device::read_back`] or a replay variant. The first poll runs it and waits
-/// for the device, so the future is ready from then on.
-pub struct Flight(Option<Box<dyn FnOnce() -> Result<()> + Send>>);
+enum State {
+    Pending {
+        device: Device,
+        graphs: Vec<Arc<driver::Graph>>,
+        copies: Vec<Copies>,
+    },
+    Done,
+}
+
+/// Work submitted by [`Device::read_back`] or a replay variant.
+///
+/// The first poll launches any captured graphs, enqueues all async D2H copies together, and
+/// performs one stream synchronization so every destination slice is readable once `Ready`
+/// returns.
+pub struct Flight {
+    state: State,
+}
+
+impl Flight {
+    fn launch_and_sync(
+        device: &Device,
+        graphs: &[Arc<driver::Graph>],
+        copies: Vec<Copies>,
+    ) -> Result<()> {
+        let mut retained = Vec::new();
+        let queue_result = (|| {
+            for graph in graphs {
+                graph.launch()?;
+            }
+            for batch in copies {
+                batch.enqueue_all(device, &mut retained)?;
+            }
+            Ok(())
+        })();
+        let sync_result = device.driver.synchronize();
+        drop(retained);
+        queue_result?;
+        sync_result
+    }
+}
 
 impl Future for Flight {
     type Output = Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Result<()>> {
-        Poll::Ready(self.0.take().map_or_else(
-            || Err(Error::invariant("readback polled after completion")),
-            |work| work(),
-        ))
+        match replace(&mut self.state, State::Done) {
+            State::Pending {
+                device,
+                graphs,
+                copies,
+            } => Poll::Ready(Self::launch_and_sync(&device, &graphs, copies)),
+            State::Done => Poll::Ready(Err(Error::invariant("readback polled after completion"))),
+        }
     }
 }
 
@@ -124,18 +173,25 @@ impl Device {
     /// Copy `copies` back once the work already on this stream is done.
     #[must_use]
     pub fn read_back(&self, copies: Copies) -> Flight {
-        let device = self.clone();
-        Flight(Some(Box::new(move || copies.run(&device))))
+        Flight {
+            state: State::Pending {
+                device: self.clone(),
+                graphs: Vec::new(),
+                copies: vec![copies],
+            },
+        }
     }
 
     /// Replay `graph`, then copy `copies` back, in one submission.
     #[must_use]
     pub fn replay_and_read_back(&self, graph: &Graph, copies: Copies) -> Flight {
-        let (device, graph) = (self.clone(), Arc::clone(&graph.0));
-        Flight(Some(Box::new(move || {
-            graph.launch()?;
-            copies.run(&device)
-        })))
+        Flight {
+            state: State::Pending {
+                device: self.clone(),
+                graphs: vec![Arc::clone(&graph.0)],
+                copies: vec![copies],
+            },
+        }
     }
 
     /// Replay `graph` and then `selector`, then copy `copies` and `tokens` back, in one
@@ -147,13 +203,12 @@ impl Device {
         copies: Copies,
         tokens: Copies,
     ) -> Flight {
-        let device = self.clone();
-        let (graph, selector) = (Arc::clone(&graph.0), Arc::clone(&selector.0));
-        Flight(Some(Box::new(move || {
-            graph.launch()?;
-            selector.launch()?;
-            copies.run(&device)?;
-            tokens.run(&device)
-        })))
+        Flight {
+            state: State::Pending {
+                device: self.clone(),
+                graphs: vec![Arc::clone(&graph.0), Arc::clone(&selector.0)],
+                copies: vec![copies, tokens],
+            },
+        }
     }
 }
