@@ -228,11 +228,12 @@ cognitive_complexity = "deny"
 lto = "thin"
 codegen-units = 1
 
-# Host-only CUDA tests: release optimization and assertions, so the suite takes the same
-# `cfg!(debug_assertions)` branches, without the single-unit thin-LTO codegen that shipped
-# binaries pay for (about 4x the compile time of the backend's test crate).
+# Host-only CUDA tests: `-O2` release optimization and release assertions (`debug-assertions = false`),
+# so the suite takes the same `cfg!(debug_assertions)` branches while avoiding `-O3` and thin-LTO
+# compile cost.
 [profile.hosted-test]
 inherits = "release"
+opt-level = 2
 lto = false
 codegen-units = 16
 
