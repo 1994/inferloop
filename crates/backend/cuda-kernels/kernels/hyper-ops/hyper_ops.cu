@@ -877,22 +877,55 @@ __device__ __forceinline__ void gdn_store_state(const float (&s)[GDN_ROWS], void
     }
 }
 
+// Records staged through shared memory per pass of `gdn_replay_apply`.
+constexpr int REPLAY_STAGE = 8;
+
+__device__ __forceinline__ int64_t gdn_replay_record(const GdnReplay& replay, int slot, int pos) {
+    pos -= (pos >= replay.capacity) ? replay.capacity : 0;
+    return static_cast<int64_t>(slot) * replay.capacity + pos;
+}
+
 // Apply the slot's `held` committed records to the checkpoint held in registers. Each record
-// is a decayed rank-one update, so the replay has no dependent reduction.
+// is a decayed rank-one update, so the replay has no dependent reduction. The CTA loads a stage
+// of records cooperatively and coalesced before applying it, so the global loads of all records
+// in a stage are in flight together instead of one record's latency per step. Every thread of
+// the CTA must call this.
 __device__ __forceinline__ void gdn_replay_apply(float (&s)[GDN_ROWS], const GdnReplay& replay,
-                                                 int slot, int head, int key, int column,
-                                                 int d_grp, int start, int held, int key_heads,
-                                                 int value_heads) {
-    for (int j = 0; j < held; ++j) {
-        int pos = start + j;
-        pos -= (pos >= replay.capacity) ? replay.capacity : 0;
-        const int64_t record = static_cast<int64_t>(slot) * replay.capacity + pos;
-        const float decay = __ldg(replay.g + record * value_heads + head);
-        const float u = __ldg(replay.u + (record * value_heads + head) * GDN_DIM + column);
-        const float* kr = replay.k + (record * key_heads + key) * GDN_DIM + d_grp;
+                                                 int slot, int head, int key, int chunk,
+                                                 int v_col, int d_grp, int start, int held,
+                                                 int key_heads, int value_heads) {
+    __shared__ float r_k[REPLAY_STAGE][GDN_DIM];
+    __shared__ float r_u[REPLAY_STAGE][GDN_SW];
+    __shared__ float r_g[REPLAY_STAGE];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int threads = static_cast<int>(blockDim.x);
+    for (int first = 0; first < held; first += REPLAY_STAGE) {
+        const int count = min(REPLAY_STAGE, held - first);
+        // The previous stage's readers are done before its buffers refill.
+        __syncthreads();
+        for (int i = tid; i < count * GDN_DIM; i += threads) {
+            const int j = i / GDN_DIM;
+            const int64_t record = gdn_replay_record(replay, slot, start + first + j);
+            r_k[j][i % GDN_DIM] = __ldg(replay.k + (record * key_heads + key) * GDN_DIM + i % GDN_DIM);
+        }
+        if (tid < count * GDN_SW) {
+            const int j = tid / GDN_SW;
+            const int64_t record = gdn_replay_record(replay, slot, start + first + j);
+            r_u[j][tid % GDN_SW] =
+                __ldg(replay.u + (record * value_heads + head) * GDN_DIM + chunk * GDN_SW + tid % GDN_SW);
+        }
+        if (tid < count) {
+            const int64_t record = gdn_replay_record(replay, slot, start + first + tid);
+            r_g[tid] = __ldg(replay.g + record * value_heads + head);
+        }
+        __syncthreads();
+        for (int j = 0; j < count; ++j) {
+            const float decay = r_g[j];
+            const float u = r_u[j][v_col];
 #pragma unroll
-        for (int r = 0; r < GDN_ROWS; ++r) {
-            s[r] = s[r] * decay + __ldg(kr + (r << 3)) * u;
+            for (int r = 0; r < GDN_ROWS; ++r) {
+                s[r] = s[r] * decay + r_k[j][d_grp + (r << 3)] * u;
+            }
         }
     }
 }
@@ -930,8 +963,8 @@ __device__ __forceinline__ void gdn_delta_verify_lanes_impl(
         const int* cursor = replay.cursors + slot * REPLAY_CURSOR_FIELDS;
         const int start = cursor[0];
         const int held = cursor[1];
-        gdn_replay_apply(s, replay, slot, head, key, chunk * GDN_SW + v_col, d_grp, start, held,
-                         key_heads, value_heads);
+        gdn_replay_apply(s, replay, slot, head, key, chunk, v_col, d_grp, start, held, key_heads,
+                         value_heads);
         if (cursor[2] != 0) {
             gdn_store_state<IS_BF16>(s, state_ptr, state_base, d_grp);
         }
@@ -1179,8 +1212,8 @@ __device__ __forceinline__ void gdn_replay_flush_impl(void* state, const GdnRepl
     const int64_t state_base = static_cast<int64_t>(sh) * GDN_DIM * GDN_DIM + chunk * GDN_SW + v_col;
     float s[GDN_ROWS];
     gdn_load_state<IS_BF16>(s, state, state_base, d_grp);
-    gdn_replay_apply(s, replay, slot, head, key, chunk * GDN_SW + v_col, d_grp, cursor[0], held,
-                     key_heads, value_heads);
+    gdn_replay_apply(s, replay, slot, head, key, chunk, v_col, d_grp, cursor[0], held, key_heads,
+                     value_heads);
     gdn_store_state<IS_BF16>(s, state, state_base, d_grp);
 }
 
