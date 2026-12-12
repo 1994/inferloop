@@ -75,7 +75,7 @@
     "frontdoor": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 182,
+      "src_near": 187,
       "tests": 18
     },
     "input": {
@@ -270,11 +270,11 @@
     }
   ],
   "totals": {
-    "all": 1840,
+    "all": 1845,
     "benches": 0,
-    "src": 1345,
+    "src": 1350,
     "src_inline": 0,
-    "src_near": 1345,
+    "src_near": 1350,
     "tests": 495
   }
 }

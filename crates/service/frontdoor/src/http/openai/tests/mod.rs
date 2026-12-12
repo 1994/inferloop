@@ -1,3 +1,4 @@
+mod error;
 mod execution;
 mod ids;
 mod request;
@@ -28,6 +29,7 @@ use tokio::time::sleep;
 use tokio::time::timeout;
 use tower::ServiceExt;
 
+use super::request::MAX_CACHE_KEY_BYTES;
 use crate::constants::MAX_REQUEST_BODY_BYTES;
 use crate::{FrontdoorServer, RuntimeHandle};
 
@@ -812,6 +814,161 @@ async fn completion_stream_uses_sdk_choice_schema_and_reports_usage() {
     assert_eq!(usage["choices"], json!([]));
     assert_eq!(usage["usage"]["completion_tokens"], 2);
     assert_eq!(chunks.last().unwrap(), "[DONE]");
+    handle.shutdown().await.unwrap();
+}
+
+/// Assert one rejected request's status and the parameter and reason it reports.
+async fn assert_rejected(
+    app: Router,
+    path: &str,
+    payload: Value,
+    expected: StatusCode,
+    param: &str,
+    needle: &str,
+) {
+    let (status, body) = call(app, path, Some(payload.clone())).await;
+    assert_eq!(status, expected, "{payload}: {body}");
+    assert_eq!(body["error"]["param"], param, "{payload}: {body}");
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains(needle), "{payload}: {body}");
+}
+
+#[tokio::test]
+async fn completion_parameters_name_the_field_and_the_reason() {
+    let (handle, assets) = fixture();
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
+    let prompt = "hello world system assistant token8 token13";
+    let cases = [
+        (
+            json!({"model":"1","prompt":prompt,"max_tokens":0}),
+            StatusCode::BAD_REQUEST,
+            "max_tokens",
+            "at least 1",
+        ),
+        (
+            json!({"model":"1","prompt":prompt,"temperature":3.5}),
+            StatusCode::BAD_REQUEST,
+            "temperature",
+            "between 0 and 2",
+        ),
+        (
+            json!({"model":"1","prompt":prompt,"top_p":-1.0}),
+            StatusCode::BAD_REQUEST,
+            "top_p",
+            "between 0 and 1",
+        ),
+        (
+            json!({"model":"1","prompt":prompt,"stream_options":{"include_usage":true}}),
+            StatusCode::BAD_REQUEST,
+            "stream_options",
+            "stream=true",
+        ),
+        (
+            json!({"model":"1","prompt":"","max_tokens":1}),
+            StatusCode::BAD_REQUEST,
+            "prompt",
+            "nonempty",
+        ),
+        (
+            json!({"model":"1","messages":[{"role":"user","content":"hi"}]}),
+            StatusCode::BAD_REQUEST,
+            "messages",
+            "completions route",
+        ),
+        (
+            json!({"model":"1","prompt":prompt,"n":2}),
+            StatusCode::NOT_IMPLEMENTED,
+            "n",
+            "only n=1",
+        ),
+    ];
+    for (payload, expected, param, needle) in cases {
+        assert_rejected(
+            app.clone(),
+            "/v1/completions",
+            payload,
+            expected,
+            param,
+            needle,
+        )
+        .await;
+    }
+    assert_eq!(handle.inspect().await.unwrap().active_requests, 0);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn chat_parameters_name_the_field_and_the_reason() {
+    let (handle, assets) = fixture();
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    let prompt = "hello world system assistant token8 token13";
+    let cases = [
+        (
+            json!({"model":"1","messages":messages,"prompt_cache_key":"x".repeat(MAX_CACHE_KEY_BYTES + 1)}),
+            StatusCode::BAD_REQUEST,
+            "prompt_cache_key",
+            "at most 256 bytes",
+        ),
+        (
+            json!({"model":"1","prompt":prompt}),
+            StatusCode::BAD_REQUEST,
+            "prompt",
+            "chat route",
+        ),
+        (
+            json!({"model":"1","messages":[]}),
+            StatusCode::BAD_REQUEST,
+            "messages",
+            "at least one",
+        ),
+        (
+            json!({"model":"1","messages":[{"role":"guest","content":"hi"}]}),
+            StatusCode::BAD_REQUEST,
+            "messages[0].role",
+            "one of",
+        ),
+        (
+            json!({"model":"1","messages":messages,"max_tokens":4,"max_completion_tokens":4}),
+            StatusCode::BAD_REQUEST,
+            "max_tokens",
+            "only one",
+        ),
+        (
+            json!({"model":"1","messages":messages,"max_completion_tokens":0}),
+            StatusCode::BAD_REQUEST,
+            "max_completion_tokens",
+            "at least 1",
+        ),
+        (
+            json!({"model":"1","messages":messages,"mm_processor_kwargs":{"bogus":1}}),
+            StatusCode::BAD_REQUEST,
+            "mm_processor_kwargs.bogus",
+            "unknown field",
+        ),
+        (
+            json!({"model":"1","messages":messages,"bogus":true}),
+            StatusCode::BAD_REQUEST,
+            "bogus",
+            "unknown field",
+        ),
+    ];
+    for (payload, expected, param, needle) in cases {
+        assert_rejected(
+            app.clone(),
+            "/v1/chat/completions",
+            payload,
+            expected,
+            param,
+            needle,
+        )
+        .await;
+    }
+    assert_eq!(handle.inspect().await.unwrap().active_requests, 0);
     handle.shutdown().await.unwrap();
 }
 
