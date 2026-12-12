@@ -201,12 +201,3 @@ impl CudaExecutor {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod recurrent_profile_tests;
-
-#[cfg(test)]
-mod recurrent_drift_tests;

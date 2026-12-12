@@ -288,7 +288,3 @@ impl Capture<'_> {
         )
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod cell_tests;

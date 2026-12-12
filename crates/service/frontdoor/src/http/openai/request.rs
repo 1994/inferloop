@@ -780,6 +780,3 @@ pub(super) enum WireToolChoice {
 pub(super) struct WireToolName {
     pub name: String,
 }
-
-#[cfg(test)]
-mod tests;

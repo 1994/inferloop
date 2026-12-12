@@ -111,6 +111,3 @@ pub fn workspace_bytes(capacity: usize, lanes: usize) -> Result<usize> {
         .and_then(|n| n.checked_add(2 * size_of::<i32>()))
         .ok_or_else(|| Error::invalid("MMA attention workspace size overflow"))
 }
-
-#[cfg(test)]
-mod tests;

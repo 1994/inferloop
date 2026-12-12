@@ -208,7 +208,3 @@ fn read(package: &mut QuantizedPackage, name: &str) -> Result<Vec<f32>> {
         ))),
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;

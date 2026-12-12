@@ -269,7 +269,11 @@ fn trial(
         warm,
     })
 }
-fn tune(device: &CudaDevice, key: Key, session: &ResidentTuningSession) -> Result<Option<Entry>> {
+pub(super) fn tune(
+    device: &CudaDevice,
+    key: Key,
+    session: &ResidentTuningSession,
+) -> Result<Option<Entry>> {
     let compile = JitOptions::default();
     if cfg!(debug_assertions)
         || compile.device_debug()

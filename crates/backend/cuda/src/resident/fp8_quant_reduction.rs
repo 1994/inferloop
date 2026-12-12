@@ -64,7 +64,3 @@ pub fn with_parallel_conversion<T>(enabled: bool, run: impl FnOnce() -> T) -> T 
     let _restore = Restore(ENABLED.with(|value| value.replace(enabled)));
     run()
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;

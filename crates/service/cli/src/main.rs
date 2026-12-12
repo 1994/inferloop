@@ -15,3 +15,6 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() {
     dispatch::run();
 }
+
+#[cfg(test)]
+mod tests;

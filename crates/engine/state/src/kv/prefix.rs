@@ -188,6 +188,3 @@ impl<P: KvPrefix> KvPages<P> {
         self.prefixes.unpin(tokens)
     }
 }
-
-#[cfg(test)]
-mod tests;

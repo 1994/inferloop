@@ -4,7 +4,7 @@
     reason = "The one place host tensors become contract buffers, so kernel calls stay safe"
 )]
 use super::arena::SlotMemory;
-use super::capture::error;
+pub(super) use super::capture::error;
 #[cfg(test)]
 #[cfg(feature = "cuda")]
 use cutile::prelude::Tensor;
@@ -122,11 +122,4 @@ pub(super) const fn region<T>(address: u64, len: usize) -> Buffer<'static, T> {
 
 #[cfg(test)]
 #[cfg(feature = "cuda")]
-mod runtime_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tensors_tests;
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-pub use tensors_tests::{cutile, tensor_rows};
+pub use super::tests::buffers::tensors::{cutile, tensor_rows};

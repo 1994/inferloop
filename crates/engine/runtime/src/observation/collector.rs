@@ -44,11 +44,11 @@ enum Metadata {
         target: u64,
     },
 }
-struct Shared {
+pub(super) struct Shared {
     stop: AtomicBool,
     dropped_metadata: AtomicU64,
     dropped_diagnostics: AtomicU64,
-    parents: AtomicUsize,
+    pub(super) parents: AtomicUsize,
     parent_capacity: usize,
 }
 struct ParentCredit(Arc<Shared>);
@@ -80,7 +80,7 @@ pub struct Collector {
     commands: mpsc::SyncSender<Command>,
     metadata: mpsc::SyncSender<Metadata>,
     issued: u64,
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
     thread: Thread,
 }
 impl Collector {
@@ -367,6 +367,3 @@ impl CollectionState {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

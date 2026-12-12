@@ -559,6 +559,3 @@ impl fmt::Debug for ResponsesExtensions {
             .finish()
     }
 }
-
-#[cfg(test)]
-mod tests;

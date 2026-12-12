@@ -22,3 +22,6 @@ pub use tools::{
     TOOLS_SPI_VERSION, ToolEffect, ToolExecutor, ToolFuture, ToolInvocation, ToolName, ToolOutput,
     ToolSpec,
 };
+
+#[cfg(test)]
+mod tests;

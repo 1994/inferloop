@@ -89,6 +89,3 @@ pub(super) fn shape(summary: &BatchCostSummary) -> Shape {
         batch: bucket(summary.batch),
     }
 }
-
-#[cfg(test)]
-mod tests;

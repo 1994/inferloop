@@ -36,7 +36,7 @@ pub fn precise_prefix_positions() -> usize {
 
 /// Internal diagnostics keep the default for unset or unparsable values.
 #[cfg(test)]
-fn precise_prefix_from(value: Option<&str>) -> usize {
+pub fn precise_prefix_from(value: Option<&str>) -> usize {
     value
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(PRECISE_PREFIX_POSITIONS)
@@ -132,6 +132,3 @@ impl AttentionProfile {
         matches!(self, Self::Bf16 | Self::Fp16)
     }
 }
-
-#[cfg(test)]
-mod capability_tests;

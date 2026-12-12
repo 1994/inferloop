@@ -22,19 +22,19 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-const SCHEMA: &str = "shared-kv32:gqa6:q2:canonical-f32:original-append:short-no-regress5:history8k32k:cold-warm-ab-ba-v1";
+pub(super) const SCHEMA: &str = "shared-kv32:gqa6:q2:canonical-f32:original-append:short-no-regress5:history8k32k:cold-warm-ab-ba-v1";
 const GEOMETRY: (usize, usize, usize) = (24, 4, 256);
 const LANES: [usize; 3] = [256, 1024, 2048];
 const CAPACITY: usize = 32768;
-const HISTORY_CASES: usize = 3;
+pub(super) const HISTORY_CASES: usize = 3;
 const MID_HISTORY: usize = 8192;
-const fn histories(shape: Shape) -> [usize; HISTORY_CASES] {
+pub(super) const fn histories(shape: Shape) -> [usize; HISTORY_CASES] {
     [0, MID_HISTORY, CAPACITY - shape.lanes]
 }
 const MAX_SHORT_REGRESSION: f32 = 1.05;
-const SHA256_HEX_LEN: usize = 64;
+pub(super) const SHA256_HEX_LEN: usize = 64;
 
-fn supported(shape: Shape) -> bool {
+pub(super) fn supported(shape: Shape) -> bool {
     (shape.heads, shape.kv_heads, shape.dim) == GEOMETRY
         && LANES.contains(&shape.lanes)
         && i32::try_from(shape.window).is_ok()
@@ -51,7 +51,7 @@ fn accepted(case: &Case) -> bool {
 /// The family's records in the shared table section.
 pub const FAMILY: &str = "shared_attention";
 pub type Entry = Qualification<Key, Choice>;
-fn valid(entry: &Entry) -> bool {
+pub(super) fn valid(entry: &Entry) -> bool {
     if !supported(entry.key.shape) {
         return false;
     }
@@ -75,11 +75,11 @@ fn valid(entry: &Entry) -> bool {
                 && entry.forward.iter().chain(&entry.reverse).all(accepted))
 }
 type Memo = Mutex<BTreeMap<Key, Entry>>;
-fn memo() -> &'static Memo {
+pub(super) fn memo() -> &'static Memo {
     static MEMO: OnceLock<Memo> = OnceLock::new();
     MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
-fn key(device: &CudaDevice, shape: Shape) -> Result<Key> {
+pub(super) fn key(device: &CudaDevice, shape: Shape) -> Result<Key> {
     let mut key = exact::key(device, shape)?;
     key.fingerprint = lower_hex(&Sha256::digest(format!(
         "{}:{}",
@@ -192,7 +192,11 @@ fn cases(
     }
     Ok(Some(result))
 }
-fn tune(device: &CudaDevice, key: Key, session: &ResidentTuningSession) -> Result<Option<Entry>> {
+pub(super) fn tune(
+    device: &CudaDevice,
+    key: Key,
+    session: &ResidentTuningSession,
+) -> Result<Option<Entry>> {
     let options = JitOptions::default();
     if cfg!(debug_assertions)
         || options.device_debug()
@@ -254,5 +258,3 @@ fn tune(device: &CudaDevice, key: Key, session: &ResidentTuningSession) -> Resul
     }
     Ok(Some(entry))
 }
-#[cfg(test)]
-mod tests;

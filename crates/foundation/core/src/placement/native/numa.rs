@@ -8,8 +8,8 @@ use crate::{
 use std::fs::read_to_string;
 use std::ptr::null;
 pub(super) struct Policy {
-    mode: i32,
-    mask: Mask,
+    pub(super) mode: i32,
+    pub(super) mask: Mask,
 }
 impl Policy {
     pub fn current() -> Result<Self> {
@@ -74,7 +74,3 @@ impl Policy {
         }
     }
 }
-#[cfg(test)]
-mod memory_tests;
-#[cfg(test)]
-mod tests;

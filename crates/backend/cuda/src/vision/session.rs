@@ -389,6 +389,3 @@ pub fn argmax(logits: &[f32]) -> Result<u32> {
     best.map(|(index, _)| u32::try_from(index).unwrap_or(u32::MAX))
         .ok_or_else(|| Error::invalid("logits must not be empty"))
 }
-
-#[cfg(test)]
-mod tests;

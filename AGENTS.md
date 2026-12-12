@@ -224,12 +224,14 @@ environment variable.
   passes by construction and is not coverage.
   Preserve API, wire format, checkpoint, and error compatibility unless the task changes them.
 - Test code must be recognizable from its path alone. Tests that need only the public API
-  go in the owning crate's `tests/` as integration targets. A private unit test lives in its
-  own file next to the module it tests, `src/<module>/tests.rs` or
-  `src/<module>/<name>_tests.rs`, declared with a plain `#[cfg(test)] mod tests;`. Do not
-  write `#[test]` cases inline in production files, mount test files with `#[path]`, or reach
-  across directories with `../`. Shared cross-crate cases and doubles go in dev-only crates
-  under `crates/testing/`. Existing `#[path]` mounts are migrating per the
+  go in the owning crate's `tests/` as integration targets. Following Tokio's layout,
+  private unit tests live inside the owning production module directory's `tests/`
+  directory (`src/<module>/tests/mod.rs` and `src/<module>/tests/<topic>.rs`), declared
+  from the production module by a plain `#[cfg(test)] mod tests;`. Do not write inline
+  `#[test]` functions in production files, standalone `tests.rs` / `*_tests.rs` / `*_check.rs`
+  files outside `tests/`, phantom `tests/` directories without production files, `#[path]`
+  test mounts, or cross-directory `../` includes. Shared cross-crate cases and doubles go in
+  dev-only crates under `crates/testing/`. Existing `#[path]` mounts are migrating per the
   [test layout plan](docs/plans/engineering/test-layout.md); the inventory only lets them
   shrink. Register targets and update the test inventory when collection changes; do not
   silently lose cases.

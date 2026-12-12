@@ -17,3 +17,6 @@ pub use id::{
     StableId, StageId, StateId, StatePageId, StepId, TensorId, WorkloadId, new_owner_id,
 };
 pub use lifecycle::{CancelSource, FinishReason, RequestStage, RequestStatus, WaitReason};
+
+#[cfg(test)]
+mod tests;

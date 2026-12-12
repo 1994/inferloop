@@ -39,7 +39,7 @@ impl QuantPairRole {
     }
 }
 pub struct QuantPairPlan {
-    roles: Vec<Option<QuantPairRole>>,
+    pub(super) roles: Vec<Option<QuantPairRole>>,
 }
 impl QuantPairPlan {
     pub fn new(graph: &DataflowGraph, weights: &ProgramWeights) -> Self {
@@ -62,7 +62,7 @@ impl QuantPairPlan {
             },
         )
     }
-    fn from_contracts(
+    pub(super) fn from_contracts(
         graph: &DataflowGraph,
         constant: impl Fn(TensorId) -> bool,
         contract: impl Fn(TensorId) -> Option<QuantKind>,
@@ -351,6 +351,3 @@ pub fn with_quant_reuse_disabled<T>(run: impl FnOnce() -> T) -> T {
     drop(restore);
     result
 }
-
-#[cfg(test)]
-mod tests;

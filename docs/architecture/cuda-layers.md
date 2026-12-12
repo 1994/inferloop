@@ -53,7 +53,7 @@ kernel 体已经搬到 `infer-cuda-kernels`，host 只保留一个测试专用�
 | `kernels/` | AOT 制品、manifest、编译/重建/校验脚本 | 10 组制品 | artifact | 新增或重建 AOT kernel |
 | `baselines/tuning.json` | 按设备身份缓存的实测配置 | — | artifact | 新增设备或新配置实测 |
 | `examples/` | 设备/模型/诊断入口 | 38 个文件 | 验证 | 新增探针或验收入口 |
-| `src/**/{tests.rs,*_tests.rs}` 与 `tests/fixtures/` | 单元测试已就近迁移到所属模块旁，`tests/` 仅保留夹具 | — | 验证 | 新增回归 |
+| `src/**/tests/` 与 `tests/fixtures/` | 单元测试已就近收拢到所属生产目录的 `tests/` 子目录，`tests/` 仅保留夹具 | — | 验证 | 新增回归 |
 
 ## 3. 一次 launch 的路径
 

@@ -1,7 +1,5 @@
 use super::attention_decode;
 use super::batch;
-#[cfg(all(test, feature = "cuda"))]
-use super::gated_norm_discovery_tests;
 use super::narrow_kv;
 use super::norm_lowering::layout;
 use super::nvfp4_gemm;
@@ -9,6 +7,8 @@ use super::program;
 use super::projection_lowering::{Format, Lowering, Mode, lower};
 #[cfg(test)]
 use super::small_gemm;
+#[cfg(all(test, feature = "cuda"))]
+use super::tests::gated_norm_discovery;
 use super::{
     ActivationArena, ProgramWeights,
     arena::SlotMemory,
@@ -669,7 +669,7 @@ impl Capture<'_> {
         };
         #[cfg(test)]
         #[cfg(feature = "cuda")]
-        let options = gated_norm_discovery_tests::model_options(dimension, gated, heads, options);
+        let options = gated_norm_discovery::model_options(dimension, gated, heads, options);
         // Physical funding must not change the automatic target's arithmetic.
         // Match the established full serving pool even when fewer slots fit.
         let normalization_heads = self.normalization_heads(heads)?;
@@ -720,13 +720,6 @@ impl Capture<'_> {
         Ok((heads / rows) * reference_slots)
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod cell_tests;
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod inkling_tests;
 
 /// Resident capture records decoder programs; encoder operators run on an encoder path.
 fn encoder_only() -> Error {

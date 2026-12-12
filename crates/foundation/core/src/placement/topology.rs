@@ -141,7 +141,7 @@ impl PlacementPair {
         }
     }
 }
-fn validate_pci(address: &str) -> Result<()> {
+pub(super) fn validate_pci(address: &str) -> Result<()> {
     let bytes = address.as_bytes();
     if bytes.len() == PCI_ADDRESS_LEN
         && bytes[PCI_DOMAIN_SEPARATOR] == b':'
@@ -194,6 +194,3 @@ fn physical_cores(cpus: &[usize]) -> Result<Vec<usize>> {
     }
     Ok(cores)
 }
-
-#[cfg(test)]
-mod tests;

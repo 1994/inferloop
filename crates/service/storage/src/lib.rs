@@ -15,3 +15,6 @@ pub use backends::{RecordBackends, RecordOpener};
 pub use location::StorageLocation;
 pub use memory::{MemoryRecordStore, MemoryRecordStoreConfig};
 pub use responses::{RecordResponseStore, ResponseRetention};
+
+#[cfg(test)]
+mod tests;

@@ -306,3 +306,6 @@ impl SchedulingPolicy for CostAwarePolicy {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

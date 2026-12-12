@@ -3,15 +3,10 @@
 #[cfg(feature = "cuda")]
 pub use infer_cuda_kernels::tile::attention::resident_attention_decode as kernels;
 
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
-
 pub(super) mod pooled;
 mod workspace;
 pub use workspace::VERIFY_LANES;
 pub use workspace::Workspace;
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-pub use workspace::taps_tests;
+pub mod tests;

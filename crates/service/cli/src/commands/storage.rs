@@ -78,6 +78,3 @@ pub fn locations(
     }
     Ok(responses)
 }
-
-#[cfg(test)]
-mod tests;

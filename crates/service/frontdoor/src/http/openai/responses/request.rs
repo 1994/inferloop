@@ -391,7 +391,7 @@ impl ResponsesRequest {
 }
 
 /// Instructions are a system message in front of the input.
-fn instructions(value: Option<Value>) -> Result<Option<String>> {
+pub(super) fn instructions(value: Option<Value>) -> Result<Option<String>> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text)),
@@ -461,7 +461,7 @@ pub(super) struct TextConfigEcho {
     pub(super) format: TextFormatEcho,
 }
 
-fn to_value<T: Serialize>(value: T) -> Result<Value> {
+pub(super) fn to_value<T: Serialize>(value: T) -> Result<Value> {
     serde_json::to_value(value).map_err(|error| Error::invalid(error.to_string()))
 }
 
@@ -510,7 +510,7 @@ fn input_messages(input: Value, instructions: Option<&str>) -> Result<Vec<WireMe
     Ok(messages)
 }
 
-fn message(role: &str, content: Value) -> WireMessage {
+pub(super) fn message(role: &str, content: Value) -> WireMessage {
     WireMessage {
         role: role.to_string(),
         content: Some(content),
@@ -809,7 +809,7 @@ fn push_function_call_output(
     Ok(())
 }
 
-fn output_text(parts: &[Value], item: usize) -> Result<String> {
+pub(super) fn output_text(parts: &[Value], item: usize) -> Result<String> {
     let mut text = String::new();
     for (index, part) in parts.iter().enumerate() {
         let object = part.as_object().ok_or_else(|| {
@@ -921,7 +921,7 @@ fn declared_tools(
 }
 
 /// The request's tool choice after validation.
-enum Choice {
+pub(super) enum Choice {
     /// Explicitly disabled by `"none"`.
     Disabled,
     /// Omitted or `"auto"`.
@@ -957,7 +957,7 @@ impl Choice {
 
 /// Validate `tool_choice`. The declaration itself is checked together with the tools by the
 /// shared chat policy.
-fn tool_choice(value: Option<&Value>) -> Result<Choice> {
+pub(super) fn tool_choice(value: Option<&Value>) -> Result<Choice> {
     match value {
         None | Some(Value::Null) => Ok(Choice::Auto),
         Some(Value::String(mode)) => match mode.as_str() {
@@ -1035,7 +1035,7 @@ fn text_config(value: Option<&TextRequest>) -> Result<TextConfigEcho> {
     Ok(TextConfigEcho { format })
 }
 
-fn metadata(value: Option<Map<String, Value>>) -> Result<BTreeMap<String, String>> {
+pub(super) fn metadata(value: Option<Map<String, Value>>) -> Result<BTreeMap<String, String>> {
     let Some(metadata) = value else {
         return Ok(BTreeMap::new());
     };
@@ -1091,6 +1091,3 @@ fn check_keys(object: &Map<String, Value>, allowed: &[&str], index: usize) -> Re
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

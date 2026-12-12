@@ -317,3 +317,6 @@ pub fn f32_artifact_identity() -> String {
     ));
     lower_hex(&hash.finalize())
 }
+
+#[cfg(test)]
+mod tests;

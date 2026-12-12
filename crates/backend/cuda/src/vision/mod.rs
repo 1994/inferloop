@@ -1,18 +1,9 @@
 //! Vision-modality execution: provider-declared geometry, bound weights, captured programs.
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-pub(crate) mod attention_bench_tests;
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod attention_check_tests;
 mod block_mlp;
 mod device_tower;
 mod footprint;
 pub(crate) mod kernels;
 mod launches;
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod padding_check_tests;
 pub(crate) mod program;
 mod session;
 mod weights;
@@ -26,3 +17,6 @@ pub use session::{
     require_placements,
 };
 pub use weights::VisionWeights;
+
+#[cfg(test)]
+pub(crate) mod tests;

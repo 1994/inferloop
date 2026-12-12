@@ -400,3 +400,6 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         self.resources_changed()
     }
 }
+
+#[cfg(test)]
+mod tests;

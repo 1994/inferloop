@@ -232,10 +232,6 @@ pub fn artifact_identity() -> &'static str {
     })
 }
 
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod resources_tests;
-
 pub fn shared_identity() -> &'static str {
     shared::artifact_identity()
 }
@@ -243,3 +239,7 @@ pub fn shared_identity() -> &'static str {
 pub fn vector_identity() -> &'static str {
     vector::artifact_identity()
 }
+
+#[cfg(test)]
+#[cfg(feature = "cuda")]
+mod tests;

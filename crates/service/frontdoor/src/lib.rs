@@ -8,3 +8,6 @@ mod media;
 pub use actor::{RuntimeHandle, ServedModel};
 pub use http::{FrontdoorServer, HttpError, NativeJsonAdapter, NativeTextRequest, router, serve};
 pub use media::{ImageDecoder, ImageProcessingOptions, MediaIngest, MediaRequest};
+
+#[cfg(test)]
+mod tests;

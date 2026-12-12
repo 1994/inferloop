@@ -126,7 +126,7 @@ impl fmt::Debug for PleHostTable {
 
 /// Decode one OCP FP8 E4M3FN byte to F32.
 #[inline]
-fn fp8_e4m3_to_f32(byte: u8) -> f32 {
+pub(super) fn fp8_e4m3_to_f32(byte: u8) -> f32 {
     let sign = u32::from(byte >> FP8_SIGN_SHIFT);
     let exp = (byte >> FP8_EXP_SHIFT) & FP8_E4M3_EXP_MASK;
     let mant = byte & FP8_E4M3_MANT_MASK;
@@ -609,6 +609,3 @@ impl PleHostTable {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;

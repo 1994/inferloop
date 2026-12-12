@@ -864,7 +864,7 @@ fn measured_config(
     Ok(Some(config))
 }
 
-struct Captured {
+pub(super) struct Captured {
     graph: Graph,
     output: Allocation<f32>,
     _input: Allocation<f32>,
@@ -1065,7 +1065,7 @@ impl CandidateSearch<'_> {
     }
 }
 
-fn tune(
+pub(super) fn tune(
     device: &CudaDevice,
     weight: &ProjectionWeight,
     scale: f32,

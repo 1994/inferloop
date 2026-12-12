@@ -42,12 +42,12 @@ impl Cancellation {
     }
 }
 
-struct Usage {
+pub struct Usage {
     entries: BTreeMap<RequestId, (Arc<Cancellation>, usize)>,
-    bytes: usize,
+    pub(super) bytes: usize,
 }
 pub struct Registry {
-    usage: Mutex<Usage>,
+    pub(super) usage: Mutex<Usage>,
     max_jobs: usize,
 }
 pub struct Pending {
@@ -250,6 +250,3 @@ impl Drop for Abandon {
         self.pending.abandon();
     }
 }
-
-#[cfg(test)]
-mod tests;

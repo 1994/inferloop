@@ -8,3 +8,6 @@ pub mod mlx;
 pub mod qwen;
 pub mod registry;
 pub mod spec;
+
+#[cfg(test)]
+mod tests;

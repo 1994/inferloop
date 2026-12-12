@@ -49,3 +49,6 @@ pub use replay::replay;
 pub use server::serve;
 pub use tuning::tuning;
 pub use verification::verify;
+
+#[cfg(test)]
+mod tests;

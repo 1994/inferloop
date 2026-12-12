@@ -26,29 +26,29 @@ const PUBLISHED: u8 = 2;
 const APPLYING: u8 = 3;
 const LAUNCHED: u8 = 4;
 const COMPLETE: u8 = 5;
-const RETIRED: u8 = 6;
+pub const RETIRED: u8 = 6;
 /// Submission ABI code for mean-pooled embedding readout.
 const READOUT_POOLED_MEAN: u32 = 3;
 /// Submission ABI code for last-token-pooled embedding readout.
 const READOUT_POOLED_LAST: u32 = 4;
-struct Storage<C> {
+pub struct Storage<C> {
     step: Option<Arc<StepPlan>>,
     tasks: Vec<ExecutionTask>,
-    descriptor: Option<SubmissionDescriptor>,
+    pub(super) descriptor: Option<SubmissionDescriptor>,
     completion: Option<C>,
 }
-struct Slot<C> {
-    generation: AtomicU32,
-    state: AtomicU8,
+pub struct Slot<C> {
+    pub(super) generation: AtomicU32,
+    pub(super) state: AtomicU8,
     launch: AtomicU8,
     abandoned: AtomicBool,
-    storage: Mutex<Storage<C>>,
+    pub(super) storage: Mutex<Storage<C>>,
 }
 /// One producer seals batches; one device owner applies/fences them; ticket consumption retires them.
 pub struct BatchArena<C> {
-    slots: Vec<Slot<C>>,
+    pub(super) slots: Vec<Slot<C>>,
     batch: usize,
-    owner: OwnerId,
+    pub(super) owner: OwnerId,
 }
 impl<C> BatchArena<C> {
     /// # Errors
@@ -307,6 +307,3 @@ impl<C> BatchArena<C> {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

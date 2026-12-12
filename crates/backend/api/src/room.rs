@@ -66,6 +66,3 @@ pub fn next_room_step(facts: &RoomFacts) -> RoomStep {
         RoomStep::Refuse
     }
 }
-
-#[cfg(test)]
-mod tests;

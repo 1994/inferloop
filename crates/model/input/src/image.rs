@@ -17,7 +17,7 @@ const BYTE_VALUES: usize = 256;
 /// Full scale of one 8-bit channel.
 const BYTE_SCALE: f64 = 255.0;
 /// Reciprocal of [`BYTE_SCALE`], the processor's rescale factor.
-const RESCALE: f32 = 1.0 / 255.0;
+pub const RESCALE: f32 = 1.0 / 255.0;
 /// Symmetric normalization erases the sign of zero introduced by scalar resizing.
 const SYMMETRIC_NORMALIZATION: f32 = 0.5;
 /// Largest aspect ratio the reference processor accepts.
@@ -107,7 +107,7 @@ impl Normalization {
         clippy::suboptimal_flops,
         reason = "Sequential operations are required to match the processor's fused-bit result"
     )]
-    fn apply(self, value: f32, channel: usize) -> f32 {
+    pub(super) fn apply(self, value: f32, channel: usize) -> f32 {
         const CANONICAL_RESCALE: f32 = 1.0 / 255.0;
         const CANONICAL_INVERSE: f32 = 255.0;
         if self.rescale == CANONICAL_RESCALE {
@@ -729,6 +729,3 @@ fn resample_axis(source: usize, target: usize) -> Vec<Vec<(usize, f64)>> {
     }
     rows
 }
-
-#[cfg(test)]
-mod tests;

@@ -36,7 +36,7 @@ pub fn require_kernel_geometry(graph: &DataflowGraph) -> Result<()> {
         .try_for_each(|node| check_kernel_geometry(&node.op))
 }
 
-fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
+pub(super) fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
     match *op {
         TensorOp::Attention {
             query_heads,
@@ -365,6 +365,3 @@ fn check_sparse_attention_geometry(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

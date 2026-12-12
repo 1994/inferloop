@@ -29,7 +29,7 @@ pub struct CreditPool {
 }
 pub struct CreditLease {
     slot: Arc<Slot>,
-    generation: u32,
+    pub(super) generation: u32,
 }
 impl CreditPool {
     /// # Errors
@@ -170,5 +170,3 @@ impl Debug for CreditLease {
             .finish_non_exhaustive()
     }
 }
-#[cfg(test)]
-mod tests;

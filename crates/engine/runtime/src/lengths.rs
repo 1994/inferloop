@@ -139,6 +139,3 @@ impl ResolvedLengthLimits {
         Ok(remaining.min(self.output_cap))
     }
 }
-
-#[cfg(test)]
-mod tests;

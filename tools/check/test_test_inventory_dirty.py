@@ -53,7 +53,7 @@ class ScanTest(unittest.TestCase):
         return entries, test_inventory.scan_crate.skipped
 
     def test_an_uncommitted_test_file_is_left_out(self):
-        relative = "crates/engine/workloads/src/recurrent_reference_tests.rs"
+        relative = "crates/engine/workloads/src/tests/recurrent_reference.rs"
         included, _ = self.scan(frozenset())
         excluded, skipped = self.scan(frozenset({relative}))
         self.assertIn(relative, skipped)

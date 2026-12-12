@@ -9,15 +9,15 @@ use std::{cell::RefCell, collections::BTreeMap, marker::PhantomData, rc::Rc};
 
 /// Bound temporary sharing independently of the number of model weights.
 const MAX_BYTES: usize = 128 * MIB;
-type Key = (usize, usize, usize);
-struct Cache {
+pub(super) type Key = (usize, usize, usize);
+pub(super) struct Cache {
     device: Runtime,
-    inputs: BTreeMap<Key, Allocation<f32>>,
-    bytes: usize,
-    limit: usize,
+    pub(super) inputs: BTreeMap<Key, Allocation<f32>>,
+    pub(super) bytes: usize,
+    pub(super) limit: usize,
 }
 thread_local! {
-    static INPUTS: RefCell<Option<Cache>> = const { RefCell::new(None) };
+    pub(super) static INPUTS: RefCell<Option<Cache>> = const { RefCell::new(None) };
 }
 
 /// A nested preparation restores its caller's cache, including on error or panic.
@@ -85,6 +85,3 @@ pub(super) fn upload(
     });
     Ok(input)
 }
-
-#[cfg(test)]
-mod tests;

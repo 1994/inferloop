@@ -2,7 +2,7 @@ use super::drafter::{Drafter, Verified};
 use super::prefix_state::{DraftSnapshot, ProgramSnapshot};
 use super::profiling;
 use super::profiling::ExecutionPhase;
-use super::{
+pub(super) use super::{
     CachedMedia, CudaExecutor, ModelOutput, Sequence, SlotLease, Speculation, is_compact_readout,
     prefix,
 };
@@ -18,7 +18,7 @@ use crate::resident::DeviceProgram;
 use crate::resident::MediaRows;
 use crate::resident::dflash2::{Engine, RingSnapshot, VerifiedRows};
 use crate::resident::prefill_burst::{self, PromptBurst, SEGMENT_ROWS};
-use crate::resident::slot_batch::SlotPool;
+pub(super) use crate::resident::slot_batch::SlotPool;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
 use infer_cuda_kernels::runtime::Allocation;
 use infer_ir::{
@@ -401,7 +401,7 @@ impl CudaExecutor {
     /// With a draft loaded the pool captures the pooled speculation graph instead: every
     /// sequence speculates from its first decode step, so a decode-only pool would sit
     /// unused while squeezing admission memory.
-    fn ensure_slot_pool(&mut self) {
+    pub(super) fn ensure_slot_pool(&mut self) {
         if self.slots.is_some() || self.slots_disabled {
             return;
         }
@@ -1403,7 +1403,7 @@ fn capture_bursts(
     bursts
 }
 
-const fn burst_pays(prompts: usize, segments: usize) -> bool {
+pub(super) const fn burst_pays(prompts: usize, segments: usize) -> bool {
     prompts >= MIN_BURST_PROMPTS && prompts * MAX_SEGMENTS_PER_PROMPT >= segments
 }
 
@@ -2067,7 +2067,7 @@ impl Sequence {
     }
 
     /// Prefill one media prompt chunk with embeddings cached for the whole prompt.
-    async fn run_media(
+    pub(super) async fn run_media(
         &mut self,
         task: &ExecutionTask,
         plan: &MediaPlan,
@@ -2600,7 +2600,7 @@ async fn propose(
 
 /// Plan only for requests that fit a slot of at most `limit` positions and request its logits
 /// readout. The bucket rounds up to a power of two but never past `limit`.
-fn candidate_pool_capacity(
+pub(super) fn candidate_pool_capacity(
     states: impl Iterator<Item = (usize, OutputReadout)>,
     limit: usize,
 ) -> Option<usize> {
@@ -2622,17 +2622,6 @@ pub(super) fn pooled_envelope(physical: u64, budget: u64, active: u64, scratch: 
 
 /// Cover observed unquoted storage and one physical KV allocation quantum.
 /// Saturation terminates retries when the envelope cannot fund any complete pool.
-fn pool_retry_budget(funding: u64, quoted: u64, allocated: u64, kv_block: u64) -> u64 {
+pub(super) fn pool_retry_budget(funding: u64, quoted: u64, allocated: u64, kv_block: u64) -> u64 {
     funding.saturating_sub(allocated.saturating_sub(quoted).max(kv_block).max(1))
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
-
-#[cfg(test)]
-mod prompt_burst_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod reused_state_tests;

@@ -265,7 +265,7 @@ def check_exceptions():
                         # Conversion measurement: fixed buffers and access leases;
                         # synchronize on the owning stream before releasing storage.
                         ROOT
-                        / "crates/backend/cuda/src/tuning/attention/exact/fp8_convert_tests.rs",
+                        / "crates/backend/cuda/src/tuning/attention/tests/exact/fp8_convert.rs",
                         # Slot state aliases: source pools outlive programs and captured
                         # graphs; only the current lease holder replays on the device stream.
                         ROOT / "crates/backend/cuda/src/resident/slot_batch.rs",
@@ -499,12 +499,7 @@ PRODUCTION_ROOTS = ("crates", "tools")
 def is_test_source(path, root):
     """Whether a file is test source, where unwrapping a failed expectation is the point."""
     relative = path.relative_to(root)
-    return (
-        "tests" in relative.parts
-        or path.name == "tests.rs"
-        or path.name.endswith("_tests.rs")
-        or path.name.startswith("test_")
-    )
+    return "tests" in relative.parts or path.name.startswith("test_")
 
 
 def check_production_unwraps(root=ROOT):

@@ -85,3 +85,6 @@ pub use state_recipe::{
     StateExtent, StateLayout, StateMemory, StateRecipe, StateRegion, StateRegionKind,
     StateRegionLayout, StateReset,
 };
+
+#[cfg(test)]
+mod tests;

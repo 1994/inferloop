@@ -3,10 +3,6 @@
 #[cfg(feature = "cuda")]
 pub use infer_cuda_kernels::tile::recurrent::recurrent_prefill as kernels;
 
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
-
 /// Key/value dimension whose scalar F32 reduction trees are preserved.
 pub(super) const ORDERED_DIM: usize = 128;
 /// Independent value columns per CTA, selected by paired CUDA event measurements.
@@ -24,20 +20,12 @@ use std::cell::Cell;
 pub use workspace::Workspace;
 
 #[cfg(test)]
-#[cfg(feature = "cuda")]
-mod integration_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod benchmark_tests;
-
-#[cfg(test)]
-mod model_check_tests;
-
-#[cfg(test)]
 thread_local! {
     pub(super) static ORDERED_CAPTURE_COUNT: Cell<usize> = const { Cell::new(0) };
     pub(super) static LEGACY_CAPTURE: Cell<bool> = const { Cell::new(false) };
     // Keep convolution identical when comparing only the Delta capture policy.
     pub(super) static LEGACY_DELTA_CAPTURE: Cell<bool> = const { Cell::new(false) };
 }
+
+#[cfg(test)]
+mod tests;

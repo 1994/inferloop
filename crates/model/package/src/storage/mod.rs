@@ -8,7 +8,8 @@ pub mod package;
 pub mod ple;
 pub mod quantized;
 pub mod safetensors;
-#[cfg(test)]
-mod shards_tests;
 pub mod source;
 pub mod transform;
+
+#[cfg(test)]
+mod tests;

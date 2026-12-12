@@ -453,12 +453,6 @@ impl CudaExecutor {
     }
 }
 
-#[cfg(test)]
-mod prefix_capacity_tests;
-
-#[cfg(test)]
-mod mtp_fusion_model_tests;
-
 impl Drop for CudaExecutor {
     #[expect(
         clippy::mem_forget,
@@ -481,3 +475,6 @@ impl Drop for CudaExecutor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

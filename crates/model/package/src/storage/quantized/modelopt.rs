@@ -174,6 +174,3 @@ pub fn lookup(formats: &BTreeMap<String, Format>, tensor: &str) -> Option<Format
     }
     None
 }
-
-#[cfg(test)]
-mod tests;

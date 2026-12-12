@@ -158,7 +158,7 @@ fn launch(
     device.matvec_tiled(x, w, tiling).map(|_| ())
 }
 
-fn verify(
+pub(super) fn verify(
     device: &CudaDevice,
     x: &Allocation<f32>,
     w: &Matrix<bf16>,

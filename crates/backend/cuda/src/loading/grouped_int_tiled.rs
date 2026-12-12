@@ -182,10 +182,3 @@ impl GroupedIntTiled {
 pub const fn code_shape(format: GroupedIntFormat, rows: usize, columns: usize) -> [usize; 2] {
     [rows, CodePacking::of(format).code_bytes(columns)]
 }
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod rows_tests;

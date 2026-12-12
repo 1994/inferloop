@@ -99,3 +99,6 @@ fn capture_scope<'a>(recording: &Recording<'a>) -> Result<&'a Scope> {
 fn backend_error(error: impl Display) -> Error {
     Error::new(ErrorCode::Backend, error.to_string())
 }
+
+#[cfg(test)]
+mod tests;

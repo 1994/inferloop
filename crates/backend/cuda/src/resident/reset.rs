@@ -1,15 +1,11 @@
 //! Clearing every recurrent and rank-1 state in place, as one replayable graph.
 use super::batch;
-use super::buffers::buffer;
+pub(super) use super::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
 use infer_core::Result;
 use infer_core::TensorId;
 use infer_cuda_kernels::runtime::Graph;
 use std::collections::BTreeSet;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
 
 /// Record a clear of every state tensor except the attention caches in `kv` and the pooled key
 /// tables of `sparse` states (which may alias a slot pool's shared pages); the program owns the

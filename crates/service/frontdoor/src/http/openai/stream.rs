@@ -26,13 +26,13 @@ use std::{
 use tokio::sync::mpsc;
 
 /// Terminal marker of an `OpenAI` event stream.
-const DONE: &str = "[DONE]";
+pub(super) const DONE: &str = "[DONE]";
 /// Initial byte capacity for one serialized SSE JSON chunk.
 const SSE_JSON_CAPACITY: usize = 256;
 
 /// Lifecycle of one event stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
+pub(super) enum Phase {
     /// The role has not been published yet.
     Start,
     Running,
@@ -41,30 +41,30 @@ enum Phase {
 }
 
 /// One streamed generation in progress.
-struct Stream {
-    receiver: mpsc::Receiver<infer_core::Result<EngineOutput>>,
-    delivery: CpuPool,
+pub(super) struct Stream {
+    pub(super) receiver: mpsc::Receiver<infer_core::Result<EngineOutput>>,
+    pub(super) delivery: CpuPool,
     /// The decoder and parser leave this owner for the duration of a CPU job and come back.
-    decoder: Option<TextStreamDecoder>,
-    parser: Option<OutputStreamParser>,
+    pub(super) decoder: Option<TextStreamDecoder>,
+    pub(super) parser: Option<OutputStreamParser>,
     /// Set by prompt encoding before the first engine event; consumed once.
-    prompt_reasoning: Option<Arc<AtomicBool>>,
+    pub(super) prompt_reasoning: Option<Arc<AtomicBool>>,
     /// Serialized event payloads waiting to be written.
-    queue: VecDeque<String>,
-    id: String,
-    object: &'static str,
-    model: String,
-    created: u64,
-    chat: bool,
-    include_usage: bool,
+    pub(super) queue: VecDeque<String>,
+    pub(super) id: String,
+    pub(super) object: &'static str,
+    pub(super) model: String,
+    pub(super) created: u64,
+    pub(super) chat: bool,
+    pub(super) include_usage: bool,
     /// Whether generated text is split into content, reasoning and calls. False publishes the
     /// decoded text unchanged, which is what the complete reply does when neither tools nor
     /// thinking mode are in play.
-    parse: bool,
-    prompt_tokens: Arc<AtomicUsize>,
-    completion_tokens: usize,
-    call_index: usize,
-    phase: Phase,
+    pub(super) parse: bool,
+    pub(super) prompt_tokens: Arc<AtomicUsize>,
+    pub(super) completion_tokens: usize,
+    pub(super) call_index: usize,
+    pub(super) phase: Phase,
 }
 
 #[derive(Serialize)]
@@ -141,7 +141,7 @@ struct TextChunk<'a> {
     usage: Option<UsageValue>,
 }
 
-fn encode<T: Serialize>(value: &T) -> String {
+pub(super) fn encode<T: Serialize>(value: &T) -> String {
     let mut out = Vec::with_capacity(SSE_JSON_CAPACITY);
     if serde_json::to_writer(&mut out, value).is_err() {
         return String::new();
@@ -197,7 +197,7 @@ impl Stream {
     }
 
     /// Publish one parser event as a delta.
-    fn publish(&mut self, event: StreamEvent) {
+    pub(super) fn publish(&mut self, event: StreamEvent) {
         match event {
             StreamEvent::Text(text) => {
                 if self.chat {
@@ -285,7 +285,7 @@ impl Stream {
         }
     }
     /// Queue an error event and end the stream.
-    fn fail(&mut self, error: &Error) {
+    pub(super) fn fail(&mut self, error: &Error) {
         self.queue.push_back(encode(
             &ApiError::from(Error::new(error.code, error.message.clone())).envelope(),
         ));
@@ -293,7 +293,7 @@ impl Stream {
         self.phase = Phase::Done;
     }
     /// Terminal chunks: the finish reason, optional usage, and the stream terminator.
-    fn finish(&mut self, reason: &str, cached_tokens: usize) {
+    pub(super) fn finish(&mut self, reason: &str, cached_tokens: usize) {
         if self.chat {
             self.queue_chat(ChatDelta::default(), Some(reason));
         } else {
@@ -318,7 +318,7 @@ impl Stream {
     ///
     /// # Errors
     /// Returns a decoding or parsing error for a response that cannot be published incrementally.
-    async fn advance(&mut self, event: EngineOutput) -> infer_core::Result<()> {
+    pub(super) async fn advance(&mut self, event: EngineOutput) -> infer_core::Result<()> {
         if let Some(open) = self.prompt_reasoning.take() {
             let parser = self
                 .parser
@@ -510,6 +510,3 @@ pub(super) async fn stream(
         .keep_alive(KeepAlive::default())
         .into_response())
 }
-
-#[cfg(test)]
-mod tests;

@@ -30,11 +30,15 @@ const CUDA_RESOURCE_TIMEOUT_US: u64 = 120_000_000;
 /// Tokens of one sequence in the backend's multi-sequence prompt graph. An automatic round
 /// funds one for every sequence, so a burst of short prompts enters together and shares one
 /// weight pass; a model whose chunk is already that wide keeps its one-chunk round.
-const CUDA_PROMPT_SEGMENT_TOKENS: usize = 64;
+pub(super) const CUDA_PROMPT_SEGMENT_TOKENS: usize = 64;
 
 /// What a program's workspace is checked against: the device's state capacity. What a pool already
 /// captured is not a limit on the program, or a pool funded to its envelope would refuse to start.
-fn program_workspace_limit(capacity: Option<u64>, free: Option<u64>, memory: u64) -> u64 {
+pub(super) fn program_workspace_limit(
+    capacity: Option<u64>,
+    free: Option<u64>,
+    memory: u64,
+) -> u64 {
     capacity.or(free).unwrap_or(memory)
 }
 
@@ -107,7 +111,12 @@ pub fn derive_config(
 /// budget, every decode waits until the prompt finishes. Explicit token limits are retained.
 /// An automatic round also funds `segment` prompt tokens per sequence when the backend
 /// replays several prompts through one graph (zero otherwise).
-fn prefill_limits(config: &mut RuntimeConfig, width: usize, automatic: bool, segment: usize) {
+pub(super) fn prefill_limits(
+    config: &mut RuntimeConfig,
+    width: usize,
+    automatic: bool,
+    segment: usize,
+) {
     config.scheduler.prefill_chunk_tokens = config.scheduler.prefill_chunk_tokens.max(width);
     let decode_slots = if automatic {
         config.max_num_seqs.saturating_sub(1)
@@ -150,6 +159,3 @@ fn encoder_limits(config: &mut RuntimeConfig, model: &ModelIr) {
         .saturating_add(ENCODER_BATCH_SEQS);
     config.num_gpu_blocks = config.num_gpu_blocks.max(needed_pages);
 }
-
-#[cfg(test)]
-mod tests;

@@ -8,10 +8,10 @@ use super::{
 };
 #[cfg(test)]
 #[cfg(feature = "cuda")]
-use crate::attention::benchmark_tests::REPEATS;
+use crate::attention::tests::benchmark::REPEATS;
 #[cfg(test)]
 #[cfg(feature = "cuda")]
-use crate::attention::benchmark_tests::measure;
+use crate::attention::tests::benchmark::measure;
 use crate::attention::tile_rows;
 use crate::device::vision_position::DeviceTaps;
 use crate::device::{CudaDevice, device_error};
@@ -31,9 +31,6 @@ use infer_model_input::vision::rope_frequencies;
 use infer_model_input::vision::row_tile;
 use infer_spi::ModalityEncoder;
 use std::env::var;
-
-#[cfg(test)]
-mod projection_output_tests;
 
 /// Token tile of every vision projection, matching the prompt GEMM.
 pub(super) const TOKEN_TILE: usize = 32;

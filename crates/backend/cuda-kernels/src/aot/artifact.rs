@@ -112,6 +112,3 @@ fn hex(bytes: &[u8]) -> String {
     }
     output
 }
-
-#[cfg(test)]
-mod tests;

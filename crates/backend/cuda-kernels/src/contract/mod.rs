@@ -76,3 +76,6 @@ pub use ple::{DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherP
 pub use recording::{Foreign, Recording};
 pub use target::Arch;
 pub use vision::{Gelu, Pack, PositionTaps, Vision, VisionDense, VisionNorm, VisionRope};
+
+#[cfg(test)]
+mod tests;

@@ -194,6 +194,3 @@ struct PendingCache {
     entries: Vec<PendingPrefix>,
     bytes: u64,
 }
-
-#[cfg(test)]
-mod tests;

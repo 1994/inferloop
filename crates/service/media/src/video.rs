@@ -16,10 +16,10 @@ const RGB_CHANNELS: usize = 3;
 /// Video stream properties and its exact decoded frame count.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VideoMetadata {
-    width: u32,
-    height: u32,
-    fps: f64,
-    frames: usize,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) fps: f64,
+    pub(super) frames: usize,
 }
 
 impl VideoMetadata {
@@ -135,14 +135,14 @@ fn parse_metadata(stream: &Value) -> Result<VideoMetadata> {
 /// The input file must remain available until the stream is finished or dropped. Dropping this
 /// value terminates the child. Partial reads are retained if a `next_frame` future is cancelled.
 pub struct SampledVideo {
-    child: Child,
-    stdout: ChildStdout,
-    metadata: VideoMetadata,
-    frame_bytes: usize,
-    buffer: Vec<u8>,
-    filled: usize,
-    remaining: usize,
-    complete: bool,
+    pub(super) child: Child,
+    pub(super) stdout: ChildStdout,
+    pub(super) metadata: VideoMetadata,
+    pub(super) frame_bytes: usize,
+    pub(super) buffer: Vec<u8>,
+    pub(super) filled: usize,
+    pub(super) remaining: usize,
+    pub(super) complete: bool,
 }
 
 impl SampledVideo {
@@ -285,6 +285,3 @@ fn selection(indices: &[usize]) -> String {
     let right = selection(&indices[middle..]);
     format!("if(lt(n\\,{})\\,{left}\\,{right})", indices[middle])
 }
-
-#[cfg(test)]
-mod tests;

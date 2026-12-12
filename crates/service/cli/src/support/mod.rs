@@ -32,3 +32,6 @@ mod agent;
 
 #[cfg(native_backend)]
 pub use agent::agent;
+
+#[cfg(test)]
+mod tests;

@@ -137,6 +137,3 @@ impl AttentionDescriptor {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -9,14 +9,10 @@ use infer_cuda_kernels::contract::PositionTaps;
 use infer_cuda_kernels::runtime::Allocation;
 use infer_cuda_kernels::runtime::bf16;
 
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod tests;
-
 /// Bilinear interpolation takes two taps on each image axis.
 const TAPS: usize = 4;
 /// Rows in one position-gather tile.
-const TOKEN_TILE: usize = 32;
+pub(super) const TOKEN_TILE: usize = 32;
 /// Channels in one position-gather tile.
 const COLUMN_TILE: usize = 64;
 

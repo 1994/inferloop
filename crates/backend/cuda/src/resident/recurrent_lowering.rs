@@ -171,6 +171,3 @@ pub(super) fn lower(recurrence: Recurrence, mode: Mode) -> Lowering {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

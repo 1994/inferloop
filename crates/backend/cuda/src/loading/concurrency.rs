@@ -23,7 +23,7 @@ const ENCODER_REFERENCE_SEQ_TOKENS: usize = 512;
 /// Target concurrent encoder sequences per SM before rounding up to a power of two.
 const ENCODER_SEQS_PER_SM: usize = 2;
 /// Protocol upper bound matching the frontdoor batch channel capacity.
-const MAX_ENCODER_CONCURRENT_SEQS: usize = 256;
+pub(super) const MAX_ENCODER_CONCURRENT_SEQS: usize = 256;
 /// Tensor core rates of the device, read by this graph's precisions.
 #[derive(Clone, Copy)]
 struct Rates(TensorRates);
@@ -73,7 +73,7 @@ fn elements(sizes: &BTreeMap<TensorId, usize>, id: TensorId) -> Result<usize> {
 /// Harmonic mixed-precision roofline: bytes/BW divided by sum(2*parameters/peak)
 /// and target tokens per sequence per replay. Equal-precision graphs reduce to the
 /// documented (peak/BW)*(bytes/parameters)/(2*tokens) formula.
-fn bound(
+pub(super) fn bound(
     memory_bytes: u128,
     normalized_flops: u128,
     chip_peak: u128,
@@ -98,7 +98,7 @@ fn bound(
 }
 /// Derive default encoder concurrency from device memory budget, SM count, and model activation
 /// footprint per token rather than a hardcoded constant.
-fn derive_encoder_concurrency(
+pub(super) fn derive_encoder_concurrency(
     state_budget: u64,
     multiprocessors: u32,
     activation_bytes_per_token: usize,
@@ -237,5 +237,3 @@ impl LoadedModel {
         Ok(result)
     }
 }
-#[cfg(test)]
-mod tests;
