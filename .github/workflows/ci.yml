@@ -1,7 +1,7 @@
 name: quality
 # Documentation-only changes run `.github/workflows/docs.yml` instead: the full matrix here
-# spends four package builds and two macOS runners on a markdown edit, and none of that can be
-# affected by prose. Anything touching code still runs every gate.
+# spends heavy Rust, CUDA, and macOS runners on a markdown edit, and none of that can be
+# affected by prose. `docs.yml` runs `make check-tools` once for every PR.
 #
 # Changes are gated by their pull request, not by the push: a merged PR already passed this
 # matrix, so main does not rerun it. Release tags and the merge queue run it, and
@@ -29,24 +29,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # `make check-rust` split into its three gate.sh parts, which run as parallel jobs; each keeps
+  # `make check-rust` split into parallel jobs plus narrowed macOS/Metal coverage; each keeps
   # its own build cache because the parts build different profiles and targets.
   rust:
     name: Rust ${{ matrix.part }} (${{ matrix.os }})
+    env:
+      CARGO_INCREMENTAL: '0'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
-        part: [rust-lint, test, rust-release]
-        # macOS arm64 runners are capacity-constrained and billed at a premium: the Linux part
-        # builds this same no-default-features release configuration, and release tags build
-        # the macOS packages. The lint part is OS-independent except for the Metal backend, which
-        # compiles only on macOS; the macOS test job lints those crates instead.
-        exclude:
-          - os: macos-15
-            part: rust-release
-          - os: macos-15
+        include:
+          - os: ubuntu-24.04
             part: rust-lint
+            workspaces: |
+              . -> target
+              tools/bench/containers -> tools/bench/containers/target
+          - os: ubuntu-24.04
+            part: test
+            workspaces: '. -> target'
+          - os: ubuntu-24.04
+            part: rust-release
+            workspaces: '. -> target'
+          # macOS arm64 runners are capacity-constrained and billed at a premium: narrow CI tests
+          # and clippy to the crates with macOS- or Metal-specific code.
+          - os: macos-15
+            part: test-macos
+            workspaces: '. -> target'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -62,7 +70,8 @@ jobs:
         with:
           shared-key: ${{ matrix.os }}-${{ matrix.part }}
           cache-workspace-crates: true
-      # Only the test suite spawns ffmpeg/ffprobe.
+          workspaces: ${{ matrix.workspaces }}
+      # Only the Linux full workspace test suite spawns ffmpeg/ffprobe.
       - name: Cache ffmpeg packages
         if: runner.os == 'Linux' && matrix.part == 'test'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -104,38 +113,30 @@ jobs:
           bounded_apt install --yes --no-install-recommends ffmpeg
           ffmpeg -version >/dev/null
           ffprobe -version >/dev/null
-      - name: Install media subprocesses (ffmpeg, ffprobe)
-        if: runner.os == 'macOS' && matrix.part == 'test'
-        run: brew install ffmpeg
-      - run: ./tools/check/gate.sh ${{ matrix.part }}
-      # `infer-backend-metal` and the CLI's Metal selection compile only on macOS, so Linux lint
-      # never sees them.
-      - name: Metal lint
-        if: runner.os == 'macOS' && matrix.part == 'test'
-        run: cargo clippy --locked -p infer-backend-metal -p infer-cli --all-targets -- -D warnings
+      - run: |
+          if [[ "${{ matrix.part }}" == test* ]]; then
+            export CARGO_PROFILE_DEV_DEBUG=line-tables-only
+          fi
+          ./tools/check/gate.sh "${{ matrix.part }}"
       - name: Linux placement acceptance
         if: runner.os == 'Linux' && matrix.part == 'rust-release'
         run: make check-linux
 
-  tools:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - run: |
-          python3 -m venv "$RUNNER_TEMP/quality-tools"
-          "$RUNNER_TEMP/quality-tools/bin/pip" install uv==0.10.12
-          echo "$RUNNER_TEMP/quality-tools/bin" >> "$GITHUB_PATH"
-      - run: make check-tools
-
   msrv:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
           toolchain: 1.90.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: msrv-1.90.0
+          cache-workspace-crates: true
+          workspaces: '. -> target/msrv'
       - run: make check-msrv
 
   # Secrets are scanned on every change; dependency audits run from `security.yml`.
@@ -146,15 +147,26 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-gitleaks-${{ runner.os }}-${{ runner.arch }}-v8.24.3
       - run: ./tools/check/gate.sh secrets
 
-  # The header-only half of the CUDA gate. It compiles, lints and tests the cuda-gated modules,
-  # which no other job does: `packages` builds the cuda feature but not the test targets, so a
-  # test-only break there stays invisible. No device is opened, so a hosted runner is enough.
+  # The header-only half of the CUDA gate, split into lint/doc and hosted-test jobs in parallel.
+  # No device is opened, so a hosted runner is enough.
   cuda:
-    name: CUDA (headers, no GPU)
+    name: CUDA ${{ matrix.part }} (headers)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [cuda-hosted-lint, cuda-hosted-test]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
@@ -208,10 +220,10 @@ jobs:
           echo "CUDA_TOOLKIT_CACHE_KEY=$(dpkg-query -W -f='${Package}=${Version}\n' cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 cuda-nvcc-13-2 | sort | paste -sd, -)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: cuda-hosted
+          shared-key: ${{ matrix.part }}
           cache-workspace-crates: true
           env-vars: CUDA_HOME CUDA_TOOLKIT_PATH CUDA_TOOLKIT_TARGET_DIR CUDA_TOOLKIT_CACHE_KEY
-      - run: make test-cuda-hosted
+      - run: ./tools/check/gate.sh ${{ matrix.part }}
 
   # AOT kernel profile: builds without a CUDA toolkit or headers, so a hosted runner is enough.
   # This job is the proof that the profile does not silently grow a toolkit dependency.
@@ -219,6 +231,8 @@ jobs:
     name: CUDA AOT (no toolkit)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
@@ -337,7 +351,7 @@ jobs:
 
   quality-gate:
     if: ${{ always() }}
-    needs: [rust, tools, msrv, secrets, packages, cuda, cuda-aot]
+    needs: [rust, msrv, secrets, packages, cuda, cuda-aot]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
