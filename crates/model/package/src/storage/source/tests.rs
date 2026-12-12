@@ -244,6 +244,10 @@ fn a_component_directory_package_reads_the_claimed_component_and_root_assets()
     // What the root lacks comes from the model component.
     assert_eq!(source.generation_config()?["top_k"], 7);
     assert_eq!(source.hf_quant_config()?.as_deref(), Some(b"{}".as_slice()));
+    assert_eq!(
+        source.component_configs().get("talker").map(Vec::as_slice),
+        Some(UNCLAIMED.as_bytes())
+    );
     remove_dir_all(&root)?;
     Ok(())
 }

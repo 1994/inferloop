@@ -1,9 +1,24 @@
+use super::pipeline::{CODE2WAV_STAGE, TALKER_STAGE, THINKER_STAGE};
 use super::{QwenOmniProvider, stored_merger_name};
-use infer_core::{Error, ModelId, Result};
-use infer_ir::TensorStorage;
-use infer_ir::{FeedForward, Modality};
+use crate::{PackageProbe, QwenProvider};
+use infer_core::{Error, ErrorCode, ModelId, Result};
+use infer_ir::{FeedForward, Head, Mixer, Modality, StageKind, Tap, TensorStorage};
 use infer_spi::{EncoderTower, ImportedModel, ModalityEncoder, ModelProvider};
 use std::collections::BTreeSet;
+use std::env::temp_dir;
+use std::fs::{create_dir_all, remove_dir_all, write};
+use std::path::PathBuf;
+use std::process::id;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir_path(label: &str) -> PathBuf {
+    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let path = temp_dir().join(format!("infer-omni-{label}-{}-{seq}", id()));
+    create_dir_all(&path).unwrap();
+    path
+}
 
 /// Audio tensors of the released thinker: 16 per layer over 32 layers, the three convolutions
 /// with their biases, `conv_out`, and the `ln_post`, `proj1` and `proj2` pairs.
@@ -72,13 +87,78 @@ const THINKER_FIELDS: &str = r#"
     }
 "#;
 
+const TALKER_FIELDS: &str = r#"
+    "accept_hidden_layer": 24,
+    "thinker_hidden_size": 2048,
+    "num_code_groups": 16,
+    "dtype": "bfloat16",
+    "code_predictor_config": {
+        "num_hidden_layers": 5,
+        "hidden_size": 1024,
+        "intermediate_size": 3072,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "num_code_groups": 16,
+        "vocab_size": 2048
+    },
+    "text_config": {
+        "hidden_size": 1024,
+        "vocab_size": 3072,
+        "num_hidden_layers": 20,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "intermediate_size": 2048,
+        "moe_intermediate_size": 384,
+        "shared_expert_intermediate_size": 768,
+        "num_experts": 128,
+        "num_experts_per_tok": 6,
+        "norm_topk_prob": true,
+        "decoder_sparse_step": 1,
+        "mlp_only_layers": [],
+        "max_position_embeddings": 65536,
+        "rms_norm_eps": 1e-06,
+        "rope_theta": 1000000,
+        "rope_scaling": {
+            "interleaved": true,
+            "mrope_section": [24, 20, 20],
+            "rope_type": "default",
+            "type": "default"
+        },
+        "hidden_act": "silu",
+        "attention_bias": false
+    }
+"#;
+
+const CODE2WAV_FIELDS: &str = r#"
+    "dtype": "bfloat16",
+    "hidden_act": "silu",
+    "attention_bias": false,
+    "hidden_size": 1024,
+    "intermediate_size": 3072,
+    "num_hidden_layers": 8,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 16,
+    "sliding_window": 72,
+    "max_position_embeddings": 8000,
+    "rms_norm_eps": 1e-05,
+    "rope_theta": 10000,
+    "codebook_size": 2048,
+    "semantic_codebook_size": 4096,
+    "num_quantizers": 16,
+    "decoder_dim": 1536,
+    "upsampling_ratios": [2, 2],
+    "upsample_rates": [8, 5, 4, 3]
+"#;
+
 fn combined() -> String {
     format!(
         r#"{{"architectures": ["Qwen3OmniMoeForConditionalGeneration"],
             "model_type": "qwen3_omni_moe",
             "enable_audio_output": true,
-            "talker_config": {{"accept_hidden_layer": 24}},
-            "code2wav_config": {{"num_quantizers": 16}},
+            "talker_config": {{{TALKER_FIELDS}}},
+            "code2wav_config": {{{CODE2WAV_FIELDS}}},
             "thinker_config": {{"model_type": "qwen3_omni_moe_thinker", {THINKER_FIELDS}}}}}"#
     )
 }
@@ -87,6 +167,20 @@ fn component() -> String {
     format!(
         r#"{{"architectures": ["Qwen3OmniMoeThinkerForConditionalGeneration"],
             "model_type": "qwen3_omni_moe_thinker", {THINKER_FIELDS}}}"#
+    )
+}
+
+fn talker_component() -> String {
+    format!(
+        r#"{{"architectures": ["Qwen3OmniMoeTalkerForConditionalGeneration"],
+            {TALKER_FIELDS}}}"#
+    )
+}
+
+fn code2wav_component() -> String {
+    format!(
+        r#"{{"architectures": ["Qwen3OmniMoeCode2Wav"],
+            {CODE2WAV_FIELDS}}}"#
     )
 }
 
@@ -221,7 +315,7 @@ fn an_audio_encoder_with_another_activation_is_unsupported() {
         .import(ModelId::ONE, config.as_bytes())
         .err()
         .map(|error| error.code);
-    assert_eq!(error, Some(infer_core::ErrorCode::Unsupported));
+    assert_eq!(error, Some(ErrorCode::Unsupported));
 }
 
 #[test]
@@ -256,10 +350,7 @@ fn an_unrelated_model_type_is_rejected_as_unsupported() {
     let error = QwenOmniProvider
         .import(ModelId::ONE, br#"{"model_type": "qwen3_omni_moe_talker"}"#)
         .err();
-    assert_eq!(
-        error.map(|error| error.code),
-        Some(infer_core::ErrorCode::Unsupported)
-    );
+    assert_eq!(error.map(|error| error.code), Some(ErrorCode::Unsupported));
 }
 
 #[test]
@@ -318,4 +409,204 @@ fn canonical_merger_tensors_map_to_the_omni_spelling() {
     ] {
         assert_eq!(stored_merger_name(untouched), None, "{untouched}");
     }
+}
+
+fn assert_talker_stage(pipeline: &infer_ir::Pipeline, prefix: &str, dir: Option<&str>) {
+    let talker = pipeline.stage(TALKER_STAGE).unwrap();
+    assert_eq!(talker.kind, StageKind::Autoregressive);
+    assert_eq!(talker.weight_prefix, prefix);
+    assert_eq!(talker.component_dir.as_deref(), dir);
+    assert_eq!(talker.model.hidden_size, 1024);
+    assert_eq!(talker.model.vocab_size, 3072);
+    assert_eq!(talker.model.mixers.len(), 20);
+    assert!(matches!(
+        talker.model.feed_forward,
+        FeedForward::Moe {
+            experts: 128,
+            active: 6,
+            intermediate: 384,
+            normalize_topk: true,
+            shared_intermediate: Some(768),
+            ..
+        }
+    ));
+    let talker_rotary = talker.model.position.rotary().unwrap();
+    assert_eq!(talker_rotary.multimodal_sections, [24, 20, 20]);
+    assert!(talker_rotary.interleaved);
+}
+
+fn assert_code2wav_stage(pipeline: &infer_ir::Pipeline, prefix: &str, dir: Option<&str>) {
+    let code2wav = pipeline.stage(CODE2WAV_STAGE).unwrap();
+    assert!(matches!(
+        code2wav.kind,
+        StageKind::Streaming { carried_bytes } if carried_bytes > 0
+    ));
+    assert_eq!(code2wav.weight_prefix, prefix);
+    assert_eq!(code2wav.component_dir.as_deref(), dir);
+    assert_eq!(code2wav.model.heads, [Head::Audio]);
+    assert_eq!(code2wav.model.vocab_size, 4096);
+    assert_eq!(code2wav.model.mixers.len(), 8);
+    assert!(matches!(
+        code2wav.model.mixers[0],
+        Mixer::Attention {
+            query_heads: 16,
+            kv_heads: 16,
+            head_dim: 64,
+            sliding_window: Some(72),
+            ..
+        }
+    ));
+}
+
+fn assert_omni_three_stage_pipeline(
+    pipeline: &infer_ir::Pipeline,
+    expected_prefixes: [&str; 3],
+    expected_dirs: [Option<&str>; 3],
+) {
+    assert_eq!(pipeline.stages.len(), 3);
+    assert_eq!(pipeline.links.len(), 3);
+    assert!(!pipeline.is_single_stage());
+    assert!(pipeline.validate().is_ok());
+
+    let thinker = pipeline.stage(THINKER_STAGE).unwrap();
+    assert_eq!(thinker.kind, StageKind::Autoregressive);
+    assert_eq!(thinker.weight_prefix, expected_prefixes[0]);
+    assert_eq!(thinker.component_dir.as_deref(), expected_dirs[0]);
+    assert_eq!(thinker.model.mixers.len(), 48);
+
+    assert_talker_stage(pipeline, expected_prefixes[1], expected_dirs[1]);
+    assert_code2wav_stage(pipeline, expected_prefixes[2], expected_dirs[2]);
+
+    assert_eq!(
+        pipeline.links[0].from,
+        (THINKER_STAGE, Tap::Hidden { layer: 24 })
+    );
+    assert_eq!(pipeline.links[0].to, TALKER_STAGE);
+    assert_eq!(pipeline.links[1].from, (THINKER_STAGE, Tap::TokenEmbedding));
+    assert_eq!(pipeline.links[1].to, TALKER_STAGE);
+    assert_eq!(
+        pipeline.links[2].from,
+        (TALKER_STAGE, Tap::Frames { groups: 16 })
+    );
+    assert_eq!(pipeline.links[2].to, CODE2WAV_STAGE);
+}
+
+#[test]
+fn combined_audio_enabled_declares_three_stage_pipeline() -> Result<()> {
+    let config = combined();
+    let imported = QwenOmniProvider.import(ModelId::ONE, config.as_bytes())?;
+    let pipeline = QwenOmniProvider.pipeline(&imported)?;
+    assert_omni_three_stage_pipeline(
+        &pipeline,
+        ["thinker.", "talker.", "code2wav."],
+        [None, None, None],
+    );
+    Ok(())
+}
+
+#[test]
+fn combined_audio_disabled_and_standalone_thinker_stay_single_stage() -> Result<()> {
+    let disabled = combined().replace(
+        r#""enable_audio_output": true"#,
+        r#""enable_audio_output": false"#,
+    );
+    for config in [disabled, component()] {
+        let imported = QwenOmniProvider.import(ModelId::ONE, config.as_bytes())?;
+        assert!(imported.pipeline.is_none());
+        let pipeline = QwenOmniProvider.pipeline(&imported)?;
+        assert!(pipeline.is_single_stage());
+        assert_eq!(pipeline.stages[0].id, THINKER_STAGE);
+    }
+    Ok(())
+}
+
+#[test]
+fn split_directory_package_imports_all_three_omni_stages() -> Result<()> {
+    let root = temp_dir_path("split");
+    for (dir, cfg) in [
+        ("thinker", component()),
+        ("talker", talker_component()),
+        ("code2wav", code2wav_component()),
+    ] {
+        create_dir_all(root.join(dir)).unwrap();
+        write(root.join(dir).join("config.json"), cfg).unwrap();
+    }
+    let probe = PackageProbe::open(&root, ModelId::ONE)?;
+    let pipeline = probe.provider().pipeline(probe.imported())?;
+    assert_omni_three_stage_pipeline(
+        &pipeline,
+        ["", "", ""],
+        [Some("thinker"), Some("talker"), Some("code2wav")],
+    );
+    assert!(probe.source().component_configs().contains_key("talker"));
+    assert!(probe.source().component_configs().contains_key("code2wav"));
+    assert!(probe.source().component_dir("talker")?.ends_with("talker"));
+    assert!(
+        probe
+            .source()
+            .component_dir("code2wav")?
+            .ends_with("code2wav")
+    );
+    remove_dir_all(root).unwrap();
+    Ok(())
+}
+
+#[test]
+fn incomplete_split_directory_is_rejected() {
+    let root = temp_dir_path("incomplete");
+    for (dir, cfg) in [("thinker", component()), ("talker", talker_component())] {
+        create_dir_all(root.join(dir)).unwrap();
+        write(root.join(dir).join("config.json"), cfg).unwrap();
+    }
+    let error = PackageProbe::open(&root, ModelId::ONE).err();
+    assert_eq!(error.map(|e| e.code), Some(ErrorCode::InvalidInput));
+    remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stage_graph_lowers_thinker_and_marks_talker_and_code2wav_unsupported() -> Result<()> {
+    let config = combined();
+    let imported = QwenOmniProvider.import(ModelId::ONE, config.as_bytes())?;
+    let pipeline = QwenOmniProvider.pipeline(&imported)?;
+    assert!(
+        QwenOmniProvider
+            .stage_graph(pipeline.stage(THINKER_STAGE).unwrap())?
+            .hidden
+            .is_some()
+    );
+    for stage_id in [TALKER_STAGE, CODE2WAV_STAGE] {
+        let error = QwenOmniProvider
+            .stage_graph(pipeline.stage(stage_id).unwrap())
+            .err()
+            .map(|e| e.code);
+        assert_eq!(error, Some(ErrorCode::Unsupported));
+    }
+    Ok(())
+}
+
+#[test]
+fn single_stage_provider_uses_default_pipeline() -> Result<()> {
+    let qwen_cfg = br#"{
+        "architectures": ["Qwen3ForCausalLM"],
+        "model_type": "qwen3",
+        "hidden_size": 64,
+        "vocab_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "intermediate_size": 128,
+        "max_position_embeddings": 1024
+    }"#;
+    let imported = QwenProvider.import(ModelId::ONE, qwen_cfg)?;
+    let pipeline = QwenProvider.pipeline(&imported)?;
+    assert!(pipeline.is_single_stage());
+    assert!(pipeline.links.is_empty());
+    assert!(
+        QwenProvider
+            .stage_graph(&pipeline.stages[0])?
+            .hidden
+            .is_some()
+    );
+    Ok(())
 }

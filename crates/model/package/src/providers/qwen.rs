@@ -81,6 +81,8 @@ struct RopeConfig {
     #[serde(default)]
     mrope_interleaved: bool,
     #[serde(default)]
+    interleaved: bool,
+    #[serde(default)]
     rope_type: Option<String>,
 }
 /// `RoPE` theta applied when the model configuration omits it.
@@ -344,6 +346,7 @@ fn import_backbone(id: ModelId, backbone: Backbone<'_>) -> Result<ImportedModel>
             partial_rotary_factor: text.partial_rotary_factor,
             mrope_section: vec![],
             mrope_interleaved: false,
+            interleaved: false,
             rope_type: None,
         });
     if rope.rope_type.as_deref().is_some_and(|s| s != "default") {
@@ -361,7 +364,7 @@ fn import_backbone(id: ModelId, backbone: Backbone<'_>) -> Result<ImportedModel>
             rope_theta: rope.rope_theta.unwrap_or(text.rope_theta),
             rotary_fraction: rope.partial_rotary_factor,
             multimodal_sections: rope.mrope_section,
-            interleaved: rope.mrope_interleaved,
+            interleaved: rope.mrope_interleaved || rope.interleaved,
         }),
         norm_epsilon: text.rms_norm_eps,
     };

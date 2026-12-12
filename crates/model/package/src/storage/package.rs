@@ -150,7 +150,7 @@ impl ModelPackage {
         let source = PackageSource::open_with(registry, root)?;
         let config = source.require_config_bounded(CONFIG_MAX_BYTES)?;
         let provider = registry.resolve(config)?;
-        let imported = provider.import(id, config)?;
+        let imported = provider.import_components(id, config, source.component_configs())?;
         let graph = provider.graph(&imported.model)?;
         let TensorFiles { shards, tensor_map } = source.tensor_files()?;
         let root = source.root().to_owned();

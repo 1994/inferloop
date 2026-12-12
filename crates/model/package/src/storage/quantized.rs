@@ -401,7 +401,7 @@ impl QuantizedPackage {
             validate_groups(quant)?;
         }
         let provider = registry.resolve(config)?;
-        let mut imported = provider.import(id, config)?;
+        let mut imported = provider.import_components(id, config, source.component_configs())?;
         let TensorFiles { shards, tensor_map } = source.tensor_files()?;
         let modelopt = modelopt_groups
             .map(|groups| modelopt::formats(&groups, tensor_map.keys().map(String::as_str)))

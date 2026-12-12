@@ -213,6 +213,7 @@ pub enum Head {
     Classification,
     Reward,
     LateInteraction,
+    Audio,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelIr {
