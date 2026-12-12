@@ -848,9 +848,12 @@ __global__ void rec_chunk_prepare(
     __syncthreads();
 
     // Exact unit-lower-triangular forward substitution for U = T(b*V) and W = T(b*exp(g)*K).
+    // Per-thread columns live in padded shared rows: a local array of 64 floats spills.
+    __shared__ float s_u_col[WARP_SIZE][MAX_CHUNK + 1];
+    __shared__ float s_w_col[WARP_SIZE][MAX_CHUNK + 1];
     for (int d = tid; d < dim; d += WARP_SIZE) {
-        float u_col[MAX_CHUNK];
-        float w_col[MAX_CHUNK];
+        float* u_col = s_u_col[tid];
+        float* w_col = s_w_col[tid];
         for (int i = 0; i < c_len; ++i) {
             const int lane_i = row_beg + i;
             const bool active = (lane_i < count) && (base + lane_i + offset >= 0);
@@ -954,13 +957,14 @@ __global__ void rec_chunk_scan(
                 }
             }
             carried = warp_sum(carried);
+            const int64_t p_row = (static_cast<int64_t>(head) * lanes + lane) * chunk;
+            float p_part = 0.0f;
+            for (int j = tid; j < c_len; j += WARP_SIZE) {
+                p_part += bf16_load(p, p_row + j) * s_upd[j];
+            }
+            p_part = warp_sum(p_part);
             if (tid == 0) {
-                float p_acc = carried;
-                const int64_t p_row = (static_cast<int64_t>(head) * lanes + lane) * chunk;
-                for (int j = 0; j < c_len; ++j) {
-                    p_acc += bf16_load(p, p_row + j) * s_upd[j];
-                }
-                out[(static_cast<int64_t>(head) * lanes + lane) * dim + v_col] = p_acc;
+                out[(static_cast<int64_t>(head) * lanes + lane) * dim + v_col] = carried + p_part;
             }
         }
 
