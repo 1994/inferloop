@@ -1120,20 +1120,10 @@ impl CudaExecutor {
         Ok(())
     }
 
-    /// Assign slots to one eligible segment, replay it and commit the results.
-    /// Returns the batched task indices; unassigned tasks are left for the serial path.
-    /// Bound sequences always batch (their state lives in the slot), while unbound ones
-    /// only bind when at least two lanes share a plain decode replay. An existing
-    /// verification pool can accept one lane without recreating private checkpoints.
-    async fn execute_slot_segment(
-        &mut self,
-        tasks: &[ExecutionTask],
-        segment: Range<usize>,
-        outputs: &mut [Option<TaskOutput>],
-    ) -> Result<Vec<usize>> {
-        // Pack leased slots into the lowest indices so a shrunken tail replays a narrow rung
-        // instead of the full-width graph. Only slots every busy sequence leases may move; a
-        // prefill home stays where its prompt graph writes it.
+    /// Pack leased slots into the lowest indices so a shrunken tail replays a narrow rung
+    /// instead of the full-width graph. Only slots every busy sequence leases may move; a
+    /// prefill home stays where its prompt graph writes it.
+    fn compact_slots(&mut self) -> Result<()> {
         let device = self.loaded.device();
         let compacted = {
             let Some(pool) = self.slots.as_mut() else {
@@ -1162,16 +1152,33 @@ impl CudaExecutor {
                 Vec::new()
             }
         };
-        if !compacted.is_empty() {
-            for state in self.states.values_mut() {
-                if let Some(lease) = state.slot.as_mut()
-                    && let Some(&(_, to)) = compacted.iter().find(|&&(from, _)| from == lease.slot)
-                {
-                    lease.slot = to;
-                }
-            }
-            self.drafter.remap_slots(device, &compacted)?;
+        if compacted.is_empty() {
+            return Ok(());
         }
+        for state in self.states.values_mut() {
+            if let Some(lease) = state.slot.as_mut()
+                && let Some(&(_, to)) = compacted.iter().find(|&&(from, _)| from == lease.slot)
+            {
+                lease.slot = to;
+            }
+        }
+        self.drafter.remap_slots(device, &compacted)?;
+        Ok(())
+    }
+
+    /// Assign slots to one eligible segment, replay it and commit the results.
+    /// Returns the batched task indices; unassigned tasks are left for the serial path.
+    /// Bound sequences always batch (their state lives in the slot), while unbound ones
+    /// only bind when at least two lanes share a plain decode replay. An existing
+    /// verification pool can accept one lane without recreating private checkpoints.
+    async fn execute_slot_segment(
+        &mut self,
+        tasks: &[ExecutionTask],
+        segment: Range<usize>,
+        outputs: &mut [Option<TaskOutput>],
+    ) -> Result<Vec<usize>> {
+        self.compact_slots()?;
+        let device = self.loaded.device();
         let pool = self
             .slots
             .as_mut()

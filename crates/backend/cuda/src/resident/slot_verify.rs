@@ -1056,12 +1056,7 @@ impl SlotVerifyGraph {
     }
 
     /// Move one slot's draft feature rows after the pool packed it into another slot.
-    pub(crate) fn move_features(
-        &mut self,
-        from: usize,
-        to: usize,
-        device: &CudaDevice,
-    ) -> Result<()> {
+    pub(crate) fn move_features(&self, from: usize, to: usize, device: &CudaDevice) -> Result<()> {
         let Some(features) = self.features.as_ref() else {
             return Ok(());
         };

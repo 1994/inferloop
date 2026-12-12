@@ -771,7 +771,10 @@ impl Engine {
         let mut seen = vec![false; slots];
         for &(slot, ring, anchor, position) in requests {
             if slot >= slots || seen[slot] || ring >= self.rings.count {
-                return Err(Error::invalid("DFlash2 block request"));
+                return Err(Error::invalid(format!(
+                    "DFlash2 block request slot={slot} slots={slots} ring={ring} rings={} seen={seen:?}",
+                    self.rings.count
+                )));
             }
             seen[slot] = true;
             let ring = i32::try_from(ring).map_err(device_error)?;
