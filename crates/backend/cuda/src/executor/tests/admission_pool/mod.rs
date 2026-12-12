@@ -486,3 +486,53 @@ fn cold_dflash2_keeps_its_draft_timeline() -> Result<()> {
 
 mod recurrent_drift;
 mod recurrent_profile;
+
+/// A pooled draft sizes its pool by memory alone, so the bounds it reports must hold for the
+/// width it selected: H200 rejected startup with "backend concurrency bounds are inconsistent"
+/// when a `DFlash2` pool was funded wider than the roofline it reported. A roofline of one forces
+/// that shape on any device the pool fits two sequences on.
+#[test]
+#[ignore = "cuda-model: requires CUDA and explicit target/draft checkpoints"]
+fn a_pooled_draft_reports_bounds_its_selected_width_satisfies() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let loaded = LoadedModel::open(
+        CudaDevice::new(0)?,
+        var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
+        ModelId::ONE,
+        LoadOptions {
+            draft_model: Some(
+                var("INFER_TEST_DRAFT")
+                    .map_err(|error| Error::invalid(error.to_string()))?
+                    .into(),
+            ),
+            autotune: false,
+            media: infer_model_input::MediaLimits::NONE,
+            ..LoadOptions::default()
+        },
+    )?;
+    let budget = loaded
+        .device()
+        .allocatable_memory_bytes()?
+        .saturating_sub(loaded.device().profile()?.device_headroom_bytes())
+        .saturating_sub(loaded.shared_scratch_bytes()?);
+    let backend = CudaExecutor::with_roofline(loaded, budget, POOLED_DRAFT_STATES, Some(1))?;
+    let limit = backend
+        .execution_profile()
+        .concurrency
+        .ok_or_else(|| Error::invariant("a decoder reports its concurrency"))?;
+    assert!(
+        limit.selected > 1,
+        "the pool must be wider than the roofline: {limit:?}"
+    );
+    assert!(limit.selected <= limit.memory_bound, "{limit:?}");
+    assert!(
+        limit
+            .roofline_bound
+            .is_none_or(|bound| limit.selected <= bound),
+        "{limit:?}"
+    );
+    Ok(())
+}
+
+/// Resident sequences for the pooled-draft bound check: enough for a pool wider than one.
+const POOLED_DRAFT_STATES: usize = 4;

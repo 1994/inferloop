@@ -99,6 +99,27 @@ fn selection_sees_the_tokens_accepted_so_far() -> Result<()> {
     Ok(())
 }
 
+/// A pool sized under the governing roofline never reports a width above the roofline it
+/// reports, which is the contract the runtime checks (`DFlash2` on H200 reported a pooled width
+/// above a roofline the pool had ignored).
+#[test]
+fn a_pool_never_exceeds_the_roofline_reported_for_it() {
+    for pooling in [DraftPooling::Separate, DraftPooling::Pooled] {
+        for roofline in [None, Some(1), Some(3), Some(64)] {
+            for (maximum, funded) in [(8, 8), (8, 2), (64, 16)] {
+                let governing = pooling.pool_roofline(roofline);
+                let width = governing.unwrap_or(maximum).min(funded);
+                assert!(
+                    governing.is_none_or(|bound| width <= bound),
+                    "{pooling:?} {roofline:?} {maximum} {funded}"
+                );
+            }
+        }
+    }
+    assert_eq!(DraftPooling::Pooled.pool_roofline(Some(3)), None);
+    assert_eq!(DraftPooling::Separate.pool_roofline(Some(3)), Some(3));
+}
+
 #[test]
 fn only_a_pooled_proposal_runs_a_one_slot_pool_without_the_private_shortcuts() {
     let (separate, pooled) = (DraftPooling::Separate, DraftPooling::Pooled);
