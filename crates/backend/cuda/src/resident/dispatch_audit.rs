@@ -19,7 +19,7 @@ const EXPERT_BANK_INPUT: usize = 2;
 type AuditKey = (&'static str, String, String, bool, Option<&'static str>);
 
 /// Reports whether runtime-loaded CUDA vendor GEMM libraries resolved on this host.
-pub(crate) fn vendor_libraries() -> Vec<VendorLibraryStatus> {
+pub fn vendor_libraries() -> Vec<VendorLibraryStatus> {
     vec![
         VendorLibraryStatus {
             name: "cublas".to_owned(),
@@ -33,7 +33,7 @@ pub(crate) fn vendor_libraries() -> Vec<VendorLibraryStatus> {
 }
 
 /// Summarizes which kernel family each graph node resolves to under `weights`.
-pub(crate) fn summarize(
+pub fn summarize(
     graph_name: &str,
     architecture: &str,
     graph: &DataflowGraph,
@@ -47,9 +47,13 @@ pub(crate) fn summarize(
         let entry = match &node.op {
             TensorOp::Linear => classify_linear(node, weights, width, cublas, cublaslt),
             TensorOp::ExpertLinear { .. } => classify_expert(node, weights),
-            TensorOp::Attention { sparse, .. } => {
-                classify_attention(architecture, node, weights, width, sparse.is_some())
-            }
+            TensorOp::Attention { sparse, .. } => Some(classify_attention(
+                architecture,
+                node,
+                weights,
+                width,
+                sparse.is_some(),
+            )),
             TensorOp::Delta { .. } => Some(classify_delta(weights)),
             _ => None,
         };
@@ -220,26 +224,26 @@ fn classify_attention(
     weights: &ProgramWeights,
     width: usize,
     is_sparse: bool,
-) -> Option<AuditKey> {
+) -> AuditKey {
     if is_sparse {
-        return Some((
+        return (
             "attention",
             "kv".to_owned(),
             "attn:sparse_qsa".to_owned(),
             false,
             None,
-        ));
+        );
     }
     let fp8_kv = node.states.first().is_some_and(|id| weights.fp8_kv(id));
     let kv_format = if fp8_kv { "fp8-kv" } else { "dense-kv" };
     if node_eligible(architecture, node, weights, weights.fusion.is_some(), width) {
-        return Some((
+        return (
             "attention",
             kv_format.to_owned(),
             format!("attn:flashinfer_{}", weights.attention_profile.name()),
             false,
             None,
-        ));
+        );
     }
     let reason = if !weights.attention_profile.is_target_mma() {
         "canonical_attention_profile"
@@ -248,13 +252,13 @@ fn classify_attention(
     } else {
         "attention_geometry_or_arch_unsupported"
     };
-    Some((
+    (
         "attention",
         kv_format.to_owned(),
         "attn:canonical".to_owned(),
         true,
         Some(reason),
-    ))
+    )
 }
 
 fn classify_delta(weights: &ProgramWeights) -> AuditKey {
