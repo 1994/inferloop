@@ -11,6 +11,7 @@ import json
 import math
 import random
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -411,6 +412,7 @@ def parse_ptxas_output(text: str) -> list[dict]:
 
 def _run_ptxas(args: argparse.Namespace) -> int:
     all_kernels: list[dict] = []
+    extra_flags = [*shlex.split(args.nvcc_flags), *args.nvcc_extra]
     for source in args.sources:
         cmd = [
             args.nvcc,
@@ -419,7 +421,7 @@ def _run_ptxas(args: argparse.Namespace) -> int:
             "-cubin",
             "-o",
             "/dev/null",
-            *args.nvcc_flags,
+            *extra_flags,
             str(source),
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -567,15 +569,23 @@ def main(argv: list[str] | None = None) -> int:
     suite.add_argument("--port", type=int, default=0, help="Starting port (0 chooses free port)")
 
     ptx = sub.add_parser("check-ptxas", help="Inspect sm_90 register/smem/spill stats via nvcc")
-    ptx.add_argument("sources", nargs="+", help=".cu kernel source files")
+    ptx.add_argument("sources", nargs="+", help=".cu kernel source files (put nvcc flags after --)")
     ptx.add_argument("--arch", default="sm_90", help="Target SM architecture")
     ptx.add_argument("--nvcc", default="nvcc", help="nvcc executable path")
-    ptx.add_argument("--nvcc-flags", nargs="*", default=[], help="Additional nvcc flags (-I ...)")
+    ptx.add_argument("--nvcc-flags", default="", help="Quoted nvcc flags string, e.g. '-O3 -I inc'")
     ptx.add_argument(
         "--fail-on-spill", action="store_true", help="Exit non-zero if any kernel spills"
     )
 
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if "--" in raw_argv:
+        sep = raw_argv.index("--")
+        parsed_argv, remainder = raw_argv[:sep], raw_argv[sep + 1 :]
+    else:
+        parsed_argv, remainder = raw_argv, []
+
+    args = parser.parse_args(parsed_argv)
+    args.nvcc_extra = remainder
     if args.command == "generate":
         return _cmd_generate(args)
     if args.command == "suite":

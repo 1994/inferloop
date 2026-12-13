@@ -129,6 +129,31 @@ ptxas info    : Used 128 registers, 128 bytes lmem, 49152 bytes smem
         self.assertEqual(parsed[1]["lmem_bytes"], 128)
         self.assertEqual(parsed[1]["spill_stores"], 32)
 
+    def test_check_ptxas_accepts_dash_flags_after_double_dash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_nvcc = Path(tmp) / "fake_nvcc.py"
+            fake_nvcc.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "assert '-O3' in sys.argv and '--fmad=false' in sys.argv\n"
+                "sys.stderr.write(\"ptxas info : Compiling entry function 'k' for 'sm_90'\\n\")\n"
+                "sys.stderr.write('ptxas info : Used 32 registers, 0 bytes smem\\n')\n"
+            )
+            fake_nvcc.chmod(0o755)
+            rc = module.main(
+                [
+                    "check-ptxas",
+                    "dummy.cu",
+                    "--nvcc",
+                    str(fake_nvcc),
+                    "--fail-on-spill",
+                    "--",
+                    "-O3",
+                    "--fmad=false",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
