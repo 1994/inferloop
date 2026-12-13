@@ -1241,23 +1241,23 @@ dense_gemv_rows8_s8(DENSE_GEMV_ROWS_PARAMETERS) {
     DENSE_GEMV_ROWS_BODY(8, WARPS_S8, MAX_BATCH_ROWS_8)
 }
 
-// Multi-row BF16 launches (9..=16 rows).
-extern "C" __global__ void __launch_bounds__(THREADS)
+// Multi-row BF16 launches (9..=16 rows). Min blocks keep registers in-file without spills across SMs.
+extern "C" __global__ void __launch_bounds__(THREADS, 4)
 dense_gemv_rows16_s1(DENSE_GEMV_ROWS_PARAMETERS) {
     DENSE_GEMV_ROWS_BODY(1, WARPS, MAX_BATCH_ROWS_16)
 }
 
-extern "C" __global__ void __launch_bounds__(THREADS)
+extern "C" __global__ void __launch_bounds__(THREADS, 4)
 dense_gemv_rows16_s2(DENSE_GEMV_ROWS_PARAMETERS) {
     DENSE_GEMV_ROWS_BODY(2, WARPS, MAX_BATCH_ROWS_16)
 }
 
-extern "C" __global__ void __launch_bounds__(THREADS)
+extern "C" __global__ void __launch_bounds__(THREADS, 4)
 dense_gemv_rows16_s4(DENSE_GEMV_ROWS_PARAMETERS) {
     DENSE_GEMV_ROWS_BODY(4, WARPS, MAX_BATCH_ROWS_16)
 }
 
-extern "C" __global__ void __launch_bounds__(THREADS_S8)
+extern "C" __global__ void __launch_bounds__(THREADS_S8, 2)
 dense_gemv_rows16_s8(DENSE_GEMV_ROWS_PARAMETERS) {
     DENSE_GEMV_ROWS_BODY(8, WARPS_S8, MAX_BATCH_ROWS_16)
 }
@@ -1296,7 +1296,7 @@ dense_mma_rows8_sk(float* __restrict__ scratch, int split_k, int total_n,
                                                     rows);
 }
 
-extern "C" __global__ void __launch_bounds__(THREADS)
+extern "C" __global__ void __launch_bounds__(THREADS, 4)
 dense_mma_rows16_sk(float* __restrict__ scratch, int split_k, int total_n,
                     DENSE_GEMV_ROWS_PARAMETERS) {
     await_predecessor();
@@ -1441,6 +1441,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) dense_mma_hc_up_gate_rows1
 
 // Quantize BF16 `[vocab, columns]` lm_head weight at load time to per-row symmetric offset-INT8
 // (`u = q + 128`) plus exact F64 residual L2 norms for mathematically sound Cauchy-Schwarz pruning.
+// infer-allow-fp64-begin: Cauchy-Schwarz LM-head pruning norm and rounding error bounds require FP64 accumulation.
 extern "C" __global__ void __launch_bounds__(THREADS) lmhead_quantize_int8(
     uint8_t* __restrict__ codes, float* __restrict__ scales, float* __restrict__ res_norm,
     const __nv_bfloat16* __restrict__ weight, int vocab, int columns) {
@@ -1624,6 +1625,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) lmhead_prepare_x(
         }
     }
 }
+// infer-allow-fp64-end
 
 // Single-row (`B = 1`) offset-INT8 Cauchy-Schwarz pruning scan over `[vocab, columns]`.
 extern "C" __global__ void __launch_bounds__(THREADS, 6) lmhead_jmeans_int8_scan1(

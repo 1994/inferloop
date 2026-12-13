@@ -121,9 +121,16 @@ setup-build:
 	"$${CARGO_ZIGBUILD_ZIG_PATH:-zig}" version
 
 # Artifact integrity is portable and does not require a CUDA Toolkit or GPU.
-.PHONY: check-cuda-artifacts list-cuda-kernels build-kernels-aot
+.PHONY: check-cuda-artifacts check-cuda-lint format-cuda list-cuda-kernels build-kernels-aot
 check-cuda-artifacts:
 	$(PYTHON) tools/cuda/kernels.py verify
+
+check-cuda-lint:
+	$(PYTHON) tools/cuda/check_cuda_lint.py
+	$(PYTHON) -m unittest tools/check/test_cuda_artifacts.py
+
+format-cuda:
+	clang-format -i crates/backend/cuda-kernels/kernels/*/*.cu crates/backend/cuda-kernels/kernels/*/*.cuh 2>/dev/null || true
 
 list-cuda-kernels:
 	$(PYTHON) tools/cuda/kernels.py list

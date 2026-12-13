@@ -2063,8 +2063,8 @@ __global__ void __launch_bounds__(GROUPED_THREADS) expert_compact_routes(
 
 // Expert-grouped FP16 Tensor-Core fused gate + up + SwiGLU (`input % 256 == 0`).
 // Warps 0-1 compute gate and warps 2-3 compute up using 128-byte coalesced `uint4` loads + warp
-// shuffle transpose (2 KiB smem, <= 72 regs, 0 B spill) and tail PDL release.
-__global__ void __launch_bounds__(GROUPED_THREADS) expert_grouped_swiglu_nvfp4_256(
+// shuffle transpose (2 KiB smem, <= 96 regs, 0 B spill) and tail PDL release.
+__global__ void __launch_bounds__(GROUPED_THREADS, 4) expert_grouped_swiglu_nvfp4_256(
     float* __restrict__ out, const float* __restrict__ x, const int* __restrict__ meta,
     const uint8_t* __restrict__ gate_codes, const uint8_t* __restrict__ gate_scales,
     const float* __restrict__ gate_factors,

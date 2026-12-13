@@ -850,6 +850,21 @@ def check_typed_api_json():
     print("API: typed JSON only; no json! and no response-path Value")
 
 
+def check_no_checked_in_gpu_binaries():
+    """Forbid checked-in GPU binaries (.ptx, .cubin, .fatbin, .so) under crates/."""
+    crates_root = ROOT / "crates"
+    forbidden = [
+        path.relative_to(ROOT).as_posix()
+        for suffix in ("*.ptx", "*.cubin", "*.fatbin", "*.so")
+        for path in crates_root.rglob(suffix)
+    ]
+    require(
+        not forbidden,
+        f"Checked-in GPU or shared binaries are forbidden under crates/: {sorted(forbidden)}",
+    )
+    print("Binaries: no checked-in .ptx, .cubin, .fatbin, or .so under crates/")
+
+
 def check_production_dependencies():
     tree = subprocess.run(
         [
@@ -887,6 +902,7 @@ if __name__ == "__main__":
     check_error_text_decisions()
     check_embedded_paths()
     check_typed_api_json()
+    check_no_checked_in_gpu_binaries()
     check_production_dependencies()
     print(
         "Lint inheritance, exception, magic number, strategy neutrality, typed API JSON, "

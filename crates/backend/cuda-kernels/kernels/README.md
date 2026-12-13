@@ -29,25 +29,25 @@
 
 | 交付 | 适用 | 制品 | 校验 |
 |---|---|---|---|
-| 构建期编译（`build.rs`） | `dense-gemv`、`encoder-ops`、`expert-ops`、`flashinfer-prefill`、`flashinfer-qsa`、`grouped-int-dot`、`hyper-ops`、`inkling-ops`、`image-preprocess`、`simt-attention`、`shared-attention`、`vector-attention`、`vector-attention-combined` | 源码入库，Linux `tile` 构建时由 `nvcc --fatbin --compress-mode=size` 编入 `OUT_DIR` 并以 `include_bytes!` 嵌入（含主流 SM 原生 SASS cubin + PTX 兜底） | 确定性浮点参数（FlashInfer 显式传 `--use_fast_math`）；vendored headers 由 `sync_flashinfer.py --verify` 逐文件校验 SHA256 |
-| 冻结内嵌（`kernels`） | `image-preprocess-portable` | PTX 入库，编译时嵌入 | `kernels.py verify` 校验哈希、来源与便携 PTX ≤ 9.2 |
+| 构建期编译（CMake + Ninja + `build.rs`） | 19 组 CUDA C++ 内核与 FlashInfer wrapper | 源码入库，Linux `fatbin` 构建时由 CMake + Ninja 调用 `nvcc --fatbin --compress-mode=size` 编入 `OUT_DIR` 并以 `include_bytes!` 嵌入（原生 SASS cubin 含 `sm_90a`/`sm_100a`/`sm_120a` + 便携 PTX 兜底） | 12 组计算内核使用硬件默认 FFMA 生产编译参数；5 组 pinned 数值内核保留严格 IEEE 开关；FlashInfer 显式传 `--use_fast_math`；`ptxas` 门禁强制 0 B spill 与静态 0 意外 FP64 |
 | Sidecar（`sidecar`） | `pool_gemv_bf16` 及需要按架构独立加载的 AOT cubin | 源码位于 `kernels/`，cubin 是构建产物，不入库 | 最低工具链基线，加载时校验 manifest 与 digest |
 
-活跃手写 CUDA C++ 内核与 FlashInfer wrapper 通过 `crates/backend/cuda-kernels/build.rs` 在构建期直接由本机/CI 的 `nvcc --fatbin --compress-mode=size` 编译为压缩多架构 fatbin（内含 `sm_75`/`sm_80`～`sm_120` 原生 SASS cubin，零冷启动 JIT，并附带便携 PTX 作为未来架构兜底），不再签入 `.ptx`/`.so` 产物；Volta/AOT 兜底 `image-preprocess-portable` 仍保留冻结内嵌制品。
+活跃手写 CUDA C++ 内核与 FlashInfer wrapper 通过 `crates/backend/cuda-kernels/CMakeLists.txt` + `Ninja`（由 `build.rs` 编排）在构建期由本机/CI 的 `nvcc --fatbin --compress-mode=size` 编译为压缩多架构 fatbin，仓库内严格禁止签入任何 `.ptx`、`.cubin`、`.fatbin` 或 `.so` 产物。
 
 ## 清单与验收
 
 ```sh
 make list-cuda-kernels
 make check-cuda-artifacts
+make check-cuda-lint
 make check-flashinfer
 ```
 
-`tools/cuda/kernels.json` 登记便携兜底制品的生成器、源文件、PTX、目标架构、符号和数值 profile；
+`tools/cuda/kernels.json` 登记空内嵌清单（禁止遗留静态 PTX）与 sidecar 构建入口；
 `crates/backend/cuda-kernels/third_party/flashinfer/upstream.json` 登记 vendored FlashInfer
 头文件清单与 SHA256，并在构建期由 `build.rs` 递归注册所有头文件的 `rerun-if-changed` 与 `INFER_FLASHINFER_REV`。
 
-所有平台检查源文件、PTX 与 vendored 上游头文件哈希，不要求本机安装 CUDA Toolkit 或 GPU。
+所有平台检查源文件与 vendored 上游头文件哈希及 CUDA 静态 lint，不要求本机安装 CUDA Toolkit 或 GPU。
 `make check-rust` 和 `make test-cuda-hosted` 都调用同一入口。
 
 ## 重建与同步

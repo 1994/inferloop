@@ -25,12 +25,10 @@ pub enum Arch {
     Other { major: u32, minor: u32 },
 }
 
-/// The portable image program targets CUDA compute capability 7.0 or later.
-const PORTABLE_IMAGE_MIN_SM: u32 = 70;
+/// Minimum compute capability of any NVIDIA GPU referenced for tensor core generations (`sm_70` Volta).
+const VOLTA_MIN_SM: u32 = 70;
 /// Bidirectional encoder Tensor-Core kernels require Ampere (`sm_80`) or newer.
 const ENCODER_OPS_MIN_SM: u32 = 80;
-/// Driver API version needed to JIT the CUDA 11.8 portable PTX.
-const PORTABLE_IMAGE_MIN_DRIVER: u32 = 11_080;
 /// Compute capability digits: `sm_<major><minor>` reads as `major * 10 + minor`.
 const SM_MAJOR_SCALE: u32 = 10;
 /// Dense Ampere (`sm_80`) BF16/F32-accumulate operations per SM per clock (A100 whitepaper).
@@ -88,8 +86,6 @@ const DENSE_PRODUCTS: u128 = 2;
 /// Image preprocessing program an architecture and driver can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageKernel {
-    /// CUDA 11.8 PTX, for Volta (`sm_70`) or AOT fallback when no fatbin is embedded.
-    Portable,
     /// Multi-architecture (`sm_75+`) build-time fatbin compiled by `nvcc`.
     Fatbin,
 }
@@ -344,9 +340,9 @@ pub const KERNEL_COMPATIBILITY_RULES: &[KernelRule] = &[
         min_driver_api: CUDA_11_8,
         vendor_lib: None,
         fast_variant: "image_preprocess (fatbin)",
-        fallback_min_sm: Some(PORTABLE_IMAGE_MIN_SM),
-        fallback_driver_api: Some(CUDA_11_8),
-        fallback_variant: Some("image_preprocess (portable PTX)"),
+        fallback_min_sm: None,
+        fallback_driver_api: None,
+        fallback_variant: None,
     },
 ];
 
@@ -526,7 +522,7 @@ impl Arch {
             Some(TC_GEN_3)
         } else if sm >= FATBIN_SM75_MIN {
             Some(TC_GEN_2)
-        } else if sm >= PORTABLE_IMAGE_MIN_SM {
+        } else if sm >= VOLTA_MIN_SM {
             Some(TC_GEN_1)
         } else {
             None
@@ -726,22 +722,18 @@ impl Arch {
 
     /// Select an image program by compute capability, including future architectures.
     /// # Errors
-    /// Rejects a driver too old to load the portable program.
+    /// Rejects a driver too old to load the `sm_75+` fatbin program.
     pub fn image_kernel(self, driver: u32) -> Result<Option<ImageKernel>> {
         let sm = self.compute_capability();
-        if sm < PORTABLE_IMAGE_MIN_SM {
+        if sm < FATBIN_SM75_MIN {
             return Ok(None);
         }
-        if driver < PORTABLE_IMAGE_MIN_DRIVER {
+        if driver < CUDA_11_8 {
             return Err(Error::unsupported(format!(
                 "CUDA driver API {driver} cannot load the image processor; CUDA 11.8 or newer is required"
             )));
         }
-        Ok(Some(if sm >= FATBIN_SM75_MIN {
-            ImageKernel::Fatbin
-        } else {
-            ImageKernel::Portable
-        }))
+        Ok(Some(ImageKernel::Fatbin))
     }
 
     const fn compute_capability(self) -> u32 {

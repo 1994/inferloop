@@ -1,4 +1,4 @@
-use super::super::{ImageBatch, PORTABLE_PTX, Processor};
+use super::super::{ImageBatch, Processor};
 use crate::device::CudaDevice;
 use crate::device::asynchronous::block_on;
 use crate::device::queue_test_gate;
@@ -77,8 +77,7 @@ fn hardware_jpeg_preprocessing_matches_independent_rgb_reference() -> Result<()>
     let device = CudaDevice::new(0)?;
     let processor = Processor::load(&device)?
         .ok_or_else(|| Error::unsupported("CUDA image kernel is not qualified on this device"))?;
-    let portable = Processor::load_kernel(&device, PORTABLE_PTX)?;
-    for processor in [&processor, &portable] {
+    for processor in [&processor] {
         install_host_executor(processor)?;
         let capability = processor.capability();
         let info = capability
@@ -302,8 +301,7 @@ fn device_image_batches_match_cpu_patches_and_zero_padding() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let processor = Processor::load(&device)?
         .ok_or_else(|| Error::unsupported("CUDA image kernel is not qualified on this device"))?;
-    let portable = Processor::load_kernel(&device, PORTABLE_PTX)?;
-    for processor in [&processor, &portable] {
+    for processor in [&processor] {
         for (source, batch, maximum) in [
             ([32, 32], 4, 1024 * 1024),
             ([32, 64], 3, 1024 * 1024),
