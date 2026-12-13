@@ -12,6 +12,12 @@ constexpr int CONV_BLOCK = 128;
 constexpr int CONV_TAPS = 4;
 constexpr int MAX_K_CHUNKS = 16;  // Up to dim = 512 per warp.
 constexpr int MAX_CHUNK = 64;
+constexpr int CHUNK_PREPARE_WARPS = 4;
+constexpr int CHUNK_PREPARE_THREADS = CHUNK_PREPARE_WARPS * WARP_SIZE;
+constexpr int CHUNK_SCAN_WARPS = 8;
+constexpr int CHUNK_SCAN_THREADS = CHUNK_SCAN_WARPS * WARP_SIZE;
+constexpr int CHUNK_SCAN_TILE_FLOATS = 2048;
+constexpr int CHUNK_SCAN_MAX_TILE_ROWS = 16;
 
 __device__ __forceinline__ float state_load(const void* base, int64_t idx, int is_bf16) {
     if (is_bf16 != 0) {
@@ -787,6 +793,8 @@ __global__ void rec_chunk_prepare(
     const int head = static_cast<int>(blockIdx.x);
     const int c_idx = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid & (WARP_SIZE - 1);
     const int row_beg = c_idx * chunk;
     if (head >= vh || row_beg >= lanes) {
         return;
@@ -797,84 +805,106 @@ __global__ void rec_chunk_prepare(
     const int key = (head / key_run) % kh;
     const int qkv_stride = 2 * kh + vh;
     const int c_len = min(chunk, lanes - row_beg);
+    const int k_chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
 
     __shared__ float s_b[MAX_CHUNK];
     __shared__ float s_g[MAX_CHUNK];
+    __shared__ float s_exp_g[MAX_CHUNK];
     if (tid == 0) {
         float g_acc = 0.0f;
         for (int r = 0; r < c_len; ++r) {
-            const int lane = row_beg + r;
-            const bool active = (lane < count) && (base + lane + offset >= 0);
-            const float bt = active ? betas[static_cast<int64_t>(lane) * vh + head] : 0.0f;
-            const float dec = active ? decays[static_cast<int64_t>(lane) * vh + head] : 1.0f;
+            const int lane_r = row_beg + r;
+            const bool active = (lane_r < count) && (base + lane_r + offset >= 0);
+            const float bt = active ? betas[static_cast<int64_t>(lane_r) * vh + head] : 0.0f;
+            const float dec = active ? decays[static_cast<int64_t>(lane_r) * vh + head] : 1.0f;
             // Zero decay (large positive A_log / alpha) wipes state; clamp log decay so
             // s_g[i] - s_g[j] and g_last - s_g[i] never produce -inf - (-inf) == NaN.
             const float step = active ? ((dec > 1.0e-37f) ? fminf(logf(dec), 0.0f) : -100.0f) : 0.0f;
             g_acc += step;
             s_b[r] = bt;
             s_g[r] = g_acc;
-            cumulative[static_cast<int64_t>(head) * lanes + lane] = g_acc;
+            s_exp_g[r] = expf(g_acc);
+            cumulative[static_cast<int64_t>(head) * lanes + lane_r] = g_acc;
         }
     }
     __syncthreads();
 
-    __shared__ float s_a[MAX_CHUNK * MAX_CHUNK];
-    for (int i = 0; i < c_len; ++i) {
+    __shared__ float s_a[MAX_CHUNK * (MAX_CHUNK - 1) / 2];
+    for (int i = warp; i < c_len; i += CHUNK_PREPARE_WARPS) {
         const int lane_i = row_beg + i;
         const int64_t qi_off = (static_cast<int64_t>(key) * lanes + lane_i) * dim;
+        float q_i[MAX_K_CHUNKS];
+        float k_i[MAX_K_CHUNKS];
+        for (int kc = 0; kc < k_chunks; ++kc) {
+            const int d = kc * WARP_SIZE + lane;
+            q_i[kc] = (d < dim) ? bf16_load(queries, qi_off + d) : 0.0f;
+            k_i[kc] = (d < dim) ? bf16_load(keys, qi_off + d) : 0.0f;
+        }
+        const int a_row = i * (i - 1) / 2;
         for (int j = 0; j <= i; ++j) {
             const int lane_j = row_beg + j;
             const int64_t kj_off = (static_cast<int64_t>(key) * lanes + lane_j) * dim;
             float kk_dot = 0.0f;
             float qk_dot = 0.0f;
-            for (int d = tid; d < dim; d += WARP_SIZE) {
-                const float kj = bf16_load(keys, kj_off + d);
-                kk_dot += bf16_load(keys, qi_off + d) * kj;
-                qk_dot += bf16_load(queries, qi_off + d) * kj;
+            for (int kc = 0; kc < k_chunks; ++kc) {
+                const int d = kc * WARP_SIZE + lane;
+                if (d < dim) {
+                    const float kj = bf16_load(keys, kj_off + d);
+                    kk_dot += k_i[kc] * kj;
+                    qk_dot += q_i[kc] * kj;
+                }
             }
             kk_dot = warp_sum(kk_dot);
             qk_dot = warp_sum(qk_dot);
-            if (tid == 0) {
+            if (lane == 0) {
                 const float rel = expf(s_g[i] - s_g[j]);
-                s_a[i * chunk + j] = (i > j) ? (kk_dot * rel * s_b[i]) : 0.0f;
+                if (i > j) {
+                    s_a[a_row + j] = kk_dot * rel * s_b[i];
+                }
                 const int64_t p_off = (static_cast<int64_t>(head) * lanes + lane_i) * chunk + j;
                 bf16_store(p, p_off, qk_dot * rel);
             }
         }
-        if (tid == 0) {
-            for (int j = i + 1; j < chunk; ++j) {
-                const int64_t p_off = (static_cast<int64_t>(head) * lanes + lane_i) * chunk + j;
-                p[p_off] = 0;
-            }
+        const int64_t p_row = (static_cast<int64_t>(head) * lanes + lane_i) * chunk;
+        for (int j = i + 1 + lane; j < chunk; j += WARP_SIZE) {
+            p[p_row + j] = 0;
         }
     }
     __syncthreads();
 
     // Exact unit-lower-triangular forward substitution for U = T(b*V) and W = T(b*exp(g)*K).
-    // Per-thread columns live in padded shared rows: a local array of 64 floats spills.
-    __shared__ float s_u_col[WARP_SIZE][MAX_CHUNK + 1];
-    __shared__ float s_w_col[WARP_SIZE][MAX_CHUNK + 1];
-    for (int d = tid; d < dim; d += WARP_SIZE) {
-        float* u_col = s_u_col[tid];
-        float* w_col = s_w_col[tid];
+    // Two sequential passes over dim share one padded [128][65] column workspace (~33.3 KiB).
+    __shared__ float s_col[CHUNK_PREPARE_THREADS][MAX_CHUNK + 1];
+    float* col = s_col[tid];
+    for (int d = tid; d < dim; d += CHUNK_PREPARE_THREADS) {
         for (int i = 0; i < c_len; ++i) {
             const int lane_i = row_beg + i;
             const bool active = (lane_i < count) && (base + lane_i + offset >= 0);
             const float v_raw =
                 active ? qkv[(static_cast<int64_t>(lane_i) * qkv_stride + 2 * kh + head) * dim + d]
                        : 0.0f;
-            const float k_raw = bf16_load(keys, (static_cast<int64_t>(key) * lanes + lane_i) * dim + d);
             float u_val = s_b[i] * v_raw;
-            float w_val = s_b[i] * expf(s_g[i]) * k_raw;
+            const int a_row = i * (i - 1) / 2;
             for (int j = 0; j < i; ++j) {
-                const float a_ij = s_a[i * chunk + j];
-                u_val -= a_ij * u_col[j];
-                w_val -= a_ij * w_col[j];
+                u_val -= s_a[a_row + j] * col[j];
             }
-            u_col[i] = u_val;
-            w_col[i] = w_val;
+            col[i] = u_val;
             const int64_t dst = (static_cast<int64_t>(head) * lanes + lane_i) * dim + d;
             bf16_store(u, dst, u_val);
+        }
+    }
+    for (int d = tid; d < dim; d += CHUNK_PREPARE_THREADS) {
+        for (int i = 0; i < c_len; ++i) {
+            const int lane_i = row_beg + i;
+            const float k_raw =
+                bf16_load(keys, (static_cast<int64_t>(key) * lanes + lane_i) * dim + d);
+            float w_val = s_b[i] * s_exp_g[i] * k_raw;
+            const int a_row = i * (i - 1) / 2;
+            for (int j = 0; j < i; ++j) {
+                w_val -= s_a[a_row + j] * col[j];
+            }
+            col[i] = w_val;
+            const int64_t dst = (static_cast<int64_t>(head) * lanes + lane_i) * dim + d;
             bf16_store(w, dst, w_val);
         }
     }
@@ -898,110 +928,177 @@ __global__ void rec_chunk_scan(
     int chunk,
     int state_is_bf16) {
     const int head = static_cast<int>(blockIdx.x);
-    const int v_col = static_cast<int>(blockIdx.y);
-    const int tid = static_cast<int>(threadIdx.x);
-    if (head >= vh || v_col >= dim) {
+    if (head >= vh) {
         return;
     }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int v_col = static_cast<int>(blockIdx.y) * CHUNK_SCAN_WARPS + warp;
+    const bool v_valid = (v_col < dim);
     const int count = metadata[1];
     const int key = (head / key_run) % kh;
     const int k_chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
     const int64_t st_base = static_cast<int64_t>(head) * dim * dim + v_col;
+    const int tile_rows = min(CHUNK_SCAN_MAX_TILE_ROWS, max(1, CHUNK_SCAN_TILE_FLOATS / dim));
 
     float s_reg[MAX_K_CHUNKS];
     for (int i = 0; i < k_chunks; ++i) {
-        const int d = i * WARP_SIZE + tid;
-        s_reg[i] = (d < dim) ? state_load(state, st_base + static_cast<int64_t>(d) * dim, state_is_bf16) : 0.0f;
+        const int d = i * WARP_SIZE + lane;
+        s_reg[i] = (v_valid && d < dim)
+            ? state_load(state, st_base + static_cast<int64_t>(d) * dim, state_is_bf16)
+            : 0.0f;
     }
 
     const int active_chunks = min((count + chunk - 1) / chunk, (lanes + chunk - 1) / chunk);
-    // The per-row factors are shared by the whole warp: one copy per CTA instead of a 64-float
-    // stack frame per thread, and exp(g) is evaluated twice per row instead of once per value
-    // column per K chunk.
     __shared__ float s_g[MAX_CHUNK];
-    __shared__ float s_upd[MAX_CHUNK];
     __shared__ float s_exp_g[MAX_CHUNK];
     __shared__ float s_exp_decay[MAX_CHUNK];
+    __shared__ float s_upd[CHUNK_SCAN_WARPS][MAX_CHUNK + 1];
+    __shared__ float s_tile[CHUNK_SCAN_TILE_FLOATS];
+    __shared__ float s_p[CHUNK_SCAN_MAX_TILE_ROWS][MAX_CHUNK];
+
     for (int c_idx = 0; c_idx < active_chunks; ++c_idx) {
         const int row_beg = c_idx * chunk;
         const int c_len = min(chunk, lanes - row_beg);
-        for (int i = 0; i < c_len; ++i) {
-            const int lane = row_beg + i;
-            if (tid == 0) {
-                s_g[i] = cumulative[static_cast<int64_t>(head) * lanes + lane];
-            }
-            const int64_t w_off = (static_cast<int64_t>(head) * lanes + lane) * dim;
-            float pred = 0.0f;
-            for (int kc = 0; kc < k_chunks; ++kc) {
-                const int d = kc * WARP_SIZE + tid;
-                if (d < dim) {
-                    pred += bf16_load(w, w_off + d) * s_reg[kc];
-                }
-            }
-            pred = warp_sum(pred);
-            if (tid == 0) {
-                const float u_val = bf16_load(u, w_off + v_col);
-                s_upd[i] = u_val - pred;
-            }
+        if (tid < c_len) {
+            s_g[tid] = cumulative[static_cast<int64_t>(head) * lanes + row_beg + tid];
         }
-        __syncwarp();
+        __syncthreads();
         const float g_last = s_g[c_len - 1];
-        if (tid == 0) {
-            for (int i = 0; i < c_len; ++i) {
-                s_exp_g[i] = expf(s_g[i]);
-                s_exp_decay[i] = expf(g_last - s_g[i]);
-            }
+        if (tid < c_len) {
+            s_exp_g[tid] = expf(s_g[tid]);
+            s_exp_decay[tid] = expf(g_last - s_g[tid]);
         }
         __syncthreads();
 
-        for (int i = 0; i < c_len; ++i) {
-            const int lane = row_beg + i;
-            const int64_t q_off = (static_cast<int64_t>(key) * lanes + lane) * dim;
-            float carried = 0.0f;
+        // Phase A: U - W * S_0 stored into per-warp shared updates.
+        for (int i_beg = 0; i_beg < c_len; i_beg += tile_rows) {
+            const int t_len = min(tile_rows, c_len - i_beg);
+            const int total = t_len * dim;
+            for (int idx = tid; idx < total; idx += CHUNK_SCAN_THREADS) {
+                const int t = idx / dim;
+                const int d = idx % dim;
+                const int lane_idx = row_beg + i_beg + t;
+                s_tile[idx] =
+                    bf16_load(w, (static_cast<int64_t>(head) * lanes + lane_idx) * dim + d);
+            }
+            __syncthreads();
+            if (v_valid) {
+                for (int t = 0; t < t_len; ++t) {
+                    const int i = i_beg + t;
+                    const int lane_idx = row_beg + i;
+                    float pred = 0.0f;
+                    for (int kc = 0; kc < k_chunks; ++kc) {
+                        const int d = kc * WARP_SIZE + lane;
+                        if (d < dim) {
+                            pred += s_tile[t * dim + d] * s_reg[kc];
+                        }
+                    }
+                    pred = warp_sum(pred);
+                    if (lane == 0) {
+                        const float u_val = bf16_load(
+                            u, (static_cast<int64_t>(head) * lanes + lane_idx) * dim + v_col);
+                        s_upd[warp][i] = u_val - pred;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        // Phase B: O = (exp(g) * Q) * S_0 + P * (U - W * S_0).
+        for (int i_beg = 0; i_beg < c_len; i_beg += tile_rows) {
+            const int t_len = min(tile_rows, c_len - i_beg);
+            const int total_q = t_len * dim;
+            for (int idx = tid; idx < total_q; idx += CHUNK_SCAN_THREADS) {
+                const int t = idx / dim;
+                const int d = idx % dim;
+                const int lane_idx = row_beg + i_beg + t;
+                s_tile[idx] =
+                    bf16_load(queries, (static_cast<int64_t>(key) * lanes + lane_idx) * dim + d);
+            }
+            const int total_p = t_len * c_len;
+            for (int idx = tid; idx < total_p; idx += CHUNK_SCAN_THREADS) {
+                const int t = idx / c_len;
+                const int j = idx % c_len;
+                const int lane_idx = row_beg + i_beg + t;
+                s_p[t][j] =
+                    bf16_load(p, (static_cast<int64_t>(head) * lanes + lane_idx) * chunk + j);
+            }
+            __syncthreads();
+            if (v_valid) {
+                for (int t = 0; t < t_len; ++t) {
+                    const int i = i_beg + t;
+                    const int lane_idx = row_beg + i;
+                    float carried = 0.0f;
+                    for (int kc = 0; kc < k_chunks; ++kc) {
+                        const int d = kc * WARP_SIZE + lane;
+                        if (d < dim) {
+                            carried += (s_tile[t * dim + d] * s_exp_g[i]) * s_reg[kc];
+                        }
+                    }
+                    carried = warp_sum(carried);
+                    float p_part = 0.0f;
+                    for (int j = lane; j < c_len; j += WARP_SIZE) {
+                        p_part += s_p[t][j] * s_upd[warp][j];
+                    }
+                    p_part = warp_sum(p_part);
+                    if (lane == 0) {
+                        out[(static_cast<int64_t>(head) * lanes + lane_idx) * dim + v_col] =
+                            carried + p_part;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        // Phase C: S_next = exp(g_last) * S_0 + sum_i (exp(g_last - g_i) * K_i) * upd_i.
+        if (v_valid) {
+            const float decay_last = expf(g_last);
             for (int kc = 0; kc < k_chunks; ++kc) {
-                const int d = kc * WARP_SIZE + tid;
-                if (d < dim) {
-                    carried += (bf16_load(queries, q_off + d) * s_exp_g[i]) * s_reg[kc];
-                }
-            }
-            carried = warp_sum(carried);
-            const int64_t p_row = (static_cast<int64_t>(head) * lanes + lane) * chunk;
-            float p_part = 0.0f;
-            for (int j = tid; j < c_len; j += WARP_SIZE) {
-                p_part += bf16_load(p, p_row + j) * s_upd[j];
-            }
-            p_part = warp_sum(p_part);
-            if (tid == 0) {
-                out[(static_cast<int64_t>(head) * lanes + lane) * dim + v_col] = carried + p_part;
+                s_reg[kc] *= decay_last;
             }
         }
+        for (int i_beg = 0; i_beg < c_len; i_beg += tile_rows) {
+            const int t_len = min(tile_rows, c_len - i_beg);
+            const int total_k = t_len * dim;
+            for (int idx = tid; idx < total_k; idx += CHUNK_SCAN_THREADS) {
+                const int t = idx / dim;
+                const int d = idx % dim;
+                const int lane_idx = row_beg + i_beg + t;
+                s_tile[idx] =
+                    bf16_load(keys, (static_cast<int64_t>(key) * lanes + lane_idx) * dim + d);
+            }
+            __syncthreads();
+            if (v_valid) {
+                for (int kc = 0; kc < k_chunks; ++kc) {
+                    const int d = kc * WARP_SIZE + lane;
+                    if (d < dim) {
+                        float next_s = s_reg[kc];
+                        for (int t = 0; t < t_len; ++t) {
+                            next_s += (s_tile[t * dim + d] * s_exp_decay[i_beg + t])
+                                * s_upd[warp][i_beg + t];
+                        }
+                        s_reg[kc] = next_s;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
 
-        const float decay_last = expf(g_last);
+    if (v_valid) {
+        for (int lane_idx = active_chunks * chunk; lane_idx < lanes; ++lane_idx) {
+            if (lane == 0) {
+                out[(static_cast<int64_t>(head) * lanes + lane_idx) * dim + v_col] = 0.0f;
+            }
+        }
         for (int kc = 0; kc < k_chunks; ++kc) {
-            const int d = kc * WARP_SIZE + tid;
+            const int d = kc * WARP_SIZE + lane;
             if (d < dim) {
-                float next_s = s_reg[kc] * decay_last;
-                for (int i = 0; i < c_len; ++i) {
-                    const int lane = row_beg + i;
-                    const int64_t k_off = (static_cast<int64_t>(key) * lanes + lane) * dim + d;
-                    next_s += (bf16_load(keys, k_off) * s_exp_decay[i]) * s_upd[i];
-                }
-                s_reg[kc] = next_s;
+                state_store(
+                    state, st_base + static_cast<int64_t>(d) * dim, s_reg[kc], state_is_bf16);
             }
-        }
-        __syncthreads();
-    }
-
-    for (int lane = active_chunks * chunk; lane < lanes; ++lane) {
-        if (tid == 0) {
-            out[(static_cast<int64_t>(head) * lanes + lane) * dim + v_col] = 0.0f;
-        }
-    }
-
-    for (int kc = 0; kc < k_chunks; ++kc) {
-        const int d = kc * WARP_SIZE + tid;
-        if (d < dim) {
-            state_store(state, st_base + static_cast<int64_t>(d) * dim, s_reg[kc], state_is_bf16);
         }
     }
 }

@@ -18,6 +18,9 @@ const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/recurrent-ops.fa
 const CONV_TAPS: usize = 4;
 const CONV_THREADS: u32 = 128;
 const WARP_THREADS: u32 = 32;
+const CHUNK_PREPARE_THREADS: u32 = 128;
+const CHUNK_SCAN_WARPS: usize = 8;
+const CHUNK_SCAN_THREADS: u32 = 256;
 const META_STRIDE: usize = 4;
 const MIN_META_LEN: usize = 3;
 const MAX_WARP_DIM: usize = 512;
@@ -637,7 +640,7 @@ impl Recurrent for FatbinRecurrent {
             recording,
             &prep_fn,
             (u32_of(vh)?, u32_of(num_chunks)?, 1),
-            WARP_THREADS,
+            CHUNK_PREPARE_THREADS,
             false,
             vec![
                 Argument::buffer(buffers.u),
@@ -662,8 +665,8 @@ impl Recurrent for FatbinRecurrent {
         record_3d(
             recording,
             &scan_fn,
-            (u32_of(vh)?, u32_of(dim)?, 1),
-            WARP_THREADS,
+            (u32_of(vh)?, u32_of(dim.div_ceil(CHUNK_SCAN_WARPS))?, 1),
+            CHUNK_SCAN_THREADS,
             false,
             vec![
                 state_arg,
