@@ -859,15 +859,15 @@ fn fatbin_projection_fp8_gemv_parity() {
                     let mut part = 0.0f32;
                     for c in (b * block)..((b + 1) * block) {
                         let wv = fp8_to_f32(w_fp8[o * cols + c].to_bits());
-                        let xc_ch =
+                        let q_ch =
                             fp8_to_f32(f32_to_fp8((x[r * cols + c] / xs_ch).clamp(-448.0, 448.0)));
-                        let xc_b = fp8_to_f32(f32_to_fp8(
+                        let q_blk = fp8_to_f32(f32_to_fp8(
                             (x[r * cols + c] / xs_b[b]).clamp(-448.0, 448.0),
                         ));
-                        sum_ch = xc_ch.mul_add(wv, sum_ch);
-                        part = xc_b.mul_add(wv, part);
+                        sum_ch = q_ch.mul_add(wv, sum_ch);
+                        part = q_blk.mul_add(wv, part);
                     }
-                    sum_blk += part * xs_b[b] * blk_scales[o * blocks + b];
+                    sum_blk = (part * xs_b[b]).mul_add(blk_scales[o * blocks + b], sum_blk);
                 }
                 exp_row[r * outputs + o] = sum_ch * xs_ch * ch_scales[o];
                 exp_blk[r * outputs + o] = sum_blk;

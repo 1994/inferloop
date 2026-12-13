@@ -4,7 +4,7 @@ use crate::contract::draft::{
     DRAFT_ROW_TILE, DraftAddNorm, DraftAttention, DraftConv, DraftNorm, DraftProjection,
     DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk,
 };
-use crate::contract::kernels::ExpertWeight;
+use crate::contract::kernels::{ExpertWeight, Moe};
 use crate::contract::plan::{
     BinaryOp, ExpertPlan, MediaFeatureRowsPlan, RoutePlan, SplitPlan, UnaryOp,
 };
@@ -626,6 +626,110 @@ fn fatbin_dense_experts_match_reference() {
     }
 }
 
+struct Fp8ExpertCase<'a> {
+    tokens: usize,
+    routed_input: bool,
+    is_block: bool,
+    block_cols: usize,
+    major_pairs: usize,
+    plan: &'a ExpertPlan,
+    codes: &'a [f8e4m3fn],
+    scales: &'a [f32],
+    x: &'a [f32],
+}
+
+fn verify_fp8_expert_case(
+    device: &Device,
+    moe: &dyn Moe,
+    case: &Fp8ExpertCase<'_>,
+    activations: (&Allocation<f32>, &Allocation<f32>, &Allocation<f32>),
+    weights: (&Allocation<f8e4m3fn>, &Allocation<f32>),
+) {
+    let (d_out, d_x, d_routes) = activations;
+    let (d_codes, d_scales) = weights;
+    let ExpertPlan {
+        experts,
+        active,
+        rows,
+        input,
+        ..
+    } = *case.plan;
+    let major = case.tokens * active >= case.major_pairs;
+    let weight = if case.is_block {
+        ExpertWeight::Fp8Block {
+            weight: d_codes.operand(),
+            scales: d_scales.buffer(),
+            block_columns: case.block_cols,
+            quantized_inputs: false,
+        }
+    } else {
+        ExpertWeight::Fp8Channel {
+            weight: d_codes.operand(),
+            scales: d_scales.buffer(),
+            quantized_inputs: false,
+        }
+    };
+    run_graph(device, |rec| {
+        moe.experts(
+            rec,
+            case.plan,
+            d_out.buffer(),
+            d_x.buffer(),
+            d_routes.buffer(),
+            weight,
+        )
+    })
+    .expect("fp8 expert projection");
+    let actual = device.read(d_out).expect("read fp8 expert output");
+    let mut expected = Vec::with_capacity(actual.len());
+    for token in 0..case.tokens {
+        for slot in 0..active {
+            let expert = (token + if slot == 0 { 1 } else { 3 }) % experts;
+            let x_row = if case.routed_input {
+                token * active + slot
+            } else {
+                token
+            };
+            for row in 0..rows {
+                let mut sum = 0.0f32;
+                for col in 0..input {
+                    let x_val = if major {
+                        bf16::from_f32(case.x[x_row * input + col]).to_f32()
+                    } else {
+                        case.x[x_row * input + col]
+                    };
+                    let raw_w =
+                        fp8_e4m3_to_f32(case.codes[(expert * rows + row) * input + col].to_bits());
+                    let scale = if case.is_block {
+                        case.scales[(expert * rows + row) * (input / case.block_cols)
+                            + col / case.block_cols]
+                    } else {
+                        case.scales[expert * rows + row]
+                    };
+                    let w_val = if major {
+                        bf16::from_f32(raw_w * scale).to_f32()
+                    } else {
+                        raw_w * scale
+                    };
+                    sum = w_val.mul_add(x_val, sum);
+                }
+                expected.push(sum);
+            }
+        }
+    }
+    let peak = expected.iter().fold(1.0f32, |peak, v| peak.max(v.abs()));
+    for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
+        let diff = (got - want).abs();
+        assert!(
+            diff <= 1e-2 * peak,
+            "fp8 expert output {index} (block={}, tok={}, routed={}, major={major}): {got} vs {want} (diff {diff})",
+            case.is_block,
+            case.tokens,
+            case.routed_input
+        );
+    }
+}
+
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_fp8_experts_match_reference() {
@@ -679,79 +783,28 @@ fn fatbin_fp8_experts_match_reference() {
                 input: INPUT,
                 routed_input,
             };
-            let major = tokens * ACTIVE >= MAJOR_PAIRS;
-            for is_block in [false, true] {
-                let weight = if is_block {
-                    ExpertWeight::Fp8Block {
-                        weight: d_codes.operand(),
-                        scales: d_blk_scales.buffer(),
-                        block_columns: BLOCK_COLS,
-                        quantized_inputs: false,
-                    }
-                } else {
-                    ExpertWeight::Fp8Channel {
-                        weight: d_codes.operand(),
-                        scales: d_ch_scales.buffer(),
-                        quantized_inputs: false,
-                    }
+            for (is_block, scales, d_scales) in [
+                (false, ch_scales.as_slice(), &d_ch_scales),
+                (true, blk_scales.as_slice(), &d_blk_scales),
+            ] {
+                let case = Fp8ExpertCase {
+                    tokens,
+                    routed_input,
+                    is_block,
+                    block_cols: BLOCK_COLS,
+                    major_pairs: MAJOR_PAIRS,
+                    plan: &plan,
+                    codes: &codes,
+                    scales,
+                    x: &x,
                 };
-                run_graph(&device, |rec| {
-                    moe.experts(
-                        rec,
-                        &plan,
-                        d_out.buffer(),
-                        d_x.buffer(),
-                        d_routes.buffer(),
-                        weight,
-                    )
-                })
-                .expect("fp8 expert projection");
-                let actual = device.read(&d_out).expect("read fp8 expert output");
-                let mut expected = Vec::with_capacity(actual.len());
-                for token in 0..tokens {
-                    for slot in 0..ACTIVE {
-                        let expert = (token + if slot == 0 { 1 } else { 3 }) % EXPERTS;
-                        let x_row = if routed_input {
-                            token * ACTIVE + slot
-                        } else {
-                            token
-                        };
-                        for row in 0..ROWS {
-                            let mut sum = 0.0f32;
-                            for col in 0..INPUT {
-                                let x_val = if major {
-                                    bf16::from_f32(x[x_row * INPUT + col]).to_f32()
-                                } else {
-                                    x[x_row * INPUT + col]
-                                };
-                                let raw_w = fp8_e4m3_to_f32(
-                                    codes[(expert * ROWS + row) * INPUT + col].to_bits(),
-                                );
-                                let scale = if is_block {
-                                    blk_scales[(expert * ROWS + row) * (INPUT / BLOCK_COLS)
-                                        + col / BLOCK_COLS]
-                                } else {
-                                    ch_scales[expert * ROWS + row]
-                                };
-                                let w_val = if major {
-                                    bf16::from_f32(raw_w * scale).to_f32()
-                                } else {
-                                    raw_w * scale
-                                };
-                                sum = w_val.mul_add(x_val, sum);
-                            }
-                            expected.push(sum);
-                        }
-                    }
-                }
-                let peak = expected.iter().fold(1.0f32, |peak, v| peak.max(v.abs()));
-                for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
-                    let diff = (got - want).abs();
-                    assert!(
-                        diff <= 1e-2 * peak,
-                        "fp8 expert output {index} (block={is_block}, tok={tokens}, routed={routed_input}, major={major}): {got} vs {want} (diff {diff})"
-                    );
-                }
+                verify_fp8_expert_case(
+                    &device,
+                    moe.as_ref(),
+                    &case,
+                    (&d_out, &d_x, &d_routes),
+                    (&d_codes, d_scales),
+                );
             }
         }
     }

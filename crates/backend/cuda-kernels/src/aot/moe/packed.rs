@@ -993,6 +993,59 @@ fn record_grouped_down_combine_nvfp4(
     Ok(true)
 }
 
+fn fp8_bank_arguments(
+    recording: &Recording<'_>,
+    weight: ExpertWeight<'_>,
+    (cells, input): (usize, usize),
+    head: &[Argument],
+) -> Result<(&'static str, Vec<Argument>)> {
+    match weight {
+        ExpertWeight::Fp8Channel {
+            weight,
+            scales,
+            quantized_inputs,
+        } => {
+            if weight.len() != cells * input || scales.len() != cells {
+                return Err(Error::invalid("FP8 channel expert bank extents"));
+            }
+            recording.retain(weight);
+            recording.retain(scales);
+            let mut arguments = head.to_vec();
+            arguments.extend([
+                Argument::buffer(weight),
+                Argument::buffer(scales),
+                Argument::I32(i32::from(quantized_inputs)),
+            ]);
+            Ok(("expert_fp8_channel", arguments))
+        }
+        ExpertWeight::Fp8Block {
+            weight,
+            scales,
+            block_columns,
+            quantized_inputs,
+        } => {
+            if block_columns == 0
+                || !input.is_multiple_of(block_columns)
+                || weight.len() != cells * input
+                || scales.len() != cells * (input / block_columns)
+            {
+                return Err(Error::invalid("FP8 block expert bank extents"));
+            }
+            recording.retain(weight);
+            recording.retain(scales);
+            let mut arguments = head.to_vec();
+            arguments.extend([
+                Argument::buffer(weight),
+                Argument::buffer(scales),
+                Argument::I32(index(block_columns)?),
+                Argument::I32(i32::from(quantized_inputs)),
+            ]);
+            Ok(("expert_fp8_block", arguments))
+        }
+        _ => Err(Error::invariant("not an FP8 expert bank")),
+    }
+}
+
 /// The entry and the bank's arguments after the shared `head`, with the bank's extents checked.
 fn bank_arguments(
     recording: &Recording<'_>,
@@ -1042,47 +1095,8 @@ fn bank_arguments(
             arguments.extend([Argument::buffer(weight), Argument::buffer(scales)]);
             ("expert_mxfp8", arguments)
         }
-        ExpertWeight::Fp8Channel {
-            weight,
-            scales,
-            quantized_inputs,
-        } => {
-            if weight.len() != cells * input || scales.len() != cells {
-                return Err(Error::invalid("FP8 channel expert bank extents"));
-            }
-            recording.retain(weight);
-            recording.retain(scales);
-            let mut arguments = head.to_vec();
-            arguments.extend([
-                Argument::buffer(weight),
-                Argument::buffer(scales),
-                Argument::I32(i32::from(quantized_inputs)),
-            ]);
-            ("expert_fp8_channel", arguments)
-        }
-        ExpertWeight::Fp8Block {
-            weight,
-            scales,
-            block_columns,
-            quantized_inputs,
-        } => {
-            if block_columns == 0
-                || !input.is_multiple_of(block_columns)
-                || weight.len() != cells * input
-                || scales.len() != cells * (input / block_columns)
-            {
-                return Err(Error::invalid("FP8 block expert bank extents"));
-            }
-            recording.retain(weight);
-            recording.retain(scales);
-            let mut arguments = head.to_vec();
-            arguments.extend([
-                Argument::buffer(weight),
-                Argument::buffer(scales),
-                Argument::I32(index(block_columns)?),
-                Argument::I32(i32::from(quantized_inputs)),
-            ]);
-            ("expert_fp8_block", arguments)
+        ExpertWeight::Fp8Channel { .. } | ExpertWeight::Fp8Block { .. } => {
+            fp8_bank_arguments(recording, weight, (cells, input), head)?
         }
         ExpertWeight::Q8_0 { blocks } => {
             if blocks.len() != cells * input / BLOCK * Q8_BYTES {
@@ -1118,6 +1132,5 @@ fn bank_arguments(
             arguments.push(Argument::buffer(blocks));
             (entry, arguments)
         }
-        _ => return Err(Error::invariant("not a packed expert bank")),
     })
 }
