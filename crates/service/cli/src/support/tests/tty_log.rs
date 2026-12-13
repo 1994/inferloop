@@ -1,21 +1,26 @@
+use super::super::tty_card::{CARD_OUTER_WIDTH, align_row, render_readiness_card, visible_width};
 use super::super::tty_log::{
     format_duration_ms, render_compile_line, render_event, render_progress_bar,
-    render_readiness_card,
 };
 use std::collections::BTreeMap;
 use tracing::Level;
 
 #[test]
-fn formats_durations_and_progress_bars_cleanly() {
+fn formats_durations_progress_bars_and_visible_alignment() {
     assert_eq!(format_duration_ms(0), "0ms");
     assert_eq!(format_duration_ms(463), "463ms");
     assert_eq!(format_duration_ms(1250), "1.25s");
     assert_eq!(format_duration_ms(12502), "12.50s");
 
-    assert_eq!(render_progress_bar(0), "[--------------------]");
-    assert_eq!(render_progress_bar(50), "[##########----------]");
-    assert_eq!(render_progress_bar(100), "[####################]");
-    assert_eq!(render_progress_bar(180), "[####################]");
+    assert_eq!(render_progress_bar(0), "────────────────────");
+    assert_eq!(render_progress_bar(50), "━━━━━━━━━━──────────");
+    assert_eq!(render_progress_bar(100), "━━━━━━━━━━━━━━━━━━━━");
+    assert_eq!(render_progress_bar(180), "━━━━━━━━━━━━━━━━━━━━");
+
+    let colored = "\x1b[32m✓\x1b[0m Weights";
+    assert_eq!(visible_width(colored), 9);
+    let aligned = align_row(colored, "\x1b[2m542ms\x1b[0m", 20);
+    assert_eq!(visible_width(&aligned), 20);
 }
 
 #[test]
@@ -30,14 +35,14 @@ fn renders_compile_summary_with_and_without_color() {
 
     let plain = render_compile_line(&fields, false);
     assert!(!plain.contains('\x1b'));
-    assert!(plain.contains("435 -> 279 steps (78 fused, 156 absorbed, Bf16, glue 0.0%)"));
+    assert!(plain.contains("435 → 279 steps · 78 fused · 156 absorbed · Bf16 · glue 0.0%"));
 
     let colored = render_compile_line(&fields, true);
-    assert!(colored.contains("\x1b[32m[ok]\x1b[0m"));
+    assert!(colored.contains("\x1b[32m✓\x1b[0m"));
 }
 
 #[test]
-fn renders_readiness_card_statuses_and_filters_internal_noise() {
+fn readiness_card_right_borders_align_and_skip_micro_noise() {
     let mut fields = BTreeMap::new();
     fields.insert("message", "startup kernel readiness report".to_owned());
     fields.insert("status", "FAST_PATH_READY".to_owned());
@@ -45,35 +50,47 @@ fn renders_readiness_card_statuses_and_filters_internal_noise() {
     fields.insert("precision", "Bf16".to_owned());
     fields.insert("attention_profile", "bf16".to_owned());
     fields.insert("prefill_width", "512".to_owned());
-    fields.insert("batch_width", "1".to_owned());
-    fields.insert("fast_groups", "12".to_owned());
+    fields.insert("batch_width", "3".to_owned());
+    fields.insert("fast_groups", "13".to_owned());
     fields.insert("fallback_groups", "0".to_owned());
     fields.insert("vendor_libs", "cublas=ok,cublasLt=ok".to_owned());
     fields.insert(
         "key_bindings",
-        "target:prefill/linear=cublas_dense(139), target:decode/attention=split_gqa_decode(6)"
-            .to_owned(),
-    );
-    fields.insert(
-        "next_step",
-        "all static fast-path bindings active (run kernel-diagnose.py to verify runtime roofline)"
+        "target:prefill/attention=attn:flashinfer_bf16(6), target:prefill/delta=delta:chunked_wy(18), target:prefill/linear=linear:cublas_dense(139), target:decode/linear=linear:dense_gemv(187), draft:decode/linear=linear:fp8_channel_gemv(7)"
             .to_owned(),
     );
 
-    let card = render_readiness_card(&fields, false);
-    assert!(!card.contains('\x1b'));
-    assert!(card.contains("[FAST_PATH_READY]"));
-    assert!(card.contains("target:prefill/linear=cublas_dense(139)"));
-    assert!(card.contains("target:decode/attention=split_gqa_decode(6)"));
+    for color in [false, true] {
+        let card = render_readiness_card(&fields, color);
+        for line in card.lines() {
+            assert_eq!(
+                visible_width(line),
+                CARD_OUTER_WIDTH,
+                "misaligned row: {line}"
+            );
+        }
+        if !color {
+            assert!(!card.contains('\x1b'));
+        }
+        assert!(card.contains("FAST PATH READY"));
+        assert!(card.contains("Prefill"));
+        assert!(card.contains("Decode"));
+        assert!(card.contains("Draft"));
+        assert!(card.contains("flashinfer_bf16(6)"));
+    }
 
     fields.insert("status", "SUBOPTIMAL".to_owned());
-    assert!(render_readiness_card(&fields, true).contains("\x1b[1;33m[SUBOPTIMAL]\x1b[0m"));
+    assert!(render_readiness_card(&fields, true).contains("\x1b[1;33m▲ SUBOPTIMAL\x1b[0m"));
 
     fields.insert("status", "DEGRADED".to_owned());
-    assert!(render_readiness_card(&fields, true).contains("\x1b[1;31m[DEGRADED]\x1b[0m"));
+    assert!(render_readiness_card(&fields, true).contains("\x1b[1;31m✖ DEGRADED\x1b[0m"));
+
+    let mut metadata_done = BTreeMap::new();
+    metadata_done.insert("phase", "package".to_owned());
+    metadata_done.insert("elapsed_ms", "1".to_owned());
+    assert!(render_event("infer::load", Level::INFO, &metadata_done, 1, 0, false).skip);
 
     let mut internal = BTreeMap::new();
     internal.insert("message", "planned pooled CUDA serving storage".to_owned());
-    let rendered = render_event("infer::executor", Level::INFO, &internal, 100, false);
-    assert!(rendered.skip);
+    assert!(render_event("infer::executor", Level::INFO, &internal, 10, 0, false).skip);
 }

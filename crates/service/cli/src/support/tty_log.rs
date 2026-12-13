@@ -1,16 +1,18 @@
 //! Interactive TTY presenter for startup phases, compiler plan, and readiness card.
 
+use super::tty_card::{CARD_OUTER_WIDTH, align_row, get_field, render_readiness_card, style};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::io::{Write, stderr};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
-/// Character width of the ASCII progress bar shown during weight upload phases.
+/// Character width of the smooth progress bar shown during weight upload phases.
 const PROGRESS_BAR_WIDTH: usize = 20;
 /// Milliseconds per second for duration formatting.
 const MILLIS_PER_SECOND: u64 = 1000;
@@ -18,10 +20,14 @@ const MILLIS_PER_SECOND: u64 = 1000;
 const MILLIS_PER_CENTISECOND: u64 = 10;
 /// Upper clamp for percent fields rendered on the progress bar.
 const MAX_PERCENT: usize = 100;
-/// Visible width of the bordered startup readiness card.
-const BOX_INNER_WIDTH: usize = 68;
-/// Margin subtracted when laying out multi-line key bindings inside the card.
-const CARD_LABEL_WIDTH: usize = 17;
+/// Width used for right-aligned duration rows outside the readiness card.
+const LINE_WIDTH: usize = CARD_OUTER_WIDTH;
+/// Column width of step category labels (`Weights`, `Compiler`, `Listening`, ...).
+const LABEL_WIDTH: usize = 12;
+/// Width of the horizontal divider printed under the startup banner.
+const BANNER_RULE_WIDTH: usize = 70;
+/// Braille spinner frames cycled for in-place progress updates.
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Rendered outcome for one `tracing` event on an interactive terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +74,7 @@ struct TtyState {
 pub(super) struct TtyLogLayer {
     color: bool,
     started: Instant,
+    spinner_tick: AtomicUsize,
     state: Mutex<TtyState>,
 }
 
@@ -77,6 +84,7 @@ impl TtyLogLayer {
         Self {
             color,
             started: Instant::now(),
+            spinner_tick: AtomicUsize::new(0),
             state: Mutex::new(TtyState::default()),
         }
     }
@@ -127,123 +135,53 @@ pub(super) fn format_duration_ms(ms: u64) -> String {
     }
 }
 
-/// Render a fixed-width filled/empty bar for `percent` clamped to `0..=100`.
+/// Render a fixed-width smooth bar (`━` filled, `─` remaining) for `percent` clamped to `0..=100`.
 pub(super) fn render_progress_bar(percent: u64) -> String {
     let clamped = usize::try_from(percent)
         .unwrap_or(MAX_PERCENT)
         .min(MAX_PERCENT);
     let filled = (clamped * PROGRESS_BAR_WIDTH) / MAX_PERCENT;
     let empty = PROGRESS_BAR_WIDTH.saturating_sub(filled);
-    format!("[{}{}]", "#".repeat(filled), "-".repeat(empty))
+    format!("{}{}", "━".repeat(filled), "─".repeat(empty))
 }
 
-fn style(color: bool, code: &str, text: &str) -> String {
-    if color {
-        format!("\x1b[{code}m{text}\x1b[0m")
+fn check_row(label: &str, detail: &str, duration: &str, color: bool) -> String {
+    let icon = style(color, "32", "✓");
+    let left = format!("  {icon} {label:<LABEL_WIDTH$}{detail}");
+    if duration.is_empty() {
+        left
     } else {
-        text.to_owned()
+        let right = style(color, "2", duration);
+        align_row(&left, &right, LINE_WIDTH)
     }
 }
 
-fn get_field<'a>(fields: &'a BTreeMap<&'static str, String>, key: &str) -> &'a str {
-    fields.get(key).map_or("", String::as_str)
-}
-
-/// Format `infer::compile` into a compact single-line checkmark summary.
+/// Format `infer::compile` into a single aligned checkmark line.
 pub(super) fn render_compile_line(fields: &BTreeMap<&'static str, String>, color: bool) -> String {
-    let check = style(color, "32", "[ok]");
     let total = get_field(fields, "total_nodes");
     let steps = get_field(fields, "planned_steps");
     let fused = get_field(fields, "fused_regions");
     let absorbed = get_field(fields, "absorbed_nodes");
     let precision = get_field(fields, "precision");
     let glue = get_field(fields, "glue_share_pct");
-    format!(
-        "  {check} Graph compiled   {total} -> {steps} steps ({fused} fused, {absorbed} absorbed, {precision}, glue {glue}%)"
-    )
+    let detail = format!(
+        "{total} → {steps} steps · {fused} fused · {absorbed} absorbed · {precision} · glue {glue}%"
+    );
+    check_row("Compiler", &detail, "", color)
 }
 
-/// Format the white-box `infer::readiness` report inside a bordered card.
-pub(super) fn render_readiness_card(
-    fields: &BTreeMap<&'static str, String>,
-    color: bool,
-) -> String {
-    let status = get_field(fields, "status");
-    let badge = match status {
-        "FAST_PATH_READY" => style(color, "1;32", "[FAST_PATH_READY]"),
-        "SUBOPTIMAL" => style(color, "1;33", "[SUBOPTIMAL]"),
-        _ => style(color, "1;31", "[DEGRADED]"),
-    };
-    let title = " Kernel Readiness ";
-    let rule_len = BOX_INNER_WIDTH.saturating_sub(title.len() + 2);
-    let top = format!("+--{title}{}--+", "-".repeat(rule_len));
-    let bottom = format!("+{}+", "-".repeat(top.len().saturating_sub(2)));
-
-    let backend = get_field(fields, "backend");
-    let precision = get_field(fields, "precision");
-    let attention = get_field(fields, "attention_profile");
-    let prefill = get_field(fields, "prefill_width");
-    let batch = get_field(fields, "batch_width");
-    let fast = get_field(fields, "fast_groups");
-    let fallback = get_field(fields, "fallback_groups");
-    let vendors = get_field(fields, "vendor_libs");
-    let bindings = get_field(fields, "key_bindings");
-    let next_step = get_field(fields, "next_step");
-
-    let mut lines = vec![
-        top,
-        format!("|  Status       {badge}"),
-        format!("|  Execution    backend={backend}  precision={precision}  attn={attention}"),
-        format!("|  Geometry     prefill={prefill}  decode_batch={batch}"),
-        format!(
-            "|  Kernels      fast_groups={fast}  fallback_groups={fallback}  vendors={vendors}"
-        ),
-    ];
-    push_wrapped_bindings(&mut lines, bindings);
-    lines.push(format!("|  Next Step    {next_step}"));
-    lines.push(bottom);
-    lines.join("\n")
-}
-
-fn push_wrapped_bindings(lines: &mut Vec<String>, bindings: &str) {
-    let parts: Vec<&str> = bindings.split(", ").filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        lines.push("|  Bindings     none".to_owned());
-        return;
-    }
-    let width = BOX_INNER_WIDTH.saturating_sub(CARD_LABEL_WIDTH);
-    let mut current = String::new();
-    let mut first = true;
-    for part in parts {
-        let extra = if current.is_empty() { 0 } else { 2 };
-        if !current.is_empty() && current.len() + extra + part.len() > width {
-            let label = if first { "Bindings  " } else { "          " };
-            lines.push(format!("|  {label}   {current}"));
-            current.clear();
-            first = false;
-        }
-        if !current.is_empty() {
-            current.push_str(", ");
-        }
-        current.push_str(part);
-    }
-    if !current.is_empty() {
-        let label = if first { "Bindings  " } else { "          " };
-        lines.push(format!("|  {label}   {current}"));
-    }
-}
-
-/// Render any `tracing` event into an interactive terminal line or skip verbose internal lines.
+/// Render any `tracing` event into an interactive terminal line or skip verbose internal noise.
 pub(super) fn render_event(
     target: &str,
     level: Level,
     fields: &BTreeMap<&'static str, String>,
     elapsed_total_ms: u64,
+    spinner_tick: usize,
     color: bool,
 ) -> RenderedLine {
     match target {
-        "infer::load" => render_load_event(level, fields, color),
-        "infer::tuning" => render_tuning_event(level, fields, color),
+        "infer::load" => render_load_event(level, fields, spinner_tick, color),
+        "infer::tuning" => render_tuning_event(level, fields, spinner_tick, color),
         "infer::compile" => RenderedLine::line(render_compile_line(fields, color)),
         "infer::readiness" => render_readiness_event(level, fields, color),
         "infer::serve" => render_serve_event(fields, elapsed_total_ms, color),
@@ -261,6 +199,7 @@ pub(super) fn render_event(
 fn render_load_event(
     level: Level,
     fields: &BTreeMap<&'static str, String>,
+    spinner_tick: usize,
     color: bool,
 ) -> RenderedLine {
     if level <= Level::WARN {
@@ -269,71 +208,127 @@ fn render_load_event(
     let message = get_field(fields, "message");
     if let Some(pct_str) = fields.get("percent") {
         let pct = pct_str.parse::<u64>().unwrap_or(0);
+        let spinner = style(
+            color,
+            "36",
+            SPINNER_FRAMES[spinner_tick % SPINNER_FRAMES.len()],
+        );
         let bar = style(color, "36", &render_progress_bar(pct));
         let done = get_field(fields, "uploaded_mib");
         let total = get_field(fields, "total_mib");
         let rate = get_field(fields, "rate_mib_s");
-        let arrow = style(color, "36", ">>");
         return RenderedLine::updating(format!(
-            "  {arrow} {message}  {bar} {pct:>3}%  {done}/{total} MiB  {rate} MiB/s"
+            "  {spinner} {:<LABEL_WIDTH$}{bar} {pct:>3}%  {done}/{total} MiB  {rate} MiB/s",
+            "Weights"
         ));
     }
     if let Some(ms_str) = fields.get("elapsed_ms") {
-        let ms = ms_str.parse::<u64>().unwrap_or(0);
-        let duration = format_duration_ms(ms);
-        let check = style(color, "32", "[ok]");
-        let extra = format_load_done_extra(fields);
-        return RenderedLine::line(format!("  {check} {message} ({duration}{extra})"));
+        return render_load_done(fields, message, ms_str.parse::<u64>().unwrap_or(0), color);
     }
-    if fields.contains_key("phase") {
-        let arrow = style(color, "36", ">>");
-        return RenderedLine::updating(format!("  {arrow} {message}..."));
+    if let Some(phase) = fields.get("phase") {
+        return render_load_phase_start(phase, spinner_tick, color);
     }
-    render_load_milestone(fields, message, color)
+    render_load_milestone(fields, color)
 }
 
-fn format_load_done_extra(fields: &BTreeMap<&'static str, String>) -> String {
-    if let Some(rate) = fields.get("rate_mib_s") {
-        let total = get_field(fields, "total_mib");
-        return format!(", {total} MiB @ {rate} MiB/s");
-    }
-    if let Some(resident) = fields.get("resident") {
-        let prefill = get_field(fields, "prefill_width");
-        return format!(", resident={resident}, prefill_width={prefill}");
-    }
-    String::new()
+fn render_load_phase_start(phase: &str, spinner_tick: usize, color: bool) -> RenderedLine {
+    let Some((label, desc)) = (match phase {
+        "weights" => Some(("Weights", "uploading backbone weights...")),
+        "draft" => Some(("Draft", "binding MTP draft head...")),
+        "vision" => Some(("Vision", "binding multimodal vision tower...")),
+        "attention_tuning" => Some(("Attention", "preparing hardware attention choices...")),
+        "pool_capture" => Some(("Graphs", "capturing CUDA serving graphs...")),
+        _ => None,
+    }) else {
+        return RenderedLine::skipped();
+    };
+    let spinner = style(
+        color,
+        "36",
+        SPINNER_FRAMES[spinner_tick % SPINNER_FRAMES.len()],
+    );
+    RenderedLine::updating(format!("  {spinner} {label:<LABEL_WIDTH$}{desc}"))
 }
 
-fn render_load_milestone(
+fn render_load_done(
     fields: &BTreeMap<&'static str, String>,
     message: &str,
+    elapsed_ms: u64,
     color: bool,
 ) -> RenderedLine {
-    let bullet = style(color, "34", "*");
+    let duration = format_duration_ms(elapsed_ms);
+    let phase = get_field(fields, "phase");
+    match phase {
+        "package" | "prepare_graph" | "geometry" => RenderedLine::skipped(),
+        "attention_tuning" if elapsed_ms == 0 => RenderedLine::skipped(),
+        "attention_tuning" => RenderedLine::line(check_row(
+            "Attention",
+            "hardware attention tuned",
+            &duration,
+            color,
+        )),
+        "weights" => {
+            let total = get_field(fields, "total_mib");
+            let rate = get_field(fields, "rate_mib_s");
+            RenderedLine::line(check_row(
+                "Weights",
+                &format!("{total} MiB loaded ({rate} MiB/s)"),
+                &duration,
+                color,
+            ))
+        }
+        "draft" => RenderedLine::line(check_row("Draft", "MTP draft head bound", &duration, color)),
+        "vision" => RenderedLine::line(check_row(
+            "Vision",
+            "multimodal vision tower bound",
+            &duration,
+            color,
+        )),
+        "pool_capture" => RenderedLine::line(check_row(
+            "Graphs",
+            "CUDA serving graphs captured",
+            &duration,
+            color,
+        )),
+        _ if fields.contains_key("resident") => {
+            let resident = get_field(fields, "resident");
+            let prefill = get_field(fields, "prefill_width");
+            RenderedLine::line(check_row(
+                "Loaded",
+                &format!("{resident} VRAM resident · prefill {prefill}"),
+                &duration,
+                color,
+            ))
+        }
+        _ if message.contains("lm_head") => RenderedLine::skipped(),
+        _ => RenderedLine::line(check_row("Load", message, &duration, color)),
+    }
+}
+
+fn render_load_milestone(fields: &BTreeMap<&'static str, String>, color: bool) -> RenderedLine {
+    let bullet = style(color, "34", "•");
     if let Some(gpu) = fields.get("gpu") {
         let arch = get_field(fields, "architecture");
         let driver = get_field(fields, "driver");
         let sms = get_field(fields, "sms");
         return RenderedLine::line(format!(
-            "  {bullet} Device          {gpu} ({arch}, {sms} SMs, driver {driver})"
+            "  {bullet} {:<LABEL_WIDTH$}{gpu} · {arch} · {sms} SMs · driver {driver}",
+            "Device"
         ));
     }
     if let Some(provider) = fields.get("provider") {
         let layers = get_field(fields, "layers");
         let hidden = get_field(fields, "hidden");
         return RenderedLine::line(format!(
-            "  {bullet} Model           {provider} (layers={layers}, hidden={hidden})"
+            "  {bullet} {:<LABEL_WIDTH$}{provider} · {layers} layers · hidden {hidden}",
+            "Model"
         ));
     }
     if let Some(encoded) = fields.get("encoded") {
         let kv = get_field(fields, "kv");
         return RenderedLine::line(format!(
-            "  {bullet} Payload         weights={encoded}  kv={kv}"
-        ));
-    }
-    if let Some(prefill) = fields.get("prefill_width") {
-        return RenderedLine::line(format!(
-            "  {bullet} Prompt Graph    prefill_width={prefill} ({message})"
+            "  {bullet} {:<LABEL_WIDTH$}{encoded} weights · KV {kv}",
+            "Payload"
         ));
     }
     RenderedLine::skipped()
@@ -342,21 +337,40 @@ fn render_load_milestone(
 fn render_tuning_event(
     level: Level,
     fields: &BTreeMap<&'static str, String>,
+    spinner_tick: usize,
     color: bool,
 ) -> RenderedLine {
     let message = get_field(fields, "message");
     if level <= Level::WARN {
-        let warn = style(color, "33", "[!]");
-        return RenderedLine::line(format!("  {warn} {message}"));
+        let icon = style(color, "33", "⚠");
+        return RenderedLine::line(format!("  {icon} {:<LABEL_WIDTH$}{message}", "Tuning"));
+    }
+    if message.contains("exited") || message.contains("releasing") {
+        return RenderedLine::skipped();
     }
     if let Some(ms_str) = fields.get("elapsed_ms") {
         let ms = ms_str.parse::<u64>().unwrap_or(0);
-        let check = style(color, "32", "[ok]");
-        let duration = format_duration_ms(ms);
-        return RenderedLine::line(format!("  {check} {message} ({duration})"));
+        return RenderedLine::line(check_row(
+            "Tuning",
+            "CUDA kernel cache ready",
+            &format_duration_ms(ms),
+            color,
+        ));
     }
-    let arrow = style(color, "36", ">>");
-    RenderedLine::line(format!("  {arrow} {message}"))
+    if message.contains("reusing") {
+        return RenderedLine::line(check_row(
+            "Tuning",
+            "reusing validated CUDA kernel cache",
+            "",
+            color,
+        ));
+    }
+    let spinner = style(
+        color,
+        "36",
+        SPINNER_FRAMES[spinner_tick % SPINNER_FRAMES.len()],
+    );
+    RenderedLine::updating(format!("  {spinner} {:<LABEL_WIDTH$}{message}", "Tuning"))
 }
 
 fn render_readiness_event(
@@ -365,7 +379,7 @@ fn render_readiness_event(
     color: bool,
 ) -> RenderedLine {
     if get_field(fields, "message") == "startup kernel readiness report" {
-        return RenderedLine::line(render_readiness_card(fields, color));
+        return RenderedLine::line(format!("\n{}", render_readiness_card(fields, color)));
     }
     render_generic_event("infer::readiness", level, fields, color)
 }
@@ -376,14 +390,18 @@ fn render_serve_event(
     color: bool,
 ) -> RenderedLine {
     if let Some(listen) = fields.get("listen") {
-        let check = style(color, "1;32", "[ok]");
+        let dot = style(color, "1;32", "●");
+        let label = style(color, "1;32", &format!("{:<LABEL_WIDTH$}", "Listening"));
         let url = style(color, "1;32", &format!("http://{listen}"));
-        let duration = format_duration_ms(elapsed_total_ms);
-        return RenderedLine::line(format!(
-            "\n  {check} Server ready     {url}  (startup {duration})"
-        ));
+        let duration = style(
+            color,
+            "2",
+            &format!("ready {}", format_duration_ms(elapsed_total_ms)),
+        );
+        let left = format!("  {dot} {label}{url}");
+        return RenderedLine::line(format!("\n{}\n", align_row(&left, &duration, LINE_WIDTH)));
     }
-    let bullet = style(color, "34", "*");
+    let bullet = style(color, "34", "•");
     RenderedLine::line(format!("  {bullet} {}", get_field(fields, "message")))
 }
 
@@ -420,11 +438,13 @@ impl<S: Subscriber> Layer<S> for TtyLogLayer {
         event.record(&mut collector);
         let metadata = event.metadata();
         let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let tick = self.spinner_tick.fetch_add(1, Ordering::Relaxed);
         let rendered = render_event(
             metadata.target(),
             *metadata.level(),
             &collector.fields,
             elapsed_ms,
+            tick,
             self.color,
         );
         if rendered.skip {
@@ -436,8 +456,10 @@ impl<S: Subscriber> Layer<S> for TtyLogLayer {
         let mut err = stderr().lock();
         if !state.header_printed {
             state.header_printed = true;
-            let banner = style(self.color, "1", "inferloop serving startup");
-            let _ = writeln!(err, "{banner}");
+            let brand = style(self.color, "1;36", "◆ inferloop");
+            let ver = style(self.color, "2", concat!("v", env!("CARGO_PKG_VERSION")));
+            let rule = style(self.color, "2", &"─".repeat(BANNER_RULE_WIDTH));
+            let _ = writeln!(err, "\n  {brand}  {ver}\n  {rule}");
         }
         if state.in_place_line {
             let _ = write!(err, "\r\x1b[2K");
