@@ -206,15 +206,9 @@ impl ResidentTuningSession {
             .lock()
             .map_err(|_| Error::invariant("projection search budget poisoned"))?
             .snapshot();
-        if snapshot.planned > 0 {
-            tracing::info!(target: "infer::tuning", planned_shapes=snapshot.planned,
-                budget_ms=snapshot.allowance.as_millis(), search_elapsed_ms=snapshot.elapsed.as_millis(),
-                pending_shapes=?snapshot.pending, "resident projection preparation coverage");
-        } else {
-            tracing::debug!(target: "infer::tuning", planned_shapes=snapshot.planned,
-                budget_ms=snapshot.allowance.as_millis(), search_elapsed_ms=snapshot.elapsed.as_millis(),
-                pending_shapes=?snapshot.pending, "resident projection preparation coverage");
-        }
+        tracing::debug!(target: "infer::tuning", planned_shapes=snapshot.planned,
+            budget_ms=snapshot.allowance.as_millis(), search_elapsed_ms=snapshot.elapsed.as_millis(),
+            pending_shapes=?snapshot.pending, "resident projection preparation coverage");
         Ok(())
     }
 

@@ -1020,7 +1020,7 @@ impl DeviceProgram {
         let started = Instant::now();
         let slotted = slot.is_some();
         let program = Self::construct(device, graph, weights, dimensions, geometry, slot)?;
-        tracing::info!(
+        tracing::debug!(
             target: "infer::capture",
             capacity = dimensions.0,
             slotted,
