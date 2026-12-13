@@ -15,6 +15,9 @@ mod chunk;
 mod prepared;
 mod workspace;
 pub use budget::required_bytes;
+pub(in crate::resident) use budget::{
+    enabled as delta_chunk_enabled, ordered as delta_chunk_ordered,
+};
 #[cfg(test)]
 use std::cell::Cell;
 pub use workspace::Workspace;

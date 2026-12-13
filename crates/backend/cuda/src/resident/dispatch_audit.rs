@@ -4,6 +4,7 @@ use super::batch::{Dispatch32, dispatch32};
 use super::moe::ExpertStorage;
 use super::program::ProgramWeights;
 use super::projection_lowering::{Format, Lowering, Mode, Quantized, lower};
+use super::recurrent_prefill::{delta_chunk_enabled, delta_chunk_ordered};
 use crate::constants::PREFILL_LANES;
 use crate::device::{cublaslt, vendor_fp8};
 use crate::mlp::ProjectionWeight;
@@ -54,7 +55,7 @@ pub fn summarize(
                 width,
                 sparse.is_some(),
             )),
-            TensorOp::Delta { .. } => Some(classify_delta(weights)),
+            TensorOp::Delta { .. } => Some(classify_delta(node, weights, width)),
             _ => None,
         };
         if let Some(key) = entry {
@@ -261,14 +262,24 @@ fn classify_attention(
     )
 }
 
-fn classify_delta(weights: &ProgramWeights) -> AuditKey {
-    if weights.chunked_recurrent {
+fn classify_delta(node: &TensorNode, weights: &ProgramWeights, width: usize) -> AuditKey {
+    if delta_chunk_enabled(weights, weights.chunked_recurrent)
+        || delta_chunk_ordered(node, weights, width)
+    {
         (
             "delta",
             String::new(),
             "delta:chunked_wy".to_owned(),
             false,
             None,
+        )
+    } else if !weights.expert_banks.is_empty() {
+        (
+            "delta",
+            String::new(),
+            "delta:per_row".to_owned(),
+            true,
+            Some("moe_chunked_recurrent_disabled"),
         )
     } else {
         (

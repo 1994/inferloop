@@ -53,6 +53,19 @@ class RooflineAndGeometryTest(unittest.TestCase):
         self.assertGreater(moved, 0.0)
         self.assertGreater(flops, 0.0)
 
+        bf16_geom = module.extract_model_geometry(
+            {"model_type": "qwen3_5", "text_config": {"hidden_size": 2560, "dtype": "bfloat16"}}
+        )
+        self.assertEqual(bf16_geom["precision"], "bf16")
+        nvfp4_geom = module.extract_model_geometry(
+            {
+                "model_type": "qwen4_moe",
+                "quantization_config": {"quant_method": "modelopt"},
+                "text_config": {"hidden_size": 2048, "dtype": "bfloat16"},
+            }
+        )
+        self.assertEqual(nvfp4_geom["precision"], "nvfp4")
+
 
 class ClassificationAndRankingTest(unittest.TestCase):
     def _qwen4_config(self, fp8: bool = False) -> dict:

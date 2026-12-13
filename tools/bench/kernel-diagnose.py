@@ -177,6 +177,11 @@ FALLBACK_POINTERS = {
         "crates/backend/cuda/src/resident/recurrent_prefill/budget.rs",
         "Verify chunked_recurrent eligibility for the loaded precision and GDN geometry.",
     ),
+    "moe_chunked_recurrent_disabled": (
+        "crates/backend/cuda/src/resident/recurrent_prefill/budget.rs::enabled",
+        "MoE disables chunked GDN WY prefill and runs per-row delta; "
+        "re-enable after parity checks.",
+    ),
 }
 
 LAUNCH_BOUND_US = 15.0
@@ -250,6 +255,9 @@ def extract_model_geometry(config: dict | None) -> dict:
     if method == "fp8":
         weight_bytes = 1.0
         precision = "fp8-block"
+    elif method == "modelopt":
+        weight_bytes = 0.5625
+        precision = "nvfp4"
     elif method == "compressed-tensors":
         groups = (quant.get("config_groups") or {}).values()
         bits = [g.get("weights", {}).get("num_bits") for g in groups if isinstance(g, dict)]
@@ -262,6 +270,9 @@ def extract_model_geometry(config: dict | None) -> dict:
     elif "float32" in dtype_str:
         weight_bytes = 4.0
         precision = "f32"
+    elif "bfloat16" in dtype_str:
+        weight_bytes = 2.0
+        precision = "bf16"
     elif "float16" in dtype_str:
         weight_bytes = 2.0
         precision = "f16"
@@ -472,7 +483,17 @@ def classify_hotspot(
     us_per_launch = row["us_per_launch"]
 
     missing_libs = [lib["name"] for lib in vendor_libs if not lib.get("available", True)]
-    fallback_entries = [entry for entry in audit_matches if entry.get("fallback")]
+    is_slot_step = row.get("graph", "").startswith("slot_")
+    fallback_entries = [
+        entry
+        for entry in audit_matches
+        if entry.get("fallback")
+        and not (
+            is_slot_step
+            and entry.get("op") == "delta"
+            and "chunked_recurrent" in (entry.get("reason") or "")
+        )
+    ]
 
     if fallback_entries:
         reasons = sorted({entry.get("reason") or "fallback" for entry in fallback_entries})
