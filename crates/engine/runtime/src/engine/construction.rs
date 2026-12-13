@@ -1,4 +1,5 @@
 //! Construction responsibilities.
+use super::readiness::emit_startup_report;
 use super::{Engine, RuntimeConfig};
 use crate::cpu::storage::HostStorage;
 use crate::observation::Observations;
@@ -11,7 +12,7 @@ use crate::runner::ThreadedBackend;
 use crate::stages::worker::OutputWorker;
 use infer_core::map::BoundedMap;
 use infer_core::{Error, ErrorCode, IdAllocator, ProgramId, Result, event::event_ring};
-use infer_ir::{BackendKind, CompileReport, ModelIr, PrecisionPlan};
+use infer_ir::{ModelIr, PrecisionPlan};
 use infer_kernel_api::KernelRegistry;
 use infer_quality::ProgressGuard;
 use infer_scheduler::{CalibratedCosts, CostAwarePolicy, ResourceAdmission};
@@ -24,8 +25,6 @@ use std::{collections::BTreeSet, collections::VecDeque};
 
 /// Upper bound on parent trace contexts the event collector retains.
 const MAX_TRACKED_PARENTS: usize = 8192;
-/// Divisor converting `CompileReport::glue_share_pct_tenths` to percentage points.
-const TENTHS_PER_PERCENT: f64 = 10.0;
 
 impl<B: BackendProvider> Engine<B, CostAwarePolicy> {
     /// # Errors
@@ -78,13 +77,11 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             config.workspace_bytes,
         )?;
         backend.validate_program(&model, &program)?;
-        if let Some(report) = execution_profile
-            .as_ref()
-            .and_then(|profile| profile.compile_report.as_ref())
-            .or(program.report.as_ref())
-        {
-            log_compile_report(program.backend, report);
-        }
+        emit_startup_report(
+            program.backend,
+            execution_profile.as_ref(),
+            program.report.as_ref(),
+        );
         let state = SequenceStates::with_capacity(
             config.num_gpu_blocks,
             config.block_size,
@@ -282,22 +279,4 @@ where
             observations: self.observations,
         })
     }
-}
-
-fn log_compile_report(backend: BackendKind, report: &CompileReport) {
-    tracing::info!(
-        target: "infer::compile",
-        backend = ?backend,
-        precision = ?report.precision.storage,
-        total_nodes = report.total_nodes,
-        planned_steps = report.planned_steps,
-        fused_regions = report.fused_regions,
-        absorbed_nodes = report.absorbed_nodes,
-        track_a_steps = report.track_a_steps,
-        track_b_steps = report.track_b_steps,
-        fallback_steps = report.fallback_steps,
-        glue_share_pct = f64::from(report.glue_share_pct_tenths) / TENTHS_PER_PERCENT,
-        warnings = report.warnings.len(),
-        "compiled graph plan"
-    );
 }

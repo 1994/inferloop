@@ -3,6 +3,9 @@ mod diagnostics;
 mod history;
 mod inspection;
 mod invariants;
+mod readiness;
+#[cfg(test)]
+mod tests;
 use crate::cpu::storage::HostStorage;
 use crate::observation::Observations;
 use crate::pipeline::completion::cpu::OutputFlights;
