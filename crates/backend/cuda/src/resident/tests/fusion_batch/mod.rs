@@ -41,13 +41,17 @@ fn capability_limits_scratch_to_validated_layout() -> Result<()> {
             );
         }
     }
-    assert_eq!(
-        layout_bytes("sm_90", ROWS, Some(WEIGHT_SHAPE), tiling),
-        SCRATCH_BYTES
-    );
+    for architecture in [
+        "sm_80", "sm_89", "sm_90", "sm_100", "sm_103", "sm_120", "sm_121", "sm_130",
+    ] {
+        assert_eq!(
+            layout_bytes(architecture, ROWS, Some(WEIGHT_SHAPE), tiling),
+            SCRATCH_BYTES
+        );
+    }
     assert_eq!(layout_bytes("sm_120", ROWS, Some([2048, 2048]), tiling), 0);
     assert_eq!(layout_bytes("sm_120", ROWS, Some([100, 200]), tiling), 0);
-    for architecture in ["sm_100", "sm_121", ""] {
+    for architecture in ["sm_70", "sm_75", "invalid", ""] {
         assert_eq!(
             layout_bytes(architecture, ROWS, Some(WEIGHT_SHAPE), tiling),
             0
