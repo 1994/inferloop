@@ -31,8 +31,12 @@ use crate::{
     resident::DeviceProgram,
     resident::slot_batch::SlotPool,
 };
-use infer_core::{Error, Fault, Result, StateId};
-use infer_ir::{DeviceCapabilities, ExecutionProgram, ModelOutput, OutputReadout};
+use infer_core::{Error, Fault, ProgramId, Result, StateId};
+use infer_ir::{
+    DataflowGraph, DeviceCapabilities, ExecutionProgram, ModelIr, ModelOutput, OutputReadout,
+    PrecisionPlan,
+};
+use infer_kernel_api::KernelRegistry;
 use infer_model_input::MediaLayout;
 use infer_speculation::{AdaptiveSpeculation, StepTimingCalibrator, Timeline};
 use std::collections::BTreeMap;
@@ -46,6 +50,7 @@ pub(super) struct CudaExecutor {
     loaded: LoadedModel,
     capabilities: DeviceCapabilities,
     operations: Vec<infer_ir::CompiledOp>,
+    compile_report: Option<infer_ir::CompileReport>,
     workspace_bytes: u64,
     identity: String,
     states: BTreeMap<StateId, Sequence>,
@@ -216,6 +221,19 @@ impl Speculation {
     }
 }
 pub use submission::CudaTicket;
+
+fn compile_resident_program(
+    model: &ModelIr,
+    graph: &DataflowGraph,
+    capabilities: &DeviceCapabilities,
+    budget: u64,
+    id: ProgramId,
+) -> Result<ExecutionProgram> {
+    let mut registry = KernelRegistry::default();
+    registry.register(&CudaKernels)?;
+    let ir = infer_compiler::lower(model, graph.clone(), PrecisionPlan::f32())?;
+    infer_compiler::compile(id, ir, &registry, capabilities, budget)
+}
 /// Prefix-cache capacity derived from the state budget: default on, a quarter of the budget,
 /// with a floor so small devices still cache one prefix and a disabled cache when nothing fits.
 const fn prefix_cache_bytes(state_budget: u64) -> u64 {
@@ -262,6 +280,7 @@ impl CudaExecutor {
     #[must_use]
     pub fn execution_profile(&self) -> infer_ir::ExecutionProfileInspection {
         let mut profile = self.loaded.execution_profile();
+        profile.compile_report.clone_from(&self.compile_report);
         if self.loaded.is_encoder() {
             profile.concurrency = Some(infer_ir::ConcurrencyInspection {
                 memory_bound: self.maximum_states,
@@ -355,18 +374,12 @@ impl CudaExecutor {
             None => (None, state_budget),
         };
         let drafter = drafter::Drafter::new(loaded.mtp_depth(), dflash);
-        let mut registry = infer_kernel_api::KernelRegistry::default();
-        registry.register(&CudaKernels)?;
-        let program = infer_compiler::compile(
-            infer_core::ProgramId::ONE,
-            infer_compiler::lower(
-                loaded.model(),
-                loaded.graph().clone(),
-                infer_ir::PrecisionPlan::f32(),
-            )?,
-            &registry,
+        let program = compile_resident_program(
+            loaded.model(),
+            loaded.graph(),
             &capabilities,
             state_budget,
+            ProgramId::ONE,
         )?;
         let identity = format!("cuda-resident/{}", loaded.device().name()?);
         let kv_block_bytes = loaded.kv_block_bytes()?;
@@ -395,6 +408,7 @@ impl CudaExecutor {
             loaded,
             capabilities,
             operations: program.operations,
+            compile_report: program.report,
             workspace_bytes: program.workspace_bytes,
             identity,
             states: BTreeMap::new(),
@@ -427,22 +441,21 @@ impl CudaExecutor {
         Ok(backend)
     }
     #[must_use]
-    pub const fn model(&self) -> &infer_ir::ModelIr {
+    pub const fn model(&self) -> &ModelIr {
         self.loaded.model()
     }
 
     /// Compile registrations for the actual loaded graph, including package-bound weights.
     /// # Errors
     /// Rejects invalid lowering, unavailable kernels or insufficient workspace.
-    pub fn compile(&self, id: infer_core::ProgramId) -> Result<ExecutionProgram> {
-        let mut registry = infer_kernel_api::KernelRegistry::default();
-        registry.register(&CudaKernels)?;
-        let ir = infer_compiler::lower(
+    pub fn compile(&self, id: ProgramId) -> Result<ExecutionProgram> {
+        compile_resident_program(
             self.model(),
-            self.loaded.graph().clone(),
-            infer_ir::PrecisionPlan::f32(),
-        )?;
-        infer_compiler::compile(id, ir, &registry, &self.capabilities, self.budget)
+            self.loaded.graph(),
+            &self.capabilities,
+            self.budget,
+            id,
+        )
     }
     fn idle(&self) -> Result<()> {
         if let Some(error) = &self.fatal {

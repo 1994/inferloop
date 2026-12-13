@@ -1,6 +1,12 @@
-//! Model lowering and validated kernel/lifetime selection.
+//! Model lowering, multi-pass fusion partitioning, analytical cost modeling, and kernel validation.
 mod compilation;
-pub use compilation::{compile, lower};
+mod passes;
+mod pipeline;
+
+pub use compilation::{compile, lower, plan_graph};
+pub use passes::fusion::{FusionRule, sibling_projection_pairs};
+pub use passes::precision::validate_precision;
+pub use pipeline::{CompileContext, GraphPass, PassPipeline};
 
 #[cfg(test)]
 mod tests;

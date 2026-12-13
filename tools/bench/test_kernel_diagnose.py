@@ -407,6 +407,44 @@ class ClassificationAndRankingTest(unittest.TestCase):
         self.assertEqual(compute_row["bound_regime"], "compute")
         self.assertEqual(c_readiness["verdict"], "NEEDS_OPTIMIZATION")
 
+    def test_analyze_and_render_compile_report(self):
+        runtime = {
+            "execution_profile": {
+                "attention_profile": "bf16",
+                "compile_report": {
+                    "precision": {"compute": "Bf16"},
+                    "total_nodes": 120,
+                    "planned_steps": 80,
+                    "fused_regions": 20,
+                    "absorbed_nodes": 40,
+                    "track_a_steps": 75,
+                    "track_b_steps": 4,
+                    "fallback_steps": 1,
+                    "glue_share_pct_tenths": 45,
+                    "regions": [
+                        {
+                            "kind": "norm_projection",
+                            "count": 12,
+                            "absorbed_nodes": 30,
+                            "track": "TrackAAnchor",
+                        }
+                    ],
+                    "warnings": [
+                        {
+                            "code": "SCALAR_FALLBACK",
+                            "message": "1 step(s) fell back to unfused scalar execution",
+                        }
+                    ],
+                },
+            }
+        }
+        report = module.analyze_artifacts(events_lines=[], runtime=runtime, config={})
+        self.assertEqual(report["compile_report"]["fused_regions"], 20)
+        md = module.render_markdown(report)
+        self.assertIn("Compiler Plan & Fusion Summary", md)
+        self.assertIn("norm_projection", md)
+        self.assertIn("SCALAR_FALLBACK", md)
+
 
 if __name__ == "__main__":
     unittest.main()

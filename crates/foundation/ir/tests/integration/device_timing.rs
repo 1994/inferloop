@@ -1,7 +1,8 @@
 use infer_ir::{
-    DeviceTimingConfig, DeviceTimingMode, DeviceTimingSample, ExecutionProfileInspection,
-    KernelDispatchEntry, OpClass, TensorNode, TensorOp, TimedGraph, TimedInterval, TimedPhase,
-    TimedSegment, VendorLibraryStatus,
+    CompileReport, CompiledRegionSummary, DeviceTimingConfig, DeviceTimingMode, DeviceTimingSample,
+    DispatchTrack, ExecutionProfileInspection, KernelDispatchEntry, OpClass, PassSummary,
+    PrecisionPlan, TensorNode, TensorOp, TimedGraph, TimedInterval, TimedPhase, TimedSegment,
+    VendorLibraryStatus,
 };
 
 #[test]
@@ -129,6 +130,7 @@ fn execution_profile_audit_fields_are_backward_compatible_and_round_trip() {
     let legacy: ExecutionProfileInspection = serde_json::from_str(legacy_json).unwrap();
     assert_eq!(legacy.kernel_dispatches, Vec::new());
     assert_eq!(legacy.vendor_libraries, Vec::new());
+    assert_eq!(legacy.compile_report, None);
 
     let populated = ExecutionProfileInspection {
         concurrency: None,
@@ -170,6 +172,28 @@ fn execution_profile_audit_fields_are_backward_compatible_and_round_trip() {
                 available: true,
             },
         ],
+        compile_report: Some(CompileReport {
+            precision: PrecisionPlan::bf16(),
+            total_nodes: 12,
+            planned_steps: 9,
+            fused_regions: 2,
+            absorbed_nodes: 3,
+            track_a_steps: 8,
+            track_b_steps: 1,
+            fallback_steps: 0,
+            glue_share_pct_tenths: 25,
+            regions: vec![CompiledRegionSummary {
+                kind: "gated_product".to_owned(),
+                count: 2,
+                absorbed_nodes: 2,
+                track: DispatchTrack::TrackAAnchor,
+            }],
+            pass_trace: vec![PassSummary {
+                pass: "fusion_partition".to_owned(),
+                transformations: 2,
+            }],
+            warnings: Vec::new(),
+        }),
     };
     let encoded = serde_json::to_string(&populated).unwrap();
     let decoded: ExecutionProfileInspection = serde_json::from_str(&encoded).unwrap();

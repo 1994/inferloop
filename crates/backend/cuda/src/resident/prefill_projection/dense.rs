@@ -33,23 +33,9 @@ impl DensePlan {
                     .map(|_| index)
             })
             .collect();
-        let mut pairs = BTreeMap::new();
-        let mut index = 0;
-        while index + 1 < graph.nodes.len() {
-            let first = &graph.nodes[index];
-            let second = &graph.nodes[index + 1];
-            if shapes[index].is_some()
-                && shapes[index] == shapes[index + 1]
-                && first.layer == second.layer
-                && first.inputs[0] == second.inputs[0]
-                && first.outputs[0] != second.outputs[0]
-            {
-                pairs.insert(index, index + 1);
-                index += 2;
-            } else {
-                index += 1;
-            }
-        }
+        let pairs = infer_compiler::sibling_projection_pairs(graph, single_row)
+            .into_iter()
+            .collect();
         Self { narrow, pairs }
     }
     pub(in crate::resident) fn pair(&self, index: usize) -> Option<usize> {

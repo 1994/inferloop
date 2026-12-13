@@ -508,6 +508,7 @@ impl LoadedModel {
             precise_prefix_positions: Some(precise_prefix_positions()),
             kernel_dispatches,
             vendor_libraries: dispatch_audit::vendor_libraries(),
+            compile_report: None,
         }
     }
 

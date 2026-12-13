@@ -17,6 +17,7 @@ fn profile(memory: usize, roofline: Option<usize>, selected: usize) -> Execution
         precise_prefix_positions: Some(0),
         kernel_dispatches: Vec::new(),
         vendor_libraries: Vec::new(),
+        compile_report: None,
     }
 }
 #[test]

@@ -101,6 +101,9 @@ pub struct ExecutionProfileInspection {
     /// Runtime-loaded vendor library availability, when reported by the backend.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vendor_libraries: Vec<VendorLibraryStatus>,
+    /// Compiler fusion plan and track breakdown, when reported by the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_report: Option<crate::CompileReport>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvCacheInspection {

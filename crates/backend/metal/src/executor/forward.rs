@@ -8,18 +8,24 @@ use crate::constants::{
     LEGACY_BLOCK_VALUES, MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH, NORM_MAX_THREADS,
     SIMD_LANES, WIDE_BLOCK_VALUES,
 };
-use crate::device::{Bindings, Bound, Dispatch, Pipeline, RowTables};
-use crate::device::{MetalDevice, buffer_barrier};
+use crate::device::{
+    Bindings, Bound, Dispatch, MetalDevice, Pipeline, RowTables, buffer_barrier, storage_label,
+};
 use crate::kv_element::KvElement;
 use infer_core::{Error, Result, TensorId};
-use infer_ir::{FusedRun, GroupedIntFormat, OutputReadout, Pooling, TensorNode, TensorOp};
+use infer_ir::{
+    FusedRegion, FusedRegionKind, FusedRun, GroupedIntFormat, KernelDispatchEntry, OutputReadout,
+    PlanStep, Pooling, PrecisionPlan, TensorNode, TensorOp,
+};
 use infer_kernel_api::abi::{
     AttentionArgs, EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, ExpertLinearArgs, GreedyTokenArgs,
     INPUT_SLOTS, KvAppendArgs, LinearArgs, NodeArgs, PageGeometry, RowSpan, ScaleConstArgs,
     StorageEncoding,
 };
+use infer_spi::BackendProvider;
 use metal::{Buffer, MTLResourceUsage, ResourceRef};
 use std::array::from_fn;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// Which token row a node of the logits head computes when a pass reads only the last row.
@@ -133,59 +139,67 @@ impl MetalBackend {
             page_tokens: self.config.block_size,
             pool_pages: self.kv.capacity(),
         };
+        let caps = BackendProvider::capabilities(self);
+        let (plan, report) = infer_compiler::plan_graph(
+            Some(&self.model),
+            &self.graph,
+            &PrecisionPlan::f32(),
+            &caps,
+        )?;
         let mut prepared = Vec::with_capacity(self.graph.nodes.len());
-        while let Some(node) = self.graph.nodes.get(prepared.len()) {
-            let fused = FusedRun::at(&self.graph, prepared.len())
-                .filter(|run| self.graph.logits != Some(run.output()));
-            if let Some(run) = fused {
-                prepared.push(self.prepare_fused(&run)?);
-                // The run's first node launches its one kernel; the nodes it absorbed launch none.
-                for _ in 1..run.nodes() {
-                    prepared.push(self.absorbed());
+        for entry in &plan.steps {
+            match &entry.step {
+                &PlanStep::Single { node } => {
+                    prepared.push(self.prepare_node(&self.graph.nodes[node], pages)?);
                 }
-            } else {
-                prepared.push(self.prepare_node(node, pages)?);
+                PlanStep::Fused(region) => {
+                    self.prepare_region(region.as_ref(), pages, &mut prepared)?;
+                }
             }
         }
-        self.chain_head(&mut prepared);
+        self.kernel_dispatches =
+            summarize_dispatches(&self.graph.nodes, &prepared, &self.weight_formats);
+        self.compile_report = Some(report);
         self.forward_nodes = prepared;
         Ok(())
     }
 
-    /// Moves a projection read only by the logits node into the head, so a prompt computes it
-    /// for its last row alone (a softcap after the vocabulary projection, as Inkling 2 has).
-    fn chain_head(&self, prepared: &mut [ForwardNode]) {
-        let nodes = &self.graph.nodes;
-        let Some(logits) = prepared.iter().position(|node| node.head.is_some()) else {
-            return;
-        };
-        let activations: Vec<_> = nodes[logits]
-            .inputs
-            .iter()
-            .filter(|id| !self.weights.contains_key(*id))
-            .collect();
-        let [input] = activations[..] else {
-            return;
-        };
-        let Some(producer) = nodes[..logits]
-            .iter()
-            .rposition(|node| node.outputs.contains(input))
-        else {
-            return;
-        };
-        let results = [self.graph.hidden, self.graph.features];
-        let readers = nodes
-            .iter()
-            .filter(|node| node.inputs.contains(input))
-            .count();
-        if nodes[producer].op == TensorOp::Linear
-            && nodes[producer].outputs.len() == 1
-            && readers == 1
-            && !results.contains(&Some(*input))
-        {
-            prepared[producer].head = Some(HeadRow::Last);
-            prepared[logits].head = Some(HeadRow::Chained);
+    fn prepare_region(
+        &self,
+        region: &FusedRegion,
+        pages: PageGeometry,
+        prepared: &mut Vec<ForwardNode>,
+    ) -> Result<()> {
+        match &region.kind {
+            FusedRegionKind::GatedProduct(run) => {
+                prepared.push(self.prepare_fused(&FusedRun::GatedProduct(*run))?);
+                for _ in 1..region.nodes.len() {
+                    prepared.push(self.absorbed());
+                }
+            }
+            FusedRegionKind::SigmoidGatedNorm(run) => {
+                prepared.push(self.prepare_fused(&FusedRun::SigmoidGatedNorm(*run))?);
+                for _ in 1..region.nodes.len() {
+                    prepared.push(self.absorbed());
+                }
+            }
+            FusedRegionKind::LastRowHead(chain) => {
+                let mut linear = self.prepare_node(&self.graph.nodes[chain.linear_node], pages)?;
+                linear.head = Some(HeadRow::Last);
+                let mut logits = self.prepare_node(&self.graph.nodes[chain.logits_node], pages)?;
+                logits.head = Some(HeadRow::Chained);
+                prepared.push(linear);
+                prepared.push(logits);
+            }
+            FusedRegionKind::NormProjection(_)
+            | FusedRegionKind::SiblingProjections(_)
+            | FusedRegionKind::ElementwiseChain(_) => {
+                for &member in &region.nodes {
+                    prepared.push(self.prepare_node(&self.graph.nodes[member], pages)?);
+                }
+            }
         }
+        Ok(())
     }
 
     fn prepare_node(&self, node: &TensorNode, pages: PageGeometry) -> Result<ForwardNode> {
@@ -839,4 +853,71 @@ fn expert(args: ExpertLinearArgs) -> Result<(Pipeline, Vec<u32>, u32, u64)> {
         groups,
         GEMV_SIMDGROUPS * SIMD_LANES,
     ))
+}
+
+fn pipeline_variant(pipeline: Pipeline) -> (String, bool, Option<&'static str>) {
+    match pipeline {
+        Pipeline::AttentionGqa(_) => ("attention_gqa".to_owned(), false, None),
+        Pipeline::Attention(_) => (
+            "attention_scalar".to_owned(),
+            true,
+            Some("single_head_attention_fallback"),
+        ),
+        Pipeline::Delta => ("delta_sram_tiled".to_owned(), false, None),
+        Pipeline::Rope => ("rope_sincos".to_owned(), false, None),
+        Pipeline::Norm | Pipeline::GatedNorm | Pipeline::UnitNorm => {
+            ("norm_vec4".to_owned(), false, None)
+        }
+        Pipeline::GatedProduct => ("fused_gated_product".to_owned(), false, None),
+        other => (other.name().into_owned(), false, None),
+    }
+}
+
+fn summarize_dispatches(
+    nodes: &[TensorNode],
+    prepared: &[ForwardNode],
+    weight_formats: &BTreeMap<TensorId, StorageEncoding>,
+) -> Vec<KernelDispatchEntry> {
+    let mut counts: BTreeMap<(String, String, String, bool, Option<&'static str>), usize> =
+        BTreeMap::new();
+    for (node, fwd) in nodes.iter().zip(prepared) {
+        let format = node
+            .inputs
+            .iter()
+            .find_map(|id| weight_formats.get(id).copied())
+            .map_or_else(|| "f32".to_owned(), storage_label);
+        for launch in &fwd.dispatches {
+            let pipeline = launch.dispatch.pipeline();
+            if matches!(
+                pipeline,
+                Pipeline::KvAppend(_) | Pipeline::AttentionBlock(..)
+            ) {
+                continue;
+            }
+            let (variant, fallback, reason) = pipeline_variant(pipeline);
+            *counts
+                .entry((
+                    node.op.label().to_owned(),
+                    format.clone(),
+                    variant,
+                    fallback,
+                    reason,
+                ))
+                .or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .map(
+            |((op, format, variant, fallback, reason), count)| KernelDispatchEntry {
+                graph: "metal_forward".to_owned(),
+                op,
+                format,
+                variant,
+                count,
+                fallback,
+                reason: reason.map(ToOwned::to_owned),
+            },
+        )
+        .collect()
 }

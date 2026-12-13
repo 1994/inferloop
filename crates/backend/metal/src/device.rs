@@ -46,7 +46,7 @@ use std::slice::from_raw_parts;
 pub use timestamps::{PassTimestamps, clock_pair};
 
 /// The kernel-name suffix of a weight storage.
-fn storage_label(encoding: StorageEncoding) -> String {
+pub fn storage_label(encoding: StorageEncoding) -> String {
     match encoding {
         StorageEncoding::F32 => "f32".into(),
         StorageEncoding::Bf16 => "bf16".into(),
@@ -330,6 +330,10 @@ impl Pipeline {
     pub const fn shares_output(self) -> bool {
         matches!(self, Self::AttentionBlock(..))
     }
+    /// Stable snake-case kernel name matching Metal shader entry points.
+    pub(crate) fn name(self) -> Cow<'static, str> {
+        self.function()
+    }
     fn function(self) -> Cow<'static, str> {
         Cow::Borrowed(match self {
             Self::LinearBlocks(encoding) => {
@@ -465,6 +469,10 @@ impl Dispatch {
             matrix: None,
             matrix_experts: None,
         })
+    }
+    /// Kernel pipeline launched by this dispatch.
+    pub(crate) const fn pipeline(&self) -> Pipeline {
+        self.pipeline
     }
     /// Records a projection's output columns for the tiled multi-row GEMM.
     #[must_use]

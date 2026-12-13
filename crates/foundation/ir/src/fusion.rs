@@ -5,6 +5,7 @@
 //! through [`FusedRun::at`], and decides only whether its kernel covers the run's shapes.
 use crate::{DataflowGraph, TensorNode, TensorOp};
 use infer_core::TensorId;
+use serde::{Deserialize, Serialize};
 
 /// Nodes a [`GatedProduct`] run covers: the activation and the product.
 const GATED_PRODUCT_NODES: usize = 2;
@@ -12,14 +13,14 @@ const GATED_PRODUCT_NODES: usize = 2;
 const SIGMOID_GATED_NORM_NODES: usize = 3;
 
 /// The activation a gate applies before it scales its value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GateActivation {
     Silu,
     Sigmoid,
 }
 
 /// `Multiply(activation(gate), value)`: the `SwiGLU` product and sigmoid output gates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatedProduct {
     pub activation: GateActivation,
     pub gate: TensorId,
@@ -29,7 +30,7 @@ pub struct GatedProduct {
 
 /// `Multiply(Norm(input, weight), Sigmoid(gate))` for a norm without a weight offset: the
 /// linear-attention output gate.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SigmoidGatedNorm {
     pub input: TensorId,
     pub weight: TensorId,

@@ -1,8 +1,11 @@
 //! Compile provider-owned dataflow at load time; topology belongs to the model.
-use infer_core::{Error, ProgramId, Result};
+use crate::passes::precision::validate_precision;
+use crate::pipeline::{CompileContext, PassPipeline};
+use infer_core::{Error, ErrorCode, ProgramId, Result};
 use infer_ir::{
-    CapabilityRequirements, CompiledOp, DataflowGraph, DeviceCapabilities, ExecutionIr,
-    ExecutionProgram, Head, ModelIr, OperationIr, PrecisionPlan, TensorNode,
+    CapabilityRequirements, CompileReport, CompiledGraphPlan, CompiledOp, DataflowGraph,
+    DeviceCapabilities, ExecutionIr, ExecutionProgram, Head, ModelIr, OperationIr, PrecisionPlan,
+    TensorNode,
 };
 use infer_kernel_api::KernelRegistry;
 
@@ -16,11 +19,7 @@ pub fn lower(
     graph: DataflowGraph,
     precision: PrecisionPlan,
 ) -> Result<ExecutionIr> {
-    if precision != PrecisionPlan::f32() {
-        return Err(Error::unsupported(
-            "typed lowering for this precision provider is not installed",
-        ));
-    }
+    validate_precision(&precision)?;
     model.validate()?;
     graph.validate()?;
     if model.heads.contains(&Head::LanguageModel) && graph.logits.is_none() {
@@ -62,6 +61,25 @@ fn operation_ir(
             ..Default::default()
         },
     })
+}
+
+/// Run the multi-pass partitioner, analytical cost model, and report builder on `graph`.
+///
+/// # Errors
+/// Returns an invalid-input or unsupported error when precision or graph invariants fail.
+pub fn plan_graph(
+    model: Option<&ModelIr>,
+    graph: &DataflowGraph,
+    precision: &PrecisionPlan,
+    caps: &DeviceCapabilities,
+) -> Result<(CompiledGraphPlan, CompileReport)> {
+    graph.validate()?;
+    let mut ctx = CompileContext::new(model, graph, precision, caps);
+    PassPipeline::default_pipeline().run(&mut ctx)?;
+    let report = ctx
+        .report
+        .ok_or_else(|| Error::invariant("compile_report pass did not produce a report"))?;
+    Ok((ctx.plan, report))
 }
 
 /// # Errors
@@ -114,10 +132,11 @@ pub fn compile(
     workspace_bytes = workspace_bytes.max(scratch);
     if workspace_bytes > workspace_limit {
         return Err(Error::new(
-            infer_core::ErrorCode::Capacity,
+            ErrorCode::Capacity,
             "dataflow scratch exceeds program workspace budget",
         ));
     }
+    let (plan, report) = plan_graph(None, &ir.dataflow, &ir.precision, caps)?;
     Ok(ExecutionProgram {
         backend: caps.backend_kind(),
         id,
@@ -126,5 +145,7 @@ pub fn compile(
         operations,
         workspace_bytes,
         dataflow: ir.dataflow,
+        plan: Some(plan),
+        report: Some(report),
     })
 }
