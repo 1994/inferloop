@@ -1,4 +1,5 @@
 //! Optional nvJPEG hardware decoder. All capability detection and FFI stay in this module.
+use super::super::toolkit_paths::{LibraryProbeStatus, open_toolkit_library};
 use crate::device::device_error;
 use crate::kernel_source::runtime::Device as Runtime;
 use infer_core::{Error, ErrorCode, Result};
@@ -62,23 +63,39 @@ struct Api {
     decode: Decode,
 }
 
+static PROBE: OnceLock<LibraryProbeStatus> = OnceLock::new();
+
 #[expect(
     unsafe_code,
     reason = "The library names are toolkit sonames and the loaded library outlives its symbols"
 )]
 fn open_library() -> Option<libloading::Library> {
-    for name in [
-        "libnvjpeg.so.13",
-        "libnvjpeg.so.12",
-        "libnvjpeg.so.11",
-        "libnvjpeg.so",
-    ] {
-        // SAFETY: these are standard nvJPEG sonames; Api keeps the library alive for all calls.
-        if let Ok(library) = unsafe { libloading::Library::new(name) } {
-            return Some(library);
-        }
-    }
-    None
+    let (library, status) = open_toolkit_library(
+        "nvjpeg",
+        &[
+            "libnvjpeg.so.13",
+            "libnvjpeg.so.12",
+            "libnvjpeg.so.11",
+            "libnvjpeg.so",
+        ],
+        |path| {
+            // SAFETY: these are standard nvJPEG sonames or discovered paths; Api keeps it alive.
+            unsafe { libloading::Library::new(path) }
+        },
+    );
+    let _ = PROBE.set(status);
+    library
+}
+
+pub fn probe_status() -> LibraryProbeStatus {
+    let _ = api();
+    PROBE.get().cloned().unwrap_or_else(|| LibraryProbeStatus {
+        name: "nvjpeg",
+        available: false,
+        resolved_path: None,
+        searched_dirs: Vec::new(),
+        error: Some("nvjpeg probe did not initialize".to_owned()),
+    })
 }
 
 #[expect(

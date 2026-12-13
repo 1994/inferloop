@@ -13,9 +13,9 @@ use storage::locations as storage_locations;
 
 mod options;
 pub use options::{
-    AgentOptions, BenchmarkOptions, CompareOptions, ImageDecoder, InspectModelOptions,
-    InspectPackageOptions, ProfileOptions, ReplayOptions, RunOptions, ServeOptions,
-    TokenizeOptions, TuningOptions, VerifyOptions,
+    AgentOptions, BenchmarkOptions, CompareOptions, DiagnoseOptions, ImageDecoder,
+    InspectModelOptions, InspectPackageOptions, ProfileOptions, ReplayOptions, RunOptions,
+    ServeOptions, TokenizeOptions, TuningOptions, VerifyOptions,
 };
 
 #[cfg(any(all(test, unix), cuda_backend))]
@@ -49,9 +49,12 @@ mod replay;
 
 mod measurement;
 
+mod diagnose;
+mod diagnose_render;
 mod models;
 mod tuning;
 
+pub use diagnose::diagnose;
 #[cfg(native_backend)]
 pub use inference::run;
 pub use measurement::compare;

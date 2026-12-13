@@ -85,11 +85,37 @@ fn readiness_card_right_borders_align_and_skip_micro_noise() {
         assert!(card.contains("flashinfer_bf16(6)"));
     }
 
-    fields.insert("status", "SUBOPTIMAL".to_owned());
-    assert!(render_readiness_card(&fields, true).contains("\x1b[1;33m▲ SUBOPTIMAL\x1b[0m"));
-
+    for status in ["FAST_PATH_READY", "SUBOPTIMAL", "DEGRADED"] {
+        fields.insert("status", status.to_owned());
+        fields.insert("vendor_libs", "cublas=ok,cublasLt=ok".to_owned());
+        let card = render_readiness_card(&fields, true);
+        assert!(!card.contains("kernel-diagnose.py"));
+        assert!(card.contains("infer diagnose"));
+        for line in card.lines() {
+            assert_eq!(
+                visible_width(line),
+                CARD_OUTER_WIDTH,
+                "misaligned row ({status}): {line}"
+            );
+        }
+    }
     fields.insert("status", "DEGRADED".to_owned());
-    assert!(render_readiness_card(&fields, true).contains("\x1b[1;31m✖ DEGRADED\x1b[0m"));
+    fields.insert("vendor_libs", "cublas=missing,cublasLt=missing".to_owned());
+    let missing_card = render_readiness_card(&fields, true);
+    assert!(missing_card.contains("\x1b[1;31m✖ DEGRADED\x1b[0m"));
+    assert!(missing_card.contains("Missing CUDA lib"));
+    assert!(!missing_card.contains("kernel-diagnose.py"));
+    for line in missing_card.lines() {
+        assert_eq!(
+            visible_width(line),
+            CARD_OUTER_WIDTH,
+            "misaligned missing row: {line}"
+        );
+    }
+
+    fields.insert("status", "SUBOPTIMAL".to_owned());
+    fields.insert("vendor_libs", "cublas=ok,cublasLt=ok".to_owned());
+    assert!(render_readiness_card(&fields, true).contains("\x1b[1;33m▲ SUBOPTIMAL\x1b[0m"));
 
     let mut metadata_done = BTreeMap::new();
     metadata_done.insert("phase", "package".to_owned());
@@ -140,4 +166,41 @@ fn emit_startup_phase(startup_done: &AtomicBool) {
 fn emit_post_startup_requests() {
     tracing::info!(target: "infer::http", method = "GET", "request");
     tracing::info!(target: "infer::request", request = 1, "request finished");
+}
+
+#[test]
+fn tuning_and_readiness_warnings_render_concisely_and_deduplicate() {
+    let mut tuning_fields = BTreeMap::new();
+    tuning_fields.insert("message", "FP8 conservative baseline fallback".to_owned());
+    tuning_fields.insert(
+        "error",
+        "libcublasLt.so missing from search path".to_owned(),
+    );
+    let rendered = render_event("infer::tuning", Level::WARN, &tuning_fields, 5, 0, false);
+    assert!(!rendered.skip);
+    assert!(rendered.text.contains("FP8 conservative baseline fallback"));
+    assert!(rendered.text.contains("libcublasLt.so missing"));
+
+    let mut fallback_fields = BTreeMap::new();
+    fallback_fields.insert("message", "fallback kernel selected at startup".to_owned());
+    fallback_fields.insert("graph", "target:prefill".to_owned());
+    fallback_fields.insert("op", "linear".to_owned());
+    fallback_fields.insert("format", "fp8".to_owned());
+    fallback_fields.insert("variant", "linear:fp8_channel_no_lt".to_owned());
+    fallback_fields.insert("count", "64".to_owned());
+    fallback_fields.insert("reason", "cublaslt_unavailable".to_owned());
+    let readiness = render_event(
+        "infer::readiness",
+        Level::WARN,
+        &fallback_fields,
+        5,
+        0,
+        false,
+    );
+    assert!(readiness.text.contains("Fallback"));
+    assert!(readiness.text.contains("cublaslt_unavailable"));
+
+    let key_a = super::super::tty_log::warning_dedup_key("infer::tuning", &tuning_fields);
+    let key_b = super::super::tty_log::warning_dedup_key("infer::tuning", &tuning_fields);
+    assert_eq!(key_a, key_b);
 }

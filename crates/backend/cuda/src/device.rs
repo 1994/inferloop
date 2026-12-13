@@ -173,8 +173,20 @@ pub(crate) use upload::PinnedUpload;
     )
 )]
 pub(crate) mod cublaslt;
+mod toolkit_paths;
+pub use toolkit_paths::LibraryProbeStatus;
 pub(crate) mod vendor_fp8;
 pub(crate) use readback::{ReadbackSource, Readbacks};
+
+/// Probe status for all runtime-loaded CUDA vendor shared libraries (`cublas`, `cublasLt`, `nvjpeg`).
+#[must_use]
+pub fn vendor_library_probes() -> Vec<LibraryProbeStatus> {
+    vec![
+        cublaslt::probe_status(),
+        vendor_fp8::probe_status(),
+        image_preprocess::nvjpeg_probe_status(),
+    ]
+}
 
 #[derive(Clone)]
 pub struct CudaDevice {

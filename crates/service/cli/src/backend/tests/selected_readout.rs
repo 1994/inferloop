@@ -23,6 +23,7 @@ fn selection(device: usize) -> Selection {
         gpu_memory_utilization: 0.0,
         autotune: false,
         device_timing: infer_ir::DeviceTimingMode::Off,
+        device_timing_sample_every: None,
         media_limits: infer_model_input::MediaLimits::default(),
         pool_capture: super::super::PoolCapture::OnDemand,
         #[cfg(cuda_backend)]

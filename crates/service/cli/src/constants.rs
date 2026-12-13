@@ -48,3 +48,7 @@ pub const DEVICE_POLL_INTERVAL: Duration = Duration::from_micros(100);
 
 /// Default port for the local inference HTTP server.
 pub const DEFAULT_LISTEN_PORT: u16 = 8080;
+/// Default prompt length in tokens for `infer diagnose`.
+pub const DEFAULT_DIAGNOSE_PROMPT_TOKENS: usize = 128;
+/// Default generated output length in tokens for `infer diagnose`.
+pub const DEFAULT_DIAGNOSE_DECODE_TOKENS: usize = 16;

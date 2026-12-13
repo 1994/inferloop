@@ -39,6 +39,7 @@ mod device_timer;
 mod step_clock;
 #[cfg(feature = "cuda-tile")]
 mod tensors;
+mod toolkit_paths;
 #[cfg(feature = "cuda-tile")]
 mod transfer;
 #[cfg(feature = "cuda-tile")]

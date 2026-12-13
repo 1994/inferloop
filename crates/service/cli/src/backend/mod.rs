@@ -202,6 +202,8 @@ pub struct Selection {
     pub autotune: bool,
     /// Device time the backend measures (`--device-timing`).
     pub device_timing: infer_ir::DeviceTimingMode,
+    /// Sampling interval for recorded device timings (`None` = runtime default).
+    pub device_timing_sample_every: Option<u32>,
     /// Per-prompt media item limits; a modality limited to zero loads no encoder for it.
     pub media_limits: infer_model_input::MediaLimits,
     /// A server captures before it listens; one-shot commands and tuning workers on demand.

@@ -8,6 +8,8 @@
 //! Layouts follow the row-major to column-major mapping a projection needs:
 //! `out[m, n] = activations[m, k] * weights[n, k]^T`, so `A` is the activation with `OP_T`
 //! (`lda = k`), `B` is the weight with `OP_N` (`ldb = k`), and `C` is the output with `ldc = m`.
+use super::toolkit_paths::{LibraryProbeStatus, open_toolkit_library};
+use super::vendor_fp8;
 use crate::device::CudaDevice;
 use crate::device::device_error;
 use crate::kernel_source::runtime::Allocation;
@@ -78,19 +80,26 @@ struct Api {
     gemm: GemmEx,
 }
 
+static PROBE: OnceLock<LibraryProbeStatus> = OnceLock::new();
+
 /// Open the toolkit library, if this host has one.
 #[expect(
     unsafe_code,
     reason = "Audited loader: opening the toolkit library the build already targets by its soname"
 )]
 fn open_library() -> Option<libloading::Library> {
-    for name in ["libcublas.so.13", "libcublas.so.12", "libcublas.so"] {
-        // SAFETY: dlopen of a toolkit soname; the library stays alive in `Api` for the process.
-        if let Ok(library) = unsafe { libloading::Library::new(name) } {
-            return Some(library);
-        }
-    }
-    None
+    // Ensure `libcublasLt` is probed first in case `libcublas` sits alongside it without global ld cache.
+    let _ = vendor_fp8::available();
+    let (library, status) = open_toolkit_library(
+        "cublas",
+        &["libcublas.so.13", "libcublas.so.12", "libcublas.so"],
+        |path| {
+            // SAFETY: dlopen of a toolkit soname or discovered library path; stays alive in `Api`.
+            unsafe { libloading::Library::new(path) }
+        },
+    );
+    let _ = PROBE.set(status);
+    library
 }
 
 /// Resolve one symbol with its own type.
@@ -132,6 +141,18 @@ fn api() -> Option<&'static Api> {
 /// Whether cuBLAS can be used at all on this host.
 pub fn available() -> bool {
     api().is_some()
+}
+
+/// Resolution details from probing `libcublas.so` on this host.
+pub fn probe_status() -> LibraryProbeStatus {
+    let _ = api();
+    PROBE.get().cloned().unwrap_or_else(|| LibraryProbeStatus {
+        name: "cublas",
+        available: false,
+        resolved_path: None,
+        searched_dirs: Vec::new(),
+        error: Some("cublas probe did not initialize".to_owned()),
+    })
 }
 
 /// One cuBLAS handle with the `1.0`/`0.0` device scalars every launch needs.

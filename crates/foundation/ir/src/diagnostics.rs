@@ -51,6 +51,8 @@ pub struct ExecutionStats {
 pub struct VendorLibraryStatus {
     pub name: String,
     pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Aggregated kernel lowering summary for one `(graph, op, format, variant)` bucket.

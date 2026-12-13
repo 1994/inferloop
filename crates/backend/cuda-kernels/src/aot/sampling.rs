@@ -43,6 +43,20 @@ impl FatbinSampling {
     }
 }
 
+/// Validate `output` length against `[offset .. offset + rows)` written as `[token, valid]` pairs.
+pub fn validate_output_bounds(output_len: usize, offset: usize, rows: usize) -> Result<()> {
+    let needed = offset
+        .checked_add(rows)
+        .and_then(|end| end.checked_mul(TOKEN_COLUMNS))
+        .ok_or_else(|| Error::invalid("greedy output offset overflow"))?;
+    if !output_len.is_multiple_of(TOKEN_COLUMNS) || output_len < needed {
+        return Err(Error::invalid(format!(
+            "greedy output: {output_len} elements, plan needs at least {needed} aligned to {TOKEN_COLUMNS}"
+        )));
+    }
+    Ok(())
+}
+
 impl Sampling for FatbinSampling {
     fn greedy_partials(
         &self,
@@ -94,11 +108,7 @@ impl Sampling for FatbinSampling {
             return Err(Error::invalid("greedy finish extents must be positive"));
         }
         Self::validate_partials(recording, plan, partials)?;
-        let needed_rows = offset
-            .checked_add(plan.rows)
-            .and_then(|rows| rows.checked_mul(TOKEN_COLUMNS))
-            .ok_or_else(|| Error::invalid("greedy output offset overflow"))?;
-        let _ = output.require("greedy output", needed_rows)?;
+        validate_output_bounds(output.len(), offset, plan.rows)?;
         recording.retain(output);
 
         let entries = core_entries(self.ordinal)?;

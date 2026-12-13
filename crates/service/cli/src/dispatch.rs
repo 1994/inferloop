@@ -37,6 +37,7 @@ pub fn run() {
         gpu_memory_utilization: cli.gpu_memory_utilization,
         autotune: !cli.no_autotune,
         device_timing: cli.device_timing.into(),
+        device_timing_sample_every: None,
         media_limits: cli.limit_mm_per_prompt.unwrap_or_default(),
         pool_capture: backend::PoolCapture::OnDemand,
         #[cfg(cuda_backend)]
@@ -118,6 +119,7 @@ pub fn execute(command: Command, backend_choice: backend::Selection) -> Result<(
         Command::InspectPackage(options) => commands::inspect_package(options),
         Command::Tokenize(options) => commands::tokenize(options),
         Command::Tuning(options) => commands::tuning(&options, &backend_choice),
+        Command::Diagnose(options) => commands::diagnose(&options, &backend_choice),
         Command::Doctor => print(
             &serde_json::json!({"host_arch":ARCH,"host_os":OS,"backends":backend::catalog(),"qwen38_config_import":true,"safetensors_weight_binding":true,"native_tokenizer":true,"incremental_hybrid_state":true,"cuda_execution":"resident CUDA BackendProvider; requires Linux --features cuda","qwen38_27b_execution_validated":false,"native_workloads":["generate","embed","rerank","decision"]}),
         ),
