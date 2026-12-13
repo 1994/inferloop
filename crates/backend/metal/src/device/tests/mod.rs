@@ -1,3 +1,4 @@
+mod kernel_optimizations;
 use super::*;
 use crate::constants::{
     ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_THREADS, ATTENTION_SIMDGROUPS, GEMV_OUTPUTS,

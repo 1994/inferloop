@@ -1,19 +1,22 @@
+use super::dispatch_policy::{AttentionRoute, DeltaLaunch, RopeLaunch};
 use super::hazards::{Access, Hazards};
 use super::pass::PassTables;
 use super::{MetalBackend, Sequence};
 use crate::constants::{
-    ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_THREADS, ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS,
-    BIDIR_ATTENTION_LANE_DIMS, BIDIR_ATTENTION_SIMDGROUPS, DELTA_MAX_KEY_DIM, GEMV_OUTPUTS,
-    GEMV_SIMDGROUPS, GEMV_VECTOR, K_BLOCK_VALUES, LEGACY_BLOCK_VALUES, MAX_DEPTH_SOURCES,
-    MAX_SIMDGROUPS, MMA_DEPTH, NORM_MAX_THREADS, SIMD_LANES, WIDE_BLOCK_VALUES,
+    ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_THREADS, BIDIR_ATTENTION_LANE_DIMS,
+    BIDIR_ATTENTION_SIMDGROUPS, GEMV_OUTPUTS, GEMV_SIMDGROUPS, GEMV_VECTOR, K_BLOCK_VALUES,
+    LEGACY_BLOCK_VALUES, MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH, NORM_MAX_THREADS,
+    SIMD_LANES, WIDE_BLOCK_VALUES,
 };
 use crate::device::{Bindings, Bound, Dispatch, Pipeline, RowTables};
 use crate::device::{MetalDevice, buffer_barrier};
+use crate::kv_element::KvElement;
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{FusedRun, GroupedIntFormat, OutputReadout, Pooling, TensorNode, TensorOp};
 use infer_kernel_api::abi::{
-    EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, ExpertLinearArgs, GreedyTokenArgs, INPUT_SLOTS,
-    LinearArgs, NodeArgs, PageGeometry, RowSpan, ScaleConstArgs, StorageEncoding,
+    AttentionArgs, EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, ExpertLinearArgs, GreedyTokenArgs,
+    INPUT_SLOTS, KvAppendArgs, LinearArgs, NodeArgs, PageGeometry, RowSpan, ScaleConstArgs,
+    StorageEncoding,
 };
 use metal::{Buffer, MTLResourceUsage, ResourceRef};
 use std::array::from_fn;
@@ -360,44 +363,22 @@ impl MetalBackend {
                 .iter()
                 .map(|part| (Pipeline::Split, part.words().into(), part.width, 0))
                 .collect(),
-            NodeArgs::Rope(a) => vec![(Pipeline::Rope, a.words().into(), a.width, 0)],
+            NodeArgs::Rope(a) => {
+                let launch = RopeLaunch::select(&a)?;
+                vec![(Pipeline::Rope, a.words().into(), launch.items, 0)]
+            }
             NodeArgs::Attention { append, attention } => {
-                if u64::from(attention.head_dim) > ATTENTION_LANE_DIMS * SIMD_LANES {
-                    return Err(Error::unsupported("Metal attention head_dim above 256"));
-                }
-                let mut steps = vec![
-                    (
-                        Pipeline::KvAppend(self.kv_element),
-                        append.words().into(),
-                        append.kv_width,
-                        0,
-                    ),
-                    (
-                        Pipeline::Attention(self.kv_element),
-                        attention.words().into(),
-                        attention.query_heads,
-                        ATTENTION_SIMDGROUPS * SIMD_LANES,
-                    ),
-                ];
-                // Prompt rows: blocks of one run go to the blocked kernel, which the per-row
-                // kernel then skips; both decide coverage from the same row tables.
-                if ATTENTION_BLOCK_DIMS.contains(&attention.head_dim) {
-                    steps.push((
-                        Pipeline::AttentionBlock(self.kv_element, attention.head_dim),
-                        attention.words().into(),
-                        attention.query_heads,
-                        ATTENTION_BLOCK_THREADS,
-                    ));
-                }
-                steps
+                attention_dispatch(self.kv_element, append, attention)?
             }
             NodeArgs::Conv(a) => vec![(Pipeline::Conv, a.words().into(), a.channels, 0)],
             NodeArgs::Delta(a) => {
-                if u64::from(a.key_dim) > DELTA_MAX_KEY_DIM {
-                    return Err(Error::unsupported("Metal delta-rule key_dim above 256"));
-                }
-                let threads = u64::from(a.value_dim).next_multiple_of(SIMD_LANES);
-                vec![(Pipeline::Delta, a.words().into(), a.value_heads, threads)]
+                let launch = DeltaLaunch::select(&a)?;
+                vec![(
+                    Pipeline::Delta,
+                    a.words().into(),
+                    launch.groups,
+                    launch.threads,
+                )]
             }
             NodeArgs::GatedNorm(a) => {
                 let (groups, threads) = norm_groups(a.width, a.head_dim);
@@ -722,6 +703,47 @@ impl MetalBackend {
         let boundary = limit - limit % self.config.block_size;
         start..if boundary > start { boundary } else { maximum }
     }
+}
+
+/// Launch steps for a causal paged attention node (append, GQA/per-row decode, optional blocked prompt).
+fn attention_dispatch(
+    kv_element: KvElement,
+    append: KvAppendArgs,
+    attention: AttentionArgs,
+) -> Result<Vec<DispatchStep>> {
+    let (attn_pipeline, attn_groups, attn_threads) = match AttentionRoute::select(&attention)? {
+        AttentionRoute::GqaVector { groups, threads } => {
+            (Pipeline::AttentionGqa(kv_element), groups, threads)
+        }
+        AttentionRoute::PerRow { groups, threads } => {
+            (Pipeline::Attention(kv_element), groups, threads)
+        }
+    };
+    let mut steps = vec![
+        (
+            Pipeline::KvAppend(kv_element),
+            append.words().into(),
+            append.kv_width,
+            0,
+        ),
+        (
+            attn_pipeline,
+            attention.words().into(),
+            attn_groups,
+            attn_threads,
+        ),
+    ];
+    // Prompt rows: blocks of one run go to the blocked kernel, which the per-row
+    // kernel then skips; both decide coverage from the same row tables.
+    if ATTENTION_BLOCK_DIMS.contains(&attention.head_dim) {
+        steps.push((
+            Pipeline::AttentionBlock(kv_element, attention.head_dim),
+            attention.words().into(),
+            attention.query_heads,
+            ATTENTION_BLOCK_THREADS,
+        ));
+    }
+    Ok(steps)
 }
 
 /// Threadgroups and their width for a norm over `group`-wide slices of a `width`-wide row.

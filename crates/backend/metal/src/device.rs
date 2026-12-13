@@ -17,10 +17,12 @@ use crate::constants::TILED_PREFILL_TILE_COLUMNS;
 use crate::constants::TILED_PREFILL_TILE_ROWS;
 use crate::constants::{
     ATTENTION_BLOCK_DIM_STEP, ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_ROWS, ATTENTION_BLOCK_THREADS,
-    ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, ATTENTION_TILE_VALUES, BIDIR_ATTENTION_LANE_DIMS,
-    BIDIR_ATTENTION_SIMDGROUPS, BLOCK_PASS, DELTA_MAX_KEY_DIM, EXPERT_MATRIX_MAX_ROWS,
-    EXPERT_MMA_OUTPUTS, EXPERT_MMA_TOKENS, GEMV_OUTPUTS, GEMV_ROWS, MAX_DEPTH_SOURCES,
-    MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS, MMA_TOKENS, SIMD_LANES,
+    ATTENTION_GQA_MAX, ATTENTION_GQA_MAX_HEAD_DIM, ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS,
+    ATTENTION_TILE_VALUES, BIDIR_ATTENTION_LANE_DIMS, BIDIR_ATTENTION_SIMDGROUPS, BLOCK_PASS,
+    DELTA_MAX_KEY_DIM, DELTA_TILE_ELEMS, DELTA_TILE_V_NARROW, DELTA_TILE_V_WIDE,
+    EXPERT_MATRIX_MAX_ROWS, EXPERT_MMA_OUTPUTS, EXPERT_MMA_TOKENS, GEMV_OUTPUTS, GEMV_ROWS,
+    MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS,
+    MMA_TOKENS, NORM_CACHE_VEC4, SIMD_LANES,
 };
 use crate::executor::MetalBackend;
 use crate::kv_element::KvElement;
@@ -108,6 +110,8 @@ pub enum Pipeline {
     KvAppend(KvElement),
     /// Paged attention over a KV pool of this precision.
     Attention(KvElement),
+    /// Grouped-query vectorized decode attention over a KV pool of this precision.
+    AttentionGqa(KvElement),
     /// Blocked prompt attention over a KV pool of this precision, compiled per head width
     /// (one of [`ATTENTION_BLOCK_DIMS`]); it shares the output of the node's [`Self::Attention`].
     AttentionBlock(KvElement, u32),
@@ -203,11 +207,13 @@ impl Pipeline {
         Self::DENSE
             .iter()
             .copied()
-            .chain(
-                KvElement::ALL
-                    .into_iter()
-                    .flat_map(|element| [Self::KvAppend(element), Self::Attention(element)]),
-            )
+            .chain(KvElement::ALL.into_iter().flat_map(|element| {
+                [
+                    Self::KvAppend(element),
+                    Self::Attention(element),
+                    Self::AttentionGqa(element),
+                ]
+            }))
             .chain(KvElement::ALL.into_iter().flat_map(|element| {
                 ATTENTION_BLOCK_DIMS.map(|dim| Self::AttentionBlock(element, dim))
             }))
@@ -268,6 +274,7 @@ impl Pipeline {
             | Self::GroupedRmsNorm
             | Self::PleGate
             | Self::Attention(_)
+            | Self::AttentionGqa(_)
             | Self::BidirectionalAttention
             | Self::DepthMix
             | Self::HeadClip => (Repeat::Row, Item::Threadgroup),
@@ -345,6 +352,9 @@ impl Pipeline {
             }
             Self::Attention(element) => {
                 return Cow::Owned(format!("attention_{}", element.label()));
+            }
+            Self::AttentionGqa(element) => {
+                return Cow::Owned(format!("attention_gqa_{}", element.label()));
             }
             Self::AttentionBlock(element, dim) => {
                 return Cow::Owned(format!("attention_block_{}_{dim}", element.label()));
@@ -1161,6 +1171,8 @@ fn shader_source() -> String {
     let mut source = header();
     for (name, value) in [
         ("ATTENTION_LANE_DIMS", ATTENTION_LANE_DIMS),
+        ("ATTENTION_GQA_MAX", ATTENTION_GQA_MAX),
+        ("ATTENTION_GQA_MAX_HEAD_DIM", ATTENTION_GQA_MAX_HEAD_DIM),
         ("ATTENTION_SIMDGROUPS", ATTENTION_SIMDGROUPS),
         ("ATTENTION_BLOCK_ROWS", ATTENTION_BLOCK_ROWS),
         ("ATTENTION_BLOCK_THREADS", ATTENTION_BLOCK_THREADS),
@@ -1183,6 +1195,10 @@ fn shader_source() -> String {
             BIDIR_ATTENTION_LANE_DIMS * SIMD_LANES,
         ),
         ("DELTA_MAX_KEY_DIM", DELTA_MAX_KEY_DIM),
+        ("DELTA_TILE_ELEMS", DELTA_TILE_ELEMS),
+        ("DELTA_TILE_V_WIDE", DELTA_TILE_V_WIDE),
+        ("DELTA_TILE_V_NARROW", DELTA_TILE_V_NARROW),
+        ("NORM_CACHE_VEC4", NORM_CACHE_VEC4),
         ("GEMV_OUTPUTS", GEMV_OUTPUTS),
         ("GEMV_ROWS", GEMV_ROWS),
         ("BLOCK_PASS", BLOCK_PASS),

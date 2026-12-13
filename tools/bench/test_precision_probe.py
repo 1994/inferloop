@@ -196,5 +196,60 @@ ptxas info    : Used 128 registers, 128 bytes lmem, 49152 bytes smem
             self.assertEqual(rc, 0)
 
 
+class MetalKernelAuditTest(unittest.TestCase):
+    def test_check_metal_flags_known_unoptimized_patterns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kdir = Path(tmp)
+            (kdir / "attention.metal").write_text(
+                "kernel void rope() { float s=sin(a), c=cos(a); }\n"
+                "kernel void attention() { float x = pool[base+d]; }\n"
+            )
+            (kdir / "recurrent.metal").write_text(
+                "kernel void delta() {\n"
+                "  for(uint i=0;i<d;i++) predicted+=state[base+i]*key[i];\n"
+                "  for(uint i=0;i<d;i++) { float u=state[base+i]; state[base+i]=u; }\n"
+                "}\n"
+            )
+            (kdir / "norm.metal").write_text(
+                "kernel void norm() { float s=x[i]*x[i]; out[i]=x[i]*weight(w,i,1,0); }\n"
+            )
+            (kdir / "linear.metal").write_text("inline void matrix_tile() { if(tid<OUTS) {} }\n")
+            (kdir / "moe.metal").write_text(
+                "kernel void expert_matrix() { "
+                "for(uint task=tid;task<total;task+=MMA_THREADS) {} }\n"
+            )
+            report = module.check_metal_kernels(kdir)
+            self.assertEqual(report["p0_count"], 2)
+            self.assertEqual(report["p1_count"], 5)
+            self.assertEqual(
+                module.main(["check-metal", "--kernels-dir", str(kdir), "--fail-on-p0"]),
+                2,
+            )
+
+    def test_check_metal_passes_clean_shaders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kdir = Path(tmp)
+            (kdir / "attention.metal").write_text(
+                "kernel void rope() { float sn; float c=sincos(angle, sn); }\n"
+                "kernel void attention_gqa() { vec<KV, 4> kv = {}; }\n"
+            )
+            (kdir / "recurrent.metal").write_text(
+                "kernel void delta() { threadgroup float s_tile[4096]; "
+                "s_tile[0] = state[base]; state[base] = s_tile[0]; }\n"
+            )
+            (kdir / "norm.metal").write_text(
+                "kernel void norm() { float4 vx; float4 vw = weight4(w, i, 1, 0); }\n"
+            )
+            (kdir / "linear.metal").write_text("inline void matrix_tile() { /* all threads */ }\n")
+            (kdir / "moe.metal").write_text("kernel void expert_matrix() { /* bucketed */ }\n")
+            report = module.check_metal_kernels(kdir)
+            self.assertEqual(report["p0_count"], 0)
+            self.assertEqual(report["p1_count"], 0)
+            self.assertEqual(
+                module.main(["check-metal", "--kernels-dir", str(kdir), "--fail-on-p0"]),
+                0,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

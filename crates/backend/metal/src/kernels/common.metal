@@ -30,6 +30,17 @@ inline float weight(device const float* data, uint at, uint input, uint encoding
   if(format==INFER_ENCODING_F16) return float(reinterpret_cast<device const half*>(data)[at]);
   return data[at];
 }
+inline float4 weight4(device const float* data, uint at, uint input, uint encodings) {
+  uint format=(encodings>>(input*INFER_ENCODING_BITS))&INFER_ENCODING_MASK;
+  if(format==INFER_ENCODING_BF16) {
+    ushort4 u=*reinterpret_cast<device const ushort4*>(reinterpret_cast<device const ushort*>(data)+at);
+    return float4(as_type<float>(uint(u.x)<<16), as_type<float>(uint(u.y)<<16),
+                  as_type<float>(uint(u.z)<<16), as_type<float>(uint(u.w)<<16));
+  }
+  if(format==INFER_ENCODING_F16)
+    return float4(*reinterpret_cast<device const half4*>(reinterpret_cast<device const half*>(data)+at));
+  return *reinterpret_cast<device const float4*>(data+at);
+}
 #define GROUP uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
 uint threads [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], \
 uint lane [[thread_index_in_simdgroup]], uint sgs [[simdgroups_per_threadgroup]]
