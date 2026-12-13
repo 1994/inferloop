@@ -4,13 +4,14 @@ use super::tty_card::{CARD_OUTER_WIDTH, align_row, get_field, render_readiness_c
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::io::{Write, stderr};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing::field::{Field, Visit};
-use tracing::{Event, Level, Subscriber};
+use tracing::subscriber::Interest;
+use tracing::{Event, Level, Metadata, Subscriber};
 use tracing_subscriber::Layer;
-use tracing_subscriber::layer::Context;
+use tracing_subscriber::layer::{Context, Filter};
 
 /// Character width of the smooth progress bar shown during weight upload phases.
 const PROGRESS_BAR_WIDTH: usize = 20;
@@ -69,21 +70,49 @@ struct TtyState {
     in_place_line: bool,
 }
 
+/// Filter enabling the post-startup standard log layer once `● Listening` has been printed.
+pub(super) struct PostStartupFilter {
+    startup_done: Arc<AtomicBool>,
+}
+
+impl PostStartupFilter {
+    /// Create a filter sharing the startup completion flag with [`TtyLogLayer`].
+    pub(super) const fn new(startup_done: Arc<AtomicBool>) -> Self {
+        Self { startup_done }
+    }
+}
+
+impl<S: Subscriber> Filter<S> for PostStartupFilter {
+    fn enabled(&self, meta: &Metadata<'_>, _cx: &Context<'_, S>) -> bool {
+        self.startup_done.load(Ordering::Acquire) && *meta.level() <= Level::INFO
+    }
+
+    fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
+        if *meta.level() <= Level::INFO {
+            Interest::sometimes()
+        } else {
+            Interest::never()
+        }
+    }
+}
+
 /// Interactive terminal `Layer` that turns structured startup events into progress bars,
 /// checkmarks, and a bordered white-box readiness card.
 pub(super) struct TtyLogLayer {
     color: bool,
     started: Instant,
+    startup_done: Arc<AtomicBool>,
     spinner_tick: AtomicUsize,
     state: Mutex<TtyState>,
 }
 
 impl TtyLogLayer {
-    /// Create a new interactive presenter writing to stderr.
-    pub(super) fn new(color: bool) -> Self {
+    /// Create a new interactive presenter writing to stderr until startup completes.
+    pub(super) fn new(color: bool, startup_done: Arc<AtomicBool>) -> Self {
         Self {
             color,
             started: Instant::now(),
+            startup_done,
             spinner_tick: AtomicUsize::new(0),
             state: Mutex::new(TtyState::default()),
         }
@@ -434,9 +463,14 @@ fn render_generic_event(
 
 impl<S: Subscriber> Layer<S> for TtyLogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        if self.startup_done.load(Ordering::Acquire) {
+            return;
+        }
         let mut collector = FieldCollector::default();
         event.record(&mut collector);
         let metadata = event.metadata();
+        let finished_startup =
+            metadata.target() == "infer::serve" && collector.fields.contains_key("listen");
         let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let tick = self.spinner_tick.fetch_add(1, Ordering::Relaxed);
         let rendered = render_event(
@@ -448,9 +482,15 @@ impl<S: Subscriber> Layer<S> for TtyLogLayer {
             self.color,
         );
         if rendered.skip {
+            if finished_startup {
+                self.startup_done.store(true, Ordering::Release);
+            }
             return;
         }
         let Ok(mut state) = self.state.lock() else {
+            if finished_startup {
+                self.startup_done.store(true, Ordering::Release);
+            }
             return;
         };
         let mut err = stderr().lock();
@@ -472,5 +512,10 @@ impl<S: Subscriber> Layer<S> for TtyLogLayer {
             let _ = writeln!(err, "{}", rendered.text);
         }
         let _ = err.flush();
+        drop(err);
+        drop(state);
+        if finished_startup {
+            self.startup_done.store(true, Ordering::Release);
+        }
     }
 }

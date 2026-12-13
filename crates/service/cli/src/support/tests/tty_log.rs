@@ -1,9 +1,15 @@
 use super::super::tty_card::{CARD_OUTER_WIDTH, align_row, render_readiness_card, visible_width};
 use super::super::tty_log::{
-    format_duration_ms, render_compile_line, render_event, render_progress_bar,
+    PostStartupFilter, TtyLogLayer, format_duration_ms, render_compile_line, render_event,
+    render_progress_bar,
 };
 use std::collections::BTreeMap;
-use tracing::Level;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tracing::subscriber::with_default;
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+use tracing_subscriber::{EnvFilter, registry};
 
 #[test]
 fn formats_durations_progress_bars_and_visible_alignment() {
@@ -93,4 +99,45 @@ fn readiness_card_right_borders_align_and_skip_micro_noise() {
     let mut internal = BTreeMap::new();
     internal.insert("message", "planned pooled CUDA serving storage".to_owned());
     assert!(render_event("infer::executor", Level::INFO, &internal, 10, 0, false).skip);
+}
+
+struct CaptureLayer(Arc<Mutex<Vec<&'static str>>>);
+
+impl<S: Subscriber> Layer<S> for CaptureLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        if let Ok(mut seen) = self.0.lock() {
+            seen.push(event.metadata().target());
+        }
+    }
+}
+
+#[test]
+fn hands_off_to_standard_runtime_logs_immediately_after_listening() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let startup_done = Arc::new(AtomicBool::new(false));
+    let startup =
+        TtyLogLayer::new(false, Arc::clone(&startup_done)).with_filter(EnvFilter::new("info"));
+    let runtime = CaptureLayer(Arc::clone(&seen))
+        .with_filter(PostStartupFilter::new(Arc::clone(&startup_done)));
+    let subscriber = registry().with(startup).with(runtime);
+
+    with_default(subscriber, || {
+        emit_startup_phase(&startup_done);
+        emit_post_startup_requests();
+    });
+
+    let captured = seen.lock().map(|guard| guard.clone()).unwrap_or_default();
+    assert_eq!(captured, vec!["infer::http", "infer::request"]);
+}
+
+fn emit_startup_phase(startup_done: &AtomicBool) {
+    tracing::info!(target: "infer::compile", "compiled graph plan");
+    assert!(!startup_done.load(Ordering::Acquire));
+    tracing::info!(target: "infer::serve", listen = "127.0.0.1:18999", "listening for requests");
+    assert!(startup_done.load(Ordering::Acquire));
+}
+
+fn emit_post_startup_requests() {
+    tracing::info!(target: "infer::http", method = "GET", "request");
+    tracing::info!(target: "infer::request", request = 1, "request finished");
 }

@@ -5,11 +5,13 @@
 //! machine-readable. The default level is `info`; `INFER_LOG` (or `RUST_LOG`) selects more
 //! detail, for example `INFER_LOG=info,infer::tuning=debug` adds per-shape tuning decisions and
 //! `INFER_LOG=infer=debug` adds per-weight load progress and per-request detail. A second `init` is ignored, so a re-entrant path cannot replace its own reporting.
-use super::tty_log::TtyLogLayer;
+use super::tty_log::{PostStartupFilter, TtyLogLayer};
 use infer_core::step_layer;
 use std::env::var_os;
 use std::io::stderr;
 use std::io::{IsTerminal, Write};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use tracing_subscriber::fmt::layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -29,8 +31,19 @@ pub fn is_interactive_tty() -> bool {
 pub fn init() {
     if is_interactive_tty() {
         let color = var_os("NO_COLOR").is_none();
-        let interactive = TtyLogLayer::new(color).with_filter(EnvFilter::new("info"));
-        let _ = registry().with(interactive).with(step_layer()).try_init();
+        let startup_done = Arc::new(AtomicBool::new(false));
+        let startup =
+            TtyLogLayer::new(color, Arc::clone(&startup_done)).with_filter(EnvFilter::new("info"));
+        let runtime = layer()
+            .with_writer(stderr)
+            .with_target(true)
+            .with_ansi(color)
+            .with_filter(PostStartupFilter::new(startup_done));
+        let _ = registry()
+            .with(startup)
+            .with(runtime)
+            .with(step_layer())
+            .try_init();
         return;
     }
     let filter = EnvFilter::try_from_env("INFER_LOG")
