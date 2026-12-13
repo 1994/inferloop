@@ -1111,135 +1111,145 @@ fn fatbin_draft_ops() {
     assert_eq!(device.read(&d_tokens).expect("read walk"), vec![0, 1, 3]);
 }
 
+fn assert_draft_mma_shape(
+    device: &Device,
+    rows: usize,
+    outputs: usize,
+    columns: usize,
+    block_cols: usize,
+) {
+    use crate::contract::draft::{DraftProjection, DraftSplit, DraftWeight};
+
+    let draft = &kernels(0).draft;
+    let scale_columns = columns / block_cols;
+    let x: Vec<f32> = (0..rows * columns)
+        .map(|i| idx_f32((i * 11 + 3) % 41).mul_add(0.025, -0.5))
+        .collect();
+    let weight_bf16: Vec<bf16> = (0..outputs * columns)
+        .map(|i| bf16::from_f32(idx_f32((i * 7 + 5) % 37).mul_add(0.03, -0.55)))
+        .collect();
+    let weight_fp8: Vec<f8e4m3fn> = (0..outputs * columns)
+        .map(|i| f8e4m3fn::from_bits(0x30 + u8::try_from(i % 15).expect("mod")))
+        .collect();
+    let ch_scales: Vec<f32> = (0..outputs)
+        .map(|i| idx_f32(i % 19).mul_add(0.04, 0.25))
+        .collect();
+    let blk_scales: Vec<f32> = (0..outputs * scale_columns)
+        .map(|i| idx_f32(i % 23).mul_add(0.04, 0.2))
+        .collect();
+
+    let d_x = device.upload(x.clone()).expect("x");
+    let d_wbf = device.upload(weight_bf16.clone()).expect("weight_bf16");
+    let d_wfp8 = device.upload(weight_fp8.clone()).expect("weight_fp8");
+    let dev_channel_scales = device.upload(ch_scales.clone()).expect("channel scales");
+    let dev_block_scales = device.upload(blk_scales.clone()).expect("block scales");
+    let d_out_bf = device.zeros::<f32>(rows * outputs).expect("out_bf");
+    let d_out_f8 = device.zeros::<f32>(rows * outputs).expect("out_f8");
+    let d_out_blk = device.zeros::<f32>(rows * outputs).expect("out_blk");
+
+    run_graph(device, |rec| {
+        let proj = DraftProjection {
+            out: d_out_bf.buffer(),
+            input: d_x.buffer(),
+            rows,
+            columns,
+        };
+        draft.project(rec, DraftWeight::Dense(d_wbf.bf16_buffer()), proj)?;
+        draft.project(
+            rec,
+            DraftWeight::Fp8 {
+                weight: d_wfp8.operand(),
+                scales: dev_channel_scales.buffer(),
+            },
+            DraftProjection {
+                out: d_out_f8.buffer(),
+                ..proj
+            },
+        )?;
+        draft.project(
+            rec,
+            DraftWeight::Fp8Block {
+                weight: d_wfp8.operand(),
+                scales: dev_block_scales.buffer(),
+                scale_columns,
+            },
+            DraftProjection {
+                out: d_out_blk.buffer(),
+                ..proj
+            },
+        )
+    })
+    .expect("draft MMA projections");
+
+    let got_bf = device.read(&d_out_bf).expect("read bf16");
+    let got_f8 = device.read(&d_out_f8).expect("read fp8");
+    let got_blk = device.read(&d_out_blk).expect("read fp8 block");
+    let (mut ref_bf, mut ref_f8, mut ref_blk) = (
+        Vec::with_capacity(rows * outputs),
+        Vec::with_capacity(rows * outputs),
+        Vec::with_capacity(rows * outputs),
+    );
+    for r in 0..rows {
+        for c in 0..outputs {
+            let (mut sum_bf, mut sum_f8, mut sum_blk) = (0.0f32, 0.0f32, 0.0f32);
+            for k in 0..columns {
+                let xv = bf16::from_f32(x[r * columns + k]).to_f32();
+                let bf16_val = weight_bf16[c * columns + k].to_f32();
+                let fp8_val = fp8_e4m3_to_f32(weight_fp8[c * columns + k].to_bits());
+                let sc = blk_scales[c * scale_columns + k / block_cols];
+                sum_bf = bf16_val.mul_add(xv, sum_bf);
+                sum_f8 = fp8_val.mul_add(xv, sum_f8);
+                sum_blk = (fp8_val * sc).mul_add(xv, sum_blk);
+            }
+            ref_bf.push(sum_bf);
+            ref_f8.push(sum_f8 * ch_scales[c]);
+            ref_blk.push(sum_blk);
+        }
+    }
+    assert_close(&got_bf, &ref_bf, COARSE_TOL, "draft_mma_bf16");
+    assert_close(&got_f8, &ref_f8, COARSE_TOL, "draft_mma_fp8");
+    assert_close(&got_blk, &ref_blk, COARSE_TOL, "draft_mma_fp8_block");
+
+    if rows <= DRAFT_ROW_TILE && columns.is_multiple_of(64) {
+        let splits = 2usize;
+        let k_tiles = (columns / 64).div_ceil(splits);
+        let d_part = device
+            .zeros::<f32>(splits * DRAFT_ROW_TILE * outputs)
+            .expect("partials");
+        let d_out_sp = device.zeros::<f32>(rows * outputs).expect("out_sp");
+        run_graph(device, |rec| {
+            draft.project_split(
+                rec,
+                DraftSplit {
+                    projection: DraftProjection {
+                        out: d_out_sp.buffer(),
+                        input: d_x.buffer(),
+                        rows,
+                        columns,
+                    },
+                    weight: d_wfp8.operand(),
+                    scales: dev_channel_scales.buffer(),
+                    partials: d_part.buffer(),
+                    splits,
+                    k_tiles,
+                },
+            )
+        })
+        .expect("draft MMA fp8 split");
+        let got_sp = device.read(&d_out_sp).expect("read split");
+        assert_close(&got_sp, &ref_f8, COARSE_TOL, "draft_mma_fp8_split");
+    }
+}
+
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_draft_mma_projections_match_reference() {
-    use crate::contract::draft::{DraftProjection, DraftSplit, DraftWeight};
-
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let draft = &kernels(0).draft;
     for &(rows, outputs, columns, block_cols) in &[
         (7usize, 73usize, 48usize, 16usize),
         (17, 73, 128, 64),
         (65, 140, 256, 128),
     ] {
-        let scale_columns = columns / block_cols;
-        let x: Vec<f32> = (0..rows * columns)
-            .map(|i| idx_f32((i * 11 + 3) % 41).mul_add(0.025, -0.5))
-            .collect();
-        let w_bf: Vec<bf16> = (0..outputs * columns)
-            .map(|i| bf16::from_f32(idx_f32((i * 7 + 5) % 37).mul_add(0.03, -0.55)))
-            .collect();
-        let w_fp8: Vec<f8e4m3fn> = (0..outputs * columns)
-            .map(|i| f8e4m3fn::from_bits(0x30 + u8::try_from(i % 15).expect("mod")))
-            .collect();
-        let ch_scales: Vec<f32> = (0..outputs)
-            .map(|i| idx_f32(i % 19).mul_add(0.04, 0.25))
-            .collect();
-        let blk_scales: Vec<f32> = (0..outputs * scale_columns)
-            .map(|i| idx_f32(i % 23).mul_add(0.04, 0.2))
-            .collect();
-
-        let d_x = device.upload(x.clone()).expect("x");
-        let d_wbf = device.upload(w_bf.clone()).expect("w_bf");
-        let d_wfp8 = device.upload(w_fp8.clone()).expect("w_fp8");
-        let d_cs = device.upload(ch_scales.clone()).expect("cs");
-        let d_bs = device.upload(blk_scales.clone()).expect("bs");
-        let d_out_bf = device.zeros::<f32>(rows * outputs).expect("out_bf");
-        let d_out_f8 = device.zeros::<f32>(rows * outputs).expect("out_f8");
-        let d_out_blk = device.zeros::<f32>(rows * outputs).expect("out_blk");
-
-        run_graph(&device, |rec| {
-            let proj = DraftProjection {
-                out: d_out_bf.buffer(),
-                input: d_x.buffer(),
-                rows,
-                columns,
-            };
-            draft.project(rec, DraftWeight::Dense(d_wbf.bf16_buffer()), proj)?;
-            draft.project(
-                rec,
-                DraftWeight::Fp8 {
-                    weight: d_wfp8.operand(),
-                    scales: d_cs.buffer(),
-                },
-                DraftProjection {
-                    out: d_out_f8.buffer(),
-                    ..proj
-                },
-            )?;
-            draft.project(
-                rec,
-                DraftWeight::Fp8Block {
-                    weight: d_wfp8.operand(),
-                    scales: d_bs.buffer(),
-                    scale_columns,
-                },
-                DraftProjection {
-                    out: d_out_blk.buffer(),
-                    ..proj
-                },
-            )
-        })
-        .expect("draft MMA projections");
-
-        let got_bf = device.read(&d_out_bf).expect("read bf16");
-        let got_f8 = device.read(&d_out_f8).expect("read fp8");
-        let got_blk = device.read(&d_out_blk).expect("read fp8 block");
-        let mut ref_bf = Vec::with_capacity(rows * outputs);
-        let mut ref_f8 = Vec::with_capacity(rows * outputs);
-        let mut ref_blk = Vec::with_capacity(rows * outputs);
-        for r in 0..rows {
-            for c in 0..outputs {
-                let mut sum_bf = 0.0f32;
-                let mut sum_f8 = 0.0f32;
-                let mut sum_blk = 0.0f32;
-                for k in 0..columns {
-                    let xv = bf16::from_f32(x[r * columns + k]).to_f32();
-                    let w_b = w_bf[c * columns + k].to_f32();
-                    let w_f = fp8_e4m3_to_f32(w_fp8[c * columns + k].to_bits());
-                    let sc = blk_scales[c * scale_columns + k / block_cols];
-                    sum_bf = w_b.mul_add(xv, sum_bf);
-                    sum_f8 = w_f.mul_add(xv, sum_f8);
-                    sum_blk = (w_f * sc).mul_add(xv, sum_blk);
-                }
-                ref_bf.push(sum_bf);
-                ref_f8.push(sum_f8 * ch_scales[c]);
-                ref_blk.push(sum_blk);
-            }
-        }
-        assert_close(&got_bf, &ref_bf, COARSE_TOL, "draft_mma_bf16");
-        assert_close(&got_f8, &ref_f8, COARSE_TOL, "draft_mma_fp8");
-        assert_close(&got_blk, &ref_blk, COARSE_TOL, "draft_mma_fp8_block");
-
-        if rows <= DRAFT_ROW_TILE && columns.is_multiple_of(64) {
-            let splits = 2usize;
-            let k_tiles = (columns / 64).div_ceil(splits);
-            let d_part = device
-                .zeros::<f32>(splits * DRAFT_ROW_TILE * outputs)
-                .expect("partials");
-            let d_out_sp = device.zeros::<f32>(rows * outputs).expect("out_sp");
-            run_graph(&device, |rec| {
-                draft.project_split(
-                    rec,
-                    DraftSplit {
-                        projection: DraftProjection {
-                            out: d_out_sp.buffer(),
-                            input: d_x.buffer(),
-                            rows,
-                            columns,
-                        },
-                        weight: d_wfp8.operand(),
-                        scales: d_cs.buffer(),
-                        partials: d_part.buffer(),
-                        splits,
-                        k_tiles,
-                    },
-                )
-            })
-            .expect("draft MMA fp8 split");
-            let got_sp = device.read(&d_out_sp).expect("read split");
-            assert_close(&got_sp, &ref_f8, COARSE_TOL, "draft_mma_fp8_split");
-        }
+        assert_draft_mma_shape(&device, rows, outputs, columns, block_cols);
     }
 }
