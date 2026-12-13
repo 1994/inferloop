@@ -43,6 +43,7 @@ fn pooled_worker_reporting_does_not_reduce_private_prompt_chunks() {
         precise_prefix_positions: Some(2048),
         kernel_dispatches: Vec::new(),
         vendor_libraries: Vec::new(),
+        compile_report: None,
     };
     let mut config = RuntimeConfig {
         max_num_seqs: 16,

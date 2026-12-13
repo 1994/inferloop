@@ -1096,11 +1096,14 @@ def analyze_artifacts(
 
     readiness = evaluate_readiness(rows, unprofiled_fallbacks)
 
+    compile_report = exec_profile.get("compile_report")
+
     return {
         "hardware": hw,
         "model": geom,
         "attention_profile": exec_profile.get("attention_profile", ""),
         "vendor_libraries": vendor_libs,
+        "compile_report": compile_report,
         "kernel_dispatches": audit_entries,
         "probe_timing": probe_timing or {},
         "log_summary": log_summary,
@@ -1230,6 +1233,47 @@ def render_markdown(report: dict) -> str:
             f"share={gap['share_pct']:.1f}%, gap-to-A={gap['headroom_to_target_ms']:.2f} ms): "
             f"{gap['reason']}"
             for gap in readiness.get("top_gaps", [])
+        )
+
+    compile_report = report.get("compile_report")
+    if compile_report:
+        precision = (compile_report.get("precision") or {}).get("compute", "?")
+        total_nodes = compile_report.get("total_nodes", 0)
+        planned_steps = compile_report.get("planned_steps", 0)
+        fused_regions = compile_report.get("fused_regions", 0)
+        absorbed_nodes = compile_report.get("absorbed_nodes", 0)
+        track_a = compile_report.get("track_a_steps", 0)
+        track_b = compile_report.get("track_b_steps", 0)
+        fallback = compile_report.get("fallback_steps", 0)
+        glue_pct = float(compile_report.get("glue_share_pct_tenths", 0)) / 10.0
+        lines.extend(
+            [
+                "",
+                "## Compiler Plan & Fusion Summary",
+                "",
+                f"- **Precision**: `{precision}` | **Nodes -> Steps**: "
+                f"{total_nodes} -> {planned_steps} "
+                f"({fused_regions} fused regions, {absorbed_nodes} absorbed)",
+                f"- **Dispatch Tracks**: TrackA={track_a}, TrackB={track_b}, "
+                f"ScalarFallback={fallback} (glue={glue_pct:.1f}%)",
+            ]
+        )
+        regions = compile_report.get("regions") or []
+        if regions:
+            lines.extend(
+                [
+                    "",
+                    "| Region Kind | Count | Absorbed Nodes | Track |",
+                    "|---|---:|---:|---|",
+                ]
+            )
+            lines.extend(
+                f"| `{reg['kind']}` | {reg['count']} | {reg['absorbed_nodes']} | `{reg['track']}` |"
+                for reg in regions
+            )
+        lines.extend(
+            f"- **Compiler warning [`{warn['code']}`]**: {warn['message']}"
+            for warn in compile_report.get("warnings") or []
         )
 
     if report["kernel_dispatches"]:

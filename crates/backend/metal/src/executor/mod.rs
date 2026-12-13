@@ -232,6 +232,8 @@ pub struct MetalBackend {
     expert_scales: BTreeMap<TensorId, Buffer>,
     load_plan: WeightLoadPlan,
     forward_nodes: Vec<ForwardNode>,
+    compile_report: Option<infer_ir::CompileReport>,
+    kernel_dispatches: Vec<infer_ir::KernelDispatchEntry>,
     step_tables: pass::StepTables,
     /// Reused word buffer for building pass tables.
     table_scratch: Vec<u32>,

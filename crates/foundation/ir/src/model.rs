@@ -279,6 +279,77 @@ impl ModelIr {
         }
     }
 
+    /// Derive invariant model-family structural traits for load-time compilation and dispatch.
+    #[must_use]
+    pub fn traits(&self) -> ModelTraits {
+        let mut attention_layers = 0;
+        let mut linear_attention_layers = 0;
+        let mut recurrent_layers = 0;
+        let mut sparse_attention_layers = 0;
+        let mut has_sliding_window = false;
+        let mut has_qk_norm = false;
+        let mut has_output_gate = false;
+        let mut max_gqa_ratio = 0;
+
+        for mixer in &self.mixers {
+            match mixer {
+                Mixer::Attention {
+                    query_heads,
+                    kv_heads,
+                    sliding_window,
+                    output_gate,
+                    qk_norm,
+                    sparse_indexer,
+                    ..
+                } => {
+                    attention_layers += 1;
+                    has_sliding_window |= sliding_window.is_some();
+                    has_qk_norm |= *qk_norm;
+                    has_output_gate |= *output_gate;
+                    if sparse_indexer.is_some() {
+                        sparse_attention_layers += 1;
+                    }
+                    if let Some(ratio) = query_heads.checked_div(*kv_heads) {
+                        max_gqa_ratio = max_gqa_ratio.max(ratio);
+                    }
+                }
+                Mixer::LinearAttention { .. } => linear_attention_layers += 1,
+                Mixer::Recurrent { .. } => recurrent_layers += 1,
+            }
+        }
+
+        let rotary = match &self.position {
+            PositionSpec::Relative { .. } => RotaryMode::Relative,
+            PositionSpec::Rotary(rotary) if rotary.multimodal_sections.is_empty() => {
+                RotaryMode::Standard1D
+            }
+            PositionSpec::Rotary(_) => RotaryMode::Multimodal,
+        };
+
+        ModelTraits {
+            backbone: self.backbone.clone(),
+            attention_layers,
+            linear_attention_layers,
+            recurrent_layers,
+            sparse_attention_layers,
+            has_sliding_window,
+            has_qk_norm,
+            has_output_gate,
+            feed_forward: if matches!(self.feed_forward, FeedForward::Moe { .. }) {
+                FeedForwardKind::Moe
+            } else {
+                FeedForwardKind::Dense
+            },
+            norm_weights: if self.norm_weight_offset == 0.0 {
+                NormWeightMode::Unit
+            } else {
+                NormWeightMode::Offset
+            },
+            rotary,
+            max_gqa_ratio,
+        }
+    }
+
     /// # Errors
     /// Returns an invalid-input or invariant error if dimensions, identities, ranges, or ownership are inconsistent.
     pub fn validate(&self) -> Result<()> {
@@ -383,4 +454,43 @@ impl ModelIr {
             None => Ok(()),
         }
     }
+}
+
+/// Feed-forward family variant derived from [`ModelIr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FeedForwardKind {
+    Dense,
+    Moe,
+}
+
+/// Normalization weight offset convention derived from [`ModelIr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NormWeightMode {
+    Unit,
+    Offset,
+}
+
+/// Position-encoding flavor derived from [`ModelIr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RotaryMode {
+    Relative,
+    Standard1D,
+    Multimodal,
+}
+
+/// Structural invariant summary derived from [`ModelIr`] at compile and dispatch time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTraits {
+    pub backbone: BackboneKind,
+    pub attention_layers: usize,
+    pub linear_attention_layers: usize,
+    pub recurrent_layers: usize,
+    pub sparse_attention_layers: usize,
+    pub has_sliding_window: bool,
+    pub has_qk_norm: bool,
+    pub has_output_gate: bool,
+    pub feed_forward: FeedForwardKind,
+    pub norm_weights: NormWeightMode,
+    pub rotary: RotaryMode,
+    pub max_gqa_ratio: usize,
 }

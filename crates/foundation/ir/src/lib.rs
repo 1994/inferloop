@@ -1,4 +1,5 @@
 //! Protocol-independent, serializable planning and execution representations.
+mod compile_plan;
 mod dataflow;
 mod device_timing;
 mod diagnostics;
@@ -18,6 +19,12 @@ mod stem;
 mod tokens;
 mod topology;
 mod workload;
+pub use compile_plan::{
+    AnalyticalCost, BoundRegime, CompileReport, CompileWarning, CompiledGraphPlan,
+    CompiledRegionSummary, DispatchTrack, ElementwiseChain, FusedRegion, FusedRegionKind,
+    LastRowHeadChain, NormProjectionRun, PassSummary, PlanStep, PlannedStep,
+    SiblingProjectionGroup,
+};
 pub use dataflow::{
     BufferLifetime, DataflowGraph, LogScale, RelativeBias, RouteScoring, SparseAttention,
     TensorNode, TensorOp, TensorSpec, TensorStorage,
@@ -51,8 +58,8 @@ pub use image::{
     ImagePatchLayout, ImageTransform,
 };
 pub use model::{
-    BackboneKind, FeedForward, Head, Mixer, ModelIr, PositionSpec, Rotary, SparseIndexer,
-    StateKind, StateRequirement, ValueHeadOrder,
+    BackboneKind, FeedForward, FeedForwardKind, Head, Mixer, ModelIr, ModelTraits, NormWeightMode,
+    PositionSpec, Rotary, RotaryMode, SparseIndexer, StateKind, StateRequirement, ValueHeadOrder,
 };
 pub use multimodal::{
     MediaInput, MediaItem, MediaNode, MediaPixels, MediaPlan, MediaSegment, MediaStage, Modality,
@@ -60,7 +67,9 @@ pub use multimodal::{
 };
 pub use pipeline::{Link, Pipeline, Stage, StageKind, Tap};
 pub use ple::{MAX_PLE_NGRAM, PleNgram};
-pub use precision::{DType, PrecisionPlan, ScaleGranularity, ScaleSpec, TensorLayout};
+pub use precision::{
+    DType, NVFP4_BLOCK_ELEMENTS, PrecisionPlan, ScaleGranularity, ScaleSpec, TensorLayout,
+};
 pub use request::{CanonicalRequest, FinishedState, Qos, RequestInput, Sampling};
 pub use scheduling::{
     AdmissionConfig, AdmissionDecision, AdmissionInput, AdmissionReason, CostModelConfig,

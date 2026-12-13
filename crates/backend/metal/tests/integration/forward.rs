@@ -747,3 +747,34 @@ fn a_plain_greedy_step_returns_the_logits_argmax_instead_of_logits() -> TestResu
     }
     Ok(())
 }
+
+#[test]
+fn execution_profile_exposes_compile_report_and_kernel_dispatches() -> TestResult {
+    if !MetalBackend::available() {
+        return Ok(());
+    }
+    let mut package = ModelPackage::open(original("qwen-hybrid-tiny"), ModelId::ONE)?;
+    let backend = MetalBackend::from_package(&mut package, MetalConfig::default())?;
+    let profile = backend.execution_profile().ok_or("missing Metal profile")?;
+    let report = profile
+        .compile_report
+        .ok_or("missing Metal CompileReport")?;
+    assert!(report.total_nodes > 0);
+    assert!(report.fused_regions > 0);
+    assert!(report.absorbed_nodes > 0);
+    assert_eq!(report.pass_trace.len(), 4);
+    assert_ne!(profile.kernel_dispatches, Vec::new());
+    assert!(
+        profile
+            .kernel_dispatches
+            .iter()
+            .any(|d| d.graph == "metal_forward" && d.variant == "attention_gqa")
+    );
+    assert!(
+        profile
+            .kernel_dispatches
+            .iter()
+            .any(|d| d.graph == "metal_forward" && d.variant == "delta_sram_tiled")
+    );
+    Ok(())
+}

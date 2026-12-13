@@ -289,6 +289,7 @@ fn threaded_resource_ack_publishes_the_current_execution_profile() -> Result<()>
         precise_prefix_positions: Some(0),
         kernel_dispatches: Vec::new(),
         vendor_libraries: Vec::new(),
+        compile_report: None,
     };
     *shared_profile
         .lock()

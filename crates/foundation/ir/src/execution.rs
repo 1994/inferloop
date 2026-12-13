@@ -98,6 +98,10 @@ pub struct ExecutionProgram {
     pub operations: Vec<CompiledOp>,
     pub workspace_bytes: u64,
     pub dataflow: crate::DataflowGraph,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::CompiledGraphPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<crate::CompileReport>,
 }
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,

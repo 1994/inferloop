@@ -428,12 +428,7 @@ impl MetalBackend {
         )?;
         let specs = graph.tensors.iter().map(|t| (t.id, t.clone())).collect();
         let slots = graph.lifetimes.iter().map(|l| (l.tensor, l.slot)).collect();
-        let mut last = BTreeMap::new();
-        for node in &graph.nodes {
-            if let Some(layer) = node.layer {
-                last.insert(layer, node.id);
-            }
-        }
+        let layer_outputs = layer_outputs(&graph);
         let kv_manager = KvPages::new(KvCacheConfig {
             namespace: weights.identity.as_bytes().to_vec(),
             block_size: config.block_size,
@@ -493,9 +488,11 @@ impl MetalBackend {
             probe_dropped: 0,
             commands: VecDeque::new(),
             transfers: vec![],
-            layer_outputs: last.into_iter().map(|(l, o)| (o, l)).collect(),
+            layer_outputs,
             origin: Instant::now(),
             forward_nodes: vec![],
+            compile_report: None,
+            kernel_dispatches: Vec::new(),
         };
         backend.prepare_forward()?;
         Ok(backend)
@@ -504,6 +501,16 @@ impl MetalBackend {
     pub const fn load_plan(&self) -> &WeightLoadPlan {
         &self.load_plan
     }
+}
+
+fn layer_outputs(graph: &DataflowGraph) -> BTreeMap<infer_core::OpId, usize> {
+    let mut last = BTreeMap::new();
+    for node in &graph.nodes {
+        if let Some(layer) = node.layer {
+            last.insert(layer, node.id);
+        }
+    }
+    last.into_iter().map(|(layer, op)| (op, layer)).collect()
 }
 
 fn upload_host(
