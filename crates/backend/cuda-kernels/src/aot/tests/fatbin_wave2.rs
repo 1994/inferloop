@@ -1184,28 +1184,14 @@ fn assert_draft_mma_shape(
     let got_bf = device.read(&d_out_bf).expect("read bf16");
     let got_f8 = device.read(&d_out_f8).expect("read fp8");
     let got_blk = device.read(&d_out_blk).expect("read fp8 block");
-    let (mut ref_bf, mut ref_f8, mut ref_blk) = (
-        Vec::with_capacity(rows * outputs),
-        Vec::with_capacity(rows * outputs),
-        Vec::with_capacity(rows * outputs),
+    let (ref_bf, ref_f8, ref_blk) = draft_mma_references(
+        &x,
+        &weight_bf16,
+        &weight_fp8,
+        &ch_scales,
+        &blk_scales,
+        (rows, outputs, columns, block_cols),
     );
-    for r in 0..rows {
-        for c in 0..outputs {
-            let (mut sum_bf, mut sum_f8, mut sum_blk) = (0.0f32, 0.0f32, 0.0f32);
-            for k in 0..columns {
-                let xv = bf16::from_f32(x[r * columns + k]).to_f32();
-                let bf16_val = weight_bf16[c * columns + k].to_f32();
-                let fp8_val = fp8_e4m3_to_f32(weight_fp8[c * columns + k].to_bits());
-                let sc = blk_scales[c * scale_columns + k / block_cols];
-                sum_bf = bf16_val.mul_add(xv, sum_bf);
-                sum_f8 = fp8_val.mul_add(xv, sum_f8);
-                sum_blk = (fp8_val * sc).mul_add(xv, sum_blk);
-            }
-            ref_bf.push(sum_bf);
-            ref_f8.push(sum_f8 * ch_scales[c]);
-            ref_blk.push(sum_blk);
-        }
-    }
     assert_close(&got_bf, &ref_bf, COARSE_TOL, "draft_mma_bf16");
     assert_close(&got_f8, &ref_f8, COARSE_TOL, "draft_mma_fp8");
     assert_close(&got_blk, &ref_blk, COARSE_TOL, "draft_mma_fp8_block");
@@ -1239,6 +1225,40 @@ fn assert_draft_mma_shape(
         let got_sp = device.read(&d_out_sp).expect("read split");
         assert_close(&got_sp, &ref_f8, COARSE_TOL, "draft_mma_fp8_split");
     }
+}
+
+fn draft_mma_references(
+    x: &[f32],
+    weight_bf16: &[bf16],
+    weight_fp8: &[f8e4m3fn],
+    ch_scales: &[f32],
+    blk_scales: &[f32],
+    (rows, outputs, columns, block_cols): (usize, usize, usize, usize),
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let scale_columns = columns / block_cols;
+    let (mut ref_bf, mut ref_f8, mut ref_blk) = (
+        Vec::with_capacity(rows * outputs),
+        Vec::with_capacity(rows * outputs),
+        Vec::with_capacity(rows * outputs),
+    );
+    for r in 0..rows {
+        for c in 0..outputs {
+            let (mut sum_bf, mut sum_f8, mut sum_blk) = (0.0f32, 0.0f32, 0.0f32);
+            for k in 0..columns {
+                let xv = bf16::from_f32(x[r * columns + k]).to_f32();
+                let bf16_val = weight_bf16[c * columns + k].to_f32();
+                let fp8_val = fp8_e4m3_to_f32(weight_fp8[c * columns + k].to_bits());
+                let sc = blk_scales[c * scale_columns + k / block_cols];
+                sum_bf = bf16_val.mul_add(xv, sum_bf);
+                sum_f8 = fp8_val.mul_add(xv, sum_f8);
+                sum_blk = (fp8_val * sc).mul_add(xv, sum_blk);
+            }
+            ref_bf.push(sum_bf);
+            ref_f8.push(sum_f8 * ch_scales[c]);
+            ref_blk.push(sum_blk);
+        }
+    }
+    (ref_bf, ref_f8, ref_blk)
 }
 
 #[test]
