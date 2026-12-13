@@ -459,6 +459,7 @@ impl CudaExecutor {
             self.model(),
             self.loaded.graph(),
             &self.capabilities,
+            &self.loaded.inferred_precision(),
             self.budget,
             id,
         )
