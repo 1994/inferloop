@@ -3,6 +3,7 @@ use super::batch;
 use super::narrow_kv;
 use super::norm_lowering::layout;
 use super::nvfp4_gemm;
+use super::profile;
 use super::program;
 use super::projection_lowering::{Format, Lowering, Mode, lower};
 #[cfg(test)]
@@ -209,7 +210,12 @@ impl Capture<'_> {
 
     /// Record every node of a program graph, optionally skipping the logits-producing
     /// node (a prefill graph leaves the logits readout to its `_last` twin).
-    pub fn record_program(&mut self, graph: &DataflowGraph, skip_logits: bool) -> Result<()> {
+    pub(super) fn record_program(
+        &mut self,
+        graph: &DataflowGraph,
+        skip_logits: bool,
+        mut profile: Option<&mut profile::SlotProfile>,
+    ) -> Result<()> {
         let quant_plan = (self.mode == CaptureMode::Flat)
             .then(|| nvfp4_gemm::QuantPairPlan::new(graph, self.weights));
         self.nvfp4.begin_quant_capture();
@@ -227,8 +233,11 @@ impl Capture<'_> {
                     continue;
                 }
                 self.nvfp4.enter_quant_node(index, role(index));
+                if let Some(active_profile) = profile.as_deref_mut() {
+                    active_profile.graph().boundary(self.scope, index, node)?;
+                }
                 // Fused runs (dense BF16 projections, a normed depth mix) neither take nor feed a
-                // quantized-activation role.
+                // quantized-activation role; attribute the fused run to its opening boundary.
                 let grouped = if role(index).is_none() && role(index + 1).is_none() {
                     self.record_run(graph, index, true)?
                 } else {
@@ -243,6 +252,9 @@ impl Capture<'_> {
                     }
                     index += grouped;
                 }
+            }
+            if let Some(active_profile) = profile.as_deref_mut() {
+                active_profile.graph().finish(self.scope)?;
             }
             Ok(())
         };

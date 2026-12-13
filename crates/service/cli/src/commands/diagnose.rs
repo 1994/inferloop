@@ -3,7 +3,7 @@
 use super::DiagnoseOptions;
 use super::diagnose_render::render_human_report;
 #[cfg(native_backend)]
-use crate::support::{configured_engine, example, results, run_to_idle};
+use crate::support::{configured_engine, example, results, run_to_idle, run_to_idle_with};
 use crate::{backend, support::print, support::write_json};
 #[cfg(cuda_backend)]
 use infer_backend_cuda::device::{
@@ -193,6 +193,8 @@ pub(super) struct RuntimeProbeSection {
     pub(super) e2e_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) decode_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) note: Option<String>,
     pub(super) phases: Vec<PhaseHotspots>,
 }
 
@@ -601,17 +603,26 @@ fn run_runtime_probe(
     let warmup_decode = WARMUP_DECODE_TOKENS
         .min(max_seq.saturating_sub(warmup_prompt))
         .max(1);
-    let _ = submit_probe_request(engine, 1, vocab, warmup_prompt, warmup_decode)?;
-    let after = drain_timeline_cursor(engine)?;
+    let _ = submit_probe_request(engine, 1, vocab, warmup_prompt, warmup_decode, None)?;
+    let (mut cursor, baseline_evicted) = drain_timeline_cursor(engine)?;
+    let mut timeline = DeviceTimelineQuery {
+        records: Vec::new(),
+        next: cursor,
+        evicted: 0,
+        variants: Vec::new(),
+    };
     let measurement = submit_probe_request(
         engine,
         2,
         vocab,
         options.prompt_tokens,
         options.decode_tokens,
+        Some((&mut cursor, &mut timeline)),
     )?;
-    let timeline = collect_timelines_after(engine, after)?;
+    drain_timelines_into(engine, &mut cursor, &mut timeline)?;
+    let evicted = timeline.evicted.saturating_sub(baseline_evicted);
     let phases = aggregate_hotspots(&timeline);
+    let note = probe_note(evicted, &phases);
     let decode_tok_s = measurement
         .max_tpot_us
         .filter(|us| *us > 0)
@@ -623,8 +634,26 @@ fn run_runtime_probe(
         tpot_ms: measurement.max_tpot_us.map(|us| u64_to_f64(us) / US_PER_MS),
         e2e_ms: u64_to_f64(measurement.e2e_us) / US_PER_MS,
         decode_tok_s,
+        note,
         phases,
     })
+}
+
+#[cfg(any(native_backend, test))]
+pub(super) fn probe_note(evicted: u64, phases: &[PhaseHotspots]) -> Option<String> {
+    match (evicted > 0, phases.is_empty()) {
+        (true, true) => Some(format!(
+            "No device timeline steps retained ({evicted} step(s) evicted from ring buffer); node breakdown unavailable"
+        )),
+        (true, false) => Some(format!(
+            "{evicted} device timeline step(s) evicted from ring buffer before readback; hotspot totals omit those steps"
+        )),
+        (false, true) => Some(
+            "No device timeline records collected; step timing skipped or non-device execution"
+                .to_owned(),
+        ),
+        (false, false) => None,
+    }
 }
 
 #[cfg(native_backend)]
@@ -634,6 +663,7 @@ fn submit_probe_request(
     vocab: usize,
     prompt_tokens: usize,
     output_tokens: usize,
+    mut timeline_sink: Option<(&mut u64, &mut DeviceTimelineQuery)>,
 ) -> Result<RequestMeasurement> {
     let mut request = example(
         id,
@@ -652,7 +682,14 @@ fn submit_probe_request(
         media: vec![],
     };
     engine.submit(request)?;
-    let _ = run_to_idle(engine)?;
+    match &mut timeline_sink {
+        Some((cursor, timeline)) => {
+            let _ = run_to_idle_with(engine, |eng| drain_timelines_into(eng, cursor, timeline))?;
+        }
+        None => {
+            let _ = run_to_idle(engine)?;
+        }
+    }
     results(engine, &[req_id])?
         .into_iter()
         .next()
@@ -661,42 +698,37 @@ fn submit_probe_request(
 }
 
 #[cfg(native_backend)]
-fn drain_timeline_cursor(engine: &Engine<backend::SelectedBackend>) -> Result<u64> {
+fn drain_timeline_cursor(engine: &Engine<backend::SelectedBackend>) -> Result<(u64, u64)> {
     let mut cursor = 0u64;
+    let mut evicted = 0u64;
     loop {
         let query = engine.device_timelines(cursor, TIMELINE_QUERY_LIMIT)?;
         cursor = query.next;
+        evicted = evicted.max(query.evicted);
         if query.records.is_empty() {
-            return Ok(cursor);
+            return Ok((cursor, evicted));
         }
     }
 }
 
 #[cfg(native_backend)]
-fn collect_timelines_after(
+fn drain_timelines_into(
     engine: &Engine<backend::SelectedBackend>,
-    mut cursor: u64,
-) -> Result<DeviceTimelineQuery> {
-    let mut combined: Option<DeviceTimelineQuery> = None;
+    cursor: &mut u64,
+    combined: &mut DeviceTimelineQuery,
+) -> Result<()> {
     loop {
-        let query = engine.device_timelines(cursor, TIMELINE_QUERY_LIMIT)?;
-        cursor = query.next;
-        let empty = query.records.is_empty();
-        match &mut combined {
-            Some(acc) => {
-                acc.records.extend(query.records);
-                acc.next = query.next;
-            }
-            None => combined = Some(query),
+        let query = engine.device_timelines(*cursor, TIMELINE_QUERY_LIMIT)?;
+        *cursor = query.next;
+        combined.next = query.next;
+        combined.evicted = combined.evicted.max(query.evicted);
+        if !query.variants.is_empty() {
+            combined.variants = query.variants;
         }
-        if empty {
-            return Ok(combined.unwrap_or(DeviceTimelineQuery {
-                records: Vec::new(),
-                next: cursor,
-                evicted: 0,
-                variants: Vec::new(),
-            }));
+        if query.records.is_empty() {
+            return Ok(());
         }
+        combined.records.extend(query.records);
     }
 }
 

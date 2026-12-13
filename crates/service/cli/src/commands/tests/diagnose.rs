@@ -1,6 +1,7 @@
 use super::super::diagnose::{
     DiagnoseReport, EnvironmentSection, FallbackIssue, LibraryDiagnostic, ModelAuditSection,
-    aggregate_hotspots, library_remediation, remediation_for_reason,
+    PhaseHotspots, RuntimeProbeSection, aggregate_hotspots, library_remediation, probe_note,
+    remediation_for_reason,
 };
 use super::super::diagnose_render::render_with_color;
 use crate::arguments::{Cli, Command};
@@ -12,6 +13,7 @@ use infer_ir::{
 };
 use infer_observe::{DeviceTimelineQuery, StepTimeline};
 use std::path::Path;
+use std::slice::from_ref;
 
 #[test]
 fn remediation_covers_vendor_and_fallback_reasons() {
@@ -346,4 +348,53 @@ fn cli_parses_diagnose_output_and_rejects_removed_profile_subcommand() {
         Cli::try_parse_from(["infer", "profile", "/models/qwen"]).is_err(),
         "redundant `profile` subcommand should be removed"
     );
+}
+
+#[test]
+fn runtime_probe_note_flags_evictions_and_empty_phases() {
+    assert!(probe_note(3, &[]).is_some_and(|n| n.contains("3 step(s) evicted")));
+    assert!(probe_note(0, &[]).is_some_and(|n| n.contains("No device timeline records")));
+    let dummy_phase = PhaseHotspots {
+        phase: "decode".to_owned(),
+        steps: 1,
+        total_us: 100.0,
+        entries: Vec::new(),
+    };
+    assert!(
+        probe_note(2, from_ref(&dummy_phase))
+            .is_some_and(|n| n.contains("2 device timeline step(s) evicted"))
+    );
+    assert!(probe_note(0, &[dummy_phase]).is_none());
+}
+
+#[test]
+fn runtime_probe_renders_and_serializes_note_when_present() {
+    let report = DiagnoseReport {
+        environment: EnvironmentSection {
+            backend: "cuda",
+            driver_version: None,
+            device: None,
+            kernel_matrix: None,
+            compatibility: Vec::new(),
+            vendor_libraries: Vec::new(),
+            tuning_cache: None,
+            note: None,
+        },
+        compatibility_matrix: Vec::new(),
+        model: None,
+        runtime_probe: Some(RuntimeProbeSection {
+            prompt_tokens: 1024,
+            decode_tokens: 4,
+            ttft_ms: Some(12.5),
+            tpot_ms: Some(4.0),
+            e2e_ms: 28.5,
+            decode_tok_s: Some(250.0),
+            note: probe_note(0, &[]),
+            phases: Vec::new(),
+        }),
+    };
+    let rendered = render_with_color(&report, false);
+    assert!(rendered.contains("No device timeline records collected"));
+    let json = serde_json::to_string(&report).expect("serialize report with note");
+    assert!(json.contains("\"note\":\"No device timeline records collected"));
 }

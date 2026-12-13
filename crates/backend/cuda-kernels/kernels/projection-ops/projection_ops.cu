@@ -618,10 +618,31 @@ extern "C" __global__ void proj_quantize_fp8_block(
     if (row >= rows || blk >= blocks) {
         return;
     }
-    __shared__ float warp_maxes[WARP_SIZE];
-    __shared__ float shared_scale;
     const size_t base = static_cast<size_t>(row) * cols + static_cast<size_t>(blk) * block;
     const int tid = threadIdx.x;
+    if (block == 128 && static_cast<int>(blockDim.x) == WARP_SIZE) {
+        const uintptr_t in_addr = reinterpret_cast<uintptr_t>(input + base);
+        const uintptr_t out_addr = reinterpret_cast<uintptr_t>(codes + base);
+        if ((in_addr & 15u) == 0u && (out_addr & 3u) == 0u) {
+            const float4 v = *reinterpret_cast<const float4*>(&input[base + tid * 4]);
+            float local_max = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            local_max = warp_max(local_max);
+            const float s = fmaxf(local_max / 448.0f, 1.0e-12f);
+            if (tid == 0) {
+                scales[static_cast<size_t>(row) * blocks + blk] = s;
+            }
+            const float inv_scale = 1.0f / s;
+            const uint32_t b0 = f32_to_fp8_e4m3(fminf(fmaxf(v.x * inv_scale, -448.0f), 448.0f));
+            const uint32_t b1 = f32_to_fp8_e4m3(fminf(fmaxf(v.y * inv_scale, -448.0f), 448.0f));
+            const uint32_t b2 = f32_to_fp8_e4m3(fminf(fmaxf(v.z * inv_scale, -448.0f), 448.0f));
+            const uint32_t b3 = f32_to_fp8_e4m3(fminf(fmaxf(v.w * inv_scale, -448.0f), 448.0f));
+            *reinterpret_cast<uint32_t*>(&codes[base + tid * 4]) =
+                b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            return;
+        }
+    }
+    __shared__ float warp_maxes[WARP_SIZE];
+    __shared__ float shared_scale;
     float local_max = 0.0f;
     for (int c = tid; c < block; c += blockDim.x) {
         local_max = fmaxf(local_max, fabsf(input[base + c]));
@@ -1418,6 +1439,20 @@ extern "C" __global__ void proj_gemv_fp8_m8(
 
 namespace {
 
+__device__ __forceinline__ void fp8_mma_swizzle_tiles(int& tile_m, int& tile_n) {
+    constexpr int GROUP_M = 8;
+    const int tiles_m = static_cast<int>(gridDim.y);
+    const int tiles_n = static_cast<int>(gridDim.x);
+    const int linear_id = static_cast<int>(blockIdx.y) * tiles_n + static_cast<int>(blockIdx.x);
+    const int panel_tiles = GROUP_M * tiles_n;
+    const int panel_id = linear_id / panel_tiles;
+    const int first_m = panel_id * GROUP_M;
+    const int panel_m = min(GROUP_M, tiles_m - first_m);
+    const int in_panel = linear_id - panel_id * panel_tiles;
+    tile_m = first_m + (in_panel % panel_m);
+    tile_n = in_panel / panel_m;
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
 __device__ __forceinline__ uint32_t fp8_smem_u32(const void* ptr) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
@@ -1500,47 +1535,6 @@ __device__ __forceinline__ void load_fp8_tile_async(
         const int sw_c = c ^ ((r >> 1) & 3);
         cp_async_16_zfill(
             fp8_smem_u32(smem_dst + (r * CHUNKS_PER_ROW + sw_c) * 16), src, src_bytes);
-    }
-}
-
-template <int ROWS, int THREADS>
-__device__ __forceinline__ void load_fp8_tile_sync(
-    uint8_t* smem_dst,
-    const uint8_t* gmem_base,
-    int tid,
-    int row_base,
-    int k0,
-    int max_rows,
-    int cols,
-    int k_end
-) {
-    constexpr int CHUNKS_PER_ROW = 4;
-    constexpr int TOTAL_CHUNKS = ROWS * CHUNKS_PER_ROW;
-#pragma unroll
-    for (int idx = tid; idx < TOTAL_CHUNKS; idx += THREADS) {
-        const int r = idx >> 2;
-        const int c = idx & 3;
-        const int gr = row_base + r;
-        const int gk = k0 + (c << 4);
-        const int sw_c = c ^ ((r >> 1) & 3);
-        uint32_t* dst = reinterpret_cast<uint32_t*>(smem_dst + (r * CHUNKS_PER_ROW + sw_c) * 16);
-        uint32_t words[4] = {0u, 0u, 0u, 0u};
-        if (gr < max_rows) {
-            const size_t base = static_cast<size_t>(gr) * cols + gk;
-#pragma unroll
-            for (int w_i = 0; w_i < 4; ++w_i) {
-                uint32_t word = 0u;
-#pragma unroll
-                for (int b_i = 0; b_i < 4; ++b_i) {
-                    const int col = gk + w_i * 4 + b_i;
-                    const uint32_t val =
-                        (col < k_end) ? static_cast<uint32_t>(gmem_base[base + w_i * 4 + b_i]) : 0u;
-                    word |= val << (b_i * 8);
-                }
-                words[w_i] = word;
-            }
-        }
-        *reinterpret_cast<uint4*>(dst) = make_uint4(words[0], words[1], words[2], words[3]);
     }
 }
 
@@ -1652,8 +1646,8 @@ __device__ __forceinline__ void accumulate_fp8_block(
     }
 }
 
-template <int WM, int WN, int MTILES, int NTILES, bool ALREADY_SCALED>
-__device__ __forceinline__ void store_fp8_mma_out(
+template <int WM, int WN, int MTILES, int NTILES>
+__device__ __forceinline__ void store_fp8_mma_scaled(
     float* __restrict__ out,
     const float (&vals)[MTILES][NTILES][4],
     const float* __restrict__ x_scales,
@@ -1664,14 +1658,15 @@ __device__ __forceinline__ void store_fp8_mma_out(
     int warp_n,
     int lane,
     int rows,
-    int outputs
+    int outputs,
+    bool already_scaled
 ) {
     const int gid = lane >> 2;
     const int tid4 = lane & 3;
     const bool out_vec_ok = ((outputs & 1) == 0) && ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u);
     float xs0[MTILES];
     float xs1[MTILES];
-    if (!ALREADY_SCALED) {
+    if (!already_scaled) {
 #pragma unroll
         for (int mi = 0; mi < MTILES; ++mi) {
             const int r0 = m_base + warp_m * WM + mi * 16 + gid;
@@ -1680,24 +1675,18 @@ __device__ __forceinline__ void store_fp8_mma_out(
             xs1[mi] = (r1 < rows) ? __ldg(&x_scales[r1]) : 0.0f;
         }
     }
-#pragma unroll
     for (int ni = 0; ni < NTILES; ++ni) {
         const int c0 = n_base + warp_n * WN + ni * 8 + tid4 * 2;
         const int c1 = c0 + 1;
-        const float ws0 = (!ALREADY_SCALED && c0 < outputs) ? __ldg(&w_scales[c0]) : 1.0f;
-        const float ws1 = (!ALREADY_SCALED && c1 < outputs) ? __ldg(&w_scales[c1]) : 1.0f;
-#pragma unroll
+        const float ws0 = (!already_scaled && c0 < outputs) ? __ldg(&w_scales[c0]) : 1.0f;
+        const float ws1 = (!already_scaled && c1 < outputs) ? __ldg(&w_scales[c1]) : 1.0f;
         for (int mi = 0; mi < MTILES; ++mi) {
             const int r0 = m_base + warp_m * WM + mi * 16 + gid;
             const int r1 = r0 + 8;
-            const float v0 =
-                ALREADY_SCALED ? vals[mi][ni][0] : (vals[mi][ni][0] * xs0[mi]) * ws0;
-            const float v1 =
-                ALREADY_SCALED ? vals[mi][ni][1] : (vals[mi][ni][1] * xs0[mi]) * ws1;
-            const float v2 =
-                ALREADY_SCALED ? vals[mi][ni][2] : (vals[mi][ni][2] * xs1[mi]) * ws0;
-            const float v3 =
-                ALREADY_SCALED ? vals[mi][ni][3] : (vals[mi][ni][3] * xs1[mi]) * ws1;
+            const float v0 = already_scaled ? vals[mi][ni][0] : (vals[mi][ni][0] * xs0[mi]) * ws0;
+            const float v1 = already_scaled ? vals[mi][ni][1] : (vals[mi][ni][1] * xs0[mi]) * ws1;
+            const float v2 = already_scaled ? vals[mi][ni][2] : (vals[mi][ni][2] * xs1[mi]) * ws0;
+            const float v3 = already_scaled ? vals[mi][ni][3] : (vals[mi][ni][3] * xs1[mi]) * ws1;
             if (r0 < rows) {
                 const size_t row_off = static_cast<size_t>(r0) * outputs;
                 if (c1 < outputs && out_vec_ok) {
@@ -1728,10 +1717,10 @@ __device__ __forceinline__ void store_fp8_mma_out(
     }
 }
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, int THREADS, bool BLOCK_SCALED>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int THREADS, int STAGES, bool BLOCK_SCALED>
 __device__ __forceinline__ void fp8_mma_fast_loop(
-    uint8_t (&smem_a)[3][BM * 64],
-    uint8_t (&smem_b)[3][BN * 64],
+    uint8_t (&smem_a)[STAGES][BM * 64],
+    uint8_t (&smem_b)[STAGES][BN * 64],
     float* __restrict__ out,
     const uint8_t* __restrict__ codes,
     const float* __restrict__ x_scales,
@@ -1773,54 +1762,111 @@ __device__ __forceinline__ void fp8_mma_fast_loop(
     const int total_k_tiles = (cols + BK - 1) / BK;
     const int tiles_per_block = BLOCK_SCALED ? (block / BK) : 1;
     const int blocks = BLOCK_SCALED ? (cols / block) : 1;
+    const int preload = min(STAGES - 1, total_k_tiles);
 
-    load_fp8_tile_async<BM, THREADS>(smem_a[0], codes, tid, m_base, 0, rows, cols);
-    load_fp8_tile_async<BN, THREADS>(smem_b[0], w, tid, n_base, 0, outputs, cols);
-    cp_async_commit();
-    if (total_k_tiles > 1) {
-        load_fp8_tile_async<BM, THREADS>(smem_a[1], codes, tid, m_base, BK, rows, cols);
-        load_fp8_tile_async<BN, THREADS>(smem_b[1], w, tid, n_base, BK, outputs, cols);
+    for (int s = 0; s < preload; ++s) {
+        load_fp8_tile_async<BM, THREADS>(smem_a[s], codes, tid, m_base, s * BK, rows, cols);
+        load_fp8_tile_async<BN, THREADS>(smem_b[s], w, tid, n_base, s * BK, outputs, cols);
         cp_async_commit();
     }
 
+    int block_tile = 0;
+    int block_idx = 0;
     for (int kt = 0; kt < total_k_tiles; ++kt) {
-        if (kt + 1 < total_k_tiles) {
+        const int in_flight = min(preload - 1, total_k_tiles - 1 - kt);
+        if (in_flight >= 1) {
             cp_async_wait<1>();
         } else {
             cp_async_wait<0>();
         }
         __syncthreads();
 
-        if (kt + 2 < total_k_tiles) {
-            const int nxt_stage = (kt + 2) % 3;
-            const int nxt_k = (kt + 2) * BK;
+        const int fetch_kt = kt + preload;
+        if (fetch_kt < total_k_tiles) {
+            const int nxt_stage = fetch_kt % STAGES;
+            const int nxt_k = fetch_kt * BK;
             load_fp8_tile_async<BM, THREADS>(smem_a[nxt_stage], codes, tid, m_base, nxt_k, rows, cols);
             load_fp8_tile_async<BN, THREADS>(smem_b[nxt_stage], w, tid, n_base, nxt_k, outputs, cols);
             cp_async_commit();
         }
 
-        const int cur_stage = kt % 3;
+        const int cur_stage = kt % STAGES;
         compute_fp8_mma_tile<BM, BN, WM, WN, MTILES, NTILES>(
             smem_a[cur_stage], smem_b[cur_stage], warp_m, warp_n, lane, acc);
 
-        if (BLOCK_SCALED && ((kt + 1) % tiles_per_block == 0)) {
-            const int b = kt / tiles_per_block;
-            accumulate_fp8_block<WM, WN, MTILES, NTILES>(
-                tot, acc, x_scales, w_scales, m_base, n_base, warp_m, warp_n, lane, b, blocks, rows, outputs);
+        if (BLOCK_SCALED) {
+            ++block_tile;
+            if (block_tile == tiles_per_block) {
+                accumulate_fp8_block<WM, WN, MTILES, NTILES>(
+                    tot,
+                    acc,
+                    x_scales,
+                    w_scales,
+                    m_base,
+                    n_base,
+                    warp_m,
+                    warp_n,
+                    lane,
+                    block_idx,
+                    blocks,
+                    rows,
+                    outputs);
+                block_tile = 0;
+                ++block_idx;
+            }
         }
     }
 
     if (BLOCK_SCALED) {
-        store_fp8_mma_out<WM, WN, MTILES, NTILES, true>(
-            out, tot, x_scales, w_scales, m_base, n_base, warp_m, warp_n, lane, rows, outputs);
+        store_fp8_mma_scaled<WM, WN, MTILES, NTILES>(
+            out, tot, x_scales, w_scales, m_base, n_base, warp_m, warp_n, lane, rows, outputs, true);
     } else {
-        store_fp8_mma_out<WM, WN, MTILES, NTILES, false>(
-            out, acc, x_scales, w_scales, m_base, n_base, warp_m, warp_n, lane, rows, outputs);
+        store_fp8_mma_scaled<WM, WN, MTILES, NTILES>(
+            out, acc, x_scales, w_scales, m_base, n_base, warp_m, warp_n, lane, rows, outputs, false);
+    }
+}
+
+template <int BM, int BN, int THREADS>
+__device__ __noinline__ void fp8_mma_scalar_fallback(
+    float* __restrict__ out,
+    const uint8_t* __restrict__ codes,
+    const float* __restrict__ x_scales,
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ w_scales,
+    int rows,
+    int outputs,
+    int cols,
+    int block,
+    int m_base,
+    int n_base,
+    int tid
+) {
+    const int blocks = block > 0 ? cols / block : 1;
+    for (int idx = tid; idx < BM * BN; idx += THREADS) {
+        const int m = m_base + (idx / BN);
+        const int n = n_base + (idx % BN);
+        if (m < rows && n < outputs) {
+            float total = 0.0f;
+            for (int b = 0; b < blocks; ++b) {
+                const int b_start = block > 0 ? b * block : 0;
+                const int b_end = block > 0 ? b_start + block : cols;
+                float part = 0.0f;
+                for (int k = b_start; k < b_end; ++k) {
+                    part += fp8_e4m3_to_f32(codes[static_cast<size_t>(m) * cols + k]) *
+                            fp8_e4m3_to_f32(w[static_cast<size_t>(n) * cols + k]);
+                }
+                total += block > 0
+                    ? part * (x_scales[static_cast<size_t>(m) * blocks + b] *
+                              w_scales[static_cast<size_t>(n) * blocks + b])
+                    : (part * x_scales[m]) * w_scales[n];
+            }
+            out[static_cast<size_t>(m) * outputs + n] = total;
+        }
     }
 }
 #endif
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, int THREADS>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int THREADS, int STAGES = 3>
 __device__ __forceinline__ void fp8_mma_gemm_impl(
     float* __restrict__ out,
     const uint8_t* __restrict__ codes,
@@ -1834,85 +1880,40 @@ __device__ __forceinline__ void fp8_mma_gemm_impl(
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     constexpr int BK = 64;
-    constexpr int WM = BM / WARPS_M;
-    constexpr int WN = BN / WARPS_N;
-    constexpr int MTILES = WM / 16;
-    constexpr int NTILES = WN / 8;
-
-    __shared__ alignas(16) uint8_t smem_a[3][BM * BK];
-    __shared__ alignas(16) uint8_t smem_b[3][BN * BK];
+    __shared__ alignas(16) uint8_t smem_a[STAGES][BM * BK];
+    __shared__ alignas(16) uint8_t smem_b[STAGES][BN * BK];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int warp_m = warp_id / WARPS_N;
     const int warp_n = warp_id % WARPS_N;
     const int lane = tid & 31;
-    const int m_base = static_cast<int>(blockIdx.y) * BM;
-    const int n_base = static_cast<int>(blockIdx.x) * BN;
+    int tile_m = 0;
+    int tile_n = 0;
+    fp8_mma_swizzle_tiles(tile_m, tile_n);
+    const int m_base = tile_m * BM;
+    const int n_base = tile_n * BN;
 
     const bool vec_ok = ((cols & 15) == 0) &&
                         (((reinterpret_cast<uintptr_t>(codes) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0u);
     if (vec_ok && block == 0) {
-        fp8_mma_fast_loop<BM, BN, WARPS_M, WARPS_N, THREADS, false>(
+        fp8_mma_fast_loop<BM, BN, WARPS_M, WARPS_N, THREADS, STAGES, false>(
             smem_a, smem_b, out, codes, x_scales, w, w_scales, rows, outputs, cols, block,
             m_base, n_base, tid, warp_m, warp_n, lane);
         return;
     }
     if (vec_ok && (block > 0) && ((block % BK) == 0)) {
-        fp8_mma_fast_loop<BM, BN, WARPS_M, WARPS_N, THREADS, true>(
+        fp8_mma_fast_loop<BM, BN, WARPS_M, WARPS_N, THREADS, STAGES, true>(
             smem_a, smem_b, out, codes, x_scales, w, w_scales, rows, outputs, cols, block,
             m_base, n_base, tid, warp_m, warp_n, lane);
         return;
     }
 
-    const int blocks = block > 0 ? cols / block : 1;
-    const int span = block > 0 ? block : cols;
-    float acc[MTILES][NTILES][4];
-    float tot[MTILES][NTILES][4];
-#pragma unroll
-    for (int mi = 0; mi < MTILES; ++mi) {
-#pragma unroll
-        for (int ni = 0; ni < NTILES; ++ni) {
-#pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                tot[mi][ni][r] = 0.0f;
-            }
-        }
-    }
-    for (int b = 0; b < blocks; ++b) {
-#pragma unroll
-        for (int mi = 0; mi < MTILES; ++mi) {
-#pragma unroll
-            for (int ni = 0; ni < NTILES; ++ni) {
-#pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    acc[mi][ni][r] = 0.0f;
-                }
-            }
-        }
-        const int b_start = b * span;
-        const int b_end = b_start + span;
-        for (int k0 = b_start; k0 < b_end; k0 += BK) {
-            __syncthreads();
-            load_fp8_tile_sync<BM, THREADS>(smem_a[0], codes, tid, m_base, k0, rows, cols, b_end);
-            load_fp8_tile_sync<BN, THREADS>(smem_b[0], w, tid, n_base, k0, outputs, cols, b_end);
-            __syncthreads();
-            compute_fp8_mma_tile<BM, BN, WM, WN, MTILES, NTILES>(
-                smem_a[0], smem_b[0], warp_m, warp_n, lane, acc);
-        }
-        if (block > 0) {
-            accumulate_fp8_block<WM, WN, MTILES, NTILES>(
-                tot, acc, x_scales, w_scales, m_base, n_base, warp_m, warp_n, lane, b, blocks, rows, outputs);
-        } else {
-            store_fp8_mma_out<WM, WN, MTILES, NTILES, false>(
-                out, acc, x_scales, w_scales, m_base, n_base, warp_m, warp_n, lane, rows, outputs);
-            return;
-        }
-    }
-    store_fp8_mma_out<WM, WN, MTILES, NTILES, true>(
-        out, tot, x_scales, w_scales, m_base, n_base, warp_m, warp_n, lane, rows, outputs);
+    fp8_mma_scalar_fallback<BM, BN, THREADS>(
+        out, codes, x_scales, w, w_scales, rows, outputs, cols, block, m_base, n_base, tid);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    using namespace nvcuda;
+    if constexpr (BM <= 64) {
+        using namespace nvcuda;
     constexpr int BK = 64;
     constexpr int STRIDE = 72;
     constexpr int WM = BM / WARPS_M;
@@ -2063,8 +2064,38 @@ __device__ __forceinline__ void fp8_mma_gemm_impl(
         const int c = idx % BN;
         const int gm = m_base + r;
         const int gn = n_base + c;
-        if (gm < rows && gn < outputs) {
-            out[static_cast<size_t>(gm) * outputs + gn] = total[iter];
+    if (gm < rows && gn < outputs) {
+        out[static_cast<size_t>(gm) * outputs + gn] = total[iter];
+    }
+    }
+    } else {
+        const int tid = static_cast<int>(threadIdx.x);
+        int tile_m = 0;
+        int tile_n = 0;
+        fp8_mma_swizzle_tiles(tile_m, tile_n);
+        const int m_base = tile_m * BM;
+        const int n_base = tile_n * BN;
+        const int blocks = block > 0 ? cols / block : 1;
+        for (int idx = tid; idx < BM * BN; idx += THREADS) {
+            const int m = m_base + (idx / BN);
+            const int n = n_base + (idx % BN);
+            if (m < rows && n < outputs) {
+                float total = 0.0f;
+                for (int b = 0; b < blocks; ++b) {
+                    const int b_start = block > 0 ? b * block : 0;
+                    const int b_end = block > 0 ? b_start + block : cols;
+                    float part = 0.0f;
+                    for (int k = b_start; k < b_end; ++k) {
+                        part += fp8_e4m3_to_f32(codes[static_cast<size_t>(m) * cols + k]) *
+                                fp8_e4m3_to_f32(w[static_cast<size_t>(n) * cols + k]);
+                    }
+                    total += block > 0
+                        ? part * (x_scales[static_cast<size_t>(m) * blocks + b] *
+                                  w_scales[static_cast<size_t>(n) * blocks + b])
+                        : (part * x_scales[m]) * w_scales[n];
+                }
+                out[static_cast<size_t>(m) * outputs + n] = total;
+            }
         }
     }
 #else
@@ -2098,9 +2129,23 @@ __device__ __forceinline__ void fp8_mma_gemm_impl(
 
 }  // namespace
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
+#define FP8_MMA_BOUNDS_M16 __launch_bounds__(128, 4)
+#define FP8_MMA_BOUNDS_M32 __launch_bounds__(128, 4)
+#define FP8_MMA_BOUNDS_M64 __launch_bounds__(256, 2)
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#define FP8_MMA_BOUNDS_M16 __launch_bounds__(128, 4)
+#define FP8_MMA_BOUNDS_M32 __launch_bounds__(128, 4)
+#define FP8_MMA_BOUNDS_M64 __launch_bounds__(256, 1)
+#else
+#define FP8_MMA_BOUNDS_M16 __launch_bounds__(128, 2)
+#define FP8_MMA_BOUNDS_M32 __launch_bounds__(128, 2)
+#define FP8_MMA_BOUNDS_M64 __launch_bounds__(256, 1)
+#endif
+
 // Native FP8 Tensor Core prompt GEMM (`mma.sync.m16n8k32` on SM89+ with SMEM swizzle and
-// 3-stage `cp.async`, Ampere BF16 `wmma` on SM80/SM86, and scalar fallback on older targets).
-extern "C" __global__ void __launch_bounds__(128) proj_gemm_fp8_mma_m16(
+// `cp.async`, Ampere BF16 `wmma` on SM80/SM86, and scalar fallback on older targets).
+extern "C" __global__ void FP8_MMA_BOUNDS_M16 proj_gemm_fp8_mma_m16(
     float* out,
     const uint8_t* codes,
     const float* x_scales,
@@ -2115,7 +2160,7 @@ extern "C" __global__ void __launch_bounds__(128) proj_gemm_fp8_mma_m16(
         out, codes, x_scales, w, w_scales, rows, outputs, cols, block);
 }
 
-extern "C" __global__ void __launch_bounds__(128) proj_gemm_fp8_mma(
+extern "C" __global__ void FP8_MMA_BOUNDS_M32 proj_gemm_fp8_mma(
     float* out,
     const uint8_t* codes,
     const float* x_scales,
@@ -2130,7 +2175,7 @@ extern "C" __global__ void __launch_bounds__(128) proj_gemm_fp8_mma(
         out, codes, x_scales, w, w_scales, rows, outputs, cols, block);
 }
 
-extern "C" __global__ void __launch_bounds__(256) proj_gemm_fp8_mma_m64(
+extern "C" __global__ void FP8_MMA_BOUNDS_M64 proj_gemm_fp8_mma_m64(
     float* out,
     const uint8_t* codes,
     const float* x_scales,

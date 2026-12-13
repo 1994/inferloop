@@ -10,17 +10,32 @@ use std::thread::sleep;
 use std::time::Instant;
 
 pub fn run_to_idle(engine: &mut Engine<SelectedBackend>) -> Result<Vec<SemanticEvent>> {
-    run_to_idle_started(engine, engine.now_us(), Instant::now())
+    run_to_idle_with(engine, |_| Ok(()))
 }
 
-fn run_to_idle_started(
+pub fn run_to_idle_with<F>(
+    engine: &mut Engine<SelectedBackend>,
+    on_tick: F,
+) -> Result<Vec<SemanticEvent>>
+where
+    F: FnMut(&Engine<SelectedBackend>) -> Result<()>,
+{
+    run_to_idle_started(engine, engine.now_us(), Instant::now(), on_tick)
+}
+
+fn run_to_idle_started<F>(
     engine: &mut Engine<SelectedBackend>,
     clock: u64,
     started: Instant,
-) -> Result<Vec<SemanticEvent>> {
+    mut on_tick: F,
+) -> Result<Vec<SemanticEvent>>
+where
+    F: FnMut(&Engine<SelectedBackend>) -> Result<()>,
+{
     let mut events = engine.drain_events();
     let start = engine.inspect().global_progress_epoch;
     for tick in 0..MAX_IDLE_TICKS {
+        on_tick(engine)?;
         if engine.is_idle() {
             return Ok(events);
         }
@@ -67,5 +82,5 @@ pub fn run_requests(
     for request in requests {
         engine.submit(request)?;
     }
-    run_to_idle_started(engine, clock, started)
+    run_to_idle_started(engine, clock, started, |_| Ok(()))
 }

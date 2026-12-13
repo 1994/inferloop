@@ -614,12 +614,128 @@ fn verify_delta_paths_for_state(device: &Device, bf16_state: bool) {
     );
 }
 
+fn chunk_mma_dim128_inputs(device: &Device, shape: RecurrentShape) -> DeltaSeqDevs {
+    let (kh, vh, dim, lanes) = (shape.key_heads, shape.value_heads, shape.dim, shape.lanes);
+    let qkv_host: Vec<f32> = (0..lanes * (2 * kh + vh) * dim)
+        .map(|i| (idx_f32((i * 17) % 97) - 48.0) * 0.01)
+        .collect();
+    let beta_host: Vec<f32> = (0..lanes * vh)
+        .map(|i| (idx_f32((i * 13) % 41) - 20.0) * 0.03)
+        .collect();
+    let alpha_host: Vec<f32> = (0..lanes * vh)
+        .map(|i| (idx_f32((i * 7) % 31) - 15.0) * 0.04)
+        .collect();
+    let decay_host: Vec<f32> = (0..vh).map(|h| idx_f32(h).mul_add(0.08, -0.6)).collect();
+    let bias_host: Vec<f32> = (0..vh).map(|h| idx_f32(h).mul_add(0.05, -0.2)).collect();
+    DeltaSeqDevs {
+        qkv: device.upload(qkv_host).expect("qkv"),
+        beta: device.upload(beta_host).expect("beta"),
+        alpha: device.upload(alpha_host).expect("alpha"),
+        decay: device.upload(decay_host).expect("decay"),
+        bias: device.upload(bias_host).expect("bias"),
+        meta: device.upload(vec![0i32, 129, -1, 0]).expect("meta"),
+    }
+}
+
+fn verify_chunk_mma_dim128(device: &Device, bf16_state: bool) {
+    const KH: usize = 2;
+    const VH: usize = 6;
+    const KR: usize = 3;
+    const DIM: usize = 128;
+    const LANES: usize = 131;
+    const CHUNK: usize = 64;
+    let rec_family = &kernels(0).recurrent;
+    let shape = RecurrentShape {
+        key_heads: KH,
+        value_heads: VH,
+        key_run: KR,
+        dim: DIM,
+        lanes: LANES,
+    };
+    let devs = chunk_mma_dim128_inputs(device, shape);
+    let g_betas = device.zeros::<f32>(LANES * VH).expect("gb");
+    let g_decays = device.zeros::<f32>(LANES * VH).expect("gd");
+    let st_elems = VH * DIM * DIM;
+    let st_scan_f = device.zeros::<f32>(st_elems).expect("ssf");
+    let st_scan_b = device.zeros::<bf16>(st_elems).expect("ssb");
+    let st_chunk_f = device.zeros::<f32>(st_elems).expect("scf");
+    let st_chunk_b = device.zeros::<bf16>(st_elems).expect("scb");
+    let out_scan = device.zeros::<f32>(VH * LANES * DIM).expect("oscan");
+    let out_chunk = device.zeros::<f32>(VH * LANES * DIM).expect("ochunk");
+    let c_q = device.zeros::<bf16>(KH * LANES * DIM).expect("cq");
+    let c_k = device.zeros::<bf16>(KH * LANES * DIM).expect("ck");
+    let c_u = device.zeros::<bf16>(VH * LANES * DIM).expect("cu");
+    let c_w = device.zeros::<bf16>(VH * LANES * DIM).expect("cw");
+    let c_p = device.zeros::<bf16>(VH * LANES * CHUNK).expect("cp");
+    let c_cum = device.zeros::<f32>(VH * LANES).expect("ccum");
+    run_graph(device, |rec| {
+        rec_family.gates(
+            rec,
+            shape,
+            GateBuffers {
+                betas: g_betas.buffer(),
+                decays: g_decays.buffer(),
+                beta: devs.beta.buffer(),
+                alpha: devs.alpha.buffer(),
+                decay: devs.decay.buffer(),
+                bias: devs.bias.buffer(),
+            },
+        )?;
+        rec_family.delta(
+            rec,
+            DeltaKernel::Scan,
+            shape,
+            DIM,
+            DeltaBuffers {
+                state: select_state(bf16_state, &st_scan_f, &st_scan_b),
+                output: out_scan.buffer(),
+                qkv: devs.qkv.buffer(),
+                beta: devs.beta.buffer(),
+                alpha: devs.alpha.buffer(),
+                decay: devs.decay.buffer(),
+                bias: devs.bias.buffer(),
+                metadata: devs.meta.buffer(),
+            },
+        )?;
+        rec_family.chunk(
+            rec,
+            shape,
+            CHUNK,
+            ChunkBuffers {
+                queries: c_q.bf16_buffer(),
+                keys: c_k.bf16_buffer(),
+                u: c_u.bf16_buffer(),
+                w: c_w.bf16_buffer(),
+                p: c_p.bf16_buffer(),
+                cumulative: c_cum.buffer(),
+                qkv: devs.qkv.buffer(),
+                betas: g_betas.buffer(),
+                decays: g_decays.buffer(),
+                state: select_state(bf16_state, &st_chunk_f, &st_chunk_b),
+                output: out_chunk.buffer(),
+                metadata: devs.meta.buffer(),
+            },
+        )
+    })
+    .expect("chunk_mma_dim128");
+    let got_out = device.read(&out_chunk).expect("read out_chunk");
+    let want_out = device.read(&out_scan).expect("read out_scan");
+    assert_close(&got_out, &want_out, TOL_BF16, "chunk_mma_dim128_out");
+    if !bf16_state {
+        let got_st = device.read(&st_chunk_f).expect("read st_chunk_f");
+        let want_st = device.read(&st_scan_f).expect("read st_scan_f");
+        assert_close(&got_st, &want_st, TOL_BF16, "chunk_mma_dim128_state");
+    }
+}
+
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_recurrent_delta_and_chunk() {
     let (device, _) = Device::open(0).expect("open CUDA device 0");
     verify_delta_paths_for_state(&device, false);
     verify_delta_paths_for_state(&device, true);
+    verify_chunk_mma_dim128(&device, false);
+    verify_chunk_mma_dim128(&device, true);
 }
 
 fn assert_pool_delta_parity(

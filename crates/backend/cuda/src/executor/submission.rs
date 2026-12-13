@@ -49,7 +49,7 @@ fn timed<T>(
     match timer.timer.lock() {
         Ok(mut guard) => change(&mut guard, &timer.device)
             .inspect_err(|error| {
-                tracing::debug!(target: "infer::profile", %error, "device step timing skipped");
+                tracing::warn!(target: "infer::profile", %error, "device step timing skipped");
             })
             .ok(),
         Err(error) => {
