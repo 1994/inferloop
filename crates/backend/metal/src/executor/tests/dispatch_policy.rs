@@ -34,11 +34,22 @@ fn attention_route_selects_gqa_and_falls_back_cleanly() {
             threads
         }
     );
-    // Head dim <= 256 uses vectorized GQA; > 256 is unsupported by Metal attention.
+    // Head dim <= 128 uses narrow GQA, 128..=256 uses wide GQA; > 256 is unsupported by Metal attention.
     assert_eq!(
         AttentionRoute::select(&attention_args(8, 2, 256, 0)).unwrap(),
-        AttentionRoute::GqaVector { groups: 2, threads }
+        AttentionRoute::GqaVectorWide { groups: 2, threads }
     );
+    assert_eq!(
+        AttentionRoute::clamp_threads(threads, threads).unwrap(),
+        threads
+    );
+    assert_eq!(
+        AttentionRoute::clamp_threads(threads, threads * 2).unwrap(),
+        threads
+    );
+    assert_eq!(AttentionRoute::clamp_threads(threads, 384).unwrap(), 384);
+    assert_eq!(AttentionRoute::clamp_threads(threads, 300).unwrap(), 288);
+    assert!(AttentionRoute::clamp_threads(threads, 16).is_err());
     assert!(AttentionRoute::select(&attention_args(12, 2, 320, 0)).is_err());
     // MHA (q == kv) and non-multiple-of-4 dims fall back to per-row.
     assert_eq!(

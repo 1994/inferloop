@@ -45,8 +45,10 @@ pub const ATTENTION_SIMDGROUPS: u64 = 16;
 pub const ATTENTION_LANE_DIMS: u64 = 8;
 /// Maximum query heads per GQA threadgroup reusing one KV head's reads.
 pub const ATTENTION_GQA_MAX: u64 = 4;
-/// Largest head dimension handled by the register-vectorized GQA decode kernel.
-pub const ATTENTION_GQA_MAX_HEAD_DIM: u64 = 256;
+/// Largest head dimension handled by the single-chunk register-vectorized GQA decode kernel.
+pub const ATTENTION_GQA_MAX_HEAD_DIM: u64 = 128;
+/// Largest head dimension handled by the wide two-chunk register-vectorized GQA decode kernel.
+pub const ATTENTION_GQA_WIDE_MAX_HEAD_DIM: u64 = 256;
 /// Vector element width for aligned Metal GQA KV cache reads.
 pub const ATTENTION_VECTOR_WIDTH: u32 = 4;
 /// Consecutive rows of one run a blocked (prompt) attention threadgroup attends: four SIMD groups

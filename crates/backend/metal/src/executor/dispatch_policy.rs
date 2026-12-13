@@ -1,8 +1,8 @@
 //! Typed dispatch selection policies for Metal compute pipelines.
 use crate::constants::{
-    ATTENTION_GQA_MAX, ATTENTION_GQA_MAX_HEAD_DIM, ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS,
-    ATTENTION_VECTOR_WIDTH, DELTA_MAX_KEY_DIM, DELTA_TILE_ELEMS, DELTA_TILE_V_NARROW,
-    DELTA_TILE_V_WIDE, SIMD_LANES,
+    ATTENTION_GQA_MAX, ATTENTION_GQA_MAX_HEAD_DIM, ATTENTION_GQA_WIDE_MAX_HEAD_DIM,
+    ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, ATTENTION_VECTOR_WIDTH, DELTA_MAX_KEY_DIM,
+    DELTA_TILE_ELEMS, DELTA_TILE_V_NARROW, DELTA_TILE_V_WIDE, SIMD_LANES,
 };
 use infer_core::{Error, Result};
 use infer_kernel_api::abi::{AttentionArgs, DeltaArgs, RopeArgs};
@@ -10,8 +10,10 @@ use infer_kernel_api::abi::{AttentionArgs, DeltaArgs, RopeArgs};
 /// Selected Metal attention kernel route for a causal attention node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionRoute {
-    /// Grouped-query vectorized decode sharing KV loads across up to `ATTENTION_GQA_MAX` heads.
+    /// Grouped-query vectorized decode sharing KV loads across up to `ATTENTION_GQA_MAX` heads (`head_dim <= 128`).
     GqaVector { groups: u32, threads: u64 },
+    /// Wide grouped-query vectorized decode (`128 < head_dim <= 256`).
+    GqaVectorWide { groups: u32, threads: u64 },
     /// General per-(row, `query_head`) attention covering large head widths and relative bias.
     PerRow { groups: u32, threads: u64 },
 }
@@ -29,8 +31,10 @@ impl AttentionRoute {
             .map_err(|_| Error::invalid("attention GQA cap overflow"))?;
         let gqa_max_dim = u32::try_from(ATTENTION_GQA_MAX_HEAD_DIM)
             .map_err(|_| Error::invalid("attention GQA head_dim cap overflow"))?;
+        let gqa_wide_max_dim = u32::try_from(ATTENTION_GQA_WIDE_MAX_HEAD_DIM)
+            .map_err(|_| Error::invalid("attention wide GQA head_dim cap overflow"))?;
         if args.rank == 0
-            && args.head_dim <= gqa_max_dim
+            && args.head_dim <= gqa_wide_max_dim
             && args.head_dim.is_multiple_of(ATTENTION_VECTOR_WIDTH)
             && args.kv_heads > 0
             && args.query_heads > args.kv_heads
@@ -41,12 +45,31 @@ impl AttentionRoute {
                 .kv_heads
                 .checked_mul(q_per_kv.div_ceil(gqa_cap))
                 .ok_or_else(|| Error::invalid("Metal attention GQA group count overflow"))?;
-            return Ok(Self::GqaVector { groups, threads });
+            return Ok(if args.head_dim <= gqa_max_dim {
+                Self::GqaVector { groups, threads }
+            } else {
+                Self::GqaVectorWide { groups, threads }
+            });
         }
         Ok(Self::PerRow {
             groups: args.query_heads,
             threads,
         })
+    }
+
+    /// Clamp a SIMD-group-cooperative threadgroup width to the pipeline's hardware maximum,
+    /// rounding down to whole SIMD groups so online softmax reductions stay warp-aligned.
+    ///
+    /// # Errors
+    /// Returns [`Error::unsupported`] when the pipeline cannot even host a single SIMD group.
+    pub fn clamp_threads(desired: u64, pipeline_max: u64) -> Result<u64> {
+        let clamped = (desired.min(pipeline_max) / SIMD_LANES) * SIMD_LANES;
+        if clamped == 0 {
+            return Err(Error::unsupported(
+                "Metal threadgroup exceeds the pipeline's thread limit",
+            ));
+        }
+        Ok(clamped)
     }
 }
 

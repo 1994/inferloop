@@ -379,7 +379,7 @@ impl MetalBackend {
                 vec![(Pipeline::Rope, a.words().into(), launch.items, 0)]
             }
             NodeArgs::Attention { append, attention } => {
-                attention_dispatch(self.kv_element, append, attention)?
+                attention_dispatch(&self.gpu, self.kv_element, append, attention)?
             }
             NodeArgs::Conv(a) => vec![(Pipeline::Conv, a.words().into(), a.channels, 0)],
             NodeArgs::Delta(a) => {
@@ -718,6 +718,7 @@ impl MetalBackend {
 
 /// Launch steps for a causal paged attention node (append, GQA/per-row decode, optional blocked prompt).
 fn attention_dispatch(
+    gpu: &MetalDevice,
     kv_element: KvElement,
     append: KvAppendArgs,
     attention: AttentionArgs,
@@ -726,10 +727,14 @@ fn attention_dispatch(
         AttentionRoute::GqaVector { groups, threads } => {
             (Pipeline::AttentionGqa(kv_element), groups, threads)
         }
+        AttentionRoute::GqaVectorWide { groups, threads } => {
+            (Pipeline::AttentionGqaWide(kv_element), groups, threads)
+        }
         AttentionRoute::PerRow { groups, threads } => {
             (Pipeline::Attention(kv_element), groups, threads)
         }
     };
+    let attn_threads = AttentionRoute::clamp_threads(attn_threads, gpu.max_threads(attn_pipeline))?;
     let mut steps = vec![
         (
             Pipeline::KvAppend(kv_element),
@@ -880,6 +885,7 @@ fn inferred_precision(weight_formats: &BTreeMap<TensorId, StorageEncoding>) -> P
 fn pipeline_variant(pipeline: Pipeline) -> (String, bool, Option<&'static str>) {
     match pipeline {
         Pipeline::AttentionGqa(_) => ("attention_gqa".to_owned(), false, None),
+        Pipeline::AttentionGqaWide(_) => ("attention_gqa_wide".to_owned(), false, None),
         Pipeline::Attention(_) => (
             "attention_scalar".to_owned(),
             true,
