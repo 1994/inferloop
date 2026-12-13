@@ -32,7 +32,7 @@ const STRICT_FP_FLAGS: [&str; 4] = [
 const FLASHINFER_FLAGS: [&str; 2] = ["-std=c++17", "--use_fast_math"];
 /// Preferred native SASS cubin targets embedded in each fatbin, intersected with what the active
 /// `nvcc` reports via `--list-gpu-code`.
-const TARGET_SMS: [u32; 7] = [75, 80, 86, 89, 90, 100, 120];
+const TARGET_SMS: [u32; 9] = [75, 80, 86, 89, 90, 100, 103, 120, 121];
 /// Architecture version introducing Turing tensor/INT8 instructions.
 const SM75: u32 = 75;
 /// Architecture version introducing Ampere async copy and BF16 instructions.
