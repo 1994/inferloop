@@ -634,10 +634,10 @@ fn target_bf16_profile_admission_quotes_the_same_eligibility_decision() -> Resul
     assert_eq!(bf16_fp8 - canonical_fp8, workspace + token * 256);
     // FP16 uses the same 16-bit staging size and the same target-only admission rule.
     assert_eq!(fp16_fp8, bf16_fp8);
-    // `Bf16` prices FlashInfer workspace on F32 KV too; `Fp16` remains FP8-KV only.
-    let bf16_f32 = quote(false, crate::AttentionProfile::Bf16)?;
+    // `Bf16` prices `FlashInfer` workspace on F32 KV too; `Fp16` remains FP8-KV only.
+    let bf16_float_kv = quote(false, crate::AttentionProfile::Bf16)?;
     assert_eq!(
-        bf16_f32 - quote(false, crate::AttentionProfile::Canonical)?,
+        bf16_float_kv - quote(false, crate::AttentionProfile::Canonical)?,
         workspace
     );
     assert_eq!(
@@ -852,7 +852,7 @@ fn pooled_quote_covers_all_narrow_verification_arenas() -> Result<()> {
     Ok(())
 }
 
-/// Wide verification pools (`verify = 8` under DFlash2) must step down in slot width rather than
+/// Wide verification pools (`verify = 8` under `DFlash2`) must step down in slot width rather than
 /// passing a quote whose batched activation arena exceeds `arena_budget_bytes`.
 #[test]
 fn base_pool_fits_rejects_arenas_exceeding_device_arena_budget() -> Result<()> {
