@@ -10,7 +10,7 @@ use infer_backend_cuda::tuning::resident_gemm::ResidentTuningSession;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::runtime::Allocation;
 use infer_cuda_kernels::runtime::bf16;
-use infer_ir::TensorOp;
+use infer_ir::{DeviceTimingMode, TensorOp};
 use infer_models::TensorDtype;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -58,6 +58,7 @@ pub fn prepare(
         rope_axes: BTreeMap::new(),
         ple_staging: None,
         exact_lm_head: None,
+        device_timing: DeviceTimingMode::Off,
     };
     if model.fp8_kv {
         weights.kv_scales = kv_scales(model)?;

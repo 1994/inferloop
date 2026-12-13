@@ -9,7 +9,9 @@ use infer_backend_cuda::{
 };
 use infer_core::{Error, OpId, Result, TensorId};
 use infer_cuda_kernels::runtime::bf16;
-use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
+use infer_ir::{
+    DType, DataflowGraph, DeviceTimingMode, TensorNode, TensorOp, TensorSpec, TensorStorage,
+};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -132,5 +134,6 @@ fn weights(device: &CudaDevice, d: usize, id: TensorId) -> Result<ProgramWeights
         embeddings: BTreeMap::from([(id, device.runtime().upload(embedding)?)]),
         ple_staging: None,
         exact_lm_head: None,
+        device_timing: DeviceTimingMode::Off,
     })
 }
