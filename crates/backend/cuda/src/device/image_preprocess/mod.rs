@@ -33,10 +33,6 @@ pub fn nvjpeg_probe_status() -> LibraryProbeStatus {
     nvjpeg::probe_status()
 }
 
-const PORTABLE_PTX: &str = include_str!(
-    "../../../../cuda-kernels/kernels/image-preprocess-portable/preprocess-batch-strict-sm70.ptx"
-);
-
 /// An equal-geometry batch of packed RGB8 images accepted by this CUDA processor.
 pub struct ImageBatch {
     pixels: Arc<Vec<u8>>,
@@ -99,9 +95,7 @@ impl Processor {
         };
         match (selected, image_preprocess_image()) {
             (ImageKernel::Fatbin, Some(fatbin)) => Self::load_image(device, fatbin).map(Some),
-            (ImageKernel::Fatbin | ImageKernel::Portable, _) => {
-                Self::load_kernel(device, PORTABLE_PTX).map(Some)
-            }
+            (ImageKernel::Fatbin, None) => Ok(None),
         }
     }
 
@@ -111,19 +105,6 @@ impl Processor {
                 ErrorCode::Backend,
                 format!(
                     "failed to load CUDA image preprocessing fatbin on {:?}: {error}",
-                    device.target()
-                ),
-            )
-        })?;
-        Self::from_module(device, &module)
-    }
-
-    fn load_kernel(device: &CudaDevice, ptx: &str) -> Result<Self> {
-        let module = device.tile().load_ptx(ptx).map_err(|error| {
-            Error::new(
-                ErrorCode::Backend,
-                format!(
-                    "failed to load CUDA image preprocessing on {:?}: {error}",
                     device.target()
                 ),
             )

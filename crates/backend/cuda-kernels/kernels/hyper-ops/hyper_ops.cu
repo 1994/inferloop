@@ -1094,7 +1094,7 @@ extern "C" {
 
 // Read-only sliding-window causal Conv1d (kernel=4) + SiLU verification across candidate lanes,
 // with optional inline staging of `input` into `staged_input` to eliminate D2D memcpy nodes.
-__global__ void __launch_bounds__(128) gdn_conv_verify_lanes(
+__global__ void __launch_bounds__(128, 6) gdn_conv_verify_lanes(
     float* __restrict__ out, float* __restrict__ staged_input, const float* __restrict__ input,
     const float* __restrict__ h0, const float* __restrict__ h1, const float* __restrict__ h2,
     const float* __restrict__ weight, const int* __restrict__ metadata, int slots, int lanes,
@@ -1222,7 +1222,7 @@ __device__ __forceinline__ void gdn_replay_flush_impl(void* state, const GdnRepl
 extern "C" {
 
 // Fold flagged slots' committed records into their checkpoints (`dim == 128`).
-__global__ void __launch_bounds__(128) gdn_replay_flush_bf16(
+__global__ void __launch_bounds__(128, 6) gdn_replay_flush_bf16(
     uint16_t* __restrict__ state, const float* __restrict__ u, const float* __restrict__ k,
     const float* __restrict__ g, const int* __restrict__ cursors, int capacity, int slots,
     int key_heads, int value_heads, int key_run) {
@@ -1233,7 +1233,7 @@ __global__ void __launch_bounds__(128) gdn_replay_flush_bf16(
                                 slots, key_heads, value_heads, key_run);
 }
 
-__global__ void __launch_bounds__(128) gdn_replay_flush_f32(
+__global__ void __launch_bounds__(128, 6) gdn_replay_flush_f32(
     float* __restrict__ state, const float* __restrict__ u, const float* __restrict__ k,
     const float* __restrict__ g, const int* __restrict__ cursors, int capacity, int slots,
     int key_heads, int value_heads, int key_run) {
@@ -1245,7 +1245,7 @@ __global__ void __launch_bounds__(128) gdn_replay_flush_f32(
 }
 
 // Warp-parallel greedy walk over the DFlash2 candidate lattice (`top_k <= 16`, `rank <= 4096`).
-__global__ void __launch_bounds__(512) dflash_select_walk(
+__global__ void __launch_bounds__(512, 2) dflash_select_walk(
     int* __restrict__ tokens, const int* __restrict__ candidates, const float* __restrict__ unary,
     const float* __restrict__ hidden, const uint16_t* __restrict__ predecessor,
     const uint16_t* __restrict__ successor, const int* __restrict__ anchors, int slots, int rank,
@@ -1364,6 +1364,7 @@ __global__ void qsa_update_kpool(
         __syncthreads();
         const int half = rotary_dim / 2;
         for (int i = tid; i < half; i += static_cast<int>(blockDim.x)) {
+            // infer-allow-fp64-begin: QSA RoPE angle requires FP64 trig precision at large positions.
             const double exponent = static_cast<double>(2 * i) / static_cast<double>(rotary_dim);
             const double angle =
                 static_cast<double>(b_start) / pow(static_cast<double>(rope_theta), exponent);
@@ -1373,6 +1374,7 @@ __global__ void qsa_update_kpool(
             const double b = static_cast<double>(s_vec[i + half]);
             s_vec[i] = static_cast<float>(a * c_val - b * s_val);
             s_vec[i + half] = static_cast<float>(a * s_val + b * c_val);
+            // infer-allow-fp64-end
         }
         __syncthreads();
         const int phys = qsa_phys_block(table, block, kv_block, compress);

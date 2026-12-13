@@ -33,6 +33,7 @@ __device__ __forceinline__ float half_warp_max(float value) {
     return value;
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 890
 __device__ __forceinline__ float fp8_e4m3_to_f32_sw(uint8_t bits) {
     const uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 24;
     const uint32_t exp = (bits >> 3) & 0x0Fu;
@@ -50,6 +51,7 @@ __device__ __forceinline__ float fp8_e4m3_to_f32_sw(uint8_t bits) {
     const uint32_t f32_bits = sign | ((exp + 120u) << 23) | (mant << 20);
     return __uint_as_float(f32_bits);
 }
+#endif
 
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t bits) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890

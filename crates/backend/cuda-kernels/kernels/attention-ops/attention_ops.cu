@@ -82,19 +82,6 @@ __device__ __forceinline__ float4 kv_load4_t(const void* base, int64_t idx) {
     }
 }
 
-__device__ __forceinline__ float kv_load(const void* base, int64_t idx, int fmt) {
-    if (fmt == FMT_F32) {
-        return kv_load_t<FMT_F32>(base, idx);
-    }
-    if (fmt == FMT_FP8) {
-        return kv_load_t<FMT_FP8>(base, idx);
-    }
-    if (fmt == FMT_F16) {
-        return kv_load_t<FMT_F16>(base, idx);
-    }
-    return kv_load_t<FMT_BF16>(base, idx);
-}
-
 __device__ __forceinline__ int kv_stage_tile(int dim) {
     const int fit = MAX_KV_FLOATS / dim;
     if (fit < 1) {

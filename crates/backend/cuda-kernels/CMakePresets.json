@@ -1,0 +1,40 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Release multi-arch CUDA fatbins",
+      "description": "Compile all 19 kernel modules into multi-architecture SASS fatbins (sm_75..sm_121 with sm_90a/sm_100a/sm_120a) plus forward-compat PTX.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "INFER_CUDA_ARCH_MODE": "release"
+      }
+    },
+    {
+      "name": "dev",
+      "displayName": "Developer single-arch CUDA fatbins",
+      "description": "Compile all 19 kernel modules for the local GPU compute capability (or INFER_CUDA_ARCH) for fast iteration.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/dev",
+      "cacheVariables": {
+        "INFER_CUDA_ARCH_MODE": "dev"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    }
+  ]
+}

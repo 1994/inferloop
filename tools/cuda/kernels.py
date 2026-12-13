@@ -33,13 +33,16 @@ def catalog():
     names = [e["name"] for e in entries]
     require(len(names) == len(set(names)), "Duplicate kernel registration")
     discovered = {p.parent.name for p in ROOT.glob("*/verify-artifact.py")}
+    require(not discovered, "Legacy frozen artifact verify-artifact.py scripts are forbidden")
+    require(not set(ROOT.rglob("*.ptx")), "Checked-in PTX artifacts are forbidden under kernels/")
+    require(
+        not set(ROOT.rglob("*.cubin")), "Checked-in cubin artifacts are forbidden under kernels/"
+    )
+    require(
+        not set(ROOT.rglob("*.fatbin")), "Checked-in fatbin artifacts are forbidden under kernels/"
+    )
+    require(not set(ROOT.rglob("*.so")), "Checked-in .so artifacts are forbidden under kernels/")
     require(set(names) == discovered, "Kernel catalog and artifact directories differ")
-    registered = set()
-    for entry in entries:
-        require(entry["builder"] == "nvcc", "Unknown kernel builder")
-        directory = ROOT / entry["name"]
-        registered.add(directory / entry["ptx"])
-    require(set(ROOT.rglob("*.ptx")) <= registered, "Unregistered embedded PTX")
     for entry in data["sidecar"]["kernels"]:
         require((REPO / entry["source"]).is_file(), f"Missing sidecar source: {entry['name']}")
     return data

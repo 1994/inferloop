@@ -523,11 +523,7 @@ def _run_ptxas(args: argparse.Namespace) -> int:
     sources = list(args.sources)
     if not sources:
         kernels_root = REPO_ROOT / "crates/backend/cuda-kernels/kernels"
-        sources = sorted(
-            str(p)
-            for p in kernels_root.glob("*/*.cu")
-            if p.parent.name != "image-preprocess-portable"
-        )
+        sources = sorted(str(p) for p in kernels_root.glob("*/*.cu"))
     shared_inc = REPO_ROOT / "crates/backend/kernel-api/include"
     flashinfer_inc = REPO_ROOT / "crates/backend/cuda-kernels/third_party/flashinfer/include"
     for source in sources:

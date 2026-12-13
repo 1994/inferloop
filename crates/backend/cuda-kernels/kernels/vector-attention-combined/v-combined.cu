@@ -160,7 +160,7 @@ __device__ __forceinline__ void g_quad(
     for(int q=0;q<4;++q) out[q]=add_pair(t[q],u[q]);
 }
 
-extern "C" __global__ __launch_bounds__(384,2) void attention_fp8_256_vec_k_combined(
+extern "C" __global__ __launch_bounds__(384,1) void attention_fp8_256_vec_k_combined(
     const float* __restrict__ query,
     const unsigned char* __restrict__ keys,
     const unsigned char* __restrict__ values,

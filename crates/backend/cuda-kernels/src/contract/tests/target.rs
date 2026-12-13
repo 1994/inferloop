@@ -45,10 +45,7 @@ fn parses_driver_names_and_rejects_anything_else() {
 
 #[test]
 fn image_program_selection_uses_compute_capability_and_driver() -> Result<()> {
-    assert_eq!(
-        Arch::Sm70.image_kernel(13_040)?,
-        Some(ImageKernel::Portable)
-    );
+    assert_eq!(Arch::Sm70.image_kernel(13_040)?, None);
     for sm in [
         "sm_75", "sm_80", "sm_89", "sm_90", "sm_100", "sm_120", "sm_130",
     ] {
