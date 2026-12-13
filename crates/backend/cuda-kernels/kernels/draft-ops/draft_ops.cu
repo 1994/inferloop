@@ -320,13 +320,8 @@ __device__ __forceinline__ void draft_fp8_mma_impl(
     const int m_base = static_cast<int>(blockIdx.y) * BM;
     const int n_base = static_cast<int>(blockIdx.x) * BN;
 
-    float total[OUT_PER_THREAD];
-#pragma unroll
-    for (int iter = 0; iter < OUT_PER_THREAD; ++iter) {
-        total[iter] = 0.0f;
-    }
-
     const int blocks = scale_columns > 0 ? scale_columns : 1;
+#pragma unroll 1
     for (int blk = 0; blk < blocks; ++blk) {
         const int b_start = scale_columns > 0 ? (blk * block_cols) : k_first;
         const int b_end = scale_columns > 0 ? min(columns, b_start + block_cols) : k_last;
@@ -377,7 +372,7 @@ __device__ __forceinline__ void draft_fp8_mma_impl(
         }
         __syncthreads();
 
-#pragma unroll
+#pragma unroll 1
         for (int iter = 0; iter < OUT_PER_THREAD; ++iter) {
             const int idx = tid + iter * THREADS;
             const int r = idx / BN;
@@ -386,27 +381,15 @@ __device__ __forceinline__ void draft_fp8_mma_impl(
             const int gn = n_base + c;
             if (gm < rows && gn < outputs) {
                 const float val = smem.sout[r][c];
+                const int64_t dst_idx = static_cast<int64_t>(gm) * outputs + gn;
                 if (!apply_scales) {
-                    out[static_cast<int64_t>(gm) * outputs + gn] = val;
+                    out[dst_idx] = val;
                 } else if (scale_columns > 0) {
-                    total[iter] += val * scales[static_cast<int64_t>(gn) * scale_columns + blk];
+                    const float scaled = val * scales[static_cast<int64_t>(gn) * scale_columns + blk];
+                    out[dst_idx] = (blk == 0) ? scaled : (out[dst_idx] + scaled);
                 } else {
-                    out[static_cast<int64_t>(gm) * outputs + gn] = val * scales[gn];
+                    out[dst_idx] = val * scales[gn];
                 }
-            }
-        }
-    }
-
-    if (apply_scales && scale_columns > 0) {
-#pragma unroll
-        for (int iter = 0; iter < OUT_PER_THREAD; ++iter) {
-            const int idx = tid + iter * THREADS;
-            const int r = idx / BN;
-            const int c = idx % BN;
-            const int gm = m_base + r;
-            const int gn = n_base + c;
-            if (gm < rows && gn < outputs) {
-                out[static_cast<int64_t>(gm) * outputs + gn] = total[iter];
             }
         }
     }
@@ -474,7 +457,7 @@ __device__ __forceinline__ float block_sum(float val, float* shared) {
 
 extern "C" {
 
-__global__ void __launch_bounds__(128) draft_gemm_bf16(
+__global__ void __launch_bounds__(128, 4) draft_gemm_bf16(
     float* __restrict__ out,
     const float* __restrict__ input,
     const uint16_t* __restrict__ weight_bf16,
@@ -494,7 +477,7 @@ __global__ void __launch_bounds__(256) draft_gemm_bf16_m64(
     draft_bf16_mma_impl<64, 128, 2, 4, 256>(out, input, weight_bf16, rows, outputs, columns);
 }
 
-__global__ void __launch_bounds__(128) draft_gemm_fp8(
+__global__ void __launch_bounds__(128, 4) draft_gemm_fp8(
     float* __restrict__ out,
     const float* __restrict__ input,
     const uint8_t* __restrict__ weight_fp8,
@@ -518,7 +501,7 @@ __global__ void __launch_bounds__(256) draft_gemm_fp8_m64(
         out, input, weight_fp8, scales, rows, outputs, columns, 0, columns, 0, columns, true);
 }
 
-__global__ void __launch_bounds__(128) draft_gemm_fp8_block(
+__global__ void __launch_bounds__(128, 4) draft_gemm_fp8_block(
     float* __restrict__ out,
     const float* __restrict__ input,
     const uint8_t* __restrict__ weight_fp8,
@@ -568,7 +551,7 @@ __global__ void __launch_bounds__(256) draft_gemm_fp8_block_m64(
         true);
 }
 
-__global__ void __launch_bounds__(128) draft_fp8_split(
+__global__ void __launch_bounds__(128, 4) draft_fp8_split(
     float* __restrict__ partials,
     const float* __restrict__ input,
     const uint8_t* __restrict__ weight_fp8,
