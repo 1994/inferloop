@@ -806,7 +806,10 @@ __global__ void rec_chunk_prepare(
             const int lane = row_beg + r;
             const bool active = (lane < count) && (base + lane + offset >= 0);
             const float bt = active ? betas[static_cast<int64_t>(lane) * vh + head] : 0.0f;
-            const float step = active ? logf(decays[static_cast<int64_t>(lane) * vh + head]) : 0.0f;
+            const float dec = active ? decays[static_cast<int64_t>(lane) * vh + head] : 1.0f;
+            // Zero decay (large positive A_log / alpha) wipes state; clamp log decay so
+            // s_g[i] - s_g[j] and g_last - s_g[i] never produce -inf - (-inf) == NaN.
+            const float step = active ? ((dec > 1.0e-37f) ? fminf(logf(dec), 0.0f) : -100.0f) : 0.0f;
             g_acc += step;
             s_b[r] = bt;
             s_g[r] = g_acc;
