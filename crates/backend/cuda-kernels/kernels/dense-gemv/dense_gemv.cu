@@ -1273,7 +1273,7 @@ dense_mma_rows8(DENSE_GEMV_ROWS_PARAMETERS) {
                                               segments, weights, outs, rows);
 }
 
-extern "C" __global__ void __launch_bounds__(THREADS)
+extern "C" __global__ void __launch_bounds__(THREADS, 4)
 dense_mma_rows16(DENSE_GEMV_ROWS_PARAMETERS) {
     await_predecessor();
     const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
@@ -1321,7 +1321,7 @@ dense_mma_rows8_sk_lb(float* __restrict__ scratch, int* __restrict__ counters, i
                                                    rows);
 }
 
-extern "C" __global__ void __launch_bounds__(THREADS)
+extern "C" __global__ void __launch_bounds__(THREADS, 4)
 dense_mma_rows16_sk_lb(float* __restrict__ scratch, int* __restrict__ counters, int split_k,
                        int total_n, DENSE_GEMV_ROWS_PARAMETERS) {
     await_predecessor();
@@ -1431,7 +1431,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) dense_mma_hc_up_gate_rows8
                                                   streams);
 }
 
-extern "C" __global__ void __launch_bounds__(THREADS) dense_mma_hc_up_gate_rows16(
+extern "C" __global__ void __launch_bounds__(THREADS, 4) dense_mma_hc_up_gate_rows16(
     float* __restrict__ out, const float* __restrict__ lo, const __nv_bfloat16* __restrict__ weight,
     const float* __restrict__ xn, int batch_rows, int hidden, int columns, int streams) {
     await_predecessor();
