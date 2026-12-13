@@ -6,7 +6,7 @@
 use cuda_core::{CudaFunction as Function, launch_kernel, launch_kernel_pdl};
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::buffer::{Buffer, Owner};
-use infer_cuda_kernels::contract::recording::Foreign;
+use infer_cuda_kernels::contract::recording::{Foreign, Recording};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
@@ -193,6 +193,168 @@ impl KernelLaunch {
 impl Foreign for KernelLaunch {
     fn enqueue(self, stream: *mut c_void) -> Result<()> {
         self.enqueue_on(stream)
+    }
+}
+
+/// Safe kernel launch specification recorded through [`Recording`] or [`super::Operation`].
+///
+/// The type keeps caller code above `tile/runtime` free of `unsafe` launch boilerplate while
+/// holding the kernel [`Function`] and explicit owner list alive for the capture/operation.
+pub struct LaunchSpec {
+    function: Arc<Function>,
+    expected_stream: Option<usize>,
+    grid: (u32, u32, u32),
+    threads: (u32, u32, u32),
+    shared_mem_bytes: u32,
+    arguments: Vec<Argument>,
+    struct_arg: Option<Vec<u8>>,
+    dependent: bool,
+}
+
+impl LaunchSpec {
+    /// Construct a 3D launch specification over validated [`Argument`] operands.
+    #[must_use]
+    pub const fn new(
+        function: Arc<Function>,
+        grid: (u32, u32, u32),
+        threads: (u32, u32, u32),
+        arguments: Vec<Argument>,
+    ) -> Self {
+        Self {
+            function,
+            expected_stream: None,
+            grid,
+            threads,
+            shared_mem_bytes: 0,
+            arguments,
+            struct_arg: None,
+            dependent: false,
+        }
+    }
+
+    /// Construct a 1D launch specification over validated [`Argument`] operands.
+    #[must_use]
+    pub const fn grid_1d(
+        function: Arc<Function>,
+        grid: u32,
+        threads: u32,
+        arguments: Vec<Argument>,
+    ) -> Self {
+        Self::new(function, (grid, 1, 1), (threads, 1, 1), arguments)
+    }
+
+    /// Require enqueueing on the exact stream identifier recorded by the caller.
+    #[must_use]
+    pub const fn pinned_to_stream(mut self, stream: usize) -> Self {
+        self.expected_stream = Some(stream);
+        self
+    }
+
+    /// Request `bytes` of dynamic shared memory for this launch.
+    #[must_use]
+    pub const fn with_shared_mem(mut self, bytes: u32) -> Self {
+        self.shared_mem_bytes = bytes;
+        self
+    }
+
+    /// Append a by-value struct parameter blob to the kernel argument list.
+    #[must_use]
+    pub fn with_struct_argument(mut self, bytes: Vec<u8>) -> Self {
+        self.struct_arg = Some(bytes);
+        self
+    }
+
+    /// Enable programmatic dependent launch serialization on `SM_90+` when `dependent` is true.
+    #[must_use]
+    pub const fn with_dependent(mut self, dependent: bool) -> Self {
+        self.dependent = dependent;
+        self
+    }
+
+    /// Module/function owner that captures and operations must retain for this launch.
+    #[must_use]
+    pub fn owner(&self) -> Owner {
+        Arc::clone(&self.function) as Owner
+    }
+
+    /// Enqueue this launch directly on `stream`.
+    ///
+    /// # Errors
+    /// Rejects a mismatched pinned stream or returns the driver's refusal.
+    #[expect(
+        unsafe_code,
+        reason = "Centralizes KernelLaunch construction at the audited runtime launch boundary"
+    )]
+    pub fn enqueue_on_stream(self, stream: *mut c_void) -> Result<()> {
+        let expected_stream = self.expected_stream.unwrap_or(stream as usize);
+        // SAFETY: callers validate buffer operands and parameter layouts through contract types
+        // and retain all operand owners across recording replay or async operation completion.
+        let mut launch =
+            unsafe { KernelLaunch::new(self.function, expected_stream, 1, 1, self.arguments) }
+                .with_grid_3d(self.grid)
+                .with_threads_3d(self.threads)
+                .with_shared_mem(self.shared_mem_bytes);
+        if let Some(bytes) = self.struct_arg {
+            // SAFETY: struct parameter bytes match the kernel ABI's by-value parameter size/layout.
+            launch = unsafe { launch.with_struct_argument(&bytes) };
+        }
+        let launch = if self.dependent {
+            // SAFETY: caller sets `dependent` only when preceded by SM90+ PDL predecessor sync.
+            unsafe { launch.dependent() }
+        } else {
+            launch
+        };
+        launch.enqueue_on(stream)
+    }
+
+    /// Enqueue this launch directly on `stream` identified by its integer handle.
+    ///
+    /// # Errors
+    /// Returns driver launch failures.
+    pub fn enqueue_on_stream_id(self, stream: usize) -> Result<()> {
+        self.enqueue_on_stream(stream as *mut c_void)
+    }
+
+    /// Record this launch into `recording`, retaining `owners` plus the launch function owner.
+    ///
+    /// # Errors
+    /// Returns recording or driver failures.
+    pub fn record(self, recording: &Recording<'_>, mut owners: Vec<Owner>) -> Result<()> {
+        owners.push(self.owner());
+        recording.foreign(self, owners)
+    }
+
+    /// Record a sequence of launches as a single [`Foreign`] graph node, retaining `owners` plus
+    /// every launch function owner.
+    ///
+    /// # Errors
+    /// Returns recording or driver failures.
+    pub fn record_sequence(
+        launches: Vec<Self>,
+        recording: &Recording<'_>,
+        mut owners: Vec<Owner>,
+    ) -> Result<()> {
+        for launch in &launches {
+            owners.push(launch.owner());
+        }
+        recording.foreign(LaunchSequence(launches), owners)
+    }
+}
+
+impl Foreign for LaunchSpec {
+    fn enqueue(self, stream: *mut c_void) -> Result<()> {
+        self.enqueue_on_stream(stream)
+    }
+}
+
+struct LaunchSequence(Vec<LaunchSpec>);
+
+impl Foreign for LaunchSequence {
+    fn enqueue(self, stream: *mut c_void) -> Result<()> {
+        for launch in self.0 {
+            launch.enqueue_on_stream(stream)?;
+        }
+        Ok(())
     }
 }
 

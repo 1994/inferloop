@@ -626,6 +626,137 @@ fn fatbin_dense_experts_match_reference() {
     }
 }
 
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_fp8_experts_match_reference() {
+    const EXPERTS: usize = 4;
+    const ACTIVE: usize = 2;
+    const ROWS: usize = 48;
+    const INPUT: usize = 256;
+    const BLOCK_COLS: usize = 128;
+    const MAJOR_PAIRS: usize = 64;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let moe = &kernels(0).moe;
+    let codes: Vec<f8e4m3fn> = (0..EXPERTS * ROWS * INPUT)
+        .map(|i| f8e4m3fn::from_bits(0x30 + u8::try_from(i % 13).expect("small mod")))
+        .collect();
+    let ch_scales: Vec<f32> = (0..EXPERTS * ROWS)
+        .map(|i| idx_f32(i % 19).mul_add(0.05, 0.25))
+        .collect();
+    let blk_scales: Vec<f32> = (0..EXPERTS * ROWS * (INPUT / BLOCK_COLS))
+        .map(|i| idx_f32(i % 23).mul_add(0.04, 0.2))
+        .collect();
+    let d_codes = device.upload(codes.clone()).expect("fp8 codes");
+    let d_ch_scales = device.upload(ch_scales.clone()).expect("channel scales");
+    let d_blk_scales = device.upload(blk_scales.clone()).expect("block scales");
+
+    for tokens in [3usize, 40] {
+        for routed_input in [false, true] {
+            let x_rows = tokens * if routed_input { ACTIVE } else { 1 };
+            let x: Vec<f32> = (0..x_rows * INPUT)
+                .map(|i| idx_f32(i % 97).mul_add(0.013, -0.6))
+                .collect();
+            let routes: Vec<f32> = (0..tokens)
+                .flat_map(|tok| {
+                    [
+                        idx_f32((tok + 1) % EXPERTS),
+                        idx_f32((tok + 3) % EXPERTS),
+                        1.0,
+                        1.0,
+                    ]
+                })
+                .collect();
+            let d_x = device.upload(x.clone()).expect("x");
+            let d_routes = device.upload(routes).expect("routes");
+            let d_out = device
+                .zeros::<f32>(tokens * ACTIVE * ROWS)
+                .expect("expert output");
+            let plan = ExpertPlan {
+                experts: EXPERTS,
+                active: ACTIVE,
+                rows: ROWS,
+                input: INPUT,
+                routed_input,
+            };
+            let major = tokens * ACTIVE >= MAJOR_PAIRS;
+            for is_block in [false, true] {
+                let weight = if is_block {
+                    ExpertWeight::Fp8Block {
+                        weight: d_codes.operand(),
+                        scales: d_blk_scales.buffer(),
+                        block_columns: BLOCK_COLS,
+                        quantized_inputs: false,
+                    }
+                } else {
+                    ExpertWeight::Fp8Channel {
+                        weight: d_codes.operand(),
+                        scales: d_ch_scales.buffer(),
+                        quantized_inputs: false,
+                    }
+                };
+                run_graph(&device, |rec| {
+                    moe.experts(
+                        rec,
+                        &plan,
+                        d_out.buffer(),
+                        d_x.buffer(),
+                        d_routes.buffer(),
+                        weight,
+                    )
+                })
+                .expect("fp8 expert projection");
+                let actual = device.read(&d_out).expect("read fp8 expert output");
+                let mut expected = Vec::with_capacity(actual.len());
+                for token in 0..tokens {
+                    for slot in 0..ACTIVE {
+                        let expert = (token + if slot == 0 { 1 } else { 3 }) % EXPERTS;
+                        let x_row = if routed_input {
+                            token * ACTIVE + slot
+                        } else {
+                            token
+                        };
+                        for row in 0..ROWS {
+                            let mut sum = 0.0f32;
+                            for col in 0..INPUT {
+                                let x_val = if major {
+                                    bf16::from_f32(x[x_row * INPUT + col]).to_f32()
+                                } else {
+                                    x[x_row * INPUT + col]
+                                };
+                                let raw_w = fp8_e4m3_to_f32(
+                                    codes[(expert * ROWS + row) * INPUT + col].to_bits(),
+                                );
+                                let scale = if is_block {
+                                    blk_scales[(expert * ROWS + row) * (INPUT / BLOCK_COLS)
+                                        + col / BLOCK_COLS]
+                                } else {
+                                    ch_scales[expert * ROWS + row]
+                                };
+                                let w_val = if major {
+                                    bf16::from_f32(raw_w * scale).to_f32()
+                                } else {
+                                    raw_w * scale
+                                };
+                                sum = w_val.mul_add(x_val, sum);
+                            }
+                            expected.push(sum);
+                        }
+                    }
+                }
+                let peak = expected.iter().fold(1.0f32, |peak, v| peak.max(v.abs()));
+                for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
+                    let diff = (got - want).abs();
+                    assert!(
+                        diff <= 1e-2 * peak,
+                        "fp8 expert output {index} (block={is_block}, tok={tokens}, routed={routed_input}, major={major}): {got} vs {want} (diff {diff})"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn verify_draft_part1(device: &Device) {
     const ROWS: usize = 4;
     const COLS: usize = 16;

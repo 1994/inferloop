@@ -107,6 +107,23 @@ class PrecisionProbeGeneratorTest(unittest.TestCase):
             )
             self.assertEqual(hdr["model.layers.0.mlp.gate.weight"]["dtype"], "BF16")
 
+    def test_gdn_moe_preset_and_nested_source_vocab(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "tokenizer.json").write_text("{}")
+            (src / "config.json").write_text(json.dumps({"text_config": {"vocab_size": 2048}}))
+            geom = module.PRESETS["qwen35-gdn-moe"]
+            out = module.write_probe_checkpoint(root / "gdn_moe", src, geom, "fp8-block")
+            cfg = json.loads((out / "config.json").read_text())
+            self.assertEqual(cfg["vocab_size"], 2048)
+            self.assertEqual(cfg["layer_types"], ["linear_attention", "full_attention"])
+            hdr, _ = _read_safetensors_header(out / "model.safetensors")
+            self.assertIn("model.layers.0.linear_attn.A_log", hdr)
+            self.assertEqual(hdr["model.layers.0.linear_attn.in_proj_a.weight"]["dtype"], "BF16")
+            self.assertIn("model.layers.1.self_attn.q_proj.weight_scale_inv", hdr)
+
 
 class PtxasParserTest(unittest.TestCase):
     def test_parses_clean_and_spilling_kernels(self):
@@ -150,6 +167,29 @@ ptxas info    : Used 128 registers, 128 bytes lmem, 49152 bytes smem
                     "--",
                     "-O3",
                     "--fmad=false",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+    def test_check_ptxas_injects_flashinfer_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_nvcc = Path(tmp) / "fake_nvcc_fi.py"
+            fake_nvcc.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "assert '-std=c++17' in sys.argv and '--use_fast_math' in sys.argv\n"
+                "sys.stderr.write(\"ptxas info : Compiling entry function 'fi' for 'sm_90'\\n\")\n"
+                "sys.stderr.write('ptxas info : Used 64 registers, 0 bytes smem\\n')\n"
+            )
+            fake_nvcc.chmod(0o755)
+            rc = module.main(
+                [
+                    "check-ptxas",
+                    "flashinfer_prefill.cu",
+                    "--nvcc",
+                    str(fake_nvcc),
+                    "--arch",
+                    "sm_90",
                 ]
             )
             self.assertEqual(rc, 0)

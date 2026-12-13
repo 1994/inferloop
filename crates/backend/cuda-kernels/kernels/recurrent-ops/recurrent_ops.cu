@@ -924,7 +924,9 @@ __global__ void rec_chunk_scan(
         const int c_len = min(chunk, lanes - row_beg);
         for (int i = 0; i < c_len; ++i) {
             const int lane = row_beg + i;
-            s_g[i] = cumulative[static_cast<int64_t>(head) * lanes + lane];
+            if (tid == 0) {
+                s_g[i] = cumulative[static_cast<int64_t>(head) * lanes + lane];
+            }
             const int64_t w_off = (static_cast<int64_t>(head) * lanes + lane) * dim;
             float pred = 0.0f;
             for (int kc = 0; kc < k_chunks; ++kc) {
@@ -934,9 +936,12 @@ __global__ void rec_chunk_scan(
                 }
             }
             pred = warp_sum(pred);
-            const float u_val = bf16_load(u, w_off + v_col);
-            s_upd[i] = u_val - pred;
+            if (tid == 0) {
+                const float u_val = bf16_load(u, w_off + v_col);
+                s_upd[i] = u_val - pred;
+            }
         }
+        __syncwarp();
         const float g_last = s_g[c_len - 1];
         if (tid == 0) {
             for (int i = 0; i < c_len; ++i) {

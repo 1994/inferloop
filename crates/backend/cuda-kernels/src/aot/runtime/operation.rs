@@ -7,7 +7,7 @@
     unsafe_code,
     reason = "Pinned uploads whose source the operation retains until the stream has passed them"
 )]
-use super::launch::KernelLaunch;
+use super::launch::{KernelLaunch, LaunchSpec};
 use super::{Allocation, DType, Device, DeviceCopy, PinnedHostBuffer};
 use infer_core::{Error, Result};
 use std::any::Any;
@@ -54,6 +54,14 @@ impl Operation<'_> {
     pub fn launch(&self, launch: KernelLaunch) -> Result<()> {
         self.retain(launch.owner())?;
         launch.enqueue_on(self.stream())
+    }
+
+    /// Enqueue `spec`, keeping its module loaded until the device has run it.
+    /// # Errors
+    /// Rejects a launch made for another stream, or returns the driver's refusal.
+    pub fn launch_spec(&self, spec: LaunchSpec) -> Result<()> {
+        self.retain(spec.owner())?;
+        spec.enqueue_on_stream(self.stream())
     }
 
     /// Copy the first `len` values of pinned `source` into `destination`, which stays alive until

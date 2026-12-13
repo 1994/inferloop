@@ -1947,15 +1947,18 @@ pub(super) fn dispatch32(node: &TensorNode, weights: &ProgramWeights) -> Dispatc
         TensorOp::DepthMix { .. } => !node.inputs[1..]
             .iter()
             .any(|id| weights.constants.contains_key(id)),
-        // Packed banks and dense BF16 project every routed row in one launch; FP8 banks keep
-        // their row path.
+        // Packed banks, dense BF16, and FP8 banks project every routed row in one launch.
         TensorOp::ExpertLinear { .. } => {
             !constant(0)
                 && weights
                     .expert_banks
                     .get(&node.inputs[2])
                     .is_some_and(|bank| match &bank.projection {
-                        moe::ExpertStorage::Projection(ProjectionWeight::Dense(_)) => true,
+                        moe::ExpertStorage::Projection(
+                            ProjectionWeight::Dense(_)
+                            | ProjectionWeight::Fp8(..)
+                            | ProjectionWeight::Fp8Block(..),
+                        ) => true,
                         moe::ExpertStorage::Projection(_) => false,
                         _ => true,
                     })

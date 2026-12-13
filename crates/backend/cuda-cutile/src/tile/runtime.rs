@@ -53,7 +53,7 @@ pub use handles::{
     image_preprocess_image, shared_attention_image, simt_attention_image, vector_attention_image,
 };
 pub use info::{Attribute, driver_version};
-pub use launch::{Argument, KernelLaunch};
+pub use launch::{Argument, KernelLaunch, LaunchSpec};
 pub use operation::{Operation, Pending};
 pub use readback::{Copies, Flight, Pinned, Readback};
 pub use staging::Staging;

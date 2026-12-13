@@ -5,7 +5,7 @@ use super::{
     source::Source,
 };
 use crate::kernel_source::runtime::Function;
-use crate::kernel_source::runtime::{Allocation, Argument, KernelLaunch, Operation};
+use crate::kernel_source::runtime::{Allocation, Argument, LaunchSpec, Operation};
 use infer_core::Result;
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ impl Direct {
     /// Turn the source pixels straight into padded patches.
     #[expect(
         unsafe_code,
-        reason = "The private allocations are fully written before their first read, and the launch follows the checked PTX ABI"
+        reason = "The private allocations are fully written before their first read"
     )]
     pub fn enqueue(self, operation: &Operation<'_>) -> Result<Allocation<f32>> {
         // SAFETY: the source copy or decode initializes the input before the kernel reads it.
@@ -49,20 +49,16 @@ impl Direct {
             .map(Argument::I32),
         );
         arguments.extend([Argument::F32(NORMALIZATION); NORMALIZATION_FIELDS]);
-        // SAFETY: both pointers address allocations the operation retains until the stream passes
-        // the launch, and the arguments follow the kernel's parameters in order and type.
-        let launch = unsafe {
-            KernelLaunch::new(
-                Arc::clone(&self.kernel),
-                self.stream,
-                blocks(self.geometry.output_elements / TEMPORAL)?,
-                THREADS,
-                arguments,
-            )
-        };
+        let launch = LaunchSpec::grid_1d(
+            Arc::clone(&self.kernel),
+            blocks(self.geometry.output_elements / TEMPORAL)?,
+            THREADS,
+            arguments,
+        )
+        .pinned_to_stream(self.stream);
         self.source.retain(operation)?;
         self.source.enqueue(operation, &input)?;
-        operation.launch(launch)?;
+        operation.launch_spec(launch)?;
         Ok(output)
     }
 }

@@ -16,6 +16,7 @@ use std::sync::{Arc, OnceLock};
 const ATTENTION_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention-ops.fatbin"));
 const THREADS: u32 = 256;
 const WARP_THREADS: u32 = 32;
+const MAX_CTA_WARPS: usize = 8;
 const POOLED_BLOCK_SIZE: usize = 32;
 const META_STRIDE: usize = 4;
 const MAX_DIM: usize = 512;
@@ -202,13 +203,19 @@ impl FatbinAttention {
         recording.retain(buffers.metadata);
         recording.retain(buffers.table);
 
+        let group = heads / kv_heads;
+        let (grid_y, threads) = if group <= MAX_CTA_WARPS {
+            (u32_of(kv_heads)?, u32_of(group)? * WARP_THREADS)
+        } else {
+            (u32_of(heads)?, WARP_THREADS)
+        };
         let entries = attention_entries(self.ordinal)?;
         let function = entries.function("attn_decode_paged")?;
         record_3d(
             recording,
             function,
-            (u32_of(lanes)?, u32_of(heads)?, 1),
-            WARP_THREADS,
+            (u32_of(lanes)?, grid_y, 1),
+            threads,
             false,
             vec![
                 Argument::buffer(buffers.output),
@@ -291,13 +298,31 @@ impl FatbinAttention {
         recording.retain(buffers.metadata);
         recording.retain(buffers.table);
 
+        let group = heads / kv_heads;
+        let (grid_x, threads) = if group <= MAX_CTA_WARPS {
+            let max_lanes = MAX_CTA_WARPS / group;
+            let lanes_per_cta = if !per_lane && table_group > 1 {
+                (1..=max_lanes)
+                    .rev()
+                    .find(|&count| table_group.is_multiple_of(count))
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+            (
+                u32_of((lanes / lanes_per_cta) * kv_heads)?,
+                u32_of(lanes_per_cta * group)? * WARP_THREADS,
+            )
+        } else {
+            (u32_of(lanes * heads)?, WARP_THREADS)
+        };
         let entries = attention_entries(self.ordinal)?;
         let partial_fn = entries.function("attn_split_partial")?;
         record_3d(
             recording,
             partial_fn,
-            (u32_of(lanes * heads)?, u32_of(parts)?, 1),
-            WARP_THREADS,
+            (grid_x, u32_of(parts)?, 1),
+            threads,
             false,
             vec![
                 Argument::buffer(partials.numerator),
@@ -807,13 +832,22 @@ impl Attention for FatbinAttention {
         recording.retain(buffers.values);
         recording.retain(buffers.control);
 
+        let group = plan.heads / plan.kv_heads;
+        let (grid_x, threads) = if group <= MAX_CTA_WARPS {
+            (
+                u32_of(plan.batch * plan.kv_heads)?,
+                u32_of(group)? * WARP_THREADS,
+            )
+        } else {
+            (u32_of(lanes * plan.heads)?, WARP_THREADS)
+        };
         let entries = attention_entries(self.ordinal)?;
         let partial_fn = entries.function("attn_pooled_partial")?;
         record_3d(
             recording,
             partial_fn,
-            (u32_of(lanes * plan.heads)?, u32_of(plan.parts)?, 1),
-            WARP_THREADS,
+            (grid_x, u32_of(plan.parts)?, 1),
+            threads,
             false,
             vec![
                 Argument::buffer(buffers.partials.numerator),

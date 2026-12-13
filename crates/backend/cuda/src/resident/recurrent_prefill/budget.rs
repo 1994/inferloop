@@ -13,9 +13,7 @@ pub(super) const fn opted_in(weights: &ProgramWeights) -> bool {
     weights.chunked_recurrent
 }
 pub fn enabled(weights: &ProgramWeights, opted_in: bool) -> bool {
-    // MoE retains scalar execution after its chunk kernel failed sanitizer parity.
-    weights.expert_banks.is_empty()
-        && (opted_in || (weights.input_scales.is_empty() && weights.fp8_inputs.is_empty()))
+    opted_in || (weights.input_scales.is_empty() && weights.fp8_inputs.is_empty())
 }
 /// Only this exact F32 lowering is automatic for quantized recurrent projections.
 /// Other geometries retain their existing scalar or explicit diagnostic policy.
@@ -30,8 +28,7 @@ pub fn ordered(node: &TensorNode, weights: &ProgramWeights, lanes: usize) -> boo
     else {
         return false;
     };
-    weights.expert_banks.is_empty()
-        && super::ORDERED_WIDTHS.contains(&lanes)
+    super::ORDERED_WIDTHS.contains(&lanes)
         && key_dim == super::ORDERED_DIM
         && value_dim == key_dim
         && key_heads > 0

@@ -200,6 +200,64 @@ __device__ __forceinline__ float e4m3(uint8_t bits) {
     return static_cast<float>(value);
 }
 
+__device__ __forceinline__ float quantize_e4m3_f32(float val, float inv_scale) {
+    const float clamped = fminf(fmaxf(val * inv_scale, -448.0f), 448.0f);
+    const __nv_fp8_e4m3 enc(clamped);
+    return static_cast<float>(enc);
+}
+
+__device__ __forceinline__ float fp8_block_input_scale(
+    const float* x_ptr, int start, int end, int lane) {
+    float local_max = 0.0f;
+    for (int col = start + lane; col < end; col += WARP) {
+        local_max = fmaxf(local_max, fabsf(x_ptr[col]));
+    }
+#pragma unroll
+    for (int offset = WARP / 2; offset > 0; offset >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, offset));
+    }
+    return fmaxf(local_max / 448.0f, 1.0e-12f);
+}
+
+__device__ __forceinline__ float fp8_dot_range(
+    const uint8_t* w_ptr, const float* x_ptr, int start, int end, int lane,
+    float inv_input_scale, int quantized_inputs) {
+    float acc = 0.0f;
+    const int len = end - start;
+    if (((start | len) & 15) == 0) {
+        const uint4* w_vec = reinterpret_cast<const uint4*>(w_ptr + start);
+        const float4* x_vec = reinterpret_cast<const float4*>(x_ptr + start);
+        const int steps = len / 16;
+        for (int step = lane; step < steps; step += WARP) {
+            const uint4 wraw = __ldcs(w_vec + step);
+            const uint32_t words[4] = {wraw.x, wraw.y, wraw.z, wraw.w};
+#pragma unroll
+            for (int word_idx = 0; word_idx < 4; ++word_idx) {
+                const float4 xv = __ldg(x_vec + step * 4 + word_idx);
+                const float xs[4] = {xv.x, xv.y, xv.z, xv.w};
+                const uint32_t word = words[word_idx];
+#pragma unroll
+                for (int byte_idx = 0; byte_idx < 4; ++byte_idx) {
+                    const float a = quantized_inputs != 0
+                                        ? quantize_e4m3_f32(xs[byte_idx], inv_input_scale)
+                                        : xs[byte_idx];
+                    const uint8_t code =
+                        static_cast<uint8_t>((word >> (8 * byte_idx)) & 0xffu);
+                    acc = fmaf(e4m3(code), a, acc);
+                }
+            }
+        }
+        return acc;
+    }
+    for (int col = start + lane; col < end; col += WARP) {
+        const float a = quantized_inputs != 0
+                            ? quantize_e4m3_f32(x_ptr[col], inv_input_scale)
+                            : x_ptr[col];
+        acc = fmaf(e4m3(w_ptr[col]), a, acc);
+    }
+    return acc;
+}
+
 // The output this warp computes, its expert, and its input row; false past the last output.
 struct Output {
     int64_t index;
@@ -868,6 +926,10 @@ struct Mxfp8Raw {
     uint4 values;
     uint8_t scale;
 };
+struct Fp8Raw {
+    uint4 values;
+    float scale;
+};
 struct Q8Raw {
     unsigned short scale;
     int8_t values[PIECE];
@@ -1364,6 +1426,107 @@ __global__ void expert_major_mxfp8(
 #pragma unroll
         for (int i = 0; i < PIECE; ++i) {
             w[i] = e4m3(static_cast<uint8_t>((words[i / 4] >> (8 * (i % 4))) & 0xffu)) * scale;
+        }
+    };
+    expert_major(out, x, routes, tokens, active, rows, input, routed, expert, first_row, 1.0f, fetch, decode);
+}
+
+__global__ void expert_fp8_channel(
+    float* out, const float* x, const float* routes, const uint8_t* weights, const float* scales,
+    int quantized_inputs, int tokens, int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    Output output;
+    if (!locate(x, routes, tokens, active, rows, input, routed, experts, &output)) {
+        return;
+    }
+    const int lane = threadIdx.x % WARP;
+    const float input_scale =
+        quantized_inputs != 0 ? fp8_block_input_scale(output.x, 0, input, lane) : 1.0f;
+    const float acc = warp_sum(fp8_dot_range(
+        weights + output.row_offset * input, output.x, 0, input, lane, 1.0f / input_scale,
+        quantized_inputs));
+    if (lane == 0) {
+        out[output.index] = acc * scales[output.row_offset] * input_scale;
+    }
+}
+
+__global__ void expert_major_fp8_channel(
+    float* out, const float* x, const float* routes, const uint8_t* weights, const float* scales,
+    int quantized_inputs, int tokens, int active, int rows, int input, int routed, int experts) {
+    (void)quantized_inputs;
+    await_predecessor();
+    const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+    const int expert = blockIdx.x / tiles;
+    const int first_row = (blockIdx.x % tiles) * TILE_ROWS;
+    if (expert >= experts) {
+        return;
+    }
+    auto fetch = [&](int64_t cell, int column) {
+        return Fp8Raw{
+            *reinterpret_cast<const uint4*>(weights + cell * input + column),
+            scales[cell]};
+    };
+    auto decode = [](const Fp8Raw& raw, float* w) {
+        const uint32_t words[4] = {raw.values.x, raw.values.y, raw.values.z, raw.values.w};
+#pragma unroll
+        for (int i = 0; i < PIECE; ++i) {
+            w[i] = e4m3(static_cast<uint8_t>((words[i / 4] >> (8 * (i % 4))) & 0xffu)) * raw.scale;
+        }
+    };
+    expert_major(out, x, routes, tokens, active, rows, input, routed, expert, first_row, 1.0f, fetch, decode);
+}
+
+__global__ void expert_fp8_block(
+    float* out, const float* x, const float* routes, const uint8_t* weights, const float* scales,
+    int block_cols, int quantized_inputs, int tokens, int active, int rows, int input, int routed,
+    int experts) {
+    await_predecessor();
+    Output output;
+    if (!locate(x, routes, tokens, active, rows, input, routed, experts, &output)) {
+        return;
+    }
+    const int lane = threadIdx.x % WARP;
+    const int blocks = input / block_cols;
+    const uint8_t* w_ptr = weights + output.row_offset * input;
+    const float* s_ptr = scales + output.row_offset * blocks;
+    float total = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+        const int start = b * block_cols;
+        const int end = start + block_cols;
+        const float input_scale =
+            quantized_inputs != 0 ? fp8_block_input_scale(output.x, start, end, lane) : 1.0f;
+        const float acc = warp_sum(fp8_dot_range(
+            w_ptr, output.x, start, end, lane, 1.0f / input_scale, quantized_inputs));
+        total += acc * s_ptr[b] * input_scale;
+    }
+    if (lane == 0) {
+        out[output.index] = total;
+    }
+}
+
+__global__ void expert_major_fp8_block(
+    float* out, const float* x, const float* routes, const uint8_t* weights, const float* scales,
+    int block_cols, int quantized_inputs, int tokens, int active, int rows, int input, int routed,
+    int experts) {
+    (void)quantized_inputs;
+    await_predecessor();
+    const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+    const int expert = blockIdx.x / tiles;
+    const int first_row = (blockIdx.x % tiles) * TILE_ROWS;
+    if (expert >= experts) {
+        return;
+    }
+    const int blocks = input / block_cols;
+    auto fetch = [&](int64_t cell, int column) {
+        return Fp8Raw{
+            *reinterpret_cast<const uint4*>(weights + cell * input + column),
+            scales[cell * blocks + column / block_cols]};
+    };
+    auto decode = [](const Fp8Raw& raw, float* w) {
+        const uint32_t words[4] = {raw.values.x, raw.values.y, raw.values.z, raw.values.w};
+#pragma unroll
+        for (int i = 0; i < PIECE; ++i) {
+            w[i] = e4m3(static_cast<uint8_t>((words[i / 4] >> (8 * (i % 4))) & 0xffu)) * raw.scale;
         }
     };
     expert_major(out, x, routes, tokens, active, rows, input, routed, expert, first_row, 1.0f, fetch, decode);

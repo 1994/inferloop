@@ -2,7 +2,7 @@
 use super::capture;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::runtime::{Argument, Function, KernelLaunch, simt_attention_image};
+use crate::kernel_source::runtime::{Argument, Function, LaunchSpec, simt_attention_image};
 use infer_core::Result;
 use infer_core::digest::lower_hex;
 use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Owner, Recording};
@@ -136,10 +136,6 @@ impl Support {
     /// Record the kernel over `buffers`; the graph keeps every owned buffer and the module alive.
     /// # Errors
     /// Rejects operands [`Self::accepts`] refuses, or returns a capture failure.
-    #[expect(
-        unsafe_code,
-        reason = "checked operand addresses are marshalled into the pinned Rust kernel; the graph keeps every owner"
-    )]
     pub fn record(
         &self,
         recording: &Recording<'_>,
@@ -157,32 +153,27 @@ impl Support {
         let [key_scale, value_scale] = buffers.cache.scales;
         let grid =
             u32::try_from((lanes * HEADS).div_ceil(self.rows_per_cta)).map_err(capture::error)?;
-        // SAFETY: these are `attention_fp8_256`'s parameters in order. `accepts` checked every
-        // extent the kernel reads; the resident allocator validates logical positions and every
-        // physical table entry, and the graph keeps the owned buffers alive.
-        let launch = unsafe {
-            KernelLaunch::new(
-                Arc::clone(&self.function),
-                self.stream,
-                grid,
-                self.threads,
-                vec![
-                    Argument::buffer(buffers.query),
-                    Argument::Address(keys),
-                    Argument::Address(values),
-                    Argument::buffer(buffers.metadata),
-                    Argument::buffer(buffers.table),
-                    Argument::buffer(buffers.output),
-                    Argument::U32(u32::try_from(capacity).map_err(capture::error)?),
-                    Argument::I32(window),
-                    Argument::F32(key_scale),
-                    Argument::F32(value_scale),
-                ],
-            )
-        };
-        let mut keep = owners(&buffers);
-        keep.push(launch.owner());
-        recording.foreign(launch, keep).map_err(capture::error)?;
+        let keep = owners(&buffers);
+        LaunchSpec::grid_1d(
+            Arc::clone(&self.function),
+            grid,
+            self.threads,
+            vec![
+                Argument::buffer(buffers.query),
+                Argument::Address(keys),
+                Argument::Address(values),
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::buffer(buffers.output),
+                Argument::U32(u32::try_from(capacity).map_err(capture::error)?),
+                Argument::I32(window),
+                Argument::F32(key_scale),
+                Argument::F32(value_scale),
+            ],
+        )
+        .pinned_to_stream(self.stream)
+        .record(recording, keep)
+        .map_err(capture::error)?;
         #[cfg(test)]
         CAPTURES.set(CAPTURES.get() + 1);
         Ok(())

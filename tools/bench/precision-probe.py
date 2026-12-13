@@ -82,6 +82,10 @@ class ProbeGeometry(NamedTuple):
     active_experts: int = 0
     moe_intermediate: int = 0
     vocab_size: int = 1024
+    gdn_key_heads: int = 0
+    gdn_value_heads: int = 0
+    gdn_head_dim: int = 128
+    gdn_conv_kernel: int = 4
 
 
 PRESETS = {
@@ -89,6 +93,24 @@ PRESETS = {
     "qwen3-dense-real": ProbeGeometry(2048, 16, 4, 128, 6144, 2, "qwen3", False),
     "qwen3-moe": ProbeGeometry(512, 4, 2, 128, 1536, 2, "qwen3_moe", False, 8, 2, 512),
     "qwen3-moe-real": ProbeGeometry(2048, 16, 4, 128, 6144, 2, "qwen3_moe", False, 32, 4, 512),
+    "qwen35-gdn-moe": ProbeGeometry(
+        512,
+        4,
+        2,
+        128,
+        1536,
+        2,
+        "qwen3_5_moe",
+        False,
+        8,
+        2,
+        512,
+        1024,
+        4,
+        8,
+        128,
+        4,
+    ),
 }
 
 
@@ -144,22 +166,72 @@ def _tensor_specs(
             [
                 (f"{prefix}input_layernorm.weight", [geom.hidden], float_dt),
                 (f"{prefix}post_attention_layernorm.weight", [geom.hidden], float_dt),
-                (f"{prefix}self_attn.q_norm.weight", [geom.head_dim], float_dt),
-                (f"{prefix}self_attn.k_norm.weight", [geom.head_dim], float_dt),
             ]
         )
-        attn_linears = [
-            ("self_attn.q_proj", [q_dim, geom.hidden]),
-            ("self_attn.k_proj", [kv_dim, geom.hidden]),
-            ("self_attn.v_proj", [kv_dim, geom.hidden]),
-            ("self_attn.o_proj", [geom.hidden, q_dim]),
-        ]
-        for proj, shape in attn_linears:
-            _append_linear(specs, f"{prefix}{proj}", shape, linear_dt, precision)
+        is_linear = geom.gdn_value_heads > 0 and (layer % 2 == 0)
+        if is_linear:
+            ksize = geom.gdn_key_heads * geom.gdn_head_dim
+            vsize = geom.gdn_value_heads * geom.gdn_head_dim
+            channels = 2 * ksize + vsize
+            specs.extend(
+                [
+                    (f"{prefix}linear_attn.A_log", [geom.gdn_value_heads], "F32"),
+                    (f"{prefix}linear_attn.dt_bias", [geom.gdn_value_heads], "F32"),
+                    (
+                        f"{prefix}linear_attn.conv1d.weight",
+                        [channels, 1, geom.gdn_conv_kernel],
+                        float_dt,
+                    ),
+                    (f"{prefix}linear_attn.norm.weight", [geom.gdn_head_dim], "F32"),
+                ]
+            )
+            _append_linear(
+                specs,
+                f"{prefix}linear_attn.in_proj_qkv",
+                [channels, geom.hidden],
+                linear_dt,
+                precision,
+            )
+            _append_linear(
+                specs, f"{prefix}linear_attn.in_proj_z", [vsize, geom.hidden], linear_dt, precision
+            )
+            _append_linear(
+                specs, f"{prefix}linear_attn.out_proj", [geom.hidden, vsize], linear_dt, precision
+            )
+            for proj in ("linear_attn.in_proj_a", "linear_attn.in_proj_b"):
+                if precision == "fp8-block" and (
+                    geom.gdn_value_heads % FP8_BLOCK != 0 or geom.hidden % FP8_BLOCK != 0
+                ):
+                    specs.append(
+                        (f"{prefix}{proj}.weight", [geom.gdn_value_heads, geom.hidden], float_dt)
+                    )
+                else:
+                    _append_linear(
+                        specs,
+                        f"{prefix}{proj}",
+                        [geom.gdn_value_heads, geom.hidden],
+                        linear_dt,
+                        precision,
+                    )
+        else:
+            specs.extend(
+                [
+                    (f"{prefix}self_attn.q_norm.weight", [geom.head_dim], float_dt),
+                    (f"{prefix}self_attn.k_norm.weight", [geom.head_dim], float_dt),
+                ]
+            )
+            attn_linears = [
+                ("self_attn.q_proj", [q_dim, geom.hidden]),
+                ("self_attn.k_proj", [kv_dim, geom.hidden]),
+                ("self_attn.v_proj", [kv_dim, geom.hidden]),
+                ("self_attn.o_proj", [geom.hidden, q_dim]),
+            ]
+            for proj, shape in attn_linears:
+                _append_linear(specs, f"{prefix}{proj}", shape, linear_dt, precision)
 
-        if fp8_kv:
-            specs.append((f"{prefix}self_attn.k_scale", [1], "F32"))
-            specs.append((f"{prefix}self_attn.v_scale", [1], "F32"))
+            if fp8_kv:
+                specs.append((f"{prefix}self_attn.k_scale", [1], "F32"))
+                specs.append((f"{prefix}self_attn.v_scale", [1], "F32"))
 
         if geom.num_experts > 0:
             specs.append((f"{prefix}mlp.gate.weight", [geom.num_experts, geom.hidden], float_dt))
@@ -293,7 +365,12 @@ def write_probe_checkpoint(
         if cfg_file.is_file():
             source_cfg = json.loads(cfg_file.read_text())
 
-    vocab_size = int(source_cfg.get("vocab_size", geom.vocab_size))
+    text_src = (
+        source_cfg.get("text_config")
+        if isinstance(source_cfg.get("text_config"), dict)
+        else source_cfg
+    )
+    vocab_size = int(text_src.get("vocab_size", geom.vocab_size))
     geom = geom._replace(vocab_size=vocab_size)
     torch_dtype = {
         "bf16": "bfloat16",
@@ -301,9 +378,13 @@ def write_probe_checkpoint(
         "f32": "float32",
     }.get(precision, "bfloat16")
 
-    cfg = {
+    arch_name = {
+        "qwen3_5_moe": "Qwen3_5MoeForCausalLM",
+        "qwen3_moe": "Qwen3MoeForCausalLM",
+    }.get(geom.family, "Qwen3ForCausalLM")
+    cfg: dict = {
         "model_type": geom.family,
-        "architectures": ["Qwen3MoeForCausalLM" if geom.num_experts > 0 else "Qwen3ForCausalLM"],
+        "architectures": [arch_name],
         "vocab_size": vocab_size,
         "hidden_size": geom.hidden,
         "num_attention_heads": geom.heads,
@@ -315,9 +396,24 @@ def write_probe_checkpoint(
         "max_position_embeddings": 4096,
         "tie_word_embeddings": geom.tied,
         "torch_dtype": torch_dtype,
-        "rms_norm_eps": float(source_cfg.get("rms_norm_eps", 1e-6)),
-        "rope_theta": float(source_cfg.get("rope_theta", 1000000.0)),
+        "rms_norm_eps": float(text_src.get("rms_norm_eps", 1e-6)),
+        "rope_theta": float(text_src.get("rope_theta", 1000000.0)),
     }
+    if geom.gdn_value_heads > 0:
+        cfg.update(
+            {
+                "layer_types": [
+                    "linear_attention" if idx % 2 == 0 else "full_attention"
+                    for idx in range(geom.layers)
+                ],
+                "linear_num_key_heads": geom.gdn_key_heads,
+                "linear_num_value_heads": geom.gdn_value_heads,
+                "linear_key_head_dim": geom.gdn_head_dim,
+                "linear_value_head_dim": geom.gdn_head_dim,
+                "linear_conv_kernel_dim": geom.gdn_conv_kernel,
+                "attn_output_gate": False,
+            }
+        )
     if geom.num_experts > 0:
         cfg.update(
             {
@@ -413,7 +509,24 @@ def parse_ptxas_output(text: str) -> list[dict]:
 def _run_ptxas(args: argparse.Namespace) -> int:
     all_kernels: list[dict] = []
     extra_flags = [*shlex.split(args.nvcc_flags), *args.nvcc_extra]
-    for source in args.sources:
+    sources = list(args.sources)
+    if not sources:
+        kernels_root = REPO_ROOT / "crates/backend/cuda-kernels/kernels"
+        sources = sorted(
+            str(p)
+            for p in kernels_root.glob("*/*.cu")
+            if p.parent.name != "image-preprocess-portable"
+        )
+    flashinfer_inc = REPO_ROOT / "crates/backend/cuda-kernels/third_party/flashinfer/include"
+    for source in sources:
+        src_flags = list(extra_flags)
+        if "flashinfer" in Path(source).name:
+            if "-std=c++17" not in src_flags:
+                src_flags.append("-std=c++17")
+            if "--use_fast_math" not in src_flags:
+                src_flags.append("--use_fast_math")
+            if flashinfer_inc.is_dir() and str(flashinfer_inc) not in src_flags:
+                src_flags.extend(["-I", str(flashinfer_inc)])
         cmd = [
             args.nvcc,
             f"-arch={args.arch}",
@@ -421,7 +534,7 @@ def _run_ptxas(args: argparse.Namespace) -> int:
             "-cubin",
             "-o",
             "/dev/null",
-            *extra_flags,
+            *src_flags,
             str(source),
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -569,7 +682,11 @@ def main(argv: list[str] | None = None) -> int:
     suite.add_argument("--port", type=int, default=0, help="Starting port (0 chooses free port)")
 
     ptx = sub.add_parser("check-ptxas", help="Inspect sm_90 register/smem/spill stats via nvcc")
-    ptx.add_argument("sources", nargs="+", help=".cu kernel source files (put nvcc flags after --)")
+    ptx.add_argument(
+        "sources",
+        nargs="*",
+        help=".cu kernel source files (defaults to all kernels/*.cu; put nvcc flags after --)",
+    )
     ptx.add_argument("--arch", default="sm_90", help="Target SM architecture")
     ptx.add_argument("--nvcc", default="nvcc", help="nvcc executable path")
     ptx.add_argument("--nvcc-flags", default="", help="Quoted nvcc flags string, e.g. '-O3 -I inc'")

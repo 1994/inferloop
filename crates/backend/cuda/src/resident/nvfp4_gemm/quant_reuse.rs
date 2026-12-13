@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum QuantKind {
     Fp4(u32),
     Fp8Token,
+    Fp8Block,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pair {
@@ -57,6 +58,9 @@ impl QuantPairPlan {
                 }
                 (Some(ProjectionWeight::Fp8(..)), Some(ActivationQuantization::Fp8Token)) => {
                     Some(QuantKind::Fp8Token)
+                }
+                (Some(ProjectionWeight::Fp8Block(..)), Some(ActivationQuantization::Fp8Token)) => {
+                    Some(QuantKind::Fp8Block)
                 }
                 _ => None,
             },

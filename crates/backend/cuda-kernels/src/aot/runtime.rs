@@ -39,7 +39,7 @@ pub use handles::{
     flashinfer_qsa_image, image_preprocess_image, shared_attention_image, simt_attention_image,
     vector_attention_image,
 };
-pub use launch::{Argument, KernelLaunch};
+pub use launch::{Argument, KernelLaunch, LaunchSpec};
 pub use operation::{Operation, Pending};
 pub use readback::{Copies, Flight, Pinned, Readback};
 pub use staging::Staging;

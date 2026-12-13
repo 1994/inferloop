@@ -1,11 +1,8 @@
 //! AOT implementation of the projection family; sources live under `kernels/`.
-#![expect(
-    unsafe_code,
-    reason = "Passes buffers that already carry the contract's guarantee to the driver"
-)]
 
 use super::super::artifact::Manifest;
 use super::super::driver::{Device, Function};
+use super::super::runtime::{Argument, LaunchSpec};
 use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8};
 use crate::contract::kernels::{Projection, WeightRef};
 use crate::contract::plan::{
@@ -15,9 +12,10 @@ use crate::contract::plan::{
 };
 use crate::contract::recording::Recording;
 use infer_core::{Error, ErrorCode, Result};
-use std::ffi::{CStr, c_void};
+use std::ffi::CStr;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Manifest name of the only entry this implementation launches.
 const ENTRY_NAME: &str = "pool_gemv_bf16";
@@ -28,7 +26,7 @@ const WARP_THREADS: u32 = 32;
 
 /// Projection kernels loaded from an AOT artifact set.
 pub struct AotProjection {
-    function: Function,
+    function: Arc<Function>,
 }
 
 impl AotProjection {
@@ -57,7 +55,7 @@ impl AotProjection {
         })?;
         let module = device.load_module(&cubin)?;
         Ok(Self {
-            function: module.function(ENTRY)?,
+            function: Arc::new(module.function(ENTRY)?),
         })
     }
 }
@@ -357,27 +355,21 @@ impl Projection for AotProjection {
         let w = w.require("projection weight", plan.outputs * plan.columns)?;
         let rows = u32::try_from(plan.rows).map_err(|_| geometry("rows"))?;
         let elements = u32::try_from(plan.outputs).map_err(|_| geometry("outputs"))?;
-        let mut outputs = i32::try_from(plan.outputs).map_err(|_| geometry("outputs"))?;
-        let mut columns = i32::try_from(plan.columns).map_err(|_| geometry("columns"))?;
-        let (mut x_pointer, mut w_pointer, mut out_pointer) =
-            (x.address(), w.address(), out.address());
-        let mut parameters = [
-            (&raw mut x_pointer).cast::<c_void>(),
-            (&raw mut w_pointer).cast::<c_void>(),
-            (&raw mut out_pointer).cast::<c_void>(),
-            (&raw mut columns).cast::<c_void>(),
-            (&raw mut outputs).cast::<c_void>(),
-        ];
-        // SAFETY: the five parameters match `pool_gemv_bf16` and live through this call; the
-        // caller upholds the device-address contract of `Projection`.
-        unsafe {
-            self.function.launch(
-                recording,
-                (elements, rows, 1),
-                (WARP_THREADS, 1, 1),
-                &mut parameters,
-            )
-        }
+        let outputs = i32::try_from(plan.outputs).map_err(|_| geometry("outputs"))?;
+        let columns = i32::try_from(plan.columns).map_err(|_| geometry("columns"))?;
+        LaunchSpec::new(
+            Arc::clone(&self.function),
+            (elements, rows, 1),
+            (WARP_THREADS, 1, 1),
+            vec![
+                Argument::buffer(x),
+                Argument::buffer(w),
+                Argument::buffer(out),
+                Argument::I32(columns),
+                Argument::I32(outputs),
+            ],
+        )
+        .record(recording, Vec::new())
     }
 }
 

@@ -118,6 +118,72 @@ def check_exceptions():
         "clippy::too_many_lines",
         "clippy::cognitive_complexity",
     }
+    unsafe_allowed = (
+        # Host file mapping, Metal device boundary, placement affinity, and benchmarks.
+        ROOT / "crates/model/package/src/storage/safetensors.rs",
+        ROOT / "crates/backend/metal/src/device.rs",
+        ROOT / "crates/foundation/core/src/placement/mod.rs",
+        ROOT / "crates/backend/cuda-kernels/examples/aot-pool-gemv.rs",
+        ROOT / "tools/bench/attention/src/device.rs",
+        ROOT / "tools/bench/cpu/src/main.rs",
+        ROOT / "tools/bench/containers/src/main.rs",
+        # Unified CUDA AOT driver/runtime/contract layer (all fatbin/PTX kernel modules above
+        # this layer launch safely through LaunchSpec and Buffer contracts).
+        ROOT / "crates/backend/cuda-kernels/src/aot/driver.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/launch.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/handles.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/events.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/operation.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/readback.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/transfer.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/staging.rs",
+        ROOT / "crates/backend/cuda-kernels/src/contract/buffer.rs",
+        ROOT / "crates/backend/cuda-kernels/src/contract/vision.rs",
+        # CUDA device vendor C-API FFI, stream callbacks, pinned staging, and position taps.
+        ROOT / "crates/backend/cuda/src/device/cublaslt.rs",
+        ROOT / "crates/backend/cuda/src/device/vendor_fp8.rs",
+        ROOT / "crates/backend/cuda/src/device/vendor_fp8/nvfp4.rs",
+        ROOT / "crates/backend/cuda/src/device/image_preprocess/nvjpeg.rs",
+        ROOT / "crates/backend/cuda/src/device/image_preprocess/launch.rs",
+        ROOT / "crates/backend/cuda/src/device/image_preprocess/direct.rs",
+        ROOT / "crates/backend/cuda/src/device/image_preprocess/source.rs",
+        ROOT / "crates/backend/cuda/src/device/readback.rs",
+        ROOT / "crates/backend/cuda/src/device/vision_position.rs",
+        ROOT / "crates/backend/cuda/src/tuning/attention/tests/exact/fp8_convert.rs",
+        # CUDA resident buffer construction and slot/burst lifetime ownership boundaries.
+        ROOT / "crates/backend/cuda/src/resident/buffers.rs",
+        ROOT / "crates/backend/cuda/src/resident/prefill_burst.rs",
+        ROOT / "crates/backend/cuda/src/resident/slot_batch.rs",
+        ROOT / "crates/backend/cuda/src/loading/mod.rs",
+        ROOT / "crates/backend/cuda/src/executor/execution.rs",
+        # Legacy opt-in cuTile backend boundary (`cuda-tile` feature).
+        TILE_KERNELS / "mod.rs",
+        TILE_KERNELS / "runtime.rs",
+        TILE_KERNELS / "runtime/transfer.rs",
+        TILE_KERNELS / "runtime/staging.rs",
+        TILE_KERNELS / "runtime/readback.rs",
+        TILE_KERNELS / "runtime/launch.rs",
+        TILE_KERNELS / "runtime/operation.rs",
+        TILE_KERNELS / "runtime/info.rs",
+        TILE_KERNELS / "runtime/events.rs",
+        TILE_KERNELS / "runtime/pointer.rs",
+        TILE_KERNELS / "runtime/handles.rs",
+        TILE_KERNELS / "norm/contract.rs",
+        TILE_KERNELS / "mlp/contract.rs",
+        TILE_KERNELS / "moe/contract.rs",
+        TILE_KERNELS / "mlp/pdl_kernels.rs",
+        TILE_KERNELS / "mlp/pdl_consumers_kernels.rs",
+        TILE_KERNELS / "projection/contract.rs",
+        TILE_KERNELS / "projection/grouped_int_dot.rs",
+        TILE_KERNELS / "projection/dense_gemv.rs",
+        TILE_KERNELS / "vision/vision_position_kernels.rs",
+        TILE_KERNELS / "block_residual.rs",
+        TILE_KERNELS / "hyper_connection.rs",
+        TILE_KERNELS / "encoder.rs",
+        TILE_KERNELS / "moe/packed.rs",
+    )
+    unsafe_allowed_set = set(unsafe_allowed)
     paths = [
         *(ROOT / "crates").rglob("*.rs"),
         *(ROOT / "tools/bench/cpu/src").rglob("*.rs"),
@@ -137,165 +203,15 @@ def check_exceptions():
             require(not lints & forbidden, f"{path}: strict lint checks cannot be waived")
             if "unsafe_code" in lints:
                 require(
-                    path
-                    in (
-                        ROOT / "crates/model/package/src/storage/safetensors.rs",
-                        ROOT / "crates/backend/metal/src/device.rs",
-                        ROOT / "crates/backend/cuda/src/device.rs",
-                        ROOT / "tools/bench/attention/src/device.rs",
-                        ROOT / "crates/backend/cuda/src/device/readback.rs",
-                        # Gather boundary validates every tap, shape and table address before
-                        # recording and retains all device owners until completion.
-                        TILE_KERNELS / "vision/vision_position_kernels.rs",
-                        ROOT / "crates/backend/cuda/src/device/vision_position.rs",
-                        # RGB8 PTX boundary checks all tensor extents and retains the source,
-                        # coefficient tables, intermediate, output and modules until the fence.
-                        ROOT / "crates/backend/cuda/src/device/image_preprocess/launch.rs",
-                        # The no-resize PTX boundary retains its input and output until the fence.
-                        ROOT / "crates/backend/cuda/src/device/image_preprocess/direct.rs",
-                        # The RGB source uploads from a pinned buffer the operation retains, which
-                        # its pool refills only after the submission completes.
-                        ROOT / "crates/backend/cuda/src/device/image_preprocess/source.rs",
-                        # nvJPEG's optional FFI retains decoder state and stream inputs to the
-                        # completion fence and binds every handle to its owning device context.
-                        ROOT / "crates/backend/cuda/src/device/image_preprocess/nvjpeg.rs",
-                        ROOT / "crates/backend/cuda/src/device/cublaslt.rs",
-                        ROOT / "crates/backend/cuda/src/device/vendor_fp8.rs",
-                        # FP4 extension of the Lt ABI: checked complete extents, exact output
-                        # proofs, zero workspace, one owning stream and retained handles/weights.
-                        ROOT / "crates/backend/cuda/src/device/vendor_fp8/nvfp4.rs",
-                        # PDL launch boundaries: checked extents, owning stream and retained
-                        # consumers until the completion fence.
-                        TILE_KERNELS / "mlp/pdl_kernels.rs",
-                        TILE_KERNELS / "mlp/pdl_consumers_kernels.rs",
-                        # Borrowed tensor boundary: host-owned pointers are wrapped for exactly
-                        # one synchronized launch and dropped before returning.
-                        TILE_KERNELS / "projection/contract.rs",
-                        # Int8 dot PTX boundary: checks every operand extent and alignment, retains
-                        # the operands and module, and launches on the recording's stream.
-                        TILE_KERNELS / "projection/grouped_int_dot.rs",
-                        # Shared-input BF16 GEMV PTX boundary: checks every segment extent and
-                        # alignment, retains the operands and module, and launches on the
-                        # recording's stream.
-                        TILE_KERNELS / "projection/dense_gemv.rs",
-                        # Block-residual PTX boundary: checks every operand extent against the
-                        # entry's indexing, retains the operands and module, and launches on the
-                        # recording's stream.
-                        TILE_KERNELS / "block_residual.rs",
-                        # Hyper-connection and Engram/PLE PTX boundary: checks every operand extent
-                        # against the entry's indexing, retains the operands and module, and
-                        # launches on the recording's stream.
-                        TILE_KERNELS / "hyper_connection.rs",
-                        # Bidirectional encoder PTX boundary: checks every operand extent against
-                        # the entry's indexing and launches on the owning device stream.
-                        TILE_KERNELS / "encoder.rs",
-                        # Packed expert PTX boundary: checks every bank extent, retains the
-                        # operands and module, and launches on the recording's stream.
-                        TILE_KERNELS / "moe/packed.rs",
-                        # AOT driver boundary: every FFI call is checked, handles are owned and
-                        # buffers are freed exactly once.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/driver.rs",
-                        # AOT runtime: typed views of driver memory for element types that promise
-                        # every bit pattern is valid, inside ranges the allocation owns.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime.rs",
-                        # AOT PTX launches: the constructor states the signature contract and
-                        # the function keeps its module loaded.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/launch.rs",
-                        # AOT pinned memory: typed views of page-locked bytes the buffer owns.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/handles.rs",
-                        # AOT event records on the live stream a recording hands its calls.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/events.rs",
-                        # AOT operations: pinned sources retained until the stream has passed.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/operation.rs",
-                        # AOT readback: checked ranges into pinned memory locked until the copy
-                        # has completed.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/readback.rs",
-                        # AOT eager transfers: extents and overlap are checked, and each batch
-                        # retains its owners until the event recorded after it has passed.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/transfer.rs",
-                        # AOT pinned staging: a slot is refilled only after the event behind its
-                        # last copy has passed, and dropping the ring waits for every pending read.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/staging.rs",
-                        # Fatbin PTX boundaries: checked buffer extents, owning stream, and
-                        # retained operands/modules for each captured replay.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/block_residual.rs",
-                        ROOT / "crates/backend/cuda-kernels/src/aot/core_module.rs",
-                        ROOT / "crates/backend/cuda-kernels/src/aot/encoder.rs",
-                        ROOT / "crates/backend/cuda-kernels/src/aot/hyper_connection.rs",
-                        ROOT / "crates/backend/cuda-kernels/src/aot/moe/packed.rs",
-                        # Contract buffers: the constructor holds the only obligation, so family
-                        # methods are safe; the host makes buffers in one file, over tensors a
-                        # resident program owns until its graphs are destroyed.
-                        ROOT / "crates/backend/cuda-kernels/src/contract/buffer.rs",
-                        # Position taps: the constructor states the index bound the gather relies
-                        # on, so the vision family method stays safe.
-                        ROOT / "crates/backend/cuda-kernels/src/contract/vision.rs",
-                        ROOT / "crates/backend/cuda/src/resident/buffers.rs",
-                        TILE_KERNELS / "mod.rs",
-                        TILE_KERNELS / "runtime.rs",
-                        # Eager transfers: extents and overlap are checked, and each batch retains
-                        # its owners until the event recorded after it has passed.
-                        TILE_KERNELS / "runtime/transfer.rs",
-                        # Pinned staging: a slot is refilled only after the event behind its last
-                        # copy has passed, and dropping the ring waits for every pending read.
-                        TILE_KERNELS / "runtime/staging.rs",
-                        # Pinned readback: both ranges are checked and the launch retains the
-                        # source allocation and pinned destination until it completes.
-                        TILE_KERNELS / "runtime/readback.rs",
-                        # PTX launches: the constructor states the signature contract, the driver
-                        # copies the by-value parameters, and the module stays loaded throughout.
-                        TILE_KERNELS / "runtime/launch.rs",
-                        # Async operations: allocations are written before any read and retained,
-                        # with every owner and pinned source, until the submission completes.
-                        TILE_KERNELS / "runtime/operation.rs",
-                        # Driver queries: read-only with live outputs, on a device its stream
-                        # keeps alive.
-                        TILE_KERNELS / "runtime/info.rs",
-                        # Timing events retained by their graphs; D2H reads over buffers whose
-                        # contract guarantees the extent.
-                        TILE_KERNELS / "runtime/events.rs",
-                        # Pointer queries into live slots of each attribute's cuda.h type.
-                        TILE_KERNELS / "runtime/pointer.rs",
-                        # Draining the device's own live stream.
-                        TILE_KERNELS / "runtime/handles.rs",
-                        TILE_KERNELS / "norm/contract.rs",
-                        TILE_KERNELS / "mlp/contract.rs",
-                        TILE_KERNELS / "moe/contract.rs",
-                        ROOT / "crates/backend/cuda-kernels/src/aot/projection/aot_manifest.rs",
-                        ROOT / "crates/backend/cuda-kernels/examples/aot-pool-gemv.rs",
-                        ROOT / "crates/backend/cuda/src/resident/arena.rs",
-                        ROOT / "crates/backend/cuda/src/resident/prefill_burst.rs",
-                        # Narrow callers of lifetime-bound FP4 arena aliases: sole-consumer
-                        # product, exclusive arena lease, completion and same-stream replay.
-                        ROOT
-                        / "crates/backend/cuda/src/resident/nvfp4_gemm/workspace/vendor_fp4.rs",
-                        # Explicit PTX launch boundaries: checked buffer extents, owning device
-                        # stream, and graph retention of owned buffers and modules.
-                        ROOT / "crates/backend/cuda/src/resident/attention_oxide.rs",
-                        # AOT boundary: embedded hash-verified ABI, checked buffer extents,
-                        # exact owning stream and retained libraries/modules/scratch.
-                        ROOT / "crates/backend/cuda/src/resident/attention_mma/host.rs",
-                        ROOT / "crates/backend/cuda/src/resident/attention_mma/mod.rs",
-                        # Conversion measurement: fixed buffers and access leases;
-                        # synchronize on the owning stream before releasing storage.
-                        ROOT
-                        / "crates/backend/cuda/src/tuning/attention/tests/exact/fp8_convert.rs",
-                        # Slot state aliases: source pools outlive programs and captured
-                        # graphs; only the current lease holder replays on the device stream.
-                        ROOT / "crates/backend/cuda/src/resident/slot_batch.rs",
-                        ROOT / "crates/backend/cuda/src/loading/mod.rs",
-                        # Homes drop before their source pools and clear before pool eviction.
-                        ROOT / "crates/backend/cuda/src/executor/execution.rs",
-                        # Disjoint verification output rows and staged commit inputs retain
-                        # their owning arena for the lifetime of every captured graph.
-                        ROOT / "crates/backend/cuda/src/resident/slot_recurrent.rs",
-                        ROOT / "crates/foundation/core/src/placement/mod.rs",
-                        ROOT / "tools/bench/cpu/src/main.rs",
-                        ROOT / "tools/bench/containers/src/main.rs",
-                    ),
+                    path in unsafe_allowed_set,
                     f"{path}: unsafe code belongs only at audited device, "
                     "file mapping or measurement boundaries",
                 )
+    for allowed in unsafe_allowed:
+        require(
+            allowed.exists() and "unsafe_code" in allowed.read_text(),
+            f"{allowed}: stale unsafe_code allowlist entry; remove it from policy.py",
+        )
     deny = tomllib.loads((ROOT / "deny.toml").read_text())
     for exception in deny["advisories"].get("ignore", []) + deny["bans"].get("skip", []):
         require(

@@ -51,7 +51,11 @@ fn plan(graph: &DataflowGraph, kinds: [Option<QuantKind>; 2]) -> QuantPairPlan {
 #[test]
 fn only_matching_adjacent_projection_contracts_are_certified() -> Result<()> {
     let graph = graph()?;
-    for kind in [QuantKind::Fp8Token, QuantKind::Fp4(1.0_f32.to_bits())] {
+    for kind in [
+        QuantKind::Fp8Token,
+        QuantKind::Fp8Block,
+        QuantKind::Fp4(1.0_f32.to_bits()),
+    ] {
         let plan = plan(&graph, [Some(kind); 2]);
         assert!(matches!(plan.role(0), Some(QuantPairRole::First(_))));
         assert!(matches!(plan.role(1), Some(QuantPairRole::Second { .. })));
@@ -61,6 +65,7 @@ fn only_matching_adjacent_projection_contracts_are_certified() -> Result<()> {
     for kinds in [
         [None, None],
         [Some(QuantKind::Fp8Token), None],
+        [Some(QuantKind::Fp8Token), Some(QuantKind::Fp8Block)],
         [
             Some(QuantKind::Fp8Token),
             Some(QuantKind::Fp4(1.0_f32.to_bits())),

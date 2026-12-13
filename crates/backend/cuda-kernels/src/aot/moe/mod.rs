@@ -1,10 +1,10 @@
 //! Driver-only fatbin implementation of mixture-of-experts kernels (`expert-ops.fatbin` for
-//! dense BF16 and packed banks, `core-ops.fatbin` for FP8, routing, and combine).
+//! dense BF16, FP8 channel/block, and packed banks, `core-ops.fatbin` for routing and combine).
 mod packed;
 
-use super::core_module::{CoreEntries, core_entries, idx, record_3d, u32_of};
+use super::core_module::{core_entries, idx, record_3d, u32_of};
 use super::runtime::Argument;
-use crate::contract::buffer::{Buffer, Fp8};
+use crate::contract::buffer::Buffer;
 use crate::contract::kernels::{ExpertSwigluRecorded, ExpertWeight, Moe, RouteCompaction};
 use crate::contract::plan::{ExpertPlan, RoutePlan};
 use crate::contract::recording::Recording;
@@ -14,7 +14,6 @@ const THREADS: u32 = 256;
 const WARP_THREADS: u32 = 32;
 const MAX_WARP_ROUTE_EXPERTS: usize = 512;
 const VEC_WIDTH: usize = 4;
-const WARPS_PER_BLOCK: usize = 8;
 const ROUTE_PAIR: usize = 2;
 
 /// Preload `expert-ops` fatbin entries on `ordinal` outside stream capture.
@@ -32,138 +31,6 @@ impl FatbinMoe {
     #[must_use]
     pub const fn new(ordinal: usize) -> Self {
         Self { ordinal }
-    }
-
-    fn record_unpacked_experts(
-        &self,
-        recording: &Recording<'_>,
-        plan: &ExpertPlan,
-        (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
-        weight: ExpertWeight<'_>,
-    ) -> Result<()> {
-        let ExpertPlan {
-            experts,
-            active,
-            rows,
-            input,
-            routed_input,
-        } = *plan;
-        let per_token = active
-            .checked_mul(rows)
-            .filter(|&count| count > 0)
-            .ok_or_else(|| Error::invalid("expert plan shape invalid"))?;
-        if experts == 0 || input == 0 || !out.len().is_multiple_of(per_token) {
-            return Err(Error::invalid("expert output shape invalid"));
-        }
-        let tokens = out.len() / per_token;
-        if tokens == 0 {
-            return Ok(());
-        }
-        let x_rows = tokens * if routed_input { active } else { 1 };
-        let _ = x.require("expert input", x_rows * input)?;
-        let _ = routes.require("expert routes", tokens * active * ROUTE_PAIR)?;
-        recording.retain(out);
-        recording.retain(x);
-        recording.retain(routes);
-
-        let entries = core_entries(self.ordinal)?;
-        let row_blocks = u32_of(rows.div_ceil(WARPS_PER_BLOCK))?;
-        let act_blocks = u32_of(tokens * active)?;
-        let grid = (row_blocks, act_blocks, 1);
-
-        match weight {
-            ExpertWeight::Fp8Channel {
-                weight: weights,
-                scales,
-                quantized_inputs,
-            } => {
-                let _ = weights.require("expert fp8 weights", experts * rows * input)?;
-                let _ = scales.require("expert fp8 scales", experts * rows)?;
-                Self::record_fp8_expert(
-                    recording,
-                    &entries,
-                    grid,
-                    plan,
-                    tokens,
-                    (out, x, routes),
-                    (weights, scales),
-                    0,
-                    quantized_inputs,
-                )
-            }
-            ExpertWeight::Fp8Block {
-                weight: weights,
-                scales,
-                block_columns,
-                quantized_inputs,
-            } => {
-                if block_columns == 0 || !input.is_multiple_of(block_columns) {
-                    return Err(Error::invalid("expert fp8 block columns invalid"));
-                }
-                let _ = weights.require("expert fp8 weights", experts * rows * input)?;
-                let _ = scales.require(
-                    "expert fp8 block scales",
-                    experts * rows * (input / block_columns),
-                )?;
-                Self::record_fp8_expert(
-                    recording,
-                    &entries,
-                    grid,
-                    plan,
-                    tokens,
-                    (out, x, routes),
-                    (weights, scales),
-                    block_columns,
-                    quantized_inputs,
-                )
-            }
-            ExpertWeight::Nvfp4 { .. }
-            | ExpertWeight::Mxfp8 { .. }
-            | ExpertWeight::Q8_0 { .. }
-            | ExpertWeight::GroupedInt { .. }
-            | ExpertWeight::Dense(_) => Err(Error::invariant("expert weight handled earlier")),
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Forwards validated FP8 channel and block expert kernel parameters"
-    )]
-    fn record_fp8_expert(
-        recording: &Recording<'_>,
-        entries: &CoreEntries,
-        grid: (u32, u32, u32),
-        plan: &ExpertPlan,
-        tokens: usize,
-        (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
-        (weights, scales): (Buffer<'_, Fp8>, Buffer<'_, f32>),
-        block_columns: usize,
-        quantized_inputs: bool,
-    ) -> Result<()> {
-        recording.retain(weights);
-        recording.retain(scales);
-        let function = entries.function("core_moe_expert_fp8")?;
-        record_3d(
-            recording,
-            function,
-            grid,
-            THREADS,
-            false,
-            vec![
-                Argument::buffer(out),
-                Argument::buffer(x),
-                Argument::buffer(routes),
-                Argument::buffer(weights),
-                Argument::buffer(scales),
-                Argument::I32(idx(tokens)?),
-                Argument::I32(idx(plan.active)?),
-                Argument::I32(idx(plan.rows)?),
-                Argument::I32(idx(plan.input)?),
-                Argument::I32(i32::from(plan.routed_input)),
-                Argument::I32(idx(block_columns)?),
-                Argument::I32(i32::from(quantized_inputs)),
-            ],
-        )
     }
 }
 
@@ -301,17 +168,7 @@ impl Moe for FatbinMoe {
         routes: Buffer<'_, f32>,
         weight: ExpertWeight<'_>,
     ) -> Result<()> {
-        if matches!(
-            weight,
-            ExpertWeight::Dense(_)
-                | ExpertWeight::Nvfp4 { .. }
-                | ExpertWeight::Mxfp8 { .. }
-                | ExpertWeight::Q8_0 { .. }
-                | ExpertWeight::GroupedInt { .. }
-        ) {
-            return packed::experts(self.ordinal, recording, plan, (out, x, routes), weight);
-        }
-        self.record_unpacked_experts(recording, plan, (out, x, routes), weight)
+        packed::experts(self.ordinal, recording, plan, (out, x, routes), weight)
     }
 
     fn experts_swiglu(
