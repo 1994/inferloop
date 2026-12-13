@@ -420,11 +420,11 @@ impl LoadedModel {
         // widens the prompt workers' attention staging, which stops at the slot capacity.
         // Fund each affine piece in turn, so a page is never priced at the other piece's rate.
         let knee = capacity.min(maximum_kv_tokens) / KV_BLOCK_TOKENS * KV_BLOCK_TOKENS;
+        let arena_limit = self.device.profile()?.arena_budget_bytes();
         let mut funded = 0;
-        let mut funded_bytes = self
-            .pooled_serving_quote(width, capacity, 0, prompt_width)?
-            .total_bytes;
-        if funded_bytes >= envelope {
+        let base_quote = self.pooled_serving_quote(width, capacity, 0, prompt_width)?;
+        let mut funded_bytes = base_quote.total_bytes;
+        if !base_pool_fits(&base_quote, envelope, arena_limit) {
             return Ok(None);
         }
         for end in [knee, maximum_kv_tokens] {
@@ -508,6 +508,15 @@ pub(super) fn minimum_kv_tokens(
         .checked_mul(KV_BLOCK_TOKENS)
         .and_then(|tokens| tokens.checked_mul(width))
         .ok_or_else(|| Error::invalid("pooled request KV overflow"))
+}
+
+/// Check that a zero-KV pooled serving quote fits within both the VRAM envelope and the device activation arena budget.
+pub(super) const fn base_pool_fits(
+    quote: &PooledServingQuote,
+    envelope: u64,
+    arena_limit: u64,
+) -> bool {
+    quote.total_bytes < envelope && quote.target_pool.arena <= arena_limit
 }
 
 /// Allocate whole physical pages after fixed programs, honoring real request demand.

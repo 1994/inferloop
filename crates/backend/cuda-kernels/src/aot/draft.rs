@@ -17,15 +17,22 @@ use std::sync::{Arc, OnceLock};
 const DRAFT_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/draft-ops.fatbin"));
 const THREADS: u32 = 256;
 const WARP_THREADS: u32 = 32;
-const TILE_DIM: usize = 16;
-const TILE_DIM_U32: u32 = 16;
+const MMA_SMALL_M: usize = 32;
+const MMA_SMALL_N: usize = 64;
+const MMA_SMALL_THREADS: u32 = 128;
+const MMA_WIDE_M: usize = 64;
+const MMA_WIDE_N: usize = 128;
+const MMA_WIDE_THREADS: u32 = 256;
 const MAX_ATTN_DIM: usize = 512;
 const COEFF_STRIDE_FACTOR: usize = 4;
 
-const ENTRIES: [&str; 12] = [
+const ENTRIES: [&str; 15] = [
     "draft_gemm_bf16",
+    "draft_gemm_bf16_m64",
     "draft_gemm_fp8",
+    "draft_gemm_fp8_m64",
     "draft_gemm_fp8_block",
+    "draft_gemm_fp8_block_m64",
     "draft_fp8_split",
     "draft_reduce_scaled",
     "draft_add_norm",
@@ -40,7 +47,7 @@ const ENTRIES: [&str; 12] = [
 const EXTRA_ENTRIES: [&str; 2] = ["draft_top_finish", "draft_select_walk"];
 
 fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
-    static ALL_ENTRIES: [&str; 14] = [
+    static ALL_ENTRIES: [&str; 17] = [
         ENTRIES[0],
         ENTRIES[1],
         ENTRIES[2],
@@ -53,6 +60,9 @@ fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
         ENTRIES[9],
         ENTRIES[10],
         ENTRIES[11],
+        ENTRIES[12],
+        ENTRIES[13],
+        ENTRIES[14],
         EXTRA_ENTRIES[0],
         EXTRA_ENTRIES[1],
     ];
@@ -86,6 +96,7 @@ impl FatbinDraft {
         entries: &CoreEntries,
         grid: (u32, u32, u32),
         threads: (u32, u32, u32),
+        entry: &'static str,
         projection: DraftProjection<'_>,
         outputs: usize,
         weights: Buffer<'_, Fp8>,
@@ -100,7 +111,7 @@ impl FatbinDraft {
         let _ = scales.require("draft fp8 block scales", outputs * scale_columns)?;
         recording.retain(weights);
         recording.retain(scales);
-        let function = entries.function("draft_gemm_fp8_block")?;
+        let function = entries.function(entry)?;
         record_kernel(
             recording,
             function,
@@ -119,6 +130,21 @@ impl FatbinDraft {
                 Argument::I32(idx(block_cols)?),
             ],
         )
+    }
+
+    fn mma_launch(rows: usize, outputs: usize) -> Result<((u32, u32, u32), (u32, u32, u32), bool)> {
+        let wide = rows > MMA_SMALL_M;
+        let (tile_m, tile_n, threads) = if wide {
+            (MMA_WIDE_M, MMA_WIDE_N, MMA_WIDE_THREADS)
+        } else {
+            (MMA_SMALL_M, MMA_SMALL_N, MMA_SMALL_THREADS)
+        };
+        let grid = (
+            u32_of(outputs.div_ceil(tile_n))?,
+            u32_of(rows.div_ceil(tile_m))?,
+            1,
+        );
+        Ok((grid, (threads, 1, 1), wide))
     }
 }
 
@@ -144,18 +170,18 @@ impl Draft for FatbinDraft {
         recording.retain(input);
 
         let entries = draft_entries(self.ordinal)?;
-        let grid = (
-            u32_of(outputs.div_ceil(TILE_DIM))?,
-            u32_of(rows.div_ceil(TILE_DIM))?,
-            1,
-        );
-        let threads = (TILE_DIM_U32, TILE_DIM_U32, 1);
+        let (grid, threads, wide) = Self::mma_launch(rows, outputs)?;
 
         match weight {
             DraftWeight::Dense(weights) => {
                 let _ = weights.require("draft bf16 weight", outputs * columns)?;
                 recording.retain(weights);
-                let function = entries.function("draft_gemm_bf16")?;
+                let entry = if wide {
+                    "draft_gemm_bf16_m64"
+                } else {
+                    "draft_gemm_bf16"
+                };
+                let function = entries.function(entry)?;
                 record_kernel(
                     recording,
                     function,
@@ -180,7 +206,12 @@ impl Draft for FatbinDraft {
                 let _ = scales.require("draft fp8 scales", outputs)?;
                 recording.retain(weights);
                 recording.retain(scales);
-                let function = entries.function("draft_gemm_fp8")?;
+                let entry = if wide {
+                    "draft_gemm_fp8_m64"
+                } else {
+                    "draft_gemm_fp8"
+                };
+                let function = entries.function(entry)?;
                 record_kernel(
                     recording,
                     function,
@@ -207,6 +238,11 @@ impl Draft for FatbinDraft {
                 &entries,
                 grid,
                 threads,
+                if wide {
+                    "draft_gemm_fp8_block_m64"
+                } else {
+                    "draft_gemm_fp8_block"
+                },
                 projection,
                 outputs,
                 weights,
@@ -255,11 +291,11 @@ impl Draft for FatbinDraft {
             recording,
             split_fn,
             (
-                u32_of(outputs.div_ceil(TILE_DIM))?,
-                u32_of(rows.div_ceil(TILE_DIM))?,
+                u32_of(outputs.div_ceil(MMA_SMALL_N))?,
+                u32_of(rows.div_ceil(MMA_SMALL_M))?,
                 u32_of(split.splits)?,
             ),
-            (TILE_DIM_U32, TILE_DIM_U32, 1),
+            (MMA_SMALL_THREADS, 1, 1),
             false,
             vec![
                 Argument::buffer(split.partials),

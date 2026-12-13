@@ -585,6 +585,12 @@ impl Engine {
         !self.pooled.is_empty()
     }
 
+    /// Context capacity retained in each sequence's sliding-window K/V ring.
+    #[must_use]
+    pub const fn ring_capacity(&self) -> usize {
+        self.rings.ring
+    }
+
     /// Ingest `rows` prompt features starting at `position` into one ring.
     /// # Errors
     /// Rejects a short feature tensor or ring and reports CUDA failures.
@@ -596,12 +602,33 @@ impl Engine {
         cursor: &mut Cursor,
         position: usize,
     ) -> Result<()> {
+        self.ingest_prompt_slice(device, features, (0, rows), cursor, position)
+            .await
+    }
+
+    /// Ingest `[skip..rows)` of a prompt chunk starting at `position + skip` while advancing
+    /// `cursor.context` across any leading tokens already outside the ring's sliding window.
+    /// # Errors
+    /// Rejects an invalid slice range, short feature tensor or out-of-range ring, and reports
+    /// CUDA failures.
+    pub async fn ingest_prompt_slice(
+        &mut self,
+        device: &CudaDevice,
+        features: &Allocation<f32>,
+        (skip, rows): (usize, usize),
+        cursor: &mut Cursor,
+        position: usize,
+    ) -> Result<()> {
         let hidden = self.weights.geometry.hidden;
-        if features.len() < rows * hidden || cursor.ring >= self.rings.count {
+        if skip > rows || features.len() < rows * hidden || cursor.ring >= self.rings.count {
             return Err(Error::invalid("DFlash2 prompt ingestion rows"));
         }
+        if skip == rows {
+            cursor.context = cursor.context.max(position + rows);
+            return Ok(());
+        }
         let mut upload = vec![0i32; 2 * PROMPT_ROWS];
-        let mut start = 0;
+        let mut start = skip;
         while start < rows {
             let count = (rows - start).min(PROMPT_ROWS);
             let source = buffer(features)

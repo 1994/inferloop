@@ -827,3 +827,34 @@ fn pooled_quote_covers_all_narrow_verification_arenas() -> Result<()> {
     );
     Ok(())
 }
+
+/// Wide verification pools (`verify = 8` under DFlash2) must step down in slot width rather than
+/// passing a quote whose batched activation arena exceeds `arena_budget_bytes`.
+#[test]
+fn base_pool_fits_rejects_arenas_exceeding_device_arena_budget() -> Result<()> {
+    let graph = fixture_graph(48)?;
+    let weights = fixture_weights();
+    let profile = fixture_profile();
+    let wide = pool_storage(&graph, &weights, (64, 256, 2048), 8, 48, &profile)?;
+    let narrow = pool_storage(&graph, &weights, (8, 256, 2048), 8, 48, &profile)?;
+    let quote_of = |width, target_pool: PoolStorage| PooledServingQuote {
+        width,
+        capacity: 256,
+        kv_tokens: 0,
+        prompt_width: 128,
+        target_pool,
+        target_pool_bytes: target_pool.total().unwrap_or(0),
+        draft_pool_bytes: 0,
+        target_worker_bytes: 0,
+        draft_worker_bytes: 0,
+        target_homes_bytes: 0,
+        draft_homes_bytes: 0,
+        graph_headroom_bytes: 0,
+        total_bytes: target_pool.total().unwrap_or(0),
+    };
+    let tight_limit = wide.arena - 1;
+    assert!(tight_limit >= narrow.arena);
+    assert!(!base_pool_fits(&quote_of(64, wide), u64::MAX, tight_limit));
+    assert!(base_pool_fits(&quote_of(8, narrow), u64::MAX, tight_limit));
+    Ok(())
+}
