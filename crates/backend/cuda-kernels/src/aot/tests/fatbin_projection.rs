@@ -962,6 +962,221 @@ fn run_fp8_suite(
     .expect("fp8 gemm");
 }
 
+fn fp8_reference_entry(
+    x_codes: &[f8e4m3fn],
+    x_scales: &[f32],
+    w_codes: &[f8e4m3fn],
+    w_scales: &[f32],
+    (r, o, cols, block): (usize, usize, usize, Option<usize>),
+) -> f32 {
+    block.map_or_else(
+        || {
+            let mut sum = 0.0f32;
+            for c in 0..cols {
+                let xv = fp8_to_f32(x_codes[r * cols + c].to_bits());
+                let wv = fp8_to_f32(w_codes[o * cols + c].to_bits());
+                sum = xv.mul_add(wv, sum);
+            }
+            (sum * x_scales[r]) * w_scales[o]
+        },
+        |b| {
+            let blocks = cols / b;
+            let mut total = 0.0f32;
+            for blk in 0..blocks {
+                let mut part = 0.0f32;
+                for c in (blk * b)..((blk + 1) * b) {
+                    let xv = fp8_to_f32(x_codes[r * cols + c].to_bits());
+                    let wv = fp8_to_f32(w_codes[o * cols + c].to_bits());
+                    part = xv.mul_add(wv, part);
+                }
+                total = part.mul_add(
+                    x_scales[r * blocks + blk] * w_scales[o * blocks + blk],
+                    total,
+                );
+            }
+            total
+        },
+    )
+}
+
+fn run_fp8_mma_case(
+    device: &Device,
+    proj: &dyn Projection,
+    rows: usize,
+    outputs: usize,
+    cols: usize,
+    block: Option<usize>,
+    sample_only: bool,
+) {
+    let blocks = block.map_or(1, |b| cols / b);
+    let x_codes: Vec<f8e4m3fn> = (0..rows * cols)
+        .map(|i| f8e4m3fn::from_bits(f32_to_fp8((idx_f32(i % 13) - 6.0) * 0.125)))
+        .collect();
+    let w_codes: Vec<f8e4m3fn> = (0..outputs * cols)
+        .map(|i| f8e4m3fn::from_bits(f32_to_fp8((idx_f32((i * 3) % 11) - 5.0) * 0.125)))
+        .collect();
+    let x_scales: Vec<f32> = (0..rows * blocks)
+        .map(|i| idx_f32(i % 7).mul_add(0.1, 0.4))
+        .collect();
+    let w_scales: Vec<f32> = (0..outputs * blocks)
+        .map(|i| idx_f32(i % 9).mul_add(0.08, 0.3))
+        .collect();
+
+    let x_codes_dev = device.upload(x_codes.clone()).expect("x_codes");
+    let act_scales_dev = device.upload(x_scales.clone()).expect("x_scales");
+    let w_codes_dev = device.upload(w_codes.clone()).expect("w_codes");
+    let wt_scales_dev = device.upload(w_scales.clone()).expect("w_scales");
+    let out_dev = device.zeros::<f32>(rows * outputs).expect("out");
+
+    run_graph(device, |rec| {
+        let plan = GemmPlan {
+            main_loop: GemmLoop::Plain,
+            rows,
+            outputs,
+            columns: cols,
+            tile: [32, 64],
+        };
+        proj.gemm_fp8_mma(
+            rec,
+            &plan,
+            out_dev.buffer(),
+            (x_codes_dev.operand(), act_scales_dev.buffer()),
+            WeightRef::Fp8 {
+                weight: w_codes_dev.operand(),
+                scales: wt_scales_dev.buffer(),
+            },
+            block,
+        )
+    })
+    .expect("gemm_fp8_mma");
+
+    let got = device.read(&out_dev).expect("read mma out");
+    assert!(
+        got.iter().all(|v| v.is_finite()),
+        "non-finite output for ({rows}, {outputs}, {cols}, {block:?})"
+    );
+    if sample_only {
+        let sample_rows = [0usize, 15, 16, 63, 64, 65, rows / 2, rows - 1];
+        let sample_cols = [
+            0usize,
+            7,
+            8,
+            63,
+            64,
+            127,
+            128,
+            129,
+            outputs / 2,
+            outputs - 1,
+        ];
+        for &r in &sample_rows {
+            for &o in &sample_cols {
+                let want = fp8_reference_entry(
+                    &x_codes,
+                    &x_scales,
+                    &w_codes,
+                    &w_scales,
+                    (r, o, cols, block),
+                );
+                let diff = (got[r * outputs + o] - want).abs();
+                assert!(
+                    diff <= TOL_FP8,
+                    "mma({rows}x{outputs}x{cols},{block:?})[{r},{o}] got={}, want={want}, diff={diff}",
+                    got[r * outputs + o]
+                );
+            }
+        }
+    } else {
+        let mut expected = vec![0.0f32; rows * outputs];
+        for r in 0..rows {
+            for o in 0..outputs {
+                expected[r * outputs + o] = fp8_reference_entry(
+                    &x_codes,
+                    &x_scales,
+                    &w_codes,
+                    &w_scales,
+                    (r, o, cols, block),
+                );
+            }
+        }
+        assert_close(&got, &expected, TOL_FP8, "gemm_fp8_mma");
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_projection_fp8_mma_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    for block in [Some(128usize), None] {
+        // m16 small-M tile, m32 base tile, and saturated m64 tile.
+        run_fp8_mma_case(&device, proj.as_ref(), 13, 71, 256, block, false);
+        run_fp8_mma_case(&device, proj.as_ref(), 35, 131, 256, block, false);
+        run_fp8_mma_case(&device, proj.as_ref(), 515, 2051, 256, block, true);
+    }
+    // Non-64 block size and unaligned K fallbacks on SM89+ and Ampere paths.
+    run_fp8_mma_case(&device, proj.as_ref(), 11, 37, 48, Some(16), false);
+    run_fp8_mma_case(&device, proj.as_ref(), 11, 37, 52, None, false);
+
+    // Vectorized 4-block uint4 FP8 block-128 GEMV path (rows = 1, 4, 8; cols = 512).
+    let (outputs, cols, block) = (35usize, 512usize, 128usize);
+    let blocks = cols / block;
+    let w_codes: Vec<f8e4m3fn> = (0..outputs * cols)
+        .map(|i| f8e4m3fn::from_bits(f32_to_fp8((idx_f32((i * 5) % 11) - 5.0) * 0.125)))
+        .collect();
+    let w_scales: Vec<f32> = (0..outputs * blocks)
+        .map(|i| idx_f32(i % 9).mul_add(0.08, 0.3))
+        .collect();
+    let wt_codes_dev = device.upload(w_codes.clone()).expect("w_codes");
+    let wt_scales_dev = device.upload(w_scales.clone()).expect("w_scales");
+    for rows in [1usize, 4, 8] {
+        let x_codes: Vec<f8e4m3fn> = (0..rows * cols)
+            .map(|i| f8e4m3fn::from_bits(f32_to_fp8((idx_f32(i % 13) - 6.0) * 0.125)))
+            .collect();
+        let x_scales: Vec<f32> = (0..rows * blocks)
+            .map(|i| idx_f32(i % 7).mul_add(0.1, 0.4))
+            .collect();
+        let act_codes_dev = device.upload(x_codes.clone()).expect("act_codes");
+        let act_scales_dev = device.upload(x_scales.clone()).expect("act_scales");
+        let out_dev = device.zeros::<f32>(rows * outputs).expect("out");
+        run_graph(&device, |rec| {
+            let plan = GemmPlan {
+                main_loop: GemmLoop::Plain,
+                rows,
+                outputs,
+                columns: cols,
+                tile: [16, 16],
+            };
+            proj.gemm_fp8(
+                rec,
+                &plan,
+                out_dev.buffer(),
+                (act_codes_dev.operand(), act_scales_dev.buffer()),
+                WeightRef::Fp8 {
+                    weight: wt_codes_dev.operand(),
+                    scales: wt_scales_dev.buffer(),
+                },
+                Some(block),
+            )
+        })
+        .expect("gemv_fp8_4block");
+        let got = device.read(&out_dev).expect("read gemv4");
+        let mut expected = vec![0.0f32; rows * outputs];
+        for r in 0..rows {
+            for o in 0..outputs {
+                expected[r * outputs + o] = fp8_reference_entry(
+                    &x_codes,
+                    &x_scales,
+                    &w_codes,
+                    &w_scales,
+                    (r, o, cols, Some(block)),
+                );
+            }
+        }
+        assert_close(&got, &expected, TOL_FP8, "gemv_fp8_4block");
+    }
+}
+
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_fp4_quant_parity() {

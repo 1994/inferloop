@@ -3,13 +3,17 @@ use std::panic::catch_unwind;
 
 #[test]
 fn narrow_dense_control_geometry_is_not_model_specific() {
-    for shape in [(64, 48, 5120), (64, 16, 96), (64, 32, 4096), (64, 64, 128)] {
-        assert!(
-            narrow_dense_layout("sm_120", shape),
-            "graph-proven control shape {shape:?}"
-        );
+    for architecture in [
+        "sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_103", "sm_120", "sm_121", "sm_130",
+    ] {
+        for shape in [(64, 48, 5120), (64, 16, 96), (64, 32, 4096), (64, 64, 128)] {
+            assert!(
+                narrow_dense_layout(architecture, shape),
+                "graph-proven control shape {shape:?} on {architecture}"
+            );
+        }
     }
-    for architecture in ["sm_100", "sm_90", "sm_121", ""] {
+    for architecture in ["sm_70", "sm_75", "invalid", ""] {
         assert!(!narrow_dense_layout(architecture, (64, 48, 5120)));
     }
     for shape in [

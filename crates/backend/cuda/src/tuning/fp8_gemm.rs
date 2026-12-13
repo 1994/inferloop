@@ -6,7 +6,7 @@ use super::resident_gemm::{MeasurementOrder, PairedTimes, ResidentTuningSession}
 use super::search::{self, Protocol, Record};
 use super::{MAX_REPS, MIN_REPS, REP_MS, WARMUP_MS};
 use crate::constants::AUX_KERNEL_TILE;
-use crate::constants::{PREFILL_LANES, WIDE_PREFILL_LANES};
+use crate::constants::{FP8_MMA_MIN_ROWS, WIDE_PREFILL_LANES};
 pub use crate::device::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
 use crate::kernel_source::identity;
 use crate::kernel_source::jit::JitOptions;
@@ -133,9 +133,8 @@ impl Choice {
             weight: gemm.weight,
             scales: ws,
         };
-        // Prompt-width rows decode both operands to BF16 and reduce on tensor cores; verify
-        // lanes and backends without the MMA kernel keep the scalar tiled kernel.
-        if rows < PREFILL_LANES {
+        // Vectorized GEMV covers up to 8 rows; Tensor Core MMA takes over from 9 rows up.
+        if rows < FP8_MMA_MIN_ROWS {
             return contract
                 .projection
                 .gemm_fp8(

@@ -6,8 +6,10 @@ use infer_ir::{DType, KernelTierStatus};
 fn maps_known_and_unknown_compute_capabilities() {
     assert_eq!(Arch::from_sm(8, 9), Arch::Sm89);
     assert_eq!(Arch::from_sm(9, 0), Arch::Sm90);
+    assert_eq!(Arch::from_sm(10, 1), Arch::Sm101);
     assert_eq!(Arch::from_sm(10, 3), Arch::Sm103);
     assert_eq!(Arch::from_sm(12, 0), Arch::Sm120);
+    assert_eq!(Arch::from_sm(12, 1), Arch::Sm121);
     assert_eq!(Arch::from_sm(9, 1), Arch::Other { major: 9, minor: 1 });
 }
 
@@ -15,6 +17,8 @@ fn maps_known_and_unknown_compute_capabilities() {
 fn names_architectures_for_manifests() {
     assert_eq!(Arch::Sm89.name(), "sm_89");
     assert_eq!(Arch::Sm100.name(), "sm_100");
+    assert_eq!(Arch::Sm101.name(), "sm_101");
+    assert_eq!(Arch::Sm121.name(), "sm_121");
     assert_eq!(Arch::Other { major: 9, minor: 1 }.name(), "sm_91");
 }
 
@@ -22,11 +26,12 @@ fn names_architectures_for_manifests() {
 fn parses_driver_names_and_rejects_anything_else() {
     assert_eq!(Arch::from_sm_name("sm_89"), Some(Arch::Sm89));
     assert_eq!(Arch::from_sm_name("sm_120"), Some(Arch::Sm120));
+    assert_eq!(Arch::from_sm_name("sm_121"), Some(Arch::Sm121));
     assert_eq!(
-        Arch::from_sm_name("sm_121"),
+        Arch::from_sm_name("sm_130"),
         Some(Arch::Other {
-            major: 12,
-            minor: 1
+            major: 13,
+            minor: 0
         })
     );
     assert_eq!(Arch::from_sm_name("sm_"), None);
@@ -54,7 +59,14 @@ fn image_program_selection_uses_compute_capability_and_driver() -> Result<()> {
 
 #[test]
 fn native_fp4_is_a_capability_not_a_storage_policy() {
-    for blackwell in [Arch::Sm100, Arch::Sm103, Arch::Sm120] {
+    for blackwell in [
+        Arch::Sm100,
+        Arch::Sm101,
+        Arch::Sm103,
+        Arch::Sm120,
+        Arch::Sm121,
+        Arch::from_sm(13, 0),
+    ] {
         assert!(blackwell.supports_compute(DType::Fp4E2M1));
         assert!(blackwell.supports_compute(DType::Fp8E4M3));
         assert!(blackwell.require_native_nvfp4().is_ok());
@@ -64,9 +76,12 @@ fn native_fp4_is_a_capability_not_a_storage_policy() {
         assert!(!fp8_only.supports_compute(DType::Fp4E2M1));
         assert!(fp8_only.require_native_nvfp4().is_err());
     }
-    assert!(!Arch::from_sm(99, 9).supports_compute(DType::Fp4E2M1));
-    assert!(Arch::from_sm(99, 9).supports_compute(DType::Bf16));
-    assert!(Arch::from_sm(99, 9).require_native_nvfp4().is_err());
+    for bf16_only in [Arch::Sm75, Arch::Sm80, Arch::Sm86] {
+        assert!(!bf16_only.supports_compute(DType::Fp4E2M1));
+        assert!(!bf16_only.supports_compute(DType::Fp8E4M3));
+        assert!(bf16_only.supports_compute(DType::Bf16));
+        assert!(bf16_only.require_native_nvfp4().is_err());
+    }
 }
 
 #[test]
@@ -133,13 +148,20 @@ fn hardware_support_table_reports_kernel_tiers_and_roofline_rates() {
     assert!(rtx5090.kernels.native_nvfp4);
     assert!(h200.kernels.simt_attention && a100.kernels.simt_attention);
 
+    let rtx5090_rates = rtx5090.tensor_rates.expect("Sm120 tensor rates");
     let future = Arch::from_sm(13, 0).hardware_support();
     assert!(
         future.kernels.fatbins_sm75
             && future.kernels.fatbins_sm80
             && future.kernels.pdl_and_clusters
+            && future.kernels.native_fp8
+            && future.kernels.native_nvfp4
+            && future.kernels.fused_draft
+            && future.kernels.narrow_dense
     );
     assert!(future.tensor_rates.is_none());
+    let gb10_rates = Arch::Sm121.tensor_rates().expect("Sm121 tensor rates");
+    assert_eq!(gb10_rates, rtx5090_rates);
 }
 
 #[test]
@@ -201,6 +223,31 @@ fn kernel_matrix_reports_flashinfer_and_roofline_tiers() {
 }
 
 #[test]
+fn centralized_capabilities_cover_all_ampere_plus_and_generations() {
+    assert!(!Arch::Sm75.qualifies_fused_draft() && !Arch::Sm75.qualifies_narrow_dense());
+    assert_eq!(Arch::from_sm(6, 1).tensor_core_generation(), None);
+    assert_eq!(Arch::Sm70.tensor_core_generation(), Some(1));
+    assert_eq!(Arch::Sm75.tensor_core_generation(), Some(2));
+    for (arch, expected_gen) in [
+        (Arch::Sm80, 3),
+        (Arch::Sm86, 3),
+        (Arch::Sm89, 4),
+        (Arch::Sm90, 4),
+        (Arch::Sm100, 5),
+        (Arch::Sm101, 5),
+        (Arch::Sm103, 5),
+        (Arch::Sm120, 5),
+        (Arch::Sm121, 5),
+        (Arch::from_sm(13, 0), 5),
+    ] {
+        assert!(arch.qualifies_fused_draft(), "{arch:?} fused draft");
+        assert!(arch.qualifies_narrow_dense(), "{arch:?} narrow dense");
+        assert!(arch.supports_encoder_ops(), "{arch:?} encoder ops");
+        assert_eq!(arch.tensor_core_generation(), Some(expected_gen));
+    }
+}
+
+#[test]
 fn encoder_ops_support_ampere_and_newer_architectures() {
     assert!(!Arch::Sm70.supports_encoder_ops());
     assert!(!Arch::Sm75.supports_encoder_ops());
@@ -210,8 +257,10 @@ fn encoder_ops_support_ampere_and_newer_architectures() {
         Arch::Sm89,
         Arch::Sm90,
         Arch::Sm100,
+        Arch::Sm101,
         Arch::Sm103,
         Arch::Sm120,
+        Arch::Sm121,
         Arch::from_sm(13, 0),
     ] {
         assert!(

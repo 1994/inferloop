@@ -6,7 +6,7 @@ use super::super::capture::error as capture_error;
 use super::quant_reuse::{CaptureQuantReuse, QuantKey, QuantKind, QuantPairRole};
 use crate::constants::NVFP4_QUANT_CODES_TILE;
 use crate::constants::NVFP4_QUANT_SCALES_TILE;
-use crate::constants::{FP8_BLOCK_COLUMNS, PREFILL_LANES};
+use crate::constants::{FP8_BLOCK_COLUMNS, FP8_MMA_MIN_ROWS};
 use crate::resident::norm_fp4;
 use infer_cuda_kernels::contract::{
     Buffer, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8, Fp8QuantKind, Fp8QuantPlan, GemmLoop,
@@ -792,7 +792,7 @@ fn record_fp8_block(
         columns,
         tile: native_tile(rows),
     };
-    if rows < PREFILL_LANES {
+    if rows < FP8_MMA_MIN_ROWS {
         return contract
             .projection
             .gemm_fp8(

@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 32] = [
+const ENTRIES: [&str; 34] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -55,6 +55,8 @@ const ENTRIES: [&str; 32] = [
     "proj_fp8_w8a32",
     "proj_gemm_fp8",
     "proj_gemm_fp8_mma",
+    "proj_gemm_fp8_mma_m16",
+    "proj_gemm_fp8_mma_m64",
     "proj_gemv_fp8_m1",
     "proj_gemv_fp8_m8",
     "proj_nvfp4_w4a32",
@@ -74,11 +76,54 @@ const GEMV_FP8_THREADS: u32 = 128;
 const GEMV_FP8_MAX_ROWS: usize = 8;
 const GEMV_FP8_CHANNEL_ALIGN: usize = 16;
 const GEMV_FP8_BLOCK_ALIGN: usize = 128;
+/// Rows one `proj_gemm_fp8_mma_m16` block covers.
+const TILE_ROWS_MMA_M16: usize = 16;
+/// Outputs one `proj_gemm_fp8_mma_m16` block covers.
+const TILE_OUTPUTS_MMA_M16: usize = 64;
 /// Rows one `proj_gemm_fp8_mma` block covers.
 const TILE_ROWS_MMA: usize = 32;
 /// Outputs one `proj_gemm_fp8_mma` block covers.
 const TILE_OUTPUTS_MMA: usize = 64;
 const THREADS_MMA_FP8: u32 = 128;
+/// Rows one `proj_gemm_fp8_mma_m64` block covers.
+const TILE_ROWS_MMA_M64: usize = 64;
+/// Outputs one `proj_gemm_fp8_mma_m64` block covers.
+const TILE_OUTPUTS_MMA_M64: usize = 128;
+const THREADS_MMA_FP8_M64: u32 = 256;
+/// Maximum prompt rows routed unconditionally to the small-M (`16x64`) FP8 MMA tile.
+const MMA_FP8_M16_MAX_ROWS: usize = 24;
+/// Minimum prompt rows before upgrading saturated shapes to the `64x128` FP8 MMA tile.
+const MMA_FP8_M64_MIN_ROWS: usize = 128;
+/// CTA count threshold where wider tiles keep high SM occupancy across data-center/workstation GPUs.
+const MMA_FP8_SATURATION_CTAS: usize = 128;
+
+const fn fp8_mma_dispatch(rows: usize, outputs: usize) -> (&'static str, usize, usize, u32) {
+    let m32_ctas = outputs.div_ceil(TILE_OUTPUTS_MMA) * rows.div_ceil(TILE_ROWS_MMA);
+    if rows <= MMA_FP8_M16_MAX_ROWS || (rows <= TILE_ROWS_MMA && m32_ctas < MMA_FP8_SATURATION_CTAS)
+    {
+        return (
+            "proj_gemm_fp8_mma_m16",
+            TILE_ROWS_MMA_M16,
+            TILE_OUTPUTS_MMA_M16,
+            THREADS_MMA_FP8,
+        );
+    }
+    let m64_ctas = outputs.div_ceil(TILE_OUTPUTS_MMA_M64) * rows.div_ceil(TILE_ROWS_MMA_M64);
+    if rows >= MMA_FP8_M64_MIN_ROWS && m64_ctas >= MMA_FP8_SATURATION_CTAS {
+        return (
+            "proj_gemm_fp8_mma_m64",
+            TILE_ROWS_MMA_M64,
+            TILE_OUTPUTS_MMA_M64,
+            THREADS_MMA_FP8_M64,
+        );
+    }
+    (
+        "proj_gemm_fp8_mma",
+        TILE_ROWS_MMA,
+        TILE_OUTPUTS_MMA,
+        THREADS_MMA_FP8,
+    )
+}
 /// Rows one `proj_gemm_fp4_mma` block covers.
 const FP4_MMA_ROWS: usize = 128;
 /// Outputs one `proj_gemm_fp4_mma` block covers.
@@ -1581,14 +1626,15 @@ impl Projection for FatbinProjection {
         recording.retain(codes.1);
         recording.retain(w_codes);
         recording.retain(w_scales);
-        let gx = u32_of(outputs.div_ceil(TILE_OUTPUTS_MMA))?;
-        let gy = u32_of(rows.div_ceil(TILE_ROWS_MMA))?;
+        let (entry, tile_m, tile_n, threads) = fp8_mma_dispatch(rows, outputs);
+        let gx = u32_of(outputs.div_ceil(tile_n))?;
+        let gy = u32_of(rows.div_ceil(tile_m))?;
         launch_record(
             self.ordinal,
             recording,
-            "proj_gemm_fp8_mma",
+            entry,
             (gx, gy, 1),
-            (THREADS_MMA_FP8, 1, 1),
+            (threads, 1, 1),
             vec![
                 Argument::buffer(out),
                 Argument::buffer(codes.0),

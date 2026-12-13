@@ -15,8 +15,10 @@ pub enum Arch {
     Sm89,
     Sm90,
     Sm100,
+    Sm101,
     Sm103,
     Sm120,
+    Sm121,
     Other { major: u32, minor: u32 },
 }
 
@@ -52,8 +54,18 @@ const SM120_BF16: u128 = 512;
 const FATBIN_SM75_MIN: u32 = 75;
 /// Minimum compute capability for `sm_80+` Ampere+ multi-architecture fatbins.
 const FATBIN_SM80_MIN: u32 = 80;
+/// Minimum compute capability for native FP8 Tensor Core compute (`sm_89+`).
+const NATIVE_FP8_MIN_SM: u32 = 89;
 /// Minimum compute capability for Hopper+ PDL and thread-block clusters.
 const SM90_MIN: u32 = 90;
+/// Minimum compute capability for native FP4 Tensor Core compute (`sm_100+`).
+const NATIVE_FP4_MIN_SM: u32 = 100;
+/// Tensor Core generations keyed from architectural compute capability thresholds.
+const TC_GEN_1: u16 = 1;
+const TC_GEN_2: u16 = 2;
+const TC_GEN_3: u16 = 3;
+const TC_GEN_4: u16 = 4;
+const TC_GEN_5: u16 = 5;
 /// The existing two-term F32 input decomposition uses two BF16 MMA products.
 const DENSE_PRODUCTS: u128 = 2;
 
@@ -107,8 +119,12 @@ pub struct KernelSupport {
     pub simt_attention: bool,
     /// Native FP8 Tensor Core compute (`sm_89+`).
     pub native_fp8: bool,
-    /// Native FP4 Tensor Core compute (`sm_100`, `sm_103`, `sm_120`).
+    /// Native FP4 Tensor Core compute (`sm_100+`).
     pub native_nvfp4: bool,
+    /// Fused draft-target projection graph lowering (`sm_80+`).
+    pub fused_draft: bool,
+    /// Narrow prompt dense projection layout (`sm_80+`).
+    pub narrow_dense: bool,
 }
 
 /// Complete architectural capability summary for one CUDA device target.
@@ -128,8 +144,10 @@ const SM_86: (u32, u32) = (8, 6);
 const SM_89: (u32, u32) = (8, 9);
 const SM_90: (u32, u32) = (9, 0);
 const SM_100: (u32, u32) = (10, 0);
+const SM_101: (u32, u32) = (10, 1);
 const SM_103: (u32, u32) = (10, 3);
 const SM_120: (u32, u32) = (12, 0);
+const SM_121: (u32, u32) = (12, 1);
 
 impl Arch {
     /// Map a driver-reported compute capability to a known profile.
@@ -143,8 +161,10 @@ impl Arch {
             SM_89 => Self::Sm89,
             SM_90 => Self::Sm90,
             SM_100 => Self::Sm100,
+            SM_101 => Self::Sm101,
             SM_103 => Self::Sm103,
             SM_120 => Self::Sm120,
+            SM_121 => Self::Sm121,
             _ => Self::Other { major, minor },
         }
     }
@@ -163,16 +183,19 @@ impl Arch {
     /// model provider and resolved against this answer.
     #[must_use]
     pub const fn compute_dtypes(self) -> &'static [DType] {
-        match self {
-            Self::Sm100 | Self::Sm103 | Self::Sm120 => &[
+        let sm = self.compute_capability();
+        if sm >= NATIVE_FP4_MIN_SM {
+            &[
                 DType::F32,
                 DType::Bf16,
                 DType::Fp8E4M3,
                 DType::Fp8E5M2,
                 DType::Fp4E2M1,
-            ],
-            Self::Sm89 | Self::Sm90 => &[DType::F32, DType::Bf16, DType::Fp8E4M3, DType::Fp8E5M2],
-            _ => &[DType::F32, DType::Bf16],
+            ]
+        } else if sm >= NATIVE_FP8_MIN_SM {
+            &[DType::F32, DType::Bf16, DType::Fp8E4M3, DType::Fp8E5M2]
+        } else {
+            &[DType::F32, DType::Bf16]
         }
     }
 
@@ -184,18 +207,20 @@ impl Arch {
 
     /// Gate the FP4 tile type before allocating launch output.
     /// # Errors
-    /// Hopper cannot execute native FP4; other profiles require validation.
+    /// Pre-Blackwell architectures (`< sm_100`) have no native FP4 tensor cores.
     pub fn require_native_nvfp4(self) -> Result<()> {
-        match self {
-            Self::Sm100 | Self::Sm103 | Self::Sm120 => Ok(()),
-            Self::Sm90 => Err(Error::unsupported(
-                "sm_90 has no native FP4 type; use the DecodedBf16 model-loading policy",
-            )),
-            other => Err(Error::unsupported(format!(
-                "native NVFP4 target {} has not been validated by this backend",
-                other.name()
-            ))),
+        if self.compute_capability() >= NATIVE_FP4_MIN_SM {
+            return Ok(());
         }
+        if matches!(self, Self::Sm90) {
+            return Err(Error::unsupported(
+                "sm_90 has no native FP4 type; use the DecodedBf16 model-loading policy",
+            ));
+        }
+        Err(Error::unsupported(format!(
+            "native NVFP4 requires sm_100+ (found {})",
+            self.name()
+        )))
     }
 
     /// Whether the portable `sm_80+` canonical FP8 SIMT attention fatbins support this device.
@@ -204,16 +229,35 @@ impl Arch {
         self.compute_capability() >= FATBIN_SM80_MIN
     }
 
-    /// Whether the fused draft projection has been qualified on this device.
+    /// Whether the fused draft projection is supported by this device (`sm_80+`).
     #[must_use]
     pub const fn qualifies_fused_draft(self) -> bool {
-        matches!(self, Self::Sm90 | Self::Sm120)
+        self.hardware_support().kernels.fused_draft
     }
 
-    /// Whether narrow prompt graphs have been qualified to use the dense layout on this device.
+    /// Whether narrow prompt graphs qualify to use the dense layout on this device (`sm_80+`).
     #[must_use]
     pub const fn qualifies_narrow_dense(self) -> bool {
-        matches!(self, Self::Sm120)
+        self.hardware_support().kernels.narrow_dense
+    }
+
+    /// Tensor Core generation implied by the compute capability.
+    #[must_use]
+    pub const fn tensor_core_generation(self) -> Option<u16> {
+        let sm = self.compute_capability();
+        if sm >= NATIVE_FP4_MIN_SM {
+            Some(TC_GEN_5)
+        } else if sm >= NATIVE_FP8_MIN_SM {
+            Some(TC_GEN_4)
+        } else if sm >= FATBIN_SM80_MIN {
+            Some(TC_GEN_3)
+        } else if sm >= FATBIN_SM75_MIN {
+            Some(TC_GEN_2)
+        } else if sm >= PORTABLE_IMAGE_MIN_SM {
+            Some(TC_GEN_1)
+        } else {
+            None
+        }
     }
 
     /// Tensor core rates, when they are uniquely determined by compute capability and sourced from
@@ -248,7 +292,7 @@ impl Arch {
                 fp8: Some(SM100_FP8),
                 dense: SM100_BF16 / DENSE_PRODUCTS,
             }),
-            Self::Sm120 => Some(TensorRates {
+            Self::Sm120 | Self::Sm121 => Some(TensorRates {
                 normalization: SM120_FP4,
                 fp4: Some(SM120_FP4),
                 fp8: Some(SM120_FP8),
@@ -269,11 +313,10 @@ impl Arch {
             flashinfer_prefill: sm >= FATBIN_SM80_MIN,
             flashinfer_qsa: sm >= FATBIN_SM80_MIN,
             simt_attention: self.has_simt_artifacts(),
-            native_fp8: matches!(
-                self,
-                Self::Sm89 | Self::Sm90 | Self::Sm100 | Self::Sm103 | Self::Sm120
-            ),
-            native_nvfp4: matches!(self, Self::Sm100 | Self::Sm103 | Self::Sm120),
+            native_fp8: sm >= NATIVE_FP8_MIN_SM,
+            native_nvfp4: sm >= NATIVE_FP4_MIN_SM,
+            fused_draft: sm >= FATBIN_SM80_MIN,
+            narrow_dense: sm >= FATBIN_SM80_MIN,
         };
         HardwareSupport {
             arch: self,
@@ -363,8 +406,10 @@ impl Arch {
             Self::Sm89 => SM_89,
             Self::Sm90 => SM_90,
             Self::Sm100 => SM_100,
+            Self::Sm101 => SM_101,
             Self::Sm103 => SM_103,
             Self::Sm120 => SM_120,
+            Self::Sm121 => SM_121,
             Self::Other { major, minor } => (major, minor),
         };
         major * SM_MAJOR_SCALE + minor
@@ -381,8 +426,10 @@ impl Arch {
             Self::Sm89 => "sm_89".to_owned(),
             Self::Sm90 => "sm_90".to_owned(),
             Self::Sm100 => "sm_100".to_owned(),
+            Self::Sm101 => "sm_101".to_owned(),
             Self::Sm103 => "sm_103".to_owned(),
             Self::Sm120 => "sm_120".to_owned(),
+            Self::Sm121 => "sm_121".to_owned(),
             Self::Other { major, minor } => format!("sm_{major}{minor}"),
         }
     }
