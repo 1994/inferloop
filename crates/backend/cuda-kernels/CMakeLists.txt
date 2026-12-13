@@ -17,7 +17,8 @@ set(INFER_ALLOW_SPILL_BYTES "0" CACHE STRING "Maximum allowed ptxas register spi
 set(INFER_NVCC_LAUNCHER "" CACHE FILEPATH "Optional compiler cache launcher (sccache or ccache)")
 
 if(NOT INFER_NVCC)
-    find_program(INFER_NVCC NAMES nvcc HINTS /opt/cuda/bin /usr/local/cuda/bin REQUIRED)
+    find_program(_infer_nvcc_found NAMES nvcc HINTS /opt/cuda/bin /usr/local/cuda/bin REQUIRED)
+    set(INFER_NVCC "${_infer_nvcc_found}")
 endif()
 if(NOT INFER_PYTHON)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
