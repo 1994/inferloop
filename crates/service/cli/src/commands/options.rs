@@ -107,40 +107,6 @@ pub struct ReplayOptions {
     pub host_memory_mib: u64,
 }
 #[derive(clap::Args)]
-pub struct ProfileOptions {
-    /// Model package directory or GGUF file to inspect and profile with per-kernel GPU timing.
-    #[arg(value_name = "MODEL_PATH", conflicts_with_all = ["package", "journal"])]
-    pub model_path: Option<PathBuf>,
-    /// Model package path (alternative to positional `MODEL_PATH`).
-    #[arg(long, conflicts_with = "model_path")]
-    pub package: Option<PathBuf>,
-    /// Replay journal actions instead of running the live GPU kernel probe (requires `--output`).
-    #[arg(long, requires = "output")]
-    pub journal: Option<PathBuf>,
-    /// Write the JSON profile or trace report to `PATH`.
-    #[arg(long)]
-    pub output: Option<PathBuf>,
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-    /// Skip the runtime node-level timing probe and inspect only environment, libraries, and bindings.
-    #[arg(long, default_value_t = false)]
-    pub static_only: bool,
-    /// Print the full GPU architecture x CUDA driver kernel compatibility matrix.
-    #[arg(long, default_value_t = false)]
-    pub matrix: bool,
-    /// Prompt tokens used by the single-request node-level latency probe.
-    #[arg(long, default_value_t = DEFAULT_DIAGNOSE_PROMPT_TOKENS)]
-    pub prompt_tokens: usize,
-    /// Output tokens generated during the single-request node-level latency probe.
-    #[arg(long, default_value_t = DEFAULT_DIAGNOSE_DECODE_TOKENS)]
-    pub decode_tokens: usize,
-    /// Emit structured JSON instead of a human-readable report.
-    #[arg(long, default_value_t = false)]
-    pub json: bool,
-    #[arg(long, default_value_t = 0)]
-    pub host_memory_mib: u64,
-}
-#[derive(clap::Args)]
 pub struct BenchmarkOptions {
     #[arg(long, default_value_t = crate::constants::DEFAULT_BENCHMARK_REQUESTS)]
     pub requests: usize,

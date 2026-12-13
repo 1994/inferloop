@@ -103,8 +103,6 @@ pub enum Command {
     Verify(commands::VerifyOptions),
     /// Replay journal actions, or resume a quiescent execution checkpoint.
     Replay(commands::ReplayOptions),
-    /// Profile GPU kernel latency & bindings (`infer diagnose`), or export a `--journal` Perfetto trace.
-    Profile(commands::ProfileOptions),
     /// Measure B3 CPU reference engine throughput and request latency.
     Benchmark(commands::BenchmarkOptions),
     /// Gate a candidate benchmark with correctness and latency constraints.

@@ -111,8 +111,6 @@ pub fn execute(command: Command, backend_choice: backend::Selection) -> Result<(
         #[cfg(native_backend)]
         Command::Replay(options) => commands::replay(options, backend_choice),
         #[cfg(native_backend)]
-        Command::Profile(options) => commands::profile(options, backend_choice),
-        #[cfg(native_backend)]
         Command::Benchmark(options) => commands::benchmark(options, backend_choice),
         Command::Compare(options) => commands::compare(options),
         Command::InspectModel(options) => commands::inspect_model(options),

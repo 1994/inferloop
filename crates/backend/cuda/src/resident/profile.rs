@@ -1,7 +1,7 @@
 //! Optional per-node CUDA event timing inside captured prefill, decode, and verify graphs.
 //!
 //! Enabled either by `DeviceTimingMode::Node` (forwarding `TimedSegment`s into `DeviceTimer`
-//! for `infer diagnose` / `infer profile`) or by setting `INFER_CUDA_PREFILL_PROFILE` to a
+//! for `infer diagnose`) or by setting `INFER_CUDA_PREFILL_PROFILE` to a
 //! writable JSONL path. When neither is active no events are created, no graph nodes change, and
 //! runtime overhead is zero.
 

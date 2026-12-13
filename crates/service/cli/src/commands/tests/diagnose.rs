@@ -321,46 +321,29 @@ fn aggregate_hotspots_falls_back_to_phase_intervals_without_segments() {
 }
 
 #[test]
-fn cli_parses_unified_profile_and_legacy_journal_forms() {
-    let unified = Cli::try_parse_from([
+fn cli_parses_diagnose_output_and_rejects_removed_profile_subcommand() {
+    let parsed = Cli::try_parse_from([
         "infer",
-        "profile",
+        "diagnose",
         "/models/qwen",
         "--prompt-tokens",
         "128",
         "--output",
-        "/tmp/profile.json",
+        "/tmp/report.json",
     ])
     .and_then(Cli::into_command)
-    .expect("parse unified profile");
-    match unified {
-        Command::Profile(opts) => {
+    .expect("parse diagnose with output");
+    match parsed {
+        Command::Diagnose(opts) => {
             assert_eq!(opts.model_path.as_deref(), Some(Path::new("/models/qwen")));
-            assert!(opts.journal.is_none());
-            assert_eq!(opts.output.as_deref(), Some(Path::new("/tmp/profile.json")));
+            assert_eq!(opts.output.as_deref(), Some(Path::new("/tmp/report.json")));
             assert_eq!(opts.prompt_tokens, 128);
         }
-        _ => panic!("expected Profile command"),
+        _ => panic!("expected Diagnose command"),
     }
 
-    let legacy = Cli::try_parse_from([
-        "infer",
-        "profile",
-        "--journal",
-        "/tmp/journal.json",
-        "--output",
-        "/tmp/trace.json",
-    ])
-    .and_then(Cli::into_command)
-    .expect("parse journal profile");
-    match legacy {
-        Command::Profile(opts) => {
-            assert_eq!(
-                opts.journal.as_deref(),
-                Some(Path::new("/tmp/journal.json"))
-            );
-            assert_eq!(opts.output.as_deref(), Some(Path::new("/tmp/trace.json")));
-        }
-        _ => panic!("expected Profile command"),
-    }
+    assert!(
+        Cli::try_parse_from(["infer", "profile", "/models/qwen"]).is_err(),
+        "redundant `profile` subcommand should be removed"
+    );
 }
