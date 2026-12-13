@@ -22,34 +22,75 @@ use std::time::Instant;
 const DRIVER_MAJOR_DIVISOR: u32 = 1000;
 /// Divisor extracting the minor CUDA driver API version from the remainder.
 const DRIVER_MINOR_DIVISOR: u32 = 10;
+/// Initial attempt plus staged fallbacks: drop automatic MTP first, then BF16 `FlashInfer`.
+const MAX_AUTOMATIC_LOAD_ATTEMPTS: usize = 3;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct AutoProfileState {
+    pub(super) mtp_active: bool,
+    pub(super) bf16_attention: bool,
+}
+
+pub(super) fn next_conservative_selection(
+    selection: &Selection,
+    auto: AutoProfileState,
+) -> Option<(Selection, &'static str)> {
+    if auto.mtp_active {
+        let preserved_attention = selection.attention_profile.or_else(|| {
+            auto.bf16_attention
+                .then_some(super::CudaAttentionProfile::Bf16)
+        });
+        return Some((
+            Selection {
+                num_speculative_tokens: Some(super::SpeculativeTokens::Depth(0)),
+                attention_profile: preserved_attention,
+                ..selection.clone()
+            },
+            "automatic execution profile with MTP did not fit; retrying without MTP while preserving fast BF16 attention",
+        ));
+    }
+    if auto.bf16_attention {
+        return Some((
+            Selection {
+                num_speculative_tokens: selection
+                    .num_speculative_tokens
+                    .or(Some(super::SpeculativeTokens::Depth(0))),
+                attention_profile: Some(super::CudaAttentionProfile::Canonical),
+                ..selection.clone()
+            },
+            "automatic BF16 attention profile did not fit; retrying canonical attention without MTP",
+        ));
+    }
+    None
+}
 
 pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<SelectedBackend> {
-    let mut automatic_fast = false;
-    let result = load_once(path, memory_bytes, selection, &mut automatic_fast);
-    if automatic_fast
-        && let Err(error) = &result
-        && may_be_device_shortage(error)
-    {
-        tracing::warn!(target: "infer::load", %error,
-            "automatic execution profile did not fit; retrying canonical attention without MTP");
-        let recovery = open_device(selection.device)?;
-        recovery.synchronize()?;
-        drop(recovery);
-        let conservative = Selection {
-            num_speculative_tokens: Some(super::SpeculativeTokens::Depth(0)),
-            attention_profile: Some(super::CudaAttentionProfile::Canonical),
-            ..selection.clone()
-        };
-        return load_once(path, memory_bytes, &conservative, &mut automatic_fast);
+    let mut current = selection.clone();
+    for _attempt in 0..MAX_AUTOMATIC_LOAD_ATTEMPTS {
+        let mut auto = AutoProfileState::default();
+        match load_once(path, memory_bytes, &current, &mut auto) {
+            Ok(backend) => return Ok(backend),
+            Err(error) if may_be_device_shortage(&error) => {
+                let Some((next, reason)) = next_conservative_selection(&current, auto) else {
+                    return Err(error);
+                };
+                tracing::warn!(target: "infer::load", %error, "{reason}");
+                let recovery = open_device(current.device)?;
+                recovery.synchronize()?;
+                drop(recovery);
+                current = next;
+            }
+            Err(error) => return Err(error),
+        }
     }
-    result
+    Err(Error::invariant("automatic CUDA load retry loop exhausted"))
 }
 
 fn load_once(
     path: &Path,
     memory_bytes: u64,
     selection: &Selection,
-    automatic_fast: &mut bool,
+    auto: &mut AutoProfileState,
 ) -> Result<SelectedBackend> {
     if selection.num_gpu_blocks_override.is_some() || selection.upload_staging_mib.is_some() {
         return Err(Error::unsupported(
@@ -72,15 +113,8 @@ fn load_once(
     });
     let limit = requested.min(free.saturating_sub(GIB_U64));
     let budget = LoadBudget { limit, free, total };
-    let (summary, package) = preflight_and_report(
-        path,
-        &device,
-        budget,
-        limit,
-        memory_bytes,
-        selection,
-        automatic_fast,
-    )?;
+    let (summary, package) =
+        preflight_and_report(path, &device, budget, limit, memory_bytes, selection, auto)?;
     let loaded = LoadedModel::open_package(
         device,
         package,
@@ -120,11 +154,12 @@ fn load_once(
         "model loaded"
     );
     let is_encoder = loaded.is_encoder();
+    let require_pool = (auto.bf16_attention || auto.mtp_active) && !is_encoder;
     let backend = resident_backend(
         loaded,
         state_budget,
         maximum_states,
-        *automatic_fast && !is_encoder,
+        require_pool,
         selection.max_num_seqs.is_none(),
         if is_encoder {
             super::PoolCapture::OnDemand
@@ -143,7 +178,7 @@ fn preflight_and_report(
     limit: u64,
     memory_bytes: u64,
     selection: &Selection,
-    automatic_fast: &mut bool,
+    auto: &mut AutoProfileState,
 ) -> Result<(PackageSummary, QuantizedPackage)> {
     tracing::info!(
         target: "infer::load",
@@ -166,9 +201,11 @@ fn preflight_and_report(
         elapsed_ms = u64::try_from(metadata_started.elapsed().as_millis()).unwrap_or(u64::MAX),
         "reading checkpoint metadata finished"
     );
-    *automatic_fast = selection.num_speculative_tokens.is_none()
-        && selection.attention_profile.is_none()
-        && summary.attention_profile == super::CudaAttentionProfile::Bf16;
+    *auto = AutoProfileState {
+        mtp_active: selection.num_speculative_tokens.is_none() && summary.mtp_depth > 0,
+        bf16_attention: selection.attention_profile.is_none()
+            && summary.attention_profile == super::CudaAttentionProfile::Bf16,
+    };
     report_environment(device.profile()?, budget, selection, memory_bytes, &summary);
     report_model(path, &summary);
     Ok((summary, package))
