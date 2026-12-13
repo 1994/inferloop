@@ -47,7 +47,9 @@ impl BatchBuilder<'_> {
         let state = node.states.first()?;
         let operands = !self.weights.constants.contains_key(&node.inputs[0])
             && self.weights.kv_scales.contains_key(state)
-            && caches.iter().all(|cache| cache.contains_key(state));
+            && caches
+                .iter()
+                .all(|cache| matches!(cache.get(state), Some(NarrowState::Fp8(_))));
         let mode = Mode::Verify {
             lanes: verify,
             operands,

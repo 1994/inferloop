@@ -380,7 +380,7 @@ impl PromptBurst {
         // The worker's workspace already holds its quantization rows; graphs share one stream.
         nvfp4.ensure_width(device, graph, weights, rows)?;
         nvfp4.ensure_width(device, graph, weights, segments)?;
-        nvfp4.prepare_prompt_rows(device, graph, weights, rows)?;
+        nvfp4.prepare_prompt_rows(device, graph, weights, rows, false)?;
         let reach = programs
             .iter()
             .map(|program| program::reach(capacity, program.fp8_states()))

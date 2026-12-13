@@ -717,3 +717,179 @@ fn fatbin_attention_dense_and_pooled() {
     verify_dense_sdpa(&device, HEADS, KV_HEADS, DIM);
     verify_pooled_slot(&device, HEADS, KV_HEADS, DIM);
 }
+
+#[test]
+fn split_partial_launch_geometry_shares_verify_candidates_within_warp_budget() {
+    use crate::aot::attention::split_partial_launch_geometry;
+
+    assert_eq!(
+        split_partial_launch_geometry(8, 2, 60, false, 3).expect("gqa4 60 lanes"),
+        (40, 384)
+    );
+    assert_eq!(
+        split_partial_launch_geometry(8, 2, 3, false, 3).expect("gqa4 3 lanes"),
+        (2, 384)
+    );
+    assert_eq!(
+        split_partial_launch_geometry(16, 2, 12, false, 3).expect("gqa8 12 lanes"),
+        (24, 256)
+    );
+    assert_eq!(
+        split_partial_launch_geometry(8, 2, 4, true, 1).expect("per_lane 4 lanes"),
+        (8, 128)
+    );
+}
+
+fn synthetic_values(len: usize, mul: usize, add: usize, period: usize, center: f32) -> Vec<f32> {
+    (0..len)
+        .map(|i| (idx_f32((i * mul + add) % period) - center) * 0.05)
+        .collect()
+}
+
+fn assert_bf16_verify_slots(
+    got: &[f32],
+    (k_host, v_host, q_host): (&[f32], &[f32], &[f32]),
+    (heads, kv_heads, dim): (usize, usize, usize),
+    slot_positions: &[(usize, usize)],
+) {
+    let row_elems = heads * dim;
+    for &(slot, positions) in slot_positions {
+        let mut hist_k = vec![0.0f32; kv_heads * BLOCK_CAP * dim];
+        let mut hist_v = vec![0.0f32; kv_heads * BLOCK_CAP * dim];
+        for pos in 0..positions {
+            let lane = slot * VERIFY_LANES + pos;
+            for kv in 0..kv_heads {
+                let src = (lane * kv_heads + kv) * dim;
+                let dst = (kv * BLOCK_CAP + pos) * dim;
+                for col in 0..dim {
+                    hist_k[dst + col] = bf16::from_f32(k_host[src + col]).to_f32();
+                    hist_v[dst + col] = bf16::from_f32(v_host[src + col]).to_f32();
+                }
+            }
+        }
+        for pos in 0..VERIFY_LANES {
+            let lane = slot * VERIFY_LANES + pos;
+            let slice = &got[lane * row_elems..(lane + 1) * row_elems];
+            if pos >= positions {
+                assert_close(slice, &vec![0.0f32; row_elems], TOL_HALF, "bf16 inactive");
+            } else {
+                let want = scalar_gqa_ref(
+                    &q_host[lane * row_elems..(lane + 1) * row_elems],
+                    &hist_k,
+                    &hist_v,
+                    [heads, kv_heads, dim],
+                    [0, pos],
+                );
+                assert_close(slice, &want, TOL_HALF, "bf16 verify lane");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
+fn lanes_bf16_verify_gqa4_dim256_matches_scalar_reference() {
+    const HEADS: usize = 8;
+    const KV_HEADS: usize = 2;
+    const DIM: usize = 256;
+    const SLOTS: usize = 2;
+    const LANES: usize = SLOTS * VERIFY_LANES;
+    const PAGES: usize = 2;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let attn = &kernels(0).attention;
+    let key_cache = device
+        .zeros::<bf16>(KV_HEADS * PAGES * BLOCK_CAP * DIM)
+        .expect("bkc");
+    let val_cache = device
+        .zeros::<bf16>(KV_HEADS * PAGES * BLOCK_CAP * DIM)
+        .expect("bvc");
+    let cache = KvCache {
+        buffers: KvBuffers::Bf16 {
+            keys: key_cache.operand(),
+            values: val_cache.operand(),
+        },
+        scales: [1.0, 1.0],
+        groups: KV_HEADS,
+        dim: DIM,
+    };
+    let k_host = synthetic_values(LANES * KV_HEADS * DIM, 7, 3, 19, 9.0);
+    let v_host = synthetic_values(LANES * KV_HEADS * DIM, 11, 5, 23, 11.0);
+    let q_host = synthetic_values(LANES * HEADS * DIM, 5, 1, 17, 8.0);
+    let key_rows = device.upload(k_host.clone()).expect("bkr");
+    let val_rows = device.upload(v_host.clone()).expect("bvr");
+    let query_dev = device.upload(q_host.clone()).expect("bq");
+    // Slot 0 uses physical page 0 for positions 0, 1, 2; slot 1 uses page 1 for pos 0, 1 and -1.
+    let meta = vec![
+        0, 0, 0, 0, // slot 0 lane 0 -> pos 0
+        0, 0, 1, 0, // slot 0 lane 1 -> pos 1
+        0, 0, 2, 0, // slot 0 lane 2 -> pos 2
+        0, 0, 0, 0, // slot 1 lane 0 -> pos 0
+        0, 0, 1, 0, // slot 1 lane 1 -> pos 1
+        0, 0, -1, 0, // slot 1 lane 2 -> inactive
+    ];
+    let lane_meta = device.upload(meta).expect("bmeta");
+    let page_table = device.upload(vec![0i32, 1i32]).expect("btable");
+    let blocks = LANES * KV_HEADS * GROUPED_ROWS;
+    let lane_num = device.zeros::<f32>(blocks * DIM).expect("bnum");
+    let lane_max = device.zeros::<f32>(blocks).expect("bmax");
+    let lane_den = device.zeros::<f32>(blocks).expect("bden");
+    let lane_out = device.zeros::<f32>(LANES * HEADS * DIM).expect("bout");
+    run_graph(&device, |rec| {
+        attn.append_lanes(
+            rec,
+            LanesAppendPlan {
+                kv_heads: KV_HEADS,
+                lanes: LANES,
+                per_lane: false,
+                table_rows: SLOTS,
+                table_group: VERIFY_LANES,
+            },
+            AppendBuffers {
+                cache,
+                keys: key_rows.buffer(),
+                values: val_rows.buffer(),
+                metadata: lane_meta.buffer(),
+                table: page_table.buffer(),
+            },
+        )?;
+        attn.decode_lanes(
+            rec,
+            LanesDecodePlan {
+                decode: DecodePlan {
+                    heads: HEADS,
+                    kv_heads: KV_HEADS,
+                    dim: DIM,
+                    window: 0,
+                    block: BLOCK_CAP,
+                },
+                parts: 1,
+                lanes: LANES,
+                per_lane: false,
+                table_rows: SLOTS,
+                table_group: VERIFY_LANES,
+            },
+            Partials {
+                numerator: lane_num.buffer(),
+                maxima: lane_max.buffer(),
+                sums: lane_den.buffer(),
+            },
+            DecodeBuffers {
+                output: lane_out.buffer(),
+                query: query_dev.buffer(),
+                cache,
+                metadata: lane_meta.buffer(),
+                table: page_table.buffer(),
+            },
+        )
+    })
+    .expect("bf16 verify lanes");
+
+    let got = device.read(&lane_out).expect("read bf16 lanes");
+    assert_bf16_verify_slots(
+        &got,
+        (&k_host, &v_host, &q_host),
+        (HEADS, KV_HEADS, DIM),
+        &[(0, 3), (1, 2)],
+    );
+}
