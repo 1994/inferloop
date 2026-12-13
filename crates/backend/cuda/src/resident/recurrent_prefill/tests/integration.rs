@@ -583,7 +583,8 @@ fn moe_weights_keep_ordered_chunked_recurrent_scratch() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let (graph, mut weights) = fixture_at(&device, (1, 2, 128))?;
-    let mut dense_weights = weights.clone();
+    weights.input_scales.insert(TensorId::ONE, 1.0);
+    let dense_bytes = required_bytes(&graph, &weights, 64)?;
     let bank = ExpertBank {
         projection: ExpertStorage::Q8_0 {
             blocks: device.runtime().zeros::<u8>(34)?,
@@ -594,13 +595,15 @@ fn moe_weights_keep_ordered_chunked_recurrent_scratch() -> Result<()> {
         quantized_inputs: false,
     };
     weights.expert_banks.insert(TensorId::new(99)?, bank);
-    weights.input_scales.insert(TensorId::ONE, 1.0);
-    dense_weights.input_scales.insert(TensorId::ONE, 1.0);
     let moe_bytes = required_bytes(&graph, &weights, 64)?;
-    let dense_bytes = required_bytes(&graph, &dense_weights, 64)?;
     assert_eq!(moe_bytes, dense_bytes);
     assert!(moe_bytes > 0);
     let ws = Workspace::new(&device, &graph, &weights, 64)?;
-    assert!(ws.lowering(&graph.nodes[0], &weights)?.is_some());
+    let delta = graph
+        .nodes
+        .iter()
+        .find(|node| matches!(node.op, TensorOp::Delta { .. }))
+        .expect("fixture delta node");
+    assert!(ws.lowering(delta, &weights)?.is_some());
     Ok(())
 }
