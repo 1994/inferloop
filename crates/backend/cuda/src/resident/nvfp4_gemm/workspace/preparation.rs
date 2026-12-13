@@ -12,13 +12,14 @@ use crate::resident::tensor_buffer as buffer;
 use crate::resident::{ProgramWeights, prefill_projection::MlpPlan};
 use crate::strategy::LinearTiling;
 use crate::tuning::pool_dense;
+use crate::tuning::prefill::delegate_dense;
 use crate::tuning::{
     fp8_gemm::{self, prefill_choice, probe_inputs::Scope as ProbeInputsScope, select},
     projection_budget::{ProjectionKind, ProjectionShape},
     resident_gemm::{self, swiglu},
 };
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::contract::MAX_DENSE_SEGMENT_ROWS;
+use infer_cuda_kernels::contract::{MAX_DENSE_SEGMENT_ROWS, NARROW_GRANULE};
 
 /// Elements reserved for deterministic multi-row BF16 MMA Split-K partials (`8 * 16 * 4096` = 2 MiB).
 const DENSE_SPLIT_SCRATCH_ELEMENTS: usize = 8 * MAX_DENSE_SEGMENT_ROWS * 4096;
@@ -49,6 +50,33 @@ fn quantized(node: &TensorNode, weights: &ProgramWeights) -> bool {
         && (weights.input_scales.contains_key(&node.inputs[1])
             || weights.fp8_inputs.contains(&node.inputs[1]))
 }
+/// Whether a pooled/slot BF16 projection of `shape` can ever reach `Lowering::PoolDense`.
+pub(super) const fn pool_dense_eligible(shape: ProjectionShape, priced: bool) -> bool {
+    let searchable = if priced {
+        pool_dense::supported(shape)
+    } else {
+        pool_dense::searchable(shape)
+    };
+    searchable && !single_lane(shape[0], priced)
+}
+
+/// Whether a prompt BF16 projection of `shape` can reach `PromptBase`/`PromptTile` rather than
+/// being unconditionally routed to `records_precise_sparse` or `cublaslt::Support::record_dense`.
+pub(super) const fn prompt_dense_eligible(
+    shape: ProjectionShape,
+    has_experts: bool,
+    delegated_dense: bool,
+) -> bool {
+    if !pool_dense::prompt_searchable(shape) || has_experts {
+        return false;
+    }
+    let [rows, outputs, columns] = shape;
+    let activation_elements = rows.saturating_mul(columns);
+    !(delegated_dense
+        && delegate_dense(rows, outputs, columns)
+        && activation_elements.is_multiple_of(NARROW_GRANULE))
+}
+
 impl Workspace {
     pub(super) fn extend(
         &mut self,
@@ -127,7 +155,7 @@ impl Workspace {
         if rows <= 1 {
             return Ok(());
         }
-        self.prepare_pool_rows(device, graph, weights, rows)
+        self.prepare_pool_rows(device, graph, weights, rows, false)
     }
 
     /// Search one pool graph's row count, including the one-lane rung a lone request replays.
@@ -137,6 +165,7 @@ impl Workspace {
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         rows: usize,
+        priced: bool,
     ) -> Result<()> {
         let mut projections = Vec::new();
         for node in &graph.nodes {
@@ -155,8 +184,7 @@ impl Workspace {
                 elements(graph, node.outputs[0])?,
                 elements(graph, node.inputs[0])?,
             ];
-            // A lone lane records the private matrix-vector kernel, so nothing reads its choice.
-            if !pool_dense::searchable(shape) || single_lane(rows, false) {
+            if !pool_dense_eligible(shape, priced) {
                 continue;
             }
             let tile = weights
@@ -199,7 +227,12 @@ impl Workspace {
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         rows: usize,
+        delegated_dense: bool,
     ) -> Result<()> {
+        let has_experts = !weights.expert_banks.is_empty();
+        if has_experts {
+            return Ok(());
+        }
         let tile = LinearTiling::new(DEFAULT_TILE_ROWS, DEFAULT_TILE_COLUMNS)?;
         let mut projections = Vec::new();
         for node in &graph.nodes {
@@ -220,7 +253,7 @@ impl Workspace {
                 elements(graph, node.inputs[0])?,
             ];
             let binding = pool_dense::Binding::new(weight, shape, tile);
-            if !pool_dense::prompt_searchable(shape)
+            if !prompt_dense_eligible(shape, has_experts, delegated_dense)
                 || self.prompt_dense_strategies.contains_key(&binding)
             {
                 continue;

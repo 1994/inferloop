@@ -93,3 +93,14 @@ fn the_query_tile_applies_only_to_quantized_pages() {
     };
     assert_eq!(lower(untuned, None, PREPARED), Lowering::Prefill);
 }
+
+#[test]
+fn batched_lanes_allocates_verify_workspace_for_non_fp8_kv() {
+    use super::super::slot_batch::batched_lanes;
+
+    assert_eq!(batched_lanes(20, 0, true), Some(20));
+    assert_eq!(batched_lanes(20, 1, true), Some(20));
+    assert_eq!(batched_lanes(20, VERIFY_LANES, true), None);
+    assert_eq!(batched_lanes(20, VERIFY_LANES, false), Some(60));
+    assert_eq!(batched_lanes(20, 4, true), Some(80));
+}

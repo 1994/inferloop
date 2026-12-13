@@ -17,7 +17,7 @@ use super::{
     batch::{BatchOutput, SlotDecodeGraph, SlotLane, States},
     buffers::RowMajor,
     buffers::{Operand, buffer},
-    narrow_kv::{self, KvLayout, KvState, NarrowCaches, NarrowState},
+    narrow_kv::{self, KvLayout, KvState, NarrowCaches, NarrowElement, NarrowState},
     program::ProgramWeights,
     shaped::{Shaped, StateTensor},
     slot_states::SlotStates,
@@ -92,9 +92,10 @@ fn pool_workspace(
     let mut widths = vec![1, lanes];
     // A pool without verification has `verify == 0` and one lane per slot.
     widths.extend(narrow.iter().map(|&slots| slots * verify.max(1)));
-    let mut workspace = nvfp4_gemm::Workspace::new(device, graph, weights, &widths)?;
+    let mut workspace = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths)?;
+    let priced = verify >= 2 && graph.features.is_some();
     for &rows in &widths[1..] {
-        workspace.prepare_pool_rows(device, graph, weights, rows)?;
+        workspace.prepare_pool_rows(device, graph, weights, rows, priced)?;
     }
     Ok(workspace)
 }
@@ -129,23 +130,28 @@ thread_local! {
 }
 
 /// Lanes of the pool's lane-batched attention: every slot of a decode pool, or every candidate
-/// lane of a verification width the grouped kernel does not cover; `None` when it covers it.
-const fn batched_lanes(width: usize, verify: usize) -> Option<usize> {
+/// lane of a verification width that does not use the FP8 pooled grouped kernel.
+pub(super) const fn batched_lanes(width: usize, verify: usize, fp8_kv: bool) -> Option<usize> {
     match verify {
         0 | 1 => Some(width),
-        VERIFY_LANES => None,
+        VERIFY_LANES if fp8_kv => None,
         _ => width.checked_mul(verify),
     }
+}
+
+fn pool_uses_fp8_kv(weights: &ProgramWeights) -> bool {
+    weights.kv_element == NarrowElement::Fp8 && !weights.kv_scales.is_empty()
 }
 
 /// Lane-batched attention scratch for [`batched_lanes`].
 fn lanes_workspace(
     device: &CudaDevice,
     graph: &DataflowGraph,
+    weights: &ProgramWeights,
     width: usize,
     verify: usize,
 ) -> Result<attention_lanes::Workspace> {
-    batched_lanes(width, verify).map_or_else(
+    batched_lanes(width, verify, pool_uses_fp8_kv(weights)).map_or_else(
         || Ok(attention_lanes::Workspace::default()),
         |lanes| attention_lanes::Workspace::new(device, graph, lanes),
     )
@@ -622,7 +628,7 @@ impl SlotPool {
         profile: &DeviceProfile,
     ) -> Result<u64> {
         let (slots, verify, _) = geometry;
-        let lanes = batched_lanes(slots, verify)
+        let lanes = batched_lanes(slots, verify, pool_uses_fp8_kv(weights))
             .map(|lanes| attention_lanes::required_bytes(graph, lanes, profile))
             .transpose()?
             .unwrap_or(0);
@@ -775,7 +781,7 @@ impl SlotPool {
         let narrow_slots = narrow_widths(graph, width, verify);
         let mut nvfp4 = pool_workspace(device, graph, weights, (lanes, verify), &narrow_slots)?;
         let (mut placeholder_states, mut placeholder_fp8) = (States::new(), NarrowCaches::new());
-        let mut lanes_attention = lanes_workspace(device, graph, width, verify)?;
+        let mut lanes_attention = lanes_workspace(device, graph, weights, width, verify)?;
         let (decode, verify_graph, decode_narrow, narrow, narrow_roots) = Self::build_pool_graphs(
             &mut batch::BatchBuilder {
                 device,

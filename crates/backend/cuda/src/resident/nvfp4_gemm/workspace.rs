@@ -194,9 +194,11 @@ impl Workspace {
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         geometry: ProgramGeometry,
+        delegated_dense: bool,
     ) -> Result<Self> {
         let widths = geometry.widths();
-        let mut workspace = Self::new(device, graph, weights, &widths)?;
+        let mut workspace =
+            Self::new_inner(device, graph, weights, &widths, true, delegated_dense)?;
         workspace.prepare_pool_dense(device, graph, weights, geometry.verification)?;
         Ok(workspace)
     }
@@ -231,11 +233,31 @@ impl Workspace {
         self.dense_split_scratch.as_ref().map(buffer).transpose()
     }
 
+    pub(crate) fn pool(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        widths: &[usize],
+    ) -> Result<Self> {
+        Self::new_inner(device, graph, weights, widths, false, false)
+    }
+
     pub(crate) fn new(
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         widths: &[usize],
+    ) -> Result<Self> {
+        Self::new_inner(device, graph, weights, widths, true, false)
+    }
+
+    fn new_inner(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        widths: &[usize],
+        prepare_prompts: bool,
+        delegated_dense: bool,
     ) -> Result<Self> {
         let vendor_fp8 = vendor_fp8::Support::new_with(device, true);
         let vendor_fp4 =
@@ -257,8 +279,10 @@ impl Workspace {
             dense_split_scratch: None,
         };
         workspace.extend(device, graph, weights, widths)?;
-        for &rows in widths {
-            workspace.prepare_prompt_rows(device, graph, weights, rows)?;
+        if prepare_prompts {
+            for &rows in widths {
+                workspace.prepare_prompt_rows(device, graph, weights, rows, delegated_dense)?;
+            }
         }
         Ok(workspace)
     }
@@ -885,5 +909,4 @@ fn vendor_diagnostic_enabled() -> bool {
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda-tile")]
 mod tests;

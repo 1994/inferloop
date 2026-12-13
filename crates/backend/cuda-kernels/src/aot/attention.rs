@@ -17,6 +17,10 @@ const ATTENTION_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attent
 const THREADS: u32 = 256;
 const WARP_THREADS: u32 = 32;
 const MAX_CTA_WARPS: usize = 8;
+/// Maximum warps per CTA for `attn_split_partial` when co-scheduling candidate lanes of one
+/// sequence (`16 * 32 = 512` threads; keeps `<= 128` regs/thread within SM80+ CTA limits and
+/// lets `group = 4, verify = 3` share KV loads across all 3 candidates in 12 warps / 384 threads).
+const MAX_SPLIT_CTA_WARPS: usize = 16;
 const POOLED_BLOCK_SIZE: usize = 32;
 const META_STRIDE: usize = 4;
 const MAX_DIM: usize = 512;
@@ -856,7 +860,7 @@ impl Attention for FatbinAttention {
     }
 }
 
-fn split_partial_launch_geometry(
+pub(super) fn split_partial_launch_geometry(
     heads: usize,
     kv_heads: usize,
     lanes: usize,
@@ -865,11 +869,11 @@ fn split_partial_launch_geometry(
 ) -> Result<(u32, u32)> {
     let group = heads / kv_heads;
     if group <= MAX_CTA_WARPS {
-        let max_lanes = MAX_CTA_WARPS / group;
+        let max_lanes = MAX_SPLIT_CTA_WARPS / group;
         let lanes_per_cta = if !per_lane && table_group > 1 {
             (1..=max_lanes)
                 .rev()
-                .find(|&count| table_group.is_multiple_of(count))
+                .find(|&count| table_group.is_multiple_of(count) && lanes.is_multiple_of(count))
                 .unwrap_or(1)
         } else {
             1

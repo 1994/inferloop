@@ -994,8 +994,14 @@ impl DeviceProgram {
             attention.prepare_mma(device, graph, weights, reach, max_prompt)?;
             attention.prepare_sparse(device, graph, max_prompt.max(1))?;
             prepare(device, graph, weights, &geometry.prompt_widths());
-            let nvfp4 = nvfp4_gemm::Workspace::program(device, graph, weights, geometry)?;
             let mut delegated = Support::new(device);
+            let nvfp4 = nvfp4_gemm::Workspace::program(
+                device,
+                graph,
+                weights,
+                geometry,
+                delegated.is_enabled(),
+            )?;
             warm_delegated(&mut delegated, weights, geometry);
             (nvfp4, delegated)
         } else {
