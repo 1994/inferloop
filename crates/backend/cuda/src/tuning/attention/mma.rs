@@ -167,7 +167,7 @@ pub(crate) fn prepare(
     // A target FP16 program never consults the BF16 target search. The draft program and the
     // explicit BF16 profile keep the existing BF16 behavior.
     let target_f16 = weights.attention_profile.is_fp16() && weights.fusion.is_none();
-    tracing::info!(
+    tracing::debug!(
         target: "infer::tuning",
         attention_profile = weights.attention_profile.name(),
         draft = weights.fusion.is_some(),
@@ -345,7 +345,7 @@ fn resolve(
             .lock()
             .map_err(|_| Error::invariant("MMA memo poisoned"))?
             .insert(key, entry);
-        tracing::info!(target:"infer::tuning",?shape,?choice,profile=catalog::PROFILE,source="table-cache","MMA attention selected");
+        tracing::debug!(target:"infer::tuning",?shape,?choice,profile=catalog::PROFILE,source="table-cache","MMA attention selected");
         return Ok(choice);
     }
     // Tensor-core attention is the default arithmetic for these programs; a shape without a
@@ -355,7 +355,7 @@ fn resolve(
         let choice = Variant::candidates(architecture)
             .first()
             .map_or(baseline, |&variant| Choice::Mma { variant });
-        tracing::info!(target:"infer::tuning",?shape,?choice,profile=catalog::PROFILE,source="default","MMA attention selected");
+        tracing::debug!(target:"infer::tuning",?shape,?choice,profile=catalog::PROFILE,source="default","MMA attention selected");
         choice
     };
     if !autotune || !session.permits_attention_search() || cfg!(debug_assertions) {
@@ -366,7 +366,7 @@ fn resolve(
     };
     let cached = key.driver_build.is_some() && search::put(path.as_deref(), FAMILY, &key, &entry);
     let choice = entry.selected;
-    tracing::info!(target:"infer::tuning",?shape,?choice,cached,profile=catalog::PROFILE,"MMA attention hardware choice");
+    tracing::debug!(target:"infer::tuning",?shape,?choice,cached,profile=catalog::PROFILE,"MMA attention hardware choice");
     memo()
         .lock()
         .map_err(|_| Error::invariant("MMA memo poisoned"))?

@@ -395,7 +395,7 @@ fn resolve(
         let choice = entry.evidence.selected;
         let cached =
             key.native.driver_build.is_some() && search::store(path.as_deref(), FAMILY, &entry);
-        tracing::info!(target:"infer::tuning",?shape,?choice,cached,
+        tracing::debug!(target:"infer::tuning",?shape,?choice,cached,
             cold_speedup=entry.evidence.confirmation.cold.speedup,
             warm_speedup=entry.evidence.confirmation.warm.speedup,"pooled dense measured crossover");
         (choice, "measured")
@@ -406,7 +406,7 @@ fn resolve(
         .insert(key.clone(), choice);
     let choice = verified(device, weight, &key, choice)?;
     session.complete_projection(kind(tile), shape)?;
-    tracing::info!(target:"infer::tuning",?shape,?choice,source,"pooled dense choice");
+    tracing::debug!(target:"infer::tuning",?shape,?choice,source,"pooled dense choice");
     Ok(choice)
 }
 struct Search<'a> {

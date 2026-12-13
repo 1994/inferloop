@@ -34,14 +34,12 @@ fn attention_route_selects_gqa_and_falls_back_cleanly() {
             threads
         }
     );
-    // Head dim > 128 forces general per-row kernel.
+    // Head dim <= 256 uses vectorized GQA; > 256 is unsupported by Metal attention.
     assert_eq!(
-        AttentionRoute::select(&attention_args(12, 2, 256, 0)).unwrap(),
-        AttentionRoute::PerRow {
-            groups: 12,
-            threads
-        }
+        AttentionRoute::select(&attention_args(8, 2, 256, 0)).unwrap(),
+        AttentionRoute::GqaVector { groups: 2, threads }
     );
+    assert!(AttentionRoute::select(&attention_args(12, 2, 320, 0)).is_err());
     // MHA (q == kv) and non-multiple-of-4 dims fall back to per-row.
     assert_eq!(
         AttentionRoute::select(&attention_args(8, 8, 64, 0)).unwrap(),

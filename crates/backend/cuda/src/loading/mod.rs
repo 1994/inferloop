@@ -24,6 +24,7 @@ use crate::device::DeviceProfile;
 
 use crate::device::image_preprocess::Capability as ImageCapability;
 use crate::device::{CudaImageProcessor as ImageProcessor, ImageBatch, cublaslt, vendor_fp8};
+use crate::mlp::ProjectionWeight;
 use crate::resident::SharedPagedKv;
 use crate::resident::dispatch_audit;
 use crate::resident::slot_batch::SlotPool;
@@ -61,7 +62,7 @@ use crate::{
 use infer_core::{Error, ModelId, Result, enter_step};
 use infer_ir::{
     BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, KvCacheEncoding,
-    Mixer, ModelIr, Topology,
+    Mixer, ModelIr, PrecisionPlan, Topology,
 };
 use infer_models::QuantizedPackage;
 use infer_spi::ImagePreprocessing;
@@ -465,6 +466,30 @@ impl LoadedModel {
         self.dflash2
             .as_ref()
             .map_or(self.mtp_depth, |draft| draft.geometry.block - 1)
+    }
+
+    /// Dominant dense/quantized weight precision inferred from loaded projections.
+    #[must_use]
+    pub(crate) fn inferred_precision(&self) -> PrecisionPlan {
+        let mut fp4 = 0usize;
+        let mut fp8 = 0usize;
+        let mut bf16 = 0usize;
+        for weight in self.weights.projections.values() {
+            match weight {
+                ProjectionWeight::Fp4(..) => fp4 += 1,
+                ProjectionWeight::Fp8(..) | ProjectionWeight::Fp8Block(..) => fp8 += 1,
+                ProjectionWeight::Dense(_) | ProjectionWeight::GroupedInt { .. } => bf16 += 1,
+            }
+        }
+        if fp4 > 0 && fp4 >= fp8 && fp4 >= bf16 {
+            PrecisionPlan::nvfp4_block()
+        } else if fp8 > 0 && fp8 >= bf16 {
+            PrecisionPlan::fp8_channel()
+        } else if bf16 > 0 {
+            PrecisionPlan::bf16()
+        } else {
+            PrecisionPlan::f32()
+        }
     }
 
     /// Target lanes one pooled verification replays per slot, zero without speculation.

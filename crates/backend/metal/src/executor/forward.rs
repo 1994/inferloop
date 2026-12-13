@@ -14,8 +14,8 @@ use crate::device::{
 use crate::kv_element::KvElement;
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{
-    FusedRegion, FusedRegionKind, FusedRun, GroupedIntFormat, KernelDispatchEntry, OutputReadout,
-    PlanStep, Pooling, PrecisionPlan, TensorNode, TensorOp,
+    DType, FusedRegion, FusedRegionKind, FusedRun, GroupedIntFormat, KernelDispatchEntry,
+    OutputReadout, PlanStep, Pooling, PrecisionPlan, TensorLayout, TensorNode, TensorOp,
 };
 use infer_kernel_api::abi::{
     AttentionArgs, EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, ExpertLinearArgs, GreedyTokenArgs,
@@ -140,12 +140,9 @@ impl MetalBackend {
             pool_pages: self.kv.capacity(),
         };
         let caps = BackendProvider::capabilities(self);
-        let (plan, report) = infer_compiler::plan_graph(
-            Some(&self.model),
-            &self.graph,
-            &PrecisionPlan::f32(),
-            &caps,
-        )?;
+        let precision = inferred_precision(&self.weight_formats);
+        let (plan, report) =
+            infer_compiler::plan_graph(Some(&self.model), &self.graph, &precision, &caps)?;
         let mut prepared = Vec::with_capacity(self.graph.nodes.len());
         for entry in &plan.steps {
             match &entry.step {
@@ -853,6 +850,31 @@ fn expert(args: ExpertLinearArgs) -> Result<(Pipeline, Vec<u32>, u32, u64)> {
         groups,
         GEMV_SIMDGROUPS * SIMD_LANES,
     ))
+}
+
+fn inferred_precision(weight_formats: &BTreeMap<TensorId, StorageEncoding>) -> PrecisionPlan {
+    let mut bf16 = 0usize;
+    let mut f16 = 0usize;
+    for encoding in weight_formats.values() {
+        match encoding {
+            StorageEncoding::Bf16 => bf16 += 1,
+            StorageEncoding::F16 => f16 += 1,
+            _ => {}
+        }
+    }
+    if bf16 > f16 {
+        PrecisionPlan::bf16()
+    } else if f16 > 0 {
+        PrecisionPlan {
+            storage: DType::F16,
+            compute: DType::F16,
+            accumulator: DType::F32,
+            scale: None,
+            layout: TensorLayout::RowMajor,
+        }
+    } else {
+        PrecisionPlan::f32()
+    }
 }
 
 fn pipeline_variant(pipeline: Pipeline) -> (String, bool, Option<&'static str>) {

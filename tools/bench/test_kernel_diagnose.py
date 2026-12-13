@@ -445,6 +445,32 @@ class ClassificationAndRankingTest(unittest.TestCase):
         self.assertIn("norm_projection", md)
         self.assertIn("SCALAR_FALLBACK", md)
 
+    def test_resolve_m4_and_projection_recurrence_roofline(self):
+        hw = module.resolve_hardware(None, arch_override="m4")
+        self.assertEqual(hw["architecture"], "metal")
+        self.assertEqual(hw["bw_gbps"], 120.0)
+        cfg = {
+            "model_type": "qwen3_5_text",
+            "num_hidden_layers": 24,
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "vocab_size": 248320,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "layer_types": ["linear_attention"] * 18 + ["full_attention"] * 6,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 16,
+            "linear_key_head_dim": 128,
+        }
+        geom = module.extract_model_geometry(cfg)
+        proj_bytes, proj_flops = module.estimate_op_work("projection", geom, 1.0, "decode:target")
+        rec_bytes, rec_flops = module.estimate_op_work("recurrence", geom, 1.0, "decode:target")
+        self.assertGreater(proj_bytes, 1e9)
+        self.assertGreater(proj_flops, 1e9)
+        self.assertGreater(rec_bytes, 1e6)
+        self.assertGreater(rec_flops, 1e6)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -128,39 +128,52 @@ template<typename KV> kernel void attention_gqa(BUFFERS(AttentionArgs), GROUP) {
   device const KV* pool=reinterpret_cast<device const KV*>(state);
   uint width=p.kv_heads*p.head_dim, position=info.position;
   uint first=p.window>0 && position+1>p.window ? position+1-p.window : 0;
-  uint values=p.pool_pages*p.page_tokens*width, d4=lane*4;
+  uint values=p.pool_pages*p.page_tokens*width, d0=lane*4, d1=d0+128;
+  bool has_lo=d0<p.head_dim, has_hi=d1<p.head_dim;
   float scale=rsqrt(float(p.head_dim));
-  float4 query[ATTENTION_GQA_MAX], acc[ATTENTION_GQA_MAX];
+  float4 query0[ATTENTION_GQA_MAX], query1[ATTENTION_GQA_MAX];
+  float4 acc0[ATTENTION_GQA_MAX], acc1[ATTENTION_GQA_MAX];
   float running[ATTENTION_GQA_MAX], denominator[ATTENTION_GQA_MAX];
   for(uint g=0;g<g_count;g++) {
     uint q=batch*p.width+(head_base+g)*p.head_dim;
-    query[g]=d4<p.head_dim ? *reinterpret_cast<device const float4*>(x+q+d4) : float4(0.0f);
-    acc[g]=float4(0.0f);
+    query0[g]=has_lo ? *reinterpret_cast<device const float4*>(x+q+d0) : float4(0.0f);
+    query1[g]=has_hi ? *reinterpret_cast<device const float4*>(x+q+d1) : float4(0.0f);
+    acc0[g]=float4(0.0f);
+    acc1[g]=float4(0.0f);
     running[g]=-INFINITY;
     denominator[g]=0.0f;
   }
   for(uint pos=first+sg;pos<=position;pos+=sgs) {
     uint base=(page_table[info.pages+pos/p.page_tokens]*p.page_tokens+pos%p.page_tokens)*width+kh*p.head_dim;
-    float4 k4=d4<p.head_dim ? float4(*reinterpret_cast<device const vec<KV, 4>*>(pool+base+d4)) : float4(0.0f);
-    float4 v4=d4<p.head_dim ? float4(*reinterpret_cast<device const vec<KV, 4>*>(pool+values+base+d4)) : float4(0.0f);
+    float4 k0=has_lo ? float4(*reinterpret_cast<device const vec<KV, 4>*>(pool+base+d0)) : float4(0.0f);
+    float4 v0=has_lo ? float4(*reinterpret_cast<device const vec<KV, 4>*>(pool+values+base+d0)) : float4(0.0f);
+    float4 k1=has_hi ? float4(*reinterpret_cast<device const vec<KV, 4>*>(pool+base+d1)) : float4(0.0f);
+    float4 v1=has_hi ? float4(*reinterpret_cast<device const vec<KV, 4>*>(pool+values+base+d1)) : float4(0.0f);
     for(uint g=0;g<g_count;g++) {
-      float dot=query[g].x*k4.x+query[g].y*k4.y+query[g].z*k4.z+query[g].w*k4.w;
-      float score=simd_sum(dot)*scale;
+      float qk=dot(query0[g], k0) + (has_hi ? dot(query1[g], k1) : 0.0f);
+      float score=simd_sum(qk)*scale;
       float next=max(running[g], score);
       float rescale=exp(running[g]-next), prob=exp(score-next);
       denominator[g]=denominator[g]*rescale+prob;
-      acc[g]=acc[g]*rescale+prob*v4;
+      acc0[g]=acc0[g]*rescale+prob*v0;
+      if(has_hi) acc1[g]=acc1[g]*rescale+prob*v1;
       running[g]=next;
     }
   }
   for(uint g=0;g<g_count;g++) {
     uint head=head_base+g;
     if(lane==0) { partial_max[sg]=running[g]; partial_sum[sg]=denominator[g]; }
-    if(d4<p.head_dim) {
-      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d4]=acc[g].x;
-      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d4+1]=acc[g].y;
-      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d4+2]=acc[g].z;
-      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d4+3]=acc[g].w;
+    if(has_lo) {
+      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d0]=acc0[g].x;
+      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d0+1]=acc0[g].y;
+      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d0+2]=acc0[g].z;
+      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d0+3]=acc0[g].w;
+    }
+    if(has_hi) {
+      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d1]=acc1[g].x;
+      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d1+1]=acc1[g].y;
+      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d1+2]=acc1[g].z;
+      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d1+3]=acc1[g].w;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float sink=p.sinks!=0 ? u[batch*p.query_heads+head] : -INFINITY;

@@ -181,7 +181,7 @@ impl ResidentTuningSession {
         let snapshot = budget.plan(kind, shape, trials)?.then(|| budget.snapshot());
         drop(budget);
         if let Some(snapshot) = snapshot {
-            tracing::info!(target: "infer::tuning", ?kind, ?shape,
+            tracing::debug!(target: "infer::tuning", ?kind, ?shape,
                 planned_shapes=snapshot.planned, budget_ms=snapshot.allowance.as_millis(),
                 "resident projection search workload planned");
         }
@@ -206,9 +206,15 @@ impl ResidentTuningSession {
             .lock()
             .map_err(|_| Error::invariant("projection search budget poisoned"))?
             .snapshot();
-        tracing::info!(target: "infer::tuning", planned_shapes=snapshot.planned,
-            budget_ms=snapshot.allowance.as_millis(), search_elapsed_ms=snapshot.elapsed.as_millis(),
-            pending_shapes=?snapshot.pending, "resident projection preparation coverage");
+        if snapshot.planned > 0 {
+            tracing::info!(target: "infer::tuning", planned_shapes=snapshot.planned,
+                budget_ms=snapshot.allowance.as_millis(), search_elapsed_ms=snapshot.elapsed.as_millis(),
+                pending_shapes=?snapshot.pending, "resident projection preparation coverage");
+        } else {
+            tracing::debug!(target: "infer::tuning", planned_shapes=snapshot.planned,
+                budget_ms=snapshot.allowance.as_millis(), search_elapsed_ms=snapshot.elapsed.as_millis(),
+                pending_shapes=?snapshot.pending, "resident projection preparation coverage");
+        }
         Ok(())
     }
 
@@ -226,7 +232,7 @@ impl ResidentTuningSession {
         let snapshot = budget.report_expiration(elapsed).then(|| budget.snapshot());
         drop(budget);
         if let Some(snapshot) = snapshot {
-            tracing::info!(target: "infer::tuning", elapsed_ms=elapsed.as_millis(),
+            tracing::warn!(target: "infer::tuning", elapsed_ms=elapsed.as_millis(),
                 budget_ms=snapshot.allowance.as_millis(), pending_shapes=?snapshot.pending,
                 "resident projection search budget exhausted: missing shapes");
         }
@@ -237,7 +243,7 @@ impl ResidentTuningSession {
         if self.permits_search() {
             return false;
         }
-        tracing::info!(target: "infer::tuning", ?key,
+        tracing::debug!(target: "infer::tuning", ?key,
             "resident GEMM model search budget exhausted: incomplete evidence discarded");
         true
     }
@@ -667,7 +673,7 @@ fn verified_config(
     }
     let accepted = result.is_ok();
     remember_verification(weight, verification_key, accepted)?;
-    tracing::info!(target: "infer::tuning", shape=?[key.m, key.n, key.k], ?selected,
+    tracing::debug!(target: "infer::tuning", shape=?[key.m, key.n, key.k], ?selected,
         accepted, elapsed_ms=started.elapsed().as_millis(), "resident GEMM cached choice weight proof");
     Ok(if accepted { selected } else { baseline })
 }
@@ -757,7 +763,7 @@ fn resolve(
         .get(&key)
         .copied();
     if let Some(config) = cached {
-        tracing::info!(target: "infer::tuning", ?key, ?config, source="process-cache", "resident GEMM selected");
+        tracing::debug!(target: "infer::tuning", ?key, ?config, source="process-cache", "resident GEMM selected");
         let config = verified_config(device, weight, scale, &key, config)?;
         session.complete_projection(ProjectionKind::Fp4, shape)?;
         return Ok(config);
@@ -785,7 +791,7 @@ fn resolve(
         .lock()
         .map_err(|_| Error::invariant("resident tuning cache poisoned"))?
         .insert(key.clone(), config);
-    tracing::info!(target: "infer::tuning", ?key, ?config, source, "resident GEMM selected");
+    tracing::debug!(target: "infer::tuning", ?key, ?config, source, "resident GEMM selected");
     let config = verified_config(device, weight, scale, &key, config)?;
     session.complete_projection(ProjectionKind::Fp4, shape)?;
     Ok(config)
@@ -804,7 +810,7 @@ fn selected_config(
         Decision::Cached(config) => {
             if let Some(entry) = table.and_then(|table| cached(table, key)) {
                 let confirmation = &entry.evidence.confirmation;
-                tracing::info!(target: "infer::tuning", ?key, ?config, source="table-cache",
+                tracing::debug!(target: "infer::tuning", ?key, ?config, source="table-cache",
                     cold_baseline_ms=confirmation.cold.baseline_median_ms,
                     cold_candidate_ms=confirmation.cold.candidate_median_ms,
                     warm_baseline_ms=confirmation.warm.baseline_median_ms,
@@ -815,7 +821,7 @@ fn selected_config(
         }
         Decision::Baseline => {
             let derived = GemmConfig::derived(key.m, key.n, device.profile()?.multiprocessors);
-            tracing::info!(target: "infer::tuning", ?key, ?derived, source="autotune-disabled", "resident GEMM selected");
+            tracing::debug!(target: "infer::tuning", ?key, ?derived, source="autotune-disabled", "resident GEMM selected");
             return Ok(None);
         }
         Decision::Measure => {
@@ -865,7 +871,7 @@ fn measured_config(
     }
     let cached = key.driver_build.is_some() && search::store(path, FAMILY, &entry);
     let confirmation = &entry.evidence.confirmation;
-    tracing::info!(target: "infer::tuning", ?key, ?config, cached,
+    tracing::debug!(target: "infer::tuning", ?key, ?config, cached,
         cold_speedup=confirmation.cold.speedup, warm_speedup=confirmation.warm.speedup,
         cold_baseline_ms=confirmation.cold.baseline_median_ms,
         cold_candidate_ms=confirmation.cold.candidate_median_ms,

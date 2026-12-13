@@ -259,7 +259,7 @@ fn resolve(
             .lock()
             .map_err(|_| Error::invariant("attention memo poisoned"))?
             .insert(key, entry);
-        tracing::info!(target:"infer::tuning",?shape,?selected,source="table-cache","prefill attention selected");
+        tracing::debug!(target:"infer::tuning",?shape,?selected,source="table-cache","prefill attention selected");
         return Ok(selected);
     }
     if !autotune || !session.permits_attention_search() {
@@ -270,7 +270,7 @@ fn resolve(
     };
     let cached = key.driver_build.is_some() && search::store(path.as_deref(), FAMILY, &entry);
     let evidence = &entry.evidence;
-    tracing::info!(target:"infer::tuning",?shape,selected=?evidence.selected,cached,
+    tracing::debug!(target:"infer::tuning",?shape,selected=?evidence.selected,cached,
         cold_speedup=evidence.confirmation.cold.speedup,warm_speedup=evidence.confirmation.warm.speedup,
         max_f64_error=evidence.max_error,"prefill attention hardware choice");
     let choice = evidence.selected;

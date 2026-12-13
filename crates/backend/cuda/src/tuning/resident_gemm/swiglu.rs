@@ -183,7 +183,7 @@ fn resolve(
         };
         let config = entry.evidence.selected;
         let cached = key.driver_build.is_some() && search::store(path.as_deref(), FAMILY, &entry);
-        tracing::info!(target: "infer::tuning", ?shape, ?config, cached,
+        tracing::debug!(target: "infer::tuning", ?shape, ?config, cached,
             cold_speedup=entry.evidence.confirmation.cold.speedup,
             warm_speedup=entry.evidence.confirmation.warm.speedup, "fused SwiGLU measured tile");
         (config, "measured")
@@ -194,7 +194,7 @@ fn resolve(
         .insert(key.clone(), config);
     let config = verified(device, weights, scales, &key, config)?;
     session.complete_projection(ProjectionKind::Swiglu, shape)?;
-    tracing::info!(target: "infer::tuning", ?shape, ?config, source, "fused SwiGLU tile selected");
+    tracing::debug!(target: "infer::tuning", ?shape, ?config, source, "fused SwiGLU tile selected");
     Ok(config)
 }
 fn measure(

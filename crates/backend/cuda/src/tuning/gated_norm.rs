@@ -150,7 +150,7 @@ fn resolve(
             search::store(path.as_deref(), FAMILY, entry);
         }
         let confirmation = &entry.evidence.confirmation;
-        tracing::info!(target:"infer::tuning",?shape,occupancy=selected,from_table,
+        tracing::debug!(target:"infer::tuning",?shape,occupancy=selected,from_table,
             cold_speedup=confirmation.cold.speedup,warm_speedup=confirmation.warm.speedup,
             "gated norm compiler selected");
     }

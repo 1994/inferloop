@@ -192,7 +192,7 @@ fn resolve_shape(device: &CudaDevice, shape: Shape, autotune: bool) -> Result<Re
         .and_then(|table| search::lookup(table, FAMILY, &key, Entry::valid))
     {
         let conf = &entry.evidence.confirmation;
-        tracing::info!(
+        tracing::debug!(
             target: "infer::tuning",
             ?shape,
             selected = ?entry.evidence.selected,
@@ -228,7 +228,7 @@ fn resolve_shape(device: &CudaDevice, shape: Shape, autotune: bool) -> Result<Re
         false
     };
     let conf = &entry.evidence.confirmation;
-    tracing::info!(
+    tracing::debug!(
         target: "infer::tuning",
         ?shape,
         selected = ?entry.evidence.selected,

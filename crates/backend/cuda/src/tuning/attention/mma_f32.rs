@@ -169,7 +169,7 @@ fn resolve(
             .lock()
             .map_err(|_| Error::invariant("F32 MMA memo poisoned"))?
             .insert(key, e);
-        tracing::info!(target:"infer::tuning",?shape,?choice,profile=PROFILE,source="table-cache","F32 KV MMA selected");
+        tracing::debug!(target:"infer::tuning",?shape,?choice,profile=PROFILE,source="table-cache","F32 KV MMA selected");
         return Ok(choice);
     }
     // An unmeasured shape takes the architecture's first FA4 variant: the scalar path is several
@@ -178,7 +178,7 @@ fn resolve(
         let choice = Variant::candidates(architecture)
             .first()
             .map_or(Choice::Simt, |&variant| Choice::Mma { variant });
-        tracing::info!(target:"infer::tuning",?shape,?choice,profile=PROFILE,source="default","F32 KV MMA selected");
+        tracing::debug!(target:"infer::tuning",?shape,?choice,profile=PROFILE,source="default","F32 KV MMA selected");
         choice
     };
     if !autotune || !session.permits_attention_search() {
@@ -189,7 +189,7 @@ fn resolve(
     };
     let cached = key.driver_build.is_some() && search::put(path.as_deref(), FAMILY, &key, &e);
     let choice = e.selected;
-    tracing::info!(target:"infer::tuning",?shape,?choice,cached,profile=PROFILE,max_relative_l2=e.max_relative_l2,history_f64_rows=e.history_f64_rows,"F32 KV MMA hardware choice");
+    tracing::debug!(target:"infer::tuning",?shape,?choice,cached,profile=PROFILE,max_relative_l2=e.max_relative_l2,history_f64_rows=e.history_f64_rows,"F32 KV MMA hardware choice");
     memo()
         .lock()
         .map_err(|_| Error::invariant("F32 MMA memo poisoned"))?

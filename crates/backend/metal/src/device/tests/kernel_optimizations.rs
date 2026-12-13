@@ -180,7 +180,7 @@ fn gqa_attention_matches_reference_across_f32_f16_windows_and_sinks() -> Result<
     }
     autoreleasepool(|| {
         let gpu = MetalDevice::open()?;
-        for heads in [(16, 2, 64), (12, 2, 64), (6, 2, 128)] {
+        for heads in [(16, 2, 64), (12, 2, 64), (6, 2, 128), (8, 2, 256)] {
             for runs in [vec![(1, 35)], vec![(1, 23), (1, 5)]] {
                 for (element, tol) in [(KvElement::F32, 1e-4), (KvElement::F16, 5e-3)] {
                     for (window, sinks) in [(None, false), (Some(8), true)] {

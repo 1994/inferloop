@@ -3,8 +3,8 @@
 //! The binary owns the subscriber; backends, the runtime and the HTTP frontdoor only emit
 //! `tracing` events. Lines go to stderr, so a command's JSON result on stdout stays
 //! machine-readable. The default level is `info`; `INFER_LOG` (or `RUST_LOG`) selects more
-//! detail, for example `INFER_LOG=infer=debug` adds per-weight load progress and per-request
-//! detail. A second `init` is ignored, so a re-entrant path cannot replace its own reporting.
+//! detail, for example `INFER_LOG=info,infer::tuning=debug` adds per-shape tuning decisions and
+//! `INFER_LOG=infer=debug` adds per-weight load progress and per-request detail. A second `init` is ignored, so a re-entrant path cannot replace its own reporting.
 use infer_core::step_layer;
 use std::io::stderr;
 use std::io::{IsTerminal, Write};

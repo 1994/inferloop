@@ -133,9 +133,12 @@ class Server:
         self.url = f"http://127.0.0.1:{PORT}"
         # The log stays open for the server's lifetime and closes with it in `__exit__`.
         self.log = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, LOG_MODE)
+        env = dict(os.environ, XDG_CACHE_HOME=str(cache))
+        if "INFER_LOG" not in env and "RUST_LOG" not in env:
+            env["INFER_LOG"] = "info,infer::tuning=debug"
         self.process = subprocess.Popen(
             [binary, "serve", "--package", model, "--listen", f"127.0.0.1:{PORT}", *extra],
-            env=dict(os.environ, XDG_CACHE_HOME=str(cache)),
+            env=env,
             stdout=self.log,
             stderr=self.log,
         )
