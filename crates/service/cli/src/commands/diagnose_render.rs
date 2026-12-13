@@ -173,17 +173,19 @@ fn render_compatibility_matrix(out: &mut String, rows: &[HardwareCompatibilityRo
             .count();
         let cols: Vec<String> = MATRIX_COLUMNS
             .iter()
-            .map(
-                |&(family, short)| match row.entries.iter().find(|e| e.family == family) {
-                    Some(entry) => format!(
-                        "{}{} {}",
-                        status_icon(entry.status, color),
-                        short,
-                        entry.variant
-                    ),
-                    None => format!("{short}: ?"),
-                },
-            )
+            .map(|&(family, short)| {
+                row.entries.iter().find(|e| e.family == family).map_or_else(
+                    || format!("{short}: ?"),
+                    |entry| {
+                        format!(
+                            "{}{} {}",
+                            status_icon(entry.status, color),
+                            short,
+                            entry.variant
+                        )
+                    },
+                )
+            })
             .collect();
         let _ = writeln!(
             out,
