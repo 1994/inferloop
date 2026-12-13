@@ -2,21 +2,16 @@
 //! BF16 banks, through the hand-written `expert-ops` kernels of the CUDA backend, embedded as
 //! nvcc PTX. Each launch checks its operands against the bank's extents and records without
 //! waiting.
-#![expect(
-    unsafe_code,
-    reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
-)]
 use crate::aot::driver::Function;
 use crate::aot::fatbin::{LoadedFatbin, MIN_SM80, embedded};
-use crate::aot::runtime::{Argument, KernelLaunch};
-use crate::contract::buffer::{Buffer, Owner};
+use crate::aot::runtime::{Argument, LaunchSpec};
+use crate::contract::buffer::Buffer;
 use crate::contract::kernels::{ExpertSwigluRecorded, ExpertWeight, RouteCompaction};
 use crate::contract::plan::{ExpertPlan, RoutePlan};
-use crate::contract::recording::{Foreign, Recording};
+use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use infer_ir::GroupedIntFormat;
 use std::collections::BTreeMap;
-use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + PTX fallback) built from
@@ -30,6 +25,8 @@ const DOWN_COMBINE_THREADS: u32 = 128;
 const WARP: usize = 32;
 /// Columns per NVFP4 scale.
 const NVFP4_GROUP: usize = 16;
+/// Columns per FP8 piece in expert-major blocks.
+const FP8_MAJOR_PIECE: usize = 16;
 /// Columns per MXFP8 exponent and per `Q8_0` block.
 const BLOCK: usize = 32;
 /// Bytes of one `Q8_0` block: an F16 scale and 32 int8 values.
@@ -47,9 +44,11 @@ const IQ4_NL_BYTES: usize = 18;
 /// Stored bytes of one `IQ4_XS` super-block.
 const IQ4_XS_BYTES: usize = 136;
 /// Every entry of the module.
-const ENTRIES: [&str; 40] = [
+const ENTRIES: [&str; 44] = [
     "expert_nvfp4",
     "expert_mxfp8",
+    "expert_fp8_channel",
+    "expert_fp8_block",
     "expert_q8_0",
     "expert_bf16",
     "expert_q4_k",
@@ -59,6 +58,8 @@ const ENTRIES: [&str; 40] = [
     "expert_iq4_xs",
     "expert_major_nvfp4",
     "expert_major_mxfp8",
+    "expert_major_fp8_channel",
+    "expert_major_fp8_block",
     "expert_major_q8_0",
     "expert_major_bf16",
     "expert_major_q4_k",
@@ -170,38 +171,6 @@ fn entries(ordinal: usize) -> Result<Loaded> {
         .clone())
 }
 
-struct Launch {
-    function: Arc<Function>,
-    grid: u32,
-    threads: u32,
-    arguments: Vec<Argument>,
-    dependent: bool,
-}
-
-impl Foreign for Launch {
-    fn enqueue(self, stream: *mut c_void) -> Result<()> {
-        // SAFETY: `experts` built `arguments` in the entry's parameter order and types, over
-        // buffers it checked against the bank's extents and the recording retains.
-        let launch = unsafe {
-            KernelLaunch::new(
-                self.function,
-                stream as usize,
-                self.grid,
-                self.threads,
-                self.arguments,
-            )
-        };
-        let launch = if self.dependent {
-            // SAFETY: every entry of the SM90+ module waits on its predecessor before touching
-            // memory (`await_predecessor`), so it may launch dependent on it.
-            unsafe { launch.dependent() }
-        } else {
-            launch
-        };
-        launch.enqueue_on(stream)
-    }
-}
-
 fn index(value: usize) -> Result<i32> {
     i32::try_from(value).map_err(|_| Error::invalid("packed expert extent exceeds i32"))
 }
@@ -242,23 +211,21 @@ pub(super) fn route_topk(
         .map_err(|_| Error::invalid("route topk grid"))?;
     recording.retain(out);
     recording.retain(scores);
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid,
-            threads: ROUTE_TOPK_THREADS,
-            arguments: vec![
-                Argument::buffer(out),
-                Argument::buffer(scores),
-                Argument::I32(index(rows)?),
-                Argument::I32(index(plan.experts)?),
-                Argument::I32(index(plan.active)?),
-                Argument::I32(i32::from(plan.normalize)),
-            ],
-            dependent: entries.pdl,
-        },
-        vec![Arc::clone(function) as Owner],
-    )?;
+    LaunchSpec::grid_1d(
+        Arc::clone(function),
+        grid,
+        ROUTE_TOPK_THREADS,
+        vec![
+            Argument::buffer(out),
+            Argument::buffer(scores),
+            Argument::I32(index(rows)?),
+            Argument::I32(index(plan.experts)?),
+            Argument::I32(index(plan.active)?),
+            Argument::I32(i32::from(plan.normalize)),
+        ],
+    )
+    .with_dependent(entries.pdl)
+    .record(recording, Vec::new())?;
     Ok(true)
 }
 
@@ -293,24 +260,22 @@ pub(super) fn route_and_compact(
     recording.retain(out);
     recording.retain(meta);
     recording.retain(scores);
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid: 1,
-            threads: ROUTE_TOPK_THREADS,
-            arguments: vec![
-                Argument::buffer(out),
-                Argument::buffer(meta),
-                Argument::buffer(scores),
-                Argument::I32(index(rows)?),
-                Argument::I32(index(plan.experts)?),
-                Argument::I32(index(plan.active)?),
-                Argument::I32(i32::from(plan.normalize)),
-            ],
-            dependent: entries.pdl,
-        },
-        vec![Arc::clone(function) as Owner],
-    )?;
+    LaunchSpec::grid_1d(
+        Arc::clone(function),
+        1,
+        ROUTE_TOPK_THREADS,
+        vec![
+            Argument::buffer(out),
+            Argument::buffer(meta),
+            Argument::buffer(scores),
+            Argument::I32(index(rows)?),
+            Argument::I32(index(plan.experts)?),
+            Argument::I32(index(plan.active)?),
+            Argument::I32(i32::from(plan.normalize)),
+        ],
+    )
+    .with_dependent(entries.pdl)
+    .record(recording, Vec::new())?;
     Ok(true)
 }
 
@@ -341,10 +306,20 @@ pub(super) fn experts(
     let tokens = out.len() / per_token;
     let x_rows = tokens * if routed_input { active } else { 1 };
     let cells = experts * rows;
-    let dense = matches!(weight, ExpertWeight::Dense(_));
+    let packed_block_aligned = !matches!(
+        weight,
+        ExpertWeight::Dense(_) | ExpertWeight::Fp8Channel { .. } | ExpertWeight::Fp8Block { .. }
+    );
+    let fp8_block_valid = match weight {
+        ExpertWeight::Fp8Block { block_columns, .. } => {
+            block_columns > 0 && input.is_multiple_of(block_columns)
+        }
+        _ => true,
+    };
     if x.len() != x_rows * input
         || routes.len() != tokens * active * 2
-        || (!dense && !input.is_multiple_of(BLOCK))
+        || (packed_block_aligned && !input.is_multiple_of(BLOCK))
+        || !fp8_block_valid
     {
         return Err(Error::invalid("expert operands"));
     }
@@ -362,10 +337,17 @@ pub(super) fn experts(
     // expert (or `EXPERT_MAJOR_ROWS` for small-expert models); sparser batches stay on the
     // warp-per-output kernels. One launch gathers at most `EXPERT_MAJOR_PAIRS` routed rows, so a
     // larger batch splits into even token ranges, each still reading every weight once.
+    let fp8_major_block_ok = match weight {
+        ExpertWeight::Fp8Block { block_columns, .. } => {
+            block_columns.is_multiple_of(FP8_MAJOR_PIECE)
+        }
+        _ => true,
+    };
     let major_tokens = EXPERT_MAJOR_PAIRS / active;
     let major = tokens * active >= experts.max(EXPERT_MAJOR_ROWS)
         && major_tokens > 0
-        && input.is_multiple_of(EXPERT_MAJOR_COLUMNS);
+        && input.is_multiple_of(EXPERT_MAJOR_COLUMNS)
+        && fp8_major_block_ok;
     let span = if major {
         tokens.div_ceil(tokens.div_ceil(major_tokens))
     } else {
@@ -405,17 +387,9 @@ pub(super) fn experts(
             .ok_or_else(|| Error::invariant("expert entry missing from its module"))?;
         let grid = u32::try_from(threads.div_ceil(THREADS as usize))
             .map_err(|_| Error::invalid("expert grid"))?;
-        let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
-        recording.foreign(
-            Launch {
-                function: Arc::clone(function),
-                grid,
-                threads: THREADS,
-                arguments,
-                dependent: entries.pdl,
-            },
-            keep,
-        )?;
+        LaunchSpec::grid_1d(Arc::clone(function), grid, THREADS, arguments)
+            .with_dependent(entries.pdl)
+            .record(recording, Vec::new())?;
     }
     Ok(())
 }
@@ -521,28 +495,26 @@ pub(super) fn experts_swiglu(
     recording.retain(routes);
     recording.retain(gate_blocks);
     recording.retain(up_blocks);
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid,
-            threads: THREADS,
-            arguments: vec![
-                Argument::buffer(out),
-                Argument::buffer(x),
-                Argument::buffer(routes),
-                Argument::buffer(gate_blocks),
-                Argument::buffer(up_blocks),
-                Argument::I32(index(tokens)?),
-                Argument::I32(index(active)?),
-                Argument::I32(index(rows)?),
-                Argument::I32(index(input)?),
-                Argument::I32(i32::from(routed_input)),
-                Argument::I32(index(experts)?),
-            ],
-            dependent: entries.pdl,
-        },
-        vec![Arc::clone(function) as Owner],
-    )?;
+    LaunchSpec::grid_1d(
+        Arc::clone(function),
+        grid,
+        THREADS,
+        vec![
+            Argument::buffer(out),
+            Argument::buffer(x),
+            Argument::buffer(routes),
+            Argument::buffer(gate_blocks),
+            Argument::buffer(up_blocks),
+            Argument::I32(index(tokens)?),
+            Argument::I32(index(active)?),
+            Argument::I32(index(rows)?),
+            Argument::I32(index(input)?),
+            Argument::I32(i32::from(routed_input)),
+            Argument::I32(index(experts)?),
+        ],
+    )
+    .with_dependent(entries.pdl)
+    .record(recording, Vec::new())?;
     Ok(ExpertSwigluRecorded::Standard)
 }
 
@@ -624,17 +596,9 @@ pub(super) fn experts_down_combine(
         Argument::I32(index(input)?),
         Argument::I32(index(experts)?),
     ];
-    let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid,
-            threads: DOWN_COMBINE_THREADS,
-            arguments,
-            dependent: entries.pdl,
-        },
-        keep,
-    )?;
+    LaunchSpec::grid_1d(Arc::clone(function), grid, DOWN_COMBINE_THREADS, arguments)
+        .with_dependent(entries.pdl)
+        .record(recording, Vec::new())?;
     Ok(true)
 }
 
@@ -733,17 +697,9 @@ fn experts_swiglu_nvfp4(
         Argument::I32(i32::from(routed_input)),
         Argument::I32(index(experts)?),
     ];
-    let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid,
-            threads: THREADS,
-            arguments,
-            dependent: entries.pdl,
-        },
-        keep,
-    )?;
+    LaunchSpec::grid_1d(Arc::clone(function), grid, THREADS, arguments)
+        .with_dependent(entries.pdl)
+        .record(recording, Vec::new())?;
     Ok(ExpertSwigluRecorded::Standard)
 }
 
@@ -760,22 +716,20 @@ fn record_compact_routes(
         .ok_or_else(|| Error::invariant("expert compact routes entry missing"))?;
     recording.retain(meta);
     recording.retain(routes);
-    recording.foreign(
-        Launch {
-            function: Arc::clone(compact_fn),
-            grid: 1,
-            threads: GROUPED_THREADS,
-            arguments: vec![
-                Argument::buffer(meta),
-                Argument::buffer(routes),
-                Argument::I32(index(tokens)?),
-                Argument::I32(index(active)?),
-                Argument::I32(index(experts)?),
-            ],
-            dependent: entries.pdl,
-        },
-        vec![Arc::clone(compact_fn) as Owner],
-    )?;
+    LaunchSpec::grid_1d(
+        Arc::clone(compact_fn),
+        1,
+        GROUPED_THREADS,
+        vec![
+            Argument::buffer(meta),
+            Argument::buffer(routes),
+            Argument::I32(index(tokens)?),
+            Argument::I32(index(active)?),
+            Argument::I32(index(experts)?),
+        ],
+    )
+    .with_dependent(entries.pdl)
+    .record(recording, Vec::new())?;
     Ok(())
 }
 
@@ -826,30 +780,28 @@ fn record_grouped_swiglu_nvfp4(
     recording.retain(u_codes);
     recording.retain(u_scales);
     recording.retain(u_factors);
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid,
-            threads: GROUPED_THREADS,
-            arguments: vec![
-                Argument::buffer(out),
-                Argument::buffer(x),
-                Argument::buffer(meta),
-                Argument::buffer(g_codes),
-                Argument::buffer(g_scales),
-                Argument::buffer(g_factors),
-                Argument::buffer(u_codes),
-                Argument::buffer(u_scales),
-                Argument::buffer(u_factors),
-                Argument::I32(index(active)?),
-                Argument::I32(index(rows)?),
-                Argument::I32(index(input)?),
-                Argument::I32(i32::from(routed_input)),
-            ],
-            dependent: entries.pdl,
-        },
-        vec![Arc::clone(function) as Owner],
-    )?;
+    LaunchSpec::grid_1d(
+        Arc::clone(function),
+        grid,
+        GROUPED_THREADS,
+        vec![
+            Argument::buffer(out),
+            Argument::buffer(x),
+            Argument::buffer(meta),
+            Argument::buffer(g_codes),
+            Argument::buffer(g_scales),
+            Argument::buffer(g_factors),
+            Argument::buffer(u_codes),
+            Argument::buffer(u_scales),
+            Argument::buffer(u_factors),
+            Argument::I32(index(active)?),
+            Argument::I32(index(rows)?),
+            Argument::I32(index(input)?),
+            Argument::I32(i32::from(routed_input)),
+        ],
+    )
+    .with_dependent(entries.pdl)
+    .record(recording, Vec::new())?;
     Ok(true)
 }
 
@@ -937,28 +889,26 @@ fn experts_down_combine_nvfp4(
     recording.retain(codes);
     recording.retain(scales);
     recording.retain(factors);
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid,
-            threads,
-            arguments: vec![
-                Argument::buffer(out),
-                Argument::buffer(x),
-                Argument::buffer(routes),
-                Argument::buffer(codes),
-                Argument::buffer(scales),
-                Argument::buffer(factors),
-                Argument::I32(index(tokens)?),
-                Argument::I32(index(active)?),
-                Argument::I32(index(rows)?),
-                Argument::I32(index(input)?),
-                Argument::I32(index(experts)?),
-            ],
-            dependent: entries.pdl,
-        },
-        vec![Arc::clone(function) as Owner],
-    )?;
+    LaunchSpec::grid_1d(
+        Arc::clone(function),
+        grid,
+        threads,
+        vec![
+            Argument::buffer(out),
+            Argument::buffer(x),
+            Argument::buffer(routes),
+            Argument::buffer(codes),
+            Argument::buffer(scales),
+            Argument::buffer(factors),
+            Argument::I32(index(tokens)?),
+            Argument::I32(index(active)?),
+            Argument::I32(index(rows)?),
+            Argument::I32(index(input)?),
+            Argument::I32(index(experts)?),
+        ],
+    )
+    .with_dependent(entries.pdl)
+    .record(recording, Vec::new())?;
     Ok(true)
 }
 
@@ -1026,16 +976,9 @@ fn record_grouped_down_combine_nvfp4(
         Argument::I32(index(rows)?),
         Argument::I32(index(input)?),
     ];
-    recording.foreign(
-        Launch {
-            function: Arc::clone(down_fn),
-            grid: down_grid,
-            threads: GROUPED_THREADS,
-            arguments: down_args,
-            dependent: entries.pdl,
-        },
-        vec![Arc::clone(down_fn) as Owner],
-    )?;
+    LaunchSpec::grid_1d(Arc::clone(down_fn), down_grid, GROUPED_THREADS, down_args)
+        .with_dependent(entries.pdl)
+        .record(recording, Vec::new())?;
     let combine_args = vec![
         Argument::buffer(out),
         Argument::buffer(staged),
@@ -1044,17 +987,63 @@ fn record_grouped_down_combine_nvfp4(
         Argument::I32(index(active)?),
         Argument::I32(index(rows)?),
     ];
-    recording.foreign(
-        Launch {
-            function: Arc::clone(combine_fn),
-            grid: combine_grid,
-            threads: THREADS,
-            arguments: combine_args,
-            dependent: entries.pdl,
-        },
-        vec![Arc::clone(combine_fn) as Owner],
-    )?;
+    LaunchSpec::grid_1d(Arc::clone(combine_fn), combine_grid, THREADS, combine_args)
+        .with_dependent(entries.pdl)
+        .record(recording, Vec::new())?;
     Ok(true)
+}
+
+fn fp8_bank_arguments(
+    recording: &Recording<'_>,
+    weight: ExpertWeight<'_>,
+    (cells, input): (usize, usize),
+    head: &[Argument],
+) -> Result<(&'static str, Vec<Argument>)> {
+    match weight {
+        ExpertWeight::Fp8Channel {
+            weight,
+            scales,
+            quantized_inputs,
+        } => {
+            if weight.len() != cells * input || scales.len() != cells {
+                return Err(Error::invalid("FP8 channel expert bank extents"));
+            }
+            recording.retain(weight);
+            recording.retain(scales);
+            let mut arguments = head.to_vec();
+            arguments.extend([
+                Argument::buffer(weight),
+                Argument::buffer(scales),
+                Argument::I32(i32::from(quantized_inputs)),
+            ]);
+            Ok(("expert_fp8_channel", arguments))
+        }
+        ExpertWeight::Fp8Block {
+            weight,
+            scales,
+            block_columns,
+            quantized_inputs,
+        } => {
+            if block_columns == 0
+                || !input.is_multiple_of(block_columns)
+                || weight.len() != cells * input
+                || scales.len() != cells * (input / block_columns)
+            {
+                return Err(Error::invalid("FP8 block expert bank extents"));
+            }
+            recording.retain(weight);
+            recording.retain(scales);
+            let mut arguments = head.to_vec();
+            arguments.extend([
+                Argument::buffer(weight),
+                Argument::buffer(scales),
+                Argument::I32(index(block_columns)?),
+                Argument::I32(i32::from(quantized_inputs)),
+            ]);
+            Ok(("expert_fp8_block", arguments))
+        }
+        _ => Err(Error::invariant("not an FP8 expert bank")),
+    }
 }
 
 /// The entry and the bank's arguments after the shared `head`, with the bank's extents checked.
@@ -1106,6 +1095,9 @@ fn bank_arguments(
             arguments.extend([Argument::buffer(weight), Argument::buffer(scales)]);
             ("expert_mxfp8", arguments)
         }
+        ExpertWeight::Fp8Channel { .. } | ExpertWeight::Fp8Block { .. } => {
+            fp8_bank_arguments(recording, weight, (cells, input), head)?
+        }
         ExpertWeight::Q8_0 { blocks } => {
             if blocks.len() != cells * input / BLOCK * Q8_BYTES {
                 return Err(Error::invalid("Q8_0 expert bank extents"));
@@ -1140,6 +1132,5 @@ fn bank_arguments(
             arguments.push(Argument::buffer(blocks));
             (entry, arguments)
         }
-        _ => return Err(Error::invariant("not a packed expert bank")),
     })
 }

@@ -144,7 +144,7 @@ __device__ __forceinline__ float bf16_row(
         reinterpret_cast<const uint4*>(weights + static_cast<int64_t>(row) * columns);
     const int vectors = columns / VECTOR;
     float sum = 0.0f;
-#pragma unroll 4
+#pragma unroll 1
     for (int v = part * WARP + lane; v < vectors; v += split * WARP) {
         const float4 low = load4(x, v * VECTOR);
         const float4 high = load4(x, v * VECTOR + VECTOR / 2);
@@ -240,9 +240,12 @@ __device__ __forceinline__ void project(
     float* const (&outs)[MAX_SEGMENTS],
     const int (&rows)[MAX_SEGMENTS]) {
     constexpr int UNITS_PER_BLOCK = WARP_COUNT / SPLIT;
-    __shared__ float partial[WARP_COUNT][TILE_ROWS];
+    constexpr int PARTIAL_COLS = CODED ? TILE_ROWS : 1;
+    constexpr int STAGED_WARPS = CODED ? WARP_COUNT : 1;
+    constexpr int STAGED_LANES = CODED ? WARP : 1;
+    __shared__ float partial[WARP_COUNT][PARTIAL_COLS];
     // One span's factors per warp: GROUPS * TILE_ROWS floats, one float4 per lane.
-    __shared__ float4 staged[WARP_COUNT][WARP];
+    __shared__ float4 staged[STAGED_WARPS][STAGED_LANES];
     // Find this CTA's segment and its first unit (row or tile) there; constant indices keep the
     // operands in registers.
     int block = static_cast<int>(blockIdx.x);
@@ -315,6 +318,7 @@ __device__ __forceinline__ void project(
                       : bf16_row(input, static_cast<const __nv_bfloat16*>(weight), columns, unit,
                                  part, SPLIT, lane);
         } else {
+            (void)staged;
             sum = bf16_row(input, static_cast<const __nv_bfloat16*>(weight), columns, unit, part,
                            SPLIT, lane);
         }
@@ -394,7 +398,7 @@ __device__ __forceinline__ void project_rows(
         const uint4* w_row =
             reinterpret_cast<const uint4*>(weight + static_cast<int64_t>(unit) * columns);
         const int vectors = columns / VECTOR;
-#pragma unroll 2
+#pragma unroll 1
         for (int v = part * WARP + lane; v < vectors; v += SPLIT * WARP) {
             const uint4 packed = __ldcs(w_row + v);
             const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);

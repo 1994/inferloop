@@ -1,15 +1,8 @@
 //! Contract buffers over tensors a resident program owns.
-#![expect(
-    unsafe_code,
-    reason = "The one place host tensors become contract buffers, so kernel calls stay safe"
-)]
 use super::arena::SlotMemory;
 pub(super) use super::capture::error;
 use crate::kernel_source::runtime::DType;
 use crate::kernel_source::runtime::{Allocation, Element};
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-use cutile::prelude::Tensor;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{Buffer, KvCache, KvElement};
 use std::sync::Arc;
@@ -23,25 +16,6 @@ pub trait Operand {
     /// # Errors
     /// Rejects storage a buffer cannot describe.
     fn operand(&self) -> Result<Buffer<'_, Self::Marker>>;
-}
-
-/// For tests that launch over cuTile tensors; production memory is an [`Allocation`], whose
-/// buffer the recording graph retains. A buffer over a tensor does not make the graph hold its
-/// memory, so the test must own the tensor for as long as the graph lives, which is what
-/// [`Buffer::new`] requires. It stays here rather than in the test support modules because the
-/// policy keeps `unsafe` out of test files.
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-impl<T: DType + Element> Operand for Tensor<T> {
-    type Marker = T::Marker;
-
-    fn operand(&self) -> Result<Buffer<'_, T::Marker>> {
-        if !self.is_contiguous() {
-            return Err(error("kernel operand must be contiguous"));
-        }
-        // SAFETY: see above; the arena hands distinct slots to a launch's inputs and outputs.
-        Ok(unsafe { Buffer::new(self.device_pointer().cu_deviceptr(), self.size()) })
-    }
 }
 
 impl<T: DType + Element> Operand for Allocation<T> {
@@ -112,12 +86,6 @@ pub fn kv_cache<'a, O: Operand<Marker: KvElement> + ?Sized>(
         dim,
         scales,
     })
-}
-
-/// A buffer over part of a program-owned allocation, which a view does not expose by address.
-pub(super) const fn region<T>(address: u64, len: usize) -> Buffer<'static, T> {
-    // SAFETY: as for [`buffer`]; callers derive both from a contiguous program-owned tensor.
-    unsafe { Buffer::new(address, len) }
 }
 
 #[cfg(test)]

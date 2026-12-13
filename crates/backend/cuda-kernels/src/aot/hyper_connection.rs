@@ -1,12 +1,8 @@
 //! Launchers for the hand-written `hyper-ops` PTX module (Qwen4 hyper-connections and PLE).
-#![expect(
-    unsafe_code,
-    reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
-)]
 use super::fatbin::{LoadedFatbin, MIN_SM75, MIN_SM80, embedded};
-use super::runtime::{Argument, Function, KernelLaunch};
+use super::runtime::{Argument, Function, LaunchSpec};
 use crate::contract::attention::KvBuffers;
-use crate::contract::buffer::{Buffer, Owner};
+use crate::contract::buffer::Buffer;
 use crate::contract::draft::DraftWalk;
 use crate::contract::hyper_connection::{
     HyperConnectionOps, QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
@@ -17,11 +13,10 @@ use crate::contract::kernels::{
     StateBuffer,
 };
 use crate::contract::plan::PoolDeltaPlan;
-use crate::contract::recording::{Foreign, Recording};
+use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
 use std::f32::consts::LOG2_E;
-use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
@@ -175,61 +170,6 @@ fn qsa_entries(ordinal: usize) -> Result<Option<Arc<QsaEntries>>> {
         .clone())
 }
 
-struct Launch {
-    function: Arc<Function>,
-    grid: u32,
-    threads: u32,
-    arguments: Vec<Argument>,
-    dependent: bool,
-}
-
-impl Foreign for Launch {
-    fn enqueue(self, stream: *mut c_void) -> Result<()> {
-        // SAFETY: arguments match entry signature over buffers retained by the recording.
-        let launch = unsafe {
-            KernelLaunch::new(
-                self.function,
-                stream as usize,
-                self.grid,
-                self.threads,
-                self.arguments,
-            )
-        };
-        let launch = if self.dependent {
-            // SAFETY: every entry in the SM90+ module executes `griddepcontrol.wait` first.
-            unsafe { launch.dependent() }
-        } else {
-            launch
-        };
-        launch.enqueue_on(stream)
-    }
-}
-
-struct QsaLaunch {
-    function: Arc<Function>,
-    grid: (u32, u32, u32),
-    threads: (u32, u32, u32),
-    shared_mem_bytes: u32,
-    arguments: Vec<Argument>,
-    struct_arg: Option<Vec<u8>>,
-}
-
-impl Foreign for QsaLaunch {
-    fn enqueue(self, stream: *mut c_void) -> Result<()> {
-        // SAFETY: arguments and optional struct payload match the verified CUDA kernel ABI.
-        let mut launch =
-            unsafe { KernelLaunch::new(self.function, stream as usize, 1, 1, self.arguments) }
-                .with_grid_3d(self.grid)
-                .with_threads_3d(self.threads)
-                .with_shared_mem(self.shared_mem_bytes);
-        if let Some(bytes) = self.struct_arg {
-            // SAFETY: serialized `qsa::Params` matches `static_assert(sizeof(Params) == 240)`.
-            launch = unsafe { launch.with_struct_argument(&bytes) };
-        }
-        launch.enqueue_on(stream)
-    }
-}
-
 pub(super) fn idx(value: usize) -> Result<i32> {
     i32::try_from(value).map_err(|_| Error::invalid("hyper-ops extent exceeds i32"))
 }
@@ -260,17 +200,9 @@ pub(super) fn record(
         .functions
         .get(name)
         .ok_or_else(|| Error::invariant("hyper-ops entry missing from module"))?;
-    let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid: grid_size,
-            threads,
-            arguments,
-            dependent: entries.pdl,
-        },
-        keep,
-    )
+    LaunchSpec::grid_1d(Arc::clone(function), grid_size, threads, arguments)
+        .with_dependent(entries.pdl)
+        .record(recording, Vec::new())
 }
 
 /// Device-bound launcher for the hyper-connection entries of the `hyper-ops` PTX module.
@@ -1013,71 +945,61 @@ fn record_flashinfer_qsa(
     let num_splits = target_ctas
         .div_ceil(base_ctas)
         .clamp(2, qsa.max_splits.min(num_tiles.max(2)));
-    recording.foreign(
-        QsaLaunch {
-            function: Arc::clone(&entries.prepare),
-            grid: (u32_of(plan.rows)?, 1, 1),
-            threads: (QSA_FI_HELPER_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-            arguments: vec![
-                Argument::buffer(qsa.q_bf16),
-                Argument::buffer(qsa.indices),
-                Argument::buffer(qsa.token_to_req),
-                Argument::buffer(buffers.query),
-                Argument::buffer(buffers.selected_blocks),
-                Argument::buffer(buffers.selected_counts),
-                Argument::buffer(buffers.metadata),
-                Argument::I32(idx(plan.rule)?),
-                Argument::I32(idx(plan.rows)?),
-                Argument::I32(idx(plan.query_heads)?),
-                Argument::I32(idx(plan.head_dim)?),
-                Argument::I32(idx(plan.window)?),
-                Argument::I32(idx(plan.compress_ratio)?),
-                Argument::I32(idx(plan.top_blocks)?),
-                Argument::I32(idx(qsa.topk_tokens)?),
-            ],
-            struct_arg: None,
-        },
-        vec![Arc::clone(&entries.prepare) as Owner],
-    )?;
+    LaunchSpec::new(
+        Arc::clone(&entries.prepare),
+        (u32_of(plan.rows)?, 1, 1),
+        (QSA_FI_HELPER_THREADS, 1, 1),
+        vec![
+            Argument::buffer(qsa.q_bf16),
+            Argument::buffer(qsa.indices),
+            Argument::buffer(qsa.token_to_req),
+            Argument::buffer(buffers.query),
+            Argument::buffer(buffers.selected_blocks),
+            Argument::buffer(buffers.selected_counts),
+            Argument::buffer(buffers.metadata),
+            Argument::I32(idx(plan.rule)?),
+            Argument::I32(idx(plan.rows)?),
+            Argument::I32(idx(plan.query_heads)?),
+            Argument::I32(idx(plan.head_dim)?),
+            Argument::I32(idx(plan.window)?),
+            Argument::I32(idx(plan.compress_ratio)?),
+            Argument::I32(idx(plan.top_blocks)?),
+            Argument::I32(idx(qsa.topk_tokens)?),
+        ],
+    )
+    .record(recording, Vec::new())?;
     let params = encode_qsa_params(
         plan, buffers, qsa, cache_rows, elem_bytes, num_tiles, num_splits,
     )?;
-    recording.foreign(
-        QsaLaunch {
-            function: Arc::clone(attend_fn),
-            grid: (
-                u32_of(plan.rows)?,
-                u32_of(plan.kv_heads)?,
-                u32_of(num_splits)?,
-            ),
-            threads: (QSA_FI_THREADS, 1, 1),
-            shared_mem_bytes: smem_bytes,
-            arguments: Vec::new(),
-            struct_arg: Some(params),
-        },
-        vec![Arc::clone(attend_fn) as Owner],
-    )?;
-    recording.foreign(
-        QsaLaunch {
-            function: Arc::clone(&entries.merge),
-            grid: (u32_of(plan.rows)?, u32_of(plan.query_heads)?, 1),
-            threads: (QSA_FI_HELPER_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-            arguments: vec![
-                Argument::buffer(buffers.out),
-                Argument::buffer(qsa.partial_out),
-                Argument::buffer(qsa.partial_lse),
-                Argument::buffer(buffers.metadata),
-                Argument::I32(idx(plan.rule)?),
-                Argument::I32(idx(plan.rows)?),
-                Argument::I32(idx(plan.query_heads)?),
-                Argument::I32(idx(num_splits)?),
-            ],
-            struct_arg: None,
-        },
-        vec![Arc::clone(&entries.merge) as Owner],
+    LaunchSpec::new(
+        Arc::clone(attend_fn),
+        (
+            u32_of(plan.rows)?,
+            u32_of(plan.kv_heads)?,
+            u32_of(num_splits)?,
+        ),
+        (QSA_FI_THREADS, 1, 1),
+        Vec::new(),
     )
+    .with_shared_mem(smem_bytes)
+    .with_struct_argument(params)
+    .record(recording, Vec::new())?;
+    LaunchSpec::new(
+        Arc::clone(&entries.merge),
+        (u32_of(plan.rows)?, u32_of(plan.query_heads)?, 1),
+        (QSA_FI_HELPER_THREADS, 1, 1),
+        vec![
+            Argument::buffer(buffers.out),
+            Argument::buffer(qsa.partial_out),
+            Argument::buffer(qsa.partial_lse),
+            Argument::buffer(buffers.metadata),
+            Argument::I32(idx(plan.rule)?),
+            Argument::I32(idx(plan.rows)?),
+            Argument::I32(idx(plan.query_heads)?),
+            Argument::I32(idx(num_splits)?),
+        ],
+    )
+    .record(recording, Vec::new())
 }
 
 fn encode_qsa_params(
@@ -1199,29 +1121,27 @@ pub(in crate::aot) fn gdn_conv_verify_lanes(
     recording.retain(h2);
     recording.retain(buffers.weight);
     recording.retain(buffers.metadata);
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid: blocks,
-            threads: COMPACT_THREADS,
-            arguments: vec![
-                Argument::buffer(buffers.output),
-                staged_arg,
-                Argument::buffer(buffers.input),
-                Argument::buffer(h0),
-                Argument::buffer(h1),
-                Argument::buffer(h2),
-                Argument::buffer(buffers.weight),
-                Argument::buffer(buffers.metadata),
-                Argument::I32(idx(slots)?),
-                Argument::I32(idx(lanes)?),
-                Argument::I32(idx(channels)?),
-                Argument::I32(idx(fields)?),
-            ],
-            dependent: loaded.pdl,
-        },
-        vec![Arc::clone(function) as Owner],
-    )?;
+    LaunchSpec::grid_1d(
+        Arc::clone(function),
+        blocks,
+        COMPACT_THREADS,
+        vec![
+            Argument::buffer(buffers.output),
+            staged_arg,
+            Argument::buffer(buffers.input),
+            Argument::buffer(h0),
+            Argument::buffer(h1),
+            Argument::buffer(h2),
+            Argument::buffer(buffers.weight),
+            Argument::buffer(buffers.metadata),
+            Argument::I32(idx(slots)?),
+            Argument::I32(idx(lanes)?),
+            Argument::I32(idx(channels)?),
+            Argument::I32(idx(fields)?),
+        ],
+    )
+    .with_dependent(loaded.pdl)
+    .record(recording, Vec::new())?;
     Ok(true)
 }
 
@@ -1292,33 +1212,31 @@ pub(in crate::aot) fn gdn_delta_verify_lanes(
     recording.retain(buffers.alpha);
     recording.retain(buffers.parameters);
     recording.retain(buffers.metadata);
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid: blocks,
-            threads: COMPACT_THREADS,
-            arguments: vec![
-                Argument::buffer(output),
-                qkv_staged_arg,
-                beta_staged_arg,
-                alpha_staged_arg,
-                state_arg,
-                Argument::buffer(buffers.qkv),
-                Argument::buffer(buffers.beta),
-                Argument::buffer(buffers.alpha),
-                Argument::buffer(buffers.parameters),
-                Argument::buffer(buffers.metadata),
-                Argument::I32(idx(plan.slots)?),
-                Argument::I32(idx(plan.lanes)?),
-                Argument::I32(idx(plan.key_heads)?),
-                Argument::I32(idx(plan.value_heads)?),
-                Argument::I32(idx(plan.key_run)?),
-                Argument::I32(idx(plan.fields)?),
-            ],
-            dependent: loaded.pdl,
-        },
-        vec![Arc::clone(function) as Owner],
-    )?;
+    LaunchSpec::grid_1d(
+        Arc::clone(function),
+        blocks,
+        COMPACT_THREADS,
+        vec![
+            Argument::buffer(output),
+            qkv_staged_arg,
+            beta_staged_arg,
+            alpha_staged_arg,
+            state_arg,
+            Argument::buffer(buffers.qkv),
+            Argument::buffer(buffers.beta),
+            Argument::buffer(buffers.alpha),
+            Argument::buffer(buffers.parameters),
+            Argument::buffer(buffers.metadata),
+            Argument::I32(idx(plan.slots)?),
+            Argument::I32(idx(plan.lanes)?),
+            Argument::I32(idx(plan.key_heads)?),
+            Argument::I32(idx(plan.value_heads)?),
+            Argument::I32(idx(plan.key_run)?),
+            Argument::I32(idx(plan.fields)?),
+        ],
+    )
+    .with_dependent(loaded.pdl)
+    .record(recording, Vec::new())?;
     Ok(true)
 }
 
@@ -1427,16 +1345,9 @@ pub(in crate::aot) fn gdn_delta_verify_replay(
         Argument::I32(idx(plan.key_run)?),
         Argument::I32(idx(plan.fields)?),
     ]);
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid: blocks,
-            threads: COMPACT_THREADS,
-            arguments,
-            dependent: loaded.pdl,
-        },
-        vec![Arc::clone(function) as Owner],
-    )?;
+    LaunchSpec::grid_1d(Arc::clone(function), blocks, COMPACT_THREADS, arguments)
+        .with_dependent(loaded.pdl)
+        .record(recording, Vec::new())?;
     Ok(true)
 }
 
@@ -1478,16 +1389,9 @@ pub(in crate::aot) fn gdn_replay_flush(
         Argument::I32(idx(plan.value_heads)?),
         Argument::I32(idx(plan.key_run)?),
     ]);
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid: blocks,
-            threads: COMPACT_THREADS,
-            arguments,
-            dependent: loaded.pdl,
-        },
-        vec![Arc::clone(function) as Owner],
-    )?;
+    LaunchSpec::grid_1d(Arc::clone(function), blocks, COMPACT_THREADS, arguments)
+        .with_dependent(loaded.pdl)
+        .record(recording, Vec::new())?;
     Ok(true)
 }
 
@@ -1523,27 +1427,25 @@ pub(in crate::aot) fn dflash_select_walk(
     recording.retain(walk.predecessor);
     recording.retain(walk.successor);
     recording.retain(walk.anchors);
-    recording.foreign(
-        Launch {
-            function: Arc::clone(function),
-            grid: blocks,
-            threads,
-            arguments: vec![
-                Argument::buffer(walk.tokens),
-                Argument::buffer(walk.candidates),
-                Argument::buffer(walk.unary),
-                Argument::buffer(walk.selector),
-                Argument::buffer(walk.predecessor),
-                Argument::buffer(walk.successor),
-                Argument::buffer(walk.anchors),
-                Argument::I32(idx(walk.slots)?),
-                Argument::I32(idx(walk.rank)?),
-                Argument::I32(idx(walk.top_k)?),
-                Argument::I32(idx(walk.block)?),
-            ],
-            dependent: loaded.pdl,
-        },
-        vec![Arc::clone(function) as Owner],
-    )?;
+    LaunchSpec::grid_1d(
+        Arc::clone(function),
+        blocks,
+        threads,
+        vec![
+            Argument::buffer(walk.tokens),
+            Argument::buffer(walk.candidates),
+            Argument::buffer(walk.unary),
+            Argument::buffer(walk.selector),
+            Argument::buffer(walk.predecessor),
+            Argument::buffer(walk.successor),
+            Argument::buffer(walk.anchors),
+            Argument::I32(idx(walk.slots)?),
+            Argument::I32(idx(walk.rank)?),
+            Argument::I32(idx(walk.top_k)?),
+            Argument::I32(idx(walk.block)?),
+        ],
+    )
+    .with_dependent(loaded.pdl)
+    .record(recording, Vec::new())?;
     Ok(true)
 }

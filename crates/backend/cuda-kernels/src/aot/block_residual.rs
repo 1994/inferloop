@@ -3,12 +3,8 @@
 //! depth mix, residual short convolution, sigmoid routing and attention with a relative bias and
 //! sinks. Each launch checks its operands' extents against the kernel's indexing, and records
 //! without waiting.
-#![expect(
-    unsafe_code,
-    reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
-)]
 use super::fatbin::{LoadedFatbin, MIN_SM75, embedded};
-use super::runtime::{Argument, Function, KernelLaunch};
+use super::runtime::{Argument, Function, LaunchSpec};
 use crate::contract::attention::KvBuffers;
 use crate::contract::block_residual::{
     AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, HeadClip,
@@ -16,11 +12,10 @@ use crate::contract::block_residual::{
     MAX_MIX_QUERIES, MAX_SHORT_CONVS, MixNorm, Positions, Rows, SHORT_CONV_TAPS, ShortConv,
     ShortConvOperands,
 };
-use crate::contract::buffer::{Buffer, Owner};
-use crate::contract::recording::{Foreign, Recording};
+use crate::contract::buffer::Buffer;
+use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
-use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
@@ -130,39 +125,6 @@ fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         .entry(ordinal)
         .or_insert(loaded)
         .clone())
-}
-
-/// One launch of a loaded entry, enqueued on the stream the recording hands it.
-struct Launch {
-    function: Arc<Function>,
-    grid: u32,
-    threads: u32,
-    arguments: Vec<Argument>,
-    dependent: bool,
-}
-
-impl Foreign for Launch {
-    fn enqueue(self, stream: *mut c_void) -> Result<()> {
-        // SAFETY: each launcher below built `arguments` in its entry's parameter order and
-        // types, over buffers it checked against the entry's extents and the recording retains.
-        let launch = unsafe {
-            KernelLaunch::new(
-                self.function,
-                stream as usize,
-                self.grid,
-                self.threads,
-                self.arguments,
-            )
-        };
-        let launch = if self.dependent {
-            // SAFETY: every entry of the SM90+ module waits on its predecessor before touching
-            // memory (`await_predecessor`), so it may launch dependent on it.
-            unsafe { launch.dependent() }
-        } else {
-            launch
-        };
-        launch.enqueue_on(stream)
-    }
 }
 
 fn index(value: usize) -> Result<i32> {
@@ -324,17 +286,9 @@ impl FatbinBlockResidual {
             .functions
             .get(name)
             .ok_or_else(|| Error::invariant("inkling entry missing from its module"))?;
-        let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
-        recording.foreign(
-            Launch {
-                function: Arc::clone(function),
-                grid,
-                threads,
-                arguments,
-                dependent: entries.pdl,
-            },
-            keep,
-        )
+        LaunchSpec::grid_1d(Arc::clone(function), grid, threads, arguments)
+            .with_dependent(entries.pdl)
+            .record(recording, Vec::new())
     }
 }
 

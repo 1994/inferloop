@@ -118,6 +118,66 @@ def check_exceptions():
         "clippy::too_many_lines",
         "clippy::cognitive_complexity",
     }
+    unsafe_allowed = (
+        # Host file mapping, Metal device boundary, placement affinity, and benchmarks.
+        ROOT / "crates/model/package/src/storage/safetensors.rs",
+        ROOT / "crates/backend/metal/src/device.rs",
+        ROOT / "crates/foundation/core/src/placement/mod.rs",
+        ROOT / "crates/backend/cuda-kernels/examples/aot-pool-gemv.rs",
+        ROOT / "tools/bench/attention/src/device.rs",
+        ROOT / "tools/bench/cpu/src/main.rs",
+        ROOT / "tools/bench/containers/src/main.rs",
+        # Unified CUDA AOT driver/runtime/contract layer (all fatbin/PTX kernel modules above
+        # this layer launch safely through LaunchSpec and Buffer contracts).
+        ROOT / "crates/backend/cuda-kernels/src/aot/driver.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/launch.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/handles.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/events.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/operation.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/readback.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/transfer.rs",
+        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/staging.rs",
+        ROOT / "crates/backend/cuda-kernels/src/contract/buffer.rs",
+        ROOT / "crates/backend/cuda-kernels/src/contract/vision.rs",
+        # CUDA device vendor C-API FFI, stream callbacks, pinned staging, and position taps.
+        ROOT / "crates/backend/cuda/src/device/cublaslt.rs",
+        ROOT / "crates/backend/cuda/src/device/vendor_fp8.rs",
+        ROOT / "crates/backend/cuda/src/device/vendor_fp8/nvfp4.rs",
+        ROOT / "crates/backend/cuda/src/device/image_preprocess/nvjpeg.rs",
+        ROOT / "crates/backend/cuda/src/device/image_preprocess/launch.rs",
+        ROOT / "crates/backend/cuda/src/device/image_preprocess/direct.rs",
+        ROOT / "crates/backend/cuda/src/device/image_preprocess/source.rs",
+        ROOT / "crates/backend/cuda/src/device/readback.rs",
+        ROOT / "crates/backend/cuda/src/device/vision_position.rs",
+        ROOT / "crates/backend/cuda/src/device.rs",
+        # Legacy opt-in cuTile backend boundary (`cuda-tile` feature).
+        TILE_KERNELS / "mod.rs",
+        TILE_KERNELS / "runtime.rs",
+        TILE_KERNELS / "runtime/transfer.rs",
+        TILE_KERNELS / "runtime/staging.rs",
+        TILE_KERNELS / "runtime/readback.rs",
+        TILE_KERNELS / "runtime/launch.rs",
+        TILE_KERNELS / "runtime/operation.rs",
+        TILE_KERNELS / "runtime/info.rs",
+        TILE_KERNELS / "runtime/events.rs",
+        TILE_KERNELS / "runtime/pointer.rs",
+        TILE_KERNELS / "runtime/handles.rs",
+        TILE_KERNELS / "norm/contract.rs",
+        TILE_KERNELS / "mlp/contract.rs",
+        TILE_KERNELS / "moe/contract.rs",
+        TILE_KERNELS / "mlp/pdl_kernels.rs",
+        TILE_KERNELS / "mlp/pdl_consumers_kernels.rs",
+        TILE_KERNELS / "projection/contract.rs",
+        TILE_KERNELS / "projection/grouped_int_dot.rs",
+        TILE_KERNELS / "projection/dense_gemv.rs",
+        TILE_KERNELS / "vision/vision_position_kernels.rs",
+        TILE_KERNELS / "block_residual.rs",
+        TILE_KERNELS / "hyper_connection.rs",
+        TILE_KERNELS / "encoder.rs",
+        TILE_KERNELS / "moe/packed.rs",
+    )
+    unsafe_allowed_set = set(unsafe_allowed)
     paths = [
         *(ROOT / "crates").rglob("*.rs"),
         *(ROOT / "tools/bench/cpu/src").rglob("*.rs"),
@@ -137,170 +197,313 @@ def check_exceptions():
             require(not lints & forbidden, f"{path}: strict lint checks cannot be waived")
             if "unsafe_code" in lints:
                 require(
-                    path
-                    in (
-                        ROOT / "crates/model/package/src/storage/safetensors.rs",
-                        ROOT / "crates/backend/metal/src/device.rs",
-                        ROOT / "crates/backend/cuda/src/device.rs",
-                        ROOT / "tools/bench/attention/src/device.rs",
-                        ROOT / "crates/backend/cuda/src/device/readback.rs",
-                        # Gather boundary validates every tap, shape and table address before
-                        # recording and retains all device owners until completion.
-                        TILE_KERNELS / "vision/vision_position_kernels.rs",
-                        ROOT / "crates/backend/cuda/src/device/vision_position.rs",
-                        # RGB8 PTX boundary checks all tensor extents and retains the source,
-                        # coefficient tables, intermediate, output and modules until the fence.
-                        ROOT / "crates/backend/cuda/src/device/image_preprocess/launch.rs",
-                        # The no-resize PTX boundary retains its input and output until the fence.
-                        ROOT / "crates/backend/cuda/src/device/image_preprocess/direct.rs",
-                        # The RGB source uploads from a pinned buffer the operation retains, which
-                        # its pool refills only after the submission completes.
-                        ROOT / "crates/backend/cuda/src/device/image_preprocess/source.rs",
-                        # nvJPEG's optional FFI retains decoder state and stream inputs to the
-                        # completion fence and binds every handle to its owning device context.
-                        ROOT / "crates/backend/cuda/src/device/image_preprocess/nvjpeg.rs",
-                        ROOT / "crates/backend/cuda/src/device/cublaslt.rs",
-                        ROOT / "crates/backend/cuda/src/device/vendor_fp8.rs",
-                        # FP4 extension of the Lt ABI: checked complete extents, exact output
-                        # proofs, zero workspace, one owning stream and retained handles/weights.
-                        ROOT / "crates/backend/cuda/src/device/vendor_fp8/nvfp4.rs",
-                        # PDL launch boundaries: checked extents, owning stream and retained
-                        # consumers until the completion fence.
-                        TILE_KERNELS / "mlp/pdl_kernels.rs",
-                        TILE_KERNELS / "mlp/pdl_consumers_kernels.rs",
-                        # Borrowed tensor boundary: host-owned pointers are wrapped for exactly
-                        # one synchronized launch and dropped before returning.
-                        TILE_KERNELS / "projection/contract.rs",
-                        # Int8 dot PTX boundary: checks every operand extent and alignment, retains
-                        # the operands and module, and launches on the recording's stream.
-                        TILE_KERNELS / "projection/grouped_int_dot.rs",
-                        # Shared-input BF16 GEMV PTX boundary: checks every segment extent and
-                        # alignment, retains the operands and module, and launches on the
-                        # recording's stream.
-                        TILE_KERNELS / "projection/dense_gemv.rs",
-                        # Block-residual PTX boundary: checks every operand extent against the
-                        # entry's indexing, retains the operands and module, and launches on the
-                        # recording's stream.
-                        TILE_KERNELS / "block_residual.rs",
-                        # Hyper-connection and Engram/PLE PTX boundary: checks every operand extent
-                        # against the entry's indexing, retains the operands and module, and
-                        # launches on the recording's stream.
-                        TILE_KERNELS / "hyper_connection.rs",
-                        # Bidirectional encoder PTX boundary: checks every operand extent against
-                        # the entry's indexing and launches on the owning device stream.
-                        TILE_KERNELS / "encoder.rs",
-                        # Packed expert PTX boundary: checks every bank extent, retains the
-                        # operands and module, and launches on the recording's stream.
-                        TILE_KERNELS / "moe/packed.rs",
-                        # AOT driver boundary: every FFI call is checked, handles are owned and
-                        # buffers are freed exactly once.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/driver.rs",
-                        # AOT runtime: typed views of driver memory for element types that promise
-                        # every bit pattern is valid, inside ranges the allocation owns.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime.rs",
-                        # AOT PTX launches: the constructor states the signature contract and
-                        # the function keeps its module loaded.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/launch.rs",
-                        # AOT pinned memory: typed views of page-locked bytes the buffer owns.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/handles.rs",
-                        # AOT event records on the live stream a recording hands its calls.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/events.rs",
-                        # AOT operations: pinned sources retained until the stream has passed.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/operation.rs",
-                        # AOT readback: checked ranges into pinned memory locked until the copy
-                        # has completed.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/readback.rs",
-                        # AOT eager transfers: extents and overlap are checked, and each batch
-                        # retains its owners until the event recorded after it has passed.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/transfer.rs",
-                        # AOT pinned staging: a slot is refilled only after the event behind its
-                        # last copy has passed, and dropping the ring waits for every pending read.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/runtime/staging.rs",
-                        # Fatbin PTX boundaries: checked buffer extents, owning stream, and
-                        # retained operands/modules for each captured replay.
-                        ROOT / "crates/backend/cuda-kernels/src/aot/block_residual.rs",
-                        ROOT / "crates/backend/cuda-kernels/src/aot/core_module.rs",
-                        ROOT / "crates/backend/cuda-kernels/src/aot/encoder.rs",
-                        ROOT / "crates/backend/cuda-kernels/src/aot/hyper_connection.rs",
-                        ROOT / "crates/backend/cuda-kernels/src/aot/moe/packed.rs",
-                        # Contract buffers: the constructor holds the only obligation, so family
-                        # methods are safe; the host makes buffers in one file, over tensors a
-                        # resident program owns until its graphs are destroyed.
-                        ROOT / "crates/backend/cuda-kernels/src/contract/buffer.rs",
-                        # Position taps: the constructor states the index bound the gather relies
-                        # on, so the vision family method stays safe.
-                        ROOT / "crates/backend/cuda-kernels/src/contract/vision.rs",
-                        ROOT / "crates/backend/cuda/src/resident/buffers.rs",
-                        TILE_KERNELS / "mod.rs",
-                        TILE_KERNELS / "runtime.rs",
-                        # Eager transfers: extents and overlap are checked, and each batch retains
-                        # its owners until the event recorded after it has passed.
-                        TILE_KERNELS / "runtime/transfer.rs",
-                        # Pinned staging: a slot is refilled only after the event behind its last
-                        # copy has passed, and dropping the ring waits for every pending read.
-                        TILE_KERNELS / "runtime/staging.rs",
-                        # Pinned readback: both ranges are checked and the launch retains the
-                        # source allocation and pinned destination until it completes.
-                        TILE_KERNELS / "runtime/readback.rs",
-                        # PTX launches: the constructor states the signature contract, the driver
-                        # copies the by-value parameters, and the module stays loaded throughout.
-                        TILE_KERNELS / "runtime/launch.rs",
-                        # Async operations: allocations are written before any read and retained,
-                        # with every owner and pinned source, until the submission completes.
-                        TILE_KERNELS / "runtime/operation.rs",
-                        # Driver queries: read-only with live outputs, on a device its stream
-                        # keeps alive.
-                        TILE_KERNELS / "runtime/info.rs",
-                        # Timing events retained by their graphs; D2H reads over buffers whose
-                        # contract guarantees the extent.
-                        TILE_KERNELS / "runtime/events.rs",
-                        # Pointer queries into live slots of each attribute's cuda.h type.
-                        TILE_KERNELS / "runtime/pointer.rs",
-                        # Draining the device's own live stream.
-                        TILE_KERNELS / "runtime/handles.rs",
-                        TILE_KERNELS / "norm/contract.rs",
-                        TILE_KERNELS / "mlp/contract.rs",
-                        TILE_KERNELS / "moe/contract.rs",
-                        ROOT / "crates/backend/cuda-kernels/src/aot/projection/aot_manifest.rs",
-                        ROOT / "crates/backend/cuda-kernels/examples/aot-pool-gemv.rs",
-                        ROOT / "crates/backend/cuda/src/resident/arena.rs",
-                        ROOT / "crates/backend/cuda/src/resident/prefill_burst.rs",
-                        # Narrow callers of lifetime-bound FP4 arena aliases: sole-consumer
-                        # product, exclusive arena lease, completion and same-stream replay.
-                        ROOT
-                        / "crates/backend/cuda/src/resident/nvfp4_gemm/workspace/vendor_fp4.rs",
-                        # Explicit PTX launch boundaries: checked buffer extents, owning device
-                        # stream, and graph retention of owned buffers and modules.
-                        ROOT / "crates/backend/cuda/src/resident/attention_oxide.rs",
-                        # AOT boundary: embedded hash-verified ABI, checked buffer extents,
-                        # exact owning stream and retained libraries/modules/scratch.
-                        ROOT / "crates/backend/cuda/src/resident/attention_mma/host.rs",
-                        ROOT / "crates/backend/cuda/src/resident/attention_mma/mod.rs",
-                        # Conversion measurement: fixed buffers and access leases;
-                        # synchronize on the owning stream before releasing storage.
-                        ROOT
-                        / "crates/backend/cuda/src/tuning/attention/tests/exact/fp8_convert.rs",
-                        # Slot state aliases: source pools outlive programs and captured
-                        # graphs; only the current lease holder replays on the device stream.
-                        ROOT / "crates/backend/cuda/src/resident/slot_batch.rs",
-                        ROOT / "crates/backend/cuda/src/loading/mod.rs",
-                        # Homes drop before their source pools and clear before pool eviction.
-                        ROOT / "crates/backend/cuda/src/executor/execution.rs",
-                        # Disjoint verification output rows and staged commit inputs retain
-                        # their owning arena for the lifetime of every captured graph.
-                        ROOT / "crates/backend/cuda/src/resident/slot_recurrent.rs",
-                        ROOT / "crates/foundation/core/src/placement/mod.rs",
-                        ROOT / "tools/bench/cpu/src/main.rs",
-                        ROOT / "tools/bench/containers/src/main.rs",
-                    ),
+                    path in unsafe_allowed_set,
                     f"{path}: unsafe code belongs only at audited device, "
                     "file mapping or measurement boundaries",
                 )
+    for allowed in unsafe_allowed:
+        require(
+            allowed.exists() and "unsafe_code" in allowed.read_text(),
+            f"{allowed}: stale unsafe_code allowlist entry; remove it from policy.py",
+        )
     deny = tomllib.loads((ROOT / "deny.toml").read_text())
     for exception in deny["advisories"].get("ignore", []) + deny["bans"].get("skip", []):
         require(
             isinstance(exception, dict) and exception.get("reason"), "Explain dependency exceptions"
         )
+
+
+UNSAFE_CONSTRUCT = re.compile(r"(?:\bunsafe\s*(?:\{|fn\b|trait\b|impl\b|extern\b)|#\[unsafe\s*\()")
+KERNEL_LAUNCH_NEW = re.compile(r"\bKernelLaunch\s*::\s*new\b")
+
+UNSAFE_LOW_LEVEL_LAYERS = (
+    # Host file mapping, Metal device boundary, placement affinity, and benchmark harnesses.
+    "crates/model/package/src/storage/safetensors.rs",
+    "crates/backend/metal/src/device.rs",
+    "crates/backend/metal/src/device/",
+    "crates/foundation/core/src/placement/native/",
+    "crates/backend/cuda-kernels/examples/aot-pool-gemv.rs",
+    "tools/bench/attention/src/device.rs",
+    "tools/bench/cpu/src/allocator.rs",
+    # Unified CUDA AOT driver/runtime/contract layer.
+    "crates/backend/cuda-kernels/src/aot/driver.rs",
+    "crates/backend/cuda-kernels/src/aot/runtime.rs",
+    "crates/backend/cuda-kernels/src/aot/runtime/",
+    "crates/backend/cuda-kernels/src/contract/buffer.rs",
+    "crates/backend/cuda-kernels/src/contract/vision.rs",
+    # CUDA device vendor C-API FFI, stream callbacks, pinned staging, and position taps.
+    "crates/backend/cuda/src/device.rs",
+    "crates/backend/cuda/src/device/",
+    # Legacy opt-in cuTile backend (`cuda-tile` feature).
+    "crates/backend/cuda-cutile/src/tile/",
+)
+
+
+def in_low_level_unsafe_layer(rel: str) -> bool:
+    """Return True only when `rel` belongs to an approved low-level OS/driver/device FFI layer."""
+    return any(
+        rel == entry or (entry.endswith("/") and rel.startswith(entry))
+        for entry in UNSAFE_LOW_LEVEL_LAYERS
+    )
+
+
+# Per-file ratchet for actual `unsafe` blocks, fns, traits, impls, and extern blocks.
+# Keep this table monotonically shrinking: new files must stay at 0, existing files cannot add
+# new unsafe constructs (even in submodules inheriting `#![expect(unsafe_code)]`), and lowering a
+# count requires updating this budget in the same commit. Only `UNSAFE_LOW_LEVEL_LAYERS` may appear.
+UNSAFE_BUDGET = {
+    # Host file mapping, Metal device boundary, placement affinity, and benchmarks.
+    "crates/model/package/src/storage/safetensors.rs": 1,
+    "crates/backend/metal/src/device.rs": 16,
+    "crates/backend/metal/src/device/timestamps.rs": 5,
+    "crates/foundation/core/src/placement/native/affinity.rs": 2,
+    "crates/foundation/core/src/placement/native/macos.rs": 9,
+    "crates/foundation/core/src/placement/native/numa.rs": 2,
+    "crates/foundation/core/src/placement/native/tests/numa/memory.rs": 5,
+    "crates/backend/cuda-kernels/examples/aot-pool-gemv.rs": 3,
+    "tools/bench/attention/src/device.rs": 1,
+    "tools/bench/cpu/src/allocator.rs": 9,
+    # Unified CUDA AOT driver/runtime/contract layer.
+    "crates/backend/cuda-kernels/src/aot/driver.rs": 122,
+    "crates/backend/cuda-kernels/src/aot/runtime.rs": 13,
+    "crates/backend/cuda-kernels/src/aot/runtime/events.rs": 1,
+    "crates/backend/cuda-kernels/src/aot/runtime/handles.rs": 2,
+    "crates/backend/cuda-kernels/src/aot/runtime/launch.rs": 7,
+    "crates/backend/cuda-kernels/src/aot/runtime/operation.rs": 3,
+    "crates/backend/cuda-kernels/src/aot/runtime/readback.rs": 1,
+    "crates/backend/cuda-kernels/src/aot/runtime/staging.rs": 1,
+    "crates/backend/cuda-kernels/src/aot/runtime/tests/mod.rs": 3,
+    "crates/backend/cuda-kernels/src/aot/runtime/transfer.rs": 1,
+    "crates/backend/cuda-kernels/src/contract/buffer.rs": 3,
+    "crates/backend/cuda-kernels/src/contract/vision.rs": 1,
+    # CUDA device vendor C-API FFI, stream callbacks, pinned staging, and position taps.
+    "crates/backend/cuda/src/device.rs": 1,
+    "crates/backend/cuda/src/device/cublaslt.rs": 19,
+    "crates/backend/cuda/src/device/image_preprocess/direct.rs": 2,
+    "crates/backend/cuda/src/device/image_preprocess/launch.rs": 5,
+    "crates/backend/cuda/src/device/image_preprocess/nvjpeg.rs": 24,
+    "crates/backend/cuda/src/device/image_preprocess/source.rs": 1,
+    "crates/backend/cuda/src/device/readback.rs": 1,
+    "crates/backend/cuda/src/device/vendor_fp8.rs": 37,
+    "crates/backend/cuda/src/device/vendor_fp8/nvfp4.rs": 3,
+    "crates/backend/cuda/src/device/vision_position.rs": 1,
+    # Legacy opt-in cuTile backend (`cuda-tile` feature).
+    "crates/backend/cuda-cutile/src/tile/block_residual.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/encoder.rs": 1,
+    "crates/backend/cuda-cutile/src/tile/hyper_connection.rs": 4,
+    "crates/backend/cuda-cutile/src/tile/mlp/contract.rs": 7,
+    "crates/backend/cuda-cutile/src/tile/mlp/pdl_consumers_kernels.rs": 6,
+    "crates/backend/cuda-cutile/src/tile/mlp/pdl_kernels.rs": 1,
+    "crates/backend/cuda-cutile/src/tile/mod.rs": 1,
+    "crates/backend/cuda-cutile/src/tile/moe/contract.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/moe/packed.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/norm/contract.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/projection/contract.rs": 5,
+    "crates/backend/cuda-cutile/src/tile/projection/dense_gemv.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/projection/grouped_int_dot.rs": 1,
+    "crates/backend/cuda-cutile/src/tile/runtime.rs": 17,
+    "crates/backend/cuda-cutile/src/tile/runtime/events.rs": 5,
+    "crates/backend/cuda-cutile/src/tile/runtime/handles.rs": 3,
+    "crates/backend/cuda-cutile/src/tile/runtime/info.rs": 4,
+    "crates/backend/cuda-cutile/src/tile/runtime/launch.rs": 8,
+    "crates/backend/cuda-cutile/src/tile/runtime/operation.rs": 6,
+    "crates/backend/cuda-cutile/src/tile/runtime/pointer.rs": 9,
+    "crates/backend/cuda-cutile/src/tile/runtime/readback.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/runtime/staging.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/runtime/transfer.rs": 3,
+    "crates/backend/cuda-cutile/src/tile/vision/vision_position_kernels.rs": 3,
+}
+
+CUDA_KERNELS_UNSAFE_ALLOWED = (
+    "crates/backend/cuda-kernels/src/aot/driver.rs",
+    "crates/backend/cuda-kernels/src/aot/runtime.rs",
+    "crates/backend/cuda-kernels/src/aot/runtime/",
+    "crates/backend/cuda-kernels/src/contract/buffer.rs",
+    "crates/backend/cuda-kernels/src/contract/vision.rs",
+)
+
+
+def strip_rust_non_code(text: str) -> str:
+    """Blank out Rust comments, string literals, and char literals while preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    while i < n:
+        if block_depth:
+            if text.startswith("/*", i):
+                block_depth += 1
+                i += 2
+            elif text.startswith("*/", i):
+                block_depth -= 1
+                i += 2
+            else:
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        ch = text[i]
+        if ch == "/" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "/":
+                nl = text.find("\n", i + 2)
+                if nl == -1:
+                    break
+                out.append("\n")
+                i = nl + 1
+                continue
+            if nxt == "*":
+                block_depth = 1
+                i += 2
+                continue
+        if ch in ("r", "b", "c") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            j = i + 1
+            if ch in ("b", "c") and j < n and text[j] == "r":
+                j += 1
+            if (ch == "r" or j > i + 1) and j < n:
+                k = j
+                while k < n and text[k] == "#":
+                    k += 1
+                if k < n and text[k] == '"':
+                    end_marker = '"' + ("#" * (k - j))
+                    end = text.find(end_marker, k + 1)
+                    if end == -1:
+                        out.append("\n" * text.count("\n", k + 1))
+                        break
+                    out.append("\n" * text.count("\n", k + 1, end))
+                    out.append('""')
+                    i = end + len(end_marker)
+                    continue
+            if ch in ("b", "c") and i + 1 < n and text[i + 1] == '"':
+                i += 1
+                ch = '"'
+        if ch == '"':
+            i += 1
+            while i < n:
+                cur = text[i]
+                if cur == "\\":
+                    if i + 1 < n and text[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                elif cur == '"':
+                    i += 1
+                    break
+                else:
+                    if cur == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append('""')
+            continue
+        if ch == "'" and i + 2 < n:
+            if text[i + 1] == "\\" and i + 3 < n:
+                i += 4
+                out.append("''")
+                continue
+            if text[i + 1] != "\\" and text[i + 2] == "'":
+                i += 3
+                out.append("''")
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def unsafe_source_paths(root: Path = ROOT) -> list[Path]:
+    dirs = (
+        root / "crates",
+        root / "tools/bench/cpu/src",
+        root / "tools/build/src",
+        root / "tools/bench/attention/src",
+        root / "tools/bench/containers/src",
+    )
+    paths: list[Path] = []
+    for directory in dirs:
+        if directory.is_dir():
+            paths.extend(directory.rglob("*.rs"))
+    return sorted(paths)
+
+
+def check_unsafe_budget(root: Path = ROOT, budget: dict[str, int] | None = None):
+    """Hold `unsafe` inside `UNSAFE_LOW_LEVEL_LAYERS` and at or below `UNSAFE_BUDGET`."""
+    expected = UNSAFE_BUDGET if budget is None else budget
+    for rel in sorted(expected):
+        require(
+            in_low_level_unsafe_layer(rel),
+            f"{rel}: unsafe is restricted to low-level OS/driver/device FFI layers",
+        )
+    seen: set[str] = set()
+    total = 0
+    for path in unsafe_source_paths(root):
+        rel = path.relative_to(root).as_posix()
+        count = len(UNSAFE_CONSTRUCT.findall(strip_rust_non_code(path.read_text())))
+        total += count
+        if count > 0:
+            if not in_low_level_unsafe_layer(rel):
+                raise SystemExit(
+                    f"{rel}: {count} unsafe construct(s) outside allowed low-level "
+                    "OS/driver/device FFI layers"
+                )
+            if rel not in expected:
+                raise SystemExit(
+                    f"{rel}: {count} unsafe construct(s) outside UNSAFE_BUDGET; keep new code "
+                    "safe and route low-level operations through the unified runtime/FFI layer"
+                )
+        if rel in expected:
+            seen.add(rel)
+            limit = expected[rel]
+            if count > limit:
+                raise SystemExit(
+                    f"{rel}: unsafe count grew from {limit} to {count}; do not add new unsafe "
+                    "constructs — extend the safe abstraction instead"
+                )
+            if count < limit:
+                raise SystemExit(
+                    f"{rel}: unsafe count fell from {limit} to {count}; lower or remove its "
+                    "UNSAFE_BUDGET entry in tools/check/policy.py to lock in the reduction"
+                )
+    for rel in sorted(expected):
+        require(
+            rel in seen and (root / rel).is_file(),
+            f"{rel}: stale UNSAFE_BUDGET entry; remove it from policy.py",
+        )
+    print(f"Unsafe budget: {total} unsafe construct(s) across {len(expected)} audited file(s)")
+
+
+def check_cuda_unsafe_boundary(root: Path = ROOT):
+    """Enforce that CUDA kernel modules stay safe and launch via `LaunchSpec`."""
+    kernels_src = root / "crates/backend/cuda-kernels/src"
+    if kernels_src.is_dir():
+        for path in sorted(kernels_src.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            code = strip_rust_non_code(path.read_text())
+            allowed_unsafe = any(
+                rel == entry or (entry.endswith("/") and rel.startswith(entry))
+                for entry in CUDA_KERNELS_UNSAFE_ALLOWED
+            )
+            if UNSAFE_CONSTRUCT.search(code) and not allowed_unsafe:
+                raise SystemExit(
+                    f"{rel}: unsafe is forbidden in cuda-kernels kernel modules; keep unsafe "
+                    "inside aot/driver.rs, aot/runtime/, and contract/{{buffer,vision}}.rs"
+                )
+            allowed_raw_launch = (
+                rel == "crates/backend/cuda-kernels/src/aot/runtime/launch.rs"
+                or rel.startswith("crates/backend/cuda-kernels/src/aot/runtime/tests/")
+            )
+            if KERNEL_LAUNCH_NEW.search(code) and not allowed_raw_launch:
+                raise SystemExit(
+                    f"{rel}: use safe runtime::LaunchSpec instead of KernelLaunch::new"
+                )
+    cuda_src = root / "crates/backend/cuda/src"
+    if cuda_src.is_dir():
+        for path in sorted(cuda_src.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            code = strip_rust_non_code(path.read_text())
+            if KERNEL_LAUNCH_NEW.search(code):
+                raise SystemExit(
+                    f"{rel}: crates/backend/cuda must launch kernels safely through "
+                    "runtime::LaunchSpec instead of KernelLaunch::new"
+                )
+    print("CUDA unsafe boundary: kernel modules are safe and launch through LaunchSpec")
 
 
 MAGIC_NUMBER = re.compile(
@@ -675,6 +878,8 @@ def check_production_dependencies():
 if __name__ == "__main__":
     check_manifests()
     check_exceptions()
+    check_unsafe_budget()
+    check_cuda_unsafe_boundary()
     check_magic_numbers()
     check_strategy_neutrality()
     check_algorithm_neutrality()

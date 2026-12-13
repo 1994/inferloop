@@ -8,12 +8,11 @@ use super::attention_oxide::{Geometry, owners};
 use super::capture;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::runtime::{Argument, Function, KernelLaunch, flashinfer_prefill_image};
+use crate::kernel_source::runtime::{Argument, Function, LaunchSpec, flashinfer_prefill_image};
 use catalog::Variant;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::{DecodeBuffers, Foreign, KvBuffers, Recording};
-use std::ffi::c_void;
+use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Recording};
 use std::sync::Arc;
 #[cfg(test)]
 #[cfg(feature = "cuda-tile")]
@@ -25,8 +24,6 @@ const RESIDENT_BLOCKS_PER_SM: u32 = 8;
 const CTA_TILE_Q: u32 = 64;
 const PREFILL_WARPS_Q: u32 = 4;
 const WARP_THREADS: u32 = 32;
-/// Pipeline stages per `FlashInfer` prefill launch (`prepare`, `prefill`, `finish`).
-const LAUNCH_STAGES: usize = 3;
 /// Version of the `FlashInfer` host launch contract.
 const HOST_CONTRACT: &str = "flashinfer-prefill-launch-v1";
 /// Version of the F32-cache bridge contract.
@@ -37,17 +34,6 @@ const F32_HOST_CONTRACT: &str = "flashinfer-prefill-f32-launch-v1";
 pub enum Arithmetic {
     Bf16,
     F16,
-}
-
-struct LaunchTriple([KernelLaunch; LAUNCH_STAGES]);
-
-impl Foreign for LaunchTriple {
-    fn enqueue(self, stream: *mut c_void) -> Result<()> {
-        for launch in self.0 {
-            launch.enqueue_on(stream)?;
-        }
-        Ok(())
-    }
 }
 
 pub struct Support {
@@ -230,17 +216,13 @@ impl Support {
         Ok((kernel, smem))
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "Checked operand extents and scratch buffers match the fatbin entry-point ABIs"
-    )]
     fn build_prepare_launch(
         &self,
         b: &DecodeBuffers<'_>,
         (heads, kv_heads, dim, lanes, _capacity): Geometry,
         rows: usize,
         [q_ptr, k_ptr, v_ptr, _, used_ptr]: [u64; catalog::OPERANDS],
-    ) -> Result<KernelLaunch> {
+    ) -> Result<LaunchSpec> {
         let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
         let [keys, values] = b.cache.buffers.addresses();
         let [key_scale, value_scale] = b.cache.scales;
@@ -280,25 +262,15 @@ impl Support {
             args.push(Argument::F32(key_scale));
             args.push(Argument::F32(value_scale));
         }
-        // SAFETY: `prepare_fi_*` arguments match `flashinfer_prefill.cu` parameter order and extents.
-        Ok(unsafe {
-            KernelLaunch::new(
-                Arc::clone(prepare_fn),
-                self.stream,
-                self.grid,
-                THREADS,
-                args,
-            )
-        })
+        Ok(
+            LaunchSpec::grid_1d(Arc::clone(prepare_fn), self.grid, THREADS, args)
+                .pinned_to_stream(self.stream),
+        )
     }
 
     /// Record gather, `FlashInfer` FA2 prefill, and F32 readout into `recording`.
     /// # Errors
     /// Rejects operands [`Self::accepts`] refuses or returns a capture failure.
-    #[expect(
-        unsafe_code,
-        reason = "Checked operand extents and scratch buffers match the fatbin entry-point ABIs"
-    )]
     pub fn record(
         &self,
         recording: &Recording<'_>,
@@ -324,46 +296,38 @@ impl Support {
             .div_ceil(CTA_TILE_Q);
         let window_left = if window > 0 { window - 1 } else { -1 };
         let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(capture::error)?).sqrt();
-        // SAFETY: `fi_prefill_*` arguments match `flashinfer_prefill.cu` parameter order and extents.
-        let prefill = unsafe {
-            KernelLaunch::new(
-                Arc::clone(prefill_fn),
-                self.stream,
-                1,
-                1,
-                vec![
-                    Argument::Address(q_ptr),
-                    Argument::Address(k_ptr),
-                    Argument::Address(v_ptr),
-                    Argument::Address(o_ptr),
-                    Argument::Address(used_ptr),
-                    Argument::I32(i32_of(heads)?),
-                    Argument::I32(i32_of(kv_heads)?),
-                    Argument::I32(window_left),
-                    Argument::F32(sm_scale),
-                ],
-            )
-        }
-        .with_grid_3d((prefill_grid_x.max(1), 1, u32_of(kv_heads)?))
-        .with_threads_3d((WARP_THREADS, PREFILL_WARPS_Q, 1))
+        let prefill = LaunchSpec::new(
+            Arc::clone(prefill_fn),
+            (prefill_grid_x.max(1), 1, u32_of(kv_heads)?),
+            (WARP_THREADS, PREFILL_WARPS_Q, 1),
+            vec![
+                Argument::Address(q_ptr),
+                Argument::Address(k_ptr),
+                Argument::Address(v_ptr),
+                Argument::Address(o_ptr),
+                Argument::Address(used_ptr),
+                Argument::I32(i32_of(heads)?),
+                Argument::I32(i32_of(kv_heads)?),
+                Argument::I32(window_left),
+                Argument::F32(sm_scale),
+            ],
+        )
+        .pinned_to_stream(self.stream)
         .with_shared_mem(smem_bytes);
-        // SAFETY: `finish_fi_*` arguments match `flashinfer_prefill.cu` parameter order and extents.
-        let finish = unsafe {
-            KernelLaunch::new(
-                Arc::clone(&self.finish),
-                self.stream,
-                u32_of((lanes * heads * dim).div_ceil(THREADS as usize))?,
-                THREADS,
-                vec![
-                    Argument::Address(o_ptr),
-                    Argument::buffer(b.output),
-                    Argument::buffer(b.metadata),
-                    Argument::U32(u32_of(lanes)?),
-                    Argument::U32(u32_of(heads)?),
-                    Argument::U32(u32_of(dim)?),
-                ],
-            )
-        };
+        let finish = LaunchSpec::grid_1d(
+            Arc::clone(&self.finish),
+            u32_of((lanes * heads * dim).div_ceil(THREADS as usize))?,
+            THREADS,
+            vec![
+                Argument::Address(o_ptr),
+                Argument::buffer(b.output),
+                Argument::buffer(b.metadata),
+                Argument::U32(u32_of(lanes)?),
+                Argument::U32(u32_of(heads)?),
+                Argument::U32(u32_of(dim)?),
+            ],
+        )
+        .pinned_to_stream(self.stream);
         if self.arithmetic == Arithmetic::F16 {
             tracing::info!(
                 target: "infer::attention",
@@ -381,9 +345,7 @@ impl Support {
         }
         let mut keep = owners(&b);
         keep.extend(self.scratch.owners());
-        keep.extend([prepare.owner(), prefill.owner(), finish.owner()]);
-        recording
-            .foreign(LaunchTriple([prepare, prefill, finish]), keep)
+        LaunchSpec::record_sequence(vec![prepare, prefill, finish], recording, keep)
             .map_err(capture::error)
     }
 }

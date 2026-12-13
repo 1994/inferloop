@@ -655,7 +655,11 @@ impl Workspace {
             .get(&(rows, columns, scale_columns))
             .ok_or_else(|| error("FP8 quantization workspace missing"))?;
         let (q, qs) = (q.operand(), qs.operand());
-        let kind = matches!(weight, ProjectionWeight::Fp8(..)).then_some(QuantKind::Fp8Token);
+        let kind = match weight {
+            ProjectionWeight::Fp8(..) => Some(QuantKind::Fp8Token),
+            ProjectionWeight::Fp8Block(..) => Some(QuantKind::Fp8Block),
+            _ => None,
+        };
         let key =
             kind.and_then(|kind| quant_key(certified, input, output, rows, columns, kind, (q, qs)));
         let (reuse, ticket) = self.quant_reuse.prepare(key);
@@ -673,6 +677,7 @@ impl Workspace {
                         (q, qs),
                         (output.buffer, output.columns),
                         (rows, columns),
+                        reuse,
                     )?;
                 }
                 ProjectionWeight::Fp8(w, channel_scale) => {
@@ -727,7 +732,8 @@ impl Workspace {
     }
 }
 
-/// Block-scaled FP8 quantizes every block on its own and takes no reuse or vendor path.
+/// Block-scaled FP8 avoids vendor GEMM while still reusing identical quantized activations
+/// across adjacent projections (such as Q/K/V or gate/up).
 fn record_fp8_block(
     (contract, recording): (&Kernels, &Recording<'_>),
     weight: WeightRef<'_>,
@@ -735,23 +741,26 @@ fn record_fp8_block(
     (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
     (output, outputs): (Buffer<'_, f32>, usize),
     (rows, columns): (usize, usize),
+    reuse: bool,
 ) -> Result<()> {
-    contract
-        .projection
-        .quantize_fp8(
-            recording,
-            &Fp8QuantPlan {
-                kind: Fp8QuantKind::Block {
-                    block: FP8_BLOCK_COLUMNS,
+    if !reuse {
+        contract
+            .projection
+            .quantize_fp8(
+                recording,
+                &Fp8QuantPlan {
+                    kind: Fp8QuantKind::Block {
+                        block: FP8_BLOCK_COLUMNS,
+                    },
+                    rows,
+                    columns,
                 },
-                rows,
-                columns,
-            },
-            q,
-            qs,
-            input,
-        )
-        .map_err(capture_error)?;
+                q,
+                qs,
+                input,
+            )
+            .map_err(capture_error)?;
+    }
     let plan = GemmPlan {
         main_loop: GemmLoop::Plain,
         rows,

@@ -4,7 +4,7 @@ use super::super::super::{
     capture::Captured,
     reference::{self, FIXTURES, Fixture},
 };
-use crate::kernel_source::runtime::Graph;
+use crate::kernel_source::runtime::{Argument, Graph, LaunchSpec};
 use crate::{
     device::{CudaDevice, device_error},
     resident::attention_oxide::Support,
@@ -17,49 +17,37 @@ use cutile::prelude::*;
 use infer_core::{Error, Result};
 use std::env::var;
 use std::fs::read_to_string;
-use std::ptr::from_mut;
+use std::sync::Arc;
 use std::time::Duration;
-#[expect(
-    unsafe_code,
-    reason = "test binds retained 256-element buffers on the owning stream and synchronizes before release"
-)]
+
 fn conversion_gate(device: &CudaDevice, ptx: &str) -> Result<()> {
-    let input = device.upload((u8::MIN..=u8::MAX).collect(), &[256])?;
-    let mut output = api::zeros::<f32>(&[256])
-        .sync_on(device.stream())
-        .map_err(device_error)?;
-    let module = device
-        .stream()
-        .device()
-        .load_module_from_ptx_src(ptx)
-        .map_err(device_error)?;
-    let function = module
-        .load_function("fp8_conversion_all_codes")
-        .map_err(device_error)?;
-    let ctx = ExecutionContext::new(device.stream().clone());
-    KernelInputStored::retain(&&*input, &ctx).map_err(device_error)?;
-    KernelOutputStored::retain(&(&mut output).partition([256]), &ctx).map_err(device_error)?;
-    let mut a = input.device_pointer().cu_deviceptr();
-    let mut b = output.device_pointer().cu_deviceptr();
-    let mut args = [from_mut(&mut a).cast(), from_mut(&mut b).cast()];
-    // SAFETY: the owning module and function remain live through the synchronous test.
-    let raw = unsafe { function.cu_function() };
-    // SAFETY: the complete buffers/module are live, leases exclude other streams; one thread writes one cell.
-    unsafe {
-        cuda_core::launch_kernel(
-            raw,
-            (1, 1, 1),
-            (256, 1, 1),
-            0,
-            device.stream().cu_stream(),
-            &mut args,
+    let input = device.runtime().upload((u8::MIN..=u8::MAX).collect())?;
+    let output = device.runtime().zeros::<f32>(256)?;
+    let module = device.runtime().load_ptx(ptx)?;
+    let function = Arc::new(module.function("fp8_conversion_all_codes")?);
+    let graph = device.runtime().capture(|recording| {
+        let input_buffer = input.buffer();
+        let output_buffer = output.buffer();
+        let owners = input_buffer
+            .owner()
+            .into_iter()
+            .chain(output_buffer.owner())
+            .cloned()
+            .collect();
+        LaunchSpec::grid_1d(
+            Arc::clone(&function),
+            1,
+            256,
+            vec![
+                Argument::buffer(input_buffer),
+                Argument::buffer(output_buffer),
+            ],
         )
-    }
-    .map_err(device_error)?;
-    // SAFETY: retained allocations/module stay live until completion on their owning stream.
-    unsafe { device.stream().synchronize() }.map_err(device_error)?;
-    drop(ctx);
-    let actual = device.read_borrowed(&output)?;
+        .record(recording, owners)
+    })?;
+    device.runtime().submit(&graph)?;
+    device.synchronize()?;
+    let actual = device.runtime().read(&output)?;
     for (i, value) in actual.iter().enumerate() {
         let expected = reference::decode(f8e4m3fn(u8::try_from(i).map_err(device_error)?));
         assert_eq!(value.to_bits(), expected.to_bits(), "FP8 code {i}");

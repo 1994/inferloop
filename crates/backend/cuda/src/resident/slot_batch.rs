@@ -1176,17 +1176,11 @@ impl SlotPool {
 
     /// Views of one slot's recurrent states and KV caches, for a program that prefills
     /// straight into the slot ([`super::program::DeviceProgram::new_on_slot`]).
-    /// Every view holds the memory it addresses.
-    /// # Safety
-    /// Only the slot's current owner may replay graphs captured through the views, serialized on
+    /// Every view holds an `Arc`-backed share of the memory it addresses, and replays serialize on
     /// the device stream.
     /// # Errors
     /// Rejects an unknown slot.
-    #[expect(
-        unsafe_code,
-        reason = "Audited slot alias: the caller serializes replays through the views with the slot's owner"
-    )]
-    pub(crate) unsafe fn slot_views(
+    pub(crate) fn slot_views(
         &self,
         slot: usize,
     ) -> Result<(States, NarrowCaches, Allocation<i32>)> {

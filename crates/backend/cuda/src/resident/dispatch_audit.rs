@@ -16,8 +16,19 @@ use std::collections::BTreeMap;
 const LINEAR_WEIGHT_INPUT: usize = 1;
 /// Graph input slot holding the expert weight bank in `TensorOp::ExpertLinear`.
 const EXPERT_BANK_INPUT: usize = 2;
+/// Minimum block alignment for vectorized decode FP8 block GEMV.
+const DECODE_GEMV_FP8_BLOCK_ALIGN: usize = 128;
+/// Minimum column alignment for vectorized decode FP8 channel GEMV.
+const DECODE_GEMV_FP8_CHANNEL_ALIGN: usize = 16;
 
-type AuditKey = (&'static str, String, String, bool, Option<&'static str>);
+type AuditKey = (
+    String,
+    &'static str,
+    String,
+    String,
+    bool,
+    Option<&'static str>,
+);
 
 /// Reports whether runtime-loaded CUDA vendor GEMM libraries resolved on this host.
 pub fn vendor_libraries() -> Vec<VendorLibraryStatus> {
@@ -43,9 +54,11 @@ pub fn summarize(
     cublaslt: bool,
 ) -> Vec<KernelDispatchEntry> {
     let width = weights.widest_prompt_width().max(PREFILL_LANES);
+    let prefill_graph = format!("{graph_name}:prefill");
+    let decode_graph = format!("{graph_name}:decode");
     let mut counts: BTreeMap<AuditKey, usize> = BTreeMap::new();
     for node in &graph.nodes {
-        let entry = match &node.op {
+        let prefill = match &node.op {
             TensorOp::Linear => classify_linear(node, weights, width, cublas, cublaslt),
             TensorOp::ExpertLinear { .. } => classify_expert(node, weights),
             TensorOp::Attention { sparse, .. } => Some(classify_attention(
@@ -58,15 +71,33 @@ pub fn summarize(
             TensorOp::Delta { .. } => Some(classify_delta(node, weights, width)),
             _ => None,
         };
-        if let Some(key) = entry {
-            *counts.entry(key).or_default() += 1;
+        if let Some((op, fmt, variant, fallback, reason)) = prefill {
+            *counts
+                .entry((prefill_graph.clone(), op, fmt, variant, fallback, reason))
+                .or_default() += 1;
+        }
+        let decode = match &node.op {
+            TensorOp::Linear => classify_linear_decode(node, weights, cublaslt),
+            TensorOp::ExpertLinear { .. } => classify_expert_decode(node, weights),
+            TensorOp::Attention { sparse, .. } => {
+                Some(classify_attention_decode(node, weights, sparse.is_some()))
+            }
+            TensorOp::Delta { .. } => {
+                Some(("delta", String::new(), "delta:step".to_owned(), false, None))
+            }
+            _ => None,
+        };
+        if let Some((op, fmt, variant, fallback, reason)) = decode {
+            *counts
+                .entry((decode_graph.clone(), op, fmt, variant, fallback, reason))
+                .or_default() += 1;
         }
     }
     counts
         .into_iter()
         .map(
-            |((op, format, variant, fallback, reason), count)| KernelDispatchEntry {
-                graph: graph_name.to_owned(),
+            |((graph, op, format, variant, fallback, reason), count)| KernelDispatchEntry {
+                graph,
                 op: op.to_owned(),
                 format,
                 variant,
@@ -78,13 +109,15 @@ pub fn summarize(
         .collect()
 }
 
+type OpAudit = (&'static str, String, String, bool, Option<&'static str>);
+
 fn classify_linear(
     node: &TensorNode,
     weights: &ProgramWeights,
     width: usize,
     cublas: bool,
     cublaslt: bool,
-) -> Option<AuditKey> {
+) -> Option<OpAudit> {
     let weight_id = *node.inputs.get(LINEAR_WEIGHT_INPUT)?;
     let weight = weights.projections.get(&weight_id)?;
     let (fmt, col_mult) = weight.tuning_format();
@@ -169,7 +202,110 @@ const fn classify_fp8_prompt(
     }
 }
 
-fn classify_expert(node: &TensorNode, weights: &ProgramWeights) -> Option<AuditKey> {
+fn classify_linear_decode(
+    node: &TensorNode,
+    weights: &ProgramWeights,
+    cublaslt: bool,
+) -> Option<OpAudit> {
+    let weight_id = *node.inputs.get(LINEAR_WEIGHT_INPUT)?;
+    let weight = weights.projections.get(&weight_id)?;
+    let (fmt, col_mult) = weight.tuning_format();
+    let [outputs, stored_cols] = weight.shape();
+    let columns = stored_cols.saturating_mul(col_mult);
+    let lowered = lower(
+        Format::of(weight),
+        weights.activation_quantization(weight_id),
+        Mode::Single,
+        [1, outputs, columns],
+    );
+    let (variant, fallback, reason) = match (weight, lowered) {
+        (ProjectionWeight::Fp8Block(..), Ok(_)) => {
+            if columns.is_multiple_of(DECODE_GEMV_FP8_BLOCK_ALIGN) {
+                ("linear:fp8_block_gemv", false, None)
+            } else {
+                ("linear:fp8_block_gemm", false, None)
+            }
+        }
+        (ProjectionWeight::Fp8(..), Ok(_)) => {
+            if columns.is_multiple_of(DECODE_GEMV_FP8_CHANNEL_ALIGN) {
+                ("linear:fp8_channel_gemv", false, None)
+            } else if cublaslt {
+                ("linear:fp8_channel_lt", false, None)
+            } else {
+                ("linear:fp8_channel_gemm", false, None)
+            }
+        }
+        (ProjectionWeight::Fp4(..), Ok(Lowering::Quantized(Quantized::Fp4(_)))) => {
+            ("linear:nvfp4_gemv", false, None)
+        }
+        (_, Ok(Lowering::Matvec | Lowering::PoolDense(_) | Lowering::Rows(_))) => {
+            ("linear:dense_gemv", false, None)
+        }
+        _ => ("linear:decode_fallback", true, Some("lowering_fallback")),
+    };
+    Some((
+        "linear",
+        fmt.to_owned(),
+        variant.to_owned(),
+        fallback,
+        reason,
+    ))
+}
+
+fn classify_expert_decode(node: &TensorNode, weights: &ProgramWeights) -> Option<OpAudit> {
+    let bank_id = *node.inputs.get(EXPERT_BANK_INPUT)?;
+    let bank = weights.expert_banks.get(&bank_id)?;
+    let (format, variant) = match &bank.projection {
+        ExpertStorage::Projection(projection) => {
+            let fmt = projection.tuning_format().0;
+            let variant = match projection {
+                ProjectionWeight::Dense(_) => "expert:warp_bf16",
+                ProjectionWeight::Fp8(..) => "expert:warp_fp8_channel",
+                ProjectionWeight::Fp8Block(..) => "expert:warp_fp8_block",
+                _ => "expert:warp",
+            };
+            (fmt, variant)
+        }
+        ExpertStorage::Nvfp4 { .. } => ("nvfp4", "expert:grouped_nvfp4"),
+        ExpertStorage::Mxfp8 { .. } => ("mxfp8", "expert:warp_mxfp8"),
+        ExpertStorage::Q8_0 { .. } => ("q8_0", "expert:warp_q8_0"),
+        ExpertStorage::GroupedInt { .. } => ("grouped-int", "expert:warp_grouped_int"),
+    };
+    Some((
+        "expert_linear",
+        format.to_owned(),
+        variant.to_owned(),
+        false,
+        None,
+    ))
+}
+
+fn classify_attention_decode(
+    node: &TensorNode,
+    weights: &ProgramWeights,
+    is_sparse: bool,
+) -> OpAudit {
+    if is_sparse {
+        return (
+            "attention",
+            "kv".to_owned(),
+            "attn:sparse_qsa".to_owned(),
+            false,
+            None,
+        );
+    }
+    let fp8_kv = node.states.first().is_some_and(|id| weights.fp8_kv(id));
+    let kv_format = if fp8_kv { "fp8-kv" } else { "dense-kv" };
+    (
+        "attention",
+        kv_format.to_owned(),
+        "attn:split_gqa_decode".to_owned(),
+        false,
+        None,
+    )
+}
+
+fn classify_expert(node: &TensorNode, weights: &ProgramWeights) -> Option<OpAudit> {
     let bank_id = *node.inputs.get(EXPERT_BANK_INPUT)?;
     let bank = weights.expert_banks.get(&bank_id)?;
     let batched = matches!(dispatch32(node, weights), Dispatch32::Batched);
@@ -177,10 +313,11 @@ fn classify_expert(node: &TensorNode, weights: &ProgramWeights) -> Option<AuditK
         ExpertStorage::Projection(projection) => {
             let fmt = projection.tuning_format().0;
             if batched {
-                let variant = if matches!(projection, ProjectionWeight::Dense(_)) {
-                    "expert:major_bf16"
-                } else {
-                    "expert:batched"
+                let variant = match projection {
+                    ProjectionWeight::Dense(_) => "expert:major_bf16",
+                    ProjectionWeight::Fp8(..) => "expert:major_fp8_channel",
+                    ProjectionWeight::Fp8Block(..) => "expert:major_fp8_block",
+                    _ => "expert:batched",
                 };
                 (fmt, variant, false, None)
             } else {
@@ -225,7 +362,7 @@ fn classify_attention(
     weights: &ProgramWeights,
     width: usize,
     is_sparse: bool,
-) -> AuditKey {
+) -> OpAudit {
     if is_sparse {
         return (
             "attention",
@@ -262,7 +399,7 @@ fn classify_attention(
     )
 }
 
-fn classify_delta(node: &TensorNode, weights: &ProgramWeights, width: usize) -> AuditKey {
+fn classify_delta(node: &TensorNode, weights: &ProgramWeights, width: usize) -> OpAudit {
     if delta_chunk_enabled(weights, weights.chunked_recurrent)
         || delta_chunk_ordered(node, weights, width)
     {

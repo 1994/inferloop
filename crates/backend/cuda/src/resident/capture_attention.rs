@@ -66,7 +66,7 @@ impl Capture<'_> {
         };
         let buffers = DecodeBuffers {
             output: buffer(output)?,
-            query: self.input_buffer(node.inputs[0])?,
+            query: Self::resolve_input(self.weights, self.arena, self.mode, node.inputs[0])?,
             cache,
             metadata: self.metadata,
             table: self.table,
@@ -168,7 +168,7 @@ impl Capture<'_> {
         let window = i32::try_from(window.unwrap_or(0)).map_err(error)?;
         let buffers = DecodeBuffers {
             output: buffer(output)?,
-            query: self.input_buffer(node.inputs[0])?,
+            query: Self::resolve_input(self.weights, self.arena, self.mode, node.inputs[0])?,
             cache,
             metadata: self.metadata,
             table: self.table,

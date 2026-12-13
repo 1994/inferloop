@@ -245,6 +245,107 @@ class ClassificationAndRankingTest(unittest.TestCase):
             self.assertEqual(report["hotspots"][0]["diagnosis"]["class"], "BINDING_FALLBACK")
             self.assertTrue((work / "report.md").is_file())
 
+    def test_phase_aware_audit_and_gdn_roofline_and_compare_p0(self):
+        cfg = {
+            "model_type": "qwen3_5_moe",
+            "hidden_size": 2048,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "intermediate_size": 4096,
+            "moe_intermediate_size": 512,
+            "num_experts": 16,
+            "num_experts_per_tok": 4,
+            "layer_types": [
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention",
+            ],
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "vocab_size": 1024,
+        }
+        runtime = {
+            "device": {"name": "NVIDIA RTX 5090", "architecture": "sm_120"},
+            "execution_profile": {
+                "attention_profile": "bf16",
+                "kernel_dispatches": [
+                    {
+                        "graph": "target:prefill",
+                        "op": "delta",
+                        "format": "",
+                        "variant": "delta:per_row",
+                        "count": 3,
+                        "fallback": True,
+                        "reason": "chunked_recurrent_disabled",
+                    },
+                    {
+                        "graph": "target:decode",
+                        "op": "delta",
+                        "format": "",
+                        "variant": "delta:step",
+                        "count": 3,
+                        "fallback": False,
+                    },
+                    {
+                        "graph": "target:decode",
+                        "op": "attention",
+                        "format": "dense-kv",
+                        "variant": "attn:split_gqa_decode",
+                        "count": 1,
+                        "fallback": False,
+                    },
+                ],
+            },
+        }
+        events = [
+            json.dumps(
+                {
+                    "graph": "prefill",
+                    "tokens": 64,
+                    "total_ms": 20.0,
+                    "by_op": {"delta": 18.0, "attention": 2.0},
+                    "launches_by_op": {"delta": 3, "attention": 1},
+                }
+            ),
+            json.dumps(
+                {
+                    "graph": "slot_decode",
+                    "tokens": 1,
+                    "total_ms": 2.0,
+                    "by_op": {"delta": 1.0, "attention": 1.0},
+                    "launches_by_op": {"delta": 3, "attention": 1},
+                }
+            ),
+        ]
+        base = module.analyze_artifacts(events_lines=events, runtime=runtime, config=cfg)
+        rows = {(r["graph"], r["op"]): r for r in base["hotspots"]}
+        self.assertEqual(rows[("prefill", "delta")]["diagnosis"]["class"], "BINDING_FALLBACK")
+        self.assertNotEqual(
+            rows[("slot_decode", "delta")]["diagnosis"]["class"], "BINDING_FALLBACK"
+        )
+        self.assertEqual(rows[("slot_decode", "attention")]["variant"], "attn:split_gqa_decode")
+        self.assertGreater(rows[("prefill", "delta")]["bw_util_pct"], 0.0)
+
+        cand_runtime = json.loads(json.dumps(runtime))
+        cand_runtime["execution_profile"]["kernel_dispatches"][0] = {
+            "graph": "target:prefill",
+            "op": "delta",
+            "format": "",
+            "variant": "delta:chunked_wy",
+            "count": 3,
+            "fallback": False,
+        }
+        cand = module.analyze_artifacts(events_lines=events, runtime=cand_runtime, config=cfg)
+        diff = module.compare_reports(base, cand)
+        self.assertEqual(diff["base_p0"], 1)
+        self.assertEqual(diff["cand_p0"], 0)
+        md = module.render_compare_markdown(diff)
+        self.assertIn("**P0 Fallbacks**: 1 -> 0", md)
+
 
 if __name__ == "__main__":
     unittest.main()

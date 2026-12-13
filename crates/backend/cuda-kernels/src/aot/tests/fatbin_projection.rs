@@ -790,6 +790,94 @@ fn fatbin_projection_fp8_quant_and_gemm_parity() {
     );
 }
 
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_projection_fp8_gemv_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let (outputs, cols, block) = (17usize, 256usize, 128usize);
+    let w_fp8: Vec<f8e4m3fn> = (0..outputs * cols)
+        .map(|i| f8e4m3fn::from_bits(0x30 + u8::try_from(i % 15).expect("small mod")))
+        .collect();
+    let ch_scales: Vec<f32> = (0..outputs)
+        .map(|i| idx_f32(i % 9).mul_add(0.1, 0.4))
+        .collect();
+    let blk_scales: Vec<f32> = (0..outputs * (cols / block))
+        .map(|i| idx_f32(i % 11).mul_add(0.08, 0.3))
+        .collect();
+    let d_w = device.upload(w_fp8.clone()).expect("w_fp8");
+    let d_ch = device.upload(ch_scales.clone()).expect("ch_s");
+    let d_blk = device.upload(blk_scales.clone()).expect("blk_s");
+
+    for rows in [1usize, 4] {
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|i| (idx_f32(i % 19) - 9.0) * 0.15)
+            .collect();
+        let d_x = device.upload(x.clone()).expect("x");
+        let d_q = device.zeros::<f8e4m3fn>(rows * cols).expect("q");
+        let d_xs_row = device.zeros::<f32>(rows).expect("xs_row");
+        let d_xs_blk = device.zeros::<f32>(rows * (cols / block)).expect("xs_blk");
+        let d_out_row = device.zeros::<f32>(rows * outputs).expect("out_row");
+        let d_out_blk = device.zeros::<f32>(rows * outputs).expect("out_blk");
+        run_fp8_suite(
+            &device,
+            proj.as_ref(),
+            (rows, outputs, cols, block),
+            (
+                d_x.buffer(),
+                d_q.operand(),
+                d_xs_row.buffer(),
+                d_xs_blk.buffer(),
+            ),
+            (d_w.operand(), d_ch.buffer(), d_blk.buffer()),
+            (
+                d_out_row.buffer(),
+                d_out_blk.buffer(),
+                device.zeros::<f32>(rows * outputs).expect("w8a32").buffer(),
+            ),
+        );
+        let got_row = device.read(&d_out_row).expect("read out_row");
+        let got_blk = device.read(&d_out_blk).expect("read out_blk");
+        let blocks = cols / block;
+        let mut exp_row = vec![0.0f32; rows * outputs];
+        let mut exp_blk = vec![0.0f32; rows * outputs];
+        for r in 0..rows {
+            let amax = x[r * cols..(r + 1) * cols]
+                .iter()
+                .fold(0.0f32, |a, &v| a.max(v.abs()));
+            let xs_ch = (amax / 448.0).max(1.0e-12);
+            let xs_b: Vec<f32> = (0..blocks)
+                .map(|b| {
+                    let slice = &x[r * cols + b * block..r * cols + (b + 1) * block];
+                    (slice.iter().fold(0.0f32, |a, &v| a.max(v.abs())) / 448.0).max(1.0e-12)
+                })
+                .collect();
+            for o in 0..outputs {
+                let mut sum_ch = 0.0f32;
+                let mut sum_blk = 0.0f32;
+                for b in 0..blocks {
+                    let mut part = 0.0f32;
+                    for c in (b * block)..((b + 1) * block) {
+                        let wv = fp8_to_f32(w_fp8[o * cols + c].to_bits());
+                        let q_ch =
+                            fp8_to_f32(f32_to_fp8((x[r * cols + c] / xs_ch).clamp(-448.0, 448.0)));
+                        let q_blk = fp8_to_f32(f32_to_fp8(
+                            (x[r * cols + c] / xs_b[b]).clamp(-448.0, 448.0),
+                        ));
+                        sum_ch = q_ch.mul_add(wv, sum_ch);
+                        part = q_blk.mul_add(wv, part);
+                    }
+                    sum_blk = (part * xs_b[b]).mul_add(blk_scales[o * blocks + b], sum_blk);
+                }
+                exp_row[r * outputs + o] = sum_ch * xs_ch * ch_scales[o];
+                exp_blk[r * outputs + o] = sum_blk;
+            }
+        }
+        assert_close(&got_row, &exp_row, TOL_FP8, "fp8_gemv_channel");
+        assert_close(&got_blk, &exp_blk, TOL_FP8, "fp8_gemv_block");
+    }
+}
+
 fn run_fp8_suite(
     device: &Device,
     proj: &dyn Projection,

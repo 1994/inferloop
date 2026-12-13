@@ -1,13 +1,8 @@
 //! Shared `core-ops.fatbin` module cache and driver launch wrapper for core fatbin families.
-#![expect(
-    unsafe_code,
-    reason = "Launches precompiled fatbin kernels whose argument layouts are validated by each caller"
-)]
 use super::driver::Function;
 use super::fatbin::{LoadedFatbin, MIN_SM80};
-use super::runtime::{Argument, KernelLaunch};
-use crate::contract::buffer::Owner;
-use crate::contract::recording::{Foreign, Recording};
+use super::runtime::{Argument, LaunchSpec};
+use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -118,31 +113,6 @@ pub(super) fn core_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
     load_cached(&LOADED, ordinal, "core-ops", CORE_FATBIN, &ENTRIES)
 }
 
-struct CoreLaunch {
-    function: Arc<Function>,
-    grid: (u32, u32, u32),
-    threads: (u32, u32, u32),
-    arguments: Vec<Argument>,
-    dependent: bool,
-}
-
-impl Foreign for CoreLaunch {
-    fn enqueue(self, stream: *mut c_void) -> Result<()> {
-        // SAFETY: each caller validates all operand buffers and parameter orders before recording.
-        let launch =
-            unsafe { KernelLaunch::new(self.function, stream as usize, 1, 1, self.arguments) }
-                .with_grid_3d(self.grid)
-                .with_threads_3d(self.threads);
-        let launch = if self.dependent {
-            // SAFETY: caller enables `dependent` only when preceded by a signalling kernel on SM90+.
-            unsafe { launch.dependent() }
-        } else {
-            launch
-        };
-        launch.enqueue_on(stream)
-    }
-}
-
 pub(super) fn record_kernel(
     recording: &Recording<'_>,
     function: &Arc<Function>,
@@ -151,16 +121,9 @@ pub(super) fn record_kernel(
     dependent: bool,
     arguments: Vec<Argument>,
 ) -> Result<()> {
-    recording.foreign(
-        CoreLaunch {
-            function: Arc::clone(function),
-            grid,
-            threads,
-            arguments,
-            dependent,
-        },
-        vec![Arc::clone(function) as Owner],
-    )
+    LaunchSpec::new(Arc::clone(function), grid, threads, arguments)
+        .with_dependent(dependent)
+        .record(recording, Vec::new())
 }
 
 pub(super) fn record_3d(
@@ -189,14 +152,9 @@ pub(super) fn launch_direct_on_stream(
     dependent: bool,
     arguments: Vec<Argument>,
 ) -> Result<()> {
-    CoreLaunch {
-        function: Arc::clone(function),
-        grid,
-        threads: (threads, 1, 1),
-        arguments,
-        dependent,
-    }
-    .enqueue(stream)
+    LaunchSpec::new(Arc::clone(function), grid, (threads, 1, 1), arguments)
+        .with_dependent(dependent)
+        .enqueue_on_stream(stream)
 }
 
 pub(super) fn idx(value: usize) -> Result<i32> {

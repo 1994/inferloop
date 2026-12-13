@@ -892,3 +892,104 @@ fn fatbin_recurrent_pool_verify_and_commit() {
     verify_fused_delta_slot(&device);
     verify_fused_conv_slot(&device);
 }
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_recurrent_chunk_handles_zero_decay_underflow() {
+    const KH: usize = 1;
+    const VH: usize = 2;
+    const KR: usize = 2;
+    const DIM: usize = 128;
+    const LANES: usize = 64;
+    const CHUNK: usize = 64;
+    const ZERO_DECAY_TOL: f32 = 5e-2;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let rec_family = &kernels(0).recurrent;
+    let qkv_host: Vec<f32> = (0..LANES * (2 * KH + VH) * DIM)
+        .map(|i| idx_f32(i % 41).mul_add(0.025, -0.5))
+        .collect();
+    let beta_host: Vec<f32> = (0..LANES * VH)
+        .map(|i| idx_f32(i % 7).mul_add(0.25, -0.5))
+        .collect();
+    let alpha_host: Vec<f32> = (0..LANES * VH)
+        .map(|i| if i % 5 == 0 { 1.5 } else { -8.0 })
+        .collect();
+    let (decay_host, bias_host) = (vec![6.0f32; VH], vec![2.5f32; VH]);
+    let shape = RecurrentShape {
+        key_heads: KH,
+        value_heads: VH,
+        key_run: KR,
+        dim: DIM,
+        lanes: LANES,
+    };
+    let (ref_scan, _) = scalar_delta_seq_ref(
+        &qkv_host,
+        &beta_host,
+        &alpha_host,
+        &decay_host,
+        &bias_host,
+        (KH, VH, KR, DIM, LANES, LANES),
+    );
+    let qkv_dev = device.upload(qkv_host).expect("qkv");
+    let beta_dev = device.upload(beta_host).expect("beta");
+    let alpha_dev = device.upload(alpha_host).expect("alpha");
+    let decay_dev = device.upload(decay_host).expect("decay");
+    let bias_dev = device.upload(bias_host).expect("bias");
+    let meta_dev = device.upload(vec![0i32, 64, 0, 0]).expect("meta");
+    let g_betas = device.zeros::<f32>(LANES * VH).expect("gb");
+    let g_decays = device.zeros::<f32>(LANES * VH).expect("gd");
+    let st_f = device.zeros::<f32>(VH * DIM * DIM).expect("sf");
+    let out_chunk = device.zeros::<f32>(VH * LANES * DIM).expect("ochunk");
+    let c_q = device.zeros::<bf16>(KH * LANES * DIM).expect("cq");
+    let c_k = device.zeros::<bf16>(KH * LANES * DIM).expect("ck");
+    let c_u = device.zeros::<bf16>(VH * LANES * DIM).expect("cu");
+    let c_w = device.zeros::<bf16>(VH * LANES * DIM).expect("cw");
+    let c_p = device.zeros::<bf16>(VH * LANES * CHUNK).expect("cp");
+    let c_cum = device.zeros::<f32>(VH * LANES).expect("ccum");
+    run_graph(&device, |rec| {
+        rec_family.gates(
+            rec,
+            shape,
+            GateBuffers {
+                betas: g_betas.buffer(),
+                decays: g_decays.buffer(),
+                beta: beta_dev.buffer(),
+                alpha: alpha_dev.buffer(),
+                decay: decay_dev.buffer(),
+                bias: bias_dev.buffer(),
+            },
+        )?;
+        rec_family.chunk(
+            rec,
+            shape,
+            CHUNK,
+            ChunkBuffers {
+                queries: c_q.bf16_buffer(),
+                keys: c_k.bf16_buffer(),
+                u: c_u.bf16_buffer(),
+                w: c_w.bf16_buffer(),
+                p: c_p.bf16_buffer(),
+                cumulative: c_cum.buffer(),
+                qkv: qkv_dev.buffer(),
+                betas: g_betas.buffer(),
+                decays: g_decays.buffer(),
+                state: StateBuffer::F32(st_f.buffer()),
+                output: out_chunk.buffer(),
+                metadata: meta_dev.buffer(),
+            },
+        )
+    })
+    .expect("chunk with zero decay");
+    let got_out = device.read(&out_chunk).expect("read out_chunk");
+    let got_state = device.read(&st_f).expect("read st_f");
+    assert!(
+        got_out.iter().all(|v| v.is_finite()),
+        "non-finite chunk output"
+    );
+    assert!(
+        got_state.iter().all(|v| v.is_finite()),
+        "non-finite chunk state"
+    );
+    assert_close(&got_out, &ref_scan, ZERO_DECAY_TOL, "chunk_zero_decay");
+}

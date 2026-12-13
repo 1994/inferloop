@@ -1153,6 +1153,162 @@ extern "C" __global__ void proj_gemm_fp8(
     }
 }
 
+namespace {
+
+template <int MAX_M>
+__device__ __forceinline__ void fp8_gemv_impl(
+    float* __restrict__ out,
+    const uint8_t* __restrict__ codes,
+    const float* __restrict__ x_scales,
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ w_scales,
+    int rows,
+    int outputs,
+    int cols,
+    int block) {
+    constexpr int WARPS = 4;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int n = static_cast<int>(blockIdx.x) * WARPS + warp;
+    if (n >= outputs) {
+        return;
+    }
+    const uint8_t* w_row = w + static_cast<size_t>(n) * cols;
+    float acc[MAX_M];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        acc[m] = 0.0f;
+    }
+    if (block == 0) {
+        const uint4* w_vec = reinterpret_cast<const uint4*>(w_row);
+        const int vec_cols = cols >> 4;
+        for (int vc = lane; vc < vec_cols; vc += WARP_SIZE) {
+            const uint4 wraw = __ldcs(w_vec + vc);
+            const uint32_t wwords[4] = {wraw.x, wraw.y, wraw.z, wraw.w};
+            float wf[16];
+#pragma unroll
+            for (int wi = 0; wi < 4; ++wi) {
+#pragma unroll
+                for (int bi = 0; bi < 4; ++bi) {
+                    wf[wi * 4 + bi] =
+                        fp8_e4m3_to_f32(static_cast<uint8_t>((wwords[wi] >> (8 * bi)) & 0xffu));
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < rows) {
+                    const uint4* x_vec =
+                        reinterpret_cast<const uint4*>(codes + static_cast<size_t>(m) * cols);
+                    const uint4 xraw = __ldg(x_vec + vc);
+                    const uint32_t xwords[4] = {xraw.x, xraw.y, xraw.z, xraw.w};
+                    float s = acc[m];
+#pragma unroll
+                    for (int wi = 0; wi < 4; ++wi) {
+#pragma unroll
+                        for (int bi = 0; bi < 4; ++bi) {
+                            const float xf = fp8_e4m3_to_f32(
+                                static_cast<uint8_t>((xwords[wi] >> (8 * bi)) & 0xffu));
+                            s = fmaf(wf[wi * 4 + bi], xf, s);
+                        }
+                    }
+                    acc[m] = s;
+                }
+            }
+        }
+        const float w_scale = w_scales[n];
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < rows) {
+                const float sum = warp_sum(acc[m]);
+                if (lane == 0) {
+                    out[static_cast<size_t>(m) * outputs + n] = (sum * x_scales[m]) * w_scale;
+                }
+            }
+        }
+        return;
+    }
+    const int blocks = cols / block;
+    const int steps_per_block = block >> 7;
+    const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(w_row);
+    const float* ws_ptr = w_scales + static_cast<size_t>(n) * blocks;
+    for (int b = 0; b < blocks; ++b) {
+        float part[MAX_M];
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            part[m] = 0.0f;
+        }
+        const int base_step = b * steps_per_block;
+        for (int s = 0; s < steps_per_block; ++s) {
+            const int idx4 = (base_step + s) * WARP_SIZE + lane;
+            const uint32_t w4 = __ldcs(w_u32 + idx4);
+            const float w0 = fp8_e4m3_to_f32(static_cast<uint8_t>(w4 & 0xffu));
+            const float w1 = fp8_e4m3_to_f32(static_cast<uint8_t>((w4 >> 8) & 0xffu));
+            const float w2 = fp8_e4m3_to_f32(static_cast<uint8_t>((w4 >> 16) & 0xffu));
+            const float w3 = fp8_e4m3_to_f32(static_cast<uint8_t>((w4 >> 24) & 0xffu));
+#pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < rows) {
+                    const uint32_t* x_u32 =
+                        reinterpret_cast<const uint32_t*>(codes + static_cast<size_t>(m) * cols);
+                    const uint32_t x4 = __ldg(x_u32 + idx4);
+                    float p = part[m];
+                    p = fmaf(w0, fp8_e4m3_to_f32(static_cast<uint8_t>(x4 & 0xffu)), p);
+                    p = fmaf(w1, fp8_e4m3_to_f32(static_cast<uint8_t>((x4 >> 8) & 0xffu)), p);
+                    p = fmaf(w2, fp8_e4m3_to_f32(static_cast<uint8_t>((x4 >> 16) & 0xffu)), p);
+                    p = fmaf(w3, fp8_e4m3_to_f32(static_cast<uint8_t>((x4 >> 24) & 0xffu)), p);
+                    part[m] = p;
+                }
+            }
+        }
+        const float w_sc = ws_ptr[b];
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < rows) {
+                const float sum = warp_sum(part[m]);
+                acc[m] += sum * (x_scales[static_cast<size_t>(m) * blocks + b] * w_sc);
+            }
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < rows) {
+                out[static_cast<size_t>(m) * outputs + n] = acc[m];
+            }
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" __global__ void proj_gemv_fp8_m1(
+    float* out,
+    const uint8_t* codes,
+    const float* x_scales,
+    const uint8_t* w,
+    const float* w_scales,
+    int rows,
+    int outputs,
+    int cols,
+    int block
+) {
+    fp8_gemv_impl<1>(out, codes, x_scales, w, w_scales, rows, outputs, cols, block);
+}
+
+extern "C" __global__ void proj_gemv_fp8_m8(
+    float* out,
+    const uint8_t* codes,
+    const float* x_scales,
+    const uint8_t* w,
+    const float* w_scales,
+    int rows,
+    int outputs,
+    int cols,
+    int block
+) {
+    fp8_gemv_impl<8>(out, codes, x_scales, w, w_scales, rows, outputs, cols, block);
+}
+
 // Tensor-core prompt GEMM for channel and block-scaled FP8 weights.
 //
 // Both operands are decoded into BF16 shared tiles: every E4M3 value is exactly representable in

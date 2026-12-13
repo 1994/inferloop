@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 30] = [
+const ENTRIES: [&str; 32] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -55,6 +55,8 @@ const ENTRIES: [&str; 30] = [
     "proj_fp8_w8a32",
     "proj_gemm_fp8",
     "proj_gemm_fp8_mma",
+    "proj_gemv_fp8_m1",
+    "proj_gemv_fp8_m8",
     "proj_nvfp4_w4a32",
     "proj_gemm_fp4",
     "proj_gemm_fp4_mma",
@@ -66,6 +68,12 @@ const THREADS_1D: u32 = 256;
 const WARPS_PER_BLOCK: usize = 8;
 const TILE_DIM: usize = 16;
 const TILE_DIM_U32: u32 = 16;
+/// Output rows per CTA for vectorized `proj_gemv_fp8_*`.
+const GEMV_FP8_WARPS: usize = 4;
+const GEMV_FP8_THREADS: u32 = 128;
+const GEMV_FP8_MAX_ROWS: usize = 8;
+const GEMV_FP8_CHANNEL_ALIGN: usize = 16;
+const GEMV_FP8_BLOCK_ALIGN: usize = 128;
 /// Rows one `proj_gemm_fp8_mma` block covers.
 const TILE_ROWS_MMA: usize = 32;
 /// Outputs one `proj_gemm_fp8_mma` block covers.
@@ -1486,6 +1494,35 @@ impl Projection for FatbinProjection {
         recording.retain(codes.1);
         recording.retain(w_codes);
         recording.retain(w_scales);
+        let args = vec![
+            Argument::buffer(out),
+            Argument::buffer(codes.0),
+            Argument::buffer(codes.1),
+            Argument::buffer(w_codes),
+            Argument::buffer(w_scales),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(outputs)?),
+            Argument::I32(idx(columns)?),
+            Argument::I32(block_arg),
+        ];
+        let fast_channel = block.is_none() && columns.is_multiple_of(GEMV_FP8_CHANNEL_ALIGN);
+        let fast_block = block.is_some_and(|b| b.is_multiple_of(GEMV_FP8_BLOCK_ALIGN));
+        if rows <= GEMV_FP8_MAX_ROWS && (fast_channel || fast_block) {
+            let entry = if rows == 1 {
+                "proj_gemv_fp8_m1"
+            } else {
+                "proj_gemv_fp8_m8"
+            };
+            let gx = u32_of(outputs.div_ceil(GEMV_FP8_WARPS))?;
+            return launch_record(
+                self.ordinal,
+                recording,
+                entry,
+                (gx, 1, 1),
+                (GEMV_FP8_THREADS, 1, 1),
+                args,
+            );
+        }
         let gx = u32_of(outputs.div_ceil(TILE_DIM))?;
         let gy = u32_of(rows.div_ceil(TILE_DIM))?;
         launch_record(
@@ -1494,17 +1531,7 @@ impl Projection for FatbinProjection {
             "proj_gemm_fp8",
             (gx, gy, 1),
             (TILE_DIM_U32, TILE_DIM_U32, 1),
-            vec![
-                Argument::buffer(out),
-                Argument::buffer(codes.0),
-                Argument::buffer(codes.1),
-                Argument::buffer(w_codes),
-                Argument::buffer(w_scales),
-                Argument::I32(idx(rows)?),
-                Argument::I32(idx(outputs)?),
-                Argument::I32(idx(columns)?),
-                Argument::I32(block_arg),
-            ],
+            args,
         )
     }
 

@@ -277,9 +277,23 @@ def extract_model_geometry(config: dict | None) -> dict:
         weight_bytes = 2.0
         precision = "f16"
 
+    layer_types = text.get("layer_types") or []
+    full_attn_layers = (
+        sum(1 for item in layer_types if item == "full_attention") if layer_types else layers
+    )
+    gdn_layers = sum(1 for item in layer_types if item == "linear_attention") if layer_types else 0
+    gdn_kh = int(text.get("linear_num_key_heads", 0) or 0)
+    gdn_vh = int(text.get("linear_num_value_heads", 0) or 0)
+    gdn_dim = int(text.get("linear_key_head_dim", 128) or 128)
+
     return {
         "hidden": hidden,
         "layers": layers,
+        "full_attn_layers": max(full_attn_layers, 1) if layers else 0,
+        "gdn_layers": gdn_layers,
+        "gdn_key_heads": gdn_kh,
+        "gdn_value_heads": gdn_vh,
+        "gdn_dim": gdn_dim,
         "heads": heads,
         "kv_heads": kv_heads,
         "head_dim": head_dim,
@@ -294,7 +308,9 @@ def extract_model_geometry(config: dict | None) -> dict:
     }
 
 
-def estimate_op_work(op_name: str, geom: dict, tokens_per_replay: float) -> tuple[float, float]:
+def estimate_op_work(
+    op_name: str, geom: dict, tokens_per_replay: float, graph_name: str = ""
+) -> tuple[float, float]:
     """Return estimated (bytes_moved, flops) per replay for `op_name` when geometry is known."""
     hidden = geom.get("hidden", 0)
     layers = max(geom.get("layers", 1), 1)
@@ -309,14 +325,24 @@ def estimate_op_work(op_name: str, geom: dict, tokens_per_replay: float) -> tupl
     moe_inter = geom.get("moe_intermediate", inter)
     active = geom.get("active_experts", 0)
     experts = geom.get("num_experts", 0)
+    attn_layers = max(geom.get("full_attn_layers", layers), 1)
+    gdn_layers = max(geom.get("gdn_layers", 0), 0)
 
     if op_name == "linear":
         # QKV + O (+ dense MLP when non-MoE) per layer; if MoE, shared + QKV/O/router.
         q_dim = heads * head_dim
         kv_dim = kv_heads * head_dim
-        attn_params = layers * hidden * (2 * q_dim + 2 * kv_dim)
+        attn_params = attn_layers * hidden * (2 * q_dim + 2 * kv_dim)
+        gdn_params = (
+            gdn_layers
+            * hidden
+            * (
+                2 * max(geom.get("gdn_key_heads", 16), 1) * geom.get("gdn_dim", 128)
+                + 2 * max(geom.get("gdn_value_heads", 32), 1) * geom.get("gdn_dim", 128)
+            )
+        )
         mlp_params = 0 if experts > 0 else layers * 3 * hidden * inter
-        total_params = attn_params + mlp_params
+        total_params = attn_params + gdn_params + mlp_params
         return (total_params * w_bytes, 2.0 * t * total_params)
     if op_name == "expert_linear" and active > 0:
         # 3 projections (gate, up, down) per active expert, amortized across unique experts touched.
@@ -325,11 +351,19 @@ def estimate_op_work(op_name: str, geom: dict, tokens_per_replay: float) -> tupl
         flops = layers * 2.0 * t * active * 3 * hidden * moe_inter
         return (params_read * w_bytes, flops)
     if op_name == "attention":
-        # Approximate KV read for short context (~512 tokens) + Q/O traffic.
-        ctx = max(t, 256.0)
-        kv_bytes = layers * 2.0 * ctx * kv_heads * head_dim * 2.0
-        flops = layers * 4.0 * t * ctx * heads * head_dim
+        # Approximate KV read for active prompt/decode span + Q/O traffic.
+        ctx = max(t, 256.0) if graph_name.startswith("slot_") else max(t, 64.0)
+        kv_bytes = attn_layers * 2.0 * ctx * kv_heads * head_dim * 2.0
+        flops = attn_layers * 4.0 * t * ctx * heads * head_dim
         return (kv_bytes, flops)
+    if op_name == "delta" and gdn_layers > 0:
+        vh = max(geom.get("gdn_value_heads", 32), 1)
+        kh = max(geom.get("gdn_key_heads", 16), 1)
+        dim = max(geom.get("gdn_dim", 128), 1)
+        state_elems = gdn_layers * vh * dim * dim
+        qkv_elems = gdn_layers * t * (2 * kh + vh) * dim
+        # Read+write F32/BF16 recurrent state (~4B average across state read+write) + QKV.
+        return ((state_elems * 4.0 * 2.0) + qkv_elems * 4.0, gdn_layers * t * 4.0 * vh * dim * dim)
     return (0.0, 0.0)
 
 
@@ -439,9 +473,11 @@ def aggregate_timelines(timelines: dict | None) -> dict:
     return buckets
 
 
-def _match_audit_entries(audit_entries: list[dict], op_name: str) -> list[dict]:
+def _match_audit_entries(
+    audit_entries: list[dict], op_name: str, graph_name: str = ""
+) -> list[dict]:
     normalized = op_name.lower()
-    return [
+    op_matches = [
         entry
         for entry in audit_entries
         if entry.get("op", "").lower() == normalized
@@ -450,6 +486,17 @@ def _match_audit_entries(audit_entries: list[dict], op_name: str) -> list[dict]:
             and entry.get("op", "").lower() in ("linear", "expert_linear")
         )
     ]
+    if not graph_name:
+        return op_matches
+    want_suffix = ":decode" if graph_name.startswith("slot_") else ":prefill"
+    phase_matches = [
+        entry for entry in op_matches if str(entry.get("graph", "")).endswith(want_suffix)
+    ]
+    if phase_matches:
+        return phase_matches
+    # Fall back cleanly when reading legacy unsuffixed ("target" / "draft") runtime audits.
+    legacy = [entry for entry in op_matches if ":" not in str(entry.get("graph", ""))]
+    return legacy or op_matches
 
 
 def _repro_command(op_name: str, format_name: str, arch: str) -> str:
@@ -607,6 +654,7 @@ def analyze_artifacts(
     bw_override: float | None = None,
     bf16_override: float | None = None,
     fp8_override: float | None = None,
+    probe_timing: dict | None = None,
 ) -> dict:
     """Produce a structured diagnosis report from collected artifacts."""
     hw = resolve_hardware(runtime, arch_override, bw_override, bf16_override, fp8_override)
@@ -627,7 +675,7 @@ def analyze_artifacts(
                 launches = max(g["op_launches"].get(op_name, 0), replays)
                 ms_per_replay = op_ms / replays
                 us_per_launch = (op_ms * 1000.0) / launches
-                bytes_moved, flops = estimate_op_work(op_name, geom, avg_tokens)
+                bytes_moved, flops = estimate_op_work(op_name, geom, avg_tokens, gname)
                 rows.append(
                     _build_hotspot_row(
                         graph=gname,
@@ -654,7 +702,7 @@ def analyze_artifacts(
         for b in buckets.values():
             samples = max(b["samples"], 1)
             avg_rows = b["rows_sum"] / samples
-            bytes_moved, flops = estimate_op_work(b["op"], geom, avg_rows)
+            bytes_moved, flops = estimate_op_work(b["op"], geom, avg_rows, b["graph"])
             rows.append(
                 _build_hotspot_row(
                     graph=b["graph"],
@@ -712,6 +760,7 @@ def analyze_artifacts(
         "attention_profile": exec_profile.get("attention_profile", ""),
         "vendor_libraries": vendor_libs,
         "kernel_dispatches": audit_entries,
+        "probe_timing": probe_timing or {},
         "log_summary": log_summary,
         "hotspots": rows,
         "unprofiled_fallbacks": unprofiled_fallbacks,
@@ -756,7 +805,7 @@ def _build_hotspot_row(
         (achieved_tflops / peak_tflops * 100.0) if has_roofline and peak_tflops > 0 else 0.0
     )
 
-    matches = _match_audit_entries(audit_entries, op_name)
+    matches = _match_audit_entries(audit_entries, op_name, graph)
     resolved_variant = variant
     if resolved_variant == "see_dispatch_audit" and matches:
         resolved_variant = ", ".join(sorted({m.get("variant", "?") for m in matches}))
@@ -805,6 +854,14 @@ def render_markdown(report: dict) -> str:
             for lib in report["vendor_libraries"]
         )
         lines.append(f"- **Vendor libraries**: {libs}")
+    timing = report.get("probe_timing") or {}
+    if timing:
+        lines.append(
+            "- **Profiled probe timing** (overhead-perturbed, diagnostic only): "
+            f"main={timing.get('main_wall_ms', 0.0):.1f} ms "
+            f"(~{timing.get('main_ms_per_tok', 0.0):.2f} ms/tok), "
+            f"batch={timing.get('batch_wall_ms', 0.0):.1f} ms"
+        )
 
     if report["kernel_dispatches"]:
         lines.extend(
@@ -875,6 +932,12 @@ def render_markdown(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _p0_count(report: dict) -> int:
+    return sum(
+        1 for row in report.get("hotspots", []) if row.get("diagnosis", {}).get("severity") == "P0"
+    ) + len(report.get("unprofiled_fallbacks", []))
+
+
 def compare_reports(base: dict, cand: dict) -> dict:
     """Compare baseline and candidate kernel-diagnose reports."""
     base_map = {(r["graph"], r["op"]): r for r in base.get("hotspots", [])}
@@ -895,6 +958,9 @@ def compare_reports(base: dict, cand: dict) -> dict:
                 "cand_variant": c["variant"] if c else "-",
                 "base_ms_per_replay": b_ms,
                 "cand_ms_per_replay": c_ms,
+                "delta_ms_per_replay": round(c_ms - b_ms, 3),
+                "base_total_ms": b["total_ms"] if b else 0.0,
+                "cand_total_ms": c["total_ms"] if c else 0.0,
                 "speedup": round(speedup, 2) if speedup is not None else None,
                 "base_class": b["diagnosis"]["class"] if b else "-",
                 "cand_class": c["diagnosis"]["class"] if c else "-",
@@ -902,7 +968,11 @@ def compare_reports(base: dict, cand: dict) -> dict:
                 "cand_bw_pct": c["bw_util_pct"] if c else 0.0,
             }
         )
-    return {"deltas": deltas}
+    return {
+        "base_p0": _p0_count(base),
+        "cand_p0": _p0_count(cand),
+        "deltas": deltas,
+    }
 
 
 def render_compare_markdown(diff: dict) -> str:
@@ -910,15 +980,19 @@ def render_compare_markdown(diff: dict) -> str:
     lines = [
         "# Kernel Diagnosis Comparison",
         "",
+        f"- **P0 Fallbacks**: {diff.get('base_p0', 0)} -> {diff.get('cand_p0', 0)}",
+        "",
         "| Graph | Op | Variant (base -> cand) | ms/replay (base -> cand) | "
-        "Speedup | BW% (base -> cand) | Class |",
-        "|---|---|---|---:|---:|---:|---|",
+        "Delta ms | Speedup | BW% (base -> cand) | Class |",
+        "|---|---|---|---:|---:|---:|---:|---|",
     ]
     for d in diff["deltas"]:
         sp = f"{d['speedup']:.2f}x" if d["speedup"] is not None else "-"
+        delta = d.get("delta_ms_per_replay", d["cand_ms_per_replay"] - d["base_ms_per_replay"])
         lines.append(
             f"| {d['graph']} | {d['op']} | `{d['base_variant']}` -> `{d['cand_variant']}` | "
-            f"{d['base_ms_per_replay']:.3f} -> {d['cand_ms_per_replay']:.3f} | {sp} | "
+            f"{d['base_ms_per_replay']:.3f} -> {d['cand_ms_per_replay']:.3f} | "
+            f"{delta:+.3f} | {sp} | "
             f"{d['base_bw_pct']:.1f}% -> {d['cand_bw_pct']:.1f}% | "
             f"{d['base_class']} -> {d['cand_class']} |"
         )
@@ -996,6 +1070,7 @@ def _run_live(args: argparse.Namespace) -> int:
     env["INFER_CUDA_PREFILL_PROFILE"] = str(events_path)
     env["INFER_CUDA_EXECUTION_PROFILE"] = str(exec_path)
 
+    probe_timing: dict = {}
     with log_path.open("w") as log_file:
         proc = subprocess.Popen(cmd, env=env, stdout=log_file, stderr=subprocess.STDOUT)
         try:
@@ -1003,8 +1078,12 @@ def _run_live(args: argparse.Namespace) -> int:
             # Warmup + prompt prefill + single decode + concurrent decode.
             long_prompt = "Summarize: " + FILLER_TEXT * max(1, math.ceil(args.prompt_tokens / 10))
             _chat(base_url, model_id, "Warmup ping.", 8, args.request_timeout)
+            t0 = time.monotonic()
             _chat(base_url, model_id, long_prompt, args.decode_tokens, args.request_timeout)
+            main_ms = (time.monotonic() - t0) * 1000.0
+            batch_ms = 0.0
             if args.concurrency > 1:
+                t1 = time.monotonic()
                 with ThreadPoolExecutor(args.concurrency) as pool:
                     list(
                         pool.map(
@@ -1018,6 +1097,14 @@ def _run_live(args: argparse.Namespace) -> int:
                             range(args.concurrency),
                         )
                     )
+                batch_ms = (time.monotonic() - t1) * 1000.0
+            probe_timing = {
+                "main_wall_ms": round(main_ms, 2),
+                "main_ms_per_tok": round(main_ms / max(args.decode_tokens, 1), 2),
+                "batch_wall_ms": round(batch_ms, 2),
+                "decode_tokens": args.decode_tokens,
+                "concurrency": args.concurrency,
+            }
             runtime = _http_json(f"{base_url}/native/v1/runtime", timeout=10.0)
             timelines = _http_json(
                 f"{base_url}/native/v1/device/timelines?after=0&limit=64", timeout=10.0
@@ -1039,6 +1126,8 @@ def _run_live(args: argparse.Namespace) -> int:
 
     cfg_path = Path(args.package) / "config.json"
     config = json.loads(cfg_path.read_text()) if cfg_path.is_file() else None
+    if config is not None:
+        (work / "model_config.json").write_text(json.dumps(config, indent=2))
     report = analyze_artifacts(
         events_lines=events_path.read_text().splitlines() if events_path.is_file() else None,
         timelines=timelines,
@@ -1049,6 +1138,7 @@ def _run_live(args: argparse.Namespace) -> int:
         bw_override=args.hw_bw_gbps,
         bf16_override=args.hw_bf16_tflops,
         fp8_override=args.hw_fp8_tflops,
+        probe_timing=probe_timing,
     )
     return _emit_outputs(report, work, args.compare, args.fail_on_fallback)
 
@@ -1066,7 +1156,10 @@ def _run_analyze(args: argparse.Namespace) -> int:
     )
     runtime_path = Path(args.runtime) if args.runtime else (work / "runtime.json" if work else None)
     log_path = Path(args.log) if args.log else (work / "server.log" if work else None)
-    cfg_path = Path(args.config) if args.config else (work / "config.json" if work else None)
+    cfg_path = Path(args.config) if args.config else None
+    if cfg_path is None and work is not None:
+        saved = work / "model_config.json"
+        cfg_path = saved if saved.is_file() else work / "config.json"
 
     report = analyze_artifacts(
         events_lines=(

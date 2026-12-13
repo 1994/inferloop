@@ -352,17 +352,9 @@ impl Storage {
 
 impl PromptBurst {
     /// Capture one graph over `programs`, each a resident slot's program.
-    /// # Safety
-    /// The programs' slot storage must outlive this graph, and it may replay only while no
-    /// other stream touches the slots of its active segments.
     /// # Errors
     /// Rejects geometries the multi-sequence graph does not cover, and CUDA capture failures.
-    #[expect(
-        unsafe_code,
-        reason = "Audited segment aliases: the burst retains the wide arena and metadata owner \
-                  beside the graph, and the caller keeps the slot pool alive"
-    )]
-    pub unsafe fn new(
+    pub fn new(
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,

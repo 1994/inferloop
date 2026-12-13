@@ -2,6 +2,8 @@ use super::prefill::values;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::mlp::Matrix;
 use crate::resident::NarrowElement;
+use crate::resident::moe::{ExpertBank, ExpertStorage};
+use crate::resident::recurrent_prefill::{Workspace, required_bytes};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
     device::CudaDevice,
@@ -572,5 +574,36 @@ fn serial_recurrent_checkpoints_preserve_exact_prefixes() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
+fn moe_weights_keep_ordered_chunked_recurrent_scratch() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let (graph, mut weights) = fixture_at(&device, (1, 2, 128))?;
+    weights.input_scales.insert(TensorId::ONE, 1.0);
+    let dense_bytes = required_bytes(&graph, &weights, 64)?;
+    let bank = ExpertBank {
+        projection: ExpertStorage::Q8_0 {
+            blocks: device.runtime().zeros::<u8>(34)?,
+        },
+        experts: 1,
+        rows: 1,
+        columns: 32,
+        quantized_inputs: false,
+    };
+    weights.expert_banks.insert(TensorId::new(99)?, bank);
+    let moe_bytes = required_bytes(&graph, &weights, 64)?;
+    assert_eq!(moe_bytes, dense_bytes);
+    assert!(moe_bytes > 0);
+    let ws = Workspace::new(&device, &graph, &weights, 64)?;
+    let delta = graph
+        .nodes
+        .iter()
+        .find(|node| matches!(node.op, TensorOp::Delta { .. }))
+        .expect("fixture delta node");
+    assert!(ws.lowering(delta, &weights)?.is_some());
     Ok(())
 }

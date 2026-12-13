@@ -8,7 +8,7 @@
     unsafe_code,
     reason = "Stream-ordered allocation and pinned uploads whose memory the submission retains until the device has passed it"
 )]
-use super::launch::KernelLaunch;
+use super::launch::{KernelLaunch, LaunchSpec};
 use super::transfer::status;
 use super::{Allocation, Device};
 use crate::tile::backend_error;
@@ -81,6 +81,14 @@ impl Operation<'_> {
     pub fn launch(&self, launch: KernelLaunch) -> Result<()> {
         self.retain(launch.owner())?;
         launch.enqueue_on(self.stream())
+    }
+
+    /// Enqueue `spec`, keeping its module loaded until the device has run it.
+    /// # Errors
+    /// Rejects a launch made for another stream, or returns the driver's refusal.
+    pub fn launch_spec(&self, spec: LaunchSpec) -> Result<()> {
+        self.retain(spec.owner())?;
+        spec.enqueue_on_stream(self.stream())
     }
 
     /// Copy the first `len` values of pinned `source` into `destination`, which stays alive until

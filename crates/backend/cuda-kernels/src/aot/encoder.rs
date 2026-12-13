@@ -2,12 +2,8 @@
 //!
 //! Each launcher validates all buffer extents against the kernel's indexing before enqueueing on
 //! the device's stream, and dispatches the hardware-selected variant for every operator family.
-#![expect(
-    unsafe_code,
-    reason = "Launches loaded encoder PTX kernels over buffers whose extents are checked here"
-)]
 use super::fatbin::{LoadedFatbin, MIN_SM80, embedded};
-use super::runtime::{Argument, Function, KernelLaunch};
+use super::runtime::{Argument, Function, LaunchSpec};
 use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::encoder::{
     Conv2dGeometry, ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers, EncoderAttentionSpec,
@@ -17,7 +13,6 @@ use crate::contract::encoder::{
 use infer_core::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -222,12 +217,8 @@ impl FatbinEncoder {
             .0
             .get(name)
             .ok_or_else(|| Error::invariant("encoder entry missing from PTX module"))?;
-        // SAFETY: callers validate all operand buffer extents against the entry's parameters,
-        // and the device stream and owning allocations outlive the asynchronous launch.
-        let launch = unsafe {
-            KernelLaunch::new(Arc::clone(function), stream, grid_dim, threads, arguments)
-        };
-        launch.enqueue_on(stream as *mut c_void)
+        LaunchSpec::grid_1d(Arc::clone(function), grid_dim, threads, arguments)
+            .enqueue_on_stream_id(stream)
     }
 }
 

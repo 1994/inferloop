@@ -12,7 +12,7 @@ use super::tests::gated_norm_discovery;
 use super::{
     ActivationArena, ProgramWeights,
     arena::SlotMemory,
-    buffers::{RowMajor, buffer, region},
+    buffers::{RowMajor, buffer},
     program::FusionWeights,
 };
 use crate::constants::CB_DECODE_SLOTS;
@@ -141,19 +141,34 @@ fn split_plan(widths: &[usize], part: usize, elements: usize) -> Result<SplitPla
 
 impl Capture<'_> {
     /// An activation or weight constant as a kernel operand: a lane's row sits inside its batched
-    /// slot.
-    pub(super) fn input_buffer(&self, id: TensorId) -> Result<Buffer<'static, f32>> {
-        if let Some(value) = self.weights.constants.get(&id) {
-            return Ok(region(value.buffer().address(), value.len()));
+    /// slot. Split out from `&self` so callers borrowing `&mut self.attention` can resolve inputs.
+    pub(super) fn resolve_input<'a>(
+        weights: &'a ProgramWeights,
+        arena: &'a ActivationArena,
+        mode: CaptureMode,
+        id: TensorId,
+    ) -> Result<Buffer<'a, f32>> {
+        if let Some(value) = weights.constants.get(&id) {
+            return Ok(value.buffer());
         }
-        let slot = self.arena.activation(id).map_err(error)?;
-        let base = slot.address();
-        let CaptureMode::Row(lane) = self.mode else {
-            return Ok(region(base, slot.len()));
+        let slot = arena.activation(id).map_err(error)?;
+        let CaptureMode::Row(lane) = mode else {
+            return Ok(slot);
         };
-        let row = slot.len() / self.arena.lanes();
-        let offset = u64::try_from(lane * row * size_of::<f32>()).map_err(error)?;
-        Ok(region(base + offset, row))
+        let row = slot.len() / arena.lanes();
+        let start = lane
+            .checked_mul(row)
+            .ok_or_else(|| error("activation row offset overflow"))?;
+        let end = start
+            .checked_add(row)
+            .ok_or_else(|| error("activation row end overflow"))?;
+        slot.slice(start..end).map_err(error)
+    }
+
+    /// An activation or weight constant as a kernel operand: a lane's row sits inside its batched
+    /// slot.
+    pub(super) fn input_buffer(&self, id: TensorId) -> Result<Buffer<'_, f32>> {
+        Self::resolve_input(self.weights, self.arena, self.mode, id)
     }
 
     pub fn record(&mut self, node: &TensorNode) -> Result<()> {
