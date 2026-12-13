@@ -153,6 +153,7 @@ ptxas info    : Used 128 registers, 128 bytes lmem, 49152 bytes smem
                 "#!/usr/bin/env python3\n"
                 "import sys\n"
                 "assert '-O3' in sys.argv and '--fmad=false' in sys.argv\n"
+                "assert any('kernel-api/include' in a for a in sys.argv)\n"
                 "sys.stderr.write(\"ptxas info : Compiling entry function 'k' for 'sm_90'\\n\")\n"
                 "sys.stderr.write('ptxas info : Used 32 registers, 0 bytes smem\\n')\n"
             )

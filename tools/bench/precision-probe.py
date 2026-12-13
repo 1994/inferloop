@@ -506,9 +506,19 @@ def parse_ptxas_output(text: str) -> list[dict]:
     return kernels
 
 
+def _resolve_nvcc_bin(requested: str) -> str:
+    if requested != "nvcc" or shutil.which(requested) is not None:
+        return requested
+    for candidate in (Path("/opt/cuda/bin/nvcc"), Path("/usr/local/cuda/bin/nvcc")):
+        if candidate.is_file():
+            return str(candidate)
+    return requested
+
+
 def _run_ptxas(args: argparse.Namespace) -> int:
     all_kernels: list[dict] = []
     extra_flags = [*shlex.split(args.nvcc_flags), *args.nvcc_extra]
+    nvcc_bin = _resolve_nvcc_bin(args.nvcc)
     sources = list(args.sources)
     if not sources:
         kernels_root = REPO_ROOT / "crates/backend/cuda-kernels/kernels"
@@ -517,9 +527,14 @@ def _run_ptxas(args: argparse.Namespace) -> int:
             for p in kernels_root.glob("*/*.cu")
             if p.parent.name != "image-preprocess-portable"
         )
+    shared_inc = REPO_ROOT / "crates/backend/kernel-api/include"
     flashinfer_inc = REPO_ROOT / "crates/backend/cuda-kernels/third_party/flashinfer/include"
     for source in sources:
         src_flags = list(extra_flags)
+        if "-O3" not in src_flags:
+            src_flags.append("-O3")
+        if shared_inc.is_dir() and str(shared_inc) not in src_flags:
+            src_flags.extend(["-I", str(shared_inc)])
         if "flashinfer" in Path(source).name:
             if "-std=c++17" not in src_flags:
                 src_flags.append("-std=c++17")
@@ -528,7 +543,7 @@ def _run_ptxas(args: argparse.Namespace) -> int:
             if flashinfer_inc.is_dir() and str(flashinfer_inc) not in src_flags:
                 src_flags.extend(["-I", str(flashinfer_inc)])
         cmd = [
-            args.nvcc,
+            nvcc_bin,
             f"-arch={args.arch}",
             "--ptxas-options=-v",
             "-cubin",
