@@ -882,3 +882,18 @@ fn base_pool_fits_rejects_arenas_exceeding_device_arena_budget() -> Result<()> {
     assert!(base_pool_fits(&quote_of(8, narrow), u64::MAX, tight_limit));
     Ok(())
 }
+
+#[test]
+fn pooled_graph_headroom_scales_with_draft_homes_and_stays_capped() -> Result<()> {
+    let profile = fixture_profile();
+    let no_draft = pooled_graph_headroom_bytes(&profile, 200, 16, 3, false)?;
+    let with_draft = pooled_graph_headroom_bytes(&profile, 200, 64, 5, true)?;
+    assert!(with_draft > no_draft);
+    assert!(no_draft > profile.graph_headroom_bytes());
+    let capped = pooled_graph_headroom_bytes(&profile, 100_000, 1024, 16, true)?;
+    assert_eq!(
+        capped,
+        profile.graph_headroom_bytes() + POOLED_GRAPH_OVERHEAD_CAP
+    );
+    Ok(())
+}

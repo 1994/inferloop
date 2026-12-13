@@ -142,28 +142,40 @@ fn lazy_pool_retries_after_a_live_private_reservation_is_released() -> Result<()
 #[test]
 fn unquoted_capture_storage_cannot_expand_the_serving_envelope() {
     // A quote nearly fills the envelope; capture materializes another 20 bytes.
-    let funding = pool_retry_budget(100, 99, 119, 8);
+    let funding = pool_retry_budget(100, 100, 99, 119, 8);
     assert_eq!(funding, 80);
     assert!(funding + 20 <= 100);
     // Even exact tensor quotes leave one physical allocation quantum of headroom.
-    assert_eq!(pool_retry_budget(100, 100, 100, 8), 92);
-    assert_eq!(pool_retry_budget(8, 8, 100, 8), 0);
-    assert_eq!(pool_retry_budget(100, 100, 100, 0), 99);
+    assert_eq!(pool_retry_budget(100, 100, 100, 100, 8), 92);
+    assert_eq!(pool_retry_budget(100, 8, 8, 100, 8), 0);
+    assert_eq!(pool_retry_budget(100, 100, 100, 100, 0), 99);
 }
 
 #[test]
 fn retry_quote_accounts_for_storage_retained_by_previous_captures() {
     let envelope = 100;
-    let first = pool_retry_budget(envelope, 99, 119, 8);
+    let first = pool_retry_budget(envelope, envelope, 99, 119, 8);
     assert_eq!(first, 80);
     // The next tensor capture uses 90 bytes but the first left 20 resident:
     // measuring only the second capture would incorrectly publish 110 bytes.
     let total_after_second = 20 + 90;
     assert!(total_after_second > envelope);
-    let next = pool_retry_budget(first, 79, total_after_second, 8);
-    assert_eq!(next, 49);
-    // Both retained increments fit alongside the smaller final capture.
-    assert!(next + 20 + 10 <= envelope);
+    let next = pool_retry_budget(envelope, first, 79, total_after_second, 8);
+    assert_eq!(next, 69);
+    // Retrying converges from `envelope` without double-subtracting the 20B sticky slab.
+    assert!(next + 31 <= envelope);
+}
+
+#[test]
+fn retry_budget_does_not_double_subtract_unquoted_overhead_across_attempts() {
+    // Realistic H200 scenario: 130 GiB envelope, first attempt quoted 127 GiB and driver
+    // materialized 22 GiB of unquoted graph/pool slabs -> allocated 149 GiB; second attempt
+    // funded 108 GiB and still overshot by 1 GiB -> must land at ~107 GiB (not 86 GiB).
+    let envelope = 130_000;
+    let attempt1_next = pool_retry_budget(envelope, envelope, 127_000, 149_000, 512);
+    assert_eq!(attempt1_next, 108_000);
+    let attempt2_next = pool_retry_budget(envelope, attempt1_next, 108_000, 130_500, 512);
+    assert_eq!(attempt2_next, 107_488);
 }
 
 fn media_position_task(

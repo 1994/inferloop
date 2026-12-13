@@ -1,5 +1,82 @@
-use super::super::cuda::may_be_device_shortage;
+use super::super::cuda::{AutoProfileState, may_be_device_shortage, next_conservative_selection};
+use super::super::{
+    BackendChoice, CudaAttentionProfile, PoolCapture, Selection, SpeculativeTokens,
+};
 use infer_core::{Error, ErrorCode, Fault};
+use infer_ir::DeviceTimingMode;
+use infer_model_input::MediaLimits;
+
+fn sample_cuda_selection() -> Selection {
+    Selection {
+        kind: BackendChoice::Cuda,
+        device: 0,
+        num_gpu_blocks_override: None,
+        block_size: None,
+        max_num_batched_tokens: None,
+        max_model_len: None,
+        max_output_tokens: None,
+        max_num_seqs: None,
+        served_model_name: None,
+        upload_staging_mib: None,
+        num_speculative_tokens: None,
+        draft_model: None,
+        attention_profile: None,
+        kv_cache_dtype: None,
+        gpu_memory_utilization: 0.9,
+        autotune: true,
+        device_timing: DeviceTimingMode::Off,
+        device_timing_sample_every: None,
+        media_limits: MediaLimits::default(),
+        pool_capture: PoolCapture::AtLoad,
+        tuned_pool_width: None,
+    }
+}
+
+#[test]
+fn staged_retry_drops_mtp_before_downgrading_bf16_attention() -> infer_core::Result<()> {
+    let selection = sample_cuda_selection();
+    let step1 = next_conservative_selection(
+        &selection,
+        AutoProfileState {
+            mtp_active: true,
+            bf16_attention: true,
+        },
+    );
+    let (without_mtp, _) =
+        step1.ok_or_else(|| Error::invalid("expected first fallback to drop MTP"))?;
+    assert_eq!(
+        without_mtp.num_speculative_tokens,
+        Some(SpeculativeTokens::Depth(0))
+    );
+    assert_eq!(
+        without_mtp.attention_profile,
+        Some(CudaAttentionProfile::Bf16)
+    );
+
+    // If a non-MTP or post-MTP Bf16 attempt still fails on capacity, only then fall back to canonical.
+    let selection_no_auto_bf16 = Selection {
+        num_speculative_tokens: Some(SpeculativeTokens::Depth(0)),
+        ..selection
+    };
+    let step2 = next_conservative_selection(
+        &selection_no_auto_bf16,
+        AutoProfileState {
+            mtp_active: false,
+            bf16_attention: true,
+        },
+    );
+    let (canonical, _) =
+        step2.ok_or_else(|| Error::invalid("expected second fallback to canonical"))?;
+    assert_eq!(
+        canonical.num_speculative_tokens,
+        Some(SpeculativeTokens::Depth(0))
+    );
+    assert_eq!(
+        canonical.attention_profile,
+        Some(CudaAttentionProfile::Canonical)
+    );
+    Ok(())
+}
 
 #[test]
 fn a_host_staging_fault_never_retries_as_a_device_shortage() {

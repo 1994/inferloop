@@ -37,7 +37,7 @@ use std::time::Instant;
 /// Bound capture/replan work while adapting tensor quotes to observed driver storage.
 /// Spacing of automatic pool widths; at most this many lanes minus one go unused.
 const POOL_WIDTH_STEP: usize = 4;
-const POOL_CAPTURE_ATTEMPTS: usize = 3;
+const POOL_CAPTURE_ATTEMPTS: usize = 5;
 /// Prompts one step needs before any multi-sequence graph is worth its padded rows.
 const MIN_BURST_PROMPTS: usize = 2;
 /// A rung replays every row: at most this many segments per prompt still beats the worker.
@@ -573,8 +573,10 @@ impl CudaExecutor {
                 return;
             };
             funding = next_funding;
-            tracing::warn!(target: "infer::executor", attempt, allocated_bytes,
-                envelope_bytes = envelope, next_quote_budget = funding,
+            tracing::warn!(target: "infer::executor", attempt, width = plan.quote.width,
+                kv_tokens = plan.quote.kv_tokens, quoted_bytes,
+                unquoted_bytes = allocated_bytes.saturating_sub(quoted_bytes),
+                allocated_bytes, envelope_bytes = envelope, next_quote_budget = funding,
                 "pooled CUDA capture exceeded budget; replanning before publication");
         }
         self.slots_disabled = true;
@@ -636,8 +638,14 @@ impl CudaExecutor {
             );
             return None;
         };
-        let next = pool_retry_budget(funding, quoted_bytes, allocated_bytes, self.kv_block_bytes)
-            .min(self.physical_available().unwrap_or(0));
+        let next = pool_retry_budget(
+            envelope,
+            funding,
+            quoted_bytes,
+            allocated_bytes,
+            self.kv_block_bytes,
+        )
+        .min(self.physical_available().unwrap_or(0));
         profiling::capture_outcome(
             attempt,
             "rejected",
@@ -2671,7 +2679,23 @@ pub(super) fn pooled_envelope(physical: u64, budget: u64, active: u64, scratch: 
 }
 
 /// Cover observed unquoted storage and one physical KV allocation quantum.
-/// Saturation terminates retries when the envelope cannot fund any complete pool.
-pub(super) fn pool_retry_budget(funding: u64, quoted: u64, allocated: u64, kv_block: u64) -> u64 {
-    funding.saturating_sub(allocated.saturating_sub(quoted).max(kv_block).max(1))
+///
+/// `allocated` is always measured against the frozen pre-pool baseline, so
+/// `unquoted = allocated - quoted` already includes all unquoted graph/driver storage.
+/// Subtracting `unquoted` from `envelope` (rather than from `funding`) prevents
+/// double-subtracting that overhead across retries, while requiring at least one
+/// overshoot/quantum reduction from `funding` guarantees monotonic termination.
+pub(super) fn pool_retry_budget(
+    envelope: u64,
+    funding: u64,
+    quoted: u64,
+    allocated: u64,
+    kv_block: u64,
+) -> u64 {
+    let unquoted = allocated.saturating_sub(quoted);
+    let overshoot = allocated.saturating_sub(envelope);
+    let quantum = kv_block.max(1);
+    let by_envelope = envelope.saturating_sub(unquoted);
+    let by_progress = funding.saturating_sub(overshoot.max(quantum));
+    by_envelope.min(by_progress)
 }

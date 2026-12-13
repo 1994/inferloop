@@ -3,6 +3,7 @@ use super::LoadedModel;
 use crate::constants::ATTENTION_SPLIT_MAX_PARTS;
 use crate::constants::F32_BYTES;
 use crate::constants::KV_BLOCK_TOKENS;
+use crate::constants::MIB;
 use crate::constants::MTP_FUSION_ROWS;
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::constants::PREFILL_LANES;
@@ -54,6 +55,17 @@ const POOLED_CONTROL_WORDS: usize = 16;
 const GREEDY_PARTIAL_ARRAYS: u64 = 3;
 /// Token/validity pairs in both the greedy reducer and the readout owner.
 const GREEDY_TOKEN_WORDS: u64 = 4;
+/// Fixed CUDA driver instantiation overhead reserved per captured pooled graph.
+const GRAPH_FIXED_BYTES: u64 = 2 * MIB as u64;
+/// Per-IR-node CUDA graph node instantiation overhead reserved for pooled target graphs.
+const KIB_BYTES: u64 = 1024;
+const BYTES_PER_GRAPH_NODE: u64 = 32 * KIB_BYTES;
+/// Per-slot draft home graph + driver instantiation slack when an MTP head is bound.
+const DRAFT_HOME_GRAPH_BYTES: u64 = 8 * MIB as u64;
+/// Upper cap on extra pooled CUDA graph headroom beyond base `DeviceProfile::graph_headroom_bytes`.
+pub(super) const POOLED_GRAPH_OVERHEAD_CAP: u64 = 2 * 1024 * MIB as u64;
+/// Fixed graphs per pooled component beyond narrow rungs (decode/verify pool + prompt worker).
+const BASE_POOLED_GRAPHS: u64 = 2;
 
 /// Exact storage price for one immutable program geometry.
 #[derive(Clone, Copy, Default)]
@@ -258,7 +270,10 @@ impl LoadedModel {
             profile,
         )?;
         let target_pool_bytes = target_pool.total()?;
-        let target_homes_bytes = mul(self.target_home_bytes(hidden, profile)?, width as u64)?;
+        let target_homes_bytes = mul(
+            self.target_home_bytes(hidden, vocabulary, capacity, profile)?,
+            width as u64,
+        )?;
         let target_worker_bytes = worker_storage_bytes(
             &self.graph,
             &self.weights,
@@ -266,56 +281,24 @@ impl LoadedModel {
             (prompt_width, kv_tokens),
             profile,
         )?;
-        let (draft_pool_bytes, draft_homes_bytes, draft_worker_bytes) =
-            if let Some(draft) = &self.draft {
-                // The draft pages its KV from a ledger as large as the target's.
-                let pool = pool_storage(
-                    &draft.graph,
-                    &draft.weights,
-                    (width, capacity, kv_tokens),
-                    1,
-                    hidden,
-                    profile,
-                )?
-                .total()?;
-                let geometry = ProgramGeometry {
-                    verification: 0,
-                    prompts: [0, 0],
-                };
-                let home = program_price(
-                    &draft.graph,
-                    &draft.weights,
-                    hidden,
-                    vocabulary,
-                    OutputReadout::Logits,
-                    geometry,
-                    profile,
-                )?;
-                // Slot homes alias the pool's recurrent and KV state, but own their workspaces.
-                let home_fixed = home
-                    .fixed
-                    .saturating_sub(recurrent_state_bytes(&draft.graph, &draft.weights)?);
-                let homes = mul(home_fixed, width as u64)?;
-                let worker = worker_storage_bytes(
-                    &draft.graph,
-                    &draft.weights,
-                    (capacity, hidden, vocabulary),
-                    (prompt_width, kv_tokens),
-                    profile,
-                )?;
-                (pool, homes, worker)
-            } else {
-                (0, 0, 0)
-            };
-        let draft_pool_bytes = add(
-            draft_pool_bytes,
-            self.dflash_pool_bytes(width, verify, profile)?,
+        let (draft_pool_bytes, draft_homes_bytes, draft_worker_bytes) = self.draft_quote_bytes(
+            (width, capacity, kv_tokens),
+            (hidden, vocabulary, prompt_width),
+            verify,
+            profile,
         )?;
         let target_worker_bytes = add(
             target_worker_bytes,
             self.burst_quote_bytes(width, verify, prompt_width)?,
         )?;
-        let graph_headroom_bytes = profile.graph_headroom_bytes();
+        let narrow_count = narrow_widths(&self.graph, width, verify).len();
+        let graph_headroom_bytes = pooled_graph_headroom_bytes(
+            profile,
+            self.graph.nodes.len(),
+            width,
+            narrow_count,
+            self.draft.is_some(),
+        )?;
         // Captures and allocator metadata are not tensor storage.
         let total_bytes = [
             target_homes_bytes,
@@ -344,9 +327,66 @@ impl LoadedModel {
         })
     }
 
-    /// A target home is a state handle: no forward/attention/projection capture.
-    fn target_home_bytes(&self, hidden: usize, profile: &DeviceProfile) -> Result<u64> {
-        add(
+    fn draft_quote_bytes(
+        &self,
+        (width, capacity, kv_tokens): (usize, usize, usize),
+        (hidden, vocabulary, prompt_width): (usize, usize, usize),
+        verify: usize,
+        profile: &DeviceProfile,
+    ) -> Result<(u64, u64, u64)> {
+        let (pool_bytes, homes_bytes, worker_bytes) = if let Some(draft) = &self.draft {
+            // The draft pages its KV from a ledger as large as the target's.
+            let pool = pool_storage(
+                &draft.graph,
+                &draft.weights,
+                (width, capacity, kv_tokens),
+                1,
+                hidden,
+                profile,
+            )?
+            .total()?;
+            let geometry = ProgramGeometry {
+                verification: 0,
+                prompts: [0, 0],
+            };
+            let home = program_price(
+                &draft.graph,
+                &draft.weights,
+                hidden,
+                vocabulary,
+                OutputReadout::Logits,
+                geometry,
+                profile,
+            )?;
+            // Slot homes alias the pool's recurrent and KV state, but own their workspaces.
+            let home_fixed = home
+                .fixed
+                .saturating_sub(recurrent_state_bytes(&draft.graph, &draft.weights)?);
+            let homes = mul(home_fixed, width as u64)?;
+            let worker = worker_storage_bytes(
+                &draft.graph,
+                &draft.weights,
+                (capacity, hidden, vocabulary),
+                (prompt_width, kv_tokens),
+                profile,
+            )?;
+            (pool, homes, worker)
+        } else {
+            (0, 0, 0)
+        };
+        let dflash_bytes = self.dflash_pool_bytes(width, verify, profile)?;
+        Ok((add(pool_bytes, dflash_bytes)?, homes_bytes, worker_bytes))
+    }
+
+    /// A target home is a state handle: arena, external row, metadata table, readback staging, and prime state.
+    fn target_home_bytes(
+        &self,
+        hidden: usize,
+        vocabulary: usize,
+        capacity: usize,
+        profile: &DeviceProfile,
+    ) -> Result<u64> {
+        let state = add(
             ActivationArena::required_bytes(&self.graph, 1)? as u64,
             external_bytes(
                 &self.weights,
@@ -357,7 +397,11 @@ impl LoadedModel {
                 },
                 profile,
             )?,
-        )
+        )?;
+        let table = mul(capacity as u64, F32)?;
+        let readout = mul(add(hidden as u64, vocabulary as u64)?, F32)?;
+        let prime_previous = mul(hidden as u64, F32)?;
+        add(add(state, table)?, add(readout, prime_previous)?)
     }
 
     /// Multi-sequence prompt graphs cover plain text pools; see `build_burst`.
@@ -508,6 +552,30 @@ pub(super) fn minimum_kv_tokens(
         .checked_mul(KV_BLOCK_TOKENS)
         .and_then(|tokens| tokens.checked_mul(width))
         .ok_or_else(|| Error::invalid("pooled request KV overflow"))
+}
+
+/// Estimate pooled CUDA graph driver storage alongside tensor quotes so initial pool planning
+/// lands inside the serving envelope even with wide (`64`-slot) pools and MTP draft homes.
+pub(super) fn pooled_graph_headroom_bytes(
+    profile: &DeviceProfile,
+    graph_nodes: usize,
+    width: usize,
+    narrow_count: usize,
+    has_draft: bool,
+) -> Result<u64> {
+    let base = profile.graph_headroom_bytes();
+    let target_graphs = BASE_POOLED_GRAPHS.saturating_add(narrow_count as u64);
+    let per_target_graph = add(
+        GRAPH_FIXED_BYTES,
+        mul(graph_nodes as u64, BYTES_PER_GRAPH_NODE)?,
+    )?;
+    let mut extra = mul(target_graphs, per_target_graph)?;
+    if has_draft {
+        let draft_pool_graphs = BASE_POOLED_GRAPHS.saturating_add(narrow_count as u64);
+        extra = add(extra, mul(draft_pool_graphs, GRAPH_FIXED_BYTES)?)?;
+        extra = add(extra, mul(width as u64, DRAFT_HOME_GRAPH_BYTES)?)?;
+    }
+    add(base, extra.min(POOLED_GRAPH_OVERHEAD_CAP))
 }
 
 /// Check that a zero-KV pooled serving quote fits within both the VRAM envelope and the device activation arena budget.
