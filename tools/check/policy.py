@@ -440,8 +440,8 @@ def check_unsafe_budget(root: Path = ROOT, budget: dict[str, int] | None = None)
         if count > 0:
             if not in_low_level_unsafe_layer(rel):
                 raise SystemExit(
-                    f"{rel}: {count} unsafe construct(s) outside allowed low-level OS/driver/device "
-                    "FFI layers"
+                    f"{rel}: {count} unsafe construct(s) outside allowed low-level "
+                    "OS/driver/device FFI layers"
                 )
             if rel not in expected:
                 raise SystemExit(
