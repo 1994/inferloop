@@ -233,7 +233,7 @@ impl Captured {
 }
 pub(super) fn fingerprint(device: &CudaDevice, s: Shape) -> Result<String> {
     use sha2::{Digest, Sha256};
-    let [append, compute]: [String; 2] = attention_candidates::<f32>(
+    let candidates = attention_candidates::<f32>(
         device.tile(),
         &AttentionShape {
             heads: s.heads,
@@ -247,12 +247,12 @@ pub(super) fn fingerprint(device: &CudaDevice, s: Shape) -> Result<String> {
             metadata_fields: METADATA_FIELDS,
         },
         None,
-    )?
-    .try_into()
-    .map_err(|_| Error::invariant("F32 attention identity count"))?;
+    )?;
+    if candidates.is_empty() || candidates.iter().any(String::is_empty) {
+        return Err(Error::invariant("F32 attention identity count"));
+    }
     let payload = serde_json::to_vec(&(
-        append,
-        compute,
+        candidates,
         attention_mma::f32_artifact_identity(),
         &device.profile()?.architecture,
         compiler::compiler(),
