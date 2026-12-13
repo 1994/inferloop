@@ -28,7 +28,9 @@ impl StartupReadinessStatus {
 
     const fn next_step(self) -> &'static str {
         match self {
-            Self::FastPathReady => "none (all reported kernels on fast path)",
+            Self::FastPathReady => {
+                "all static fast-path bindings active (run kernel-diagnose.py to verify runtime roofline)"
+            }
             Self::Suboptimal => "run tools/bench/kernel-diagnose.py to inspect glue/fusion",
             Self::Degraded => "run tools/bench/kernel-diagnose.py to fix fallback/vendor bindings",
         }

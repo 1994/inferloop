@@ -15,6 +15,7 @@ mod logging;
 pub use logging::{flush as flush_logs, init as init_logging};
 #[cfg(native_backend)]
 mod fixtures;
+mod tty_log;
 #[cfg(native_backend)]
 pub use fixtures::example;
 #[cfg(native_backend)]
