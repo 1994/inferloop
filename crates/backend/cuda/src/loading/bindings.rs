@@ -21,9 +21,7 @@ use crate::{
     resident::{FusionWeights, ProgramWeights, PromptScratchRegistry},
 };
 use infer_core::{Error, Fault, OpId, Result, TensorId, enter_step};
-use infer_ir::{
-    DataflowGraph, DeviceTimingMode, KvCacheEncoding, TensorOp, TensorSpec, TensorStorage,
-};
+use infer_ir::{DataflowGraph, KvCacheEncoding, TensorOp, TensorSpec, TensorStorage};
 use infer_model_input::mrope::axes as mrope_axes;
 use infer_models::{DeviceWeight, QuantizedPackage, TensorDtype, WeightSource};
 use std::collections::{BTreeMap, BTreeSet};

@@ -1,7 +1,7 @@
 //! `DFlash2` block drafting beside the target's pooled verification.
 //!
 //! The draft reads the target through one fused feature per committed token (the target graph's
-//! `features` result). Every feature is turned into draft K/V once, in [`Engine::ingest_prompt`] or
+//! `features` result). Every feature is turned into draft K/V once, in [`Engine::ingest_prompt_slice`] or
 //! [`Engine::ingest_verified`], and lands in its sequence's sliding-window ring; a proposal then
 //! runs the five draft layers over one block `[anchor, mask * (block - 1)]` per pooled slot, picks
 //! the top candidates of every masked row from the target's head and walks the selector lattice.
@@ -589,22 +589,6 @@ impl Engine {
     #[must_use]
     pub const fn ring_capacity(&self) -> usize {
         self.rings.ring
-    }
-
-    /// Ingest `rows` prompt features starting at `position` into one ring.
-    /// # Errors
-    /// Rejects a short feature tensor or ring and reports CUDA failures.
-    #[cfg(test)]
-    pub async fn ingest_prompt(
-        &mut self,
-        device: &CudaDevice,
-        features: &Allocation<f32>,
-        rows: usize,
-        cursor: &mut Cursor,
-        position: usize,
-    ) -> Result<()> {
-        self.ingest_prompt_slice(device, features, (0, rows), cursor, position)
-            .await
     }
 
     /// Ingest `[skip..rows)` of a prompt chunk starting at `position + skip` while advancing
