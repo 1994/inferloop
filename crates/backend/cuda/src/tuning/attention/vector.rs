@@ -143,7 +143,7 @@ fn resolve(
                 .lock()
                 .map_err(|_| Error::invariant("vector shared KV memo poisoned"))?
                 .insert(key, entry.clone());
-            tracing::info!(target:"infer::tuning",?shape,?entry.selected,source="table-cache","vector shared KV selected");
+            tracing::debug!(target:"infer::tuning",?shape,?entry.selected,source="table-cache","vector shared KV selected");
             return Ok(entry.selected);
         }
     }
@@ -154,7 +154,7 @@ fn resolve(
         return Ok(Choice::SharedKv);
     };
     let cached = key.driver_build.is_some() && search::put(path.as_deref(), FAMILY, &key, &entry);
-    tracing::info!(target:"infer::tuning",?shape,?entry.selected,cached,
+    tracing::debug!(target:"infer::tuning",?shape,?entry.selected,cached,
         verified_elements=entry.verified_elements,history_verified_elements=entry.history_verified_elements,
         max_f64_error=entry.max_f64_error,"vector shared KV hardware choice");
     let choice = entry.selected;

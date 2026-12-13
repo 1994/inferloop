@@ -85,7 +85,7 @@ impl DeviceGreedy {
         let graph = device
             .tile()
             .capture(|scope| selector.record(scope, logits))?;
-        tracing::info!(target:"infer::capture", device_greedy=true, rows=1, vocabulary, tile, "draft GPU token readout captured");
+        tracing::debug!(target:"infer::capture", device_greedy=true, rows=1, vocabulary, tile, "draft GPU token readout captured");
         Ok(Some(Self { graph, selector }))
     }
 }

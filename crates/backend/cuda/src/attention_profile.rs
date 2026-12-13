@@ -28,7 +28,7 @@ pub fn precise_prefix_positions() -> usize {
         let value = var("INFER_CUDA_ATTENTION_PRECISE_PREFIX").ok();
         let positions = precise_prefix_from(value.as_deref());
         if value.is_some() {
-            tracing::info!(target: "infer::load", positions, "CUDA precise attention prefix");
+            tracing::debug!(target: "infer::load", positions, "CUDA precise attention prefix");
         }
         positions
     })

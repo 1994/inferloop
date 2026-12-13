@@ -12,9 +12,13 @@ mod json;
 pub use json::write_json;
 pub use json::{print, read_json};
 mod logging;
+#[cfg(any(all(test, unix), cuda_backend))]
+pub use logging::is_interactive_tty;
 pub use logging::{flush as flush_logs, init as init_logging};
 #[cfg(native_backend)]
 mod fixtures;
+mod tty_card;
+mod tty_log;
 #[cfg(native_backend)]
 pub use fixtures::example;
 #[cfg(native_backend)]

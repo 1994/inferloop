@@ -129,7 +129,7 @@ fn resolve(
                 .lock()
                 .map_err(|_| Error::invariant("exact attention memo poisoned"))?
                 .insert(key, entry.clone());
-            tracing::info!(target:"infer::tuning",?shape,?entry.selected,source="table-cache","exact attention selected");
+            tracing::debug!(target:"infer::tuning",?shape,?entry.selected,source="table-cache","exact attention selected");
             return Ok(entry.selected);
         }
     }
@@ -141,7 +141,7 @@ fn resolve(
         return Ok(Choice::Simt);
     };
     let cached = key.driver_build.is_some() && search::put(path.as_deref(), FAMILY, &key, &entry);
-    tracing::info!(target:"infer::tuning",?shape,?entry.selected,cached,
+    tracing::debug!(target:"infer::tuning",?shape,?entry.selected,cached,
         verified_elements=entry.verified_elements,max_f64_error=entry.max_f64_error,"exact attention hardware choice");
     let choice = entry.selected;
     memo()

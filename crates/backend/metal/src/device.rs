@@ -112,6 +112,8 @@ pub enum Pipeline {
     Attention(KvElement),
     /// Grouped-query vectorized decode attention over a KV pool of this precision.
     AttentionGqa(KvElement),
+    /// Wide grouped-query vectorized decode attention (`128 < head_dim <= 256`).
+    AttentionGqaWide(KvElement),
     /// Blocked prompt attention over a KV pool of this precision, compiled per head width
     /// (one of [`ATTENTION_BLOCK_DIMS`]); it shares the output of the node's [`Self::Attention`].
     AttentionBlock(KvElement, u32),
@@ -212,6 +214,7 @@ impl Pipeline {
                     Self::KvAppend(element),
                     Self::Attention(element),
                     Self::AttentionGqa(element),
+                    Self::AttentionGqaWide(element),
                 ]
             }))
             .chain(KvElement::ALL.into_iter().flat_map(|element| {
@@ -275,6 +278,7 @@ impl Pipeline {
             | Self::PleGate
             | Self::Attention(_)
             | Self::AttentionGqa(_)
+            | Self::AttentionGqaWide(_)
             | Self::BidirectionalAttention
             | Self::DepthMix
             | Self::HeadClip => (Repeat::Row, Item::Threadgroup),
@@ -359,6 +363,9 @@ impl Pipeline {
             }
             Self::AttentionGqa(element) => {
                 return Cow::Owned(format!("attention_gqa_{}", element.label()));
+            }
+            Self::AttentionGqaWide(element) => {
+                return Cow::Owned(format!("attention_gqa_wide_{}", element.label()));
             }
             Self::AttentionBlock(element, dim) => {
                 return Cow::Owned(format!("attention_block_{}_{dim}", element.label()));

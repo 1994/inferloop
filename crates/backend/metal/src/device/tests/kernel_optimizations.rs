@@ -16,7 +16,7 @@ use infer_kernel_api::abi::{
 };
 use infer_reference_ops::reference_operation;
 use infer_state::physical::PhysicalTensor;
-use metal::{Buffer, MTLResourceUsage};
+use metal::{Buffer, MTLCommandBufferStatus, MTLResourceUsage};
 use objc::rc::autoreleasepool;
 
 fn word(n: usize) -> Result<u32> {
@@ -99,6 +99,7 @@ fn run_gqa_case(
     case: &AttentionCase,
     inputs: &AttentionInputs,
     element: KvElement,
+    thread_cap: Option<u64>,
 ) -> Result<Vec<f32>> {
     let (query_heads, kv_heads, head_dim) = case.heads;
     let GqaPoolBuffers {
@@ -120,9 +121,21 @@ fn run_gqa_case(
         sinks: u32::from(case.sinks),
         encodings: 0,
     };
-    let AttentionRoute::GqaVector { groups, threads } = AttentionRoute::select(&args)? else {
-        return Err(Error::invariant("expected AttentionRoute::GqaVector"));
+    let (pipeline, groups, threads) = match AttentionRoute::select(&args)? {
+        AttentionRoute::GqaVector { groups, threads } => {
+            (Pipeline::AttentionGqa(element), groups, threads)
+        }
+        AttentionRoute::GqaVectorWide { groups, threads } => {
+            (Pipeline::AttentionGqaWide(element), groups, threads)
+        }
+        AttentionRoute::PerRow { .. } => {
+            return Err(Error::invariant("expected vectorized GQA route"));
+        }
     };
+    let max_threads = gpu
+        .max_threads(pipeline)
+        .min(thread_cap.unwrap_or(u64::MAX));
+    let threads = AttentionRoute::clamp_threads(threads, max_threads)?;
     let (q, unused) = (gpu.upload(&inputs.query)?, gpu.zeros(1)?);
     let u = gpu.upload(&inputs.sinks)?;
     let (state, page_table) = (
@@ -144,7 +157,7 @@ fn run_gqa_case(
         },
     };
     let mut launches = vec![Dispatch::grouped(
-        Pipeline::AttentionGqa(element),
+        pipeline,
         &args.words(),
         groups as usize,
         threads,
@@ -170,6 +183,9 @@ fn run_gqa_case(
     encoder.end_encoding();
     command.commit();
     command.wait_until_completed();
+    if command.status() != MTLCommandBufferStatus::Completed {
+        return Err(Error::invariant("Metal GQA command buffer failed"));
+    }
     MetalDevice::read_idle(&output, inputs.query.len())
 }
 
@@ -180,7 +196,7 @@ fn gqa_attention_matches_reference_across_f32_f16_windows_and_sinks() -> Result<
     }
     autoreleasepool(|| {
         let gpu = MetalDevice::open()?;
-        for heads in [(16, 2, 64), (12, 2, 64), (6, 2, 128)] {
+        for heads in [(16, 2, 64), (12, 2, 64), (6, 2, 128), (8, 2, 256)] {
             for runs in [vec![(1, 35)], vec![(1, 23), (1, 5)]] {
                 for (element, tol) in [(KvElement::F32, 1e-4), (KvElement::F16, 5e-3)] {
                     for (window, sinks) in [(None, false), (Some(8), true)] {
@@ -198,9 +214,13 @@ fn gqa_attention_matches_reference_across_f32_f16_windows_and_sinks() -> Result<
                                 .iter_mut()
                                 .for_each(|x| *x = f16::from_f32(*x).to_f32());
                         }
-                        let actual = run_gqa_case(&gpu, &case, &inputs, element)?;
+                        let actual = run_gqa_case(&gpu, &case, &inputs, element, None)?;
                         let expected = reference_attention(&case, &inputs)?;
                         check_tolerance("attention_gqa", &actual, &expected, tol);
+                        if heads.2 > 128 {
+                            let reduced = run_gqa_case(&gpu, &case, &inputs, element, Some(256))?;
+                            check_tolerance("attention_gqa_reduced", &reduced, &expected, tol);
+                        }
                     }
                 }
             }

@@ -59,7 +59,7 @@ impl TokenReadout {
         if !recorded {
             return Ok(None);
         }
-        tracing::info!(
+        tracing::debug!(
             target: "infer::capture",
             device_token_readout = true,
             exact_lm_head_int8 = true,
@@ -127,7 +127,7 @@ impl TokenReadout {
             }
             Ok(())
         })?;
-        tracing::info!(target: "infer::capture", device_token_readout=true,
+        tracing::debug!(target: "infer::capture", device_token_readout=true,
             rows, vocabulary, tile, "GPU token readout captured");
         Ok(Some(Self {
             graph,

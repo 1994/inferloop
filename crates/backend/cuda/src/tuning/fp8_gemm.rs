@@ -373,7 +373,7 @@ fn permits(session: &ResidentTuningSession, shape: [usize; GEMM_RANK]) -> bool {
     if session.permits_search() {
         true
     } else {
-        tracing::info!(target:"infer::tuning", ?shape, "FP8 model tuning budget exhausted: unmeasured choice stays native");
+        tracing::warn!(target:"infer::tuning", ?shape, "FP8 model tuning budget exhausted: unmeasured choice stays native");
         false
     }
 }
@@ -642,7 +642,7 @@ pub(super) fn verify(
             &device.runtime().read(&candidate.output)?,
             &device.runtime().read(&base.output)?,
         ) {
-            tracing::info!(target:"infer::tuning", ?shape, ?choice, fixture, %error, "FP8 candidate rejected by the relative-L2 gate");
+            tracing::debug!(target:"infer::tuning", ?shape, ?choice, fixture, %error, "FP8 candidate rejected by the relative-L2 gate");
             return Ok(Some(false));
         }
     }
@@ -752,7 +752,7 @@ pub(super) fn cached_gate(
         }
     };
     remember(weight, key, choice, accepted)?;
-    tracing::info!(target:"infer::tuning", ?shape, ?choice, accepted,
+    tracing::debug!(target:"infer::tuning", ?shape, ?choice, accepted,
         elapsed_ms=started.elapsed().as_millis(), "FP8 cached choice weight proof");
     Ok(if accepted { choice } else { baseline })
 }
@@ -983,7 +983,7 @@ fn resolve(
             return Err(Error::invalid("FP8 invalid persistent evidence"));
         }
         let selected = entry.evidence.selected;
-        tracing::info!(target:"infer::tuning",?key,?selected,source="table-cache","FP8 GEMM choice");
+        tracing::debug!(target:"infer::tuning",?key,?selected,source="table-cache","FP8 GEMM choice");
         selected
     } else {
         if !autotune {
@@ -999,7 +999,7 @@ fn resolve(
         };
         let cached = key.persistent() && search::store(path.as_deref(), FAMILY, &entry);
         let evidence = &entry.evidence;
-        tracing::info!(target:"infer::tuning",?key,selected=?evidence.selected,cached,
+        tracing::debug!(target:"infer::tuning",?key,selected=?evidence.selected,cached,
             cold_speedup=evidence.confirmation.cold.speedup,warm_speedup=evidence.confirmation.warm.speedup,
             source="measured","FP8 quantization-inclusive paired A/B GEMM choice");
         tracing::debug!(target:"infer::tuning",evidence=%serde_json::to_string(&entry).map_err(device_error)?,"FP8 GEMM tuning evidence");
@@ -1046,7 +1046,7 @@ pub(crate) fn prefill_choice(
     };
     let configs = support.prepare_candidates(gemm).map_err(device_error)?;
     let choice = configs.first().copied().map(Choice::Lt);
-    tracing::info!(target: "infer::tuning", ?shape, ?choice, "FP8 prefill cuBLASLt default");
+    tracing::debug!(target: "infer::tuning", ?shape, ?choice, "FP8 prefill cuBLASLt default");
     Ok(choice)
 }
 

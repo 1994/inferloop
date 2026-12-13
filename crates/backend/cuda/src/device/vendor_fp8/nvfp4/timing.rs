@@ -34,7 +34,7 @@ pub(super) fn confirm(
     };
     let canary = measure(device, a, b, &canary, false)?;
     if canary.candidate_median_ms > canary.baseline_median_ms * CANARY_MAX_RATIO {
-        tracing::info!(target:"infer::tuning",?shape,"vendor FP4 canary rejected");
+        tracing::debug!(target:"infer::tuning",?shape,"vendor FP4 canary rejected");
         return Ok(None);
     }
     let mut trials = Vec::new();
@@ -76,7 +76,7 @@ fn one(
         clear_l2,
     };
     let times = measure(device, a, b, &options, reverse)?;
-    tracing::info!(target:"infer::tuning",?shape,clear_l2,reverse,
+    tracing::debug!(target:"infer::tuning",?shape,clear_l2,reverse,
         baseline_ms=times.baseline_median_ms,candidate_ms=times.candidate_median_ms,
         "vendor FP4 paired confirmation");
     #[cfg(test)]

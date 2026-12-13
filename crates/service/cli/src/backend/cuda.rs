@@ -398,7 +398,7 @@ fn optional_mib(bytes: u64) -> String {
 
 fn report_tuning(report: &TuningReport) {
     for decision in &report.measured {
-        tracing::info!(
+        tracing::debug!(
             target: "infer::load",
             tile = %decision.key,
             rows = decision.tiling.rows(),

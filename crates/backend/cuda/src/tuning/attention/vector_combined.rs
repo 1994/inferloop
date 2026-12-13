@@ -146,7 +146,7 @@ fn resolve(device: &CudaDevice, shape: Shape, baseline: Choice) -> Result<Choice
                 .lock()
                 .map_err(|_| Error::invariant("vector combined memo poisoned"))?
                 .insert(key, entry);
-            tracing::info!(target:"infer::tuning",?shape,?choice,source="table-cache","vector combined selected");
+            tracing::debug!(target:"infer::tuning",?shape,?choice,source="table-cache","vector combined selected");
             return Ok(choice);
         }
     }

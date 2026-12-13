@@ -14,8 +14,8 @@ use crate::device::{
 use crate::kv_element::KvElement;
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{
-    FusedRegion, FusedRegionKind, FusedRun, GroupedIntFormat, KernelDispatchEntry, OutputReadout,
-    PlanStep, Pooling, PrecisionPlan, TensorNode, TensorOp,
+    DType, FusedRegion, FusedRegionKind, FusedRun, GroupedIntFormat, KernelDispatchEntry,
+    OutputReadout, PlanStep, Pooling, PrecisionPlan, TensorLayout, TensorNode, TensorOp,
 };
 use infer_kernel_api::abi::{
     AttentionArgs, EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, ExpertLinearArgs, GreedyTokenArgs,
@@ -140,12 +140,9 @@ impl MetalBackend {
             pool_pages: self.kv.capacity(),
         };
         let caps = BackendProvider::capabilities(self);
-        let (plan, report) = infer_compiler::plan_graph(
-            Some(&self.model),
-            &self.graph,
-            &PrecisionPlan::f32(),
-            &caps,
-        )?;
+        let precision = inferred_precision(&self.weight_formats);
+        let (plan, report) =
+            infer_compiler::plan_graph(Some(&self.model), &self.graph, &precision, &caps)?;
         let mut prepared = Vec::with_capacity(self.graph.nodes.len());
         for entry in &plan.steps {
             match &entry.step {
@@ -382,7 +379,7 @@ impl MetalBackend {
                 vec![(Pipeline::Rope, a.words().into(), launch.items, 0)]
             }
             NodeArgs::Attention { append, attention } => {
-                attention_dispatch(self.kv_element, append, attention)?
+                attention_dispatch(&self.gpu, self.kv_element, append, attention)?
             }
             NodeArgs::Conv(a) => vec![(Pipeline::Conv, a.words().into(), a.channels, 0)],
             NodeArgs::Delta(a) => {
@@ -721,6 +718,7 @@ impl MetalBackend {
 
 /// Launch steps for a causal paged attention node (append, GQA/per-row decode, optional blocked prompt).
 fn attention_dispatch(
+    gpu: &MetalDevice,
     kv_element: KvElement,
     append: KvAppendArgs,
     attention: AttentionArgs,
@@ -729,10 +727,14 @@ fn attention_dispatch(
         AttentionRoute::GqaVector { groups, threads } => {
             (Pipeline::AttentionGqa(kv_element), groups, threads)
         }
+        AttentionRoute::GqaVectorWide { groups, threads } => {
+            (Pipeline::AttentionGqaWide(kv_element), groups, threads)
+        }
         AttentionRoute::PerRow { groups, threads } => {
             (Pipeline::Attention(kv_element), groups, threads)
         }
     };
+    let attn_threads = AttentionRoute::clamp_threads(attn_threads, gpu.max_threads(attn_pipeline))?;
     let mut steps = vec![
         (
             Pipeline::KvAppend(kv_element),
@@ -855,9 +857,35 @@ fn expert(args: ExpertLinearArgs) -> Result<(Pipeline, Vec<u32>, u32, u64)> {
     ))
 }
 
+fn inferred_precision(weight_formats: &BTreeMap<TensorId, StorageEncoding>) -> PrecisionPlan {
+    let mut bf16 = 0usize;
+    let mut f16 = 0usize;
+    for encoding in weight_formats.values() {
+        match encoding {
+            StorageEncoding::Bf16 => bf16 += 1,
+            StorageEncoding::F16 => f16 += 1,
+            _ => {}
+        }
+    }
+    if bf16 > f16 {
+        PrecisionPlan::bf16()
+    } else if f16 > 0 {
+        PrecisionPlan {
+            storage: DType::F16,
+            compute: DType::F16,
+            accumulator: DType::F32,
+            scale: None,
+            layout: TensorLayout::RowMajor,
+        }
+    } else {
+        PrecisionPlan::f32()
+    }
+}
+
 fn pipeline_variant(pipeline: Pipeline) -> (String, bool, Option<&'static str>) {
     match pipeline {
         Pipeline::AttentionGqa(_) => ("attention_gqa".to_owned(), false, None),
+        Pipeline::AttentionGqaWide(_) => ("attention_gqa_wide".to_owned(), false, None),
         Pipeline::Attention(_) => (
             "attention_scalar".to_owned(),
             true,

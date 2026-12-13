@@ -187,11 +187,11 @@ impl LoadedModel {
                     | TensorOp::MoeCombine { .. }
             )
         }) {
-            tracing::info!(target:"infer::load","routed-expert roofline unavailable; concurrency uses memory bounds");
+            tracing::debug!(target:"infer::load","routed-expert roofline unavailable; concurrency uses memory bounds");
             return Ok(None);
         }
         let Some(rates) = self.device.target().tensor_rates().map(Rates) else {
-            tracing::info!(target:"infer::load",architecture=%self.profile.architecture,
+            tracing::debug!(target:"infer::load",architecture=%self.profile.architecture,
                 "compute roofline unavailable; concurrency uses memory and protocol bounds");
             return Ok(None);
         };
@@ -231,7 +231,7 @@ impl LoadedModel {
             u128::from(self.profile.memory_bandwidth_bytes_per_second()),
             self.weights.batch_width.max(1),
         )?;
-        tracing::info!(target:"infer::load",roofline_bound=?result,
+        tracing::debug!(target:"infer::load",roofline_bound=?result,
             weight_bytes=%memory_bytes,normalized_flops=%normalized_flops,clock_khz=%clock,
             target_rows=self.weights.batch_width.max(1),"default concurrency compute/bandwidth bound");
         Ok(result)

@@ -202,7 +202,7 @@ fn resolve(
     };
     let cached = key.driver_build.is_some() && search::store(path.as_deref(), FAMILY, &entry);
     let evidence = &entry.evidence;
-    tracing::info!(target:"infer::tuning", ?key, tile=evidence.selected, cached,
+    tracing::debug!(target:"infer::tuning", ?key, tile=evidence.selected, cached,
         cold_speedup=evidence.confirmation.cold.speedup, warm_speedup=evidence.confirmation.warm.speedup,
         "greedy reduction selected");
     let selected = evidence.selected;

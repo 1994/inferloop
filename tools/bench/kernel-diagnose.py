@@ -342,6 +342,11 @@ FALLBACK_POINTERS = {
         "MoE disables chunked GDN WY prefill and runs per-row delta; "
         "re-enable after parity checks.",
     ),
+    "single_head_attention_fallback": (
+        "crates/backend/metal/src/executor/dispatch_policy.rs & "
+        "crates/backend/metal/src/kernels/attention.metal",
+        "GQA attention fell back to per-head attention_scalar; check head_dim and Q/KV ratio.",
+    ),
 }
 
 LAUNCH_BOUND_US = 15.0
@@ -540,18 +545,33 @@ def resolve_hardware(
     device = (runtime or {}).get("device") or {}
     name = device.get("name") or ""
     inferred_arch = "metal" if "apple" in name.lower() else "sm_90"
-    arch = arch_override or device.get("architecture") or inferred_arch
+    raw_arch = arch_override or device.get("architecture") or inferred_arch
+    norm_override = arch_override.replace("-", " ").lower() if arch_override else ""
     profile = None
-    for candidate in HARDWARE_PROFILES:
-        if candidate["match_arch"] == arch and candidate["match_name"].lower() in name.lower():
-            profile = dict(candidate)
-            break
+    if norm_override:
+        for candidate in HARDWARE_PROFILES:
+            if candidate["match_name"].lower() == norm_override:
+                profile = dict(candidate)
+                break
+        if profile is None and len(norm_override) >= 2:
+            for candidate in HARDWARE_PROFILES:
+                if norm_override in candidate["match_name"].lower():
+                    profile = dict(candidate)
+                    break
+    if profile is None:
+        for candidate in HARDWARE_PROFILES:
+            if (
+                candidate["match_arch"] == raw_arch
+                and candidate["match_name"].lower() in name.lower()
+            ):
+                profile = dict(candidate)
+                break
     if profile is None:
         profile = dict(
             ARCH_DEFAULTS.get(
-                arch,
+                raw_arch,
                 {
-                    "label": f"Unknown ({arch})",
+                    "label": f"Unknown ({raw_arch})",
                     "sm_count": 128,
                     "bw_gbps": 2000.0,
                     "bf16_tflops": 300.0,
@@ -560,7 +580,7 @@ def resolve_hardware(
                 },
             )
         )
-    profile["architecture"] = arch
+    profile["architecture"] = profile.get("match_arch", raw_arch)
     profile["device_name"] = name or profile["label"]
     if bw_override is not None:
         profile["bw_gbps"] = float(bw_override)
@@ -668,8 +688,9 @@ def estimate_op_work(
     attn_layers = max(geom.get("full_attn_layers", layers), 1)
     gdn_layers = max(geom.get("gdn_layers", 0), 0)
 
-    if op_name == "linear":
-        # QKV + O (+ dense MLP when non-MoE) per layer; if MoE, shared + QKV/O/router.
+    vocab = max(geom.get("vocab", 0), 0)
+    if op_name in ("linear", "projection"):
+        # QKV + O (+ dense MLP when non-MoE) + LM head (+ active experts for timeline projection).
         q_dim = heads * head_dim
         kv_dim = kv_heads * head_dim
         attn_params = attn_layers * hidden * (2 * q_dim + 2 * kv_dim)
@@ -682,8 +703,16 @@ def estimate_op_work(
             )
         )
         mlp_params = 0 if experts > 0 else layers * 3 * hidden * inter
-        total_params = attn_params + gdn_params + mlp_params
-        return (total_params * w_bytes, 2.0 * t * total_params)
+        linear_params = attn_params + gdn_params + mlp_params
+        lm_head_params = vocab * hidden
+        total_params = linear_params + lm_head_params
+        total_bytes = total_params * w_bytes
+        total_flops = 2.0 * t * linear_params + 2.0 * lm_head_params
+        if op_name == "projection" and active > 0:
+            eff_experts = min(max(experts, 1), max(active * t, active))
+            total_bytes += layers * eff_experts * 3 * hidden * moe_inter * w_bytes
+            total_flops += layers * 2.0 * t * active * 3 * hidden * moe_inter
+        return (total_bytes, total_flops)
     if op_name == "expert_linear" and active > 0:
         # 3 projections (gate, up, down) per active expert, amortized across unique experts touched.
         eff_experts = min(max(experts, 1), max(active * t, active))
@@ -696,7 +725,7 @@ def estimate_op_work(
         kv_bytes = attn_layers * 2.0 * ctx * kv_heads * head_dim * 2.0
         flops = attn_layers * 4.0 * t * ctx * heads * head_dim
         return (kv_bytes, flops)
-    if op_name == "delta" and gdn_layers > 0:
+    if op_name in ("delta", "recurrence") and gdn_layers > 0:
         vh = max(geom.get("gdn_value_heads", 32), 1)
         kh = max(geom.get("gdn_key_heads", 16), 1)
         dim = max(geom.get("gdn_dim", 128), 1)
@@ -840,6 +869,8 @@ def _match_audit_entries(
 
 
 def _repro_command(op_name: str, format_name: str, arch: str) -> str:
+    if arch == "metal":
+        return "python3 tools/bench/precision-probe.py check-metal --fail-on-p0 && make test-metal"
     fmt = format_name or "bf16"
     preset = "qwen3-moe-real" if "expert" in op_name else "qwen3-dense-real"
     if fmt in ("bf16", "f16", "f32", "fp8-channel", "fp8-block"):
@@ -964,20 +995,27 @@ def classify_hotspot(
             "severity": "P1",
             "reasons": [sub],
             "source_pointer": (
-                "crates/backend/cuda/src/tuning/ & crates/backend/cuda-kernels/kernels/"
+                "crates/backend/metal/src/executor/ & crates/backend/metal/src/kernels/"
+                if arch == "metal"
+                else "crates/backend/cuda/src/tuning/ & crates/backend/cuda-kernels/kernels/"
             ),
             "action": action,
             "repro_5090": _repro_command(op_name, fmt, arch),
         }
 
     unmodeled_low = not row["has_roofline"] and row["share_pct"] >= 20.0
+    default_ptr = (
+        "crates/backend/metal/src/executor/"
+        if arch == "metal"
+        else "crates/backend/cuda/src/resident/"
+    )
     return {
         "class": "LOW_UTILIZATION" if unmodeled_low else "NEAR_ROOFLINE",
         "severity": "P2" if unmodeled_low else "OK",
         "reasons": [
             "unmodeled_roofline" if not row["has_roofline"] else f"utilization={max_util:.1f}%"
         ],
-        "source_pointer": "crates/backend/cuda/src/resident/",
+        "source_pointer": default_ptr,
         "action": "Provide config.json for exact roofline headroom or profile kernel grid/tiles.",
         "repro_5090": _repro_command(op_name, "bf16", arch),
     }
@@ -1488,6 +1526,7 @@ def _run_live(args: argparse.Namespace) -> int:
         cmd = [str(SAFE_RUN), "--memory-gib", str(args.memory_gib), *cmd]
 
     env = {k: v for k, v in os.environ.items() if not k.startswith("INFER_")}
+    env["INFER_LOG"] = "info,infer::tuning=debug"
     env["INFER_CUDA_PREFILL_PROFILE"] = str(events_path)
     env["INFER_CUDA_EXECUTION_PROFILE"] = str(exec_path)
 

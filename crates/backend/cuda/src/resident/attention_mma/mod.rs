@@ -329,7 +329,7 @@ impl Support {
         )
         .pinned_to_stream(self.stream);
         if self.arithmetic == Arithmetic::F16 {
-            tracing::info!(
+            tracing::debug!(
                 target: "infer::attention",
                 attention_profile = "fp16",
                 profile = f16::PROFILE,

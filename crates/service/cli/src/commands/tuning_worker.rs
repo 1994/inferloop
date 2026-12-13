@@ -1,14 +1,16 @@
 //! Keep preparation-only CUDA modules out of the serving process's memory budget.
 #[cfg(cuda_backend)]
 use crate::backend::{self, BackendChoice, Selection};
+use crate::support::is_interactive_tty;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::tuning::{
     preparation::{Prepared, allocatable_bytes, prepared_width, record_prepared as record_width},
     table_path,
 };
 use infer_core::{Error, ErrorCode, Result};
+use std::env::var_os;
 #[cfg(cuda_backend)]
-use std::env::{args_os, current_exe, var_os};
+use std::env::{args_os, current_exe};
 use std::ffi::{OsStr, OsString};
 #[cfg(cuda_backend)]
 use std::fs::metadata;
@@ -321,28 +323,87 @@ pub(super) fn run_worker_for(
     })
 }
 
+/// Animation frames shown while the isolated tuning child process runs on an interactive TTY.
+const WORKER_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
 /// Forward a worker's stderr line by line, keeping back the typed error it reports so the
 /// parent renders that failure once instead of echoing it.
 fn relay_stderr(stderr: ChildStderr) -> Result<JoinHandle<Option<Error>>> {
+    let interactive = is_interactive_tty();
+    let color = var_os("NO_COLOR").is_none();
     Builder::new()
         .name("cuda-tuning-stderr".into())
         .spawn(move || {
             let mut reported = None;
             let mut forward = io::stderr();
+            let mut stage = "initializing";
+            let mut tick = 0usize;
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else {
                     break;
                 };
-                match serde_json::from_str::<Error>(&line) {
-                    Ok(error) => reported = Some(error),
-                    Err(_) => {
-                        let _ = writeln!(forward, "{line}");
-                    }
+                if let Ok(error) = serde_json::from_str::<Error>(&line) {
+                    reported = Some(error);
+                    continue;
                 }
+                if !interactive {
+                    let _ = writeln!(forward, "{line}");
+                    continue;
+                }
+                relay_interactive_line(&mut forward, &line, &mut stage, &mut tick, color);
+            }
+            if interactive {
+                let _ = write!(forward, "\r\x1b[2K");
+                let _ = forward.flush();
             }
             reported
         })
         .map_err(|error| io_error(&error))
+}
+
+fn relay_interactive_line(
+    forward: &mut io::Stderr,
+    line: &str,
+    stage: &mut &'static str,
+    tick: &mut usize,
+    color: bool,
+) {
+    if line.contains(" WARN ") || line.contains(" ERROR ") {
+        let prefix = if color { "\x1b[33m  !\x1b[0m" } else { "  !" };
+        let summary = line
+            .split_once("WARN ")
+            .or_else(|| line.split_once("ERROR "))
+            .map_or(line, |(_, rest)| rest);
+        let _ = writeln!(forward, "\r\x1b[2K{prefix} {summary}");
+        return;
+    }
+    if let Some(next) = detect_worker_stage(line) {
+        *stage = next;
+    }
+    let frame = WORKER_SPINNER[*tick % WORKER_SPINNER.len()];
+    *tick = tick.wrapping_add(1);
+    let badge = if color {
+        format!("\x1b[36m{frame}\x1b[0m")
+    } else {
+        ">>".to_owned()
+    };
+    let _ = write!(
+        forward,
+        "\r\x1b[2K  {badge} Tuning      preparing CUDA cache ({stage})..."
+    );
+    let _ = forward.flush();
+}
+
+fn detect_worker_stage(line: &str) -> Option<&'static str> {
+    if line.contains("phase=\"weights\"") {
+        Some("uploading weights")
+    } else if line.contains("phase=\"attention_tuning\"") {
+        Some("benchmarking attention")
+    } else if line.contains("phase=\"pool_capture\"") {
+        Some("profiling projections & graphs")
+    } else {
+        None
+    }
 }
 
 /// The child owns its process group, including any JIT compiler subprocesses. Returns whether

@@ -69,7 +69,7 @@ pub fn select(device: &CudaDevice, shape: Shape) -> Result<Choice> {
         ));
     }
     let identity = fingerprint(device, shape)?;
-    tracing::info!(
+    tracing::debug!(
         target: "infer::tuning",
         attention_profile = "fp16",
         schema = SCHEMA,

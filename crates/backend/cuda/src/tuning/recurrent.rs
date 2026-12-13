@@ -187,7 +187,7 @@ fn resolve(
             .lock()
             .map_err(|_| Error::invariant("WY tuning cache poisoned"))?
             .insert(key, entry);
-        tracing::info!(target:"infer::tuning",?shape,value_block=selected,source="table-cache","WY selected");
+        tracing::debug!(target:"infer::tuning",?shape,value_block=selected,source="table-cache","WY selected");
         return Ok(selected);
     }
     if !autotune || !session.permits_recurrent_search() {
@@ -198,7 +198,7 @@ fn resolve(
     };
     let cached = key.driver_build.is_some() && search::store(path.as_deref(), FAMILY, &entry);
     let evidence = &entry.evidence;
-    tracing::info!(target:"infer::tuning",?shape,value_block=evidence.selected,cached,
+    tracing::debug!(target:"infer::tuning",?shape,value_block=evidence.selected,cached,
         cold_speedup=evidence.confirmation.cold.speedup,warm_speedup=evidence.confirmation.warm.speedup,
         max_f64_error=evidence.max_error,"WY hardware partition selected");
     let selected = evidence.selected;

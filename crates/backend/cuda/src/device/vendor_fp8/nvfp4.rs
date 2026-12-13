@@ -325,7 +325,7 @@ impl Support {
         let path = table_path();
         match cache::cached(path.as_deref(), &key) {
             Ok(true) => {
-                tracing::info!(target:"infer::tuning",?shape,source="table-cache","vendor FP4 qualification selected");
+                tracing::debug!(target:"infer::tuning",?shape,source="table-cache","vendor FP4 qualification selected");
                 Qualification::Cached
             }
             Ok(false) if self.autotune && self.session.permits_search() => {
@@ -398,7 +398,7 @@ impl Support {
                 if let Some(key) = disk {
                     let path = table_path();
                     let saved = cache::save(path.as_deref(), &cache::Entry { key, trials });
-                    tracing::info!(target:"infer::tuning",?shape,saved,"vendor FP4 qualification recorded");
+                    tracing::debug!(target:"infer::tuning",?shape,saved,"vendor FP4 qualification recorded");
                 }
             }
             self.model.save_numerical(key, op, true)?;
@@ -416,7 +416,7 @@ impl Support {
         self.weights
             .entry((proof.1, proof.2))
             .or_insert_with(|| (w.allocation().clone(), s.allocation().clone()));
-        tracing::info!(target:"infer::tuning",?shape,cached_proof=numerical.is_some(),
+        tracing::debug!(target:"infer::tuning",?shape,cached_proof=numerical.is_some(),
             "vendor FP4 complete exact proof accepted");
         Ok(true)
     }

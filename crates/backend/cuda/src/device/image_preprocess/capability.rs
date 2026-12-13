@@ -51,7 +51,7 @@ impl ImagePreprocessing for DeviceCapability {
 
     fn initialize_encoded(&self) -> Result<()> {
         let available = self.decoder.get()?.is_some();
-        tracing::info!(target: "infer::cuda", available, "nvJPEG hardware image decoding");
+        tracing::debug!(target: "infer::cuda", available, "nvJPEG hardware image decoding");
         Ok(())
     }
 

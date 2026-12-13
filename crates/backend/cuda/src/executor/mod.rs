@@ -226,13 +226,18 @@ fn compile_resident_program(
     model: &ModelIr,
     graph: &DataflowGraph,
     capabilities: &DeviceCapabilities,
+    precision: &PrecisionPlan,
     budget: u64,
     id: ProgramId,
 ) -> Result<ExecutionProgram> {
     let mut registry = KernelRegistry::default();
     registry.register(&CudaKernels)?;
     let ir = infer_compiler::lower(model, graph.clone(), PrecisionPlan::f32())?;
-    infer_compiler::compile(id, ir, &registry, capabilities, budget)
+    let mut program = infer_compiler::compile(id, ir, &registry, capabilities, budget)?;
+    let (plan, report) = infer_compiler::plan_graph(Some(model), graph, precision, capabilities)?;
+    program.plan = Some(plan);
+    program.report = Some(report);
+    Ok(program)
 }
 /// Prefix-cache capacity derived from the state budget: default on, a quarter of the budget,
 /// with a floor so small devices still cache one prefix and a disabled cache when nothing fits.
@@ -378,6 +383,7 @@ impl CudaExecutor {
             loaded.model(),
             loaded.graph(),
             &capabilities,
+            &loaded.inferred_precision(),
             state_budget,
             ProgramId::ONE,
         )?;
@@ -453,6 +459,7 @@ impl CudaExecutor {
             self.model(),
             self.loaded.graph(),
             &self.capabilities,
+            &self.loaded.inferred_precision(),
             self.budget,
             id,
         )

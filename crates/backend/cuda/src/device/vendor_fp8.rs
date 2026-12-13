@@ -773,7 +773,7 @@ impl Support {
         if self.scratch.as_ref().is_none_or(|(_, len)| *len < needed) {
             let allocation = self.device.runtime().zeros::<u8>(needed)?;
             self.scratch = Some((allocation, needed));
-            tracing::info!(
+            tracing::debug!(
                 target: "infer::tuning",
                 bytes = needed,
                 "FP8 Lt workspace allocated"
