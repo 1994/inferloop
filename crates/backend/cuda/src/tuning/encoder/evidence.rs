@@ -274,7 +274,7 @@ impl Shape {
 }
 
 /// Complete machine, driver, PTX digest, and operator geometry key for cached evidence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Key {
     pub hardware: String,
     pub driver_version: u32,

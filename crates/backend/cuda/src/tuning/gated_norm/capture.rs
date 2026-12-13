@@ -2,17 +2,16 @@ use super::{
     CANDIDATES, SCHEMA, compile_options,
     evidence::{Key, Shape, Trial},
 };
-use crate::device::{CudaDevice, device_error};
+use crate::device::CudaDevice;
+use crate::device::device_error;
 use crate::kernel_source::identity;
-use crate::kernel_source::runtime::Timing;
 use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::tuning::preparation::driver_build;
-use crate::tuning::resident_gemm::{MeasurementOrder, PairedTimes, paired_times};
+use crate::tuning::hardware::HardwareContext;
+use crate::tuning::measure::measure_cold_warm;
+use crate::tuning::resident_gemm::MeasurementOrder;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{NormBuffers, NormLayout, NormPlan};
 use std::iter::once;
-use std::time::Duration;
-pub(super) const JIT_OPT_LEVEL: u8 = 3;
 const INPUT_PERIOD: u16 = 71;
 const INPUT_CENTER: f32 = 35.0;
 const INPUT_SCALE: f32 = 0.013;
@@ -62,6 +61,7 @@ impl Buffers {
     }
     pub fn key(device: &CudaDevice, shape: Shape) -> Result<Key> {
         use crate::kernel_source::jit as compiler;
+        let hw = HardwareContext::for_device(device)?;
         let occupancies: Vec<_> = once(0)
             .chain(CANDIDATES)
             .map(|occupancy| compile_options(occupancy).occupancy_hint())
@@ -73,9 +73,9 @@ impl Buffers {
             &occupancies,
         )?;
         Ok(Key {
-            hardware: serde_json::to_string(device.profile()?).map_err(device_error)?,
-            driver_version: CudaDevice::driver_version()?,
-            driver_build: driver_build(),
+            hardware: hw.hardware_json().to_owned(),
+            driver_version: hw.driver_api(),
+            driver_build: hw.driver_build_owned(),
             shape,
             kernel_fingerprint: format!(
                 "{SCHEMA}:{}:{:?}:{:?}:{}",
@@ -137,33 +137,5 @@ pub fn measure(
     occupancy: i32,
     order: MeasurementOrder,
 ) -> Result<Trial> {
-    let reverse = order == MeasurementOrder::CandidateFirst;
-    let (left, right) = if reverse {
-        (candidate, baseline)
-    } else {
-        (baseline, candidate)
-    };
-    let measure = |cold| -> Result<PairedTimes> {
-        let opts = Timing {
-            warmup: Duration::from_millis(super::super::WARMUP_MS),
-            rep: Duration::from_millis(super::super::REP_MS),
-            min_reps: super::super::MIN_REPS,
-            max_reps: super::super::MAX_REPS,
-            clear_l2: cold,
-        };
-        let run = |g: &Graph| device.tile().sync(g.launch());
-        let (a, b) = device
-            .tile()
-            .time_paired(&opts, || run(left), || run(right))
-            .map_err(device_error)?;
-        let (a, b) = if reverse { (b, a) } else { (a, b) };
-        paired_times(a.times_ms(), b.times_ms())
-            .ok_or_else(|| Error::invalid("gated norm paired timing samples"))
-    };
-    Ok(Trial {
-        choice: occupancy,
-        order,
-        cold: measure(true)?,
-        warm: measure(false)?,
-    })
+    measure_cold_warm(device, baseline, candidate, occupancy, order)
 }

@@ -1,4 +1,6 @@
 use super::*;
+use crate::device::device_error;
+use crate::tuning::resident_gemm::paired_times;
 use std::time::Instant;
 fn shape() -> Shape {
     Shape {
@@ -181,11 +183,7 @@ fn hardware_query_sharing_search_and_cached_reuse() -> Result<()> {
         let shape = Shape { lanes, ..shape() };
         let selected = select(&device, shape, true, &session);
         let entry = memo()
-            .lock()
-            .map_err(|_| Error::invariant("test attention memo poisoned"))?
-            .values()
-            .find(|e| e.key.shape == shape)
-            .cloned()
+            .find_value(|e| e.key.shape == shape)?
             .ok_or_else(|| Error::invalid("attention hardware proof did not complete"))?;
         assert!(entry.valid());
         assert_eq!(entry.evidence.selected, selected);

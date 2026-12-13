@@ -1,10 +1,16 @@
 //! Actual-weight W4A4 graph tuning. Every candidate preserves quantization and K order.
 pub(crate) mod swiglu;
+use super::TilingTable;
+use super::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
+use super::hardware::{FAMILY_NVFP4, HardwareContext};
+pub use super::measure::{MeasurementOrder, PairedTimes};
+pub(crate) use super::measure::{
+    measure_cold_warm, paired_times, require_release_jit, times_valid,
+};
 use super::projection_budget::{
     GEMM_RANK, ProjectionKind, ProjectionShape, SearchBudget, SearchScope,
 };
 use super::search::{self, Protocol, Record};
-use super::{MAX_REPS, MIN_REPS, REP_MS, TilingTable, WARMUP_MS};
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::constants::NVFP4_QUANT_CODES_TILE;
 use crate::constants::NVFP4_QUANT_SCALES_TILE;
@@ -12,16 +18,14 @@ use crate::constants::PREFILL_LANES;
 use crate::device::vendor_fp8::nvfp4::ModelCache;
 use crate::kernel_source::identity;
 use crate::kernel_source::jit::JitOptions;
-use crate::kernel_source::runtime::Timing;
 use crate::kernel_source::runtime::{Allocation, Graph, Watch};
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::resident::buffers::RowMajor;
 use crate::resident::tensor_buffer as buffer;
-use crate::tuning::preparation::driver_build;
 use crate::tuning::tiles::{
     COLUMN_TILES, PROMPT_GEMM_TILE_ROWS, QUANT_GEMM_TILE, ROW_TILES, WIDE_PROMPT_COLUMNS,
-    WIDE_PROMPT_GEMM_TILE_ROWS, WIDE_PROMPT_ROWS, baseline_column_tile, derived_tile,
-    feasible_column_tiles, feasible_row_tiles,
+    WIDE_PROMPT_GEMM_TILE_ROWS, WIDE_PROMPT_ROWS, baseline_column_tile, derived_tile_for_hardware,
+    feasible_column_tiles, feasible_row_tiles, rank_tiles_for_hardware,
 };
 use crate::{
     device::{CudaDevice, DeviceProfile, device_error},
@@ -34,7 +38,6 @@ use infer_cuda_kernels::contract::{
 use serde::{Deserialize, Serialize};
 use std::env::var_os;
 use std::fmt::Display;
-use std::path::Path;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock},
@@ -47,8 +50,6 @@ pub use swiglu::Entry as SwigluEntry;
 pub(crate) const FAMILY: &str = "resident_gemm";
 const KERNEL_SCHEMA: &str = "cutile0.4-nvfp4-v3:search-ab:confirm-ba:block16-e4m3:quant512:mma-k256:f32:full-output:alpha1/(wg*xs):tile-m128";
 const ACTIVATION_MODE: &str = "nvfp4-w4a4-block16";
-/// Linear interpolation weight of both central samples for an even-sized median.
-const MEDIAN_INTERPOLATION: f32 = 0.5;
 
 /// Rows processed by one prompt activation quantization block.
 pub(crate) const QUANTIZATION_ROWS: usize = 16;
@@ -83,8 +84,6 @@ const SAMPLE_STRIDE: usize = 17;
 const SAMPLE_CENTER: f32 = 65.0;
 /// Scaling avoids saturating every activation group.
 const SAMPLE_DIVISOR: f32 = 37.0;
-/// CUDA JIT optimization level required for representative timing.
-const JIT_OPT_LEVEL: u8 = 3;
 
 /// Existing independent allowances for the non-projection tuning families.
 const AUXILIARY_SEARCH_BUDGET: Duration = Duration::from_secs(30);
@@ -318,8 +317,8 @@ impl GemmConfig {
             main_loop,
         }
     }
-    pub(crate) const fn derived(rows: usize, outputs: usize, multiprocessors: u32) -> Self {
-        let [tile_m, tile_n] = derived_tile(rows, outputs, multiprocessors);
+    pub(crate) fn derived_for_hardware(rows: usize, outputs: usize, hw: &HardwareContext) -> Self {
+        let [tile_m, tile_n] = derived_tile_for_hardware(rows, outputs, hw);
         let main_loop = if rows >= WIDE_PROMPT_ROWS && tile_n == WIDE_PROMPT_COLUMNS {
             MainLoop::Prefetch8
         } else {
@@ -387,25 +386,6 @@ fn device_launch(error: impl Display) -> Error {
     device_error(error.to_string())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairedTimes {
-    pub baseline_ms: Vec<f32>,
-    pub candidate_ms: Vec<f32>,
-    pub baseline_median_ms: f32,
-    pub candidate_median_ms: f32,
-    pub speedup: f32,
-}
-
-/// First measured arm of every pair, retained so cached evidence is auditable.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MeasurementOrder {
-    /// Legacy entries lack the arm order and cannot satisfy the current protocol.
-    #[default]
-    Unspecified,
-    BaselineFirst,
-    CandidateFirst,
-}
-
 pub type GemmTrial = search::Trial<GemmConfig>;
 pub type ResidentGemmEntry = Record<ResidentGemmKey, GemmConfig>;
 
@@ -435,6 +415,47 @@ fn protocol(rows: usize, outputs: usize) -> Protocol<GemmConfig> {
     }
 }
 
+/// Hardware-first ranked protocol ordering wide saturating tiles first on NVFP4 hardware.
+fn protocol_for_hardware(
+    rows: usize,
+    outputs: usize,
+    hw: &HardwareContext,
+) -> Protocol<GemmConfig> {
+    let baseline = GemmConfig::baseline_for(rows, outputs);
+    let mut tile_pairs: Vec<[usize; 2]> = feasible_row_tiles(rows)
+        .iter()
+        .copied()
+        .flat_map(|tile_m| {
+            feasible_column_tiles(outputs)
+                .iter()
+                .copied()
+                .map(move |tile_n| [tile_m, tile_n])
+        })
+        .collect();
+    rank_tiles_for_hardware(&mut tile_pairs, rows, outputs, hw);
+    let prefer_prefetch = rows >= WIDE_PROMPT_ROWS || hw.prefers_nvfp4_fast_path();
+    let loops = if prefer_prefetch {
+        [MainLoop::Prefetch8, MainLoop::Plain]
+    } else {
+        LOOP_SEARCH
+    };
+    let candidates = tile_pairs
+        .into_iter()
+        .flat_map(|[tile_m, tile_n]| {
+            loops.into_iter().map(move |main_loop| GemmConfig {
+                tile_m,
+                tile_n,
+                main_loop,
+            })
+        })
+        .filter(|config| *config != baseline)
+        .collect();
+    Protocol {
+        baseline,
+        candidates,
+    }
+}
+
 impl ResidentGemmEntry {
     fn valid(&self) -> bool {
         !self.key.kernel_fingerprint.is_empty()
@@ -449,56 +470,19 @@ impl ResidentGemmEntry {
     }
 }
 
-fn sample_median(samples: &[f32]) -> Option<f32> {
-    if samples.is_empty()
-        || samples
-            .iter()
-            .any(|value| !value.is_finite() || *value <= 0.0)
-    {
-        return None;
-    }
-    let mut sorted = samples.to_vec();
-    sorted.sort_by(f32::total_cmp);
-    let lo = sorted.len().saturating_sub(1) / 2;
-    let hi = sorted.len() / 2;
-    // Preserve quantile_ms(0.5)'s separate f32 multiplies and sum.
-    let median = if lo == hi {
-        sorted[lo]
-    } else {
-        let lower = sorted[lo] * MEDIAN_INTERPOLATION;
-        let upper = sorted[hi] * MEDIAN_INTERPOLATION;
-        lower + upper
-    };
-    Some(median)
-}
-
-pub(crate) fn times_valid(times: &PairedTimes) -> bool {
-    !times.baseline_ms.is_empty()
-        && times.baseline_ms.len() == times.candidate_ms.len()
-        && sample_median(&times.baseline_ms)
-            .is_some_and(|median| median.to_bits() == times.baseline_median_ms.to_bits())
-        && sample_median(&times.candidate_ms)
-            .is_some_and(|median| median.to_bits() == times.candidate_median_ms.to_bits())
-        && times
-            .baseline_ms
-            .iter()
-            .chain(&times.candidate_ms)
-            .all(|t| t.is_finite() && *t > 0.0)
-        && times.baseline_median_ms.is_finite()
-        && times.baseline_median_ms > 0.0
-        && times.candidate_median_ms.is_finite()
-        && times.candidate_median_ms > 0.0
-        && times.speedup.is_finite()
-        && times.speedup > 0.0
-        && times.speedup.to_bits()
-            == (times.baseline_median_ms / times.candidate_median_ms).to_bits()
-}
-
 /// The stored record for `key`, valid or not.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by resident_gemm table validation tests")
+)]
 fn cached(table: &TilingTable, key: &ResidentGemmKey) -> Option<ResidentGemmEntry> {
     search::lookup(table, FAMILY, key, |_| true)
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by resident_gemm table validation tests")
+)]
 #[derive(Debug, PartialEq, Eq)]
 enum Decision {
     Cached(GemmConfig),
@@ -506,6 +490,10 @@ enum Decision {
     Measure,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by resident_gemm table validation tests")
+)]
 fn decision(
     table: Option<&TilingTable>,
     key: &ResidentGemmKey,
@@ -697,10 +685,10 @@ fn remember_verification(
     Ok(())
 }
 
-type Memo = Mutex<BTreeMap<ResidentGemmKey, GemmConfig>>;
-fn memo() -> &'static Memo {
-    static MEMO: OnceLock<Memo> = OnceLock::new();
-    MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
+fn memo() -> &'static FamilyMemo<ResidentGemmKey, GemmConfig> {
+    static MEMO: FamilyMemo<ResidentGemmKey, GemmConfig> =
+        FamilyMemo::new("resident tuning cache poisoned");
+    &MEMO
 }
 
 /// Resolve outside graph capture. No diagnostic override contributes tuning evidence.
@@ -724,13 +712,120 @@ pub(crate) fn select(
 
 /// Current native comparison identity, shared by optional FP4 library qualifications.
 pub(crate) fn cache_key(device: &CudaDevice, shape: [usize; GEMM_RANK]) -> Result<ResidentGemmKey> {
-    ResidentGemmKey::new(
-        device.profile()?,
-        CudaDevice::driver_version()?,
-        shape,
-        driver_build(),
+    let hw = HardwareContext::for_device(device)?;
+    Ok(key_with_hardware(
+        &hw,
         kernel_fingerprint(device, shape)?,
-    )
+        shape,
+    ))
+}
+
+fn key_with_hardware(
+    hw: &HardwareContext,
+    kernel_fingerprint: String,
+    shape: [usize; GEMM_RANK],
+) -> ResidentGemmKey {
+    let [m, n, k] = shape;
+    let compile = JitOptions::default();
+    ResidentGemmKey {
+        hardware: hw.hardware_json().to_owned(),
+        driver_version: hw.driver_api(),
+        driver_build: hw.driver_build_owned(),
+        kernel_fingerprint,
+        kernel_schema: format!(
+            "{KERNEL_SCHEMA}:jit-opt{:?}:debug{}",
+            compile.opt_level(),
+            compile.device_debug()
+        ),
+        activation_mode: ACTIVATION_MODE.into(),
+        m,
+        n,
+        k,
+    }
+}
+
+struct ResidentGemmFamily<'a> {
+    device: &'a CudaDevice,
+    weight: &'a ProjectionWeight,
+    scale: f32,
+    shape: [usize; GEMM_RANK],
+    session: &'a ResidentTuningSession,
+}
+
+impl TunableFamily for ResidentGemmFamily<'_> {
+    type Key = ResidentGemmKey;
+    type Choice = GemmConfig;
+
+    fn family_name(&self) -> &'static str {
+        FAMILY
+    }
+
+    fn compatibility_family(&self) -> Option<&'static str> {
+        Some(FAMILY_NVFP4)
+    }
+
+    fn is_persistable(&self, key: &Self::Key) -> bool {
+        key.driver_build.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
+    fn hardware_default(&self, hw: &HardwareContext) -> Self::Choice {
+        GemmConfig::derived_for_hardware(self.shape[0], self.shape[1], hw)
+    }
+
+    fn validate_record(&self, record: &Record<Self::Key, Self::Choice>) -> bool {
+        record.valid()
+    }
+
+    fn reject_invalid_cached(&self) -> bool {
+        true
+    }
+
+    fn invalid_cache_error(&self) -> &'static str {
+        "invalid resident GEMM tuning evidence"
+    }
+
+    fn permits_search(&self) -> bool {
+        true
+    }
+
+    fn measure(
+        &mut self,
+        hw: &HardwareContext,
+        key: Self::Key,
+    ) -> Result<Option<Record<Self::Key, Self::Choice>>> {
+        let baseline = GemmConfig::baseline(key.m);
+        match tune_with_hw(
+            self.device,
+            self.weight,
+            self.scale,
+            key.clone(),
+            self.session,
+            hw,
+        ) {
+            Ok(Some(entry)) => {
+                let config = entry.evidence.selected;
+                if config != baseline {
+                    remember_verification(
+                        self.weight,
+                        VerificationKey {
+                            geometry: key,
+                            weight: WeightKey::new(self.weight, self.scale)?,
+                            config,
+                        },
+                        true,
+                    )?;
+                }
+                Ok(Some(entry))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                tracing::warn!(target: "infer::tuning", ?key, ?baseline, %error,
+                    source="measurement-fallback", "resident GEMM conservative fallback");
+                memo().insert(key, baseline)?;
+                Ok(None)
+            }
+        }
+    }
 }
 
 fn resolve(
@@ -741,139 +836,29 @@ fn resolve(
     autotune: bool,
     session: &ResidentTuningSession,
 ) -> Result<GemmConfig> {
-    let profile = device.profile()?;
-    let derived = GemmConfig::derived(shape[0], shape[1], profile.multiprocessors);
-    let fingerprint = kernel_fingerprint(device, shape)?;
-    let key = ResidentGemmKey::new(
-        profile,
-        CudaDevice::driver_version()?,
-        shape,
-        driver_build(),
-        fingerprint,
-    )?;
-    let cached = memo()
-        .lock()
-        .map_err(|_| Error::invariant("resident tuning cache poisoned"))?
-        .get(&key)
-        .copied();
-    if let Some(config) = cached {
-        tracing::debug!(target: "infer::tuning", ?key, ?config, source="process-cache", "resident GEMM selected");
-        let config = verified_config(device, weight, scale, &key, config)?;
-        session.complete_projection(ProjectionKind::Fp4, shape)?;
-        return Ok(config);
-    }
-    let path = super::table_path();
-    let table = if key.driver_build.is_some() {
-        super::resolve_table(path.as_deref())?
-    } else {
+    let hw = HardwareContext::for_device(device)?;
+    if !hw.has_persistent_driver() {
         tracing::warn!(target: "infer::tuning", "driver build unavailable: persistent resident GEMM decisions disabled");
-        None
-    };
-    let Some((config, source)) = selected_config(
+    }
+    let key = key_with_hardware(&hw, kernel_fingerprint(device, shape)?, shape);
+    let mut family = ResidentGemmFamily {
         device,
         weight,
         scale,
-        &key,
-        table.as_deref(),
+        shape,
         session,
-        (autotune, path.as_deref()),
-    )?
-    else {
-        return Ok(derived);
     };
-    memo()
-        .lock()
-        .map_err(|_| Error::invariant("resident tuning cache poisoned"))?
-        .insert(key.clone(), config);
-    tracing::debug!(target: "infer::tuning", ?key, ?config, source, "resident GEMM selected");
-    let config = verified_config(device, weight, scale, &key, config)?;
+    let outcome = TuningEngine::machine_local(&hw, autotune).resolve(
+        &mut family,
+        key.clone(),
+        Some(memo()),
+    )?;
+    if matches!(outcome.source, ResolutionSource::HardwareDefault) {
+        return Ok(outcome.choice);
+    }
+    let config = verified_config(device, weight, scale, &key, outcome.choice)?;
     session.complete_projection(ProjectionKind::Fp4, shape)?;
     Ok(config)
-}
-
-fn selected_config(
-    device: &CudaDevice,
-    weight: &ProjectionWeight,
-    scale: f32,
-    key: &ResidentGemmKey,
-    table: Option<&TilingTable>,
-    session: &ResidentTuningSession,
-    (autotune, path): (bool, Option<&Path>),
-) -> Result<Option<(GemmConfig, &'static str)>> {
-    let selected = match decision(table, key, autotune)? {
-        Decision::Cached(config) => {
-            if let Some(entry) = table.and_then(|table| cached(table, key)) {
-                let confirmation = &entry.evidence.confirmation;
-                tracing::debug!(target: "infer::tuning", ?key, ?config, source="table-cache",
-                    cold_baseline_ms=confirmation.cold.baseline_median_ms,
-                    cold_candidate_ms=confirmation.cold.candidate_median_ms,
-                    warm_baseline_ms=confirmation.warm.baseline_median_ms,
-                    warm_candidate_ms=confirmation.warm.candidate_median_ms,
-                    "resident GEMM cached timings");
-            }
-            (config, "table-cache")
-        }
-        Decision::Baseline => {
-            let derived = GemmConfig::derived(key.m, key.n, device.profile()?.multiprocessors);
-            tracing::debug!(target: "infer::tuning", ?key, ?derived, source="autotune-disabled", "resident GEMM selected");
-            return Ok(None);
-        }
-        Decision::Measure => {
-            let Some(config) = measured_config(device, weight, scale, key, session, path)? else {
-                return Ok(None);
-            };
-            (config, "measured")
-        }
-    };
-    Ok(Some(selected))
-}
-
-fn measured_config(
-    device: &CudaDevice,
-    weight: &ProjectionWeight,
-    scale: f32,
-    key: &ResidentGemmKey,
-    session: &ResidentTuningSession,
-    path: Option<&Path>,
-) -> Result<Option<GemmConfig>> {
-    let baseline = GemmConfig::baseline(key.m);
-    let entry = match tune(device, weight, scale, key.clone(), session) {
-        Ok(Some(entry)) => entry,
-        Ok(None) => return Ok(None),
-        Err(error) => {
-            tracing::warn!(target: "infer::tuning", ?key, ?baseline, %error,
-                source="measurement-fallback", "resident GEMM conservative fallback");
-            memo()
-                .lock()
-                .map_err(|_| Error::invariant("resident tuning cache poisoned"))?
-                .insert(key.clone(), baseline);
-            return Ok(None);
-        }
-    };
-    let config = entry.evidence.selected;
-    // Search and independent confirmation already proved this exact weight and scale.
-    if config != baseline {
-        remember_verification(
-            weight,
-            VerificationKey {
-                geometry: key.clone(),
-                weight: WeightKey::new(weight, scale)?,
-                config,
-            },
-            true,
-        )?;
-    }
-    let cached = key.driver_build.is_some() && search::store(path, FAMILY, &entry);
-    let confirmation = &entry.evidence.confirmation;
-    tracing::debug!(target: "infer::tuning", ?key, ?config, cached,
-        cold_speedup=confirmation.cold.speedup, warm_speedup=confirmation.warm.speedup,
-        cold_baseline_ms=confirmation.cold.baseline_median_ms,
-        cold_candidate_ms=confirmation.cold.candidate_median_ms,
-        warm_baseline_ms=confirmation.warm.baseline_median_ms,
-        warm_candidate_ms=confirmation.warm.candidate_median_ms,
-        source="measured", "resident GEMM selected");
-    tracing::debug!(target: "infer::tuning", evidence=%serde_json::to_string(&entry).map_err(device_error)?, "resident GEMM paired timings");
-    Ok(Some(config))
 }
 
 pub(super) struct Captured {
@@ -968,81 +953,6 @@ fn verify_bitwise(actual: &[f32], expected: &[f32]) -> Result<()> {
     Ok(())
 }
 
-fn ordered_times(first: &[f32], second: &[f32], order: MeasurementOrder) -> Result<PairedTimes> {
-    let (baseline, candidate) = match order {
-        MeasurementOrder::BaselineFirst => (first, second),
-        MeasurementOrder::CandidateFirst => (second, first),
-        MeasurementOrder::Unspecified => {
-            return Err(Error::invalid(
-                "resident GEMM measurement arm order missing",
-            ));
-        }
-    };
-    paired_times(baseline, candidate)
-        .ok_or_else(|| Error::invalid("resident GEMM paired timing samples"))
-}
-
-/// Paired samples with their medians and speedup; `None` unless they pass [`times_valid`].
-pub(crate) fn paired_times(baseline: &[f32], candidate: &[f32]) -> Option<PairedTimes> {
-    let baseline_median_ms = sample_median(baseline)?;
-    let candidate_median_ms = sample_median(candidate)?;
-    let times = PairedTimes {
-        baseline_ms: baseline.to_vec(),
-        candidate_ms: candidate.to_vec(),
-        baseline_median_ms,
-        candidate_median_ms,
-        speedup: baseline_median_ms / candidate_median_ms,
-    };
-    times_valid(&times).then_some(times)
-}
-
-pub(super) fn measure_graphs(
-    device: &CudaDevice,
-    baseline: &Graph,
-    candidate: &Graph,
-    clear_l2: bool,
-    order: MeasurementOrder,
-) -> Result<PairedTimes> {
-    let options = Timing {
-        warmup: Duration::from_millis(WARMUP_MS),
-        rep: Duration::from_millis(REP_MS),
-        min_reps: MIN_REPS,
-        max_reps: MAX_REPS,
-        clear_l2,
-    };
-    let run = |graph: &Graph| device.tile().sync(graph.launch());
-    let (first, second) = match order {
-        MeasurementOrder::BaselineFirst => (baseline, candidate),
-        MeasurementOrder::CandidateFirst => (candidate, baseline),
-        MeasurementOrder::Unspecified => {
-            return Err(Error::invalid(
-                "resident GEMM measurement arm order missing",
-            ));
-        }
-    };
-    let (a, b) = device
-        .tile()
-        .time_paired(&options, || run(first), || run(second))
-        .map_err(device_error)?;
-    ordered_times(a.times_ms(), b.times_ms(), order)
-}
-
-fn trial(
-    device: &CudaDevice,
-    base: &Captured,
-    candidate: &Captured,
-    config: GemmConfig,
-    order: MeasurementOrder,
-) -> Result<GemmTrial> {
-    Ok(GemmTrial {
-        choice: config,
-        order,
-        cold: measure_graphs(device, &base.graph, &candidate.graph, true, order)?,
-        warm: measure_graphs(device, &base.graph, &candidate.graph, false, order)?,
-    })
-}
-
-/// One known-good baseline and immutable real-weight inputs for candidate trials.
 struct CandidateSearch<'a> {
     device: &'a CudaDevice,
     weight: &'a ProjectionWeight,
@@ -1060,7 +970,13 @@ impl CandidateSearch<'_> {
             &self.device.runtime().read(&candidate.output)?,
             self.expected,
         )?;
-        let measured = trial(self.device, self.base, &candidate, config, order)?;
+        let measured = measure_cold_warm(
+            self.device,
+            &self.base.graph,
+            &candidate.graph,
+            config,
+            order,
+        )?;
         verify_bitwise(
             &self.device.runtime().read(&candidate.output)?,
             self.expected,
@@ -1077,28 +993,21 @@ impl CandidateSearch<'_> {
     }
 }
 
-pub(super) fn tune(
+fn tune_with_hw(
     device: &CudaDevice,
     weight: &ProjectionWeight,
     scale: f32,
     key: ResidentGemmKey,
     session: &ResidentTuningSession,
+    hw: &HardwareContext,
 ) -> Result<Option<ResidentGemmEntry>> {
-    let compile = JitOptions::default();
-    if cfg!(debug_assertions)
-        || compile.device_debug()
-        || compile.opt_level().is_some_and(|opt| opt != JIT_OPT_LEVEL)
-    {
-        return Err(Error::invalid(
-            "resident tuning requires release and CUDA JIT O3",
-        ));
-    }
     let shape = [key.m, key.n, key.k];
     session.plan_projection(ProjectionKind::Fp4, shape, search_trials(shape))?;
     let _search = session.projection_search()?;
     if session.exhausted(&key) {
         return Ok(None);
     }
+    require_release_jit("resident")?;
     let baseline = GemmConfig::baseline_for(key.m, key.n);
     let base = Captured::new(device, weight, scale, shape, baseline)?;
     base.run(device)?;
@@ -1113,7 +1022,7 @@ pub(super) fn tune(
         expected: &expected,
     };
     let Some(evidence) = search::run(
-        &protocol(key.m, key.n),
+        &protocol_for_hardware(key.m, key.n, hw),
         || !session.exhausted(&key),
         |config, order| search.trial(config, order),
         |config, error| {

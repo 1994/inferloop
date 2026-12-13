@@ -13,7 +13,9 @@ pub use self::evidence::{
     Trial, VisionRopeChoice,
 };
 use super::TuningReport;
-use super::search;
+use super::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
+use super::hardware::HardwareContext;
+use super::search::{self, Record};
 use crate::device::CudaDevice;
 use crate::resident::encoder::EncoderWeights;
 use infer_core::{Error, Result};
@@ -179,68 +181,62 @@ struct Resolved {
     stored: bool,
 }
 
-fn resolve_shape(device: &CudaDevice, shape: Shape, autotune: bool) -> Result<Resolved> {
-    let key = build_key(device, shape)?;
-    let path = super::table_path();
-    let table = if key.driver_build.is_some() {
-        super::resolve_table(path.as_deref())?
-    } else {
-        None
-    };
-    if let Some(entry) = table
-        .as_ref()
-        .and_then(|table| search::lookup(table, FAMILY, &key, Entry::valid))
-    {
-        let conf = &entry.evidence.confirmation;
-        tracing::debug!(
-            target: "infer::tuning",
-            ?shape,
-            selected = ?entry.evidence.selected,
-            from_table = true,
-            cold_speedup = conf.cold.speedup,
-            warm_speedup = conf.warm.speedup,
-            "encoder kernel choice loaded"
-        );
-        return Ok(Resolved {
-            choice: entry.evidence.selected,
-            from_table: true,
-            stored: false,
-        });
+fn memo() -> &'static FamilyMemo<Key, Choice> {
+    static MEMO: FamilyMemo<Key, Choice> = FamilyMemo::new("encoder tuning memo poisoned");
+    &MEMO
+}
+
+struct EncoderFamily<'a> {
+    device: &'a CudaDevice,
+    shape: Shape,
+}
+
+impl TunableFamily for EncoderFamily<'_> {
+    type Key = Key;
+    type Choice = Choice;
+
+    fn family_name(&self) -> &'static str {
+        FAMILY
     }
-    if !autotune {
-        return Ok(Resolved {
-            choice: shape.baseline(),
-            from_table: false,
-            stored: false,
-        });
+
+    fn is_persistable(&self, key: &Self::Key) -> bool {
+        key.driver_build.is_some()
     }
-    let Some(entry) = tune_shape(device, key.clone())? else {
-        return Ok(Resolved {
-            choice: shape.baseline(),
-            from_table: false,
-            stored: false,
-        });
-    };
-    let stored = if key.driver_build.is_some() {
-        search::store(path.as_deref(), FAMILY, &entry);
+
+    fn hardware_default(&self, _hw: &HardwareContext) -> Self::Choice {
+        self.shape.baseline()
+    }
+
+    fn validate_record(&self, record: &Record<Self::Key, Self::Choice>) -> bool {
+        record.valid()
+    }
+
+    fn permits_search(&self) -> bool {
         true
-    } else {
-        false
-    };
-    let conf = &entry.evidence.confirmation;
-    tracing::debug!(
-        target: "infer::tuning",
-        ?shape,
-        selected = ?entry.evidence.selected,
-        from_table = false,
-        cold_speedup = conf.cold.speedup,
-        warm_speedup = conf.warm.speedup,
-        "encoder kernel choice measured"
-    );
+    }
+
+    fn measure(
+        &mut self,
+        _hw: &HardwareContext,
+        key: Self::Key,
+    ) -> Result<Option<Record<Self::Key, Self::Choice>>> {
+        tune_shape(self.device, key)
+    }
+}
+
+fn resolve_shape(device: &CudaDevice, shape: Shape, autotune: bool) -> Result<Resolved> {
+    let hw = HardwareContext::for_device(device)?;
+    let key = build_key(device, shape)?;
+    let mut family = EncoderFamily { device, shape };
+    let outcome =
+        TuningEngine::machine_local(&hw, autotune).resolve(&mut family, key, Some(memo()))?;
     Ok(Resolved {
-        choice: entry.evidence.selected,
-        from_table: false,
-        stored,
+        choice: outcome.choice,
+        from_table: matches!(
+            outcome.source,
+            ResolutionSource::ProcessMemo | ResolutionSource::TableCache
+        ),
+        stored: outcome.persisted,
     })
 }
 

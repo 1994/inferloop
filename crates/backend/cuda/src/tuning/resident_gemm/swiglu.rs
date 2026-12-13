@@ -2,16 +2,16 @@
 mod capture;
 mod evidence;
 use super::{
-    GemmConfig, GemmTrial, JIT_OPT_LEVEL, MeasurementOrder, PairedTimes, ResidentGemmKey,
-    ResidentTuningSession, Verification, WeightKey, ordered_times,
+    GemmConfig, GemmTrial, MeasurementOrder, ResidentGemmKey, ResidentTuningSession, Verification,
+    WeightKey, measure_cold_warm, require_release_jit,
 };
-use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::jit::JitOptions;
-use crate::kernel_source::runtime::Timing;
+use crate::device::CudaDevice;
 use crate::mlp::ProjectionWeight;
+use crate::tuning::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
+use crate::tuning::hardware::{FAMILY_NVFP4, HardwareContext};
 use crate::tuning::projection_budget::{ProjectionKind, ProjectionShape};
 use crate::tuning::search::{self, Record};
-use crate::tuning::{MAX_REPS, MIN_REPS, REP_MS, WARMUP_MS, resolve_table, table_path};
+use crate::tuning::tiles::rank_tiles_for_hardware;
 pub use capture::record;
 use capture::{Captured, key, verify};
 pub use evidence::Entry;
@@ -22,7 +22,6 @@ use infer_core::{Error, Result};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 /// Name of this family's records in the tuning table.
 pub const FAMILY: &str = "resident_swiglu";
@@ -58,10 +57,9 @@ const CONFIRMATIONS: usize = 2;
 pub fn search_trials(shape: ProjectionShape) -> usize {
     candidates(shape).count().saturating_sub(1) + CONFIRMATIONS
 }
-type Memo = Mutex<BTreeMap<ResidentGemmKey, GemmConfig>>;
-fn memo() -> &'static Memo {
-    static MEMO: OnceLock<Memo> = OnceLock::new();
-    MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
+fn memo() -> &'static FamilyMemo<ResidentGemmKey, GemmConfig> {
+    static MEMO: FamilyMemo<ResidentGemmKey, GemmConfig> = FamilyMemo::new("SwiGLU cache poisoned");
+    &MEMO
 }
 type Proofs = Mutex<BTreeMap<(ResidentGemmKey, Binding, GemmConfig), [Verification; 2]>>;
 fn proofs() -> &'static Proofs {
@@ -142,6 +140,76 @@ pub fn select(
         }
     }
 }
+struct SwigluFamily<'a> {
+    device: &'a CudaDevice,
+    weights: (&'a ProjectionWeight, &'a ProjectionWeight),
+    scales: (f32, f32),
+    shape: ProjectionShape,
+    session: &'a ResidentTuningSession,
+}
+
+impl TunableFamily for SwigluFamily<'_> {
+    type Key = ResidentGemmKey;
+    type Choice = GemmConfig;
+
+    fn family_name(&self) -> &'static str {
+        FAMILY
+    }
+
+    fn compatibility_family(&self) -> Option<&'static str> {
+        Some(FAMILY_NVFP4)
+    }
+
+    fn is_persistable(&self, key: &Self::Key) -> bool {
+        key.driver_build.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
+    fn hardware_default(&self, _hw: &HardwareContext) -> Self::Choice {
+        baseline()
+    }
+
+    fn validate_record(&self, record: &Record<Self::Key, Self::Choice>) -> bool {
+        valid(record)
+    }
+
+    fn prioritize_candidates(
+        &self,
+        hw: &HardwareContext,
+        candidates: Vec<Self::Choice>,
+    ) -> Vec<Self::Choice> {
+        let mut tiles: Vec<[usize; 2]> = candidates.iter().map(|c| c.tile()).collect();
+        rank_tiles_for_hardware(&mut tiles, self.shape[0], self.shape[1], hw);
+        let mut ordered = Vec::with_capacity(candidates.len());
+        for tile in tiles {
+            for &candidate in &candidates {
+                if candidate.tile() == tile && !ordered.contains(&candidate) {
+                    ordered.push(candidate);
+                }
+            }
+        }
+        ordered
+    }
+
+    fn permits_search(&self) -> bool {
+        true
+    }
+
+    fn measure(
+        &mut self,
+        hw: &HardwareContext,
+        key: Self::Key,
+    ) -> Result<Option<Record<Self::Key, Self::Choice>>> {
+        tune_with_hw(
+            self.device,
+            self.weights,
+            self.scales,
+            key,
+            self.session,
+            Some(hw),
+        )
+    }
+}
+
 fn resolve(
     device: &CudaDevice,
     weights: (&ProjectionWeight, &ProjectionWeight),
@@ -153,77 +221,27 @@ fn resolve(
     if !compatible(baseline(), shape) {
         return Err(Error::invalid("SwiGLU fusion geometry"));
     }
+    let hw = HardwareContext::for_device(device)?;
     let key = key(device, shape)?;
-    let cached = memo()
-        .lock()
-        .map_err(|_| Error::invariant("SwiGLU cache poisoned"))?
-        .get(&key)
-        .copied();
-    if let Some(config) = cached {
-        let config = verified(device, weights, scales, &key, config)?;
-        session.complete_projection(ProjectionKind::Swiglu, shape)?;
-        return Ok(config);
+    let mut family = SwigluFamily {
+        device,
+        weights,
+        scales,
+        shape,
+        session,
+    };
+    let outcome = TuningEngine::machine_local(&hw, autotune).resolve(
+        &mut family,
+        key.clone(),
+        Some(memo()),
+    )?;
+    if matches!(outcome.source, ResolutionSource::HardwareDefault) {
+        return Ok(outcome.choice);
     }
-    let path = table_path();
-    let table = if key.driver_build.is_some() {
-        resolve_table(path.as_deref())?
-    } else {
-        None
-    };
-    let entry = table
-        .as_ref()
-        .and_then(|table| search::lookup(table, FAMILY, &key, valid));
-    let (config, source) = if let Some(entry) = entry {
-        (entry.evidence.selected, "table-cache")
-    } else if !autotune {
-        return Ok(baseline());
-    } else {
-        let Some(entry) = tune(device, weights, scales, key.clone(), session)? else {
-            return Ok(baseline());
-        };
-        let config = entry.evidence.selected;
-        let cached = key.driver_build.is_some() && search::store(path.as_deref(), FAMILY, &entry);
-        tracing::debug!(target: "infer::tuning", ?shape, ?config, cached,
-            cold_speedup=entry.evidence.confirmation.cold.speedup,
-            warm_speedup=entry.evidence.confirmation.warm.speedup, "fused SwiGLU measured tile");
-        (config, "measured")
-    };
-    memo()
-        .lock()
-        .map_err(|_| Error::invariant("SwiGLU cache poisoned"))?
-        .insert(key.clone(), config);
-    let config = verified(device, weights, scales, &key, config)?;
+    let config = verified(device, weights, scales, &key, outcome.choice)?;
     session.complete_projection(ProjectionKind::Swiglu, shape)?;
-    tracing::debug!(target: "infer::tuning", ?shape, ?config, source, "fused SwiGLU tile selected");
+    tracing::debug!(target: "infer::tuning", ?shape, ?config, ?outcome.source, "fused SwiGLU tile selected");
     Ok(config)
-}
-fn measure(
-    device: &CudaDevice,
-    baseline: &Captured,
-    candidate: &Captured,
-    cold: bool,
-    order: MeasurementOrder,
-) -> Result<PairedTimes> {
-    let options = Timing {
-        warmup: Duration::from_millis(WARMUP_MS),
-        rep: Duration::from_millis(REP_MS),
-        min_reps: MIN_REPS,
-        max_reps: MAX_REPS,
-        clear_l2: cold,
-    };
-    let (first, second) = match order {
-        MeasurementOrder::BaselineFirst => (baseline, candidate),
-        MeasurementOrder::CandidateFirst => (candidate, baseline),
-        MeasurementOrder::Unspecified => {
-            return Err(Error::invalid("SwiGLU measurement arm order"));
-        }
-    };
-    let run = |graph: &Captured| device.tile().sync(graph.graph.launch());
-    let (a, b) = device
-        .tile()
-        .time_paired(&options, || run(first), || run(second))
-        .map_err(device_error)?;
-    ordered_times(a.times_ms(), b.times_ms(), order)
 }
 struct Search<'a> {
     device: &'a CudaDevice,
@@ -238,12 +256,13 @@ impl Search<'_> {
         let candidate = Captured::new(self.device, self.weights, self.scales, self.shape, config)?;
         candidate.run(self.device)?;
         verify(&candidate.bytes(self.device)?, self.expected)?;
-        let measured = GemmTrial {
-            choice: config,
+        let measured = measure_cold_warm(
+            self.device,
+            &self.base.graph,
+            &candidate.graph,
+            config,
             order,
-            cold: measure(self.device, self.base, &candidate, true, order)?,
-            warm: measure(self.device, self.base, &candidate, false, order)?,
-        };
+        )?;
         verify(&candidate.bytes(self.device)?, self.expected)?;
         self.check_baseline()?;
         Ok(measured)
@@ -253,28 +272,21 @@ impl Search<'_> {
         verify(&self.base.bytes(self.device)?, self.expected)
     }
 }
-pub(super) fn tune(
+fn tune_with_hw(
     device: &CudaDevice,
     weights: (&ProjectionWeight, &ProjectionWeight),
     scales: (f32, f32),
     key: ResidentGemmKey,
     session: &ResidentTuningSession,
+    hw: Option<&HardwareContext>,
 ) -> Result<Option<Entry>> {
-    let compile = JitOptions::default();
-    if cfg!(debug_assertions)
-        || compile.device_debug()
-        || compile.opt_level().is_some_and(|opt| opt != JIT_OPT_LEVEL)
-    {
-        return Err(Error::invalid(
-            "SwiGLU tuning requires release and CUDA JIT O3",
-        ));
-    }
     let shape = [key.m, key.n, key.k];
     session.plan_projection(ProjectionKind::Swiglu, shape, search_trials(shape))?;
     let _search = session.projection_search()?;
     if session.exhausted(&key) {
         return Ok(None);
     }
+    require_release_jit("SwiGLU")?;
     let base = Captured::new(device, weights, scales, shape, baseline())?;
     base.run(device)?;
     let expected = base.bytes(device)?;
@@ -287,8 +299,22 @@ pub(super) fn tune(
         base: &base,
         expected: &expected,
     };
+    let mut proto = protocol(shape);
+    if let Some(hw) = hw {
+        let mut tiles: Vec<[usize; 2]> = proto.candidates.iter().map(|c| c.tile()).collect();
+        rank_tiles_for_hardware(&mut tiles, shape[0], shape[1], hw);
+        let mut ranked = Vec::with_capacity(proto.candidates.len());
+        for tile in tiles {
+            for &candidate in &proto.candidates {
+                if candidate.tile() == tile && !ranked.contains(&candidate) {
+                    ranked.push(candidate);
+                }
+            }
+        }
+        proto.candidates = ranked;
+    }
     let Some(evidence) = search::run(
-        &protocol(shape),
+        &proto,
         || !session.exhausted(&key),
         |config, order| search.trial(config, order),
         |config, error| {

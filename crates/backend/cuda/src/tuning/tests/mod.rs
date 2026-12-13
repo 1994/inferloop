@@ -1,12 +1,19 @@
+use super::legacy_gemv::{MeasuredTilings, TilingKey};
+use super::store::persist;
 use super::*;
+use crate::benchmark::Trial;
+use crate::strategy::LinearTiling;
+use infer_core::{Error, Result};
+use std::collections::BTreeMap;
 use std::env::temp_dir;
-use std::fs::create_dir;
-use std::fs::read_dir;
-use std::fs::read_to_string;
-use std::fs::remove_dir_all;
-use std::fs::write;
+use std::fs::{create_dir, read_dir, read_to_string, remove_dir_all, write};
 use std::io::Error as IoError;
+use std::path::PathBuf;
 use std::process::id;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 const DEVICE_A: &str = "test-a|sm_90|81920MiB";
 const DEVICE_B: &str = "test-b|sm_120|32768MiB";
@@ -268,7 +275,9 @@ fn shipped_baseline_answers_only_the_device_it_was_measured_on() -> Result<()> {
     Ok(())
 }
 
+mod engine;
 mod greedy;
+mod hardware;
 mod nvfp4_lt;
 mod preparation;
 mod projection_budget;

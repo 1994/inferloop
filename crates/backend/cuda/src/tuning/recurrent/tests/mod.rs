@@ -1,4 +1,6 @@
 use super::*;
+use crate::device::device_error;
+use crate::tuning::resident_gemm::{PairedTimes, paired_times};
 use std::time::Instant;
 fn times(candidate: f32) -> PairedTimes {
     paired_times(&[2.0; MIN_REPS], &[candidate; MIN_REPS]).unwrap()
@@ -108,11 +110,7 @@ fn hardware_search_passes_independent_reference_and_reverse_confirmation() -> Re
     let selected = select(&device, shape, true, &ResidentTuningSession::default())
         .ok_or_else(|| Error::invalid("hardware selection unexpectedly rejected"))?;
     let entry = memo()
-        .lock()
-        .map_err(|_| Error::invariant("test tuning cache poisoned"))?
-        .values()
-        .find(|x| x.key.shape == shape)
-        .cloned()
+        .find_value(|x| x.key.shape == shape)?
         .ok_or_else(|| Error::invalid("hardware search did not complete evidence"))?;
     assert_eq!(entry.evidence.selected, selected);
     assert!(entry.valid());

@@ -1,29 +1,24 @@
 //! Exact integer greedy reductions: per-device geometry search with independent confirmation.
-use super::resident_gemm::{MeasurementOrder, PairedTimes, ResidentTuningSession, paired_times};
+use super::engine::{FamilyMemo, TunableFamily, TuningEngine};
+use super::hardware::HardwareContext;
+use super::measure::{MIN_REPS, measure_cold_warm, require_release_jit};
+use super::resident_gemm::{MeasurementOrder, ResidentTuningSession};
 use super::search::{self, Evidence, FormerTrial, Protocol, Record};
-use super::{MAX_REPS, MIN_REPS, REP_MS, WARMUP_MS};
-use crate::kernel_source::jit::JitOptions;
-use crate::kernel_source::runtime::Timing;
+use crate::device::CudaDevice;
 use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::tuning::preparation::driver_build;
-use crate::{
-    device::{CudaDevice, device_error},
-    resident::greedy::{Greedy, TILE_SEARCH},
-};
+use crate::resident::greedy::{Greedy, TILE_SEARCH};
 use infer_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
-    time::Duration,
 };
 
 pub(super) const BASELINE_TILE: usize = TILE_SEARCH[0];
 const SCHEMA: &str = "f32-total-cmp:lowest-index:all-finite:two-stage-u32-bounded-offset-v3";
 const SAMPLE_PERIOD: usize = 257;
 const SAMPLE_CENTER: i16 = 128;
-const JIT_OPT_LEVEL: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Key {
@@ -54,10 +49,9 @@ impl Entry {
                 .valid(&protocol(), |tile| TILE_SEARCH.contains(&tile))
     }
 }
-type Memo = Mutex<BTreeMap<Key, Entry>>;
-fn memo() -> &'static Memo {
-    static MEMO: OnceLock<Memo> = OnceLock::new();
-    MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
+fn memo() -> &'static FamilyMemo<Key, Entry> {
+    static MEMO: FamilyMemo<Key, Entry> = FamilyMemo::new("greedy tuning cache poisoned");
+    &MEMO
 }
 
 #[derive(Deserialize)]
@@ -130,20 +124,60 @@ pub(super) fn key(device: &CudaDevice, rows: usize, vocabulary: usize) -> Result
 }
 
 fn build_key(device: &CudaDevice, rows: usize, vocabulary: usize) -> Result<Key> {
+    let hw = HardwareContext::for_device(device)?;
     let mut identities = Vec::new();
     for tile in TILE_SEARCH {
         let greedy = Greedy::new(device, rows, vocabulary, tile)?;
         identities.push(greedy.fingerprint(device)?);
     }
     Ok(Key {
-        hardware: serde_json::to_string(device.profile()?).map_err(device_error)?,
-        driver_version: CudaDevice::driver_version()?,
-        driver_build: driver_build(),
+        hardware: hw.hardware_json().to_owned(),
+        driver_version: hw.driver_api(),
+        driver_build: hw.driver_build_owned(),
         kernel_fingerprint: format!("{SCHEMA}:{}", identities.join(":")),
         rows,
         vocabulary,
     })
 }
+
+struct GreedyFamily<'a> {
+    device: &'a CudaDevice,
+    session: &'a ResidentTuningSession,
+}
+
+impl TunableFamily for GreedyFamily<'_> {
+    type Key = Key;
+    type Choice = usize;
+
+    fn family_name(&self) -> &'static str {
+        FAMILY
+    }
+
+    fn is_persistable(&self, key: &Self::Key) -> bool {
+        key.driver_build.is_some()
+    }
+
+    fn hardware_default(&self, _hw: &HardwareContext) -> Self::Choice {
+        BASELINE_TILE
+    }
+
+    fn validate_record(&self, record: &Record<Self::Key, Self::Choice>) -> bool {
+        record.valid()
+    }
+
+    fn permits_search(&self) -> bool {
+        self.session.permits_greedy_search()
+    }
+
+    fn measure(
+        &mut self,
+        _hw: &HardwareContext,
+        key: Self::Key,
+    ) -> Result<Option<Record<Self::Key, Self::Choice>>> {
+        tune(self.device, key, self.session)
+    }
+}
+
 /// Select before capture; incomplete or rejected measurements retain a portable baseline.
 pub(crate) fn select(
     device: &CudaDevice,
@@ -167,50 +201,12 @@ fn resolve(
     autotune: bool,
     session: &ResidentTuningSession,
 ) -> Result<usize> {
+    let hw = HardwareContext::for_device(device)?;
     let key = key(device, rows, vocabulary)?;
-    let cached = memo()
-        .lock()
-        .map_err(|_| Error::invariant("greedy tuning cache poisoned"))?
-        .get(&key)
-        .filter(|entry| entry.valid())
-        .map(|entry| entry.evidence.selected);
-    if let Some(selected) = cached {
-        return Ok(selected);
-    }
-    let path = super::table_path();
-    let table = if key.driver_build.is_some() {
-        super::resolve_table(path.as_deref())?
-    } else {
-        None
-    };
-    if let Some(entry) = table
-        .as_ref()
-        .and_then(|table| search::lookup(table, FAMILY, &key, Entry::valid))
-    {
-        let selected = entry.evidence.selected;
-        memo()
-            .lock()
-            .map_err(|_| Error::invariant("greedy tuning cache poisoned"))?
-            .insert(key, entry);
-        return Ok(selected);
-    }
-    if !autotune || !session.permits_greedy_search() {
-        return Ok(BASELINE_TILE);
-    }
-    let Some(entry) = tune(device, key.clone(), session)? else {
-        return Ok(BASELINE_TILE);
-    };
-    let cached = key.driver_build.is_some() && search::store(path.as_deref(), FAMILY, &entry);
-    let evidence = &entry.evidence;
-    tracing::debug!(target:"infer::tuning", ?key, tile=evidence.selected, cached,
-        cold_speedup=evidence.confirmation.cold.speedup, warm_speedup=evidence.confirmation.warm.speedup,
-        "greedy reduction selected");
-    let selected = evidence.selected;
-    memo()
-        .lock()
-        .map_err(|_| Error::invariant("greedy tuning cache poisoned"))?
-        .insert(key, entry);
-    Ok(selected)
+    let mut family = GreedyFamily { device, session };
+    let outcome =
+        TuningEngine::machine_local(&hw, autotune).resolve(&mut family, key, Some(memo()))?;
+    Ok(outcome.choice)
 }
 
 pub(super) struct Captured {
@@ -236,36 +232,6 @@ impl Captured {
         Ok(())
     }
 }
-fn measure(
-    device: &CudaDevice,
-    base: &Captured,
-    candidate: &Captured,
-    clear_l2: bool,
-    order: MeasurementOrder,
-) -> Result<PairedTimes> {
-    let options = Timing {
-        warmup: Duration::from_millis(WARMUP_MS),
-        rep: Duration::from_millis(REP_MS),
-        min_reps: MIN_REPS,
-        max_reps: MAX_REPS,
-        clear_l2,
-    };
-    let run = |graph: &Captured| device.tile().sync(graph.graph.launch());
-    let candidate_first = order == MeasurementOrder::CandidateFirst;
-    let (first, second) = if candidate_first {
-        (candidate, base)
-    } else {
-        (base, candidate)
-    };
-    let (a, b) = device
-        .tile()
-        .time_paired(&options, || run(first), || run(second))
-        .map_err(device_error)?;
-    let (baseline, candidate) = if candidate_first { (b, a) } else { (a, b) };
-    paired_times(baseline.times_ms(), candidate.times_ms())
-        .filter(|times| times.baseline_ms.len() >= MIN_REPS)
-        .ok_or_else(|| Error::invalid("greedy paired timing samples"))
-}
 struct Search<'a> {
     device: &'a CudaDevice,
     input: &'a Allocation<f32>,
@@ -277,12 +243,8 @@ impl Search<'_> {
     fn trial(&self, tile: usize, order: MeasurementOrder) -> Result<Trial> {
         let candidate = Captured::new(self.device, self.input, self.shape, tile)?;
         candidate.verify(self.device, self.expected)?;
-        let trial = Trial {
-            choice: tile,
-            order,
-            cold: measure(self.device, self.base, &candidate, true, order)?,
-            warm: measure(self.device, self.base, &candidate, false, order)?,
-        };
+        let trial =
+            measure_cold_warm(self.device, &self.base.graph, &candidate.graph, tile, order)?;
         candidate.verify(self.device, self.expected)?;
         Ok(trial)
     }
@@ -305,13 +267,7 @@ pub(super) fn tune(
     key: Key,
     session: &ResidentTuningSession,
 ) -> Result<Option<Entry>> {
-    let compile = JitOptions::default();
-    if cfg!(debug_assertions)
-        || compile.device_debug()
-        || compile
-            .opt_level()
-            .is_some_and(|level| level != JIT_OPT_LEVEL)
-    {
+    if require_release_jit("greedy").is_err() {
         return Ok(None);
     }
     let (values, expected) = fixture(key.rows, key.vocabulary)?;

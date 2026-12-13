@@ -1,4 +1,5 @@
 use super::*;
+use crate::tuning::resident_gemm::PairedTimes;
 use crate::tuning::search::{self, Evidence};
 use crate::tuning::{MIN_REPS, TilingTable};
 

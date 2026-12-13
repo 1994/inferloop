@@ -5,8 +5,10 @@ use self::{
     capture::Buffers,
     evidence::{Entry, FAMILY, Key, Shape, protocol},
 };
+use super::measure::require_release_jit;
 use super::resident_gemm::ResidentTuningSession;
 use super::search;
+use super::store::TuningStore;
 use crate::constants::PREFILL_LANES;
 use crate::kernel_source::jit::JitOptions;
 use crate::{device::CudaDevice, resident::ProgramWeights};
@@ -127,27 +129,21 @@ fn resolve(
         return Ok(());
     }
     let key = Buffers::key(device, shape)?;
-    let path = super::table_path();
-    let table = if key.driver_build.is_some() {
-        super::resolve_table(path.as_deref())?
-    } else {
-        None
-    };
-    let cached = table
-        .as_ref()
-        .and_then(|table| search::lookup(table, FAMILY, &key, Entry::valid));
+    let store = TuningStore::machine_local();
+    let persistable = key.driver_build.is_some();
+    let cached = store.lookup(FAMILY, &key, persistable, Entry::valid)?;
     let from_table = cached.is_some();
     let entry = if cached.is_some() {
         cached
     } else if autotune && session.permits_norm_search() {
-        tune(device, key.clone(), session)?
+        tune(device, key, session)?
     } else {
         None
     };
     let selected = entry.as_ref().map_or(UNMEASURED, |e| e.evidence.selected);
     if let Some(entry) = &entry {
-        if !from_table && key.driver_build.is_some() {
-            search::store(path.as_deref(), FAMILY, entry);
+        if !from_table {
+            store.save(FAMILY, entry, persistable);
         }
         let confirmation = &entry.evidence.confirmation;
         tracing::debug!(target:"infer::tuning",?shape,occupancy=selected,from_table,
@@ -171,17 +167,7 @@ pub(super) fn tune(
     key: Key,
     session: &ResidentTuningSession,
 ) -> Result<Option<Entry>> {
-    let compile = JitOptions::default();
-    if cfg!(debug_assertions)
-        || compile.device_debug()
-        || compile
-            .opt_level()
-            .is_some_and(|n| n != capture::JIT_OPT_LEVEL)
-    {
-        return Err(Error::invalid(
-            "gated norm timing requires release CUDA JIT O3",
-        ));
-    }
+    require_release_jit("gated norm")?;
     let buffers = Buffers::new(device, key.shape)?;
     let baseline = buffers.capture(device, BASELINE)?;
     let expected = buffers.read(device, &baseline)?;
