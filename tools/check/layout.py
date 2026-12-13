@@ -390,9 +390,13 @@ def check_host_architecture_names(root=ROOT):
             )
             require(
                 ARCH_VARIANT_PATTERN.search(code) is None,
-                f"{CUDA_HOST}/{relative}:{lineno}: ask contract::target::Arch capabilities, not Arch::Sm* variants",
+                f"{CUDA_HOST}/{relative}:{lineno}: "
+                "ask contract::target::Arch capabilities, not Arch::Sm* variants",
             )
     kernels_src = root / "crates/backend/cuda-kernels/src"
+    if not kernels_src.exists():
+        print("CUDA host: only artifact catalogs name an architecture")
+        return
     for path in sorted(production_sources(kernels_src)):
         relative = path.relative_to(kernels_src).as_posix()
         if relative == ARCH_VARIANT_WHITELIST_ALLOW:
@@ -401,7 +405,8 @@ def check_host_architecture_names(root=ROOT):
             code = line.split("//", 1)[0]
             require(
                 ARCH_VARIANT_PATTERN.search(code) is None,
-                f"crates/backend/cuda-kernels/src/{relative}:{lineno}: ask Arch capability methods in target.rs instead of matching Arch::Sm*",
+                f"crates/backend/cuda-kernels/src/{relative}:{lineno}: "
+                "ask Arch capability methods in target.rs instead of matching Arch::Sm*",
             )
     print("CUDA host: only artifact catalogs name an architecture")
 
