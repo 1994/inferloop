@@ -108,7 +108,7 @@ impl Scratch {
 
 /// One pure decision shared by load-time tuning and admission pricing.
 ///
-/// The draft proposal program keeps its BF16 FlashInfer path. A target program is eligible under
+/// The draft proposal program keeps its BF16 `FlashInfer` path. A target program is eligible under
 /// `AttentionProfile::Bf16` on any supported KV dtype (BF16, F32, or FP8), and under
 /// `AttentionProfile::Fp16` only on FP8-packed KV with a supported target architecture.
 /// `AttentionProfile::Canonical` and unsupported geometries fall back to their existing paths.

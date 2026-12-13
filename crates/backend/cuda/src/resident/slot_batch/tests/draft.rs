@@ -9,7 +9,7 @@ use crate::strategy::default_tiling;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use cutile::half::bf16;
 use infer_core::OpId;
-use infer_ir::{DType, TensorNode, TensorOp, TensorSpec};
+use infer_ir::{DType, DeviceTimingMode, TensorNode, TensorOp, TensorSpec};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -127,7 +127,7 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
         rope_frequencies: BTreeMap::new(),
         ple_staging: None,
         exact_lm_head: None,
-        node_timing: false,
+        device_timing: DeviceTimingMode::Off,
     };
     Ok((graph, weights))
 }

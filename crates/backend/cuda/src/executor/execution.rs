@@ -2020,31 +2020,57 @@ impl Sequence {
             } else if let Some(draft) = self.draft.as_mut() {
                 draft.stale = true;
             }
-            for (lane, (hidden, row_logits)) in results.into_iter().enumerate() {
-                if speculate && !device_prime {
-                    priming.push((position + lane, tokens[offset + lane], hidden.clone()));
-                }
-                if self.readout == OutputReadout::Full {
-                    self.hidden.push(hidden);
-                }
-                if !row_logits.is_empty() {
-                    logits = row_logits;
-                }
-            }
+            self.collect_chunk_rows(
+                results,
+                position,
+                &tokens[offset..offset + count],
+                speculate && !device_prime,
+                &mut priming,
+                &mut logits,
+            );
             offset += count;
         }
-        if device_primed && let Some(spec) = self.speculation.as_mut() {
-            spec.last_hidden = profiling::phase_async(
-                ExecutionPhase::PrimeReadback,
-                spec.program.primed_hidden_async(),
-            )
-            .await?;
+        if device_primed {
+            self.read_primed_hidden().await?;
         }
         if !matches!(task.tokens, ExecutionInput::Decode { .. }) {
             self.prime_draft(&priming).await?;
         }
         task.tokens.commit(&mut self.history)?;
         Ok(self.output(readout, next_token, logits))
+    }
+
+    fn collect_chunk_rows(
+        &mut self,
+        results: Vec<(Vec<f32>, Vec<f32>)>,
+        position: usize,
+        chunk_tokens: &[u32],
+        queue_priming: bool,
+        priming: &mut Vec<(usize, u32, Vec<f32>)>,
+        logits: &mut Vec<f32>,
+    ) {
+        for (lane, (hidden, row_logits)) in results.into_iter().enumerate() {
+            if queue_priming {
+                priming.push((position + lane, chunk_tokens[lane], hidden.clone()));
+            }
+            if self.readout == OutputReadout::Full {
+                self.hidden.push(hidden);
+            }
+            if !row_logits.is_empty() {
+                *logits = row_logits;
+            }
+        }
+    }
+
+    async fn read_primed_hidden(&mut self) -> Result<()> {
+        if let Some(spec) = self.speculation.as_mut() {
+            spec.last_hidden = profiling::phase_async(
+                ExecutionPhase::PrimeReadback,
+                spec.program.primed_hidden_async(),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Turn the prompt graph's feature rows of the chunk just replayed into draft context,

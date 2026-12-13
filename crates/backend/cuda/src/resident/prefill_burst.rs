@@ -425,7 +425,7 @@ impl PromptBurst {
             Some(partials) => partials,
             None => builder.burst_partials()?,
         };
-        let mut profile = BatchBuilder::burst_profile(device, weights.node_timing);
+        let mut profile = BatchBuilder::burst_profile(device, weights);
         // `info_rows[0]` is unused: every sequential node resolves through its segment.
         let captured = builder.capture_burst(
             &mut storage.arena,

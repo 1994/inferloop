@@ -1,10 +1,10 @@
 //! Measurement commands.
 #[cfg(native_backend)]
 use super::{
-    BenchmarkOptions, DiagnoseOptions, ProfileOptions, backend, config, example, results,
-    run_to_idle, selected_engine, write_json,
+    BenchmarkOptions, DiagnoseOptions, ProfileOptions, backend, config, diagnose::diagnose,
+    example, results, run_to_idle, selected_engine, write_json,
 };
-use super::{CompareOptions, diagnose::diagnose, print, read_json};
+use super::{CompareOptions, print, read_json};
 #[cfg(native_backend)]
 use crate::constants::MAX_IDLE_TICKS;
 #[cfg(native_backend)]

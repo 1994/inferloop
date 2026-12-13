@@ -316,11 +316,7 @@ impl BatchBuilder<'_> {
         }
         let mut arena = slot_arena(self.device, self.graph, width)?;
         let (metadata_owner, metadata) = batched_metadata(self.device, width)?;
-        let mut profile = profile::SlotProfile::new(
-            self.device,
-            self.weights.node_timing,
-            self.weights.fusion.is_some(),
-        );
+        let mut profile = profile::SlotProfile::for_weights(self.device, self.weights);
         let mut fusion = fusion_batch::Workspace::allocate(self.device, self.weights, width)?;
         let graph = self.capture_slots(
             &mut arena,
@@ -825,10 +821,9 @@ impl BatchBuilder<'_> {
         let prefill_info = self.device.runtime().zeros(METADATA_FIELDS)?;
         let prefill_rotary = self.prompt_rotary()?;
         let is_draft = self.weights.fusion.is_some();
-        let mut profile =
-            profile::PrefillProfile::new(self.device, self.weights.node_timing, is_draft);
+        let mut profile = profile::PrefillProfile::for_weights(self.device, self.weights);
         let mut precise_profile = if !is_draft && self.weights.attention_profile.is_bf16() {
-            profile::PrefillProfile::new(self.device, self.weights.node_timing, false)
+            profile::PrefillProfile::for_weights(self.device, self.weights)
         } else {
             None
         };
@@ -1436,9 +1431,9 @@ impl BatchBuilder<'_> {
 
     pub(super) fn burst_profile(
         device: &CudaDevice,
-        node_timing: bool,
+        weights: &ProgramWeights,
     ) -> Option<profile::PrefillProfile> {
-        profile::PrefillProfile::new(device, node_timing, false)
+        profile::PrefillProfile::for_weights(device, weights)
     }
 
     pub(super) fn burst_partials(&self) -> Result<Partials> {

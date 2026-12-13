@@ -9,9 +9,12 @@ use crate::device::{CudaDevice, device_error};
 use crate::executor::profiling::record_node_segments;
 use crate::kernel_source::runtime::{CudaEvent, Device as Runtime};
 use crate::kernel_source::runtime::{record_event, timing_event};
+use crate::resident::ProgramWeights;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Recording;
-use infer_ir::{OpClass, TensorNode, TensorOp, TimedGraph, TimedPhase, TimedSegment};
+use infer_ir::{
+    DeviceTimingMode, OpClass, TensorNode, TensorOp, TimedGraph, TimedPhase, TimedSegment,
+};
 use std::collections::BTreeMap;
 use std::env::var;
 use std::env::var_os;
@@ -29,7 +32,7 @@ const MILLIS_PER_SECOND: f32 = 1000.0;
 const VERIFY_GRAPH_NAME: &str = "slot_verify";
 
 /// Variant labels reported through `BackendProvider::device_timing_variants`.
-pub(crate) const TIMING_VARIANTS: &[&str] = &[
+pub const TIMING_VARIANTS: &[&str] = &[
     "linear",
     "expert_linear",
     "attention",
@@ -245,7 +248,7 @@ fn elapsed_nanos(milliseconds: f32) -> Result<u64> {
     Ok(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX))
 }
 
-fn graph_kind(is_draft: bool) -> TimedGraph {
+const fn graph_kind(is_draft: bool) -> TimedGraph {
     if is_draft {
         TimedGraph::Draft
     } else {
@@ -265,6 +268,16 @@ pub(super) struct PrefillProfile {
 
 impl PrefillProfile {
     /// Enabled when `DeviceTimingMode::Node` is active or `INFER_CUDA_PREFILL_PROFILE` is set.
+    #[must_use]
+    pub(super) fn for_weights(device: &CudaDevice, weights: &ProgramWeights) -> Option<Self> {
+        Self::new(
+            device,
+            weights.device_timing == DeviceTimingMode::Node,
+            weights.fusion.is_some(),
+        )
+    }
+
+    /// Enabled when `node_timing` is active or `INFER_CUDA_PREFILL_PROFILE` is set.
     #[must_use]
     pub(super) fn new(device: &CudaDevice, node_timing: bool, is_draft: bool) -> Option<Self> {
         let path = var_os(PROFILE_ENV)
@@ -329,6 +342,15 @@ pub(super) struct SlotProfile {
 
 impl SlotProfile {
     /// Enabled when `DeviceTimingMode::Node` is active or `INFER_CUDA_PREFILL_PROFILE` is set.
+    pub(super) fn for_weights(device: &CudaDevice, weights: &ProgramWeights) -> Option<Self> {
+        Self::new(
+            device,
+            weights.device_timing == DeviceTimingMode::Node,
+            weights.fusion.is_some(),
+        )
+    }
+
+    /// Enabled when `node_timing` is active or `INFER_CUDA_PREFILL_PROFILE` is set.
     pub(super) fn new(device: &CudaDevice, node_timing: bool, is_draft: bool) -> Option<Self> {
         let path = var_os(PROFILE_ENV)
             .filter(|value| !value.is_empty())

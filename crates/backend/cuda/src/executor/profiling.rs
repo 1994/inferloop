@@ -149,7 +149,7 @@ fn transition(change: impl FnOnce(&mut DeviceTimer, &CudaDevice) -> infer_core::
 }
 
 /// Forward measured per-node graph segments to the active step timer when sampling.
-pub(crate) fn record_node_segments(segments: Vec<TimedSegment>) {
+pub fn record_node_segments(segments: Vec<TimedSegment>) {
     if segments.is_empty() {
         return;
     }

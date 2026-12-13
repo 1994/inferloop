@@ -22,7 +22,9 @@ use cutile::half::bf16;
 use infer_core::{Error, Result};
 use infer_core::{OpId, TensorId};
 use infer_ir::{DType, TensorNode, TensorSpec};
-use infer_ir::{DataflowGraph, OutputReadout, StateKind, TensorOp, TensorStorage};
+use infer_ir::{
+    DataflowGraph, DeviceTimingMode, OutputReadout, StateKind, TensorOp, TensorStorage,
+};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -54,7 +56,7 @@ fn fixture_weights() -> ProgramWeights {
         rope_frequencies: BTreeMap::new(),
         ple_staging: None,
         exact_lm_head: None,
-        node_timing: false,
+        device_timing: DeviceTimingMode::Off,
     }
 }
 

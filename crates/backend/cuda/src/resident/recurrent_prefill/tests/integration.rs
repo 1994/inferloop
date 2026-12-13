@@ -13,7 +13,10 @@ use crate::{
 use cutile::half::bf16;
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::ValueHeadOrder;
-use infer_ir::{DType, DataflowGraph, StateKind, TensorNode, TensorOp, TensorSpec, TensorStorage};
+use infer_ir::{
+    DType, DataflowGraph, DeviceTimingMode, StateKind, TensorNode, TensorOp, TensorSpec,
+    TensorStorage,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -91,7 +94,7 @@ fn fixture_at(
         rope_frequencies: BTreeMap::new(),
         ple_staging: None,
         exact_lm_head: None,
-        node_timing: false,
+        device_timing: DeviceTimingMode::Off,
     };
     Ok((graph, weights))
 }

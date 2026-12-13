@@ -594,6 +594,7 @@ impl Engine {
     /// Ingest `rows` prompt features starting at `position` into one ring.
     /// # Errors
     /// Rejects a short feature tensor or ring and reports CUDA failures.
+    #[cfg(test)]
     pub async fn ingest_prompt(
         &mut self,
         device: &CudaDevice,
