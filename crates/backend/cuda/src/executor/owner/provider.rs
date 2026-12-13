@@ -1,6 +1,7 @@
 use super::CudaBackend;
 use crate::executor::{CudaTicket, submission::TicketState, validation::check_program};
 use crate::features;
+use crate::resident::profile::TIMING_VARIANTS;
 use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_ir::ExecutableEncoding::GroupedInt;
 use infer_ir::{
@@ -232,6 +233,12 @@ impl BackendProvider for CudaBackend {
     }
     fn device_timing(&self, ticket: &CudaTicket) -> Option<infer_ir::DeviceTimingSample> {
         ticket.device_timing.clone()
+    }
+    fn device_timing_variants(&self) -> Vec<String> {
+        TIMING_VARIANTS
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect()
     }
     fn poll(&mut self, ticket: &mut CudaTicket) -> Result<Option<Vec<TaskOutput>>> {
         if !Arc::ptr_eq(&self.owner, &ticket.owner)

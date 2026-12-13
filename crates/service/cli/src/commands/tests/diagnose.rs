@@ -280,3 +280,87 @@ fn cli_parses_diagnose_subcommand_forms() {
         _ => panic!("expected Diagnose command"),
     }
 }
+
+#[test]
+fn aggregate_hotspots_falls_back_to_phase_intervals_without_segments() {
+    let query = DeviceTimelineQuery {
+        records: vec![StepTimeline {
+            sequence: 1,
+            step: 1,
+            program: 1,
+            completed_us: 2500,
+            sample: DeviceTimingSample {
+                rows: 64,
+                intervals: vec![
+                    TimedInterval {
+                        phase: TimedPhase::Prefill,
+                        start_ns: 0,
+                        duration_ns: 1_500_000,
+                    },
+                    TimedInterval {
+                        phase: TimedPhase::Decode,
+                        start_ns: 1_500_000,
+                        duration_ns: 500_000,
+                    },
+                ],
+                segments: Vec::new(),
+                host: Vec::new(),
+            },
+        }],
+        next: 1,
+        evicted: 0,
+        variants: Vec::new(),
+    };
+    let phases = aggregate_hotspots(&query);
+    assert_eq!(phases.len(), 2);
+    assert_eq!(phases[0].phase, "prefill");
+    assert_eq!(phases[0].entries[0].op, "phase_total");
+    assert!((phases[0].entries[0].total_us - 1500.0).abs() < 1e-6);
+    assert_eq!(phases[1].phase, "decode");
+    assert!((phases[1].entries[0].total_us - 500.0).abs() < 1e-6);
+}
+
+#[test]
+fn cli_parses_unified_profile_and_legacy_journal_forms() {
+    let unified = Cli::try_parse_from([
+        "infer",
+        "profile",
+        "/models/qwen",
+        "--prompt-tokens",
+        "128",
+        "--output",
+        "/tmp/profile.json",
+    ])
+    .and_then(Cli::into_command)
+    .expect("parse unified profile");
+    match unified {
+        Command::Profile(opts) => {
+            assert_eq!(opts.model_path.as_deref(), Some(Path::new("/models/qwen")));
+            assert!(opts.journal.is_none());
+            assert_eq!(opts.output.as_deref(), Some(Path::new("/tmp/profile.json")));
+            assert_eq!(opts.prompt_tokens, 128);
+        }
+        _ => panic!("expected Profile command"),
+    }
+
+    let legacy = Cli::try_parse_from([
+        "infer",
+        "profile",
+        "--journal",
+        "/tmp/journal.json",
+        "--output",
+        "/tmp/trace.json",
+    ])
+    .and_then(Cli::into_command)
+    .expect("parse journal profile");
+    match legacy {
+        Command::Profile(opts) => {
+            assert_eq!(
+                opts.journal.as_deref(),
+                Some(Path::new("/tmp/journal.json"))
+            );
+            assert_eq!(opts.output.as_deref(), Some(Path::new("/tmp/trace.json")));
+        }
+        _ => panic!("expected Profile command"),
+    }
+}

@@ -316,7 +316,11 @@ impl BatchBuilder<'_> {
         }
         let mut arena = slot_arena(self.device, self.graph, width)?;
         let (metadata_owner, metadata) = batched_metadata(self.device, width)?;
-        let mut profile = profile::SlotProfile::from_env(self.device);
+        let mut profile = profile::SlotProfile::new(
+            self.device,
+            self.weights.node_timing,
+            self.weights.fusion.is_some(),
+        );
         let mut fusion = fusion_batch::Workspace::allocate(self.device, self.weights, width)?;
         let graph = self.capture_slots(
             &mut arena,
@@ -820,13 +824,14 @@ impl BatchBuilder<'_> {
         let (metadata_owner, metadata) = batched_metadata(self.device, self.width)?;
         let prefill_info = self.device.runtime().zeros(METADATA_FIELDS)?;
         let prefill_rotary = self.prompt_rotary()?;
-        let mut profile = profile::PrefillProfile::from_env(self.device);
-        let mut precise_profile =
-            if self.weights.fusion.is_none() && self.weights.attention_profile.is_bf16() {
-                profile::PrefillProfile::from_env(self.device)
-            } else {
-                None
-            };
+        let is_draft = self.weights.fusion.is_some();
+        let mut profile =
+            profile::PrefillProfile::new(self.device, self.weights.node_timing, is_draft);
+        let mut precise_profile = if !is_draft && self.weights.attention_profile.is_bf16() {
+            profile::PrefillProfile::new(self.device, self.weights.node_timing, false)
+        } else {
+            None
+        };
         let captures = self.capture_prompt_readouts(
             &mut arena,
             (
@@ -1429,8 +1434,11 @@ impl BatchBuilder<'_> {
         )
     }
 
-    pub(super) fn burst_profile(device: &CudaDevice) -> Option<profile::PrefillProfile> {
-        profile::PrefillProfile::from_env(device)
+    pub(super) fn burst_profile(
+        device: &CudaDevice,
+        node_timing: bool,
+    ) -> Option<profile::PrefillProfile> {
+        profile::PrefillProfile::new(device, node_timing, false)
     }
 
     pub(super) fn burst_partials(&self) -> Result<Partials> {

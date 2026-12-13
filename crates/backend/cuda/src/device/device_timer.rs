@@ -7,7 +7,8 @@
 use super::{CudaDevice, device_error};
 use crate::kernel_source::runtime::Event;
 use infer_core::{Error, Result};
-use infer_ir::{DeviceTimingConfig, DeviceTimingSample, TimedInterval, TimedPhase};
+use infer_ir::{DeviceTimingConfig, DeviceTimingSample, TimedInterval, TimedPhase, TimedSegment};
+use std::mem::take;
 use std::time::Duration;
 
 /// Milliseconds per second, the unit conversion for `cuEventElapsedTime`.
@@ -22,6 +23,8 @@ pub struct DeviceTimer {
     stack: Vec<TimedPhase>,
     /// Event index and the phase owning the time after it.
     marks: Vec<(usize, TimedPhase)>,
+    /// Per-node segments recorded during the active step.
+    segments: Vec<TimedSegment>,
     /// Events reused across steps; grows to the most transitions one step has needed.
     events: Vec<Event>,
 }
@@ -36,6 +39,7 @@ impl DeviceTimer {
             rows: 0,
             stack: Vec::new(),
             marks: Vec::new(),
+            segments: Vec::new(),
             events: Vec::new(),
         }
     }
@@ -49,10 +53,18 @@ impl DeviceTimer {
         self.rows = u32::try_from(rows).unwrap_or(u32::MAX);
         self.stack.clear();
         self.marks.clear();
+        self.segments.clear();
         if self.sampling {
             self.mark(device, TimedPhase::Other)?;
         }
         Ok(())
+    }
+
+    /// Append per-node GPU segments measured inside one graph replay of the sampled step.
+    pub fn record_segments(&mut self, segments: impl IntoIterator<Item = TimedSegment>) {
+        if self.sampling {
+            self.segments.extend(segments);
+        }
     }
 
     /// `phase` owns the device time from now until it exits or a nested phase enters.
@@ -119,7 +131,7 @@ impl DeviceTimer {
         Ok(Some(DeviceTimingSample {
             rows: self.rows,
             intervals,
-            segments: Vec::new(),
+            segments: take(&mut self.segments),
             host: Vec::new(),
         }))
     }

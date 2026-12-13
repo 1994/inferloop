@@ -134,6 +134,7 @@ impl Fixture {
             exact_lm_head: None,
             mrope: false,
             prompt_scratch: PromptScratchRegistry::default(),
+            node_timing: false,
         };
         Ok(Self {
             graph,

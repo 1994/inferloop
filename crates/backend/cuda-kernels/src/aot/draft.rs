@@ -132,7 +132,7 @@ impl FatbinDraft {
         )
     }
 
-    fn mma_launch(rows: usize, outputs: usize) -> Result<((u32, u32, u32), (u32, u32, u32), bool)> {
+    fn mma_launch(rows: usize, outputs: usize) -> Result<MmaLaunch> {
         let wide = rows > MMA_SMALL_M;
         let (tile_m, tile_n, threads) = if wide {
             (MMA_WIDE_M, MMA_WIDE_N, MMA_WIDE_THREADS)
@@ -144,8 +144,19 @@ impl FatbinDraft {
             u32_of(rows.div_ceil(tile_m))?,
             1,
         );
-        Ok((grid, (threads, 1, 1), wide))
+        Ok(MmaLaunch {
+            grid,
+            threads: (threads, 1, 1),
+            wide,
+        })
     }
+}
+
+/// Launch configuration for a draft Tensor Core GEMM.
+struct MmaLaunch {
+    grid: (u32, u32, u32),
+    threads: (u32, u32, u32),
+    wide: bool,
 }
 
 impl Draft for FatbinDraft {
@@ -170,7 +181,11 @@ impl Draft for FatbinDraft {
         recording.retain(input);
 
         let entries = draft_entries(self.ordinal)?;
-        let (grid, threads, wide) = Self::mma_launch(rows, outputs)?;
+        let MmaLaunch {
+            grid,
+            threads,
+            wide,
+        } = Self::mma_launch(rows, outputs)?;
 
         match weight {
             DraftWeight::Dense(weights) => {

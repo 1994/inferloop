@@ -168,6 +168,7 @@ fn fixture_weights() -> ProgramWeights {
         rope_frequencies: BTreeMap::new(),
         ple_staging: None,
         exact_lm_head: None,
+        node_timing: false,
     }
 }
 

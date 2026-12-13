@@ -163,6 +163,8 @@ pub struct ProgramWeights {
     pub mrope: bool,
     /// Prompt-graph scratch shared by every sequence of this program.
     pub prompt_scratch: prompt_scratch::Registry,
+    /// Capture per-node CUDA event boundaries when `DeviceTimingMode::Node` is active.
+    pub node_timing: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

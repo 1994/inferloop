@@ -4,6 +4,27 @@ use infer_core::{Error, Result};
 use infer_ir::DeviceTimingConfig;
 use infer_ir::DeviceTimingMode;
 use infer_ir::TimedPhase::{Decode, Draft, Other, Verify};
+use infer_ir::{OpClass, TimedGraph, TimedSegment};
+
+#[test]
+fn unsampled_timer_ignores_recorded_segments() -> Result<()> {
+    let mut timer = DeviceTimer::new(DeviceTimingConfig {
+        mode: DeviceTimingMode::Node,
+        sample_every: 1,
+    });
+    timer.record_segments([TimedSegment {
+        phase: Decode,
+        graph: TimedGraph::Target,
+        node: Some(0),
+        op: OpClass::Projection,
+        layer: Some(0),
+        variant: Some(0),
+        start_ns: 0,
+        duration_ns: 500,
+    }]);
+    assert!(timer.sample()?.is_none());
+    Ok(())
+}
 
 #[test]
 fn each_stretch_belongs_to_the_phase_that_owned_its_start() {
@@ -57,6 +78,16 @@ fn sampled_steps_cover_nested_phases_and_unsampled_steps_record_nothing() -> Res
         timer.begin_step(&device, 3)?;
         timer.enter(&device, Verify)?;
         timer.enter(&device, Draft)?;
+        timer.record_segments([TimedSegment {
+            phase: Draft,
+            graph: TimedGraph::Draft,
+            node: Some(1),
+            op: OpClass::Projection,
+            layer: Some(0),
+            variant: Some(0),
+            start_ns: 0,
+            duration_ns: 420,
+        }]);
         timer.exit(&device)?;
         timer.exit(&device)?;
         timer.end_step(&device)?;
@@ -68,6 +99,8 @@ fn sampled_steps_cover_nested_phases_and_unsampled_steps_record_nothing() -> Res
         }
         let sample = sample.ok_or_else(|| Error::invariant("first step is sampled"))?;
         assert_eq!(sample.rows, 3);
+        assert_eq!(sample.segments.len(), 1);
+        assert_eq!(sample.segments[0].duration_ns, 420);
         let mut end = 0;
         for interval in &sample.intervals {
             assert_eq!(interval.start_ns, end);

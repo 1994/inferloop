@@ -21,7 +21,7 @@
     "cli": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 50,
+      "src_near": 52,
       "tests": 3
     },
     "compiler": {
@@ -39,7 +39,7 @@
     "cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 619,
+      "src_near": 620,
       "tests": 0
     },
     "cuda-cutile": {
@@ -270,11 +270,11 @@
     }
   ],
   "totals": {
-    "all": 1904,
+    "all": 1907,
     "benches": 0,
-    "src": 1407,
+    "src": 1410,
     "src_inline": 0,
-    "src_near": 1407,
+    "src_near": 1410,
     "tests": 497
   }
 }

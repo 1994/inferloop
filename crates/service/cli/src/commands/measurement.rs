@@ -1,10 +1,10 @@
 //! Measurement commands.
 #[cfg(native_backend)]
 use super::{
-    BenchmarkOptions, ProfileOptions, backend, config, example, results, run_to_idle,
-    selected_engine, write_json,
+    BenchmarkOptions, DiagnoseOptions, ProfileOptions, backend, config, example, results,
+    run_to_idle, selected_engine, write_json,
 };
-use super::{CompareOptions, print, read_json};
+use super::{CompareOptions, diagnose::diagnose, print, read_json};
 #[cfg(native_backend)]
 use crate::constants::MAX_IDLE_TICKS;
 #[cfg(native_backend)]
@@ -24,12 +24,34 @@ const MAX_BENCHMARK_REQUESTS: usize = 256;
 #[cfg(native_backend)]
 pub fn profile(options: ProfileOptions, backend_choice: backend::Selection) -> Result<()> {
     let ProfileOptions {
+        model_path,
+        package,
         journal,
         output,
         config: config_path,
-        package,
+        static_only,
+        matrix,
+        prompt_tokens,
+        decode_tokens,
+        json,
         host_memory_mib,
     } = options;
+    let Some(journal) = journal else {
+        let diagnose_options = DiagnoseOptions {
+            model_path,
+            package,
+            static_only,
+            matrix,
+            prompt_tokens,
+            decode_tokens,
+            json,
+            output,
+            host_memory_mib,
+        };
+        return diagnose(&diagnose_options, &backend_choice);
+    };
+    let output =
+        output.ok_or_else(|| Error::invalid("--output is required when profiling a --journal"))?;
     let actions: Vec<ReplayAction> = read_json(&journal)?;
     let mut engine = selected_engine(
         config(config_path.as_deref())?,

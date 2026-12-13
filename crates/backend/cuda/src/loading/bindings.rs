@@ -21,7 +21,9 @@ use crate::{
     resident::{FusionWeights, ProgramWeights, PromptScratchRegistry},
 };
 use infer_core::{Error, Fault, OpId, Result, TensorId, enter_step};
-use infer_ir::{DataflowGraph, KvCacheEncoding, TensorOp, TensorSpec, TensorStorage};
+use infer_ir::{
+    DataflowGraph, DeviceTimingMode, KvCacheEncoding, TensorOp, TensorSpec, TensorStorage,
+};
 use infer_model_input::mrope::axes as mrope_axes;
 use infer_models::{DeviceWeight, QuantizedPackage, TensorDtype, WeightSource};
 use std::collections::{BTreeMap, BTreeSet};
@@ -141,6 +143,7 @@ pub(super) fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> Progr
         rope_axes: BTreeMap::new(),
         mrope: false,
         prompt_scratch: PromptScratchRegistry::default(),
+        node_timing: options.device_timing.mode == DeviceTimingMode::Node,
     }
 }
 
@@ -587,6 +590,7 @@ fn draft_weights(
         rope_axes: BTreeMap::new(),
         mrope: false,
         prompt_scratch: PromptScratchRegistry::default(),
+        node_timing: target.node_timing,
     };
     for tensor in &graph.tensors {
         let TensorStorage::Weight { slot } = &tensor.storage else {

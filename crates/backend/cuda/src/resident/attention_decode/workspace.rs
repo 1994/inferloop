@@ -492,10 +492,9 @@ impl Workspace {
                     .insert((node.outputs[0], lanes), Choice::MmaF16);
                 continue;
             }
-            // The target experimental profiles are limited to FP8-packed KV. Only the draft
-            // proposal program keeps its existing F32-KV staging path, so a target graph that
-            // mixes FP8 and F32 attention cannot leak a profile into the F32 nodes.
-            if !fp8 && (self.mma.is_none() || weights.fusion.is_none()) {
+            // Target `AttentionProfile::Bf16` runs FlashInfer MMA on BF16/F32 KV whenever
+            // `self.mma` was loaded; Canonical and FP16 leave `self.mma` unset here.
+            if !fp8 && self.mma.is_none() {
                 continue;
             }
             let shape = Shape {
@@ -510,7 +509,14 @@ impl Workspace {
                     self.fp8_prefill_choices(device, shape, weights)
                 } else {
                     let choice = mma_f32_select(device, shape, false, &weights.resident_tuning);
-                    (choice, choice)
+                    (
+                        choice,
+                        if weights.fusion.is_none() {
+                            Choice::Simt
+                        } else {
+                            choice
+                        },
+                    )
                 }
             });
             #[cfg(test)]

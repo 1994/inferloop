@@ -773,7 +773,11 @@ impl BatchBuilder<'_> {
             usize::try_from(self.device.profile()?.arena_budget_bytes()).map_err(device_error)?,
         )?;
         let (metadata_owner, metadata) = batch::batched_metadata(self.device, lanes)?;
-        let mut profile = profile::SlotProfile::from_env(self.device);
+        let mut profile = profile::SlotProfile::new(
+            self.device,
+            self.weights.node_timing,
+            self.weights.fusion.is_some(),
+        );
         let shared = full.map(|graph| &graph.recurrent);
         let mut recurrent =
             RecurrentCapture::new(self, (&arena, roots), (slots, verify), fused, shared)?;

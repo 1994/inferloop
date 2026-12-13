@@ -5,7 +5,7 @@ use crate::device::CudaDevice;
 use crate::device::device_timer::DeviceTimer;
 use crate::loading::PooledServingQuote;
 use infer_core::StateId;
-use infer_ir::{ExecutionInput, ExecutionTask, TimedPhase};
+use infer_ir::{ExecutionInput, ExecutionTask, TimedPhase, TimedSegment};
 use std::collections::BTreeMap;
 use std::env::var_os;
 use std::fs::OpenOptions;
@@ -147,6 +147,25 @@ fn transition(change: impl FnOnce(&mut DeviceTimer, &CudaDevice) -> infer_core::
         }
     });
 }
+
+/// Forward measured per-node graph segments to the active step timer when sampling.
+pub(crate) fn record_node_segments(segments: Vec<TimedSegment>) {
+    if segments.is_empty() {
+        return;
+    }
+    TIMER.with(|slot| {
+        let Some(binding) = slot.borrow().clone() else {
+            return;
+        };
+        match binding.timer.lock() {
+            Ok(mut timer) => timer.record_segments(segments),
+            Err(error) => {
+                tracing::error!(target: "infer::profile", %error, "device timer poisoned");
+            }
+        }
+    });
+}
+
 fn record(records: Option<PhaseRecords>, name: &'static str, started: Option<Instant>) {
     if let (Some(records), Some(started)) = (records, started) {
         match records.lock() {
