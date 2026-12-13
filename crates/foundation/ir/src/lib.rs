@@ -27,8 +27,8 @@ pub use device_timing::{
     TimedPhase, TimedSegment,
 };
 pub use diagnostics::{
-    ConcurrencyInspection, ExecutionProfileInspection, ExecutionStats, KvCacheInspection,
-    LayerProbe, OpTrace,
+    ConcurrencyInspection, ExecutionProfileInspection, ExecutionStats, KernelDispatchEntry,
+    KvCacheInspection, LayerProbe, OpTrace, VendorLibraryStatus,
 };
 pub use execution::{
     CompiledOp, CostEstimate, DecisionWindow, DeferReason, DeferredWork, ExecutionIr,

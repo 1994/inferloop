@@ -1,6 +1,7 @@
 use infer_ir::{
-    DeviceTimingConfig, DeviceTimingMode, DeviceTimingSample, OpClass, TensorNode, TensorOp,
-    TimedGraph, TimedInterval, TimedPhase, TimedSegment,
+    DeviceTimingConfig, DeviceTimingMode, DeviceTimingSample, ExecutionProfileInspection,
+    KernelDispatchEntry, OpClass, TensorNode, TensorOp, TimedGraph, TimedInterval, TimedPhase,
+    TimedSegment, VendorLibraryStatus,
 };
 
 #[test]
@@ -113,4 +114,64 @@ fn classes_index_their_own_table_positions() {
         }),
         OpClass::Projection
     );
+}
+
+#[test]
+fn execution_profile_audit_fields_are_backward_compatible_and_round_trip() {
+    let legacy_json = r#"{
+        "prefill_width": 64,
+        "batch_width": 1,
+        "draft_depth": 0,
+        "automatic_prefill": true,
+        "arena_budget_bytes": 1024,
+        "attention_profile": "bf16"
+    }"#;
+    let legacy: ExecutionProfileInspection = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.kernel_dispatches, Vec::new());
+    assert_eq!(legacy.vendor_libraries, Vec::new());
+
+    let populated = ExecutionProfileInspection {
+        concurrency: None,
+        prefill_width: 64,
+        pooled_prefill_width: None,
+        batch_width: 1,
+        draft_depth: 0,
+        automatic_prefill: true,
+        arena_budget_bytes: 1024,
+        attention_profile: "bf16".to_owned(),
+        precise_prefix_positions: Some(0),
+        kernel_dispatches: vec![
+            KernelDispatchEntry {
+                graph: "target".to_owned(),
+                op: "linear".to_owned(),
+                format: "fp8-channel".to_owned(),
+                variant: "linear:fp8_channel_lt_or_mma".to_owned(),
+                count: 28,
+                fallback: false,
+                reason: None,
+            },
+            KernelDispatchEntry {
+                graph: "target".to_owned(),
+                op: "expert_linear".to_owned(),
+                format: "fp8-channel".to_owned(),
+                variant: "expert:row_fallback".to_owned(),
+                count: 84,
+                fallback: true,
+                reason: Some("unbatched_fp8_expert".to_owned()),
+            },
+        ],
+        vendor_libraries: vec![
+            VendorLibraryStatus {
+                name: "cublas".to_owned(),
+                available: true,
+            },
+            VendorLibraryStatus {
+                name: "cublasLt".to_owned(),
+                available: true,
+            },
+        ],
+    };
+    let encoded = serde_json::to_string(&populated).unwrap();
+    let decoded: ExecutionProfileInspection = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, populated);
 }

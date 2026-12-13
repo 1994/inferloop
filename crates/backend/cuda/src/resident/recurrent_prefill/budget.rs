@@ -12,14 +12,14 @@ use std::collections::BTreeSet;
 pub(super) const fn opted_in(weights: &ProgramWeights) -> bool {
     weights.chunked_recurrent
 }
-pub(super) fn enabled(weights: &ProgramWeights, opted_in: bool) -> bool {
+pub fn enabled(weights: &ProgramWeights, opted_in: bool) -> bool {
     // MoE retains scalar execution after its chunk kernel failed sanitizer parity.
     weights.expert_banks.is_empty()
         && (opted_in || (weights.input_scales.is_empty() && weights.fp8_inputs.is_empty()))
 }
 /// Only this exact F32 lowering is automatic for quantized recurrent projections.
 /// Other geometries retain their existing scalar or explicit diagnostic policy.
-pub(super) fn ordered(node: &TensorNode, weights: &ProgramWeights, lanes: usize) -> bool {
+pub fn ordered(node: &TensorNode, weights: &ProgramWeights, lanes: usize) -> bool {
     let TensorOp::Delta {
         key_heads,
         value_heads,

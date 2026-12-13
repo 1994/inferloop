@@ -23,8 +23,9 @@ use crate::constants::WIDE_PREFILL_LANES;
 use crate::device::DeviceProfile;
 
 use crate::device::image_preprocess::Capability as ImageCapability;
-use crate::device::{CudaImageProcessor as ImageProcessor, ImageBatch};
+use crate::device::{CudaImageProcessor as ImageProcessor, ImageBatch, cublaslt, vendor_fp8};
 use crate::resident::SharedPagedKv;
+use crate::resident::dispatch_audit;
 use crate::resident::slot_batch::SlotPool;
 use crate::tuning::attention::mma::prepare;
 use crate::tuning::encoder as encoder_tuning;
@@ -477,6 +478,24 @@ impl LoadedModel {
     /// Effective graph widths and speculation depth after automatic resolution.
     #[must_use]
     pub fn execution_profile(&self) -> infer_ir::ExecutionProfileInspection {
+        let mut kernel_dispatches = dispatch_audit::summarize(
+            "target",
+            &self.profile.architecture,
+            &self.graph,
+            &self.weights,
+            cublaslt::available(),
+            vendor_fp8::available(),
+        );
+        if let Some(draft) = &self.draft {
+            kernel_dispatches.extend(dispatch_audit::summarize(
+                "draft",
+                &self.profile.architecture,
+                &draft.graph,
+                &draft.weights,
+                cublaslt::available(),
+                vendor_fp8::available(),
+            ));
+        }
         infer_ir::ExecutionProfileInspection {
             concurrency: None,
             prefill_width: self.weights.prefill_width,
@@ -487,6 +506,8 @@ impl LoadedModel {
             arena_budget_bytes: self.profile.arena_budget_bytes(),
             attention_profile: self.weights.attention_profile.name().to_owned(),
             precise_prefix_positions: Some(precise_prefix_positions()),
+            kernel_dispatches,
+            vendor_libraries: dispatch_audit::vendor_libraries(),
         }
     }
 

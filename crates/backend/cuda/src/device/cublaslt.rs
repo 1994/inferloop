@@ -84,7 +84,7 @@ struct Api {
     reason = "Audited loader: opening the toolkit library the build already targets by its soname"
 )]
 fn open_library() -> Option<libloading::Library> {
-    for name in ["libcublas.so.13", "libcublas.so"] {
+    for name in ["libcublas.so.13", "libcublas.so.12", "libcublas.so"] {
         // SAFETY: dlopen of a toolkit soname; the library stays alive in `Api` for the process.
         if let Ok(library) = unsafe { libloading::Library::new(name) } {
             return Some(library);
