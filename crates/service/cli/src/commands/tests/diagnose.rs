@@ -6,7 +6,8 @@ use super::super::diagnose_render::render_with_color;
 use crate::arguments::{Cli, Command};
 use clap::Parser;
 use infer_ir::{
-    DeviceTimingSample, KernelDispatchEntry, OpClass, TimedGraph, TimedInterval, TimedPhase,
+    DeviceTimingSample, HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry,
+    KernelDispatchEntry, KernelTierStatus, OpClass, TimedGraph, TimedInterval, TimedPhase,
     TimedSegment,
 };
 use infer_observe::{DeviceTimelineQuery, StepTimeline};
@@ -132,8 +133,10 @@ fn human_renderer_surfaces_missing_libs_fallbacks_without_python_hints() {
     let report = DiagnoseReport {
         environment: EnvironmentSection {
             backend: "cuda",
+            driver_version: Some("CUDA 12.8".to_owned()),
             device: None,
             kernel_matrix: None,
+            compatibility: Vec::new(),
             vendor_libraries: vec![LibraryDiagnostic {
                 name: "cublasLt".to_owned(),
                 available: false,
@@ -145,6 +148,7 @@ fn human_renderer_surfaces_missing_libs_fallbacks_without_python_hints() {
             tuning_cache: None,
             note: None,
         },
+        compatibility_matrix: Vec::new(),
         model: Some(ModelAuditSection {
             path: "/models/Qwen3.5-27B-FP8".to_owned(),
             status: "DEGRADED".to_owned(),
@@ -185,13 +189,70 @@ fn human_renderer_surfaces_missing_libs_fallbacks_without_python_hints() {
 }
 
 #[test]
+fn human_renderer_renders_host_compatibility_and_matrix() {
+    let report = DiagnoseReport {
+        environment: EnvironmentSection {
+            backend: "cuda",
+            driver_version: Some("CUDA 13.5".to_owned()),
+            device: None,
+            kernel_matrix: Some(HardwareKernelMatrix {
+                architecture: "sm_90".to_owned(),
+                tiers: Vec::new(),
+            }),
+            compatibility: vec![
+                KernelCompatibilityEntry {
+                    family: "fp8_block_gemm".to_owned(),
+                    recipe: "fp8-block-128".to_owned(),
+                    status: KernelTierStatus::Active,
+                    variant: "proj_gemm_fp8_mma (native m16n8k32)".to_owned(),
+                    reason: None,
+                },
+                KernelCompatibilityEntry {
+                    family: "nvfp4_gemm".to_owned(),
+                    recipe: "nvfp4".to_owned(),
+                    status: KernelTierStatus::Fallback,
+                    variant: "proj_gemm_fp4_mma / decoded_bf16".to_owned(),
+                    reason: Some("requires sm_100+ (got sm_90)".to_owned()),
+                },
+            ],
+            vendor_libraries: Vec::new(),
+            tuning_cache: None,
+            note: None,
+        },
+        compatibility_matrix: vec![HardwareCompatibilityRow {
+            architecture: "sm_90".to_owned(),
+            label: "Hopper (H100/H200)".to_owned(),
+            driver_label: "CUDA 13.2+".to_owned(),
+            driver_api: 13_020,
+            entries: vec![KernelCompatibilityEntry {
+                family: "fp8_block_gemm".to_owned(),
+                recipe: "fp8-block-128".to_owned(),
+                status: KernelTierStatus::Active,
+                variant: "proj_gemm_fp8_mma (native m16n8k32)".to_owned(),
+                reason: None,
+            }],
+        }],
+        model: None,
+        runtime_probe: None,
+    };
+    let rendered = render_with_color(&report, false);
+    assert!(rendered.contains("Driver        CUDA 13.5"));
+    assert!(rendered.contains("[Kernel Compatibility (Current Host)] (1/2 active)"));
+    assert!(rendered.contains("fp8_block_gemm"));
+    assert!(rendered.contains("requires sm_100+ (got sm_90)"));
+    assert!(rendered.contains("[Compatibility Matrix (GPU x CUDA Driver)]"));
+    assert!(rendered.contains("Hopper (H100/H200) (sm_90)"));
+}
+
+#[test]
 fn cli_parses_diagnose_subcommand_forms() {
-    let env_only = Cli::try_parse_from(["infer", "diagnose", "--json"])
+    let env_only = Cli::try_parse_from(["infer", "diagnose", "--matrix", "--json"])
         .and_then(Cli::into_command)
         .expect("parse bare diagnose");
     match env_only {
         Command::Diagnose(opts) => {
             assert!(opts.model_path.is_none());
+            assert!(opts.matrix);
             assert!(opts.json);
         }
         _ => panic!("expected Diagnose command"),

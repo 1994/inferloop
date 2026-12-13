@@ -4,10 +4,19 @@ use super::diagnose::{
     DiagnoseReport, EnvironmentSection, FallbackIssue, LibraryDiagnostic, ModelAuditSection,
     PhaseHotspots, RuntimeProbeSection, TuningCacheSummary, u64_to_f64,
 };
-use infer_ir::KernelTierStatus;
+use infer_ir::{HardwareCompatibilityRow, KernelCompatibilityEntry, KernelTierStatus};
 use std::env::var_os;
 use std::fmt::Write as _;
 use std::io::{IsTerminal, stdout};
+
+/// Key kernel families summarized per cell in the `--matrix` Cartesian table.
+const MATRIX_COLUMNS: [(&str, &str); 5] = [
+    ("fp8_block_gemm", "fp8-blk"),
+    ("fp8_channel_gemm", "fp8-ch"),
+    ("nvfp4_gemm", "nvfp4"),
+    ("flashinfer_prefill", "attn"),
+    ("pdl_and_clusters", "pdl"),
+];
 
 /// Maximum searched directories listed in one missing-library diagnostic block.
 const MAX_DISPLAY_SEARCH_DIRS: usize = 6;
@@ -33,6 +42,9 @@ pub(super) fn render_with_color(report: &DiagnoseReport, color: bool) -> String 
         style(color, "2", &"─".repeat(RULE_WIDTH)),
     );
     render_environment(&mut out, &report.environment, color);
+    if !report.compatibility_matrix.is_empty() {
+        render_compatibility_matrix(&mut out, &report.compatibility_matrix, color);
+    }
     if let Some(model) = &report.model {
         render_model_audit(&mut out, model, color);
     }
@@ -53,6 +65,9 @@ fn style(color: bool, code: &str, text: &str) -> String {
 fn render_environment(out: &mut String, env: &EnvironmentSection, color: bool) {
     let _ = writeln!(out, "\n{}", style(color, "1", "[Environment]"));
     let _ = writeln!(out, "  Backend       {}", env.backend);
+    if let Some(driver) = &env.driver_version {
+        let _ = writeln!(out, "  Driver        {driver}");
+    }
     if let Some(device) = &env.device {
         let gib = u64_to_f64(device.total_memory_bytes) / GIB_F64;
         let _ = writeln!(
@@ -95,6 +110,89 @@ fn render_environment(out: &mut String, env: &EnvironmentSection, color: bool) {
     }
     if !env.vendor_libraries.is_empty() {
         render_libraries(out, &env.vendor_libraries, color);
+    }
+    if !env.compatibility.is_empty() {
+        render_host_compatibility(out, &env.compatibility, color);
+    }
+}
+
+fn status_icon(status: KernelTierStatus, color: bool) -> String {
+    match status {
+        KernelTierStatus::Active => style(color, "32", "✓"),
+        KernelTierStatus::Fallback => style(color, "33", "~"),
+        KernelTierStatus::Unsupported => style(color, "31", "✖"),
+    }
+}
+
+fn render_host_compatibility(out: &mut String, entries: &[KernelCompatibilityEntry], color: bool) {
+    let active = entries
+        .iter()
+        .filter(|entry| entry.status == KernelTierStatus::Active)
+        .count();
+    let _ = writeln!(
+        out,
+        "\n{} ({active}/{} active)",
+        style(color, "1", "[Kernel Compatibility (Current Host)]"),
+        entries.len(),
+    );
+    for entry in entries {
+        let icon = status_icon(entry.status, color);
+        let detail = entry
+            .reason
+            .as_deref()
+            .map_or_else(String::new, |why| format!("  [{why}]"));
+        let _ = writeln!(
+            out,
+            "  {icon} {:<20} {:<14} → {}{detail}",
+            entry.family, entry.recipe, entry.variant,
+        );
+    }
+}
+
+fn render_compatibility_matrix(out: &mut String, rows: &[HardwareCompatibilityRow], color: bool) {
+    let _ = writeln!(
+        out,
+        "\n{} (assuming cublas & cublasLt installed; use --json for all families)",
+        style(color, "1", "[Compatibility Matrix (GPU x CUDA Driver)]"),
+    );
+    let mut last_arch = String::new();
+    for row in rows {
+        if row.architecture != last_arch {
+            last_arch.clone_from(&row.architecture);
+            let _ = writeln!(
+                out,
+                "\n  {} ({})",
+                style(color, "1;36", &row.label),
+                row.architecture,
+            );
+        }
+        let active = row
+            .entries
+            .iter()
+            .filter(|entry| entry.status == KernelTierStatus::Active)
+            .count();
+        let cols: Vec<String> = MATRIX_COLUMNS
+            .iter()
+            .map(
+                |&(family, short)| match row.entries.iter().find(|e| e.family == family) {
+                    Some(entry) => format!(
+                        "{}{} {}",
+                        status_icon(entry.status, color),
+                        short,
+                        entry.variant
+                    ),
+                    None => format!("{short}: ?"),
+                },
+            )
+            .collect();
+        let _ = writeln!(
+            out,
+            "    {:<12} ({:>2}/{:<2})  {}",
+            row.driver_label,
+            active,
+            row.entries.len(),
+            cols.join(" | "),
+        );
     }
 }
 

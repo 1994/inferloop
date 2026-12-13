@@ -198,6 +198,39 @@ impl HardwareKernelMatrix {
     }
 }
 
+/// Resolved kernel-family compatibility entry for one `(Arch, Driver, VendorLib)` point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KernelCompatibilityEntry {
+    /// Kernel family identifier (e.g., `fp8_block_gemm`, `nvfp4_gemm`, `flashinfer_prefill`).
+    pub family: String,
+    /// Precision/execution recipe name (e.g., `fp8-block-128`, `bf16`, `nvfp4`).
+    pub recipe: String,
+    /// Resolved tier readiness for this configuration.
+    pub status: KernelTierStatus,
+    /// Concrete kernel variant or dispatch path active under these constraints.
+    pub variant: String,
+    /// Explanation when falling back or unsupported (missing SM tier, old driver, missing library).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One `(GPU architecture x CUDA driver version)` cell of the static compatibility matrix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardwareCompatibilityRow {
+    /// Compute capability string (`sm_80`, `sm_90`, `sm_100`, `sm_120`, ...).
+    pub architecture: String,
+    /// Representative hardware label for human-readable matrices.
+    pub label: String,
+    /// Human-readable CUDA driver tier (`CUDA 12.4`, `CUDA 12.8`, `CUDA 13.2+`, ...).
+    pub driver_label: String,
+    /// Driver API integer (`major * 1000 + minor * 10`).
+    pub driver_api: u32,
+    /// Resolved kernel compatibility entries for every tracked family.
+    pub entries: Vec<KernelCompatibilityEntry>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceCapabilities {

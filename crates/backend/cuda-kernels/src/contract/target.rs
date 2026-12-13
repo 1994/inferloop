@@ -3,7 +3,10 @@
 //! The only place the host learns what an architecture can do: a new architecture changes this
 //! file and its artifacts, never the host.
 use infer_core::{Error, Result};
-use infer_ir::{DType, HardwareKernelMatrix, KernelTierCapability, KernelTierStatus};
+use infer_ir::{
+    DType, HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry,
+    KernelTierCapability, KernelTierStatus,
+};
 
 /// Compute capability of the device the kernels run on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -66,6 +69,19 @@ const TC_GEN_2: u16 = 2;
 const TC_GEN_3: u16 = 3;
 const TC_GEN_4: u16 = 4;
 const TC_GEN_5: u16 = 5;
+/// CUDA driver API version encoding factors (`major * 1000 + minor * 10`).
+const DRIVER_MAJOR_DIVISOR: u32 = 1000;
+const DRIVER_MINOR_DIVISOR: u32 = 10;
+/// CUDA 11.8 driver API version (minimum for portable PTX and Ampere fatbins).
+pub const CUDA_11_8: u32 = 11_080;
+/// CUDA 12.0 driver API version (first CUDA 12 release, Hopper PDL and `cublasLt` FP8).
+pub const CUDA_12_0: u32 = 12_000;
+/// CUDA 12.4 driver API version (native Ada/Hopper `cvt.rn.*e4m3x2` / `m16n8k32` toolchains).
+pub const CUDA_12_4: u32 = 12_040;
+/// CUDA 12.8 driver API version (minimum for native Blackwell SM100/SM120 FP4).
+pub const CUDA_12_8: u32 = 12_080;
+/// CUDA 13.2 driver API version (minimum full fatbin support through `sm_120`/`sm_121`).
+pub const CUDA_13_2: u32 = 13_020;
 /// The existing two-term F32 input decomposition uses two BF16 MMA products.
 const DENSE_PRODUCTS: u128 = 2;
 
@@ -125,6 +141,263 @@ pub struct KernelSupport {
     pub fused_draft: bool,
     /// Narrow prompt dense projection layout (`sm_80+`).
     pub narrow_dense: bool,
+}
+
+/// Runtime vendor shared library required by an accelerated kernel family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VendorLib {
+    Cublas,
+    CublasLt,
+}
+
+impl VendorLib {
+    /// Human-readable library name matching `infer diagnose` probes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Cublas => "cublas",
+            Self::CublasLt => "cublasLt",
+        }
+    }
+}
+
+/// Host availability of dynamically loaded CUDA vendor shared libraries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VendorLibAvailability {
+    pub cublas: bool,
+    pub cublas_lt: bool,
+}
+
+impl VendorLibAvailability {
+    /// Assume all vendor libraries are present (used for static hardware x CUDA projections).
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            cublas: true,
+            cublas_lt: true,
+        }
+    }
+
+    /// Check whether `lib` is available on the host.
+    #[must_use]
+    pub const fn has(self, lib: VendorLib) -> bool {
+        match lib {
+            VendorLib::Cublas => self.cublas,
+            VendorLib::CublasLt => self.cublas_lt,
+        }
+    }
+}
+
+/// Single declarative compatibility specification for one CUDA kernel family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelRule {
+    pub family: &'static str,
+    pub recipe: &'static str,
+    pub min_sm: u32,
+    pub min_driver_api: u32,
+    pub vendor_lib: Option<VendorLib>,
+    pub fast_variant: &'static str,
+    pub fallback_min_sm: Option<u32>,
+    pub fallback_driver_api: Option<u32>,
+    pub fallback_variant: Option<&'static str>,
+}
+
+/// Declarative Cartesian compatibility table: single source of truth for runtime readiness and
+/// `(GPU Architecture x CUDA Driver x Vendor Libraries)` matrix diagnostics.
+pub const KERNEL_COMPATIBILITY_RULES: &[KernelRule] = &[
+    KernelRule {
+        family: "dense_bf16_gemm",
+        recipe: "bf16",
+        min_sm: FATBIN_SM80_MIN,
+        min_driver_api: CUDA_11_8,
+        vendor_lib: Some(VendorLib::Cublas),
+        fast_variant: "cublas_dense",
+        fallback_min_sm: Some(FATBIN_SM80_MIN),
+        fallback_driver_api: Some(CUDA_11_8),
+        fallback_variant: Some("proj_dense_bf16_mma (bf16 wmma)"),
+    },
+    KernelRule {
+        family: "dense_bf16_gemv",
+        recipe: "bf16",
+        min_sm: FATBIN_SM80_MIN,
+        min_driver_api: CUDA_11_8,
+        vendor_lib: None,
+        fast_variant: "dense_gemv (mma.sync)",
+        fallback_min_sm: None,
+        fallback_driver_api: None,
+        fallback_variant: None,
+    },
+    KernelRule {
+        family: "fp8_block_gemm",
+        recipe: "fp8-block-128",
+        min_sm: NATIVE_FP8_MIN_SM,
+        min_driver_api: CUDA_12_4,
+        vendor_lib: None,
+        fast_variant: "proj_gemm_fp8_mma (native m16n8k32)",
+        fallback_min_sm: Some(FATBIN_SM80_MIN),
+        fallback_driver_api: Some(CUDA_11_8),
+        fallback_variant: Some("proj_gemm_fp8_mma (bf16 wmma)"),
+    },
+    KernelRule {
+        family: "fp8_channel_gemm",
+        recipe: "fp8-channel",
+        min_sm: NATIVE_FP8_MIN_SM,
+        min_driver_api: CUDA_12_0,
+        vendor_lib: Some(VendorLib::CublasLt),
+        fast_variant: "cublasLt_fp8",
+        fallback_min_sm: Some(FATBIN_SM80_MIN),
+        fallback_driver_api: Some(CUDA_11_8),
+        fallback_variant: Some("proj_gemm_fp8_mma fallback"),
+    },
+    KernelRule {
+        family: "fp8_gemv",
+        recipe: "fp8",
+        min_sm: NATIVE_FP8_MIN_SM,
+        min_driver_api: CUDA_12_4,
+        vendor_lib: None,
+        fast_variant: "proj_gemv_fp8 (uint4 + hw cvt)",
+        fallback_min_sm: Some(FATBIN_SM80_MIN),
+        fallback_driver_api: Some(CUDA_11_8),
+        fallback_variant: Some("proj_gemv_fp8 (sw cvt)"),
+    },
+    KernelRule {
+        family: "nvfp4_gemm",
+        recipe: "nvfp4",
+        min_sm: NATIVE_FP4_MIN_SM,
+        min_driver_api: CUDA_12_8,
+        vendor_lib: Some(VendorLib::CublasLt),
+        fast_variant: "cublasLt_fp4",
+        fallback_min_sm: Some(FATBIN_SM80_MIN),
+        fallback_driver_api: Some(CUDA_11_8),
+        fallback_variant: Some("proj_gemm_fp4_mma / decoded_bf16"),
+    },
+    KernelRule {
+        family: "flashinfer_prefill",
+        recipe: "bf16",
+        min_sm: FATBIN_SM80_MIN,
+        min_driver_api: CUDA_11_8,
+        vendor_lib: None,
+        fast_variant: "flashinfer_prefill (tensor core)",
+        fallback_min_sm: None,
+        fallback_driver_api: None,
+        fallback_variant: None,
+    },
+    KernelRule {
+        family: "flashinfer_qsa",
+        recipe: "bf16",
+        min_sm: FATBIN_SM80_MIN,
+        min_driver_api: CUDA_11_8,
+        vendor_lib: None,
+        fast_variant: "flashinfer_qsa",
+        fallback_min_sm: Some(FATBIN_SM80_MIN),
+        fallback_driver_api: Some(CUDA_11_8),
+        fallback_variant: Some("paged_sparse_fallback"),
+    },
+    KernelRule {
+        family: "pdl_and_clusters",
+        recipe: "any",
+        min_sm: SM90_MIN,
+        min_driver_api: CUDA_12_0,
+        vendor_lib: None,
+        fast_variant: "griddepcontrol (PDL)",
+        fallback_min_sm: Some(FATBIN_SM75_MIN),
+        fallback_driver_api: Some(CUDA_11_8),
+        fallback_variant: Some("standard launch"),
+    },
+    KernelRule {
+        family: "fused_draft",
+        recipe: "bf16",
+        min_sm: FATBIN_SM80_MIN,
+        min_driver_api: CUDA_11_8,
+        vendor_lib: Some(VendorLib::Cublas),
+        fast_variant: "draft_fusion (batched)",
+        fallback_min_sm: Some(FATBIN_SM80_MIN),
+        fallback_driver_api: Some(CUDA_11_8),
+        fallback_variant: Some("unfused draft steps"),
+    },
+    KernelRule {
+        family: "narrow_dense",
+        recipe: "bf16",
+        min_sm: FATBIN_SM80_MIN,
+        min_driver_api: CUDA_11_8,
+        vendor_lib: None,
+        fast_variant: "proj_dense_bf16_mma_narrow",
+        fallback_min_sm: None,
+        fallback_driver_api: None,
+        fallback_variant: None,
+    },
+    KernelRule {
+        family: "encoder_ops",
+        recipe: "bf16",
+        min_sm: FATBIN_SM80_MIN,
+        min_driver_api: CUDA_11_8,
+        vendor_lib: Some(VendorLib::Cublas),
+        fast_variant: "encoder_ops + cublasGemmEx",
+        fallback_min_sm: None,
+        fallback_driver_api: None,
+        fallback_variant: None,
+    },
+    KernelRule {
+        family: "image_preprocess",
+        recipe: "rgb",
+        min_sm: FATBIN_SM75_MIN,
+        min_driver_api: CUDA_11_8,
+        vendor_lib: None,
+        fast_variant: "image_preprocess (fatbin)",
+        fallback_min_sm: Some(PORTABLE_IMAGE_MIN_SM),
+        fallback_driver_api: Some(CUDA_11_8),
+        fallback_variant: Some("image_preprocess (portable PTX)"),
+    },
+];
+
+/// Representative GPU architectures included in the Cartesian compatibility overview.
+const CATALOGED_ARCHITECTURES: &[(Arch, &str)] = &[
+    (Arch::Sm75, "Turing (T4)"),
+    (Arch::Sm80, "Ampere DC (A100)"),
+    (Arch::Sm86, "Ampere RTX (3090/A10)"),
+    (Arch::Sm89, "Ada (4090/L40S)"),
+    (Arch::Sm90, "Hopper (H100/H200)"),
+    (Arch::Sm100, "Blackwell DC (B200/GB200)"),
+    (Arch::Sm103, "Blackwell Ultra (B300)"),
+    (Arch::Sm120, "Blackwell RTX (5090/PRO 6000)"),
+    (Arch::Sm121, "DGX Spark (GB10)"),
+];
+
+/// Representative CUDA driver tiers included in the Cartesian compatibility overview.
+const DRIVER_TIERS: &[(u32, &str)] = &[
+    (CUDA_11_8, "CUDA 11.8"),
+    (CUDA_12_4, "CUDA 12.4"),
+    (CUDA_12_8, "CUDA 12.8"),
+    (CUDA_13_2, "CUDA 13.2+"),
+];
+
+/// Format a CUDA driver API integer (`major * 1000 + minor * 10`) for diagnostics.
+#[must_use]
+pub fn format_cuda_driver(driver_api: u32) -> String {
+    if driver_api == 0 {
+        return "driver unavailable".to_owned();
+    }
+    let major = driver_api / DRIVER_MAJOR_DIVISOR;
+    let minor = (driver_api % DRIVER_MAJOR_DIVISOR) / DRIVER_MINOR_DIVISOR;
+    format!("CUDA {major}.{minor}")
+}
+
+/// Evaluate every CUDA kernel family across the Cartesian product of `(GPU Arch x CUDA Driver)`.
+#[must_use]
+pub fn cuda_compatibility_matrix(libs: VendorLibAvailability) -> Vec<HardwareCompatibilityRow> {
+    let mut rows = Vec::with_capacity(CATALOGED_ARCHITECTURES.len() * DRIVER_TIERS.len());
+    for &(arch, label) in CATALOGED_ARCHITECTURES {
+        for &(driver_api, driver_label) in DRIVER_TIERS {
+            rows.push(HardwareCompatibilityRow {
+                architecture: arch.name(),
+                label: label.to_owned(),
+                driver_label: driver_label.to_owned(),
+                driver_api,
+                entries: arch.resolve_compatibility(driver_api, libs),
+            });
+        }
+    }
+    rows
 }
 
 /// Complete architectural capability summary for one CUDA device target.
@@ -368,6 +641,80 @@ impl Arch {
                 tier("native_nvfp4", kernels.native_nvfp4),
                 roofline,
             ],
+        }
+    }
+
+    /// Resolve every declared kernel family against `(Arch, CUDA driver, vendor libraries)`.
+    #[must_use]
+    pub fn resolve_compatibility(
+        self,
+        driver_api: u32,
+        libs: VendorLibAvailability,
+    ) -> Vec<KernelCompatibilityEntry> {
+        let sm = self.compute_capability();
+        KERNEL_COMPATIBILITY_RULES
+            .iter()
+            .map(|rule| self.evaluate_rule(sm, driver_api, libs, rule))
+            .collect()
+    }
+
+    fn evaluate_rule(
+        self,
+        sm: u32,
+        driver_api: u32,
+        libs: VendorLibAvailability,
+        rule: &KernelRule,
+    ) -> KernelCompatibilityEntry {
+        let mut blockers = Vec::new();
+        if sm < rule.min_sm {
+            blockers.push(format!(
+                "requires sm_{}+ (got {})",
+                rule.min_sm,
+                self.name()
+            ));
+        }
+        if driver_api < rule.min_driver_api {
+            blockers.push(format!(
+                "requires {}+ (got {})",
+                format_cuda_driver(rule.min_driver_api),
+                format_cuda_driver(driver_api)
+            ));
+        }
+        if let Some(lib) = rule.vendor_lib
+            && !libs.has(lib)
+        {
+            blockers.push(format!("{} unavailable", lib.name()));
+        }
+        if blockers.is_empty() {
+            return KernelCompatibilityEntry {
+                family: rule.family.to_owned(),
+                recipe: rule.recipe.to_owned(),
+                status: KernelTierStatus::Active,
+                variant: rule.fast_variant.to_owned(),
+                reason: None,
+            };
+        }
+        if let (Some(fb_sm), Some(fb_drv), Some(fb_var)) = (
+            rule.fallback_min_sm,
+            rule.fallback_driver_api,
+            rule.fallback_variant,
+        ) && sm >= fb_sm
+            && driver_api >= fb_drv
+        {
+            return KernelCompatibilityEntry {
+                family: rule.family.to_owned(),
+                recipe: rule.recipe.to_owned(),
+                status: KernelTierStatus::Fallback,
+                variant: fb_var.to_owned(),
+                reason: Some(blockers.join("; ")),
+            };
+        }
+        KernelCompatibilityEntry {
+            family: rule.family.to_owned(),
+            recipe: rule.recipe.to_owned(),
+            status: KernelTierStatus::Unsupported,
+            variant: "unsupported".to_owned(),
+            reason: Some(blockers.join("; ")),
         }
     }
 

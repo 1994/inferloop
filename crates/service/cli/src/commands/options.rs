@@ -220,6 +220,9 @@ pub struct DiagnoseOptions {
     /// Skip the runtime node-level timing probe and inspect only environment, libraries, and bindings.
     #[arg(long, default_value_t = false)]
     pub static_only: bool,
+    /// Print the full GPU architecture x CUDA driver kernel compatibility matrix.
+    #[arg(long, default_value_t = false)]
+    pub matrix: bool,
     /// Prompt tokens used by the single-request node-level latency probe.
     #[arg(long, default_value_t = DEFAULT_DIAGNOSE_PROMPT_TOKENS)]
     pub prompt_tokens: usize,
