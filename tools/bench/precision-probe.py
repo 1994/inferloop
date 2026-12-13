@@ -536,12 +536,15 @@ def _run_ptxas(args: argparse.Namespace) -> int:
         if shared_inc.is_dir() and str(shared_inc) not in src_flags:
             src_flags.extend(["-I", str(shared_inc)])
         if "flashinfer" in Path(source).name:
-            if "-std=c++17" not in src_flags:
-                src_flags.append("-std=c++17")
-            if "--use_fast_math" not in src_flags:
-                src_flags.append("--use_fast_math")
+            for flag in ("-std=c++17", "--use_fast_math"):
+                if flag not in src_flags:
+                    src_flags.append(flag)
             if flashinfer_inc.is_dir() and str(flashinfer_inc) not in src_flags:
                 src_flags.extend(["-I", str(flashinfer_inc)])
+        else:
+            for flag in ("--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true"):
+                if flag not in src_flags:
+                    src_flags.append(flag)
         cmd = [
             nvcc_bin,
             f"-arch={args.arch}",
