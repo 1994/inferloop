@@ -16,7 +16,7 @@ use crate::{mlp::ProjectionWeight, resident::FusionWeights};
 use cutile::half::bf16;
 use infer_core::TensorId;
 use infer_core::{Error, Result};
-use infer_ir::{DType, Sampling, StateKind, TensorSpec, TensorStorage};
+use infer_ir::{DType, DeviceTimingMode, Sampling, StateKind, TensorSpec, TensorStorage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -64,6 +64,7 @@ fn fixture_weights(device: &CudaDevice, width: usize) -> Result<ProgramWeights> 
         embeddings: BTreeMap::from([(embedding, device.runtime().upload(embedding_values)?)]),
         ple_staging: None,
         exact_lm_head: None,
+        device_timing: DeviceTimingMode::Off,
     })
 }
 

@@ -107,19 +107,6 @@ pub struct ReplayOptions {
     pub host_memory_mib: u64,
 }
 #[derive(clap::Args)]
-pub struct ProfileOptions {
-    #[arg(long)]
-    pub journal: PathBuf,
-    #[arg(long)]
-    pub output: PathBuf,
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-    #[arg(long)]
-    pub package: Option<PathBuf>,
-    #[arg(long, default_value_t = 0)]
-    pub host_memory_mib: u64,
-}
-#[derive(clap::Args)]
 pub struct BenchmarkOptions {
     #[arg(long, default_value_t = crate::constants::DEFAULT_BENCHMARK_REQUESTS)]
     pub requests: usize,
@@ -232,6 +219,9 @@ pub struct DiagnoseOptions {
     /// Emit structured JSON instead of a human-readable report.
     #[arg(long, default_value_t = false)]
     pub json: bool,
+    /// Write the full structured JSON diagnostic/profile report to `PATH`.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
     /// Host memory budget in MiB for loading the inspected model (`0` = automatic).
     #[arg(long, default_value_t = 0)]
     pub host_memory_mib: u64,

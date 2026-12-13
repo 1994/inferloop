@@ -103,8 +103,6 @@ pub enum Command {
     Verify(commands::VerifyOptions),
     /// Replay journal actions, or resume a quiescent execution checkpoint.
     Replay(commands::ReplayOptions),
-    /// Export a CPU/control timeline in Chrome Trace / Perfetto JSON format.
-    Profile(commands::ProfileOptions),
     /// Measure B3 CPU reference engine throughput and request latency.
     Benchmark(commands::BenchmarkOptions),
     /// Gate a candidate benchmark with correctness and latency constraints.
@@ -121,7 +119,7 @@ pub enum Command {
     Tokenize(commands::TokenizeOptions),
     /// Inspect active GPU kernel-tier readiness and measured tuning table records.
     Tuning(commands::TuningOptions),
-    /// Diagnose GPU environment, vendor libraries, kernel bindings, and runtime hotspots.
+    /// Profile & diagnose GPU environment, libraries, kernel bindings, and per-kernel GPU latencies.
     Diagnose(commands::DiagnoseOptions),
 }
 

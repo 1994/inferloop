@@ -1,7 +1,7 @@
 //! `DFlash2` block drafting beside the target's pooled verification.
 //!
 //! The draft reads the target through one fused feature per committed token (the target graph's
-//! `features` result). Every feature is turned into draft K/V once, in [`Engine::ingest_prompt`] or
+//! `features` result). Every feature is turned into draft K/V once, in [`Engine::ingest_prompt_slice`] or
 //! [`Engine::ingest_verified`], and lands in its sequence's sliding-window ring; a proposal then
 //! runs the five draft layers over one block `[anchor, mask * (block - 1)]` per pooled slot, picks
 //! the top candidates of every masked row from the target's head and walks the selector lattice.
@@ -585,23 +585,35 @@ impl Engine {
         !self.pooled.is_empty()
     }
 
-    /// Ingest `rows` prompt features starting at `position` into one ring.
+    /// Context capacity retained in each sequence's sliding-window K/V ring.
+    #[must_use]
+    pub const fn ring_capacity(&self) -> usize {
+        self.rings.ring
+    }
+
+    /// Ingest `[skip..rows)` of a prompt chunk starting at `position + skip` while advancing
+    /// `cursor.context` across any leading tokens already outside the ring's sliding window.
     /// # Errors
-    /// Rejects a short feature tensor or ring and reports CUDA failures.
-    pub async fn ingest_prompt(
+    /// Rejects an invalid slice range, short feature tensor or out-of-range ring, and reports
+    /// CUDA failures.
+    pub async fn ingest_prompt_slice(
         &mut self,
         device: &CudaDevice,
         features: &Allocation<f32>,
-        rows: usize,
+        (skip, rows): (usize, usize),
         cursor: &mut Cursor,
         position: usize,
     ) -> Result<()> {
         let hidden = self.weights.geometry.hidden;
-        if features.len() < rows * hidden || cursor.ring >= self.rings.count {
+        if skip > rows || features.len() < rows * hidden || cursor.ring >= self.rings.count {
             return Err(Error::invalid("DFlash2 prompt ingestion rows"));
         }
+        if skip == rows {
+            cursor.context = cursor.context.max(position + rows);
+            return Ok(());
+        }
         let mut upload = vec![0i32; 2 * PROMPT_ROWS];
-        let mut start = 0;
+        let mut start = skip;
         while start < rows {
             let count = (rows - start).min(PROMPT_ROWS);
             let source = buffer(features)

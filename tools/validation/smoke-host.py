@@ -111,20 +111,22 @@ for name, option, path in [
             return [{k: r[k] for k in ["request", "output", "reason"]} for r in results]
 
         assert semantic(restored["results"]) == semantic(executed["results"])
-run(
-    "profile-command",
-    "profile",
+diagnose = run(
+    "diagnose-command",
+    "diagnose",
     "--package",
     package,
-    "--journal",
-    journal,
-    "--config",
-    "examples/runtime.json",
+    "--prompt-tokens",
+    "4",
+    "--decode-tokens",
+    "2",
+    "--json",
     "--output",
-    Path(args.output, "profile.json"),
+    Path(args.output, "diagnose.json"),
 )
-profile = json.loads(Path(args.output, "profile.json").read_text())
-assert profile["traceEvents"] and all(e["ph"] == "X" for e in profile["traceEvents"])
+diagnose_file = json.loads(Path(args.output, "diagnose.json").read_text())
+assert diagnose_file["model"]["status"] == diagnose["model"]["status"]
+assert diagnose_file["runtime_probe"] and diagnose_file["runtime_probe"]["phases"]
 baseline = run(
     "benchmark",
     "benchmark",
@@ -156,7 +158,7 @@ summary["cli"] = {
     "four_workloads": True,
     "journal_snapshot_parity": True,
     "golden_passed": True,
-    "execution_profile_events": len(profile["traceEvents"]),
+    "diagnose_phases": len(diagnose_file["runtime_probe"]["phases"]),
     "backend": args.backend,
     "benchmark_successful": baseline["successful"],
 }

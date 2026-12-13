@@ -1,9 +1,6 @@
 //! Measurement commands.
 #[cfg(native_backend)]
-use super::{
-    BenchmarkOptions, ProfileOptions, backend, config, example, results, run_to_idle,
-    selected_engine, write_json,
-};
+use super::{BenchmarkOptions, backend, example, results, write_json};
 use super::{CompareOptions, print, read_json};
 #[cfg(native_backend)]
 use crate::constants::MAX_IDLE_TICKS;
@@ -13,52 +10,12 @@ use infer_core::{Error, Result};
 #[cfg(native_backend)]
 use infer_ir::{RequestInput, Workload};
 #[cfg(native_backend)]
-use infer_runtime::ReplayAction;
-#[cfg(native_backend)]
 use std::time::Instant;
 
 /// Maximum request count one benchmark run admits.
 #[cfg(native_backend)]
 const MAX_BENCHMARK_REQUESTS: usize = 256;
 
-#[cfg(native_backend)]
-pub fn profile(options: ProfileOptions, backend_choice: backend::Selection) -> Result<()> {
-    let ProfileOptions {
-        journal,
-        output,
-        config: config_path,
-        package,
-        host_memory_mib,
-    } = options;
-    let actions: Vec<ReplayAction> = read_json(&journal)?;
-    let mut engine = selected_engine(
-        config(config_path.as_deref())?,
-        None,
-        package.as_deref(),
-        host_memory_mib,
-        backend_choice,
-    )?;
-    let mut events = Vec::new();
-    for action in actions {
-        engine.replay(&[action])?;
-        events.extend(engine.drain_events());
-    }
-    if !engine.is_idle() {
-        events.extend(run_to_idle(&mut engine)?);
-    }
-    let trace:Vec<_>=events.into_iter().map(|e|serde_json::json!({"name":format!("{:?}",e.kind),"cat":format!("{:?}",e.object_kind),"ph":"i","s":"t","ts":e.timestamp_us,"pid":1,"tid":e.object_kind as u16,"args":{"object_id":e.object_id,"correlation_id":e.correlation_id,"arg0":e.arg0,"arg1":e.arg1}})).collect();
-    let artifact = if package.is_some() {
-        engine.backend().profile()
-    } else {
-        serde_json::json!({"displayTimeUnit":"us","traceEvents":trace})
-    };
-    write_json(&output, &artifact)?;
-    print(
-        &serde_json::json!({"output":output,"scope":if package.is_some(){"selected backend execution profile"}else{"CPU/control semantic timeline"},"backend":engine.program().backend,"gpu_counters":false}),
-    )?;
-
-    Ok(())
-}
 #[cfg(native_backend)]
 pub fn benchmark(options: BenchmarkOptions, backend_choice: backend::Selection) -> Result<()> {
     let BenchmarkOptions {

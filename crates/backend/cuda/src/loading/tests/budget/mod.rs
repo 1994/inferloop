@@ -22,7 +22,9 @@ use cutile::half::bf16;
 use infer_core::{Error, Result};
 use infer_core::{OpId, TensorId};
 use infer_ir::{DType, TensorNode, TensorSpec};
-use infer_ir::{DataflowGraph, OutputReadout, StateKind, TensorOp, TensorStorage};
+use infer_ir::{
+    DataflowGraph, DeviceTimingMode, OutputReadout, StateKind, TensorOp, TensorStorage,
+};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -54,6 +56,7 @@ fn fixture_weights() -> ProgramWeights {
         rope_frequencies: BTreeMap::new(),
         ple_staging: None,
         exact_lm_head: None,
+        device_timing: DeviceTimingMode::Off,
     }
 }
 
@@ -208,7 +211,7 @@ fn half_precision_kv_pages_cost_two_bytes_per_element() -> Result<()> {
 }
 
 #[test]
-fn half_precision_kv_never_selects_the_fp8_only_attention_kernels() -> Result<()> {
+fn half_precision_kv_only_excludes_fp16_attention_profile() -> Result<()> {
     let (graph, state) = attention_graph(128)?;
     let mut weights = fixture_weights();
     weights.prefill_width = 128;
@@ -216,11 +219,16 @@ fn half_precision_kv_never_selects_the_fp8_only_attention_kernels() -> Result<()
     for element in [NarrowElement::F16, NarrowElement::Bf16] {
         weights.kv_element = element;
         assert!(!weights.fp8_kv(&state));
-        for profile in [crate::AttentionProfile::Bf16, crate::AttentionProfile::Fp16] {
-            weights.attention_profile = profile;
-            for architecture in ["sm_100", "sm_120"] {
-                assert!(!eligible(architecture, &graph, &weights, 128));
-            }
+        weights.attention_profile = crate::AttentionProfile::Fp16;
+        for architecture in ["sm_100", "sm_120"] {
+            assert!(!eligible(architecture, &graph, &weights, 128));
+        }
+        weights.attention_profile = crate::AttentionProfile::Bf16;
+        for architecture in ["sm_100", "sm_120"] {
+            assert_eq!(
+                eligible(architecture, &graph, &weights, 128),
+                cfg!(target_os = "linux")
+            );
         }
     }
     Ok(())
@@ -507,8 +515,12 @@ fn target_attention_profile_eligibility_matrix_is_explicit() -> Result<()> {
                 crate::AttentionProfile::Fp16,
             ] {
                 weights.attention_profile = profile;
-                let target =
-                    compiled && fp8 && !matches!(profile, crate::AttentionProfile::Canonical);
+                let target = compiled
+                    && match profile {
+                        crate::AttentionProfile::Canonical => false,
+                        crate::AttentionProfile::Bf16 => true,
+                        crate::AttentionProfile::Fp16 => fp8,
+                    };
                 assert_eq!(eligible(architecture, &graph, &weights, 128,), target);
                 for draft in [false, true] {
                     assert_eq!(
@@ -542,9 +554,10 @@ fn target_attention_profile_eligibility_matrix_is_explicit() -> Result<()> {
 #[test]
 fn mixed_fp8_and_f32_graph_is_decided_per_attention_node() -> Result<()> {
     let (mut graph, fp8_state) = attention_graph(128)?;
-    // Keep the FP8 node (index 3) and add a sibling F32 target node. The graph-level helper
-    // must remain true because of the FP8 node, while the F32 node itself must never become
-    // eligible for the target BF16 profile.
+    let compiled = cfg!(target_os = "linux");
+    // Keep the FP8 node (index 3) and add a sibling F32 target node. Under `Bf16`, both nodes
+    // are eligible (`FlashInfer` runs the model's own KV dtype). Under `Fp16`, only the FP8
+    // node is eligible.
     let float_state = TensorId::new(7)?;
     let mut f32_node = graph.nodes[3].clone();
     f32_node.id = OpId::new(5)?;
@@ -556,14 +569,21 @@ fn mixed_fp8_and_f32_graph_is_decided_per_attention_node() -> Result<()> {
     weights.prefill_width = 128;
     weights.attention_profile = crate::AttentionProfile::Bf16;
     weights.kv_scales.insert(fp8_state, [1.0, 1.0]);
-    assert!(eligible("sm_120", &graph, &weights, 128));
-    assert!(node_eligible(
-        "sm_120",
-        &graph.nodes[3],
-        &weights,
-        false,
-        128
-    ));
+    assert_eq!(eligible("sm_120", &graph, &weights, 128), compiled);
+    assert_eq!(
+        node_eligible("sm_120", &graph.nodes[3], &weights, false, 128),
+        compiled
+    );
+    assert_eq!(
+        node_eligible("sm_120", &graph.nodes[4], &weights, false, 128),
+        compiled
+    );
+    weights.attention_profile = crate::AttentionProfile::Fp16;
+    assert_eq!(eligible("sm_120", &graph, &weights, 128), compiled);
+    assert_eq!(
+        node_eligible("sm_120", &graph.nodes[3], &weights, false, 128),
+        compiled
+    );
     assert!(!node_eligible(
         "sm_120",
         &graph.nodes[4],
@@ -572,8 +592,9 @@ fn mixed_fp8_and_f32_graph_is_decided_per_attention_node() -> Result<()> {
         128
     ));
     // The draft proposal keeps its existing F32-KV behavior in the same graph.
+    weights.attention_profile = crate::AttentionProfile::Bf16;
     for node in &graph.nodes[3..] {
-        assert!(node_eligible("sm_120", node, &weights, true, 128));
+        assert_eq!(node_eligible("sm_120", node, &weights, true, 128), compiled);
     }
     // Canonical never routes either node to the BF16 target path, even with FP8 KV.
     weights.attention_profile = crate::AttentionProfile::Canonical;
@@ -613,13 +634,16 @@ fn target_bf16_profile_admission_quotes_the_same_eligibility_decision() -> Resul
     assert_eq!(bf16_fp8 - canonical_fp8, workspace + token * 256);
     // FP16 uses the same 16-bit staging size and the same target-only admission rule.
     assert_eq!(fp16_fp8, bf16_fp8);
-    // The explicit profiles do not move F32-KV target admission.
-    for profile in [crate::AttentionProfile::Bf16, crate::AttentionProfile::Fp16] {
-        assert_eq!(
-            quote(false, profile)?,
-            quote(false, crate::AttentionProfile::Canonical)?
-        );
-    }
+    // `Bf16` prices `FlashInfer` workspace on F32 KV too; `Fp16` remains FP8-KV only.
+    let bf16_float_kv = quote(false, crate::AttentionProfile::Bf16)?;
+    assert_eq!(
+        bf16_float_kv - quote(false, crate::AttentionProfile::Canonical)?,
+        workspace
+    );
+    assert_eq!(
+        quote(false, crate::AttentionProfile::Fp16)?,
+        quote(false, crate::AttentionProfile::Canonical)?
+    );
     Ok(())
 }
 
@@ -825,5 +849,36 @@ fn pooled_quote_covers_all_narrow_verification_arenas() -> Result<()> {
         captured >= arenas,
         "quote {captured} omits captured arenas {arenas}"
     );
+    Ok(())
+}
+
+/// Wide verification pools (`verify = 8` under `DFlash2`) must step down in slot width rather than
+/// passing a quote whose batched activation arena exceeds `arena_budget_bytes`.
+#[test]
+fn base_pool_fits_rejects_arenas_exceeding_device_arena_budget() -> Result<()> {
+    let graph = fixture_graph(48)?;
+    let weights = fixture_weights();
+    let profile = fixture_profile();
+    let wide = pool_storage(&graph, &weights, (64, 256, 2048), 8, 48, &profile)?;
+    let narrow = pool_storage(&graph, &weights, (8, 256, 2048), 8, 48, &profile)?;
+    let quote_of = |width, target_pool: PoolStorage| PooledServingQuote {
+        width,
+        capacity: 256,
+        kv_tokens: 0,
+        prompt_width: 128,
+        target_pool,
+        target_pool_bytes: target_pool.total().unwrap_or(0),
+        draft_pool_bytes: 0,
+        target_worker_bytes: 0,
+        draft_worker_bytes: 0,
+        target_homes_bytes: 0,
+        draft_homes_bytes: 0,
+        graph_headroom_bytes: 0,
+        total_bytes: target_pool.total().unwrap_or(0),
+    };
+    let tight_limit = wide.arena - 1;
+    assert!(tight_limit >= narrow.arena);
+    assert!(!base_pool_fits(&quote_of(64, wide), u64::MAX, tight_limit));
+    assert!(base_pool_fits(&quote_of(8, narrow), u64::MAX, tight_limit));
     Ok(())
 }

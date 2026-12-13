@@ -4,7 +4,7 @@ use super::DiagnoseOptions;
 use super::diagnose_render::render_human_report;
 #[cfg(native_backend)]
 use crate::support::{configured_engine, example, results, run_to_idle};
-use crate::{backend, support::print};
+use crate::{backend, support::print, support::write_json};
 #[cfg(cuda_backend)]
 use infer_backend_cuda::device::{
     CudaDevice, cuda_compatibility_matrix, format_driver_version, vendor_library_probes,
@@ -254,6 +254,9 @@ pub fn diagnose(options: &DiagnoseOptions, selection: &backend::Selection) -> Re
         model,
         runtime_probe,
     };
+    if let Some(output_path) = &options.output {
+        write_json(output_path, &report)?;
+    }
     if options.json {
         print(&report)
     } else {
@@ -715,6 +718,19 @@ pub(super) fn aggregate_hotspots(query: &DeviceTimelineQuery) -> Vec<PhaseHotspo
         step_phases.dedup();
         for phase in step_phases {
             *phase_steps.entry(phase).or_default() += 1;
+        }
+        if record.sample.segments.is_empty() {
+            for interval in &record.sample.intervals {
+                let phase = interval.phase.label();
+                let dur = u128::from(interval.duration_ns);
+                *phase_total_ns.entry(phase).or_default() += dur;
+                let entry = buckets
+                    .entry((phase, "target", "phase_total", phase.to_owned()))
+                    .or_default();
+                entry.0 += 1;
+                entry.1 += dur;
+            }
+            continue;
         }
         for segment in &record.sample.segments {
             let phase = segment.phase.label();

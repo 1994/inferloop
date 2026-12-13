@@ -8,9 +8,7 @@ mod serving;
 #[cfg(native_backend)]
 pub use engine::{config, configured_engine, selected_engine};
 mod json;
-#[cfg(native_backend)]
-pub use json::write_json;
-pub use json::{print, read_json};
+pub use json::{print, read_json, write_json};
 mod logging;
 #[cfg(any(all(test, unix), cuda_backend))]
 pub use logging::is_interactive_tty;

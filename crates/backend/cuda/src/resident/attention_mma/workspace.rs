@@ -108,10 +108,10 @@ impl Scratch {
 
 /// One pure decision shared by load-time tuning and admission pricing.
 ///
-/// The draft proposal program keeps its existing BF16 behavior. A target program is eligible
-/// only when the operator selected an experimental profile and the node's KV cache is
-/// FP8-packed. Target F32-KV attention, the canonical profile and unsupported geometry fall back
-/// to their existing paths.
+/// The draft proposal program keeps its BF16 `FlashInfer` path. A target program is eligible under
+/// `AttentionProfile::Bf16` on any supported KV dtype (BF16, F32, or FP8), and under
+/// `AttentionProfile::Fp16` only on FP8-packed KV with a supported target architecture.
+/// `AttentionProfile::Canonical` and unsupported geometries fall back to their existing paths.
 #[must_use]
 pub fn eligible(
     architecture: &str,
@@ -218,7 +218,6 @@ impl Workspace {
         };
         let mut support = Support::load(device, capacity, lanes, q_width, kv_width, arithmetic)?;
         if arithmetic == Arithmetic::Bf16
-            && draft
             && graph.nodes.iter().any(|node| {
                 matches!(node.op, TensorOp::Attention { sparse: None, .. })
                     && node

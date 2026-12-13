@@ -16,7 +16,7 @@ pub use owner::CudaBackend;
 mod pool;
 pub mod prefix;
 mod prefix_state;
-mod profiling;
+pub(crate) mod profiling;
 mod provider;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::registry::CudaKernels;

@@ -102,6 +102,13 @@ pub(super) enum DraftRingExport {
     Skip,
 }
 
+/// Number of leading rows in a prompt chunk at `[position..position + count)` that sit before
+/// the draft sliding-window ring floor (`ingest_from`) and will be overwritten before proposal.
+pub(super) const fn draft_ingest_skip(position: usize, count: usize, ingest_from: usize) -> usize {
+    let end = ingest_from.saturating_sub(position);
+    if end < count { end } else { count }
+}
+
 /// Export the sequence's `DFlash2` context ring before any async prefix capture so `&Engine` is
 /// never held across `.await`.
 pub(super) fn export_draft_ring(
@@ -1953,6 +1960,7 @@ impl Sequence {
             && !matches!(task.tokens, ExecutionInput::Decode { .. })
             && self.program.prefill_width() >= PREFILL_LANES
             && self.draft.as_ref().is_some_and(|draft| !draft.stale);
+        let total_end = self.history.len() + tokens.len();
         while offset < tokens.len() {
             let count = self.chunk_len(tokens.len() - offset);
             let position = self.history.len() + offset;
@@ -2002,30 +2010,28 @@ impl Sequence {
                 device_primed = true;
             }
             if ingest {
-                self.ingest_chunk(engine.as_deref_mut(), loaded.device(), count, position)
-                    .await?;
+                self.ingest_chunk(
+                    engine.as_deref_mut(),
+                    loaded.device(),
+                    (position, count),
+                    total_end,
+                )
+                .await?;
             } else if let Some(draft) = self.draft.as_mut() {
                 draft.stale = true;
             }
-            for (lane, (hidden, row_logits)) in results.into_iter().enumerate() {
-                if speculate && !device_prime {
-                    priming.push((position + lane, tokens[offset + lane], hidden.clone()));
-                }
-                if self.readout == OutputReadout::Full {
-                    self.hidden.push(hidden);
-                }
-                if !row_logits.is_empty() {
-                    logits = row_logits;
-                }
-            }
+            self.collect_chunk_rows(
+                results,
+                position,
+                &tokens[offset..offset + count],
+                speculate && !device_prime,
+                &mut priming,
+                &mut logits,
+            );
             offset += count;
         }
-        if device_primed && let Some(spec) = self.speculation.as_mut() {
-            spec.last_hidden = profiling::phase_async(
-                ExecutionPhase::PrimeReadback,
-                spec.program.primed_hidden_async(),
-            )
-            .await?;
+        if device_primed {
+            self.read_primed_hidden().await?;
         }
         if !matches!(task.tokens, ExecutionInput::Decode { .. }) {
             self.prime_draft(&priming).await?;
@@ -2034,29 +2040,78 @@ impl Sequence {
         Ok(self.output(readout, next_token, logits))
     }
 
-    /// Turn the prompt graph's feature rows of the chunk just replayed into draft context.
+    fn collect_chunk_rows(
+        &mut self,
+        results: Vec<(Vec<f32>, Vec<f32>)>,
+        position: usize,
+        chunk_tokens: &[u32],
+        queue_priming: bool,
+        priming: &mut Vec<(usize, u32, Vec<f32>)>,
+        logits: &mut Vec<f32>,
+    ) {
+        for (lane, (hidden, row_logits)) in results.into_iter().enumerate() {
+            if queue_priming {
+                priming.push((position + lane, chunk_tokens[lane], hidden.clone()));
+            }
+            if self.readout == OutputReadout::Full {
+                self.hidden.push(hidden);
+            }
+            if !row_logits.is_empty() {
+                *logits = row_logits;
+            }
+        }
+    }
+
+    async fn read_primed_hidden(&mut self) -> Result<()> {
+        if let Some(spec) = self.speculation.as_mut() {
+            spec.last_hidden = profiling::phase_async(
+                ExecutionPhase::PrimeReadback,
+                spec.program.primed_hidden_async(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Turn the prompt graph's feature rows of the chunk just replayed into draft context,
+    /// skipping leading tokens outside the draft ring's sliding window (`total_end - ring`).
     async fn ingest_chunk(
         &mut self,
         engine: Option<&mut Engine>,
         device: &CudaDevice,
-        count: usize,
-        position: usize,
+        (position, count): (usize, usize),
+        total_end: usize,
     ) -> Result<()> {
-        let features = self.program.prompt_features(count);
-        let (Some(engine), Some(draft), Some(features)) = (engine, self.draft.as_mut(), features)
-        else {
-            if let Some(draft) = self.draft.as_mut() {
-                draft.stale = true;
-            }
+        let Some(draft) = self.draft.as_mut() else {
             return Ok(());
         };
         if draft.stale || draft.cursor.context != position {
             draft.stale = true;
             return Ok(());
         }
+        let Some(engine) = engine else {
+            draft.stale = true;
+            return Ok(());
+        };
+        let ingest_from = total_end.saturating_sub(engine.ring_capacity());
+        let skip = draft_ingest_skip(position, count, ingest_from);
+        if skip == count {
+            draft.cursor.context = position + count;
+            return Ok(());
+        }
+        let Some(features) = self.program.prompt_features(count) else {
+            draft.stale = true;
+            return Ok(());
+        };
         profiling::phase_async(
             ExecutionPhase::DraftIngest,
-            engine.ingest_prompt(device, &features, count, &mut draft.cursor, position),
+            engine.ingest_prompt_slice(
+                device,
+                &features,
+                (skip, count),
+                &mut draft.cursor,
+                position,
+            ),
         )
         .await
     }

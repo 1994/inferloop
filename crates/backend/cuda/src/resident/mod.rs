@@ -39,7 +39,7 @@ pub(crate) mod nvfp4_gemm;
 pub(crate) mod prefill_burst;
 pub(crate) mod prefill_gemm;
 mod prefill_projection;
-mod profile;
+pub(crate) mod profile;
 mod program;
 mod projection_lowering;
 pub(crate) mod prompt_logits;

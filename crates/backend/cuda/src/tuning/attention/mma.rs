@@ -176,7 +176,7 @@ pub(crate) fn prepare(
     );
     // Shape order prepares narrow graphs first, matching resident capture order.
     for (shape, fp8, mma_eligible, f16_eligible) in prepared_shapes(device, graph, weights)? {
-        if !fp8 && weights.fusion.is_some() {
+        if !fp8 && mma_eligible {
             mma_f32::select(device, shape, weights.autotune, &weights.resident_tuning);
         }
         if !fp8 {

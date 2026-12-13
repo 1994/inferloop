@@ -48,7 +48,7 @@ use crate::{
 };
 pub use geometry::ProgramGeometry;
 use infer_core::{Error, Result, TensorId};
-use infer_ir::{DataflowGraph, StateKind, TensorOp, TensorSpec, TensorStorage};
+use infer_ir::{DataflowGraph, DeviceTimingMode, StateKind, TensorOp, TensorSpec, TensorStorage};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -163,6 +163,8 @@ pub struct ProgramWeights {
     pub mrope: bool,
     /// Prompt-graph scratch shared by every sequence of this program.
     pub prompt_scratch: prompt_scratch::Registry,
+    /// Per-node CUDA event timing mode configured by the executor (`DeviceTimingMode::Node`).
+    pub device_timing: DeviceTimingMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

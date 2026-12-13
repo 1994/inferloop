@@ -25,7 +25,9 @@ use cutile::{
     prelude::*,
 };
 use infer_core::OpId;
-use infer_ir::{DType as IrDType, TensorNode, TensorOp, TensorSpec, TensorStorage};
+use infer_ir::{
+    DType as IrDType, DeviceTimingMode, TensorNode, TensorOp, TensorSpec, TensorStorage,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -134,6 +136,7 @@ impl Fixture {
             exact_lm_head: None,
             mrope: false,
             prompt_scratch: PromptScratchRegistry::default(),
+            device_timing: DeviceTimingMode::Off,
         };
         Ok(Self {
             graph,

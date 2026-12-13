@@ -141,6 +141,7 @@ pub(super) fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> Progr
         rope_axes: BTreeMap::new(),
         mrope: false,
         prompt_scratch: PromptScratchRegistry::default(),
+        device_timing: options.device_timing.mode,
     }
 }
 
@@ -587,6 +588,7 @@ fn draft_weights(
         rope_axes: BTreeMap::new(),
         mrope: false,
         prompt_scratch: PromptScratchRegistry::default(),
+        device_timing: target.device_timing,
     };
     for tensor in &graph.tensors {
         let TensorStorage::Weight { slot } = &tensor.storage else {

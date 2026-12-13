@@ -15,8 +15,8 @@ use infer_backend_cuda::{
 use infer_core::{Error, OpId, Result, TensorId};
 use infer_cuda_kernels::runtime::bf16;
 use infer_ir::{
-    DType, DataflowGraph, StateKind, TensorNode, TensorOp, TensorSpec, TensorStorage,
-    ValueHeadOrder,
+    DType, DataflowGraph, DeviceTimingMode, StateKind, TensorNode, TensorOp, TensorSpec,
+    TensorStorage, ValueHeadOrder,
 };
 use infer_state::physical::{PagedRows, PhysicalTensor};
 use std::collections::BTreeMap;
@@ -80,6 +80,7 @@ fn empty_check_weights(device: &CudaDevice) -> ProgramWeights {
         rope_axes: BTreeMap::new(),
         ple_staging: None,
         exact_lm_head: None,
+        device_timing: DeviceTimingMode::Off,
     }
 }
 

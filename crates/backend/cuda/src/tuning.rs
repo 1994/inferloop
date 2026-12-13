@@ -707,6 +707,10 @@ pub(crate) fn select_tiling(
     source: &TilingSource<'_>,
     report: &mut TuningReport,
 ) -> Result<LinearTiling> {
+    // Block-FP8 projections execute via resident FP8 MMA/GEMV kernels rather than legacy `LinearTiling`.
+    if matches!(weight, ProjectionWeight::Fp8Block(..)) {
+        return default_tiling();
+    }
     let (key, rows, columns) = projection_key(weight)?;
     let identity = profile.identity();
     let memo_key = TilingKey::new(&identity, &key, rows, columns);

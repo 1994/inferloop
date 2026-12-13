@@ -280,3 +280,70 @@ fn cli_parses_diagnose_subcommand_forms() {
         _ => panic!("expected Diagnose command"),
     }
 }
+
+#[test]
+fn aggregate_hotspots_falls_back_to_phase_intervals_without_segments() {
+    let query = DeviceTimelineQuery {
+        records: vec![StepTimeline {
+            sequence: 1,
+            step: 1,
+            program: 1,
+            completed_us: 2500,
+            sample: DeviceTimingSample {
+                rows: 64,
+                intervals: vec![
+                    TimedInterval {
+                        phase: TimedPhase::Prefill,
+                        start_ns: 0,
+                        duration_ns: 1_500_000,
+                    },
+                    TimedInterval {
+                        phase: TimedPhase::Decode,
+                        start_ns: 1_500_000,
+                        duration_ns: 500_000,
+                    },
+                ],
+                segments: Vec::new(),
+                host: Vec::new(),
+            },
+        }],
+        next: 1,
+        evicted: 0,
+        variants: Vec::new(),
+    };
+    let phases = aggregate_hotspots(&query);
+    assert_eq!(phases.len(), 2);
+    assert_eq!(phases[0].phase, "prefill");
+    assert_eq!(phases[0].entries[0].op, "phase_total");
+    assert!((phases[0].entries[0].total_us - 1500.0).abs() < 1e-6);
+    assert_eq!(phases[1].phase, "decode");
+    assert!((phases[1].entries[0].total_us - 500.0).abs() < 1e-6);
+}
+
+#[test]
+fn cli_parses_diagnose_output_and_rejects_removed_profile_subcommand() {
+    let parsed = Cli::try_parse_from([
+        "infer",
+        "diagnose",
+        "/models/qwen",
+        "--prompt-tokens",
+        "128",
+        "--output",
+        "/tmp/report.json",
+    ])
+    .and_then(Cli::into_command)
+    .expect("parse diagnose with output");
+    match parsed {
+        Command::Diagnose(opts) => {
+            assert_eq!(opts.model_path.as_deref(), Some(Path::new("/models/qwen")));
+            assert_eq!(opts.output.as_deref(), Some(Path::new("/tmp/report.json")));
+            assert_eq!(opts.prompt_tokens, 128);
+        }
+        _ => panic!("expected Diagnose command"),
+    }
+
+    assert!(
+        Cli::try_parse_from(["infer", "profile", "/models/qwen"]).is_err(),
+        "redundant `profile` subcommand should be removed"
+    );
+}

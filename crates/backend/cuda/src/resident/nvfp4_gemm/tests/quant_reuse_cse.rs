@@ -21,7 +21,10 @@ use cutile::error::tensor_error;
 use cutile::prelude::*;
 use infer_core::{ModelId, OpId, TensorId};
 use infer_cuda_kernels::contract::Buffer;
-use infer_ir::{DType as IrDType, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
+use infer_ir::{
+    DType as IrDType, DataflowGraph, DeviceTimingMode, TensorNode, TensorOp, TensorSpec,
+    TensorStorage,
+};
 use infer_models::{DeviceWeight, QuantizedPackage, WeightEncoding};
 use std::env::var;
 use std::error::Error;
@@ -168,6 +171,7 @@ fn fixture_weights() -> ProgramWeights {
         rope_frequencies: BTreeMap::new(),
         ple_staging: None,
         exact_lm_head: None,
+        device_timing: DeviceTimingMode::Off,
     }
 }
 

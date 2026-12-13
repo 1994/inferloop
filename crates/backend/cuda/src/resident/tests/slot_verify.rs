@@ -15,7 +15,7 @@ use infer_core::OpId;
 use infer_core::Result;
 use infer_core::TensorId;
 use infer_ir::{DType, DataflowGraph, TensorNode, TensorSpec};
-use infer_ir::{StateKind, TensorOp, TensorStorage};
+use infer_ir::{DeviceTimingMode, StateKind, TensorOp, TensorStorage};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -132,6 +132,7 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
         rope_frequencies: BTreeMap::new(),
         ple_staging: None,
         exact_lm_head: None,
+        device_timing: DeviceTimingMode::Off,
     };
     Ok((graph, weights))
 }
