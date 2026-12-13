@@ -29,10 +29,14 @@ impl StartupReadinessStatus {
     const fn next_step(self) -> &'static str {
         match self {
             Self::FastPathReady => {
-                "all static fast-path bindings active (run kernel-diagnose.py to verify runtime roofline)"
+                "all static fast-path bindings active (run `infer diagnose <model>` for runtime roofline)"
             }
-            Self::Suboptimal => "run tools/bench/kernel-diagnose.py to inspect glue/fusion",
-            Self::Degraded => "run tools/bench/kernel-diagnose.py to fix fallback/vendor bindings",
+            Self::Suboptimal => {
+                "run `infer diagnose <model>` to inspect compiler warnings and glue overhead"
+            }
+            Self::Degraded => {
+                "run `infer diagnose <model>` to inspect fallbacks and library search paths"
+            }
         }
     }
 }
@@ -249,6 +253,7 @@ fn emit_vendor_warnings(profile: &ExecutionProfileInspection) {
         tracing::warn!(
             target: "infer::readiness",
             library = %lib.name,
+            detail = lib.detail.as_deref().unwrap_or("not found in linker or toolkit search paths"),
             "optional vendor GEMM library unavailable"
         );
     }

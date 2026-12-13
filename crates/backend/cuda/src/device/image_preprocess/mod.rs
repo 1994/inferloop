@@ -17,6 +17,7 @@ use self::nvjpeg::LazyDecoder;
 use self::source::Source;
 use self::staging::UploadPool;
 use self::tables::TableCache;
+use crate::device::toolkit_paths::LibraryProbeStatus;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, Function, Module, image_preprocess_image};
 use infer_core::{Error, ErrorCode, Result};
@@ -26,6 +27,11 @@ use infer_spi::ImagePreprocessing;
 use std::sync::Arc;
 
 pub use capability::Capability;
+
+/// Probe outcome for the optional runtime-loaded `nvjpeg` shared library.
+pub fn nvjpeg_probe_status() -> LibraryProbeStatus {
+    nvjpeg::probe_status()
+}
 
 const PORTABLE_PTX: &str = include_str!(
     "../../../../cuda-kernels/kernels/image-preprocess-portable/preprocess-batch-strict-sm70.ptx"

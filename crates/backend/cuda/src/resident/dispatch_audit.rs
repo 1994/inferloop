@@ -32,14 +32,18 @@ type AuditKey = (
 
 /// Reports whether runtime-loaded CUDA vendor GEMM libraries resolved on this host.
 pub fn vendor_libraries() -> Vec<VendorLibraryStatus> {
+    let cublas = cublaslt::probe_status();
+    let cublas_lt = vendor_fp8::probe_status();
     vec![
         VendorLibraryStatus {
-            name: "cublas".to_owned(),
-            available: cublaslt::available(),
+            name: cublas.name.to_owned(),
+            available: cublas.available,
+            detail: cublas.resolved_path.or(cublas.error),
         },
         VendorLibraryStatus {
-            name: "cublasLt".to_owned(),
-            available: vendor_fp8::available(),
+            name: cublas_lt.name.to_owned(),
+            available: cublas_lt.available,
+            detail: cublas_lt.resolved_path.or(cublas_lt.error),
         },
     ]
 }

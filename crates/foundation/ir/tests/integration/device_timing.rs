@@ -166,10 +166,12 @@ fn execution_profile_audit_fields_are_backward_compatible_and_round_trip() {
             VendorLibraryStatus {
                 name: "cublas".to_owned(),
                 available: true,
+                detail: None,
             },
             VendorLibraryStatus {
                 name: "cublasLt".to_owned(),
                 available: true,
+                detail: None,
             },
         ],
         compile_report: Some(CompileReport {

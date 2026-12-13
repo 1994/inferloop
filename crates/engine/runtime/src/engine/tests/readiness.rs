@@ -65,10 +65,12 @@ fn base_profile(report: Option<CompileReport>) -> ExecutionProfileInspection {
             VendorLibraryStatus {
                 name: "cublas".to_owned(),
                 available: true,
+                detail: None,
             },
             VendorLibraryStatus {
                 name: "cublasLt".to_owned(),
                 available: true,
+                detail: None,
             },
         ],
         compile_report: report,

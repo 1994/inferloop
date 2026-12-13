@@ -82,7 +82,7 @@ pub(super) fn render_readiness_card(
     push_runtime_row(&mut lines, fields);
     push_vendor_row(&mut lines, fields, color);
     push_grouped_bindings(&mut lines, get_field(fields, "key_bindings"), inner_wrap);
-    push_tip_rows(&mut lines, get_field(fields, "status"), color);
+    push_tip_rows(&mut lines, fields, color);
     lines.push(bottom);
     lines.join("\n")
 }
@@ -213,20 +213,29 @@ fn push_wrapped_group(lines: &mut Vec<String>, label: &str, items: &[String], va
     }
 }
 
-fn push_tip_rows(lines: &mut Vec<String>, status: &str, color: bool) {
-    let (head, tail) = match status {
-        "FAST_PATH_READY" => (
-            "Static fast paths active; run kernel-diagnose.py",
-            "for runtime roofline (BW% / TFLOPS%).",
-        ),
-        "SUBOPTIMAL" => (
-            "Check compiler warnings/glue with",
-            "tools/bench/kernel-diagnose.py.",
-        ),
-        _ => (
-            "Fallback or missing library detected; run",
-            "tools/bench/kernel-diagnose.py to diagnose.",
-        ),
+fn push_tip_rows(lines: &mut Vec<String>, fields: &BTreeMap<&'static str, String>, color: bool) {
+    let status = get_field(fields, "status");
+    let vendors = get_field(fields, "vendor_libs");
+    let (head, tail) = if vendors.contains("=missing") {
+        (
+            "Missing CUDA lib (cublas/cublasLt); run infer diagnose",
+            "to inspect toolkit search paths and remediation.",
+        )
+    } else {
+        match status {
+            "FAST_PATH_READY" => (
+                "Static fast paths active; run `infer diagnose <model>`",
+                "for runtime per-kernel latency and roofline breakdown.",
+            ),
+            "SUBOPTIMAL" => (
+                "Compiler warnings or glue overhead detected; run",
+                "`infer diagnose <model>` to inspect step details.",
+            ),
+            _ => (
+                "Fallback kernel selected; run `infer diagnose <model>`",
+                "for exact fallback reasons and remediation hints.",
+            ),
+        }
     };
     let styled_head = style(color, "2", head);
     let styled_tail = style(color, "2", tail);

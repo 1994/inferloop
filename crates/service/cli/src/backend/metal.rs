@@ -5,6 +5,7 @@ use crate::constants::MIB;
 use crate::support::memory::utilization_bytes;
 use infer_backend_metal::{MetalBackend, MetalConfig};
 use infer_core::{Error, ModelId, Result};
+use infer_ir::{DeviceTimingConfig, KvCacheEncoding};
 use std::path::Path;
 
 pub fn available() -> bool {
@@ -45,9 +46,7 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
     // BF16 KV for the model-dtype default CUDA takes. The backend rejects FP8 and BF16.
     let kv_cache = match selection.kv_cache_dtype {
         Some(explicit) => explicit,
-        None => package
-            .declared_kv_cache()?
-            .unwrap_or(infer_ir::KvCacheEncoding::F32),
+        None => package.declared_kv_cache()?.unwrap_or(KvCacheEncoding::F32),
     };
     let default_chunk = MetalBackend::default_prefill_chunk_tokens(&package.imported.model);
     Ok(SelectedBackend::Metal(Box::new(
@@ -65,9 +64,11 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
                     .checked_mul(MIB)
                     .ok_or_else(|| Error::invalid("upload staging size overflow"))?,
                 kv_cache,
-                device_timing: infer_ir::DeviceTimingConfig {
+                device_timing: DeviceTimingConfig {
                     mode: selection.device_timing,
-                    ..infer_ir::DeviceTimingConfig::default()
+                    sample_every: selection
+                        .device_timing_sample_every
+                        .unwrap_or_else(|| DeviceTimingConfig::default().sample_every),
                 },
                 ..MetalConfig::default()
             },

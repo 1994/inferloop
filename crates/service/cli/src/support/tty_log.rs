@@ -1,7 +1,7 @@
 //! Interactive TTY presenter for startup phases, compiler plan, and readiness card.
 
 use super::tty_card::{CARD_OUTER_WIDTH, align_row, get_field, render_readiness_card, style};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::io::{Write, stderr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,6 +29,8 @@ const LABEL_WIDTH: usize = 12;
 const BANNER_RULE_WIDTH: usize = 70;
 /// Braille spinner frames cycled for in-place progress updates.
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Maximum error summary characters printed inline on a TTY warning line.
+const MAX_ERROR_PREVIEW: usize = 64;
 
 /// Rendered outcome for one `tracing` event on an interactive terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +70,7 @@ impl RenderedLine {
 struct TtyState {
     header_printed: bool,
     in_place_line: bool,
+    seen_warnings: BTreeSet<String>,
 }
 
 /// Filter enabling the post-startup standard log layer once `● Listening` has been printed.
@@ -363,6 +366,31 @@ fn render_load_milestone(fields: &BTreeMap<&'static str, String>, color: bool) -
     RenderedLine::skipped()
 }
 
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+pub(super) fn warning_dedup_key(target: &str, fields: &BTreeMap<&'static str, String>) -> String {
+    let message = get_field(fields, "message");
+    if target == "infer::readiness" {
+        return format!(
+            "{target}::{message}::{}::{}::{}::{}::{}",
+            get_field(fields, "graph"),
+            get_field(fields, "op"),
+            get_field(fields, "variant"),
+            get_field(fields, "library"),
+            get_field(fields, "code"),
+        );
+    }
+    format!("{target}::{message}")
+}
+
 fn render_tuning_event(
     level: Level,
     fields: &BTreeMap<&'static str, String>,
@@ -372,7 +400,16 @@ fn render_tuning_event(
     let message = get_field(fields, "message");
     if level <= Level::WARN {
         let icon = style(color, "33", "⚠");
-        return RenderedLine::line(format!("  {icon} {:<LABEL_WIDTH$}{message}", "Tuning"));
+        let detail = fields
+            .get("error")
+            .filter(|err| !err.is_empty())
+            .map_or_else(String::new, |err| {
+                format!(" ({})", truncate_chars(err, MAX_ERROR_PREVIEW))
+            });
+        return RenderedLine::line(format!(
+            "  {icon} {:<LABEL_WIDTH$}{message}{detail}",
+            "Tuning"
+        ));
     }
     if message.contains("exited") || message.contains("releasing") {
         return RenderedLine::skipped();
@@ -407,8 +444,41 @@ fn render_readiness_event(
     fields: &BTreeMap<&'static str, String>,
     color: bool,
 ) -> RenderedLine {
-    if get_field(fields, "message") == "startup kernel readiness report" {
+    let message = get_field(fields, "message");
+    if message == "startup kernel readiness report" {
         return RenderedLine::line(format!("\n{}", render_readiness_card(fields, color)));
+    }
+    let icon = style(color, "33", "⚠");
+    if message == "fallback kernel selected at startup" {
+        let graph = get_field(fields, "graph");
+        let op = get_field(fields, "op");
+        let format = get_field(fields, "format");
+        let variant = get_field(fields, "variant");
+        let count = get_field(fields, "count");
+        let reason = get_field(fields, "reason");
+        return RenderedLine::line(format!(
+            "  {icon} {:<LABEL_WIDTH$}{graph}/{op} ({format}) → {variant} [{count}x] ({reason})",
+            "Fallback"
+        ));
+    }
+    if message == "optional vendor GEMM library unavailable" {
+        let library = get_field(fields, "library");
+        let detail = get_field(fields, "detail");
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", truncate_chars(detail, MAX_ERROR_PREVIEW))
+        };
+        return RenderedLine::line(format!(
+            "  {icon} {:<LABEL_WIDTH$}{library} unavailable{suffix}",
+            "Library"
+        ));
+    }
+    if let Some(code) = fields.get("code") {
+        return RenderedLine::line(format!(
+            "  {icon} {:<LABEL_WIDTH$}{code}: {message}",
+            "Compiler"
+        ));
     }
     render_generic_event("infer::readiness", level, fields, color)
 }
@@ -493,6 +563,17 @@ impl<S: Subscriber> Layer<S> for TtyLogLayer {
             }
             return;
         };
+        if *metadata.level() <= Level::WARN
+            && get_field(&collector.fields, "message") != "startup kernel readiness report"
+        {
+            let key = warning_dedup_key(metadata.target(), &collector.fields);
+            if !state.seen_warnings.insert(key) {
+                if finished_startup {
+                    self.startup_done.store(true, Ordering::Release);
+                }
+                return;
+            }
+        }
         let mut err = stderr().lock();
         if !state.header_printed {
             state.header_printed = true;

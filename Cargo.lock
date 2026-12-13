@@ -1706,6 +1706,7 @@ dependencies = [
  "infer-kernel-api",
  "infer-model-input",
  "infer-models",
+ "infer-observe",
  "infer-quality",
  "infer-runtime",
  "infer-service-spi",

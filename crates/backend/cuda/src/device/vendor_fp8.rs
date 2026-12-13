@@ -3,6 +3,7 @@
 //! Descriptors and workspace-bounded algorithms are warmed before graph capture. Native kernels
 //! remain the fallback for an absent library, unsupported shape or failed exact tuning gate.
 use super::CudaDevice;
+use super::toolkit_paths::{LibraryProbeStatus, open_toolkit_library};
 use crate::device::device_error;
 use crate::kernel_source::runtime::Allocation;
 use infer_core::Error;
@@ -168,15 +169,31 @@ struct Api {
     algo_init: AlgoInit,
     algo_check: AlgoCheck,
 }
+static PROBE: OnceLock<LibraryProbeStatus> = OnceLock::new();
+
+#[expect(
+    unsafe_code,
+    reason = "Audited loader opens cuBLASLt using discovered toolkit paths and keeps the library alive"
+)]
+fn open_library() -> Option<libloading::Library> {
+    let (library, status) = open_toolkit_library(
+        "cublasLt",
+        &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"],
+        |path| {
+            // SAFETY: The SDK call uses a discovered or linker-resolved cuBLASLt shared library.
+            unsafe { libloading::Library::new(path) }
+        },
+    );
+    let _ = PROBE.set(status);
+    library
+}
+
 #[expect(
     unsafe_code,
     reason = "Audited loader resolves documented CUDA 13 Lt signatures and keeps the library alive"
 )]
 fn load() -> Option<Api> {
-    let library = ["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"]
-        .into_iter()
-        // SAFETY: The SDK call uses live lifetime-owned handles and pointers with the declared header ABI.
-        .find_map(|name| unsafe { libloading::Library::new(name).ok() })?;
+    let library = open_library()?;
     macro_rules! take {
         ($name:literal, $ty:ty) => {
             // SAFETY: The SDK call uses live lifetime-owned handles and pointers with the declared header ABI.
@@ -213,6 +230,18 @@ fn api() -> Option<&'static Api> {
 /// Whether cuBLASLt can be used on this host.
 pub fn available() -> bool {
     api().is_some()
+}
+
+/// Resolution details from probing `libcublasLt.so` on this host.
+pub fn probe_status() -> LibraryProbeStatus {
+    let _ = api();
+    PROBE.get().cloned().unwrap_or_else(|| LibraryProbeStatus {
+        name: "cublasLt",
+        available: false,
+        resolved_path: None,
+        searched_dirs: Vec::new(),
+        error: Some("cublasLt probe did not initialize".to_owned()),
+    })
 }
 fn error(message: impl Into<String>) -> Error {
     device_error(message.into())

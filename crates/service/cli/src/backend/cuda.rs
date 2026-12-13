@@ -9,7 +9,7 @@ use infer_backend_cuda::{
     loading::{LoadOptions, LoadedModel},
 };
 use infer_core::{Error, ErrorCode, Fault, ModelId, Result};
-use infer_ir::{BackboneKind, DType};
+use infer_ir::{BackboneKind, DType, DeviceTimingConfig};
 use infer_models::{QuantizedPackage, WeightEncoding};
 use std::path::Path;
 
@@ -189,9 +189,11 @@ fn build_load_options(
         draft_model: selection.draft_model.clone(),
         memory_budget: Some(memory_budget),
         autotune: selection.autotune,
-        device_timing: infer_ir::DeviceTimingConfig {
+        device_timing: DeviceTimingConfig {
             mode: selection.device_timing,
-            ..infer_ir::DeviceTimingConfig::default()
+            sample_every: selection
+                .device_timing_sample_every
+                .unwrap_or_else(|| DeviceTimingConfig::default().sample_every),
         },
         attention_profile: summary.attention_profile.into(),
         media: selection.media_limits,

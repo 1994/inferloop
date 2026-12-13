@@ -1,5 +1,7 @@
 //! Options commands.
-use crate::constants::DEFAULT_LISTEN_PORT;
+use crate::constants::{
+    DEFAULT_DIAGNOSE_DECODE_TOKENS, DEFAULT_DIAGNOSE_PROMPT_TOKENS, DEFAULT_LISTEN_PORT,
+};
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
@@ -205,4 +207,29 @@ pub struct TuningOptions {
     /// Inspect the repository's shipped baseline tuning table instead of the local cache.
     #[arg(long, default_value_t = false, conflicts_with = "table")]
     pub shipped: bool,
+}
+
+#[derive(clap::Args)]
+pub struct DiagnoseOptions {
+    /// Optional model package directory or GGUF file to inspect and probe.
+    #[arg(value_name = "MODEL_PATH", conflicts_with = "package")]
+    pub model_path: Option<PathBuf>,
+    /// Model package path (alternative to positional `MODEL_PATH`).
+    #[arg(long, conflicts_with = "model_path")]
+    pub package: Option<PathBuf>,
+    /// Skip the runtime node-level timing probe and inspect only environment, libraries, and bindings.
+    #[arg(long, default_value_t = false)]
+    pub static_only: bool,
+    /// Prompt tokens used by the single-request node-level latency probe.
+    #[arg(long, default_value_t = DEFAULT_DIAGNOSE_PROMPT_TOKENS)]
+    pub prompt_tokens: usize,
+    /// Output tokens generated during the single-request node-level latency probe.
+    #[arg(long, default_value_t = DEFAULT_DIAGNOSE_DECODE_TOKENS)]
+    pub decode_tokens: usize,
+    /// Emit structured JSON instead of a human-readable report.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+    /// Host memory budget in MiB for loading the inspected model (`0` = automatic).
+    #[arg(long, default_value_t = 0)]
+    pub host_memory_mib: u64,
 }

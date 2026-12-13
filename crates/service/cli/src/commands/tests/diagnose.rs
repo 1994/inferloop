@@ -1,0 +1,221 @@
+use super::super::diagnose::{
+    DiagnoseReport, EnvironmentSection, FallbackIssue, LibraryDiagnostic, ModelAuditSection,
+    aggregate_hotspots, library_remediation, remediation_for_reason,
+};
+use super::super::diagnose_render::render_with_color;
+use crate::arguments::{Cli, Command};
+use clap::Parser;
+use infer_ir::{
+    DeviceTimingSample, KernelDispatchEntry, OpClass, TimedGraph, TimedInterval, TimedPhase,
+    TimedSegment,
+};
+use infer_observe::{DeviceTimelineQuery, StepTimeline};
+use std::path::Path;
+
+#[test]
+fn remediation_covers_vendor_and_fallback_reasons() {
+    let cublas = remediation_for_reason("cublas_unavailable");
+    assert!(cublas.contains("libcublas.so"));
+    assert!(cublas.contains("LD_LIBRARY_PATH"));
+
+    let cublas_lt = remediation_for_reason("cublaslt_unavailable");
+    assert!(cublas_lt.contains("libcublasLt.so"));
+    assert!(cublas_lt.contains("FP8"));
+
+    assert!(remediation_for_reason("canonical_attention_profile").contains("bf16"));
+    assert!(remediation_for_reason("moe_chunked_recurrent_disabled").contains("WY"));
+
+    let lib_hint = library_remediation("cublasLt", false).unwrap_or_default();
+    assert!(lib_hint.contains("LD_LIBRARY_PATH"));
+    assert!(library_remediation("cublas", true).is_none());
+}
+
+#[test]
+fn aggregate_hotspots_groups_sorts_and_computes_shares() {
+    let query = DeviceTimelineQuery {
+        records: vec![
+            StepTimeline {
+                sequence: 1,
+                step: 1,
+                program: 1,
+                completed_us: 1000,
+                sample: DeviceTimingSample {
+                    rows: 128,
+                    intervals: vec![TimedInterval {
+                        phase: TimedPhase::Prefill,
+                        start_ns: 0,
+                        duration_ns: 1_000_000,
+                    }],
+                    segments: vec![
+                        TimedSegment {
+                            phase: TimedPhase::Prefill,
+                            graph: TimedGraph::Target,
+                            node: Some(0),
+                            op: OpClass::Projection,
+                            layer: Some(0),
+                            variant: Some(0),
+                            start_ns: 0,
+                            duration_ns: 600_000,
+                        },
+                        TimedSegment {
+                            phase: TimedPhase::Prefill,
+                            graph: TimedGraph::Target,
+                            node: Some(1),
+                            op: OpClass::Projection,
+                            layer: Some(1),
+                            variant: Some(0),
+                            start_ns: 600_000,
+                            duration_ns: 200_000,
+                        },
+                        TimedSegment {
+                            phase: TimedPhase::Prefill,
+                            graph: TimedGraph::Target,
+                            node: Some(2),
+                            op: OpClass::Attention,
+                            layer: Some(1),
+                            variant: Some(1),
+                            start_ns: 800_000,
+                            duration_ns: 200_000,
+                        },
+                    ],
+                    host: Vec::new(),
+                },
+            },
+            StepTimeline {
+                sequence: 2,
+                step: 2,
+                program: 1,
+                completed_us: 2000,
+                sample: DeviceTimingSample {
+                    rows: 1,
+                    intervals: vec![TimedInterval {
+                        phase: TimedPhase::Decode,
+                        start_ns: 0,
+                        duration_ns: 500_000,
+                    }],
+                    segments: vec![TimedSegment {
+                        phase: TimedPhase::Decode,
+                        graph: TimedGraph::Target,
+                        node: Some(0),
+                        op: OpClass::Recurrence,
+                        layer: Some(0),
+                        variant: None,
+                        start_ns: 0,
+                        duration_ns: 500_000,
+                    }],
+                    host: Vec::new(),
+                },
+            },
+        ],
+        next: 2,
+        evicted: 0,
+        variants: vec!["fp8_gemm".to_owned(), "flashinfer".to_owned()],
+    };
+
+    let phases = aggregate_hotspots(&query);
+    assert_eq!(phases.len(), 2);
+    assert_eq!(phases[0].phase, "prefill");
+    assert_eq!(phases[0].steps, 1);
+    assert_eq!(phases[0].entries.len(), 2);
+    assert_eq!(phases[0].entries[0].variant, "fp8_gemm");
+    assert_eq!(phases[0].entries[0].calls, 2);
+    assert!((phases[0].entries[0].share_pct - 80.0).abs() < 1e-6);
+    assert!((phases[0].entries[1].share_pct - 20.0).abs() < 1e-6);
+
+    assert_eq!(phases[1].phase, "decode");
+    assert_eq!(phases[1].entries[0].variant, "default");
+    assert!((phases[1].entries[0].share_pct - 100.0).abs() < 1e-6);
+}
+
+#[test]
+fn human_renderer_surfaces_missing_libs_fallbacks_without_python_hints() {
+    let report = DiagnoseReport {
+        environment: EnvironmentSection {
+            backend: "cuda",
+            device: None,
+            kernel_matrix: None,
+            vendor_libraries: vec![LibraryDiagnostic {
+                name: "cublasLt".to_owned(),
+                available: false,
+                resolved_path: None,
+                searched_dirs: vec!["/usr/local/cuda/lib64".to_owned()],
+                error: Some("cannot open shared object file".to_owned()),
+                remediation: library_remediation("cublasLt", false),
+            }],
+            tuning_cache: None,
+            note: None,
+        },
+        model: Some(ModelAuditSection {
+            path: "/models/Qwen3.5-27B-FP8".to_owned(),
+            status: "DEGRADED".to_owned(),
+            attention_profile: "bf16".to_owned(),
+            prefill_width: 512,
+            batch_width: 3,
+            draft_depth: 0,
+            fast_groups: 13,
+            fallback_groups: 1,
+            fast_bindings: vec![KernelDispatchEntry {
+                graph: "target:prefill".to_owned(),
+                op: "attention".to_owned(),
+                format: "bf16".to_owned(),
+                variant: "attn:flashinfer_bf16".to_owned(),
+                count: 16,
+                fallback: false,
+                reason: None,
+            }],
+            fallbacks: vec![FallbackIssue {
+                graph: "target:prefill".to_owned(),
+                op: "linear".to_owned(),
+                format: "fp8".to_owned(),
+                variant: "linear:fp8_channel_no_lt".to_owned(),
+                count: 64,
+                reason: "cublaslt_unavailable".to_owned(),
+                remediation: remediation_for_reason("cublaslt_unavailable").to_owned(),
+            }],
+            compile: None,
+        }),
+        runtime_probe: None,
+    };
+    let rendered = render_with_color(&report, false);
+    assert!(rendered.contains("cublasLt"));
+    assert!(rendered.contains("MISSING"));
+    assert!(rendered.contains("/usr/local/cuda/lib64"));
+    assert!(rendered.contains("cublaslt_unavailable"));
+    assert!(!rendered.contains("kernel-diagnose.py"));
+}
+
+#[test]
+fn cli_parses_diagnose_subcommand_forms() {
+    let env_only = Cli::try_parse_from(["infer", "diagnose", "--json"])
+        .and_then(Cli::into_command)
+        .expect("parse bare diagnose");
+    match env_only {
+        Command::Diagnose(opts) => {
+            assert!(opts.model_path.is_none());
+            assert!(opts.json);
+        }
+        _ => panic!("expected Diagnose command"),
+    }
+
+    let positional = Cli::try_parse_from([
+        "infer",
+        "diagnose",
+        "/models/qwen",
+        "--static-only",
+        "--prompt-tokens",
+        "64",
+        "--decode-tokens",
+        "8",
+    ])
+    .and_then(Cli::into_command)
+    .expect("parse positional diagnose");
+    match positional {
+        Command::Diagnose(opts) => {
+            assert_eq!(opts.model_path.as_deref(), Some(Path::new("/models/qwen")));
+            assert!(opts.static_only);
+            assert_eq!(opts.prompt_tokens, 64);
+            assert_eq!(opts.decode_tokens, 8);
+        }
+        _ => panic!("expected Diagnose command"),
+    }
+}

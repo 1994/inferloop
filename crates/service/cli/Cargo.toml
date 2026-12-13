@@ -16,6 +16,7 @@ cuda = ["dep:infer-backend-cuda", "infer-backend-cuda/cuda"]
 infer-backend-cuda = { workspace = true, optional = true }
 infer-core.workspace = true
 infer-explain.workspace = true
+infer-observe.workspace = true
 infer-compiler.workspace = true
 infer-ir.workspace = true
 infer-spi.workspace = true

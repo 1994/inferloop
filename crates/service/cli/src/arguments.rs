@@ -121,6 +121,8 @@ pub enum Command {
     Tokenize(commands::TokenizeOptions),
     /// Inspect active GPU kernel-tier readiness and measured tuning table records.
     Tuning(commands::TuningOptions),
+    /// Diagnose GPU environment, vendor libraries, kernel bindings, and runtime hotspots.
+    Diagnose(commands::DiagnoseOptions),
 }
 
 impl Cli {
