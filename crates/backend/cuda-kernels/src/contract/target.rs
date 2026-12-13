@@ -207,7 +207,7 @@ impl Arch {
     /// Whether the fused draft projection has been qualified on this device.
     #[must_use]
     pub const fn qualifies_fused_draft(self) -> bool {
-        matches!(self, Self::Sm120)
+        matches!(self, Self::Sm90 | Self::Sm120)
     }
 
     /// Whether narrow prompt graphs have been qualified to use the dense layout on this device.

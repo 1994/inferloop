@@ -9,18 +9,19 @@ use super::{
 use crate::constants::AUX_KERNEL_TILE;
 use crate::constants::CB_DECODE_SLOTS;
 use crate::constants::METADATA_FIELDS;
+use crate::constants::PREFILL_LANES;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
-use crate::tuning::prefill::fused_draft;
+use crate::tuning::prefill::{delegate_dense, fused_draft};
 use crate::{
     device::{CudaDevice, DeviceProfile},
-    mlp::ProjectionWeight,
+    mlp::{Matrix, ProjectionWeight},
     strategy::LinearTiling,
 };
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     Buffer, EmbeddingBatchPlan, FusionNormBuffers, FusionNormPlan, FusionShape, LinearRowsPlan,
-    Recording,
+    NARROW_GRANULE, Recording,
 };
 use infer_ir::{TensorNode, TensorOp};
 #[cfg(test)]
@@ -30,23 +31,51 @@ use std::ops::Range;
 pub(super) const ROWS: usize = 128;
 pub(super) const HIDDEN: usize = 5120;
 pub(super) const COLUMNS: usize = HIDDEN * 2;
+#[cfg(test)]
 pub(super) const WEIGHT_SHAPE: [usize; 2] = [5120, 10240];
 pub(super) const TILE: [usize; 2] = [4, 16];
 pub(super) const DEPTH: usize = 256;
 #[cfg(test)]
 pub(super) const SCRATCH_BYTES: u64 = (5 * 1024 * 1024) + (ROWS as u64 * HIDDEN as u64 * 4);
 
-/// Narrowest prompt width that takes the fully batched path: one gather, one norm launch over
-/// every row, one vendor projection.
-const WIDE_ROWS: usize = 256;
+const fn valid_shape(shape: Option<[usize; 2]>) -> Option<[usize; 2]> {
+    let Some([hidden, columns]) = shape else {
+        return None;
+    };
+    if hidden > 0 && columns == hidden.saturating_mul(2) && hidden.is_multiple_of(AUX_KERNEL_TILE) {
+        Some([hidden, columns])
+    } else {
+        None
+    }
+}
 
-/// Pool captures use the same exact four-row projection as the 128-row prompt path.
+/// Pool captures (and the validated 27B 128-row prompt) use the dedicated four-row projection.
 pub(super) const fn pooled(width: usize) -> bool {
     width >= 2 && width <= CB_DECODE_SLOTS
 }
 
-const fn wide(width: usize) -> bool {
-    width >= WIDE_ROWS && width.is_multiple_of(WIDE_ROWS)
+const fn is_legacy_27b_prompt(width: usize, [hidden, columns]: [usize; 2]) -> bool {
+    width == ROWS && hidden == HIDDEN && columns == COLUMNS
+}
+
+const fn legacy_rows_path(
+    width: usize,
+    [hidden, columns]: [usize; 2],
+    tiling: LinearTiling,
+) -> bool {
+    (is_legacy_27b_prompt(width, [hidden, columns]) || pooled(width))
+        && tiling.rows() == TILE[1]
+        && tiling.columns() == DEPTH
+        && hidden.is_multiple_of(TILE[1])
+        && columns.is_multiple_of(DEPTH)
+}
+
+const fn uses_wide_path(width: usize, [hidden, columns]: [usize; 2]) -> bool {
+    !is_legacy_27b_prompt(width, [hidden, columns])
+        && width >= PREFILL_LANES
+        && width.is_multiple_of(PREFILL_LANES)
+        && delegate_dense(width, hidden, columns)
+        && width.saturating_mul(columns).is_multiple_of(NARROW_GRANULE)
 }
 
 pub(super) fn layout_bytes(
@@ -55,14 +84,17 @@ pub(super) fn layout_bytes(
     shape: Option<[usize; 2]>,
     tiling: LinearTiling,
 ) -> u64 {
-    if !fused_draft(architecture) || shape != Some(WEIGHT_SHAPE) {
+    if !fused_draft(architecture) {
         return 0;
     }
-    if (width == ROWS || pooled(width)) && tiling.rows() == TILE[1] && tiling.columns() == DEPTH {
-        (width * (COLUMNS + HIDDEN) * size_of::<f32>()) as u64
-    } else if wide(width) {
+    let Some([hidden, columns]) = valid_shape(shape) else {
+        return 0;
+    };
+    if legacy_rows_path(width, [hidden, columns], tiling) {
+        (width * (columns + hidden) * size_of::<f32>()) as u64
+    } else if uses_wide_path(width, [hidden, columns]) {
         // F32 projection input and gathered embeddings, plus the BF16 copy the vendor GEMM reads.
-        (width * (COLUMNS + HIDDEN) * size_of::<f32>() + width * COLUMNS * size_of::<bf16>()) as u64
+        (width * (columns + hidden) * size_of::<f32>() + width * columns * size_of::<bf16>()) as u64
     } else {
         0
     }
@@ -71,7 +103,13 @@ pub(super) fn layout_bytes(
 /// Whether prompt chunks of `width` lanes take the fully batched fusion, which needs no
 /// per-lane fusion workspace.
 pub fn batched(weights: &ProgramWeights, width: usize, profile: &DeviceProfile) -> bool {
-    wide(width) && required_bytes(weights, width, profile) > 0
+    let Some(fusion) = &weights.fusion else {
+        return false;
+    };
+    let Some(shape) = valid_shape(fusion.projection.dense().map(Matrix::shape)) else {
+        return false;
+    };
+    uses_wide_path(width, shape) && required_bytes(weights, width, profile) > 0
 }
 
 /// The allocation and sequence admission use the same bounded capability.
@@ -101,6 +139,8 @@ pub(super) struct Workspace {
     input: Allocation<f32>,
     gathered: Allocation<f32>,
     rows: usize,
+    hidden: usize,
+    columns: usize,
 }
 impl Workspace {
     pub(super) fn allocate(
@@ -111,13 +151,22 @@ impl Workspace {
         if required_bytes(weights, width, device.profile()?) == 0 {
             return Ok(None);
         }
-        let zeros = |columns: usize| -> Result<Allocation<f32>> {
-            device.tile().zeros::<f32>(width * columns)
-        };
+        let [hidden, columns] = valid_shape(
+            weights
+                .fusion
+                .as_ref()
+                .and_then(|fusion| fusion.projection.dense())
+                .map(Matrix::shape),
+        )
+        .ok_or_else(|| Error::invariant("fusion batch weight shape"))?;
+        let zeros =
+            |cols: usize| -> Result<Allocation<f32>> { device.tile().zeros::<f32>(width * cols) };
         Ok(Some(Self {
-            input: zeros(COLUMNS)?,
-            gathered: zeros(HIDDEN)?,
+            input: zeros(columns)?,
+            gathered: zeros(hidden)?,
             rows: width,
+            hidden,
+            columns,
         }))
     }
 
@@ -132,22 +181,24 @@ impl Workspace {
             input: self.input.clone(),
             gathered: self.gathered.clone(),
             rows,
+            hidden: self.hidden,
+            columns: self.columns,
         })
     }
 
     #[cfg(test)]
     pub(super) const fn bytes(&self) -> usize {
-        self.rows * (COLUMNS + HIDDEN) * size_of::<f32>()
+        self.rows * (self.columns + self.hidden) * size_of::<f32>()
     }
 
     /// Projection input rows `lanes`.
     fn input_rows(&self, lanes: Range<usize>) -> Result<Buffer<'_, f32>> {
-        self.rows_of(&self.input, COLUMNS, lanes)
+        self.rows_of(&self.input, self.columns, lanes)
     }
 
     /// Gathered embedding rows `lanes`.
     fn gathered_rows(&self, lanes: Range<usize>) -> Result<Buffer<'_, f32>> {
-        self.rows_of(&self.gathered, HIDDEN, lanes)
+        self.rows_of(&self.gathered, self.hidden, lanes)
     }
 
     fn rows_of<'a>(
@@ -185,6 +236,7 @@ fn gather(
     node: &TensorNode,
     gathered: Buffer<'_, f32>,
     metadata_batch: Buffer<'_, i32>,
+    dimension: usize,
 ) -> Result<()> {
     let weight = builder
         .weights
@@ -198,7 +250,7 @@ fn gather(
         .embedding_batch(
             scope,
             &EmbeddingBatchPlan {
-                dimension: HIDDEN,
+                dimension,
                 fields: METADATA_FIELDS,
                 tile: AUX_KERNEL_TILE,
             },
@@ -223,30 +275,39 @@ pub(super) fn record(
     if DISABLED.get() {
         return Ok(false);
     }
+    if node.op != TensorOp::Embedding || node.outputs.len() != 1 {
+        return Ok(false);
+    }
+    let Some(fusion) = &builder.weights.fusion else {
+        return Ok(false);
+    };
     let rows = arena.lanes();
-    if node.op == TensorOp::Embedding && node.outputs.len() == 1 && wide(arena.lanes()) {
+    let shape = [workspace.hidden, workspace.columns];
+    if uses_wide_path(rows, shape) {
         return record_wide(builder, scope, node, arena, metadata_batch, workspace);
     }
-    if node.op != TensorOp::Embedding || node.outputs.len() != 1 || !(rows == ROWS || pooled(rows))
-    {
+    if !legacy_rows_path(rows, shape, fusion.tiling) {
         return Ok(false);
     }
     let slot = arena.slot(node.outputs[0]).map_err(error)?;
-    if arena.get(node.outputs[0]).map_err(error)?.len() != rows * HIDDEN {
+    if arena.get(node.outputs[0]).map_err(error)?.len() != rows * workspace.hidden {
         return Ok(false);
     }
     if metadata.len() < rows || builder.lane_fusion.len() < rows {
         return Err(error("fusion batch lanes"));
     }
-    let Some(program::FusionWeights {
-        projection: ProjectionWeight::Dense(weight),
-        ..
-    }) = &builder.weights.fusion
-    else {
+    let Some(weight) = fusion.projection.dense() else {
         return Err(error("fusion batch dense capability"));
     };
     let gathered = workspace.gathered_rows(0..rows)?;
-    gather(builder, scope, node, gathered, buffer(metadata_batch)?)?;
+    gather(
+        builder,
+        scope,
+        node,
+        gathered,
+        buffer(metadata_batch)?,
+        workspace.hidden,
+    )?;
     let input = workspace.input_rows(0..rows)?;
     for (lane, meta) in metadata.iter().enumerate().take(rows) {
         let embedding = workspace.gathered_rows(lane..lane + 1)?;
@@ -265,7 +326,7 @@ pub(super) fn record(
             fusion: &mut builder.lane_fusion[lane],
             mode: CaptureMode::Row(lane),
         }
-        .fusion_norm(HIDDEN, embedding)?;
+        .fusion_norm(workspace.hidden, embedding)?;
         let normalized = builder.lane_fusion[lane]
             .as_ref()
             .ok_or_else(|| error("fusion row owner"))?
@@ -285,7 +346,7 @@ pub(super) fn record(
                 row_tile: TILE[0],
                 output_tile: TILE[1],
                 depth: DEPTH,
-                columns: COLUMNS,
+                columns: workspace.columns,
             },
             output,
             input,
@@ -308,15 +369,24 @@ fn record_wide(
     workspace: &Workspace,
 ) -> Result<bool> {
     let lanes = arena.lanes();
+    let hidden = workspace.hidden;
+    let columns = workspace.columns;
     let slot = arena.slot(node.outputs[0]).map_err(error)?;
-    if arena.get(node.outputs[0]).map_err(error)?.len() != lanes * HIDDEN {
+    if arena.get(node.outputs[0]).map_err(error)?.len() != lanes * hidden {
         return Ok(false);
     }
     let Some(external) = builder.lane_external_owner else {
         return Ok(false);
     };
-    if external.len() < lanes * HIDDEN {
+    if external.len() < lanes * hidden {
         return Err(error("fusion batch external rows"));
+    }
+    if !builder
+        .delegated
+        .as_ref()
+        .is_some_and(|delegated| delegated.is_enabled())
+    {
+        return Ok(false);
     }
     // The owner holds the widest prompt's rows; a narrower rung's grid reads its leading lanes.
     let Some(program::FusionWeights {
@@ -329,16 +399,21 @@ fn record_wide(
     else {
         return Err(error("fusion batch dense capability"));
     };
-    if builder.delegated.is_none() {
-        return Ok(false);
-    }
     let gathered = workspace.gathered_rows(0..lanes)?;
-    gather(builder, scope, node, gathered, buffer(metadata_batch)?)?;
+    gather(
+        builder,
+        scope,
+        node,
+        gathered,
+        buffer(metadata_batch)?,
+        hidden,
+    )?;
     let Some(delegated) = builder.delegated.as_deref_mut() else {
         return Ok(false);
     };
-    // Each lane's `COLUMNS` input row is its normalized embedding then its normalized hidden row.
+    // Each lane's `columns` input row is its normalized embedding then its normalized hidden row.
     let rows = workspace.input_rows(0..lanes)?;
+    let external = buffer(external)?.slice(0..lanes * hidden).map_err(error)?;
     builder
         .weights
         .kernels
@@ -347,14 +422,14 @@ fn record_wide(
             scope,
             &FusionNormPlan {
                 shape: FusionShape::Lanes { lanes },
-                dimension: HIDDEN,
+                dimension: hidden,
                 epsilon: *epsilon,
                 offset: *offset,
             },
             FusionNormBuffers {
                 out: rows,
                 embedding: gathered,
-                hidden: buffer(external)?,
+                hidden: external,
                 norms: buffer(norms)?,
             },
         )
@@ -365,7 +440,7 @@ fn record_wide(
         rows,
         weight,
         output,
-        (lanes, HIDDEN, COLUMNS),
+        (lanes, hidden, columns),
     )?;
     if recorded {
         Ok(true)
