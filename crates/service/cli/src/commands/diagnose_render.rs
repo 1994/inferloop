@@ -338,6 +338,9 @@ fn render_runtime_probe(out: &mut String, probe: &RuntimeProbeSection, color: bo
         "  Probe         prompt={} · decode={} · TTFT={ttft} · TPOT={tpot} · {tok_s} · e2e={:.2}ms",
         probe.prompt_tokens, probe.decode_tokens, probe.e2e_ms
     );
+    if let Some(note) = &probe.note {
+        let _ = writeln!(out, "  {} {note}", style(color, "33", "⚠"));
+    }
     for phase in &probe.phases {
         render_phase_hotspots(out, phase, color);
     }

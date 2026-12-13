@@ -138,7 +138,7 @@ fn transition(change: impl FnOnce(&mut DeviceTimer, &CudaDevice) -> infer_core::
         match binding.timer.lock() {
             Ok(mut timer) => {
                 if let Err(error) = change(&mut timer, &binding.device) {
-                    tracing::debug!(target: "infer::profile", %error, "device phase timing skipped");
+                    tracing::warn!(target: "infer::profile", %error, "device phase timing skipped");
                 }
             }
             Err(error) => {

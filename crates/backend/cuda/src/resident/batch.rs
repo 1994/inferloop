@@ -129,6 +129,7 @@ pub(super) struct ProgramCaptures {
     pub prompts: Vec<BatchGraph>,
     pub forward: Graph,
     pub prefill: Graph,
+    pub profile: Option<profile::SlotProfile>,
 }
 
 pub(super) struct BatchGraph {
@@ -594,13 +595,16 @@ impl BatchBuilder<'_> {
         forward_captured: bool,
     ) -> Result<ProgramCaptures> {
         let (batch, prompts) = self.build_pair(geometry)?;
+        let mut profile = forward_captured
+            .then(|| profile::SlotProfile::for_weights(self.device, self.weights))
+            .flatten();
         let forward = if forward_captured {
-            self.capture_single(arena, metadata, fusion, false)?
+            self.capture_single(arena, metadata, fusion, false, profile.as_mut())?
         } else {
             self.device.tile().capture(|_| Ok(()))?
         };
         let prefill = if forward_captured {
-            self.capture_single(arena, metadata, fusion, true)?
+            self.capture_single(arena, metadata, fusion, true, None)?
         } else {
             self.device.tile().capture(|_| Ok(()))?
         };
@@ -609,6 +613,7 @@ impl BatchBuilder<'_> {
             prompts,
             forward,
             prefill,
+            profile,
         })
     }
 
@@ -618,6 +623,7 @@ impl BatchBuilder<'_> {
         metadata: &Allocation<i32>,
         fusion: &mut Option<program::FusionWorkspace>,
         skip_logits: bool,
+        profile: Option<&mut profile::SlotProfile>,
     ) -> Result<Graph> {
         self.device.tile().capture(|scope| {
             Capture {
@@ -635,7 +641,7 @@ impl BatchBuilder<'_> {
                 fusion,
                 mode: CaptureMode::Flat,
             }
-            .record_program(self.graph, skip_logits)
+            .record_program(self.graph, skip_logits, profile)
         })
     }
 

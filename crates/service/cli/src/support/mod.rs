@@ -22,7 +22,7 @@ pub use fixtures::example;
 #[cfg(native_backend)]
 mod execution;
 #[cfg(native_backend)]
-pub use execution::{results, run_requests, run_to_idle};
+pub use execution::{results, run_requests, run_to_idle, run_to_idle_with};
 #[cfg(native_backend)]
 mod server;
 #[cfg(native_backend)]

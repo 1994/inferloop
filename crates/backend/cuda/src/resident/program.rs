@@ -29,6 +29,7 @@ use super::metadata;
 use super::moe;
 use super::narrow_kv;
 use super::nvfp4_gemm;
+use super::profile;
 use super::prompt_scratch;
 use super::reset;
 use super::token_readout;
@@ -295,6 +296,9 @@ pub struct DeviceProgram {
     _fusion: Option<FusionWorkspace>,
     _arena: ActivationArena,
     reset_graph: Graph,
+    /// Optional single-token decode boundary events (`DeviceTimingMode::Node`); declared after
+    /// `graph`, `prefill`, and `reset_graph` so executables drop before their recorded events.
+    profile: Option<profile::SlotProfile>,
     hidden: Allocation<f32>,
     logits: Allocation<f32>,
     device: CudaDevice,
@@ -1123,6 +1127,7 @@ impl DeviceProgram {
             _fusion: fusion,
             _arena: arena,
             reset_graph,
+            profile: captures.profile,
             hidden: readouts.hidden,
             logits: readouts.logits,
             device: device.clone(),
@@ -1219,6 +1224,9 @@ impl DeviceProgram {
                 &[0],
             )
             .await?;
+        if let Some(profile) = &self.profile {
+            profile.report("slot_decode", 1, position);
+        }
         self.last_batch = None;
         self.next_position = position + 1;
         Ok(batch::BatchReadout {
@@ -1287,6 +1295,9 @@ impl DeviceProgram {
             )
             .await?
             .into_iter();
+        if read_logits && let Some(profile) = &self.profile {
+            profile.report("slot_decode", 1, kv_position);
+        }
         let result = (
             rows.next()
                 .ok_or_else(|| Error::invariant("hidden readback"))?,

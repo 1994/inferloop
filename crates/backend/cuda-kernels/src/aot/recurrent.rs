@@ -21,12 +21,18 @@ const WARP_THREADS: u32 = 32;
 const CHUNK_PREPARE_THREADS: u32 = 128;
 const CHUNK_SCAN_WARPS: usize = 8;
 const CHUNK_SCAN_THREADS: u32 = 256;
+/// Value-head dimension specialized by the BF16 tensor-core chunk scan kernel.
+const MMA_CHUNK_DIM: usize = 128;
+/// Output value-column tile handled per CTA in `rec_chunk_scan_mma`.
+const MMA_SCAN_V_TILE: usize = 16;
+/// Threads per CTA (`4` warps) in `rec_chunk_scan_mma`.
+const MMA_SCAN_THREADS: u32 = 128;
 const META_STRIDE: usize = 4;
 const MIN_META_LEN: usize = 3;
 const MAX_WARP_DIM: usize = 512;
 const MAX_CHUNK: usize = 64;
 
-const ENTRIES: [&str; 23] = [
+const ENTRIES: [&str; 24] = [
     "rec_conv_step",
     "rec_conv_checkpoint",
     "rec_conv_lanes",
@@ -44,6 +50,7 @@ const ENTRIES: [&str; 23] = [
     "rec_chunk_normalize",
     "rec_chunk_prepare",
     "rec_chunk_scan",
+    "rec_chunk_scan_mma",
     "rec_transpose",
     "rec_delta_verify_fused",
     "rec_delta_commit_fused",
@@ -661,12 +668,25 @@ impl Recurrent for FatbinRecurrent {
                 Argument::I32(idx(chunk)?),
             ],
         )?;
-        let scan_fn = recurrent_function(self.ordinal, "rec_chunk_scan")?;
+        let (scan_name, scan_y_blocks, scan_threads) = if dim == MMA_CHUNK_DIM {
+            (
+                "rec_chunk_scan_mma",
+                dim.div_ceil(MMA_SCAN_V_TILE),
+                MMA_SCAN_THREADS,
+            )
+        } else {
+            (
+                "rec_chunk_scan",
+                dim.div_ceil(CHUNK_SCAN_WARPS),
+                CHUNK_SCAN_THREADS,
+            )
+        };
+        let scan_fn = recurrent_function(self.ordinal, scan_name)?;
         record_3d(
             recording,
             &scan_fn,
-            (u32_of(vh)?, u32_of(dim.div_ceil(CHUNK_SCAN_WARPS))?, 1),
-            CHUNK_SCAN_THREADS,
+            (u32_of(vh)?, u32_of(scan_y_blocks)?, 1),
+            scan_threads,
             false,
             vec![
                 state_arg,

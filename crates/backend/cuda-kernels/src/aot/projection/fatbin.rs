@@ -67,6 +67,10 @@ const ENTRIES: [&str; 34] = [
 ];
 
 const THREADS_1D: u32 = 256;
+/// Threads per CTA (`1` warp) for vectorized `block == 128` FP8 block quantization.
+const QUANTIZE_FP8_BLOCK_THREADS: u32 = 32;
+/// Block length matched by the vectorized single-warp FP8 block quantizer.
+const QUANTIZE_FP8_WARP_BLOCK: usize = 128;
 const WARPS_PER_BLOCK: usize = 8;
 const TILE_DIM: usize = 16;
 const TILE_DIM_U32: u32 = 16;
@@ -1447,12 +1451,17 @@ impl Projection for FatbinProjection {
                 }
                 let groups = columns / block;
                 let _ = scales.require("FP8 scales", rows * groups)?;
+                let threads = if block == QUANTIZE_FP8_WARP_BLOCK {
+                    QUANTIZE_FP8_BLOCK_THREADS
+                } else {
+                    THREADS_1D
+                };
                 let func = proj_function(self.ordinal, "proj_quantize_fp8_block")?;
                 record_3d(
                     recording,
                     &func,
                     (u32_of(groups)?, u32_of(rows)?, 1),
-                    THREADS_1D,
+                    threads,
                     false,
                     vec![
                         Argument::buffer(codes),
