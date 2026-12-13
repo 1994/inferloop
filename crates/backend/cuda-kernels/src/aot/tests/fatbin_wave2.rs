@@ -1111,6 +1111,39 @@ fn fatbin_draft_ops() {
     assert_eq!(device.read(&d_tokens).expect("read walk"), vec![0, 1, 3]);
 }
 
+struct DraftMmaInputs {
+    x: Vec<f32>,
+    weight_bf16: Vec<bf16>,
+    weight_fp8: Vec<f8e4m3fn>,
+    ch_scales: Vec<f32>,
+    blk_scales: Vec<f32>,
+}
+
+fn draft_mma_inputs(
+    rows: usize,
+    outputs: usize,
+    columns: usize,
+    scale_columns: usize,
+) -> DraftMmaInputs {
+    DraftMmaInputs {
+        x: (0..rows * columns)
+            .map(|i| idx_f32((i * 11 + 3) % 41).mul_add(0.025, -0.5))
+            .collect(),
+        weight_bf16: (0..outputs * columns)
+            .map(|i| bf16::from_f32(idx_f32((i * 7 + 5) % 37).mul_add(0.03, -0.55)))
+            .collect(),
+        weight_fp8: (0..outputs * columns)
+            .map(|i| f8e4m3fn::from_bits(0x30 + u8::try_from(i % 15).expect("mod")))
+            .collect(),
+        ch_scales: (0..outputs)
+            .map(|i| idx_f32(i % 19).mul_add(0.04, 0.25))
+            .collect(),
+        blk_scales: (0..outputs * scale_columns)
+            .map(|i| idx_f32(i % 23).mul_add(0.04, 0.2))
+            .collect(),
+    }
+}
+
 fn assert_draft_mma_shape(
     device: &Device,
     rows: usize,
@@ -1122,27 +1155,20 @@ fn assert_draft_mma_shape(
 
     let draft = &kernels(0).draft;
     let scale_columns = columns / block_cols;
-    let x: Vec<f32> = (0..rows * columns)
-        .map(|i| idx_f32((i * 11 + 3) % 41).mul_add(0.025, -0.5))
-        .collect();
-    let weight_bf16: Vec<bf16> = (0..outputs * columns)
-        .map(|i| bf16::from_f32(idx_f32((i * 7 + 5) % 37).mul_add(0.03, -0.55)))
-        .collect();
-    let weight_fp8: Vec<f8e4m3fn> = (0..outputs * columns)
-        .map(|i| f8e4m3fn::from_bits(0x30 + u8::try_from(i % 15).expect("mod")))
-        .collect();
-    let ch_scales: Vec<f32> = (0..outputs)
-        .map(|i| idx_f32(i % 19).mul_add(0.04, 0.25))
-        .collect();
-    let blk_scales: Vec<f32> = (0..outputs * scale_columns)
-        .map(|i| idx_f32(i % 23).mul_add(0.04, 0.2))
-        .collect();
-
-    let d_x = device.upload(x.clone()).expect("x");
-    let d_wbf = device.upload(weight_bf16.clone()).expect("weight_bf16");
-    let d_wfp8 = device.upload(weight_fp8.clone()).expect("weight_fp8");
-    let dev_channel_scales = device.upload(ch_scales.clone()).expect("channel scales");
-    let dev_block_scales = device.upload(blk_scales.clone()).expect("block scales");
+    let inputs = draft_mma_inputs(rows, outputs, columns, scale_columns);
+    let d_x = device.upload(inputs.x.clone()).expect("x");
+    let d_wbf = device
+        .upload(inputs.weight_bf16.clone())
+        .expect("weight_bf16");
+    let d_wfp8 = device
+        .upload(inputs.weight_fp8.clone())
+        .expect("weight_fp8");
+    let dev_channel_scales = device
+        .upload(inputs.ch_scales.clone())
+        .expect("channel scales");
+    let dev_block_scales = device
+        .upload(inputs.blk_scales.clone())
+        .expect("block scales");
     let d_out_bf = device.zeros::<f32>(rows * outputs).expect("out_bf");
     let d_out_f8 = device.zeros::<f32>(rows * outputs).expect("out_f8");
     let d_out_blk = device.zeros::<f32>(rows * outputs).expect("out_blk");
@@ -1185,11 +1211,11 @@ fn assert_draft_mma_shape(
     let got_f8 = device.read(&d_out_f8).expect("read fp8");
     let got_blk = device.read(&d_out_blk).expect("read fp8 block");
     let (ref_bf, ref_f8, ref_blk) = draft_mma_references(
-        &x,
-        &weight_bf16,
-        &weight_fp8,
-        &ch_scales,
-        &blk_scales,
+        &inputs.x,
+        &inputs.weight_bf16,
+        &inputs.weight_fp8,
+        &inputs.ch_scales,
+        &inputs.blk_scales,
         (rows, outputs, columns, block_cols),
     );
     assert_close(&got_bf, &ref_bf, COARSE_TOL, "draft_mma_bf16");
