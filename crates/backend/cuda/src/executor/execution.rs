@@ -773,10 +773,6 @@ impl CudaExecutor {
 
     /// Capture each slot's resident target and draft programs. A slot without them still
     /// serves sequences that bind a private program's state, so failures only log.
-    #[expect(
-        unsafe_code,
-        reason = "Audited slot alias: only the slot's lease holder replays its home's graphs"
-    )]
     fn build_homes(&mut self, attempt: usize, prompt_width: usize) {
         self.worker = None;
         self.homes.clear();
@@ -805,8 +801,7 @@ impl CudaExecutor {
         }
         profiling::memory(attempt, "worker", pool.width(), self.loaded.device());
         for slot in 0..pool.width() {
-            // SAFETY: see the expectation above.
-            let built = unsafe { self.loaded.slot_programs(pool, self.drafter.pool(), slot) };
+            let built = self.loaded.slot_programs(pool, self.drafter.pool(), slot);
             match built {
                 Ok((program, draft)) => self.homes.push(Some(super::Home { program, draft })),
                 Err(error) => {
@@ -1374,10 +1369,6 @@ fn pages_exhausted() -> Error {
 
 /// Every rung over the first programs, widest first so narrower rungs view its storage. Any
 /// failure leaves no rung: prompts then replay on the worker.
-#[expect(
-    unsafe_code,
-    reason = "The worker owning these graphs is cleared before the slot pool drops"
-)]
 fn capture_bursts(
     loaded: &LoadedModel,
     capacity: usize,
@@ -1393,8 +1384,7 @@ fn capture_bursts(
             wider: bursts.first(),
             worker_external,
         };
-        // SAFETY: see the expectation above; every rung lives with the worker.
-        let built = unsafe { loaded.prompt_burst(capacity, &mut programs[..segments], shared) };
+        let built = loaded.prompt_burst(capacity, &mut programs[..segments], shared);
         match built {
             Ok(burst) => bursts.push(burst),
             Err(error) => {

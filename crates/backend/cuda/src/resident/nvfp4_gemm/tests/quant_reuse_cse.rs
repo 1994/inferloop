@@ -5,7 +5,7 @@ use crate::device::device_error;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::Graph;
 use crate::resident::NarrowElement;
-use crate::resident::buffers::{Operand, buffer, region, tensor_rows};
+use crate::resident::buffers::{Operand, buffer, tensor_rows};
 use crate::resident::projection_lowering::{Format, quantized};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
@@ -428,8 +428,7 @@ fn capture_pair(
     gate: &mut Tensor<f32>,
     up: &mut Tensor<f32>,
 ) -> TestResult<Graph> {
-    let input_view = input.view(&[usize::try_from(input.shape()[0])?, pair.columns])?;
-    let input_pointer = pointer(input);
+    let _input_view = input.view(&[usize::try_from(input.shape()[0])?, pair.columns])?;
     workspace.begin_quant_capture();
     let graph = device.tile().capture(|scope| {
         for (index, output) in [(0, &mut *gate), (1, &mut *up)] {
@@ -448,7 +447,7 @@ fn capture_pair(
                 workspace,
                 weight,
                 quantized,
-                region(input_pointer, input_view.size()),
+                buffer(input)?,
                 tensor_rows(output)?,
                 pair.columns,
             )?;

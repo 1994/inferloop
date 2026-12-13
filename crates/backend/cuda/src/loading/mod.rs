@@ -1012,30 +1012,22 @@ impl LoadedModel {
 
     /// One prompt graph over every resident program.
     /// # Safety
-    /// The slot pool behind `programs` must outlive the graph.
     /// # Errors
     /// Rejects geometries the graph does not cover or CUDA capture failures.
-    #[expect(
-        unsafe_code,
-        reason = "Forwards the caller's slot-pool lifetime contract to the burst capture"
-    )]
-    pub(crate) unsafe fn prompt_burst(
+    pub(crate) fn prompt_burst(
         &self,
         capacity: usize,
         programs: &mut [&mut DeviceProgram],
         shared: prefill_burst::Shared<'_>,
     ) -> Result<PromptBurst> {
-        // SAFETY: forwarded from this function's contract.
-        unsafe {
-            PromptBurst::new(
-                &self.device,
-                &self.graph,
-                &self.weights,
-                (capacity, self.model.hidden_size, self.model.vocab_size),
-                programs,
-                shared,
-            )
-        }
+        PromptBurst::new(
+            &self.device,
+            &self.graph,
+            &self.weights,
+            (capacity, self.model.hidden_size, self.model.vocab_size),
+            programs,
+            shared,
+        )
     }
 
     #[cfg(test)]
@@ -1057,16 +1049,9 @@ impl LoadedModel {
 
     /// Target and draft programs that prefill straight into `slot` of the target and draft
     /// pools: their recurrent states and KV caches are the slots' storage.
-    /// # Safety
-    /// Both pools must outlive the programs, and a program may replay only while its sequence
-    /// owns the slot.
     /// # Errors
     /// Rejects unknown slots or CUDA graph capture failures.
-    #[expect(
-        unsafe_code,
-        reason = "Audited slot alias: forwarded from SlotPool::slot_views"
-    )]
-    pub(crate) unsafe fn slot_programs(
+    pub(crate) fn slot_programs(
         &self,
         target: &SlotPool,
         draft: Option<&SlotPool>,
@@ -1077,14 +1062,12 @@ impl LoadedModel {
             self.model.hidden_size,
             self.model.vocab_size,
         );
-        // SAFETY: forwarded from this function's contract.
-        let views = unsafe { target.slot_views(slot)? };
+        let views = target.slot_views(slot)?;
         let program =
             DeviceProgram::new_on_slot(&self.device, &self.graph, &self.weights, geometry, views)?;
         let draft = match (&self.draft, draft) {
             (Some(model), Some(pool)) => {
-                // SAFETY: forwarded from this function's contract.
-                let views = unsafe { pool.slot_views(slot)? };
+                let views = pool.slot_views(slot)?;
                 Some(DeviceProgram::new_on_slot(
                     &self.device,
                     &model.graph,

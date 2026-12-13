@@ -150,13 +150,7 @@ def check_exceptions():
         ROOT / "crates/backend/cuda/src/device/image_preprocess/source.rs",
         ROOT / "crates/backend/cuda/src/device/readback.rs",
         ROOT / "crates/backend/cuda/src/device/vision_position.rs",
-        ROOT / "crates/backend/cuda/src/tuning/attention/tests/exact/fp8_convert.rs",
-        # CUDA resident buffer construction and slot/burst lifetime ownership boundaries.
-        ROOT / "crates/backend/cuda/src/resident/buffers.rs",
-        ROOT / "crates/backend/cuda/src/resident/prefill_burst.rs",
-        ROOT / "crates/backend/cuda/src/resident/slot_batch.rs",
-        ROOT / "crates/backend/cuda/src/loading/mod.rs",
-        ROOT / "crates/backend/cuda/src/executor/execution.rs",
+        ROOT / "crates/backend/cuda/src/device.rs",
         # Legacy opt-in cuTile backend boundary (`cuda-tile` feature).
         TILE_KERNELS / "mod.rs",
         TILE_KERNELS / "runtime.rs",
@@ -217,6 +211,299 @@ def check_exceptions():
         require(
             isinstance(exception, dict) and exception.get("reason"), "Explain dependency exceptions"
         )
+
+
+UNSAFE_CONSTRUCT = re.compile(r"(?:\bunsafe\s*(?:\{|fn\b|trait\b|impl\b|extern\b)|#\[unsafe\s*\()")
+KERNEL_LAUNCH_NEW = re.compile(r"\bKernelLaunch\s*::\s*new\b")
+
+UNSAFE_LOW_LEVEL_LAYERS = (
+    # Host file mapping, Metal device boundary, placement affinity, and benchmark harnesses.
+    "crates/model/package/src/storage/safetensors.rs",
+    "crates/backend/metal/src/device.rs",
+    "crates/backend/metal/src/device/",
+    "crates/foundation/core/src/placement/native/",
+    "crates/backend/cuda-kernels/examples/aot-pool-gemv.rs",
+    "tools/bench/attention/src/device.rs",
+    "tools/bench/cpu/src/allocator.rs",
+    # Unified CUDA AOT driver/runtime/contract layer.
+    "crates/backend/cuda-kernels/src/aot/driver.rs",
+    "crates/backend/cuda-kernels/src/aot/runtime.rs",
+    "crates/backend/cuda-kernels/src/aot/runtime/",
+    "crates/backend/cuda-kernels/src/contract/buffer.rs",
+    "crates/backend/cuda-kernels/src/contract/vision.rs",
+    # CUDA device vendor C-API FFI, stream callbacks, pinned staging, and position taps.
+    "crates/backend/cuda/src/device.rs",
+    "crates/backend/cuda/src/device/",
+    # Legacy opt-in cuTile backend (`cuda-tile` feature).
+    "crates/backend/cuda-cutile/src/tile/",
+)
+
+
+def in_low_level_unsafe_layer(rel: str) -> bool:
+    """Return True only when `rel` belongs to an approved low-level OS/driver/device FFI layer."""
+    return any(
+        rel == entry or (entry.endswith("/") and rel.startswith(entry))
+        for entry in UNSAFE_LOW_LEVEL_LAYERS
+    )
+
+
+# Per-file ratchet for actual `unsafe` blocks, fns, traits, impls, and extern blocks.
+# Keep this table monotonically shrinking: new files must stay at 0, existing files cannot add
+# new unsafe constructs (even in submodules inheriting `#![expect(unsafe_code)]`), and lowering a
+# count requires updating this budget in the same commit. Only `UNSAFE_LOW_LEVEL_LAYERS` may appear.
+UNSAFE_BUDGET = {
+    # Host file mapping, Metal device boundary, placement affinity, and benchmarks.
+    "crates/model/package/src/storage/safetensors.rs": 1,
+    "crates/backend/metal/src/device.rs": 16,
+    "crates/backend/metal/src/device/timestamps.rs": 5,
+    "crates/foundation/core/src/placement/native/affinity.rs": 2,
+    "crates/foundation/core/src/placement/native/macos.rs": 9,
+    "crates/foundation/core/src/placement/native/numa.rs": 2,
+    "crates/foundation/core/src/placement/native/tests/numa/memory.rs": 5,
+    "crates/backend/cuda-kernels/examples/aot-pool-gemv.rs": 3,
+    "tools/bench/attention/src/device.rs": 1,
+    "tools/bench/cpu/src/allocator.rs": 9,
+    # Unified CUDA AOT driver/runtime/contract layer.
+    "crates/backend/cuda-kernels/src/aot/driver.rs": 122,
+    "crates/backend/cuda-kernels/src/aot/runtime.rs": 13,
+    "crates/backend/cuda-kernels/src/aot/runtime/events.rs": 1,
+    "crates/backend/cuda-kernels/src/aot/runtime/handles.rs": 2,
+    "crates/backend/cuda-kernels/src/aot/runtime/launch.rs": 7,
+    "crates/backend/cuda-kernels/src/aot/runtime/operation.rs": 3,
+    "crates/backend/cuda-kernels/src/aot/runtime/readback.rs": 1,
+    "crates/backend/cuda-kernels/src/aot/runtime/staging.rs": 1,
+    "crates/backend/cuda-kernels/src/aot/runtime/tests/mod.rs": 3,
+    "crates/backend/cuda-kernels/src/aot/runtime/transfer.rs": 1,
+    "crates/backend/cuda-kernels/src/contract/buffer.rs": 3,
+    "crates/backend/cuda-kernels/src/contract/vision.rs": 1,
+    # CUDA device vendor C-API FFI, stream callbacks, pinned staging, and position taps.
+    "crates/backend/cuda/src/device.rs": 1,
+    "crates/backend/cuda/src/device/cublaslt.rs": 19,
+    "crates/backend/cuda/src/device/image_preprocess/direct.rs": 2,
+    "crates/backend/cuda/src/device/image_preprocess/launch.rs": 5,
+    "crates/backend/cuda/src/device/image_preprocess/nvjpeg.rs": 24,
+    "crates/backend/cuda/src/device/image_preprocess/source.rs": 1,
+    "crates/backend/cuda/src/device/readback.rs": 1,
+    "crates/backend/cuda/src/device/vendor_fp8.rs": 37,
+    "crates/backend/cuda/src/device/vendor_fp8/nvfp4.rs": 3,
+    "crates/backend/cuda/src/device/vision_position.rs": 1,
+    # Legacy opt-in cuTile backend (`cuda-tile` feature).
+    "crates/backend/cuda-cutile/src/tile/block_residual.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/encoder.rs": 1,
+    "crates/backend/cuda-cutile/src/tile/hyper_connection.rs": 4,
+    "crates/backend/cuda-cutile/src/tile/mlp/contract.rs": 7,
+    "crates/backend/cuda-cutile/src/tile/mlp/pdl_consumers_kernels.rs": 6,
+    "crates/backend/cuda-cutile/src/tile/mlp/pdl_kernels.rs": 1,
+    "crates/backend/cuda-cutile/src/tile/mod.rs": 1,
+    "crates/backend/cuda-cutile/src/tile/moe/contract.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/moe/packed.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/norm/contract.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/projection/contract.rs": 5,
+    "crates/backend/cuda-cutile/src/tile/projection/dense_gemv.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/projection/grouped_int_dot.rs": 1,
+    "crates/backend/cuda-cutile/src/tile/runtime.rs": 17,
+    "crates/backend/cuda-cutile/src/tile/runtime/events.rs": 5,
+    "crates/backend/cuda-cutile/src/tile/runtime/handles.rs": 3,
+    "crates/backend/cuda-cutile/src/tile/runtime/info.rs": 4,
+    "crates/backend/cuda-cutile/src/tile/runtime/launch.rs": 8,
+    "crates/backend/cuda-cutile/src/tile/runtime/operation.rs": 6,
+    "crates/backend/cuda-cutile/src/tile/runtime/pointer.rs": 9,
+    "crates/backend/cuda-cutile/src/tile/runtime/readback.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/runtime/staging.rs": 2,
+    "crates/backend/cuda-cutile/src/tile/runtime/transfer.rs": 3,
+    "crates/backend/cuda-cutile/src/tile/vision/vision_position_kernels.rs": 3,
+}
+
+CUDA_KERNELS_UNSAFE_ALLOWED = (
+    "crates/backend/cuda-kernels/src/aot/driver.rs",
+    "crates/backend/cuda-kernels/src/aot/runtime.rs",
+    "crates/backend/cuda-kernels/src/aot/runtime/",
+    "crates/backend/cuda-kernels/src/contract/buffer.rs",
+    "crates/backend/cuda-kernels/src/contract/vision.rs",
+)
+
+
+def strip_rust_non_code(text: str) -> str:
+    """Blank out Rust comments, string literals, and char literals while preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    while i < n:
+        if block_depth:
+            if text.startswith("/*", i):
+                block_depth += 1
+                i += 2
+            elif text.startswith("*/", i):
+                block_depth -= 1
+                i += 2
+            else:
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        ch = text[i]
+        if ch == "/" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "/":
+                nl = text.find("\n", i + 2)
+                if nl == -1:
+                    break
+                out.append("\n")
+                i = nl + 1
+                continue
+            if nxt == "*":
+                block_depth = 1
+                i += 2
+                continue
+        if ch in ("r", "b", "c") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            j = i + 1
+            if ch in ("b", "c") and j < n and text[j] == "r":
+                j += 1
+            if (ch == "r" or j > i + 1) and j < n:
+                k = j
+                while k < n and text[k] == "#":
+                    k += 1
+                if k < n and text[k] == '"':
+                    end_marker = '"' + ("#" * (k - j))
+                    end = text.find(end_marker, k + 1)
+                    if end == -1:
+                        out.append("\n" * text.count("\n", k + 1))
+                        break
+                    out.append("\n" * text.count("\n", k + 1, end))
+                    out.append('""')
+                    i = end + len(end_marker)
+                    continue
+            if ch in ("b", "c") and i + 1 < n and text[i + 1] == '"':
+                i += 1
+                ch = '"'
+        if ch == '"':
+            i += 1
+            while i < n:
+                cur = text[i]
+                if cur == "\\":
+                    if i + 1 < n and text[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                elif cur == '"':
+                    i += 1
+                    break
+                else:
+                    if cur == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append('""')
+            continue
+        if ch == "'" and i + 2 < n:
+            if text[i + 1] == "\\" and i + 3 < n:
+                i += 4
+                out.append("''")
+                continue
+            if text[i + 1] != "\\" and text[i + 2] == "'":
+                i += 3
+                out.append("''")
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def unsafe_source_paths(root: Path = ROOT) -> list[Path]:
+    dirs = (
+        root / "crates",
+        root / "tools/bench/cpu/src",
+        root / "tools/build/src",
+        root / "tools/bench/attention/src",
+        root / "tools/bench/containers/src",
+    )
+    paths: list[Path] = []
+    for directory in dirs:
+        if directory.is_dir():
+            paths.extend(directory.rglob("*.rs"))
+    return sorted(paths)
+
+
+def check_unsafe_budget(root: Path = ROOT, budget: dict[str, int] | None = None):
+    """Hold `unsafe` inside `UNSAFE_LOW_LEVEL_LAYERS` and at or below `UNSAFE_BUDGET`."""
+    expected = UNSAFE_BUDGET if budget is None else budget
+    for rel in sorted(expected):
+        require(
+            in_low_level_unsafe_layer(rel),
+            f"{rel}: unsafe is restricted to low-level OS/driver/device FFI layers",
+        )
+    seen: set[str] = set()
+    total = 0
+    for path in unsafe_source_paths(root):
+        rel = path.relative_to(root).as_posix()
+        count = len(UNSAFE_CONSTRUCT.findall(strip_rust_non_code(path.read_text())))
+        total += count
+        if count > 0:
+            if not in_low_level_unsafe_layer(rel):
+                raise SystemExit(
+                    f"{rel}: {count} unsafe construct(s) outside allowed low-level OS/driver/device "
+                    "FFI layers"
+                )
+            if rel not in expected:
+                raise SystemExit(
+                    f"{rel}: {count} unsafe construct(s) outside UNSAFE_BUDGET; keep new code "
+                    "safe and route low-level operations through the unified runtime/FFI layer"
+                )
+        if rel in expected:
+            seen.add(rel)
+            limit = expected[rel]
+            if count > limit:
+                raise SystemExit(
+                    f"{rel}: unsafe count grew from {limit} to {count}; do not add new unsafe "
+                    "constructs — extend the safe abstraction instead"
+                )
+            if count < limit:
+                raise SystemExit(
+                    f"{rel}: unsafe count fell from {limit} to {count}; lower or remove its "
+                    "UNSAFE_BUDGET entry in tools/check/policy.py to lock in the reduction"
+                )
+    for rel in sorted(expected):
+        require(
+            rel in seen and (root / rel).is_file(),
+            f"{rel}: stale UNSAFE_BUDGET entry; remove it from policy.py",
+        )
+    print(f"Unsafe budget: {total} unsafe construct(s) across {len(expected)} audited file(s)")
+
+
+def check_cuda_unsafe_boundary(root: Path = ROOT):
+    """Enforce that CUDA kernel modules stay safe and launch via `LaunchSpec`."""
+    kernels_src = root / "crates/backend/cuda-kernels/src"
+    if kernels_src.is_dir():
+        for path in sorted(kernels_src.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            code = strip_rust_non_code(path.read_text())
+            allowed_unsafe = any(
+                rel == entry or (entry.endswith("/") and rel.startswith(entry))
+                for entry in CUDA_KERNELS_UNSAFE_ALLOWED
+            )
+            if UNSAFE_CONSTRUCT.search(code) and not allowed_unsafe:
+                raise SystemExit(
+                    f"{rel}: unsafe is forbidden in cuda-kernels kernel modules; keep unsafe "
+                    "inside aot/driver.rs, aot/runtime/, and contract/{{buffer,vision}}.rs"
+                )
+            allowed_raw_launch = (
+                rel == "crates/backend/cuda-kernels/src/aot/runtime/launch.rs"
+                or rel.startswith("crates/backend/cuda-kernels/src/aot/runtime/tests/")
+            )
+            if KERNEL_LAUNCH_NEW.search(code) and not allowed_raw_launch:
+                raise SystemExit(
+                    f"{rel}: use safe runtime::LaunchSpec instead of KernelLaunch::new"
+                )
+    cuda_src = root / "crates/backend/cuda/src"
+    if cuda_src.is_dir():
+        for path in sorted(cuda_src.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            code = strip_rust_non_code(path.read_text())
+            if KERNEL_LAUNCH_NEW.search(code):
+                raise SystemExit(
+                    f"{rel}: crates/backend/cuda must launch kernels safely through "
+                    "runtime::LaunchSpec instead of KernelLaunch::new"
+                )
+    print("CUDA unsafe boundary: kernel modules are safe and launch through LaunchSpec")
 
 
 MAGIC_NUMBER = re.compile(
@@ -591,6 +878,8 @@ def check_production_dependencies():
 if __name__ == "__main__":
     check_manifests()
     check_exceptions()
+    check_unsafe_budget()
+    check_cuda_unsafe_boundary()
     check_magic_numbers()
     check_strategy_neutrality()
     check_algorithm_neutrality()

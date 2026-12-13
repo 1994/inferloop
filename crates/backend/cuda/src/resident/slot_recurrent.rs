@@ -9,12 +9,7 @@
 pub use crate::kernel_source::tile::recurrent::slot_recurrent as fused;
 
 use super::recurrent_lowering::Recurrence;
-use super::{
-    ActivationArena, ProgramWeights,
-    batch::States,
-    buffers::{buffer, region},
-    capture::error,
-};
+use super::{ActivationArena, ProgramWeights, batch::States, buffers::buffer, capture::error};
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
@@ -242,39 +237,44 @@ pub(super) fn covers(node: &TensorNode) -> bool {
         && matches!(Recurrence::of(&node.op), Ok(Some(_)))
 }
 
-/// One lane's row of a slot the arena hands out by address.
+/// One lane's row of a slot the arena hands out by slice.
 pub(super) fn row_buffer(
     slot: Buffer<'_, f32>,
     lanes: usize,
     lane: usize,
-) -> Result<Buffer<'static, f32>> {
+) -> Result<Buffer<'_, f32>> {
     let row = slot.len() / lanes;
     if lane >= lanes {
         return Err(error("activation lane out of bounds"));
     }
-    let offset = u64::try_from(lane * row * size_of::<f32>()).map_err(error)?;
-    Ok(region(slot.address() + offset, row))
+    let start = lane
+        .checked_mul(row)
+        .ok_or_else(|| error("activation lane offset overflow"))?;
+    let end = start
+        .checked_add(row)
+        .ok_or_else(|| error("activation lane end overflow"))?;
+    slot.slice(start..end).map_err(error)
 }
 
 /// A weight constant, or one lane's row of a batched activation.
-fn lane_input(
-    weights: &ProgramWeights,
-    arena: &ActivationArena,
+fn lane_input<'a>(
+    weights: &'a ProgramWeights,
+    arena: &'a ActivationArena,
     id: TensorId,
     lane: usize,
-) -> Result<Buffer<'static, f32>> {
+) -> Result<Buffer<'a, f32>> {
     weights.constants.get(&id).map_or_else(
         || row_buffer(arena.activation(id).map_err(error)?, arena.lanes(), lane),
-        |constant| Ok(region(constant.buffer().address(), constant.len())),
+        |constant| Ok(constant.buffer()),
     )
 }
 
-fn rows(
-    weights: &ProgramWeights,
-    arena: &ActivationArena,
+fn rows<'a>(
+    weights: &'a ProgramWeights,
+    arena: &'a ActivationArena,
     id: TensorId,
     slot: &SlotLanes<'_>,
-) -> Result<LaneBuffers<'static, f32>> {
+) -> Result<LaneBuffers<'a, f32>> {
     let [first, second, third] = slot.lanes;
     Ok([
         lane_input(weights, arena, id, first)?,

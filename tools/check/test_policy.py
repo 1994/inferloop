@@ -116,5 +116,104 @@ class EmbeddedPathTest(unittest.TestCase):
         policy.check_embedded_paths()
 
 
+class UnsafeBoundaryTest(unittest.TestCase):
+    def _write(self, root: Path, rel: str, code: str) -> None:
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(code)
+
+    def test_unbudgeted_unsafe_in_low_level_layer_is_rejected(self):
+        root = Path(tempfile.mkdtemp())
+        self._write(
+            root,
+            "crates/backend/cuda/src/device/new_ffi.rs",
+            "pub fn f() { unsafe { do_it() } }\n",
+        )
+        with self.assertRaises(SystemExit) as raised:
+            policy.check_unsafe_budget(root, {})
+        self.assertIn("outside UNSAFE_BUDGET", str(raised.exception))
+
+    def test_upper_layer_unsafe_is_rejected_even_if_budgeted(self):
+        for rel in (
+            "crates/backend/cuda/src/resident/foo.rs",
+            "crates/backend/cuda/src/loading/bar.rs",
+            "crates/backend/cuda/src/executor/baz.rs",
+            "crates/engine/runtime/src/foo.rs",
+        ):
+            root = Path(tempfile.mkdtemp())
+            self._write(root, rel, "pub fn f() { unsafe { do_it() } }\n")
+            with self.assertRaises(SystemExit) as raised:
+                policy.check_unsafe_budget(root, {})
+            self.assertIn("low-level OS/driver/device FFI layers", str(raised.exception))
+            with self.assertRaises(SystemExit) as raised_budgeted:
+                policy.check_unsafe_budget(root, {rel: 1})
+            self.assertIn("low-level OS/driver/device FFI layers", str(raised_budgeted.exception))
+
+    def test_budgeted_unsafe_growth_is_rejected(self):
+        root = Path(tempfile.mkdtemp())
+        rel = "crates/backend/cuda/src/device/example.rs"
+        self._write(
+            root,
+            rel,
+            "pub unsafe fn a() {}\npub fn b() { unsafe { a(); } }\n",
+        )
+        with self.assertRaises(SystemExit) as raised:
+            policy.check_unsafe_budget(root, {rel: 1})
+        self.assertIn("unsafe count grew", str(raised.exception))
+
+    def test_budgeted_unsafe_shrink_requires_lowering_ratchet(self):
+        root = Path(tempfile.mkdtemp())
+        rel = "crates/backend/cuda/src/device/example.rs"
+        self._write(root, rel, "pub fn clean() {}\n")
+        with self.assertRaises(SystemExit) as raised:
+            policy.check_unsafe_budget(root, {rel: 1})
+        self.assertIn("unsafe count fell", str(raised.exception))
+
+    def test_unsafe_budget_keys_stay_in_low_level_layers(self):
+        for rel in policy.UNSAFE_BUDGET:
+            self.assertTrue(
+                policy.in_low_level_unsafe_layer(rel),
+                f"{rel} is not in UNSAFE_LOW_LEVEL_LAYERS",
+            )
+
+    def test_comments_strings_and_raw_strings_are_ignored(self):
+        root = Path(tempfile.mkdtemp())
+        code = (
+            "// unsafe { ignored() }\n"
+            "/* outer /* unsafe fn nested() {} */ unsafe impl Foo for Bar {} */\n"
+            'const MSG: &str = "unsafe { string() }";\n'
+            'const RAW: &str = r#"unsafe extern "C" {}"#;\n'
+            "pub fn ok<'a>(x: &'a str) -> char { '\\'' }\n"
+        )
+        self._write(root, "crates/example/src/lib.rs", code)
+        policy.check_unsafe_budget(root, {})
+
+    def test_cuda_kernels_forbids_unsafe_in_kernel_module(self):
+        root = Path(tempfile.mkdtemp())
+        self._write(
+            root,
+            "crates/backend/cuda-kernels/src/aot/new_kernel.rs",
+            "pub fn run() { unsafe { launch() } }\n",
+        )
+        with self.assertRaises(SystemExit) as raised:
+            policy.check_cuda_unsafe_boundary(root)
+        self.assertIn("unsafe is forbidden in cuda-kernels kernel modules", str(raised.exception))
+
+    def test_cuda_forbids_raw_kernel_launch_new(self):
+        root = Path(tempfile.mkdtemp())
+        self._write(
+            root,
+            "crates/backend/cuda/src/resident/new_launcher.rs",
+            "fn f() { let _ = KernelLaunch::new(fn_ptr, 0, 1, 1, vec![]); }\n",
+        )
+        with self.assertRaises(SystemExit) as raised:
+            policy.check_cuda_unsafe_boundary(root)
+        self.assertIn("runtime::LaunchSpec instead of KernelLaunch::new", str(raised.exception))
+
+    def test_the_tree_passes_unsafe_gates(self):
+        policy.check_unsafe_budget()
+        policy.check_cuda_unsafe_boundary()
+
+
 if __name__ == "__main__":
     unittest.main()
