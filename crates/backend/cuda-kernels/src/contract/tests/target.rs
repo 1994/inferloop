@@ -1,4 +1,8 @@
-use crate::contract::target::{Arch, ImageKernel};
+use crate::contract::target::{
+    Arch, CUDA_11_8, CUDA_12_0, CUDA_12_4, CUDA_12_8, CUDA_13_2, ImageKernel,
+    KERNEL_COMPATIBILITY_RULES, VendorLibAvailability, cuda_compatibility_matrix,
+    format_cuda_driver,
+};
 use infer_core::Result;
 use infer_ir::{DType, KernelTierStatus};
 
@@ -268,4 +272,116 @@ fn encoder_ops_support_ampere_and_newer_architectures() {
             "{arch:?} should support encoder ops"
         );
     }
+}
+
+#[test]
+fn cartesian_compatibility_matrix_resolves_arch_driver_and_vendor_libs() {
+    assert_eq!(format_cuda_driver(0), "driver unavailable");
+    assert_eq!(format_cuda_driver(CUDA_12_4), "CUDA 12.4");
+    assert_eq!(format_cuda_driver(13_050), "CUDA 13.5");
+
+    // Ampere (sm_80) + CUDA 12.4: native FP8 falls back to BF16 wmma while Ampere fast paths stay active.
+    let a100 = Arch::Sm80.resolve_compatibility(CUDA_12_4, VendorLibAvailability::all());
+    assert_eq!(a100.len(), KERNEL_COMPATIBILITY_RULES.len());
+    let fp8_blk = a100
+        .iter()
+        .find(|e| e.family == "fp8_block_gemm")
+        .expect("fp8_block_gemm entry");
+    assert_eq!(fp8_blk.status, KernelTierStatus::Fallback);
+    assert!(fp8_blk.variant.contains("bf16 wmma"));
+    assert!(
+        fp8_blk
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("sm_89+"))
+    );
+    assert_eq!(
+        a100.iter()
+            .find(|e| e.family == "fused_draft")
+            .expect("fused_draft")
+            .status,
+        KernelTierStatus::Active
+    );
+
+    // Hopper (sm_90) + CUDA 12.4 without cublasLt: fp8_block_gemm stays native fast, fp8_channel falls back cleanly.
+    let h200_no_lt = Arch::Sm90.resolve_compatibility(
+        CUDA_12_4,
+        VendorLibAvailability {
+            cublas: true,
+            cublas_lt: false,
+        },
+    );
+    assert_eq!(
+        h200_no_lt
+            .iter()
+            .find(|e| e.family == "fp8_block_gemm")
+            .expect("fp8_block_gemm")
+            .status,
+        KernelTierStatus::Active
+    );
+    let fp8_ch = h200_no_lt
+        .iter()
+        .find(|e| e.family == "fp8_channel_gemm")
+        .expect("fp8_channel_gemm");
+    assert_eq!(fp8_ch.status, KernelTierStatus::Fallback);
+    assert!(
+        fp8_ch
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("cublasLt"))
+    );
+    let nvfp4 = h200_no_lt
+        .iter()
+        .find(|e| e.family == "nvfp4_gemm")
+        .expect("nvfp4_gemm");
+    assert_eq!(nvfp4.status, KernelTierStatus::Fallback);
+    assert!(
+        nvfp4
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("sm_100+"))
+    );
+
+    // Hopper (sm_90) on CUDA 12.0 (older than 12.4): fp8_block_gemm falls back due to driver tier.
+    let h200_old_drv = Arch::Sm90.resolve_compatibility(CUDA_12_0, VendorLibAvailability::all());
+    let fp8_old = h200_old_drv
+        .iter()
+        .find(|e| e.family == "fp8_block_gemm")
+        .expect("fp8_block_gemm");
+    assert_eq!(fp8_old.status, KernelTierStatus::Fallback);
+    assert!(
+        fp8_old
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("CUDA 12.4"))
+    );
+
+    // Blackwell DC / Ultra / RTX / DGX Spark + CUDA 12.8+: all declared families active.
+    for blackwell in [Arch::Sm100, Arch::Sm103, Arch::Sm120, Arch::Sm121] {
+        let resolved = blackwell.resolve_compatibility(CUDA_12_8, VendorLibAvailability::all());
+        assert!(
+            resolved
+                .iter()
+                .all(|e| e.status == KernelTierStatus::Active),
+            "{blackwell:?} + CUDA 12.8 should activate all families: {resolved:?}"
+        );
+    }
+
+    // Old driver (CUDA 11.8) on RTX 5090 still downgrades native FP8/FP4 cleanly.
+    let rtx5090_cu118 = Arch::Sm120.resolve_compatibility(CUDA_11_8, VendorLibAvailability::all());
+    assert_eq!(
+        rtx5090_cu118
+            .iter()
+            .find(|e| e.family == "nvfp4_gemm")
+            .expect("nvfp4")
+            .status,
+        KernelTierStatus::Fallback
+    );
+
+    // Matrix builder emits 9 architectures x 4 driver tiers = 36 rows.
+    let matrix = cuda_compatibility_matrix(VendorLibAvailability::all());
+    assert_eq!(matrix.len(), 36);
+    assert_eq!(matrix[0].architecture, "sm_75");
+    assert_eq!(matrix.last().expect("last").architecture, "sm_121");
+    assert_eq!(matrix.last().expect("last").driver_api, CUDA_13_2);
 }

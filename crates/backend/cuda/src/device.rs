@@ -16,9 +16,11 @@ use crate::tuning::preparation::driver_identity;
 use cutile::prelude::Tensor;
 use infer_core::{Error as InferError, ErrorCode, Result};
 use infer_cuda_kernels::contract::MatvecGeometry;
-use infer_cuda_kernels::contract::target::Arch;
+use infer_cuda_kernels::contract::target::{
+    Arch, VendorLibAvailability, cuda_compatibility_matrix as contract_matrix, format_cuda_driver,
+};
 use infer_cuda_kernels::contract::{Buffer, Kernels, Width};
-use infer_ir::HardwareKernelMatrix;
+use infer_ir::{HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry};
 use serde::Serialize;
 use std::any::Any;
 use std::fmt::Display;
@@ -188,6 +190,18 @@ pub fn vendor_library_probes() -> Vec<LibraryProbeStatus> {
     ]
 }
 
+/// Evaluate the full GPU architecture x CUDA driver kernel compatibility matrix.
+#[must_use]
+pub fn cuda_compatibility_matrix(cublas: bool, cublas_lt: bool) -> Vec<HardwareCompatibilityRow> {
+    contract_matrix(VendorLibAvailability { cublas, cublas_lt })
+}
+
+/// Format a CUDA driver API version integer (`major * 1000 + minor * 10`) for diagnostics.
+#[must_use]
+pub fn format_driver_version(driver_api: u32) -> String {
+    format_cuda_driver(driver_api)
+}
+
 #[derive(Clone)]
 pub struct CudaDevice {
     /// The contract's view of `stream`, made once so every clone shares its pending transfers.
@@ -290,6 +304,18 @@ impl CudaDevice {
     #[must_use]
     pub fn kernel_matrix(&self) -> HardwareKernelMatrix {
         self.target.kernel_matrix()
+    }
+
+    /// Detailed kernel-family compatibility resolved for this GPU, active CUDA driver, and vendor libs.
+    #[must_use]
+    pub fn compatibility_entries(
+        &self,
+        cublas: bool,
+        cublas_lt: bool,
+    ) -> Vec<KernelCompatibilityEntry> {
+        let driver = driver_version().unwrap_or(0);
+        self.target
+            .resolve_compatibility(driver, VendorLibAvailability { cublas, cublas_lt })
     }
 
     /// # Errors

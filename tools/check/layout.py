@@ -60,6 +60,8 @@ CUDA_HOST_TOKENS = {
 }
 # Artifact catalogs name the architectures they ship; everything else asks `Arch` what it can do.
 ARCHITECTURE_CATALOGS = ("resident/attention_mma/",)
+ARCH_VARIANT_WHITELIST_ALLOW = "contract/target.rs"
+ARCH_VARIANT_PATTERN = re.compile(r"\bArch::Sm\d+")
 # Workload meaning stays in `infer-workloads`; these layers execute programs and never branch on it.
 WORKLOAD_BLIND_LAYERS = (CUDA_HOST, "crates/engine/runtime/src")
 
@@ -381,9 +383,30 @@ def check_host_architecture_names(root=ROOT):
         if relative.startswith(ARCHITECTURE_CATALOGS):
             continue
         for lineno, line in enumerate(path.read_text().splitlines(), 1):
+            code = line.split("//", 1)[0]
             require(
-                '"sm_' not in line.split("//", 1)[0],
+                '"sm_' not in code,
                 f"{CUDA_HOST}/{relative}:{lineno}: ask contract::target::Arch, not its name",
+            )
+            require(
+                ARCH_VARIANT_PATTERN.search(code) is None,
+                f"{CUDA_HOST}/{relative}:{lineno}: "
+                "ask contract::target::Arch capabilities, not Arch::Sm* variants",
+            )
+    kernels_src = root / "crates/backend/cuda-kernels/src"
+    if not kernels_src.exists():
+        print("CUDA host: only artifact catalogs name an architecture")
+        return
+    for path in sorted(production_sources(kernels_src)):
+        relative = path.relative_to(kernels_src).as_posix()
+        if relative == ARCH_VARIANT_WHITELIST_ALLOW:
+            continue
+        for lineno, line in enumerate(path.read_text().splitlines(), 1):
+            code = line.split("//", 1)[0]
+            require(
+                ARCH_VARIANT_PATTERN.search(code) is None,
+                f"crates/backend/cuda-kernels/src/{relative}:{lineno}: "
+                "ask Arch capability methods in target.rs instead of matching Arch::Sm*",
             )
     print("CUDA host: only artifact catalogs name an architecture")
 

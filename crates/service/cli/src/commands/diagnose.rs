@@ -6,7 +6,9 @@ use super::diagnose_render::render_human_report;
 use crate::support::{configured_engine, example, results, run_to_idle};
 use crate::{backend, support::print};
 #[cfg(cuda_backend)]
-use infer_backend_cuda::device::{CudaDevice, vendor_library_probes};
+use infer_backend_cuda::device::{
+    CudaDevice, cuda_compatibility_matrix, format_driver_version, vendor_library_probes,
+};
 #[cfg(cuda_backend)]
 use infer_backend_cuda::tuning::{TilingTable, table_path};
 use infer_core::{Error, Result};
@@ -14,7 +16,9 @@ use infer_core::{Error, Result};
 use infer_ir::{
     CompileReport, DeviceTimingMode, ExecutionProfileInspection, RequestInput, Workload,
 };
-use infer_ir::{HardwareKernelMatrix, KernelDispatchEntry};
+use infer_ir::{
+    HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry, KernelDispatchEntry,
+};
 #[cfg(all(metal_backend, not(cuda_backend)))]
 use infer_ir::{KernelTierCapability, KernelTierStatus};
 #[cfg(any(native_backend, test))]
@@ -103,9 +107,13 @@ pub(super) struct TuningCacheSummary {
 pub(super) struct EnvironmentSection {
     pub(super) backend: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) driver_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) device: Option<DeviceSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) kernel_matrix: Option<HardwareKernelMatrix>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) compatibility: Vec<KernelCompatibilityEntry>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) vendor_libraries: Vec<LibraryDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -191,6 +199,8 @@ pub(super) struct RuntimeProbeSection {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct DiagnoseReport {
     pub(super) environment: EnvironmentSection,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) compatibility_matrix: Vec<HardwareCompatibilityRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) model: Option<ModelAuditSection>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,12 +239,18 @@ const fn usize_to_f64(value: usize) -> f64 {
 pub fn diagnose(options: &DiagnoseOptions, selection: &backend::Selection) -> Result<()> {
     let package = options.model_path.as_deref().or(options.package.as_deref());
     let environment = inspect_environment(selection)?;
+    let compatibility_matrix = if options.matrix {
+        build_compatibility_matrix()
+    } else {
+        Vec::new()
+    };
     let (model, runtime_probe) = match package {
         Some(path) => inspect_and_probe_model(path, options, selection, &environment)?,
         None => (None, None),
     };
     let report = DiagnoseReport {
         environment,
+        compatibility_matrix,
         model,
         runtime_probe,
     };
@@ -247,13 +263,23 @@ pub fn diagnose(options: &DiagnoseOptions, selection: &backend::Selection) -> Re
 }
 
 #[cfg(cuda_backend)]
+fn build_compatibility_matrix() -> Vec<HardwareCompatibilityRow> {
+    cuda_compatibility_matrix(true, true)
+}
+
+#[cfg(not(cuda_backend))]
+const fn build_compatibility_matrix() -> Vec<HardwareCompatibilityRow> {
+    Vec::new()
+}
+
+#[cfg(cuda_backend)]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "matches the fallible signature shared with other backend environment probes"
 )]
 fn inspect_environment(selection: &backend::Selection) -> Result<EnvironmentSection> {
     let probes = vendor_library_probes();
-    let vendor_libraries = probes
+    let vendor_libraries: Vec<LibraryDiagnostic> = probes
         .into_iter()
         .map(|probe| LibraryDiagnostic {
             remediation: library_remediation(probe.name, probe.available),
@@ -264,7 +290,14 @@ fn inspect_environment(selection: &backend::Selection) -> Result<EnvironmentSect
             error: probe.error,
         })
         .collect();
-    let (device, kernel_matrix, note) = match CudaDevice::new(selection.device) {
+    let cublas_ok = vendor_libraries
+        .iter()
+        .any(|lib| lib.name == "cublas" && lib.available);
+    let cublas_lt_ok = vendor_libraries
+        .iter()
+        .any(|lib| lib.name == "cublasLt" && lib.available);
+    let driver_version = CudaDevice::driver_version().ok().map(format_driver_version);
+    let (device, kernel_matrix, compatibility, note) = match CudaDevice::new(selection.device) {
         Ok(cuda) => {
             let profile = cuda.profile();
             let device = profile.ok().map(|p| DeviceSummary {
@@ -276,11 +309,13 @@ fn inspect_environment(selection: &backend::Selection) -> Result<EnvironmentSect
                 peak_bandwidth_gbps: u64_to_f64(p.memory_bandwidth_bytes_per_second())
                     / BYTES_PER_GB,
             });
-            (device, Some(cuda.kernel_matrix()), None)
+            let compatibility = cuda.compatibility_entries(cublas_ok, cublas_lt_ok);
+            (device, Some(cuda.kernel_matrix()), compatibility, None)
         }
         Err(error) => (
             None,
             None,
+            Vec::new(),
             Some(format!(
                 "CUDA device {} unavailable: {error}",
                 selection.device
@@ -290,8 +325,10 @@ fn inspect_environment(selection: &backend::Selection) -> Result<EnvironmentSect
     let tuning_cache = inspect_tuning_cache();
     Ok(EnvironmentSection {
         backend: "cuda",
+        driver_version,
         device,
         kernel_matrix,
+        compatibility,
         vendor_libraries,
         tuning_cache: Some(tuning_cache),
         note,
@@ -361,8 +398,10 @@ fn inspect_environment(_selection: &backend::Selection) -> Result<EnvironmentSec
     };
     Ok(EnvironmentSection {
         backend: "metal",
+        driver_version: None,
         device: None,
         kernel_matrix: Some(kernel_matrix),
+        compatibility: Vec::new(),
         vendor_libraries: Vec::new(),
         tuning_cache: None,
         note: Some("Metal compiles shaders natively without external cuBLAS libraries.".into()),
@@ -377,8 +416,10 @@ fn inspect_environment(_selection: &backend::Selection) -> Result<EnvironmentSec
 fn inspect_environment(_selection: &backend::Selection) -> Result<EnvironmentSection> {
     Ok(EnvironmentSection {
         backend: "none",
+        driver_version: None,
         device: None,
         kernel_matrix: None,
+        compatibility: Vec::new(),
         vendor_libraries: Vec::new(),
         tuning_cache: None,
         note: Some(
