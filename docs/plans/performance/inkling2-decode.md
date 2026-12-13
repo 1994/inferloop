@@ -198,3 +198,5 @@ routing 名次化；#358 slot capture 融合段 + `Q8_0` 编码段；#363 NVFP4 
 剩余（HF 每 token 独占时间，约 6.9 ms）：NVFP4 expert 约 1.35 ms（接近 FP4 解码上限，再进一步要 sm_120a
 的硬件 FP4 转换，与可移植目标方案 #347 一起做）；稠密投影约 2.3 ms 加 LM head 0.64 ms（已接近带宽）；
 depth mix 约 0.5 ms；启动间隙约 0.6 ms；其余小算子（unit norm、norm、routing、message gate update 等）。
+
+下一阶段（短 prompt TTFT、FP4 硬件解码、剩余 decode）见 [inkling2-next.md](inkling2-next.md)。
