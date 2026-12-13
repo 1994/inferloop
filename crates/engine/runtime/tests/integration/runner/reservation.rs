@@ -287,6 +287,8 @@ fn threaded_resource_ack_publishes_the_current_execution_profile() -> Result<()>
         arena_budget_bytes: 1024,
         attention_profile: "bf16".into(),
         precise_prefix_positions: Some(0),
+        kernel_dispatches: Vec::new(),
+        vendor_libraries: Vec::new(),
     };
     *shared_profile
         .lock()

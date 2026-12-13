@@ -15,6 +15,8 @@ fn profile(memory: usize, roofline: Option<usize>, selected: usize) -> Execution
         arena_budget_bytes: 1,
         attention_profile: "bf16".into(),
         precise_prefix_positions: Some(0),
+        kernel_dispatches: Vec::new(),
+        vendor_libraries: Vec::new(),
     }
 }
 #[test]

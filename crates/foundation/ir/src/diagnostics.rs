@@ -46,6 +46,26 @@ pub struct ExecutionStats {
     #[serde(default)]
     pub kv_cache: Option<KvCacheInspection>,
 }
+/// Status of an optional runtime-loaded CUDA vendor library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VendorLibraryStatus {
+    pub name: String,
+    pub available: bool,
+}
+
+/// Aggregated kernel lowering summary for one `(graph, op, format, variant)` bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelDispatchEntry {
+    pub graph: String,
+    pub op: String,
+    pub format: String,
+    pub variant: String,
+    pub count: usize,
+    pub fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Effective execution choices, reported so a benchmark can prove which graph
 /// geometry and speculation depth actually ran instead of restating the request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +95,12 @@ pub struct ExecutionProfileInspection {
     /// Canonical prompt positions retained before bulk attention; zero means the opt-in full-FA4 path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precise_prefix_positions: Option<usize>,
+    /// Summarized kernel dispatch choices across captured graphs, when reported by the backend.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kernel_dispatches: Vec<KernelDispatchEntry>,
+    /// Runtime-loaded vendor library availability, when reported by the backend.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vendor_libraries: Vec<VendorLibraryStatus>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvCacheInspection {

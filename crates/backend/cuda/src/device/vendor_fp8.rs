@@ -173,7 +173,7 @@ struct Api {
     reason = "Audited loader resolves documented CUDA 13 Lt signatures and keeps the library alive"
 )]
 fn load() -> Option<Api> {
-    let library = ["libcublasLt.so.13", "libcublasLt.so"]
+    let library = ["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"]
         .into_iter()
         // SAFETY: The SDK call uses live lifetime-owned handles and pointers with the declared header ABI.
         .find_map(|name| unsafe { libloading::Library::new(name).ok() })?;
@@ -208,6 +208,11 @@ fn load() -> Option<Api> {
 fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(load).as_ref()
+}
+
+/// Whether cuBLASLt can be used on this host.
+pub fn available() -> bool {
+    api().is_some()
 }
 fn error(message: impl Into<String>) -> Error {
     device_error(message.into())

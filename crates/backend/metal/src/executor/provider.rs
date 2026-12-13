@@ -64,6 +64,8 @@ impl BackendProvider for MetalBackend {
             arena_budget_bytes: self.scratch_bytes,
             attention_profile: String::new(),
             precise_prefix_positions: None,
+            kernel_dispatches: Vec::new(),
+            vendor_libraries: Vec::new(),
         })
     }
     type Ticket = MetalTicket;

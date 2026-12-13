@@ -1,0 +1,134 @@
+"""Tests for tools/bench/precision-probe.py."""
+
+import importlib.util
+import json
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+SPEC = importlib.util.spec_from_file_location(
+    "precision_probe", Path(__file__).with_name("precision-probe.py")
+)
+module = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(module)
+
+
+def _read_safetensors_header(path: Path) -> tuple[dict, bytes]:
+    raw = path.read_bytes()
+    hdr_len = struct.unpack("<Q", raw[:8])[0]
+    header = json.loads(raw[8 : 8 + hdr_len])
+    end = max(entry["data_offsets"][1] for entry in header.values())
+    assert len(raw) == 8 + hdr_len + end
+    return header, raw[8 + hdr_len :]
+
+
+class PrecisionProbeGeneratorTest(unittest.TestCase):
+    def test_from_config_clamps_layers_but_preserves_real_dimensions(self):
+        real_cfg = {
+            "model_type": "qwen4_moe",
+            "hidden_size": 4096,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "intermediate_size": 12288,
+            "moe_intermediate_size": 1024,
+            "num_experts": 128,
+            "num_experts_per_tok": 8,
+            "num_hidden_layers": 64,
+            "vocab_size": 151936,
+            "tie_word_embeddings": False,
+        }
+        geom = module.geometry_from_config(real_cfg, layers=2)
+        self.assertEqual(geom.layers, 2)
+        self.assertEqual(geom.hidden, 4096)
+        self.assertEqual(geom.num_experts, 128)
+        self.assertEqual(geom.moe_intermediate, 1024)
+        self.assertFalse(geom.tied)
+
+    def test_fp8_channel_with_and_without_fp8_kv_matches_loader_contract(self):
+        geom = module.PRESETS["qwen3-dense"]._replace(vocab_size=32)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "config.json").write_text(json.dumps({"vocab_size": 32}))
+            (src / "tokenizer.json").write_text("{}")
+
+            no_kv = module.write_probe_checkpoint(root / "no_kv", src, geom, "fp8-channel", False)
+            cfg_no_kv = json.loads((no_kv / "config.json").read_text())
+            self.assertNotIn("kv_cache_scheme", cfg_no_kv)
+            self.assertEqual(cfg_no_kv["quantization_config"]["quant_method"], "compressed-tensors")
+            hdr_no_kv, payload = _read_safetensors_header(no_kv / "model.safetensors")
+            self.assertEqual(
+                hdr_no_kv["model.layers.0.self_attn.q_proj.weight"]["dtype"], "F8_E4M3"
+            )
+            self.assertEqual(
+                hdr_no_kv["model.layers.0.self_attn.q_proj.weight_scale"]["shape"],
+                [geom.heads * geom.head_dim, 1],
+            )
+            self.assertNotIn("model.layers.0.self_attn.k_scale", hdr_no_kv)
+            q_off = hdr_no_kv["model.layers.0.self_attn.q_proj.weight"]["data_offsets"]
+            q_bytes = set(payload[q_off[0] : q_off[1]])
+            self.assertFalse(q_bytes & {0x7F, 0xFF})
+
+            with_kv = module.write_probe_checkpoint(
+                root / "with_kv", src, geom, "fp8-channel", True
+            )
+            cfg_kv = json.loads((with_kv / "config.json").read_text())
+            self.assertEqual(cfg_kv["quantization_config"]["kv_cache_scheme"]["strategy"], "tensor")
+            hdr_kv, _ = _read_safetensors_header(with_kv / "model.safetensors")
+            self.assertEqual(hdr_kv["model.layers.0.self_attn.k_scale"]["shape"], [1])
+            self.assertEqual(hdr_kv["model.layers.0.self_attn.v_scale"]["dtype"], "F32")
+
+    def test_fp8_block_and_moe_scale_inv_shapes(self):
+        geom = module.ProbeGeometry(
+            hidden=256,
+            heads=2,
+            kv_heads=2,
+            head_dim=128,
+            intermediate=256,
+            layers=1,
+            family="qwen3_moe",
+            tied=False,
+            num_experts=4,
+            active_experts=2,
+            moe_intermediate=256,
+            vocab_size=64,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = module.write_probe_checkpoint(Path(tmp) / "fp8_block", None, geom, "fp8-block")
+            cfg = json.loads((out / "config.json").read_text())
+            self.assertEqual(cfg["quantization_config"]["quant_method"], "fp8")
+            self.assertEqual(cfg["quantization_config"]["weight_block_size"], [128, 128])
+            hdr, _ = _read_safetensors_header(out / "model.safetensors")
+            self.assertEqual(
+                hdr["model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv"]["shape"], [2, 2]
+            )
+            self.assertEqual(hdr["model.layers.0.mlp.gate.weight"]["dtype"], "BF16")
+
+
+class PtxasParserTest(unittest.TestCase):
+    def test_parses_clean_and_spilling_kernels(self):
+        sample = """
+ptxas info    : Compiling entry function 'expert_major_bf16' for 'sm_90'
+ptxas info    : Function properties for expert_major_bf16
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, 32768 bytes smem, 360 bytes cmem[0]
+ptxas info    : Compiling entry function 'slow_spilling_kernel' for 'sm_90'
+ptxas info    : Function properties for slow_spilling_kernel
+    64 bytes stack frame, 32 bytes spill stores, 16 bytes spill loads
+ptxas info    : Used 128 registers, 128 bytes lmem, 49152 bytes smem
+"""
+        parsed = module.parse_ptxas_output(sample)
+        self.assertEqual(len(parsed), 2)
+        self.assertFalse(parsed[0]["has_spill"])
+        self.assertEqual(parsed[0]["registers"], 48)
+        self.assertEqual(parsed[0]["smem_bytes"], 32768)
+        self.assertTrue(parsed[1]["has_spill"])
+        self.assertEqual(parsed[1]["lmem_bytes"], 128)
+        self.assertEqual(parsed[1]["spill_stores"], 32)
+
+
+if __name__ == "__main__":
+    unittest.main()
