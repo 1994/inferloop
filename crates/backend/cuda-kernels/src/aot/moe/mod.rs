@@ -1,10 +1,10 @@
-//! Driver-only fatbin implementation of mixture-of-experts kernels (`expert-ops.fatbin` +
-//! `core-ops.fatbin` fallbacks for dense BF16, FP8, and combine).
+//! Driver-only fatbin implementation of mixture-of-experts kernels (`expert-ops.fatbin` for
+//! dense BF16 and packed banks, `core-ops.fatbin` for FP8, routing, and combine).
 mod packed;
 
 use super::core_module::{CoreEntries, core_entries, idx, record_3d, u32_of};
 use super::runtime::Argument;
-use crate::contract::buffer::{Bf16, Buffer, Fp8};
+use crate::contract::buffer::{Buffer, Fp8};
 use crate::contract::kernels::{ExpertSwigluRecorded, ExpertWeight, Moe, RouteCompaction};
 use crate::contract::plan::{ExpertPlan, RoutePlan};
 use crate::contract::recording::Recording;
@@ -32,38 +32,6 @@ impl FatbinMoe {
     #[must_use]
     pub const fn new(ordinal: usize) -> Self {
         Self { ordinal }
-    }
-
-    fn record_dense_expert(
-        recording: &Recording<'_>,
-        entries: &CoreEntries,
-        grid: (u32, u32, u32),
-        plan: &ExpertPlan,
-        tokens: usize,
-        (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
-        weights: Buffer<'_, Bf16>,
-    ) -> Result<()> {
-        let _ = weights.require("expert bf16 weights", plan.experts * plan.rows * plan.input)?;
-        recording.retain(weights);
-        let function = entries.function("core_moe_expert_dense_bf16")?;
-        record_3d(
-            recording,
-            function,
-            grid,
-            THREADS,
-            false,
-            vec![
-                Argument::buffer(out),
-                Argument::buffer(x),
-                Argument::buffer(routes),
-                Argument::buffer(weights),
-                Argument::I32(idx(tokens)?),
-                Argument::I32(idx(plan.active)?),
-                Argument::I32(idx(plan.rows)?),
-                Argument::I32(idx(plan.input)?),
-                Argument::I32(i32::from(plan.routed_input)),
-            ],
-        )
     }
 
     fn record_unpacked_experts(
@@ -104,15 +72,6 @@ impl FatbinMoe {
         let grid = (row_blocks, act_blocks, 1);
 
         match weight {
-            ExpertWeight::Dense(weights) => Self::record_dense_expert(
-                recording,
-                &entries,
-                grid,
-                plan,
-                tokens,
-                (out, x, routes),
-                weights,
-            ),
             ExpertWeight::Fp8Channel {
                 weight: weights,
                 scales,
@@ -161,9 +120,8 @@ impl FatbinMoe {
             ExpertWeight::Nvfp4 { .. }
             | ExpertWeight::Mxfp8 { .. }
             | ExpertWeight::Q8_0 { .. }
-            | ExpertWeight::GroupedInt { .. } => {
-                Err(Error::invariant("packed expert weights handled earlier"))
-            }
+            | ExpertWeight::GroupedInt { .. }
+            | ExpertWeight::Dense(_) => Err(Error::invariant("expert weight handled earlier")),
         }
     }
 
@@ -345,7 +303,8 @@ impl Moe for FatbinMoe {
     ) -> Result<()> {
         if matches!(
             weight,
-            ExpertWeight::Nvfp4 { .. }
+            ExpertWeight::Dense(_)
+                | ExpertWeight::Nvfp4 { .. }
                 | ExpertWeight::Mxfp8 { .. }
                 | ExpertWeight::Q8_0 { .. }
                 | ExpertWeight::GroupedInt { .. }

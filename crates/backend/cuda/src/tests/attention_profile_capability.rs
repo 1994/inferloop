@@ -82,10 +82,14 @@ fn fast_prefill_requires_an_available_artifact_and_every_attention_geometry() {
     assert!(!AttentionProfile::supports_bf16_prefill("sm_120", &g, 2048));
 }
 #[test]
-fn sliding_attention_and_missing_state_do_not_opt_targets_into_the_fast_pair() {
+fn sliding_attention_and_unsupported_geometry_do_not_opt_targets_into_the_fast_pair() {
+    // Since #460 the profile follows vLLM and ignores where a node's KV state is attached.
     let mut g = graph();
     g.nodes[0].states.clear();
-    assert!(!AttentionProfile::supports_bf16_prefill("sm_120", &g, 2048));
+    assert_eq!(
+        AttentionProfile::supports_bf16_prefill("sm_120", &g, 2048),
+        cfg!(target_os = "linux")
+    );
     g = graph();
     g.nodes[0].op = TensorOp::Attention {
         query_heads: 24,

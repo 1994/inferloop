@@ -872,6 +872,11 @@ struct Q8Raw {
     unsigned short scale;
     int8_t values[PIECE];
 };
+// Sixteen BF16 weights, the bank's natural storage.
+struct Bf16Raw {
+    uint4 low;
+    uint4 high;
+};
 
 struct MajorScratch {
     __nv_bfloat16 weights[TILE_ROWS][STAGE_K];
@@ -1394,6 +1399,65 @@ __global__ void expert_major_q8_0(
 #pragma unroll
         for (int i = 0; i < PIECE; ++i) {
             w[i] = static_cast<float>(raw.values[i]) * scale;
+        }
+    };
+    expert_major(out, x, routes, tokens, active, rows, input, routed, expert, first_row, 1.0f, fetch, decode);
+}
+
+// One warp per output for sparse batches: a BF16 weight row decoded to F32, multiplied by the
+// routed activation and reduced in F32.
+__global__ void expert_bf16(
+    float* out, const float* x, const float* routes, const __nv_bfloat16* weights, int tokens,
+    int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    const int lane = threadIdx.x % WARP;
+    const int64_t warp = static_cast<int64_t>(blockIdx.x) * (blockDim.x / WARP) +
+                         static_cast<int64_t>(threadIdx.x) / WARP;
+    if (warp >= static_cast<int64_t>(tokens) * active * rows) {
+        return;
+    }
+    const int row = static_cast<int>(warp % rows);
+    const int pair = static_cast<int>(warp / rows);
+    const int token = pair / active;
+    const int slot = pair % active;
+    const int chosen = static_cast<int>(routes[static_cast<int64_t>(token) * (2 * active) + slot]);
+    const int expert = (chosen < 0 || chosen >= experts) ? 0 : chosen;
+    const int x_row = (routed != 0) ? pair : token;
+    const float* x_ptr = x + static_cast<int64_t>(x_row) * input;
+    const __nv_bfloat16* w_ptr =
+        weights + (static_cast<int64_t>(expert) * rows + row) * input;
+    float acc = 0.0f;
+    for (int col = lane; col < input; col += WARP) {
+        acc += __bfloat162float(w_ptr[col]) * x_ptr[col];
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        out[static_cast<int64_t>(pair) * rows + row] = acc;
+    }
+}
+
+__global__ void expert_major_bf16(
+    float* out, const float* x, const float* routes, const __nv_bfloat16* weights, int tokens,
+    int active, int rows, int input, int routed, int experts) {
+    await_predecessor();
+    // Blocks run expert-major over row tiles.
+    const int tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+    const int expert = blockIdx.x / tiles;
+    const int first_row = (blockIdx.x % tiles) * TILE_ROWS;
+    if (expert >= experts) {
+        return;
+    }
+    // One PIECE is two aligned 16-byte loads, the weights' own BF16 values.
+    auto fetch = [&](int64_t cell, int column) {
+        const uint4* source =
+            reinterpret_cast<const uint4*>(weights + cell * input + column);
+        return Bf16Raw{source[0], source[1]};
+    };
+    auto decode = [](const Bf16Raw& raw, float* w) {
+        const __nv_bfloat16* values = reinterpret_cast<const __nv_bfloat16*>(&raw);
+#pragma unroll
+        for (int i = 0; i < PIECE; ++i) {
+            w[i] = __bfloat162float(values[i]);
         }
     };
     expert_major(out, x, routes, tokens, active, rows, input, routed, expert, first_row, 1.0f, fetch, decode);
