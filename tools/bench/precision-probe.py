@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -578,6 +579,192 @@ def _load_diagnose_module():
     return mod
 
 
+DEFAULT_METAL_KERNELS_DIR = REPO_ROOT / "crates/backend/metal/src/kernels"
+
+
+def _extract_metal_fn(text: str, marker: str) -> str:
+    """Extract the brace-delimited body starting near `marker`."""
+    idx = text.find(marker)
+    if idx == -1:
+        return ""
+    open_brace = text.find("{", idx)
+    if open_brace == -1:
+        return ""
+    depth = 0
+    for pos in range(open_brace, len(text)):
+        if text[pos] == "{":
+            depth += 1
+        elif text[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace : pos + 1]
+    return text[open_brace:]
+
+
+class MetalAuditRule(NamedTuple):
+    """Declarative static kernel-health audit rule for `.metal` shaders."""
+
+    rule_id: str
+    severity: str
+    file: str
+    description: str
+    recommendation: str
+    check_fn: Callable[[str], bool]
+
+
+METAL_AUDIT_RULES: tuple[MetalAuditRule, ...] = (
+    MetalAuditRule(
+        rule_id="GQA_NO_KV_REUSE",
+        severity="P0",
+        file="attention.metal",
+        description="GQA attention executes one threadgroup per query head without KV reuse.",
+        recommendation="Add grouped `attention_gqa` sharing KV loads across GQA query heads.",
+        check_fn=lambda src: "attention_gqa" in src,
+    ),
+    MetalAuditRule(
+        rule_id="SCALAR_KV_LOAD",
+        severity="P1",
+        file="attention.metal",
+        description="Decode attention loads KV elements scalarly instead of `vec<KV, 4>`.",
+        recommendation="Vectorize KV cache loads with `vec<KV, 4>` in `attention_gqa`.",
+        check_fn=lambda src: "vec<KV, 4>" in _extract_metal_fn(src, "kernel void attention_gqa"),
+    ),
+    MetalAuditRule(
+        rule_id="DUPLICATE_ROPE_TRIG",
+        severity="P1",
+        file="attention.metal",
+        description="`rope` computes `sin` and `cos` twice per conjugate pair.",
+        recommendation="Dispatch one thread per pair and call `sincos(angle, sn)` once.",
+        check_fn=lambda src: "sincos(" in _extract_metal_fn(src, "kernel void rope"),
+    ),
+    MetalAuditRule(
+        rule_id="DOUBLE_STATE_READ",
+        severity="P0",
+        file="recurrent.metal",
+        description=(
+            "`delta` reads global `state[base+...]` twice per token instead of SRAM tiling."
+        ),
+        recommendation=(
+            "Stage each `key_dim x tile_v` state tile into threadgroup `s_tile` once per run."
+        ),
+        check_fn=lambda src: (
+            "s_tile" in _extract_metal_fn(src, "kernel void delta")
+            and len(re.findall(r"\bstate\s*\[", _extract_metal_fn(src, "kernel void delta"))) <= 2
+        ),
+    ),
+    MetalAuditRule(
+        rule_id="SCALAR_NORM_TWO_PASS",
+        severity="P1",
+        file="norm.metal",
+        description="`norm` reads global `x` twice scalarly instead of register-caching `float4`.",
+        recommendation="Cache `float4` chunks in registers on pass 1 and reuse on pass 2.",
+        check_fn=lambda src: (
+            "float4" in _extract_metal_fn(src, "kernel void norm(")
+            and "weight4" in _extract_metal_fn(src, "kernel void norm(")
+        ),
+    ),
+    MetalAuditRule(
+        rule_id="HALF_IDLE_GROUPED_STAGING",
+        severity="P1",
+        file="linear.metal",
+        description="Grouped matrix staging gates `if(tid<OUTS)`, idling half the threadgroup.",
+        recommendation="Have all 128 threads cooperate on grouped weight decoding/staging.",
+        check_fn=lambda src: (
+            "if(tid<OUTS)" not in _extract_metal_fn(src, "inline void matrix_tile")
+        ),
+    ),
+    MetalAuditRule(
+        rule_id="FULL_EXPERT_GRID_SCAN",
+        severity="P1",
+        file="moe.metal",
+        description="Every expert threadgroup scans the full `s.rows*p.active` routing table.",
+        recommendation="Use host/GPU bucketing or compacted expert offsets before matrix dispatch.",
+        check_fn=lambda src: (
+            "for(uint task=tid;task<total;task+=MMA_THREADS)"
+            not in _extract_metal_fn(src, "kernel void expert_matrix")
+        ),
+    ),
+)
+
+
+def check_metal_kernels(kernels_dir: Path | None = None) -> dict:
+    """Audit `.metal` shaders against `METAL_AUDIT_RULES` and summarize P0/P1 findings."""
+    root = Path(kernels_dir) if kernels_dir is not None else DEFAULT_METAL_KERNELS_DIR
+    findings: list[dict] = []
+    passed = 0
+    for rule in METAL_AUDIT_RULES:
+        path = root / rule.file
+        if not path.is_file():
+            findings.append(
+                {
+                    "rule_id": rule.rule_id,
+                    "severity": rule.severity,
+                    "file": rule.file,
+                    "description": f"Missing shader file `{rule.file}`",
+                    "recommendation": rule.recommendation,
+                }
+            )
+            continue
+        source = path.read_text()
+        if rule.check_fn(source):
+            passed += 1
+        else:
+            findings.append(
+                {
+                    "rule_id": rule.rule_id,
+                    "severity": rule.severity,
+                    "file": rule.file,
+                    "description": rule.description,
+                    "recommendation": rule.recommendation,
+                }
+            )
+    p0_count = sum(1 for item in findings if item["severity"] == "P0")
+    p1_count = sum(1 for item in findings if item["severity"] == "P1")
+    return {
+        "kernels_dir": str(root),
+        "rules_checked": len(METAL_AUDIT_RULES),
+        "passed": passed,
+        "p0_count": p0_count,
+        "p1_count": p1_count,
+        "findings": findings,
+    }
+
+
+def _render_metal_audit_markdown(report: dict) -> str:
+    lines = [
+        "# Metal Kernel Static Audit",
+        "",
+        f"- **Kernels dir**: `{report['kernels_dir']}`",
+        f"- **Checks passed**: {report['passed']}/{report['rules_checked']} "
+        f"(P0={report['p0_count']}, P1={report['p1_count']})",
+    ]
+    if report["findings"]:
+        lines.extend(
+            [
+                "",
+                "| Severity | Rule | File | Finding | Recommendation |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        lines.extend(
+            f"| {item['severity']} | `{item['rule_id']}` | `{item['file']}` | "
+            f"{item['description']} | {item['recommendation']} |"
+            for item in report["findings"]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _cmd_check_metal(args: argparse.Namespace) -> int:
+    report = check_metal_kernels(Path(args.kernels_dir) if args.kernels_dir else None)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(_render_metal_audit_markdown(report), end="")
+    if args.fail_on_p0 and report["p0_count"] > 0:
+        return 2
+    return 0
+
+
 def _resolve_geometry(args: argparse.Namespace) -> ProbeGeometry:
     if args.from_config:
         cfg = json.loads(Path(args.from_config).read_text())
@@ -712,6 +899,16 @@ def main(argv: list[str] | None = None) -> int:
         "--fail-on-spill", action="store_true", help="Exit non-zero if any kernel spills"
     )
 
+    metal = sub.add_parser("check-metal", help="Audit .metal shaders for known P0/P1 anti-patterns")
+    metal.add_argument(
+        "--kernels-dir",
+        help="Path to Metal kernels directory (defaults to crates/backend/metal/src/kernels)",
+    )
+    metal.add_argument("--json", action="store_true", help="Emit JSON output")
+    metal.add_argument(
+        "--fail-on-p0", action="store_true", help="Exit non-zero if any P0 anti-pattern is found"
+    )
+
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" in raw_argv:
         sep = raw_argv.index("--")
@@ -725,6 +922,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_generate(args)
     if args.command == "suite":
         return _cmd_suite(args)
+    if args.command == "check-metal":
+        return _cmd_check_metal(args)
     return _run_ptxas(args)
 
 

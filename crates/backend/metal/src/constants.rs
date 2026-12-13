@@ -43,6 +43,12 @@ pub const SIMD_LANES: u64 = 32;
 pub const ATTENTION_SIMDGROUPS: u64 = 16;
 /// Head dimensions one attention lane holds, bounding `head_dim` at `SIMD_LANES` times this.
 pub const ATTENTION_LANE_DIMS: u64 = 8;
+/// Maximum query heads per GQA threadgroup reusing one KV head's reads.
+pub const ATTENTION_GQA_MAX: u64 = 4;
+/// Largest head dimension handled by the register-vectorized GQA decode kernel.
+pub const ATTENTION_GQA_MAX_HEAD_DIM: u64 = 128;
+/// Vector element width for aligned Metal GQA KV cache reads.
+pub const ATTENTION_VECTOR_WIDTH: u32 = 4;
 /// Consecutive rows of one run a blocked (prompt) attention threadgroup attends: four SIMD groups
 /// of eight matrix rows. Narrower passes use only the per-row kernel.
 pub const ATTENTION_BLOCK_ROWS: u64 = 32;
@@ -71,6 +77,14 @@ pub const BIDIR_ATTENTION_SIMDGROUPS: u64 = 8;
 pub const BIDIR_ATTENTION_LANE_DIMS: u64 = 16;
 /// Largest delta-rule key dimension the threadgroup q/k rows hold.
 pub const DELTA_MAX_KEY_DIM: u64 = 256;
+/// SRAM state tile capacity (elements) per delta-rule threadgroup (16 KiB F32).
+pub const DELTA_TILE_ELEMS: u64 = 4096;
+/// Value columns per tile when `key_dim <= 128` (`128 * 32 = 4096`).
+pub const DELTA_TILE_V_WIDE: u64 = 32;
+/// Value columns per tile when `128 < key_dim <= 256` (`256 * 16 = 4096`).
+pub const DELTA_TILE_V_NARROW: u64 = 16;
+/// Maximum `float4` chunks cached in registers per thread for fast two-pass norms.
+pub const NORM_CACHE_VEC4: u64 = 8;
 /// Adjacent outputs one GEMV SIMD group computes.
 pub const GEMV_OUTPUTS: u64 = 4;
 /// SIMD groups per GEMV threadgroup.

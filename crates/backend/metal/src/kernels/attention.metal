@@ -1,12 +1,21 @@
-// Rotary positions, the paged KV append, causal paged attention and bidirectional attention.
+// Rotary positions (pair-wise single sincos), paged KV append, GQA decode and causal/bidir attention.
 kernel void rope(BUFFERS(RopeArgs), THREAD) {
-  if(t>=p.width*s.rows) return;
-  uint i=t%p.width%p.head_dim, start=t-i, halfdim=p.rotary_dim/2;
-  if(i>=p.rotary_dim) { out[t]=x[t]; return; }
-  uint j=i%halfdim;
-  float angle=float(row_info[t/p.width].position)/pow(p.theta,float(2*j)/float(p.rotary_dim));
-  float sn=sin(angle), c=cos(angle);
-  out[t]= i<halfdim ? x[start+j]*c-x[start+j+halfdim]*sn : x[start+j+halfdim]*c+x[start+j]*sn;
+  uint half_head=(p.head_dim+1)/2, heads=p.width/p.head_dim, pairs_per_row=heads*half_head;
+  if(t>=pairs_per_row*s.rows) return;
+  uint row=t/pairs_per_row, rem=t%pairs_per_row, head=rem/half_head, pair=rem%half_head;
+  uint start=row*p.width+head*p.head_dim, halfdim=p.rotary_dim/2;
+  if(pair<halfdim) {
+    float angle=float(row_info[row].position)/pow(p.theta,float(2*pair)/float(p.rotary_dim));
+    float c;
+    float sn=sincos(angle, c);
+    float x0=x[start+pair], x1=x[start+pair+halfdim];
+    out[start+pair]=x0*c-x1*sn;
+    out[start+pair+halfdim]=x1*c+x0*sn;
+  } else {
+    uint i0=p.rotary_dim+2*(pair-halfdim), i1=i0+1;
+    if(i0<p.head_dim) out[start+i0]=x[start+i0];
+    if(i1<p.head_dim) out[start+i1]=x[start+i1];
+  }
 }
 // KV pools store keys then values as `KV` elements (float or half); kernels accumulate in float.
 template<typename KV> kernel void kv_append(BUFFERS(KvAppendArgs), THREAD) {
@@ -102,9 +111,76 @@ template<typename KV> kernel void attention(BUFFERS(AttentionArgs), GROUP) {
     out[q+d]=sum/total;
   }
 }
+// Grouped-query vectorized decode attention: one threadgroup serves up to ATTENTION_GQA_MAX
+// query heads sharing the same KV head, reading each key/value vector once via `vec<KV, 4>`.
+template<typename KV> kernel void attention_gqa(BUFFERS(AttentionArgs), GROUP) {
+  threadgroup float partial_max[ATTENTION_SIMDGROUPS], partial_sum[ATTENTION_SIMDGROUPS];
+  threadgroup float partial_acc[ATTENTION_SIMDGROUPS*ATTENTION_GQA_MAX_HEAD_DIM];
+  uint q_per_kv=p.query_heads/p.kv_heads;
+  uint groups_per_kv=(q_per_kv+ATTENTION_GQA_MAX-1)/ATTENTION_GQA_MAX;
+  uint tg_per_row=p.kv_heads*groups_per_kv;
+  uint batch=group/tg_per_row;
+  if(block_covers(batch,s.rows,p.head_dim,row_info)) return;
+  uint rem=group%tg_per_row, kh=rem/groups_per_kv, sub=rem%groups_per_kv;
+  uint head_base=kh*q_per_kv+sub*ATTENTION_GQA_MAX;
+  uint g_count=min(uint(ATTENTION_GQA_MAX), (kh+1)*q_per_kv-head_base);
+  RowInfo info=row_info[batch];
+  device const KV* pool=reinterpret_cast<device const KV*>(state);
+  uint width=p.kv_heads*p.head_dim, position=info.position;
+  uint first=p.window>0 && position+1>p.window ? position+1-p.window : 0;
+  uint values=p.pool_pages*p.page_tokens*width, d4=lane*4;
+  float scale=rsqrt(float(p.head_dim));
+  float4 query[ATTENTION_GQA_MAX], acc[ATTENTION_GQA_MAX];
+  float running[ATTENTION_GQA_MAX], denominator[ATTENTION_GQA_MAX];
+  for(uint g=0;g<g_count;g++) {
+    uint q=batch*p.width+(head_base+g)*p.head_dim;
+    query[g]=d4<p.head_dim ? *reinterpret_cast<device const float4*>(x+q+d4) : float4(0.0f);
+    acc[g]=float4(0.0f);
+    running[g]=-INFINITY;
+    denominator[g]=0.0f;
+  }
+  for(uint pos=first+sg;pos<=position;pos+=sgs) {
+    uint base=(page_table[info.pages+pos/p.page_tokens]*p.page_tokens+pos%p.page_tokens)*width+kh*p.head_dim;
+    float4 k4=d4<p.head_dim ? float4(*reinterpret_cast<device const vec<KV, 4>*>(pool+base+d4)) : float4(0.0f);
+    float4 v4=d4<p.head_dim ? float4(*reinterpret_cast<device const vec<KV, 4>*>(pool+values+base+d4)) : float4(0.0f);
+    for(uint g=0;g<g_count;g++) {
+      float dot=query[g].x*k4.x+query[g].y*k4.y+query[g].z*k4.z+query[g].w*k4.w;
+      float score=simd_sum(dot)*scale;
+      float next=max(running[g], score);
+      float rescale=exp(running[g]-next), prob=exp(score-next);
+      denominator[g]=denominator[g]*rescale+prob;
+      acc[g]=acc[g]*rescale+prob*v4;
+      running[g]=next;
+    }
+  }
+  for(uint g=0;g<g_count;g++) {
+    uint head=head_base+g;
+    if(lane==0) { partial_max[sg]=running[g]; partial_sum[sg]=denominator[g]; }
+    if(d4<p.head_dim) {
+      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d4]=acc[g].x;
+      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d4+1]=acc[g].y;
+      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d4+2]=acc[g].z;
+      partial_acc[sg*ATTENTION_GQA_MAX_HEAD_DIM+d4+3]=acc[g].w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sink=p.sinks!=0 ? u[batch*p.query_heads+head] : -INFINITY;
+    float best=sink, total=0;
+    for(uint i=0;i<sgs;i++) best=max(best,partial_max[i]);
+    for(uint i=0;i<sgs;i++) if(partial_sum[i]>0.0f) total+=partial_sum[i]*exp(partial_max[i]-best);
+    if(p.sinks!=0) total+=exp(sink-best);
+    uint q_out=batch*p.width+head*p.head_dim;
+    for(uint d=tid;d<p.head_dim;d+=threads) {
+      float sum=0;
+      for(uint i=0;i<sgs;i++) if(partial_sum[i]>0.0f) sum+=partial_acc[i*ATTENTION_GQA_MAX_HEAD_DIM+d]*exp(partial_max[i]-best);
+      out[q_out+d]=sum/total;
+    }
+    if(g+1<g_count) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
 #define KV_POOL(NAME, TYPE) \
 template [[host_name("kv_append_" NAME)]] kernel void kv_append<TYPE>(BUFFERS(KvAppendArgs), THREAD); \
-template [[host_name("attention_" NAME)]] kernel void attention<TYPE>(BUFFERS(AttentionArgs), GROUP);
+template [[host_name("attention_" NAME)]] kernel void attention<TYPE>(BUFFERS(AttentionArgs), GROUP); \
+template [[host_name("attention_gqa_" NAME)]] kernel void attention_gqa<TYPE>(BUFFERS(AttentionArgs), GROUP);
 KV_POOL("f32", float)
 KV_POOL("f16", half)
 // Stages `n` positions from `key` on of one KV head (keys, or values at `offset`) as F32 rows of

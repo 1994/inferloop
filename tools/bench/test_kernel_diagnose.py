@@ -343,8 +343,69 @@ class ClassificationAndRankingTest(unittest.TestCase):
         diff = module.compare_reports(base, cand)
         self.assertEqual(diff["base_p0"], 1)
         self.assertEqual(diff["cand_p0"], 0)
+        self.assertEqual(diff["base_verdict"], "BLOCKED")
         md = module.render_compare_markdown(diff)
         self.assertIn("**P0 Fallbacks**: 1 -> 0", md)
+        self.assertIn("**Readiness Verdict**:", md)
+
+    def test_resolves_apple_silicon_metal_profiles_and_readiness_grades(self):
+        m4 = module.resolve_hardware({"device": {"name": "Apple M4"}})
+        self.assertEqual(m4["architecture"], "metal")
+        self.assertEqual(m4["bw_gbps"], 120.0)
+        m4_max = module.resolve_hardware({"device": {"name": "Apple M4 Max"}})
+        self.assertEqual(m4_max["bw_gbps"], 546.0)
+
+        rows = [
+            {
+                "graph": "slot_decode",
+                "op": "linear",
+                "total_ms": 8.0,
+                "share_pct": 80.0,
+                "replays": 1,
+                "ms_per_replay": 8.0,
+                "floor_ms_per_replay": 5.6,
+                "bw_util_pct": 70.0,
+                "compute_util_pct": 5.0,
+                "has_roofline": True,
+                "diagnosis": {"severity": "OK", "class": "NEAR_ROOFLINE", "reasons": []},
+            },
+            {
+                "graph": "slot_decode",
+                "op": "norm",
+                "total_ms": 2.0,
+                "share_pct": 20.0,
+                "replays": 1,
+                "ms_per_replay": 2.0,
+                "floor_ms_per_replay": 0.0,
+                "bw_util_pct": 0.0,
+                "compute_util_pct": 0.0,
+                "has_roofline": False,
+                "diagnosis": {"severity": "OK", "class": "NEAR_ROOFLINE", "reasons": []},
+            },
+        ]
+        readiness = module.evaluate_readiness(rows)
+        self.assertEqual(rows[0]["readiness_grade"], "A")
+        self.assertEqual(rows[0]["bound_regime"], "memory")
+        self.assertEqual(readiness["verdict"], "NEEDS_POLISH")
+        self.assertEqual(len(readiness["glue_warnings"]), 1)
+
+        compute_row = {
+            "graph": "prefill",
+            "op": "attention",
+            "total_ms": 10.0,
+            "share_pct": 100.0,
+            "replays": 1,
+            "ms_per_replay": 10.0,
+            "floor_ms_per_replay": 2.5,
+            "bw_util_pct": 20.0,
+            "compute_util_pct": 25.0,
+            "has_roofline": True,
+            "diagnosis": {"severity": "P1", "class": "LOW_UTILIZATION", "reasons": ["occupancy"]},
+        }
+        c_readiness = module.evaluate_readiness([compute_row])
+        self.assertEqual(compute_row["readiness_grade"], "C")
+        self.assertEqual(compute_row["bound_regime"], "compute")
+        self.assertEqual(c_readiness["verdict"], "NEEDS_OPTIMIZATION")
 
 
 if __name__ == "__main__":

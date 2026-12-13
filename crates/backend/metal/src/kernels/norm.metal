@@ -1,8 +1,26 @@
 // RMS normalizations: weighted, unit and SiLU-gated.
-// One threadgroup per head group: threads stride the group, then reduce across the threadgroup.
+// One threadgroup per head group: aligned sizes cache float4 chunks in registers to avoid
+// re-reading x from global memory; unaligned or wide groups fall back cleanly to the scalar loop.
 kernel void norm(BUFFERS(NormArgs), GROUP) {
   threadgroup float partials[MAX_SIMDGROUPS];
   uint start=group*p.head_dim;
+  if((p.head_dim&3u)==0u && p.head_dim<=threads*NORM_CACHE_VEC4*4u) {
+    uint vecs=p.head_dim>>2;
+    float4 cached[NORM_CACHE_VEC4];
+    float sum=0; uint n=0;
+    for(uint idx=tid;idx<vecs;idx+=threads) {
+      float4 vx=*reinterpret_cast<device const float4*>(x+start+idx*4u);
+      cached[n++]=vx;
+      sum+=vx.x*vx.x+vx.y*vx.y+vx.z*vx.z+vx.w*vx.w;
+    }
+    float scale=rsqrt(group_sum(sum,partials,sg,lane,sgs)/float(p.head_dim)+p.epsilon);
+    n=0;
+    for(uint idx=tid;idx<vecs;idx+=threads) {
+      float4 vw=weight4(w,idx*4u,1,p.encodings)+p.offset;
+      *reinterpret_cast<device float4*>(out+start+idx*4u)=cached[n++]*scale*vw;
+    }
+    return;
+  }
   float sum=0;
   for(uint i=tid;i<p.head_dim;i+=threads) sum+=x[start+i]*x[start+i];
   float scale=rsqrt(group_sum(sum,partials,sg,lane,sgs)/float(p.head_dim)+p.epsilon);
@@ -23,6 +41,25 @@ kernel void unit_norm(BUFFERS(UnitNormArgs), GROUP) {
 kernel void gated_norm(BUFFERS(GatedNormArgs), GROUP) {
   threadgroup float partials[MAX_SIMDGROUPS];
   uint start=group*p.head_dim;
+  if((p.head_dim&3u)==0u && p.head_dim<=threads*NORM_CACHE_VEC4*4u) {
+    uint vecs=p.head_dim>>2;
+    float4 cached[NORM_CACHE_VEC4];
+    float sum=0; uint n=0;
+    for(uint idx=tid;idx<vecs;idx+=threads) {
+      float4 vx=*reinterpret_cast<device const float4*>(x+start+idx*4u);
+      cached[n++]=vx;
+      sum+=vx.x*vx.x+vx.y*vx.y+vx.z*vx.z+vx.w*vx.w;
+    }
+    float scale=rsqrt(group_sum(sum,partials,sg,lane,sgs)/float(p.head_dim)+p.epsilon);
+    n=0;
+    for(uint idx=tid;idx<vecs;idx+=threads) {
+      float4 vw=weight4(v,idx*4u,2,p.encodings);
+      float4 gw=*reinterpret_cast<device const float4*>(w+start+idx*4u);
+      float4 act=float4(activate(p.gate,gw.x),activate(p.gate,gw.y),activate(p.gate,gw.z),activate(p.gate,gw.w));
+      *reinterpret_cast<device float4*>(out+start+idx*4u)=cached[n++]*scale*vw*act;
+    }
+    return;
+  }
   float sum=0;
   for(uint i=tid;i<p.head_dim;i+=threads) sum+=x[start+i]*x[start+i];
   float scale=rsqrt(group_sum(sum,partials,sg,lane,sgs)/float(p.head_dim)+p.epsilon);

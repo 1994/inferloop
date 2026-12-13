@@ -15,26 +15,35 @@ kernel void conv(RECURRENT(ConvArgs), THREAD) {
   }
 }
 // DELTA_MAX_KEY_DIM (defined by the host) bounds the normalized q/k rows in threadgroup memory.
-// One threadgroup per value head; thread d owns state column d. Rows advance in token order
-// inside the dispatch, and q/k are normalized once per row and shared through threadgroup memory.
-// Value head h reads key head h/key_run%key_heads: key_run adjacent value heads share a key head
-// (grouped order), or key_run is 1 and the key heads repeat (tiled order).
+// One 32-lane SIMD-group threadgroup per (run, value_head, v_tile) stages its key_dim x tile_v
+// slice of state into threadgroup SRAM (`s_tile`) once per run and flushes it once after all rows.
+// Value head h reads key head h/key_run%key_heads (grouped) or repeats when key_run==1.
 kernel void delta(RECURRENT(DeltaArgs), GROUP) {
-  threadgroup float partials[MAX_SIMDGROUPS], query[DELTA_MAX_KEY_DIM], key[DELTA_MAX_KEY_DIM];
-  RunInfo run=runs[group/p.value_heads];
-  device float* state=states[group/p.value_heads].data;
-  uint head=group%p.value_heads, d=tid, kh=head/p.key_run%p.key_heads, ks=p.key_heads*p.key_dim;
+  threadgroup float s_tile[DELTA_TILE_ELEMS], query[DELTA_MAX_KEY_DIM], key[DELTA_MAX_KEY_DIM];
+  uint tile_v=p.key_dim<=(DELTA_TILE_ELEMS/DELTA_TILE_V_WIDE) ? DELTA_TILE_V_WIDE : DELTA_TILE_V_NARROW;
+  uint v_tiles=(p.value_dim+tile_v-1)/tile_v;
+  uint run_idx=group/(p.value_heads*v_tiles);
+  uint rem=group%(p.value_heads*v_tiles);
+  uint head=rem/v_tiles, v_tile=rem%v_tiles;
+  RunInfo run=runs[run_idx];
+  device float* state=states[run_idx].data;
+  uint kh=head/p.key_run%p.key_heads, ks=p.key_heads*p.key_dim;
   uint base=head*p.key_dim*p.value_dim, channels=2*ks+p.value_heads*p.value_dim;
+  uint d=v_tile*tile_v+lane;
+  bool active=lane<tile_v && d<p.value_dim;
+  if(active) {
+    for(uint i=0;i<p.key_dim;i++) s_tile[i*tile_v+lane]=state[base+i*p.value_dim+d];
+  }
   for(uint row=run.first_row;row<run.first_row+run.rows;row++) {
     uint qstart=row*channels+kh*p.key_dim, kstart=row*channels+ks+kh*p.key_dim;
     float qsum=0, ksum=0;
-    for(uint i=tid;i<p.key_dim;i+=threads) {
+    for(uint i=lane;i<p.key_dim;i+=threads) {
       qsum+=x[qstart+i]*x[qstart+i];
       ksum+=x[kstart+i]*x[kstart+i];
     }
-    float qscale=rsqrt(group_sum(qsum,partials,sg,lane,sgs)+1e-6f)*rsqrt(float(p.key_dim));
-    float kscale=rsqrt(group_sum(ksum,partials,sg,lane,sgs)+1e-6f);
-    for(uint i=tid;i<p.key_dim;i+=threads) {
+    float qscale=rsqrt(simd_sum(qsum)+1e-6f)*rsqrt(float(p.key_dim));
+    float kscale=rsqrt(simd_sum(ksum)+1e-6f);
+    for(uint i=lane;i<p.key_dim;i+=threads) {
       query[i]=x[qstart+i]*qscale;
       key[i]=x[kstart+i]*kscale;
     }
@@ -42,18 +51,21 @@ kernel void delta(RECURRENT(DeltaArgs), GROUP) {
     float beta=infer_sigmoid(w[row*p.value_heads+head]), a=v[row*p.value_heads+head]+weight(bias,head,4,p.encodings);
     float soft=a>20 ? a : log(1.0f+exp(a));
     float decay=exp(-exp(weight(z,head,3,p.encodings))*soft);
-    if(d<p.value_dim) {
+    if(active) {
       float predicted=0;
-      for(uint i=0;i<p.key_dim;i++) predicted+=state[base+i*p.value_dim+d]*decay*key[i];
+      for(uint i=0;i<p.key_dim;i++) predicted+=s_tile[i*tile_v+lane]*decay*key[i];
       float correction=(x[row*channels+2*ks+head*p.value_dim+d]-predicted)*beta, result=0;
       for(uint i=0;i<p.key_dim;i++) {
-        float updated=state[base+i*p.value_dim+d]*decay+key[i]*correction;
-        state[base+i*p.value_dim+d]=updated;
+        float updated=s_tile[i*tile_v+lane]*decay+key[i]*correction;
+        s_tile[i*tile_v+lane]=updated;
         result+=updated*query[i];
       }
       out[row*p.width+head*p.value_dim+d]=result;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if(active) {
+    for(uint i=0;i<p.key_dim;i++) state[base+i*p.value_dim+d]=s_tile[i*tile_v+lane];
   }
 }
 // Every (channel, run) owns its history and advances it in token order within this dispatch.

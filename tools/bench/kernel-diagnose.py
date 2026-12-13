@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SAFE_RUN = REPO_ROOT / "tools/bench/safe-run.sh"
@@ -104,9 +105,168 @@ HARDWARE_PROFILES = (
         "fp8_tflops": 0.0,
         "fp4_tflops": 0.0,
     },
+    # Apple Silicon unified-memory Metal profiles (ordered most-specific before base).
+    {
+        "match_arch": "metal",
+        "match_name": "M4 Max",
+        "label": "Apple M4 Max (Metal)",
+        "sm_count": 40,
+        "bw_gbps": 546.0,
+        "bf16_tflops": 36.8,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M4 Pro",
+        "label": "Apple M4 Pro (Metal)",
+        "sm_count": 20,
+        "bw_gbps": 273.0,
+        "bf16_tflops": 18.4,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M4",
+        "label": "Apple M4 (Metal)",
+        "sm_count": 10,
+        "bw_gbps": 120.0,
+        "bf16_tflops": 9.2,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M3 Ultra",
+        "label": "Apple M3 Ultra (Metal)",
+        "sm_count": 80,
+        "bw_gbps": 800.0,
+        "bf16_tflops": 54.0,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M3 Max",
+        "label": "Apple M3 Max (Metal)",
+        "sm_count": 40,
+        "bw_gbps": 400.0,
+        "bf16_tflops": 28.4,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M3 Pro",
+        "label": "Apple M3 Pro (Metal)",
+        "sm_count": 18,
+        "bw_gbps": 150.0,
+        "bf16_tflops": 12.8,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M3",
+        "label": "Apple M3 (Metal)",
+        "sm_count": 10,
+        "bw_gbps": 100.0,
+        "bf16_tflops": 7.1,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M2 Ultra",
+        "label": "Apple M2 Ultra (Metal)",
+        "sm_count": 76,
+        "bw_gbps": 800.0,
+        "bf16_tflops": 54.4,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M2 Max",
+        "label": "Apple M2 Max (Metal)",
+        "sm_count": 38,
+        "bw_gbps": 400.0,
+        "bf16_tflops": 27.2,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M2 Pro",
+        "label": "Apple M2 Pro (Metal)",
+        "sm_count": 19,
+        "bw_gbps": 200.0,
+        "bf16_tflops": 13.6,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M2",
+        "label": "Apple M2 (Metal)",
+        "sm_count": 10,
+        "bw_gbps": 100.0,
+        "bf16_tflops": 7.2,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M1 Ultra",
+        "label": "Apple M1 Ultra (Metal)",
+        "sm_count": 64,
+        "bw_gbps": 800.0,
+        "bf16_tflops": 42.0,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M1 Max",
+        "label": "Apple M1 Max (Metal)",
+        "sm_count": 32,
+        "bw_gbps": 400.0,
+        "bf16_tflops": 21.2,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M1 Pro",
+        "label": "Apple M1 Pro (Metal)",
+        "sm_count": 16,
+        "bw_gbps": 200.0,
+        "bf16_tflops": 10.6,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
+    {
+        "match_arch": "metal",
+        "match_name": "M1",
+        "label": "Apple M1 (Metal)",
+        "sm_count": 8,
+        "bw_gbps": 68.0,
+        "bf16_tflops": 5.2,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
 )
 
 ARCH_DEFAULTS = {
+    "metal": {
+        "label": "Apple Silicon (Metal)",
+        "sm_count": 10,
+        "bw_gbps": 120.0,
+        "bf16_tflops": 9.2,
+        "fp8_tflops": 0.0,
+        "fp4_tflops": 0.0,
+    },
     "sm_90": {
         "label": "Hopper (sm_90)",
         "sm_count": 132,
@@ -187,7 +347,186 @@ FALLBACK_POINTERS = {
 LAUNCH_BOUND_US = 15.0
 NEAR_ROOFLINE_PCT = 65.0
 LOW_UTIL_PCT = 30.0
+MATERIAL_SHARE_PCT = 5.0
+GLUE_SHARE_WARN_PCT = 15.0
 FILLER_TEXT = "The quick brown fox jumps over the lazy dog. "
+
+COMPUTE_ANCHOR_OPS = frozenset({"linear", "projection", "expert_linear", "attention", "delta"})
+GLUE_OPS = frozenset(
+    {
+        "norm",
+        "gated_norm",
+        "unit_norm",
+        "rope",
+        "unary",
+        "binary",
+        "residual",
+        "multiply",
+        "silu",
+        "sigmoid",
+        "scale",
+        "split",
+        "gated_product",
+        "softcap",
+        "moe_route",
+        "moe_combine",
+    }
+)
+
+
+class ReadinessPolicy(NamedTuple):
+    """Declarative roofline grading thresholds for one execution regime."""
+
+    regime: str
+    metric: str
+    s_pct: float
+    a_pct: float
+    b_pct: float
+    alt_bw_s: float | None = None
+    alt_bw_a: float | None = None
+    alt_bw_b: float | None = None
+
+    def grade(self, row: dict) -> tuple[str, float, float]:
+        """Return (grade, achieved_pct, target_a_pct) for `row`."""
+        primary = float(row.get(self.metric, 0.0))
+        bw = float(row.get("bw_util_pct", 0.0))
+        best = primary
+        if self.alt_bw_a is not None and bw > 0.0:
+            # A compute-anchor op can still saturate bandwidth on low-AI shapes.
+            if bw >= (self.alt_bw_s or 100.0):
+                return ("S", bw, self.a_pct)
+            if bw >= self.alt_bw_a:
+                return ("A", bw, self.a_pct)
+            if bw >= (self.alt_bw_b or 0.0) and primary < self.b_pct:
+                return ("B", bw, self.a_pct)
+            best = max(primary, bw if self.metric == "bw_util_pct" else primary)
+        if best >= self.s_pct:
+            return ("S", best, self.a_pct)
+        if best >= self.a_pct:
+            return ("A", best, self.a_pct)
+        if best >= self.b_pct:
+            return ("B", best, self.a_pct)
+        return ("C", best, self.a_pct)
+
+
+READINESS_POLICIES: dict[str, ReadinessPolicy] = {
+    "memory": ReadinessPolicy("memory", "bw_util_pct", s_pct=75.0, a_pct=60.0, b_pct=40.0),
+    "compute": ReadinessPolicy(
+        "compute",
+        "compute_util_pct",
+        s_pct=65.0,
+        a_pct=50.0,
+        b_pct=30.0,
+        alt_bw_s=75.0,
+        alt_bw_a=60.0,
+        alt_bw_b=40.0,
+    ),
+}
+
+
+def classify_bound_regime(graph: str, op_name: str, has_roofline: bool) -> str:
+    """Classify an op instance as `memory`, `compute`, or `unmodeled`."""
+    if not has_roofline:
+        return "unmodeled"
+    is_decode = graph.startswith("slot_") or "decode" in graph.lower()
+    if not is_decode and op_name in COMPUTE_ANCHOR_OPS:
+        return "compute"
+    return "memory"
+
+
+def evaluate_readiness(rows: list[dict], unprofiled_fallbacks: list[dict] | None = None) -> dict:
+    """Grade every hotspot against its regime policy and compute a top-level readiness verdict."""
+    grade_counts: collections.Counter[str] = collections.Counter()
+    per_graph_total: collections.Counter[str] = collections.Counter()
+    per_graph_glue: collections.Counter[str] = collections.Counter()
+    gaps: list[dict] = []
+
+    for row in rows:
+        graph = row.get("graph", "")
+        op_name = row.get("op", "")
+        per_graph_total[graph] += float(row.get("total_ms", 0.0))
+        if op_name in GLUE_OPS:
+            per_graph_glue[graph] += float(row.get("total_ms", 0.0))
+
+        diag = row.get("diagnosis") or {}
+        regime = classify_bound_regime(graph, op_name, bool(row.get("has_roofline")))
+        policy = READINESS_POLICIES.get(regime)
+        target_a = policy.a_pct if policy else 0.0
+
+        if diag.get("severity") == "P0":
+            grade = "FAIL"
+        elif float(row.get("share_pct", 0.0)) < MATERIAL_SHARE_PCT:
+            grade = "INFO"
+        elif policy is not None:
+            grade, _, _ = policy.grade(row)
+        elif diag.get("class") == "LOW_UTILIZATION":
+            grade = "C"
+        else:
+            grade = "INFO"
+
+        floor_ms = float(row.get("floor_ms_per_replay", 0.0))
+        replays = max(int(row.get("replays", 1)), 1)
+        if policy is not None and floor_ms > 0.0:
+            target_replay_ms = floor_ms / (target_a / 100.0)
+            headroom_to_target = (
+                max(float(row.get("ms_per_replay", 0.0)) - target_replay_ms, 0.0) * replays
+            )
+        else:
+            headroom_to_target = float(row.get("headroom_ms", 0.0))
+
+        row["bound_regime"] = regime
+        row["readiness_grade"] = grade
+        row["target_util_pct"] = round(target_a, 1)
+        row["headroom_to_target_ms"] = round(headroom_to_target, 3)
+        grade_counts[grade] += 1
+
+        if grade in ("FAIL", "C", "B"):
+            gaps.append(
+                {
+                    "graph": graph,
+                    "op": op_name,
+                    "grade": grade,
+                    "regime": regime,
+                    "share_pct": row.get("share_pct", 0.0),
+                    "headroom_to_target_ms": row["headroom_to_target_ms"],
+                    "reason": "; ".join(diag.get("reasons") or []),
+                }
+            )
+
+    glue_warnings = []
+    for graph, total_ms in sorted(per_graph_total.items()):
+        if total_ms <= 0.0:
+            continue
+        glue_ms = per_graph_glue.get(graph, 0.0)
+        glue_pct = glue_ms / total_ms * 100.0
+        if glue_pct > GLUE_SHARE_WARN_PCT:
+            glue_warnings.append(
+                {
+                    "graph": graph,
+                    "glue_share_pct": round(glue_pct, 1),
+                    "glue_ms": round(glue_ms, 3),
+                }
+            )
+
+    gaps.sort(key=lambda item: (-item["headroom_to_target_ms"], -item["share_pct"]))
+    has_fail = grade_counts["FAIL"] > 0 or bool(unprofiled_fallbacks)
+    if has_fail:
+        verdict = "BLOCKED"
+    elif grade_counts["C"] > 0:
+        verdict = "NEEDS_OPTIMIZATION"
+    elif grade_counts["B"] > 0 or bool(glue_warnings):
+        verdict = "NEEDS_POLISH"
+    else:
+        verdict = "READY"
+
+    return {
+        "verdict": verdict,
+        "material_share_pct": MATERIAL_SHARE_PCT,
+        "glue_warn_threshold_pct": GLUE_SHARE_WARN_PCT,
+        "grade_counts": dict(grade_counts),
+        "glue_warnings": glue_warnings,
+        "top_gaps": gaps[:5],
+    }
 
 
 def resolve_hardware(
@@ -199,8 +538,9 @@ def resolve_hardware(
 ) -> dict:
     """Resolve hardware roofline limits from runtime inspection and CLI overrides."""
     device = (runtime or {}).get("device") or {}
-    arch = arch_override or device.get("architecture") or "sm_90"
     name = device.get("name") or ""
+    inferred_arch = "metal" if "apple" in name.lower() else "sm_90"
+    arch = arch_override or device.get("architecture") or inferred_arch
     profile = None
     for candidate in HARDWARE_PROFILES:
         if candidate["match_arch"] == arch and candidate["match_name"].lower() in name.lower():
@@ -754,6 +1094,8 @@ def analyze_artifacts(
                     }
                 )
 
+    readiness = evaluate_readiness(rows, unprofiled_fallbacks)
+
     return {
         "hardware": hw,
         "model": geom,
@@ -762,6 +1104,7 @@ def analyze_artifacts(
         "kernel_dispatches": audit_entries,
         "probe_timing": probe_timing or {},
         "log_summary": log_summary,
+        "readiness": readiness,
         "hotspots": rows,
         "unprofiled_fallbacks": unprofiled_fallbacks,
     }
@@ -861,6 +1204,32 @@ def render_markdown(report: dict) -> str:
             f"main={timing.get('main_wall_ms', 0.0):.1f} ms "
             f"(~{timing.get('main_ms_per_tok', 0.0):.2f} ms/tok), "
             f"batch={timing.get('batch_wall_ms', 0.0):.1f} ms"
+        )
+
+    readiness = report.get("readiness")
+    if readiness:
+        counts = ", ".join(f"{k}={v}" for k, v in sorted(readiness.get("grade_counts", {}).items()))
+        verdict = readiness.get("verdict", "UNKNOWN")
+        threshold_pct = readiness.get("glue_warn_threshold_pct", GLUE_SHARE_WARN_PCT)
+        lines.extend(
+            [
+                "",
+                "## Readiness Scorecard",
+                "",
+                f"- **Verdict**: `{verdict}` ({counts or 'no hotspots'})",
+            ]
+        )
+        lines.extend(
+            f"- **Glue overhead warning**: `{gw['graph']}` non-anchor glue ops consume "
+            f"**{gw['glue_share_pct']:.1f}%** ({gw['glue_ms']:.2f} ms > "
+            f"{threshold_pct:.0f}% threshold)"
+            for gw in readiness.get("glue_warnings", [])
+        )
+        lines.extend(
+            f"- **Gap [{gap['grade']}]** `{gap['graph']} {gap['op']}` ({gap['regime']}, "
+            f"share={gap['share_pct']:.1f}%, gap-to-A={gap['headroom_to_target_ms']:.2f} ms): "
+            f"{gap['reason']}"
+            for gap in readiness.get("top_gaps", [])
         )
 
     if report["kernel_dispatches"]:
@@ -964,6 +1333,8 @@ def compare_reports(base: dict, cand: dict) -> dict:
                 "speedup": round(speedup, 2) if speedup is not None else None,
                 "base_class": b["diagnosis"]["class"] if b else "-",
                 "cand_class": c["diagnosis"]["class"] if c else "-",
+                "base_grade": b.get("readiness_grade", "-") if b else "-",
+                "cand_grade": c.get("readiness_grade", "-") if c else "-",
                 "base_bw_pct": b["bw_util_pct"] if b else 0.0,
                 "cand_bw_pct": c["bw_util_pct"] if c else 0.0,
             }
@@ -971,20 +1342,25 @@ def compare_reports(base: dict, cand: dict) -> dict:
     return {
         "base_p0": _p0_count(base),
         "cand_p0": _p0_count(cand),
+        "base_verdict": (base.get("readiness") or {}).get("verdict", "-"),
+        "cand_verdict": (cand.get("readiness") or {}).get("verdict", "-"),
         "deltas": deltas,
     }
 
 
 def render_compare_markdown(diff: dict) -> str:
     """Render comparison table between two diagnosis reports."""
+    base_verdict = diff.get("base_verdict", "-")
+    cand_verdict = diff.get("cand_verdict", "-")
     lines = [
         "# Kernel Diagnosis Comparison",
         "",
         f"- **P0 Fallbacks**: {diff.get('base_p0', 0)} -> {diff.get('cand_p0', 0)}",
+        f"- **Readiness Verdict**: `{base_verdict}` -> `{cand_verdict}`",
         "",
         "| Graph | Op | Variant (base -> cand) | ms/replay (base -> cand) | "
-        "Delta ms | Speedup | BW% (base -> cand) | Class |",
-        "|---|---|---|---:|---:|---:|---:|---|",
+        "Delta ms | Speedup | BW% (base -> cand) | Grade | Class |",
+        "|---|---|---|---:|---:|---:|---:|---|---|",
     ]
     for d in diff["deltas"]:
         sp = f"{d['speedup']:.2f}x" if d["speedup"] is not None else "-"
@@ -994,6 +1370,7 @@ def render_compare_markdown(diff: dict) -> str:
             f"{d['base_ms_per_replay']:.3f} -> {d['cand_ms_per_replay']:.3f} | "
             f"{delta:+.3f} | {sp} | "
             f"{d['base_bw_pct']:.1f}% -> {d['cand_bw_pct']:.1f}% | "
+            f"{d.get('base_grade', '-')} -> {d.get('cand_grade', '-')} | "
             f"{d['base_class']} -> {d['cand_class']} |"
         )
     return "\n".join(lines) + "\n"

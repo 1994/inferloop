@@ -1,6 +1,7 @@
 mod checkpoint;
 mod chunking;
 mod completion;
+pub mod dispatch_policy;
 mod execution;
 mod forward;
 mod hazards;
