@@ -139,6 +139,20 @@ __device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float value) {
 #endif
 }
 
+__device__ __forceinline__ uint16_t f32x2_to_fp8x2_e4m3(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t packed;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;"
+        : "=h"(packed)
+        : "f"(lo), "f"(hi));
+    return packed;
+#else
+    const uint16_t b0 = f32_to_fp8_e4m3(fminf(fmaxf(lo, -448.0f), 448.0f));
+    const uint16_t b1 = f32_to_fp8_e4m3(fminf(fmaxf(hi, -448.0f), 448.0f));
+    return b0 | static_cast<uint16_t>(b1 << 8);
+#endif
+}
+
 __device__ __forceinline__ float fp4_e2m1_to_f32(uint8_t code) {
     constexpr float mag_lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     const float mag = mag_lut[code & 0x07u];
@@ -629,8 +643,66 @@ __device__ __forceinline__ void quantize_fp8_block_impl(
     int transposed
 ) {
     const int row = blockIdx.y;
-    const int blk = blockIdx.x;
     const int blocks = cols / block;
+    const int tid = threadIdx.x;
+    if (block == 128 && (static_cast<int>(blockDim.x) & (WARP_SIZE - 1)) == 0) {
+        const int warps_per_cta = static_cast<int>(blockDim.x) / WARP_SIZE;
+        const int warp_id = tid / WARP_SIZE;
+        const int lane = tid & (WARP_SIZE - 1);
+        const int blk = static_cast<int>(blockIdx.x) * warps_per_cta + warp_id;
+        if (row >= rows || blk >= blocks) {
+            return;
+        }
+        const size_t base = static_cast<size_t>(row) * cols + static_cast<size_t>(blk) * 128;
+        const size_t scale_idx = (transposed != 0)
+            ? (static_cast<size_t>(blk) * rows + row)
+            : (static_cast<size_t>(row) * blocks + blk);
+        const uintptr_t in_addr = reinterpret_cast<uintptr_t>(input + base);
+        const uintptr_t up_addr = SWIGLU ? reinterpret_cast<uintptr_t>(up + base) : 0u;
+        const uintptr_t out_addr = reinterpret_cast<uintptr_t>(codes + base);
+        if ((in_addr & 15u) == 0u && (up_addr & 15u) == 0u && (out_addr & 3u) == 0u) {
+            float4 v = *reinterpret_cast<const float4*>(&input[base + lane * 4]);
+            if constexpr (SWIGLU) {
+                const float4 u = *reinterpret_cast<const float4*>(&up[base + lane * 4]);
+                v.x = __fdividef(v.x, 1.0f + __expf(-v.x)) * u.x;
+                v.y = __fdividef(v.y, 1.0f + __expf(-v.y)) * u.y;
+                v.z = __fdividef(v.z, 1.0f + __expf(-v.z)) * u.z;
+                v.w = __fdividef(v.w, 1.0f + __expf(-v.w)) * u.w;
+            }
+            float local_max = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            local_max = warp_max(local_max);
+            const float s = fmaxf(local_max / 448.0f, 1.0e-12f);
+            if (lane == 0) {
+                scales[scale_idx] = s;
+            }
+            const float inv_scale = 1.0f / s;
+            const uint32_t lo = f32x2_to_fp8x2_e4m3(v.x * inv_scale, v.y * inv_scale);
+            const uint32_t hi = f32x2_to_fp8x2_e4m3(v.z * inv_scale, v.w * inv_scale);
+            *reinterpret_cast<uint32_t*>(&codes[base + lane * 4]) = lo | (hi << 16);
+            return;
+        }
+        float local_max = 0.0f;
+        float vals[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float val = read_fp8_block_elem<SWIGLU>(input, up, base + lane + i * WARP_SIZE);
+            vals[i] = val;
+            local_max = fmaxf(local_max, fabsf(val));
+        }
+        local_max = warp_max(local_max);
+        const float s = fmaxf(local_max / 448.0f, 1.0e-12f);
+        if (lane == 0) {
+            scales[scale_idx] = s;
+        }
+        const float inv_scale = 1.0f / s;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float clipped = fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f);
+            codes[base + lane + i * WARP_SIZE] = f32_to_fp8_e4m3(clipped);
+        }
+        return;
+    }
+    const int blk = blockIdx.x;
     if (row >= rows || blk >= blocks) {
         return;
     }
@@ -638,36 +710,6 @@ __device__ __forceinline__ void quantize_fp8_block_impl(
     const size_t scale_idx = (transposed != 0)
         ? (static_cast<size_t>(blk) * rows + row)
         : (static_cast<size_t>(row) * blocks + blk);
-    const int tid = threadIdx.x;
-    if (block == 128 && static_cast<int>(blockDim.x) == WARP_SIZE) {
-        const uintptr_t in_addr = reinterpret_cast<uintptr_t>(input + base);
-        const uintptr_t up_addr = SWIGLU ? reinterpret_cast<uintptr_t>(up + base) : 0u;
-        const uintptr_t out_addr = reinterpret_cast<uintptr_t>(codes + base);
-        if ((in_addr & 15u) == 0u && (up_addr & 15u) == 0u && (out_addr & 3u) == 0u) {
-            float4 v = *reinterpret_cast<const float4*>(&input[base + tid * 4]);
-            if constexpr (SWIGLU) {
-                const float4 u = *reinterpret_cast<const float4*>(&up[base + tid * 4]);
-                v.x = (v.x / (1.0f + expf(-v.x))) * u.x;
-                v.y = (v.y / (1.0f + expf(-v.y))) * u.y;
-                v.z = (v.z / (1.0f + expf(-v.z))) * u.z;
-                v.w = (v.w / (1.0f + expf(-v.w))) * u.w;
-            }
-            float local_max = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-            local_max = warp_max(local_max);
-            const float s = fmaxf(local_max / 448.0f, 1.0e-12f);
-            if (tid == 0) {
-                scales[scale_idx] = s;
-            }
-            const float inv_scale = 1.0f / s;
-            const uint32_t b0 = f32_to_fp8_e4m3(fminf(fmaxf(v.x * inv_scale, -448.0f), 448.0f));
-            const uint32_t b1 = f32_to_fp8_e4m3(fminf(fmaxf(v.y * inv_scale, -448.0f), 448.0f));
-            const uint32_t b2 = f32_to_fp8_e4m3(fminf(fmaxf(v.z * inv_scale, -448.0f), 448.0f));
-            const uint32_t b3 = f32_to_fp8_e4m3(fminf(fmaxf(v.w * inv_scale, -448.0f), 448.0f));
-            *reinterpret_cast<uint32_t*>(&codes[base + tid * 4]) =
-                b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-            return;
-        }
-    }
     __shared__ float warp_maxes[WARP_SIZE];
     __shared__ float shared_scale;
     float local_max = 0.0f;
@@ -2740,54 +2782,6 @@ __device__ __forceinline__ void fp8_blk128_scalar_fallback(
     }
 }
 
-__device__ __forceinline__ void fp8_blk128_select_fused3(
-    float* o0,
-    float* o1,
-    float* o2,
-    const uint8_t* w0,
-    const uint8_t* w1,
-    const uint8_t* w2,
-    const float* ws0,
-    const float* ws1,
-    const float* ws2,
-    int n0,
-    int n1,
-    int n2,
-    int ws0_stride,
-    int ws1_stride,
-    int ws2_stride,
-    int n_global,
-    float*& out_sel,
-    const uint8_t*& w_sel,
-    const float*& ws_sel,
-    int& outputs_sel,
-    int& n_local,
-    int& ws_stride_sel
-) {
-    if (n_global < n0) {
-        out_sel = o0;
-        w_sel = w0;
-        ws_sel = ws0;
-        outputs_sel = n0;
-        n_local = n_global;
-        ws_stride_sel = ws0_stride;
-    } else if (n_global < n0 + n1) {
-        out_sel = o1;
-        w_sel = w1;
-        ws_sel = ws1;
-        outputs_sel = n1;
-        n_local = n_global - n0;
-        ws_stride_sel = ws1_stride;
-    } else {
-        out_sel = o2;
-        w_sel = w2;
-        ws_sel = ws2;
-        outputs_sel = n2;
-        n_local = n_global - n0 - n1;
-        ws_stride_sel = ws2_stride;
-    }
-}
-
 extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128_aligned(
     float* __restrict__ out,
     const uint8_t* __restrict__ codes,
@@ -2839,26 +2833,17 @@ extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128_a
 #endif
 }
 
-extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128_fused3(
-    float* __restrict__ o0,
-    float* __restrict__ o1,
-    float* __restrict__ o2,
+template <int COUNT>
+__device__ __forceinline__ void fp8_blk128_fused_body(
+    float* const (&outs)[COUNT],
     const uint8_t* __restrict__ codes,
     const float* __restrict__ x_scales,
-    const uint8_t* __restrict__ w0,
-    const uint8_t* __restrict__ w1,
-    const uint8_t* __restrict__ w2,
-    const float* __restrict__ ws0,
-    const float* __restrict__ ws1,
-    const float* __restrict__ ws2,
+    const uint8_t* const (&ws)[COUNT],
+    const float* const (&w_scales)[COUNT],
     int rows,
-    int n0,
-    int n1,
-    int n2,
+    const int (&ns)[COUNT],
     int cols,
-    int ws0_stride,
-    int ws1_stride,
-    int ws2_stride,
+    const int (&strides)[COUNT],
     const int* __restrict__ active_rows
 ) {
     int tile_m = 0;
@@ -2872,15 +2857,25 @@ extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128_f
     if (fp8_blk128_tile_inactive(active_rows, rows, m_base)) {
         return;
     }
-    float* out_sel = nullptr;
-    const uint8_t* w_sel = nullptr;
-    const float* ws_sel = nullptr;
-    int outputs_sel = 0;
+    const int n_global = tile_n * 128;
+    float* out_sel = outs[COUNT - 1];
+    const uint8_t* w_sel = ws[COUNT - 1];
+    const float* ws_sel = w_scales[COUNT - 1];
+    int outputs_sel = ns[COUNT - 1];
     int n_local = 0;
-    int ws_stride_sel = 0;
-    fp8_blk128_select_fused3(
-        o0, o1, o2, w0, w1, w2, ws0, ws1, ws2, n0, n1, n2, ws0_stride, ws1_stride, ws2_stride,
-        tile_n * 128, out_sel, w_sel, ws_sel, outputs_sel, n_local, ws_stride_sel);
+    int ws_stride_sel = strides[COUNT - 1];
+    for (int i = 0, acc = 0; i < COUNT; ++i) {
+        if (n_global < acc + ns[i] || i == COUNT - 1) {
+            out_sel = outs[i];
+            w_sel = ws[i];
+            ws_sel = w_scales[i];
+            outputs_sel = ns[i];
+            n_local = n_global - acc;
+            ws_stride_sel = strides[i];
+            break;
+        }
+        acc += ns[i];
+    }
     const int tid = static_cast<int>(threadIdx.x);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     constexpr int BM = 64;
@@ -2905,6 +2900,61 @@ extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128_f
         out_sel, codes, x_scales, w_sel, ws_sel, rows, outputs_sel, cols, 128, ws_stride_sel,
         m_base, n_local, tid);
 #endif
+}
+
+extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128_fused2(
+    float* __restrict__ o0,
+    float* __restrict__ o1,
+    const uint8_t* __restrict__ codes,
+    const float* __restrict__ x_scales,
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const float* __restrict__ ws0,
+    const float* __restrict__ ws1,
+    int rows,
+    int n0,
+    int n1,
+    int cols,
+    int ws0_stride,
+    int ws1_stride,
+    const int* __restrict__ active_rows
+) {
+    float* const outs[2] = {o0, o1};
+    const uint8_t* const ws[2] = {w0, w1};
+    const float* const w_scales[2] = {ws0, ws1};
+    const int ns[2] = {n0, n1};
+    const int strides[2] = {ws0_stride, ws1_stride};
+    fp8_blk128_fused_body<2>(outs, codes, x_scales, ws, w_scales, rows, ns, cols, strides, active_rows);
+}
+
+extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128_fused3(
+    float* __restrict__ o0,
+    float* __restrict__ o1,
+    float* __restrict__ o2,
+    const uint8_t* __restrict__ codes,
+    const float* __restrict__ x_scales,
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w2,
+    const float* __restrict__ ws0,
+    const float* __restrict__ ws1,
+    const float* __restrict__ ws2,
+    int rows,
+    int n0,
+    int n1,
+    int n2,
+    int cols,
+    int ws0_stride,
+    int ws1_stride,
+    int ws2_stride,
+    const int* __restrict__ active_rows
+) {
+    float* const outs[3] = {o0, o1, o2};
+    const uint8_t* const ws[3] = {w0, w1, w2};
+    const float* const w_scales[3] = {ws0, ws1, ws2};
+    const int ns[3] = {n0, n1, n2};
+    const int strides[3] = {ws0_stride, ws1_stride, ws2_stride};
+    fp8_blk128_fused_body<3>(outs, codes, x_scales, ws, w_scales, rows, ns, cols, strides, active_rows);
 }
 
 extern "C" __global__ void proj_nvfp4_w4a32(

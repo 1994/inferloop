@@ -49,6 +49,20 @@ __device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float x) {
     return *reinterpret_cast<const uint8_t*>(&encoded);
 }
 
+__device__ __forceinline__ uint16_t f32x2_to_fp8x2_e4m3(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t packed;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;"
+        : "=h"(packed)
+        : "f"(lo), "f"(hi));
+    return packed;
+#else
+    const uint16_t b0 = f32_to_fp8_e4m3(fminf(fmaxf(lo, -448.0f), 448.0f));
+    const uint16_t b1 = f32_to_fp8_e4m3(fminf(fmaxf(hi, -448.0f), 448.0f));
+    return b0 | static_cast<uint16_t>(b1 << 8);
+#endif
+}
+
 __device__ __forceinline__ uint8_t f32_to_e2m1_nibble(float x) {
     const float a = fabsf(x);
     const uint32_t sign = (__float_as_uint(x) >> 28u) & 0x8u;
@@ -770,15 +784,9 @@ __global__ void core_norm_fp8_block(
                 out_scales[scale_idx] = s;
             }
             const float inv_s = 1.0f / s;
-            const uint32_t b0 = static_cast<uint32_t>(
-                f32_to_fp8_e4m3(fminf(fmaxf(vo.x * inv_s, -448.0f), 448.0f)));
-            const uint32_t b1 = static_cast<uint32_t>(
-                f32_to_fp8_e4m3(fminf(fmaxf(vo.y * inv_s, -448.0f), 448.0f)));
-            const uint32_t b2 = static_cast<uint32_t>(
-                f32_to_fp8_e4m3(fminf(fmaxf(vo.z * inv_s, -448.0f), 448.0f)));
-            const uint32_t b3 = static_cast<uint32_t>(
-                f32_to_fp8_e4m3(fminf(fmaxf(vo.w * inv_s, -448.0f), 448.0f)));
-            codes4[v] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+            const uint32_t lo = f32x2_to_fp8x2_e4m3(vo.x * inv_s, vo.y * inv_s);
+            const uint32_t hi = f32x2_to_fp8x2_e4m3(vo.z * inv_s, vo.w * inv_s);
+            codes4[v] = lo | (hi << 16u);
         }
         return;
     }
