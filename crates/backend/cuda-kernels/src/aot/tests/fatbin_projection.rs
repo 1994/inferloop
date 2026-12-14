@@ -1395,6 +1395,222 @@ fn fatbin_projection_fp8_mma_blk128_compact_parity() {
     run_fp8_mma_blk128_case(&device, proj.as_ref(), (515, 2051, 256, 4), false);
 }
 
+fn upload_compact_fp8_weight(
+    device: &Device,
+    outputs: usize,
+    cols: usize,
+    stride: usize,
+    seed: usize,
+) -> (Allocation<f8e4m3fn>, Allocation<f32>) {
+    let blocks = cols / 128;
+    let row_blocks = outputs.div_ceil(128);
+    let w_codes: Vec<f8e4m3fn> = (0..outputs * cols)
+        .map(|i| f8e4m3fn::from_bits(f32_to_fp8((idx_f32((i * 3 + seed) % 13) - 6.0) * 0.125)))
+        .collect();
+    let mut w_scales = vec![0.0_f32; row_blocks * stride];
+    for rb in 0..row_blocks {
+        for b in 0..blocks {
+            w_scales[rb * stride + b] = idx_f32((rb * blocks + b + seed) % 9).mul_add(0.08, 0.3);
+        }
+    }
+    (
+        device.upload(w_codes).expect("w_codes"),
+        device.upload(w_scales).expect("w_scales"),
+    )
+}
+
+struct Fused3ParityOutputs<'a> {
+    reference: &'a [Allocation<f32>; 3],
+    fused_full: &'a [Allocation<f32>; 3],
+    fused_active: &'a [Allocation<f32>; 3],
+    single_active: &'a Allocation<f32>,
+}
+
+fn assert_fused3_parity(
+    device: &Device,
+    ns: [usize; 3],
+    active_count: usize,
+    outputs: &Fused3ParityOutputs<'_>,
+    sentinel: f32,
+) {
+    let active_single = device
+        .read(outputs.single_active)
+        .expect("read active single");
+    let ref0 = device.read(&outputs.reference[0]).expect("read ref0");
+    assert_close(
+        &active_single[..active_count * ns[0]],
+        &ref0[..active_count * ns[0]],
+        1e-5,
+        "blk128_active_single_prefix",
+    );
+    assert!(
+        active_single[256 * ns[0]..]
+            .iter()
+            .all(|v| (v - sentinel).abs() < 1e-6),
+        "padded M-tiles must stay untouched when active_rows[1] < rows"
+    );
+    for (i, &n) in ns.iter().enumerate() {
+        let full = device.read(&outputs.fused_full[i]).expect("read full");
+        let got = device.read(&outputs.fused_active[i]).expect("read fused");
+        let exp = device.read(&outputs.reference[i]).expect("read ref");
+        assert_close(&full, &exp, 1e-5, "blk128_fused3_full");
+        assert_close(
+            &got[..active_count * n],
+            &exp[..active_count * n],
+            1e-5,
+            "blk128_fused3_prefix",
+        );
+        assert!(
+            got[256 * n..].iter().all(|v| (v - sentinel).abs() < 1e-6),
+            "fused3 padded M-tiles must stay untouched"
+        );
+    }
+}
+
+fn verify_fused3_outputs(
+    device: &Device,
+    proj: &dyn Projection,
+    (rows, cols, ns): (usize, usize, [usize; 3]),
+    (d_x_codes, d_x_scales): (&Allocation<f8e4m3fn>, &Allocation<f32>),
+    weight_refs: &[WeightRef<'_>; 3],
+    active_count: usize,
+) {
+    let sentinel = -99.0_f32;
+    let d_ref = ns.map(|n| device.zeros::<f32>(rows * n).expect("ref"));
+    let d_fused_full = ns.map(|n| device.zeros::<f32>(rows * n).expect("fused_full"));
+    let d_fused = ns.map(|n| device.upload(vec![sentinel; rows * n]).expect("fused"));
+    let d_active_single = device
+        .upload(vec![sentinel; rows * ns[0]])
+        .expect("active_single");
+    let d_meta = device
+        .upload(vec![0i32, i32::try_from(active_count).expect("i32"), 0])
+        .expect("meta");
+    run_graph(device, |rec| {
+        for i in 0..3 {
+            proj.gemm_fp8_mma(
+                rec,
+                &GemmPlan {
+                    main_loop: GemmLoop::Plain,
+                    rows,
+                    outputs: ns[i],
+                    columns: cols,
+                    tile: [64, 128],
+                },
+                d_ref[i].buffer(),
+                (d_x_codes.operand(), d_x_scales.buffer()),
+                weight_refs[i],
+                Some(128),
+            )?;
+        }
+        proj.gemm_fp8_mma_active(
+            rec,
+            &GemmPlan {
+                main_loop: GemmLoop::Plain,
+                rows,
+                outputs: ns[0],
+                columns: cols,
+                tile: [64, 128],
+            },
+            d_active_single.buffer(),
+            (d_x_codes.operand(), d_x_scales.buffer()),
+            weight_refs[0],
+            (Some(128), Some(d_meta.buffer())),
+        )?;
+        let fused_plan = GemmPlan {
+            main_loop: GemmLoop::Plain,
+            rows,
+            outputs: ns.iter().sum(),
+            columns: cols,
+            tile: [64, 128],
+        };
+        proj.gemm_fp8_mma_fused3(
+            rec,
+            &fused_plan,
+            [
+                d_fused_full[0].buffer(),
+                d_fused_full[1].buffer(),
+                d_fused_full[2].buffer(),
+            ],
+            (d_x_codes.operand(), d_x_scales.buffer()),
+            *weight_refs,
+            None,
+        )?;
+        proj.gemm_fp8_mma_fused3(
+            rec,
+            &fused_plan,
+            [
+                d_fused[0].buffer(),
+                d_fused[1].buffer(),
+                d_fused[2].buffer(),
+            ],
+            (d_x_codes.operand(), d_x_scales.buffer()),
+            *weight_refs,
+            Some(d_meta.buffer()),
+        )
+    })
+    .expect("fused3 and active_rows parity");
+
+    assert_fused3_parity(
+        device,
+        ns,
+        active_count,
+        &Fused3ParityOutputs {
+            reference: &d_ref,
+            fused_full: &d_fused_full,
+            fused_active: &d_fused,
+            single_active: &d_active_single,
+        },
+        sentinel,
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_projection_fp8_mma_blk128_fused3_and_active_rows() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let (rows, cols) = (512usize, 512usize);
+    let blocks = cols / 128;
+    let ns = [2048usize, 1024usize, 1024usize];
+    let strides = [6usize, 5usize, 4usize];
+    let x_codes: Vec<f8e4m3fn> = (0..rows * cols)
+        .map(|i| f8e4m3fn::from_bits(f32_to_fp8((idx_f32(i % 13) - 6.0) * 0.125)))
+        .collect();
+    let x_scales: Vec<f32> = (0..rows * blocks)
+        .map(|i| idx_f32(i % 7).mul_add(0.1, 0.4))
+        .collect();
+    let d_x_codes = device.upload(x_codes).expect("x_codes");
+    let d_x_scales = device.upload(x_scales).expect("x_scales");
+    let w0 = upload_compact_fp8_weight(&device, ns[0], cols, strides[0], 1);
+    let w1 = upload_compact_fp8_weight(&device, ns[1], cols, strides[1], 3);
+    let w2 = upload_compact_fp8_weight(&device, ns[2], cols, strides[2], 7);
+    let weight_refs = [
+        WeightRef::Fp8Block128 {
+            weight: w0.0.operand(),
+            scales: w0.1.buffer(),
+            scale_stride: strides[0],
+        },
+        WeightRef::Fp8Block128 {
+            weight: w1.0.operand(),
+            scales: w1.1.buffer(),
+            scale_stride: strides[1],
+        },
+        WeightRef::Fp8Block128 {
+            weight: w2.0.operand(),
+            scales: w2.1.buffer(),
+            scale_stride: strides[2],
+        },
+    ];
+    verify_fused3_outputs(
+        &device,
+        proj.as_ref(),
+        (rows, cols, ns),
+        (&d_x_codes, &d_x_scales),
+        &weight_refs,
+        193,
+    );
+}
+
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_fp8_swiglu_block_quant_parity() {

@@ -9,9 +9,9 @@ use crate::constants::NVFP4_QUANT_SCALES_TILE;
 use crate::constants::{FP8_BLOCK_COLUMNS, FP8_MMA_MIN_ROWS};
 use crate::resident::norm_fp4;
 use infer_cuda_kernels::contract::{
-    Buffer, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8, Fp8QuantKind, Fp8QuantPlan, GemmLoop,
-    GemmPlan, Kernels, NormFp4Buffers, NormFp8BlockBuffers, NormMaximumBuffers, QuantNormPlan,
-    Recording, WeightRef,
+    Buffer, FUSED_THREE_OUTPUTS, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8, Fp8QuantKind,
+    Fp8QuantPlan, GemmLoop, GemmPlan, Kernels, NormFp4Buffers, NormFp8BlockBuffers,
+    NormMaximumBuffers, QuantNormPlan, Recording, WeightRef,
 };
 
 use crate::device::vendor_fp8::{BlockGemm, Gemm};
@@ -28,6 +28,9 @@ use crate::tuning::pool_dense::{self, Binding as PoolDenseBinding, Choice as Poo
 use crate::tuning::projection_budget::ProjectionShape;
 use crate::tuning::resident_gemm::GemmConfig;
 use crate::tuning::resident_gemm::swiglu::{self, Binding as SwigluBinding};
+
+const FP8_FUSED3_TILE_ROWS: usize = 64;
+const FP8_FUSED3_ALIGN_BYTES: u64 = 16;
 
 use super::super::capture;
 use super::super::fp8_quant_reduction;
@@ -781,14 +784,14 @@ impl Workspace {
 
     /// Down projection of a gated MLP: quantize `silu(gate) * up` straight into block-scaled
     /// FP8 codes and scales, then dispatch through cuBLASLt (Hopper/B200) or native FP8 MMA.
-    pub(crate) fn record_swiglu_fp8_input(
+    pub(crate) fn record_swiglu_fp8_input_active(
         &mut self,
         (contract, scope): (&Kernels, &Recording<'_>),
         weight: &ProjectionWeight,
-        gate: Buffer<'_, f32>,
-        up: Buffer<'_, f32>,
+        (gate, up): (Buffer<'_, f32>, Buffer<'_, f32>),
         output: RowMajor<'_, f32>,
         columns: usize,
+        active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<()> {
         let ProjectionWeight::Fp8Block(w, block_scale, compact_scale) = weight else {
             return Err(capture_error("FP8 block workspace weight"));
@@ -834,18 +837,139 @@ impl Workspace {
             (q, qs),
             output,
             (rows, columns),
-            use_block_lt,
+            (use_block_lt, active_rows),
         )
     }
 
-    pub(super) fn record_fp8_input(
+    pub(crate) fn fp8_block_fused3_ready(
+        &self,
+        weight: &ProjectionWeight,
+        output: RowMajor<'_, f32>,
+        columns: usize,
+    ) -> bool {
+        let ProjectionWeight::Fp8Block(w, _, Some(_)) = weight else {
+            return false;
+        };
+        let rows = output.rows;
+        let outputs = output.columns;
+        rows >= FP8_MMA_MIN_ROWS
+            && rows.is_multiple_of(FP8_FUSED3_TILE_ROWS)
+            && columns >= FP8_BLOCK_COLUMNS
+            && columns.is_multiple_of(FP8_BLOCK_COLUMNS)
+            && outputs > 0
+            && outputs.is_multiple_of(FP8_BLOCK_COLUMNS)
+            && buffer(w).is_ok_and(|buf| buf.address().is_multiple_of(FP8_FUSED3_ALIGN_BYTES))
+            && output
+                .buffer
+                .address()
+                .is_multiple_of(FP8_FUSED3_ALIGN_BYTES)
+            && !self.uses_vendor_fp8_block(weight, output, columns)
+            && self
+                .fp8
+                .contains_key(&(rows, columns, columns / FP8_BLOCK_COLUMNS))
+    }
+
+    pub(crate) fn record_fp8_block_fused3(
+        &mut self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        weights: [&ProjectionWeight; FUSED_THREE_OUTPUTS],
+        input: Buffer<'_, f32>,
+        outputs: [RowMajor<'_, f32>; FUSED_THREE_OUTPUTS],
+        columns: usize,
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        let rows = outputs[0].rows;
+        let groups = columns / FP8_BLOCK_COLUMNS;
+        let (q, qs) = self
+            .fp8
+            .get(&(rows, columns, groups))
+            .ok_or_else(|| capture_error("FP8 fused3 quantization workspace missing"))?;
+        let (q, qs) = (q.operand(), qs.operand());
+        let block_ready = self.norm_fp8_block.take().is_some_and(|pending| {
+            pending.matches(
+                Some(input.address()),
+                rows,
+                columns,
+                q.address(),
+                qs.address(),
+                false,
+            )
+        });
+        let key = quant_key(
+            true,
+            input,
+            outputs[0],
+            rows,
+            columns,
+            QuantKind::Fp8Block,
+            (q, qs),
+            false,
+        );
+        let (reuse, ticket) = self.quant_reuse.prepare(key);
+        let result = (|| -> Result<()> {
+            if !(reuse || block_ready) {
+                contract
+                    .projection
+                    .quantize_fp8(
+                        scope,
+                        &Fp8QuantPlan {
+                            kind: Fp8QuantKind::Block {
+                                block: FP8_BLOCK_COLUMNS,
+                            },
+                            rows,
+                            columns,
+                        },
+                        q,
+                        qs,
+                        input,
+                    )
+                    .map_err(capture_error)?;
+            }
+            let mut weight_refs = Vec::with_capacity(FUSED_THREE_OUTPUTS);
+            let mut total_outputs = 0usize;
+            for &weight in &weights {
+                let ProjectionWeight::Fp8Block(w, _, Some(compact)) = weight else {
+                    return Err(capture_error("FP8 fused3 compact scale weight"));
+                };
+                weight_refs.push(WeightRef::Fp8Block128 {
+                    weight: buffer(w)?,
+                    scales: buffer(compact)?,
+                    scale_stride: compact.columns(),
+                });
+            }
+            for out in &outputs {
+                total_outputs += out.columns;
+            }
+            contract
+                .projection
+                .gemm_fp8_mma_fused3(
+                    scope,
+                    &GemmPlan {
+                        main_loop: GemmLoop::Plain,
+                        rows,
+                        outputs: total_outputs,
+                        columns,
+                        tile: native_tile(rows),
+                    },
+                    [outputs[0].buffer, outputs[1].buffer, outputs[2].buffer],
+                    (q, qs),
+                    [weight_refs[0], weight_refs[1], weight_refs[2]],
+                    active_rows,
+                )
+                .map_err(capture_error)
+        })();
+        self.quant_reuse.finish(ticket, result.is_ok());
+        result
+    }
+
+    pub(super) fn record_fp8_input_active(
         &mut self,
         (contract, scope): (&Kernels, &Recording<'_>),
         weight: &ProjectionWeight,
         input: Buffer<'_, f32>,
         output: RowMajor<'_, f32>,
         columns: usize,
-        certified: bool,
+        (certified, active_rows): (bool, Option<Buffer<'_, i32>>),
     ) -> Result<()> {
         use super::super::capture::error;
         if !matches!(
@@ -906,7 +1030,7 @@ impl Workspace {
                 (q, qs),
                 output,
                 (rows, columns),
-                (use_block_lt, reuse || block_ready),
+                (use_block_lt, reuse || block_ready, active_rows),
             ),
             ProjectionWeight::Fp8(w, channel_scale) => self.record_fp8_channel_dispatch(
                 (contract, scope),
@@ -1017,7 +1141,7 @@ fn record_fp8_block_dispatch(
     (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
     output: RowMajor<'_, f32>,
     (rows, columns): (usize, usize),
-    (use_block_lt, reuse): (bool, bool),
+    (use_block_lt, reuse, active_rows): (bool, bool, Option<Buffer<'_, i32>>),
 ) -> Result<()> {
     let use_vendor = use_block_lt && weights.2.is_some();
     if !reuse {
@@ -1052,7 +1176,7 @@ fn record_fp8_block_dispatch(
         (q, qs),
         output,
         (rows, columns),
-        use_vendor,
+        (use_vendor, active_rows),
     )
 }
 
@@ -1064,7 +1188,7 @@ fn record_fp8_block_gemm(
     (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
     output: RowMajor<'_, f32>,
     (rows, columns): (usize, usize),
-    use_block_lt: bool,
+    (use_block_lt, active_rows): (bool, Option<Buffer<'_, i32>>),
 ) -> Result<()> {
     if use_block_lt && let Some(compact) = compact_scale {
         let gemm = BlockGemm {
@@ -1115,13 +1239,13 @@ fn record_fp8_block_gemm(
             )
             .map_err(capture_error);
     }
-    let mma = contract.projection.gemm_fp8_mma(
+    let mma = contract.projection.gemm_fp8_mma_active(
         recording,
         &plan,
         output.buffer,
         (q, qs),
         mma_weight,
-        Some(FP8_BLOCK_COLUMNS),
+        (Some(FP8_BLOCK_COLUMNS), active_rows),
     );
     match mma {
         Err(error) if error.code == infer_core::ErrorCode::Unsupported => contract

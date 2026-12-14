@@ -13,9 +13,10 @@ use crate::contract::grouped_int::{
 };
 use crate::contract::plan::{
     BinaryOp, DeltaKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, ExpertPlan,
-    Fp4QuantPlan, Fp4ScalePlan, Fp8QuantPlan, FusionNormPlan, GemmPlan, GreedyPlan, LastRowsPlan,
-    LinearRowsPlan, MediaFeatureRowsPlan, NormPlan, PoolGemvPlan, PromptPlan, QuantNormPlan,
-    RopePlan, RoutePlan, RowNormPlan, RowsPlan, SplitGemmPlan, SplitPlan, THREE_ROWS, UnaryOp,
+    FUSED_THREE_OUTPUTS, Fp4QuantPlan, Fp4ScalePlan, Fp8QuantPlan, FusionNormPlan, GemmPlan,
+    GreedyPlan, LastRowsPlan, LinearRowsPlan, MediaFeatureRowsPlan, NormPlan, PoolGemvPlan,
+    PromptPlan, QuantNormPlan, RopePlan, RoutePlan, RowNormPlan, RowsPlan, SplitGemmPlan,
+    SplitPlan, THREE_ROWS, UnaryOp,
 };
 use crate::contract::plan::{
     ConvKernel, DeltaStepPlan, PoolConvPlan, PoolDeltaPlan, RecurrentShape,
@@ -484,6 +485,43 @@ pub trait Projection: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, out, codes, weight, block);
         Err(unsupported("Projection::gemm_fp8_mma"))
+    }
+
+    /// Variant of [`Self::gemm_fp8_mma`] that skips M-tiles at or past GPU-resident
+    /// `active_rows[1]` when supported.
+    ///
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, the weight is not FP8, or the backend has no
+    /// MMA prompt kernel.
+    fn gemm_fp8_mma_active(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        out: Buffer<'_, f32>,
+        codes: (Buffer<'_, Fp8>, Buffer<'_, f32>),
+        weight: WeightRef<'_>,
+        (block, active_rows): (Option<usize>, Option<Buffer<'_, i32>>),
+    ) -> Result<()> {
+        let _ = active_rows;
+        self.gemm_fp8_mma(recording, plan, out, codes, weight, block)
+    }
+
+    /// Three aligned block-128 FP8 MMA projections sharing `(codes, scales)` in one launch.
+    ///
+    /// # Errors
+    /// Fails when any buffer disagrees with the plan, a weight is not `Fp8Block128`, or the
+    /// backend does not implement fused-3 FP8 MMA dispatch.
+    fn gemm_fp8_mma_fused3(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        outputs: [Buffer<'_, f32>; FUSED_THREE_OUTPUTS],
+        codes: (Buffer<'_, Fp8>, Buffer<'_, f32>),
+        weights: [WeightRef<'_>; FUSED_THREE_OUTPUTS],
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        let _ = (recording, plan, outputs, codes, weights, active_rows);
+        Err(unsupported("Projection::gemm_fp8_mma_fused3"))
     }
 
     /// Tensor-core prompt GEMM over prepared FP4 codes. Same operands as

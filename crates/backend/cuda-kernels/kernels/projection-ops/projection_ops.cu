@@ -2137,7 +2137,8 @@ __device__ __forceinline__ void fp8_mma_interior_blk128_loop(
     int warp_n,
     int lane
 ) {
-    static_assert(STAGES == 3, "interior unroll-by-2 requires 3 pipeline stages");
+    static_assert(STAGES >= 3, "interior unroll-by-2 requires at least 3 pipeline stages");
+    constexpr int PRELOAD = STAGES - 1;
     constexpr int BK = 64;
     constexpr int WM = BM / WARPS_M;
     constexpr int WN = BN / WARPS_N;
@@ -2164,18 +2165,24 @@ __device__ __forceinline__ void fp8_mma_interior_blk128_loop(
     const int tid4 = lane & 3;
     const size_t w_scale_base = static_cast<size_t>(n_base >> 7) * w_scale_stride;
 
-    load_fp8_tile_async_interior<BM, THREADS>(smem_a[0], codes, tid, m_base, 0, cols);
-    load_fp8_tile_async_interior<BN, THREADS>(smem_b[0], w, tid, n_base, 0, cols);
-    cp_async_commit();
-    load_fp8_tile_async_interior<BM, THREADS>(smem_a[1], codes, tid, m_base, BK, cols);
-    load_fp8_tile_async_interior<BN, THREADS>(smem_b[1], w, tid, n_base, BK, cols);
-    cp_async_commit();
+#pragma unroll
+    for (int s = 0; s < PRELOAD; ++s) {
+        if (s < total_k_tiles) {
+            load_fp8_tile_async_interior<BM, THREADS>(smem_a[s], codes, tid, m_base, s * BK, cols);
+            load_fp8_tile_async_interior<BN, THREADS>(smem_b[s], w, tid, n_base, s * BK, cols);
+            cp_async_commit();
+        }
+    }
 
     int bidx = 0;
     for (int kt = 0; kt < total_k_tiles; kt += 2) {
-        cp_async_wait<1>();
+        const int fetch2 = kt + PRELOAD;
+        if (fetch2 <= total_k_tiles && total_k_tiles >= PRELOAD) {
+            cp_async_wait<PRELOAD - 1>();
+        } else {
+            cp_async_wait<0>();
+        }
         __syncthreads();
-        const int fetch2 = kt + 2;
         if (fetch2 < total_k_tiles) {
             const int nxt_k = fetch2 * BK;
             const int stg2 = fetch2 % STAGES;
@@ -2186,13 +2193,13 @@ __device__ __forceinline__ void fp8_mma_interior_blk128_loop(
         compute_fp8_mma_tile<BM, BN, WM, WN, MTILES, NTILES>(
             smem_a[kt % STAGES], smem_b[kt % STAGES], warp_m, warp_n, lane, acc);
 
-        if (fetch2 < total_k_tiles) {
-            cp_async_wait<1>();
+        const int fetch3 = kt + PRELOAD + 1;
+        if (fetch3 <= total_k_tiles && total_k_tiles >= PRELOAD) {
+            cp_async_wait<PRELOAD - 1>();
         } else {
             cp_async_wait<0>();
         }
         __syncthreads();
-        const int fetch3 = kt + 3;
         if (fetch3 < total_k_tiles) {
             const int nxt_k = fetch3 * BK;
             const int stg3 = fetch3 % STAGES;
@@ -2684,49 +2691,33 @@ extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128(
         out, codes, x_scales, w, w_scales, rows, outputs, cols, block, w_scale_stride);
 }
 
-extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128_aligned(
-    float* __restrict__ out,
-    const uint8_t* __restrict__ codes,
-    const float* __restrict__ x_scales,
-    const uint8_t* __restrict__ w,
-    const float* __restrict__ w_scales,
+__device__ __forceinline__ bool fp8_blk128_tile_inactive(
+    const int* active_rows,
+    int rows,
+    int m_base
+) {
+    if (active_rows == nullptr) {
+        return false;
+    }
+    const int active = max(0, min(rows, active_rows[1]));
+    return m_base >= active;
+}
+
+__device__ __forceinline__ void fp8_blk128_scalar_fallback(
+    float* out,
+    const uint8_t* codes,
+    const float* x_scales,
+    const uint8_t* w,
+    const float* w_scales,
     int rows,
     int outputs,
     int cols,
     int block,
-    int w_scale_stride
+    int w_scale_stride,
+    int m_base,
+    int n_base,
+    int tid
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    static_cast<void>(rows);
-    static_cast<void>(block);
-    constexpr int BM = 64;
-    constexpr int BN = 128;
-    constexpr int WARPS_M = 2;
-    constexpr int WARPS_N = 4;
-    constexpr int THREADS = 256;
-    constexpr int STAGES = 3;
-    constexpr int BK = 64;
-    __shared__ alignas(16) uint8_t smem_a[STAGES][BM * BK];
-    __shared__ alignas(16) uint8_t smem_b[STAGES][BN * BK];
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp_id = tid >> 5;
-    const int warp_m = warp_id / WARPS_N;
-    const int warp_n = warp_id % WARPS_N;
-    const int lane = tid & 31;
-    int tile_m = 0;
-    int tile_n = 0;
-    fp8_mma_swizzle_tiles<16>(tile_m, tile_n);
-    fp8_mma_interior_blk128_loop<BM, BN, WARPS_M, WARPS_N, THREADS, STAGES>(
-        smem_a, smem_b, out, codes, x_scales, w, w_scales, outputs, cols, w_scale_stride,
-        tile_m * BM, tile_n * BN, tid, warp_m, warp_n, lane);
-#else
-    const int tid = static_cast<int>(threadIdx.x);
-    int tile_m = 0;
-    int tile_n = 0;
-    fp8_mma_swizzle_tiles(tile_m, tile_n);
-    const int m_base = tile_m * 64;
-    const int n_base = tile_n * 128;
     const int blocks = block > 0 ? cols / block : 1;
     for (int idx = tid; idx < 64 * 128; idx += 256) {
         const int m = m_base + (idx / 128);
@@ -2747,6 +2738,172 @@ extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128_a
             out[static_cast<size_t>(m) * outputs + n] = total;
         }
     }
+}
+
+__device__ __forceinline__ void fp8_blk128_select_fused3(
+    float* o0,
+    float* o1,
+    float* o2,
+    const uint8_t* w0,
+    const uint8_t* w1,
+    const uint8_t* w2,
+    const float* ws0,
+    const float* ws1,
+    const float* ws2,
+    int n0,
+    int n1,
+    int n2,
+    int ws0_stride,
+    int ws1_stride,
+    int ws2_stride,
+    int n_global,
+    float*& out_sel,
+    const uint8_t*& w_sel,
+    const float*& ws_sel,
+    int& outputs_sel,
+    int& n_local,
+    int& ws_stride_sel
+) {
+    if (n_global < n0) {
+        out_sel = o0;
+        w_sel = w0;
+        ws_sel = ws0;
+        outputs_sel = n0;
+        n_local = n_global;
+        ws_stride_sel = ws0_stride;
+    } else if (n_global < n0 + n1) {
+        out_sel = o1;
+        w_sel = w1;
+        ws_sel = ws1;
+        outputs_sel = n1;
+        n_local = n_global - n0;
+        ws_stride_sel = ws1_stride;
+    } else {
+        out_sel = o2;
+        w_sel = w2;
+        ws_sel = ws2;
+        outputs_sel = n2;
+        n_local = n_global - n0 - n1;
+        ws_stride_sel = ws2_stride;
+    }
+}
+
+extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128_aligned(
+    float* __restrict__ out,
+    const uint8_t* __restrict__ codes,
+    const float* __restrict__ x_scales,
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ w_scales,
+    int rows,
+    int outputs,
+    int cols,
+    int block,
+    int w_scale_stride,
+    const int* __restrict__ active_rows
+) {
+    int tile_m = 0;
+    int tile_n = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    fp8_mma_swizzle_tiles<16>(tile_m, tile_n);
+#else
+    fp8_mma_swizzle_tiles(tile_m, tile_n);
+#endif
+    const int m_base = tile_m * 64;
+    if (fp8_blk128_tile_inactive(active_rows, rows, m_base)) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    static_cast<void>(block);
+    constexpr int BM = 64;
+    constexpr int BN = 128;
+    constexpr int WARPS_M = 2;
+    constexpr int WARPS_N = 4;
+    constexpr int THREADS = 256;
+    constexpr int STAGES = 4;
+    constexpr int BK = 64;
+    __shared__ alignas(16) uint8_t smem_a[STAGES][BM * BK];
+    __shared__ alignas(16) uint8_t smem_b[STAGES][BN * BK];
+
+    const int warp_id = tid >> 5;
+    const int warp_m = warp_id / WARPS_N;
+    const int warp_n = warp_id % WARPS_N;
+    const int lane = tid & 31;
+    fp8_mma_interior_blk128_loop<BM, BN, WARPS_M, WARPS_N, THREADS, STAGES>(
+        smem_a, smem_b, out, codes, x_scales, w, w_scales, outputs, cols, w_scale_stride,
+        m_base, tile_n * BN, tid, warp_m, warp_n, lane);
+#else
+    fp8_blk128_scalar_fallback(
+        out, codes, x_scales, w, w_scales, rows, outputs, cols, block, w_scale_stride,
+        m_base, tile_n * 128, tid);
+#endif
+}
+
+extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128_fused3(
+    float* __restrict__ o0,
+    float* __restrict__ o1,
+    float* __restrict__ o2,
+    const uint8_t* __restrict__ codes,
+    const float* __restrict__ x_scales,
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w2,
+    const float* __restrict__ ws0,
+    const float* __restrict__ ws1,
+    const float* __restrict__ ws2,
+    int rows,
+    int n0,
+    int n1,
+    int n2,
+    int cols,
+    int ws0_stride,
+    int ws1_stride,
+    int ws2_stride,
+    const int* __restrict__ active_rows
+) {
+    int tile_m = 0;
+    int tile_n = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    fp8_mma_swizzle_tiles<16>(tile_m, tile_n);
+#else
+    fp8_mma_swizzle_tiles(tile_m, tile_n);
+#endif
+    const int m_base = tile_m * 64;
+    if (fp8_blk128_tile_inactive(active_rows, rows, m_base)) {
+        return;
+    }
+    float* out_sel = nullptr;
+    const uint8_t* w_sel = nullptr;
+    const float* ws_sel = nullptr;
+    int outputs_sel = 0;
+    int n_local = 0;
+    int ws_stride_sel = 0;
+    fp8_blk128_select_fused3(
+        o0, o1, o2, w0, w1, w2, ws0, ws1, ws2, n0, n1, n2, ws0_stride, ws1_stride, ws2_stride,
+        tile_n * 128, out_sel, w_sel, ws_sel, outputs_sel, n_local, ws_stride_sel);
+    const int tid = static_cast<int>(threadIdx.x);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    constexpr int BM = 64;
+    constexpr int BN = 128;
+    constexpr int WARPS_M = 2;
+    constexpr int WARPS_N = 4;
+    constexpr int THREADS = 256;
+    constexpr int STAGES = 4;
+    constexpr int BK = 64;
+    __shared__ alignas(16) uint8_t smem_a[STAGES][BM * BK];
+    __shared__ alignas(16) uint8_t smem_b[STAGES][BN * BK];
+
+    const int warp_id = tid >> 5;
+    const int warp_m = warp_id / WARPS_N;
+    const int warp_n = warp_id % WARPS_N;
+    const int lane = tid & 31;
+    fp8_mma_interior_blk128_loop<BM, BN, WARPS_M, WARPS_N, THREADS, STAGES>(
+        smem_a, smem_b, out_sel, codes, x_scales, w_sel, ws_sel, outputs_sel, cols,
+        ws_stride_sel, m_base, n_local, tid, warp_m, warp_n, lane);
+#else
+    fp8_blk128_scalar_fallback(
+        out_sel, codes, x_scales, w_sel, ws_sel, rows, outputs_sel, cols, 128, ws_stride_sel,
+        m_base, n_local, tid);
 #endif
 }
 

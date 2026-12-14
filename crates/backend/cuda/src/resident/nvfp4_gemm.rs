@@ -35,6 +35,7 @@ pub(super) fn record(
         quantized,
         (input, output, columns),
         false,
+        None,
     )
 }
 
@@ -55,6 +56,27 @@ pub(super) fn record_certified(
         quantized,
         (input, output, columns),
         true,
+        None,
+    )
+}
+
+/// [`record_certified`] that skips padded M-tiles past GPU-resident `active_rows[1]` when supported.
+pub(super) fn record_certified_active(
+    target: (&Kernels, &Recording<'_>),
+    workspace: &mut Workspace,
+    weight: &MlpProjectionWeight,
+    quantized: Quantized,
+    (input, output, columns): (Buffer<'_, f32>, RowMajor<'_, f32>, usize),
+    active_rows: Option<Buffer<'_, i32>>,
+) -> Result<()> {
+    record_input(
+        target,
+        workspace,
+        weight,
+        quantized,
+        (input, output, columns),
+        true,
+        active_rows,
     )
 }
 
@@ -65,14 +87,20 @@ fn record_input(
     quantized: Quantized,
     (input, output, columns): (Buffer<'_, f32>, RowMajor<'_, f32>, usize),
     certified: bool,
+    active_rows: Option<Buffer<'_, i32>>,
 ) -> Result<()> {
     match quantized {
         Quantized::Fp4(scale) => {
             workspace.record_input(target, weight, scale, input, output, columns, certified)
         }
-        Quantized::Fp8Token => {
-            workspace.record_fp8_input(target, weight, input, output, columns, certified)
-        }
+        Quantized::Fp8Token => workspace.record_fp8_input_active(
+            target,
+            weight,
+            input,
+            output,
+            columns,
+            (certified, active_rows),
+        ),
     }
 }
 

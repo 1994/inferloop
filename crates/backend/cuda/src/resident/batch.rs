@@ -1491,9 +1491,9 @@ impl BatchBuilder<'_> {
         self.clear_narrow_cache();
         let result = self.device.tile().capture(|scope| {
             let mut boundaries = profile.map(|profile| profile.graph(last));
-            let mut fused_second = None;
+            let mut skip_through = None;
             for (index, node) in self.graph.nodes.iter().enumerate() {
-                if fused_second == Some(index) || mlp.absorbs(index) {
+                if skip_through.is_some_and(|until| index <= until) || mlp.absorbs(index) {
                     continue;
                 }
                 let logits = node.outputs.iter().any(|id| Some(*id) == self.graph.logits);
@@ -1509,7 +1509,7 @@ impl BatchBuilder<'_> {
                 if !self.capture32_specialized_node(
                     scope,
                     (index, node, logits, skip, last),
-                    (&dense, &mlp, &mut fused_second),
+                    (&dense, &mlp, &mut skip_through),
                     (arena, prefill_info, prompt_row),
                     boundaries.as_deref_mut(),
                     #[cfg(test)]
@@ -1591,12 +1591,31 @@ impl BatchBuilder<'_> {
             self.record_prompt_row(scope, node, arena, row, prefill_info)?;
             return Ok(true);
         }
+        if let Some(until) = mlp.record_multi_linear(
+            scope,
+            (index, &self.graph.nodes),
+            arena,
+            self.weights,
+            self.nvfp4,
+            self.burst
+                .is_none()
+                .then(|| buffer(prefill_info))
+                .transpose()?,
+        )? {
+            self.clear_narrow_cache();
+            *fused_second = Some(until);
+            return Ok(true);
+        }
         if mlp.record(
             scope,
             (index, &self.graph.nodes),
             arena,
             self.weights,
             self.nvfp4,
+            self.burst
+                .is_none()
+                .then(|| buffer(prefill_info))
+                .transpose()?,
         )? {
             self.clear_narrow_cache();
             return Ok(true);
@@ -1750,7 +1769,7 @@ impl BatchBuilder<'_> {
         if self.record_prompt_dynamic(scope, node, arena, prefill_info, prefill_rotary)? {
             return Ok(());
         }
-        self.record_prompt_dispatch(scope, node, arena, metadata, partials)
+        self.record_prompt_dispatch(scope, node, arena, (metadata, prefill_info), partials)
     }
 
     /// Record the width-32 dispatch for a node whose special prefill cases did not apply.
@@ -1759,13 +1778,13 @@ impl BatchBuilder<'_> {
         scope: &Recording<'_>,
         node: &TensorNode,
         arena: &mut ActivationArena,
-        metadata: &[Allocation<i32>],
+        (metadata, prefill_info): (&[Allocation<i32>], &Allocation<i32>),
         partials: &Partials,
     ) -> Result<()> {
         let mut no_fusion = None;
         match dispatch32(node, self.weights) {
             Dispatch32::Linear => {
-                prefill_projection::record(
+                prefill_projection::record_active(
                     scope,
                     node,
                     arena,
@@ -1773,6 +1792,10 @@ impl BatchBuilder<'_> {
                     partials,
                     self.nvfp4,
                     self.delegated.as_deref_mut(),
+                    self.burst
+                        .is_none()
+                        .then(|| buffer(prefill_info))
+                        .transpose()?,
                 )?;
             }
             Dispatch32::Batched => {
