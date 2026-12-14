@@ -39,7 +39,7 @@
     "cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 629,
+      "src_near": 630,
       "tests": 0
     },
     "cuda-cutile": {
@@ -51,7 +51,7 @@
     "cuda-kernels": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 64,
+      "src_near": 66,
       "tests": 0
     },
     "diagnose": {
@@ -245,7 +245,7 @@
   "ignored_categories": {
     "attention-gate": 1,
     "cuda-bench": 26,
-    "cuda-device": 227,
+    "cuda-device": 229,
     "cuda-model": 82,
     "cuda-nvjpeg": 3,
     "linux-numa": 2,
@@ -270,11 +270,11 @@
     }
   ],
   "totals": {
-    "all": 1921,
+    "all": 1924,
     "benches": 0,
-    "src": 1424,
+    "src": 1427,
     "src_inline": 0,
-    "src_near": 1424,
+    "src_near": 1427,
     "tests": 497
   }
 }

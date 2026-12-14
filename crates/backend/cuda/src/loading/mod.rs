@@ -503,6 +503,17 @@ impl LoadedModel {
     /// Effective graph widths and speculation depth after automatic resolution.
     #[must_use]
     pub fn execution_profile(&self) -> infer_ir::ExecutionProfileInspection {
+        let has_compact_fp8_block = self
+            .weights
+            .projections
+            .values()
+            .chain(
+                self.draft
+                    .iter()
+                    .flat_map(|draft| draft.weights.projections.values()),
+            )
+            .any(|w| matches!(w, ProjectionWeight::Fp8Block(_, _, Some(_))));
+        let block_fp8_lt = has_compact_fp8_block && vendor_fp8::probe_block_fp8(&self.device);
         let mut kernel_dispatches = dispatch_audit::summarize(
             "target",
             &self.profile.architecture,
@@ -510,6 +521,7 @@ impl LoadedModel {
             &self.weights,
             cublaslt::available(),
             vendor_fp8::available(),
+            block_fp8_lt,
         );
         if let Some(draft) = &self.draft {
             kernel_dispatches.extend(dispatch_audit::summarize(
@@ -519,6 +531,7 @@ impl LoadedModel {
                 &draft.weights,
                 cublaslt::available(),
                 vendor_fp8::available(),
+                block_fp8_lt,
             ));
         }
         infer_ir::ExecutionProfileInspection {

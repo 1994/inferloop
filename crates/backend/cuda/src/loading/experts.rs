@@ -467,6 +467,7 @@ fn fp8(
         Ok(ExpertStorage::Projection(ProjectionWeight::Fp8Block(
             data,
             uploaded_scales,
+            None,
         )))
     }
 }

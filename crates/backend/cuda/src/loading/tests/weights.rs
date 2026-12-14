@@ -1,4 +1,4 @@
-use super::super::weights::e4m3_code;
+use super::super::weights::{e4m3_code, pack_fp8_block_scales};
 use std::cmp::Ordering;
 
 /// Independent reference: the nearest finite E4M3 magnitude by search over the code table, ties
@@ -103,4 +103,21 @@ fn a_strided_sweep_of_every_float_matches_the_reference() {
     for bits in (0..=u32::MAX).step_by(STRIDE) {
         check(f32::from_bits(bits));
     }
+}
+
+#[test]
+fn compact_fp8_block_scales_pad_k_blocks_and_expand_rows() {
+    // N = 192 (2 row blocks of 128), K = 256 (2 K-blocks of 128 -> L4 = 4 with zero tail).
+    let scaling = [1.5_f32, 2.25_f32, 3.5_f32, 4.75_f32];
+    let packed = pack_fp8_block_scales(&scaling, 192, 256, 128, 128).expect("valid 128x128 scales");
+    assert_eq!(packed.shape, [192, 2]);
+    assert_eq!(packed.expanded.len(), 192 * 2);
+    assert_eq!(&packed.expanded[0..2], &[1.5, 2.25]);
+    assert_eq!(&packed.expanded[127 * 2..128 * 2], &[1.5, 2.25]);
+    assert_eq!(&packed.expanded[128 * 2..129 * 2], &[3.5, 4.75]);
+    assert_eq!(&packed.expanded[191 * 2..192 * 2], &[3.5, 4.75]);
+
+    let (compact_vals, compact_shape) = packed.compact.expect("compact 128x128 scales");
+    assert_eq!(compact_shape, [2, 4]);
+    assert_eq!(compact_vals, vec![1.5, 2.25, 0.0, 0.0, 3.5, 4.75, 0.0, 0.0]);
 }

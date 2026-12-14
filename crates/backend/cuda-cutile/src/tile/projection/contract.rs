@@ -200,9 +200,9 @@ impl TileProjection {
                 )?,
                 inverse_global,
             ),
-            WeightRef::GroupedInt(_) => {
+            WeightRef::GroupedInt(_) | WeightRef::Fp8Block128 { .. } => {
                 return Err(Error::unsupported(
-                    "grouped-int weight in a dense projection",
+                    "grouped-int or compact block-128 weight in a cuTile dense projection",
                 ));
             }
         })
@@ -1337,6 +1337,11 @@ impl Projection for TileProjection {
         let input = self.matrix(recording, input, "FP8 input", (rows, columns))?;
         let scale_columns = match kind {
             Fp8QuantKind::Block { block } => columns / block,
+            Fp8QuantKind::BlockTransposed { .. } => {
+                return Err(Error::unsupported(
+                    "transposed FP8 block quantization is only supported on AOT fatbin",
+                ));
+            }
             _ => 1,
         };
         let mut scales = self.matrix(recording, scales, "FP8 scales", (rows, scale_columns))?;
@@ -1362,6 +1367,11 @@ impl Projection for TileProjection {
                     .generics(vec![columns.to_string(), block.to_string()]),
                 )
                 .map(drop),
+            Fp8QuantKind::BlockTransposed { .. } => {
+                return Err(Error::unsupported(
+                    "transposed FP8 block quantization is only supported on AOT fatbin",
+                ));
+            }
             Fp8QuantKind::Parallel {
                 conversion_columns,
                 maximum_ready,

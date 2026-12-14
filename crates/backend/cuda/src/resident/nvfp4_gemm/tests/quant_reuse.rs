@@ -118,6 +118,7 @@ fn key() -> QuantKey {
         kind: QuantKind::Fp8Token,
         codes_pointer: 8192,
         scales_pointer: 12288,
+        scales_transposed: false,
     }
 }
 fn prime(reuse: &mut CaptureQuantReuse, plan: &QuantPairPlan) {
@@ -159,7 +160,7 @@ fn each_capture_and_replay_retains_its_first_quantizer() -> Result<()> {
 #[test]
 fn every_operand_and_buffer_field_must_match() -> Result<()> {
     let plan = plan(&graph()?, [Some(QuantKind::Fp8Token); 2]);
-    for field in 0..8 {
+    for field in 0..9 {
         let mut reuse = CaptureQuantReuse::default();
         reuse.set_enabled(true);
         reuse.begin();
@@ -173,7 +174,8 @@ fn every_operand_and_buffer_field_must_match() -> Result<()> {
             4 => changed.strides[0] += 1,
             5 => changed.kind = QuantKind::Fp4(1.0_f32.to_bits()),
             6 => changed.codes_pointer += 1,
-            _ => changed.scales_pointer += 1,
+            7 => changed.scales_pointer += 1,
+            _ => changed.scales_transposed = !changed.scales_transposed,
         }
         reuse.enter(1, plan.role(1));
         assert!(!reuse.prepare(Some(changed)).0);

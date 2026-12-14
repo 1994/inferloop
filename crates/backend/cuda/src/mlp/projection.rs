@@ -1,5 +1,6 @@
 //! Storage strategy shared by graph capture and model-specific binding adapters.
 use crate::constants::FP8_BLOCK_COLUMNS;
+use crate::constants::FP8_BLOCK_SCALE_K_ALIGN;
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::device::CudaDevice;
 use crate::device::device_error;
@@ -136,9 +137,10 @@ pub enum ProjectionWeight {
     Dense(Matrix<bf16>),
     /// One scale per output channel.
     Fp8(Matrix<f8e4m3fn>, Allocation<f32>),
-    /// Block-scaled FP8: the scales hold one entry per output channel per 128-column input
-    /// block, already expanded along rows so the GEMM can index them like per-channel ones.
-    Fp8Block(Matrix<f8e4m3fn>, Matrix<f32>),
+    /// Block-scaled FP8: the second matrix holds `[N, K/128]` expanded scales for decode/expert/
+    /// draft; the optional third matrix holds compact K-major `[ceil(N/128), round_up(K/128, 4)]`
+    /// scales (zero-padded along `K/128` to a multiple of 4) when `block == [128, 128]`.
+    Fp8Block(Matrix<f8e4m3fn>, Matrix<f32>, Option<Matrix<f32>>),
     /// Packed code pairs, one E4M3 scale per 16-column group, and the global scale.
     Fp4(Matrix<f4e2m1fnx2>, Matrix<f8e4m3fn>, f32),
     /// Grouped-int codes with per-group factors, and biases when the format has them.
@@ -212,7 +214,7 @@ impl ProjectionWeight {
                 scales: buffer(scales)?,
                 quantized_inputs,
             }),
-            Self::Fp8Block(weight, scales) => Ok(ExpertWeight::Fp8Block {
+            Self::Fp8Block(weight, scales, _) => Ok(ExpertWeight::Fp8Block {
                 weight: buffer(weight)?,
                 scales: buffer(scales)?,
                 block_columns: FP8_BLOCK_COLUMNS,
@@ -232,7 +234,7 @@ impl ProjectionWeight {
                 weight: buffer(weight)?,
                 scales: buffer(scales)?,
             }),
-            Self::Fp8Block(weight, scales) => Ok(DraftWeight::Fp8Block {
+            Self::Fp8Block(weight, scales, _) => Ok(DraftWeight::Fp8Block {
                 weight: buffer(weight)?,
                 scales: buffer(scales)?,
                 scale_columns: scales.columns(),
@@ -256,7 +258,11 @@ impl ProjectionWeight {
         match self {
             Self::Dense(w) => bytes(w.allocation()),
             Self::Fp8(w, s) => bytes(w.allocation()) + bytes(s),
-            Self::Fp8Block(w, s) => bytes(w.allocation()) + bytes(s.allocation()),
+            Self::Fp8Block(w, s, compact) => {
+                bytes(w.allocation())
+                    + bytes(s.allocation())
+                    + compact.as_ref().map_or(0, |c| bytes(c.allocation()))
+            }
             Self::Fp4(w, s, _) => bytes(w.allocation()) + bytes(s.allocation()),
             Self::GroupedInt {
                 codes,
@@ -271,7 +277,7 @@ impl ProjectionWeight {
     pub(crate) const fn shape(&self) -> [usize; 2] {
         match self {
             Self::Dense(w) => w.shape(),
-            Self::Fp8(w, _) | Self::Fp8Block(w, _) => w.shape(),
+            Self::Fp8(w, _) | Self::Fp8Block(w, ..) => w.shape(),
             Self::Fp4(w, _, _) => w.shape(),
             Self::GroupedInt { codes, format, .. } => [
                 codes.rows(),
@@ -284,10 +290,18 @@ impl ProjectionWeight {
         let valid = match self {
             Self::Dense(w) => w.shape() == [rows, columns],
             Self::Fp8(w, s) => w.shape() == [rows, columns] && s.len() == rows,
-            Self::Fp8Block(w, s) => {
+            Self::Fp8Block(w, s, compact) => {
+                let compact_valid = compact.as_ref().is_none_or(|c| {
+                    c.shape()
+                        == [
+                            rows.div_ceil(FP8_BLOCK_COLUMNS),
+                            (columns / FP8_BLOCK_COLUMNS).next_multiple_of(FP8_BLOCK_SCALE_K_ALIGN),
+                        ]
+                });
                 columns.is_multiple_of(FP8_BLOCK_COLUMNS)
                     && w.shape() == [rows, columns]
                     && s.shape() == [rows, columns / FP8_BLOCK_COLUMNS]
+                    && compact_valid
             }
             Self::Fp4(w, s, g) => {
                 columns.is_multiple_of(NVFP4_GROUP_SIZE)

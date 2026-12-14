@@ -152,6 +152,7 @@ pub struct QuantKey {
     pub kind: QuantKind,
     pub codes_pointer: u64,
     pub scales_pointer: u64,
+    pub scales_transposed: bool,
 }
 #[derive(Clone, Copy)]
 struct Primed {

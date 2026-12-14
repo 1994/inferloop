@@ -83,7 +83,7 @@ impl Capture<'_> {
                         biases: None,
                     })
                 }
-                ProjectionWeight::Fp8Block(weight, scales) if rows == 1 => {
+                ProjectionWeight::Fp8Block(weight, scales, _) if rows == 1 => {
                     SegmentWeight::Fp8Block {
                         weight: buffer(weight).ok()?,
                         scales: buffer(scales).ok()?,

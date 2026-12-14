@@ -56,6 +56,7 @@ pub fn summarize(
     weights: &ProgramWeights,
     cublas: bool,
     cublaslt: bool,
+    block_fp8_lt: bool,
 ) -> Vec<KernelDispatchEntry> {
     let width = weights.widest_prompt_width().max(PREFILL_LANES);
     let prefill_graph = format!("{graph_name}:prefill");
@@ -63,7 +64,9 @@ pub fn summarize(
     let mut counts: BTreeMap<AuditKey, usize> = BTreeMap::new();
     for node in &graph.nodes {
         let prefill = match &node.op {
-            TensorOp::Linear => classify_linear(node, weights, width, cublas, cublaslt),
+            TensorOp::Linear => {
+                classify_linear(node, weights, width, cublas, cublaslt, block_fp8_lt)
+            }
             TensorOp::ExpertLinear { .. } => classify_expert(node, weights),
             TensorOp::Attention { sparse, .. } => Some(classify_attention(
                 architecture,
@@ -121,6 +124,7 @@ fn classify_linear(
     width: usize,
     cublas: bool,
     cublaslt: bool,
+    block_fp8_lt: bool,
 ) -> Option<OpAudit> {
     let weight_id = *node.inputs.get(LINEAR_WEIGHT_INPUT)?;
     let weight = weights.projections.get(&weight_id)?;
@@ -137,7 +141,9 @@ fn classify_linear(
         Ok(Lowering::PromptDense) => {
             classify_dense_prompt(weights, width, outputs, columns, cublas)
         }
-        Ok(Lowering::Quantized(Quantized::Fp8Token)) => classify_fp8_prompt(weight, cublaslt),
+        Ok(Lowering::Quantized(Quantized::Fp8Token)) => {
+            classify_fp8_prompt(weight, cublaslt, block_fp8_lt)
+        }
         Ok(Lowering::Quantized(Quantized::Fp4(_))) => ("linear:nvfp4_mma", false, None),
         Ok(Lowering::PromptFp8) => (
             "linear:prompt_fp8_unquantized",
@@ -188,8 +194,12 @@ fn classify_dense_prompt(
 const fn classify_fp8_prompt(
     weight: &ProjectionWeight,
     cublaslt: bool,
+    block_fp8_lt: bool,
 ) -> (&'static str, bool, Option<&'static str>) {
     match weight {
+        ProjectionWeight::Fp8Block(_, _, Some(_)) if block_fp8_lt => {
+            ("linear:fp8_block_cublaslt", false, None)
+        }
         ProjectionWeight::Fp8Block(..) => ("linear:fp8_block_gemm", false, None),
         ProjectionWeight::Fp8(..) => {
             if cublaslt {

@@ -1288,6 +1288,180 @@ fn fatbin_projection_fp8_mma_parity() {
     }
 }
 
+fn run_fp8_mma_blk128_case(
+    device: &Device,
+    proj: &dyn Projection,
+    (rows, outputs, cols, stride): (usize, usize, usize, usize),
+    sample_only: bool,
+) {
+    let blocks = cols / 128;
+    let row_blocks = outputs.div_ceil(128);
+    let x_codes: Vec<f8e4m3fn> = (0..rows * cols)
+        .map(|i| f8e4m3fn::from_bits(f32_to_fp8((idx_f32(i % 13) - 6.0) * 0.125)))
+        .collect();
+    let w_codes: Vec<f8e4m3fn> = (0..outputs * cols)
+        .map(|i| f8e4m3fn::from_bits(f32_to_fp8((idx_f32((i * 3) % 11) - 5.0) * 0.125)))
+        .collect();
+    let x_scales: Vec<f32> = (0..rows * blocks)
+        .map(|i| idx_f32(i % 7).mul_add(0.1, 0.4))
+        .collect();
+    let mut w_scales_compact = vec![0.0_f32; row_blocks * stride];
+    let mut w_scales_expanded = Vec::with_capacity(outputs * blocks);
+    for rb in 0..row_blocks {
+        for b in 0..blocks {
+            w_scales_compact[rb * stride + b] = idx_f32((rb * blocks + b) % 9).mul_add(0.08, 0.3);
+        }
+    }
+    for o in 0..outputs {
+        let rb = o / 128;
+        w_scales_expanded.extend_from_slice(&w_scales_compact[rb * stride..rb * stride + blocks]);
+    }
+
+    let x_codes_dev = device.upload(x_codes).expect("x_codes");
+    let x_scales_dev = device.upload(x_scales).expect("x_scales");
+    let w_codes_dev = device.upload(w_codes).expect("w_codes");
+    let w_compact_dev = device.upload(w_scales_compact).expect("w_compact");
+    let w_expanded_dev = device.upload(w_scales_expanded).expect("w_expanded");
+    let out_compact = device.zeros::<f32>(rows * outputs).expect("out_compact");
+    let out_expanded = device.zeros::<f32>(rows * outputs).expect("out_expanded");
+
+    run_graph(device, |rec| {
+        let plan = GemmPlan {
+            main_loop: GemmLoop::Plain,
+            rows,
+            outputs,
+            columns: cols,
+            tile: [32, 64],
+        };
+        proj.gemm_fp8_mma(
+            rec,
+            &plan,
+            out_compact.buffer(),
+            (x_codes_dev.operand(), x_scales_dev.buffer()),
+            WeightRef::Fp8Block128 {
+                weight: w_codes_dev.operand(),
+                scales: w_compact_dev.buffer(),
+                scale_stride: stride,
+            },
+            Some(128),
+        )?;
+        proj.gemm_fp8_mma(
+            rec,
+            &plan,
+            out_expanded.buffer(),
+            (x_codes_dev.operand(), x_scales_dev.buffer()),
+            WeightRef::Fp8 {
+                weight: w_codes_dev.operand(),
+                scales: w_expanded_dev.buffer(),
+            },
+            Some(128),
+        )
+    })
+    .expect("gemm_fp8_mma blk128 parity");
+
+    let got_compact = device.read(&out_compact).expect("read compact");
+    let got_expanded = device.read(&out_expanded).expect("read expanded");
+    if sample_only {
+        for r in [0usize, 15, 63, 64, rows - 1] {
+            for o in [0usize, 63, 127, 128, outputs - 1] {
+                let idx_out = r * outputs + o;
+                assert!(
+                    (got_compact[idx_out] - got_expanded[idx_out]).abs() <= 1e-5,
+                    "blk128 compact vs expanded ({rows}x{outputs}x{cols})[{r},{o}]: {} vs {}",
+                    got_compact[idx_out],
+                    got_expanded[idx_out]
+                );
+            }
+        }
+    } else {
+        assert_close(
+            &got_compact,
+            &got_expanded,
+            1e-5,
+            "fp8_mma_blk128_compact_vs_expanded",
+        );
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_projection_fp8_mma_blk128_compact_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    // m16 (16 rows), m32 (64 rows), m64 (256 rows, 2048 outputs) with L4 = 4 padded stride.
+    run_fp8_mma_blk128_case(&device, proj.as_ref(), (16, 192, 256, 4), false);
+    run_fp8_mma_blk128_case(&device, proj.as_ref(), (64, 256, 256, 4), false);
+    run_fp8_mma_blk128_case(&device, proj.as_ref(), (256, 2048, 512, 4), true);
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_projection_fp8_block_transposed_quant_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let (rows, cols, block) = (17usize, 512usize, 128usize);
+    let blocks = cols / block;
+    let x: Vec<f32> = (0..rows * cols)
+        .map(|i| (idx_f32((i * 7) % 29) - 14.0) * 0.25)
+        .collect();
+    let d_x = device.upload(x).expect("x");
+    let d_codes_rm = device.zeros::<f8e4m3fn>(rows * cols).expect("codes_rm");
+    let d_scales_rm = device.zeros::<f32>(rows * blocks).expect("scales_rm");
+    let d_codes_t = device.zeros::<f8e4m3fn>(rows * cols).expect("codes_t");
+    let d_scales_t = device.zeros::<f32>(blocks * rows).expect("scales_t");
+
+    run_graph(&device, |rec| {
+        proj.quantize_fp8(
+            rec,
+            &Fp8QuantPlan {
+                kind: Fp8QuantKind::Block { block },
+                rows,
+                columns: cols,
+            },
+            d_codes_rm.operand(),
+            d_scales_rm.buffer(),
+            d_x.buffer(),
+        )?;
+        proj.quantize_fp8(
+            rec,
+            &Fp8QuantPlan {
+                kind: Fp8QuantKind::BlockTransposed { block },
+                rows,
+                columns: cols,
+            },
+            d_codes_t.operand(),
+            d_scales_t.buffer(),
+            d_x.buffer(),
+        )
+    })
+    .expect("quantize_fp8_block transposed");
+
+    let codes_rm: Vec<u8> = device
+        .read(&d_codes_rm)
+        .expect("read codes_rm")
+        .into_iter()
+        .map(f8e4m3fn::to_bits)
+        .collect();
+    let codes_t: Vec<u8> = device
+        .read(&d_codes_t)
+        .expect("read codes_t")
+        .into_iter()
+        .map(f8e4m3fn::to_bits)
+        .collect();
+    assert_eq!(codes_rm, codes_t);
+    let scales_rm = device.read(&d_scales_rm).expect("read scales_rm");
+    let scales_t = device.read(&d_scales_t).expect("read scales_t");
+    for r in 0..rows {
+        for b in 0..blocks {
+            assert_eq!(
+                scales_t[b * rows + r].to_bits(),
+                scales_rm[r * blocks + b].to_bits(),
+                "transposed scale mismatch at ({r}, {b})"
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_fp4_quant_parity() {

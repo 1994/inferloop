@@ -237,9 +237,9 @@ impl Mlp for FatbinMlp {
                     ],
                 )
             }
-            WeightRef::GroupedInt(_) => {
-                Err(Error::unsupported("grouped-int weight in a dense MLP"))
-            }
+            WeightRef::GroupedInt(_) | WeightRef::Fp8Block128 { .. } => Err(Error::unsupported(
+                "grouped-int or compact block-128 weight in a dense MLP",
+            )),
         }
     }
 }

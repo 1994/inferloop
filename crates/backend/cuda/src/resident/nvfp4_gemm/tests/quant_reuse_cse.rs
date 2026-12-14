@@ -475,7 +475,9 @@ fn projection_pointers(weights: &ProgramWeights) -> serde_json::Value {
                 let allocations = match weight {
                     ProjectionWeight::Fp4(codes, scales, _) => [pointer(codes), pointer(scales)],
                     ProjectionWeight::Fp8(codes, scales) => [pointer(codes), pointer(scales)],
-                    ProjectionWeight::Fp8Block(codes, scales) => [pointer(codes), pointer(scales)],
+                    ProjectionWeight::Fp8Block(codes, scales, _) => {
+                        [pointer(codes), pointer(scales)]
+                    }
                     ProjectionWeight::Dense(codes) => [pointer(codes), 0],
                     ProjectionWeight::GroupedInt { codes, factors, .. } => {
                         [pointer(codes), pointer(factors)]
