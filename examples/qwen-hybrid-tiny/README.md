@@ -28,7 +28,7 @@ target/release/infer run --package examples/qwen-hybrid-tiny \
   --requests examples/requests.json --config examples/runtime.json
 ```
 
-模型执行需要 CUDA 或 Metal；无 GPU 的 `make test` 覆盖标量参考算子、协议与不依赖设备的测试。构建见[开发指南](../../docs/guides/development.md)。
+模型执行需要 CUDA 或 Metal；无 GPU 的 `make test` 覆盖标量参考算子、协议与不依赖设备的测试。构建见[开发指南](../../docs/getting-started.md)。
 
 ## 重新导出
 

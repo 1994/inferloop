@@ -62,7 +62,7 @@ editing its directory. Preserve unrelated work in the checkout.
   for a concrete need; do not create parallel implementations of existing ownership or policy.
 
 For changes across layers, check [code layout](docs/architecture/layout.md) and
-[backend contracts](docs/architecture/backends.md).
+[backend contracts](docs/backends/overview.md).
 
 ## Rust and API design
 
@@ -207,10 +207,11 @@ For lifetime changes, follow [request lifecycle](docs/architecture/request-lifec
   statistics. Separate operator, model, and serving results; report regressions per case.
   A faster microbenchmark is not proof of a faster service.
 
-Use the [performance baseline contract](docs/plans/performance/baseline.md) for comparisons.
+Use the [performance baseline contract](docs/performance/methodology.md) for comparisons.
 
 When bringing up new hardware or a new model, or tuning the default path, follow
-[tuning new hardware and models](docs/guides/tuning-new-hardware-and-models.md): what
+[CUDA performance and tuning](docs/performance/cuda-tuning.md), and check the
+[findings and rejected approaches](docs/performance/findings.md) before starting: what
 load-time autotuning already measures, the checklists, the fixed-work and profile tools,
 and the hardcoded constants that should become derivations. Prefer a derivation from
 device and model properties, then load-time measurement; never ship a tuning knob as an
@@ -231,8 +232,8 @@ environment variable.
   `#[test]` functions in production files, standalone `tests.rs` / `*_tests.rs` / `*_check.rs`
   files outside `tests/`, phantom `tests/` directories without production files, `#[path]`
   test mounts, or cross-directory `../` includes. Shared cross-crate cases and doubles go in
-  dev-only crates under `crates/testing/`. Existing `#[path]` mounts are migrating per the
-  [test layout plan](docs/plans/engineering/test-layout.md); the inventory only lets them
+  dev-only crates under `crates/testing/`. The full layout is in
+  [test organization](docs/engineering/testing.md); the inventory only lets exceptions
   shrink. Register targets and update the test inventory when collection changes; do not
   silently lose cases.
 - Cover relevant feature/target combinations. Use deterministic inputs, bounded waits,
@@ -243,7 +244,7 @@ environment variable.
   host unsafe abstractions; it does not validate device execution.
 - Use repository entry points instead of blanket `--all-features`, which can pull CUDA
   Toolkit requirements into host checks. Toolchain and command details live in
-  [quality gates](docs/guides/quality-gates.md) and the [Makefile](Makefile).
+  [quality gates](docs/engineering/quality-gates.md) and the [Makefile](Makefile).
 
 | Change | Required validation |
 |---|---|
@@ -259,3 +260,35 @@ Distinguish measured outcomes from assumptions, and compiled, executed, ignored,
 unavailable checks. Keep credentials, full models, generated build output,
 and temporary runs out of commits; retain reproducible accepted benchmark evidence in
 its established location.
+
+## Documentation
+
+- `docs/` is a book with one table of contents in [docs/README.md](docs/README.md). It
+  describes the current contracts, usage, and settled design direction. Every chapter
+  must help a developer understand or change the project; leave out common knowledge.
+- Process records belong in the PR or issue where the work happened: investigation
+  steps, measurement runs, intermediate results, progress, and next steps. `docs/` keeps
+  only what stays true: contracts, usage, design rationale, and verified conclusions.
+  Reproducible benchmark evidence lives in `benchmarks/`.
+- Keep documentation timeless and impersonal: no status tables, dates, PR or issue
+  numbers, commit hashes, session notes, host names, local paths, or personal machine
+  details.
+- One rule has one home. Put a contract in the chapter that owns it, and link to it from
+  elsewhere instead of restating it. When a change alters a documented contract, update
+  that chapter in the same change.
+- Place content by kind: implemented architecture in `docs/architecture/`, `docs/backends/`,
+  `docs/models/`, or `docs/serving/`; build, test, and gate practice in `docs/engineering/`;
+  measurement method, tuning procedure, and tuning conclusions in `docs/performance/`;
+  decisions that shaped the structure in `docs/appendix/design-decisions.md`.
+- Designs that are not implemented go only in
+  [docs/appendix/roadmap.md](docs/appendix/roadmap.md), stated by how they fit the existing
+  structure. Move them into the owning chapter once implemented. Do not add plan,
+  proposal, research, or review documents.
+- Record a verified performance conclusion, including a rejected approach, in
+  [docs/performance/findings.md](docs/performance/findings.md) as a pattern with its cause
+  and order of magnitude, not as a run log. Check that chapter before starting a tuning
+  task so rejected work is not repeated.
+- Crate, tool, and example READMEs cover only local build, usage, and entry points, and
+  link to the book for contracts.
+- Adding, moving, or deleting a chapter updates `docs/README.md` and every inbound link;
+  run `python3 tools/check/layout.py`.

@@ -5,7 +5,7 @@
 
 ## 为什么需要它
 
-[性能基线方案](../docs/plans/performance/baseline.md) 要求两边在实际工作量、质量条件与资源约束上对齐，
+[性能基线方案](../../docs/performance/methodology.md) 要求两边在实际工作量、质量条件与资源约束上对齐，
 并且明确禁止沿用脚本里的旧默认值。清单把模型制品指纹、资源上限、cache 状态、workload 哈希、矩阵与
 统计规则固定下来；运行开始前校验，缺失或不相符直接失败，而不是等到比较时才发现两边不是同一个实验。
 
@@ -13,10 +13,10 @@
 
 ```sh
 python3 tools/bench/serve-workloads.py --native-binary <release-bin> \
-    --package /home/r/models/Qwen3.8-27B-NVFP4 --output artifacts/workloads/27b-inputs.json
+    --package /path/to/model --output artifacts/workloads/27b-inputs.json
 
 python3 tools/bench/experiment-checklist.py --init --profile-id 27b-mtp2 \
-    --model /home/r/models/Qwen3.8-27B-NVFP4 \
+    --model /path/to/model \
     --workload artifacts/workloads/27b-inputs.json --out benchmarks/profiles/27b-mtp2.json \
     --mtp 2 --tokens 64 --gpu-memory-utilization 0.88 \
     --max-model-len 262144 --max-num-seqs 16

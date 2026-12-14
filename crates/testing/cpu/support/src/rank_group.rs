@@ -1,7 +1,7 @@
 //! A host-only rank group: protocol doubles presented to the engine as one backend.
 //!
 //! It states the group protocol a tensor-parallel backend has to keep
-//! (`docs/plans/engineering/parallelism.md`, section 5.1) so the engine-facing contract is pinned
+//! (`docs/backends/parallelism.md`, section 14.2) so the engine-facing contract is pinned
 //! before any device code exists: a group ticket completes only after every rank's fence, a
 //! reservation is all-or-nothing, a reused prefix is the shortest any rank holds, and a failing
 //! rank fails the group only once every other rank has fenced its work. It is a test double, not

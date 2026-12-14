@@ -4,7 +4,7 @@ Each case runs one `transformers.models.inkling2_loop` module (or its attention 
 seeded random parameters and inputs in float32 and records what the matching IR operator receives
 and must return, token by token. The modules are the independent side: the scalar references in
 `infer-reference-ops` share nothing with them but the operator contract (plan K2 in
-`docs/plans/engineering/inkling2.md`). No model weights are read.
+`docs/models/adding-a-model.md`). No model weights are read.
 
     PYTHONPATH=<transformers>/src python3 tools/fixtures/export-inkling-operators.py \\
         --transformers-revision <sha> --output examples/inkling-operators/golden.json

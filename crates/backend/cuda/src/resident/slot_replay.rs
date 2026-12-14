@@ -5,7 +5,7 @@
 //! verify kernel also logs every lane's corrected write `u`, normalized key and decay, so a commit
 //! only advances a host cursor. The next verification rebuilds the live state from the checkpoint
 //! and the committed records in registers, and folds them back into the checkpoint once the ring
-//! would no longer hold another round. See `docs/plans/performance/replayssm-gdn.md`.
+//! would no longer hold another round. See `docs/architecture/speculation.md`.
 use super::batch::States;
 use super::buffers::buffer;
 use super::capture::error;

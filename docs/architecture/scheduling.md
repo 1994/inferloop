@@ -1,4 +1,4 @@
-# 调度、队列与资源预算
+# 第 7 章 调度、队列与资源预算
 
 `infer-scheduler` 拥有队列、索引、策略、成本模型与独立的决策校验；Runtime 负责把准入、完成、取消和资源确认转成队列变化，并提交设备执行。策略不执行 I/O、tokenization 或等待。
 
@@ -12,7 +12,7 @@
 | Resource waiters | 有界 FIFO 与 ticket/epoch，匹配 ack 或 credit 变化后重试 |
 | Pressure focus | 内存抢占后的优先完成请求，完成后恢复常规公平选择 |
 
-索引使用 `btree-slab` 的 B-tree 与可复用节点池，启动时预热到固定请求容量；自研树旋转与节点链接已移除。区间遍历通过库的借用游标封装，避开 0.6.1 原生 Range 的边界问题；差分测试覆盖插入、删除、区间边界和 clone。候选去重使用请求槽位的 generation 标记，避免 K² 扫描。索引容量在启动时冻结，取消与转移只更新成员，不积累无界 tombstone。每轮的 drain、候选窗口和成本探测都有上限；优先窗口无法生成批次时，下一轮按请求身份继续有界扫描，直到找到可执行请求，成功 dispatch 后恢复优先级选择。窗口外、CPU 探测预算不足与 GPU / KV 不足分别记录不同的延期原因。
+索引使用 `btree-slab` 的 B-tree 与可复用节点池，启动时预热到固定请求容量。区间遍历通过库的借用游标封装，避开原生 Range 的边界问题；差分测试覆盖插入、删除、区间边界和 clone。候选去重使用请求槽位的 generation 标记，避免 K² 扫描。索引容量在启动时冻结，取消与转移只更新成员，不积累无界 tombstone。每轮的 drain、候选窗口和成本探测都有上限；优先窗口无法生成批次时，下一轮按请求身份继续有界扫描，直到找到可执行请求，成功 dispatch 后恢复优先级选择。窗口外、CPU 探测预算不足与 GPU / KV 不足分别记录不同的延期原因。
 
 ## 准入
 
@@ -28,7 +28,7 @@ WorkloadProvider 先给出执行单元与完整状态预留量，ResourceAdmissi
 3. 其余按 tenant weight / virtual finish 选择；每加入一个公平量子更新批内服务量。平局优先 decode，新 tenant 从活动服务下界开始。
 4. prefill / forward 按 token quantum 打包，decode 每请求每批最多一个 token。兼容 program / backend 的阶段可合并为 Mixed，完成时按各自 frontier 提交。
 
-常驻 Workspace、DecisionStorage 与 K 窗口复用规划存储。`max_planning_probes` 默认 4096，范围 1..=65536；耗尽后保留已有批次并给出 PlanningBudget，空批次使用已校验的 singleton forecast 保持进展。当前策略身份为 `slack-wfq-mixed-v4`。
+常驻 Workspace、DecisionStorage 与 K 窗口复用规划存储。`max_planning_probes` 默认 4096，范围 1..=65536；耗尽后保留已有批次并给出 PlanningBudget，空批次使用已校验的 singleton forecast 保持进展。策略身份（如 `slack-wfq-mixed-v4`）进入 checkpoint 与诊断证据。
 
 ## 资源约束与进展
 

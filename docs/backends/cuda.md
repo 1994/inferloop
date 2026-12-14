@@ -1,0 +1,83 @@
+# 第 12 章 CUDA 后端
+
+CUDA 后端由两个 crate 组成：`infer-backend-cuda`（host：提交协议、常驻图、状态、调优）和 `infer-cuda-kernels`（kernel 契约与实现）。核心规则是：**设备事实归 CUDA，决策归 engine**；**kernel 只是实现，不决定页格式、workspace 或调度**。
+
+## 12.1 分层
+
+```text
+DataflowGraph            模型语义；不含设备几何
+  ▼
+host lowering            (算子, 模式, 权重, tuning 结果) → Plan
+                         负责图几何、KV、slot、融合；不出现 cuTile 类型
+  ▼
+Kernels { projection, attention, norm, … }
+                         构造期选定实现；record(plan, buffers) 只录制不等待
+  ▼
+runtime                  submit / poll，不重建拓扑
+```
+
+| 决策 | 归属 | CUDA 只负责 |
+|---|---|---|
+| 逻辑页、引用、COW、淘汰 | `infer-state`（`KvPages`）/ scheduler | 物理块分配、拷贝、fence |
+| 准入、建池、腾挪 | `infer-scheduler`（`decide_pool`、`next_room_step`） | 报价与物理事实，执行决定 |
+| 推测提议、接受规则 | `infer-speculation` / `infer-workloads` | 草稿图、物理回滚、追赶 |
+| 成本校准 | `CalibratedCosts` | 上报真实设备时间（`completion_timing`） |
+| 融合、宽窄图、kernel 选择 | CUDA host，加载期定成 Plan | — |
+
+## 12.2 目录
+
+| 路径 | 职责 |
+|---|---|
+| `src/device.rs`、`src/device/` | 设备、stream、内存、能力查询；cuBLASLt、回读、上传、nvJPEG 图像预处理 |
+| `src/executor/` | provider、owner、submit/poll、状态、池、前缀、profile |
+| `src/resident/` | 常驻图、capture、slot 批处理、attention / GEMM / MoE / 推测 / 卷积程序 |
+| `src/loading/` | 权重、量化、workspace 预算、并发推导 |
+| `src/tuning/` | 候选、测量、自动调优、缓存 |
+| `src/vision/` | 视觉塔、MRoPE、图像会话 |
+| `src/registry.rs`、`src/strategy.rs` | kernel 注册与能力声明、几何候选 |
+| `baselines/tuning.json` | 按设备身份随包分发的实测配置 |
+| `cuda-kernels/src/contract/` | host 可见契约：架构（`target.rs`）、Plan、Recording、算子族 trait |
+| `cuda-kernels/src/tile/<family>` | cuTile kernel |
+| `cuda-kernels/src/aot/<family>` | 驱动 launcher 与 `.cu` 源码 |
+| `cuda-kernels/kernels/` | AOT 制品（PTX / cubin / `.so`）与清单 |
+
+建议阅读顺序：`device.rs` → `registry.rs` 与 `contract/` → `executor/provider.rs`、`owner/`、`execution.rs` → `resident/capture.rs`、`program.rs`、`batch.rs` → `tuning/`。
+
+## 12.3 Kernel 来源与选择
+
+用五个正交维度组织 kernel，不按 CUDA 版本组织：
+
+| 维度 | 取值 |
+|---|---|
+| Target | 架构（`sm_75`…）与设备类别，只在 `contract/target.rs` 出现 |
+| Profile | `tile`（cuTile，运行期 JIT）/ `aot`（预编译，只需驱动） |
+| Family | projection / attention / norm / rope / recurrent / moe / vision / state / sampling |
+| Contract | 数值契约，如 `canonical-f32`、`bf16-f32acc`、`fp8-kv-f32acc` |
+| Artifact | `(profile, arch, family, contract)` → 文件、hash、工具链 |
+
+host 只看到 `(family, contract)`；矩阵在构造期解析成 `Kernels`，调用路径上没有版本或架构分支。放置规则由门禁检查：`cutile::` 只出现在 `tile/`，驱动符号只出现在 `aot/`，架构名只出现在 `target.rs`、`aot/<family>/<arch>.rs` 与 tuning 参数中；`tools/check/layout.py` 以只降不升的计数约束 host 对 cuTile 的残余引用。
+
+语言按 kernel 类型选择：张量核心上的计算密集 kernel（prefill GEMM、prefill attention、大批量 MoE）以及需要跨代复用源码的用 cuTile；受带宽限制的 decode GEMV、小批解量化、控制流不规则的 kernel（MoE 路由、采样）用 CUDA C++ 编译成 PTX，经 driver API 加载并用 `Recording::foreign` 录进同一张 CUDA graph。已验收的 kernel 不为统一语言而重写。
+
+## 12.4 制品
+
+- 统一清单是 [tools/cuda/kernels.json](../../tools/cuda/kernels.json)；生成器包括 nvcc、cuda-oxide 与 CuTe DSL。
+- 只通过 `tools/cuda/kernels.py` 生成与校验：重建只写新目录、拒绝覆盖，字节一致校验与 provenance 在 manifest；`make check-cuda-artifacts` 同时进入 `make check-rust`。
+- kernel 引用的共享头（`infer_abi.h`、`infer_math.h`）登记在清单的 `includes`，头文件改动后不重新生成 PTX 会被校验拦下。
+- 驱动 PTX JIT 版本有限的环境只接受 SASS cubin。
+
+## 12.5 改动入口
+
+| 要做的事 | 改这里 | 不要做 |
+|---|---|---|
+| 新增通用算子 | `cuda-kernels/src/tile/<family>/` 或 `aot/<family>/`；host 一个调用点；新操作才改 `registry.rs` | 在 host 里写 `#[cutile::module]` |
+| 改 AOT kernel | `kernels/<name>/*.cu` 与清单；`kernels.py rebuild` 到新目录 | 覆盖已有制品或手改 hash |
+| 新增架构 | `target.rs`、新架构制品、tuning 候选与 baseline | 在 host 按 GPU 型号分支 |
+| 改 KV / 状态 | `executor/state.rs`；逻辑生命周期在 `engine/state` | 在后端重建页表或前缀语义 |
+| 改图 / capture | `resident/capture.rs`、`program.rs`、`arena.rs`、`capacity.rs` | 复制第二套 slot 或图 |
+| 改提交 / 资源 | `executor/provider.rs`、`owner/`、`submission.rs`、`execution.rs` | 绕过 `BackendProvider` 契约 |
+| 改调优 | `tuning/**` | 用设备名或环境变量分派 |
+
+新增 kernel 只注册真实可执行的精度与形状，未覆盖的显式 Unsupported。一次优化要么只改 cell（kernel、参数、制品），要么只改 host（图、融合、调度），不混在一个提交里。
+
+构建与运行环境见 [CUDA README](../../crates/backend/cuda/README.md)，调优机制见 [CUDA 性能与调优](../performance/cuda-tuning.md)。

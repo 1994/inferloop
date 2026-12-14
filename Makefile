@@ -1,4 +1,4 @@
-# Zig cross-platform builds. See docs/guides/packaging.md for artifacts and GPU acceptance.
+# Zig cross-platform builds. See docs/engineering/build-and-packaging.md for artifacts and GPU acceptance.
 .DEFAULT_GOAL := help
 PYTHON ?= python3
 CARGO ?= cargo
@@ -155,10 +155,10 @@ ITERATION_ARGS ?=
 RELEASE_ARGS ?=
 .PHONY: check-iteration check-release
 check-iteration:
-	@test -n "$(ITERATION_ARGS)" || { echo 'Set ITERATION_ARGS; see docs/guides/quality-gates.md'; exit 2; }
+	@test -n "$(ITERATION_ARGS)" || { echo 'Set ITERATION_ARGS; see docs/engineering/quality-gates.md'; exit 2; }
 	bash tools/bench/safe-run.sh --memory-gib 24 --time-limit-seconds 600 $(PYTHON) tools/bench/iteration-gate.py $(ITERATION_ARGS)
 
 # Full frozen process-pair evidence and the complete quality suite belong here.
 check-release:
-	@test -n "$(RELEASE_ARGS)" || { echo 'Set RELEASE_ARGS; see docs/guides/quality-gates.md'; exit 2; }
+	@test -n "$(RELEASE_ARGS)" || { echo 'Set RELEASE_ARGS; see docs/engineering/quality-gates.md'; exit 2; }
 	bash tools/bench/safe-run.sh --memory-gib 24 $(PYTHON) tools/bench/release-gate.py $(RELEASE_ARGS)

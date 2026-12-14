@@ -1,4 +1,4 @@
-# 代码布局与调用链
+# 第 3 章 代码布局与依赖
 
 目录按职责分组。`lib.rs` 只做模块声明与显式 API 导出，实现放在职责模块中；测试位于所属 crate 的 `tests/` 或 `src/**/tests/`（Tokio 风格 `tests/mod.rs` 与子模块）。
 
@@ -15,7 +15,7 @@
 | `crates/backend/kernel-api` | `infer-kernel-api` | 通用算子描述（含 attention）、kernel 注册与能力选择 |
 | `crates/backend/cuda-kernels` | `infer-cuda-kernels` | CUDA kernel 契约与实现：`tile`（cuTile）、`aot`（预编译 SASS）按算子族镜像，编译期二选一；非默认成员 |
 | `crates/backend/metal` | `infer-backend-metal` | Metal 设备、加载、forward、提交、完成与物理状态 |
-| `crates/backend/cuda` | `infer-backend-cuda` | 原生 Rust/cuTile 算子、设备能力选择、融合与常驻图执行；非默认成员。分层与改动入口见 [CUDA 后端分层](cuda-layers.md) |
+| `crates/backend/cuda` | `infer-backend-cuda` | 原生 Rust/cuTile 算子、设备能力选择、融合与常驻图执行；非默认成员。分层与改动入口见 [CUDA 后端](../backends/cuda.md) |
 | `crates/model/input` | `infer-model-input` | 模型输入准备：tokenizer、chat 模板、tool 解析/约束、图像/视频预处理、mRoPE、prompt 组装与生成参数解析；不依赖 Safetensors/GGUF/MLX 或权重加载 |
 | `crates/model/package` | `infer-models` | HF/GGUF/MLX 包、索引、Safetensors、内存预检与权重加载；模型 provider 注册表（按架构解析） |
 | `crates/model/recipes` | `infer-model-recipes` | 可复用的模型执行配方，定义 decoder/hybrid 的算子连接、权重槽与状态读写 |
@@ -30,6 +30,7 @@
 | `crates/diagnostics/explain` | `infer-explain` | 面向人的失败报告：把 `Error`（`Fault` 与上下文）翻译成对象、数值、原因与下一步；所有面向人的错误文案只在这里维护，只依赖 `infer-core` |
 | `crates/service/spi` | `infer-service-spi` | 服务层扩展接口：协议适配器、Responses 状态存储、记录原语与工具执行契约；与引擎/后端完全解耦 |
 | `crates/service/media` | `infer-media-input` | 可复用的多模态来源读取和媒体解码 |
+| `crates/service/realtime` | `infer-realtime` | Omni 全双工会话核心：会话状态机、VAD、窗口预填、按播放位置截断与协议类型；不依赖 HTTP 与后端 |
 | `crates/service/agentic` | `infer-agentic` | Responses 生命周期编排（store 租约、链式校验、后台任务、取消）与工具 loop；不依赖 HTTP 与 backend |
 | `crates/service/storage-sql` | `infer-storage-sql` | SQL 记录存储：`SqlRecordStore<D>` 写一次记录语义，SQLite（独占连接线程）与 PostgreSQL（连接池 + rustls TLS）只提供方言与执行 |
 | `crates/service/storage` | `infer-storage` | 领域存储适配（`RecordResponseStore`）与进程内 `MemoryRecordStore`；只依赖 `infer-service-spi`，不依赖数据库驱动或引擎 SPI |
@@ -51,14 +52,11 @@
 - `frontdoor` 只依赖 `infer-model-input`（生产依赖禁止引入 `infer-models`），且不引用具体模型预处理函数；
 - facade `lib.rs` 不跨 crate 重导出（`cuda` 伴生 `cuda-kernels` 除外）且不暴露双公开路径。
 
-## 接入新后端与新模型的最小对接面
+## 职责归属
 
-平台层（`foundation/*` + `backend/{api,kernel-api}` + `engine/*`）承接调度、KV 逻辑生命周期、请求状态机、采样/推测验证与 slot pool 策略，新增后端或模型只需对接极薄的插件契约：
+平台层（`foundation/*`、`backend/{api,kernel-api}`、`engine/*`）承担调度、KV 逻辑生命周期、请求状态机、采样与推测验证、slot pool 策略。新增后端只实现 `BackendProvider` 与 `KernelProvider` 并接入一致性套件（见[后端契约与扩展](../backends/overview.md#115-新增后端是填空题)）；新增模型只在 `model/package/src/providers/<family>` 实现 provider 并注册（见[接入新模型](../models/adding-a-model.md)）。两者都不触碰 scheduler、workloads、runtime 或服务层。
 
-- **新增后端（`crates/backend/<name>`）**：实现 `infer-spi::BackendProvider`（含精简后的 `StateReservation` 三方法接口）与 `infer-spi::KernelProvider`，复用 `infer-gpu-api`（批次槽与 pool 准入/淘汰）、`infer-kernel-api`（ABI 与 kernel 注册）、`infer-sampling`（如需设备侧/草稿采样）和 `infer-speculation`（推测解码的门控、接受判定与采样时间线，后端只实现草稿/验证执行与状态提交）；接上 `infer-backend-conformance` 共享一致性套件，在 `crates/service/cli/src/backend/` 注册选择入口。不碰 `scheduler`、`workloads`、`runtime`、`model/recipes` 或服务层。
-- **新增模型（`crates/model/package/src/providers/<family>`）**：按系列组织，实现 `infer-spi::ModelProvider` + `infer-models::ModelFamily`（用正交 `ModelSpec::causal` / `ModelSpec::bidirectional` 自由组合 `LanguageModel` / `Embedding` / `Rank` / 多模态能力，GGUF/MLX 格式适配作为可选方法挂在同一家族上），在 `providers/registry.rs` 的 `builtin_families()` 注册这一处（如需全新拓扑则在 `crates/model/recipes` 补充纯 IR 配方）；多模态编码器图像预处理通过 `infer_model_input::vision::prepare_encoder_image` 等模型无关入口暴露，不修改 `frontdoor`、`runtime` 或 `scheduler`。完整接入流程见 [新增模型家族接入指南](../guides/adding-a-model.md)。
-
-- 队列与调度策略归 `scheduler`；runtime 的 `pipeline/scheduling` 只负责把请求、就绪视图和资源结果接到策略，不另建一套队列。
+- 队列与调度策略归 `scheduler`；runtime 的 `pipeline/scheduling` 只把请求、就绪视图和资源结果接到策略，不另建队列。
 - KV 的逻辑分配与所有权归 `state`；backend 负责设备内存与复制执行；runtime 负责资源票据与请求生命周期的协调。
 
 ## 模型执行与设备实现的边界
@@ -109,16 +107,16 @@ prefill / decode 适配保留在 `runtime/src/stages`，runner 管理 backend �
 - `state/src/logical`：reservation、prefix、lifecycle、inspection；`blocks` / `cache` / `kv` 保持独立。
 - `metal/src/executor`：loading、setup、state、prefix、forward、submission、execution、completion、checkpoint；`provider` 汇集 SPI 适配。
 - `spi/src`：按 provider、model、workload、scheduling、state、backend、kernel、observer 与推理扩展合约拆分；协议、Responses、记录存储与工具执行合约独立在 `service/spi/src`。
-- `agentic/src`：`responses` 负责生命周期，`persist` 负责条件写与断连租约，存储语义在 `infer-storage`；frontdoor 的 `http/openai/responses` 只保留线格式和 `Upstream` 实现。契约见 [Responses 状态与扩展 SPI](responses-state.md)，方案见 [Agentic 服务层](../plans/serving/agentic.md)。
+- `agentic/src`：`responses` 负责生命周期，`persist` 负责条件写与断连租约，存储语义在 `infer-storage`；frontdoor 的 `http/openai/responses` 只保留线格式和 `Upstream` 实现。契约见 [Responses 状态与存储](../serving/responses-and-storage.md) 与 [Agentic 服务层](../serving/agentic.md)。
 - `frontdoor/src/actor`：启动、驱动、命令、准入与交付；`http` 按 native、text、protocol、observability、server、error 拆分。
 - `cli/src/commands`：按命令领域组织；`support` 按 engine、JSON、fixtures、execution、server、agent 组织。
 
 公开 API 由 facade 显式导出，依赖在使用处导入，helper 使用最窄可见性。
 
-## 文档与工具
+## 工具与资产
 
-`docs/guides` 放操作、测量方法与验收边界，`docs/architecture` 放当前实现契约，`docs/adr` 放已采纳的架构决策。模型样例与测试资产归 `examples`，可复用基线归 `benchmarks`，生成日志、临时报告与负载结果归 `artifacts`；不另设过程计划或会话进度目录。
+`tools/check` 是统一门禁与架构规则，`tools/validation` 是服务与负载验证，`tools/fixtures` 是独立参考导出，`tools/bench/cpu` 是隔离的分配测量 crate；`tools/attention` 保存独立正确性 oracle 与性能判定，`tools/bench/attention` 是隔离的 Candle 基线 crate。`Makefile` 与 CI 调用同一门禁入口。
 
-`tools/check` 是统一门禁与架构规则，`tools/validation` 是服务与负载验证，`tools/fixtures` 是独立参考导出，`tools/bench/cpu` 是隔离的分配测量 crate；`tools/attention` 保存独立正确性 oracle 和性能判定，`tools/bench/attention` 是隔离的 Candle 基线 crate。`Makefile` 与 CI 调用同一门禁入口。
+模型样例与测试资产归 `examples`，可复用基线归 `benchmarks`，生成日志、临时报告与负载结果归 `artifacts`（不入库）。文档按本书目录组织在 `docs/`。
 
-新增 crate 必须落在职责分组下，新增 backend 必须落在 `backend/<name>`，后端一致性套件位于 `testing/backend`，CPU 对照只能位于 `testing/cpu`，存储一致性套件位于 `testing/storage`。目录门禁校验分组、路径依赖、facade 大小、实现层反向依赖与文档链接，并检查 target 条件依赖，禁止绕过模型/编译器/调度边界；Rust 门禁继续校验公开 API、feature 隔离与全部 lint。
+新增 crate 必须落在职责分组下，新增 backend 必须落在 `backend/<name>`，后端一致性套件位于 `testing/backend`，CPU 对照只能位于 `testing/cpu`，存储一致性套件位于 `testing/storage`。目录门禁校验分组、路径依赖、facade 大小、实现层反向依赖与文档链接，并检查 target 条件依赖，禁止绕过模型 / 编译器 / 调度边界；Rust 门禁继续校验公开 API、feature 隔离与全部 lint。

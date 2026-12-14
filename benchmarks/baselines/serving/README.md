@@ -89,4 +89,4 @@ python3 tools/bench/freeze-baseline.py --baseline-id <id> --profile <profile>   
 
 ## 与投影基线的区别
 
-[上一层目录](../README.md) 的 cuTile 投影记录保持自己的测量层级，不用来补齐服务矩阵。服务对比的 release、配置对齐、计时统计与证据规则统一见[性能基线方案](../../../docs/plans/performance/baseline.md)。
+[上一层目录](../README.md) 的 cuTile 投影记录保持自己的测量层级，不用来补齐服务矩阵。服务对比的 release、配置对齐、计时统计与证据规则统一见[性能基线方案](../../../docs/performance/methodology.md)。
