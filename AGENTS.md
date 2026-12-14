@@ -266,10 +266,13 @@ its established location.
 - `docs/` is a book with one table of contents in [docs/README.md](docs/README.md). It
   describes the current contracts, usage, and settled design direction. Every chapter
   must help a developer understand or change the project; leave out common knowledge.
-- Keep documentation timeless and impersonal: no progress logs, status tables, dates,
-  PR or issue numbers, commit hashes, session notes, host names, local paths, or personal
-  machine details. History lives in git and PR descriptions; benchmark evidence lives in
-  `benchmarks/`.
+- Process records belong in the PR or issue where the work happened: investigation
+  steps, measurement runs, intermediate results, progress, and next steps. `docs/` keeps
+  only what stays true: contracts, usage, design rationale, and verified conclusions.
+  Reproducible benchmark evidence lives in `benchmarks/`.
+- Keep documentation timeless and impersonal: no status tables, dates, PR or issue
+  numbers, commit hashes, session notes, host names, local paths, or personal machine
+  details.
 - One rule has one home. Put a contract in the chapter that owns it, and link to it from
   elsewhere instead of restating it. When a change alters a documented contract, update
   that chapter in the same change.

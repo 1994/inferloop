@@ -120,34 +120,16 @@ CPU 门禁判定测试已进入 `check-rust`。Candle 在 `tools/bench/attention
 `INFER_ATTENTION_GATE_OUT` 可改目录，`ATTENTION_PYTHON` 可指定已安装 torch/safetensors 的 Python。
 基准不按 GPU 型号选择算子；每台设备独立生成证据，单机结果不外推为所有硬件通过。
 
-## 26.6 工具链与版本
+## 26.6 工具链与例外
 
-| 工具 | 版本 |
-|---|---|
-| Rust（固定） | 1.99.1，由 `rust-toolchain.toml` 提供 |
-| Rust（MSRV） | 1.90.0 |
-| Python | 3.12+ |
-| uv | 任意近期版本 |
-| Go | 用于 `go run` 执行 actionlint 与 gitleaks |
-| cargo-deny / cargo-audit | 0.20.2 / 0.22.2 |
-| Ruff / actionlint / Gitleaks | 0.15.7 / 1.7.7 / 8.24.3 |
+工具版本固定在 `rust-toolchain.toml`（Rust）、`Cargo.toml`（MSRV）、`Makefile` 与 CI 工作流中，以那里为准；完整门禁另需 Python 3.12+、`uv` 与 Go（用 `go run` 执行 actionlint 与 Gitleaks）。
 
-```sh
-rustup toolchain install 1.90.0 --profile minimal
-cargo install --locked cargo-deny --version 0.20.2
-cargo install --locked cargo-audit --version 0.22.2
-make check
-```
-
-## 26.7 例外
-
-- [deny.toml](../../deny.toml) 记录 `paste 1.0.15`（RUSTSEC-2024-0436）、CUDA 构建依赖的精确许可证审批与重复版本例外，原因和移除条件以配置为准。
-- `tools/check/policy.py` 另外校验 workspace lint 继承、闲置依赖，以及 API 响应的 typed JSON 规则。
-- Metal 间接依赖 `block 0.1.6` 有已知 future-incompatibility 报告，作为上游迁移项保留，不用全局 `RUSTFLAGS` 隐藏。
-- 测试代码允许 `unwrap` / `expect` / `panic` 用于断言，helper 仍返回 `Result`；其他数值或接口例外需在局部说明。
-- 所有 `#[ignore]` 必须带标准分类前缀（`#[ignore = "<category>: <detail>"]`，由 `tools/check/test-inventory.py` 校验），可用 `python3 tools/check/test-inventory.py --list-category <category>` 按资源类别导出测试过滤清单。
+- 依赖审计的例外（advisory、许可证、重复版本）记录在 [deny.toml](../../deny.toml)，每项写明原因与移除条件。
+- `tools/check/policy.py` 另外校验 workspace lint 继承、闲置依赖与 API 响应的 typed JSON 规则。
+- 上游依赖的 future-incompatibility 警告作为迁移项保留，不用全局 `RUSTFLAGS` 隐藏。
+- 测试代码允许 `unwrap` / `expect` / `panic` 用于断言，helper 仍返回 `Result`。
 - 可选的官方 tokenizer parity 测试通过 `INFER_QWEN_TEXT_PACKAGE` 指向外部包，普通 CI 使用仓库内微型资产。
 
-## 26.8 验收口径
+## 26.7 验收口径
 
 能力声明需要分别提供执行、正确性、benchmark、profiling、observability 与诊断证据。编译成功、微型 golden 或单个 kernel 通过只证明相应范围。性能未达门槛时保留失败结论，不放宽误差、不删除慢形状。hosted CI 上传的包保留 `gpu_inference_accepted: false`。

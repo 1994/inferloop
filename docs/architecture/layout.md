@@ -52,14 +52,11 @@
 - `frontdoor` 只依赖 `infer-model-input`（生产依赖禁止引入 `infer-models`），且不引用具体模型预处理函数；
 - facade `lib.rs` 不跨 crate 重导出（`cuda` 伴生 `cuda-kernels` 除外）且不暴露双公开路径。
 
-## 接入新后端与新模型的最小对接面
+## 职责归属
 
-平台层（`foundation/*` + `backend/{api,kernel-api}` + `engine/*`）承接调度、KV 逻辑生命周期、请求状态机、采样/推测验证与 slot pool 策略，新增后端或模型只需对接极薄的插件契约：
+平台层（`foundation/*`、`backend/{api,kernel-api}`、`engine/*`）承担调度、KV 逻辑生命周期、请求状态机、采样与推测验证、slot pool 策略。新增后端只实现 `BackendProvider` 与 `KernelProvider` 并接入一致性套件（见[后端契约与扩展](../backends/overview.md#115-新增后端是填空题)）；新增模型只在 `model/package/src/providers/<family>` 实现 provider 并注册（见[接入新模型](../models/adding-a-model.md)）。两者都不触碰 scheduler、workloads、runtime 或服务层。
 
-- **新增后端（`crates/backend/<name>`）**：实现 `infer-spi::BackendProvider`（含精简后的 `StateReservation` 三方法接口）与 `infer-spi::KernelProvider`，复用 `infer-gpu-api`（批次槽与 pool 准入/淘汰）、`infer-kernel-api`（ABI 与 kernel 注册）、`infer-sampling`（如需设备侧/草稿采样）和 `infer-speculation`（推测解码的门控、接受判定与采样时间线，后端只实现草稿/验证执行与状态提交）；接上 `infer-backend-conformance` 共享一致性套件，在 `crates/service/cli/src/backend/` 注册选择入口。不碰 `scheduler`、`workloads`、`runtime`、`model/recipes` 或服务层。
-- **新增模型（`crates/model/package/src/providers/<family>`）**：按系列组织，实现 `infer-spi::ModelProvider` + `infer-models::ModelFamily`（用正交 `ModelSpec::causal` / `ModelSpec::bidirectional` 自由组合 `LanguageModel` / `Embedding` / `Rank` / 多模态能力，GGUF/MLX 格式适配作为可选方法挂在同一家族上），在 `providers/registry.rs` 的 `builtin_families()` 注册这一处（如需全新拓扑则在 `crates/model/recipes` 补充纯 IR 配方）；多模态编码器图像预处理通过 `infer_model_input::vision::prepare_encoder_image` 等模型无关入口暴露，不修改 `frontdoor`、`runtime` 或 `scheduler`。完整接入流程见 [新增模型家族接入指南](../models/adding-a-model.md)。
-
-- 队列与调度策略归 `scheduler`；runtime 的 `pipeline/scheduling` 只负责把请求、就绪视图和资源结果接到策略，不另建一套队列。
+- 队列与调度策略归 `scheduler`；runtime 的 `pipeline/scheduling` 只把请求、就绪视图和资源结果接到策略，不另建队列。
 - KV 的逻辑分配与所有权归 `state`；backend 负责设备内存与复制执行；runtime 负责资源票据与请求生命周期的协调。
 
 ## 模型执行与设备实现的边界
