@@ -1,0 +1,81 @@
+# 第 11 章 后端契约与扩展
+
+正式设备后端是 NVIDIA CUDA 与 Apple Metal。CPU 标量参考算子位于 `crates/testing/cpu`，只用于测试与数值对照，不注册为后端。本章说明后端的能力模型、选择方式、执行契约、kernel ABI，以及新增一个后端需要做什么。
+
+## 11.1 能力与目录
+
+`DeviceCapabilities.backend` 是带 payload 的 `DeviceBackend`：`Cuda(NvidiaCapabilities)` 或 `Metal(MetalCapabilities)`，没有平行的厂商身份字段；`CapabilityRequirements.backend` 同样携带后端专属要求，跨后端匹配会被拒绝。
+
+| 分组 | 内容 |
+|---|---|
+| Common | device、dtype、memory 与公共诊断 |
+| CUDA | compute capability、Tensor Core、warp、graph、TMA / cluster、pinned / IPC / NVLink |
+| Metal | SIMD、storage 与 Apple GPU 专属要求 |
+| Backend API / SPI | compile、allocation、submit / poll、资源确认、recipe 与生命周期 |
+
+能力定义放在 IR 的 hardware 子模块，执行器、loader 与设备 FFI 放在 `crates/backend/<name>`，CLI 的选择 adapter 放在 `crates/service/cli/src/backend`。目录与注册约定见 [Backend 分组说明](../../crates/backend/README.md)。
+
+## 11.2 选择与隔离
+
+发布版提供 `--backend auto|cuda|metal`：`auto` 按 CUDA → Metal 选择已实现且可用的设备，无可用设备时返回 Unsupported。CUDA 需要编译时启用 `cuda` feature，并通过设备与模型能力检查。`--device N` 选择后端可见集合内的设备序号，并在启动日志、调优身份与健康检查中保持显式。
+
+`ModelIr` / `DataflowGraph` 描述共有语义，`KernelRegistration` / `ExecutionProgram` 绑定后端。编译与执行都校验能力、精度、kernel 与 program target；更换后端需要重新编译，checkpoint 不能跨后端恢复。权重格式的支持由 `BackendProvider::formats()` 声明，例如 Metal 能加载 MLX 仿射量化，CUDA 不能，CUDA 打开 MLX 包会在加载前显式拒绝。
+
+Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer 与 handle 留在后端，公共 trace / probe / stats 留在 IR。前缀缓存的匹配、预算、LRU 与统计统一在 `PrefixCache<V, M>`，后端通过 `PrefixPolicy` 选择索引、实现 `PrefixReuse<V>` 获取 lease 或恢复设备快照，见 [KV Cache 与前缀复用](../architecture/kv-manager.md)。
+
+后端可以通过 `ExecutionProfileInspection.concurrency` 发布加载期推导出的显存界限、计算 / 带宽拐点和实际选定的宽度。runtime 先保留完成协议容量作为请求上限，再在创建 scheduler workspace 与主机完成缓冲之前应用后端建议与较小的显式上限。未报告建议的后端只受资源准入与给定上限约束，不宣称并发已调优。
+
+## 11.3 执行契约
+
+- **一个后端同时只有一个 compute flight。** ticket 绑定 owner 与不复用的 generation，重复或跨 owner 消费会失败。
+- **完成在 fence 之后。** 结果、游标与资源视图在最终 stream fence 成功、且 ticket 被消费后发布。ticket 丢弃、取消和 CPU 返回都不释放仍在使用的设备或 pinned 缓冲；无法确认 fence 时保留所有物理 owner，后端进入故障隔离，禁止复用状态。
+- **非阻塞提交。** CUDA 的 prefill、首次 slot 绑定、普通 decode、私有程序与推测解码的 draft / verify / rollback 共用一个有所有权的执行 future；每次 poll 只推进已经就绪的阶段，设备完成通知唤醒 device owner 线程。加载、分配与图捕获在加载或资源准入阶段完成，不进入 compute flight。
+- **有界复用。** readback 使用有界、可复用的 pinned 缓冲；图回放、D2D 绑定、草稿追赶与状态恢复保持同一 stream 的顺序。
+- **Metal 的共享存储仍需同步。** shared storage 用于 CPU / 设备可见数据，private storage 用于设备私有数据；共享地址仍须遵守完成与 reader 生命周期，见 [Apple 资源同步文档](https://developer.apple.com/documentation/metal/resource-synchronization)。
+
+### 资源报价
+
+资源报价必须覆盖实际选中的执行路径，包括临时 workspace、保留内存、主机镜像与重新捕获。CUDA 的图捕获、projection workspace 与新序列报价共用 `ProgramGeometry`：验证图与宽 / 窄 prompt 图各自记录实际捕获行数；宽窄之间的若干档 prompt 图共享最宽档的 arena 与 split-K partials（前缀视图），只各自分配循环 workspace。复用缓存的 shell 不意味着保留的内存免费；`state_reservation_bytes_for` 与实际 reserve 使用同一算法。报价是已知分配加驱动 headroom 的保守上界，不能称作实测增量显存。
+
+`serve` 在监听前按零需求报价捕获共享池，首个请求即可绑定槽位；调优 worker 与一次性命令不预先捕获。请求保留的 KV 页覆盖实际 prompt 加最大输出长度，物理空闲页与逻辑上下文容量分别统计；超出共享池容量的请求走私有报价与回收路径。活动状态、slot lease 或设备 flight 未完成时不重建池。
+
+## 11.4 Kernel ABI
+
+dense dataflow kernel 的参数在 `infer-kernel-api` 的 `abi` 模块定义一次：每个 kernel 读两个由 32 位标量组成的参数块，一个是节点准备时算好的算子参数（`LinearArgs`、`AttentionArgs` 等），一个是每次 dispatch 变化的 `RowSpan`（行数、首行、位置）。`NodeArgs::lower` 把 `TensorNode` 降为这些参数块，后端不再各自解释 `TensorOp`。绑定槽（`Binding`）、存储编码（`StorageEncoding`）与函数码同样在这里定义。
+
+`abi::header()` 生成对 MSL、CUDA C++ 与 HIP C++ 都有效的 C 声明，提交为 `crates/backend/kernel-api/include/infer_abi.h`，单元测试保证它与 Rust 定义一致。长尾算子的逐元素标量数学（激活、softcap、门控更新等）写在同目录的 `infer_math.h`，CUDA 与 Metal 的 kernel 都 include 它，只各自写索引、归约与启动；共享函数按 IR 的逐步舍入写，不用 `fma`，两边编译都关闭快速数学。后端只决定启动几何（每行多少工作项、线程组形状），不改变参数语义。
+
+融合模式定义在 `infer_ir::FusedRun`：一次融合的语义就是被覆盖节点的组合，识别规则（结构、形状一致、中间张量在 run 之后无读者、输入都来自 run 之前）只写一份。后端注册了对应 kernel 就融合执行，否则逐节点执行，这是图的合法形态而不是回退。
+
+## 11.5 新增后端是填空题
+
+两个后端会写出语义相同的代码，这段代码就属于平台层。一个新后端（例如 ROCm）只应实现：
+
+| 必须实现 | 内容 |
+|---|---|
+| 设备原语 | buffer 分配（device / shared / pinned host）、异步拷贝、队列提交、fence（poll 与完成回调唤醒 owner）、设备属性（内存、带宽、各 dtype 算力、SIMD 宽度） |
+| 可选能力 | 图录制与回放、时间戳采样 |
+| kernel | 对平台层定义的每个 kernel ABI 给出实现并注册（dtype、编码、形状与能力要求、可调参数） |
+| kernel 装载 | 源码或二进制到可启动对象 |
+
+执行器、批布局、KV 与前缀、准入报价、并发推导、采样、推测编排、融合识别、tuning 协议与一致性测试都由平台层提供一次。平台层的设计约束是：热路径零动态分发（执行器对设备泛型单态化，kernel 启动表在加载期解析成数组）；ABI 单一来源；按能力选择 kernel，没有匹配就在编译期报错；后端特有的整段子图优化作为“融合算子的一个 kernel”注册，不阻碍平台层。目前 CUDA 与 Metal 仍各自保留部分执行器逻辑，向平台层收敛的方向见[演进方向](../appendix/roadmap.md)。
+
+新增后端的步骤：
+
+1. 在对应分组定义能力、要求与 loader，公共结构不增加厂商专属字段。
+2. 实现编译、权重上传、状态报价与 recipe、资源确认、submit / poll 与 fence / reader 契约。
+3. 注册匹配目标的 kernel，通过独立数值、状态不变性、取消 / 排空与跨 owner 拒绝测试，并接入 `infer-backend-conformance` 共享一致性套件。
+4. 接入 CLI 选择、硬件门禁、profile 与性能报告；未经实机执行的能力保持明确的 Unsupported。
+
+## 11.6 能力边界
+
+| 范围 | 边界 |
+|---|---|
+| Attention | 通用 dense attention 覆盖 F32、padded head ≤256；paged / 量化 KV、MLA 与稀疏 / 线性 attention 由各模型路径专门实现，不冒充通用 dense SDPA |
+| 执行 | 单 compute flight 的非阻塞 submit / poll；多 flight 重叠执行尚未实现 |
+| 精度与设备 | 按能力与模型的 `PrecisionPolicy` 选择；数值通过不代表编译器生成了预期指令，未在实机验收的架构不宣称支持 |
+| 模型与模态 | 内置 provider 与算子覆盖有限，不保证任意 HF 包可运行；音频与混合 image / video prompt 未覆盖 |
+| 扩展 | DP 通过每进程单设备部署；TP / PP / PD、offload 与动态加载（C ABI / WASM）未实现 |
+| 性能 | 单模型、单设备的实验不能代表通用的 P99 或吞吐；CPU 分配门禁只覆盖指定路径 |
+
+GPU profile 记录 command buffer 或图的时间，OpTrace 记录 CPU encoding，二者都不能当作逐 kernel 的 GPU counter；逐节点设备计时用 `--device-timing node`。CUDA 的分层与改动入口见 [CUDA 后端](cuda.md)，Metal 见 [Metal 后端](metal.md)。

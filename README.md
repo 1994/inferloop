@@ -77,7 +77,7 @@ Unsupported architectures fail explicitly at load. Validate a checkpoint before 
 | `GET /v1/models` | Served model identity |
 | `/native/v1/*` | Native generate, embed, rerank, and decision endpoints plus runtime inspection and device timelines |
 
-Unsupported request fields are rejected with typed errors rather than silently ignored. See the [OpenAI API guide](docs/guides/openai-api.md) and [vision guide](docs/guides/vision.md).
+Unsupported request fields are rejected with typed errors rather than silently ignored. See the [OpenAI API guide](docs/serving/openai-api.md) and [vision guide](docs/models/multimodal.md).
 
 ## Engine highlights
 
@@ -91,11 +91,7 @@ Unsupported request fields are rejected with typed errors rather than silently i
 
 ## Performance
 
-All published numbers come from repeated release runs on documented hardware, commands, and workloads with raw timing breakdowns recorded in dedicated performance reports:
-
-- **[Qwen4-35B-A3B Performance Report](docs/plans/performance/qwen4-35b-a3b.md)** — RTX 5090 release benchmarks for `Qwen4-35B-A3B-NVFP4 + DFlash2` (**`503.0 tok/s`** math, **`255.7 tok/s`** Rust code, up to **`926.5 tok/s`** median / **`928.4 tok/s`** peak on high-acceptance workloads, **`7.77 ms`** full step / `7.52 ms` p10 with `6.60 ms` 40-layer verification and `0.98 ms` draft propose), `Qwen4-35B-A3B-NVFP4` Solo (`4.28 ms` clean GPU step), and `Qwen4-35B-A3B-UD-Q4_K_S` GGUF (`4.32 ms` clean step).
-- **[EmbeddingGemma 2 Performance Report](docs/plans/performance/embedding-gemma2.md)** — RTX 5090 and Apple Silicon benchmarks across single-request batching, high-concurrency serving (up to `387k tok/s` and `3,876 QPS`), multimodal image+text embeddings, and cross-generation `sm_80`–`sm_120` verification.
-- **[Performance Baseline Contract](docs/plans/performance/baseline.md)** · **[GGUF Grouped-Int Plan](docs/plans/performance/gguf-grouped-int.md)** · **[Roadmap](docs/plans/README.md)**.
+Performance is an acceptance criterion for every change. The [performance tuning part](docs/performance/README.md) of the documentation covers the measurement contract, load-time autotuning, checklists for new hardware and models, and the findings and rejected approaches from past tuning work. Reproducible benchmark evidence lives under [`benchmarks/`](benchmarks/baselines/README.md).
 
 ## Common options
 
@@ -134,7 +130,7 @@ Hosts without a supported GPU can still build, lint, and run host reference test
 ./bin/infer --backend cuda serve --package /path/to/model
 ```
 
-See the [packaging guide](docs/guides/packaging.md).
+See the [packaging guide](docs/engineering/build-and-packaging.md).
 
 ## Architecture
 
@@ -145,7 +141,7 @@ Model     Safetensors and GGUF packages, provider registry, execution graph, com
 Backend   CUDA (cuTile / CUDA C++ PTX) and Metal (MSL) kernels
 ```
 
-Model providers own topology, weight semantics, and draft graphs. The compiler lowers graphs through a shared IR and kernel contract, keeping model names and GPU marketing names out of the scheduler and device executors. GGUF checkpoints are adapted into the same package interface so the execution stack stays unified. Details: [code layout](docs/architecture/layout.md), [backend contracts](docs/architecture/backends.md), [runtime](docs/architecture/runtime.md).
+Model providers own topology, weight semantics, and draft graphs. The compiler lowers graphs through a shared IR and kernel contract, keeping model names and GPU marketing names out of the scheduler and device executors. GGUF checkpoints are adapted into the same package interface so the execution stack stays unified. Details: [code layout](docs/architecture/layout.md), [backend contracts](docs/backends/overview.md), [runtime](docs/architecture/runtime.md).
 
 ## Limits
 
@@ -158,14 +154,13 @@ Model providers own topology, weight semantics, and draft graphs. The compiler l
 
 ## Documentation
 
-Start at the [documentation index](docs/README.md). Most in-depth architecture and performance documents are written in Chinese.
+Start at the [documentation index](docs/README.md). The documentation is organized as a book and written in Chinese.
 
-- [Development](docs/guides/development.md) · [Quality gates](docs/guides/quality-gates.md)
-- [Model execution](docs/guides/model-execution.md) · [Adding a model](docs/guides/adding-a-model.md)
-- [OpenAI-compatible API](docs/guides/openai-api.md) · [Vision](docs/guides/vision.md)
-- [CUDA performance](docs/guides/cuda-performance.md) · [Tuning for new hardware and models](docs/guides/tuning-new-hardware-and-models.md)
-- [Qwen4-35B-A3B benchmark report](docs/plans/performance/qwen4-35b-a3b.md) · [EmbeddingGemma 2 benchmark report](docs/plans/performance/embedding-gemma2.md)
-- [Roadmap](docs/plans/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+- [Development](docs/getting-started.md) · [Quality gates](docs/engineering/quality-gates.md)
+- [Model execution](docs/models/execution.md) · [Adding a model](docs/models/adding-a-model.md)
+- [OpenAI-compatible API](docs/serving/openai-api.md) · [Vision](docs/models/multimodal.md)
+- [Performance methodology](docs/performance/methodology.md) · [CUDA tuning](docs/performance/cuda-tuning.md) · [Tuning findings](docs/performance/findings.md)
+- [Roadmap](docs/appendix/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## License
 

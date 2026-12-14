@@ -45,7 +45,7 @@ Wrap every benchmark with `bash tools/bench/safe-run.sh /usr/bin/python3 tools/b
 
 The safety wrapper requires user systemd and cgroup v2, checks for 48 GiB available RAM at admission, sets `MemoryHigh=28G`, `MemoryMax=32G`, `MemorySwapMax=0`, `OOMPolicy=kill`, a 30-minute deadline, and whole-cgroup termination. The actual child checks the effective limits before executing the command. Compilation uses `MAX_JOBS=1`, `NVCC_THREADS=1`, `FLASHINFER_NVCC_THREADS=1`, `TORCHINDUCTOR_COMPILE_THREADS=1`, and `CARGO_BUILD_JOBS=1`. The monitor aborts when host available memory falls below 8 GiB. The printed unit name can be stopped with `systemctl --user stop <unit>`. These controls reduce host OOM risk; they do not bound device VRAM or memory consumed by unrelated applications. Do not bypass a failed limit check.
 
-On 2026-10-06 the original unbounded FlashInfer FP4 JIT launched 16 CUDA compilation processes and triggered global OOM, killing desktop applications. That interrupted run and the earlier overlapping GPU run are invalid performance samples. Warmup/JIT must complete under the protected wrapper before measurements; any cgroup OOM, memory throttling or timeout must be reported rather than silently retried with higher limits.
+An unbounded FlashInfer FP4 JIT can launch many concurrent CUDA compilation processes and trigger a global host OOM. Warmup/JIT must complete under the protected wrapper before measurements; any cgroup OOM, memory throttling or timeout must be reported rather than silently retried with higher limits.
 
 Run `python3 tools/bench/summarize-hardware.py --report <report.json> --telemetry <telemetry.jsonl> --output <summary.json>` to select only the measured suite window and summarize:
 

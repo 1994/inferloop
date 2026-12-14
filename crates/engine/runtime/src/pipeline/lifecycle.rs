@@ -425,7 +425,7 @@ struct TerminalLine<'a> {
 
 /// Report a finished request exactly once, from the one place a request becomes terminal.
 ///
-/// Field names are a contract (`docs/guides/serving-stability.md`): `phase`, `cancel`, `stage` and
+/// Field names are a contract (`docs/serving/operations.md`): `phase`, `cancel`, `stage` and
 /// `error_code` locate how and where it ended; the rest measure how far it got. Every field is a
 /// static string or an integer, so the line adds no allocation to the successful path.
 fn log_finish(line: &TerminalLine<'_>) {

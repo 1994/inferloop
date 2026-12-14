@@ -1,0 +1,85 @@
+# 第 17 章 权重与 KV 编码
+
+权重格式只是存储方式。适配层把 GGUF、MLX 等格式翻译成普通的 HF 配置与规范张量名，之后的 provider、recipe、编译、后端、推测解码与服务路径与 safetensors 完全相同。某个后端能否执行某种格式，由 `BackendProvider::formats()` 独立声明。
+
+## 17.1 GGUF
+
+平台代码在 `storage::gguf`，不出现模型名；架构适配器在 `providers/<family>/gguf/`，由 `ModelRegistry` 登记。
+
+| 归属 | 内容 |
+|---|---|
+| 平台 | 容器解析、分组整数编码、tokenizer（按 `tokenizer.ggml.pre` 选切分规则）、mmproj 发现 |
+| 平台 | llama.cpp 共有的 block 字段名（`common_block_field`） |
+| 平台 | 尾部 `nextn` block 拆成草稿头（`LayerPlan`） |
+| 平台 | 值变换的逆运算（`1 + w` 的 norm、`-exp(A_log)`），在解码 float 张量时做（`ValueTransform`） |
+| 平台 | 每个存储张量必须有去处；未知张量、重复名、对量化张量做值变换都显式报错 |
+| 平台 | mmproj：时间维 patch 融合成 Conv3D、视觉槽位、按 `clip.projector_type` 选适配器 |
+| 适配器 | 合成 HF 配置；本架构特有的张量名、变换与形状；架构级校验 |
+
+```rust
+pub trait GgufArchitecture: Sync {
+    fn name(&self) -> &'static str;                       // general.architecture
+    fn config(&self, text: &Metadata, tensors: &[TensorSpec], vision: Option<&Metadata>)
+        -> Result<Vec<u8>>;                               // HF config.json
+    fn tensor(&self, tensor: &TensorSpec, layers: &LayerPlan) -> Option<MappedTensor>;
+    fn validate(&self, text: &Metadata, tensors: &[TensorSpec]) -> Result<()> { Ok(()) }
+    fn accepts_vision(&self) -> bool { false }
+}
+```
+
+`GgufProjector` 对视觉编码器做同样的事（几何、张量名、预处理配置）。未登记的架构或 projector 报 Unsupported 并列出已知名字。
+
+新增一个架构：
+
+1. 在 `providers/<family>/gguf/` 写适配器并登记；
+2. `config` 从 `{arch}.*` 元数据合成 provider 能导入的 HF 配置（层数用 `LayerPlan::backbone`，MTP 层数用 `LayerPlan::draft`；缺 `output.weight` 即 tie）；
+3. `tensor` 先查 `common_block_field`，再映射本架构特有字段，对照 llama.cpp `convert_hf_to_gguf.py` 的 `modify_tensors` 写明转换器做了什么；
+4. 转换器做了加载时无法还原的变换时，`validate` 显式 Unsupported；
+5. 在 `crates/model/package/tests/gguf/` 用公开 API 测配置合成与张量映射；用 BF16 GGUF 逐张量对照 safetensors，greedy 输出一致后再测量化文件与 MTP。
+
+## 17.2 分组整数格式
+
+GGML 的 Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K 走同一条路径，每个事实只有一个位置：
+
+| 事实 | 唯一位置 |
+|---|---|
+| 格式标签与几何（code 位宽、group 大小、zero point / bias） | `infer_ir::GroupedIntFormat` |
+| GGML block 的位布局 | `infer_format::gguf::grouped::decode_span`（CPU 参考 `dequantize` 也走它） |
+| 设备布局（packing、tile、term 下标） | `infer_cuda_kernels::contract::{CodePacking, GroupedIntLayout}` |
+| CUDA host 打包 | `loading::GroupedIntTiled`（按 packing 分支，不按格式） |
+| CUDA kernel | `nibble` / `high` / `byte` 家族；group、zero point、高位数与行块高度是 const generic |
+
+每种格式解码为每值一个无符号 code 加每组一个 factor（和 bias）。4-bit code 两个一字节；5/6-bit 的低 4 位同样打包，高 1–2 位放在 nibble 之后的高位平面；8-bit 按字节存放。`GgufPackage` 只返回原始 block，由各后端自己打包，Metal 复用 `decode_span` 与 `GroupedIntFormat`。新增一个与现有 packing 兼容的格式只需：`GroupedIntFormat` 一个变体、`decode_span` 一个分支、后端声明一行。
+
+## 17.3 低比特格式
+
+IQ1/IQ2/IQ3、Q2_0、MXFP4、NVFP4 是向量量化或查表格式：几个值共用一个码本索引。展开成“每值一个 code”会让模型体积膨胀数倍，因此：
+
+- **专家权重保留原始 GGML block**，由 kernel 直接解码；GGUF 的每专家输出 `*.scale` 绑定为专家视图的输出 scale，IR 与 CPU 参考按 `scale[e] * (W_e x)` 实现。
+- **dense 投影**中出现的少量此类张量走“解码 → 8-bit code”路径。
+- `decode_span` 仍为每种格式写一个分支，它是 CPU 参考与 dense 路径的唯一来源；码本表只在 `infer_ir::ggml_codebooks` 定义一次，由 kernel-api 生成给 shader，不手抄第二份。
+
+## 17.4 MLX
+
+MLX 布局是数据，不写代码，照抄 `mlx_lm.models.<model_type>` 的 `sanitize`：
+
+```rust
+pub static ACME_MLX: MlxLayout = MlxLayout {
+    model_type: "acme",
+    renames: &[],                        // 规范名前缀 → 存储名前缀，第一条命中生效
+    root: "",                            // 没有命中改名时加的前缀
+    plus_one_norms: &[],                 // 存成 `1 + w` 的一维 norm 后缀
+    stacked_experts: Some("switch_mlp"), // 路由专家堆叠到的模块
+};
+```
+
+堆叠的专家库（data、scales、biases）由平台按专家切成视图绑定，绑定为 `DeviceWeight::MlxAffine`。只有 Metal 声明支持 MLX。
+
+## 17.5 KV 编码
+
+KV 编码是运行时策略，与权重编码无关，不写进 `WeightEncoding` 或 GGUF 元数据：
+
+- `infer_ir::KvCacheEncoding`：`F32`、`F16`、`Fp8E4m3`。选择顺序：`--kv-cache-dtype` > 包声明（checkpoint 的 `kv_cache_scheme`；GGUF 声明 F16）> F32。包声明了后端存不了的编码时加载前报错。
+- 页字节、前缀与 checkpoint 身份都包含 KV 编码，不同编码之间不复用页；`StateRecipe` 对 attention KV 区域使用独立的元素宽度。
+- CUDA 的 F16 与 FP8 共用同一条“窄 KV”通道（分页、slot 绑定、导出、前缀复制与预算），F16 使用单位 scale；Metal 存 F32 或 F16，以 F32 累加，checkpoint 以 F32 保存页。
+- 块量化 KV（Q8_0 / Q4_0）与 K、V 分别选择尚未实现。

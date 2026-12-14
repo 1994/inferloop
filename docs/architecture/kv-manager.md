@@ -1,4 +1,4 @@
-# KV Cache Manager 与页缓存
+# 第 8 章 KV Cache 与前缀复用
 
 KV 管理分为 scheduler 的逻辑页预算和 backend owner 的物理页 / 私有状态。共享前缀生命周期由 `PrefixCache<V, M>` 管理，`M: PrefixPolicy` 选择匹配与最近使用索引表示，
 `PrefixReuse<V>` 实现后端的获取/恢复操作。`KvPages<P>` 在此之上组合 BlockPool，
@@ -31,7 +31,7 @@ PrefixCache<V, M>
 - hook 的成功边界由后端资源协议定义：共享页是获取有效 lease 后返回句柄，Metal 随后在 command
   buffer 编码复制；CUDA 当前同步恢复并 drain 后返回。失败时后端须回滚自己的引用/排队工作，
   或将部分恢复的 destination 标为 poisoned 并 settle 复制，公共层不虚构 GPU fence 完成。
-- 不兼容的长快照不阻止选取较短的兼容快照。CUDA 不再 take/reinsert，也不在兼容性检查前增加 hit。
+- 不兼容的长快照不阻止选取较短的兼容快照。CUDA 不 take/reinsert，也不在兼容性检查前增加 hit。
   两种策略使用相同 publication、资源 hook、统计和 LRU 语义。`PrefixRecency` 只定制
   最近使用索引的表示，不参与预算、资源释放或 hit 提交；CUDA 的成功查询不新增树节点分配。
   扫描策略发布时按完整 tokens 去重，使用不复用的实例内 ID，不计算长 token 指纹。
@@ -48,7 +48,7 @@ PrefixCache<V, M>
 | `pin` / `release` | GPU copy / reader 期间保留；最后一个 fence 与引用归零后可回收 |
 | `inspect` / `check_owners` | 冷路径核对 unique block、refcount、generation、owner 与 cache |
 
-lease 为 `(OwnerId, index, generation)`，跨池、旧 generation 和重复确认都会被拒绝。pool owner 不可 clone，页表使用设备 `u32` index。逻辑增页是批次事务：物理编码失败时回滚新增 lease 与页表；已发布的设备操作保留其 pin 直到 fence。引用计数校验使用固定 marker，append / COW 使用常驻 lease scratch。分配证据范围见 [CPU 性能测量](../guides/cpu-performance.md)。
+lease 为 `(OwnerId, index, generation)`，跨池、旧 generation 和重复确认都会被拒绝。pool owner 不可 clone，页表使用设备 `u32` index。逻辑增页是批次事务：物理编码失败时回滚新增 lease 与页表；已发布的设备操作保留其 pin 直到 fence。引用计数校验使用固定 marker，append / COW 使用常驻 lease scratch。分配证据范围见 [CPU 性能测量](../engineering/quality-gates.md)。
 
 ## StateRecipe 与预算
 
@@ -73,4 +73,4 @@ active 与 cache 可以共享同一块，容量按 unique block 统计；pinned 
 
 quiescent checkpoint 冷读回实际状态并记录共享页关联；恢复时先校验身份、shape、有限值、容量、generation 与 payload 一致性，再创建新池，同一共享页只分配一次。失败保留现有状态；prefix cache 与 debug history 不作为恢复缓存。
 
-当前物理分配与淘汰的 owner 位于 backend。统一到 scheduler 决策 ledger、异构状态组、分层 offload 与远程 PD transfer 的目标见[能力边界](backends.md)。
+分层 offload（主机内存、本地盘）、异构状态组与远程 PD 传输的方向见[演进方向](../appendix/roadmap.md)。

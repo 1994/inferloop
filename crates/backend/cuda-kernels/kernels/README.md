@@ -17,7 +17,7 @@
 `cuda-oxide`（`oxide-attention`）已退役，原有 canonical FP8 SIMT attention 及其变体
 （`simt-attention`、`shared-attention`、`vector-attention`、`vector-attention-combined`）
 全部以 CUDA C++ 源码维护，并在构建期编译为支持 `sm_80+`（Ampere / Ada / Hopper / Blackwell）
-的压缩多架构 `.fatbin`。详见[技术选型复核](../../../../docs/research/cuda-kernel-engineering-2026-10-23.md#技术选型复核)。
+的压缩多架构 `.fatbin`。详见 [CUDA 后端](../../../../docs/backends/cuda.md#124-制品)。
 
 不同 dtype、KV 布局、硬件能力和数值 profile 仍然需要不同算法。`shared`、`vector`、
 `combined` 是同一 canonical 合同下的实现变体；FlashInfer（BF16 / FP16 prefill 与 FP8/BF16 QSA）是不同数值/调度合同。
@@ -71,7 +71,7 @@ make update-flashinfer FLASHINFER_REV=v0.7.7
 2. 在新输出目录生成候选，保留完整日志。`rebuild` 用于复现冻结制品；源码改变时应在
    独立候选目录运行相应生成器，不把 `verify` 失败解释为可以刷新所有哈希。
 3. 对候选进行独立数值、CUDA Graph、完整模型质量和服务性能验收；方法见
-   [CUDA 性能指南](../../../../docs/guides/cuda-performance.md)。
+   [CUDA 性能指南](../../../../docs/performance/cuda-tuning.md)。
 4. 审查源码、产物和新证据后更新 provenance/manifest，以及必要的运行时 fingerprint。
 
 完整性校验与字节重建证明的是来源和复现能力。它们不会自动提升质量资格，也不能代替

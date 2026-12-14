@@ -32,4 +32,4 @@ replays. `Recording` says where it goes: a cuTile scope, or a driver stream that
 `pool_gemv_bf16` is the worked example: the host records it through the contract on the inference
 path, and `examples/aot-pool-gemv.rs` captures and replays the AOT version on a device.
 
-See `docs/plans/engineering/cuda-kernel-provider.md` for the target dimensions and extension rules.
+See `docs/backends/cuda.md` for the target dimensions and extension rules.

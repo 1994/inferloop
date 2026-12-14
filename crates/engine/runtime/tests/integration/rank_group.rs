@@ -1,5 +1,5 @@
 //! The group protocol a tensor-parallel backend owes the engine, pinned on host doubles before any
-//! device code exists (`docs/plans/engineering/parallelism.md`, P0.4).
+//! device code exists (`docs/backends/parallelism.md`, section 14.2).
 use infer_ir::FinishedState;
 use infer_test_support::fixtures as support;
 

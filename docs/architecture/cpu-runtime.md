@@ -1,6 +1,6 @@
-# CPU 控制与资源生命周期
+# 第 5 章 CPU 控制与资源生命周期
 
-本文说明 GPU 引擎的 CPU 控制、准备、提交与交付契约。具体执行器能力见 [Backend](backends.md)，计量范围见 [CPU 性能测量](../guides/cpu-performance.md)。
+本文说明 GPU 引擎的 CPU 控制、准备、提交与交付契约。具体执行器能力见[后端契约](../backends/overview.md)，计量范围见 [CPU 性能测量](../engineering/quality-gates.md)。
 
 ## Owner 与线程预算
 
@@ -33,7 +33,7 @@ flowchart LR
 
 每个 GPU shard 一个 scheduler 与 device owner，固定 worker 在启动时创建。CPU 重任务不得进入 Tokio 网络任务或 scheduler。准备、输出、交付、观测与库内部线程池统一核算可用核预算，避免嵌套并行。多 GPU 按 device 分片，跨 shard 状态转移先排空在途引用。
 
-物理 lease 决策 ledger 的目标 owner 是 scheduler，设备只维护执行镜像；当前实际边界见 [KV Manager](../architecture/kv-manager.md)。
+物理 lease 决策 ledger 的 owner 是 engine，设备只维护执行镜像；边界见 [KV Cache 与前缀复用](kv-manager.md)。
 
 ## 队列与背压
 
@@ -107,4 +107,4 @@ Metal 的 shared/private storage 遵守 UMA 读写与完成契约，共享地址
 
 owner 有进展时处理有限工作，无工作时根据通知或 deadline park。等待前 arm、重读 wake epoch 与 lane，避免 lost wake。callback 只更新预留的原子状态并唤醒；adaptive poll 与短 spin 有预算，其延迟计入 completion detection。
 
-Linux 在继承的 cpuset 内选择不同物理核，先设置 NUMA 策略再初始化/first touch，并报告实际放置；macOS 只承诺 QoS/affinity hint。部署规则见 [Linux 指南](../guides/linux.md)。
+Linux 在继承的 cpuset 内选择不同物理核，先设置 NUMA 策略再初始化/first touch，并报告实际放置；macOS 只承诺 QoS/affinity hint。部署规则见[运行与运维](../serving/operations.md#cpu-放置与-numa)。

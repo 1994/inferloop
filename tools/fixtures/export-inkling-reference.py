@@ -1,6 +1,6 @@
 """Export an end-to-end Inkling 2 reference from llama.cpp: prompt tokens, greedy tokens, top-k.
 
-The server is the independent reference for `docs/plans/engineering/inkling2.md` (K0): it is
+The server is the independent Inkling 2 reference (`docs/models/adding-a-model.md`): it is
 started here on a GGUF artifact, queried with fixed raw prompts at temperature 0, and stopped.
 The output records the artifact and llama.cpp identities beside the cases so a later comparison
 can refuse a mismatched reference.

@@ -2,7 +2,7 @@
 
 本目录保存 cuTile Rust 投影算子的可复现基线。所有数字只适用于记录的合成形状与同步提交流程，不是模型吞吐，也不是自动回归阈值。
 
-新的正式测试、服务基线与 vLLM 对齐统一按 [性能基线方案](../../docs/plans/performance/baseline.md) 执行。本目录的投影记录保持自己的历史条件，不能补齐缺失的服务矩阵；更早的 debug 样本仅保留为历史证据，不参与正式 release 对比。
+新的正式测试、服务基线与 vLLM 对齐统一按 [性能基线方案](../../docs/performance/methodology.md) 执行。本目录的投影记录保持自己的历史条件，不能补齐缺失的服务矩阵；更早的 debug 样本仅保留为历史证据，不参与正式 release 对比。
 
 已验收的服务基线保存在 [serving/](serving/README.md)，由 [freeze-baseline.py](../../tools/bench/freeze-baseline.py) 写出，并可用 `--verify` 复核哈希。
 
@@ -25,7 +25,7 @@ release 复测中，`17408 × 5120` BF16 投影的 `4 × 128` 配置为 0.187120
 bash tools/bench/cuda-baseline.sh 17408 5120 artifacts/cuda-confirmation 16 256
 ```
 
-脚本拒绝覆盖已有输出目录，并保存二进制与源码哈希、工具链、构建日志、GPU 前后快照与原始样本。构建前提与 GPU 遥测位置见 [CUDA 性能指南](../../docs/guides/cuda-performance.md)。
+脚本拒绝覆盖已有输出目录，并保存二进制与源码哈希、工具链、构建日志、GPU 前后快照与原始样本。构建前提与 GPU 遥测位置见 [CUDA 性能指南](../../docs/performance/cuda-tuning.md)。
 
 ## 测量边界
 

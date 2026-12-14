@@ -5,9 +5,9 @@
 ## 结构导航
 
 目录职责、一次 launch 的路径、制品规则和“改 X 动哪里”的决策表见
-[CUDA 后端分层与改动入口](../../../docs/architecture/cuda-layers.md)。没有 Tile IR 的 CUDA 环境
+[CUDA 后端分层与改动入口](../../../docs/backends/cuda.md)。没有 Tile IR 的 CUDA 环境
 （12.9 / L20）如何接入同一套 engine，见
-[CUDA AOT kernel provider 与 12.9 设备接入方案](../../../docs/plans/engineering/cuda-kernel-provider.md)。
+[CUDA 后端](../../../docs/backends/cuda.md)。
 
 ## Kernel 工程入口
 
@@ -50,9 +50,9 @@ FlashInfer multi-arch fatbins (`flashinfer-prefill`、`flashinfer-qsa`) 随构�
 - BF16/FP8/NVFP4 投影、设备驻留 prefill/decode、状态/图复用与受限连续解码批处理。
 - 可选贪心 MTP，由能力声明、draft 深度、容量与采样参数共同约束；输出仍需与关闭 MTP 的 target 路径对齐。
 - 通用 dense attention 位于 `attention`，契约来自 `infer-kernel-api`；Candle 只存在于隔离 benchmark。
-- 图像视觉塔与 MRoPE 通过专用示例验证，使用范围和复现方法见 [图像指南](../../../docs/guides/vision.md)。
+- 图像视觉塔与 MRoPE 通过专用示例验证，使用范围和复现方法见 [图像指南](../../../docs/models/multimodal.md)。
 
-当前同步 provider、设备采样、跨设备和完整服务性能的限制见 [Backend](../../../docs/architecture/backends.md)。kernel 正确性不等于完整模型质量或生产吞吐。
+当前同步 provider、设备采样、跨设备和完整服务性能的限制见 [Backend](../../../docs/backends/overview.md)。kernel 正确性不等于完整模型质量或生产吞吐。
 
 ## 自动 tile 选择
 
@@ -120,7 +120,7 @@ kernel 的 K 累积顺序相同。
 | `cuda-model-smoke` | 完整模型诊断与 MTP 对照 |
 | `cuda-mma-probe` / `cuda-mlp-check --pdl` | lowering 与可选 PDL 能力探针 |
 
-示例先通过 `cargo build --locked --release -p infer-backend-cuda --features cuda --example <name>` 构建，再通过 `tools/bench/safe-run.sh` 执行。数值与性能测量规范见 [CUDA 性能指南](../../../docs/guides/cuda-performance.md)。
+示例先通过 `cargo build --locked --release -p infer-backend-cuda --features cuda --example <name>` 构建，再通过 `tools/bench/safe-run.sh` 执行。数值与性能测量规范见 [CUDA 性能指南](../../../docs/performance/cuda-tuning.md)。
 
 ## 职责
 

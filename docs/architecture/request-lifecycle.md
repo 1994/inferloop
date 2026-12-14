@@ -1,4 +1,4 @@
-# 请求生命周期
+# 第 6 章 请求生命周期
 
 Frontdoor 管理请求进入 Engine 之前的连接与准备，Engine 管理 accepted 请求的状态与资源。`infer-scheduler` 提供队列与索引，Runtime 提交生命周期变化，backend 与 worker 确认实际执行和消费。
 
@@ -42,4 +42,4 @@ Restore 校验当前 schema、精确 weights/program/backend、workload/cost/adm
 
 Journal 保留 Submit / Tick / Quiesce / Cancel / Drain / CostFeedback 与调用方单调时钟。回放使用记录中的成本输入；历史截断会报告 dropped。异步 GPU 由哪个 tick 观察到可能变化，因此输出语义与控制记录分别核验。
 
-物理页、prefix 与 restore 的安全条件见 [KV Manager](kv-manager.md)，线程与确认协议见 [CPU 设计](cpu-runtime.md)。
+物理页、prefix 与 restore 的安全条件见 [KV Manager](kv-manager.md)，线程与确认协议见 [CPU 控制与资源生命周期](cpu-runtime.md)。

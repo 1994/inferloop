@@ -1,4 +1,4 @@
-# Runtime 执行与观测
+# 第 4 章 Runtime 执行与观测
 
 Runtime 协调请求、调度、状态、设备和 workload。它只通过 SPI 依赖 backend，不导入具体执行器；职责入口见[代码布局](layout.md)。
 
@@ -11,9 +11,9 @@ preparation → resource quote/reserve → ready queues → plan/validate
 ```
 
 - `SchedulerOwner` 单写请求、队列和逻辑状态；`DeviceSubmitOwner` 单写 device/context、物理 buffer 与 ticket。
-- preparation、output、delivery、collector 与 query 使用有界独立执行单元。Tokio 处理网络等待，长期 owner 使用普通线程，具体协议见 [CPU 设计](cpu-runtime.md)。
+- preparation、output、delivery、collector 与 query 使用有界独立执行单元。Tokio 处理网络等待，长期 owner 使用普通线程，具体协议见 [CPU 控制与资源生命周期](cpu-runtime.md)。
 - `Engine::tick_into` 先处理完成与 control，再推进资源、规划和提交。GPU 在途期间可构造独立请求的 provisional N+1 plan；提交前重新检查 ready / resource / cost / config epoch。
-- 当前设备 compute depth 为 1，一个批次内可以有多个请求。
+- 设备 compute depth 为 1，一个批次内可以有多个请求。
 - 资源报价与 Reserve / Reset / Prefix / Release 通过 typed command/reply pool 协调。满队列保留意图并重试，确认身份后才提交状态。
 - 独立 output worker 处理 sampling 与 projection，逐请求确认；慢 reader 不会阻塞同批其他请求的完成。
 
@@ -23,7 +23,7 @@ preparation → resource quote/reserve → ready queues → plan/validate
 
 backend 必须检查全部有效 logits 有限，并保留 F32 total-order 与最低索引并列规则。output worker 再验证 workload、sampling 条件、词表范围、空 logits 与输出容量，按 accepted prefix、next token 的顺序交付。存在 penalty 等不适用条件时继续使用 CPU sampling；旧序列化结果缺少 next token 时按原路径处理。
 
-CUDA 的必要 hidden readout 与 I32 token readout 共享 stream 和 completion fence，pinned 资源在完成前保留。当前支持范围与性能验证见[完整 GPU token readout 实验](../archive/research/cuda-full-device-token-readout-2026-10-12.md)。
+CUDA 的必要 hidden readout 与 I32 token readout 共享 stream 和 completion fence，pinned 资源在完成前保留。
 
 ## 故障与排空
 
@@ -49,4 +49,4 @@ CUDA 的必要 hidden readout 与 I32 token readout 共享 stream 和 completion
 
 HTTP 接收 W3C version 00 `traceparent`，非法值忽略。OTLP JSON 表达已保留的 request span，cursor 按 Engine session 隔离；导出格式不等于已实现网络 exporter 或重试。backend timing 区分 CPU encoding、CPU wall 与 GPU command 三类时间。
 
-接口见[开发指南](../guides/development.md)，源码关联与实验见 [Agent](agent.md)，验收目标见[能力边界](backends.md)。
+HTTP 观测接口见[构建与运行](../getting-started.md#24-原生-http-接口)，源码关联与配置实验见[诊断控制面](diagnostics.md)，设备能力边界见[后端契约](../backends/overview.md)。

@@ -62,7 +62,7 @@ editing its directory. Preserve unrelated work in the checkout.
   for a concrete need; do not create parallel implementations of existing ownership or policy.
 
 For changes across layers, check [code layout](docs/architecture/layout.md) and
-[backend contracts](docs/architecture/backends.md).
+[backend contracts](docs/backends/overview.md).
 
 ## Rust and API design
 
@@ -207,10 +207,10 @@ For lifetime changes, follow [request lifecycle](docs/architecture/request-lifec
   statistics. Separate operator, model, and serving results; report regressions per case.
   A faster microbenchmark is not proof of a faster service.
 
-Use the [performance baseline contract](docs/plans/performance/baseline.md) for comparisons.
+Use the [performance baseline contract](docs/performance/methodology.md) for comparisons.
 
 When bringing up new hardware or a new model, or tuning the default path, follow
-[tuning new hardware and models](docs/guides/tuning-new-hardware-and-models.md): what
+[tuning new hardware and models](docs/performance/cuda-tuning.md): what
 load-time autotuning already measures, the checklists, the fixed-work and profile tools,
 and the hardcoded constants that should become derivations. Prefer a derivation from
 device and model properties, then load-time measurement; never ship a tuning knob as an
@@ -232,7 +232,7 @@ environment variable.
   files outside `tests/`, phantom `tests/` directories without production files, `#[path]`
   test mounts, or cross-directory `../` includes. Shared cross-crate cases and doubles go in
   dev-only crates under `crates/testing/`. Existing `#[path]` mounts are migrating per the
-  [test layout plan](docs/plans/engineering/test-layout.md); the inventory only lets them
+  [test layout plan](docs/engineering/testing.md); the inventory only lets them
   shrink. Register targets and update the test inventory when collection changes; do not
   silently lose cases.
 - Cover relevant feature/target combinations. Use deterministic inputs, bounded waits,
@@ -243,7 +243,7 @@ environment variable.
   host unsafe abstractions; it does not validate device execution.
 - Use repository entry points instead of blanket `--all-features`, which can pull CUDA
   Toolkit requirements into host checks. Toolchain and command details live in
-  [quality gates](docs/guides/quality-gates.md) and the [Makefile](Makefile).
+  [quality gates](docs/engineering/quality-gates.md) and the [Makefile](Makefile).
 
 | Change | Required validation |
 |---|---|

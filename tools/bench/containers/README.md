@@ -7,7 +7,7 @@ bbtree 0.1.5、btree-slab 0.6.1、hashbrown 0.17.1、ahash 0.8.12。
 
 ```sh
 cargo build --locked --release --manifest-path tools/bench/containers/Cargo.toml
-# Linux：按本机拓扑选择一个性能核；45 机器使用 CPU 8。
+# Linux：按本机拓扑选择一个性能核。
 taskset -c 8 tools/bench/containers/target/release/infer-container-bench > containers.json
 INFER_CONTAINER_PREFIX_ONLY=1 taskset -c 8 \
     tools/bench/containers/target/release/infer-container-bench > prefix.json
@@ -33,8 +33,7 @@ cargo clippy --locked --manifest-path tools/bench/containers/Cargo.toml --all-ta
 默认编译选项不加 target-cpu=native；仅绑定逻辑 CPU，不关闭 SMT、睿频或桌面任务。
 测量噪声与硬件范围必须随结果说明，不能把 README 的宣传倍数当作项目实测。
 
-45 机器的结果、保留决策与证据见[容器评估](../../../docs/research/container-performance-2026-10-24.md)
-与[前缀指纹评估](../../../docs/research/prefix-fingerprint-2026-10-24.md)。
+容器选择与前缀指纹的结论见[已验证的结论](../../../docs/performance/findings.md#298-主机侧数据结构)。
 
 
 ## 共享前缀生命周期
@@ -51,6 +50,3 @@ taskset -c 8 tools/bench/containers/target/release/examples/prefix_lifecycle > l
 新策略查询断言不发生分配；输出包含每轮分配、释放和 checksum。
 两种实现均使用 u64 payload，不能代表真实 CUDA Tensor 布局、设备复制或完整服务路径。
 退役 token buffer 释放计入发布时间，输入分配与设备快照捕获不计入。
-
-[评估与全部退化场景](../../../docs/research/shared-prefix-lifecycle-2026-10-24.md)
-包含默认页缓存的独立基线对比与缺失证据。

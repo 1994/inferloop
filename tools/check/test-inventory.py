@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Inventory the Rust test corpus and hold the migration ratchet.
 
-The test-layout plan (`docs/plans/engineering/test-layout.md`) retires inline `#[test]`, `#[path]`
+The test-layout plan (`docs/engineering/testing.md`) retires inline `#[test]`, `#[path]`
 mounts, and standalone `tests.rs` / `*_tests.rs` / `*_check.rs` files: following Tokio's layout,
 private unit tests live in `<module_dir>/tests/mod.rs` (plus `<topic>.rs` submodules) next to the
 existing production module (`#[cfg(test)] mod tests;`), and public-API tests live under `tests/`.

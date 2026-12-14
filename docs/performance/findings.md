@@ -1,0 +1,71 @@
+# 第 29 章 已验证的结论与否决方案
+
+本章汇总调优中得到的、对后续工作有指导意义的结论：瓶颈通常在哪里、哪些手段有效、哪些方案已被测量否决。数值是量级参考，绑定特定模型与硬件（以 RTX 5090 / sm_120 为主）；用于判断方向，不替代对当前代码的重新测量。原始证据在 `benchmarks/` 与对应 PR。
+
+## 29.1 先找对瓶颈
+
+- **画像会过期。** 一次优化之后，占比最高的算子可能完全换了（例如长上下文 prefill 中 GDN 从“约一半”降到 4%，attention 升到 70%）。每轮候选都基于当前代码重新 profile，不依据旧画像排优先级。
+- **先区分带宽、指令与固定开销。** 长上下文 attention 的 NCU 显示 DRAM 利用率不到 1%、LSU 与 FMA 管线约一半，属于片上访问与依赖瓶颈，不能按带宽问题处理；GDN 验证的耗时来自每个候选几次依赖的跨线程归约，而不是读状态的流量（带宽下限只有实测的十分之一）。存在 bank conflict 或低效指令，不等于它是主要延迟来源。
+- **核对 kernel 时间与墙钟。** decode 的 GPU kernel 时间合计等于墙钟时，瓶颈在 kernel 本身，优化 launch 或 host 无效；反之先查主机空洞。
+- **用逐节点计时定位。** `--device-timing node`、`fixed-work-serving.py --profile` 加 `graph-profile-summary.py` 按图与算子类型汇总；profile 运行本身会扰动计时，只用于定位。
+
+## 29.2 decode
+
+- **并行度不足是最常见的问题。** 每个 (行, head) 一个 warp 的 decode attention 只占满少数 SM，其余空闲，且耗时随上下文线性增长；一个 CTA 处理 16 输出行、沿 K 串行的 GEMV 在 2048 输出时不足一个 wave，只到 roofline 的 30% 左右。先把工作拆到至少一个 SM wave（按 KV 分块的 split、按行拆 tile 给多个 CTA），再谈指令优化。
+- **向量化加载与多行复用。** 量化 GEMV 逐字节读 block 时带宽只有峰值的四分之一；128-bit（`uint4` / `float4`）合并加载、每次加载服务多行输出是主要手段。MoE 专家 kernel 直接从 E2M1 / E4M3 解码到 FP16 并用 128B 合并加载，可以接近显存带宽。
+- **小算子多就融合。** 每 token 数千个 graph 节点时，norm、softcap、clip、拼接、路由压缩等小 kernel 合计可达总时间的 15–20%。融合路由（softmax + top-k + 唯一专家压缩到单 CTA）、在验证 kernel 里直接写出提交所需的 staged 缓冲（消除 D2D 拷贝节点）、用单启动的确定性 split-K（尾块原子计数器 + 固定顺序归约）替代独立的 reduce 启动，都是有效的模式。
+- **主机步间空洞。** 稳态 decode 中避免逐步 `cuMemGetInfo`、配置字符串克隆与不必要的 host 回调：fence 先用非阻塞 `cuStreamQuery`，流已完成就跳过回调；GPU 已裁决的 plain-greedy token 直接在同一 scheduler tick 内提交并派发下一步，不经输出线程往返。每一项都在每 token 数百微秒量级。
+- **与主计算无依赖的状态提交可以放到辅助流。** recurrent 的 conv / delta 提交捕获到辅助 stream，与草稿提议并行，主流在下次读取状态前用 event 等待；主机不阻塞。
+- **寄存器与 spill 是硬约束。** 新 kernel 先在单层计时上胜过现有 kernel，并核对 `0 B spill` 与捕获后的池宽度：一次寄存器溢出让 capture 超出池预算，池被重新规划为 1 个 slot，端到端吞吐降到四分之一。
+
+## 29.3 prefill
+
+- **不要逐行发 GEMV。** 把 prompt 行块逐行交给 GEMV 会把整份权重读 `rows` 次，量化模型的 prefill 因此慢一个数量级；行块必须走矩阵 kernel。不足整块的尾部走谓词化 load / store 时可能比满块还慢，需要专门的窄档。
+- **prompt GEMM 的 tile 随行数分档。** 128 行 tile 让 256 行 chunk 变成两个 CTA，减少同一权重 tile 的重复读取；但不能把 decode 与验证也换成宽 tile（decode 会明显变慢）。宽窄档由自动调优在具体形状上选择。
+- **多档 prompt 图。** 在宽、窄图之间再捕获几档减半宽度的图，每块 prompt 在能容纳它的最窄图上重放；各档共享最宽档的 arena，只各自分配循环 workspace。短 prompt 的 prefill 因此显著缩短，KV 容量不变。
+- **长前缀之后的 prefill 吞吐**是多轮 agent 的主要剩余成本，应单独 profile。
+
+## 29.4 精度路线
+
+- 在消费级 Blackwell 上，“不降精度的张量核仿真 FP32”（3xTF32、BF16x9）相对 F32 CUDA core 没有量级优势；attention 的大幅加速只存在于原生 BF16 / FP8 张量核。数据中心卡的算力比例不同，结论可能反转。
+- 低精度 attention 改变数值，按任务质量非劣检验放行（见[性能测量方法](methodology.md#276-任务质量非劣检验)）；目标图的 FP8-KV prefill 使用 BF16 FA4 kernel 就是这样进入默认路径的。逐题回归上界的旧门会否决双向翻转，已被非劣检验取代。
+- 改变累加顺序的批宽差异会让贪心输出在数百 token 后分叉，这是预期现象，不是回归。
+
+## 29.5 推测解码与状态回滚
+
+- 推测的收益按完整周期时间除以实际新发布的 token 数判断。验证宽度、slot 数与回滚策略要同时看：snapshot 与 replay 的比较固定在同一 provider、同一宽度与 slots 下。
+- GDN 的 chunked 验证（三角求解）在 cuTile 中比手写串行验证更慢：约 60 次 16 行张量核乘积的固定延迟超过 24 次归约。实际采用的是在串行验证 kernel 的序言里用检查点加记录在寄存器重建状态，flush 融合进验证，游标由主机维护。记录用 F32 以与寄存器值逐位一致。
+- 激活参数小的混合 MoE（每步权重读取小、GDN 状态读写占比高）是输入缓存重放最有收益的场景；大 dense 模型上收益可能被 Fold 抵消。
+- 能与目标 head 精确对照的剪枝（例如只在候选集合上算 LM head、并保证与完整 head 的 argmax 相同）可以同时加速草稿与验证；不精确的 shortlist 只能用于草稿。
+
+## 29.6 容量与并发
+
+- 资源报价的大头往往是激活 arena，而不是 KV；在报价里减免 KV 是减错了项。
+- 加大单槽 token 上限或槽数并不能提升并发：前者让准备阶段挂起，后者撞上状态账目的硬上限。并发应来自按实际长度逐页报价、按需增长的页与共享池，这些已是默认路径。
+- 共享 arena 加偏移表的方案曾引发草稿路径的设备越界，未能定位，已放弃。
+
+## 29.7 启动
+
+热启动的主要成本曾经是：为了计算调优键，每个候选 kernel 都跑一遍 cuTile 前端（Rust → Tile IR → bytecode）。kernel 身份缓存（L1 key → L2 key，写在 `$XDG_CACHE_HOME/infer-cuda/kernel-identities/`）消除了这部分；草稿头 BF16 → FP8 的主机量化改用位运算（round-to-nearest-even、饱和到 ±448）而不是码表二分查找；准备戳剔除只影响服务的参数（`--listen`、`--served-model-name`、`--storage` 等），换端口不再重跑调优。剩余成本是 kernel 编译前端、池图捕获、缓存选择的逐位校验与权重 IO，前两者需要 AOT kernel 才能消除。
+
+## 29.8 主机侧数据结构
+
+- 调度索引使用预热节点的 `btree-slab`；通用 B-tree 替代品没有 reserve 接口，需要新增 unsafe 页池，实测收益不足以支持。
+- 前缀缓存的摘要索引用 `AHashMap`，LRU 用独立的 `(touch_clock, digest)` 有序集合，淘汰顺序不依赖哈希迭代。
+- 前缀指纹只用于实例内的内存索引，每次命中都先比较完整 tokens，所以不需要密码学哈希：两个不同种子的 64-bit aHash 组成 128-bit 指纹即可，碰撞只损失命中率，不会绕过 token 校验。
+- 快速非密码学哈希只用于受信任的内部键；来自请求输入的键保留默认哈希器。
+
+## 29.9 否决档案
+
+以下方向已被测量否决，不要换个名字重做；若条件变化需要重开，先说明哪个前提变了：
+
+| 方向 | 否决原因 |
+|---|---|
+| 单独的逆布局 K gather 生产者（消除 2 路 shared 写冲突） | 真实输入只快约 0.5%，未达每项至少 2% 的门 |
+| GDN 的 QT16、tiled / WY / prepared 变体 | 任务质量失败 |
+| 优先削减 GDN launch 数 | 当前占比约 4%，收益太小 |
+| 通用 NVFP4 split-K 默认 | 合成权重微基准中 gate 最佳候选仍慢约 16%（down 快约 11%，需实际权重、临时内存与质量验收后单独评估） |
+| cuBLASLt 委派、SDPA 深流水、delta 代数重写等一批 GEMM / attention 改写 | 未带来端到端收益 |
+| 加大单槽 token 上限 / 槽数提并发 | 见 29.6 |
+| 共享 arena + 偏移表 | 设备越界，未定位 |
+| 跨引擎“仿真 FP32 张量核”追平 attention | 见 29.4 |
