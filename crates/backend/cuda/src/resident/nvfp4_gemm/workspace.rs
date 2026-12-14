@@ -652,6 +652,65 @@ impl Workspace {
         Ok(())
     }
 
+    /// Down projection of a gated MLP: quantize `silu(gate) * up` straight into block-scaled
+    /// FP8 codes and scales, then dispatch through cuBLASLt (Hopper/B200) or native FP8 MMA.
+    pub(crate) fn record_swiglu_fp8_input(
+        &mut self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        weight: &ProjectionWeight,
+        gate: Buffer<'_, f32>,
+        up: Buffer<'_, f32>,
+        output: RowMajor<'_, f32>,
+        columns: usize,
+    ) -> Result<()> {
+        let ProjectionWeight::Fp8Block(w, block_scale, compact_scale) = weight else {
+            return Err(capture_error("FP8 block workspace weight"));
+        };
+        let rows = output.rows;
+        // The fused codes overwrite the shared FP8 buffers; no reuse permit may span them.
+        self.quant_reuse.clear();
+        let scale_columns = fp8_scale_columns(weight, columns);
+        let (q, qs) = self
+            .fp8
+            .get(&(rows, columns, scale_columns))
+            .ok_or_else(|| capture_error("FP8 quantization workspace missing"))?;
+        let (q, qs) = (q.operand(), qs.operand());
+        let use_block_lt = build_block_gemm(weight, (q, qs), output, columns)
+            .is_some_and(|gemm| self.vendor_fp8.can_record_block(gemm));
+        let kind = if use_block_lt {
+            Fp8QuantKind::BlockTransposed {
+                block: FP8_BLOCK_COLUMNS,
+            }
+        } else {
+            Fp8QuantKind::Block {
+                block: FP8_BLOCK_COLUMNS,
+            }
+        };
+        contract
+            .projection
+            .quantize_swiglu_fp8(
+                scope,
+                &Fp8QuantPlan {
+                    kind,
+                    rows,
+                    columns,
+                },
+                q,
+                qs,
+                (gate, up),
+            )
+            .map_err(capture_error)?;
+        record_fp8_block_gemm(
+            (contract, scope),
+            &self.vendor_fp8,
+            (w, block_scale, compact_scale.as_ref()),
+            (q, qs),
+            output,
+            (rows, columns),
+            use_block_lt,
+        )
+    }
+
     pub(super) fn record_fp8_input(
         &mut self,
         (contract, scope): (&Kernels, &Recording<'_>),
@@ -789,12 +848,59 @@ fn build_block_gemm<'a>(
 fn record_fp8_block_dispatch(
     (contract, recording): (&Kernels, &Recording<'_>),
     vendor_fp8: &vendor_fp8::Support,
-    (w, block_scale, compact_scale): (&Matrix<f8e4m3fn>, &Matrix<f32>, Option<&Matrix<f32>>),
+    weights: (&Matrix<f8e4m3fn>, &Matrix<f32>, Option<&Matrix<f32>>),
     input: Buffer<'_, f32>,
     (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
     output: RowMajor<'_, f32>,
     (rows, columns): (usize, usize),
     (use_block_lt, reuse): (bool, bool),
+) -> Result<()> {
+    let use_vendor = use_block_lt && weights.2.is_some();
+    if !reuse {
+        let kind = if use_vendor {
+            Fp8QuantKind::BlockTransposed {
+                block: FP8_BLOCK_COLUMNS,
+            }
+        } else {
+            Fp8QuantKind::Block {
+                block: FP8_BLOCK_COLUMNS,
+            }
+        };
+        contract
+            .projection
+            .quantize_fp8(
+                recording,
+                &Fp8QuantPlan {
+                    kind,
+                    rows,
+                    columns,
+                },
+                q,
+                qs,
+                input,
+            )
+            .map_err(capture_error)?;
+    }
+    record_fp8_block_gemm(
+        (contract, recording),
+        vendor_fp8,
+        weights,
+        (q, qs),
+        output,
+        (rows, columns),
+        use_vendor,
+    )
+}
+
+/// Dispatch an already-quantized block-scaled FP8 activation through cuBLASLt or native FP8 MMA.
+fn record_fp8_block_gemm(
+    (contract, recording): (&Kernels, &Recording<'_>),
+    vendor_fp8: &vendor_fp8::Support,
+    (w, block_scale, compact_scale): (&Matrix<f8e4m3fn>, &Matrix<f32>, Option<&Matrix<f32>>),
+    (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
+    output: RowMajor<'_, f32>,
+    (rows, columns): (usize, usize),
+    use_block_lt: bool,
 ) -> Result<()> {
     if use_block_lt && let Some(compact) = compact_scale {
         let gemm = BlockGemm {
@@ -805,15 +911,10 @@ fn record_fp8_block_dispatch(
             output: output.buffer,
             extents: [rows, output.columns, columns],
         };
-        return record_fp8_block_vendor(
-            (contract, recording),
-            vendor_fp8,
-            gemm,
-            input,
-            (q, qs),
-            (rows, columns),
-            reuse,
-        );
+        if !vendor_fp8.record_block(recording, gemm)? {
+            return Err(capture_error("vendor block FP8 record"));
+        }
+        return Ok(());
     }
     let mma_weight = match compact_scale {
         Some(compact) if rows >= FP8_MMA_MIN_ROWS => WeightRef::Fp8Block128 {
@@ -830,89 +931,10 @@ fn record_fp8_block_dispatch(
         weight: buffer(w)?,
         scales: buffer(block_scale)?,
     };
-    record_fp8_block(
-        (contract, recording),
-        mma_weight,
-        fallback_weight,
-        input,
-        (q, qs),
-        (output.buffer, output.columns),
-        (rows, columns),
-        reuse,
-    )
-}
-
-/// Hardware block-scaled FP8 via self-verified cuBLASLt (`BLK128x128_32F x VEC128_32F`).
-fn record_fp8_block_vendor(
-    (contract, recording): (&Kernels, &Recording<'_>),
-    vendor_fp8: &vendor_fp8::Support,
-    gemm: BlockGemm<'_>,
-    input: Buffer<'_, f32>,
-    (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
-    (rows, columns): (usize, usize),
-    reuse: bool,
-) -> Result<()> {
-    if !reuse {
-        contract
-            .projection
-            .quantize_fp8(
-                recording,
-                &Fp8QuantPlan {
-                    kind: Fp8QuantKind::BlockTransposed {
-                        block: FP8_BLOCK_COLUMNS,
-                    },
-                    rows,
-                    columns,
-                },
-                q,
-                qs,
-                input,
-            )
-            .map_err(capture_error)?;
-    }
-    if !vendor_fp8.record_block(recording, gemm)? {
-        return Err(capture_error("vendor block FP8 record"));
-    }
-    Ok(())
-}
-
-/// Native block-scaled FP8 GEMM, reusing identical quantized activations across adjacent projections.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Block-scaled capture takes distinct compact MMA and expanded fallback weight descriptors"
-)]
-fn record_fp8_block(
-    (contract, recording): (&Kernels, &Recording<'_>),
-    mma_weight: WeightRef<'_>,
-    fallback_weight: WeightRef<'_>,
-    input: Buffer<'_, f32>,
-    (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
-    (output, outputs): (Buffer<'_, f32>, usize),
-    (rows, columns): (usize, usize),
-    reuse: bool,
-) -> Result<()> {
-    if !reuse {
-        contract
-            .projection
-            .quantize_fp8(
-                recording,
-                &Fp8QuantPlan {
-                    kind: Fp8QuantKind::Block {
-                        block: FP8_BLOCK_COLUMNS,
-                    },
-                    rows,
-                    columns,
-                },
-                q,
-                qs,
-                input,
-            )
-            .map_err(capture_error)?;
-    }
     let plan = GemmPlan {
         main_loop: GemmLoop::Plain,
         rows,
-        outputs,
+        outputs: output.columns,
         columns,
         tile: native_tile(rows),
     };
@@ -922,7 +944,7 @@ fn record_fp8_block(
             .gemm_fp8(
                 recording,
                 &plan,
-                output,
+                output.buffer,
                 (q, qs),
                 fallback_weight,
                 Some(FP8_BLOCK_COLUMNS),
@@ -932,7 +954,7 @@ fn record_fp8_block(
     let mma = contract.projection.gemm_fp8_mma(
         recording,
         &plan,
-        output,
+        output.buffer,
         (q, qs),
         mma_weight,
         Some(FP8_BLOCK_COLUMNS),
@@ -943,7 +965,7 @@ fn record_fp8_block(
             .gemm_fp8(
                 recording,
                 &plan,
-                output,
+                output.buffer,
                 (q, qs),
                 fallback_weight,
                 Some(FP8_BLOCK_COLUMNS),

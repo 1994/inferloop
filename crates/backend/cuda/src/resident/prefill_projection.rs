@@ -4,6 +4,7 @@ use super::buffers::{RowMajor, buffer};
 use super::projection_lowering::{Format, Lowering, Mode, lower};
 use super::prompt_scratch::Partials;
 use super::{ProgramWeights, capture::error};
+use crate::constants::FP8_BLOCK_COLUMNS;
 use crate::constants::PREFILL_GEMM_TILE_K;
 use crate::constants::PREFILL_GEMM_TILE_N;
 use crate::constants::PREFILL_LANES;
@@ -38,8 +39,23 @@ const NARROW_DENSE_TILE: [usize; 2] = [PREFILL_LANES, 16];
 /// replaces, then the gate and up tensors it reads.
 type Swiglu = (usize, usize, infer_core::TensorId, infer_core::TensorId);
 
-/// Target-graph NVFP4 down projections whose input is `silu(gate) * up` with no other reader of
-/// the `SiLU` or product rows. Their prompt capture quantizes straight from gate and up.
+/// Target-graph NVFP4 and block-scaled FP8 down projections whose input is `silu(gate) * up` with
+/// no other reader of the `SiLU` or product rows. Their prompt capture quantizes straight from
+/// gate and up.
+const fn supports_swiglu(
+    weight: Option<&ProjectionWeight>,
+    activation: Option<program::ActivationQuantization>,
+) -> bool {
+    match (weight, activation) {
+        (Some(weight), Some(program::ActivationQuantization::Fp4(_))) => weight.is_nvfp4(),
+        (
+            Some(ProjectionWeight::Fp8Block(w, ..)),
+            Some(program::ActivationQuantization::Fp8Token),
+        ) => w.columns().is_multiple_of(FP8_BLOCK_COLUMNS),
+        _ => false,
+    }
+}
+
 fn swiglu_plan(
     graph: &infer_ir::DataflowGraph,
     weights: &ProgramWeights,
@@ -56,13 +72,9 @@ fn swiglu_plan(
     };
     for (index, node) in graph.nodes.iter().enumerate() {
         if node.op != TensorOp::Linear
-            || !weights
-                .projections
-                .get(&node.inputs[1])
-                .is_some_and(ProjectionWeight::is_nvfp4)
-            || !matches!(
+            || !supports_swiglu(
+                weights.projections.get(&node.inputs[1]),
                 weights.activation_quantization(node.inputs[1]),
-                Some(program::ActivationQuantization::Fp4(_))
             )
         {
             continue;
@@ -80,6 +92,7 @@ fn swiglu_plan(
             if let Some(&silu) = producer.get(&activated)
                 && graph.nodes[silu].op == TensorOp::Silu
                 && sole(activated, multiply)
+                && producer.get(&up).is_none_or(|&up_idx| up_idx < silu)
             {
                 plan.insert(index, (silu, multiply, graph.nodes[silu].inputs[0], up));
                 break;
@@ -377,11 +390,6 @@ fn record_swiglu(
     weights: &ProgramWeights,
     nvfp4: &mut nvfp4_gemm::Workspace,
 ) -> Result<bool> {
-    let Some(program::ActivationQuantization::Fp4(scale)) =
-        weights.activation_quantization(node.inputs[1])
-    else {
-        return Ok(false);
-    };
     let weight = weights
         .projections
         .get(&node.inputs[1])
@@ -392,16 +400,34 @@ fn record_swiglu(
     let gate = arena.activation(gate).map_err(error)?;
     let columns = gate.len() / width;
     let up = arena.activation(up).map_err(error)?;
-    nvfp4.record_swiglu_input(
-        (&weights.kernels, scope),
-        weight,
-        scale,
-        gate,
-        up,
-        output,
-        columns,
-    )?;
-    Ok(true)
+    match weights.activation_quantization(node.inputs[1]) {
+        Some(program::ActivationQuantization::Fp4(scale)) => {
+            nvfp4.record_swiglu_input(
+                (&weights.kernels, scope),
+                weight,
+                scale,
+                gate,
+                up,
+                output,
+                columns,
+            )?;
+            Ok(true)
+        }
+        Some(program::ActivationQuantization::Fp8Token)
+            if matches!(weight, ProjectionWeight::Fp8Block(..)) =>
+        {
+            nvfp4.record_swiglu_fp8_input(
+                (&weights.kernels, scope),
+                weight,
+                gate,
+                up,
+                output,
+                columns,
+            )?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Zero-copy prompt GEMM: the batched input slot holds all 32 rows and the

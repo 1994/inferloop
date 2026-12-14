@@ -434,6 +434,21 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::quantize_fp8"))
     }
 
+    /// [`Self::quantize_fp8`] of `silu(gate) * up`, block-scaled only.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn quantize_swiglu_fp8(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp8QuantPlan,
+        codes: Buffer<'_, Fp8>,
+        scales: Buffer<'_, f32>,
+        inputs: (Buffer<'_, f32>, Buffer<'_, f32>),
+    ) -> Result<()> {
+        let _ = (recording, plan, codes, scales, inputs);
+        Err(unsupported("Projection::quantize_swiglu_fp8"))
+    }
+
     /// FP8 GEMM over prepared activation codes. Without `block`, `codes.1` holds one scale per row
     /// and the weight's scales one per output; with it, both hold one per `block` columns.
     /// # Errors

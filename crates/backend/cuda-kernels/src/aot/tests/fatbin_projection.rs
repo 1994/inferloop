@@ -1388,10 +1388,111 @@ fn run_fp8_mma_blk128_case(
 fn fatbin_projection_fp8_mma_blk128_compact_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;
-    // m16 (16 rows), m32 (64 rows), m64 (256 rows, 2048 outputs) with L4 = 4 padded stride.
+    // m16 (16 rows), m32 (64 rows), m64 interior (512x2048, 128 CTAs), and m64 boundary (515x2051, 153 CTAs).
     run_fp8_mma_blk128_case(&device, proj.as_ref(), (16, 192, 256, 4), false);
     run_fp8_mma_blk128_case(&device, proj.as_ref(), (64, 256, 256, 4), false);
-    run_fp8_mma_blk128_case(&device, proj.as_ref(), (256, 2048, 512, 4), true);
+    run_fp8_mma_blk128_case(&device, proj.as_ref(), (512, 2048, 256, 4), true);
+    run_fp8_mma_blk128_case(&device, proj.as_ref(), (515, 2051, 256, 4), false);
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_projection_fp8_swiglu_block_quant_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let (rows, cols, block) = (17usize, 512usize, 128usize);
+    let blocks = cols / block;
+    let gate: Vec<f32> = (0..rows * cols)
+        .map(|i| (idx_f32((i * 7) % 29) - 14.0) * 0.25)
+        .collect();
+    let up: Vec<f32> = (0..rows * cols)
+        .map(|i| (idx_f32((i * 11) % 23) - 11.0) * 0.25)
+        .collect();
+    let mut exp_scales = vec![0.0f32; rows * blocks];
+    let mut exp_codes = vec![0u8; rows * cols];
+    for r in 0..rows {
+        for b in 0..blocks {
+            let base = r * cols + b * block;
+            let mut vals = Vec::with_capacity(block);
+            let mut amax = 0.0f32;
+            for c in 0..block {
+                let v = silu(gate[base + c]) * up[base + c];
+                amax = amax.max(v.abs());
+                vals.push(v);
+            }
+            let scale = (amax / 448.0f32).max(1.0e-12f32);
+            exp_scales[r * blocks + b] = scale;
+            let inv = 1.0f32 / scale;
+            for (c, &v) in vals.iter().enumerate() {
+                exp_codes[base + c] = f32_to_fp8((v * inv).clamp(-448.0f32, 448.0f32));
+            }
+        }
+    }
+
+    let d_gate = device.upload(gate).expect("gate");
+    let d_up = device.upload(up).expect("up");
+    let d_codes_rm = device.zeros::<f8e4m3fn>(rows * cols).expect("codes_rm");
+    let d_scales_rm = device.zeros::<f32>(rows * blocks).expect("scales_rm");
+    let d_codes_t = device.zeros::<f8e4m3fn>(rows * cols).expect("codes_t");
+    let d_scales_t = device.zeros::<f32>(blocks * rows).expect("scales_t");
+
+    run_graph(&device, |rec| {
+        proj.quantize_swiglu_fp8(
+            rec,
+            &Fp8QuantPlan {
+                kind: Fp8QuantKind::Block { block },
+                rows,
+                columns: cols,
+            },
+            d_codes_rm.operand(),
+            d_scales_rm.buffer(),
+            (d_gate.buffer(), d_up.buffer()),
+        )?;
+        proj.quantize_swiglu_fp8(
+            rec,
+            &Fp8QuantPlan {
+                kind: Fp8QuantKind::BlockTransposed { block },
+                rows,
+                columns: cols,
+            },
+            d_codes_t.operand(),
+            d_scales_t.buffer(),
+            (d_gate.buffer(), d_up.buffer()),
+        )
+    })
+    .expect("quantize_swiglu_fp8_block");
+
+    let read_codes = |buf: &Allocation<f8e4m3fn>| -> Vec<u8> {
+        device
+            .read(buf)
+            .expect("read codes")
+            .into_iter()
+            .map(f8e4m3fn::to_bits)
+            .collect()
+    };
+    let codes_rm = read_codes(&d_codes_rm);
+    let codes_t = read_codes(&d_codes_t);
+    assert_eq!(codes_t, codes_rm);
+    for (idx, (&got_bits, &exp_bits)) in codes_rm.iter().zip(exp_codes.iter()).enumerate() {
+        let got_val = fp8_to_f32(got_bits);
+        let exp_val = fp8_to_f32(exp_bits);
+        assert!(
+            (got_val - exp_val).abs() <= 0.125,
+            "swiglu fp8 code mismatch at {idx}: got {got_val} (0x{got_bits:02x}) vs exp {exp_val} (0x{exp_bits:02x})"
+        );
+    }
+    let scales_rm = device.read(&d_scales_rm).expect("read scales_rm");
+    let scales_t = device.read(&d_scales_t).expect("read scales_t");
+    assert_close(&scales_rm, &exp_scales, 1e-6, "swiglu_fp8_block_scales");
+    for r in 0..rows {
+        for b in 0..blocks {
+            assert_eq!(
+                scales_t[b * rows + r].to_bits(),
+                scales_rm[r * blocks + b].to_bits(),
+                "swiglu transposed scale mismatch at ({r}, {b})"
+            );
+        }
+    }
 }
 
 #[test]

@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 38] = [
+const ENTRIES: [&str; 40] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -47,6 +47,7 @@ const ENTRIES: [&str; 38] = [
     "proj_quantize_swiglu",
     "proj_quantize_fp8_row",
     "proj_quantize_fp8_block",
+    "proj_quantize_swiglu_fp8_block",
     "proj_dense_bf16",
     "proj_dense_bf16_mma",
     "proj_dense_bf16_mma_narrow",
@@ -61,6 +62,7 @@ const ENTRIES: [&str; 38] = [
     "proj_gemm_fp8_mma_m16_blk128",
     "proj_gemm_fp8_mma_blk128",
     "proj_gemm_fp8_mma_m64_blk128",
+    "proj_gemm_fp8_mma_m64_blk128_aligned",
     "proj_gemv_fp8_m1",
     "proj_gemv_fp8_m8",
     "proj_nvfp4_w4a32",
@@ -110,6 +112,7 @@ const fn fp8_mma_dispatch(
     outputs: usize,
     block_scaled: bool,
     uniform_block128: bool,
+    aligned_m64_blk128: bool,
 ) -> (&'static str, usize, usize, u32) {
     let m32_ctas = outputs.div_ceil(TILE_OUTPUTS_MMA) * rows.div_ceil(TILE_ROWS_MMA);
     if rows <= MMA_FP8_M16_MAX_ROWS || (rows <= TILE_ROWS_MMA && m32_ctas < MMA_FP8_SATURATION_CTAS)
@@ -128,7 +131,9 @@ const fn fp8_mma_dispatch(
     }
     let m64_ctas = outputs.div_ceil(TILE_OUTPUTS_MMA_M64) * rows.div_ceil(TILE_ROWS_MMA_M64);
     if rows >= MMA_FP8_M64_MIN_ROWS && m64_ctas >= MMA_FP8_SATURATION_CTAS {
-        let entry = if uniform_block128 {
+        let entry = if aligned_m64_blk128 {
+            "proj_gemm_fp8_mma_m64_blk128_aligned"
+        } else if uniform_block128 {
             "proj_gemm_fp8_mma_m64_blk128"
         } else if block_scaled {
             "proj_gemm_fp8_mma_m64_blk"
@@ -482,6 +487,58 @@ fn launch_quantize_fp4(
             Argument::I32(idx(rows)?),
             Argument::I32(idx(columns)?),
         ],
+    )
+}
+
+fn launch_quantize_fp8_block(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    (rows, columns, block, transposed): (usize, usize, usize, bool),
+    (codes, scales): (Buffer<'_, Fp8>, Buffer<'_, f32>),
+    (primary, up): (Buffer<'_, f32>, Option<Buffer<'_, f32>>),
+) -> Result<()> {
+    if rows == 0 || columns == 0 || block == 0 || !columns.is_multiple_of(block) {
+        return Err(Error::invalid("FP8 block quantize geometry"));
+    }
+    let groups = columns / block;
+    let _ = codes.require("FP8 codes", rows * columns)?;
+    let _ = scales.require("FP8 scales", rows * groups)?;
+    let _ = primary.require("FP8 input", rows * columns)?;
+    recording.retain(codes);
+    recording.retain(scales);
+    recording.retain(primary);
+    let threads = if block == QUANTIZE_FP8_WARP_BLOCK {
+        QUANTIZE_FP8_BLOCK_THREADS
+    } else {
+        THREADS_1D
+    };
+    let mut args = vec![
+        Argument::buffer(codes),
+        Argument::buffer(scales),
+        Argument::buffer(primary),
+    ];
+    let entry = if let Some(up) = up {
+        let _ = up.require("FP8 SwiGLU up", rows * columns)?;
+        recording.retain(up);
+        args.push(Argument::buffer(up));
+        "proj_quantize_swiglu_fp8_block"
+    } else {
+        "proj_quantize_fp8_block"
+    };
+    args.extend([
+        Argument::I32(idx(rows)?),
+        Argument::I32(idx(columns)?),
+        Argument::I32(idx(block)?),
+        Argument::I32(i32::from(transposed)),
+    ]);
+    let func = proj_function(ordinal, entry)?;
+    record_3d(
+        recording,
+        &func,
+        (u32_of(groups)?, u32_of(rows)?, 1),
+        threads,
+        false,
+        args,
     )
 }
 
@@ -1458,52 +1515,32 @@ impl Projection for FatbinProjection {
         scales: Buffer<'_, f32>,
         input: Buffer<'_, f32>,
     ) -> Result<()> {
-        let Fp8QuantPlan {
-            kind,
-            rows,
-            columns,
-        } = *plan;
-        if rows == 0 || columns == 0 {
-            return Err(Error::invalid("FP8 quantize dimensions"));
-        }
-        let _ = codes.require("FP8 codes", rows * columns)?;
-        let _ = input.require("FP8 input", rows * columns)?;
-        recording.retain(codes);
-        recording.retain(scales);
-        recording.retain(input);
-        match kind {
+        match plan.kind {
             Fp8QuantKind::Block { block } | Fp8QuantKind::BlockTransposed { block } => {
-                if block == 0 || !columns.is_multiple_of(block) {
-                    return Err(Error::invalid("FP8 block quantize geometry"));
-                }
-                let groups = columns / block;
-                let _ = scales.require("FP8 scales", rows * groups)?;
-                let threads = if block == QUANTIZE_FP8_WARP_BLOCK {
-                    QUANTIZE_FP8_BLOCK_THREADS
-                } else {
-                    THREADS_1D
-                };
-                let transposed = matches!(kind, Fp8QuantKind::BlockTransposed { .. });
-                let func = proj_function(self.ordinal, "proj_quantize_fp8_block")?;
-                record_3d(
+                let transposed = matches!(plan.kind, Fp8QuantKind::BlockTransposed { .. });
+                launch_quantize_fp8_block(
+                    self.ordinal,
                     recording,
-                    &func,
-                    (u32_of(groups)?, u32_of(rows)?, 1),
-                    threads,
-                    false,
-                    vec![
-                        Argument::buffer(codes),
-                        Argument::buffer(scales),
-                        Argument::buffer(input),
-                        Argument::I32(idx(rows)?),
-                        Argument::I32(idx(columns)?),
-                        Argument::I32(idx(block)?),
-                        Argument::I32(i32::from(transposed)),
-                    ],
+                    (plan.rows, plan.columns, block, transposed),
+                    (codes, scales),
+                    (input, None),
                 )
             }
             Fp8QuantKind::Whole | Fp8QuantKind::Parallel { .. } => {
+                let Fp8QuantPlan {
+                    kind,
+                    rows,
+                    columns,
+                } = *plan;
+                if rows == 0 || columns == 0 {
+                    return Err(Error::invalid("FP8 quantize dimensions"));
+                }
+                let _ = codes.require("FP8 codes", rows * columns)?;
+                let _ = input.require("FP8 input", rows * columns)?;
                 let _ = scales.require("FP8 scales", rows)?;
+                recording.retain(codes);
+                recording.retain(scales);
+                recording.retain(input);
                 let write_scale = match kind {
                     Fp8QuantKind::Parallel {
                         maximum_ready: true,
@@ -1529,6 +1566,30 @@ impl Projection for FatbinProjection {
                 )
             }
         }
+    }
+
+    fn quantize_swiglu_fp8(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp8QuantPlan,
+        codes: Buffer<'_, Fp8>,
+        scales: Buffer<'_, f32>,
+        (gate, up): (Buffer<'_, f32>, Buffer<'_, f32>),
+    ) -> Result<()> {
+        let (block, transposed) = match plan.kind {
+            Fp8QuantKind::Block { block } => (block, false),
+            Fp8QuantKind::BlockTransposed { block } => (block, true),
+            Fp8QuantKind::Whole | Fp8QuantKind::Parallel { .. } => {
+                return Err(Error::invalid("SwiGLU FP8 quantize requires block mode"));
+            }
+        };
+        launch_quantize_fp8_block(
+            self.ordinal,
+            recording,
+            (plan.rows, plan.columns, block, transposed),
+            (codes, scales),
+            (gate, Some(up)),
+        )
     }
 
     fn gemm_fp8(
@@ -1686,8 +1747,19 @@ impl Projection for FatbinProjection {
         recording.retain(codes.1);
         recording.retain(w_codes);
         recording.retain(w_scales);
-        let (entry, tile_m, tile_n, threads) =
-            fp8_mma_dispatch(rows, outputs, block.is_some(), uniform_stride.is_some());
+        let aligned_m64_blk128 = uniform_stride.is_some()
+            && block == Some(QUANTIZE_FP8_WARP_BLOCK)
+            && rows.is_multiple_of(TILE_ROWS_MMA_M64)
+            && outputs.is_multiple_of(TILE_OUTPUTS_MMA_M64)
+            && columns.is_multiple_of(QUANTIZE_FP8_WARP_BLOCK)
+            && ((out.address() | codes.0.address() | w_codes.address()) & (VECTOR_BYTES - 1)) == 0;
+        let (entry, tile_m, tile_n, threads) = fp8_mma_dispatch(
+            rows,
+            outputs,
+            block.is_some(),
+            uniform_stride.is_some(),
+            aligned_m64_blk128,
+        );
         let gx = u32_of(outputs.div_ceil(tile_n))?;
         let gy = u32_of(rows.div_ceil(tile_m))?;
         let mut args = vec![
