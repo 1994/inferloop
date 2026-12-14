@@ -1611,6 +1611,122 @@ fn fatbin_projection_fp8_mma_blk128_fused3_and_active_rows() {
     );
 }
 
+fn verify_fused2_outputs(
+    device: &Device,
+    proj: &dyn Projection,
+    (rows, cols, ns): (usize, usize, [usize; 2]),
+    (d_x_codes, d_x_scales): (&Allocation<f8e4m3fn>, &Allocation<f32>),
+    weight_refs: &[WeightRef<'_>; 2],
+    active_count: usize,
+) {
+    let sentinel = -99.0_f32;
+    let d_ref = ns.map(|n| device.zeros::<f32>(rows * n).expect("ref"));
+    let d_fused_full = ns.map(|n| device.zeros::<f32>(rows * n).expect("fused2_full"));
+    let d_fused = ns.map(|n| device.upload(vec![sentinel; rows * n]).expect("fused2"));
+    let d_meta = device
+        .upload(vec![0i32, i32::try_from(active_count).expect("i32"), 0])
+        .expect("meta");
+    run_graph(device, |rec| {
+        for i in 0..2 {
+            proj.gemm_fp8_mma(
+                rec,
+                &GemmPlan {
+                    main_loop: GemmLoop::Plain,
+                    rows,
+                    outputs: ns[i],
+                    columns: cols,
+                    tile: [64, 128],
+                },
+                d_ref[i].buffer(),
+                (d_x_codes.operand(), d_x_scales.buffer()),
+                weight_refs[i],
+                Some(128),
+            )?;
+        }
+        let fused_plan = GemmPlan {
+            main_loop: GemmLoop::Plain,
+            rows,
+            outputs: ns.iter().sum(),
+            columns: cols,
+            tile: [64, 128],
+        };
+        proj.gemm_fp8_mma_fused2(
+            rec,
+            &fused_plan,
+            [d_fused_full[0].buffer(), d_fused_full[1].buffer()],
+            (d_x_codes.operand(), d_x_scales.buffer()),
+            *weight_refs,
+            None,
+        )?;
+        proj.gemm_fp8_mma_fused2(
+            rec,
+            &fused_plan,
+            [d_fused[0].buffer(), d_fused[1].buffer()],
+            (d_x_codes.operand(), d_x_scales.buffer()),
+            *weight_refs,
+            Some(d_meta.buffer()),
+        )
+    })
+    .expect("fused2 parity");
+    for (i, &n) in ns.iter().enumerate() {
+        let full = device.read(&d_fused_full[i]).expect("read full");
+        let got = device.read(&d_fused[i]).expect("read active");
+        let exp = device.read(&d_ref[i]).expect("read ref");
+        assert_close(&full, &exp, 1e-5, "blk128_fused2_full");
+        assert_close(
+            &got[..active_count * n],
+            &exp[..active_count * n],
+            1e-5,
+            "blk128_fused2_prefix",
+        );
+        assert!(
+            got[256 * n..].iter().all(|v| (v - sentinel).abs() < 1e-6),
+            "fused2 padded M-tiles must stay untouched"
+        );
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_projection_fp8_mma_blk128_fused2_and_active_rows() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let (rows, cols) = (512usize, 512usize);
+    let blocks = cols / 128;
+    let ns = [6144usize, 6144usize];
+    let strides = [4usize, 5usize];
+    let x_codes: Vec<f8e4m3fn> = (0..rows * cols)
+        .map(|i| f8e4m3fn::from_bits(f32_to_fp8((idx_f32(i % 13) - 6.0) * 0.125)))
+        .collect();
+    let x_scales: Vec<f32> = (0..rows * blocks)
+        .map(|i| idx_f32(i % 7).mul_add(0.1, 0.4))
+        .collect();
+    let d_x_codes = device.upload(x_codes).expect("x_codes");
+    let d_x_scales = device.upload(x_scales).expect("x_scales");
+    let w0 = upload_compact_fp8_weight(&device, ns[0], cols, strides[0], 2);
+    let w1 = upload_compact_fp8_weight(&device, ns[1], cols, strides[1], 5);
+    let weight_refs = [
+        WeightRef::Fp8Block128 {
+            weight: w0.0.operand(),
+            scales: w0.1.buffer(),
+            scale_stride: strides[0],
+        },
+        WeightRef::Fp8Block128 {
+            weight: w1.0.operand(),
+            scales: w1.1.buffer(),
+            scale_stride: strides[1],
+        },
+    ];
+    verify_fused2_outputs(
+        &device,
+        proj.as_ref(),
+        (rows, cols, ns),
+        (&d_x_codes, &d_x_scales),
+        &weight_refs,
+        193,
+    );
+}
+
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_fp8_swiglu_block_quant_parity() {

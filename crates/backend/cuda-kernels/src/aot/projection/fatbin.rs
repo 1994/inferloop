@@ -17,8 +17,9 @@ use crate::contract::kernels::{
 };
 use crate::contract::plan::{
     DenseKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, FUSED_THREE_OUTPUTS,
-    Fp4QuantPlan, Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan, GemmPlan, LastRowsKind, LastRowsPlan,
-    LinearRowsPlan, NARROW_GRANULE, PoolGemvPlan, PromptPlan, RowsPlan, SplitGemmPlan, THREE_ROWS,
+    FUSED_TWO_OUTPUTS, Fp4QuantPlan, Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan, GemmPlan,
+    LastRowsKind, LastRowsPlan, LinearRowsPlan, NARROW_GRANULE, PoolGemvPlan, PromptPlan, RowsPlan,
+    SplitGemmPlan, THREE_ROWS,
 };
 use crate::contract::recording::Recording;
 use crate::contract::{MatvecGeometry, ProbeGeometry};
@@ -29,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 41] = [
+const ENTRIES: [&str; 42] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -63,6 +64,7 @@ const ENTRIES: [&str; 41] = [
     "proj_gemm_fp8_mma_blk128",
     "proj_gemm_fp8_mma_m64_blk128",
     "proj_gemm_fp8_mma_m64_blk128_aligned",
+    "proj_gemm_fp8_mma_m64_blk128_fused2",
     "proj_gemm_fp8_mma_m64_blk128_fused3",
     "proj_gemv_fp8_m1",
     "proj_gemv_fp8_m8",
@@ -74,8 +76,10 @@ const ENTRIES: [&str; 41] = [
 ];
 
 const THREADS_1D: u32 = 256;
-/// Threads per CTA (`1` warp) for vectorized `block == 128` FP8 block quantization.
-const QUANTIZE_FP8_BLOCK_THREADS: u32 = 32;
+/// Warps per CTA for vectorized `block == 128` FP8 block quantization.
+const QUANTIZE_FP8_BLOCK_WARPS: usize = 4;
+/// Threads per CTA (`4` warps) for vectorized `block == 128` FP8 block quantization.
+const QUANTIZE_FP8_BLOCK_THREADS: u32 = 128;
 /// Block length matched by the vectorized single-warp FP8 block quantizer.
 const QUANTIZE_FP8_WARP_BLOCK: usize = 128;
 const WARPS_PER_BLOCK: usize = 8;
@@ -508,10 +512,13 @@ fn launch_quantize_fp8_block(
     recording.retain(codes);
     recording.retain(scales);
     recording.retain(primary);
-    let threads = if block == QUANTIZE_FP8_WARP_BLOCK {
-        QUANTIZE_FP8_BLOCK_THREADS
+    let (grid_x, threads) = if block == QUANTIZE_FP8_WARP_BLOCK {
+        (
+            u32_of(groups.div_ceil(QUANTIZE_FP8_BLOCK_WARPS))?,
+            QUANTIZE_FP8_BLOCK_THREADS,
+        )
     } else {
-        THREADS_1D
+        (u32_of(groups)?, THREADS_1D)
     };
     let mut args = vec![
         Argument::buffer(codes),
@@ -536,7 +543,7 @@ fn launch_quantize_fp8_block(
     record_3d(
         recording,
         &func,
-        (u32_of(groups)?, u32_of(rows)?, 1),
+        (grid_x, u32_of(rows)?, 1),
         threads,
         false,
         args,
@@ -623,30 +630,34 @@ fn validate_fp8_mma_weight<'a>(
     })
 }
 
-struct ValidatedFused3Outputs<'a> {
-    n_cols: [usize; FUSED_THREE_OUTPUTS],
-    w_codes: [Buffer<'a, Fp8>; FUSED_THREE_OUTPUTS],
-    w_scales: [Buffer<'a, f32>; FUSED_THREE_OUTPUTS],
-    strides: [usize; FUSED_THREE_OUTPUTS],
+const FUSED_ACTIVE_ROWS_WORDS: usize = 2;
+const FUSED_ARGS_PER_OUTPUT: usize = 5;
+const FUSED_SHARED_SCALAR_ARGS: usize = 5;
+
+struct ValidatedFusedOutputs<'a, const K: usize> {
+    n_cols: [usize; K],
+    w_codes: [Buffer<'a, Fp8>; K],
+    w_scales: [Buffer<'a, f32>; K],
+    strides: [usize; K],
 }
 
-fn validate_fused3_outputs<'a>(
-    outputs: &[Buffer<'_, f32>; FUSED_THREE_OUTPUTS],
-    weights: &[WeightRef<'a>; FUSED_THREE_OUTPUTS],
+fn validate_fused_outputs<'a, const K: usize>(
+    outputs: &[Buffer<'_, f32>; K],
+    weights: &[WeightRef<'a>; K],
     (rows, total_outputs, columns): (usize, usize, usize),
-) -> Result<ValidatedFused3Outputs<'a>> {
+) -> Result<ValidatedFusedOutputs<'a, K>> {
     let groups = columns / QUANTIZE_FP8_WARP_BLOCK;
-    let mut n_cols = [0usize; FUSED_THREE_OUTPUTS];
-    let mut w_codes = Vec::with_capacity(FUSED_THREE_OUTPUTS);
-    let mut w_scales = Vec::with_capacity(FUSED_THREE_OUTPUTS);
-    let mut strides = [0usize; FUSED_THREE_OUTPUTS];
+    let mut n_cols = [0usize; K];
+    let mut w_codes = Vec::with_capacity(K);
+    let mut w_scales = Vec::with_capacity(K);
+    let mut strides = [0usize; K];
     for (i, (output_buf, weight_ref)) in outputs.iter().zip(weights).enumerate() {
         if !output_buf.len().is_multiple_of(rows) || output_buf.is_empty() {
-            return Err(Error::invalid("FP8 MMA fused3 output shape"));
+            return Err(Error::invalid("FP8 MMA fused output shape"));
         }
         let n = output_buf.len() / rows;
         if !n.is_multiple_of(TILE_OUTPUTS_MMA_M64) {
-            return Err(Error::invalid("FP8 MMA fused3 output alignment"));
+            return Err(Error::invalid("FP8 MMA fused output alignment"));
         }
         let WeightRef::Fp8Block128 {
             weight: wc,
@@ -654,40 +665,128 @@ fn validate_fused3_outputs<'a>(
             scale_stride,
         } = *weight_ref
         else {
-            return Err(Error::invalid(
-                "FP8 MMA fused3 requires Fp8Block128 weights",
-            ));
+            return Err(Error::invalid("FP8 MMA fused requires Fp8Block128 weights"));
         };
         if scale_stride < groups {
-            return Err(Error::invalid("FP8 MMA fused3 weight scale stride"));
+            return Err(Error::invalid("FP8 MMA fused weight scale stride"));
         }
-        let _ = output_buf.require("FP8 fused3 output", rows * n)?;
-        let _ = wc.require("FP8 fused3 weight", n * columns)?;
+        let _ = output_buf.require("FP8 fused output", rows * n)?;
+        let _ = wc.require("FP8 fused weight", n * columns)?;
         let _ = ws.require(
-            "FP8 fused3 weight scales",
+            "FP8 fused weight scales",
             (n / QUANTIZE_FP8_WARP_BLOCK) * scale_stride,
         )?;
         if ((output_buf.address() | wc.address()) & (VECTOR_BYTES - 1)) != 0 {
-            return Err(Error::invalid("FP8 MMA fused3 alignment"));
+            return Err(Error::invalid("FP8 MMA fused alignment"));
         }
         n_cols[i] = n;
         w_codes.push(wc);
         w_scales.push(ws);
         strides[i] = scale_stride;
     }
-    let n_sum = n_cols[0] + n_cols[1] + n_cols[2];
+    let n_sum: usize = n_cols.iter().sum();
     if n_sum != total_outputs {
-        return Err(Error::invalid("FP8 MMA fused3 output sum mismatch"));
+        return Err(Error::invalid("FP8 MMA fused output sum mismatch"));
     }
     if (n_sum / TILE_OUTPUTS_MMA_M64) * (rows / TILE_ROWS_MMA_M64) < MMA_FP8_SATURATION_CTAS {
-        return Err(Error::invalid("FP8 MMA fused3 below saturation threshold"));
+        return Err(Error::invalid("FP8 MMA fused below saturation threshold"));
     }
-    Ok(ValidatedFused3Outputs {
+    Ok(ValidatedFusedOutputs {
         n_cols,
-        w_codes: [w_codes[0], w_codes[1], w_codes[2]],
-        w_scales: [w_scales[0], w_scales[1], w_scales[2]],
+        w_codes: w_codes
+            .try_into()
+            .map_err(|_| Error::invalid("FP8 MMA fused weight count mismatch"))?,
+        w_scales: w_scales
+            .try_into()
+            .map_err(|_| Error::invalid("FP8 MMA fused scale count mismatch"))?,
         strides,
     })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CUDA fused projection launcher accepts ordinal, entry name, recording, plan, outputs, inputs, weights, and active metadata"
+)]
+fn launch_fp8_mma_fused<const K: usize>(
+    ordinal: usize,
+    entry: &'static str,
+    recording: &Recording<'_>,
+    plan: &GemmPlan,
+    outputs: [Buffer<'_, f32>; K],
+    codes: (Buffer<'_, Fp8>, Buffer<'_, f32>),
+    weights: [WeightRef<'_>; K],
+    active_rows: Option<Buffer<'_, i32>>,
+) -> Result<()> {
+    let GemmPlan {
+        rows,
+        outputs: total_outputs,
+        columns,
+        ..
+    } = *plan;
+    if rows < MMA_FP8_M64_MIN_ROWS
+        || !rows.is_multiple_of(TILE_ROWS_MMA_M64)
+        || !columns.is_multiple_of(QUANTIZE_FP8_WARP_BLOCK)
+        || columns == 0
+    {
+        return Err(Error::invalid("FP8 MMA fused geometry"));
+    }
+    let groups = columns / QUANTIZE_FP8_WARP_BLOCK;
+    let _ = codes.0.require("FP8 fused codes", rows * columns)?;
+    let _ = codes.1.require("FP8 fused scales", rows * groups)?;
+    if (codes.0.address() & (VECTOR_BYTES - 1)) != 0 {
+        return Err(Error::invalid("FP8 MMA fused input alignment"));
+    }
+    let ValidatedFusedOutputs {
+        n_cols,
+        w_codes,
+        w_scales,
+        strides,
+    } = validate_fused_outputs(&outputs, &weights, (rows, total_outputs, columns))?;
+    let active_arg = if let Some(meta) = active_rows {
+        require_min(meta, "FP8 active_rows metadata", FUSED_ACTIVE_ROWS_WORDS)?;
+        recording.retain(meta);
+        Argument::buffer(meta)
+    } else {
+        Argument::Address(0)
+    };
+    recording.retain(codes.0);
+    recording.retain(codes.1);
+    for i in 0..K {
+        recording.retain(outputs[i]);
+        recording.retain(w_codes[i]);
+        recording.retain(w_scales[i]);
+    }
+    let gx = u32_of(total_outputs / TILE_OUTPUTS_MMA_M64)?;
+    let gy = u32_of(rows / TILE_ROWS_MMA_M64)?;
+    let mut args = Vec::with_capacity(K * FUSED_ARGS_PER_OUTPUT + FUSED_SHARED_SCALAR_ARGS);
+    for out in outputs {
+        args.push(Argument::buffer(out));
+    }
+    args.push(Argument::buffer(codes.0));
+    args.push(Argument::buffer(codes.1));
+    for wc in w_codes {
+        args.push(Argument::buffer(wc));
+    }
+    for ws in w_scales {
+        args.push(Argument::buffer(ws));
+    }
+    args.push(Argument::I32(idx(rows)?));
+    for n in n_cols {
+        args.push(Argument::I32(idx(n)?));
+    }
+    args.push(Argument::I32(idx(columns)?));
+    for stride in strides {
+        args.push(Argument::I32(idx(stride)?));
+    }
+    args.push(active_arg);
+    launch_record(
+        ordinal,
+        recording,
+        entry,
+        (gx, gy, 1),
+        (THREADS_MMA_FP8_M64, 1, 1),
+        args,
+    )
 }
 
 impl Projection for FatbinProjection {
@@ -1904,6 +2003,27 @@ impl Projection for FatbinProjection {
         )
     }
 
+    fn gemm_fp8_mma_fused2(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        outputs: [Buffer<'_, f32>; FUSED_TWO_OUTPUTS],
+        codes: (Buffer<'_, Fp8>, Buffer<'_, f32>),
+        weights: [WeightRef<'_>; FUSED_TWO_OUTPUTS],
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        launch_fp8_mma_fused(
+            self.ordinal,
+            "proj_gemm_fp8_mma_m64_blk128_fused2",
+            recording,
+            plan,
+            outputs,
+            codes,
+            weights,
+            active_rows,
+        )
+    }
+
     fn gemm_fp8_mma_fused3(
         &self,
         recording: &Recording<'_>,
@@ -1913,76 +2033,15 @@ impl Projection for FatbinProjection {
         weights: [WeightRef<'_>; FUSED_THREE_OUTPUTS],
         active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<()> {
-        let GemmPlan {
-            rows,
-            outputs: total_outputs,
-            columns,
-            ..
-        } = *plan;
-        if rows < MMA_FP8_M64_MIN_ROWS
-            || !rows.is_multiple_of(TILE_ROWS_MMA_M64)
-            || !columns.is_multiple_of(QUANTIZE_FP8_WARP_BLOCK)
-            || columns == 0
-        {
-            return Err(Error::invalid("FP8 MMA fused3 geometry"));
-        }
-        let groups = columns / QUANTIZE_FP8_WARP_BLOCK;
-        let _ = codes.0.require("FP8 fused3 codes", rows * columns)?;
-        let _ = codes.1.require("FP8 fused3 scales", rows * groups)?;
-        if (codes.0.address() & (VECTOR_BYTES - 1)) != 0 {
-            return Err(Error::invalid("FP8 MMA fused3 input alignment"));
-        }
-        let ValidatedFused3Outputs {
-            n_cols,
-            w_codes,
-            w_scales,
-            strides,
-        } = validate_fused3_outputs(&outputs, &weights, (rows, total_outputs, columns))?;
-        let active_arg = if let Some(meta) = active_rows {
-            require_min(meta, "FP8 active_rows metadata", 2)?;
-            recording.retain(meta);
-            Argument::buffer(meta)
-        } else {
-            Argument::Address(0)
-        };
-        recording.retain(codes.0);
-        recording.retain(codes.1);
-        for i in 0..FUSED_THREE_OUTPUTS {
-            recording.retain(outputs[i]);
-            recording.retain(w_codes[i]);
-            recording.retain(w_scales[i]);
-        }
-        let gx = u32_of(total_outputs / TILE_OUTPUTS_MMA_M64)?;
-        let gy = u32_of(rows / TILE_ROWS_MMA_M64)?;
-        let args = vec![
-            Argument::buffer(outputs[0]),
-            Argument::buffer(outputs[1]),
-            Argument::buffer(outputs[2]),
-            Argument::buffer(codes.0),
-            Argument::buffer(codes.1),
-            Argument::buffer(w_codes[0]),
-            Argument::buffer(w_codes[1]),
-            Argument::buffer(w_codes[2]),
-            Argument::buffer(w_scales[0]),
-            Argument::buffer(w_scales[1]),
-            Argument::buffer(w_scales[2]),
-            Argument::I32(idx(rows)?),
-            Argument::I32(idx(n_cols[0])?),
-            Argument::I32(idx(n_cols[1])?),
-            Argument::I32(idx(n_cols[2])?),
-            Argument::I32(idx(columns)?),
-            Argument::I32(idx(strides[0])?),
-            Argument::I32(idx(strides[1])?),
-            Argument::I32(idx(strides[2])?),
-            active_arg,
-        ];
-        launch_record(
+        launch_fp8_mma_fused(
             self.ordinal,
-            recording,
             "proj_gemm_fp8_mma_m64_blk128_fused3",
-            (gx, gy, 1),
-            (THREADS_MMA_FP8_M64, 1, 1),
-            args,
+            recording,
+            plan,
+            outputs,
+            codes,
+            weights,
+            active_rows,
         )
     }
 

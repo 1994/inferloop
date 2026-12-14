@@ -205,6 +205,9 @@ pub struct LastRowsPlan {
 /// Rows of the fixed three-lane pack and unpack, one per verified MTP lane.
 pub const THREE_ROWS: usize = 3;
 
+/// Number of output projections fused into a single dual-output GEMM launch.
+pub const FUSED_TWO_OUTPUTS: usize = 2;
+
 /// Number of output projections fused into a single triple-output GEMM launch.
 pub const FUSED_THREE_OUTPUTS: usize = 3;
 

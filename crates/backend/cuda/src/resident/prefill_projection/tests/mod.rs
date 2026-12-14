@@ -1,4 +1,7 @@
-use super::{DENSE_REFERENCE, fused3_geometry_eligible, narrow_dense_layout, with_dense_reference};
+use super::{
+    DENSE_REFERENCE, fused2_geometry_eligible, fused3_geometry_eligible, narrow_dense_layout,
+    with_dense_reference,
+};
 use std::panic::catch_unwind;
 
 #[test]
@@ -107,4 +110,25 @@ fn fused3_geometry_eligibility_enforces_alignment_saturation_and_l2_budget() {
         [2048, 1024, 1024],
         [0, 0, 0],
     ));
+}
+
+#[test]
+fn fused2_geometry_eligibility_matches_2b_gate_up_and_rejects_27b_gate_up() {
+    // 2B Gate+Up: N=[6144, 6144], K=2048 -> 24 MiB <= 48 MiB, 96 CTAs per 64-row slice.
+    for rows in [128, 1024, 4096] {
+        assert!(
+            fused2_geometry_eligible(rows, [6144, 6144], [2048, 2048]),
+            "2B Gate+Up should fuse at rows={rows}"
+        );
+    }
+    // 27B Gate+Up: N=[17408, 17408], K=5120 -> ~170 MiB > 48 MiB L2 budget, must stay unfused.
+    assert!(!fused2_geometry_eligible(
+        1024,
+        [17408, 17408],
+        [5120, 5120],
+    ));
+    // Mismatched K or unaligned N/K.
+    assert!(!fused2_geometry_eligible(1024, [6144, 6144], [2048, 1024],));
+    assert!(!fused2_geometry_eligible(1024, [6144, 6080], [2048, 2048],));
+    assert!(!fused2_geometry_eligible(1024, [6144, 6144], [0, 0]));
 }

@@ -66,12 +66,12 @@ pub use kernels::{
 };
 pub use plan::{
     BinaryOp, ConvKernel, DeltaKernel, DeltaStepPlan, DenseKernel, DenseRowsPlan, DownPlan,
-    EmbeddingBatchPlan, EmbeddingPlan, ExpertPlan, FUSED_THREE_OUTPUTS, Fp4QuantKind, Fp4QuantPlan,
-    Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan, FusionNormPlan, FusionShape, GemmLoop, GemmPlan,
-    GreedyPlan, LastRowsKind, LastRowsPlan, LinearRowsPlan, MediaFeatureRowsPlan, NARROW_GRANULE,
-    NormLayout, NormPlan, PoolConvPlan, PoolDeltaPlan, PoolGemvPlan, PromptPlan, QuantNormPlan,
-    RecurrentShape, RopeMode, RopePlan, RoutePlan, RowNormPlan, RowsKernel, RowsPlan,
-    SplitGemmPlan, SplitPlan, THREE_ROWS, UnaryOp,
+    EmbeddingBatchPlan, EmbeddingPlan, ExpertPlan, FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS,
+    Fp4QuantKind, Fp4QuantPlan, Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan, FusionNormPlan,
+    FusionShape, GemmLoop, GemmPlan, GreedyPlan, LastRowsKind, LastRowsPlan, LinearRowsPlan,
+    MediaFeatureRowsPlan, NARROW_GRANULE, NormLayout, NormPlan, PoolConvPlan, PoolDeltaPlan,
+    PoolGemvPlan, PromptPlan, QuantNormPlan, RecurrentShape, RopeMode, RopePlan, RoutePlan,
+    RowNormPlan, RowsKernel, RowsPlan, SplitGemmPlan, SplitPlan, THREE_ROWS, UnaryOp,
 };
 pub use ple::{DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps};
 pub use recording::{Foreign, Recording};

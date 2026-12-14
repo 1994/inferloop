@@ -9,8 +9,8 @@ use crate::constants::NVFP4_QUANT_SCALES_TILE;
 use crate::constants::{FP8_BLOCK_COLUMNS, FP8_MMA_MIN_ROWS};
 use crate::resident::norm_fp4;
 use infer_cuda_kernels::contract::{
-    Buffer, FUSED_THREE_OUTPUTS, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8, Fp8QuantKind,
-    Fp8QuantPlan, GemmLoop, GemmPlan, Kernels, NormFp4Buffers, NormFp8BlockBuffers,
+    Buffer, FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8,
+    Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, Kernels, NormFp4Buffers, NormFp8BlockBuffers,
     NormMaximumBuffers, QuantNormPlan, Recording, WeightRef,
 };
 
@@ -841,7 +841,7 @@ impl Workspace {
         )
     }
 
-    pub(crate) fn fp8_block_fused3_ready(
+    pub(crate) fn fp8_block_fused_ready(
         &self,
         weight: &ProjectionWeight,
         output: RowMajor<'_, f32>,
@@ -869,6 +869,34 @@ impl Workspace {
                 .contains_key(&(rows, columns, columns / FP8_BLOCK_COLUMNS))
     }
 
+    pub(crate) fn record_fp8_block_fused2(
+        &mut self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        weights: [&ProjectionWeight; FUSED_TWO_OUTPUTS],
+        input: Buffer<'_, f32>,
+        outputs: [RowMajor<'_, f32>; FUSED_TWO_OUTPUTS],
+        columns: usize,
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        self.record_fp8_block_fused(
+            (contract, scope),
+            weights,
+            input,
+            outputs,
+            columns,
+            |plan, out_bufs, codes, weight_refs| {
+                contract.projection.gemm_fp8_mma_fused2(
+                    scope,
+                    plan,
+                    out_bufs,
+                    codes,
+                    weight_refs,
+                    active_rows,
+                )
+            },
+        )
+    }
+
     pub(crate) fn record_fp8_block_fused3(
         &mut self,
         (contract, scope): (&Kernels, &Recording<'_>),
@@ -878,12 +906,45 @@ impl Workspace {
         columns: usize,
         active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<()> {
+        self.record_fp8_block_fused(
+            (contract, scope),
+            weights,
+            input,
+            outputs,
+            columns,
+            |plan, out_bufs, codes, weight_refs| {
+                contract.projection.gemm_fp8_mma_fused3(
+                    scope,
+                    plan,
+                    out_bufs,
+                    codes,
+                    weight_refs,
+                    active_rows,
+                )
+            },
+        )
+    }
+
+    fn record_fp8_block_fused<const K: usize>(
+        &mut self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        weights: [&ProjectionWeight; K],
+        input: Buffer<'_, f32>,
+        outputs: [RowMajor<'_, f32>; K],
+        columns: usize,
+        launch: impl FnOnce(
+            &GemmPlan,
+            [Buffer<'_, f32>; K],
+            (Buffer<'_, Fp8>, Buffer<'_, f32>),
+            [WeightRef<'_>; K],
+        ) -> Result<()>,
+    ) -> Result<()> {
         let rows = outputs[0].rows;
         let groups = columns / FP8_BLOCK_COLUMNS;
         let (q, qs) = self
             .fp8
             .get(&(rows, columns, groups))
-            .ok_or_else(|| capture_error("FP8 fused3 quantization workspace missing"))?;
+            .ok_or_else(|| capture_error("FP8 fused quantization workspace missing"))?;
         let (q, qs) = (q.operand(), qs.operand());
         let block_ready = self.norm_fp8_block.take().is_some_and(|pending| {
             pending.matches(
@@ -925,38 +986,35 @@ impl Workspace {
                     )
                     .map_err(capture_error)?;
             }
-            let mut weight_refs = Vec::with_capacity(FUSED_THREE_OUTPUTS);
+            let mut weight_refs = Vec::with_capacity(K);
+            let mut out_bufs = Vec::with_capacity(K);
             let mut total_outputs = 0usize;
-            for &weight in &weights {
+            for (&weight, out) in weights.iter().zip(outputs.iter()) {
                 let ProjectionWeight::Fp8Block(w, _, Some(compact)) = weight else {
-                    return Err(capture_error("FP8 fused3 compact scale weight"));
+                    return Err(capture_error("FP8 fused compact scale weight"));
                 };
                 weight_refs.push(WeightRef::Fp8Block128 {
                     weight: buffer(w)?,
                     scales: buffer(compact)?,
                     scale_stride: compact.columns(),
                 });
-            }
-            for out in &outputs {
+                out_bufs.push(out.buffer);
                 total_outputs += out.columns;
             }
-            contract
-                .projection
-                .gemm_fp8_mma_fused3(
-                    scope,
-                    &GemmPlan {
-                        main_loop: GemmLoop::Plain,
-                        rows,
-                        outputs: total_outputs,
-                        columns,
-                        tile: native_tile(rows),
-                    },
-                    [outputs[0].buffer, outputs[1].buffer, outputs[2].buffer],
-                    (q, qs),
-                    [weight_refs[0], weight_refs[1], weight_refs[2]],
-                    active_rows,
-                )
-                .map_err(capture_error)
+            let out_arr: [Buffer<'_, f32>; K] = out_bufs
+                .try_into()
+                .map_err(|_| capture_error("FP8 fused output count mismatch"))?;
+            let weight_arr: [WeightRef<'_>; K] = weight_refs
+                .try_into()
+                .map_err(|_| capture_error("FP8 fused weight count mismatch"))?;
+            let plan = GemmPlan {
+                main_loop: GemmLoop::Plain,
+                rows,
+                outputs: total_outputs,
+                columns,
+                tile: native_tile(rows),
+            };
+            launch(&plan, out_arr, (q, qs), weight_arr).map_err(capture_error)
         })();
         self.quant_reuse.finish(ticket, result.is_ok());
         result
