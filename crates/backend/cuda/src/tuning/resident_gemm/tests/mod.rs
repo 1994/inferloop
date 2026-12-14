@@ -2,6 +2,8 @@ use super::*;
 use crate::mlp::Matrix;
 use crate::resident::ProgramGeometry;
 use crate::strategy::LinearTiling;
+use crate::tuning::measure::ordered_times;
+use crate::tuning::preparation::driver_build;
 use crate::tuning::search::Evidence;
 use crate::tuning::tiles::QUANT_GEMM_TILE;
 use std::env::temp_dir;
@@ -446,10 +448,7 @@ fn resident_gemm_candidates_preserve_quantization_and_output_bits_on_tails() -> 
             driver_build(),
             kernel_fingerprint(&device, shape)?,
         )?;
-        memo()
-            .lock()
-            .map_err(|_| Error::invariant("GPU test tuning memo poisoned"))?
-            .insert(key.clone(), choice);
+        memo().insert(key.clone(), choice)?;
         let expired = ResidentTuningSession::without_search_budget();
         assert!(!expired.permits_search());
         // Resolving a cached choice must still prove this previously unseen weight after

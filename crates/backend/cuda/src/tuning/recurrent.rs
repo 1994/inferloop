@@ -1,24 +1,18 @@
 //! F32-state WY column partition search; no device name controls a kernel or tile.
 mod capture;
 mod reference;
-use super::resident_gemm::{MeasurementOrder, PairedTimes, ResidentTuningSession, paired_times};
+use super::engine::{FamilyMemo, TunableFamily, TuningEngine};
+use super::hardware::HardwareContext;
+use super::measure::{MIN_REPS, measure_cold_warm, require_release_jit};
+use super::resident_gemm::{MeasurementOrder, ResidentTuningSession};
 use super::search::{self, Evidence, FormerTrial, Protocol, Record};
-use super::{MAX_REPS, MIN_REPS, REP_MS, WARMUP_MS};
-use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::jit::JitOptions;
-use crate::kernel_source::runtime::Timing;
-use crate::tuning::preparation::driver_build;
+use crate::device::CudaDevice;
 use capture::{Captured, fingerprint};
 use infer_core::{Error, Result};
 use reference::Fixture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::Cell;
-use std::{
-    collections::BTreeMap,
-    sync::{Mutex, OnceLock},
-    time::Duration,
-};
 
 // Quarter columns pass synthetic F64 but fail the predeclared full-model quality gate.
 // Keep them diagnostic-only until their full-model quality is independently qualified.
@@ -28,7 +22,6 @@ const SUPPORTED_DIMS: [usize; 2] = [32, 128];
 const CHUNK_ROWS: usize = 32;
 const MAX_LANES: usize = 256;
 const MAX_F64_ERROR: f64 = 2e-5;
-const CUDA_OPT_LEVEL: u8 = 3;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Key {
     pub hardware: String,
@@ -123,11 +116,58 @@ fn supported([kh, vh, dim, lanes]: [usize; SHAPE_RANK]) -> bool {
         && lanes <= MAX_LANES
         && lanes.is_multiple_of(CHUNK_ROWS)
 }
-type Memo = Mutex<BTreeMap<Key, Entry>>;
-fn memo() -> &'static Memo {
-    static M: OnceLock<Memo> = OnceLock::new();
-    M.get_or_init(|| Mutex::new(BTreeMap::new()))
+fn memo() -> &'static FamilyMemo<Key, Entry> {
+    static M: FamilyMemo<Key, Entry> = FamilyMemo::new("WY tuning cache poisoned");
+    &M
 }
+
+struct RecurrentFamily<'a> {
+    device: &'a CudaDevice,
+    baseline: usize,
+    session: &'a ResidentTuningSession,
+}
+
+impl TunableFamily for RecurrentFamily<'_> {
+    type Key = Key;
+    type Choice = usize;
+
+    fn family_name(&self) -> &'static str {
+        FAMILY
+    }
+
+    fn is_persistable(&self, key: &Self::Key) -> bool {
+        key.driver_build.is_some()
+    }
+
+    fn hardware_default(&self, _hw: &HardwareContext) -> Self::Choice {
+        self.baseline
+    }
+
+    fn validate_record(&self, record: &Record<Self::Key, Self::Choice>) -> bool {
+        record.valid()
+    }
+
+    fn reject_invalid_cached(&self) -> bool {
+        true
+    }
+
+    fn invalid_cache_error(&self) -> &'static str {
+        "invalid WY paired/numerical cache evidence"
+    }
+
+    fn permits_search(&self) -> bool {
+        self.session.permits_recurrent_search()
+    }
+
+    fn measure(
+        &mut self,
+        _hw: &HardwareContext,
+        key: Self::Key,
+    ) -> Result<Option<Record<Self::Key, Self::Choice>>> {
+        tune(self.device, key, self.session)
+    }
+}
+
 pub(crate) fn select(
     device: &CudaDevice,
     shape: [usize; SHAPE_RANK],
@@ -151,92 +191,23 @@ fn resolve(
     autotune: bool,
     session: &ResidentTuningSession,
 ) -> Result<usize> {
-    let driver_build = driver_build();
+    let hw = HardwareContext::for_device(device)?;
     let key = Key {
-        hardware: serde_json::to_string(device.profile()?).map_err(device_error)?,
-        driver_version: CudaDevice::driver_version()?,
-        driver_build,
+        hardware: hw.hardware_json().to_owned(),
+        driver_version: hw.driver_api(),
+        driver_build: hw.driver_build_owned(),
         kernel_fingerprint: fingerprint(device, shape)?,
         schema: SCHEMA.into(),
         shape,
     };
-    let cached = memo()
-        .lock()
-        .map_err(|_| Error::invariant("WY tuning cache poisoned"))?
-        .get(&key)
-        .filter(|x| x.valid())
-        .map(|entry| entry.evidence.selected);
-    if let Some(selected) = cached {
-        return Ok(selected);
-    }
-    let path = super::table_path();
-    let table = if key.driver_build.is_some() {
-        super::resolve_table(path.as_deref())?
-    } else {
-        None
+    let mut family = RecurrentFamily {
+        device,
+        baseline: shape[2],
+        session,
     };
-    if let Some(entry) = table
-        .as_ref()
-        .and_then(|table| search::lookup(table, FAMILY, &key, |_| true))
-    {
-        if !entry.valid() {
-            return Err(Error::invalid("invalid WY paired/numerical cache evidence"));
-        }
-        let selected = entry.evidence.selected;
-        memo()
-            .lock()
-            .map_err(|_| Error::invariant("WY tuning cache poisoned"))?
-            .insert(key, entry);
-        tracing::debug!(target:"infer::tuning",?shape,value_block=selected,source="table-cache","WY selected");
-        return Ok(selected);
-    }
-    if !autotune || !session.permits_recurrent_search() {
-        return Ok(shape[2]);
-    }
-    let Some(entry) = tune(device, key.clone(), session)? else {
-        return Ok(shape[2]);
-    };
-    let cached = key.driver_build.is_some() && search::store(path.as_deref(), FAMILY, &entry);
-    let evidence = &entry.evidence;
-    tracing::debug!(target:"infer::tuning",?shape,value_block=evidence.selected,cached,
-        cold_speedup=evidence.confirmation.cold.speedup,warm_speedup=evidence.confirmation.warm.speedup,
-        max_f64_error=evidence.max_error,"WY hardware partition selected");
-    let selected = evidence.selected;
-    memo()
-        .lock()
-        .map_err(|_| Error::invariant("WY tuning cache poisoned"))?
-        .insert(key, entry);
-    Ok(selected)
-}
-fn measure(
-    device: &CudaDevice,
-    base: &Captured,
-    candidate: &Captured,
-    cold: bool,
-    order: MeasurementOrder,
-) -> Result<PairedTimes> {
-    let options = Timing {
-        warmup: Duration::from_millis(WARMUP_MS),
-        rep: Duration::from_millis(REP_MS),
-        min_reps: MIN_REPS,
-        max_reps: MAX_REPS,
-        clear_l2: cold,
-    };
-    let candidate_first = order == MeasurementOrder::CandidateFirst;
-    let (left, right) = if candidate_first {
-        (candidate, base)
-    } else {
-        (base, candidate)
-    };
-    let run = |x: &Captured| device.tile().sync(x.graph.launch());
-    let (a, b) = device
-        .tile()
-        .time_paired(&options, || run(left), || run(right))
-        .map_err(device_error)?;
-    let (baseline, candidate) = if candidate_first { (b, a) } else { (a, b) };
-    paired_times(baseline.times_ms(), candidate.times_ms())
-        .filter(|times| times.baseline_ms.len() >= MIN_REPS)
-        .ok_or_else(|| Error::invalid("WY paired timing sample evidence"))
+    let outcome =
+        TuningEngine::machine_local(&hw, autotune).resolve(&mut family, key, Some(memo()))?;
+    Ok(outcome.choice)
 }
 /// Measure `block` in `order`, failing when its deviation from the F64 reference on either
 /// fixture, before or after timing, reaches the family's tolerance; `error` keeps the largest
@@ -253,8 +224,7 @@ fn trial(
     let adversarial = Captured::new(device, correlated, block)?;
     max_f64_error = max_f64_error.max(adversarial.verify(device, correlated)?);
     drop(adversarial);
-    let cold = measure(device, base, &candidate, true, order)?;
-    let warm = measure(device, base, &candidate, false, order)?;
+    let measured = measure_cold_warm(device, &base.graph, &candidate.graph, block, order)?;
     max_f64_error = max_f64_error.max(candidate.verify(device, fixture)?);
     if !(max_f64_error.is_finite() && (0.0..MAX_F64_ERROR).contains(&max_f64_error)) {
         return Err(Error::invalid(format!(
@@ -262,25 +232,14 @@ fn trial(
         )));
     }
     error.set(error.get().max(max_f64_error));
-    Ok(Trial {
-        choice: block,
-        order,
-        cold,
-        warm,
-    })
+    Ok(measured)
 }
 pub(super) fn tune(
     device: &CudaDevice,
     key: Key,
     session: &ResidentTuningSession,
 ) -> Result<Option<Entry>> {
-    let compile = JitOptions::default();
-    if cfg!(debug_assertions)
-        || compile.device_debug()
-        || compile.opt_level().is_some_and(|x| x != CUDA_OPT_LEVEL)
-    {
-        return Err(Error::invalid("WY tuning requires release and CUDA O3"));
-    }
+    require_release_jit("WY")?;
     let fixture = Fixture::new(key.shape, false)?;
     let correlated = Fixture::new(key.shape, true)?;
     let baseline = key.shape[2];

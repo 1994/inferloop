@@ -7,20 +7,21 @@ use crate::constants::{
 };
 use crate::device::CudaDevice;
 use crate::device::device_error;
-use crate::kernel_source::jit::JitOptions;
 use crate::kernel_source::runtime::Watch;
 use crate::kernel_source::runtime::bf16;
 use crate::mlp::Matrix;
 use crate::resident::buffers::RowMajor;
 use crate::resident::tensor_buffer as buffer;
 use crate::strategy::LinearTiling;
+use crate::tuning::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
+use crate::tuning::hardware::HardwareContext;
 use crate::tuning::projection_budget::{ProjectionKind, ProjectionShape};
 use crate::tuning::resident_gemm::{
-    MeasurementOrder, ResidentGemmKey, ResidentTuningSession, measure_graphs,
+    MeasurementOrder, ResidentGemmKey, ResidentTuningSession, measure_cold_warm,
+    require_release_jit,
 };
 use crate::tuning::search::{self, Record};
 use crate::tuning::tiles::SMALL_GEMM_TILE;
-use crate::tuning::{resolve_table, table_path};
 use capture::{Captured, key, verify};
 use evidence::protocol;
 pub use evidence::{Entry, Trial};
@@ -40,10 +41,8 @@ pub(crate) const SHARED_ROWS: usize = 4;
 const MAX_SMALL_OUTPUTS: usize = 128;
 /// Existing qualified reduction-width family.
 const MIN_SMALL_COLUMNS: usize = 4096;
-/// One reverse confirmation and a baseline confirmation after rejecting a winner.
+/// Threshold rows dividing small GEMV from batched tensor-core prefill.
 const CONFIRMATIONS: usize = 2;
-/// The benchmark protocol requires the release compiler policy.
-const JIT_OPT_LEVEL: u8 = 3;
 /// Output tile rows of the tensor-core family.
 const NATIVE_TILE_ROWS: usize = SMALL_GEMM_TILE[0];
 /// Output tile columns of the wider tensor-core candidates.
@@ -264,10 +263,9 @@ pub(crate) fn search_trials(shape: ProjectionShape) -> usize {
 pub(crate) fn search_trials_for(base: Choice, shape: ProjectionShape) -> usize {
     candidates_for(base, shape).len() + CONFIRMATIONS
 }
-type Memo = Mutex<BTreeMap<Key, Choice>>;
-fn memo() -> &'static Memo {
-    static MEMO: OnceLock<Memo> = OnceLock::new();
-    MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
+fn memo() -> &'static FamilyMemo<Key, Choice> {
+    static MEMO: FamilyMemo<Key, Choice> = FamilyMemo::new("pooled dense cache poisoned");
+    &MEMO
 }
 struct Proof {
     weight: Watch,
@@ -347,6 +345,46 @@ pub(crate) fn select(
         }
     }
 }
+struct PoolDenseFamily<'a> {
+    device: &'a CudaDevice,
+    weight: &'a Matrix<bf16>,
+    baseline: Choice,
+    session: &'a ResidentTuningSession,
+}
+
+impl TunableFamily for PoolDenseFamily<'_> {
+    type Key = Key;
+    type Choice = Choice;
+
+    fn family_name(&self) -> &'static str {
+        FAMILY
+    }
+
+    fn is_persistable(&self, key: &Self::Key) -> bool {
+        key.native.driver_build.is_some()
+    }
+
+    fn hardware_default(&self, _hw: &HardwareContext) -> Self::Choice {
+        self.baseline
+    }
+
+    fn validate_record(&self, record: &Record<Self::Key, Self::Choice>) -> bool {
+        record.valid()
+    }
+
+    fn permits_search(&self) -> bool {
+        true
+    }
+
+    fn measure(
+        &mut self,
+        _hw: &HardwareContext,
+        key: Self::Key,
+    ) -> Result<Option<Record<Self::Key, Self::Choice>>> {
+        tune(self.device, self.weight, key, self.session)
+    }
+}
+
 fn resolve(
     device: &CudaDevice,
     weight: &Matrix<bf16>,
@@ -364,49 +402,25 @@ fn resolve(
     if !covered {
         return Err(Error::invalid("unsupported pooled dense geometry"));
     }
+    let hw = HardwareContext::for_device(device)?;
     let key = key(device, shape, tile, base)?;
-    let cached = memo()
-        .lock()
-        .map_err(|_| Error::invariant("pooled dense cache poisoned"))?
-        .get(&key)
-        .copied();
-    if let Some(choice) = cached {
-        let choice = verified(device, weight, &key, choice)?;
-        session.complete_projection(kind(tile), shape)?;
-        return Ok(choice);
+    let mut family = PoolDenseFamily {
+        device,
+        weight,
+        baseline: key.baseline,
+        session,
+    };
+    let outcome = TuningEngine::machine_local(&hw, autotune).resolve(
+        &mut family,
+        key.clone(),
+        Some(memo()),
+    )?;
+    if matches!(outcome.source, ResolutionSource::HardwareDefault) {
+        return Ok(outcome.choice);
     }
-    let path = table_path();
-    let table = if key.native.driver_build.is_some() {
-        resolve_table(path.as_deref())?
-    } else {
-        None
-    };
-    let cached = table
-        .as_ref()
-        .and_then(|table| search::lookup(table, FAMILY, &key, Entry::valid));
-    let (choice, source) = if let Some(entry) = cached {
-        (entry.evidence.selected, "table-cache")
-    } else if !autotune {
-        return Ok(key.baseline);
-    } else {
-        let Some(entry) = tune(device, weight, key.clone(), session)? else {
-            return Ok(key.baseline);
-        };
-        let choice = entry.evidence.selected;
-        let cached =
-            key.native.driver_build.is_some() && search::store(path.as_deref(), FAMILY, &entry);
-        tracing::debug!(target:"infer::tuning",?shape,?choice,cached,
-            cold_speedup=entry.evidence.confirmation.cold.speedup,
-            warm_speedup=entry.evidence.confirmation.warm.speedup,"pooled dense measured crossover");
-        (choice, "measured")
-    };
-    memo()
-        .lock()
-        .map_err(|_| Error::invariant("pooled dense cache poisoned"))?
-        .insert(key.clone(), choice);
-    let choice = verified(device, weight, &key, choice)?;
+    let choice = verified(device, weight, &key, outcome.choice)?;
     session.complete_projection(kind(tile), shape)?;
-    tracing::debug!(target:"infer::tuning",?shape,?choice,source,"pooled dense choice");
+    tracing::debug!(target:"infer::tuning",?shape,?choice,source=?outcome.source,"pooled dense choice");
     Ok(choice)
 }
 struct Search<'a> {
@@ -429,24 +443,13 @@ impl Search<'_> {
             self.private_expected
         };
         verify(&candidate.output(self.device)?, expected)?;
-        let trial = Trial {
+        let trial = measure_cold_warm(
+            self.device,
+            &self.baseline.graph,
+            &candidate.graph,
             choice,
             order,
-            cold: measure_graphs(
-                self.device,
-                &self.baseline.graph,
-                &candidate.graph,
-                true,
-                order,
-            )?,
-            warm: measure_graphs(
-                self.device,
-                &self.baseline.graph,
-                &candidate.graph,
-                false,
-                order,
-            )?,
-        };
+        )?;
         verify(&candidate.output(self.device)?, expected)?;
         self.check_baseline()?;
         Ok(trial)
@@ -462,15 +465,6 @@ pub(super) fn tune(
     key: Key,
     session: &ResidentTuningSession,
 ) -> Result<Option<Entry>> {
-    let compile = JitOptions::default();
-    if cfg!(debug_assertions)
-        || compile.device_debug()
-        || compile.opt_level().is_some_and(|opt| opt != JIT_OPT_LEVEL)
-    {
-        return Err(Error::invalid(
-            "pooled dense tuning requires release and CUDA JIT O3",
-        ));
-    }
     let shape = [key.native.m, key.native.n, key.native.k];
     let tile = capture::tile(&key)?;
     session.plan_projection(kind(tile), shape, search_trials_for(key.baseline, shape))?;
@@ -478,6 +472,7 @@ pub(super) fn tune(
     if !session.permits_search() {
         return Ok(None);
     }
+    require_release_jit("pooled dense")?;
     let baseline = Captured::new(device, weight, shape, tile, key.baseline)?;
     baseline.run(device)?;
     let legacy_expected = baseline.output(device)?;

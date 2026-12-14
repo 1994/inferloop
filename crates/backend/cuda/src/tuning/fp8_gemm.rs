@@ -1,24 +1,24 @@
 //! Hardware-scoped FP8 channel GEMM tuning on immutable loaded weights.
 //! Every candidate uses the original quantizer and passes full-output finite/relative-L2 gates.
 
+use super::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
+use super::hardware::{FAMILY_FP8_BLOCK, HardwareContext};
+use super::measure::{measure_cold_warm, require_release_jit};
 use super::projection_budget::{GEMM_RANK, ProjectionKind};
-use super::resident_gemm::{MeasurementOrder, PairedTimes, ResidentTuningSession};
+use super::resident_gemm::{MeasurementOrder, ResidentTuningSession};
 use super::search::{self, Protocol, Record};
-use super::{MAX_REPS, MIN_REPS, REP_MS, WARMUP_MS};
 use crate::constants::AUX_KERNEL_TILE;
 use crate::constants::{FP8_MMA_MIN_ROWS, WIDE_PREFILL_LANES};
 pub use crate::device::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
 use crate::kernel_source::identity;
 use crate::kernel_source::jit::JitOptions;
-use crate::kernel_source::runtime::Timing;
 use crate::kernel_source::runtime::f8e4m3fn;
 use crate::kernel_source::runtime::{Allocation, Graph, Watch};
 use crate::resident::tensor_buffer as buffer;
-use crate::tuning::preparation::driver_build;
 use crate::tuning::resident_gemm::prompt_tile_rows;
 use crate::tuning::tiles::{
-    COLUMN_TILES, QUANT_GEMM_TILE, ROW_TILES, derived_tile, feasible_column_tiles,
-    feasible_row_tiles,
+    COLUMN_TILES, QUANT_GEMM_TILE, ROW_TILES, derived_tile_for_hardware, feasible_column_tiles,
+    feasible_row_tiles, rank_tiles_for_hardware,
 };
 use crate::{
     device::vendor_fp8::Gemm,
@@ -38,7 +38,7 @@ use std::fmt::Display;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 pub(crate) mod probe_inputs;
@@ -61,7 +61,6 @@ const RANDOM_SEED: u64 = 0xd1b5_4a32_d192_ed03;
 const RANDOM_SHIFT: u32 = 29;
 const EXPONENT_PERIOD: usize = 17;
 const EXPONENT_OFFSET: i32 = 12;
-const JIT_OPT_LEVEL: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NativeConfig {
@@ -75,8 +74,8 @@ impl NativeConfig {
             tile_n: QUANT_GEMM_TILE[1],
         }
     }
-    pub(crate) const fn derived(rows: usize, outputs: usize, multiprocessors: u32) -> Self {
-        let [tile_m, tile_n] = derived_tile(rows, outputs, multiprocessors);
+    pub(crate) fn derived_for_hardware(rows: usize, outputs: usize, hw: &HardwareContext) -> Self {
+        let [tile_m, tile_n] = derived_tile_for_hardware(rows, outputs, hw);
         Self { tile_m, tile_n }
     }
     fn valid(self) -> bool {
@@ -413,10 +412,9 @@ fn fingerprint(device: &CudaDevice, shape: [usize; GEMM_RANK]) -> Result<String>
         .insert((environment, shape), value.clone());
     Ok(value)
 }
-type Memo = Mutex<BTreeMap<Key, Choice>>;
-fn memo() -> &'static Memo {
-    static MEMO: OnceLock<Memo> = OnceLock::new();
-    MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
+fn memo() -> &'static FamilyMemo<Key, Choice> {
+    static MEMO: FamilyMemo<Key, Choice> = FamilyMemo::new("FP8 tuning cache poisoned");
+    &MEMO
 }
 
 pub(super) struct Captured {
@@ -648,64 +646,6 @@ pub(super) fn verify(
     }
     Ok(Some(true))
 }
-fn measure(
-    device: &CudaDevice,
-    baseline: &Captured,
-    candidate: &Captured,
-    clear_l2: bool,
-    reverse: bool,
-) -> Result<PairedTimes> {
-    let options = Timing {
-        warmup: Duration::from_millis(WARMUP_MS),
-        rep: Duration::from_millis(REP_MS),
-        min_reps: MIN_REPS,
-        max_reps: MAX_REPS,
-        clear_l2,
-    };
-    let run = |capture: &Captured| device.tile().sync(capture.graph.launch());
-    // Confirmation flips both warm and cold execution order, then maps samples back to their roles.
-    let (first, second) = if reverse {
-        (candidate, baseline)
-    } else {
-        (baseline, candidate)
-    };
-    let (first, second) = device
-        .tile()
-        .time_paired(&options, || run(first), || run(second))
-        .map_err(device_error)?;
-    let (a, b) = if reverse {
-        (second, first)
-    } else {
-        (first, second)
-    };
-
-    Ok(PairedTimes {
-        baseline_ms: a.times_ms().to_vec(),
-        candidate_ms: b.times_ms().to_vec(),
-        baseline_median_ms: a.median_ms(),
-        candidate_median_ms: b.median_ms(),
-        speedup: a.median_ms() / b.median_ms(),
-    })
-}
-fn trial(
-    device: &CudaDevice,
-    baseline: &Captured,
-    candidate: &Captured,
-    choice: Choice,
-    order: MeasurementOrder,
-) -> Result<Trial> {
-    let reverse = order == MeasurementOrder::CandidateFirst;
-    let measured = Trial {
-        choice,
-        order,
-        cold: measure(device, baseline, candidate, true, reverse)?,
-        warm: measure(device, baseline, candidate, false, reverse)?,
-    };
-    if !measured.valid() {
-        return Err(Error::invalid("FP8 paired timing samples"));
-    }
-    Ok(measured)
-}
 pub(super) fn cached_gate(
     device: &CudaDevice,
     support: &mut vendor_fp8::Support,
@@ -717,7 +657,6 @@ pub(super) fn cached_gate(
     if choice == baseline {
         return Ok(baseline);
     }
-    // A new Support still has to restore descriptors before any capture, even with a live proof.
     let shape = [key.m, key.n, key.k];
     if let Some(accepted) = remembered(weight, key, choice)? {
         if !accepted {
@@ -763,7 +702,6 @@ fn finite_baseline_fixtures(
     shape: [usize; GEMM_RANK],
     session: &ResidentTuningSession,
 ) -> Result<bool> {
-    // Both numerical fixtures must be finite even when every non-baseline candidate is rejected.
     for fixture in 1..FIXTURES {
         if !permits(session, shape) {
             return Ok(false);
@@ -782,7 +720,26 @@ fn finite_baseline_fixtures(
     }
     Ok(true)
 }
+fn ranked_native_choices(rows: usize, outputs: usize, hw: &HardwareContext) -> Vec<Choice> {
+    let mut tile_pairs: Vec<[usize; 2]> = feasible_row_tiles(rows)
+        .iter()
+        .copied()
+        .flat_map(|tile_m| {
+            feasible_column_tiles(outputs)
+                .iter()
+                .copied()
+                .map(move |tile_n| [tile_m, tile_n])
+        })
+        .collect();
+    rank_tiles_for_hardware(&mut tile_pairs, rows, outputs, hw);
+    tile_pairs
+        .into_iter()
+        .map(|[tile_m, tile_n]| Choice::Native(NativeConfig { tile_m, tile_n }))
+        .collect()
+}
+
 fn candidates(
+    device_hw: &HardwareContext,
     support: &mut vendor_fp8::Support,
     weight: &ProjectionWeight,
     shape: [usize; GEMM_RANK],
@@ -791,12 +748,8 @@ fn candidates(
     vendor_candidates: bool,
 ) -> Option<Vec<Choice>> {
     let mut choices = Vec::new();
-    for &tile_m in feasible_row_tiles(shape[0]) {
-        for &tile_n in feasible_column_tiles(shape[1]) {
-            choices.push(Choice::Native(NativeConfig { tile_m, tile_n }));
-        }
-    }
-    if vendor_candidates && let ProjectionWeight::Fp8(w, _) = weight {
+    let probe_lt = vendor_candidates && device_hw.prefers_fp8_channel_lt();
+    if probe_lt && let ProjectionWeight::Fp8(w, _) = weight {
         if permits(session, shape) {
             let gemm = buffer(&base.codes)
                 .and_then(|input| {
@@ -818,6 +771,7 @@ fn candidates(
             return None;
         }
     }
+    choices.extend(ranked_native_choices(shape[0], shape[1], device_hw));
     Some(choices)
 }
 
@@ -845,7 +799,7 @@ fn paired_trial(
         let candidate = Captured::new(device, support, weight, shape, choice, 0)?;
         candidate.run(device)?;
         bitwise(&device.runtime().read(&candidate.output)?, expected)?;
-        let measured = trial(device, base, &candidate, choice, order)?;
+        let measured = measure_cold_warm(device, &base.graph, &candidate.graph, choice, order)?;
         bitwise(&device.runtime().read(&candidate.output)?, expected)?;
         Ok(measured)
     })();
@@ -855,6 +809,93 @@ fn paired_trial(
     measured
 }
 
+struct Fp8GemmFamily<'a> {
+    device: &'a CudaDevice,
+    support: &'a mut vendor_fp8::Support,
+    weight: &'a ProjectionWeight,
+    shape: [usize; GEMM_RANK],
+    session: &'a ResidentTuningSession,
+}
+
+impl TunableFamily for Fp8GemmFamily<'_> {
+    type Key = Key;
+    type Choice = Choice;
+
+    fn family_name(&self) -> &'static str {
+        FAMILY
+    }
+
+    fn compatibility_family(&self) -> Option<&'static str> {
+        Some(FAMILY_FP8_BLOCK)
+    }
+
+    fn is_persistable(&self, key: &Self::Key) -> bool {
+        key.persistent()
+    }
+
+    fn hardware_default(&self, hw: &HardwareContext) -> Self::Choice {
+        Choice::Native(NativeConfig::derived_for_hardware(
+            self.shape[0],
+            self.shape[1],
+            hw,
+        ))
+    }
+
+    fn validate_record(&self, record: &Record<Self::Key, Self::Choice>) -> bool {
+        record.valid()
+    }
+
+    fn reject_invalid_cached(&self) -> bool {
+        true
+    }
+
+    fn invalid_cache_error(&self) -> &'static str {
+        "FP8 invalid persistent evidence"
+    }
+
+    fn prioritize_candidates(
+        &self,
+        hw: &HardwareContext,
+        candidates: Vec<Self::Choice>,
+    ) -> Vec<Self::Choice> {
+        let mut lt = Vec::new();
+        let mut native_tiles = Vec::new();
+        for choice in candidates {
+            match choice {
+                Choice::Lt(_) => lt.push(choice),
+                Choice::Native(cfg) => native_tiles.push(cfg.tile()),
+            }
+        }
+        rank_tiles_for_hardware(&mut native_tiles, self.shape[0], self.shape[1], hw);
+        lt.extend(
+            native_tiles
+                .into_iter()
+                .map(|[tile_m, tile_n]| Choice::Native(NativeConfig { tile_m, tile_n })),
+        );
+        lt
+    }
+
+    fn permits_search(&self) -> bool {
+        true
+    }
+
+    fn measure(
+        &mut self,
+        hw: &HardwareContext,
+        key: Self::Key,
+    ) -> Result<Option<Record<Self::Key, Self::Choice>>> {
+        tune_with_hw(
+            self.device,
+            self.support,
+            self.weight,
+            key,
+            self.session,
+            hw,
+        )
+    }
+}
+
+#[cfg(all(test, feature = "cuda-tile"))]
 pub(super) fn tune(
     device: &CudaDevice,
     support: &mut vendor_fp8::Support,
@@ -862,21 +903,25 @@ pub(super) fn tune(
     key: Key,
     session: &ResidentTuningSession,
 ) -> Result<Option<Entry>> {
+    let hw = HardwareContext::for_device(device)?;
+    tune_with_hw(device, support, weight, key, session, &hw)
+}
+
+fn tune_with_hw(
+    device: &CudaDevice,
+    support: &mut vendor_fp8::Support,
+    weight: &ProjectionWeight,
+    key: Key,
+    session: &ResidentTuningSession,
+    hw: &HardwareContext,
+) -> Result<Option<Entry>> {
     let shape = [key.m, key.n, key.k];
     session.plan_projection(ProjectionKind::Fp8, shape, search_trials(shape))?;
     let _search = session.projection_search()?;
     if !permits(session, shape) {
         return Ok(None);
     }
-    let compile = JitOptions::default();
-    if cfg!(debug_assertions)
-        || compile.device_debug()
-        || compile
-            .opt_level()
-            .is_some_and(|level| level != JIT_OPT_LEVEL)
-    {
-        return Err(Error::invalid("FP8 tuning requires release/CUDA JIT O3"));
-    }
+    require_release_jit("FP8")?;
     let baseline = Choice::baseline(key.m);
     let base = Captured::new(device, support, weight, shape, baseline, 0)?;
     base.run(device)?;
@@ -886,6 +931,7 @@ pub(super) fn tune(
         return Ok(None);
     }
     let Some(choices) = candidates(
+        hw,
         support,
         weight,
         shape,
@@ -937,6 +983,7 @@ pub(super) fn tune(
     remember(weight, &entry.key, entry.evidence.selected, true)?;
     Ok(Some(entry))
 }
+
 fn resolve(
     device: &CudaDevice,
     support: &mut vendor_fp8::Support,
@@ -945,12 +992,12 @@ fn resolve(
     autotune: bool,
     session: &ResidentTuningSession,
 ) -> Result<Choice> {
-    let baseline = Choice::baseline(shape[0]);
+    let hw = HardwareContext::for_device(device)?;
     let kernel_fingerprint = fingerprint(device, shape)?;
     let key = Key {
-        hardware: serde_json::to_string(device.profile()?).map_err(device_error)?,
-        driver_api: CudaDevice::driver_version()?,
-        driver_build: driver_build(),
+        hardware: hw.hardware_json().to_owned(),
+        driver_api: hw.driver_api(),
+        driver_build: hw.driver_build_owned(),
         kernel_fingerprint,
         library: support.library_identity(),
         contract: CONTRACT.into(),
@@ -959,57 +1006,22 @@ fn resolve(
         n: shape[1],
         k: shape[2],
     };
-    let remembered = memo()
-        .lock()
-        .map_err(|_| Error::invariant("FP8 tuning cache poisoned"))?
-        .get(&key)
-        .copied();
-    if let Some(choice) = remembered {
-        let choice = cached_gate(device, support, weight, &key, choice)?;
-        session.complete_projection(ProjectionKind::Fp8, shape)?;
-        return Ok(choice);
+    let mut family = Fp8GemmFamily {
+        device,
+        support,
+        weight,
+        shape,
+        session,
+    };
+    let outcome = TuningEngine::machine_local(&hw, autotune).resolve(
+        &mut family,
+        key.clone(),
+        Some(memo()),
+    )?;
+    if matches!(outcome.source, ResolutionSource::HardwareDefault) {
+        return Ok(outcome.choice);
     }
-    let path = super::table_path();
-    let table = if key.persistent() {
-        super::resolve_table(path.as_deref())?
-    } else {
-        None
-    };
-    let cached = table
-        .as_ref()
-        .and_then(|table| search::lookup::<Key, Choice>(table, FAMILY, &key, |_| true));
-    let choice = if let Some(entry) = cached {
-        if !entry.valid() {
-            return Err(Error::invalid("FP8 invalid persistent evidence"));
-        }
-        let selected = entry.evidence.selected;
-        tracing::debug!(target:"infer::tuning",?key,?selected,source="table-cache","FP8 GEMM choice");
-        selected
-    } else {
-        if !autotune {
-            let derived = Choice::Native(NativeConfig::derived(
-                shape[0],
-                shape[1],
-                device.profile()?.multiprocessors,
-            ));
-            return Ok(derived);
-        }
-        let Some(entry) = tune(device, support, weight, key.clone(), session)? else {
-            return Ok(baseline);
-        };
-        let cached = key.persistent() && search::store(path.as_deref(), FAMILY, &entry);
-        let evidence = &entry.evidence;
-        tracing::debug!(target:"infer::tuning",?key,selected=?evidence.selected,cached,
-            cold_speedup=evidence.confirmation.cold.speedup,warm_speedup=evidence.confirmation.warm.speedup,
-            source="measured","FP8 quantization-inclusive paired A/B GEMM choice");
-        tracing::debug!(target:"infer::tuning",evidence=%serde_json::to_string(&entry).map_err(device_error)?,"FP8 GEMM tuning evidence");
-        evidence.selected
-    };
-    memo()
-        .lock()
-        .map_err(|_| Error::invariant("FP8 tuning cache poisoned"))?
-        .insert(key.clone(), choice);
-    let choice = cached_gate(device, support, weight, &key, choice)?;
+    let choice = cached_gate(device, support, weight, &key, outcome.choice)?;
     session.complete_projection(ProjectionKind::Fp8, shape)?;
     Ok(choice)
 }
@@ -1033,6 +1045,10 @@ pub(crate) fn prefill_choice(
     weight: &Matrix<f8e4m3fn>,
     shape: [usize; GEMM_RANK],
 ) -> Result<Option<Choice>> {
+    let hw = HardwareContext::for_device(device)?;
+    if !hw.prefers_fp8_channel_lt() {
+        return Ok(None);
+    }
     let [rows, outputs, _] = shape;
     if rows < WIDE_PREFILL_LANES {
         return Ok(None);

@@ -2,17 +2,16 @@
 //! packed bidirectional encoder kernel families.
 use super::evidence::{Choice, Key, NORM_MAX_ERROR, SCHEMA, Shape, Trial};
 use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::runtime::{Allocation, Graph, Timing, bf16};
-use crate::tuning::preparation::driver_build;
-use crate::tuning::resident_gemm::{MeasurementOrder, PairedTimes, paired_times};
-use crate::tuning::{MAX_REPS, MIN_REPS, REP_MS, WARMUP_MS};
+use crate::kernel_source::runtime::{Allocation, Graph, bf16};
+use crate::tuning::hardware::HardwareContext;
+use crate::tuning::measure::measure_cold_warm;
+use crate::tuning::resident_gemm::MeasurementOrder;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec, EncoderAttentionTile,
     EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode, EncoderQkvBuffers,
     EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps, Kernels,
 };
-use std::time::Duration;
 
 /// Representative packed text sequence count during load-time kernel timing.
 const TEXT_BATCH_SEQS: usize = 8;
@@ -77,11 +76,12 @@ fn weight_bf16(len: usize, seed: usize) -> Vec<bf16> {
 
 /// Build the complete hardware, driver, PTX digest, and geometry tuning key for `shape`.
 pub fn build_key(device: &CudaDevice, shape: Shape) -> Result<Key> {
+    let hw = HardwareContext::for_device(device)?;
     let ptx_digest = device.kernels().encoder.ptx_fingerprint()?;
     Ok(Key {
-        hardware: serde_json::to_string(device.profile()?).map_err(device_error)?,
-        driver_version: CudaDevice::driver_version()?,
-        driver_build: driver_build(),
+        hardware: hw.hardware_json().to_owned(),
+        driver_version: hw.driver_api(),
+        driver_build: hw.driver_build_owned(),
         kernel_fingerprint: format!("{SCHEMA}:{ptx_digest}"),
         shape,
     })
@@ -715,33 +715,5 @@ pub fn measure(
     choice: Choice,
     order: MeasurementOrder,
 ) -> Result<Trial> {
-    let reverse = order == MeasurementOrder::CandidateFirst;
-    let (left, right) = if reverse {
-        (candidate, baseline)
-    } else {
-        (baseline, candidate)
-    };
-    let time_once = |cold| -> Result<PairedTimes> {
-        let opts = Timing {
-            warmup: Duration::from_millis(WARMUP_MS),
-            rep: Duration::from_millis(REP_MS),
-            min_reps: MIN_REPS,
-            max_reps: MAX_REPS,
-            clear_l2: cold,
-        };
-        let run = |g: &Graph| device.tile().sync(g.launch());
-        let (a, b) = device
-            .tile()
-            .time_paired(&opts, || run(left), || run(right))
-            .map_err(device_error)?;
-        let (a, b) = if reverse { (b, a) } else { (a, b) };
-        paired_times(a.times_ms(), b.times_ms())
-            .ok_or_else(|| Error::invalid("encoder paired timing samples"))
-    };
-    Ok(Trial {
-        choice,
-        order,
-        cold: time_once(true)?,
-        warm: time_once(false)?,
-    })
+    measure_cold_warm(device, baseline, candidate, choice, order)
 }
