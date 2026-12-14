@@ -36,6 +36,11 @@ const SEGMENT_ARGUMENTS: usize = 5;
 const ROWS_SEGMENT_ARGUMENTS: usize = 3;
 const BF16_STORAGE: i32 = 0;
 const CODED_STORAGE: i32 = 1;
+const FP8_BLOCK_STORAGE: i32 = 2;
+const FP8_CHANNEL_STORAGE: i32 = 3;
+const FP8_BLOCK_LEN: usize = 128;
+const FP8_CHANNEL_ALIGN: usize = 16;
+const FP8_BLOCK_WARP_STRIDE: usize = FP8_BLOCK_LEN * 4;
 const SPLITS: [usize; 3] = [1, 2, 4];
 const BF16_SPLITS: [usize; 4] = [1, 2, 4, 8];
 const SPLIT_4: usize = 4;
@@ -60,6 +65,7 @@ const LMHEAD_COLUMN_STEP: usize = 128;
 enum EntryKind {
     SingleBf16,
     SingleCoded,
+    SingleFp8,
     Rows8,
     Rows16,
 }
@@ -69,6 +75,7 @@ impl EntryKind {
         match self {
             Self::SingleBf16 => "dense_gemv_",
             Self::SingleCoded => "dense_gemv_coded_",
+            Self::SingleFp8 => "dense_gemv_fp8_",
             Self::Rows8 => "dense_gemv_rows8_",
             Self::Rows16 => "dense_gemv_rows16_",
         }
@@ -77,7 +84,7 @@ impl EntryKind {
     const fn splits(self) -> &'static [usize] {
         match self {
             Self::SingleCoded => &SPLITS,
-            Self::SingleBf16 | Self::Rows8 | Self::Rows16 => &BF16_SPLITS,
+            Self::SingleBf16 | Self::SingleFp8 | Self::Rows8 | Self::Rows16 => &BF16_SPLITS,
         }
     }
 }
@@ -141,6 +148,7 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     for kind in [
         EntryKind::SingleBf16,
         EntryKind::SingleCoded,
+        EntryKind::SingleFp8,
         EntryKind::Rows8,
         EntryKind::Rows16,
     ] {
@@ -201,19 +209,30 @@ fn blocks(units: &[usize], split: usize) -> usize {
     units.iter().map(|units| units.div_ceil(per_block)).sum()
 }
 
-fn split(entries: &Entries, coded: bool, units: &[usize], columns: usize) -> Result<usize> {
-    if !coded
-        && columns >= MIN_SPLIT_8_COLUMNS
+fn split(
+    entries: &Entries,
+    kind: EntryKind,
+    has_fp8_block: bool,
+    units: &[usize],
+    columns: usize,
+) -> Result<usize> {
+    let min_split8 = if has_fp8_block {
+        SPLIT_8 * FP8_BLOCK_WARP_STRIDE
+    } else {
+        MIN_SPLIT_8_COLUMNS
+    };
+    if kind != EntryKind::SingleCoded
+        && columns >= min_split8
         && blocks(units, SPLIT_4) < entries.multiprocessors * MIN_BLOCKS_PER_MULTIPROCESSOR
     {
         return Ok(SPLIT_8);
     }
-    let kind = if coded {
-        EntryKind::SingleCoded
+    let col_step = if has_fp8_block {
+        FP8_BLOCK_WARP_STRIDE
     } else {
-        EntryKind::SingleBf16
+        GROUPED_INT_SPAN
     };
-    let widest = (columns / GROUPED_INT_SPAN).max(1);
+    let widest = (columns / col_step).max(1);
     let mut chosen = SPLITS[0];
     let mut best_fill = None;
     for split in SPLITS.into_iter().filter(|&split| split <= widest) {
@@ -287,6 +306,41 @@ fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
                 zero: Some(zero),
             }
         }
+        SegmentWeight::Fp8Block {
+            weight,
+            scales,
+            block,
+        } => {
+            if block != FP8_BLOCK_LEN
+                || !columns.is_multiple_of(FP8_BLOCK_LEN)
+                || outputs.checked_mul(columns) != Some(weight.len())
+                || outputs.checked_mul(columns / FP8_BLOCK_LEN) != Some(scales.len())
+            {
+                return Err(Error::invalid("dense GEMV FP8 block segment extents"));
+            }
+            Operands {
+                storage: FP8_BLOCK_STORAGE,
+                weight: weight.address(),
+                factors: scales.address(),
+                units: outputs,
+                zero: None,
+            }
+        }
+        SegmentWeight::Fp8Channel { weight, scales } => {
+            if !columns.is_multiple_of(FP8_CHANNEL_ALIGN)
+                || outputs.checked_mul(columns) != Some(weight.len())
+                || scales.len() != outputs
+            {
+                return Err(Error::invalid("dense GEMV FP8 channel segment extents"));
+            }
+            Operands {
+                storage: FP8_CHANNEL_STORAGE,
+                weight: weight.address(),
+                factors: scales.address(),
+                units: outputs,
+                zero: None,
+            }
+        }
     })
 }
 
@@ -327,6 +381,11 @@ fn retain_segments(recording: &Recording<'_>, segments: &[DenseSegment<'_>]) {
             SegmentWeight::Coded(weight) => {
                 recording.retain(weight.codes);
                 recording.retain(weight.factors);
+            }
+            SegmentWeight::Fp8Block { weight, scales, .. }
+            | SegmentWeight::Fp8Channel { weight, scales } => {
+                recording.retain(weight);
+                recording.retain(scales);
             }
         }
         recording.retain(segment.out);
@@ -396,29 +455,43 @@ pub(super) fn project(
     }
     let mut zeros = operands.iter().filter_map(|operand| operand.zero);
     let zero = zeros.next();
+    let has_fp8_block = operands
+        .iter()
+        .any(|operand| operand.storage == FP8_BLOCK_STORAGE);
+    let has_fp8 = has_fp8_block
+        || operands
+            .iter()
+            .any(|operand| operand.storage == FP8_CHANNEL_STORAGE);
+    let all_fp8 = operands.iter().all(|operand| {
+        operand.storage == FP8_BLOCK_STORAGE || operand.storage == FP8_CHANNEL_STORAGE
+    });
     let aligned = inputs
         .into_iter()
-        .chain(
-            operands
-                .iter()
-                .flat_map(|operand| [operand.weight, operand.factors]),
-        )
+        .chain(operands.iter().flat_map(|operand| {
+            let need_factors = operand.storage == CODED_STORAGE || operand.storage == BF16_STORAGE;
+            [
+                operand.weight,
+                if need_factors { operand.factors } else { 0 },
+            ]
+        }))
         .all(|address| address.is_multiple_of(VECTOR_BYTES));
     let coded_columns = zero.is_none() || columns.is_multiple_of(GROUPED_INT_SPAN);
-    if !aligned || !coded_columns || zeros.any(|other| Some(other) != zero) {
+    if !aligned || !coded_columns || (has_fp8 && !all_fp8) || zeros.any(|other| Some(other) != zero)
+    {
         return Ok(false);
     }
     let Some(entries) = entries(ordinal)? else {
         return Ok(false);
     };
     let units: Vec<usize> = operands.iter().map(|operand| operand.units).collect();
-    let coded = zero.is_some();
-    let kind = if coded {
+    let kind = if zero.is_some() {
         EntryKind::SingleCoded
+    } else if has_fp8 {
+        EntryKind::SingleFp8
     } else {
         EntryKind::SingleBf16
     };
-    let split = split(&entries, coded, &units, columns)?;
+    let split = split(&entries, kind, has_fp8_block, &units, columns)?;
     let function = &entries
         .functions
         .get(&(kind, split))
@@ -746,7 +819,7 @@ pub(super) fn project_rows(
     } else {
         EntryKind::Rows16
     };
-    let split = split(&entries, false, &units, columns)?;
+    let split = split(&entries, kind, false, &units, columns)?;
     let function = &entries
         .functions
         .get(&(kind, split))

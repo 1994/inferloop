@@ -4,13 +4,16 @@
 //! tile GEMVs launch each alone, and the small ones run far below bandwidth; the `dense-gemv`
 //! kernel reads every BF16 or byte-coded weight of the run in one launch. Models place such
 //! projections next to each other in their graphs.
+use super::buffers::buffer;
 use super::capture::{Capture, CaptureMode, error};
 #[cfg(test)]
 use super::small_gemm;
+use crate::constants::FP8_BLOCK_COLUMNS;
+use crate::mlp::ProjectionWeight;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
-    DenseSegment, InputNorm, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, SegmentInput,
-    SegmentWeight, WeightRef,
+    DenseSegment, GroupedIntWeight, InputNorm, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS,
+    SegmentInput, SegmentWeight,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeSet;
@@ -55,11 +58,7 @@ impl Capture<'_> {
         let segment = |node: &TensorNode| -> Option<(TensorId, SegmentWeight<'_>)> {
             let projection = node.op == TensorOp::Linear
                 && node.inputs[0] == input
-                && Some(node.outputs[0]) != logits
-                && self
-                    .weights
-                    .activation_quantization(node.inputs[1])
-                    .is_none();
+                && Some(node.outputs[0]) != logits;
             if !projection {
                 return None;
             }
@@ -68,19 +67,33 @@ impl Capture<'_> {
                 return None;
             }
             let outputs = total_outputs / rows;
-            let weight = match self
-                .weights
-                .projections
-                .get(&node.inputs[1])?
-                .weight_ref()
-                .ok()?
-            {
-                WeightRef::Dense(weight) => SegmentWeight::Bf16(weight),
-                WeightRef::GroupedInt(weight)
-                    if rows == 1 && SegmentWeight::takes(weight.format, outputs, columns) =>
-                {
-                    SegmentWeight::Coded(weight)
+            let proj_weight = self.weights.projections.get(&node.inputs[1])?;
+            let weight = match proj_weight {
+                ProjectionWeight::Dense(weight) => SegmentWeight::Bf16(buffer(weight).ok()?),
+                ProjectionWeight::GroupedInt {
+                    codes,
+                    factors,
+                    biases: None,
+                    format,
+                } if rows == 1 && SegmentWeight::takes(*format, outputs, columns) => {
+                    SegmentWeight::Coded(GroupedIntWeight {
+                        format: *format,
+                        codes: buffer(codes).ok()?,
+                        factors: buffer(factors).ok()?,
+                        biases: None,
+                    })
                 }
+                ProjectionWeight::Fp8Block(weight, scales) if rows == 1 => {
+                    SegmentWeight::Fp8Block {
+                        weight: buffer(weight).ok()?,
+                        scales: buffer(scales).ok()?,
+                        block: FP8_BLOCK_COLUMNS,
+                    }
+                }
+                ProjectionWeight::Fp8(weight, scales) if rows == 1 => SegmentWeight::Fp8Channel {
+                    weight: buffer(weight).ok()?,
+                    scales: buffer(scales).ok()?,
+                },
                 _ => return None,
             };
             Some((node.outputs[0], weight))
@@ -173,7 +186,14 @@ impl Capture<'_> {
         }
         if single {
             let alone = match members.as_slice() {
-                [(_, SegmentWeight::Coded(_))] => true,
+                [
+                    (
+                        _,
+                        SegmentWeight::Coded(_)
+                        | SegmentWeight::Fp8Block { .. }
+                        | SegmentWeight::Fp8Channel { .. },
+                    ),
+                ] => true,
                 [(output, SegmentWeight::Bf16(_))] => {
                     self.arena.activation(*output).map_err(error)?.len() >= MIN_BF16_ALONE_ROWS
                 }

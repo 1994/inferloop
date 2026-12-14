@@ -14,8 +14,8 @@ use crate::contract::grouped_int::{
     CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntPlan, GroupedIntWeight,
 };
 use crate::contract::kernels::{
-    DenseSegment, LMHEAD_MAX_SURVIVORS, LMHEAD_TOP_BLOCKS, LmHeadExactScratch, LmHeadIndexBuffers,
-    LmHeadTopKBuffers, SegmentInput, SegmentWeight, WeightRef,
+    DenseSegment, InputNorm, LMHEAD_MAX_SURVIVORS, LMHEAD_TOP_BLOCKS, LmHeadExactScratch,
+    LmHeadIndexBuffers, LmHeadTopKBuffers, SegmentInput, SegmentWeight, WeightRef,
 };
 use crate::contract::plan::{
     DenseKernel, DenseRowsPlan, EmbeddingBatchPlan, EmbeddingPlan, Fp4QuantKind, Fp4QuantPlan,
@@ -704,6 +704,117 @@ fn fatbin_projection_dense_segments_parity() {
             .expect("hc_out")
             .iter()
             .all(|v| v.is_finite())
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_projection_dense_segments_fp8_block_and_channel_with_norm() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let (cols, out_blk, out_ch, block, eps, norm_off) = (256, 24, 17, 128, 1e-6f32, 0.25f32);
+    let x: Vec<f32> = (0..cols)
+        .map(|i| (idx_f32(i % 29) - 14.0) * 0.125)
+        .collect();
+    let norm_w: Vec<f32> = (0..cols)
+        .map(|i| idx_f32(i % 13).mul_add(0.05, 0.5))
+        .collect();
+    let w_blk_fp8: Vec<f8e4m3fn> = (0..out_blk * cols)
+        .map(|i| f8e4m3fn::from_bits(f32_to_fp8((idx_f32(i % 17) - 8.0) * 0.125)))
+        .collect();
+    let w_ch_fp8: Vec<f8e4m3fn> = (0..out_ch * cols)
+        .map(|i| f8e4m3fn::from_bits(f32_to_fp8((idx_f32(i % 19) - 9.0) * 0.125)))
+        .collect();
+    let blk_scales: Vec<f32> = (0..out_blk * (cols / block))
+        .map(|i| idx_f32(i % 7).mul_add(0.1, 0.2))
+        .collect();
+    let ch_scales: Vec<f32> = (0..out_ch)
+        .map(|i| idx_f32(i % 5).mul_add(0.1, 0.3))
+        .collect();
+
+    let sq_mean = x.iter().map(|v| v * v).sum::<f32>() / idx_f32(cols);
+    let inv_rms = 1.0f32 / (sq_mean + eps).sqrt();
+    let normed: Vec<f32> = x
+        .iter()
+        .zip(norm_w.iter())
+        .map(|(&xv, &wv)| xv * inv_rms * (wv + norm_off))
+        .collect();
+
+    let mut exp_blk = vec![0.0f32; out_blk];
+    for o in 0..out_blk {
+        let mut total = 0.0f32;
+        for b in 0..(cols / block) {
+            let mut part = 0.0f32;
+            for c in 0..block {
+                let k = b * block + c;
+                part = normed[k].mul_add(fp8_to_f32(w_blk_fp8[o * cols + k].to_bits()), part);
+            }
+            total = part.mul_add(blk_scales[o * (cols / block) + b], total);
+        }
+        exp_blk[o] = total;
+    }
+
+    let mut exp_ch = vec![0.0f32; out_ch];
+    for o in 0..out_ch {
+        let mut part = 0.0f32;
+        for k in 0..cols {
+            part = normed[k].mul_add(fp8_to_f32(w_ch_fp8[o * cols + k].to_bits()), part);
+        }
+        exp_ch[o] = part * ch_scales[o];
+    }
+
+    let d_x = device.upload(x).expect("x");
+    let d_nw = device.upload(norm_w).expect("nw");
+    let d_weight_blk = device.upload(w_blk_fp8).expect("wb");
+    let d_scales_blk = device.upload(blk_scales).expect("sb");
+    let d_weight_ch = device.upload(w_ch_fp8).expect("wc");
+    let d_scales_ch = device.upload(ch_scales).expect("sc");
+    let d_out_blk = device.zeros::<f32>(out_blk).expect("ob");
+    let d_out_ch = device.zeros::<f32>(out_ch).expect("oc");
+
+    run_graph(&device, |rec| {
+        assert!(proj.dense_segments(
+            rec,
+            SegmentInput {
+                first: d_x.buffer(),
+                norm: Some(InputNorm {
+                    epsilon: eps,
+                    scale: (d_nw.buffer(), norm_off),
+                }),
+            },
+            &[
+                DenseSegment {
+                    out: d_out_blk.buffer(),
+                    weight: SegmentWeight::Fp8Block {
+                        weight: d_weight_blk.operand(),
+                        scales: d_scales_blk.buffer(),
+                        block,
+                    },
+                },
+                DenseSegment {
+                    out: d_out_ch.buffer(),
+                    weight: SegmentWeight::Fp8Channel {
+                        weight: d_weight_ch.operand(),
+                        scales: d_scales_ch.buffer(),
+                    },
+                },
+            ],
+        )?);
+        Ok(())
+    })
+    .expect("dense_segments_fp8");
+
+    assert_close(
+        &device.read(&d_out_blk).expect("ob"),
+        &exp_blk,
+        TOL_FP8,
+        "fp8_blk_seg",
+    );
+    assert_close(
+        &device.read(&d_out_ch).expect("oc"),
+        &exp_ch,
+        TOL_FP8,
+        "fp8_ch_seg",
     );
 }
 

@@ -74,6 +74,49 @@ constexpr int GROUPS = SPAN / GROUP;
 // Segment storage codes; they match the host's storage codes.
 constexpr int BF16 = 0;
 constexpr int CODED_STORAGE = 1;
+constexpr int FP8_BLOCK_STORAGE = 2;
+constexpr int FP8_CHANNEL_STORAGE = 3;
+constexpr int FP8_BLOCK_LEN = 128;
+
+enum class StorageMode {
+    Bf16,
+    Coded,
+    Fp8,
+};
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 890
+__device__ __forceinline__ float fp8_e4m3_to_f32_sw(uint8_t bits) {
+    const uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 24;
+    const uint32_t exp = (bits >> 3) & 0x0Fu;
+    const uint32_t mant = bits & 0x07u;
+    if (exp == 0u && mant == 0u) {
+        return __uint_as_float(sign);
+    }
+    if (exp == 15u && mant == 7u) {
+        return __uint_as_float(sign | 0x7FC00000u);
+    }
+    if (exp == 0u) {
+        const float mag = ldexpf(static_cast<float>(mant), -9);
+        return (sign != 0u) ? -mag : mag;
+    }
+    return __uint_as_float(sign | ((exp + 120u) << 23) | (mant << 20));
+}
+#endif
+
+__device__ __forceinline__ float2 fp8x2_to_f32x2(uint16_t packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h2_bits;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(packed));
+    __half2_raw raw;
+    raw.x = static_cast<unsigned short>(h2_bits & 0xFFFFu);
+    raw.y = static_cast<unsigned short>(h2_bits >> 16);
+    return __half22float2(__half2(raw));
+#else
+    return make_float2(
+        fp8_e4m3_to_f32_sw(static_cast<uint8_t>(packed & 0xFFu)),
+        fp8_e4m3_to_f32_sw(static_cast<uint8_t>((packed >> 8) & 0xFFu)));
+#endif
+}
 
 __device__ __forceinline__ float sigmoid_f(float x) {
     return x >= 0.0f ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
@@ -157,6 +200,97 @@ __device__ __forceinline__ float bf16_row(
     return sum;
 }
 
+__device__ __forceinline__ float4 load4_raw(
+    const float* __restrict__ row, float inverse, const float* __restrict__ weight,
+    float offset, int c) {
+    float4 v = __ldg(reinterpret_cast<const float4*>(row + c));
+    v.x *= inverse;
+    v.y *= inverse;
+    v.z *= inverse;
+    v.w *= inverse;
+    if (weight != nullptr) {
+        const float4 w = __ldg(reinterpret_cast<const float4*>(weight + c));
+        v.x *= w.x + offset;
+        v.y *= w.y + offset;
+        v.z *= w.z + offset;
+        v.w *= w.w + offset;
+    }
+    return v;
+}
+
+__device__ __forceinline__ float dot4_fp8(
+    const float* __restrict__ x_row, float inverse, const float* __restrict__ norm_w,
+    float norm_off, uint32_t word, int col, float sum) {
+    const float4 xv = load4_raw(x_row, inverse, norm_w, norm_off, col);
+    const float2 p0 = fp8x2_to_f32x2(static_cast<uint16_t>(word & 0xFFFFu));
+    const float2 p1 = fp8x2_to_f32x2(static_cast<uint16_t>(word >> 16));
+    sum = fmaf(p0.x, xv.x, sum);
+    sum = fmaf(p0.y, xv.y, sum);
+    sum = fmaf(p1.x, xv.z, sum);
+    sum = fmaf(p1.y, xv.w, sum);
+    return sum;
+}
+
+__device__ __forceinline__ float dot16_fp8(
+    const float* __restrict__ x_row, float inverse, const float* __restrict__ norm_w,
+    float norm_off, uint4 wraw, int col, float sum) {
+    sum = dot4_fp8(x_row, inverse, norm_w, norm_off, wraw.x, col + 0, sum);
+    sum = dot4_fp8(x_row, inverse, norm_w, norm_off, wraw.y, col + 4, sum);
+    sum = dot4_fp8(x_row, inverse, norm_w, norm_off, wraw.z, col + 8, sum);
+    sum = dot4_fp8(x_row, inverse, norm_w, norm_off, wraw.w, col + 12, sum);
+    return sum;
+}
+
+__device__ __forceinline__ float fp8_block_row(
+    const float* __restrict__ x_row, float inverse, const float* __restrict__ norm_w,
+    float norm_off, const uint8_t* __restrict__ weights, const float* __restrict__ w_scales,
+    int columns, int row, int part, int split, int lane) {
+    const int blocks = columns / FP8_BLOCK_LEN;
+    const uint4* w_vec =
+        reinterpret_cast<const uint4*>(weights + static_cast<int64_t>(row) * columns);
+    const float* ws_ptr = w_scales + static_cast<int64_t>(row) * blocks;
+    const int subwarp = lane >> 3;
+    const int sublane = lane & 7;
+    float sum = 0.0f;
+#pragma unroll 1
+    for (int b4 = part * 4; b4 < blocks; b4 += split * 4) {
+        const int b = b4 + subwarp;
+        float part_dot = 0.0f;
+        if (b < blocks) {
+            const int vc = (b << 3) + sublane;
+            part_dot = dot16_fp8(x_row, inverse, norm_w, norm_off, __ldcs(w_vec + vc), vc << 4, 0.0f);
+        }
+        part_dot += __shfl_xor_sync(0xffffffffu, part_dot, 4);
+        part_dot += __shfl_xor_sync(0xffffffffu, part_dot, 2);
+        part_dot += __shfl_xor_sync(0xffffffffu, part_dot, 1);
+        if (sublane == 0 && b < blocks) {
+            sum = fmaf(part_dot, __ldg(ws_ptr + b), sum);
+        }
+    }
+    sum += __shfl_xor_sync(0xffffffffu, sum, 8);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+    return sum;
+}
+
+__device__ __forceinline__ float fp8_channel_row(
+    const float* __restrict__ x_row, float inverse, const float* __restrict__ norm_w,
+    float norm_off, const uint8_t* __restrict__ weights, const float* __restrict__ w_scales,
+    int columns, int row, int part, int split, int lane) {
+    const uint4* w_vec =
+        reinterpret_cast<const uint4*>(weights + static_cast<int64_t>(row) * columns);
+    const int vec_cols = columns >> 4;
+    float sum = 0.0f;
+#pragma unroll 1
+    for (int vc = part * WARP + lane; vc < vec_cols; vc += split * WARP) {
+        sum = dot16_fp8(x_row, inverse, norm_w, norm_off, __ldcs(w_vec + vc), vc << 4, sum);
+    }
+#pragma unroll
+    for (int offset = WARP / 2; offset > 0; offset /= 2) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    }
+    return sum * __ldg(w_scales + row);
+}
+
 // One coded tile: this warp's share of the spans. Per span every lane issues its eight code
 // vectors, eight inputs and one float4 of the span's factors at once, so a span costs one memory
 // round trip; the factors pass through this warp's slice of `staged`. Returns, on lane l, the sum
@@ -223,8 +357,8 @@ __device__ __forceinline__ int tile_row(int lane) {
     return (lane & 16 ? 8 : 0) + (lane & 8 ? 4 : 0) + (lane & 4 ? 2 : 0) + (lane & 2 ? 1 : 0);
 }
 
-// `CODED` entries read both storages; the others only BF16, in fewer registers.
-template <int SPLIT, int WARP_COUNT, bool CODED>
+// `MODE` specializes each launch family so BF16, coded, and FP8 keep separate register budgets.
+template <int SPLIT, int WARP_COUNT, StorageMode MODE>
 __device__ __forceinline__ void project(
     const float* __restrict__ x,
     int normalize,
@@ -239,6 +373,7 @@ __device__ __forceinline__ void project(
     const float* const (&factors)[MAX_SEGMENTS],
     float* const (&outs)[MAX_SEGMENTS],
     const int (&rows)[MAX_SEGMENTS]) {
+    constexpr bool CODED = MODE == StorageMode::Coded;
     constexpr int UNITS_PER_BLOCK = WARP_COUNT / SPLIT;
     constexpr int PARTIAL_COLS = CODED ? TILE_ROWS : 1;
     constexpr int STAGED_WARPS = CODED ? WARP_COUNT : 1;
@@ -246,6 +381,7 @@ __device__ __forceinline__ void project(
     __shared__ float partial[WARP_COUNT][PARTIAL_COLS];
     // One span's factors per warp: GROUPS * TILE_ROWS floats, one float4 per lane.
     __shared__ float4 staged[STAGED_WARPS][STAGED_LANES];
+    __shared__ float* s_out;
     // Find this CTA's segment and its first unit (row or tile) there; constant indices keep the
     // operands in registers.
     int block = static_cast<int>(blockIdx.x);
@@ -272,6 +408,13 @@ __device__ __forceinline__ void project(
     }
     if (out == nullptr) {
         return;
+    }
+    if constexpr (MODE == StorageMode::Fp8 && SPLIT > 1) {
+        if (threadIdx.x == 0) {
+            s_out = out;
+        }
+    } else {
+        (void)s_out;
     }
     const int warp = static_cast<int>(threadIdx.x) / WARP;
     Input input{x, 1.0f, normalize != 0 ? norm_weight : nullptr, norm_offset};
@@ -307,16 +450,27 @@ __device__ __forceinline__ void project(
     // Units past the segment's end still join the block barrier below.
     const bool live = unit < units;
     float sum = 0.0f;
-    if constexpr (!CODED) {
+    if constexpr (MODE == StorageMode::Bf16) {
         kind = BF16;
     }
     if (live) {
-        if constexpr (CODED) {
+        if constexpr (MODE == StorageMode::Coded) {
             sum = kind == CODED_STORAGE
                       ? coded_tile(input, static_cast<const uint8_t*>(weight), factor, columns, zero,
                                    unit, part, SPLIT, lane, staged[warp])
                       : bf16_row(input, static_cast<const __nv_bfloat16*>(weight), columns, unit,
                                  part, SPLIT, lane);
+        } else if constexpr (MODE == StorageMode::Fp8) {
+            (void)staged;
+            if (kind == FP8_BLOCK_STORAGE) {
+                sum = fp8_block_row(input.row, input.inverse, input.weight, input.offset,
+                                    static_cast<const uint8_t*>(weight), factor, columns,
+                                    unit, part, SPLIT, lane);
+            } else if (kind == FP8_CHANNEL_STORAGE) {
+                sum = fp8_channel_row(input.row, input.inverse, input.weight, input.offset,
+                                      static_cast<const uint8_t*>(weight), factor, columns,
+                                      unit, part, SPLIT, lane);
+            }
         } else {
             (void)staged;
             sum = bf16_row(input, static_cast<const __nv_bfloat16*>(weight), columns, unit, part,
@@ -324,7 +478,7 @@ __device__ __forceinline__ void project(
         }
     }
     // A BF16 row's sum is on every lane; a tile's row `tile_row(l)` on lanes l and l ^ 1.
-    const bool coded = kind == CODED_STORAGE;
+    const bool coded = (MODE == StorageMode::Coded) && (kind == CODED_STORAGE);
     const bool writer = coded ? (lane & 1) == 0 : lane == 0;
     const int index = coded ? tile_row(lane) : 0;
     const int target = coded ? unit * TILE_ROWS + index : unit;
@@ -343,7 +497,11 @@ __device__ __forceinline__ void project(
             for (int p = 1; p < SPLIT; ++p) {
                 total += partial[warp + p][index];
             }
-            out[target] = total;
+            if constexpr (MODE == StorageMode::Fp8) {
+                s_out[target] = total;
+            } else {
+                out[target] = total;
+            }
         }
     }
 }
@@ -1164,15 +1322,15 @@ __device__ __forceinline__ void lmhead_int8_tile16(
         float *o3, float *o4, float *o5, float *o6, float *o7, int r0, int r1, int r2, int r3,   \
         int r4, int r5, int r6, int r7
 
-#define DENSE_GEMV_BODY(SPLIT, WARP_COUNT, CODED)                                                \
+#define DENSE_GEMV_BODY(SPLIT, WARP_COUNT, MODE)                                                 \
     await_predecessor();                                                                         \
     const int storage[MAX_SEGMENTS] = {k0, k1, k2, k3, k4, k5, k6, k7};                          \
     const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};                  \
     const float* const factors[MAX_SEGMENTS] = {f0, f1, f2, f3, f4, f5, f6, f7};                 \
     float* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};                          \
     const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};                             \
-    project<SPLIT, WARP_COUNT, CODED>(x, normalize, epsilon, norm_weight, norm_offset, columns,  \
-                                      segments, zero, storage, weights, factors, outs, rows);
+    project<SPLIT, WARP_COUNT, MODE>(x, normalize, epsilon, norm_weight, norm_offset, columns,   \
+                                     segments, zero, storage, weights, factors, outs, rows);
 
 #define DENSE_GEMV_ROWS_PARAMETERS                                                               \
     const float *__restrict__ x, int batch_rows, int columns, int segments,                      \
@@ -1192,32 +1350,49 @@ __device__ __forceinline__ void lmhead_int8_tile16(
 
 // BF16-only single-row launches.
 extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_s1(DENSE_GEMV_PARAMETERS) {
-    DENSE_GEMV_BODY(1, WARPS, false)
+    DENSE_GEMV_BODY(1, WARPS, StorageMode::Bf16)
 }
 
 extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_s2(DENSE_GEMV_PARAMETERS) {
-    DENSE_GEMV_BODY(2, WARPS, false)
+    DENSE_GEMV_BODY(2, WARPS, StorageMode::Bf16)
 }
 
 extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_s4(DENSE_GEMV_PARAMETERS) {
-    DENSE_GEMV_BODY(4, WARPS, false)
+    DENSE_GEMV_BODY(4, WARPS, StorageMode::Bf16)
 }
 
 extern "C" __global__ void __launch_bounds__(THREADS_S8) dense_gemv_s8(DENSE_GEMV_PARAMETERS) {
-    DENSE_GEMV_BODY(8, WARPS_S8, false)
+    DENSE_GEMV_BODY(8, WARPS_S8, StorageMode::Bf16)
 }
 
 // Launches with at least one coded segment.
 extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_coded_s1(DENSE_GEMV_PARAMETERS) {
-    DENSE_GEMV_BODY(1, WARPS, true)
+    DENSE_GEMV_BODY(1, WARPS, StorageMode::Coded)
 }
 
 extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_coded_s2(DENSE_GEMV_PARAMETERS) {
-    DENSE_GEMV_BODY(2, WARPS, true)
+    DENSE_GEMV_BODY(2, WARPS, StorageMode::Coded)
 }
 
 extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_coded_s4(DENSE_GEMV_PARAMETERS) {
-    DENSE_GEMV_BODY(4, WARPS, true)
+    DENSE_GEMV_BODY(4, WARPS, StorageMode::Coded)
+}
+
+// Launches supporting FP8 block/channel segments alongside optional BF16 segments.
+extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_fp8_s1(DENSE_GEMV_PARAMETERS) {
+    DENSE_GEMV_BODY(1, WARPS, StorageMode::Fp8)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_fp8_s2(DENSE_GEMV_PARAMETERS) {
+    DENSE_GEMV_BODY(2, WARPS, StorageMode::Fp8)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_fp8_s4(DENSE_GEMV_PARAMETERS) {
+    DENSE_GEMV_BODY(4, WARPS, StorageMode::Fp8)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS_S8) dense_gemv_fp8_s8(DENSE_GEMV_PARAMETERS) {
+    DENSE_GEMV_BODY(8, WARPS_S8, StorageMode::Fp8)
 }
 
 // Multi-row BF16 launches (2..=8 rows).

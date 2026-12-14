@@ -14,7 +14,13 @@ constexpr int MAX_CTA_WARPS = 8;
 constexpr int MAX_KV_FLOATS = 1024;
 constexpr int MAX_KV_TILE = 16;
 constexpr int POOLED_BLOCK = 32;
+constexpr int FAST_SPLIT_WARPS = 4;
+constexpr int FAST_SPLIT_MAX_GROUP = 4;
+constexpr int FAST_SPLIT_TILE = 4;
+constexpr int MERGE_PARTS_SMEM = 128;
 constexpr float MASKED_SCORE = -1.0e30f;
+constexpr float LOG2E = 1.4426950408889634f;
+constexpr float LN2 = 0.6931471805599453f;
 
 // KV cache element format codes matching `attention.rs`: 0 = F32, 1 = Fp8 E4M3, 2 = F16, 3 = Bf16.
 constexpr int FMT_F32 = 0;
@@ -23,6 +29,18 @@ constexpr int FMT_F16 = 2;
 constexpr int FMT_BF16 = 3;
 
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t raw) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    if ((raw & 0x7fu) == 0x7fu) {
+        return (raw & 0x80u) ? -448.0f : 448.0f;
+    }
+    const uint16_t packed = static_cast<uint16_t>(raw);
+    uint32_t h2_bits;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(packed));
+    __half2_raw raw_h2;
+    raw_h2.x = static_cast<unsigned short>(h2_bits & 0xFFFFu);
+    raw_h2.y = static_cast<unsigned short>(h2_bits >> 16);
+    return __low2float(__half2(raw_h2));
+#else
     const uint32_t sign = (static_cast<uint32_t>(raw) & 0x80u) << 24u;
     const uint32_t exp = (static_cast<uint32_t>(raw) >> 3u) & 0xfu;
     const uint32_t mant = static_cast<uint32_t>(raw) & 0x7u;
@@ -34,6 +52,22 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t raw) {
         return sign ? -mag : mag;
     }
     return __uint_as_float(sign | ((exp + 120u) << 23u) | (mant << 20u));
+#endif
+}
+
+__device__ __forceinline__ float2 fp8x2_fast_to_f32x2(uint16_t packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h2_bits;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(packed));
+    __half2_raw raw_h2;
+    raw_h2.x = static_cast<unsigned short>(h2_bits & 0xFFFFu);
+    raw_h2.y = static_cast<unsigned short>(h2_bits >> 16);
+    return __half22float2(__half2(raw_h2));
+#else
+    return make_float2(
+        fp8_e4m3_to_f32(static_cast<uint8_t>(packed & 0xffu)),
+        fp8_e4m3_to_f32(static_cast<uint8_t>((packed >> 8u) & 0xffu)));
+#endif
 }
 
 __device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float val) {
@@ -58,27 +92,80 @@ __device__ __forceinline__ float kv_load_t(const void* base, int64_t idx) {
 template <int FMT>
 __device__ __forceinline__ float4 kv_load4_t(const void* base, int64_t idx) {
     if constexpr (FMT == FMT_F32) {
-        return *reinterpret_cast<const float4*>(static_cast<const float*>(base) + idx);
+        return __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(base) + idx));
     } else if constexpr (FMT == FMT_FP8) {
-        const uint32_t raw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(base) + idx);
-        return make_float4(
-            fp8_e4m3_to_f32(static_cast<uint8_t>(raw & 0xffu)),
-            fp8_e4m3_to_f32(static_cast<uint8_t>((raw >> 8u) & 0xffu)),
-            fp8_e4m3_to_f32(static_cast<uint8_t>((raw >> 16u) & 0xffu)),
-            fp8_e4m3_to_f32(static_cast<uint8_t>((raw >> 24u) & 0xffu)));
+        const uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(base) + idx));
+        const float2 lo = fp8x2_fast_to_f32x2(static_cast<uint16_t>(raw & 0xffffu));
+        const float2 hi = fp8x2_fast_to_f32x2(static_cast<uint16_t>(raw >> 16u));
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
     } else if constexpr (FMT == FMT_F16) {
-        const uint2 raw = *reinterpret_cast<const uint2*>(static_cast<const __half*>(base) + idx);
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(static_cast<const __half*>(base) + idx));
         const __half2* h = reinterpret_cast<const __half2*>(&raw);
         const float2 lo = __half22float2(h[0]);
         const float2 hi = __half22float2(h[1]);
         return make_float4(lo.x, lo.y, hi.x, hi.y);
     } else {
-        const uint2 raw = *reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(base) + idx);
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(base) + idx));
         return make_float4(
             __uint_as_float((raw.x & 0xffffu) << 16u),
             __uint_as_float(raw.x & 0xffff0000u),
             __uint_as_float((raw.y & 0xffffu) << 16u),
             __uint_as_float(raw.y & 0xffff0000u));
+    }
+}
+
+template <int FMT, int ELEMS>
+__device__ __forceinline__ void kv_load_vec_t(const void* base, int64_t idx, float (&out)[ELEMS]) {
+    if constexpr (ELEMS == 4) {
+        const float4 v = kv_load4_t<FMT>(base, idx);
+        out[0] = v.x;
+        out[1] = v.y;
+        out[2] = v.z;
+        out[3] = v.w;
+    } else if constexpr (ELEMS == 8) {
+        if constexpr (FMT == FMT_F16) {
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(base) + idx));
+            const __half2* h = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 f = __half22float2(h[p]);
+                out[p * 2] = f.x;
+                out[p * 2 + 1] = f.y;
+            }
+        } else if constexpr (FMT == FMT_BF16) {
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(base) + idx));
+            const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                out[p * 2] = __uint_as_float((words[p] & 0xffffu) << 16u);
+                out[p * 2 + 1] = __uint_as_float(words[p] & 0xffff0000u);
+            }
+        } else if constexpr (FMT == FMT_FP8) {
+            const uint2 raw = __ldg(reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(base) + idx));
+            const float2 f0 = fp8x2_fast_to_f32x2(static_cast<uint16_t>(raw.x & 0xffffu));
+            const float2 f1 = fp8x2_fast_to_f32x2(static_cast<uint16_t>(raw.x >> 16u));
+            const float2 f2 = fp8x2_fast_to_f32x2(static_cast<uint16_t>(raw.y & 0xffffu));
+            const float2 f3 = fp8x2_fast_to_f32x2(static_cast<uint16_t>(raw.y >> 16u));
+            out[0] = f0.x;
+            out[1] = f0.y;
+            out[2] = f1.x;
+            out[3] = f1.y;
+            out[4] = f2.x;
+            out[5] = f2.y;
+            out[6] = f3.x;
+            out[7] = f3.y;
+        } else {
+            const float4 v0 = kv_load4_t<FMT_F32>(base, idx);
+            const float4 v1 = kv_load4_t<FMT_F32>(base, idx + 4);
+            out[0] = v0.x;
+            out[1] = v0.y;
+            out[2] = v0.z;
+            out[3] = v0.w;
+            out[4] = v1.x;
+            out[5] = v1.y;
+            out[6] = v1.z;
+            out[7] = v1.w;
+        }
     }
 }
 
@@ -192,6 +279,16 @@ __device__ __forceinline__ void kv_store(
     }
 }
 
+__device__ __forceinline__ float fast_exp2f(float x) {
+#if defined(__CUDA_ARCH__)
+    float out;
+    asm("ex2.approx.f32 %0, %1;" : "=f"(out) : "f"(x));
+    return out;
+#else
+    return exp2f(x);
+#endif
+}
+
 __device__ __forceinline__ float warp_sum(float val) {
 #pragma unroll
     for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
@@ -200,35 +297,66 @@ __device__ __forceinline__ float warp_sum(float val) {
     return val;
 }
 
-__device__ __forceinline__ void warp_attn_shared_step(
-    const float* __restrict__ q_reg,
+__device__ __forceinline__ float warp_max(float val) {
+#pragma unroll
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
+    }
+    return val;
+}
+
+__device__ __forceinline__ void warp_attn_shared_tile(
+    const float* __restrict__ q_reg_log2,
     float* __restrict__ acc,
-    float& max_score,
+    float& max_score_log2,
     float& sum_exp,
-    const float* __restrict__ s_k_row,
-    const float* __restrict__ s_v_row,
+    const float* __restrict__ s_k,
+    const float* __restrict__ s_v,
     int dim,
     int chunks,
+    int t_beg,
+    int t_len,
+    int start,
+    int pos,
     int lane) {
-    float dot = 0.0f;
+    const int t_lo = max(0, start - t_beg);
+    const int t_hi = min(t_len, pos - t_beg + 1);
+    if (t_lo >= t_hi) {
+        return;
+    }
+    float scores[MAX_KV_TILE];
+    float tile_max = max_score_log2;
+    for (int t = t_lo; t < t_hi; ++t) {
+        const float* __restrict__ s_k_row = s_k + t * dim;
+        float dot = 0.0f;
+        for (int i = 0; i < chunks; ++i) {
+            const int c = i * WARP_SIZE + lane;
+            if (c < dim) {
+                dot += q_reg_log2[i] * s_k_row[c];
+            }
+        }
+        dot = warp_sum(dot);
+        scores[t] = dot;
+        tile_max = fmaxf(tile_max, dot);
+    }
+    const float rescale = (sum_exp > 0.0f) ? fast_exp2f(max_score_log2 - tile_max) : 0.0f;
     for (int i = 0; i < chunks; ++i) {
-        const int c = i * WARP_SIZE + lane;
-        if (c < dim) {
-            dot += q_reg[i] * s_k_row[c];
+        acc[i] *= rescale;
+    }
+    float tile_sum = sum_exp * rescale;
+    for (int t = t_lo; t < t_hi; ++t) {
+        const float weight = fast_exp2f(scores[t] - tile_max);
+        tile_sum += weight;
+        const float* __restrict__ s_v_row = s_v + t * dim;
+        for (int i = 0; i < chunks; ++i) {
+            const int c = i * WARP_SIZE + lane;
+            if (c < dim) {
+                acc[i] = fmaf(weight, s_v_row[c], acc[i]);
+            }
         }
     }
-    dot = warp_sum(dot);
-    const float next_max = fmaxf(max_score, dot);
-    const float rescale = expf(max_score - next_max);
-    const float weight = expf(dot - next_max);
-    sum_exp = sum_exp * rescale + weight;
-    for (int i = 0; i < chunks; ++i) {
-        const int c = i * WARP_SIZE + lane;
-        if (c < dim) {
-            acc[i] = acc[i] * rescale + weight * s_v_row[c];
-        }
-    }
-    max_score = next_max;
+    max_score_log2 = tile_max;
+    sum_exp = tile_sum;
 }
 
 template <int FMT>
@@ -289,15 +417,15 @@ __device__ __forceinline__ void decode_paged_impl(
 
     float q_reg[MAX_DIM_PER_LANE];
     float acc[MAX_DIM_PER_LANE];
-    for (int i = 0; i < chunks; ++i) {
-        const int c = i * WARP_SIZE + lane;
-        q_reg[i] = (c < dim) ? (q[qo_base + c] * q_scale) : 0.0f;
-        acc[i] = 0.0f;
-    }
-
     float max_score = MASKED_SCORE;
     float sum_exp = 0.0f;
     if (grouped_cta && dim <= MAX_KV_FLOATS) {
+        const float q_scale_log2 = q_scale * LOG2E;
+        for (int i = 0; i < chunks; ++i) {
+            const int c = i * WARP_SIZE + lane;
+            q_reg[i] = (c < dim) ? (q[qo_base + c] * q_scale_log2) : 0.0f;
+            acc[i] = 0.0f;
+        }
         __shared__ alignas(16) float s_k[MAX_KV_FLOATS];
         __shared__ alignas(16) float s_v[MAX_KV_FLOATS];
         const int kv_tile = kv_stage_tile(dim);
@@ -306,13 +434,16 @@ __device__ __forceinline__ void decode_paged_impl(
             const int t_len = remain < kv_tile ? remain : kv_tile;
             stage_kv_linear<FMT>(s_k, s_v, keys, values, table, block_size, kv, capacity, dim, k_beg, t_len);
             __syncthreads();
-            for (int t = 0; t < t_len; ++t) {
-                warp_attn_shared_step(
-                    q_reg, acc, max_score, sum_exp, s_k + t * dim, s_v + t * dim, dim, chunks, lane);
-            }
+            warp_attn_shared_tile(
+                q_reg, acc, max_score, sum_exp, s_k, s_v, dim, chunks, k_beg, t_len, start, pos, lane);
             __syncthreads();
         }
     } else {
+        for (int i = 0; i < chunks; ++i) {
+            const int c = i * WARP_SIZE + lane;
+            q_reg[i] = (c < dim) ? (q[qo_base + c] * q_scale) : 0.0f;
+            acc[i] = 0.0f;
+        }
         for (int k_pos = start; k_pos <= pos; ++k_pos) {
             const int phys = table[k_pos / block_size];
             const int row = phys * block_size + (k_pos % block_size);
@@ -345,6 +476,319 @@ __device__ __forceinline__ void decode_paged_impl(
         if (c < dim) {
             out[qo_base + c] = acc[i] * factor;
         }
+    }
+}
+
+template <int FMT, int GROUP, int DIM>
+__device__ __forceinline__ void split_partial_fast_impl(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const float* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    float* __restrict__ s_max,
+    float* __restrict__ s_sum,
+    float* __restrict__ s_acc,
+    int kv_heads,
+    int capacity,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int row_offset) {
+    constexpr int E = DIM / WARP_SIZE;
+    constexpr int TILE_T = (DIM == 128) ? FAST_SPLIT_TILE : 2;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid / WARP_SIZE;
+    const int thread_lane = tid & (WARP_SIZE - 1);
+    const int kv = static_cast<int>(blockIdx.x);
+    const int split = static_cast<int>(blockIdx.y);
+    if (kv >= kv_heads || split >= parts) {
+        return;
+    }
+
+    const int pos = metadata[2];
+    const int start = (window > 0 && pos + 1 > window) ? (pos + 1 - window) : 0;
+    int first_blk = 0;
+    int last_blk = 0;
+    if (pos >= 0) {
+        const int lowest = start / block_size;
+        const int end = pos / block_size + 1;
+        const int block_count = (end - lowest + parts - 1) / parts;
+        first_blk = lowest + split * block_count;
+        last_blk = min(end, first_blk + block_count);
+    }
+
+    auto p_idx_for = [=](int g) -> int64_t {
+        if (row_stride <= 1) {
+            return static_cast<int64_t>(kv * GROUP + g) * parts + split;
+        }
+        return (static_cast<int64_t>(kv) * parts + split) * row_stride + (row_offset + g);
+    };
+
+    if (pos < 0 || first_blk >= last_blk) {
+        if (warp_id == 0) {
+#pragma unroll
+            for (int g = 0; g < GROUP; ++g) {
+                const int64_t p_idx = p_idx_for(g);
+                const int64_t num_base = p_idx * DIM + thread_lane * E;
+                *reinterpret_cast<float4*>(numerator + num_base) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if constexpr (E == 8) {
+                    *reinterpret_cast<float4*>(numerator + num_base + 4) =
+                        make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+                if (thread_lane == 0) {
+                    maxima[p_idx] = MASKED_SCORE;
+                    sums[p_idx] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    const float q_scale_log2 = rsqrtf(static_cast<float>(DIM)) * k_scale * LOG2E;
+    float q_reg[GROUP][E];
+    float acc[GROUP][E];
+    float max_score[GROUP];
+    float sum_exp[GROUP];
+
+#pragma unroll
+    for (int g = 0; g < GROUP; ++g) {
+        const int64_t q_off = static_cast<int64_t>(kv * GROUP + g) * DIM + thread_lane * E;
+        const float4 q0 = __ldg(reinterpret_cast<const float4*>(q + q_off));
+        q_reg[g][0] = q0.x * q_scale_log2;
+        q_reg[g][1] = q0.y * q_scale_log2;
+        q_reg[g][2] = q0.z * q_scale_log2;
+        q_reg[g][3] = q0.w * q_scale_log2;
+        if constexpr (E == 8) {
+            const float4 q1 = __ldg(reinterpret_cast<const float4*>(q + q_off + 4));
+            q_reg[g][4] = q1.x * q_scale_log2;
+            q_reg[g][5] = q1.y * q_scale_log2;
+            q_reg[g][6] = q1.z * q_scale_log2;
+            q_reg[g][7] = q1.w * q_scale_log2;
+        }
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            acc[g][e] = 0.0f;
+        }
+        max_score[g] = MASKED_SCORE;
+        sum_exp[g] = 0.0f;
+    }
+
+    for (int blk = first_blk; blk < last_blk; ++blk) {
+        const int phys = table[blk];
+        const int k_beg = max(start, blk * block_size);
+        const int k_end = min(pos, (blk + 1) * block_size - 1);
+        const int b_len = k_end - k_beg + 1;
+        const int base_row = phys * block_size + (k_beg - blk * block_size);
+        const int64_t kv_blk_base = (static_cast<int64_t>(kv) * capacity + base_row) * DIM + thread_lane * E;
+        for (int t_blk = 0; t_blk < b_len; t_blk += FAST_SPLIT_WARPS * TILE_T) {
+            const int t0 = t_blk + warp_id * TILE_T;
+            if (t0 + TILE_T <= b_len) {
+                float scores[GROUP][TILE_T];
+                {
+                    float kv_buf[TILE_T][E];
+#pragma unroll
+                    for (int t = 0; t < TILE_T; ++t) {
+                        kv_load_vec_t<FMT, E>(keys, kv_blk_base + static_cast<int64_t>(t0 + t) * DIM, kv_buf[t]);
+                    }
+#pragma unroll
+                    for (int g = 0; g < GROUP; ++g) {
+#pragma unroll
+                        for (int t = 0; t < TILE_T; ++t) {
+                            float dot = 0.0f;
+#pragma unroll
+                            for (int e = 0; e < E; ++e) {
+                                dot = fmaf(q_reg[g][e], kv_buf[t][e], dot);
+                            }
+                            scores[g][t] = warp_sum(dot);
+                        }
+                    }
+                }
+                {
+                    float kv_buf[TILE_T][E];
+#pragma unroll
+                    for (int t = 0; t < TILE_T; ++t) {
+                        kv_load_vec_t<FMT, E>(values, kv_blk_base + static_cast<int64_t>(t0 + t) * DIM, kv_buf[t]);
+                    }
+#pragma unroll
+                    for (int g = 0; g < GROUP; ++g) {
+                        float tmax = max_score[g];
+#pragma unroll
+                        for (int t = 0; t < TILE_T; ++t) {
+                            tmax = fmaxf(tmax, scores[g][t]);
+                        }
+                        const float rescale = (sum_exp[g] > 0.0f) ? fast_exp2f(max_score[g] - tmax) : 0.0f;
+                        float w[TILE_T];
+                        float wsum = sum_exp[g] * rescale;
+#pragma unroll
+                        for (int t = 0; t < TILE_T; ++t) {
+                            w[t] = fast_exp2f(scores[g][t] - tmax);
+                            wsum += w[t];
+                        }
+#pragma unroll
+                        for (int e = 0; e < E; ++e) {
+                            float a = acc[g][e] * rescale;
+#pragma unroll
+                            for (int t = 0; t < TILE_T; ++t) {
+                                a = fmaf(w[t], kv_buf[t][e], a);
+                            }
+                            acc[g][e] = a;
+                        }
+                        max_score[g] = tmax;
+                        sum_exp[g] = wsum;
+                    }
+                }
+            } else {
+                for (int t = t0; t < b_len; ++t) {
+                    float k_vec[E];
+                    kv_load_vec_t<FMT, E>(keys, kv_blk_base + static_cast<int64_t>(t) * DIM, k_vec);
+                    float s_vec[GROUP];
+#pragma unroll
+                    for (int g = 0; g < GROUP; ++g) {
+                        float dot = 0.0f;
+#pragma unroll
+                        for (int e = 0; e < E; ++e) {
+                            dot = fmaf(q_reg[g][e], k_vec[e], dot);
+                        }
+                        s_vec[g] = warp_sum(dot);
+                    }
+                    float v_vec[E];
+                    kv_load_vec_t<FMT, E>(values, kv_blk_base + static_cast<int64_t>(t) * DIM, v_vec);
+#pragma unroll
+                    for (int g = 0; g < GROUP; ++g) {
+                        const float next_max = fmaxf(max_score[g], s_vec[g]);
+                        const float rescale = (sum_exp[g] > 0.0f) ? fast_exp2f(max_score[g] - next_max) : 0.0f;
+                        const float weight = fast_exp2f(s_vec[g] - next_max);
+                        sum_exp[g] = sum_exp[g] * rescale + weight;
+#pragma unroll
+                        for (int e = 0; e < E; ++e) {
+                            acc[g][e] = fmaf(weight, v_vec[e], acc[g][e] * rescale);
+                        }
+                        max_score[g] = next_max;
+                    }
+                }
+            }
+        }
+    }
+
+    if (thread_lane == 0) {
+#pragma unroll
+        for (int g = 0; g < GROUP; ++g) {
+            s_max[warp_id * FAST_SPLIT_MAX_GROUP + g] = max_score[g];
+            s_sum[warp_id * FAST_SPLIT_MAX_GROUP + g] = sum_exp[g];
+        }
+    }
+
+#pragma unroll
+    for (int g = 0; g < GROUP; ++g) {
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            s_acc[(warp_id * E + e) * WARP_SIZE + thread_lane] = acc[g][e];
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            float m_cta = MASKED_SCORE;
+#pragma unroll
+            for (int w = 0; w < FAST_SPLIT_WARPS; ++w) {
+                if (s_sum[w * FAST_SPLIT_MAX_GROUP + g] > 0.0f) {
+                    m_cta = fmaxf(m_cta, s_max[w * FAST_SPLIT_MAX_GROUP + g]);
+                }
+            }
+            const int64_t p_idx = p_idx_for(g);
+            const int64_t num_base = p_idx * DIM + thread_lane * E;
+            if (m_cta <= MASKED_SCORE * 0.5f) {
+                *reinterpret_cast<float4*>(numerator + num_base) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if constexpr (E == 8) {
+                    *reinterpret_cast<float4*>(numerator + num_base + 4) =
+                        make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+                if (thread_lane == 0) {
+                    maxima[p_idx] = MASKED_SCORE;
+                    sums[p_idx] = 0.0f;
+                }
+            } else {
+                float scale_w[FAST_SPLIT_WARPS];
+                float total_sum = 0.0f;
+#pragma unroll
+                for (int w = 0; w < FAST_SPLIT_WARPS; ++w) {
+                    const float w_sum = s_sum[w * FAST_SPLIT_MAX_GROUP + g];
+                    const float sw =
+                        (w_sum > 0.0f) ? fast_exp2f(s_max[w * FAST_SPLIT_MAX_GROUP + g] - m_cta) : 0.0f;
+                    scale_w[w] = sw;
+                    total_sum += w_sum * sw;
+                }
+                float merged[E];
+#pragma unroll
+                for (int e = 0; e < E; ++e) {
+                    float sum_e = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < FAST_SPLIT_WARPS; ++w) {
+                        sum_e = fmaf(
+                            scale_w[w], s_acc[(w * E + e) * WARP_SIZE + thread_lane], sum_e);
+                    }
+                    merged[e] = sum_e * v_scale;
+                }
+                *reinterpret_cast<float4*>(numerator + num_base) =
+                    make_float4(merged[0], merged[1], merged[2], merged[3]);
+                if constexpr (E == 8) {
+                    *reinterpret_cast<float4*>(numerator + num_base + 4) =
+                        make_float4(merged[4], merged[5], merged[6], merged[7]);
+                }
+                if (thread_lane == 0) {
+                    maxima[p_idx] = m_cta * LN2;
+                    sums[p_idx] = total_sum;
+                }
+            }
+        }
+        if (g + 1 < GROUP) {
+            __syncthreads();
+        }
+    }
+}
+
+template <int FMT, int DIM>
+__device__ __forceinline__ void split_partial_fast_dim(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const float* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int row_offset) {
+    constexpr int E = DIM / WARP_SIZE;
+    __shared__ float s_max[FAST_SPLIT_WARPS * FAST_SPLIT_MAX_GROUP];
+    __shared__ float s_sum[FAST_SPLIT_WARPS * FAST_SPLIT_MAX_GROUP];
+    __shared__ float s_acc[FAST_SPLIT_WARPS * E * WARP_SIZE];
+    const int group = heads / kv_heads;
+    if (group == 1) {
+        split_partial_fast_impl<FMT, 1, DIM>(
+            numerator, maxima, sums, q, keys, values, metadata, table, s_max, s_sum, s_acc,
+            kv_heads, capacity, window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else if (group == 2) {
+        split_partial_fast_impl<FMT, 2, DIM>(
+            numerator, maxima, sums, q, keys, values, metadata, table, s_max, s_sum, s_acc,
+            kv_heads, capacity, window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else {
+        split_partial_fast_impl<FMT, 4, DIM>(
+            numerator, maxima, sums, q, keys, values, metadata, table, s_max, s_sum, s_acc,
+            kv_heads, capacity, window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
     }
 }
 
@@ -545,12 +989,12 @@ __device__ __forceinline__ void split_partial_impl(
     }
 
     const int64_t q_base = (static_cast<int64_t>(q_lane) * heads + head) * dim;
-    const float q_scale = rsqrtf(static_cast<float>(dim)) * k_scale;
+    const float q_scale_log2 = rsqrtf(static_cast<float>(dim)) * k_scale * LOG2E;
     float q_reg[MAX_DIM_PER_LANE];
     float acc[MAX_DIM_PER_LANE];
     for (int i = 0; i < chunks; ++i) {
         const int c = i * WARP_SIZE + thread_lane;
-        q_reg[i] = (warp_active && c < dim) ? (q[q_base + c] * q_scale) : 0.0f;
+        q_reg[i] = (warp_active && c < dim) ? (q[q_base + c] * q_scale_log2) : 0.0f;
         acc[i] = 0.0f;
     }
     float max_score = MASKED_SCORE;
@@ -569,13 +1013,8 @@ __device__ __forceinline__ void split_partial_impl(
                 s_k, s_v, keys, values, row_table, blk, block_size, cache_head, capacity, dim, t_beg, t_len);
             __syncthreads();
             if (warp_active && blk >= first_blk && blk < last_blk) {
-                for (int t = 0; t < t_len; ++t) {
-                    const int k_pos = t_beg + t;
-                    if (k_pos >= start && k_pos <= pos) {
-                        warp_attn_shared_step(
-                            q_reg, acc, max_score, sum_exp, s_k + t * dim, s_v + t * dim, dim, chunks, thread_lane);
-                    }
-                }
+                warp_attn_shared_tile(
+                    q_reg, acc, max_score, sum_exp, s_k, s_v, dim, chunks, t_beg, t_len, start, pos, thread_lane);
             }
             __syncthreads();
         }
@@ -601,8 +1040,78 @@ __device__ __forceinline__ void split_partial_impl(
         }
     }
     if (thread_lane == 0) {
-        maxima[p_idx] = max_score;
+        maxima[p_idx] = (sum_exp > 0.0f) ? (max_score * LN2) : MASKED_SCORE;
         sums[p_idx] = sum_exp;
+    }
+}
+
+__device__ __forceinline__ void merge_split_partials(
+    float* __restrict__ out,
+    const float* __restrict__ numerator,
+    const float* __restrict__ maxima,
+    const float* __restrict__ sums,
+    int64_t out_base,
+    int64_t p_base,
+    int64_t p_stride,
+    int parts,
+    int dim) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nthreads = static_cast<int>(blockDim.x);
+    const int warp_id = tid / WARP_SIZE;
+    const int lane = tid & (WARP_SIZE - 1);
+
+    __shared__ float s_w[MERGE_PARTS_SMEM];
+    __shared__ float s_max_m;
+    __shared__ float s_inv_denom;
+
+    if (warp_id == 0) {
+        float max_m = MASKED_SCORE;
+        for (int s = lane; s < parts; s += WARP_SIZE) {
+            max_m = fmaxf(max_m, maxima[p_base + s * p_stride]);
+        }
+        max_m = warp_max(max_m);
+
+        float total_sum = 0.0f;
+        for (int s = lane; s < parts; s += WARP_SIZE) {
+            const int64_t p_idx = p_base + s * p_stride;
+            total_sum += sums[p_idx] * fast_exp2f((maxima[p_idx] - max_m) * LOG2E);
+        }
+        total_sum = warp_sum(total_sum);
+        const float inv_denom = 1.0f / fmaxf(total_sum, 1.0e-20f);
+        if (lane == 0) {
+            s_max_m = max_m;
+            s_inv_denom = inv_denom;
+        }
+        if (parts <= MERGE_PARTS_SMEM) {
+            for (int s = lane; s < parts; s += WARP_SIZE) {
+                const int64_t p_idx = p_base + s * p_stride;
+                s_w[s] = fast_exp2f((maxima[p_idx] - max_m) * LOG2E) * inv_denom;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (parts <= MERGE_PARTS_SMEM) {
+        for (int col = tid; col < dim; col += nthreads) {
+            float acc = 0.0f;
+            for (int s = 0; s < parts; ++s) {
+                const int64_t p_idx = p_base + s * p_stride;
+                acc = fmaf(numerator[p_idx * dim + col], s_w[s], acc);
+            }
+            out[out_base + col] = acc;
+        }
+    } else {
+        const float max_m = s_max_m;
+        const float inv_denom = s_inv_denom;
+        for (int col = tid; col < dim; col += nthreads) {
+            float acc = 0.0f;
+            for (int s = 0; s < parts; ++s) {
+                const int64_t p_idx = p_base + s * p_stride;
+                const float w = fast_exp2f((maxima[p_idx] - max_m) * LOG2E) * inv_denom;
+                acc = fmaf(numerator[p_idx * dim + col], w, acc);
+            }
+            out[out_base + col] = acc;
+        }
     }
 }
 
@@ -917,6 +1426,108 @@ __global__ void attn_split_partial(
     }
 }
 
+__global__ void __launch_bounds__(128, 4) attn_split_partial_fast_d128(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const float* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int row_offset,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int meta_stride,
+    int fmt) {
+    (void)lanes;
+    (void)dim;
+    (void)per_lane;
+    (void)table_cols;
+    (void)table_group;
+    (void)meta_stride;
+    if (fmt == FMT_F32) {
+        split_partial_fast_dim<FMT_F32, 128>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else if (fmt == FMT_FP8) {
+        split_partial_fast_dim<FMT_FP8, 128>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else if (fmt == FMT_F16) {
+        split_partial_fast_dim<FMT_F16, 128>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else {
+        split_partial_fast_dim<FMT_BF16, 128>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    }
+}
+
+__global__ void __launch_bounds__(128, 2) attn_split_partial_fast_d256(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const float* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int row_offset,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int meta_stride,
+    int fmt) {
+    (void)lanes;
+    (void)dim;
+    (void)per_lane;
+    (void)table_cols;
+    (void)table_group;
+    (void)meta_stride;
+    if (fmt == FMT_F32) {
+        split_partial_fast_dim<FMT_F32, 256>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else if (fmt == FMT_FP8) {
+        split_partial_fast_dim<FMT_FP8, 256>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else if (fmt == FMT_F16) {
+        split_partial_fast_dim<FMT_F16, 256>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else {
+        split_partial_fast_dim<FMT_BF16, 256>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    }
+}
+
 __global__ void attn_split_merge(
     float* __restrict__ out,
     const float* __restrict__ numerator,
@@ -928,43 +1539,18 @@ __global__ void attn_split_merge(
     int dim,
     int row_stride,
     int row_offset) {
-    const int thread_lane = static_cast<int>(threadIdx.x);
     const int h = static_cast<int>(blockIdx.x);
     if (h >= total_heads) {
         return;
     }
     const int kv_idx = h / group;
     const int row = row_offset + (h % group);
-
-    float max_m = MASKED_SCORE;
-    for (int s = 0; s < parts; ++s) {
-        const int64_t p_idx = (row_stride <= 1)
-            ? (static_cast<int64_t>(h) * parts + s)
-            : ((static_cast<int64_t>(kv_idx) * parts + s) * row_stride + row);
-        max_m = fmaxf(max_m, maxima[p_idx]);
-    }
-
-    float total_sum = 0.0f;
-    for (int s = 0; s < parts; ++s) {
-        const int64_t p_idx = (row_stride <= 1)
-            ? (static_cast<int64_t>(h) * parts + s)
-            : ((static_cast<int64_t>(kv_idx) * parts + s) * row_stride + row);
-        total_sum += sums[p_idx] * expf(maxima[p_idx] - max_m);
-    }
-    const float denom = fmaxf(total_sum, 1.0e-20f);
-
     const int64_t out_base = static_cast<int64_t>(h) * dim;
-    for (int col = thread_lane; col < dim; col += WARP_SIZE) {
-        float acc = 0.0f;
-        for (int s = 0; s < parts; ++s) {
-            const int64_t p_idx = (row_stride <= 1)
-                ? (static_cast<int64_t>(h) * parts + s)
-                : ((static_cast<int64_t>(kv_idx) * parts + s) * row_stride + row);
-            const float w = expf(maxima[p_idx] - max_m);
-            acc += numerator[p_idx * dim + col] * w;
-        }
-        out[out_base + col] = acc / denom;
-    }
+    const int64_t p_base = (row_stride <= 1)
+        ? (static_cast<int64_t>(h) * parts)
+        : (static_cast<int64_t>(kv_idx) * parts * row_stride + row);
+    const int64_t p_stride = (row_stride <= 1) ? 1 : row_stride;
+    merge_split_partials(out, numerator, maxima, sums, out_base, p_base, p_stride, parts, dim);
 }
 
 __global__ void attn_pack_control(
@@ -1189,8 +1775,7 @@ __global__ void attn_pooled_partial(
     const int window = control[2];
     const float k_scale = __int_as_float(control[0]);
     const float v_scale = __int_as_float(control[1]);
-    const float q_scale = rsqrtf(static_cast<float>(dim)) * k_scale;
-
+    const float q_scale = rsqrtf(static_cast<float>(dim)) * k_scale * LOG2E;
     int pos[3];
     int start[3];
     int first_blk[3];
@@ -1272,14 +1857,9 @@ __global__ void attn_pooled_partial(
 #pragma unroll
                 for (int l = 0; l < 3; ++l) {
                     if (pos[l] >= 0 && blk >= first_blk[l] && blk < last_blk[l]) {
-                        for (int t = 0; t < t_len; ++t) {
-                            const int k_pos = t_beg + t;
-                            if (k_pos >= start[l] && k_pos <= pos[l]) {
-                                warp_attn_shared_step(
-                                    q_reg[l], acc[l], max_score[l], sum_exp[l],
-                                    s_k + t * dim, s_v + t * dim, dim, FAST_CHUNKS, thread_lane);
-                            }
-                        }
+                        warp_attn_shared_tile(
+                            q_reg[l], acc[l], max_score[l], sum_exp[l],
+                            s_k, s_v, dim, FAST_CHUNKS, t_beg, t_len, start[l], pos[l], thread_lane);
                     }
                 }
                 __syncthreads();
@@ -1298,7 +1878,7 @@ __global__ void attn_pooled_partial(
                 }
             }
             if (thread_lane == 0) {
-                maxima[p_idx] = active_l ? max_score[l] : MASKED_SCORE;
+                maxima[p_idx] = (active_l && sum_exp[l] > 0.0f) ? (max_score[l] * LN2) : MASKED_SCORE;
                 sums[p_idx] = active_l ? sum_exp[l] : 0.0f;
             }
         }
@@ -1330,14 +1910,9 @@ __global__ void attn_pooled_partial(
                         const int c = i * WARP_SIZE + thread_lane;
                         q_reg[i] = (c < dim) ? (queries[q_base + c] * q_scale) : 0.0f;
                     }
-                    for (int t = 0; t < t_len; ++t) {
-                        const int k_pos = t_beg + t;
-                        if (k_pos >= start[l] && k_pos <= pos[l]) {
-                            warp_attn_shared_step(
-                                q_reg, acc[l], max_score[l], sum_exp[l],
-                                s_k + t * dim, s_v + t * dim, dim, chunks, thread_lane);
-                        }
-                    }
+                    warp_attn_shared_tile(
+                        q_reg, acc[l], max_score[l], sum_exp[l],
+                        s_k, s_v, dim, chunks, t_beg, t_len, start[l], pos[l], thread_lane);
                 }
             }
             __syncthreads();
@@ -1355,7 +1930,7 @@ __global__ void attn_pooled_partial(
             }
         }
         if (thread_lane == 0) {
-            maxima[p_idx] = active_l ? max_score[l] : MASKED_SCORE;
+            maxima[p_idx] = (active_l && sum_exp[l] > 0.0f) ? (max_score[l] * LN2) : MASKED_SCORE;
             sums[p_idx] = active_l ? sum_exp[l] : 0.0f;
         }
     }
@@ -1372,7 +1947,6 @@ __global__ void attn_pooled_merge(
     int kv_heads,
     int parts,
     int dim) {
-    const int thread_lane = static_cast<int>(threadIdx.x);
     const int b_lane_head = static_cast<int>(blockIdx.x);
     if (b_lane_head >= batch * 3 * heads) {
         return;
@@ -1383,32 +1957,10 @@ __global__ void attn_pooled_merge(
     const int group = heads / kv_heads;
     const int kv = head / group;
     const int row = lane_in_slot * 8 + (head % group);
-
-    float max_m = MASKED_SCORE;
-    for (int s = 0; s < parts; ++s) {
-        const int64_t p_idx = ((static_cast<int64_t>(slot) * kv_heads + kv) * parts + s) * 32 + row;
-        max_m = fmaxf(max_m, maxima[p_idx]);
-    }
-
-    float total_sum = 0.0f;
-    for (int s = 0; s < parts; ++s) {
-        const int64_t p_idx = ((static_cast<int64_t>(slot) * kv_heads + kv) * parts + s) * 32 + row;
-        total_sum += sums[p_idx] * expf(maxima[p_idx] - max_m);
-    }
-    const float denom = fmaxf(total_sum, 1.0e-20f);
-
     const int64_t out_base =
         (static_cast<int64_t>(first_slot + slot) * 3 * heads + lane_in_slot * heads + head) * dim;
-    for (int col = thread_lane; col < dim; col += WARP_SIZE) {
-        float acc = 0.0f;
-        for (int s = 0; s < parts; ++s) {
-            const int64_t p_idx =
-                ((static_cast<int64_t>(slot) * kv_heads + kv) * parts + s) * 32 + row;
-            const float w = expf(maxima[p_idx] - max_m);
-            acc += numerator[p_idx * dim + col] * w;
-        }
-        out[out_base + col] = acc / denom;
-    }
+    const int64_t p_base = (static_cast<int64_t>(slot) * kv_heads + kv) * parts * 32 + row;
+    merge_split_partials(out, numerator, maxima, sums, out_base, p_base, 32, parts, dim);
 }
 
 }  // extern "C"

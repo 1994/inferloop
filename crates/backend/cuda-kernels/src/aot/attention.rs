@@ -16,6 +16,10 @@ use std::sync::{Arc, OnceLock};
 const ATTENTION_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention-ops.fatbin"));
 const THREADS: u32 = 256;
 const WARP_THREADS: u32 = 32;
+const FAST_SPLIT_THREADS: u32 = 128;
+const FAST_SPLIT_MAX_GROUP: usize = 4;
+const FAST_SPLIT_DIM_128: usize = 128;
+const FAST_SPLIT_DIM_256: usize = 256;
 const MAX_CTA_WARPS: usize = 8;
 /// Maximum warps per CTA for `attn_split_partial` when co-scheduling candidate lanes of one
 /// sequence (`16 * 32 = 512` threads; keeps `<= 128` regs/thread within SM80+ CTA limits and
@@ -30,13 +34,15 @@ const FMT_FP8: i32 = 1;
 const FMT_F16: i32 = 2;
 const FMT_BF16: i32 = 3;
 
-const ENTRIES: [&str; 11] = [
+const ENTRIES: [&str; 13] = [
     "attn_append",
     "attn_append_prefill",
     "attn_append_lanes",
     "attn_dense",
     "attn_decode_paged",
     "attn_split_partial",
+    "attn_split_partial_fast_d128",
+    "attn_split_partial_fast_d256",
     "attn_split_merge",
     "attn_pack_control",
     "attn_append_pooled",
@@ -302,10 +308,10 @@ impl FatbinAttention {
         recording.retain(buffers.metadata);
         recording.retain(buffers.table);
 
-        let (grid_x, threads) =
-            split_partial_launch_geometry(heads, kv_heads, lanes, per_lane, table_group)?;
+        let (partial_entry, grid_x, threads) =
+            split_partial_launch(heads, kv_heads, dim, lanes, per_lane, table_group)?;
         let entries = attention_entries(self.ordinal)?;
-        let partial_fn = entries.function("attn_split_partial")?;
+        let partial_fn = entries.function(partial_entry)?;
         record_3d(
             recording,
             partial_fn,
@@ -372,11 +378,16 @@ impl FatbinAttention {
         row_offset: usize,
     ) -> Result<()> {
         let merge_fn = entries.function("attn_split_merge")?;
+        let merge_threads = if dim >= FAST_SPLIT_DIM_128 {
+            FAST_SPLIT_THREADS
+        } else {
+            WARP_THREADS
+        };
         record_3d(
             recording,
             merge_fn,
             (u32_of(total_heads)?, 1, 1),
-            WARP_THREADS,
+            merge_threads,
             false,
             vec![
                 Argument::buffer(output),
@@ -860,6 +871,31 @@ impl Attention for FatbinAttention {
     }
 }
 
+pub(super) fn split_partial_launch(
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    lanes: usize,
+    per_lane: bool,
+    table_group: usize,
+) -> Result<(&'static str, u32, u32)> {
+    let group = heads / kv_heads;
+    if lanes == 1
+        && (group == 1 || group == 2 || group == FAST_SPLIT_MAX_GROUP)
+        && (dim == FAST_SPLIT_DIM_128 || dim == FAST_SPLIT_DIM_256)
+    {
+        let entry = if dim == FAST_SPLIT_DIM_128 {
+            "attn_split_partial_fast_d128"
+        } else {
+            "attn_split_partial_fast_d256"
+        };
+        return Ok((entry, u32_of(kv_heads)?, FAST_SPLIT_THREADS));
+    }
+    let (grid_x, threads) =
+        split_partial_launch_geometry(heads, kv_heads, lanes, per_lane, table_group)?;
+    Ok(("attn_split_partial", grid_x, threads))
+}
+
 pub(super) fn split_partial_launch_geometry(
     heads: usize,
     kv_heads: usize,
@@ -895,11 +931,16 @@ impl FatbinAttention {
         buffers: &PooledDecodeBuffers<'_>,
     ) -> Result<()> {
         let merge_fn = entries.function("attn_pooled_merge")?;
+        let merge_threads = if plan.dim >= FAST_SPLIT_DIM_128 {
+            FAST_SPLIT_THREADS
+        } else {
+            WARP_THREADS
+        };
         record_3d(
             recording,
             merge_fn,
             (u32_of(lanes * plan.heads)?, 1, 1),
-            WARP_THREADS,
+            merge_threads,
             false,
             vec![
                 Argument::buffer(buffers.output),
