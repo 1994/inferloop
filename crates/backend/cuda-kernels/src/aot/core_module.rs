@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 const CORE_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/core-ops.fatbin"));
 
 /// Entry names required in `core-ops.fatbin`.
-const ENTRIES: [&str; 23] = [
+const ENTRIES: [&str; 24] = [
     "core_rope",
     "core_greedy_partials",
     "core_greedy_finish",
@@ -21,6 +21,7 @@ const ENTRIES: [&str; 23] = [
     "core_fusion_norm",
     "core_norm_maximum",
     "core_norm_fp4",
+    "core_norm_fp8_block",
     "core_mlp_silu_mul",
     "core_mlp_silu_mul_pdl",
     "core_mlp_residual",

@@ -687,6 +687,146 @@ __global__ void core_norm_fp4(
     }
 }
 
+__global__ void core_norm_fp8_block(
+    float* __restrict__ out,
+    uint8_t* __restrict__ out_codes,
+    float* __restrict__ out_scales,
+    const float* __restrict__ x,
+    const float* __restrict__ residual,
+    float* __restrict__ residual_out,
+    const float* __restrict__ weight,
+    int rows,
+    int dim,
+    float eps,
+    float offset,
+    int transposed,
+    int write_dense) {
+    __shared__ float s_sum[WARPS_PER_BLOCK];
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    constexpr int BLOCK_ELEMS = 128;
+    const int blocks = dim / BLOCK_ELEMS;
+    const int64_t base = static_cast<int64_t>(row) * dim;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(blockDim.x);
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    const int blocks_per_warp = (blocks + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+    const bool has_res = (residual != nullptr);
+    const bool vec_aligned = ((dim & 127) == 0)
+        && (stride == BLOCK_THREADS)
+        && aligned16(x)
+        && aligned16(weight)
+        && (!has_res || (aligned16(residual) && aligned16(residual_out)))
+        && (write_dense == 0 || aligned16(out))
+        && ((reinterpret_cast<uintptr_t>(out_codes) & 3u) == 0u)
+        && blocks_per_warp <= NORM_CACHE_VECS;
+    if (vec_aligned) {
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+        const float4* r4 = has_res ? reinterpret_cast<const float4*>(residual + base) : nullptr;
+        float4* ro4 = has_res ? reinterpret_cast<float4*>(residual_out + base) : nullptr;
+        const float4* w4 = reinterpret_cast<const float4*>(weight);
+        float4* out4 = (write_dense != 0) ? reinterpret_cast<float4*>(out + base) : nullptr;
+        uint32_t* codes4 = reinterpret_cast<uint32_t*>(out_codes + base);
+        float4 cached[NORM_CACHE_VECS];
+        float acc = 0.0f;
+        for (int iter = 0, blk = warp; blk < blocks; ++iter, blk += WARPS_PER_BLOCK) {
+            const int v = blk * WARP_SIZE + lane;
+            float4 vx = x4[v];
+            if (r4 != nullptr) {
+                const float4 vr = r4[v];
+                vx.x += vr.x;
+                vx.y += vr.y;
+                vx.z += vr.z;
+                vx.w += vr.w;
+                ro4[v] = vx;
+            }
+            cached[iter] = vx;
+            acc += vx.x * vx.x + vx.y * vx.y + vx.z * vx.z + vx.w * vx.w;
+        }
+        const float total = block_sum(acc, s_sum);
+        const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+        for (int iter = 0, blk = warp; blk < blocks; ++iter, blk += WARPS_PER_BLOCK) {
+            const int v = blk * WARP_SIZE + lane;
+            const float4 vx = cached[iter];
+            const float4 vw = w4[v];
+            const float4 vo = make_float4(
+                vx.x * inv * (vw.x + offset),
+                vx.y * inv * (vw.y + offset),
+                vx.z * inv * (vw.z + offset),
+                vx.w * inv * (vw.w + offset));
+            if (out4 != nullptr) {
+                out4[v] = vo;
+            }
+            float amax = fmaxf(fmaxf(fabsf(vo.x), fabsf(vo.y)), fmaxf(fabsf(vo.z), fabsf(vo.w)));
+            amax = warp_max(amax);
+            const float s = fmaxf(amax / 448.0f, 1.0e-12f);
+            if (lane == 0) {
+                const int64_t scale_idx = (transposed != 0)
+                    ? (static_cast<int64_t>(blk) * rows + row)
+                    : (static_cast<int64_t>(row) * blocks + blk);
+                out_scales[scale_idx] = s;
+            }
+            const float inv_s = 1.0f / s;
+            const uint32_t b0 = static_cast<uint32_t>(
+                f32_to_fp8_e4m3(fminf(fmaxf(vo.x * inv_s, -448.0f), 448.0f)));
+            const uint32_t b1 = static_cast<uint32_t>(
+                f32_to_fp8_e4m3(fminf(fmaxf(vo.y * inv_s, -448.0f), 448.0f)));
+            const uint32_t b2 = static_cast<uint32_t>(
+                f32_to_fp8_e4m3(fminf(fmaxf(vo.z * inv_s, -448.0f), 448.0f)));
+            const uint32_t b3 = static_cast<uint32_t>(
+                f32_to_fp8_e4m3(fminf(fmaxf(vo.w * inv_s, -448.0f), 448.0f)));
+            codes4[v] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+        return;
+    }
+
+    float acc = 0.0f;
+    if (has_res) {
+        for (int col = tid; col < dim; col += stride) {
+            const float sum = x[base + col] + residual[base + col];
+            residual_out[base + col] = sum;
+            acc += sum * sum;
+        }
+    } else {
+        for (int col = tid; col < dim; col += stride) {
+            const float val = x[base + col];
+            acc += val * val;
+        }
+    }
+    const float total = block_sum(acc, s_sum);
+    const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+    const float* norm_src = has_res ? residual_out : x;
+    for (int blk = 0; blk < blocks; ++blk) {
+        const int b_base = blk * BLOCK_ELEMS;
+        float local_max = 0.0f;
+        for (int c = tid; c < BLOCK_ELEMS; c += stride) {
+            const int col = b_base + c;
+            const float val = norm_src[base + col] * inv * (weight[col] + offset);
+            if (write_dense != 0) {
+                out[base + col] = val;
+            }
+            local_max = fmaxf(local_max, fabsf(val));
+        }
+        const float amax = block_max(local_max, s_sum);
+        const float s = fmaxf(amax / 448.0f, 1.0e-12f);
+        if (tid == 0) {
+            const int64_t scale_idx = (transposed != 0)
+                ? (static_cast<int64_t>(blk) * rows + row)
+                : (static_cast<int64_t>(row) * blocks + blk);
+            out_scales[scale_idx] = s;
+        }
+        const float inv_s = 1.0f / s;
+        for (int c = tid; c < BLOCK_ELEMS; c += stride) {
+            const int col = b_base + c;
+            const float val = norm_src[base + col] * inv * (weight[col] + offset);
+            out_codes[base + col] = f32_to_fp8_e4m3(fminf(fmaxf(val * inv_s, -448.0f), 448.0f));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // MLP family (`silu_mul`, `silu_mul_pdl`, `residual`, `down_*`)
 // ---------------------------------------------------------------------------

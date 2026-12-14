@@ -23,6 +23,7 @@ fn workspace(device: &CudaDevice) -> Workspace {
         quant_reuse: CaptureQuantReuse::default(),
         norm_maximum: None,
         norm_fp4: None,
+        norm_fp8_block: None,
         strategies: BTreeMap::new(),
         swiglu_strategies: BTreeMap::new(),
         pool_dense_strategies: BTreeMap::new(),
