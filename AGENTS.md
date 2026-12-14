@@ -60,6 +60,14 @@ editing its directory. Preserve unrelated work in the checkout.
   Select kernels by declared capabilities, shapes, layouts, and numeric requirements.
 - Reuse existing contracts and tools. Add a trait, crate, feature, or dependency only
   for a concrete need; do not create parallel implementations of existing ownership or policy.
+- Every architectural rule needs a machine check in `tools/check` that runs in the
+  existing gates. A rule that only lives in prose erodes; when a rule cannot be checked,
+  state why next to it. Adding a rule or finding a new kind of drift adds its check in the
+  same change.
+- Manage existing violations with a ratchet that may only shrink: record them as a
+  checked-in baseline count or list, and update that baseline in the change that removes
+  one. A new exception must name its tracking issue and removal condition. Do not bypass a
+  gate by raising a threshold, adding `#[allow]`, or moving code out of the scanned paths.
 
 For changes across layers, check [code layout](docs/architecture/layout.md) and
 [backend contracts](docs/backends/overview.md).
