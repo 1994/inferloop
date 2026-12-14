@@ -59,6 +59,8 @@ fn only_matching_adjacent_projection_contracts_are_certified() -> Result<()> {
         let plan = plan(&graph, [Some(kind); 2]);
         assert!(matches!(plan.role(0), Some(QuantPairRole::First(_))));
         assert!(matches!(plan.role(1), Some(QuantPairRole::Second { .. })));
+        assert_eq!(plan.role(0).map(QuantPairRole::kind), Some(kind));
+        assert_eq!(plan.role(1).map(QuantPairRole::kind), Some(kind));
         assert_eq!(plan.role(2), None);
         assert_eq!(plan.role(4), None);
     }

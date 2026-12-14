@@ -8,7 +8,7 @@ use super::recurrent_prefill::{delta_chunk_enabled, delta_chunk_ordered};
 use crate::constants::PREFILL_LANES;
 use crate::device::{cublaslt, vendor_fp8};
 use crate::mlp::ProjectionWeight;
-use crate::tuning::prefill::delegate_dense;
+use crate::tuning::prefill::delegate_dense_for;
 use infer_ir::{DataflowGraph, KernelDispatchEntry, TensorNode, TensorOp, VendorLibraryStatus};
 use std::collections::BTreeMap;
 
@@ -168,7 +168,7 @@ fn classify_dense_prompt(
     columns: usize,
     cublas: bool,
 ) -> (&'static str, bool, Option<&'static str>) {
-    if delegate_dense(width, outputs, columns) {
+    if delegate_dense_for(width, outputs, columns, !weights.expert_banks.is_empty()) {
         if cublas {
             ("linear:cublas_dense", false, None)
         } else {

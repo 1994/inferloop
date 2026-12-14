@@ -110,3 +110,37 @@ impl ProgramGeometry {
         widths
     }
 }
+
+/// Fraction denominator (`1/8 = 12.5%`) of saved padded rows required before splitting a
+/// prompt tail across two smaller ladder rungs instead of padding up to one wider rung.
+const LADDER_SPLIT_SAVING_DIVISOR: usize = 8;
+
+/// Choose the next chunk length for `remaining` tokens across sorted ascending prompt `rungs`.
+#[must_use]
+pub(super) fn optimal_chunk_len(rungs: &[usize], remaining: usize) -> usize {
+    let Some(&widest) = rungs.last() else {
+        return remaining;
+    };
+    if remaining == 0 || remaining >= widest {
+        return widest.min(remaining);
+    }
+    let up = rungs
+        .iter()
+        .copied()
+        .find(|&width| width >= remaining)
+        .unwrap_or(widest);
+    let Some(down) = rungs.iter().rev().copied().find(|&width| width < remaining) else {
+        return remaining;
+    };
+    let tail = remaining - down;
+    let tail_rung = rungs
+        .iter()
+        .copied()
+        .find(|&width| width >= tail)
+        .unwrap_or(widest);
+    if down.saturating_add(tail_rung) <= up.saturating_sub(up / LADDER_SPLIT_SAVING_DIVISOR) {
+        down
+    } else {
+        remaining
+    }
+}

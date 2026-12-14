@@ -13,6 +13,7 @@ use infer_cuda_kernels::contract::{Buffer, Kernels};
 pub use quant_reuse::QuantPairPlan;
 #[cfg(test)]
 pub use quant_reuse::with_quant_reuse_disabled;
+pub(super) use quant_reuse::{QuantKind, QuantPairRole};
 pub use workspace::Workspace;
 
 /// Quantize the activations and record the matching low-precision GEMM. A sibling projection

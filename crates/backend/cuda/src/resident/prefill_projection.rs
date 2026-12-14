@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::nvfp4_gemm;
 use super::program;
-use crate::tuning::prefill::{delegate_dense, narrow_dense_layout};
+use crate::tuning::prefill::{delegate_dense_for, narrow_dense_layout};
 use infer_core::Result;
 const NARROW_DENSE_TILE: [usize; 2] = [PREFILL_LANES, 16];
 
@@ -415,7 +415,7 @@ pub(super) fn record(
     weights: &ProgramWeights,
     partials: &Partials,
     nvfp4: &mut nvfp4_gemm::Workspace,
-    delegated: Option<&mut Support>,
+    mut delegated: Option<&mut Support>,
 ) -> Result<()> {
     if weights.constants.contains_key(&node.inputs[0]) {
         return Err(error("prefill32 constant linear input"));
@@ -434,6 +434,9 @@ pub(super) fn record(
     let shape = [width, flat / width, columns];
     let lowering = lower(Format::of(weight), activation, Mode::Prompt, shape)?;
     if let Lowering::Quantized(quantized) = lowering {
+        if let Some(support) = delegated {
+            support.clear_narrow_cache();
+        }
         return nvfp4_gemm::record_certified(
             (&weights.kernels, scope),
             nvfp4,
@@ -445,6 +448,11 @@ pub(super) fn record(
         );
     }
     nvfp4.clear_quant_reuse();
+    if lowering != Lowering::PromptDense
+        && let Some(support) = delegated.as_deref_mut()
+    {
+        support.clear_narrow_cache();
+    }
     match lowering {
         Lowering::PromptDense => {
             let dense = weight
@@ -457,8 +465,36 @@ pub(super) fn record(
                 output,
                 (width, flat / width, columns),
                 (nvfp4, delegated),
-            )?;
+            )
         }
+        other => record_non_dense_prompt(
+            scope,
+            weights,
+            partials,
+            other,
+            weight,
+            output,
+            flat_input,
+            (width, flat / width, columns),
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Forwards lowered non-dense prompt projection operands cleanly outside record"
+)]
+fn record_non_dense_prompt(
+    scope: &Recording<'_>,
+    weights: &ProgramWeights,
+    partials: &Partials,
+    lowering: Lowering,
+    weight: &ProjectionWeight,
+    output: RowMajor<'_, f32>,
+    flat_input: Buffer<'_, f32>,
+    (width, rows, columns): (usize, usize, usize),
+) -> Result<()> {
+    match lowering {
         Lowering::PromptFp8 => {
             weights
                 .kernels
@@ -467,7 +503,7 @@ pub(super) fn record(
                     scope,
                     &PromptPlan {
                         rows: width,
-                        outputs: flat / width,
+                        outputs: rows,
                         columns,
                         tile: [PREFILL_LANES, PREFILL_GEMM_TILE_N],
                     },
@@ -486,7 +522,7 @@ pub(super) fn record(
                     &RowsPlan {
                         kernel: RowsKernel::GroupedInt,
                         rows: width,
-                        outputs: flat / width,
+                        outputs: rows,
                         columns,
                     },
                     output.buffer,
@@ -554,19 +590,23 @@ fn record_prompt_dense(
     (input, w): (Buffer<'_, f32>, &Matrix<bf16>),
     output: RowMajor<'_, f32>,
     (width, rows, columns): (usize, usize, usize),
-    (nvfp4, delegated): (&nvfp4_gemm::Workspace, Option<&mut Support>),
+    (nvfp4, mut delegated): (&nvfp4_gemm::Workspace, Option<&mut Support>),
 ) -> Result<()> {
-    // Wide projections are worth a vendor GEMM, square or small router projections fall back
-    // to exact sparse or native kernels: `record_dense` checks `delegate_dense` first.
+    // Wide projections and non-router dense projections run through cuBLAS, while MoE routers
+    // stay on exact F32 sparse/native kernels.
     if records_vendor_gemm(
         (&weights.kernels, scope),
-        delegated,
+        weights,
+        delegated.as_deref_mut(),
         input,
         w,
         output.buffer,
         (width, rows, columns),
     )? {
         return Ok(());
+    }
+    if let Some(support) = delegated {
+        support.clear_narrow_cache();
     }
     if records_precise_sparse(
         (&weights.kernels, scope),
@@ -633,8 +673,9 @@ pub(super) fn record_pair(
         return Ok(false);
     }
     let width = arena.lanes();
+    let has_experts = !weights.expert_banks.is_empty();
     if width == 0
-        || delegate_dense(width, rows, columns)
+        || delegate_dense_for(width, rows, columns, has_experts)
         || narrow_dense_layout(&profile.architecture, (width, rows, columns))
     {
         return Ok(false);
@@ -709,6 +750,7 @@ fn record_legacy_fp4(
 /// Whether the vendor GEMM recorded this projection instead of the tile kernel.
 fn records_vendor_gemm(
     target: (&Kernels, &Recording<'_>),
+    weights: &ProgramWeights,
     delegated: Option<&mut Support>,
     input: Buffer<'_, f32>,
     weight: &Matrix<bf16>,
@@ -718,7 +760,14 @@ fn records_vendor_gemm(
     let Some(delegated) = delegated else {
         return Ok(false);
     };
-    delegated.record_dense(target, input, weight, output, (width, rows, columns))
+    delegated.record_dense_for(
+        target,
+        input,
+        weight,
+        output,
+        (width, rows, columns),
+        !weights.expert_banks.is_empty(),
+    )
 }
 
 // Preserve F32 router inputs through a high BF16 term and a low residual term.
@@ -770,7 +819,7 @@ pub(super) fn record_narrow(
     }
     let width = arena.lanes();
     if !narrow_dense_layout(&profile.architecture, (width, rows, columns))
-        || delegate_dense(width, rows, columns)
+        || delegate_dense_for(width, rows, columns, !weights.expert_banks.is_empty())
     {
         return Ok(false);
     }

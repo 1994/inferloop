@@ -496,6 +496,9 @@ impl BatchBuilder<'_> {
         let width = lane_states.len();
         let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
         self.nvfp4.begin_quant_capture();
+        if let Some(delegated) = self.delegated.as_deref_mut() {
+            delegated.clear_narrow_cache();
+        }
         let result = self.device.tile().capture(|scope| {
             // Nodes before this index were recorded by a fused run that opened earlier.
             let mut covered = 0;
@@ -1450,6 +1453,12 @@ impl BatchBuilder<'_> {
         Self::state_offset(weights)
     }
 
+    fn clear_narrow_cache(&mut self) {
+        if let Some(delegated) = self.delegated.as_deref_mut() {
+            delegated.clear_narrow_cache();
+        }
+    }
+
     fn capture32(
         &mut self,
         arena: &mut ActivationArena,
@@ -1479,6 +1488,7 @@ impl BatchBuilder<'_> {
         mlp.prepare_vendor(self.device, self.graph, self.weights, arena, self.nvfp4)
             .map_err(device_error)?;
         self.nvfp4.begin_quant_capture();
+        self.clear_narrow_cache();
         let result = self.device.tile().capture(|scope| {
             let mut boundaries = profile.map(|profile| profile.graph(last));
             let mut fused_second = None;
@@ -1496,63 +1506,96 @@ impl BatchBuilder<'_> {
                 if let Some(boundaries) = boundaries.as_mut() {
                     boundaries.boundary(scope, index, node)?;
                 }
-                if let Some(fused) =
-                    mlp.fused_norm((index, &self.graph.nodes), arena, self.weights, self.nvfp4)?
-                {
-                    record_fused_norm(scope, fused, self.weights, self.nvfp4)?;
-                    continue;
-                }
-                if !skip && let Some(second) = dense.pair(index) {
-                    let paired = &self.graph.nodes[second];
-                    let paired_skip = paired
-                        .outputs
-                        .iter()
-                        .any(|id| Some(*id) == self.graph.logits)
-                        && !last;
+                if !self.capture32_specialized_node(
+                    scope,
+                    (index, node, logits, skip, last),
+                    (&dense, &mlp, &mut fused_second),
+                    (arena, prefill_info, prompt_row),
+                    boundaries.as_deref_mut(),
                     #[cfg(test)]
-                    let paired_skip =
-                        paired_skip || demand.as_ref().is_some_and(|plan| !plan.retains(second));
-                    let fused =
-                        !paired_skip && self.record_prompt_pair(scope, node, paired, arena)?;
-                    if fused {
-                        if let Some(boundaries) = boundaries.as_mut() {
-                            boundaries.boundary(scope, second, paired)?;
-                        }
-                        fused_second = Some(second);
-                        continue;
-                    }
-                }
-                if !skip && dense.narrow(index) && self.record_prompt_narrow(scope, node, arena)? {
-                    continue;
-                }
-                if logits && let Some(row) = prompt_row {
-                    self.record_prompt_row(scope, node, arena, row, prefill_info)?;
-                    continue;
-                }
-                if mlp.record(
-                    scope,
-                    (index, &self.graph.nodes),
-                    arena,
-                    self.weights,
-                    self.nvfp4,
+                    demand.as_ref(),
                 )? {
-                    continue;
+                    if node.op != TensorOp::Linear {
+                        self.clear_narrow_cache();
+                    }
+                    self.record_prompt_node(
+                        scope,
+                        node,
+                        arena,
+                        (metadata, metadata_batch, prefill_info, prefill_rotary),
+                        (partials, recurrent, fusion),
+                    )?;
                 }
-                self.record_prompt_node(
-                    scope,
-                    node,
-                    arena,
-                    (metadata, metadata_batch, prefill_info, prefill_rotary),
-                    (partials, recurrent, fusion),
-                )?;
             }
             if let Some(boundaries) = boundaries.as_mut() {
                 boundaries.finish(scope)?;
             }
             Ok(())
         });
+        self.clear_narrow_cache();
         self.nvfp4.end_quant_capture();
         result.map_err(device_error)
+    }
+
+    fn capture32_specialized_node(
+        &mut self,
+        scope: &Recording<'_>,
+        (index, node, logits, skip, last): (usize, &TensorNode, bool, bool, bool),
+        (dense, mlp, fused_second): (&DensePlan, &prefill_projection::MlpPlan, &mut Option<usize>),
+        (arena, prefill_info, prompt_row): (
+            &mut ActivationArena,
+            &Allocation<i32>,
+            Option<&Allocation<f32>>,
+        ),
+        boundaries: Option<&mut profile::GraphProfile>,
+        #[cfg(test)] demand: Option<&prefill_demand::StateDemand>,
+    ) -> Result<bool> {
+        if let Some(fused) =
+            mlp.fused_norm((index, &self.graph.nodes), arena, self.weights, self.nvfp4)?
+        {
+            self.clear_narrow_cache();
+            record_fused_norm(scope, fused, self.weights, self.nvfp4)?;
+            return Ok(true);
+        }
+        if !skip && let Some(second) = dense.pair(index) {
+            let paired = &self.graph.nodes[second];
+            let paired_skip = paired
+                .outputs
+                .iter()
+                .any(|id| Some(*id) == self.graph.logits)
+                && !last;
+            #[cfg(test)]
+            let paired_skip =
+                paired_skip || demand.as_ref().is_some_and(|plan| !plan.retains(second));
+            if !paired_skip && self.record_prompt_pair(scope, node, paired, arena)? {
+                self.clear_narrow_cache();
+                if let Some(boundaries) = boundaries {
+                    boundaries.boundary(scope, second, paired)?;
+                }
+                *fused_second = Some(second);
+                return Ok(true);
+            }
+        }
+        if !skip && dense.narrow(index) && self.record_prompt_narrow(scope, node, arena)? {
+            self.clear_narrow_cache();
+            return Ok(true);
+        }
+        if logits && let Some(row) = prompt_row {
+            self.clear_narrow_cache();
+            self.record_prompt_row(scope, node, arena, row, prefill_info)?;
+            return Ok(true);
+        }
+        if mlp.record(
+            scope,
+            (index, &self.graph.nodes),
+            arena,
+            self.weights,
+            self.nvfp4,
+        )? {
+            self.clear_narrow_cache();
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Gather every lane of a target prompt chunk in one launch instead of one per lane.

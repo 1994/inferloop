@@ -2177,7 +2177,7 @@ impl Sequence {
         let mut offset = 0usize;
         let mut logits = Vec::new();
         while offset < tokens.len() {
-            let count = width.min(tokens.len() - offset);
+            let count = self.program.optimal_chunk_len(tokens.len() - offset);
             let position = self.history.len() + offset;
             let chunk = &tokens[offset..offset + count];
             let last = self.history.len() + offset + count == prompt_len;
@@ -2398,7 +2398,9 @@ impl Sequence {
 
     fn chunk_len(&self, remaining: usize) -> usize {
         let width = self.program.prefill_width();
-        if width >= PREFILL_LANES || width > 1 && remaining >= width {
+        if width >= PREFILL_LANES {
+            self.program.optimal_chunk_len(remaining)
+        } else if width > 1 && remaining >= width {
             width.min(remaining)
         } else {
             1

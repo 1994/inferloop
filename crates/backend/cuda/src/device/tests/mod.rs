@@ -20,11 +20,12 @@ fn profile_derives_bandwidth_headroom_and_identity() {
         device.memory_bandwidth_bytes_per_second(),
         1_792_128_000_000
     );
-    // A 32 GiB device keeps exactly 1 GiB of driver headroom.
+    // A 32 GiB device keeps exactly 1 GiB of driver headroom and a 2 GiB arena budget.
     assert_eq!(device.device_headroom_bytes(), 1024 * MIB);
-    assert_eq!(device.arena_budget_bytes(), 1024 * MIB);
-    assert_eq!(profile(4 * 1024 * MIB).arena_budget_bytes(), 128 * MIB);
-    assert_eq!(profile(80 * 1024 * MIB).arena_budget_bytes(), 1024 * MIB);
+    assert_eq!(device.arena_budget_bytes(), 2048 * MIB);
+    assert_eq!(profile(2 * 1024 * MIB).arena_budget_bytes(), 128 * MIB);
+    assert_eq!(profile(4 * 1024 * MIB).arena_budget_bytes(), 256 * MIB);
+    assert_eq!(profile(80 * 1024 * MIB).arena_budget_bytes(), 4096 * MIB);
     // Small devices keep the floor, huge ones stay bounded.
     assert_eq!(device_headroom(4 * 1024 * MIB), MIN_DEVICE_HEADROOM);
     assert_eq!(device_headroom(1024 * 1024 * MIB), MAX_DEVICE_HEADROOM);
