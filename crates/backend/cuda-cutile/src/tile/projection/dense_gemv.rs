@@ -382,6 +382,11 @@ fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
                 zero: Some(zero),
             }
         }
+        SegmentWeight::Fp8Block { .. } | SegmentWeight::Fp8Channel { .. } => {
+            return Err(Error::unsupported(
+                "cuTile dense_gemv does not execute FP8 segments",
+            ));
+        }
     })
 }
 
@@ -507,6 +512,7 @@ pub(super) fn project(
                 recording.retain(weight.codes);
                 recording.retain(weight.factors);
             }
+            SegmentWeight::Fp8Block { .. } | SegmentWeight::Fp8Channel { .. } => {}
         }
         recording.retain(segment.out);
     }

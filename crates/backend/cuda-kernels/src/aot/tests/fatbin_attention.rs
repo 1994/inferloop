@@ -1,5 +1,6 @@
 use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16, f8e4m3fn, f16};
+use crate::contract::Attention;
 use crate::contract::attention::{
     AppendBuffers, DecodeBuffers, DecodePlan, DenseBuffers, DensePlan, GROUPED_ROWS, KvBuffers,
     KvCache, LanesAppendPlan, LanesDecodePlan, Partials, PooledAppendBuffers, PooledDecodeBuffers,
@@ -720,7 +721,7 @@ fn fatbin_attention_dense_and_pooled() {
 
 #[test]
 fn split_partial_launch_geometry_shares_verify_candidates_within_warp_budget() {
-    use crate::aot::attention::split_partial_launch_geometry;
+    use crate::aot::attention::{split_partial_launch, split_partial_launch_geometry};
 
     assert_eq!(
         split_partial_launch_geometry(8, 2, 60, false, 3).expect("gqa4 60 lanes"),
@@ -738,6 +739,190 @@ fn split_partial_launch_geometry_shares_verify_candidates_within_warp_budget() {
         split_partial_launch_geometry(8, 2, 4, true, 1).expect("per_lane 4 lanes"),
         (8, 128)
     );
+    assert_eq!(
+        split_partial_launch(16, 8, 128, 1, false, 1).expect("fast split gqa2 d128"),
+        ("attn_split_partial_fast_d128", 8, 128)
+    );
+    assert_eq!(
+        split_partial_launch(8, 2, 256, 1, false, 1).expect("fast split gqa4 d256"),
+        ("attn_split_partial_fast_d256", 2, 128)
+    );
+    assert_eq!(
+        split_partial_launch(16, 2, 128, 1, false, 1).expect("gqa8 falls back to general"),
+        ("attn_split_partial", 2, 256)
+    );
+}
+
+fn scalar_split_decode_ref(
+    (q_host, k_rows, v_rows): (&[f32], &[f32], &[f32]),
+    (heads, kv_heads, dim, seq_len, window): (usize, usize, usize, usize, i32),
+    (use_fp8, scales): (bool, [f32; 2]),
+) -> Vec<f32> {
+    let group = heads / kv_heads;
+    let start = usize::try_from(window)
+        .ok()
+        .filter(|&w| w > 0 && seq_len > w)
+        .map_or(0, |w| seq_len - w);
+    let scale = 1.0 / idx_f32(dim).sqrt();
+    let mut want = vec![0.0f32; heads * dim];
+    for head in 0..heads {
+        let kv = head / group;
+        let q_vec = &q_host[head * dim..(head + 1) * dim];
+        let mut scores = Vec::with_capacity(seq_len - start);
+        for pos in start..seq_len {
+            let mut dot = 0.0f32;
+            let k_off = (pos * kv_heads + kv) * dim;
+            for c in 0..dim {
+                let kv_val = if use_fp8 {
+                    fp8_e4m3_round(k_rows[k_off + c] / scales[0]) * scales[0]
+                } else {
+                    bf16::from_f32(k_rows[k_off + c]).to_f32()
+                };
+                dot = q_vec[c].mul_add(kv_val, dot);
+            }
+            scores.push(dot * scale);
+        }
+        let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+        let denom: f32 = weights.iter().sum();
+        for col in 0..dim {
+            let mut acc = 0.0f32;
+            for (step, pos) in (start..seq_len).enumerate() {
+                let v_off = (pos * kv_heads + kv) * dim + col;
+                let v_val = if use_fp8 {
+                    fp8_e4m3_round(v_rows[v_off] / scales[1]) * scales[1]
+                } else {
+                    bf16::from_f32(v_rows[v_off]).to_f32()
+                };
+                acc = weights[step].mul_add(v_val, acc);
+            }
+            want[head * dim + col] = acc / denom;
+        }
+    }
+    want
+}
+
+fn run_fast_split_decode_case(
+    device: &Device,
+    attn: &dyn Attention,
+    (heads, kv_heads, dim, window, use_fp8): (usize, usize, usize, i32, bool),
+) {
+    const SEQ_LEN: usize = 53; // Spans multiple 16-token blocks plus a partial tail block.
+    const PAGES: usize = 4;
+    const PAGE_CAP: usize = 16;
+    const PARTS: usize = 8;
+
+    let cap = PAGES * PAGE_CAP;
+    let k_rows = synthetic_values(SEQ_LEN * kv_heads * dim, 13, 7, 29, 14.0);
+    let v_rows = synthetic_values(SEQ_LEN * kv_heads * dim, 17, 5, 31, 15.0);
+    let q_host = synthetic_values(heads * dim, 11, 3, 23, 11.0);
+    let key_rows = device.upload(k_rows.clone()).expect("kr");
+    let val_rows = device.upload(v_rows.clone()).expect("vr");
+    let q_dev = device.upload(q_host.clone()).expect("q");
+    let out_dev = device.zeros::<f32>(heads * dim).expect("out");
+    let page_table = device.upload(vec![2i32, 0, 3, 1]).expect("tbl");
+    let meta = device
+        .upload(vec![0i32, i32::try_from(SEQ_LEN).expect("seq"), 0i32, 0i32])
+        .expect("pm");
+    let dec_meta = device
+        .upload(vec![0i32, 1, i32::try_from(SEQ_LEN - 1).expect("pos"), 0])
+        .expect("dm");
+    let p_blocks = kv_heads * PARTS * GROUPED_ROWS;
+    let p_num = device.zeros::<f32>(p_blocks * dim).expect("pnum");
+    let p_max = device.zeros::<f32>(p_blocks).expect("pmax");
+    let p_den = device.zeros::<f32>(p_blocks).expect("pden");
+
+    let bf16_keys = device.zeros::<bf16>(kv_heads * cap * dim).expect("bk");
+    let bf16_vals = device.zeros::<bf16>(kv_heads * cap * dim).expect("bv");
+    let fp8_keys = device.zeros::<f8e4m3fn>(kv_heads * cap * dim).expect("fk");
+    let fp8_vals = device.zeros::<f8e4m3fn>(kv_heads * cap * dim).expect("fv");
+    let scales = if use_fp8 { [0.25, 0.25] } else { [1.0, 1.0] };
+    let cache = KvCache {
+        buffers: if use_fp8 {
+            KvBuffers::Fp8 {
+                keys: fp8_keys.operand(),
+                values: fp8_vals.operand(),
+            }
+        } else {
+            KvBuffers::Bf16 {
+                keys: bf16_keys.operand(),
+                values: bf16_vals.operand(),
+            }
+        },
+        groups: kv_heads,
+        dim,
+        scales,
+    };
+    let dplan = DecodePlan {
+        heads,
+        kv_heads,
+        dim,
+        window,
+        block: PAGE_CAP,
+    };
+    run_graph(device, |rec| {
+        attn.append_prefill(
+            rec,
+            PrefillAppendPlan {
+                lanes: SEQ_LEN,
+                rows: cap,
+                block: PAGE_CAP,
+            },
+            AppendBuffers {
+                cache,
+                keys: key_rows.buffer(),
+                values: val_rows.buffer(),
+                metadata: meta.buffer(),
+                table: page_table.buffer(),
+            },
+        )?;
+        attn.decode_split(
+            rec,
+            SplitDecodePlan {
+                decode: dplan,
+                parts: PARTS,
+                groups: Some(kv_heads),
+            },
+            Partials {
+                numerator: p_num.buffer(),
+                maxima: p_max.buffer(),
+                sums: p_den.buffer(),
+            },
+            DecodeBuffers {
+                output: out_dev.buffer(),
+                query: q_dev.buffer(),
+                cache,
+                metadata: dec_meta.buffer(),
+                table: page_table.buffer(),
+            },
+        )
+    })
+    .expect("fast split decode");
+
+    let got = device.read(&out_dev).expect("read out");
+    let want = scalar_split_decode_ref(
+        (&q_host, &k_rows, &v_rows),
+        (heads, kv_heads, dim, SEQ_LEN, window),
+        (use_fp8, scales),
+    );
+    let tol = if use_fp8 { 2e-3 } else { TOL_HALF };
+    assert_close(&got, &want, tol, "fast_split");
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
+fn split_partial_fast_d128_and_d256_match_scalar_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let family = kernels(0);
+    let attn = family.attention.as_ref();
+    for case in [
+        (16, 8, 128, 0, false),
+        (8, 2, 128, 29, true),
+        (8, 2, 256, 0, false),
+        (4, 4, 256, 35, true),
+    ] {
+        run_fast_split_decode_case(&device, attn, case);
+    }
 }
 
 fn synthetic_values(len: usize, mul: usize, add: usize, period: usize, center: f32) -> Vec<f32> {

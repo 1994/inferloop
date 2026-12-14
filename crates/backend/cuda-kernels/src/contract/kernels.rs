@@ -799,6 +799,17 @@ pub enum SegmentWeight<'a> {
     Bf16(Buffer<'a, Bf16>),
     /// Grouped integer codes that [`Self::takes`] accepts.
     Coded(GroupedIntWeight<'a>),
+    /// Block-scaled FP8 E4M3 weights (`block == 128` columns per scale).
+    Fp8Block {
+        weight: Buffer<'a, Fp8>,
+        scales: Buffer<'a, f32>,
+        block: usize,
+    },
+    /// Per-channel-scaled FP8 E4M3 weights.
+    Fp8Channel {
+        weight: Buffer<'a, Fp8>,
+        scales: Buffer<'a, f32>,
+    },
 }
 
 impl SegmentWeight<'_> {

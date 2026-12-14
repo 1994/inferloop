@@ -1564,34 +1564,37 @@ __device__ __forceinline__ void compute_fp8_mma_tile(
                 frag_a[mi][3],
                 fp8_smem_u32(smem_a + (r * 4 + sw_c) * 16));
         }
-        uint32_t frag_b[NTILES][2];
 #pragma unroll
         for (int np = 0; np < N_PAIRS; ++np) {
             const int w_r = warp_n * WN + np * 16 + ((lane >> 4) * 8) + (lane & 7);
             const int c = chunk_base + ((lane >> 3) & 1);
             const int sw_c = c ^ ((w_r >> 1) & 3);
-            ldmatrix_x4(
-                frag_b[np * 2][0],
-                frag_b[np * 2][1],
-                frag_b[np * 2 + 1][0],
-                frag_b[np * 2 + 1][1],
-                fp8_smem_u32(smem_b + (w_r * 4 + sw_c) * 16));
-        }
+            uint32_t fb0, fb1, fb2, fb3;
+            ldmatrix_x4(fb0, fb1, fb2, fb3, fp8_smem_u32(smem_b + (w_r * 4 + sw_c) * 16));
 #pragma unroll
-        for (int mi = 0; mi < MTILES; ++mi) {
-#pragma unroll
-            for (int ni = 0; ni < NTILES; ++ni) {
+            for (int mi = 0; mi < MTILES; ++mi) {
                 mma_fp8_m16n8k32(
-                    acc[mi][ni][0],
-                    acc[mi][ni][1],
-                    acc[mi][ni][2],
-                    acc[mi][ni][3],
+                    acc[mi][np * 2][0],
+                    acc[mi][np * 2][1],
+                    acc[mi][np * 2][2],
+                    acc[mi][np * 2][3],
                     frag_a[mi][0],
                     frag_a[mi][1],
                     frag_a[mi][2],
                     frag_a[mi][3],
-                    frag_b[ni][0],
-                    frag_b[ni][1]);
+                    fb0,
+                    fb1);
+                mma_fp8_m16n8k32(
+                    acc[mi][np * 2 + 1][0],
+                    acc[mi][np * 2 + 1][1],
+                    acc[mi][np * 2 + 1][2],
+                    acc[mi][np * 2 + 1][3],
+                    frag_a[mi][0],
+                    frag_a[mi][1],
+                    frag_a[mi][2],
+                    frag_a[mi][3],
+                    fb2,
+                    fb3);
             }
         }
     }
@@ -1634,10 +1637,10 @@ __device__ __forceinline__ void accumulate_fp8_block(
             (c1 < outputs) ? __ldg(&w_scales[static_cast<size_t>(c1) * blocks + b]) : 0.0f;
 #pragma unroll
         for (int mi = 0; mi < MTILES; ++mi) {
-            tot[mi][ni][0] += acc[mi][ni][0] * (xs0[mi] * ws0);
-            tot[mi][ni][1] += acc[mi][ni][1] * (xs0[mi] * ws1);
-            tot[mi][ni][2] += acc[mi][ni][2] * (xs1[mi] * ws0);
-            tot[mi][ni][3] += acc[mi][ni][3] * (xs1[mi] * ws1);
+            tot[mi][ni][0] = fmaf(acc[mi][ni][0], xs0[mi] * ws0, tot[mi][ni][0]);
+            tot[mi][ni][1] = fmaf(acc[mi][ni][1], xs0[mi] * ws1, tot[mi][ni][1]);
+            tot[mi][ni][2] = fmaf(acc[mi][ni][2], xs1[mi] * ws0, tot[mi][ni][2]);
+            tot[mi][ni][3] = fmaf(acc[mi][ni][3], xs1[mi] * ws1, tot[mi][ni][3]);
             acc[mi][ni][0] = 0.0f;
             acc[mi][ni][1] = 0.0f;
             acc[mi][ni][2] = 0.0f;
