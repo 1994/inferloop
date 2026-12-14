@@ -13,7 +13,7 @@ use infer_cuda_kernels::contract::{
     GemmPlan, Kernels, NormFp4Buffers, NormMaximumBuffers, QuantNormPlan, Recording, WeightRef,
 };
 
-use crate::device::vendor_fp8::Gemm;
+use crate::device::vendor_fp8::{BlockGemm, Gemm};
 use crate::mlp::Matrix;
 use crate::resident::program::ProgramGeometry;
 use crate::tuning::fp8_gemm::Choice;
@@ -334,6 +334,7 @@ impl Workspace {
             columns,
             QuantKind::Fp4(scale.to_bits()),
             (q, qs),
+            false,
         );
         let (reuse, ticket) = self.quant_reuse.prepare(key);
         let record = || {
@@ -679,76 +680,79 @@ impl Workspace {
             .get(&(rows, columns, scale_columns))
             .ok_or_else(|| error("FP8 quantization workspace missing"))?;
         let (q, qs) = (q.operand(), qs.operand());
+        let use_block_lt = build_block_gemm(weight, (q, qs), output, columns)
+            .is_some_and(|gemm| self.vendor_fp8.can_record_block(gemm));
         let kind = match weight {
             ProjectionWeight::Fp8(..) => Some(QuantKind::Fp8Token),
             ProjectionWeight::Fp8Block(..) => Some(QuantKind::Fp8Block),
             _ => None,
         };
-        let key =
-            kind.and_then(|kind| quant_key(certified, input, output, rows, columns, kind, (q, qs)));
+        let key = kind.and_then(|kind| {
+            quant_key(
+                certified,
+                input,
+                output,
+                rows,
+                columns,
+                kind,
+                (q, qs),
+                use_block_lt,
+            )
+        });
         let (reuse, ticket) = self.quant_reuse.prepare(key);
-        let record = || {
-            let recording = scope;
-            match weight {
-                ProjectionWeight::Fp8Block(w, block_scale) => {
-                    record_fp8_block(
-                        (contract, recording),
-                        WeightRef::Fp8 {
-                            weight: buffer(w)?,
-                            scales: buffer(block_scale)?,
-                        },
-                        input,
-                        (q, qs),
-                        (output.buffer, output.columns),
-                        (rows, columns),
-                        reuse,
-                    )?;
+        let record = || match weight {
+            ProjectionWeight::Fp8Block(w, block_scale, compact_scale) => record_fp8_block_dispatch(
+                (contract, scope),
+                &self.vendor_fp8,
+                (w, block_scale, compact_scale.as_ref()),
+                input,
+                (q, qs),
+                output,
+                (rows, columns),
+                (use_block_lt, reuse),
+            ),
+            ProjectionWeight::Fp8(w, channel_scale) => {
+                if !reuse {
+                    contract
+                        .projection
+                        .quantize_fp8(
+                            scope,
+                            &Fp8QuantPlan {
+                                kind: fp8_quant_reduction::kind(columns, maximum_ready),
+                                rows,
+                                columns,
+                            },
+                            q,
+                            qs,
+                            input,
+                        )
+                        .map_err(error)?;
+                    #[cfg(test)]
+                    norm_maximum::record_consumption(maximum_ready);
                 }
-                ProjectionWeight::Fp8(w, channel_scale) => {
-                    if !reuse {
-                        contract
-                            .projection
-                            .quantize_fp8(
-                                recording,
-                                &Fp8QuantPlan {
-                                    kind: fp8_quant_reduction::kind(columns, maximum_ready),
-                                    rows,
-                                    columns,
-                                },
-                                q,
-                                qs,
-                                input,
-                            )
-                            .map_err(error)?;
-                        #[cfg(test)]
-                        norm_maximum::record_consumption(maximum_ready);
-                    }
-                    let outputs = output.columns;
-                    let gemm = Gemm {
-                        input: q,
-                        weight: buffer(w)?,
-                        output: output.buffer,
-                        extents: [rows, outputs, columns],
-                    };
-                    let scales = [qs, buffer(channel_scale)?];
-                    if self.vendor_diagnostic && self.vendor_fp8.record(recording, gemm, scales)? {
-                        return Ok(());
-                    }
-                    let choice = self
-                        .fp8_strategies
-                        .get(&(
-                            WeightKey::new(weight).map_err(error)?,
-                            rows,
-                            outputs,
-                            columns,
-                        ))
-                        .copied()
-                        .unwrap_or_else(|| Choice::baseline(rows));
-                    choice.record((contract, recording), &self.vendor_fp8, gemm, scales)?;
+                let gemm = Gemm {
+                    input: q,
+                    weight: buffer(w)?,
+                    output: output.buffer,
+                    extents: [rows, output.columns, columns],
+                };
+                let scales = [qs, buffer(channel_scale)?];
+                if self.vendor_diagnostic && self.vendor_fp8.record(scope, gemm, scales)? {
+                    return Ok(());
                 }
-                _ => return Err(error("FP8 workspace weight")),
+                let choice = self
+                    .fp8_strategies
+                    .get(&(
+                        WeightKey::new(weight).map_err(error)?,
+                        rows,
+                        output.columns,
+                        columns,
+                    ))
+                    .copied()
+                    .unwrap_or_else(|| Choice::baseline(rows));
+                choice.record((contract, scope), &self.vendor_fp8, gemm, scales)
             }
-            Ok(())
+            _ => Err(error("FP8 workspace weight")),
         };
         let result = record();
         self.quant_reuse.finish(ticket, result.is_ok());
@@ -756,11 +760,131 @@ impl Workspace {
     }
 }
 
-/// Block-scaled FP8 avoids vendor GEMM while still reusing identical quantized activations
-/// across adjacent projections (such as Q/K/V or gate/up).
+fn build_block_gemm<'a>(
+    weight: &'a ProjectionWeight,
+    (q, qs): (Buffer<'a, Fp8>, Buffer<'a, f32>),
+    output: RowMajor<'a, f32>,
+    columns: usize,
+) -> Option<BlockGemm<'a>> {
+    let ProjectionWeight::Fp8Block(w, _, Some(compact)) = weight else {
+        return None;
+    };
+    if output.rows < FP8_MMA_MIN_ROWS {
+        return None;
+    }
+    Some(BlockGemm {
+        input: q,
+        input_scales: qs,
+        weight: buffer(w).ok()?,
+        weight_scales: buffer(compact).ok()?,
+        output: output.buffer,
+        extents: [output.rows, output.columns, columns],
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Block-scaled dispatch binds vendor/native operands, weights, and reuse state"
+)]
+fn record_fp8_block_dispatch(
+    (contract, recording): (&Kernels, &Recording<'_>),
+    vendor_fp8: &vendor_fp8::Support,
+    (w, block_scale, compact_scale): (&Matrix<f8e4m3fn>, &Matrix<f32>, Option<&Matrix<f32>>),
+    input: Buffer<'_, f32>,
+    (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
+    output: RowMajor<'_, f32>,
+    (rows, columns): (usize, usize),
+    (use_block_lt, reuse): (bool, bool),
+) -> Result<()> {
+    if use_block_lt && let Some(compact) = compact_scale {
+        let gemm = BlockGemm {
+            input: q,
+            input_scales: qs,
+            weight: buffer(w)?,
+            weight_scales: buffer(compact)?,
+            output: output.buffer,
+            extents: [rows, output.columns, columns],
+        };
+        return record_fp8_block_vendor(
+            (contract, recording),
+            vendor_fp8,
+            gemm,
+            input,
+            (q, qs),
+            (rows, columns),
+            reuse,
+        );
+    }
+    let mma_weight = match compact_scale {
+        Some(compact) if rows >= FP8_MMA_MIN_ROWS => WeightRef::Fp8Block128 {
+            weight: buffer(w)?,
+            scales: buffer(compact)?,
+            scale_stride: compact.columns(),
+        },
+        _ => WeightRef::Fp8 {
+            weight: buffer(w)?,
+            scales: buffer(block_scale)?,
+        },
+    };
+    let fallback_weight = WeightRef::Fp8 {
+        weight: buffer(w)?,
+        scales: buffer(block_scale)?,
+    };
+    record_fp8_block(
+        (contract, recording),
+        mma_weight,
+        fallback_weight,
+        input,
+        (q, qs),
+        (output.buffer, output.columns),
+        (rows, columns),
+        reuse,
+    )
+}
+
+/// Hardware block-scaled FP8 via self-verified cuBLASLt (`BLK128x128_32F x VEC128_32F`).
+fn record_fp8_block_vendor(
+    (contract, recording): (&Kernels, &Recording<'_>),
+    vendor_fp8: &vendor_fp8::Support,
+    gemm: BlockGemm<'_>,
+    input: Buffer<'_, f32>,
+    (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
+    (rows, columns): (usize, usize),
+    reuse: bool,
+) -> Result<()> {
+    if !reuse {
+        contract
+            .projection
+            .quantize_fp8(
+                recording,
+                &Fp8QuantPlan {
+                    kind: Fp8QuantKind::BlockTransposed {
+                        block: FP8_BLOCK_COLUMNS,
+                    },
+                    rows,
+                    columns,
+                },
+                q,
+                qs,
+                input,
+            )
+            .map_err(capture_error)?;
+    }
+    if !vendor_fp8.record_block(recording, gemm)? {
+        return Err(capture_error("vendor block FP8 record"));
+    }
+    Ok(())
+}
+
+/// Native block-scaled FP8 GEMM, reusing identical quantized activations across adjacent projections.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Block-scaled capture takes distinct compact MMA and expanded fallback weight descriptors"
+)]
 fn record_fp8_block(
     (contract, recording): (&Kernels, &Recording<'_>),
-    weight: WeightRef<'_>,
+    mma_weight: WeightRef<'_>,
+    fallback_weight: WeightRef<'_>,
     input: Buffer<'_, f32>,
     (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
     (output, outputs): (Buffer<'_, f32>, usize),
@@ -800,7 +924,7 @@ fn record_fp8_block(
                 &plan,
                 output,
                 (q, qs),
-                weight,
+                fallback_weight,
                 Some(FP8_BLOCK_COLUMNS),
             )
             .map_err(capture_error);
@@ -810,7 +934,7 @@ fn record_fp8_block(
         &plan,
         output,
         (q, qs),
-        weight,
+        mma_weight,
         Some(FP8_BLOCK_COLUMNS),
     );
     match mma {
@@ -821,7 +945,7 @@ fn record_fp8_block(
                 &plan,
                 output,
                 (q, qs),
-                weight,
+                fallback_weight,
                 Some(FP8_BLOCK_COLUMNS),
             )
             .map_err(capture_error),
@@ -863,6 +987,10 @@ const fn fp8_scale_columns(weight: &ProjectionWeight, columns: usize) -> usize {
 }
 
 /// Only the certified whole-matrix paths may reuse quantized activations.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Quantization cache key binds operand pointers, dimensions, strides, and transposed scale contract"
+)]
 fn quant_key<Q, S>(
     certified: bool,
     input: Buffer<'_, f32>,
@@ -871,6 +999,7 @@ fn quant_key<Q, S>(
     columns: usize,
     kind: QuantKind,
     (codes, scales): (Buffer<'_, Q>, Buffer<'_, S>),
+    scales_transposed: bool,
 ) -> Option<QuantKey> {
     let input_pointer = certified.then_some(input.address()).filter(|p| *p != 0)?;
     if input.len() != rows.checked_mul(columns)? {
@@ -895,6 +1024,7 @@ fn quant_key<Q, S>(
         kind,
         codes_pointer: codes.address(),
         scales_pointer: scales.address(),
+        scales_transposed,
     })
 }
 

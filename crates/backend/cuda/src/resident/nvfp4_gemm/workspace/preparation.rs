@@ -1,9 +1,10 @@
 //! Allocate operands before planning; only captured standalone projections enter search.
 use super::{Choice, Quantized, ResidentGemmWeightKey, WeightKey, Workspace};
 use crate::constants::{
-    DEFAULT_TILE_COLUMNS, DEFAULT_TILE_ROWS, FP8_BLOCK_COLUMNS, NVFP4_GROUP_SIZE, PREFILL_LANES,
+    DEFAULT_TILE_COLUMNS, DEFAULT_TILE_ROWS, FP8_BLOCK_COLUMNS, FP8_MMA_MIN_ROWS, NVFP4_GROUP_SIZE,
+    PREFILL_LANES,
 };
-use crate::device::vendor_fp8::Gemm;
+use crate::device::vendor_fp8::{BlockGemm, Gemm};
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
@@ -20,6 +21,7 @@ use crate::tuning::{
 };
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{MAX_DENSE_SEGMENT_ROWS, NARROW_GRANULE};
+use std::collections::BTreeMap;
 
 /// Elements reserved for deterministic multi-row BF16 MMA Split-K partials (`8 * 16 * 4096` = 2 MiB).
 const DENSE_SPLIT_SCRATCH_ELEMENTS: usize = 8 * MAX_DENSE_SEGMENT_ROWS * 4096;
@@ -99,6 +101,7 @@ impl Workspace {
         }
         let _probe_inputs = ProbeInputsScope::new(device)?;
         self.allocate_inputs(device, graph, weights, widths)?;
+        self.prepare_fp8_block(device, graph, weights, widths)?;
         let projections = self.live_projections(graph, weights, widths)?;
         let fused = self.live_swiglu(graph, weights, widths)?;
         for projection in &projections {
@@ -457,6 +460,66 @@ impl Workspace {
                 &weights.resident_tuning,
             )
         });
+        Ok(())
+    }
+
+    fn prepare_fp8_block(
+        &mut self,
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        widths: &[usize],
+    ) -> Result<()> {
+        if !self.vendor_fp8.is_enabled() {
+            return Ok(());
+        }
+        let mut shapes: BTreeMap<(usize, usize, usize), TensorId> = BTreeMap::new();
+        for &rows in widths {
+            if rows < FP8_MMA_MIN_ROWS {
+                continue;
+            }
+            for node in &graph.nodes {
+                if !quantized(node, weights)
+                    || (rows >= PREFILL_LANES && Some(node.outputs[0]) == graph.logits)
+                {
+                    continue;
+                }
+                let Some(ProjectionWeight::Fp8Block(_, _, Some(_))) =
+                    weights.projections.get(&node.inputs[1])
+                else {
+                    continue;
+                };
+                let outputs = elements(graph, node.outputs[0])?;
+                let columns = elements(graph, node.inputs[0])?;
+                shapes
+                    .entry((rows, outputs, columns))
+                    .or_insert(node.inputs[1]);
+            }
+        }
+        if shapes.is_empty() || !self.vendor_fp8.verify_block_support() {
+            return Ok(());
+        }
+        for ((rows, outputs, columns), weight_id) in shapes {
+            let Some(ProjectionWeight::Fp8Block(codes, _, Some(compact))) =
+                weights.projections.get(&weight_id)
+            else {
+                continue;
+            };
+            let scale_columns = columns / FP8_BLOCK_COLUMNS;
+            let Some((q, qs)) = self.fp8.get(&(rows, columns, scale_columns)) else {
+                continue;
+            };
+            let out = device.runtime().zeros::<f32>(rows * outputs)?;
+            let gemm = BlockGemm {
+                input: buffer(q).map_err(device_error)?,
+                input_scales: buffer(qs).map_err(device_error)?,
+                weight: buffer(codes).map_err(device_error)?,
+                weight_scales: buffer(compact).map_err(device_error)?,
+                output: buffer(&out).map_err(device_error)?,
+                extents: [rows, outputs, columns],
+            };
+            let _ = self.vendor_fp8.prepare_block(gemm)?;
+        }
         Ok(())
     }
 

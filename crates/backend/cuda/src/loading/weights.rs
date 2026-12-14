@@ -4,6 +4,8 @@ use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
 use crate::constants::DEFAULT_TILE_COLUMNS;
 use crate::constants::DEFAULT_TILE_ROWS;
 use crate::constants::F32_BYTES;
+use crate::constants::FP8_BLOCK_COLUMNS;
+use crate::constants::FP8_BLOCK_SCALE_K_ALIGN;
 use crate::constants::GIB;
 use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
@@ -102,11 +104,60 @@ fn bf16_vec(package: &mut QuantizedPackage, source: &WeightSource) -> Result<Vec
     })
 }
 
+pub(super) struct Fp8BlockScales {
+    pub(super) expanded: Vec<f32>,
+    pub(super) shape: [usize; 2],
+    pub(super) compact: Option<(Vec<f32>, [usize; 2])>,
+}
+
+pub(super) fn pack_fp8_block_scales(
+    scaling: &[f32],
+    rows: usize,
+    columns: usize,
+    block_rows: usize,
+    block_columns: usize,
+) -> Result<Fp8BlockScales> {
+    if block_rows == 0 || block_columns == 0 || !columns.is_multiple_of(block_columns) {
+        return Err(Error::invalid("invalid FP8 block dimensions"));
+    }
+    let blocks = columns / block_columns;
+    let row_blocks = rows.div_ceil(block_rows);
+    let expected = row_blocks
+        .checked_mul(blocks)
+        .ok_or_else(|| Error::invalid("FP8 block scale count overflow"))?;
+    if scaling.len() != expected {
+        return Err(Error::invalid("FP8 block scale count mismatch"));
+    }
+    // Expand one scale per output-channel block across its rows so decode/expert GEMM kernels
+    // index the scale identically to the per-channel path.
+    let mut expanded = Vec::with_capacity(rows * blocks);
+    for row in 0..rows {
+        let start = (row / block_rows) * blocks;
+        expanded.extend_from_slice(&scaling[start..start + blocks]);
+    }
+    let compact = if block_rows == FP8_BLOCK_COLUMNS && block_columns == FP8_BLOCK_COLUMNS {
+        let blocks_padded = blocks.next_multiple_of(FP8_BLOCK_SCALE_K_ALIGN);
+        let mut padded = vec![0.0_f32; row_blocks * blocks_padded];
+        for rb in 0..row_blocks {
+            padded[rb * blocks_padded..rb * blocks_padded + blocks]
+                .copy_from_slice(&scaling[rb * blocks..(rb + 1) * blocks]);
+        }
+        Some((padded, [row_blocks, blocks_padded]))
+    } else {
+        None
+    };
+    Ok(Fp8BlockScales {
+        expanded,
+        shape: [rows, blocks],
+        compact,
+    })
+}
+
 fn expand_fp8_block_scales(
     package: &mut QuantizedPackage,
     weight: &DeviceWeight,
     scale: &WeightSource,
-) -> Result<(Vec<f32>, [usize; 2])> {
+) -> Result<Fp8BlockScales> {
     let shape = weight.shape();
     let [rows, columns] = shape.as_slice() else {
         return Err(Error::invalid("block FP8 weights must be matrices"));
@@ -115,16 +166,7 @@ fn expand_fp8_block_scales(
         .block()
         .ok_or_else(|| Error::invalid("missing FP8 block size"))?;
     let scaling = floats(package, scale)?;
-    let blocks = columns / block_columns;
-    // Expand one scale per output-channel block across its rows so the resident GEMM
-    // indexes the scale exactly like the per-channel path. The block rows are output
-    // channels, so every channel in a block shares one scale.
-    let mut expanded = Vec::with_capacity(rows * blocks);
-    for row in 0..*rows {
-        let start = (row / block_rows) * blocks;
-        expanded.extend_from_slice(&scaling[start..start + blocks]);
-    }
-    Ok((expanded, [*rows, blocks]))
+    pack_fp8_block_scales(&scaling, *rows, *columns, block_rows, block_columns)
 }
 
 fn native_nvfp4(device: &CudaDevice, package: &QuantizedPackage) -> bool {
@@ -252,10 +294,15 @@ impl ProjectionWeight {
             )),
             WeightEncoding::Fp8Block => {
                 let values = codes(package, weight.data())?;
-                let (expanded, scale_shape) = expand_fp8_block_scales(package, weight, scale()?)?;
+                let packed = expand_fp8_block_scales(package, weight, scale()?)?;
+                let compact_matrix = packed
+                    .compact
+                    .map(|(vals, shape)| Matrix::upload(device, vals, &shape))
+                    .transpose()?;
                 Ok(Self::Fp8Block(
                     Matrix::upload(device, values, &weight.shape())?,
-                    Matrix::upload(device, expanded, &scale_shape)?,
+                    Matrix::upload(device, packed.expanded, &packed.shape)?,
+                    compact_matrix,
                 ))
             }
         }
@@ -300,15 +347,22 @@ impl ProjectionWeight {
                 ))
             }
             WeightEncoding::Fp8Block => {
-                let (expanded, scale_shape) = expand_fp8_block_scales(package, weight, scale()?)?;
+                let packed = expand_fp8_block_scales(package, weight, scale()?)?;
                 let codes = visit_source_bytes(package, weight.data(), STAGING, |bytes| {
                     stager.upload_raw::<f8e4m3fn>(bytes, on_chunk)
                 })?;
-                let uploaded_scales =
-                    drain_on_err(device, Matrix::upload(device, expanded, &scale_shape))?;
+                let uploaded_scales = drain_on_err(
+                    device,
+                    Matrix::upload(device, packed.expanded, &packed.shape),
+                )?;
+                let uploaded_compact = packed
+                    .compact
+                    .map(|(vals, shape)| drain_on_err(device, Matrix::upload(device, vals, &shape)))
+                    .transpose()?;
                 Ok(Self::Fp8Block(
                     Matrix::from_allocation(codes, &weight.shape())?,
                     uploaded_scales,
+                    uploaded_compact,
                 ))
             }
             WeightEncoding::Nvfp4 | WeightEncoding::Nvfp4Amax if native_nvfp4(device, package) => {

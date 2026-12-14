@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 35] = [
+const ENTRIES: [&str; 38] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -58,6 +58,9 @@ const ENTRIES: [&str; 35] = [
     "proj_gemm_fp8_mma_m16",
     "proj_gemm_fp8_mma_m64",
     "proj_gemm_fp8_mma_m64_blk",
+    "proj_gemm_fp8_mma_m16_blk128",
+    "proj_gemm_fp8_mma_blk128",
+    "proj_gemm_fp8_mma_m64_blk128",
     "proj_gemv_fp8_m1",
     "proj_gemv_fp8_m8",
     "proj_nvfp4_w4a32",
@@ -106,12 +109,18 @@ const fn fp8_mma_dispatch(
     rows: usize,
     outputs: usize,
     block_scaled: bool,
+    uniform_block128: bool,
 ) -> (&'static str, usize, usize, u32) {
     let m32_ctas = outputs.div_ceil(TILE_OUTPUTS_MMA) * rows.div_ceil(TILE_ROWS_MMA);
     if rows <= MMA_FP8_M16_MAX_ROWS || (rows <= TILE_ROWS_MMA && m32_ctas < MMA_FP8_SATURATION_CTAS)
     {
+        let entry = if uniform_block128 {
+            "proj_gemm_fp8_mma_m16_blk128"
+        } else {
+            "proj_gemm_fp8_mma_m16"
+        };
         return (
-            "proj_gemm_fp8_mma_m16",
+            entry,
             TILE_ROWS_MMA_M16,
             TILE_OUTPUTS_MMA_M16,
             THREADS_MMA_FP8,
@@ -119,7 +128,9 @@ const fn fp8_mma_dispatch(
     }
     let m64_ctas = outputs.div_ceil(TILE_OUTPUTS_MMA_M64) * rows.div_ceil(TILE_ROWS_MMA_M64);
     if rows >= MMA_FP8_M64_MIN_ROWS && m64_ctas >= MMA_FP8_SATURATION_CTAS {
-        let entry = if block_scaled {
+        let entry = if uniform_block128 {
+            "proj_gemm_fp8_mma_m64_blk128"
+        } else if block_scaled {
             "proj_gemm_fp8_mma_m64_blk"
         } else {
             "proj_gemm_fp8_mma_m64"
@@ -131,12 +142,12 @@ const fn fp8_mma_dispatch(
             THREADS_MMA_FP8_M64,
         );
     }
-    (
-        "proj_gemm_fp8_mma",
-        TILE_ROWS_MMA,
-        TILE_OUTPUTS_MMA,
-        THREADS_MMA_FP8,
-    )
+    let entry = if uniform_block128 {
+        "proj_gemm_fp8_mma_blk128"
+    } else {
+        "proj_gemm_fp8_mma"
+    };
+    (entry, TILE_ROWS_MMA, TILE_OUTPUTS_MMA, THREADS_MMA_FP8)
 }
 /// Rows one `proj_gemm_fp4_mma` block covers.
 const FP4_MMA_ROWS: usize = 128;
@@ -512,6 +523,9 @@ impl Projection for FatbinProjection {
                 x,
                 w,
             ),
+            WeightRef::Fp8Block128 { .. } => Err(Error::unsupported(
+                "rows/row projection requires expanded or per-channel FP8 scales",
+            )),
             WeightRef::Fp8 { weight, scales } => launch_fp8_w8a32(
                 self.ordinal,
                 recording,
@@ -584,6 +598,9 @@ impl Projection for FatbinProjection {
                 x,
                 w,
             ),
+            WeightRef::Fp8Block128 { .. } => Err(Error::unsupported(
+                "rows/row projection requires expanded or per-channel FP8 scales",
+            )),
             WeightRef::Fp8 { weight, scales } => launch_fp8_w8a32(
                 self.ordinal,
                 recording,
@@ -1455,7 +1472,7 @@ impl Projection for FatbinProjection {
         recording.retain(scales);
         recording.retain(input);
         match kind {
-            Fp8QuantKind::Block { block } => {
+            Fp8QuantKind::Block { block } | Fp8QuantKind::BlockTransposed { block } => {
                 if block == 0 || !columns.is_multiple_of(block) {
                     return Err(Error::invalid("FP8 block quantize geometry"));
                 }
@@ -1466,6 +1483,7 @@ impl Projection for FatbinProjection {
                 } else {
                     THREADS_1D
                 };
+                let transposed = matches!(kind, Fp8QuantKind::BlockTransposed { .. });
                 let func = proj_function(self.ordinal, "proj_quantize_fp8_block")?;
                 record_3d(
                     recording,
@@ -1480,6 +1498,7 @@ impl Projection for FatbinProjection {
                         Argument::I32(idx(rows)?),
                         Argument::I32(idx(columns)?),
                         Argument::I32(idx(block)?),
+                        Argument::I32(i32::from(transposed)),
                     ],
                 )
             }
@@ -1614,16 +1633,21 @@ impl Projection for FatbinProjection {
             columns,
             ..
         } = *plan;
-        let WeightRef::Fp8 {
-            weight: w_codes,
-            scales: w_scales,
-        } = weight
-        else {
-            return Err(Error::invalid("FP8 MMA GEMM takes an FP8 weight"));
-        };
         if rows == 0 || outputs == 0 || columns == 0 {
             return Err(Error::invalid("FP8 MMA GEMM geometry"));
         }
+        let (w_codes, w_scales, uniform_stride) = match weight {
+            WeightRef::Fp8 {
+                weight: w_codes,
+                scales: w_scales,
+            } => (w_codes, w_scales, None),
+            WeightRef::Fp8Block128 {
+                weight: w_codes,
+                scales: w_scales,
+                scale_stride,
+            } => (w_codes, w_scales, Some(scale_stride)),
+            _ => return Err(Error::invalid("FP8 MMA GEMM takes an FP8 weight")),
+        };
         let _ = out.require("GEMM output", rows * outputs)?;
         let _ = codes.0.require("FP8 codes", rows * columns)?;
         let _ = w_codes.require("FP8 weight", outputs * columns)?;
@@ -1633,9 +1657,26 @@ impl Projection for FatbinProjection {
             }
             let groups = columns / b;
             let _ = codes.1.require("FP8 scales", rows * groups)?;
-            let _ = w_scales.require("FP8 weight scales", outputs * groups)?;
+            if let Some(stride) = uniform_stride {
+                if b != QUANTIZE_FP8_WARP_BLOCK || stride < groups {
+                    return Err(Error::invalid(
+                        "FP8 MMA GEMM compact block-128 scale stride",
+                    ));
+                }
+                let _ = w_scales.require(
+                    "FP8 compact weight scales",
+                    outputs.div_ceil(QUANTIZE_FP8_WARP_BLOCK) * stride,
+                )?;
+            } else {
+                let _ = w_scales.require("FP8 weight scales", outputs * groups)?;
+            }
             idx(b)?
         } else {
+            if uniform_stride.is_some() {
+                return Err(Error::invalid(
+                    "FP8 MMA GEMM compact block-128 weight requires block == Some(128)",
+                ));
+            }
             let _ = codes.1.require("FP8 scales", rows)?;
             let _ = w_scales.require("FP8 weight scales", outputs)?;
             0i32
@@ -1645,26 +1686,31 @@ impl Projection for FatbinProjection {
         recording.retain(codes.1);
         recording.retain(w_codes);
         recording.retain(w_scales);
-        let (entry, tile_m, tile_n, threads) = fp8_mma_dispatch(rows, outputs, block.is_some());
+        let (entry, tile_m, tile_n, threads) =
+            fp8_mma_dispatch(rows, outputs, block.is_some(), uniform_stride.is_some());
         let gx = u32_of(outputs.div_ceil(tile_n))?;
         let gy = u32_of(rows.div_ceil(tile_m))?;
+        let mut args = vec![
+            Argument::buffer(out),
+            Argument::buffer(codes.0),
+            Argument::buffer(codes.1),
+            Argument::buffer(w_codes),
+            Argument::buffer(w_scales),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(outputs)?),
+            Argument::I32(idx(columns)?),
+            Argument::I32(block_arg),
+        ];
+        if let Some(stride) = uniform_stride {
+            args.push(Argument::I32(idx(stride)?));
+        }
         launch_record(
             self.ordinal,
             recording,
             entry,
             (gx, gy, 1),
             (threads, 1, 1),
-            vec![
-                Argument::buffer(out),
-                Argument::buffer(codes.0),
-                Argument::buffer(codes.1),
-                Argument::buffer(w_codes),
-                Argument::buffer(w_scales),
-                Argument::I32(idx(rows)?),
-                Argument::I32(idx(outputs)?),
-                Argument::I32(idx(columns)?),
-                Argument::I32(block_arg),
-            ],
+            args,
         )
     }
 

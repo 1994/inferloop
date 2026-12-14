@@ -833,10 +833,17 @@ const SEGMENT_GROUP: usize = 32;
 pub enum WeightRef<'a> {
     /// `[outputs, columns]`.
     Dense(Buffer<'a, Bf16>),
-    /// `[outputs, columns]` and per-channel scales.
+    /// `[outputs, columns]` and per-channel or row-expanded block scales.
     Fp8 {
         weight: Buffer<'a, Fp8>,
         scales: Buffer<'a, f32>,
+    },
+    /// `[outputs, columns]` and compact K-major `[ceil(outputs/128), scale_stride]` block scales
+    /// (with `128×128` uniform tiles and `scale_stride >= columns / 128`).
+    Fp8Block128 {
+        weight: Buffer<'a, Fp8>,
+        scales: Buffer<'a, f32>,
+        scale_stride: usize,
     },
     /// `[outputs, columns / 2]` code pairs, block scales and the inverse global scale.
     Fp4 {

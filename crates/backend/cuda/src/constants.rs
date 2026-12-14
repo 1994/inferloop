@@ -28,6 +28,8 @@ pub const GEMV_WIDE_OUTPUT_RATIO: usize = 4;
 pub const KV_BLOCK_TOKENS: usize = 32;
 /// Column block of a block-scaled FP8 GEMM: one scale covers this many input columns.
 pub const FP8_BLOCK_COLUMNS: usize = 128;
+/// K-block stride alignment required by `CUBLASLT_MATMUL_MATRIX_SCALE_BLK128x128_32F`.
+pub const FP8_BLOCK_SCALE_K_ALIGN: usize = 4;
 /// Minimum row count where FP8 Tensor Core GEMM replaces vectorized FP8 GEMV (`M <= 5`),
 /// ensuring `DFlash2` single-sequence verification (`M = 8`) runs on Tensor Cores.
 pub const FP8_MMA_MIN_ROWS: usize = 6;

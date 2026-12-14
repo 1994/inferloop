@@ -610,7 +610,8 @@ extern "C" __global__ void proj_quantize_fp8_block(
     const float* input,
     int rows,
     int cols,
-    int block
+    int block,
+    int transposed
 ) {
     const int row = blockIdx.y;
     const int blk = blockIdx.x;
@@ -619,6 +620,9 @@ extern "C" __global__ void proj_quantize_fp8_block(
         return;
     }
     const size_t base = static_cast<size_t>(row) * cols + static_cast<size_t>(blk) * block;
+    const size_t scale_idx = (transposed != 0)
+        ? (static_cast<size_t>(blk) * rows + row)
+        : (static_cast<size_t>(row) * blocks + blk);
     const int tid = threadIdx.x;
     if (block == 128 && static_cast<int>(blockDim.x) == WARP_SIZE) {
         const uintptr_t in_addr = reinterpret_cast<uintptr_t>(input + base);
@@ -629,7 +633,7 @@ extern "C" __global__ void proj_quantize_fp8_block(
             local_max = warp_max(local_max);
             const float s = fmaxf(local_max / 448.0f, 1.0e-12f);
             if (tid == 0) {
-                scales[static_cast<size_t>(row) * blocks + blk] = s;
+                scales[scale_idx] = s;
             }
             const float inv_scale = 1.0f / s;
             const uint32_t b0 = f32_to_fp8_e4m3(fminf(fmaxf(v.x * inv_scale, -448.0f), 448.0f));
@@ -660,7 +664,7 @@ extern "C" __global__ void proj_quantize_fp8_block(
         v = warp_max(v);
         if (lane == 0) {
             const float s = fmaxf(v / 448.0f, 1.0e-12f);
-            scales[static_cast<size_t>(row) * blocks + blk] = s;
+            scales[scale_idx] = s;
             shared_scale = s;
         }
     }
@@ -1773,6 +1777,57 @@ __device__ __forceinline__ void accumulate_fp8_block(
     accumulate_fp8_block_prefetched<WM, WN, MTILES, NTILES>(tot, acc, xs0, xs1, ws0, ws1);
 }
 
+template <int WM, int MTILES>
+__device__ __forceinline__ void prefetch_fp8_block_scales_uniform(
+    float (&xs0)[MTILES],
+    float (&xs1)[MTILES],
+    const float* __restrict__ x_scales,
+    const float* __restrict__ w_scales,
+    int m_base,
+    int n_base,
+    int warp_m,
+    int lane,
+    int b,
+    int blocks,
+    int w_scale_stride,
+    int rows
+) {
+    const int gid = lane >> 2;
+    const float ws = __ldg(&w_scales[static_cast<size_t>(n_base >> 7) * w_scale_stride + b]);
+#pragma unroll
+    for (int mi = 0; mi < MTILES; ++mi) {
+        const int r0 = m_base + warp_m * WM + mi * 16 + gid;
+        const int r1 = r0 + 8;
+        xs0[mi] =
+            (r0 < rows) ? (__ldg(&x_scales[static_cast<size_t>(r0) * blocks + b]) * ws) : 0.0f;
+        xs1[mi] =
+            (r1 < rows) ? (__ldg(&x_scales[static_cast<size_t>(r1) * blocks + b]) * ws) : 0.0f;
+    }
+}
+
+template <int MTILES, int NTILES>
+__device__ __forceinline__ void accumulate_fp8_block_uniform(
+    float (&tot)[MTILES][NTILES][4],
+    float (&acc)[MTILES][NTILES][4],
+    const float (&xs0)[MTILES],
+    const float (&xs1)[MTILES]
+) {
+#pragma unroll
+    for (int ni = 0; ni < NTILES; ++ni) {
+#pragma unroll
+        for (int mi = 0; mi < MTILES; ++mi) {
+            tot[mi][ni][0] = fmaf(acc[mi][ni][0], xs0[mi], tot[mi][ni][0]);
+            tot[mi][ni][1] = fmaf(acc[mi][ni][1], xs0[mi], tot[mi][ni][1]);
+            tot[mi][ni][2] = fmaf(acc[mi][ni][2], xs1[mi], tot[mi][ni][2]);
+            tot[mi][ni][3] = fmaf(acc[mi][ni][3], xs1[mi], tot[mi][ni][3]);
+            acc[mi][ni][0] = 0.0f;
+            acc[mi][ni][1] = 0.0f;
+            acc[mi][ni][2] = 0.0f;
+            acc[mi][ni][3] = 0.0f;
+        }
+    }
+}
+
 template <
     int BM,
     int BN,
@@ -1781,7 +1836,8 @@ template <
     int THREADS,
     int STAGES,
     bool BLOCK_SCALED,
-    bool PREFETCH_SCALES = false>
+    bool PREFETCH_SCALES = false,
+    bool UNIFORM_W_SCALE = false>
 __device__ __forceinline__ void fp8_mma_fast_loop(
     uint8_t (&smem_a)[STAGES][BM * 64],
     uint8_t (&smem_b)[STAGES][BN * 64],
@@ -1794,6 +1850,7 @@ __device__ __forceinline__ void fp8_mma_fast_loop(
     int outputs,
     int cols,
     int block,
+    int w_scale_stride,
     int m_base,
     int n_base,
     int tid,
@@ -1801,6 +1858,7 @@ __device__ __forceinline__ void fp8_mma_fast_loop(
     int warp_n,
     int lane
 ) {
+    static_cast<void>(w_scale_stride);
     constexpr int BK = 64;
     constexpr int WM = BM / WARPS_M;
     constexpr int WN = BN / WARPS_N;
@@ -1855,7 +1913,33 @@ __device__ __forceinline__ void fp8_mma_fast_loop(
         }
 
         const int cur_stage = kt % STAGES;
-        if constexpr (BLOCK_SCALED && PREFETCH_SCALES) {
+        if constexpr (BLOCK_SCALED && PREFETCH_SCALES && UNIFORM_W_SCALE) {
+            float xs0[MTILES];
+            float xs1[MTILES];
+            if (block_tile + 1 == tiles_per_block) {
+                prefetch_fp8_block_scales_uniform<WM, MTILES>(
+                    xs0,
+                    xs1,
+                    x_scales,
+                    w_scales,
+                    m_base,
+                    n_base,
+                    warp_m,
+                    lane,
+                    block_idx,
+                    blocks,
+                    w_scale_stride,
+                    rows);
+            }
+            compute_fp8_mma_tile<BM, BN, WM, WN, MTILES, NTILES>(
+                smem_a[cur_stage], smem_b[cur_stage], warp_m, warp_n, lane, acc);
+            ++block_tile;
+            if (block_tile == tiles_per_block) {
+                accumulate_fp8_block_uniform<MTILES, NTILES>(tot, acc, xs0, xs1);
+                block_tile = 0;
+                ++block_idx;
+            }
+        } else if constexpr (BLOCK_SCALED && PREFETCH_SCALES) {
             float xs0[MTILES];
             float xs1[MTILES];
             float ws0[NTILES];
@@ -1890,7 +1974,29 @@ __device__ __forceinline__ void fp8_mma_fast_loop(
         } else {
             compute_fp8_mma_tile<BM, BN, WM, WN, MTILES, NTILES>(
                 smem_a[cur_stage], smem_b[cur_stage], warp_m, warp_n, lane, acc);
-            if (BLOCK_SCALED) {
+            if constexpr (BLOCK_SCALED && UNIFORM_W_SCALE) {
+                ++block_tile;
+                if (block_tile == tiles_per_block) {
+                    float xs0[MTILES];
+                    float xs1[MTILES];
+                    prefetch_fp8_block_scales_uniform<WM, MTILES>(
+                        xs0,
+                        xs1,
+                        x_scales,
+                        w_scales,
+                        m_base,
+                        n_base,
+                        warp_m,
+                        lane,
+                        block_idx,
+                        blocks,
+                        w_scale_stride,
+                        rows);
+                    accumulate_fp8_block_uniform<MTILES, NTILES>(tot, acc, xs0, xs1);
+                    block_tile = 0;
+                    ++block_idx;
+                }
+            } else if constexpr (BLOCK_SCALED) {
                 ++block_tile;
                 if (block_tile == tiles_per_block) {
                     accumulate_fp8_block<WM, WN, MTILES, NTILES>(
@@ -1923,7 +2029,7 @@ __device__ __forceinline__ void fp8_mma_fast_loop(
     }
 }
 
-template <int BM, int BN, int THREADS>
+template <int BM, int BN, int THREADS, bool UNIFORM_W_SCALE = false>
 __device__ __noinline__ void fp8_mma_scalar_fallback(
     float* __restrict__ out,
     const uint8_t* __restrict__ codes,
@@ -1934,10 +2040,12 @@ __device__ __noinline__ void fp8_mma_scalar_fallback(
     int outputs,
     int cols,
     int block,
+    int w_scale_stride,
     int m_base,
     int n_base,
     int tid
 ) {
+    static_cast<void>(w_scale_stride);
     const int blocks = block > 0 ? cols / block : 1;
     for (int idx = tid; idx < BM * BN; idx += THREADS) {
         const int m = m_base + (idx / BN);
@@ -1952,10 +2060,12 @@ __device__ __noinline__ void fp8_mma_scalar_fallback(
                     part += fp8_e4m3_to_f32(codes[static_cast<size_t>(m) * cols + k]) *
                             fp8_e4m3_to_f32(w[static_cast<size_t>(n) * cols + k]);
                 }
+                const float ws = UNIFORM_W_SCALE
+                    ? w_scales[static_cast<size_t>(n >> 7) * w_scale_stride + b]
+                    : (block > 0 ? w_scales[static_cast<size_t>(n) * blocks + b] : w_scales[n]);
                 total += block > 0
-                    ? part * (x_scales[static_cast<size_t>(m) * blocks + b] *
-                              w_scales[static_cast<size_t>(n) * blocks + b])
-                    : (part * x_scales[m]) * w_scales[n];
+                    ? part * (x_scales[static_cast<size_t>(m) * blocks + b] * ws)
+                    : (part * x_scales[m]) * ws;
             }
             out[static_cast<size_t>(m) * outputs + n] = total;
         }
@@ -1963,7 +2073,15 @@ __device__ __noinline__ void fp8_mma_scalar_fallback(
 }
 #endif
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, int THREADS, int STAGES = 3, bool ONLY_BLOCK = false>
+template <
+    int BM,
+    int BN,
+    int WARPS_M,
+    int WARPS_N,
+    int THREADS,
+    int STAGES = 3,
+    bool ONLY_BLOCK = false,
+    bool UNIFORM_W_SCALE = false>
 __device__ __forceinline__ void fp8_mma_gemm_impl(
     float* __restrict__ out,
     const uint8_t* __restrict__ codes,
@@ -1973,8 +2091,10 @@ __device__ __forceinline__ void fp8_mma_gemm_impl(
     int rows,
     int outputs,
     int cols,
-    int block
+    int block,
+    int w_scale_stride = 0
 ) {
+    static_cast<void>(w_scale_stride);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     constexpr int BK = 64;
     __shared__ alignas(16) uint8_t smem_a[STAGES][BM * BK];
@@ -1997,21 +2117,22 @@ __device__ __forceinline__ void fp8_mma_gemm_impl(
         if (vec_ok && block == 0) {
             fp8_mma_fast_loop<BM, BN, WARPS_M, WARPS_N, THREADS, STAGES, false>(
                 smem_a, smem_b, out, codes, x_scales, w, w_scales, rows, outputs, cols, block,
-                m_base, n_base, tid, warp_m, warp_n, lane);
+                w_scale_stride, m_base, n_base, tid, warp_m, warp_n, lane);
             return;
         }
     }
     if (vec_ok && (block > 0) && ((block % BK) == 0)) {
-        fp8_mma_fast_loop<BM, BN, WARPS_M, WARPS_N, THREADS, STAGES, true, ONLY_BLOCK>(
+        fp8_mma_fast_loop<BM, BN, WARPS_M, WARPS_N, THREADS, STAGES, true, ONLY_BLOCK, UNIFORM_W_SCALE>(
             smem_a, smem_b, out, codes, x_scales, w, w_scales, rows, outputs, cols, block,
-            m_base, n_base, tid, warp_m, warp_n, lane);
+            w_scale_stride, m_base, n_base, tid, warp_m, warp_n, lane);
         return;
     }
 
-    fp8_mma_scalar_fallback<BM, BN, THREADS>(
-        out, codes, x_scales, w, w_scales, rows, outputs, cols, block, m_base, n_base, tid);
+    fp8_mma_scalar_fallback<BM, BN, THREADS, UNIFORM_W_SCALE>(
+        out, codes, x_scales, w, w_scales, rows, outputs, cols, block, w_scale_stride, m_base,
+        n_base, tid);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    if constexpr (BM <= 64) {
+    if constexpr (BM <= 64 && !UNIFORM_W_SCALE) {
         using namespace nvcuda;
     constexpr int BK = 64;
     constexpr int STRIDE = 72;
@@ -2146,10 +2267,12 @@ __device__ __forceinline__ void fp8_mma_gemm_impl(
             const int gm = m_base + r;
             const int gn = n_base + c;
             if (gm < rows && gn < outputs) {
+                const float ws = UNIFORM_W_SCALE
+                    ? w_scales[static_cast<size_t>(gn >> 7) * w_scale_stride + b]
+                    : (block > 0 ? w_scales[static_cast<size_t>(gn) * blocks + b] : w_scales[gn]);
                 const float scaled = block > 0
-                    ? smem.sout[r][c] * (x_scales[static_cast<size_t>(gm) * blocks + b] *
-                                         w_scales[static_cast<size_t>(gn) * blocks + b])
-                    : (smem.sout[r][c] * x_scales[gm]) * w_scales[gn];
+                    ? smem.sout[r][c] * (x_scales[static_cast<size_t>(gm) * blocks + b] * ws)
+                    : (smem.sout[r][c] * x_scales[gm]) * ws;
                 total[iter] += scaled;
             }
         }
@@ -2188,10 +2311,12 @@ __device__ __forceinline__ void fp8_mma_gemm_impl(
                         part += fp8_e4m3_to_f32(codes[static_cast<size_t>(m) * cols + k]) *
                                 fp8_e4m3_to_f32(w[static_cast<size_t>(n) * cols + k]);
                     }
+                    const float ws = UNIFORM_W_SCALE
+                        ? w_scales[static_cast<size_t>(n >> 7) * w_scale_stride + b]
+                        : (block > 0 ? w_scales[static_cast<size_t>(n) * blocks + b] : w_scales[n]);
                     total += block > 0
-                        ? part * (x_scales[static_cast<size_t>(m) * blocks + b] *
-                                  w_scales[static_cast<size_t>(n) * blocks + b])
-                        : (part * x_scales[m]) * w_scales[n];
+                        ? part * (x_scales[static_cast<size_t>(m) * blocks + b] * ws)
+                        : (part * x_scales[m]) * ws;
                 }
                 out[static_cast<size_t>(m) * outputs + n] = total;
             }
@@ -2215,10 +2340,12 @@ __device__ __forceinline__ void fp8_mma_gemm_impl(
                     part += fp8_e4m3_to_f32(codes[static_cast<size_t>(m) * cols + k]) *
                             fp8_e4m3_to_f32(w[static_cast<size_t>(n) * cols + k]);
                 }
+                const float ws = UNIFORM_W_SCALE
+                    ? w_scales[static_cast<size_t>(n >> 7) * w_scale_stride + b]
+                    : (block > 0 ? w_scales[static_cast<size_t>(n) * blocks + b] : w_scales[n]);
                 total += block > 0
-                    ? part * (x_scales[static_cast<size_t>(m) * blocks + b] *
-                              w_scales[static_cast<size_t>(n) * blocks + b])
-                    : (part * x_scales[m]) * w_scales[n];
+                    ? part * (x_scales[static_cast<size_t>(m) * blocks + b] * ws)
+                    : (part * x_scales[m]) * ws;
             }
             out[static_cast<size_t>(m) * outputs + n] = total;
         }
@@ -2305,6 +2432,54 @@ extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk(
 ) {
     fp8_mma_gemm_impl<64, 128, 2, 4, 256, 3, true>(
         out, codes, x_scales, w, w_scales, rows, outputs, cols, block);
+}
+
+extern "C" __global__ void FP8_MMA_BOUNDS_M16 proj_gemm_fp8_mma_m16_blk128(
+    float* out,
+    const uint8_t* codes,
+    const float* x_scales,
+    const uint8_t* w,
+    const float* w_scales,
+    int rows,
+    int outputs,
+    int cols,
+    int block,
+    int w_scale_stride
+) {
+    fp8_mma_gemm_impl<16, 64, 1, 4, 128, 3, true, true>(
+        out, codes, x_scales, w, w_scales, rows, outputs, cols, block, w_scale_stride);
+}
+
+extern "C" __global__ void FP8_MMA_BOUNDS_M32 proj_gemm_fp8_mma_blk128(
+    float* out,
+    const uint8_t* codes,
+    const float* x_scales,
+    const uint8_t* w,
+    const float* w_scales,
+    int rows,
+    int outputs,
+    int cols,
+    int block,
+    int w_scale_stride
+) {
+    fp8_mma_gemm_impl<32, 64, 2, 2, 128, 3, true, true>(
+        out, codes, x_scales, w, w_scales, rows, outputs, cols, block, w_scale_stride);
+}
+
+extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128(
+    float* out,
+    const uint8_t* codes,
+    const float* x_scales,
+    const uint8_t* w,
+    const float* w_scales,
+    int rows,
+    int outputs,
+    int cols,
+    int block,
+    int w_scale_stride
+) {
+    fp8_mma_gemm_impl<64, 128, 2, 4, 256, 3, true, true>(
+        out, codes, x_scales, w, w_scales, rows, outputs, cols, block, w_scale_stride);
 }
 
 extern "C" __global__ void proj_nvfp4_w4a32(

@@ -33,6 +33,10 @@ const TYPE_E4M3: i32 = 28;
 const TRANSA: i32 = 3;
 const TRANSB: i32 = 4;
 const FAST_ACCUM: i32 = 25;
+const A_SCALE_POINTER: i32 = 17;
+const B_SCALE_POINTER: i32 = 18;
+const VEC128_32F: i32 = 4;
+const BLK128X128_32F: i32 = 5;
 const A_SCALE_MODE: i32 = 31;
 const B_SCALE_MODE: i32 = 32;
 const SCALAR_F32: i32 = 0;
@@ -398,15 +402,15 @@ struct Descriptors {
 }
 #[expect(
     unsafe_code,
-    reason = "Descriptors are immutable after warmup; their only use is a serialized launch on the owning context"
+    reason = "Descriptors are immutable except serialized scale pointers updated immediately before matmul"
 )]
-// SAFETY: Descriptors are immutable after construction; Arc owners keep them live while serialized handle calls borrow them.
+// SAFETY: Handle calls and descriptor scale-pointer updates are mutex serialized while Arc owners keep handles live.
 unsafe impl Send for Descriptors {}
 #[expect(
     unsafe_code,
-    reason = "Descriptors and opaque algorithm bytes stay immutable throughout all captured replays"
+    reason = "Descriptors are shared only through Arc with serialized scale-pointer updates under Context::calls"
 )]
-// SAFETY: Descriptors are immutable after construction; Arc owners keep them live while serialized handle calls borrow them.
+// SAFETY: Handle calls and descriptor scale-pointer updates are mutex serialized while Arc owners keep handles live.
 unsafe impl Sync for Descriptors {}
 impl Drop for Descriptors {
     #[expect(
@@ -543,18 +547,33 @@ fn set<T: Copy>(api: &Api, desc: Handle, attr: i32, value: T) -> Result<()> {
 }
 #[expect(
     unsafe_code,
-    reason = "Audited raw launch uses shape-validated live buffers and a zero-workspace warmed algorithm"
+    reason = "Audited raw launch uses shape-validated live buffers and serialized scale-pointer updates"
 )]
 fn launch(
     context: &Context,
     prepared: &Prepared,
     [input, weight, output]: [u64; GEMM_OPERANDS],
+    scale_ptrs: Option<[u64; 2]>,
     (workspace, workspace_bytes): (u64, usize),
 ) -> Result<()> {
     let _guard = context
         .calls
         .lock()
         .map_err(|_| error("vendor FP8 handle mutex"))?;
+    if let Some([a_scale, b_scale]) = scale_ptrs {
+        set(
+            context.api,
+            prepared.desc,
+            A_SCALE_POINTER,
+            a_scale as *const c_void,
+        )?;
+        set(
+            context.api,
+            prepared.desc,
+            B_SCALE_POINTER,
+            b_scale as *const c_void,
+        )?;
+    }
     // HOST scalar mode copies these constants into the captured launch parameters. The
     // standalone 32-case pilot verified this mode in CUDA graphs; no host pointer is retained.
     let alpha = 1.0_f32;
@@ -585,11 +604,20 @@ fn launch(
     )
 }
 
+fn make_descriptors(context: &Context, shape: Shape) -> Result<Arc<Descriptors>> {
+    make_descriptors_with_scales(context, shape, (SCALAR_F32, SCALAR_F32), None)
+}
+
 #[expect(
     unsafe_code,
     reason = "Audited SDK descriptors match the documented FP8 T/N layouts and exact F32 accumulation contract"
 )]
-fn make_descriptors(context: &Context, shape: Shape) -> Result<Arc<Descriptors>> {
+fn make_descriptors_with_scales(
+    context: &Context,
+    shape: Shape,
+    (a_scale_mode, b_scale_mode): (i32, i32),
+    scale_ptrs: Option<[u64; 2]>,
+) -> Result<Arc<Descriptors>> {
     let api = context.api;
     let mut result = Descriptors {
         api,
@@ -604,8 +632,12 @@ fn make_descriptors(context: &Context, shape: Shape) -> Result<Arc<Descriptors>>
     set(api, result.desc, TRANSA, OP_T)?;
     set(api, result.desc, TRANSB, OP_N)?;
     set(api, result.desc, FAST_ACCUM, 0_i8)?;
-    set(api, result.desc, A_SCALE_MODE, SCALAR_F32)?;
-    set(api, result.desc, B_SCALE_MODE, SCALAR_F32)?;
+    set(api, result.desc, A_SCALE_MODE, a_scale_mode)?;
+    set(api, result.desc, B_SCALE_MODE, b_scale_mode)?;
+    if let Some([a_scale, b_scale]) = scale_ptrs {
+        set(api, result.desc, A_SCALE_POINTER, a_scale as *const c_void)?;
+        set(api, result.desc, B_SCALE_POINTER, b_scale as *const c_void)?;
+    }
     for (index, (dtype, rows, columns, stride)) in [
         (TYPE_E4M3, shape.k, shape.n, shape.k),
         (TYPE_E4M3, shape.k, shape.m, shape.k),
@@ -631,11 +663,19 @@ fn make_descriptors(context: &Context, shape: Shape) -> Result<Arc<Descriptors>>
     }
     Ok(Arc::new(result))
 }
+fn heuristic_candidates(context: &Context, descriptors: &Descriptors) -> Result<Vec<Heuristic>> {
+    heuristic_candidates_with_workspace(context, descriptors, 0_u64)
+}
+
 #[expect(
     unsafe_code,
     reason = "Audited SDK preference and heuristic query use typed alignment and workspace attributes"
 )]
-fn heuristic_candidates(context: &Context, descriptors: &Descriptors) -> Result<Vec<Heuristic>> {
+fn heuristic_candidates_with_workspace(
+    context: &Context,
+    descriptors: &Descriptors,
+    max_workspace: u64,
+) -> Result<Vec<Heuristic>> {
     let api = context.api;
     let mut preference = null_mut();
     status(
@@ -643,13 +683,12 @@ fn heuristic_candidates(context: &Context, descriptors: &Descriptors) -> Result<
         unsafe { (api.pref_create)(&raw mut preference) },
         "preference create",
     )?;
-    let zero_workspace = 0_u64;
     // SAFETY: The SDK call uses live lifetime-owned handles and pointers with the declared header ABI.
     let mut pref_status = unsafe {
         (api.pref_set)(
             preference,
             MAX_WORKSPACE,
-            (&raw const zero_workspace).cast(),
+            (&raw const max_workspace).cast(),
             size_of::<u64>(),
         )
     };
@@ -719,6 +758,7 @@ pub struct Support {
     /// Lt workspace shared by every captured algorithm, grown to the largest requirement.
     scratch: Option<(Allocation<u8>, usize)>,
     rejected: BTreeSet<Shape>,
+    block_fp8: block_fp8::State,
 }
 impl Support {
     pub(crate) fn new_with(device: &CudaDevice, enabled: bool) -> Self {
@@ -731,7 +771,44 @@ impl Support {
             kernels: device.kernels(),
             scratch: None,
             rejected: BTreeSet::new(),
+            block_fp8: block_fp8::State::new(device.ordinal()),
         }
+    }
+
+    pub(crate) fn verify_block_support(&mut self) -> bool {
+        self.block_fp8.verify_support(
+            self.context.as_ref(),
+            &self.device,
+            &self.kernels,
+            &mut self.scratch,
+        )
+    }
+
+    pub(crate) fn prepare_block(&mut self, gemm: BlockGemm<'_>) -> Result<bool> {
+        self.block_fp8.prepare(
+            self.context.as_ref(),
+            &self.device,
+            &self.kernels,
+            &mut self.scratch,
+            gemm,
+        )
+    }
+
+    pub(crate) fn can_record_block(&self, gemm: BlockGemm<'_>) -> bool {
+        self.block_fp8.can_record(self.scratch.as_ref(), gemm)
+    }
+
+    pub(crate) fn record_block(
+        &self,
+        recording: &Recording<'_>,
+        gemm: BlockGemm<'_>,
+    ) -> Result<bool> {
+        self.block_fp8.record(
+            self.context.as_ref(),
+            self.scratch.as_ref(),
+            recording,
+            gemm,
+        )
     }
 
     /// Test-only evidence that typed restoration never consults a heuristic shortlist.
@@ -791,28 +868,7 @@ impl Support {
     }
     /// Workspace pointer and byte count for one launch, growing the shared bounded buffer.
     fn ensure_workspace(&mut self, bytes: usize) -> Result<(u64, usize)> {
-        if bytes == 0 {
-            return Ok((0, 0));
-        }
-        if bytes > MAX_WORKSPACE_BYTES {
-            return Err(error("vendor FP8 workspace exceeds the bound"));
-        }
-        let align = ALIGNMENT as usize;
-        let needed = bytes.div_ceil(align).saturating_mul(align);
-        if self.scratch.as_ref().is_none_or(|(_, len)| *len < needed) {
-            let allocation = self.device.runtime().zeros::<u8>(needed)?;
-            self.scratch = Some((allocation, needed));
-            tracing::debug!(
-                target: "infer::tuning",
-                bytes = needed,
-                "FP8 Lt workspace allocated"
-            );
-        }
-        let (allocation, _) = self
-            .scratch
-            .as_ref()
-            .ok_or_else(|| error("vendor FP8 workspace"))?;
-        Ok((allocation.buffer().address(), bytes))
+        ensure_workspace_slot(&self.device, &mut self.scratch, bytes)
     }
 
     /// Recreate a persisted typed algorithm and perform a real warmup before capture.
@@ -867,7 +923,7 @@ impl Support {
             workspace: checked.workspace,
         };
         let workspace = self.ensure_workspace(prepared.workspace)?;
-        launch(&context, &prepared, gemm.pointers(), workspace)?;
+        launch(&context, &prepared, gemm.pointers(), None, workspace)?;
         self.device
             .reclaim_barrier()
             .map_err(|e| error(e.to_string()))?;
@@ -917,7 +973,7 @@ impl Support {
                 workspace: candidate.workspace,
             };
             let workspace = self.ensure_workspace(prepared.workspace)?;
-            if launch(&context, &prepared, gemm.pointers(), workspace).is_ok() {
+            if launch(&context, &prepared, gemm.pointers(), None, workspace).is_ok() {
                 self.device
                     .reclaim_barrier()
                     .map_err(|e| error(e.to_string()))?;
@@ -1037,8 +1093,54 @@ impl Foreign for GemmFp8 {
                 self.context.ordinal
             )));
         }
-        launch(&self.context, &self.prepared, self.pointers, self.workspace)
-            .map_err(|error| Error::new(ErrorCode::Backend, error.to_string()))
+        launch(
+            &self.context,
+            &self.prepared,
+            self.pointers,
+            None,
+            self.workspace,
+        )
+        .map_err(|error| Error::new(ErrorCode::Backend, error.to_string()))
     }
 }
+
+fn ensure_workspace_slot(
+    device: &CudaDevice,
+    scratch: &mut Option<(Allocation<u8>, usize)>,
+    bytes: usize,
+) -> Result<(u64, usize)> {
+    if bytes == 0 {
+        return Ok((0, 0));
+    }
+    if bytes > MAX_WORKSPACE_BYTES {
+        return Err(error("vendor FP8 workspace exceeds the bound"));
+    }
+    let align = ALIGNMENT as usize;
+    let needed = bytes.div_ceil(align).saturating_mul(align);
+    if scratch.as_ref().is_none_or(|(_, len)| *len < needed) {
+        let allocation = device.runtime().zeros::<u8>(needed)?;
+        *scratch = Some((allocation, needed));
+        tracing::debug!(
+            target: "infer::tuning",
+            bytes = needed,
+            "FP8 Lt workspace allocated"
+        );
+    }
+    let (allocation, _) = scratch
+        .as_ref()
+        .ok_or_else(|| error("vendor FP8 workspace"))?;
+    Ok((allocation.buffer().address(), bytes))
+}
+
+mod block_fp8;
 pub mod nvfp4;
+pub use block_fp8::BlockGemm;
+
+/// Probe and cache once per device whether `cublasLt` block-scaled FP8 passes self-verification.
+pub fn probe_block_fp8(device: &CudaDevice) -> bool {
+    if let Some(verified) = block_fp8::probe_cache(device.ordinal()) {
+        return verified;
+    }
+    let mut support = Support::new_with(device, true);
+    support.verify_block_support()
+}

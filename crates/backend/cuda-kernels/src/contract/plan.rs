@@ -251,8 +251,11 @@ pub enum Fp8QuantKind {
         /// The preceding norm already wrote the maximum.
         maximum_ready: bool,
     },
-    /// One scale per `block` columns.
+    /// One scale per `block` columns, stored row-major `[rows, columns / block]`.
     Block { block: usize },
+    /// One scale per `block` columns, stored transposed `[columns / block, rows]` (`M`-major)
+    /// for block-scaled `cuBLASLt` kernels.
+    BlockTransposed { block: usize },
 }
 
 /// FP8 activation quantization of `[rows, columns]`.
