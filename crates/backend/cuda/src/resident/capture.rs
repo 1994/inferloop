@@ -236,9 +236,18 @@ impl Capture<'_> {
                 if let Some(active_profile) = profile.as_deref_mut() {
                     active_profile.graph().boundary(self.scope, index, node)?;
                 }
-                // Fused runs (dense BF16 projections, a normed depth mix) neither take nor feed a
-                // quantized-activation role; attribute the fused run to its opening boundary.
-                let grouped = if role(index).is_none() && role(index + 1).is_none() {
+                // Fused runs (dense BF16 or FP8 projections, or a normed depth mix) only defer to
+                // activation-quantized CSE pairs for FP4 on single-row flat decode, or for all
+                // quantized pairs at multi-row widths where shared activation quantization applies.
+                let single_flat = self.mode == CaptureMode::Flat && self.arena.lanes() == 1;
+                let blocks_run = |entry: Option<nvfp4_gemm::QuantPairRole>| match entry {
+                    None => false,
+                    Some(entry) if single_flat => {
+                        matches!(entry.kind(), nvfp4_gemm::QuantKind::Fp4(_))
+                    }
+                    Some(_) => true,
+                };
+                let grouped = if !blocks_run(role(index)) && !blocks_run(role(index + 1)) {
                     self.record_run(graph, index, true)?
                 } else {
                     0
@@ -247,8 +256,9 @@ impl Capture<'_> {
                     self.record(node)?;
                     index += 1;
                 } else {
+                    self.nvfp4.clear_quant_reuse();
                     for member in index + 1..index + grouped {
-                        self.nvfp4.enter_quant_node(member, role(member));
+                        self.nvfp4.enter_quant_node(member, None);
                     }
                     index += grouped;
                 }

@@ -32,6 +32,9 @@ impl QuantPairRole {
             Self::First(pair) | Self::Second { pair, .. } => pair,
         }
     }
+    pub(in crate::resident) const fn kind(self) -> QuantKind {
+        self.pair().kind
+    }
     const fn index(self) -> usize {
         match self {
             Self::First(pair) => pair.first,

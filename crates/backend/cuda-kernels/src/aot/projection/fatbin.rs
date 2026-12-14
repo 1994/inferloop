@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 34] = [
+const ENTRIES: [&str; 35] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -57,6 +57,7 @@ const ENTRIES: [&str; 34] = [
     "proj_gemm_fp8_mma",
     "proj_gemm_fp8_mma_m16",
     "proj_gemm_fp8_mma_m64",
+    "proj_gemm_fp8_mma_m64_blk",
     "proj_gemv_fp8_m1",
     "proj_gemv_fp8_m8",
     "proj_nvfp4_w4a32",
@@ -101,7 +102,11 @@ const MMA_FP8_M64_MIN_ROWS: usize = 128;
 /// CTA count threshold where wider tiles keep high SM occupancy across data-center/workstation GPUs.
 const MMA_FP8_SATURATION_CTAS: usize = 128;
 
-const fn fp8_mma_dispatch(rows: usize, outputs: usize) -> (&'static str, usize, usize, u32) {
+const fn fp8_mma_dispatch(
+    rows: usize,
+    outputs: usize,
+    block_scaled: bool,
+) -> (&'static str, usize, usize, u32) {
     let m32_ctas = outputs.div_ceil(TILE_OUTPUTS_MMA) * rows.div_ceil(TILE_ROWS_MMA);
     if rows <= MMA_FP8_M16_MAX_ROWS || (rows <= TILE_ROWS_MMA && m32_ctas < MMA_FP8_SATURATION_CTAS)
     {
@@ -114,8 +119,13 @@ const fn fp8_mma_dispatch(rows: usize, outputs: usize) -> (&'static str, usize, 
     }
     let m64_ctas = outputs.div_ceil(TILE_OUTPUTS_MMA_M64) * rows.div_ceil(TILE_ROWS_MMA_M64);
     if rows >= MMA_FP8_M64_MIN_ROWS && m64_ctas >= MMA_FP8_SATURATION_CTAS {
+        let entry = if block_scaled {
+            "proj_gemm_fp8_mma_m64_blk"
+        } else {
+            "proj_gemm_fp8_mma_m64"
+        };
         return (
-            "proj_gemm_fp8_mma_m64",
+            entry,
             TILE_ROWS_MMA_M64,
             TILE_OUTPUTS_MMA_M64,
             THREADS_MMA_FP8_M64,
@@ -1635,7 +1645,7 @@ impl Projection for FatbinProjection {
         recording.retain(codes.1);
         recording.retain(w_codes);
         recording.retain(w_scales);
-        let (entry, tile_m, tile_n, threads) = fp8_mma_dispatch(rows, outputs);
+        let (entry, tile_m, tile_n, threads) = fp8_mma_dispatch(rows, outputs, block.is_some());
         let gx = u32_of(outputs.div_ceil(tile_n))?;
         let gy = u32_of(rows.div_ceil(tile_m))?;
         launch_record(

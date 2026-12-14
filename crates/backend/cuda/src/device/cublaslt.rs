@@ -16,7 +16,7 @@ use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use crate::mlp::Matrix;
 use crate::resident::tensor_buffer;
-use crate::tuning::prefill::delegate_dense;
+use crate::tuning::prefill::delegate_dense_for;
 use infer_core::Result;
 use infer_core::{Error, ErrorCode};
 use infer_cuda_kernels::contract::{
@@ -401,6 +401,7 @@ pub struct Support {
     device: CudaDevice,
     context: Option<Arc<Context>>,
     activations: HashMap<usize, Allocation<bf16>>,
+    cached_narrow: Option<(u64, usize)>,
 }
 
 impl Support {
@@ -416,7 +417,13 @@ impl Support {
             device: device.clone(),
             context: enabled.then(|| context_for(device)).flatten(),
             activations: HashMap::new(),
+            cached_narrow: None,
         }
+    }
+
+    /// Invalidate any memoized `narrow_bf16` activation buffer before non-linear writes or graph edges.
+    pub const fn clear_narrow_cache(&mut self) {
+        self.cached_narrow = None;
     }
 
     /// Whether this program delegates at all.
@@ -436,15 +443,28 @@ impl Support {
     /// cuBLAS chooses workspace and algorithm the first time it sees a configuration, and that
     /// host-side work is rejected while a stream is capturing, so every shape a graph will record
     /// has to be exercised here first.
+    pub fn warm(&mut self, m: usize, weight: &Matrix<bf16>, n: usize, k: usize) -> Result<()> {
+        self.warm_for(m, weight, n, k, true)
+    }
+
+    /// Exercise every delegated projection shape before a graph records it, including non-router
+    /// small-`N` dense projections when `has_experts` is false.
     #[expect(
         unsafe_code,
         reason = "Audited warmup launch: both operands are allocated here with the extents the launch is told about"
     )]
-    pub fn warm(&mut self, m: usize, weight: &Matrix<bf16>, n: usize, k: usize) -> Result<()> {
+    pub fn warm_for(
+        &mut self,
+        m: usize,
+        weight: &Matrix<bf16>,
+        n: usize,
+        k: usize,
+        has_experts: bool,
+    ) -> Result<()> {
         let Some(context) = self.context.clone() else {
             return Ok(());
         };
-        if !delegate_dense(m, n, k) {
+        if !delegate_dense_for(m, n, k, has_experts) {
             return Ok(());
         }
         let scratch = self.scratch(m.saturating_mul(k))?;
@@ -484,11 +504,27 @@ impl Support {
         out: Buffer<'_, f32>,
         (m, n, k): (usize, usize, usize),
     ) -> Result<bool> {
+        self.record_dense_for((kernels, scope), input, weight, out, (m, n, k), true)
+    }
+
+    /// [`Self::record_dense`] with explicit `has_experts` router eligibility.
+    ///
+    /// # Errors
+    /// Propagates launch failures; a shape that is not worth delegating is not an error.
+    pub fn record_dense_for(
+        &mut self,
+        (kernels, scope): (&Kernels, &Recording<'_>),
+        input: Buffer<'_, f32>,
+        weight: &Matrix<bf16>,
+        out: Buffer<'_, f32>,
+        (m, n, k): (usize, usize, usize),
+        has_experts: bool,
+    ) -> Result<bool> {
         let Some(context) = self.context.clone() else {
             return Ok(false);
         };
         let activation_elements = m.saturating_mul(k);
-        if !delegate_dense(m, n, k)
+        if !delegate_dense_for(m, n, k, has_experts)
             || !activation_elements.is_multiple_of(NARROW_GRANULE)
             || input.len() != activation_elements
         {
@@ -496,10 +532,21 @@ impl Support {
         }
         let scratch = self.scratch(activation_elements)?;
         let recording = scope;
-        kernels
-            .projection
-            .narrow_bf16(recording, scratch.operand(), input)
-            .map_err(|error| device_error(error.to_string()))?;
+        let reuse = self.cached_narrow == Some((input.address(), activation_elements));
+        if !reuse {
+            kernels
+                .projection
+                .narrow_bf16(recording, scratch.operand(), input)
+                .map_err(|error| device_error(error.to_string()))?;
+            self.cached_narrow = Some((input.address(), activation_elements));
+        }
+        if out.address() == input.address()
+            || self
+                .cached_narrow
+                .is_some_and(|(addr, _)| out.address() == addr)
+        {
+            self.cached_narrow = None;
+        }
         let weight = tensor_buffer(weight)?;
         let op =
             GemmBf16::new(context, [m, n, k], scratch.operand(), weight, out).map_err(internal)?;

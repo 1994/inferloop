@@ -1508,6 +1508,22 @@ impl DeviceProgram {
         }
     }
 
+    /// Choose the next prefill chunk length for `remaining` tokens across the captured prompt
+    /// ladder, splitting a small overflow tail across narrower rungs when doing so saves padded compute.
+    #[must_use]
+    pub fn optimal_chunk_len(&self, remaining: usize) -> usize {
+        if self.prompts.is_empty() {
+            let width = self.prefill_width();
+            return if width >= PREFILL_LANES || (width > 1 && remaining >= width) {
+                width.min(remaining)
+            } else {
+                1.min(remaining)
+            };
+        }
+        let widths: Vec<usize> = self.prompts.iter().map(|prompt| prompt.width).collect();
+        geometry::optimal_chunk_len(&widths, remaining)
+    }
+
     #[cfg(test)]
     #[cfg(feature = "cuda-tile")]
     pub(crate) const fn attention_taps(&self) -> &taps::Taps {
@@ -2227,6 +2243,7 @@ fn warm_delegated(delegated: &mut Support, weights: &ProgramWeights, geometry: P
     if !delegated.is_enabled() {
         return;
     }
+    let has_experts = !weights.expert_banks.is_empty();
     // The fused draft projection is bound outside `projections` but prompt chunks record it too.
     let fusion = weights.fusion.as_ref().map(|fusion| &fusion.projection);
     for weight in weights.projections.values().chain(fusion) {
@@ -2236,7 +2253,7 @@ fn warm_delegated(delegated: &mut Support, weights: &ProgramWeights, geometry: P
         let [rows, columns] = dense.shape();
         for width in geometry.widths() {
             // A shape that fails to warm is planned again, and its error surfaces, at capture.
-            if let Err(error) = delegated.warm(width, dense, rows, columns) {
+            if let Err(error) = delegated.warm_for(width, dense, rows, columns, has_experts) {
                 tracing::debug!(target: "infer::tuning", %error, width, "cuBLASLt warmup skipped");
             }
         }
@@ -2351,5 +2368,4 @@ const fn retained_prompt_lanes(prompts: &[batch::BatchGraph]) -> usize {
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda-tile")]
 mod tests;

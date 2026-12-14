@@ -181,6 +181,9 @@ fn resolve(
         tracing::debug!(target:"infer::tuning",?shape,?choice,profile=PROFILE,source="default","F32 KV MMA selected");
         choice
     };
+    if Variant::candidates(architecture).len() <= 1 {
+        return Ok(untuned());
+    }
     if !autotune || !session.permits_attention_search() {
         return Ok(untuned());
     }
