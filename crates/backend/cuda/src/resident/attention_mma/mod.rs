@@ -25,7 +25,7 @@ const CTA_TILE_Q: u32 = 64;
 const PREFILL_WARPS_Q: u32 = 4;
 const WARP_THREADS: u32 = 32;
 /// Version of the `FlashInfer` host launch contract.
-const HOST_CONTRACT: &str = "flashinfer-prefill-launch-v1";
+const HOST_CONTRACT: &str = "flashinfer-prefill-launch-v2";
 /// Version of the F32-cache bridge contract.
 const F32_HOST_CONTRACT: &str = "flashinfer-prefill-f32-launch-v1";
 
@@ -34,6 +34,14 @@ const F32_HOST_CONTRACT: &str = "flashinfer-prefill-f32-launch-v1";
 pub enum Arithmetic {
     Bf16,
     F16,
+}
+
+#[derive(Clone)]
+struct PagedBf16Kernels {
+    prepare_q: Arc<Function>,
+    prefill_d64: Arc<Function>,
+    prefill_d128: Arc<Function>,
+    prefill_d256: Arc<Function>,
 }
 
 pub struct Support {
@@ -45,6 +53,7 @@ pub struct Support {
     prefill_d64: Arc<Function>,
     prefill_d128: Arc<Function>,
     prefill_d256: Arc<Function>,
+    paged_bf16: Option<PagedBf16Kernels>,
     scratch: workspace::Scratch,
     stream: usize,
     grid: u32,
@@ -112,6 +121,15 @@ impl Support {
                     .map_err(device_error)?,
             ))
         };
+        let paged_bf16 = match arithmetic {
+            Arithmetic::Bf16 => Some(PagedBf16Kernels {
+                prepare_q: Arc::new(module.function("prepare_fi_q_bf16").map_err(device_error)?),
+                prefill_d64: load_prefill("fi_prefill_paged_bf16_d64", catalog::SMEM_D64_BYTES)?,
+                prefill_d128: load_prefill("fi_prefill_paged_bf16_d128", catalog::SMEM_D128_BYTES)?,
+                prefill_d256: load_prefill("fi_prefill_paged_bf16_d256", catalog::SMEM_D256_BYTES)?,
+            }),
+            Arithmetic::F16 => None,
+        };
         let sms = device.profile()?.multiprocessors;
         Ok(Self {
             arithmetic,
@@ -122,6 +140,7 @@ impl Support {
             prefill_d64: load_prefill(d64_name, catalog::SMEM_D64_BYTES)?,
             prefill_d128: load_prefill(d128_name, catalog::SMEM_D128_BYTES)?,
             prefill_d256: load_prefill(d256_name, catalog::SMEM_D256_BYTES)?,
+            paged_bf16,
             scratch: workspace::Scratch::new(
                 device, capacity, lanes, q_width, kv_width, arithmetic,
             )?,
@@ -268,34 +287,97 @@ impl Support {
         )
     }
 
-    /// Record gather, `FlashInfer` FA2 prefill, and F32 readout into `recording`.
-    /// # Errors
-    /// Rejects operands [`Self::accepts`] refuses or returns a capture failure.
-    pub fn record(
+    fn paged_prefill_kernel(paged: &PagedBf16Kernels, dim: usize) -> Result<(&Arc<Function>, u32)> {
+        let smem = catalog::shared_memory_bytes(dim)
+            .ok_or_else(|| capture::error("unsupported head dim"))?;
+        let kernel = match dim {
+            catalog::HEAD_DIM_64 => &paged.prefill_d64,
+            catalog::HEAD_DIM_128 => &paged.prefill_d128,
+            catalog::HEAD_DIM_256 => &paged.prefill_d256,
+            _ => return Err(capture::error("unsupported head dim")),
+        };
+        Ok((kernel, smem))
+    }
+
+    fn build_paged_bf16_pair(
         &self,
-        recording: &Recording<'_>,
-        b: DecodeBuffers<'_>,
+        paged: &PagedBf16Kernels,
+        b: &DecodeBuffers<'_>,
         shape: Geometry,
-        window: i32,
-        _variant: Variant,
-    ) -> Result<()> {
-        let (heads, kv_heads, dim, lanes, capacity) = shape;
-        if !self.accepts(&b, shape, window) {
-            return Err(rejected());
-        }
-        let rows = b.cache.rows().ok_or_else(rejected)?;
-        let pointers = self.scratch.pointers();
+        rows: usize,
+        (window_left, sm_scale): (i32, f32),
+        ([q_ptr, _, _, o_ptr, used_ptr], [k_addr, v_addr]): ([u64; catalog::OPERANDS], [u64; 2]),
+    ) -> Result<(LaunchSpec, LaunchSpec)> {
+        let (heads, kv_heads, dim, lanes, _capacity) = shape;
+        let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
+        let i32_of = |value: usize| i32::try_from(value).map_err(capture::error);
+        let q_pairs = lanes * heads * (dim / 2);
+        let prepare_grid = u32_of(q_pairs.div_ceil(THREADS as usize))?
+            .min(self.grid)
+            .max(1);
+        let prepare = LaunchSpec::grid_1d(
+            Arc::clone(&paged.prepare_q),
+            prepare_grid,
+            THREADS,
+            vec![
+                Argument::buffer(b.query),
+                Argument::buffer(b.metadata),
+                Argument::Address(q_ptr),
+                Argument::Address(used_ptr),
+                Argument::U32(u32_of(rows)?),
+                Argument::U32(u32_of(lanes)?),
+                Argument::U32(u32_of(heads)?),
+                Argument::U32(u32_of(dim)?),
+            ],
+        )
+        .pinned_to_stream(self.stream);
+        let (prefill_fn, smem_bytes) = Self::paged_prefill_kernel(paged, dim)?;
+        let group_size = u32_of(heads / kv_heads)?;
+        let prefill_grid_x = u32_of(lanes)?
+            .saturating_mul(group_size)
+            .div_ceil(CTA_TILE_Q);
+        let prefill = LaunchSpec::new(
+            Arc::clone(prefill_fn),
+            (prefill_grid_x.max(1), 1, u32_of(kv_heads)?),
+            (WARP_THREADS, PREFILL_WARPS_Q, 1),
+            vec![
+                Argument::Address(q_ptr),
+                Argument::Address(k_addr),
+                Argument::Address(v_addr),
+                Argument::buffer(b.table),
+                Argument::Address(o_ptr),
+                Argument::Address(used_ptr),
+                Argument::U32(u32_of(rows)?),
+                Argument::I32(i32_of(heads)?),
+                Argument::I32(i32_of(kv_heads)?),
+                Argument::I32(window_left),
+                Argument::F32(sm_scale),
+            ],
+        )
+        .pinned_to_stream(self.stream)
+        .with_shared_mem(smem_bytes);
+        Ok((prepare, prefill))
+    }
+
+    fn record_legacy_contiguous(
+        &self,
+        b: &DecodeBuffers<'_>,
+        shape: Geometry,
+        rows: usize,
+        window_left: i32,
+        sm_scale: f32,
+        pointers: [u64; catalog::OPERANDS],
+    ) -> Result<(LaunchSpec, LaunchSpec)> {
+        let (heads, kv_heads, dim, lanes, _capacity) = shape;
         let [q_ptr, k_ptr, v_ptr, o_ptr, used_ptr] = pointers;
         let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
         let i32_of = |value: usize| i32::try_from(value).map_err(capture::error);
-        let prepare = self.build_prepare_launch(&b, shape, rows, pointers)?;
+        let prepare = self.build_prepare_launch(b, shape, rows, pointers)?;
         let (prefill_fn, smem_bytes) = self.prefill_kernel(dim)?;
         let group_size = u32_of(heads / kv_heads)?;
         let prefill_grid_x = u32_of(lanes)?
             .saturating_mul(group_size)
             .div_ceil(CTA_TILE_Q);
-        let window_left = if window > 0 { window - 1 } else { -1 };
-        let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(capture::error)?).sqrt();
         let prefill = LaunchSpec::new(
             Arc::clone(prefill_fn),
             (prefill_grid_x.max(1), 1, u32_of(kv_heads)?),
@@ -314,6 +396,45 @@ impl Support {
         )
         .pinned_to_stream(self.stream)
         .with_shared_mem(smem_bytes);
+        Ok((prepare, prefill))
+    }
+
+    /// Record gather, `FlashInfer` FA2 prefill, and F32 readout into `recording`.
+    /// # Errors
+    /// Rejects operands [`Self::accepts`] refuses or returns a capture failure.
+    pub fn record(
+        &self,
+        recording: &Recording<'_>,
+        b: DecodeBuffers<'_>,
+        shape: Geometry,
+        window: i32,
+        _variant: Variant,
+    ) -> Result<()> {
+        let (heads, kv_heads, dim, lanes, capacity) = shape;
+        if !self.accepts(&b, shape, window) {
+            return Err(rejected());
+        }
+        let rows = b.cache.rows().ok_or_else(rejected)?;
+        let pointers = self.scratch.pointers();
+        let [_, _, _, o_ptr, _] = pointers;
+        let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
+        let window_left = if window > 0 { window - 1 } else { -1 };
+        let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(capture::error)?).sqrt();
+        let (prepare, prefill) = match (
+            &self.paged_bf16,
+            b.cache.buffers,
+            rows.checked_mul(dim).and_then(|v| u32::try_from(v).ok()),
+        ) {
+            (Some(paged), KvBuffers::Bf16 { .. }, Some(_)) => self.build_paged_bf16_pair(
+                paged,
+                &b,
+                shape,
+                rows,
+                (window_left, sm_scale),
+                (pointers, b.cache.buffers.addresses()),
+            )?,
+            _ => self.record_legacy_contiguous(&b, shape, rows, window_left, sm_scale, pointers)?,
+        };
         let finish = LaunchSpec::grid_1d(
             Arc::clone(&self.finish),
             u32_of((lanes * heads * dim).div_ceil(THREADS as usize))?,

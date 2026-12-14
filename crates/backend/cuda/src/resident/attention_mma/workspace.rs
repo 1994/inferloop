@@ -7,8 +7,8 @@ use infer_core::Result;
 use infer_cuda_kernels::contract::Owner;
 use infer_ir::{DataflowGraph, TensorOp};
 
-/// The query and key lengths the bridge writes for the `FlashInfer` prefill kernel.
-const USED_WORDS: usize = 2;
+/// The query, key/value, and paged-KV descriptor words written for the `FlashInfer` prefill kernel.
+const USED_WORDS: usize = 8;
 
 pub struct Workspace {
     pub support: Support,

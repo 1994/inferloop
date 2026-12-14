@@ -149,6 +149,48 @@ struct GpuPrefillParams {
     __device__ __forceinline__ uint32_t get_kv_len(uint32_t) const { return kv_len; }
 };
 
+template <typename DType>
+struct GpuPagedPrefillParams {
+    using DTypeQ = DType;
+    using DTypeKV = DType;
+    using DTypeO = DType;
+    using IdType = int32_t;
+
+    IdType* request_indices;
+    IdType* qo_tile_indices;
+    IdType* kv_tile_indices;
+    IdType* q_indptr;
+    IdType* o_indptr;
+    DTypeQ* q;
+    DTypeO* o;
+    float* lse;
+    bool* block_valid_mask;
+    uint8_t* maybe_custom_mask;
+    float* maybe_alibi_slopes;
+    flashinfer::paged_kv_t<DTypeKV, IdType> paged_kv;
+    bool partition_kv;
+    uint32_t* kv_chunk_size_ptr;
+    flashinfer::uint_fastdiv group_size;
+    uint32_t qo_len;
+    uint32_t kv_len;
+    uint32_t q_stride_n;
+    uint32_t q_stride_h;
+    uint32_t k_sf_stride_page;
+    uint32_t k_sf_stride_n;
+    uint32_t k_sf_stride_h;
+    uint32_t v_sf_stride_page;
+    uint32_t v_sf_stride_n;
+    uint32_t v_sf_stride_h;
+    int32_t window_left;
+    float logits_soft_cap;
+    float sm_scale;
+    float rope_rcp_scale;
+    float rope_rcp_theta;
+
+    __device__ __forceinline__ uint32_t get_qo_len(uint32_t) const { return qo_len; }
+    __device__ __forceinline__ uint32_t get_kv_len(uint32_t) const { return kv_len; }
+};
+
 // Shared-memory sizes matching `PrefillTraits::SharedStorage` (verified by static_assert below).
 constexpr uint32_t SMEM_D64_BYTES = 16384;
 constexpr uint32_t SMEM_D128_BYTES = 32768;
@@ -234,6 +276,92 @@ __device__ __forceinline__ void launch_prefill_impl(
     extern __shared__ __align__(16) uint8_t smem[];
     flashinfer::SinglePrefillWithKVCacheDevice<Traits>(
         params, *reinterpret_cast<typename Traits::SharedStorage*>(smem));
+}
+
+template <typename Traits>
+__device__ __forceinline__ void launch_prefill_paged_impl(
+    const typename Traits::DTypeQ* q,
+    const typename Traits::DTypeKV* k_cache,
+    const typename Traits::DTypeKV* v_cache,
+    const int* table,
+    typename Traits::DTypeO* o,
+    const int* used,
+    unsigned capacity,
+    int num_qo_heads,
+    int num_kv_heads,
+    int window_left,
+    float sm_scale) {
+    const int qo_len = used[0];
+    const int kv_len = used[1];
+    if (qo_len <= 0 || kv_len < qo_len) {
+        return;
+    }
+    const uint32_t group_size = uint32_t(num_qo_heads / num_kv_heads);
+    if (blockIdx.x * Traits::CTA_TILE_Q >= uint32_t(qo_len) * group_size) {
+        return;
+    }
+    constexpr uint32_t HEAD_DIM = Traits::HEAD_DIM_QK;
+    using DType = typename Traits::DTypeQ;
+    flashinfer::paged_kv_t<DType, int32_t> paged_kv;
+    paged_kv.page_size = flashinfer::uint_fastdiv(KV_BLOCK_TOKENS);
+    paged_kv.num_heads = uint32_t(num_kv_heads);
+    paged_kv.head_dim = HEAD_DIM;
+    paged_kv.batch_size = 1u;
+    paged_kv.stride_page = KV_BLOCK_TOKENS * HEAD_DIM;
+    paged_kv.stride_n = HEAD_DIM;
+    paged_kv.stride_h = capacity * HEAD_DIM;
+    paged_kv.v_stride_page = paged_kv.stride_page;
+    paged_kv.v_stride_n = paged_kv.stride_n;
+    paged_kv.v_stride_h = paged_kv.stride_h;
+    paged_kv.k_data = const_cast<DType*>(k_cache);
+    paged_kv.v_data = const_cast<DType*>(v_cache);
+    paged_kv.indices = const_cast<int32_t*>(table);
+    paged_kv.indptr = const_cast<int32_t*>(&used[4]);
+    paged_kv.last_page_len = const_cast<int32_t*>(&used[6]);
+    paged_kv.rope_pos_offset = nullptr;
+
+    int32_t qo_tile_idx = int32_t(blockIdx.x);
+    int32_t* zero_ptr = const_cast<int32_t*>(&used[2]);
+    GpuPagedPrefillParams<DType> params{
+        zero_ptr,
+        &qo_tile_idx,
+        zero_ptr,
+        zero_ptr,
+        zero_ptr,
+        const_cast<DType*>(q),
+        o,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        paged_kv,
+        false,
+        const_cast<uint32_t*>(reinterpret_cast<const uint32_t*>(&used[7])),
+        flashinfer::uint_fastdiv(group_size),
+        uint32_t(qo_len),
+        uint32_t(kv_len),
+        uint32_t(num_qo_heads) * HEAD_DIM,
+        HEAD_DIM,
+        0u,
+        0u,
+        0u,
+        0u,
+        0u,
+        0u,
+        window_left >= 0 ? window_left : kv_len,
+        0.0f,
+        sm_scale,
+        1.0f,
+        1.0f,
+    };
+    extern __shared__ __align__(16) uint8_t smem[];
+    flashinfer::BatchPrefillWithPagedKVCacheDevice<Traits, /*SAME_KV_STRIDES=*/true>(
+        params,
+        *reinterpret_cast<typename Traits::SharedStorage*>(smem),
+        threadIdx,
+        /*bx=*/0u,
+        blockIdx.z,
+        gridDim.z);
 }
 
 }  // namespace
@@ -416,6 +544,38 @@ __global__ void prepare_fi_bf16_bf16(
     }
 }
 
+__global__ void prepare_fi_q_bf16(
+    const float* __restrict__ q,
+    const int* __restrict__ metadata,
+    unsigned* __restrict__ qo,
+    int* __restrict__ used,
+    unsigned capacity,
+    unsigned lanes,
+    unsigned heads,
+    unsigned dim) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    const int count = max(0, min(int(lanes), metadata[1]));
+    const int end = count > 0 ? max(0, min(int(capacity), metadata[0] + metadata[2] + count)) : 0;
+    if (index == 0) {
+        const int num_pages = end > 0 ? (end + KV_BLOCK_TOKENS - 1) / KV_BLOCK_TOKENS : 0;
+        const int last_page_len = end > 0 ? ((end - 1) % KV_BLOCK_TOKENS) + 1 : 0;
+        used[0] = count;
+        used[1] = end;
+        used[2] = 0;
+        used[3] = count;
+        used[4] = 0;
+        used[5] = num_pages;
+        used[6] = last_page_len;
+        used[7] = end;
+    }
+    const size_t half_dim = dim / 2u;
+    const size_t q_pairs = size_t(lanes) * heads * half_dim;
+    for (size_t pair = index; pair < q_pairs; pair += stride) {
+        qo[pair] = pack_bf16x2(q[pair * 2u], q[pair * 2u + 1u]);
+    }
+}
+
 __global__ void finish_fi_bf16(
     const unsigned short* __restrict__ input,
     float* __restrict__ output,
@@ -535,6 +695,54 @@ __global__ __launch_bounds__(128) void fi_prefill_f16_d256(
     float sm_scale) {
     launch_prefill_impl<PrefillTraits<half, 256, 2>>(
         q, k, v, o, used, num_qo_heads, num_kv_heads, window_left, sm_scale);
+}
+
+__global__ __launch_bounds__(128) void fi_prefill_paged_bf16_d64(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_cache,
+    const __nv_bfloat16* v_cache,
+    const int* table,
+    __nv_bfloat16* o,
+    const int* used,
+    unsigned capacity,
+    int num_qo_heads,
+    int num_kv_heads,
+    int window_left,
+    float sm_scale) {
+    launch_prefill_paged_impl<PrefillTraits<__nv_bfloat16, 64, 2>>(
+        q, k_cache, v_cache, table, o, used, capacity, num_qo_heads, num_kv_heads, window_left, sm_scale);
+}
+
+__global__ __launch_bounds__(128) void fi_prefill_paged_bf16_d128(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_cache,
+    const __nv_bfloat16* v_cache,
+    const int* table,
+    __nv_bfloat16* o,
+    const int* used,
+    unsigned capacity,
+    int num_qo_heads,
+    int num_kv_heads,
+    int window_left,
+    float sm_scale) {
+    launch_prefill_paged_impl<PrefillTraits<__nv_bfloat16, 128, 2>>(
+        q, k_cache, v_cache, table, o, used, capacity, num_qo_heads, num_kv_heads, window_left, sm_scale);
+}
+
+__global__ __launch_bounds__(128) void fi_prefill_paged_bf16_d256(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_cache,
+    const __nv_bfloat16* v_cache,
+    const int* table,
+    __nv_bfloat16* o,
+    const int* used,
+    unsigned capacity,
+    int num_qo_heads,
+    int num_kv_heads,
+    int window_left,
+    float sm_scale) {
+    launch_prefill_paged_impl<PrefillTraits<__nv_bfloat16, 256, 2>>(
+        q, k_cache, v_cache, table, o, used, capacity, num_qo_heads, num_kv_heads, window_left, sm_scale);
 }
 
 }  // extern "C"
