@@ -2,7 +2,7 @@
 use super::core_module::{core_entries, idx, record_3d, u32_of};
 use super::runtime::Argument;
 use crate::contract::kernels::{
-    FusionNormBuffers, Norm, NormBuffers, NormFp4Buffers, NormMaximumBuffers,
+    FusionNormBuffers, Norm, NormBuffers, NormFp4Buffers, NormFp8BlockBuffers, NormMaximumBuffers,
 };
 use crate::contract::plan::{FusionNormPlan, FusionShape, NormPlan, QuantNormPlan};
 use crate::contract::recording::Recording;
@@ -10,6 +10,8 @@ use infer_core::{Error, Result};
 
 /// Elements per NVFP4 block scale.
 const FP4_GROUP: usize = 16;
+/// Elements per block-scaled FP8 group.
+const FP8_BLOCK_DIM: usize = 128;
 /// Two vectors normalized per token for Qwen/Gemma fusion norm.
 const FUSION_ROWS_PER_LANE: usize = 2;
 /// Reduction CTA width for single-warp small normalizations.
@@ -228,6 +230,70 @@ impl Norm for FatbinNorm {
                 Argument::F32(plan.epsilon),
                 Argument::F32(plan.offset),
                 Argument::F32(input_global),
+            ],
+        )
+    }
+
+    fn fp8_block(
+        &self,
+        recording: &Recording<'_>,
+        plan: &QuantNormPlan,
+        (transposed, write_dense): (bool, bool),
+        buffers: NormFp8BlockBuffers<'_>,
+    ) -> Result<()> {
+        let (rows, dimension) = (plan.rows, plan.dimension);
+        if rows == 0 || dimension == 0 || !dimension.is_multiple_of(FP8_BLOCK_DIM) {
+            return Err(Error::invalid(
+                "norm fp8_block dimension must be positive multiple of 128",
+            ));
+        }
+        let elements = rows * dimension;
+        let scale_cols = dimension / FP8_BLOCK_DIM;
+        let _ = buffers.out.require("norm output", elements)?;
+        let _ = buffers.codes.require("norm fp8 codes", elements)?;
+        let _ = buffers
+            .scales
+            .require("norm fp8 scales", rows * scale_cols)?;
+        let _ = buffers.x.require("norm input", elements)?;
+        let _ = buffers.weight.require("norm weight", dimension)?;
+
+        for buffer in [buffers.out, buffers.x, buffers.weight] {
+            recording.retain(buffer);
+        }
+        recording.retain(buffers.codes);
+        recording.retain(buffers.scales);
+        let (residual_arg, residual_out_arg) = if let Some((rhs, res_out)) = buffers.residual {
+            let _ = rhs.require("norm residual input", elements)?;
+            let _ = res_out.require("norm residual output", elements)?;
+            recording.retain(rhs);
+            recording.retain(res_out);
+            (Argument::buffer(rhs), Argument::buffer(res_out))
+        } else {
+            (Argument::Address(0), Argument::Address(0))
+        };
+
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_norm_fp8_block")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(rows)?, 1, 1),
+            NORM_THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.out),
+                Argument::buffer(buffers.codes),
+                Argument::buffer(buffers.scales),
+                Argument::buffer(buffers.x),
+                residual_arg,
+                residual_out_arg,
+                Argument::buffer(buffers.weight),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(dimension)?),
+                Argument::F32(plan.epsilon),
+                Argument::F32(plan.offset),
+                Argument::I32(i32::from(transposed)),
+                Argument::I32(i32::from(write_dense)),
             ],
         )
     }

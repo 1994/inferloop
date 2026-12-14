@@ -711,6 +711,23 @@ pub struct NormFp4Buffers<'a> {
     pub weight: Buffer<'a, f32>,
 }
 
+/// Operands of a normalization (optionally fused with residual add) that quantizes to block-128 FP8.
+#[derive(Clone, Copy, Debug)]
+pub struct NormFp8BlockBuffers<'a> {
+    /// `[rows, dimension]` optional normalized F32 output when downstream consumers still read it.
+    pub out: Buffer<'a, f32>,
+    /// `[rows, dimension]` quantized E4M3 codes.
+    pub codes: Buffer<'a, Fp8>,
+    /// `[rows, dimension / 128]` (or transposed `[dimension / 128, rows]`) block scales.
+    pub scales: Buffer<'a, f32>,
+    /// `[rows, dimension]` primary input (left operand of residual add when fused).
+    pub x: Buffer<'a, f32>,
+    /// `[dimension]` normalization weight.
+    pub weight: Buffer<'a, f32>,
+    /// Optional `(residual_rhs, residual_out)` pair when folding a residual add before normalization.
+    pub residual: Option<(Buffer<'a, f32>, Buffer<'a, f32>)>,
+}
+
 /// Normalization kernels. Every method records and never waits.
 pub trait Norm: Send + Sync {
     /// # Errors
@@ -761,6 +778,22 @@ pub trait Norm: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, input_global, buffers);
         Err(unsupported("Norm::fp4"))
+    }
+
+    /// Normalize `x` (optionally updating `residual_out = x + residual` first) and quantize
+    /// to 128-element block FP8 codes and scales (`transposed` selects `[blocks, rows]` scales).
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, `dimension` is not a multiple of 128, or the
+    /// launch is rejected.
+    fn fp8_block(
+        &self,
+        recording: &Recording<'_>,
+        plan: &QuantNormPlan,
+        (transposed, write_dense): (bool, bool),
+        buffers: NormFp8BlockBuffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, transposed, write_dense, buffers);
+        Err(unsupported("Norm::fp8_block"))
     }
 }
 

@@ -5,6 +5,7 @@ use super::fp8_quant_reduction::parallel_columns;
 use super::norm_fp4::eligible_columns as fp4_columns;
 use super::program::ActivationQuantization;
 use super::projection_lowering::Format;
+use crate::constants::FP8_BLOCK_COLUMNS;
 use infer_cuda_kernels::contract::NormLayout;
 
 /// Rows per block of the row-tiled norm kernel, fixed in the kernel.
@@ -55,6 +56,9 @@ pub(super) enum Fusion {
     Fp4(f32),
     /// Write the dense output and its row maxima for the token-FP8 quantizer.
     Maximum,
+    /// Write block-128 FP8 codes and scales (and optionally dense output), optionally absorbing a
+    /// preceding residual add.
+    Fp8Block,
 }
 
 /// The fusion of `norm` into `consumer`, if any.
@@ -76,6 +80,15 @@ pub(super) fn fusion(norm: Norm, consumer: Consumer) -> Option<Fusion> {
         }
         (Format::Fp8, _) if consumer.fp8_input && parallel_columns(norm.dimension) => {
             Some(Fusion::Maximum)
+        }
+        (Format::Fp8Block, Some(ActivationQuantization::Fp8Token))
+            if norm.dimension > 0
+                && norm.dimension.is_multiple_of(FP8_BLOCK_COLUMNS)
+                && norm.epsilon.is_finite()
+                && norm.epsilon > 0.0
+                && norm.offset.is_finite() =>
+        {
+            Some(Fusion::Fp8Block)
         }
         _ => None,
     }

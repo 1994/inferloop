@@ -1,8 +1,8 @@
 use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16, f4e2m1fnx2, f8e4m3fn};
 use crate::contract::kernels::{
-    FusionNormBuffers, GreedyPartials, NormBuffers, NormFp4Buffers, NormMaximumBuffers,
-    ProductBuffers, RopeBuffers, WeightRef,
+    FusionNormBuffers, GreedyPartials, Norm, NormBuffers, NormFp4Buffers, NormFp8BlockBuffers,
+    NormMaximumBuffers, ProductBuffers, RopeBuffers, WeightRef,
 };
 use crate::contract::plan::{
     DownPlan, FusionNormPlan, FusionShape, GreedyPlan, NormLayout, NormPlan, QuantNormPlan,
@@ -425,6 +425,204 @@ fn fatbin_norm_variants_and_fp4_quantization() {
             }
         }
     }
+}
+
+fn verify_fp8_block_norm(
+    norm_inputs: &[f32],
+    w_host: &[f32],
+    got_codes: &[f8e4m3fn],
+    got_scales: &[f32],
+    (rows, dim, block, epsilon, offset): (usize, usize, usize, f32, f32),
+) {
+    let blocks = dim / block;
+    for row in 0..rows {
+        let row_ref = rms_norm_ref(
+            &norm_inputs[row * dim..(row + 1) * dim],
+            w_host,
+            epsilon,
+            offset,
+        );
+        for blk in 0..blocks {
+            let b_slice = &row_ref[blk * block..(blk + 1) * block];
+            let amax = b_slice.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let want_scale = (amax / 448.0f32).max(1.0e-12f32);
+            let got_s = got_scales[row * blocks + blk];
+            assert!(
+                (got_s - want_scale).abs() <= PARITY_TOL,
+                "scale mismatch ({row},{blk}): got {got_s} vs {want_scale}"
+            );
+            for (c, &expected) in b_slice.iter().enumerate() {
+                let code = got_codes[row * dim + blk * block + c].to_bits();
+                let deq = fp8_e4m3_to_f32(code) * got_s;
+                let tol = (expected.abs() * 0.08).max(got_s * 0.55);
+                assert!(
+                    (deq - expected).abs() <= tol,
+                    "deq mismatch ({row},{blk},{c}): {deq} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
+fn verify_standalone_norm_fp8_block(
+    device: &Device,
+    norm: &dyn Norm,
+    qplan: &QuantNormPlan,
+    (x_host, w_host): (&[f32], &[f32]),
+    (rows, dim, block): (usize, usize, usize),
+) {
+    let blocks = dim / block;
+    let d_x = device.upload(x_host.to_vec()).expect("x");
+    let d_w = device.upload(w_host.to_vec()).expect("w");
+    let d_out = device.zeros::<f32>(rows * dim).expect("out");
+    let d_codes_rm = device.zeros::<f8e4m3fn>(rows * dim).expect("codes_rm");
+    let d_scales_rm = device.zeros::<f32>(rows * blocks).expect("scales_rm");
+    let d_codes_t = device.zeros::<f8e4m3fn>(rows * dim).expect("codes_t");
+    let d_scales_t = device.zeros::<f32>(blocks * rows).expect("scales_t");
+    run_graph(device, |rec| {
+        norm.fp8_block(
+            rec,
+            qplan,
+            (false, true),
+            NormFp8BlockBuffers {
+                out: d_out.buffer(),
+                codes: d_codes_rm.operand(),
+                scales: d_scales_rm.buffer(),
+                x: d_x.buffer(),
+                weight: d_w.buffer(),
+                residual: None,
+            },
+        )?;
+        norm.fp8_block(
+            rec,
+            qplan,
+            (true, true),
+            NormFp8BlockBuffers {
+                out: d_out.buffer(),
+                codes: d_codes_t.operand(),
+                scales: d_scales_t.buffer(),
+                x: d_x.buffer(),
+                weight: d_w.buffer(),
+                residual: None,
+            },
+        )
+    })
+    .expect("norm fp8_block standalone");
+
+    let got_out = device.read(&d_out).expect("out");
+    let got_codes_rm = device.read(&d_codes_rm).expect("codes_rm");
+    let got_scales_rm = device.read(&d_scales_rm).expect("scales_rm");
+    let got_scales_t = device.read(&d_scales_t).expect("scales_t");
+    assert_eq!(got_codes_rm, device.read(&d_codes_t).expect("codes_t"));
+    for row in 0..rows {
+        let row_ref = rms_norm_ref(
+            &x_host[row * dim..(row + 1) * dim],
+            w_host,
+            qplan.epsilon,
+            qplan.offset,
+        );
+        assert_close(
+            &got_out[row * dim..(row + 1) * dim],
+            &row_ref,
+            PARITY_TOL,
+            "fp8_block_norm_out",
+        );
+        for blk in 0..blocks {
+            assert_eq!(
+                got_scales_t[blk * rows + row].to_bits(),
+                got_scales_rm[row * blocks + blk].to_bits()
+            );
+        }
+    }
+    verify_fp8_block_norm(
+        x_host,
+        w_host,
+        &got_codes_rm,
+        &got_scales_rm,
+        (rows, dim, block, qplan.epsilon, qplan.offset),
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_core_norm_fp8_block_parity() {
+    const ROWS: usize = 3;
+    const DIM: usize = 2048;
+    const BLOCK: usize = 128;
+    const BLOCKS: usize = DIM / BLOCK;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let norm = &*kernels(0).norm;
+
+    let x_host: Vec<f32> = (0..ROWS * DIM)
+        .map(|i| (idx_f32(i) * 0.17).sin() * 2.5)
+        .collect();
+    let res_host: Vec<f32> = (0..ROWS * DIM)
+        .map(|i| (idx_f32(i) * 0.11).cos() * 1.25)
+        .collect();
+    let w_host: Vec<f32> = (0..DIM)
+        .map(|i| idx_f32(i % 64).mul_add(0.02, 0.5))
+        .collect();
+    let qplan = QuantNormPlan {
+        rows: ROWS,
+        dimension: DIM,
+        epsilon: EPSILON,
+        offset: 0.25,
+    };
+
+    verify_standalone_norm_fp8_block(
+        &device,
+        norm,
+        &qplan,
+        (&x_host, &w_host),
+        (ROWS, DIM, BLOCK),
+    );
+
+    let d_w = device.upload(w_host.clone()).expect("w");
+    let d_x_inplace = device.upload(x_host.clone()).expect("x_inplace");
+    let d_res = device.upload(res_host.clone()).expect("res");
+    let d_sentinel = device.upload(vec![-99.0f32; ROWS * DIM]).expect("sentinel");
+    let d_codes_fused = device.zeros::<f8e4m3fn>(ROWS * DIM).expect("codes_fused");
+    let d_scales_fused = device.zeros::<f32>(ROWS * BLOCKS).expect("scales_fused");
+    run_graph(&device, |rec| {
+        norm.fp8_block(
+            rec,
+            &qplan,
+            (false, false),
+            NormFp8BlockBuffers {
+                out: d_sentinel.buffer(),
+                codes: d_codes_fused.operand(),
+                scales: d_scales_fused.buffer(),
+                x: d_x_inplace.buffer(),
+                weight: d_w.buffer(),
+                residual: Some((d_res.buffer(), d_x_inplace.buffer())),
+            },
+        )
+    })
+    .expect("norm fp8_block add inplace");
+
+    let sum_ref: Vec<f32> = x_host
+        .iter()
+        .zip(res_host.iter())
+        .map(|(a, b)| a + b)
+        .collect();
+    assert_close(
+        &device.read(&d_x_inplace).expect("res_out"),
+        &sum_ref,
+        PARITY_TOL,
+        "fp8_block_res_out",
+    );
+    assert_eq!(
+        device.read(&d_sentinel).expect("sentinel"),
+        vec![-99.0f32; ROWS * DIM]
+    );
+    verify_fp8_block_norm(
+        &sum_ref,
+        &w_host,
+        &device.read(&d_codes_fused).expect("codes_fused"),
+        &device.read(&d_scales_fused).expect("scales_fused"),
+        (ROWS, DIM, BLOCK, EPSILON, qplan.offset),
+    );
 }
 
 fn verify_quant_mlp_down(

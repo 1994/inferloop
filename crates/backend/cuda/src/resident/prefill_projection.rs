@@ -109,6 +109,7 @@ pub(super) struct MlpPlan {
     fused: BTreeMap<usize, FusedMlp>,
     fused_downs: BTreeSet<usize>,
     absorbed: BTreeSet<usize>,
+    results: [Option<infer_core::TensorId>; 2],
 }
 
 impl MlpPlan {
@@ -179,6 +180,7 @@ impl MlpPlan {
             fused,
             fused_downs,
             absorbed,
+            results: [graph.hidden, graph.logits],
         }
     }
 

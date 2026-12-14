@@ -10,7 +10,8 @@ use crate::constants::{FP8_BLOCK_COLUMNS, FP8_MMA_MIN_ROWS};
 use crate::resident::norm_fp4;
 use infer_cuda_kernels::contract::{
     Buffer, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8, Fp8QuantKind, Fp8QuantPlan, GemmLoop,
-    GemmPlan, Kernels, NormFp4Buffers, NormMaximumBuffers, QuantNormPlan, Recording, WeightRef,
+    GemmPlan, Kernels, NormFp4Buffers, NormFp8BlockBuffers, NormMaximumBuffers, QuantNormPlan,
+    Recording, WeightRef,
 };
 
 use crate::device::vendor_fp8::{BlockGemm, Gemm};
@@ -55,10 +56,41 @@ type StrategyKey = (ResidentGemmWeightKey, usize, usize, usize);
 /// Quantized activation and its per-token scales.
 type Fp8Buffers = (Allocation<f8e4m3fn>, Allocation<f32>);
 
+#[derive(Clone, Copy)]
+struct NormFp8BlockPending {
+    next: usize,
+    pointer: u64,
+    rows: usize,
+    columns: usize,
+    codes: u64,
+    scales: u64,
+    scales_transposed: bool,
+}
+
+impl NormFp8BlockPending {
+    const fn matches(
+        self,
+        pointer: Option<u64>,
+        rows: usize,
+        columns: usize,
+        codes: u64,
+        scales: u64,
+        scales_transposed: bool,
+    ) -> bool {
+        matches!(pointer, Some(ptr) if ptr == self.pointer)
+            && rows == self.rows
+            && columns == self.columns
+            && codes == self.codes
+            && scales == self.scales
+            && scales_transposed == self.scales_transposed
+    }
+}
+
 pub struct Workspace {
     quant_reuse: CaptureQuantReuse,
     norm_maximum: Option<norm_maximum::Pending>,
     norm_fp4: Option<norm_fp4::Pending>,
+    norm_fp8_block: Option<NormFp8BlockPending>,
     strategies: BTreeMap<StrategyKey, GemmConfig>,
     swiglu_strategies: BTreeMap<SwigluBinding, GemmConfig>,
     pool_dense_strategies: BTreeMap<PoolDenseBinding, PoolDenseChoice>,
@@ -83,6 +115,7 @@ impl Workspace {
     pub(crate) const fn begin_quant_capture(&mut self) {
         self.norm_maximum = None;
         self.norm_fp4 = None;
+        self.norm_fp8_block = None;
         self.quant_reuse.begin();
     }
     pub(crate) fn enter_quant_node(&mut self, index: usize, role: Option<QuantPairRole>) {
@@ -95,16 +128,24 @@ impl Workspace {
         if self.norm_fp4.is_some_and(|pending| pending.next != index) {
             self.norm_fp4 = None;
         }
+        if self
+            .norm_fp8_block
+            .is_some_and(|pending| pending.next != index)
+        {
+            self.norm_fp8_block = None;
+        }
         self.quant_reuse.enter(index, role);
     }
     pub(crate) const fn end_quant_capture(&mut self) {
         self.norm_maximum = None;
         self.norm_fp4 = None;
+        self.norm_fp8_block = None;
         self.quant_reuse.end();
     }
     pub(crate) const fn clear_quant_reuse(&mut self) {
         self.norm_maximum = None;
         self.norm_fp4 = None;
+        self.norm_fp8_block = None;
         self.quant_reuse.clear();
     }
     #[cfg(test)]
@@ -266,6 +307,7 @@ impl Workspace {
             quant_reuse: CaptureQuantReuse::default(),
             norm_maximum: None,
             norm_fp4: None,
+            norm_fp8_block: None,
             strategies: BTreeMap::new(),
             swiglu_strategies: BTreeMap::new(),
             pool_dense_strategies: BTreeMap::new(),
@@ -559,6 +601,91 @@ impl Workspace {
         self.fp8.contains_key(&(rows, columns, 1))
     }
 
+    /// Whether block-128 FP8 quantizer buffers exist for `rows × columns`.
+    pub(crate) fn norm_fp8_block_ready(&self, rows: usize, columns: usize) -> bool {
+        columns.is_multiple_of(FP8_BLOCK_COLUMNS)
+            && self
+                .fp8
+                .contains_key(&(rows, columns, columns / FP8_BLOCK_COLUMNS))
+    }
+
+    /// Whether `weight` / `output` dispatches through cuBLASLt transposed block scales.
+    pub(crate) fn uses_vendor_fp8_block(
+        &self,
+        weight: &ProjectionWeight,
+        output: RowMajor<'_, f32>,
+        columns: usize,
+    ) -> bool {
+        let rows = output.rows;
+        let scale_columns = fp8_scale_columns(weight, columns);
+        let Some((q, qs)) = self.fp8.get(&(rows, columns, scale_columns)) else {
+            return false;
+        };
+        build_block_gemm(weight, (q.operand(), qs.operand()), output, columns)
+            .is_some_and(|gemm| self.vendor_fp8.can_record_block(gemm))
+    }
+
+    /// Quantize normalized activations (and optional preceding residual add) straight into
+    /// block-128 FP8 buffers for node `next` and any consecutive `QuantPairPlan` siblings.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fused residual-add + norm + block-FP8 launch binds norm geometry, residual pair, and quant state"
+    )]
+    pub(crate) fn record_norm_fp8_block(
+        &mut self,
+        (kernels, scope): (&Kernels, &Recording<'_>),
+        next: usize,
+        input: Buffer<'_, f32>,
+        residual: Option<(Buffer<'_, f32>, Buffer<'_, f32>)>,
+        weight: Buffer<'_, f32>,
+        output: RowMajor<'_, f32>,
+        (epsilon, offset, transposed, write_dense): (f32, f32, bool, bool),
+    ) -> Result<()> {
+        let rows = output.rows;
+        let columns = output.columns;
+        let scale_columns = columns / FP8_BLOCK_COLUMNS;
+        // Overwriting shared FP8 buffers invalidates any prior reuse/pending permit.
+        self.clear_quant_reuse();
+        let (codes, scales) = self
+            .fp8
+            .get(&(rows, columns, scale_columns))
+            .ok_or_else(|| capture_error("fused norm FP8 block buffers"))?;
+        let (q, qs) = (codes.operand(), buffer(scales)?);
+        let pointer = output.buffer.address();
+        let (codes_ptr, scales_ptr) = (q.address(), qs.address());
+        kernels
+            .norm
+            .fp8_block(
+                scope,
+                &QuantNormPlan {
+                    rows,
+                    dimension: columns,
+                    epsilon,
+                    offset,
+                },
+                (transposed, write_dense),
+                NormFp8BlockBuffers {
+                    out: output.buffer,
+                    codes: q,
+                    scales: qs,
+                    x: input,
+                    weight,
+                    residual,
+                },
+            )
+            .map_err(capture_error)?;
+        self.norm_fp8_block = Some(NormFp8BlockPending {
+            next,
+            pointer,
+            rows,
+            columns,
+            codes: codes_ptr,
+            scales: scales_ptr,
+            scales_transposed: transposed,
+        });
+        Ok(())
+    }
+
     /// Write existing dense and FP4 buffers in one RMS pass; permission is capture-local.
     pub(crate) fn record_norm_fp4(
         &mut self,
@@ -741,6 +868,17 @@ impl Workspace {
         let (q, qs) = (q.operand(), qs.operand());
         let use_block_lt = build_block_gemm(weight, (q, qs), output, columns)
             .is_some_and(|gemm| self.vendor_fp8.can_record_block(gemm));
+        let block_ready = self.norm_fp8_block.take().is_some_and(|pending| {
+            matches!(weight, ProjectionWeight::Fp8Block(..))
+                && pending.matches(
+                    certified.then_some(input.address()),
+                    rows,
+                    columns,
+                    q.address(),
+                    qs.address(),
+                    use_block_lt,
+                )
+        });
         let kind = match weight {
             ProjectionWeight::Fp8(..) => Some(QuantKind::Fp8Token),
             ProjectionWeight::Fp8Block(..) => Some(QuantKind::Fp8Block),
@@ -768,54 +906,80 @@ impl Workspace {
                 (q, qs),
                 output,
                 (rows, columns),
-                (use_block_lt, reuse),
+                (use_block_lt, reuse || block_ready),
             ),
-            ProjectionWeight::Fp8(w, channel_scale) => {
-                if !reuse {
-                    contract
-                        .projection
-                        .quantize_fp8(
-                            scope,
-                            &Fp8QuantPlan {
-                                kind: fp8_quant_reduction::kind(columns, maximum_ready),
-                                rows,
-                                columns,
-                            },
-                            q,
-                            qs,
-                            input,
-                        )
-                        .map_err(error)?;
-                    #[cfg(test)]
-                    norm_maximum::record_consumption(maximum_ready);
-                }
-                let gemm = Gemm {
-                    input: q,
-                    weight: buffer(w)?,
-                    output: output.buffer,
-                    extents: [rows, output.columns, columns],
-                };
-                let scales = [qs, buffer(channel_scale)?];
-                if self.vendor_diagnostic && self.vendor_fp8.record(scope, gemm, scales)? {
-                    return Ok(());
-                }
-                let choice = self
-                    .fp8_strategies
-                    .get(&(
-                        WeightKey::new(weight).map_err(error)?,
-                        rows,
-                        output.columns,
-                        columns,
-                    ))
-                    .copied()
-                    .unwrap_or_else(|| Choice::baseline(rows));
-                choice.record((contract, scope), &self.vendor_fp8, gemm, scales)
-            }
+            ProjectionWeight::Fp8(w, channel_scale) => self.record_fp8_channel_dispatch(
+                (contract, scope),
+                weight,
+                (w, channel_scale),
+                input,
+                (q, qs),
+                output,
+                (rows, columns),
+                (maximum_ready, reuse),
+            ),
             _ => Err(error("FP8 workspace weight")),
         };
         let result = record();
         self.quant_reuse.finish(ticket, result.is_ok());
         result
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Channel-scaled FP8 dispatch binds strategies, weights, quantizer, and reuse state"
+    )]
+    fn record_fp8_channel_dispatch(
+        &self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        weight: &ProjectionWeight,
+        (w, channel_scale): (&Matrix<f8e4m3fn>, &Allocation<f32>),
+        input: Buffer<'_, f32>,
+        (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
+        output: RowMajor<'_, f32>,
+        (rows, columns): (usize, usize),
+        (maximum_ready, reuse): (bool, bool),
+    ) -> Result<()> {
+        use super::super::capture::error;
+        if !reuse {
+            contract
+                .projection
+                .quantize_fp8(
+                    scope,
+                    &Fp8QuantPlan {
+                        kind: fp8_quant_reduction::kind(columns, maximum_ready),
+                        rows,
+                        columns,
+                    },
+                    q,
+                    qs,
+                    input,
+                )
+                .map_err(error)?;
+            #[cfg(test)]
+            norm_maximum::record_consumption(maximum_ready);
+        }
+        let gemm = Gemm {
+            input: q,
+            weight: buffer(w)?,
+            output: output.buffer,
+            extents: [rows, output.columns, columns],
+        };
+        let scales = [qs, buffer(channel_scale)?];
+        if self.vendor_diagnostic && self.vendor_fp8.record(scope, gemm, scales)? {
+            return Ok(());
+        }
+        let choice = self
+            .fp8_strategies
+            .get(&(
+                WeightKey::new(weight).map_err(error)?,
+                rows,
+                output.columns,
+                columns,
+            ))
+            .copied()
+            .unwrap_or_else(|| Choice::baseline(rows));
+        choice.record((contract, scope), &self.vendor_fp8, gemm, scales)
     }
 }
 

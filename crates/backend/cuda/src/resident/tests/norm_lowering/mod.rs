@@ -52,6 +52,13 @@ fn a_prompt_norm_fuses_into_the_quantizer_its_consumer_declares() {
         fusion(NORM, consumer(Format::Fp8, None)),
         Some(Fusion::Maximum)
     );
+    assert_eq!(
+        fusion(
+            NORM,
+            consumer(Format::Fp8Block, Some(ActivationQuantization::Fp8Token))
+        ),
+        Some(Fusion::Fp8Block)
+    );
     for (format, activation) in [
         (Format::Dense, None),
         (Format::Fp8Block, None),
@@ -69,13 +76,19 @@ fn a_prompt_norm_fuses_into_the_quantizer_its_consumer_declares() {
 fn fusion_keeps_the_canonical_dispatch_outside_its_proven_envelope() {
     let fp4 = consumer(Format::Fp4, Some(ActivationQuantization::Fp4(SCALE)));
     let fp8 = consumer(Format::Fp8, None);
-    for consumer in [fp4, fp8] {
+    let fp8_block = consumer(Format::Fp8Block, Some(ActivationQuantization::Fp8Token));
+    for consumer in [fp4, fp8, fp8_block] {
         let canonical = Consumer {
             fuses: false,
             ..consumer
         };
         assert_eq!(fusion(NORM, canonical), None);
     }
+    let non_block_multiple = Norm {
+        dimension: 320,
+        ..NORM
+    };
+    assert_eq!(fusion(non_block_multiple, fp8_block), None);
     let unplanned = Consumer {
         planned_fp4: false,
         ..fp4

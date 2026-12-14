@@ -1555,6 +1555,12 @@ impl BatchBuilder<'_> {
         {
             self.clear_narrow_cache();
             record_fused_norm(scope, fused, self.weights, self.nvfp4)?;
+            if let Some(second) = fused.absorbed_node() {
+                if let Some(boundaries) = boundaries {
+                    boundaries.boundary(scope, second, &self.graph.nodes[second])?;
+                }
+                *fused_second = Some(second);
+            }
             return Ok(true);
         }
         if !skip && let Some(second) = dense.pair(index) {
