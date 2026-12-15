@@ -82,15 +82,17 @@ MODEL_LAYER = {"infer-models", "infer-model-input", "infer-model-recipes"}
 DIAGNOSTIC_TOOLS = {"infer-quality", "infer-diagnose", "infer-explain"}
 # Crates whose transitive production closure must avoid a set of crates. A direct-edge check is
 # not enough: one convenience dependency deep in the graph pulls a whole layer in.
+# Every direct ownership rule in `check_ownership` also applies to the closure; these add the rules
+# that only matter transitively.
 CLOSURE_FORBIDDEN = {
-    "crates/engine/": MODEL_LAYER | DIAGNOSTIC_TOOLS | BACKENDS | SERVICE,
+    "crates/engine/": MODEL_LAYER | DIAGNOSTIC_TOOLS | BACKENDS | SERVICE | SERVICE_SPI,
     "crates/service/frontdoor": {"infer-models", "infer-model-recipes"} | BACKENDS,
-    "crates/backend/cuda": MODEL_LAYER | BACKEND_FORBIDDEN,
-    "crates/backend/metal": MODEL_LAYER | BACKEND_FORBIDDEN,
+    "crates/backend/": MODEL_LAYER | BACKEND_FORBIDDEN,
 }
 # Closure violations that predate the gate, as "crate -> dependency". The list may only shrink:
-# each split that removes a path deletes its entries in the same change. Tracking: the backend
-# weight-vocabulary split (backends read packages through `infer-models` today).
+# each split that removes a path deletes its entries in the same change. Tracking issue #488
+# section 3; removed once backends read packages through the weight vocabulary instead of
+# `infer-models`.
 CLOSURE_EXCEPTIONS = {
     "infer-backend-cuda -> infer-model-input",
     "infer-backend-cuda -> infer-model-recipes",
@@ -175,6 +177,11 @@ def check_ownership(member, dependencies):
             not internal - {"infer-core", "infer-ir", "infer-spi"},
             f"{member}: input preparation depends only on infer-core, infer-ir and infer-spi",
         )
+    if member == "crates/model/format":
+        require(
+            not internal - {"infer-core", "infer-ir"},
+            f"{member}: container formats depend only on infer-core and infer-ir",
+        )
     if member == "crates/model/compiler":
         require(
             not internal - foundation - contracts,
@@ -215,24 +222,39 @@ def check_ownership(member, dependencies):
         )
 
 
-def production_dependencies(manifest):
-    dependencies = set(manifest.get("dependencies", {})) | set(
-        manifest.get("build-dependencies", {})
-    )
+def package_name(key, value, workspace_dependencies):
+    """The package a dependency entry names: `package = ...` renames it, also in the workspace."""
+    if isinstance(value, dict):
+        if "package" in value:
+            return value["package"]
+        if value.get("workspace"):
+            return package_name(key, workspace_dependencies.get(key, key), {})
+    return key
+
+
+def production_dependencies(manifest, workspace_dependencies=None):
+    workspace_dependencies = workspace_dependencies or {}
+    dependencies = set()
+    for section in ("dependencies", "build-dependencies"):
+        for key, value in manifest.get(section, {}).items():
+            dependencies.add(package_name(key, value, workspace_dependencies))
     for target in manifest.get("target", {}).values():
-        dependencies.update(production_dependencies(target))
+        dependencies.update(production_dependencies(target, workspace_dependencies))
     return dependencies
 
 
 def production_graph(root=ROOT):
     """Map each workspace crate to its member path and its internal production dependencies."""
-    members = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["members"]
-    graph = {}
-    for member in members:
+    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+    shared = workspace.get("dependencies", {})
+    manifests = {}
+    for member in workspace["members"]:
         manifest = tomllib.loads((root / member / "Cargo.toml").read_text())
-        internal = {name for name in production_dependencies(manifest) if name.startswith("infer-")}
-        graph[manifest["package"]["name"]] = (member, internal)
-    return graph
+        manifests[manifest["package"]["name"]] = (member, manifest)
+    return {
+        name: (member, production_dependencies(manifest, shared) & manifests.keys())
+        for name, (member, manifest) in manifests.items()
+    }
 
 
 def closure(graph, name):
@@ -251,9 +273,15 @@ def check_dependency_closure(root=ROOT, exceptions=None):
     graph = production_graph(root)
     found = set()
     for name, (member, _) in sorted(graph.items()):
+        reached = closure(graph, name)
+        for crate in reached:
+            try:
+                check_ownership(member, {crate})
+            except SystemExit:
+                found.add(f"{name} -> {crate}")
         for prefix, forbidden in CLOSURE_FORBIDDEN.items():
             if member == prefix or (prefix.endswith("/") and member.startswith(prefix)):
-                found.update(f"{name} -> {crate}" for crate in closure(graph, name) & forbidden)
+                found.update(f"{name} -> {crate}" for crate in reached & forbidden)
     new = sorted(found - exceptions)
     require(not new, f"Production closure crosses a layer: {new}")
     gone = sorted(exceptions - found)
@@ -283,7 +311,9 @@ def check_crates():
                 f"{member}: testing crates belong in testing/{{{','.join(sorted(TESTING_KINDS))}}}",
             )
         manifest = tomllib.loads((directory / "Cargo.toml").read_text())
-        check_ownership(member, production_dependencies(manifest))
+        check_ownership(
+            member, production_dependencies(manifest, workspace.get("dependencies", {}))
+        )
         dependencies = set()
         for table in dependency_tables(manifest):
             dependencies.update(table)

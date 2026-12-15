@@ -1,14 +1,16 @@
 use crate::constants::{CONFIG_MAX_BYTES, MIB_U64};
+use crate::write_safetensors;
 use crate::{
     PackageProbe, PackageSource, READOUTS_FILE, TensorSet, default_registry, open_text_assets,
     text_assets_from_source,
 };
 use infer_core::{ErrorCode, ModelId};
+use infer_format::HostTensor;
 use infer_model_input::SamplingOverrides;
 use std::env::temp_dir;
 use std::error::Error;
 use std::fs::{create_dir_all, read, remove_dir_all, remove_file, write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::id;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -50,7 +52,7 @@ fn missing_assets_keep_their_error_kind_and_oversized_metadata_is_rejected() {
         Err(error) if error.code == ErrorCode::InvalidInput
     ));
     assert!(
-        TensorSet::open_optional(&root, "readouts.safetensors")
+        TensorSet::open_optional(&root, READOUTS_FILE)
             .unwrap()
             .is_none()
     );
@@ -269,26 +271,43 @@ fn a_package_with_two_claimed_components_names_them_instead_of_guessing()
     Ok(())
 }
 
+/// Two F32 tensors of eight elements: 64 decoded bytes together.
+fn readout_file(root: &Path, names: [&str; 2]) {
+    let tensors = names
+        .into_iter()
+        .map(|name| {
+            let tensor = HostTensor {
+                shape: vec![2, 4],
+                data: vec![1.0; 8],
+            };
+            (name.to_owned(), tensor)
+        })
+        .collect();
+    write_safetensors(root.join(READOUTS_FILE), &tensors).unwrap();
+}
+
 #[test]
-fn readouts_are_read_whole_and_within_one_budget_for_all_tensors() {
-    let mut set = TensorSet::open(&fixture(), READOUTS_FILE).unwrap();
-    let stored: u64 = set.names().count().try_into().unwrap();
-    let tensors = set.read_all_f32(u64::MAX).unwrap();
-    assert_eq!(u64::try_from(tensors.len()).unwrap(), stored);
-    for tensor in tensors.values() {
-        tensor.validate().unwrap();
-    }
-    let total: u64 = tensors
-        .values()
-        .map(|tensor| u64::try_from(tensor.data.len() * size_of::<f32>()).unwrap())
-        .sum();
-    let largest = tensors
-        .values()
-        .map(|tensor| u64::try_from(tensor.data.len() * size_of::<f32>()).unwrap())
-        .max()
-        .unwrap();
-    assert!(total > largest, "the fixture needs several readout tensors");
-    // Each tensor alone fits, but not all of them together.
-    let error = set.read_all_f32(total - 1).unwrap_err();
+fn readouts_are_read_whole_within_one_budget_for_their_decoded_size() {
+    let root = temp();
+    readout_file(&root, ["rank.weight", "decision.weight"]);
+    let allowed = ["rank.weight", "decision.weight"];
+    let mut set = TensorSet::open(&root, READOUTS_FILE).unwrap();
+    // The budget covers decoded bytes; each tensor's conversion peak is its own.
+    let tensors = set.read_all_f32(&allowed, 64).unwrap();
+    assert_eq!(tensors.len(), 2);
+    assert!(tensors.values().all(|tensor| tensor.data == [1.0; 8]));
+    let error = set.read_all_f32(&allowed, 63).unwrap_err();
     assert_eq!(error.code, ErrorCode::Capacity);
+    remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn readouts_with_an_unknown_tensor_are_rejected_before_reading() {
+    let root = temp();
+    readout_file(&root, ["rank.weight", "stray.weight"]);
+    let mut set = TensorSet::open(&root, READOUTS_FILE).unwrap();
+    let error = set.read_all_f32(&["rank.weight"], u64::MAX).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert!(error.to_string().contains("stray.weight"), "{error}");
+    remove_dir_all(root).unwrap();
 }

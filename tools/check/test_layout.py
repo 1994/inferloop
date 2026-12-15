@@ -167,10 +167,6 @@ class HostBoundaryTests(unittest.TestCase):
                 check_kernel_catalog_declarations(root)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ClosureTests(unittest.TestCase):
     """The layer rules hold for transitive production dependencies, not only direct edges."""
 
@@ -214,3 +210,30 @@ class ClosureTests(unittest.TestCase):
         check_dependency_closure(root, recorded)
         with self.assertRaisesRegex(SystemExit, "no longer occur"):
             check_dependency_closure(self.engine([]), recorded)
+
+    def test_a_renamed_dependency_is_resolved_to_its_package(self):
+        root = self.engine([])
+        manifest = root / "crates/engine/workloads/Cargo.toml"
+        manifest.write_text(
+            manifest.read_text().replace(
+                "[dependencies]",
+                '[dependencies]\nmodels = { package = "infer-models" }',
+            )
+        )
+        with self.assertRaisesRegex(SystemExit, "infer-workloads -> infer-models"):
+            check_dependency_closure(root, set())
+
+    def test_direct_ownership_rules_hold_transitively(self):
+        root = self.tree(
+            {
+                "crates/model/format": ("infer-format", ["infer-ir"], []),
+                "crates/foundation/ir": ("infer-ir", ["infer-state"], []),
+                "crates/engine/state": ("infer-state", [], []),
+            }
+        )
+        with self.assertRaisesRegex(SystemExit, "infer-format -> infer-state"):
+            check_dependency_closure(root, {"infer-ir -> infer-state"})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -460,7 +460,9 @@ fn automatic_kv_pool_leaves_one_decode_batch_of_private_state() {
 }
 
 fn readout_workloads(hidden: usize, vocab: usize) -> Result<ProjectionWorkloads> {
-    let weights =
-        TensorSet::open(&root(), READOUTS_FILE)?.read_all_f32(ProjectionWorkloads::MAX_BYTES)?;
+    let weights = TensorSet::open(&root(), READOUTS_FILE)?.read_all_f32(
+        ProjectionWorkloads::TENSOR_NAMES,
+        ProjectionWorkloads::MAX_BYTES,
+    )?;
     ProjectionWorkloads::new(weights, hidden, vocab)
 }

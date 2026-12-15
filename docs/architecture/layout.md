@@ -17,6 +17,7 @@
 | `crates/backend/metal` | `infer-backend-metal` | Metal 设备、加载、forward、提交、完成与物理状态 |
 | `crates/backend/cuda` | `infer-backend-cuda` | 原生 Rust/cuTile 算子、设备能力选择、融合与常驻图执行；非默认成员。分层与改动入口见 [CUDA 后端](../backends/cuda.md) |
 | `crates/model/input` | `infer-model-input` | 模型输入准备：tokenizer、chat 模板、tool 解析/约束、图像/视频预处理、mRoPE、prompt 组装与生成参数解析；不依赖 Safetensors/GGUF/MLX 或权重加载 |
+| `crates/model/format` | `infer-format` | 容器格式解码（GGUF、MLX 仿射量化）与宿主 F32 张量；只依赖 `infer-core` 与 `infer-ir` |
 | `crates/model/package` | `infer-models` | HF/GGUF/MLX 包、索引、Safetensors、readout 文件、内存预检与权重加载；模型 provider 注册表（按架构解析） |
 | `crates/model/recipes` | `infer-model-recipes` | 可复用的模型执行配方，定义 decoder/hybrid 的算子连接、权重槽与状态读写 |
 | `crates/model/compiler` | `infer-compiler` | 接收模型提供的 dataflow，校验、规划生命周期并选择 kernel |

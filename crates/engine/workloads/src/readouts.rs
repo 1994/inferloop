@@ -22,22 +22,25 @@ pub struct ProjectionWorkloads {
 impl ProjectionWorkloads {
     /// Bytes the installed readout tensors may occupy together; loaders read within this budget.
     pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    /// Tensor names a readout package may hold; loaders reject any other before reading.
+    pub const TENSOR_NAMES: &[&str] = &[
+        "embedding.weight",
+        "rank.weight",
+        "rank.bias",
+        "decision.weight",
+        "decision.bias",
+    ];
 
     /// Install readout projections the model layer read from the package.
     /// # Errors
     /// Returns an invalid-input error for unknown, malformed, mismatched, or oversized tensors.
     pub fn new(weights: BTreeMap<String, HostTensor>, hidden: usize, vocab: usize) -> Result<Self> {
+        if weights.is_empty() {
+            return Err(Error::invalid("readout package holds no tensors"));
+        }
         let mut bytes = 0u64;
         for (name, tensor) in &weights {
-            if ![
-                "embedding.weight",
-                "rank.weight",
-                "rank.bias",
-                "decision.weight",
-                "decision.bias",
-            ]
-            .contains(&name.as_str())
-            {
+            if !Self::TENSOR_NAMES.contains(&name.as_str()) {
                 return Err(Error::invalid("unknown readout tensor"));
             }
             tensor.validate()?;

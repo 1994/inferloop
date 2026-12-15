@@ -16,3 +16,14 @@ fn progress_guard_rejects_a_zero_limit_and_checks_restored_limits() {
     assert!(g.valid_for(3));
     assert!(!g.valid_for(2));
 }
+
+/// Checkpoints store the guard as JSON; a stored guard keeps restoring and counting.
+#[test]
+fn a_checkpointed_guard_restores_from_its_wire_form() {
+    let mut restored: ProgressGuard =
+        serde_json::from_str(r#"{"limit":2,"empty_plans":1}"#).unwrap();
+    assert!(restored.valid_for(2));
+    assert!(restored.observe(1, true, false).is_err());
+    let stored = serde_json::to_string(&ProgressGuard::new(2).unwrap()).unwrap();
+    assert_eq!(stored, r#"{"limit":2,"empty_plans":0}"#);
+}

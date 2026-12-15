@@ -9,6 +9,7 @@ pub struct HostTensor {
     pub data: Vec<f32>,
 }
 impl HostTensor {
+    /// Checks that the payload holds exactly the shape's element count, all of them finite.
     /// # Errors
     /// Returns an invalid-input or invariant error if dimensions, identities, ranges, or ownership are inconsistent.
     pub fn validate(&self) -> Result<()> {

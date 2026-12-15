@@ -28,8 +28,10 @@ fn engine(cache: u64) -> Result<Engine<MetalBackend>> {
     let mut registry = KernelRegistry::default();
     registry.register(&MetalKernels)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
-    let readouts =
-        TensorSet::open(&root, READOUTS_FILE)?.read_all_f32(ProjectionWorkloads::MAX_BYTES)?;
+    let readouts = TensorSet::open(&root, READOUTS_FILE)?.read_all_f32(
+        ProjectionWorkloads::TENSOR_NAMES,
+        ProjectionWorkloads::MAX_BYTES,
+    )?;
     let workloads = ProjectionWorkloads::new(readouts, model.hidden_size, model.vocab_size)?;
     Engine::new(
         b,

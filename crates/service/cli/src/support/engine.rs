@@ -72,7 +72,10 @@ pub fn configured_engine(
         }
         let mut engine = Engine::new(backend, ir, PrecisionPlan::f32(), &registry, config)?;
         if let Some(mut readouts) = TensorSet::open_optional(package, READOUTS_FILE)? {
-            let weights = readouts.read_all_f32(ProjectionWorkloads::MAX_BYTES)?;
+            let weights = readouts.read_all_f32(
+                ProjectionWorkloads::TENSOR_NAMES,
+                ProjectionWorkloads::MAX_BYTES,
+            )?;
             let model = engine.model();
             let provider = ProjectionWorkloads::new(weights, model.hidden_size, model.vocab_size)?;
             engine = engine.with_workloads(provider)?;
