@@ -1,7 +1,7 @@
 use super::drafter::{Drafter, Verified};
 use super::prefix_state::{DraftSnapshot, ProgramSnapshot};
 use super::profiling;
-use super::profiling::ExecutionPhase;
+use super::profiling::{CaptureOutcome, ExecutionPhase};
 pub(super) use super::{
     CachedMedia, CudaExecutor, ModelOutput, Sequence, SlotLease, Speculation, is_compact_readout,
     prefix,
@@ -545,13 +545,15 @@ impl CudaExecutor {
             {
                 profiling::capture_outcome(
                     self.profile_output(),
-                    attempt,
-                    "accepted",
-                    quoted_bytes,
-                    Some(allocated_bytes),
-                    envelope,
-                    None,
-                    None,
+                    &CaptureOutcome {
+                        attempt,
+                        outcome: "accepted",
+                        quoted: quoted_bytes,
+                        allocated: Some(allocated_bytes),
+                        envelope,
+                        next_funding: None,
+                        error: None,
+                    },
                 );
                 self.memory_bound = plan.memory_bound;
                 self.pool_quote = Some(plan.quote);
@@ -614,13 +616,15 @@ impl CudaExecutor {
             let message = error.to_string();
             profiling::capture_outcome(
                 self.profile_output(),
-                attempt,
-                "rejected",
-                quoted_bytes,
-                allocated.ok(),
-                envelope,
-                None,
-                Some(&message),
+                &CaptureOutcome {
+                    attempt,
+                    outcome: "rejected",
+                    quoted: quoted_bytes,
+                    allocated: allocated.ok(),
+                    envelope,
+                    next_funding: None,
+                    error: Some(&message),
+                },
             );
             self.pool_failure_reason = Some(message);
             return None;
@@ -631,13 +635,15 @@ impl CudaExecutor {
                 "pooled CUDA capture failed; decoding serially");
             profiling::capture_outcome(
                 self.profile_output(),
-                attempt,
-                "rejected",
-                quoted_bytes,
-                None,
-                envelope,
-                None,
-                self.pool_failure_reason.as_deref(),
+                &CaptureOutcome {
+                    attempt,
+                    outcome: "rejected",
+                    quoted: quoted_bytes,
+                    allocated: None,
+                    envelope,
+                    next_funding: None,
+                    error: self.pool_failure_reason.as_deref(),
+                },
             );
             return None;
         };
@@ -651,13 +657,15 @@ impl CudaExecutor {
         .min(self.physical_available().unwrap_or(0));
         profiling::capture_outcome(
             self.profile_output(),
-            attempt,
-            "rejected",
-            quoted_bytes,
-            Some(allocated_bytes),
-            envelope,
-            Some(next),
-            None,
+            &CaptureOutcome {
+                attempt,
+                outcome: "rejected",
+                quoted: quoted_bytes,
+                allocated: Some(allocated_bytes),
+                envelope,
+                next_funding: Some(next),
+                error: None,
+            },
         );
         Some((allocated_bytes, next))
     }

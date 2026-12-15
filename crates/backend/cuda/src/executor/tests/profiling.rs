@@ -1,4 +1,4 @@
-use super::super::profiling::{capture_outcome_record, memory_increment};
+use super::super::profiling::{CaptureOutcome, capture_outcome_record, memory_increment};
 
 #[test]
 fn physical_stage_deltas_reset_at_each_unpublished_capture() {
@@ -13,7 +13,15 @@ fn physical_stage_deltas_reset_at_each_unpublished_capture() {
 
 #[test]
 fn rejected_capture_preserves_unquoted_cost_and_replan_funding() {
-    let record = capture_outcome_record(1, "rejected", 100, Some(125), 110, Some(80), None);
+    let record = capture_outcome_record(&CaptureOutcome {
+        attempt: 1,
+        outcome: "rejected",
+        quoted: 100,
+        allocated: Some(125),
+        envelope: 110,
+        next_funding: Some(80),
+        error: None,
+    });
     assert_eq!(record["capture_attempt"], 1);
     assert_eq!(record["pool_capture_outcome"], "rejected");
     assert_eq!(record["quoted_bytes"], 100);
@@ -25,7 +33,15 @@ fn rejected_capture_preserves_unquoted_cost_and_replan_funding() {
 
 #[test]
 fn failed_capture_without_an_allocation_measurement_keeps_the_error() {
-    let record = capture_outcome_record(0, "rejected", 100, None, 110, None, Some("OOM"));
+    let record = capture_outcome_record(&CaptureOutcome {
+        attempt: 0,
+        outcome: "rejected",
+        quoted: 100,
+        allocated: None,
+        envelope: 110,
+        next_funding: None,
+        error: Some("OOM"),
+    });
     assert_eq!(record["allocated_bytes"], serde_json::Value::Null);
     assert_eq!(record["unquoted_bytes"], serde_json::Value::Null);
     assert_eq!(record["next_quote_budget"], serde_json::Value::Null);

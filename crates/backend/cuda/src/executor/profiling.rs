@@ -363,15 +363,27 @@ pub(super) fn memory(
     );
 }
 
-pub(super) fn capture_outcome_record(
-    attempt: usize,
-    outcome: &str,
-    quoted: u64,
-    allocated: Option<u64>,
-    envelope: u64,
-    next_funding: Option<u64>,
-    error: Option<&str>,
-) -> serde_json::Value {
+/// One pooled-storage capture attempt and how it ended, as the execution profile records it.
+pub(super) struct CaptureOutcome<'a> {
+    pub(super) attempt: usize,
+    pub(super) outcome: &'a str,
+    pub(super) quoted: u64,
+    pub(super) allocated: Option<u64>,
+    pub(super) envelope: u64,
+    pub(super) next_funding: Option<u64>,
+    pub(super) error: Option<&'a str>,
+}
+
+pub(super) fn capture_outcome_record(capture: &CaptureOutcome<'_>) -> serde_json::Value {
+    let &CaptureOutcome {
+        attempt,
+        outcome,
+        quoted,
+        allocated,
+        envelope,
+        next_funding,
+        error,
+    } = capture;
     serde_json::json!({
         "capture_attempt": attempt,
         "pool_capture_outcome": outcome,
@@ -386,29 +398,9 @@ pub(super) fn capture_outcome_record(
 }
 
 /// Join accepted and rejected captures to their quote and subsequent replan funding.
-pub(super) fn capture_outcome(
-    path: Option<&Path>,
-    attempt: usize,
-    outcome: &str,
-    quoted: u64,
-    allocated: Option<u64>,
-    envelope: u64,
-    next_funding: Option<u64>,
-    error: Option<&str>,
-) {
+pub(super) fn capture_outcome(path: Option<&Path>, capture: &CaptureOutcome<'_>) {
     let Some(path) = path else {
         return;
     };
-    append_allocation_record(
-        path,
-        &capture_outcome_record(
-            attempt,
-            outcome,
-            quoted,
-            allocated,
-            envelope,
-            next_funding,
-            error,
-        ),
-    );
+    append_allocation_record(path, &capture_outcome_record(capture));
 }
