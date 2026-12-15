@@ -282,11 +282,11 @@
     }
   ],
   "totals": {
-    "all": 1969,
+    "all": 1972,
     "benches": 0,
-    "src": 1448,
+    "src": 1451,
     "src_inline": 0,
-    "src_near": 1448,
+    "src_near": 1451,
     "tests": 521
   }
 }
