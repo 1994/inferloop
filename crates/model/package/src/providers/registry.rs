@@ -71,41 +71,33 @@ fn reject_standalone_draft(hints: &ArchitectureHints, names: &[String]) -> Resul
 /// [`ModelRegistry::try_from_families`], and [`ModelRegistry::register_family`] adds
 /// another family — together with its optional GGUF and MLX adapters — in one atomic step without
 /// touching core dispatch.
+#[derive(Default)]
 pub struct ModelRegistry {
     providers: Vec<Arc<dyn ModelProvider>>,
     gguf: GgufAdapters,
     mlx: MlxAdapters,
 }
 
-impl Default for ModelRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ModelRegistry {
-    /// A registry with no model family. It still reads the standalone draft packages this crate
-    /// owns the schema of, so a draft opens against any registry.
+    /// A registry with no family and no format adapter, not even the draft adapters: the blank
+    /// a test or a fully custom root fills by hand. Start from [`Self::try_from_families`] to
+    /// read standalone draft packages.
     #[must_use]
     pub fn new() -> Self {
-        let mut gguf = GgufAdapters::default();
-        gguf.push_architecture_checked(&DFLASH2);
-        Self {
-            providers: Vec::new(),
-            gguf,
-            mlx: MlxAdapters::default(),
-        }
+        Self::default()
     }
 
-    /// Registry holding `families`, each registered with [`Self::register_family`].
+    /// Registry holding `families`, each registered with [`Self::register_family`], and the
+    /// standalone draft adapters whose schema this crate owns.
     ///
     /// # Errors
     /// Returns an invalid-input error if any family or format adapter collides, also with the
-    /// draft adapters every registry carries.
+    /// draft adapters.
     pub fn try_from_families(
         families: impl IntoIterator<Item = Arc<dyn ModelFamily>>,
     ) -> Result<Self> {
         let mut registry = Self::new();
+        registry.gguf.register_architecture(&DFLASH2)?;
         for family in families {
             registry.register_family(family)?;
         }
