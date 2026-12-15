@@ -18,10 +18,11 @@ pub use providers::dspine::{
     ARCHITECTURES as DSPINE_ARCHITECTURES, DSpineBridgeConfig, MappedBridgeWeight, declares_dspine,
     parse_dspine,
 };
-pub use providers::family::ModelFamily;
+pub use providers::family::{FormatSupport, ModelFamily};
 pub use providers::gguf::GgufAdapters;
 pub use providers::mlx::MlxAdapters;
 pub use providers::registry::ModelRegistry;
+pub use providers::support::{Container, Support, SupportEntry};
 pub use storage::gguf;
 pub use storage::index::SafetensorsIndex;
 pub use storage::loader::{

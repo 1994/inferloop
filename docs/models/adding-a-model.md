@@ -79,14 +79,25 @@ impl ModelProvider for AcmeProvider {
     }
 }
 
-impl ModelFamily for AcmeProvider {}                                // 只支持 safetensors 时为空实现
+// 每种容器都要表态：给出适配器，或写明为什么没有。不表态不能编译。
+impl ModelFamily for AcmeProvider {
+    fn gguf_architectures(&self) -> FormatSupport<dyn GgufArchitecture> {
+        FormatSupport::Unsupported("not mapped: no GGUF conversion has been validated")
+    }
+    fn gguf_projectors(&self) -> FormatSupport<dyn GgufProjector> {
+        FormatSupport::Unsupported("text-only family: it has no vision encoder to project")
+    }
+    fn mlx_architectures(&self) -> FormatSupport<MlxLayout> {
+        FormatSupport::Unsupported("not mapped: no MLX conversion has been validated")
+    }
+}
 ```
 
 双向编码器把起点换成 `ModelSpec::bidirectional`，并调用 `encoder::lower`。
 
 ## 16.3 GGUF 与 MLX
 
-格式适配挂在同一个 `ModelFamily` 上：覆盖 `gguf_architectures()`、`gguf_projectors()` 或 `mlx_architectures()` 返回适配器即可，不修改任何全局列表。适配器的写法见[权重与 KV 编码](weight-formats.md)。后端能否执行该格式由 `BackendProvider::formats()` 独立决定，模型层不写平台条件编译。
+格式适配挂在同一个 `ModelFamily` 上：`gguf_architectures()`、`gguf_projectors()` 与 `mlx_architectures()` 都必须实现，返回 `FormatSupport::Adapters(...)` 或带理由的 `FormatSupport::Unsupported(...)`，不修改任何全局列表。`ModelRegistry::support_matrix()` 由这些声明枚举出“家族 × 容器”的全部条目，“有意不支持”与“漏了”因此可以区分。适配器的写法见[权重与 KV 编码](weight-formats.md)。后端能否执行该格式由 `BackendProvider::formats()` 独立决定，模型层不写平台条件编译。
 
 ## 16.4 注册
 
@@ -116,13 +127,14 @@ let quantized = QuantizedPackage::open_with(&registry, root, ModelId::ONE)?;
 
 1. **导入与图构建单测**（无需权重）：验证每个衍生品变体（生成 / 向量 / 多模态）产出的 `BackboneKind`、`heads`、`default_pooling()`、`state`、`modalities` 与 `graph()` 权重槽；验证非法或未建模配置返回 `InvalidInput`/`Unsupported`。
 2. **注册表完整性测试**：`infer_model_providers::builtin_registry()` 必须零冲突通过，覆盖 `resolve`、GGUF 与 MLX 路由。
-3. **元数据预检**：
+3. **支持矩阵门禁**：每个注册的 GGUF / MLX 适配器都要有覆盖配置合成、张量映射与校验的测试，并在 `crates/model/providers/tests/integration/support_matrix.rs` 的 `COVERAGE` 里登记测试文件；该文件必须以字符串字面量写出适配器的键，删掉用例就会让门禁失败。每个 `Supported` 的 GGUF 架构仍需 BF16 GGUF 与 safetensors 逐张量对照、greedy 输出一致的真机验收。
+4. **元数据预检**：
    ```sh
    cargo run -p infer-cli -- inspect-model --config path/to/config.json --index path/to/model.safetensors.index.json
    cargo run -p infer-cli -- inspect-package --package path/to/package
    ```
-4. **算子覆盖**：模型尽量只用已有的 `TensorOp`，这样第一天就能在所有后端上正确运行（组合优先）。确实需要新算子时，必须同时提供 CPU 参考（`crates/testing/cpu/reference-ops`）；还没实现它的后端要登记在 `tools/check/coverage.py` 的 `UNSUPPORTED` 里。`python3 tools/check/coverage.py` 会打印每个后端的覆盖数，并拒绝未登记的缺口。新算子的逐元素数学（激活、截断、门控之类）写进 `crates/backend/kernel-api/include/infer_math.h`，CUDA 和 Metal 的 kernel 都调用它，只各自写索引、归约和启动；CUDA kernel 引用它时要在 `tools/cuda/kernels.json` 的 `includes` 里登记，头文件改动后必须重新生成 PTX。组合出的节点序列如果是热点，不要在后端 capture 里手写模式匹配，而是在 `infer_ir::FusedRun` 里加一种融合模式：它的语义就是被覆盖节点的组合，CPU 参考不用改，各后端通过 `FusedRun::at` 识别，有对应 kernel 就融合，没有就逐节点执行。
-5. **门禁与真机验收**：
+5. **算子覆盖**：模型尽量只用已有的 `TensorOp`，这样第一天就能在所有后端上正确运行（组合优先）。确实需要新算子时，必须同时提供 CPU 参考（`crates/testing/cpu/reference-ops`）；还没实现它的后端要登记在 `tools/check/coverage.py` 的 `UNSUPPORTED` 里。`python3 tools/check/coverage.py` 会打印每个后端的覆盖数，并拒绝未登记的缺口。新算子的逐元素数学（激活、截断、门控之类）写进 `crates/backend/kernel-api/include/infer_math.h`，CUDA 和 Metal 的 kernel 都调用它，只各自写索引、归约和启动；CUDA kernel 引用它时要在 `tools/cuda/kernels.json` 的 `includes` 里登记，头文件改动后必须重新生成 PTX。组合出的节点序列如果是热点，不要在后端 capture 里手写模式匹配，而是在 `infer_ir::FusedRun` 里加一种融合模式：它的语义就是被覆盖节点的组合，CPU 参考不用改，各后端通过 `FusedRun::at` 识别，有对应 kernel 就融合，没有就逐节点执行。
+6. **门禁与真机验收**：
    - 运行 `make check-tools` 与 `make check-rust`（更新 `tools/check/test-inventory.json`）；
    - 按 [CUDA 性能与调优](../performance/cuda-tuning.md#284-新模型检查表) 完成真机数值与性能验收。
 

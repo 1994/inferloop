@@ -15,8 +15,9 @@ use infer_ir::{
     Rotary,
 };
 use infer_model_recipes::encoder::lower;
-use infer_models::ModelFamily;
+use infer_models::MlxLayout;
 use infer_models::gguf::{GgufArchitecture, GgufProjector};
+use infer_models::{FormatSupport, ModelFamily};
 use infer_spi::{ImportedModel, ModelProvider, ProviderMetadata, SPI_VERSION};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -343,12 +344,15 @@ impl ModelProvider for GemmaProvider {
 }
 
 impl ModelFamily for GemmaProvider {
-    fn gguf_architectures(&self) -> &'static [&'static dyn GgufArchitecture] {
-        const ADAPTERS: &[&dyn GgufArchitecture] = &[&gguf::GEMMA_EMBEDDING2];
-        ADAPTERS
+    fn gguf_architectures(&self) -> FormatSupport<dyn GgufArchitecture> {
+        FormatSupport::Adapters(&[&gguf::GEMMA_EMBEDDING2])
     }
-    fn gguf_projectors(&self) -> &'static [&'static dyn GgufProjector] {
-        const PROJECTORS: &[&dyn GgufProjector] = &[&gguf_vision::GEMMA4_VISION];
-        PROJECTORS
+    fn gguf_projectors(&self) -> FormatSupport<dyn GgufProjector> {
+        FormatSupport::Adapters(&[&gguf_vision::GEMMA4_VISION])
+    }
+    fn mlx_architectures(&self) -> FormatSupport<MlxLayout> {
+        FormatSupport::Unsupported(
+            "not mapped: no MLX checkpoint of this family has been converted and validated",
+        )
     }
 }

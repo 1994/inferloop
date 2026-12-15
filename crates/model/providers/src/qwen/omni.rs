@@ -18,7 +18,9 @@ use super::{
 use infer_core::{Error, ModelId, ProviderId, Result};
 use infer_ir::{DataflowGraph, Modality, ModelIr, Stage};
 use infer_model_recipes::decoder::lower;
-use infer_models::ModelFamily;
+use infer_models::MlxLayout;
+use infer_models::gguf::{GgufArchitecture, GgufProjector};
+use infer_models::{FormatSupport, ModelFamily};
 use infer_spi::{GenerationPolicy, ImportedModel, ModelProvider, ProviderMetadata, SPI_VERSION};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -287,7 +289,23 @@ impl ModelProvider for QwenOmniProvider {
     }
 }
 
-impl ModelFamily for QwenOmniProvider {}
+impl ModelFamily for QwenOmniProvider {
+    fn gguf_architectures(&self) -> FormatSupport<dyn GgufArchitecture> {
+        FormatSupport::Unsupported(
+            "not mapped: the multi-stage Omni stack has no validated GGUF conversion",
+        )
+    }
+    fn gguf_projectors(&self) -> FormatSupport<dyn GgufProjector> {
+        FormatSupport::Unsupported(
+            "not mapped: the multi-stage Omni stack has no validated GGUF conversion",
+        )
+    }
+    fn mlx_architectures(&self) -> FormatSupport<MlxLayout> {
+        FormatSupport::Unsupported(
+            "not mapped: no MLX checkpoint of this family has been converted and validated",
+        )
+    }
+}
 
 /// The Qwen3-Omni name of a canonical vision merger tensor, or `None` for any other tensor.
 ///

@@ -11,8 +11,8 @@ use infer_ir::{
 };
 use infer_model_recipes::{decoder::lower, hyper_connection};
 use infer_models::MlxLayout;
-use infer_models::ModelFamily;
 use infer_models::gguf::{GgufArchitecture, GgufProjector};
+use infer_models::{FormatSupport, ModelFamily};
 use infer_spi::{
     DraftHead, FusionPlan, GenerationPolicy, HiddenActivation, ImportedModel, ModalityEncoder,
     ModalityPlan, ModelProvider, PrecisionPolicy, ProviderMetadata, SPI_VERSION,
@@ -529,17 +529,15 @@ impl ModelProvider for QwenProvider {
 }
 
 impl ModelFamily for QwenProvider {
-    fn gguf_architectures(&self) -> &'static [&'static dyn GgufArchitecture] {
-        const ADAPTERS: &[&dyn GgufArchitecture] = &[&gguf::QWEN3VL, &gguf::QWEN35, &gguf::QWEN4];
-        ADAPTERS
+    fn gguf_architectures(&self) -> FormatSupport<dyn GgufArchitecture> {
+        FormatSupport::Adapters(&[&gguf::QWEN3VL, &gguf::QWEN35, &gguf::QWEN4])
     }
-    fn gguf_projectors(&self) -> &'static [&'static dyn GgufProjector] {
-        const PROJECTORS: &[&dyn GgufProjector] = &[&gguf::QWEN3VL_MERGER];
-        PROJECTORS
+    fn gguf_projectors(&self) -> FormatSupport<dyn GgufProjector> {
+        FormatSupport::Adapters(&[&gguf::QWEN3VL_MERGER])
     }
-    fn mlx_architectures(&self) -> &'static [&'static MlxLayout] {
+    fn mlx_architectures(&self) -> FormatSupport<MlxLayout> {
         const LAYOUTS: &[&MlxLayout] = &[&mlx::QWEN35_MLX, &mlx::QWEN3_MOE_MLX];
-        LAYOUTS
+        FormatSupport::Adapters(LAYOUTS)
     }
 }
 

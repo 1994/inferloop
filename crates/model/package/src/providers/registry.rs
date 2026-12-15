@@ -1,9 +1,11 @@
 //! Architecture to provider resolution, so opening a package never names a model family.
 use crate::providers::dflash2::ARCHITECTURE as DFLASH2_ARCHITECTURE;
 use crate::providers::dflash2::gguf::DFLASH2;
-use crate::providers::family::ModelFamily;
+use crate::providers::family::{FormatSupport, ModelFamily};
 use crate::providers::gguf::GgufAdapters;
 use crate::providers::mlx::MlxAdapters;
+use crate::providers::support::{Container, Support, SupportEntry};
+use crate::storage::gguf::{GgufArchitecture, GgufProjector};
 use infer_core::{Error, Result};
 use infer_spi::{ModelProvider, ProviderMetadata};
 use serde::Deserialize;
@@ -74,6 +76,8 @@ fn reject_standalone_draft(hints: &ArchitectureHints, names: &[String]) -> Resul
 #[derive(Default)]
 pub struct ModelRegistry {
     providers: Vec<Arc<dyn ModelProvider>>,
+    /// The families among `providers`, kept for their format declarations.
+    families: Vec<Arc<dyn ModelFamily>>,
     gguf: GgufAdapters,
     mlx: MlxAdapters,
 }
@@ -183,7 +187,7 @@ impl ModelRegistry {
 
     fn validate_family_adapters(&self, family: &dyn ModelFamily) -> Result<()> {
         let mut seen_gguf = BTreeSet::new();
-        for adapter in family.gguf_architectures() {
+        for adapter in family.gguf_architectures().adapters() {
             let name = adapter.name();
             if !seen_gguf.insert(name) || self.gguf.contains_architecture(name) {
                 return Err(Error::invalid(format!(
@@ -192,7 +196,7 @@ impl ModelRegistry {
             }
         }
         let mut seen_proj = BTreeSet::new();
-        for adapter in family.gguf_projectors() {
+        for adapter in family.gguf_projectors().adapters() {
             let name = adapter.name();
             if !seen_proj.insert(name) || self.gguf.contains_projector(name) {
                 return Err(Error::invalid(format!(
@@ -201,7 +205,7 @@ impl ModelRegistry {
             }
         }
         let mut seen_mlx = BTreeSet::new();
-        for adapter in family.mlx_architectures() {
+        for adapter in family.mlx_architectures().adapters() {
             let name = adapter.model_type;
             if !seen_mlx.insert(name) || self.mlx.contains(name) {
                 return Err(Error::invalid(format!(
@@ -213,16 +217,78 @@ impl ModelRegistry {
     }
 
     fn push_family_unchecked(&mut self, family: Arc<dyn ModelFamily>) {
-        for &adapter in family.gguf_architectures() {
+        for &adapter in family.gguf_architectures().adapters() {
             self.gguf.push_architecture_checked(adapter);
         }
-        for &adapter in family.gguf_projectors() {
+        for &adapter in family.gguf_projectors().adapters() {
             self.gguf.push_projector_checked(adapter);
         }
-        for &adapter in family.mlx_architectures() {
+        for &adapter in family.mlx_architectures().adapters() {
             self.mlx.push_checked(adapter);
         }
+        self.families.push(Arc::clone(&family));
         self.providers.push(family);
+    }
+
+    /// Every registered family's position on every checkpoint container, then the adapters
+    /// registered on their own.
+    ///
+    /// A family contributes one [`Support::Adapter`] per adapter it declares for a container, or
+    /// one [`Support::Unsupported`] carrying its stated reason; Safetensors is not listed, since
+    /// every provider reads it.
+    #[must_use]
+    pub fn support_matrix(&self) -> Vec<SupportEntry> {
+        let mut entries = Vec::new();
+        for family in &self.families {
+            let name = family.metadata().name;
+            push_declared(
+                &mut entries,
+                &name,
+                Container::GgufArchitecture,
+                &family.gguf_architectures(),
+                GgufArchitecture::name,
+            );
+            push_declared(
+                &mut entries,
+                &name,
+                Container::GgufProjector,
+                &family.gguf_projectors(),
+                GgufProjector::name,
+            );
+            push_declared(
+                &mut entries,
+                &name,
+                Container::Mlx,
+                &family.mlx_architectures(),
+                |layout| layout.model_type,
+            );
+        }
+        let standalone = [
+            (
+                Container::GgufArchitecture,
+                self.gguf.architecture_names().collect::<Vec<_>>(),
+            ),
+            (
+                Container::GgufProjector,
+                self.gguf.projector_names().collect(),
+            ),
+            (Container::Mlx, self.mlx.names().collect()),
+        ];
+        for (container, names) in standalone {
+            for key in names {
+                let claimed = entries.iter().any(|entry| {
+                    entry.container == container && entry.support == Support::Adapter(key)
+                });
+                if !claimed {
+                    entries.push(SupportEntry {
+                        family: None,
+                        container,
+                        support: Support::Adapter(key),
+                    });
+                }
+            }
+        }
+        entries
     }
 
     /// Provider that claims one of the configuration's architecture hints.
@@ -258,5 +324,29 @@ impl ModelRegistry {
             .iter()
             .map(|provider| provider.metadata())
             .collect()
+    }
+}
+
+fn push_declared<T: ?Sized + 'static>(
+    entries: &mut Vec<SupportEntry>,
+    family: &str,
+    container: Container,
+    declared: &FormatSupport<T>,
+    key: impl Fn(&T) -> &'static str,
+) {
+    let mut entry = |support| {
+        entries.push(SupportEntry {
+            family: Some(family.to_owned()),
+            container,
+            support,
+        });
+    };
+    match declared {
+        FormatSupport::Adapters(adapters) => {
+            for &adapter in *adapters {
+                entry(Support::Adapter(key(adapter)));
+            }
+        }
+        FormatSupport::Unsupported(reason) => entry(Support::Unsupported(reason)),
     }
 }

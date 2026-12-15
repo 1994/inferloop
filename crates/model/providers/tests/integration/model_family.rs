@@ -6,7 +6,8 @@ use infer_ir::{
 };
 use infer_model_providers::builtin_registry;
 use infer_model_providers::{BackboneGeometry, ModelSpec, default_registry};
-use infer_models::{MlxLayout, ModelFamily, ValueTransform};
+use infer_models::gguf::{GgufArchitecture, GgufProjector};
+use infer_models::{FormatSupport, MlxLayout, ModelFamily, ValueTransform};
 use infer_spi::{
     DraftHead, FusionPlan, HiddenActivation, ImportedModel, ModalityEncoder, ModalityPlan,
     ModelProvider, ProviderMetadata, SPI_VERSION,
@@ -284,9 +285,15 @@ fn register_family_installs_formats_atomically_and_rolls_back_on_conflict() -> R
         }
     }
     impl ModelFamily for CustomFamily {
-        fn mlx_architectures(&self) -> &'static [&'static MlxLayout] {
+        fn gguf_architectures(&self) -> FormatSupport<dyn GgufArchitecture> {
+            FormatSupport::Unsupported("test family")
+        }
+        fn gguf_projectors(&self) -> FormatSupport<dyn GgufProjector> {
+            FormatSupport::Unsupported("test family")
+        }
+        fn mlx_architectures(&self) -> FormatSupport<MlxLayout> {
             const LAYOUTS: &[&MlxLayout] = &[&CUSTOM_MLX];
-            LAYOUTS
+            FormatSupport::Adapters(LAYOUTS)
         }
     }
 
