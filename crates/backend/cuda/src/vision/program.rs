@@ -30,7 +30,6 @@ use infer_spi::media::vision::merge_unit;
 use infer_spi::media::vision::merged_width;
 use infer_spi::media::vision::position_ids;
 use infer_spi::media::vision::rope_frequencies;
-use std::env::var;
 
 /// Token tile of every vision projection, matching the prompt GEMM.
 pub(super) const TOKEN_TILE: usize = 32;
@@ -720,17 +719,6 @@ pub enum AttentionMode {
     Online,
     /// Global maximum first, then a rescale-free accumulation; the reference form.
     Exact,
-}
-
-impl AttentionMode {
-    /// Mode selected by `INFER_ATTENTION_MODE`, defaulting to the streaming form.
-    #[must_use]
-    pub fn from_environment() -> Self {
-        match var("INFER_ATTENTION_MODE").as_deref() {
-            Ok("exact") => Self::Exact,
-            _ => Self::Online,
-        }
-    }
 }
 
 /// Axial `RoPE` and packed non-causal attention of one block, projected back to hidden states.

@@ -544,6 +544,7 @@ impl CudaExecutor {
                 && allocated_bytes <= envelope
             {
                 profiling::capture_outcome(
+                    self.execution_profile(),
                     attempt,
                     "accepted",
                     quoted_bytes,
@@ -612,6 +613,7 @@ impl CudaExecutor {
         if let Err(error) = self.loaded.device().reclaim_barrier() {
             let message = error.to_string();
             profiling::capture_outcome(
+                self.execution_profile(),
                 attempt,
                 "rejected",
                 quoted_bytes,
@@ -628,6 +630,7 @@ impl CudaExecutor {
                 reason = self.pool_failure_reason.as_deref().unwrap_or("unknown"),
                 "pooled CUDA capture failed; decoding serially");
             profiling::capture_outcome(
+                self.execution_profile(),
                 attempt,
                 "rejected",
                 quoted_bytes,
@@ -647,6 +650,7 @@ impl CudaExecutor {
         )
         .min(self.physical_available().unwrap_or(0));
         profiling::capture_outcome(
+            self.execution_profile(),
             attempt,
             "rejected",
             quoted_bytes,
@@ -671,24 +675,48 @@ impl CudaExecutor {
         let prompt_width = quote.prompt_width;
         let kv_tokens = quote.kv_tokens;
         let quoted_bytes = quote.total_bytes;
-        profiling::plan(attempt, envelope, &quote);
+        profiling::plan(self.execution_profile(), attempt, envelope, &quote);
         tracing::info!(target: "infer::executor", planned_width, prompt_width, quoted_bytes,
             capacity, kv_tokens, "planned pooled CUDA serving storage");
-        profiling::memory(attempt, "before_pool", planned_width, self.loaded.device());
+        profiling::memory(
+            self.execution_profile(),
+            attempt,
+            "before_pool",
+            planned_width,
+            self.loaded.device(),
+        );
         let pool = self.create_slot_pool(capacity, planned_width, kv_tokens)?;
         let width = pool.width();
-        profiling::memory(attempt, "target_pool", width, self.loaded.device());
+        profiling::memory(
+            self.execution_profile(),
+            attempt,
+            "target_pool",
+            width,
+            self.loaded.device(),
+        );
         let head = if self.drafter.wants_pool() {
             self.prepare_draft_pool(width, capacity, Some(kv_tokens))
         } else {
             None
         };
-        profiling::memory(attempt, "draft_pool", width, self.loaded.device());
+        profiling::memory(
+            self.execution_profile(),
+            attempt,
+            "draft_pool",
+            width,
+            self.loaded.device(),
+        );
         let pool = self.slots.insert(pool);
         self.drafter.attach(self.loaded.device(), pool, head)?;
         self.build_homes(attempt, prompt_width);
         self.build_burst(baseline, envelope);
-        profiling::memory(attempt, "homes", width, self.loaded.device());
+        profiling::memory(
+            self.execution_profile(),
+            attempt,
+            "homes",
+            width,
+            self.loaded.device(),
+        );
         if self.worker.is_none()
             || !self.drafter.attached()
             || self.homes.iter().any(Option::is_none)
@@ -814,7 +842,13 @@ impl CudaExecutor {
                 "wide prompt worker unavailable; slot-resident prompts use the narrow graph"
             ),
         }
-        profiling::memory(attempt, "worker", pool.width(), self.loaded.device());
+        profiling::memory(
+            self.execution_profile(),
+            attempt,
+            "worker",
+            pool.width(),
+            self.loaded.device(),
+        );
         for slot in 0..pool.width() {
             let built = self.loaded.slot_programs(pool, self.drafter.pool(), slot);
             match built {
@@ -1040,7 +1074,13 @@ impl CudaExecutor {
                 match self.loaded.slot_pool(width, capacity, Some(kv_tokens)) {
                     Ok(pool) => return Ok(pool),
                     Err(error) => {
-                        profiling::pool_failure("target", width, capacity, &error);
+                        profiling::pool_failure(
+                            self.execution_profile(),
+                            "target",
+                            width,
+                            capacity,
+                            &error,
+                        );
                         tracing::debug!(
                             target: "infer::executor",
                             width,
@@ -1077,7 +1117,13 @@ impl CudaExecutor {
             match self.loaded.draft_slot_pool(width, capacity, kv_tokens) {
                 Ok(pool) => return pool,
                 Err(error) => {
-                    profiling::pool_failure("draft", width, capacity, &error);
+                    profiling::pool_failure(
+                        self.execution_profile(),
+                        "draft",
+                        width,
+                        capacity,
+                        &error,
+                    );
                     self.pool_failure_reason = Some(format!("draft width {width}: {error}"));
                     if !self.reclaim_cached_for_pool(&error) {
                         return None;

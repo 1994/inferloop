@@ -185,7 +185,7 @@ pub(super) struct BatchGraph {
     pub capacity: usize,
     /// Positions the state writes lag the `RoPE` position by, matching the MTP KV offset.
     state_offset: i32,
-    /// Optional in-graph boundary events (`INFER_CUDA_PREFILL_PROFILE`); declared after
+    /// Optional in-graph boundary events (the load's graph profile); declared after
     /// the graphs so their executables are destroyed before the events they record.
     profile: Option<profile::PrefillProfile>,
     precise_profile: Option<profile::PrefillProfile>,
@@ -244,7 +244,7 @@ pub(super) struct SlotDecodeGraph {
     pub width: usize,
     /// Host-side state position each slot's next replay must continue at.
     cursors: Vec<usize>,
-    /// Optional in-graph boundary events (`INFER_CUDA_PREFILL_PROFILE`); declared after
+    /// Optional in-graph boundary events (the load's graph profile); declared after
     /// the graph so its executable is destroyed before the events it records.
     profile: Option<profile::SlotProfile>,
     // The shared batched arena anchors the graph's activations; declared last so the

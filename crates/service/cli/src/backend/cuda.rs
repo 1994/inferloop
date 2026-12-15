@@ -3,6 +3,7 @@ use crate::constants::{GIB_U64, MIB_U64};
 use crate::support::memory::utilization_bytes;
 use infer_backend_cuda::Arch;
 use infer_backend_cuda::device::{CudaDevice, DeviceProfile};
+use infer_backend_cuda::diagnostics::DiagnosticsConfig;
 use infer_backend_cuda::tuning::TuningReport;
 use infer_backend_cuda::{
     executor::CudaBackend,
@@ -11,6 +12,7 @@ use infer_backend_cuda::{
 use infer_core::{Error, ErrorCode, Fault, ModelId, Result};
 use infer_ir::{BackboneKind, DType, DeviceTimingConfig};
 use infer_models::{QuantizedPackage, WeightEncoding};
+use std::env::var_os;
 use std::path::Path;
 
 use super::defaults;
@@ -238,6 +240,7 @@ fn build_load_options(
         attention_profile: summary.attention_profile.into(),
         media: selection.media_limits,
         kv_cache: selection.kv_cache_dtype,
+        diagnostics: DiagnosticsConfig::from_lookup(|name| var_os(name)),
         ..LoadOptions::default()
     }
 }

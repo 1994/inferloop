@@ -2,6 +2,7 @@
 //! No observer kernels enter either arm; snapshots and input updates stay outside replay.
 use super::super::{QuantPairPlan, Workspace, record_certified};
 use crate::device::device_error;
+use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::Graph;
 use crate::resident::NarrowElement;
@@ -173,6 +174,8 @@ fn fixture_weights() -> ProgramWeights {
         ple_staging: None,
         exact_lm_head: None,
         device_timing: DeviceTimingMode::Off,
+        graph_profile: None,
+        graph_scope: GraphProfileScope::Node,
     }
 }
 

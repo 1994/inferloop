@@ -284,7 +284,11 @@ fn run_stages(
         case.patches,
     )?;
     let qkv = prepared_qkv(device, weights, encoder, &normalised, case.patches)?;
-    let mode = vision::AttentionMode::from_environment();
+    // `INFER_ATTENTION_MODE=exact` checks the reference form; the streaming form is the default.
+    let mode = match var("INFER_ATTENTION_MODE").as_deref() {
+        Ok("exact") => vision::AttentionMode::Exact,
+        _ => vision::AttentionMode::Online,
+    };
     let attended = vision::attention_with(
         device,
         weights,

@@ -5,6 +5,7 @@ use crate::device::ReadbackSource;
 use crate::device::asynchronous::block_on;
 use crate::device::cublaslt::Support;
 use crate::device::{PinnedUpload, Readbacks};
+use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::runtime::Graph;
 use crate::tuning::gated_norm::prepare;
 use crate::tuning::resident_gemm::ResidentTuningSession;
@@ -15,6 +16,7 @@ use infer_cuda_kernels::contract::QSA_RAW_RING_SLOTS;
 use infer_spi::media::mrope::ROTARY_AXES;
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::path::PathBuf;
 use std::slice::from_ref;
 mod geometry;
 mod greedy;
@@ -167,6 +169,10 @@ pub struct ProgramWeights {
     pub prompt_scratch: prompt_scratch::Registry,
     /// Per-node CUDA event timing mode configured by the executor (`DeviceTimingMode::Node`).
     pub device_timing: DeviceTimingMode,
+    /// JSONL file receiving in-graph event timing, when the load asked for one.
+    pub graph_profile: Option<PathBuf>,
+    /// Event placement for in-graph timing.
+    pub graph_scope: GraphProfileScope,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

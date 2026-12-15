@@ -43,6 +43,7 @@ use infer_spi::media::vision::position_taps;
 pub use kv_scales::load as load_kv_scales;
 pub use tower::LoadedTower;
 mod bindings;
+use crate::diagnostics::DiagnosticsConfig;
 mod budget;
 mod tower;
 pub(crate) use budget::PooledServingQuote;
@@ -105,6 +106,8 @@ pub struct LoadOptions {
     pub memory_budget: Option<u64>,
     /// How much device time to measure; fixed here because measurement points are captured.
     pub device_timing: infer_ir::DeviceTimingConfig,
+    /// Where developer diagnostics are written; nothing is written by default.
+    pub diagnostics: DiagnosticsConfig,
 }
 impl Default for LoadOptions {
     fn default() -> Self {
@@ -120,6 +123,7 @@ impl Default for LoadOptions {
             media: MediaLimits::default(),
             memory_budget: None,
             device_timing: infer_ir::DeviceTimingConfig::default(),
+            diagnostics: DiagnosticsConfig::default(),
         }
     }
 }
@@ -199,6 +203,7 @@ pub struct LoadedModel {
     requirements: infer_ir::CapabilityRequirements,
     sequence_prices: budget::SequencePrices,
     device_timing: infer_ir::DeviceTimingConfig,
+    diagnostics: DiagnosticsConfig,
 }
 
 /// Vision tower bound alongside the text model.
@@ -647,6 +652,7 @@ impl LoadedModel {
             requirements,
             sequence_prices: budget::SequencePrices::default(),
             device_timing: options.device_timing,
+            diagnostics: options.diagnostics.clone(),
         };
         loaded.prepare_attention()?;
         tracing::info!(
@@ -702,6 +708,7 @@ impl LoadedModel {
             requirements,
             sequence_prices: budget::SequencePrices::default(),
             device_timing: options.device_timing,
+            diagnostics: options.diagnostics.clone(),
         })
     }
     pub(crate) const fn has_ple(&self) -> bool {
@@ -890,6 +897,11 @@ impl LoadedModel {
     #[must_use]
     pub const fn device_timing(&self) -> infer_ir::DeviceTimingConfig {
         self.device_timing
+    }
+    /// Where this model's developer diagnostics are written.
+    #[must_use]
+    pub const fn diagnostics(&self) -> &DiagnosticsConfig {
+        &self.diagnostics
     }
     /// Automatic tiling decisions from this load: what was measured, and what fell back.
     #[must_use]

@@ -9,6 +9,7 @@ pub mod attention;
 pub mod benchmark;
 pub(crate) mod constants;
 pub mod device;
+pub mod diagnostics;
 pub(crate) mod kernel_source;
 pub mod loading;
 pub mod mlp;

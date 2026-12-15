@@ -2,6 +2,7 @@
 use super::{fixture, id};
 use crate::AttentionProfile;
 use crate::device::device_error;
+use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::Graph;
 use crate::mlp::Matrix;
@@ -137,6 +138,8 @@ impl Fixture {
             mrope: false,
             prompt_scratch: PromptScratchRegistry::default(),
             device_timing: DeviceTimingMode::Off,
+            graph_profile: None,
+            graph_scope: GraphProfileScope::Node,
         };
         Ok(Self {
             graph,

@@ -10,6 +10,7 @@ use crate::resident::encoder::EncoderState;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
 use infer_ir::{FinishedState, OutputReadout};
 use std::collections::BTreeSet;
+use std::path::Path;
 
 /// Pipelined headroom multiplier for host-only encoder state slots so an incoming batch's
 /// reservations do not collide with the previous batch's asynchronous releases.
@@ -53,6 +54,10 @@ impl CudaExecutor {
                 capacity
             },
         ))
+    }
+    /// The JSONL file this model's execution profile appends to, when the load named one.
+    pub(super) fn execution_profile(&self) -> Option<&Path> {
+        self.loaded.diagnostics().execution_profile.as_deref()
     }
     pub(super) fn physical_available(&self) -> Result<u64> {
         Ok(self

@@ -7,7 +7,6 @@ use crate::loading::PooledServingQuote;
 use infer_core::StateId;
 use infer_ir::{ExecutionInput, ExecutionTask, TimedPhase, TimedSegment};
 use std::collections::BTreeMap;
-use std::env::var_os;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::mem::take;
@@ -16,13 +15,8 @@ use std::{
     cell::RefCell,
     io::Write,
     path::{Path, PathBuf},
-    sync::OnceLock,
     time::{Duration, Instant},
 };
-
-/// Set before process startup to append task grouping and slot occupancy as JSONL.
-const PROFILE_ENV: &str = "INFER_CUDA_EXECUTION_PROFILE";
-static OUTPUT: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 pub(super) type PhaseRecords = Arc<Mutex<Vec<(&'static str, Duration)>>>;
 
@@ -196,7 +190,7 @@ pub(super) async fn phase_async<T>(phase: ExecutionPhase, body: impl Future<Outp
 }
 
 pub(super) struct StepProfile {
-    path: &'static PathBuf,
+    path: PathBuf,
     started: Instant,
     inputs: Vec<serde_json::Value>,
     states: Vec<StateId>,
@@ -204,7 +198,7 @@ pub(super) struct StepProfile {
 
 impl StepProfile {
     pub(super) fn start(backend: &CudaExecutor, tasks: &[ExecutionTask]) -> Option<Self> {
-        let path = output_path()?;
+        let path = backend.loaded.diagnostics().execution_profile.clone()?;
         let inputs = tasks
             .iter()
             .map(|task| {
@@ -279,8 +273,14 @@ impl StepProfile {
 }
 
 /// Keep fallback causes alongside grouping evidence instead of silently losing batching.
-pub(super) fn pool_failure(kind: &str, width: usize, capacity: usize, error: &infer_core::Error) {
-    let Some(path) = output_path() else {
+pub(super) fn pool_failure(
+    path: Option<&Path>,
+    kind: &str,
+    width: usize,
+    capacity: usize,
+    error: &infer_core::Error,
+) {
+    let Some(path) = path else {
         return;
     };
     let line = serde_json::json!({"pool_kind": kind, "pool_creation_failed": error.to_string(), "width": width, "capacity": capacity});
@@ -292,16 +292,6 @@ pub(super) fn pool_failure(kind: &str, width: usize, capacity: usize, error: &in
     {
         tracing::warn!(target: "infer::profile", %error, "CUDA execution profile write failed");
     }
-}
-
-fn output_path() -> Option<&'static PathBuf> {
-    OUTPUT
-        .get_or_init(|| {
-            var_os(PROFILE_ENV)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .as_ref()
 }
 
 fn append_allocation_record(path: &Path, line: &serde_json::Value) {
@@ -316,8 +306,8 @@ fn append_allocation_record(path: &Path, line: &serde_json::Value) {
 }
 
 /// Preserve the exact quote before its unpublished capture can be changed or discarded.
-pub(super) fn plan(attempt: usize, envelope: u64, quote: &PooledServingQuote) {
-    let Some(path) = output_path() else {
+pub(super) fn plan(path: Option<&Path>, attempt: usize, envelope: u64, quote: &PooledServingQuote) {
+    let Some(path) = path else {
         return;
     };
     append_allocation_record(
@@ -339,8 +329,14 @@ pub(super) fn memory_increment(stage: &str, previous: Option<u64>, current: u64)
 }
 
 /// Startup allocation evidence shares the opt-in host profile and never synchronizes the GPU.
-pub(super) fn memory(attempt: usize, stage: &str, width: usize, device: &CudaDevice) {
-    let Some(path) = output_path() else {
+pub(super) fn memory(
+    path: Option<&Path>,
+    attempt: usize,
+    stage: &str,
+    width: usize,
+    device: &CudaDevice,
+) {
+    let Some(path) = path else {
         return;
     };
     let (Ok((free, total)), Ok(reusable)) = (device.memory_info(), device.pool_reclaimable_bytes())
@@ -391,6 +387,7 @@ pub(super) fn capture_outcome_record(
 
 /// Join accepted and rejected captures to their quote and subsequent replan funding.
 pub(super) fn capture_outcome(
+    path: Option<&Path>,
     attempt: usize,
     outcome: &str,
     quoted: u64,
@@ -399,7 +396,7 @@ pub(super) fn capture_outcome(
     next_funding: Option<u64>,
     error: Option<&str>,
 ) {
-    let Some(path) = output_path() else {
+    let Some(path) = path else {
         return;
     };
     append_allocation_record(

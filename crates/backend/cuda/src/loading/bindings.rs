@@ -142,6 +142,8 @@ pub(super) fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> Progr
         mrope: false,
         prompt_scratch: PromptScratchRegistry::default(),
         device_timing: options.device_timing.mode,
+        graph_profile: options.diagnostics.graph_profile.clone(),
+        graph_scope: options.diagnostics.graph_scope,
     }
 }
 
@@ -589,6 +591,8 @@ fn draft_weights(
         mrope: false,
         prompt_scratch: PromptScratchRegistry::default(),
         device_timing: target.device_timing,
+        graph_profile: target.graph_profile.clone(),
+        graph_scope: target.graph_scope,
     };
     for tensor in &graph.tensors {
         let TensorStorage::Weight { slot } = &tensor.storage else {
