@@ -187,7 +187,7 @@ impl EncoderTower {
 /// Nothing here names a model: a backend builds its kernels from this description, so a new
 /// encoder family (a different `ViT`, or a vision-language variant) is a provider change, not a
 /// backend change. Checkpoint tensor names are derived from [`Self::prefix`] by
-/// `infer_model_input::vision::slots`.
+/// [`crate::media::vision::slots`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModalityEncoder {
     /// Package prefix holding the encoder tensors, for example `model.visual.`.
