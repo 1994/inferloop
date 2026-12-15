@@ -127,7 +127,7 @@ CPU 门禁判定测试已进入 `check-rust`。Candle 在 `tools/bench/attention
 - 依赖审计的例外（advisory、许可证、重复版本）记录在 [deny.toml](../../deny.toml)，每项写明原因与移除条件。
 - `tools/check/policy.py` 另外校验 workspace lint 继承、闲置依赖与 API 响应的 typed JSON 规则。
 - 库代码不读进程环境：`policy.py` 拒绝 `#[cfg(test)]` 之外的 `var` / `var_os`。CLI 把开发变量映射成显式配置，工具链发现读工具链自己定义的变量；其余读取登记在只减不增的例外清单里。
-- 防回流棘轮（`tools/check/layout.py`）：后端与 engine 生产代码里模型或家族名的出现次数只减不增；`resident::dflash2` 只能经草稿入口与登记的文件引用；CUDA capture 的 `record_run` 只尝试登记过的融合匹配器，resident 里也不新增按图模式匹配的函数，新融合写成 compiler 的 `FusionRule`。各清单随迁移缩小，降低时在同一改动里更新基线。
+- 防回流棘轮（`tools/check/layout.py`）：后端与 engine 生产代码里模型或家族名的出现次数只减不增；`resident::dflash2` 只能经草稿入口与登记的文件引用；CUDA capture 的融合分发函数只尝试登记过的手写匹配器，resident 里也不新增读取图或节点切片的匹配函数（经 `FusedRun::at` 识别的除外；融合契约见[后端概览](../backends/overview.md)）。各清单随迁移缩小，降低时在同一改动里更新基线。
 - 上游依赖的 future-incompatibility 警告作为迁移项保留，不用全局 `RUSTFLAGS` 隐藏。
 - 测试代码允许 `unwrap` / `expect` / `panic` 用于断言，helper 仍返回 `Result`。
 - 可选的官方 tokenizer parity 测试通过 `INFER_QWEN_TEXT_PACKAGE` 指向外部包，普通 CI 使用仓库内微型资产。
