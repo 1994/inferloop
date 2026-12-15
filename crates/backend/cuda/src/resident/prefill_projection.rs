@@ -20,8 +20,8 @@ use crate::tuning::pool_dense::Choice as PromptChoice;
 use crate::{device::DeviceProfile, mlp::ProjectionWeight};
 pub(super) use dense::DensePlan;
 use infer_cuda_kernels::contract::{
-    Bf16, Buffer, DenseKernel, DenseRowsPlan, Kernels, PromptPlan, Recording, RowsKernel, RowsPlan,
-    SplitGemmPlan,
+    Bf16, Buffer, DenseKernel, DenseRowsPlan, FUSED_THREE_OUTPUTS, Kernels, PromptPlan, Recording,
+    RowsKernel, RowsPlan, SplitGemmPlan,
 };
 use infer_ir::TensorNode;
 pub(super) use norm::record as record_fused_norm;
@@ -33,6 +33,13 @@ use super::nvfp4_gemm;
 use super::program;
 use crate::tuning::prefill::{delegate_dense_for, narrow_dense_layout};
 use infer_core::Result;
+const MMA_FP8_FUSED3_MIN_ROWS: usize = 128;
+const MMA_FP8_FUSED3_TILE_ROWS: usize = 64;
+const MMA_FP8_FUSED3_SATURATION_CTAS: usize = 128;
+const MMA_FP8_FUSED3_MAX_WEIGHT_BYTES: usize = 48 * 1024 * 1024;
+/// Three consecutive projections of one input fused into one block-128 FP8 MMA kernel.
+type MultiLinear = [usize; FUSED_THREE_OUTPUTS];
+
 const NARROW_DENSE_TILE: [usize; 2] = [PREFILL_LANES, 16];
 
 /// Down projection absorbing `silu(gate) * up`: node indices of the `SiLU` and multiply it
@@ -108,6 +115,7 @@ pub(super) struct MlpPlan {
     swiglu: BTreeMap<usize, Swiglu>,
     fused: BTreeMap<usize, FusedMlp>,
     fused_downs: BTreeSet<usize>,
+    multi_linear: BTreeMap<usize, MultiLinear>,
     absorbed: BTreeSet<usize>,
     results: [Option<infer_core::TensorId>; 2],
 }
@@ -165,7 +173,8 @@ impl MlpPlan {
     ) -> Self {
         let swiglu = swiglu_plan(graph, weights);
         let fused = fused_mlp_plan(graph, weights, &swiglu, geometry);
-        let fused_downs = fused.values().map(|&(.., down)| down).collect();
+        let fused_downs: BTreeSet<usize> = fused.values().map(|&(.., down)| down).collect();
+        let multi_linear = multi_linear_plan(graph, weights, &fused, &fused_downs, geometry.0);
         let absorbed = swiglu
             .values()
             .flat_map(|&(silu, multiply, ..)| [silu, multiply])
@@ -179,6 +188,7 @@ impl MlpPlan {
             swiglu,
             fused,
             fused_downs,
+            multi_linear,
             absorbed,
             results: [graph.hidden, graph.logits],
         }
@@ -196,6 +206,57 @@ impl MlpPlan {
         self.absorbed.contains(&index)
     }
 
+    /// Record a three-way block-128 FP8 sibling projection (`Q+K+V`) starting at `index`.
+    /// When recorded, returns `Some(index + 2)` so callers skip the two trailing nodes.
+    pub(super) fn record_multi_linear(
+        &self,
+        scope: &Recording<'_>,
+        (index, nodes): (usize, &[TensorNode]),
+        arena: &super::ActivationArena,
+        weights: &ProgramWeights,
+        nvfp4: &mut nvfp4_gemm::Workspace,
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<Option<usize>> {
+        let Some(&[i0, i1, i2]) = self.multi_linear.get(&index) else {
+            return Ok(None);
+        };
+        let [n0, n1, n2] = [&nodes[i0], &nodes[i1], &nodes[i2]];
+        let width = arena.lanes();
+        let input = arena.activation(n0.inputs[0]).map_err(error)?;
+        let columns = input.len() / width;
+        let mut out_rows = Vec::with_capacity(FUSED_THREE_OUTPUTS);
+        let mut proj_weights = Vec::with_capacity(FUSED_THREE_OUTPUTS);
+        let mut out_slots = [0usize; FUSED_THREE_OUTPUTS];
+        let input_slot = arena.slot(n0.inputs[0]).map_err(error)?;
+        for (slot_idx, node) in [n0, n1, n2].into_iter().enumerate() {
+            let weight = weights
+                .projections
+                .get(&node.inputs[1])
+                .ok_or_else(|| error("fused3 projection weight"))?;
+            let out_slot = arena.slot(node.outputs[0]).map_err(error)?;
+            if out_slot == input_slot || out_slots[..slot_idx].contains(&out_slot) {
+                return Ok(None);
+            }
+            out_slots[slot_idx] = out_slot;
+            let buf = arena.activation(node.outputs[0]).map_err(error)?;
+            let row = RowMajor::new(buf, width, buf.len() / width)?;
+            if !nvfp4.fp8_block_fused3_ready(weight, row, columns) {
+                return Ok(None);
+            }
+            out_rows.push(row);
+            proj_weights.push(weight);
+        }
+        nvfp4.record_fp8_block_fused3(
+            (&weights.kernels, scope),
+            [proj_weights[0], proj_weights[1], proj_weights[2]],
+            input,
+            [out_rows[0], out_rows[1], out_rows[2]],
+            columns,
+            active_rows,
+        )?;
+        Ok(Some(i2))
+    }
+
     /// Record node `index` when the plan owns it. False leaves it to the ordinary dispatch.
     pub(super) fn record(
         &self,
@@ -204,6 +265,7 @@ impl MlpPlan {
         arena: &super::ActivationArena,
         weights: &ProgramWeights,
         nvfp4: &mut nvfp4_gemm::Workspace,
+        active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<bool> {
         if let Some(&(gate, up, down)) = self.fused.get(&index) {
             let projections = (&nodes[gate], &nodes[up], &nodes[down]);
@@ -218,7 +280,7 @@ impl MlpPlan {
         let Some(&(.., gate, up)) = self.swiglu.get(&index) else {
             return Ok(false);
         };
-        if !record_swiglu(scope, node, (gate, up), arena, weights, nvfp4)? {
+        if !record_swiglu(scope, node, (gate, up), arena, weights, nvfp4, active_rows)? {
             return Err(error("fused SwiGLU projection"));
         }
         Ok(true)
@@ -243,6 +305,119 @@ fn dataflow(graph: &infer_ir::DataflowGraph) -> Dataflow {
         }
     }
     (producer, readers)
+}
+
+fn fused3_geometry_eligible(
+    rows: usize,
+    outputs: [usize; FUSED_THREE_OUTPUTS],
+    columns: [usize; FUSED_THREE_OUTPUTS],
+) -> bool {
+    if rows < MMA_FP8_FUSED3_MIN_ROWS || !rows.is_multiple_of(MMA_FP8_FUSED3_TILE_ROWS) {
+        return false;
+    }
+    let [k0, k1, k2] = columns;
+    if k0 == 0 || k0 != k1 || k1 != k2 || !k0.is_multiple_of(FP8_BLOCK_COLUMNS) {
+        return false;
+    }
+    if outputs
+        .iter()
+        .any(|&n| n == 0 || !n.is_multiple_of(FP8_BLOCK_COLUMNS))
+    {
+        return false;
+    }
+    let Some(n_sum) = outputs
+        .iter()
+        .try_fold(0usize, |acc, &n| acc.checked_add(n))
+    else {
+        return false;
+    };
+    let Some(weight_bytes) = n_sum.checked_mul(k0) else {
+        return false;
+    };
+    let ctas = (n_sum / FP8_BLOCK_COLUMNS).saturating_mul(rows / MMA_FP8_FUSED3_TILE_ROWS);
+    weight_bytes <= MMA_FP8_FUSED3_MAX_WEIGHT_BYTES && ctas >= MMA_FP8_FUSED3_SATURATION_CTAS
+}
+
+fn multi_linear_plan(
+    graph: &infer_ir::DataflowGraph,
+    weights: &ProgramWeights,
+    fused: &BTreeMap<usize, FusedMlp>,
+    fused_downs: &BTreeSet<usize>,
+    rows: usize,
+) -> BTreeMap<usize, MultiLinear> {
+    use infer_ir::TensorOp;
+    let mut plan = BTreeMap::new();
+    if weights.fusion.is_some()
+        || rows < MMA_FP8_FUSED3_MIN_ROWS
+        || !rows.is_multiple_of(MMA_FP8_FUSED3_TILE_ROWS)
+    {
+        return plan;
+    }
+    let fused_covered: BTreeSet<usize> = fused
+        .values()
+        .flat_map(|&(gate, up, _)| [gate, up])
+        .chain(fused_downs.iter().copied())
+        .collect();
+    let eligible_linear =
+        |idx: usize, shared_input: infer_core::TensorId| -> Option<(usize, usize)> {
+            if fused_covered.contains(&idx) {
+                return None;
+            }
+            let node = graph.nodes.get(idx)?;
+            if node.op != TensorOp::Linear
+                || !node.states.is_empty()
+                || node.inputs.len() != 2
+                || node.outputs.len() != 1
+                || node.inputs[0] != shared_input
+                || graph.logits == Some(node.outputs[0])
+                || weights.constants.contains_key(&node.inputs[0])
+            {
+                return None;
+            }
+            if weights.activation_quantization(node.inputs[1])
+                != Some(program::ActivationQuantization::Fp8Token)
+            {
+                return None;
+            }
+            let Some(ProjectionWeight::Fp8Block(w, _, Some(_))) =
+                weights.projections.get(&node.inputs[1])
+            else {
+                return None;
+            };
+            let [outputs, columns] = w.shape();
+            if outputs == 0
+                || !outputs.is_multiple_of(FP8_BLOCK_COLUMNS)
+                || !columns.is_multiple_of(FP8_BLOCK_COLUMNS)
+            {
+                return None;
+            }
+            Some((outputs, columns))
+        };
+    let mut idx = 0usize;
+    while idx + 2 < graph.nodes.len() {
+        let node0 = &graph.nodes[idx];
+        let Some(input_id) =
+            (node0.op == TensorOp::Linear && node0.inputs.len() == 2).then_some(node0.inputs[0])
+        else {
+            idx += 1;
+            continue;
+        };
+        let (Some((n0, k0)), Some((n1, k1)), Some((n2, k2))) = (
+            eligible_linear(idx, input_id),
+            eligible_linear(idx + 1, input_id),
+            eligible_linear(idx + 2, input_id),
+        ) else {
+            idx += 1;
+            continue;
+        };
+        if fused3_geometry_eligible(rows, [n0, n1, n2], [k0, k1, k2]) {
+            plan.insert(idx, [idx, idx + 1, idx + 2]);
+            idx += FUSED_THREE_OUTPUTS;
+        } else {
+            idx += 1;
+        }
+    }
+    plan
 }
 
 /// Gate, up and down node indices of a gated MLP recorded as one fused gate/up pass.
@@ -391,6 +566,7 @@ fn record_swiglu(
     arena: &super::ActivationArena,
     weights: &ProgramWeights,
     nvfp4: &mut nvfp4_gemm::Workspace,
+    active_rows: Option<Buffer<'_, i32>>,
 ) -> Result<bool> {
     let weight = weights
         .projections
@@ -418,13 +594,13 @@ fn record_swiglu(
         Some(program::ActivationQuantization::Fp8Token)
             if matches!(weight, ProjectionWeight::Fp8Block(..)) =>
         {
-            nvfp4.record_swiglu_fp8_input(
+            nvfp4.record_swiglu_fp8_input_active(
                 (&weights.kernels, scope),
                 weight,
-                gate,
-                up,
+                (gate, up),
                 output,
                 columns,
+                active_rows,
             )?;
             Ok(true)
         }
@@ -432,11 +608,11 @@ fn record_swiglu(
     }
 }
 
-/// Zero-copy prompt GEMM: the batched input slot holds all 32 rows and the
-/// output slot is reshaped to `[32, rows]` in place; no packing kernels remain.
-/// Fp4 weights split the K loop across `PREFILL_SPLIT_K` CTAs per output tile:
-/// the prompt GEMM is latency-bound at one wave, so wider grids hide DRAM latency.
-pub(super) fn record(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Prompt Linear dispatch forwards arena, strategy workspaces, and optional active_rows metadata"
+)]
+pub(super) fn record_active(
     scope: &Recording<'_>,
     node: &TensorNode,
     arena: &super::ActivationArena,
@@ -444,6 +620,7 @@ pub(super) fn record(
     partials: &Partials,
     nvfp4: &mut nvfp4_gemm::Workspace,
     mut delegated: Option<&mut Support>,
+    active_rows: Option<Buffer<'_, i32>>,
 ) -> Result<()> {
     if weights.constants.contains_key(&node.inputs[0]) {
         return Err(error("prefill32 constant linear input"));
@@ -465,14 +642,13 @@ pub(super) fn record(
         if let Some(support) = delegated {
             support.clear_narrow_cache();
         }
-        return nvfp4_gemm::record_certified(
+        return nvfp4_gemm::record_certified_active(
             (&weights.kernels, scope),
             nvfp4,
             weight,
             quantized,
-            flat_input,
-            output,
-            columns,
+            (flat_input, output, columns),
+            active_rows,
         );
     }
     nvfp4.clear_quant_reuse();

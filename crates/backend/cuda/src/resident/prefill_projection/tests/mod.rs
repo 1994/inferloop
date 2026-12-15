@@ -1,4 +1,4 @@
-use super::{DENSE_REFERENCE, narrow_dense_layout, with_dense_reference};
+use super::{DENSE_REFERENCE, fused3_geometry_eligible, narrow_dense_layout, with_dense_reference};
 use std::panic::catch_unwind;
 
 #[test]
@@ -41,4 +41,70 @@ fn dense_reference_restores_after_nested_scope_and_unwind() {
     let failure = catch_unwind(|| with_dense_reference(|| panic!("reference unwind")));
     assert!(failure.is_err());
     assert!(!DENSE_REFERENCE.get());
+}
+
+#[test]
+fn fused3_geometry_eligibility_enforces_alignment_saturation_and_l2_budget() {
+    // 2B QKV: N=[2048, 1024, 1024], K=2048 -> 8 MiB weights, 32 CTAs per 64-row slice.
+    for rows in [256, 1024, 4096] {
+        assert!(
+            fused3_geometry_eligible(rows, [2048, 1024, 1024], [2048, 2048, 2048]),
+            "2B QKV should fuse at rows={rows}"
+        );
+    }
+    // 27B QKV: N=[4096, 2048, 2048], K=5120 -> 40 MiB <= 48 MiB, 64 CTAs per 64-row slice.
+    for rows in [128, 1024, 4096] {
+        assert!(
+            fused3_geometry_eligible(rows, [4096, 2048, 2048], [5120, 5120, 5120]),
+            "27B QKV should fuse at rows={rows}"
+        );
+    }
+    // Under-saturated grid: 2B QKV at rows=128 launches only 64 CTAs (< 128).
+    assert!(!fused3_geometry_eligible(
+        128,
+        [2048, 1024, 1024],
+        [2048, 2048, 2048],
+    ));
+    // Over 48 MiB L2 weight budget (e.g., 27B Gate/Up-scale triple).
+    assert!(!fused3_geometry_eligible(
+        1024,
+        [4096, 4096, 4096],
+        [5120, 5120, 5120],
+    ));
+    // Mismatched K.
+    assert!(!fused3_geometry_eligible(
+        1024,
+        [2048, 1024, 1024],
+        [2048, 2048, 1024],
+    ));
+    // Unaligned N or K.
+    assert!(!fused3_geometry_eligible(
+        1024,
+        [2048, 1024, 1088],
+        [2048, 2048, 2048],
+    ));
+    assert!(!fused3_geometry_eligible(
+        1024,
+        [2048, 1024, 1024],
+        [2112, 2112, 2112],
+    ));
+    // Small or unaligned rows.
+    for bad_rows in [0, 64, 192, 1036] {
+        assert!(!fused3_geometry_eligible(
+            bad_rows,
+            [2048, 1024, 1024],
+            [2048, 2048, 2048],
+        ));
+    }
+    // Zero dimensions.
+    assert!(!fused3_geometry_eligible(
+        1024,
+        [2048, 0, 1024],
+        [2048, 2048, 2048],
+    ));
+    assert!(!fused3_geometry_eligible(
+        1024,
+        [2048, 1024, 1024],
+        [0, 0, 0],
+    ));
 }
