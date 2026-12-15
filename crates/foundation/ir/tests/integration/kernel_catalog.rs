@@ -352,3 +352,26 @@ fn no_dimension_set_holds_zero() {
         assert!(set.contains(8), "{set:?}");
     }
 }
+
+/// A query-group bound admits only shapes whose query heads split evenly over the KV heads
+/// into a group within the bound; an uneven split or zero KV heads is never accepted.
+#[test]
+fn query_groups_must_split_evenly_within_the_bound() {
+    let grouped = CellGeometry {
+        query_group: DimSet::UpTo(4),
+        ..CellGeometry::ANY
+    };
+    let shape = |query_heads, kv_heads| AttentionGeometry {
+        query_heads,
+        kv_heads,
+        head_dim: 128,
+        lanes: 1,
+        page_tokens: None,
+    };
+    assert!(grouped.accepts(&shape(8, 2)));
+    assert!(!grouped.accepts(&shape(16, 2)));
+    for uneven in [shape(6, 4), shape(4, 0)] {
+        assert!(!grouped.accepts(&uneven));
+        assert!(!CellGeometry::ANY.accepts(&uneven));
+    }
+}

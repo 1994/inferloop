@@ -111,6 +111,10 @@ pub enum Rejection {
     KvEncoding(KvCacheEncoding),
     QueryHeads(usize),
     KvHeads(usize),
+    QueryGroup {
+        query_heads: usize,
+        kv_heads: usize,
+    },
     HeadDim(usize),
     Lanes(usize),
     PageTokens(usize),
@@ -146,6 +150,13 @@ impl fmt::Display for Rejection {
             Self::KvEncoding(kv) => write!(f, "does not read {} KV", kv.label()),
             Self::QueryHeads(heads) => write!(f, "{heads} query heads not instantiated"),
             Self::KvHeads(heads) => write!(f, "{heads} KV heads not instantiated"),
+            Self::QueryGroup {
+                query_heads,
+                kv_heads,
+            } => write!(
+                f,
+                "{query_heads} query heads over {kv_heads} KV heads not supported"
+            ),
             Self::HeadDim(dim) => write!(f, "head dim {dim} not instantiated"),
             Self::Lanes(lanes) => write!(f, "{lanes} rows per launch not supported"),
             Self::PageTokens(tokens) => write!(f, "page size {tokens} not supported"),
@@ -171,6 +182,12 @@ impl CellGeometry {
                 rejections.push(rejection(value));
             }
         }
+        if !self.accepts_group(shape) {
+            rejections.push(Rejection::QueryGroup {
+                query_heads: shape.query_heads,
+                kv_heads: shape.kv_heads,
+            });
+        }
         if let Some(tokens) = shape.page_tokens
             && !self.page_tokens.contains(tokens)
         {
@@ -178,11 +195,24 @@ impl CellGeometry {
         }
     }
 
+    /// Whether the query heads split evenly over the KV heads into an accepted group size.
+    fn accepts_group(&self, shape: &AttentionGeometry) -> bool {
+        shape
+            .query_heads
+            .checked_rem(shape.kv_heads)
+            .is_some_and(|rest| rest == 0)
+            && shape
+                .query_heads
+                .checked_div(shape.kv_heads)
+                .is_some_and(|group| self.query_group.contains(group))
+    }
+
     /// Whether this geometry accepts `shape`.
     #[must_use]
     pub fn accepts(&self, shape: &AttentionGeometry) -> bool {
         self.query_heads.contains(shape.query_heads)
             && self.kv_heads.contains(shape.kv_heads)
+            && self.accepts_group(shape)
             && self.head_dims.contains(shape.head_dim)
             && self.lanes.contains(shape.lanes)
             && shape

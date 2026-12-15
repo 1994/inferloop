@@ -1,13 +1,18 @@
+use crate::contract::attention::{STACKED_LANE_ROWS, VERIFY_LANES};
 use crate::contract::catalog::{
-    ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16, CELLS, PROJECTION,
-    PROJECTION_FP8_GEMV_NATIVE, catalog,
+    ATTENTION, ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_FLASHINFER_BF16,
+    ATTENTION_PREFILL_FLASHINFER_F16, ATTENTION_VERIFY_GROUPED, CANONICAL_MAX_HEAD_DIM, CELLS,
+    KV_PAGE_TOKENS, PROJECTION, PROJECTION_FP8_GEMV_NATIVE, catalog,
 };
 use crate::contract::target::{Arch, COMPATIBILITY, CompatibilityRow};
 use infer_core::Result;
 use infer_ir::kernel_catalog::{
-    ArtifactSet, CellScenario, CellTarget, CudaTarget, NumericProfile, Phase, TargetDevice,
+    ArtifactSet, AttentionGeometry, CellScenario, CellTarget, CudaTarget, KernelCatalog,
+    KernelCell, NumericProfile, Phase, Rejection, TargetDevice,
 };
-use infer_ir::{KernelTierStatus, VendorLibAvailability};
+use infer_ir::{
+    KernelCompatibilityEntry, KernelTierStatus, KvCacheEncoding, VendorLibAvailability,
+};
 
 #[test]
 fn declarations_form_a_valid_catalog() -> Result<()> {
@@ -81,41 +86,71 @@ fn compatibility_summary_agrees_with_baseline_resolution() -> Result<()> {
                         continue;
                     };
                     let first = cells[0];
-                    let phase = first.phases().iter().next().expect("declared phase");
-                    let scenario = CellScenario {
-                        family: first.family(),
-                        phase,
-                        profile: first.profiles()[0],
-                        kv: None,
-                        attention: None,
-                    };
-                    let leads = catalog.cells().iter().find(|cell| {
-                        cell.family() == first.family()
-                            && cell.phases().contains(phase)
-                            && cell.profiles().contains(&first.profiles()[0])
-                    });
-                    if leads.map(|cell| cell.id()) != Some(first.id()) {
-                        continue;
-                    }
-                    let resolved = catalog.resolve(&scenario, &target).ok();
-                    match entry.status {
-                        KernelTierStatus::Unsupported => assert!(
-                            resolved.is_none(),
-                            "{} on {arch:?}/{driver_api}",
-                            entry.family
-                        ),
-                        KernelTierStatus::Active | KernelTierStatus::Fallback => assert_eq!(
-                            resolved.map(|r| r.cell.label()),
-                            Some(entry.variant.as_str()),
-                            "{} on {arch:?}/{driver_api}",
-                            entry.family
-                        ),
+                    for phase in first.phases().iter() {
+                        for &profile in first.profiles() {
+                            check_summarized_point(&catalog, &target, entry, first, phase, profile);
+                        }
                     }
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Every cell the summary lists is a registered catalog cell.
+#[test]
+fn every_summarized_cell_is_registered() -> Result<()> {
+    let catalog = catalog()?;
+    for row in COMPATIBILITY {
+        if let CompatibilityRow::Cells { cells, .. } = row {
+            for cell in *cells {
+                assert!(
+                    catalog.cells().iter().any(|known| known.id() == cell.id()),
+                    "{} is summarized but not in CELLS",
+                    cell.id().as_str()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The summary's status for `entry` agrees with resolving `first`'s `(phase, profile)` point,
+/// unless another cell leads that point.
+fn check_summarized_point(
+    catalog: &KernelCatalog,
+    target: &CellTarget,
+    entry: &KernelCompatibilityEntry,
+    first: &KernelCell,
+    phase: Phase,
+    profile: NumericProfile,
+) {
+    let scenario = CellScenario {
+        family: first.family(),
+        phase,
+        profile,
+        kv: None,
+        attention: None,
+    };
+    let leads = catalog.cells().iter().find(|cell| {
+        cell.family() == first.family()
+            && cell.phases().contains(phase)
+            && cell.profiles().contains(&profile)
+    });
+    if leads.map(|cell| cell.id()) != Some(first.id()) {
+        return;
+    }
+    let resolved = catalog.resolve(&scenario, target).ok();
+    let point = format!("{} {phase:?} {profile:?} on {target:?}", entry.family);
+    match entry.status {
+        KernelTierStatus::Unsupported => assert!(resolved.is_none(), "{point}"),
+        KernelTierStatus::Active | KernelTierStatus::Fallback => assert_eq!(
+            resolved.map(|r| r.cell.label()),
+            Some(entry.variant.as_str()),
+            "{point}"
+        ),
+    }
 }
 
 /// The decode GEMV reads both FP8 weight contracts, so both resolve to it rather than to an
@@ -138,5 +173,112 @@ fn decode_gemv_serves_block_and_channel_fp8_weights() -> Result<()> {
             "{profile:?}"
         );
     }
+    Ok(())
+}
+
+/// A paged attention point on an `sm_80` device.
+fn attention_point(
+    phase: Phase,
+    profile: NumericProfile,
+    kv: KvCacheEncoding,
+    shape: AttentionGeometry,
+) -> (CellScenario, CellTarget) {
+    let scenario = CellScenario {
+        family: ATTENTION,
+        phase,
+        profile,
+        kv: Some(kv),
+        attention: Some(shape),
+    };
+    (
+        scenario,
+        CellTarget::cuda_architecture(Arch::from_sm(8, 0).capability()),
+    )
+}
+
+const fn shape(
+    query_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    lanes: usize,
+) -> AttentionGeometry {
+    AttentionGeometry {
+        query_heads,
+        kv_heads,
+        head_dim,
+        lanes,
+        page_tokens: Some(KV_PAGE_TOKENS),
+    }
+}
+
+/// Paged decode reads every paged KV encoding, in both activation profiles, up to the
+/// canonical head width.
+#[test]
+fn paged_decode_resolves_every_kv_encoding_up_to_the_canonical_width() -> Result<()> {
+    let catalog = catalog()?;
+    for profile in [NumericProfile::BF16, NumericProfile::FP16] {
+        for kv in [
+            KvCacheEncoding::F32,
+            KvCacheEncoding::F16,
+            KvCacheEncoding::Bf16,
+            KvCacheEncoding::Fp8E4m3,
+        ] {
+            let (scenario, target) =
+                attention_point(Phase::Decode, profile, kv, shape(16, 2, 256, 1));
+            assert_eq!(
+                catalog.resolve(&scenario, &target)?.cell.id(),
+                ATTENTION_DECODE_SPLIT_KV.id(),
+                "{profile:?} {kv:?}"
+            );
+        }
+    }
+    let too_wide = shape(16, 2, CANONICAL_MAX_HEAD_DIM + 1, 1);
+    let (scenario, target) = attention_point(
+        Phase::Decode,
+        NumericProfile::BF16,
+        KvCacheEncoding::Bf16,
+        too_wide,
+    );
+    assert!(catalog.resolve(&scenario, &target).is_err());
+    Ok(())
+}
+
+/// Grouped verify takes exactly the verify lane count, and only query groups that fit one
+/// lane's rows of the stacked scratch; anything else is a named rejection, not another kernel.
+#[test]
+fn grouped_verify_rejects_other_lane_counts_and_oversized_query_groups() -> Result<()> {
+    let catalog = catalog()?;
+    let fits = shape(STACKED_LANE_ROWS * 2, 2, 128, VERIFY_LANES);
+    let (scenario, target) = attention_point(
+        Phase::Verify,
+        NumericProfile::FP16,
+        KvCacheEncoding::Bf16,
+        fits,
+    );
+    assert_eq!(
+        catalog.resolve(&scenario, &target)?.cell.id(),
+        ATTENTION_VERIFY_GROUPED.id()
+    );
+    let rejected = |shape: AttentionGeometry| {
+        let (scenario, target) = attention_point(
+            Phase::Verify,
+            NumericProfile::BF16,
+            KvCacheEncoding::Bf16,
+            shape,
+        );
+        assert!(catalog.resolve(&scenario, &target).is_err());
+        ATTENTION_VERIFY_GROUPED.scenario_rejections(&scenario)
+    };
+    for lanes in [1, VERIFY_LANES + 1] {
+        assert_eq!(rejected(shape(8, 2, 128, lanes)), [Rejection::Lanes(lanes)]);
+    }
+    let wide_group = shape(STACKED_LANE_ROWS * 2 + 2, 1, 128, VERIFY_LANES);
+    assert_eq!(
+        rejected(wide_group),
+        [Rejection::QueryGroup {
+            query_heads: STACKED_LANE_ROWS * 2 + 2,
+            kv_heads: 1
+        }]
+    );
     Ok(())
 }

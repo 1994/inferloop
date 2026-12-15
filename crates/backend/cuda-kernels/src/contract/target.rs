@@ -251,12 +251,12 @@ pub const COMPATIBILITY: &[CompatibilityRow] = &[
     },
     CompatibilityRow::Cells {
         family: "paged_decode",
-        recipe: "bf16",
+        recipe: "bf16/fp16",
         cells: &[&ATTENTION_DECODE_SPLIT_KV],
     },
     CompatibilityRow::Cells {
         family: "grouped_verify",
-        recipe: "bf16",
+        recipe: "bf16/fp16",
         cells: &[&ATTENTION_VERIFY_GROUPED],
     },
 ];
