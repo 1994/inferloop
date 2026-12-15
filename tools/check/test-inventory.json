@@ -21,7 +21,7 @@
     "backend/cuda-kernels": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 80,
+      "src_near": 83,
       "tests": 0
     },
     "backend/kernel-api": {
@@ -100,7 +100,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 18,
-      "tests": 54
+      "tests": 55
     },
     "foundation/sampling": {
       "benches": 0,
@@ -288,11 +288,11 @@
     }
   ],
   "totals": {
-    "all": 1972,
+    "all": 1976,
     "benches": 0,
-    "src": 1451,
+    "src": 1454,
     "src_inline": 0,
-    "src_near": 1451,
-    "tests": 521
+    "src_near": 1454,
+    "tests": 522
   }
 }
