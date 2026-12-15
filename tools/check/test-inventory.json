@@ -117,13 +117,13 @@
     "package": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 115,
+      "src_near": 117,
       "tests": 82
     },
     "quality": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 3,
+      "src_near": 2,
       "tests": 0
     },
     "realtime": {
@@ -160,7 +160,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 5,
-      "tests": 47
+      "tests": 50
     },
     "speculation": {
       "benches": 0,
@@ -195,7 +195,7 @@
     "workloads": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 16,
+      "src_near": 17,
       "tests": 0
     }
   },
@@ -270,11 +270,11 @@
     }
   ],
   "totals": {
-    "all": 1959,
+    "all": 1964,
     "benches": 0,
-    "src": 1454,
+    "src": 1456,
     "src_inline": 0,
-    "src_near": 1454,
-    "tests": 505
+    "src_near": 1456,
+    "tests": 508
   }
 }
