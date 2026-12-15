@@ -17,10 +17,10 @@ infer-models.workspace = true
 infer-model-input.workspace = true
 infer-model-recipes.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
-sha2.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
 tokenizers.workspace = true
-regex.workspace = true
 
 [[example]]
 name = "config-graph"

@@ -84,7 +84,7 @@ fn full_model_parallel_quantization_census() -> Result<()> {
         .map_err(|e| Error::invalid(e.to_string()))?;
     assert!([64, 256].contains(&width));
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         model,
         ModelId::ONE,

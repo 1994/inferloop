@@ -341,7 +341,7 @@ fn a_thinker_component_directory_imports_with_unprefixed_tensors() -> Result<()>
 #[test]
 fn both_layouts_resolve_to_the_omni_family_rather_than_plain_qwen() -> Result<()> {
     for config in [combined(), component()] {
-        let provider = default_registry().resolve(config.as_bytes())?;
+        let provider = default_registry()?.resolve(config.as_bytes())?;
         assert_eq!(provider.metadata().name, "qwen-omni-hf-config");
     }
     Ok(())
@@ -533,7 +533,7 @@ fn split_directory_package_imports_all_three_omni_stages() -> Result<()> {
         create_dir_all(root.join(dir)).unwrap();
         write(root.join(dir).join("config.json"), cfg).unwrap();
     }
-    let probe = PackageProbe::open_with(default_registry(), &root, ModelId::ONE)?;
+    let probe = PackageProbe::open_with(default_registry()?, &root, ModelId::ONE)?;
     let pipeline = probe.provider().pipeline(probe.imported())?;
     assert_omni_three_stage_pipeline(
         &pipeline,
@@ -560,7 +560,7 @@ fn incomplete_split_directory_is_rejected() {
         create_dir_all(root.join(dir)).unwrap();
         write(root.join(dir).join("config.json"), cfg).unwrap();
     }
-    let error = PackageProbe::open_with(default_registry(), &root, ModelId::ONE).err();
+    let error = PackageProbe::open_with(default_registry().unwrap(), &root, ModelId::ONE).err();
     assert_eq!(error.map(|e| e.code), Some(ErrorCode::InvalidInput));
     remove_dir_all(root).unwrap();
 }

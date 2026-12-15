@@ -25,7 +25,7 @@ fn checkpoint_fixture() -> Result<LoadedModel> {
     CudaDevice::enable_kernel_cache()?;
     let path = var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,

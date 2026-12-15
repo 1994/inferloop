@@ -258,7 +258,7 @@ fn actual_norm_fp4_quant_screen() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         device.clone(),
         var("INFER_TEST_MODEL")?,
         ModelId::ONE,

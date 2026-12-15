@@ -19,8 +19,12 @@ mod fixtures {
         config: MetalConfig,
         runtime: RuntimeConfig,
     ) -> (Engine<MetalBackend>, KernelRegistry) {
-        let mut p =
-            ModelPackage::open_with(default_registry(), root(), ModelId::new(1).unwrap()).unwrap();
+        let mut p = ModelPackage::open_with(
+            default_registry().unwrap(),
+            root(),
+            ModelId::new(1).unwrap(),
+        )
+        .unwrap();
         let backend = MetalBackend::from_package(&mut p, config).unwrap();
         let model = backend.model().clone();
         let mut kernels = KernelRegistry::default();
@@ -257,8 +261,12 @@ fn metal_physical_admission_failure_leaves_no_logical_or_device_state() {
     if !MetalBackend::available() {
         return;
     }
-    let mut package =
-        ModelPackage::open_with(default_registry(), root(), ModelId::new(1).unwrap()).unwrap();
+    let mut package = ModelPackage::open_with(
+        default_registry().unwrap(),
+        root(),
+        ModelId::new(1).unwrap(),
+    )
+    .unwrap();
     let memory = package.manifest.host_f32_bytes + package.graph.scratch_elements as u64 * 4 + 4;
     let model = package.imported.model.clone();
     let weights = package.load_host_weights(1024 * 1024).unwrap();
@@ -423,8 +431,12 @@ fn automatic_kv_pool_leaves_one_decode_batch_of_private_state() {
         return;
     }
     let open = |memory_bytes: u64| {
-        let mut package =
-            ModelPackage::open_with(default_registry(), root(), ModelId::new(1).unwrap()).unwrap();
+        let mut package = ModelPackage::open_with(
+            default_registry().unwrap(),
+            root(),
+            ModelId::new(1).unwrap(),
+        )
+        .unwrap();
         let model = package.imported.model.clone();
         let weights = package.load_host_weights(1024 * 1024).unwrap();
         let backend = MetalBackend::new(

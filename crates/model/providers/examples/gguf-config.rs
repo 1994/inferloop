@@ -10,8 +10,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .next()
         .ok_or("usage: gguf-config <text.gguf> [mmproj.gguf]")?;
     let package = match arguments.next() {
-        Some(mmproj) => GgufPackage::open_with_vision(default_registry(), text, mmproj)?,
-        None => GgufPackage::open_in(default_registry(), text)?,
+        Some(mmproj) => GgufPackage::open_with_vision(default_registry()?, text, mmproj)?,
+        None => GgufPackage::open_in(default_registry()?, text)?,
     };
     println!("{}", String::from_utf8_lossy(package.config()));
     println!(

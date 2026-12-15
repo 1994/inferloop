@@ -122,6 +122,7 @@ fn the_synthesized_config_imports_as_the_hybrid_with_its_mtp_head() {
     assert_eq!(text["rope_parameters"]["partial_rotary_factor"], 0.25);
     assert_eq!(value["tie_word_embeddings"], true);
     let imported = infer_model_providers::default_registry()
+        .unwrap()
         .resolve(&config)
         .unwrap()
         .import(infer_core::ModelId::ONE, &config)
@@ -165,6 +166,7 @@ fn tiled_value_heads_are_declared_and_reach_the_delta_op() {
     let value: serde_json::Value = serde_json::from_slice(&config).unwrap();
     assert_eq!(value["text_config"]["linear_value_head_order"], "tiled");
     let provider = infer_model_providers::default_registry()
+        .unwrap()
         .resolve(&config)
         .unwrap();
     let imported = provider.import(infer_core::ModelId::ONE, &config).unwrap();

@@ -9,10 +9,13 @@ use std::path::Path;
 #[test]
 fn packed_expert_views_are_bounded_and_match_individual_weights() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples");
-    let mut ordinary =
-        QuantizedPackage::open_with(default_registry(), root.join("qwen-moe-tiny"), ModelId::ONE)?;
+    let mut ordinary = QuantizedPackage::open_with(
+        default_registry()?,
+        root.join("qwen-moe-tiny"),
+        ModelId::ONE,
+    )?;
     let mut packed = QuantizedPackage::open_with(
-        default_registry(),
+        default_registry()?,
         root.join("qwen-moe-packed-tiny"),
         ModelId::ONE,
     )?;
@@ -35,7 +38,7 @@ fn packed_expert_views_are_bounded_and_match_individual_weights() -> Result<()> 
 #[test]
 fn fused_linear_projection_rejects_out_of_range_gather_rows() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-next-moe-tiny");
-    let mut package = QuantizedPackage::open_with(default_registry(), root, ModelId::ONE)?;
+    let mut package = QuantizedPackage::open_with(default_registry()?, root, ModelId::ONE)?;
     let mut source = package.weights["layers.0.linear_attn.in_proj_z.weight"]
         .data()
         .clone();
@@ -49,7 +52,7 @@ fn fused_linear_projection_rejects_out_of_range_gather_rows() -> Result<()> {
 #[test]
 fn column_views_gather_each_row_slice() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-moe-tiny");
-    let mut package = QuantizedPackage::open_with(default_registry(), root, ModelId::ONE)?;
+    let mut package = QuantizedPackage::open_with(default_registry()?, root, ModelId::ONE)?;
     let source = package
         .weights
         .values()
@@ -92,7 +95,7 @@ fn column_views_gather_each_row_slice() -> Result<()> {
 #[test]
 fn default_kv_cache_resolves_declaration_then_checkpoint_dtype() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-moe-tiny");
-    let mut package = QuantizedPackage::open_with(default_registry(), root, ModelId::ONE)?;
+    let mut package = QuantizedPackage::open_with(default_registry()?, root, ModelId::ONE)?;
     let cases = [
         (
             Some(TensorDtype::F8E4m3),

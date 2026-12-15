@@ -46,6 +46,8 @@ class OwnershipTests(unittest.TestCase):
             ("crates/model/package", "infer-model-input"),
             ("crates/model/providers", "infer-compiler"),
             ("crates/engine/runtime", "infer-models"),
+            ("crates/engine/runtime", "infer-model-providers"),
+            ("crates/service/frontdoor", "infer-model-providers"),
             ("crates/engine/scheduler", "infer-kernel-api"),
             ("crates/engine/state", "infer-backend-cuda"),
             ("crates/foundation/spi", "infer-runtime"),

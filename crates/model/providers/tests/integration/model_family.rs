@@ -93,7 +93,7 @@ fn qwen3_embedding_resolves_as_headless_causal_decoder_with_last_pooling() -> Re
         "rms_norm_eps": 1e-6,
         "rope_theta": 1000000.0
     }"#;
-    let provider = default_registry().resolve(config)?;
+    let provider = default_registry()?.resolve(config)?;
     let imported = provider.import(ModelId::ONE, config)?;
     let model = &imported.model;
     assert_eq!(model.backbone, BackboneKind::Decoder);

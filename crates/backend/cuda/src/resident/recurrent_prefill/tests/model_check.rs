@@ -34,7 +34,7 @@ fn checkpoint_ordered_recurrence_agrees_with_scalar_on_predictions() -> Result<(
     }
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,

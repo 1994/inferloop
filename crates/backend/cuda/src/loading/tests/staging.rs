@@ -9,7 +9,7 @@ const ONE_BYTE: u64 = 1;
 
 fn example(name: &str) -> Result<QuantizedPackage> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples");
-    QuantizedPackage::open_with(default_registry(), root.join(name), ModelId::ONE)
+    QuantizedPackage::open_with(default_registry()?, root.join(name), ModelId::ONE)
 }
 
 #[test]

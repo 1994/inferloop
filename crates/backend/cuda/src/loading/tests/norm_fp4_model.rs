@@ -37,7 +37,7 @@ fn checkpoint_bits(profile: AttentionProfile, width: usize, narrow: usize) -> Re
             .map_err(|e| Error::invalid(e.to_string()))?;
     assert_eq!(tokens.len(), 1025);
     let mut loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,

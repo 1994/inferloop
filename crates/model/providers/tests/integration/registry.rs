@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 #[test]
 fn builtin_registry_resolves_the_shipped_configuration() -> Result<()> {
-    let provider = default_registry().resolve(include_bytes!(concat!(
+    let provider = default_registry()?.resolve(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../examples/qwen3.8-27b/config.json"
     )))?;

@@ -30,7 +30,7 @@ pub fn run() -> Result<(), Box<dyn StdError>> {
     let assets = infer_model_providers::open_text_assets(&root, 4096)?;
     let prompt = prompt(&assets)?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         &root,
         ModelId::ONE,

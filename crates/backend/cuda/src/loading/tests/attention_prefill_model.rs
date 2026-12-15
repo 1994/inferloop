@@ -229,7 +229,7 @@ fn checkpoint_attention_full_f64_and_original_append() -> Result<()> {
             .map_err(|e| Error::invalid(e.to_string()))?;
     assert_eq!(tokens.len(), 511);
     let mut loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,

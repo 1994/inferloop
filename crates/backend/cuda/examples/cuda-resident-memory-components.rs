@@ -4,7 +4,6 @@ use std::error::Error as StdError;
 #[cfg(cuda_backend)]
 mod profile {
     use cuda_core::Device;
-    use infer_model_providers::default_registry;
     use infer_backend_cuda::{
         device::CudaDevice,
         loading::{LoadOptions, LoadedModel},
@@ -12,6 +11,7 @@ mod profile {
     };
     use infer_core::{Error, ModelId};
     use infer_ir::OutputReadout;
+    use infer_model_providers::default_registry;
     use serde::Serialize;
     use serde_json::json;
     use std::env::args as env_args;
@@ -212,7 +212,7 @@ mod profile {
         let share = scaled as u64;
         let limit = share.min(before.driver_free.saturating_sub(GIB));
         let loaded = LoadedModel::open(
-            default_registry(),
+            default_registry()?,
             query.clone(),
             model,
             ModelId::ONE,

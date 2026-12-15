@@ -64,7 +64,7 @@ fn env(name: &str) -> Result<String> {
 fn fixture(recurrent_profile: RecurrentProfile) -> Result<CudaExecutor> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         env("INFER_TEST_MODEL")?,
         ModelId::ONE,

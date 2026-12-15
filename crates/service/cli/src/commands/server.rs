@@ -73,7 +73,7 @@ pub fn serve(options: ServeOptions, backend_choice: backend::Selection) -> Resul
     }
     let source = package
         .as_deref()
-        .map(|root| PackageSource::open_with(default_registry(), root))
+        .map(|root| PackageSource::open_with(default_registry()?, root))
         .transpose()?;
     let assets = text_assets(engine.model().max_sequence, source.as_ref())?;
     // Text only when the loaded model encodes no media: it has no encoder, or every one it has
@@ -91,7 +91,7 @@ pub fn serve(options: ServeOptions, backend_choice: backend::Selection) -> Resul
     } else {
         source
             .as_ref()
-            .map(|source| multimodal_assets_from_source(default_registry(), source))
+            .map(|source| multimodal_assets_from_source(default_registry()?, source))
             .transpose()?
             .flatten()
             .map(|assets| {
@@ -165,7 +165,7 @@ fn text_assets(
 ) -> Result<Option<Arc<infer_model_input::TextAssets>>> {
     source
         .filter(|source| source.has_text_assets())
-        .map(|source| text_assets_from_source(default_registry(), source, max_sequence))
+        .map(|source| text_assets_from_source(default_registry()?, source, max_sequence))
         .transpose()
         .map(|assets| assets.map(Arc::new))
 }

@@ -7,7 +7,6 @@ license = "Apache-2.0"
 publish = false
 [dependencies]
 infer-model-input.workspace = true
-infer-models.workspace = true
 infer-model-providers.workspace = true
 infer-model-recipes.workspace = true
 infer-kernel-api.workspace = true

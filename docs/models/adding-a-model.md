@@ -115,7 +115,7 @@ let quantized = QuantizedPackage::open_with(&registry, root, ModelId::ONE)?;
 ## 16.6 验证清单
 
 1. **导入与图构建单测**（无需权重）：验证每个衍生品变体（生成 / 向量 / 多模态）产出的 `BackboneKind`、`heads`、`default_pooling()`、`state`、`modalities` 与 `graph()` 权重槽；验证非法或未建模配置返回 `InvalidInput`/`Unsupported`。
-2. **注册表完整性测试**：`ModelRegistry::try_builtin()` 必须零冲突通过，覆盖 `resolve`、GGUF 与 MLX 路由。
+2. **注册表完整性测试**：`infer_model_providers::builtin_registry()` 必须零冲突通过，覆盖 `resolve`、GGUF 与 MLX 路由。
 3. **元数据预检**：
    ```sh
    cargo run -p infer-cli -- inspect-model --config path/to/config.json --index path/to/model.safetensors.index.json

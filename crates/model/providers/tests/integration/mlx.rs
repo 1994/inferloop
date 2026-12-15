@@ -127,7 +127,7 @@ fn package() -> Result<PathBuf> {
 #[test]
 fn each_expert_binds_its_own_slice_of_a_quantized_switch_mlp_bank() -> Result<()> {
     let root = package()?;
-    let package = QuantizedPackage::open_with(default_registry(), &root, ModelId::ONE)?;
+    let package = QuantizedPackage::open_with(default_registry()?, &root, ModelId::ONE)?;
     for (tag, projection) in ["gate_proj", "up_proj", "down_proj"]
         .into_iter()
         .enumerate()

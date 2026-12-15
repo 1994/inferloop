@@ -82,7 +82,7 @@ fn a_file_opens_through_its_adapter() {
     let root = scratch();
     let path = root.join("draft.gguf");
     write(&path, draft()).unwrap();
-    let package = GgufPackage::open_in(default_registry(), &path).unwrap();
+    let package = GgufPackage::open_in(default_registry().unwrap(), &path).unwrap();
     assert_eq!(package.architecture(), "dflash");
     assert!(package.slots().is_empty());
     let config: serde_json::Value = serde_json::from_slice(package.config()).unwrap();
@@ -124,21 +124,21 @@ fn an_output_scale_maps_beside_the_weight_it_scales() {
     let root = scratch();
     let path = root.join("scaled.gguf");
     write(&path, scaled_draft("fc.scale", GgufType::F32)).unwrap();
-    let package = GgufPackage::open_in(default_registry(), &path).unwrap();
+    let package = GgufPackage::open_in(default_registry().unwrap(), &path).unwrap();
     let scale = &package.slots()["fc.weight.output_scale"];
     assert_eq!(scale.source, "fc.scale");
     assert_eq!(scale.dtype, GgufType::F32);
     assert_eq!(scale.shape, [1]);
 
     write(&path, scaled_draft("fc.scale", GgufType::F16)).unwrap();
-    let error = GgufPackage::open_in(default_registry(), &path)
+    let error = GgufPackage::open_in(default_registry().unwrap(), &path)
         .map(|_| ())
         .unwrap_err();
     assert!(error.message.contains("must be F32"), "{error:?}");
 
     // A `.scale` beside no weight is an ordinary tensor, which this adapter does not map.
     write(&path, scaled_draft("other.scale", GgufType::F32)).unwrap();
-    let error = GgufPackage::open_in(default_registry(), &path)
+    let error = GgufPackage::open_in(default_registry().unwrap(), &path)
         .map(|_| ())
         .unwrap_err();
     assert!(error.message.contains("unmapped"), "{error:?}");
@@ -153,7 +153,7 @@ fn an_architecture_without_an_adapter_is_unsupported() {
         MetadataValue::String("other".into()),
     )]);
     write(&path, container(&file)).unwrap();
-    let error = GgufPackage::open_in(default_registry(), &path)
+    let error = GgufPackage::open_in(default_registry().unwrap(), &path)
         .map(|_| ())
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Unsupported);
@@ -215,11 +215,12 @@ fn an_architecture_without_vision_opens_text_only_beside_an_mmproj() {
     let root = scratch();
     write(root.join("model.gguf"), draft()).unwrap();
     write(root.join("mmproj-model-f16.gguf"), b"").unwrap();
-    let package = GgufPackage::open_auto_in(default_registry(), root.join("model.gguf")).unwrap();
+    let package =
+        GgufPackage::open_auto_in(default_registry().unwrap(), root.join("model.gguf")).unwrap();
     assert!(package.vision().is_none());
     // Asking for vision explicitly still refuses.
     let error = GgufPackage::open_with_vision(
-        default_registry(),
+        default_registry().unwrap(),
         root.join("model.gguf"),
         root.join("mmproj-model-f16.gguf"),
     )

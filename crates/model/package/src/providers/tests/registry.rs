@@ -28,6 +28,33 @@ impl ModelProvider for Stub {
     }
 }
 
+/// Provider that claims the `qwen3` backbone a draft configuration also names, so a draft is
+/// rejected even where a provider would otherwise match it.
+struct Qwen3Stub;
+
+impl ModelProvider for Qwen3Stub {
+    fn metadata(&self) -> ProviderMetadata {
+        ProviderMetadata {
+            id: ProviderId::ONE,
+            name: "qwen3-stub".into(),
+            spi_version: infer_spi::SPI_VERSION,
+        }
+    }
+    fn architectures(&self) -> &'static [&'static str] {
+        &["qwen3"]
+    }
+    fn import(&self, _id: ModelId, _config: &[u8]) -> Result<ImportedModel> {
+        Err(Error::unsupported("stub imports nothing"))
+    }
+}
+
+/// A registry whose one provider claims the backbone draft configurations name.
+fn claiming_qwen3() -> Result<ModelRegistry> {
+    let mut registry = ModelRegistry::new();
+    registry.register(Arc::new(Qwen3Stub))?;
+    Ok(registry)
+}
+
 /// An omni family declares every customization in one `import` result.
 struct Omni;
 
@@ -172,8 +199,8 @@ fn unknown_architecture_names_the_extension_point() {
 }
 
 #[test]
-fn dflash2_draft_config_is_rejected_with_actionable_message() {
-    let registry = ModelRegistry::new();
+fn dflash2_draft_config_is_rejected_with_actionable_message() -> Result<()> {
+    let registry = claiming_qwen3()?;
     let Err(error) = registry.resolve(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../examples/qwen3.8-27b-dflash2/config.json"
@@ -184,11 +211,12 @@ fn dflash2_draft_config_is_rejected_with_actionable_message() {
     assert!(error.message.contains("DFlash2"), "{error}");
     assert!(error.message.contains("--package"), "{error}");
     assert!(error.message.contains("--draft-model"), "{error}");
+    Ok(())
 }
 
 #[test]
-fn generic_draft_model_architecture_is_rejected_with_actionable_message() {
-    let registry = ModelRegistry::new();
+fn generic_draft_model_architecture_is_rejected_with_actionable_message() -> Result<()> {
+    let registry = claiming_qwen3()?;
     let Err(error) =
         registry.resolve(br#"{"architectures":["EagleDraftModel"],"model_type":"qwen3"}"#)
     else {
@@ -197,6 +225,7 @@ fn generic_draft_model_architecture_is_rejected_with_actionable_message() {
     assert_eq!(error.code, ErrorCode::InvalidInput);
     assert!(error.message.contains("EagleDraftModel"), "{error}");
     assert!(error.message.contains("--draft-model"), "{error}");
+    Ok(())
 }
 
 #[test]

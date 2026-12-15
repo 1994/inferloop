@@ -43,7 +43,7 @@ fn explicit_wide_prompt_retains_narrow_tail_and_matching_mtp_draft() -> Result<(
     CudaDevice::enable_kernel_cache()?;
     let model = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         model,
         ModelId::ONE,

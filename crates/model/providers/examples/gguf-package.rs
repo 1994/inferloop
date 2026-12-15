@@ -10,7 +10,7 @@ use std::path::Path;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = args().nth(1).ok_or("usage: gguf-package <model.gguf>")?;
-    let package = GgufPackage::open_in(default_registry(), &path)?;
+    let package = GgufPackage::open_in(default_registry()?, &path)?;
     println!("slots={}", package.slots().len());
     let mut formats = BTreeMap::<&str, usize>::new();
     for slot in package.slots().values() {
@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .map_err(|error| format!("encode: {error}"))?
             .get_ids()
     );
-    let package = QuantizedPackage::open_gguf(default_registry(), Path::new(&path), ModelId::ONE)?;
+    let package = QuantizedPackage::open_gguf(default_registry()?, Path::new(&path), ModelId::ONE)?;
     let mut grouped = 0;
     for weight in package.weights.values() {
         if matches!(

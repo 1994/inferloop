@@ -14,7 +14,7 @@ fn physical_recipe_matches_real_buffers_and_reset_keeps_allocations() -> Result<
 
 fn recipe_matches_buffers(kv_cache: KvCacheEncoding) -> Result<()> {
     let mut package = infer_models::ModelPackage::open_with(
-        default_registry(),
+        default_registry()?,
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny"),
         infer_core::ModelId::ONE,
     )?;

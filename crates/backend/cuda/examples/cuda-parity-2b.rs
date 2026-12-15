@@ -12,6 +12,7 @@
 use infer_backend_cuda::device::CudaDevice;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::loading::LoadOptions;
+#[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 use std::env::args as env_args;
@@ -37,7 +38,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let (root, reference_path) = paths()?;
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         device_of(&root)?,
         &root,
         ModelId::ONE,

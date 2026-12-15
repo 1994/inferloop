@@ -12,7 +12,7 @@ use std::{path::Path, time::Duration, time::Instant};
 
 fn backend(cache: u64) -> Result<MetalBackend> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
-    let mut package = ModelPackage::open_with(default_registry(), root, ModelId::ONE)?;
+    let mut package = ModelPackage::open_with(default_registry()?, root, ModelId::ONE)?;
     MetalBackend::from_package(
         &mut package,
         MetalConfig {

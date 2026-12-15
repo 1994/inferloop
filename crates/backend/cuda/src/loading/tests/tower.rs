@@ -42,7 +42,7 @@ fn compare(got: &[f32], expected: &[f32]) -> (f64, f64) {
 fn the_audio_tower_matches_the_reference_rows() -> Result<(), Box<dyn StdError>> {
     let device = CudaDevice::new(0)?;
     let mut package =
-        QuantizedPackage::open_with(default_registry(), var("INFER_TEST_MODEL")?, ModelId::ONE)?;
+        QuantizedPackage::open_with(default_registry()?, var("INFER_TEST_MODEL")?, ModelId::ONE)?;
     let towers = LoadedTower::bind_all(&device, &mut package, |_| true)?;
     let tower = towers
         .iter()

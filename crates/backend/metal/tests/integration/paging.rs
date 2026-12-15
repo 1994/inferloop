@@ -14,8 +14,12 @@ mod fixtures {
     use super::*;
 
     pub fn load(config: MetalConfig, runtime: RuntimeConfig) -> Engine<MetalBackend> {
-        let mut p =
-            ModelPackage::open_with(default_registry(), root(), ModelId::new(1).unwrap()).unwrap();
+        let mut p = ModelPackage::open_with(
+            default_registry().unwrap(),
+            root(),
+            ModelId::new(1).unwrap(),
+        )
+        .unwrap();
         let b = MetalBackend::from_package(&mut p, config).unwrap();
         let m = b.model().clone();
         let mut r = KernelRegistry::default();
@@ -618,8 +622,12 @@ fn unsupported_kv_dtypes_are_rejected_on_metal() {
         return;
     }
     for kv_cache in [KvCacheEncoding::Fp8E4m3, KvCacheEncoding::Bf16] {
-        let mut p =
-            ModelPackage::open_with(default_registry(), root(), ModelId::new(1).unwrap()).unwrap();
+        let mut p = ModelPackage::open_with(
+            default_registry().unwrap(),
+            root(),
+            ModelId::new(1).unwrap(),
+        )
+        .unwrap();
         let config = MetalConfig {
             kv_cache,
             ..Default::default()

@@ -68,40 +68,40 @@ fn reject_standalone_draft(hints: &ArchitectureHints, names: &[String]) -> Resul
 /// Model families available to one process, keyed by architecture and container format names.
 ///
 /// A registry is data: the composition root decides which families exist and builds it with
-/// [`ModelRegistry::from_families`], and [`ModelRegistry::register_family`] adds
+/// [`ModelRegistry::try_from_families`], and [`ModelRegistry::register_family`] adds
 /// another family — together with its optional GGUF and MLX adapters — in one atomic step without
 /// touching core dispatch.
-#[derive(Default)]
 pub struct ModelRegistry {
     providers: Vec<Arc<dyn ModelProvider>>,
     gguf: GgufAdapters,
     mlx: MlxAdapters,
 }
 
+impl Default for ModelRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ModelRegistry {
+    /// A registry with no model family. It still reads the standalone draft packages this crate
+    /// owns the schema of, so a draft opens against any registry.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Registry holding `families`, plus the standalone draft GGUF adapters this crate reads.
-    ///
-    /// Registration is not validated: where two families claim one name, the earlier one
-    /// resolves it. Use [`Self::try_from_families`] to reject collisions.
-    #[must_use]
-    pub fn from_families(families: impl IntoIterator<Item = Arc<dyn ModelFamily>>) -> Self {
-        let mut registry = Self::new();
-        for family in families {
-            registry.push_family_unchecked(family);
+        let mut gguf = GgufAdapters::default();
+        gguf.push_architecture_checked(&DFLASH2);
+        Self {
+            providers: Vec::new(),
+            gguf,
+            mlx: MlxAdapters::default(),
         }
-        registry.gguf.push_architecture_checked(&DFLASH2);
-        registry
     }
 
-    /// Checked form of [`Self::from_families`].
+    /// Registry holding `families`, each registered with [`Self::register_family`].
     ///
     /// # Errors
-    /// Returns an invalid-input error if any family or format adapter collides.
+    /// Returns an invalid-input error if any family or format adapter collides, also with the
+    /// draft adapters every registry carries.
     pub fn try_from_families(
         families: impl IntoIterator<Item = Arc<dyn ModelFamily>>,
     ) -> Result<Self> {
@@ -109,7 +109,6 @@ impl ModelRegistry {
         for family in families {
             registry.register_family(family)?;
         }
-        registry.gguf.register_architecture(&DFLASH2)?;
         Ok(registry)
     }
 

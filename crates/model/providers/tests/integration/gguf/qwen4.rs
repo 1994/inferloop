@@ -129,6 +129,7 @@ fn synthesized_config_imports_and_lowers_hyper_connection_graph() {
         .config(&metadata(), &tensors, None)
         .unwrap();
     let provider = infer_model_providers::default_registry()
+        .unwrap()
         .resolve(&config)
         .unwrap();
     let imported = provider.import(infer_core::ModelId::ONE, &config).unwrap();

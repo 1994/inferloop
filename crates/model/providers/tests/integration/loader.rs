@@ -52,7 +52,7 @@ impl WeightTarget for Target {
 }
 fn package() -> Result<ModelPackage> {
     ModelPackage::open_with(
-        default_registry(),
+        default_registry()?,
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny"),
         ModelId::ONE,
     )
@@ -189,7 +189,7 @@ fn mixed_package() -> StdResult<ModelPackage, Box<dyn StdError>> {
     bytes.extend(payload);
     write(root.join("model.safetensors"), bytes)?;
     Ok(ModelPackage::open_with(
-        default_registry(),
+        default_registry()?,
         root,
         ModelId::ONE,
     )?)

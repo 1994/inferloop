@@ -37,9 +37,9 @@ const UNCLAIMED: &str = r#"{"architectures": ["Qwen3OmniMoeTalkerForConditionalG
 #[test]
 fn a_package_without_configuration_has_no_text_assets() {
     let root = temp().unwrap();
-    let source = PackageSource::open_with(default_registry(), &root).unwrap();
+    let source = PackageSource::open_with(default_registry().unwrap(), &root).unwrap();
     assert!(matches!(
-        text_assets_from_source(default_registry(), &source, 64),
+        text_assets_from_source(default_registry().unwrap(), &source, 64),
         Err(error) if error.code == ErrorCode::InvalidInput
     ));
     remove_dir_all(root).unwrap();
@@ -47,7 +47,8 @@ fn a_package_without_configuration_has_no_text_assets() {
 
 #[test]
 fn probe_detects_the_provider_and_text_assets() {
-    let probe = PackageProbe::open_with(default_registry(), fixture(), ModelId::ONE).unwrap();
+    let probe =
+        PackageProbe::open_with(default_registry().unwrap(), fixture(), ModelId::ONE).unwrap();
     assert!(probe.has_text_assets());
     assert_ne!(probe.imported().model.mixers.len(), 0);
     assert_ne!(probe.provider().metadata().name, "");
@@ -57,7 +58,7 @@ fn probe_detects_the_provider_and_text_assets() {
 fn probe_rejects_missing_config_and_unregistered_architectures() {
     let root = temp().unwrap();
     assert!(matches!(
-        PackageProbe::open_with(default_registry(), &root, ModelId::ONE),
+        PackageProbe::open_with(default_registry().unwrap(), &root, ModelId::ONE),
         Err(error) if error.code == ErrorCode::InvalidInput
     ));
     write(
@@ -66,7 +67,7 @@ fn probe_rejects_missing_config_and_unregistered_architectures() {
     )
     .unwrap();
     assert!(matches!(
-        PackageProbe::open_with(default_registry(), &root, ModelId::ONE),
+        PackageProbe::open_with(default_registry().unwrap(), &root, ModelId::ONE),
         Err(error) if error.code == ErrorCode::Unsupported
     ));
     remove_dir_all(root).unwrap();
@@ -100,8 +101,8 @@ fn text_assets_share_the_generation_defaults_of_their_source() {
         r#"{"do_sample":false}"#,
     )
     .unwrap();
-    let source = PackageSource::open_with(default_registry(), &root).unwrap();
-    let assets = text_assets_from_source(default_registry(), &source, 128).unwrap();
+    let source = PackageSource::open_with(default_registry().unwrap(), &root).unwrap();
+    let assets = text_assets_from_source(default_registry().unwrap(), &source, 128).unwrap();
     let defaults = assets
         .generation
         .resolve(&SamplingOverrides::default())
@@ -129,7 +130,7 @@ fn a_component_directory_package_reads_the_claimed_component_and_root_assets()
     )?;
     write(root.join("thinker/hf_quant_config.json"), "{}")?;
     write(root.join("tokenizer.json"), "{}")?;
-    let source = PackageSource::open_with(default_registry(), &root)?;
+    let source = PackageSource::open_with(default_registry()?, &root)?;
     assert_eq!(source.require_config()?, CLAIMED.as_bytes());
     assert!(source.has_text_assets());
     assert_eq!(source.tokenizer_json()?, Some(b"{}".as_slice()));
@@ -152,7 +153,7 @@ fn a_package_with_two_claimed_components_names_them_instead_of_guessing()
         create_dir_all(root.join(dir))?;
         write(root.join(dir).join("config.json"), CLAIMED)?;
     }
-    let error = PackageSource::open_with(default_registry(), &root).err();
+    let error = PackageSource::open_with(default_registry()?, &root).err();
     assert!(
         error.is_some_and(|error| error.message.contains(r#"["a", "b"]"#)),
         "ambiguous components are reported by name"

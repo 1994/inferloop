@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let batch = arguments
         .next()
         .map_or(Ok(1), |rows| rows.parse::<usize>())?;
-    let package = GgufPackage::open_in(default_registry(), path)?;
+    let package = GgufPackage::open_in(default_registry()?, path)?;
     let slot = package
         .slots()
         .get(&slot_name)

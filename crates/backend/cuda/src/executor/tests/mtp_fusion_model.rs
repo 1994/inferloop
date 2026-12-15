@@ -804,7 +804,7 @@ fn default_fc128_preserves_real_mtp2_model_bits() -> Result<()> {
     let table = read(&table_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,

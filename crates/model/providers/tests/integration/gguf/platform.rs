@@ -116,7 +116,7 @@ fn shared_block_names() {
 
 #[test]
 fn the_registry_names_the_adapters_it_has() {
-    let adapters = default_registry().gguf();
+    let adapters = default_registry().unwrap().gguf();
     for name in ["qwen3vl", "qwen35", "dflash"] {
         assert_eq!(adapters.architecture(name).unwrap().name(), name);
     }
@@ -130,7 +130,7 @@ fn the_registry_names_the_adapters_it_has() {
 #[test]
 fn a_registry_takes_another_adapter_once() -> infer_core::Result<()> {
     let mut registry = infer_model_providers::builtin_registry()?;
-    let qwen35 = default_registry().gguf().architecture("qwen35").unwrap();
+    let qwen35 = default_registry()?.gguf().architecture("qwen35").unwrap();
     assert!(registry.gguf_mut().register_architecture(qwen35).is_err());
     let mut empty = infer_models::ModelRegistry::new();
     empty.gguf_mut().register_architecture(qwen35).unwrap();

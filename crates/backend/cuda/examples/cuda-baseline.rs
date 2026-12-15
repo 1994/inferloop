@@ -1,3 +1,4 @@
+#[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 use std::env::args as env_args;
@@ -14,7 +15,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.len() == 2 && args[0] == "--catalog" {
         use infer_models::ProjectionCatalog;
         let model = infer_models::QuantizedPackage::open_with(
-            default_registry(),
+            default_registry()?,
             &args[1],
             infer_core::ModelId::ONE,
         )?;

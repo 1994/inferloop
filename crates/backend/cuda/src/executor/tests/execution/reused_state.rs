@@ -25,7 +25,7 @@ const DECODE_STEPS: usize = 4;
 fn fixture() -> Result<CudaExecutor> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
         ModelId::ONE,

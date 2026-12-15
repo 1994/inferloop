@@ -25,7 +25,7 @@ fn shipped() -> Result<ImportedModel> {
     });
     let config = read(Path::new(&root).join("config.json"))
         .map_err(|error| Error::invalid(error.to_string()))?;
-    let provider = default_registry().resolve(&config)?;
+    let provider = default_registry()?.resolve(&config)?;
     provider.import(ModelId::ONE, &config)
 }
 

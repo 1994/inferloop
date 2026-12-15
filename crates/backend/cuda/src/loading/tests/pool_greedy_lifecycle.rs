@@ -188,7 +188,7 @@ fn original_private_pool_gpu_greedy_lifecycle() -> Result<()> {
     assert_eq!(inputs.len(), 4);
     assert!(inputs.iter().all(|t| t.len() == 52));
     let mut loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         model,
         ModelId::ONE,

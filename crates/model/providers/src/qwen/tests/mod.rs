@@ -41,7 +41,7 @@ fn qwen3_vl_configuration_imports_with_its_image_encoder() -> Result<()> {
             }
         }"#;
     let bytes = CONFIG.as_bytes();
-    let provider = crate::default_registry().resolve(bytes)?;
+    let provider = crate::default_registry()?.resolve(bytes)?;
     assert!(provider.architectures().contains(&"qwen3_vl"));
     let imported = provider.import(ModelId::ONE, bytes)?;
     assert_eq!(imported.model.hidden_size, 2048);

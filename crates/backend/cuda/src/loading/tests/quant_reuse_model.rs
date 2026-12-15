@@ -165,7 +165,7 @@ fn shared_quantization_preserves_checkpoint_model_bits() -> Result<()> {
     let cache = read(&cache_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,

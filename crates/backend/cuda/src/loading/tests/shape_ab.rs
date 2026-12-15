@@ -19,7 +19,7 @@ fn prefill_projection_shape_ab() -> StdResult<(), Box<dyn StdError>> {
     }
     let device = CudaDevice::new(0)?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         device,
         model,
         ModelId::new(1)?,

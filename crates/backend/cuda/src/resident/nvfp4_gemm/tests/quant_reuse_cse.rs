@@ -765,7 +765,7 @@ fn run(performance: bool) -> TestResult {
         })
     );
     let mut package =
-        QuantizedPackage::open_with(default_registry(), var("INFER_TEST_MODEL")?, ModelId::ONE)?;
+        QuantizedPackage::open_with(default_registry()?, var("INFER_TEST_MODEL")?, ModelId::ONE)?;
     let selected = checkpoint_pairs(&package)?;
     let mut cases = Vec::new();
     for (name, weight) in selected {

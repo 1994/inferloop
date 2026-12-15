@@ -31,8 +31,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .zip(arguments.next())
         .ok_or("usage: gguf-slots <model.gguf> <out-dir>")?;
     let out = Path::new(&out);
-    let package = GgufPackage::open_auto_in(default_registry(), &path)?;
-    let provider = default_registry().resolve(package.config())?;
+    let package = GgufPackage::open_auto_in(default_registry()?, &path)?;
+    let provider = default_registry()?.resolve(package.config())?;
     let imported = provider.import(ModelId::ONE, package.config())?;
     let graph = provider.graph(&imported.model)?;
     let mut slots = Map::new();

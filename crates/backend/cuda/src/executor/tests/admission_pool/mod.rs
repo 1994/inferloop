@@ -19,7 +19,7 @@ use std::path::Path;
 fn fixture() -> Result<CudaExecutor> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
         ModelId::ONE,
@@ -421,7 +421,7 @@ fn draft_rows(backend: &CudaExecutor, slot: usize, rows: usize) -> Result<Vec<Ve
 
 /// The `INFER_TEST_MODEL` package with the `INFER_TEST_DRAFT` block draft attached.
 fn target_with_draft() -> Result<QuantizedPackage> {
-    let registry = default_registry();
+    let registry = default_registry()?;
     let target = var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?;
     let draft = var("INFER_TEST_DRAFT").map_err(|error| Error::invalid(error.to_string()))?;
     let mut package = QuantizedPackage::open_with(registry, target, ModelId::ONE)?;

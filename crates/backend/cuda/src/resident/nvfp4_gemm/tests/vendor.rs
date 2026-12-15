@@ -508,7 +508,7 @@ fn vendor_fp8_synthetic_performance_comparison() -> TestResult {
 #[ignore = "cuda-model: requires CUDA and INFER_TEST_MODEL; run release serially inside safe-run"]
 fn vendor_fp8_checkpoint_comparison() -> TestResult {
     let root = var("INFER_TEST_MODEL")?;
-    let package = QuantizedPackage::open_with(default_registry(), root, infer_core::ModelId::ONE)?;
+    let package = QuantizedPackage::open_with(default_registry()?, root, infer_core::ModelId::ONE)?;
     let selected: Vec<(String, DeviceWeight)> = if let Ok(names) = var("INFER_TEST_FP8_WEIGHTS") {
         names
             .split(',')
@@ -560,7 +560,7 @@ fn vendor_fp8_verified_chooser_checkpoint_comparison() -> TestResult {
         },
     };
     let package = QuantizedPackage::open_with(
-        default_registry(),
+        default_registry()?,
         var("INFER_TEST_MODEL")?,
         infer_core::ModelId::ONE,
     )?;

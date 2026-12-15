@@ -204,8 +204,8 @@ def check_ownership(member, dependencies):
         )
     if member == "crates/service/frontdoor":
         require(
-            not internal & {"infer-models"},
-            f"{member}: depend on infer-model-input, not the full infer-models package loader",
+            not internal & {"infer-models", "infer-model-providers"},
+            f"{member}: depend on infer-model-input, not the package loader or model families",
         )
     if member == "crates/engine/workloads":
         # I1's boundary: the algorithm providers describe plans, candidates, sampling and state
@@ -218,7 +218,7 @@ def check_ownership(member, dependencies):
         )
     if member == "crates/engine/runtime":
         require(
-            not internal & {"infer-models", "infer-model-recipes"},
+            not internal & {"infer-models", "infer-model-providers", "infer-model-recipes"},
             f"{member}: orchestrate the bound graph; do not import model recipes",
         )
         # I1: the runtime coordinates lifecycles, budgets and fairness over the contracts; a device

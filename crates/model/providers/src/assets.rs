@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// # Errors
 /// Returns an I/O or invalid-input error for missing, malformed, unsupported, or oversized assets.
 pub fn open_text_assets(root: impl AsRef<Path>, max_tokens: usize) -> Result<TextAssets> {
-    open_text_assets_with(default_registry(), root, max_tokens)
+    open_text_assets_with(default_registry()?, root, max_tokens)
 }
 
 /// Open text assets with the registry used to import the model package.
@@ -67,7 +67,7 @@ pub fn text_assets_from_source(
 /// # Errors
 /// Rejects malformed/oversized config or preprocessor files and unsupported modalities.
 pub fn open_multimodal_assets(root: &Path) -> Result<Option<Arc<MultimodalAssets>>> {
-    let registry = default_registry();
+    let registry = default_registry()?;
     let source = PackageSource::open_with(registry, root)?;
     multimodal_assets_from_source(registry, &source)
 }
@@ -117,7 +117,7 @@ pub fn multimodal_assets_from_source(
 /// # Errors
 /// Rejects malformed, oversized, or invalid model sampling configuration.
 pub fn open_generation_defaults(root: impl AsRef<Path>) -> Result<GenerationDefaults> {
-    open_generation_defaults_with(default_registry(), root)
+    open_generation_defaults_with(default_registry()?, root)
 }
 
 /// Open generation defaults with the registry used to load the model.

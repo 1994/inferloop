@@ -6,7 +6,7 @@ use std::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mmproj = args().nth(1).ok_or("usage: gguf-vision <mmproj.gguf>")?;
-    let package = GgufVisionPackage::open_in(default_registry(), mmproj)?;
+    let package = GgufVisionPackage::open_in(default_registry()?, mmproj)?;
     println!(
         "slots={} patch={}",
         package.slots().len(),

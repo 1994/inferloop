@@ -31,7 +31,7 @@ const LOGIT_TOLERANCE: f32 = 5.0e-3;
 fn fixture() -> Result<CudaExecutor> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
         ModelId::ONE,

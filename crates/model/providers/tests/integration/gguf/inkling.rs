@@ -79,7 +79,7 @@ fn the_synthesized_configuration_imports_with_the_gguf_layouts() {
     let config = architecture("inkling2_loop")
         .config(&metadata(), &[], None)
         .unwrap();
-    let provider = default_registry().resolve(&config).unwrap();
+    let provider = default_registry().unwrap().resolve(&config).unwrap();
     let imported = provider.import(ModelId::ONE, &config).unwrap();
     let model = &imported.model;
     // Three leading layers, two passes over the last three.

@@ -2,6 +2,7 @@
 #[cfg(cuda_backend)]
 #[cfg(cuda_backend)]
 use infer_backend_cuda::resident::DeviceProgram;
+#[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 use std::env::args;
@@ -28,7 +29,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         },
     )?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         &root,
         ModelId::ONE,

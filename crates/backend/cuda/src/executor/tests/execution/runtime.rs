@@ -88,7 +88,7 @@ fn lazy_pool_retries_after_a_live_private_reservation_is_released() -> Result<()
 
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL")?,
         ModelId::new(1)?,
@@ -320,7 +320,7 @@ fn media_position_fixture(
 
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL")?,
         ModelId::ONE,
@@ -553,7 +553,7 @@ fn load_omni_audio_engine(
     const WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         model_dir,
         ModelId::ONE,

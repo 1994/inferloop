@@ -583,6 +583,11 @@ impl LoadedModel {
         let profile = device.profile()?.clone();
         log_hardware_support(&profile, device.target().hardware_support());
         if package.imported.model.backbone == BackboneKind::Encoder {
+            if package.dflash2.is_some() {
+                return Err(Error::unsupported(
+                    "an encoder does not decode, so it cannot verify a speculative draft",
+                ));
+            }
             return Self::open_encoder(device, profile, package, &options);
         }
         let prep_phase = phase::Phase::start("prepare_graph", "lowering and padding model graph");

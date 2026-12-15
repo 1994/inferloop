@@ -372,7 +372,7 @@ fn checkpoint_prefill_64_and_256_agree_on_predictions() -> Result<()> {
     let cache = read(&cache_path).map_err(|error| Error::invalid(error.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,

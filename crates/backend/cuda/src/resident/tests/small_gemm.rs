@@ -420,7 +420,7 @@ fn checkpoint_small_reference(native: bool) -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let package = QuantizedPackage::open_with(
-        default_registry(),
+        default_registry()?,
         var("INFER_TEST_MODEL")?,
         infer_core::ModelId::ONE,
     )?;
@@ -559,7 +559,7 @@ fn checkpoint_pool_four_dense_full_f64_and_private_bits() -> Result<(), Box<dyn 
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let package = QuantizedPackage::open_with(
-        default_registry(),
+        default_registry()?,
         var("INFER_TEST_MODEL")?,
         infer_core::ModelId::ONE,
     )?;
@@ -638,7 +638,7 @@ fn checkpoint_pool_small_f32_projection_cost() -> Result<(), Box<dyn Error>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let package = QuantizedPackage::open_with(
-        default_registry(),
+        default_registry()?,
         var("INFER_TEST_MODEL")?,
         infer_core::ModelId::ONE,
     )?;

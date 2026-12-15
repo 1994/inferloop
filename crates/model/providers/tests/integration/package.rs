@@ -125,7 +125,8 @@ fn malformed_header_bounds_duplicates_and_nonfinite_payload_are_rejected() {
 fn host_package_binds_payload_and_respects_budget() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
     let mut package =
-        ModelPackage::open_with(default_registry(), &root, ModelId::new(1).unwrap()).unwrap();
+        ModelPackage::open_with(default_registry().unwrap(), &root, ModelId::new(1).unwrap())
+            .unwrap();
     assert!(
         package
             .manifest

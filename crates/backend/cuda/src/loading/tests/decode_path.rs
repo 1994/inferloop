@@ -76,7 +76,7 @@ fn checkpoint_private_pool_first_step_arithmetic_census() -> Result<()> {
     let cache = read(&cache_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,
@@ -177,7 +177,7 @@ fn pool_checkpoint() -> Result<PoolCheckpoint> {
     let cache = read(&cache_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,

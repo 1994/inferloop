@@ -1,4 +1,5 @@
 //! Full reduced-model parity against independent Transformers prefix goldens.
+#[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 #[cfg(cuda_backend)]
@@ -28,7 +29,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     reference_graph(&root, &golden)?;
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         &root,
         ModelId::ONE,
@@ -170,7 +171,7 @@ fn reference_graph(root: &str, golden: &Golden) -> infer_core::Result<()> {
     use infer_state::physical::{PagedRows, PhysicalTensor};
     use std::collections::BTreeMap;
     let mut package = infer_models::QuantizedPackage::open_with(
-        default_registry(),
+        default_registry()?,
         root,
         infer_core::ModelId::ONE,
     )?;

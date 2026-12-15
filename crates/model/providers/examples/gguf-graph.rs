@@ -7,10 +7,10 @@ use std::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = args().nth(1).ok_or("usage: gguf-graph <gguf>")?;
-    let package = GgufPackage::open_auto_in(default_registry(), path)?;
+    let package = GgufPackage::open_auto_in(default_registry()?, path)?;
     let graph = {
         let text = package.config();
-        let provider = default_registry().resolve(text)?;
+        let provider = default_registry()?.resolve(text)?;
         let imported = provider.import(ModelId::ONE, text)?;
         provider.graph(&imported.model)?
     };

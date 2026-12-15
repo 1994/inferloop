@@ -117,7 +117,7 @@ fn load_once(
     let (summary, mut package) =
         preflight_and_report(path, &device, budget, limit, memory_bytes, selection, auto)?;
     if let Some(draft) = &selection.draft_model {
-        attach_draft(default_registry(), &mut package, draft)?;
+        attach_draft(default_registry()?, &mut package, draft)?;
     }
     let loaded = LoadedModel::open_package(
         device,
@@ -491,7 +491,7 @@ fn preflight(
     budget: u64,
     selection: &Selection,
 ) -> Result<(PackageSummary, QuantizedPackage)> {
-    let package = QuantizedPackage::open_with(default_registry(), path, ModelId::ONE)?;
+    let package = QuantizedPackage::open_with(default_registry()?, path, ModelId::ONE)?;
     // The checkpoint's provider declares the precision preference; the device answers what it can
     // compute. A decoded fallback costs two bytes per element instead of the packed storage.
     let native_fp4 = package

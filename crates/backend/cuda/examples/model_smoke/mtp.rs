@@ -24,7 +24,7 @@ pub struct Mtp {
 impl Mtp {
     pub fn load(root: &Path, target: &Model, capacity: usize) -> Result<Self> {
         let mut package =
-            QuantizedPackage::open_with(default_registry(), root, infer_core::ModelId::ONE)?;
+            QuantizedPackage::open_with(default_registry()?, root, infer_core::ModelId::ONE)?;
         // The diagnostic loads the head exactly as its provider declares it.
         let plan = package
             .imported

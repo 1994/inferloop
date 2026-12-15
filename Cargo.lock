@@ -1760,7 +1760,6 @@ dependencies = [
  "infer-model-input",
  "infer-model-providers",
  "infer-model-recipes",
- "infer-models",
  "infer-runtime",
  "infer-scheduler",
  "infer-spi",
@@ -1849,7 +1848,6 @@ dependencies = [
  "infer-media-input",
  "infer-model-input",
  "infer-model-providers",
- "infer-models",
  "infer-observe",
  "infer-realtime",
  "infer-runtime",
@@ -1940,10 +1938,8 @@ dependencies = [
  "infer-model-recipes",
  "infer-models",
  "infer-spi",
- "regex",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "tokenizers",
 ]
 

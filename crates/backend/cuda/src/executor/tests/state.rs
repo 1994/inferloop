@@ -48,7 +48,7 @@ fn repeated_media_reservations_do_not_accumulate_transient_bytes() -> infer_core
     const REUSES: u64 = 3;
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
         ModelId::ONE,
@@ -128,7 +128,7 @@ fn quotes_do_not_recapture_a_retired_pool_and_reservation_restores_it() -> infer
 
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
-        default_registry(),
+        default_registry()?,
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?,
         ModelId::ONE,

@@ -86,7 +86,7 @@ pub struct Model {
 impl Model {
     pub fn load(root: &Path, capacity: usize) -> Result<Self> {
         Self::from_package(
-            QuantizedPackage::open_with(default_registry(), root, infer_core::ModelId::ONE)?,
+            QuantizedPackage::open_with(default_registry()?, root, infer_core::ModelId::ONE)?,
             capacity,
             None,
         )

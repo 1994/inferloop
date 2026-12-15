@@ -26,7 +26,7 @@ pub fn inspect_model(options: InspectModelOptions) -> Result<()> {
         device_memory_gib,
     } = options;
     let bytes = read(config).map_err(|e| Error::invalid(e.to_string()))?;
-    let provider = default_registry().resolve(&bytes)?;
+    let provider = default_registry()?.resolve(&bytes)?;
     let model = provider.import(ModelId::new(1)?, &bytes)?;
     let index: Option<SafetensorsIndex> = index
         .map(|p| {
@@ -65,7 +65,7 @@ pub fn inspect_package(options: InspectPackageOptions) -> Result<()> {
     {
         return inspect_gguf(&options.package);
     }
-    let package = ModelPackage::open_with(default_registry(), options.package, ModelId::new(1)?)?;
+    let package = ModelPackage::open_with(default_registry()?, options.package, ModelId::new(1)?)?;
     let budget = options
         .host_memory_mib
         .map(|n| {
@@ -130,7 +130,7 @@ struct GgufVision {
 }
 
 fn inspect_gguf(path: &Path) -> Result<()> {
-    let package = GgufPackage::open_auto_in(default_registry(), path)?;
+    let package = GgufPackage::open_auto_in(default_registry()?, path)?;
     let mut grouped = BTreeMap::new();
     let mut dense = 0usize;
     for slot in package.slots().values() {
@@ -171,9 +171,9 @@ pub fn tokenize(options: TokenizeOptions) -> Result<()> {
         enable_thinking,
     } = options;
     let probe =
-        infer_models::PackageProbe::open_with(default_registry(), package, ModelId::new(1)?)?;
+        infer_models::PackageProbe::open_with(default_registry()?, package, ModelId::new(1)?)?;
     let assets = infer_model_providers::text_assets_from_source(
-        default_registry(),
+        default_registry()?,
         probe.source(),
         probe.imported().model.max_sequence,
     )?;

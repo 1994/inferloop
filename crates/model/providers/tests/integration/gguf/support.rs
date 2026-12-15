@@ -62,6 +62,7 @@ pub fn spec(name: &str, shape: &[usize], ty: GgufType) -> TensorSpec {
 
 pub fn architecture(name: &str) -> &'static dyn GgufArchitecture {
     default_registry()
+        .unwrap()
         .gguf()
         .architecture(name)
         .expect("built-in architecture")
@@ -69,6 +70,7 @@ pub fn architecture(name: &str) -> &'static dyn GgufArchitecture {
 
 pub fn projector(name: &str) -> &'static dyn GgufProjector {
     default_registry()
+        .unwrap()
         .gguf()
         .projector(name)
         .expect("built-in projector")

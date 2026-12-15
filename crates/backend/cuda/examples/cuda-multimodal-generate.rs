@@ -9,6 +9,7 @@
 use infer_backend_cuda::loading::LoadedModel as LoadingLoadedModel;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::resident::DeviceProgram;
+#[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 use std::env::args as env_args;
@@ -48,7 +49,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         autotune: false,
         ..LoadOptions::default()
     };
-    let loaded = LoadedModel::open(default_registry(), device, &root, ModelId::ONE, options)?;
+    let loaded = LoadedModel::open(default_registry()?, device, &root, ModelId::ONE, options)?;
     if loaded.vision().is_none() {
         return Err(Error::unsupported("package declares no vision encoder").into());
     }

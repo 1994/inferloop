@@ -3,7 +3,7 @@
 ## 15.1 加载链
 
 ```text
-ModelPackage::open → WeightLoadPlan → load_weights / WeightTarget
+ModelPackage::open_with(registry) → WeightLoadPlan → load_weights / WeightTarget
     → backend assemble / compile → Engine admission / schedule
     → prefill chunks / incremental decode → workload postprocess
 ```
