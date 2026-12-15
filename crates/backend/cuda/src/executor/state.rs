@@ -56,7 +56,7 @@ impl CudaExecutor {
         ))
     }
     /// The JSONL file this model's execution profile appends to, when the load named one.
-    pub(super) fn execution_profile(&self) -> Option<&Path> {
+    pub(super) fn profile_output(&self) -> Option<&Path> {
         self.loaded.diagnostics().execution_profile.as_deref()
     }
     pub(super) fn physical_available(&self) -> Result<u64> {

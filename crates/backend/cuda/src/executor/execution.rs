@@ -544,7 +544,7 @@ impl CudaExecutor {
                 && allocated_bytes <= envelope
             {
                 profiling::capture_outcome(
-                    self.execution_profile(),
+                    self.profile_output(),
                     attempt,
                     "accepted",
                     quoted_bytes,
@@ -613,7 +613,7 @@ impl CudaExecutor {
         if let Err(error) = self.loaded.device().reclaim_barrier() {
             let message = error.to_string();
             profiling::capture_outcome(
-                self.execution_profile(),
+                self.profile_output(),
                 attempt,
                 "rejected",
                 quoted_bytes,
@@ -630,7 +630,7 @@ impl CudaExecutor {
                 reason = self.pool_failure_reason.as_deref().unwrap_or("unknown"),
                 "pooled CUDA capture failed; decoding serially");
             profiling::capture_outcome(
-                self.execution_profile(),
+                self.profile_output(),
                 attempt,
                 "rejected",
                 quoted_bytes,
@@ -650,7 +650,7 @@ impl CudaExecutor {
         )
         .min(self.physical_available().unwrap_or(0));
         profiling::capture_outcome(
-            self.execution_profile(),
+            self.profile_output(),
             attempt,
             "rejected",
             quoted_bytes,
@@ -675,11 +675,11 @@ impl CudaExecutor {
         let prompt_width = quote.prompt_width;
         let kv_tokens = quote.kv_tokens;
         let quoted_bytes = quote.total_bytes;
-        profiling::plan(self.execution_profile(), attempt, envelope, &quote);
+        profiling::plan(self.profile_output(), attempt, envelope, &quote);
         tracing::info!(target: "infer::executor", planned_width, prompt_width, quoted_bytes,
             capacity, kv_tokens, "planned pooled CUDA serving storage");
         profiling::memory(
-            self.execution_profile(),
+            self.profile_output(),
             attempt,
             "before_pool",
             planned_width,
@@ -688,7 +688,7 @@ impl CudaExecutor {
         let pool = self.create_slot_pool(capacity, planned_width, kv_tokens)?;
         let width = pool.width();
         profiling::memory(
-            self.execution_profile(),
+            self.profile_output(),
             attempt,
             "target_pool",
             width,
@@ -700,7 +700,7 @@ impl CudaExecutor {
             None
         };
         profiling::memory(
-            self.execution_profile(),
+            self.profile_output(),
             attempt,
             "draft_pool",
             width,
@@ -711,7 +711,7 @@ impl CudaExecutor {
         self.build_homes(attempt, prompt_width);
         self.build_burst(baseline, envelope);
         profiling::memory(
-            self.execution_profile(),
+            self.profile_output(),
             attempt,
             "homes",
             width,
@@ -843,7 +843,7 @@ impl CudaExecutor {
             ),
         }
         profiling::memory(
-            self.execution_profile(),
+            self.profile_output(),
             attempt,
             "worker",
             pool.width(),
@@ -1075,7 +1075,7 @@ impl CudaExecutor {
                     Ok(pool) => return Ok(pool),
                     Err(error) => {
                         profiling::pool_failure(
-                            self.execution_profile(),
+                            self.profile_output(),
                             "target",
                             width,
                             capacity,
@@ -1118,7 +1118,7 @@ impl CudaExecutor {
                 Ok(pool) => return pool,
                 Err(error) => {
                     profiling::pool_failure(
-                        self.execution_profile(),
+                        self.profile_output(),
                         "draft",
                         width,
                         capacity,
