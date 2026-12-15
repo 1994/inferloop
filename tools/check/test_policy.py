@@ -76,6 +76,76 @@ class ProductionUnwrapTest(unittest.TestCase):
         policy.check_production_unwraps()
 
 
+def crate_source(text, relative="crates/example/src/lib.rs"):
+    root = Path(tempfile.mkdtemp())
+    source = root / relative
+    source.parent.mkdir(parents=True)
+    source.write_text(text)
+    return root
+
+
+class EnvReadTest(unittest.TestCase):
+    def test_a_library_environment_read_is_rejected(self):
+        root = crate_source('pub fn path() -> Option<OsString> { var_os("OUT") }\n')
+        with self.assertRaises(SystemExit) as raised:
+            policy.check_env_reads(root, exceptions={})
+        self.assertIn("crates/example/src/lib.rs", str(raised.exception))
+
+    def test_a_cfg_test_read_and_the_cli_are_allowed(self):
+        body = 'pub fn one() -> u8 { 1 }\n#[cfg(test)]\nfn toggle() -> bool { var("X").is_ok() }\n'
+        root = crate_source(body)
+        cli = root / "crates/service/cli/src/main.rs"
+        cli.parent.mkdir(parents=True)
+        cli.write_text('fn main() { let _ = var_os("INFER_LOG"); }\n')
+        policy.check_env_reads(root, exceptions={})
+
+    def test_a_method_named_var_is_not_an_environment_read(self):
+        policy.check_env_reads(crate_source("pub fn f(x: X) -> u8 { x.var(1) }\n"), exceptions={})
+
+    def test_a_stale_exception_must_be_deleted(self):
+        root = crate_source("pub fn one() -> u8 { 1 }\n")
+        with self.assertRaises(SystemExit) as raised:
+            policy.check_env_reads(root, exceptions={"crates/example/src/lib.rs": "gone"})
+        self.assertIn("delete their ENV_READ_EXCEPTIONS", str(raised.exception))
+
+    def test_a_glob_in_a_doc_comment_does_not_hide_the_rest_of_the_file(self):
+        root = crate_source(
+            '//! Searches `nvidia/*` wheels.\npub fn p() -> Option<OsString> { var_os("A") }\n'
+        )
+        with self.assertRaises(SystemExit):
+            policy.check_env_reads(root, exceptions={})
+
+    def test_function_items_turbofish_imports_and_vars_are_reads(self):
+        for body in [
+            'pub fn p() -> Vec<PathBuf> { ["A"].iter().filter_map(var_os).collect() }\n',
+            'pub fn p() -> Option<OsString> { var_os::<&str>("A") }\n',
+            "use std::env::{temp_dir, var};\npub fn p() {}\n",
+            "pub fn p() -> usize { std::env::vars().count() }\n",
+        ]:
+            with self.subTest(body=body), self.assertRaises(SystemExit):
+                policy.check_env_reads(crate_source(body), exceptions={})
+
+    def test_definitions_paths_strings_and_comments_are_not_reads(self):
+        for body in [
+            "pub fn var(&self) -> f32 { self.v }\n",
+            "pub fn v(x: &[f32]) -> f32 { stats::var(x) }\n",
+            'pub fn s() -> &\'static str { "call var_os(\\"X\\") here" }\n',
+            '/* var_os("X") */ pub fn one() -> u8 { 1 }\n',
+            "// mentions #[cfg(test)]\npub fn one() -> u8 { 1 }\n",
+            'pub fn u() -> &\'static str { "https://x" }\n',
+        ]:
+            with self.subTest(body=body):
+                policy.check_env_reads(crate_source(body), exceptions={})
+
+    def test_a_read_after_a_url_string_on_the_same_line_is_found(self):
+        body = 'pub fn p() -> (&\'static str, Option<OsString>) { ("https://x", var_os("A")) }\n'
+        with self.assertRaises(SystemExit):
+            policy.check_env_reads(crate_source(body), exceptions={})
+
+    def test_the_tree_reads_the_environment_only_where_listed(self):
+        policy.check_env_reads()
+
+
 class ErrorTextDecisionTest(unittest.TestCase):
     def test_matching_on_a_message_is_reported(self):
         root = Path(tempfile.mkdtemp())

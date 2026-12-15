@@ -71,6 +71,6 @@ GEMM 新搜索在每次模型加载共享约 30 秒软预算，attention、recur
 | `INFER_CUDA_PREFILL_PROFILE`、`INFER_CUDA_EXECUTION_PROFILE`、`INFER_CUDA_PROFILE_GRAPH_ONLY` | 逐节点 CUDA 事件与 host 阶段记录（由 `--profile` 设置） |
 | `INFER_CUDA_TUNING_TABLE` | 隔离的调优缓存路径 |
 
-这些只用于开发诊断。生产程序不读取任何选择算法的环境变量；算法对照开关（精确前缀 attention、vendor FP8 搜索、tiled attention 等）只存在于内部 CUDA 测试程序。
+这些只用于开发诊断。三个 profile 变量由 `infer` 命令行读取并映射成 `LoadOptions` 里的 `DiagnosticsConfig`，backend 的 profile 路径不读进程环境，所以同一进程里的两个模型可以写到不同文件；调优表路径仍由 backend 自己读取，是环境门禁里登记的例外。生产程序不读取任何选择算法的环境变量；算法对照开关（精确前缀 attention、vendor FP8 搜索、tiled attention 等）只存在于内部 CUDA 测试程序。
 
 已知现象：NVFP4 模型的 logits 随批宽变化，比较 token 摘要时不要把它当作回归。

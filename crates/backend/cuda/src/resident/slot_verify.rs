@@ -76,7 +76,7 @@ pub(super) struct SlotVerifyGraph {
     /// Host-side state position each slot's next replay continues at.
     cursors: Vec<usize>,
     pending: Vec<usize>,
-    /// Optional in-graph boundary events (`INFER_CUDA_PREFILL_PROFILE`); declared after
+    /// Optional in-graph boundary events (the load's graph profile); declared after
     /// the graph so its executable is destroyed before the events it records.
     profile: Option<profile::SlotProfile>,
     /// Commit inputs the verify graph copies out and the commit graphs read.

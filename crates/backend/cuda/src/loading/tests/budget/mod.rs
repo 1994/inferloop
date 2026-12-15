@@ -1,5 +1,6 @@
 use super::super::budget::*;
 use crate::constants::KV_BLOCK_TOKENS;
+use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::resident::NarrowElement;
 use crate::resident::PromptScratchRegistry;
@@ -57,6 +58,8 @@ fn fixture_weights() -> ProgramWeights {
         ple_staging: None,
         exact_lm_head: None,
         device_timing: DeviceTimingMode::Off,
+        graph_profile: None,
+        graph_scope: GraphProfileScope::Node,
     }
 }
 

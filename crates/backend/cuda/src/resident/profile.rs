@@ -1,11 +1,11 @@
 //! Optional per-node CUDA event timing inside captured prefill, decode, and verify graphs.
 //!
 //! Enabled either by `DeviceTimingMode::Node` (forwarding `TimedSegment`s into `DeviceTimer`
-//! for `infer diagnose`) or by setting `INFER_CUDA_PREFILL_PROFILE` to a
-//! writable JSONL path. When neither is active no events are created, no graph nodes change, and
+//! for `infer diagnose`) or by a load whose diagnostics name a graph-profile JSONL file. When neither is active no events are created, no graph nodes change, and
 //! runtime overhead is zero.
 
 use crate::device::{CudaDevice, device_error};
+use crate::diagnostics::GraphProfileScope;
 use crate::executor::profiling::record_node_segments;
 use crate::kernel_source::runtime::{CudaEvent, Device as Runtime};
 use crate::kernel_source::runtime::{record_event, timing_event};
@@ -16,16 +16,12 @@ use infer_ir::{
     DeviceTimingMode, OpClass, TensorNode, TensorOp, TimedGraph, TimedPhase, TimedSegment,
 };
 use std::collections::BTreeMap;
-use std::env::var;
-use std::env::var_os;
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Environment variable enabling in-graph prefill profiling; the value is the JSONL output path.
-const PROFILE_ENV: &str = "INFER_CUDA_PREFILL_PROFILE";
 /// Milliseconds per second for `cuEventElapsedTime` conversion.
 const MILLIS_PER_SECOND: f32 = 1000.0;
 /// Slot verification graph name used to classify `TimedPhase::Verify` vs `TimedPhase::Decode`.
@@ -124,17 +120,17 @@ pub(super) struct GraphProfile {
     device: Runtime,
     segments: Vec<Segment>,
     events: Vec<Arc<CudaEvent>>,
-    graph_only: bool,
+    scope: GraphProfileScope,
     node_count: usize,
 }
 
 impl GraphProfile {
-    fn new(device: Runtime) -> Self {
+    const fn new(device: Runtime, scope: GraphProfileScope) -> Self {
         Self {
             device,
             segments: Vec::new(),
             events: Vec::new(),
-            graph_only: var("INFER_CUDA_PROFILE_GRAPH_ONLY").is_ok_and(|v| v == "1"),
+            scope,
             node_count: 0,
         }
     }
@@ -147,22 +143,16 @@ impl GraphProfile {
         op: &TensorNode,
     ) -> Result<()> {
         self.node_count += 1;
-        if self.graph_only && !self.segments.is_empty() {
-            return Ok(());
-        }
+        let (label, op_class) = match self.scope {
+            GraphProfileScope::Graph if !self.segments.is_empty() => return Ok(()),
+            GraphProfileScope::Graph => ("graph", OpClass::Runtime),
+            GraphProfileScope::Node => (op.op.label(), OpClass::of(&op.op)),
+        };
         self.mark(scope)?;
         self.segments.push(Segment {
             node,
-            op: if self.graph_only {
-                "graph"
-            } else {
-                op.op.label()
-            },
-            op_class: if self.graph_only {
-                OpClass::Runtime
-            } else {
-                OpClass::of(&op.op)
-            },
+            op: label,
+            op_class,
             variant: variant_index(&op.op),
             layer: op.layer,
         });
@@ -267,32 +257,20 @@ pub(super) struct PrefillProfile {
 }
 
 impl PrefillProfile {
-    /// Enabled when `DeviceTimingMode::Node` is active or `INFER_CUDA_PREFILL_PROFILE` is set.
+    /// Enabled when `DeviceTimingMode::Node` is active or the load names a graph profile.
     #[must_use]
     pub(super) fn for_weights(device: &CudaDevice, weights: &ProgramWeights) -> Option<Self> {
-        Self::new(
-            device,
-            weights.device_timing == DeviceTimingMode::Node,
-            weights.fusion.is_some(),
-        )
-    }
-
-    /// Enabled when `node_timing` is active or `INFER_CUDA_PREFILL_PROFILE` is set.
-    #[must_use]
-    pub(super) fn new(device: &CudaDevice, node_timing: bool, is_draft: bool) -> Option<Self> {
-        let path = var_os(PROFILE_ENV)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
-        if !node_timing && path.is_none() {
+        let node_timing = weights.device_timing == DeviceTimingMode::Node;
+        if !node_timing && weights.graph_profile.is_none() {
             return None;
         }
         let context = device.runtime();
         Some(Self {
-            path,
+            path: weights.graph_profile.clone(),
             node_timing,
-            timed_graph: graph_kind(is_draft),
-            prefill: GraphProfile::new(context.clone()),
-            prefill_last: GraphProfile::new(context),
+            timed_graph: graph_kind(weights.fusion.is_some()),
+            prefill: GraphProfile::new(context.clone(), weights.graph_scope),
+            prefill_last: GraphProfile::new(context, weights.graph_scope),
         })
     }
 
@@ -341,29 +319,18 @@ pub(super) struct SlotProfile {
 }
 
 impl SlotProfile {
-    /// Enabled when `DeviceTimingMode::Node` is active or `INFER_CUDA_PREFILL_PROFILE` is set.
+    /// Enabled when `DeviceTimingMode::Node` is active or the load names a graph profile.
+    #[must_use]
     pub(super) fn for_weights(device: &CudaDevice, weights: &ProgramWeights) -> Option<Self> {
-        Self::new(
-            device,
-            weights.device_timing == DeviceTimingMode::Node,
-            weights.fusion.is_some(),
-        )
-    }
-
-    /// Enabled when `node_timing` is active or `INFER_CUDA_PREFILL_PROFILE` is set.
-    pub(super) fn new(device: &CudaDevice, node_timing: bool, is_draft: bool) -> Option<Self> {
-        let path = var_os(PROFILE_ENV)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
-        if !node_timing && path.is_none() {
+        let node_timing = weights.device_timing == DeviceTimingMode::Node;
+        if !node_timing && weights.graph_profile.is_none() {
             return None;
         }
-        let context = device.runtime();
         Some(Self {
-            path,
+            path: weights.graph_profile.clone(),
             node_timing,
-            timed_graph: graph_kind(is_draft),
-            graph: GraphProfile::new(context),
+            timed_graph: graph_kind(weights.fusion.is_some()),
+            graph: GraphProfile::new(device.runtime(), weights.graph_scope),
         })
     }
 

@@ -563,7 +563,8 @@ def magic_masked_lines(lines):
                 continue
             line = masked[lineno] = line[end + 2 :]
             in_block_comment = False
-        start = line.find("/*")
+        # A `/*` inside a line comment (`//! nvidia/*`) opens nothing.
+        start = line.split("//", 1)[0].find("/*")
         if start >= 0 and "*/" not in line[start + 2 :]:
             in_block_comment = True
             masked[lineno] = line[:start]
@@ -743,6 +744,75 @@ def check_production_unwraps(root=ROOT):
     print("Production: no unwrap outside test sources")
 
 
+# A library reads its configuration from its caller, never from the process environment: a
+# variable read deep in a crate cannot differ between two engines in one process and leaks
+# between tests. The CLI binary maps developer variables into explicit configuration; toolchain
+# discovery reads the variables the toolchains themselves define.
+ENV_READ = re.compile(
+    # A path through `env::`, including a braced import of the readers.
+    r"\benv::(?:var|var_os|vars|vars_os)\b"
+    r"|\benv::\{[^}]*\b(?:var|var_os|vars|vars_os)\b"
+    # A bare call, also with a turbofish, that is not a method, a path segment or a definition.
+    r"|(?<![\w.:])(?<!fn )(?:var|var_os|vars|vars_os)\s*(?:::<[^>]*>)?\s*\("
+    # A reader passed as a function item, as in `filter_map(var_os)`.
+    r"|(?<![\w.:])var_os\b(?!\s*[(:])"
+)
+ENV_READ_ALLOWED_ROOTS = ("crates/service/cli/",)
+ENV_READ_TOOLCHAIN = {
+    "crates/backend/cuda/src/device/toolkit_paths.rs",
+    "crates/backend/cuda-cutile/src/tile/toolchain.rs",
+}
+# Shrink-only: each entry leaves in the change that removes its reads (tracked in #498).
+ENV_READ_EXCEPTIONS = {
+    "crates/backend/cuda/src/tuning/store.rs": "tuning-table path (#498 item 1)",
+    "crates/backend/cuda-cutile/src/tile/identities.rs": "kernel-identity cache dir (#498 1)",
+    "crates/backend/cuda/src/tuning/attention/capture.rs": "CUTILE_* tuning identity (#498 item 2)",
+    "crates/backend/cuda/src/tuning/attention/mma_f32/capture.rs": "CUTILE_* identity (#498 2)",
+    "crates/backend/cuda/src/tuning/fp8_gemm.rs": "CUTILE_* tuning identity (#498 item 2)",
+    "crates/backend/cuda/src/tuning/recurrent/capture.rs": "CUTILE_* tuning identity (#498 item 2)",
+    "crates/backend/cuda/src/tuning/resident_gemm.rs": "CUTILE_* tuning identity (#498 item 2)",
+}
+
+
+def env_read_files(root=ROOT):
+    """Production library sources that read the process environment, outside test code."""
+    found = set()
+    for path in sorted((root / "crates").rglob("*.rs")):
+        relative = path.relative_to(root).as_posix()
+        if is_test_source(path, root) or "/examples/" in relative or "/benches/" in relative:
+            continue
+        if path.name == "build.rs" or relative.startswith(ENV_READ_ALLOWED_ROOTS):
+            continue
+        # Blank comments and string literals first, then the test-only items.
+        lines = magic_masked_lines(strip_rust_non_code(path.read_text()).splitlines())
+        if any(ENV_READ.search(line) for line in lines):
+            found.add(relative)
+    return found
+
+
+def check_env_reads(root=ROOT, exceptions=None):
+    """Libraries take configuration from their caller; the exception list only shrinks."""
+    exceptions = ENV_READ_EXCEPTIONS if exceptions is None else exceptions
+    reading = env_read_files(root)
+    found = reading - ENV_READ_TOOLCHAIN
+    new = sorted(found - set(exceptions))
+    stale = sorted(set(exceptions) - found)
+    if root == ROOT:
+        stale += sorted(ENV_READ_TOOLCHAIN - reading)
+    require(
+        not new,
+        "production code reads the process environment; take the value from the caller "
+        "(the CLI maps variables into configuration such as `DiagnosticsConfig`):\n  "
+        + "\n  ".join(new),
+    )
+    require(
+        not stale,
+        "these files no longer read the environment; delete their ENV_READ_EXCEPTIONS "
+        "entries:\n  " + "\n  ".join(stale),
+    )
+    print("Environment: libraries take configuration from their caller")
+
+
 # Reading an error's text to decide what to do: a decision belongs on the typed `Fault`.
 ERROR_TEXT_DECISION = re.compile(
     r"\.message\s*\.\s*(?:contains|starts_with|ends_with|find)\s*\("
@@ -899,6 +969,7 @@ if __name__ == "__main__":
     check_strategy_neutrality()
     check_algorithm_neutrality()
     check_production_unwraps()
+    check_env_reads()
     check_error_text_decisions()
     check_embedded_paths()
     check_typed_api_json()

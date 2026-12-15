@@ -1,5 +1,6 @@
 use super::super::slot_verify::*;
 use crate::device::{CudaDevice, device_error};
+use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::mlp::Matrix;
 use crate::resident::NarrowElement;
@@ -133,6 +134,8 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
         ple_staging: None,
         exact_lm_head: None,
         device_timing: DeviceTimingMode::Off,
+        graph_profile: None,
+        graph_scope: GraphProfileScope::Node,
     };
     Ok((graph, weights))
 }
