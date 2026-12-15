@@ -8,9 +8,10 @@ use crate::constants::{CONFIG_MAX_BYTES, MIB_U64};
 use crate::storage::gguf::GgufPackage;
 use crate::storage::gguf::GgufVisionPackage;
 use crate::storage::package::read_bounded;
-use crate::{HostTensor, ModelRegistry, default_registry, package_path};
+use crate::{ModelRegistry, default_registry, package_path};
 use crate::{SafetensorsFile, SafetensorsIndex, TensorHeader};
 use infer_core::{Error, ErrorCode, ModelId, Result};
+use infer_format::HostTensor;
 use infer_spi::{ImportedModel, ModelProvider};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -202,6 +203,9 @@ pub fn load_tensor_files(root: &Path) -> Result<TensorFiles> {
     Ok(TensorFiles { shards, tensor_map })
 }
 
+/// Package-root file holding the optional embedding, rank and decision readout projections.
+pub const READOUTS_FILE: &str = "readouts.safetensors";
+
 /// Bounded reader for a standalone tensor file at the package root.
 pub struct TensorSet {
     file: TensorFile,
@@ -237,6 +241,27 @@ impl TensorSet {
     /// exceeded budget.
     pub fn read_f32(&mut self, name: &str, budget: u64) -> Result<HostTensor> {
         self.file.read_f32(name, budget)
+    }
+
+    /// Read every stored tensor as F32, all of them together within `budget` bytes of storage.
+    /// # Errors
+    /// Returns an I/O, unsupported, or capacity error when a tensor cannot be read or the file's
+    /// tensors together exceed the budget.
+    pub fn read_all_f32(&mut self, budget: u64) -> Result<BTreeMap<String, HostTensor>> {
+        let stored: Vec<(String, u64)> = self
+            .file
+            .tensors()
+            .iter()
+            .map(|(name, header)| (name.clone(), header.byte_len()))
+            .collect();
+        let mut remaining = budget;
+        let mut tensors = BTreeMap::new();
+        for (name, bytes) in stored {
+            let tensor = self.file.read_f32(&name, remaining)?;
+            remaining = remaining.saturating_sub(bytes);
+            tensors.insert(name, tensor);
+        }
+        Ok(tensors)
     }
 }
 

@@ -6,7 +6,9 @@ use crate::backend::SelectedBackend;
 use infer_core::{Error, Result};
 use infer_ir::PrecisionPlan;
 use infer_models::gguf::gguf_requirements;
+use infer_models::{READOUTS_FILE, TensorSet};
 use infer_runtime::{Engine, RuntimeConfig};
+use infer_workloads::ProjectionWorkloads;
 use std::path::Path;
 
 pub fn selected_engine(
@@ -69,11 +71,10 @@ pub fn configured_engine(
             serving::derive_config(&mut config, &backend, &ir, &registry)?;
         }
         let mut engine = Engine::new(backend, ir, PrecisionPlan::f32(), &registry, config)?;
-        if let Some(provider) = infer_workloads::ProjectionWorkloads::open_optional(
-            package,
-            engine.model().hidden_size,
-            engine.model().vocab_size,
-        )? {
+        if let Some(mut readouts) = TensorSet::open_optional(package, READOUTS_FILE)? {
+            let weights = readouts.read_all_f32(ProjectionWorkloads::MAX_BYTES)?;
+            let model = engine.model();
+            let provider = ProjectionWorkloads::new(weights, model.hidden_size, model.vocab_size)?;
             engine = engine.with_workloads(provider)?;
         }
         Ok(engine)

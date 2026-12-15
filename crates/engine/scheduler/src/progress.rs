@@ -1,4 +1,4 @@
-//! Progress quality contract.
+//! Scheduling progress invariant: feasible work must not keep receiving empty plans.
 use infer_core::{Error, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 

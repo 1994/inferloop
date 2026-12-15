@@ -1,6 +1,6 @@
 use crate::constants::{CONFIG_MAX_BYTES, MIB_U64};
 use crate::{
-    PackageProbe, PackageSource, TensorSet, default_registry, open_text_assets,
+    PackageProbe, PackageSource, READOUTS_FILE, TensorSet, default_registry, open_text_assets,
     text_assets_from_source,
 };
 use infer_core::{ErrorCode, ModelId};
@@ -267,4 +267,28 @@ fn a_package_with_two_claimed_components_names_them_instead_of_guessing()
     );
     remove_dir_all(&root)?;
     Ok(())
+}
+
+#[test]
+fn readouts_are_read_whole_and_within_one_budget_for_all_tensors() {
+    let mut set = TensorSet::open(&fixture(), READOUTS_FILE).unwrap();
+    let stored: u64 = set.names().count().try_into().unwrap();
+    let tensors = set.read_all_f32(u64::MAX).unwrap();
+    assert_eq!(u64::try_from(tensors.len()).unwrap(), stored);
+    for tensor in tensors.values() {
+        tensor.validate().unwrap();
+    }
+    let total: u64 = tensors
+        .values()
+        .map(|tensor| u64::try_from(tensor.data.len() * size_of::<f32>()).unwrap())
+        .sum();
+    let largest = tensors
+        .values()
+        .map(|tensor| u64::try_from(tensor.data.len() * size_of::<f32>()).unwrap())
+        .max()
+        .unwrap();
+    assert!(total > largest, "the fixture needs several readout tensors");
+    // Each tensor alone fits, but not all of them together.
+    let error = set.read_all_f32(total - 1).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Capacity);
 }

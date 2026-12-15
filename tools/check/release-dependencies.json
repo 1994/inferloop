@@ -55,7 +55,7 @@
      "3.0.10"
     ]
    },
-   "edges": 865,
+   "edges": 867,
    "features": [
     "cuda"
    ],
@@ -121,12 +121,12 @@
      "3.0.10"
     ]
    },
-   "edges": 879,
+   "edges": 881,
    "features": [],
    "name": "macos-metal",
    "target": "aarch64-apple-darwin"
   }
  ],
- "lockfile_sha256": "fba8669709b9f7b5583284f9681de64ff1575b3719e6dc77040afdecd09e1bf1",
+ "lockfile_sha256": "1fa22cbd15a4c61d4bb45511e035a1ff3ed72663a7aa77c77118c889eef142a9",
  "schema": 1
 }

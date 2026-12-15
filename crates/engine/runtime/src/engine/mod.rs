@@ -23,8 +23,9 @@ use infer_ir::{
     BackendKind, CostModelInspection, CostObservation, CostQuery, ExecutionProgram,
     KvCacheInspection, ModelIr, SchedulingDecision, StepPlan, WorkloadOutput,
 };
-use infer_quality::{ProgressGuard, RequestMeasurement};
+use infer_observe::RequestMeasurement;
 use infer_scheduler::CostAwarePolicy;
+use infer_scheduler::ProgressGuard;
 use infer_spi::{
     AdmissionPolicy, BackendProvider, CostModelProvider, SchedulingPolicy, WorkloadProvider,
 };

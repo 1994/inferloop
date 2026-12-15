@@ -10,6 +10,9 @@ pub use policy::{
     validate_scheduler,
 };
 
+mod progress;
+pub use progress::ProgressGuard;
+
 mod queue;
 pub use queue::{BlockedOn, QueueInspection, QueueRequest, QueueState, QueueTiming, RequestQueue};
 

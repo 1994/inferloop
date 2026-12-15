@@ -14,7 +14,7 @@ use infer_core::map::BoundedMap;
 use infer_core::{Error, ErrorCode, IdAllocator, ProgramId, Result, event::event_ring};
 use infer_ir::{ModelIr, PrecisionPlan};
 use infer_kernel_api::KernelRegistry;
-use infer_quality::ProgressGuard;
+use infer_scheduler::ProgressGuard;
 use infer_scheduler::{CalibratedCosts, CostAwarePolicy, ResourceAdmission};
 use infer_spi::{BackendProvider, SchedulingPolicy, WorkloadProvider};
 use infer_state::SequenceStates;

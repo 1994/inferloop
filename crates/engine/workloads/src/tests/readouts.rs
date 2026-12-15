@@ -2,12 +2,12 @@ use super::super::readouts::*;
 use crate::{NativeWorkloads, softmax};
 use infer_core::ProgramId;
 use infer_core::{ErrorCode, ModelId, RequestId};
+use infer_format::HostTensor;
 use infer_ir::{
     BackboneKind, DecisionQuestion, DecisionReadout, DecisionSchema, FeedForward, FinishedState,
     Head, Mixer, Modality, Pooling, PositionSpec, Qos, RequestInput, Rotary, Sampling,
 };
 use infer_ir::{CanonicalRequest, ModelIr, ModelOutput, Workload, WorkloadOutput};
-use infer_models::HostTensor;
 use infer_spi::WorkloadProvider;
 use std::collections::BTreeMap;
 use std::f64::consts::E;

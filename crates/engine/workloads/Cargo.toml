@@ -12,7 +12,7 @@ workspace = true
 infer-core.workspace = true
 infer-ir.workspace = true
 infer-spi.workspace = true
-infer-models.workspace = true
+infer-format.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]

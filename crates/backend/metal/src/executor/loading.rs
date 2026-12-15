@@ -16,13 +16,14 @@ use crate::kv_element::KvElement;
 use crate::shaders::SOURCES;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result, TensorId, enter_step};
+use infer_format::HostTensor;
 use infer_ir::AffineFormat;
 use infer_ir::{DataflowGraph, ModelIr, TensorOp, TensorStorage};
 use infer_kernel_api::abi::{EXPERT_BANK_SLOT, StorageEncoding};
 use infer_models::{
-    DeviceWeight, HostTensor, LoadOptions, ModelPackage, PleHostTable, QuantizedPackage,
-    TensorDtype, TensorLoadPlan, WeightLoadPlan, WeightSource, WeightStorage, WeightTarget,
-    convert_float_bytes, load_weights,
+    DeviceWeight, LoadOptions, ModelPackage, PleHostTable, QuantizedPackage, TensorDtype,
+    TensorLoadPlan, WeightLoadPlan, WeightSource, WeightStorage, WeightTarget, convert_float_bytes,
+    load_weights,
 };
 use infer_state::blocks::BlockLease;
 use infer_state::cache::EvictionPolicy;

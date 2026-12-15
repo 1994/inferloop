@@ -3,9 +3,10 @@ use crate::constants::F32_BYTES_U64;
 use crate::storage::source::TensorFiles;
 #[cfg(test)]
 use crate::storage::source::load_tensor_files;
-use crate::{HostTensor, ModelRegistry, PackageSource, TensorDtype, TensorFile, default_registry};
+use crate::{ModelRegistry, PackageSource, TensorDtype, TensorFile, default_registry};
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Fault, ModelId, Result};
+use infer_format::HostTensor;
 use infer_ir::{DataflowGraph, TensorStorage};
 use infer_spi::{ImportedModel, ModelProvider};
 use serde::{Deserialize, Serialize};

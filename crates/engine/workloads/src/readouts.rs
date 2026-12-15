@@ -2,17 +2,14 @@ use crate::constants::F32_BYTES_U64;
 use crate::native::decision_tokens_fit;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ProgramId, Result};
+use infer_format::HostTensor;
 use infer_ir::{
     CanonicalRequest, DecisionReadout, DecisionSchema, ModelIr, ModelOutput, Workload,
     WorkloadOutput, WorkloadPlan,
 };
-use infer_models::{HostTensor, TensorSet};
 use infer_spi::WorkloadProvider;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::Path};
-
-/// Maximum bytes for one readout tensor read and for the accumulated readout package.
-const READOUT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+use std::collections::BTreeMap;
 
 /// Explicit installed readouts. No fabricated rank/decision score from an unrelated LM channel.
 #[derive(Clone)]
@@ -23,35 +20,15 @@ pub struct ProjectionWorkloads {
     pub(super) identity: String,
 }
 impl ProjectionWorkloads {
-    /// # Errors
-    /// Returns an I/O or invalid-input error for missing, malformed, unsupported, or oversized assets.
-    pub fn open(root: impl AsRef<Path>, hidden: usize, vocab: usize) -> Result<Self> {
-        Self::from_set(
-            TensorSet::open(root.as_ref(), "readouts.safetensors")?,
-            hidden,
-            vocab,
-        )
-    }
+    /// Bytes the installed readout tensors may occupy together; loaders read within this budget.
+    pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-    /// Open installed readouts when the package provides them, leaving the engine without a
-    /// projection provider otherwise.
+    /// Install readout projections the model layer read from the package.
     /// # Errors
-    /// Returns an I/O or invalid-input error when a present readout file is malformed.
-    pub fn open_optional(
-        root: impl AsRef<Path>,
-        hidden: usize,
-        vocab: usize,
-    ) -> Result<Option<Self>> {
-        TensorSet::open_optional(root.as_ref(), "readouts.safetensors")?
-            .map(|set| Self::from_set(set, hidden, vocab))
-            .transpose()
-    }
-
-    fn from_set(mut set: TensorSet, hidden: usize, vocab: usize) -> Result<Self> {
-        let names: Vec<_> = set.names().map(str::to_owned).collect();
-        let mut weights = BTreeMap::new();
+    /// Returns an invalid-input error for unknown, malformed, mismatched, or oversized tensors.
+    pub fn new(weights: BTreeMap<String, HostTensor>, hidden: usize, vocab: usize) -> Result<Self> {
         let mut bytes = 0u64;
-        for name in names {
+        for (name, tensor) in &weights {
             if ![
                 "embedding.weight",
                 "rank.weight",
@@ -63,17 +40,16 @@ impl ProjectionWorkloads {
             {
                 return Err(Error::invalid("unknown readout tensor"));
             }
-            let tensor = set.read_f32(&name, READOUT_MAX_BYTES)?;
+            tensor.validate()?;
             let tensor_bytes = (tensor.data.len() as u64)
                 .checked_mul(F32_BYTES_U64)
                 .ok_or_else(|| Error::invalid("readout size overflow"))?;
             bytes = bytes
                 .checked_add(tensor_bytes)
                 .ok_or_else(|| Error::invalid("readout size overflow"))?;
-            if bytes > READOUT_MAX_BYTES {
+            if bytes > Self::MAX_BYTES {
                 return Err(Error::invalid("readout package exceeds 64 MiB"));
             }
-            weights.insert(name, tensor);
         }
         for (name, rows) in [
             ("embedding.weight", None),

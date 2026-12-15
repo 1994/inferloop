@@ -1,5 +1,6 @@
 //! Benchmark quality contract.
 use infer_core::{Error, Result};
+use infer_observe::RequestMeasurement;
 use serde::{Deserialize, Serialize};
 
 /// Number of divisions in the percentile rank scale used to resolve a latency rank to a sample index.
@@ -13,17 +14,6 @@ const P95_RANK: usize = 95;
 /// 99th percentile end-to-end latency rank.
 const P99_RANK: usize = 99;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RequestMeasurement {
-    pub ttft_us: Option<u64>,
-    pub max_tpot_us: Option<u64>,
-    pub e2e_us: u64,
-    pub output_tokens: usize,
-    pub successful: bool,
-    /// Prompt tokens restored from a reused prefix instead of being prefilled.
-    #[serde(default)]
-    pub cached_tokens: usize,
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchmarkReport {
     pub backend: String,

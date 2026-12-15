@@ -8,6 +8,7 @@ from typing import ClassVar
 from layout import (
     CUDA_HOST,
     check_cuda_host_ratchet,
+    check_dependency_closure,
     check_frontdoor_model_blindness,
     check_host_architecture_names,
     check_kernel_catalog_declarations,
@@ -28,7 +29,7 @@ class OwnershipTests(unittest.TestCase):
             ("crates/service/frontdoor", {"infer-model-input", "infer-runtime"}),
             (
                 "crates/engine/workloads",
-                {"infer-core", "infer-ir", "infer-spi", "infer-models"},
+                {"infer-core", "infer-ir", "infer-spi", "infer-format"},
             ),
         ]:
             check_ownership(member, deps)
@@ -168,3 +169,48 @@ class HostBoundaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClosureTests(unittest.TestCase):
+    """The layer rules hold for transitive production dependencies, not only direct edges."""
+
+    def tree(self, crates):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        members = []
+        for member, (name, dependencies, dev) in crates.items():
+            (root / member).mkdir(parents=True)
+            lines = [f'[package]\nname = "{name}"\n[dependencies]']
+            lines += [f"{dependency}.workspace = true" for dependency in dependencies]
+            lines += ["[dev-dependencies]"] + [
+                f"{dependency}.workspace = true" for dependency in dev
+            ]
+            (root / member / "Cargo.toml").write_text("\n".join(lines) + "\n")
+            members.append(member)
+        listed = ", ".join(f'"{member}"' for member in members)
+        (root / "Cargo.toml").write_text(f"[workspace]\nmembers = [{listed}]\n")
+        return root
+
+    def engine(self, middle_dependencies, dev=()):
+        return self.tree(
+            {
+                "crates/engine/runtime": ("infer-runtime", ["infer-workloads"], []),
+                "crates/engine/workloads": ("infer-workloads", middle_dependencies, list(dev)),
+                "crates/model/package": ("infer-models", [], []),
+            }
+        )
+
+    def test_an_indirect_model_dependency_fails(self):
+        with self.assertRaisesRegex(SystemExit, "infer-runtime -> infer-models"):
+            check_dependency_closure(self.engine(["infer-models"]), set())
+
+    def test_dev_dependencies_do_not_count(self):
+        check_dependency_closure(self.engine([], dev=["infer-models"]), set())
+
+    def test_a_recorded_exception_holds_and_must_shrink(self):
+        root = self.engine(["infer-models"])
+        recorded = {"infer-runtime -> infer-models", "infer-workloads -> infer-models"}
+        check_dependency_closure(root, recorded)
+        with self.assertRaisesRegex(SystemExit, "no longer occur"):
+            check_dependency_closure(self.engine([]), recorded)

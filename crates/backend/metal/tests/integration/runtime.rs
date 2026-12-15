@@ -3,6 +3,7 @@ use infer_core::*;
 use infer_ir::*;
 use infer_kernel_api::KernelRegistry;
 use infer_models::ModelPackage;
+use infer_models::{READOUTS_FILE, TensorSet};
 use infer_runtime::{Engine, RuntimeConfig};
 use infer_spi::{BackendProvider, StateReservation};
 use infer_workloads::ProjectionWorkloads;
@@ -161,7 +162,7 @@ fn metal_projection_readouts_match_independent_torch_for_four_workloads() {
             },
         );
         let mut engine = engine
-            .with_workloads(ProjectionWorkloads::open(root(), 8, 32).unwrap())
+            .with_workloads(readout_workloads(8, 32).unwrap())
             .unwrap();
         for r in input.clone() {
             engine.submit(r).unwrap();
@@ -456,4 +457,10 @@ fn automatic_kv_pool_leaves_one_decode_batch_of_private_state() {
         free < 2 * pool.bytes_per_block,
         "free {free}, pool {pool:?}"
     );
+}
+
+fn readout_workloads(hidden: usize, vocab: usize) -> Result<ProjectionWorkloads> {
+    let weights =
+        TensorSet::open(&root(), READOUTS_FILE)?.read_all_f32(ProjectionWorkloads::MAX_BYTES)?;
+    ProjectionWorkloads::new(weights, hidden, vocab)
 }

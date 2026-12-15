@@ -35,11 +35,3 @@ fn calibration_known_values() {
     assert_eq!(r.accuracy, 1.0);
     assert_eq!(r.ece, EXPECTED_ECE);
 }
-#[test]
-fn progress_guard_only_trips_for_feasible_runnable_work() {
-    let mut g = ProgressGuard::new(2).unwrap();
-    g.observe(1, false, false).unwrap();
-    g.observe(1, true, false).unwrap();
-    assert!(g.observe(1, true, false).is_err());
-    g.observe(1, true, true).unwrap();
-}

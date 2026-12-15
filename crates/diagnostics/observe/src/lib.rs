@@ -3,6 +3,7 @@ mod constants;
 mod device;
 mod diagnostic;
 pub mod export;
+mod measurement;
 mod metrics;
 mod store;
 #[cfg(test)]
@@ -15,6 +16,7 @@ pub use device::{
     StepTimeline,
 };
 pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};
+pub use measurement::RequestMeasurement;
 pub use metrics::{LATENCY_BOUNDS_US, LatencyHistogram, RuntimeMetrics};
 pub use store::{
     EventQuery, ObservationStore, ObservedEvent, diagnostic_for_event, error_code, finish_cause,
