@@ -129,8 +129,8 @@ def check_ownership(member, dependencies):
     contracts = {"infer-gpu-api", "infer-kernel-api"}
     if member == "crates/foundation/ggml-tables":
         require(
-            not internal,
-            f"{member}: the codebooks are pure data and depend on no workspace crate",
+            not dependencies,
+            f"{member}: the codebooks are pure data and have no production dependencies",
         )
     if member == "crates/foundation/sampling":
         require(
@@ -163,6 +163,20 @@ def check_ownership(member, dependencies):
         require(
             not internal - foundation,
             f"{member}: keep contracts and state independent of implementations",
+        )
+    if member != "crates/backend/kernel-api" and (
+        member.startswith("crates/foundation/")
+        or member
+        in {
+            "crates/model/recipes",
+            "crates/engine/state",
+            "crates/engine/scheduler",
+            "crates/backend/api",
+        }
+    ):
+        require(
+            "infer-ggml-tables" not in internal,
+            f"{member}: only the container decoders and the kernel ABI read the GGML codebooks",
         )
     if member == "crates/backend/cuda-kernels":
         require(

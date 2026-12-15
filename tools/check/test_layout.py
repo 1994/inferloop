@@ -23,6 +23,9 @@ class OwnershipTests(unittest.TestCase):
     def test_allowed_dependencies(self):
         for member, deps in [
             ("crates/model/input", {"infer-core", "infer-ir", "infer-spi"}),
+            ("crates/foundation/ggml-tables", set()),
+            ("crates/model/format", {"infer-core", "infer-ir", "infer-ggml-tables"}),
+            ("crates/backend/kernel-api", {"infer-core", "infer-ir", "infer-ggml-tables"}),
             ("crates/model/package", {"infer-format", "infer-spi"}),
             (
                 "crates/model/providers",
@@ -73,6 +76,11 @@ class OwnershipTests(unittest.TestCase):
             ("crates/model/input", "infer-format"),
             ("crates/service/frontdoor", "infer-models"),
             ("crates/backend/metal", "infer-diagnose"),
+            # The codebooks are pure data: nothing in, and only their two readers out.
+            ("crates/foundation/ggml-tables", "infer-core"),
+            ("crates/foundation/ggml-tables", "serde"),
+            ("crates/foundation/ir", "infer-ggml-tables"),
+            ("crates/engine/state", "infer-ggml-tables"),
         ]:
             with self.subTest(member=member), self.assertRaises(SystemExit):
                 check_ownership(member, {dependency})

@@ -8,7 +8,7 @@
 |---|---|---|
 | `crates/foundation/core` | `infer-core` | ID、错误、生命周期、arena、credit、事件与有界容器 |
 | `crates/foundation/ir` | `infer-ir` | 请求、模型、执行、设备能力、计划与共享输出 |
-| `crates/foundation/ggml-tables` | `infer-ggml-tables` | GGML 的 IQ 码本与 FP4 值表，纯数据、不依赖任何 workspace crate；容器解码（`infer-format`）与设备表生成（`infer-kernel-api`）共用这一份 |
+| `crates/foundation/ggml-tables` | `infer-ggml-tables` | GGML 的 IQ 码本与 FP4 值表，纯数据、没有任何生产依赖；容器解码（`infer-format`）与设备表生成（`infer-kernel-api`）共用这一份 |
 | `crates/foundation/spi` | `infer-spi` | 推理核心扩展接口：backend、state、调度、模型、workload、资源、观测与约束；`media` 模块是输入准备与后端共用的媒体几何：prompt 中的媒体数据、占位符对齐、mRoPE 坐标、编码器几何与每 prompt 媒体上限 |
 | `crates/foundation/sampling` | `infer-sampling` | 确定性 token 采样原语，由 workload、runtime 与各后端共用 |
 | `crates/foundation/speculation` | `infer-speculation` | 与设备无关的推测解码语义：提议门控与预算、序列采样时间线、验证接受判定、拒绝采样与草稿 pool 策略；各后端只实现草稿/验证执行与物理状态提交 |
@@ -18,7 +18,7 @@
 | `crates/backend/metal` | `infer-backend-metal` | Metal 设备、加载、forward、提交、完成与物理状态 |
 | `crates/backend/cuda` | `infer-backend-cuda` | 原生 Rust/cuTile 算子、设备能力选择、融合与常驻图执行；非默认成员。分层与改动入口见 [CUDA 后端](../backends/cuda.md) |
 | `crates/model/input` | `infer-model-input` | 模型输入准备：tokenizer、chat 模板、tool 解析/约束、图像/视频/音频预处理、prompt 组装与生成参数解析，媒体对齐与 mRoPE 几何取自 `infer_spi::media`；不依赖 Safetensors/GGUF/MLX 或权重加载 |
-| `crates/model/format` | `infer-format` | 容器格式解码（GGUF、MLX 仿射量化）与宿主 F32 张量；只依赖 `infer-core` 与 `infer-ir` |
+| `crates/model/format` | `infer-format` | 容器格式解码（GGUF、MLX 仿射量化）与宿主 F32 张量；只依赖 `infer-core`、`infer-ir` 与 `infer-ggml-tables` |
 | `crates/model/package` | `infer-models` | HF/GGUF/MLX 包、索引、Safetensors、readout 文件、内存预检与权重加载；`ModelFamily` 与 `ModelRegistry` 契约（按架构解析）及草稿包结构；不认识任何具体模型家族，后端读包只依赖它 |
 | `crates/model/providers` | `infer-model-providers` | 具体模型家族（Qwen、Gemma、Inkling）、`ModelSpec` Builder、内置注册表 `default_registry`、文本/生成/多模态资产读取与草稿挂接；组合根（CLI、测试）依赖它 |
 | `crates/model/recipes` | `infer-model-recipes` | 可复用的模型执行配方，定义 decoder/hybrid 的算子连接、权重槽与状态读写 |
