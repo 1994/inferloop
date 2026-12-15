@@ -111,7 +111,7 @@
     "foundation/spi": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 6,
+      "src_near": 10,
       "tests": 0
     },
     "model/compiler": {
@@ -129,7 +129,7 @@
     "model/input": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 94,
+      "src_near": 90,
       "tests": 0
     },
     "model/package": {
@@ -266,17 +266,17 @@
   },
   "path_mounts": [
     {
-      "crate": "cuda",
+      "crate": "backend/cuda",
       "file": "examples/cuda-provider-check.rs",
       "mount": "provider_check/mod.rs"
     },
     {
-      "crate": "cuda",
+      "crate": "backend/cuda",
       "file": "examples/cuda-resident-check.rs",
       "mount": "resident_checks/mod.rs"
     },
     {
-      "crate": "cli",
+      "crate": "service/cli",
       "file": "src/backend/mod.rs",
       "mount": "cuda_unavailable.rs"
     }
