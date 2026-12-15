@@ -5,7 +5,7 @@
 //! reproduces it bit for bit. Spans are validated by the caller to hold exactly one
 //! [`infer_ir::GROUPED_INT_SPAN`] of blocks.
 use super::{GroupedSpan, HALF_BYTES, SIGN_BIT, half};
-use infer_ir::ggml_codebooks::{
+use infer_ggml_tables::{
     FP4_DOUBLED, IQ1_S_GRID, IQ2_S_GRID, IQ2_XS_GRID, IQ2_XXS_GRID, IQ3_XXS_GRID, sign_mask,
 };
 

@@ -1,5 +1,5 @@
 //! The GGML codebooks keep the structure the decoders rely on.
-use infer_ir::ggml_codebooks::{
+use infer_ggml_tables::{
     FP4_DOUBLED, IQ1_S_GRID, IQ2_S_GRID, IQ2_XS_GRID, IQ2_XXS_GRID, IQ3_XXS_GRID, sign_mask,
 };
 use std::collections::HashSet;

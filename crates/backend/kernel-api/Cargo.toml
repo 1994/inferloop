@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+infer-ggml-tables.workspace = true
 infer-core.workspace = true
 infer-ir.workspace = true
 infer-spi.workspace = true
