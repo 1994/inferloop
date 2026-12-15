@@ -12,7 +12,7 @@ use super::catalog::{
 };
 use infer_core::{Error, Result};
 use infer_ir::kernel_catalog::{
-    ArtifactSet, CellTarget, CudaTargets, KernelCell, Rejection, TargetDevice,
+    ArtifactSet, CellTarget, CudaTarget, CudaTargets, KernelCell, Rejection, TargetDevice,
 };
 use infer_ir::{
     ComputeCapability, DType, HardwareCompatibilityRow, HardwareKernelMatrix,
@@ -549,11 +549,11 @@ impl Arch {
         libs: VendorLibAvailability,
     ) -> Vec<KernelCompatibilityEntry> {
         let target = CellTarget {
-            device: TargetDevice::Cuda {
+            device: TargetDevice::Cuda(CudaTarget {
                 capability: self.capability(),
                 driver_api: Some(driver_api),
                 libraries: libs,
-            },
+            }),
             artifacts: ArtifactSet::Assumed,
         };
         COMPATIBILITY

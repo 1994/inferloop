@@ -23,7 +23,9 @@ use infer_cuda_kernels::contract::catalog::{
 };
 use infer_cuda_kernels::contract::target::{Arch, cuda_compatibility_matrix as contract_matrix};
 use infer_cuda_kernels::contract::{Buffer, Kernels, Width};
-use infer_ir::kernel_catalog::{ArtifactSet, CellTarget, KernelSelectionStatus, TargetDevice};
+use infer_ir::kernel_catalog::{
+    ArtifactSet, CellTarget, CudaTarget, KernelSelectionStatus, TargetDevice,
+};
 use infer_ir::{
     HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry,
     VendorLibAvailability, format_cuda_driver,
@@ -342,11 +344,11 @@ impl CudaDevice {
         .filter_map(|(name, image)| image.map(|_| name))
         .collect();
         let target = CellTarget {
-            device: TargetDevice::Cuda {
+            device: TargetDevice::Cuda(CudaTarget {
                 capability: self.target.capability(),
                 driver_api: Some(driver_version().unwrap_or(0)),
                 libraries: VendorLibAvailability { cublas, cublas_lt },
-            },
+            }),
             artifacts: ArtifactSet::Present(artifacts),
         };
         Ok(catalog()?.selections(&target))

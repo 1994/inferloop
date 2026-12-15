@@ -1,5 +1,8 @@
 //! Hard-constraint evaluation of one cell against a device and a scenario.
-use super::cell::{CellFamily, CellRequirements, CudaTargets, KernelCell, Phase};
+use super::cell::{
+    CellFamily, CellRequirements, CudaCellRequirements, CudaTargets, KernelCell, NumericProfile,
+    Phase,
+};
 use crate::hardware::{
     ComputeCapability, KvCacheEncoding, VendorLib, VendorLibAvailability, format_cuda_driver,
 };
@@ -25,15 +28,20 @@ impl ArtifactSet {
     }
 }
 
-/// Device facts the hard constraints read. The variant is the backend discriminator.
+/// CUDA device and host facts a cell's CUDA requirements are checked against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CudaTarget {
+    pub capability: ComputeCapability,
+    /// Driver API of the running driver; `None` projects the architecture alone.
+    pub driver_api: Option<u32>,
+    pub libraries: VendorLibAvailability,
+}
+
+/// Device facts the hard constraints read. The variant is the backend discriminator, paired
+/// with the [`CellRequirements`] variant of the same backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetDevice {
-    Cuda {
-        capability: ComputeCapability,
-        /// Driver API of the running driver; `None` projects the architecture alone.
-        driver_api: Option<u32>,
-        libraries: VendorLibAvailability,
-    },
+    Cuda(CudaTarget),
 }
 
 /// Everything about the device and process a cell's requirements are checked against.
@@ -49,11 +57,11 @@ impl CellTarget {
     #[must_use]
     pub const fn cuda_architecture(capability: ComputeCapability) -> Self {
         Self {
-            device: TargetDevice::Cuda {
+            device: TargetDevice::Cuda(CudaTarget {
                 capability,
                 driver_api: None,
                 libraries: VendorLibAvailability::all(),
-            },
+            }),
             artifacts: ArtifactSet::Assumed,
         }
     }
@@ -70,13 +78,13 @@ pub struct AttentionGeometry {
 }
 
 /// One point a family must be resolved for: the phase, numeric contract and geometry a step
-/// presents. A plan variant resolves each of its scenarios once and records the result.
+/// presents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CellScenario<'a> {
+pub struct CellScenario {
     pub family: CellFamily,
     pub phase: Phase,
     /// Numeric profile the step requires; only cells declaring it are interchangeable.
-    pub profile: &'a str,
+    pub profile: NumericProfile,
     /// KV cache encoding the step reads, if any.
     pub kv: Option<KvCacheEncoding>,
     pub attention: Option<AttentionGeometry>,
@@ -97,7 +105,7 @@ pub enum Rejection {
     Artifact(&'static str),
     Family(CellFamily),
     Phase(Phase),
-    Profile(&'static [&'static str]),
+    Profile(NumericProfile),
     KvEncoding(KvCacheEncoding),
     HeadDim(usize),
     Lanes(usize),
@@ -130,11 +138,36 @@ impl fmt::Display for Rejection {
             Self::Artifact(name) => write!(f, "artifact {name} not built"),
             Self::Family(family) => write!(f, "serves family {}", family.as_str()),
             Self::Phase(phase) => write!(f, "does not serve {}", phase.label()),
-            Self::Profile(profiles) => write!(f, "implements {}", profiles.join(", ")),
+            Self::Profile(profile) => write!(f, "does not implement {}", profile.as_str()),
             Self::KvEncoding(kv) => write!(f, "does not read {} KV", kv.label()),
             Self::HeadDim(dim) => write!(f, "head dim {dim} not instantiated"),
             Self::Lanes(lanes) => write!(f, "{lanes} rows not a supported multiple"),
             Self::PageTokens(tokens) => write!(f, "page size {tokens} not supported"),
+        }
+    }
+}
+
+impl CudaCellRequirements {
+    /// Appends what `target` lacks for these requirements, in a fixed order.
+    fn check(self, target: &CudaTarget, rejections: &mut Vec<Rejection>) {
+        if !self.targets.admits(target.capability) {
+            rejections.push(Rejection::Architecture {
+                required: self.targets,
+                found: target.capability,
+            });
+        }
+        if let Some(found) = target.driver_api
+            && found < self.driver_api
+        {
+            rejections.push(Rejection::Driver {
+                required: self.driver_api,
+                found,
+            });
+        }
+        if let Some(lib) = self.library
+            && !target.libraries.has(lib)
+        {
+            rejections.push(Rejection::Library(lib));
         }
     }
 }
@@ -144,34 +177,12 @@ impl KernelCell {
     #[must_use]
     pub fn device_rejections(&self, target: &CellTarget) -> Vec<Rejection> {
         let mut rejections = Vec::new();
-        let (
-            CellRequirements::Cuda(required),
-            TargetDevice::Cuda {
-                capability,
-                driver_api,
-                libraries,
-            },
-        ) = (self.requires, &target.device);
-        if !required.targets.admits(*capability) {
-            rejections.push(Rejection::Architecture {
-                required: required.targets,
-                found: *capability,
-            });
+        match (self.requirements(), &target.device) {
+            (CellRequirements::Cuda(required), TargetDevice::Cuda(device)) => {
+                required.check(device, &mut rejections);
+            }
         }
-        if let Some(found) = *driver_api
-            && found < required.driver_api
-        {
-            rejections.push(Rejection::Driver {
-                required: required.driver_api,
-                found,
-            });
-        }
-        if let Some(lib) = required.library
-            && !libraries.has(lib)
-        {
-            rejections.push(Rejection::Library(lib));
-        }
-        if let Some(name) = self.artifact
+        if let Some(name) = self.artifact()
             && !target.artifacts.contains(name)
         {
             rejections.push(Rejection::Artifact(name));
@@ -181,24 +192,24 @@ impl KernelCell {
 
     /// Semantic, contract and geometry constraints this cell fails for `scenario`.
     #[must_use]
-    pub fn scenario_rejections(&self, scenario: &CellScenario<'_>) -> Vec<Rejection> {
+    pub fn scenario_rejections(&self, scenario: &CellScenario) -> Vec<Rejection> {
         let mut rejections = Vec::new();
-        if self.family != scenario.family {
-            rejections.push(Rejection::Family(self.family));
+        if self.family() != scenario.family {
+            rejections.push(Rejection::Family(self.family()));
         }
-        if !self.phases.contains(scenario.phase) {
+        if !self.phases().contains(scenario.phase) {
             rejections.push(Rejection::Phase(scenario.phase));
         }
-        if !self.contract.profiles.contains(&scenario.profile) {
-            rejections.push(Rejection::Profile(self.contract.profiles));
+        if !self.profiles().contains(&scenario.profile) {
+            rejections.push(Rejection::Profile(scenario.profile));
         }
         if let Some(kv) = scenario.kv
-            && !self.contract.kv.contains(&kv)
+            && !self.kv().contains(&kv)
         {
             rejections.push(Rejection::KvEncoding(kv));
         }
         if let Some(shape) = scenario.attention {
-            let geometry = self.geometry;
+            let geometry = self.geometry();
             if !geometry.head_dims.contains(shape.head_dim) {
                 rejections.push(Rejection::HeadDim(shape.head_dim));
             }

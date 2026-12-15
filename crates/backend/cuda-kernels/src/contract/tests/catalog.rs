@@ -4,7 +4,9 @@ use crate::contract::catalog::{
 };
 use crate::contract::target::{Arch, COMPATIBILITY, CompatibilityRow};
 use infer_core::Result;
-use infer_ir::kernel_catalog::{ArtifactSet, CellScenario, CellTarget, Phase, TargetDevice};
+use infer_ir::kernel_catalog::{
+    ArtifactSet, CellScenario, CellTarget, CudaTarget, NumericProfile, Phase, TargetDevice,
+};
 use infer_ir::{KernelTierStatus, VendorLibAvailability};
 
 #[test]
@@ -20,22 +22,22 @@ fn compatibility_summary_covers_the_catalog() {
     let summarized: Vec<_> = COMPATIBILITY
         .iter()
         .filter_map(|row| match row {
-            CompatibilityRow::Cells { cells, .. } => Some(cells.iter().map(|cell| cell.id)),
+            CompatibilityRow::Cells { cells, .. } => Some(cells.iter().map(|cell| cell.id())),
             CompatibilityRow::Feature(_) => None,
         })
         .flatten()
         .collect();
-    let profile_variants = [ATTENTION_PREFILL_FLASHINFER_F16.id];
+    let profile_variants = [ATTENTION_PREFILL_FLASHINFER_F16.id()];
     for cell in CELLS {
         assert!(
-            summarized.contains(&cell.id) || profile_variants.contains(&cell.id),
+            summarized.contains(&cell.id()) || profile_variants.contains(&cell.id()),
             "{} is missing from the compatibility summary",
-            cell.id.as_str()
+            cell.id().as_str()
         );
     }
     assert_eq!(
-        ATTENTION_PREFILL_FLASHINFER_F16.geometry,
-        ATTENTION_PREFILL_FLASHINFER_BF16.geometry
+        ATTENTION_PREFILL_FLASHINFER_F16.geometry(),
+        ATTENTION_PREFILL_FLASHINFER_BF16.geometry()
     );
 }
 
@@ -55,11 +57,11 @@ fn compatibility_summary_agrees_with_baseline_resolution() -> Result<()> {
             for (cublas, cublas_lt) in libraries {
                 let libs = VendorLibAvailability { cublas, cublas_lt };
                 let target = CellTarget {
-                    device: TargetDevice::Cuda {
+                    device: TargetDevice::Cuda(CudaTarget {
                         capability: arch.capability(),
                         driver_api: Some(driver_api),
                         libraries: libs,
-                    },
+                    }),
                     artifacts: ArtifactSet::Assumed,
                 };
                 let entries = arch.resolve_compatibility(driver_api, libs);
@@ -68,20 +70,20 @@ fn compatibility_summary_agrees_with_baseline_resolution() -> Result<()> {
                         continue;
                     };
                     let first = cells[0];
-                    let phase = first.phases.iter().next().expect("declared phase");
+                    let phase = first.phases().iter().next().expect("declared phase");
                     let scenario = CellScenario {
-                        family: first.family,
+                        family: first.family(),
                         phase,
-                        profile: first.contract.profiles[0],
+                        profile: first.profiles()[0],
                         kv: None,
                         attention: None,
                     };
                     let leads = catalog.cells().iter().find(|cell| {
-                        cell.family == first.family
-                            && cell.phases.contains(phase)
-                            && cell.contract.profiles.contains(&first.contract.profiles[0])
+                        cell.family() == first.family()
+                            && cell.phases().contains(phase)
+                            && cell.profiles().contains(&first.profiles()[0])
                     });
-                    if leads.map(|cell| cell.id) != Some(first.id) {
+                    if leads.map(|cell| cell.id()) != Some(first.id()) {
                         continue;
                     }
                     let resolved = catalog.resolve(&scenario, &target).ok();
@@ -92,7 +94,7 @@ fn compatibility_summary_agrees_with_baseline_resolution() -> Result<()> {
                             entry.family
                         ),
                         KernelTierStatus::Active | KernelTierStatus::Fallback => assert_eq!(
-                            resolved.map(|r| r.cell.label),
+                            resolved.map(|r| r.cell.label()),
                             Some(entry.variant.as_str()),
                             "{} on {arch:?}/{driver_api}",
                             entry.family
@@ -111,7 +113,7 @@ fn compatibility_summary_agrees_with_baseline_resolution() -> Result<()> {
 fn decode_gemv_serves_block_and_channel_fp8_weights() -> Result<()> {
     let catalog = catalog()?;
     let target = CellTarget::cuda_architecture(Arch::from_sm(9, 0).capability());
-    for profile in ["fp8-block-128", "fp8-channel"] {
+    for profile in [NumericProfile::FP8_BLOCK_128, NumericProfile::FP8_CHANNEL] {
         let scenario = CellScenario {
             family: PROJECTION,
             phase: Phase::Decode,
@@ -120,9 +122,9 @@ fn decode_gemv_serves_block_and_channel_fp8_weights() -> Result<()> {
             attention: None,
         };
         assert_eq!(
-            catalog.resolve(&scenario, &target)?.cell.id,
-            PROJECTION_FP8_GEMV_NATIVE.id,
-            "{profile}"
+            catalog.resolve(&scenario, &target)?.cell.id(),
+            PROJECTION_FP8_GEMV_NATIVE.id(),
+            "{profile:?}"
         );
     }
     Ok(())

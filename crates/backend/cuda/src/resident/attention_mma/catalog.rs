@@ -18,7 +18,7 @@ pub const HEAD_DIM_64: usize = 64;
 pub const HEAD_DIM_128: usize = 128;
 pub const HEAD_DIM_256: usize = 256;
 /// Query rows one launch covers whole tiles of, as the catalog cell declares.
-pub const LANE_MULTIPLE: usize = ATTENTION_PREFILL_FLASHINFER_BF16.geometry.lane_multiple;
+pub const LANE_MULTIPLE: usize = ATTENTION_PREFILL_FLASHINFER_BF16.geometry().lane_multiple;
 pub const OPERANDS: usize = 5;
 pub const USED_WORDS: usize = 8;
 pub const METADATA_FIELDS: usize = 3;
@@ -73,7 +73,7 @@ pub fn geometry(heads: usize, kv_heads: usize, dim: usize, lanes: usize, window:
         && kv_heads > 0
         && heads.is_multiple_of(kv_heads)
         && ATTENTION_PREFILL_FLASHINFER_BF16
-            .geometry
+            .geometry()
             .head_dims
             .contains(dim)
         && lanes > 0

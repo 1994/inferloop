@@ -11,8 +11,8 @@ mod evaluate;
 pub use catalog::{KernelCatalog, KernelSelectionStatus, RejectedCell, Resolution};
 pub use cell::{
     CellFamily, CellGeometry, CellId, CellRequirements, CudaCellRequirements, CudaTargets, DimSet,
-    Framework, KernelCell, NumericContract, Phase, Phases,
+    Framework, KernelCell, NumericProfile, Phase, Phases,
 };
 pub use evaluate::{
-    ArtifactSet, AttentionGeometry, CellScenario, CellTarget, Rejection, TargetDevice,
+    ArtifactSet, AttentionGeometry, CellScenario, CellTarget, CudaTarget, Rejection, TargetDevice,
 };

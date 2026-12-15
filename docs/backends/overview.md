@@ -33,7 +33,7 @@ Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer
 |---|---|
 | 身份 | 稳定的 `CellId`，证据、诊断与 plan provenance 都用它；`framework` 只是诊断属性 |
 | 语义 | `CellFamily`（如 `attention`、`projection`）与覆盖的 `Phase` 集合（prefill / decode / verify / draft / encoder） |
-| 数值契约 | 实现的 profile 集合（如同时读块缩放与逐通道 FP8 权重的 GEMV 声明两者）与可读的 KV 编码集合；只有共享 profile 的 cell 可互换 |
+| 数值契约 | 实现的 `NumericProfile` 集合（如同时读块缩放与逐通道 FP8 权重的 GEMV 声明两者）与可读的 KV 编码集合；只有共享 profile 的 cell 可互换。profile 是跨后端共享的固定集合，定义在 `infer-ir`，目录不能临时拼写 |
 | 几何 | head dim（离散实例或上限）、行数倍数、KV 页大小；launch 几何留在实现内部 |
 | 设备要求 | 可移植目标（`From`，如 `sm_80+` fatbin）或架构特化目标（`Exactly`，如 `sm_90a` cubin）、驱动 API 下限、厂商库 |
 | 制品 | 实现加载的具名构建制品；加载前判定是否存在，不靠加载失败发现 |
@@ -44,7 +44,7 @@ Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer
 
 能力报告是同一份声明的投影：CUDA 的兼容性摘要每一行都是一组有序 cell（第一个为快路径），能力 tier 由 cell 是否能在该架构运行得出；PDL / cluster 这类不是实现的架构特性保留为显式条目。`infer diagnose` 列出每个 `(family, phase, profile)` 在本机的基线解析结果与被拒 cell 的原因。
 
-cell 只在目录声明文件中构造（`kernel_catalog` 模块与各后端的目录文件），其它生产代码不得按 `Framework` 分支、不得自造 `CellId`，由 `tools/check/layout.py` 检查。
+cell 由 `KernelCell::new` 加链式声明（`serves`、`reads_kv`、`accepts`、`loads`）构造，字段私有，只有这一种写法；未声明 phase 与 profile 的 cell 由目录校验拒绝。设备要求按后端各自判定（`CudaCellRequirements` 对照 `CudaTarget`），新后端增加一对要求与目标，不改通用求值。cell 只在目录声明文件中构造（`kernel_catalog` 模块与各后端的目录文件），其它生产代码不得引用 `Framework`、不得自造 `CellId` 或 cell，由 `tools/check/layout.py` 检查。
 
 ## 11.3 执行契约
 

@@ -73,7 +73,7 @@ KERNEL_CATALOG_DECLARATIONS = (
 KERNEL_CATALOG_TOKENS = (
     (re.compile(r"\bFramework\b"), "branch on declared facts, not on a cell's framework"),
     (re.compile(r"\bCellId::new\("), "name cells only in a catalog declaration"),
-    (re.compile(r"\bKernelCell\s*\{"), "declare cells only in a catalog"),
+    (re.compile(r"\bKernelCell::new\("), "declare cells only in a catalog"),
 )
 
 

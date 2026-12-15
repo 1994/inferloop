@@ -186,15 +186,32 @@ impl CellGeometry {
     };
 }
 
-/// The numeric contracts a cell implements. Two cells are interchangeable only under a shared
-/// profile; a lower-precision implementation is a different profile, never a silent fallback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NumericContract {
-    /// Stable profile names, such as `fp8-block-128` or `bf16`. One entry point may implement
-    /// several, as a GEMV that reads both block- and channel-scaled FP8 weights does.
-    pub profiles: &'static [&'static str],
-    /// KV cache encodings the cell reads; empty for cells that read no KV cache.
-    pub kv: &'static [KvCacheEncoding],
+/// A numeric contract a cell implements: weight encoding, accumulation and rounding together.
+///
+/// Two cells are interchangeable only under a shared profile; a lower-precision implementation
+/// is a different profile, never a silent fallback. Profiles are shared across backends, so
+/// the set is fixed here rather than spelled by each catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NumericProfile(&'static str);
+
+impl NumericProfile {
+    /// BF16 operands with F32 accumulation.
+    pub const BF16: Self = Self("bf16");
+    /// Plain FP16 operands with F32 accumulation.
+    pub const FP16: Self = Self("fp16");
+    /// FP8 E4M3 weights with one scale per 128x128 block.
+    pub const FP8_BLOCK_128: Self = Self("fp8-block-128");
+    /// FP8 E4M3 weights with one scale per output channel.
+    pub const FP8_CHANNEL: Self = Self("fp8-channel");
+    /// NVFP4 weights with FP8 group scales.
+    pub const NVFP4: Self = Self("nvfp4");
+    /// Eight-bit RGB image input.
+    pub const RGB8: Self = Self("rgb");
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
 }
 
 /// Which CUDA architectures an artifact runs on.
@@ -219,11 +236,42 @@ impl CudaTargets {
 /// What a CUDA device and host must provide to run a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CudaCellRequirements {
-    pub targets: CudaTargets,
+    pub(super) targets: CudaTargets,
     /// Minimum driver API (`major * 1000 + minor * 10`).
-    pub driver_api: u32,
+    pub(super) driver_api: u32,
     /// Vendor library the implementation calls, resolved at runtime.
-    pub library: Option<VendorLib>,
+    pub(super) library: Option<VendorLib>,
+}
+
+impl CudaCellRequirements {
+    /// A portable binary or JIT source for `minimum` and every later architecture.
+    #[must_use]
+    pub const fn portable(minimum: ComputeCapability, driver_api: u32) -> Self {
+        Self {
+            targets: CudaTargets::From(minimum),
+            driver_api,
+            library: None,
+        }
+    }
+
+    /// A binary specialized for exactly `target`, such as `sm_90a`.
+    #[must_use]
+    pub const fn specialized(target: ComputeCapability, driver_api: u32) -> Self {
+        Self {
+            targets: CudaTargets::Exactly(target),
+            driver_api,
+            library: None,
+        }
+    }
+
+    /// The implementation calls `library`, which must load at runtime.
+    #[must_use]
+    pub const fn calls(self, library: VendorLib) -> Self {
+        Self {
+            library: Some(library),
+            ..self
+        }
+    }
 }
 
 /// Backend requirements of a cell. The variant is the backend discriminator; a Metal variant
@@ -234,18 +282,130 @@ pub enum CellRequirements {
 }
 
 /// One implementation, as its provider declares it.
+///
+/// Built with [`KernelCell::new`] and chained declarations ([`Self::serves`], [`Self::reads_kv`],
+/// [`Self::accepts`], [`Self::loads`]); fields are private so
+/// every cell is declared the same way and validated by the catalog that holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelCell {
-    pub id: CellId,
-    pub family: CellFamily,
-    pub framework: Framework,
-    /// Human-readable description of the entry points, for diagnostics.
-    pub label: &'static str,
-    pub phases: Phases,
-    pub contract: NumericContract,
-    pub geometry: CellGeometry,
-    pub requires: CellRequirements,
+    id: CellId,
+    family: CellFamily,
+    framework: Framework,
+    label: &'static str,
+    phases: Phases,
+    profiles: &'static [NumericProfile],
+    kv: &'static [KvCacheEncoding],
+    geometry: CellGeometry,
+    requires: CellRequirements,
+    artifact: Option<&'static str>,
+}
+
+impl KernelCell {
+    /// A cell of `family` with what it needs to run. It serves nothing until [`Self::serves`]
+    /// names its phases and profiles; the catalog rejects a cell that serves nothing.
+    #[must_use]
+    pub const fn new(
+        id: CellId,
+        family: CellFamily,
+        framework: Framework,
+        label: &'static str,
+        requires: CellRequirements,
+    ) -> Self {
+        Self {
+            id,
+            family,
+            framework,
+            label,
+            phases: Phases(0),
+            profiles: &[],
+            kv: &[],
+            geometry: CellGeometry::ANY,
+            requires,
+            artifact: None,
+        }
+    }
+
+    /// The phases the cell is correct in, under each of `profiles`.
+    #[must_use]
+    pub const fn serves(self, phases: Phases, profiles: &'static [NumericProfile]) -> Self {
+        Self {
+            phases,
+            profiles,
+            ..self
+        }
+    }
+
+    /// KV cache encodings the cell reads; a cell that reads none declares nothing.
+    #[must_use]
+    pub const fn reads_kv(self, kv: &'static [KvCacheEncoding]) -> Self {
+        Self { kv, ..self }
+    }
+
+    /// Shapes the cell accepts; the default accepts every shape.
+    #[must_use]
+    pub const fn accepts(self, geometry: CellGeometry) -> Self {
+        Self { geometry, ..self }
+    }
+
     /// Named build artifact the cell loads; its presence is checked before loading, never
     /// discovered by a failed load.
-    pub artifact: Option<&'static str>,
+    #[must_use]
+    pub const fn loads(self, name: &'static str) -> Self {
+        Self {
+            artifact: Some(name),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub const fn id(&self) -> CellId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn family(&self) -> CellFamily {
+        self.family
+    }
+
+    /// Provenance for diagnostics; selection never reads it.
+    #[must_use]
+    pub const fn framework(&self) -> Framework {
+        self.framework
+    }
+
+    /// Human-readable description of the entry points, for diagnostics.
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        self.label
+    }
+
+    #[must_use]
+    pub const fn phases(&self) -> Phases {
+        self.phases
+    }
+
+    #[must_use]
+    pub const fn profiles(&self) -> &'static [NumericProfile] {
+        self.profiles
+    }
+
+    #[must_use]
+    pub const fn kv(&self) -> &'static [KvCacheEncoding] {
+        self.kv
+    }
+
+    #[must_use]
+    pub const fn geometry(&self) -> CellGeometry {
+        self.geometry
+    }
+
+    #[must_use]
+    pub const fn requirements(&self) -> CellRequirements {
+        self.requires
+    }
+
+    #[must_use]
+    pub const fn artifact(&self) -> Option<&'static str> {
+        self.artifact
+    }
 }

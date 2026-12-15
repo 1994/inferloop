@@ -53,17 +53,17 @@ pub struct KernelCatalog {
 impl KernelCatalog {
     /// Validate declarations once, so selection never meets a malformed cell.
     /// # Errors
-    /// Rejects duplicate or malformed ids, empty labels or profiles, cells covering no phase,
+    /// Rejects duplicate or malformed ids, empty labels, cells serving no phase or profile,
     /// a zero lane multiple, and empty dimension sets.
     pub fn new(cells: impl IntoIterator<Item = &'static KernelCell>) -> Result<Self> {
         let cells: Box<[_]> = cells.into_iter().collect();
         let mut ids = BTreeSet::new();
         for cell in &cells {
             validate(cell)?;
-            if !ids.insert(cell.id) {
+            if !ids.insert(cell.id()) {
                 return Err(Error::invalid(format!(
                     "duplicate kernel cell {}",
-                    cell.id.as_str()
+                    cell.id().as_str()
                 )));
             }
         }
@@ -81,7 +81,7 @@ impl KernelCatalog {
         self.cells
             .iter()
             .copied()
-            .find(|cell| cell.id.as_str() == id)
+            .find(|cell| cell.id().as_str() == id)
     }
 
     /// Baseline resolution of every `(family, phase, profile)` point some cell declares, in
@@ -90,9 +90,9 @@ impl KernelCatalog {
     pub fn selections(&self, target: &CellTarget) -> Vec<KernelSelectionStatus> {
         let mut points = Vec::new();
         for cell in &self.cells {
-            for phase in cell.phases.iter() {
-                for &profile in cell.contract.profiles {
-                    let point = (cell.family, phase, profile);
+            for phase in cell.phases().iter() {
+                for &profile in cell.profiles() {
+                    let point = (cell.family(), phase, profile);
                     if !points.contains(&point) {
                         points.push(point);
                     }
@@ -116,10 +116,10 @@ impl KernelCatalog {
                 KernelSelectionStatus {
                     family: family.as_str().to_owned(),
                     phase: phase.label().to_owned(),
-                    profile: profile.to_owned(),
-                    cell: chosen.map(|cell| cell.id.as_str().to_owned()),
-                    framework: chosen.map(|cell| cell.framework.label().to_owned()),
-                    label: chosen.map(|cell| cell.label.to_owned()),
+                    profile: profile.as_str().to_owned(),
+                    cell: chosen.map(|cell| cell.id().as_str().to_owned()),
+                    framework: chosen.map(|cell| cell.framework().label().to_owned()),
+                    label: chosen.map(|cell| cell.label().to_owned()),
                     rejected: rejected
                         .iter()
                         // Cells of another phase or profile are not alternatives here.
@@ -141,14 +141,14 @@ impl KernelCatalog {
     /// # Errors
     /// Returns an unsupported error listing every cell's reasons when no cell is eligible; a
     /// cell of another numeric contract is never substituted.
-    pub fn resolve(&self, scenario: &CellScenario<'_>, target: &CellTarget) -> Result<Resolution> {
+    pub fn resolve(&self, scenario: &CellScenario, target: &CellTarget) -> Result<Resolution> {
         let (eligible, rejected) = self.partition(scenario, target);
         let Some(&cell) = eligible.first() else {
             return Err(Error::unsupported(format!(
                 "no {} cell for {} {}: {}",
                 scenario.family.as_str(),
                 scenario.phase.label(),
-                scenario.profile,
+                scenario.profile.as_str(),
                 describe(&rejected)
             )));
         };
@@ -158,13 +158,13 @@ impl KernelCatalog {
     /// The family's cells split into eligible ones and rejected ones, both in declaration order.
     fn partition(
         &self,
-        scenario: &CellScenario<'_>,
+        scenario: &CellScenario,
         target: &CellTarget,
     ) -> (Vec<&'static KernelCell>, Vec<RejectedCell>) {
         let mut eligible = Vec::new();
         let mut rejected = Vec::new();
         for cell in self.cells.iter().copied() {
-            if cell.family != scenario.family {
+            if cell.family() != scenario.family {
                 continue;
             }
             let mut reasons = cell.scenario_rejections(scenario);
@@ -173,7 +173,7 @@ impl KernelCatalog {
                 eligible.push(cell);
             } else {
                 rejected.push(RejectedCell {
-                    cell: cell.id,
+                    cell: cell.id(),
                     reasons,
                 });
             }
@@ -181,7 +181,7 @@ impl KernelCatalog {
         (eligible, rejected)
     }
 
-    fn rejections(&self, scenario: &CellScenario<'_>, target: &CellTarget) -> Vec<RejectedCell> {
+    fn rejections(&self, scenario: &CellScenario, target: &CellTarget) -> Vec<RejectedCell> {
         self.partition(scenario, target).1
     }
 }
@@ -202,9 +202,9 @@ impl KernelCompatibilityEntry {
             .map(|cell| cell.device_rejections(target))
             .unwrap_or_default();
         let (status, variant) = if !ranked.is_empty() && blockers.is_empty() {
-            (KernelTierStatus::Active, ranked[0].label)
+            (KernelTierStatus::Active, ranked[0].label())
         } else if let Some(fallback) = ranked.iter().skip(1).find(|cell| cell.runs_on(target)) {
-            (KernelTierStatus::Fallback, fallback.label)
+            (KernelTierStatus::Fallback, fallback.label())
         } else {
             (KernelTierStatus::Unsupported, "unsupported")
         };
@@ -238,26 +238,21 @@ fn describe(rejected: &[RejectedCell]) -> String {
 }
 
 fn validate(cell: &KernelCell) -> Result<()> {
-    let id = cell.id.as_str();
+    let id = cell.id().as_str();
     let well_formed = !id.is_empty()
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_');
     let dims = |set: DimSet| !matches!(set, DimSet::OneOf(values) if values.is_empty());
     if !well_formed
-        || cell.family.as_str().is_empty()
-        || cell.label.is_empty()
-        || cell.contract.profiles.is_empty()
-        || cell
-            .contract
-            .profiles
-            .iter()
-            .any(|profile| profile.is_empty())
-        || cell.phases.is_empty()
-        || cell.geometry.lane_multiple == 0
-        || !dims(cell.geometry.head_dims)
-        || !dims(cell.geometry.page_tokens)
-        || cell.artifact.is_some_and(str::is_empty)
+        || cell.family().as_str().is_empty()
+        || cell.label().is_empty()
+        || cell.profiles().is_empty()
+        || cell.phases().is_empty()
+        || cell.geometry().lane_multiple == 0
+        || !dims(cell.geometry().head_dims)
+        || !dims(cell.geometry().page_tokens)
+        || cell.artifact().is_some_and(str::is_empty)
     {
         return Err(Error::invalid(format!("malformed kernel cell {id:?}")));
     }
