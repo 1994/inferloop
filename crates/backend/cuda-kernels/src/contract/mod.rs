@@ -34,8 +34,10 @@ pub use block_residual::{
 };
 pub use buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
 pub use draft::{
-    DRAFT_KEY_TILE, DRAFT_ROW_TILE, Draft, DraftAddNorm, DraftAttention, DraftConv, DraftNorm,
-    DraftProjection, DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk, DraftWeight,
+    DRAFT_KEY_TILE, DRAFT_ROW_TILE, Draft, DraftAddNorm, DraftAttention, DraftCausalWalk,
+    DraftConv, DraftGatedMsg, DraftGatherExactPred, DraftL2ScaleNorm, DraftNorm, DraftPlainRmsNorm,
+    DraftPreparePred, DraftProjection, DraftRefineScores, DraftRingStore, DraftRmsResidual,
+    DraftRope, DraftSplit, DraftTop, DraftWalk, DraftWeight,
 };
 pub use encoder::{
     Conv2dGeometry, ENCODER_ATTN_BR, ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers,

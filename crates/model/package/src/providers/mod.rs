@@ -1,5 +1,6 @@
 //! Architecture registration and model-specific execution customization.
 pub mod dflash2;
+pub mod dspine;
 pub mod family;
 pub mod gemma;
 pub mod gguf;

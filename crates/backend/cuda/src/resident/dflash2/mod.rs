@@ -8,6 +8,7 @@
 //! Rings belong to sequences, not pool slots, because a prompt is ingested before its sequence
 //! is bound to a slot.
 pub mod budget;
+mod dspine;
 mod weights;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::{Allocation, Graph};
@@ -32,7 +33,9 @@ use infer_core::{Error, Result};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
-use weights::Geometry;
+#[cfg(test)]
+use weights::DSpineGeometry;
+use weights::{DraftSelector, Geometry};
 
 /// Channels one embedding or convolution block handles.
 const CHANNEL_TILE: usize = 512;
@@ -242,6 +245,12 @@ struct VerifiedIngest {
     _features: Allocation<f32>,
 }
 
+struct DFlashProposeBuffers {
+    coefficients: Allocation<f32>,
+    conv: Allocation<f32>,
+    selector: Allocation<f32>,
+}
+
 /// Activations of one block proposal for `slots` slots.
 struct ProposeBuffers {
     slots: usize,
@@ -251,8 +260,8 @@ struct ProposeBuffers {
     meta: Allocation<i32>,
     stream: [Allocation<f32>; 2],
     normed: Allocation<f32>,
-    coefficients: Allocation<f32>,
-    conv: Allocation<f32>,
+    dflash: Option<DFlashProposeBuffers>,
+    dspine: Option<dspine::DSpineProposeBuffers>,
     q: Allocation<f32>,
     k: Allocation<f32>,
     v: Allocation<f32>,
@@ -270,7 +279,6 @@ struct ProposeBuffers {
     partial_ids: Allocation<i32>,
     unary: Allocation<f32>,
     candidates: Allocation<i32>,
-    selector: Allocation<f32>,
     tokens: Allocation<i32>,
     /// Split-K partials keyed by `(N, K)` of the narrow FP8 projections: buffer, splits and
     /// K tiles per split.
@@ -834,17 +842,36 @@ impl ProposeBuffers {
         let hidden = geometry.hidden;
         let query = geometry.heads * geometry.head_dim;
         let kv = geometry.kv_heads * geometry.head_dim;
-        let coefficients = 2 * 2 * geometry.groups;
         let top_blocks = geometry.vocabulary.div_ceil(TOP_BLOCK);
         let f = |shape: &[usize]| zeros::<f32>(device, shape);
+        let (dflash, dspine) = if let Some(ds) = geometry.dspine {
+            (
+                None,
+                Some(dspine::DSpineProposeBuffers::new(
+                    device,
+                    ds,
+                    (slots, geometry.block, geometry.top_k, hidden),
+                )?),
+            )
+        } else {
+            let coefficients = 2 * 2 * geometry.groups;
+            (
+                Some(DFlashProposeBuffers {
+                    coefficients: f(&[rows, coefficients])?,
+                    conv: f(&[rows, hidden])?,
+                    selector: f(&[rows, geometry.rank])?,
+                }),
+                None,
+            )
+        };
         Ok(Self {
             slots,
             rows,
             meta: zeros::<i32>(device, &[meta_len(slots * geometry.block, slots)])?,
             stream: [f(&[rows, hidden])?, f(&[rows, hidden])?],
             normed: f(&[rows, hidden])?,
-            coefficients: f(&[rows, coefficients])?,
-            conv: f(&[rows, hidden])?,
+            dflash,
+            dspine,
             q: f(&[rows, query])?,
             k: f(&[rows, kv])?,
             v: f(&[rows, kv])?,
@@ -866,7 +893,6 @@ impl ProposeBuffers {
             partial_ids: zeros::<i32>(device, &[rows, top_blocks * geometry.top_k])?,
             unary: f(&[rows, geometry.top_k])?,
             candidates: zeros::<i32>(device, &[rows, geometry.top_k])?,
-            selector: f(&[rows, geometry.rank])?,
             tokens: zeros::<i32>(device, &[slots, geometry.block])?,
             partials,
             mma_scratch: if (2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows) {
@@ -1260,37 +1286,50 @@ fn record_attention_inputs(
     let layer = &weights.layers[index];
     let positions = meta_field(&w.meta, meta_range(Field::Positions, rows, slots))?;
     let row_rings = meta_field(&w.meta, meta_range(Field::RowRings, rows, slots))?;
-    // Attention block: dynamic convolution around the non-causal block attention.
-    let conv = &layer.attention_conv;
     let normed = buffer(&w.normed)?;
-    let convolved = buffer(&w.conv)?;
-    let coefficients = buffer(&w.coefficients)?;
-    let base = buffer(&conv.base)?;
     let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
-    if !try_record_dense_group(
-        r,
-        normed,
-        &[(&conv.projection, coefficients)],
-        rows,
-        scratch,
-    )? {
-        record_gemm(r, &conv.projection, normed, coefficients, (rows, hidden))?;
-    }
-    record_conv(r, (convolved, normed), coefficients, base, (rows, 0), &g)?;
+    let attn_in = if let Some(conv) = &layer.attention_conv {
+        let dflash = w
+            .dflash
+            .as_ref()
+            .ok_or_else(|| Error::invariant("DFlash2 convolution buffers missing"))?;
+        let convolved = buffer(&dflash.conv)?;
+        let coefficients = buffer(&dflash.coefficients)?;
+        if !try_record_dense_group(
+            r,
+            normed,
+            &[(&conv.projection, coefficients)],
+            rows,
+            scratch,
+        )? {
+            record_gemm(r, &conv.projection, normed, coefficients, (rows, hidden))?;
+        }
+        record_conv(
+            r,
+            (convolved, normed),
+            coefficients,
+            buffer(&conv.base)?,
+            (rows, 0),
+            &g,
+        )?;
+        convolved
+    } else {
+        normed
+    };
     let split = (rows, hidden, &w.partials);
     let (queries, keys, values) = (buffer(&w.q)?, buffer(&w.k)?, buffer(&w.v)?);
     let (q_normed, k_normed) = (buffer(&w.q_normed)?, buffer(&w.k_normed)?);
     let (q_rotated, k_rotated) = (buffer(&w.q_rotated)?, buffer(&w.k_rotated)?);
     if !try_record_dense_group(
         r,
-        convolved,
+        attn_in,
         &[(&layer.q, queries), (&layer.k, keys), (&layer.v, values)],
         rows,
         scratch,
     )? {
-        record_projection(r, &layer.q, convolved, queries, split)?;
-        record_projection(r, &layer.k, convolved, keys, split)?;
-        record_projection(r, &layer.v, convolved, values, split)?;
+        record_projection(r, &layer.q, attn_in, queries, split)?;
+        record_projection(r, &layer.k, attn_in, keys, split)?;
+        record_projection(r, &layer.v, attn_in, values, split)?;
     }
     record_head_norm(r, q_normed, queries, buffer(&layer.q_norm)?, &g)?;
     record_head_norm(r, k_normed, keys, buffer(&layer.k_norm)?, &g)?;
@@ -1331,7 +1370,6 @@ fn record_attention_block(
     let layer = &weights.layers[index];
     record_attention_inputs(r, weights, rings, w, index)?;
     let (residual, next) = streams(w, current)?;
-    let conv = &layer.attention_conv;
     r.draft
         .attend(
             r.recording,
@@ -1354,7 +1392,7 @@ fn record_attention_block(
             },
         )
         .map_err(error)?;
-    let (projected, convolved) = (buffer(&w.projected)?, buffer(&w.conv)?);
+    let projected = buffer(&w.projected)?;
     let attention = buffer(&w.attention)?;
     let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
     if !try_record_dense_group(r, attention, &[(&layer.o, projected)], rows, scratch)? {
@@ -1366,28 +1404,38 @@ fn record_attention_block(
             (rows, query, &w.partials),
         )?;
     }
-    record_conv(
-        r,
-        (convolved, projected),
-        buffer(&w.coefficients)?,
-        buffer(&conv.base)?,
-        (rows, 1),
-        &g,
-    )?;
+    let delta = if let Some(conv) = &layer.attention_conv {
+        let dflash = w
+            .dflash
+            .as_ref()
+            .ok_or_else(|| Error::invariant("DFlash2 convolution buffers missing"))?;
+        let convolved = buffer(&dflash.conv)?;
+        record_conv(
+            r,
+            (convolved, projected),
+            buffer(&dflash.coefficients)?,
+            buffer(&conv.base)?,
+            (rows, 1),
+            &g,
+        )?;
+        convolved
+    } else {
+        projected
+    };
     r.draft
         .add_norm(
             r.recording,
             DraftAddNorm {
                 norm: hidden_norm(buffer(&w.normed)?, residual, buffer(&layer.post_norm)?, &g),
                 stream: next,
-                delta: convolved,
+                delta,
             },
         )
         .map_err(error)
 }
 
-/// One draft layer's MLP block inside its dynamic convolution, then the residual update and
-/// the next layer's (or the final) norm.
+/// One draft layer's MLP block inside its optional dynamic convolution, then the residual
+/// update (with optional `DSpine` causal injection) and the next layer's (or final) norm.
 fn record_mlp_block(
     r: &Recorder<'_>,
     weights: &DraftWeights,
@@ -1398,34 +1446,47 @@ fn record_mlp_block(
     let (rows, hidden) = (w.rows, g.hidden);
     let layer = &weights.layers[index];
     let (residual, next) = streams(w, current)?;
-    // MLP block, wrapped in its own dynamic convolution.
-    let conv = &layer.mlp_conv;
     let normed = buffer(&w.normed)?;
-    let convolved = buffer(&w.conv)?;
-    let coefficients = buffer(&w.coefficients)?;
-    let base = buffer(&conv.base)?;
     let (gate, up) = (buffer(&w.gate)?, buffer(&w.up)?);
     let (activated, projected) = (buffer(&w.activated)?, buffer(&w.projected)?);
     let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
+    let mlp_in = if let Some(conv) = &layer.mlp_conv {
+        let dflash = w
+            .dflash
+            .as_ref()
+            .ok_or_else(|| Error::invariant("DFlash2 convolution buffers missing"))?;
+        let convolved = buffer(&dflash.conv)?;
+        let coefficients = buffer(&dflash.coefficients)?;
+        if !try_record_dense_group(
+            r,
+            normed,
+            &[(&conv.projection, coefficients)],
+            rows,
+            scratch,
+        )? {
+            record_gemm(r, &conv.projection, normed, coefficients, (rows, hidden))?;
+        }
+        record_conv(
+            r,
+            (convolved, normed),
+            coefficients,
+            buffer(&conv.base)?,
+            (rows, 0),
+            &g,
+        )?;
+        convolved
+    } else {
+        normed
+    };
     if !try_record_dense_group(
         r,
-        normed,
-        &[(&conv.projection, coefficients)],
-        rows,
-        scratch,
-    )? {
-        record_gemm(r, &conv.projection, normed, coefficients, (rows, hidden))?;
-    }
-    record_conv(r, (convolved, normed), coefficients, base, (rows, 0), &g)?;
-    if !try_record_dense_group(
-        r,
-        convolved,
+        mlp_in,
         &[(&layer.gate, gate), (&layer.up, up)],
         rows,
         scratch,
     )? {
-        record_gemm(r, &layer.gate, convolved, gate, (rows, hidden))?;
-        record_gemm(r, &layer.up, convolved, up, (rows, hidden))?;
+        record_gemm(r, &layer.gate, mlp_in, gate, (rows, hidden))?;
+        record_gemm(r, &layer.up, mlp_in, up, (rows, hidden))?;
     }
     r.draft
         .gated_product(r.recording, activated, gate, up)
@@ -1439,112 +1500,229 @@ fn record_mlp_block(
             (rows, g.intermediate, &w.partials),
         )?;
     }
-    record_conv(r, (convolved, projected), coefficients, base, (rows, 1), &g)?;
     let norm = weights
         .layers
         .get(index + 1)
         .map_or(&weights.norm, |layer| &layer.input_norm);
+    record_mlp_residual(r, weights, w, (index, residual, next), projected, norm)
+}
+
+fn record_mlp_residual(
+    r: &Recorder<'_>,
+    weights: &DraftWeights,
+    w: &ProposeBuffers,
+    (index, residual, next): (usize, Buffer<'_, f32>, Buffer<'_, f32>),
+    projected: Buffer<'_, f32>,
+    norm: &Allocation<f32>,
+) -> Result<()> {
+    let g = weights.geometry;
+    let layer = &weights.layers[index];
+    let normed = buffer(&w.normed)?;
+    if let Some(conv) = &layer.mlp_conv {
+        let dflash = w
+            .dflash
+            .as_ref()
+            .ok_or_else(|| Error::invariant("DFlash2 convolution buffers missing"))?;
+        let convolved = buffer(&dflash.conv)?;
+        record_conv(
+            r,
+            (convolved, projected),
+            buffer(&dflash.coefficients)?,
+            buffer(&conv.base)?,
+            (w.rows, 1),
+            &g,
+        )?;
+        return r
+            .draft
+            .add_norm(
+                r.recording,
+                DraftAddNorm {
+                    norm: hidden_norm(normed, residual, buffer(norm)?, &g),
+                    stream: next,
+                    delta: convolved,
+                },
+            )
+            .map_err(error);
+    }
+    if let (DraftSelector::DSpine(ds), Some(ds_geom), Some(ds_bufs)) =
+        (&weights.selector, g.dspine, &w.dspine)
+    {
+        r.draft
+            .add_norm(
+                r.recording,
+                DraftAddNorm {
+                    norm: hidden_norm(normed, residual, buffer(norm)?, &g),
+                    stream: buffer(&ds_bufs.final_pre)?,
+                    delta: projected,
+                },
+            )
+            .map_err(error)?;
+        let anchors = meta_field(&w.meta, meta_range(Field::Anchors, w.rows, w.slots))?;
+        dspine::record_injection(
+            r,
+            weights,
+            w,
+            (ds, ds_geom),
+            ds_bufs,
+            (index, anchors, next),
+        )?;
+        return r
+            .draft
+            .norm(r.recording, hidden_norm(normed, next, buffer(norm)?, &g))
+            .map_err(error);
+    }
     r.draft
         .add_norm(
             r.recording,
             DraftAddNorm {
                 norm: hidden_norm(normed, residual, buffer(norm)?, &g),
                 stream: next,
-                delta: convolved,
+                delta: projected,
             },
         )
         .map_err(error)
 }
 
-/// Top candidates of every row from the target head, then the selector walk over them.
+/// Top candidates of every row from the target head, then the selector or causal transition walk.
 fn record_candidates(r: &Recorder<'_>, weights: &DraftWeights, w: &ProposeBuffers) -> Result<()> {
     let g = weights.geometry;
     let (rows, slots, hidden) = (w.rows, w.slots, g.hidden);
     let normed = buffer(&w.normed)?;
     let logits = buffer(&w.logits)?;
-    let selector = buffer(&w.selector)?;
     let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
-    let fused_int8_topk = if let (Some(index), Some(exact_ids)) =
-        (&weights.exact_head, &w.exact_topk_ids)
-        && index.vocab == g.vocabulary
-        && index.columns == hidden
-    {
-        let stats_len = rows * 2;
-        let partial_len = exact_ids.len();
-        let x_stats = logits.slice(0..stats_len).map_err(error)?;
-        let partial_values = logits
-            .slice(stats_len..stats_len + partial_len)
-            .map_err(error)?;
-        r.projection
-            .dflash_lm_head_topk(
-                r.recording,
-                index.buffers()?,
-                LmHeadTopKBuffers {
-                    unary: buffer(&w.unary)?,
-                    candidates: buffer(&w.candidates)?,
-                    x: normed,
-                    x_stats,
-                    partial_values,
-                    partial_ids: buffer(exact_ids)?,
+    let fused_int8_topk = try_record_exact_topk(r, weights, w)?;
+    match &weights.selector {
+        DraftSelector::DFlash2 {
+            selector: selector_w,
+            predecessor,
+            successor,
+        } => {
+            let dflash = w
+                .dflash
+                .as_ref()
+                .ok_or_else(|| Error::invariant("DFlash2 selector buffer missing"))?;
+            let selector = buffer(&dflash.selector)?;
+            let selector_w = selector_w.as_ref();
+            if fused_int8_topk {
+                if !try_record_dense_group(r, normed, &[(selector_w, selector)], rows, scratch)? {
+                    record_gemm(r, selector_w, normed, selector, (rows, hidden))?;
+                }
+            } else {
+                let fused = try_record_dense_group(
+                    r,
+                    normed,
+                    &[(&weights.head, logits), (selector_w, selector)],
                     rows,
-                    top_k: g.top_k,
-                },
-            )
-            .map_err(error)?
-    } else {
-        false
-    };
-    if fused_int8_topk {
-        if !try_record_dense_group(r, normed, &[(&weights.selector, selector)], rows, scratch)? {
-            record_gemm(r, &weights.selector, normed, selector, (rows, hidden))?;
+                    scratch,
+                )?;
+                if !fused {
+                    record_gemm(r, &weights.head, normed, logits, (rows, hidden))?;
+                }
+                record_top_candidates(r, w, logits, g)?;
+                if !fused {
+                    record_gemm(r, selector_w, normed, selector, (rows, hidden))?;
+                }
+            }
+            r.draft
+                .walk(
+                    r.recording,
+                    DraftWalk {
+                        tokens: buffer(&w.tokens)?,
+                        candidates: buffer(&w.candidates)?,
+                        unary: buffer(&w.unary)?,
+                        selector,
+                        predecessor: buffer(predecessor)?,
+                        successor: buffer(successor)?,
+                        anchors: meta_field(&w.meta, meta_range(Field::Anchors, rows, slots))?,
+                        rows,
+                        slots,
+                        rank: g.rank,
+                        top_k: g.top_k,
+                        block: g.block,
+                    },
+                )
+                .map_err(error)
         }
-    } else {
-        let fused_head_selector = try_record_dense_group(
-            r,
-            normed,
-            &[(&weights.head, logits), (&weights.selector, selector)],
-            rows,
-            scratch,
-        )?;
-        if !fused_head_selector {
-            record_gemm(r, &weights.head, normed, logits, (rows, hidden))?;
-        }
-        r.draft
-            .top_candidates(
-                r.recording,
-                DraftTop {
-                    partial_values: buffer(&w.partial_values)?,
-                    partial_ids: buffer(&w.partial_ids)?,
-                    unary: buffer(&w.unary)?,
-                    candidates: buffer(&w.candidates)?,
-                    logits,
-                    rows,
-                    vocabulary: g.vocabulary,
-                    top_block: TOP_BLOCK,
-                    top_k: g.top_k,
-                },
+        DraftSelector::DSpine(ds) => {
+            if !fused_int8_topk {
+                if !try_record_dense_group(r, normed, &[(&weights.head, logits)], rows, scratch)? {
+                    record_gemm(r, &weights.head, normed, logits, (rows, hidden))?;
+                }
+                record_top_candidates(r, w, logits, g)?;
+            }
+            let (ds_geom, ds_bufs) = (
+                g.dspine
+                    .ok_or_else(|| Error::invariant("DSpine geometry missing"))?,
+                w.dspine
+                    .as_ref()
+                    .ok_or_else(|| Error::invariant("DSpine propose buffers missing"))?,
+            );
+            dspine::record_candidates(
+                r,
+                weights,
+                w,
+                (ds, ds_geom),
+                ds_bufs,
+                meta_field(&w.meta, meta_range(Field::Anchors, rows, slots))?,
             )
-            .map_err(error)?;
-        if !fused_head_selector {
-            record_gemm(r, &weights.selector, normed, selector, (rows, hidden))?;
         }
     }
-    r.draft
-        .walk(
+}
+
+fn try_record_exact_topk(
+    r: &Recorder<'_>,
+    weights: &DraftWeights,
+    w: &ProposeBuffers,
+) -> Result<bool> {
+    let g = weights.geometry;
+    let (Some(index), Some(exact_ids)) = (&weights.exact_head, &w.exact_topk_ids) else {
+        return Ok(false);
+    };
+    if index.vocab != g.vocabulary || index.columns != g.hidden {
+        return Ok(false);
+    }
+    let logits = buffer(&w.logits)?;
+    let stats_len = w.rows * 2;
+    let partial_len = exact_ids.len();
+    r.projection
+        .dflash_lm_head_topk(
             r.recording,
-            DraftWalk {
-                tokens: buffer(&w.tokens)?,
-                candidates: buffer(&w.candidates)?,
+            index.buffers()?,
+            LmHeadTopKBuffers {
                 unary: buffer(&w.unary)?,
-                selector: buffer(&w.selector)?,
-                predecessor: buffer(&weights.predecessor)?,
-                successor: buffer(&weights.successor)?,
-                anchors: meta_field(&w.meta, meta_range(Field::Anchors, rows, slots))?,
-                rows,
-                slots,
-                rank: g.rank,
+                candidates: buffer(&w.candidates)?,
+                x: buffer(&w.normed)?,
+                x_stats: logits.slice(0..stats_len).map_err(error)?,
+                partial_values: logits
+                    .slice(stats_len..stats_len + partial_len)
+                    .map_err(error)?,
+                partial_ids: buffer(exact_ids)?,
+                rows: w.rows,
                 top_k: g.top_k,
-                block: g.block,
+            },
+        )
+        .map_err(error)
+}
+
+fn record_top_candidates(
+    r: &Recorder<'_>,
+    w: &ProposeBuffers,
+    logits: Buffer<'_, f32>,
+    g: Geometry,
+) -> Result<()> {
+    r.draft
+        .top_candidates(
+            r.recording,
+            DraftTop {
+                partial_values: buffer(&w.partial_values)?,
+                partial_ids: buffer(&w.partial_ids)?,
+                unary: buffer(&w.unary)?,
+                candidates: buffer(&w.candidates)?,
+                logits,
+                rows: w.rows,
+                vocabulary: g.vocabulary,
+                top_block: TOP_BLOCK,
+                top_k: g.top_k,
             },
         )
         .map_err(error)

@@ -158,6 +158,109 @@ pub struct DraftWalk<'a> {
     pub block: usize,
 }
 
+/// Scaled L2 normalization across each row (`x / max(||x||_2, eps) * scale_num`).
+#[derive(Clone, Copy, Debug)]
+pub struct DraftL2ScaleNorm<'a> {
+    pub out: Buffer<'a, f32>,
+    pub input: Buffer<'a, f32>,
+    pub rows: usize,
+    pub dim: usize,
+    pub scale_num: f32,
+    pub eps: f32,
+}
+
+/// Unweighted RMS normalization (`x / (sqrt(max(mean(x^2), FLT_MIN)) + eps)`).
+#[derive(Clone, Copy, Debug)]
+pub struct DraftPlainRmsNorm<'a> {
+    pub out: Buffer<'a, f32>,
+    pub input: Buffer<'a, f32>,
+    pub rows: usize,
+    pub dim: usize,
+    pub eps: f32,
+}
+
+/// Assemble step-shifted prediction inputs using anchor codebook embeddings at step 0.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftPreparePred<'a> {
+    pub out: Buffer<'a, f32>,
+    pub features: Buffer<'a, f32>,
+    pub codebook: Buffer<'a, Bf16>,
+    pub anchors: Buffer<'a, i32>,
+    pub slots: usize,
+    pub block: usize,
+    pub transfer_dim: usize,
+    pub scale_num: f32,
+}
+
+/// Combine receiver gate, predictor gate, and bias via sigmoid to modulate `msg`.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftGatedMsg<'a> {
+    pub out: Buffer<'a, f32>,
+    pub recv_gate: Buffer<'a, f32>,
+    pub pred_gate: Buffer<'a, f32>,
+    pub msg: Buffer<'a, f32>,
+    pub bias: Buffer<'a, f32>,
+    pub slots: usize,
+    pub steps: usize,
+    pub recv_block: usize,
+    pub recv_offset: usize,
+    pub recv_repeat: usize,
+    pub msg_dim: usize,
+}
+
+/// Add `rms(pre[pos]) * write_out[pos - 1]` into positions `1..block`.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftRmsResidual<'a> {
+    pub out: Buffer<'a, f32>,
+    pub pre: Buffer<'a, f32>,
+    pub write_out: Buffer<'a, f32>,
+    pub slots: usize,
+    pub block: usize,
+    pub hidden: usize,
+}
+
+/// Gather scaled codebook vectors for anchors (step 0) and top-k predecessor candidates.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftGatherExactPred<'a> {
+    pub out: Buffer<'a, f32>,
+    pub codebook: Buffer<'a, Bf16>,
+    pub anchors: Buffer<'a, i32>,
+    pub candidates: Buffer<'a, i32>,
+    pub slots: usize,
+    pub block: usize,
+    pub top_k: usize,
+    pub transfer_dim: usize,
+    pub scale_num: f32,
+}
+
+/// Refine hidden states with candidate transition deltas, normalize, and score candidate logits.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftRefineScores<'a> {
+    pub scores: Buffer<'a, f32>,
+    pub pre_final: Buffer<'a, f32>,
+    pub delta: Buffer<'a, f32>,
+    pub norm_w: Buffer<'a, f32>,
+    pub lm_head: Buffer<'a, Bf16>,
+    pub candidates: Buffer<'a, i32>,
+    pub slots: usize,
+    pub block: usize,
+    pub top_k: usize,
+    pub hidden: usize,
+    pub rms_eps: f32,
+}
+
+/// Greedily walk transition scores left-to-right across positions `1..block`.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftCausalWalk<'a> {
+    pub tokens: Buffer<'a, i32>,
+    pub anchors: Buffer<'a, i32>,
+    pub candidates: Buffer<'a, i32>,
+    pub scores: Buffer<'a, f32>,
+    pub slots: usize,
+    pub block: usize,
+    pub top_k: usize,
+}
+
 /// Block-draft kernels. Every method records and never waits.
 ///
 /// # Errors of every method
@@ -275,6 +378,74 @@ pub trait Draft: Send + Sync {
     fn walk(&self, recording: &Recording<'_>, walk: DraftWalk<'_>) -> Result<()> {
         let _ = (recording, walk);
         Err(unsupported("Draft::walk"))
+    }
+
+    /// Scaled L2 normalization across rows.
+    /// # Errors
+    /// See the trait.
+    fn l2_scale_norm(&self, recording: &Recording<'_>, op: DraftL2ScaleNorm<'_>) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::l2_scale_norm"))
+    }
+
+    /// Unweighted RMS normalization across rows.
+    /// # Errors
+    /// See the trait.
+    fn plain_rms_norm(&self, recording: &Recording<'_>, op: DraftPlainRmsNorm<'_>) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::plain_rms_norm"))
+    }
+
+    /// Prepare block-causal prediction inputs using anchor codebook vectors at step 0.
+    /// # Errors
+    /// See the trait.
+    fn prepare_pred(&self, recording: &Recording<'_>, op: DraftPreparePred<'_>) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::prepare_pred"))
+    }
+
+    /// Gate injection messages with broadcast receiver gates and additive bias.
+    /// # Errors
+    /// See the trait.
+    fn gated_msg(&self, recording: &Recording<'_>, op: DraftGatedMsg<'_>) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::gated_msg"))
+    }
+
+    /// Apply RMS-scaled residual writes into block positions `1..block`.
+    /// # Errors
+    /// See the trait.
+    fn rms_residual(&self, recording: &Recording<'_>, op: DraftRmsResidual<'_>) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::rms_residual"))
+    }
+
+    /// Gather exact scaled codebook predictions for anchors and predecessor candidates.
+    /// # Errors
+    /// See the trait.
+    fn gather_exact_pred(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftGatherExactPred<'_>,
+    ) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::gather_exact_pred"))
+    }
+
+    /// Score candidate next tokens after applying each candidate predecessor's injection delta.
+    /// # Errors
+    /// See the trait.
+    fn refine_scores(&self, recording: &Recording<'_>, op: DraftRefineScores<'_>) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::refine_scores"))
+    }
+
+    /// Greedily decode causal block tokens from pairwise transition scores.
+    /// # Errors
+    /// See the trait.
+    fn causal_walk(&self, recording: &Recording<'_>, op: DraftCausalWalk<'_>) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::causal_walk"))
     }
 }
 

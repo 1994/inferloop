@@ -10,14 +10,20 @@ use std::collections::BTreeSet;
 
 /// K, V, normalized K and rotated K retained by ingestion and proposal.
 const KV_BUFFERS: usize = 4;
-/// Two residual streams, normalized input, convolution and projected output.
-const HIDDEN_BUFFERS: usize = 5;
+/// Two residual streams, normalized input, and projected output.
+const COMMON_HIDDEN_BUFFERS: usize = 4;
 /// Query, normalized query, rotated query and attention output.
 const QUERY_BUFFERS: usize = 4;
 /// Two convolution sides, each with two tap coefficient vectors.
 const COEFFICIENT_BUFFERS: usize = 4;
 /// Gate, up and activated MLP outputs.
 const MLP_BUFFERS: usize = 3;
+/// Pair of full-block buffers (`final_pre`, `pre_rms` or `pred_feat`, `pred_norm` or `partial_values`/`unary`).
+const BUFFER_PAIR: usize = 2;
+/// `pred_gate`, `msg`, and `gated` scratch tensors for exact transition scoring.
+const DSPINE_MSG_BUFFERS: usize = 3;
+/// Anchor position skipped in `steps = block - 1`.
+const ANCHOR_TOKENS: usize = 1;
 
 /// Checked byte total of F32/I32 buffers, expressed as element-count factors.
 fn buffers(shapes: impl IntoIterator<Item = Vec<usize>>) -> Result<u64> {
@@ -93,17 +99,46 @@ pub(super) fn propose_bytes(g: &Geometry, slots: usize, multiprocessors: usize) 
     let mut bytes = buffers([
         vec![ROW_FIELDS, rows],
         vec![SLOT_FIELDS, slots],
-        vec![HIDDEN_BUFFERS, rows, g.hidden],
+        vec![COMMON_HIDDEN_BUFFERS, rows, g.hidden],
         vec![QUERY_BUFFERS, rows, query],
         vec![KV_BUFFERS, rows, kv],
-        vec![COEFFICIENT_BUFFERS, rows, g.groups],
         vec![MLP_BUFFERS, rows, g.intermediate],
         vec![rows, g.vocabulary],
-        vec![2, rows, candidates],
-        vec![2, rows, g.top_k],
-        vec![rows, g.rank],
+        vec![BUFFER_PAIR, rows, candidates],
+        vec![BUFFER_PAIR, rows, g.top_k],
         vec![rows],
     ])?;
+    let variant_bytes = if let Some(ds) = g.dspine {
+        let steps = g
+            .block
+            .checked_sub(ANCHOR_TOKENS)
+            .ok_or_else(|| Error::invalid("DSpine block underflow"))?;
+        let step_rows = slots
+            .checked_mul(steps)
+            .ok_or_else(|| Error::invalid("DSpine step rows overflow"))?;
+        let exact_rows = step_rows
+            .checked_mul(g.top_k)
+            .ok_or_else(|| Error::invalid("DSpine exact rows overflow"))?;
+        buffers([
+            vec![BUFFER_PAIR, rows, g.hidden],
+            vec![BUFFER_PAIR, rows, ds.transfer_dim],
+            vec![step_rows, ds.transfer_dim],
+            vec![rows, ds.message_dim],
+            vec![exact_rows, ds.transfer_dim],
+            vec![DSPINE_MSG_BUFFERS, exact_rows, ds.message_dim],
+            vec![exact_rows, g.hidden],
+            vec![exact_rows, g.top_k],
+        ])?
+    } else {
+        buffers([
+            vec![rows, g.hidden],
+            vec![COEFFICIENT_BUFFERS, rows, g.groups],
+            vec![rows, g.rank],
+        ])?
+    };
+    bytes = bytes
+        .checked_add(variant_bytes)
+        .ok_or_else(|| Error::invalid("DFlash2 proposal total overflow"))?;
     let shapes: BTreeSet<_> = [
         (query, g.hidden),
         (kv, g.hidden),

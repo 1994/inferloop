@@ -18,6 +18,10 @@ pub use providers::dflash2::{
     ARCHITECTURE as DFLASH2_ARCHITECTURE, DFlash2Config, DFlash2DraftConfig, DraftGeometry,
     DraftQuote, check_declared_architecture,
 };
+pub use providers::dspine::{
+    ARCHITECTURES as DSPINE_ARCHITECTURES, DSpineBridgeConfig, MappedBridgeWeight, declares_dspine,
+    parse_dspine,
+};
 pub use providers::family::ModelFamily;
 pub use providers::gguf::GgufAdapters;
 pub use providers::mlx::MlxAdapters;
