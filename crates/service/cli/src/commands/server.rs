@@ -91,7 +91,7 @@ pub fn serve(options: ServeOptions, backend_choice: backend::Selection) -> Resul
     } else {
         source
             .as_ref()
-            .map(multimodal_assets_from_source)
+            .map(|source| multimodal_assets_from_source(default_registry(), source))
             .transpose()?
             .flatten()
             .map(|assets| {

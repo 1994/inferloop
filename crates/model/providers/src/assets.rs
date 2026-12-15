@@ -61,24 +61,28 @@ pub fn text_assets_from_source(
     })
 }
 
-/// Open multimodal metadata for `root`, or `None` when the package declares no media.
+/// Open multimodal metadata for `root` with the built-in registry, or `None` when the package
+/// declares no media.
 ///
 /// # Errors
 /// Rejects malformed/oversized config or preprocessor files and unsupported modalities.
 pub fn open_multimodal_assets(root: &Path) -> Result<Option<Arc<MultimodalAssets>>> {
-    let source = PackageSource::open_with(default_registry(), root)?;
-    multimodal_assets_from_source(&source)
+    let registry = default_registry();
+    let source = PackageSource::open_with(registry, root)?;
+    multimodal_assets_from_source(registry, &source)
 }
 
-/// Open multimodal metadata from an already-read package source.
+/// Open multimodal metadata from an already-read package source, resolving its provider with
+/// `registry`.
 ///
 /// # Errors
 /// Rejects malformed/oversized config or preprocessor files and unsupported modalities.
 pub fn multimodal_assets_from_source(
+    registry: &ModelRegistry,
     source: &PackageSource,
 ) -> Result<Option<Arc<MultimodalAssets>>> {
     let config = source.require_config()?;
-    let provider = default_registry().resolve(config)?;
+    let provider = registry.resolve(config)?;
     let imported = provider.import_components(ModelId::ONE, config, source.component_configs())?;
     if imported.modalities.is_empty() {
         return Ok(None);
