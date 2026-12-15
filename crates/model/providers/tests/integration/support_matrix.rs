@@ -101,19 +101,21 @@ const COVERAGE: &[Covered] = &[
     ),
 ];
 
+/// The attribute name that skips a test.
+const IGNORE: &str = "ignore";
+
 /// Whether `text` declares `name` as a test that runs: `#[test]` directly above `fn name(`,
-/// with no `#[ignore]` between them.
+/// with no ignore attribute between them.
 fn declares_running_test(text: &str, name: &str) -> bool {
     let lines: Vec<_> = text.lines().map(str::trim).collect();
     lines.iter().enumerate().any(|(index, line)| {
         line.starts_with(&format!("fn {name}(")) && {
-            let attributes = lines[..index]
+            let names: Vec<_> = lines[..index]
                 .iter()
                 .rev()
-                .take_while(|line| line.starts_with("#["));
-            let attributes: Vec<_> = attributes.collect();
-            attributes.contains(&&"#[test]")
-                && !attributes.iter().any(|a| a.starts_with("#[ignore"))
+                .map_while(|line| line.strip_prefix("#["))
+                .collect();
+            names.contains(&"test]") && !names.iter().any(|name| name.starts_with(IGNORE))
         }
     })
 }
