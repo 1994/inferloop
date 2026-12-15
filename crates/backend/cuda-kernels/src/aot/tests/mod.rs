@@ -2,6 +2,8 @@ mod artifact;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_attention;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod fatbin_dspine;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_ops;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_projection;

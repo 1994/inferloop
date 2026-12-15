@@ -2,6 +2,9 @@
 use super::{DeviceWeight, QuantizedPackage, WeightSource, WeightView};
 use crate::providers::dflash2::DFlash2Config;
 use crate::providers::dflash2::gguf::ARCH as DFLASH2_GGUF;
+use crate::providers::dspine::{
+    self, DSpineBridgeConfig, MappedBridgeWeight, declares_dspine, parse_dspine,
+};
 use crate::storage::gguf::{GgufPackage, GgufSlot};
 use crate::storage::source::TensorFiles;
 use crate::{PackageSource, TensorDtype};
@@ -23,14 +26,49 @@ const SCALE_SUFFIXES: [&str; 5] = [
     ".v_scale",
 ];
 
-/// A `DFlash2` draft bound to its target: configuration plus every draft weight, by the
-/// checkpoint's own tensor name.
+/// A `DFlash2` or `DSpine` block draft bound to its target: configuration, optional bridge
+/// specification, and every normalized draft weight by canonical tensor name.
 pub struct DFlash2Package {
     pub config: DFlash2Config,
+    pub dspine: Option<DSpineBridgeConfig>,
     pub weights: BTreeMap<String, DeviceWeight>,
 }
 
+impl DFlash2Package {
+    /// Whether this attached draft uses `DSpine` causal adjacent injection instead of convolutions.
+    #[must_use]
+    pub const fn is_dspine(&self) -> bool {
+        self.dspine.is_some()
+    }
+}
+
 impl QuantizedPackage {
+    /// Attach either a `DFlash2` or `DSpine` block draft stored at `root`.
+    ///
+    /// # Errors
+    /// Rejects a duplicate attachment, unknown draft architecture, incompatible geometry,
+    /// unsupported quantization, or a target whose tapped layers lack residual ends.
+    pub fn attach_draft(&mut self, root: impl AsRef<Path>) -> Result<()> {
+        if self.dflash2.is_some() {
+            return Err(Error::invalid("a block draft is already attached"));
+        }
+        let root = root.as_ref();
+        if root
+            .extension()
+            .is_some_and(|extension| extension == "gguf")
+        {
+            return self.attach_dflash2_gguf(root);
+        }
+        let source = PackageSource::open(root)?;
+        let raw = source.require_config()?;
+        let value: serde_json::Value =
+            serde_json::from_slice(raw).map_err(|e| Error::invalid(e.to_string()))?;
+        if declares_dspine(&value) {
+            return self.attach_dspine_source(&source, raw, &value);
+        }
+        self.attach_dflash2_source(&source, raw, &value)
+    }
+
     /// Attach the `DFlash2` draft stored at `root`.
     ///
     /// The draft's shards join this package under their own keys, so one [`Self::read`] serves
@@ -55,11 +93,15 @@ impl QuantizedPackage {
         }
         let source = PackageSource::open(root)?;
         let raw = source.require_config()?;
-        let config = DFlash2Config::parse(raw)?;
         let value: serde_json::Value =
             serde_json::from_slice(raw).map_err(|e| Error::invalid(e.to_string()))?;
-        self.check_draft(&config)?;
-        let block = fp8_block(&value["quantization_config"])?;
+        self.attach_dflash2_source(&source, raw, &value)
+    }
+
+    fn read_draft_sources(
+        &mut self,
+        source: &PackageSource,
+    ) -> Result<BTreeMap<String, WeightSource>> {
         let TensorFiles { shards, tensor_map } = source.tensor_files()?;
         let mut sources = BTreeMap::new();
         for (name, shard) in &tensor_map {
@@ -79,18 +121,49 @@ impl QuantizedPackage {
         for (shard, file) in shards {
             self.shards.insert(format!("{SHARD_PREFIX}{shard}"), file);
         }
+        Ok(sources)
+    }
+
+    fn attach_dflash2_source(
+        &mut self,
+        source: &PackageSource,
+        raw: &[u8],
+        value: &serde_json::Value,
+    ) -> Result<()> {
+        let config = DFlash2Config::parse(raw)?;
+        self.check_draft(&config)?;
+        let block = fp8_block(&value["quantization_config"])?;
+        let sources = self.read_draft_sources(source)?;
         let mut weights = BTreeMap::new();
-        for (name, source) in &sources {
+        for (name, weight_source) in &sources {
             if SCALE_SUFFIXES.iter().any(|suffix| name.ends_with(suffix)) {
                 continue;
             }
-            weights.insert(name.clone(), bind(name, source, &sources, block)?);
+            weights.insert(name.clone(), bind(name, weight_source, &sources, block)?);
         }
         let fc = weights
             .get("fc.weight")
             .ok_or_else(|| Error::invalid("draft package is missing fc.weight"))?;
         let taps = column_blocks(fc, config.hidden_size, config.geometry().target_taps.len())?;
-        self.bind_draft(config, weights, taps)
+        self.bind_draft(config, None, weights, taps)
+    }
+
+    fn attach_dspine_source(
+        &mut self,
+        source: &PackageSource,
+        raw: &[u8],
+        value: &serde_json::Value,
+    ) -> Result<()> {
+        let (config, bridge) = parse_dspine(raw)?;
+        self.check_draft(&config)?;
+        let block = fp8_block(&value["quantization_config"])?;
+        let sources = self.read_draft_sources(source)?;
+        let weights = map_dspine_weights(&sources, block, config.num_hidden_layers, &bridge)?;
+        let fc = weights
+            .get("fc.weight")
+            .ok_or_else(|| Error::invalid("DSpine package is missing fc.weight"))?;
+        let taps = column_blocks(fc, config.hidden_size, config.geometry().target_taps.len())?;
+        self.bind_draft(config, Some(bridge), weights, taps)
     }
 
     /// Check that `config` is a `DFlash2` draft this target can carry.
@@ -114,6 +187,7 @@ impl QuantizedPackage {
     fn bind_draft(
         &mut self,
         config: DFlash2Config,
+        dspine: Option<DSpineBridgeConfig>,
         weights: BTreeMap<String, DeviceWeight>,
         taps: Vec<DeviceWeight>,
     ) -> Result<()> {
@@ -121,13 +195,21 @@ impl QuantizedPackage {
             .iter()
             .map(|(name, weight)| (name.clone(), weight.shape()))
             .collect();
-        config.check_weight_inventory(&inventory)?;
+        if let Some(bridge) = &dspine {
+            dspine::check_weight_inventory(&config, bridge, &inventory)?;
+        } else {
+            config.check_weight_inventory(&inventory)?;
+        }
         let geometry = config.geometry();
         for (index, slice) in taps.into_iter().enumerate() {
             self.weights.insert(tap_projection_slot(index), slice);
         }
         attach_tap_projection(&mut self.graph, &geometry.target_taps, config.hidden_size)?;
-        self.dflash2 = Some(DFlash2Package { config, weights });
+        self.dflash2 = Some(DFlash2Package {
+            config,
+            dspine,
+            weights,
+        });
         Ok(())
     }
 
@@ -167,7 +249,7 @@ impl QuantizedPackage {
             .clone();
         let parts = config.geometry().target_taps.len();
         let blocks = self.cut_columns(&fc, hidden, parts)?;
-        self.bind_draft(config, weights, blocks)
+        self.bind_draft(config, None, weights, blocks)
     }
 
     /// Cut `[rows, parts * hidden]` dense GGUF bytes into `parts` cached `[rows, hidden]` blocks.
@@ -247,6 +329,93 @@ fn dense_source(name: &str, slot: &GgufSlot) -> Result<WeightSource> {
             .ok_or_else(|| Error::invalid("GGUF draft size overflow"))?,
         view: None,
     })
+}
+
+fn slice_bridge_stack(
+    source: &WeightSource,
+    prefix: &str,
+    count: usize,
+    suffix: &str,
+) -> Result<Vec<(String, DeviceWeight)>> {
+    let [stack, rows, cols] = source.shape.as_slice() else {
+        return Err(Error::invalid(format!(
+            "{}: stacked DSpine tensor must be rank 3",
+            source.name
+        )));
+    };
+    if *stack != count || !source.dtype.is_host_float() {
+        return Err(Error::invalid(format!(
+            "{}: expected [{count}, rows, cols] float stack",
+            source.name
+        )));
+    }
+    let slice_elems = (*rows as u64)
+        .checked_mul(*cols as u64)
+        .ok_or_else(|| Error::invalid("DSpine slice elements overflow"))?;
+    let slice_bytes = slice_elems
+        .checked_mul(source.dtype.bytes())
+        .ok_or_else(|| Error::invalid("DSpine slice bytes overflow"))?;
+    let mut entries = Vec::with_capacity(count);
+    for idx in 0..count {
+        let offset = (idx as u64)
+            .checked_mul(slice_elems)
+            .ok_or_else(|| Error::invalid("DSpine slice offset overflow"))?;
+        let layer_source = WeightSource {
+            name: format!("{prefix}.{idx}.{suffix}"),
+            shape: vec![*rows, *cols],
+            bytes: slice_bytes,
+            view: Some(WeightView {
+                stored_shape: source.shape.clone(),
+                element_offset: offset,
+                rows: Vec::new(),
+                columns: None,
+            }),
+            ..source.clone()
+        };
+        entries.push((
+            layer_source.name.clone(),
+            DeviceWeight::Float { data: layer_source },
+        ));
+    }
+    Ok(entries)
+}
+
+fn map_dspine_weights(
+    sources: &BTreeMap<String, WeightSource>,
+    block: Option<[usize; 2]>,
+    num_layers: usize,
+    bridge: &DSpineBridgeConfig,
+) -> Result<BTreeMap<String, DeviceWeight>> {
+    let mut weights = BTreeMap::new();
+    for (name, weight_source) in sources {
+        if SCALE_SUFFIXES.iter().any(|suffix| name.ends_with(suffix)) {
+            continue;
+        }
+        match dspine::map_weight_name(name, num_layers) {
+            MappedBridgeWeight::Metadata {
+                terminal_projection,
+            } => {
+                if terminal_projection
+                    && weight_source.shape != [bridge.transfer_dim, bridge.message_dim]
+                {
+                    return Err(Error::invalid("DSpine terminal projection shape mismatch"));
+                }
+            }
+            MappedBridgeWeight::Stacked {
+                prefix,
+                count,
+                suffix,
+            } => {
+                for (slot, sliced) in slice_bridge_stack(weight_source, prefix, count, suffix)? {
+                    weights.insert(slot, sliced);
+                }
+            }
+            MappedBridgeWeight::Direct(canonical) => {
+                weights.insert(canonical, bind(name, weight_source, sources, block)?);
+            }
+        }
+    }
+    Ok(weights)
 }
 
 /// Block geometry a block-scaled FP8 draft declares, if any.

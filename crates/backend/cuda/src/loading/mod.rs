@@ -1174,14 +1174,14 @@ fn attach_draft(package: &mut QuantizedPackage, options: &mut LoadOptions) -> Re
     let Some(draft) = &options.draft_model else {
         return Ok(());
     };
-    package.attach_dflash2(draft)?;
+    package.attach_draft(draft)?;
     let block = package
         .dflash2
         .as_ref()
         .map_or(0, |draft| draft.config.dflash_config.block_size);
     if !(2..=MAX_VERIFICATION_WIDTH).contains(&block) {
         return Err(Error::unsupported(format!(
-            "DFlash2 block {block} exceeds the verification width limit"
+            "draft block {block} exceeds the verification width limit"
         )));
     }
     options.verification_width = block;

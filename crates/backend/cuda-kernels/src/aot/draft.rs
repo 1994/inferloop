@@ -7,8 +7,10 @@ use super::hyper_connection::dflash_select_walk;
 use super::runtime::Argument;
 use crate::contract::buffer::{Bf16, Buffer, Fp8};
 use crate::contract::draft::{
-    DRAFT_ROW_TILE, Draft, DraftAddNorm, DraftAttention, DraftConv, DraftNorm, DraftProjection,
-    DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk, DraftWeight,
+    DRAFT_ROW_TILE, Draft, DraftAddNorm, DraftAttention, DraftCausalWalk, DraftConv, DraftGatedMsg,
+    DraftGatherExactPred, DraftL2ScaleNorm, DraftNorm, DraftPlainRmsNorm, DraftPreparePred,
+    DraftProjection, DraftRefineScores, DraftRingStore, DraftRmsResidual, DraftRope, DraftSplit,
+    DraftTop, DraftWalk, DraftWeight,
 };
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
@@ -44,10 +46,21 @@ const ENTRIES: [&str; 15] = [
     "draft_top_partial",
 ];
 
-const EXTRA_ENTRIES: [&str; 2] = ["draft_top_finish", "draft_select_walk"];
+const EXTRA_ENTRIES: [&str; 10] = [
+    "draft_top_finish",
+    "draft_select_walk",
+    "draft_l2_scale_norm",
+    "draft_rms_norm_plain",
+    "draft_dspine_prepare_pred",
+    "draft_dspine_gated_msg",
+    "draft_dspine_rms_residual",
+    "draft_dspine_gather_exact_pred",
+    "draft_dspine_refine_scores",
+    "draft_dspine_walk",
+];
 
 fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
-    static ALL_ENTRIES: [&str; 17] = [
+    static ALL_ENTRIES: [&str; 25] = [
         ENTRIES[0],
         ENTRIES[1],
         ENTRIES[2],
@@ -65,6 +78,14 @@ fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
         ENTRIES[14],
         EXTRA_ENTRIES[0],
         EXTRA_ENTRIES[1],
+        EXTRA_ENTRIES[2],
+        EXTRA_ENTRIES[3],
+        EXTRA_ENTRIES[4],
+        EXTRA_ENTRIES[5],
+        EXTRA_ENTRIES[6],
+        EXTRA_ENTRIES[7],
+        EXTRA_ENTRIES[8],
+        EXTRA_ENTRIES[9],
     ];
     static LOADED: ModuleCache = OnceLock::new();
     load_cached(&LOADED, ordinal, "draft-ops", DRAFT_FATBIN, &ALL_ENTRIES)
@@ -808,6 +829,334 @@ impl Draft for FatbinDraft {
                 Argument::I32(idx(walk.rank)?),
                 Argument::I32(idx(walk.top_k)?),
                 Argument::I32(idx(walk.block)?),
+            ],
+        )
+    }
+
+    fn l2_scale_norm(&self, recording: &Recording<'_>, op: DraftL2ScaleNorm<'_>) -> Result<()> {
+        if op.rows == 0 || op.dim == 0 {
+            return Err(Error::invalid(
+                "draft l2_scale_norm extents must be positive",
+            ));
+        }
+        let len = op.rows * op.dim;
+        let _ = op.out.require("draft l2_scale_norm out", len)?;
+        let _ = op.input.require("draft l2_scale_norm input", len)?;
+        recording.retain(op.out);
+        recording.retain(op.input);
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_l2_scale_norm")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(op.rows)?, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(op.out),
+                Argument::buffer(op.input),
+                Argument::I32(idx(op.rows)?),
+                Argument::I32(idx(op.dim)?),
+                Argument::F32(op.scale_num),
+                Argument::F32(op.eps),
+            ],
+        )
+    }
+
+    fn plain_rms_norm(&self, recording: &Recording<'_>, op: DraftPlainRmsNorm<'_>) -> Result<()> {
+        if op.rows == 0 || op.dim == 0 {
+            return Err(Error::invalid(
+                "draft plain_rms_norm extents must be positive",
+            ));
+        }
+        let len = op.rows * op.dim;
+        let _ = op.out.require("draft plain_rms_norm out", len)?;
+        let _ = op.input.require("draft plain_rms_norm input", len)?;
+        recording.retain(op.out);
+        recording.retain(op.input);
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_rms_norm_plain")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(op.rows)?, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(op.out),
+                Argument::buffer(op.input),
+                Argument::I32(idx(op.rows)?),
+                Argument::I32(idx(op.dim)?),
+                Argument::F32(op.eps),
+            ],
+        )
+    }
+
+    fn prepare_pred(&self, recording: &Recording<'_>, op: DraftPreparePred<'_>) -> Result<()> {
+        if op.slots == 0 || op.block < 2 || op.transfer_dim == 0 || op.codebook.is_empty() {
+            return Err(Error::invalid("draft prepare_pred geometry invalid"));
+        }
+        let steps = op.block - 1;
+        let _ = op
+            .out
+            .require("draft prepare_pred out", op.slots * steps * op.transfer_dim)?;
+        let _ = op.features.require(
+            "draft prepare_pred features",
+            op.slots * op.block * op.transfer_dim,
+        )?;
+        let _ = op.anchors.require("draft prepare_pred anchors", op.slots)?;
+        recording.retain(op.out);
+        recording.retain(op.features);
+        recording.retain(op.codebook);
+        recording.retain(op.anchors);
+        let blocks = u32_of((op.slots * steps * op.transfer_dim).div_ceil(THREADS as usize))?;
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_dspine_prepare_pred")?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(op.out),
+                Argument::buffer(op.features),
+                Argument::buffer(op.codebook),
+                Argument::buffer(op.anchors),
+                Argument::I32(idx(op.slots)?),
+                Argument::I32(idx(op.block)?),
+                Argument::I32(idx(op.transfer_dim)?),
+                Argument::F32(op.scale_num),
+            ],
+        )
+    }
+
+    fn gated_msg(&self, recording: &Recording<'_>, op: DraftGatedMsg<'_>) -> Result<()> {
+        if op.slots == 0
+            || op.steps == 0
+            || op.recv_repeat == 0
+            || op.msg_dim == 0
+            || op.recv_block < op.steps + op.recv_offset
+        {
+            return Err(Error::invalid("draft gated_msg geometry invalid"));
+        }
+        let rows = op.slots * op.steps * op.recv_repeat;
+        let total = rows * op.msg_dim;
+        let _ = op.out.require("draft gated_msg out", total)?;
+        let _ = op.recv_gate.require(
+            "draft gated_msg recv_gate",
+            op.slots * op.recv_block * op.msg_dim,
+        )?;
+        let _ = op.pred_gate.require("draft gated_msg pred_gate", total)?;
+        let _ = op.msg.require("draft gated_msg msg", total)?;
+        let _ = op.bias.require("draft gated_msg bias", op.msg_dim)?;
+        recording.retain(op.out);
+        recording.retain(op.recv_gate);
+        recording.retain(op.pred_gate);
+        recording.retain(op.msg);
+        recording.retain(op.bias);
+        let blocks = u32_of(total.div_ceil(THREADS as usize))?;
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_dspine_gated_msg")?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(op.out),
+                Argument::buffer(op.recv_gate),
+                Argument::buffer(op.pred_gate),
+                Argument::buffer(op.msg),
+                Argument::buffer(op.bias),
+                Argument::I32(idx(op.slots)?),
+                Argument::I32(idx(op.steps)?),
+                Argument::I32(idx(op.recv_block)?),
+                Argument::I32(idx(op.recv_offset)?),
+                Argument::I32(idx(op.recv_repeat)?),
+                Argument::I32(idx(op.msg_dim)?),
+            ],
+        )
+    }
+
+    fn rms_residual(&self, recording: &Recording<'_>, op: DraftRmsResidual<'_>) -> Result<()> {
+        if op.slots == 0 || op.block < 2 || op.hidden == 0 {
+            return Err(Error::invalid("draft rms_residual geometry invalid"));
+        }
+        let rows = op.slots * op.block;
+        let _ = op.out.require("draft rms_residual out", rows * op.hidden)?;
+        let _ = op.pre.require("draft rms_residual pre", rows * op.hidden)?;
+        let _ = op.write_out.require(
+            "draft rms_residual write_out",
+            op.slots * (op.block - 1) * op.hidden,
+        )?;
+        recording.retain(op.out);
+        recording.retain(op.pre);
+        recording.retain(op.write_out);
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_dspine_rms_residual")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(rows)?, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(op.out),
+                Argument::buffer(op.pre),
+                Argument::buffer(op.write_out),
+                Argument::I32(idx(op.slots)?),
+                Argument::I32(idx(op.block)?),
+                Argument::I32(idx(op.hidden)?),
+            ],
+        )
+    }
+
+    fn gather_exact_pred(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftGatherExactPred<'_>,
+    ) -> Result<()> {
+        if op.slots == 0
+            || op.block < 2
+            || op.top_k == 0
+            || op.transfer_dim == 0
+            || op.codebook.is_empty()
+        {
+            return Err(Error::invalid("draft gather_exact_pred geometry invalid"));
+        }
+        let steps = op.block - 1;
+        let total = op.slots * steps * op.top_k * op.transfer_dim;
+        let _ = op.out.require("draft gather_exact_pred out", total)?;
+        let _ = op
+            .anchors
+            .require("draft gather_exact_pred anchors", op.slots)?;
+        let _ = op.candidates.require(
+            "draft gather_exact_pred candidates",
+            op.slots * op.block * op.top_k,
+        )?;
+        recording.retain(op.out);
+        recording.retain(op.codebook);
+        recording.retain(op.anchors);
+        recording.retain(op.candidates);
+        let blocks = u32_of(total.div_ceil(THREADS as usize))?;
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_dspine_gather_exact_pred")?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(op.out),
+                Argument::buffer(op.codebook),
+                Argument::buffer(op.anchors),
+                Argument::buffer(op.candidates),
+                Argument::I32(idx(op.slots)?),
+                Argument::I32(idx(op.block)?),
+                Argument::I32(idx(op.top_k)?),
+                Argument::I32(idx(op.transfer_dim)?),
+                Argument::F32(op.scale_num),
+            ],
+        )
+    }
+
+    fn refine_scores(&self, recording: &Recording<'_>, op: DraftRefineScores<'_>) -> Result<()> {
+        if op.slots == 0
+            || op.block < 2
+            || op.top_k == 0
+            || op.hidden == 0
+            || op.lm_head.is_empty()
+            || !op.lm_head.len().is_multiple_of(op.hidden)
+        {
+            return Err(Error::invalid("draft refine_scores geometry invalid"));
+        }
+        let steps = op.block - 1;
+        let rows = op.slots * steps * op.top_k;
+        let _ = op
+            .scores
+            .require("draft refine_scores scores", rows * op.top_k)?;
+        let _ = op.pre_final.require(
+            "draft refine_scores pre_final",
+            op.slots * op.block * op.hidden,
+        )?;
+        let _ = op
+            .delta
+            .require("draft refine_scores delta", rows * op.hidden)?;
+        let _ = op.norm_w.require("draft refine_scores norm_w", op.hidden)?;
+        let _ = op.candidates.require(
+            "draft refine_scores candidates",
+            op.slots * op.block * op.top_k,
+        )?;
+        recording.retain(op.scores);
+        recording.retain(op.pre_final);
+        recording.retain(op.delta);
+        recording.retain(op.norm_w);
+        recording.retain(op.lm_head);
+        recording.retain(op.candidates);
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_dspine_refine_scores")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(rows)?, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(op.scores),
+                Argument::buffer(op.pre_final),
+                Argument::buffer(op.delta),
+                Argument::buffer(op.norm_w),
+                Argument::buffer(op.lm_head),
+                Argument::buffer(op.candidates),
+                Argument::I32(idx(op.slots)?),
+                Argument::I32(idx(op.block)?),
+                Argument::I32(idx(op.top_k)?),
+                Argument::I32(idx(op.hidden)?),
+                Argument::F32(op.rms_eps),
+            ],
+        )
+    }
+
+    fn causal_walk(&self, recording: &Recording<'_>, op: DraftCausalWalk<'_>) -> Result<()> {
+        if op.slots == 0 || op.block < 2 || op.top_k == 0 {
+            return Err(Error::invalid("draft causal_walk geometry invalid"));
+        }
+        let steps = op.block - 1;
+        let _ = op
+            .tokens
+            .require("draft causal_walk tokens", op.slots * op.block)?;
+        let _ = op.anchors.require("draft causal_walk anchors", op.slots)?;
+        let _ = op.candidates.require(
+            "draft causal_walk candidates",
+            op.slots * op.block * op.top_k,
+        )?;
+        let _ = op.scores.require(
+            "draft causal_walk scores",
+            op.slots * steps * op.top_k * op.top_k,
+        )?;
+        recording.retain(op.tokens);
+        recording.retain(op.anchors);
+        recording.retain(op.candidates);
+        recording.retain(op.scores);
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_dspine_walk")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(op.slots)?, 1, 1),
+            1,
+            false,
+            vec![
+                Argument::buffer(op.tokens),
+                Argument::buffer(op.anchors),
+                Argument::buffer(op.candidates),
+                Argument::buffer(op.scores),
+                Argument::I32(idx(op.slots)?),
+                Argument::I32(idx(op.block)?),
+                Argument::I32(idx(op.top_k)?),
             ],
         )
     }

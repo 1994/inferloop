@@ -1,6 +1,6 @@
 //! The draft beside the slot pool. A pooled speculative step asks it for candidate chains,
 //! verifies them on the target, then lets it settle what the target accepted; the step itself
-//! does not know which draft is loaded. A new draft is one more variant here.
+//! does not know which draft is loaded.
 use super::Sequence;
 use super::drafting;
 use super::execution;
@@ -16,17 +16,176 @@ use infer_ir::{ExecutionTask, TaskOutput};
 use infer_speculation::DraftPooling;
 use std::collections::BTreeMap;
 
+/// Lifecycle and coordination policy for one loaded draft strategy.
+pub(super) trait DraftStrategy: Send {
+    const POOLING: DraftPooling;
+    const WANTS_POOL: bool = false;
+    fn idle(&self) -> bool {
+        true
+    }
+    fn attach(
+        &mut self,
+        device: &CudaDevice,
+        target: &SlotPool,
+        head: Option<SlotPool>,
+    ) -> Result<()>;
+    fn detach(&mut self);
+    fn settles_after_verify(&self) -> bool {
+        false
+    }
+    fn settle(
+        &mut self,
+        target: &SlotPool,
+        states: &mut BTreeMap<StateId, Sequence>,
+        device: &CudaDevice,
+        verified: &Verified<'_>,
+    ) -> Result<()>;
+}
+
+/// No speculative draft attached.
+pub(super) struct NoDraftStrategy;
+
+impl DraftStrategy for NoDraftStrategy {
+    const POOLING: DraftPooling = DraftPooling::Separate;
+
+    fn attach(&mut self, _: &CudaDevice, _: &SlotPool, _: Option<SlotPool>) -> Result<()> {
+        Ok(())
+    }
+
+    fn detach(&mut self) {}
+
+    fn settle(
+        &mut self,
+        _: &SlotPool,
+        _: &mut BTreeMap<StateId, Sequence>,
+        _: &CudaDevice,
+        _: &Verified<'_>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Multi-token prediction head strategy backed by a side [`SlotPool`].
+pub(super) struct MtpHeadStrategy {
+    pool: Option<Box<SlotPool>>,
+}
+
+impl MtpHeadStrategy {
+    const fn new() -> Self {
+        Self { pool: None }
+    }
+}
+
+impl DraftStrategy for MtpHeadStrategy {
+    const POOLING: DraftPooling = DraftPooling::Separate;
+    const WANTS_POOL: bool = true;
+
+    fn idle(&self) -> bool {
+        self.pool
+            .as_deref()
+            .is_none_or(|pool| pool.free_slots() == pool.width())
+    }
+
+    fn attach(&mut self, _: &CudaDevice, _: &SlotPool, head: Option<SlotPool>) -> Result<()> {
+        self.pool = head.map(Box::new);
+        Ok(())
+    }
+
+    fn detach(&mut self) {
+        drop(self.pool.take());
+    }
+
+    fn settles_after_verify(&self) -> bool {
+        true
+    }
+
+    fn settle(
+        &mut self,
+        _: &SlotPool,
+        states: &mut BTreeMap<StateId, Sequence>,
+        device: &CudaDevice,
+        verified: &Verified<'_>,
+    ) -> Result<()> {
+        if let Some(pool) = self.pool.as_deref_mut()
+            && verified.settles_after
+        {
+            return drafting::catch_up(
+                pool,
+                states,
+                device,
+                verified.tasks,
+                verified.participants,
+                verified.outputs,
+                verified.rows,
+                verified.width,
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Separate block-draft model strategy (`DFlash2` / `DSpine`) backed by resident [`Engine`].
+pub(super) struct BlockDraftStrategy {
+    engine: Box<Engine>,
+}
+
+impl BlockDraftStrategy {
+    fn new(engine: Engine) -> Self {
+        Self {
+            engine: Box::new(engine),
+        }
+    }
+}
+
+impl DraftStrategy for BlockDraftStrategy {
+    const POOLING: DraftPooling = DraftPooling::Pooled;
+
+    fn attach(
+        &mut self,
+        device: &CudaDevice,
+        target: &SlotPool,
+        _: Option<SlotPool>,
+    ) -> Result<()> {
+        target
+            .verify_features()
+            .ok_or_else(|| Error::invariant("pooled verification carries no draft features"))
+            .and_then(|graphs| self.engine.attach_pool(device, &graphs))?;
+        tracing::info!(
+            target: "infer::executor",
+            width = target.width(),
+            "pooled draft proposal captured"
+        );
+        Ok(())
+    }
+
+    fn detach(&mut self) {
+        self.engine.detach_pool();
+    }
+
+    fn settle(
+        &mut self,
+        target: &SlotPool,
+        _: &mut BTreeMap<StateId, Sequence>,
+        device: &CudaDevice,
+        verified: &Verified<'_>,
+    ) -> Result<()> {
+        if self.engine.attached() && !verified.features.is_empty() {
+            return self
+                .engine
+                .ingest_verified(device, verified.features, target.verified_slots());
+        }
+        Ok(())
+    }
+}
+
 /// The loaded draft, exclusive at load: no draft, a head over the target's own layers, or a
 /// separate draft model.
 pub(super) enum Drafter {
     None,
-    /// Multi-token-prediction layers of the target. Pooled steps batch them in their own slot
-    /// pool, captured with the target pool when the head's graph allows it. Boxed like the
-    /// engine, so the enum stays a pointer wide.
-    Head(Option<Box<SlotPool>>),
-    /// A separate draft model that owns per-sequence rings and proposes from target features.
-    /// Boxed: the engine dwarfs the other variants and is reached once per step.
-    Model(Box<Engine>),
+    /// Multi-token-prediction layers of the target.
+    Head(MtpHeadStrategy),
+    /// A separate block-draft model (`DFlash2` or `DSpine`).
+    Model(BlockDraftStrategy),
 }
 
 /// What one pooled verify step leaves for the draft to settle.
@@ -55,8 +214,8 @@ pub(super) struct Proposal {
 impl Drafter {
     pub(super) fn new(head_depth: usize, model: Option<Engine>) -> Self {
         match model {
-            Some(engine) => Self::Model(Box::new(engine)),
-            None if head_depth > 0 => Self::Head(None),
+            Some(engine) => Self::Model(BlockDraftStrategy::new(engine)),
+            None if head_depth > 0 => Self::Head(MtpHeadStrategy::new()),
             None => Self::None,
         }
     }
@@ -65,34 +224,38 @@ impl Drafter {
     /// follows from it.
     pub(super) const fn pooling(&self) -> DraftPooling {
         match self {
-            Self::Model(_) => DraftPooling::Pooled,
-            Self::None | Self::Head(_) => DraftPooling::Separate,
+            Self::Model(_) => BlockDraftStrategy::POOLING,
+            Self::Head(_) => MtpHeadStrategy::POOLING,
+            Self::None => NoDraftStrategy::POOLING,
         }
     }
 
     /// Whether this draft takes a slot pool of its own beside the target's.
     pub(super) const fn wants_pool(&self) -> bool {
-        matches!(self, Self::Head(_))
+        match self {
+            Self::Head(_) => MtpHeadStrategy::WANTS_POOL,
+            Self::Model(_) => BlockDraftStrategy::WANTS_POOL,
+            Self::None => NoDraftStrategy::WANTS_POOL,
+        }
     }
 
     /// The draft's own slot pool, which homes and prefix snapshots bind beside the target's.
     pub(super) fn pool(&self) -> Option<&SlotPool> {
         match self {
-            Self::Head(pool) => pool.as_deref(),
+            Self::Head(strategy) => strategy.pool.as_deref(),
             Self::None | Self::Model(_) => None,
         }
     }
 
     pub(super) fn pool_mut(&mut self) -> Option<&mut SlotPool> {
         match self {
-            Self::Head(pool) => pool.as_deref_mut(),
+            Self::Head(strategy) => strategy.pool.as_deref_mut(),
             Self::None | Self::Model(_) => None,
         }
     }
 
     /// Lease the draft slot the pages for `tokens` positions beside its target slot, replacing
-    /// what it owned. The draft pool pages from a ledger of its own and leases no slots: its
-    /// slots follow the target's. True without a draft pool.
+    /// what it owned. True without a draft pool.
     /// # Errors
     /// As [`SlotPool::assign`].
     pub(super) fn assign_pages(
@@ -131,7 +294,7 @@ impl Drafter {
     /// The draft model, which the serial path primes and which leases sequence rings.
     pub(super) fn model(&mut self) -> Option<&mut Engine> {
         match self {
-            Self::Model(engine) => Some(engine),
+            Self::Model(strategy) => Some(&mut strategy.engine),
             Self::None | Self::Head(_) => None,
         }
     }
@@ -139,7 +302,7 @@ impl Drafter {
     /// Read-only access to the draft model for prefix snapshot export and restoration.
     pub(super) fn model_ref(&self) -> Option<&Engine> {
         match self {
-            Self::Model(engine) => Some(engine),
+            Self::Model(strategy) => Some(&strategy.engine),
             Self::None | Self::Head(_) => None,
         }
     }
@@ -147,20 +310,22 @@ impl Drafter {
     /// Mutable draft pool handle or read-only draft model handle for prefix restoration.
     pub(super) fn prefix_handles(&mut self) -> (Option<&mut SlotPool>, Option<&Engine>) {
         match self {
-            Self::Head(pool) => (pool.as_deref_mut(), None),
-            Self::Model(engine) => (None, Some(&**engine)),
+            Self::Head(strategy) => (strategy.pool.as_deref_mut(), None),
+            Self::Model(strategy) => (None, Some(&*strategy.engine)),
             Self::None => (None, None),
         }
     }
 
     /// No sequence holds any of the draft's pooled storage.
     pub(super) fn idle(&self) -> bool {
-        self.pool()
-            .is_none_or(|pool| pool.free_slots() == pool.width())
+        match self {
+            Self::None => NoDraftStrategy.idle(),
+            Self::Head(strategy) => strategy.idle(),
+            Self::Model(strategy) => strategy.idle(),
+        }
     }
 
-    /// Bind the draft to a newly captured target pool: keep the head's pool, or capture the
-    /// model's pooled proposal over the target's verify features.
+    /// Bind the draft to a newly captured target pool.
     pub(super) fn attach(
         &mut self,
         device: &CudaDevice,
@@ -168,36 +333,26 @@ impl Drafter {
         head: Option<SlotPool>,
     ) -> Result<()> {
         match self {
-            Self::None => Ok(()),
-            Self::Head(pool) => {
-                *pool = head.map(Box::new);
-                Ok(())
-            }
-            Self::Model(engine) => {
-                target
-                    .verify_features()
-                    .ok_or_else(|| {
-                        Error::invariant("pooled verification carries no draft features")
-                    })
-                    .and_then(|graphs| engine.attach_pool(device, &graphs))?;
-                tracing::info!(target: "infer::executor", width = target.width(),
-                    "pooled draft proposal captured");
-                Ok(())
-            }
+            Self::None => NoDraftStrategy.attach(device, target, head),
+            Self::Head(strategy) => strategy.attach(device, target, head),
+            Self::Model(strategy) => strategy.attach(device, target, head),
         }
     }
 
     /// Whether the pooled capture holds everything this draft needs.
     pub(super) const fn attached(&self) -> bool {
-        !matches!(self, Self::Head(None))
+        match self {
+            Self::Head(strategy) => strategy.pool.is_some(),
+            Self::None | Self::Model(_) => true,
+        }
     }
 
     /// Drop the draft's pooled storage before the target pool goes.
     pub(super) fn detach(&mut self) {
         match self {
-            Self::None => {}
-            Self::Head(pool) => drop(pool.take()),
-            Self::Model(engine) => engine.detach_pool(),
+            Self::None => NoDraftStrategy.detach(),
+            Self::Head(strategy) => strategy.detach(),
+            Self::Model(strategy) => strategy.detach(),
         }
     }
 
@@ -210,23 +365,39 @@ impl Drafter {
         participants: &[(usize, usize)],
         width: usize,
     ) -> Result<Option<Proposal>> {
-        let chains = match self {
-            Self::Model(engine) if engine.attached() => Some(
-                execution::model_chains(engine, states, device, tasks, participants, width).await?,
+        let (chains, settles_after) = match self {
+            Self::Model(strategy) if strategy.engine.attached() => (
+                Some(
+                    execution::model_chains(
+                        &mut strategy.engine,
+                        states,
+                        device,
+                        tasks,
+                        participants,
+                        width,
+                    )
+                    .await?,
+                ),
+                strategy.settles_after_verify(),
             ),
-            Self::Head(Some(pool)) => {
-                drafting::propose(pool, states, device, tasks, participants, width).await?
-            }
-            Self::None | Self::Head(None) | Self::Model(_) => None,
+            Self::Head(strategy) => (
+                match strategy.pool.as_deref_mut() {
+                    Some(pool) => {
+                        drafting::propose(pool, states, device, tasks, participants, width).await?
+                    }
+                    None => None,
+                },
+                strategy.settles_after_verify(),
+            ),
+            Self::None | Self::Model(_) => (None, false),
         };
         Ok(chains.map(|chains| Proposal {
             chains,
-            settles_after: matches!(self, Self::Head(_)),
+            settles_after,
         }))
     }
 
-    /// After the target committed a verify step: the model ingests the verified feature rows,
-    /// the head replays accepted tokens when it proposed for the whole step.
+    /// After the target committed a verify step: settle draft state.
     pub(super) fn settle(
         &mut self,
         target: &SlotPool,
@@ -235,20 +406,9 @@ impl Drafter {
         verified: &Verified<'_>,
     ) -> Result<()> {
         match self {
-            Self::Model(engine) if engine.attached() && !verified.features.is_empty() => {
-                engine.ingest_verified(device, verified.features, target.verified_slots())
-            }
-            Self::Head(Some(pool)) if verified.settles_after => drafting::catch_up(
-                pool,
-                states,
-                device,
-                verified.tasks,
-                verified.participants,
-                verified.outputs,
-                verified.rows,
-                verified.width,
-            ),
-            Self::None | Self::Head(_) | Self::Model(_) => Ok(()),
+            Self::None => NoDraftStrategy.settle(target, states, device, verified),
+            Self::Head(strategy) => strategy.settle(target, states, device, verified),
+            Self::Model(strategy) => strategy.settle(target, states, device, verified),
         }
     }
 }

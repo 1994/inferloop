@@ -18,6 +18,32 @@ fn geometry() -> Geometry {
         mask_token: 0,
         epsilon: 1e-6,
         causal: false,
+        dspine: None,
+    }
+}
+
+fn dspine_geometry() -> Geometry {
+    Geometry {
+        hidden: 512,
+        intermediate: 1024,
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 128,
+        vocabulary: 4096,
+        block: 8,
+        window: 100,
+        rank: 64,
+        top_k: 8,
+        groups: 0,
+        group_size: 0,
+        mask_token: 0,
+        epsilon: 1e-6,
+        causal: true,
+        dspine: Some(DSpineGeometry {
+            transfer_dim: 32,
+            message_dim: 64,
+            transfer_eps: 1e-6,
+        }),
     }
 }
 
@@ -26,6 +52,9 @@ fn draft_quotes_reject_overflow_before_allocation() {
     let g = geometry();
     assert!(budget::fixed_bytes(&g, usize::MAX, usize::MAX).is_err());
     assert!(budget::pooled_bytes(&g, usize::MAX, 128).is_err());
+    let ds = dspine_geometry();
+    assert!(budget::fixed_bytes(&ds, usize::MAX, usize::MAX).is_err());
+    assert!(budget::pooled_bytes(&ds, usize::MAX, 128).is_err());
 }
 
 fn bytes<T: DType>(memory: &Allocation<T>) -> u64 {
@@ -36,12 +65,18 @@ fn bytes<T: DType>(memory: &Allocation<T>) -> u64 {
 #[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn draft_buffer_quotes_cover_allocated_tensors_at_every_width() -> Result<()> {
     let device = CudaDevice::new(0)?;
-    let g = geometry();
+    for g in [geometry(), dspine_geometry()] {
+        assert_quotes_match_allocations(&device, g)?;
+    }
+    Ok(())
+}
+
+fn assert_quotes_match_allocations(device: &CudaDevice, g: Geometry) -> Result<()> {
     let multiprocessors =
         usize::try_from(device.profile()?.multiprocessors).map_err(device_error)?;
     for slots in [1, 2, 4, 8] {
         let rows = slots * g.block;
-        let work = Ingest::new(&device, &g, rows)?;
+        let work = Ingest::new(device, &g, rows)?;
         let ingestion = bytes(&work.meta)
             + bytes(&work.normed)
             + bytes(&work.k)
@@ -49,13 +84,18 @@ fn draft_buffer_quotes_cover_allocated_tensors_at_every_width() -> Result<()> {
             + bytes(&work.k_normed)
             + bytes(&work.k_rotated)
             + work.mma_scratch.as_ref().map_or(0, bytes);
-        let w = ProposeBuffers::new(&device, &g, slots)?;
+        let w = ProposeBuffers::new(device, &g, slots)?;
+        let dflash_floats = w.dflash.as_ref().map_or(0, |df| {
+            bytes(&df.coefficients) + bytes(&df.conv) + bytes(&df.selector)
+        });
+        let dspine_floats: u64 = w
+            .dspine
+            .as_ref()
+            .map_or(0, |ds| ds.iter_bytes().map(bytes).sum());
         let floats = [
             &w.stream[0],
             &w.stream[1],
             &w.normed,
-            &w.coefficients,
-            &w.conv,
             &w.q,
             &w.k,
             &w.v,
@@ -71,11 +111,12 @@ fn draft_buffer_quotes_cover_allocated_tensors_at_every_width() -> Result<()> {
             &w.logits,
             &w.partial_values,
             &w.unary,
-            &w.selector,
         ]
         .into_iter()
         .map(bytes)
-        .sum::<u64>();
+        .sum::<u64>()
+            + dflash_floats
+            + dspine_floats;
         let ints = [&w.meta, &w.partial_ids, &w.candidates, &w.tokens]
             .into_iter()
             .map(bytes)
