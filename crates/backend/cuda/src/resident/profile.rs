@@ -125,7 +125,7 @@ pub(super) struct GraphProfile {
 }
 
 impl GraphProfile {
-    fn new(device: Runtime, scope: GraphProfileScope) -> Self {
+    const fn new(device: Runtime, scope: GraphProfileScope) -> Self {
         Self {
             device,
             segments: Vec::new(),
