@@ -17,8 +17,11 @@ use crate::tuning::attention::select as attention_select;
 use crate::tuning::attention::shared::select as shared_select;
 use crate::tuning::attention::vector::select as vector_select;
 use crate::tuning::attention::vector_combined::select as vector_combined_select;
-use infer_core::{Result, TensorId};
-use infer_cuda_kernels::contract::catalog::SPARSE_ATTENTION_FLASHINFER_QSA;
+use infer_core::{Error, Result, TensorId};
+use infer_cuda_kernels::contract::catalog::{
+    COMBINED_ATTENTION_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT, SHARED_ATTENTION_ARTIFACT,
+    SIMT_ATTENTION_ARTIFACT, SPARSE_ATTENTION_FLASHINFER_QSA, VECTOR_ATTENTION_ARTIFACT,
+};
 use infer_cuda_kernels::contract::{
     Attention, DecodeBuffers, DecodePlan, Partials as ContractPartials, QSA_MAX_SPLITS, Recording,
     SparseQsaScratch, SplitDecodePlan, VerifyDecodeBuffers,
@@ -26,7 +29,6 @@ use infer_cuda_kernels::contract::{
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::mem::swap;
 
 #[cfg(test)]
 use super::tests::taps;
@@ -35,9 +37,11 @@ use super::super::attention_mma;
 use super::super::attention_mma::catalog;
 use super::super::attention_mma::f16;
 use super::super::attention_oxide;
+use super::ladder::Ladder;
 use super::pooled;
 pub use infer_cuda_kernels::contract::VERIFY_LANES;
 pub(super) use infer_cuda_kernels::contract::{STACKED_LANE_ROWS, STACKED_ROWS};
+use infer_ir::kernel_catalog::ArtifactSet;
 
 struct Buffers {
     /// KV heads of the grouped kernel's partial layout, or `None` for one partial per query head.
@@ -83,17 +87,17 @@ impl SparseQsaAlloc {
         let q_elems = rows
             .checked_mul(query_heads)
             .and_then(|n| n.checked_mul(head_dim))
-            .ok_or_else(|| infer_core::Error::invalid("QSA Q scratch overflow"))?;
+            .ok_or_else(|| Error::invalid("QSA Q scratch overflow"))?;
         let idx_elems = rows
             .checked_mul(topk_tokens + 1)
-            .ok_or_else(|| infer_core::Error::invalid("QSA indices scratch overflow"))?;
+            .ok_or_else(|| Error::invalid("QSA indices scratch overflow"))?;
         let partial_heads = max_splits
             .checked_mul(rows)
             .and_then(|n| n.checked_mul(query_heads))
-            .ok_or_else(|| infer_core::Error::invalid("QSA partial LSE scratch overflow"))?;
+            .ok_or_else(|| Error::invalid("QSA partial LSE scratch overflow"))?;
         let partial_elems = partial_heads
             .checked_mul(head_dim)
-            .ok_or_else(|| infer_core::Error::invalid("QSA partial out scratch overflow"))?;
+            .ok_or_else(|| Error::invalid("QSA partial out scratch overflow"))?;
         Ok(Self {
             q_bf16: runtime.zeros(q_elems)?,
             indices: runtime.zeros(idx_elems)?,
@@ -140,7 +144,7 @@ impl SparseScratch {
         let runtime = device.runtime();
         let total = rows
             .checked_mul(spec.top_blocks)
-            .ok_or_else(|| infer_core::Error::invalid("sparse attention scratch overflow"))?;
+            .ok_or_else(|| Error::invalid("sparse attention scratch overflow"))?;
         let qsa_enabled = spec.qsa_query_heads > 0
             && SPARSE_ATTENTION_FLASHINFER_QSA.runs_on(&device.cell_target());
         let qsa = if qsa_enabled {
@@ -206,9 +210,12 @@ pub struct Workspace {
     pub taps: taps::Taps,
     buffers: BTreeMap<(usize, usize), Buffers>,
     pub(super) pooled: Option<pooled::Workspace>,
-    prefill: BTreeMap<(TensorId, usize), Choice>,
-    precise_prefill: BTreeMap<(TensorId, usize), Choice>,
+    prefill: BTreeMap<(TensorId, usize), Ladder>,
+    precise_prefill: BTreeMap<(TensorId, usize), Ladder>,
     precise_active: bool,
+    /// Prefill modules loaded into their slots, and those that failed and are never retried.
+    loaded_artifacts: BTreeSet<&'static str>,
+    failed_artifacts: BTreeSet<&'static str>,
 }
 
 impl Workspace {
@@ -219,7 +226,7 @@ impl Workspace {
     ) -> Result<Self> {
         let mut buffers = BTreeMap::new();
         let sms = usize::try_from(device.profile()?.multiprocessors)
-            .map_err(|_| infer_core::Error::invalid("CUDA multiprocessor count"))?;
+            .map_err(|_| Error::invalid("CUDA multiprocessor count"))?;
         for node in &graph.nodes {
             let TensorOp::Attention {
                 query_heads,
@@ -233,9 +240,7 @@ impl Workspace {
                 continue;
             };
             if query_heads == 0 || head_dim == 0 {
-                return Err(infer_core::Error::invalid(
-                    "attention dimensions must be positive",
-                ));
+                return Err(Error::invalid("attention dimensions must be positive"));
             }
             let parts = partitions(query_heads, window, sms);
             if parts == 1 || buffers.contains_key(&(query_heads, head_dim)) {
@@ -293,6 +298,8 @@ impl Workspace {
             prefill: BTreeMap::new(),
             precise_prefill: BTreeMap::new(),
             precise_active: false,
+            loaded_artifacts: BTreeSet::new(),
+            failed_artifacts: BTreeSet::new(),
         })
     }
 
@@ -488,7 +495,7 @@ impl Workspace {
                 );
             if f16_route {
                 self.prefill
-                    .insert((node.outputs[0], lanes), Choice::MmaF16);
+                    .insert((node.outputs[0], lanes), Ladder::new([Choice::MmaF16]));
                 continue;
             }
             // Target `AttentionProfile::Bf16` runs FlashInfer MMA on BF16/F32 KV whenever
@@ -503,213 +510,159 @@ impl Workspace {
                 lanes,
                 window: window.unwrap_or(0),
             };
-            let (choice, precise) = *choices.entry((shape, fp8)).or_insert_with(|| {
-                if fp8 {
-                    self.fp8_prefill_choices(device, shape, weights)
-                } else {
-                    let choice = mma_f32_select(device, shape, false, &weights.resident_tuning);
-                    (
-                        choice,
-                        if weights.fusion.is_none() {
+            let (choice, precise) = choices
+                .entry((shape, fp8))
+                .or_insert_with(|| {
+                    if fp8 {
+                        self.fp8_prefill_ladders(device, shape, weights)
+                    } else {
+                        let choice = mma_f32_select(device, shape, false, &weights.resident_tuning);
+                        let precise = if weights.fusion.is_none() {
                             Choice::Simt
                         } else {
                             choice
-                        },
-                    )
-                }
-            });
+                        };
+                        (Ladder::new([choice]), Ladder::new([precise]))
+                    }
+                })
+                .clone();
             #[cfg(test)]
-            let (choice, precise) = (
-                taps::forced_choice().unwrap_or(choice),
-                taps::forced_choice().unwrap_or(precise),
-            );
+            let (choice, precise) = taps::forced_choice().map_or((choice, precise), |forced| {
+                (Ladder::new([forced]), Ladder::new([forced]))
+            });
             self.prefill.insert((node.outputs[0], lanes), choice);
             self.precise_prefill
                 .insert((node.outputs[0], lanes), precise);
         }
-        self.prepare_mma_modules(device);
         self.prepare_modules(device);
-        swap(&mut self.prefill, &mut self.precise_prefill);
-        self.prepare_modules(device);
-        swap(&mut self.prefill, &mut self.precise_prefill);
     }
 
-    fn fp8_prefill_choices(
+    /// The ladders of the selected and of the precise (pre-MMA) prefill: every stage of the
+    /// tuning chain, each qualified against the next, most preferred first.
+    fn fp8_prefill_ladders(
         &self,
         device: &CudaDevice,
         shape: Shape,
         weights: &super::super::ProgramWeights,
-    ) -> (Choice, Choice) {
-        let baseline = if self.oxide_available {
-            let baseline = select(device, shape, weights.autotune, &weights.resident_tuning);
-            shared_select(
-                device,
-                shape,
-                weights.autotune,
-                &weights.resident_tuning,
-                baseline,
-            )
+    ) -> (Ladder, Ladder) {
+        let tuning = &weights.resident_tuning;
+        let exact = if self.oxide_available {
+            select(device, shape, weights.autotune, tuning)
         } else if attention_enabled() {
-            attention_select(device, shape, weights.autotune, &weights.resident_tuning)
+            attention_select(device, shape, weights.autotune, tuning)
         } else {
             Choice::Simt
         };
-        let baseline = vector_select(device, shape, false, &weights.resident_tuning, baseline);
-        let baseline = vector_combined_select(device, shape, baseline);
+        let shared = if self.oxide_available {
+            shared_select(device, shape, weights.autotune, tuning, exact)
+        } else {
+            exact
+        };
+        let vector = vector_select(device, shape, false, tuning, shared);
+        let combined = vector_combined_select(device, shape, vector);
+        let baseline = [combined, vector, shared, exact];
         #[cfg(test)]
         if taps::forced_choice().is_some() {
-            return (baseline, baseline);
+            return (Ladder::new(baseline), Ladder::new(baseline));
         }
         let selected = if self.mma.is_some() {
-            mma_select(device, shape, false, &weights.resident_tuning, baseline)
+            mma_select(device, shape, false, tuning, combined)
         } else {
-            baseline
+            combined
         };
-        (selected, baseline)
+        (
+            Ladder::new([selected, combined, vector, shared, exact]),
+            Ladder::new(baseline),
+        )
     }
 
     pub(crate) const fn precise_prefill(&mut self, enabled: bool) {
         self.precise_active = enabled;
     }
 
-    fn prefill_choice(&self, output: TensorId, lanes: usize) -> Option<&Choice> {
-        if self.precise_active {
-            self.precise_prefill.get(&(output, lanes))
+    fn prefill_choice(&self, output: TensorId, lanes: usize) -> Option<Choice> {
+        let ladders = if self.precise_active {
+            &self.precise_prefill
         } else {
-            self.prefill.get(&(output, lanes))
-        }
+            &self.prefill
+        };
+        ladders.get(&(output, lanes)).map(Ladder::choice)
     }
 
-    fn prepare_mma_modules(&mut self, device: &CudaDevice) {
-        if self.mma.is_some() {
-            let variants = self
-                .prefill
-                .values()
-                .filter_map(|choice| {
-                    if let Choice::Mma { variant } = choice {
-                        Some(*variant)
-                    } else {
-                        None
-                    }
-                })
-                .collect::<BTreeSet<_>>();
-            for variant in variants {
-                if let Err(error) = attention_mma::Support::prepare_variant(device, variant) {
-                    tracing::warn!(target:"infer::tuning",%error,?variant,"MMA launch module unavailable: canonical fallback");
-                    for choice in self.prefill.values_mut() {
-                        if *choice == (Choice::Mma { variant }) {
-                            *choice = if self.oxide_available {
-                                Choice::RustSimt
-                            } else {
-                                Choice::Simt
-                            };
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    /// Loads the kernel module of every recorded choice, demoting a node to the next qualified
+    /// choice when its cell cannot run: the artifact is not built, the architecture or shape
+    /// does not fit, or the module failed to load. Loading stops once every current choice
+    /// runs, so a fallback's module loads only when a node falls back to it.
     fn prepare_modules(&mut self, device: &CudaDevice) {
-        self.prepare_oxide_module(device);
-        self.prepare_shared_module(device);
-        self.prepare_vector_module(device);
-        self.prepare_combined_module(device);
-    }
-
-    fn prepare_oxide_module(&mut self, device: &CudaDevice) {
-        if self.oxide.is_none() && self.prefill.values().any(|choice| choice.uses_oxide()) {
-            match attention_oxide::Support::load(device) {
-                Ok(Some(module)) => self.oxide = Some(module),
-                result => {
-                    tracing::warn!(target:"infer::tuning",error=?result.err(),"Rust attention module unavailable: cuTile fallback");
-                    self.oxide_available = false;
-                    for choice in self.prefill.values_mut() {
-                        if choice.uses_oxide() {
-                            *choice = Choice::Simt;
-                        }
-                    }
-                }
+        let mut target = device.cell_target();
+        loop {
+            if let ArtifactSet::Present(present) = &mut target.artifacts {
+                present.retain(|artifact| !self.failed_artifacts.contains(artifact));
             }
-        }
-    }
-
-    fn prepare_shared_module(&mut self, device: &CudaDevice) {
-        if self.shared.is_none()
-            && self.prefill.values().any(|choice| {
-                matches!(
-                    choice,
-                    Choice::SharedKv | Choice::VectorSharedKv | Choice::VectorSharedKvCombined
-                )
-            })
-        {
-            match attention_oxide::Support::load_shared(device) {
-                Ok(Some(module)) => self.shared = Some(module),
-                result => {
-                    tracing::warn!(target:"infer::tuning",error=?result.err(),"shared KV module unavailable: exact fallback");
-                    for choice in self.prefill.values_mut() {
-                        if *choice == Choice::SharedKv {
-                            *choice = Choice::RustSimt;
-                        }
-                    }
-                }
+            for ladder in self
+                .prefill
+                .values_mut()
+                .chain(self.precise_prefill.values_mut())
+            {
+                ladder.demote(&target);
             }
-        }
-    }
-
-    fn prepare_vector_module(&mut self, device: &CudaDevice) {
-        if self.vector.is_none()
-            && self.prefill.values().any(|choice| {
-                matches!(
-                    choice,
-                    Choice::VectorSharedKv | Choice::VectorSharedKvCombined
-                )
-            })
-        {
-            match attention_oxide::Support::load_vector(device) {
-                Ok(Some(module)) => self.vector = Some(module),
-                result => {
-                    tracing::warn!(target:"infer::tuning",error=?result.err(),"vector shared module unavailable: qualified shared fallback");
-                    let fallback = if self.shared.is_some() {
-                        Choice::SharedKv
-                    } else {
-                        Choice::RustSimt
-                    };
-                    for choice in self.prefill.values_mut() {
-                        if *choice == Choice::VectorSharedKv {
-                            *choice = fallback;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn prepare_combined_module(&mut self, device: &CudaDevice) {
-        if self.combined.is_none()
-            && self
+            let pending: BTreeSet<_> = self
                 .prefill
                 .values()
-                .any(|choice| *choice == Choice::VectorSharedKvCombined)
-        {
-            match attention_oxide::Support::load_combined(device) {
-                Ok(Some(module)) => self.combined = Some(module),
-                result => {
-                    tracing::warn!(target:"infer::tuning",error=?result.err(),"vector combined module unavailable: qualified vector fallback");
-                    let fallback = if self.vector.is_some() {
-                        Choice::VectorSharedKv
-                    } else if self.shared.is_some() {
-                        Choice::SharedKv
-                    } else {
-                        Choice::RustSimt
-                    };
-                    for choice in self.prefill.values_mut() {
-                        if *choice == Choice::VectorSharedKvCombined {
-                            *choice = fallback;
-                        }
+                .chain(self.precise_prefill.values())
+                .filter_map(Ladder::artifact)
+                .filter(|artifact| !self.loaded_artifacts.contains(artifact))
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            for artifact in pending {
+                match self.load_module(device, artifact) {
+                    Ok(()) => {
+                        self.loaded_artifacts.insert(artifact);
+                    }
+                    Err(error) => {
+                        tracing::warn!(target:"infer::tuning",%error,artifact,"attention prefill module unavailable: qualified fallback");
+                        self.failed_artifacts.insert(artifact);
                     }
                 }
             }
+        }
+    }
+
+    /// Loads the module behind `artifact` into its slot.
+    fn load_module(&mut self, device: &CudaDevice, artifact: &'static str) -> Result<()> {
+        let unavailable = || Error::unsupported(format!("{artifact} is not available here"));
+        match artifact {
+            FLASHINFER_PREFILL_ARTIFACT => {
+                attention_mma::Support::prepare_variant(device, catalog::Variant::FlashInfer)
+            }
+            SIMT_ATTENTION_ARTIFACT => {
+                let loaded = attention_oxide::Support::load(device);
+                if !matches!(loaded, Ok(Some(_))) {
+                    self.oxide_available = false;
+                }
+                self.oxide = Some(loaded?.ok_or_else(unavailable)?);
+                Ok(())
+            }
+            SHARED_ATTENTION_ARTIFACT => {
+                self.shared =
+                    Some(attention_oxide::Support::load_shared(device)?.ok_or_else(unavailable)?);
+                Ok(())
+            }
+            VECTOR_ATTENTION_ARTIFACT => {
+                self.vector =
+                    Some(attention_oxide::Support::load_vector(device)?.ok_or_else(unavailable)?);
+                Ok(())
+            }
+            COMBINED_ATTENTION_ARTIFACT => {
+                self.combined =
+                    Some(attention_oxide::Support::load_combined(device)?.ok_or_else(unavailable)?);
+                Ok(())
+            }
+            _ => Err(Error::invariant(format!(
+                "attention prefill has no loader for {artifact}"
+            ))),
         }
     }
 
@@ -718,7 +671,7 @@ impl Workspace {
         output: TensorId,
         lanes: usize,
     ) -> Option<(&mut attention_mma::Support, catalog::Variant)> {
-        match *self.prefill_choice(output, lanes)? {
+        match self.prefill_choice(output, lanes)? {
             Choice::Mma { variant } => Some((&mut self.mma.as_mut()?.support, variant)),
             Choice::MmaF16 => Some((
                 &mut self.mma_f16.as_mut()?.support,
@@ -754,7 +707,7 @@ impl Workspace {
 
     /// The tuned prefill choice for `output` at `lanes`.
     pub(crate) fn selected_prefill(&self, output: TensorId, lanes: usize) -> Option<Choice> {
-        self.prefill_choice(output, lanes).copied()
+        self.prefill_choice(output, lanes)
     }
 
     /// Decode attention of the three lanes of one verification step: one grouped launch reads

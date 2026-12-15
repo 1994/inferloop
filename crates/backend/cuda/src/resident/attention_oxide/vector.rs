@@ -4,10 +4,10 @@ use crate::device::CudaDevice;
 use crate::kernel_source::runtime::vector_attention_image;
 use infer_core::Result;
 use infer_core::digest::lower_hex;
+use infer_cuda_kernels::contract::catalog::VECTOR_LANES as LANES;
 use std::sync::{Arc, OnceLock};
 const THREADS: u32 = 384;
 const ROWS_PER_CTA: usize = 12;
-const LANES: &[usize] = &[256];
 /// Version of the host launch contract: the kernel parameters, their order and the grid. A
 /// measured choice stays valid across host refactors, so bump this only when a launch of the
 /// same artifact would run differently; the launch constants above are hashed on their own.

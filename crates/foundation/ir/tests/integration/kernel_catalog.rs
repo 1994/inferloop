@@ -37,8 +37,9 @@ const SPECIALIZED_PREFILL: KernelCell = KernelCell::new(
 .reads_kv(&[KvCacheEncoding::Fp8E4m3])
 .accepts(CellGeometry {
     head_dims: DimSet::UpTo(256),
-    lane_multiple: 64,
+    lanes: DimSet::MultipleOf(64),
     page_tokens: DimSet::OneOf(&[16, 32, 64]),
+    ..CellGeometry::ANY
 })
 .loads(SPECIALIZED);
 
@@ -88,9 +89,11 @@ const fn prefill(head_dim: usize, kv: KvCacheEncoding) -> CellScenario {
         profile: NumericProfile::BF16,
         kv: Some(kv),
         attention: Some(AttentionGeometry {
+            query_heads: 8,
+            kv_heads: 2,
             head_dim,
             lanes: 128,
-            page_tokens: 32,
+            page_tokens: Some(32),
         }),
     }
 }
@@ -244,7 +247,7 @@ fn malformed_or_duplicate_declarations_are_rejected() {
     static ZERO_LANES: KernelCell = portable("attention.zero_lanes")
         .serves(Phases::ALL, BF16)
         .accepts(CellGeometry {
-            lane_multiple: 0,
+            lanes: DimSet::MultipleOf(0),
             ..CellGeometry::ANY
         });
     static EMPTY_DIMS: KernelCell = portable("attention.empty_dims")

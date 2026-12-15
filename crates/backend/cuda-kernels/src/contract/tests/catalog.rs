@@ -15,22 +15,30 @@ fn declarations_form_a_valid_catalog() -> Result<()> {
     Ok(())
 }
 
-/// Every implementation cell is either summarized in the compatibility view or a declared
-/// profile variant of a summarized one, so the summary cannot silently omit a choice.
+/// Every choice point is summarized: each cell is in the compatibility view, or is an
+/// alternative of a summarized cell of the same family and profile (shape-specialized
+/// prefills), or a declared profile variant. The summary cannot silently omit a point.
 #[test]
 fn compatibility_summary_covers_the_catalog() {
     let summarized: Vec<_> = COMPATIBILITY
         .iter()
         .filter_map(|row| match row {
-            CompatibilityRow::Cells { cells, .. } => Some(cells.iter().map(|cell| cell.id())),
+            CompatibilityRow::Cells { cells, .. } => Some(cells.iter().copied()),
             CompatibilityRow::Feature(_) => None,
         })
         .flatten()
         .collect();
     let profile_variants = [ATTENTION_PREFILL_FLASHINFER_F16.id()];
     for cell in CELLS {
+        let point_summarized = summarized.iter().any(|known| {
+            known.family() == cell.family()
+                && known
+                    .profiles()
+                    .iter()
+                    .any(|profile| cell.profiles().contains(profile))
+        });
         assert!(
-            summarized.contains(&cell.id()) || profile_variants.contains(&cell.id()),
+            point_summarized || profile_variants.contains(&cell.id()),
             "{} is missing from the compatibility summary",
             cell.id().as_str()
         );

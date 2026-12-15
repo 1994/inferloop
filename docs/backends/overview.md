@@ -42,6 +42,8 @@ Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer
 
 `KernelCatalog::resolve` 是唯一的解析规则：取声明顺序中第一个通过全部硬约束的 cell。声明顺序就是基线偏好，顺序全序，解析结果确定。无合格 cell 时返回 Unsupported 并列出每个 cell 的原因，不会落到另一个数值契约。
 
+加载期的实现选择也按 cell 判定。以 CUDA 注意力 prefill 为例：tuning 链的每一级都对照下一级测过，每个节点因此得到一架按偏好排序的“资格梯”（如 FlashInfer → 向量合并 → 向量 → 共享 KV → 精确 SIMT → cuTile canonical），最后一级是任何节点都能跑的 canonical 实现。加载时先丢掉梯顶上不能运行的 cell（制品未构建、架构不符或模块加载失败），再只加载梯顶 cell 的模块；模块加载失败记作制品不可用，节点退到梯上下一级。回退只会落在该节点测过的实现上，绝不跨数值契约，也不会让读 BF16 KV 的节点落到只读 FP8 KV 的 kernel。
+
 能力报告是同一份声明的投影：CUDA 的兼容性摘要每一行都是一组有序 cell（第一个为快路径），能力 tier 由 cell 是否能在该架构运行得出；PDL / cluster 这类不是实现的架构特性保留为显式条目。`infer diagnose` 列出每个 `(family, phase, profile)` 在本机的基线解析结果与被拒 cell 的原因。
 
 cell 由 `KernelCell::new` 加链式声明（`serves`、`reads_kv`、`accepts`、`loads`）构造，字段私有，只有这一种写法；未声明 phase 与 profile 的 cell 由目录校验拒绝。设备要求按后端各自判定（`CudaCellRequirements` 对照 `CudaTarget`），新后端增加一对要求与目标，不改通用求值。cell 只在目录声明文件中构造（`kernel_catalog` 模块与各后端的目录文件），其它生产代码不得引用 `KernelFramework`、不得自造 `CellId` 或 cell，由 `tools/check/layout.py` 检查。

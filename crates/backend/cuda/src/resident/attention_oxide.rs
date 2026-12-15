@@ -5,6 +5,9 @@ use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{Argument, Function, LaunchSpec, simt_attention_image};
 use infer_core::Result;
 use infer_core::digest::lower_hex;
+use infer_cuda_kernels::contract::catalog::{
+    SIMT_HEAD_DIM, SIMT_KV_HEADS, SIMT_LANES, SIMT_QUERY_HEADS,
+};
 use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Owner, Recording};
 use infer_ir::{DataflowGraph, TensorOp};
 #[cfg(test)]
@@ -14,11 +17,10 @@ use std::sync::OnceLock;
 mod shared;
 mod vector;
 
-const HEADS: usize = 24;
-const KV_HEADS: usize = 4;
-const DIM: usize = 256;
+const HEADS: usize = SIMT_QUERY_HEADS;
+const KV_HEADS: usize = SIMT_KV_HEADS;
+const DIM: usize = SIMT_HEAD_DIM;
 const THREADS: u32 = 256;
-const SUPPORTED_LANES: [usize; 5] = [64, 256, 512, 1024, 2048];
 const REQUIRED_METADATA_FIELDS: usize = 3;
 const HOST_CONTRACT: &str = "simt-attention-launch-v1";
 
@@ -86,7 +88,7 @@ impl Support {
             stream: device.tile().stream_id(),
             threads: THREADS,
             rows_per_cta: 1,
-            lanes: &SUPPORTED_LANES,
+            lanes: SIMT_LANES,
         }))
     }
 
@@ -107,7 +109,7 @@ impl Support {
             stream: device.tile().stream_id(),
             threads: THREADS,
             rows_per_cta: 1,
-            lanes: &SUPPORTED_LANES,
+            lanes: SIMT_LANES,
         })
     }
     /// Whether this kernel's fixed layout fits these operands. A pool whose shared pages outnumber
@@ -213,7 +215,7 @@ pub fn artifact_identity() -> &'static str {
     IDENTITY.get_or_init(|| {
         let source = include_str!("../../../cuda-kernels/kernels/simt-attention/simt_attention.cu");
         let image = simt_attention_image().unwrap_or(b"aot-unavailable");
-        let launch = format!("{HOST_CONTRACT}:{THREADS}:{SUPPORTED_LANES:?}");
+        let launch = format!("{HOST_CONTRACT}:{THREADS}:{SIMT_LANES:?}");
         format!(
             "{}:{}:{}",
             lower_hex(&Sha256::digest(image)),

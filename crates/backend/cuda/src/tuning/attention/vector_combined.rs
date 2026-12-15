@@ -18,6 +18,7 @@ use crate::tuning::shipped_table;
 use crate::tuning::table_path;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::ATTENTION_PREFILL_VECTOR_COMBINED;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -25,14 +26,12 @@ use std::{
 };
 
 pub(super) const SCHEMA: &str = "vector-combined-key128:shared-kv32:gqa6:q2:canonical-f32:original-append:short-no-regress5:history8k32k:cold-warm-ab-ba-v1";
-const GEOMETRY: (usize, usize, usize, usize) = (24, 4, 256, 256);
 pub(super) const HISTORIES: [usize; 3] = [0, 8192, 32512];
 const MAX_SHORT_REGRESSION: f32 = 1.05;
 pub(super) const SHA256_HEX_LEN: usize = 64;
 
 pub(super) fn supported(shape: Shape) -> bool {
-    (shape.heads, shape.kv_heads, shape.dim, shape.lanes) == GEOMETRY
-        && i32::try_from(shape.window).is_ok()
+    shape.runs(&ATTENTION_PREFILL_VECTOR_COMBINED)
 }
 /// The case confirms the candidate, or regresses by at most the short-history allowance.
 fn accepted(case: &Case) -> bool {
