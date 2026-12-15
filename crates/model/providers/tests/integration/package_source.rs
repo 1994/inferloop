@@ -8,20 +8,21 @@ use std::env::temp_dir;
 use std::error::Error;
 use std::fs::remove_dir_all;
 use std::fs::{create_dir_all, read, write};
+use std::io::Result as IoResult;
 use std::path::{Path, PathBuf};
 use std::process::id;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-fn temp() -> PathBuf {
+fn temp() -> IoResult<PathBuf> {
     let path = temp_dir().join(format!(
         "infer-providers-source-{}-{}",
         id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    create_dir_all(&path).unwrap();
-    path
+    create_dir_all(&path)?;
+    Ok(path)
 }
 
 fn fixture() -> PathBuf {
@@ -35,7 +36,7 @@ const UNCLAIMED: &str = r#"{"architectures": ["Qwen3OmniMoeTalkerForConditionalG
 
 #[test]
 fn a_package_without_configuration_has_no_text_assets() {
-    let root = temp();
+    let root = temp().unwrap();
     let source = PackageSource::open_with(default_registry(), &root).unwrap();
     assert!(matches!(
         text_assets_from_source(default_registry(), &source, 64),
@@ -54,7 +55,7 @@ fn probe_detects_the_provider_and_text_assets() {
 
 #[test]
 fn probe_rejects_missing_config_and_unregistered_architectures() {
-    let root = temp();
+    let root = temp().unwrap();
     assert!(matches!(
         PackageProbe::open_with(default_registry(), &root, ModelId::ONE),
         Err(error) if error.code == ErrorCode::InvalidInput
@@ -73,7 +74,7 @@ fn probe_rejects_missing_config_and_unregistered_architectures() {
 
 #[test]
 fn an_empty_text_budget_is_rejected_before_any_asset_read() {
-    let root = temp();
+    let root = temp().unwrap();
     assert!(matches!(
         open_text_assets(&root, 0),
         Err(error) if error.code == ErrorCode::InvalidInput
@@ -83,7 +84,7 @@ fn an_empty_text_budget_is_rejected_before_any_asset_read() {
 
 #[test]
 fn text_assets_share_the_generation_defaults_of_their_source() {
-    let root = temp();
+    let root = temp().unwrap();
     write(
         root.join("tokenizer.json"),
         read(fixture().join("tokenizer.json")).unwrap(),
@@ -117,7 +118,7 @@ fn text_assets_share_the_generation_defaults_of_their_source() {
 #[test]
 fn a_component_directory_package_reads_the_claimed_component_and_root_assets()
 -> Result<(), Box<dyn Error>> {
-    let root = temp();
+    let root = temp().unwrap();
     for (dir, config) in [("thinker", CLAIMED), ("talker", UNCLAIMED)] {
         create_dir_all(root.join(dir))?;
         write(root.join(dir).join("config.json"), config)?;
@@ -146,7 +147,7 @@ fn a_component_directory_package_reads_the_claimed_component_and_root_assets()
 #[test]
 fn a_package_with_two_claimed_components_names_them_instead_of_guessing()
 -> Result<(), Box<dyn Error>> {
-    let root = temp();
+    let root = temp().unwrap();
     for dir in ["a", "b"] {
         create_dir_all(root.join(dir))?;
         write(root.join(dir).join("config.json"), CLAIMED)?;
