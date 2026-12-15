@@ -106,7 +106,7 @@ fn each_encoding_carries_its_own_token_input_flag() {
 }
 
 #[test]
-fn default_kv_cache_resolves_declaration_then_checkpoint_dtype() -> Result<()> {
+fn checkpoint_dtype_reads_the_top_level_then_text_backbone_dtype() {
     assert_eq!(
         checkpoint_dtype(&serde_json::json!({"dtype": "float16"})),
         Some(TensorDtype::F16)
@@ -128,6 +128,4 @@ fn default_kv_cache_resolves_declaration_then_checkpoint_dtype() -> Result<()> {
         checkpoint_dtype(&serde_json::json!({"text_config": {"dtype": "bfloat16"}})),
         Some(TensorDtype::BF16)
     );
-
-    Ok(())
 }
