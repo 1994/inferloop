@@ -288,7 +288,7 @@ pub struct QuantizedPackage {
     pub graph: DataflowGraph,
     pub weights: BTreeMap<String, DeviceWeight>,
     pub mtp: BTreeMap<String, DeviceWeight>,
-    /// Attached `DFlash2` draft, bound against this target by [`Self::attach_dflash2`].
+    /// Attached `DFlash2` draft, bound against this target by [`Self::attach_draft`].
     pub dflash2: Option<DFlash2Package>,
     /// Host-resident per-layer n-gram embedding table (Engram / PLE), kept memory-mapped on the host.
     pub ple_table: Option<PleHostTable>,
