@@ -44,11 +44,11 @@ fn scratch_charge_scales_with_geometry_and_rejects_overflow() -> Result<()> {
     assert_eq!(two - one, one - fixed);
     assert_eq!(
         workspace_bytes(131_072, 128)?,
-        131_072 * 4 * 256 * 4 + 128 * 24 * 256 * 4 + 8
+        131_072 * 4 * 256 * 4 + 128 * 24 * 256 * 4 + 32
     );
     assert_eq!(
         workspace_bytes_for(1024, 64, 16 * 128, 2 * 128)?,
-        1024 * 2 * 128 * 4 + 64 * 16 * 128 * 4 + 8
+        1024 * 2 * 128 * 4 + 64 * 16 * 128 * 4 + 32
     );
     assert!(workspace_bytes(usize::MAX, 256).is_err());
     assert!(workspace_bytes(32768, usize::MAX).is_err());

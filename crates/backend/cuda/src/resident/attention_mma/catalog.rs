@@ -18,6 +18,7 @@ pub const HEAD_DIM_128: usize = 128;
 pub const HEAD_DIM_256: usize = 256;
 pub const LANE_MULTIPLE: usize = 64;
 pub const OPERANDS: usize = 5;
+pub const USED_WORDS: usize = 8;
 pub const METADATA_FIELDS: usize = 3;
 /// Exact `PrefillTraits::SharedStorage` sizes verified in `flashinfer_prefill.cu`.
 pub const SMEM_D64_BYTES: u32 = 16_384;
@@ -109,7 +110,7 @@ pub fn workspace_bytes_for(
         .checked_mul(kv_width)
         .and_then(|n| n.checked_add(lanes.checked_mul(q_width)?))
         .and_then(|n| n.checked_mul(pair_bytes))
-        .and_then(|n| n.checked_add(2 * size_of::<i32>()))
+        .and_then(|n| n.checked_add(USED_WORDS * size_of::<i32>()))
         .ok_or_else(|| Error::invalid("MMA attention workspace size overflow"))
 }
 
