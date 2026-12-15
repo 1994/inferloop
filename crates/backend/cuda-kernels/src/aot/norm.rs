@@ -16,8 +16,14 @@ const FP8_BLOCK_DIM: usize = 128;
 const FUSION_ROWS_PER_LANE: usize = 2;
 /// Reduction CTA width for single-warp small normalizations.
 const WARP_THREADS: u32 = 32;
-/// Dimensions up to this threshold use one warp with zero `__syncthreads()`.
-const SMALL_NORM_DIM: usize = 128;
+/// Dimensions up to this threshold use one warp per row with zero `__syncthreads()`.
+const SMALL_NORM_DIM: usize = 256;
+/// Number of warps packed into one CTA when dispatching many small rows.
+const WARPS_PER_PACKED_BLOCK: usize = 4;
+/// Minimum row count before packing multiple warps per CTA.
+const PACKED_WARP_MIN_ROWS: usize = 128;
+/// CTA width when packing `WARPS_PER_PACKED_BLOCK` warps per block.
+const PACKED_WARP_THREADS: u32 = 128;
 /// Reduction CTA width matching `core_ops.cu` (`BLOCK_THREADS`).
 const NORM_THREADS: u32 = 256;
 
@@ -26,6 +32,22 @@ const fn norm_threads(dimension: usize) -> u32 {
         WARP_THREADS
     } else {
         NORM_THREADS
+    }
+}
+
+fn norm_grid_and_threads(rows: usize, dimension: usize) -> Result<(&'static str, u32, u32)> {
+    if dimension <= SMALL_NORM_DIM {
+        if rows >= PACKED_WARP_MIN_ROWS {
+            Ok((
+                "core_rms_norm_warp",
+                u32_of(rows.div_ceil(WARPS_PER_PACKED_BLOCK))?,
+                PACKED_WARP_THREADS,
+            ))
+        } else {
+            Ok(("core_rms_norm_warp", u32_of(rows)?, WARP_THREADS))
+        }
+    } else {
+        Ok(("core_rms_norm", u32_of(rows)?, NORM_THREADS))
     }
 }
 
@@ -63,12 +85,13 @@ impl Norm for FatbinNorm {
         }
 
         let entries = core_entries(self.ordinal)?;
-        let function = entries.function("core_rms_norm")?;
+        let (kernel_name, grid_x, threads) = norm_grid_and_threads(rows, dimension)?;
+        let function = entries.function(kernel_name)?;
         record_3d(
             recording,
             function,
-            (u32_of(rows)?, 1, 1),
-            norm_threads(dimension),
+            (grid_x, 1, 1),
+            threads,
             false,
             vec![
                 Argument::buffer(buffers.out),

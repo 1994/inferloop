@@ -35,6 +35,7 @@ pub(crate) mod kernels;
 pub(crate) mod linear_batch;
 mod metadata;
 pub(crate) mod narrow_kv;
+pub(crate) mod norm_rope;
 pub(crate) mod nvfp4_gemm;
 pub(crate) mod prefill_burst;
 pub(crate) mod prefill_gemm;

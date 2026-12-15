@@ -2,14 +2,15 @@ use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16, f4e2m1fnx2, f8e4m3fn};
 use crate::contract::kernels::{
     FusionNormBuffers, GreedyPartials, Norm, NormBuffers, NormFp4Buffers, NormFp8BlockBuffers,
-    NormMaximumBuffers, ProductBuffers, RopeBuffers, WeightRef,
+    NormMaximumBuffers, NormRopeBuffers, ProductBuffers, RopeBuffers, WeightRef,
 };
 use crate::contract::plan::{
-    DownPlan, FusionNormPlan, FusionShape, GreedyPlan, NormLayout, NormPlan, QuantNormPlan,
-    RopeMode, RopePlan, RowNormPlan,
+    DownPlan, FusionNormPlan, FusionShape, GreedyPlan, NORM_ROPE_MAX_HEAD_DIM, NormLayout,
+    NormPlan, NormRopePlan, QuantNormPlan, RopeMode, RopePlan, RowNormPlan,
 };
 use crate::contract::recording::Recording;
 use infer_core::Result;
+use std::iter;
 
 const EPSILON: f32 = 1e-5;
 const PARITY_TOL: f32 = 1e-4;
@@ -21,6 +22,10 @@ fn idx_f32(index: usize) -> f32 {
 
 fn small_i32_f32(value: i32) -> f32 {
     f32::from(i16::try_from(value).expect("small test int"))
+}
+
+fn small_i32(value: usize) -> i32 {
+    i32::try_from(value).expect("small test int")
 }
 
 fn run_graph(device: &Device, record: impl FnOnce(&Recording<'_>) -> Result<()>) -> Result<()> {
@@ -849,4 +854,170 @@ fn fatbin_mlp_sequence_bf16_fp8_nvfp4() {
     verify_quant_mlp_down(
         &device, &down_plan, &prod_ref, &d_prod, OUT_ROWS, COLS, FP4_GROUP,
     );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_rms_norm_warp_matches_scalar_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    for (rows, dim) in [(8usize, 64usize), (8, 128), (512, 128), (512, 256)] {
+        let x: Vec<f32> = (0..rows * dim)
+            .map(|i| (idx_f32(i % 37) - 18.0) * 0.05)
+            .collect();
+        let w: Vec<f32> = (0..dim)
+            .map(|i| idx_f32(i % 13).mul_add(0.03, 0.5))
+            .collect();
+        let gate: Vec<f32> = (0..rows * dim)
+            .map(|i| (idx_f32(i % 29) - 14.0) * 0.07)
+            .collect();
+        verify_gated_and_fusion_norm(&device, &x, &w, &gate, rows, dim);
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_rope_warp_matches_scalar_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let rope = &kernels(0).rope;
+    for (heads, head_dim, half, lanes) in [(4usize, 128usize, 64usize, 128usize), (4, 256, 32, 128)]
+    {
+        let rows = lanes * heads;
+        let x: Vec<f32> = (0..rows * head_dim)
+            .map(|i| (idx_f32(i % 41) - 20.0) * 0.04)
+            .collect();
+        let freqs: Vec<f32> = (0..half).map(|p| 0.02 * idx_f32(p + 1)).collect();
+        let meta = [17i32];
+
+        let d_x = device.upload(x.clone()).expect("x");
+        let d_freqs = device.upload(freqs.clone()).expect("freqs");
+        let d_meta = device.upload(meta.to_vec()).expect("meta");
+        let d_out = device.zeros::<f32>(rows * head_dim).expect("out");
+
+        run_graph(&device, |rec| {
+            rope.rope(
+                rec,
+                &RopePlan {
+                    mode: RopeMode::Prompt,
+                    rows,
+                    heads,
+                    head_dim,
+                    half,
+                },
+                RopeBuffers {
+                    out: d_out.buffer(),
+                    x: d_x.buffer(),
+                    frequencies: d_freqs.buffer(),
+                    axes: None,
+                    metadata: d_meta.buffer(),
+                },
+            )
+        })
+        .expect("run rope_warp");
+
+        let positions: Vec<f32> = (0..rows)
+            .flat_map(|r| iter::repeat_n(small_i32_f32(meta[0] + small_i32(r / heads)), half))
+            .collect();
+        let want = rope_reference(&x, &freqs, &positions, rows, head_dim, half);
+        let got = device.read(&d_out).expect("read out");
+        assert_close(&got, &want, PARITY_TOL, "rope_warp_prompt");
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_norm_rope_matches_scalar_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let rope = &kernels(0).rope;
+    for (heads, head_dim, half, lanes, use_axes) in [
+        (4usize, 64usize, 32usize, 8usize, false),
+        (4, 128, 64, 128, false),
+        (4, NORM_ROPE_MAX_HEAD_DIM, 32, 128, false),
+        (4, 32, 8, 2, false),
+        (4, 128, 64, 64, true),
+    ] {
+        let rows = lanes * heads;
+        let x: Vec<f32> = (0..rows * head_dim)
+            .map(|i| (idx_f32(i % 43) - 21.0) * 0.05)
+            .collect();
+        let weight: Vec<f32> = (0..head_dim)
+            .map(|i| idx_f32(i % 11).mul_add(0.04, 0.7))
+            .collect();
+        let freqs: Vec<f32> = (0..half).map(|p| 0.015 * idx_f32(p + 1)).collect();
+        let axes: Vec<i32> = (0..half).map(|p| small_i32(p % 3)).collect();
+        let metadata: Vec<i32> = if use_axes {
+            (0..lanes)
+                .flat_map(|l| {
+                    let li = small_i32(l);
+                    [li + 3, li * 2 + 5, li + 9]
+                })
+                .collect()
+        } else {
+            vec![13]
+        };
+
+        let d_x = device.upload(x.clone()).expect("x");
+        let d_w = device.upload(weight.clone()).expect("weight");
+        let d_freqs = device.upload(freqs.clone()).expect("freqs");
+        let d_axes = device.upload(axes.clone()).expect("axes");
+        let d_meta = device.upload(metadata.clone()).expect("meta");
+        let d_out = device.zeros::<f32>(rows * head_dim).expect("out");
+
+        let mode = if use_axes {
+            RopeMode::PromptAxes
+        } else {
+            RopeMode::Prompt
+        };
+        run_graph(&device, |rec| {
+            rope.norm_rope(
+                rec,
+                &NormRopePlan {
+                    rope: RopePlan {
+                        mode,
+                        rows,
+                        heads,
+                        head_dim,
+                        half,
+                    },
+                    epsilon: EPSILON,
+                    offset: ONE,
+                },
+                NormRopeBuffers {
+                    out: d_out.buffer(),
+                    x: d_x.buffer(),
+                    weight: d_w.buffer(),
+                    frequencies: d_freqs.buffer(),
+                    axes: use_axes.then(|| d_axes.buffer()),
+                    metadata: d_meta.buffer(),
+                },
+            )
+        })
+        .expect("run norm_rope");
+
+        let mut normed = Vec::with_capacity(rows * head_dim);
+        for row in 0..rows {
+            normed.extend(rms_norm_ref(
+                &x[row * head_dim..(row + 1) * head_dim],
+                &weight,
+                EPSILON,
+                ONE,
+            ));
+        }
+        let positions: Vec<f32> = (0..rows)
+            .flat_map(|r| {
+                let lane = r / heads;
+                let meta = &metadata;
+                let ax = &axes;
+                (0..half).map(move |p| {
+                    if use_axes {
+                        small_i32_f32(meta[lane * 3 + usize::try_from(ax[p]).expect("axis")])
+                    } else {
+                        small_i32_f32(meta[0] + small_i32(lane))
+                    }
+                })
+            })
+            .collect();
+        let want = rope_reference(&normed, &freqs, &positions, rows, head_dim, half);
+        let got = device.read(&d_out).expect("read norm_rope");
+        assert_close(&got, &want, PARITY_TOL, "norm_rope");
+    }
 }

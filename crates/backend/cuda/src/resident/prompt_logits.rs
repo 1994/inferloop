@@ -7,7 +7,9 @@ use super::buffers::{RowMajor, buffer};
 use super::nvfp4_gemm;
 use super::projection_lowering::{Format, Lowering, Mode, lower};
 use super::{ActivationArena, ProgramWeights, capture::error};
+use crate::constants::{DEFAULT_TILE_COLUMNS, DEFAULT_TILE_ROWS};
 use crate::kernel_source::runtime::Allocation;
+use crate::strategy::LinearTiling;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{LastRowsKind, LastRowsPlan, Recording};
 use infer_ir::TensorNode;
@@ -16,7 +18,7 @@ use infer_ir::TensorNode;
 const ROW_TILE: usize = 256;
 
 /// Whether a prompt graph of these weights can keep a one-row logits slot: the vocabulary
-/// projection must take the quantized single-row GEMM, and its input row must tile evenly.
+/// projection must lower in [`Mode::Logits`], and its input row must tile evenly.
 pub fn supported(graph: &infer_ir::DataflowGraph, weights: &ProgramWeights) -> bool {
     let Some(logits) = graph.logits else {
         return false;
@@ -26,14 +28,31 @@ pub fn supported(graph: &infer_ir::DataflowGraph, weights: &ProgramWeights) -> b
         .iter()
         .find(|node| node.outputs.first() == Some(&logits))
         .is_some_and(|node| {
+            let Some(weight) = node
+                .inputs
+                .get(1)
+                .and_then(|id| weights.projections.get(id))
+            else {
+                return false;
+            };
+            let Some(hidden) = graph
+                .tensors
+                .iter()
+                .find(|tensor| tensor.id == node.inputs[0])
+                .and_then(|tensor| tensor.elements().ok())
+            else {
+                return false;
+            };
+            let outputs = weight.shape()[0];
             node.op == infer_ir::TensorOp::Linear
-                && weights.activation_quantization(node.inputs[1]).is_some()
-                && graph
-                    .tensors
-                    .iter()
-                    .find(|tensor| tensor.id == node.inputs[0])
-                    .and_then(|tensor| tensor.elements().ok())
-                    .is_some_and(|hidden| hidden.is_multiple_of(ROW_TILE))
+                && hidden.is_multiple_of(ROW_TILE)
+                && lower(
+                    Format::of(weight),
+                    weights.activation_quantization(node.inputs[1]),
+                    Mode::Logits,
+                    [1, outputs, hidden],
+                )
+                .is_ok_and(|lowering| matches!(lowering, Lowering::Quantized(_) | Lowering::Matvec))
         })
 }
 
@@ -61,13 +80,11 @@ pub(super) fn record(
     nvfp4: &mut nvfp4_gemm::Workspace,
     (row, metadata): (&Allocation<f32>, &Allocation<i32>),
 ) -> Result<()> {
-    let quantization = weights
-        .activation_quantization(node.inputs[1])
-        .ok_or_else(|| error("prompt logits quantization"))?;
     let weight = weights
         .projections
         .get(&node.inputs[1])
         .ok_or_else(|| error("prompt logits projection"))?;
+    let activation = weights.activation_quantization(node.inputs[1]);
     let width = arena.lanes();
     let hidden = row.len();
     {
@@ -91,18 +108,22 @@ pub(super) fn record(
     let slot = arena.slot(node.outputs[0]).map_err(error)?;
     let output = arena.buffer(slot).map_err(error)?;
     let shape = [1, output.len(), hidden];
-    let Lowering::Quantized(quantized) =
-        lower(Format::of(weight), Some(quantization), Mode::Logits, shape)?
-    else {
-        return Err(error("prompt logits quantized projection"));
-    };
-    nvfp4_gemm::record_certified(
-        (&weights.kernels, scope),
-        nvfp4,
-        weight,
-        quantized,
-        row.operand(),
-        RowMajor::new(output, 1, output.len())?,
-        hidden,
-    )
+    match lower(Format::of(weight), activation, Mode::Logits, shape)? {
+        Lowering::Quantized(quantized) => nvfp4_gemm::record_certified(
+            (&weights.kernels, scope),
+            nvfp4,
+            weight,
+            quantized,
+            row.operand(),
+            RowMajor::new(output, 1, output.len())?,
+            hidden,
+        ),
+        Lowering::Matvec => {
+            let tile = weights.tiling.get(&node.inputs[1]).copied().unwrap_or(
+                LinearTiling::new(DEFAULT_TILE_ROWS, DEFAULT_TILE_COLUMNS).map_err(error)?,
+            );
+            weight.record(&weights.kernels, scope, output, row.operand(), hidden, tile)
+        }
+        _ => Err(error("unsupported prompt logits lowering")),
+    }
 }

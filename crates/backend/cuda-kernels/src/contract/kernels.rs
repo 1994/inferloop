@@ -13,10 +13,10 @@ use crate::contract::grouped_int::{
 };
 use crate::contract::plan::{
     BinaryOp, DeltaKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, ExpertPlan,
-    FUSED_THREE_OUTPUTS, Fp4QuantPlan, Fp4ScalePlan, Fp8QuantPlan, FusionNormPlan, GemmPlan,
-    GreedyPlan, LastRowsPlan, LinearRowsPlan, MediaFeatureRowsPlan, NormPlan, PoolGemvPlan,
-    PromptPlan, QuantNormPlan, RopePlan, RoutePlan, RowNormPlan, RowsPlan, SplitGemmPlan,
-    SplitPlan, THREE_ROWS, UnaryOp,
+    FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS, Fp4QuantPlan, Fp4ScalePlan, Fp8QuantPlan,
+    FusionNormPlan, GemmPlan, GreedyPlan, LastRowsPlan, LinearRowsPlan, MediaFeatureRowsPlan,
+    NormPlan, NormRopePlan, PoolGemvPlan, PromptPlan, QuantNormPlan, RopePlan, RoutePlan,
+    RowNormPlan, RowsPlan, SplitGemmPlan, SplitPlan, THREE_ROWS, UnaryOp,
 };
 use crate::contract::plan::{
     ConvKernel, DeltaStepPlan, PoolConvPlan, PoolDeltaPlan, RecurrentShape,
@@ -506,6 +506,24 @@ pub trait Projection: Send + Sync {
         self.gemm_fp8_mma(recording, plan, out, codes, weight, block)
     }
 
+    /// Two aligned block-128 FP8 MMA projections sharing `(codes, scales)` in one launch.
+    ///
+    /// # Errors
+    /// Fails when any buffer disagrees with the plan, a weight is not `Fp8Block128`, or the
+    /// backend does not implement fused-2 FP8 MMA dispatch.
+    fn gemm_fp8_mma_fused2(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        outputs: [Buffer<'_, f32>; FUSED_TWO_OUTPUTS],
+        codes: (Buffer<'_, Fp8>, Buffer<'_, f32>),
+        weights: [WeightRef<'_>; FUSED_TWO_OUTPUTS],
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        let _ = (recording, plan, outputs, codes, weights, active_rows);
+        Err(unsupported("Projection::gemm_fp8_mma_fused2"))
+    }
+
     /// Three aligned block-128 FP8 MMA projections sharing `(codes, scales)` in one launch.
     ///
     /// # Errors
@@ -680,6 +698,23 @@ pub struct RopeBuffers<'a> {
     pub metadata: Buffer<'a, i32>,
 }
 
+/// Operands of one fused RMS normalization + rotary launch.
+#[derive(Clone, Copy, Debug)]
+pub struct NormRopeBuffers<'a> {
+    /// `[rows, head_dim]`.
+    pub out: Buffer<'a, f32>,
+    /// `[rows, head_dim]`.
+    pub x: Buffer<'a, f32>,
+    /// `[head_dim]`.
+    pub weight: Buffer<'a, f32>,
+    /// `[half]`.
+    pub frequencies: Buffer<'a, f32>,
+    /// `[half]`; present exactly when the plan's mode reads per-axis positions.
+    pub axes: Option<Buffer<'a, i32>>,
+    /// Position fields, one row per lane.
+    pub metadata: Buffer<'a, i32>,
+}
+
 /// Rotary position kernels.
 pub trait Rope: Send + Sync {
     /// Record one rotary launch; no work completes before the graph runs.
@@ -694,6 +729,21 @@ pub trait Rope: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, buffers);
         Err(unsupported("Rope::rope"))
+    }
+
+    /// Record one fused per-head RMS normalization + rotary launch; no work completes before the
+    /// graph runs.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, the recording form does not belong to this
+    /// implementation, or the launch is rejected.
+    fn norm_rope(
+        &self,
+        recording: &Recording<'_>,
+        plan: &NormRopePlan,
+        buffers: NormRopeBuffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Rope::norm_rope"))
     }
 }
 

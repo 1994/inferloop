@@ -20,8 +20,8 @@ use crate::tuning::pool_dense::Choice as PromptChoice;
 use crate::{device::DeviceProfile, mlp::ProjectionWeight};
 pub(super) use dense::DensePlan;
 use infer_cuda_kernels::contract::{
-    Bf16, Buffer, DenseKernel, DenseRowsPlan, FUSED_THREE_OUTPUTS, Kernels, PromptPlan, Recording,
-    RowsKernel, RowsPlan, SplitGemmPlan,
+    Bf16, Buffer, DenseKernel, DenseRowsPlan, FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS, Kernels,
+    PromptPlan, Recording, RowsKernel, RowsPlan, SplitGemmPlan,
 };
 use infer_ir::TensorNode;
 pub(super) use norm::record as record_fused_norm;
@@ -37,8 +37,12 @@ const MMA_FP8_FUSED3_MIN_ROWS: usize = 128;
 const MMA_FP8_FUSED3_TILE_ROWS: usize = 64;
 const MMA_FP8_FUSED3_SATURATION_CTAS: usize = 128;
 const MMA_FP8_FUSED3_MAX_WEIGHT_BYTES: usize = 48 * 1024 * 1024;
-/// Three consecutive projections of one input fused into one block-128 FP8 MMA kernel.
-type MultiLinear = [usize; FUSED_THREE_OUTPUTS];
+/// Two or three consecutive projections of one input fused into one block-128 FP8 MMA kernel.
+#[derive(Clone, Copy)]
+enum MultiLinear {
+    Two([usize; FUSED_TWO_OUTPUTS]),
+    Three([usize; FUSED_THREE_OUTPUTS]),
+}
 
 const NARROW_DENSE_TILE: [usize; 2] = [PREFILL_LANES, 16];
 
@@ -206,8 +210,8 @@ impl MlpPlan {
         self.absorbed.contains(&index)
     }
 
-    /// Record a three-way block-128 FP8 sibling projection (`Q+K+V`) starting at `index`.
-    /// When recorded, returns `Some(index + 2)` so callers skip the two trailing nodes.
+    /// Record a two- (`Gate+Up`) or three-way (`Q+K+V`) block-128 FP8 sibling projection starting at `index`.
+    /// When recorded, returns `Some(last_index)` so callers skip the fused trailing nodes.
     pub(super) fn record_multi_linear(
         &self,
         scope: &Recording<'_>,
@@ -217,44 +221,43 @@ impl MlpPlan {
         nvfp4: &mut nvfp4_gemm::Workspace,
         active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<Option<usize>> {
-        let Some(&[i0, i1, i2]) = self.multi_linear.get(&index) else {
-            return Ok(None);
-        };
-        let [n0, n1, n2] = [&nodes[i0], &nodes[i1], &nodes[i2]];
-        let width = arena.lanes();
-        let input = arena.activation(n0.inputs[0]).map_err(error)?;
-        let columns = input.len() / width;
-        let mut out_rows = Vec::with_capacity(FUSED_THREE_OUTPUTS);
-        let mut proj_weights = Vec::with_capacity(FUSED_THREE_OUTPUTS);
-        let mut out_slots = [0usize; FUSED_THREE_OUTPUTS];
-        let input_slot = arena.slot(n0.inputs[0]).map_err(error)?;
-        for (slot_idx, node) in [n0, n1, n2].into_iter().enumerate() {
-            let weight = weights
-                .projections
-                .get(&node.inputs[1])
-                .ok_or_else(|| error("fused3 projection weight"))?;
-            let out_slot = arena.slot(node.outputs[0]).map_err(error)?;
-            if out_slot == input_slot || out_slots[..slot_idx].contains(&out_slot) {
-                return Ok(None);
-            }
-            out_slots[slot_idx] = out_slot;
-            let buf = arena.activation(node.outputs[0]).map_err(error)?;
-            let row = RowMajor::new(buf, width, buf.len() / width)?;
-            if !nvfp4.fp8_block_fused3_ready(weight, row, columns) {
-                return Ok(None);
-            }
-            out_rows.push(row);
-            proj_weights.push(weight);
+        match self.multi_linear.get(&index).copied() {
+            Some(MultiLinear::Two(indices)) => record_multi_linear_k(
+                scope,
+                (indices, nodes),
+                arena,
+                weights,
+                nvfp4,
+                |nv, w, input, out, columns| {
+                    nv.record_fp8_block_fused2(
+                        (&weights.kernels, scope),
+                        w,
+                        input,
+                        out,
+                        columns,
+                        active_rows,
+                    )
+                },
+            ),
+            Some(MultiLinear::Three(indices)) => record_multi_linear_k(
+                scope,
+                (indices, nodes),
+                arena,
+                weights,
+                nvfp4,
+                |nv, w, input, out, columns| {
+                    nv.record_fp8_block_fused3(
+                        (&weights.kernels, scope),
+                        w,
+                        input,
+                        out,
+                        columns,
+                        active_rows,
+                    )
+                },
+            ),
+            None => Ok(None),
         }
-        nvfp4.record_fp8_block_fused3(
-            (&weights.kernels, scope),
-            [proj_weights[0], proj_weights[1], proj_weights[2]],
-            input,
-            [out_rows[0], out_rows[1], out_rows[2]],
-            columns,
-            active_rows,
-        )?;
-        Ok(Some(i2))
     }
 
     /// Record node `index` when the plan owns it. False leaves it to the ordinary dispatch.
@@ -307,16 +310,68 @@ fn dataflow(graph: &infer_ir::DataflowGraph) -> Dataflow {
     (producer, readers)
 }
 
-fn fused3_geometry_eligible(
+fn record_multi_linear_k<'a, const K: usize>(
+    scope: &Recording<'_>,
+    (indices, nodes): ([usize; K], &[TensorNode]),
+    arena: &super::ActivationArena,
+    weights: &'a ProgramWeights,
+    nvfp4: &mut nvfp4_gemm::Workspace,
+    launch: impl FnOnce(
+        &mut nvfp4_gemm::Workspace,
+        [&'a ProjectionWeight; K],
+        Buffer<'_, f32>,
+        [RowMajor<'_, f32>; K],
+        usize,
+    ) -> Result<()>,
+) -> Result<Option<usize>> {
+    let _ = scope;
+    let first = &nodes[indices[0]];
+    let width = arena.lanes();
+    let input = arena.activation(first.inputs[0]).map_err(error)?;
+    let columns = input.len() / width;
+    let mut out_rows = Vec::with_capacity(K);
+    let mut proj_weights = Vec::with_capacity(K);
+    let mut out_slots = [0usize; K];
+    let input_slot = arena.slot(first.inputs[0]).map_err(error)?;
+    for (slot_idx, node_idx) in indices.into_iter().enumerate() {
+        let node = &nodes[node_idx];
+        let weight = weights
+            .projections
+            .get(&node.inputs[1])
+            .ok_or_else(|| error("fused projection weight"))?;
+        let out_slot = arena.slot(node.outputs[0]).map_err(error)?;
+        if out_slot == input_slot || out_slots[..slot_idx].contains(&out_slot) {
+            return Ok(None);
+        }
+        out_slots[slot_idx] = out_slot;
+        let buf = arena.activation(node.outputs[0]).map_err(error)?;
+        let row = RowMajor::new(buf, width, buf.len() / width)?;
+        if !nvfp4.fp8_block_fused_ready(weight, row, columns) {
+            return Ok(None);
+        }
+        out_rows.push(row);
+        proj_weights.push(weight);
+    }
+    let w_arr: [&'a ProjectionWeight; K] = proj_weights
+        .try_into()
+        .map_err(|_| error("fused weight count mismatch"))?;
+    let out_arr: [RowMajor<'_, f32>; K] = out_rows
+        .try_into()
+        .map_err(|_| error("fused output count mismatch"))?;
+    launch(nvfp4, w_arr, input, out_arr, columns)?;
+    Ok(Some(indices[K - 1]))
+}
+
+fn fused_k_geometry_eligible<const K: usize>(
     rows: usize,
-    outputs: [usize; FUSED_THREE_OUTPUTS],
-    columns: [usize; FUSED_THREE_OUTPUTS],
+    outputs: [usize; K],
+    columns: [usize; K],
 ) -> bool {
     if rows < MMA_FP8_FUSED3_MIN_ROWS || !rows.is_multiple_of(MMA_FP8_FUSED3_TILE_ROWS) {
         return false;
     }
-    let [k0, k1, k2] = columns;
-    if k0 == 0 || k0 != k1 || k1 != k2 || !k0.is_multiple_of(FP8_BLOCK_COLUMNS) {
+    let k0 = columns[0];
+    if k0 == 0 || columns.iter().any(|&k| k != k0) || !k0.is_multiple_of(FP8_BLOCK_COLUMNS) {
         return false;
     }
     if outputs
@@ -336,6 +391,22 @@ fn fused3_geometry_eligible(
     };
     let ctas = (n_sum / FP8_BLOCK_COLUMNS).saturating_mul(rows / MMA_FP8_FUSED3_TILE_ROWS);
     weight_bytes <= MMA_FP8_FUSED3_MAX_WEIGHT_BYTES && ctas >= MMA_FP8_FUSED3_SATURATION_CTAS
+}
+
+fn fused2_geometry_eligible(
+    rows: usize,
+    outputs: [usize; FUSED_TWO_OUTPUTS],
+    columns: [usize; FUSED_TWO_OUTPUTS],
+) -> bool {
+    fused_k_geometry_eligible(rows, outputs, columns)
+}
+
+fn fused3_geometry_eligible(
+    rows: usize,
+    outputs: [usize; FUSED_THREE_OUTPUTS],
+    columns: [usize; FUSED_THREE_OUTPUTS],
+) -> bool {
+    fused_k_geometry_eligible(rows, outputs, columns)
 }
 
 fn multi_linear_plan(
@@ -394,7 +465,7 @@ fn multi_linear_plan(
             Some((outputs, columns))
         };
     let mut idx = 0usize;
-    while idx + 2 < graph.nodes.len() {
+    while idx + 1 < graph.nodes.len() {
         let node0 = &graph.nodes[idx];
         let Some(input_id) =
             (node0.op == TensorOp::Linear && node0.inputs.len() == 2).then_some(node0.inputs[0])
@@ -402,17 +473,24 @@ fn multi_linear_plan(
             idx += 1;
             continue;
         };
-        let (Some((n0, k0)), Some((n1, k1)), Some((n2, k2))) = (
+        let (Some((n0, k0)), Some((n1, k1))) = (
             eligible_linear(idx, input_id),
             eligible_linear(idx + 1, input_id),
-            eligible_linear(idx + 2, input_id),
         ) else {
             idx += 1;
             continue;
         };
-        if fused3_geometry_eligible(rows, [n0, n1, n2], [k0, k1, k2]) {
-            plan.insert(idx, [idx, idx + 1, idx + 2]);
+        if idx + 2 < graph.nodes.len()
+            && let Some((n2, k2)) = eligible_linear(idx + 2, input_id)
+            && fused3_geometry_eligible(rows, [n0, n1, n2], [k0, k1, k2])
+        {
+            plan.insert(idx, MultiLinear::Three([idx, idx + 1, idx + 2]));
             idx += FUSED_THREE_OUTPUTS;
+            continue;
+        }
+        if fused2_geometry_eligible(rows, [n0, n1], [k0, k1]) {
+            plan.insert(idx, MultiLinear::Two([idx, idx + 1]));
+            idx += FUSED_TWO_OUTPUTS;
         } else {
             idx += 1;
         }

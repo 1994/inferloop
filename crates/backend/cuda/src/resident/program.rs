@@ -30,6 +30,7 @@ use super::moe;
 use super::narrow_kv;
 use super::nvfp4_gemm;
 use super::profile;
+use super::prompt_logits;
 use super::prompt_scratch;
 use super::reset;
 use super::token_readout;
@@ -1008,7 +1009,7 @@ impl DeviceProgram {
                 geometry,
                 delegated.is_enabled(),
             )?;
-            warm_delegated(&mut delegated, weights, geometry);
+            warm_delegated(&mut delegated, graph, weights, geometry);
             (nvfp4, delegated)
         } else {
             (
@@ -2235,18 +2236,47 @@ fn attention_only(graph: &DataflowGraph) -> bool {
     })
 }
 
+fn logits_only_weight(graph: &DataflowGraph, weights: &ProgramWeights) -> Option<TensorId> {
+    if !prompt_logits::supported(graph, weights) {
+        return None;
+    }
+    let logits = graph.logits?;
+    let weight_id = graph
+        .nodes
+        .iter()
+        .find(|node| node.op == TensorOp::Linear && node.outputs.first() == Some(&logits))
+        .and_then(|node| node.inputs.get(1).copied())?;
+    let linear_uses = graph
+        .nodes
+        .iter()
+        .filter(|node| node.op == TensorOp::Linear && node.inputs.get(1) == Some(&weight_id))
+        .count();
+    (linear_uses == 1).then_some(weight_id)
+}
+
 /// Exercise every delegated projection shape before a graph records it.
 ///
 /// cuBLAS chooses workspace and algorithm the first time it sees a configuration, and a capturing
 /// stream rejects that host-side work, so the warmup has to happen here.
-fn warm_delegated(delegated: &mut Support, weights: &ProgramWeights, geometry: ProgramGeometry) {
+fn warm_delegated(
+    delegated: &mut Support,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    geometry: ProgramGeometry,
+) {
     if !delegated.is_enabled() {
         return;
     }
     let has_experts = !weights.expert_banks.is_empty();
+    let skip_weight = logits_only_weight(graph, weights);
     // The fused draft projection is bound outside `projections` but prompt chunks record it too.
     let fusion = weights.fusion.as_ref().map(|fusion| &fusion.projection);
-    for weight in weights.projections.values().chain(fusion) {
+    let active_projections = weights
+        .projections
+        .iter()
+        .filter(|(id, _)| Some(**id) != skip_weight)
+        .map(|(_, weight)| weight);
+    for weight in active_projections.chain(fusion) {
         let Some(dense) = weight.dense() else {
             continue;
         };

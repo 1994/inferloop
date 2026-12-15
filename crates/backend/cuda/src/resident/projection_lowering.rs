@@ -49,7 +49,8 @@ pub(super) enum Mode {
     },
     /// Prompt tiles of the batched prefill.
     Prompt,
-    /// The single prompt-logits row, which only a quantized head reaches.
+    /// The single prompt-logits row: quantized weights take their quantized GEMM; dense and
+    /// grouped weights take [`Lowering::Matvec`].
     Logits,
     /// A `DFlash2` draft projection over F32 activations; `split` says whether the proposal owns
     /// a split-K partial buffer for this output width.
@@ -161,17 +162,19 @@ pub(super) fn lower(
         });
     }
     match mode {
-        Mode::Single => {
+        Mode::Single | Mode::Logits => {
             if activation.is_some() {
                 return quantized
                     .map(Lowering::Quantized)
                     .ok_or_else(|| error("activation quantization and weight encoding disagree"));
             }
+            if matches!(mode, Mode::Logits) && weight == Format::Fp8Block {
+                return Err(error(
+                    "prompt logits block FP8 requires activation quantization",
+                ));
+            }
             Ok(Lowering::Matvec)
         }
-        Mode::Logits => quantized
-            .map(Lowering::Quantized)
-            .ok_or_else(|| error("prompt logits quantized projection")),
         Mode::Prompt => Ok(match (quantized, weight) {
             (Some(quantized), _) => Lowering::Quantized(quantized),
             (None, Format::Fp8Block) => {

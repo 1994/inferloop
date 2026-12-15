@@ -46,6 +46,7 @@ mod moe;
 #[cfg(feature = "cuda-tile")]
 pub(super) mod norm_fp4_kernel;
 mod norm_lowering;
+mod norm_rope;
 #[cfg(feature = "cuda-tile")]
 pub mod pool_gemv_cell;
 mod pooled_verify_model;
