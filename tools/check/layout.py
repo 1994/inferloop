@@ -72,8 +72,9 @@ KERNEL_CATALOG_DECLARATIONS = (
 )
 KERNEL_CATALOG_TOKENS = (
     (re.compile(r"\bKernelFramework\b"), "branch on declared facts, not on a cell's framework"),
-    (re.compile(r"\bCellId::new\("), "name cells only in a catalog declaration"),
-    (re.compile(r"\bKernelCell::new\("), "declare cells only in a catalog"),
+    (re.compile(r"\bCellId::new\s*\("), "name cells only in a catalog declaration"),
+    (re.compile(r"\bKernelCell::new\s*\("), "declare cells only in a catalog"),
+    (re.compile(r"\bCellFamily::new\s*\("), "name cell families only in a catalog"),
 )
 
 # Model providers, recipes and input preparation: layers below the model layer must not reach them

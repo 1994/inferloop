@@ -181,6 +181,9 @@ pub struct CellGeometry {
     pub query_heads: DimSet,
     /// Attention KV heads.
     pub kv_heads: DimSet,
+    /// Query heads per KV head; a shape whose query heads are not a whole multiple of its KV
+    /// heads is never accepted.
+    pub query_group: DimSet,
     /// Attention head dimensions.
     pub head_dims: DimSet,
     /// Rows recorded per launch.
@@ -194,6 +197,7 @@ impl CellGeometry {
     pub const ANY: Self = Self {
         query_heads: DimSet::Any,
         kv_heads: DimSet::Any,
+        query_group: DimSet::Any,
         head_dims: DimSet::Any,
         lanes: DimSet::Any,
         page_tokens: DimSet::Any,
@@ -204,6 +208,7 @@ impl CellGeometry {
         [
             self.query_heads,
             self.kv_heads,
+            self.query_group,
             self.head_dims,
             self.lanes,
             self.page_tokens,

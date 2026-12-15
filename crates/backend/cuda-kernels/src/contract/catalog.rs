@@ -4,6 +4,7 @@
 //! compatibility summary and load-time resolution all evaluate these declarations; a new
 //! implementation (another library, a specialized artifact) is a new cell here, not a branch in
 //! the host.
+use super::attention::{STACKED_LANE_ROWS, VERIFY_LANES};
 use super::target::{CUDA_11_8, CUDA_12_0, CUDA_12_4, CUDA_12_8};
 use super::target::{FATBIN_SM75, FATBIN_SM80, NATIVE_FP4, NATIVE_FP8};
 use infer_core::Result;
@@ -85,6 +86,7 @@ const fn cuda(requirements: CudaCellRequirements) -> CellRequirements {
 
 const PREFILL: Phases = Phases::of(&[Phase::Prefill]);
 const DECODE: Phases = Phases::of(&[Phase::Decode]);
+const VERIFY: Phases = Phases::of(&[Phase::Verify]);
 const DRAFT: Phases = Phases::of(&[Phase::Draft]);
 const ENCODE: Phases = Phases::of(&[Phase::Encoder]);
 
@@ -121,6 +123,7 @@ const fn simt_geometry(lanes: &'static [usize]) -> CellGeometry {
     CellGeometry {
         query_heads: DimSet::OneOf(&[SIMT_QUERY_HEADS]),
         kv_heads: DimSet::OneOf(&[SIMT_KV_HEADS]),
+        query_group: DimSet::Any,
         head_dims: DimSet::OneOf(&[SIMT_HEAD_DIM]),
         lanes: DimSet::OneOf(lanes),
         page_tokens: PAGED,
@@ -322,6 +325,40 @@ pub const ATTENTION_PREFILL_CANONICAL: KernelCell = KernelCell::new(
 .reads_kv(PAGED_KV)
 .accepts(CANONICAL_GEOMETRY);
 
+/// Paged split-KV decode, one row per sequence or per lane of a lane batch.
+///
+/// Each KV split writes partials that a merge pass combines. It reads every paged KV encoding up
+/// to the canonical head width.
+pub const ATTENTION_DECODE_SPLIT_KV: KernelCell = KernelCell::new(
+    CellId::new("attention.decode.split_kv"),
+    ATTENTION,
+    KernelFramework::Aot,
+    "split-KV paged decode + merge",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(DECODE, CANONICAL_PROFILES)
+.reads_kv(PAGED_KV)
+.accepts(CANONICAL_GEOMETRY);
+
+/// Grouped verification of the fixed verify lane count.
+///
+/// Each lane writes its split partials into its own rows of one stacked scratch, so a lane's
+/// query group must fit those rows, and each lane merges its own splits.
+pub const ATTENTION_VERIFY_GROUPED: KernelCell = KernelCell::new(
+    CellId::new("attention.verify.grouped_split_kv"),
+    ATTENTION,
+    KernelFramework::Aot,
+    "grouped split-KV verify + per-lane merge",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(VERIFY, CANONICAL_PROFILES)
+.reads_kv(PAGED_KV)
+.accepts(CellGeometry {
+    lanes: DimSet::OneOf(&[VERIFY_LANES]),
+    query_group: DimSet::UpTo(STACKED_LANE_ROWS),
+    ..CANONICAL_GEOMETRY
+});
+
 pub const SPARSE_ATTENTION_FLASHINFER_QSA: KernelCell = KernelCell::new(
     CellId::new("sparse_attention.flashinfer_qsa"),
     SPARSE_ATTENTION,
@@ -398,6 +435,8 @@ pub static CELLS: &[&KernelCell] = &[
     &ATTENTION_PREFILL_SHARED,
     &ATTENTION_PREFILL_RUST_SIMT,
     &ATTENTION_PREFILL_CANONICAL,
+    &ATTENTION_DECODE_SPLIT_KV,
+    &ATTENTION_VERIFY_GROUPED,
     &SPARSE_ATTENTION_FLASHINFER_QSA,
     &SPARSE_ATTENTION_PAGED,
     &DRAFT_FUSION_BATCHED,

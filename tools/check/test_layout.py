@@ -177,6 +177,8 @@ class HostBoundaryTests(unittest.TestCase):
             ("if cell.framework == KernelFramework::FlashInfer {}", "not on a cell's framework"),
             ('let id = CellId::new("a");', "name cells only"),
             ("let c = KernelCell::new(id, f, w, l, r);", "declare cells only"),
+            ("let c = KernelCell::new (id, f, w, l, r);", "declare cells only"),
+            ('const F: CellFamily = CellFamily::new("f");', "families only"),
             ("use infer_ir::kernel_catalog::KernelFramework;", "not on a cell's framework"),
         ):
             (host / "bad.rs").write_text(code)
