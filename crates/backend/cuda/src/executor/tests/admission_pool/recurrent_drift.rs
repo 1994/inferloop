@@ -21,6 +21,7 @@ use infer_core::{ModelId, RequestId};
 use infer_ir::OutputReadout;
 use infer_ir::{ExecutionInput, ExecutionTask, TokenBuffer};
 use infer_model_providers::default_registry;
+use infer_spi::media::MediaLimits;
 use serde::{Deserialize, Serialize};
 use std::env::var;
 use std::fs;
@@ -72,7 +73,7 @@ fn fixture(recurrent_profile: RecurrentProfile) -> Result<CudaExecutor> {
             prefill_width: 0,
             autotune: false,
             recurrent_profile,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

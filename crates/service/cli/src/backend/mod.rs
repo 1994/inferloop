@@ -15,6 +15,7 @@ use infer_backend_cuda::device::CudaDevice;
 use infer_backend_cuda::executor::CudaBackend;
 #[cfg(any(test, native_backend))]
 use infer_core::{Error, Result};
+use infer_spi::media::MediaLimits;
 use std::path::PathBuf;
 use std::result::Result as ParseResult;
 use std::str::FromStr;
@@ -205,7 +206,7 @@ pub struct Selection {
     /// Sampling interval for recorded device timings (`None` = runtime default).
     pub device_timing_sample_every: Option<u32>,
     /// Per-prompt media item limits; a modality limited to zero loads no encoder for it.
-    pub media_limits: infer_model_input::MediaLimits,
+    pub media_limits: MediaLimits,
     /// A server captures before it listens; one-shot commands and tuning workers on demand.
     pub pool_capture: PoolCapture,
     /// Widest pool the tuning preparation measured; a server stays within it.

@@ -8,7 +8,7 @@
 |---|---|---|
 | `crates/foundation/core` | `infer-core` | ID、错误、生命周期、arena、credit、事件与有界容器 |
 | `crates/foundation/ir` | `infer-ir` | 请求、模型、执行、设备能力、计划与共享输出 |
-| `crates/foundation/spi` | `infer-spi` | 推理核心扩展接口：backend、state、调度、模型、workload、资源、观测与约束 |
+| `crates/foundation/spi` | `infer-spi` | 推理核心扩展接口：backend、state、调度、模型、workload、资源、观测与约束；`media` 模块是输入准备与后端共用的媒体几何：prompt 中的媒体数据、占位符对齐、mRoPE 坐标、编码器几何与每 prompt 媒体上限 |
 | `crates/foundation/sampling` | `infer-sampling` | 确定性 token 采样原语，由 workload、runtime 与各后端共用 |
 | `crates/foundation/speculation` | `infer-speculation` | 与设备无关的推测解码语义：提议门控与预算、序列采样时间线、验证接受判定、拒绝采样与草稿 pool 策略；各后端只实现草稿/验证执行与物理状态提交 |
 | `crates/backend/api` | `infer-gpu-api` | 设备描述、传输、批次槽协议与跨后端复用的 slot pool 准入/淘汰状态机 |
@@ -16,7 +16,7 @@
 | `crates/backend/cuda-kernels` | `infer-cuda-kernels` | CUDA kernel 契约与实现：`tile`（cuTile）、`aot`（预编译 SASS）按算子族镜像，编译期二选一；非默认成员 |
 | `crates/backend/metal` | `infer-backend-metal` | Metal 设备、加载、forward、提交、完成与物理状态 |
 | `crates/backend/cuda` | `infer-backend-cuda` | 原生 Rust/cuTile 算子、设备能力选择、融合与常驻图执行；非默认成员。分层与改动入口见 [CUDA 后端](../backends/cuda.md) |
-| `crates/model/input` | `infer-model-input` | 模型输入准备：tokenizer、chat 模板、tool 解析/约束、图像/视频预处理、mRoPE、prompt 组装与生成参数解析；不依赖 Safetensors/GGUF/MLX 或权重加载 |
+| `crates/model/input` | `infer-model-input` | 模型输入准备：tokenizer、chat 模板、tool 解析/约束、图像/视频/音频预处理、prompt 组装与生成参数解析，媒体对齐与 mRoPE 几何取自 `infer-spi::media`；不依赖 Safetensors/GGUF/MLX 或权重加载 |
 | `crates/model/format` | `infer-format` | 容器格式解码（GGUF、MLX 仿射量化）与宿主 F32 张量；只依赖 `infer-core` 与 `infer-ir` |
 | `crates/model/package` | `infer-models` | HF/GGUF/MLX 包、索引、Safetensors、readout 文件、内存预检与权重加载；`ModelFamily` 与 `ModelRegistry` 契约（按架构解析）及草稿包结构；不认识任何具体模型家族，后端读包只依赖它 |
 | `crates/model/providers` | `infer-model-providers` | 具体模型家族（Qwen、Gemma、Inkling）、`ModelSpec` Builder、内置注册表 `default_registry`、文本/生成/多模态资产读取与草稿挂接；组合根（CLI、测试）依赖它 |
@@ -47,7 +47,7 @@
 基础类型、IR、核心 SPI 与纯采样原语（`infer-sampling`）与推测语义（`infer-speculation`）位于依赖底层；`infer-gpu-api` 承载跨后端复用的批次槽与 pool 准入/淘汰协议；模型编译、state、scheduler 与 workload 各自实现职责；服务层协议与持久化契约独立于 `infer-service-spi`。runtime 组合这些模块并通过 SPI 驱动 backend；frontdoor、agent、cli 位于入口层。
 
 门禁（`tools/check/layout.py`）强制保证：
-- 依赖规则按生产依赖的传递闭包检查，而不只看直接依赖：`engine/*` 的闭包不含模型层（`infer-model-providers`、`infer-model-input`、`infer-model-recipes`）、包读取 `infer-models`、诊断工具、具体后端与服务层；`frontdoor` 的闭包不含 `infer-models`、`infer-model-providers`、`infer-model-recipes` 与具体后端；CUDA 与 Metal 后端的闭包不含模型层与后端禁用的 crate，读包只经 `infer-models`。门禁启用前已存在的越层登记在 `CLOSURE_EXCEPTIONS`，只减不增，拆掉一条路径的改动同时删除对应条目；
+- 依赖规则按生产依赖的传递闭包检查，而不只看直接依赖：`engine/*` 的闭包不含模型层（`infer-model-providers`、`infer-model-input`、`infer-model-recipes`）、包读取 `infer-models`、诊断工具、具体后端与服务层；`frontdoor` 的闭包不含 `infer-models`、`infer-model-providers`、`infer-model-recipes` 与具体后端；CUDA 与 Metal 后端的闭包不含模型层与后端禁用的 crate，读包只经 `infer-models`，媒体几何只经 `infer-spi::media`。例外登记在 `CLOSURE_EXCEPTIONS`（当前为空），只减不增，新增条目须写明跟踪 issue 与移除条件；
 - `runtime` 不依赖具体后端或模型配方；
 - `backend/*` 不反向依赖 `scheduler`、`workloads`、`model-recipes`、`runtime`、`diagnostics` 或任何 `service` / `infer-service-spi`；
 - 非服务层 crate（除 `testing/storage/*`）不依赖 `infer-service-spi`；
@@ -99,7 +99,8 @@ prefill / decode 适配保留在 `runtime/src/stages`，runner 管理 backend �
 
 ## 模块内组织
 
-- `model/input/src`：文本、图像、视频、工具解析/约束、mRoPE、位置、提示准备与生成参数解析；独立于权重容器。
+- `model/input/src`：文本、图像、视频、音频、工具解析/约束、提示准备与生成参数解析；独立于权重容器。
+- `foundation/spi/src/media`：prompt 媒体数据（`PreparedPrompt`、`PromptImage`、`VisualPlacement`）、`media_layout` 占位符对齐、`mrope` 坐标、`vision` 编码器几何与 `MediaLimits`；后端与输入准备共用这一处。
 - `model/package/src/providers`：统一 `ModelFamily` 契约、`ModelRegistry`（同时管理 HF/GGUF/MLX 路由）、GGUF/MLX 适配器注册与草稿包（`dflash2/`、`dspine/`）结构。
 - `model/providers/src`：按系列组织的模型家族实现（`qwen/`、`gemma/`、`inkling/`）、正交 `ModelSpec` Builder 与内置注册表。
 - `model/package/src/storage`：索引、Safetensors、权重绑定、量化存储、内存预检和有界加载。

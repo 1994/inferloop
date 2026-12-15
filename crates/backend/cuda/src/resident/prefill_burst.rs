@@ -21,7 +21,7 @@ use crate::kernel_source::runtime::DType;
 use crate::kernel_source::runtime::{Allocation, Graph};
 use infer_core::{Error, Result};
 use infer_ir::{DataflowGraph, OutputReadout};
-use infer_model_input::mrope::ROTARY_AXES;
+use infer_spi::media::mrope::ROTARY_AXES;
 use std::iter::successors;
 use std::slice::from_ref;
 use std::sync::{Arc, Mutex};

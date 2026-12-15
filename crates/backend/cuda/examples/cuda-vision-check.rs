@@ -227,7 +227,7 @@ fn prepared_qkv(
     rows: usize,
 ) -> infer_core::Result<Vec<f32>> {
     use infer_backend_cuda::vision::project_with;
-    use infer_model_input::vision::head_dim;
+    use infer_spi::media::vision::head_dim;
 
     let head = head_dim(encoder)?;
     let half = head / 2;

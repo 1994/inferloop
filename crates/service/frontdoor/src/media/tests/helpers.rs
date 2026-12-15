@@ -10,7 +10,8 @@ use super::super::{
 use crate::cpu::CpuContext;
 use infer_core::{Error, MediaId, Result};
 use infer_ir::{MediaInput, MediaItem, Modality};
-use infer_model_input::{ImageProcessor, PreparedPrompt, RawImage, RawVideo, RgbImage, TextAssets};
+use infer_model_input::{ImageProcessor, RawImage, RawVideo, RgbImage, TextAssets};
+use infer_spi::media::PreparedPrompt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;

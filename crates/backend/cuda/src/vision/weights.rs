@@ -1,19 +1,19 @@
 //! Vision-encoder weight binding, driven by the provider's declared geometry.
 //!
-//! The inventory comes from `infer_model_input::vision::slots`, so a checkpoint whose tower differs
+//! The inventory comes from `infer_spi::media::vision::slots`, so a checkpoint whose tower differs
 //! from the declaration fails here — before any kernel runs — instead of producing a partially
 //! bound encoder. Vision tensors are BF16 in this family, so no quantized path is involved.
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use infer_core::{Error, Result};
-use infer_model_input::vision::head_dim;
-use infer_model_input::vision::merge_unit;
-use infer_model_input::vision::merged_width;
-use infer_model_input::vision::row_tile;
-use infer_model_input::vision::slots as vision_slots;
 use infer_models::{QuantizedPackage, TensorDtype};
 use infer_spi::ModalityEncoder;
+use infer_spi::media::vision::head_dim;
+use infer_spi::media::vision::merge_unit;
+use infer_spi::media::vision::merged_width;
+use infer_spi::media::vision::row_tile;
+use infer_spi::media::vision::slots as vision_slots;
 use std::collections::BTreeMap;
 
 /// Encoded staging limit for one vision tensor; the largest is a 4608×4608 merger projection.

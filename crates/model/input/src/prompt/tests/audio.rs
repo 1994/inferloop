@@ -1,9 +1,9 @@
-use super::super::media_plan_layout;
 use infer_core::{ModelId, Result};
 use infer_ir::{
     BackboneKind, ConvStem, DataflowGraph, FeedForward, Head, MediaItem, MediaPlan, Mixer,
     Modality, ModelIr, PositionSpec, Rotary, StemActivation, StemLayer, TokenBuffer,
 };
+use infer_spi::media::media_plan_layout;
 use infer_spi::{EncoderTower, ImportedModel, ModalityPlan};
 use std::iter::repeat_n;
 

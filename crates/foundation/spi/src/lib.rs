@@ -11,6 +11,7 @@ mod extensions;
 mod features;
 mod generation;
 mod kernel;
+pub mod media;
 mod model;
 mod observer;
 mod planning;

@@ -15,6 +15,7 @@ use cutile::tile_kernel::CompileOptions;
 use infer_core::{Error, ModelId};
 use infer_ir::TensorOp;
 use infer_model_providers::default_registry;
+use infer_spi::media::MediaLimits;
 use std::env::var;
 use std::error::Error as StdError;
 use std::slice::from_ref;
@@ -264,7 +265,7 @@ fn actual_norm_fp4_quant_screen() -> TestResult {
         ModelId::ONE,
         LoadOptions {
             autotune: false,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

@@ -10,6 +10,7 @@ use crate::{
 };
 use infer_core::{Error, ModelId, Result};
 use infer_model_providers::default_registry;
+use infer_spi::media::MediaLimits;
 use std::{env::var, fs::read, sync::Arc};
 
 #[test]
@@ -52,7 +53,7 @@ fn loaded_model(
             autotune: true,
             chunked_recurrent: true,
             attention_profile: profile,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

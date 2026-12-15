@@ -1,6 +1,7 @@
 use super::super::arguments::*;
 use super::super::{backend, commands};
 use clap::Parser;
+use infer_spi::media::MediaLimits;
 use std::path::Path;
 
 #[test]
@@ -214,7 +215,7 @@ fn multimodal_limits_are_parsed_per_modality() {
     .unwrap();
     assert_eq!(
         cli.limit_mm_per_prompt,
-        Some(infer_model_input::MediaLimits {
+        Some(MediaLimits {
             images: 2,
             videos: 1,
             audios: 3,

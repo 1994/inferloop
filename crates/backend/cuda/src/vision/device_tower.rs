@@ -12,8 +12,8 @@ use crate::kernel_source::runtime::bf16;
 use crate::resident::buffers::buffer;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{DenseBuffers, Gelu, VisionDense, VisionNorm, VisionRope};
-use infer_model_input::vision::{merge_unit, merged_width, row_tile};
 use infer_spi::ModalityEncoder;
+use infer_spi::media::vision::{merge_unit, merged_width, row_tile};
 use std::iter::once;
 use std::mem::{replace, swap};
 

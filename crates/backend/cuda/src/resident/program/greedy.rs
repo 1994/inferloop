@@ -11,7 +11,7 @@ use crate::resident::greedy::Greedy;
 use crate::resident::token_readout::TokenReadout;
 use crate::tuning::greedy::select;
 use infer_core::{Error, Result};
-use infer_model_input::mrope::ROTARY_AXES;
+use infer_spi::media::mrope::ROTARY_AXES;
 #[cfg(test)]
 use std::env::var;
 

@@ -24,11 +24,11 @@ use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
 use infer_ir::{
     ExecutionInput, ExecutionTask, MediaItem, MediaPixels, MediaPlan, OutputReadout, TaskOutput,
 };
-use infer_model_input::media_plan_layout;
-use infer_model_input::mrope::ROTARY_AXES;
 use infer_speculation::{
     DraftPooling, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices, decide,
 };
+use infer_spi::media::media_plan_layout;
+use infer_spi::media::mrope::ROTARY_AXES;
 use std::collections::BTreeMap;
 use std::mem::swap;
 use std::mem::take;

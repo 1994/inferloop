@@ -9,8 +9,8 @@ use super::program::{attention_tiles, mlp_width, patch_width};
 use super::weights::half_tile;
 use infer_core::{Error, Result};
 use infer_ir::{ImageTransform, MediaPixels, MediaPlan};
-use infer_model_input::vision::{merge_unit, merged_width, row_tile};
 use infer_spi::ModalityEncoder;
+use infer_spi::media::vision::{merge_unit, merged_width, row_tile};
 
 const F32_BYTES: u64 = 4;
 const TOKEN_TILE: usize = 32;

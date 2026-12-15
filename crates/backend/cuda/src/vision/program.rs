@@ -22,14 +22,14 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     DenseBuffers, DensePlan, Gelu, Pack, VisionDense, VisionNorm, VisionRope,
 };
-use infer_model_input::vision::PositionTaps;
-use infer_model_input::vision::head_dim;
-use infer_model_input::vision::merge_unit;
-use infer_model_input::vision::merged_width;
-use infer_model_input::vision::position_ids;
-use infer_model_input::vision::rope_frequencies;
-use infer_model_input::vision::row_tile;
 use infer_spi::ModalityEncoder;
+use infer_spi::media::vision::PositionTaps;
+use infer_spi::media::vision::head_dim;
+use infer_spi::media::vision::merge_unit;
+use infer_spi::media::vision::merged_width;
+use infer_spi::media::vision::position_ids;
+use infer_spi::media::vision::rope_frequencies;
+use infer_spi::media::vision::row_tile;
 use std::env::var;
 
 /// Token tile of every vision projection, matching the prompt GEMM.
@@ -66,7 +66,7 @@ pub fn patch_width(encoder: &ModalityEncoder) -> Result<usize> {
 /// Patch-embed flattened patches and add the gathered position embeddings.
 ///
 /// `positions` may be empty, in which case only the projection runs; otherwise it must hold
-/// `patch_count × hidden_size` values from `infer_model_input::vision::gather_positions`.
+/// `patch_count × hidden_size` values from `infer_spi::media::vision::gather_positions`.
 ///
 /// # Errors
 /// Rejects patch or position input that disagrees with the declared geometry, or failed CUDA

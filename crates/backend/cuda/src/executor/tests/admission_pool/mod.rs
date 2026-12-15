@@ -13,6 +13,7 @@ use infer_ir::OutputReadout;
 use infer_ir::{ExecutionInput, ExecutionTask, TokenBuffer};
 use infer_model_providers::{attach_draft, default_registry};
 use infer_models::QuantizedPackage;
+use infer_spi::media::MediaLimits;
 use std::env::var;
 use std::path::Path;
 
@@ -28,7 +29,7 @@ fn fixture() -> Result<CudaExecutor> {
             mtp_depth: 2,
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;
@@ -440,7 +441,7 @@ fn cold_dflash2_keeps_its_draft_timeline() -> Result<()> {
         LoadOptions {
             prefill_width: 256,
             autotune: false,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;
@@ -508,7 +509,7 @@ fn a_pooled_draft_reports_bounds_its_selected_width_satisfies() -> Result<()> {
         target_with_draft()?,
         LoadOptions {
             autotune: false,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

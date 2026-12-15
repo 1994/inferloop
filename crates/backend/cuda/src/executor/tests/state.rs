@@ -2,6 +2,7 @@ use super::super::state::private_funding;
 use crate::kernel_source::runtime::Allocation;
 use infer_core::ErrorCode;
 use infer_model_providers::default_registry;
+use infer_spi::media::{MediaLayout, MediaLimits};
 
 #[test]
 fn private_request_cannot_be_admitted_without_its_shared_workspace() {
@@ -41,7 +42,6 @@ fn repeated_media_reservations_do_not_accumulate_transient_bytes() -> infer_core
     };
     use infer_core::{Error, ModelId, StateId};
     use infer_ir::{MediaItem, MediaPlan, Modality, OutputReadout, TokenBuffer};
-    use infer_model_input::MediaLayout;
     use std::{env::var, sync::Arc};
 
     const GRID_SIDE: usize = 8;
@@ -56,7 +56,7 @@ fn repeated_media_reservations_do_not_accumulate_transient_bytes() -> infer_core
             prefill_width: 32,
             mtp_depth: 0,
             autotune: false,
-            media: infer_model_input::MediaLimits::default(),
+            media: MediaLimits::default(),
             ..LoadOptions::default()
         },
     )?;
@@ -137,7 +137,7 @@ fn quotes_do_not_recapture_a_retired_pool_and_reservation_restores_it() -> infer
             mtp_depth: 2,
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

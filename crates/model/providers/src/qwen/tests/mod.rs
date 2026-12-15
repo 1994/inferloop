@@ -84,8 +84,8 @@ fn qwen3_vl_configuration_imports_with_its_image_encoder() -> Result<()> {
 }
 use super::*;
 use infer_ir::StateKind;
-use infer_model_input::vision::slots;
-use infer_model_input::{placeholders, require_encoder};
+use infer_spi::media::vision::slots;
+use infer_spi::media::{placeholders, require_encoder};
 #[test]
 fn imports_pinned_qwen38_hybrid_architecture() {
     let imported = QwenProvider
