@@ -18,7 +18,7 @@ fn graph(head_dim: usize) -> DataflowGraph {
         "max_position_embeddings":4096}}"#
     )
     .into_bytes();
-    let provider = default_registry()?.resolve(&bytes).unwrap();
+    let provider = default_registry().unwrap().resolve(&bytes).unwrap();
     let model = provider.import(ModelId::ONE, &bytes).unwrap().model;
     provider.graph(&model).unwrap()
 }
