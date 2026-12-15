@@ -10,4 +10,5 @@ workspace = true
 
 [dependencies]
 infer-core.workspace = true
+infer-observe.workspace = true
 serde.workspace = true

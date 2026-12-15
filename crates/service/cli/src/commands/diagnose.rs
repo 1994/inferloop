@@ -29,7 +29,7 @@ use infer_observe::DeviceTimelineQuery;
 #[cfg(native_backend)]
 use infer_observe::MAX_DEVICE_TIMELINE_QUERY;
 #[cfg(native_backend)]
-use infer_quality::RequestMeasurement;
+use infer_observe::RequestMeasurement;
 #[cfg(native_backend)]
 use infer_runtime::Engine;
 use serde::Serialize;

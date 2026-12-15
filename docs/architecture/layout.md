@@ -17,16 +17,17 @@
 | `crates/backend/metal` | `infer-backend-metal` | Metal 设备、加载、forward、提交、完成与物理状态 |
 | `crates/backend/cuda` | `infer-backend-cuda` | 原生 Rust/cuTile 算子、设备能力选择、融合与常驻图执行；非默认成员。分层与改动入口见 [CUDA 后端](../backends/cuda.md) |
 | `crates/model/input` | `infer-model-input` | 模型输入准备：tokenizer、chat 模板、tool 解析/约束、图像/视频预处理、mRoPE、prompt 组装与生成参数解析；不依赖 Safetensors/GGUF/MLX 或权重加载 |
-| `crates/model/package` | `infer-models` | HF/GGUF/MLX 包、索引、Safetensors、内存预检与权重加载；模型 provider 注册表（按架构解析） |
+| `crates/model/format` | `infer-format` | 容器格式解码（GGUF、MLX 仿射量化）与宿主 F32 张量；只依赖 `infer-core` 与 `infer-ir` |
+| `crates/model/package` | `infer-models` | HF/GGUF/MLX 包、索引、Safetensors、readout 文件、内存预检与权重加载；模型 provider 注册表（按架构解析） |
 | `crates/model/recipes` | `infer-model-recipes` | 可复用的模型执行配方，定义 decoder/hybrid 的算子连接、权重槽与状态读写 |
 | `crates/model/compiler` | `infer-compiler` | 接收模型提供的 dataflow，校验、规划生命周期并选择 kernel |
 | `crates/engine/state` | `infer-state` | 逻辑状态、块池、prefix cache、KV manager 与物理对照 |
-| `crates/engine/scheduler` | `infer-scheduler` | 多队列、调度策略、公平性、预算与成本校准 |
-| `crates/engine/workloads` | `infer-workloads` | 采样、embedding、rerank、decision 与 projection |
+| `crates/engine/scheduler` | `infer-scheduler` | 多队列、调度策略、公平性、预算、成本校准与进展不变量（`ProgressGuard`） |
+| `crates/engine/workloads` | `infer-workloads` | 采样、embedding、rerank、decision 与 projection；只接收模型层已读取的 readout 权重 |
 | `crates/engine/runtime` | `infer-runtime` | 请求所有权、阶段推进、资源交接与故障处理 |
-| `crates/diagnostics/observe` | `infer-observe` | 指标、trace、事件、源码映射与诊断视图 |
+| `crates/diagnostics/observe` | `infer-observe` | 指标、trace、事件、请求测量记录、源码映射与诊断视图 |
 | `crates/diagnostics/diagnose` | `infer-diagnose` | 诊断控制面：工具、证据查询、实验与建议；只依赖引擎与诊断 crate，与服务层的 `infer-agentic` 无关 |
-| `crates/diagnostics/quality` | `infer-quality` | golden、进展检测、校准与性能测量 |
+| `crates/diagnostics/quality` | `infer-quality` | golden、数值对比、校准、基准汇总与实验判定；消费引擎数据，不被引擎依赖 |
 | `crates/diagnostics/explain` | `infer-explain` | 面向人的失败报告：把 `Error`（`Fault` 与上下文）翻译成对象、数值、原因与下一步；所有面向人的错误文案只在这里维护，只依赖 `infer-core` |
 | `crates/service/spi` | `infer-service-spi` | 服务层扩展接口：协议适配器、Responses 状态存储、记录原语与工具执行契约；与引擎/后端完全解耦 |
 | `crates/service/media` | `infer-media-input` | 可复用的多模态来源读取和媒体解码 |
@@ -45,6 +46,7 @@
 基础类型、IR、核心 SPI 与纯采样原语（`infer-sampling`）与推测语义（`infer-speculation`）位于依赖底层；`infer-gpu-api` 承载跨后端复用的批次槽与 pool 准入/淘汰协议；模型编译、state、scheduler 与 workload 各自实现职责；服务层协议与持久化契约独立于 `infer-service-spi`。runtime 组合这些模块并通过 SPI 驱动 backend；frontdoor、agent、cli 位于入口层。
 
 门禁（`tools/check/layout.py`）强制保证：
+- 依赖规则按生产依赖的传递闭包检查，而不只看直接依赖：`engine/*` 的闭包不含模型层（`infer-models`、`infer-model-input`、`infer-model-recipes`）、诊断工具、具体后端与服务层；`frontdoor` 的闭包不含 `infer-models`、`infer-model-recipes` 与具体后端；CUDA 与 Metal 后端的闭包不含模型层与后端禁用的 crate。门禁启用前已存在的越层登记在 `CLOSURE_EXCEPTIONS`，只减不增，拆掉一条路径的改动同时删除对应条目；
 - `runtime` 不依赖具体后端或模型配方；
 - `backend/*` 不反向依赖 `scheduler`、`workloads`、`model-recipes`、`runtime`、`diagnostics` 或任何 `service` / `infer-service-spi`；
 - 非服务层 crate（除 `testing/storage/*`）不依赖 `infer-service-spi`；

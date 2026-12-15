@@ -9,7 +9,7 @@ use infer_ir::{
     CanonicalRequest, CostObservation, ExecutionProgram, ModelIr, SchedulingDecision, StepPlan,
     Workload,
 };
-use infer_quality::ProgressGuard;
+use infer_scheduler::ProgressGuard;
 use infer_state::SequenceStates;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;

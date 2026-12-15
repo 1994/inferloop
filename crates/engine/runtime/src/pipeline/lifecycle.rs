@@ -7,7 +7,7 @@ use infer_core::{
 };
 use infer_ir::{FinishedState, WorkloadOutput};
 use infer_observe::DiagnosticCode;
-use infer_quality::RequestMeasurement;
+use infer_observe::RequestMeasurement;
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use std::mem::take;
 use std::sync::Arc;

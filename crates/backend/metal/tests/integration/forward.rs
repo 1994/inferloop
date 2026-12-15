@@ -1,11 +1,10 @@
 use infer_backend_metal::{MetalBackend, MetalConfig, MetalKernels, MetalTicket};
 use infer_core::*;
+use infer_format::HostTensor;
 use infer_ir::*;
 use infer_kernel_api::KernelRegistry;
 use infer_model_recipes::hyper_connection;
-use infer_models::{
-    HostTensor, ModelPackage, PleHostTable, SafetensorsFile, TensorDtype, TensorHeader,
-};
+use infer_models::{ModelPackage, PleHostTable, SafetensorsFile, TensorDtype, TensorHeader};
 use infer_reference_ops::reference_operation;
 use infer_spi::{BackendProvider, StateReservation};
 use infer_state::physical::{PagedRows, PhysicalTensor};

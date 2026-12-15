@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+infer-format.workspace = true
 infer-core.workspace = true
 infer-ir.workspace = true
 infer-spi.workspace = true
@@ -28,7 +29,6 @@ objc.workspace = true
 
 [dev-dependencies]
 infer-backend-conformance.workspace = true
-infer-format.workspace = true
 infer-model-recipes.workspace = true
 infer-reference-ops.workspace = true
 infer-runtime.workspace = true

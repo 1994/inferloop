@@ -4,13 +4,14 @@
 //! bytes or typed assets and never join metadata names themselves. Adding a non-HF container
 //! means adding a [`TensorFile`] variant and constructing a source for it, not editing every
 //! reader.
-use crate::constants::{CONFIG_MAX_BYTES, MIB_U64};
+use crate::constants::{CONFIG_MAX_BYTES, F32_BYTES_U64, MIB_U64};
 use crate::storage::gguf::GgufPackage;
 use crate::storage::gguf::GgufVisionPackage;
 use crate::storage::package::read_bounded;
-use crate::{HostTensor, ModelRegistry, default_registry, package_path};
+use crate::{ModelRegistry, default_registry, package_path};
 use crate::{SafetensorsFile, SafetensorsIndex, TensorHeader};
 use infer_core::{Error, ErrorCode, ModelId, Result};
+use infer_format::HostTensor;
 use infer_spi::{ImportedModel, ModelProvider};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -202,6 +203,9 @@ pub fn load_tensor_files(root: &Path) -> Result<TensorFiles> {
     Ok(TensorFiles { shards, tensor_map })
 }
 
+/// Package-root file holding the optional embedding, rank and decision readout projections.
+pub const READOUTS_FILE: &str = "readouts.safetensors";
+
 /// Bounded reader for a standalone tensor file at the package root.
 pub struct TensorSet {
     file: TensorFile,
@@ -237,6 +241,52 @@ impl TensorSet {
     /// exceeded budget.
     pub fn read_f32(&mut self, name: &str, budget: u64) -> Result<HostTensor> {
         self.file.read_f32(name, budget)
+    }
+
+    /// Read every stored tensor as F32 when the file holds only `allowed` names and the decoded
+    /// tensors together fit in `budget` bytes.
+    ///
+    /// Both conditions are checked from the headers before any payload is read. Each tensor is
+    /// then decoded within its own conversion peak: its F32 output plus its stored bytes.
+    /// # Errors
+    /// Returns an invalid-input error naming the first stored tensor outside `allowed`, a capacity
+    /// error when the decoded tensors exceed `budget`, or an I/O or unsupported error when a
+    /// tensor cannot be decoded.
+    pub fn read_all_f32(
+        &mut self,
+        allowed: &[&str],
+        budget: u64,
+    ) -> Result<BTreeMap<String, HostTensor>> {
+        let mut reads = Vec::with_capacity(self.file.tensors().len());
+        let mut decoded = 0u64;
+        for (name, header) in self.file.tensors() {
+            if !allowed.contains(&name.as_str()) {
+                return Err(Error::invalid(format!("unknown tensor {name}")));
+            }
+            let output = u64::try_from(header.elements()?)
+                .ok()
+                .and_then(|elements| elements.checked_mul(F32_BYTES_U64))
+                .ok_or_else(|| Error::invalid("tensor size overflow"))?;
+            decoded = decoded
+                .checked_add(output)
+                .ok_or_else(|| Error::invalid("tensor size overflow"))?;
+            let peak = output
+                .checked_add(header.byte_len())
+                .ok_or_else(|| Error::invalid("tensor size overflow"))?;
+            reads.push((name.clone(), peak));
+        }
+        if decoded > budget {
+            return Err(Error::new(
+                ErrorCode::Capacity,
+                format!("decoded tensors need {decoded} bytes, over the {budget}-byte budget"),
+            ));
+        }
+        let mut tensors = BTreeMap::new();
+        for (name, peak) in reads {
+            let tensor = self.file.read_f32(&name, peak)?;
+            tensors.insert(name, tensor);
+        }
+        Ok(tensors)
     }
 }
 

@@ -2,12 +2,12 @@ use super::super::readouts::*;
 use crate::{NativeWorkloads, softmax};
 use infer_core::ProgramId;
 use infer_core::{ErrorCode, ModelId, RequestId};
+use infer_format::HostTensor;
 use infer_ir::{
     BackboneKind, DecisionQuestion, DecisionReadout, DecisionSchema, FeedForward, FinishedState,
     Head, Mixer, Modality, Pooling, PositionSpec, Qos, RequestInput, Rotary, Sampling,
 };
 use infer_ir::{CanonicalRequest, ModelIr, ModelOutput, Workload, WorkloadOutput};
-use infer_models::HostTensor;
 use infer_spi::WorkloadProvider;
 use std::collections::BTreeMap;
 use std::f64::consts::E;
@@ -294,4 +294,55 @@ fn language_model_decisions_read_vocabulary_logits_without_a_projection() {
     assert_eq!(answers[0].probabilities, vec![0.5, 0.5]);
     let mass = f64::from(answers[0].label_mass.unwrap());
     assert!((mass - 2.0 * E / 2.0f64.mul_add(E, 6.0)).abs() < 1e-6);
+}
+
+fn tensor(shape: Vec<usize>, data: Vec<f32>) -> HostTensor {
+    HostTensor { shape, data }
+}
+
+fn install(weights: Vec<(&str, HostTensor)>) -> infer_core::Result<ProjectionWorkloads> {
+    let weights = weights
+        .into_iter()
+        .map(|(name, tensor)| (name.to_owned(), tensor))
+        .collect();
+    ProjectionWorkloads::new(weights, 2, 8)
+}
+
+#[test]
+fn installed_readouts_validate_names_payloads_and_pairs() {
+    let rank = || tensor(vec![1, 2], vec![1.0, -1.0]);
+    let installed = install(vec![("rank.weight", rank())]).unwrap();
+    assert!(installed.supports(&Workload::Rerank { top_k: 1 }));
+    for (case, weights) in [
+        ("empty", vec![]),
+        ("unknown name", vec![("stray.weight", rank())]),
+        (
+            "payload shorter than its shape",
+            vec![("rank.weight", tensor(vec![1, 2], vec![1.0]))],
+        ),
+        (
+            "non-finite value",
+            vec![("rank.weight", tensor(vec![1, 2], vec![1.0, f32::NAN]))],
+        ),
+        (
+            "hidden width mismatch",
+            vec![("rank.weight", tensor(vec![1, 3], vec![1.0; 3]))],
+        ),
+        (
+            "bias without projection",
+            vec![("rank.bias", tensor(vec![1], vec![0.5]))],
+        ),
+        (
+            "bias of another width",
+            vec![
+                ("rank.weight", rank()),
+                ("rank.bias", tensor(vec![2], vec![0.5; 2])),
+            ],
+        ),
+    ] {
+        let error = install(weights)
+            .err()
+            .unwrap_or_else(|| panic!("{case} was accepted"));
+        assert_eq!(error.code, ErrorCode::InvalidInput, "{case}");
+    }
 }
