@@ -5,6 +5,7 @@ use super::program::{
     ATTENTION_CONFIG_FIELDS, AttentionMode, COLUMN_TILE, activation, attention_scale,
     attention_tiles, frame_token_count, mlp_width, projection_output, rope_tables,
 };
+use super::weights::row_tile;
 use super::weights::{AttentionLayer, MergerLayer, MlpLayer, VisionWeights, half_tile};
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::Allocation;
@@ -13,7 +14,7 @@ use crate::resident::buffers::buffer;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{DenseBuffers, Gelu, VisionDense, VisionNorm, VisionRope};
 use infer_spi::ModalityEncoder;
-use infer_spi::media::vision::{merge_unit, merged_width, row_tile};
+use infer_spi::media::vision::{merge_unit, merged_width};
 use std::iter::once;
 use std::mem::{replace, swap};
 

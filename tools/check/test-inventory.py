@@ -172,7 +172,7 @@ def dirty_paths(porcelain):
     return paths
 
 
-def scan_crate(root, dirty=frozenset()):
+def scan_crate(root, dirty=frozenset(), key=None):
     entries = {"src_inline": 0, "src_near": 0, "tests": 0, "benches": 0}
     ignored = {}
     gated = {}
@@ -203,7 +203,7 @@ def scan_crate(root, dirty=frozenset()):
                     elif condition and ("target_os" in condition or "feature" in condition):
                         gated[condition] = gated.get(condition, 0) + 1
             mounts.extend(
-                {"crate": root.name, "file": relative, "mount": mount}
+                {"crate": key or root.name, "file": relative, "mount": mount}
                 for mount in PATH_MOUNT.findall(text)
             )
     return entries, ignored, gated, mounts
@@ -231,9 +231,10 @@ def count_crates(root=REPO_ROOT, dirty=frozenset()):
     ignored = {}
     gated = {}
     for crate in crates(root):
-        entries, crate_ignored, crate_gated, crate_mounts = scan_crate(crate, dirty)
+        key = crate_key(crate, root)
+        entries, crate_ignored, crate_gated, crate_mounts = scan_crate(crate, dirty, key)
         if sum(entries.values()):
-            inventory[crate_key(crate, root)] = entries
+            inventory[key] = entries
         for reason, count in crate_ignored.items():
             ignored[reason] = ignored.get(reason, 0) + count
         for condition, count in crate_gated.items():
@@ -289,8 +290,8 @@ def check_mounts(inventory, root=REPO_ROOT):
     problems = []
     seen = {}
     for mount in inventory["path_mounts"]:
-        crate = root / "crates"
-        owner = next((path for path in crate.glob(f"*/{mount['crate']}") if path.is_dir()), None)
+        owner = root / "crates" / mount["crate"]
+        owner = owner if owner.is_dir() else None
         key = (mount["crate"], mount["file"], mount["mount"])
         seen[key] = seen.get(key, 0) + 1
         if owner is None:
@@ -509,7 +510,7 @@ def list_by_category(category, crate_filter=None, root=REPO_ROOT):
         re.MULTILINE,
     )
     for crate in crates(root):
-        if crate_filter and crate.name != crate_filter:
+        if crate_filter and crate_filter not in (crate.name, crate_key(crate, root)):
             continue
         for directory in ("src", "tests"):
             base = crate / directory

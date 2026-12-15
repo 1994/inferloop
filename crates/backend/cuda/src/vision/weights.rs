@@ -12,7 +12,6 @@ use infer_spi::ModalityEncoder;
 use infer_spi::media::vision::head_dim;
 use infer_spi::media::vision::merge_unit;
 use infer_spi::media::vision::merged_width;
-use infer_spi::media::vision::row_tile;
 use infer_spi::media::vision::slots as vision_slots;
 use std::collections::BTreeMap;
 
@@ -30,6 +29,22 @@ const PREPARED_SLOTS: usize = 4;
 const COMPACT_HEAD: usize = 72;
 /// Physical compact half-head for [`COMPACT_HEAD`].
 const COMPACT_HALF: usize = 48;
+
+/// Tile width of a whole-row kernel: the row length rounded up to a power of two.
+///
+/// cuTile tile dimensions must be powers of two, so tensors a row kernel consumes whole (the
+/// `LayerNorm` weights and biases) are padded to this width with zeros on the device.
+/// # Errors
+/// Rejects a zero or overflowing row length.
+pub fn row_tile(encoder: &ModalityEncoder) -> Result<usize> {
+    if encoder.hidden_size == 0 {
+        return Err(Error::invalid("encoder hidden size must be nonzero"));
+    }
+    encoder
+        .hidden_size
+        .checked_next_power_of_two()
+        .ok_or_else(|| Error::invalid("encoder row tile overflow"))
+}
 
 /// Half-head tile width: the real half head rounded up to a power-of-two tile.
 ///

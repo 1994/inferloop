@@ -1,11 +1,12 @@
 //! Audio prompts: log-mel features per clip and one placeholder token per encoder row.
+use super::reject_foreign_placeholders;
 use super::{ExpandedPrompt, expand_placeholders};
 use crate::audio::LogMel;
 use crate::text::TextAssets;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, MediaId, Result};
 use infer_ir::{MediaInput, MediaItem, MediaPixels, MediaSegment, Modality};
-use infer_spi::media::{placeholders, reject_foreign_placeholders, require_tower};
+use infer_spi::media::{placeholders, require_tower};
 use infer_spi::{EncoderTower, ImportedModel};
 use sha2::{Digest, Sha256};
 use std::ops::Range;

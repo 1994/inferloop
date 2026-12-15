@@ -107,7 +107,7 @@ class MountTest(unittest.TestCase):
             self.tree(directory, ["mod.rs"])
             data = inventory()
             data["path_mounts"] = [
-                {"crate": "crate-a", "file": "src/mod.rs", "mount": "missing.rs"}
+                {"crate": "group/crate-a", "file": "src/mod.rs", "mount": "missing.rs"}
             ]
             problems = module.check_mounts(data, Path(directory))
             self.assertTrue(any("missing" in problem for problem in problems))
@@ -116,13 +116,13 @@ class MountTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.tree(directory, ["mod.rs", "cases.rs"])
             data = inventory()
-            data["path_mounts"] = [{"crate": "crate-a", "file": "src/mod.rs", "mount": "cases.rs"}]
+            data["path_mounts"] = [{"crate": "group/crate-a", "file": "src/mod.rs", "mount": "cases.rs"}]
             self.assertEqual(module.check_mounts(data, Path(directory)), [])
 
     def test_a_duplicate_mount_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
             self.tree(directory, ["mod.rs", "cases.rs"])
-            mount = {"crate": "crate-a", "file": "src/mod.rs", "mount": "cases.rs"}
+            mount = {"crate": "group/crate-a", "file": "src/mod.rs", "mount": "cases.rs"}
             data = inventory()
             data["path_mounts"] = [mount, dict(mount)]
             problems = module.check_mounts(data, Path(directory))

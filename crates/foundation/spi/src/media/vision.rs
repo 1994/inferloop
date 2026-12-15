@@ -19,7 +19,8 @@ pub struct VisionSlot {
     pub tensor: String,
     /// Expected shape, most significant first.
     pub shape: Vec<usize>,
-    /// Whether a whole-row kernel consumes this tensor, so it is padded to [`row_tile`].
+    /// Whether a whole-row kernel consumes this tensor (the `LayerNorm` weights and biases), so a
+    /// backend whose row kernels need a wider tile may pad it.
     pub row: bool,
 }
 
@@ -230,22 +231,6 @@ pub fn gather_positions(
         }
     }
     Ok(output)
-}
-
-/// Tile width of a whole-row kernel: the row length rounded up to a power of two.
-///
-/// cuTile tile dimensions must be powers of two, so tensors a row kernel consumes whole (the
-/// `LayerNorm` weights and biases) are padded to this width with zeros on the device.
-/// # Errors
-/// Rejects a zero or overflowing row length.
-pub fn row_tile(encoder: &ModalityEncoder) -> Result<usize> {
-    if encoder.hidden_size == 0 {
-        return Err(Error::invalid("encoder hidden size must be nonzero"));
-    }
-    encoder
-        .hidden_size
-        .checked_next_power_of_two()
-        .ok_or_else(|| Error::invalid("encoder row tile overflow"))
 }
 
 /// Axial `(height, width)` grid coordinates of every patch, in spatial-merge-block order.

@@ -4,9 +4,10 @@
 //! split-half tile is aligned to 16 lanes. This test records the exact retained weight bytes for
 //! the 27B compact geometry and compiles the real projection/RoPE/attention/merge kernels through
 //! the cuTile compiler without a device. It does not claim a GPU numeric or performance result.
+use super::super::weights::row_tile;
 use crate::attention::kernels::sdpa;
 use cutile::cutile_compiler::compile_api::KernelCompiler;
-use infer_spi::media::vision::{merged_width, row_tile};
+use infer_spi::media::vision::merged_width;
 use infer_spi::{HiddenActivation, ModalityEncoder};
 use std::error::Error;
 

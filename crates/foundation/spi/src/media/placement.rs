@@ -69,34 +69,6 @@ pub fn placeholders<'a>(imported: &'a ImportedModel, modality: &Modality) -> Res
         })
 }
 
-/// Reject placeholders of a modality the caller is not preparing.
-///
-/// A prompt may carry one modality per preparation call. Without this check a video token in an
-/// image prompt would survive expansion and reach the model as ordinary text.
-///
-/// # Errors
-/// Returns an unsupported error naming both modalities when a foreign placeholder is present.
-pub fn reject_foreign_placeholders(
-    imported: &ImportedModel,
-    tokens: &[u32],
-    modality: &Modality,
-) -> Result<()> {
-    for plan in &imported.modalities {
-        if &plan.modality != modality
-            && plan
-                .placeholder_tokens
-                .iter()
-                .any(|token| tokens.contains(token))
-        {
-            return Err(Error::unsupported(format!(
-                "prompt carries {:?} media while preparing {modality:?}",
-                plan.modality
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// One media item aligned with the prompt span it occupies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaSpan {

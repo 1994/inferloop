@@ -24,8 +24,8 @@ fn main() -> Result<(), Box<dyn StdError>> {
     use infer_backend_cuda::{device::CudaDevice, vision::VisionWeights};
     use infer_core::{Error, ModelId};
     use infer_cuda_kernels::runtime::bf16;
-    use infer_spi::media::vision as inventory;
     use infer_models::QuantizedPackage;
+    use infer_spi::media::vision as inventory;
 
     let mut args = env_args().skip(1);
     let root = args

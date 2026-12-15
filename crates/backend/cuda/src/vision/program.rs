@@ -2,6 +2,7 @@
 use super::block_mlp;
 use super::device_tower;
 use super::launches::{Launches, capture};
+use super::weights::row_tile;
 use super::{
     VisionWeights,
     weights::{AttentionLayer, MergerLayer, half_tile},
@@ -29,7 +30,6 @@ use infer_spi::media::vision::merge_unit;
 use infer_spi::media::vision::merged_width;
 use infer_spi::media::vision::position_ids;
 use infer_spi::media::vision::rope_frequencies;
-use infer_spi::media::vision::row_tile;
 use std::env::var;
 
 /// Token tile of every vision projection, matching the prompt GEMM.

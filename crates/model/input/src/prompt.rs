@@ -11,13 +11,38 @@ use crate::video::{PreprocessedVideo, RawVideo, VideoProcessor};
 use infer_core::{Error, Result};
 use infer_ir::{ImageTransform, Modality};
 use infer_spi::ImportedModel;
-use infer_spi::media::{
-    PreparedPrompt, PromptImage, placeholders, reject_foreign_placeholders, require_encoder,
-    visual_tokens,
-};
+use infer_spi::media::{PreparedPrompt, PromptImage, placeholders, require_encoder, visual_tokens};
 use std::iter::repeat_n;
 use std::mem::take;
 use std::ops::Range;
+
+/// Reject placeholders of a modality the caller is not preparing.
+///
+/// A prompt may carry one modality per preparation call. Without this check a video token in an
+/// image prompt would survive expansion and reach the model as ordinary text.
+///
+/// # Errors
+/// Returns an unsupported error naming both modalities when a foreign placeholder is present.
+fn reject_foreign_placeholders(
+    imported: &ImportedModel,
+    tokens: &[u32],
+    modality: &Modality,
+) -> Result<()> {
+    for plan in &imported.modalities {
+        if &plan.modality != modality
+            && plan
+                .placeholder_tokens
+                .iter()
+                .any(|token| tokens.contains(token))
+        {
+            return Err(Error::unsupported(format!(
+                "prompt carries {:?} media while preparing {modality:?}",
+                plan.modality
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Result of expanding media placeholders in a token stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
