@@ -4,6 +4,7 @@ use super::batch::{Dispatch32, dispatch32};
 use super::moe::ExpertStorage;
 use super::program::ProgramWeights;
 use super::projection_lowering::{Format, Lowering, Mode, Quantized, lower};
+use super::prompt_logits;
 use super::recurrent_prefill::{delta_chunk_enabled, delta_chunk_ordered};
 use crate::constants::PREFILL_LANES;
 use crate::device::{cublaslt, vendor_fp8};
@@ -62,11 +63,22 @@ pub fn summarize(
     let prefill_graph = format!("{graph_name}:prefill");
     let decode_graph = format!("{graph_name}:decode");
     let mut counts: BTreeMap<AuditKey, usize> = BTreeMap::new();
+    let prompt_logits_id = prompt_logits::supported(graph, weights)
+        .then_some(graph.logits)
+        .flatten();
     for node in &graph.nodes {
         let prefill = match &node.op {
-            TensorOp::Linear => {
-                classify_linear(node, weights, width, cublas, cublaslt, block_fp8_lt)
-            }
+            TensorOp::Linear => classify_linear(
+                node,
+                weights,
+                (
+                    width,
+                    prompt_logits_id.is_some() && node.outputs.first().copied() == prompt_logits_id,
+                ),
+                cublas,
+                cublaslt,
+                block_fp8_lt,
+            ),
             TensorOp::ExpertLinear { .. } => classify_expert(node, weights),
             TensorOp::Attention { sparse, .. } => Some(classify_attention(
                 architecture,
@@ -121,7 +133,7 @@ type OpAudit = (&'static str, String, String, bool, Option<&'static str>);
 fn classify_linear(
     node: &TensorNode,
     weights: &ProgramWeights,
-    width: usize,
+    (width, prompt_logits_node): (usize, bool),
     cublas: bool,
     cublaslt: bool,
     block_fp8_lt: bool,
@@ -131,13 +143,19 @@ fn classify_linear(
     let (fmt, col_mult) = weight.tuning_format();
     let [outputs, stored_cols] = weight.shape();
     let columns = stored_cols.saturating_mul(col_mult);
+    let (mode, rows) = if prompt_logits_node {
+        (Mode::Logits, 1)
+    } else {
+        (Mode::Prompt, width)
+    };
     let lowered = lower(
         Format::of(weight),
         weights.activation_quantization(weight_id),
-        Mode::Prompt,
-        [width, outputs, columns],
+        mode,
+        [rows, outputs, columns],
     );
     let (variant, fallback, reason) = match lowered {
+        Ok(Lowering::Matvec) => ("linear:dense_gemv", false, None),
         Ok(Lowering::PromptDense) => {
             classify_dense_prompt(weights, width, outputs, columns, cublas)
         }

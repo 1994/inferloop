@@ -47,7 +47,9 @@ fn a_mismatched_activation_format_is_an_error_only_where_nothing_else_can_record
     let fp8 = Some(ActivationQuantization::Fp8Token);
     assert!(lower(Format::Fp4, fp8, Mode::Single, SHAPE).is_err());
     assert!(lower(Format::Dense, fp8, Mode::Logits, SHAPE).is_err());
-    assert!(lower(Format::Dense, None, Mode::Logits, SHAPE).is_err());
+    assert!(lower(Format::Fp8Block, None, Mode::Logits, SHAPE).is_err());
+    assert_eq!(rows(Mode::Logits, Format::Dense), Lowering::Matvec);
+    assert_eq!(rows(Mode::Logits, Format::GroupedInt), Lowering::Matvec);
     let gathered = lower(Format::Fp4, fp8, Mode::Rows { arithmetic_rows: 4 }, SHAPE).unwrap();
     assert!(matches!(gathered, Lowering::Rows(_)));
     assert_eq!(

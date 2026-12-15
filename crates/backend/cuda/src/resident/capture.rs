@@ -2,6 +2,7 @@ use super::attention_decode;
 use super::batch;
 use super::narrow_kv;
 use super::norm_lowering::layout;
+use super::norm_rope;
 use super::nvfp4_gemm;
 use super::profile;
 use super::program;
@@ -305,6 +306,18 @@ impl Capture<'_> {
         let hc = self.record_hc_fused_run(graph, index)?;
         if hc > 0 {
             return Ok(hc);
+        }
+        if self.mode == CaptureMode::Flat && self.arena.lanes() == 1 {
+            let fused = norm_rope::record_flat(
+                self.scope,
+                (index, graph),
+                self.arena,
+                self.weights,
+                self.metadata,
+            )?;
+            if fused > 0 {
+                return Ok(fused);
+            }
         }
         let product = self.record_product_run(graph, index)?;
         if product > 0 {

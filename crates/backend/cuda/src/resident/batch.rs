@@ -10,6 +10,7 @@ use super::capture_checkpoint;
 use super::exact_lm_head::matches_hidden_lm_head;
 use super::fusion_batch;
 use super::metadata;
+use super::norm_rope;
 use super::nvfp4_gemm;
 use super::prefill_burst;
 use super::prefill_projection;
@@ -95,6 +96,13 @@ type PromptMetadata<'a> = (
     &'a Allocation<i32>,
     Option<&'a Allocation<i32>>,
 );
+
+struct PromptCapture<'a> {
+    arena: &'a mut ActivationArena,
+    info: &'a Allocation<i32>,
+    rotary: Option<&'a Allocation<i32>>,
+    row: Option<&'a Allocation<f32>>,
+}
 
 pub(super) struct Lane {
     pub arena: ActivationArena,
@@ -1506,11 +1514,17 @@ impl BatchBuilder<'_> {
                 if let Some(boundaries) = boundaries.as_mut() {
                     boundaries.boundary(scope, index, node)?;
                 }
+                let mut prompt_target = PromptCapture {
+                    arena,
+                    info: prefill_info,
+                    rotary: prefill_rotary,
+                    row: prompt_row,
+                };
                 if !self.capture32_specialized_node(
                     scope,
                     (index, node, logits, skip, last),
                     (&dense, &mlp, &mut skip_through),
-                    (arena, prefill_info, prompt_row),
+                    &mut prompt_target,
                     boundaries.as_deref_mut(),
                     #[cfg(test)]
                     demand.as_ref(),
@@ -1537,19 +1551,71 @@ impl BatchBuilder<'_> {
         result.map_err(device_error)
     }
 
+    fn record_prompt_norm_rope(
+        &mut self,
+        scope: &Recording<'_>,
+        index: usize,
+        prompt: &PromptCapture<'_>,
+        boundaries: &mut Option<&mut profile::GraphProfile>,
+        fused_second: &mut Option<usize>,
+        #[cfg(test)] demand: Option<&prefill_demand::StateDemand>,
+    ) -> Result<bool> {
+        if self.burst.is_some() {
+            return Ok(false);
+        }
+        let Some(consumed) = norm_rope::record_prompt(
+            scope,
+            (index, self.graph),
+            prompt.arena,
+            self.weights,
+            (prompt.info, prompt.rotary),
+            #[cfg(test)]
+            demand,
+        )?
+        else {
+            return Ok(false);
+        };
+        self.clear_narrow_cache();
+        for member in index + 1..index + consumed {
+            if let Some(active_boundaries) = boundaries.as_deref_mut() {
+                active_boundaries.boundary(scope, member, &self.graph.nodes[member])?;
+            }
+        }
+        *fused_second = Some(index + consumed - 1);
+        Ok(true)
+    }
+
     fn capture32_specialized_node(
         &mut self,
         scope: &Recording<'_>,
         (index, node, logits, skip, last): (usize, &TensorNode, bool, bool, bool),
         (dense, mlp, fused_second): (&DensePlan, &prefill_projection::MlpPlan, &mut Option<usize>),
-        (arena, prefill_info, prompt_row): (
-            &mut ActivationArena,
-            &Allocation<i32>,
-            Option<&Allocation<f32>>,
-        ),
-        boundaries: Option<&mut profile::GraphProfile>,
+        prompt: &mut PromptCapture<'_>,
+        mut boundaries: Option<&mut profile::GraphProfile>,
         #[cfg(test)] demand: Option<&prefill_demand::StateDemand>,
     ) -> Result<bool> {
+        if !skip
+            && self.record_prompt_norm_rope(
+                scope,
+                index,
+                prompt,
+                &mut boundaries,
+                fused_second,
+                #[cfg(test)]
+                demand,
+            )?
+        {
+            return Ok(true);
+        }
+        let PromptCapture {
+            arena,
+            info: prefill_info,
+            row: prompt_row,
+            ..
+        } = prompt;
+        let arena = &mut **arena;
+        let prefill_info = *prefill_info;
+        let prompt_row = *prompt_row;
         if let Some(fused) =
             mlp.fused_norm((index, &self.graph.nodes), arena, self.weights, self.nvfp4)?
         {

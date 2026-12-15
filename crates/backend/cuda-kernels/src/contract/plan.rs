@@ -1,5 +1,8 @@
 //! Geometry passed to a kernel launch; owns no device handles.
 
+/// Maximum head dimension supported by the fused warp RMS norm + `RoPE` kernel.
+pub const NORM_ROPE_MAX_HEAD_DIM: usize = 256;
+
 /// Which positions a rotary launch reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RopeMode {
@@ -23,6 +26,14 @@ pub struct RopePlan {
     pub heads: usize,
     pub head_dim: usize,
     pub half: usize,
+}
+
+/// Fused per-head RMS normalization followed immediately by rotary position update.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NormRopePlan {
+    pub rope: RopePlan,
+    pub epsilon: f32,
+    pub offset: f32,
 }
 
 /// Row-independent projection: `output[row, n] = sum_k weight[n, k] * input[row, k]`.
