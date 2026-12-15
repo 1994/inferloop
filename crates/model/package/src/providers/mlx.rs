@@ -9,6 +9,11 @@ pub struct MlxAdapters {
 }
 
 impl MlxAdapters {
+    /// The `model_type` of every registered layout, in registration order.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.architectures.iter().map(|layout| layout.model_type)
+    }
+
     /// Whether an adapter for `model_type` is already registered.
     #[must_use]
     pub fn contains(&self, model_type: &str) -> bool {

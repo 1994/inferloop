@@ -5,6 +5,7 @@ pub mod family;
 pub mod gguf;
 pub mod mlx;
 pub mod registry;
+pub mod support;
 
 #[cfg(test)]
 mod tests;

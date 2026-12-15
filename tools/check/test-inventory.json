@@ -141,14 +141,14 @@
     "model/package": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 71,
+      "src_near": 73,
       "tests": 0
     },
     "model/providers": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 35,
-      "tests": 95
+      "src_near": 38,
+      "tests": 104
     },
     "model/recipes": {
       "benches": 0,
@@ -288,11 +288,11 @@
     }
   ],
   "totals": {
-    "all": 1976,
+    "all": 1990,
     "benches": 0,
-    "src": 1454,
+    "src": 1459,
     "src_inline": 0,
-    "src_near": 1454,
-    "tests": 522
+    "src_near": 1459,
+    "tests": 531
   }
 }

@@ -1,7 +1,7 @@
 use super::GemmaProvider;
 use super::gguf::GemmaEmbedding2Gguf;
 use super::gguf_vision::Gemma4VisionProjector;
-use infer_core::ModelId;
+use infer_core::{ErrorCode, ModelId};
 use infer_format::{GgufType, Metadata, MetadataValue};
 use infer_ir::{BackboneKind, Head, Mixer, Modality, TensorStorage, Topology};
 use infer_model_input::vision::{encoder_target_size, prepare_encoder_image};
@@ -307,8 +307,8 @@ fn gguf_config_and_tensor_mapping_halve_bidirectional_window() {
     );
 }
 
-fn sample_gemma4v_mmproj() -> (Metadata, Vec<TensorSpec>) {
-    let mmproj = Metadata::from_entries(vec![
+fn gemma4v_entries() -> Vec<(String, MetadataValue)> {
+    vec![
         (
             "clip.vision.projector_type".to_owned(),
             MetadataValue::String("gemma4v".to_owned()),
@@ -335,7 +335,11 @@ fn sample_gemma4v_mmproj() -> (Metadata, Vec<TensorSpec>) {
             "clip.vision.attention.layer_norm_epsilon".to_owned(),
             MetadataValue::F32(1e-6),
         ),
-    ]);
+    ]
+}
+
+fn sample_gemma4v_mmproj() -> (Metadata, Vec<TensorSpec>) {
+    let mmproj = Metadata::from_entries(gemma4v_entries());
     let mut tensors = vec![
         TensorSpec {
             name: "v.patch_embd.weight".to_owned(),
@@ -446,4 +450,86 @@ fn gguf_mmproj_gemma4v_validates_maps_and_synthesizes_vision_config() {
     assert_eq!(vision.image_token_id, 4);
     assert_eq!(vision.eoi_token_id, 5);
     assert_eq!(vision.num_layers, 1);
+}
+
+#[test]
+fn gguf_mmproj_gemma4v_rejects_a_misshapen_tensor_and_indivisible_heads() {
+    let (mmproj, mut tensors) = sample_gemma4v_mmproj();
+    let ffn_up = tensors
+        .iter_mut()
+        .find(|tensor| tensor.name == "v.blk.0.ffn_up.weight")
+        .expect("sample has a vision ffn_up");
+    ffn_up.shape = vec![3072, 767];
+    let misshapen = Gemma4VisionProjector.validate(&mmproj, &tensors);
+    assert_eq!(
+        misshapen.map_err(|error| error.code),
+        Err(ErrorCode::InvalidInput)
+    );
+
+    let (_, tensors) = sample_gemma4v_mmproj();
+    let mut entries = gemma4v_entries();
+    for (key, value) in &mut entries {
+        if key == "clip.vision.attention.head_count" {
+            *value = MetadataValue::U32(7);
+        }
+    }
+    let indivisible = Metadata::from_entries(entries);
+    assert_eq!(
+        Gemma4VisionProjector
+            .validate(&indivisible, &tensors)
+            .map_err(|error| error.code),
+        Err(ErrorCode::InvalidInput)
+    );
+}
+
+#[test]
+fn gguf_config_rejects_metadata_missing_a_required_key() {
+    let arch = "gemma-embedding2";
+    let entries: Vec<_> = sample_gguf_metadata_entries(arch)
+        .into_iter()
+        .filter(|(key, _)| key != &format!("{arch}.embedding_length"))
+        .collect();
+    let metadata = Metadata::from_entries(entries);
+    let tensors = vec![TensorSpec {
+        name: "token_embd.weight".to_owned(),
+        shape: vec![262_144, 512],
+        ty: GgufType::Bf16,
+    }];
+    assert_eq!(
+        GemmaEmbedding2Gguf
+            .config(&metadata, &tensors, None)
+            .map(|_| ())
+            .map_err(|error| error.code),
+        Err(ErrorCode::InvalidInput)
+    );
+}
+
+#[test]
+fn gguf_validation_rejects_a_short_window_pattern_and_causal_checkpoints() {
+    let arch = "gemma-embedding2";
+    let pattern = format!("{arch}.attention.sliding_window_pattern");
+    let causal = format!("{arch}.attention.causal");
+    let replaced = |key: &str, value: MetadataValue| {
+        let mut entries: Vec<_> = sample_gguf_metadata_entries(arch)
+            .into_iter()
+            .filter(|(name, _)| name != key)
+            .collect();
+        entries.push((key.to_owned(), value));
+        Metadata::from_entries(entries)
+    };
+    let code = |metadata: &Metadata| {
+        GemmaEmbedding2Gguf
+            .validate(metadata, &[])
+            .map_err(|error| error.code)
+    };
+    assert_eq!(code(&replaced(&causal, MetadataValue::Bool(false))), Ok(()));
+    let short = MetadataValue::Array(vec![MetadataValue::Bool(true); 23]);
+    assert_eq!(
+        code(&replaced(&pattern, short)),
+        Err(ErrorCode::InvalidInput)
+    );
+    assert_eq!(
+        code(&replaced(&causal, MetadataValue::Bool(true))),
+        Err(ErrorCode::Unsupported)
+    );
 }

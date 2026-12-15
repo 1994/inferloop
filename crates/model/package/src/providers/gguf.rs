@@ -11,6 +11,16 @@ pub struct GgufAdapters {
 }
 
 impl GgufAdapters {
+    /// The keys of every registered text architecture, in registration order.
+    pub(crate) fn architecture_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.architectures.iter().map(|adapter| adapter.name())
+    }
+
+    /// The keys of every registered mmproj projector, in registration order.
+    pub(crate) fn projector_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.projectors.iter().map(|adapter| adapter.name())
+    }
+
     /// Whether a text architecture adapter for `name` is already registered.
     #[must_use]
     pub fn contains_architecture(&self, name: &str) -> bool {

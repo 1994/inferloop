@@ -8,4 +8,5 @@ mod package_reads;
 mod package_source;
 mod prompt_input;
 mod registry;
+mod support_matrix;
 mod vision_input;

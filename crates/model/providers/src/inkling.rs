@@ -14,8 +14,9 @@ use infer_ir::{
     PositionSpec, StateKind, StateRequirement, Topology,
 };
 use infer_model_recipes::block_residual::lower;
-use infer_models::ModelFamily;
-use infer_models::gguf::GgufArchitecture;
+use infer_models::MlxLayout;
+use infer_models::gguf::{GgufArchitecture, GgufProjector};
+use infer_models::{FormatSupport, ModelFamily};
 use infer_spi::{ImportedModel, ModelProvider, ProviderMetadata, SPI_VERSION};
 use serde::Deserialize;
 use std::num::NonZeroU64;
@@ -286,9 +287,16 @@ impl ModelProvider for InklingProvider {
 }
 
 impl ModelFamily for InklingProvider {
-    fn gguf_architectures(&self) -> &'static [&'static dyn GgufArchitecture] {
-        const ADAPTERS: &[&dyn GgufArchitecture] = &[&gguf::INKLING2_LOOP];
-        ADAPTERS
+    fn gguf_architectures(&self) -> FormatSupport<dyn GgufArchitecture> {
+        FormatSupport::Adapters(&[&gguf::INKLING2_LOOP])
+    }
+    fn gguf_projectors(&self) -> FormatSupport<dyn GgufProjector> {
+        FormatSupport::Unsupported("text-only family: it has no vision encoder to project")
+    }
+    fn mlx_architectures(&self) -> FormatSupport<MlxLayout> {
+        FormatSupport::Unsupported(
+            "not mapped: no MLX checkpoint of this family has been converted and validated",
+        )
     }
 }
 
