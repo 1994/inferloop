@@ -57,7 +57,7 @@ IQ1/IQ2/IQ3、Q2_0、MXFP4、NVFP4 是向量量化或查表格式：几个值共
 
 - **专家权重保留原始 GGML block**，由 kernel 直接解码；GGUF 的每专家输出 `*.scale` 绑定为专家视图的输出 scale，IR 与 CPU 参考按 `scale[e] * (W_e x)` 实现。
 - **dense 投影**中出现的少量此类张量走“解码 → 8-bit code”路径。
-- `decode_span` 仍为每种格式写一个分支，它是 CPU 参考与 dense 路径的唯一来源；码本表只在 `infer_ir::ggml_codebooks` 定义一次，由 kernel-api 生成给 shader，不手抄第二份。
+- `decode_span` 仍为每种格式写一个分支，它是 CPU 参考与 dense 路径的唯一来源；码本表只在 `infer-ggml-tables` 定义一次，由 kernel-api 生成给 shader，不手抄第二份。
 
 ## 17.4 MLX
 

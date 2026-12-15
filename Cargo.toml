@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/foundation/core",
     "crates/foundation/ir",
+    "crates/foundation/ggml-tables",
     "crates/foundation/spi",
     "crates/foundation/sampling",
     "crates/foundation/speculation",
@@ -48,6 +49,7 @@ members = [
 default-members = [
     "crates/foundation/core",
     "crates/foundation/ir",
+    "crates/foundation/ggml-tables",
     "crates/foundation/spi",
     "crates/foundation/sampling",
     "crates/foundation/speculation",
@@ -152,6 +154,7 @@ tower = { version = "0.5", features = ["util"] }
 infer-core = { version = "=0.1.0", path = "crates/foundation/core" }
 infer-format = { version = "=0.1.0", path = "crates/model/format" }
 infer-ir = { version = "=0.1.0", path = "crates/foundation/ir" }
+infer-ggml-tables = { version = "=0.1.0", path = "crates/foundation/ggml-tables" }
 infer-spi = { version = "=0.1.0", path = "crates/foundation/spi" }
 infer-sampling = { version = "=0.1.0", path = "crates/foundation/sampling" }
 infer-speculation = { version = "=0.1.0", path = "crates/foundation/speculation" }

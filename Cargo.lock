@@ -1827,6 +1827,7 @@ name = "infer-format"
 version = "0.1.0"
 dependencies = [
  "infer-core",
+ "infer-ggml-tables",
  "infer-ir",
  "serde",
  "serde_json",
@@ -1870,6 +1871,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "infer-ggml-tables"
+version = "0.1.0"
+
+[[package]]
 name = "infer-gpu-api"
 version = "0.1.0"
 dependencies = [
@@ -1892,6 +1897,7 @@ name = "infer-kernel-api"
 version = "0.1.0"
 dependencies = [
  "infer-core",
+ "infer-ggml-tables",
  "infer-ir",
  "infer-spi",
 ]

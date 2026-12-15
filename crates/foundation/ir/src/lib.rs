@@ -52,7 +52,7 @@ pub use hardware::{
     GROUPED_INT_SPAN, GroupedIntFormat, HardwareCompatibilityRow, HardwareKernelMatrix,
     KernelCompatibilityEntry, KernelTierCapability, KernelTierStatus, KvCacheEncoding,
     MetalCapabilities, MetalRequirements, NvidiaArchitecture, NvidiaCapabilities,
-    SpeculationCapability, VendorLib, VendorLibAvailability, format_cuda_driver, ggml_codebooks,
+    SpeculationCapability, VendorLib, VendorLibAvailability, format_cuda_driver,
 };
 pub use image::{
     EncodedImageInfo, EncodedImageInput, ImageEncoding, ImageInput, ImageNormalization,

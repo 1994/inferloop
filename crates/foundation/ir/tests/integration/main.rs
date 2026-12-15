@@ -1,6 +1,5 @@
 mod device_timing;
 mod fusion;
-mod ggml_codebooks;
 mod graph_input;
 mod hardware;
 mod kernel_catalog;

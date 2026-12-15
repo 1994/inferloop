@@ -118,8 +118,20 @@ def dependency_tables(manifest):
 def check_ownership(member, dependencies):
     """Production dependencies must preserve model, compiler, backend and service ownership."""
     internal = {name for name in dependencies if name.startswith("infer-")}
-    foundation = {"infer-core", "infer-ir", "infer-spi", "infer-sampling", "infer-speculation"}
+    foundation = {
+        "infer-core",
+        "infer-ir",
+        "infer-spi",
+        "infer-sampling",
+        "infer-speculation",
+        "infer-ggml-tables",
+    }
     contracts = {"infer-gpu-api", "infer-kernel-api"}
+    if member == "crates/foundation/ggml-tables":
+        require(
+            not internal,
+            f"{member}: the codebooks are pure data and depend on no workspace crate",
+        )
     if member == "crates/foundation/sampling":
         require(
             not internal - {"infer-core", "infer-ir"},
@@ -179,8 +191,8 @@ def check_ownership(member, dependencies):
         )
     if member == "crates/model/format":
         require(
-            not internal - {"infer-core", "infer-ir"},
-            f"{member}: container formats depend only on infer-core and infer-ir",
+            not internal - {"infer-core", "infer-ir", "infer-ggml-tables"},
+            f"{member}: container formats depend only on infer-core, infer-ir and the codebooks",
         )
     if member == "crates/model/compiler":
         require(
