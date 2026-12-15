@@ -215,6 +215,21 @@ class TargetTest(unittest.TestCase):
             self.assertTrue(any("extra.rs" in problem for problem in problems))
 
 
+class CrateKeyTest(unittest.TestCase):
+    def test_crates_of_one_directory_name_are_counted_apart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for group, cases in (("foundation", 2), ("service", 3)):
+                crate = root / "crates" / group / "spi"
+                (crate / "src" / "tests").mkdir(parents=True)
+                (crate / "Cargo.toml").write_text('[package]\nname = "spi"\n')
+                (crate / "src" / "lib.rs").write_text("#[cfg(test)]\nmod tests;\n")
+                (crate / "src" / "tests" / "mod.rs").write_text("#[test]\nfn a() {}\n" * cases)
+            inventory, _ignored, _gated, _mounts = module.count_crates(root)
+            self.assertEqual(inventory["foundation/spi"]["src_near"], 2)
+            self.assertEqual(inventory["service/spi"]["src_near"], 3)
+
+
 class IgnoreTaxonomyTest(unittest.TestCase):
     def build(self, directory, source):
         root = Path(directory)
