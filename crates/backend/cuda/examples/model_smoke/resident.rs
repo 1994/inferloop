@@ -1,5 +1,6 @@
 //! Model bindings for the CUDA-resident token graph.
 use super::Model;
+use infer_backend_cuda::diagnostics::GraphProfileScope;
 use infer_backend_cuda::loading::load_kv_scales;
 use infer_backend_cuda::resident::{
     DeviceProgram, FusionWeights, NarrowElement, ProgramWeights, PromptScratchRegistry,
@@ -59,6 +60,8 @@ pub fn prepare(
         ple_staging: None,
         exact_lm_head: None,
         device_timing: DeviceTimingMode::Off,
+        graph_profile: None,
+        graph_scope: GraphProfileScope::Node,
     };
     if model.fp8_kv {
         weights.kv_scales = kv_scales(model)?;

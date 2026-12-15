@@ -5,6 +5,7 @@ mod projection_weights;
 mod quantization;
 mod rounded_projection;
 
+use infer_backend_cuda::diagnostics::GraphProfileScope;
 use infer_backend_cuda::mlp::ProjectionWeight;
 use infer_backend_cuda::resident::NarrowElement;
 use infer_backend_cuda::tuning::resident_gemm::ResidentTuningSession;
@@ -81,6 +82,8 @@ fn empty_check_weights(device: &CudaDevice) -> ProgramWeights {
         ple_staging: None,
         exact_lm_head: None,
         device_timing: DeviceTimingMode::Off,
+        graph_profile: None,
+        graph_scope: GraphProfileScope::Node,
     }
 }
 

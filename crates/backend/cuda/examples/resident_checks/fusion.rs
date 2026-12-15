@@ -1,3 +1,4 @@
+use infer_backend_cuda::diagnostics::GraphProfileScope;
 use infer_backend_cuda::mlp::Matrix;
 use infer_backend_cuda::resident::NarrowElement;
 use infer_backend_cuda::strategy::default_tiling;
@@ -135,5 +136,7 @@ fn weights(device: &CudaDevice, d: usize, id: TensorId) -> Result<ProgramWeights
         ple_staging: None,
         exact_lm_head: None,
         device_timing: DeviceTimingMode::Off,
+        graph_profile: None,
+        graph_scope: GraphProfileScope::Node,
     })
 }
