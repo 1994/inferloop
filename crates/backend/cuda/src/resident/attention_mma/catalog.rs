@@ -3,6 +3,7 @@ use crate::kernel_source::runtime::bf16;
 use crate::resident::ProgramWeights;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Arch;
+use infer_cuda_kernels::contract::catalog::ATTENTION_PREFILL_FLASHINFER_BF16;
 use infer_ir::{DataflowGraph, TensorOp};
 use serde::{Deserialize, Serialize};
 use std::mem::size_of;
@@ -16,7 +17,8 @@ pub const DIM: usize = 256;
 pub const HEAD_DIM_64: usize = 64;
 pub const HEAD_DIM_128: usize = 128;
 pub const HEAD_DIM_256: usize = 256;
-pub const LANE_MULTIPLE: usize = 64;
+/// Query rows one launch covers whole tiles of, as the catalog cell declares.
+pub const LANE_MULTIPLE: usize = ATTENTION_PREFILL_FLASHINFER_BF16.geometry.lane_multiple;
 pub const OPERANDS: usize = 5;
 pub const USED_WORDS: usize = 8;
 pub const METADATA_FIELDS: usize = 3;
@@ -42,7 +44,7 @@ impl Variant {
     #[must_use]
     pub fn candidates(architecture: &str) -> &'static [Self] {
         if Arch::from_sm_name(architecture)
-            .is_some_and(|arch| arch.hardware_support().kernels.flashinfer_prefill)
+            .is_some_and(|arch| arch.runs(&ATTENTION_PREFILL_FLASHINFER_BF16))
         {
             &[Self::FlashInfer]
         } else {
@@ -70,7 +72,10 @@ pub fn geometry(heads: usize, kv_heads: usize, dim: usize, lanes: usize, window:
     heads > 0
         && kv_heads > 0
         && heads.is_multiple_of(kv_heads)
-        && matches!(dim, HEAD_DIM_64 | HEAD_DIM_128 | HEAD_DIM_256)
+        && ATTENTION_PREFILL_FLASHINFER_BF16
+            .geometry
+            .head_dims
+            .contains(dim)
         && lanes > 0
         && lanes.is_multiple_of(LANE_MULTIPLE)
         && i32::try_from(lanes).is_ok()

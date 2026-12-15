@@ -18,6 +18,7 @@ use crate::tuning::attention::shared::select as shared_select;
 use crate::tuning::attention::vector::select as vector_select;
 use crate::tuning::attention::vector_combined::select as vector_combined_select;
 use infer_core::{Result, TensorId};
+use infer_cuda_kernels::contract::catalog::SPARSE_ATTENTION_FLASHINFER_QSA;
 use infer_cuda_kernels::contract::{
     Arch, Attention, DecodeBuffers, DecodePlan, Partials as ContractPartials, QSA_MAX_SPLITS,
     Recording, SparseQsaScratch, SplitDecodePlan, VerifyDecodeBuffers,
@@ -143,7 +144,7 @@ impl SparseScratch {
         let qsa_enabled = spec.qsa_query_heads > 0
             && flashinfer_qsa_image().is_some()
             && Arch::from_sm_name(&device.profile()?.architecture)
-                .is_some_and(|arch| arch.hardware_support().kernels.flashinfer_qsa);
+                .is_some_and(|arch| arch.runs(&SPARSE_ATTENTION_FLASHINFER_QSA));
         let qsa = if qsa_enabled {
             Some(SparseQsaAlloc::new(
                 device,

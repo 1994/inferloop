@@ -7,10 +7,8 @@ use super::super::tiles::{
 };
 use crate::device::DeviceProfile;
 use infer_core::Result;
-use infer_cuda_kernels::contract::target::{
-    Arch, CUDA_11_8, CUDA_12_4, CUDA_12_8, CUDA_13_2, VendorLibAvailability,
-};
-use infer_ir::KernelTierStatus;
+use infer_cuda_kernels::contract::target::{Arch, CUDA_11_8, CUDA_12_4, CUDA_12_8, CUDA_13_2};
+use infer_ir::{KernelTierStatus, VendorLibAvailability};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const SPEEDUP_EPSILON: f32 = 1e-4;

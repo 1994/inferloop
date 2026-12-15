@@ -7,6 +7,7 @@ mod execution;
 mod fusion;
 mod hardware;
 mod image;
+pub mod kernel_catalog;
 mod model;
 mod multimodal;
 mod pipeline;
@@ -44,14 +45,14 @@ pub use execution::{
     TaskOutput,
 };
 pub use fusion::{FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm};
-pub use hardware::ggml_codebooks;
 pub use hardware::{
     AffineFormat, BackendFormats, BackendKind, BackendRequirements, CapabilityRequirements,
-    CheckpointFormat, CodeOffset, CudaRequirements, DeviceBackend, DeviceCapabilities,
-    DeviceIdentity, ExecutableEncoding, GROUPED_INT_MAX_GROUPS, GROUPED_INT_SPAN, GroupedIntFormat,
-    HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry, KernelTierCapability,
-    KernelTierStatus, KvCacheEncoding, MetalCapabilities, MetalRequirements, NvidiaArchitecture,
-    NvidiaCapabilities, SpeculationCapability,
+    CheckpointFormat, CodeOffset, ComputeCapability, CudaRequirements, DeviceBackend,
+    DeviceCapabilities, DeviceIdentity, ExecutableEncoding, GROUPED_INT_MAX_GROUPS,
+    GROUPED_INT_SPAN, GroupedIntFormat, HardwareCompatibilityRow, HardwareKernelMatrix,
+    KernelCompatibilityEntry, KernelTierCapability, KernelTierStatus, KvCacheEncoding,
+    MetalCapabilities, MetalRequirements, NvidiaArchitecture, NvidiaCapabilities,
+    SpeculationCapability, VendorLib, VendorLibAvailability, format_cuda_driver, ggml_codebooks,
 };
 pub use image::{
     EncodedImageInfo, EncodedImageInput, ImageEncoding, ImageInput, ImageNormalization,

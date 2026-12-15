@@ -4,6 +4,7 @@
 pub mod attention;
 pub mod block_residual;
 pub mod buffer;
+pub mod catalog;
 pub mod draft;
 pub mod encoder;
 pub mod geometry;

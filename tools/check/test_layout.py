@@ -10,6 +10,7 @@ from layout import (
     check_cuda_host_ratchet,
     check_frontdoor_model_blindness,
     check_host_architecture_names,
+    check_kernel_catalog_declarations,
     check_ownership,
     check_single_public_paths,
     check_workload_blindness,
@@ -142,6 +143,26 @@ class HostBoundaryTests(unittest.TestCase):
         (frontdoor / "bad.rs").write_text("use infer_models::prepare_gemma4_image;\n")
         with self.assertRaisesRegex(SystemExit, "model-agnostic"):
             check_frontdoor_model_blindness(root)
+
+    def test_kernel_cells_live_only_in_catalog_declarations(self):
+        root = self.tree("")
+        catalog = root / "crates/backend/cuda-kernels/src/contract"
+        catalog.mkdir(parents=True)
+        (catalog / "catalog.rs").write_text(
+            "pub const A: KernelCell = KernelCell { framework: Framework::Aot, "
+            'id: CellId::new("a") };\n'
+        )
+        host = root / CUDA_HOST
+        (host / "ok.rs").write_text("// Framework::Aot in a comment\nlet c = &A;\n")
+        check_kernel_catalog_declarations(root)
+        for code, advice in (
+            ("if cell.framework == Framework::FlashInfer {}", "not on a cell's framework"),
+            ('let id = CellId::new("a");', "name cells only"),
+            ("let c = KernelCell { ..A };", "declare cells only"),
+        ):
+            (host / "bad.rs").write_text(code)
+            with self.assertRaisesRegex(SystemExit, advice):
+                check_kernel_catalog_declarations(root)
 
 
 if __name__ == "__main__":

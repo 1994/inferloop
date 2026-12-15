@@ -36,6 +36,9 @@ use crate::vision::footprint;
 use crate::vision::patch_width;
 use crate::vision::program::patch_embed_device_pixels;
 use crate::vision::program::patch_embed_device_positions;
+use infer_cuda_kernels::contract::catalog::{
+    ATTENTION_PREFILL_FLASHINFER_BF16, SPARSE_ATTENTION_FLASHINFER_QSA,
+};
 use infer_cuda_kernels::contract::target::HardwareSupport;
 use infer_model_input::MediaLimits;
 use infer_model_input::vision::position_taps;
@@ -1160,8 +1163,8 @@ fn log_hardware_support(profile: &DeviceProfile, support: HardwareSupport) {
         fatbins_sm75 = kernels.fatbins_sm75,
         fatbins_sm80 = kernels.fatbins_sm80,
         pdl_and_clusters = kernels.pdl_and_clusters,
-        flashinfer_prefill = kernels.flashinfer_prefill,
-        flashinfer_qsa = kernels.flashinfer_qsa,
+        flashinfer_prefill = support.arch.runs(&ATTENTION_PREFILL_FLASHINFER_BF16),
+        flashinfer_qsa = support.arch.runs(&SPARSE_ATTENTION_FLASHINFER_QSA),
         simt_attention = kernels.simt_attention,
         native_fp8 = kernels.native_fp8,
         native_nvfp4 = kernels.native_nvfp4,

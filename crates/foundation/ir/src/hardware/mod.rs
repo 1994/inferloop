@@ -6,7 +6,10 @@ pub mod kv_cache;
 pub mod metal;
 use crate::DType;
 pub use affine::AffineFormat;
-pub use cuda::{CudaRequirements, NvidiaArchitecture, NvidiaCapabilities};
+pub use cuda::{
+    ComputeCapability, CudaRequirements, NvidiaArchitecture, NvidiaCapabilities, VendorLib,
+    VendorLibAvailability, format_cuda_driver,
+};
 pub use grouped_int::{CodeOffset, GROUPED_INT_MAX_GROUPS, GROUPED_INT_SPAN, GroupedIntFormat};
 use infer_core::{DeviceId, Error, Result};
 pub use kv_cache::KvCacheEncoding;

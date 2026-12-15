@@ -6,7 +6,9 @@ use crate::kernel_source::kernels;
 use crate::kernel_source::ops::dense_matvec;
 use crate::kernel_source::runtime::DeviceCopy;
 use crate::kernel_source::runtime::{Allocation, DType, Device as Runtime, Element, Transfers};
-use crate::kernel_source::runtime::{Attribute, driver_version};
+use crate::kernel_source::runtime::{
+    Attribute, driver_version, flashinfer_prefill_image, flashinfer_qsa_image,
+};
 use crate::mlp::Matrix;
 use crate::resident::buffers::{Operand, buffer};
 use crate::strategy::LinearTiling;
@@ -16,11 +18,16 @@ use crate::tuning::preparation::driver_identity;
 use cutile::prelude::Tensor;
 use infer_core::{Error as InferError, ErrorCode, Result};
 use infer_cuda_kernels::contract::MatvecGeometry;
-use infer_cuda_kernels::contract::target::{
-    Arch, VendorLibAvailability, cuda_compatibility_matrix as contract_matrix, format_cuda_driver,
+use infer_cuda_kernels::contract::catalog::{
+    FLASHINFER_PREFILL_ARTIFACT, FLASHINFER_QSA_ARTIFACT, catalog,
 };
+use infer_cuda_kernels::contract::target::{Arch, cuda_compatibility_matrix as contract_matrix};
 use infer_cuda_kernels::contract::{Buffer, Kernels, Width};
-use infer_ir::{HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry};
+use infer_ir::kernel_catalog::{ArtifactSet, CellTarget, KernelSelectionStatus, TargetDevice};
+use infer_ir::{
+    HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry,
+    VendorLibAvailability, format_cuda_driver,
+};
 use serde::Serialize;
 use std::any::Any;
 use std::fmt::Display;
@@ -316,6 +323,34 @@ impl CudaDevice {
         let driver = driver_version().unwrap_or(0);
         self.target
             .resolve_compatibility(driver, VendorLibAvailability { cublas, cublas_lt })
+    }
+
+    /// Baseline resolution of every kernel-catalog point on this GPU, active driver, vendor
+    /// libraries and the artifacts this build carries.
+    /// # Errors
+    /// Fails only if the catalog declarations are malformed.
+    pub fn kernel_selections(
+        &self,
+        cublas: bool,
+        cublas_lt: bool,
+    ) -> Result<Vec<KernelSelectionStatus>> {
+        let artifacts = [
+            (FLASHINFER_PREFILL_ARTIFACT, flashinfer_prefill_image()),
+            (FLASHINFER_QSA_ARTIFACT, flashinfer_qsa_image()),
+        ]
+        .into_iter()
+        .filter(|(_, image)| image.is_some())
+        .map(|(name, _)| (name, None))
+        .collect();
+        let target = CellTarget {
+            device: TargetDevice::Cuda {
+                capability: self.target.capability(),
+                driver_api: Some(driver_version().unwrap_or(0)),
+                libraries: VendorLibAvailability { cublas, cublas_lt },
+            },
+            artifacts: ArtifactSet::Present(artifacts),
+        };
+        Ok(catalog()?.selections(&target))
     }
 
     /// # Errors

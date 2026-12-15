@@ -4,6 +4,7 @@ use super::diagnose::{
     DiagnoseReport, EnvironmentSection, FallbackIssue, LibraryDiagnostic, ModelAuditSection,
     PhaseHotspots, RuntimeProbeSection, TuningCacheSummary, u64_to_f64,
 };
+use infer_ir::kernel_catalog::KernelSelectionStatus;
 use infer_ir::{HardwareCompatibilityRow, KernelCompatibilityEntry, KernelTierStatus};
 use std::env::var_os;
 use std::fmt::Write as _;
@@ -113,6 +114,33 @@ fn render_environment(out: &mut String, env: &EnvironmentSection, color: bool) {
     }
     if !env.compatibility.is_empty() {
         render_host_compatibility(out, &env.compatibility, color);
+    }
+    if !env.kernel_selections.is_empty() {
+        render_kernel_selections(out, &env.kernel_selections, color);
+    }
+}
+
+fn render_kernel_selections(out: &mut String, selections: &[KernelSelectionStatus], color: bool) {
+    let _ = writeln!(
+        out,
+        "\n{}",
+        style(color, "1", "[Kernel Catalog (Baseline Resolution)]"),
+    );
+    for selection in selections {
+        let point = format!(
+            "{} {} {}",
+            selection.family, selection.phase, selection.profile
+        );
+        if let (Some(cell), Some(framework)) = (&selection.cell, &selection.framework) {
+            let icon = status_icon(KernelTierStatus::Active, color);
+            let _ = writeln!(out, "  {icon} {point:<34} → {cell} [{framework}]");
+        } else {
+            let icon = status_icon(KernelTierStatus::Unsupported, color);
+            let _ = writeln!(out, "  {icon} {point:<34} → unsupported");
+        }
+        for rejected in &selection.rejected {
+            let _ = writeln!(out, "      ✗ {rejected}");
+        }
     }
 }
 
