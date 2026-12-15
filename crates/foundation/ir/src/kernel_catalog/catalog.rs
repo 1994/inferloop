@@ -5,49 +5,6 @@ use crate::hardware::{KernelCompatibilityEntry, KernelTierStatus};
 use infer_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::result::Result as Outcome;
-
-/// Where a confirmed choice came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EvidenceSource {
-    /// Complete, paired, numerically accepted measurement on this machine.
-    Measured,
-    /// A shipped or cached table record of such a measurement.
-    TableCache,
-}
-
-/// A measured preference for one cell in one scenario, as tuning records it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Evidence {
-    pub cell: String,
-    pub source: EvidenceSource,
-    /// Digest of the cell's artifact the measurement ran; absent for cells without one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact: Option<String>,
-}
-
-/// How a resolution was decided.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResolutionSource {
-    Measured,
-    TableCache,
-    /// The first eligible cell in declaration order.
-    Baseline,
-}
-
-/// Why supplied evidence did not decide a resolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IgnoredEvidence {
-    /// The evidence names no cell of this catalog.
-    UnknownCell,
-    /// The named cell fails a hard constraint here.
-    Ineligible,
-    /// The cell's artifact changed, or its digest is unknown, since the measurement.
-    StaleArtifact,
-}
 
 /// A cell excluded by hard constraints, with every reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,17 +13,15 @@ pub struct RejectedCell {
     pub reasons: Vec<Rejection>,
 }
 
-/// The cell a scenario resolved to, with its provenance.
+/// The cell a scenario resolved to, and why the family's other cells were excluded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolution {
     pub cell: &'static KernelCell,
-    pub source: ResolutionSource,
     /// Cells of the family that failed a hard constraint, in declaration order.
     pub rejected: Vec<RejectedCell>,
-    pub ignored_evidence: Option<IgnoredEvidence>,
 }
 
-/// How one `(family, phase, profile)` point resolves on a device without evidence, for
+/// How one `(family, phase, profile)` point resolves on a device, for
 /// diagnostics: the chosen cell and why each other cell of the family was excluded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,9 +91,11 @@ impl KernelCatalog {
         let mut points = Vec::new();
         for cell in &self.cells {
             for phase in cell.phases.iter() {
-                let point = (cell.family, phase, cell.contract.profile);
-                if !points.contains(&point) {
-                    points.push(point);
+                for &profile in cell.contract.profiles {
+                    let point = (cell.family, phase, profile);
+                    if !points.contains(&point) {
+                        points.push(point);
+                    }
                 }
             }
         }
@@ -152,7 +109,7 @@ impl KernelCatalog {
                     kv: None,
                     attention: None,
                 };
-                let (chosen, rejected) = match self.resolve(&scenario, target, None) {
+                let (chosen, rejected) = match self.resolve(&scenario, target) {
                     Ok(resolution) => (Some(resolution.cell), resolution.rejected),
                     Err(_) => (None, self.rejections(&scenario, target)),
                 };
@@ -178,19 +135,15 @@ impl KernelCatalog {
             .collect()
     }
 
-    /// Resolve `scenario` on `target`: hard constraints first, then complete evidence for an
-    /// eligible cell whose artifact is unchanged, then declaration order.
+    /// Resolve `scenario` on `target`: the first cell in declaration order that passes every
+    /// hard constraint. Measured evidence joins this rule with the tuning migration, once cell
+    /// artifacts carry digests that can invalidate it.
     /// # Errors
     /// Returns an unsupported error listing every cell's reasons when no cell is eligible; a
     /// cell of another numeric contract is never substituted.
-    pub fn resolve(
-        &self,
-        scenario: &CellScenario<'_>,
-        target: &CellTarget,
-        evidence: Option<&Evidence>,
-    ) -> Result<Resolution> {
+    pub fn resolve(&self, scenario: &CellScenario<'_>, target: &CellTarget) -> Result<Resolution> {
         let (eligible, rejected) = self.partition(scenario, target);
-        let Some(&baseline) = eligible.first() else {
+        let Some(&cell) = eligible.first() else {
             return Err(Error::unsupported(format!(
                 "no {} cell for {} {}: {}",
                 scenario.family.as_str(),
@@ -199,21 +152,7 @@ impl KernelCatalog {
                 describe(&rejected)
             )));
         };
-        let confirmed = evidence.map(|evidence| {
-            self.confirm(evidence, &eligible, target)
-                .map(|cell| (cell, ResolutionSource::from(evidence.source)))
-        });
-        let (cell, source, ignored_evidence) = match confirmed {
-            Some(Ok((cell, source))) => (cell, source, None),
-            Some(Err(ignored)) => (baseline, ResolutionSource::Baseline, Some(ignored)),
-            None => (baseline, ResolutionSource::Baseline, None),
-        };
-        Ok(Resolution {
-            cell,
-            source,
-            rejected,
-            ignored_evidence,
-        })
+        Ok(Resolution { cell, rejected })
     }
 
     /// The family's cells split into eligible ones and rejected ones, both in declaration order.
@@ -244,38 +183,6 @@ impl KernelCatalog {
 
     fn rejections(&self, scenario: &CellScenario<'_>, target: &CellTarget) -> Vec<RejectedCell> {
         self.partition(scenario, target).1
-    }
-
-    fn confirm(
-        &self,
-        evidence: &Evidence,
-        eligible: &[&'static KernelCell],
-        target: &CellTarget,
-    ) -> Outcome<&'static KernelCell, IgnoredEvidence> {
-        let named = self
-            .get(&evidence.cell)
-            .ok_or(IgnoredEvidence::UnknownCell)?;
-        let cell = eligible
-            .iter()
-            .copied()
-            .find(|cell| cell.id == named.id)
-            .ok_or(IgnoredEvidence::Ineligible)?;
-        let current = cell.artifact.map(|name| target.artifacts.digest(name));
-        let fresh = match (current, evidence.artifact.as_deref()) {
-            (None, None) => true,
-            (Some(Some(current)), Some(measured)) => current == measured,
-            _ => false,
-        };
-        fresh.then_some(cell).ok_or(IgnoredEvidence::StaleArtifact)
-    }
-}
-
-impl From<EvidenceSource> for ResolutionSource {
-    fn from(source: EvidenceSource) -> Self {
-        match source {
-            EvidenceSource::Measured => Self::Measured,
-            EvidenceSource::TableCache => Self::TableCache,
-        }
     }
 }
 
@@ -340,7 +247,12 @@ fn validate(cell: &KernelCell) -> Result<()> {
     if !well_formed
         || cell.family.as_str().is_empty()
         || cell.label.is_empty()
-        || cell.contract.profile.is_empty()
+        || cell.contract.profiles.is_empty()
+        || cell
+            .contract
+            .profiles
+            .iter()
+            .any(|profile| profile.is_empty())
         || cell.phases.is_empty()
         || cell.geometry.lane_multiple == 0
         || !dims(cell.geometry.head_dims)

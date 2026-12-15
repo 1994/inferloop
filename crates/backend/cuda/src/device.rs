@@ -339,8 +339,7 @@ impl CudaDevice {
             (FLASHINFER_QSA_ARTIFACT, flashinfer_qsa_image()),
         ]
         .into_iter()
-        .filter(|(_, image)| image.is_some())
-        .map(|(name, _)| (name, None))
+        .filter_map(|(name, image)| image.map(|_| name))
         .collect();
         let target = CellTarget {
             device: TargetDevice::Cuda {

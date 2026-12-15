@@ -11,11 +11,12 @@ use super::catalog::{
     SPARSE_ATTENTION_FLASHINFER_QSA, SPARSE_ATTENTION_PAGED,
 };
 use infer_core::{Error, Result};
-use infer_ir::kernel_catalog::{ArtifactSet, CellTarget, KernelCell, TargetDevice};
+use infer_ir::kernel_catalog::{
+    ArtifactSet, CellTarget, CudaTargets, KernelCell, Rejection, TargetDevice,
+};
 use infer_ir::{
     ComputeCapability, DType, HardwareCompatibilityRow, HardwareKernelMatrix,
     KernelCompatibilityEntry, KernelTierCapability, KernelTierStatus, VendorLibAvailability,
-    format_cuda_driver,
 };
 
 /// Compute capability of the device the kernels run on.
@@ -70,8 +71,9 @@ pub(crate) const NATIVE_FP4: ComputeCapability = ComputeCapability::new(10, 0);
 const FATBIN_SM75_MIN: u32 = FATBIN_SM75.number();
 const FATBIN_SM80_MIN: u32 = FATBIN_SM80.number();
 const NATIVE_FP8_MIN_SM: u32 = NATIVE_FP8.number();
-/// Minimum compute capability for Hopper+ PDL and thread-block clusters.
-const SM90_MIN: u32 = 90;
+/// Oldest architecture with programmatic dependent launch and thread-block clusters (`sm_90+`).
+const PDL_AND_CLUSTERS: ComputeCapability = ComputeCapability::new(9, 0);
+const SM90_MIN: u32 = PDL_AND_CLUSTERS.number();
 const NATIVE_FP4_MIN_SM: u32 = NATIVE_FP4.number();
 /// Tensor Core generations keyed from architectural compute capability thresholds.
 const TC_GEN_1: u16 = 1;
@@ -150,10 +152,10 @@ pub struct KernelSupport {
 pub struct FeatureRule {
     pub family: &'static str,
     pub recipe: &'static str,
-    pub min_sm: u32,
+    pub min: ComputeCapability,
     pub min_driver_api: u32,
     pub fast_variant: &'static str,
-    pub fallback_min_sm: u32,
+    pub fallback_min: ComputeCapability,
     pub fallback_driver_api: u32,
     pub fallback_variant: &'static str,
 }
@@ -219,10 +221,10 @@ pub const COMPATIBILITY: &[CompatibilityRow] = &[
     CompatibilityRow::Feature(FeatureRule {
         family: "pdl_and_clusters",
         recipe: "any",
-        min_sm: SM90_MIN,
+        min: PDL_AND_CLUSTERS,
         min_driver_api: CUDA_12_0,
         fast_variant: "griddepcontrol (PDL)",
-        fallback_min_sm: FATBIN_SM75_MIN,
+        fallback_min: FATBIN_SM75,
         fallback_driver_api: CUDA_11_8,
         fallback_variant: "standard launch",
     }),
@@ -568,35 +570,38 @@ impl Arch {
     }
 
     fn evaluate_feature(self, driver_api: u32, rule: &FeatureRule) -> KernelCompatibilityEntry {
-        let sm = self.compute_capability();
+        let capability = self.capability();
         let mut blockers = Vec::new();
-        if sm < rule.min_sm {
-            blockers.push(format!(
-                "requires sm_{}+ (got {})",
-                rule.min_sm,
-                self.name()
-            ));
+        if capability < rule.min {
+            blockers.push(Rejection::Architecture {
+                required: CudaTargets::From(rule.min),
+                found: capability,
+            });
         }
         if driver_api < rule.min_driver_api {
-            blockers.push(format!(
-                "requires {}+ (got {})",
-                format_cuda_driver(rule.min_driver_api),
-                format_cuda_driver(driver_api)
-            ));
+            blockers.push(Rejection::Driver {
+                required: rule.min_driver_api,
+                found: driver_api,
+            });
         }
         let (status, variant) = if blockers.is_empty() {
             (KernelTierStatus::Active, rule.fast_variant)
-        } else if sm >= rule.fallback_min_sm && driver_api >= rule.fallback_driver_api {
+        } else if capability >= rule.fallback_min && driver_api >= rule.fallback_driver_api {
             (KernelTierStatus::Fallback, rule.fallback_variant)
         } else {
             (KernelTierStatus::Unsupported, "unsupported")
         };
+        let reason = blockers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
         KernelCompatibilityEntry {
             family: rule.family.to_owned(),
             recipe: rule.recipe.to_owned(),
             status,
             variant: variant.to_owned(),
-            reason: (!blockers.is_empty()).then(|| blockers.join("; ")),
+            reason: (!blockers.is_empty()).then_some(reason),
         }
     }
 

@@ -1,15 +1,14 @@
 use infer_core::Result;
 use infer_ir::kernel_catalog::{
     ArtifactSet, AttentionGeometry, CellFamily, CellGeometry, CellId, CellRequirements,
-    CellScenario, CellTarget, CudaCellRequirements, CudaTargets, DimSet, Evidence, EvidenceSource,
-    Framework, IgnoredEvidence, KernelCatalog, KernelCell, NumericContract, Phase, Phases,
-    Rejection, ResolutionSource, TargetDevice,
+    CellScenario, CellTarget, CudaCellRequirements, CudaTargets, DimSet, Framework, KernelCatalog,
+    KernelCell, NumericContract, Phase, Phases, Rejection, TargetDevice,
 };
 use infer_ir::{
     ComputeCapability, KernelCompatibilityEntry, KernelTierStatus, KvCacheEncoding, VendorLib,
     VendorLibAvailability,
 };
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 const ATTENTION: CellFamily = CellFamily::new("attention");
 const AMPERE: ComputeCapability = ComputeCapability::new(8, 0);
@@ -33,7 +32,7 @@ const SPECIALIZED_PREFILL: KernelCell = KernelCell {
     label: "specialized prefill",
     phases: Phases::of(&[Phase::Prefill]),
     contract: NumericContract {
-        profile: "bf16",
+        profiles: &["bf16"],
         kv: &[KvCacheEncoding::Fp8E4m3],
     },
     geometry: CellGeometry {
@@ -53,7 +52,7 @@ const PORTABLE: KernelCell = KernelCell {
     label: "portable split-kv",
     phases: Phases::ALL,
     contract: NumericContract {
-        profile: "bf16",
+        profiles: &["bf16"],
         kv: &[
             KvCacheEncoding::F32,
             KvCacheEncoding::Bf16,
@@ -69,7 +68,7 @@ const PORTABLE: KernelCell = KernelCell {
 const CANONICAL: KernelCell = KernelCell {
     id: CellId::new("attention.canonical"),
     contract: NumericContract {
-        profile: "canonical-f32",
+        profiles: &["canonical-f32"],
         kv: &[KvCacheEncoding::Fp8E4m3],
     },
     ..PORTABLE
@@ -81,14 +80,14 @@ fn catalog() -> Result<KernelCatalog> {
     KernelCatalog::new(CELLS.iter().copied())
 }
 
-fn target(capability: ComputeCapability, digest: Option<&str>) -> CellTarget {
+fn target(capability: ComputeCapability) -> CellTarget {
     CellTarget {
         device: TargetDevice::Cuda {
             capability,
             driver_api: Some(13_000),
             libraries: VendorLibAvailability::all(),
         },
-        artifacts: ArtifactSet::Present(BTreeMap::from([(SPECIALIZED, digest.map(str::to_owned))])),
+        artifacts: ArtifactSet::Present(BTreeSet::from([SPECIALIZED])),
     }
 }
 
@@ -110,10 +109,9 @@ const fn prefill(head_dim: usize, kv: KvCacheEncoding) -> CellScenario<'static> 
 fn different_devices_resolve_one_scenario_to_different_cells() -> Result<()> {
     let catalog = catalog()?;
     let scenario = prefill(128, KvCacheEncoding::Fp8E4m3);
-    let hopper = catalog.resolve(&scenario, &target(HOPPER, None), None)?;
+    let hopper = catalog.resolve(&scenario, &target(HOPPER))?;
     assert_eq!(hopper.cell.id, SPECIALIZED_PREFILL.id);
-    assert_eq!(hopper.source, ResolutionSource::Baseline);
-    let blackwell = catalog.resolve(&scenario, &target(BLACKWELL, None), None)?;
+    let blackwell = catalog.resolve(&scenario, &target(BLACKWELL))?;
     assert_eq!(blackwell.cell.id, PORTABLE.id);
     let specialized = &blackwell.rejected[0];
     assert_eq!(specialized.cell, SPECIALIZED_PREFILL.id);
@@ -134,7 +132,7 @@ fn different_devices_resolve_one_scenario_to_different_cells() -> Result<()> {
 #[test]
 fn one_device_serves_each_phase_and_shape_from_the_cell_that_covers_it() -> Result<()> {
     let catalog = catalog()?;
-    let hopper = target(HOPPER, None);
+    let hopper = target(HOPPER);
     let decode = CellScenario {
         phase: Phase::Decode,
         ..prefill(128, KvCacheEncoding::Fp8E4m3)
@@ -150,7 +148,7 @@ fn one_device_serves_each_phase_and_shape_from_the_cell_that_covers_it() -> Resu
             Rejection::HeadDim(512),
         ),
     ] {
-        let resolution = catalog.resolve(&scenario, &hopper, None)?;
+        let resolution = catalog.resolve(&scenario, &hopper)?;
         assert_eq!(resolution.cell.id, PORTABLE.id);
         assert_eq!(resolution.rejected[0].reasons, vec![reason]);
     }
@@ -160,9 +158,9 @@ fn one_device_serves_each_phase_and_shape_from_the_cell_that_covers_it() -> Resu
 #[test]
 fn missing_artifacts_and_libraries_are_rejected_before_loading() -> Result<()> {
     let catalog = catalog()?;
-    let mut hopper = target(HOPPER, None);
-    hopper.artifacts = ArtifactSet::Present(BTreeMap::new());
-    let resolution = catalog.resolve(&prefill(128, KvCacheEncoding::Fp8E4m3), &hopper, None)?;
+    let mut hopper = target(HOPPER);
+    hopper.artifacts = ArtifactSet::Present(BTreeSet::new());
+    let resolution = catalog.resolve(&prefill(128, KvCacheEncoding::Fp8E4m3), &hopper)?;
     assert_eq!(resolution.cell.id, PORTABLE.id);
     assert_eq!(
         resolution.rejected[0].reasons,
@@ -212,7 +210,7 @@ fn no_eligible_cell_is_an_explicit_error_never_another_contract() -> Result<()> 
         ..prefill(128, KvCacheEncoding::Fp8E4m3)
     };
     let error = catalog
-        .resolve(&scenario, &target(HOPPER, None), None)
+        .resolve(&scenario, &target(HOPPER))
         .expect_err("no fp16 cell");
     let message = error.to_string();
     assert!(
@@ -223,62 +221,9 @@ fn no_eligible_cell_is_an_explicit_error_never_another_contract() -> Result<()> 
     let old = CellTarget::cuda_architecture(ComputeCapability::new(7, 5));
     assert!(
         catalog
-            .resolve(&prefill(128, KvCacheEncoding::Fp8E4m3), &old, None)
+            .resolve(&prefill(128, KvCacheEncoding::Fp8E4m3), &old)
             .is_err()
     );
-    Ok(())
-}
-
-#[test]
-fn evidence_decides_only_for_an_eligible_cell_with_an_unchanged_artifact() -> Result<()> {
-    let catalog = catalog()?;
-    let scenario = prefill(128, KvCacheEncoding::Fp8E4m3);
-    let measured = |cell: &str, artifact: Option<&str>| Evidence {
-        cell: cell.to_owned(),
-        source: EvidenceSource::Measured,
-        artifact: artifact.map(str::to_owned),
-    };
-    let hopper = target(HOPPER, Some("digest-a"));
-    let portable = catalog.resolve(
-        &scenario,
-        &hopper,
-        Some(&measured(PORTABLE.id.as_str(), None)),
-    )?;
-    assert_eq!(portable.cell.id, PORTABLE.id);
-    assert_eq!(portable.source, ResolutionSource::Measured);
-    let cached = Evidence {
-        source: EvidenceSource::TableCache,
-        ..measured(SPECIALIZED_PREFILL.id.as_str(), Some("digest-a"))
-    };
-    let fresh = catalog.resolve(&scenario, &hopper, Some(&cached))?;
-    assert_eq!(fresh.source, ResolutionSource::TableCache);
-    for (evidence, target, ignored) in [
-        (
-            measured(SPECIALIZED_PREFILL.id.as_str(), Some("digest-a")),
-            target(HOPPER, Some("digest-b")),
-            IgnoredEvidence::StaleArtifact,
-        ),
-        (
-            measured(SPECIALIZED_PREFILL.id.as_str(), Some("digest-a")),
-            target(HOPPER, None),
-            IgnoredEvidence::StaleArtifact,
-        ),
-        (
-            measured(CANONICAL.id.as_str(), None),
-            target(HOPPER, Some("digest-a")),
-            IgnoredEvidence::Ineligible,
-        ),
-        (
-            measured("attention.removed", None),
-            hopper,
-            IgnoredEvidence::UnknownCell,
-        ),
-    ] {
-        let resolution = catalog.resolve(&scenario, &target, Some(&evidence))?;
-        assert_eq!(resolution.cell.id, SPECIALIZED_PREFILL.id);
-        assert_eq!(resolution.source, ResolutionSource::Baseline);
-        assert_eq!(resolution.ignored_evidence, Some(ignored));
-    }
     Ok(())
 }
 
@@ -315,7 +260,7 @@ fn malformed_or_duplicate_declarations_are_rejected() {
 
 #[test]
 fn selections_report_every_declared_point_with_alternatives_only() -> Result<()> {
-    let selections = catalog()?.selections(&target(BLACKWELL, None));
+    let selections = catalog()?.selections(&target(BLACKWELL));
     let points: Vec<_> = selections
         .iter()
         .map(|s| (s.phase.as_str(), s.profile.as_str()))
@@ -349,13 +294,12 @@ fn selections_report_every_declared_point_with_alternatives_only() -> Result<()>
 #[test]
 fn compatibility_summary_projects_ranked_cells() {
     let ranked = [&SPECIALIZED_PREFILL, &PORTABLE];
-    let active =
-        KernelCompatibilityEntry::from_cells("prefill", "bf16", &ranked, &target(HOPPER, None));
+    let active = KernelCompatibilityEntry::from_cells("prefill", "bf16", &ranked, &target(HOPPER));
     assert_eq!(active.status, KernelTierStatus::Active);
     assert_eq!(active.variant, "specialized prefill");
     assert_eq!(active.reason, None);
     let fallback =
-        KernelCompatibilityEntry::from_cells("prefill", "bf16", &ranked, &target(BLACKWELL, None));
+        KernelCompatibilityEntry::from_cells("prefill", "bf16", &ranked, &target(BLACKWELL));
     assert_eq!(fallback.status, KernelTierStatus::Fallback);
     assert_eq!(fallback.variant, "portable split-kv");
     assert_eq!(

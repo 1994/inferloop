@@ -1,9 +1,10 @@
 use crate::contract::catalog::{
-    ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16, CELLS, catalog,
+    ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16, CELLS, PROJECTION,
+    PROJECTION_FP8_GEMV_NATIVE, catalog,
 };
 use crate::contract::target::{Arch, COMPATIBILITY, CompatibilityRow};
 use infer_core::Result;
-use infer_ir::kernel_catalog::{ArtifactSet, CellScenario, CellTarget, TargetDevice};
+use infer_ir::kernel_catalog::{ArtifactSet, CellScenario, CellTarget, Phase, TargetDevice};
 use infer_ir::{KernelTierStatus, VendorLibAvailability};
 
 #[test]
@@ -71,19 +72,19 @@ fn compatibility_summary_agrees_with_baseline_resolution() -> Result<()> {
                     let scenario = CellScenario {
                         family: first.family,
                         phase,
-                        profile: first.contract.profile,
+                        profile: first.contract.profiles[0],
                         kv: None,
                         attention: None,
                     };
                     let leads = catalog.cells().iter().find(|cell| {
                         cell.family == first.family
                             && cell.phases.contains(phase)
-                            && cell.contract.profile == first.contract.profile
+                            && cell.contract.profiles.contains(&first.contract.profiles[0])
                     });
                     if leads.map(|cell| cell.id) != Some(first.id) {
                         continue;
                     }
-                    let resolved = catalog.resolve(&scenario, &target, None).ok();
+                    let resolved = catalog.resolve(&scenario, &target).ok();
                     match entry.status {
                         KernelTierStatus::Unsupported => assert!(
                             resolved.is_none(),
@@ -100,6 +101,29 @@ fn compatibility_summary_agrees_with_baseline_resolution() -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// The decode GEMV reads both FP8 weight contracts, so both resolve to it rather than to an
+/// unsupported point.
+#[test]
+fn decode_gemv_serves_block_and_channel_fp8_weights() -> Result<()> {
+    let catalog = catalog()?;
+    let target = CellTarget::cuda_architecture(Arch::from_sm(9, 0).capability());
+    for profile in ["fp8-block-128", "fp8-channel"] {
+        let scenario = CellScenario {
+            family: PROJECTION,
+            phase: Phase::Decode,
+            profile,
+            kv: None,
+            attention: None,
+        };
+        assert_eq!(
+            catalog.resolve(&scenario, &target)?.cell.id,
+            PROJECTION_FP8_GEMV_NATIVE.id,
+            "{profile}"
+        );
     }
     Ok(())
 }

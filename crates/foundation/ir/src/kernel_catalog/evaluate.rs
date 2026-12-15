@@ -3,16 +3,16 @@ use super::cell::{CellFamily, CellRequirements, CudaTargets, KernelCell, Phase};
 use crate::hardware::{
     ComputeCapability, KvCacheEncoding, VendorLib, VendorLibAvailability, format_cuda_driver,
 };
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
 
-/// Build artifacts present in this process, with the digest each was built from when known.
+/// Build artifacts present in this process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactSet {
     /// Every artifact counts as present, for static hardware projections.
     Assumed,
     /// Exactly these artifacts are present.
-    Present(BTreeMap<&'static str, Option<String>>),
+    Present(BTreeSet<&'static str>),
 }
 
 impl ArtifactSet {
@@ -20,16 +20,7 @@ impl ArtifactSet {
     pub fn contains(&self, name: &str) -> bool {
         match self {
             Self::Assumed => true,
-            Self::Present(present) => present.contains_key(name),
-        }
-    }
-
-    /// The digest of a present artifact, when the host knows it.
-    #[must_use]
-    pub fn digest(&self, name: &str) -> Option<&str> {
-        match self {
-            Self::Assumed => None,
-            Self::Present(present) => present.get(name)?.as_deref(),
+            Self::Present(present) => present.contains(name),
         }
     }
 }
@@ -106,7 +97,7 @@ pub enum Rejection {
     Artifact(&'static str),
     Family(CellFamily),
     Phase(Phase),
-    Profile(&'static str),
+    Profile(&'static [&'static str]),
     KvEncoding(KvCacheEncoding),
     HeadDim(usize),
     Lanes(usize),
@@ -139,7 +130,7 @@ impl fmt::Display for Rejection {
             Self::Artifact(name) => write!(f, "artifact {name} not built"),
             Self::Family(family) => write!(f, "serves family {}", family.as_str()),
             Self::Phase(phase) => write!(f, "does not serve {}", phase.label()),
-            Self::Profile(profile) => write!(f, "implements profile {profile}"),
+            Self::Profile(profiles) => write!(f, "implements {}", profiles.join(", ")),
             Self::KvEncoding(kv) => write!(f, "does not read {} KV", kv.label()),
             Self::HeadDim(dim) => write!(f, "head dim {dim} not instantiated"),
             Self::Lanes(lanes) => write!(f, "{lanes} rows not a supported multiple"),
@@ -198,8 +189,8 @@ impl KernelCell {
         if !self.phases.contains(scenario.phase) {
             rejections.push(Rejection::Phase(scenario.phase));
         }
-        if self.contract.profile != scenario.profile {
-            rejections.push(Rejection::Profile(self.contract.profile));
+        if !self.contract.profiles.contains(&scenario.profile) {
+            rejections.push(Rejection::Profile(self.contract.profiles));
         }
         if let Some(kv) = scenario.kv
             && !self.contract.kv.contains(&kv)

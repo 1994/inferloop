@@ -1,14 +1,12 @@
 //! Static declaration of one kernel implementation: what it computes, under which numeric
 //! contract and geometry, and what a device must provide to run it.
 use crate::hardware::{ComputeCapability, KvCacheEncoding, VendorLib};
-use serde::Serialize;
 
 /// Stable identity of one implementation, such as `gemm.fp8_block.native`.
 ///
 /// Evidence, diagnostics and plan provenance name a cell by this id, so it never changes once
 /// published; a changed implementation keeps its id and changes its artifact digest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CellId(&'static str);
 
 impl CellId {
@@ -25,8 +23,7 @@ impl CellId {
 
 /// Semantic operator group whose cells are interchangeable implementations, such as
 /// `attention` or `projection`. Phase, contract and geometry tell its cells apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CellFamily(&'static str);
 
 impl CellFamily {
@@ -43,8 +40,7 @@ impl CellFamily {
 
 /// Where an implementation comes from. It is an attribute for diagnostics and provenance;
 /// selection never branches on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Framework {
     /// Project CUDA C++ compiled ahead of time into a multi-architecture fatbin.
     Aot,
@@ -69,8 +65,7 @@ impl Framework {
 }
 
 /// Execution phase a cell serves; one request path may use different cells per phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Phase {
     /// Prompt rows of a prefill chunk.
     Prefill,
@@ -148,15 +143,8 @@ impl Phases {
     }
 }
 
-impl Serialize for Phases {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.iter())
-    }
-}
-
 /// Values one dimension may take.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DimSet {
     /// Every value.
     Any,
@@ -179,7 +167,7 @@ impl DimSet {
 
 /// Shapes a cell accepts. Launch geometry (tiles, grids) stays inside the implementation;
 /// only facts that decide eligibility belong here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellGeometry {
     /// Attention head dimensions.
     pub head_dims: DimSet,
@@ -198,19 +186,19 @@ impl CellGeometry {
     };
 }
 
-/// The numeric contract a cell implements. Two cells are interchangeable only under the same
+/// The numeric contracts a cell implements. Two cells are interchangeable only under a shared
 /// profile; a lower-precision implementation is a different profile, never a silent fallback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NumericContract {
-    /// Stable profile name, such as `fp8-block-128` or `bf16`.
-    pub profile: &'static str,
+    /// Stable profile names, such as `fp8-block-128` or `bf16`. One entry point may implement
+    /// several, as a GEMV that reads both block- and channel-scaled FP8 weights does.
+    pub profiles: &'static [&'static str],
     /// KV cache encodings the cell reads; empty for cells that read no KV cache.
     pub kv: &'static [KvCacheEncoding],
 }
 
 /// Which CUDA architectures an artifact runs on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CudaTargets {
     /// A portable binary or JIT source that runs on every architecture from this one on.
     From(ComputeCapability),
@@ -229,7 +217,7 @@ impl CudaTargets {
 }
 
 /// What a CUDA device and host must provide to run a cell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CudaCellRequirements {
     pub targets: CudaTargets,
     /// Minimum driver API (`major * 1000 + minor * 10`).
@@ -240,14 +228,13 @@ pub struct CudaCellRequirements {
 
 /// Backend requirements of a cell. The variant is the backend discriminator; a Metal variant
 /// joins with the first Metal cell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellRequirements {
     Cuda(CudaCellRequirements),
 }
 
 /// One implementation, as its provider declares it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelCell {
     pub id: CellId,
     pub family: CellFamily,

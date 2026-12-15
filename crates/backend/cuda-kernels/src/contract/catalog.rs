@@ -59,8 +59,8 @@ const fn cuda(
     })
 }
 
-const fn contract(profile: &'static str) -> NumericContract {
-    NumericContract { profile, kv: &[] }
+const fn contract(profiles: &'static [&'static str]) -> NumericContract {
+    NumericContract { profiles, kv: &[] }
 }
 
 /// A cell with no geometric restriction and no named artifact.
@@ -69,7 +69,7 @@ const fn cell(
     family: CellFamily,
     framework: Framework,
     label: &'static str,
-    (phases, profile): (Phases, &'static str),
+    (phases, profiles): (Phases, &'static [&'static str]),
     requires: CellRequirements,
 ) -> KernelCell {
     KernelCell {
@@ -78,12 +78,15 @@ const fn cell(
         framework,
         label,
         phases,
-        contract: contract(profile),
+        contract: contract(profiles),
         geometry: CellGeometry::ANY,
         requires,
         artifact: None,
     }
 }
+
+/// FP8 weight contracts the decode GEMV reads: block-128 and per-channel scales.
+const FP8_WEIGHTS: &[&str] = &["fp8-block-128", "fp8-channel"];
 
 const PREFILL: Phases = Phases::of(&[Phase::Prefill]);
 const DECODE: Phases = Phases::of(&[Phase::Decode]);
@@ -95,7 +98,7 @@ pub const PROJECTION_BF16_CUBLAS: KernelCell = cell(
     PROJECTION,
     Framework::Cublas,
     "cublas_dense",
-    (PREFILL, "bf16"),
+    (PREFILL, &["bf16"]),
     cuda(FATBIN_SM80, CUDA_11_8, Some(VendorLib::Cublas)),
 );
 pub const PROJECTION_BF16_MMA: KernelCell = cell(
@@ -103,7 +106,7 @@ pub const PROJECTION_BF16_MMA: KernelCell = cell(
     PROJECTION,
     Framework::Aot,
     "proj_dense_bf16_mma (bf16 wmma)",
-    (PREFILL, "bf16"),
+    (PREFILL, &["bf16"]),
     cuda(FATBIN_SM80, CUDA_11_8, None),
 );
 pub const PROJECTION_BF16_NARROW: KernelCell = cell(
@@ -111,7 +114,7 @@ pub const PROJECTION_BF16_NARROW: KernelCell = cell(
     PROJECTION,
     Framework::Aot,
     "proj_dense_bf16_mma_narrow",
-    (PREFILL, "bf16"),
+    (PREFILL, &["bf16"]),
     cuda(FATBIN_SM80, CUDA_11_8, None),
 );
 pub const PROJECTION_BF16_GEMV: KernelCell = cell(
@@ -119,7 +122,7 @@ pub const PROJECTION_BF16_GEMV: KernelCell = cell(
     PROJECTION,
     Framework::Aot,
     "dense_gemv (mma.sync)",
-    (DECODE, "bf16"),
+    (DECODE, &["bf16"]),
     cuda(FATBIN_SM80, CUDA_11_8, None),
 );
 pub const PROJECTION_FP8_BLOCK_NATIVE: KernelCell = cell(
@@ -127,7 +130,7 @@ pub const PROJECTION_FP8_BLOCK_NATIVE: KernelCell = cell(
     PROJECTION,
     Framework::Aot,
     "proj_gemm_fp8_mma (native m16n8k32)",
-    (PREFILL, "fp8-block-128"),
+    (PREFILL, &["fp8-block-128"]),
     cuda(NATIVE_FP8, CUDA_12_4, None),
 );
 pub const PROJECTION_FP8_BLOCK_WMMA: KernelCell = cell(
@@ -135,7 +138,7 @@ pub const PROJECTION_FP8_BLOCK_WMMA: KernelCell = cell(
     PROJECTION,
     Framework::Aot,
     "proj_gemm_fp8_mma (bf16 wmma)",
-    (PREFILL, "fp8-block-128"),
+    (PREFILL, &["fp8-block-128"]),
     cuda(FATBIN_SM80, CUDA_11_8, None),
 );
 pub const PROJECTION_FP8_CHANNEL_CUBLASLT: KernelCell = cell(
@@ -143,7 +146,7 @@ pub const PROJECTION_FP8_CHANNEL_CUBLASLT: KernelCell = cell(
     PROJECTION,
     Framework::CublasLt,
     "cublasLt_fp8",
-    (PREFILL, "fp8-channel"),
+    (PREFILL, &["fp8-channel"]),
     cuda(NATIVE_FP8, CUDA_12_0, Some(VendorLib::CublasLt)),
 );
 pub const PROJECTION_FP8_CHANNEL_MMA: KernelCell = cell(
@@ -151,7 +154,7 @@ pub const PROJECTION_FP8_CHANNEL_MMA: KernelCell = cell(
     PROJECTION,
     Framework::Aot,
     "proj_gemm_fp8_mma fallback",
-    (PREFILL, "fp8-channel"),
+    (PREFILL, &["fp8-channel"]),
     cuda(FATBIN_SM80, CUDA_11_8, None),
 );
 pub const PROJECTION_FP8_GEMV_NATIVE: KernelCell = cell(
@@ -159,7 +162,7 @@ pub const PROJECTION_FP8_GEMV_NATIVE: KernelCell = cell(
     PROJECTION,
     Framework::Aot,
     "proj_gemv_fp8 (uint4 + hw cvt)",
-    (DECODE, "fp8"),
+    (DECODE, FP8_WEIGHTS),
     cuda(NATIVE_FP8, CUDA_12_4, None),
 );
 pub const PROJECTION_FP8_GEMV_SOFTWARE: KernelCell = cell(
@@ -167,7 +170,7 @@ pub const PROJECTION_FP8_GEMV_SOFTWARE: KernelCell = cell(
     PROJECTION,
     Framework::Aot,
     "proj_gemv_fp8 (sw cvt)",
-    (DECODE, "fp8"),
+    (DECODE, FP8_WEIGHTS),
     cuda(FATBIN_SM80, CUDA_11_8, None),
 );
 pub const PROJECTION_NVFP4_CUBLASLT: KernelCell = cell(
@@ -175,7 +178,7 @@ pub const PROJECTION_NVFP4_CUBLASLT: KernelCell = cell(
     PROJECTION,
     Framework::CublasLt,
     "cublasLt_fp4",
-    (PREFILL, "nvfp4"),
+    (PREFILL, &["nvfp4"]),
     cuda(NATIVE_FP4, CUDA_12_8, Some(VendorLib::CublasLt)),
 );
 pub const PROJECTION_NVFP4_MMA: KernelCell = cell(
@@ -183,7 +186,7 @@ pub const PROJECTION_NVFP4_MMA: KernelCell = cell(
     PROJECTION,
     Framework::Aot,
     "proj_gemm_fp4_mma / decoded_bf16",
-    (PREFILL, "nvfp4"),
+    (PREFILL, &["nvfp4"]),
     cuda(FATBIN_SM80, CUDA_11_8, None),
 );
 
@@ -200,7 +203,7 @@ pub const ATTENTION_PREFILL_FLASHINFER_BF16: KernelCell = KernelCell {
     label: "flashinfer_prefill (tensor core)",
     phases: PREFILL,
     contract: NumericContract {
-        profile: "bf16",
+        profiles: &["bf16"],
         kv: FLASHINFER_BF16_KV,
     },
     geometry: FLASHINFER_GEOMETRY,
@@ -211,7 +214,7 @@ pub const ATTENTION_PREFILL_FLASHINFER_F16: KernelCell = KernelCell {
     id: CellId::new("attention.prefill.flashinfer_f16"),
     label: "flashinfer_prefill fp16 (tensor core)",
     contract: NumericContract {
-        profile: "fp16",
+        profiles: &["fp16"],
         kv: FLASHINFER_F16_KV,
     },
     ..ATTENTION_PREFILL_FLASHINFER_BF16
@@ -224,7 +227,7 @@ pub const SPARSE_ATTENTION_FLASHINFER_QSA: KernelCell = KernelCell {
         SPARSE_ATTENTION,
         Framework::FlashInfer,
         "flashinfer_qsa",
-        (SPARSE_PHASES, "bf16"),
+        (SPARSE_PHASES, &["bf16"]),
         cuda(FATBIN_SM80, CUDA_11_8, None),
     )
 };
@@ -233,7 +236,7 @@ pub const SPARSE_ATTENTION_PAGED: KernelCell = cell(
     SPARSE_ATTENTION,
     Framework::Aot,
     "paged_sparse_fallback",
-    (SPARSE_PHASES, "bf16"),
+    (SPARSE_PHASES, &["bf16"]),
     cuda(FATBIN_SM80, CUDA_11_8, None),
 );
 
@@ -242,7 +245,7 @@ pub const DRAFT_FUSION_BATCHED: KernelCell = cell(
     DRAFT_FUSION,
     Framework::Cublas,
     "draft_fusion (batched)",
-    (DRAFT, "bf16"),
+    (DRAFT, &["bf16"]),
     cuda(FATBIN_SM80, CUDA_11_8, Some(VendorLib::Cublas)),
 );
 pub const DRAFT_FUSION_UNFUSED: KernelCell = cell(
@@ -250,7 +253,7 @@ pub const DRAFT_FUSION_UNFUSED: KernelCell = cell(
     DRAFT_FUSION,
     Framework::Aot,
     "unfused draft steps",
-    (DRAFT, "bf16"),
+    (DRAFT, &["bf16"]),
     cuda(FATBIN_SM80, CUDA_11_8, None),
 );
 
@@ -259,7 +262,7 @@ pub const ENCODER_OPS: KernelCell = cell(
     ENCODER,
     Framework::Aot,
     "encoder_ops + cublasGemmEx",
-    (ENCODE, "bf16"),
+    (ENCODE, &["bf16"]),
     cuda(FATBIN_SM80, CUDA_11_8, Some(VendorLib::Cublas)),
 );
 
@@ -268,7 +271,7 @@ pub const IMAGE_PREPROCESS_FATBIN: KernelCell = cell(
     IMAGE_PREPROCESS,
     Framework::Aot,
     "image_preprocess (fatbin)",
-    (ENCODE, "rgb"),
+    (ENCODE, &["rgb"]),
     cuda(FATBIN_SM75, CUDA_11_8, None),
 );
 
