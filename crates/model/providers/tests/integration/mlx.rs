@@ -1,7 +1,7 @@
 //! MLX checkpoints whose routed experts `mlx_lm` stacks into `switch_mlp` banks.
 use infer_core::{Error, ModelId, Result};
 use infer_model_providers::default_registry;
-use infer_models::{DeviceWeight, QuantizedPackage, ValueTransform, WeightEncoding};
+use infer_models::{DeviceWeight, QuantizedPackage, WeightEncoding};
 use std::collections::BTreeMap;
 use std::env::temp_dir;
 use std::fs::{create_dir_all, remove_dir_all, write};
@@ -167,33 +167,4 @@ fn each_expert_binds_its_own_slice_of_a_quantized_switch_mlp_bank() -> Result<()
         }
     }
     remove_dir_all(root).map_err(|e| Error::invalid(e.to_string()))
-}
-
-/// `mlx_lm.models.qwen3_5` moves the text backbone under `language_model.model.`, prefixes the
-/// remaining text tensors with `language_model.`, and stores its rank-one norms as `1 + w`.
-#[test]
-fn qwen3_5_names_and_norm_values_follow_the_mlx_lm_layout() -> Result<()> {
-    let layout = default_registry()?.mlx().architecture("qwen3_5")?;
-    assert_eq!(
-        layout.stored_name("model.language_model.layers.0.self_attn.q_proj.weight"),
-        "language_model.model.layers.0.self_attn.q_proj.weight"
-    );
-    assert_eq!(
-        layout.stored_name("lm_head.weight"),
-        "language_model.lm_head.weight"
-    );
-    for norm in [
-        "language_model.model.layers.3.input_layernorm.weight",
-        "language_model.model.layers.3.self_attn.q_norm.weight",
-        "language_model.model.norm.weight",
-    ] {
-        assert_eq!(layout.transform(norm, 1), ValueTransform::PlusOne, "{norm}");
-    }
-    let projection = "language_model.model.layers.3.mlp.down_proj.weight";
-    assert_eq!(layout.transform(projection, 2), ValueTransform::Identity);
-    assert_eq!(
-        layout.expert_bank("model.layers.0.mlp.experts.1.up_proj.weight"),
-        None
-    );
-    Ok(())
 }

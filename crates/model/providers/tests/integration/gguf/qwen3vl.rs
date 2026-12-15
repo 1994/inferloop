@@ -1,5 +1,6 @@
 //! The `qwen3vl` text adapter and the `qwen3vl_merger` mmproj projector.
 use super::support::{architecture, mapped as map, metadata, projector, spec, with};
+use infer_core::ErrorCode;
 use infer_format::{GgufType, Metadata, MetadataValue};
 use infer_models::gguf::{TensorSpec, VisionTensor};
 use infer_spi::media::vision::slots;
@@ -286,4 +287,24 @@ fn validates_text_shapes_and_rejects_mismatches() {
             .validate(&tiny_text_metadata(), &missing)
             .is_err()
     );
+}
+
+#[test]
+fn the_merger_rejects_an_incomplete_file_and_a_wrong_deepstack_count() {
+    let projector = projector("qwen3vl_merger");
+    let missing = projector.validate(&mmproj_metadata(), &[]).unwrap_err();
+    assert_eq!(missing.code, ErrorCode::InvalidInput);
+    assert!(missing.message.contains("missing tensor"), "{missing}");
+    let two_deepstack = with(
+        &mmproj_metadata(),
+        "clip.vision.is_deepstack_layers",
+        Some(MetadataValue::Array(
+            (0..24)
+                .map(|index| MetadataValue::Bool(matches!(index, 5 | 11)))
+                .collect(),
+        )),
+    );
+    let error = projector.validate(&two_deepstack, &[]).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert!(error.message.contains("deepstack"), "{error}");
 }

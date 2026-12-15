@@ -1,6 +1,6 @@
 //! The `inkling2_loop` adapter: llama.cpp's Inkling 2 layout mapped back to the checkpoint's.
 use super::support::{architecture, mapped as map, spec as tensor};
-use infer_core::ModelId;
+use infer_core::{ErrorCode, ModelId};
 use infer_format::{GgufType, Metadata, MetadataValue};
 use infer_ir::{GateUpRows, MessageQueries, Topology};
 use infer_model_providers::default_registry;
@@ -170,4 +170,22 @@ fn transposed_layouts_are_undone_on_read() {
                 .reshaped(vec![4, 32])
         )
     );
+}
+
+#[test]
+fn validation_requires_the_sliding_pattern_to_cover_every_layer() {
+    let adapter = architecture("inkling2_loop");
+    adapter.validate(&metadata(), &[]).unwrap();
+    let mut entries: Vec<_> = metadata()
+        .keys()
+        .map(|key| (key.to_owned(), metadata().get(key).cloned().unwrap()))
+        .collect();
+    for (key, value) in &mut entries {
+        if key == "inkling2_loop.attention.sliding_window_pattern" {
+            *value = MetadataValue::Array(vec![MetadataValue::Bool(true); 5]);
+        }
+    }
+    let short = Metadata::from_entries(entries);
+    let error = adapter.validate(&short, &[]).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidInput);
 }

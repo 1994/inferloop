@@ -6,7 +6,7 @@
 
 - **唯一注册入口（`ModelFamily`）**：按模型系列组织（如 `providers/qwen/` 统一承接 Qwen3 / Qwen3.5 / Qwen4 / Qwen-VL / Qwen-Embedding，`providers/gemma/` 统一承接 Gemma / EmbeddingGemma），在 `ModelRegistry` 注册**这一处**即自动挂齐 HF/Safetensors、GGUF（含 mmproj）与 MLX 适配。
 - **骨架与任务头正交（`ModelSpec`）**：**掩码与状态方向**（`ModelSpec::causal` vs `ModelSpec::bidirectional`）与 **任务头**（`.with_language_model` / `.with_embedding` / `.with_head(Head::Rank)`）完全解耦，既覆盖“因果生成”“双向向量”，也原生覆盖“因果无 `lm_head` 向量”（如 `Qwen3-Embedding`、`Qwen3-VL-Embedding`）。
-- **格式与硬件解耦**：模型侧只声明“我认识哪些权重格式”（可选能力，不实现即不支持）；某个硬件后端能不能跑该格式由 `BackendProvider::formats()` 决定（例如 `MetalBackend::FORMATS` 包含 `Mlx`，`CudaBackend::FORMATS` 不包含 `Mlx`，CUDA 加载 MLX 会在开包前直接拒绝）。
+- **格式与硬件解耦**：模型侧对每种权重格式都表态：注册适配器，或写明不支持的理由；某个硬件后端能不能跑该格式由 `BackendProvider::formats()` 决定（例如 `MetalBackend::FORMATS` 包含 `Mlx`，`CudaBackend::FORMATS` 不包含 `Mlx`，CUDA 加载 MLX 会在开包前直接拒绝）。
 
 相关代码位置：
 
@@ -34,7 +34,7 @@
 | **轴 3：增强能力（可选）** | 多模态视觉/视频 | `.with_modality_plan(plan)` 或 `.with_ple_encoder(topo)` | 自动登记 `ModelIr.modalities`、累加 `media_features`、并在 `.build()` 校验编码器几何 |
 | **轴 3：增强能力（可选）** | 推测解码草稿头 | `.with_speculation(DraftHead { .. })` + `draft_graph()` | `draft_layers` 与 `speculation` 锁步同步，防止漂移 |
 | **轴 3：增强能力（可选）** | 精度偏好 / 设备要求 / 采样预设 | `.with_precision(...)` / `.with_requirements(...)` / `generation_policy()` | 加载期按设备能力自动解析精度；采样按「包默认 → 家族模式 → 请求覆盖」三层解析 |
-| **权重格式（可选能力）** | HF Safetensors（默认）/ GGUF / MLX | `ModelFamily::gguf_architectures()` / `gguf_projectors()` / `mlx_architectures()` | 一次注册全部自动并入 `ModelRegistry`；硬件执行由 `BackendProvider::formats()` 独立门控 |
+| **权重格式（逐项表态）** | HF Safetensors（默认）/ GGUF / MLX | `ModelFamily::gguf_architectures()` / `gguf_projectors()` / `mlx_architectures()` | 一次注册全部自动并入 `ModelRegistry`；硬件执行由 `BackendProvider::formats()` 独立门控 |
 
 典型衍生品：
 
@@ -97,7 +97,7 @@ impl ModelFamily for AcmeProvider {
 
 ## 16.3 GGUF 与 MLX
 
-格式适配挂在同一个 `ModelFamily` 上：`gguf_architectures()`、`gguf_projectors()` 与 `mlx_architectures()` 都必须实现，返回 `FormatSupport::Adapters(...)` 或带理由的 `FormatSupport::Unsupported(...)`，不修改任何全局列表。`ModelRegistry::support_matrix()` 由这些声明枚举出“家族 × 容器”的全部条目，“有意不支持”与“漏了”因此可以区分。适配器的写法见[权重与 KV 编码](weight-formats.md)。后端能否执行该格式由 `BackendProvider::formats()` 独立决定，模型层不写平台条件编译。
+格式适配挂在同一个 `ModelFamily` 上：`gguf_architectures()`、`gguf_projectors()` 与 `mlx_architectures()` 都必须实现，返回 `FormatSupport::Adapters(...)` 或带理由的 `FormatSupport::Unsupported(...)`，不修改任何全局列表。空适配器列表与空理由在注册时就会被拒绝。`ModelRegistry::support_matrix()` 由这些声明枚举出“provider × 适配器角色”的全部条目（只用 `register` 注册的 provider 在每个角色上都记为不支持），“有意不支持”与“漏了”因此可以区分。适配器的写法见[权重与 KV 编码](weight-formats.md)。后端能否执行该格式由 `BackendProvider::formats()` 独立决定，模型层不写平台条件编译。
 
 ## 16.4 注册
 
@@ -127,7 +127,7 @@ let quantized = QuantizedPackage::open_with(&registry, root, ModelId::ONE)?;
 
 1. **导入与图构建单测**（无需权重）：验证每个衍生品变体（生成 / 向量 / 多模态）产出的 `BackboneKind`、`heads`、`default_pooling()`、`state`、`modalities` 与 `graph()` 权重槽；验证非法或未建模配置返回 `InvalidInput`/`Unsupported`。
 2. **注册表完整性测试**：`infer_model_providers::builtin_registry()` 必须零冲突通过，覆盖 `resolve`、GGUF 与 MLX 路由。
-3. **支持矩阵门禁**：每个注册的 GGUF / MLX 适配器都要有覆盖配置合成、张量映射与校验的测试，并在 `crates/model/providers/tests/integration/support_matrix.rs` 的 `COVERAGE` 里登记测试文件；该文件必须以字符串字面量写出适配器的键，删掉用例就会让门禁失败。每个 `Supported` 的 GGUF 架构仍需 BF16 GGUF 与 safetensors 逐张量对照、greedy 输出一致的真机验收。
+3. **支持矩阵门禁**：每个注册的 GGUF / MLX 适配器都要有覆盖配置合成、张量映射与校验的测试，并在 `crates/model/providers/tests/integration/support_matrix.rs` 的 `COVERAGE` 里登记测试文件与测试函数：该文件必须以字符串字面量写出适配器的键，并声明一个未被 `#[ignore]` 的同名 `#[test]` 函数，删掉或忽略这个用例都会让门禁失败。每个 `AdapterSupport::Adapter` 的 GGUF 架构仍需 BF16 GGUF 与 safetensors 逐张量对照、greedy 输出一致的真机验收。
 4. **元数据预检**：
    ```sh
    cargo run -p infer-cli -- inspect-model --config path/to/config.json --index path/to/model.safetensors.index.json

@@ -1,7 +1,7 @@
 use super::GemmaProvider;
 use super::gguf::GemmaEmbedding2Gguf;
 use super::gguf_vision::Gemma4VisionProjector;
-use infer_core::ModelId;
+use infer_core::{ErrorCode, ModelId};
 use infer_format::{GgufType, Metadata, MetadataValue};
 use infer_ir::{BackboneKind, Head, Mixer, Modality, TensorStorage, Topology};
 use infer_model_input::vision::{encoder_target_size, prepare_encoder_image};
@@ -460,7 +460,11 @@ fn gguf_mmproj_gemma4v_rejects_a_misshapen_tensor_and_indivisible_heads() {
         .find(|tensor| tensor.name == "v.blk.0.ffn_up.weight")
         .expect("sample has a vision ffn_up");
     ffn_up.shape = vec![3072, 767];
-    assert!(Gemma4VisionProjector.validate(&mmproj, &tensors).is_err());
+    let misshapen = Gemma4VisionProjector.validate(&mmproj, &tensors);
+    assert_eq!(
+        misshapen.map_err(|error| error.code),
+        Err(ErrorCode::InvalidInput)
+    );
 
     let (_, tensors) = sample_gemma4v_mmproj();
     let mut entries = gemma4v_entries();
@@ -470,10 +474,11 @@ fn gguf_mmproj_gemma4v_rejects_a_misshapen_tensor_and_indivisible_heads() {
         }
     }
     let indivisible = Metadata::from_entries(entries);
-    assert!(
+    assert_eq!(
         Gemma4VisionProjector
             .validate(&indivisible, &tensors)
-            .is_err()
+            .map_err(|error| error.code),
+        Err(ErrorCode::InvalidInput)
     );
 }
 
@@ -490,9 +495,41 @@ fn gguf_config_rejects_metadata_missing_a_required_key() {
         shape: vec![262_144, 512],
         ty: GgufType::Bf16,
     }];
-    assert!(
+    assert_eq!(
         GemmaEmbedding2Gguf
             .config(&metadata, &tensors, None)
-            .is_err()
+            .map(|_| ())
+            .map_err(|error| error.code),
+        Err(ErrorCode::InvalidInput)
+    );
+}
+
+#[test]
+fn gguf_validation_rejects_a_short_window_pattern_and_causal_checkpoints() {
+    let arch = "gemma-embedding2";
+    let pattern = format!("{arch}.attention.sliding_window_pattern");
+    let causal = format!("{arch}.attention.causal");
+    let replaced = |key: &str, value: MetadataValue| {
+        let mut entries: Vec<_> = sample_gguf_metadata_entries(arch)
+            .into_iter()
+            .filter(|(name, _)| name != key)
+            .collect();
+        entries.push((key.to_owned(), value));
+        Metadata::from_entries(entries)
+    };
+    let code = |metadata: &Metadata| {
+        GemmaEmbedding2Gguf
+            .validate(metadata, &[])
+            .map_err(|error| error.code)
+    };
+    assert_eq!(code(&replaced(&causal, MetadataValue::Bool(false))), Ok(()));
+    let short = MetadataValue::Array(vec![MetadataValue::Bool(true); 23]);
+    assert_eq!(
+        code(&replaced(&pattern, short)),
+        Err(ErrorCode::InvalidInput)
+    );
+    assert_eq!(
+        code(&replaced(&causal, MetadataValue::Bool(true))),
+        Err(ErrorCode::Unsupported)
     );
 }

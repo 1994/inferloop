@@ -1,132 +1,199 @@
 //! The family × checkpoint-format support matrix is verified, not assumed: every adapter a
-//! builtin family registers names the test file that exercises it (configuration synthesis,
-//! tensor mapping and validation), and every gap states why.
+//! builtin family registers names a compiled, non-ignored test that exercises it, and every gap
+//! states why.
 use infer_model_providers::builtin_registry;
-use infer_models::{Container, Support};
+use infer_models::{AdapterKind, AdapterOwner, AdapterSupport};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs::read_to_string;
 use std::path::Path;
 
-/// The test file covering each supported adapter, relative to this crate. The file must name the
-/// adapter's key as a string literal, so deleting the cases breaks the entry.
-const COVERAGE: &[(Container, &str, &str)] = &[
-    (
-        Container::GgufArchitecture,
+type TestResult = Result<(), Box<dyn Error>>;
+
+/// One supported adapter and the test covering it.
+struct Covered {
+    kind: AdapterKind,
+    key: &'static str,
+    /// The test file, relative to this crate; it must name the adapter's key as a literal.
+    file: &'static str,
+    /// A `#[test]` function in `file` that runs the adapter.
+    test: &'static str,
+}
+
+const fn covered(
+    kind: AdapterKind,
+    key: &'static str,
+    file: &'static str,
+    test: &'static str,
+) -> Covered {
+    Covered {
+        kind,
+        key,
+        file,
+        test,
+    }
+}
+
+const GGUF: AdapterKind = AdapterKind::GgufArchitecture;
+const MMPROJ: AdapterKind = AdapterKind::GgufProjector;
+
+/// The test covering each supported adapter.
+const COVERAGE: &[Covered] = &[
+    covered(
+        GGUF,
         "qwen3vl",
         "tests/integration/gguf/qwen3vl.rs",
+        "synthesizes_the_hf_configuration",
     ),
-    (
-        Container::GgufArchitecture,
+    covered(
+        GGUF,
         "qwen35",
         "tests/integration/gguf/qwen35.rs",
+        "the_synthesized_config_imports_as_the_hybrid_with_its_mtp_head",
     ),
-    (
-        Container::GgufArchitecture,
+    covered(
+        GGUF,
         "qwen4exp",
         "tests/integration/gguf/qwen4.rs",
+        "synthesized_config_imports_and_lowers_hyper_connection_graph",
     ),
-    (
-        Container::GgufArchitecture,
+    covered(
+        GGUF,
         "gemma-embedding2",
         "src/gemma/tests/mod.rs",
+        "gguf_validation_rejects_a_short_window_pattern_and_causal_checkpoints",
     ),
-    (
-        Container::GgufArchitecture,
+    covered(
+        GGUF,
         "inkling2_loop",
         "tests/integration/gguf/inkling.rs",
+        "validation_requires_the_sliding_pattern_to_cover_every_layer",
     ),
-    (
-        Container::GgufArchitecture,
+    covered(
+        GGUF,
         "dflash",
         "tests/integration/gguf/dflash2.rs",
+        "a_causal_draft_is_rejected",
     ),
-    (
-        Container::GgufProjector,
+    covered(
+        MMPROJ,
         "qwen3vl_merger",
         "tests/integration/gguf/qwen3vl.rs",
+        "the_merger_rejects_an_incomplete_file_and_a_wrong_deepstack_count",
     ),
-    (
-        Container::GgufProjector,
+    covered(
+        MMPROJ,
         "gemma4v",
         "src/gemma/tests/mod.rs",
+        "gguf_mmproj_gemma4v_validates_maps_and_synthesizes_vision_config",
     ),
-    (Container::Mlx, "qwen3_5", "tests/integration/mlx.rs"),
-    (Container::Mlx, "qwen3_moe", "tests/integration/mlx.rs"),
+    covered(
+        AdapterKind::Mlx,
+        "qwen3_5",
+        "tests/integration/model_family.rs",
+        "mlx_layouts_rename_restore_norms_and_locate_stacked_experts",
+    ),
+    covered(
+        AdapterKind::Mlx,
+        "qwen3_moe",
+        "tests/integration/mlx.rs",
+        "each_expert_binds_its_own_slice_of_a_quantized_switch_mlp_bank",
+    ),
 ];
 
+/// Whether `text` declares `name` as a test that runs: `#[test]` directly above `fn name(`,
+/// with no `#[ignore]` between them.
+fn declares_running_test(text: &str, name: &str) -> bool {
+    let lines: Vec<_> = text.lines().map(str::trim).collect();
+    lines.iter().enumerate().any(|(index, line)| {
+        line.starts_with(&format!("fn {name}(")) && {
+            let attributes = lines[..index]
+                .iter()
+                .rev()
+                .take_while(|line| line.starts_with("#["));
+            let attributes: Vec<_> = attributes.collect();
+            attributes.contains(&&"#[test]")
+                && !attributes.iter().any(|a| a.starts_with("#[ignore"))
+        }
+    })
+}
+
 #[test]
-fn every_supported_adapter_has_a_covering_test() -> Result<(), Box<dyn Error>> {
+fn every_supported_adapter_has_exactly_one_running_covering_test() -> TestResult {
     let matrix = builtin_registry()?.support_matrix();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut uncovered = Vec::new();
     for entry in &matrix {
-        let Support::Adapter(key) = entry.support else {
+        let AdapterSupport::Adapter(key) = entry.support else {
             continue;
         };
-        let Some(&(_, _, file)) = COVERAGE
+        let rows: Vec<_> = COVERAGE
             .iter()
-            .find(|(container, covered, _)| *container == entry.container && *covered == key)
-        else {
-            uncovered.push(format!("{:?} {key}", entry.container));
-            continue;
+            .filter(|row| row.kind == entry.kind && row.key == key)
+            .collect();
+        let [row] = rows[..] else {
+            panic!(
+                "{:?} {key} needs exactly one COVERAGE row, has {}",
+                entry.kind,
+                rows.len()
+            );
         };
-        let text = read_to_string(root.join(file))?;
+        let text = read_to_string(root.join(row.file))?;
         assert!(
             text.contains(&format!("\"{key}\"")),
-            "{file} no longer names the {key} adapter it is listed as covering"
+            "{} no longer names the {key} adapter",
+            row.file
+        );
+        assert!(
+            declares_running_test(&text, row.test),
+            "{} has no running #[test] fn {}",
+            row.file,
+            row.test
         );
     }
-    assert!(
-        uncovered.is_empty(),
-        "supported adapters without a covering test (add cases and a COVERAGE entry): {uncovered:?}"
-    );
     Ok(())
 }
 
 #[test]
-fn the_coverage_table_lists_only_registered_adapters() -> Result<(), Box<dyn Error>> {
+fn the_coverage_table_lists_only_registered_adapters() -> TestResult {
     let matrix = builtin_registry()?.support_matrix();
-    for &(container, key, _) in COVERAGE {
+    for row in COVERAGE {
         assert!(
             matrix
                 .iter()
-                .any(|entry| entry.container == container && entry.support == Support::Adapter(key)),
-            "COVERAGE lists {container:?} {key}, which no family registers; delete the entry"
+                .any(|entry| entry.kind == row.kind
+                    && entry.support == AdapterSupport::Adapter(row.key)),
+            "COVERAGE lists {:?} {}, which no family registers; delete the entry",
+            row.kind,
+            row.key
         );
     }
     Ok(())
 }
 
 #[test]
-fn every_family_takes_a_position_on_every_container_with_a_reason_for_each_gap()
--> Result<(), Box<dyn Error>> {
-    let matrix = builtin_registry()?.support_matrix();
-    let families: Vec<_> = matrix
-        .iter()
-        .filter_map(|entry| entry.family.clone())
-        .collect();
-    assert!(!families.is_empty());
-    for family in &families {
-        for container in [
-            Container::GgufArchitecture,
-            Container::GgufProjector,
-            Container::Mlx,
-        ] {
+fn every_provider_takes_a_position_on_every_adapter_role() -> TestResult {
+    let registry = builtin_registry()?;
+    let matrix = registry.support_matrix();
+    let providers = registry.providers();
+    assert_ne!(providers.len(), 0);
+    for provider in &providers {
+        let owner = AdapterOwner::Family(provider.name.as_str().into());
+        for kind in AdapterKind::ALL {
             assert!(
                 matrix
                     .iter()
-                    .any(|entry| entry.family.as_ref() == Some(family)
-                        && entry.container == container),
-                "{family} declares nothing for {container:?}"
+                    .any(|entry| entry.owner == owner && entry.kind == kind),
+                "{} declares nothing for {kind:?}",
+                provider.name
             );
         }
     }
     for entry in &matrix {
-        if let Support::Unsupported(reason) = entry.support {
+        if let AdapterSupport::Unsupported(reason) = entry.support {
             assert!(
                 !reason.trim().is_empty(),
                 "{:?} gives an empty reason",
-                entry.family
+                entry.owner
             );
         }
     }
@@ -134,12 +201,16 @@ fn every_family_takes_a_position_on_every_container_with_a_reason_for_each_gap()
 }
 
 #[test]
-fn a_standalone_draft_adapter_is_listed_without_a_family() -> Result<(), Box<dyn Error>> {
+fn the_draft_format_is_the_only_standalone_adapter() -> TestResult {
     let matrix = builtin_registry()?.support_matrix();
-    let draft = matrix
+    let standalone: BTreeSet<_> = matrix
         .iter()
-        .find(|entry| entry.support == Support::Adapter("dflash"))
-        .map(|entry| entry.family.clone());
-    assert_eq!(draft, Some(None));
+        .filter(|entry| entry.owner == AdapterOwner::Standalone)
+        .map(|entry| (entry.kind, entry.support))
+        .collect();
+    assert_eq!(
+        standalone,
+        BTreeSet::from([(GGUF, AdapterSupport::Adapter("dflash"))])
+    );
     Ok(())
 }
