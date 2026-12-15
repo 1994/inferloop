@@ -281,10 +281,6 @@ const fn build_compatibility_matrix() -> Vec<HardwareCompatibilityRow> {
 }
 
 #[cfg(cuda_backend)]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches the fallible signature shared with other backend environment probes"
-)]
 fn inspect_environment(selection: &backend::Selection) -> Result<EnvironmentSection> {
     let probes = vendor_library_probes();
     let vendor_libraries: Vec<LibraryDiagnostic> = probes
