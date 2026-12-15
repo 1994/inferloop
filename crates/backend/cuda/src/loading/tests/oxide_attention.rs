@@ -10,6 +10,7 @@ use crate::{
     },
 };
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use std::{collections::BTreeMap, env::var, fs::read};
 
 #[test]
@@ -24,6 +25,7 @@ fn rust_attention_preserves_checkpoint_model_bits() -> Result<()> {
         .map_err(|e| Error::invalid(e.to_string()))?;
     assert!([64, 256, 512].contains(&width));
     let loaded = LoadedModel::open(
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,
@@ -155,6 +157,7 @@ fn checkpoint_bits(pooled: bool, width: usize) -> Result<()> {
         .take(2049)
         .collect::<Vec<_>>();
     let mut loaded = LoadedModel::open(
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,

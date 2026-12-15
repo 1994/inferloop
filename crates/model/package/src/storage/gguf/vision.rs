@@ -3,7 +3,7 @@
 use super::arch::GgufProjector;
 use super::package::specs;
 use super::tensor::VisionTensor;
-use crate::{ModelRegistry, default_registry};
+use crate::ModelRegistry;
 use infer_core::{Error, Result};
 use infer_format::{GgufFile, GgufType, Metadata, MetadataValue, dequantize};
 use infer_spi::ModalityEncoder;
@@ -48,13 +48,6 @@ pub struct GgufVisionPackage {
 }
 
 impl GgufVisionPackage {
-    /// Open and validate the vision tensor set with the built-in adapters.
-    /// # Errors
-    /// See [`Self::open_in`].
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_in(default_registry(), path)
-    }
-
     /// Open and validate the vision tensor set with the adapter `registry` holds for the file's
     /// `clip.projector_type`.
     /// # Errors

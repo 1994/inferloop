@@ -11,6 +11,8 @@ use infer_core::{Error, ModelId};
 #[cfg(cuda_backend)]
 use infer_model_input::{ChatMessage, ChatOptions, ImageProcessor, TextAssets};
 #[cfg(cuda_backend)]
+use infer_model_providers::default_registry;
+#[cfg(cuda_backend)]
 use infer_models::PackageSource;
 #[cfg(cuda_backend)]
 use std::env::args;
@@ -25,6 +27,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let loaded = LoadedModel::open(
+        default_registry()?,
         device,
         &root,
         ModelId::ONE,
@@ -38,8 +41,8 @@ fn main() -> Result<(), Box<dyn StdError>> {
         return Err(Error::unsupported("no vision tower").into());
     }
     let hidden = loaded.model().hidden_size;
-    let assets = infer_models::open_text_assets(&root, 4096)?;
-    let source = PackageSource::open(&root)?;
+    let assets = infer_model_providers::open_text_assets(&root, 4096)?;
+    let source = PackageSource::open_with(default_registry()?, &root)?;
     let processor = ImageProcessor::from_json(source.preprocessor_config()?)?;
     let message = ChatMessage::new(
         "user",

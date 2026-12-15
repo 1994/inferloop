@@ -7,11 +7,15 @@ use crate::providers::dspine::{
 };
 use crate::storage::gguf::{GgufPackage, GgufSlot};
 use crate::storage::source::TensorFiles;
-use crate::{PackageSource, TensorDtype};
+use crate::{ModelRegistry, PackageSource, TensorDtype};
 use infer_core::{Error, Result};
-use infer_model_recipes::features::{attach_tap_projection, tap_projection_slot};
+use infer_ir::{DataflowGraph, tap_projection_slot};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Appends the draft's tap feature to a target graph: the tapped layers, ascending, and the
+/// target's hidden width. Model recipes own the target topology, so they supply it.
+pub type FeatureLowering = fn(&mut DataflowGraph, &[usize], usize) -> Result<()>;
 
 /// Shard-key prefix that keeps draft shards apart from the target's own.
 const SHARD_PREFIX: &str = "draft/";
@@ -43,12 +47,24 @@ impl DFlash2Package {
 }
 
 impl QuantizedPackage {
-    /// Attach either a `DFlash2` or `DSpine` block draft stored at `root`.
+    /// Attach either a `DFlash2` or `DSpine` block draft stored at `root`, opened with
+    /// `registry`.
+    ///
+    /// The draft's shards join this package under their own keys, so one [`Self::read`] serves
+    /// target and draft weights. The draft's `fc` is split into one `[hidden, hidden]` column
+    /// block per tapped target layer and bound as [`tap_projection_slot`] weights, and
+    /// `lower_features` appends the projection that reads them to the target graph: the target's
+    /// topology belongs to its model recipe, not to the package.
     ///
     /// # Errors
     /// Rejects a duplicate attachment, unknown draft architecture, incompatible geometry,
     /// unsupported quantization, or a target whose tapped layers lack residual ends.
-    pub fn attach_draft(&mut self, root: impl AsRef<Path>) -> Result<()> {
+    pub fn attach_draft(
+        &mut self,
+        registry: &ModelRegistry,
+        root: impl AsRef<Path>,
+        lower_features: FeatureLowering,
+    ) -> Result<()> {
         if self.dflash2.is_some() {
             return Err(Error::invalid("a block draft is already attached"));
         }
@@ -57,45 +73,16 @@ impl QuantizedPackage {
             .extension()
             .is_some_and(|extension| extension == "gguf")
         {
-            return self.attach_dflash2_gguf(root);
+            return self.attach_dflash2_gguf(registry, root, lower_features);
         }
-        let source = PackageSource::open(root)?;
+        let source = PackageSource::open_with(registry, root)?;
         let raw = source.require_config()?;
         let value: serde_json::Value =
             serde_json::from_slice(raw).map_err(|e| Error::invalid(e.to_string()))?;
         if declares_dspine(&value) {
-            return self.attach_dspine_source(&source, raw, &value);
+            return self.attach_dspine_source(&source, raw, &value, lower_features);
         }
-        self.attach_dflash2_source(&source, raw, &value)
-    }
-
-    /// Attach the `DFlash2` draft stored at `root`.
-    ///
-    /// The draft's shards join this package under their own keys, so one [`Self::read`] serves
-    /// target and draft weights. The target graph gains the fused tap feature
-    /// ([`attach_tap_projection`]): the draft's `fc` is split into one `[hidden, hidden]` column
-    /// block per tap and bound to the target's graph as [`tap_projection_slot`] weights.
-    ///
-    /// # Errors
-    /// Rejects a configuration that is not a compatible `DFlash2` draft for this target, an
-    /// inventory that disagrees with the draft geometry, unsupported quantization, or a target
-    /// graph whose tapped layers do not end in a residual.
-    pub fn attach_dflash2(&mut self, root: impl AsRef<Path>) -> Result<()> {
-        if self.dflash2.is_some() {
-            return Err(Error::invalid("a DFlash2 draft is already attached"));
-        }
-        let root = root.as_ref();
-        if root
-            .extension()
-            .is_some_and(|extension| extension == "gguf")
-        {
-            return self.attach_dflash2_gguf(root);
-        }
-        let source = PackageSource::open(root)?;
-        let raw = source.require_config()?;
-        let value: serde_json::Value =
-            serde_json::from_slice(raw).map_err(|e| Error::invalid(e.to_string()))?;
-        self.attach_dflash2_source(&source, raw, &value)
+        self.attach_dflash2_source(&source, raw, &value, lower_features)
     }
 
     fn read_draft_sources(
@@ -129,6 +116,7 @@ impl QuantizedPackage {
         source: &PackageSource,
         raw: &[u8],
         value: &serde_json::Value,
+        lower_features: FeatureLowering,
     ) -> Result<()> {
         let config = DFlash2Config::parse(raw)?;
         self.check_draft(&config)?;
@@ -145,7 +133,7 @@ impl QuantizedPackage {
             .get("fc.weight")
             .ok_or_else(|| Error::invalid("draft package is missing fc.weight"))?;
         let taps = column_blocks(fc, config.hidden_size, config.geometry().target_taps.len())?;
-        self.bind_draft(config, None, weights, taps)
+        self.bind_draft(config, None, weights, taps, lower_features)
     }
 
     fn attach_dspine_source(
@@ -153,6 +141,7 @@ impl QuantizedPackage {
         source: &PackageSource,
         raw: &[u8],
         value: &serde_json::Value,
+        lower_features: FeatureLowering,
     ) -> Result<()> {
         let (config, bridge) = parse_dspine(raw)?;
         self.check_draft(&config)?;
@@ -163,7 +152,7 @@ impl QuantizedPackage {
             .get("fc.weight")
             .ok_or_else(|| Error::invalid("DSpine package is missing fc.weight"))?;
         let taps = column_blocks(fc, config.hidden_size, config.geometry().target_taps.len())?;
-        self.bind_draft(config, Some(bridge), weights, taps)
+        self.bind_draft(config, Some(bridge), weights, taps, lower_features)
     }
 
     /// Check that `config` is a `DFlash2` draft this target can carry.
@@ -190,6 +179,7 @@ impl QuantizedPackage {
         dspine: Option<DSpineBridgeConfig>,
         weights: BTreeMap<String, DeviceWeight>,
         taps: Vec<DeviceWeight>,
+        lower_features: FeatureLowering,
     ) -> Result<()> {
         let inventory = weights
             .iter()
@@ -204,7 +194,7 @@ impl QuantizedPackage {
         for (index, slice) in taps.into_iter().enumerate() {
             self.weights.insert(tap_projection_slot(index), slice);
         }
-        attach_tap_projection(&mut self.graph, &geometry.target_taps, config.hidden_size)?;
+        lower_features(&mut self.graph, &geometry.target_taps, config.hidden_size)?;
         self.dflash2 = Some(DFlash2Package {
             config,
             dspine,
@@ -218,8 +208,13 @@ impl QuantizedPackage {
     /// The file does not record the target's depth, so the target being attached supplies
     /// `num_target_layers`. Its float tensors stay in host memory as the GGUF target's do, and
     /// each `fc` tap block is cut out once here, since GGUF bytes have no gathered views.
-    fn attach_dflash2_gguf(&mut self, path: &Path) -> Result<()> {
-        let draft = GgufPackage::open(path)?;
+    fn attach_dflash2_gguf(
+        &mut self,
+        registry: &ModelRegistry,
+        path: &Path,
+        lower_features: FeatureLowering,
+    ) -> Result<()> {
+        let draft = GgufPackage::open_in(registry, path)?;
         if draft.architecture() != DFLASH2_GGUF {
             return Err(Error::invalid(format!(
                 "{} is a {} GGUF, not a DFlash2 draft",
@@ -249,7 +244,7 @@ impl QuantizedPackage {
             .clone();
         let parts = config.geometry().target_taps.len();
         let blocks = self.cut_columns(&fc, hidden, parts)?;
-        self.bind_draft(config, None, weights, blocks)
+        self.bind_draft(config, None, weights, blocks, lower_features)
     }
 
     /// Cut `[rows, parts * hidden]` dense GGUF bytes into `parts` cached `[rows, hidden]` blocks.

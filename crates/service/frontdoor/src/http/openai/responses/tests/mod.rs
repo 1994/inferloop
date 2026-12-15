@@ -36,7 +36,8 @@ use crate::{FrontdoorServer, RuntimeHandle};
 fn fixture_with(config: RuntimeConfig) -> (RuntimeHandle, Arc<infer_model_input::TextAssets>) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
     let model = support::model(ModelId::ONE);
-    let assets = Arc::new(infer_models::open_text_assets(root, model.max_sequence).unwrap());
+    let assets =
+        Arc::new(infer_model_providers::open_text_assets(root, model.max_sequence).unwrap());
     let mut kernels = KernelRegistry::default();
     kernels.register(&support::DeclaredKernels).unwrap();
     let engine = Engine::new(
@@ -83,7 +84,8 @@ fn streaming_fixture() -> (RuntimeHandle, Arc<infer_model_input::TextAssets>) {
     )
     .unwrap();
     let model = support::model(ModelId::ONE);
-    let assets = Arc::new(infer_models::open_text_assets(&package, model.max_sequence).unwrap());
+    let assets =
+        Arc::new(infer_model_providers::open_text_assets(&package, model.max_sequence).unwrap());
     assert!(assets.supports_streaming_decode());
     let mut kernels = KernelRegistry::default();
     kernels.register(&support::DeclaredKernels).unwrap();

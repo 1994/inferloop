@@ -28,6 +28,7 @@ metal.workspace = true
 objc.workspace = true
 
 [dev-dependencies]
+infer-model-providers.workspace = true
 infer-backend-conformance.workspace = true
 infer-model-recipes.workspace = true
 infer-reference-ops.workspace = true

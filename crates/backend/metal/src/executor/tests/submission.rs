@@ -5,6 +5,7 @@ use infer_core::{Error, Result, StateId};
 use infer_ir::*;
 use infer_ir::{ExecutionProgram, ExecutionTask, StepPlan};
 use infer_kernel_api::KernelRegistry;
+use infer_model_providers::default_registry;
 use infer_models::ModelPackage;
 use infer_spi::{BackendProvider, StateReservation};
 use std::thread::sleep;
@@ -69,7 +70,7 @@ fn encoding_failure_rolls_back_a_batch_and_shared_cow_tails() -> Result<()> {
         return Ok(());
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
-    let mut package = ModelPackage::open(root, ModelId::ONE)?;
+    let mut package = ModelPackage::open_with(default_registry()?, root, ModelId::ONE)?;
     let mut backend = MetalBackend::from_package(
         &mut package,
         MetalConfig {

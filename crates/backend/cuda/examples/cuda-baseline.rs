@@ -1,4 +1,6 @@
 #[cfg(cuda_backend)]
+use infer_model_providers::default_registry;
+#[cfg(cuda_backend)]
 use std::env::args as env_args;
 #[cfg(cuda_backend)]
 use std::error::Error;
@@ -12,7 +14,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env_args().skip(1).collect();
     if args.len() == 2 && args[0] == "--catalog" {
         use infer_models::ProjectionCatalog;
-        let model = infer_models::QuantizedPackage::open(&args[1], infer_core::ModelId::ONE)?;
+        let model = infer_models::QuantizedPackage::open_with(
+            default_registry()?,
+            &args[1],
+            infer_core::ModelId::ONE,
+        )?;
         println!("{}", serde_json::to_string_pretty(&model.projections())?);
         return Ok(());
     }

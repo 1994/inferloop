@@ -53,8 +53,8 @@ impl infer_spi::ImagePreprocessing for TestJpegCapability {
 #[ignore = "vision-package: requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
 async fn image_decoder_auto_retains_supported_jpeg_and_cpu_override_decodes_it() {
     let package = PathBuf::from(var("INFER_VISION_PACKAGE").unwrap());
-    let assets = infer_models::open_text_assets(&package, 4096).unwrap();
-    let multimodal = infer_models::open_multimodal_assets(&package)
+    let assets = infer_model_providers::open_text_assets(&package, 4096).unwrap();
+    let multimodal = infer_model_providers::open_multimodal_assets(&package)
         .unwrap()
         .unwrap();
     let inspections = Arc::new(AtomicUsize::new(0));
@@ -145,8 +145,8 @@ async fn image_decoder_auto_retains_supported_jpeg_and_cpu_override_decodes_it()
 #[ignore = "vision-package: requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
 async fn image_preparation_follows_backend_capability() {
     let package = PathBuf::from(var("INFER_VISION_PACKAGE").unwrap());
-    let assets = infer_models::open_text_assets(&package, 4096).unwrap();
-    let multimodal = infer_models::open_multimodal_assets(&package)
+    let assets = infer_model_providers::open_text_assets(&package, 4096).unwrap();
+    let multimodal = infer_model_providers::open_multimodal_assets(&package)
         .unwrap()
         .unwrap();
     let gpu = MediaIngest::new(multimodal.clone(), MediaLimits::default())
@@ -200,8 +200,8 @@ async fn image_preparation_follows_backend_capability() {
 #[ignore = "vision-package: requires a real Qwen3-VL package in INFER_VISION_PACKAGE"]
 async fn default_image_limit_accepts_multiple_images_in_one_prompt() {
     let package = PathBuf::from(var("INFER_VISION_PACKAGE").unwrap());
-    let assets = infer_models::open_text_assets(&package, 8192).unwrap();
-    let multimodal = infer_models::open_multimodal_assets(&package)
+    let assets = infer_model_providers::open_text_assets(&package, 8192).unwrap();
+    let multimodal = infer_model_providers::open_multimodal_assets(&package)
         .unwrap()
         .unwrap();
     let service = MediaIngest::new(multimodal, MediaLimits::default())
@@ -246,8 +246,8 @@ async fn image_options_match_between_deferred_and_host_processing() {
     use super::ImageProcessingOptions;
 
     let package = PathBuf::from(var("INFER_VISION_PACKAGE").unwrap());
-    let assets = infer_models::open_text_assets(&package, 8192).unwrap();
-    let multimodal = infer_models::open_multimodal_assets(&package)
+    let assets = infer_model_providers::open_text_assets(&package, 8192).unwrap();
+    let multimodal = infer_model_providers::open_multimodal_assets(&package)
         .unwrap()
         .unwrap();
     let global = ImageProcessingOptions::parse(r#"{"min_pixels":1024,"max_pixels":1024}"#).unwrap();
@@ -454,8 +454,8 @@ async fn prepared_images_preserve_order_and_source_identity() {
     use tokio::net::TcpListener;
 
     let package = PathBuf::from(var("INFER_VISION_PACKAGE").unwrap());
-    let assets = infer_models::open_text_assets(&package, 4096).unwrap();
-    let multimodal = infer_models::open_multimodal_assets(&package)
+    let assets = infer_model_providers::open_text_assets(&package, 4096).unwrap();
+    let multimodal = infer_model_providers::open_multimodal_assets(&package)
         .unwrap()
         .unwrap();
     let processor = multimodal.images.clone();
@@ -568,8 +568,8 @@ async fn prepared_video_groups_match_the_complete_clip() {
         ),
     };
     let package = PathBuf::from(var("INFER_VISION_PACKAGE").unwrap());
-    let assets = infer_models::open_text_assets(&package, 4096).unwrap();
-    let multimodal = infer_models::open_multimodal_assets(&package)
+    let assets = infer_model_providers::open_text_assets(&package, 4096).unwrap();
+    let multimodal = infer_model_providers::open_multimodal_assets(&package)
         .unwrap()
         .unwrap();
     let service = MediaIngest::new(multimodal, MediaLimits::default());

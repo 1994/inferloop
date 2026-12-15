@@ -10,6 +10,7 @@ use infer_backend_cuda::{
 use infer_core::{Error, ModelId, ProgramId, RequestId, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, OutputReadout};
 use infer_model_input::{ChatMessage, ChatOptions, TextAssets};
+use infer_model_providers::default_registry;
 use infer_spi::{BackendProvider, StateReservation};
 use std::collections::BTreeMap;
 use std::env::args as env_args;
@@ -26,9 +27,10 @@ pub fn run() -> Result<(), Box<dyn StdError>> {
         .nth(1)
         .ok_or_else(|| Error::invalid("model path required"))?;
     CudaDevice::enable_kernel_cache()?;
-    let assets = infer_models::open_text_assets(&root, 4096)?;
+    let assets = infer_model_providers::open_text_assets(&root, 4096)?;
     let prompt = prompt(&assets)?;
     let loaded = LoadedModel::open(
+        default_registry()?,
         CudaDevice::new(0)?,
         &root,
         ModelId::ONE,

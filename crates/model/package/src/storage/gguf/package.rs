@@ -8,8 +8,8 @@ use super::requirements::encoding_for;
 use super::tensor::{MappedTensor, TensorSpec};
 use super::tokenizer::{tokenizer_config, tokenizer_json};
 use super::vision::GgufVisionPackage;
+use crate::ModelRegistry;
 use crate::storage::transform::ValueTransform;
-use crate::{ModelRegistry, default_registry};
 use infer_core::{Error, Result};
 use infer_format::{GgufFile, GgufType, dequantize};
 use infer_ir::ExecutableEncoding;
@@ -63,13 +63,6 @@ pub struct GgufPackage {
 }
 
 impl GgufPackage {
-    /// Open and validate the text tensor set with the built-in adapters.
-    /// # Errors
-    /// See [`Self::open_in`].
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_in(default_registry(), path)
-    }
-
     /// Open and validate the text tensor set with the adapter `registry` holds for the file's
     /// `general.architecture`.
     /// # Errors
@@ -164,14 +157,6 @@ impl GgufPackage {
         )?;
         package.vision = Some(vision);
         Ok(package)
-    }
-
-    /// Open a text package with the built-in adapters and attach a sibling `mmproj-*.gguf`
-    /// when present.
-    /// # Errors
-    /// See [`Self::open_auto_in`].
-    pub fn open_auto(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_auto_in(default_registry(), path)
     }
 
     /// Open a text package and attach a sibling `mmproj-*.gguf` when present and the text

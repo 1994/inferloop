@@ -6,6 +6,7 @@ use crate::support::memory::utilization_bytes;
 use infer_backend_metal::{MetalBackend, MetalConfig};
 use infer_core::{Error, ModelId, Result};
 use infer_ir::{DeviceTimingConfig, KvCacheEncoding};
+use infer_model_providers::default_registry;
 use std::path::Path;
 
 pub fn available() -> bool {
@@ -41,7 +42,8 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
             "a separate draft model requires the CUDA resident backend",
         ));
     }
-    let mut package = infer_models::QuantizedPackage::open(path, ModelId::new(1)?)?;
+    let mut package =
+        infer_models::QuantizedPackage::open_with(default_registry()?, path, ModelId::new(1)?)?;
     // The explicit `--kv-cache-dtype`, else the package's declaration, else F32: Metal has no
     // BF16 KV for the model-dtype default CUDA takes. The backend rejects FP8 and BF16.
     let kv_cache = match selection.kv_cache_dtype {

@@ -2,6 +2,7 @@ use infer_backend_metal::{MetalBackend, MetalConfig, MetalKernels};
 use infer_core::{Error, ModelId, RequestId, Result, StateId};
 use infer_ir::{CanonicalRequest, OutputReadout, Pooling, PrecisionPlan, Workload, WorkloadOutput};
 use infer_kernel_api::KernelRegistry;
+use infer_model_providers::default_registry;
 use infer_models::{ModelPackage, READOUTS_FILE, TensorSet};
 use infer_runtime::{Engine, RuntimeConfig};
 use infer_spi::{BackendProvider, StateReservation};
@@ -11,7 +12,7 @@ use std::{path::Path, time::Duration, time::Instant};
 
 fn backend(cache: u64) -> Result<MetalBackend> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
-    let mut package = ModelPackage::open(root, ModelId::ONE)?;
+    let mut package = ModelPackage::open_with(default_registry()?, root, ModelId::ONE)?;
     MetalBackend::from_package(
         &mut package,
         MetalConfig {

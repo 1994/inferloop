@@ -78,28 +78,30 @@ KERNEL_CATALOG_TOKENS = (
 
 # Model providers, recipes and input preparation: layers below the model layer must not reach them
 # through any chain of production dependencies, not just directly.
-MODEL_LAYER = {"infer-models", "infer-model-input", "infer-model-recipes"}
+# Model families, their recipes and input preparation. `infer-models` is not in it: it reads
+# packages into the weight vocabulary backends bind, and names no model family.
+MODEL_LAYER = {"infer-model-providers", "infer-model-input", "infer-model-recipes"}
 DIAGNOSTIC_TOOLS = {"infer-quality", "infer-diagnose", "infer-explain"}
 # Crates whose transitive production closure must avoid a set of crates. A direct-edge check is
 # not enough: one convenience dependency deep in the graph pulls a whole layer in.
 # Every direct ownership rule in `check_ownership` also applies to the closure; these add the rules
 # that only matter transitively.
 CLOSURE_FORBIDDEN = {
-    "crates/engine/": MODEL_LAYER | DIAGNOSTIC_TOOLS | BACKENDS | SERVICE | SERVICE_SPI,
-    "crates/service/frontdoor": {"infer-models", "infer-model-recipes"} | BACKENDS,
+    "crates/engine/": MODEL_LAYER
+    | {"infer-models"}
+    | DIAGNOSTIC_TOOLS
+    | BACKENDS
+    | SERVICE
+    | SERVICE_SPI,
+    "crates/service/frontdoor": {"infer-models", "infer-model-providers", "infer-model-recipes"}
+    | BACKENDS,
     "crates/backend/": MODEL_LAYER | BACKEND_FORBIDDEN,
 }
 # Closure violations that predate the gate, as "crate -> dependency". The list may only shrink:
 # each split that removes a path deletes its entries in the same change. Tracking issue #488
-# section 3; removed once backends read packages through the weight vocabulary instead of
-# `infer-models`.
+# section 3; removed once the media geometry and rotary axes CUDA reads leave infer-model-input.
 CLOSURE_EXCEPTIONS = {
     "infer-backend-cuda -> infer-model-input",
-    "infer-backend-cuda -> infer-model-recipes",
-    "infer-backend-cuda -> infer-models",
-    "infer-backend-metal -> infer-model-input",
-    "infer-backend-metal -> infer-model-recipes",
-    "infer-backend-metal -> infer-models",
 }
 
 
@@ -189,15 +191,21 @@ def check_ownership(member, dependencies):
         )
     if member == "crates/model/package":
         require(
+            not internal - foundation - {"infer-format"},
+            f"{member}: the package reader names no model family; families, recipes and input "
+            "preparation belong to infer-model-providers",
+        )
+    if member == "crates/model/providers":
+        require(
             not internal
             - foundation
-            - {"infer-model-input", "infer-model-recipes", "infer-format"},
+            - {"infer-models", "infer-model-input", "infer-model-recipes", "infer-format"},
             f"{member}: model providers must not depend on compilation or execution",
         )
     if member == "crates/service/frontdoor":
         require(
-            not internal & {"infer-models"},
-            f"{member}: depend on infer-model-input, not the full infer-models package loader",
+            not internal & {"infer-models", "infer-model-providers"},
+            f"{member}: depend on infer-model-input, not the package loader or model families",
         )
     if member == "crates/engine/workloads":
         # I1's boundary: the algorithm providers describe plans, candidates, sampling and state
@@ -210,7 +218,7 @@ def check_ownership(member, dependencies):
         )
     if member == "crates/engine/runtime":
         require(
-            not internal & {"infer-models", "infer-model-recipes"},
+            not internal & {"infer-models", "infer-model-providers", "infer-model-recipes"},
             f"{member}: orchestrate the bound graph; do not import model recipes",
         )
         # I1: the runtime coordinates lifecycles, budgets and fairness over the contracts; a device

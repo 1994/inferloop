@@ -6,6 +6,7 @@ use crate::resident::buffers::cutile;
 use cutile::cutile_compiler::hints::CompileOptions;
 use cutile::error::tensor_error;
 use cutile::{half::bf16, prelude::*};
+use infer_model_providers::default_registry;
 use std::env::var;
 use std::error::Error;
 
@@ -418,7 +419,11 @@ fn checkpoint_small_reference(native: bool) -> Result<(), Box<dyn Error>> {
     use infer_models::QuantizedPackage;
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    let package = QuantizedPackage::open(var("INFER_TEST_MODEL")?, infer_core::ModelId::ONE)?;
+    let package = QuantizedPackage::open_with(
+        default_registry()?,
+        var("INFER_TEST_MODEL")?,
+        infer_core::ModelId::ONE,
+    )?;
     let selected: Vec<_> = package
         .weights
         .values()
@@ -553,7 +558,11 @@ fn checkpoint_pool_four_dense_full_f64_and_private_bits() -> Result<(), Box<dyn 
     use infer_models::QuantizedPackage;
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    let package = QuantizedPackage::open(var("INFER_TEST_MODEL")?, infer_core::ModelId::ONE)?;
+    let package = QuantizedPackage::open_with(
+        default_registry()?,
+        var("INFER_TEST_MODEL")?,
+        infer_core::ModelId::ONE,
+    )?;
     let selected: Vec<_> = package
         .weights
         .values()
@@ -628,7 +637,11 @@ fn checkpoint_pool_small_f32_projection_cost() -> Result<(), Box<dyn Error>> {
     }
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    let package = QuantizedPackage::open(var("INFER_TEST_MODEL")?, infer_core::ModelId::ONE)?;
+    let package = QuantizedPackage::open_with(
+        default_registry()?,
+        var("INFER_TEST_MODEL")?,
+        infer_core::ModelId::ONE,
+    )?;
     let weights = package
         .weights
         .values()

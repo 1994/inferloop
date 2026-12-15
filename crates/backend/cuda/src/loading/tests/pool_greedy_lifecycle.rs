@@ -5,6 +5,7 @@ use crate::{
     resident::{DeviceProgram, slot_batch::SlotPool},
 };
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use serde_json::json;
 use std::env::var;
 use std::fs::read;
@@ -187,6 +188,7 @@ fn original_private_pool_gpu_greedy_lifecycle() -> Result<()> {
     assert_eq!(inputs.len(), 4);
     assert!(inputs.iter().all(|t| t.len() == 52));
     let mut loaded = LoadedModel::open(
+        default_registry()?,
         CudaDevice::new(0)?,
         model,
         ModelId::ONE,

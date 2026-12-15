@@ -2,6 +2,7 @@
 //! on the scalar references, against the Transformers goldens of every prefix.
 use infer_core::ModelId;
 use infer_ir::{StateKind, TensorOp, TensorStorage};
+use infer_model_providers::default_registry;
 use infer_models::{QuantizedPackage, convert_float_bytes};
 use infer_reference_ops::reference_operation;
 use infer_state::physical::{PagedRows, PhysicalTensor};
@@ -38,7 +39,7 @@ fn root() -> PathBuf {
 #[test]
 fn the_reduced_model_matches_transformers_on_every_prefix() -> TestResult {
     let golden: Golden = serde_json::from_slice(&read(root().join("golden.json"))?)?;
-    let mut package = QuantizedPackage::open(root(), ModelId::ONE)?;
+    let mut package = QuantizedPackage::open_with(default_registry()?, root(), ModelId::ONE)?;
     let mut weights = BTreeMap::new();
     for (slot, source) in package.weights.clone() {
         let bytes = package.read(source.data(), READ_BUDGET)?;

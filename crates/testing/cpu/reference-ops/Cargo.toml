@@ -15,5 +15,6 @@ infer-state.workspace = true
 
 [dev-dependencies]
 infer-models.workspace = true
+infer-model-providers.workspace = true
 serde.workspace = true
 serde_json.workspace = true

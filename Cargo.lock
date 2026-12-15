@@ -1644,6 +1644,7 @@ dependencies = [
  "infer-ir",
  "infer-kernel-api",
  "infer-model-input",
+ "infer-model-providers",
  "infer-models",
  "infer-reference-ops",
  "infer-runtime",
@@ -1671,6 +1672,7 @@ dependencies = [
  "infer-format",
  "infer-ir",
  "infer-kernel-api",
+ "infer-model-providers",
  "infer-model-recipes",
  "infer-models",
  "infer-quality",
@@ -1705,6 +1707,7 @@ dependencies = [
  "infer-ir",
  "infer-kernel-api",
  "infer-model-input",
+ "infer-model-providers",
  "infer-models",
  "infer-observe",
  "infer-quality",
@@ -1755,8 +1758,8 @@ dependencies = [
  "infer-ir",
  "infer-kernel-api",
  "infer-model-input",
+ "infer-model-providers",
  "infer-model-recipes",
- "infer-models",
  "infer-runtime",
  "infer-scheduler",
  "infer-spi",
@@ -1844,7 +1847,7 @@ dependencies = [
  "infer-kernel-api",
  "infer-media-input",
  "infer-model-input",
- "infer-models",
+ "infer-model-providers",
  "infer-observe",
  "infer-realtime",
  "infer-runtime",
@@ -1925,6 +1928,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "infer-model-providers"
+version = "0.1.0"
+dependencies = [
+ "infer-core",
+ "infer-format",
+ "infer-ir",
+ "infer-model-input",
+ "infer-model-recipes",
+ "infer-models",
+ "infer-spi",
+ "serde",
+ "serde_json",
+ "tokenizers",
+]
+
+[[package]]
 name = "infer-model-recipes"
 version = "0.1.0"
 dependencies = [
@@ -1939,15 +1958,12 @@ dependencies = [
  "infer-core",
  "infer-format",
  "infer-ir",
- "infer-model-input",
- "infer-model-recipes",
  "infer-spi",
  "memmap2",
  "regex",
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "tokenizers",
 ]
 
 [[package]]
@@ -1986,6 +2002,7 @@ version = "0.1.0"
 dependencies = [
  "infer-core",
  "infer-ir",
+ "infer-model-providers",
  "infer-models",
  "infer-state",
  "serde",

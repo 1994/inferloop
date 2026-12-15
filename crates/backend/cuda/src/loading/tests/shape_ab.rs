@@ -3,6 +3,7 @@ use crate::tuning::resident_gemm::{FAMILY, GemmConfig, ResidentGemmKey};
 use crate::tuning::resident_gemm::{ResidentTuningSession, select};
 use crate::tuning::{resolve_table, search};
 use infer_ir::TensorOp;
+use infer_model_providers::default_registry;
 use std::env::var;
 use std::error::Error as StdError;
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ fn prefill_projection_shape_ab() -> StdResult<(), Box<dyn StdError>> {
     }
     let device = CudaDevice::new(0)?;
     let loaded = LoadedModel::open(
+        default_registry()?,
         device,
         model,
         ModelId::new(1)?,

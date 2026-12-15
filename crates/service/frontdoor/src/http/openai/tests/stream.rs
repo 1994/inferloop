@@ -65,7 +65,7 @@ fn byte_assets() -> Arc<TextAssets> {
         serde_json::to_vec(&tokenizer).expect("tokenizer serializes"),
     )
     .expect("tokenizer written");
-    Arc::new(infer_models::open_text_assets(&root, 4096).expect("byte tokenizer opens"))
+    Arc::new(infer_model_providers::open_text_assets(&root, 4096).expect("byte tokenizer opens"))
 }
 
 /// A stream wired to a real decoder and parser, as the service runs it.

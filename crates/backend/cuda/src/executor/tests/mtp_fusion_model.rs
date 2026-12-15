@@ -11,6 +11,7 @@ use crate::{
 };
 use infer_core::{Error, ModelId, Result, TensorId};
 use infer_ir::{DataflowGraph, OutputReadout, StateKind, TensorStorage};
+use infer_model_providers::default_registry;
 use sha2::{Digest, Sha256};
 use std::env::var;
 use std::fs::read;
@@ -803,6 +804,7 @@ fn default_fc128_preserves_real_mtp2_model_bits() -> Result<()> {
     let table = read(&table_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,

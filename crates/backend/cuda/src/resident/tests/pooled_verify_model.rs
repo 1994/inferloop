@@ -6,6 +6,7 @@ use crate::{
     resident::{DeviceProgram, attention_decode::pooled, slot_batch::SlotPool, slot_convolution},
 };
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use std::env::var;
 
 #[derive(Clone, Copy)]
@@ -56,6 +57,7 @@ fn compare_model(operation: Operation) -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let path = var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?;
     let loaded = LoadedModel::open(
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,

@@ -8,6 +8,7 @@ use crate::{
     resident::slot_batch::SlotPool,
 };
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use std::env::var;
 
 #[test]
@@ -24,6 +25,7 @@ fn checkpoint_fixture() -> Result<LoadedModel> {
     CudaDevice::enable_kernel_cache()?;
     let path = var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?;
     let loaded = LoadedModel::open(
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,

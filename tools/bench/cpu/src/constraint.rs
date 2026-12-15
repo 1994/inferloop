@@ -2,7 +2,7 @@
 use crate::allocator;
 use infer_core::{Error, Result};
 use infer_model_input::{SamplingOverrides, ToolConstraints, ToolDialect};
-use infer_models::open_text_assets;
+use infer_model_providers::open_text_assets;
 use serde_json::{Value, json};
 use std::fs::read;
 use std::path::Path;

@@ -13,6 +13,7 @@ use infer_backend_cuda::resident::DeviceProgram;
 use infer_backend_cuda::strategy::LinearTiling;
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{DataflowGraph, StateKind, TensorOp, TensorStorage};
+use infer_model_providers::default_registry;
 use infer_models::{QuantizedPackage, WeightSource};
 use infer_state::physical::{PagedRows, PhysicalTensor};
 use std::{collections::BTreeMap, path::Path};
@@ -85,7 +86,7 @@ pub struct Model {
 impl Model {
     pub fn load(root: &Path, capacity: usize) -> Result<Self> {
         Self::from_package(
-            QuantizedPackage::open(root, infer_core::ModelId::ONE)?,
+            QuantizedPackage::open_with(default_registry()?, root, infer_core::ModelId::ONE)?,
             capacity,
             None,
         )

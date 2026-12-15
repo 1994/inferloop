@@ -28,6 +28,33 @@ impl ModelProvider for Stub {
     }
 }
 
+/// Provider that claims the `qwen3` backbone a draft configuration also names, so a draft is
+/// rejected even where a provider would otherwise match it.
+struct Qwen3Stub;
+
+impl ModelProvider for Qwen3Stub {
+    fn metadata(&self) -> ProviderMetadata {
+        ProviderMetadata {
+            id: ProviderId::ONE,
+            name: "qwen3-stub".into(),
+            spi_version: infer_spi::SPI_VERSION,
+        }
+    }
+    fn architectures(&self) -> &'static [&'static str] {
+        &["qwen3"]
+    }
+    fn import(&self, _id: ModelId, _config: &[u8]) -> Result<ImportedModel> {
+        Err(Error::unsupported("stub imports nothing"))
+    }
+}
+
+/// A registry whose one provider claims the backbone draft configurations name.
+fn claiming_qwen3() -> Result<ModelRegistry> {
+    let mut registry = ModelRegistry::new();
+    registry.register(Arc::new(Qwen3Stub))?;
+    Ok(registry)
+}
+
 /// An omni family declares every customization in one `import` result.
 struct Omni;
 
@@ -163,18 +190,8 @@ fn an_omni_family_converges_every_customization_into_one_import() -> Result<()> 
 }
 
 #[test]
-fn builtin_registry_resolves_the_shipped_configuration() -> Result<()> {
-    let provider = default_registry().resolve(include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../examples/qwen3.8-27b/config.json"
-    )))?;
-    assert!(provider.architectures().contains(&"qwen3_5"));
-    Ok(())
-}
-
-#[test]
 fn unknown_architecture_names_the_extension_point() {
-    let registry = ModelRegistry::builtin();
+    let registry = ModelRegistry::new();
     let Err(error) = registry.resolve(br#"{"model_type":"not-a-real-family"}"#) else {
         panic!("unknown architecture must not resolve");
     };
@@ -182,8 +199,8 @@ fn unknown_architecture_names_the_extension_point() {
 }
 
 #[test]
-fn dflash2_draft_config_is_rejected_with_actionable_message() {
-    let registry = ModelRegistry::builtin();
+fn dflash2_draft_config_is_rejected_with_actionable_message() -> Result<()> {
+    let registry = claiming_qwen3()?;
     let Err(error) = registry.resolve(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../examples/qwen3.8-27b-dflash2/config.json"
@@ -194,11 +211,12 @@ fn dflash2_draft_config_is_rejected_with_actionable_message() {
     assert!(error.message.contains("DFlash2"), "{error}");
     assert!(error.message.contains("--package"), "{error}");
     assert!(error.message.contains("--draft-model"), "{error}");
+    Ok(())
 }
 
 #[test]
-fn generic_draft_model_architecture_is_rejected_with_actionable_message() {
-    let registry = ModelRegistry::builtin();
+fn generic_draft_model_architecture_is_rejected_with_actionable_message() -> Result<()> {
+    let registry = claiming_qwen3()?;
     let Err(error) =
         registry.resolve(br#"{"architectures":["EagleDraftModel"],"model_type":"qwen3"}"#)
     else {
@@ -207,6 +225,7 @@ fn generic_draft_model_architecture_is_rejected_with_actionable_message() {
     assert_eq!(error.code, ErrorCode::InvalidInput);
     assert!(error.message.contains("EagleDraftModel"), "{error}");
     assert!(error.message.contains("--draft-model"), "{error}");
+    Ok(())
 }
 
 #[test]
@@ -234,98 +253,4 @@ fn unclaimed_architecture_is_unsupported_not_invalid() {
         panic!("empty registry resolves nothing");
     };
     assert_eq!(error.code, ErrorCode::Unsupported);
-}
-
-#[test]
-fn text_assets_use_the_selected_provider_generation_policy() {
-    use infer_spi::{GenerationPolicy, GenerationPreset};
-    use std::env::temp_dir;
-    use std::fs::{copy, create_dir_all, remove_dir_all, write};
-    use std::path::Path;
-    use std::process::id;
-
-    struct SamplingProvider;
-    impl ModelProvider for SamplingProvider {
-        fn metadata(&self) -> ProviderMetadata {
-            ProviderMetadata {
-                id: ProviderId::ONE,
-                name: "sampling-stub".into(),
-                spi_version: infer_spi::SPI_VERSION,
-            }
-        }
-        fn architectures(&self) -> &'static [&'static str] {
-            &["sampling-stub"]
-        }
-        fn import(&self, _id: ModelId, _config: &[u8]) -> Result<ImportedModel> {
-            Err(Error::unsupported("not needed for this test"))
-        }
-        fn generation_policy(
-            &self,
-            config: &[u8],
-            _card: Option<&str>,
-        ) -> Result<GenerationPolicy> {
-            if !config
-                .windows(b"sampling-stub".len())
-                .any(|part| part == b"sampling-stub")
-            {
-                return Err(Error::invalid("wrong configuration"));
-            }
-            Ok(GenerationPolicy {
-                enable_thinking: true,
-                non_thinking: Some(GenerationPreset {
-                    temperature: Some(0.4),
-                    top_p: Some(0.75),
-                    top_k: Some(3),
-                    source: "custom provider",
-                    ..GenerationPreset::default()
-                }),
-                ..GenerationPolicy::default()
-            })
-        }
-    }
-    let root = temp_dir().join(format!("infer-provider-sampling-{}", id()));
-    create_dir_all(&root).unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
-    copy(fixture.join("tokenizer.json"), root.join("tokenizer.json")).unwrap();
-    write(
-        root.join("config.json"),
-        r#"{"model_type":"sampling-stub"}"#,
-    )
-    .unwrap();
-    write(
-        root.join("generation_config.json"),
-        r#"{"do_sample":true,"temperature":0.9}"#,
-    )
-    .unwrap();
-    let mut registry = ModelRegistry::new();
-    registry.register(Arc::new(SamplingProvider)).unwrap();
-    let assets = crate::open_text_assets_with(&registry, &root, 128).unwrap();
-    let default = assets
-        .generation
-        .resolve(&infer_model_input::SamplingOverrides::default())
-        .unwrap();
-    assert!(default.enable_thinking);
-    assert_eq!(default.sampling.temperature, 0.9);
-    let direct = assets
-        .generation
-        .resolve(&infer_model_input::SamplingOverrides {
-            enable_thinking: Some(false),
-            top_p: Some(0.5),
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(direct.sampling.temperature, 0.4);
-    assert_eq!(direct.sampling.top_p, 0.5);
-    assert_eq!(direct.sampling.top_k, Some(3));
-    assert_eq!(direct.sources["temperature"], "custom provider");
-    assert_eq!(direct.sources["top_p"], "request override");
-    let generic = crate::open_text_assets(&root, 128).unwrap();
-    assert!(
-        !generic
-            .generation
-            .resolve(&infer_model_input::SamplingOverrides::default())
-            .unwrap()
-            .enable_thinking
-    );
-    remove_dir_all(root).unwrap();
 }

@@ -28,7 +28,7 @@ pub use compile_plan::{
 };
 pub use dataflow::{
     BufferLifetime, DataflowGraph, LogScale, RelativeBias, RouteScoring, SparseAttention,
-    TensorNode, TensorOp, TensorSpec, TensorStorage,
+    TensorNode, TensorOp, TensorSpec, TensorStorage, tap_projection_slot,
 };
 pub use device_timing::{
     DeviceTimingConfig, DeviceTimingMode, DeviceTimingSample, OpClass, TimedGraph, TimedInterval,

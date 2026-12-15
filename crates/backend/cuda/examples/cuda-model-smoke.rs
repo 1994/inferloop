@@ -17,7 +17,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return model_smoke::suite::run(&options);
     }
     options.validate()?;
-    let text = infer_models::open_text_assets(&options.model, 4096)?;
+    let text = infer_model_providers::open_text_assets(&options.model, 4096)?;
     let resolved = text.resolve_chat_generation(&options.sampling())?;
     let input = text.encode_chat(
         &[ChatMessage::new("user", options.prompt.clone())],

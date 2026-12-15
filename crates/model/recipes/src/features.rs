@@ -1,12 +1,8 @@
 //! Target-side features a speculative draft reads, lowered into the target's own graph.
 use infer_core::{Error, OpId, Result, TensorId};
-use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
-
-/// Weight slot of the projection applied to the `index`-th tapped layer.
-#[must_use]
-pub fn tap_projection_slot(index: usize) -> String {
-    format!("draft.fc.{index}")
-}
+use infer_ir::{
+    DType, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage, tap_projection_slot,
+};
 
 /// Append the draft's fused tap feature to a lowered decoder graph.
 ///

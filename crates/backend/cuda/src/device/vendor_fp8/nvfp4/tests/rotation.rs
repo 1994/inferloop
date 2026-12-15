@@ -34,6 +34,7 @@ use super::super::{Context, Operands, Prepared, Shape, append, make_candidate};
 use crate::device::device_error;
 use crate::loading::tests::nvfp4_fixture::{Layer, layers};
 use crate::resident::buffers::cutile;
+use infer_model_providers::default_registry;
 struct Packed {
     scratch: Tensor<f8e4m3fn>,
 }
@@ -222,6 +223,7 @@ fn actual_down_cublas_fp4_screen() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let loaded = LoadedModel::open(
+        default_registry()?,
         device.clone(),
         var("INFER_TEST_MODEL")?,
         ModelId::ONE,

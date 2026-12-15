@@ -3,6 +3,7 @@ use infer_core::*;
 use infer_format::HostTensor;
 use infer_ir::*;
 use infer_kernel_api::KernelRegistry;
+use infer_model_providers::default_registry;
 use infer_model_recipes::hyper_connection;
 use infer_models::{ModelPackage, PleHostTable, SafetensorsFile, TensorDtype, TensorHeader};
 use infer_reference_ops::reference_operation;
@@ -204,7 +205,7 @@ fn sharded_bf16_and_f16_remain_native_and_match_f32_execution() -> TestResult {
     for name in ["qwen-hybrid-tiny", "qwen-hybrid-grouped"] {
         for dtype in [TensorDtype::BF16, TensorDtype::F16] {
             let root = fixture(name, dtype)?;
-            let mut package = ModelPackage::open(&root, ModelId::ONE)?;
+            let mut package = ModelPackage::open_with(default_registry()?, &root, ModelId::ONE)?;
             let config = MetalConfig {
                 prefix_cache_bytes: 0,
                 upload_staging_bytes: 12,
@@ -269,7 +270,8 @@ fn layer_major_chunks_match_official_golden_and_reduce_dispatches() -> TestResul
         };
         let mut dispatches = Vec::new();
         for chunk in [1, 2, 3, 32] {
-            let mut package = ModelPackage::open(original(name), ModelId::ONE)?;
+            let mut package =
+                ModelPackage::open_with(default_registry()?, original(name), ModelId::ONE)?;
             let mut backend = MetalBackend::from_package(
                 &mut package,
                 MetalConfig {
@@ -615,7 +617,11 @@ fn node_timing_attributes_every_dispatching_node_inside_the_step() -> TestResult
     if !MetalBackend::available() {
         return Ok(());
     }
-    let mut package = ModelPackage::open(original("qwen-hybrid-tiny"), ModelId::ONE)?;
+    let mut package = ModelPackage::open_with(
+        default_registry()?,
+        original("qwen-hybrid-tiny"),
+        ModelId::ONE,
+    )?;
     let timing = |mode| MetalConfig {
         device_timing: DeviceTimingConfig {
             mode,
@@ -673,7 +679,11 @@ fn a_completed_step_wakes_the_owner() -> TestResult {
     if !MetalBackend::available() {
         return Ok(());
     }
-    let mut package = ModelPackage::open(original("qwen-hybrid-tiny"), ModelId::ONE)?;
+    let mut package = ModelPackage::open_with(
+        default_registry()?,
+        original("qwen-hybrid-tiny"),
+        ModelId::ONE,
+    )?;
     let mut backend = MetalBackend::from_package(&mut package, MetalConfig::default())?;
     let wakes = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&wakes);
@@ -697,7 +707,11 @@ fn a_plain_greedy_step_returns_the_logits_argmax_instead_of_logits() -> TestResu
     if !MetalBackend::available() {
         return Ok(());
     }
-    let mut package = ModelPackage::open(original("qwen-hybrid-tiny"), ModelId::ONE)?;
+    let mut package = ModelPackage::open_with(
+        default_registry()?,
+        original("qwen-hybrid-tiny"),
+        ModelId::ONE,
+    )?;
     let mut greedy = MetalBackend::from_package(&mut package, MetalConfig::default())?;
     let mut full = MetalBackend::from_package(&mut package, MetalConfig::default())?;
     let program = program(&greedy)?;
@@ -752,7 +766,11 @@ fn execution_profile_exposes_compile_report_and_kernel_dispatches() -> TestResul
     if !MetalBackend::available() {
         return Ok(());
     }
-    let mut package = ModelPackage::open(original("qwen-hybrid-tiny"), ModelId::ONE)?;
+    let mut package = ModelPackage::open_with(
+        default_registry()?,
+        original("qwen-hybrid-tiny"),
+        ModelId::ONE,
+    )?;
     let backend = MetalBackend::from_package(&mut package, MetalConfig::default())?;
     let profile = backend.execution_profile().ok_or("missing Metal profile")?;
     let report = profile

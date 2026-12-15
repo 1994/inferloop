@@ -14,11 +14,11 @@
 |---|---|
 | 核心扩展契约（`ModelProvider` / `ImportedModel`） | [crates/foundation/spi/src/model.rs](../../crates/foundation/spi/src/model.rs) |
 | 统一家族入口（`ModelFamily`） | [crates/model/package/src/providers/family.rs](../../crates/model/package/src/providers/family.rs) |
-| 正交模型规格 Builder（`ModelSpec`） | [crates/model/package/src/providers/spec.rs](../../crates/model/package/src/providers/spec.rs) |
+| 正交模型规格 Builder（`ModelSpec`） | [crates/model/providers/src/spec.rs](../../crates/model/providers/src/spec.rs) |
 | 统一注册表（`ModelRegistry`） | [crates/model/package/src/providers/registry.rs](../../crates/model/package/src/providers/registry.rs) |
-| Qwen 系列参考（Decoder / Hybrid / VL / Qwen3-Embedding / Qwen4 / GGUF / MLX） | [crates/model/package/src/providers/qwen.rs](../../crates/model/package/src/providers/qwen.rs) |
-| Gemma 系列参考（双向 PLE Encoder / Gemma4 Vision / GGUF） | [crates/model/package/src/providers/gemma.rs](../../crates/model/package/src/providers/gemma.rs) |
-| Inkling 系列参考（循环 `BlockResidual` 拓扑 / 自定义状态 / GGUF） | [crates/model/package/src/providers/inkling.rs](../../crates/model/package/src/providers/inkling.rs) |
+| Qwen 系列参考（Decoder / Hybrid / VL / Qwen3-Embedding / Qwen4 / GGUF / MLX） | [crates/model/providers/src/qwen.rs](../../crates/model/providers/src/qwen.rs) |
+| Gemma 系列参考（双向 PLE Encoder / Gemma4 Vision / GGUF） | [crates/model/providers/src/gemma.rs](../../crates/model/providers/src/gemma.rs) |
+| Inkling 系列参考（循环 `BlockResidual` 拓扑 / 自定义状态 / GGUF） | [crates/model/providers/src/inkling.rs](../../crates/model/providers/src/inkling.rs) |
 | 执行图配方（`decoder` / `encoder` / `block_residual`） | [crates/model/recipes/src/lib.rs](../../crates/model/recipes/src/lib.rs) |
 | 模型输入准备（Tokenizer / Chat / Tool / Image / Video） | [crates/model/input/src/lib.rs](../../crates/model/input/src/lib.rs) |
 
@@ -90,15 +90,16 @@ impl ModelFamily for AcmeProvider {}                                // 只支持
 
 ## 16.4 注册
 
-- **内置家族**：在 [registry.rs](../../crates/model/package/src/providers/registry.rs) 的 `builtin_families()` 里追加 `Arc::new(AcmeProvider)`，HF、GGUF、MLX 一次全部注册。
+- **内置家族**：家族实现在 `infer-model-providers`；在其 [registry.rs](../../crates/model/providers/src/registry.rs) 的 `builtin_families()` 里追加 `Arc::new(AcmeProvider)`，HF、GGUF、MLX 一次全部注册。`infer-models` 只读包、不认识任何家族：打开包一律显式传入注册表（`open_with`/`open_in`），没有隐式使用内置注册表的入口。
 - **外部/自定义组合根**：
 
 ```rust
 use infer_core::ModelId;
-use infer_models::{ModelPackage, ModelRegistry, QuantizedPackage};
+use infer_model_providers::builtin_registry;
+use infer_models::{ModelPackage, QuantizedPackage};
 use std::sync::Arc;
 
-let mut registry = ModelRegistry::builtin();
+let mut registry = builtin_registry()?;
 registry.register_family(Arc::new(AcmeProvider))?;
 let package = ModelPackage::open_with(&registry, root, ModelId::ONE)?;
 let quantized = QuantizedPackage::open_with(&registry, root, ModelId::ONE)?;
@@ -114,7 +115,7 @@ let quantized = QuantizedPackage::open_with(&registry, root, ModelId::ONE)?;
 ## 16.6 验证清单
 
 1. **导入与图构建单测**（无需权重）：验证每个衍生品变体（生成 / 向量 / 多模态）产出的 `BackboneKind`、`heads`、`default_pooling()`、`state`、`modalities` 与 `graph()` 权重槽；验证非法或未建模配置返回 `InvalidInput`/`Unsupported`。
-2. **注册表完整性测试**：`ModelRegistry::try_builtin()` 必须零冲突通过，覆盖 `resolve`、GGUF 与 MLX 路由。
+2. **注册表完整性测试**：`infer_model_providers::builtin_registry()` 必须零冲突通过，覆盖 `resolve`、GGUF 与 MLX 路由。
 3. **元数据预检**：
    ```sh
    cargo run -p infer-cli -- inspect-model --config path/to/config.json --index path/to/model.safetensors.index.json

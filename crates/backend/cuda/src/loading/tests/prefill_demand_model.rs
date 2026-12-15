@@ -10,6 +10,7 @@ use crate::{
 use cutile::cutile_compiler::hints::CompileOptions;
 use infer_core::{Error, ModelId, Result};
 use infer_ir::TensorOp;
+use infer_model_providers::default_registry;
 use serde_json::json;
 use std::env::var;
 use std::fs::read;
@@ -60,6 +61,7 @@ fn checkpoint_state_prefill_demand_preserves_complete_bits() -> Result<()> {
     let cache = read(&cache_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,
@@ -167,6 +169,7 @@ fn checkpoint_state_prefill_demand_paired_cost() -> Result<()> {
     let cache = read(&cache_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,

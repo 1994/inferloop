@@ -8,6 +8,7 @@ use crate::{
     },
 };
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use std::env::var;
 use std::fs::read;
 fn equal(a: &[f32], b: &[f32], field: &str) {
@@ -83,6 +84,7 @@ fn full_model_parallel_quantization_census() -> Result<()> {
         .map_err(|e| Error::invalid(e.to_string()))?;
     assert!([64, 256].contains(&width));
     let loaded = LoadedModel::open(
+        default_registry()?,
         CudaDevice::new(0)?,
         model,
         ModelId::ONE,

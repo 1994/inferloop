@@ -8,6 +8,7 @@ use crate::{
     resident::{BatchOutput, DeviceProgram, nvfp4_gemm::with_quant_reuse_disabled},
 };
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use std::env::var;
 use std::fs::read;
 
@@ -164,6 +165,7 @@ fn shared_quantization_preserves_checkpoint_model_bits() -> Result<()> {
     let cache = read(&cache_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
+        default_registry()?,
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,

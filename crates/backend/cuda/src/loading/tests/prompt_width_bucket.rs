@@ -1,5 +1,6 @@
 use super::super::LoadOptions;
 use infer_core::Result;
+use infer_model_providers::default_registry;
 
 #[test]
 fn every_explicit_prompt_bucket_resolves_with_or_without_mtp() -> Result<()> {
@@ -42,6 +43,7 @@ fn explicit_wide_prompt_retains_narrow_tail_and_matching_mtp_draft() -> Result<(
     CudaDevice::enable_kernel_cache()?;
     let model = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
     let loaded = LoadedModel::open(
+        default_registry()?,
         CudaDevice::new(0)?,
         model,
         ModelId::ONE,

@@ -20,6 +20,7 @@ use infer_core::{Error, Result, StateId};
 use infer_core::{ModelId, RequestId};
 use infer_ir::OutputReadout;
 use infer_ir::{ExecutionInput, ExecutionTask, TokenBuffer};
+use infer_model_providers::default_registry;
 use serde::{Deserialize, Serialize};
 use std::env::var;
 use std::fs;
@@ -63,6 +64,7 @@ fn env(name: &str) -> Result<String> {
 fn fixture(recurrent_profile: RecurrentProfile) -> Result<CudaExecutor> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
+        default_registry()?,
         CudaDevice::new(0)?,
         env("INFER_TEST_MODEL")?,
         ModelId::ONE,

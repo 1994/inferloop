@@ -4,7 +4,7 @@
 
 ## 17.1 GGUF
 
-平台代码在 `storage::gguf`，不出现模型名；架构适配器在 `providers/<family>/gguf/`，由 `ModelRegistry` 登记。
+平台代码在 `storage::gguf`，不出现模型名；架构适配器在 `infer-model-providers` 的 `<family>/gguf/`，由 `ModelRegistry` 登记。
 
 | 归属 | 内容 |
 |---|---|
@@ -31,11 +31,11 @@ pub trait GgufArchitecture: Sync {
 
 新增一个架构：
 
-1. 在 `providers/<family>/gguf/` 写适配器并登记；
+1. 在 `crates/model/providers/src/<family>/gguf/` 写适配器并登记；
 2. `config` 从 `{arch}.*` 元数据合成 provider 能导入的 HF 配置（层数用 `LayerPlan::backbone`，MTP 层数用 `LayerPlan::draft`；缺 `output.weight` 即 tie）；
 3. `tensor` 先查 `common_block_field`，再映射本架构特有字段，对照 llama.cpp `convert_hf_to_gguf.py` 的 `modify_tensors` 写明转换器做了什么；
 4. 转换器做了加载时无法还原的变换时，`validate` 显式 Unsupported；
-5. 在 `crates/model/package/tests/gguf/` 用公开 API 测配置合成与张量映射；用 BF16 GGUF 逐张量对照 safetensors，greedy 输出一致后再测量化文件与 MTP。
+5. 在 `crates/model/providers/tests/integration/gguf/` 用公开 API 测配置合成与张量映射；用 BF16 GGUF 逐张量对照 safetensors，greedy 输出一致后再测量化文件与 MTP。
 
 ## 17.2 分组整数格式
 

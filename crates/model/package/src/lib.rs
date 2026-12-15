@@ -1,19 +1,15 @@
-//! HF/GGUF/MLX packages, metadata preflight, bounded weight loading, and model provider registry.
+//! HF/GGUF/MLX packages, metadata preflight, bounded weight loading, and the model registry
+//! contract: the weight and package vocabulary backends read.
 //!
-//! Runtime input preparation (tokenization, chat templates, tool parsing, constraints, and media
-//! preprocessors) lives in `infer-model-input`.
-mod assets;
+//! The concrete model families and their built-in registry live in `infer-model-providers`;
+//! runtime input preparation lives in `infer-model-input`.
 mod constants;
-mod generation;
 mod providers;
 mod storage;
 mod workload;
 
-pub use assets::{
-    generation_defaults_from_source, multimodal_assets_from_source, open_generation_defaults,
-    open_generation_defaults_with, open_multimodal_assets, open_text_assets, open_text_assets_with,
-    text_assets_from_source,
-};
+pub use constants::CONFIG_MAX_BYTES;
+
 pub use providers::dflash2::{
     ARCHITECTURE as DFLASH2_ARCHITECTURE, DFlash2Config, DFlash2DraftConfig, DraftGeometry,
     DraftQuote, check_declared_architecture,
@@ -25,10 +21,7 @@ pub use providers::dspine::{
 pub use providers::family::ModelFamily;
 pub use providers::gguf::GgufAdapters;
 pub use providers::mlx::MlxAdapters;
-pub use providers::qwen::omni::QwenOmniProvider;
-pub use providers::qwen::{QwenProvider, VisionConfig};
-pub use providers::registry::{ModelRegistry, default_registry};
-pub use providers::spec::{BackboneGeometry, ModelSpec, derive_decoder_state};
+pub use providers::registry::ModelRegistry;
 pub use storage::gguf;
 pub use storage::index::SafetensorsIndex;
 pub use storage::loader::{
@@ -40,7 +33,8 @@ pub use storage::mlx::MlxLayout;
 pub use storage::package::{ModelPackage, PackageManifest, WeightBinding, package_path};
 pub use storage::ple::{PleDeviceFormat, PleHostTable, PleShardSlice};
 pub use storage::quantized::{
-    DFlash2Package, DeviceWeight, QuantizedPackage, WeightEncoding, WeightSource, WeightView,
+    DFlash2Package, DeviceWeight, FeatureLowering, QuantizedPackage, WeightEncoding, WeightSource,
+    WeightView,
 };
 pub use storage::safetensors::{
     SafetensorsFile, TensorDtype, TensorHeader, convert_float_bytes, validate_float_bytes,

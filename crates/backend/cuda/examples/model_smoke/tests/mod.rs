@@ -1,7 +1,7 @@
 use super::weight_roles;
 use infer_core::{ModelId, Result};
 use infer_ir::TensorStorage;
-use infer_models::QwenProvider;
+use infer_model_providers::QwenProvider;
 use infer_spi::ModelProvider;
 
 #[test]

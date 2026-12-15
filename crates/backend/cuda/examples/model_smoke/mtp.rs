@@ -9,6 +9,7 @@ use infer_backend_cuda::strategy::default_tiling;
 use infer_backend_cuda::tuning::projection_key;
 use infer_core::{Error, Result, TensorId};
 use infer_ir::TensorOp;
+use infer_model_providers::default_registry;
 use infer_models::QuantizedPackage;
 use infer_state::physical::PhysicalTensor;
 use std::{collections::BTreeMap, path::Path};
@@ -22,7 +23,8 @@ pub struct Mtp {
 
 impl Mtp {
     pub fn load(root: &Path, target: &Model, capacity: usize) -> Result<Self> {
-        let mut package = QuantizedPackage::open(root, infer_core::ModelId::ONE)?;
+        let mut package =
+            QuantizedPackage::open_with(default_registry()?, root, infer_core::ModelId::ONE)?;
         // The diagnostic loads the head exactly as its provider declares it.
         let plan = package
             .imported
