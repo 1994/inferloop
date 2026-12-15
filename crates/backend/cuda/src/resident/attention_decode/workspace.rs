@@ -420,10 +420,7 @@ impl Workspace {
             .and_then(|workspace| {
                 workspace
                     .map(|workspace| {
-                        attention_mma::Support::prepare_variant(
-                            device,
-                            catalog::Variant::FlashInfer,
-                        )?;
+                        attention_mma::Support::prepare_variant(device, Variant::FlashInfer)?;
                         Ok(workspace)
                     })
                     .transpose()
@@ -668,13 +665,10 @@ impl Workspace {
         &mut self,
         output: TensorId,
         lanes: usize,
-    ) -> Option<(&mut attention_mma::Support, catalog::Variant)> {
+    ) -> Option<(&mut attention_mma::Support, Variant)> {
         match self.prefill_choice(output, lanes)? {
             Choice::Mma { variant } => Some((&mut self.mma.as_mut()?.support, variant)),
-            Choice::MmaF16 => Some((
-                &mut self.mma_f16.as_mut()?.support,
-                catalog::Variant::FlashInfer,
-            )),
+            Choice::MmaF16 => Some((&mut self.mma_f16.as_mut()?.support, Variant::FlashInfer)),
             _ => None,
         }
     }
