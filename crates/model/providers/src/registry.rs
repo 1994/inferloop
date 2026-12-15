@@ -7,8 +7,8 @@ use infer_core::Result;
 use infer_models::{ModelFamily, ModelRegistry};
 use std::sync::{Arc, OnceLock};
 
-fn builtin_families() -> [Arc<dyn ModelFamily>; 4] {
-    [
+fn builtin_families() -> Vec<Arc<dyn ModelFamily>> {
+    vec![
         Arc::new(QwenProvider),
         Arc::new(QwenOmniProvider),
         Arc::new(InklingProvider),
