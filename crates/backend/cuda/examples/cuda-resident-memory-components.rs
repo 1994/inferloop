@@ -1,10 +1,10 @@
 //! Read-only memory accounting diagnosis with the production (non-test) CUDA library.
-use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 use std::error::Error as StdError;
 #[cfg(cuda_backend)]
 mod profile {
     use cuda_core::Device;
+    use infer_model_providers::default_registry;
     use infer_backend_cuda::{
         device::CudaDevice,
         loading::{LoadOptions, LoadedModel},
