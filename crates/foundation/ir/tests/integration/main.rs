@@ -3,6 +3,7 @@ mod fusion;
 mod ggml_codebooks;
 mod graph_input;
 mod hardware;
+mod kernel_catalog;
 mod media_identity;
 mod media_plan;
 mod operators;

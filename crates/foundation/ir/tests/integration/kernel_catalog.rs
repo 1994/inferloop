@@ -1,0 +1,331 @@
+use infer_core::Result;
+use infer_ir::kernel_catalog::{
+    ArtifactSet, AttentionGeometry, CellFamily, CellGeometry, CellId, CellRequirements,
+    CellScenario, CellTarget, CudaCellRequirements, CudaTarget, CudaTargets, DimSet, KernelCatalog,
+    KernelCell, KernelFramework, NumericProfile, Phase, Phases, Rejection, TargetDevice,
+};
+use infer_ir::{
+    ComputeCapability, KernelCompatibilityEntry, KernelTierStatus, KvCacheEncoding, VendorLib,
+    VendorLibAvailability,
+};
+use std::collections::BTreeSet;
+
+const ATTENTION: CellFamily = CellFamily::new("attention");
+const AMPERE: ComputeCapability = ComputeCapability::new(8, 0);
+const HOPPER: ComputeCapability = ComputeCapability::new(9, 0);
+const BLACKWELL: ComputeCapability = ComputeCapability::new(12, 0);
+const SPECIALIZED: &str = "specialized-prefill";
+const DRIVER: u32 = 12_040;
+const BF16: &[NumericProfile] = &[NumericProfile::BF16];
+const ALL_KV: &[KvCacheEncoding] = &[
+    KvCacheEncoding::F32,
+    KvCacheEncoding::Bf16,
+    KvCacheEncoding::Fp8E4m3,
+];
+const PORTABLE_REQUIREMENTS: CellRequirements =
+    CellRequirements::Cuda(CudaCellRequirements::portable(AMPERE, DRIVER));
+
+/// An architecture-specialized prefill: Hopper only, FP8 KV only, head dims up to 256.
+const SPECIALIZED_PREFILL: KernelCell = KernelCell::new(
+    CellId::new("attention.prefill.specialized"),
+    ATTENTION,
+    KernelFramework::FlashInfer,
+    "specialized prefill",
+    CellRequirements::Cuda(CudaCellRequirements::specialized(HOPPER, DRIVER)),
+)
+.serves(Phases::of(&[Phase::Prefill]), BF16)
+.reads_kv(&[KvCacheEncoding::Fp8E4m3])
+.accepts(CellGeometry {
+    head_dims: DimSet::UpTo(256),
+    lane_multiple: 64,
+    page_tokens: DimSet::OneOf(&[16, 32, 64]),
+})
+.loads(SPECIALIZED);
+
+/// A portable implementation of the same contract that covers every phase and KV encoding.
+const PORTABLE: KernelCell = KernelCell::new(
+    CellId::new("attention.portable"),
+    ATTENTION,
+    KernelFramework::Aot,
+    "portable split-kv",
+    PORTABLE_REQUIREMENTS,
+)
+.serves(Phases::ALL, BF16)
+.reads_kv(ALL_KV);
+
+/// A cell of another numeric contract, never a substitute for `bf16`.
+const HALF: KernelCell = KernelCell::new(
+    CellId::new("attention.half"),
+    ATTENTION,
+    KernelFramework::Aot,
+    "portable fp16",
+    PORTABLE_REQUIREMENTS,
+)
+.serves(Phases::ALL, &[NumericProfile::FP16])
+.reads_kv(ALL_KV);
+
+static CELLS: &[&KernelCell] = &[&SPECIALIZED_PREFILL, &PORTABLE, &HALF];
+
+fn catalog() -> Result<KernelCatalog> {
+    KernelCatalog::new(CELLS.iter().copied())
+}
+
+fn target(capability: ComputeCapability) -> CellTarget {
+    CellTarget {
+        device: TargetDevice::Cuda(CudaTarget {
+            capability,
+            driver_api: Some(13_000),
+            libraries: VendorLibAvailability::all(),
+        }),
+        artifacts: ArtifactSet::Present(BTreeSet::from([SPECIALIZED])),
+    }
+}
+
+const fn prefill(head_dim: usize, kv: KvCacheEncoding) -> CellScenario {
+    CellScenario {
+        family: ATTENTION,
+        phase: Phase::Prefill,
+        profile: NumericProfile::BF16,
+        kv: Some(kv),
+        attention: Some(AttentionGeometry {
+            head_dim,
+            lanes: 128,
+            page_tokens: 32,
+        }),
+    }
+}
+
+#[test]
+fn different_devices_resolve_one_scenario_to_different_cells() -> Result<()> {
+    let catalog = catalog()?;
+    let scenario = prefill(128, KvCacheEncoding::Fp8E4m3);
+    let hopper = catalog.resolve(&scenario, &target(HOPPER))?;
+    assert_eq!(hopper.cell.id(), SPECIALIZED_PREFILL.id());
+    let blackwell = catalog.resolve(&scenario, &target(BLACKWELL))?;
+    assert_eq!(blackwell.cell.id(), PORTABLE.id());
+    let specialized = &blackwell.rejected[0];
+    assert_eq!(specialized.cell, SPECIALIZED_PREFILL.id());
+    assert_eq!(
+        specialized.reasons,
+        vec![Rejection::Architecture {
+            required: CudaTargets::Exactly(HOPPER),
+            found: BLACKWELL,
+        }]
+    );
+    assert_eq!(
+        specialized.reasons[0].to_string(),
+        "built for sm_90 only (got sm_120)"
+    );
+    Ok(())
+}
+
+#[test]
+fn one_device_serves_each_phase_and_shape_from_the_cell_that_covers_it() -> Result<()> {
+    let catalog = catalog()?;
+    let hopper = target(HOPPER);
+    let decode = CellScenario {
+        phase: Phase::Decode,
+        ..prefill(128, KvCacheEncoding::Fp8E4m3)
+    };
+    for (scenario, reason) in [
+        (decode, Rejection::Phase(Phase::Decode)),
+        (
+            prefill(128, KvCacheEncoding::Bf16),
+            Rejection::KvEncoding(KvCacheEncoding::Bf16),
+        ),
+        (
+            prefill(512, KvCacheEncoding::Fp8E4m3),
+            Rejection::HeadDim(512),
+        ),
+    ] {
+        let resolution = catalog.resolve(&scenario, &hopper)?;
+        assert_eq!(resolution.cell.id(), PORTABLE.id());
+        assert_eq!(resolution.rejected[0].reasons, vec![reason]);
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_artifacts_and_libraries_are_rejected_before_loading() -> Result<()> {
+    let catalog = catalog()?;
+    let mut hopper = target(HOPPER);
+    hopper.artifacts = ArtifactSet::Present(BTreeSet::new());
+    let resolution = catalog.resolve(&prefill(128, KvCacheEncoding::Fp8E4m3), &hopper)?;
+    assert_eq!(resolution.cell.id(), PORTABLE.id());
+    assert_eq!(
+        resolution.rejected[0].reasons,
+        vec![Rejection::Artifact(SPECIALIZED)]
+    );
+    let cublas = KernelCell::new(
+        CellId::new("attention.vendor"),
+        ATTENTION,
+        KernelFramework::CublasLt,
+        "vendor attention",
+        CellRequirements::Cuda(
+            CudaCellRequirements::portable(AMPERE, DRIVER).calls(VendorLib::CublasLt),
+        ),
+    )
+    .serves(Phases::ALL, BF16);
+    let without_lt = CellTarget {
+        device: TargetDevice::Cuda(CudaTarget {
+            capability: HOPPER,
+            driver_api: Some(12_000),
+            libraries: VendorLibAvailability {
+                cublas: true,
+                cublas_lt: false,
+            },
+        }),
+        artifacts: ArtifactSet::Assumed,
+    };
+    let reasons = cublas.device_rejections(&without_lt);
+    assert_eq!(
+        reasons,
+        vec![
+            Rejection::Driver {
+                required: 12_040,
+                found: 12_000
+            },
+            Rejection::Library(VendorLib::CublasLt),
+        ]
+    );
+    assert_eq!(
+        reasons.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        [
+            "requires CUDA 12.4+ (got CUDA 12.0)",
+            "cublasLt unavailable"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn no_eligible_cell_is_an_explicit_error_never_another_contract() -> Result<()> {
+    let catalog = catalog()?;
+    let scenario = CellScenario {
+        profile: NumericProfile::FP8_CHANNEL,
+        ..prefill(128, KvCacheEncoding::Fp8E4m3)
+    };
+    let error = catalog
+        .resolve(&scenario, &target(HOPPER))
+        .expect_err("no fp8-channel cell");
+    let message = error.to_string();
+    assert!(
+        message.contains("no attention cell for prefill fp8-channel"),
+        "{message}"
+    );
+    assert!(
+        message.contains("attention.half (does not implement fp8-channel)"),
+        "{message}"
+    );
+    let old = CellTarget::cuda_architecture(ComputeCapability::new(7, 5));
+    assert!(
+        catalog
+            .resolve(&prefill(128, KvCacheEncoding::Fp8E4m3), &old)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_or_duplicate_declarations_are_rejected() {
+    const fn portable(id: &'static str) -> KernelCell {
+        KernelCell::new(
+            CellId::new(id),
+            ATTENTION,
+            KernelFramework::Aot,
+            "portable",
+            PORTABLE_REQUIREMENTS,
+        )
+    }
+    static DUPLICATE: &[&KernelCell] = &[&PORTABLE, &PORTABLE];
+    static UPPERCASE: KernelCell = portable("Attention.Portable").serves(Phases::ALL, BF16);
+    static SERVES_NOTHING: KernelCell = portable("attention.idle");
+    static NO_PROFILE: KernelCell = portable("attention.no_profile").serves(Phases::ALL, &[]);
+    static ZERO_LANES: KernelCell = portable("attention.zero_lanes")
+        .serves(Phases::ALL, BF16)
+        .accepts(CellGeometry {
+            lane_multiple: 0,
+            ..CellGeometry::ANY
+        });
+    static EMPTY_DIMS: KernelCell = portable("attention.empty_dims")
+        .serves(Phases::ALL, BF16)
+        .accepts(CellGeometry {
+            head_dims: DimSet::OneOf(&[]),
+            ..CellGeometry::ANY
+        });
+    static ZERO_BOUND: KernelCell = portable("attention.zero_bound")
+        .serves(Phases::ALL, BF16)
+        .accepts(CellGeometry {
+            head_dims: DimSet::UpTo(0),
+            ..CellGeometry::ANY
+        });
+    static EMPTY_ARTIFACT: KernelCell = portable("attention.empty_artifact")
+        .serves(Phases::ALL, BF16)
+        .loads("");
+    assert!(KernelCatalog::new(DUPLICATE.iter().copied()).is_err());
+    for cell in [
+        &UPPERCASE,
+        &SERVES_NOTHING,
+        &NO_PROFILE,
+        &ZERO_LANES,
+        &EMPTY_DIMS,
+        &ZERO_BOUND,
+        &EMPTY_ARTIFACT,
+    ] {
+        assert!(KernelCatalog::new([cell]).is_err(), "{:?}", cell.id());
+    }
+}
+
+#[test]
+fn selections_report_every_declared_point_with_alternatives_only() -> Result<()> {
+    let selections = catalog()?.selections(&target(BLACKWELL));
+    let points: Vec<_> = selections
+        .iter()
+        .map(|s| (s.phase.as_str(), s.profile.as_str()))
+        .collect();
+    assert_eq!(
+        points,
+        [
+            ("prefill", "bf16"),
+            ("decode", "bf16"),
+            ("verify", "bf16"),
+            ("draft", "bf16"),
+            ("encoder", "bf16"),
+            ("prefill", "fp16"),
+            ("decode", "fp16"),
+            ("verify", "fp16"),
+            ("draft", "fp16"),
+            ("encoder", "fp16"),
+        ]
+    );
+    let prefill = &selections[0];
+    assert_eq!(prefill.cell.as_deref(), Some("attention.portable"));
+    assert_eq!(prefill.framework.as_deref(), Some("aot"));
+    assert_eq!(
+        prefill.rejected,
+        ["attention.prefill.specialized: built for sm_90 only (got sm_120)"]
+    );
+    assert_eq!(selections[1].rejected, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn compatibility_summary_projects_ranked_cells() {
+    let ranked = [&SPECIALIZED_PREFILL, &PORTABLE];
+    let active = KernelCompatibilityEntry::from_cells("prefill", "bf16", &ranked, &target(HOPPER));
+    assert_eq!(active.status, KernelTierStatus::Active);
+    assert_eq!(active.variant, "specialized prefill");
+    assert_eq!(active.reason, None);
+    let fallback =
+        KernelCompatibilityEntry::from_cells("prefill", "bf16", &ranked, &target(BLACKWELL));
+    assert_eq!(fallback.status, KernelTierStatus::Fallback);
+    assert_eq!(fallback.variant, "portable split-kv");
+    assert_eq!(
+        fallback.reason.as_deref(),
+        Some("built for sm_90 only (got sm_120)")
+    );
+    let old = CellTarget::cuda_architecture(ComputeCapability::new(7, 5));
+    let unsupported = KernelCompatibilityEntry::from_cells("prefill", "bf16", &ranked, &old);
+    assert_eq!(unsupported.status, KernelTierStatus::Unsupported);
+    assert_eq!(unsupported.variant, "unsupported");
+}

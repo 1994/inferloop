@@ -64,6 +64,17 @@ ARCH_VARIANT_WHITELIST_ALLOW = "contract/target.rs"
 ARCH_VARIANT_PATTERN = re.compile(r"\bArch::Sm\d+")
 # Workload meaning stays in `infer-workloads`; these layers execute programs and never branch on it.
 WORKLOAD_BLIND_LAYERS = (CUDA_HOST, "crates/engine/runtime/src")
+# Kernel cells are declared in catalogs and selected by their declared facts. Their framework
+# is a diagnostic attribute, so no other production code may name a framework or a cell.
+KERNEL_CATALOG_DECLARATIONS = (
+    "crates/foundation/ir/src/kernel_catalog/",
+    "crates/backend/cuda-kernels/src/contract/catalog.rs",
+)
+KERNEL_CATALOG_TOKENS = (
+    (re.compile(r"\bKernelFramework\b"), "branch on declared facts, not on a cell's framework"),
+    (re.compile(r"\bCellId::new\("), "name cells only in a catalog declaration"),
+    (re.compile(r"\bKernelCell::new\("), "declare cells only in a catalog"),
+)
 
 
 def require(condition, message):
@@ -442,6 +453,21 @@ def check_single_public_paths(member, source):
             raise SystemExit(f"{member}: double public path for module `{mod_path}` in lib.rs")
 
 
+def check_kernel_catalog_declarations(root=ROOT):
+    crates = root / "crates"
+    if not crates.is_dir():
+        return
+    for path in sorted(production_sources(crates)):
+        relative = path.relative_to(root).as_posix()
+        if relative.startswith(KERNEL_CATALOG_DECLARATIONS) or "/tests/" in relative:
+            continue
+        for lineno, line in enumerate(path.read_text().splitlines(), 1):
+            code = line.split("//", 1)[0]
+            for pattern, advice in KERNEL_CATALOG_TOKENS:
+                require(pattern.search(code) is None, f"{relative}:{lineno}: {advice}")
+    print("Kernel catalog: cells are declared once and never selected by framework")
+
+
 def check_frontdoor_model_blindness(root=ROOT):
     frontdoor = root / "crates/service/frontdoor/src"
     if not frontdoor.is_dir():
@@ -467,3 +493,4 @@ if __name__ == "__main__":
     check_host_architecture_names()
     check_workload_blindness()
     check_frontdoor_model_blindness()
+    check_kernel_catalog_declarations()

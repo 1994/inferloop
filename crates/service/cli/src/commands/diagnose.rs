@@ -12,6 +12,7 @@ use infer_backend_cuda::device::{
 #[cfg(cuda_backend)]
 use infer_backend_cuda::tuning::{TilingTable, table_path};
 use infer_core::{Error, Result};
+use infer_ir::kernel_catalog::KernelSelectionStatus;
 #[cfg(native_backend)]
 use infer_ir::{
     CompileReport, DeviceTimingMode, ExecutionProfileInspection, RequestInput, Workload,
@@ -114,6 +115,8 @@ pub(super) struct EnvironmentSection {
     pub(super) kernel_matrix: Option<HardwareKernelMatrix>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) compatibility: Vec<KernelCompatibilityEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) kernel_selections: Vec<KernelSelectionStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) vendor_libraries: Vec<LibraryDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -278,10 +281,6 @@ const fn build_compatibility_matrix() -> Vec<HardwareCompatibilityRow> {
 }
 
 #[cfg(cuda_backend)]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches the fallible signature shared with other backend environment probes"
-)]
 fn inspect_environment(selection: &backend::Selection) -> Result<EnvironmentSection> {
     let probes = vendor_library_probes();
     let vendor_libraries: Vec<LibraryDiagnostic> = probes
@@ -302,31 +301,40 @@ fn inspect_environment(selection: &backend::Selection) -> Result<EnvironmentSect
         .iter()
         .any(|lib| lib.name == "cublasLt" && lib.available);
     let driver_version = CudaDevice::driver_version().ok().map(format_driver_version);
-    let (device, kernel_matrix, compatibility, note) = match CudaDevice::new(selection.device) {
-        Ok(cuda) => {
-            let profile = cuda.profile();
-            let device = profile.ok().map(|p| DeviceSummary {
-                ordinal: selection.device,
-                name: p.name.clone(),
-                architecture: p.architecture.clone(),
-                multiprocessors: p.multiprocessors,
-                total_memory_bytes: p.total_memory_bytes,
-                peak_bandwidth_gbps: u64_to_f64(p.memory_bandwidth_bytes_per_second())
-                    / BYTES_PER_GB,
-            });
-            let compatibility = cuda.compatibility_entries(cublas_ok, cublas_lt_ok);
-            (device, Some(cuda.kernel_matrix()), compatibility, None)
-        }
-        Err(error) => (
-            None,
-            None,
-            Vec::new(),
-            Some(format!(
-                "CUDA device {} unavailable: {error}",
-                selection.device
-            )),
-        ),
-    };
+    let (device, kernel_matrix, compatibility, kernel_selections, note) =
+        match CudaDevice::new(selection.device) {
+            Ok(cuda) => {
+                let profile = cuda.profile();
+                let device = profile.ok().map(|p| DeviceSummary {
+                    ordinal: selection.device,
+                    name: p.name.clone(),
+                    architecture: p.architecture.clone(),
+                    multiprocessors: p.multiprocessors,
+                    total_memory_bytes: p.total_memory_bytes,
+                    peak_bandwidth_gbps: u64_to_f64(p.memory_bandwidth_bytes_per_second())
+                        / BYTES_PER_GB,
+                });
+                let compatibility = cuda.compatibility_entries(cublas_ok, cublas_lt_ok);
+                let kernel_selections = cuda.kernel_selections()?;
+                (
+                    device,
+                    Some(cuda.kernel_matrix()),
+                    compatibility,
+                    kernel_selections,
+                    None,
+                )
+            }
+            Err(error) => (
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Some(format!(
+                    "CUDA device {} unavailable: {error}",
+                    selection.device
+                )),
+            ),
+        };
     let tuning_cache = inspect_tuning_cache();
     Ok(EnvironmentSection {
         backend: "cuda",
@@ -334,6 +342,7 @@ fn inspect_environment(selection: &backend::Selection) -> Result<EnvironmentSect
         device,
         kernel_matrix,
         compatibility,
+        kernel_selections,
         vendor_libraries,
         tuning_cache: Some(tuning_cache),
         note,
@@ -407,6 +416,7 @@ fn inspect_environment(_selection: &backend::Selection) -> Result<EnvironmentSec
         device: None,
         kernel_matrix: Some(kernel_matrix),
         compatibility: Vec::new(),
+        kernel_selections: Vec::new(),
         vendor_libraries: Vec::new(),
         tuning_cache: None,
         note: Some("Metal compiles shaders natively without external cuBLAS libraries.".into()),
@@ -425,6 +435,7 @@ fn inspect_environment(_selection: &backend::Selection) -> Result<EnvironmentSec
         device: None,
         kernel_matrix: None,
         compatibility: Vec::new(),
+        kernel_selections: Vec::new(),
         vendor_libraries: Vec::new(),
         tuning_cache: None,
         note: Some(

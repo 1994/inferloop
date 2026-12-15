@@ -3,12 +3,10 @@
 //! Derives hardware-first precision preference, native FP8/NVFP4 fast-path readiness, and
 //! family compatibility directly from the kernel compatibility registry without per-GPU branches.
 use super::preparation::driver_build;
-use crate::device::{CudaDevice, DeviceProfile, device_error, vendor_library_probes};
+use crate::device::{CudaDevice, DeviceProfile, device_error, vendor_availability};
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::target::{
-    Arch, HardwareSupport, VendorLib, VendorLibAvailability,
-};
-use infer_ir::{KernelCompatibilityEntry, KernelTierStatus};
+use infer_cuda_kernels::contract::target::{Arch, HardwareSupport};
+use infer_ir::{KernelCompatibilityEntry, KernelTierStatus, VendorLibAvailability};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock},
@@ -103,16 +101,7 @@ impl HardwareContext {
         if let Some(existing) = existing {
             return Ok(existing);
         }
-        let probes = vendor_library_probes();
-        let has_lib = |target: VendorLib| {
-            probes
-                .iter()
-                .any(|probe| probe.name == target.name() && probe.available)
-        };
-        let vendor_libs = VendorLibAvailability {
-            cublas: has_lib(VendorLib::Cublas),
-            cublas_lt: has_lib(VendorLib::CublasLt),
-        };
+        let vendor_libs = vendor_availability();
         let profile = device.profile()?.clone();
         let context = Arc::new(Self::from_parts(
             profile,

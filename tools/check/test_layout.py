@@ -10,6 +10,7 @@ from layout import (
     check_cuda_host_ratchet,
     check_frontdoor_model_blindness,
     check_host_architecture_names,
+    check_kernel_catalog_declarations,
     check_ownership,
     check_single_public_paths,
     check_workload_blindness,
@@ -142,6 +143,27 @@ class HostBoundaryTests(unittest.TestCase):
         (frontdoor / "bad.rs").write_text("use infer_models::prepare_gemma4_image;\n")
         with self.assertRaisesRegex(SystemExit, "model-agnostic"):
             check_frontdoor_model_blindness(root)
+
+    def test_kernel_cells_live_only_in_catalog_declarations(self):
+        root = self.tree("")
+        catalog = root / "crates/backend/cuda-kernels/src/contract"
+        catalog.mkdir(parents=True)
+        (catalog / "catalog.rs").write_text(
+            "pub const A: KernelCell =\n"
+            '    KernelCell::new(CellId::new("a"), F, KernelFramework::Aot, "a", R);\n'
+        )
+        host = root / CUDA_HOST
+        (host / "ok.rs").write_text("// KernelFramework::Aot in a comment\nlet c = &A;\n")
+        check_kernel_catalog_declarations(root)
+        for code, advice in (
+            ("if cell.framework == KernelFramework::FlashInfer {}", "not on a cell's framework"),
+            ('let id = CellId::new("a");', "name cells only"),
+            ("let c = KernelCell::new(id, f, w, l, r);", "declare cells only"),
+            ("use infer_ir::kernel_catalog::KernelFramework;", "not on a cell's framework"),
+        ):
+            (host / "bad.rs").write_text(code)
+            with self.assertRaisesRegex(SystemExit, advice):
+                check_kernel_catalog_declarations(root)
 
 
 if __name__ == "__main__":

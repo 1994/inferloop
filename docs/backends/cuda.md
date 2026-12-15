@@ -55,7 +55,7 @@ runtime                  submit / poll，不重建拓扑
 | Contract | 数值契约，如 `canonical-f32`、`bf16-f32acc`、`fp8-kv-f32acc` |
 | Artifact | `(profile, arch, family, contract)` → 文件、hash、工具链 |
 
-host 只看到 `(family, contract)`；矩阵在构造期解析成 `Kernels`，调用路径上没有版本或架构分支。放置规则由门禁检查：`cutile::` 只出现在 `tile/`，驱动符号只出现在 `aot/`，架构名只出现在 `target.rs`、`aot/<family>/<arch>.rs` 与 tuning 参数中；`tools/check/layout.py` 以只降不升的计数约束 host 对 cuTile 的残余引用。
+host 只看到 `(family, contract)`；矩阵在构造期解析成 `Kernels`，调用路径上没有版本或架构分支。可供选择的实现在 `contract/catalog.rs` 声明为 cell（见[Kernel 目录](overview.md#kernel-目录)），能力报告用 `Arch::admits(cell)` 只问架构；运行时准入一律用 `cell.runs_on(&device.cell_target())`，它同时核对架构、驱动、厂商库与本构建携带的制品，调用点不另拼制品或驱动判断；`target.rs` 的兼容性摘要按行引用 cell，不另写架构与驱动规则。放置规则由门禁检查：`cutile::` 只出现在 `tile/`，驱动符号只出现在 `aot/`，架构名只出现在 `target.rs`、`aot/<family>/<arch>.rs` 与 tuning 参数中；`tools/check/layout.py` 以只降不升的计数约束 host 对 cuTile 的残余引用。
 
 语言按 kernel 类型选择：张量核心上的计算密集 kernel（prefill GEMM、prefill attention、大批量 MoE）以及需要跨代复用源码的用 cuTile；受带宽限制的 decode GEMV、小批解量化、控制流不规则的 kernel（MoE 路由、采样）用 CUDA C++ 编译成 PTX，经 driver API 加载并用 `Recording::foreign` 录进同一张 CUDA graph。已验收的 kernel 不为统一语言而重写。
 
@@ -72,6 +72,7 @@ host 只看到 `(family, contract)`；矩阵在构造期解析成 `Kernels`，�
 |---|---|---|
 | 新增通用算子 | `cuda-kernels/src/tile/<family>/` 或 `aot/<family>/`；host 一个调用点；新操作才改 `registry.rs` | 在 host 里写 `#[cutile::module]` |
 | 改 AOT kernel | `kernels/<name>/*.cu` 与清单；`kernels.py rebuild` 到新目录 | 覆盖已有制品或手改 hash |
+| 接入新 kernel 或外部库 | `contract/catalog.rs` 声明 cell（契约、几何、目标、制品）；实现进 `aot/` 或 `tile/` 并经 `Kernels` 录制 | 在 host 按框架或型号分支、绕过目录自选实现 |
 | 新增架构 | `target.rs`、新架构制品、tuning 候选与 baseline | 在 host 按 GPU 型号分支 |
 | 改 KV / 状态 | `executor/state.rs`；逻辑生命周期在 `engine/state` | 在后端重建页表或前缀语义 |
 | 改图 / capture | `resident/capture.rs`、`program.rs`、`arena.rs`、`capacity.rs` | 复制第二套 slot 或图 |

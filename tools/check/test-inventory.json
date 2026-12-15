@@ -51,7 +51,7 @@
     "cuda-kernels": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 76,
+      "src_near": 69,
       "tests": 0
     },
     "diagnose": {
@@ -270,11 +270,11 @@
     }
   ],
   "totals": {
-    "all": 1942,
+    "all": 1935,
     "benches": 0,
-    "src": 1445,
+    "src": 1438,
     "src_inline": 0,
-    "src_near": 1445,
+    "src_near": 1438,
     "tests": 497
   }
 }

@@ -25,6 +25,27 @@ Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer
 
 后端可以通过 `ExecutionProfileInspection.concurrency` 发布加载期推导出的显存界限、计算 / 带宽拐点和实际选定的宽度。runtime 先保留完成协议容量作为请求上限，再在创建 scheduler workspace 与主机完成缓冲之前应用后端建议与较小的显式上限。未报告建议的后端只受资源准入与给定上限约束，不宣称并发已调优。
 
+### Kernel 目录
+
+同一个算子可以有多个实现：项目自己的 AOT / cuTile kernel、cuBLAS / cuBLASLt、FlashInfer，以后还有 FA3、CUTLASS 等外部库。每个实现在后端的目录里声明为一个 **cell**（`infer_ir::kernel_catalog::KernelCell`），能力报告、兼容性摘要、诊断与实现的合格判断都只读这些声明，接入一个实现就是声明一个 cell，而不是在各个消费方加分支。
+
+| 声明 | 内容 |
+|---|---|
+| 身份 | 稳定的 `CellId`，证据、诊断与 plan provenance 都用它；`framework` 只是诊断属性 |
+| 语义 | `CellFamily`（如 `attention`、`projection`）与覆盖的 `Phase` 集合（prefill / decode / verify / draft / encoder） |
+| 数值契约 | 实现的 `NumericProfile` 集合（如同时读块缩放与逐通道 FP8 权重的 GEMV 声明两者）与可读的 KV 编码集合；只有共享 profile 的 cell 可互换。profile 是跨后端共享的固定集合，定义在 `infer-ir`，目录不能临时拼写 |
+| 几何 | head dim（离散实例或上限）、行数倍数、KV 页大小；launch 几何留在实现内部 |
+| 设备要求 | 可移植目标（`From`，如 `sm_80+` fatbin）或架构特化目标（`Exactly`，如 `sm_90a` cubin）、驱动 API 下限、厂商库 |
+| 制品 | 实现加载的具名构建制品；加载前判定是否存在，不靠加载失败发现 |
+
+求值分两类硬约束：设备约束（架构、驱动、厂商库、制品）对照 `CellTarget`，场景约束（family、phase、profile、KV 编码、几何）对照 `CellScenario`。每条不满足都是带类型的 `Rejection`，诊断原样显示原因。
+
+`KernelCatalog::resolve` 是唯一的解析规则：取声明顺序中第一个通过全部硬约束的 cell。声明顺序就是基线偏好，顺序全序，解析结果确定。无合格 cell 时返回 Unsupported 并列出每个 cell 的原因，不会落到另一个数值契约。
+
+能力报告是同一份声明的投影：CUDA 的兼容性摘要每一行都是一组有序 cell（第一个为快路径），能力 tier 由 cell 是否能在该架构运行得出；PDL / cluster 这类不是实现的架构特性保留为显式条目。`infer diagnose` 列出每个 `(family, phase, profile)` 在本机的基线解析结果与被拒 cell 的原因。
+
+cell 由 `KernelCell::new` 加链式声明（`serves`、`reads_kv`、`accepts`、`loads`）构造，字段私有，只有这一种写法；未声明 phase 与 profile 的 cell 由目录校验拒绝。设备要求按后端各自判定（`CudaCellRequirements` 对照 `CudaTarget`），新后端增加一对要求与目标，不改通用求值。cell 只在目录声明文件中构造（`kernel_catalog` 模块与各后端的目录文件），其它生产代码不得引用 `KernelFramework`、不得自造 `CellId` 或 cell，由 `tools/check/layout.py` 检查。
+
 ## 11.3 执行契约
 
 - **一个后端同时只有一个 compute flight。** ticket 绑定 owner 与不复用的 generation，重复或跨 owner 消费会失败。

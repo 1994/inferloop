@@ -6,6 +6,7 @@ use super::super::diagnose::{
 use super::super::diagnose_render::render_with_color;
 use crate::arguments::{Cli, Command};
 use clap::Parser;
+use infer_ir::kernel_catalog::KernelSelectionStatus;
 use infer_ir::{
     DeviceTimingSample, HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry,
     KernelDispatchEntry, KernelTierStatus, OpClass, TimedGraph, TimedInterval, TimedPhase,
@@ -139,6 +140,7 @@ fn human_renderer_surfaces_missing_libs_fallbacks_without_python_hints() {
             device: None,
             kernel_matrix: None,
             compatibility: Vec::new(),
+            kernel_selections: Vec::new(),
             vendor_libraries: vec![LibraryDiagnostic {
                 name: "cublasLt".to_owned(),
                 available: false,
@@ -217,6 +219,31 @@ fn human_renderer_renders_host_compatibility_and_matrix() {
                     reason: Some("requires sm_100+ (got sm_90)".to_owned()),
                 },
             ],
+            kernel_selections: vec![
+                KernelSelectionStatus {
+                    family: "projection".to_owned(),
+                    phase: "prefill".to_owned(),
+                    profile: "nvfp4".to_owned(),
+                    cell: Some("projection.nvfp4.mma".to_owned()),
+                    framework: Some("aot".to_owned()),
+                    label: Some("proj_gemm_fp4_mma / decoded_bf16".to_owned()),
+                    rejected: vec![
+                        "projection.nvfp4.cublaslt: requires sm_100+ (got sm_90)".to_owned(),
+                    ],
+                },
+                KernelSelectionStatus {
+                    family: "attention".to_owned(),
+                    phase: "prefill".to_owned(),
+                    profile: "bf16".to_owned(),
+                    cell: None,
+                    framework: None,
+                    label: None,
+                    rejected: vec![
+                        "attention.prefill.flashinfer_bf16: artifact flashinfer-prefill not built"
+                            .to_owned(),
+                    ],
+                },
+            ],
             vendor_libraries: Vec::new(),
             tuning_cache: None,
             note: None,
@@ -244,6 +271,12 @@ fn human_renderer_renders_host_compatibility_and_matrix() {
     assert!(rendered.contains("requires sm_100+ (got sm_90)"));
     assert!(rendered.contains("[Compatibility Matrix (GPU x CUDA Driver)]"));
     assert!(rendered.contains("Hopper (H100/H200) (sm_90)"));
+    assert!(rendered.contains("[Kernel Catalog (Baseline Resolution)]"));
+    assert!(rendered.contains("projection prefill nvfp4"));
+    assert!(rendered.contains("→ projection.nvfp4.mma [aot]"));
+    assert!(rendered.contains("✗ projection.nvfp4.cublaslt: requires sm_100+ (got sm_90)"));
+    assert!(rendered.contains("attention prefill bf16"));
+    assert!(rendered.contains("→ unsupported"));
 }
 
 #[test]
@@ -376,6 +409,7 @@ fn runtime_probe_renders_and_serializes_note_when_present() {
             device: None,
             kernel_matrix: None,
             compatibility: Vec::new(),
+            kernel_selections: Vec::new(),
             vendor_libraries: Vec::new(),
             tuning_cache: None,
             note: None,
