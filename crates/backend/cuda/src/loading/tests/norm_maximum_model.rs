@@ -9,6 +9,7 @@ use crate::{
     resident::{norm_maximum_captures, norm_maximum_consumptions, with_separate_norm_maximum},
 };
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use std::{env::var, fs::read};
 
 #[test]
@@ -38,6 +39,7 @@ fn checkpoint_bits(profile: AttentionProfile, width: usize, narrow: usize) -> Re
             .map_err(|e| Error::invalid(e.to_string()))?;
     assert_eq!(tokens.len(), 1025);
     let mut loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,
@@ -145,6 +147,7 @@ fn bf16_precise_prefix_matches_canonical_checkpoint_bits() -> Result<()> {
         .take(2049)
         .collect();
     let mut loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,

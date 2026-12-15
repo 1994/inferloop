@@ -10,6 +10,7 @@ use infer_ir::{
     TaskOutput, TokenBuffer,
 };
 use infer_ir::{ExecutionProgram, ExecutionTask};
+use infer_model_providers::default_registry;
 use infer_spi::{BackendProvider, StateReservation};
 use std::result::Result as StdResult;
 use std::sync::Arc;
@@ -49,6 +50,7 @@ pub(super) fn unreserved_fixture(
 ) -> TestResult<(CudaBackend, ExecutionProgram, Vec<StateId>)> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL")?,
         ModelId::ONE,

@@ -2,6 +2,7 @@
 //!
 //! The text model is loaded alongside the tower, so this exercises the real binding path rather
 //! than a standalone weight map.
+use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 #[cfg(cuda_backend)]
 use std::env;
@@ -34,7 +35,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         autotune: false,
         ..LoadOptions::default()
     };
-    let loaded = LoadedModel::open(device, &root, ModelId::ONE, options)?;
+    let loaded = LoadedModel::open(default_registry(), device, &root, ModelId::ONE, options)?;
     let vision = loaded
         .vision()
         .ok_or_else(|| Error::unsupported("package declares no vision encoder"))?;

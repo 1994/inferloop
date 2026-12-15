@@ -9,6 +9,7 @@ use crate::{
     resident::DeviceProgram,
 };
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use std::{env::var, fs::read, sync::Arc};
 
 #[test]
@@ -40,6 +41,7 @@ fn loaded_model(
             .map_err(|e| Error::invalid(e.to_string()))?;
     assert_eq!(tokens.len(), 1025);
     let mut loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,

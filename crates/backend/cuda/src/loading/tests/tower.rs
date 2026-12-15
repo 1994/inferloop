@@ -8,6 +8,7 @@ use crate::device::CudaDevice;
 use infer_core::{Error, ModelId};
 use infer_ir::{MediaItem, MediaPlan, Modality, TokenBuffer};
 use infer_model_input::LogMel;
+use infer_model_providers::default_registry;
 use infer_models::{QuantizedPackage, SafetensorsFile};
 use std::env::var;
 use std::error::Error as StdError;
@@ -40,7 +41,8 @@ fn compare(got: &[f32], expected: &[f32]) -> (f64, f64) {
 #[ignore = "cuda-model: real Qwen3-Omni thinker, reference rows and CUDA; run inside safe-run with INFER_TEST_MODEL and INFER_TEST_AUDIO_REFERENCE"]
 fn the_audio_tower_matches_the_reference_rows() -> Result<(), Box<dyn StdError>> {
     let device = CudaDevice::new(0)?;
-    let mut package = QuantizedPackage::open(var("INFER_TEST_MODEL")?, ModelId::ONE)?;
+    let mut package =
+        QuantizedPackage::open_with(default_registry(), var("INFER_TEST_MODEL")?, ModelId::ONE)?;
     let towers = LoadedTower::bind_all(&device, &mut package, |_| true)?;
     let tower = towers
         .iter()

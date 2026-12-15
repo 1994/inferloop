@@ -14,6 +14,7 @@ members = [
     "crates/backend/cuda",
     "crates/model/input",
     "crates/model/package",
+    "crates/model/providers",
     "crates/model/format",
     "crates/model/compiler",
     "crates/model/recipes",
@@ -55,6 +56,7 @@ default-members = [
     "crates/backend/metal",
     "crates/model/input",
     "crates/model/package",
+    "crates/model/providers",
     "crates/model/format",
     "crates/model/compiler",
     "crates/model/recipes",
@@ -163,6 +165,7 @@ infer-backend-metal = { version = "=0.1.0", path = "crates/backend/metal" }
 infer-model-input = { version = "=0.1.0", path = "crates/model/input" }
 infer-model-recipes = { version = "=0.1.0", path = "crates/model/recipes" }
 infer-models = { version = "=0.1.0", path = "crates/model/package" }
+infer-model-providers = { version = "=0.1.0", path = "crates/model/providers" }
 infer-compiler = { version = "=0.1.0", path = "crates/model/compiler" }
 
 # Engine

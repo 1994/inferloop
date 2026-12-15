@@ -1,5 +1,6 @@
 use super::super::*;
 use infer_ir::{OutputReadout, StateMemory};
+use infer_model_providers::default_registry;
 use infer_spi::{BackendProvider, StateReservation};
 use std::path::Path;
 #[test]
@@ -12,7 +13,8 @@ fn physical_recipe_matches_real_buffers_and_reset_keeps_allocations() -> Result<
 }
 
 fn recipe_matches_buffers(kv_cache: KvCacheEncoding) -> Result<()> {
-    let mut package = infer_models::ModelPackage::open(
+    let mut package = infer_models::ModelPackage::open_with(
+        default_registry(),
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny"),
         infer_core::ModelId::ONE,
     )?;

@@ -2,7 +2,7 @@ use super::super::head_padding::*;
 use crate::resident::require_kernel_geometry;
 use infer_core::ModelId;
 use infer_ir::{DataflowGraph, TensorOp, TensorStorage};
-use infer_models::default_registry;
+use infer_model_providers::default_registry;
 
 const HIDDEN: usize = 16;
 const THETA: f64 = 10_000.0;

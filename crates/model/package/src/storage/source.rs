@@ -8,7 +8,7 @@ use crate::constants::{CONFIG_MAX_BYTES, F32_BYTES_U64, MIB_U64};
 use crate::storage::gguf::GgufPackage;
 use crate::storage::gguf::GgufVisionPackage;
 use crate::storage::package::read_bounded;
-use crate::{ModelRegistry, default_registry, package_path};
+use crate::{ModelRegistry, package_path};
 use crate::{SafetensorsFile, SafetensorsIndex, TensorHeader};
 use infer_core::{Error, ErrorCode, ModelId, Result};
 use infer_format::HostTensor;
@@ -330,20 +330,10 @@ impl fmt::Debug for PackageSource {
 
 impl PackageSource {
     /// Canonicalize the package root and read its configuration, resolving a component
-    /// directory against the default provider registry.
+    /// directory against `registry`.
     ///
     /// Every other metadata asset is validated on first use, so opening a package for weights
     /// does not pay for text or multimodal assets it will never read.
-    ///
-    /// # Errors
-    /// Returns an I/O, invalid-input, or capacity error for an inaccessible or oversized
-    /// configuration, a root that cannot be canonicalized, or a component-directory package
-    /// with more than one registered model component.
-    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(default_registry(), root)
-    }
-
-    /// Open with an explicit provider registry.
     ///
     /// A root without `config.json` whose subdirectories each carry one is a component-directory
     /// package: the model is the one component whose configuration a registered provider claims,
@@ -351,7 +341,9 @@ impl PackageSource {
     /// root first and from that component second.
     ///
     /// # Errors
-    /// See [`Self::open`].
+    /// Returns an I/O, invalid-input, or capacity error for an inaccessible or oversized
+    /// configuration, a root that cannot be canonicalized, or a component-directory package
+    /// with more than one registered model component.
     pub fn open_with(registry: &ModelRegistry, root: impl AsRef<Path>) -> Result<Self> {
         let given = root.as_ref();
         let root = given
@@ -364,7 +356,7 @@ impl PackageSource {
             // The mmproj sibling is found beside the path as given, as the loader finds it: a
             // linked `.gguf` canonicalizes into another directory, which would leave the
             // deployment text-only while the loader binds a vision tower.
-            let package = GgufPackage::open_auto(given)?;
+            let package = GgufPackage::open_auto_in(registry, given)?;
             let preprocessor = package
                 .vision()
                 .map(GgufVisionPackage::preprocessor_config)
@@ -427,8 +419,10 @@ impl PackageSource {
         &self.root
     }
 
-    /// The path-resolution error a missing required asset reported before this seam existed.
-    pub(crate) fn missing_asset_error(&self, name: &str) -> Error {
+    /// The error for a required asset `name` this package lacks: the path-resolution error when
+    /// the name cannot be resolved under the root, otherwise an invalid-input error naming it.
+    #[must_use]
+    pub fn missing_asset_error(&self, name: &str) -> Error {
         match package_path(&self.root, name) {
             Err(error) => error,
             Ok(_) => Error::invalid(format!("{name}: missing")),
@@ -810,14 +804,6 @@ pub struct PackageProbe {
 }
 
 impl PackageProbe {
-    /// Probe with the default provider registry.
-    /// # Errors
-    /// Returns an I/O, invalid-input, or unsupported error for a missing configuration or an
-    /// unregistered architecture.
-    pub fn open(root: impl AsRef<Path>, id: ModelId) -> Result<Self> {
-        Self::open_with(default_registry(), root, id)
-    }
-
     /// Probe with an explicit provider registry.
     /// # Errors
     /// Returns an I/O, invalid-input, or unsupported error for a missing configuration or an

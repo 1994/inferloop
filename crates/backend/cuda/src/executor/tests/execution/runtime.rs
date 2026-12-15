@@ -9,6 +9,7 @@ use infer_ir::{
     Workload,
 };
 use infer_model_input::LogMel;
+use infer_model_providers::default_registry;
 use infer_runtime::{CompletedRequest, Engine};
 use infer_spi::ImportedModel;
 use std::{env::var, error::Error};
@@ -87,6 +88,7 @@ fn lazy_pool_retries_after_a_live_private_reservation_is_released() -> Result<()
 
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL")?,
         ModelId::new(1)?,
@@ -318,6 +320,7 @@ fn media_position_fixture(
 
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL")?,
         ModelId::ONE,
@@ -550,6 +553,7 @@ fn load_omni_audio_engine(
     const WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         model_dir,
         ModelId::ONE,

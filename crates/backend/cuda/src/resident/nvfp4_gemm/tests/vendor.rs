@@ -18,6 +18,7 @@ use cutile::cutile_compiler::hints::CompileOptions;
 use cutile::error::tensor_error;
 use cutile::prelude::*;
 use infer_cuda_kernels::contract::{Buffer, Recording};
+use infer_model_providers::default_registry;
 use infer_models::{DeviceWeight, QuantizedPackage, WeightEncoding, convert_float_bytes};
 use std::env::var;
 use std::error::Error;
@@ -507,7 +508,7 @@ fn vendor_fp8_synthetic_performance_comparison() -> TestResult {
 #[ignore = "cuda-model: requires CUDA and INFER_TEST_MODEL; run release serially inside safe-run"]
 fn vendor_fp8_checkpoint_comparison() -> TestResult {
     let root = var("INFER_TEST_MODEL")?;
-    let package = QuantizedPackage::open(root, infer_core::ModelId::ONE)?;
+    let package = QuantizedPackage::open_with(default_registry(), root, infer_core::ModelId::ONE)?;
     let selected: Vec<(String, DeviceWeight)> = if let Ok(names) = var("INFER_TEST_FP8_WEIGHTS") {
         names
             .split(',')
@@ -558,7 +559,11 @@ fn vendor_fp8_verified_chooser_checkpoint_comparison() -> TestResult {
             resident_gemm::ResidentTuningSession,
         },
     };
-    let package = QuantizedPackage::open(var("INFER_TEST_MODEL")?, infer_core::ModelId::ONE)?;
+    let package = QuantizedPackage::open_with(
+        default_registry(),
+        var("INFER_TEST_MODEL")?,
+        infer_core::ModelId::ONE,
+    )?;
     let device = device(true)?;
     let session = ResidentTuningSession::default();
     for family in ["mlp.gate_proj", "mlp.down_proj", "in_proj_qkv", "lm_head"] {

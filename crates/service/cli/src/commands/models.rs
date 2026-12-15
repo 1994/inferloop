@@ -4,8 +4,9 @@ use crate::constants::GIB_U64;
 use crate::constants::MIB;
 use crate::constants::MIB_U64;
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use infer_models::gguf::{GgufPackage, gguf_requirements};
-use infer_models::{ModelPackage, SafetensorsIndex, default_registry, memory_estimate};
+use infer_models::{ModelPackage, SafetensorsIndex, memory_estimate};
 use std::collections::BTreeMap;
 use std::fs::read;
 use std::path::Path;
@@ -64,7 +65,7 @@ pub fn inspect_package(options: InspectPackageOptions) -> Result<()> {
     {
         return inspect_gguf(&options.package);
     }
-    let package = ModelPackage::open(options.package, ModelId::new(1)?)?;
+    let package = ModelPackage::open_with(default_registry(), options.package, ModelId::new(1)?)?;
     let budget = options
         .host_memory_mib
         .map(|n| {
@@ -129,7 +130,7 @@ struct GgufVision {
 }
 
 fn inspect_gguf(path: &Path) -> Result<()> {
-    let package = GgufPackage::open_auto(path)?;
+    let package = GgufPackage::open_auto_in(default_registry(), path)?;
     let mut grouped = BTreeMap::new();
     let mut dense = 0usize;
     for slot in package.slots().values() {
@@ -169,8 +170,9 @@ pub fn tokenize(options: TokenizeOptions) -> Result<()> {
         messages,
         enable_thinking,
     } = options;
-    let probe = infer_models::PackageProbe::open(package, ModelId::new(1)?)?;
-    let assets = infer_models::text_assets_from_source(
+    let probe =
+        infer_models::PackageProbe::open_with(default_registry(), package, ModelId::new(1)?)?;
+    let assets = infer_model_providers::text_assets_from_source(
         default_registry(),
         probe.source(),
         probe.imported().model.max_sequence,

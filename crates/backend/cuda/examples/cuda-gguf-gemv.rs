@@ -8,6 +8,7 @@ use infer_cuda_kernels::contract::{
     GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight, RowsKernel, RowsPlan, WeightRef,
 };
 use infer_cuda_kernels::runtime::{Allocation, Graph};
+use infer_model_providers::default_registry;
 use infer_models::gguf::GgufPackage;
 use std::env::args;
 use std::error::Error;
@@ -37,7 +38,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let batch = arguments
         .next()
         .map_or(Ok(1), |rows| rows.parse::<usize>())?;
-    let package = GgufPackage::open(path)?;
+    let package = GgufPackage::open_in(default_registry(), path)?;
     let slot = package
         .slots()
         .get(&slot_name)

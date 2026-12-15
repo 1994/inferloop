@@ -12,6 +12,7 @@
 use infer_backend_cuda::device::CudaDevice;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::loading::LoadOptions;
+use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 use std::env::args as env_args;
 #[cfg(cuda_backend)]
@@ -35,7 +36,13 @@ fn main() -> Result<(), Box<dyn StdError>> {
 
     let (root, reference_path) = paths()?;
     CudaDevice::enable_kernel_cache()?;
-    let loaded = LoadedModel::open(device_of(&root)?, &root, ModelId::ONE, load_options())?;
+    let loaded = LoadedModel::open(
+        default_registry(),
+        device_of(&root)?,
+        &root,
+        ModelId::ONE,
+        load_options(),
+    )?;
     let imported = loaded.imported().clone();
     let vision = loaded
         .vision()
@@ -43,7 +50,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let hidden = loaded.model().hidden_size;
 
     let reference = load_reference(&reference_path)?;
-    let assets = infer_models::open_text_assets(&root, 4096)?;
+    let assets = infer_model_providers::open_text_assets(&root, 4096)?;
     let processor = image_processor(&root)?;
     let prepared = prepare(
         &assets,

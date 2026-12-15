@@ -11,6 +11,7 @@ use crate::{
     },
 };
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use serde_json::{Value, json};
 use std::env::var;
 use std::fs::read;
@@ -75,6 +76,7 @@ fn checkpoint_private_pool_first_step_arithmetic_census() -> Result<()> {
     let cache = read(&cache_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,
@@ -175,6 +177,7 @@ fn pool_checkpoint() -> Result<PoolCheckpoint> {
     let cache = read(&cache_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,

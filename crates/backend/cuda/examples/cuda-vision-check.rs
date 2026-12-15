@@ -7,6 +7,7 @@
 use infer_backend_cuda::device::CudaDevice as DeviceCudaDevice;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::vision::VisionWeights as VisionVisionWeights;
+use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 use std::env::args as env_args;
 #[cfg(cuda_backend)]
@@ -41,7 +42,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     };
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    let mut package = QuantizedPackage::open(&root, ModelId::ONE)?;
+    let mut package = QuantizedPackage::open_with(default_registry(), &root, ModelId::ONE)?;
     let encoder = package
         .imported
         .modalities

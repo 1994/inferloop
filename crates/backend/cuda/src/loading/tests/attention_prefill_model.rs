@@ -10,6 +10,7 @@ use crate::{
 };
 use cuda_core::f8e4m3fn;
 use infer_core::{Error, ModelId, Result, TensorId};
+use infer_model_providers::default_registry;
 use std::collections::BTreeMap;
 use std::env::var;
 use std::fs::read as fs_read;
@@ -228,6 +229,7 @@ fn checkpoint_attention_full_f64_and_original_append() -> Result<()> {
             .map_err(|e| Error::invalid(e.to_string()))?;
     assert_eq!(tokens.len(), 511);
     let mut loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,

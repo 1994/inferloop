@@ -8,6 +8,7 @@ use infer_backend_cuda::loading::{LoadOptions, LoadedModel};
 use infer_core::{Error, ModelId};
 #[cfg(cuda_backend)]
 use infer_model_input::PromptImage;
+use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 use std::env::args;
 #[cfg(cuda_backend)]
@@ -19,6 +20,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let loaded = LoadedModel::open(
+        default_registry(),
         device,
         &root,
         ModelId::ONE,

@@ -11,11 +11,13 @@ use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_core::{ModelId, RequestId};
 use infer_ir::OutputReadout;
 use infer_ir::{ExecutionInput, ExecutionTask, TokenBuffer};
+use infer_model_providers::default_registry;
 use std::env::var;
 
 fn fixture() -> Result<CudaExecutor> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
         ModelId::ONE,
@@ -421,6 +423,7 @@ fn draft_rows(backend: &CudaExecutor, slot: usize, rows: usize) -> Result<Vec<Ve
 fn cold_dflash2_keeps_its_draft_timeline() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
         ModelId::ONE,
@@ -496,6 +499,7 @@ mod recurrent_profile;
 fn a_pooled_draft_reports_bounds_its_selected_width_satisfies() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
         ModelId::ONE,

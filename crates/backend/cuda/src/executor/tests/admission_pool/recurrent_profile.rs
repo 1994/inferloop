@@ -9,6 +9,7 @@ use infer_core::{Error, Result, StateId};
 use infer_core::{ModelId, RequestId};
 use infer_ir::OutputReadout;
 use infer_ir::{ExecutionInput, ExecutionTask, StateKind, TensorStorage, TokenBuffer};
+use infer_model_providers::default_registry;
 use std::env::var;
 
 /// Tokens each test sequence reserves.
@@ -21,6 +22,7 @@ const DECODE_STEPS: usize = 16;
 fn fixture(recurrent_profile: RecurrentProfile) -> Result<CudaExecutor> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
         ModelId::ONE,

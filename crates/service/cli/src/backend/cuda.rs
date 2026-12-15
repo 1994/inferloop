@@ -16,6 +16,7 @@ use std::path::Path;
 use super::defaults;
 use super::speculation;
 use infer_explain::human_bytes;
+use infer_model_providers::{attach_draft, default_registry};
 use std::time::Instant;
 
 /// Divisor extracting the major CUDA driver API version from `cuDriverGetVersion`.
@@ -113,8 +114,11 @@ fn load_once(
     });
     let limit = requested.min(free.saturating_sub(GIB_U64));
     let budget = LoadBudget { limit, free, total };
-    let (summary, package) =
+    let (summary, mut package) =
         preflight_and_report(path, &device, budget, limit, memory_bytes, selection, auto)?;
+    if let Some(draft) = &selection.draft_model {
+        attach_draft(default_registry(), &mut package, draft)?;
+    }
     let loaded = LoadedModel::open_package(
         device,
         package,
@@ -223,7 +227,6 @@ fn build_load_options(
             selection.max_num_batched_tokens.unwrap_or(0)
         },
         mtp_depth: summary.mtp_depth,
-        draft_model: selection.draft_model.clone(),
         memory_budget: Some(memory_budget),
         autotune: selection.autotune,
         device_timing: DeviceTimingConfig {
@@ -488,7 +491,7 @@ fn preflight(
     budget: u64,
     selection: &Selection,
 ) -> Result<(PackageSummary, QuantizedPackage)> {
-    let package = QuantizedPackage::open(path, ModelId::ONE)?;
+    let package = QuantizedPackage::open_with(default_registry(), path, ModelId::ONE)?;
     // The checkpoint's provider declares the precision preference; the device answers what it can
     // compute. A decoded fallback costs two bytes per element instead of the packed storage.
     let native_fp4 = package

@@ -8,6 +8,7 @@ use crate::{
 };
 use cuda_core::f8e4m3fn;
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use serde_json::{Value, json};
 use std::env::var;
 use std::env::var_os;
@@ -371,6 +372,7 @@ fn checkpoint_prefill_64_and_256_agree_on_predictions() -> Result<()> {
     let cache = read(&cache_path).map_err(|error| Error::invalid(error.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,

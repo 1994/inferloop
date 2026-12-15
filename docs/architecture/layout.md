@@ -18,7 +18,8 @@
 | `crates/backend/cuda` | `infer-backend-cuda` | 原生 Rust/cuTile 算子、设备能力选择、融合与常驻图执行；非默认成员。分层与改动入口见 [CUDA 后端](../backends/cuda.md) |
 | `crates/model/input` | `infer-model-input` | 模型输入准备：tokenizer、chat 模板、tool 解析/约束、图像/视频预处理、mRoPE、prompt 组装与生成参数解析；不依赖 Safetensors/GGUF/MLX 或权重加载 |
 | `crates/model/format` | `infer-format` | 容器格式解码（GGUF、MLX 仿射量化）与宿主 F32 张量；只依赖 `infer-core` 与 `infer-ir` |
-| `crates/model/package` | `infer-models` | HF/GGUF/MLX 包、索引、Safetensors、readout 文件、内存预检与权重加载；模型 provider 注册表（按架构解析） |
+| `crates/model/package` | `infer-models` | HF/GGUF/MLX 包、索引、Safetensors、readout 文件、内存预检与权重加载；`ModelFamily` 与 `ModelRegistry` 契约（按架构解析）及草稿包结构；不认识任何具体模型家族，后端读包只依赖它 |
+| `crates/model/providers` | `infer-model-providers` | 具体模型家族（Qwen、Gemma、Inkling）、`ModelSpec` Builder、内置注册表 `default_registry`、文本/生成/多模态资产读取与草稿挂接；组合根（CLI、测试）依赖它 |
 | `crates/model/recipes` | `infer-model-recipes` | 可复用的模型执行配方，定义 decoder/hybrid 的算子连接、权重槽与状态读写 |
 | `crates/model/compiler` | `infer-compiler` | 接收模型提供的 dataflow，校验、规划生命周期并选择 kernel |
 | `crates/engine/state` | `infer-state` | 逻辑状态、块池、prefix cache、KV manager 与物理对照 |
@@ -46,7 +47,7 @@
 基础类型、IR、核心 SPI 与纯采样原语（`infer-sampling`）与推测语义（`infer-speculation`）位于依赖底层；`infer-gpu-api` 承载跨后端复用的批次槽与 pool 准入/淘汰协议；模型编译、state、scheduler 与 workload 各自实现职责；服务层协议与持久化契约独立于 `infer-service-spi`。runtime 组合这些模块并通过 SPI 驱动 backend；frontdoor、agent、cli 位于入口层。
 
 门禁（`tools/check/layout.py`）强制保证：
-- 依赖规则按生产依赖的传递闭包检查，而不只看直接依赖：`engine/*` 的闭包不含模型层（`infer-models`、`infer-model-input`、`infer-model-recipes`）、诊断工具、具体后端与服务层；`frontdoor` 的闭包不含 `infer-models`、`infer-model-recipes` 与具体后端；CUDA 与 Metal 后端的闭包不含模型层与后端禁用的 crate。门禁启用前已存在的越层登记在 `CLOSURE_EXCEPTIONS`，只减不增，拆掉一条路径的改动同时删除对应条目；
+- 依赖规则按生产依赖的传递闭包检查，而不只看直接依赖：`engine/*` 的闭包不含模型层（`infer-model-providers`、`infer-model-input`、`infer-model-recipes`）、包读取 `infer-models`、诊断工具、具体后端与服务层；`frontdoor` 的闭包不含 `infer-models`、`infer-model-providers`、`infer-model-recipes` 与具体后端；CUDA 与 Metal 后端的闭包不含模型层与后端禁用的 crate，读包只经 `infer-models`。门禁启用前已存在的越层登记在 `CLOSURE_EXCEPTIONS`，只减不增，拆掉一条路径的改动同时删除对应条目；
 - `runtime` 不依赖具体后端或模型配方；
 - `backend/*` 不反向依赖 `scheduler`、`workloads`、`model-recipes`、`runtime`、`diagnostics` 或任何 `service` / `infer-service-spi`；
 - 非服务层 crate（除 `testing/storage/*`）不依赖 `infer-service-spi`；
@@ -56,7 +57,7 @@
 
 ## 职责归属
 
-平台层（`foundation/*`、`backend/{api,kernel-api}`、`engine/*`）承担调度、KV 逻辑生命周期、请求状态机、采样与推测验证、slot pool 策略。新增后端只实现 `BackendProvider` 与 `KernelProvider` 并接入一致性套件（见[后端契约与扩展](../backends/overview.md#115-新增后端是填空题)）；新增模型只在 `model/package/src/providers/<family>` 实现 provider 并注册（见[接入新模型](../models/adding-a-model.md)）。两者都不触碰 scheduler、workloads、runtime 或服务层。
+平台层（`foundation/*`、`backend/{api,kernel-api}`、`engine/*`）承担调度、KV 逻辑生命周期、请求状态机、采样与推测验证、slot pool 策略。新增后端只实现 `BackendProvider` 与 `KernelProvider` 并接入一致性套件（见[后端契约与扩展](../backends/overview.md#115-新增后端是填空题)）；新增模型只在 `model/providers/src/<family>` 实现 provider 并注册（见[接入新模型](../models/adding-a-model.md)）。两者都不触碰 scheduler、workloads、runtime 或服务层。
 
 - 队列与调度策略归 `scheduler`；runtime 的 `pipeline/scheduling` 只把请求、就绪视图和资源结果接到策略，不另建队列。
 - KV 的逻辑分配与所有权归 `state`；backend 负责设备内存与复制执行；runtime 负责资源票据与请求生命周期的协调。
@@ -99,9 +100,10 @@ prefill / decode 适配保留在 `runtime/src/stages`，runner 管理 backend �
 ## 模块内组织
 
 - `model/input/src`：文本、图像、视频、工具解析/约束、mRoPE、位置、提示准备与生成参数解析；独立于权重容器。
-- `model/package/src/providers`：统一 `ModelFamily` 入口、正交 `ModelSpec` Builder、`ModelRegistry`（同时管理 HF/GGUF/MLX 路由）与按系列组织的模型家族实现（`qwen/`、`gemma/`、`inkling/`）。
+- `model/package/src/providers`：统一 `ModelFamily` 契约、`ModelRegistry`（同时管理 HF/GGUF/MLX 路由）、GGUF/MLX 适配器注册与草稿包（`dflash2/`、`dspine/`）结构。
+- `model/providers/src`：按系列组织的模型家族实现（`qwen/`、`gemma/`、`inkling/`）、正交 `ModelSpec` Builder 与内置注册表。
 - `model/package/src/storage`：索引、Safetensors、权重绑定、量化存储、内存预检和有界加载。
-- `model/package/src/assets.rs`：从本地包/GGUF 读取文件并组装 `infer-model-input` 资产。
+- `model/providers/src/assets.rs`：从本地包/GGUF 读取文件并组装 `infer-model-input` 资产。
 - `model/recipes/src/decoder.rs`：模型侧 decoder/hybrid 配方；不依赖 compiler、runtime 或后端。
 - `runtime/src/engine`：类型、构造、检查与不变量，不混入阶段执行。
 - `runtime/src/pipeline`：admission、scheduling、dispatch、completion、lifecycle。

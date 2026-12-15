@@ -1,6 +1,7 @@
 //! Exercise Hopper's weight conversion on an actual model matrix without loading the full model.
 #[cfg(cuda_backend)]
 use infer_backend_cuda::nvfp4::to_bf16;
+use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 use std::env::args;
 #[cfg(cuda_backend)]
@@ -14,7 +15,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let root = args()
         .nth(1)
         .ok_or_else(|| Error::invalid("model path is required"))?;
-    let mut package = QuantizedPackage::open(&root, ModelId::ONE)?;
+    let mut package = QuantizedPackage::open_with(default_registry(), &root, ModelId::ONE)?;
     let (name, weight) = package
         .weights
         .iter()

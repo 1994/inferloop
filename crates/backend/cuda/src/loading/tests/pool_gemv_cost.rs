@@ -21,6 +21,7 @@ use cutile::{
 use infer_core::{Error, ModelId, Result};
 use infer_cuda_kernels::contract::Recording;
 use infer_ir::TensorStorage;
+use infer_model_providers::default_registry;
 use std::env::var;
 use std::error::Error as StdError;
 use std::result::Result as StdResult;
@@ -321,6 +322,7 @@ fn checkpoint_row_gemv_bits_and_cost() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let model = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         model,
         ModelId::ONE,
@@ -343,6 +345,7 @@ fn bounded_pool_dense_crossover_probe() -> TestResult {
     CudaDevice::enable_kernel_cache()?;
     let model = var("INFER_TEST_MODEL")?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         model,
         ModelId::ONE,
@@ -451,6 +454,7 @@ fn checkpoint_selector_measures_and_reuses_complete_choices() -> TestResult {
     };
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         var("INFER_TEST_MODEL")?,
         ModelId::ONE,

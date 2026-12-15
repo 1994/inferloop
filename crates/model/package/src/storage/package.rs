@@ -3,7 +3,7 @@ use crate::constants::F32_BYTES_U64;
 use crate::storage::source::TensorFiles;
 #[cfg(test)]
 use crate::storage::source::load_tensor_files;
-use crate::{ModelRegistry, PackageSource, TensorDtype, TensorFile, default_registry};
+use crate::{ModelRegistry, PackageSource, TensorDtype, TensorFile};
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Fault, ModelId, Result};
 use infer_format::HostTensor;
@@ -133,11 +133,6 @@ impl ModelPackage {
             return Err(Error::invalid("package weight binding metadata mismatch"));
         }
         Ok(())
-    }
-    /// # Errors
-    /// Returns an I/O or invalid-input error for missing, malformed, unsupported, or oversized assets.
-    pub fn open(root: impl AsRef<Path>, id: ModelId) -> Result<Self> {
-        Self::open_with(default_registry(), root, id)
     }
     /// Open with an explicit provider registry, so a caller can add its own model families.
     /// # Errors

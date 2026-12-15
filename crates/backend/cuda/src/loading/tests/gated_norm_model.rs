@@ -3,6 +3,7 @@ use super::super::{LoadOptions, LoadedModel};
 use super::quant_reuse_model as reference;
 use crate::{device::CudaDevice, resident::tests::gated_norm_discovery as candidate};
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use std::env::var;
 
 #[test]
@@ -12,6 +13,7 @@ fn gated_norm_occupancy_preserves_full_model_bits() -> Result<()> {
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
     let tokens = reference::prompt()?;
     let mut loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,

@@ -156,7 +156,8 @@ async fn schema_rejection_has_structured_error_and_does_not_enter_runtime() {
 async fn native_text_uses_package_assets_and_reports_its_work() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
     let model = support::model(ModelId::ONE);
-    let assets = Arc::new(infer_models::open_text_assets(root, model.max_sequence).unwrap());
+    let assets =
+        Arc::new(infer_model_providers::open_text_assets(root, model.max_sequence).unwrap());
     let mut kernels = KernelRegistry::default();
     kernels.register(&support::DeclaredKernels).unwrap();
     let handle = RuntimeHandle::start(

@@ -23,7 +23,11 @@ class OwnershipTests(unittest.TestCase):
     def test_allowed_dependencies(self):
         for member, deps in [
             ("crates/model/input", {"infer-core", "infer-ir", "infer-spi"}),
-            ("crates/model/package", {"infer-model-input", "infer-model-recipes", "infer-spi"}),
+            ("crates/model/package", {"infer-format", "infer-spi"}),
+            (
+                "crates/model/providers",
+                {"infer-models", "infer-model-input", "infer-model-recipes", "infer-spi"},
+            ),
             ("crates/model/compiler", {"infer-ir", "infer-kernel-api"}),
             ("crates/engine/runtime", {"infer-compiler", "infer-state"}),
             ("crates/service/frontdoor", {"infer-model-input", "infer-runtime"}),
@@ -38,6 +42,9 @@ class OwnershipTests(unittest.TestCase):
         for member, dependency in [
             ("crates/model/compiler", "infer-model-recipes"),
             ("crates/model/package", "infer-compiler"),
+            ("crates/model/package", "infer-model-recipes"),
+            ("crates/model/package", "infer-model-input"),
+            ("crates/model/providers", "infer-compiler"),
             ("crates/engine/runtime", "infer-models"),
             ("crates/engine/scheduler", "infer-kernel-api"),
             ("crates/engine/state", "infer-backend-cuda"),

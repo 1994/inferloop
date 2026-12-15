@@ -2,6 +2,7 @@
 #[cfg(cuda_backend)]
 #[cfg(cuda_backend)]
 use infer_backend_cuda::resident::DeviceProgram;
+use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 use std::env::args;
 #[cfg(cuda_backend)]
@@ -18,7 +19,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         .nth(1)
         .ok_or_else(|| Error::invalid("model path is required"))?;
     CudaDevice::enable_kernel_cache()?;
-    let assets = infer_models::open_text_assets(&root, 4096)?;
+    let assets = infer_model_providers::open_text_assets(&root, 4096)?;
     let input = assets.encode_chat(
         &[ChatMessage::new("user", "只输出17乘23的结果。")],
         &ChatOptions {
@@ -27,6 +28,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         },
     )?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         &root,
         ModelId::ONE,

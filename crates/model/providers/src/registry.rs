@@ -1,0 +1,36 @@
+//! The built-in model families and the process-wide registry that holds them.
+use crate::gemma::GemmaProvider;
+use crate::inkling::InklingProvider;
+use crate::qwen::QwenProvider;
+use crate::qwen::omni::QwenOmniProvider;
+use infer_core::Result;
+use infer_models::{ModelFamily, ModelRegistry};
+use std::sync::{Arc, OnceLock};
+
+fn builtin_families() -> [Arc<dyn ModelFamily>; 4] {
+    [
+        Arc::new(QwenProvider),
+        Arc::new(QwenOmniProvider),
+        Arc::new(InklingProvider),
+        Arc::new(GemmaProvider),
+    ]
+}
+
+/// A registry with the built-in families, checked for colliding names.
+///
+/// # Errors
+/// Returns an invalid-input error if two built-in families or adapters claim one name.
+pub fn builtin_registry() -> Result<ModelRegistry> {
+    ModelRegistry::try_from_families(builtin_families())
+}
+
+/// Process-wide registry with the built-in model families.
+///
+/// The families never collide, which a test of [`builtin_registry`] checks. Callers that add a
+/// model build their own registry with `ModelRegistry::register_family` and open packages with
+/// it instead.
+#[must_use]
+pub fn default_registry() -> &'static ModelRegistry {
+    static REGISTRY: OnceLock<ModelRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| ModelRegistry::from_families(builtin_families()))
+}

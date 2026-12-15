@@ -10,6 +10,7 @@
 use infer_backend_cuda::resident::DeviceProgram;
 #[cfg(cuda_backend)]
 use infer_core::{Error, Result};
+use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 use std::error::Error as StdError;
 #[cfg(cuda_backend)]
@@ -110,6 +111,7 @@ fn main() -> StdResult<(), Box<dyn StdError>> {
     CudaDevice::enable_kernel_cache()?;
     let started = Instant::now();
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         &model,
         ModelId::ONE,

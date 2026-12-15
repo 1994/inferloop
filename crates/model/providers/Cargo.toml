@@ -1,0 +1,41 @@
+[package]
+name = "infer-model-providers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+infer-core.workspace = true
+infer-ir.workspace = true
+infer-spi.workspace = true
+infer-format.workspace = true
+infer-models.workspace = true
+infer-model-input.workspace = true
+infer-model-recipes.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+tokenizers.workspace = true
+regex.workspace = true
+
+[[example]]
+name = "config-graph"
+
+[[example]]
+name = "gguf-config"
+
+[[example]]
+name = "gguf-package"
+
+[[example]]
+name = "gguf-slots"
+
+[[example]]
+name = "gguf-vision"
+
+[[example]]
+name = "gguf-graph"

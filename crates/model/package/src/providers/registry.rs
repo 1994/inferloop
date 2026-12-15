@@ -2,18 +2,14 @@
 use crate::providers::dflash2::ARCHITECTURE as DFLASH2_ARCHITECTURE;
 use crate::providers::dflash2::gguf::DFLASH2;
 use crate::providers::family::ModelFamily;
-use crate::providers::gemma::GemmaProvider;
 use crate::providers::gguf::GgufAdapters;
-use crate::providers::inkling::InklingProvider;
 use crate::providers::mlx::MlxAdapters;
-use crate::providers::qwen::QwenProvider;
-use crate::providers::qwen::omni::QwenOmniProvider;
 use infer_core::{Error, Result};
 use infer_spi::{ModelProvider, ProviderMetadata};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::collections::BTreeSet;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// Architecture hints of one Hugging Face configuration, including a nested text backbone. Every
 /// hint is optional: exporters emit `null` for fields they do not set.
@@ -71,8 +67,8 @@ fn reject_standalone_draft(hints: &ArchitectureHints, names: &[String]) -> Resul
 
 /// Model families available to one process, keyed by architecture and container format names.
 ///
-/// A registry is data: the composition root decides which families exist. [`ModelRegistry::builtin`]
-/// carries the families compiled into this crate, and [`ModelRegistry::register_family`] adds
+/// A registry is data: the composition root decides which families exist and builds it with
+/// [`ModelRegistry::from_families`], and [`ModelRegistry::register_family`] adds
 /// another family — together with its optional GGUF and MLX adapters — in one atomic step without
 /// touching core dispatch.
 #[derive(Default)]
@@ -88,28 +84,29 @@ impl ModelRegistry {
         Self::default()
     }
 
-    /// Registry with the model families compiled into this crate.
+    /// Registry holding `families`, plus the standalone draft GGUF adapters this crate reads.
     ///
-    /// Every built-in family owns its own IR import and optional format adapters (GGUF/MLX) via
-    /// [`ModelFamily`]. `DFLASH2` is additionally installed as a standalone speculative draft GGUF
-    /// adapter.
+    /// Registration is not validated: where two families claim one name, the earlier one
+    /// resolves it. Use [`Self::try_from_families`] to reject collisions.
     #[must_use]
-    pub fn builtin() -> Self {
+    pub fn from_families(families: impl IntoIterator<Item = Arc<dyn ModelFamily>>) -> Self {
         let mut registry = Self::new();
-        for family in builtin_families() {
+        for family in families {
             registry.push_family_unchecked(family);
         }
         registry.gguf.push_architecture_checked(&DFLASH2);
         registry
     }
 
-    /// Checked constructor mirroring [`Self::builtin`] for verifying zero conflicts among built-ins.
+    /// Checked form of [`Self::from_families`].
     ///
     /// # Errors
-    /// Returns an invalid-input error if any built-in family or format adapter collides.
-    pub fn try_builtin() -> Result<Self> {
+    /// Returns an invalid-input error if any family or format adapter collides.
+    pub fn try_from_families(
+        families: impl IntoIterator<Item = Arc<dyn ModelFamily>>,
+    ) -> Result<Self> {
         let mut registry = Self::new();
-        for family in builtin_families() {
+        for family in families {
             registry.register_family(family)?;
         }
         registry.gguf.register_architecture(&DFLASH2)?;
@@ -271,23 +268,4 @@ impl ModelRegistry {
             .map(|provider| provider.metadata())
             .collect()
     }
-}
-
-fn builtin_families() -> Vec<Arc<dyn ModelFamily>> {
-    vec![
-        Arc::new(QwenProvider),
-        Arc::new(QwenOmniProvider),
-        Arc::new(InklingProvider),
-        Arc::new(GemmaProvider),
-    ]
-}
-
-/// Process-wide registry with the built-in model families.
-///
-/// Callers that add a model build their own [`ModelRegistry`] via [`ModelRegistry::register_family`]
-/// and open with `QuantizedPackage::open_with` or `ModelPackage::open_with`.
-#[must_use]
-pub fn default_registry() -> &'static ModelRegistry {
-    static REGISTRY: OnceLock<ModelRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(ModelRegistry::builtin)
 }

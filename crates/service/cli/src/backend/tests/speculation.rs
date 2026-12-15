@@ -3,6 +3,7 @@ use super::super::speculation::*;
 use infer_core::{ModelId, Result};
 use infer_ir::GroupedIntFormat;
 use infer_ir::TensorStorage;
+use infer_model_providers::default_registry;
 use infer_models::DeviceWeight;
 use infer_models::QuantizedPackage;
 use infer_spi::{DraftHead, FusionPlan};
@@ -11,7 +12,7 @@ use std::path::Path;
 /// Only metadata is needed: these tests never upload or read a draft payload.
 fn package_with_head() -> Result<QuantizedPackage> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
-    let mut package = QuantizedPackage::open(root, ModelId::ONE)?;
+    let mut package = QuantizedPackage::open_with(default_registry(), root, ModelId::ONE)?;
     package.imported.speculation = Some(DraftHead {
         prefix: "mtp.".into(),
         layers: 1,

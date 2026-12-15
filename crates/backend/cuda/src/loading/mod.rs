@@ -7,7 +7,6 @@ use crate::resident::prefill_burst::{self, PromptBurst};
 use crate::resident::prompt_logits;
 use crate::resident::require_kernel_geometry;
 use head_padding::pad_package;
-use std::path::PathBuf;
 mod concurrency;
 pub(crate) mod grouped_int_tiled;
 pub use grouped_int_tiled::GroupedIntTiled;
@@ -67,7 +66,7 @@ use infer_ir::{
     BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, KvCacheEncoding,
     Mixer, ModelIr, PrecisionPlan, Topology,
 };
-use infer_models::QuantizedPackage;
+use infer_models::{ModelRegistry, QuantizedPackage};
 use infer_spi::ImagePreprocessing;
 use ple::{PleBudget, PleUploader};
 use std::path::Path;
@@ -102,8 +101,6 @@ pub struct LoadOptions {
     /// skips an encoder whose modalities are all limited to zero. Inputs of a modality without
     /// its encoder are rejected.
     pub media: MediaLimits,
-    /// Separate `DFlash2` draft package to speculate with; excludes an MTP depth.
-    pub draft_model: Option<PathBuf>,
     /// Total device-memory budget admitted by the caller (`None` uses all allocatable VRAM).
     pub memory_budget: Option<u64>,
     /// How much device time to measure; fixed here because measurement points are captured.
@@ -121,7 +118,6 @@ impl Default for LoadOptions {
             attention_profile: crate::AttentionProfile::Canonical,
             recurrent_profile: crate::RecurrentProfile::Bf16,
             media: MediaLimits::default(),
-            draft_model: None,
             memory_budget: None,
             device_timing: infer_ir::DeviceTimingConfig::default(),
         }
@@ -166,11 +162,6 @@ impl LoadOptions {
         }
         if self.mtp_depth > MAX_MTP_DEPTH {
             return Err(Error::invalid("CUDA MTP draft depth"));
-        }
-        if self.mtp_depth > 0 && self.draft_model.is_some() {
-            return Err(Error::invalid(
-                "an MTP depth and a separate draft model are exclusive",
-            ));
         }
         Ok(())
     }
@@ -553,9 +544,12 @@ impl LoadedModel {
         }
     }
 
+    /// Open the checkpoint at `root` with `registry` and load it onto `device`.
+    ///
     /// # Errors
     /// Rejects unsupported formats, invalid policies, budgets or CUDA loading errors.
     pub fn open(
+        registry: &ModelRegistry,
         device: CudaDevice,
         root: impl AsRef<Path>,
         id: ModelId,
@@ -570,7 +564,7 @@ impl LoadedModel {
                 root.as_ref().display()
             ),
         );
-        let package = QuantizedPackage::open(root, id)?;
+        let package = QuantizedPackage::open_with(registry, root, id)?;
         package_phase.finish();
         Self::open_package(device, package, options)
     }
@@ -592,7 +586,7 @@ impl LoadedModel {
             return Self::open_encoder(device, profile, package, &options);
         }
         let prep_phase = phase::Phase::start("prepare_graph", "lowering and padding model graph");
-        attach_draft(&mut package, &mut options)?;
+        verify_with_draft(&package, &mut options)?;
         let padding = pad_package(&mut package, &options)?;
         require_kernel_geometry(&package.graph)?;
         prep_phase.finish();
@@ -1152,7 +1146,6 @@ impl LoadedModel {
     }
 }
 
-/// Attach `options.draft_model` to `package` and verify with its block width.
 fn log_hardware_support(profile: &DeviceProfile, support: HardwareSupport) {
     let kernels = support.kernels;
     tracing::info!(
@@ -1173,15 +1166,20 @@ fn log_hardware_support(profile: &DeviceProfile, support: HardwareSupport) {
     );
 }
 
-fn attach_draft(package: &mut QuantizedPackage, options: &mut LoadOptions) -> Result<()> {
-    let Some(draft) = &options.draft_model else {
+/// Verify with the block width of the draft attached to `package`, if any.
+///
+/// # Errors
+/// Rejects a draft beside an MTP depth, and a draft block outside the verification widths.
+fn verify_with_draft(package: &QuantizedPackage, options: &mut LoadOptions) -> Result<()> {
+    let Some(draft) = &package.dflash2 else {
         return Ok(());
     };
-    package.attach_draft(draft)?;
-    let block = package
-        .dflash2
-        .as_ref()
-        .map_or(0, |draft| draft.config.dflash_config.block_size);
+    if options.mtp_depth > 0 {
+        return Err(Error::invalid(
+            "an MTP depth and a separate draft model are exclusive",
+        ));
+    }
+    let block = draft.config.dflash_config.block_size;
     if !(2..=MAX_VERIFICATION_WIDTH).contains(&block) {
         return Err(Error::unsupported(format!(
             "draft block {block} exceeds the verification width limit"

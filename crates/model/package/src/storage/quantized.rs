@@ -4,7 +4,7 @@ use crate::storage::gguf::{GgufPackage, output_scale_slot};
 use crate::storage::mlx::MlxQuantization;
 use crate::storage::ple::PleHostTable;
 use crate::storage::source::TensorFiles;
-use crate::{ModelRegistry, PackageSource, TensorDtype, TensorFile, default_registry};
+use crate::{ModelRegistry, PackageSource, TensorDtype, TensorFile};
 use infer_core::{Error, ErrorCode, Fault, ModelId, Result};
 use infer_ir::{AffineFormat, DataflowGraph, GroupedIntFormat, KvCacheEncoding, TensorStorage};
 use infer_spi::{ImportedModel, ModelProvider};
@@ -17,7 +17,7 @@ mod hyper_connection;
 mod mlx;
 mod modelopt;
 mod ple;
-pub use draft::DFlash2Package;
+pub use draft::{DFlash2Package, FeatureLowering};
 
 /// Values sharing one E4M3 block scale in an NVFP4 weight.
 const NVFP4_GROUP_SIZE: usize = 16;
@@ -342,13 +342,6 @@ impl QuantizedPackage {
                 KvCacheEncoding::Bf16
             }
         }))
-    }
-
-    /// Open and validate every text-backbone weight without reading its payload.
-    /// # Errors
-    /// Rejects unsupported compression, missing scales, mismatched shapes and invalid shards.
-    pub fn open(root: impl AsRef<Path>, id: ModelId) -> Result<Self> {
-        Self::open_with(default_registry(), root, id)
     }
 
     /// Open with an explicit provider registry, so a caller can add its own model families.

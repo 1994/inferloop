@@ -5,6 +5,7 @@ use crate::{
     resident::{DeviceProgram, pool_gemv, slot_batch::SlotPool},
 };
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use serde_json::json;
 use std::env::var;
 
@@ -145,6 +146,7 @@ fn checkpoint_pool_gemv_private_model_bits() -> Result<()> {
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
     let tokens = super::quant_reuse_model::prompt()?;
     let mut loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,

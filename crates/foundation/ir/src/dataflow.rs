@@ -400,6 +400,13 @@ pub struct BufferLifetime {
     pub slot: usize,
     pub elements: usize,
 }
+/// Weight slot of the draft projection applied to the `index`-th tapped target layer: the name a
+/// package binds the weight under and the name the graph's tap projection reads.
+#[must_use]
+pub fn tap_projection_slot(index: usize) -> String {
+    format!("draft.fc.{index}")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct DataflowGraph {
     pub tensors: Vec<TensorSpec>,

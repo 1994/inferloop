@@ -40,7 +40,8 @@ fn strict_fixture(text: &str) -> (RuntimeHandle, Arc<infer_model_input::TextAsse
     let mut model = support::model(ModelId::ONE);
     model.vocab_size = 96;
     model.max_sequence = 512;
-    let assets = Arc::new(infer_models::open_text_assets(&package, model.max_sequence).unwrap());
+    let assets =
+        Arc::new(infer_model_providers::open_text_assets(&package, model.max_sequence).unwrap());
     remove_dir_all(package).unwrap();
     let mut kernels = KernelRegistry::default();
     kernels.register(&support::DeclaredKernels).unwrap();

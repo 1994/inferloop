@@ -14,7 +14,8 @@ mod fixtures {
     use super::*;
 
     pub fn load(config: MetalConfig, runtime: RuntimeConfig) -> Engine<MetalBackend> {
-        let mut p = ModelPackage::open(root(), ModelId::new(1).unwrap()).unwrap();
+        let mut p =
+            ModelPackage::open_with(default_registry(), root(), ModelId::new(1).unwrap()).unwrap();
         let b = MetalBackend::from_package(&mut p, config).unwrap();
         let m = b.model().clone();
         let mut r = KernelRegistry::default();
@@ -160,6 +161,7 @@ mod fixtures {
 }
 
 use fixtures::*;
+use infer_model_providers::default_registry;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny")
@@ -616,7 +618,8 @@ fn unsupported_kv_dtypes_are_rejected_on_metal() {
         return;
     }
     for kv_cache in [KvCacheEncoding::Fp8E4m3, KvCacheEncoding::Bf16] {
-        let mut p = ModelPackage::open(root(), ModelId::new(1).unwrap()).unwrap();
+        let mut p =
+            ModelPackage::open_with(default_registry(), root(), ModelId::new(1).unwrap()).unwrap();
         let config = MetalConfig {
             kv_cache,
             ..Default::default()

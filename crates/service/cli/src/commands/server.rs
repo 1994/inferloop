@@ -7,6 +7,10 @@ use crate::support::flush_logs;
 use crate::support::{configured_engine, read_json};
 use infer_core::ErrorCode;
 use infer_core::{Error, Result};
+use infer_model_providers::{
+    default_registry, multimodal_assets_from_source, text_assets_from_source,
+};
+use infer_models::PackageSource;
 use infer_service_spi::ResponsesExtensions;
 use infer_spi::BackendProvider;
 use infer_storage::{RecordBackends, RecordResponseStore, ResponseRetention, StorageLocation};
@@ -69,7 +73,7 @@ pub fn serve(options: ServeOptions, backend_choice: backend::Selection) -> Resul
     }
     let source = package
         .as_deref()
-        .map(infer_models::PackageSource::open)
+        .map(|root| PackageSource::open_with(default_registry(), root))
         .transpose()?;
     let assets = text_assets(engine.model().max_sequence, source.as_ref())?;
     // Text only when the loaded model encodes no media: it has no encoder, or every one it has
@@ -87,7 +91,7 @@ pub fn serve(options: ServeOptions, backend_choice: backend::Selection) -> Resul
     } else {
         source
             .as_ref()
-            .map(infer_models::multimodal_assets_from_source)
+            .map(multimodal_assets_from_source)
             .transpose()?
             .flatten()
             .map(|assets| {
@@ -157,17 +161,11 @@ async fn responses_extension(
 /// Open the package's text assets only when its detected tokenizer is present.
 fn text_assets(
     max_sequence: usize,
-    source: Option<&infer_models::PackageSource>,
+    source: Option<&PackageSource>,
 ) -> Result<Option<Arc<infer_model_input::TextAssets>>> {
     source
         .filter(|source| source.has_text_assets())
-        .map(|source| {
-            infer_models::text_assets_from_source(
-                infer_models::default_registry(),
-                source,
-                max_sequence,
-            )
-        })
+        .map(|source| text_assets_from_source(default_registry(), source, max_sequence))
         .transpose()
         .map(|assets| assets.map(Arc::new))
 }

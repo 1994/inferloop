@@ -9,6 +9,7 @@ use crate::{
     },
 };
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use std::env::var;
 fn pooled(
     loaded: &LoadedModel,
@@ -109,6 +110,7 @@ fn full_model_pool_parallel_quantization() -> Result<()> {
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
     let tokens = prompt()?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         path,
         ModelId::ONE,

@@ -7,6 +7,7 @@ use crate::{
     loading::{LoadOptions, LoadedModel},
 };
 use infer_core::{Error, ModelId, Result};
+use infer_model_providers::default_registry;
 use std::env::var;
 use std::fs::read;
 
@@ -33,6 +34,7 @@ fn checkpoint_ordered_recurrence_agrees_with_scalar_on_predictions() -> Result<(
     }
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
+        default_registry(),
         CudaDevice::new(0)?,
         path,
         ModelId::new(1)?,

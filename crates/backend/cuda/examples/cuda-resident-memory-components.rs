@@ -1,4 +1,5 @@
 //! Read-only memory accounting diagnosis with the production (non-test) CUDA library.
+use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 use std::error::Error as StdError;
 #[cfg(cuda_backend)]
@@ -211,6 +212,7 @@ mod profile {
         let share = scaled as u64;
         let limit = share.min(before.driver_free.saturating_sub(GIB));
         let loaded = LoadedModel::open(
+            default_registry(),
             query.clone(),
             model,
             ModelId::ONE,

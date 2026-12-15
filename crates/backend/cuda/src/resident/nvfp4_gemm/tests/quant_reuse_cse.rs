@@ -25,6 +25,7 @@ use infer_ir::{
     DType as IrDType, DataflowGraph, DeviceTimingMode, TensorNode, TensorOp, TensorSpec,
     TensorStorage,
 };
+use infer_model_providers::default_registry;
 use infer_models::{DeviceWeight, QuantizedPackage, WeightEncoding};
 use std::env::var;
 use std::error::Error;
@@ -763,7 +764,8 @@ fn run(performance: bool) -> TestResult {
             "cost_after_all_numeric_cases":true,
         })
     );
-    let mut package = QuantizedPackage::open(var("INFER_TEST_MODEL")?, ModelId::ONE)?;
+    let mut package =
+        QuantizedPackage::open_with(default_registry(), var("INFER_TEST_MODEL")?, ModelId::ONE)?;
     let selected = checkpoint_pairs(&package)?;
     let mut cases = Vec::new();
     for (name, weight) in selected {
