@@ -90,11 +90,17 @@
       "src_near": 26,
       "tests": 0
     },
+    "foundation/ggml-tables": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 0,
+      "tests": 4
+    },
     "foundation/ir": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 18,
-      "tests": 58
+      "tests": 54
     },
     "foundation/sampling": {
       "benches": 0,
