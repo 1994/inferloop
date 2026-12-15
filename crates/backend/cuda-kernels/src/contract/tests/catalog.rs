@@ -28,20 +28,27 @@ fn compatibility_summary_covers_the_catalog() {
         })
         .flatten()
         .collect();
-    let profile_variants = [ATTENTION_PREFILL_FLASHINFER_F16.id()];
+    // A profile variant shares its row with the profile the summary names.
+    let known: Vec<_> = summarized
+        .into_iter()
+        .chain([&ATTENTION_PREFILL_FLASHINFER_F16])
+        .collect();
     for cell in CELLS {
-        let point_summarized = summarized.iter().any(|known| {
-            known.family() == cell.family()
-                && known
-                    .profiles()
-                    .iter()
-                    .any(|profile| cell.profiles().contains(profile))
-        });
-        assert!(
-            point_summarized || profile_variants.contains(&cell.id()),
-            "{} is missing from the compatibility summary",
-            cell.id().as_str()
-        );
+        for phase in cell.phases().iter() {
+            for profile in cell.profiles() {
+                let covered = known.iter().any(|known| {
+                    known.family() == cell.family()
+                        && known.phases().contains(phase)
+                        && known.profiles().contains(profile)
+                });
+                assert!(
+                    covered,
+                    "{} ({phase:?}, {}) is missing from the compatibility summary",
+                    cell.id().as_str(),
+                    profile.as_str()
+                );
+            }
+        }
     }
     assert_eq!(
         ATTENTION_PREFILL_FLASHINFER_F16.geometry(),

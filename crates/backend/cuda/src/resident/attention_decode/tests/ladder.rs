@@ -118,3 +118,13 @@ fn the_canonical_prefill_is_never_demoted() {
     ladder.demote(&target(TURING, &ALL));
     assert_eq!(ladder.choice(), Choice::Simt);
 }
+
+#[test]
+fn the_canonical_prefill_is_always_the_one_last_entry() {
+    let ladder = Ladder::new([Choice::SharedKv, Choice::Simt, Choice::RustSimt]);
+    assert_eq!(ladder, Ladder::new([Choice::SharedKv]));
+    let mut ladder = ladder;
+    // A device that cannot run anything above the canonical prefill keeps it.
+    ladder.demote(&target(TURING, &ALL));
+    assert_eq!(ladder.choice(), Choice::Simt);
+}

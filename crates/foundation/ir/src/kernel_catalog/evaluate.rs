@@ -181,9 +181,13 @@ impl CellGeometry {
     /// Whether this geometry accepts `shape`.
     #[must_use]
     pub fn accepts(&self, shape: &AttentionGeometry) -> bool {
-        let mut rejections = Vec::new();
-        self.rejections(shape, &mut rejections);
-        rejections.is_empty()
+        self.query_heads.contains(shape.query_heads)
+            && self.kv_heads.contains(shape.kv_heads)
+            && self.head_dims.contains(shape.head_dim)
+            && self.lanes.contains(shape.lanes)
+            && shape
+                .page_tokens
+                .is_none_or(|tokens| self.page_tokens.contains(tokens))
     }
 }
 

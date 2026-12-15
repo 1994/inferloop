@@ -20,7 +20,7 @@ use crate::resident::attention_mma::catalog::Variant;
 use capture::Captured;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::{
-    ATTENTION_PREFILL_CUTILE_SIMT, ATTENTION_PREFILL_FLASHINFER_BF16,
+    ATTENTION_PREFILL_CANONICAL, ATTENTION_PREFILL_FLASHINFER_BF16,
     ATTENTION_PREFILL_FLASHINFER_F16, ATTENTION_PREFILL_RUST_SIMT, ATTENTION_PREFILL_SHARED,
     ATTENTION_PREFILL_VECTOR, ATTENTION_PREFILL_VECTOR_COMBINED,
 };
@@ -104,7 +104,7 @@ impl Choice {
     /// The catalog cell this choice launches; tiled search candidates are not catalog cells.
     pub(crate) const fn cell(self) -> Option<&'static KernelCell> {
         match self {
-            Self::Simt => Some(&ATTENTION_PREFILL_CUTILE_SIMT),
+            Self::Simt => Some(&ATTENTION_PREFILL_CANONICAL),
             Self::RustSimt => Some(&ATTENTION_PREFILL_RUST_SIMT),
             Self::SharedKv => Some(&ATTENTION_PREFILL_SHARED),
             Self::VectorSharedKv => Some(&ATTENTION_PREFILL_VECTOR),

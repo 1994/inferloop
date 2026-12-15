@@ -161,13 +161,15 @@ pub enum DimSet {
 
 impl DimSet {
     #[must_use]
+    /// Whether the set holds `value`. Dimensions are positive, so no set holds zero.
     pub fn contains(self, value: usize) -> bool {
-        match self {
-            Self::Any => true,
-            Self::OneOf(values) => values.contains(&value),
-            Self::UpTo(bound) => value <= bound,
-            Self::MultipleOf(step) => value > 0 && value.is_multiple_of(step),
-        }
+        value > 0
+            && match self {
+                Self::Any => true,
+                Self::OneOf(values) => values.contains(&value),
+                Self::UpTo(bound) => value <= bound,
+                Self::MultipleOf(step) => value.is_multiple_of(step),
+            }
     }
 }
 
@@ -208,7 +210,7 @@ impl CellGeometry {
         ]
         .into_iter()
         .all(|set| match set {
-            DimSet::OneOf(values) => !values.is_empty(),
+            DimSet::OneOf(values) => !values.is_empty() && !values.contains(&0),
             DimSet::UpTo(bound) | DimSet::MultipleOf(bound) => bound > 0,
             DimSet::Any => true,
         })

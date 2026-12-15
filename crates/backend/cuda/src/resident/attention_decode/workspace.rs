@@ -34,9 +34,12 @@ use std::collections::BTreeSet;
 use super::tests::taps;
 
 use super::super::attention_mma;
+use super::super::attention_mma::Support as MmaSupport;
 use super::super::attention_mma::catalog;
+use super::super::attention_mma::catalog::Variant;
 use super::super::attention_mma::f16;
 use super::super::attention_oxide;
+use super::super::attention_oxide::Support as OxideSupport;
 use super::ladder::Ladder;
 use super::pooled;
 pub use infer_cuda_kernels::contract::VERIFY_LANES;
@@ -590,9 +593,10 @@ impl Workspace {
     }
 
     /// Loads the kernel module of every recorded choice, demoting a node to the next qualified
-    /// choice when its cell cannot run: the artifact is not built, the architecture or shape
-    /// does not fit, or the module failed to load. Loading stops once every current choice
-    /// runs, so a fallback's module loads only when a node falls back to it.
+    /// choice when its cell cannot run: the artifact is not built, the device does not meet the
+    /// cell's requirements, or the module failed to load. Loading stops once every current
+    /// choice runs, so a fallback's module loads only when a node falls back to it. Each pass
+    /// loads or fails at least one new artifact, so the loop ends.
     fn prepare_modules(&mut self, device: &CudaDevice) {
         let mut target = device.cell_target();
         loop {
@@ -611,7 +615,10 @@ impl Workspace {
                 .values()
                 .chain(self.precise_prefill.values())
                 .filter_map(Ladder::artifact)
-                .filter(|artifact| !self.loaded_artifacts.contains(artifact))
+                .filter(|artifact| {
+                    !self.loaded_artifacts.contains(artifact)
+                        && !self.failed_artifacts.contains(artifact)
+                })
                 .collect();
             if pending.is_empty() {
                 return;
@@ -634,30 +641,21 @@ impl Workspace {
     fn load_module(&mut self, device: &CudaDevice, artifact: &'static str) -> Result<()> {
         let unavailable = || Error::unsupported(format!("{artifact} is not available here"));
         match artifact {
-            FLASHINFER_PREFILL_ARTIFACT => {
-                attention_mma::Support::prepare_variant(device, catalog::Variant::FlashInfer)
-            }
+            FLASHINFER_PREFILL_ARTIFACT => MmaSupport::prepare_variant(device, Variant::FlashInfer),
             SIMT_ATTENTION_ARTIFACT => {
-                let loaded = attention_oxide::Support::load(device);
-                if !matches!(loaded, Ok(Some(_))) {
-                    self.oxide_available = false;
-                }
-                self.oxide = Some(loaded?.ok_or_else(unavailable)?);
+                self.oxide = Some(OxideSupport::load(device)?.ok_or_else(unavailable)?);
                 Ok(())
             }
             SHARED_ATTENTION_ARTIFACT => {
-                self.shared =
-                    Some(attention_oxide::Support::load_shared(device)?.ok_or_else(unavailable)?);
+                self.shared = Some(OxideSupport::load_shared(device)?.ok_or_else(unavailable)?);
                 Ok(())
             }
             VECTOR_ATTENTION_ARTIFACT => {
-                self.vector =
-                    Some(attention_oxide::Support::load_vector(device)?.ok_or_else(unavailable)?);
+                self.vector = Some(OxideSupport::load_vector(device)?.ok_or_else(unavailable)?);
                 Ok(())
             }
             COMBINED_ATTENTION_ARTIFACT => {
-                self.combined =
-                    Some(attention_oxide::Support::load_combined(device)?.ok_or_else(unavailable)?);
+                self.combined = Some(OxideSupport::load_combined(device)?.ok_or_else(unavailable)?);
                 Ok(())
             }
             _ => Err(Error::invariant(format!(

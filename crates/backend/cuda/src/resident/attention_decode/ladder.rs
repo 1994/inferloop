@@ -13,14 +13,19 @@ pub(super) struct Ladder(Vec<Choice>);
 
 impl Ladder {
     /// The ladder from tuning stages listed most preferred first. Repeated stages, where a
-    /// stage kept its baseline, collapse; the canonical prefill closes the ladder.
+    /// stage kept its baseline, collapse; the canonical prefill closes the ladder, and any
+    /// stage listed after it is dropped, so it is always the one last entry.
     pub(super) fn new(stages: impl IntoIterator<Item = Choice>) -> Self {
         let mut choices: Vec<Choice> = Vec::new();
-        for choice in stages.into_iter().chain([Choice::Simt]) {
+        for choice in stages
+            .into_iter()
+            .take_while(|choice| *choice != Choice::Simt)
+        {
             if !choices.contains(&choice) {
                 choices.push(choice);
             }
         }
+        choices.push(Choice::Simt);
         Self(choices)
     }
 

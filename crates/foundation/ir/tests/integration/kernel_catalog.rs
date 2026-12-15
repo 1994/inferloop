@@ -262,6 +262,12 @@ fn malformed_or_duplicate_declarations_are_rejected() {
             head_dims: DimSet::UpTo(0),
             ..CellGeometry::ANY
         });
+    static ZERO_MEMBER: KernelCell = portable("attention.zero_member")
+        .serves(Phases::ALL, BF16)
+        .accepts(CellGeometry {
+            page_tokens: DimSet::OneOf(&[0]),
+            ..CellGeometry::ANY
+        });
     static EMPTY_ARTIFACT: KernelCell = portable("attention.empty_artifact")
         .serves(Phases::ALL, BF16)
         .loads("");
@@ -273,6 +279,7 @@ fn malformed_or_duplicate_declarations_are_rejected() {
         &ZERO_LANES,
         &EMPTY_DIMS,
         &ZERO_BOUND,
+        &ZERO_MEMBER,
         &EMPTY_ARTIFACT,
     ] {
         assert!(KernelCatalog::new([cell]).is_err(), "{:?}", cell.id());
@@ -331,4 +338,17 @@ fn compatibility_summary_projects_ranked_cells() {
     let unsupported = KernelCompatibilityEntry::from_cells("prefill", "bf16", &ranked, &old);
     assert_eq!(unsupported.status, KernelTierStatus::Unsupported);
     assert_eq!(unsupported.variant, "unsupported");
+}
+
+#[test]
+fn no_dimension_set_holds_zero() {
+    for set in [
+        DimSet::Any,
+        DimSet::UpTo(8),
+        DimSet::OneOf(&[0, 8]),
+        DimSet::MultipleOf(8),
+    ] {
+        assert!(!set.contains(0), "{set:?}");
+        assert!(set.contains(8), "{set:?}");
+    }
 }
