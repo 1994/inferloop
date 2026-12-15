@@ -3,6 +3,7 @@
 #[cfg(feature = "cuda-tile")]
 pub use crate::kernel_source::tile::attention::resident_attention_decode as kernels;
 
+mod ladder;
 pub(super) mod pooled;
 mod workspace;
 pub use workspace::VERIFY_LANES;

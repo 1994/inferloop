@@ -5,8 +5,8 @@ use crate::device::CudaDevice;
 use crate::kernel_source::runtime::shared_attention_image;
 use infer_core::Result;
 use infer_core::digest::lower_hex;
+use infer_cuda_kernels::contract::catalog::SHARED_LANES as LANES;
 use std::sync::{Arc, OnceLock};
-pub(super) const LANES: [usize; 3] = [256, 1024, 2048];
 const THREADS: u32 = 384;
 const ROWS_PER_CTA: usize = 12;
 const HOST_CONTRACT: &str = "shared-attention-launch-v1";
@@ -23,7 +23,7 @@ pub(super) fn load(device: &CudaDevice) -> Result<Option<Support>> {
         stream: device.tile().stream_id(),
         threads: THREADS,
         rows_per_cta: ROWS_PER_CTA,
-        lanes: &LANES,
+        lanes: LANES,
     }))
 }
 pub(super) fn artifact_identity() -> &'static str {

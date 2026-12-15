@@ -71,8 +71,9 @@ impl AttentionProfile {
         width: usize,
     ) -> bool {
         use crate::resident::attention_mma::catalog;
+        use infer_cuda_kernels::contract::catalog::FLASHINFER_LANE_MULTIPLE;
         let width = if width == 0 {
-            catalog::LANE_MULTIPLE
+            FLASHINFER_LANE_MULTIPLE
         } else {
             width
         };

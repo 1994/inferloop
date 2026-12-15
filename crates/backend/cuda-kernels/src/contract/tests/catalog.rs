@@ -15,25 +15,36 @@ fn declarations_form_a_valid_catalog() -> Result<()> {
     Ok(())
 }
 
-/// Every implementation cell is either summarized in the compatibility view or a declared
-/// profile variant of a summarized one, so the summary cannot silently omit a choice.
+/// Every choice point is summarized: each (phase, profile) a cell serves is served by a
+/// summarized cell of the same family, or by a declared profile variant that shares its row.
+/// The summary cannot silently omit a point.
 #[test]
 fn compatibility_summary_covers_the_catalog() {
-    let summarized: Vec<_> = COMPATIBILITY
+    let known: Vec<_> = COMPATIBILITY
         .iter()
         .filter_map(|row| match row {
-            CompatibilityRow::Cells { cells, .. } => Some(cells.iter().map(|cell| cell.id())),
+            CompatibilityRow::Cells { cells, .. } => Some(cells.iter().copied()),
             CompatibilityRow::Feature(_) => None,
         })
         .flatten()
+        .chain([&ATTENTION_PREFILL_FLASHINFER_F16])
         .collect();
-    let profile_variants = [ATTENTION_PREFILL_FLASHINFER_F16.id()];
     for cell in CELLS {
-        assert!(
-            summarized.contains(&cell.id()) || profile_variants.contains(&cell.id()),
-            "{} is missing from the compatibility summary",
-            cell.id().as_str()
-        );
+        for phase in cell.phases().iter() {
+            for profile in cell.profiles() {
+                let covered = known.iter().any(|known| {
+                    known.family() == cell.family()
+                        && known.phases().contains(phase)
+                        && known.profiles().contains(profile)
+                });
+                assert!(
+                    covered,
+                    "{} ({phase:?}, {}) is missing from the compatibility summary",
+                    cell.id().as_str(),
+                    profile.as_str()
+                );
+            }
+        }
     }
     assert_eq!(
         ATTENTION_PREFILL_FLASHINFER_F16.geometry(),

@@ -1,4 +1,5 @@
 //! Named launch geometry, encoding format and admission budget constants.
+use infer_cuda_kernels::contract::catalog::KV_PAGE_TOKENS;
 
 /// FP4 values sharing one E4M3 block scale.
 pub const NVFP4_GROUP_SIZE: usize = 16;
@@ -24,8 +25,8 @@ pub const SMALL_GEMV_MAX_ROWS: usize = 4;
 /// Vocabulary-like expansion ratio where narrow-batch GEMV remains useful.
 pub const GEMV_WIDE_OUTPUT_RATIO: usize = 4;
 /// Tokens per KV block, the unit a sequence's block table maps from logical to physical
-/// position. It matches the attention kernels' 32-token KV tile, so a block is one tile.
-pub const KV_BLOCK_TOKENS: usize = 32;
+/// position: the paged block size the attention kernels declare, so a block is one tile.
+pub const KV_BLOCK_TOKENS: usize = KV_PAGE_TOKENS;
 /// Column block of a block-scaled FP8 GEMM: one scale covers this many input columns.
 pub const FP8_BLOCK_COLUMNS: usize = 128;
 /// K-block stride alignment required by `CUBLASLT_MATMUL_MATRIX_SCALE_BLK128x128_32F`.

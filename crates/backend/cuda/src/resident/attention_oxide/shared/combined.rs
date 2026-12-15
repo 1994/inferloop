@@ -4,11 +4,11 @@ use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::combined_attention_image;
 use infer_core::Result;
 use infer_core::digest::lower_hex;
+use infer_cuda_kernels::contract::catalog::VECTOR_LANES as LANES;
 use std::sync::{Arc, OnceLock};
 
 const THREADS: u32 = 384;
 const ROWS_PER_CTA: usize = 12;
-const LANES: &[usize] = &[256];
 /// Version of the host launch contract, as for the vector kernel: bump it only when a launch of
 /// the same artifact would run differently.
 const HOST_CONTRACT: &str = "vector-attention-combined-launch-v1";

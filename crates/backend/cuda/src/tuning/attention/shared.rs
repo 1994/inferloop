@@ -16,6 +16,7 @@ use crate::tuning::table_path;
 use crate::{device::CudaDevice, tuning::resident_gemm::ResidentTuningSession};
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::{ATTENTION_PREFILL_SHARED, SHARED_LANES};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -23,8 +24,6 @@ use std::{
 };
 
 pub(super) const SCHEMA: &str = "shared-kv32:gqa6:q2:canonical-f32:original-append:short-no-regress5:history8k32k:cold-warm-ab-ba-v1";
-const GEOMETRY: (usize, usize, usize) = (24, 4, 256);
-const LANES: [usize; 3] = [256, 1024, 2048];
 const CAPACITY: usize = 32768;
 pub(super) const HISTORY_CASES: usize = 3;
 const MID_HISTORY: usize = 8192;
@@ -35,9 +34,7 @@ const MAX_SHORT_REGRESSION: f32 = 1.05;
 pub(super) const SHA256_HEX_LEN: usize = 64;
 
 pub(super) fn supported(shape: Shape) -> bool {
-    (shape.heads, shape.kv_heads, shape.dim) == GEOMETRY
-        && LANES.contains(&shape.lanes)
-        && i32::try_from(shape.window).is_ok()
+    shape.runs(&ATTENTION_PREFILL_SHARED)
 }
 /// The case confirms the candidate, or regresses by at most the short-history allowance.
 fn accepted(case: &Case) -> bool {
@@ -152,7 +149,7 @@ fn resolve(
         }
     }
     // Wide quadratic F64 proofs are prepared offline, never added to model startup.
-    if shape.lanes > LANES[0] || !autotune || !session.permits_attention_search() {
+    if shape.lanes > SHARED_LANES[0] || !autotune || !session.permits_attention_search() {
         return Ok(Choice::RustSimt);
     }
     let Some(entry) = tune(device, key.clone(), session)? else {

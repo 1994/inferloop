@@ -17,6 +17,9 @@ use crate::tuning::table_path;
 use crate::{device::CudaDevice, tuning::resident_gemm::ResidentTuningSession};
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::{
+    ATTENTION_PREFILL_VECTOR, SIMT_HEAD_DIM, SIMT_QUERY_HEADS, VECTOR_LANES,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -24,15 +27,13 @@ use std::{
 };
 
 pub(super) const SCHEMA: &str = "vector-key128:shared-kv32:gqa6:q2:canonical-f32:original-append:short-no-regress5:history8k32k:cold-warm-ab-ba-v1";
-const GEOMETRY: (usize, usize, usize, usize) = (24, 4, 256, 256);
 const CAPACITY: usize = 32768;
 pub(super) const HISTORIES: [usize; 3] = [0, 8192, 32512];
 const MAX_SHORT_REGRESSION: f32 = 1.05;
 pub(super) const SHA256_HEX_LEN: usize = 64;
 
 pub(super) fn supported(shape: Shape) -> bool {
-    (shape.heads, shape.kv_heads, shape.dim, shape.lanes) == GEOMETRY
-        && i32::try_from(shape.window).is_ok()
+    shape.runs(&ATTENTION_PREFILL_VECTOR)
 }
 /// The case confirms the candidate, or regresses by at most the short-history allowance.
 fn accepted(case: &Case) -> bool {
@@ -240,7 +241,10 @@ pub(super) fn tune(
         selected,
         verified_fixtures: reference::FIXTURES,
         verified_elements,
-        history_verified_elements: fixtures.len() * GEOMETRY.0 * GEOMETRY.2 * GEOMETRY.3,
+        history_verified_elements: fixtures.len()
+            * SIMT_QUERY_HEADS
+            * SIMT_HEAD_DIM
+            * VECTOR_LANES[0],
         max_f64_error,
         forward,
         reverse,

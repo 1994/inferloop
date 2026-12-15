@@ -1,5 +1,5 @@
 //! A backend's validated set of cells, and the one resolution rule every consumer shares.
-use super::cell::{CellId, DimSet, KernelCell};
+use super::cell::{CellId, KernelCell};
 use super::evaluate::{CellScenario, CellTarget, Rejection};
 use crate::hardware::{KernelCompatibilityEntry, KernelTierStatus};
 use infer_core::{Error, Result};
@@ -54,7 +54,7 @@ impl KernelCatalog {
     /// Validate declarations once, so selection never meets a malformed cell.
     /// # Errors
     /// Rejects duplicate or malformed ids, empty labels, cells serving no phase or profile,
-    /// a zero lane multiple, and empty dimension sets.
+    /// and dimension sets that hold no value.
     pub fn new(cells: impl IntoIterator<Item = &'static KernelCell>) -> Result<Self> {
         let cells: Box<[_]> = cells.into_iter().collect();
         let mut ids = BTreeSet::new();
@@ -237,20 +237,12 @@ fn validate(cell: &KernelCell) -> Result<()> {
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_');
-    // A set that holds no positive value would reject every shape.
-    let dims = |set: DimSet| match set {
-        DimSet::OneOf(values) => !values.is_empty(),
-        DimSet::UpTo(bound) => bound > 0,
-        DimSet::Any => true,
-    };
     if !well_formed
         || cell.family().as_str().is_empty()
         || cell.label().is_empty()
         || cell.profiles().is_empty()
         || cell.phases().is_empty()
-        || cell.geometry().lane_multiple == 0
-        || !dims(cell.geometry().head_dims)
-        || !dims(cell.geometry().page_tokens)
+        || !cell.geometry().well_formed()
         || cell.artifact().is_some_and(str::is_empty)
     {
         return Err(Error::invalid(format!("malformed kernel cell {id:?}")));

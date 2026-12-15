@@ -15,21 +15,19 @@ use crate::tuning::search;
 use crate::tuning::shipped_table;
 use crate::tuning::table_path;
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::ATTENTION_PREFILL_RUST_SIMT;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
 };
 
 pub(super) const SCHEMA: &str = "simt-cu:fp8-e4m3-kv:f32-q-out:canonical-d256:original-append:full-bits-and-f64:fixtures4:history-cold-warm-ab-ba-v1";
-const SUPPORTED_GEOMETRY: (usize, usize, usize) = (24, 4, 256);
 const SUPPORTED_LANES: [usize; 4] = [64, 256, 1024, 2048];
 const SHA256_HEX_LEN: usize = 64;
 pub(super) const TIMED_FIXTURES: [usize; 2] = [0, 1];
 
 pub(super) fn supported(s: Shape) -> bool {
-    (s.heads, s.kv_heads, s.dim) == SUPPORTED_GEOMETRY
-        && SUPPORTED_LANES.contains(&s.lanes)
-        && i32::try_from(s.window).is_ok()
+    s.runs(&ATTENTION_PREFILL_RUST_SIMT) && SUPPORTED_LANES.contains(&s.lanes)
 }
 /// The family's records in the shared table section.
 pub const FAMILY: &str = "exact_attention";

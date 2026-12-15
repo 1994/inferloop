@@ -1,7 +1,7 @@
 //! Hard-constraint evaluation of one cell against a device and a scenario.
 use super::cell::{
-    CellFamily, CellRequirements, CudaCellRequirements, CudaTargets, KernelCell, NumericProfile,
-    Phase,
+    CellFamily, CellGeometry, CellRequirements, CudaCellRequirements, CudaTargets, KernelCell,
+    NumericProfile, Phase,
 };
 use crate::hardware::{
     ComputeCapability, KvCacheEncoding, VendorLib, VendorLibAvailability, format_cuda_driver,
@@ -70,11 +70,13 @@ impl CellTarget {
 /// Attention geometry a scenario presents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttentionGeometry {
+    pub query_heads: usize,
+    pub kv_heads: usize,
     pub head_dim: usize,
     /// Rows recorded per launch.
     pub lanes: usize,
-    /// KV cache page size, in tokens.
-    pub page_tokens: usize,
+    /// KV cache page size in tokens, when the step reads a paged cache.
+    pub page_tokens: Option<usize>,
 }
 
 /// One point a family must be resolved for: the phase, numeric contract and geometry a step
@@ -107,6 +109,8 @@ pub enum Rejection {
     Phase(Phase),
     Profile(NumericProfile),
     KvEncoding(KvCacheEncoding),
+    QueryHeads(usize),
+    KvHeads(usize),
     HeadDim(usize),
     Lanes(usize),
     PageTokens(usize),
@@ -140,10 +144,50 @@ impl fmt::Display for Rejection {
             Self::Phase(phase) => write!(f, "does not serve {}", phase.label()),
             Self::Profile(profile) => write!(f, "does not implement {}", profile.as_str()),
             Self::KvEncoding(kv) => write!(f, "does not read {} KV", kv.label()),
+            Self::QueryHeads(heads) => write!(f, "{heads} query heads not instantiated"),
+            Self::KvHeads(heads) => write!(f, "{heads} KV heads not instantiated"),
             Self::HeadDim(dim) => write!(f, "head dim {dim} not instantiated"),
-            Self::Lanes(lanes) => write!(f, "{lanes} rows not a supported multiple"),
+            Self::Lanes(lanes) => write!(f, "{lanes} rows per launch not supported"),
             Self::PageTokens(tokens) => write!(f, "page size {tokens} not supported"),
         }
+    }
+}
+
+impl CellGeometry {
+    /// Appends the dimensions of `shape` this geometry does not accept.
+    fn rejections(&self, shape: &AttentionGeometry, rejections: &mut Vec<Rejection>) {
+        let checks = [
+            (
+                self.query_heads,
+                shape.query_heads,
+                Rejection::QueryHeads as fn(usize) -> Rejection,
+            ),
+            (self.kv_heads, shape.kv_heads, Rejection::KvHeads),
+            (self.head_dims, shape.head_dim, Rejection::HeadDim),
+            (self.lanes, shape.lanes, Rejection::Lanes),
+        ];
+        for (accepted, value, rejection) in checks {
+            if !accepted.contains(value) {
+                rejections.push(rejection(value));
+            }
+        }
+        if let Some(tokens) = shape.page_tokens
+            && !self.page_tokens.contains(tokens)
+        {
+            rejections.push(Rejection::PageTokens(tokens));
+        }
+    }
+
+    /// Whether this geometry accepts `shape`.
+    #[must_use]
+    pub fn accepts(&self, shape: &AttentionGeometry) -> bool {
+        self.query_heads.contains(shape.query_heads)
+            && self.kv_heads.contains(shape.kv_heads)
+            && self.head_dims.contains(shape.head_dim)
+            && self.lanes.contains(shape.lanes)
+            && shape
+                .page_tokens
+                .is_none_or(|tokens| self.page_tokens.contains(tokens))
     }
 }
 
@@ -209,16 +253,7 @@ impl KernelCell {
             rejections.push(Rejection::KvEncoding(kv));
         }
         if let Some(shape) = scenario.attention {
-            let geometry = self.geometry();
-            if !geometry.head_dims.contains(shape.head_dim) {
-                rejections.push(Rejection::HeadDim(shape.head_dim));
-            }
-            if shape.lanes == 0 || !shape.lanes.is_multiple_of(geometry.lane_multiple) {
-                rejections.push(Rejection::Lanes(shape.lanes));
-            }
-            if !geometry.page_tokens.contains(shape.page_tokens) {
-                rejections.push(Rejection::PageTokens(shape.page_tokens));
-            }
+            self.geometry().rejections(&shape, &mut rejections);
         }
         rejections
     }

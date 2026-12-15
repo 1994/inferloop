@@ -44,6 +44,8 @@ impl CellFamily {
 pub enum KernelFramework {
     /// Project CUDA C++ compiled ahead of time into a multi-architecture fatbin.
     Aot,
+    /// cuTile kernels compiled at load time.
+    CuTile,
     /// NVIDIA cuBLAS.
     Cublas,
     /// NVIDIA cuBLASLt.
@@ -57,6 +59,7 @@ impl KernelFramework {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Aot => "aot",
+            Self::CuTile => "cutile",
             Self::Cublas => "cublas",
             Self::CublasLt => "cublaslt",
             Self::FlashInfer => "flashinfer",
@@ -152,16 +155,21 @@ pub enum DimSet {
     OneOf(&'static [usize]),
     /// Every value up to and including the bound.
     UpTo(usize),
+    /// Every positive multiple of the step, such as whole query tiles.
+    MultipleOf(usize),
 }
 
 impl DimSet {
     #[must_use]
+    /// Whether the set holds `value`. Dimensions are positive, so no set holds zero.
     pub fn contains(self, value: usize) -> bool {
-        match self {
-            Self::Any => true,
-            Self::OneOf(values) => values.contains(&value),
-            Self::UpTo(bound) => value <= bound,
-        }
+        value > 0
+            && match self {
+                Self::Any => true,
+                Self::OneOf(values) => values.contains(&value),
+                Self::UpTo(bound) => value <= bound,
+                Self::MultipleOf(step) => value.is_multiple_of(step),
+            }
     }
 }
 
@@ -169,10 +177,14 @@ impl DimSet {
 /// only facts that decide eligibility belong here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellGeometry {
+    /// Attention query heads.
+    pub query_heads: DimSet,
+    /// Attention KV heads.
+    pub kv_heads: DimSet,
     /// Attention head dimensions.
     pub head_dims: DimSet,
-    /// Rows per launch must be a multiple of this; one accepts every row count.
-    pub lane_multiple: usize,
+    /// Rows recorded per launch.
+    pub lanes: DimSet,
     /// KV cache page sizes, in tokens.
     pub page_tokens: DimSet,
 }
@@ -180,10 +192,29 @@ pub struct CellGeometry {
 impl CellGeometry {
     /// No geometric restriction.
     pub const ANY: Self = Self {
+        query_heads: DimSet::Any,
+        kv_heads: DimSet::Any,
         head_dims: DimSet::Any,
-        lane_multiple: 1,
+        lanes: DimSet::Any,
         page_tokens: DimSet::Any,
     };
+
+    /// Every dimension set holds a positive value; an empty set would reject every shape.
+    pub(super) fn well_formed(&self) -> bool {
+        [
+            self.query_heads,
+            self.kv_heads,
+            self.head_dims,
+            self.lanes,
+            self.page_tokens,
+        ]
+        .into_iter()
+        .all(|set| match set {
+            DimSet::OneOf(values) => !values.is_empty() && !values.contains(&0),
+            DimSet::UpTo(bound) | DimSet::MultipleOf(bound) => bound > 0,
+            DimSet::Any => true,
+        })
+    }
 }
 
 /// A numeric contract a cell implements: weight encoding, accumulation and rounding together.

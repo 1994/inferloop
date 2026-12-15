@@ -9,6 +9,7 @@ use crate::contract::attention::{
     STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBuffers,
 };
 use crate::contract::buffer::Buffer;
+use crate::contract::catalog::CANONICAL_MAX_HEAD_DIM;
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use std::sync::{Arc, OnceLock};
@@ -27,7 +28,7 @@ const MAX_CTA_WARPS: usize = 8;
 const MAX_SPLIT_CTA_WARPS: usize = 16;
 const POOLED_BLOCK_SIZE: usize = 32;
 const META_STRIDE: usize = 4;
-const MAX_DIM: usize = 512;
+const MAX_DIM: usize = CANONICAL_MAX_HEAD_DIM;
 
 const FMT_F32: i32 = 0;
 const FMT_FP8: i32 = 1;

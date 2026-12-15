@@ -30,17 +30,49 @@ pub const IMAGE_PREPROCESS: CellFamily = CellFamily::new("image_preprocess");
 pub const FLASHINFER_PREFILL_ARTIFACT: &str = "flashinfer-prefill";
 /// Name of the build artifact holding the `FlashInfer` QSA sparse attention kernels.
 pub const FLASHINFER_QSA_ARTIFACT: &str = "flashinfer-qsa";
+/// Name of the build artifact holding the exact Rust SIMT FP8-KV prefill attention.
+pub const SIMT_ATTENTION_ARTIFACT: &str = "simt-attention";
+/// Name of the build artifact holding the shared-KV SIMT prefill attention.
+pub const SHARED_ATTENTION_ARTIFACT: &str = "shared-attention";
+/// Name of the build artifact holding the vectorized shared-KV prefill attention.
+pub const VECTOR_ATTENTION_ARTIFACT: &str = "vector-attention";
+/// Name of the build artifact holding the vectorized shared-KV prefill with a combined pass.
+pub const COMBINED_ATTENTION_ARTIFACT: &str = "vector-attention-combined";
 
+/// Tokens per paged KV block. Every paged attention kernel reads whole 32-token blocks, so the
+/// KV block table uses this size.
+pub const KV_PAGE_TOKENS: usize = 32;
+/// Largest head dimension the canonical paged attention kernels accept.
+pub const CANONICAL_MAX_HEAD_DIM: usize = 512;
 /// Head dimensions the `FlashInfer` prefill fatbin instantiates.
 const FLASHINFER_HEAD_DIMS: &[usize] = &[64, 128, 256];
 /// Query rows of one `FlashInfer` prefill CTA tile; a launch covers whole tiles.
-const FLASHINFER_LANE_MULTIPLE: usize = 64;
+pub const FLASHINFER_LANE_MULTIPLE: usize = 64;
+/// Query heads the SIMT prefill kernels are compiled for.
+pub const SIMT_QUERY_HEADS: usize = 24;
+/// KV heads the SIMT prefill kernels are compiled for.
+pub const SIMT_KV_HEADS: usize = 4;
+/// Head dimension the SIMT prefill kernels are compiled for.
+pub const SIMT_HEAD_DIM: usize = 256;
+/// Rows per launch the exact Rust SIMT prefill accepts.
+pub const SIMT_LANES: &[usize] = &[64, 256, 512, 1024, 2048];
+/// Rows per launch the shared-KV prefill accepts.
+pub const SHARED_LANES: &[usize] = &[256, 1024, 2048];
+/// Rows per launch the vectorized shared-KV prefills accept.
+pub const VECTOR_LANES: &[usize] = &[256];
 /// Phases a sparse attention node runs in.
 const SPARSE_PHASES: Phases = Phases::of(&[Phase::Prefill, Phase::Decode, Phase::Verify]);
-/// KV encodings the BF16 `FlashInfer` prefill reads: paged BF16 directly, F32 and FP8 through
-/// a gather bridge.
+/// KV encodings the BF16 `FlashInfer` prefill serves: BF16 directly, F32 and FP8 through a
+/// gather bridge.
 const FLASHINFER_BF16_KV: &[KvCacheEncoding] = &[
     KvCacheEncoding::F32,
+    KvCacheEncoding::Bf16,
+    KvCacheEncoding::Fp8E4m3,
+];
+/// Every paged KV encoding; the canonical paged attention reads each natively.
+const PAGED_KV: &[KvCacheEncoding] = &[
+    KvCacheEncoding::F32,
+    KvCacheEncoding::F16,
     KvCacheEncoding::Bf16,
     KvCacheEncoding::Fp8E4m3,
 ];
@@ -65,12 +97,38 @@ const FP8_WEIGHTS: &[NumericProfile] =
     &[NumericProfile::FP8_BLOCK_128, NumericProfile::FP8_CHANNEL];
 const NVFP4: &[NumericProfile] = &[NumericProfile::NVFP4];
 const RGB8: &[NumericProfile] = &[NumericProfile::RGB8];
+/// The canonical paged attention reads every KV encoding into F32 arithmetic, so it serves
+/// both the BF16 and FP16 activation profiles.
+const CANONICAL_PROFILES: &[NumericProfile] = &[NumericProfile::BF16, NumericProfile::FP16];
+
+/// The paged block size every paged attention kernel reads.
+const PAGED: DimSet = DimSet::OneOf(&[KV_PAGE_TOKENS]);
 
 const FLASHINFER_GEOMETRY: CellGeometry = CellGeometry {
     head_dims: DimSet::OneOf(FLASHINFER_HEAD_DIMS),
-    lane_multiple: FLASHINFER_LANE_MULTIPLE,
-    page_tokens: DimSet::Any,
+    lanes: DimSet::MultipleOf(FLASHINFER_LANE_MULTIPLE),
+    page_tokens: PAGED,
+    ..CellGeometry::ANY
 };
+
+const CANONICAL_GEOMETRY: CellGeometry = CellGeometry {
+    head_dims: DimSet::UpTo(CANONICAL_MAX_HEAD_DIM),
+    page_tokens: PAGED,
+    ..CellGeometry::ANY
+};
+
+const fn simt_geometry(lanes: &'static [usize]) -> CellGeometry {
+    CellGeometry {
+        query_heads: DimSet::OneOf(&[SIMT_QUERY_HEADS]),
+        kv_heads: DimSet::OneOf(&[SIMT_KV_HEADS]),
+        head_dims: DimSet::OneOf(&[SIMT_HEAD_DIM]),
+        lanes: DimSet::OneOf(lanes),
+        page_tokens: PAGED,
+    }
+}
+
+/// The SIMT prefills read FP8 target caches only.
+const FP8_KV: &[KvCacheEncoding] = &[KvCacheEncoding::Fp8E4m3];
 
 pub const PROJECTION_BF16_CUBLAS: KernelCell = KernelCell::new(
     CellId::new("projection.bf16.cublas"),
@@ -204,6 +262,66 @@ pub const ATTENTION_PREFILL_FLASHINFER_F16: KernelCell = KernelCell::new(
 .accepts(FLASHINFER_GEOMETRY)
 .loads(FLASHINFER_PREFILL_ARTIFACT);
 
+pub const ATTENTION_PREFILL_VECTOR_COMBINED: KernelCell = KernelCell::new(
+    CellId::new("attention.prefill.vector_combined"),
+    ATTENTION,
+    KernelFramework::Aot,
+    "attention_fp8_256 vector shared KV + combined pass",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(PREFILL, BF16)
+.reads_kv(FP8_KV)
+.accepts(simt_geometry(VECTOR_LANES))
+.loads(COMBINED_ATTENTION_ARTIFACT);
+
+pub const ATTENTION_PREFILL_VECTOR: KernelCell = KernelCell::new(
+    CellId::new("attention.prefill.vector"),
+    ATTENTION,
+    KernelFramework::Aot,
+    "attention_fp8_256_vec_k vector shared KV",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(PREFILL, BF16)
+.reads_kv(FP8_KV)
+.accepts(simt_geometry(VECTOR_LANES))
+.loads(VECTOR_ATTENTION_ARTIFACT);
+
+pub const ATTENTION_PREFILL_SHARED: KernelCell = KernelCell::new(
+    CellId::new("attention.prefill.shared"),
+    ATTENTION,
+    KernelFramework::Aot,
+    "attention_fp8_256 shared KV",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(PREFILL, BF16)
+.reads_kv(FP8_KV)
+.accepts(simt_geometry(SHARED_LANES))
+.loads(SHARED_ATTENTION_ARTIFACT);
+
+pub const ATTENTION_PREFILL_RUST_SIMT: KernelCell = KernelCell::new(
+    CellId::new("attention.prefill.rust_simt"),
+    ATTENTION,
+    KernelFramework::Aot,
+    "attention_fp8_256 exact SIMT",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(PREFILL, BF16)
+.reads_kv(FP8_KV)
+.accepts(simt_geometry(SIMT_LANES))
+.loads(SIMT_ATTENTION_ARTIFACT);
+
+/// The canonical prefill every attention node can run: cuTile SIMT compiled at load.
+pub const ATTENTION_PREFILL_CANONICAL: KernelCell = KernelCell::new(
+    CellId::new("attention.prefill.canonical"),
+    ATTENTION,
+    KernelFramework::Aot,
+    "canonical paged prefill",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(PREFILL, CANONICAL_PROFILES)
+.reads_kv(PAGED_KV)
+.accepts(CANONICAL_GEOMETRY);
+
 pub const SPARSE_ATTENTION_FLASHINFER_QSA: KernelCell = KernelCell::new(
     CellId::new("sparse_attention.flashinfer_qsa"),
     SPARSE_ATTENTION,
@@ -275,6 +393,11 @@ pub static CELLS: &[&KernelCell] = &[
     &PROJECTION_NVFP4_MMA,
     &ATTENTION_PREFILL_FLASHINFER_BF16,
     &ATTENTION_PREFILL_FLASHINFER_F16,
+    &ATTENTION_PREFILL_VECTOR_COMBINED,
+    &ATTENTION_PREFILL_VECTOR,
+    &ATTENTION_PREFILL_SHARED,
+    &ATTENTION_PREFILL_RUST_SIMT,
+    &ATTENTION_PREFILL_CANONICAL,
     &SPARSE_ATTENTION_FLASHINFER_QSA,
     &SPARSE_ATTENTION_PAGED,
     &DRAFT_FUSION_BATCHED,
