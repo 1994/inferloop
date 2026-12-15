@@ -109,10 +109,8 @@ impl KernelCatalog {
                     kv: None,
                     attention: None,
                 };
-                let (chosen, rejected) = match self.resolve(&scenario, target) {
-                    Ok(resolution) => (Some(resolution.cell), resolution.rejected),
-                    Err(_) => (None, self.rejections(&scenario, target)),
-                };
+                let (eligible, rejected) = self.partition(&scenario, target);
+                let chosen = eligible.first().copied();
                 KernelSelectionStatus {
                     family: family.as_str().to_owned(),
                     phase: phase.label().to_owned(),
@@ -180,10 +178,6 @@ impl KernelCatalog {
         }
         (eligible, rejected)
     }
-
-    fn rejections(&self, scenario: &CellScenario, target: &CellTarget) -> Vec<RejectedCell> {
-        self.partition(scenario, target).1
-    }
 }
 
 impl KernelCompatibilityEntry {
@@ -243,7 +237,12 @@ fn validate(cell: &KernelCell) -> Result<()> {
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_');
-    let dims = |set: DimSet| !matches!(set, DimSet::OneOf(values) if values.is_empty());
+    // A set that holds no positive value would reject every shape.
+    let dims = |set: DimSet| match set {
+        DimSet::OneOf(values) => !values.is_empty(),
+        DimSet::UpTo(bound) => bound > 0,
+        DimSet::Any => true,
+    };
     if !well_formed
         || cell.family().as_str().is_empty()
         || cell.label().is_empty()

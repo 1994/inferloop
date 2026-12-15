@@ -41,7 +41,7 @@ impl CellFamily {
 /// Where an implementation comes from. It is an attribute for diagnostics and provenance;
 /// selection never branches on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Framework {
+pub enum KernelFramework {
     /// Project CUDA C++ compiled ahead of time into a multi-architecture fatbin.
     Aot,
     /// NVIDIA cuBLAS.
@@ -52,7 +52,7 @@ pub enum Framework {
     FlashInfer,
 }
 
-impl Framework {
+impl KernelFramework {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -290,7 +290,7 @@ pub enum CellRequirements {
 pub struct KernelCell {
     id: CellId,
     family: CellFamily,
-    framework: Framework,
+    framework: KernelFramework,
     label: &'static str,
     phases: Phases,
     profiles: &'static [NumericProfile],
@@ -307,7 +307,7 @@ impl KernelCell {
     pub const fn new(
         id: CellId,
         family: CellFamily,
-        framework: Framework,
+        framework: KernelFramework,
         label: &'static str,
         requires: CellRequirements,
     ) -> Self {
@@ -369,7 +369,7 @@ impl KernelCell {
 
     /// Provenance for diagnostics; selection never reads it.
     #[must_use]
-    pub const fn framework(&self) -> Framework {
+    pub const fn framework(&self) -> KernelFramework {
         self.framework
     }
 

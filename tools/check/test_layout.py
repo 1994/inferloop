@@ -150,16 +150,16 @@ class HostBoundaryTests(unittest.TestCase):
         catalog.mkdir(parents=True)
         (catalog / "catalog.rs").write_text(
             "pub const A: KernelCell =\n"
-            '    KernelCell::new(CellId::new("a"), F, Framework::Aot, "a", R);\n'
+            '    KernelCell::new(CellId::new("a"), F, KernelFramework::Aot, "a", R);\n'
         )
         host = root / CUDA_HOST
-        (host / "ok.rs").write_text("// Framework::Aot in a comment\nlet c = &A;\n")
+        (host / "ok.rs").write_text("// KernelFramework::Aot in a comment\nlet c = &A;\n")
         check_kernel_catalog_declarations(root)
         for code, advice in (
-            ("if cell.framework == Framework::FlashInfer {}", "not on a cell's framework"),
+            ("if cell.framework == KernelFramework::FlashInfer {}", "not on a cell's framework"),
             ('let id = CellId::new("a");', "name cells only"),
             ("let c = KernelCell::new(id, f, w, l, r);", "declare cells only"),
-            ("use infer_ir::kernel_catalog::Framework;", "not on a cell's framework"),
+            ("use infer_ir::kernel_catalog::KernelFramework;", "not on a cell's framework"),
         ):
             (host / "bad.rs").write_text(code)
             with self.assertRaisesRegex(SystemExit, advice):

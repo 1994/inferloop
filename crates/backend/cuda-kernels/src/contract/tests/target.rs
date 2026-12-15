@@ -105,8 +105,8 @@ fn hardware_support_table_reports_kernel_tiers_and_roofline_rates() {
     assert!(a100.kernels.fatbins_sm75 && a100.kernels.fatbins_sm80);
     assert!(
         !a100.kernels.pdl_and_clusters
-            && a100.arch.runs(&ATTENTION_PREFILL_FLASHINFER_BF16)
-            && a100.arch.runs(&SPARSE_ATTENTION_FLASHINFER_QSA)
+            && a100.arch.admits(&ATTENTION_PREFILL_FLASHINFER_BF16)
+            && a100.arch.admits(&SPARSE_ATTENTION_FLASHINFER_QSA)
             && !a100.kernels.native_fp8
     );
     let a100_rates = a100.tensor_rates.expect("Sm80 tensor rates");
@@ -115,8 +115,8 @@ fn hardware_support_table_reports_kernel_tiers_and_roofline_rates() {
     let h200 = Arch::Sm90.hardware_support();
     assert!(
         h200.kernels.pdl_and_clusters
-            && h200.arch.runs(&ATTENTION_PREFILL_FLASHINFER_BF16)
-            && h200.arch.runs(&SPARSE_ATTENTION_FLASHINFER_QSA)
+            && h200.arch.admits(&ATTENTION_PREFILL_FLASHINFER_BF16)
+            && h200.arch.admits(&SPARSE_ATTENTION_FLASHINFER_QSA)
             && h200.kernels.native_fp8
     );
     assert!(!h200.kernels.native_nvfp4);
@@ -126,14 +126,14 @@ fn hardware_support_table_reports_kernel_tiers_and_roofline_rates() {
     let b200 = Arch::Sm100.hardware_support();
     let b300 = Arch::Sm103.hardware_support();
     assert!(
-        b200.arch.runs(&ATTENTION_PREFILL_FLASHINFER_BF16)
-            && b200.arch.runs(&SPARSE_ATTENTION_FLASHINFER_QSA)
+        b200.arch.admits(&ATTENTION_PREFILL_FLASHINFER_BF16)
+            && b200.arch.admits(&SPARSE_ATTENTION_FLASHINFER_QSA)
             && b200.kernels.native_nvfp4
             && b200.kernels.pdl_and_clusters
     );
     assert!(
-        b300.arch.runs(&ATTENTION_PREFILL_FLASHINFER_BF16)
-            && b300.arch.runs(&SPARSE_ATTENTION_FLASHINFER_QSA)
+        b300.arch.admits(&ATTENTION_PREFILL_FLASHINFER_BF16)
+            && b300.arch.admits(&SPARSE_ATTENTION_FLASHINFER_QSA)
             && b300.kernels.native_nvfp4
             && b300.kernels.pdl_and_clusters
     );
@@ -144,8 +144,8 @@ fn hardware_support_table_reports_kernel_tiers_and_roofline_rates() {
 
     let rtx5090 = Arch::Sm120.hardware_support();
     assert!(
-        rtx5090.arch.runs(&ATTENTION_PREFILL_FLASHINFER_BF16)
-            && rtx5090.arch.runs(&SPARSE_ATTENTION_FLASHINFER_QSA)
+        rtx5090.arch.admits(&ATTENTION_PREFILL_FLASHINFER_BF16)
+            && rtx5090.arch.admits(&SPARSE_ATTENTION_FLASHINFER_QSA)
             && rtx5090.kernels.simt_attention
     );
     assert!(rtx5090.kernels.native_nvfp4);

@@ -71,7 +71,7 @@ KERNEL_CATALOG_DECLARATIONS = (
     "crates/backend/cuda-kernels/src/contract/catalog.rs",
 )
 KERNEL_CATALOG_TOKENS = (
-    (re.compile(r"\bFramework\b"), "branch on declared facts, not on a cell's framework"),
+    (re.compile(r"\bKernelFramework\b"), "branch on declared facts, not on a cell's framework"),
     (re.compile(r"\bCellId::new\("), "name cells only in a catalog declaration"),
     (re.compile(r"\bKernelCell::new\("), "declare cells only in a catalog"),
 )

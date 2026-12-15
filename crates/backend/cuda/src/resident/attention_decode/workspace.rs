@@ -2,7 +2,7 @@
 
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::CudaDevice;
-use crate::kernel_source::runtime::{Allocation, bf16, flashinfer_qsa_image};
+use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::attention_lowering::Prepared;
 use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
@@ -20,8 +20,8 @@ use crate::tuning::attention::vector_combined::select as vector_combined_select;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::catalog::SPARSE_ATTENTION_FLASHINFER_QSA;
 use infer_cuda_kernels::contract::{
-    Arch, Attention, DecodeBuffers, DecodePlan, Partials as ContractPartials, QSA_MAX_SPLITS,
-    Recording, SparseQsaScratch, SplitDecodePlan, VerifyDecodeBuffers,
+    Attention, DecodeBuffers, DecodePlan, Partials as ContractPartials, QSA_MAX_SPLITS, Recording,
+    SparseQsaScratch, SplitDecodePlan, VerifyDecodeBuffers,
 };
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::BTreeMap;
@@ -142,9 +142,7 @@ impl SparseScratch {
             .checked_mul(spec.top_blocks)
             .ok_or_else(|| infer_core::Error::invalid("sparse attention scratch overflow"))?;
         let qsa_enabled = spec.qsa_query_heads > 0
-            && flashinfer_qsa_image().is_some()
-            && Arch::from_sm_name(&device.profile()?.architecture)
-                .is_some_and(|arch| arch.runs(&SPARSE_ATTENTION_FLASHINFER_QSA));
+            && SPARSE_ATTENTION_FLASHINFER_QSA.runs_on(&device.cell_target());
         let qsa = if qsa_enabled {
             Some(SparseQsaAlloc::new(
                 device,

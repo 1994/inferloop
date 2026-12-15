@@ -121,7 +121,7 @@ pub struct TensorRates {
 ///
 /// Multi-architecture fatbin targets, Hopper+ PDL/clusters, canonical FP8 SIMT attention and
 /// native low-precision tensor cores. Implementations with a choice between them are cells in
-/// [`super::catalog`]; ask [`Arch::runs`] about those.
+/// [`super::catalog`]; ask [`Arch::admits`] about those.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -501,7 +501,7 @@ impl Arch {
         };
         let flashinfer_prefill = KernelTierCapability {
             tier: "flashinfer_prefill".to_owned(),
-            status: if self.runs(&ATTENTION_PREFILL_FLASHINFER_BF16) {
+            status: if self.admits(&ATTENTION_PREFILL_FLASHINFER_BF16) {
                 KernelTierStatus::Active
             } else {
                 KernelTierStatus::Fallback
@@ -524,7 +524,7 @@ impl Arch {
                 flashinfer_prefill,
                 tier(
                     "flashinfer_qsa",
-                    self.runs(&SPARSE_ATTENTION_FLASHINFER_QSA),
+                    self.admits(&SPARSE_ATTENTION_FLASHINFER_QSA),
                 ),
                 tier("simt_attention", kernels.simt_attention),
                 tier("native_fp8", kernels.native_fp8),
@@ -534,10 +534,11 @@ impl Arch {
         }
     }
 
-    /// Whether `cell` runs on this architecture with a new enough driver, every vendor library
-    /// and every artifact.
+    /// Whether this architecture admits `cell`, assuming a new enough driver, every vendor
+    /// library and every artifact. It answers capability questions; whether a cell runs in
+    /// this process is `cell.runs_on(&device.cell_target())`, which checks all of them.
     #[must_use]
-    pub fn runs(self, cell: &KernelCell) -> bool {
+    pub fn admits(self, cell: &KernelCell) -> bool {
         cell.runs_on(&CellTarget::cuda_architecture(self.capability()))
     }
 

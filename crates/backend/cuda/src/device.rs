@@ -27,11 +27,12 @@ use infer_ir::kernel_catalog::{
     ArtifactSet, CellTarget, CudaTarget, KernelSelectionStatus, TargetDevice,
 };
 use infer_ir::{
-    HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry,
+    HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry, VendorLib,
     VendorLibAvailability, format_cuda_driver,
 };
 use serde::Serialize;
 use std::any::Any;
+use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::sync::{Arc, OnceLock};
 
@@ -199,6 +200,32 @@ pub fn vendor_library_probes() -> Vec<LibraryProbeStatus> {
     ]
 }
 
+/// Which vendor libraries load in this process.
+#[must_use]
+pub fn vendor_availability() -> VendorLibAvailability {
+    let probes = vendor_library_probes();
+    let loads = |lib: VendorLib| {
+        probes
+            .iter()
+            .any(|probe| probe.name == lib.name() && probe.available)
+    };
+    VendorLibAvailability {
+        cublas: loads(VendorLib::Cublas),
+        cublas_lt: loads(VendorLib::CublasLt),
+    }
+}
+
+/// Named kernel artifacts this build carries.
+fn built_artifacts() -> BTreeSet<&'static str> {
+    [
+        (FLASHINFER_PREFILL_ARTIFACT, flashinfer_prefill_image()),
+        (FLASHINFER_QSA_ARTIFACT, flashinfer_qsa_image()),
+    ]
+    .into_iter()
+    .filter_map(|(name, image)| image.map(|_| name))
+    .collect()
+}
+
 /// Evaluate the full GPU architecture x CUDA driver kernel compatibility matrix.
 #[must_use]
 pub fn cuda_compatibility_matrix(cublas: bool, cublas_lt: bool) -> Vec<HardwareCompatibilityRow> {
@@ -327,31 +354,26 @@ impl CudaDevice {
             .resolve_compatibility(driver, VendorLibAvailability { cublas, cublas_lt })
     }
 
-    /// Baseline resolution of every kernel-catalog point on this GPU, active driver, vendor
-    /// libraries and the artifacts this build carries.
-    /// # Errors
-    /// Fails only if the catalog declarations are malformed.
-    pub fn kernel_selections(
-        &self,
-        cublas: bool,
-        cublas_lt: bool,
-    ) -> Result<Vec<KernelSelectionStatus>> {
-        let artifacts = [
-            (FLASHINFER_PREFILL_ARTIFACT, flashinfer_prefill_image()),
-            (FLASHINFER_QSA_ARTIFACT, flashinfer_qsa_image()),
-        ]
-        .into_iter()
-        .filter_map(|(name, image)| image.map(|_| name))
-        .collect();
-        let target = CellTarget {
+    /// What this process can run: this GPU, the running driver (absent when it cannot be
+    /// read), the vendor libraries that load, and the kernel artifacts this build carries.
+    /// Runtime admission of a cell asks `cell.runs_on(&device.cell_target())`.
+    #[must_use]
+    pub fn cell_target(&self) -> CellTarget {
+        CellTarget {
             device: TargetDevice::Cuda(CudaTarget {
                 capability: self.target.capability(),
-                driver_api: Some(driver_version().unwrap_or(0)),
-                libraries: VendorLibAvailability { cublas, cublas_lt },
+                driver_api: driver_version().ok(),
+                libraries: vendor_availability(),
             }),
-            artifacts: ArtifactSet::Present(artifacts),
-        };
-        Ok(catalog()?.selections(&target))
+            artifacts: ArtifactSet::Present(built_artifacts()),
+        }
+    }
+
+    /// Baseline resolution of every kernel-catalog point on this process's [`Self::cell_target`].
+    /// # Errors
+    /// Fails only if the catalog declarations are malformed.
+    pub fn kernel_selections(&self) -> Result<Vec<KernelSelectionStatus>> {
+        Ok(catalog()?.selections(&self.cell_target()))
     }
 
     /// # Errors

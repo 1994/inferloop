@@ -1,8 +1,8 @@
 use infer_core::Result;
 use infer_ir::kernel_catalog::{
     ArtifactSet, AttentionGeometry, CellFamily, CellGeometry, CellId, CellRequirements,
-    CellScenario, CellTarget, CudaCellRequirements, CudaTarget, CudaTargets, DimSet, Framework,
-    KernelCatalog, KernelCell, NumericProfile, Phase, Phases, Rejection, TargetDevice,
+    CellScenario, CellTarget, CudaCellRequirements, CudaTarget, CudaTargets, DimSet, KernelCatalog,
+    KernelCell, KernelFramework, NumericProfile, Phase, Phases, Rejection, TargetDevice,
 };
 use infer_ir::{
     ComputeCapability, KernelCompatibilityEntry, KernelTierStatus, KvCacheEncoding, VendorLib,
@@ -29,7 +29,7 @@ const PORTABLE_REQUIREMENTS: CellRequirements =
 const SPECIALIZED_PREFILL: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.specialized"),
     ATTENTION,
-    Framework::FlashInfer,
+    KernelFramework::FlashInfer,
     "specialized prefill",
     CellRequirements::Cuda(CudaCellRequirements::specialized(HOPPER, DRIVER)),
 )
@@ -46,7 +46,7 @@ const SPECIALIZED_PREFILL: KernelCell = KernelCell::new(
 const PORTABLE: KernelCell = KernelCell::new(
     CellId::new("attention.portable"),
     ATTENTION,
-    Framework::Aot,
+    KernelFramework::Aot,
     "portable split-kv",
     PORTABLE_REQUIREMENTS,
 )
@@ -57,7 +57,7 @@ const PORTABLE: KernelCell = KernelCell::new(
 const HALF: KernelCell = KernelCell::new(
     CellId::new("attention.half"),
     ATTENTION,
-    Framework::Aot,
+    KernelFramework::Aot,
     "portable fp16",
     PORTABLE_REQUIREMENTS,
 )
@@ -159,7 +159,7 @@ fn missing_artifacts_and_libraries_are_rejected_before_loading() -> Result<()> {
     let cublas = KernelCell::new(
         CellId::new("attention.vendor"),
         ATTENTION,
-        Framework::CublasLt,
+        KernelFramework::CublasLt,
         "vendor attention",
         CellRequirements::Cuda(
             CudaCellRequirements::portable(AMPERE, DRIVER).calls(VendorLib::CublasLt),
@@ -232,7 +232,7 @@ fn malformed_or_duplicate_declarations_are_rejected() {
         KernelCell::new(
             CellId::new(id),
             ATTENTION,
-            Framework::Aot,
+            KernelFramework::Aot,
             "portable",
             PORTABLE_REQUIREMENTS,
         )
@@ -253,6 +253,12 @@ fn malformed_or_duplicate_declarations_are_rejected() {
             head_dims: DimSet::OneOf(&[]),
             ..CellGeometry::ANY
         });
+    static ZERO_BOUND: KernelCell = portable("attention.zero_bound")
+        .serves(Phases::ALL, BF16)
+        .accepts(CellGeometry {
+            head_dims: DimSet::UpTo(0),
+            ..CellGeometry::ANY
+        });
     static EMPTY_ARTIFACT: KernelCell = portable("attention.empty_artifact")
         .serves(Phases::ALL, BF16)
         .loads("");
@@ -263,6 +269,7 @@ fn malformed_or_duplicate_declarations_are_rejected() {
         &NO_PROFILE,
         &ZERO_LANES,
         &EMPTY_DIMS,
+        &ZERO_BOUND,
         &EMPTY_ARTIFACT,
     ] {
         assert!(KernelCatalog::new([cell]).is_err(), "{:?}", cell.id());

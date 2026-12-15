@@ -44,7 +44,7 @@ impl Variant {
     #[must_use]
     pub fn candidates(architecture: &str) -> &'static [Self] {
         if Arch::from_sm_name(architecture)
-            .is_some_and(|arch| arch.runs(&ATTENTION_PREFILL_FLASHINFER_BF16))
+            .is_some_and(|arch| arch.admits(&ATTENTION_PREFILL_FLASHINFER_BF16))
         {
             &[Self::FlashInfer]
         } else {

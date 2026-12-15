@@ -315,7 +315,7 @@ fn inspect_environment(selection: &backend::Selection) -> Result<EnvironmentSect
                         / BYTES_PER_GB,
                 });
                 let compatibility = cuda.compatibility_entries(cublas_ok, cublas_lt_ok);
-                let kernel_selections = cuda.kernel_selections(cublas_ok, cublas_lt_ok)?;
+                let kernel_selections = cuda.kernel_selections()?;
                 (
                     device,
                     Some(cuda.kernel_matrix()),
