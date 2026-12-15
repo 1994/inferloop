@@ -5,6 +5,8 @@ import tomllib
 from pathlib import Path
 from urllib.parse import unquote
 
+from policy import strip_rust_non_code
+
 ROOT = Path(__file__).resolve().parents[2]
 GROUPS = {"foundation", "backend", "model", "engine", "diagnostics", "service", "testing"}
 # Dev-only crates: backend/storage conformance suites and CPU reference backends.
@@ -57,6 +59,92 @@ CUDA_HOST_TOKENS = {
     "cutile": 5,
     # Host reach into the cuTile implementation rather than the shared runtime facade.
     "cuda_kernels::tile": 0,
+}
+# Model knowledge belongs to providers and recipes. Mentions of a model or family name in backend
+# and engine production code may only fall (tracked in #501 item 4); each count reaches 0 when that
+# crate's model-specific branches become provider declarations, and the engine has none left.
+# Every backend and engine crate is listed, so moving code between them cannot hide a mention.
+MODEL_NAME_PATTERN = re.compile(
+    r"qwen|inkling|gemma|hyper[-_]?connection|dspine|dflash", re.IGNORECASE
+)
+MODEL_NAME_LAYERS = ("crates/backend", "crates/engine")
+MODEL_NAME_COUNTS = {
+    "crates/backend/cuda/src": 266,
+    "crates/backend/cuda-cutile/src": 111,
+    "crates/backend/cuda-kernels/src": 148,
+    "crates/backend/metal/src": 10,
+    "crates/backend/kernel-api/src": 5,
+    "crates/backend/api/src": 0,
+    "crates/engine/runtime/src": 0,
+    "crates/engine/scheduler/src": 0,
+    "crates/engine/state/src": 0,
+    "crates/engine/workloads/src": 0,
+}
+# The DFlash2 implementation stays behind the draft entry point. Shrink-only: each file leaves as
+# #501 item 2 moves draft topology to the model layer and item 3 de-models the budget.
+DFLASH2_HOME = "resident/dflash2/"
+# A path into the module, also through a braced or aliased import of it.
+DFLASH2_REACH = re.compile(r"\bdflash2::|\b(?:resident|super)::(?:\{[^}]*\b)?dflash2\b")
+DFLASH2_ENTRY = {"executor/drafter.rs"}
+DFLASH2_IMPORTERS = {
+    "executor/execution.rs",
+    "executor/mod.rs",
+    "executor/prefix.rs",
+    "executor/state.rs",
+    "loading/budget.rs",
+    "loading/mod.rs",
+}
+# A new fusion is declared once in the shared IR (`FusedRun`) or the compiler (`FusionRule`) and the
+# backend only records it; hand-written structural matching in CUDA capture does not grow. Each
+# dispatcher tries only the listed hand-written matchers (recorders that ask `FusedRun::at` for a
+# declared pattern are free), and entries leave as #501 item 1 migrates them.
+FUSION_DISPATCHERS = {
+    "resident/capture.rs:record_run": {
+        "record_hc_up_gate",
+        "record_dense_group",
+        "record_normed_mix",
+        "record_normed_group",
+        "record_moe_fused_run",
+        "record_hc_fused_run",
+        "record_flat",
+        # Fuses two or more consecutive independent HeadClip or ShortConv nodes into one launch.
+        "record_attention_inputs",
+    },
+    "resident/slot_verify.rs:record_verify_fused_run": {
+        "record_hc_up_gate",
+        "record_dense_group",
+        "record_moe_fused_run",
+        "record_hc_fused_run",
+    },
+}
+# A dispatcher call that tries a matcher.
+FUSION_CALL = re.compile(r"\b((?:try_)?record_\w+|match_\w+)\s*\(")
+# Hand-written graph matchers anywhere in the resident capture: a matcher-named function that reads
+# the graph or a node slice without asking `FusedRun::at` for a declared pattern. Shrink-only, by
+# file and name; the program driver and the dispatchers are not matchers.
+FUSION_MATCHER_NAME = re.compile(r"(?:try_)?record_\w+|match_\w+")
+FUSION_MATCHER_INPUT = re.compile(
+    r"\w+:\s*&(?:'\w+\s+)?(?:DataflowGraph|\[TensorNode\])|\(\s*usize,\s*&\[TensorNode\]\)"
+)
+FUSION_DRIVERS = {"resident/capture.rs:record_program", *FUSION_DISPATCHERS}
+FUSION_MATCHER_FUNCTIONS = {
+    "resident/capture_block_residual.rs:record_attention_inputs",
+    "resident/capture_block_residual.rs:record_normed_mix",
+    "resident/capture_hyper_connection.rs:record_hc_fused_run",
+    "resident/capture_hyper_connection.rs:record_hc_up_gate",
+    "resident/capture_hyper_connection.rs:try_record_hc_gated_add_scatter",
+    "resident/capture_hyper_connection.rs:try_record_hc_scale_split_silu",
+    "resident/dense_group.rs:record_dense_group",
+    "resident/dense_group.rs:record_normed_group",
+    "resident/moe.rs:record_moe_fused_run",
+    "resident/moe.rs:try_record_expert_down_combine",
+    "resident/moe.rs:try_record_expert_swiglu",
+    "resident/moe.rs:try_record_route_swiglu_down",
+    "resident/norm_rope.rs:match_graph",
+    "resident/norm_rope.rs:match_pair",
+    "resident/norm_rope.rs:match_run",
+    "resident/prefill_projection.rs:record_multi_linear",
+    "resident/prefill_projection/norm.rs:match_norm_consumer",
 }
 # Artifact catalogs name the architectures they ship; everything else asks `Arch` what it can do.
 ARCHITECTURE_CATALOGS = ("resident/attention_mma/",)
@@ -511,6 +599,149 @@ def check_cuda_host_ratchet(root=ROOT, baseline=None):
     print(f"CUDA host: cuTile use holds at {counts}")
 
 
+def check_model_name_ratchet(root=ROOT, baseline=None):
+    """Backend and engine code may only lose mentions of a model or family name."""
+    baseline = MODEL_NAME_COUNTS if baseline is None else baseline
+    present = {
+        path.relative_to(root).as_posix()
+        for layer in MODEL_NAME_LAYERS
+        for path in (root / layer).glob("*/src")
+    }
+    require(
+        present == set(baseline),
+        f"MODEL_NAME_COUNTS must list exactly the backend and engine crates: missing "
+        f"{sorted(present - set(baseline))}, gone {sorted(set(baseline) - present)}",
+    )
+    counts = {}
+    for crate, allowed in baseline.items():
+        count = sum(
+            len(MODEL_NAME_PATTERN.findall(path.read_text()))
+            for path in production_sources(root / crate)
+        )
+        counts[crate] = count
+        require(
+            count <= allowed,
+            f"{crate}: {count} model or family names exceed the baseline {allowed}; declare the "
+            "behavior in the provider (topology, StateRecipe, draft_graph) and keep the backend "
+            "generic",
+        )
+        require(
+            count == allowed,
+            f"{crate}: model names fell to {count}; lower MODEL_NAME_COUNTS to hold the gain",
+        )
+    print(f"Model names: backends and engine hold at {sum(counts.values())}")
+
+
+def check_dflash2_containment(root=ROOT, importers=None):
+    """Only the draft entry point and the shrink-only list reach into the DFlash2 implementation."""
+    importers = DFLASH2_IMPORTERS if importers is None else importers
+    host = root / CUDA_HOST
+    found = set()
+    for path in production_sources(host):
+        relative = path.relative_to(host).as_posix()
+        if relative.startswith(DFLASH2_HOME) or relative in DFLASH2_ENTRY:
+            continue
+        if DFLASH2_REACH.search(strip_rust_non_code(path.read_text())):
+            found.add(relative)
+    new, stale = sorted(found - importers), sorted(importers - found)
+    require(
+        not new,
+        f"{CUDA_HOST}: {new} reach into resident::dflash2; route draft work through the draft "
+        "entry point or the program's declared state",
+    )
+    require(not stale, f"{CUDA_HOST}: {stale} no longer reach dflash2; drop them from the list")
+    print("DFlash2: the implementation stays behind the draft entry point")
+
+
+def signature_end(text, start):
+    """Index of the `{` opening the body of the `fn` at `start`, or None for a declaration.
+
+    A `;` ends a bodyless declaration only outside brackets, so array types such as `[T; N]` in a
+    signature do not hide the function.
+    """
+    depth, index = 0, start
+    while index < len(text):
+        char = text[index]
+        if char in "([<":
+            depth += 1
+        elif char in ")]" or (char == ">" and text[index - 1] != "-"):
+            depth -= 1
+        elif char == ";" and depth <= 0:
+            return None
+        elif char == "{" and depth <= 0:
+            return index
+        index += 1
+    return None
+
+
+def function_definitions(text):
+    """Every `fn` in `text` (comments and literals already stripped) with signature and body."""
+    definitions = []
+    for match in re.finditer(r"\bfn (\w+)\b", text):
+        open_brace = signature_end(text, match.end())
+        if open_brace is None:
+            continue
+        depth, index = 0, open_brace
+        while index < len(text):
+            depth += {"{": 1, "}": -1}.get(text[index], 0)
+            if depth == 0:
+                break
+            index += 1
+        definitions.append(
+            (match.group(1), text[match.start() : open_brace], text[open_brace:index])
+        )
+    return definitions
+
+
+def resident_functions(host):
+    """Map `file:name` to (signature, body) for every resident function, in path order."""
+    functions = {}
+    for path in sorted(production_sources(host / "resident")):
+        relative = path.relative_to(host).as_posix()
+        for name, signature, body in function_definitions(strip_rust_non_code(path.read_text())):
+            functions.setdefault(f"{relative}:{name}", (signature, body))
+    return functions
+
+
+def check_fusion_matchers(root=ROOT, dispatchers=None, functions=None):
+    """New fusions are declared patterns; CUDA capture gains no hand-written matcher."""
+    dispatchers = FUSION_DISPATCHERS if dispatchers is None else dispatchers
+    functions = FUSION_MATCHER_FUNCTIONS if functions is None else functions
+    host = root / CUDA_HOST
+    defined = resident_functions(host)
+    by_name = {}
+    for key, (_, body) in defined.items():
+        by_name.setdefault(key.rsplit(":", 1)[1], []).append(body)
+    declared = {
+        name for name, bodies in by_name.items() if all("FusedRun::at" in b for b in bodies)
+    }
+    checks = []
+    for dispatcher, allowed in dispatchers.items():
+        require(dispatcher in defined, f"{CUDA_HOST}: fusion dispatcher {dispatcher} is gone")
+        tried = set(FUSION_CALL.findall(defined[dispatcher][1])) - declared
+        checks.append((f"{dispatcher} matchers", tried, set(allowed)))
+    handwritten = {
+        key
+        for key, (signature, body) in defined.items()
+        if key not in FUSION_DRIVERS
+        and FUSION_MATCHER_NAME.fullmatch(key.rsplit(":", 1)[1])
+        and FUSION_MATCHER_INPUT.search(signature)
+        and "FusedRun::at" not in body
+    }
+    checks.append(("hand-written graph matchers", handwritten, set(functions)))
+    for kind, found, allowed in checks:
+        require(
+            not found - allowed,
+            f"{CUDA_HOST}: new {kind} {sorted(found - allowed)}; declare the fusion as a "
+            "FusedRun pattern or compiler FusionRule and record it from there",
+        )
+        require(
+            not allowed - found,
+            f"{CUDA_HOST}: {sorted(allowed - found)} left the {kind}; drop them from the list",
+        )
+    print("Fusion: CUDA capture adds no hand-written matcher")
+
+
 def check_host_architecture_names(root=ROOT):
     host = root / CUDA_HOST
     for path in sorted(production_sources(host)):
@@ -612,6 +843,9 @@ if __name__ == "__main__":
     check_crates()
     check_dependency_closure()
     check_kernel_boundary()
+    check_model_name_ratchet()
+    check_dflash2_containment()
+    check_fusion_matchers()
     check_links()
     check_sources()
     check_cuda_host_ratchet()

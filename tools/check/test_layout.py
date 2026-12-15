@@ -9,9 +9,12 @@ from layout import (
     CUDA_HOST,
     check_cuda_host_ratchet,
     check_dependency_closure,
+    check_dflash2_containment,
     check_frontdoor_model_blindness,
+    check_fusion_matchers,
     check_host_architecture_names,
     check_kernel_catalog_declarations,
+    check_model_name_ratchet,
     check_ownership,
     check_single_public_paths,
     check_workload_blindness,
@@ -252,6 +255,137 @@ class ClosureTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(SystemExit, "infer-format -> infer-state"):
             check_dependency_closure(root, {"infer-ir -> infer-state"})
+
+
+DISPATCH = "resident/capture.rs:record_run"
+
+
+class BackflowRatchetTests(unittest.TestCase):
+    def tree(self, files):
+        """A temporary repository root holding `files` (relative path to text)."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        for relative, text in files.items():
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return root
+
+    def test_model_names_may_only_fall_and_the_fall_is_recorded(self):
+        files = {
+            "crates/backend/x/src/lib.rs": "// qwen\nfn gemma_path() {}\nstruct HyperConnection;\n",
+            "crates/backend/x/src/tests/mod.rs": "// dflash dspine\n",
+        }
+        root = self.tree(files)
+        check_model_name_ratchet(root, {"crates/backend/x/src": 3})
+        for baseline, message in ((2, "exceed the baseline"), (4, "fell to 3")):
+            with self.subTest(baseline=baseline), self.assertRaisesRegex(SystemExit, message):
+                check_model_name_ratchet(root, {"crates/backend/x/src": baseline})
+
+    def test_every_backend_and_engine_crate_is_counted(self):
+        root = self.tree(
+            {
+                "crates/backend/x/src/lib.rs": "fn x() {}\n",
+                "crates/engine/y/src/lib.rs": "// qwen\n",
+            }
+        )
+        with self.assertRaisesRegex(SystemExit, "missing .*crates/engine/y/src"):
+            check_model_name_ratchet(root, {"crates/backend/x/src": 0})
+        with self.assertRaisesRegex(SystemExit, "gone .*crates/backend/z/src"):
+            check_model_name_ratchet(
+                root,
+                {"crates/backend/x/src": 0, "crates/engine/y/src": 1, "crates/backend/z/src": 0},
+            )
+
+    def test_a_new_dflash2_importer_is_rejected_but_the_draft_entry_may_import(self):
+        reach = "use crate::resident::dflash2::Engine;\n"
+        check_dflash2_containment(
+            self.tree({f"{CUDA_HOST}/executor/drafter.rs": reach}), importers=set()
+        )
+        for relative, text in (
+            ("executor/new.rs", reach),
+            ("executor/alias.rs", "use crate::resident::{arena, dflash2 as df};\n"),
+            ("resident/dflash2_bridge.rs", reach),
+        ):
+            root = self.tree({f"{CUDA_HOST}/{relative}": text})
+            with self.subTest(relative), self.assertRaisesRegex(SystemExit, "reach into"):
+                check_dflash2_containment(root, importers=set())
+        inside = self.tree({f"{CUDA_HOST}/resident/dflash2/mod.rs": reach})
+        check_dflash2_containment(inside, importers=set())
+        comment = self.tree({f"{CUDA_HOST}/executor/doc.rs": "/// See dflash2::Engine.\n"})
+        check_dflash2_containment(comment, importers=set())
+        with self.assertRaisesRegex(SystemExit, "no longer reach"):
+            check_dflash2_containment(comment, importers={"executor/doc.rs"})
+
+    def test_a_dispatcher_may_not_try_a_new_matcher(self):
+        capture = (
+            "fn record_run(&self, graph: &DataflowGraph, index: usize, stateful: bool)\n"
+            "    -> Result<usize> {\n"
+            "    // record_mentioned(graph) in a comment is not a call\n"
+            "    let a = self.record_known(graph, index)?;\n"
+            "    if a > 0 { return Ok(a); }\n"
+            "    self.try_record_new(graph, index)\n"
+            "}\n"
+        )
+        root = self.tree({f"{CUDA_HOST}/resident/capture.rs": capture})
+        check_fusion_matchers(root, {DISPATCH: {"record_known", "try_record_new"}}, set())
+        with self.assertRaisesRegex(SystemExit, "new .*matchers .*try_record_new"):
+            check_fusion_matchers(root, {DISPATCH: {"record_known"}}, set())
+        with self.assertRaisesRegex(SystemExit, "left the"):
+            check_fusion_matchers(
+                root, {DISPATCH: {"record_known", "try_record_new", "record_gone"}}, set()
+            )
+        with self.assertRaisesRegex(SystemExit, "dispatcher .* is gone"):
+            check_fusion_matchers(root, {"resident/capture.rs:record_other": set()}, set())
+
+    def test_a_new_graph_matcher_anywhere_in_resident_is_rejected(self):
+        matcher = (
+            "impl Capture {\n    fn match_fresh<'a>(\n        &self,\n"
+            "        nodes: &'a [TensorNode],\n        rows: [usize; 2],\n"
+            "    ) -> Option<usize> { None }\n}\n"
+        )
+        root = self.tree(
+            {
+                f"{CUDA_HOST}/resident/capture.rs": "fn record_run() {}\n",
+                f"{CUDA_HOST}/resident/fresh.rs": matcher,
+                f"{CUDA_HOST}/resident/tests/mod.rs": matcher.replace("fresh", "test_only"),
+            }
+        )
+        found = {"resident/fresh.rs:match_fresh"}
+        check_fusion_matchers(root, {DISPATCH: set()}, found)
+        with self.assertRaisesRegex(SystemExit, "new hand-written .*match_fresh"):
+            check_fusion_matchers(root, {DISPATCH: set()}, set())
+        with self.assertRaisesRegex(SystemExit, "left the hand-written"):
+            check_fusion_matchers(root, {DISPATCH: set()}, found | {"resident/x.rs:match_gone"})
+
+    def test_a_recorder_of_a_declared_fused_run_pattern_is_allowed(self):
+        capture = (
+            "fn record_run(&self, graph: &DataflowGraph, index: usize, stateful: bool)\n"
+            "    -> Result<usize> {\n"
+            "    self.record_declared(graph, index)\n"
+            "}\n"
+            "fn record_declared(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {\n"
+            "    let Some(run) = FusedRun::at(graph, index) else { return Ok(0) };\n"
+            "    Ok(run.len())\n"
+            "}\n"
+        )
+        root = self.tree({f"{CUDA_HOST}/resident/capture.rs": capture})
+        check_fusion_matchers(root, {DISPATCH: set()}, set())
+
+    def test_mentioning_fused_run_in_a_comment_does_not_exempt_a_matcher(self):
+        capture = (
+            "fn record_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {\n"
+            "    self.record_sneaky(graph, index)\n"
+            "}\n"
+            "fn record_sneaky(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {\n"
+            "    // TODO: FusedRun::at\n"
+            "    Ok(0)\n"
+            "}\n"
+        )
+        root = self.tree({f"{CUDA_HOST}/resident/capture.rs": capture})
+        with self.assertRaisesRegex(SystemExit, "record_sneaky"):
+            check_fusion_matchers(root, {DISPATCH: set()}, set())
 
 
 if __name__ == "__main__":
