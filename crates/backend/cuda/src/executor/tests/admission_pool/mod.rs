@@ -11,8 +11,10 @@ use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_core::{ModelId, RequestId};
 use infer_ir::OutputReadout;
 use infer_ir::{ExecutionInput, ExecutionTask, TokenBuffer};
-use infer_model_providers::default_registry;
+use infer_model_providers::{attach_draft, default_registry};
+use infer_models::QuantizedPackage;
 use std::env::var;
+use std::path::Path;
 
 fn fixture() -> Result<CudaExecutor> {
     CudaDevice::enable_kernel_cache()?;
@@ -417,23 +419,26 @@ fn draft_rows(backend: &CudaExecutor, slot: usize, rows: usize) -> Result<Vec<Ve
     Ok(bits)
 }
 
+/// The `INFER_TEST_MODEL` package with the `INFER_TEST_DRAFT` block draft attached.
+fn target_with_draft() -> Result<QuantizedPackage> {
+    let registry = default_registry();
+    let target = var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?;
+    let draft = var("INFER_TEST_DRAFT").map_err(|error| Error::invalid(error.to_string()))?;
+    let mut package = QuantizedPackage::open_with(registry, target, ModelId::ONE)?;
+    attach_draft(registry, &mut package, Path::new(&draft))?;
+    Ok(package)
+}
+
 /// A single cold request must retain a usable draft timeline after its first decode.
 #[test]
 #[ignore = "cuda-model: requires CUDA and explicit target/draft checkpoints"]
 fn cold_dflash2_keeps_its_draft_timeline() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
-    let loaded = LoadedModel::open(
-        default_registry(),
+    let loaded = LoadedModel::open_package(
         CudaDevice::new(0)?,
-        var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
-        ModelId::ONE,
+        target_with_draft()?,
         LoadOptions {
             prefill_width: 256,
-            draft_model: Some(
-                var("INFER_TEST_DRAFT")
-                    .map_err(|error| Error::invalid(error.to_string()))?
-                    .into(),
-            ),
             autotune: false,
             media: infer_model_input::MediaLimits::NONE,
             ..LoadOptions::default()
@@ -498,17 +503,10 @@ mod recurrent_profile;
 #[ignore = "cuda-model: requires CUDA and explicit target/draft checkpoints"]
 fn a_pooled_draft_reports_bounds_its_selected_width_satisfies() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
-    let loaded = LoadedModel::open(
-        default_registry(),
+    let loaded = LoadedModel::open_package(
         CudaDevice::new(0)?,
-        var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
-        ModelId::ONE,
+        target_with_draft()?,
         LoadOptions {
-            draft_model: Some(
-                var("INFER_TEST_DRAFT")
-                    .map_err(|error| Error::invalid(error.to_string()))?
-                    .into(),
-            ),
             autotune: false,
             media: infer_model_input::MediaLimits::NONE,
             ..LoadOptions::default()
