@@ -56,7 +56,9 @@ editing its directory. Preserve unrelated work in the checkout.
   KV, and prefix lifetimes; runtime coordinates admission, dispatch, completion, and
   cancellation; backends own physical buffers, kernel selection, and device execution.
 - Extend shared IR/SPI and kernel contracts at their owning layer. Keep model names,
-  GPU marketing names, and algorithm-specific branches out of common scheduling code.
+  GPU marketing names, and algorithm-specific branches out of common scheduling code and
+  out of backend execution and budget code. A fast path for a graph shape is a compiler
+  `FusionRule` plus a registered kernel, not a matcher in backend capture.
   Select kernels by declared capabilities, shapes, layouts, and numeric requirements.
 - Reuse existing contracts and tools. Add a trait, crate, feature, or dependency only
   for a concrete need; do not create parallel implementations of existing ownership or policy.
