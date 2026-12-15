@@ -1,7 +1,7 @@
 use super::drafter::{Drafter, Verified};
 use super::prefix_state::{DraftSnapshot, ProgramSnapshot};
 use super::profiling;
-use super::profiling::{CaptureOutcome, ExecutionPhase};
+use super::profiling::{CaptureDisposition, CaptureOutcome, ExecutionPhase};
 pub(super) use super::{
     CachedMedia, CudaExecutor, ModelOutput, Sequence, SlotLease, Speculation, is_compact_readout,
     prefix,
@@ -547,7 +547,7 @@ impl CudaExecutor {
                     self.profile_output(),
                     &CaptureOutcome {
                         attempt,
-                        outcome: "accepted",
+                        outcome: CaptureDisposition::Accepted,
                         quoted: quoted_bytes,
                         allocated: Some(allocated_bytes),
                         envelope,
@@ -618,7 +618,7 @@ impl CudaExecutor {
                 self.profile_output(),
                 &CaptureOutcome {
                     attempt,
-                    outcome: "rejected",
+                    outcome: CaptureDisposition::Rejected,
                     quoted: quoted_bytes,
                     allocated: allocated.ok(),
                     envelope,
@@ -637,7 +637,7 @@ impl CudaExecutor {
                 self.profile_output(),
                 &CaptureOutcome {
                     attempt,
-                    outcome: "rejected",
+                    outcome: CaptureDisposition::Rejected,
                     quoted: quoted_bytes,
                     allocated: None,
                     envelope,
@@ -659,7 +659,7 @@ impl CudaExecutor {
             self.profile_output(),
             &CaptureOutcome {
                 attempt,
-                outcome: "rejected",
+                outcome: CaptureDisposition::Rejected,
                 quoted: quoted_bytes,
                 allocated: Some(allocated_bytes),
                 envelope,

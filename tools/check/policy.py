@@ -748,16 +748,24 @@ def check_production_unwraps(root=ROOT):
 # variable read deep in a crate cannot differ between two engines in one process and leaks
 # between tests. The CLI binary maps developer variables into explicit configuration; toolchain
 # discovery reads the variables the toolchains themselves define.
-ENV_READ = re.compile(r"(?<![\w.])(?:env::)?var(?:_os)?\(")
+ENV_READ = re.compile(
+    # A path through `env::`, including a braced import of the readers.
+    r"\benv::(?:var|var_os|vars|vars_os)\b"
+    r"|\benv::\{[^}]*\b(?:var|var_os|vars|vars_os)\b"
+    # A bare call, also with a turbofish, that is not a method, a path segment or a definition.
+    r"|(?<![\w.:])(?<!fn )(?:var|var_os|vars|vars_os)\s*(?:::<[^>]*>)?\s*\("
+    # A reader passed as a function item, as in `filter_map(var_os)`.
+    r"|(?<![\w.:])var_os\b(?!\s*[(:])"
+)
 ENV_READ_ALLOWED_ROOTS = ("crates/service/cli/",)
 ENV_READ_TOOLCHAIN = {
     "crates/backend/cuda/src/device/toolkit_paths.rs",
     "crates/backend/cuda-cutile/src/tile/toolchain.rs",
-    "crates/backend/cuda-cutile/src/tile/identities.rs",
 }
 # Shrink-only: each entry leaves in the change that removes its reads (tracked in #498).
 ENV_READ_EXCEPTIONS = {
     "crates/backend/cuda/src/tuning/store.rs": "tuning-table path (#498 item 1)",
+    "crates/backend/cuda-cutile/src/tile/identities.rs": "kernel-identity cache dir (#498 1)",
     "crates/backend/cuda/src/tuning/attention/capture.rs": "CUTILE_* tuning identity (#498 item 2)",
     "crates/backend/cuda/src/tuning/attention/mma_f32/capture.rs": "CUTILE_* identity (#498 2)",
     "crates/backend/cuda/src/tuning/fp8_gemm.rs": "CUTILE_* tuning identity (#498 item 2)",
@@ -775,8 +783,9 @@ def env_read_files(root=ROOT):
             continue
         if path.name == "build.rs" or relative.startswith(ENV_READ_ALLOWED_ROOTS):
             continue
-        lines = magic_masked_lines(path.read_text().splitlines())
-        if any(ENV_READ.search(line.split("//", 1)[0]) for line in lines):
+        # Blank comments and string literals first, then the test-only items.
+        lines = magic_masked_lines(strip_rust_non_code(path.read_text()).splitlines())
+        if any(ENV_READ.search(line) for line in lines):
             found.add(relative)
     return found
 
@@ -784,9 +793,12 @@ def env_read_files(root=ROOT):
 def check_env_reads(root=ROOT, exceptions=None):
     """Libraries take configuration from their caller; the exception list only shrinks."""
     exceptions = ENV_READ_EXCEPTIONS if exceptions is None else exceptions
-    found = env_read_files(root) - ENV_READ_TOOLCHAIN
+    reading = env_read_files(root)
+    found = reading - ENV_READ_TOOLCHAIN
     new = sorted(found - set(exceptions))
     stale = sorted(set(exceptions) - found)
+    if root == ROOT:
+        stale += sorted(ENV_READ_TOOLCHAIN - reading)
     require(
         not new,
         "production code reads the process environment; take the value from the caller "

@@ -363,10 +363,26 @@ pub(super) fn memory(
     );
 }
 
+/// How a pooled-storage capture attempt ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaptureDisposition {
+    Accepted,
+    Rejected,
+}
+
+impl CaptureDisposition {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
 /// One pooled-storage capture attempt and how it ended, as the execution profile records it.
 pub(super) struct CaptureOutcome<'a> {
     pub(super) attempt: usize,
-    pub(super) outcome: &'a str,
+    pub(super) outcome: CaptureDisposition,
     pub(super) quoted: u64,
     pub(super) allocated: Option<u64>,
     pub(super) envelope: u64,
@@ -386,7 +402,7 @@ pub(super) fn capture_outcome_record(capture: &CaptureOutcome<'_>) -> serde_json
     } = capture;
     serde_json::json!({
         "capture_attempt": attempt,
-        "pool_capture_outcome": outcome,
+        "pool_capture_outcome": outcome.label(),
         "quoted_bytes": quoted,
         "allocated_bytes": allocated,
         "unquoted_bytes": allocated.map(|bytes| bytes.saturating_sub(quoted)),

@@ -1,4 +1,6 @@
-use super::super::profiling::{CaptureOutcome, capture_outcome_record, memory_increment};
+use super::super::profiling::{
+    CaptureDisposition, CaptureOutcome, capture_outcome_record, memory_increment,
+};
 
 #[test]
 fn physical_stage_deltas_reset_at_each_unpublished_capture() {
@@ -15,7 +17,7 @@ fn physical_stage_deltas_reset_at_each_unpublished_capture() {
 fn rejected_capture_preserves_unquoted_cost_and_replan_funding() {
     let record = capture_outcome_record(&CaptureOutcome {
         attempt: 1,
-        outcome: "rejected",
+        outcome: CaptureDisposition::Rejected,
         quoted: 100,
         allocated: Some(125),
         envelope: 110,
@@ -35,7 +37,7 @@ fn rejected_capture_preserves_unquoted_cost_and_replan_funding() {
 fn failed_capture_without_an_allocation_measurement_keeps_the_error() {
     let record = capture_outcome_record(&CaptureOutcome {
         attempt: 0,
-        outcome: "rejected",
+        outcome: CaptureDisposition::Rejected,
         quoted: 100,
         allocated: None,
         envelope: 110,

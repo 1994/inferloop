@@ -115,6 +115,33 @@ class EnvReadTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             policy.check_env_reads(root, exceptions={})
 
+    def test_function_items_turbofish_imports_and_vars_are_reads(self):
+        for body in [
+            'pub fn p() -> Vec<PathBuf> { ["A"].iter().filter_map(var_os).collect() }\n',
+            'pub fn p() -> Option<OsString> { var_os::<&str>("A") }\n',
+            "use std::env::{temp_dir, var};\npub fn p() {}\n",
+            "pub fn p() -> usize { std::env::vars().count() }\n",
+        ]:
+            with self.subTest(body=body), self.assertRaises(SystemExit):
+                policy.check_env_reads(crate_source(body), exceptions={})
+
+    def test_definitions_paths_strings_and_comments_are_not_reads(self):
+        for body in [
+            "pub fn var(&self) -> f32 { self.v }\n",
+            "pub fn v(x: &[f32]) -> f32 { stats::var(x) }\n",
+            'pub fn s() -> &\'static str { "call var_os(\\"X\\") here" }\n',
+            '/* var_os("X") */ pub fn one() -> u8 { 1 }\n',
+            "// mentions #[cfg(test)]\npub fn one() -> u8 { 1 }\n",
+            'pub fn u() -> &\'static str { "https://x" }\n',
+        ]:
+            with self.subTest(body=body):
+                policy.check_env_reads(crate_source(body), exceptions={})
+
+    def test_a_read_after_a_url_string_on_the_same_line_is_found(self):
+        body = 'pub fn p() -> (&\'static str, Option<OsString>) { ("https://x", var_os("A")) }\n'
+        with self.assertRaises(SystemExit):
+            policy.check_env_reads(crate_source(body), exceptions={})
+
     def test_the_tree_reads_the_environment_only_where_listed(self):
         policy.check_env_reads()
 

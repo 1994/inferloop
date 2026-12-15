@@ -120,7 +120,7 @@ pub(super) struct GraphProfile {
     device: Runtime,
     segments: Vec<Segment>,
     events: Vec<Arc<CudaEvent>>,
-    graph_only: bool,
+    scope: GraphProfileScope,
     node_count: usize,
 }
 
@@ -130,7 +130,7 @@ impl GraphProfile {
             device,
             segments: Vec::new(),
             events: Vec::new(),
-            graph_only: scope == GraphProfileScope::Graph,
+            scope,
             node_count: 0,
         }
     }
@@ -143,22 +143,16 @@ impl GraphProfile {
         op: &TensorNode,
     ) -> Result<()> {
         self.node_count += 1;
-        if self.graph_only && !self.segments.is_empty() {
-            return Ok(());
-        }
+        let (label, op_class) = match self.scope {
+            GraphProfileScope::Graph if !self.segments.is_empty() => return Ok(()),
+            GraphProfileScope::Graph => ("graph", OpClass::Runtime),
+            GraphProfileScope::Node => (op.op.label(), OpClass::of(&op.op)),
+        };
         self.mark(scope)?;
         self.segments.push(Segment {
             node,
-            op: if self.graph_only {
-                "graph"
-            } else {
-                op.op.label()
-            },
-            op_class: if self.graph_only {
-                OpClass::Runtime
-            } else {
-                OpClass::of(&op.op)
-            },
+            op: label,
+            op_class,
             variant: variant_index(&op.op),
             layer: op.layer,
         });
@@ -326,6 +320,7 @@ pub(super) struct SlotProfile {
 
 impl SlotProfile {
     /// Enabled when `DeviceTimingMode::Node` is active or the load names a graph profile.
+    #[must_use]
     pub(super) fn for_weights(device: &CudaDevice, weights: &ProgramWeights) -> Option<Self> {
         let node_timing = weights.device_timing == DeviceTimingMode::Node;
         if !node_timing && weights.graph_profile.is_none() {

@@ -7,6 +7,9 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+#[cfg(test)]
+mod tests;
+
 /// Variable naming the JSONL file for per-step execution, plan and pool-memory records.
 pub const EXECUTION_PROFILE_VAR: &str = "INFER_CUDA_EXECUTION_PROFILE";
 /// Variable naming the JSONL file for per-node event timing inside captured graphs.
@@ -38,9 +41,10 @@ pub struct DiagnosticsConfig {
 impl DiagnosticsConfig {
     /// Read the developer variables through `lookup`, typically `std::env::var_os`.
     ///
-    /// An empty value counts as unset, so a variable can be cleared without unsetting it.
+    /// An empty value counts as unset, so a variable can be cleared without unsetting it; graph
+    /// scope is whole-graph only when its variable is exactly `1`.
     #[must_use]
-    pub fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+    pub fn from_lookup(lookup: impl Fn(&'static str) -> Option<OsString>) -> Self {
         let path = |name| {
             lookup(name)
                 .filter(|value| !value.is_empty())

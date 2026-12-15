@@ -9,7 +9,7 @@
     "backend/cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 640,
+      "src_near": 643,
       "tests": 0
     },
     "backend/cuda-cutile": {
