@@ -10,6 +10,7 @@ use crate::{
 };
 use infer_core::{Error, ModelId, Result};
 use infer_model_providers::default_registry;
+use infer_spi::media::MediaLimits;
 use std::{env::var, fs::read};
 
 #[test]
@@ -50,7 +51,7 @@ fn checkpoint_bits(profile: AttentionProfile, width: usize, narrow: usize) -> Re
             autotune: false,
             chunked_recurrent: true,
             attention_profile: profile,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;
@@ -157,7 +158,7 @@ fn bf16_precise_prefix_matches_canonical_checkpoint_bits() -> Result<()> {
             mtp_depth: 0,
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

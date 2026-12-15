@@ -37,7 +37,6 @@ use infer_ir::{
     PrecisionPlan,
 };
 use infer_kernel_api::KernelRegistry;
-use infer_model_input::MediaLayout;
 use infer_speculation::{AdaptiveSpeculation, StepTimingCalibrator, Timeline};
 use std::collections::BTreeMap;
 use std::mem::{forget, replace, take};
@@ -98,6 +97,7 @@ use crate::resident::positional_states;
 /// prompt chunk moves the sequence's state into the worker, replays there, and moves it back:
 /// a few hundred megabytes of copies against a chunk that runs for hundreds of milliseconds.
 use crate::resident::prefill_burst::PromptBurst;
+use infer_spi::media::MediaLayout;
 struct Worker {
     program: DeviceProgram,
     draft: Option<DeviceProgram>,

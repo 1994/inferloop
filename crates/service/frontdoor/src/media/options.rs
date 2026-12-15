@@ -1,13 +1,15 @@
 //! Validated vLLM-style image resize options.
 use infer_core::{Error, Result};
 use infer_ir::{ImageNormalization, ImagePatchLayout, ImageTransform, Modality};
+#[cfg(test)]
+use infer_model_input::prepare;
 use infer_model_input::{
     ExpandedPrompt, ImageProcessor, RawImage, RgbImage, SharedPreparedPrompt, TextAssets,
     prepare_image_geometry, prepare_shared,
 };
-#[cfg(test)]
-use infer_model_input::{PreparedPrompt, PromptImage, prepare};
 use infer_spi::ImportedModel;
+#[cfg(test)]
+use infer_spi::media::{PreparedPrompt, PromptImage};
 use serde::Deserialize;
 
 /// Image resize overrides accepted globally or in `mm_processor_kwargs`.
@@ -207,7 +209,7 @@ impl ResolvedOptions {
         }
         let (expanded, images) =
             self.prepare_original(assets, imported, prompt, images, |processor, image| {
-                processor.preprocess_unresized(image).map(PromptImage::new)
+                processor.preprocess_unresized(image).map(PromptImage::from)
             })?;
         Ok(PreparedPrompt {
             tokens: expanded.tokens,

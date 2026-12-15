@@ -12,6 +12,7 @@ use infer_model_input::LogMel;
 use infer_model_providers::default_registry;
 use infer_runtime::{CompletedRequest, Engine};
 use infer_spi::ImportedModel;
+use infer_spi::media::{MediaLayout, MediaLimits, placeholders, require_tower};
 use std::{env::var, error::Error};
 
 /// The model context the candidate tests plan against.
@@ -328,7 +329,7 @@ fn media_position_fixture(
             prefill_width: 32,
             mtp_depth,
             autotune: false,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;
@@ -477,7 +478,6 @@ fn pooled_verification_preserves_multimodal_rotary_position() -> Result<(), Box<
 fn failed_media_chunk_retains_its_device_source_until_the_fence() -> Result<(), Box<dyn Error>> {
     use crate::device::asynchronous::block_on;
     use infer_ir::{MediaItem, MediaPlan, Modality};
-    use infer_model_input::MediaLayout;
     use std::sync::Arc;
 
     let (mut executor, _, states) = media_position_fixture(0)?;
@@ -545,7 +545,6 @@ fn load_omni_audio_engine(
     use infer_core::ModelId;
     use infer_ir::PrecisionPlan;
     use infer_kernel_api::KernelRegistry;
-    use infer_model_input::MediaLimits;
     use infer_runtime::RuntimeConfig;
     use std::fs::read;
     use std::path::Path;
@@ -686,7 +685,6 @@ fn segmented_audio_extend_reuses_prefix_and_speeds_up_final_generate() -> Result
 {
     use infer_core::FinishReason;
     use infer_ir::Modality;
-    use infer_model_input::{placeholders, require_tower};
     use std::time::Instant;
 
     let model_dir = var("INFER_TEST_MODEL")?;

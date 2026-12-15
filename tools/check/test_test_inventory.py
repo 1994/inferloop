@@ -107,7 +107,7 @@ class MountTest(unittest.TestCase):
             self.tree(directory, ["mod.rs"])
             data = inventory()
             data["path_mounts"] = [
-                {"crate": "crate-a", "file": "src/mod.rs", "mount": "missing.rs"}
+                {"crate": "group/crate-a", "file": "src/mod.rs", "mount": "missing.rs"}
             ]
             problems = module.check_mounts(data, Path(directory))
             self.assertTrue(any("missing" in problem for problem in problems))
@@ -116,13 +116,15 @@ class MountTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.tree(directory, ["mod.rs", "cases.rs"])
             data = inventory()
-            data["path_mounts"] = [{"crate": "crate-a", "file": "src/mod.rs", "mount": "cases.rs"}]
+            data["path_mounts"] = [
+                {"crate": "group/crate-a", "file": "src/mod.rs", "mount": "cases.rs"}
+            ]
             self.assertEqual(module.check_mounts(data, Path(directory)), [])
 
     def test_a_duplicate_mount_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
             self.tree(directory, ["mod.rs", "cases.rs"])
-            mount = {"crate": "crate-a", "file": "src/mod.rs", "mount": "cases.rs"}
+            mount = {"crate": "group/crate-a", "file": "src/mod.rs", "mount": "cases.rs"}
             data = inventory()
             data["path_mounts"] = [mount, dict(mount)]
             problems = module.check_mounts(data, Path(directory))
@@ -213,6 +215,21 @@ class TargetTest(unittest.TestCase):
             self.assertEqual([c.name for c in module.crates(root)], ["ref-ops"])
             problems = module.check_targets(root)
             self.assertTrue(any("extra.rs" in problem for problem in problems))
+
+
+class CrateKeyTest(unittest.TestCase):
+    def test_crates_of_one_directory_name_are_counted_apart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for group, cases in (("foundation", 2), ("service", 3)):
+                crate = root / "crates" / group / "spi"
+                (crate / "src" / "tests").mkdir(parents=True)
+                (crate / "Cargo.toml").write_text('[package]\nname = "spi"\n')
+                (crate / "src" / "lib.rs").write_text("#[cfg(test)]\nmod tests;\n")
+                (crate / "src" / "tests" / "mod.rs").write_text("#[test]\nfn a() {}\n" * cases)
+            inventory, _ignored, _gated, _mounts = module.count_crates(root)
+            self.assertEqual(inventory["foundation/spi"]["src_near"], 2)
+            self.assertEqual(inventory["service/spi"]["src_near"], 3)
 
 
 class IgnoreTaxonomyTest(unittest.TestCase):

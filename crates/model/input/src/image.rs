@@ -7,6 +7,7 @@
 use super::image_resize;
 use infer_core::{Error, Result};
 use infer_ir::{ImageNormalization, ImagePatchLayout, ImageTransform};
+use infer_spi::media::PromptImage;
 use std::iter::repeat_n;
 use std::sync::Arc;
 
@@ -728,4 +729,13 @@ fn resample_axis(source: usize, target: usize) -> Vec<Vec<(usize, f64)>> {
         *weight = (*weight * denominator).round() / denominator;
     }
     rows
+}
+
+impl From<PreprocessedImage> for PromptImage {
+    fn from(processed: PreprocessedImage) -> Self {
+        Self {
+            pixels: processed.pixels,
+            grid: processed.grid,
+        }
+    }
 }

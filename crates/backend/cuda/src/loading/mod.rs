@@ -39,8 +39,7 @@ use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_FLASHINFER_BF16, SPARSE_ATTENTION_FLASHINFER_QSA,
 };
 use infer_cuda_kernels::contract::target::HardwareSupport;
-use infer_model_input::MediaLimits;
-use infer_model_input::vision::position_taps;
+use infer_spi::media::vision::position_taps;
 pub use kv_scales::load as load_kv_scales;
 pub use tower::LoadedTower;
 mod bindings;
@@ -68,6 +67,7 @@ use infer_ir::{
 };
 use infer_models::{ModelRegistry, QuantizedPackage};
 use infer_spi::ImagePreprocessing;
+use infer_spi::media::{MediaLimits, PromptImage};
 use ple::{PleBudget, PleUploader};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -265,7 +265,7 @@ impl LoadedVision {
     pub fn encode_with_deepstack(
         &self,
         device: &CudaDevice,
-        image: &infer_model_input::PromptImage,
+        image: &PromptImage,
     ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
         let encoded = self.encode_media(device, image)?;
         Ok((encoded.embeddings, encoded.features))
@@ -274,22 +274,14 @@ impl LoadedVision {
     /// Encode one image into everything the text decoder reads for it.
     /// # Errors
     /// Rejects a patch grid that disagrees with the pixel buffer or failed CUDA execution.
-    pub fn encode_media(
-        &self,
-        device: &CudaDevice,
-        image: &infer_model_input::PromptImage,
-    ) -> Result<MediaEncoding> {
+    pub fn encode_media(&self, device: &CudaDevice, image: &PromptImage) -> Result<MediaEncoding> {
         self.encode_pixels(device, image.grid, &image.pixels)
     }
 
     /// Encode one preprocessed image into `merged_tokens × text_hidden` embeddings.
     /// # Errors
     /// Rejects a patch grid that disagrees with the pixel buffer or failed CUDA execution.
-    pub fn encode(
-        &self,
-        device: &CudaDevice,
-        image: &infer_model_input::PromptImage,
-    ) -> Result<Vec<f32>> {
+    pub fn encode(&self, device: &CudaDevice, image: &PromptImage) -> Result<Vec<f32>> {
         self.encode_pixels(device, image.grid, &image.pixels)
             .map(|encoded| encoded.embeddings)
     }

@@ -13,6 +13,8 @@ use infer_backend_cuda::resident::DeviceProgram;
 #[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
+use infer_spi::media::PreparedPrompt;
+#[cfg(cuda_backend)]
 use std::env::args as env_args;
 #[cfg(cuda_backend)]
 use std::env::var;
@@ -239,7 +241,7 @@ fn video_case(
 /// One completed run: its prompt, logits, greedy tokens and prefill time.
 #[cfg(cuda_backend)]
 struct Run {
-    prepared: infer_model_input::PreparedPrompt,
+    prepared: PreparedPrompt,
     logits: Vec<f32>,
     tokens: Vec<u32>,
     millis: f64,
@@ -250,7 +252,7 @@ struct Run {
 fn run(
     program: &mut DeviceProgram,
     loaded: &LoadingLoadedModel,
-    prepared: &infer_model_input::PreparedPrompt,
+    prepared: &PreparedPrompt,
     modality: &infer_ir::Modality,
     budget: usize,
 ) -> Result<Run, Box<dyn StdError>> {
@@ -288,7 +290,7 @@ fn run(
 
 /// Number of prompt positions the prepared media occupies.
 #[cfg(cuda_backend)]
-fn media_tokens(prepared: &infer_model_input::PreparedPrompt) -> usize {
+fn media_tokens(prepared: &PreparedPrompt) -> usize {
     prepared.spans.iter().map(Range::len).sum()
 }
 

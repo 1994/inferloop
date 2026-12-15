@@ -5,6 +5,8 @@
 #[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
+use infer_spi::media::PromptImage;
+#[cfg(cuda_backend)]
 #[cfg(cuda_backend)]
 use std::env;
 #[cfg(cuda_backend)]
@@ -20,7 +22,6 @@ fn main() -> Result<(), Box<dyn StdError>> {
         loading::{LoadOptions, LoadedModel},
     };
     use infer_core::{Error, ModelId};
-    use infer_model_input::PromptImage;
     use infer_models::SafetensorsFile;
 
     let mut args = env_args().skip(1);

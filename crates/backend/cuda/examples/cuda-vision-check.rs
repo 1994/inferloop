@@ -24,8 +24,8 @@ fn main() -> Result<(), Box<dyn StdError>> {
     use infer_backend_cuda::{device::CudaDevice, vision::VisionWeights};
     use infer_core::{Error, ModelId};
     use infer_cuda_kernels::runtime::bf16;
-    use infer_model_input::vision as inventory;
     use infer_models::QuantizedPackage;
+    use infer_spi::media::vision as inventory;
 
     let mut args = env_args().skip(1);
     let root = args
@@ -227,7 +227,7 @@ fn prepared_qkv(
     rows: usize,
 ) -> infer_core::Result<Vec<f32>> {
     use infer_backend_cuda::vision::project_with;
-    use infer_model_input::vision::head_dim;
+    use infer_spi::media::vision::head_dim;
 
     let head = head_dim(encoder)?;
     let half = head / 2;
@@ -261,7 +261,7 @@ fn run_stages(
     root: &str,
 ) -> infer_core::Result<StageErrors> {
     use infer_backend_cuda::vision;
-    use infer_model_input::vision as inventory;
+    use infer_spi::media::vision as inventory;
 
     let taps = inventory::position_taps(case.grid, encoder)?;
     let positions = inventory::gather_positions(&position_table(root, encoder)?, encoder, &taps)?;

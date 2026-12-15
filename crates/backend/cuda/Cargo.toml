@@ -43,7 +43,6 @@ infer-core.workspace = true
 infer-format.workspace = true
 infer-gpu-api.workspace = true
 infer-ir.workspace = true
-infer-model-input.workspace = true
 infer-models.workspace = true
 infer-sampling.workspace = true
 infer-speculation.workspace = true
@@ -65,6 +64,7 @@ libloading.workspace = true
 futures-channel = { workspace = true, optional = true }
 
 [dev-dependencies]
+infer-model-input.workspace = true
 infer-model-providers.workspace = true
 infer-cuda-acceptance.workspace = true
 infer-runtime.workspace = true

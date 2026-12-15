@@ -14,8 +14,8 @@ use crate::loading::MediaEncoding;
 use crate::resident::{DeviceProgram, MediaRows};
 use infer_core::{Error, Result};
 use infer_ir::Modality;
-use infer_model_input::{MediaLayout, PreparedPrompt, VisualPlacement, media_layout, mrope};
 use infer_spi::ImportedModel;
+use infer_spi::media::{MediaLayout, PreparedPrompt, VisualPlacement, media_layout, mrope};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Media placeholder tokens the model declares, across every modality.

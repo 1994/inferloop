@@ -2,6 +2,7 @@
 use super::super::metal;
 use super::super::{BackendChoice, Selection};
 use infer_core::{Error, Result, StateId};
+use infer_spi::media::MediaLimits;
 use infer_spi::{BackendProvider, StateReservation};
 use std::path::Path;
 
@@ -24,7 +25,7 @@ fn selection(device: usize) -> Selection {
         autotune: false,
         device_timing: infer_ir::DeviceTimingMode::Off,
         device_timing_sample_every: None,
-        media_limits: infer_model_input::MediaLimits::default(),
+        media_limits: MediaLimits::default(),
         pool_capture: super::super::PoolCapture::OnDemand,
         #[cfg(cuda_backend)]
         tuned_pool_width: None,

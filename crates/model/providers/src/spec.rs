@@ -13,7 +13,7 @@ use infer_ir::{
     BackboneKind, CapabilityRequirements, DType, FeedForward, Head, Mixer, Modality, ModelIr,
     PleEncoder, PleNgram, Pooling, PositionSpec, StateKind, StateRequirement, Topology,
 };
-use infer_model_input::vision::validate as validate_vision;
+use infer_spi::media::vision::validate as validate_vision;
 use infer_spi::{DraftHead, ImportedModel, ModalityPlan, PrecisionPolicy};
 
 /// Number of key/value tensors stored per attention KV slot.

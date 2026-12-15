@@ -60,7 +60,7 @@ use infer_cuda_kernels::contract::{
     EmbeddingBatchPlan, LMHEAD_MAX_BATCH_ROWS, LastRowsKind, LastRowsPlan, Recording,
 };
 use infer_ir::{DataflowGraph, RouteScoring, StateKind, TensorNode, TensorOp, TensorStorage};
-use infer_model_input::mrope::ROTARY_AXES;
+use infer_spi::media::mrope::ROTARY_AXES;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::mem::take;

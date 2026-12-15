@@ -1,6 +1,7 @@
 use super::super::LoadOptions;
 use infer_core::Result;
 use infer_model_providers::default_registry;
+use infer_spi::media::MediaLimits;
 
 #[test]
 fn every_explicit_prompt_bucket_resolves_with_or_without_mtp() -> Result<()> {
@@ -52,7 +53,7 @@ fn explicit_wide_prompt_retains_narrow_tail_and_matching_mtp_draft() -> Result<(
             mtp_depth: 2,
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

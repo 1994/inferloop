@@ -1,5 +1,5 @@
 //! Multimodal rotary geometry, independent of the execution backend.
-use crate::{PreparedPrompt, VisualPlacement};
+use super::{PreparedPrompt, VisualPlacement};
 use infer_core::{Error, Result};
 use infer_ir::Rotary;
 use std::collections::BTreeMap;

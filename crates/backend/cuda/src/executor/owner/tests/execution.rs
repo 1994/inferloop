@@ -11,6 +11,7 @@ use infer_ir::{
 };
 use infer_ir::{ExecutionProgram, ExecutionTask};
 use infer_model_providers::default_registry;
+use infer_spi::media::MediaLimits;
 use infer_spi::{BackendProvider, StateReservation};
 use std::result::Result as StdResult;
 use std::sync::Arc;
@@ -58,7 +59,7 @@ pub(super) fn unreserved_fixture(
             prefill_width,
             mtp_depth: depth,
             autotune: false,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

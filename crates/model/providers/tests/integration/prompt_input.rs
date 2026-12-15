@@ -1,12 +1,14 @@
 use infer_core::{Error, ModelId, Result};
 use infer_ir::{MediaItem, MediaPlan, Modality, PositionSpec};
 use infer_model_input::{
-    ImageProcessor, PreparedPrompt, PromptImage, RawImage, RawVideo, RgbImage, VideoProcessor,
-    expand_placeholders, image_token_counts, media_layout, media_plan_layout,
-    place_visual_embeddings, placeholders, prepare, prepare_preprocessed_video, prepare_shared,
-    prepare_video, require_encoder, visual_tokens,
+    ImageProcessor, RawImage, RawVideo, RgbImage, VideoProcessor, expand_placeholders, prepare,
+    prepare_preprocessed_video, prepare_shared, prepare_video,
 };
 use infer_model_providers::{default_registry, open_text_assets};
+use infer_spi::media::{
+    PreparedPrompt, PromptImage, image_token_counts, media_layout, media_plan_layout,
+    place_visual_embeddings, placeholders, require_encoder, visual_tokens,
+};
 use infer_spi::{ImportedModel, ModalityEncoder};
 use std::env::var;
 use std::fs::read;

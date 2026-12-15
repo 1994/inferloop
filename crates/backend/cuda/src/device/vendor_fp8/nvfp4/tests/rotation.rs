@@ -35,6 +35,7 @@ use crate::device::device_error;
 use crate::loading::tests::nvfp4_fixture::{Layer, layers};
 use crate::resident::buffers::cutile;
 use infer_model_providers::default_registry;
+use infer_spi::media::MediaLimits;
 struct Packed {
     scratch: Tensor<f8e4m3fn>,
 }
@@ -229,7 +230,7 @@ fn actual_down_cublas_fp4_screen() -> TestResult {
         ModelId::ONE,
         LoadOptions {
             autotune: false,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

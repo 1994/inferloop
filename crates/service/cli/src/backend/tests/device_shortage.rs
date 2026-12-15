@@ -4,7 +4,7 @@ use super::super::{
 };
 use infer_core::{Error, ErrorCode, Fault};
 use infer_ir::DeviceTimingMode;
-use infer_model_input::MediaLimits;
+use infer_spi::media::MediaLimits;
 
 fn sample_cuda_selection() -> Selection {
     Selection {

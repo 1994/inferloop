@@ -10,6 +10,7 @@ use infer_core::{ModelId, RequestId};
 use infer_ir::OutputReadout;
 use infer_ir::{ExecutionInput, ExecutionTask, StateKind, TensorStorage, TokenBuffer};
 use infer_model_providers::default_registry;
+use infer_spi::media::MediaLimits;
 use std::env::var;
 
 /// Tokens each test sequence reserves.
@@ -30,7 +31,7 @@ fn fixture(recurrent_profile: RecurrentProfile) -> Result<CudaExecutor> {
             prefill_width: 0,
             autotune: false,
             recurrent_profile,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

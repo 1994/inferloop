@@ -172,7 +172,7 @@ def dirty_paths(porcelain):
     return paths
 
 
-def scan_crate(root, dirty=frozenset()):
+def scan_crate(root, dirty=frozenset(), key=None):
     entries = {"src_inline": 0, "src_near": 0, "tests": 0, "benches": 0}
     ignored = {}
     gated = {}
@@ -203,7 +203,7 @@ def scan_crate(root, dirty=frozenset()):
                     elif condition and ("target_os" in condition or "feature" in condition):
                         gated[condition] = gated.get(condition, 0) + 1
             mounts.extend(
-                {"crate": root.name, "file": relative, "mount": mount}
+                {"crate": key or root.name, "file": relative, "mount": mount}
                 for mount in PATH_MOUNT.findall(text)
             )
     return entries, ignored, gated, mounts
@@ -212,22 +212,41 @@ def scan_crate(root, dirty=frozenset()):
 scan_crate.skipped = set()
 
 
-def collect():
-    dirty = uncommitted()
-    scan_crate.skipped = set()
+def crate_key(crate, root=REPO_ROOT):
+    """The crate's path below `crates/` (or the repository), unique where directory names repeat.
+
+    Two groups may each hold a crate of one directory name (`foundation/spi`, `service/spi`);
+    keyed by that name alone, one would overwrite the other's count.
+    """
+    relative = crate.relative_to(root)
+    if relative.parts[0] == "crates":
+        relative = relative.relative_to("crates")
+    return relative.as_posix()
+
+
+def count_crates(root=REPO_ROOT, dirty=frozenset()):
+    """Entries, ignore reasons, feature gates and path mounts of every crate under `root`."""
     inventory = {}
     mounts = []
     ignored = {}
     gated = {}
-    for root in crates():
-        entries, crate_ignored, crate_gated, crate_mounts = scan_crate(root, dirty)
+    for crate in crates(root):
+        key = crate_key(crate, root)
+        entries, crate_ignored, crate_gated, crate_mounts = scan_crate(crate, dirty, key)
         if sum(entries.values()):
-            inventory[root.name] = entries
+            inventory[key] = entries
         for reason, count in crate_ignored.items():
             ignored[reason] = ignored.get(reason, 0) + count
         for condition, count in crate_gated.items():
             gated[condition] = gated.get(condition, 0) + count
         mounts.extend(crate_mounts)
+    return inventory, ignored, gated, mounts
+
+
+def collect():
+    dirty = uncommitted()
+    scan_crate.skipped = set()
+    inventory, ignored, gated, mounts = count_crates(REPO_ROOT, dirty)
     totals = {
         key: sum(crate.get(key, 0) for crate in inventory.values())
         for key in ("src_inline", "src_near", "tests", "benches")
@@ -271,8 +290,8 @@ def check_mounts(inventory, root=REPO_ROOT):
     problems = []
     seen = {}
     for mount in inventory["path_mounts"]:
-        crate = root / "crates"
-        owner = next((path for path in crate.glob(f"*/{mount['crate']}") if path.is_dir()), None)
+        owner = root / "crates" / mount["crate"]
+        owner = owner if owner.is_dir() else None
         key = (mount["crate"], mount["file"], mount["mount"])
         seen[key] = seen.get(key, 0) + 1
         if owner is None:
@@ -491,7 +510,7 @@ def list_by_category(category, crate_filter=None, root=REPO_ROOT):
         re.MULTILINE,
     )
     for crate in crates(root):
-        if crate_filter and crate.name != crate_filter:
+        if crate_filter and crate_filter not in (crate.name, crate_key(crate, root)):
             continue
         for directory in ("src", "tests"):
             base = crate / directory

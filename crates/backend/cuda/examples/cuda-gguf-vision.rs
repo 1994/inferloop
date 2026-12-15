@@ -7,9 +7,9 @@ use infer_backend_cuda::loading::{LoadOptions, LoadedModel};
 #[cfg(cuda_backend)]
 use infer_core::{Error, ModelId};
 #[cfg(cuda_backend)]
-use infer_model_input::PromptImage;
-#[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
+#[cfg(cuda_backend)]
+use infer_spi::media::PromptImage;
 #[cfg(cuda_backend)]
 use std::env::args;
 #[cfg(cuda_backend)]

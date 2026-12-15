@@ -5,7 +5,7 @@ use crate::resident::tensor_buffer;
 use cutile::half::bf16;
 use cutile::prelude::*;
 use infer_core::Result;
-use infer_model_input::vision::PositionTaps;
+use infer_spi::media::vision::PositionTaps;
 use std::sync::Arc;
 
 const HIDDEN: usize = 64;

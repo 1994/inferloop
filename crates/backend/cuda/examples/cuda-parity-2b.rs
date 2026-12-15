@@ -15,6 +15,8 @@ use infer_backend_cuda::loading::LoadOptions;
 #[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
+use infer_spi::media::PromptImage;
+#[cfg(cuda_backend)]
 use std::env::args as env_args;
 #[cfg(cuda_backend)]
 use std::env::var_os;
@@ -67,7 +69,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
 
     // 2. Encoded media and 3. final prompt logits.
     let official_pixels = var_os("INFER_PARITY_OFFICIAL_PIXELS").is_some();
-    let official = infer_model_input::PromptImage {
+    let official = PromptImage {
         pixels: reference.pixels,
         grid: reference.grid,
     };

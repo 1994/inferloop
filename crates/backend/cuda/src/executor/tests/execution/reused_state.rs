@@ -10,6 +10,7 @@ use infer_core::{ModelId, RequestId};
 use infer_ir::TokenBuffer;
 use infer_ir::{ExecutionInput, ExecutionTask, OutputReadout};
 use infer_model_providers::default_registry;
+use infer_spi::media::MediaLimits;
 use std::env::var;
 use std::slice::from_ref;
 
@@ -35,7 +36,7 @@ fn fixture() -> Result<CudaExecutor> {
             mtp_depth: 0,
             autotune: false,
             attention_profile: AttentionProfile::Canonical,
-            media: infer_model_input::MediaLimits::NONE,
+            media: MediaLimits::NONE,
             ..LoadOptions::default()
         },
     )?;

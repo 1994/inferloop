@@ -1,6 +1,5 @@
 use super::super::mrope::*;
-use crate::PromptImage;
-use crate::{PreparedPrompt, VisualPlacement};
+use super::super::{PreparedPrompt, PromptImage, VisualPlacement};
 use infer_ir::Rotary;
 use std::iter::once;
 

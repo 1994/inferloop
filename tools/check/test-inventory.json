@@ -1,204 +1,210 @@
 {
   "crates": {
-    "agentic": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 0,
-      "tests": 20
-    },
-    "api": {
+    "backend/api": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 17,
       "tests": 0
     },
-    "build": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 17,
-      "tests": 0
-    },
-    "cli": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 55,
-      "tests": 3
-    },
-    "compiler": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 12,
-      "tests": 0
-    },
-    "core": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 26,
-      "tests": 0
-    },
-    "cuda": {
+    "backend/cuda": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 640,
       "tests": 0
     },
-    "cuda-cutile": {
+    "backend/cuda-cutile": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 8,
       "tests": 0
     },
-    "cuda-kernels": {
+    "backend/cuda-kernels": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 80,
       "tests": 0
     },
-    "diagnose": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 12,
-      "tests": 0
-    },
-    "explain": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 5,
-      "tests": 0
-    },
-    "format": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 0,
-      "tests": 27
-    },
-    "frontdoor": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 191,
-      "tests": 18
-    },
-    "input": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 97,
-      "tests": 0
-    },
-    "ir": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 18,
-      "tests": 58
-    },
-    "kernel-api": {
+    "backend/kernel-api": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 21,
       "tests": 0
     },
-    "media": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 2,
-      "tests": 14
-    },
-    "metal": {
+    "backend/metal": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 24,
       "tests": 30
     },
-    "observe": {
+    "diagnostics/diagnose": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 12,
+      "tests": 0
+    },
+    "diagnostics/explain": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 5,
+      "tests": 0
+    },
+    "diagnostics/observe": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 13,
       "tests": 0
     },
-    "package": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 71,
-      "tests": 0
-    },
-    "providers": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 35,
-      "tests": 95
-    },
-    "quality": {
+    "diagnostics/quality": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 2,
       "tests": 0
     },
-    "realtime": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 0,
-      "tests": 12
-    },
-    "recipes": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 8,
-      "tests": 0
-    },
-    "reference-ops": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 3,
-      "tests": 10
-    },
-    "runtime": {
+    "engine/runtime": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 27,
       "tests": 114
     },
-    "sampling": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 14,
-      "tests": 0
-    },
-    "scheduler": {
+    "engine/scheduler": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 5,
       "tests": 50
     },
-    "speculation": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 0,
-      "tests": 23
-    },
-    "spi": {
-      "benches": 0,
-      "src_inline": 0,
-      "src_near": 6,
-      "tests": 4
-    },
-    "state": {
+    "engine/state": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 17,
       "tests": 25
     },
-    "storage": {
+    "engine/workloads": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 17,
+      "tests": 0
+    },
+    "foundation/core": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 26,
+      "tests": 0
+    },
+    "foundation/ir": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 18,
+      "tests": 58
+    },
+    "foundation/sampling": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 14,
+      "tests": 0
+    },
+    "foundation/speculation": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 0,
+      "tests": 23
+    },
+    "foundation/spi": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 10,
+      "tests": 0
+    },
+    "model/compiler": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 12,
+      "tests": 0
+    },
+    "model/format": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 0,
+      "tests": 27
+    },
+    "model/input": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 90,
+      "tests": 0
+    },
+    "model/package": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 71,
+      "tests": 0
+    },
+    "model/providers": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 35,
+      "tests": 95
+    },
+    "model/recipes": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 8,
+      "tests": 0
+    },
+    "service/agentic": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 0,
+      "tests": 20
+    },
+    "service/cli": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 55,
+      "tests": 3
+    },
+    "service/frontdoor": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 191,
+      "tests": 18
+    },
+    "service/media": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 2,
+      "tests": 14
+    },
+    "service/realtime": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 0,
+      "tests": 12
+    },
+    "service/spi": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 6,
+      "tests": 4
+    },
+    "service/storage": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 2,
       "tests": 11
     },
-    "storage-sql": {
+    "service/storage-sql": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 0,
       "tests": 7
     },
-    "workloads": {
+    "testing/cpu/reference-ops": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 3,
+      "tests": 10
+    },
+    "tools/build": {
       "benches": 0,
       "src_inline": 0,
       "src_near": 17,
@@ -260,27 +266,27 @@
   },
   "path_mounts": [
     {
-      "crate": "cuda",
+      "crate": "backend/cuda",
       "file": "examples/cuda-provider-check.rs",
       "mount": "provider_check/mod.rs"
     },
     {
-      "crate": "cuda",
+      "crate": "backend/cuda",
       "file": "examples/cuda-resident-check.rs",
       "mount": "resident_checks/mod.rs"
     },
     {
-      "crate": "cli",
+      "crate": "service/cli",
       "file": "src/backend/mod.rs",
       "mount": "cuda_unavailable.rs"
     }
   ],
   "totals": {
-    "all": 1966,
+    "all": 1969,
     "benches": 0,
-    "src": 1445,
+    "src": 1448,
     "src_inline": 0,
-    "src_near": 1445,
+    "src_near": 1448,
     "tests": 521
   }
 }

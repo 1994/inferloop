@@ -98,11 +98,9 @@ CLOSURE_FORBIDDEN = {
     "crates/backend/": MODEL_LAYER | BACKEND_FORBIDDEN,
 }
 # Closure violations that predate the gate, as "crate -> dependency". The list may only shrink:
-# each split that removes a path deletes its entries in the same change. Tracking issue #488
-# section 3; removed once the media geometry and rotary axes CUDA reads leave infer-model-input.
-CLOSURE_EXCEPTIONS = {
-    "infer-backend-cuda -> infer-model-input",
-}
+# each split that removes a path deletes its entries in the same change, and a new entry names
+# its tracking issue and removal condition.
+CLOSURE_EXCEPTIONS: set[str] = set()
 
 
 def require(condition, message):

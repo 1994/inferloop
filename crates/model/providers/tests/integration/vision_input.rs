@@ -1,11 +1,11 @@
 use infer_core::{Error, ModelId, Result};
-use infer_model_input::vision::{
-    gather_positions, head_dim, merge_unit, merged_width, position_grid, position_ids,
-    position_taps, rope_frequencies, slots, validate,
-};
 use infer_model_providers::QwenProvider;
 use infer_models::{SafetensorsFile, SafetensorsIndex, TensorDtype};
 use infer_spi::ModalityEncoder;
+use infer_spi::media::vision::{
+    gather_positions, head_dim, merge_unit, merged_width, position_grid, position_ids,
+    position_taps, rope_frequencies, slots, validate,
+};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::env::var;

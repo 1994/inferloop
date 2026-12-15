@@ -1,8 +1,8 @@
 use super::super::session::*;
 use infer_core::ModelId;
 use infer_core::{Error, Result};
-use infer_model_input::VisualPlacement;
 use infer_spi::ImportedModel;
+use infer_spi::media::VisualPlacement;
 use std::env::var;
 use std::fs::read;
 use std::path::Path;
