@@ -238,8 +238,11 @@ impl Filtered {
 }
 
 /// Extend the ranked prefix of `candidates` until it covers `position`, at least doubling it
-/// each round so a walk over every candidate costs no more than one full sort. Returns false
-/// once `position` is past the last candidate.
+/// each round. Each round selects within the unranked tail and sorts only the selected chunk,
+/// so a draw that stops early never pays for ordering the tail. A walk over every candidate
+/// costs about ten tail selections plus disjoint chunk sorts, which measures at or below one
+/// full sort; larger growth factors and sorting the tail outright both measured slower.
+/// Returns false once `position` is past the last candidate.
 fn rank_through(candidates: &mut [(usize, f32)], ranked: &mut usize, position: usize) -> bool {
     while position >= *ranked {
         let Some(rest) = candidates
@@ -262,8 +265,8 @@ fn rank_through(candidates: &mut [(usize, f32)], ranked: &mut usize, position: u
 }
 
 /// Apply top-k, min-p and top-p to the prepared candidates, ranking only as far as the nucleus
-/// reaches. Without a nucleus cut the total weight sums in candidate order; with one it sums
-/// the retained prefix in sampling order.
+/// reaches. The total weight, and the nucleus threshold taken from it, sum in candidate order;
+/// after a nucleus cut the retained total is the prefix summed in sampling order.
 fn filter(sampling: &Sampling, scratch: &mut SamplingWorkspace) -> Result<Filtered> {
     let candidates = &mut scratch.candidates;
     if let Some(k) = sampling.top_k.filter(|k| *k < candidates.len()) {
@@ -283,12 +286,22 @@ fn filter(sampling: &Sampling, scratch: &mut SamplingWorkspace) -> Result<Filter
     };
     if sampling.min_p > 0.0 {
         // The maximum weighs one and `min_p` is at most one, so it is always retained.
-        candidates.retain(|(_, logit)| filtered.weight(*logit) >= f64::from(sampling.min_p));
+        let mut sum = 0.0;
+        candidates.retain(|(_, logit)| {
+            let weight = filtered.weight(*logit);
+            let retained = weight >= f64::from(sampling.min_p);
+            if retained {
+                sum += weight;
+            }
+            retained
+        });
+        filtered.sum = sum;
+    } else {
+        filtered.sum = candidates
+            .iter()
+            .map(|(_, logit)| filtered.weight(*logit))
+            .sum();
     }
-    filtered.sum = candidates
-        .iter()
-        .map(|(_, logit)| filtered.weight(*logit))
-        .sum();
     if sampling.top_p < 1.0 {
         let threshold = filtered.sum * f64::from(sampling.top_p);
         let mut cumulative = 0.0;
@@ -302,10 +315,8 @@ fn filter(sampling: &Sampling, scratch: &mut SamplingWorkspace) -> Result<Filter
         }
         candidates.truncate(retained);
         filtered.ranked = retained;
-        filtered.sum = candidates
-            .iter()
-            .map(|(_, logit)| filtered.weight(*logit))
-            .sum();
+        // The walk summed exactly the retained prefix, in sampling order.
+        filtered.sum = cumulative;
     }
     Ok(filtered)
 }
@@ -377,6 +388,13 @@ fn penalties(
             *logit -= sampling.presence_penalty;
         }
     }
+    if scratch
+        .candidates
+        .iter()
+        .any(|(_, logit)| !logit.is_finite())
+    {
+        return Err(Error::invalid("penalized logits overflow"));
+    }
     Ok(())
 }
 
@@ -404,13 +422,18 @@ pub fn probabilities_constrained(
     mask: Option<TokenMask<'_>>,
 ) -> Result<Vec<f64>> {
     let mut scratch = SamplingWorkspace::default();
-    let selected = sample_constrained(logits, sampling, 0, 0, history, mask, &mut scratch)?;
     let mut probabilities = vec![0.0; logits.len()];
     if sampling.temperature == 0.0 {
+        let selected = sample_constrained(logits, sampling, 0, 0, history, mask, &mut scratch)?;
         probabilities[selected as usize] = 1.0;
         return Ok(probabilities);
     }
-    // Filtering is deterministic, so this recovers the set and weights sampling drew from.
+    sampling.validate()?;
+    if mask.is_some_and(|mask| mask.vocabulary() != logits.len()) {
+        return Err(Error::invalid(
+            "token mask vocabulary does not match logits",
+        ));
+    }
     prepare(logits, sampling, history, mask, &mut scratch)?;
     let filtered = filter(sampling, &mut scratch)?;
     for (index, logit) in &scratch.candidates {

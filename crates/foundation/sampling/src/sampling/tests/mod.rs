@@ -1,4 +1,5 @@
 use super::*;
+use infer_core::ErrorCode;
 
 #[test]
 fn greedy_preserves_ties_signed_zero_and_rejects_nonfinite_tail() -> Result<()> {
@@ -663,6 +664,9 @@ fn wide_vocabularies_draw_past_the_first_ranking_round_like_a_full_sort() -> Res
             (8.0, None, 0.97, 0.0),
             (8.0, Some(3_000), 0.9, 0.5),
             (1.5, Some(600), 1.0, 0.01),
+            // Weights span exp(-6/8)..1 here, so min-p drops the lower third without top-k.
+            (8.0, None, 1.0, 0.6),
+            (8.0, None, 0.8, 0.6),
         ] {
             let sampling = Sampling {
                 seed,
@@ -694,36 +698,87 @@ fn wide_vocabularies_draw_past_the_first_ranking_round_like_a_full_sort() -> Res
 #[test]
 fn wide_vocabulary_rejections_draw_the_residual_in_sampling_order() -> Result<()> {
     let logits = wide_logits(3);
+    let mut scratch = SamplingWorkspace::with_capacity(WIDE_VOCABULARY)?;
+    // Without a nucleus cut the residual walk itself ranks past the first round.
+    for top_p in [1.0, 0.95] {
+        let sampling = Sampling {
+            temperature: 8.0,
+            top_p,
+            ..Sampling::default()
+        };
+        let weighted = reference_filtered(&logits, &sampling);
+        for excluded in [0, RANK_CHUNK + 44, weighted.len() - 1] {
+            let candidate =
+                u32::try_from(weighted[excluded].0).map_err(|_| Error::invalid("token"))?;
+            let residual: Vec<_> = weighted
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| *position != excluded)
+                .map(|(_, entry)| *entry)
+                .collect();
+            let total: f64 = residual.iter().map(|(_, w)| w).sum();
+            for correction in [0.0, 0.25, 0.5, 0.75, 0.999, 1.0 - f64::EPSILON] {
+                // Acceptance above any one candidate's probability forces the residual draw.
+                let outcome = verify_one_hot(
+                    &logits,
+                    &sampling,
+                    SamplingHistory::default(),
+                    candidate,
+                    (0.999_999, correction),
+                    &mut scratch,
+                )?;
+                let mut cumulative = 0.0;
+                let expected = residual
+                    .iter()
+                    .find(|(_, weight)| {
+                        cumulative += weight;
+                        correction * total < cumulative
+                    })
+                    .map_or(residual[residual.len() - 1].0, |(index, _)| *index);
+                assert_eq!(outcome, OneHotOutcome::Replaced(token(expected)?));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_draw_past_the_rounded_mass_falls_back_to_the_last_ranked_token() -> Result<()> {
+    let logits = wide_logits(5);
     let sampling = Sampling {
         temperature: 8.0,
-        top_p: 0.95,
         ..Sampling::default()
     };
     let weighted = reference_filtered(&logits, &sampling);
     let mut scratch = SamplingWorkspace::with_capacity(WIDE_VOCABULARY)?;
-    let candidate = u32::try_from(weighted[0].0).map_err(|_| Error::invalid("token"))?;
-    for step in 1..64_u32 {
-        let correction = f64::from(step) / 64.0;
-        // Acceptance above one candidate's probability forces the residual draw.
-        let outcome = verify_one_hot(
-            &logits,
-            &sampling,
-            SamplingHistory::default(),
-            candidate,
-            (0.999_999, correction),
-            &mut scratch,
-        )?;
-        let residual: Vec<_> = weighted[1..].to_vec();
-        let total: f64 = residual.iter().map(|(_, w)| w).sum();
-        let mut cumulative = 0.0;
-        let expected = residual
-            .iter()
-            .find(|(_, weight)| {
-                cumulative += weight;
-                correction * total < cumulative
-            })
-            .map_or(residual[residual.len() - 1].0, |(index, _)| *index);
-        assert_eq!(outcome, OneHotOutcome::Replaced(token(expected)?));
-    }
+    prepare(
+        &logits,
+        &sampling,
+        SamplingHistory::default(),
+        None,
+        &mut scratch,
+    )?;
+    let filtered = filter(&sampling, &mut scratch)?;
+    // Above any F32-rounded cumulative mass, the draw ranks everything and takes the last.
+    let last = weighted.last().ok_or_else(|| Error::invariant("empty"))?.0;
+    assert_eq!(draw(&mut scratch, filtered, 1.0)?, token(last)?);
+    assert_eq!(reference_draw(&weighted, 1.0)?, token(last)?);
     Ok(())
+}
+
+#[test]
+fn penalties_that_overflow_a_logit_are_rejected() {
+    let sampling = Sampling {
+        temperature: 1.0,
+        min_p: 0.5,
+        repetition_penalty: 0.5,
+        ..Sampling::default()
+    };
+    let history = SamplingHistory {
+        prompt: &[0],
+        ..SamplingHistory::default()
+    };
+    let mut scratch = SamplingWorkspace::default();
+    let result = sample_with_history(&[f32::MAX, 0.0], &sampling, 1, 0, history, &mut scratch);
+    assert!(result.is_err_and(|error| error.code == ErrorCode::InvalidInput));
 }
