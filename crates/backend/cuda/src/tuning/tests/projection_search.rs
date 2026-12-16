@@ -42,6 +42,15 @@ fn projection_tile_search_records_complete_shared_evidence() -> Result<()> {
         evidence.valid(&protocol, |_| true),
         "incomplete search evidence"
     );
+    // Every tile of this dense shape builds and matches, so each one is measured in full.
+    assert_eq!(evidence.rejected.as_deref(), Some(&[][..]));
+    assert_eq!(evidence.trials.len(), protocol.candidates.len());
+    assert!(evidence.sampled(MIN_REPS));
+    assert!(
+        evidence
+            .max_error
+            .is_some_and(|error| error.is_finite() && error >= 0.0)
+    );
     for t in &evidence.trials {
         eprintln!(
             "{:?}: cold {:.3}x warm {:.3}x",

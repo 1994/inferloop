@@ -80,9 +80,10 @@ fn key_dtype(key: &str) -> &str {
     key.split(':').next().unwrap_or_default()
 }
 
-/// Tune once per dtype/shape through the shared search protocol: every tile is verified against
-/// the baseline output before and after timing, measured cold and warm, and the winner confirmed
-/// candidate-first.
+/// Tune one projection's tile once per dtype and shape through the shared search protocol.
+///
+/// Every tile is verified against the baseline output before and after timing, measured cold and
+/// warm, and the winner confirmed candidate-first.
 ///
 /// # Errors
 /// Rejects a debug build or non-O3 JIT, invalid storage, a baseline that fails to capture,
