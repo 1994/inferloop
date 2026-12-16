@@ -285,5 +285,69 @@ class UnsafeBoundaryTest(unittest.TestCase):
         policy.check_cuda_unsafe_boundary()
 
 
+class PairedTimingTest(unittest.TestCase):
+    OWNER = "crates/backend/cuda/src/tuning/measure.rs"
+
+    def build(self, files: dict[str, str]) -> Path:
+        root = Path(tempfile.mkdtemp())
+        for rel, code in {
+            self.OWNER: "fn frame() { tile.time_paired(&o, a, b); }\n",
+            **files,
+        }.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(code)
+        return root
+
+    def test_a_private_paired_window_is_rejected(self):
+        root = self.build(
+            {"crates/backend/cuda/src/tuning/family.rs": "let t = tile.time_paired(&o, a, b);\n"}
+        )
+        with self.assertRaises(SystemExit) as raised:
+            policy.check_paired_timing(root, {self.OWNER: "frame"})
+        self.assertIn("family.rs:1", str(raised.exception))
+
+    def test_the_owner_comments_and_tests_may_time(self):
+        root = self.build(
+            {
+                "crates/backend/cuda/src/tuning/family.rs": "// see time_paired(\nfn f() {}\n",
+                "crates/backend/cuda/src/tuning/tests/bench.rs": "tile.time_paired(&o, a, b);\n",
+            }
+        )
+        policy.check_paired_timing(root, {self.OWNER: "frame"})
+
+    def test_paths_aliases_and_line_breaks_are_rejected(self):
+        for code in (
+            "let t = Tile::time_paired(&tile, &o, a, b);\n",
+            "let f = Tile::time_paired;\n",
+            "let t = tile\n    .time_paired::<_, _>\n    (&o, a, b);\n",
+            "let t = do_bench_paired(&o, a, b);\n",
+            'let s = "//"; let t = tile.time_paired(&o, a, b);\n',
+        ):
+            root = self.build({"crates/backend/cuda/src/tuning/family.rs": code})
+            with self.assertRaises(SystemExit, msg=code):
+                policy.check_paired_timing(root, {self.OWNER: "frame"})
+
+    def test_strings_and_block_comments_are_not_calls(self):
+        code = 'let s = "time_paired("; /* tile.time_paired( */\n'
+        root = self.build({"crates/backend/cuda/src/tuning/family.rs": code})
+        policy.check_paired_timing(root, {self.OWNER: "frame"})
+
+    def test_a_stale_owner_fails(self):
+        root = self.build({})
+        with self.assertRaises(SystemExit):
+            policy.check_paired_timing(root, {self.OWNER: "frame", "crates/gone.rs": "old"})
+
+    def test_an_owner_that_no_longer_times_fails(self):
+        root = self.build({"crates/backend/cuda/src/benchmark.rs": "fn baseline() {}\n"})
+        with self.assertRaises(SystemExit):
+            policy.check_paired_timing(
+                root, {self.OWNER: "frame", "crates/backend/cuda/src/benchmark.rs": "old"}
+            )
+
+    def test_the_tree_passes(self):
+        policy.check_paired_timing()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,7 @@
     "backend/cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 656,
+      "src_near": 658,
       "tests": 0
     },
     "backend/cuda-cutile": {
@@ -262,7 +262,7 @@
   },
   "ignored_categories": {
     "attention-gate": 1,
-    "cuda-bench": 26,
+    "cuda-bench": 27,
     "cuda-device": 242,
     "cuda-model": 82,
     "cuda-nvjpeg": 3,
@@ -288,11 +288,11 @@
     }
   ],
   "totals": {
-    "all": 2004,
+    "all": 2006,
     "benches": 0,
-    "src": 1473,
+    "src": 1475,
     "src_inline": 0,
-    "src_near": 1473,
+    "src_near": 1475,
     "tests": 531
   }
 }

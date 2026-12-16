@@ -5,14 +5,11 @@ use super::Shape;
 #[cfg(all(test, feature = "cuda-tile"))]
 use super::tests;
 use crate::device::CudaDevice;
-use crate::device::device_error;
 use crate::kernel_source::runtime::Graph;
-use crate::kernel_source::runtime::Timing;
 use crate::tuning::nvfp4_lt::Trial;
 use crate::tuning::resident_gemm::{MeasurementOrder, PairedTimes};
-use crate::tuning::{MAX_REPS, MIN_CONFIRM_SPEEDUP, MIN_REPS, REP_MS, WARMUP_MS, median};
+use crate::tuning::{MIN_CONFIRM_SPEEDUP, measure_canary, measure_graphs};
 use infer_core::Result;
-use std::time::Duration;
 /// Stop gross losers before the normal sample count.
 const CANARY_MAX_RATIO: f32 = 1.10;
 pub(super) fn confirm(
@@ -25,14 +22,7 @@ pub(super) fn confirm(
 ) -> Result<Option<Vec<Trial>>> {
     #[cfg(test)]
     super::CONFIRMATIONS.fetch_add(1, super::Ordering::Relaxed);
-    let canary = Timing {
-        warmup: Duration::ZERO,
-        rep: Duration::ZERO,
-        min_reps: 1,
-        max_reps: 1,
-        clear_l2: true,
-    };
-    let canary = measure(device, a, b, &canary, false)?;
+    let canary = measure_canary(device, a, b)?;
     if canary.candidate_median_ms > canary.baseline_median_ms * CANARY_MAX_RATIO {
         tracing::debug!(target:"infer::tuning",?shape,"vendor FP4 canary rejected");
         return Ok(None);
@@ -68,14 +58,12 @@ fn one(
     clear_l2: bool,
     reverse: bool,
 ) -> Result<PairedTimes> {
-    let options = Timing {
-        warmup: Duration::from_millis(WARMUP_MS),
-        rep: Duration::from_millis(REP_MS),
-        min_reps: MIN_REPS,
-        max_reps: MAX_REPS,
-        clear_l2,
+    let order = if reverse {
+        MeasurementOrder::CandidateFirst
+    } else {
+        MeasurementOrder::BaselineFirst
     };
-    let times = measure(device, a, b, &options, reverse)?;
+    let times = measure_graphs(device, a, b, clear_l2, order)?;
     tracing::debug!(target:"infer::tuning",?shape,clear_l2,reverse,
         baseline_ms=times.baseline_median_ms,candidate_ms=times.candidate_median_ms,
         "vendor FP4 paired confirmation");
@@ -88,40 +76,4 @@ fn one(
         "speedup":times.speedup}),
     );
     Ok(times)
-}
-fn measure(
-    device: &CudaDevice,
-    a: &Graph,
-    b: &Graph,
-    options: &Timing,
-    reverse: bool,
-) -> Result<PairedTimes> {
-    let (first, second) = if reverse { (b, a) } else { (a, b) };
-    let (x, y) = device
-        .tile()
-        .time_paired(
-            options,
-            || device.tile().sync(first.launch()),
-            || device.tile().sync(second.launch()),
-        )
-        .map_err(device_error)?;
-    let (a, b) = if reverse { (y, x) } else { (x, y) };
-    let baseline_median_ms = a.median_ms();
-    let candidate_median_ms = b.median_ms();
-    let baseline_ms = a.times_ms().to_vec();
-    let candidate_ms = b.times_ms().to_vec();
-    if !baseline_median_ms.is_finite()
-        || !candidate_median_ms.is_finite()
-        || candidate_median_ms <= 0.0
-        || !median(&baseline_ms).is_finite()
-    {
-        return Err(super::error("vendor FP4 timing is not finite"));
-    }
-    Ok(PairedTimes {
-        baseline_ms,
-        candidate_ms,
-        baseline_median_ms,
-        candidate_median_ms,
-        speedup: baseline_median_ms / candidate_median_ms,
-    })
 }

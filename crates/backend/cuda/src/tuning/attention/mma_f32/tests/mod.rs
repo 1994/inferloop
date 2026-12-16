@@ -1,4 +1,5 @@
 use super::*;
+use crate::tuning::qualify::Times;
 fn entry() -> Entry {
     let shape = Shape {
         heads: 24,
@@ -95,20 +96,12 @@ fn hardware_float_kv_mma_full_oracle_and_cache() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let shape = entry().key.shape;
     let session = ResidentTuningSession::with_machine_table();
-    let selected = select(&device, shape, true, &session);
-    let result = memo()
-        .lock()
-        .map_err(|_| Error::invariant("F32 MMA test memo poisoned"))?
-        .values()
-        .find(|e| e.key.shape == shape)
-        .cloned()
-        .ok_or_else(|| Error::invalid("F32 MMA search did not finish"))?;
+    // `select` takes a lone variant without searching, so drive the qualification directly: the
+    // F64 oracle, paired cold/warm timing in both orders, and the record it would cache.
+    let result = tune(&device, key(&device, shape)?, &session)?
+        .ok_or_else(|| Error::invalid("F32 MMA qualification ran out of budget"))?;
     assert!(result.valid());
-    assert_eq!(select(&device, shape, false, &session), selected);
-    println!(
-        "F32_MMA_TUNING {}",
-        serde_json::to_string(&result).map_err(device_error)?
-    );
+    assert_eq!(result.key.shape, shape);
     Ok(())
 }
 
