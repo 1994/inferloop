@@ -374,5 +374,6 @@ mod jit_identity;
 mod nvfp4_lt;
 mod preparation;
 mod projection_budget;
+mod projection_search;
 mod search;
 mod tiles;

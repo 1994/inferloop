@@ -123,7 +123,7 @@ pub fn tune(device: &CudaDevice, weight: &ProjectionWeight) -> Result<Projection
 }
 
 /// Every searched tile other than `baseline`, in search order.
-fn candidates(baseline: LinearTiling) -> Result<Vec<LinearTiling>> {
+pub(super) fn candidates(baseline: LinearTiling) -> Result<Vec<LinearTiling>> {
     let mut tiles = Vec::with_capacity(TILE_ROW_SEARCH.len() * TILE_COLUMN_SEARCH.len());
     for rows in TILE_ROW_SEARCH {
         for columns in TILE_COLUMN_SEARCH {
