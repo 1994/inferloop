@@ -97,6 +97,17 @@ fn hardware_float_kv_mma_full_oracle_and_cache() -> Result<()> {
     let shape = entry().key.shape;
     let session = ResidentTuningSession::with_machine_table();
     let selected = select(&device, shape, true, &session);
+    let architecture = device.profile()?.architecture.clone();
+    let variants = Variant::candidates(&architecture);
+    if variants.len() <= 1 {
+        // One variant is taken without a search: the scalar path is several times slower.
+        let expected = variants
+            .first()
+            .map_or(Choice::Simt, |&variant| Choice::Mma { variant });
+        assert_eq!(selected, expected);
+        assert_eq!(select(&device, shape, false, &session), expected);
+        return Ok(());
+    }
     let result = memo()
         .lock()
         .map_err(|_| Error::invariant("F32 MMA test memo poisoned"))?
