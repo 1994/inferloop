@@ -20,6 +20,7 @@ use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_VECTOR, SIMT_HEAD_DIM, SIMT_QUERY_HEADS, VECTOR_LANES,
 };
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},

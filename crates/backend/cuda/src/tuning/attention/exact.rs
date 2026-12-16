@@ -15,6 +15,7 @@ use crate::tuning::search;
 use crate::tuning::shipped_table;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::ATTENTION_PREFILL_RUST_SIMT;
+use std::path::Path;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},

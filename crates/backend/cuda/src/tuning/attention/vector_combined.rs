@@ -19,6 +19,7 @@ use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::ATTENTION_PREFILL_VECTOR_COMBINED;
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},

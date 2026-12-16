@@ -44,6 +44,7 @@ use super::vector_combined;
 /// A timed history length; stored records name it `history`, which the shared case reads.
 pub use crate::tuning::qualify::Case;
 use attention_mma::f16;
+use std::path::Path;
 /// Each timed history beat the baseline by the confirmation margin cold and warm. The empty
 /// history only has to stay within the short-prompt regression bound.
 pub(super) fn accepted(case: &Case) -> bool {

@@ -20,6 +20,7 @@ use infer_core::Result;
 use infer_cuda_kernels::contract::{
     Buffer, Foreign, Fp4Pair, Fp4ScalePlan, Fp8, Kernels, Owner, Recording,
 };
+use std::path::Path;
 #[cfg(test)]
 use std::{
     cell::Cell,

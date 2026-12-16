@@ -11,6 +11,7 @@ use super::projection_budget::{
     GEMM_RANK, ProjectionKind, ProjectionShape, SearchBudget, SearchScope,
 };
 use super::search::{self, Protocol, Record};
+use super::store::TuningStore;
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::constants::NVFP4_QUANT_CODES_TILE;
 use crate::constants::NVFP4_QUANT_SCALES_TILE;

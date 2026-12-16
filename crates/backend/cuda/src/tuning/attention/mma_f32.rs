@@ -23,6 +23,7 @@ use capture::{Captured, Proof};
 use infer_core::{Error, Result};
 use reference::Fixture;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},

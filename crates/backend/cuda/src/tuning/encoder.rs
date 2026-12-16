@@ -16,6 +16,7 @@ use super::TuningReport;
 use super::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
 use super::hardware::HardwareContext;
 use super::search::{self, Record};
+use super::store::TuningStore;
 use crate::device::CudaDevice;
 use crate::resident::encoder::EncoderWeights;
 use infer_core::{Error, Result};
@@ -24,6 +25,7 @@ use infer_cuda_kernels::contract::{
     EncoderVisionRopeWarps,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 /// Resolved hardware-optimal kernel choices applied directly to `EncoderWeights` at load time.
 #[derive(Clone, Debug, Default)]
