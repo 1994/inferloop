@@ -1,4 +1,5 @@
 use super::*;
+use infer_core::ErrorCode;
 
 #[test]
 fn greedy_preserves_ties_signed_zero_and_rejects_nonfinite_tail() -> Result<()> {
@@ -113,14 +114,11 @@ fn repeated_sampling_preserves_allocations_and_greedy_ties_use_lowest_token() ->
         ..Sampling::default()
     };
     sample_reusing(&logits, &sampling, 1, 0, &mut scratch)?;
-    let pointers = (scratch.candidates.as_ptr(), scratch.weights.as_ptr());
+    let pointers = scratch.candidates.as_ptr();
     for position in 1..128 {
         sampling.top_k = Some(7);
         sample_reusing(&logits, &sampling, 1, position, &mut scratch)?;
-        assert_eq!(
-            (scratch.candidates.as_ptr(), scratch.weights.as_ptr()),
-            pointers
-        );
+        assert_eq!(scratch.candidates.as_ptr(), pointers);
     }
     assert_eq!(sample(&logits, &Sampling::default(), 1, 0)?, 0);
     assert!(sample(&[f32::NAN], &sampling, 1, 0).is_err());
@@ -210,7 +208,6 @@ fn constrained_greedy_excludes_forbidden_maxima_and_eos() -> Result<()> {
         );
     }
     assert_eq!(scratch.candidates.capacity(), 0);
-    assert_eq!(scratch.weights.capacity(), 0);
     Ok(())
 }
 
@@ -463,11 +460,7 @@ fn changing_prefix_masks_do_not_leak_candidates_or_grow_warmed_storage() -> Resu
     };
     let mut scratch = SamplingWorkspace::with_capacity(logits.len())?;
     sample_with_history(&logits, &sampling, 1, 0, history, &mut scratch)?;
-    let pointers = (
-        scratch.candidates.as_ptr(),
-        scratch.weights.as_ptr(),
-        scratch.seen.as_ptr(),
-    );
+    let pointers = (scratch.candidates.as_ptr(), scratch.seen.as_ptr());
     for position in 0..128 {
         let words = if position % 2 == 0 {
             [0b10, 0]
@@ -481,11 +474,7 @@ fn changing_prefix_masks_do_not_leak_candidates_or_grow_warmed_storage() -> Resu
             expected
         );
         assert_eq!(
-            (
-                scratch.candidates.as_ptr(),
-                scratch.weights.as_ptr(),
-                scratch.seen.as_ptr()
-            ),
+            (scratch.candidates.as_ptr(), scratch.seen.as_ptr()),
             pointers
         );
     }
@@ -552,11 +541,7 @@ fn verify_one_hot_preserves_exact_marginal_distribution_and_reuses_workspace() -
     let mut scratch = SamplingWorkspace::with_capacity(logits.len())?;
     // Warm the workspace once so pointer stability verifies zero per-step reallocation.
     let _ = verify_one_hot(&logits, &sampling, history, 0, (0.5, 0.5), &mut scratch)?;
-    let pointers = (
-        scratch.candidates.as_ptr(),
-        scratch.weights.as_ptr(),
-        scratch.seen.as_ptr(),
-    );
+    let pointers = (scratch.candidates.as_ptr(), scratch.seen.as_ptr());
 
     // Integrate over a uniform 2D grid of `(acceptance, correction)` to verify that every
     // candidate (in-support, top-1, and filtered-out) yields the exact target marginal `expected`.
@@ -587,11 +572,7 @@ fn verify_one_hot_preserves_exact_marginal_distribution_and_reuses_workspace() -
             }
         }
         assert_eq!(
-            (
-                scratch.candidates.as_ptr(),
-                scratch.weights.as_ptr(),
-                scratch.seen.as_ptr()
-            ),
+            (scratch.candidates.as_ptr(), scratch.seen.as_ptr()),
             pointers
         );
         for (token, (&count, &prob)) in counts.iter().zip(&expected).enumerate() {
@@ -603,4 +584,201 @@ fn verify_one_hot_preserves_exact_marginal_distribution_and_reuses_workspace() -
         }
     }
     Ok(())
+}
+
+/// Vocabulary larger than several ranking rounds, so draws cross round boundaries.
+const WIDE_VOCABULARY: usize = 5_000;
+
+/// Deterministic logits on a coarse grid, so many tokens tie and order falls to token index.
+fn wide_logits(seed: u64) -> Vec<f32> {
+    (0..WIDE_VOCABULARY as u64)
+        .map(|index| {
+            let level = (index.wrapping_mul(2_654_435_761) ^ seed).rem_euclid(97);
+            f32::from(u16::try_from(level).unwrap_or(0)) / 16.0
+        })
+        .collect()
+}
+
+/// Full-sort reference of the filtered distribution: retained tokens in sampling order with
+/// their unnormalized weights.
+fn reference_filtered(logits: &[f32], sampling: &Sampling) -> Vec<(usize, f64)> {
+    let mut candidates: Vec<_> = logits.iter().copied().enumerate().collect();
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    if let Some(k) = sampling.top_k {
+        candidates.truncate(k);
+    }
+    let maximum = f64::from(candidates[0].1);
+    let mut weighted: Vec<(usize, f64)> = candidates
+        .iter()
+        .map(|(index, logit)| {
+            let weight = ((f64::from(*logit) - maximum) / f64::from(sampling.temperature)).exp();
+            (*index, weight)
+        })
+        .filter(|(_, weight)| *weight >= f64::from(sampling.min_p))
+        .collect();
+    let threshold = weighted.iter().map(|(_, w)| w).sum::<f64>() * f64::from(sampling.top_p);
+    let mut cumulative = 0.0;
+    let mut retained = weighted.len();
+    for (position, (_, weight)) in weighted.iter().enumerate() {
+        cumulative += weight;
+        if sampling.top_p < 1.0 && cumulative >= threshold {
+            retained = position + 1;
+            break;
+        }
+    }
+    weighted.truncate(retained);
+    weighted
+}
+
+fn reference_draw(weighted: &[(usize, f64)], uniform: f64) -> Result<u32> {
+    let sum: f64 = weighted.iter().map(|(_, w)| w).sum();
+    let mut cumulative = 0.0;
+    for (index, weight) in weighted {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the reference rounds each probability to F32 as the sampling contract does"
+        )]
+        let probability = (weight / sum) as f32;
+        cumulative += f64::from(probability);
+        if uniform < cumulative {
+            return token(*index);
+        }
+    }
+    token(
+        weighted
+            .last()
+            .ok_or_else(|| Error::invariant("empty reference"))?
+            .0,
+    )
+}
+
+#[test]
+fn wide_vocabularies_draw_past_the_first_ranking_round_like_a_full_sort() -> Result<()> {
+    let mut scratch = SamplingWorkspace::with_capacity(WIDE_VOCABULARY)?;
+    for seed in 0..8_u64 {
+        let logits = wide_logits(seed);
+        // High temperature flattens the distribution, so draws walk thousands of candidates.
+        for (temperature, top_k, top_p, min_p) in [
+            (0.7, None, 1.0, 0.0),
+            (8.0, None, 1.0, 0.0),
+            (8.0, None, 0.97, 0.0),
+            (8.0, Some(3_000), 0.9, 0.5),
+            (1.5, Some(600), 1.0, 0.01),
+            // Weights span exp(-6/8)..1 here, so min-p drops the lower third without top-k.
+            (8.0, None, 1.0, 0.6),
+            (8.0, None, 0.8, 0.6),
+        ] {
+            let sampling = Sampling {
+                seed,
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                ..Sampling::default()
+            };
+            let weighted = reference_filtered(&logits, &sampling);
+            let expected = probabilities(&logits, &sampling, SamplingHistory::default())?;
+            let sum: f64 = weighted.iter().map(|(_, w)| w).sum();
+            for (index, weight) in &weighted {
+                assert!((expected[*index] - weight / sum).abs() < 1e-12);
+            }
+            let retained = expected.iter().filter(|p| **p > 0.0).count();
+            assert_eq!(retained, weighted.len());
+            for position in 0..64 {
+                assert_eq!(
+                    sample_reusing(&logits, &sampling, seed, position, &mut scratch)?,
+                    reference_draw(&weighted, random(seed, seed, position))?,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_vocabulary_rejections_draw_the_residual_in_sampling_order() -> Result<()> {
+    let logits = wide_logits(3);
+    let mut scratch = SamplingWorkspace::with_capacity(WIDE_VOCABULARY)?;
+    // Without a nucleus cut the residual walk itself ranks past the first round.
+    for top_p in [1.0, 0.95] {
+        let sampling = Sampling {
+            temperature: 8.0,
+            top_p,
+            ..Sampling::default()
+        };
+        let weighted = reference_filtered(&logits, &sampling);
+        for excluded in [0, RANK_CHUNK + 44, weighted.len() - 1] {
+            let candidate =
+                u32::try_from(weighted[excluded].0).map_err(|_| Error::invalid("token"))?;
+            let residual: Vec<_> = weighted
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| *position != excluded)
+                .map(|(_, entry)| *entry)
+                .collect();
+            let total: f64 = residual.iter().map(|(_, w)| w).sum();
+            for correction in [0.0, 0.25, 0.5, 0.75, 0.999, 1.0 - f64::EPSILON] {
+                // Acceptance above any one candidate's probability forces the residual draw.
+                let outcome = verify_one_hot(
+                    &logits,
+                    &sampling,
+                    SamplingHistory::default(),
+                    candidate,
+                    (0.999_999, correction),
+                    &mut scratch,
+                )?;
+                let mut cumulative = 0.0;
+                let expected = residual
+                    .iter()
+                    .find(|(_, weight)| {
+                        cumulative += weight;
+                        correction * total < cumulative
+                    })
+                    .map_or(residual[residual.len() - 1].0, |(index, _)| *index);
+                assert_eq!(outcome, OneHotOutcome::Replaced(token(expected)?));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_draw_past_the_rounded_mass_falls_back_to_the_last_ranked_token() -> Result<()> {
+    let logits = wide_logits(5);
+    let sampling = Sampling {
+        temperature: 8.0,
+        ..Sampling::default()
+    };
+    let weighted = reference_filtered(&logits, &sampling);
+    let mut scratch = SamplingWorkspace::with_capacity(WIDE_VOCABULARY)?;
+    prepare(
+        &logits,
+        &sampling,
+        SamplingHistory::default(),
+        None,
+        &mut scratch,
+    )?;
+    let filtered = filter(&sampling, &mut scratch)?;
+    // Above any F32-rounded cumulative mass, the draw ranks everything and takes the last.
+    let last = weighted.last().ok_or_else(|| Error::invariant("empty"))?.0;
+    assert_eq!(draw(&mut scratch, filtered, 1.0)?, token(last)?);
+    assert_eq!(reference_draw(&weighted, 1.0)?, token(last)?);
+    Ok(())
+}
+
+#[test]
+fn penalties_that_overflow_a_logit_are_rejected() {
+    let sampling = Sampling {
+        temperature: 1.0,
+        min_p: 0.5,
+        repetition_penalty: 0.5,
+        ..Sampling::default()
+    };
+    let history = SamplingHistory {
+        prompt: &[0],
+        ..SamplingHistory::default()
+    };
+    let mut scratch = SamplingWorkspace::default();
+    let result = sample_with_history(&[f32::MAX, 0.0], &sampling, 1, 0, history, &mut scratch);
+    assert!(result.is_err_and(|error| error.code == ErrorCode::InvalidInput));
 }
