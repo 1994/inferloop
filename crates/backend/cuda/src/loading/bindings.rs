@@ -15,7 +15,7 @@ use crate::resident::exact_lm_head::ExactLmHeadIndex;
 use crate::resident::narrow_kv::NarrowElement;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::tuning::select_tiling;
-use crate::tuning::{TilingSource, TuningReport, resolve_table, shipped_table, table_path};
+use crate::tuning::{TilingSource, TuningReport, TuningStore, resolve_table, shipped_table};
 use crate::{
     device::CudaDevice,
     resident::{FusionWeights, ProgramWeights, PromptScratchRegistry},
@@ -37,7 +37,7 @@ pub(super) fn load(
     options: &LoadOptions,
     padding: &HeadPadding,
 ) -> Result<(ProgramWeights, Option<Draft>, TuningReport)> {
-    let path = table_path();
+    let path = options.tuning_table.clone();
     let mut tuning = TuningReport::default();
     let table = match resolve_table(path.as_deref()) {
         Ok(table) => table,
@@ -112,7 +112,9 @@ pub(super) fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> Progr
     ProgramWeights {
         kernels: device.kernels(),
         autotune: options.autotune,
-        resident_tuning: Arc::new(ResidentTuningSession::default()),
+        resident_tuning: Arc::new(ResidentTuningSession::with_store(TuningStore::at(
+            options.tuning_table.clone(),
+        ))),
         batch_width: options.verification_width.max(
             if options.prefill_width == FUSED_VERIFY_LANES {
                 FUSED_VERIFY_LANES

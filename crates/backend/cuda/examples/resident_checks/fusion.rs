@@ -3,6 +3,7 @@ use infer_backend_cuda::mlp::Matrix;
 use infer_backend_cuda::resident::NarrowElement;
 use infer_backend_cuda::strategy::default_tiling;
 use infer_backend_cuda::tuning::resident_gemm::ResidentTuningSession;
+use infer_backend_cuda::tuning::{TuningStore, table_path_from};
 use infer_backend_cuda::{
     device::CudaDevice,
     mlp::ProjectionWeight,
@@ -15,6 +16,7 @@ use infer_ir::{
 };
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::env::var_os;
 use std::sync::Arc;
 
 pub fn run(device: &CudaDevice) -> Result<()> {
@@ -103,7 +105,9 @@ fn weights(device: &CudaDevice, d: usize, id: TensorId) -> Result<ProgramWeights
         mrope: false,
         prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
-        resident_tuning: Arc::new(ResidentTuningSession::default()),
+        resident_tuning: Arc::new(ResidentTuningSession::with_store(TuningStore::at(
+            table_path_from(var_os),
+        ))),
         chunked_recurrent: false,
         batch_width: 0,
         prefill_width: 1,

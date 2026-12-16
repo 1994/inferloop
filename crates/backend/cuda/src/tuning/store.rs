@@ -9,7 +9,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::env::var_os;
+use std::ffi::OsString;
 use std::fs::{OpenOptions, create_dir_all, read_to_string, remove_file, rename};
 use std::io::{Error as IoError, Result as IoResult, Write};
 use std::path::{Path, PathBuf};
@@ -251,27 +253,45 @@ impl TilingTable {
     }
 }
 
-/// Derive the machine-local tuning table path.
+/// Variable naming the user cache root under which the default table lives.
+pub const CACHE_HOME_VAR: &str = "XDG_CACHE_HOME";
+/// Variable naming the home directory whose `.cache` is the fallback cache root.
+pub const HOME_VAR: &str = "HOME";
+
+/// Derive the machine-local tuning table path from the caller's variables.
+///
+/// The library reads no process environment: a command-line tool passes `std::env::var_os`, and
+/// the result reaches the backend as `LoadOptions::tuning_table`. An explicit
+/// `INFER_CUDA_TUNING_TABLE` wins; otherwise the table lives under the user cache root. Empty
+/// values count as unset.
 #[must_use]
-pub fn table_path() -> Option<PathBuf> {
-    if let Some(explicit) = var_os(TUNING_TABLE_ENV).filter(|value| !value.is_empty()) {
+pub fn table_path_from(lookup: impl Fn(&'static str) -> Option<OsString>) -> Option<PathBuf> {
+    let set = |name| lookup(name).filter(|value| !value.is_empty());
+    if let Some(explicit) = set(TUNING_TABLE_ENV) {
         return Some(PathBuf::from(explicit));
     }
-    let root = var_os("XDG_CACHE_HOME")
-        .filter(|value| !value.is_empty())
+    let root = set(CACHE_HOME_VAR)
         .map(PathBuf::from)
-        .or_else(|| var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
+        .or_else(|| lookup(HOME_VAR).map(|home| PathBuf::from(home).join(".cache")))?;
     Some(root.join("infer-cuda").join("tuning.json"))
 }
 
 static LOADED_TABLE: Mutex<Option<(PathBuf, Option<Arc<TilingTable>>)>> = Mutex::new(None);
 
-/// Load the configured tuning table once per process path; an absent file yields `None`.
+/// The table a test process's environment names, as the CLI would derive it.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn machine_table_path() -> Option<PathBuf> {
+    table_path_from(var_os)
+}
+
+/// Load the tuning table at `path` once per process path; no path or an absent file yields
+/// `None`.
 ///
 /// # Errors
 /// Rejects unreadable or malformed tables instead of silently ignoring them.
 pub fn resolve_table(path: Option<&Path>) -> Result<Option<Arc<TilingTable>>> {
-    let Some(path) = path.map(Path::to_path_buf).or_else(table_path) else {
+    let Some(path) = path.map(Path::to_path_buf) else {
         return Ok(None);
     };
     let cached = LOADED_TABLE
@@ -401,16 +421,17 @@ pub struct TuningStore {
 }
 
 impl TuningStore {
-    /// Store backed by the configured machine-local cache path.
-    #[must_use]
-    pub fn machine_local() -> Self {
-        Self { path: table_path() }
-    }
-
-    /// Store backed by an explicit optional file path (for isolated tests or dry runs).
+    /// Store backed by `path`, the table the load was configured with; `None` disables the
+    /// machine-local table.
     #[must_use]
     pub const fn at(path: Option<PathBuf>) -> Self {
         Self { path }
+    }
+
+    /// The table this store reads and writes, if any.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Resolve a matching record when `persistable` is true and the record satisfies `valid`.

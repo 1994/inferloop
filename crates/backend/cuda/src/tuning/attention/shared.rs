@@ -12,7 +12,6 @@ use crate::tuning::qualify::{Case, Qualification};
 use crate::tuning::resolve_table;
 use crate::tuning::search;
 use crate::tuning::shipped_table;
-use crate::tuning::table_path;
 use crate::{device::CudaDevice, tuning::resident_gemm::ResidentTuningSession};
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
@@ -121,7 +120,7 @@ fn resolve(
     {
         return Ok(entry.selected);
     }
-    let path = table_path();
+    let path = session.store().path().map(Path::to_path_buf);
     let local = if key.driver_build.is_some() {
         resolve_table(path.as_deref())?
     } else {

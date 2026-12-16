@@ -12,7 +12,6 @@ use crate::resident::attention_oxide::vector_identity;
 use crate::tuning::MIN_CONFIRM_SPEEDUP;
 use crate::tuning::resolve_table;
 use crate::tuning::search;
-use crate::tuning::table_path;
 use crate::{
     device::CudaDevice,
     resident::attention_mma::{
@@ -328,7 +327,7 @@ fn resolve(
     {
         return Ok(entry.selected);
     }
-    let path = table_path();
+    let path = session.store().path().map(Path::to_path_buf);
     let table = if key.driver_build.is_some() {
         resolve_table(path.as_deref())?
     } else {

@@ -3,7 +3,6 @@
 //! Platform differences stay here: callers name their invocation in opaque bytes and never see
 //! how this backend identifies a driver or device.
 use crate::device::CudaDevice;
-use crate::tuning::table_path;
 use std::fs::{read_to_string, rename, write};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
@@ -112,22 +111,21 @@ pub fn allocatable_bytes(ordinal: usize) -> Option<u64> {
         .ok()
 }
 
-fn stamp_for(invocation: &[Vec<u8>], ordinal: usize) -> Option<(PathBuf, PathBuf)> {
-    let table = table_path()?;
+fn stamp_for(table: &Path, invocation: &[Vec<u8>], ordinal: usize) -> Option<PathBuf> {
     let mut identity = invocation.to_vec();
     identity.push(device_identity(ordinal)?);
-    let stamp = stamp_path(&table, &identity);
-    Some((table, stamp))
+    Some(stamp_path(table, &identity))
 }
 
-/// The pool width a completed preparation of this invocation measured on device `ordinal`.
+/// The pool width a completed preparation of this invocation measured on device `ordinal`,
+/// stamped next to the machine-local tuning `table`.
 ///
 /// `None` when there is none, or when the device has since gained more free memory than the
 /// preparation could use ([`Prepared`]), so it must run again.
 #[must_use]
-pub fn prepared_width(invocation: &[Vec<u8>], ordinal: usize) -> Option<usize> {
-    let (table, stamp) = stamp_for(invocation, ordinal)?;
-    let prepared = read_stamp(&table, &stamp)?;
+pub fn prepared_width(table: &Path, invocation: &[Vec<u8>], ordinal: usize) -> Option<usize> {
+    let stamp = stamp_for(table, invocation, ordinal)?;
+    let prepared = read_stamp(table, &stamp)?;
     let device = CudaDevice::new(ordinal).ok()?;
     let free_bytes = device.allocatable_memory_bytes().ok()?;
     let headroom = device.profile().ok()?.device_headroom_bytes();
@@ -140,10 +138,10 @@ pub fn prepared_width(invocation: &[Vec<u8>], ordinal: usize) -> Option<usize> {
     None
 }
 
-/// Record a finished preparation on device `ordinal`. A failure only means the next start
-/// prepares again.
-pub fn record_prepared(invocation: &[Vec<u8>], ordinal: usize, prepared: Prepared) {
-    let Some((_, stamp)) = stamp_for(invocation, ordinal) else {
+/// Record a finished preparation on device `ordinal` next to the tuning `table`. A failure only
+/// means the next start prepares again.
+pub fn record_prepared(table: &Path, invocation: &[Vec<u8>], ordinal: usize, prepared: Prepared) {
+    let Some(stamp) = stamp_for(table, invocation, ordinal) else {
         return;
     };
     if let Err(error) = write_stamp(&stamp, prepared) {

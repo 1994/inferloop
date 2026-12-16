@@ -67,7 +67,7 @@ fn compare_model(operation: Operation) -> Result<()> {
             mtp_depth: 2,
             autotune: matches!(operation, Operation::Dense),
             chunked_recurrent: false,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let widths = match operation {

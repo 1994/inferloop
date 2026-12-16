@@ -154,7 +154,7 @@ fn checkpoint_pool_gemv_private_model_bits() -> Result<()> {
             prefill_width: 64,
             autotune: false,
             mtp_depth: 0,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let mut prefix = loaded.sequence(128)?;

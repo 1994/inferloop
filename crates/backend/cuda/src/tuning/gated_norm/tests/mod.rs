@@ -7,7 +7,7 @@ use std::fs::read;
 #[ignore = "cuda-bench: requires CUDA/safe-run and a private frozen tuning table; seeds measured profile"]
 fn gated_norm_profile_preserves_all_other_entries() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
-    let path = super::super::table_path()
+    let path = super::super::machine_table_path()
         .ok_or_else(|| Error::invalid("private tuning table required"))?;
     let before: serde_json::Value =
         serde_json::from_slice(&read(&path).map_err(device_error)?).map_err(device_error)?;

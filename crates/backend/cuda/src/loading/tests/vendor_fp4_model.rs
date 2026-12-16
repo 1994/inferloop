@@ -54,7 +54,7 @@ fn loaded_model(
             chunked_recurrent: true,
             attention_profile: profile,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     loaded.weights.narrow_prefill_width = narrow;
@@ -262,10 +262,11 @@ fn extra_consumer_retains_standalone(loaded: &LoadedModel) -> Result<()> {
 fn live_budget_completes_uncached_down_shapes() -> Result<()> {
     use crate::resident::nvfp4_gemm::Workspace;
     use crate::tuning::resident_gemm::{FAMILY, GemmConfig, ResidentGemmKey};
-    use crate::tuning::{resolve_table, search, table_path};
+    use crate::tuning::{machine_table_path, resolve_table, search};
     let (mut loaded, _) = loaded_model(AttentionProfile::Bf16, 1024, 64)?;
     loaded.weights.autotune = true;
-    let path = table_path().ok_or_else(|| Error::invalid("private tuning table required"))?;
+    let path =
+        machine_table_path().ok_or_else(|| Error::invalid("private tuning table required"))?;
     let before =
         resolve_table(Some(&path))?.ok_or_else(|| Error::invalid("private seed required"))?;
     for m in [64, 1024] {

@@ -10,7 +10,7 @@ fn every_explicit_prompt_bucket_resolves_with_or_without_mtp() -> Result<()> {
             let mut options = LoadOptions {
                 prefill_width,
                 mtp_depth,
-                ..LoadOptions::default()
+                ..LoadOptions::with_machine_table()
             };
             options.resolve_verification()?;
             assert_eq!(options.prefill_width, prefill_width);
@@ -28,7 +28,7 @@ fn unimplemented_prompt_widths_stay_rejected() {
     for prefill_width in [2, 31, 33, 129, 511, 513, 1023, 1025, 2049] {
         let options = LoadOptions {
             prefill_width,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         };
         assert!(options.validate().is_err(), "width {prefill_width}");
     }
@@ -54,7 +54,7 @@ fn explicit_wide_prompt_retains_narrow_tail_and_matching_mtp_draft() -> Result<(
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     assert!(!loaded.automatic_prefill);

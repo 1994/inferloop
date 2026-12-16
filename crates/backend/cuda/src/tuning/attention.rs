@@ -303,8 +303,11 @@ fn resolve(
     let hw = HardwareContext::for_device(device)?;
     let key = key(device, &hw, shape)?;
     let mut family = AttentionFamily { device, session };
-    let outcome =
-        TuningEngine::machine_local(&hw, autotune).resolve(&mut family, key, Some(memo()))?;
+    let outcome = TuningEngine::new(&hw, session.store().clone(), autotune).resolve(
+        &mut family,
+        key,
+        Some(memo()),
+    )?;
     Ok(outcome.choice)
 }
 /// Unpaired samples for the qualification families, which keep their own record shapes.

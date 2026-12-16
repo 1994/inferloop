@@ -178,12 +178,12 @@ pub struct TuningEngine<'a> {
 }
 
 impl<'a> TuningEngine<'a> {
-    /// Construct an engine using the default machine-local tuning store.
+    /// Construct an engine over `store`, the table the load was configured with.
     #[must_use]
-    pub fn machine_local(hw: &'a HardwareContext, autotune: bool) -> Self {
+    pub const fn new(hw: &'a HardwareContext, store: TuningStore, autotune: bool) -> Self {
         Self {
             hw,
-            store: TuningStore::machine_local(),
+            store,
             autotune,
         }
     }

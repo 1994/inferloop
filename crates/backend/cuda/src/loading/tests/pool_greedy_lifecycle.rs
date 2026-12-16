@@ -196,7 +196,7 @@ fn original_private_pool_gpu_greedy_lifecycle() -> Result<()> {
             autotune: false,
             mtp_depth: 0,
             prefill_width: 64,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let mut lanes = make_lanes(&loaded, &inputs)?;

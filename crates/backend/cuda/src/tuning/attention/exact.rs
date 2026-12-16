@@ -13,7 +13,6 @@ use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::tuning::resolve_table;
 use crate::tuning::search;
 use crate::tuning::shipped_table;
-use crate::tuning::table_path;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::ATTENTION_PREFILL_RUST_SIMT;
 use std::{
@@ -104,7 +103,7 @@ fn resolve(
     {
         return Ok(entry.selected);
     }
-    let path = table_path();
+    let path = session.store().path().map(Path::to_path_buf);
     let local = if key.driver_build.is_some() {
         resolve_table(path.as_deref())?
     } else {
@@ -245,7 +244,7 @@ pub(crate) fn validate_and_cache(
     let key = key(device, shape)?;
     let entry = tune(device, key.clone(), session)?
         .ok_or_else(|| Error::invalid("offline exact attention proof budget expired"))?;
-    if !valid(&entry) || !search::put(table_path().as_deref(), FAMILY, &key, &entry) {
+    if !valid(&entry) || !search::put(session.store().path(), FAMILY, &key, &entry) {
         return Err(Error::invalid(
             "offline exact attention proof could not be cached",
         ));

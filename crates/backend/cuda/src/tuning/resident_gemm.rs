@@ -113,6 +113,8 @@ pub struct ResidentTuningSession {
     recurrent_started: OnceLock<Instant>,
     attention_started: OnceLock<Instant>,
     budget: Duration,
+    /// The machine-local table every tuner of this model reads and writes.
+    store: TuningStore,
 }
 
 impl Default for ResidentTuningSession {
@@ -125,11 +127,27 @@ impl Default for ResidentTuningSession {
             recurrent_started: OnceLock::new(),
             attention_started: OnceLock::new(),
             budget: AUXILIARY_SEARCH_BUDGET,
+            store: TuningStore::at(None),
         }
     }
 }
 
 impl ResidentTuningSession {
+    /// A session whose tuners read and write `store`, the table the load was configured with.
+    #[must_use]
+    pub fn with_store(store: TuningStore) -> Self {
+        Self {
+            store,
+            ..Self::default()
+        }
+    }
+
+    /// The tuning table owner every family of this model resolves through.
+    #[must_use]
+    pub const fn store(&self) -> &TuningStore {
+        &self.store
+    }
+
     #[cfg(test)]
     pub(crate) fn for_hardware_validation() -> Self {
         Self {
@@ -848,7 +866,7 @@ fn resolve(
         shape,
         session,
     };
-    let outcome = TuningEngine::machine_local(&hw, autotune).resolve(
+    let outcome = TuningEngine::new(&hw, session.store().clone(), autotune).resolve(
         &mut family,
         key.clone(),
         Some(memo()),

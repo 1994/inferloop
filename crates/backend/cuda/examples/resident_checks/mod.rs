@@ -9,6 +9,7 @@ use infer_backend_cuda::diagnostics::GraphProfileScope;
 use infer_backend_cuda::mlp::ProjectionWeight;
 use infer_backend_cuda::resident::NarrowElement;
 use infer_backend_cuda::tuning::resident_gemm::ResidentTuningSession;
+use infer_backend_cuda::tuning::{TuningStore, table_path_from};
 use infer_backend_cuda::{
     device::CudaDevice,
     resident::{DeviceProgram, ProgramWeights, PromptScratchRegistry},
@@ -22,6 +23,7 @@ use infer_ir::{
 use infer_state::physical::{PagedRows, PhysicalTensor};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::env::var_os;
 use std::sync::Arc;
 
 #[expect(
@@ -60,7 +62,9 @@ fn empty_check_weights(device: &CudaDevice) -> ProgramWeights {
         mrope: false,
         prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
-        resident_tuning: Arc::new(ResidentTuningSession::default()),
+        resident_tuning: Arc::new(ResidentTuningSession::with_store(TuningStore::at(
+            table_path_from(var_os),
+        ))),
         chunked_recurrent: false,
         batch_width: 3,
         prefill_width: 3,

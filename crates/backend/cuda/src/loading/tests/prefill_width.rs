@@ -1,7 +1,7 @@
 //! Real checkpoint, one weight upload, distinct prompt captures and a prediction gate.
 use super::super::{LoadOptions, LoadedModel};
 use crate::resident::narrow_kv::{KvState, NarrowState};
-use crate::tuning::table_path;
+use crate::tuning::machine_table_path;
 use crate::{
     device::CudaDevice,
     resident::{BatchOutput, DeviceProgram},
@@ -367,7 +367,7 @@ fn checkpoint_prefill_64_and_256_agree_on_predictions() -> Result<()> {
     exact_profile()?;
     let path = var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?;
     let (tokens_path, tokens) = prompt()?;
-    let cache_path = table_path()
+    let cache_path = machine_table_path()
         .ok_or_else(|| Error::invalid("exact width test requires a frozen tuning table"))?;
     let cache = read(&cache_path).map_err(|error| Error::invalid(error.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
@@ -382,7 +382,7 @@ fn checkpoint_prefill_64_and_256_agree_on_predictions() -> Result<()> {
             mtp_depth: 0,
             autotune: false,
             chunked_recurrent: false,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     // Capture retains Arc-backed weight owners. Changing capture policy reuses all uploaded weights.

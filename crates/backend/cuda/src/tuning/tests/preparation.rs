@@ -2,6 +2,7 @@ use super::super::preparation::*;
 use std::env::temp_dir;
 use std::error::Error;
 use std::fs::{create_dir_all, remove_dir_all, write};
+use std::path::Path;
 use std::process::id;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,7 +36,10 @@ fn an_absent_device_has_no_identity_and_reuses_no_preparation() {
     // No host exposes this many devices, so the selected ordinal's identity cannot be named.
     const ABSENT: usize = 4096;
     assert_eq!(device_identity(ABSENT), None);
-    assert_eq!(prepared_width(&[b"serve".to_vec()], ABSENT), None);
+    assert_eq!(
+        prepared_width(Path::new("tuning.json"), &[b"serve".to_vec()], ABSENT),
+        None
+    );
 }
 
 #[test]

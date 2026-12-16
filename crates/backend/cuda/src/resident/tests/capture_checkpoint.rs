@@ -115,7 +115,7 @@ fn serial_snapshot_fusion_preserves_checkpoint_model_bits() -> Result<()> {
             verification_width: 3,
             autotune: false,
             chunked_recurrent: false,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let capacity = (tokens.len() + 64).next_power_of_two();

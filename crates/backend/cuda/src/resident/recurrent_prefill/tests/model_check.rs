@@ -44,7 +44,7 @@ fn checkpoint_ordered_recurrence_agrees_with_scalar_on_predictions() -> Result<(
             autotune: false,
             // Exercise the default exact lowering; no diagnostic algorithm switch.
             chunked_recurrent: false,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let capacity = (tokens.len() + 32).next_power_of_two();

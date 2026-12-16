@@ -34,7 +34,7 @@ fn rust_attention_preserves_checkpoint_model_bits() -> Result<()> {
             verification_width: 3,
             mtp_depth: 0,
             autotune: false,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let before = captures();
@@ -167,7 +167,7 @@ fn checkpoint_bits(pooled: bool, width: usize) -> Result<()> {
             verification_width: 3,
             mtp_depth: 0,
             autotune: false,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     loaded.weights.narrow_prefill_width = 0;

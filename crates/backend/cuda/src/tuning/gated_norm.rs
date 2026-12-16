@@ -129,7 +129,7 @@ fn resolve(
         return Ok(());
     }
     let key = Buffers::key(device, shape)?;
-    let store = TuningStore::machine_local();
+    let store = session.store().clone();
     let persistable = key.driver_build.is_some();
     let cached = store.lookup(FAMILY, &key, persistable, Entry::valid)?;
     let from_table = cached.is_some();

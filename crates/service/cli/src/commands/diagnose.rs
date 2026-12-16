@@ -10,7 +10,7 @@ use infer_backend_cuda::device::{
     CudaDevice, cuda_compatibility_matrix, format_driver_version, vendor_library_probes,
 };
 #[cfg(cuda_backend)]
-use infer_backend_cuda::tuning::{TilingTable, table_path};
+use infer_backend_cuda::tuning::{TilingTable, table_path_from};
 use infer_core::{Error, Result};
 use infer_ir::kernel_catalog::KernelSelectionStatus;
 #[cfg(native_backend)]
@@ -34,6 +34,8 @@ use infer_observe::RequestMeasurement;
 use infer_runtime::Engine;
 use serde::Serialize;
 use std::collections::BTreeMap;
+#[cfg(cuda_backend)]
+use std::env::var_os;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -351,7 +353,7 @@ fn inspect_environment(selection: &backend::Selection) -> Result<EnvironmentSect
 
 #[cfg(cuda_backend)]
 fn inspect_tuning_cache() -> TuningCacheSummary {
-    let Some(path) = table_path() else {
+    let Some(path) = table_path_from(var_os) else {
         return TuningCacheSummary {
             path: None,
             exists: false,

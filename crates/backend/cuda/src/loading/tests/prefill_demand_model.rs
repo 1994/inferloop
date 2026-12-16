@@ -2,7 +2,7 @@
 use super::super::{LoadOptions, LoadedModel};
 use super::quant_reuse_model::{greedy, outputs, program_states, prompt};
 use crate::resident::DeviceProgram;
-use crate::tuning::table_path;
+use crate::tuning::machine_table_path;
 use crate::{
     device::CudaDevice,
     resident::tests::prefill_demand::{StateDemand, with_state_prefill},
@@ -57,7 +57,8 @@ fn report(loaded: &LoadedModel) -> Result<()> {
 fn checkpoint_state_prefill_demand_preserves_complete_bits() -> Result<()> {
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
     let tokens = prompt()?;
-    let cache_path = table_path().ok_or_else(|| Error::invalid("frozen tuning table required"))?;
+    let cache_path =
+        machine_table_path().ok_or_else(|| Error::invalid("frozen tuning table required"))?;
     let cache = read(&cache_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
@@ -70,7 +71,7 @@ fn checkpoint_state_prefill_demand_preserves_complete_bits() -> Result<()> {
             verification_width: 3,
             mtp_depth: 0,
             autotune: false,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     report(&loaded)?;
@@ -165,7 +166,7 @@ fn checkpoint_state_prefill_demand_paired_cost() -> Result<()> {
     }
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
     let tokens = prompt()?;
-    let cache_path = table_path().ok_or_else(|| Error::invalid("frozen table required"))?;
+    let cache_path = machine_table_path().ok_or_else(|| Error::invalid("frozen table required"))?;
     let cache = read(&cache_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
@@ -178,7 +179,7 @@ fn checkpoint_state_prefill_demand_paired_cost() -> Result<()> {
             verification_width: 3,
             mtp_depth: 0,
             autotune: false,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     for width in [64, 256] {

@@ -92,7 +92,7 @@ fn full_model_parallel_quantization_census() -> Result<()> {
             autotune: false,
             mtp_depth: 0,
             prefill_width: width,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let before = captures();

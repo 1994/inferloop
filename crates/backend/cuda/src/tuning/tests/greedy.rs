@@ -136,7 +136,7 @@ fn greedy_real_vocabulary_search_records_verified_cold_and_warm_confirmation() -
         let entry = tune(&device, key, &session)?
             .ok_or_else(|| Error::invalid("greedy search did not complete"))?;
         assert!(entry.valid());
-        let path = super::super::table_path()
+        let path = super::super::machine_table_path()
             .ok_or_else(|| Error::invalid("greedy test requires tuning table path"))?;
         assert!(search::store(Some(&path), FAMILY, &entry));
         println!("{}", serde_json::to_string(&entry).map_err(device_error)?);

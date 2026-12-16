@@ -7,10 +7,10 @@ use crate::tuning::attention::{
     Choice, Key, Shape,
     reference::{self},
 };
+use crate::tuning::machine_table_path;
 use crate::tuning::qualify::Case;
 use crate::tuning::qualify::Times;
 use crate::tuning::search;
-use crate::tuning::table_path;
 use crate::{device::CudaDevice, tuning::resident_gemm::ResidentTuningSession};
 use infer_core::{Error, Result};
 fn shape() -> Shape {
@@ -165,7 +165,12 @@ fn hardware_wide_shared_search_and_cache_reuse() -> Result<()> {
             .ok_or_else(|| Error::invalid("wide shared KV offline proof budget expired"))?;
         assert!(valid(&entry));
         assert_eq!(entry.selected, Choice::SharedKv);
-        assert!(search::put(table_path().as_deref(), FAMILY, &key, &entry));
+        assert!(search::put(
+            machine_table_path().as_deref(),
+            FAMILY,
+            &key,
+            &entry
+        ));
         assert_eq!(
             select(&device, shape, false, &session, baseline),
             entry.selected

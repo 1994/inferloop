@@ -330,7 +330,7 @@ fn checkpoint_row_gemv_bits_and_cost() -> TestResult {
             autotune: false,
             mtp_depth: 0,
             prefill_width: 64,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     for rows in [1, 2, 3, 4, 8, 16, 18, 36, 48, 144] {
@@ -353,7 +353,7 @@ fn bounded_pool_dense_crossover_probe() -> TestResult {
             autotune: false,
             mtp_depth: 0,
             prefill_width: 64,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     for rows in [1, 4, 16, 17, 24, 45, 64] {
@@ -450,7 +450,7 @@ fn probe_rows(loaded: &LoadedModel, rows: usize) -> TestResult {
 #[ignore = "cuda-model: requires CUDA/checkpoint/private tuning cache; actual geometry selection and complete outputs"]
 fn checkpoint_selector_measures_and_reuses_complete_choices() -> TestResult {
     use crate::tuning::{
-        pool_dense, resident_gemm::ResidentTuningSession, resolve_table, search, table_path,
+        machine_table_path, pool_dense, resident_gemm::ResidentTuningSession, resolve_table, search,
     };
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
@@ -462,7 +462,7 @@ fn checkpoint_selector_measures_and_reuses_complete_choices() -> TestResult {
             autotune: false,
             mtp_depth: 0,
             prefill_width: 64,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let session = ResidentTuningSession::default();
@@ -485,7 +485,8 @@ fn checkpoint_selector_measures_and_reuses_complete_choices() -> TestResult {
             true,
             &session,
         );
-        let table = resolve_table(table_path().as_deref())?.ok_or("private tuning table absent")?;
+        let table =
+            resolve_table(machine_table_path().as_deref())?.ok_or("private tuning table absent")?;
         let entry =
             search::records::<pool_dense::Key, pool_dense::Choice>(&table, pool_dense::FAMILY)
                 .into_iter()

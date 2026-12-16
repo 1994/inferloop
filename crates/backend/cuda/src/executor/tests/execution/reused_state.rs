@@ -37,7 +37,7 @@ fn fixture() -> Result<CudaExecutor> {
             autotune: false,
             attention_profile: AttentionProfile::Canonical,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let budget = loaded
