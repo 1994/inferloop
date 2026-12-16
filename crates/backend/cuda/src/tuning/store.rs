@@ -281,7 +281,7 @@ static LOADED_TABLE: Mutex<Option<(PathBuf, Option<Arc<TilingTable>>)>> = Mutex:
 /// The table a test process's environment names, as the CLI would derive it.
 #[cfg(test)]
 #[must_use]
-pub(crate) fn machine_table_path() -> Option<PathBuf> {
+pub fn machine_table_path() -> Option<PathBuf> {
     table_path_from(var_os)
 }
 
@@ -435,6 +435,9 @@ impl TuningStore {
     }
 
     /// Resolve a matching record when `persistable` is true and the record satisfies `valid`.
+    ///
+    /// # Errors
+    /// Returns an error when the table file is unreadable or malformed.
     pub fn lookup<K, C>(
         &self,
         family: &str,
@@ -456,6 +459,10 @@ impl TuningStore {
     }
 
     /// Resolve a matching record strictly: returns an error if a matching key holds invalid evidence.
+    ///
+    /// # Errors
+    /// Returns an error when the table is unreadable or malformed, or a matching key holds
+    /// invalid evidence.
     pub fn lookup_strict<K, C>(
         &self,
         family: &str,
