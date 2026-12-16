@@ -30,6 +30,24 @@ pub enum EncoderAttentionTile {
     Compact,
 }
 
+/// The implementation that runs packed bidirectional attention.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EncoderAttentionKernel {
+    /// The project's `FlashAttention-2` tiles in `encoder-ops`, every head dimension and window.
+    #[default]
+    Native,
+    /// CUTLASS fused multi-head attention (`cutlass-fmha`): `head_dim` 64, full attention only.
+    CutlassFmha,
+}
+
+/// One packed bidirectional attention selection: the implementation and its query tile. Both
+/// implementations read the same query-tile work list, so the tile fixes its row height.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EncoderAttentionChoice {
+    pub kernel: EncoderAttentionKernel,
+    pub tile: EncoderAttentionTile,
+}
+
 /// Thread-block cooperation and vector load width for fused `RMSNorm` and post-norm-residual ops.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EncoderNormVariant {
@@ -188,7 +206,7 @@ pub struct EncoderAttentionSpec {
     pub head_dim: usize,
     pub window: usize,
     pub scale: f32,
-    pub tile: EncoderAttentionTile,
+    pub choice: EncoderAttentionChoice,
 }
 
 /// Device buffers for [`Encoder::bidirectional_attention`].

@@ -24,6 +24,7 @@
 - **prompt GEMM 的 tile 随行数分档。** 128 行 tile 让 256 行 chunk 变成两个 CTA，减少同一权重 tile 的重复读取；但不能把 decode 与验证也换成宽 tile（decode 会明显变慢）。宽窄档由自动调优在具体形状上选择。
 - **多档 prompt 图。** 在宽、窄图之间再捕获几档减半宽度的图，每块 prompt 在能容纳它的最窄图上重放；各档共享最宽档的 arena，只各自分配循环 workspace。短 prompt 的 prefill 因此显著缩短，KV 容量不变。
 - **长前缀之后的 prefill 吞吐**是多轮 agent 的主要剩余成本，应单独 profile。
+- **外部 attention 库是候选，不是默认。** CUTLASS FMHA（SM80 `mma.sync` 前向）在 SM120 的 d64 视觉编码 attention 上冷缓存快约 1.2 倍、热缓存慢约 15%，达不到冷热两种状态都要胜出的确认门，原生 FA2 tile 保持选中。它留在编码器调优的候选里，由每张卡实测决定，不按库名推定更快。
 
 ## 29.4 精度路线
 

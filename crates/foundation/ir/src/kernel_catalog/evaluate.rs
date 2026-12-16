@@ -8,6 +8,7 @@ use crate::hardware::{
 };
 use std::collections::BTreeSet;
 use std::fmt;
+use std::num::NonZeroUsize;
 
 /// Build artifacts present in this process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +78,8 @@ pub struct AttentionGeometry {
     pub lanes: usize,
     /// KV cache page size in tokens, when the step reads a paged cache.
     pub page_tokens: Option<usize>,
+    /// Sliding-window width in tokens, when the step masks keys to one; full attention is `None`.
+    pub window: Option<NonZeroUsize>,
 }
 
 /// One point a family must be resolved for: the phase, numeric contract and geometry a step
@@ -118,6 +121,7 @@ pub enum Rejection {
     HeadDim(usize),
     Lanes(usize),
     PageTokens(usize),
+    SlidingWindow(usize),
 }
 
 impl fmt::Display for Rejection {
@@ -160,6 +164,7 @@ impl fmt::Display for Rejection {
             Self::HeadDim(dim) => write!(f, "head dim {dim} not instantiated"),
             Self::Lanes(lanes) => write!(f, "{lanes} rows per launch not supported"),
             Self::PageTokens(tokens) => write!(f, "page size {tokens} not supported"),
+            Self::SlidingWindow(window) => write!(f, "sliding window of {window} not supported"),
         }
     }
 }
@@ -193,6 +198,11 @@ impl CellGeometry {
         {
             rejections.push(Rejection::PageTokens(tokens));
         }
+        if let Some(window) = shape.window
+            && !self.sliding_window
+        {
+            rejections.push(Rejection::SlidingWindow(window.get()));
+        }
     }
 
     /// Whether the query heads split evenly over the KV heads into an accepted group size.
@@ -218,6 +228,7 @@ impl CellGeometry {
             && shape
                 .page_tokens
                 .is_none_or(|tokens| self.page_tokens.contains(tokens))
+            && (shape.window.is_none() || self.sliding_window)
     }
 }
 

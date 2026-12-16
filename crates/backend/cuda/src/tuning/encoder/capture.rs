@@ -1,17 +1,19 @@
 //! Deterministic fixtures, CUDA Graph capture, output verification, and paired timing for all
 //! packed bidirectional encoder kernel families.
-use super::evidence::{Choice, Key, NORM_MAX_ERROR, SCHEMA, Shape, Trial};
+use super::evidence::{Choice, INEXACT_MAX_ERROR, Key, SCHEMA, Shape, Trial};
 use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::runtime::{Allocation, Graph, bf16};
+use crate::kernel_source::runtime::{Allocation, Graph, bf16, cutlass_fmha_image};
 use crate::tuning::hardware::HardwareContext;
 use crate::tuning::measure::measure_cold_warm;
 use crate::tuning::resident_gemm::MeasurementOrder;
+use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec, EncoderAttentionTile,
+    ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionChoice, EncoderAttentionSpec,
     EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode, EncoderQkvBuffers,
     EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps, Kernels,
 };
+use sha2::{Digest, Sha256};
 
 /// Representative packed text sequence count during load-time kernel timing.
 const TEXT_BATCH_SEQS: usize = 8;
@@ -78,11 +80,19 @@ fn weight_bf16(len: usize, seed: usize) -> Vec<bf16> {
 pub fn build_key(device: &CudaDevice, shape: Shape) -> Result<Key> {
     let hw = HardwareContext::for_device(device)?;
     let ptx_digest = device.kernels().encoder.ptx_fingerprint()?;
+    let mut kernel_fingerprint = format!("{SCHEMA}:{ptx_digest}");
+    // Only shapes whose candidates include CUTLASS depend on its module.
+    if let Shape::Attention { cutlass: true, .. } = shape {
+        let image = cutlass_fmha_image()
+            .ok_or_else(|| Error::invariant("CUTLASS admitted without its artifact"))?;
+        kernel_fingerprint.push_str(":cutlass:");
+        kernel_fingerprint.push_str(&lower_hex(&Sha256::digest(image)));
+    }
     Ok(Key {
         hardware: hw.hardware_json().to_owned(),
         driver_version: hw.driver_api(),
         driver_build: hw.driver_build_owned(),
-        kernel_fingerprint: format!("{SCHEMA}:{ptx_digest}"),
+        kernel_fingerprint,
         shape,
     })
 }
@@ -103,6 +113,10 @@ enum FixtureBuffers {
 struct AttentionBuffers {
     rows: usize,
     num_tiles: usize,
+    /// Output elements per row: `q_heads * head_dim`.
+    width: usize,
+    /// Zeros the output is reset from, so a candidate that skips rows cannot inherit them.
+    clear: Allocation<bf16>,
     out: Allocation<bf16>,
     q: Allocation<bf16>,
     k: Allocation<bf16>,
@@ -199,7 +213,17 @@ impl Fixture {
                     device.runtime().synchronize().map_err(device_error)?;
                 }
             }
-            FixtureBuffers::Attention(_) | FixtureBuffers::Qkv(_) => {}
+            FixtureBuffers::Attention(buf) => {
+                kernels.encoder.scatter_rows(
+                    stream,
+                    buf.out.operand(),
+                    buf.clear.operand(),
+                    (0, buf.rows, buf.width),
+                    EncoderBlockThreads::Threads256,
+                )?;
+                device.runtime().synchronize().map_err(device_error)?;
+            }
+            FixtureBuffers::Qkv(_) => {}
         }
         Ok(())
     }
@@ -280,6 +304,8 @@ fn alloc_attention(
     Ok(AttentionBuffers {
         rows,
         num_tiles,
+        width: q_heads * head_dim,
+        clear: rt.zeros::<bf16>(q_len).map_err(device_error)?,
         out: rt.zeros::<bf16>(q_len).map_err(device_error)?,
         q: rt.upload(pattern_bf16(q_len, 1)).map_err(device_error)?,
         k: rt.upload(pattern_bf16(kv_len, 2)).map_err(device_error)?,
@@ -473,11 +499,12 @@ fn launch_attention(
         kv_heads,
         head_dim,
         window,
+        ..
     } = shape
     else {
         return Err(Error::invariant("expected attention shape"));
     };
-    let Choice::Attention(tile) = choice else {
+    let Choice::Attention(attention) = choice else {
         return Err(Error::invalid("expected attention choice"));
     };
     kernels.encoder.bidirectional_attention(
@@ -499,7 +526,7 @@ fn launch_attention(
             head_dim,
             window,
             scale: 1.0,
-            tile: EncoderAttentionTile::from(tile),
+            choice: EncoderAttentionChoice::from(attention),
         },
     )
 }
@@ -671,28 +698,28 @@ fn launch_elementwise(
     }
 }
 
-/// Verify candidate BF16 output against baseline: exact bits for bitwise families, or bounded
-/// absolute deviation for reduction-order norm families. Returns the observed max error (`None`
-/// for exact-bit families).
-pub fn verify_output(shape: Shape, actual: &[bf16], expected: &[bf16]) -> Result<Option<f64>> {
+/// Verify candidate BF16 output against baseline: exact bits for an exact choice, or bounded
+/// absolute deviation for one that changes the reduction order. Returns the observed max error
+/// (`None` for an exact choice).
+pub fn verify_output(choice: Choice, actual: &[bf16], expected: &[bf16]) -> Result<Option<f64>> {
     if actual.len() != expected.len() {
         return Err(Error::invariant("encoder tuning output length mismatch"));
     }
-    if shape.uses_tolerance() {
+    if !choice.exact() {
         let mut max_err = 0.0f64;
         for (&a, &b) in actual.iter().zip(expected) {
             let af = f64::from(a.to_f32());
             let bf = f64::from(b.to_f32());
             if !af.is_finite() || !bf.is_finite() {
                 return Err(Error::invariant(
-                    "encoder norm candidate produced non-finite value",
+                    "encoder candidate produced non-finite value",
                 ));
             }
             max_err = max_err.max((af - bf).abs());
         }
-        if max_err >= NORM_MAX_ERROR {
+        if max_err >= INEXACT_MAX_ERROR {
             return Err(Error::invariant(format!(
-                "encoder norm candidate diverged: max_error={max_err:.6} >= {NORM_MAX_ERROR}"
+                "encoder candidate diverged: max_error={max_err:.6} >= {INEXACT_MAX_ERROR}"
             )));
         }
         return Ok(Some(max_err));

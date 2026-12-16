@@ -111,7 +111,7 @@ pub(super) fn supports_dependent_launch(ordinal: usize) -> Result<bool> {
     cached_device(ordinal)?.supports_dependent_launch()
 }
 
-fn cached_device(ordinal: usize) -> Result<Arc<Device>> {
+pub(super) fn cached_device(ordinal: usize) -> Result<Arc<Device>> {
     static DEVICES: OnceLock<Mutex<HashMap<usize, Arc<Device>>>> = OnceLock::new();
     let cache = DEVICES.get_or_init(Mutex::default);
     let poisoned = || Error::invariant("fatbin device cache poisoned");
@@ -142,6 +142,8 @@ fn load_aligned_image(device: &Device, image: &[u8]) -> Result<Module> {
 pub mod embedded {
     pub const INKLING_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inkling-ops.fatbin"));
     pub const ENCODER_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/encoder-ops.fatbin"));
+    pub const CUTLASS_FMHA: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/cutlass-fmha.fatbin"));
     pub const HYPER_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hyper-ops.fatbin"));
     pub const FLASHINFER_QSA: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/flashinfer-qsa.fatbin"));

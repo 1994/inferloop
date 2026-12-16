@@ -11,6 +11,8 @@ mod block_residual;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod core_module;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod cutlass_fmha;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod draft;
 mod driver;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]

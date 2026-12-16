@@ -52,6 +52,8 @@ pub enum KernelFramework {
     CublasLt,
     /// `FlashInfer` kernels built into a project fatbin.
     FlashInfer,
+    /// CUTLASS kernels built into a project fatbin.
+    Cutlass,
 }
 
 impl KernelFramework {
@@ -63,6 +65,7 @@ impl KernelFramework {
             Self::Cublas => "cublas",
             Self::CublasLt => "cublaslt",
             Self::FlashInfer => "flashinfer",
+            Self::Cutlass => "cutlass",
         }
     }
 }
@@ -190,6 +193,8 @@ pub struct CellGeometry {
     pub lanes: DimSet,
     /// KV cache page sizes, in tokens.
     pub page_tokens: DimSet,
+    /// Whether the cell implements sliding-window masks; full attention is always accepted.
+    pub sliding_window: bool,
 }
 
 impl CellGeometry {
@@ -201,6 +206,7 @@ impl CellGeometry {
         head_dims: DimSet::Any,
         lanes: DimSet::Any,
         page_tokens: DimSet::Any,
+        sliding_window: true,
     };
 
     /// Every dimension set holds a positive value; an empty set would reject every shape.

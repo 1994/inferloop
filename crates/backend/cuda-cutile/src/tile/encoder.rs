@@ -12,9 +12,9 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::aot::fatbin::embedded;
 use infer_cuda_kernels::contract::buffer::{Bf16, Buffer};
 use infer_cuda_kernels::contract::encoder::{
-    Conv2dGeometry, ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers, EncoderAttentionSpec,
-    EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode,
-    EncoderQkvBuffers, EncoderQkvNormRope, EncoderQkvVariant,
+    Conv2dGeometry, ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers, EncoderAttentionKernel,
+    EncoderAttentionSpec, EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant,
+    EncoderPoolMode, EncoderQkvBuffers, EncoderQkvNormRope, EncoderQkvVariant,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -593,7 +593,12 @@ impl Encoder for TileEncoder {
         buffers: EncoderAttentionBuffers<'_>,
         spec: EncoderAttentionSpec,
     ) -> Result<()> {
-        let (entry, sub_tiles, threads) = attention_launch_shape(spec.head_dim, spec.tile)?;
+        if spec.choice.kernel != EncoderAttentionKernel::Native {
+            return Err(Error::unsupported(
+                "the cuTile source runs only the native encoder attention",
+            ));
+        }
+        let (entry, sub_tiles, threads) = attention_launch_shape(spec.head_dim, spec.choice.tile)?;
         if spec.kv_heads == 0 || !spec.q_heads.is_multiple_of(spec.kv_heads) {
             return Err(Error::invalid("encoder attention head ratio"));
         }

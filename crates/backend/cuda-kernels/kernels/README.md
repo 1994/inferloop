@@ -11,7 +11,8 @@
 | 设备生命周期、buffer、CUDA Graph、调度 | Rust + CUDA Rust host runtime | 共用 stream、内存和错误处理 |
 | 通用 tile 算子、投影、融合 | cuTile Rust | 沿用现有 Cargo 工具链 |
 | 必须控制 warp、共享内存、向量访存和运算顺序的 SIMT | CUDA C++ / nvcc Fatbin | 手写 SIMT 的唯一入口；构建期编成多架构 fatbin（原生 cubin + PTX 兜底），无 C++ host runtime |
-| Attention tensor-core（Prefill / QSA） | Vendored FlashInfer v0.7.7 头文件 + C++ Wrapper (`nvcc --fatbin`) | `third_party/flashinfer` + `kernels/flashinfer-{prefill,qsa}`；通过 `tools/cuda/sync_flashinfer.py` 固定 commit 同步并校验 SHA256 |
+| Attention tensor-core（Prefill / QSA） | Vendored FlashInfer v0.7.7 头文件 + C++ Wrapper (`nvcc --fatbin`) | `third_party/flashinfer` + `kernels/flashinfer-{prefill,qsa}` |
+| 编码器双向 attention 候选 | Vendored CUTLASS v4.9.0 FMHA（SM80 `mma.sync` 前向核）+ C++ Wrapper | `third_party/cutlass` + `kernels/cutlass-fmha`；wrapper 只做参数装配，核体不改 |
 | cuBLASLt 等厂商库 | 已有 Rust adapter | 使用库算法，不复制为新的自研 kernel 系统 |
 
 `cuda-oxide`（`oxide-attention`）已退役，原有 canonical FP8 SIMT attention 及其变体
@@ -29,10 +30,10 @@
 
 | 交付 | 适用 | 制品 | 校验 |
 |---|---|---|---|
-| 构建期编译（CMake + Ninja + `build.rs`） | 19 组 CUDA C++ 内核与 FlashInfer wrapper | 源码入库，Linux `fatbin` 构建时由 CMake + Ninja 调用 `nvcc --fatbin --compress-mode=size` 编入 `OUT_DIR` 并以 `include_bytes!` 嵌入（原生 SASS cubin 含 `sm_90a`/`sm_100a`/`sm_120a` + 便携 PTX 兜底） | 12 组计算内核使用硬件默认 FFMA 生产编译参数；5 组 pinned 数值内核保留严格 IEEE 开关；FlashInfer 显式传 `--use_fast_math`；`ptxas` 门禁强制 0 B spill 与静态 0 意外 FP64 |
+| 构建期编译（CMake + Ninja + `build.rs`） | CUDA C++ 内核与第三方库 wrapper | 源码入库，Linux `fatbin` 构建时由 CMake + Ninja 调用 `nvcc --fatbin --compress-mode=size` 编入 `OUT_DIR` 并以 `include_bytes!` 嵌入（原生 SASS cubin 含 `sm_90a`/`sm_100a`/`sm_120a` + 便携 PTX 兜底） | 计算内核与 CUTLASS wrapper 使用硬件默认 FFMA 生产编译参数；5 组 pinned 数值内核保留严格 IEEE 开关；FlashInfer 显式传 `--use_fast_math`；`ptxas` 门禁强制 0 B spill 与静态 0 意外 FP64 |
 | Sidecar（`sidecar`） | `pool_gemv_bf16` 及需要按架构独立加载的 AOT cubin | 源码位于 `kernels/`，cubin 是构建产物，不入库 | 最低工具链基线，加载时校验 manifest 与 digest |
 
-活跃手写 CUDA C++ 内核与 FlashInfer wrapper 通过 `crates/backend/cuda-kernels/CMakeLists.txt` + `Ninja`（由 `build.rs` 编排）在构建期由本机/CI 的 `nvcc --fatbin --compress-mode=size` 编译为压缩多架构 fatbin，仓库内严格禁止签入任何 `.ptx`、`.cubin`、`.fatbin` 或 `.so` 产物。
+活跃手写 CUDA C++ 内核与 FlashInfer / CUTLASS wrapper 通过 `crates/backend/cuda-kernels/CMakeLists.txt` + `Ninja`（由 `build.rs` 编排）在构建期由本机/CI 的 `nvcc --fatbin --compress-mode=size` 编译为压缩多架构 fatbin，仓库内严格禁止签入任何 `.ptx`、`.cubin`、`.fatbin` 或 `.so` 产物。
 
 ## 清单与验收
 
@@ -40,25 +41,27 @@
 make list-cuda-kernels
 make check-cuda-artifacts
 make check-cuda-lint
-make check-flashinfer
+make check-vendored
 ```
 
 `tools/cuda/kernels.json` 登记空内嵌清单（禁止遗留静态 PTX）与 sidecar 构建入口；
-`crates/backend/cuda-kernels/third_party/flashinfer/upstream.json` 登记 vendored FlashInfer
-头文件清单与 SHA256，并在构建期由 `build.rs` 递归注册所有头文件的 `rerun-if-changed` 与 `INFER_FLASHINFER_REV`。
+`crates/backend/cuda-kernels/third_party/<library>/upstream.json` 登记每个 vendored 库的固定 commit、
+头文件清单与 SHA256；构建期 `build.rs` 递归注册所有头文件的 `rerun-if-changed`。
 
 所有平台检查源文件与 vendored 上游头文件哈希及 CUDA 静态 lint，不要求本机安装 CUDA Toolkit 或 GPU。
 `make check-rust` 和 `make test-cuda-hosted` 都调用同一入口。
 
 ## 重建与同步
 
-升级或重同步上游 FlashInfer 时，`sync_flashinfer.py` 会从 `kernels/flashinfer-*/*.cu` 的
-`#include <flashinfer/...>` 自动解析完整头文件依赖闭包并更新 `upstream.json`（支持 `--check-latest`
+`tools/cuda/sync_vendored.py` 为每个库（`flashinfer`、`cutlass`）登记上游地址、include 目录与所属路径；
+升级或重同步时从该库 wrapper（`kernels/flashinfer-*/*.cu`、`kernels/cutlass-*/*.cu`）的 include 解析
+完整头文件闭包并更新 `upstream.json`，校验时拒绝缺失、篡改或无 wrapper 引用的头文件（支持 `--check-latest`
 检查新版、`--from-local` 离线同步及 `--compile-check` 本地 `nvcc` 冒烟）：
 
 ```sh
-make check-flashinfer-latest
-make update-flashinfer FLASHINFER_REV=v0.7.7
+make check-vendored-latest
+make update-vendored LIBRARY=flashinfer REV=v0.7.7
+make update-vendored LIBRARY=cutlass REV=v4.9.0
 ```
 
 活跃手写 CUDA C++ 内核固定不使用 fast-math，见 [NVIDIA 浮点说明](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/mathematical-functions.html)；

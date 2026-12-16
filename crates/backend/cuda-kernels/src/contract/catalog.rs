@@ -24,11 +24,19 @@ pub const SPARSE_ATTENTION: CellFamily = CellFamily::new("sparse_attention");
 pub const DRAFT_FUSION: CellFamily = CellFamily::new("draft_fusion");
 /// Bidirectional vision encoder blocks.
 pub const ENCODER: CellFamily = CellFamily::new("encoder");
+/// Packed bidirectional attention of an encoder block.
+pub const ENCODER_ATTENTION: CellFamily = CellFamily::new("encoder_attention");
 /// Image decode-side preprocessing.
 pub const IMAGE_PREPROCESS: CellFamily = CellFamily::new("image_preprocess");
 
 /// Name of the build artifact holding the `FlashInfer` FA2 prefill kernels.
 pub const FLASHINFER_PREFILL_ARTIFACT: &str = "flashinfer-prefill";
+/// Name of the build artifact holding the CUTLASS fused multi-head attention kernels.
+pub const CUTLASS_FMHA_ARTIFACT: &str = "cutlass-fmha";
+/// The head dimension the CUTLASS attention wrappers instantiate.
+pub const CUTLASS_FMHA_HEAD_DIM: usize = 64;
+/// Head dimensions the native encoder attention tiles instantiate.
+const ENCODER_ATTENTION_HEAD_DIMS: &[usize] = &[64, 256, 512];
 /// Name of the build artifact holding the `FlashInfer` QSA sparse attention kernels.
 pub const FLASHINFER_QSA_ARTIFACT: &str = "flashinfer-qsa";
 /// Name of the build artifact holding the exact Rust SIMT FP8-KV prefill attention.
@@ -127,6 +135,7 @@ const fn simt_geometry(lanes: &'static [usize]) -> CellGeometry {
         head_dims: DimSet::OneOf(&[SIMT_HEAD_DIM]),
         lanes: DimSet::OneOf(lanes),
         page_tokens: PAGED,
+        sliding_window: true,
     }
 }
 
@@ -405,6 +414,37 @@ pub const ENCODER_OPS: KernelCell = KernelCell::new(
 )
 .serves(ENCODE, BF16);
 
+/// The project's packed `FlashAttention-2` tiles: every instantiated head dimension and window.
+pub const ENCODER_ATTENTION_NATIVE: KernelCell = KernelCell::new(
+    CellId::new("encoder_attention.native"),
+    ENCODER_ATTENTION,
+    KernelFramework::Aot,
+    "encoder_bidir_attn (FA2 tiles)",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(ENCODE, BF16)
+.accepts(CellGeometry {
+    head_dims: DimSet::OneOf(ENCODER_ATTENTION_HEAD_DIMS),
+    ..CellGeometry::ANY
+});
+
+/// CUTLASS fused multi-head attention (the SM80 `mma.sync` forward kernel) over the same work
+/// list: full attention at `head_dim` 64, any head grouping.
+pub const ENCODER_ATTENTION_CUTLASS: KernelCell = KernelCell::new(
+    CellId::new("encoder_attention.cutlass_fmha"),
+    ENCODER_ATTENTION,
+    KernelFramework::Cutlass,
+    "CUTLASS FMHA (sm80 mma.sync)",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(ENCODE, BF16)
+.accepts(CellGeometry {
+    head_dims: DimSet::OneOf(&[CUTLASS_FMHA_HEAD_DIM]),
+    sliding_window: false,
+    ..CellGeometry::ANY
+})
+.loads(CUTLASS_FMHA_ARTIFACT);
+
 pub const IMAGE_PREPROCESS_FATBIN: KernelCell = KernelCell::new(
     CellId::new("image_preprocess.fatbin"),
     IMAGE_PREPROCESS,
@@ -442,6 +482,8 @@ pub static CELLS: &[&KernelCell] = &[
     &DRAFT_FUSION_BATCHED,
     &DRAFT_FUSION_UNFUSED,
     &ENCODER_OPS,
+    &ENCODER_ATTENTION_NATIVE,
+    &ENCODER_ATTENTION_CUTLASS,
     &IMAGE_PREPROCESS_FATBIN,
 ];
 

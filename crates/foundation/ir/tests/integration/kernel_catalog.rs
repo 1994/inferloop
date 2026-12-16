@@ -9,6 +9,7 @@ use infer_ir::{
     VendorLibAvailability,
 };
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 
 const ATTENTION: CellFamily = CellFamily::new("attention");
 const AMPERE: ComputeCapability = ComputeCapability::new(8, 0);
@@ -25,7 +26,8 @@ const ALL_KV: &[KvCacheEncoding] = &[
 const PORTABLE_REQUIREMENTS: CellRequirements =
     CellRequirements::Cuda(CudaCellRequirements::portable(AMPERE, DRIVER));
 
-/// An architecture-specialized prefill: Hopper only, FP8 KV only, head dims up to 256.
+/// An architecture-specialized prefill: Hopper only, FP8 KV only, head dims up to 256, full
+/// attention only.
 const SPECIALIZED_PREFILL: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.specialized"),
     ATTENTION,
@@ -39,6 +41,7 @@ const SPECIALIZED_PREFILL: KernelCell = KernelCell::new(
     head_dims: DimSet::UpTo(256),
     lanes: DimSet::MultipleOf(64),
     page_tokens: DimSet::OneOf(&[16, 32, 64]),
+    sliding_window: false,
     ..CellGeometry::ANY
 })
 .loads(SPECIALIZED);
@@ -94,8 +97,16 @@ const fn prefill(head_dim: usize, kv: KvCacheEncoding) -> CellScenario {
             head_dim,
             lanes: 128,
             page_tokens: Some(32),
+            window: None,
         }),
     }
+}
+
+const fn sliding(mut scenario: CellScenario, window: usize) -> CellScenario {
+    if let Some(attention) = scenario.attention.as_mut() {
+        attention.window = NonZeroUsize::new(window);
+    }
+    scenario
 }
 
 #[test]
@@ -139,6 +150,10 @@ fn one_device_serves_each_phase_and_shape_from_the_cell_that_covers_it() -> Resu
         (
             prefill(512, KvCacheEncoding::Fp8E4m3),
             Rejection::HeadDim(512),
+        ),
+        (
+            sliding(prefill(128, KvCacheEncoding::Fp8E4m3), 1024),
+            Rejection::SlidingWindow(1024),
         ),
     ] {
         let resolution = catalog.resolve(&scenario, &hopper)?;
@@ -367,6 +382,7 @@ fn query_groups_must_split_evenly_within_the_bound() {
         head_dim: 128,
         lanes: 1,
         page_tokens: None,
+        window: None,
     };
     assert!(grouped.accepts(&shape(8, 2)));
     assert!(!grouped.accepts(&shape(16, 2)));

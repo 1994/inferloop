@@ -6,11 +6,14 @@
 )]
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::bf16;
+use crate::tuning::encoder::cutlass_accepts;
 use infer_core::Result;
+use infer_cuda_kernels::contract::catalog::ENCODER_ATTENTION_CUTLASS;
 use infer_cuda_kernels::contract::{
-    ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec, EncoderAttentionTile,
-    EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode, EncoderQkvBuffers,
-    EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps,
+    ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionChoice, EncoderAttentionKernel,
+    EncoderAttentionSpec, EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant,
+    EncoderPoolMode, EncoderQkvBuffers, EncoderQkvNormRope, EncoderQkvVariant,
+    EncoderVisionRopeWarps,
 };
 
 fn to_bf16(values: &[f32]) -> Vec<bf16> {
@@ -151,15 +154,33 @@ fn check_bidir_attention_case(
     let q_dev = rt.upload(to_bf16(&q_host)).map_err(device_error)?;
     let k_dev = rt.upload(to_bf16(&k_host)).map_err(device_error)?;
     let v_dev = rt.upload(to_bf16(&v_host)).map_err(device_error)?;
-    let out_dev = rt
-        .zeros::<bf16>(total * q_heads * head_dim)
-        .map_err(device_error)?;
     let cu_dev = rt.upload(cu).map_err(device_error)?;
     let seq_idx_dev = rt.upload(work_seq).map_err(device_error)?;
     let qtile_idx_dev = rt.upload(work_qtile).map_err(device_error)?;
 
+    kernels.encoder.preload()?;
+    let tiles = [EncoderAttentionTile::Wide, EncoderAttentionTile::Compact];
+    let mut kinds = vec![EncoderAttentionKernel::Native];
+    if cutlass_accepts(q_heads, kv_heads, head_dim, window) {
+        // The precompiled source carries the CUTLASS artifact on every supported device, so a
+        // missing cell there is a failure rather than a skip; the cuTile source carries none.
+        let admitted = ENCODER_ATTENTION_CUTLASS.runs_on(&device.cell_target());
+        assert!(
+            admitted || cfg!(feature = "cuda-tile"),
+            "the CUTLASS encoder attention cell must run on this device"
+        );
+        if admitted {
+            kinds.push(EncoderAttentionKernel::CutlassFmha);
+        }
+    }
     let mut wide_bits = Vec::new();
-    for tile in [EncoderAttentionTile::Wide, EncoderAttentionTile::Compact] {
+    for choice in kinds
+        .into_iter()
+        .flat_map(|kernel| tiles.map(|tile| EncoderAttentionChoice { kernel, tile }))
+    {
+        let out_dev = rt
+            .zeros::<bf16>(total * q_heads * head_dim)
+            .map_err(device_error)?;
         kernels.encoder.bidirectional_attention(
             stream,
             EncoderAttentionBuffers {
@@ -179,19 +200,23 @@ fn check_bidir_attention_case(
                 head_dim,
                 window,
                 scale,
-                tile,
+                choice,
             },
         )?;
         rt.synchronize().map_err(device_error)?;
         let raw = rt.read(&out_dev).map_err(device_error)?;
         let got = from_bf16(&raw);
         assert_close(
-            &format!("bidir_attn d={head_dim} win={window} tile={tile:?}"),
+            &format!("bidir_attn d={head_dim} win={window} {choice:?}"),
             &got,
             &expected,
             2e-2,
         );
-        if tile == EncoderAttentionTile::Wide {
+        // Only the native tiles promise each other's bits; CUTLASS reduces in its own order.
+        if choice.kernel != EncoderAttentionKernel::Native {
+            continue;
+        }
+        if choice.tile == EncoderAttentionTile::Wide {
             wide_bits = raw.iter().map(|v| v.to_bits()).collect();
         } else {
             let compact_bits: Vec<u16> = raw.iter().map(|v| v.to_bits()).collect();
@@ -211,6 +236,15 @@ fn encoder_bidir_attention_d256_sliding_and_d512_full_match_reference() -> Resul
     // Ragged multi-sequence batch verifies zero cross-sequence leakage, multi-tile BR=64/32/16,
     // both unmasked fast paths and sliding |q-k| <= window, plus bitwise Wide == Compact equality.
     check_bidir_attention_case(&device, &[5, 73, 137], (4, 4, 64, 0), 1.0)?;
+    // Grouped heads and a non-unit scale through the CUTLASS cell's index mapping; empty
+    // sequences and lengths around the 32- and 64-row block edges.
+    check_bidir_attention_case(&device, &[1, 64, 200], (8, 2, 64, 0), 0.125)?;
+    check_bidir_attention_case(
+        &device,
+        &[0, 32, 33, 63, 64, 65, 0, 1],
+        (4, 2, 64, 0),
+        0.125,
+    )?;
     check_bidir_attention_case(&device, &[5, 73, 137], (4, 2, 256, 40), 1.0)?;
     check_bidir_attention_case(&device, &[5, 73, 137], (4, 2, 256, 0), 1.0)?;
     check_bidir_attention_case(&device, &[5, 73, 137], (4, 1, 512, 0), 1.0)?;
@@ -499,5 +533,67 @@ fn encoder_qkv_norm_rope_matches_reference() -> Result<()> {
     assert_close("qkv_norm_rope Q", &from_bf16(&query_raw), &ref_q, 2e-2);
     assert_close("qkv_norm_rope K", &from_bf16(&key_raw), &ref_k, 2e-2);
     assert_close("qkv_norm_rope V", &from_bf16(&value_raw), &ref_v, 2e-2);
+    Ok(())
+}
+
+/// The CUTLASS cell rejects every shape and operand outside its contract before launching.
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware"]
+fn cutlass_encoder_attention_rejects_unsupported_shapes_and_operands() -> Result<()> {
+    let device = CudaDevice::new(0)?;
+    let rt = device.runtime();
+    let stream = device.tile().stream_id();
+    let kernels = device.kernels();
+    kernels.encoder.preload()?;
+    let (rows, heads, head_dim) = (64, 2, 64);
+    let len = rows * heads * head_dim;
+    let data = rt.zeros::<bf16>(len + 1).map_err(device_error)?;
+    let cu = rt.upload(vec![0_u32, 64]).map_err(device_error)?;
+    let tiles = rt.upload(vec![0_u32]).map_err(device_error)?;
+    let launch =
+        |offset: usize, head_dim: usize, window: usize, (q_heads, kv_heads): (usize, usize)| {
+            let operand = data.operand().slice(offset..offset + len)?;
+            kernels.encoder.bidirectional_attention(
+                stream,
+                EncoderAttentionBuffers {
+                    out: operand,
+                    q: operand,
+                    k: operand,
+                    v: operand,
+                    cu_seqlens: cu.operand(),
+                    work_seq: tiles.operand(),
+                    work_qtile: tiles.operand(),
+                },
+                EncoderAttentionSpec {
+                    rows,
+                    num_tiles: 1,
+                    q_heads,
+                    kv_heads,
+                    head_dim,
+                    window,
+                    scale: 1.0,
+                    choice: EncoderAttentionChoice {
+                        kernel: EncoderAttentionKernel::CutlassFmha,
+                        tile: EncoderAttentionTile::Wide,
+                    },
+                },
+            )
+        };
+    // The same operands launch once every constraint holds.
+    launch(0, head_dim, 0, (heads, heads))?;
+    rt.synchronize().map_err(device_error)?;
+    assert!(
+        launch(1, head_dim, 0, (heads, heads)).is_err(),
+        "unaligned operands"
+    );
+    assert!(
+        launch(0, head_dim, 16, (heads, heads)).is_err(),
+        "sliding window"
+    );
+    assert!(launch(0, 2 * head_dim, 0, (1, 1)).is_err(), "head_dim 128");
+    assert!(
+        launch(0, head_dim, 0, (0, heads)).is_err(),
+        "no query heads"
+    );
     Ok(())
 }

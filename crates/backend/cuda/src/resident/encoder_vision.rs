@@ -11,8 +11,8 @@ use crate::loading::floats;
 use crate::tuning::encoder::{EncoderKernelPlan, Shape};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    Bf16, Buffer, ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec,
-    EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant, EncoderQkvBuffers,
+    Bf16, Buffer, ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionChoice,
+    EncoderAttentionSpec, EncoderBlockThreads, EncoderNormVariant, EncoderQkvBuffers,
     EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps, Kernels,
 };
 use infer_ir::PleVision;
@@ -196,7 +196,7 @@ impl VisionWorkspace {
 /// Pre-resolved hardware-optimal kernel choices for the vision tower (zero runtime lookup).
 #[derive(Clone, Copy, Default)]
 struct VisionKernelChoices {
-    attn_tile: EncoderAttentionTile,
+    attn_choice: EncoderAttentionChoice,
     qkv_warps: EncoderVisionRopeWarps,
     rmsnorm: EncoderNormVariant,
     post_norm_residual: EncoderNormVariant,
@@ -266,12 +266,12 @@ impl EncoderVisionWeights {
     /// Collect all distinct vision kernel shapes required by this vision tower for load-time tuning.
     pub(super) fn collect_tuning_shapes(&self, shapes: &mut BTreeSet<Shape>) {
         let cfg = &self.cfg;
-        shapes.insert(Shape::Attention {
-            q_heads: cfg.num_heads,
-            kv_heads: cfg.num_heads,
-            head_dim: cfg.head_dim,
-            window: 0,
-        });
+        shapes.insert(Shape::attention(
+            cfg.num_heads,
+            cfg.num_heads,
+            cfg.head_dim,
+            0,
+        ));
         shapes.insert(Shape::VisionQkvRope2d {
             heads: cfg.num_heads,
             head_dim: cfg.head_dim,
@@ -299,7 +299,7 @@ impl EncoderVisionWeights {
     /// Apply hardware-resolved kernel choices from `plan` onto this vision tower.
     pub(super) fn apply_kernel_plan(&mut self, plan: &EncoderKernelPlan) {
         let cfg = &self.cfg;
-        self.tuning.attn_tile = plan
+        self.tuning.attn_choice = plan
             .attention
             .get(&(cfg.num_heads, cfg.num_heads, cfg.head_dim, 0))
             .copied()
@@ -640,7 +640,7 @@ fn run_vision_layer(
             head_dim: cfg.head_dim,
             window: 0,
             scale: VISION_ATTN_SCALE,
-            tile: tuning.attn_tile,
+            choice: tuning.attn_choice,
         },
     )?;
     gemm_bf16_out(

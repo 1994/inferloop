@@ -22,7 +22,6 @@ mod capture_state_cell;
 mod conv_prefill;
 #[cfg(feature = "cuda-tile")]
 mod dense_group;
-#[cfg(feature = "cuda-tile")]
 mod encoder;
 #[cfg(feature = "cuda-tile")]
 mod encoder_graph;
