@@ -381,12 +381,45 @@ class DeviceConformanceTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             policy.check_device_conformance(root)
 
+    def test_nested_generic_bounds_are_found(self):
+        for code in (
+            "impl<T: Into<Foo>> Device for Gpu<T> {}\n",
+            "impl<F: Fn() -> u32> Device for Gpu<F> {}\n",
+        ):
+            root = self.build({self.IMPL: code})
+            with self.assertRaises(SystemExit, msg=code):
+                policy.check_device_conformance(root)
+
+    def test_an_import_without_a_call_does_not_count(self):
+        root = self.build(
+            {
+                self.IMPL: "impl Device for GpuDevice {}\n",
+                "crates/backend/gpu/tests/integration.rs": (
+                    "use infer_backend_conformance::device;\n"
+                ),
+            }
+        )
+        with self.assertRaises(SystemExit):
+            policy.check_device_conformance(root)
+
+    def test_a_braced_import_counts(self):
+        root = self.build(
+            {
+                self.IMPL: "impl Device for GpuDevice {}\n",
+                "crates/backend/gpu/tests/integration.rs": (
+                    "use infer_backend_conformance::{device::suite, lifecycle};\n"
+                    "fn t() { suite(&a, &b).unwrap(); }\n"
+                ),
+            }
+        )
+        policy.check_device_conformance(root)
+
     def test_an_integration_target_may_run_the_suite(self):
         root = self.build(
             {
                 self.IMPL: "impl Device for GpuDevice {}\n",
                 "crates/backend/gpu/tests/integration.rs": (
-                    "use infer_backend_conformance::device::suite;\n"
+                    "use infer_backend_conformance::device::suite;\nfn t() { suite(&a, &b); }\n"
                 ),
             }
         )
@@ -397,7 +430,7 @@ class DeviceConformanceTest(unittest.TestCase):
             {
                 self.IMPL: "// impl Device for Comment {}\nimpl Device for GpuDevice {}\n",
                 "crates/backend/gpu/src/device/tests/mod.rs": (
-                    "use infer_backend_conformance::device::suite;\n"
+                    "use infer_backend_conformance::device::suite;\nfn t() { suite(&a, &b); }\n"
                 ),
             }
         )

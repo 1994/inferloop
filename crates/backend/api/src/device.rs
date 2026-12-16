@@ -6,8 +6,47 @@
 //! staged host transfers a per-step path needs arrive with the executor that uses them.
 use infer_core::{Error, Result};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Called once from a driver thread after the submission behind a fence completes or fails.
+/// Source of [`DeviceIdentity`] values. A process-wide counter: identities only need to be
+/// distinct among the devices of one process, and the counter never resets.
+static NEXT_DEVICE: AtomicU64 = AtomicU64::new(0);
+
+/// Names one opened device, so its buffers and fences can reject being used on another.
+///
+/// Identities are never reused within a process, unlike addresses, so a handle that outlives
+/// its device can never match a later one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeviceIdentity(u64);
+
+impl DeviceIdentity {
+    /// A fresh identity, distinct from every other in this process.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(NEXT_DEVICE.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Require that a handle stamped with `owner` belongs to this device.
+    ///
+    /// # Errors
+    /// Rejects a handle from another device.
+    pub fn check(self, owner: Self, what: &'static str) -> Result<()> {
+        if self == owner {
+            Ok(())
+        } else {
+            Err(Error::invalid(what))
+        }
+    }
+}
+
+impl Default for DeviceIdentity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Called once after the submission behind a fence completes or fails, from a driver thread or
+/// from inside the device call that observed completion.
 ///
 /// By the time it runs, [`Device::poll`] observes the outcome; it may still run after
 /// [`Device::wait`] has returned. It must only publish state and wake its owner: no allocation,
@@ -60,8 +99,7 @@ pub trait DeviceBuffer: Clone + Send + Sync + 'static {
 /// Submissions run in submission order, and the device retains every buffer a submission uses
 /// until it completes, whether or not its fence or buffer handles are still held. Every
 /// operation validates its arguments before submitting, so a rejected call leaves no device
-/// work behind. A fence from another `Device` is rejected, and so is a buffer allocated on
-/// other hardware.
+/// work behind. Buffers and fences from another `Device` are rejected, by [`DeviceIdentity`].
 pub trait Device: Send {
     type Buffer: DeviceBuffer;
     /// One submission's completion. Dropping it neither cancels nor waits for the work.
@@ -72,8 +110,8 @@ pub trait Device: Send {
     /// A zero-filled buffer of `bytes` bytes.
     ///
     /// # Errors
-    /// Rejects zero bytes or more than [`DeviceProperties::max_buffer_bytes`], and reports an
-    /// allocation failure as a capacity error.
+    /// Rejects zero bytes as invalid input; reports more than
+    /// [`DeviceProperties::max_buffer_bytes`], or a failed allocation, as a capacity error.
     fn allocate(&self, bytes: u64) -> Result<Self::Buffer>;
 
     /// Write `source` into `destination` at `offset` once all earlier submissions have completed,
@@ -116,8 +154,8 @@ pub trait Device: Send {
     /// Rejects a foreign fence, and reports this submission's failure on the device.
     fn wait(&self, fence: &Self::Fence) -> Result<()>;
 
-    /// Device time the fence's submission took, in nanoseconds: `None` while pending or when the
-    /// device does not time submissions.
+    /// Device time the fence's submission took, in nanoseconds: `None` while pending, after a
+    /// failure, or when the device does not time submissions.
     ///
     /// # Errors
     /// Rejects a foreign fence.
@@ -142,30 +180,51 @@ pub fn checked_range(offset: u64, bytes: u64, length: u64) -> Result<u64> {
         .ok_or_else(|| Error::invalid("device range outside its buffer"))
 }
 
-/// One byte range a batch touches, for the independence check.
-struct Touch<'a, B> {
-    buffer: &'a B,
-    start: u64,
-    end: u64,
-    writes: bool,
+/// Whether two half-open byte ranges share a byte.
+const fn overlaps(first: (u64, u64), second: (u64, u64)) -> bool {
+    let (earlier, later) = if first.0 <= second.0 {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    later.0 < earlier.1
 }
 
-impl<B> Touch<'_, B> {
-    /// Whether the two half-open ranges share a byte.
-    const fn overlaps(&self, other: &Self) -> bool {
-        let (earlier, later) = if self.start <= other.start {
-            (self, other)
-        } else {
-            (other, self)
-        };
-        later.start < earlier.end
+/// The source and destination ranges of a run, both checked against their buffers.
+fn ranges<B: DeviceBuffer>(copy: &BufferCopy<'_, B>, run: &CopyRun) -> Result<[(u64, u64); 2]> {
+    if run.bytes == 0 {
+        return Err(Error::invalid("empty device copy run"));
     }
+    let source_end = checked_range(run.source_offset, run.bytes, copy.source.byte_len())?;
+    let destination_end = checked_range(
+        run.destination_offset,
+        run.bytes,
+        copy.destination.byte_len(),
+    )?;
+    Ok([
+        (run.source_offset, source_end),
+        (run.destination_offset, destination_end),
+    ])
+}
+
+/// Whether two runs conflict: either one writes a range the other touches in shared storage.
+fn conflict<B>(
+    (first, first_ranges): (&BufferCopy<'_, B>, [(u64, u64); 2]),
+    (second, second_ranges): (&BufferCopy<'_, B>, [(u64, u64); 2]),
+    same: &impl Fn(&B, &B) -> bool,
+) -> bool {
+    let [first_read, first_write] = first_ranges;
+    let [second_read, second_write] = second_ranges;
+    (overlaps(first_write, second_write) && same(first.destination, second.destination))
+        || (overlaps(first_write, second_read) && same(first.destination, second.source))
+        || (overlaps(first_read, second_write) && same(first.source, second.destination))
 }
 
 /// Validate a copy batch as every [`Device::copy`] must, before submitting any of it.
 ///
 /// `same` tells whether two handles share storage, which only the backend can know. The check
-/// compares every pair of ranges, which stays cheap for the tens of runs a batch carries.
+/// compares every pair of runs without allocating, which stays cheap for the tens of runs a
+/// batch carries.
 ///
 /// # Errors
 /// Rejects an empty batch, a copy without runs, an empty run, a range outside its buffer, and
@@ -177,42 +236,23 @@ pub fn validate_copies<B: DeviceBuffer>(
     if copies.is_empty() || copies.iter().any(|copy| copy.runs.is_empty()) {
         return Err(Error::invalid("empty device copy"));
     }
-    let runs = copies.iter().map(|copy| copy.runs.len()).sum::<usize>();
-    let mut touched = Vec::with_capacity(runs.saturating_mul(2));
-    for copy in copies {
-        for run in copy.runs {
-            if run.bytes == 0 {
-                return Err(Error::invalid("empty device copy run"));
+    for (index, copy) in copies.iter().enumerate() {
+        for (offset, run) in copy.runs.iter().enumerate() {
+            let own = ranges(copy, run)?;
+            let [read, write] = own;
+            if overlaps(read, write) && same(copy.source, copy.destination) {
+                return Err(Error::invalid("device copy run overlaps itself"));
             }
-            let source_end = checked_range(run.source_offset, run.bytes, copy.source.byte_len())?;
-            let destination_end = checked_range(
-                run.destination_offset,
-                run.bytes,
-                copy.destination.byte_len(),
-            )?;
-            touched.push(Touch {
-                buffer: copy.source,
-                start: run.source_offset,
-                end: source_end,
-                writes: false,
-            });
-            touched.push(Touch {
-                buffer: copy.destination,
-                start: run.destination_offset,
-                end: destination_end,
-                writes: true,
-            });
-        }
-    }
-    for (index, first) in touched.iter().enumerate() {
-        for second in &touched[index + 1..] {
-            if (first.writes || second.writes)
-                && first.overlaps(second)
-                && same(first.buffer, second.buffer)
-            {
-                return Err(Error::invalid(
-                    "device copy writes a range another run of the batch touches",
-                ));
+            let later_runs = copy.runs[offset + 1..].iter().map(|other| (copy, other));
+            let later_copies = copies[index + 1..]
+                .iter()
+                .flat_map(|other| other.runs.iter().map(move |run| (other, run)));
+            for (other, other_run) in later_runs.chain(later_copies) {
+                if conflict((copy, own), (other, ranges(other, other_run)?), &same) {
+                    return Err(Error::invalid(
+                        "device copy writes a range another run of the batch touches",
+                    ));
+                }
             }
         }
     }

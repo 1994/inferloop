@@ -30,6 +30,7 @@ use crate::shaders::SOURCES;
 use block::ConcreteBlock;
 use half::f16;
 use infer_core::{Error, ErrorCode, Result};
+use infer_gpu_api::DeviceIdentity;
 use infer_ir::{AffineFormat, ExecutableEncoding, GroupedIntFormat};
 use infer_kernel_api::abi::{Binding, INPUT_SLOTS, RowSpan, StorageEncoding, header};
 use metal::{
@@ -550,6 +551,8 @@ pub fn command_timing(command: &CommandBufferRef) -> (u64, u64) {
 pub struct MetalDevice {
     pub device: Device,
     pub queue: CommandQueue,
+    /// Clones share the queue, and so the identity its buffers and fences carry.
+    identity: DeviceIdentity,
     pipelines: Vec<ComputePipelineState>,
     tiled_prefill: bool,
 }
@@ -655,6 +658,7 @@ impl MetalDevice {
             queue,
             pipelines,
             tiled_prefill,
+            identity: DeviceIdentity::new(),
         })
     }
     pub fn upload(&self, data: &[f32]) -> Result<Buffer> {

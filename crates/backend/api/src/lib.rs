@@ -16,8 +16,8 @@ pub const SUBMISSION_ABI_VERSION: u32 = 1;
 pub use batches::{BatchArena, BatchLease};
 pub use descriptor::{SubmissionDescriptor, WorkDescriptor};
 pub use device::{
-    BufferCopy, CompletionWaker, CopyRun, Device, DeviceBuffer, DeviceProperties, FenceStatus,
-    checked_range, validate_copies,
+    BufferCopy, CompletionWaker, CopyRun, Device, DeviceBuffer, DeviceIdentity, DeviceProperties,
+    FenceStatus, checked_range, validate_copies,
 };
 pub use pool_demand::{LiveStates, PoolAction, PoolDemand, PoolFacts, PoolRetry, decide_pool};
 pub use room::{RoomFacts, RoomStep, next_room_step};

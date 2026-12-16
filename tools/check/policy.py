@@ -877,8 +877,11 @@ def check_paired_timing(root=ROOT, owners=None):
     print("Tuning: one paired timing frame measures every candidate")
 
 
-DEVICE_IMPL = re.compile(r"\bimpl\s*(?:<[^{;]*?>\s*)?(?:[\w:]+::)?Device\s+for\s+(\w+)")
-DEVICE_SUITE = "infer_backend_conformance::device"
+DEVICE_IMPL = re.compile(r"\bimpl\s*(?:<[^{;]*>\s*)?(?:[\w:]+::)?Device\s+for\s+(\w+)")
+DEVICE_SUITE = "infer_backend_conformance::device::suite"
+# The suite imported (directly, or through a braced group naming `device`) and then called.
+DEVICE_SUITE_USE = re.compile(r"\binfer_backend_conformance::(?:device\b|\{[^}]*\bdevice\b)")
+DEVICE_SUITE_CALL = re.compile(r"\bsuite\s*\(")
 
 
 def check_device_conformance(root=ROOT):
@@ -897,7 +900,7 @@ def check_device_conformance(root=ROOT):
         code = strip_rust_non_code(path.read_text())
         entry = crates.setdefault(crate, {"impls": [], "suite": False})
         if is_test_source(path, root):
-            entry["suite"] |= DEVICE_SUITE in code
+            entry["suite"] |= bool(DEVICE_SUITE_USE.search(code) and DEVICE_SUITE_CALL.search(code))
             continue
         for found in DEVICE_IMPL.finditer(code):
             lineno = code.count("\n", 0, found.start()) + 1
@@ -905,7 +908,7 @@ def check_device_conformance(root=ROOT):
     for crate, entry in crates.items():
         require(
             not entry["impls"] or entry["suite"],
-            f"{', '.join(entry['impls'])}: run `{DEVICE_SUITE}::suite` against this `Device` "
+            f"{', '.join(entry['impls'])}: run `{DEVICE_SUITE}` against this `Device` "
             f"in a test of {crate.as_posix()}",
         )
     print("Devices: every backend `Device` passes the shared device suite")

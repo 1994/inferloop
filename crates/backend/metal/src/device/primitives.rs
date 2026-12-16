@@ -2,23 +2,28 @@
 use super::{MetalDevice, command_timing, wake_on_completion};
 use infer_core::{Error, ErrorCode, Result};
 use infer_gpu_api::{
-    BufferCopy, CompletionWaker, Device, DeviceBuffer, DeviceProperties, FenceStatus,
-    checked_range, validate_copies,
+    BufferCopy, CompletionWaker, Device, DeviceBuffer, DeviceIdentity, DeviceProperties,
+    FenceStatus, checked_range, validate_copies,
 };
-use metal::{
-    Buffer, BufferRef, CommandBuffer, CommandBufferRef, CommandQueueRef, DeviceRef,
-    MTLCommandBufferStatus,
-};
+use metal::{Buffer, BufferRef, CommandBuffer, CommandBufferRef, MTLCommandBufferStatus};
 use objc::rc::autoreleasepool;
 use std::ptr;
 
+/// Rejection for a buffer from another [`MetalDevice`], which a different queue may be using.
+const FOREIGN_BUFFER: &str = "buffer belongs to another Metal device";
+/// Rejection for a fence from another [`MetalDevice`].
+const FOREIGN_FENCE: &str = "fence belongs to another Metal device";
+
 /// A shared-storage Metal buffer; clones retain the same allocation.
 #[derive(Clone)]
-pub struct MetalBuffer(Buffer);
+pub struct MetalBuffer {
+    buffer: Buffer,
+    owner: DeviceIdentity,
+}
 
 impl DeviceBuffer for MetalBuffer {
     fn byte_len(&self) -> u64 {
-        self.0.length()
+        self.buffer.length()
     }
 }
 
@@ -26,8 +31,7 @@ impl DeviceBuffer for MetalBuffer {
 /// it completes; dropping this handle changes nothing.
 pub struct MetalFence {
     command: CommandBuffer,
-    /// The submitting queue, compared by address only.
-    queue: usize,
+    owner: DeviceIdentity,
 }
 
 fn status(command: &CommandBufferRef) -> Result<FenceStatus> {
@@ -54,33 +58,16 @@ fn completed(command: &CommandBufferRef) -> Result<()> {
 
 fn same(a: &MetalBuffer, b: &MetalBuffer) -> bool {
     ptr::eq(
-        ptr::from_ref::<BufferRef>(&a.0),
-        ptr::from_ref::<BufferRef>(&b.0),
+        ptr::from_ref::<BufferRef>(&a.buffer),
+        ptr::from_ref::<BufferRef>(&b.buffer),
     )
 }
 
 impl MetalDevice {
-    fn queue_address(&self) -> usize {
-        ptr::from_ref::<CommandQueueRef>(&self.queue).addr()
-    }
-
-    fn own_buffer(&self, buffer: &MetalBuffer) -> Result<()> {
-        if ptr::eq(
-            ptr::from_ref::<DeviceRef>(buffer.0.device()),
-            ptr::from_ref::<DeviceRef>(&self.device),
-        ) {
-            Ok(())
-        } else {
-            Err(Error::invalid("buffer belongs to another Metal device"))
-        }
-    }
-
+    /// The command buffer behind a fence this device issued.
     fn own_fence<'a>(&self, fence: &'a MetalFence) -> Result<&'a CommandBufferRef> {
-        if fence.queue == self.queue_address() {
-            Ok(&fence.command)
-        } else {
-            Err(Error::invalid("fence belongs to another Metal queue"))
-        }
+        self.identity.check(fence.owner, FOREIGN_FENCE)?;
+        Ok(&fence.command)
     }
 }
 
@@ -101,27 +88,30 @@ impl Device for MetalDevice {
         }
         let buffer = self.allocate_bytes(bytes)?;
         Self::clear_idle(&buffer)?;
-        Ok(MetalBuffer(buffer))
+        Ok(MetalBuffer {
+            buffer,
+            owner: self.identity,
+        })
     }
 
     fn write(&self, destination: &MetalBuffer, offset: u64, source: &[u8]) -> Result<()> {
-        self.own_buffer(destination)?;
+        self.identity.check(destination.owner, FOREIGN_BUFFER)?;
         checked_range(offset, source.len() as u64, destination.byte_len())?;
         if source.is_empty() {
             return Ok(());
         }
         Device::synchronize(self)?;
-        Self::write_bytes_idle(&destination.0, offset, source)
+        Self::write_bytes_idle(&destination.buffer, offset, source)
     }
 
     fn read(&self, source: &MetalBuffer, offset: u64, destination: &mut [u8]) -> Result<()> {
-        self.own_buffer(source)?;
+        self.identity.check(source.owner, FOREIGN_BUFFER)?;
         checked_range(offset, destination.len() as u64, source.byte_len())?;
         if destination.is_empty() {
             return Ok(());
         }
         Device::synchronize(self)?;
-        Self::read_bytes_idle(&source.0, offset, destination)
+        Self::read_bytes_idle(&source.buffer, offset, destination)
     }
 
     fn copy(
@@ -130,8 +120,9 @@ impl Device for MetalDevice {
         wake: Option<CompletionWaker>,
     ) -> Result<MetalFence> {
         for copy in copies {
-            self.own_buffer(copy.source)?;
-            self.own_buffer(copy.destination)?;
+            self.identity.check(copy.source.owner, FOREIGN_BUFFER)?;
+            self.identity
+                .check(copy.destination.owner, FOREIGN_BUFFER)?;
         }
         validate_copies(copies, same)?;
         // The command buffer and encoder are autoreleased; a long-lived owner thread has no
@@ -142,9 +133,9 @@ impl Device for MetalDevice {
             for copy in copies {
                 for run in copy.runs {
                     blit.copy_from_buffer(
-                        &copy.source.0,
+                        &copy.source.buffer,
                         run.source_offset,
-                        &copy.destination.0,
+                        &copy.destination.buffer,
                         run.destination_offset,
                         run.bytes,
                     );
@@ -159,7 +150,7 @@ impl Device for MetalDevice {
         });
         Ok(MetalFence {
             command,
-            queue: self.queue_address(),
+            owner: self.identity,
         })
     }
 
