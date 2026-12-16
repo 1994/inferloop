@@ -1,3 +1,4 @@
+mod device_primitives;
 mod kernel_optimizations;
 use super::*;
 use crate::constants::{

@@ -877,6 +877,43 @@ def check_paired_timing(root=ROOT, owners=None):
     print("Tuning: one paired timing frame measures every candidate")
 
 
+DEVICE_IMPL = re.compile(r"\bimpl\s*(?:<[^{;]*>\s*)?(?:[\w:]+::)?Device\s+for\s+(\w+)")
+DEVICE_SUITE = "infer_backend_conformance::device::suite"
+# The suite imported (directly, or through a braced group naming `device`) and then called.
+DEVICE_SUITE_USE = re.compile(r"\binfer_backend_conformance::(?:device\b|\{[^}]*\bdevice\b)")
+DEVICE_SUITE_CALL = re.compile(r"\bsuite\s*\(")
+
+
+def check_device_conformance(root=ROOT):
+    """Every backend's `Device` passes the one shared device suite.
+
+    The suite is where ordering, validation-before-submit, fence and retention rules are checked
+    once; an implementation without it can drift from the contract with nothing failing.
+    """
+    crates = {}
+    for path in sorted((root / "crates/backend").rglob("*.rs")):
+        rel = path.relative_to(root)
+        top = next((part for part in ("src", "tests") if part in rel.parts), None)
+        if top is None:
+            continue
+        crate = Path(*rel.parts[: rel.parts.index(top)])
+        code = strip_rust_non_code(path.read_text())
+        entry = crates.setdefault(crate, {"impls": [], "suite": False})
+        if is_test_source(path, root):
+            entry["suite"] |= bool(DEVICE_SUITE_USE.search(code) and DEVICE_SUITE_CALL.search(code))
+            continue
+        for found in DEVICE_IMPL.finditer(code):
+            lineno = code.count("\n", 0, found.start()) + 1
+            entry["impls"].append(f"{rel.as_posix()}:{lineno}")
+    for crate, entry in crates.items():
+        require(
+            not entry["impls"] or entry["suite"],
+            f"{', '.join(entry['impls'])}: run `{DEVICE_SUITE}` against this `Device` "
+            f"in a test of {crate.as_posix()}",
+        )
+    print("Devices: every backend `Device` passes the shared device suite")
+
+
 EMBEDDED_PATH = re.compile(
     r"(?<![\w:$])((?:(?:crate|super|self|[a-z_][a-z0-9_]*)::){2,})([A-Za-z_]\w*)"
 )
@@ -1006,6 +1043,7 @@ if __name__ == "__main__":
     check_env_reads()
     check_error_text_decisions()
     check_paired_timing()
+    check_device_conformance()
     check_embedded_paths()
     check_typed_api_json()
     check_no_checked_in_gpu_binaries()

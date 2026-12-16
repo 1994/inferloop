@@ -33,7 +33,7 @@
     "backend/metal": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 24,
+      "src_near": 25,
       "tests": 30
     },
     "diagnostics/diagnose": {
@@ -204,6 +204,12 @@
       "src_near": 0,
       "tests": 7
     },
+    "testing/backend/conformance": {
+      "benches": 0,
+      "src_inline": 0,
+      "src_near": 0,
+      "tests": 2
+    },
     "testing/cpu/reference-ops": {
       "benches": 0,
       "src_inline": 0,
@@ -288,11 +294,11 @@
     }
   ],
   "totals": {
-    "all": 2006,
+    "all": 2009,
     "benches": 0,
-    "src": 1475,
+    "src": 1476,
     "src_inline": 0,
-    "src_near": 1475,
-    "tests": 531
+    "src_near": 1476,
+    "tests": 533
   }
 }
