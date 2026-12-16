@@ -29,9 +29,7 @@ pub fn run() -> Result<(), Box<dyn StdError>> {
         .nth(1)
         .ok_or_else(|| Error::invalid("model path required"))?;
     CudaDevice::enable_kernel_cache()?;
-    if let Some(directory) = kernel_identity_dir_from(var_os) {
-        CudaDevice::enable_identity_cache(&directory);
-    }
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let assets = infer_model_providers::open_text_assets(&root, 4096)?;
     let prompt = prompt(&assets)?;
     let loaded = LoadedModel::open(

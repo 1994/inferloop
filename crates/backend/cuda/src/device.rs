@@ -281,10 +281,10 @@ impl CudaDevice {
 
     /// Remember the kernel identities tuning records are keyed by in `directory`, scoped to this
     /// driver, so warm starts of this executable skip lowering; each identity names its device,
-    /// so any ordinal reuses its own. Without a usable directory identities are derived each
-    /// time.
-    pub fn enable_identity_cache(directory: &Path) {
-        if let Some(scope) = driver_identity() {
+    /// so any ordinal reuses its own. Without a usable directory (or with `None`) identities are
+    /// derived each time.
+    pub fn enable_identity_cache(directory: Option<&Path>) {
+        if let (Some(directory), Some(scope)) = (directory, driver_identity()) {
             jit::enable_identity_cache(&scope, directory);
         }
     }

@@ -27,9 +27,7 @@ use std::ops::Range;
 fn main() -> Result<(), Box<dyn StdError>> {
     let root = args().nth(1).ok_or_else(|| Error::invalid("gguf path"))?;
     CudaDevice::enable_kernel_cache()?;
-    if let Some(directory) = kernel_identity_dir_from(var_os) {
-        CudaDevice::enable_identity_cache(&directory);
-    }
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let device = CudaDevice::new(0)?;
     let loaded = LoadedModel::open(
         default_registry()?,

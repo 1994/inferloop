@@ -342,9 +342,7 @@ fn add_rope(device: &CudaDevice, op: &TensorOp, weights: &mut ProgramWeights) ->
 
 pub fn run() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
-    if let Some(directory) = kernel_identity_dir_from(var_os) {
-        CudaDevice::enable_identity_cache(&directory);
-    }
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let device = CudaDevice::new(0)?;
     fusion::run(&device)?;
     projections(&device)?;

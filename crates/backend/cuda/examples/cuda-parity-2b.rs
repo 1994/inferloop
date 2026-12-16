@@ -40,9 +40,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
 
     let (root, reference_path) = paths()?;
     CudaDevice::enable_kernel_cache()?;
-    if let Some(directory) = kernel_identity_dir_from(var_os) {
-        CudaDevice::enable_identity_cache(&directory);
-    }
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let loaded = LoadedModel::open(
         default_registry()?,
         device_of(&root)?,

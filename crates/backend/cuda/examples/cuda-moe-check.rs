@@ -30,9 +30,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let golden: Golden = serde_json::from_slice(&read(Path::new(&root).join("golden.json"))?)?;
     reference_graph(&root, &golden)?;
     CudaDevice::enable_kernel_cache()?;
-    if let Some(directory) = kernel_identity_dir_from(var_os) {
-        CudaDevice::enable_identity_cache(&directory);
-    }
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let loaded = LoadedModel::open(
         default_registry()?,
         CudaDevice::new(0)?,

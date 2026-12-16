@@ -103,9 +103,7 @@ fn load_once(
     let started = Instant::now();
     CudaDevice::check_runtime_prerequisites()?;
     CudaDevice::enable_kernel_cache()?;
-    if let Some(directory) = kernel_identity_dir_from(var_os) {
-        CudaDevice::enable_identity_cache(&directory);
-    }
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let device = open_device(selection.device)?;
     let (_, total) = device.memory_info()?;
     // A retry may reuse freed blocks still reserved in this context's pool.

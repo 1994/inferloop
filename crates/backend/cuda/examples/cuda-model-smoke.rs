@@ -15,9 +15,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     use std::time::Instant;
     let options = Options::parse();
     CudaDevice::enable_kernel_cache()?;
-    if let Some(directory) = kernel_identity_dir_from(var_os) {
-        CudaDevice::enable_identity_cache(&directory);
-    }
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     if options.dataset.is_some() {
         return model_smoke::suite::run(&options);
     }

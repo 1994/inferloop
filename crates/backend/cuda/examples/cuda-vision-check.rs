@@ -43,9 +43,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         None => 0,
     };
     CudaDevice::enable_kernel_cache()?;
-    if let Some(directory) = kernel_identity_dir_from(var_os) {
-        CudaDevice::enable_identity_cache(&directory);
-    }
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let device = CudaDevice::new(0)?;
     let mut package = QuantizedPackage::open_with(default_registry()?, &root, ModelId::ONE)?;
     let encoder = package
