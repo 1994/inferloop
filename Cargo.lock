@@ -1622,6 +1622,7 @@ name = "infer-backend-conformance"
 version = "0.1.0"
 dependencies = [
  "infer-core",
+ "infer-gpu-api",
  "infer-ir",
  "infer-spi",
 ]
@@ -1670,6 +1671,7 @@ dependencies = [
  "infer-compiler",
  "infer-core",
  "infer-format",
+ "infer-gpu-api",
  "infer-ir",
  "infer-kernel-api",
  "infer-model-providers",

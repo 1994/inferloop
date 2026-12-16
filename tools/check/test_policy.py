@@ -349,5 +349,48 @@ class PairedTimingTest(unittest.TestCase):
         policy.check_paired_timing()
 
 
+
+class DeviceConformanceTest(unittest.TestCase):
+    IMPL = "crates/backend/gpu/src/device.rs"
+
+    def build(self, files: dict[str, str]) -> Path:
+        root = Path(tempfile.mkdtemp())
+        for rel, code in files.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(code)
+        return root
+
+    def test_an_implementation_without_the_suite_fails(self):
+        root = self.build({self.IMPL: "impl infer_gpu_api::Device for GpuDevice {}\n"})
+        with self.assertRaises(SystemExit) as raised:
+            policy.check_device_conformance(root)
+        self.assertIn("device.rs:1", str(raised.exception))
+
+    def test_a_suite_in_another_crate_does_not_count(self):
+        root = self.build(
+            {
+                self.IMPL: "impl Device for GpuDevice {}\n",
+                "crates/backend/other/src/tests/mod.rs": "use infer_backend_conformance::device;\n",
+            }
+        )
+        with self.assertRaises(SystemExit):
+            policy.check_device_conformance(root)
+
+    def test_an_implementation_with_the_suite_passes(self):
+        root = self.build(
+            {
+                self.IMPL: "// impl Device for Comment {}\nimpl Device for GpuDevice {}\n",
+                "crates/backend/gpu/src/device/tests/mod.rs": (
+                    "use infer_backend_conformance::device::suite;\n"
+                ),
+            }
+        )
+        policy.check_device_conformance(root)
+
+    def test_the_tree_passes(self):
+        policy.check_device_conformance()
+
+
 if __name__ == "__main__":
     unittest.main()

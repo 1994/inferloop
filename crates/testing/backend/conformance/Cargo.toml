@@ -11,5 +11,6 @@ workspace = true
 
 [dependencies]
 infer-core.workspace = true
+infer-gpu-api.workspace = true
 infer-ir.workspace = true
 infer-spi.workspace = true

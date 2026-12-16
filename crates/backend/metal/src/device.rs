@@ -38,6 +38,7 @@ use metal::{
 };
 use std::borrow::Cow;
 use std::sync::Arc;
+mod primitives;
 mod timestamps;
 use std::fmt::Write as _;
 use std::ptr::copy_nonoverlapping;
@@ -809,6 +810,30 @@ impl MetalDevice {
         }
         Ok(())
     }
+    /// Copy `output.len()` bytes from `buffer` at `offset`, after the caller's fence.
+    ///
+    /// # Errors
+    /// Rejects a range outside the buffer.
+    pub fn read_bytes_idle(buffer: &BufferRef, offset: u64, output: &mut [u8]) -> Result<()> {
+        if offset
+            .checked_add(output.len() as u64)
+            .is_none_or(|end| end > buffer.length())
+        {
+            return Err(Error::invalid("Metal readback bounds"));
+        }
+        let offset = usize::try_from(offset)
+            .map_err(|_| Error::invalid("Metal readback offset exceeds address space"))?;
+        // SAFETY: The checked range lies inside the retained shared allocation, which has no
+        // device writer under the caller's fence; `output` is a distinct host slice.
+        unsafe {
+            copy_nonoverlapping(
+                buffer.contents().cast::<u8>().wrapping_add(offset),
+                output.as_mut_ptr(),
+                output.len(),
+            );
+        }
+        Ok(())
+    }
     /// Caller has checked all execution and transfer fences for this private shared buffer.
     pub fn clear_idle(buffer: &BufferRef) -> Result<()> {
         let length = usize::try_from(buffer.length())
@@ -837,12 +862,7 @@ impl MetalDevice {
             ));
         }
         let buffer = self.allocate_bytes(bytes.max(F32_BYTES) as u64)?;
-        let length = usize::try_from(buffer.length())
-            .map_err(|_| Error::invalid("allocation exceeds address space"))?;
-        // SAFETY: This unpublished shared allocation is idle, retained, and valid for its full byte length.
-        unsafe {
-            write_bytes(buffer.contents().cast::<u8>(), 0, length);
-        }
+        Self::clear_idle(&buffer)?;
         Ok(buffer)
     }
     pub fn simd_width(&self) -> u32 {

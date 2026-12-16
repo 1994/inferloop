@@ -80,12 +80,22 @@ dense dataflow kernel 的参数在 `infer-kernel-api` 的 `abi` 模块定义一�
 
 | 必须实现 | 内容 |
 |---|---|
-| 设备原语 | buffer 分配（device / shared / pinned host）、异步拷贝、队列提交、fence（poll 与完成回调唤醒 owner）、设备属性（内存、带宽、各 dtype 算力、SIMD 宽度） |
+| 设备原语 | `infer_gpu_api::Device`：buffer 分配、空闲时读写、批量异步拷贝、按提交返回的 fence（poll、wait、完成回调唤醒 owner、设备耗时）、设备属性；见下文“设备原语契约” |
 | 可选能力 | 图录制与回放、时间戳采样 |
 | kernel | 对平台层定义的每个 kernel ABI 给出实现并注册（dtype、编码、形状与能力要求、可调参数） |
 | kernel 装载 | 源码或二进制到可启动对象 |
 
 执行器、批布局、KV 与前缀、准入报价、并发推导、采样、推测编排、融合识别、tuning 协议与一致性测试都由平台层提供一次。平台层的设计约束是：热路径零动态分发（执行器对设备泛型单态化，kernel 启动表在加载期解析成数组）；ABI 单一来源；按能力选择 kernel，没有匹配就在编译期报错；后端特有的整段子图优化作为“融合算子的一个 kernel”注册，不阻碍平台层。目前 CUDA 与 Metal 仍各自保留部分执行器逻辑，向平台层收敛的方向见[演进方向](../appendix/roadmap.md)。
+
+### 设备原语契约
+
+`infer_gpu_api::Device` 只描述内存、传输、完成与属性，不含 kernel 启动与图回放：
+
+- **一条有序队列。** 同一设备上的提交按提交顺序执行；`write` / `read` 在之前的所有提交完成后进行，返回时字节对后续提交可见。
+- **先校验后提交。** 越界、溢出、空拷贝和同一 buffer 内源与目标区间重叠都在提交前拒绝，被拒绝的调用不留下任何设备工作；`validate_copies` 是各实现共用的这条规则。
+- **fence 是按提交的值。** 每次 `copy` 返回自己的 fence，owner 可以同时持有多个；完成回调在创建 fence 时登记（Metal 必须在 commit 之前登记），只发布状态并唤醒 owner。丢弃 fence 既不取消也不等待工作。
+- **提交保留它用到的存储。** buffer 句柄克隆共享同一分配；句柄丢弃时若仍有未完成的提交引用它，存储保留到提交完成。
+- **一致性。** `infer-backend-conformance` 的 `device::suite` 检查以上各条，主机替身 `HostDevice` 只在 owner poll 或 wait 时推进队列，用来验证套件本身；每个后端的实现都必须通过同一套件。
 
 新增后端的步骤：
 
