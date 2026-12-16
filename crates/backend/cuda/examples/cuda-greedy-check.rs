@@ -8,7 +8,7 @@
 //! logit error. Argmax must agree wherever the reference's top-1 margin exceeds `margin`.
 #[cfg(cuda_backend)]
 use infer_backend_cuda::resident::DeviceProgram;
-use infer_backend_cuda::tuning::table_path_from;
+use infer_backend_cuda::tuning::{kernel_identity_dir_from, table_path_from};
 #[cfg(cuda_backend)]
 use infer_core::{Error, Result};
 #[cfg(cuda_backend)]
@@ -112,6 +112,9 @@ fn main() -> StdResult<(), Box<dyn StdError>> {
     let margin: f32 = arguments.next().map_or(Ok(0.05), |s| s.parse())?;
     let reference: Reference = serde_json::from_slice(&read(reference)?)?;
     CudaDevice::enable_kernel_cache()?;
+    if let Some(directory) = kernel_identity_dir_from(var_os) {
+        CudaDevice::enable_identity_cache(&directory);
+    }
     let started = Instant::now();
     let loaded = LoadedModel::open(
         default_registry()?,

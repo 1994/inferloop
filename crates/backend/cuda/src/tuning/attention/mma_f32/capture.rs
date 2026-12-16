@@ -251,15 +251,16 @@ pub(super) fn fingerprint(device: &CudaDevice, s: Shape) -> Result<String> {
         return Err(Error::invariant("F32 attention identity count"));
     }
     let jit = JitIdentity::of(device)?;
+    let (architecture, compiler, bytecode, options, hoisting, checks) = jit.fields();
     let payload = serde_json::to_vec(&(
         candidates,
         attention_mma::f32_artifact_identity(),
-        jit.architecture.as_str(),
-        jit.compiler,
-        &jit.bytecode_override,
-        &jit.options,
-        &jit.overrides.disable_hoisting,
-        &jit.overrides.force_device_checks,
+        architecture,
+        compiler,
+        bytecode,
+        options,
+        hoisting,
+        checks,
     ))
     .map_err(device_error)?;
     Ok(lower_hex(&Sha256::digest(payload)))

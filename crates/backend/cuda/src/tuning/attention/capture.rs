@@ -383,13 +383,14 @@ pub(super) fn native_fingerprint(device: &CudaDevice, shape: Shape) -> Result<St
     type Cache = Mutex<BTreeMap<(Shape, String), String>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let jit = JitIdentity::of(device)?;
+    let (architecture, compiler, bytecode, options, hoisting, checks) = jit.fields();
     let context = serde_json::to_string(&(
-        jit.architecture.as_str(),
-        jit.compiler,
-        &jit.bytecode_override,
-        &jit.options,
-        &jit.overrides.disable_hoisting,
-        &jit.overrides.force_device_checks,
+        architecture,
+        compiler,
+        bytecode,
+        options,
+        hoisting,
+        checks,
         artifact_identity(),
     ))
     .map_err(device_error)?;
@@ -408,12 +409,12 @@ pub(super) fn native_fingerprint(device: &CudaDevice, shape: Shape) -> Result<St
     }
     let payload = serde_json::to_vec(&(
         identities,
-        jit.architecture.as_str(),
-        jit.compiler,
-        &jit.bytecode_override,
-        &jit.options,
-        &jit.overrides.disable_hoisting,
-        &jit.overrides.force_device_checks,
+        architecture,
+        compiler,
+        bytecode,
+        options,
+        hoisting,
+        checks,
         artifact_identity(),
     ))
     .map_err(device_error)?;

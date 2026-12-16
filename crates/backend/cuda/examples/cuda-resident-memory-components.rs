@@ -4,7 +4,7 @@ use std::error::Error as StdError;
 #[cfg(cuda_backend)]
 mod profile {
     use cuda_core::Device;
-    use infer_backend_cuda::tuning::table_path_from;
+    use infer_backend_cuda::tuning::{kernel_identity_dir_from, table_path_from};
     use infer_backend_cuda::{
         device::CudaDevice,
         loading::{LoadOptions, LoadedModel},
@@ -196,6 +196,9 @@ mod profile {
     pub fn run() -> Result<(), Failure> {
         let (model, utilization) = arguments()?;
         CudaDevice::enable_kernel_cache()?;
+        if let Some(directory) = kernel_identity_dir_from(var_os) {
+            CudaDevice::enable_identity_cache(&directory);
+        }
         let query = CudaDevice::new(0)?;
         // cuda-core0.4.0 Device::new retains device0's primary context, as does CudaDevice.
         // Observing its default pool creates no second CUDA context or tensor allocation.

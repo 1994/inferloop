@@ -2,7 +2,7 @@
 //!
 //! The text model is loaded alongside the tower, so this exercises the real binding path rather
 //! than a standalone weight map.
-use infer_backend_cuda::tuning::table_path_from;
+use infer_backend_cuda::tuning::{kernel_identity_dir_from, table_path_from};
 #[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
@@ -34,6 +34,9 @@ fn main() -> Result<(), Box<dyn StdError>> {
         .next()
         .ok_or_else(|| Error::invalid("golden safetensors path required"))?;
     CudaDevice::enable_kernel_cache()?;
+    if let Some(directory) = kernel_identity_dir_from(var_os) {
+        CudaDevice::enable_identity_cache(&directory);
+    }
     let device = CudaDevice::new(0)?;
     let options = LoadOptions {
         autotune: false,

@@ -6,7 +6,7 @@ use infer_backend_cuda::device::CudaDevice;
 use infer_backend_cuda::loading::{LoadOptions, LoadedModel};
 #[cfg(cuda_backend)]
 use infer_backend_cuda::resident::DeviceProgram;
-use infer_backend_cuda::tuning::table_path_from;
+use infer_backend_cuda::tuning::{kernel_identity_dir_from, table_path_from};
 #[cfg(cuda_backend)]
 use infer_core::{Error, ModelId};
 #[cfg(cuda_backend)]
@@ -27,6 +27,9 @@ use std::ops::Range;
 fn main() -> Result<(), Box<dyn StdError>> {
     let root = args().nth(1).ok_or_else(|| Error::invalid("gguf path"))?;
     CudaDevice::enable_kernel_cache()?;
+    if let Some(directory) = kernel_identity_dir_from(var_os) {
+        CudaDevice::enable_identity_cache(&directory);
+    }
     let device = CudaDevice::new(0)?;
     let loaded = LoadedModel::open(
         default_registry()?,
