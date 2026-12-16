@@ -12,21 +12,32 @@ const BUFFER_BYTES: u64 = 4096;
 const SECOND_RUN_OFFSET: u64 = 1024;
 /// Bytes each run copies.
 const RUN_BYTES: u64 = 256;
+/// Bytes of each copy queued ahead of a retention check, so the checked copy is still pending
+/// when its handles drop.
+const BACKLOG_BYTES: u64 = 1 << 20;
+/// Copies queued ahead of a retention check.
+const BACKLOG_COPIES: usize = 8;
+/// Fresh allocations made after dropping handles, to tempt an allocator into reusing storage.
+const REUSE_ALLOCATIONS: usize = 4;
 /// Longest wait for a completion callback that a driver thread delivers after the fence.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause between checks for a late completion callback.
 const WAKE_BACKOFF: Duration = Duration::from_micros(200);
 
-/// Run every device check against `device`.
+/// Run every device check against `device`; `foreign` is another device whose fences `device`
+/// must reject.
 ///
 /// # Errors
 /// Returns the first violated [`Device`] contract expectation.
-pub fn suite<D: Device>(device: &D) -> Result<()> {
+pub fn suite<D: Device>(device: &D, foreign: &D) -> Result<()> {
     check_allocation(device)?;
     check_write_read(device)?;
     check_batched_copy(device)?;
+    check_submission_order(device)?;
     check_rejected_copies(device)?;
-    check_dropped_buffers_outlive_their_copy(device)?;
+    check_same_buffer_copy(device)?;
+    check_retention(device)?;
+    check_foreign_fences(device, foreign)?;
     device.synchronize()
 }
 
@@ -46,11 +57,46 @@ fn pattern(bytes: u64, seed: u8) -> Result<Vec<u8>> {
         .collect())
 }
 
+fn read_range<D: Device>(
+    device: &D,
+    buffer: &D::Buffer,
+    offset: u64,
+    bytes: u64,
+) -> Result<Vec<u8>> {
+    let len = usize::try_from(bytes).map_err(|_| Error::invalid("read length"))?;
+    let mut out = vec![0; len];
+    device.read(buffer, offset, &mut out)?;
+    Ok(out)
+}
+
 fn read_all<D: Device>(device: &D, buffer: &D::Buffer) -> Result<Vec<u8>> {
-    let len = usize::try_from(buffer.byte_len()).map_err(|_| Error::invalid("buffer length"))?;
-    let mut bytes = vec![0; len];
-    device.read(buffer, 0, &mut bytes)?;
-    Ok(bytes)
+    read_range(device, buffer, 0, buffer.byte_len())
+}
+
+const fn run(source_offset: u64, destination_offset: u64, bytes: u64) -> CopyRun {
+    CopyRun {
+        source_offset,
+        destination_offset,
+        bytes,
+    }
+}
+
+/// Submit one copy of `runs` from `source` to `destination`.
+fn copy<D: Device>(
+    device: &D,
+    source: &D::Buffer,
+    destination: &D::Buffer,
+    runs: &[CopyRun],
+    wake: Option<CompletionWaker>,
+) -> Result<D::Fence> {
+    device.copy(
+        &[BufferCopy {
+            source,
+            destination,
+            runs,
+        }],
+        wake,
+    )
 }
 
 fn check_allocation<D: Device>(device: &D) -> Result<()> {
@@ -81,15 +127,24 @@ fn check_write_read<D: Device>(device: &D) -> Result<()> {
     let buffer = device.allocate(BUFFER_BYTES)?;
     let data = pattern(RUN_BYTES, 0x5a)?;
     device.write(&buffer, SECOND_RUN_OFFSET, &data)?;
-    let mut back = vec![0; data.len()];
-    device.read(&buffer, SECOND_RUN_OFFSET, &mut back)?;
-    expect(back == data, "read must return the written bytes")?;
-    let mut head = vec![0xff; data.len()];
-    device.read(&buffer, 0, &mut head)?;
     expect(
-        head.iter().all(|&b| b == 0),
+        read_range(device, &buffer, SECOND_RUN_OFFSET, RUN_BYTES)? == data,
+        "read must return the written bytes",
+    )?;
+    expect(
+        read_range(device, &buffer, 0, RUN_BYTES)?
+            .iter()
+            .all(|&b| b == 0),
         "a write must not touch other ranges",
     )?;
+    let tail = BUFFER_BYTES - RUN_BYTES;
+    device.write(&buffer, tail, &data)?;
+    expect(
+        read_range(device, &buffer, tail, RUN_BYTES)? == data,
+        "a range ending exactly at the buffer's end must round-trip",
+    )?;
+    device.write(&buffer, BUFFER_BYTES, &[])?;
+    device.read(&buffer, BUFFER_BYTES, &mut [])?;
     expect(
         device.write(&buffer, BUFFER_BYTES, &[1]).is_err(),
         "a write past the end must be rejected",
@@ -136,23 +191,8 @@ fn check_batched_copy<D: Device>(device: &D) -> Result<()> {
     let second = pattern(RUN_BYTES, 0x22)?;
     device.write(&source, 0, &first)?;
     device.write(&other, SECOND_RUN_OFFSET, &second)?;
-    let runs = [
-        CopyRun {
-            source_offset: 0,
-            destination_offset: SECOND_RUN_OFFSET,
-            bytes: RUN_BYTES,
-        },
-        CopyRun {
-            source_offset: 0,
-            destination_offset: 0,
-            bytes: RUN_BYTES,
-        },
-    ];
-    let from_other = [CopyRun {
-        source_offset: SECOND_RUN_OFFSET,
-        destination_offset: BUFFER_BYTES - RUN_BYTES,
-        bytes: RUN_BYTES,
-    }];
+    let runs = [run(0, SECOND_RUN_OFFSET, RUN_BYTES), run(0, 0, RUN_BYTES)];
+    let from_other = [run(SECOND_RUN_OFFSET, BUFFER_BYTES - RUN_BYTES, RUN_BYTES)];
     let (waker, calls) = counting_waker();
     let fence = device.copy(
         &[
@@ -170,106 +210,215 @@ fn check_batched_copy<D: Device>(device: &D) -> Result<()> {
         Some(waker),
     )?;
     device.wait(&fence)?;
+    device.wait(&fence)?;
     expect(
         device.poll(&fence)? == FenceStatus::Complete,
-        "a waited fence must poll complete",
+        "a waited fence must poll complete, repeatedly",
     )?;
+    device.elapsed_ns(&fence)?;
     await_wake(&calls)?;
-    let bytes = read_all(device, &destination)?;
-    let at = |offset: u64| -> Result<&[u8]> {
-        let start = usize::try_from(offset).map_err(|_| Error::invalid("offset"))?;
-        let end = usize::try_from(offset + RUN_BYTES).map_err(|_| Error::invalid("offset"))?;
-        bytes.get(start..end).ok_or_else(|| Error::invalid("range"))
-    };
-    expect(at(0)? == first, "first run")?;
-    expect(at(SECOND_RUN_OFFSET)? == first, "repeated source run")?;
     expect(
-        at(BUFFER_BYTES - RUN_BYTES)? == second,
+        read_range(device, &destination, 0, RUN_BYTES)? == first,
+        "first run",
+    )?;
+    expect(
+        read_range(device, &destination, SECOND_RUN_OFFSET, RUN_BYTES)? == first,
+        "a source range may feed several runs",
+    )?;
+    expect(
+        read_range(device, &destination, BUFFER_BYTES - RUN_BYTES, RUN_BYTES)? == second,
         "second buffer's run",
     )?;
     expect(
-        at(RUN_BYTES)?.iter().all(|&b| b == 0),
+        read_range(device, &destination, RUN_BYTES, RUN_BYTES)?
+            .iter()
+            .all(|&b| b == 0),
         "bytes between runs must stay untouched",
+    )
+}
+
+/// Dependent submissions complete in order, and reads and writes wait for earlier copies.
+fn check_submission_order<D: Device>(device: &D) -> Result<()> {
+    let (a, b, c) = (
+        device.allocate(BUFFER_BYTES)?,
+        device.allocate(BUFFER_BYTES)?,
+        device.allocate(BUFFER_BYTES)?,
+    );
+    let data = pattern(BUFFER_BYTES, 0x66)?;
+    device.write(&a, 0, &data)?;
+    let whole = [run(0, 0, BUFFER_BYTES)];
+    let first = copy(device, &a, &b, &whole, None)?;
+    let second = copy(device, &b, &c, &whole, None)?;
+    // Neither fence was waited: the read must order itself after both copies.
+    expect(
+        read_all(device, &c)? == data,
+        "a read must wait for every earlier copy, in order",
+    )?;
+    device.wait(&second)?;
+    expect(
+        device.poll(&first)? == FenceStatus::Complete,
+        "an earlier submission completes no later than a later one",
+    )?;
+    let pending = copy(device, &a, &b, &whole, None)?;
+    device.write(&a, 0, &pattern(BUFFER_BYTES, 0x77)?)?;
+    device.wait(&pending)?;
+    expect(
+        read_all(device, &b)? == data,
+        "a write must wait for an earlier copy that reads its range",
     )
 }
 
 fn check_rejected_copies<D: Device>(device: &D) -> Result<()> {
     let buffer = device.allocate(BUFFER_BYTES)?;
     let destination = device.allocate(BUFFER_BYTES)?;
-    let data = pattern(RUN_BYTES, 0x33)?;
-    device.write(&buffer, 0, &data)?;
-    let reject = |source: &D::Buffer, destination: &D::Buffer, run: CopyRun| {
-        device
-            .copy(
-                &[BufferCopy {
-                    source,
-                    destination,
-                    runs: &[run],
-                }],
-                None,
-            )
-            .is_err()
-    };
-    let run = |source_offset, destination_offset, bytes| CopyRun {
-        source_offset,
-        destination_offset,
-        bytes,
-    };
+    device.write(&buffer, 0, &pattern(BUFFER_BYTES, 0x33)?)?;
+    let alias = buffer.clone();
+    let valid = [run(0, 0, RUN_BYTES)];
+    let rejected: [(&[CopyRun], &D::Buffer, &str); 6] = [
+        (&[], &destination, "a copy without runs must be rejected"),
+        (
+            &[run(0, 0, 0)],
+            &destination,
+            "an empty run must be rejected",
+        ),
+        (
+            &[run(BUFFER_BYTES - 1, 0, 2)],
+            &destination,
+            "a source range past the end must be rejected",
+        ),
+        (
+            &[run(0, u64::MAX, 1)],
+            &destination,
+            "an overflowing destination range must be rejected",
+        ),
+        (
+            &[run(0, RUN_BYTES / 2, RUN_BYTES)],
+            &alias,
+            "a run overlapping itself in one buffer must be rejected",
+        ),
+        (
+            &[
+                run(0, SECOND_RUN_OFFSET, RUN_BYTES),
+                run(RUN_BYTES, SECOND_RUN_OFFSET, RUN_BYTES),
+            ],
+            &destination,
+            "runs writing overlapping ranges must be rejected",
+        ),
+    ];
     expect(
         device.copy(&[], None).is_err(),
         "an empty batch must be rejected",
     )?;
-    expect(
-        reject(&buffer, &destination, run(0, 0, 0)),
-        "an empty run must be rejected",
-    )?;
-    expect(
-        reject(&buffer, &destination, run(BUFFER_BYTES - 1, 0, 2)),
-        "a source range past the end must be rejected",
-    )?;
-    expect(
-        reject(&buffer, &destination, run(0, u64::MAX, 1)),
-        "an overflowing destination range must be rejected",
-    )?;
-    let alias = buffer.clone();
-    expect(
-        reject(&buffer, &alias, run(0, RUN_BYTES / 2, RUN_BYTES)),
-        "overlapping ranges in one buffer must be rejected",
-    )?;
+    let (waker, calls) = counting_waker();
+    for (runs, target, message) in rejected {
+        // A valid copy first: an implementation that submits as it validates leaves it behind.
+        let batch = [
+            BufferCopy {
+                source: &buffer,
+                destination: &destination,
+                runs: &valid,
+            },
+            BufferCopy {
+                source: &buffer,
+                destination: target,
+                runs,
+            },
+        ];
+        expect(
+            device.copy(&batch, Some(Arc::clone(&waker))).is_err(),
+            message,
+        )?;
+    }
     device.synchronize()?;
+    sleep(WAKE_BACKOFF);
+    expect(
+        calls.load(Ordering::Acquire) == 0,
+        "a rejected copy must not call its waker",
+    )?;
     expect(
         read_all(device, &destination)?.iter().all(|&b| b == 0),
-        "a rejected copy must submit nothing",
+        "a rejected batch must submit none of its copies",
     )
 }
 
-fn check_dropped_buffers_outlive_their_copy<D: Device>(device: &D) -> Result<()> {
-    let data = pattern(RUN_BYTES, 0x44)?;
-    let kept;
-    let fence = {
-        let source = device.allocate(BUFFER_BYTES)?;
-        let destination = device.allocate(BUFFER_BYTES)?;
-        device.write(&source, 0, &data)?;
-        kept = destination.clone();
-        device.copy(
-            &[BufferCopy {
-                source: &source,
-                destination: &destination,
-                runs: &[CopyRun {
-                    source_offset: 0,
-                    destination_offset: 0,
-                    bytes: RUN_BYTES,
-                }],
-            }],
-            None,
-        )?
-        // `source` and this `destination` handle drop here, while the copy may be pending.
-    };
+fn check_same_buffer_copy<D: Device>(device: &D) -> Result<()> {
+    let buffer = device.allocate(BUFFER_BYTES)?;
+    let data = pattern(RUN_BYTES, 0x55)?;
+    device.write(&buffer, 0, &data)?;
+    let fence = copy(
+        device,
+        &buffer,
+        &buffer,
+        &[
+            run(0, SECOND_RUN_OFFSET, RUN_BYTES),
+            run(0, BUFFER_BYTES - RUN_BYTES, RUN_BYTES),
+        ],
+        None,
+    )?;
     device.wait(&fence)?;
-    let mut back = vec![0; data.len()];
-    device.read(&kept, 0, &mut back)?;
     expect(
-        back == data,
-        "a copy must complete after its buffers' handles drop",
+        read_range(device, &buffer, SECOND_RUN_OFFSET, RUN_BYTES)? == data
+            && read_range(device, &buffer, BUFFER_BYTES - RUN_BYTES, RUN_BYTES)? == data,
+        "disjoint runs within one buffer must copy",
     )
+}
+
+/// Buffers stay alive until the device finishes with them, after every handle and fence drops.
+fn check_retention<D: Device>(device: &D) -> Result<()> {
+    let backlog_bytes = BACKLOG_BYTES.min(device.properties().max_buffer_bytes);
+    let (big_source, big_target) = (
+        device.allocate(backlog_bytes)?,
+        device.allocate(backlog_bytes)?,
+    );
+    let whole_big = [run(0, 0, backlog_bytes)];
+    for _ in 0..BACKLOG_COPIES {
+        drop(copy(device, &big_source, &big_target, &whole_big, None)?);
+    }
+    let data = pattern(RUN_BYTES, 0x44)?;
+    let source = device.allocate(BUFFER_BYTES)?;
+    let destination = device.allocate(BUFFER_BYTES)?;
+    device.write(&source, 0, &data)?;
+    for _ in 0..BACKLOG_COPIES {
+        drop(copy(device, &big_source, &big_target, &whole_big, None)?);
+    }
+    {
+        let staging = device.allocate(BUFFER_BYTES)?;
+        let one = [run(0, 0, RUN_BYTES)];
+        drop(copy(device, &source, &staging, &one, None)?);
+        drop(copy(device, &staging, &destination, &one, None)?);
+        // The last handle of `staging` and both fences drop while the copies may be pending.
+    }
+    drop(source);
+    // Allocation zero-fills without draining the queue, so storage freed early and reused here
+    // would feed zeros to the pending copies.
+    let fresh = (0..REUSE_ALLOCATIONS)
+        .map(|_| device.allocate(BUFFER_BYTES))
+        .collect::<Result<Vec<_>>>()?;
+    device.synchronize()?;
+    drop(fresh);
+    expect(
+        read_range(device, &destination, 0, RUN_BYTES)? == data,
+        "a copy must complete after its buffers' handles and fence drop",
+    )
+}
+
+fn check_foreign_fences<D: Device>(device: &D, foreign: &D) -> Result<()> {
+    let (source, destination) = (
+        foreign.allocate(BUFFER_BYTES)?,
+        foreign.allocate(BUFFER_BYTES)?,
+    );
+    let fence = copy(
+        foreign,
+        &source,
+        &destination,
+        &[run(0, 0, RUN_BYTES)],
+        None,
+    )?;
+    expect(
+        device.poll(&fence).is_err()
+            && device.wait(&fence).is_err()
+            && device.elapsed_ns(&fence).is_err(),
+        "a fence from another device must be rejected",
+    )?;
+    foreign.wait(&fence)
 }

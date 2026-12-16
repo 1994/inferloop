@@ -877,7 +877,7 @@ def check_paired_timing(root=ROOT, owners=None):
     print("Tuning: one paired timing frame measures every candidate")
 
 
-DEVICE_IMPL = re.compile(r"\bimpl\s+(?:[\w:]+::)?Device\s+for\s+(\w+)")
+DEVICE_IMPL = re.compile(r"\bimpl\s*(?:<[^{;]*?>\s*)?(?:[\w:]+::)?Device\s+for\s+(\w+)")
 DEVICE_SUITE = "infer_backend_conformance::device"
 
 
@@ -890,9 +890,10 @@ def check_device_conformance(root=ROOT):
     crates = {}
     for path in sorted((root / "crates/backend").rglob("*.rs")):
         rel = path.relative_to(root)
-        if "src" not in rel.parts:
+        top = next((part for part in ("src", "tests") if part in rel.parts), None)
+        if top is None:
             continue
-        crate = Path(*rel.parts[: rel.parts.index("src")])
+        crate = Path(*rel.parts[: rel.parts.index(top)])
         code = strip_rust_non_code(path.read_text())
         entry = crates.setdefault(crate, {"impls": [], "suite": False})
         if is_test_source(path, root):

@@ -8,19 +8,26 @@ use infer_gpu_api::{
     checked_range, validate_copies,
 };
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Largest buffer the host device hands out: small, so the over-limit check stays cheap.
 pub const HOST_MAX_BUFFER_BYTES: u64 = 1 << 20;
 
+type Queue = Mutex<VecDeque<Submission>>;
+
 /// Shared host bytes; clones retain the same storage.
 #[derive(Clone)]
-pub struct HostBuffer(Arc<Mutex<Vec<u8>>>);
+pub struct HostBuffer {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    /// The queue of the device that allocated it, compared by address only.
+    owner: usize,
+}
 
 impl HostBuffer {
     fn bytes(&self) -> Result<MutexGuard<'_, Vec<u8>>> {
-        self.0
+        self.bytes
             .lock()
             .map_err(|_| Error::invariant("host buffer lock poisoned"))
     }
@@ -33,7 +40,10 @@ impl DeviceBuffer for HostBuffer {
 }
 
 /// Completion of one host submission.
-pub struct HostFence(Arc<AtomicBool>);
+pub struct HostFence {
+    done: Arc<AtomicBool>,
+    owner: usize,
+}
 
 struct Submission {
     copies: Vec<(HostBuffer, HostBuffer, Vec<CopyRun>)>,
@@ -44,40 +54,66 @@ struct Submission {
 /// In-order host queue; nothing runs until the owner polls, waits, reads or writes.
 #[derive(Default)]
 pub struct HostDevice {
-    queue: Mutex<VecDeque<Submission>>,
+    queue: Arc<Queue>,
 }
 
 fn index(offset: u64) -> Result<usize> {
     usize::try_from(offset).map_err(|_| Error::invalid("host offset exceeds address space"))
 }
 
-fn run_copy(source: &HostBuffer, destination: &HostBuffer, runs: &[CopyRun]) -> Result<()> {
-    // A snapshot keeps the two locks apart when both handles share one buffer.
-    let read = source.bytes()?.clone();
-    let mut target = destination.bytes()?;
-    for run in runs {
-        let (from, to, len) = (
-            index(run.source_offset)?,
-            index(run.destination_offset)?,
-            index(run.bytes)?,
-        );
-        let input = read
-            .get(from..from + len)
-            .ok_or_else(|| Error::invariant("host copy source range"))?;
-        target
-            .get_mut(to..to + len)
-            .ok_or_else(|| Error::invariant("host copy destination range"))?
-            .copy_from_slice(input);
+fn span(offset: u64, bytes: u64) -> Result<Range<usize>> {
+    let start = index(offset)?;
+    Ok(start..start + index(bytes)?)
+}
+
+/// Copy one run. The batch was validated, so runs are independent and in bounds.
+fn run_copy(source: &HostBuffer, destination: &HostBuffer, run: CopyRun) -> Result<()> {
+    let from = span(run.source_offset, run.bytes)?;
+    let to = span(run.destination_offset, run.bytes)?;
+    if Arc::ptr_eq(&source.bytes, &destination.bytes) {
+        destination.bytes()?.copy_within(from, to.start);
+        return Ok(());
     }
-    drop(target);
+    let input = source.bytes()?;
+    let mut output = destination.bytes()?;
+    output
+        .get_mut(to)
+        .ok_or_else(|| Error::invariant("host copy destination range"))?
+        .copy_from_slice(
+            input
+                .get(from)
+                .ok_or_else(|| Error::invariant("host copy source range"))?,
+        );
+    drop(output);
+    drop(input);
     Ok(())
 }
 
 impl HostDevice {
+    fn owner(&self) -> usize {
+        Arc::as_ptr(&self.queue).addr()
+    }
+
     fn queue(&self) -> Result<MutexGuard<'_, VecDeque<Submission>>> {
         self.queue
             .lock()
             .map_err(|_| Error::invariant("host queue lock poisoned"))
+    }
+
+    fn own_buffer(&self, buffer: &HostBuffer) -> Result<()> {
+        if buffer.owner == self.owner() {
+            Ok(())
+        } else {
+            Err(Error::invalid("buffer belongs to another host device"))
+        }
+    }
+
+    fn own_fence(&self, fence: &HostFence) -> Result<()> {
+        if fence.owner == self.owner() {
+            Ok(())
+        } else {
+            Err(Error::invalid("fence belongs to another host device"))
+        }
     }
 
     /// Complete the oldest pending submission; false when none is left.
@@ -86,7 +122,9 @@ impl HostDevice {
             return Ok(false);
         };
         for (source, destination, runs) in &submission.copies {
-            run_copy(source, destination, runs)?;
+            for run in runs {
+                run_copy(source, destination, *run)?;
+            }
         }
         submission.done.store(true, Ordering::Release);
         if let Some(wake) = submission.wake {
@@ -111,27 +149,38 @@ impl Device for HostDevice {
         if bytes == 0 || bytes > HOST_MAX_BUFFER_BYTES {
             return Err(Error::invalid("host allocation size"));
         }
-        Ok(HostBuffer(Arc::new(Mutex::new(vec![0; index(bytes)?]))))
+        Ok(HostBuffer {
+            bytes: Arc::new(Mutex::new(vec![0; index(bytes)?])),
+            owner: self.owner(),
+        })
     }
 
     fn write(&self, destination: &HostBuffer, offset: u64, source: &[u8]) -> Result<()> {
-        let end = checked_range(offset, source.len() as u64, destination.byte_len())?;
+        self.own_buffer(destination)?;
+        checked_range(offset, source.len() as u64, destination.byte_len())?;
+        if source.is_empty() {
+            return Ok(());
+        }
         self.synchronize()?;
         destination
             .bytes()?
-            .get_mut(index(offset)?..index(end)?)
+            .get_mut(span(offset, source.len() as u64)?)
             .ok_or_else(|| Error::invariant("host write range"))?
             .copy_from_slice(source);
         Ok(())
     }
 
     fn read(&self, source: &HostBuffer, offset: u64, destination: &mut [u8]) -> Result<()> {
-        let end = checked_range(offset, destination.len() as u64, source.byte_len())?;
+        self.own_buffer(source)?;
+        checked_range(offset, destination.len() as u64, source.byte_len())?;
+        if destination.is_empty() {
+            return Ok(());
+        }
         self.synchronize()?;
         destination.copy_from_slice(
             source
                 .bytes()?
-                .get(index(offset)?..index(end)?)
+                .get(span(offset, destination.len() as u64)?)
                 .ok_or_else(|| Error::invariant("host read range"))?,
         );
         Ok(())
@@ -142,7 +191,11 @@ impl Device for HostDevice {
         copies: &[BufferCopy<'_, HostBuffer>],
         wake: Option<CompletionWaker>,
     ) -> Result<HostFence> {
-        validate_copies(copies, |a, b| Arc::ptr_eq(&a.0, &b.0))?;
+        for copy in copies {
+            self.own_buffer(copy.source)?;
+            self.own_buffer(copy.destination)?;
+        }
+        validate_copies(copies, |a, b| Arc::ptr_eq(&a.bytes, &b.bytes))?;
         let done = Arc::new(AtomicBool::new(false));
         self.queue()?.push_back(Submission {
             copies: copies
@@ -158,14 +211,18 @@ impl Device for HostDevice {
             done: Arc::clone(&done),
             wake,
         });
-        Ok(HostFence(done))
+        Ok(HostFence {
+            done,
+            owner: self.owner(),
+        })
     }
 
     fn poll(&self, fence: &HostFence) -> Result<FenceStatus> {
-        if !fence.0.load(Ordering::Acquire) {
+        self.own_fence(fence)?;
+        if !fence.done.load(Ordering::Acquire) {
             self.step()?;
         }
-        Ok(if fence.0.load(Ordering::Acquire) {
+        Ok(if fence.done.load(Ordering::Acquire) {
             FenceStatus::Complete
         } else {
             FenceStatus::Pending
@@ -173,7 +230,8 @@ impl Device for HostDevice {
     }
 
     fn wait(&self, fence: &HostFence) -> Result<()> {
-        while !fence.0.load(Ordering::Acquire) {
+        self.own_fence(fence)?;
+        while !fence.done.load(Ordering::Acquire) {
             if !self.step()? {
                 return Err(Error::invariant("host fence never submitted"));
             }
@@ -181,8 +239,9 @@ impl Device for HostDevice {
         Ok(())
     }
 
-    fn elapsed_ns(&self, _fence: &HostFence) -> Option<u64> {
-        None
+    fn elapsed_ns(&self, fence: &HostFence) -> Result<Option<u64>> {
+        self.own_fence(fence)?;
+        Ok(None)
     }
 
     fn synchronize(&self) -> Result<()> {

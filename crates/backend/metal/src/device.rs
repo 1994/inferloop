@@ -814,7 +814,7 @@ impl MetalDevice {
     ///
     /// # Errors
     /// Rejects a range outside the buffer.
-    pub fn read_bytes_idle(buffer: &BufferRef, offset: u64, output: &mut [u8]) -> Result<()> {
+    fn read_bytes_idle(buffer: &BufferRef, offset: u64, output: &mut [u8]) -> Result<()> {
         if offset
             .checked_add(output.len() as u64)
             .is_none_or(|end| end > buffer.length())

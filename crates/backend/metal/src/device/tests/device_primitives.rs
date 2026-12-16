@@ -10,5 +10,6 @@ fn metal_device_passes_the_device_suite() -> Result<()> {
     if Device::system_default().is_none() {
         return Ok(());
     }
-    autoreleasepool(|| suite(&MetalDevice::open()?))
+    // Two opens share the GPU but not the queue, so each rejects the other's fences.
+    autoreleasepool(|| suite(&MetalDevice::open()?, &MetalDevice::open()?))
 }

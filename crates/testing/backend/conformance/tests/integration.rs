@@ -6,7 +6,7 @@ use infer_gpu_api::{BufferCopy, CopyRun, Device, FenceStatus};
 
 #[test]
 fn host_device_passes_the_device_suite() -> Result<()> {
-    suite(&HostDevice::default())
+    suite(&HostDevice::default(), &HostDevice::default())
 }
 
 #[test]

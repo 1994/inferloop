@@ -80,7 +80,7 @@ dense dataflow kernel 的参数在 `infer-kernel-api` 的 `abi` 模块定义一�
 
 | 必须实现 | 内容 |
 |---|---|
-| 设备原语 | `infer_gpu_api::Device`：buffer 分配、空闲时读写、批量异步拷贝、按提交返回的 fence（poll、wait、完成回调唤醒 owner、设备耗时）、设备属性；见下文“设备原语契约” |
+| 设备原语 | `infer_gpu_api::Device`：buffer 分配、排空队列后的读写、批量异步拷贝、按提交返回的 fence（poll、wait、完成回调唤醒 owner、设备耗时）、设备属性，见下文“设备原语契约”；每步主机 I/O 所需的 pinned / shared staging 随执行器迁移加入 |
 | 可选能力 | 图录制与回放、时间戳采样 |
 | kernel | 对平台层定义的每个 kernel ABI 给出实现并注册（dtype、编码、形状与能力要求、可调参数） |
 | kernel 装载 | 源码或二进制到可启动对象 |
@@ -91,11 +91,12 @@ dense dataflow kernel 的参数在 `infer-kernel-api` 的 `abi` 模块定义一�
 
 `infer_gpu_api::Device` 只描述内存、传输、完成与属性，不含 kernel 启动与图回放：
 
-- **一条有序队列。** 同一设备上的提交按提交顺序执行；`write` / `read` 在之前的所有提交完成后进行，返回时字节对后续提交可见。
-- **先校验后提交。** 越界、溢出、空拷贝和同一 buffer 内源与目标区间重叠都在提交前拒绝，被拒绝的调用不留下任何设备工作；`validate_copies` 是各实现共用的这条规则。
-- **fence 是按提交的值。** 每次 `copy` 返回自己的 fence，owner 可以同时持有多个；完成回调在创建 fence 时登记（Metal 必须在 commit 之前登记），只发布状态并唤醒 owner。丢弃 fence 既不取消也不等待工作。
-- **提交保留它用到的存储。** buffer 句柄克隆共享同一分配；句柄丢弃时若仍有未完成的提交引用它，存储保留到提交完成。
-- **一致性。** `infer-backend-conformance` 的 `device::suite` 检查以上各条，主机替身 `HostDevice` 只在 owner poll 或 wait 时推进队列，用来验证套件本身；每个后端的实现都必须通过同一套件。
+- **一条有序队列。** 同一设备上的提交按提交顺序执行；`write` / `read` 在之前的所有提交完成后进行，返回时字节对后续提交可见。它们排空队列，用于加载与检查，不进入每步路径。
+- **先校验后提交。** 越界、溢出、空拷贝，以及同一批中写入区间与同一 buffer 的其他区间重叠，都在提交前拒绝；被拒绝的调用不留下任何设备工作，也不调用完成回调。同一批的各段互相独立，实现可以按任意顺序执行。`validate_copies` 是各实现共用的这条规则。
+- **fence 是按提交的值。** 每次 `copy` 返回自己的 fence，owner 可以同时持有多个；丢弃 fence 既不取消也不等待工作。其他设备的 fence 一律拒绝。一次提交的失败只通过它自己的 fence 报告，`synchronize`、`write` 与 `read` 报告的是设备故障。
+- **完成回调。** 回调在创建 fence 时登记（Metal 必须在 commit 之前登记），运行时 `poll` 已能观察到结果，但它可能晚于 `wait` 返回；回调只发布状态并唤醒 owner。设备故障后后端可能不再调用回调，所以 owner 的等待有上限并配合 poll。
+- **由设备保留存储。** buffer 句柄克隆共享同一分配；句柄与 fence 都丢弃后，只要仍有未完成的提交引用它，设备就保留存储到提交完成。
+- **一致性。** `infer-backend-conformance` 的 `device::suite` 检查以上各条：依赖拷贝的顺序、读写等待先前提交、整批拒绝不留部分提交、积压下丢弃句柄后的保留与外来 fence。主机替身 `HostDevice` 只在 owner poll 或 wait 时推进队列，用来验证套件本身；每个后端的实现都必须在测试中运行这一套件，`tools/check/policy.py` 检查这一点。
 
 新增后端的步骤：
 
@@ -109,7 +110,7 @@ dense dataflow kernel 的参数在 `infer-kernel-api` 的 `abi` 模块定义一�
 | 范围 | 边界 |
 |---|---|
 | Attention | 通用 dense attention 覆盖 F32、padded head ≤256；paged / 量化 KV、MLA 与稀疏 / 线性 attention 由各模型路径专门实现，不冒充通用 dense SDPA |
-| 执行 | 单 compute flight 的非阻塞 submit / poll；多 flight 重叠执行尚未实现 |
+| 执行 | 单 compute flight 的非阻塞 submit / poll；稳态 decode 的 GPU 已基本占满，多 flight 重叠不实现，见[否决档案](../performance/findings.md#299-否决档案) |
 | 精度与设备 | 按能力与模型的 `PrecisionPolicy` 选择；数值通过不代表编译器生成了预期指令，未在实机验收的架构不宣称支持 |
 | 模型与模态 | 内置 provider 与算子覆盖有限，不保证任意 HF 包可运行；音频与混合 image / video prompt 未覆盖 |
 | 扩展 | DP 通过每进程单设备部署；TP / PP / PD、offload 与动态加载（C ABI / WASM）未实现 |

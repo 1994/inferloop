@@ -2,13 +2,17 @@
 //!
 //! Kernel and graph execution stay with each backend; this layer is what an executor shares
 //! across them. A fence is a value returned per submission, so an owner may hold several at once.
+//! [`Device::write`] and [`Device::read`] drain the queue and serve loading and inspection; the
+//! staged host transfers a per-step path needs arrive with the executor that uses them.
 use infer_core::{Error, Result};
 use std::sync::Arc;
 
-/// Called once, from a driver thread, when the submission behind a fence completes or fails.
+/// Called once from a driver thread after the submission behind a fence completes or fails.
 ///
-/// It must only publish state and wake its owner: no allocation, locking of the device owner, or
-/// scheduling work runs inside it.
+/// By the time it runs, [`Device::poll`] observes the outcome; it may still run after
+/// [`Device::wait`] has returned. It must only publish state and wake its owner: no allocation,
+/// locking of the device owner, or scheduling work runs inside it. After a device fault a
+/// backend may never call it, so an owner bounds its wait and polls.
 pub type CompletionWaker = Arc<dyn Fn() + Send + Sync>;
 
 /// Static facts about a device, read once when it opens.
@@ -45,22 +49,23 @@ pub struct BufferCopy<'a, B> {
 /// A device allocation.
 ///
 /// Cloning retains the same storage; it never copies contents. The storage lives until the last
-/// clone drops and every fence whose submission touches it completes, so dropping a buffer while
-/// work on it is pending is safe.
-pub trait DeviceBuffer: Clone + Send {
+/// clone drops and the device has finished every submission that touches it.
+pub trait DeviceBuffer: Clone + Send + Sync + 'static {
     /// The allocation's size in bytes.
     fn byte_len(&self) -> u64;
 }
 
 /// Memory, transfers and completion on one device, behind one in-order submission queue.
 ///
-/// Work submitted through a device runs in submission order. Every operation validates its
-/// ranges before submitting, so a rejected call leaves no device work behind.
+/// Submissions run in submission order, and the device retains every buffer a submission uses
+/// until it completes, whether or not its fence or buffer handles are still held. Every
+/// operation validates its arguments before submitting, so a rejected call leaves no device
+/// work behind. A fence from another `Device` is rejected, and so is a buffer allocated on
+/// other hardware.
 pub trait Device: Send {
     type Buffer: DeviceBuffer;
-    /// A pending submission. It retains every buffer the submission reads or writes; dropping it
-    /// does not cancel or wait for the work.
-    type Fence: Send;
+    /// One submission's completion. Dropping it neither cancels nor waits for the work.
+    type Fence: Send + 'static;
 
     fn properties(&self) -> DeviceProperties;
 
@@ -72,25 +77,27 @@ pub trait Device: Send {
     fn allocate(&self, bytes: u64) -> Result<Self::Buffer>;
 
     /// Write `source` into `destination` at `offset` once all earlier submissions have completed,
-    /// returning when the bytes are visible to later submissions.
+    /// returning when the bytes are visible to later submissions. An empty `source` returns at
+    /// once.
     ///
     /// # Errors
-    /// Rejects a range outside the buffer, and reports a failed earlier submission.
+    /// Rejects a foreign buffer or a range outside it, and reports a device fault.
     fn write(&self, destination: &Self::Buffer, offset: u64, source: &[u8]) -> Result<()>;
 
-    /// Read `destination.len()` bytes from `source` at `offset` once all earlier submissions have
-    /// completed.
+    /// Fill `destination` from `source` at `offset` once all earlier submissions have completed.
+    /// An empty `destination` returns at once.
     ///
     /// # Errors
-    /// Rejects a range outside the buffer, and reports a failed earlier submission.
+    /// Rejects a foreign buffer or a range outside it, and reports a device fault.
     fn read(&self, source: &Self::Buffer, offset: u64, destination: &mut [u8]) -> Result<()>;
 
     /// Submit every copy in `copies` as one device operation, ordered after earlier submissions.
-    /// `wake`, when given, is called once the copies complete or fail.
+    /// The runs of one batch are independent and may execute in any order. `wake`, when given,
+    /// follows the [`CompletionWaker`] contract.
     ///
     /// # Errors
-    /// Rejects an empty batch, an empty run, overlapping source and destination ranges in one
-    /// buffer, and any range outside its buffer, before anything is submitted.
+    /// Rejects, before anything is submitted, a foreign buffer and every batch
+    /// [`validate_copies`] rejects.
     fn copy(
         &self,
         copies: &[BufferCopy<'_, Self::Buffer>],
@@ -100,23 +107,27 @@ pub trait Device: Send {
     /// The fence's state without blocking.
     ///
     /// # Errors
-    /// Reports a submission that failed on the device.
+    /// Rejects a foreign fence, and reports this submission's failure on the device.
     fn poll(&self, fence: &Self::Fence) -> Result<FenceStatus>;
 
     /// Block until the fence's submission completes.
     ///
     /// # Errors
-    /// Reports a submission that failed on the device.
+    /// Rejects a foreign fence, and reports this submission's failure on the device.
     fn wait(&self, fence: &Self::Fence) -> Result<()>;
 
-    /// Device time the fence's submission took, in nanoseconds, once it has completed; `None`
-    /// while pending or when the device does not time submissions.
-    fn elapsed_ns(&self, fence: &Self::Fence) -> Option<u64>;
-
-    /// Block until every earlier submission has completed.
+    /// Device time the fence's submission took, in nanoseconds: `None` while pending or when the
+    /// device does not time submissions.
     ///
     /// # Errors
-    /// Reports a submission that failed on the device.
+    /// Rejects a foreign fence.
+    fn elapsed_ns(&self, fence: &Self::Fence) -> Result<Option<u64>>;
+
+    /// Block until every earlier submission has completed. A failed earlier submission reports
+    /// through its own fence.
+    ///
+    /// # Errors
+    /// Reports a device fault.
     fn synchronize(&self) -> Result<()>;
 }
 
@@ -131,13 +142,34 @@ pub fn checked_range(offset: u64, bytes: u64, length: u64) -> Result<u64> {
         .ok_or_else(|| Error::invalid("device range outside its buffer"))
 }
 
-/// Validate a copy batch against each buffer's length, as every [`Device::copy`] must.
+/// One byte range a batch touches, for the independence check.
+struct Touch<'a, B> {
+    buffer: &'a B,
+    start: u64,
+    end: u64,
+    writes: bool,
+}
+
+impl<B> Touch<'_, B> {
+    /// Whether the two half-open ranges share a byte.
+    const fn overlaps(&self, other: &Self) -> bool {
+        let (earlier, later) = if self.start <= other.start {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        later.start < earlier.end
+    }
+}
+
+/// Validate a copy batch as every [`Device::copy`] must, before submitting any of it.
 ///
-/// `same` tells whether two buffers share storage, which only the backend can know.
+/// `same` tells whether two handles share storage, which only the backend can know. The check
+/// compares every pair of ranges, which stays cheap for the tens of runs a batch carries.
 ///
 /// # Errors
-/// Rejects an empty batch or run, a range outside its buffer, and overlapping ranges within
-/// one buffer.
+/// Rejects an empty batch, a copy without runs, an empty run, a range outside its buffer, and
+/// any written range that overlaps another range of the same buffer in the batch.
 pub fn validate_copies<B: DeviceBuffer>(
     copies: &[BufferCopy<'_, B>],
     same: impl Fn(&B, &B) -> bool,
@@ -145,8 +177,9 @@ pub fn validate_copies<B: DeviceBuffer>(
     if copies.is_empty() || copies.iter().any(|copy| copy.runs.is_empty()) {
         return Err(Error::invalid("empty device copy"));
     }
+    let runs = copies.iter().map(|copy| copy.runs.len()).sum::<usize>();
+    let mut touched = Vec::with_capacity(runs.saturating_mul(2));
     for copy in copies {
-        let aliased = same(copy.source, copy.destination);
         for run in copy.runs {
             if run.bytes == 0 {
                 return Err(Error::invalid("empty device copy run"));
@@ -157,9 +190,29 @@ pub fn validate_copies<B: DeviceBuffer>(
                 run.bytes,
                 copy.destination.byte_len(),
             )?;
-            if aliased && run.source_offset < destination_end && run.destination_offset < source_end
+            touched.push(Touch {
+                buffer: copy.source,
+                start: run.source_offset,
+                end: source_end,
+                writes: false,
+            });
+            touched.push(Touch {
+                buffer: copy.destination,
+                start: run.destination_offset,
+                end: destination_end,
+                writes: true,
+            });
+        }
+    }
+    for (index, first) in touched.iter().enumerate() {
+        for second in &touched[index + 1..] {
+            if (first.writes || second.writes)
+                && first.overlaps(second)
+                && same(first.buffer, second.buffer)
             {
-                return Err(Error::invalid("overlapping device copy within one buffer"));
+                return Err(Error::invalid(
+                    "device copy writes a range another run of the batch touches",
+                ));
             }
         }
     }

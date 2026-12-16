@@ -349,7 +349,6 @@ class PairedTimingTest(unittest.TestCase):
         policy.check_paired_timing()
 
 
-
 class DeviceConformanceTest(unittest.TestCase):
     IMPL = "crates/backend/gpu/src/device.rs"
 
@@ -376,6 +375,22 @@ class DeviceConformanceTest(unittest.TestCase):
         )
         with self.assertRaises(SystemExit):
             policy.check_device_conformance(root)
+
+    def test_generic_implementations_are_found(self):
+        root = self.build({self.IMPL: "impl<Q: Queue> Device for Gpu<Q> {}\n"})
+        with self.assertRaises(SystemExit):
+            policy.check_device_conformance(root)
+
+    def test_an_integration_target_may_run_the_suite(self):
+        root = self.build(
+            {
+                self.IMPL: "impl Device for GpuDevice {}\n",
+                "crates/backend/gpu/tests/integration.rs": (
+                    "use infer_backend_conformance::device::suite;\n"
+                ),
+            }
+        )
+        policy.check_device_conformance(root)
 
     def test_an_implementation_with_the_suite_passes(self):
         root = self.build(
