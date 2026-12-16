@@ -1,4 +1,5 @@
 use super::*;
+use crate::tuning::qualify::Times;
 fn entry() -> Entry {
     let shape = Shape {
         heads: 24,

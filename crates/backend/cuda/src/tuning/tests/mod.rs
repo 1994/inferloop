@@ -1,6 +1,6 @@
 use super::legacy_gemv::{MeasuredTilings, TilingKey};
 use super::measure::{MeasurementOrder, PairedTimes};
-use super::search::{self, Evidence};
+use super::search::{Evidence, Trial as SearchTrial};
 use super::store::persist;
 use super::*;
 use crate::strategy::LinearTiling;
@@ -45,7 +45,7 @@ fn trial(rows: usize, columns: usize, selected: LinearTiling) -> ProjectionTrial
             exact_candidates_verified: true,
             trials: Vec::new(),
             rejected: Some(Vec::new()),
-            confirmation: search::Trial {
+            confirmation: SearchTrial {
                 choice: selected,
                 order: MeasurementOrder::CandidateFirst,
                 cold: unit_times(),
