@@ -6,6 +6,7 @@ pub mod fp8_gemm;
 pub mod gated_norm;
 pub mod greedy;
 pub mod hardware;
+mod jit_identity;
 pub(crate) mod legacy_gemv;
 pub(crate) mod measure;
 pub(crate) mod memory;

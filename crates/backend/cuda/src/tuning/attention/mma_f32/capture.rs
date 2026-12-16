@@ -7,18 +7,17 @@ use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::METADATA_FIELDS;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::identity::{AttentionShape, attention_candidates};
-use crate::kernel_source::jit::{self as compiler, JitOptions};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::attention_mma;
 use crate::resident::buffers::kv_cache;
 use crate::resident::tensor_buffer as buffer;
+use crate::tuning::jit_identity::JitIdentity;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     AppendBuffers, DecodeBuffers, DecodePlan, Kernels, PrefillAppendPlan, PrefillDecodePlan,
     Recording,
 };
-use std::env::var_os;
 struct Operands {
     query: Allocation<f32>,
     append_keys: Allocation<f32>,
@@ -251,15 +250,16 @@ pub(super) fn fingerprint(device: &CudaDevice, s: Shape) -> Result<String> {
     if candidates.is_empty() || candidates.iter().any(String::is_empty) {
         return Err(Error::invariant("F32 attention identity count"));
     }
+    let jit = JitIdentity::of(device)?;
     let payload = serde_json::to_vec(&(
         candidates,
         attention_mma::f32_artifact_identity(),
-        &device.profile()?.architecture,
-        compiler::compiler(),
-        compiler::bytecode_override(),
-        format!("{:?}", JitOptions::default()),
-        var_os("CUTILE_DISABLE_CHECK_HOISTING"),
-        var_os("CUTILE_FORCE_DEVICE_CHECKS"),
+        jit.architecture.as_str(),
+        jit.compiler,
+        &jit.bytecode_override,
+        &jit.options,
+        &jit.overrides.disable_hoisting,
+        &jit.overrides.force_device_checks,
     ))
     .map_err(device_error)?;
     Ok(lower_hex(&Sha256::digest(payload)))

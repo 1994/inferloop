@@ -11,10 +11,10 @@ use crate::constants::AUX_KERNEL_TILE;
 use crate::constants::{FP8_MMA_MIN_ROWS, WIDE_PREFILL_LANES};
 pub use crate::device::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
 use crate::kernel_source::identity;
-use crate::kernel_source::jit::JitOptions;
 use crate::kernel_source::runtime::f8e4m3fn;
 use crate::kernel_source::runtime::{Allocation, Graph, Watch};
 use crate::resident::tensor_buffer as buffer;
+use crate::tuning::jit_identity::JitIdentity;
 use crate::tuning::resident_gemm::prompt_tile_rows;
 use crate::tuning::tiles::{
     COLUMN_TILES, QUANT_GEMM_TILE, ROW_TILES, derived_tile_for_hardware, feasible_column_tiles,
@@ -33,7 +33,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
 use std::env::var;
-use std::env::var_os;
 use std::fmt::Display;
 use std::{
     collections::BTreeMap,
@@ -378,17 +377,8 @@ fn permits(session: &ResidentTuningSession, shape: [usize; GEMM_RANK]) -> bool {
 }
 type Identities = Mutex<BTreeMap<(String, [usize; GEMM_RANK]), String>>;
 fn fingerprint(device: &CudaDevice, shape: [usize; GEMM_RANK]) -> Result<String> {
-    use crate::kernel_source::jit as compiler;
     static IDENTITIES: OnceLock<Identities> = OnceLock::new();
-    let environment = format!(
-        "{}:{}:{:?}:{:?}:{:?}:{:?}",
-        device.profile()?.architecture,
-        compiler::compiler(),
-        compiler::bytecode_override(),
-        JitOptions::default(),
-        var_os("CUTILE_DISABLE_CHECK_HOISTING"),
-        var_os("CUTILE_FORCE_DEVICE_CHECKS")
-    );
+    let environment = JitIdentity::of(device)?.colon_key();
     let cache = IDENTITIES.get_or_init(|| Mutex::new(BTreeMap::new()));
     let remembered = cache
         .lock()

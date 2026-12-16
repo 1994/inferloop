@@ -25,6 +25,25 @@ pub fn bytecode_override() -> Option<OsString> {
     compiler::bytecode_override()
 }
 
+/// Bounds-check overrides that change the code the compiler emits, as tuning keys record them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckOverrides {
+    /// Value of the compiler's disable-check-hoisting override, when set.
+    pub disable_hoisting: Option<OsString>,
+    /// Value of the compiler's force-device-checks override, when set.
+    pub force_device_checks: Option<OsString>,
+}
+
+/// The overrides the compiler sees in this process.
+#[must_use]
+pub fn check_overrides() -> CheckOverrides {
+    let (disable_hoisting, force_device_checks) = toolchain::check_overrides();
+    CheckOverrides {
+        disable_hoisting,
+        force_device_checks,
+    }
+}
+
 /// Check that `tileiras` is reachable before initializing kernels or loading weights.
 /// # Errors
 /// Returns `ErrorCode::Backend` with PATH/installation guidance when `tileiras` is missing.

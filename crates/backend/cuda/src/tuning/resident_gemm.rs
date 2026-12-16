@@ -25,6 +25,7 @@ use crate::kernel_source::runtime::{Allocation, Graph, Watch};
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::resident::buffers::RowMajor;
 use crate::resident::tensor_buffer as buffer;
+use crate::tuning::jit_identity::JitIdentity;
 use crate::tuning::tiles::{
     COLUMN_TILES, PROMPT_GEMM_TILE_ROWS, QUANT_GEMM_TILE, ROW_TILES, WIDE_PROMPT_COLUMNS,
     WIDE_PROMPT_GEMM_TILE_ROWS, WIDE_PROMPT_ROWS, baseline_column_tile, derived_tile_for_hardware,
@@ -39,7 +40,6 @@ use infer_cuda_kernels::contract::{
     Buffer, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8, GemmLoop, GemmPlan, Kernels, Recording,
 };
 use serde::{Deserialize, Serialize};
-use std::env::var_os;
 use std::fmt::Display;
 use std::{
     collections::BTreeMap,
@@ -582,17 +582,7 @@ fn verifications() -> &'static Verifications {
 
 /// Frontend-only identities: no cubin compilation or kernel execution is requested here.
 pub(super) fn kernel_environment(device: &CudaDevice) -> Result<String> {
-    use crate::kernel_source::jit as compiler;
-    let compile = JitOptions::default();
-    Ok(format!(
-        "{}:{}:{:?}:{:?}:{:?}:{:?}",
-        device.profile()?.architecture,
-        compiler::compiler(),
-        compiler::bytecode_override(),
-        compile,
-        var_os("CUTILE_DISABLE_CHECK_HOISTING"),
-        var_os("CUTILE_FORCE_DEVICE_CHECKS"),
-    ))
+    Ok(JitIdentity::of(device)?.colon_key())
 }
 
 fn kernel_fingerprint(device: &CudaDevice, shape: [usize; GEMM_RANK]) -> Result<String> {

@@ -765,11 +765,6 @@ ENV_READ_TOOLCHAIN = {
 # Shrink-only: each entry leaves in the change that removes its reads (tracked in #498).
 ENV_READ_EXCEPTIONS = {
     "crates/backend/cuda-cutile/src/tile/identities.rs": "kernel-identity cache dir (#498 1)",
-    "crates/backend/cuda/src/tuning/attention/capture.rs": "CUTILE_* tuning identity (#498 item 2)",
-    "crates/backend/cuda/src/tuning/attention/mma_f32/capture.rs": "CUTILE_* identity (#498 2)",
-    "crates/backend/cuda/src/tuning/fp8_gemm.rs": "CUTILE_* tuning identity (#498 item 2)",
-    "crates/backend/cuda/src/tuning/recurrent/capture.rs": "CUTILE_* tuning identity (#498 item 2)",
-    "crates/backend/cuda/src/tuning/resident_gemm.rs": "CUTILE_* tuning identity (#498 item 2)",
 }
 
 

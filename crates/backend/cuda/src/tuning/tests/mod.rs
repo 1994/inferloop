@@ -331,6 +331,7 @@ fn no_table_disables_the_machine_store() -> Result<()> {
 mod engine;
 mod greedy;
 mod hardware;
+mod jit_identity;
 mod nvfp4_lt;
 mod preparation;
 mod projection_budget;

@@ -1,7 +1,7 @@
 //! CUDA JIT compiler (`tileiras`) preflight discovery and actionable diagnostics.
 use infer_core::{Error, Fault, Result};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -17,6 +17,19 @@ pub(super) const TILEIRAS_BIN: &str = if cfg!(windows) {
 /// Unix mode bits indicating any execute permission (user, group, or other).
 #[cfg(unix)]
 const EXEC_MASK: u32 = 0o111;
+
+/// Compiler variable that disables hoisting bounds checks out of loops.
+const DISABLE_CHECK_HOISTING_VAR: &str = "CUTILE_DISABLE_CHECK_HOISTING";
+/// Compiler variable that keeps every bounds check on the device.
+const FORCE_DEVICE_CHECKS_VAR: &str = "CUTILE_FORCE_DEVICE_CHECKS";
+
+/// The check overrides the cuTile compiler reads from this process: they change emitted code.
+pub(super) fn check_overrides() -> (Option<OsString>, Option<OsString>) {
+    (
+        env::var_os(DISABLE_CHECK_HOISTING_VAR),
+        env::var_os(FORCE_DEVICE_CHECKS_VAR),
+    )
+}
 
 /// Verify that `tileiras` is executable on `PATH`, or fail with an actionable install/PATH hint.
 /// # Errors

@@ -26,6 +26,21 @@ pub fn bytecode_override() -> Option<OsString> {
     None
 }
 
+/// Bounds-check overrides that change the code the compiler emits, as tuning keys record them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckOverrides {
+    /// Value of the compiler's disable-check-hoisting override, when set.
+    pub disable_hoisting: Option<OsString>,
+    /// Value of the compiler's force-device-checks override, when set.
+    pub force_device_checks: Option<OsString>,
+}
+
+/// Precompiled kernels were emitted at build time, so no runtime override applies.
+#[must_use]
+pub fn check_overrides() -> CheckOverrides {
+    CheckOverrides::default()
+}
+
 /// Precompiled kernels never invoke a JIT compiler, so no runtime compiler binary is needed.
 /// # Errors
 /// Never fails; the signature matches the cuTile build's.

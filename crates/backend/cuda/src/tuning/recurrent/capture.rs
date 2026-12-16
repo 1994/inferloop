@@ -5,9 +5,9 @@ use super::{
 };
 use crate::kernel_source::identity;
 use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::tuning::jit_identity::JitIdentity;
 use infer_cuda_kernels::contract::{DeltaBuffers, DeltaKernel, RecurrentShape};
 use infer_ir::ValueHeadOrder;
-use std::env::var_os;
 
 const FINGERPRINT_SPLITS: [usize; 3] = [1, 2, 4];
 use crate::device::{CudaDevice, device_error};
@@ -90,7 +90,6 @@ fn kernel_identities(device: &CudaDevice, shape: [usize; SHAPE_RANK]) -> Result<
 }
 
 pub(super) fn fingerprint(device: &CudaDevice, shape: [usize; SHAPE_RANK]) -> Result<String> {
-    use crate::kernel_source::jit::{self as compiler, JitOptions};
     use std::{
         collections::BTreeMap,
         sync::{Mutex, OnceLock},
@@ -100,15 +99,7 @@ pub(super) fn fingerprint(device: &CudaDevice, shape: [usize; SHAPE_RANK]) -> Re
     // Canonical IR is immutable within this binary. A model may contain dozens of
     // identical Delta nodes: lower each compiler/architecture/shape only once.
     // Compiler overrides remain part of the key, so a changed JIT context misses.
-    let context = format!(
-        "{}:{}:{:?}:{:?}:{:?}:{:?}",
-        device.profile()?.architecture,
-        compiler::compiler(),
-        compiler::bytecode_override(),
-        JitOptions::default(),
-        var_os("CUTILE_DISABLE_CHECK_HOISTING"),
-        var_os("CUTILE_FORCE_DEVICE_CHECKS"),
-    );
+    let context = JitIdentity::of(device)?.colon_key();
     let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     let key = (shape, context.clone());
     let cached = cache
