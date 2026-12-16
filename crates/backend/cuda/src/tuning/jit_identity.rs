@@ -10,7 +10,7 @@ use std::ffi::OsString;
 
 /// One process's compiler identity for a device: what decides the code a kernel compiles to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct JitIdentity {
+pub struct JitIdentity {
     /// The device architecture the kernels target.
     architecture: String,
     /// The installed compiler's fingerprint.
