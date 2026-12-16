@@ -2,13 +2,14 @@
 //!
 //! Each launcher validates all buffer extents against the kernel's indexing before enqueueing on
 //! the device's stream, and dispatches the hardware-selected variant for every operator family.
+use super::cutlass_fmha;
 use super::fatbin::{LoadedFatbin, MIN_SM80, embedded};
 use super::runtime::{Argument, Function, LaunchSpec};
 use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::encoder::{
-    Conv2dGeometry, ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers, EncoderAttentionSpec,
-    EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode,
-    EncoderQkvBuffers, EncoderQkvNormRope, EncoderQkvVariant,
+    Conv2dGeometry, ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers, EncoderAttentionKernel,
+    EncoderAttentionSpec, EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant,
+    EncoderPoolMode, EncoderQkvBuffers, EncoderQkvNormRope, EncoderQkvVariant,
 };
 use infer_core::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -230,6 +231,9 @@ impl Encoder for FatbinEncoder {
     fn preload(&self) -> Result<()> {
         entries(self.ordinal)?
             .ok_or_else(|| Error::unsupported("encoder kernels unavailable on this device"))?;
+        // The CUTLASS module probes its launch facts with a synchronizing launch, which must
+        // happen here, before any capture; a device below SM80 simply has no CUTLASS cell.
+        cutlass_fmha::preload(self.ordinal)?;
         Ok(())
     }
 
@@ -583,24 +587,26 @@ impl Encoder for FatbinEncoder {
         buffers: EncoderAttentionBuffers<'_>,
         spec: EncoderAttentionSpec,
     ) -> Result<()> {
-        let (entry, sub_tiles, threads) = attention_launch_shape(spec.head_dim, spec.tile)?;
-        if spec.kv_heads == 0 || !spec.q_heads.is_multiple_of(spec.kv_heads) {
+        if spec.q_heads == 0 || spec.kv_heads == 0 || !spec.q_heads.is_multiple_of(spec.kv_heads) {
             return Err(Error::invalid("encoder attention head ratio"));
         }
-        let q_len = spec
-            .rows
-            .saturating_mul(spec.q_heads)
-            .saturating_mul(spec.head_dim);
-        let kv_len = spec
-            .rows
-            .saturating_mul(spec.kv_heads)
-            .saturating_mul(spec.head_dim);
+        let extent = |heads: usize| {
+            spec.rows
+                .checked_mul(heads)
+                .and_then(|n| n.checked_mul(spec.head_dim))
+                .ok_or_else(|| Error::invalid("encoder attention extent overflow"))
+        };
+        let (q_len, kv_len) = (extent(spec.q_heads)?, extent(spec.kv_heads)?);
         check_len(buffers.out, q_len, "attn out")?;
         check_len(buffers.q, q_len, "attn q")?;
         check_len(buffers.k, kv_len, "attn k")?;
         check_len(buffers.v, kv_len, "attn v")?;
         check_len(buffers.work_seq, spec.num_tiles, "attn work_seq")?;
         check_len(buffers.work_qtile, spec.num_tiles, "attn work_qtile")?;
+        if spec.choice.kernel == EncoderAttentionKernel::CutlassFmha {
+            return cutlass_fmha::launch(self.ordinal, stream, &buffers, &spec);
+        }
+        let (entry, sub_tiles, threads) = attention_launch_shape(spec.head_dim, spec.choice.tile)?;
         if spec.num_tiles == 0 || spec.rows == 0 {
             return Ok(());
         }

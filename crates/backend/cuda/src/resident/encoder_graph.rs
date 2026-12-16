@@ -9,8 +9,8 @@ use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
-    Bf16, Buffer, ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec,
-    EncoderAttentionTile,
+    Bf16, Buffer, ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionChoice,
+    EncoderAttentionSpec,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
 use std::collections::BTreeMap;
@@ -407,7 +407,7 @@ impl EncoderGraph {
                     head_dim: *head_dim,
                     window: window.unwrap_or(0),
                     scale: scale.unwrap_or_else(|| attention_scale(*head_dim)),
-                    tile: EncoderAttentionTile::default(),
+                    choice: EncoderAttentionChoice::default(),
                 },
             )?,
             _ => return Err(Error::invariant("encoder operator passed the load check")),

@@ -49,8 +49,9 @@ pub use cutile::half::{bf16, f16};
 pub use events::{SyncEvent, record_event, timing_event};
 pub(in crate::tile) use handles::set_max_dynamic_shared_memory;
 pub use handles::{
-    Event, Module, combined_attention_image, flashinfer_prefill_image, flashinfer_qsa_image,
-    image_preprocess_image, shared_attention_image, simt_attention_image, vector_attention_image,
+    Event, Module, combined_attention_image, cutlass_fmha_image, flashinfer_prefill_image,
+    flashinfer_qsa_image, image_preprocess_image, shared_attention_image, simt_attention_image,
+    vector_attention_image,
 };
 pub use info::{Attribute, driver_version};
 pub use launch::{Argument, KernelLaunch, LaunchSpec};

@@ -8,6 +8,7 @@ use infer_ir::kernel_catalog::AttentionGeometry;
 use infer_ir::{DataflowGraph, TensorOp};
 use serde::{Deserialize, Serialize};
 use std::mem::size_of;
+use std::num::NonZeroUsize;
 
 #[cfg(test)]
 pub const HEADS: usize = 24;
@@ -74,6 +75,7 @@ pub fn geometry(heads: usize, kv_heads: usize, dim: usize, lanes: usize, window:
         head_dim: dim,
         lanes,
         page_tokens: None,
+        window: NonZeroUsize::new(window),
     };
     heads > 0
         && kv_heads > 0

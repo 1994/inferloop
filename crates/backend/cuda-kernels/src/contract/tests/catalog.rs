@@ -2,8 +2,10 @@ use crate::contract::attention::{STACKED_LANE_ROWS, VERIFY_LANES};
 use crate::contract::catalog::{
     ATTENTION, ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_FLASHINFER_BF16,
     ATTENTION_PREFILL_FLASHINFER_F16, ATTENTION_VERIFY_GROUPED, CANONICAL_MAX_HEAD_DIM, CELLS,
+    CUTLASS_FMHA_ARTIFACT, ENCODER_ATTENTION, ENCODER_ATTENTION_CUTLASS, ENCODER_ATTENTION_NATIVE,
     KV_PAGE_TOKENS, PROJECTION, PROJECTION_FP8_GEMV_NATIVE, catalog,
 };
+use crate::contract::encoder::ENCODER_ATTN_BR;
 use crate::contract::target::{Arch, COMPATIBILITY, CompatibilityRow};
 use infer_core::Result;
 use infer_ir::kernel_catalog::{
@@ -13,6 +15,8 @@ use infer_ir::kernel_catalog::{
 use infer_ir::{
     KernelCompatibilityEntry, KernelTierStatus, KvCacheEncoding, VendorLibAvailability,
 };
+use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 
 #[test]
 fn declarations_form_a_valid_catalog() -> Result<()> {
@@ -208,6 +212,7 @@ const fn shape(
         head_dim,
         lanes,
         page_tokens: Some(KV_PAGE_TOKENS),
+        window: None,
     }
 }
 
@@ -279,6 +284,65 @@ fn grouped_verify_rejects_other_lane_counts_and_oversized_query_groups() -> Resu
             query_heads: STACKED_LANE_ROWS * 2 + 2,
             kv_heads: 1
         }]
+    );
+    Ok(())
+}
+
+fn encoder_attention(
+    query_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    window: usize,
+) -> CellScenario {
+    CellScenario {
+        family: ENCODER_ATTENTION,
+        phase: Phase::Encoder,
+        profile: NumericProfile::BF16,
+        kv: None,
+        attention: Some(AttentionGeometry {
+            query_heads,
+            kv_heads,
+            head_dim,
+            lanes: ENCODER_ATTN_BR,
+            page_tokens: None,
+            window: NonZeroUsize::new(window),
+        }),
+    }
+}
+
+/// The native tiles stay the baseline for every encoder attention shape; CUTLASS is a measured
+/// alternative only at full attention with `head_dim` 64, and only where its artifact is built.
+#[test]
+fn encoder_attention_offers_cutlass_only_inside_its_declared_geometry() -> Result<()> {
+    let catalog = catalog()?;
+    let ampere = CellTarget::cuda_architecture(Arch::from_sm(8, 0).capability());
+    for (q, kv) in [(16, 16), (16, 4)] {
+        let scenario = encoder_attention(q, kv, 64, 0);
+        assert_eq!(
+            catalog.resolve(&scenario, &ampere)?.cell.id(),
+            ENCODER_ATTENTION_NATIVE.id()
+        );
+        assert_eq!(ENCODER_ATTENTION_CUTLASS.scenario_rejections(&scenario), []);
+    }
+    assert_eq!(
+        ENCODER_ATTENTION_CUTLASS.scenario_rejections(&encoder_attention(8, 1, 256, 0)),
+        [Rejection::HeadDim(256)]
+    );
+    assert_eq!(
+        ENCODER_ATTENTION_CUTLASS.scenario_rejections(&encoder_attention(8, 1, 64, 512)),
+        [Rejection::SlidingWindow(512)]
+    );
+    assert_eq!(
+        ENCODER_ATTENTION_NATIVE.scenario_rejections(&encoder_attention(8, 1, 256, 512)),
+        []
+    );
+    let without_artifact = CellTarget {
+        artifacts: ArtifactSet::Present(BTreeSet::new()),
+        ..ampere
+    };
+    assert_eq!(
+        ENCODER_ATTENTION_CUTLASS.device_rejections(&without_artifact),
+        [Rejection::Artifact(CUTLASS_FMHA_ARTIFACT)]
     );
     Ok(())
 }

@@ -5,6 +5,7 @@ set(INFER_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 set(INFER_KERNELS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/kernels")
 set(INFER_KERNEL_API_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../kernel-api/include")
 set(INFER_FLASHINFER_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flashinfer/include")
+set(INFER_CUTLASS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass")
 set(INFER_NVCC_COMPILE_SCRIPT "${INFER_REPO_ROOT}/tools/cuda/nvcc_compile.py")
 
 set(INFER_NVCC "" CACHE FILEPATH "Path to the NVIDIA nvcc compiler driver")
@@ -182,7 +183,7 @@ endfunction()
 
 function(infer_add_fatbin)
     cmake_parse_arguments(ARG
-        "SM90_PTX;INCLUDE_KERNEL_API;FLASHINFER"
+        "SM90_PTX;INCLUDE_KERNEL_API;FLASHINFER;CUTLASS"
         "NAME;SOURCE;MIN_SM;FP_MODE"
         ""
         ${ARGN}
@@ -205,18 +206,27 @@ function(infer_add_fatbin)
     elseif(ARG_FP_MODE STREQUAL "FAST_MATH")
         # Third-party vendored FlashInfer (`d64` on `sm_100a`) allocates a single 8B local reload slot.
         set(_target_spill_limit "8")
-        list(APPEND _flags
-            --use_fast_math
-            "-Xptxas=-v"
-            -isystem "${INFER_FLASHINFER_INCLUDE_DIR}"
-            -isystem "${INFER_KERNELS_DIR}/flashinfer-prefill"
-        )
+        list(APPEND _flags --use_fast_math "-Xptxas=-v")
     elseif(ARG_FP_MODE STREQUAL "PROD")
         list(APPEND _flags "-Xptxas=-v,--warn-on-spills" "${_infer_host_strict_flag}")
     else()
         message(FATAL_ERROR "Unknown FP_MODE `${ARG_FP_MODE}` for ${ARG_NAME}")
     endif()
 
+    # Vendored third-party headers are system includes: their warnings are upstream's.
+    if(ARG_FLASHINFER)
+        list(APPEND _flags
+            -isystem "${INFER_FLASHINFER_INCLUDE_DIR}"
+            -isystem "${INFER_KERNELS_DIR}/flashinfer-prefill"
+        )
+    endif()
+    if(ARG_CUTLASS)
+        list(APPEND _flags
+            --expt-relaxed-constexpr
+            -isystem "${INFER_CUTLASS_DIR}/include"
+            -isystem "${INFER_CUTLASS_DIR}/examples/41_fused_multi_head_attention"
+        )
+    endif()
     if(ARG_INCLUDE_KERNEL_API)
         list(APPEND _flags -I "${INFER_KERNEL_API_INCLUDE_DIR}")
     endif()
@@ -279,6 +289,8 @@ infer_add_fatbin(NAME vector-attention-combined SOURCE "vector-attention-combine
 
 infer_add_fatbin(NAME flashinfer-prefill SOURCE "flashinfer-prefill/flashinfer_prefill.cu" MIN_SM 80 FP_MODE FAST_MATH SM90_PTX FLASHINFER)
 infer_add_fatbin(NAME flashinfer-qsa SOURCE "flashinfer-qsa/flashinfer_qsa.cu" MIN_SM 80 FP_MODE FAST_MATH SM90_PTX FLASHINFER)
+
+infer_add_fatbin(NAME cutlass-fmha SOURCE "cutlass-fmha/cutlass_fmha.cu" MIN_SM 80 FP_MODE PROD CUTLASS)
 
 string(JOIN ",\n" _compile_db_body ${_infer_compile_db_entries})
 file(WRITE "${CMAKE_BINARY_DIR}/compile_commands.json" "[\n${_compile_db_body}\n]\n")

@@ -10,7 +10,7 @@ mod evidence;
 use self::capture::{Fixture, build_key, measure, verify_output};
 pub use self::evidence::{
     AttentionChoice, BlockChoice, Choice, Entry, FAMILY, Key, NormChoice, QkvChoice, SCHEMA, Shape,
-    Trial, VisionRopeChoice,
+    Trial, VisionRopeChoice, cutlass_accepts,
 };
 use super::TuningReport;
 use super::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
@@ -20,8 +20,9 @@ use super::store::TuningStore;
 use crate::device::CudaDevice;
 use crate::resident::encoder::EncoderWeights;
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::ENCODER_ATTENTION_CUTLASS;
 use infer_cuda_kernels::contract::{
-    EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant, EncoderQkvVariant,
+    EncoderAttentionChoice, EncoderBlockThreads, EncoderNormVariant, EncoderQkvVariant,
     EncoderVisionRopeWarps,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,7 +31,7 @@ use std::path::Path;
 /// Resolved hardware-optimal kernel choices applied directly to `EncoderWeights` at load time.
 #[derive(Clone, Debug, Default)]
 pub struct EncoderKernelPlan {
-    pub attention: BTreeMap<(usize, usize, usize, usize), EncoderAttentionTile>,
+    pub attention: BTreeMap<(usize, usize, usize, usize), EncoderAttentionChoice>,
     pub rmsnorm: BTreeMap<usize, EncoderNormVariant>,
     pub post_norm_residual: BTreeMap<usize, EncoderNormVariant>,
     pub post_norm_res_rmsnorm: BTreeMap<usize, EncoderNormVariant>,
@@ -53,12 +54,13 @@ impl EncoderKernelPlan {
                     kv_heads,
                     head_dim,
                     window,
+                    ..
                 },
-                Choice::Attention(tile),
+                Choice::Attention(attention),
             ) => {
                 self.attention.insert(
                     (q_heads, kv_heads, head_dim, window),
-                    EncoderAttentionTile::from(tile),
+                    EncoderAttentionChoice::from(attention),
                 );
             }
             (Shape::RmsNorm { dim }, Choice::Norm(v)) => {
@@ -122,9 +124,18 @@ pub(crate) fn prepare(
     autotune: bool,
     table: Option<&Path>,
 ) -> TuningReport {
-    let shapes: BTreeSet<Shape> = encoder.tuning_shapes();
+    let cutlass_runs = ENCODER_ATTENTION_CUTLASS.runs_on(&device.cell_target());
+    let shapes: BTreeSet<Shape> = encoder
+        .tuning_shapes()
+        .into_iter()
+        .map(|shape| shape.admit_cutlass(cutlass_runs))
+        .collect();
     let mut plan = EncoderKernelPlan::default();
     let mut report = TuningReport::default();
+    if !preloaded(device, &mut report) {
+        encoder.apply_kernel_plan(&plan);
+        return report;
+    }
     let mut measured_count = 0usize;
     let mut cached_hits = 0usize;
 
@@ -176,6 +187,20 @@ pub(crate) fn prepare(
         "encoder hardware kernel plan resolved"
     );
     report
+}
+
+/// Load every encoder module, CUTLASS included, before a cached record can select it: the launch
+/// path never loads, and graph capture forbids the load's synchronization. A failure is recorded
+/// in `report`.
+fn preloaded(device: &CudaDevice, report: &mut TuningReport) -> bool {
+    match device.kernels().encoder.preload() {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(target: "infer::tuning", %error, "encoder kernels failed to preload");
+            report.fallback.push(format!("encoder preload: {error}"));
+            false
+        }
+    }
 }
 
 struct Resolved {
@@ -258,7 +283,7 @@ fn tune_shape(device: &CudaDevice, key: Key) -> Result<Option<Entry>> {
     fixture.reset_in_place(device)?;
     let baseline = fixture.capture(device, protocol.baseline)?;
     let expected = fixture.read(device, &baseline)?;
-    verify_output(shape, &expected, &expected)?;
+    verify_output(protocol.baseline, &expected, &expected)?;
 
     let mut worst_error: Option<f64> = shape.uses_tolerance().then_some(0.0);
     let Some(mut evidence) = search::run(
@@ -268,13 +293,13 @@ fn tune_shape(device: &CudaDevice, key: Key) -> Result<Option<Entry>> {
             let candidate = fixture.capture(device, choice)?;
             fixture.reset_in_place(device)?;
             let before = fixture.read(device, &candidate)?;
-            if let Some(err) = verify_output(shape, &before, &expected)? {
-                worst_error = Some(worst_error.map_or(err, |prev| prev.max(err)));
-            }
+            let before_error = verify_output(choice, &before, &expected)?;
             let trial = measure(device, &baseline, &candidate, choice, order)?;
             fixture.reset_in_place(device)?;
             let after = fixture.read(device, &candidate)?;
-            if let Some(err) = verify_output(shape, &after, &expected)? {
+            let after_error = verify_output(choice, &after, &expected)?;
+            // Only an accepted trial's deviation enters the evidence.
+            for err in [before_error, after_error].into_iter().flatten() {
                 worst_error = Some(worst_error.map_or(err, |prev| prev.max(err)));
             }
             Ok(trial)

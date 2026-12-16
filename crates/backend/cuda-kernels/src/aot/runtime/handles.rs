@@ -186,6 +186,15 @@ pub const fn flashinfer_prefill_image() -> Option<&'static [u8]> {
     None
 }
 
+/// Embedded multi-architecture fatbin for CUTLASS fused multi-head attention.
+#[must_use]
+pub const fn cutlass_fmha_image() -> Option<&'static [u8]> {
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    return Some(embedded::CUTLASS_FMHA);
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    None
+}
+
 /// Embedded multi-architecture fatbin for `FlashInfer` QSA sparse paged attention.
 #[must_use]
 pub const fn flashinfer_qsa_image() -> Option<&'static [u8]> {

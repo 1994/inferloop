@@ -19,8 +19,15 @@ const NINJA_BIN: &str = "ninja";
 const PYTHON_BIN: &str = "python3";
 const KERNELS_DIR: &str = "kernels";
 const INCLUDE_DIR: &str = "../kernel-api/include";
-const FLASHINFER_INCLUDE_DIR: &str = "third_party/flashinfer/include";
-const FLASHINFER_MANIFEST: &str = "third_party/flashinfer/upstream.json";
+const THIRD_PARTY_DIR: &str = "third_party";
+/// Vendored header libraries and one header each that proves its snapshot is present.
+const VENDORED: [(&str, &str); 2] = [
+    ("flashinfer", "include/flashinfer/attention/prefill.cuh"),
+    (
+        "cutlass",
+        "examples/41_fused_multi_head_attention/kernel_forward.h",
+    ),
+];
 const NVCC_COMPILE_REL: &str = "../../../tools/cuda/nvcc_compile.py";
 const DEFAULT_PRESET: &str = "release";
 
@@ -31,7 +38,6 @@ fn main() -> BuildResult<()> {
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_FATBIN");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
-    emit_flashinfer_metadata(&manifest_dir)?;
 
     let wants_fatbins = env::var_os("CARGO_FEATURE_FATBIN").is_some();
     if env::var("CARGO_CFG_TARGET_OS")? != "linux" || !wants_fatbins {
@@ -52,9 +58,9 @@ fn main() -> BuildResult<()> {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
-    let flashinfer_include = manifest_dir.join(FLASHINFER_INCLUDE_DIR);
-    ensure_flashinfer_headers(&flashinfer_include)?;
-    emit_rerun_sources(&manifest_dir, &flashinfer_include)?;
+    let third_party = manifest_dir.join(THIRD_PARTY_DIR);
+    ensure_vendored_headers(&third_party)?;
+    emit_rerun_sources(&manifest_dir, &third_party)?;
 
     let cmake = find_tool(CMAKE_BIN, "Install CMake 3.24+ to build CUDA fatbins.")?;
     let ninja = find_tool(NINJA_BIN, "Install Ninja to build CUDA fatbins.")?;
@@ -75,14 +81,14 @@ fn main() -> BuildResult<()> {
     Ok(())
 }
 
-fn emit_rerun_sources(manifest_dir: &Path, flashinfer_include: &Path) -> BuildResult<()> {
+fn emit_rerun_sources(manifest_dir: &Path, third_party: &Path) -> BuildResult<()> {
     println!(
         "cargo:rerun-if-changed={}",
         manifest_dir.join(NVCC_COMPILE_REL).display()
     );
     emit_rerun_tree(&manifest_dir.join(INCLUDE_DIR))?;
     emit_rerun_tree(&manifest_dir.join(KERNELS_DIR))?;
-    emit_rerun_tree(flashinfer_include)?;
+    emit_rerun_tree(third_party)?;
     Ok(())
 }
 
@@ -180,40 +186,18 @@ fn resolve_arch_mode() -> BuildResult<&'static str> {
     )
 }
 
-fn emit_flashinfer_metadata(manifest_dir: &Path) -> BuildResult<()> {
-    let manifest_path = manifest_dir.join(FLASHINFER_MANIFEST);
-    println!("cargo:rerun-if-changed={}", manifest_path.display());
-    let contents = fs::read_to_string(&manifest_path)
-        .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
-    let rev = extract_json_string(&contents, "rev")
-        .ok_or_else(|| format!("missing FlashInfer `rev` in {}", manifest_path.display()))?;
-    let commit = extract_json_string(&contents, "commit")
-        .ok_or_else(|| format!("missing FlashInfer `commit` in {}", manifest_path.display()))?;
-    println!("cargo:rustc-env=INFER_FLASHINFER_REV={rev}");
-    println!("cargo:rustc-env=INFER_FLASHINFER_COMMIT={commit}");
-    Ok(())
-}
-
-fn ensure_flashinfer_headers(include_dir: &Path) -> BuildResult<()> {
-    let sentinel = include_dir.join("flashinfer/attention/prefill.cuh");
-    if !is_file(&sentinel) {
-        return Err(format!(
-            "missing vendored FlashInfer headers at {} (expected {}); run `make update-flashinfer FLASHINFER_REV=v0.7.7`",
-            include_dir.display(),
-            sentinel.display()
-        )
-        .into());
+fn ensure_vendored_headers(third_party: &Path) -> BuildResult<()> {
+    for (library, sentinel) in VENDORED {
+        let path = third_party.join(library).join(sentinel);
+        if !is_file(&path) {
+            return Err(format!(
+                "missing vendored {library} headers (expected {}); run `make update-vendored LIBRARY={library} REV=<tag>`",
+                path.display()
+            )
+            .into());
+        }
     }
     Ok(())
-}
-
-fn extract_json_string<'a>(contents: &'a str, key: &str) -> Option<&'a str> {
-    let marker = format!("\"{key}\"");
-    let (_, after_key) = contents.split_once(&marker)?;
-    let (_, after_colon) = after_key.split_once(':')?;
-    let (_, after_open_quote) = after_colon.split_once('"')?;
-    let (value, _) = after_open_quote.split_once('"')?;
-    Some(value)
 }
 
 fn find_tool(bin: &str, hint: &str) -> BuildResult<PathBuf> {

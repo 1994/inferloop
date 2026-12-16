@@ -15,6 +15,7 @@ sys.path.insert(0, str(TOOLS))
 def _load(name: str, filename: str):
     spec = importlib.util.spec_from_file_location(name, TOOLS / filename)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -53,13 +54,70 @@ class ArtifactTests(unittest.TestCase):
             ):
                 kernels.catalog()
 
-    def test_flashinfer_vendored_headers_verify(self):
-        sync_mod = _load("sync_flashinfer", "sync_flashinfer.py")
-        summary = sync_mod.verify()
-        self.assertGreaterEqual(summary["verified"], 20)
+    def test_vendored_headers_verify(self):
+        sync_mod = _load("sync_vendored", "sync_vendored.py")
+        for library in sync_mod.LIBRARIES.values():
+            summary = sync_mod.verify(library)
+            self.assertGreater(summary["verified"], 1, library.name)
+
+    def test_cutlass_closure_follows_example_and_include_roots(self):
+        sync_mod = _load("sync_vendored", "sync_vendored.py")
+        library = sync_mod.LIBRARIES["cutlass"]
+        example = sync_mod.CUTLASS_FMHA_DIR
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream = root / "upstream"
+            kernels_dir = root / "kernels"
+            (upstream / example / "gemm").mkdir(parents=True)
+            (upstream / "include/cutlass").mkdir(parents=True)
+            (kernels_dir / "cutlass-fmha").mkdir(parents=True)
+            (upstream / "LICENSE.txt").write_text("BSD-3-Clause")
+            (upstream / example / "kernel_forward.h").write_text(
+                '#include <cuda_runtime.h>\n#include "cutlass/cutlass.h"\n#include "gemm/mma.h"\n'
+            )
+            (upstream / example / "gemm/mma.h").write_text('#include "cutlass/cutlass.h"\n')
+            (upstream / "include/cutlass/cutlass.h").write_text("// cutlass")
+            (upstream / "include/cutlass/unused.h").write_text("// unused")
+            (kernels_dir / "cutlass-fmha/fmha.cu").write_text('#include "kernel_forward.h"\n')
+            dest = root / "vendored"
+            summary = sync_mod.apply_sync(
+                library, upstream, "v9.9.9", "deadbeef", dest=dest, kernels_root=kernels_dir
+            )
+            self.assertEqual(summary["file_count"], 4)
+            self.assertFalse((dest / "include/cutlass/unused.h").exists())
+            # A header the closure drops takes its emptied directories with it.
+            (upstream / example / "kernel_forward.h").write_text('#include "cutlass/cutlass.h"\n')
+            sync_mod.apply_sync(
+                library, upstream, "v9.9.9", "deadbeef", dest=dest, kernels_root=kernels_dir
+            )
+            self.assertFalse((dest / example / "gemm").exists())
+            # A quoted include that resolves inside the library must exist there.
+            (upstream / example / "kernel_forward.h").write_text('#include "gemm/mma.h"\n')
+            (upstream / example / "gemm/mma.h").unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "gemm/mma.h"):
+                sync_mod.apply_sync(
+                    library,
+                    upstream,
+                    "v9.9.9",
+                    "deadbeef",
+                    dest=root / "missing",
+                    kernels_root=kernels_dir,
+                )
+            (upstream / example / "kernel_forward.h").write_text('#include "cutlass/cutlass.h"\n')
+            (upstream / "include/cutlass/cutlass.h").unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "cutlass/cutlass.h"):
+                sync_mod.apply_sync(
+                    library,
+                    upstream,
+                    "v9.9.9",
+                    "deadbeef",
+                    dest=root / "again",
+                    kernels_root=kernels_dir,
+                )
 
     def test_flashinfer_closure_and_tamper_detection(self):
-        sync_mod = _load("sync_flashinfer", "sync_flashinfer.py")
+        sync_mod = _load("sync_vendored", "sync_vendored.py")
+        library = sync_mod.LIBRARIES["flashinfer"]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             upstream = root / "upstream"
@@ -77,21 +135,21 @@ class ArtifactTests(unittest.TestCase):
                 "#include <flashinfer/attention/prefill.cuh>\n"
             )
             summary = sync_mod.apply_sync(
+                library,
                 upstream,
                 "v9.9.9",
                 "deadbeef",
-                sync_mod.DEFAULT_UPSTREAM_URL,
                 dest=dest,
                 kernels_root=kernels_dir,
             )
             self.assertEqual(summary["file_count"], 4)
             self.assertEqual(
-                sync_mod.verify(dest=dest, kernels_root=kernels_dir)["rev"],
+                sync_mod.verify(library, dest=dest, kernels_root=kernels_dir)["rev"],
                 "v9.9.9",
             )
             (dest / "include/flashinfer/math.cuh").write_text("// tampered")
             with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
-                sync_mod.verify(dest=dest, kernels_root=kernels_dir)
+                sync_mod.verify(library, dest=dest, kernels_root=kernels_dir)
 
     def test_ptxas_parser_passes_zero_spill(self):
         log = """

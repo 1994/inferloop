@@ -27,14 +27,14 @@ Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer
 
 ### Kernel 目录
 
-同一个算子可以有多个实现：项目自己的 AOT / cuTile kernel、cuBLAS / cuBLASLt、FlashInfer，以后还有 FA3、CUTLASS 等外部库。每个实现在后端的目录里声明为一个 **cell**（`infer_ir::kernel_catalog::KernelCell`），能力报告、兼容性摘要、诊断与实现的合格判断都只读这些声明，接入一个实现就是声明一个 cell，而不是在各个消费方加分支。
+同一个算子可以有多个实现：项目自己的 AOT / cuTile kernel、cuBLAS / cuBLASLt、FlashInfer、CUTLASS，以后还有 FA3 等外部库。每个实现在后端的目录里声明为一个 **cell**（`infer_ir::kernel_catalog::KernelCell`），能力报告、兼容性摘要、诊断与实现的合格判断都只读这些声明，接入一个实现就是声明一个 cell，而不是在各个消费方加分支。
 
 | 声明 | 内容 |
 |---|---|
 | 身份 | 稳定的 `CellId`，证据、诊断与 plan provenance 都用它；`framework` 只是诊断属性 |
 | 语义 | `CellFamily`（如 `attention`、`projection`）与覆盖的 `Phase` 集合（prefill / decode / verify / draft / encoder） |
 | 数值契约 | 实现的 `NumericProfile` 集合（如同时读块缩放与逐通道 FP8 权重的 GEMV 声明两者）与可读的 KV 编码集合；只有共享 profile 的 cell 可互换。profile 是跨后端共享的固定集合，定义在 `infer-ir`，目录不能临时拼写 |
-| 几何 | head dim（离散实例或上限）、行数倍数、KV 页大小；launch 几何留在实现内部 |
+| 几何 | head dim（离散实例或上限）、行数倍数、KV 页大小、是否支持滑动窗口；launch 几何留在实现内部 |
 | 设备要求 | 可移植目标（`From`，如 `sm_80+` fatbin）或架构特化目标（`Exactly`，如 `sm_90a` cubin）、驱动 API 下限、厂商库 |
 | 制品 | 实现加载的具名构建制品；加载前判定是否存在，不靠加载失败发现 |
 
@@ -45,6 +45,8 @@ Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer
 加载期的实现选择也按 cell 判定。以 CUDA 注意力 prefill 为例：tuning 链的每一级都对照下一级测过，每个节点因此得到一架按偏好排序的“资格梯”（如 FlashInfer → 向量合并 → 向量 → 共享 KV → 精确 SIMT → canonical paged prefill），最后一级是任何节点都能跑的 canonical 实现：它读取所有分页 KV 编码，在 F32 中计算，同时服务 BF16 与 FP16 两种激活 profile。加载时先丢掉梯顶上不能运行的 cell（制品未构建、架构不符或模块加载失败），再只加载梯顶 cell 的模块；模块加载失败记作制品不可用，节点退到梯上下一级。回退只会落在该节点测过的实现或 canonical 实现上，也不会让读 BF16 KV 的节点落到只读 FP8 KV 的 kernel。
 
 注意力的每个阶段都有 cell：除 prefill 外，分页 split-KV decode 读所有分页 KV 编码；grouped verify 只接受固定的验证 lane 数，且每个 KV 头对应的查询头数不超过一个 lane 在叠放 scratch 中的行数。带几何的解析（`KernelCatalog::resolve`）因此把其它宽度或更大的分组报为 Unsupported 并给出原因；decode 与 verify 的 lowering 尚未读取这些 cell。
+
+编码器的 packed 双向 attention 有两个 cell：原生 FA2 tile 覆盖全部实例化的 head dim 与滑动窗口；CUTLASS FMHA 只声明 head dim 64、全注意力，并加载 `cutlass-fmha` 制品。编码器调优只在 CUTLASS cell 的几何接受该形状时把它的两档 tile 加入候选；它的归约顺序与原生 kernel 不同，所以按容差核验而不是逐位核验，是否选中由冷热两种状态的实测决定。缓存的调优记录以两个模块的内容摘要为键，任一模块变化都会重新测量。外部库头文件的 vendoring 与升级流程见 [kernel 源码说明](../../crates/backend/cuda-kernels/kernels/README.md)。
 
 能力报告是同一份声明的投影：CUDA 的兼容性摘要每一行都是一组有序 cell（第一个为快路径），能力 tier 由 cell 是否能在该架构运行得出；PDL / cluster 这类不是实现的架构特性保留为显式条目。`infer diagnose` 列出每个 `(family, phase, profile)` 在本机的基线解析结果与被拒 cell 的原因。
 

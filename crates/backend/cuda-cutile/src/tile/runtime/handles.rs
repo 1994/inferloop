@@ -125,6 +125,13 @@ pub const fn flashinfer_prefill_image() -> Option<&'static [u8]> {
     Some(embedded::FLASHINFER_PREFILL)
 }
 
+/// The cuTile source launches only the native encoder attention, so it carries no CUTLASS
+/// attention artifact.
+#[must_use]
+pub const fn cutlass_fmha_image() -> Option<&'static [u8]> {
+    None
+}
+
 /// Embedded multi-architecture fatbin for `FlashInfer` QSA sparse paged attention when built with `tile`.
 #[must_use]
 pub const fn flashinfer_qsa_image() -> Option<&'static [u8]> {

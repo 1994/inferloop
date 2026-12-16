@@ -1,18 +1,23 @@
 //! Serializable keys, choices, protocols, and validation rules for encoder kernel autotuning.
 use crate::tuning::MIN_REPS;
 use crate::tuning::search::{self, Protocol, Record};
+use infer_cuda_kernels::contract::catalog::ENCODER_ATTENTION_CUTLASS;
 use infer_cuda_kernels::contract::{
-    ENCODER_MAX_HEAD_DIM, EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant,
-    EncoderQkvVariant, EncoderVisionRopeWarps,
+    ENCODER_ATTN_BR, ENCODER_MAX_HEAD_DIM, EncoderAttentionChoice, EncoderAttentionKernel,
+    EncoderAttentionTile, EncoderBlockThreads, EncoderNormVariant, EncoderQkvVariant,
+    EncoderVisionRopeWarps,
 };
+use infer_ir::kernel_catalog::AttentionGeometry;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroUsize;
 
 /// Shared tuning table section name for all packed bidirectional encoder kernels.
 pub const FAMILY: &str = "encoder_ops";
 /// Bump whenever verification contract, fixture sizes, or candidate semantics change.
-pub const SCHEMA: &str = "encoder-ops-v1:bf16-io-f32acc:cold-warm-ab-ba";
-/// Maximum allowed BF16 output deviation against the baseline for reduction-order norm variants.
-pub const NORM_MAX_ERROR: f64 = 0.02;
+pub const SCHEMA: &str = "encoder-ops-v2:bf16-io-f32acc:cold-warm-ab-ba:per-choice-verify";
+/// Maximum allowed BF16 output deviation against the baseline for a candidate that changes the
+/// reduction order: the norm variants, and attention from a different library.
+pub const INEXACT_MAX_ERROR: f64 = 0.02;
 /// Supported vision attention head dimension.
 const HEAD_DIM_64: usize = 64;
 /// Supported sliding attention head dimension.
@@ -20,20 +25,58 @@ const HEAD_DIM_256: usize = 256;
 /// Supported full attention head dimension.
 const HEAD_DIM_512: usize = 512;
 
-/// Serializable attention tile selection matching [`EncoderAttentionTile`].
+/// Serializable attention selection matching [`EncoderAttentionChoice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AttentionChoice {
     Wide,
     Compact,
+    CutlassWide,
+    CutlassCompact,
 }
 
-impl From<AttentionChoice> for EncoderAttentionTile {
-    fn from(choice: AttentionChoice) -> Self {
-        match choice {
-            AttentionChoice::Wide => Self::Wide,
-            AttentionChoice::Compact => Self::Compact,
-        }
+impl AttentionChoice {
+    /// Whether this choice reproduces the native output bits; another library's reduction
+    /// order is verified within the inexact tolerance instead.
+    #[must_use]
+    pub const fn exact(self) -> bool {
+        matches!(self, Self::Wide | Self::Compact)
     }
+}
+
+impl From<AttentionChoice> for EncoderAttentionChoice {
+    fn from(choice: AttentionChoice) -> Self {
+        let (kernel, tile) = match choice {
+            AttentionChoice::Wide => (EncoderAttentionKernel::Native, EncoderAttentionTile::Wide),
+            AttentionChoice::Compact => (
+                EncoderAttentionKernel::Native,
+                EncoderAttentionTile::Compact,
+            ),
+            AttentionChoice::CutlassWide => (
+                EncoderAttentionKernel::CutlassFmha,
+                EncoderAttentionTile::Wide,
+            ),
+            AttentionChoice::CutlassCompact => (
+                EncoderAttentionKernel::CutlassFmha,
+                EncoderAttentionTile::Compact,
+            ),
+        };
+        Self { kernel, tile }
+    }
+}
+
+/// Whether the CUTLASS attention cell's declared geometry accepts this attention shape.
+#[must_use]
+pub fn cutlass_accepts(q_heads: usize, kv_heads: usize, head_dim: usize, window: usize) -> bool {
+    ENCODER_ATTENTION_CUTLASS
+        .geometry()
+        .accepts(&AttentionGeometry {
+            query_heads: q_heads,
+            kv_heads,
+            head_dim,
+            lanes: ENCODER_ATTN_BR,
+            page_tokens: None,
+            window: NonZeroUsize::new(window),
+        })
 }
 
 /// Serializable fused-norm selection matching [`EncoderNormVariant`].
@@ -116,14 +159,30 @@ pub enum Choice {
     Block(BlockChoice),
 }
 
+impl Choice {
+    /// Whether this choice must reproduce the baseline's output bits. The norm variants change
+    /// the reduction order, as does attention from another library.
+    #[must_use]
+    pub const fn exact(self) -> bool {
+        match self {
+            Self::Attention(choice) => choice.exact(),
+            Self::Norm(_) => false,
+            Self::Qkv(_) | Self::VisionRope(_) | Self::Block(_) => true,
+        }
+    }
+}
+
 /// Concrete encoder operator family and model-derived geometry tuned on the live GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Shape {
+    /// `cutlass` records whether the CUTLASS cell runs on the device and accepts this geometry,
+    /// so its tiles join the candidates; set it through [`Shape::admit_cutlass`].
     Attention {
         q_heads: usize,
         kv_heads: usize,
         head_dim: usize,
         window: usize,
+        cutlass: bool,
     },
     RmsNorm {
         dim: usize,
@@ -165,20 +224,61 @@ pub enum Shape {
 }
 
 impl Shape {
-    /// Whether this shape is well-formed and supported by the encoder kernels.
+    /// An attention shape with only the native candidates.
     #[must_use]
-    pub const fn valid(self) -> bool {
+    pub const fn attention(
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        window: usize,
+    ) -> Self {
+        Self::Attention {
+            q_heads,
+            kv_heads,
+            head_dim,
+            window,
+            cutlass: false,
+        }
+    }
+
+    /// This shape with the CUTLASS candidates when `runs` (the cell runs on the device) and the
+    /// cell's geometry accepts it; other shapes are unchanged.
+    #[must_use]
+    pub fn admit_cutlass(self, runs: bool) -> Self {
         match self {
             Self::Attention {
                 q_heads,
                 kv_heads,
                 head_dim,
+                window,
                 ..
+            } => Self::Attention {
+                q_heads,
+                kv_heads,
+                head_dim,
+                window,
+                cutlass: runs && cutlass_accepts(q_heads, kv_heads, head_dim, window),
+            },
+            other => other,
+        }
+    }
+
+    /// Whether this shape is well-formed and supported by the encoder kernels.
+    #[must_use]
+    pub fn valid(self) -> bool {
+        match self {
+            Self::Attention {
+                q_heads,
+                kv_heads,
+                head_dim,
+                window,
+                cutlass,
             } => {
                 q_heads > 0
                     && kv_heads > 0
                     && q_heads.is_multiple_of(kv_heads)
                     && matches!(head_dim, HEAD_DIM_64 | HEAD_DIM_256 | HEAD_DIM_512)
+                    && (!cutlass || cutlass_accepts(q_heads, kv_heads, head_dim, window))
             }
             Self::RmsNorm { dim }
             | Self::PostNormResidual { dim }
@@ -204,14 +304,14 @@ impl Shape {
         }
     }
 
-    /// Whether this shape uses tolerance verification (reduction-order norm variants) rather than
-    /// exact bit-for-bit equality.
+    /// Whether this shape's evidence records a measured deviation: its candidates include one
+    /// that changes the reduction order (a norm variant, or attention from another library).
     #[must_use]
-    pub const fn uses_tolerance(self) -> bool {
-        matches!(
-            self,
-            Self::RmsNorm { .. } | Self::PostNormResidual { .. } | Self::PostNormResRmsNorm { .. }
-        )
+    pub fn uses_tolerance(self) -> bool {
+        self.protocol()
+            .candidates
+            .iter()
+            .any(|&choice| !choice.exact())
     }
 
     /// Baseline choice used unmeasured and when `--no-autotune` has no cached record.
@@ -237,7 +337,16 @@ impl Shape {
     #[must_use]
     pub(crate) fn protocol(self) -> Protocol<Choice> {
         let candidates = match self {
-            Self::Attention { .. } => vec![Choice::Attention(AttentionChoice::Compact)],
+            Self::Attention { cutlass, .. } => {
+                let mut candidates = vec![Choice::Attention(AttentionChoice::Compact)];
+                if cutlass {
+                    candidates.extend([
+                        Choice::Attention(AttentionChoice::CutlassWide),
+                        Choice::Attention(AttentionChoice::CutlassCompact),
+                    ]);
+                }
+                candidates
+            }
             Self::RmsNorm { .. }
             | Self::PostNormResidual { .. }
             | Self::PostNormResRmsNorm { .. } => vec![
@@ -294,7 +403,7 @@ impl Entry {
     pub fn valid(&self) -> bool {
         let protocol = self.key.shape.protocol();
         let numeric_ok = if self.key.shape.uses_tolerance() {
-            self.evidence.within(NORM_MAX_ERROR)
+            self.evidence.within(INEXACT_MAX_ERROR)
         } else {
             self.evidence.max_error.is_none()
         };

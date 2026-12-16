@@ -12,7 +12,7 @@ use crate::loading::floats;
 use crate::tuning::encoder::{EncoderKernelPlan, Shape};
 use infer_core::{Error, Result, StateId};
 use infer_cuda_kernels::contract::{
-    ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionSpec, EncoderAttentionTile,
+    ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionChoice, EncoderAttentionSpec,
     EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode, EncoderQkvBuffers,
     EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps, Kernels,
 };
@@ -73,7 +73,7 @@ struct EncoderLayer {
     window: usize,
     theta: f32,
     scale: f32,
-    attn_tile: EncoderAttentionTile,
+    attn_choice: EncoderAttentionChoice,
     qkv_variant: EncoderQkvVariant,
     input_ln: Allocation<bf16>,
     w_qkv: Allocation<bf16>,
@@ -173,12 +173,12 @@ impl EncoderWeights {
             });
         }
         for layer in &self.layers {
-            shapes.insert(Shape::Attention {
-                q_heads: layer.q_heads,
-                kv_heads: layer.kv_heads,
-                head_dim: layer.head_dim,
-                window: layer.window,
-            });
+            shapes.insert(Shape::attention(
+                layer.q_heads,
+                layer.kv_heads,
+                layer.head_dim,
+                layer.window,
+            ));
             shapes.insert(Shape::QkvNormRope {
                 q_heads: layer.q_heads,
                 kv_heads: layer.kv_heads,
@@ -226,7 +226,7 @@ impl EncoderWeights {
         self.tuning.embed_threads = plan.embed_scale;
         self.tuning.pool_threads = plan.pool;
         for layer in &mut self.layers {
-            layer.attn_tile = plan
+            layer.attn_choice = plan
                 .attention
                 .get(&(layer.q_heads, layer.kv_heads, layer.head_dim, layer.window))
                 .copied()
@@ -381,7 +381,7 @@ fn load_layer(
         window: sliding_window.unwrap_or(0),
         theta,
         scale: topology.attention_scale,
-        attn_tile: EncoderAttentionTile::default(),
+        attn_choice: EncoderAttentionChoice::default(),
         qkv_variant: EncoderQkvVariant::default(),
         input_ln: upload_bf16(device, package, &format!("{prefix}.input_layernorm.weight"))?,
         w_qkv,
@@ -1039,7 +1039,7 @@ fn run_attention_subblock(
             head_dim: layer.head_dim,
             window: layer.window,
             scale: layer.scale,
-            tile: layer.attn_tile,
+            choice: layer.attn_choice,
         },
     )?;
     gemm_bf16_out(

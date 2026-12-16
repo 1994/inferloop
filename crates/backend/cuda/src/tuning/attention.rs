@@ -31,6 +31,7 @@ use serde_json::Value;
 use std::cell::Cell;
 #[cfg(test)]
 use std::env::var;
+use std::num::NonZeroUsize;
 
 pub(crate) const SCHEMA: &str = "prefill-fp8-kv:precise-bf16-products6:f32-accum:original-append:gqa:query-causal-bound:qt16-32:f64-full1e-4:tail-history-window-permuted:ab-ba-v2";
 const QUERY_TILES: [usize; 2] = [16, 32];
@@ -54,6 +55,7 @@ impl Shape {
             head_dim: self.dim,
             lanes: self.lanes,
             page_tokens: None,
+            window: NonZeroUsize::new(self.window),
         }) && i32::try_from(self.window).is_ok()
     }
     fn supported(self) -> bool {
