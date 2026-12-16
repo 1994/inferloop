@@ -152,7 +152,7 @@ fn fixture_weights() -> ProgramWeights {
         mrope: false,
         prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
-        resident_tuning: Arc::new(ResidentTuningSession::default()),
+        resident_tuning: Arc::new(ResidentTuningSession::with_machine_table()),
         batch_width: 4,
         prefill_width: 256,
         narrow_prefill_width: 64,

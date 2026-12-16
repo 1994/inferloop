@@ -254,9 +254,9 @@ impl TilingTable {
 }
 
 /// Variable naming the user cache root under which the default table lives.
-pub const CACHE_HOME_VAR: &str = "XDG_CACHE_HOME";
+const CACHE_HOME_VAR: &str = "XDG_CACHE_HOME";
 /// Variable naming the home directory whose `.cache` is the fallback cache root.
-pub const HOME_VAR: &str = "HOME";
+const HOME_VAR: &str = "HOME";
 
 /// Derive the machine-local tuning table path from the caller's variables.
 ///
@@ -272,7 +272,7 @@ pub fn table_path_from(lookup: impl Fn(&'static str) -> Option<OsString>) -> Opt
     }
     let root = set(CACHE_HOME_VAR)
         .map(PathBuf::from)
-        .or_else(|| lookup(HOME_VAR).map(|home| PathBuf::from(home).join(".cache")))?;
+        .or_else(|| set(HOME_VAR).map(|home| PathBuf::from(home).join(".cache")))?;
     Some(root.join("infer-cuda").join("tuning.json"))
 }
 

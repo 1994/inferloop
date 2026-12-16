@@ -130,7 +130,7 @@ fn former_greedy_records_keep_their_choice() {
 fn greedy_real_vocabulary_search_records_verified_cold_and_warm_confirmation() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    let session = ResidentTuningSession::default();
+    let session = ResidentTuningSession::with_machine_table();
     for rows in [1, 4, 12] {
         let key = key(&device, rows, 248_320)?;
         let entry = tune(&device, key, &session)?

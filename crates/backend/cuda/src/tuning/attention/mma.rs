@@ -44,7 +44,6 @@ use super::vector_combined;
 /// A timed history length; stored records name it `history`, which the shared case reads.
 pub use crate::tuning::qualify::Case;
 use attention_mma::f16;
-use std::path::Path;
 /// Each timed history beat the baseline by the confirmation margin cold and warm. The empty
 /// history only has to stay within the short-prompt regression bound.
 pub(super) fn accepted(case: &Case) -> bool {
@@ -328,9 +327,9 @@ fn resolve(
     {
         return Ok(entry.selected);
     }
-    let path = session.store().path().map(Path::to_path_buf);
+    let path = session.store().path();
     let table = if key.driver_build.is_some() {
-        resolve_table(path.as_deref())?
+        resolve_table(path)?
     } else {
         None
     };
@@ -364,7 +363,7 @@ fn resolve(
     let Some(entry) = tune(device, key.clone(), session, baseline)? else {
         return Ok(untuned());
     };
-    let cached = key.driver_build.is_some() && search::put(path.as_deref(), FAMILY, &key, &entry);
+    let cached = key.driver_build.is_some() && search::put(path, FAMILY, &key, &entry);
     let choice = entry.selected;
     tracing::debug!(target:"infer::tuning",?shape,?choice,cached,profile=catalog::PROFILE,"MMA attention hardware choice");
     memo()

@@ -108,7 +108,7 @@ fn legacy_cache_and_rejected_shared_candidate_remain_exact() -> Result<()> {
 fn hardware_shared_search_and_cache_reuse() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    let session = ResidentTuningSession::default();
+    let session = ResidentTuningSession::with_machine_table();
     let selected = select(&device, shape(), true, &session, Choice::RustSimt);
     let entry = memo()
         .lock()

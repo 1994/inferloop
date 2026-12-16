@@ -1,9 +1,11 @@
 //! Full reduced-model parity against independent Transformers prefix goldens.
+use infer_backend_cuda::tuning::table_path_from;
 #[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 #[cfg(cuda_backend)]
 use std::env::args;
+use std::env::var_os;
 #[cfg(cuda_backend)]
 use std::error::Error as StdError;
 #[cfg(cuda_backend)]
@@ -37,6 +39,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
             autotune: false,
             prefill_width: if decode_only || verify_only { 1 } else { 32 },
             verification_width: if decode_only { 0 } else { 3 },
+            tuning_table: table_path_from(var_os),
             ..LoadOptions::default()
         },
     )?;

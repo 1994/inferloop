@@ -1,3 +1,5 @@
+use infer_backend_cuda::tuning::table_path_from;
+use std::env::var_os;
 mod engine;
 mod lifecycle;
 mod pool;
@@ -38,6 +40,7 @@ pub fn run() -> Result<(), Box<dyn StdError>> {
             kv_cache: fp8_kv().then_some(infer_ir::KvCacheEncoding::Fp8E4m3),
             prefill_width: 32,
             mtp_depth: mtp_depth(),
+            tuning_table: table_path_from(var_os),
             ..Default::default()
         },
     )?;

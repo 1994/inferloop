@@ -2,7 +2,7 @@ use super::*;
 use crate::constants::MAX_MTP_DEPTH;
 #[test]
 fn attention_profile_defaults_to_canonical() {
-    let options = LoadOptions::with_machine_table();
+    let options = LoadOptions::default();
     assert_eq!(
         options.attention_profile,
         crate::AttentionProfile::Canonical
@@ -17,7 +17,7 @@ fn mtp_depth_controls_the_actual_verification_width() -> Result<()> {
         let mut options = LoadOptions {
             mtp_depth: depth,
             prefill_width: 32,
-            ..LoadOptions::with_machine_table()
+            ..LoadOptions::default()
         };
         options.resolve_verification()?;
         assert_eq!(options.verification_width, depth + 1);
@@ -25,7 +25,7 @@ fn mtp_depth_controls_the_actual_verification_width() -> Result<()> {
     let mut mismatch = LoadOptions {
         mtp_depth: 4,
         verification_width: 3,
-        ..LoadOptions::with_machine_table()
+        ..LoadOptions::default()
     };
     assert!(mismatch.resolve_verification().is_err());
     Ok(())
@@ -35,7 +35,7 @@ fn mtp_depth_bounds_are_validated() {
     assert!(
         LoadOptions {
             mtp_depth: 0,
-            ..LoadOptions::with_machine_table()
+            ..LoadOptions::default()
         }
         .validate()
         .is_ok()
@@ -43,7 +43,7 @@ fn mtp_depth_bounds_are_validated() {
     assert!(
         LoadOptions {
             mtp_depth: MAX_MTP_DEPTH,
-            ..LoadOptions::with_machine_table()
+            ..LoadOptions::default()
         }
         .validate()
         .is_ok()
@@ -51,7 +51,7 @@ fn mtp_depth_bounds_are_validated() {
     assert!(
         LoadOptions {
             mtp_depth: MAX_MTP_DEPTH + 1,
-            ..LoadOptions::with_machine_table()
+            ..LoadOptions::default()
         }
         .validate()
         .is_err()

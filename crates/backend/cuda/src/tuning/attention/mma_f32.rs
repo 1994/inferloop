@@ -23,7 +23,6 @@ use capture::{Captured, Proof};
 use infer_core::{Error, Result};
 use reference::Fixture;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
@@ -152,9 +151,9 @@ fn resolve(
     {
         return Ok(e.selected);
     }
-    let path = session.store().path().map(Path::to_path_buf);
+    let path = session.store().path();
     let table = if key.driver_build.is_some() {
-        resolve_table(path.as_deref())?
+        resolve_table(path)?
     } else {
         None
     };
@@ -190,7 +189,7 @@ fn resolve(
     let Some(e) = tune(device, key.clone(), session)? else {
         return Ok(untuned());
     };
-    let cached = key.driver_build.is_some() && search::put(path.as_deref(), FAMILY, &key, &e);
+    let cached = key.driver_build.is_some() && search::put(path, FAMILY, &key, &e);
     let choice = e.selected;
     tracing::debug!(target:"infer::tuning",?shape,?choice,cached,profile=PROFILE,max_relative_l2=e.max_relative_l2,history_f64_rows=e.history_f64_rows,"F32 KV MMA hardware choice");
     memo()

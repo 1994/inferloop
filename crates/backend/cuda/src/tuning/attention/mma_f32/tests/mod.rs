@@ -94,7 +94,7 @@ fn hardware_float_kv_mma_full_oracle_and_cache() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let shape = entry().key.shape;
-    let session = ResidentTuningSession::default();
+    let session = ResidentTuningSession::with_machine_table();
     let selected = select(&device, shape, true, &session);
     let result = memo()
         .lock()

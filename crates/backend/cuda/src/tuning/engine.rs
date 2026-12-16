@@ -188,20 +188,6 @@ impl<'a> TuningEngine<'a> {
         }
     }
 
-    /// Construct an engine targeting an explicit optional file path (for isolated tests).
-    #[must_use]
-    pub const fn with_store_path(
-        hw: &'a HardwareContext,
-        path: Option<PathBuf>,
-        autotune: bool,
-    ) -> Self {
-        Self {
-            hw,
-            store: TuningStore::at(path),
-            autotune,
-        }
-    }
-
     /// Resolve a choice without touching any static process memo (useful for isolated tests).
     ///
     /// # Errors

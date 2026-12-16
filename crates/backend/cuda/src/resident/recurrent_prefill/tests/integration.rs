@@ -62,7 +62,7 @@ fn fixture_at(
         mrope: false,
         prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
-        resident_tuning: Arc::new(ResidentTuningSession::default()),
+        resident_tuning: Arc::new(ResidentTuningSession::with_machine_table()),
         chunked_recurrent: false,
         batch_width: 3,
         prefill_width: 1,

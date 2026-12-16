@@ -20,7 +20,6 @@ use infer_core::Result;
 use infer_cuda_kernels::contract::{
     Buffer, Foreign, Fp4Pair, Fp4ScalePlan, Fp8, Kernels, Owner, Recording,
 };
-use std::path::Path;
 #[cfg(test)]
 use std::{
     cell::Cell,
@@ -323,8 +322,8 @@ impl Support {
             tracing::warn!(target:"infer::tuning",%reason,"vendor FP4 workload unavailable");
             return Qualification::Native;
         }
-        let path = self.session.store().path().map(Path::to_path_buf);
-        match cache::cached(path.as_deref(), &key) {
+        let path = self.session.store().path();
+        match cache::cached(path, &key) {
             Ok(true) => {
                 tracing::debug!(target:"infer::tuning",?shape,source="table-cache","vendor FP4 qualification selected");
                 Qualification::Cached
@@ -397,8 +396,8 @@ impl Support {
                     return Ok(false);
                 }
                 if let Some(key) = disk {
-                    let path = self.session.store().path().map(Path::to_path_buf);
-                    let saved = cache::save(path.as_deref(), &cache::Entry { key, trials });
+                    let path = self.session.store().path();
+                    let saved = cache::save(path, &cache::Entry { key, trials });
                     tracing::debug!(target:"infer::tuning",?shape,saved,"vendor FP4 qualification recorded");
                 }
             }

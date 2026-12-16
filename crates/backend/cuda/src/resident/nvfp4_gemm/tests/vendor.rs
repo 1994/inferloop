@@ -565,7 +565,7 @@ fn vendor_fp8_verified_chooser_checkpoint_comparison() -> TestResult {
         infer_core::ModelId::ONE,
     )?;
     let device = device(true)?;
-    let session = ResidentTuningSession::default();
+    let session = ResidentTuningSession::with_machine_table();
     for family in ["mlp.gate_proj", "mlp.down_proj", "in_proj_qkv", "lm_head"] {
         let (name, source) = package
             .weights

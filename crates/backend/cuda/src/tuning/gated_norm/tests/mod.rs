@@ -12,7 +12,7 @@ fn gated_norm_profile_preserves_all_other_entries() -> Result<()> {
     let before: serde_json::Value =
         serde_json::from_slice(&read(&path).map_err(device_error)?).map_err(device_error)?;
     let device = CudaDevice::new(0)?;
-    let session = ResidentTuningSession::default();
+    let session = ResidentTuningSession::with_machine_table();
     for rows in [3072, 12288] {
         let shape = Shape::new(rows, 128, 1e-6f32).ok_or_else(|| Error::invalid("norm fixture"))?;
         resolve(&device, shape, false, &session)?;

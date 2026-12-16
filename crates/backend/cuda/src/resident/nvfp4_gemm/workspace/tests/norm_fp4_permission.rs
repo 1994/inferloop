@@ -16,7 +16,7 @@ fn workspace(device: &CudaDevice) -> Workspace {
     let vendor_fp8 = vendor_fp8::Support::new_with(device, true);
     let vendor_fp4 = vendor_fp8::nvfp4::Support::new(
         &vendor_fp8,
-        &Arc::new(ResidentTuningSession::default()),
+        &Arc::new(ResidentTuningSession::with_machine_table()),
         false,
     );
     Workspace {

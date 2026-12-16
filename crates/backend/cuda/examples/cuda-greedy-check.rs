@@ -8,10 +8,12 @@
 //! logit error. Argmax must agree wherever the reference's top-1 margin exceeds `margin`.
 #[cfg(cuda_backend)]
 use infer_backend_cuda::resident::DeviceProgram;
+use infer_backend_cuda::tuning::table_path_from;
 #[cfg(cuda_backend)]
 use infer_core::{Error, Result};
 #[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
+use std::env::var_os;
 #[cfg(cuda_backend)]
 use std::error::Error as StdError;
 #[cfg(cuda_backend)]
@@ -120,6 +122,7 @@ fn main() -> StdResult<(), Box<dyn StdError>> {
             autotune: false,
             prefill_width: 32,
             verification_width: 0,
+            tuning_table: table_path_from(var_os),
             ..LoadOptions::default()
         },
     )?;

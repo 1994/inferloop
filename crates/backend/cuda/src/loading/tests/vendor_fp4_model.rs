@@ -134,7 +134,9 @@ fn vendor_fp4_reuses_model_session_qualifications() -> Result<()> {
     );
     let captured = nvfp4::captures();
     loaded.weights.autotune = false;
-    loaded.weights.resident_tuning = Arc::new(ResidentTuningSession::default());
+    loaded.weights.resident_tuning = Arc::new(ResidentTuningSession::with_store(
+        loaded.weights.resident_tuning.store().clone(),
+    ));
     let mut second = loaded.sequence(2048)?;
     assert_eq!(
         nvfp4::confirmations(),

@@ -12,6 +12,8 @@ use super::projection_budget::{
 };
 use super::search::{self, Protocol, Record};
 use super::store::TuningStore;
+#[cfg(test)]
+use super::store::machine_table_path;
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::constants::NVFP4_QUANT_CODES_TILE;
 use crate::constants::NVFP4_QUANT_SCALES_TILE;
@@ -149,12 +151,17 @@ impl ResidentTuningSession {
         &self.store
     }
 
+    /// A session on the table the test process's environment names, as a CLI load would use.
+    #[cfg(test)]
+    pub(crate) fn with_machine_table() -> Self {
+        Self::with_store(TuningStore::at(machine_table_path()))
+    }
     #[cfg(test)]
     pub(crate) fn for_hardware_validation() -> Self {
         Self {
             budget: HARDWARE_VALIDATION_BUDGET,
             projection_budget: Mutex::new(SearchBudget::with_limit(HARDWARE_VALIDATION_BUDGET)),
-            ..Self::default()
+            ..Self::with_machine_table()
         }
     }
     #[cfg(test)]
@@ -162,7 +169,7 @@ impl ResidentTuningSession {
         Self {
             budget: Duration::ZERO,
             projection_budget: Mutex::new(SearchBudget::with_limit(Duration::ZERO)),
-            ..Self::default()
+            ..Self::with_machine_table()
         }
     }
 

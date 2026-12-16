@@ -3,7 +3,7 @@
 //! Every encoder operator family (bidirectional `FlashAttention`, fused `RMSNorm` and
 //! post-norm-residual kernels, text and vision QKV + `RoPE`, and 1D elementwise/pooling kernels)
 //! shares one paired cold/warm L2 CUDA Graph measurement protocol and persists verified winners
-//! in `~/.cache/infer-cuda/tuning.json` keyed by device profile, driver build, and PTX digest.
+//! in the load's machine-local tuning table, keyed by device profile, driver build, and PTX digest.
 mod capture;
 mod evidence;
 

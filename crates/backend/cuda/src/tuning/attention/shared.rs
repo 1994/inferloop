@@ -17,7 +17,6 @@ use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::{ATTENTION_PREFILL_SHARED, SHARED_LANES};
 use sha2::{Digest, Sha256};
-use std::path::Path;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
@@ -121,9 +120,9 @@ fn resolve(
     {
         return Ok(entry.selected);
     }
-    let path = session.store().path().map(Path::to_path_buf);
+    let path = session.store().path();
     let local = if key.driver_build.is_some() {
-        resolve_table(path.as_deref())?
+        resolve_table(path)?
     } else {
         None
     };
@@ -155,7 +154,7 @@ fn resolve(
     let Some(entry) = tune(device, key.clone(), session)? else {
         return Ok(Choice::RustSimt);
     };
-    let cached = key.driver_build.is_some() && search::put(path.as_deref(), FAMILY, &key, &entry);
+    let cached = key.driver_build.is_some() && search::put(path, FAMILY, &key, &entry);
     tracing::debug!(target:"infer::tuning",?shape,?entry.selected,cached,
         verified_elements=entry.verified_elements,history_verified_elements=entry.history_verified_elements,
         max_f64_error=entry.max_f64_error,"shared KV hardware choice");

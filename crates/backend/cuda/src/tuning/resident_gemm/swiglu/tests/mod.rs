@@ -136,7 +136,7 @@ fn old_cache_migrates_and_fused_evidence_round_trips() {
 }
 #[test]
 fn fused_search_budget_is_distinct_and_not_renewed_by_repeated_layers() {
-    let session = ResidentTuningSession::default();
+    let session = ResidentTuningSession::with_machine_table();
     let shape = [64, 256, 768];
     session
         .plan_projection(ProjectionKind::Fp4, shape, search_trials(shape))

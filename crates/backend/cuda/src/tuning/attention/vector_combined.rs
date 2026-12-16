@@ -20,7 +20,6 @@ use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::ATTENTION_PREFILL_VECTOR_COMBINED;
 use sha2::{Digest, Sha256};
-use std::path::Path;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
@@ -135,9 +134,9 @@ fn resolve(
     {
         return Ok(entry.selected);
     }
-    let path = session.store().path().map(Path::to_path_buf);
+    let path = session.store().path();
     let local = if key.driver_build.is_some() {
-        resolve_table(path.as_deref())?
+        resolve_table(path)?
     } else {
         None
     };

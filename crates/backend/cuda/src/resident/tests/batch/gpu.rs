@@ -114,7 +114,7 @@ impl Fixture {
         let weights = ProgramWeights {
             kernels: Arc::new(tile_kernels(0)),
             autotune: false,
-            resident_tuning: Arc::new(ResidentTuningSession::default()),
+            resident_tuning: Arc::new(ResidentTuningSession::with_machine_table()),
             batch_width: 3,
             prefill_width: lanes,
             narrow_prefill_width: 0,

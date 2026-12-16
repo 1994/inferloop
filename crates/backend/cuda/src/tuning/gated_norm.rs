@@ -128,7 +128,7 @@ fn resolve(
         return Ok(());
     }
     let key = Buffers::key(device, shape)?;
-    let store = session.store().clone();
+    let store = session.store();
     let persistable = key.driver_build.is_some();
     let cached = store.lookup(FAMILY, &key, persistable, Entry::valid)?;
     let from_table = cached.is_some();

@@ -1,4 +1,6 @@
 //! Read-only memory accounting diagnosis with the production (non-test) CUDA library.
+use infer_backend_cuda::tuning::table_path_from;
+use std::env::var_os;
 #[cfg(cuda_backend)]
 use std::error::Error as StdError;
 #[cfg(cuda_backend)]
@@ -220,6 +222,7 @@ mod profile {
                 prefill_width: 0,
                 mtp_depth: 2,
                 autotune: true,
+                tuning_table: table_path_from(var_os),
                 ..LoadOptions::default()
             },
         )?;

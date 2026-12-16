@@ -465,7 +465,7 @@ fn checkpoint_selector_measures_and_reuses_complete_choices() -> TestResult {
             ..LoadOptions::with_machine_table()
         },
     )?;
-    let session = ResidentTuningSession::default();
+    let session = ResidentTuningSession::with_machine_table();
     for rows in [4, 17, 24, 45, 64] {
         let mut cases = limited_cases(&loaded, rows, 1)?;
         assert_eq!(cases.len(), 1);
