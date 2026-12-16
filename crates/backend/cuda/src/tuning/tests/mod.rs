@@ -1,7 +1,8 @@
 use super::legacy_gemv::{MeasuredTilings, TilingKey};
+use super::measure::{MeasurementOrder, PairedTimes};
+use super::search::{self, Evidence};
 use super::store::persist;
 use super::*;
-use crate::benchmark::Trial;
 use crate::strategy::LinearTiling;
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
@@ -39,16 +40,29 @@ fn trial(rows: usize, columns: usize, selected: LinearTiling) -> ProjectionTrial
         target: "test".to_owned(),
         baseline: selected,
         selected,
-        trials: Vec::new(),
-        confirmation: Trial {
-            tiling: selected,
-            baseline_ms: Vec::new(),
-            candidate_ms: Vec::new(),
-            baseline_median_ms: 1.0,
-            candidate_median_ms: 1.0,
-            speedup: 1.0,
+        evidence: Evidence {
+            selected,
+            exact_candidates_verified: true,
+            trials: Vec::new(),
+            rejected: Some(Vec::new()),
+            confirmation: search::Trial {
+                choice: selected,
+                order: MeasurementOrder::CandidateFirst,
+                cold: unit_times(),
+                warm: unit_times(),
+            },
+            max_error: None,
         },
-        clear_l2: true,
+    }
+}
+
+fn unit_times() -> PairedTimes {
+    PairedTimes {
+        baseline_ms: vec![1.0],
+        candidate_ms: vec![1.0],
+        baseline_median_ms: 1.0,
+        candidate_median_ms: 1.0,
+        speedup: 1.0,
     }
 }
 

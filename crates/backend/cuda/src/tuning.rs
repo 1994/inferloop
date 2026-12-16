@@ -30,7 +30,10 @@ pub use store::{
 };
 
 pub(crate) use legacy_gemv::select_tiling;
-pub(crate) use measure::{MAX_REPS, MIN_CONFIRM_SPEEDUP, MIN_REPS, REP_MS, WARMUP_MS, median};
+pub(crate) use measure::{
+    MAX_REPS, MIN_CONFIRM_SPEEDUP, MIN_REPS, REP_MS, WARMUP_MS, measure_graphs,
+    measure_graphs_with, median,
+};
 pub(crate) use store::{TilingSource, resolve_table, update_table};
 
 #[cfg(test)]

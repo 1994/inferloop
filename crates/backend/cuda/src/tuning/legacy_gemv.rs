@@ -1,9 +1,9 @@
 //! Paired graph measurements on legacy scalar/GEMV loaded weights, isolated from model adapters.
-use super::measure::{MAX_REPS, MIN_CONFIRM_SPEEDUP, MIN_REPS, REP_MS, WARMUP_MS};
+use super::measure::measure_cold_warm;
+use super::search::{self, Evidence, Protocol};
 use super::store::{TilingSource, persist};
-use crate::benchmark::Trial;
-use crate::device::{CudaDevice, DeviceProfile, device_error};
-use crate::kernel_source::runtime::{Allocation, Graph, Timing};
+use crate::device::{CudaDevice, DeviceProfile};
+use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::mlp::ProjectionWeight;
 use crate::resident::tensor_buffer as buffer;
 use crate::strategy::{LinearTiling, default_tiling};
@@ -11,7 +11,6 @@ use infer_core::{Error, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 /// Search space of graph GEMV tile dimensions.
 const TILE_ROW_SEARCH: [usize; 4] = [1, 4, 8, 16];
@@ -35,9 +34,9 @@ pub struct ProjectionTrial {
     pub target: String,
     pub baseline: LinearTiling,
     pub selected: LinearTiling,
-    pub trials: Vec<Trial>,
-    pub confirmation: Trial,
-    pub clear_l2: bool,
+    /// The shared search over every other tile: cold and warm pairs, baseline-first, then a
+    /// candidate-first confirmation of the winner.
+    pub evidence: Evidence<LinearTiling>,
 }
 
 /// One projection measured during a load, with the confirmed winner.
@@ -47,7 +46,8 @@ pub struct MeasuredTiling {
     pub key: String,
     /// Confirmed winning tile.
     pub tiling: LinearTiling,
-    /// Confirmed speedup over the conservative baseline; without a win the baseline is kept.
+    /// Confirmed speedup over the conservative baseline, the worse of the cold and warm
+    /// confirmation; without a win the baseline is kept.
     pub speedup: f32,
 }
 
@@ -79,45 +79,37 @@ fn key_dtype(key: &str) -> &str {
     key.split(':').next().unwrap_or_default()
 }
 
-/// Tune once per dtype/shape, then confirm the winner in a fresh paired trial.
+/// Tune once per dtype/shape through the shared search protocol: every tile is verified against
+/// the baseline output, measured cold and warm, and the winner confirmed candidate-first.
 ///
 /// # Errors
-/// Rejects numerical divergence, invalid storage or failed CUDA measurements.
+/// Rejects invalid storage, a failed baseline capture or confirmation; a candidate that fails to
+/// build, diverges or cannot be timed is recorded as rejected and the search continues.
 pub fn tune(device: &CudaDevice, weight: &ProjectionWeight) -> Result<ProjectionTrial> {
     let (key, rows, columns) = projection_key(weight)?;
     let baseline = default_tiling()?;
     let base = capture(device, weight, rows, columns, baseline)?;
     device.tile().sync(base.graph.launch())?;
     let expected = device.runtime().read(&base.output)?;
-    let options = Timing {
-        warmup: Duration::from_millis(WARMUP_MS),
-        rep: Duration::from_millis(REP_MS),
-        min_reps: MIN_REPS,
-        max_reps: MAX_REPS,
-        clear_l2: true,
+    let protocol = Protocol {
+        baseline,
+        candidates: candidates(baseline)?,
     };
-    let mut trials = Vec::new();
-    let mut selected = baseline;
-    let mut best = 1.0f32;
-    for tile_rows in TILE_ROW_SEARCH {
-        for tile_columns in TILE_COLUMN_SEARCH {
-            let tiling = LinearTiling::new(tile_rows, tile_columns)?;
+    let evidence = search::run(
+        &protocol,
+        || true,
+        |tiling, order| {
             let candidate = capture(device, weight, rows, columns, tiling)?;
             device.tile().sync(candidate.graph.launch())?;
             verify(&device.runtime().read(&candidate.output)?, &expected)?;
-            let trial = measure(device, &options, &base.graph, &candidate.graph, tiling)?;
-            if trial.speedup > best {
-                best = trial.speedup;
-                selected = tiling;
-            }
-            trials.push(trial);
-        }
-    }
-    let candidate = capture(device, weight, rows, columns, selected)?;
-    let confirmation = measure(device, &options, &base.graph, &candidate.graph, selected)?;
-    if confirmation.speedup < MIN_CONFIRM_SPEEDUP {
-        selected = baseline;
-    }
+            measure_cold_warm(device, &base.graph, &candidate.graph, tiling, order)
+        },
+        |tiling, error| {
+            tracing::debug!(target: "infer::tuning", %key, ?tiling, %error, "projection tile rejected");
+            Ok(())
+        },
+    )?
+    .ok_or_else(|| Error::invariant("projection search stopped without a budget"))?;
     Ok(ProjectionTrial {
         key,
         rows,
@@ -125,11 +117,23 @@ pub fn tune(device: &CudaDevice, weight: &ProjectionWeight) -> Result<Projection
         gpu: device.tile().name()?,
         target: device.target().name(),
         baseline,
-        selected,
-        trials,
-        confirmation,
-        clear_l2: true,
+        selected: evidence.selected,
+        evidence,
     })
+}
+
+/// Every searched tile other than `baseline`, in search order.
+fn candidates(baseline: LinearTiling) -> Result<Vec<LinearTiling>> {
+    let mut tiles = Vec::with_capacity(TILE_ROW_SEARCH.len() * TILE_COLUMN_SEARCH.len());
+    for rows in TILE_ROW_SEARCH {
+        for columns in TILE_COLUMN_SEARCH {
+            let tiling = LinearTiling::new(rows, columns)?;
+            if tiling != baseline {
+                tiles.push(tiling);
+            }
+        }
+    }
+    Ok(tiles)
 }
 
 struct Probe {
@@ -170,28 +174,6 @@ fn capture(
         graph,
         output,
         _input: input,
-    })
-}
-
-fn measure(
-    device: &CudaDevice,
-    options: &Timing,
-    base: &Graph,
-    candidate: &Graph,
-    tiling: LinearTiling,
-) -> Result<Trial> {
-    let run = |graph: &Graph| device.tile().sync(graph.launch());
-    let (a, b) = device
-        .tile()
-        .time_paired(options, || run(base), || run(candidate))
-        .map_err(device_error)?;
-    Ok(Trial {
-        tiling,
-        baseline_ms: a.times_ms().to_vec(),
-        candidate_ms: b.times_ms().to_vec(),
-        baseline_median_ms: a.median_ms(),
-        candidate_median_ms: b.median_ms(),
-        speedup: a.median_ms() / b.median_ms(),
     })
 }
 
@@ -288,7 +270,12 @@ pub fn select_tiling(
     report.measured.push(MeasuredTiling {
         key,
         tiling: trial.selected,
-        speedup: trial.confirmation.speedup,
+        speedup: trial
+            .evidence
+            .confirmation
+            .cold
+            .speedup
+            .min(trial.evidence.confirmation.warm.speedup),
     });
     Ok(trial.selected)
 }

@@ -147,7 +147,7 @@ pub const fn timing_options(clear_l2: bool) -> Timing {
     }
 }
 
-/// Time two captured graphs paired across warmup/rep windows in the specified arm `order`.
+/// Time two captured graphs paired across the standard warmup/rep windows in arm `order`.
 pub fn measure_graphs(
     device: &CudaDevice,
     baseline: &Graph,
@@ -155,7 +155,25 @@ pub fn measure_graphs(
     clear_l2: bool,
     order: MeasurementOrder,
 ) -> Result<PairedTimes> {
-    let options = timing_options(clear_l2);
+    measure_graphs_with(
+        device,
+        baseline,
+        candidate,
+        &timing_options(clear_l2),
+        order,
+    )
+}
+
+/// Time two captured graphs paired under `options` in arm `order`: the one paired frame every
+/// tuner measures through, so arm order, samples and medians mean the same in every record.
+/// A short `options` window serves as a canary that rejects gross losers before a full trial.
+pub fn measure_graphs_with(
+    device: &CudaDevice,
+    baseline: &Graph,
+    candidate: &Graph,
+    options: &Timing,
+    order: MeasurementOrder,
+) -> Result<PairedTimes> {
     let run = |graph: &Graph| device.tile().sync(graph.launch());
     let (first, second) = match order {
         MeasurementOrder::BaselineFirst => (baseline, candidate),
@@ -166,7 +184,7 @@ pub fn measure_graphs(
     };
     let (a, b) = device
         .tile()
-        .time_paired(&options, || run(first), || run(second))
+        .time_paired(options, || run(first), || run(second))
         .map_err(device_error)?;
     ordered_times(a.times_ms(), b.times_ms(), order)
 }

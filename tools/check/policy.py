@@ -835,6 +835,44 @@ def check_error_text_decisions(root=ROOT):
     print("Errors: no decision reads an error message")
 
 
+PAIRED_TIMING = re.compile(r"\.time_paired\s*\(")
+PAIRED_TIMING_ROOT = "crates/backend/cuda/src"
+# Production files that may open a paired timing window, with the reason.
+PAIRED_TIMING_OWNERS = {
+    # The one frame every tuner and qualification measures through.
+    "crates/backend/cuda/src/tuning/measure.rs": "shared paired graph frame",
+    # A diagnostic launch-path baseline: it times closures that allocate and submit, not
+    # captured graphs, and no selection reads it.
+    "crates/backend/cuda/src/benchmark.rs": "diagnostic launch-path baseline",
+}
+
+
+def check_paired_timing(root=ROOT, owners=None):
+    """Every CUDA tuning decision is timed by one frame, so its records compare like with like.
+
+    Arm order, warmup and rep windows, L2 state, sample validity and the median are fixed in
+    `tuning/measure.rs`; a family that opened its own paired window would store samples whose
+    meaning silently differs. Tests may time what they like.
+    """
+    owners = PAIRED_TIMING_OWNERS if owners is None else owners
+    for path in sorted((root / PAIRED_TIMING_ROOT).rglob("*.rs")):
+        if is_test_source(path, root):
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel in owners:
+            continue
+        lines = magic_masked_lines(path.read_text().splitlines())
+        for lineno, line in enumerate(lines, 1):
+            if PAIRED_TIMING.search(line.split("//", 1)[0]):
+                raise SystemExit(
+                    f"{rel}:{lineno}: time candidates through `tuning::measure` "
+                    "(`measure_graphs` / `measure_graphs_with`), not a private paired window"
+                )
+    stale = [rel for rel in owners if not (root / rel).is_file()]
+    require(not stale, f"Paired timing owners that no longer exist: {stale}")
+    print("Tuning: one paired timing frame measures every candidate")
+
+
 EMBEDDED_PATH = re.compile(
     r"(?<![\w:$])((?:(?:crate|super|self|[a-z_][a-z0-9_]*)::){2,})([A-Za-z_]\w*)"
 )
@@ -963,6 +1001,7 @@ if __name__ == "__main__":
     check_production_unwraps()
     check_env_reads()
     check_error_text_decisions()
+    check_paired_timing()
     check_embedded_paths()
     check_typed_api_json()
     check_no_checked_in_gpu_binaries()

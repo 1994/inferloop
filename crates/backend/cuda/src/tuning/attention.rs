@@ -16,6 +16,7 @@ use super::resident_gemm::{MeasurementOrder, PairedTimes, ResidentTuningSession}
 use super::search::{self, Evidence, FormerTrial, Protocol, Record};
 use crate::constants::PREFILL_LANES;
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Graph;
 use crate::resident::attention_mma::catalog::Variant;
 use capture::Captured;
 use infer_core::{Error, Result};
@@ -320,12 +321,22 @@ fn measure(
     cold: bool,
     reverse: bool,
 ) -> Result<Times> {
+    qualification_times(device, &base.graph, &candidate.graph, cold, reverse)
+}
+/// [`measure`] over bare graphs, for qualification families with their own capture types.
+fn qualification_times(
+    device: &CudaDevice,
+    base: &Graph,
+    candidate: &Graph,
+    cold: bool,
+    reverse: bool,
+) -> Result<Times> {
     let order = if reverse {
         MeasurementOrder::CandidateFirst
     } else {
         MeasurementOrder::BaselineFirst
     };
-    let times = paired(device, base, candidate, cold, order)?;
+    let times = measure_graphs(device, base, candidate, cold, order)?;
     let times = Times {
         baseline_ms: times.baseline_ms,
         candidate_ms: times.candidate_ms,

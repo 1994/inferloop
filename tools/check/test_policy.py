@@ -287,3 +287,40 @@ class UnsafeBoundaryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PairedTimingTest(unittest.TestCase):
+    OWNER = "crates/backend/cuda/src/tuning/measure.rs"
+
+    def build(self, files: dict[str, str]) -> Path:
+        root = Path(tempfile.mkdtemp())
+        for rel, code in {
+            self.OWNER: "fn frame() { tile.time_paired(&o, a, b); }\n",
+            **files,
+        }.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(code)
+        return root
+
+    def test_a_private_paired_window_is_rejected(self):
+        root = self.build(
+            {"crates/backend/cuda/src/tuning/family.rs": "let t = tile.time_paired(&o, a, b);\n"}
+        )
+        with self.assertRaises(SystemExit) as raised:
+            policy.check_paired_timing(root, {self.OWNER: "frame"})
+        self.assertIn("family.rs:1", str(raised.exception))
+
+    def test_the_owner_comments_and_tests_may_time(self):
+        root = self.build(
+            {
+                "crates/backend/cuda/src/tuning/family.rs": "// see time_paired(\nfn f() {}\n",
+                "crates/backend/cuda/src/tuning/tests/bench.rs": "tile.time_paired(&o, a, b);\n",
+            }
+        )
+        policy.check_paired_timing(root, {self.OWNER: "frame"})
+
+    def test_a_stale_owner_fails(self):
+        root = self.build({})
+        with self.assertRaises(SystemExit):
+            policy.check_paired_timing(root, {self.OWNER: "frame", "crates/gone.rs": "old"})

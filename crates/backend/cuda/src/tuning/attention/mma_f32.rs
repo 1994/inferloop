@@ -2,15 +2,11 @@
 mod capture;
 mod reference;
 use super::{
-    Choice, Key, Shape, Times,
+    Choice, Key, Shape,
     mma::{self, Case, Trial},
+    qualification_times,
 };
 use crate::kernel_source::jit::JitOptions;
-use crate::kernel_source::runtime::Timing;
-use crate::tuning::MAX_REPS;
-use crate::tuning::MIN_REPS;
-use crate::tuning::REP_MS;
-use crate::tuning::WARMUP_MS;
 use crate::tuning::preparation::driver_build;
 use crate::tuning::resolve_table;
 use crate::tuning::search;
@@ -26,7 +22,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
-    time::Duration,
 };
 const SCHEMA: &str = "flashinfer-bf16-from-f32-kv:full-f64-normalized1e-2-l2-2e-2:permuted-pages:long-rows:original-append:cold-warm-ab-ba-v1";
 const PROFILE: &str = "f32-cache-bf16-qkv:f32-acc:bf16-output:gpu-seqlen-v1";
@@ -198,40 +193,6 @@ fn resolve(
         .insert(key, e);
     Ok(choice)
 }
-fn measure(
-    device: &CudaDevice,
-    base: &Captured,
-    candidate: &Captured,
-    cold: bool,
-    reverse: bool,
-) -> Result<Times> {
-    let options = Timing {
-        warmup: Duration::from_millis(WARMUP_MS),
-        rep: Duration::from_millis(REP_MS),
-        min_reps: MIN_REPS,
-        max_reps: MAX_REPS,
-        clear_l2: cold,
-    };
-    let (left, right) = if reverse {
-        (candidate, base)
-    } else {
-        (base, candidate)
-    };
-    let run = |c: &Captured| device.tile().sync(c.graph.launch());
-    let (a, b) = device
-        .tile()
-        .time_paired(&options, || run(left), || run(right))
-        .map_err(device_error)?;
-    let (a, b) = if reverse { (b, a) } else { (a, b) };
-    let t = Times {
-        baseline_ms: a.times_ms().to_vec(),
-        candidate_ms: b.times_ms().to_vec(),
-    };
-    if !t.valid() {
-        return Err(Error::invalid("F32 MMA paired samples"));
-    }
-    Ok(t)
-}
 const fn merge(into: &mut Proof, p: &Proof) {
     into.max_error = into.max_error.max(p.max_error);
     into.relative_l2 = into.relative_l2.max(p.relative_l2);
@@ -258,8 +219,8 @@ fn cases(
         merge(&mut proof, &candidate.verify(device, &fixture, false)?);
         result.push(Case {
             case: history,
-            cold: measure(device, &base, &candidate, true, reverse)?,
-            warm: measure(device, &base, &candidate, false, reverse)?,
+            cold: qualification_times(device, &base.graph, &candidate.graph, true, reverse)?,
+            warm: qualification_times(device, &base.graph, &candidate.graph, false, reverse)?,
         });
         merge(&mut proof, &candidate.verify(device, &fixture, false)?);
     }
