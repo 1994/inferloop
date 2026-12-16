@@ -10,17 +10,17 @@ use std::ffi::OsString;
 
 /// One process's compiler identity for a device: what decides the code a kernel compiles to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct JitIdentity {
+struct JitIdentity {
     /// The device architecture the kernels target.
-    pub(crate) architecture: String,
+    architecture: String,
     /// The installed compiler's fingerprint.
-    pub(crate) compiler: &'static str,
+    compiler: &'static str,
     /// A bytecode file that replaces compiler output, when configured.
-    pub(crate) bytecode_override: Option<OsString>,
+    bytecode_override: Option<OsString>,
     /// The default compile options, as their `Debug` form prints them.
-    pub(crate) options: String,
+    options: String,
     /// Bounds-check overrides the compiler reads.
-    pub(crate) overrides: CheckOverrides,
+    overrides: CheckOverrides,
 }
 
 impl JitIdentity {
@@ -28,7 +28,7 @@ impl JitIdentity {
     ///
     /// # Errors
     /// Fails when the device profile cannot be read.
-    pub(crate) fn of(device: &CudaDevice) -> Result<Self> {
+    fn of(device: &CudaDevice) -> Result<Self> {
         Ok(Self {
             architecture: device.profile()?.architecture.clone(),
             compiler: compiler::compiler(),
@@ -40,7 +40,7 @@ impl JitIdentity {
 
     /// `architecture:compiler:bytecode:options:hoisting:checks`, the key the resident families
     /// store; its bytes must not change, or every cached entry misses.
-    pub(crate) fn colon_key(&self) -> String {
+    fn colon_key(&self) -> String {
         format!(
             "{}:{}:{:?}:{}:{:?}:{:?}",
             self.architecture,
