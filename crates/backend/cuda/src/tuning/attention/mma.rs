@@ -197,7 +197,7 @@ pub(crate) fn prepare(
             &weights.resident_tuning,
             baseline,
         );
-        let baseline = vector_combined::select(device, shape, baseline);
+        let baseline = vector_combined::select(device, shape, &weights.resident_tuning, baseline);
         // Exact target tuning must finish before proposal search starts the shared
         // wall-clock allowance. Only the shared eligibility decision may narrow precision.
         if f16_eligible {

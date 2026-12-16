@@ -8,7 +8,6 @@ use self::{
 use super::measure::require_release_jit;
 use super::resident_gemm::ResidentTuningSession;
 use super::search;
-use super::store::TuningStore;
 use crate::constants::PREFILL_LANES;
 use crate::kernel_source::jit::JitOptions;
 use crate::{device::CudaDevice, resident::ProgramWeights};
