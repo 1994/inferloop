@@ -1,11 +1,10 @@
 //! Read-only memory accounting diagnosis with the production (non-test) CUDA library.
-use infer_backend_cuda::tuning::table_path_from;
-use std::env::var_os;
 #[cfg(cuda_backend)]
 use std::error::Error as StdError;
 #[cfg(cuda_backend)]
 mod profile {
     use cuda_core::Device;
+    use infer_backend_cuda::tuning::table_path_from;
     use infer_backend_cuda::{
         device::CudaDevice,
         loading::{LoadOptions, LoadedModel},
@@ -17,6 +16,7 @@ mod profile {
     use serde::Serialize;
     use serde_json::json;
     use std::env::args as env_args;
+    use std::env::var_os;
     use std::fs::File;
     use std::io::Error as IoError;
     use std::{error::Error as StdError, sync::Arc, thread, time::Duration};
