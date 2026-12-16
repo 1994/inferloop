@@ -4,7 +4,8 @@ use super::super::search::Protocol;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::bf16;
 use crate::mlp::{Matrix, ProjectionWeight};
-use crate::strategy::default_tiling;
+use crate::strategy::{LinearTiling, default_tiling};
+use crate::tuning::MIN_REPS;
 use infer_core::Result;
 
 /// A decode projection large enough that tiles differ: 4096 outputs over 4096 inputs.
@@ -16,7 +17,7 @@ const PATTERN_CENTER: f32 = 30.0;
 const PATTERN_SCALE: f32 = 1.0 / 64.0;
 
 #[test]
-#[ignore = "cuda-device: requires CUDA hardware"]
+#[ignore = "cuda-bench: requires CUDA, a release build and safe-run; paired cold/warm tile search"]
 fn projection_tile_search_records_complete_shared_evidence() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let values = (0..ROWS * COLUMNS)
@@ -48,5 +49,27 @@ fn projection_tile_search_records_complete_shared_evidence() -> Result<()> {
         );
     }
     eprintln!("selected {:?} (baseline {baseline:?})", evidence.selected);
+    Ok(())
+}
+
+#[test]
+fn projection_candidates_cover_the_grid_once_without_the_baseline() -> Result<()> {
+    let baseline = default_tiling()?;
+    let tiles = candidates(baseline)?;
+    for (i, tile) in tiles.iter().enumerate() {
+        assert!(!tiles[..i].contains(tile), "{tile:?} listed twice");
+    }
+    assert!(!tiles.contains(&baseline));
+    // Every row count in {1, 4, 8, 16} with every column width in {128, 256, 512}.
+    for rows in [1, 4, 8, 16] {
+        for columns in [128, 256, 512] {
+            let tile = LinearTiling::new(rows, columns)?;
+            assert!(
+                tile == baseline || tiles.contains(&tile),
+                "{rows}x{columns} missing"
+            );
+        }
+    }
+    assert_eq!(tiles.len(), 11);
     Ok(())
 }

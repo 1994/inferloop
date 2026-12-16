@@ -5,9 +5,9 @@ use super::{
     capture::Captured,
     reference::{self, Fixture},
 };
-use crate::kernel_source::jit::JitOptions;
 use crate::resident::attention_oxide::shared_identity;
 use crate::tuning::MIN_CONFIRM_SPEEDUP;
+use crate::tuning::measure::require_release_jit;
 use crate::tuning::qualify::{Case, Qualification};
 use crate::tuning::resolve_table;
 use crate::tuning::search;
@@ -193,17 +193,7 @@ pub(super) fn tune(
     key: Key,
     session: &ResidentTuningSession,
 ) -> Result<Option<Entry>> {
-    let options = JitOptions::default();
-    if cfg!(debug_assertions)
-        || options.device_debug()
-        || options
-            .opt_level()
-            .is_some_and(|level| level != super::CUDA_OPT_LEVEL)
-    {
-        return Err(Error::invalid(
-            "shared KV tuning requires release and CUDA O3",
-        ));
-    }
+    require_release_jit("shared KV")?;
     let mut verified_elements = 0;
     let mut max_f64_error = 0.0_f64;
     for index in 0..reference::FIXTURES {

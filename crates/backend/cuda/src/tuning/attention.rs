@@ -10,7 +10,7 @@ pub mod vector;
 pub mod vector_combined;
 use super::engine::{FamilyMemo, TunableFamily, TuningEngine};
 use super::hardware::HardwareContext;
-use super::measure::{MIN_REPS, RELEASE_JIT_OPT_LEVEL, measure_graphs, require_release_jit};
+use super::measure::{MIN_REPS, measure_graphs, require_release_jit};
 use super::qualify::Times;
 use super::resident_gemm::{MeasurementOrder, PairedTimes, ResidentTuningSession};
 use super::search::{self, Evidence, FormerTrial, Protocol, Record};
@@ -38,7 +38,6 @@ pub(crate) const SCHEMA: &str = "prefill-fp8-kv:precise-bf16-products6:f32-accum
 const QUERY_TILES: [usize; 2] = [16, 32];
 const MAX_ERROR: f64 = 1e-4;
 const VALIDATED_DIM: usize = 256;
-pub(super) const CUDA_OPT_LEVEL: u8 = RELEASE_JIT_OPT_LEVEL;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Shape {
     pub heads: usize,
@@ -321,7 +320,12 @@ fn measure(
     cold: bool,
     reverse: bool,
 ) -> Result<Times> {
-    qualification_times(device, &base.graph, &candidate.graph, cold, reverse)
+    let order = if reverse {
+        MeasurementOrder::CandidateFirst
+    } else {
+        MeasurementOrder::BaselineFirst
+    };
+    qualification_times(device, &base.graph, &candidate.graph, cold, order)
 }
 /// [`measure`] over bare graphs, for qualification families with their own capture types.
 fn qualification_times(
@@ -329,13 +333,8 @@ fn qualification_times(
     base: &Graph,
     candidate: &Graph,
     cold: bool,
-    reverse: bool,
+    order: MeasurementOrder,
 ) -> Result<Times> {
-    let order = if reverse {
-        MeasurementOrder::CandidateFirst
-    } else {
-        MeasurementOrder::BaselineFirst
-    };
     let times = measure_graphs(device, base, candidate, cold, order)?;
     let times = Times {
         baseline_ms: times.baseline_ms,

@@ -6,12 +6,10 @@ use super::Shape;
 use super::tests;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Graph;
-use crate::kernel_source::runtime::Timing;
 use crate::tuning::nvfp4_lt::Trial;
 use crate::tuning::resident_gemm::{MeasurementOrder, PairedTimes};
-use crate::tuning::{MIN_CONFIRM_SPEEDUP, measure_graphs, measure_graphs_with};
+use crate::tuning::{MIN_CONFIRM_SPEEDUP, measure_canary, measure_graphs};
 use infer_core::Result;
-use std::time::Duration;
 /// Stop gross losers before the normal sample count.
 const CANARY_MAX_RATIO: f32 = 1.10;
 pub(super) fn confirm(
@@ -24,14 +22,7 @@ pub(super) fn confirm(
 ) -> Result<Option<Vec<Trial>>> {
     #[cfg(test)]
     super::CONFIRMATIONS.fetch_add(1, super::Ordering::Relaxed);
-    let canary = Timing {
-        warmup: Duration::ZERO,
-        rep: Duration::ZERO,
-        min_reps: 1,
-        max_reps: 1,
-        clear_l2: true,
-    };
-    let canary = measure_graphs_with(device, a, b, &canary, MeasurementOrder::BaselineFirst)?;
+    let canary = measure_canary(device, a, b)?;
     if canary.candidate_median_ms > canary.baseline_median_ms * CANARY_MAX_RATIO {
         tracing::debug!(target:"infer::tuning",?shape,"vendor FP4 canary rejected");
         return Ok(None);

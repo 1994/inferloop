@@ -155,7 +155,7 @@ pub fn measure_graphs(
     clear_l2: bool,
     order: MeasurementOrder,
 ) -> Result<PairedTimes> {
-    measure_graphs_with(
+    paired(
         device,
         baseline,
         candidate,
@@ -164,10 +164,35 @@ pub fn measure_graphs(
     )
 }
 
+/// One cold baseline-first pair with no warmup: a canary that rejects gross losers before a
+/// full trial, read only to stop early and never stored as evidence.
+///
+/// # Errors
+/// Fails when either graph fails to launch or a sample is not a positive finite time.
+pub fn measure_canary(
+    device: &CudaDevice,
+    baseline: &Graph,
+    candidate: &Graph,
+) -> Result<PairedTimes> {
+    let canary = Timing {
+        warmup: Duration::ZERO,
+        rep: Duration::ZERO,
+        min_reps: 1,
+        max_reps: 1,
+        clear_l2: true,
+    };
+    paired(
+        device,
+        baseline,
+        candidate,
+        &canary,
+        MeasurementOrder::BaselineFirst,
+    )
+}
+
 /// Time two captured graphs paired under `options` in arm `order`: the one paired frame every
 /// tuner measures through, so arm order, samples and medians mean the same in every record.
-/// A short `options` window serves as a canary that rejects gross losers before a full trial.
-pub fn measure_graphs_with(
+fn paired(
     device: &CudaDevice,
     baseline: &Graph,
     candidate: &Graph,

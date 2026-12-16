@@ -1,5 +1,5 @@
 //! Paired graph measurements on legacy scalar/GEMV loaded weights, isolated from model adapters.
-use super::measure::measure_cold_warm;
+use super::measure::{measure_cold_warm, require_release_jit};
 use super::search::{self, Evidence, Protocol};
 use super::store::{TilingSource, persist};
 use crate::device::{CudaDevice, DeviceProfile};
@@ -9,6 +9,7 @@ use crate::resident::tensor_buffer as buffer;
 use crate::strategy::{LinearTiling, default_tiling};
 use infer_core::{Error, Result};
 use serde::Serialize;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -80,36 +81,53 @@ fn key_dtype(key: &str) -> &str {
 }
 
 /// Tune once per dtype/shape through the shared search protocol: every tile is verified against
-/// the baseline output, measured cold and warm, and the winner confirmed candidate-first.
+/// the baseline output before and after timing, measured cold and warm, and the winner confirmed
+/// candidate-first.
 ///
 /// # Errors
-/// Rejects invalid storage, a failed baseline capture or confirmation; a candidate that fails to
-/// build, diverges or cannot be timed is recorded as rejected and the search continues.
+/// Rejects a debug build or non-O3 JIT, invalid storage, a baseline that fails to capture,
+/// produces non-finite output or stops reproducing itself, a search in which no tile could be
+/// measured, and incomplete evidence. A candidate that fails to build, diverges or cannot be
+/// timed is recorded as rejected and the search continues.
 pub fn tune(device: &CudaDevice, weight: &ProjectionWeight) -> Result<ProjectionTrial> {
+    require_release_jit("projection")?;
     let (key, rows, columns) = projection_key(weight)?;
     let baseline = default_tiling()?;
     let base = capture(device, weight, rows, columns, baseline)?;
-    device.tile().sync(base.graph.launch())?;
-    let expected = device.runtime().read(&base.output)?;
+    let expected = run(device, &base)?;
+    deviation(&expected, &expected)?;
     let protocol = Protocol {
         baseline,
         candidates: candidates(baseline)?,
     };
-    let evidence = search::run(
+    let worst = Cell::new(0.0_f64);
+    let mut evidence = search::run(
         &protocol,
         || true,
         |tiling, order| {
             let candidate = capture(device, weight, rows, columns, tiling)?;
-            device.tile().sync(candidate.graph.launch())?;
-            verify(&device.runtime().read(&candidate.output)?, &expected)?;
-            measure_cold_warm(device, &base.graph, &candidate.graph, tiling, order)
+            let before = deviation(&run(device, &candidate)?, &expected)?;
+            let trial = measure_cold_warm(device, &base.graph, &candidate.graph, tiling, order)?;
+            let after = deviation(&run(device, &candidate)?, &expected)?;
+            worst.set(worst.get().max(before).max(after));
+            Ok(trial)
         },
         |tiling, error| {
-            tracing::debug!(target: "infer::tuning", %key, ?tiling, %error, "projection tile rejected");
-            Ok(())
+            tracing::warn!(target: "infer::tuning", %key, ?tiling, %error, "projection tile rejected");
+            // A failing baseline would reject every candidate for the wrong reason.
+            deviation(&run(device, &base)?, &expected).map(drop)
         },
     )?
     .ok_or_else(|| Error::invariant("projection search stopped without a budget"))?;
+    if evidence.trials.is_empty() {
+        return Err(Error::invalid(format!(
+            "no projection tile for {key} could be measured"
+        )));
+    }
+    evidence.max_error = Some(worst.get());
+    if !evidence.valid(&protocol, |_| true) {
+        return Err(Error::invariant("incomplete projection search evidence"));
+    }
     Ok(ProjectionTrial {
         key,
         rows,
@@ -120,6 +138,12 @@ pub fn tune(device: &CudaDevice, weight: &ProjectionWeight) -> Result<Projection
         selected: evidence.selected,
         evidence,
     })
+}
+
+/// Launch one captured projection and read its output.
+fn run(device: &CudaDevice, probe: &Probe) -> Result<Vec<f32>> {
+    device.tile().sync(probe.graph.launch())?;
+    device.runtime().read(&probe.output)
 }
 
 /// Every searched tile other than `baseline`, in search order.
@@ -177,17 +201,28 @@ fn capture(
     })
 }
 
-fn verify(actual: &[f32], expected: &[f32]) -> Result<()> {
-    if actual.iter().zip(expected).any(|(a, b)| {
-        !a.is_finite()
-            || !b.is_finite()
-            || (a - b).abs() > b.abs().mul_add(MATCH_TOLERANCE, MATCH_TOLERANCE)
-    }) {
-        return Err(Error::invariant(
-            "projection tuning changed output beyond F32 tolerance",
-        ));
+/// The largest relative deviation of `actual` from `expected`, scaled so `MATCH_TOLERANCE`
+/// bounds it; fails on a length mismatch, a non-finite value or a deviation beyond tolerance.
+fn deviation(actual: &[f32], expected: &[f32]) -> Result<f64> {
+    if actual.len() != expected.len() {
+        return Err(Error::invariant("projection tuning output length changed"));
     }
-    Ok(())
+    let mut worst = 0.0_f64;
+    for (&a, &b) in actual.iter().zip(expected) {
+        if !a.is_finite() || !b.is_finite() {
+            return Err(Error::invariant(
+                "projection tuning produced a non-finite output",
+            ));
+        }
+        let error = f64::from((a - b).abs()) / f64::from(b.abs() + 1.0);
+        if (a - b).abs() > b.abs().mul_add(MATCH_TOLERANCE, MATCH_TOLERANCE) {
+            return Err(Error::invariant(
+                "projection tuning changed output beyond F32 tolerance",
+            ));
+        }
+        worst = worst.max(error);
+    }
+    Ok(worst)
 }
 
 /// Device identity plus geometry of one measured projection tiling.

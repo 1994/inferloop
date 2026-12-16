@@ -6,7 +6,7 @@ use super::{
     reference::{self, Fixture},
 };
 use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::jit::JitOptions;
+use crate::tuning::measure::require_release_jit;
 use crate::tuning::preparation::driver_build;
 use crate::tuning::qualify::{Case, Qualification};
 use crate::tuning::resident_gemm::ResidentTuningSession;
@@ -181,17 +181,7 @@ pub(super) fn tune(
     key: Key,
     session: &ResidentTuningSession,
 ) -> Result<Option<Entry>> {
-    let options = JitOptions::default();
-    if cfg!(debug_assertions)
-        || options.device_debug()
-        || options
-            .opt_level()
-            .is_some_and(|level| level != super::CUDA_OPT_LEVEL)
-    {
-        return Err(Error::invalid(
-            "exact attention tuning requires release and CUDA O3",
-        ));
-    }
+    require_release_jit("exact attention")?;
     let mut fixtures = Vec::new();
     let mut verified_elements = 0;
     let mut max_error = 0.0_f64;

@@ -96,31 +96,12 @@ fn hardware_float_kv_mma_full_oracle_and_cache() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let shape = entry().key.shape;
     let session = ResidentTuningSession::with_machine_table();
-    let selected = select(&device, shape, true, &session);
-    let architecture = device.profile()?.architecture.clone();
-    let variants = Variant::candidates(&architecture);
-    if variants.len() <= 1 {
-        // One variant is taken without a search: the scalar path is several times slower.
-        let expected = variants
-            .first()
-            .map_or(Choice::Simt, |&variant| Choice::Mma { variant });
-        assert_eq!(selected, expected);
-        assert_eq!(select(&device, shape, false, &session), expected);
-        return Ok(());
-    }
-    let result = memo()
-        .lock()
-        .map_err(|_| Error::invariant("F32 MMA test memo poisoned"))?
-        .values()
-        .find(|e| e.key.shape == shape)
-        .cloned()
-        .ok_or_else(|| Error::invalid("F32 MMA search did not finish"))?;
+    // `select` takes a lone variant without searching, so drive the qualification directly: the
+    // F64 oracle, paired cold/warm timing in both orders, and the record it would cache.
+    let result = tune(&device, key(&device, shape)?, &session)?
+        .ok_or_else(|| Error::invalid("F32 MMA qualification ran out of budget"))?;
     assert!(result.valid());
-    assert_eq!(select(&device, shape, false, &session), selected);
-    println!(
-        "F32_MMA_TUNING {}",
-        serde_json::to_string(&result).map_err(device_error)?
-    );
+    assert_eq!(result.key.shape, shape);
     Ok(())
 }
 

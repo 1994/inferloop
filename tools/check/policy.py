@@ -835,7 +835,8 @@ def check_error_text_decisions(root=ROOT):
     print("Errors: no decision reads an error message")
 
 
-PAIRED_TIMING = re.compile(r"\.time_paired\s*\(")
+# Any mention in code: method call, path call, function item or alias, across line breaks.
+PAIRED_TIMING = re.compile(r"\b(?:time_paired|do_bench_paired)\b")
 PAIRED_TIMING_ROOT = "crates/backend/cuda/src"
 # Production files that may open a paired timing window, with the reason.
 PAIRED_TIMING_OWNERS = {
@@ -855,21 +856,24 @@ def check_paired_timing(root=ROOT, owners=None):
     meaning silently differs. Tests may time what they like.
     """
     owners = PAIRED_TIMING_OWNERS if owners is None else owners
+    timing = set()
     for path in sorted((root / PAIRED_TIMING_ROOT).rglob("*.rs")):
         if is_test_source(path, root):
             continue
         rel = path.relative_to(root).as_posix()
-        if rel in owners:
+        code = "\n".join(magic_masked_lines(strip_rust_non_code(path.read_text()).splitlines()))
+        found = PAIRED_TIMING.search(code)
+        if found is None:
             continue
-        lines = magic_masked_lines(path.read_text().splitlines())
-        for lineno, line in enumerate(lines, 1):
-            if PAIRED_TIMING.search(line.split("//", 1)[0]):
-                raise SystemExit(
-                    f"{rel}:{lineno}: time candidates through `tuning::measure` "
-                    "(`measure_graphs` / `measure_graphs_with`), not a private paired window"
-                )
-    stale = [rel for rel in owners if not (root / rel).is_file()]
-    require(not stale, f"Paired timing owners that no longer exist: {stale}")
+        timing.add(rel)
+        if rel not in owners:
+            lineno = code.count("\n", 0, found.start()) + 1
+            raise SystemExit(
+                f"{rel}:{lineno}: time candidates through `tuning::measure` "
+                "(`measure_graphs`, `measure_cold_warm`), not a private paired window"
+            )
+    stale = sorted(set(owners) - timing)
+    require(not stale, f"Paired timing owners that no longer time anything: {stale}")
     print("Tuning: one paired timing frame measures every candidate")
 
 

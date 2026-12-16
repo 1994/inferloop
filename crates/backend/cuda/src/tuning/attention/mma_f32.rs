@@ -6,8 +6,9 @@ use super::{
     mma::{self, Case, Trial},
     qualification_times,
 };
-use crate::kernel_source::jit::JitOptions;
+use crate::tuning::measure::require_release_jit;
 use crate::tuning::preparation::driver_build;
+use crate::tuning::resident_gemm::MeasurementOrder;
 use crate::tuning::resolve_table;
 use crate::tuning::search;
 use crate::{
@@ -31,7 +32,6 @@ const HISTORY_ROWS: usize = 3;
 const HISTORY_HEADS: usize = 2;
 const ORDERINGS: usize = 2;
 const VERIFY_STAGES: usize = 2;
-const CUDA_OPT_LEVEL: u8 = 3;
 /// The family's records in the shared table section.
 pub const FAMILY: &str = "mma_f32_attention";
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,7 +203,7 @@ fn cases(
     device: &CudaDevice,
     shape: Shape,
     variant: Variant,
-    reverse: bool,
+    order: MeasurementOrder,
     session: &ResidentTuningSession,
 ) -> Result<Option<(Vec<Case>, Proof)>> {
     let mut result = Vec::new();
@@ -219,8 +219,8 @@ fn cases(
         merge(&mut proof, &candidate.verify(device, &fixture, false)?);
         result.push(Case {
             case: history,
-            cold: qualification_times(device, &base.graph, &candidate.graph, true, reverse)?,
-            warm: qualification_times(device, &base.graph, &candidate.graph, false, reverse)?,
+            cold: qualification_times(device, &base.graph, &candidate.graph, true, order)?,
+            warm: qualification_times(device, &base.graph, &candidate.graph, false, order)?,
         });
         merge(&mut proof, &candidate.verify(device, &fixture, false)?);
     }
@@ -231,13 +231,7 @@ pub(super) fn tune(
     key: Key,
     session: &ResidentTuningSession,
 ) -> Result<Option<Entry>> {
-    let options = JitOptions::default();
-    if cfg!(debug_assertions)
-        || options.device_debug()
-        || options.opt_level().is_some_and(|l| l != CUDA_OPT_LEVEL)
-    {
-        return Err(Error::invalid("F32 KV MMA tuning requires release CUDA O3"));
-    }
+    require_release_jit("F32 KV MMA")?;
     let architecture = device.profile()?.architecture.clone();
     let mut trials = Vec::new();
     let mut selected = Choice::Simt;
@@ -255,10 +249,24 @@ pub(super) fn tune(
             merge(&mut proof, &candidate.verify(device, &fixture, true)?);
         }
         let elements = proof.elements;
-        let Some((forward, fp)) = cases(device, key.shape, variant, false, session)? else {
+        let Some((forward, fp)) = cases(
+            device,
+            key.shape,
+            variant,
+            MeasurementOrder::BaselineFirst,
+            session,
+        )?
+        else {
             return Ok(None);
         };
-        let Some((reverse, rp)) = cases(device, key.shape, variant, true, session)? else {
+        let Some((reverse, rp)) = cases(
+            device,
+            key.shape,
+            variant,
+            MeasurementOrder::CandidateFirst,
+            session,
+        )?
+        else {
             return Ok(None);
         };
         history_rows += fp.rows + rp.rows;
