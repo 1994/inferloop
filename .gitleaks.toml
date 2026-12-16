@@ -11,12 +11,17 @@ useDefault = true
 # `"tokenizer.json": "<64 hex>"`. gitleaks' generic-api-key rule sees the `token` keyword beside a
 # high-entropy value and reports a key that does not exist.
 #
+# Vendored third-party headers are pinned the same way: each `third_party/<library>/upstream.json`
+# maps a header path to its SHA-256, and header names such as `tile_access_iterator.h` carry the
+# `access` keyword.
+#
 # The pattern is matched against the whole line and requires an artifact filename that ends in
-# `.json` followed by exactly 64 hex characters, so no real credential can hide behind it. This
+# `.json` or a C/C++/CUDA header or license extension, followed by exactly 64 hex characters, so
+# no real credential can hide behind it. This
 # gitleaks version has no per-rule allowlist at the top level, so the two conditions share one
 # entry; they are alternatives, and neither weakens the other.
 [allowlist]
-description = "Build products, local artifacts, and model artifact digests in generated evidence"
+description = "Build products, local artifacts, and pinned artifact and vendored header digests"
 paths = ['(^|/)target/', '(^|/)artifacts/']
 regexTarget = "line"
-regexes = ['''"[A-Za-z0-9_.-]+\.json"\s*:\s*"[0-9a-f]{64}"''']
+regexes = ['''"[A-Za-z0-9_./-]+\.(json|h|hpp|cuh|inl|txt)"\s*:\s*"[0-9a-f]{64}"''']

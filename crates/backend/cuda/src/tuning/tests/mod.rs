@@ -306,6 +306,31 @@ fn table_path_prefers_explicit_then_cache_root_then_home() {
 }
 
 #[test]
+fn kernel_identities_share_the_table_cache_root() {
+    let identities = |vars: &[(&'static str, &str)]| {
+        kernel_identity_dir_from(|name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(value))
+        })
+    };
+    // An explicit table moves only the table; identities stay under the cache root.
+    let vars = [
+        ("INFER_CUDA_TUNING_TABLE", "/explicit/table.json"),
+        ("XDG_CACHE_HOME", "/xdg"),
+    ];
+    assert_eq!(
+        identities(&vars).as_deref(),
+        Some(Path::new("/xdg/infer-cuda/kernel-identities"))
+    );
+    assert_eq!(
+        identities(&[("HOME", "/home/user")]).as_deref(),
+        Some(Path::new("/home/user/.cache/infer-cuda/kernel-identities"))
+    );
+    assert_eq!(identities(&[("HOME", "")]), None);
+}
+
+#[test]
 fn table_path_treats_empty_values_as_unset() {
     let empty_explicit = [("INFER_CUDA_TUNING_TABLE", ""), ("XDG_CACHE_HOME", "/xdg")];
     assert_eq!(
@@ -331,6 +356,7 @@ fn no_table_disables_the_machine_store() -> Result<()> {
 mod engine;
 mod greedy;
 mod hardware;
+mod jit_identity;
 mod nvfp4_lt;
 mod preparation;
 mod projection_budget;

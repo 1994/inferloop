@@ -10,7 +10,7 @@
 use infer_backend_cuda::loading::LoadedModel as LoadingLoadedModel;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::resident::DeviceProgram;
-use infer_backend_cuda::tuning::table_path_from;
+use infer_backend_cuda::tuning::{kernel_identity_dir_from, table_path_from};
 #[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
@@ -43,6 +43,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
 
     let (root, budget) = arguments()?;
     CudaDevice::enable_kernel_cache()?;
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     // A prompt graph turns the media prefill into fused chunks; `INFER_MEDIA_PREFILL_WIDTH=1`
     // selects the per-token fallback so the two paths can be timed against each other.
     let prefill_width = var("INFER_MEDIA_PREFILL_WIDTH")

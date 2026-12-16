@@ -8,11 +8,14 @@ mod model_smoke;
 #[cfg(cuda_backend)]
 fn main() -> Result<(), Box<dyn Error>> {
     use clap::Parser;
+    use infer_backend_cuda::tuning::kernel_identity_dir_from;
     use infer_model_input::{ChatMessage, ChatOptions};
     use model_smoke::{mtp::Mtp, options::Options};
+    use std::env::var_os;
     use std::time::Instant;
     let options = Options::parse();
     CudaDevice::enable_kernel_cache()?;
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     if options.dataset.is_some() {
         return model_smoke::suite::run(&options);
     }

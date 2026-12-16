@@ -16,13 +16,13 @@ use crate::resident::attention_oxide::Support as AttentionOxideSupport;
 use crate::resident::attention_oxide::artifact_identity;
 use crate::resident::buffers::kv_cache;
 use crate::resident::tensor_buffer as buffer;
+use crate::tuning::jit_identity::JitIdentity;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     AppendBuffers, DecodeBuffers, DecodePlan, Kernels, PrefillAppendPlan, PrefillDecodePlan,
     Recording,
 };
-use std::env::var_os;
 struct Operands {
     query: Allocation<f32>,
     append_keys: Allocation<f32>,
@@ -334,22 +334,13 @@ impl Captured {
     }
 }
 pub(super) fn fingerprint(device: &CudaDevice, shape: Shape) -> Result<String> {
-    use crate::kernel_source::jit::{self as compiler, JitOptions};
     use std::{
         collections::BTreeMap,
         sync::{Mutex, OnceLock},
     };
     type Cache = Mutex<BTreeMap<(Shape, String), String>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
-    let context = format!(
-        "{}:{}:{:?}:{:?}:{:?}:{:?}",
-        device.profile()?.architecture,
-        compiler::compiler(),
-        compiler::bytecode_override(),
-        JitOptions::default(),
-        var_os("CUTILE_DISABLE_CHECK_HOISTING"),
-        var_os("CUTILE_FORCE_DEVICE_CHECKS")
-    );
+    let context = JitIdentity::of(device)?.colon_key();
     let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     let key = (shape, context.clone());
     let cached = cache
@@ -384,7 +375,6 @@ pub(super) fn fingerprint(device: &CudaDevice, shape: Shape) -> Result<String> {
 }
 
 pub(super) fn native_fingerprint(device: &CudaDevice, shape: Shape) -> Result<String> {
-    use crate::kernel_source::jit::{self as compiler, JitOptions};
     use sha2::{Digest, Sha256};
     use std::{
         collections::BTreeMap,
@@ -392,13 +382,15 @@ pub(super) fn native_fingerprint(device: &CudaDevice, shape: Shape) -> Result<St
     };
     type Cache = Mutex<BTreeMap<(Shape, String), String>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
+    let jit = JitIdentity::of(device)?;
+    let (architecture, compiler, bytecode, options, hoisting, checks) = jit.fields();
     let context = serde_json::to_string(&(
-        device.profile()?.architecture.as_str(),
-        compiler::compiler(),
-        compiler::bytecode_override(),
-        format!("{:?}", JitOptions::default()),
-        var_os("CUTILE_DISABLE_CHECK_HOISTING"),
-        var_os("CUTILE_FORCE_DEVICE_CHECKS"),
+        architecture,
+        compiler,
+        bytecode,
+        options,
+        hoisting,
+        checks,
         artifact_identity(),
     ))
     .map_err(device_error)?;
@@ -417,12 +409,12 @@ pub(super) fn native_fingerprint(device: &CudaDevice, shape: Shape) -> Result<St
     }
     let payload = serde_json::to_vec(&(
         identities,
-        device.profile()?.architecture.as_str(),
-        compiler::compiler(),
-        compiler::bytecode_override(),
-        format!("{:?}", JitOptions::default()),
-        var_os("CUTILE_DISABLE_CHECK_HOISTING"),
-        var_os("CUTILE_FORCE_DEVICE_CHECKS"),
+        architecture,
+        compiler,
+        bytecode,
+        options,
+        hoisting,
+        checks,
         artifact_identity(),
     ))
     .map_err(device_error)?;

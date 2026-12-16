@@ -1,5 +1,5 @@
 //! Full reduced-model parity against independent Transformers prefix goldens.
-use infer_backend_cuda::tuning::table_path_from;
+use infer_backend_cuda::tuning::{kernel_identity_dir_from, table_path_from};
 #[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
@@ -30,6 +30,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let golden: Golden = serde_json::from_slice(&read(Path::new(&root).join("golden.json"))?)?;
     reference_graph(&root, &golden)?;
     CudaDevice::enable_kernel_cache()?;
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let loaded = LoadedModel::open(
         default_registry()?,
         CudaDevice::new(0)?,

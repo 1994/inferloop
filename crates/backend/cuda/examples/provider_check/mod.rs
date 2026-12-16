@@ -1,4 +1,4 @@
-use infer_backend_cuda::tuning::table_path_from;
+use infer_backend_cuda::tuning::{kernel_identity_dir_from, table_path_from};
 use std::env::var_os;
 mod engine;
 mod lifecycle;
@@ -29,6 +29,7 @@ pub fn run() -> Result<(), Box<dyn StdError>> {
         .nth(1)
         .ok_or_else(|| Error::invalid("model path required"))?;
     CudaDevice::enable_kernel_cache()?;
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let assets = infer_model_providers::open_text_assets(&root, 4096)?;
     let prompt = prompt(&assets)?;
     let loaded = LoadedModel::open(

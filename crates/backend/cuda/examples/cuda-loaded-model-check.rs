@@ -2,7 +2,7 @@
 #[cfg(cuda_backend)]
 #[cfg(cuda_backend)]
 use infer_backend_cuda::resident::DeviceProgram;
-use infer_backend_cuda::tuning::table_path_from;
+use infer_backend_cuda::tuning::{kernel_identity_dir_from, table_path_from};
 #[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
@@ -22,6 +22,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         .nth(1)
         .ok_or_else(|| Error::invalid("model path is required"))?;
     CudaDevice::enable_kernel_cache()?;
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let assets = infer_model_providers::open_text_assets(&root, 4096)?;
     let input = assets.encode_chat(
         &[ChatMessage::new("user", "只输出17乘23的结果。")],

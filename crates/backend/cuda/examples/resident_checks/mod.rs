@@ -9,7 +9,7 @@ use infer_backend_cuda::diagnostics::GraphProfileScope;
 use infer_backend_cuda::mlp::ProjectionWeight;
 use infer_backend_cuda::resident::NarrowElement;
 use infer_backend_cuda::tuning::resident_gemm::ResidentTuningSession;
-use infer_backend_cuda::tuning::{TuningStore, table_path_from};
+use infer_backend_cuda::tuning::{TuningStore, kernel_identity_dir_from, table_path_from};
 use infer_backend_cuda::{
     device::CudaDevice,
     resident::{DeviceProgram, ProgramWeights, PromptScratchRegistry},
@@ -342,6 +342,7 @@ fn add_rope(device: &CudaDevice, op: &TensorOp, weights: &mut ProgramWeights) ->
 
 pub fn run() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let device = CudaDevice::new(0)?;
     fusion::run(&device)?;
     projections(&device)?;

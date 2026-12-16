@@ -4,7 +4,7 @@ use crate::support::memory::utilization_bytes;
 use infer_backend_cuda::Arch;
 use infer_backend_cuda::device::{CudaDevice, DeviceProfile};
 use infer_backend_cuda::diagnostics::DiagnosticsConfig;
-use infer_backend_cuda::tuning::{TuningReport, table_path_from};
+use infer_backend_cuda::tuning::{TuningReport, kernel_identity_dir_from, table_path_from};
 use infer_backend_cuda::{
     executor::CudaBackend,
     loading::{LoadOptions, LoadedModel},
@@ -103,6 +103,7 @@ fn load_once(
     let started = Instant::now();
     CudaDevice::check_runtime_prerequisites()?;
     CudaDevice::enable_kernel_cache()?;
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let device = open_device(selection.device)?;
     let (_, total) = device.memory_info()?;
     // A retry may reuse freed blocks still reserved in this context's pool.

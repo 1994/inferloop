@@ -21,6 +21,7 @@ use std::error::Error as StdError;
 use std::fs::read;
 #[cfg(cuda_backend)]
 fn main() -> Result<(), Box<dyn StdError>> {
+    use infer_backend_cuda::tuning::kernel_identity_dir_from;
     use infer_backend_cuda::{device::CudaDevice, vision::VisionWeights};
     use infer_core::{Error, ModelId};
     use infer_cuda_kernels::runtime::bf16;
@@ -42,6 +43,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         None => 0,
     };
     CudaDevice::enable_kernel_cache()?;
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let device = CudaDevice::new(0)?;
     let mut package = QuantizedPackage::open_with(default_registry()?, &root, ModelId::ONE)?;
     let encoder = package
