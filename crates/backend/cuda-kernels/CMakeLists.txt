@@ -273,7 +273,7 @@ infer_add_fatbin(NAME inkling-ops SOURCE "inkling-ops/inkling_ops.cu" MIN_SM 75 
 infer_add_fatbin(NAME expert-ops SOURCE "expert-ops/expert_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
 infer_add_fatbin(NAME hyper-ops SOURCE "hyper-ops/hyper_ops.cu" MIN_SM 75 FP_MODE PROD SM90_PTX)
 infer_add_fatbin(NAME dense-gemv SOURCE "dense-gemv/dense_gemv.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
-infer_add_fatbin(NAME core-ops SOURCE "core-ops/core_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
+infer_add_fatbin(NAME core-ops SOURCE "core-ops/core_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX INCLUDE_KERNEL_API)
 infer_add_fatbin(NAME vision-ops SOURCE "vision-ops/vision_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
 infer_add_fatbin(NAME draft-ops SOURCE "draft-ops/draft_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
 infer_add_fatbin(NAME attention-ops SOURCE "attention-ops/attention_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)

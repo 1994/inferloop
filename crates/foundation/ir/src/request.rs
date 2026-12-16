@@ -172,9 +172,13 @@ impl Sampling {
     /// This does not validate the parameter ranges.
     #[must_use]
     pub fn uses_plain_greedy(&self) -> bool {
-        self.temperature == 0.0
-            && self.presence_penalty == 0.0
-            && self.repetition_penalty.to_bits() == 1.0_f32.to_bits()
+        self.temperature == 0.0 && !self.penalizes()
+    }
+
+    /// Whether a presence or repetition penalty changes logits before selection.
+    #[must_use]
+    pub fn penalizes(&self) -> bool {
+        self.presence_penalty != 0.0 || self.repetition_penalty.to_bits() != 1.0_f32.to_bits()
     }
 
     /// # Errors

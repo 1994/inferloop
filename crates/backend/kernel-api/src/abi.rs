@@ -10,6 +10,7 @@
 //! read through [`StorageEncoding`], packed per input slot into an `encodings` word.
 mod codebooks;
 mod lowering;
+mod sampling;
 
 use infer_core::{Error, Result};
 use infer_ir::{AffineFormat, DType, GroupedIntFormat};
@@ -17,6 +18,7 @@ use std::fmt::Write as _;
 
 pub use codebooks::{CODEBOOK_HEADER, codebook_header};
 pub use lowering::{EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, NodeArgs, PageGeometry};
+pub use sampling::{SAMPLE_RESULT_WORDS, SampleMode, SampleStatus};
 
 /// Bits one input slot's [`StorageEncoding`] occupies in a packed `encodings` word.
 pub const ENCODING_BITS: u32 = 5;
@@ -399,6 +401,26 @@ parameter_blocks! {
         dilation: u32,
         encodings: u32,
     }
+    /// One logits row's token decision for the sampling kernel; build it with
+    /// [`SampleRow::draw`], [`SampleRow::verify`] or [`SampleRow::skip`].
+    ///
+    /// `mode` is a [`SampleMode`] code. A zero `temperature` selects the greatest logit; otherwise
+    /// the row keeps the `top_k` greatest logits (zero keeps every token), then applies `min_p`
+    /// and `top_p` in host sampling's order. `uniform_*` holds the draw's F64 uniform in `[0, 1)`
+    /// as low and high words; a verify row reads it as the acceptance draw of `candidate`, and
+    /// `correction_*` as the draw from the residual distribution.
+    SampleRow {
+        mode: u32,
+        candidate: u32,
+        top_k: u32,
+        temperature: f32,
+        top_p: f32,
+        min_p: f32,
+        uniform_low: u32,
+        uniform_high: u32,
+        correction_low: u32,
+        correction_high: u32,
+    }
 }
 
 /// Buffer binding slots shared by all dataflow kernels.
@@ -658,6 +680,13 @@ pub fn header() -> String {
     for function in BinaryFunction::ALL {
         define(&mut out, function.macro_name(), function.code());
     }
+    for mode in SampleMode::ALL {
+        define(&mut out, mode.macro_name(), mode.code());
+    }
+    for status in SampleStatus::ALL {
+        define(&mut out, status.macro_name(), status.code());
+    }
+    define(&mut out, "INFER_SAMPLE_RESULT_WORDS", SAMPLE_RESULT_WORDS);
     declare_blocks(&mut out);
     out.push_str("#endif\n");
     out

@@ -1,9 +1,9 @@
-//! Driver-only fatbin implementation of greedy sampling (`core_greedy_partials`, `core_greedy_finish`).
+//! Driver-only fatbin implementation of greedy and stochastic token selection.
 use super::core_module::{core_entries, idx, record_3d, u32_of};
 use super::runtime::Argument;
 use crate::contract::buffer::Buffer;
 use crate::contract::kernels::{GreedyPartials, Sampling};
-use crate::contract::plan::GreedyPlan;
+use crate::contract::plan::{GreedyPlan, SamplePlan};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 
@@ -11,6 +11,33 @@ use infer_core::{Error, Result};
 const TOKEN_COLUMNS: usize = 2;
 /// Threads per CTA for greedy partial and final reductions.
 const GREEDY_THREADS: u32 = 256;
+/// Threads per CTA of `core_sample_rows`, which decides one row per CTA.
+const SAMPLE_THREADS: u32 = 512;
+/// Words in one kernel-ABI `SampleRow` parameter block.
+pub(super) const SAMPLE_ROW_WORDS: usize = 10;
+/// Words per decided row: the token, then its status code.
+pub(super) const SAMPLE_RESULT_WORDS: usize = 2;
+
+/// Require `buffer` to hold rows `[offset, offset + rows)` of `width` words each.
+fn require_rows(
+    buffer: Buffer<'_, u32>,
+    plan: &SamplePlan,
+    width: usize,
+    what: &str,
+) -> Result<()> {
+    let needed = plan
+        .offset
+        .checked_add(plan.rows)
+        .and_then(|end| end.checked_mul(width))
+        .ok_or_else(|| Error::invalid(format!("{what} extent overflow")))?;
+    if buffer.len() < needed {
+        return Err(Error::invalid(format!(
+            "{what}: {} words, plan needs at least {needed}",
+            buffer.len()
+        )));
+    }
+    Ok(())
+}
 
 /// Sampling kernels backed by `core-ops.fatbin`.
 pub struct FatbinSampling {
@@ -127,6 +154,47 @@ impl Sampling for FatbinSampling {
                 Argument::I32(idx(offset)?),
                 Argument::I32(idx(plan.rows)?),
                 Argument::I32(idx(plan.blocks)?),
+            ],
+        )
+    }
+
+    fn sample_rows(
+        &self,
+        recording: &Recording<'_>,
+        plan: &SamplePlan,
+        params: Buffer<'_, u32>,
+        logits: Buffer<'_, f32>,
+        output: Buffer<'_, u32>,
+    ) -> Result<()> {
+        if plan.rows == 0 || plan.vocabulary == 0 {
+            return Err(Error::invalid("sample plan extents must be positive"));
+        }
+        let logits_len = plan
+            .rows
+            .checked_mul(plan.vocabulary)
+            .ok_or_else(|| Error::invalid("sample logits extent overflow"))?;
+        let _ = logits.require("sample logits", logits_len)?;
+        require_rows(params, plan, SAMPLE_ROW_WORDS, "sample params")?;
+        require_rows(output, plan, SAMPLE_RESULT_WORDS, "sample output")?;
+        recording.retain(params);
+        recording.retain(logits);
+        recording.retain(output);
+
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_sample_rows")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(plan.rows)?, 1, 1),
+            SAMPLE_THREADS,
+            false,
+            vec![
+                Argument::buffer(output),
+                Argument::buffer(params),
+                Argument::buffer(logits),
+                Argument::I32(idx(plan.rows)?),
+                Argument::I32(idx(plan.vocabulary)?),
+                Argument::I32(idx(plan.offset)?),
             ],
         )
     }

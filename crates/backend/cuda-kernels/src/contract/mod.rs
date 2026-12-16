@@ -72,7 +72,7 @@ pub use plan::{
     FusionShape, GemmLoop, GemmPlan, GreedyPlan, LastRowsKind, LastRowsPlan, LinearRowsPlan,
     MediaFeatureRowsPlan, NARROW_GRANULE, NORM_ROPE_MAX_HEAD_DIM, NormLayout, NormPlan,
     NormRopePlan, PoolConvPlan, PoolDeltaPlan, PoolGemvPlan, PromptPlan, QuantNormPlan,
-    RecurrentShape, RopeMode, RopePlan, RoutePlan, RowNormPlan, RowsKernel, RowsPlan,
+    RecurrentShape, RopeMode, RopePlan, RoutePlan, RowNormPlan, RowsKernel, RowsPlan, SamplePlan,
     SplitGemmPlan, SplitPlan, THREE_ROWS, UnaryOp,
 };
 pub use ple::{DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps};

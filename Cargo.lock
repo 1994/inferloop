@@ -1795,6 +1795,8 @@ dependencies = [
  "infer-core",
  "infer-cuda-acceptance",
  "infer-ir",
+ "infer-kernel-api",
+ "infer-sampling",
  "libloading 0.9.1",
  "serde",
  "serde_json",

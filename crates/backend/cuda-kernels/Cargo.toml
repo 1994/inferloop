@@ -28,6 +28,8 @@ half = { workspace = true, optional = true }
 
 [dev-dependencies]
 infer-cuda-acceptance.workspace = true
+infer-kernel-api.workspace = true
+infer-sampling.workspace = true
 
 [[example]]
 name = "aot-pool-gemv"
