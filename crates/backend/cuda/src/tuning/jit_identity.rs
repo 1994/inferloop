@@ -12,15 +12,15 @@ use std::ffi::OsString;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JitIdentity {
     /// The device architecture the kernels target.
-    architecture: String,
+    pub architecture: String,
     /// The installed compiler's fingerprint.
-    compiler: &'static str,
+    pub compiler: &'static str,
     /// A bytecode file that replaces compiler output, when configured.
-    bytecode_override: Option<OsString>,
+    pub bytecode_override: Option<OsString>,
     /// The default compile options, as their `Debug` form prints them.
-    options: String,
+    pub options: String,
     /// Bounds-check overrides the compiler reads.
-    overrides: CheckOverrides,
+    pub overrides: CheckOverrides,
 }
 
 impl JitIdentity {
@@ -28,7 +28,7 @@ impl JitIdentity {
     ///
     /// # Errors
     /// Fails when the device profile cannot be read.
-    fn of(device: &CudaDevice) -> Result<Self> {
+    pub fn of(device: &CudaDevice) -> Result<Self> {
         Ok(Self {
             architecture: device.profile()?.architecture.clone(),
             compiler: compiler::compiler(),
@@ -40,7 +40,7 @@ impl JitIdentity {
 
     /// `architecture:compiler:bytecode:options:hoisting:checks`, the key the resident families
     /// store; its bytes must not change, or every cached entry misses.
-    fn colon_key(&self) -> String {
+    pub fn colon_key(&self) -> String {
         format!(
             "{}:{}:{:?}:{}:{:?}:{:?}",
             self.architecture,
