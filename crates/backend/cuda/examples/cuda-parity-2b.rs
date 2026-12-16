@@ -12,6 +12,8 @@
 use infer_backend_cuda::device::CudaDevice;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::loading::LoadOptions;
+#[cfg(cuda_backend)]
+use infer_backend_cuda::loading::LoadedModel;
 use infer_backend_cuda::tuning::{kernel_identity_dir_from, table_path_from};
 #[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
@@ -31,23 +33,30 @@ use std::ops::Range;
 use std::path::Path;
 #[cfg(cuda_backend)]
 use std::slice::from_ref;
+/// Open the package on its device with the persistent kernel caches enabled.
+#[cfg(cuda_backend)]
+fn open_model(root: &str) -> Result<LoadedModel, Box<dyn StdError>> {
+    use infer_core::ModelId;
+    CudaDevice::enable_kernel_cache()?;
+    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
+    Ok(LoadedModel::open(
+        default_registry()?,
+        device_of(root)?,
+        root,
+        ModelId::ONE,
+        load_options(),
+    )?)
+}
+
 #[cfg(cuda_backend)]
 fn main() -> Result<(), Box<dyn StdError>> {
-    use infer_backend_cuda::{loading::LoadedModel, vision};
-    use infer_core::{Error, ModelId};
+    use infer_backend_cuda::vision;
+    use infer_core::Error;
     use infer_ir::Modality;
     use infer_model_input::prepare;
 
     let (root, reference_path) = paths()?;
-    CudaDevice::enable_kernel_cache()?;
-    CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
-    let loaded = LoadedModel::open(
-        default_registry()?,
-        device_of(&root)?,
-        &root,
-        ModelId::ONE,
-        load_options(),
-    )?;
+    let loaded = open_model(&root)?;
     let imported = loaded.imported().clone();
     let vision = loaded
         .vision()
