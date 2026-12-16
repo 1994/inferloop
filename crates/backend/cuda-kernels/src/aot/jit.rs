@@ -5,6 +5,7 @@ use super::fatbin::supports_dependent_launch;
 use infer_core::{Error, Result};
 use std::ffi::OsString;
 use std::fmt;
+use std::path::Path;
 
 /// The fixed identity of precompiled kernels, where the cuTile build reports its compiler.
 #[must_use]
@@ -68,7 +69,7 @@ pub fn enable_cache() -> Result<()> {
     clippy::missing_const_for_fn,
     reason = "Not const in the cuTile build, so host callers compile under either source"
 )]
-pub fn enable_identity_cache(_scope: &[u8]) {}
+pub fn enable_identity_cache(_scope: &[u8], _directory: &Path) {}
 
 /// Programmatic dependent launch requires `SM_90+` and driver `cuLaunchKernelEx` in `fatbin` builds.
 /// # Errors

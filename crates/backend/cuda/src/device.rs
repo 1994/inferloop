@@ -36,6 +36,7 @@ use serde::Serialize;
 use std::any::Any;
 use std::collections::BTreeSet;
 use std::fmt::Display;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 /// One MiB in bytes, for human-readable identities.
@@ -271,17 +272,21 @@ impl CudaDevice {
         jit::check_compiler()
     }
 
-    /// Enable cuTile's persistent compiled-kernel cache for subsequent captures, and the kernel
-    /// identities tuning records are keyed by, scoped to this driver; each identity names its
-    /// device, so any ordinal reuses its own.
+    /// Enable cuTile's persistent compiled-kernel cache for subsequent captures.
     /// # Errors
     /// Returns cache initialization errors.
     pub fn enable_kernel_cache() -> Result<()> {
-        jit::enable_cache()?;
+        jit::enable_cache()
+    }
+
+    /// Remember the kernel identities tuning records are keyed by in `directory`, scoped to this
+    /// driver, so warm starts of this executable skip lowering; each identity names its device,
+    /// so any ordinal reuses its own. Without a usable directory identities are derived each
+    /// time.
+    pub fn enable_identity_cache(directory: &Path) {
         if let Some(scope) = driver_identity() {
-            jit::enable_identity_cache(&scope);
+            jit::enable_identity_cache(&scope, directory);
         }
-        Ok(())
     }
     /// # Errors
     /// Fails when the requested CUDA device or stream is unavailable.

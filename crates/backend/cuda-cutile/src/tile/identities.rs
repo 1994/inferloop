@@ -17,7 +17,7 @@ use cutile::tile_kernel::{ModuleAstFn, Specialization};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::env::{current_exe, var_os};
+use std::env::current_exe;
 use std::fs::{File, OpenOptions, create_dir_all, metadata, read_dir, remove_file};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -45,10 +45,13 @@ fn store() -> &'static Mutex<Option<Store>> {
     STORE.get_or_init(|| Mutex::new(None))
 }
 
-/// Open this executable's store for `scope` in the default cache directory. Without a cache
-/// directory or executable identity, identities are derived every time, as before.
-pub(super) fn enable(scope: &[u8]) {
-    let (Some(directory), Some(executable)) = (directory(), executable_identity()) else {
+/// Open this executable's store for `scope` in `directory`, creating it. Without a usable
+/// directory or executable identity, identities are derived every time.
+pub(super) fn enable(scope: &[u8], directory: &Path) {
+    if create_dir_all(directory).is_err() {
+        return;
+    }
+    let Some(executable) = executable_identity() else {
         return;
     };
     let mut hasher = Sha256::new();
@@ -57,7 +60,7 @@ pub(super) fn enable(scope: &[u8]) {
     let path = directory.join(format!("{}.{STORE_EXTENSION}", hex(&hasher.finalize())));
     let known = read(&path);
     if known.is_empty() {
-        prune(&directory, &path);
+        prune(directory, &path);
     }
     if let Ok(mut slot) = store().lock() {
         *slot = Some(Store {
@@ -147,16 +150,6 @@ pub(super) fn prune(directory: &Path, current: &Path) {
             break;
         }
     }
-}
-
-fn directory() -> Option<PathBuf> {
-    let root = var_os("XDG_CACHE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-    let directory = root.join("infer-cuda").join("kernel-identities");
-    create_dir_all(&directory).ok()?;
-    Some(directory)
 }
 
 /// The running executable's path, size and modification time: a rebuild changes at least one.

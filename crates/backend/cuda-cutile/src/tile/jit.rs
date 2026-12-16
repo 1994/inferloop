@@ -12,6 +12,7 @@ use cutile::tile_kernel::validate_programmatic_dependent_launch;
 use infer_core::Result;
 use std::ffi::OsString;
 use std::fmt;
+use std::path::Path;
 
 /// The installed tile compiler's fingerprint.
 #[must_use]
@@ -60,10 +61,10 @@ pub fn enable_cache() -> Result<()> {
 
 /// Remember kernel identities across processes of this executable, so warm starts skip lowering.
 ///
-/// Entries are scoped to `scope`, the device and driver identity the caller keys its tuning by.
-/// Without a usable cache directory identities are derived each time.
-pub fn enable_identity_cache(scope: &[u8]) {
-    identities::enable(scope);
+/// Entries live in `directory` and are scoped to `scope`, the device and driver identity the
+/// caller keys its tuning by. Without a usable directory identities are derived each time.
+pub fn enable_identity_cache(scope: &[u8], directory: &Path) {
+    identities::enable(scope, directory);
 }
 
 /// Check that the device with `ordinal` can launch kernels with programmatic dependent launch.

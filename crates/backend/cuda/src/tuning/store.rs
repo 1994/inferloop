@@ -257,6 +257,12 @@ impl TilingTable {
 const CACHE_HOME_VAR: &str = "XDG_CACHE_HOME";
 /// Variable naming the home directory whose `.cache` is the fallback cache root.
 const HOME_VAR: &str = "HOME";
+/// This backend's directory under the user cache root.
+const CACHE_DIR: &str = "infer-cuda";
+/// The machine-local tuning table's file name.
+const TABLE_FILE: &str = "tuning.json";
+/// The kernel-identity store's directory name.
+const KERNEL_IDENTITY_DIR: &str = "kernel-identities";
 
 /// Derive the machine-local tuning table path from the caller's variables.
 ///
@@ -266,14 +272,28 @@ const HOME_VAR: &str = "HOME";
 /// values count as unset.
 #[must_use]
 pub fn table_path_from(lookup: impl Fn(&'static str) -> Option<OsString>) -> Option<PathBuf> {
-    let set = |name| lookup(name).filter(|value| !value.is_empty());
-    if let Some(explicit) = set(TUNING_TABLE_ENV) {
+    if let Some(explicit) = lookup(TUNING_TABLE_ENV).filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(explicit));
     }
+    Some(cache_root_from(lookup)?.join(TABLE_FILE))
+}
+
+/// Derive the directory that remembers kernel identities across processes, under the same cache
+/// root as the tuning table; `None` when the variables name no cache root.
+#[must_use]
+pub fn kernel_identity_dir_from(
+    lookup: impl Fn(&'static str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    Some(cache_root_from(lookup)?.join(KERNEL_IDENTITY_DIR))
+}
+
+/// `infer-cuda` under the user cache root. Empty values count as unset.
+fn cache_root_from(lookup: impl Fn(&'static str) -> Option<OsString>) -> Option<PathBuf> {
+    let set = |name| lookup(name).filter(|value| !value.is_empty());
     let root = set(CACHE_HOME_VAR)
         .map(PathBuf::from)
         .or_else(|| set(HOME_VAR).map(|home| PathBuf::from(home).join(".cache")))?;
-    Some(root.join("infer-cuda").join("tuning.json"))
+    Some(root.join(CACHE_DIR))
 }
 
 static LOADED_TABLE: Mutex<Option<(PathBuf, Option<Arc<TilingTable>>)>> = Mutex::new(None);

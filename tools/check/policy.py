@@ -763,9 +763,7 @@ ENV_READ_TOOLCHAIN = {
     "crates/backend/cuda-cutile/src/tile/toolchain.rs",
 }
 # Shrink-only: each entry leaves in the change that removes its reads (tracked in #498).
-ENV_READ_EXCEPTIONS = {
-    "crates/backend/cuda-cutile/src/tile/identities.rs": "kernel-identity cache dir (#498 1)",
-}
+ENV_READ_EXCEPTIONS: dict[str, str] = {}
 
 
 def env_read_files(root=ROOT):
