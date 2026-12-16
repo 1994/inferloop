@@ -559,7 +559,7 @@ impl Workspace {
             exact
         };
         let vector = vector_select(device, shape, false, tuning, shared);
-        let combined = vector_combined_select(device, shape, vector);
+        let combined = vector_combined_select(device, shape, tuning, vector);
         let baseline = [combined, vector, shared, exact];
         #[cfg(test)]
         if taps::forced_choice().is_some() {
