@@ -6,7 +6,6 @@ use infer_core::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 /// Where a resolved tuning choice originated for one shape/hardware query.
