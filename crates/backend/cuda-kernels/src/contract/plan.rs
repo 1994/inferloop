@@ -170,6 +170,17 @@ pub struct GreedyPlan {
     pub blocks: usize,
 }
 
+/// Device sampling of `rows` rows of `vocabulary` logits, each decided by its parameter row.
+///
+/// Parameter and output rows start at row `offset`, so per-lane logits allocations can share
+/// one parameter and one output buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplePlan {
+    pub rows: usize,
+    pub vocabulary: usize,
+    pub offset: usize,
+}
+
 /// Which kernel projects a row matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowsKernel {

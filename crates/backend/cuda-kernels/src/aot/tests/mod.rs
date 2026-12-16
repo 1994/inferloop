@@ -12,6 +12,8 @@ mod fatbin_recurrent;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_replay;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod fatbin_sampling;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_wave2;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod sampling;

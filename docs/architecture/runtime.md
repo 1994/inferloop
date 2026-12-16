@@ -25,6 +25,8 @@ backend 必须检查全部有效 logits 有限，并保留 F32 total-order 与�
 
 CUDA 的必要 hidden readout 与 I32 token readout 共享 stream 和 completion fence，pinned 资源在完成前保留。
 
+无 penalty 的随机采样与 one-hot 验证可以在设备上判定，参数与结果的布局由 `infer-kernel-api` 的 `SampleRow` 与 `SampleStatus` 定义。每行的过滤顺序、tie-break 与 F32 概率舍入都和 `infer-sampling` 相同；随机数由主机按同一索引推导后上传，设备不另实现生成器。权重为 F32 `expf((logit - max) / temperature)`，每个线程对自己负责的元素做补偿 F32 求和，再以固定顺序用 F64 合并，所以同一行在任何批大小与槽位上判定相同。与主机的差别来自 F32 权重与求和顺序的舍入，只影响落在判定边界附近的抽取；验收要求离边界足够远的行与 `infer-sampling` 逐个相同。设备只保留按采样顺序排好的有界前缀；判定需要越过前缀时返回 `Fallback`，调用方须在 logits 被覆盖前读回该行，交给 `infer-sampling` 判定。
+
 ## 故障与排空
 
 - 请求级错误只终止对应请求。

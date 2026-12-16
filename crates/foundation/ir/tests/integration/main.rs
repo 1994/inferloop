@@ -8,5 +8,6 @@ mod media_plan;
 mod operators;
 mod pipeline;
 mod position;
+mod sampling;
 mod tokens;
 mod topology;

@@ -54,6 +54,15 @@ typedef uint32_t infer_u32;
 #define INFER_UNARY_GELU_TANH 2u
 #define INFER_BINARY_ADD 0u
 #define INFER_BINARY_MULTIPLY 1u
+#define INFER_SAMPLE_MODE_SKIP 0u
+#define INFER_SAMPLE_MODE_DRAW 1u
+#define INFER_SAMPLE_MODE_VERIFY 2u
+#define INFER_SAMPLE_STATUS_DRAWN 0u
+#define INFER_SAMPLE_STATUS_ACCEPTED 1u
+#define INFER_SAMPLE_STATUS_REPLACED 2u
+#define INFER_SAMPLE_STATUS_FALLBACK 3u
+#define INFER_SAMPLE_STATUS_INVALID 4u
+#define INFER_SAMPLE_RESULT_WORDS 2u
 typedef struct RowSpan {
   infer_u32 rows;
   infer_u32 first_row;
@@ -263,4 +272,16 @@ typedef struct DilatedConvArgs {
   infer_u32 dilation;
   infer_u32 encodings;
 } DilatedConvArgs;
+typedef struct SampleRow {
+  infer_u32 mode;
+  infer_u32 candidate;
+  infer_u32 top_k;
+  float temperature;
+  float top_p;
+  float min_p;
+  infer_u32 uniform_low;
+  infer_u32 uniform_high;
+  infer_u32 correction_low;
+  infer_u32 correction_high;
+} SampleRow;
 #endif

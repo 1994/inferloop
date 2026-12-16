@@ -16,7 +16,7 @@ use crate::contract::plan::{
     FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS, Fp4QuantPlan, Fp4ScalePlan, Fp8QuantPlan,
     FusionNormPlan, GemmPlan, GreedyPlan, LastRowsPlan, LinearRowsPlan, MediaFeatureRowsPlan,
     NormPlan, NormRopePlan, PoolGemvPlan, PromptPlan, QuantNormPlan, RopePlan, RoutePlan,
-    RowNormPlan, RowsPlan, SplitGemmPlan, SplitPlan, THREE_ROWS, UnaryOp,
+    RowNormPlan, RowsPlan, SamplePlan, SplitGemmPlan, SplitPlan, THREE_ROWS, UnaryOp,
 };
 use crate::contract::plan::{
     ConvKernel, DeltaStepPlan, PoolConvPlan, PoolDeltaPlan, RecurrentShape,
@@ -1381,6 +1381,24 @@ pub trait Sampling: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, offset, output, partials);
         Err(unsupported("Sampling::greedy_finish"))
+    }
+
+    /// Decide each `[rows, vocabulary]` logits row by its parameter row: draw a token, or verify
+    /// a speculative candidate. `params` holds one kernel-ABI `SampleRow` block per row and
+    /// `output` one `(token, status)` word pair per row, both from row `plan.offset`. Rows whose
+    /// mode is skip leave their output untouched.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn sample_rows(
+        &self,
+        recording: &Recording<'_>,
+        plan: &SamplePlan,
+        params: Buffer<'_, u32>,
+        logits: Buffer<'_, f32>,
+        output: Buffer<'_, u32>,
+    ) -> Result<()> {
+        let _ = (recording, plan, params, logits, output);
+        Err(unsupported("Sampling::sample_rows"))
     }
 }
 
