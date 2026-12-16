@@ -13,7 +13,9 @@ mod timeline;
 
 pub use adaptive::{AdaptiveSpeculation, StepTimingCalibrator};
 pub use budget::{ProposalGate, draft_budget, draft_may_propose};
-pub use decision::{TargetChoices, Verdict, accepted_prefix, decide};
+pub use decision::{
+    LaneDecision, TargetChoices, TargetDecisions, Verdict, accepted_prefix, decide,
+};
 pub use pooling::DraftPooling;
 pub use rejection::{Verification, draw_distribution, verify_draft};
-pub use timeline::{SequenceSampler, Timeline};
+pub use timeline::{SequenceSampler, Timeline, verification_uniforms};

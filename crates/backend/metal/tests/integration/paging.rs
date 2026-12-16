@@ -90,6 +90,7 @@ mod fixtures {
                 p,
                 &step,
                 vec![ExecutionTask {
+                    generated_tokens: 0,
                     plain_greedy: false,
                     publish_prefix: None,
                     request: rid,
@@ -133,6 +134,7 @@ mod fixtures {
             .iter()
             .zip(&work)
             .map(|((_, tokens), planned)| ExecutionTask {
+                generated_tokens: 0,
                 plain_greedy: false,
                 publish_prefix: None,
                 request: planned.request,

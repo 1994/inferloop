@@ -6,8 +6,8 @@ mod queue_deadline;
 mod reservation;
 use infer_core::{Error, ErrorCode, FinishReason, ModelId, Result, StateId};
 use infer_ir::{
-    CanonicalRequest, DeviceCapabilities, ExecutionProgram, ExecutionTask, FinishedState, ModelIr,
-    ModelOutput, OutputReadout, PrecisionPlan, StepPlan, TaskOutput,
+    CanonicalRequest, DeviceCapabilities, ExecutionInput, ExecutionProgram, ExecutionTask,
+    FinishedState, ModelIr, ModelOutput, OutputReadout, PrecisionPlan, StepPlan, TaskOutput,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, RuntimeConfig, runner::ThreadedBackend};
@@ -33,6 +33,7 @@ struct ReserveGate {
     reservation_attempts: Arc<AtomicUsize>,
     observed_work: Arc<AtomicUsize>,
     observed_sampling: Arc<AtomicUsize>,
+    observed_generated: Arc<Mutex<Vec<usize>>>,
     poll_gate: Arc<AtomicBool>,
     poll_permits: Arc<AtomicUsize>,
     quote_gate: Arc<AtomicBool>,
@@ -140,6 +141,14 @@ impl BackendProvider for ReserveGate {
             tasks.iter().filter(|task| task.sampling.is_some()).count(),
             Ordering::Release,
         );
+        if let Ok(mut generated) = self.observed_generated.lock() {
+            generated.extend(
+                tasks
+                    .iter()
+                    .filter(|task| matches!(task.tokens, ExecutionInput::Decode { .. }))
+                    .map(|task| task.generated_tokens),
+            );
+        }
         self.inner.submit(program, step, tasks)
     }
     fn poll(&mut self, ticket: &mut Self::Ticket) -> Result<Option<Vec<TaskOutput>>> {
@@ -165,6 +174,7 @@ struct Fixture {
     reservation_attempts: Arc<AtomicUsize>,
     observed_work: Arc<AtomicUsize>,
     observed_sampling: Arc<AtomicUsize>,
+    observed_generated: Arc<Mutex<Vec<usize>>>,
     poll_gate: Arc<AtomicBool>,
     poll_permits: Arc<AtomicUsize>,
     quote_gate: Arc<AtomicBool>,
@@ -192,6 +202,7 @@ impl Fixture {
         let reservation_attempts = Arc::new(AtomicUsize::new(0));
         let observed_work = Arc::new(AtomicUsize::new(0));
         let observed_sampling = Arc::new(AtomicUsize::new(0));
+        let observed_generated = Arc::new(Mutex::new(Vec::new()));
         let poll_gate = Arc::new(AtomicBool::new(true));
         let poll_permits = Arc::new(AtomicUsize::new(usize::MAX));
         let quote_gate = Arc::new(AtomicBool::new(false));
@@ -207,6 +218,7 @@ impl Fixture {
             reservation_attempts: reservation_attempts.clone(),
             observed_work: observed_work.clone(),
             observed_sampling: observed_sampling.clone(),
+            observed_generated: observed_generated.clone(),
             poll_gate: poll_gate.clone(),
             poll_permits: poll_permits.clone(),
             quote_gate: quote_gate.clone(),
@@ -241,6 +253,7 @@ impl Fixture {
             reservation_attempts,
             observed_work,
             observed_sampling,
+            observed_generated,
             poll_gate,
             poll_permits,
             quote_gate,
@@ -591,6 +604,7 @@ fn batch_metadata_is_shared_across_the_device_owner_handoff() -> Result<()> {
         &program,
         step.clone(),
         vec![ExecutionTask {
+            generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,
             request: infer_core::RequestId::ONE,
@@ -650,6 +664,7 @@ fn dropped_compute_ticket_waits_for_fence_then_allows_next_submission() -> Resul
         quantum_overrun: false,
     });
     let tasks = vec![ExecutionTask {
+        generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,
         request: infer_core::RequestId::ONE,
@@ -766,6 +781,26 @@ fn threaded_dispatch_preserves_speculation_and_supplies_decode_sampling() -> Res
             "a loaded draft must receive sampling through the threaded service path"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn each_decode_step_carries_the_output_stages_sampling_index() -> Result<()> {
+    let mut fixture = Fixture::with_draft(false, 2)?;
+    let request = serde_json::from_value(serde_json::json!({"id":1,"model":1,"input":{"Sequence":{"tokens":[1,2,3]}},"workload":{"Generate":{"max_new_tokens":5}}})).map_err(|e| Error::invalid(e.to_string()))?;
+    fixture.admit_request(request)?;
+    fixture.drain()?;
+    let generated = fixture
+        .observed_generated
+        .lock()
+        .map_err(|_| Error::invariant("poisoned observation"))?
+        .clone();
+    assert_eq!(generated.len(), 4, "{generated:?}");
+    let counted: Vec<usize> = (1..=generated.len()).collect();
+    assert_eq!(
+        generated, counted,
+        "a decode step samples after the tokens generated before it"
+    );
     Ok(())
 }
 

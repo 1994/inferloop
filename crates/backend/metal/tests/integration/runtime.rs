@@ -337,6 +337,7 @@ fn metal_rejects_foreign_program_and_aliased_submission_before_mutating_state() 
     };
     let tasks = [1, 2]
         .map(|id| ExecutionTask {
+            generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,
             request: RequestId::new(id).unwrap(),
@@ -380,6 +381,7 @@ fn metal_completion_ticket_cannot_cross_executor_instances_with_same_step_id() {
         quantum_overrun: false,
     };
     let tasks = vec![ExecutionTask {
+        generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,
         request,

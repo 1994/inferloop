@@ -79,6 +79,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             prepared.growth.push((work.state, tokens.len()));
             prepared.ids.push(work.request);
             prepared.tasks.push(ExecutionTask {
+                generated_tokens: record.generated.len(),
                 plain_greedy: matches!(
                     record.request.workload,
                     infer_ir::Workload::Generate { .. }

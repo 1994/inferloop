@@ -11,6 +11,18 @@ const ACCEPT_STREAM_SALT: u64 = 0x517c_c1b7_2722_0a95;
 /// Domain-separation salt for the stochastic speculative residual correction random stream.
 const CORRECT_STREAM_SALT: u64 = 0x94d0_49bb_1331_11eb;
 
+/// The acceptance and correction uniforms that verify a candidate of `request` at sequence
+/// `index`, from streams separated from the draft's draws.
+///
+/// Host verification and a device that verifies on the host's behalf draw the same pair.
+#[must_use]
+pub fn verification_uniforms(seed: u64, request: u64, index: usize) -> (f64, f64) {
+    (
+        sampling_uniform(seed, request ^ ACCEPT_STREAM_SALT, index),
+        sampling_uniform(seed, request ^ CORRECT_STREAM_SALT, index),
+    )
+}
+
 /// Where one speculating sequence's generated tokens start, and the scratch its host-side
 /// sampling reuses.
 ///
@@ -114,13 +126,6 @@ impl SequenceSampler<'_> {
         pending: &[u32],
         candidate: u32,
     ) -> Result<OneHotOutcome> {
-        let acceptance =
-            sampling_uniform(self.sampling.seed, self.request ^ ACCEPT_STREAM_SALT, index);
-        let correction = sampling_uniform(
-            self.sampling.seed,
-            self.request ^ CORRECT_STREAM_SALT,
-            index,
-        );
         verify_one_hot(
             logits,
             self.sampling,
@@ -130,7 +135,7 @@ impl SequenceSampler<'_> {
                 pending,
             },
             candidate,
-            (acceptance, correction),
+            verification_uniforms(self.sampling.seed, self.request, index),
             self.scratch,
         )
     }

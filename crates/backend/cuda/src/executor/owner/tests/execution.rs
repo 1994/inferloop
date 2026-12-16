@@ -113,6 +113,7 @@ pub(super) fn tasks(
         .map(|(index, &state)| {
             let view = backend.view.state(state)?;
             Ok(ExecutionTask {
+                generated_tokens: 0,
                 request: RequestId::new(u64::try_from(index)? + 1)?,
                 state,
                 tokens: if view.cursor == 0 {

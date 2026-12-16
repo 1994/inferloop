@@ -164,6 +164,7 @@ fn complete_task(
         program,
         &step,
         vec![ExecutionTask {
+            generated_tokens: 0,
             plain_greedy,
             publish_prefix: None,
             request: RequestId::ONE,

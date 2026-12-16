@@ -25,7 +25,8 @@ use infer_ir::{
     ExecutionInput, ExecutionTask, MediaItem, MediaPixels, MediaPlan, OutputReadout, TaskOutput,
 };
 use infer_speculation::{
-    DraftPooling, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices, decide,
+    DraftPooling, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices,
+    TargetDecisions, decide,
 };
 use infer_spi::media::media_plan_layout;
 use infer_spi::media::mrope::ROTARY_AXES;
@@ -1959,7 +1960,7 @@ impl Sequence {
             timeline,
             TargetChoices {
                 chain,
-                selected: tokens,
+                decided: tokens.map_or(TargetDecisions::Host, TargetDecisions::Greedy),
                 logits: |lane| rows[lane].1.as_slice(),
             },
         )?;

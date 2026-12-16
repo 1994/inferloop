@@ -187,6 +187,7 @@ fn media_position_task(
     tokens: ExecutionInput,
 ) -> ExecutionTask {
     ExecutionTask {
+        generated_tokens: 0,
         request,
         state,
         tokens,

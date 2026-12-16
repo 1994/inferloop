@@ -86,6 +86,7 @@ fn chunk_task(id: StateId, buffer: &TokenBuffer, range: Range<usize>) -> Result<
         OutputReadout::None
     };
     Ok(ExecutionTask {
+        generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,
         request: RequestId::ONE,
@@ -198,6 +199,7 @@ fn trace_from(
         let mut steps = vec![logits];
         for position in buffer.len()..buffer.len() + DECODE_STEPS {
             let task = ExecutionTask {
+                generated_tokens: 0,
                 plain_greedy: false,
                 publish_prefix: None,
                 request: RequestId::ONE,
@@ -253,6 +255,7 @@ fn trace_mode(
         let mut decode = Vec::new();
         for (index, buffer) in buffers.iter().enumerate() {
             decode.push(ExecutionTask {
+                generated_tokens: 0,
                 plain_greedy: false,
                 publish_prefix: None,
                 request: RequestId::ONE,
@@ -368,6 +371,7 @@ fn multi_sequence_prompts_match_one_at_a_time() -> Result<()> {
         .ok_or_else(|| Error::invariant("quiet prompt"))?;
     let token = greedy(&logits)?;
     let decode = ExecutionTask {
+        generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,
         request: RequestId::ONE,
