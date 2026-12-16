@@ -2,7 +2,7 @@
 use super::super::{LoadOptions, LoadedModel};
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::resident::narrow_kv::KvState;
-use crate::tuning::table_path as tuning_table_path;
+use crate::tuning::machine_table_path as tuning_table_path;
 use crate::{
     device::CudaDevice,
     resident::{DeviceProgram, attention_prefill_taps as taps},
@@ -238,7 +238,7 @@ fn checkpoint_attention_full_f64_and_original_append() -> Result<()> {
             verification_width: 3,
             autotune: false,
             chunked_recurrent: true,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let table_path =

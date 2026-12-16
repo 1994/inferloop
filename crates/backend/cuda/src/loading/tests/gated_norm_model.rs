@@ -22,7 +22,7 @@ fn gated_norm_occupancy_preserves_full_model_bits() -> Result<()> {
             verification_width: 3,
             mtp_depth: 0,
             autotune: false,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     for width in [64, 256] {

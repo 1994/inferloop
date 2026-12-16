@@ -2,6 +2,7 @@
 //!
 //! The text model is loaded alongside the tower, so this exercises the real binding path rather
 //! than a standalone weight map.
+use infer_backend_cuda::tuning::table_path_from;
 #[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
@@ -11,6 +12,7 @@ use infer_spi::media::PromptImage;
 use std::env;
 #[cfg(cuda_backend)]
 use std::env::args as env_args;
+use std::env::var_os;
 #[cfg(cuda_backend)]
 use std::error::Error as StdError;
 #[cfg(cuda_backend)]
@@ -35,6 +37,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let device = CudaDevice::new(0)?;
     let options = LoadOptions {
         autotune: false,
+        tuning_table: table_path_from(var_os),
         ..LoadOptions::default()
     };
     let loaded = LoadedModel::open(default_registry()?, device, &root, ModelId::ONE, options)?;

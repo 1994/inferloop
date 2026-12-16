@@ -35,7 +35,7 @@ fn checkpoint_fixture() -> Result<LoadedModel> {
             mtp_depth: 2,
             autotune: false,
             chunked_recurrent: false,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     assert_eq!(loaded.model().hidden_size, 5120);

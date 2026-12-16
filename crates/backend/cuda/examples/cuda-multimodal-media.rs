@@ -10,6 +10,7 @@
 use infer_backend_cuda::loading::LoadedModel as LoadingLoadedModel;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::resident::DeviceProgram;
+use infer_backend_cuda::tuning::table_path_from;
 #[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
@@ -18,6 +19,7 @@ use infer_spi::media::PreparedPrompt;
 use std::env::args as env_args;
 #[cfg(cuda_backend)]
 use std::env::var;
+use std::env::var_os;
 #[cfg(cuda_backend)]
 use std::error::Error as StdError;
 #[cfg(cuda_backend)]
@@ -51,6 +53,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let options = LoadOptions {
         prefill_width,
         autotune: false,
+        tuning_table: table_path_from(var_os),
         ..LoadOptions::default()
     };
     let loaded = LoadedModel::open(default_registry()?, device, &root, ModelId::ONE, options)?;

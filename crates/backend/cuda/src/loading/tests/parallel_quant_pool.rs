@@ -118,7 +118,7 @@ fn full_model_pool_parallel_quantization() -> Result<()> {
             prefill_width: 64,
             autotune: false,
             mtp_depth: 0,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let mut old = with_parallel_conversion(false, || loaded.sequence(128))?;

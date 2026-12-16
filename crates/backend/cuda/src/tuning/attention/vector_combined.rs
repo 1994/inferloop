@@ -12,10 +12,10 @@ use crate::resident::attention_oxide::shared_identity;
 use crate::resident::attention_oxide::vector_identity;
 use crate::tuning::MIN_CONFIRM_SPEEDUP;
 use crate::tuning::qualify::{Case, Qualification};
+use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::tuning::resolve_table;
 use crate::tuning::search;
 use crate::tuning::shipped_table;
-use crate::tuning::table_path;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::ATTENTION_PREFILL_VECTOR_COMBINED;
@@ -100,11 +100,16 @@ pub(super) fn decide(baseline: Choice, entry: Option<&Entry>) -> Result<Choice> 
     }
     Ok(entry.selected)
 }
-pub(crate) fn select(device: &CudaDevice, shape: Shape, baseline: Choice) -> Choice {
+pub(crate) fn select(
+    device: &CudaDevice,
+    shape: Shape,
+    session: &ResidentTuningSession,
+    baseline: Choice,
+) -> Choice {
     if baseline != Choice::VectorSharedKv || !supported(shape) {
         return baseline;
     }
-    match resolve(device, shape, baseline) {
+    match resolve(device, shape, session, baseline) {
         Ok(choice) => choice,
         Err(error) => {
             tracing::warn!(target:"infer::tuning",?shape,%error,"vector combined tuning failed: qualified vector fallback");
@@ -112,7 +117,12 @@ pub(crate) fn select(device: &CudaDevice, shape: Shape, baseline: Choice) -> Cho
         }
     }
 }
-fn resolve(device: &CudaDevice, shape: Shape, baseline: Choice) -> Result<Choice> {
+fn resolve(
+    device: &CudaDevice,
+    shape: Shape,
+    session: &ResidentTuningSession,
+    baseline: Choice,
+) -> Result<Choice> {
     if !device.target().has_simt_artifacts() {
         return Ok(baseline);
     }
@@ -124,9 +134,9 @@ fn resolve(device: &CudaDevice, shape: Shape, baseline: Choice) -> Result<Choice
     {
         return Ok(entry.selected);
     }
-    let path = table_path();
+    let path = session.store().path();
     let local = if key.driver_build.is_some() {
-        resolve_table(path.as_deref())?
+        resolve_table(path)?
     } else {
         None
     };

@@ -22,7 +22,9 @@ pub(crate) mod store;
 pub(crate) mod tiles;
 
 pub use legacy_gemv::{MeasuredTiling, ProjectionTrial, TuningReport, projection_key, tune};
-pub use store::{TilingTable, TuningEntry, shipped_table, table_path};
+#[cfg(test)]
+pub(crate) use store::machine_table_path;
+pub use store::{TilingTable, TuningEntry, TuningStore, shipped_table, table_path_from};
 
 pub(crate) use legacy_gemv::select_tiling;
 pub(crate) use measure::{MAX_REPS, MIN_CONFIRM_SPEEDUP, MIN_REPS, REP_MS, WARMUP_MS, median};

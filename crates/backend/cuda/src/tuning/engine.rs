@@ -6,7 +6,6 @@ use infer_core::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 /// Where a resolved tuning choice originated for one shape/hardware query.
@@ -178,26 +177,12 @@ pub struct TuningEngine<'a> {
 }
 
 impl<'a> TuningEngine<'a> {
-    /// Construct an engine using the default machine-local tuning store.
+    /// Construct an engine over `store`, the table the load was configured with.
     #[must_use]
-    pub fn machine_local(hw: &'a HardwareContext, autotune: bool) -> Self {
+    pub const fn new(hw: &'a HardwareContext, store: TuningStore, autotune: bool) -> Self {
         Self {
             hw,
-            store: TuningStore::machine_local(),
-            autotune,
-        }
-    }
-
-    /// Construct an engine targeting an explicit optional file path (for isolated tests).
-    #[must_use]
-    pub const fn with_store_path(
-        hw: &'a HardwareContext,
-        path: Option<PathBuf>,
-        autotune: bool,
-    ) -> Self {
-        Self {
-            hw,
-            store: TuningStore::at(path),
+            store,
             autotune,
         }
     }

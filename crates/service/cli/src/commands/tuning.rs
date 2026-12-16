@@ -49,7 +49,8 @@ pub fn tuning(options: &TuningOptions, selection: &backend::Selection) -> Result
 #[cfg(cuda_backend)]
 fn inspect(options: &TuningOptions, selection: &backend::Selection) -> Result<TuningInspection> {
     use infer_backend_cuda::device::CudaDevice;
-    use infer_backend_cuda::tuning::{TilingTable, search, shipped_table, table_path};
+    use infer_backend_cuda::tuning::{TilingTable, search, shipped_table, table_path_from};
+    use std::env::var_os;
 
     let (device, kernel_matrix, device_note) = match CudaDevice::new(selection.device) {
         Ok(cuda) => {
@@ -79,7 +80,7 @@ fn inspect(options: &TuningOptions, selection: &backend::Selection) -> Result<Tu
     let table = if options.shipped {
         summarize_table("shipped", None, true, shipped_table()?, search::report)
     } else {
-        let path = options.table.clone().or_else(table_path);
+        let path = options.table.clone().or_else(|| table_path_from(var_os));
         match path {
             Some(path) if path.exists() => {
                 let loaded = TilingTable::load(&path)?;

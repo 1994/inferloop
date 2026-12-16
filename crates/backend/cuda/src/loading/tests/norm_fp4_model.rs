@@ -50,7 +50,7 @@ fn checkpoint_bits(profile: AttentionProfile, width: usize, narrow: usize) -> Re
             chunked_recurrent: true,
             attention_profile: profile,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     loaded.weights.narrow_prefill_width = narrow;

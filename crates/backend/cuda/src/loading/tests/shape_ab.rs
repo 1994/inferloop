@@ -25,7 +25,7 @@ fn prefill_projection_shape_ab() -> StdResult<(), Box<dyn StdError>> {
         ModelId::new(1)?,
         LoadOptions {
             autotune: false,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     for shape in [[1024, 5120, 17408], [1024, 17408, 5120]] {

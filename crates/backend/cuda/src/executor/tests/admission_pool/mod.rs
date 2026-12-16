@@ -30,7 +30,7 @@ fn fixture() -> Result<CudaExecutor> {
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let budget = loaded
@@ -442,7 +442,7 @@ fn cold_dflash2_keeps_its_draft_timeline() -> Result<()> {
             prefill_width: 256,
             autotune: false,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let budget = loaded
@@ -510,7 +510,7 @@ fn a_pooled_draft_reports_bounds_its_selected_width_satisfies() -> Result<()> {
         LoadOptions {
             autotune: false,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let budget = loaded

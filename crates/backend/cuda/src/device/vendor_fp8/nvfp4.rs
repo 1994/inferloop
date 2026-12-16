@@ -12,9 +12,9 @@ use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
 use crate::resident::buffers::RowMajor;
+use crate::tuning::nvfp4_lt as cache;
 use crate::tuning::projection_budget::ProjectionKind;
 use crate::tuning::resident_gemm::{self, GemmConfig, ResidentTuningSession};
-use crate::tuning::{nvfp4_lt as cache, table_path};
 use infer_core::ErrorCode;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
@@ -322,8 +322,8 @@ impl Support {
             tracing::warn!(target:"infer::tuning",%reason,"vendor FP4 workload unavailable");
             return Qualification::Native;
         }
-        let path = table_path();
-        match cache::cached(path.as_deref(), &key) {
+        let path = self.session.store().path();
+        match cache::cached(path, &key) {
             Ok(true) => {
                 tracing::debug!(target:"infer::tuning",?shape,source="table-cache","vendor FP4 qualification selected");
                 Qualification::Cached
@@ -396,8 +396,8 @@ impl Support {
                     return Ok(false);
                 }
                 if let Some(key) = disk {
-                    let path = table_path();
-                    let saved = cache::save(path.as_deref(), &cache::Entry { key, trials });
+                    let path = self.session.store().path();
+                    let saved = cache::save(path, &cache::Entry { key, trials });
                     tracing::debug!(target:"infer::tuning",?shape,saved,"vendor FP4 qualification recorded");
                 }
             }

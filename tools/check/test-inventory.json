@@ -9,7 +9,7 @@
     "backend/cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 643,
+      "src_near": 646,
       "tests": 0
     },
     "backend/cuda-cutile": {
@@ -288,11 +288,11 @@
     }
   ],
   "totals": {
-    "all": 1990,
+    "all": 1993,
     "benches": 0,
-    "src": 1459,
+    "src": 1462,
     "src_inline": 0,
-    "src_near": 1459,
+    "src_near": 1462,
     "tests": 531
   }
 }

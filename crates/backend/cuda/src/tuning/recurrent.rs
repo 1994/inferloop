@@ -205,8 +205,11 @@ fn resolve(
         baseline: shape[2],
         session,
     };
-    let outcome =
-        TuningEngine::machine_local(&hw, autotune).resolve(&mut family, key, Some(memo()))?;
+    let outcome = TuningEngine::new(&hw, session.store().clone(), autotune).resolve(
+        &mut family,
+        key,
+        Some(memo()),
+    )?;
     Ok(outcome.choice)
 }
 /// Measure `block` in `order`, failing when its deviation from the F64 reference on either

@@ -7,10 +7,10 @@ use crate::tuning::attention::{
     Choice, Key, Shape,
     reference::{self},
 };
+use crate::tuning::machine_table_path;
 use crate::tuning::qualify::Case;
 use crate::tuning::qualify::Times;
 use crate::tuning::search;
-use crate::tuning::table_path;
 use crate::{device::CudaDevice, tuning::resident_gemm::ResidentTuningSession};
 use infer_core::{Error, Result};
 fn shape() -> Shape {
@@ -108,7 +108,7 @@ fn legacy_cache_and_rejected_shared_candidate_remain_exact() -> Result<()> {
 fn hardware_shared_search_and_cache_reuse() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    let session = ResidentTuningSession::default();
+    let session = ResidentTuningSession::with_machine_table();
     let selected = select(&device, shape(), true, &session, Choice::RustSimt);
     let entry = memo()
         .lock()
@@ -165,7 +165,12 @@ fn hardware_wide_shared_search_and_cache_reuse() -> Result<()> {
             .ok_or_else(|| Error::invalid("wide shared KV offline proof budget expired"))?;
         assert!(valid(&entry));
         assert_eq!(entry.selected, Choice::SharedKv);
-        assert!(search::put(table_path().as_deref(), FAMILY, &key, &entry));
+        assert!(search::put(
+            machine_table_path().as_deref(),
+            FAMILY,
+            &key,
+            &entry
+        ));
         assert_eq!(
             select(&device, shape, false, &session, baseline),
             entry.selected

@@ -2,7 +2,7 @@
 //! Original GEMV is a diagnostic control; the experimental private lowering must match pool.
 use super::super::{LoadOptions, LoadedModel};
 use super::support::{agreement, differences, seed_prefix, state_census_slot};
-use crate::tuning::table_path;
+use crate::tuning::machine_table_path;
 use crate::{
     device::CudaDevice,
     resident::{
@@ -72,7 +72,7 @@ fn checkpoint_private_pool_first_step_arithmetic_census() -> Result<()> {
         serde_json::from_slice(&read(tokens_path).map_err(|e| Error::invalid(e.to_string()))?)
             .map_err(|e| Error::invalid(e.to_string()))?;
     assert_eq!(tokens.len(), 511);
-    let cache_path = table_path().ok_or_else(|| Error::invalid("frozen table required"))?;
+    let cache_path = machine_table_path().ok_or_else(|| Error::invalid("frozen table required"))?;
     let cache = read(&cache_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
@@ -85,7 +85,7 @@ fn checkpoint_private_pool_first_step_arithmetic_census() -> Result<()> {
             autotune: false,
             chunked_recurrent: true,
             mtp_depth: 0,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     loaded.weights.narrow_prefill_width = 0;
@@ -173,7 +173,7 @@ fn pool_checkpoint() -> Result<PoolCheckpoint> {
         serde_json::from_slice(&read(tokens_path).map_err(|e| Error::invalid(e.to_string()))?)
             .map_err(|e| Error::invalid(e.to_string()))?;
     assert_eq!(tokens.len(), 511);
-    let cache_path = table_path().ok_or_else(|| Error::invalid("frozen table required"))?;
+    let cache_path = machine_table_path().ok_or_else(|| Error::invalid("frozen table required"))?;
     let cache = read(&cache_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
@@ -186,7 +186,7 @@ fn pool_checkpoint() -> Result<PoolCheckpoint> {
             autotune: false,
             chunked_recurrent: true,
             mtp_depth: 0,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     loaded.weights.narrow_prefill_width = 0;

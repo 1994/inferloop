@@ -12,7 +12,6 @@ use crate::resident::attention_oxide::vector_identity;
 use crate::tuning::MIN_CONFIRM_SPEEDUP;
 use crate::tuning::resolve_table;
 use crate::tuning::search;
-use crate::tuning::table_path;
 use crate::{
     device::CudaDevice,
     resident::attention_mma::{
@@ -197,7 +196,7 @@ pub(crate) fn prepare(
             &weights.resident_tuning,
             baseline,
         );
-        let baseline = vector_combined::select(device, shape, baseline);
+        let baseline = vector_combined::select(device, shape, &weights.resident_tuning, baseline);
         // Exact target tuning must finish before proposal search starts the shared
         // wall-clock allowance. Only the shared eligibility decision may narrow precision.
         if f16_eligible {
@@ -328,9 +327,9 @@ fn resolve(
     {
         return Ok(entry.selected);
     }
-    let path = table_path();
+    let path = session.store().path();
     let table = if key.driver_build.is_some() {
-        resolve_table(path.as_deref())?
+        resolve_table(path)?
     } else {
         None
     };
@@ -364,7 +363,7 @@ fn resolve(
     let Some(entry) = tune(device, key.clone(), session, baseline)? else {
         return Ok(untuned());
     };
-    let cached = key.driver_build.is_some() && search::put(path.as_deref(), FAMILY, &key, &entry);
+    let cached = key.driver_build.is_some() && search::put(path, FAMILY, &key, &entry);
     let choice = entry.selected;
     tracing::debug!(target:"infer::tuning",?shape,?choice,cached,profile=catalog::PROFILE,"MMA attention hardware choice");
     memo()

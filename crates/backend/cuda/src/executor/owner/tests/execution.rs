@@ -60,7 +60,7 @@ pub(super) fn unreserved_fixture(
             mtp_depth: depth,
             autotune: false,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     assert_eq!(

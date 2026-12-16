@@ -130,13 +130,13 @@ fn former_greedy_records_keep_their_choice() {
 fn greedy_real_vocabulary_search_records_verified_cold_and_warm_confirmation() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    let session = ResidentTuningSession::default();
+    let session = ResidentTuningSession::with_machine_table();
     for rows in [1, 4, 12] {
         let key = key(&device, rows, 248_320)?;
         let entry = tune(&device, key, &session)?
             .ok_or_else(|| Error::invalid("greedy search did not complete"))?;
         assert!(entry.valid());
-        let path = super::super::table_path()
+        let path = super::super::machine_table_path()
             .ok_or_else(|| Error::invalid("greedy test requires tuning table path"))?;
         assert!(search::store(Some(&path), FAMILY, &entry));
         println!("{}", serde_json::to_string(&entry).map_err(device_error)?);

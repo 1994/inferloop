@@ -107,8 +107,13 @@ fn hardware_search_passes_independent_reference_and_reverse_confirmation() -> Re
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let shape = [16, 48, 128, 64];
-    let selected = select(&device, shape, true, &ResidentTuningSession::default())
-        .ok_or_else(|| Error::invalid("hardware selection unexpectedly rejected"))?;
+    let selected = select(
+        &device,
+        shape,
+        true,
+        &ResidentTuningSession::with_machine_table(),
+    )
+    .ok_or_else(|| Error::invalid("hardware selection unexpectedly rejected"))?;
     let entry = memo()
         .find_value(|x| x.key.shape == shape)?
         .ok_or_else(|| Error::invalid("hardware search did not complete evidence"))?;
@@ -117,7 +122,12 @@ fn hardware_search_passes_independent_reference_and_reverse_confirmation() -> Re
     let started = Instant::now();
     for _ in 0..48 {
         assert_eq!(
-            select(&device, shape, false, &ResidentTuningSession::default()),
+            select(
+                &device,
+                shape,
+                false,
+                &ResidentTuningSession::with_machine_table()
+            ),
             Some(selected)
         );
     }

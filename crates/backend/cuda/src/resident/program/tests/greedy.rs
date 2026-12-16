@@ -34,7 +34,7 @@ fn fixture_weights(device: &CudaDevice, width: usize) -> Result<ProgramWeights> 
         mrope: false,
         prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
-        resident_tuning: Arc::new(ResidentTuningSession::default()),
+        resident_tuning: Arc::new(ResidentTuningSession::with_machine_table()),
         chunked_recurrent: false,
         batch_width: 0,
         prefill_width: 1,

@@ -97,7 +97,7 @@ fn lazy_pool_retries_after_a_live_private_reservation_is_released() -> Result<()
             prefill_width: 256,
             mtp_depth: 2,
             autotune: false,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     assert!(loaded.model().max_sequence >= 32768);
@@ -330,7 +330,7 @@ fn media_position_fixture(
             mtp_depth,
             autotune: false,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let budget = loaded.device().allocatable_memory_bytes()?;
@@ -565,7 +565,7 @@ fn load_omni_audio_engine(
                 videos: 0,
                 audios: usize::MAX,
             },
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let imported = loaded.imported().clone();

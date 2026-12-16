@@ -231,7 +231,7 @@ fn actual_down_cublas_fp4_screen() -> TestResult {
         LoadOptions {
             autotune: false,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let layers = layers(&device, &loaded)?;

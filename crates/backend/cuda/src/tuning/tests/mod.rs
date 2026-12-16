@@ -6,9 +6,10 @@ use crate::strategy::LinearTiling;
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
 use std::env::temp_dir;
+use std::ffi::OsString;
 use std::fs::{create_dir, read_dir, read_to_string, remove_dir_all, write};
 use std::io::Error as IoError;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::id;
 use std::sync::{
     Mutex,
@@ -272,6 +273,58 @@ fn shipped_baseline_answers_only_the_device_it_was_measured_on() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+fn table_for(vars: &[(&'static str, &str)]) -> Option<PathBuf> {
+    table_path_from(|name| {
+        vars.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| OsString::from(value))
+    })
+}
+
+#[test]
+fn table_path_prefers_explicit_then_cache_root_then_home() {
+    let all = [
+        ("INFER_CUDA_TUNING_TABLE", "/explicit/table.json"),
+        ("XDG_CACHE_HOME", "/xdg"),
+        ("HOME", "/home/user"),
+    ];
+    assert_eq!(
+        table_for(&all).as_deref(),
+        Some(Path::new("/explicit/table.json"))
+    );
+    assert_eq!(
+        table_for(&all[1..]).as_deref(),
+        Some(Path::new("/xdg/infer-cuda/tuning.json"))
+    );
+    assert_eq!(
+        table_for(&all[2..]).as_deref(),
+        Some(Path::new("/home/user/.cache/infer-cuda/tuning.json"))
+    );
+}
+
+#[test]
+fn table_path_treats_empty_values_as_unset() {
+    let empty_explicit = [("INFER_CUDA_TUNING_TABLE", ""), ("XDG_CACHE_HOME", "/xdg")];
+    assert_eq!(
+        table_for(&empty_explicit).as_deref(),
+        Some(Path::new("/xdg/infer-cuda/tuning.json"))
+    );
+    let empty_roots = [("XDG_CACHE_HOME", ""), ("HOME", "/home/user")];
+    assert_eq!(
+        table_for(&empty_roots).as_deref(),
+        Some(Path::new("/home/user/.cache/infer-cuda/tuning.json"))
+    );
+    assert_eq!(table_for(&[("HOME", "")]), None);
+    assert_eq!(table_for(&[]), None);
+}
+
+#[test]
+fn no_table_disables_the_machine_store() -> Result<()> {
+    assert!(resolve_table(None)?.is_none());
+    assert!(TuningStore::at(None).path().is_none());
     Ok(())
 }
 

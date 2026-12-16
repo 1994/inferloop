@@ -124,7 +124,7 @@ fn unqualified_geometry_stays_on_the_general_kernel() {
 fn hardware_exact_search_and_cache_reuse() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    let session = ResidentTuningSession::default();
+    let session = ResidentTuningSession::with_machine_table();
     for lanes in [64, 256] {
         let shape = Shape { lanes, ..shape() };
         let selected = select(&device, shape, true, &session);

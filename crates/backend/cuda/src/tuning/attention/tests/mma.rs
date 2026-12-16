@@ -128,7 +128,7 @@ fn hardware_mma_aot_graph_and_tuning() -> Result<()> {
         lanes: 256,
         window: 0,
     };
-    let session = ResidentTuningSession::default();
+    let session = ResidentTuningSession::with_machine_table();
     let selected = select(&device, shape, true, &session, Choice::Simt);
     let entry = memo()
         .lock()

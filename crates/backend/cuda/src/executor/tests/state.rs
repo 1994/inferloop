@@ -57,7 +57,7 @@ fn repeated_media_reservations_do_not_accumulate_transient_bytes() -> infer_core
             mtp_depth: 0,
             autotune: false,
             media: MediaLimits::default(),
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let encoder = loaded
@@ -138,7 +138,7 @@ fn quotes_do_not_recapture_a_retired_pool_and_reservation_restores_it() -> infer
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let budget = loaded

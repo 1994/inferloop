@@ -4,7 +4,7 @@ use crate::support::memory::utilization_bytes;
 use infer_backend_cuda::Arch;
 use infer_backend_cuda::device::{CudaDevice, DeviceProfile};
 use infer_backend_cuda::diagnostics::DiagnosticsConfig;
-use infer_backend_cuda::tuning::TuningReport;
+use infer_backend_cuda::tuning::{TuningReport, table_path_from};
 use infer_backend_cuda::{
     executor::CudaBackend,
     loading::{LoadOptions, LoadedModel},
@@ -241,6 +241,7 @@ fn build_load_options(
         media: selection.media_limits,
         kv_cache: selection.kv_cache_dtype,
         diagnostics: DiagnosticsConfig::from_lookup(var_os),
+        tuning_table: table_path_from(var_os),
         ..LoadOptions::default()
     }
 }

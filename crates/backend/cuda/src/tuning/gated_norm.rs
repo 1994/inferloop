@@ -8,7 +8,6 @@ use self::{
 use super::measure::require_release_jit;
 use super::resident_gemm::ResidentTuningSession;
 use super::search;
-use super::store::TuningStore;
 use crate::constants::PREFILL_LANES;
 use crate::kernel_source::jit::JitOptions;
 use crate::{device::CudaDevice, resident::ProgramWeights};
@@ -129,7 +128,7 @@ fn resolve(
         return Ok(());
     }
     let key = Buffers::key(device, shape)?;
-    let store = TuningStore::machine_local();
+    let store = session.store();
     let persistable = key.driver_build.is_some();
     let cached = store.lookup(FAMILY, &key, persistable, Entry::valid)?;
     let from_table = cached.is_some();

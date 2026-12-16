@@ -5,7 +5,7 @@ use crate::support::is_interactive_tty;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::tuning::{
     preparation::{Prepared, allocatable_bytes, prepared_width, record_prepared as record_width},
-    table_path,
+    table_path_from,
 };
 use infer_core::{Error, ErrorCode, Result};
 use std::env::var_os;
@@ -54,14 +54,16 @@ pub(super) fn prepare(mut selection: Selection) -> Result<(Selection, Option<Lau
     if !selection.autotune
         || selection.kind == BackendChoice::Metal
         || !backend::cuda_device_available(selection.device)
-        || !table_path().is_some_and(|path| writable_cache(&path))
     {
         return Ok((selection, None));
     }
+    let Some(table) = table_path_from(var_os).filter(|path| writable_cache(path)) else {
+        return Ok((selection, None));
+    };
     // A completed preparation for this exact binary, command line and device needs no second
     // capture. It also bounds the pool to the width it measured: the worker sees less free memory
     // than the server, and a wider server pool would replay shapes nothing measured.
-    if let Some(width) = prepared_width(&invocation(), selection.device) {
+    if let Some(width) = prepared_width(&table, &invocation(), selection.device) {
         selection.autotune = false;
         selection.tuned_pool_width = pool_bound(width);
         tracing::info!(target: "infer::tuning", width, "reusing completed CUDA tuning preparation");
@@ -71,7 +73,7 @@ pub(super) fn prepare(mut selection: Selection) -> Result<(Selection, Option<Lau
     // The serving process still validates cached choices against its own live weights.
     selection.autotune = false;
     selection.tuned_pool_width =
-        prepared_width(&invocation(), selection.device).and_then(pool_bound);
+        prepared_width(&table, &invocation(), selection.device).and_then(pool_bound);
     tracing::info!(target: "infer::tuning", "CUDA preparation exited; serving reuses validated tuning cache");
     Ok((selection, None))
 }
@@ -186,7 +188,9 @@ pub(super) fn record_prepared(device: usize, launch: Launch, width: Option<usize
             width,
             free_bytes: launch.free_bytes,
         };
-        record_width(&invocation(), device, prepared);
+        if let Some(table) = table_path_from(var_os) {
+            record_width(&table, &invocation(), device, prepared);
+        }
     }
 }
 

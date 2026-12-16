@@ -54,7 +54,7 @@ fn explicit_wide_prompt_retains_narrow_tail_and_matching_mtp_draft() -> Result<(
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     assert!(!loaded.automatic_prefill);

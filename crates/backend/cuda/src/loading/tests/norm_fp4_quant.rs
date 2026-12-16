@@ -266,7 +266,7 @@ fn actual_norm_fp4_quant_screen() -> TestResult {
         LoadOptions {
             autotune: false,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let layers = layers(&loaded)?;

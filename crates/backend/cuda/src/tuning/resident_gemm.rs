@@ -11,6 +11,9 @@ use super::projection_budget::{
     GEMM_RANK, ProjectionKind, ProjectionShape, SearchBudget, SearchScope,
 };
 use super::search::{self, Protocol, Record};
+use super::store::TuningStore;
+#[cfg(test)]
+use super::store::machine_table_path;
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::constants::NVFP4_QUANT_CODES_TILE;
 use crate::constants::NVFP4_QUANT_SCALES_TILE;
@@ -113,6 +116,8 @@ pub struct ResidentTuningSession {
     recurrent_started: OnceLock<Instant>,
     attention_started: OnceLock<Instant>,
     budget: Duration,
+    /// The machine-local table every tuner of this model reads and writes.
+    store: TuningStore,
 }
 
 impl Default for ResidentTuningSession {
@@ -125,17 +130,38 @@ impl Default for ResidentTuningSession {
             recurrent_started: OnceLock::new(),
             attention_started: OnceLock::new(),
             budget: AUXILIARY_SEARCH_BUDGET,
+            store: TuningStore::at(None),
         }
     }
 }
 
 impl ResidentTuningSession {
+    /// A session whose tuners read and write `store`, the table the load was configured with.
+    #[must_use]
+    pub fn with_store(store: TuningStore) -> Self {
+        Self {
+            store,
+            ..Self::default()
+        }
+    }
+
+    /// The tuning table owner every family of this model resolves through.
+    #[must_use]
+    pub const fn store(&self) -> &TuningStore {
+        &self.store
+    }
+
+    /// A session on the table the test process's environment names, as a CLI load would use.
+    #[cfg(test)]
+    pub(crate) fn with_machine_table() -> Self {
+        Self::with_store(TuningStore::at(machine_table_path()))
+    }
     #[cfg(test)]
     pub(crate) fn for_hardware_validation() -> Self {
         Self {
             budget: HARDWARE_VALIDATION_BUDGET,
             projection_budget: Mutex::new(SearchBudget::with_limit(HARDWARE_VALIDATION_BUDGET)),
-            ..Self::default()
+            ..Self::with_machine_table()
         }
     }
     #[cfg(test)]
@@ -143,7 +169,7 @@ impl ResidentTuningSession {
         Self {
             budget: Duration::ZERO,
             projection_budget: Mutex::new(SearchBudget::with_limit(Duration::ZERO)),
-            ..Self::default()
+            ..Self::with_machine_table()
         }
     }
 
@@ -848,7 +874,7 @@ fn resolve(
         shape,
         session,
     };
-    let outcome = TuningEngine::machine_local(&hw, autotune).resolve(
+    let outcome = TuningEngine::new(&hw, session.store().clone(), autotune).resolve(
         &mut family,
         key.clone(),
         Some(memo()),

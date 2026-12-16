@@ -56,6 +56,8 @@ mod staging;
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::dflash2::{DraftWeights, budget::fixed_bytes as dflash_fixed_bytes};
 use crate::resident::encoder::EncoderWeights;
+#[cfg(test)]
+use crate::tuning::machine_table_path;
 use crate::{
     device::CudaDevice,
     resident::{DeviceProgram, ProgramWeights},
@@ -70,7 +72,7 @@ use infer_models::{ModelRegistry, QuantizedPackage};
 use infer_spi::ImagePreprocessing;
 use infer_spi::media::{MediaLimits, PromptImage};
 use ple::{PleBudget, PleUploader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 /// Interleaved channels in a decoded RGB image.
 const IMAGE_CHANNELS: usize = 3;
@@ -108,7 +110,22 @@ pub struct LoadOptions {
     pub device_timing: infer_ir::DeviceTimingConfig,
     /// Where developer diagnostics are written; nothing is written by default.
     pub diagnostics: DiagnosticsConfig,
+    /// The machine-local tuning table: cached choices are read from it and new measurements
+    /// written to it. `None` disables the table; the shipped table still applies.
+    pub tuning_table: Option<PathBuf>,
 }
+impl LoadOptions {
+    /// Defaults plus the tuning table the test process's environment names, as the CLI loads.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_machine_table() -> Self {
+        Self {
+            tuning_table: machine_table_path(),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for LoadOptions {
     fn default() -> Self {
         Self {
@@ -124,6 +141,7 @@ impl Default for LoadOptions {
             memory_budget: None,
             device_timing: infer_ir::DeviceTimingConfig::default(),
             diagnostics: DiagnosticsConfig::default(),
+            tuning_table: None,
         }
     }
 }
@@ -683,7 +701,12 @@ impl LoadedModel {
             "encoder_tuning",
             "resolving hardware-optimal encoder kernel choices",
         );
-        let tuning = encoder_tuning::prepare(&device, &mut encoder, options.autotune);
+        let tuning = encoder_tuning::prepare(
+            &device,
+            &mut encoder,
+            options.autotune,
+            options.tuning_table.as_deref(),
+        );
         tuning_phase.finish();
         let encoder = Arc::new(encoder);
         let weights = bindings::empty_weights(&device, options);

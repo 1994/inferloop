@@ -4,6 +4,7 @@
 use infer_backend_cuda::device::CudaDevice;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::loading::{LoadOptions, LoadedModel};
+use infer_backend_cuda::tuning::table_path_from;
 #[cfg(cuda_backend)]
 use infer_core::{Error, ModelId};
 #[cfg(cuda_backend)]
@@ -12,6 +13,7 @@ use infer_model_providers::default_registry;
 use infer_spi::media::PromptImage;
 #[cfg(cuda_backend)]
 use std::env::args;
+use std::env::var_os;
 #[cfg(cuda_backend)]
 use std::error::Error as StdError;
 
@@ -27,6 +29,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         ModelId::ONE,
         LoadOptions {
             autotune: false,
+            tuning_table: table_path_from(var_os),
             ..LoadOptions::default()
         },
     )?;

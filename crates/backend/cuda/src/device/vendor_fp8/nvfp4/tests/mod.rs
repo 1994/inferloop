@@ -147,7 +147,7 @@ fn vendor_fp4_rejects_overlap_and_unprepared_operands() -> TestResult {
     let fresh = api::zeros::<f8e4m3fn>(&[m / 2, k / 16 * 128]).sync_on(device.stream())?;
     let mut support = super::Support::new(
         &vendor_fp8::Support::new_with(&device, true),
-        &Arc::new(ResidentTuningSession::default()),
+        &Arc::new(ResidentTuningSession::with_machine_table()),
         false,
     );
     {

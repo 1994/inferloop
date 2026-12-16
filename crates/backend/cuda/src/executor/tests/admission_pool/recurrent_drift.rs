@@ -74,7 +74,7 @@ fn fixture(recurrent_profile: RecurrentProfile) -> Result<CudaExecutor> {
             autotune: false,
             recurrent_profile,
             media: MediaLimits::NONE,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let budget = loaded

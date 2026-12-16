@@ -8,6 +8,7 @@ use infer_backend_cuda::resident::{
 use infer_backend_cuda::strategy::default_tiling;
 use infer_backend_cuda::tuning::projection_key;
 use infer_backend_cuda::tuning::resident_gemm::ResidentTuningSession;
+use infer_backend_cuda::tuning::{TuningStore, table_path_from};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::runtime::Allocation;
 use infer_cuda_kernels::runtime::bf16;
@@ -15,6 +16,7 @@ use infer_ir::{DeviceTimingMode, TensorOp};
 use infer_models::TensorDtype;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::env::var_os;
 use std::sync::Arc;
 
 pub type Embeddings = BTreeMap<infer_core::TensorId, Allocation<bf16>>;
@@ -34,7 +36,9 @@ pub fn prepare(
         mrope: false,
         prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
-        resident_tuning: Arc::new(ResidentTuningSession::default()),
+        resident_tuning: Arc::new(ResidentTuningSession::with_store(TuningStore::at(
+            table_path_from(var_os),
+        ))),
         chunked_recurrent: false,
         batch_width: model.verify_width,
         prefill_width: model.prefill_width,

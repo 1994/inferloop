@@ -3,7 +3,7 @@
 use super::super::prefix_state::{DraftSnapshot, ProgramSnapshot};
 use crate::resident::narrow_kv::{KvLayout, KvState};
 use crate::resident::shaped::StateTensor;
-use crate::tuning::table_path as tuning_table_path;
+use crate::tuning::machine_table_path as tuning_table_path;
 use crate::{
     device::{CudaDevice, device_error},
     loading::{LoadOptions, LoadedModel},
@@ -814,7 +814,7 @@ fn default_fc128_preserves_real_mtp2_model_bits() -> Result<()> {
             mtp_depth: 2,
             autotune: false,
             chunked_recurrent: false,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     assert_eq!(loaded.mtp_depth(), 2);

@@ -3,7 +3,7 @@
 //! Every encoder operator family (bidirectional `FlashAttention`, fused `RMSNorm` and
 //! post-norm-residual kernels, text and vision QKV + `RoPE`, and 1D elementwise/pooling kernels)
 //! shares one paired cold/warm L2 CUDA Graph measurement protocol and persists verified winners
-//! in `~/.cache/infer-cuda/tuning.json` keyed by device profile, driver build, and PTX digest.
+//! in the load's machine-local tuning table, keyed by device profile, driver build, and PTX digest.
 mod capture;
 mod evidence;
 
@@ -16,6 +16,7 @@ use super::TuningReport;
 use super::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
 use super::hardware::HardwareContext;
 use super::search::{self, Record};
+use super::store::TuningStore;
 use crate::device::CudaDevice;
 use crate::resident::encoder::EncoderWeights;
 use infer_core::{Error, Result};
@@ -24,6 +25,7 @@ use infer_cuda_kernels::contract::{
     EncoderVisionRopeWarps,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 /// Resolved hardware-optimal kernel choices applied directly to `EncoderWeights` at load time.
 #[derive(Clone, Debug, Default)]
@@ -111,13 +113,14 @@ impl EncoderKernelPlan {
 
 /// Resolve and apply hardware-optimal kernel choices for every operator family in `encoder`.
 ///
-/// Cached entries in `~/.cache/infer-cuda/tuning.json` are reused in sub-millisecond time when
+/// Cached entries in `table` (the load's machine-local tuning table) are reused in sub-millisecond time when
 /// the GPU profile, driver build, and PTX digest match. Missing shapes are measured and confirmed
 /// when `autotune` is enabled in a release build; otherwise their conservative baseline is kept.
 pub(crate) fn prepare(
     device: &CudaDevice,
     encoder: &mut EncoderWeights,
     autotune: bool,
+    table: Option<&Path>,
 ) -> TuningReport {
     let shapes: BTreeSet<Shape> = encoder.tuning_shapes();
     let mut plan = EncoderKernelPlan::default();
@@ -129,7 +132,7 @@ pub(crate) fn prepare(
         if !shape.valid() {
             continue;
         }
-        match resolve_shape(device, shape, autotune) {
+        match resolve_shape(device, shape, autotune, table) {
             Ok(Resolved {
                 choice,
                 from_table,
@@ -224,12 +227,17 @@ impl TunableFamily for EncoderFamily<'_> {
     }
 }
 
-fn resolve_shape(device: &CudaDevice, shape: Shape, autotune: bool) -> Result<Resolved> {
+fn resolve_shape(
+    device: &CudaDevice,
+    shape: Shape,
+    autotune: bool,
+    table: Option<&Path>,
+) -> Result<Resolved> {
     let hw = HardwareContext::for_device(device)?;
     let key = build_key(device, shape)?;
     let mut family = EncoderFamily { device, shape };
-    let outcome =
-        TuningEngine::machine_local(&hw, autotune).resolve(&mut family, key, Some(memo()))?;
+    let outcome = TuningEngine::new(&hw, TuningStore::at(table.map(Path::to_path_buf)), autotune)
+        .resolve(&mut family, key, Some(memo()))?;
     Ok(Resolved {
         choice: outcome.choice,
         from_table: matches!(

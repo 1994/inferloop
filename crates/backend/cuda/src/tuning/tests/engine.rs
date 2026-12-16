@@ -2,7 +2,7 @@ use super::super::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEn
 use super::super::hardware::HardwareContext;
 use super::super::measure::{MIN_REPS, MeasurementOrder, paired_times};
 use super::super::search::{Evidence, Record, Trial};
-use super::super::store::{SCHEMA_VERSION, TilingTable};
+use super::super::store::{SCHEMA_VERSION, TilingTable, TuningStore};
 use crate::device::{DeviceProfile, device_error};
 use infer_core::Result;
 use infer_cuda_kernels::contract::target::{Arch, CUDA_12_8};
@@ -150,7 +150,7 @@ fn engine_respects_autotune_flag_budget_and_versioned_persistence() -> Result<()
 
     // Autotune disabled -> returns hardware default without measuring or writing.
     let mut family = MockFamily::default();
-    let disabled = TuningEngine::with_store_path(&hw, Some(path.clone()), false);
+    let disabled = TuningEngine::new(&hw, TuningStore::at(Some(path.clone())), false);
     let outcome = disabled.resolve(&mut family, key.clone(), Some(&memo))?;
     assert_eq!(outcome.choice, 7);
     assert_eq!(outcome.source, ResolutionSource::HardwareDefault);
@@ -160,7 +160,7 @@ fn engine_respects_autotune_flag_budget_and_versioned_persistence() -> Result<()
 
     // Budget exhausted -> returns hardware default without measuring.
     family.permits = false;
-    let enabled = TuningEngine::with_store_path(&hw, Some(path.clone()), true);
+    let enabled = TuningEngine::new(&hw, TuningStore::at(Some(path.clone())), true);
     let outcome = enabled.resolve(&mut family, key.clone(), Some(&memo))?;
     assert_eq!(outcome.choice, 7);
     assert_eq!(outcome.source, ResolutionSource::HardwareDefault);
@@ -194,7 +194,7 @@ fn engine_hits_table_cache_and_keeps_ephemeral_keys_in_memo() -> Result<()> {
         persistable: true,
     };
     let mut family = MockFamily::default();
-    let enabled = TuningEngine::with_store_path(&hw, Some(path.clone()), true);
+    let enabled = TuningEngine::new(&hw, TuningStore::at(Some(path.clone())), true);
     assert_eq!(
         enabled
             .resolve_uncached(&mut family, persisted_key.clone())?
@@ -204,7 +204,7 @@ fn engine_hits_table_cache_and_keeps_ephemeral_keys_in_memo() -> Result<()> {
 
     // Fresh memo hits persisted table cache even when autotune=false.
     let fresh_memo: FamilyMemo<MockKey, u8> = FamilyMemo::new("mock fresh memo");
-    let disabled = TuningEngine::with_store_path(&hw, Some(path), false);
+    let disabled = TuningEngine::new(&hw, TuningStore::at(Some(path)), false);
     let outcome = disabled.resolve(&mut family, persisted_key, Some(&fresh_memo))?;
     assert_eq!(outcome.choice, 42);
     assert_eq!(outcome.source, ResolutionSource::TableCache);
@@ -264,7 +264,7 @@ fn engine_rejects_or_remeasures_invalid_cached_records_per_policy() -> Result<()
     )
     .map_err(device_error)?;
 
-    let engine = TuningEngine::with_store_path(&hw, Some(path), true);
+    let engine = TuningEngine::new(&hw, TuningStore::at(Some(path)), true);
 
     // Strict family fails explicitly on corrupt record.
     let mut strict = MockFamily {

@@ -2,7 +2,7 @@
 use super::super::{LoadOptions, LoadedModel};
 use super::support::states;
 use crate::resident::nvfp4_gemm::QuantPairPlan;
-use crate::tuning::table_path;
+use crate::tuning::machine_table_path;
 use crate::{
     device::CudaDevice,
     resident::{BatchOutput, DeviceProgram, nvfp4_gemm::with_quant_reuse_disabled},
@@ -161,7 +161,8 @@ fn pooled(
 fn shared_quantization_preserves_checkpoint_model_bits() -> Result<()> {
     let path = var("INFER_TEST_MODEL").map_err(|e| Error::invalid(e.to_string()))?;
     let tokens = prompt()?;
-    let cache_path = table_path().ok_or_else(|| Error::invalid("frozen tuning table required"))?;
+    let cache_path =
+        machine_table_path().ok_or_else(|| Error::invalid("frozen tuning table required"))?;
     let cache = read(&cache_path).map_err(|e| Error::invalid(e.to_string()))?;
     CudaDevice::enable_kernel_cache()?;
     let mut loaded = LoadedModel::open(
@@ -175,7 +176,7 @@ fn shared_quantization_preserves_checkpoint_model_bits() -> Result<()> {
             mtp_depth: 0,
             autotune: false,
             chunked_recurrent: true,
-            ..LoadOptions::default()
+            ..LoadOptions::with_machine_table()
         },
     )?;
     let plan = QuantPairPlan::new(&loaded.graph, &loaded.weights);

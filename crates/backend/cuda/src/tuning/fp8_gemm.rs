@@ -1013,7 +1013,7 @@ fn resolve(
         shape,
         session,
     };
-    let outcome = TuningEngine::machine_local(&hw, autotune).resolve(
+    let outcome = TuningEngine::new(&hw, session.store().clone(), autotune).resolve(
         &mut family,
         key.clone(),
         Some(memo()),

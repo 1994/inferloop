@@ -14,7 +14,6 @@ use crate::tuning::WARMUP_MS;
 use crate::tuning::preparation::driver_build;
 use crate::tuning::resolve_table;
 use crate::tuning::search;
-use crate::tuning::table_path;
 use crate::{
     device::{CudaDevice, device_error},
     resident::attention_mma::catalog::{self, Variant},
@@ -152,9 +151,9 @@ fn resolve(
     {
         return Ok(e.selected);
     }
-    let path = table_path();
+    let path = session.store().path();
     let table = if key.driver_build.is_some() {
-        resolve_table(path.as_deref())?
+        resolve_table(path)?
     } else {
         None
     };
@@ -190,7 +189,7 @@ fn resolve(
     let Some(e) = tune(device, key.clone(), session)? else {
         return Ok(untuned());
     };
-    let cached = key.driver_build.is_some() && search::put(path.as_deref(), FAMILY, &key, &e);
+    let cached = key.driver_build.is_some() && search::put(path, FAMILY, &key, &e);
     let choice = e.selected;
     tracing::debug!(target:"infer::tuning",?shape,?choice,cached,profile=PROFILE,max_relative_l2=e.max_relative_l2,history_f64_rows=e.history_f64_rows,"F32 KV MMA hardware choice");
     memo()

@@ -12,14 +12,15 @@
 use infer_backend_cuda::device::CudaDevice;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::loading::LoadOptions;
+use infer_backend_cuda::tuning::table_path_from;
 #[cfg(cuda_backend)]
 use infer_model_providers::default_registry;
 #[cfg(cuda_backend)]
 use infer_spi::media::PromptImage;
 #[cfg(cuda_backend)]
 use std::env::args as env_args;
-#[cfg(cuda_backend)]
 use std::env::var_os;
+#[cfg(cuda_backend)]
 #[cfg(cuda_backend)]
 use std::error::Error as StdError;
 #[cfg(cuda_backend)]
@@ -185,6 +186,7 @@ fn load_options() -> LoadOptions {
         // Fused prompt chunks: the media prefill must exercise the path the engine uses.
         prefill_width: 0,
         autotune: false,
+        tuning_table: table_path_from(var_os),
         ..LoadOptions::default()
     }
 }

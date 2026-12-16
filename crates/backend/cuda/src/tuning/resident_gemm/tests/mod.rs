@@ -175,7 +175,7 @@ fn autotune_disabled_never_requests_measurement_but_keeps_valid_cached_choices()
     push(&mut table, &unverified)?;
     assert!(decision(Some(&table), &key, true).is_err());
     let expired = ResidentTuningSession::without_search_budget();
-    let fresh = ResidentTuningSession::default();
+    let fresh = ResidentTuningSession::with_machine_table();
     expired.plan_projection(
         ProjectionKind::Fp4,
         [64, 67, 272],
