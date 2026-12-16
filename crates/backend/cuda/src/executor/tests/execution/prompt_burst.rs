@@ -394,7 +394,6 @@ fn multi_sequence_prompts_match_one_at_a_time() -> Result<()> {
     let task = prefill_task(control, &buffer)?;
     run(&mut backend, from_ref(&task))?;
     let decode = ExecutionTask {
-        generated_tokens: 0,
         state: control,
         ..decode
     };

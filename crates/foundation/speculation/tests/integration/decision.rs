@@ -516,29 +516,112 @@ fn greedy_tasks_take_drawn_lanes_as_the_targets_own_tokens() -> Result<()> {
     Ok(())
 }
 
+/// Decide `chain` at position 2 with device `decided` lanes and expect `code`, with the history
+/// and the timeline left as they were.
+fn assert_refused(
+    sampling: Sampling,
+    chain: &[u32],
+    decided: &[LaneDecision],
+    code: ErrorCode,
+) -> Result<()> {
+    let task = stochastic(chain[0], 2, sampling)?;
+    let mut history = vec![1, 2];
+    let mut timeline = Timeline::default();
+    let error = decide(
+        &task,
+        &mut history,
+        Some(&mut timeline),
+        TargetChoices {
+            chain,
+            decided: TargetDecisions::Sampled(decided),
+            logits: |_| -> &[f32] { &[] },
+        },
+    )
+    .err()
+    .map(|error| error.code);
+    assert_eq!(error, Some(code), "{decided:?}");
+    assert_eq!(history, [1, 2], "{decided:?} must not touch the history");
+    assert_eq!(
+        timeline.anchor(9),
+        9,
+        "{decided:?} must not anchor the timeline"
+    );
+    Ok(())
+}
+
 #[test]
-fn device_decisions_are_rejected_when_they_miss_lanes_contradict_them_or_skip_penalties() {
-    let short = [LaneDecision::Accepted];
-    let missing = decide_warm(warm(), &[10, 11, 12], &short, &[]).unwrap_err();
-    assert_eq!(missing.code, ErrorCode::Invariant);
+fn device_decisions_are_rejected_before_any_change_when_they_miss_or_contradict_lanes() -> Result<()>
+{
+    use LaneDecision::{Accepted, Drawn, Replaced};
+    let invariant = ErrorCode::Invariant;
+    assert_refused(warm(), &[10, 11, 12], &[Accepted], invariant)?;
+    // A stochastic candidate lane is verified, never drawn.
+    assert_refused(warm(), &[10, 11], &[Drawn(4), Drawn(6)], invariant)?;
+    // The last lane follows every candidate, so it can only be drawn.
+    assert_refused(warm(), &[10, 11], &[Accepted, Accepted], invariant)?;
+    assert_refused(warm(), &[10, 11], &[Accepted, Replaced(4)], invariant)?;
+    assert_refused(warm(), &[10], &[Replaced(4)], invariant)?;
+    // A lane past an accepted end token is still checked.
+    assert_refused(
+        warm(),
+        &[10, EOS, 12],
+        &[Accepted, Drawn(9), Drawn(6)],
+        invariant,
+    )?;
+    // A greedy lane draws the target's own token.
+    let greedy = Sampling {
+        temperature: 0.0,
+        ..warm()
+    };
+    assert_refused(
+        greedy.clone(),
+        &[10, 11],
+        &[Replaced(11), Drawn(6)],
+        invariant,
+    )?;
+    assert_refused(greedy, &[10, 11], &[Accepted, Drawn(6)], invariant)?;
+    Ok(())
+}
 
-    let drawn = [LaneDecision::Drawn(4), LaneDecision::Drawn(6)];
-    let contradiction = decide_warm(warm(), &[10, 11], &drawn, &[]).unwrap_err();
-    assert_eq!(contradiction.code, ErrorCode::Invariant);
-
+#[test]
+fn penalized_or_unparameterized_tasks_may_only_defer_to_the_host() -> Result<()> {
+    use LaneDecision::{Accepted, Drawn, Fallback};
     let penalized = Sampling {
         presence_penalty: 0.5,
         ..warm()
     };
-    let decided = [LaneDecision::Accepted, LaneDecision::Drawn(6)];
-    let refused = decide_warm(penalized.clone(), &[10, 11], &decided, &[]).unwrap_err();
-    assert_eq!(refused.code, ErrorCode::InvalidInput);
-    let deferred = [LaneDecision::Fallback, LaneDecision::Fallback];
-    let host = decide_warm(penalized, &[10, 11], &deferred, &certain(&[11, 0]));
-    assert!(
-        host.is_ok(),
-        "a penalized task may defer every lane to the host"
-    );
+    assert_refused(
+        penalized.clone(),
+        &[10, 11],
+        &[Accepted, Drawn(6)],
+        ErrorCode::InvalidInput,
+    )?;
+    let deferred = [Fallback, Fallback];
+    let (verdict, read) = decide_warm(penalized, &[10, 11], &deferred, &certain(&[11, 0]))?;
+    assert_eq!(verdict.accepted, [11]);
+    assert_eq!(verdict.next_token, None);
+    assert_eq!(read, [0]);
+
+    let task = ExecutionTask {
+        sampling: None,
+        ..stochastic(10, 2, warm())?
+    };
+    let mut history = vec![1, 2];
+    let refused = decide(
+        &task,
+        &mut history,
+        None,
+        TargetChoices {
+            chain: &[10],
+            decided: TargetDecisions::Sampled(&[Drawn(6)]),
+            logits: |_| -> &[f32] { &[] },
+        },
+    )
+    .err()
+    .map(|error| error.code);
+    assert_eq!(refused, Some(ErrorCode::InvalidInput));
+    assert_eq!(history, [1, 2]);
+    Ok(())
 }
 
 #[test]

@@ -7,11 +7,13 @@ use infer_sampling::OneHotOutcome;
 /// One verify lane's decision, made by device sampling for the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneDecision {
-    /// The lane accepted its candidate.
+    /// The lane accepted its candidate; only a candidate lane of a stochastic task.
     Accepted,
-    /// The lane rejected its candidate and drew this token from the residual distribution.
+    /// The lane rejected its candidate and drew this token from the residual distribution; only a
+    /// candidate lane of a stochastic task.
     Replaced(u32),
-    /// The lane drew this token; the lane after the chain, or any lane of a greedy task.
+    /// The lane drew this token; the chain's last lane, which follows every candidate, or any lane
+    /// of a greedy task.
     Drawn(u32),
     /// The device could not decide; the host decides from the lane's logits.
     Fallback,
@@ -126,11 +128,11 @@ pub fn decide<'a>(
             }
         }
     }
-    history.extend_from_slice(&accepted);
     let next_token = match replacement {
         Some(token) => Some(token),
         None => lane_token(decided, chain, accepted.len())?,
     };
+    history.extend_from_slice(&accepted);
     Ok(Verdict {
         accepted,
         next_token,
@@ -165,20 +167,37 @@ fn validate_decisions(
             if decisions.len() < width {
                 return Err(Error::invariant("verification decision rows"));
             }
-            let device_decides = decisions[..width]
+            let lanes = &decisions[..width];
+            if lanes
                 .iter()
-                .any(|decision| *decision != LaneDecision::Fallback);
-            if device_decides
-                && task
-                    .sampling
-                    .as_ref()
-                    .is_none_or(infer_ir::Sampling::penalizes)
+                .all(|decision| *decision == LaneDecision::Fallback)
             {
-                return Err(Error::invalid(
-                    "device verification requires unpenalized sampling parameters",
-                ));
+                return Ok(());
             }
-            Ok(())
+            let sampling = task
+                .sampling
+                .as_ref()
+                .filter(|sampling| !sampling.penalizes())
+                .ok_or_else(|| {
+                    Error::invalid("device verification requires unpenalized sampling parameters")
+                })?;
+            let stochastic = sampling.temperature > 0.0;
+            let fits = |offset: usize, decision: LaneDecision| match decision {
+                LaneDecision::Fallback => true,
+                LaneDecision::Drawn(_) => offset + 1 == width || !stochastic,
+                LaneDecision::Accepted | LaneDecision::Replaced(_) => {
+                    offset + 1 < width && stochastic
+                }
+            };
+            if lanes
+                .iter()
+                .enumerate()
+                .all(|(offset, decision)| fits(offset, *decision))
+            {
+                Ok(())
+            } else {
+                Err(Error::invariant("a device decision contradicts its lane"))
+            }
         }
     }
 }
@@ -199,7 +218,7 @@ fn lane_token(decided: TargetDecisions<'_>, chain: &[u32], offset: usize) -> Res
                 .ok_or_else(|| Error::invariant("verification decision"))?
             {
                 LaneDecision::Drawn(token) | LaneDecision::Replaced(token) => Ok(Some(*token)),
-                // Only an accepted end token stops the chain before its last lane.
+                // The accepted candidate is the target's token for this lane.
                 LaneDecision::Accepted => chain
                     .get(offset + 1)
                     .copied()
