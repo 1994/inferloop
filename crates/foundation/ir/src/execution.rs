@@ -283,6 +283,10 @@ pub struct ExecutionTask {
     /// Sampling parameters for backends that decide tokens themselves (speculative decode);
     /// `None` leaves sampling to the engine output stage.
     pub sampling: Option<crate::Sampling>,
+    /// Tokens the request had generated when this step was dispatched. The output stage samples
+    /// the token after a step at this index, so a backend that decides that token itself draws
+    /// the same uniform from it.
+    pub generated_tokens: usize,
     /// Prepared media for a prompt-prefill step. Retained by the request until the backend
     /// completes the media prefill; `None` for text and decode steps.
     pub media: Option<Arc<MediaPlan>>,

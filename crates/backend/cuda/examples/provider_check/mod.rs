@@ -134,6 +134,7 @@ fn check_reset_replay(
         backend,
         program,
         &[ExecutionTask {
+            generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,
             request: RequestId::ONE,
@@ -155,6 +156,7 @@ fn prefill_tasks(prompt: &[u32], states: [StateId; 2]) -> Result<Vec<ExecutionTa
     let input: infer_ir::TokenBuffer = prompt.to_vec().into();
     Ok(vec![
         ExecutionTask {
+            generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,
             request: RequestId::ONE,
@@ -165,6 +167,7 @@ fn prefill_tasks(prompt: &[u32], states: [StateId; 2]) -> Result<Vec<ExecutionTa
             media: None,
         },
         ExecutionTask {
+            generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,
             request: RequestId::new(2)?,
@@ -202,6 +205,7 @@ fn generate(
                 backend,
                 program,
                 &[ExecutionTask {
+                    generated_tokens: 0,
                     plain_greedy: false,
                     publish_prefix: None,
                     request: RequestId::new(index as u64 + 1)?,

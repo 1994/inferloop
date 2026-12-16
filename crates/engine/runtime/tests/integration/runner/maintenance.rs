@@ -255,6 +255,7 @@ impl Drop for Fixture {
 }
 fn tasks() -> Vec<ExecutionTask> {
     vec![ExecutionTask {
+        generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,
         request: infer_core::RequestId::ONE,

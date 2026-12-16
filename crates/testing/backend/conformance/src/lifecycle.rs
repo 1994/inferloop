@@ -274,6 +274,7 @@ fn run_task_step<B: BackendProvider>(
         quantum_overrun: false,
     };
     let tasks = vec![ExecutionTask {
+        generated_tokens: 0,
         request: RequestId::ONE,
         state,
         tokens,

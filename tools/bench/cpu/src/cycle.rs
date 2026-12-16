@@ -193,6 +193,7 @@ impl Cycle {
         for work in &step.work {
             self.members.push(work.request);
             self.tasks.push(ExecutionTask {
+                generated_tokens: 0,
                 plain_greedy: false,
                 publish_prefix: None,
                 request: work.request,

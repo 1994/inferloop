@@ -12,8 +12,8 @@ use infer_sampling::{
     verify_one_hot,
 };
 use infer_speculation::{
-    AdaptiveSpeculation, ProposalGate, StepTimingCalibrator, TargetChoices, Timeline, Verdict,
-    decide,
+    AdaptiveSpeculation, ProposalGate, StepTimingCalibrator, TargetChoices, TargetDecisions,
+    Timeline, Verdict, decide,
 };
 use std::collections::BTreeSet;
 
@@ -28,6 +28,7 @@ fn decode_task(
     plain_greedy: bool,
 ) -> Result<ExecutionTask> {
     Ok(ExecutionTask {
+        generated_tokens: 0,
         plain_greedy,
         publish_prefix: None,
         request: RequestId::new(request_id)?,
@@ -119,7 +120,7 @@ fn stochastic_decide_is_deterministic_per_request_seed_and_independent_across_re
             Some(&mut timeline),
             TargetChoices {
                 chain: &chain,
-                selected: None,
+                decided: TargetDecisions::Host,
                 logits: |lane| logits[lane].as_slice(),
             },
         )?;
@@ -168,7 +169,7 @@ fn constrained_and_non_speculative_paths_fail_closed_without_accepting_drafts() 
         Some(&mut timeline),
         TargetChoices {
             chain: &[2, 0, 0],
-            selected: None,
+            decided: TargetDecisions::Host,
             logits: |lane| logits[lane].as_slice(),
         },
     )?;
@@ -195,7 +196,7 @@ fn constrained_and_non_speculative_paths_fail_closed_without_accepting_drafts() 
         Some(&mut Timeline::default()),
         TargetChoices {
             chain: &[2, 0],
-            selected: None,
+            decided: TargetDecisions::Host,
             logits: |lane| logits[lane].as_slice(),
         },
     )
@@ -221,7 +222,7 @@ fn constrained_and_non_speculative_paths_fail_closed_without_accepting_drafts() 
         Some(&mut Timeline::default()),
         TargetChoices {
             chain: &[2, 0],
-            selected: Some(&[Some(0), Some(1)]),
+            decided: TargetDecisions::Greedy(&[Some(0), Some(1)]),
             logits: |_| -> &[f32] { &[] },
         },
     )

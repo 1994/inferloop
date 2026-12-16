@@ -1,9 +1,11 @@
 use infer_core::{ErrorCode, RequestId, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, Sampling};
+use infer_sampling::sampling_uniform;
 use infer_speculation::{
-    AdaptiveSpeculation, ProposalGate, StepTimingCalibrator, TargetChoices, Timeline, Verdict,
-    decide,
+    AdaptiveSpeculation, LaneDecision, ProposalGate, StepTimingCalibrator, TargetChoices,
+    TargetDecisions, Timeline, Verdict, decide, verification_uniforms,
 };
+use std::cell::RefCell;
 
 const VOCABULARY: usize = 16;
 const EOS: u32 = 13;
@@ -17,6 +19,7 @@ fn greedy() -> Sampling {
 
 fn decode(token: u32, position: usize, sampling: Option<Sampling>) -> Result<ExecutionTask> {
     Ok(ExecutionTask {
+        generated_tokens: 0,
         plain_greedy: true,
         publish_prefix: None,
         request: RequestId::new(7)?,
@@ -96,7 +99,7 @@ fn device_selection_keeps_the_agreeing_prefix_and_reports_the_target_token() -> 
         Some(&mut timeline),
         TargetChoices {
             chain: &[10, 11, 12, 14],
-            selected: Some(&selected),
+            decided: TargetDecisions::Greedy(&selected),
             logits: |_| -> &[f32] { &[] },
         },
     )?;
@@ -124,7 +127,7 @@ fn host_sampling_reads_each_lane_and_leaves_the_replacement_to_the_output_stage(
         Some(&mut timeline),
         TargetChoices {
             chain: &[10, 11, 12],
-            selected: None,
+            decided: TargetDecisions::Host,
             logits: |lane| logits[lane].as_slice(),
         },
     )?;
@@ -146,7 +149,7 @@ fn an_end_token_stops_acceptance() -> Result<()> {
         Some(&mut Timeline::default()),
         TargetChoices {
             chain: &[10, EOS, 12],
-            selected: None,
+            decided: TargetDecisions::Host,
             logits: |lane| logits[lane].as_slice(),
         },
     )?;
@@ -165,7 +168,7 @@ fn a_sequence_without_a_draft_commits_only_its_submitted_token() -> Result<()> {
         None,
         TargetChoices {
             chain: &[10, 11],
-            selected: None,
+            decided: TargetDecisions::Host,
             logits: |lane| logits[lane].as_slice(),
         },
     )?;
@@ -188,7 +191,7 @@ fn device_selection_is_rejected_for_sampling_it_cannot_reproduce() -> Result<()>
         Some(&mut Timeline::default()),
         TargetChoices {
             chain: &[10, 11],
-            selected: Some(&[Some(11), Some(12)]),
+            decided: TargetDecisions::Greedy(&[Some(11), Some(12)]),
             logits: |_| -> &[f32] { &[] },
         },
     )
@@ -208,7 +211,7 @@ fn a_selection_missing_a_lane_is_an_invariant_failure() -> Result<()> {
         Some(&mut Timeline::default()),
         TargetChoices {
             chain: &[10, 11, 12],
-            selected: Some(&[Some(11), None, Some(4)]),
+            decided: TargetDecisions::Greedy(&[Some(11), None, Some(4)]),
             logits: |_| -> &[f32] { &[] },
         },
     )
@@ -260,7 +263,7 @@ fn stochastic_verification_accepts_peaked_candidates_and_returns_residual_replac
         Some(&mut timeline),
         TargetChoices {
             chain: &[10, 11, 12],
-            selected: None,
+            decided: TargetDecisions::Host,
             logits: |lane| logits[lane].as_slice(),
         },
     )?;
@@ -282,7 +285,7 @@ fn stochastic_verification_accepts_peaked_candidates_and_returns_residual_replac
         Some(&mut full_timeline),
         TargetChoices {
             chain: &[10, 11, 12],
-            selected: None,
+            decided: TargetDecisions::Host,
             logits: |lane| full_logits[lane].as_slice(),
         },
     )?;
@@ -352,4 +355,196 @@ fn step_timing_calibrator_derives_device_breakeven_without_hardcoded_constants()
     ctrl.set_breakeven(f64::NAN);
     ctrl.set_breakeven(-1.0);
     assert!((ctrl.breakeven_accepted() - breakeven).abs() < 1e-6);
+}
+
+fn warm() -> Sampling {
+    Sampling {
+        temperature: 0.7,
+        eos_token: Some(EOS),
+        seed: 3,
+        ..Sampling::default()
+    }
+}
+
+fn stochastic(token: u32, position: usize, sampling: Sampling) -> Result<ExecutionTask> {
+    Ok(ExecutionTask {
+        plain_greedy: false,
+        ..decode(token, position, Some(sampling))?
+    })
+}
+
+/// Decide `chain` for a warm task at position 2 with the device's `decided` lanes; the host
+/// reads `logits` only for the lanes it decides, and records which.
+fn decide_warm(
+    sampling: Sampling,
+    chain: &[u32],
+    decided: &[LaneDecision],
+    logits: &[Vec<f32>],
+) -> Result<(Verdict, Vec<usize>)> {
+    let task = stochastic(chain[0], 2, sampling)?;
+    let mut history = vec![1, 2];
+    let mut timeline = Timeline::default();
+    let read = RefCell::new(Vec::new());
+    let verdict = decide(
+        &task,
+        &mut history,
+        Some(&mut timeline),
+        TargetChoices {
+            chain,
+            decided: TargetDecisions::Sampled(decided),
+            logits: |lane| {
+                read.borrow_mut().push(lane);
+                logits[lane].as_slice()
+            },
+        },
+    )?;
+    Ok((verdict, read.into_inner()))
+}
+
+/// Rows where `token` carries almost all of the probability, so host verification accepts it.
+fn certain(tokens: &[u32]) -> Vec<Vec<f32>> {
+    rows(tokens)
+        .into_iter()
+        .map(|row| row.into_iter().map(|value| value * 100.0).collect())
+        .collect()
+}
+
+#[test]
+fn device_decisions_settle_the_chain_and_the_bonus_without_reading_logits() -> Result<()> {
+    let accepted_all = [
+        LaneDecision::Accepted,
+        LaneDecision::Accepted,
+        LaneDecision::Drawn(6),
+    ];
+    let (verdict, read) = decide_warm(warm(), &[10, 11, 12], &accepted_all, &[])?;
+    assert_eq!(verdict.accepted, [11, 12]);
+    assert_eq!(
+        verdict.next_token,
+        Some(6),
+        "the drawn bonus is the next token"
+    );
+    assert_eq!(read, Vec::<usize>::new(), "no lane is read");
+
+    let replaced = [
+        LaneDecision::Accepted,
+        LaneDecision::Replaced(4),
+        LaneDecision::Drawn(6),
+    ];
+    let (verdict, read) = decide_warm(warm(), &[10, 11, 12], &replaced, &[])?;
+    assert_eq!(verdict.accepted, [11]);
+    assert_eq!(verdict.next_token, Some(4));
+    assert_eq!(read, Vec::<usize>::new(), "no lane is read");
+    Ok(())
+}
+
+#[test]
+fn fallback_lanes_are_verified_on_the_host_from_their_logits() -> Result<()> {
+    let decided = [
+        LaneDecision::Fallback,
+        LaneDecision::Replaced(4),
+        LaneDecision::Drawn(6),
+    ];
+    let (verdict, read) = decide_warm(warm(), &[10, 11, 12], &decided, &certain(&[11, 0, 0]))?;
+    assert_eq!(
+        verdict.accepted,
+        [11],
+        "the host accepts the certain candidate"
+    );
+    assert_eq!(verdict.next_token, Some(4));
+    assert_eq!(read, [0], "only the fallback lane is read");
+
+    let bonus = [LaneDecision::Accepted, LaneDecision::Fallback];
+    let (verdict, read) = decide_warm(warm(), &[10, 11], &bonus, &[])?;
+    assert_eq!(verdict.accepted, [11]);
+    assert_eq!(
+        verdict.next_token, None,
+        "the output stage samples a fallback bonus lane"
+    );
+    assert_eq!(read, Vec::<usize>::new(), "no lane is read");
+    Ok(())
+}
+
+#[test]
+fn an_accepted_end_token_takes_the_next_lanes_decision_as_the_next_token() -> Result<()> {
+    let accepted = [
+        LaneDecision::Accepted,
+        LaneDecision::Accepted,
+        LaneDecision::Drawn(6),
+    ];
+    let (verdict, _) = decide_warm(warm(), &[10, EOS, 12], &accepted, &[])?;
+    assert_eq!(verdict.accepted, [EOS]);
+    assert_eq!(
+        verdict.next_token,
+        Some(12),
+        "the next lane accepted its candidate"
+    );
+
+    let replaced = [
+        LaneDecision::Accepted,
+        LaneDecision::Replaced(4),
+        LaneDecision::Drawn(6),
+    ];
+    let (verdict, _) = decide_warm(warm(), &[10, EOS, 12], &replaced, &[])?;
+    assert_eq!(verdict.accepted, [EOS]);
+    assert_eq!(verdict.next_token, Some(4));
+    Ok(())
+}
+
+#[test]
+fn greedy_tasks_take_drawn_lanes_as_the_targets_own_tokens() -> Result<()> {
+    let task = decode(10, 2, Some(greedy()))?;
+    let mut history = vec![1, 2];
+    let mut timeline = Timeline::default();
+    let decided = [
+        LaneDecision::Drawn(11),
+        LaneDecision::Drawn(7),
+        LaneDecision::Drawn(5),
+    ];
+    let verdict = decide(
+        &task,
+        &mut history,
+        Some(&mut timeline),
+        TargetChoices {
+            chain: &[10, 11, 12],
+            decided: TargetDecisions::Sampled(&decided),
+            logits: |_| -> &[f32] { &[] },
+        },
+    )?;
+    assert_eq!(verdict.accepted, [11]);
+    assert_eq!(verdict.next_token, Some(7));
+    assert_eq!(history, [1, 2, 10, 11]);
+    Ok(())
+}
+
+#[test]
+fn device_decisions_are_rejected_when_they_miss_lanes_contradict_them_or_skip_penalties() {
+    let short = [LaneDecision::Accepted];
+    let missing = decide_warm(warm(), &[10, 11, 12], &short, &[]).unwrap_err();
+    assert_eq!(missing.code, ErrorCode::Invariant);
+
+    let drawn = [LaneDecision::Drawn(4), LaneDecision::Drawn(6)];
+    let contradiction = decide_warm(warm(), &[10, 11], &drawn, &[]).unwrap_err();
+    assert_eq!(contradiction.code, ErrorCode::Invariant);
+
+    let penalized = Sampling {
+        presence_penalty: 0.5,
+        ..warm()
+    };
+    let decided = [LaneDecision::Accepted, LaneDecision::Drawn(6)];
+    let refused = decide_warm(penalized.clone(), &[10, 11], &decided, &[]).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidInput);
+    let deferred = [LaneDecision::Fallback, LaneDecision::Fallback];
+    let host = decide_warm(penalized, &[10, 11], &deferred, &certain(&[11, 0]));
+    assert!(
+        host.is_ok(),
+        "a penalized task may defer every lane to the host"
+    );
+}
+
+#[test]
+fn verification_streams_are_separate_from_each_other_and_from_draws() {
+    let (acceptance, correction) = verification_uniforms(3, 7, 9);
+    assert_ne!(acceptance, correction);
+    assert_ne!(acceptance, sampling_uniform(3, 7, 9));
+    assert_eq!(verification_uniforms(3, 7, 9), (acceptance, correction));
 }

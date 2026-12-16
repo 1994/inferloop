@@ -36,6 +36,7 @@ pub fn check(
         backend,
         program,
         &[ExecutionTask {
+            generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,
             request: RequestId::ONE,
@@ -119,6 +120,7 @@ fn verify(
         backend,
         program,
         &[ExecutionTask {
+            generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,
             request: RequestId::ONE,

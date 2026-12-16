@@ -4,14 +4,40 @@ use infer_core::{Error, Result};
 use infer_ir::ExecutionTask;
 use infer_sampling::OneHotOutcome;
 
+/// One verify lane's decision, made by device sampling for the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneDecision {
+    /// The lane accepted its candidate.
+    Accepted,
+    /// The lane rejected its candidate and drew this token from the residual distribution.
+    Replaced(u32),
+    /// The lane drew this token; the lane after the chain, or any lane of a greedy task.
+    Drawn(u32),
+    /// The device could not decide; the host decides from the lane's logits.
+    Fallback,
+}
+
+/// The decisions the target already made on the device, one per verify lane; lanes without
+/// one are decided on the host from their logits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetDecisions<'a> {
+    /// Every lane is decided on the host.
+    Host,
+    /// The target's own plain-greedy token per lane; only plain-greedy tasks may use it, and it
+    /// must cover the chain.
+    Greedy(&'a [Option<u32>]),
+    /// Device sampling's decision per lane; it must cover the chain, and only tasks with
+    /// sampling parameters and without penalties may decide anything but [`LaneDecision::Fallback`].
+    Sampled(&'a [LaneDecision]),
+}
+
 /// What the target produced for one sequence's chain in a verify step.
 pub struct TargetChoices<'a, L: Fn(usize) -> &'a [f32]> {
     /// The submitted token followed by the draft's candidates, one verify lane each.
     pub chain: &'a [u32],
-    /// The target's own token per lane, when the verify program selected on the device; it then
-    /// covers at least the chain and only plain-greedy tasks may use it.
-    pub selected: Option<&'a [Option<u32>]>,
-    /// Logits of verify lane `offset`, sampled on the host when nothing was selected.
+    /// What the device already decided.
+    pub decided: TargetDecisions<'a>,
+    /// Logits of verify lane `offset`, for lanes the host decides.
     pub logits: L,
 }
 
@@ -20,8 +46,9 @@ pub struct TargetChoices<'a, L: Fn(usize) -> &'a [f32]> {
 pub struct Verdict {
     /// Candidates the target confirmed, now appended to the history after the submitted token.
     pub accepted: Vec<u32>,
-    /// The target's own token after the accepted prefix, when it was selected on the device;
-    /// otherwise the output stage samples it from the logits of [`Self::next_lane`].
+    /// The target's own token after the accepted prefix, when the device or the host verification
+    /// already decided it; otherwise the output stage samples it from the logits of
+    /// [`Self::next_lane`].
     pub next_token: Option<u32>,
 }
 
@@ -42,8 +69,9 @@ impl Verdict {
 /// nothing beyond the submitted token. `history` is the committed timeline; it grows by the
 /// submitted token and the accepted candidates.
 /// # Errors
-/// Rejects invalid sampling parameters, a device selection for a task that is not plain greedy or
-/// that misses a lane, an empty chain, and a task whose tokens do not continue `history`.
+/// Rejects invalid sampling parameters, device decisions a task may not use or that miss a lane,
+/// a decision that contradicts its lane, an empty chain, and a task whose tokens do not continue
+/// `history`.
 pub fn decide<'a>(
     task: &ExecutionTask,
     history: &mut Vec<u32>,
@@ -52,84 +80,135 @@ pub fn decide<'a>(
 ) -> Result<Verdict> {
     let TargetChoices {
         chain,
-        selected,
+        decided,
         logits,
     } = target;
     if let Some(sampling) = task.sampling.as_ref() {
         sampling.validate()?;
     }
-    if selected.is_some()
-        && (!task.plain_greedy
-            || task
-                .sampling
-                .as_ref()
-                .is_none_or(|sampling| !sampling.uses_plain_greedy()))
-    {
-        return Err(Error::invalid(
-            "selected verification requires plain greedy",
-        ));
-    }
-    if selected
-        .is_some_and(|tokens| tokens.len() < chain.len() || tokens.iter().any(Option::is_none))
-    {
-        return Err(Error::invariant("verification selected token rows"));
-    }
+    validate_decisions(task, chain.len(), decided)?;
     let (_, candidates) = chain
         .split_first()
         .ok_or_else(|| Error::invariant("verification chain without the submitted token"))?;
     let position = history.len();
     task.tokens.commit(history)?;
     let mut accepted = Vec::new();
-    let mut stochastic_replacement = None;
+    let mut replacement = None;
     if let Some(timeline) = timeline {
         timeline.anchor(position);
         if let Some(sampling) = task.sampling.as_ref() {
             let mut sampler = timeline.sampler(sampling, task.request.get(), history)?;
             let mut pending = Vec::with_capacity(chain.len());
             if sampling.temperature > 0.0 {
-                (accepted, stochastic_replacement) = verify_stochastic(
+                (accepted, replacement) = verify_stochastic(
                     &mut sampler,
-                    candidates,
+                    &Lanes {
+                        candidates,
+                        decided,
+                        logits: &logits,
+                    },
                     position,
                     &mut pending,
-                    &logits,
                     |token| sampling.is_eos(token),
                 )?;
             } else {
-                accepted =
-                    accepted_prefix(
-                        candidates,
-                        &mut pending,
-                        |offset, pending| {
-                            selected.map_or_else(
-                                || sampler.pick(logits(offset), position + offset + 1, pending),
-                                |tokens| {
-                                    tokens.get(offset).copied().flatten().ok_or_else(|| {
-                                        Error::invariant("verification selected token")
-                                    })
-                                },
-                            )
-                        },
-                        |token| sampling.is_eos(token),
-                    )?;
+                accepted = accepted_prefix(
+                    candidates,
+                    &mut pending,
+                    |offset, pending| {
+                        lane_token(decided, chain, offset)?.map_or_else(
+                            || sampler.pick(logits(offset), position + offset + 1, pending),
+                            Ok,
+                        )
+                    },
+                    |token| sampling.is_eos(token),
+                )?;
             }
         }
     }
     history.extend_from_slice(&accepted);
-    let next_token = match selected {
-        Some(tokens) => Some(
-            tokens
-                .get(accepted.len())
-                .copied()
-                .flatten()
-                .ok_or_else(|| Error::invariant("verification next token"))?,
-        ),
-        None => stochastic_replacement,
+    let next_token = match replacement {
+        Some(token) => Some(token),
+        None => lane_token(decided, chain, accepted.len())?,
     };
     Ok(Verdict {
         accepted,
         next_token,
     })
+}
+
+/// Reject device decisions the task may not use or that do not cover its chain.
+fn validate_decisions(
+    task: &ExecutionTask,
+    width: usize,
+    decided: TargetDecisions<'_>,
+) -> Result<()> {
+    match decided {
+        TargetDecisions::Host => Ok(()),
+        TargetDecisions::Greedy(tokens) => {
+            if !task.plain_greedy
+                || task
+                    .sampling
+                    .as_ref()
+                    .is_none_or(|sampling| !sampling.uses_plain_greedy())
+            {
+                return Err(Error::invalid(
+                    "selected verification requires plain greedy",
+                ));
+            }
+            if tokens.len() < width || tokens.iter().any(Option::is_none) {
+                return Err(Error::invariant("verification selected token rows"));
+            }
+            Ok(())
+        }
+        TargetDecisions::Sampled(decisions) => {
+            if decisions.len() < width {
+                return Err(Error::invariant("verification decision rows"));
+            }
+            let device_decides = decisions[..width]
+                .iter()
+                .any(|decision| *decision != LaneDecision::Fallback);
+            if device_decides
+                && task
+                    .sampling
+                    .as_ref()
+                    .is_none_or(infer_ir::Sampling::penalizes)
+            {
+                return Err(Error::invalid(
+                    "device verification requires unpenalized sampling parameters",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The token the device decided for lane `offset` of `chain`, or `None` when the host decides it.
+fn lane_token(decided: TargetDecisions<'_>, chain: &[u32], offset: usize) -> Result<Option<u32>> {
+    match decided {
+        TargetDecisions::Host => Ok(None),
+        TargetDecisions::Greedy(tokens) => tokens
+            .get(offset)
+            .copied()
+            .flatten()
+            .map(Some)
+            .ok_or_else(|| Error::invariant("verification selected token")),
+        TargetDecisions::Sampled(lanes) => {
+            match lanes
+                .get(offset)
+                .ok_or_else(|| Error::invariant("verification decision"))?
+            {
+                LaneDecision::Drawn(token) | LaneDecision::Replaced(token) => Ok(Some(*token)),
+                // Only an accepted end token stops the chain before its last lane.
+                LaneDecision::Accepted => chain
+                    .get(offset + 1)
+                    .copied()
+                    .map(Some)
+                    .ok_or_else(|| Error::invariant("accepted decision past the chain")),
+                LaneDecision::Fallback => Ok(None),
+            }
+        }
+    }
 }
 
 /// The longest candidate prefix the target selects itself, stopping after an end token.
@@ -158,17 +237,40 @@ pub fn accepted_prefix(
     Ok(accepted)
 }
 
+/// The chain's candidates, what the device decided for their lanes, and their logits.
+struct Lanes<'l, 'a, L: Fn(usize) -> &'a [f32]> {
+    candidates: &'l [u32],
+    decided: TargetDecisions<'l>,
+    logits: &'l L,
+}
+
 fn verify_stochastic<'a>(
     sampler: &mut crate::SequenceSampler<'_>,
-    candidates: &[u32],
+    lanes: &Lanes<'_, 'a, impl Fn(usize) -> &'a [f32]>,
     position: usize,
     pending: &mut Vec<u32>,
-    logits: &impl Fn(usize) -> &'a [f32],
     is_end: impl Fn(u32) -> bool,
 ) -> Result<(Vec<u32>, Option<u32>)> {
     let mut accepted = Vec::new();
-    for (offset, &candidate) in candidates.iter().enumerate() {
-        match sampler.verify_candidate(logits(offset), position + offset + 1, pending, candidate)? {
+    for (offset, &candidate) in lanes.candidates.iter().enumerate() {
+        let decision = match lanes.decided {
+            TargetDecisions::Sampled(decided) => decided.get(offset).copied(),
+            TargetDecisions::Host | TargetDecisions::Greedy(_) => None,
+        };
+        let outcome = match decision {
+            Some(LaneDecision::Accepted) => OneHotOutcome::Accepted,
+            Some(LaneDecision::Replaced(token)) => OneHotOutcome::Replaced(token),
+            Some(LaneDecision::Drawn(_)) => {
+                return Err(Error::invariant("a drawn decision on a candidate lane"));
+            }
+            Some(LaneDecision::Fallback) | None => sampler.verify_candidate(
+                (lanes.logits)(offset),
+                position + offset + 1,
+                pending,
+                candidate,
+            )?,
+        };
+        match outcome {
             OneHotOutcome::Accepted => {
                 accepted.push(candidate);
                 pending.push(candidate);

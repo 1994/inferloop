@@ -126,6 +126,7 @@ fn check_prefix_within(
         program,
         &step,
         vec![ExecutionTask {
+            generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,
             request,

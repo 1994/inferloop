@@ -25,6 +25,7 @@ fn fixture() -> (Arc<StepPlan>, Vec<ExecutionTask>) {
         quantum_overrun: false,
     });
     let tasks = vec![ExecutionTask {
+        generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,
         request: RequestId::ONE,
