@@ -33,6 +33,7 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::QSA_RAW_RING_SLOTS;
 use infer_ir::TensorSpec;
 use infer_ir::{DataflowGraph, OutputReadout, StateKind, TensorOp, TensorStorage};
+use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleRow};
 use std::array::from_fn;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -777,6 +778,9 @@ pub(super) fn pool_storage(
     let controls = width * capacity.div_ceil(KV_BLOCK_TOKENS) + (1 + lanes) * POOLED_CONTROL_WORDS;
     bytes = add(bytes, mul(controls as u64, F32)?)?;
     bytes = add(bytes, token_readout_bytes(graph, lanes)?)?;
+    if verify > 1 {
+        bytes = add(bytes, sample_readout_bytes(lanes)?)?;
+    }
     // Narrow graphs alias pool state but retain independent arenas, commit staging,
     // parameters, quantization buffers and control tensors at every captured width.
     let mut narrow = 0;
@@ -826,10 +830,20 @@ fn narrow_graph_bytes(
     )?;
     bytes = add(bytes, required_bytes(weights, lanes, profile))?;
     bytes = add(bytes, token_readout_bytes(graph, lanes)?)?;
+    if verify > 1 {
+        bytes = add(bytes, sample_readout_bytes(lanes)?)?;
+    }
     add(
         bytes,
         mul((1 + lanes) as u64, POOLED_CONTROL_WORDS as u64 * F32)?,
     )
+}
+
+/// Device sampling's parameter block and `(token, status)` results per verify lane, each with
+/// its pinned host copy.
+fn sample_readout_bytes(lanes: usize) -> Result<u64> {
+    let words = add(SampleRow::WORDS as u64, u64::from(SAMPLE_RESULT_WORDS))?;
+    mul(mul(mul(lanes as u64, words)?, F32)?, READBACK_COPIES)
 }
 
 /// Greedy reduction retains three partial arrays plus its own and the readout's token pairs.

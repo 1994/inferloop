@@ -60,6 +60,8 @@ use infer_cuda_kernels::contract::{
     EmbeddingBatchPlan, LMHEAD_MAX_BATCH_ROWS, LastRowsKind, LastRowsPlan, Recording,
 };
 use infer_ir::{DataflowGraph, RouteScoring, StateKind, TensorNode, TensorOp, TensorStorage};
+use infer_kernel_api::abi::SampleRow;
+use infer_speculation::LaneDecision;
 use infer_spi::media::mrope::ROTARY_AXES;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -73,11 +75,30 @@ pub type BatchOutput = Vec<(Vec<f32>, Vec<f32>)>;
 pub struct BatchReadout {
     pub rows: BatchOutput,
     pub tokens: Option<Vec<Option<u32>>>,
+    /// Device sampling's decision per lane; a lane decided on the device has no logits row
+    /// unless it fell back to the host.
+    pub decisions: Option<Vec<LaneDecision>>,
 }
 impl BatchReadout {
     pub(super) const fn host(rows: BatchOutput) -> Self {
-        Self { rows, tokens: None }
+        Self {
+            rows,
+            tokens: None,
+            decisions: None,
+        }
     }
+}
+
+/// How a verification readout decides its lanes' tokens.
+#[derive(Clone, Copy)]
+pub enum VerifyReadout<'a> {
+    /// Read every active lane's logits; the host decides.
+    Host,
+    /// Every task is plain greedy; select each lane's greatest logit on the device.
+    PlainGreedy,
+    /// Sample or verify each lane on the device with these parameters, one per lane from lane
+    /// zero; lanes past them are skipped.
+    Sample(&'a [SampleRow]),
 }
 
 /// Per-lane embedding overrides and the rotary coordinates they run at.
@@ -2238,6 +2259,7 @@ impl BatchGraph {
             return Ok(BatchReadout {
                 rows,
                 tokens: Some(tokens.into_iter().map(Some).collect()),
+                decisions: None,
             });
         }
         let mut rows = self
@@ -2880,7 +2902,11 @@ impl SlotDecodeGraph {
             self.cursors[slot] += 1;
         }
         if let Some(rows) = output {
-            return Ok(BatchReadout { rows, tokens });
+            return Ok(BatchReadout {
+                rows,
+                tokens,
+                decisions: None,
+            });
         }
         lanes
             .iter()

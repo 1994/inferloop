@@ -1,3 +1,4 @@
+mod device_sampling;
 mod draft_ingest;
 mod prompt_burst;
 #[cfg(feature = "cuda-tile")]
