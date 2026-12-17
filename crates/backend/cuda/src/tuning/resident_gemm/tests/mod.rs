@@ -1,9 +1,10 @@
 use super::*;
+use crate::device::DeviceProfile;
 use crate::mlp::Matrix;
 use crate::resident::ProgramGeometry;
 use crate::strategy::LinearTiling;
 use crate::tuning::measure::ordered_times;
-use crate::tuning::preparation::driver_build;
+use crate::tuning::scope::DeviceScope;
 use crate::tuning::search::Evidence;
 use crate::tuning::tiles::QUANT_GEMM_TILE;
 use std::env::temp_dir;
@@ -25,11 +26,26 @@ fn profile() -> DeviceProfile {
     }
 }
 
+fn key_on(
+    hardware: &DeviceProfile,
+    driver_build: Option<String>,
+    kernels: String,
+) -> Result<ResidentGemmKey> {
+    Ok(ResidentGemmKey::scoped(
+        DeviceScope {
+            hardware: serde_json::to_string(hardware).map_err(device_error)?,
+            driver_version: 13000,
+            driver_build,
+        },
+        kernels,
+        &gemm_protocol(KERNEL_SCHEMA, ACTIVATION_MODE),
+        [64, 67, 272].into(),
+    ))
+}
+
 fn key() -> Result<ResidentGemmKey> {
-    ResidentGemmKey::new(
+    key_on(
         &profile(),
-        13000,
-        [64, 67, 272],
         Some("test-driver-build".into()),
         "test-kernel-fingerprint".into(),
     )
@@ -92,7 +108,7 @@ fn stored(table: &TilingTable) -> Vec<ResidentGemmEntry> {
 #[test]
 fn resident_keys_isolate_full_geometry_hardware_and_numeric_contract() -> Result<()> {
     let original = key()?;
-    assert!(original.kernel_schema.contains("search-ab:confirm-ba"));
+    assert!(original.protocol.contains("search-ab:confirm-ba"));
     let mut table = TilingTable::default();
     push(&mut table, &entry(original.clone()))?;
     assert!(matches!(
@@ -101,55 +117,51 @@ fn resident_keys_isolate_full_geometry_hardware_and_numeric_contract() -> Result
     ));
     let mut variants = Vec::new();
     let mut changed = original.clone();
-    changed.m += 1;
+    changed.shape.m += 1;
     variants.push(changed);
     let mut changed = original.clone();
-    changed.n += 1;
+    changed.shape.n += 1;
     variants.push(changed);
     let mut changed = original.clone();
-    changed.k += 16;
+    changed.shape.k += 16;
     variants.push(changed);
     let mut changed = original.clone();
-    changed.driver_version += 1;
+    changed.device.driver_version += 1;
     variants.push(changed);
     let mut changed = original.clone();
-    changed.driver_build = Some("different-release-build".into());
+    changed.device.driver_build = Some("different-release-build".into());
     variants.push(changed);
     let mut changed = original.clone();
-    changed.driver_build = None;
+    changed.device.driver_build = None;
     variants.push(changed);
     let mut changed = original.clone();
-    changed
-        .kernel_fingerprint
-        .push_str("-changed-frontend-or-assembler");
+    changed.kernels.push_str("-changed-frontend-or-assembler");
     variants.push(changed);
     let mut changed = original.clone();
-    changed.kernel_schema.push_str("-changed");
+    changed.protocol.push_str("-changed");
     variants.push(changed);
     let mut changed = original.clone();
-    assert!(changed.kernel_schema.contains("nvfp4-v3"));
-    changed.kernel_schema = changed.kernel_schema.replace("nvfp4-v3", "nvfp4-v1");
+    assert!(changed.protocol.contains("nvfp4-v3"));
+    changed.protocol = changed.protocol.replace("nvfp4-v3", "nvfp4-v1");
     variants.push(changed);
     let mut changed = original.clone();
-    changed.activation_mode = "different-scale-mode".into();
+    changed.protocol = changed
+        .protocol
+        .replace(ACTIVATION_MODE, "different-scale-mode");
     variants.push(changed);
     let mut hardware = profile();
     hardware.multiprocessors += 1;
-    variants.push(ResidentGemmKey::new(
+    variants.push(key_on(
         &hardware,
-        13000,
-        [64, 67, 272],
-        original.driver_build.clone(),
-        original.kernel_fingerprint.clone(),
+        original.device.driver_build.clone(),
+        original.kernels.clone(),
     )?);
     let mut hardware = profile();
     hardware.l2_cache_bytes += 1;
-    variants.push(ResidentGemmKey::new(
+    variants.push(key_on(
         &hardware,
-        13000,
-        [64, 67, 272],
-        original.driver_build.clone(),
-        original.kernel_fingerprint,
+        original.device.driver_build.clone(),
+        original.kernels,
     )?);
     for variant in variants {
         assert_eq!(decision(Some(&table), &variant, false)?, Decision::Baseline);
@@ -281,12 +293,11 @@ fn resident_cache_rejects_incomplete_noisy_or_illegal_evidence() -> Result<()> {
 }
 
 #[test]
-fn complete_searches_cover_every_candidate_and_former_entries_keep_their_choice() -> Result<()> {
-    let complete = entry(key()?);
+fn complete_searches_cover_every_candidate() -> Result<()> {
     // A complete search covers every candidate, measured or rejected, exactly once.
-    let mut covering = complete.clone();
+    let mut covering = entry(key()?);
     covering.evidence.rejected = Some(
-        protocol(covering.key.m, covering.key.n)
+        protocol(covering.key.shape.m, covering.key.shape.n)
             .candidates
             .into_iter()
             .filter(|config| *config != covering.evidence.selected)
@@ -301,29 +312,6 @@ fn complete_searches_cover_every_candidate_and_former_entries_keep_their_choice(
         .ok_or_else(|| Error::invariant("rejections"))?
         .pop();
     assert!(!covering.valid());
-    // The former section spells the trial's choice `config` and the proof `bitwise_verified`.
-    let former = serde_json::json!({ "resident_gemm": [{
-        "key": complete.key,
-        "selected": complete.evidence.selected,
-        "bitwise_verified": true,
-        "trials": [{
-            "config": complete.evidence.selected,
-            "order": "BaselineFirst",
-            "cold": times(1.03),
-            "warm": times(1.03),
-        }],
-        "confirmation": {
-            "config": complete.evidence.selected,
-            "order": "CandidateFirst",
-            "cold": times(1.03),
-            "warm": times(1.03),
-        },
-    }]});
-    let former: TilingTable = serde_json::from_value(former).map_err(device_error)?;
-    assert!(matches!(
-        decision(Some(&former), &complete.key, false)?,
-        Decision::Cached(config) if config == complete.evidence.selected
-    ));
     Ok(())
 }
 
@@ -441,13 +429,11 @@ fn resident_gemm_candidates_preserve_quantization_and_output_bits_on_tails() -> 
             tile_n: 128,
             main_loop: MainLoop::Plain,
         };
-        let key = ResidentGemmKey::new(
-            device.profile()?,
-            CudaDevice::driver_version()?,
-            shape,
-            driver_build(),
+        let key = key_with_hardware(
+            &*HardwareContext::for_device(&device)?,
             kernel_fingerprint(&device, shape)?,
-        )?;
+            shape,
+        );
         memo().insert(key.clone(), choice)?;
         let expired = ResidentTuningSession::without_search_budget();
         assert!(!expired.permits_search());

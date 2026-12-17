@@ -1,7 +1,6 @@
 //! Machine-local and shipped tuning table storage, migration, and atomic persistence.
 use super::legacy_gemv::ProjectionTrial;
-use super::resident_gemm::{self, swiglu};
-use super::{fp8_gemm, nvfp4_lt, pool_dense, search};
+use super::search;
 use crate::strategy::LinearTiling;
 use infer_core::{Error, Result};
 use serde::de::DeserializeOwned;
@@ -21,7 +20,7 @@ use std::sync::{
 };
 
 /// Current version of the persisted `TilingTable` wire layout.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Environment override for the machine-local tuning table path.
 const TUNING_TABLE_ENV: &str = "INFER_CUDA_TUNING_TABLE";
@@ -48,8 +47,8 @@ pub struct TuningEntry {
 
 /// Machine-local GEMV and kernel family tuning decisions, scoped to measured hardware/driver keys.
 ///
-/// Old single-device and pre-protocol tables are migrated on read. Entries without a device
-/// identity are discarded: there is no evidence that their measurements apply to running hardware.
+/// Old single-device GEMV tables are migrated on read; records of the former per-family sections
+/// are not read, so those families measure again. Entries without a device identity are discarded: there is no evidence that their measurements apply to running hardware.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "StoredTilingTable")]
 pub struct TilingTable {
@@ -85,17 +84,7 @@ struct StoredTilingTable {
     #[serde(default)]
     devices: BTreeMap<String, Vec<TuningEntry>>,
     #[serde(default)]
-    resident_gemm: Vec<Value>,
-    #[serde(default)]
-    resident_swiglu: Vec<Value>,
-    #[serde(default)]
     records: BTreeMap<String, Vec<Value>>,
-    #[serde(default)]
-    resident_pool_dense: Vec<Value>,
-    #[serde(default)]
-    resident_fp8_gemm: Vec<Value>,
-    #[serde(default)]
-    resident_fp4_lt: Vec<Value>,
 }
 
 impl From<StoredTilingTable> for TilingTable {
@@ -114,25 +103,7 @@ impl From<StoredTilingTable> for TilingTable {
                 }
             }
         }
-        let mut records = stored.records;
-        for (family, legacy) in [
-            (pool_dense::FAMILY, stored.resident_pool_dense),
-            (nvfp4_lt::FAMILY, stored.resident_fp4_lt),
-            (resident_gemm::FAMILY, stored.resident_gemm),
-            (swiglu::FAMILY, stored.resident_swiglu),
-            (
-                fp8_gemm::FAMILY,
-                stored
-                    .resident_fp8_gemm
-                    .into_iter()
-                    .map(fp8_gemm::legacy)
-                    .collect(),
-            ),
-        ] {
-            if !legacy.is_empty() {
-                records.entry(family.to_owned()).or_default().extend(legacy);
-            }
-        }
+        let records = stored.records;
         Self {
             schema_version: stored.schema_version.unwrap_or(SCHEMA_VERSION),
             devices,
@@ -334,6 +305,7 @@ pub fn update_table(path: Option<&Path>, update: impl FnOnce(&mut TilingTable)) 
         TilingTable::default()
     };
     update(&mut table);
+    table.schema_version = SCHEMA_VERSION;
     let Ok(text) = serde_json::to_string_pretty(&table) else {
         return false;
     };

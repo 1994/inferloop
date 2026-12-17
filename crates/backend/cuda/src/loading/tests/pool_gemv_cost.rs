@@ -491,7 +491,7 @@ fn checkpoint_selector_measures_and_reuses_complete_choices() -> TestResult {
             search::records::<pool_dense::Key, pool_dense::Choice>(&table, pool_dense::FAMILY)
                 .into_iter()
                 .find(|entry| {
-                    [entry.key.native.m, entry.key.native.n, entry.key.native.k] == shape
+                    entry.key.native.shape.dims() == shape
                         && entry.key.tile == [case.tile.rows(), case.tile.columns()]
                 })
                 .ok_or("complete crossover evidence absent")?;

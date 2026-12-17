@@ -1,6 +1,7 @@
 //! Shape and evidence policy for the existing fused FP4 kernel.
-use super::super::{GemmConfig, MainLoop, ResidentGemmKey};
+use super::super::{GemmConfig, MainLoop, ResidentGemmKey, gemm_protocol};
 use super::super::{TILE_M_SEARCH, TILE_N_SEARCH};
+use super::capture::{MODE, SCHEMA};
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::tuning::projection_budget::ProjectionShape;
 use crate::tuning::search::{Protocol, Record};
@@ -52,13 +53,8 @@ pub(super) fn protocol(shape: ProjectionShape) -> Protocol<GemmConfig> {
 /// The record is a complete search over the shape's compatible tiles. A free function, because
 /// standalone GEMM records share the type and define their own rules.
 pub fn valid(entry: &Entry) -> bool {
-    let shape = [entry.key.m, entry.key.n, entry.key.k];
-    !entry.key.kernel_fingerprint.is_empty()
-        && entry
-            .key
-            .driver_build
-            .as_ref()
-            .is_none_or(|value| !value.is_empty())
+    let shape = entry.key.shape.dims();
+    entry.key.current(&gemm_protocol(SCHEMA, MODE))
         && compatible(baseline(), shape)
         && entry
             .evidence

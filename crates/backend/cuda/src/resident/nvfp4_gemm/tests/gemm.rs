@@ -712,7 +712,7 @@ fn fused_swiglu_tuner_preserves_complete_quantized_outputs() -> Result<(), Box<d
         let table: TilingTable = serde_json::from_slice(&fs::read(&path)?)?;
         let entry = search::records::<ResidentGemmKey, GemmConfig>(&table, swiglu::FAMILY)
             .into_iter()
-            .find(|entry| [entry.key.m, entry.key.n, entry.key.k] == shape)
+            .find(|entry| entry.key.shape.dims() == shape)
             .ok_or("fused search did not retain complete measurement evidence")?;
         assert_eq!(entry.evidence.selected, selected);
         assert!(entry.evidence.exact_candidates_verified);

@@ -5,7 +5,7 @@ use super::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
 use super::hardware::{FAMILY_FP8_BLOCK, HardwareContext};
 use super::measure::{measure_cold_warm, require_release_jit};
 use super::projection_budget::{GEMM_RANK, ProjectionKind};
-use super::resident_gemm::{MeasurementOrder, ResidentTuningSession};
+use super::resident_gemm::{MeasurementOrder, ResidentGemmKey, ResidentTuningSession};
 use super::search::{self, Protocol, Record};
 use crate::constants::AUX_KERNEL_TILE;
 use crate::constants::{FP8_MMA_MIN_ROWS, WIDE_PREFILL_LANES};
@@ -30,7 +30,6 @@ use infer_cuda_kernels::contract::{
     Buffer, Fp8, Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, Kernels, Recording, WeightRef,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 #[cfg(test)]
 use std::env::var;
 use std::fmt::Display;
@@ -176,25 +175,17 @@ fn fp8_launch(error: impl Display) -> Error {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Key {
-    pub hardware: String,
-    pub driver_api: u32,
-    pub driver_build: Option<String>,
-    pub kernel_fingerprint: String,
+    /// The native kernels' scenario, measured under the family's numerical contract.
+    pub native: ResidentGemmKey,
     pub library: Option<LibraryIdentity>,
-    pub contract: String,
     /// Explicit numerical-profile opt-in; Lt does not promise the native K accumulation order.
     #[serde(default)]
     pub vendor_candidates: bool,
-    pub m: usize,
-    pub n: usize,
-    pub k: usize,
 }
 impl Key {
     fn persistent(&self) -> bool {
-        self.driver_build
-            .as_ref()
-            .is_some_and(|build| !build.is_empty())
-            && !self.kernel_fingerprint.is_empty()
+        self.native.is_persistable()
+            && !self.native.kernels.is_empty()
             && (!self.vendor_candidates || self.library.is_some())
     }
 }
@@ -253,60 +244,18 @@ impl Entry {
             )
             .filter(|choice| matches!(choice, Choice::Lt(_)));
         let protocol = Protocol {
-            baseline: Choice::baseline(key.m),
-            candidates: native_candidates(key.m, key.n).chain(library).collect(),
+            baseline: Choice::baseline(key.native.shape.m),
+            candidates: native_candidates(key.native.shape.m, key.native.shape.n)
+                .chain(library)
+                .collect(),
         };
-        !key.kernel_fingerprint.is_empty()
-            && key.contract == CONTRACT
+        key.native.current(CONTRACT)
             && evidence.valid(&protocol, |choice| {
                 choice.valid() && (!matches!(choice, Choice::Lt(_)) || key.vendor_candidates)
             })
     }
 }
 
-/// A record from the family's own former table section, in the shared form: arm orders were a
-/// `reverse` flag, and complete verification was a finite flag plus a fixture count.
-pub(super) fn legacy(mut stored: Value) -> Value {
-    let Some(record) = stored.as_object_mut() else {
-        return stored;
-    };
-    let fixtures = record
-        .remove("fixtures")
-        .and_then(|fixtures| fixtures.as_u64());
-    if let Some(finite) = record.remove("finite_bitwise") {
-        let complete = finite.as_bool() == Some(true)
-            && fixtures.and_then(|fixtures| usize::try_from(fixtures).ok()) == Some(FIXTURES);
-        record.insert("exact_candidates_verified".into(), Value::Bool(complete));
-    }
-    let trials = record
-        .get_mut("trials")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten();
-    for trial in trials {
-        legacy_order(trial);
-    }
-    if let Some(confirmation) = record.get_mut("confirmation") {
-        legacy_order(confirmation);
-    }
-    stored
-}
-
-fn legacy_order(trial: &mut Value) {
-    let Some(trial) = trial.as_object_mut() else {
-        return;
-    };
-    if let Some(reverse) = trial.remove("reverse") {
-        let order = if reverse.as_bool() == Some(true) {
-            MeasurementOrder::CandidateFirst
-        } else {
-            MeasurementOrder::BaselineFirst
-        };
-        if let Ok(order) = serde_json::to_value(order) {
-            trial.insert("order".into(), order);
-        }
-    }
-}
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ProofKey {
     geometry: Key,
@@ -643,11 +592,11 @@ pub(super) fn cached_gate(
     key: &Key,
     choice: Choice,
 ) -> Result<Choice> {
-    let baseline = Choice::baseline(key.m);
+    let baseline = Choice::baseline(key.native.shape.m);
     if choice == baseline {
         return Ok(baseline);
     }
-    let shape = [key.m, key.n, key.k];
+    let shape = key.native.shape.dims();
     if let Some(accepted) = remembered(weight, key, choice)? {
         if !accepted {
             return Ok(baseline);
@@ -657,8 +606,8 @@ pub(super) fn cached_gate(
                 return Err(Error::invalid("FP8 cached channel weight"));
             };
             let runtime = device.runtime();
-            let q = runtime.zeros::<f8e4m3fn>(key.m * key.k)?;
-            let out = runtime.zeros::<f32>(key.m * key.n)?;
+            let q = runtime.zeros::<f8e4m3fn>(key.native.shape.m * key.native.shape.k)?;
+            let out = runtime.zeros::<f32>(key.native.shape.m * key.native.shape.n)?;
             let gemm = Gemm {
                 input: buffer(&q).map_err(device_error)?,
                 weight: buffer(w).map_err(device_error)?,
@@ -777,7 +726,7 @@ fn paired_trial(
     choice: Choice,
     order: MeasurementOrder,
 ) -> Result<Trial> {
-    let shape = [key.m, key.n, key.k];
+    let shape = key.native.shape.dims();
     if order == MeasurementOrder::BaselineFirst {
         match verify(device, support, weight, shape, choice, Some(session))? {
             Some(true) => remember(weight, key, choice, true)?,
@@ -905,14 +854,14 @@ fn tune_with_hw(
     session: &ResidentTuningSession,
     hw: &HardwareContext,
 ) -> Result<Option<Entry>> {
-    let shape = [key.m, key.n, key.k];
+    let shape = key.native.shape.dims();
     session.plan_projection(ProjectionKind::Fp8, shape, search_trials(shape))?;
     let _search = session.projection_search()?;
     if !permits(session, shape) {
         return Ok(None);
     }
     require_release_jit("FP8")?;
-    let baseline = Choice::baseline(key.m);
+    let baseline = Choice::baseline(key.native.shape.m);
     let base = Captured::new(device, support, weight, shape, baseline, 0)?;
     base.run(device)?;
     let expected = device.runtime().read(&base.output)?;
@@ -985,16 +934,9 @@ fn resolve(
     let hw = HardwareContext::for_device(device)?;
     let kernel_fingerprint = fingerprint(device, shape)?;
     let key = Key {
-        hardware: hw.hardware_json().to_owned(),
-        driver_api: hw.driver_api(),
-        driver_build: hw.driver_build_owned(),
-        kernel_fingerprint,
+        native: ResidentGemmKey::new(&hw, kernel_fingerprint, CONTRACT, shape.into()),
         library: support.library_identity(),
-        contract: CONTRACT.into(),
         vendor_candidates: vendor_autotune_enabled(),
-        m: shape[0],
-        n: shape[1],
-        k: shape[2],
     };
     let mut family = Fp8GemmFamily {
         device,

@@ -1,17 +1,16 @@
 //! Capture the same quantizer and fused recorder used by prompt graphs.
 use super::super::{
     GemmConfig, ResidentGemmKey, SAMPLE_CENTER, SAMPLE_DIVISOR, SAMPLE_PERIOD, SAMPLE_STRIDE,
-    kernel_environment,
+    gemm_protocol, kernel_environment,
 };
 use super::evidence::{candidates, compatible};
 use crate::constants::{NVFP4_GROUP_SIZE, NVFP4_QUANT_CODES_TILE, NVFP4_QUANT_SCALES_TILE};
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::identity;
-use crate::kernel_source::jit::JitOptions;
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
-use crate::tuning::preparation::driver_build;
+use crate::tuning::hardware::HardwareContext;
 use crate::tuning::projection_budget::ProjectionShape;
 use crate::tuning::resident_gemm::QUANTIZATION_ROWS;
 use infer_core::{Error, Result};
@@ -22,11 +21,12 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
 /// Changes to fused arithmetic, quantization or confirmation invalidate prior measurements.
-const SCHEMA: &str = "cutile0.4-swiglu-v1:ab-search:ba-confirm:k256:f32:block16:full-codes-scales";
+pub(super) const SCHEMA: &str =
+    "cutile0.4-swiglu-v1:ab-search:ba-confirm:k256:f32:block16:full-codes-scales";
 /// Largest finite, nonnegative E4M3 scale byte.
 const MAX_FINITE_SCALE: u8 = 0x7e;
 /// Separate arithmetic family from standalone W4A4 projections.
-const MODE: &str = "nvfp4-w4a4-swiglu-block16";
+pub(super) const MODE: &str = "nvfp4-w4a4-swiglu-block16";
 type Operands<'a> = (Buffer<'a, Fp4Pair>, Buffer<'a, Fp8>);
 
 /// Record the fused gate/up GEMM that writes the down projection's codes and scales from the
@@ -183,21 +183,13 @@ pub(super) fn verify(actual: &(Vec<u8>, Vec<u8>), expected: &(Vec<u8>, Vec<u8>))
     Ok(())
 }
 pub(super) fn key(device: &CudaDevice, shape: ProjectionShape) -> Result<ResidentGemmKey> {
-    let mut key = ResidentGemmKey::new(
-        device.profile()?,
-        CudaDevice::driver_version()?,
-        shape,
-        driver_build(),
+    let hw = HardwareContext::for_device(device)?;
+    Ok(ResidentGemmKey::new(
+        &hw,
         fingerprint(device, shape)?,
-    )?;
-    let compile = JitOptions::default();
-    key.kernel_schema = format!(
-        "{SCHEMA}:jit-opt{:?}:debug{}",
-        compile.opt_level(),
-        compile.device_debug()
-    );
-    key.activation_mode = MODE.into();
-    Ok(key)
+        &gemm_protocol(SCHEMA, MODE),
+        shape.into(),
+    ))
 }
 fn fingerprint(device: &CudaDevice, shape: ProjectionShape) -> Result<String> {
     type Memo = Mutex<BTreeMap<(String, ProjectionShape), String>>;

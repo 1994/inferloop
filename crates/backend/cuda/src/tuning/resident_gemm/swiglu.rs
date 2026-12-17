@@ -91,7 +91,7 @@ fn verified(
     if config == baseline() {
         return Ok(config);
     }
-    let shape = [key.m, key.n, key.k];
+    let shape = key.shape.dims();
     let binding = (key.clone(), Binding::new(weights, scales, shape)?, config);
     let accepted = proofs()
         .lock()
@@ -161,7 +161,7 @@ impl TunableFamily for SwigluFamily<'_> {
     }
 
     fn is_persistable(&self, key: &Self::Key) -> bool {
-        key.driver_build.as_ref().is_some_and(|s| !s.is_empty())
+        key.is_persistable()
     }
 
     fn hardware_default(&self, _hw: &HardwareContext) -> Self::Choice {
@@ -280,7 +280,7 @@ fn tune_with_hw(
     session: &ResidentTuningSession,
     hw: Option<&HardwareContext>,
 ) -> Result<Option<Entry>> {
-    let shape = [key.m, key.n, key.k];
+    let shape = key.shape.dims();
     session.plan_projection(ProjectionKind::Swiglu, shape, search_trials(shape))?;
     let _search = session.projection_search()?;
     if session.exhausted(&key) {

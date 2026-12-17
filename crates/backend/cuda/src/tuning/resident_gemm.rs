@@ -8,6 +8,7 @@ pub(crate) use super::measure::{measure_cold_warm, require_release_jit, times_va
 use super::projection_budget::{
     GEMM_RANK, ProjectionKind, ProjectionShape, SearchBudget, SearchScope,
 };
+use super::scope::ScenarioKey;
 use super::search::{self, Protocol, Record};
 use super::store::TuningStore;
 #[cfg(test)]
@@ -30,7 +31,7 @@ use crate::tuning::tiles::{
     feasible_column_tiles, feasible_row_tiles, rank_tiles_for_hardware,
 };
 use crate::{
-    device::{CudaDevice, DeviceProfile, device_error},
+    device::{CudaDevice, device_error},
     mlp::ProjectionWeight,
 };
 use infer_core::{Error, Result};
@@ -266,49 +267,40 @@ impl ResidentTuningSession {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ResidentGemmKey {
-    pub hardware: String,
-    pub driver_version: u32,
-    /// Missing driver build forbids persistent decisions; process-local reuse remains safe.
-    #[serde(default)]
-    pub driver_build: Option<String>,
-    pub kernel_schema: String,
-    /// Canonical quantizer and candidate Tile IR identities, including the assembler build.
-    #[serde(default)]
-    pub kernel_fingerprint: String,
-    pub activation_mode: String,
+/// Rows, columns and inner dimension of a measured projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct GemmShape {
     pub m: usize,
     pub n: usize,
     pub k: usize,
 }
 
-impl ResidentGemmKey {
-    pub(super) fn new(
-        profile: &DeviceProfile,
-        driver_version: u32,
-        shape: [usize; GEMM_RANK],
-        driver_build: Option<String>,
-        kernel_fingerprint: String,
-    ) -> Result<Self> {
-        let [m, n, k] = shape;
-        let compile = JitOptions::default();
-        Ok(Self {
-            hardware: serde_json::to_string(profile).map_err(device_error)?,
-            driver_version,
-            driver_build,
-            kernel_fingerprint,
-            kernel_schema: format!(
-                "{KERNEL_SCHEMA}:jit-opt{:?}:debug{}",
-                compile.opt_level(),
-                compile.device_debug()
-            ),
-            activation_mode: ACTIVATION_MODE.into(),
-            m,
-            n,
-            k,
-        })
+impl GemmShape {
+    /// The dimensions in `[m, n, k]` order.
+    #[must_use]
+    pub const fn dims(self) -> [usize; GEMM_RANK] {
+        [self.m, self.n, self.k]
     }
+}
+
+impl From<[usize; GEMM_RANK]> for GemmShape {
+    fn from([m, n, k]: [usize; GEMM_RANK]) -> Self {
+        Self { m, n, k }
+    }
+}
+
+/// Device, kernel identities, protocol and shape of a projection record.
+pub type ResidentGemmKey = ScenarioKey<GemmShape>;
+
+/// The protocol of a projection search: `schema` under the release compiler policy, for
+/// `activation` quantization.
+pub(super) fn gemm_protocol(schema: &str, activation: &str) -> String {
+    let compile = JitOptions::default();
+    format!(
+        "{schema}:jit-opt{:?}:debug{}:{activation}",
+        compile.opt_level(),
+        compile.device_debug()
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -482,15 +474,11 @@ fn protocol_for_hardware(
 
 impl ResidentGemmEntry {
     fn valid(&self) -> bool {
-        !self.key.kernel_fingerprint.is_empty()
-            && self
-                .key
-                .driver_build
-                .as_ref()
-                .is_none_or(|build| !build.is_empty())
-            && self
-                .evidence
-                .valid(&protocol(self.key.m, self.key.n), GemmConfig::valid)
+        self.key.current(&native_protocol())
+            && self.evidence.valid(
+                &protocol(self.key.shape.m, self.key.shape.n),
+                GemmConfig::valid,
+            )
     }
 }
 
@@ -622,7 +610,7 @@ fn verified_config(
     key: &ResidentGemmKey,
     selected: GemmConfig,
 ) -> Result<GemmConfig> {
-    let baseline = GemmConfig::baseline(key.m);
+    let baseline = GemmConfig::baseline(key.shape.m);
     if selected == baseline {
         return Ok(baseline);
     }
@@ -652,7 +640,7 @@ fn verified_config(
     // completes its numerical proof; only searches for new performance evidence are time-bounded.
     let started = Instant::now();
     let validate = || -> Result<()> {
-        let shape = [key.m, key.n, key.k];
+        let shape = key.shape.dims();
         let base = Captured::new(device, weight, scale, shape, baseline)?;
         let candidate = Captured::new(device, weight, scale, shape, selected)?;
         base.run(device)?;
@@ -669,7 +657,7 @@ fn verified_config(
     }
     let accepted = result.is_ok();
     remember_verification(weight, verification_key, accepted)?;
-    tracing::debug!(target: "infer::tuning", shape=?[key.m, key.n, key.k], ?selected,
+    tracing::debug!(target: "infer::tuning", shape=?key.shape.dims(), ?selected,
         accepted, elapsed_ms=started.elapsed().as_millis(), "resident GEMM cached choice weight proof");
     Ok(if accepted { selected } else { baseline })
 }
@@ -734,28 +722,17 @@ pub(crate) fn cache_key(device: &CudaDevice, shape: [usize; GEMM_RANK]) -> Resul
     ))
 }
 
+/// The protocol of the native NVFP4 projection search, which FP4 Lt qualifications extend.
+pub(crate) fn native_protocol() -> String {
+    gemm_protocol(KERNEL_SCHEMA, ACTIVATION_MODE)
+}
+
 fn key_with_hardware(
     hw: &HardwareContext,
     kernel_fingerprint: String,
     shape: [usize; GEMM_RANK],
 ) -> ResidentGemmKey {
-    let [m, n, k] = shape;
-    let compile = JitOptions::default();
-    ResidentGemmKey {
-        hardware: hw.hardware_json().to_owned(),
-        driver_version: hw.driver_api(),
-        driver_build: hw.driver_build_owned(),
-        kernel_fingerprint,
-        kernel_schema: format!(
-            "{KERNEL_SCHEMA}:jit-opt{:?}:debug{}",
-            compile.opt_level(),
-            compile.device_debug()
-        ),
-        activation_mode: ACTIVATION_MODE.into(),
-        m,
-        n,
-        k,
-    }
+    ResidentGemmKey::new(hw, kernel_fingerprint, &native_protocol(), shape.into())
 }
 
 struct ResidentGemmFamily<'a> {
@@ -779,7 +756,7 @@ impl TunableFamily for ResidentGemmFamily<'_> {
     }
 
     fn is_persistable(&self, key: &Self::Key) -> bool {
-        key.driver_build.as_ref().is_some_and(|s| !s.is_empty())
+        key.is_persistable()
     }
 
     fn hardware_default(&self, hw: &HardwareContext) -> Self::Choice {
@@ -807,7 +784,7 @@ impl TunableFamily for ResidentGemmFamily<'_> {
         hw: &HardwareContext,
         key: Self::Key,
     ) -> Result<Option<Record<Self::Key, Self::Choice>>> {
-        let baseline = GemmConfig::baseline(key.m);
+        let baseline = GemmConfig::baseline(key.shape.m);
         match tune_with_hw(
             self.device,
             self.weight,
@@ -1015,14 +992,14 @@ fn tune_with_hw(
     session: &ResidentTuningSession,
     hw: &HardwareContext,
 ) -> Result<Option<ResidentGemmEntry>> {
-    let shape = [key.m, key.n, key.k];
+    let shape = key.shape.dims();
     session.plan_projection(ProjectionKind::Fp4, shape, search_trials(shape))?;
     let _search = session.projection_search()?;
     if session.exhausted(&key) {
         return Ok(None);
     }
     require_release_jit("resident")?;
-    let baseline = GemmConfig::baseline_for(key.m, key.n);
+    let baseline = GemmConfig::baseline_for(key.shape.m, key.shape.n);
     let base = Captured::new(device, weight, scale, shape, baseline)?;
     base.run(device)?;
     let expected = device.runtime().read(&base.output)?;
@@ -1036,7 +1013,7 @@ fn tune_with_hw(
         expected: &expected,
     };
     let Some(evidence) = search::run(
-        &protocol_for_hardware(key.m, key.n, hw),
+        &protocol_for_hardware(key.shape.m, key.shape.n, hw),
         || !session.exhausted(&key),
         |config, order| search.trial(config, order),
         |config, error| {

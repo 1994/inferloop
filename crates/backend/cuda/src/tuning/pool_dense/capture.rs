@@ -2,25 +2,24 @@
 use super::{Choice, Key};
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::identity;
-use crate::kernel_source::jit::JitOptions;
 use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::mlp::Matrix;
 use crate::resident::buffers::RowMajor;
 use crate::strategy::LinearTiling;
-use crate::tuning::preparation::driver_build;
+use crate::tuning::hardware::HardwareContext;
 use crate::tuning::projection_budget::ProjectionShape;
-use crate::tuning::resident_gemm::{ResidentGemmKey, kernel_environment};
+use crate::tuning::resident_gemm::{ResidentGemmKey, gemm_protocol, kernel_environment};
 use crate::tuning::tiles::SMALL_GEMM_TILE;
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
 /// Identity covers the original and exact row-tiled reduction kernels and paired protocol.
-const SCHEMA: &str =
+pub(super) const SCHEMA: &str =
     "pool-dense-v1:private-k-order:row1-row4:legacy-mma:ab-ba:cold-warm:full-finite";
 /// Native row-major activation and weight arithmetic.
-const MODE: &str = "f32-bf16-pooled-dense";
+pub(super) const MODE: &str = "f32-bf16-pooled-dense";
 /// Bounded deterministic activation pattern.
 const PERIOD: usize = 131;
 /// Coprime stride visits every activation in the pattern.
@@ -144,20 +143,8 @@ pub(super) fn key(
             .insert(cache, value.clone());
         value
     };
-    let mut native = ResidentGemmKey::new(
-        device.profile()?,
-        CudaDevice::driver_version()?,
-        shape,
-        driver_build(),
-        fingerprint,
-    )?;
-    let compile = JitOptions::default();
-    native.kernel_schema = format!(
-        "{SCHEMA}:jit-opt{:?}:debug{}",
-        compile.opt_level(),
-        compile.device_debug()
-    );
-    native.activation_mode = MODE.into();
+    let hw = HardwareContext::for_device(device)?;
+    let native = ResidentGemmKey::new(&hw, fingerprint, &gemm_protocol(SCHEMA, MODE), shape.into());
     Ok(Key {
         native,
         tile: [tile.rows(), tile.columns()],
