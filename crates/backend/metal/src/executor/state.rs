@@ -2,9 +2,7 @@
 use super::{MetalBackend, MetalDevice, MetalKernels, Sequence};
 use crate::constants::F32_BYTES_U64;
 use infer_core::{Error, ErrorCode, Result, StateId};
-use infer_ir::{
-    BackendKind, ExecutionProgram, KvCacheInspection, ModelIr, OutputReadout, PrecisionPlan,
-};
+use infer_ir::{BackendKind, ExecutionProgram, ModelIr, OutputReadout, PrecisionPlan};
 use infer_spi::{BackendProvider, KernelProvider};
 use metal::Buffer;
 
@@ -79,9 +77,6 @@ impl MetalBackend {
     pub(super) fn empty(&self, capacity: usize, readout: OutputReadout) -> Result<Sequence> {
         self.executor.arena.empty(&self.gpu, capacity, readout)
     }
-    pub(super) fn kv_inspection(&self) -> KvCacheInspection {
-        self.executor.arena.kv_inspection()
-    }
     pub(super) fn grow_pages(
         &mut self,
         id: StateId,
@@ -103,16 +98,6 @@ impl MetalBackend {
     }
 }
 impl MetalBackend {
-    pub(super) fn provider_reuse_prefix(
-        &mut self,
-        id: StateId,
-        tokens: &[u32],
-        maximum: usize,
-    ) -> Result<usize> {
-        self.executor
-            .arena
-            .reuse_prefix(&self.gpu, id, tokens, maximum)
-    }
     pub(super) fn provider_validate_program(
         &self,
         model: &ModelIr,
@@ -171,21 +156,6 @@ impl MetalBackend {
         let sequence = self.empty(capacity, readout)?;
         self.executor.arena.insert_sequence(id, sequence)?;
         Ok(())
-    }
-    pub(super) fn provider_reset_state(&mut self, id: StateId) -> Result<()> {
-        if self.executor.flight.is_busy() {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                "Metal command still in flight",
-            ));
-        }
-        if self.executor.arena.transfers_pending(&self.gpu)? {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                "Metal state transfer still in flight",
-            ));
-        }
-        self.executor.arena.reset(&self.gpu, id)
     }
 }
 

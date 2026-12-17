@@ -1,7 +1,7 @@
 //! `BackendProvider` adaptation; lifecycle helpers live alongside their owning subsystem.
 use super::{MetalBackend, MetalTicket};
 use crate::features;
-use infer_core::{DeviceId, Error, ErrorCode, Result, StateId};
+use infer_core::{DeviceId, Error, Result, StateId};
 use infer_ir::GroupedIntFormat;
 use infer_ir::{
     DType, DeviceBackend, DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming,
@@ -78,7 +78,7 @@ impl BackendProvider for MetalBackend {
         true
     }
     fn identity(&self) -> &str {
-        &self.executor.identity
+        self.executor.identity()
     }
     fn supports_control_checkpoint(&self) -> bool {
         true
@@ -126,12 +126,12 @@ impl BackendProvider for MetalBackend {
         }
     }
     fn state_recipe(&self) -> Option<&infer_ir::StateRecipe> {
-        Some(self.executor.arena.state_recipe())
+        self.executor.state_recipe()
     }
     fn state_reservation_bytes(&self, request: StateReservation<'_>) -> Result<Option<u64>> {
-        Ok(Some(
-            self.state_bytes(request.capacity_tokens, request.readout)?,
-        ))
+        self.executor
+            .state_reservation_bytes(request.capacity_tokens, request.readout)
+            .map(Some)
     }
     fn free_state_bytes(&self) -> Result<Option<u64>> {
         let used = self
@@ -142,17 +142,10 @@ impl BackendProvider for MetalBackend {
         Ok(Some(self.config.memory_bytes.saturating_sub(used)))
     }
     fn kv_cache(&self) -> Option<KvCacheInspection> {
-        if self.executor.arena.has_kv() {
-            Some(self.kv_inspection())
-        } else {
-            None
-        }
+        self.executor.kv_cache()
     }
     fn state_page_growth(&self, state: StateId) -> Result<Option<PageGrowth>> {
-        if !self.executor.arena.has_kv() {
-            return Ok(None);
-        }
-        Ok(Some(self.executor.arena.page_growth(state)?))
+        self.executor.state_page_growth(state)
     }
     fn supports_recompute_preemption(&self) -> bool {
         true
@@ -161,26 +154,21 @@ impl BackendProvider for MetalBackend {
         features::feature(feature)
     }
     fn reusable_prefix_for(&self, state: StateId, tokens: &[u32], maximum: usize) -> usize {
-        self.executor
-            .arena
-            .reusable_prefix_for(state, tokens, maximum)
+        self.executor.reusable_prefix_for(state, tokens, maximum)
     }
     fn reusable_prefix(&self, tokens: &[u32], maximum: usize) -> usize {
-        self.executor.arena.reusable_prefix(tokens, maximum)
+        self.executor.reusable_prefix(tokens, maximum)
     }
     fn reuse_prefix(&mut self, id: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
-        if !self.executor.arena.has_kv() {
-            return Ok(0);
-        }
-        self.provider_reuse_prefix(id, tokens, maximum)
+        self.executor.reuse_prefix(&self.gpu, id, tokens, maximum)
     }
 
     fn set_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.executor.flight.set_waker(wake);
+        self.executor.set_waker(wake);
     }
 
     fn device_timing(&self, ticket: &MetalTicket) -> Option<infer_ir::DeviceTimingSample> {
-        self.executor.flight.device_timing(&ticket.0)
+        self.executor.device_timing(&ticket.0)
     }
 
     fn completion_timing(&self, ticket: &MetalTicket) -> Option<ExecutionTiming> {
@@ -189,10 +177,7 @@ impl BackendProvider for MetalBackend {
             .completion_timing(&self.gpu, &ticket.0, TimingSource::MetalGpu)
     }
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
-        if model != &self.executor.model {
-            return Err(Error::invalid("execution graph model mismatch"));
-        }
-        Ok(self.executor.graph.clone())
+        self.executor.execution_graph(model)
     }
     fn validate_program(&self, model: &ModelIr, p: &ExecutionProgram) -> Result<()> {
         self.provider_validate_program(model, p)
@@ -207,17 +192,11 @@ impl BackendProvider for MetalBackend {
     }
 
     fn reset_state(&mut self, id: StateId) -> Result<()> {
-        self.provider_reset_state(id)
+        self.executor.reset_state(&self.gpu, id)
     }
 
     fn release_state(&mut self, id: StateId) -> Result<()> {
-        if self.executor.flight.has_inflight_state(id) {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                "Metal completion must precede release",
-            ));
-        }
-        self.executor.arena.release_sequence(id)
+        self.executor.release_state(id)
     }
 
     fn submit(
@@ -238,14 +217,10 @@ impl BackendProvider for MetalBackend {
     }
 
     fn recycle_output(&mut self, state: StateId, output: infer_ir::ModelOutput) -> Result<()> {
-        self.executor
-            .completion_pool
-            .recycle_output(&mut self.executor.arena, state, output);
-        Ok(())
+        self.executor.recycle_output(state, output)
     }
     fn recycle_batch(&mut self, outputs: Vec<TaskOutput>) -> Result<()> {
-        self.executor.completion_pool.recycle_batch(outputs);
-        Ok(())
+        self.executor.recycle_batch(outputs)
     }
     fn poll(&mut self, t: &mut MetalTicket) -> Result<Option<Vec<TaskOutput>>> {
         self.provider_poll(t)
