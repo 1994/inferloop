@@ -2,10 +2,8 @@
 use super::{MetalBackend, MetalDevice, MetalKernels, Sequence};
 use crate::constants::F32_BYTES_U64;
 use infer_core::{Error, ErrorCode, Result, StateId};
-use infer_executor::StateArena;
 use infer_ir::{
     BackendKind, ExecutionProgram, KvCacheInspection, ModelIr, OutputReadout, PrecisionPlan,
-    TensorSpec,
 };
 use infer_spi::{BackendProvider, KernelProvider};
 use metal::Buffer;
@@ -68,12 +66,6 @@ impl MetalBackend {
         )?
         .checked_add(self.arena.kv_block_bytes() * self.arena.kv_capacity() as u64)
         .ok_or_else(|| Error::invalid("Metal base budget overflow"))
-    }
-    pub(super) fn state_elements(spec: &TensorSpec, capacity: usize) -> Result<usize> {
-        StateArena::<MetalDevice>::state_elements(spec, capacity)
-    }
-    pub(super) fn hidden_elements(&self, tokens: usize, readout: OutputReadout) -> Result<usize> {
-        self.arena.hidden_elements(tokens, readout)
     }
     pub(super) fn state_bytes(&self, capacity: usize, readout: OutputReadout) -> Result<u64> {
         self.arena.state_bytes(capacity, readout)

@@ -1,97 +1,11 @@
 //! Restore responsibilities.
-use super::{Checkpoint, MetalBackend, MetalDevice, RestoredBlock, SavedSequence, Sequence};
+use super::{Checkpoint, MetalBackend};
 use infer_core::{Error, ErrorCode, Result};
-use infer_ir::{StateKind, TensorStorage};
-use infer_state::blocks::BlockLease;
 use std::collections::BTreeMap;
 use std::mem::swap;
 
 /// Serialized checkpoint bytes tolerated per byte of resident device memory.
 const CHECKPOINT_SIZE_LIMIT_FACTOR: u64 = 16;
-
-impl MetalBackend {
-    pub(in crate::executor) fn restore_sequence(
-        &mut self,
-        saved: &SavedSequence,
-        capacity: usize,
-        shared: &mut BTreeMap<BlockLease, RestoredBlock>,
-    ) -> Result<Sequence> {
-        let states = self.validate_saved_sequence(saved, capacity, shared)?;
-        let readout = saved.readout;
-        let mut s = self.empty(capacity, readout)?;
-        for (at, old) in saved.blocks.iter().enumerate() {
-            let payload = self.saved_page_payload(saved, &states, at);
-            let tokens = saved.tokens
-                [..((at + 1) * self.config.block_size).min(saved.tokens.len())]
-                .to_vec();
-            let lease = if let Some(existing) = shared.get(old) {
-                if existing.payload != payload || existing.tokens != tokens {
-                    return Err(Error::invalid("shared checkpoint page payload differs"));
-                }
-                self.arena.retain_kv_blocks(&[existing.lease])?;
-                existing.lease
-            } else {
-                let lease = self.arena.allocate_kv_blocks(1)?[0];
-                for (id, data) in &payload {
-                    let n = self.config.block_size * self.specs[id].shape[1];
-                    let plane = self.arena.kv_capacity() * n;
-                    let buffer = self
-                        .arena
-                        .kv_buffer(*id)
-                        .ok_or_else(|| Error::invariant("KV pool missing"))?;
-                    MetalDevice::write_kv_idle(
-                        buffer.raw(),
-                        self.kv_element,
-                        lease.index as usize * n,
-                        &data[..n],
-                    )?;
-                    MetalDevice::write_kv_idle(
-                        buffer.raw(),
-                        self.kv_element,
-                        plane + lease.index as usize * n,
-                        &data[n..],
-                    )?;
-                }
-                shared.insert(
-                    *old,
-                    RestoredBlock {
-                        lease,
-                        payload,
-                        tokens,
-                    },
-                );
-                lease
-            };
-            s.blocks.push(lease);
-        }
-        s.table_mirror.fill(u32::MAX);
-        for (at, l) in s.blocks.iter().enumerate() {
-            s.table_mirror[at] = l.index;
-        }
-        MetalDevice::write_indices_idle(s.page_table.raw(), &s.table_mirror)?;
-        for spec in states {
-            let data = &saved.tensors[&spec.id];
-            if matches!(
-                spec.storage,
-                TensorStorage::State {
-                    kind: StateKind::AttentionKv,
-                    ..
-                }
-            ) {
-                continue;
-            }
-            s.tensors.insert(spec.id, self.gpu.upload_metal(data)?);
-        }
-        let mut hidden = vec![0.0; self.hidden_elements(capacity, readout)?];
-        hidden[..saved.hidden.len()].copy_from_slice(&saved.hidden);
-        s.hidden = self.gpu.upload_metal(&hidden)?;
-        if !saved.logits.is_empty() {
-            s.logits = self.gpu.upload_metal(&saved.logits)?;
-        }
-        s.tokens.clone_from(&saved.tokens);
-        Ok(s)
-    }
-}
 
 impl MetalBackend {
     pub(in crate::executor) fn provider_restore_execution_state(
@@ -159,8 +73,17 @@ impl MetalBackend {
         // pages still owned by the current executor.
         let mut staged = self.fresh()?;
         let mut shared = BTreeMap::new();
-        for (id, s) in &saved.sequences {
-            let sequence = staged.restore_sequence(s, s.capacity, &mut shared)?;
+        for (id, saved_sequence) in &saved.sequences {
+            let sequence = infer_executor::restore_sequence(
+                &staged.gpu,
+                &mut staged.arena,
+                &staged.specs,
+                &staged.model,
+                staged.kv_element,
+                saved_sequence,
+                saved_sequence.capacity,
+                &mut shared,
+            )?;
             staged.arena.insert_sequence(*id, sequence)?;
         }
         swap(&mut self.arena, &mut staged.arena);

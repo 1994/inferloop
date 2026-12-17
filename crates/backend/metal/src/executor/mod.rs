@@ -22,11 +22,10 @@ use crate::{MetalKernels, device::MetalDevice};
 use forward::ForwardNode;
 use infer_core::{Error, RequestId, Result, StateId, StepId, TensorId};
 use infer_executor::KvElement;
-use infer_executor::{OutputPool, ProbeRing, StateArena, StepFlight, StepTicket};
+use infer_executor::{Checkpoint, OutputPool, ProbeRing, StateArena, StepFlight, StepTicket};
 use infer_ir::{DataflowGraph, DeviceTimingConfig, KvCacheEncoding, ModelIr, TensorSpec};
 use infer_kernel_api::abi::StorageEncoding;
 use infer_models::{PleHostTable, WeightLoadPlan};
-use infer_state::blocks::BlockLease;
 use metal::Buffer;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, collections::VecDeque, time::Instant};
@@ -106,30 +105,6 @@ impl Default for MetalConfig {
             device_timing: DeviceTimingConfig::default(),
         }
     }
-}
-#[derive(Clone, Serialize, Deserialize)]
-struct SavedSequence {
-    readout: infer_ir::OutputReadout,
-    capacity: usize,
-    tokens: Vec<u32>,
-    tensors: BTreeMap<TensorId, Vec<f32>>,
-    hidden: Vec<f32>,
-    logits: Vec<f32>,
-    blocks: Vec<BlockLease>,
-}
-#[derive(Serialize, Deserialize)]
-struct Checkpoint {
-    identity: String,
-    sequences: BTreeMap<StateId, SavedSequence>,
-    tokens_executed: u64,
-    prefix_hits: u64,
-    block_size: usize,
-    pool_blocks: usize,
-}
-struct RestoredBlock {
-    lease: BlockLease,
-    payload: BTreeMap<TensorId, Vec<f32>>,
-    tokens: Vec<u32>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CommandTrace {

@@ -792,9 +792,6 @@ impl MetalDevice {
             }
         }
     }
-    pub fn write_indices_idle(buffer: &BufferRef, values: &[u32]) -> Result<()> {
-        Self::write_indices_range_idle(buffer, 0, values)
-    }
     pub fn write_indices_range_idle(
         buffer: &BufferRef,
         offset: usize,
@@ -899,6 +896,7 @@ impl MetalDevice {
         Ok(())
     }
     /// Caller holds the executor's completion gate: no GPU writer may be active.
+    #[cfg(test)]
     pub fn read_idle(buffer: &BufferRef, n: usize) -> Result<Vec<f32>> {
         if n.checked_mul(F32_BYTES)
             .is_none_or(|bytes| bytes as u64 > buffer.length())

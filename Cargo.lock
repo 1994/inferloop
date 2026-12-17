@@ -1830,6 +1830,7 @@ dependencies = [
  "infer-gpu-api",
  "infer-ir",
  "infer-state",
+ "serde",
 ]
 
 [[package]]
