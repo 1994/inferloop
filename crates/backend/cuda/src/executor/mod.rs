@@ -25,8 +25,8 @@ use crate::registry::CudaKernels;
 pub use pool::PoolInspection;
 mod state;
 mod validation;
-use crate::resident::dflash2::budget::fixed_bytes;
 use crate::resident::dflash2::{Cursor, Engine};
+use crate::resident::draft_quote::DraftQuote;
 use crate::resident::encoder::{EncoderRunner, EncoderState};
 use crate::{
     loading::{LoadedModel, PooledServingQuote},
@@ -363,9 +363,8 @@ impl CudaExecutor {
         // Rings are sequence state the engine owns outright: fund them before admission.
         let (dflash, state_budget) = match loaded.dflash2() {
             Some(weights) => {
-                let geometry = weights.geometry;
                 let rings = maximum_states;
-                let bytes = fixed_bytes(&geometry, weights.layers.len(), rings)?;
+                let bytes = weights.fixed_bytes(rings)?;
                 if bytes >= state_budget {
                     return Err(Error::from_fault(Fault::DeviceMemoryShort {
                         what: format!(

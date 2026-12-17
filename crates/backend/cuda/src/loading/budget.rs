@@ -13,7 +13,6 @@ use crate::mlp::ProjectionWeight;
 use crate::resident::arena::ActivationArena;
 use crate::resident::attention_mma::node_eligible;
 use crate::resident::capacity::for_model;
-use crate::resident::dflash2::budget::pooled_bytes;
 use crate::resident::fusion_batch;
 use crate::resident::fusion_batch::required_bytes;
 use crate::resident::greedy::TILE_SEARCH;
@@ -378,8 +377,8 @@ impl LoadedModel {
         } else {
             (0, 0, 0)
         };
-        let dflash_bytes = self.dflash_pool_bytes(width, verify, profile)?;
-        Ok((add(pool_bytes, dflash_bytes)?, homes_bytes, worker_bytes))
+        let draft_bytes = self.draft_pool_bytes(width, verify, profile)?;
+        Ok((add(pool_bytes, draft_bytes)?, homes_bytes, worker_bytes))
     }
 
     /// A target home is a state handle: arena, external row, metadata table, readback staging, and prime state.
@@ -411,7 +410,7 @@ impl LoadedModel {
     /// Multi-sequence prompt graphs cover plain text pools; see `build_burst`.
     fn burst_quote_bytes(&self, width: usize, verify: usize, prompt_width: usize) -> Result<u64> {
         if self.draft.is_some()
-            || self.dflash2.is_some()
+            || self.draft_quote.is_some()
             || verify >= 2
             || self.weights.fusion.is_some()
             || self.weights.attention_profile.is_bf16()
@@ -425,25 +424,22 @@ impl LoadedModel {
     }
 
     /// Draft proposal/ingestion pairs at the exact target graph widths.
-    fn dflash_pool_bytes(
+    fn draft_pool_bytes(
         &self,
         width: usize,
         verify: usize,
         profile: &DeviceProfile,
     ) -> Result<u64> {
-        let Some(draft) = &self.dflash2 else {
+        let Some(draft) = &self.draft_quote else {
             return Ok(0);
         };
         let multiprocessors = usize::try_from(profile.multiprocessors)
-            .map_err(|_| Error::invalid("DFlash2 multiprocessor count"))?;
+            .map_err(|_| Error::invalid("draft multiprocessor count"))?;
         narrow_widths(&self.graph, width, verify)
             .into_iter()
             .chain([width])
             .try_fold(0, |bytes, slots| {
-                add(
-                    bytes,
-                    pooled_bytes(&draft.geometry, slots, multiprocessors)?,
-                )
+                add(bytes, draft.pooled_bytes(slots, multiprocessors)?)
             })
     }
 

@@ -7,7 +7,7 @@
 //! the top candidates of every masked row from the target's head and walks the selector lattice.
 //! Rings belong to sequences, not pool slots, because a prompt is ingested before its sequence
 //! is bound to a slot.
-pub mod budget;
+mod budget;
 mod dspine;
 mod weights;
 use crate::kernel_source::kernels as tile_kernels;

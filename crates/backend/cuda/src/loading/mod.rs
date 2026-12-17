@@ -54,7 +54,8 @@ mod phase;
 mod ple;
 mod staging;
 use crate::kernel_source::runtime::Allocation;
-use crate::resident::dflash2::{DraftWeights, budget::fixed_bytes as dflash_fixed_bytes};
+use crate::resident::dflash2::DraftWeights;
+use crate::resident::draft_quote::DraftQuote;
 use crate::resident::encoder::EncoderWeights;
 #[cfg(test)]
 use crate::tuning::machine_table_path;
@@ -206,6 +207,8 @@ pub struct LoadedModel {
     draft: Option<Draft>,
     /// Attached `DFlash2` draft weights, shared by the executor's draft engine.
     dflash2: Option<Arc<DraftWeights>>,
+    /// The draft's admission quote, read without naming its implementation.
+    draft_quote: Option<Arc<dyn DraftQuote>>,
     /// Resident weights for a bidirectional PLE encoder, absent for autoregressive decoders.
     encoder: Option<Arc<EncoderWeights>>,
     /// Host-mapped Engram/PLE table and pinned uploader, present for Qwen4 models with PLE.
@@ -633,6 +636,9 @@ impl LoadedModel {
         let (mut weights, mut draft, tuning) =
             bindings::load(&device, &profile, &mut package, &options, &padding)?;
         let dflash2 = bind_dflash2(&device, &mut package, &weights)?;
+        let draft_quote = dflash2
+            .as_ref()
+            .map(|draft| Arc::clone(draft) as Arc<dyn DraftQuote>);
         resolve_prompt_geometry(
             &package.graph,
             &profile,
@@ -656,7 +662,7 @@ impl LoadedModel {
                     draft.as_ref(),
                     &profile,
                 )?,
-                extra_state_reserve_bytes: dflash_reserve_bytes(dflash2.as_deref(), &profile)?,
+                extra_state_reserve_bytes: draft_reserve_bytes(draft_quote.as_deref(), &profile)?,
             }
         } else {
             PleBudget::default()
@@ -670,6 +676,7 @@ impl LoadedModel {
             weights,
             draft,
             dflash2,
+            draft_quote,
             encoder: None,
             ple,
             vision,
@@ -731,6 +738,7 @@ impl LoadedModel {
             weights,
             draft: None,
             dflash2: None,
+            draft_quote: None,
             encoder: Some(encoder),
             ple: None,
             vision: None,
@@ -1467,15 +1475,9 @@ fn bind_vision(
     LoadedVision::bind(device, package)
 }
 
-fn dflash_reserve_bytes(dflash2: Option<&DraftWeights>, profile: &DeviceProfile) -> Result<u64> {
-    dflash2
-        .map(|draft| {
-            dflash_fixed_bytes(
-                &draft.geometry,
-                draft.layers.len(),
-                profile.resident_states(),
-            )
-        })
+fn draft_reserve_bytes(draft: Option<&dyn DraftQuote>, profile: &DeviceProfile) -> Result<u64> {
+    draft
+        .map(|draft| draft.fixed_bytes(profile.resident_states()))
         .transpose()
         .map(Option::unwrap_or_default)
 }

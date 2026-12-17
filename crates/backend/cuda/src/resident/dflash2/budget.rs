@@ -1,9 +1,10 @@
 //! Device tensors retained by the draft engine, before any graph is captured.
-use super::weights::Geometry;
+use super::weights::{DraftWeights, Geometry};
 use super::{
     DRAFT_MMA_SPLIT_SCRATCH_WIDTH, KEY_TILE, PROMPT_ROWS, ROW_FIELDS, ROW_TILE, SLOT_FIELDS,
     TOP_BLOCK, exact_topk_id_elements, split_plan,
 };
+use crate::resident::draft_quote::DraftQuote;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::MAX_DENSE_SEGMENT_ROWS;
 use std::collections::BTreeSet;
@@ -61,7 +62,7 @@ pub(super) fn ingest_bytes(g: &Geometry, rows: usize) -> Result<u64> {
 }
 
 /// Rings plus prompt ingestion, charged once before request admission.
-pub fn fixed_bytes(g: &Geometry, layers: usize, rings: usize) -> Result<u64> {
+pub(super) fn fixed_bytes(g: &Geometry, layers: usize, rings: usize) -> Result<u64> {
     let ring = g
         .window
         .checked_add(g.block)
@@ -168,11 +169,21 @@ pub(super) fn propose_bytes(g: &Geometry, slots: usize, multiprocessors: usize) 
 }
 
 /// One proposal and verified ingestion pair at a captured slot width.
-pub fn pooled_bytes(g: &Geometry, slots: usize, multiprocessors: usize) -> Result<u64> {
+pub(super) fn pooled_bytes(g: &Geometry, slots: usize, multiprocessors: usize) -> Result<u64> {
     let rows = slots
         .checked_mul(g.block)
         .ok_or_else(|| Error::invalid("DFlash2 ingestion rows overflow"))?;
     propose_bytes(g, slots, multiprocessors)?
         .checked_add(ingest_bytes(g, rows)?)
         .ok_or_else(|| Error::invalid("DFlash2 pool size overflow"))
+}
+
+impl DraftQuote for DraftWeights {
+    fn fixed_bytes(&self, states: usize) -> Result<u64> {
+        fixed_bytes(&self.geometry, self.layers.len(), states)
+    }
+
+    fn pooled_bytes(&self, slots: usize, multiprocessors: usize) -> Result<u64> {
+        pooled_bytes(&self.geometry, slots, multiprocessors)
+    }
 }
