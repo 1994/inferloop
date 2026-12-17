@@ -61,10 +61,10 @@ impl MetalBackend {
     }
     pub(super) fn base_bytes(&self) -> Result<u64> {
         fixed_device_bytes(
-            self.weights.values(),
-            self.scratch_bytes,
+            self.executor.backend.weights.values(),
+            self.executor.backend.scratch_bytes,
             self.executor.greedy.raw().length(),
-            self.config.prefix_cache_bytes,
+            self.executor.backend.config.prefix_cache_bytes,
         )?
         .checked_add(
             self.executor.arena.kv_block_bytes() * self.executor.arena.kv_capacity() as u64,
@@ -148,10 +148,10 @@ impl MetalBackend {
         let required = self.state_bytes(capacity, readout)?;
         if self
             .base_bytes()?
-            .checked_add(self.config.probe_bytes)
+            .checked_add(self.executor.backend.config.probe_bytes)
             .and_then(|n| n.checked_add(self.inspect().reserved_bytes))
             .and_then(|n| n.checked_add(required))
-            .is_none_or(|n| n > self.config.memory_bytes)
+            .is_none_or(|n| n > self.executor.backend.config.memory_bytes)
         {
             return Err(Error::new(
                 ErrorCode::Capacity,

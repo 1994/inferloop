@@ -129,7 +129,7 @@ struct EncodedOp {
     timestamp_ns: u64,
 }
 pub struct MetalTicket(pub(crate) StepTicket<MetalDevice>);
-pub struct MetalBackend {
+pub struct MetalStepBackend {
     resources: infer_spi::ResourcePool,
     weights: BTreeMap<TensorId, Buffer>,
     slots: BTreeMap<TensorId, usize>,
@@ -153,7 +153,6 @@ pub struct MetalBackend {
     scratch: Vec<Buffer>,
     dummy: Buffer,
     config: MetalConfig,
-    executor: Executor<MetalDevice>,
     traces: VecDeque<EncodedOp>,
     trace_dropped: u64,
     commands: VecDeque<CommandTrace>,
@@ -161,6 +160,9 @@ pub struct MetalBackend {
     timer: timing::DeviceTimer,
     /// Reused access record of a concurrent pass, kept between steps for its capacity.
     hazards: hazards::Hazards,
+}
+pub struct MetalBackend {
+    executor: Executor<MetalDevice, MetalStepBackend>,
 }
 fn bytes(n: usize) -> Result<u64> {
     (n as u64)

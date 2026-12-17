@@ -136,13 +136,15 @@ impl MetalBackend {
             return Ok(None);
         };
         let table = self
+            .executor
+            .backend
             .ple_table
             .as_ref()
             .ok_or_else(|| Error::invalid("PLE capability requires a loaded PLE host table"))?;
         let width = ple.width();
         let total_rows: usize = runs.iter().map(|run| run.chunk.len()).sum();
-        let mut floats = take(&mut self.ple_scratch);
-        let mut word_buf = take(&mut self.ple_words);
+        let mut floats = take(&mut self.executor.backend.ple_scratch);
+        let mut word_buf = take(&mut self.executor.backend.ple_words);
         floats.resize(width, 0.0);
         word_buf.clear();
         word_buf.reserve(total_rows * width);
@@ -176,16 +178,16 @@ impl MetalBackend {
                 word_buf.extend(floats.iter().map(|v| v.to_bits()));
             }
         }
-        let offset = self.step_tables.push(&word_buf)?;
-        self.ple_scratch = floats;
-        self.ple_words = word_buf;
+        let offset = self.executor.backend.step_tables.push(&word_buf)?;
+        self.executor.backend.ple_scratch = floats;
+        self.executor.backend.ple_words = word_buf;
         Ok(Some(offset))
     }
 
     /// Writes one pass's row, run, page and state-address tables into the step arena.
     fn pass_tables(&mut self, runs: &[PassRun<'_>]) -> Result<PassTables> {
         let single = runs.len() == 1;
-        let mut words = take(&mut self.table_scratch);
+        let mut words = take(&mut self.executor.backend.table_scratch);
         let mut bases = Vec::with_capacity(runs.len());
         words.clear();
         for run in runs {
@@ -203,8 +205,8 @@ impl MetalBackend {
             (self.page_table_buffer(runs[0].task.state)?, 0)
         } else {
             (
-                self.step_tables.buffer.clone(),
-                self.step_tables.push(&words)?,
+                self.executor.backend.step_tables.buffer.clone(),
+                self.executor.backend.step_tables.push(&words)?,
             )
         };
         words.clear();
@@ -234,8 +236,8 @@ impl MetalBackend {
             run_words.extend_from_slice(&RunInfo { first_row, rows }.words());
             first_row += rows;
         }
-        let rows = self.step_tables.push(&words)?;
-        let runs_offset = self.step_tables.push(&run_words)?;
+        let rows = self.executor.backend.step_tables.push(&words)?;
+        let runs_offset = self.executor.backend.step_tables.push(&run_words)?;
         let ple_offset = self.stage_ple_rows(runs)?;
         let mut states = Vec::with_capacity(self.executor.graph.nodes.len());
         let mut resident = Vec::new();
@@ -267,13 +269,13 @@ impl MetalBackend {
                 }
                 resident.push(buffer.raw().clone());
             }
-            states.push(Some(self.step_tables.push(&words)?));
+            states.push(Some(self.executor.backend.step_tables.push(&words)?));
         }
-        self.table_scratch = words;
+        self.executor.backend.table_scratch = words;
         Ok(PassTables {
             pages,
             pages_offset,
-            tables: self.step_tables.buffer.clone(),
+            tables: self.executor.backend.step_tables.buffer.clone(),
             rows,
             runs: runs_offset,
             states,
@@ -283,6 +285,22 @@ impl MetalBackend {
 
     /// Encodes one pass; returns the dispatch count. Token rows of a multi-sequence pass are one
     /// per sequence.
+    fn logits_requested(&self, runs: &[PassRun<'_>]) -> bool {
+        self.executor.graph.logits.is_some()
+            && runs.iter().any(|run| {
+                run.chunk.end == run.task.tokens.len()
+                    && !matches!(
+                        run.task.tokens.readout(),
+                        OutputReadout::None | OutputReadout::Pooled(_)
+                    )
+                    || self.executor.backend.config.prefix_cache_bytes > 0
+                        && run
+                            .chunk
+                            .end
+                            .is_multiple_of(self.executor.backend.config.block_size)
+            })
+    }
+
     pub(super) fn encode_pass(
         &mut self,
         command: &metal::CommandBufferRef,
@@ -299,16 +317,7 @@ impl MetalBackend {
         }
         let rows = super::u32_size(runs.iter().map(|run| run.chunk.len()).sum())?;
         let run_count = super::u32_size(runs.len())?;
-        let logits = self.executor.graph.logits.is_some()
-            && runs.iter().any(|run| {
-                run.chunk.end == run.task.tokens.len()
-                    && !matches!(
-                        run.task.tokens.readout(),
-                        OutputReadout::None | OutputReadout::Pooled(_)
-                    )
-                    || self.config.prefix_cache_bytes > 0
-                        && run.chunk.end.is_multiple_of(self.config.block_size)
-            });
+        let logits = self.logits_requested(runs);
         let tables = self.pass_tables(runs)?;
         let probes = single
             .then(|| self.probe_buffer(runs[0].task.state))
@@ -317,23 +326,28 @@ impl MetalBackend {
         let mut pass = NodePasses {
             open: None,
             timed: false,
-            hazards: take(&mut self.hazards),
+            hazards: take(&mut self.executor.backend.hazards),
         };
         for (index, ((node, prepared), compiled)) in self
             .executor
             .graph
             .nodes
             .iter()
-            .zip(&self.forward_nodes)
+            .zip(&self.executor.backend.forward_nodes)
             .zip(&program.operations)
             .enumerate()
         {
             if prepared.head.is_some() && !logits {
                 continue;
             }
-            let timestamp_ns = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let timestamp_ns = u64::try_from(self.executor.backend.origin.elapsed().as_nanos())
+                .unwrap_or(u64::MAX);
             let start = Instant::now();
-            let compute = pass.open(command, &tables.resident, self.timer.time_node(index))?;
+            let compute = pass.open(
+                command,
+                &tables.resident,
+                self.executor.backend.timer.time_node(index),
+            )?;
             let full = RowSpan {
                 rows,
                 first_row: 0,
@@ -352,7 +366,7 @@ impl MetalBackend {
                 });
             let encoded =
                 self.encode_node(compute, prepared, &tables, index, span, &mut pass.hazards)?;
-            self.timer.encoded(index, encoded);
+            self.executor.backend.timer.encoded(index, encoded);
             dispatches += encoded;
             if let Some(probes) = &probes
                 && let Some(layer) = self.executor.probes.layers().get(&node.id)
@@ -361,7 +375,8 @@ impl MetalBackend {
                 for (row, position) in runs[0].chunk.clone().enumerate() {
                     MetalDevice::copy_range(
                         command,
-                        &self.scratch[self.slots[&node.outputs[0]]],
+                        &self.executor.backend.scratch
+                            [self.executor.backend.slots[&node.outputs[0]]],
                         row * self.executor.model.hidden_size,
                         probes,
                         (position * self.executor.model.mixers.len() + layer)
@@ -372,9 +387,9 @@ impl MetalBackend {
             }
             let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
             record_pass_traces(
-                &mut self.traces,
-                &mut self.trace_dropped,
-                self.config.trace_capacity,
+                &mut self.executor.backend.traces,
+                &mut self.executor.backend.trace_dropped,
+                self.executor.backend.config.trace_capacity,
                 runs,
                 step.id,
                 index,
@@ -385,7 +400,7 @@ impl MetalBackend {
             );
         }
         pass.close();
-        self.hazards = take(&mut pass.hazards);
+        self.executor.backend.hazards = take(&mut pass.hazards);
         self.encode_readouts(command, runs, logits)?;
         Ok(dispatches)
     }

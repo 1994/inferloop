@@ -52,17 +52,17 @@ impl BackendProvider for MetalBackend {
     fn execution_profile(&self) -> Option<infer_ir::ExecutionProfileInspection> {
         Some(infer_ir::ExecutionProfileInspection {
             concurrency: None,
-            prefill_width: self.config.prefill_chunk_tokens,
+            prefill_width: self.executor.backend.config.prefill_chunk_tokens,
             pooled_prefill_width: None,
             batch_width: 1,
             draft_depth: 0,
-            automatic_prefill: !self.config.explicit_prefill_chunk,
-            arena_budget_bytes: self.scratch_bytes,
+            automatic_prefill: !self.executor.backend.config.explicit_prefill_chunk,
+            arena_budget_bytes: self.executor.backend.scratch_bytes,
             attention_profile: String::new(),
             precise_prefix_positions: None,
-            kernel_dispatches: self.kernel_dispatches.clone(),
+            kernel_dispatches: self.executor.backend.kernel_dispatches.clone(),
             vendor_libraries: Vec::new(),
-            compile_report: self.compile_report.clone(),
+            compile_report: self.executor.backend.compile_report.clone(),
         })
     }
     type Ticket = MetalTicket;
@@ -70,7 +70,7 @@ impl BackendProvider for MetalBackend {
         &mut self,
         command: infer_spi::ResourceCommand,
     ) -> Result<infer_spi::ResourceTicket> {
-        let (ticket, reply) = self.resources.channel()?;
+        let (ticket, reply) = self.executor.backend.resources.channel()?;
         let _ = reply.send(infer_spi::execute_resource(self, command));
         Ok(ticket)
     }
@@ -93,7 +93,7 @@ impl BackendProvider for MetalBackend {
             name: self.device_name().to_owned(),
             architecture: "metal".into(),
             pci_address: None,
-            memory_bytes: self.config.memory_bytes,
+            memory_bytes: self.executor.backend.config.memory_bytes,
         })
     }
     fn kernel_matrix(&self) -> Option<HardwareKernelMatrix> {
@@ -119,7 +119,7 @@ impl BackendProvider for MetalBackend {
             }),
             device: DeviceId::ONE,
             compute_dtypes: vec![DType::F32],
-            memory_bytes: self.config.memory_bytes,
+            memory_bytes: self.executor.backend.config.memory_bytes,
             unified_memory: true,
             profiling: true,
             speculation: infer_ir::SpeculationCapability::default(),
@@ -136,10 +136,16 @@ impl BackendProvider for MetalBackend {
     fn free_state_bytes(&self) -> Result<Option<u64>> {
         let used = self
             .base_bytes()?
-            .checked_add(self.config.probe_bytes)
+            .checked_add(self.executor.backend.config.probe_bytes)
             .and_then(|n| n.checked_add(self.inspect().reserved_bytes))
             .ok_or_else(|| Error::invalid("Metal state budget overflow"))?;
-        Ok(Some(self.config.memory_bytes.saturating_sub(used)))
+        Ok(Some(
+            self.executor
+                .backend
+                .config
+                .memory_bytes
+                .saturating_sub(used),
+        ))
     }
     fn kv_cache(&self) -> Option<KvCacheInspection> {
         self.executor.kv_cache()

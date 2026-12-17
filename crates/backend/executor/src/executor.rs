@@ -34,7 +34,7 @@ pub struct RuntimeState<D: Device> {
 
 /// Core state an executor owns between steps: arena, flight, readout buffers, probes and the
 /// greedy readout buffer.
-pub struct Executor<D: Device> {
+pub struct Executor<D: Device, K> {
     pub device: D,
     pub arena: StateArena<D>,
     pub flight: StepFlight,
@@ -45,15 +45,17 @@ pub struct Executor<D: Device> {
     pub graph: DataflowGraph,
     pub specs: BTreeMap<TensorId, TensorSpec>,
     pub identity: String,
+    pub backend: K,
     kv_element: KvElement,
 }
 
-impl<D: Device> Executor<D> {
+impl<D: Device, K> Executor<D, K> {
     /// # Errors
     /// Rejects an arena whose KV element width disagrees with `kv_element`.
     pub fn new(
         runtime: RuntimeState<D>,
         binding: ModelBinding,
+        backend: K,
         kv_element: KvElement,
     ) -> Result<Self> {
         let RuntimeState {
@@ -80,6 +82,7 @@ impl<D: Device> Executor<D> {
             graph: binding.graph,
             specs: binding.specs,
             identity: binding.identity,
+            backend,
             kv_element,
         })
     }
@@ -90,7 +93,7 @@ impl<D: Device> Executor<D> {
         self.kv_element
     }
 }
-impl<D: IdleBufferIo> Executor<D> {
+impl<D: IdleBufferIo, K> Executor<D, K> {
     #[must_use]
     pub fn identity(&self) -> &str {
         &self.identity

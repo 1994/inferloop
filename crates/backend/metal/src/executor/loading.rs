@@ -2,7 +2,7 @@ use super::hazards::Hazards;
 use super::pass::StepTables;
 use super::state::fixed_device_bytes;
 use super::timing::DeviceTimer;
-use super::{MetalBackend, MetalConfig, MetalDevice, bytes};
+use super::{MetalBackend, MetalConfig, MetalDevice, MetalStepBackend, bytes};
 use crate::constants::F32_BYTES;
 use crate::constants::F32_BYTES_U64;
 use crate::constants::MAX_DECODE_BATCH;
@@ -451,7 +451,7 @@ impl MetalBackend {
         let dummy = gpu.zeros(1)?;
         let step_tables = StepTables::new(&gpu)?;
         let timer = DeviceTimer::new(&gpu.device, config.device_timing)?;
-        let mut backend = Self {
+        let backend = MetalStepBackend {
             timer,
             hazards: Hazards::default(),
             step_tables,
@@ -469,6 +469,16 @@ impl MetalBackend {
             scratch_bytes,
             dummy,
             config,
+
+            traces: VecDeque::new(),
+            trace_dropped: 0,
+            commands: VecDeque::new(),
+            origin: Instant::now(),
+            forward_nodes: vec![],
+            compile_report: None,
+            kernel_dispatches: Vec::new(),
+        };
+        let mut backend = Self {
             executor: Executor::new(
                 RuntimeState {
                     device: gpu,
@@ -484,22 +494,16 @@ impl MetalBackend {
                     specs,
                     identity: weights.identity,
                 },
+                backend,
                 kv_element,
             )?,
-            traces: VecDeque::new(),
-            trace_dropped: 0,
-            commands: VecDeque::new(),
-            origin: Instant::now(),
-            forward_nodes: vec![],
-            compile_report: None,
-            kernel_dispatches: Vec::new(),
         };
         backend.prepare_forward()?;
         Ok(backend)
     }
     #[must_use]
     pub const fn load_plan(&self) -> &WeightLoadPlan {
-        &self.load_plan
+        &self.executor.backend.load_plan
     }
 }
 

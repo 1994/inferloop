@@ -1037,6 +1037,7 @@ fn executor_rejects_a_kv_element_width_mismatch() -> Result<()> {
                 specs: BTreeMap::new(),
                 identity: "host".to_owned(),
             },
+            (),
             element,
         )
     };

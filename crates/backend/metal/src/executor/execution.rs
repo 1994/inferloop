@@ -70,8 +70,11 @@ impl MetalBackend {
         autoreleasepool(|| {
             let command = self.executor.device.queue.new_command_buffer().to_owned();
             let undo = self.executor.arena.begin_encoding(tasks)?;
-            self.timer
-                .begin_step(&self.executor.device.device, step.role, tasks.len());
+            self.executor.backend.timer.begin_step(
+                &self.executor.device.device,
+                step.role,
+                tasks.len(),
+            );
             let encoded = match self.encode_batch(&command, program, step, tasks) {
                 Ok(encoded) => encoded,
                 Err(error) => {

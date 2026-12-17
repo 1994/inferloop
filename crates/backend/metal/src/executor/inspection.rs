@@ -34,7 +34,7 @@ impl MetalBackend {
             reserved_bytes: reserved,
             allocated_bytes: allocated,
             tokens_executed: self.executor.flight.tokens_executed(),
-            trace_dropped: self.trace_dropped,
+            trace_dropped: self.executor.backend.trace_dropped,
             prefix_hits: self.executor.arena.prefix_hits(),
             prefix_entries: self.executor.arena.kv_prefix_count(),
             prefix_bytes: self.executor.arena.kv_prefix_bytes(),
@@ -46,7 +46,9 @@ impl MetalBackend {
     /// Recent op encodings, oldest first, joined with their graph nodes' tensors.
     #[must_use]
     pub fn traces(&self) -> Vec<OpTrace> {
-        self.traces
+        self.executor
+            .backend
+            .traces
             .iter()
             .filter_map(|op| {
                 let node = self.executor.graph.nodes.get(op.node)?;
@@ -86,14 +88,14 @@ impl MetalBackend {
         if self
             .base_bytes()?
             .checked_add(bytes)
-            .is_none_or(|n| n > self.config.memory_bytes)
+            .is_none_or(|n| n > self.executor.backend.config.memory_bytes)
         {
             return Err(Error::new(
                 ErrorCode::Capacity,
                 "Metal probe budget exhausted",
             ));
         }
-        self.config.probe_bytes = bytes;
+        self.executor.backend.config.probe_bytes = bytes;
         self.executor.arena.set_probe_bytes(bytes);
         self.executor.probes.reset_budget(bytes);
         Ok(())
@@ -104,13 +106,18 @@ impl MetalBackend {
         reason = "Floating-point statistics, normalization, and deterministic sampling intentionally convert bounded counts to floating-point values"
     )]
     pub fn profile(&self) -> serde_json::Value {
-        let first = self.commands.front().map_or(0, |t| t.gpu_start_ns);
+        let first = self
+            .executor
+            .backend
+            .commands
+            .front()
+            .map_or(0, |t| t.gpu_start_ns);
         serde_json::json!({"scope":"Metal GPU command-buffer timing; op trace separately measures CPU encoding",
-            "traceEvents":self.commands.iter().map(|t|serde_json::json!({"name":format!("step:{}",t.step),
+            "traceEvents":self.executor.backend.commands.iter().map(|t|serde_json::json!({"name":format!("step:{}",t.step),
                 "ph":"X","cat":"metal_gpu_command","pid":1,"tid":1,
                 "ts":t.gpu_start_ns.saturating_sub(first) as f64/NANOS_PER_MICROSECOND_F64,"dur":t.gpu_duration_ns as f64/NANOS_PER_MICROSECOND_F64,"args":t})).collect::<Vec<_>>(),
             "op_encoding":self.traces(),"inspection":self.inspect(),"device":self.device_name(),
-            "weight_load":self.load_plan,"execution_layout":{"prefill_chunk_tokens":self.config.prefill_chunk_tokens,
-                "scratch_bytes":self.scratch_bytes,"compute_dtype":"F32","device_depth":1}})
+            "weight_load":self.executor.backend.load_plan,"execution_layout":{"prefill_chunk_tokens":self.executor.backend.config.prefill_chunk_tokens,
+                "scratch_bytes":self.executor.backend.scratch_bytes,"compute_dtype":"F32","device_depth":1}})
     }
 }

@@ -137,11 +137,11 @@ pub(super) struct Readout {
 impl MetalBackend {
     pub(super) fn prepare_forward(&mut self) -> Result<()> {
         let pages = PageGeometry {
-            page_tokens: self.config.block_size,
+            page_tokens: self.executor.backend.config.block_size,
             pool_pages: self.executor.arena.kv_capacity(),
         };
         let caps = BackendProvider::capabilities(self);
-        let precision = inferred_precision(&self.weight_formats);
+        let precision = inferred_precision(&self.executor.backend.weight_formats);
         let (plan, report) = infer_compiler::plan_graph(
             Some(&self.executor.model),
             &self.executor.graph,
@@ -159,10 +159,13 @@ impl MetalBackend {
                 }
             }
         }
-        self.kernel_dispatches =
-            summarize_dispatches(&self.executor.graph.nodes, &prepared, &self.weight_formats);
-        self.compile_report = Some(report);
-        self.forward_nodes = prepared;
+        self.executor.backend.kernel_dispatches = summarize_dispatches(
+            &self.executor.graph.nodes,
+            &prepared,
+            &self.executor.backend.weight_formats,
+        );
+        self.executor.backend.compile_report = Some(report);
+        self.executor.backend.forward_nodes = prepared;
         Ok(())
     }
 
@@ -234,7 +237,7 @@ impl MetalBackend {
         if let NodeArgs::ExpertLinear(expert) = &mut args
             && let Some(scales) = bound
                 .get(EXPERT_BANK_SLOT)
-                .and_then(|bank| self.expert_scales.get(bank))
+                .and_then(|bank| self.executor.backend.expert_scales.get(bank))
         {
             expert.scaled = 1;
             inputs[EXPERT_SCALE_SLOT] = scales.clone();
@@ -299,7 +302,7 @@ impl MetalBackend {
         head: Option<HeadRow>,
         indirect: Vec<Buffer>,
     ) -> ForwardNode {
-        let dummy = Access::buffer(&self.dummy);
+        let dummy = Access::buffer(&self.executor.backend.dummy);
         let state_access = state.map(Access::State);
         let reads = inputs
             .iter()
@@ -328,7 +331,7 @@ impl MetalBackend {
     /// A node whose work an earlier fused run already launched.
     fn absorbed(&self) -> ForwardNode {
         ForwardNode {
-            inputs: from_fn(|_| self.dummy.clone()),
+            inputs: from_fn(|_| self.executor.backend.dummy.clone()),
             dispatches: Vec::new(),
             state: None,
             head: None,
@@ -344,24 +347,32 @@ impl MetalBackend {
         }
         let inputs = from_fn(|i| {
             ids.get(i).map_or_else(
-                || self.dummy.clone(),
+                || self.executor.backend.dummy.clone(),
                 |id| {
-                    self.weights
-                        .get(id)
-                        .map_or_else(|| self.scratch[self.slots[id]].clone(), Clone::clone)
+                    self.executor.backend.weights.get(id).map_or_else(
+                        || self.executor.backend.scratch[self.executor.backend.slots[id]].clone(),
+                        Clone::clone,
+                    )
                 },
             )
         });
         let storage = ids
             .iter()
-            .map(|id| self.weight_formats.get(id).copied().unwrap_or_default())
+            .map(|id| {
+                self.executor
+                    .backend
+                    .weight_formats
+                    .get(id)
+                    .copied()
+                    .unwrap_or_default()
+            })
             .collect();
         Ok((inputs, storage))
     }
 
     fn outputs(&self, ids: &[TensorId]) -> Vec<Buffer> {
         ids.iter()
-            .map(|id| self.scratch[self.slots[id]].clone())
+            .map(|id| self.executor.backend.scratch[self.executor.backend.slots[id]].clone())
             .collect()
     }
 
@@ -486,7 +497,7 @@ impl MetalBackend {
                     ));
                 }
                 let output = if pipeline.writes_state_only() {
-                    self.dummy.clone()
+                    self.executor.backend.dummy.clone()
                 } else if pipeline.shares_output() {
                     previous
                         .clone()
@@ -546,7 +557,7 @@ impl MetalBackend {
                 buffer: &tables.tables,
                 offset,
             },
-            (None, None) => Bound::whole(&self.dummy),
+            (None, None) => Bound::whole(&self.executor.backend.dummy),
         };
         let row_tables = RowTables {
             pages: Bound {
@@ -573,7 +584,7 @@ impl MetalBackend {
                     inputs: &inputs,
                     state,
                     output: &launch.output,
-                    dummy: &self.dummy,
+                    dummy: &self.executor.backend.dummy,
                     tables: row_tables,
                 },
                 span,
@@ -602,7 +613,7 @@ impl MetalBackend {
             .hidden
             .ok_or_else(|| Error::invariant("compiled hidden"))?;
         let hidden_width = self.executor.model.embedding_width();
-        let source = &self.scratch[self.slots[&hidden]];
+        let source = &self.executor.backend.scratch[self.executor.backend.slots[&hidden]];
         if matches!(s.readout, OutputReadout::Pooled(Pooling::Mean)) {
             let width = super::u32_size(hidden_width)?;
             let count = super::u32_size(chunk.len())?;
@@ -617,7 +628,7 @@ impl MetalBackend {
                 scale: inv_count,
             };
             let dispatch = Dispatch::new(Pipeline::PoolMean, &args.words(), hidden_width)?;
-            let dummy = Bound::whole(&self.dummy);
+            let dummy = Bound::whole(&self.executor.backend.dummy);
             let encoder = command.new_compute_command_encoder();
             let result = self.executor.device.encode(
                 encoder,
@@ -626,7 +637,7 @@ impl MetalBackend {
                     inputs: &[source],
                     state: dummy,
                     output: s.hidden.raw(),
-                    dummy: &self.dummy,
+                    dummy: &self.executor.backend.dummy,
                     tables: RowTables {
                         pages: dummy,
                         rows: dummy,
@@ -664,14 +675,19 @@ impl MetalBackend {
                 .ok_or_else(|| Error::invariant("compiled logits"))?;
             MetalDevice::copy_range(
                 command,
-                &self.scratch[self.slots[&id]],
+                &self.executor.backend.scratch[self.executor.backend.slots[&id]],
                 row * self.executor.model.vocab_size,
                 s.logits.raw(),
                 0,
                 self.executor.model.vocab_size,
             )?;
             if let Some(slot) = greedy {
-                self.encode_greedy(command, &self.scratch[self.slots[&id]], row, slot)?;
+                self.encode_greedy(
+                    command,
+                    &self.executor.backend.scratch[self.executor.backend.slots[&id]],
+                    row,
+                    slot,
+                )?;
             }
         }
         Ok(())
@@ -691,7 +707,7 @@ impl MetalBackend {
         };
         let threads = MAX_SIMDGROUPS * SIMD_LANES;
         let dispatch = Dispatch::grouped(Pipeline::GreedyToken, &args.words(), 1, threads)?;
-        let dummy = Bound::whole(&self.dummy);
+        let dummy = Bound::whole(&self.executor.backend.dummy);
         let encoder = command.new_compute_command_encoder();
         let result = self.executor.device.encode(
             encoder,
@@ -700,7 +716,7 @@ impl MetalBackend {
                 inputs: &[logits],
                 state: dummy,
                 output: self.executor.greedy.raw(),
-                dummy: &self.dummy,
+                dummy: &self.executor.backend.dummy,
                 tables: RowTables {
                     pages: dummy,
                     rows: dummy,
@@ -723,12 +739,13 @@ impl MetalBackend {
     /// reusable by a longer or identical prompt, while a wide chunk is no longer split at every
     /// block (each split re-reads every weight).
     pub(super) fn next_chunk(&self, start: usize, end: usize) -> Range<usize> {
-        let maximum = end.min(start.saturating_add(self.config.prefill_chunk_tokens));
-        if self.config.prefix_cache_bytes == 0 {
+        let maximum =
+            end.min(start.saturating_add(self.executor.backend.config.prefill_chunk_tokens));
+        if self.executor.backend.config.prefix_cache_bytes == 0 {
             return start..maximum;
         }
         let limit = if maximum == end { end - 1 } else { maximum };
-        let boundary = limit - limit % self.config.block_size;
+        let boundary = limit - limit % self.executor.backend.config.block_size;
         start..if boundary > start { boundary } else { maximum }
     }
 }

@@ -17,14 +17,14 @@ impl MetalBackend {
             self.executor.graph.clone(),
             self.executor.device.clone(),
             loading::ResidentWeights {
-                buffers: self.weights.clone(),
-                formats: self.weight_formats.clone(),
-                expert_scales: self.expert_scales.clone(),
-                plan: self.load_plan.clone(),
+                buffers: self.executor.backend.weights.clone(),
+                formats: self.executor.backend.weight_formats.clone(),
+                expert_scales: self.executor.backend.expert_scales.clone(),
+                plan: self.executor.backend.load_plan.clone(),
                 identity: self.executor.identity.clone(),
             },
-            self.ple_table.clone(),
-            self.config.clone(),
+            self.executor.backend.ple_table.clone(),
+            self.executor.backend.config.clone(),
         )
     }
 }

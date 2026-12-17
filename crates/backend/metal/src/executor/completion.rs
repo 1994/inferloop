@@ -1,5 +1,5 @@
 //! Completion lifecycle.
-use super::{CommandTrace, MetalBackend, MetalTicket};
+use super::{CommandTrace, MetalBackend, MetalStepBackend, MetalTicket};
 use crate::device::command_timing;
 use infer_core::Result;
 use infer_executor::{CompletedStep, Executor, StepPoll};
@@ -7,13 +7,7 @@ use infer_ir::TaskOutput;
 
 impl MetalBackend {
     pub(super) fn provider_poll(&mut self, t: &mut MetalTicket) -> Result<Option<Vec<TaskOutput>>> {
-        let Self {
-            executor,
-            timer,
-            commands,
-            config,
-            ..
-        } = self;
+        let Self { executor, .. } = self;
         let Executor {
             arena,
             flight,
@@ -22,8 +16,15 @@ impl MetalBackend {
             greedy,
             graph,
             device: gpu,
+            backend,
             ..
         } = executor;
+        let MetalStepBackend {
+            timer,
+            commands,
+            config,
+            ..
+        } = backend;
         flight.poll(
             StepPoll {
                 device: gpu,
