@@ -685,7 +685,7 @@ impl MetalBackend {
             &Bindings {
                 inputs: &[logits],
                 state: dummy,
-                output: &self.greedy,
+                output: self.greedy.raw(),
                 dummy: &self.dummy,
                 tables: RowTables {
                     pages: dummy,

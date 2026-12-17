@@ -3,9 +3,10 @@ mod kernel_optimizations;
 use super::*;
 use crate::constants::{
     ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_THREADS, ATTENTION_SIMDGROUPS, GEMV_OUTPUTS,
-    GEMV_SIMDGROUPS, GREEDY_WORDS, MAX_SIMDGROUPS, SIMD_LANES,
+    GEMV_SIMDGROUPS, MAX_SIMDGROUPS, SIMD_LANES,
 };
 use half::f16;
+use infer_executor::GREEDY_WORDS;
 use infer_format::{dequantize, dequantize_affine, span_bytes, stored_type};
 use infer_ir::{AffineFormat, GROUPED_INT_SPAN};
 use infer_kernel_api::abi::{

@@ -37,8 +37,8 @@ impl MetalBackend {
             prefix_hits: self.arena.prefix_hits(),
             prefix_entries: self.arena.kv_prefix_count(),
             prefix_bytes: self.arena.kv_prefix_bytes(),
-            probe_samples: self.probes.len(),
-            probe_dropped: self.probe_dropped,
+            probe_samples: self.probes.samples().len(),
+            probe_dropped: self.probes.dropped(),
             kv_cache: Some(cache),
         }
     }
@@ -68,10 +68,10 @@ impl MetalBackend {
     }
     #[must_use]
     pub const fn layer_probes(&self) -> &VecDeque<LayerProbe> {
-        &self.probes
+        self.probes.samples()
     }
     pub fn drain_layer_probes(&mut self) -> Vec<LayerProbe> {
-        self.probes.drain(..).collect()
+        self.probes.drain()
     }
     /// # Errors
     /// Returns a conflict error while work is in flight, or a capacity error if the probe budget is insufficient.
@@ -94,8 +94,7 @@ impl MetalBackend {
         }
         self.config.probe_bytes = bytes;
         self.arena.set_probe_bytes(bytes);
-        self.probes.clear();
-        self.probe_dropped = 0;
+        self.probes.reset_budget(bytes);
         Ok(())
     }
     #[must_use]

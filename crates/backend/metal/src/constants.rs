@@ -29,12 +29,6 @@ pub const NANOS_PER_SECOND: f64 = 1e9;
 pub const NANOS_PER_MICROSECOND: u64 = 1000;
 /// Nanoseconds per microsecond as `f64`, for trace timestamp scaling.
 pub const NANOS_PER_MICROSECOND_F64: f64 = 1000.0;
-/// Words one plain-greedy readout writes: the token's bits and an all-finite flag.
-pub const GREEDY_WORDS: usize = 2;
-/// Task metadata a single in-flight ticket can hold.
-pub const MAX_TICKET_TASKS: usize = 64;
-/// Reusable task-output vectors kept in the completion pool.
-pub const COMPLETION_POOL_SIZE: usize = 4;
 /// Prefix entries the KV prefix cache retains at once.
 pub const MAX_PREFIX_ENTRIES: usize = 4096;
 /// Lanes per Apple GPU SIMD group; group kernels index head and state lanes by it.
