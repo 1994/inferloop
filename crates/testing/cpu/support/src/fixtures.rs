@@ -153,6 +153,12 @@ struct Publishing {
     inside_chunk: bool,
 }
 
+pub struct ProtocolTicket {
+    owner: Arc<()>,
+    outputs: Option<Vec<TaskOutput>>,
+    polled: bool,
+}
+
 pub struct ProtocolBackend {
     profile: Option<infer_ir::ExecutionProfileInspection>,
     device: Option<infer_ir::DeviceIdentity>,
@@ -181,6 +187,7 @@ pub struct ProtocolBackend {
     hidden: usize,
     capacity: usize,
     script: Vec<usize>,
+    owner: Arc<()>,
 }
 
 impl ProtocolBackend {
@@ -323,6 +330,7 @@ impl ProtocolBackend {
             hidden: ir.hidden_size,
             capacity: requests,
             script: Vec::new(),
+            owner: Arc::new(()),
         })
     }
 }
@@ -391,7 +399,7 @@ impl BackendProvider for ProtocolBackend {
     fn device_identity(&self) -> Option<infer_ir::DeviceIdentity> {
         self.device.clone()
     }
-    type Ticket = Option<Vec<TaskOutput>>;
+    type Ticket = ProtocolTicket;
     fn identity(&self) -> &str {
         &self.identity
     }
@@ -664,7 +672,11 @@ impl BackendProvider for ProtocolBackend {
                 output,
             });
         }
-        Ok(Some(batch))
+        Ok(ProtocolTicket {
+            owner: self.owner.clone(),
+            outputs: Some(batch),
+            polled: false,
+        })
     }
     fn recycle_output(&mut self, _state: StateId, _output: ModelOutput) -> Result<()> {
         // The double allocates its declared outputs, so a returned buffer needs no bookkeeping.
@@ -674,6 +686,15 @@ impl BackendProvider for ProtocolBackend {
         Ok(())
     }
     fn poll(&mut self, ticket: &mut Self::Ticket) -> Result<Option<Vec<TaskOutput>>> {
-        Ok(ticket.take())
+        if !Arc::ptr_eq(&ticket.owner, &self.owner) {
+            return Err(Error::invariant(
+                "protocol ticket belongs to another backend",
+            ));
+        }
+        if ticket.polled {
+            return Err(Error::invariant("protocol ticket already completed"));
+        }
+        ticket.polled = true;
+        Ok(ticket.outputs.take())
     }
 }

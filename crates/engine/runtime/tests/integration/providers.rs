@@ -145,5 +145,6 @@ fn protocol_backend_passes_shared_backend_conformance_suite() {
     )
     .unwrap();
     let program = engine.program().clone();
-    lifecycle::suite(engine.backend_mut(), &model, &program).unwrap();
+    let mut peer = support::ProtocolBackend::new(4, 4, &model).unwrap();
+    lifecycle::suite_with_peer(engine.backend_mut(), &mut peer, &model, &program).unwrap();
 }
