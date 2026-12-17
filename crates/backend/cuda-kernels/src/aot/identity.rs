@@ -1,15 +1,62 @@
 //! Identities of candidate kernels, which tuning results are keyed by.
 //!
 //! Under `--features fatbin` on Linux, AOT kernels are fixed precompiled artifacts, so each
-//! query returns deterministic `"fatbin:..."` fingerprint strings keyable by `infer-cuda` tuning
-//! caches. Without `fatbin`, each reports unsupported.
+//! query returns a deterministic `"fatbin:<digest>:..."` string keyable by `infer-cuda` tuning
+//! caches. The digest covers the fatbins the family's kernels load from, so a record measured
+//! against other kernel binaries never matches, while a change to an unrelated fatbin keeps it.
+//! Without `fatbin`, each reports unsupported.
 use super::runtime::{DType, Device};
 use crate::contract::{Fp4ScalePlan, GEMM_RANK, GreedyPlan, RECURRENT_RANK};
-#[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-use infer_core::Error;
-use infer_core::Result;
+use infer_core::{Error, Result};
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+use sha2::{Digest, Sha256};
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 use std::any::type_name;
+
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+include!(concat!(env!("OUT_DIR"), "/fatbin_digests.rs"));
+
+/// The fatbins whose kernels each family's tuning measures. A set may name more than its
+/// kernels use, which only re-measures more often; it must not name fewer.
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+const CORE: &[&str] = &["core-ops"];
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+const RECURRENT: &[&str] = &["recurrent-ops"];
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+const PROJECTION: &[&str] = &["projection-ops", "dense-gemv"];
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+const ATTENTION: &[&str] = &[
+    "attention-ops",
+    "simt-attention",
+    "shared-attention",
+    "vector-attention",
+    "vector-attention-combined",
+    "flashinfer-prefill",
+];
+
+/// Bytes of the digest an identity carries.
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+const IDENTITY_DIGEST_BYTES: usize = 16;
+
+/// `fatbin:` and a digest of `artifacts`' bytes, as the build script recorded them, so a record
+/// measured against other kernel binaries never matches.
+/// # Errors
+/// Rejects an artifact this build does not declare.
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+fn binaries(artifacts: &[&str]) -> Result<String> {
+    let mut hash = Sha256::new();
+    for &name in artifacts {
+        let (_, digest) = FATBIN_DIGESTS
+            .iter()
+            .find(|(artifact, _)| *artifact == name)
+            .ok_or_else(|| Error::invariant(format!("fatbin {name} is not part of this build")))?;
+        hash.update(name);
+        hash.update(digest);
+    }
+    let mut digest = [0_u8; IDENTITY_DIGEST_BYTES];
+    digest.copy_from_slice(&hash.finalize()[..IDENTITY_DIGEST_BYTES]);
+    Ok(format!("fatbin:{:032x}", u128::from_be_bytes(digest)))
+}
 
 pub use crate::contract::{AttentionShape, DenseSearch, Fp4Search, SwigluSearch};
 
@@ -31,9 +78,10 @@ pub fn recurrent_wy(
 ) -> Result<Vec<String>> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
     {
+        let binaries = binaries(RECURRENT)?;
         Ok(splits
             .iter()
-            .map(|split| format!("fatbin:recurrent_wy:{shape:?}:{key_run}:{split}"))
+            .map(|split| format!("{binaries}:recurrent_wy:{shape:?}:{key_run}:{split}"))
             .collect())
     }
     #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
@@ -55,11 +103,12 @@ pub fn fp8_candidates(
 ) -> Result<Vec<String>> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
     {
+        let binaries = binaries(PROJECTION)?;
         let mut out = Vec::with_capacity(row_tiles.len() * column_tiles.len() + 1);
-        out.push(format!("fatbin:fp8_quant:{shape:?}:{aux_tile}"));
+        out.push(format!("{binaries}:fp8_quant:{shape:?}:{aux_tile}"));
         for &m in row_tiles {
             for &n in column_tiles {
-                out.push(format!("fatbin:fp8_gemm:{shape:?}:{m}x{n}:{aux_tile}"));
+                out.push(format!("{binaries}:fp8_gemm:{shape:?}:{m}x{n}:{aux_tile}"));
             }
         }
         Ok(out)
@@ -81,14 +130,15 @@ pub fn fp4_candidates(
 ) -> Result<Vec<String>> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
     {
+        let binaries = binaries(PROJECTION)?;
         let mut out = Vec::with_capacity(search.tile_m.len() * search.tile_n.len() + 1);
         out.push(format!(
-            "fatbin:fp4_quant:{shape:?}:{}:{:?}:{:?}",
+            "{binaries}:fp4_quant:{shape:?}:{}:{:?}:{:?}",
             search.group, search.codes_tile, search.scales_tile
         ));
         for &m in search.tile_m {
             for &n in search.tile_n {
-                out.push(format!("fatbin:fp4_gemm:{shape:?}:{m}x{n}"));
+                out.push(format!("{binaries}:fp4_gemm:{shape:?}:{m}x{n}"));
             }
         }
         Ok(out)
@@ -110,9 +160,10 @@ pub fn dense_prompt_candidates(
 ) -> Result<Vec<String>> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
     {
+        let binaries = binaries(PROJECTION)?;
         Ok(tiles
             .iter()
-            .map(|tile| format!("fatbin:dense_prompt:{shape:?}:{tile:?}"))
+            .map(|tile| format!("{binaries}:dense_prompt:{shape:?}:{tile:?}"))
             .collect())
     }
     #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
@@ -132,8 +183,9 @@ pub fn dense_candidates(
 ) -> Result<Vec<String>> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
     {
+        let binaries = binaries(PROJECTION)?;
         Ok(vec![format!(
-            "fatbin:dense:{shape:?}:{}x{}:{}:{:?}:{}:{:?}",
+            "{binaries}:dense:{shape:?}:{}x{}:{}:{:?}:{}:{:?}",
             search.tile_rows,
             search.tile_columns,
             search.shared_rows,
@@ -159,13 +211,14 @@ pub fn swiglu_candidates(
 ) -> Result<Vec<String>> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
     {
+        let binaries = binaries(PROJECTION)?;
         let mut out = Vec::with_capacity(search.tiles.len() + 1);
         out.push(format!(
-            "fatbin:swiglu_quant:{shape:?}:{}:{:?}:{:?}",
+            "{binaries}:swiglu_quant:{shape:?}:{}:{:?}:{:?}",
             search.group, search.codes_tile, search.scales_tile
         ));
         for tile in search.tiles {
-            out.push(format!("fatbin:swiglu_gemm:{shape:?}:{tile:?}"));
+            out.push(format!("{binaries}:swiglu_gemm:{shape:?}:{tile:?}"));
         }
         Ok(out)
     }
@@ -187,9 +240,15 @@ pub fn gated_norm_candidates(
 ) -> Result<Vec<String>> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
     {
+        let binaries = binaries(CORE)?;
         Ok(occupancies
             .iter()
-            .map(|occ| format!("fatbin:gated_norm:{shape:?}:{}:{occ:?}", epsilon.to_bits()))
+            .map(|occ| {
+                format!(
+                    "{binaries}:gated_norm:{shape:?}:{}:{occ:?}",
+                    epsilon.to_bits()
+                )
+            })
             .collect())
     }
     #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
@@ -211,8 +270,9 @@ pub fn exact_recurrence(
 ) -> Result<Vec<String>> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
     {
+        let binaries = binaries(RECURRENT)?;
         Ok(vec![format!(
-            "fatbin:exact_recurrence:{shape:?}:{key_run}:{value_columns}:{metadata_fields}"
+            "{binaries}:exact_recurrence:{shape:?}:{key_run}:{value_columns}:{metadata_fields}"
         )])
     }
     #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
@@ -232,8 +292,9 @@ pub fn attention_candidates<E: DType>(
 ) -> Result<Vec<String>> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
     {
+        let binaries = binaries(ATTENTION)?;
         Ok(vec![format!(
-            "fatbin:attention:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{query_tile:?}",
+            "{binaries}:attention:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{query_tile:?}",
             type_name::<E>(),
             shape.heads,
             shape.kv_heads,
@@ -260,8 +321,9 @@ pub fn attention_candidates<E: DType>(
 pub fn greedy_reductions(_device: &Device, plan: &GreedyPlan) -> Result<String> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
     {
+        let binaries = binaries(CORE)?;
         Ok(format!(
-            "fatbin:greedy:{}:{}:{}:{}",
+            "{binaries}:greedy:{}:{}:{}:{}",
             plan.rows, plan.vocabulary, plan.tile, plan.blocks
         ))
     }
@@ -278,8 +340,9 @@ pub fn greedy_reductions(_device: &Device, plan: &GreedyPlan) -> Result<String> 
 pub fn fp4_scale_swizzle(_device: &Device, plan: &Fp4ScalePlan, out_len: usize) -> Result<String> {
     #[cfg(all(feature = "fatbin", target_os = "linux"))]
     {
+        let binaries = binaries(PROJECTION)?;
         Ok(format!(
-            "fatbin:fp4_scale_swizzle:{}:{}:{}:{out_len}",
+            "{binaries}:fp4_scale_swizzle:{}:{}:{}:{out_len}",
             plan.rows, plan.outputs, plan.columns
         ))
     }

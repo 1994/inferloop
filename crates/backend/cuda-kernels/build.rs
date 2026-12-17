@@ -6,6 +6,7 @@
 
 use std::env;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -78,6 +79,58 @@ fn main() -> BuildResult<()> {
         &out_dir,
     )?;
     build_cmake(&cmake, &build_dir)?;
+    emit_fatbin_digests(&build_dir, &out_dir)
+}
+
+/// FNV-1a 128-bit offset basis and prime.
+const FNV_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+const FNV_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+
+/// Digest of a byte stream; the build only needs to tell builds apart, not resist an attacker.
+struct Fnv(u128);
+
+impl Fnv {
+    fn absorb(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u128::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    /// Absorb `bytes` behind their length, so adjacent fields cannot run together.
+    fn absorb_framed(&mut self, bytes: &[u8]) -> BuildResult<()> {
+        self.absorb(&u64::try_from(bytes.len())?.to_le_bytes());
+        self.absorb(bytes);
+        Ok(())
+    }
+}
+
+/// Write `fatbin_digests.rs` into `out_dir`: the digest of every fatbin the `CMake` build declares,
+/// by artifact name, so a tuning key can name exactly the kernel binaries it measured.
+fn emit_fatbin_digests(build_dir: &Path, out_dir: &Path) -> BuildResult<()> {
+    let manifest = build_dir.join("fatbins.txt");
+    let listed = fs::read_to_string(&manifest)
+        .map_err(|err| format!("failed to read {}: {err}", manifest.display()))?;
+    let mut rows = String::new();
+    for line in listed.lines().filter(|line| !line.is_empty()) {
+        let path = Path::new(line);
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(|| format!("fatbin manifest entry without a UTF-8 name: {line}"))?;
+        let bytes =
+            fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        let mut digest = Fnv(FNV_OFFSET);
+        digest.absorb_framed(&bytes)?;
+        writeln!(rows, "    ({name:?}, \"{:032x}\"),", digest.0)?;
+    }
+    if rows.is_empty() {
+        return Err(format!("{} lists no fatbins", manifest.display()).into());
+    }
+    let source = format!(
+        "/// Digest of each fatbin of this build, by artifact name.\n\
+         pub(crate) const FATBIN_DIGESTS: &[(&str, &str)] = &[\n{rows}];\n"
+    );
+    fs::write(out_dir.join("fatbin_digests.rs"), source)?;
     Ok(())
 }
 

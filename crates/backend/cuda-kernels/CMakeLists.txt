@@ -295,4 +295,9 @@ infer_add_fatbin(NAME cutlass-fmha SOURCE "cutlass-fmha/cutlass_fmha.cu" MIN_SM 
 string(JOIN ",\n" _compile_db_body ${_infer_compile_db_entries})
 file(WRITE "${CMAKE_BINARY_DIR}/compile_commands.json" "[\n${_compile_db_body}\n]\n")
 
+# The fatbins this build declares, one path per line: the build script digests exactly these, so a
+# stale artifact left in the output directory by another branch never changes the digest.
+string(JOIN "\n" _fatbin_manifest ${_infer_all_outputs})
+file(WRITE "${CMAKE_BINARY_DIR}/fatbins.txt" "${_fatbin_manifest}\n")
+
 add_custom_target(infer_fatbins ALL DEPENDS ${_infer_all_outputs})
