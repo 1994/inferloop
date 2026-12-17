@@ -23,9 +23,10 @@ pub mod vision;
 
 pub use attention::{
     AppendBuffers, Attention, DecodeBuffers, DecodePlan, DenseBuffers, DensePlan, GROUPED_ROWS,
-    KvBuffers, KvCache, KvElement, LanesAppendPlan, LanesDecodePlan, POOLED_TABLES, Partials,
-    PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan, PrefillDecodePlan,
-    STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBuffers,
+    KvBuffers, KvCache, KvElement, LanesAppendPlan, LanesDecodePlan, MAX_GROUPED_PARTS,
+    PARTIAL_SCALARS, POOLED_TABLES, Partials, PooledAppendBuffers, PooledDecodeBuffers, PooledPlan,
+    PrefillAppendPlan, PrefillDecodePlan, SPLIT_MAX_PARTS, STACKED_LANE_ROWS, STACKED_ROWS,
+    SplitDecodePlan, VERIFY_LANES, VerifyDecodeBuffers,
 };
 pub use block_residual::{
     AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, HeadClip, LogGain,

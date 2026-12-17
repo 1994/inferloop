@@ -1,10 +1,8 @@
 //! Decode launch geometry derived from hardware occupancy and the attention window.
 
-use crate::constants::ATTENTION_SPLIT_MAX_PARTS;
 use crate::constants::ATTENTION_SPLIT_THRESHOLD;
 pub use infer_cuda_kernels::contract::GROUPED_ROWS;
-/// Upper bound shared with admission's scratch reservation.
-pub const MAX_GROUPED_PARTS: usize = 64;
+use infer_cuda_kernels::contract::{MAX_GROUPED_PARTS, SPLIT_MAX_PARTS};
 const WAVE_NUMERATOR: usize = 3;
 const WAVE_DENOMINATOR: usize = 2;
 
@@ -13,9 +11,7 @@ pub fn partitions(heads: usize, window: Option<usize>, multiprocessors: usize) -
     if window.is_some_and(|tokens| tokens < ATTENTION_SPLIT_THRESHOLD) {
         return 1;
     }
-    let limit = multiprocessors
-        .div_ceil(heads)
-        .clamp(1, ATTENTION_SPLIT_MAX_PARTS);
+    let limit = multiprocessors.div_ceil(heads).clamp(1, SPLIT_MAX_PARTS);
     1 << limit.ilog2()
 }
 

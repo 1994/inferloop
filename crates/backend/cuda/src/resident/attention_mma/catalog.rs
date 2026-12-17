@@ -1,13 +1,12 @@
 //! `FlashInfer` FA2 Tensor-Core prefill numerical profile and hardware candidates.
-use crate::kernel_source::runtime::bf16;
+use super::Arithmetic;
 use crate::resident::ProgramWeights;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Arch;
 use infer_cuda_kernels::contract::catalog::ATTENTION_PREFILL_FLASHINFER_BF16;
-use infer_ir::kernel_catalog::AttentionGeometry;
+use infer_ir::kernel_catalog::{AttentionGeometry, ScratchShape};
 use infer_ir::{DataflowGraph, TensorOp};
 use serde::{Deserialize, Serialize};
-use std::mem::size_of;
 use std::num::NonZeroUsize;
 
 #[cfg(test)]
@@ -20,7 +19,6 @@ pub const HEAD_DIM_64: usize = 64;
 pub const HEAD_DIM_128: usize = 128;
 pub const HEAD_DIM_256: usize = 256;
 pub const OPERANDS: usize = 5;
-pub const USED_WORDS: usize = 8;
 pub const METADATA_FIELDS: usize = 3;
 /// Exact `PrefillTraits::SharedStorage` sizes verified in `flashinfer_prefill.cu`.
 pub const SMEM_D64_BYTES: u32 = 16_384;
@@ -103,23 +101,37 @@ pub const fn shared_memory_bytes(dim: usize) -> Option<u32> {
 /// One 16-bit Q/O pair and one 16-bit K/V pair per program, shared across its attention layers.
 #[cfg(test)]
 pub fn workspace_bytes(capacity: usize, lanes: usize) -> Result<usize> {
-    workspace_bytes_for(capacity, lanes, HEADS * DIM, KV_HEADS * DIM)
+    workspace_bytes_for(
+        Arithmetic::Bf16,
+        capacity,
+        lanes,
+        HEADS * DIM,
+        KV_HEADS * DIM,
+    )
 }
 
-/// Sized scratch bytes for arbitrary `q_width = heads * dim` and `kv_width = kv_heads * dim`.
+/// Staging bytes the `FlashInfer` prefill allocates at `capacity` cached tokens and `lanes` rows
+/// for the widest `q_width = heads * dim` and `kv_width = kv_heads * dim`, from the formula the
+/// prefill cell of `arithmetic` declares for admission.
 pub fn workspace_bytes_for(
+    arithmetic: Arithmetic,
     capacity: usize,
     lanes: usize,
     q_width: usize,
     kv_width: usize,
 ) -> Result<usize> {
-    let pair_bytes = 2usize * size_of::<bf16>();
-    capacity
-        .checked_mul(kv_width)
-        .and_then(|n| n.checked_add(lanes.checked_mul(q_width)?))
-        .and_then(|n| n.checked_mul(pair_bytes))
-        .and_then(|n| n.checked_add(USED_WORDS * size_of::<i32>()))
-        .ok_or_else(|| Error::invalid("MMA attention workspace size overflow"))
+    let quote = arithmetic.cell().scratch().quote(ScratchShape {
+        query_heads: q_width,
+        kv_heads: kv_width,
+        head_dim: 1,
+        lanes,
+    })?;
+    let capacity = u64::try_from(capacity).map_err(|_| overflow())?;
+    usize::try_from(quote.at(capacity)?).map_err(|_| overflow())
+}
+
+fn overflow() -> Error {
+    Error::invalid("MMA attention workspace size overflow")
 }
 
 /// Maximum `(query_heads * dim, kv_heads * dim)` across eligible dense attention nodes in `graph`.

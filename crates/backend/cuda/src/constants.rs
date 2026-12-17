@@ -16,8 +16,6 @@ pub const MID_PREFILL_LANES: usize = 64;
 pub const KV_CACHE_RANK: usize = 3;
 /// Minimum KV span where split decoding amortizes its reduction.
 pub const ATTENTION_SPLIT_THRESHOLD: usize = 1024;
-/// Maximum split attention partitions and their scratch budget.
-pub const ATTENTION_SPLIT_MAX_PARTS: usize = 16;
 /// External hidden, embedding and two normalized rows used by draft fusion.
 pub const MTP_FUSION_ROWS: u64 = 4;
 /// Maximum row count before MMA replaces the vocabulary GEMV path.

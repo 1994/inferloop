@@ -13,6 +13,13 @@ pub const GROUPED_ROWS: usize = 16;
 pub const STACKED_ROWS: usize = 32;
 /// Rows each verification lane owns in the stacked query tile.
 pub const STACKED_LANE_ROWS: usize = 8;
+/// Most partitions a single-sequence split decode divides the context into.
+pub const SPLIT_MAX_PARTS: usize = 16;
+/// Most partitions a grouped decode or verification divides the context into, independent of
+/// the device so scratch never depends on the multiprocessor count.
+pub const MAX_GROUPED_PARTS: usize = 64;
+/// Reduction values per partial row beside its numerator: the running maximum and sum.
+pub const PARTIAL_SCALARS: usize = 2;
 /// Lanes of one verification step sharing a grouped launch.
 pub const VERIFY_LANES: usize = 3;
 /// Fields of a dense attention tile choice: query rows, key rows, pipelining.

@@ -1,5 +1,6 @@
 //! Static declaration of one kernel implementation: what it computes, under which numeric
 //! contract and geometry, and what a device must provide to run it.
+use super::scratch::ScratchFormula;
 use crate::hardware::{ComputeCapability, KvCacheEncoding, VendorLib};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -372,7 +373,7 @@ pub enum CellRequirements {
 /// One implementation, as its provider declares it.
 ///
 /// Built with [`KernelCell::new`] and chained declarations ([`Self::serves`], [`Self::reads_kv`],
-/// [`Self::accepts`], [`Self::loads`]); fields are private so
+/// [`Self::accepts`], [`Self::loads`], [`Self::allocates`]); fields are private so
 /// every cell is declared the same way and validated by the catalog that holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelCell {
@@ -386,6 +387,7 @@ pub struct KernelCell {
     geometry: CellGeometry,
     requires: CellRequirements,
     artifact: Option<&'static str>,
+    scratch: ScratchFormula,
 }
 
 impl KernelCell {
@@ -410,6 +412,7 @@ impl KernelCell {
             geometry: CellGeometry::ANY,
             requires,
             artifact: None,
+            scratch: ScratchFormula::None,
         }
     }
 
@@ -443,6 +446,13 @@ impl KernelCell {
             artifact: Some(name),
             ..self
         }
+    }
+
+    /// Scratch the cell allocates beyond the activation arena, which admission prices from the
+    /// same formula; the default allocates none.
+    #[must_use]
+    pub const fn allocates(self, scratch: ScratchFormula) -> Self {
+        Self { scratch, ..self }
     }
 
     #[must_use]
@@ -495,5 +505,10 @@ impl KernelCell {
     #[must_use]
     pub const fn artifact(&self) -> Option<&'static str> {
         self.artifact
+    }
+
+    #[must_use]
+    pub const fn scratch(&self) -> ScratchFormula {
+        self.scratch
     }
 }

@@ -1,4 +1,5 @@
 use super::super::decode::{grouped_parts, grouped_parts_for, partitions};
+use infer_cuda_kernels::contract::MAX_GROUPED_PARTS;
 #[test]
 fn partition_tree_obeys_hardware_and_window_without_storage_capacity() {
     assert_eq!(partitions(16, Some(512), 170), 1);
@@ -20,7 +21,7 @@ fn grouped_partitions_scale_with_hardware_and_stay_inside_admission_bound() {
         for kv_heads in [1, 2, 4, 8, 16] {
             let parts = grouped_parts(kv_heads * 8, kv_heads, sms).unwrap();
             assert!(parts.is_power_of_two());
-            assert!((1..=super::super::decode::MAX_GROUPED_PARTS).contains(&parts));
+            assert!((1..=MAX_GROUPED_PARTS).contains(&parts));
         }
     }
 }

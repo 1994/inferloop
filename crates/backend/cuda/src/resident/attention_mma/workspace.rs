@@ -5,10 +5,8 @@ use crate::kernel_source::runtime::{Allocation, DType, bf16, f16};
 use crate::{AttentionProfile, device::CudaDevice};
 use infer_core::Result;
 use infer_cuda_kernels::contract::Owner;
+use infer_cuda_kernels::contract::catalog::FLASHINFER_HEADER_WORDS;
 use infer_ir::{DataflowGraph, TensorOp};
-
-/// The query, key/value, and paged-KV descriptor words written for the `FlashInfer` prefill kernel.
-const USED_WORDS: usize = 8;
 
 pub struct Workspace {
     pub support: Support,
@@ -39,7 +37,7 @@ impl<T: DType> Buffers<T> {
             keys: runtime.zeros(kv)?,
             values: runtime.zeros(kv)?,
             output: runtime.zeros(q)?,
-            used: runtime.zeros(USED_WORDS)?,
+            used: runtime.zeros(FLASHINFER_HEADER_WORDS)?,
         })
     }
 

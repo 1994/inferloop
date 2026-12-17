@@ -1,6 +1,6 @@
 //! Admission accounting for allocated tensor storage, plus driver graph headroom.
 use super::LoadedModel;
-use crate::constants::ATTENTION_SPLIT_MAX_PARTS;
+use crate::AttentionProfile;
 use crate::constants::F32_BYTES;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::MIB;
@@ -11,8 +11,7 @@ use crate::constants::PREFILL_SPLIT_K;
 use crate::kernel_source::runtime::bf16;
 use crate::mlp::ProjectionWeight;
 use crate::resident::arena::ActivationArena;
-use crate::resident::attention_mma::catalog::{max_eligible_widths, workspace_bytes_for};
-use crate::resident::attention_mma::eligible;
+use crate::resident::attention_mma::node_eligible;
 use crate::resident::capacity::for_model;
 use crate::resident::dflash2::budget::pooled_bytes;
 use crate::resident::fusion_batch;
@@ -23,15 +22,19 @@ use crate::resident::recurrent_prefill::required_bytes as recurrent_prefill_requ
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::slot_batch::narrow_widths;
 use crate::resident::spec_state_bytes;
-use crate::tuning::attention::decode::GROUPED_ROWS;
-use crate::tuning::attention::decode::MAX_GROUPED_PARTS;
 use crate::{
     device::DeviceProfile,
     resident::{ProgramGeometry, ProgramWeights},
 };
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::QSA_RAW_RING_SLOTS;
+use infer_cuda_kernels::contract::VERIFY_LANES;
+use infer_cuda_kernels::contract::catalog::{
+    ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
+    ATTENTION_VERIFY_GROUPED, grouped_verify_geometry,
+};
 use infer_ir::TensorSpec;
+use infer_ir::kernel_catalog::{KernelCell, ScratchPlan, ScratchQuote, ScratchShape};
 use infer_ir::{DataflowGraph, OutputReadout, StateKind, TensorOp, TensorStorage};
 use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleRow};
 use std::array::from_fn;
@@ -767,7 +770,10 @@ pub(super) fn pool_storage(
             },
         )?,
     )?;
-    bytes = add(bytes, attention_scratch(graph)?)?;
+    bytes = add(
+        bytes,
+        attention_scratch(graph, weights, &profile.architecture, 0)?.fixed_bytes,
+    )?;
     bytes = add(bytes, required_bytes(weights, lanes, profile))?;
     let external_rows = 1 + lanes as u64
         * if weights.fusion.is_some() {
@@ -1009,29 +1015,10 @@ pub(super) fn program_price(
     let lanes = geometry.arena_lanes();
     let mut bytes = 0;
     let mut per_token = 0;
-    bytes = add(bytes, attention_scratch(graph)?)?;
     let max_prompt = geometry.prompts.into_iter().max().unwrap_or(0);
-    if eligible(&profile.architecture, graph, weights, max_prompt)
-        && let Some((q_width, kv_width)) = max_eligible_widths(
-            &profile.architecture,
-            graph,
-            weights,
-            weights.fusion.is_some(),
-            max_prompt,
-        )
-    {
-        let fixed = workspace_bytes_for(0, max_prompt, q_width, kv_width)?;
-        bytes = add(
-            bytes,
-            u64::try_from(fixed).map_err(|_| Error::invalid("MMA scratch budget"))?,
-        )?;
-        // One BF16 K/V pair shared across every attention layer, not one pair per layer.
-        let token = kv_width * 2 * size_of::<bf16>();
-        per_token = add(
-            per_token,
-            u64::try_from(token).map_err(|_| Error::invalid("MMA token budget"))?,
-        )?;
-    }
+    let scratch = attention_scratch(graph, weights, &profile.architecture, max_prompt)?;
+    bytes = add(bytes, scratch.fixed_bytes)?;
+    per_token = add(per_token, scratch.per_token_bytes)?;
     // Activations live in a reuse arena sized by the peak live set, not by the sum of every
     // tensor in the graph; charge what the arena will actually allocate. Prompt arenas and the
     // rest of the prompt scratch are shared by every sequence ([`prompt_scratch_bytes`]).
@@ -1196,31 +1183,55 @@ pub(super) fn external_bytes(
     mul(mul(hidden as u64, rows)?, F32)
 }
 
-/// Partial rows per KV head of the grouped decode kernel: 64 splits of the single-lane kernel's
-/// 16 query rows plus the three-lane kernel's 32 stacked rows.
-const GROUPED_DECODE_ROWS: usize = 3 * MAX_GROUPED_PARTS * GROUPED_ROWS;
-fn attention_scratch(graph: &DataflowGraph) -> Result<u64> {
-    let mut bytes = 0;
-    let mut shapes = BTreeSet::new();
+/// Scratch the attention cells of `graph` allocate, priced from the cells' declared formulas.
+///
+/// Every dense node runs split decode and, where the grouped verification accepts its heads,
+/// keeps verification partials beside it; a node the `FlashInfer` prefill takes at
+/// `prompt_lanes` shares the program's staging. Both prefill arithmetics declare the same
+/// staging, and a program allocates one of them.
+fn attention_scratch(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    architecture: &str,
+    prompt_lanes: usize,
+) -> Result<ScratchQuote> {
+    let prefill: &KernelCell = match weights.attention_profile {
+        AttentionProfile::Fp16 if weights.fusion.is_none() => &ATTENTION_PREFILL_FLASHINFER_F16,
+        _ => &ATTENTION_PREFILL_FLASHINFER_BF16,
+    };
+    let draft = weights.fusion.is_some();
+    let mut plan = ScratchPlan::default();
     for node in &graph.nodes {
-        if let TensorOp::Attention {
+        let TensorOp::Attention {
             query_heads,
             kv_heads,
             head_dim,
             sparse: None,
             ..
         } = node.op
-            && shapes.insert((query_heads, head_dim))
+        else {
+            continue;
+        };
+        let shape = |lanes| ScratchShape {
+            query_heads,
+            kv_heads,
+            head_dim,
+            lanes,
+        };
+        plan.add(&ATTENTION_DECODE_SPLIT_KV, shape(1))?;
+        if ATTENTION_VERIFY_GROUPED
+            .geometry()
+            .accepts(&grouped_verify_geometry(query_heads, kv_heads, head_dim))
         {
-            // Either one partial row per query head and split, or the grouped decode layout of
-            // 32 rows per KV head and split (resident/attention_decode/workspace.rs).
-            let rows =
-                (query_heads * ATTENTION_SPLIT_MAX_PARTS).max(kv_heads * GROUPED_DECODE_ROWS);
-            bytes = add(bytes, mul(rows as u64, mul(head_dim as u64 + 2, F32)?)?)?;
+            plan.add(&ATTENTION_VERIFY_GROUPED, shape(VERIFY_LANES))?;
+        }
+        if node_eligible(architecture, node, weights, draft, prompt_lanes) {
+            plan.add(prefill, shape(prompt_lanes))?;
         }
     }
-    Ok(bytes)
+    plan.quote()
 }
+
 /// Projection buffers are shared by geometry; prefill views use the activation arena.
 pub(super) fn projection_workspace(
     graph: &DataflowGraph,

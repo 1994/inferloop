@@ -19,8 +19,9 @@ use crate::tuning::attention::vector::select as vector_select;
 use crate::tuning::attention::vector_combined::select as vector_combined_select;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::catalog::{
-    COMBINED_ATTENTION_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT, SHARED_ATTENTION_ARTIFACT,
-    SIMT_ATTENTION_ARTIFACT, SPARSE_ATTENTION_FLASHINFER_QSA, VECTOR_ATTENTION_ARTIFACT,
+    ATTENTION_VERIFY_GROUPED, COMBINED_ATTENTION_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT,
+    SHARED_ATTENTION_ARTIFACT, SIMT_ATTENTION_ARTIFACT, SPARSE_ATTENTION_FLASHINFER_QSA,
+    VECTOR_ATTENTION_ARTIFACT, grouped_verify_geometry,
 };
 use infer_cuda_kernels::contract::{
     Attention, DecodeBuffers, DecodePlan, Partials as ContractPartials, QSA_MAX_SPLITS, Recording,
@@ -253,7 +254,12 @@ impl Workspace {
             let zeros = |shape: &[usize]| runtime.zeros::<f32>(shape.iter().product());
             let entry = if let Some(grouped) = grouped_parts(query_heads, kv_heads, sms) {
                 let blocks = kv_heads * grouped;
-                let verify = if query_heads / kv_heads <= STACKED_LANE_ROWS {
+                // Verification partials exist where the grouped verification cell accepts the
+                // heads, the same declaration admission prices them from.
+                let verify = if ATTENTION_VERIFY_GROUPED
+                    .geometry()
+                    .accepts(&grouped_verify_geometry(query_heads, kv_heads, head_dim))
+                {
                     Some(Partials {
                         numerator: zeros(&[blocks, STACKED_ROWS, head_dim])?,
                         maxima: zeros(&[blocks, STACKED_ROWS])?,
