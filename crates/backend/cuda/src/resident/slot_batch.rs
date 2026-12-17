@@ -14,7 +14,7 @@ use super::slot_replay;
 use super::slot_states;
 use super::slot_verify;
 use super::{
-    batch::{BatchOutput, SlotDecodeGraph, SlotLane, States},
+    batch::{BatchOutput, SlotDecodeGraph, SlotLane, States, VerifyReadout},
     buffers::RowMajor,
     buffers::{Operand, buffer},
     narrow_kv::{self, KvLayout, KvState, NarrowCaches, NarrowElement, NarrowState},
@@ -1106,6 +1106,13 @@ impl SlotPool {
             .map_or(0, |graph| graph.slots)
     }
 
+    /// Whether verification can sample on the device instead of reading every lane's logits.
+    pub(crate) fn samples_on_device(&self) -> bool {
+        self.verify
+            .as_ref()
+            .is_some_and(SlotVerifyGraph::samples_on_device)
+    }
+
     /// Slots no sequence currently leases.
     #[must_use]
     pub(crate) const fn free_slots(&self) -> usize {
@@ -1917,7 +1924,7 @@ impl SlotPool {
         lanes: &[SlotVerifyLane],
     ) -> Result<BatchOutput> {
         Ok(self
-            .run_verify_readout_async(device, lanes, false)
+            .run_verify_readout_async(device, lanes, VerifyReadout::Host)
             .await?
             .rows)
     }
@@ -1928,16 +1935,16 @@ impl SlotPool {
         &mut self,
         device: &CudaDevice,
         lanes: &[SlotVerifyLane],
-        plain_greedy: bool,
+        readout: VerifyReadout<'_>,
     ) -> Result<batch::BatchReadout> {
-        block_on(self.run_verify_readout_async(device, lanes, plain_greedy))
+        block_on(self.run_verify_readout_async(device, lanes, readout))
     }
 
     pub(crate) async fn run_verify_readout_async(
         &mut self,
         device: &CudaDevice,
         lanes: &[SlotVerifyLane],
-        plain_greedy: bool,
+        readout: VerifyReadout<'_>,
     ) -> Result<batch::BatchReadout> {
         self.wait_pending_commits(device)?;
         let full = self
@@ -1948,18 +1955,12 @@ impl SlotPool {
         self.active_verify = self.narrow.iter().position(|graph| graph.slots >= busy);
         let Some(graph) = self.active_verify.map(|index| &mut self.narrow[index]) else {
             return full
-                .run_verify_readout_async(
-                    device,
-                    lanes,
-                    self.capacity,
-                    self.vocabulary,
-                    plain_greedy,
-                )
+                .run_verify_readout_async(device, lanes, (self.capacity, self.vocabulary), readout)
                 .await;
         };
         graph.sync_from(full);
         let readout = graph
-            .run_verify_readout_async(device, lanes, self.capacity, self.vocabulary, plain_greedy)
+            .run_verify_readout_async(device, lanes, (self.capacity, self.vocabulary), readout)
             .await;
         full.sync_from(graph);
         readout

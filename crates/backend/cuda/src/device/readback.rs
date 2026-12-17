@@ -249,13 +249,13 @@ impl Readbacks<f32> {
     /// after one completion fence. Either owner stays poisoned on submission failure.
     #[cfg(test)]
     #[cfg(feature = "cuda-tile")]
-    pub(crate) fn run_with_tokens(
+    pub(crate) fn run_with_tokens<U: DType + DeviceCopy>(
         &mut self,
         device: &CudaDevice,
         graph: &Graph,
         sources: &[Option<ReadbackSource>],
-        tail: (&Graph, &mut Readbacks<i32>, Allocation<i32>),
-    ) -> Result<(Rows<f32>, Rows<i32>)> {
+        tail: (&Graph, &mut Readbacks<U>, Allocation<U>),
+    ) -> Result<(Rows<f32>, Rows<U>)> {
         asynchronous::block_on(self.run_with_tokens_async(device, graph, sources, tail))
     }
 }

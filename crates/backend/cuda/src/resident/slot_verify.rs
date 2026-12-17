@@ -2,6 +2,7 @@
 use super::batch;
 use super::batch_projection;
 use super::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
+use super::sample_readout::SampleReadout;
 use super::slot_convolution;
 use super::slot_recurrent;
 use super::slot_recurrent::ValueDevice;
@@ -11,7 +12,9 @@ use super::slot_states;
 use super::token_readout;
 use super::{
     ActivationArena,
-    batch::{BatchBuilder, BatchReadout, Dispatch32, States, dispatch32, take_result},
+    batch::{
+        BatchBuilder, BatchReadout, Dispatch32, States, VerifyReadout, dispatch32, take_result,
+    },
     buffers::buffer,
     capture::{Capture, CaptureMode, error},
     narrow_kv::NarrowCaches,
@@ -31,6 +34,8 @@ use crate::kernel_source::runtime::Graph;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{LMHEAD_MAX_BATCH_ROWS, Recording};
 use infer_ir::{DataflowGraph, StateKind, TensorNode, TensorOp, TensorStorage};
+use infer_kernel_api::abi::SampleRow;
+use infer_speculation::LaneDecision;
 use std::collections::BTreeSet;
 use std::slice::from_ref;
 use std::sync::Arc;
@@ -62,6 +67,8 @@ pub(super) struct SlotVerifyGraph {
     fused: bool,
     readbacks: Readbacks,
     token_readout: Option<token_readout::TokenReadout>,
+    /// Device sampling over `logits`, when the kernel source provides it.
+    sample_readout: Option<SampleReadout>,
     metadata_owner: Allocation<i32>,
     metadata_upload: Vec<i32>,
     metadata_staging: PinnedUpload<i32>,
@@ -832,8 +839,10 @@ impl BatchBuilder<'_> {
         let features = self.graph.features.map(|id| take_result(&arena, Some(id)));
         let token_readout =
             self.build_verify_token_readout(&hidden, &logits, slots * verify, exact_lm_head)?;
+        let sample_readout = SampleReadout::new(self.device, &logits, lanes)?;
         Ok(SlotVerifyGraph {
             token_readout,
+            sample_readout,
             graph,
             state_only,
             restore,
@@ -862,40 +871,38 @@ impl BatchBuilder<'_> {
 impl SlotVerifyGraph {
     /// Replay one speculation step. Every slot runs all `verify` lanes: active lanes carry
     /// the submitted token plus its draft candidates, inactive slots mask their lanes with
-    /// a `-1` state position. Returns one `(hidden, logits)` row per lane in lane order.
+    /// a `-1` state position. Returns one `(hidden, logits)` row per lane in lane order; a lane
+    /// the device decided carries no logits.
+    ///
+    /// `readout` selects the device decisions; a graph without the requested readout reads
+    /// every lane's logits for the host instead.
     /// # Errors
     /// Rejects unknown slots, duplicate lanes, out-of-vocabulary tokens, cursors without
-    /// room for the whole chain, positions out of capacity and CUDA replay failures.
+    /// room for the whole chain, positions out of capacity, more sample rows than lanes and
+    /// CUDA replay failures.
     pub(crate) async fn run_verify_readout_async(
         &mut self,
         device: &CudaDevice,
         lanes: &[SlotVerifyLane],
-        capacity: usize,
-        vocabulary: usize,
-        plain_greedy: bool,
+        (capacity, vocabulary): (usize, usize),
+        readout: VerifyReadout<'_>,
     ) -> Result<BatchReadout> {
-        let device_tokens = plain_greedy && self.token_readout.is_some();
+        let device_tokens =
+            matches!(readout, VerifyReadout::PlainGreedy) && self.token_readout.is_some();
+        let sample_rows = match readout {
+            VerifyReadout::Sample(rows) if self.sample_readout.is_some() => Some(rows),
+            VerifyReadout::Host | VerifyReadout::PlainGreedy | VerifyReadout::Sample(_) => None,
+        };
         if self.pending.iter().any(|&count| count != 0) {
             return Err(Error::invalid("uncommitted slot verification"));
         }
         self.wait_commit(device)?;
         let per_lane = verify_lanes(lanes, &self.cursors, self.verify, capacity, vocabulary)?;
         let total = self.slots * self.verify;
-        self.metadata_upload.clear();
-        for entry in per_lane.iter().take(total) {
-            let values = match *entry {
-                Some((token, rope_pos, state_pos)) => [
-                    i32::try_from(rope_pos).map_err(device_error)?,
-                    i32::try_from(token).map_err(device_error)?,
-                    i32::try_from(state_pos).map_err(device_error)?,
-                    0,
-                ],
-                None => [0, 0, INACTIVE_LANE_STATE_POSITION, 0],
-            };
-            self.metadata_upload.extend_from_slice(&values);
+        self.upload_metadata(device, &per_lane)?;
+        if let (Some(rows), Some(sample)) = (sample_rows, self.sample_readout.as_mut()) {
+            sample.upload(device, rows, |lane| per_lane[lane].is_some())?;
         }
-        self.metadata_staging
-            .copy(device, &self.metadata_owner, &self.metadata_upload)?;
         if let Some(replay) = self.recurrent.replay.as_mut() {
             replay.begin_round(device, self.verify)?;
         }
@@ -909,9 +916,14 @@ impl SlotVerifyGraph {
                     .then(|| ReadbackSource::slice(&self.hidden, lane * hidden_size, hidden_size)),
             );
             sources.push(
-                (active && !device_tokens)
+                (active && !device_tokens && sample_rows.is_none())
                     .then(|| ReadbackSource::slice(&self.logits, lane * vocabulary, vocabulary)),
             );
+        }
+        if let Some(rows) = sample_rows {
+            return self
+                .sample_verify(device, &sources, (lanes, rows), &per_lane)
+                .await;
         }
         let (output, tokens) = if device_tokens {
             let active: Vec<_> = per_lane
@@ -948,16 +960,13 @@ impl SlotVerifyGraph {
         } else {
             Vec::new()
         };
-        if let Some(profile) = &self.profile
-            && let Some(&(.., rope_pos, _)) = lanes.first()
-        {
-            profile.report("slot_verify", lanes.len(), rope_pos);
-        }
-        for (slot, group) in per_lane.chunks_exact(self.verify).enumerate() {
-            self.pending[slot] = group.iter().flatten().count();
-        }
+        self.finish_round(lanes, &per_lane);
         if let Some(rows) = output {
-            return Ok(BatchReadout { rows, tokens });
+            return Ok(BatchReadout {
+                rows,
+                tokens,
+                decisions: None,
+            });
         }
         let mut rows = rows.into_iter();
         (0..total)
@@ -971,6 +980,105 @@ impl SlotVerifyGraph {
             })
             .collect::<Result<_>>()
             .map(BatchReadout::host)
+    }
+
+    /// Enqueue each lane's token, rotary position and state position, masking inactive lanes.
+    fn upload_metadata(&mut self, device: &CudaDevice, per_lane: &[VerifyMetadata]) -> Result<()> {
+        self.metadata_upload.clear();
+        for entry in per_lane {
+            let values = match *entry {
+                Some((token, rope_pos, state_pos)) => [
+                    i32::try_from(rope_pos).map_err(device_error)?,
+                    i32::try_from(token).map_err(device_error)?,
+                    i32::try_from(state_pos).map_err(device_error)?,
+                    0,
+                ],
+                None => [0, 0, INACTIVE_LANE_STATE_POSITION, 0],
+            };
+            self.metadata_upload.extend_from_slice(&values);
+        }
+        self.metadata_staging
+            .copy(device, &self.metadata_owner, &self.metadata_upload)?;
+        Ok(())
+    }
+
+    /// Whether the graph captured device sampling over its logits.
+    pub(super) const fn samples_on_device(&self) -> bool {
+        self.sample_readout.is_some()
+    }
+
+    /// Report the round and mark each slot's active lanes pending until its commit.
+    fn finish_round(&mut self, lanes: &[SlotVerifyLane], per_lane: &[VerifyMetadata]) {
+        if let Some(profile) = &self.profile
+            && let Some(&(.., rope_pos, _)) = lanes.first()
+        {
+            profile.report("slot_verify", lanes.len(), rope_pos);
+        }
+        for (slot, group) in per_lane.chunks_exact(self.verify).enumerate() {
+            self.pending[slot] = group.iter().flatten().count();
+        }
+    }
+
+    /// Replay the verify graph and the sampling launch, then read the logits of only the active
+    /// lanes the device left to the host.
+    async fn sample_verify(
+        &mut self,
+        device: &CudaDevice,
+        sources: &[Option<ReadbackSource>],
+        (lanes, rows): (&[SlotVerifyLane], &[SampleRow]),
+        per_lane: &[VerifyMetadata],
+    ) -> Result<BatchReadout> {
+        let sample = self
+            .sample_readout
+            .as_mut()
+            .ok_or_else(|| Error::invariant("slot verify sample readout"))?;
+        let (read, words) = self
+            .readbacks
+            .run_with_tokens_async(device, &self.graph, sources, sample.tail())
+            .await?;
+        // The replay advanced the slots: they await their commit even if reading the rest fails.
+        self.finish_round(lanes, per_lane);
+        let words = words
+            .first()
+            .ok_or_else(|| Error::invariant("slot verify sample results"))?;
+        let mut decisions = self
+            .sample_readout
+            .as_ref()
+            .ok_or_else(|| Error::invariant("slot verify sample readout"))?
+            .decisions(rows, words, |lane| per_lane[lane].is_some())?;
+        decisions.resize(per_lane.len(), LaneDecision::Fallback);
+        // Same `(hidden, logits)` source slots as the replay, so the prepared staging serves it.
+        let vocabulary = self.logits.len() / per_lane.len();
+        let mut fallback = Vec::with_capacity(2 * per_lane.len());
+        for (lane, (entry, decision)) in per_lane.iter().zip(&decisions).enumerate() {
+            fallback.push(None);
+            fallback.push(
+                (entry.is_some() && *decision == LaneDecision::Fallback)
+                    .then(|| ReadbackSource::slice(&self.logits, lane * vocabulary, vocabulary)),
+            );
+        }
+        let mut logits = if fallback.iter().any(Option::is_some) {
+            self.readbacks.read_sources_async(device, &fallback).await?
+        } else {
+            Vec::new()
+        }
+        .into_iter();
+        let mut read = read.into_iter();
+        let rows = (0..per_lane.len())
+            .map(|_| {
+                let hidden = read
+                    .next()
+                    .ok_or_else(|| Error::invariant("slot verify hidden readback"))?;
+                read.next();
+                logits.next();
+                Ok((hidden, logits.next().unwrap_or_default()))
+            })
+            .collect::<Result<_>>()?;
+        Ok(BatchReadout {
+            rows,
+            tokens: None,
+            decisions: Some(decisions),
+        })
     }
 
     /// Commit `accepted` candidate lanes of `slot` (not counting the submitted token, which

@@ -6,6 +6,7 @@ use crate::mlp::Matrix;
 use crate::resident::BatchOutput;
 use crate::resident::NarrowElement;
 use crate::resident::PromptScratchRegistry;
+use crate::resident::VerifyReadout;
 use crate::resident::batch::BatchReadout;
 use crate::resident::metadata::identity_table;
 use crate::resident::program::{DeviceProgram, ProgramWeights};
@@ -301,7 +302,7 @@ fn pooled_device_readout_matches_host_for_inactive_slots_and_partial_commits() -
             })
             .collect();
         let expected = host.run_verify(&device, &lanes)?;
-        let actual = selected.run_verify_readout(&device, &lanes, true)?;
+        let actual = selected.run_verify_readout(&device, &lanes, VerifyReadout::PlainGreedy)?;
         assert_eq!(actual.rows.len(), 12);
         let tokens = actual.tokens.as_ref().unwrap();
         for slot in 0..4 {

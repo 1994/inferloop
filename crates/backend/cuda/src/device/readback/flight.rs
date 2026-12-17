@@ -23,21 +23,34 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
         device: &CudaDevice,
         source: Allocation<T>,
     ) -> Result<Vec<T>> {
+        let mut rows = self
+            .read_sources_async(device, &[Some(ReadbackSource::whole(source))])
+            .await?;
+        rows.pop()
+            .ok_or_else(|| Error::invariant("tensor readback row"))
+    }
+
+    /// Copy `sources` to the host without replaying a graph, after the work already on the
+    /// stream; one row per source, empty for an absent one.
+    /// # Errors
+    /// Rejects a busy or poisoned owner and fails as the copies do.
+    pub(crate) async fn read_sources_async(
+        &mut self,
+        device: &CudaDevice,
+        sources: &[Option<ReadbackSource<T>>],
+    ) -> Result<Rows<T>> {
         if self.poisoned || self.flight.is_some() {
             return Err(Error::invalid("busy or poisoned tensor readback"));
         }
-        let sources = [Some(ReadbackSource::whole(source))];
-        self.prepare(device, &sources)?;
-        let copies = self.copies(&sources)?;
-        self.start(device.tile().read_back(copies), &sources)?;
-        let mut rows = poll_fn(|context| match self.poll_with(context) {
+        self.prepare(device, sources)?;
+        let copies = self.copies(sources)?;
+        self.start(device.tile().read_back(copies), sources)?;
+        poll_fn(|context| match self.poll_with(context) {
             Ok(Some(rows)) => Poll::Ready(Ok(rows)),
             Ok(None) => Poll::Pending,
             Err(error) => Poll::Ready(Err(error)),
         })
-        .await?;
-        rows.pop()
-            .ok_or_else(|| Error::invariant("tensor readback row"))
+        .await
     }
 
     /// Enqueue replay and D2H without waiting. This owner cannot be reused until poll succeeds.
@@ -133,12 +146,12 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
 }
 
 impl Readbacks<f32> {
-    pub(crate) fn submit_with_tokens(
+    pub(crate) fn submit_with_tokens<U: DType + DeviceCopy>(
         &mut self,
         device: &CudaDevice,
         graph: &Graph,
         sources: &[Option<ReadbackSource>],
-        tail: (&Graph, &mut Readbacks<i32>, Allocation<i32>),
+        tail: (&Graph, &mut Readbacks<U>, Allocation<U>),
     ) -> Result<()> {
         let (selector, tokens, tensor) = tail;
         self.validate_submit(device, graph)?;
@@ -174,17 +187,17 @@ impl Readbacks<f32> {
 
     #[cfg(test)]
     #[cfg(feature = "cuda-tile")]
-    pub(crate) fn poll_with_tokens(
+    pub(crate) fn poll_with_tokens<U: DType + DeviceCopy>(
         &mut self,
-        tokens: &mut Readbacks<i32>,
-    ) -> Result<Option<(Rows<f32>, Rows<i32>)>> {
+        tokens: &mut Readbacks<U>,
+    ) -> Result<Option<(Rows<f32>, Rows<U>)>> {
         self.poll_tokens_with(tokens, &mut Context::from_waker(Waker::noop()))
     }
-    fn poll_tokens_with(
+    fn poll_tokens_with<U: DType + DeviceCopy>(
         &mut self,
-        tokens: &mut Readbacks<i32>,
+        tokens: &mut Readbacks<U>,
         context: &mut Context<'_>,
-    ) -> Result<Option<(Rows<f32>, Rows<i32>)>> {
+    ) -> Result<Option<(Rows<f32>, Rows<U>)>> {
         if !self
             .flight
             .as_ref()
@@ -239,13 +252,13 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
     }
 }
 impl Readbacks<f32> {
-    pub(crate) async fn run_with_tokens_async(
+    pub(crate) async fn run_with_tokens_async<U: DType + DeviceCopy>(
         &mut self,
         device: &CudaDevice,
         graph: &Graph,
         sources: &[Option<ReadbackSource>],
-        tail: (&Graph, &mut Readbacks<i32>, Allocation<i32>),
-    ) -> Result<(Rows<f32>, Rows<i32>)> {
+        tail: (&Graph, &mut Readbacks<U>, Allocation<U>),
+    ) -> Result<(Rows<f32>, Rows<U>)> {
         let (selector, tokens, tensor) = tail;
         self.submit_with_tokens(device, graph, sources, (selector, tokens, tensor))?;
         poll_fn(|context| match self.poll_tokens_with(tokens, context) {

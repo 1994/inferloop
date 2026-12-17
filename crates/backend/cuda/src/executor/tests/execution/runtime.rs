@@ -3,6 +3,7 @@ use super::super::super::execution::{
 };
 use crate::executor::{CachedMedia, CudaBackend, CudaExecutor};
 use crate::kernel_source::runtime::Allocation;
+use crate::resident::VerifyReadout;
 use infer_core::{RequestId, StateId};
 use infer_ir::{
     CanonicalRequest, ExecutionInput, ExecutionTask, OutputReadout, TaskOutput, TokenBuffer,
@@ -254,7 +255,7 @@ fn pooled_position_reference(
             .collect();
         (
             slots.iter().map(|&slot| slot * width).collect(),
-            block_on(pool.run_verify_readout_async(device, &lanes, false))?,
+            block_on(pool.run_verify_readout_async(device, &lanes, VerifyReadout::Host))?,
         )
     } else {
         let lanes: Vec<_> = slots

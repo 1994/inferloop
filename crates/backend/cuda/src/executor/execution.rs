@@ -17,6 +17,7 @@ use crate::kernel_source::runtime::Allocation;
 use crate::loading::{LoadedModel, LoadedTower, PooledServingQuote};
 use crate::resident::DeviceProgram;
 use crate::resident::MediaRows;
+use crate::resident::VerifyReadout;
 use crate::resident::dflash2::{Engine, RingSnapshot, VerifiedRows};
 use crate::resident::prefill_burst::{self, PromptBurst, SEGMENT_ROWS};
 pub(super) use crate::resident::slot_batch::SlotPool;
@@ -24,9 +25,11 @@ use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
 use infer_ir::{
     ExecutionInput, ExecutionTask, MediaItem, MediaPixels, MediaPlan, OutputReadout, TaskOutput,
 };
+use infer_kernel_api::abi::SampleRow;
+use infer_sampling::sampling_uniform;
 use infer_speculation::{
-    DraftPooling, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices,
-    TargetDecisions, decide,
+    DraftPooling, LaneDecision, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices,
+    TargetDecisions, decide, verification_uniforms,
 };
 use infer_spi::media::media_plan_layout;
 use infer_spi::media::mrope::ROTARY_AXES;
@@ -1652,6 +1655,85 @@ fn record_speculative_timing(
 
 type VerifyLane = (usize, usize, u32, usize, usize);
 
+/// What a verification readout decided on the device for `lanes`.
+fn lane_decisions<'a>(
+    tokens: Option<&'a [Option<u32>]>,
+    decisions: Option<&'a [LaneDecision]>,
+    lanes: Range<usize>,
+) -> TargetDecisions<'a> {
+    match (decisions, tokens) {
+        (Some(decisions), _) => TargetDecisions::Sampled(&decisions[lanes]),
+        (None, Some(tokens)) => TargetDecisions::Greedy(&tokens[lanes]),
+        (None, None) => TargetDecisions::Host,
+    }
+}
+
+/// Device sampling parameters for every verify lane (`slot * width + offset`), or `None` when
+/// no participant samples with a temperature the device can decide.
+///
+/// Candidate lanes verify with the host verifier's uniforms at their sequence index; the last
+/// lane draws the next token with the output stage's uniform at the task's sampling index.
+/// Plain-greedy tasks draw the greatest logit on every lane. Tasks the device cannot decide
+/// (penalties, constraints, temperature zero with filters) skip, and the host decides them.
+fn verify_sample_rows(
+    states: &BTreeMap<StateId, Sequence>,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    candidates: &[Vec<u32>],
+    width: usize,
+) -> Result<Option<Vec<SampleRow>>> {
+    let warm = |task: &ExecutionTask| {
+        task.sampling
+            .as_ref()
+            .is_some_and(|sampling| sampling.temperature > 0.0 && !sampling.penalizes())
+    };
+    if !participants.iter().any(|&(index, _)| warm(&tasks[index])) {
+        return Ok(None);
+    }
+    let slots = participants
+        .iter()
+        .map(|&(_, slot)| slot + 1)
+        .max()
+        .unwrap_or(0);
+    let mut rows = vec![SampleRow::skip(); slots * width];
+    for (&(index, slot), chain) in participants.iter().zip(candidates) {
+        let task = &tasks[index];
+        let Some(sampling) = task
+            .sampling
+            .as_ref()
+            .filter(|sampling| !sampling.penalizes())
+        else {
+            continue;
+        };
+        let lanes = &mut rows[slot * width..][..chain.len()];
+        if task.plain_greedy && sampling.uses_plain_greedy() {
+            for row in lanes {
+                *row = SampleRow::draw(sampling, 0.0)?;
+            }
+            continue;
+        }
+        if sampling.temperature == 0.0 {
+            continue;
+        }
+        let request = task.request.get();
+        let position = states
+            .get(&task.state)
+            .ok_or_else(|| Error::invariant("slot speculation state"))?
+            .history
+            .len();
+        let (bonus, verified) = lanes
+            .split_last_mut()
+            .ok_or_else(|| Error::invariant("verification chain without the submitted token"))?;
+        for (offset, (row, &candidate)) in verified.iter_mut().zip(&chain[1..]).enumerate() {
+            let uniforms = verification_uniforms(sampling.seed, request, position + offset + 1);
+            *row = SampleRow::verify(sampling, candidate, uniforms)?;
+        }
+        let uniform = sampling_uniform(sampling.seed, request, task.generated_tokens);
+        *bonus = SampleRow::draw(sampling, uniform)?;
+    }
+    Ok(Some(rows))
+}
+
 /// Build verify lane coordinates and upload PLE rows for every candidate chain.
 fn prepare_verify_lanes(
     loaded: &LoadedModel,
@@ -1714,8 +1796,18 @@ async fn slot_speculate(
     let plain_greedy = participants
         .iter()
         .all(|&(index, _)| tasks[index].plain_greedy);
+    let sample_rows = if plain_greedy || !pool.samples_on_device() {
+        None
+    } else {
+        verify_sample_rows(states, tasks, participants, &candidates, width)?
+    };
+    let verify_readout = match (plain_greedy, sample_rows.as_deref()) {
+        (true, _) => VerifyReadout::PlainGreedy,
+        (false, Some(rows)) => VerifyReadout::Sample(rows),
+        (false, None) => VerifyReadout::Host,
+    };
     let mut readout = profiling::phase_async(ExecutionPhase::Verify, async {
-        pool.run_verify_readout_async(device, &lanes, plain_greedy)
+        pool.run_verify_readout_async(device, &lanes, verify_readout)
             .await
     })
     .await?;
@@ -1732,10 +1824,11 @@ async fn slot_speculate(
                 &tasks[index],
                 &chain,
                 &mut rows[slot * width..][..chain.len()],
-                readout
-                    .tokens
-                    .as_ref()
-                    .map(|tokens| &tokens[slot * width..][..chain.len()]),
+                lane_decisions(
+                    readout.tokens.as_deref(),
+                    readout.decisions.as_deref(),
+                    slot * width..slot * width + chain.len(),
+                ),
                 settles_after,
             )
             .await?;
@@ -1942,7 +2035,7 @@ impl Sequence {
         task: &ExecutionTask,
         chain: &[u32],
         rows: &mut [(Vec<f32>, Vec<f32>)],
-        tokens: Option<&[Option<u32>]>,
+        decided: TargetDecisions<'_>,
         settles_after: bool,
     ) -> Result<ModelOutput> {
         let position = self.history.len();
@@ -1960,7 +2053,7 @@ impl Sequence {
             timeline,
             TargetChoices {
                 chain,
-                decided: tokens.map_or(TargetDecisions::Host, TargetDecisions::Greedy),
+                decided,
                 logits: |lane| rows[lane].1.as_slice(),
             },
         )?;
@@ -2635,7 +2728,11 @@ impl Sequence {
                 task,
                 &chain,
                 &mut readout.rows,
-                readout.tokens.as_deref(),
+                lane_decisions(
+                    readout.tokens.as_deref(),
+                    readout.decisions.as_deref(),
+                    0..chain.len(),
+                ),
                 false,
             )
             .await?;

@@ -1239,6 +1239,7 @@ impl DeviceProgram {
         Ok(batch::BatchReadout {
             rows,
             tokens: Some(tokens.into_iter().map(Some).collect()),
+            decisions: None,
         })
     }
 
