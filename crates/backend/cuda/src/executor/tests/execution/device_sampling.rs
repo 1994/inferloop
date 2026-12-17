@@ -1,7 +1,7 @@
 //! Device-decided sampling, speculative or not, emits the host's tokens.
 use crate::constants::MAX_POOL_SLOTS;
 use crate::device::{CudaDevice, asynchronous::block_on};
-use crate::executor::CudaExecutor;
+use crate::executor::{CudaExecutor, drafting::serial_steps};
 use crate::loading::{LoadOptions, LoadedModel};
 use crate::resident::{decode_rounds, fallback_lanes, sampled_rounds, with_device_sampling};
 use infer_core::{Error, ModelId, RequestId, Result, StateId};
@@ -13,13 +13,16 @@ use std::env::var;
 use std::sync::Mutex;
 
 /// Sequences verified together, so one replay decides lanes of several slots.
-const SEQUENCES: u64 = 6;
+const SEQUENCES: u64 = 7;
 /// The sequence at unit temperature over the whole tail.
 const WHOLE_TAIL: u64 = 4;
 /// The plain-greedy sequence, whose lanes the device draws at temperature zero.
 const GREEDY: u64 = 5;
 /// The penalized sequence, which the device skips and the host decides.
 const PENALIZED: u64 = 6;
+/// Decodes without backend sampling, as a grammar-constrained request does: the host picks
+/// each token from the returned logits.
+const CONSTRAINED: u64 = 7;
 /// Decode steps after the prompt.
 const STEPS: usize = 40;
 /// Draft depth of the speculative load; the target verifies the submitted token and two
@@ -38,7 +41,7 @@ const PROMPT_TOKENS: u32 = 24;
 fn sampling(id: u64) -> Sampling {
     let temperature = match id {
         WHOLE_TAIL => 1.0,
-        GREEDY => 0.0,
+        GREEDY | CONSTRAINED => 0.0,
         _ => 0.7,
     };
     Sampling {
@@ -76,14 +79,18 @@ impl Sequence {
     fn task(&self, tokens: ExecutionInput) -> ExecutionTask {
         ExecutionTask {
             generated_tokens: self.generated.len(),
-            plain_greedy: self.sampling.uses_plain_greedy(),
+            plain_greedy: !self.constrained() && self.sampling.uses_plain_greedy(),
             publish_prefix: None,
             request: self.request,
             state: self.state,
             tokens,
-            sampling: Some(self.sampling.clone()),
+            sampling: (!self.constrained()).then(|| self.sampling.clone()),
             media: None,
         }
+    }
+
+    fn constrained(&self) -> bool {
+        self.request.get() == CONSTRAINED
     }
 
     /// Commit a step's output as the output stage does: the accepted prefix, then the backend's
@@ -197,7 +204,14 @@ fn compare(model_dir: &str, mtp_depth: usize) -> Result<()> {
         .lock()
         .map_err(|_| Error::invariant("device sampling comparison lock"))?;
     let (rounds, fallbacks, decode_start) = (sampled_rounds(), fallback_lanes(), decode_rounds());
+    let serial = serial_steps();
     let device = generate(model_dir, mtp_depth)?;
+    // Sequences whose heads pause or lack room still step in the batch, proposing nothing.
+    assert_eq!(
+        serial_steps(),
+        serial,
+        "a pooled step drafted one sequence at a time"
+    );
     let drawn = decode_rounds() - decode_start;
     assert!(drawn > 0, "device sampling drew no decode round");
     if mtp_depth > 0 {

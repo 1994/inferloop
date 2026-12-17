@@ -6,6 +6,18 @@ use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask};
 use infer_speculation::{AdaptiveSpeculation, ProposalGate};
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Steps of several sequences whose drafts this process left to one-at-a-time drafting.
+#[cfg(test)]
+static SERIAL_STEPS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many steps of several sequences this process drafted one sequence at a time.
+#[cfg(test)]
+pub fn serial_steps() -> usize {
+    SERIAL_STEPS.load(Ordering::Acquire)
+}
 
 pub(super) async fn propose(
     pool: &mut SlotPool,
@@ -15,52 +27,32 @@ pub(super) async fn propose(
     participants: &[(usize, usize)],
     width: usize,
 ) -> Result<Option<Vec<Vec<u32>>>> {
-    if participants.len() < 2
-        || participants.iter().any(|&(index, _)| {
-            states
-                .get(&tasks[index].state)
-                .is_none_or(|state| !eligible(state, &tasks[index], width))
-        })
-    {
+    if !batchable(states, tasks, participants, width) {
         return Ok(None);
     }
-    let mut chains = Vec::with_capacity(participants.len());
-    let mut hidden = Vec::with_capacity(participants.len());
-    let mut counts = Vec::with_capacity(participants.len());
-    for &(index, slot) in participants {
-        let task = &tasks[index];
-        let state = states
-            .get_mut(&task.state)
-            .ok_or_else(|| Error::invariant("draft state"))?;
-        let ExecutionInput::Decode { token, position } = task.tokens else {
-            return Err(Error::invariant("draft decode task"));
-        };
-        let spec = state
-            .speculation
-            .as_mut()
-            .ok_or_else(|| Error::invariant("draft program"))?;
-        spec.timeline.anchor(position);
-        pool.bind(
-            slot,
-            spec.program.states(),
-            spec.program.fp8_states(),
-            position - 1,
-            device,
-        )?;
-        chains.push(vec![token]);
-        hidden.push(spec.last_hidden.clone());
-        let proposed = if spec.adaptive.should_propose() {
-            let base = gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()));
-            AdaptiveSpeculation::batch_depth(base, participants.len())
-        } else {
-            0
-        };
-        counts.push(proposed);
+    let Bound {
+        mut chains,
+        mut hidden,
+        counts,
+    } = bind(pool, states, device, tasks, participants, width)?;
+    // A head proposing nothing still ingests its submitted token, through the state-only
+    // graph: no readout, so its sampling never shapes the proposing rows' readout.
+    let idle: Vec<_> = (0..participants.len())
+        .filter(|&i| counts[i] == 0)
+        .collect();
+    let proposing: Vec<_> = (0..participants.len()).filter(|&i| counts[i] > 0).collect();
+    if !idle.is_empty() {
+        let lanes: Vec<_> = idle
+            .iter()
+            .map(|&i| first_lane(states, tasks, participants, &chains, i))
+            .collect();
+        let external: Vec<_> = idle.iter().map(|&i| hidden[i].as_slice()).collect();
+        pool.run_external_detached(device, &lanes, &external)?;
     }
-    let plain_greedy = participants
+    let plain_greedy = proposing
         .iter()
-        .all(|&(index, _)| tasks[index].plain_greedy);
-    validate_sampling(tasks, participants)?;
+        .all(|&i| tasks[participants[i].0].plain_greedy);
+    validate_sampling(tasks, participants, &proposing)?;
     let device_draws = !plain_greedy && pool.decode_samples_on_device();
     for step in 0..counts.iter().copied().max().unwrap_or(0) {
         let active: Vec<_> = (0..participants.len())
@@ -111,6 +103,63 @@ pub(super) async fn propose(
     Ok(Some(chains))
 }
 
+/// Each participant's draft chain, starting at its submitted token; the hidden row its head
+/// reads next; and how many candidates it proposes this step.
+struct Bound {
+    chains: Vec<Vec<u32>>,
+    hidden: Vec<Vec<f32>>,
+    counts: Vec<usize>,
+}
+
+/// Bind each participant's head to its slot.
+fn bind(
+    pool: &mut SlotPool,
+    states: &mut BTreeMap<StateId, Sequence>,
+    device: &CudaDevice,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    width: usize,
+) -> Result<Bound> {
+    let mut chains = Vec::with_capacity(participants.len());
+    let mut hidden = Vec::with_capacity(participants.len());
+    let mut counts = Vec::with_capacity(participants.len());
+    for &(index, slot) in participants {
+        let task = &tasks[index];
+        let state = states
+            .get_mut(&task.state)
+            .ok_or_else(|| Error::invariant("draft state"))?;
+        let ExecutionInput::Decode { token, position } = task.tokens else {
+            return Err(Error::invariant("draft decode task"));
+        };
+        let spec = state
+            .speculation
+            .as_mut()
+            .ok_or_else(|| Error::invariant("draft program"))?;
+        spec.timeline.anchor(position);
+        pool.bind(
+            slot,
+            spec.program.states(),
+            spec.program.fp8_states(),
+            position - 1,
+            device,
+        )?;
+        chains.push(vec![token]);
+        hidden.push(spec.last_hidden.clone());
+        let proposed = if spec.adaptive.should_propose() {
+            let base = gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()));
+            AdaptiveSpeculation::batch_depth(base, participants.len())
+        } else {
+            0
+        };
+        counts.push(proposed);
+    }
+    Ok(Bound {
+        chains,
+        hidden,
+        counts,
+    })
+}
+
 /// The host draft sampler's token for `task` at draft `step` from `logits`, after `pending`.
 fn host_pick(
     states: &mut BTreeMap<StateId, Sequence>,
@@ -135,12 +184,29 @@ fn host_pick(
         .pick(logits, state.history.len() + step + 1, pending)
 }
 
-fn eligible(state: &Sequence, task: &ExecutionTask, width: usize) -> bool {
-    state
-        .speculation
-        .as_ref()
-        .is_some_and(|spec| !spec.adaptive.in_cooldown())
-        && gate(state, width).is_some_and(|gate| gate.candidates(task.sampling.as_ref()) > 0)
+/// Whether several participants draft in one batch: every head consumed each committed token
+/// before its submitted one. A head in cooldown or without room for candidates still steps,
+/// proposing nothing.
+fn batchable(
+    states: &BTreeMap<StateId, Sequence>,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    width: usize,
+) -> bool {
+    if participants.len() < 2 {
+        return false;
+    }
+    let aligned = participants.iter().all(|&(index, _)| {
+        states
+            .get(&tasks[index].state)
+            .and_then(|state| gate(state, width))
+            .is_some_and(|gate| gate.aligned && gate.position > 0)
+    });
+    #[cfg(test)]
+    if !aligned {
+        SERIAL_STEPS.fetch_add(1, Ordering::AcqRel);
+    }
+    aligned
 }
 
 /// The head's proposal gate at the sequence's next position: aligned when the head consumed
@@ -221,9 +287,27 @@ pub(super) fn catch_up(
     Ok(())
 }
 
-fn validate_sampling(tasks: &[ExecutionTask], participants: &[(usize, usize)]) -> Result<()> {
-    for &(index, _) in participants {
-        tasks[index]
+/// The lane that feeds participant `i`'s submitted token to its head.
+fn first_lane(
+    states: &BTreeMap<StateId, Sequence>,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    chains: &[Vec<u32>],
+    i: usize,
+) -> (usize, u32, usize, usize) {
+    let (index, slot) = participants[i];
+    let position = states[&tasks[index].state].history.len();
+    (slot, chains[i][0], position, position - 1)
+}
+
+/// Proposing participants sample their drafts, so each needs valid sampling parameters.
+fn validate_sampling(
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    proposing: &[usize],
+) -> Result<()> {
+    for &i in proposing {
+        tasks[participants[i].0]
             .sampling
             .as_ref()
             .ok_or_else(|| Error::invariant("draft sampling"))?
