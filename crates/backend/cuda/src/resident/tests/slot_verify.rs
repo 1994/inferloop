@@ -3,6 +3,7 @@ use crate::device::{CudaDevice, device_error};
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::mlp::Matrix;
+use crate::resident::LaneReadout;
 use crate::resident::NarrowElement;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
@@ -621,7 +622,12 @@ fn split_decode_preserves_outputs_cursors_and_inactive_slots() -> Result<()> {
         for &(slot, token, position, _) in &lanes {
             expected.push(serial[slot].step(token, position, position, None, true)?.1);
         }
-        let actual = block_on(candidate.run_lanes_readout_async(&device, &lanes, greedy))?;
+        let readout = if greedy {
+            LaneReadout::PlainGreedy
+        } else {
+            LaneReadout::Host
+        };
+        let actual = block_on(candidate.run_lanes_readout_async(&device, &lanes, readout))?;
         for (index, (_, logits)) in actual.rows.iter().enumerate() {
             if greedy {
                 let token = expected[index]

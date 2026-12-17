@@ -14,7 +14,7 @@ use super::slot_replay;
 use super::slot_states;
 use super::slot_verify;
 use super::{
-    batch::{BatchOutput, SlotDecodeGraph, SlotLane, States, VerifyReadout},
+    batch::{BatchOutput, LaneReadout, SlotDecodeGraph, SlotLane, States},
     buffers::RowMajor,
     buffers::{Operand, buffer},
     narrow_kv::{self, KvLayout, KvState, NarrowCaches, NarrowElement, NarrowState},
@@ -1106,6 +1106,13 @@ impl SlotPool {
             .map_or(0, |graph| graph.slots)
     }
 
+    /// Whether decode replays can sample on the device instead of reading every lane's logits.
+    pub(crate) fn decode_samples_on_device(&self) -> bool {
+        self.decode
+            .as_ref()
+            .is_some_and(SlotDecodeGraph::samples_on_device)
+    }
+
     /// Whether verification can sample on the device instead of reading every lane's logits.
     pub(crate) fn samples_on_device(&self) -> bool {
         self.verify
@@ -1819,7 +1826,9 @@ impl SlotPool {
     /// Rejects invalid lanes or positions, a speculation pool and CUDA replay failures.
     #[cfg(test)]
     pub fn run_lanes(&mut self, device: &CudaDevice, lanes: &[SlotLane]) -> Result<BatchOutput> {
-        Ok(self.run_lanes_readout(device, lanes, false)?.rows)
+        Ok(self
+            .run_lanes_readout(device, lanes, LaneReadout::Host)?
+            .rows)
     }
 
     #[cfg(test)]
@@ -1827,16 +1836,16 @@ impl SlotPool {
         &mut self,
         device: &CudaDevice,
         lanes: &[SlotLane],
-        plain_greedy: bool,
+        readout: LaneReadout<'_>,
     ) -> Result<batch::BatchReadout> {
-        block_on(self.run_lanes_readout_async(device, lanes, plain_greedy))
+        block_on(self.run_lanes_readout_async(device, lanes, readout))
     }
 
     pub(crate) async fn run_lanes_readout_async(
         &mut self,
         device: &CudaDevice,
         lanes: &[SlotLane],
-        plain_greedy: bool,
+        readout: LaneReadout<'_>,
     ) -> Result<batch::BatchReadout> {
         self.wait_pending_commits(device)?;
         if self
@@ -1878,10 +1887,9 @@ impl SlotPool {
             .run_lanes_readout_async(
                 device,
                 lanes,
-                self.capacity,
-                self.vocabulary,
+                (self.capacity, self.vocabulary),
                 true,
-                plain_greedy,
+                readout,
             )
             .await?;
         // Advance every rung to the position the step ended at, so a later step can use any
@@ -1924,7 +1932,7 @@ impl SlotPool {
         lanes: &[SlotVerifyLane],
     ) -> Result<BatchOutput> {
         Ok(self
-            .run_verify_readout_async(device, lanes, VerifyReadout::Host)
+            .run_verify_readout_async(device, lanes, LaneReadout::Host)
             .await?
             .rows)
     }
@@ -1935,7 +1943,7 @@ impl SlotPool {
         &mut self,
         device: &CudaDevice,
         lanes: &[SlotVerifyLane],
-        readout: VerifyReadout<'_>,
+        readout: LaneReadout<'_>,
     ) -> Result<batch::BatchReadout> {
         block_on(self.run_verify_readout_async(device, lanes, readout))
     }
@@ -1944,7 +1952,7 @@ impl SlotPool {
         &mut self,
         device: &CudaDevice,
         lanes: &[SlotVerifyLane],
-        readout: VerifyReadout<'_>,
+        readout: LaneReadout<'_>,
     ) -> Result<batch::BatchReadout> {
         self.wait_pending_commits(device)?;
         let full = self

@@ -27,7 +27,7 @@ CUDA 的必要 hidden readout 与 I32 token readout 共享 stream 和 completion
 
 无 penalty 的随机采样与 one-hot 验证可以在设备上判定，参数与结果的布局由 `infer-kernel-api` 的 `SampleRow` 与 `SampleStatus` 定义。每行的过滤顺序、tie-break 与 F32 概率舍入都和 `infer-sampling` 相同；随机数由主机按同一索引推导后上传，设备不另实现生成器。权重为 F32 `expf((logit - max) / temperature)`，每个线程对自己负责的元素做补偿 F32 求和，再以固定顺序用 F64 合并，所以同一行在任何批大小与槽位上判定相同。与主机的差别来自 F32 权重与求和顺序的舍入，只影响落在判定边界附近的抽取；验收要求离边界足够远的行与 `infer-sampling` 逐个相同。设备只保留按采样顺序排好的有界前缀；判定需要越过前缀时返回 `Fallback`，调用方须在 logits 被覆盖前读回该行，交给 `infer-sampling` 判定。
 
-CUDA 的池化验证在有任务以无 penalty 的正温度采样时用这一判定：候选 lane 用 `verification_uniforms` 在其序列位置验证，链的最后一条 lane 用输出阶段在 `ExecutionTask.generated_tokens` 处的随机数抽取下一个 token，plain-greedy 任务的每条 lane 取最大 logit，其余任务的 lane 跳过。验证图与采样一起重放后只读回 hidden 和每条 lane 的 token 与状态；回退或跳过的 lane 在下一次重放前再读回 logits，由主机判定。全部任务都是 plain greedy 时仍走设备贪心读出，后端不提供采样 kernel 时读回全部 logits。
+CUDA 的池化验证在有任务以无 penalty 的正温度采样时用这一判定：候选 lane 用 `verification_uniforms` 在其序列位置验证，链的最后一条 lane 用输出阶段在 `ExecutionTask.generated_tokens` 处的随机数抽取下一个 token，plain-greedy 任务的每条 lane 取最大 logit，其余任务的 lane 跳过。验证图与采样一起重放后只读回 hidden 和每条 lane 的 token 与状态；回退或跳过的 lane 在下一次重放前再读回 logits，由主机判定。全部任务都是 plain greedy 时仍走设备贪心读出，后端不提供采样 kernel 时读回全部 logits。多序列池化的 MTP 草稿提议同样在草稿解码图上采样：每条 lane 用主机草稿采样器在同一序列位置的随机数抽取，plain-greedy 任务取最大 logit，无法在设备上判定的任务跳过；只有回退或跳过的 lane 读回 logits 由主机抽取。
 
 ## 故障与排空
 

@@ -1,7 +1,8 @@
-//! Device sampling decisions for verify lanes: draws and one-hot verification read only a
-//! token and a status per lane instead of the lane's logits.
+//! Device sampling decisions for verify and draft lanes: draws and one-hot verification read
+//! only a token and a status per lane instead of the lane's logits.
+use super::batch::BatchOutput;
 use super::buffers::buffer;
-use crate::device::{CudaDevice, PinnedUpload, Readbacks};
+use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::SamplePlan;
@@ -15,7 +16,7 @@ use std::cell::Cell;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// One `sample_rows` launch over a verify graph's logits, with its parameters and results.
+/// One `sample_rows` launch over a verify or draft graph's logits, with its parameters and results.
 pub(super) struct SampleReadout {
     // The graph is destroyed before every buffer it references.
     graph: Graph,
@@ -104,7 +105,7 @@ impl SampleReadout {
         self.staging.copy(device, &self.params, &self.upload)
     }
 
-    /// The graph to replay after the verify graph, its result owner and the results tensor.
+    /// The graph to replay after the slot graph, its result owner and the results tensor.
     pub(super) fn tail(&mut self) -> (&Graph, &mut Readbacks<u32>, Allocation<u32>) {
         #[cfg(test)]
         SAMPLED_ROUNDS.fetch_add(1, Ordering::AcqRel);
@@ -156,6 +157,44 @@ impl SampleReadout {
     }
 }
 
+/// Pair the hidden row of each `(hidden, logits)` source pair in `read` with the logits the host
+/// needs: pair `i` reads logits row `fallback[i]` of `logits`, through the same source slots as
+/// the replay, so the staging that replay prepared serves the copy. Other pairs get no logits.
+/// # Errors
+/// Rejects a short readback and fails as the copy does.
+pub(super) async fn host_rows(
+    device: &CudaDevice,
+    readbacks: &mut Readbacks,
+    read: Vec<Vec<f32>>,
+    (logits, vocabulary): (&Allocation<f32>, usize),
+    fallback: &[Option<usize>],
+) -> Result<BatchOutput> {
+    let mut host = if fallback.iter().any(Option::is_some) {
+        let mut sources = Vec::with_capacity(2 * fallback.len());
+        for row in fallback {
+            sources.push(None);
+            sources
+                .push(row.map(|row| ReadbackSource::slice(logits, row * vocabulary, vocabulary)));
+        }
+        readbacks.read_sources_async(device, &sources).await?
+    } else {
+        Vec::new()
+    }
+    .into_iter();
+    let mut read = read.into_iter();
+    fallback
+        .iter()
+        .map(|_| {
+            let hidden = read
+                .next()
+                .ok_or_else(|| Error::invariant("sampled hidden readback"))?;
+            read.next();
+            host.next();
+            Ok((hidden, host.next().unwrap_or_default()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 thread_local! { static DEVICE_SAMPLING: Cell<bool> = const { Cell::new(true) }; }
 
@@ -175,11 +214,11 @@ pub fn with_device_sampling<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Verify rounds decided by device sampling in this process.
+/// Verify and draft rounds decided by device sampling in this process.
 #[cfg(test)]
 static SAMPLED_ROUNDS: AtomicUsize = AtomicUsize::new(0);
 
-/// How many verify rounds device sampling has decided in this process.
+/// How many verify and draft rounds device sampling has decided in this process.
 #[cfg(test)]
 pub fn sampled_rounds() -> usize {
     SAMPLED_ROUNDS.load(Ordering::Acquire)
@@ -188,6 +227,22 @@ pub fn sampled_rounds() -> usize {
 /// Lanes the kernel left to the host in this process.
 #[cfg(test)]
 static FALLBACK_LANES: AtomicUsize = AtomicUsize::new(0);
+
+/// Draft decode rounds device sampling has drawn in this process.
+#[cfg(test)]
+static DRAFT_ROUNDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Count a draft decode round drawn on the device.
+#[cfg(test)]
+pub fn count_draft_round() {
+    DRAFT_ROUNDS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// How many draft decode rounds device sampling has drawn in this process.
+#[cfg(test)]
+pub fn draft_rounds() -> usize {
+    DRAFT_ROUNDS.load(Ordering::Acquire)
+}
 
 /// How many lanes the kernel has left to the host in this process.
 #[cfg(test)]

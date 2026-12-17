@@ -16,8 +16,8 @@ use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
 use crate::loading::{LoadedModel, LoadedTower, PooledServingQuote};
 use crate::resident::DeviceProgram;
+use crate::resident::LaneReadout;
 use crate::resident::MediaRows;
-use crate::resident::VerifyReadout;
 use crate::resident::dflash2::{Engine, RingSnapshot, VerifiedRows};
 use crate::resident::prefill_burst::{self, PromptBurst, SEGMENT_ROWS};
 pub(super) use crate::resident::slot_batch::SlotPool;
@@ -1592,7 +1592,15 @@ async fn slot_replay(
         .iter()
         .all(|&(index, _)| tasks[index].plain_greedy);
     let readout = pool
-        .run_lanes_readout_async(device, &lanes, plain_greedy)
+        .run_lanes_readout_async(
+            device,
+            &lanes,
+            if plain_greedy {
+                LaneReadout::PlainGreedy
+            } else {
+                LaneReadout::Host
+            },
+        )
         .await?;
     for (row, ((_, logits), &(index, _))) in readout.rows.into_iter().zip(participants).enumerate()
     {
@@ -1802,9 +1810,9 @@ async fn slot_speculate(
         verify_sample_rows(states, tasks, participants, &candidates, width)?
     };
     let verify_readout = match (plain_greedy, sample_rows.as_deref()) {
-        (true, _) => VerifyReadout::PlainGreedy,
-        (false, Some(rows)) => VerifyReadout::Sample(rows),
-        (false, None) => VerifyReadout::Host,
+        (true, _) => LaneReadout::PlainGreedy,
+        (false, Some(rows)) => LaneReadout::Sample(rows),
+        (false, None) => LaneReadout::Host,
     };
     let mut readout = profiling::phase_async(ExecutionPhase::Verify, async {
         pool.run_verify_readout_async(device, &lanes, verify_readout)

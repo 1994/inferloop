@@ -2,7 +2,7 @@
 pub(crate) mod arena;
 mod batch;
 pub use batch::BatchOutput;
-pub(crate) use batch::VerifyReadout;
+pub(crate) use batch::{BatchReadout, LaneReadout};
 mod attention;
 mod attention_decode;
 pub(crate) mod attention_lanes;
@@ -89,7 +89,9 @@ mod token_readout;
 pub(crate) use attention_decode::tests::taps as attention_prefill_taps;
 
 #[cfg(test)]
-pub(crate) use sample_readout::{fallback_lanes, sampled_rounds, with_device_sampling};
+pub(crate) use sample_readout::{
+    draft_rounds, fallback_lanes, sampled_rounds, with_device_sampling,
+};
 
 #[cfg(test)]
 pub(crate) use small_gemm::{pool_f32_capture_records, with_pool_f32, with_precise_dense};

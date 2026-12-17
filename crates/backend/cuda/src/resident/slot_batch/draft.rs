@@ -3,7 +3,7 @@ use super::{BatchOutput, SlotCopy, SlotLane, SlotPool};
 #[cfg(test)]
 use crate::device::asynchronous::block_on;
 use crate::device::{CudaDevice, device_error};
-use crate::resident::batch::BatchReadout;
+use crate::resident::batch::{BatchReadout, LaneReadout};
 use crate::resident::buffers::buffer;
 use infer_core::{Error, Result};
 
@@ -125,9 +125,9 @@ impl SlotPool {
         device: &CudaDevice,
         lanes: &[SlotLane],
         hidden: &[&[f32]],
-        plain_greedy: bool,
+        readout: LaneReadout<'_>,
     ) -> Result<BatchReadout> {
-        if !plain_greedy {
+        if matches!(readout, LaneReadout::Host) {
             return self
                 .run_external_async(device, lanes, hidden)
                 .await
@@ -140,10 +140,9 @@ impl SlotPool {
             .run_lanes_readout_async(
                 device,
                 lanes,
-                self.capacity,
-                self.vocabulary,
+                (self.capacity, self.vocabulary),
                 true,
-                plain_greedy,
+                readout,
             )
             .await
     }

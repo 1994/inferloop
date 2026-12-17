@@ -1,5 +1,6 @@
 use super::super::{LoadOptions, LoadedModel};
 use super::support::{agreement, differences, seed_prefix};
+use crate::resident::LaneReadout;
 use crate::{
     device::CudaDevice,
     resident::{DeviceProgram, slot_batch::SlotPool},
@@ -140,7 +141,8 @@ fn trajectory(
             canonical.push(expected);
         }
         if step >= join {
-            let output = pool.run_lanes_readout(loaded.device(), &calls, true)?;
+            let output =
+                pool.run_lanes_readout(loaded.device(), &calls, LaneReadout::PlainGreedy)?;
             let tokens = output
                 .tokens
                 .ok_or_else(|| Error::invariant("pooled GPU token readout absent"))?;

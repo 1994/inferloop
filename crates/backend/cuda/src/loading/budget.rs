@@ -778,7 +778,7 @@ pub(super) fn pool_storage(
     let controls = width * capacity.div_ceil(KV_BLOCK_TOKENS) + (1 + lanes) * POOLED_CONTROL_WORDS;
     bytes = add(bytes, mul(controls as u64, F32)?)?;
     bytes = add(bytes, token_readout_bytes(graph, lanes)?)?;
-    if verify > 1 {
+    if samples_on_device(weights, verify) {
         bytes = add(bytes, sample_readout_bytes(lanes)?)?;
     }
     // Narrow graphs alias pool state but retain independent arenas, commit staging,
@@ -830,7 +830,7 @@ fn narrow_graph_bytes(
     )?;
     bytes = add(bytes, required_bytes(weights, lanes, profile))?;
     bytes = add(bytes, token_readout_bytes(graph, lanes)?)?;
-    if verify > 1 {
+    if samples_on_device(weights, verify) {
         bytes = add(bytes, sample_readout_bytes(lanes)?)?;
     }
     add(
@@ -839,7 +839,13 @@ fn narrow_graph_bytes(
     )
 }
 
-/// Device sampling's parameter block and `(token, status)` results per verify lane, each with
+/// Whether a pool's graphs capture device sampling: verify graphs decide their lanes, and
+/// external-hidden draft graphs draw their proposals.
+const fn samples_on_device(weights: &ProgramWeights, verify: usize) -> bool {
+    verify > 1 || weights.fusion.is_some()
+}
+
+/// Device sampling's parameter block and `(token, status)` results per sampled lane, each with
 /// its pinned host copy.
 fn sample_readout_bytes(lanes: usize) -> Result<u64> {
     let words = add(SampleRow::WORDS as u64, u64::from(SAMPLE_RESULT_WORDS))?;
