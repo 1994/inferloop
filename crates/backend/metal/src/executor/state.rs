@@ -10,7 +10,8 @@ use metal::Buffer;
 
 impl MetalBackend {
     pub(super) fn sequence(&self, state: StateId) -> Result<&Sequence> {
-        self.arena
+        self.executor
+            .arena
             .sequence(state)
             .ok_or_else(|| Error::invariant("step task sequence missing"))
     }
@@ -18,7 +19,8 @@ impl MetalBackend {
         Ok(self.sequence(state)?.page_table.raw().clone())
     }
     pub(super) fn probe_buffer(&self, state: StateId) -> Option<Buffer> {
-        self.arena
+        self.executor
+            .arena
             .sequence(state)
             .and_then(|sequence| sequence.probes.as_ref())
             .map(|buffer| buffer.raw().clone())
@@ -33,13 +35,14 @@ impl MetalBackend {
         target: StateId,
         capacity: usize,
     ) -> Result<()> {
-        if self.flight.is_busy() {
+        if self.executor.flight.is_busy() {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "fork requires completed source and unused target",
             ));
         }
         let original = self
+            .executor
             .arena
             .sequence(source)
             .ok_or_else(|| Error::invalid("fork source missing"))?;
@@ -47,34 +50,37 @@ impl MetalBackend {
             return Err(Error::invalid("fork capacity shorter than source"));
         }
         let readout = original.readout;
-        let required = self.arena.state_bytes(capacity, readout)?;
+        let required = self.executor.arena.state_bytes(capacity, readout)?;
         if self.free_state_bytes()?.is_some_and(|free| required > free) {
             return Err(Error::new(
                 ErrorCode::Capacity,
                 "fork metadata budget exhausted",
             ));
         }
-        self.arena
+        self.executor
+            .arena
             .fork_sequence(&self.gpu, source, target, capacity)
     }
     pub(super) fn base_bytes(&self) -> Result<u64> {
         fixed_device_bytes(
             self.weights.values(),
             self.scratch_bytes,
-            self.greedy.raw().length(),
+            self.executor.greedy.raw().length(),
             self.config.prefix_cache_bytes,
         )?
-        .checked_add(self.arena.kv_block_bytes() * self.arena.kv_capacity() as u64)
+        .checked_add(
+            self.executor.arena.kv_block_bytes() * self.executor.arena.kv_capacity() as u64,
+        )
         .ok_or_else(|| Error::invalid("Metal base budget overflow"))
     }
     pub(super) fn state_bytes(&self, capacity: usize, readout: OutputReadout) -> Result<u64> {
-        self.arena.state_bytes(capacity, readout)
+        self.executor.arena.state_bytes(capacity, readout)
     }
     pub(super) fn empty(&self, capacity: usize, readout: OutputReadout) -> Result<Sequence> {
-        self.arena.empty(&self.gpu, capacity, readout)
+        self.executor.arena.empty(&self.gpu, capacity, readout)
     }
     pub(super) fn kv_inspection(&self) -> KvCacheInspection {
-        self.arena.kv_inspection()
+        self.executor.arena.kv_inspection()
     }
     pub(super) fn grow_pages(
         &mut self,
@@ -82,7 +88,8 @@ impl MetalBackend {
         end: usize,
         command: &metal::CommandBufferRef,
     ) -> Result<()> {
-        self.arena
+        self.executor
+            .arena
             .grow_pages(&self.gpu, id, end, |source, destination, run| {
                 MetalDevice::copy_bytes(
                     command,
@@ -102,7 +109,9 @@ impl MetalBackend {
         tokens: &[u32],
         maximum: usize,
     ) -> Result<usize> {
-        self.arena.reuse_prefix(&self.gpu, id, tokens, maximum)
+        self.executor
+            .arena
+            .reuse_prefix(&self.gpu, id, tokens, maximum)
     }
     pub(super) fn provider_validate_program(
         &self,
@@ -136,7 +145,7 @@ impl MetalBackend {
         capacity: usize,
         readout: OutputReadout,
     ) -> Result<()> {
-        if self.arena.sequence(id).is_some() {
+        if self.executor.arena.sequence(id).is_some() {
             return Err(Error::new(ErrorCode::Conflict, "Metal state exists"));
         }
         let required = self.state_bytes(capacity, readout)?;
@@ -153,23 +162,23 @@ impl MetalBackend {
             ));
         }
         let sequence = self.empty(capacity, readout)?;
-        self.arena.insert_sequence(id, sequence)?;
+        self.executor.arena.insert_sequence(id, sequence)?;
         Ok(())
     }
     pub(super) fn provider_reset_state(&mut self, id: StateId) -> Result<()> {
-        if self.flight.is_busy() {
+        if self.executor.flight.is_busy() {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "Metal command still in flight",
             ));
         }
-        if self.arena.transfers_pending(&self.gpu)? {
+        if self.executor.arena.transfers_pending(&self.gpu)? {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "Metal state transfer still in flight",
             ));
         }
-        self.arena.reset(&self.gpu, id)
+        self.executor.arena.reset(&self.gpu, id)
     }
 }
 

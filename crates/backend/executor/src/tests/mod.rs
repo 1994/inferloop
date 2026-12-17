@@ -1016,3 +1016,25 @@ fn checkpoint_capture_and_restore_round_trip_state_and_kv() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn executor_rejects_a_kv_element_width_mismatch() -> Result<()> {
+    let device = HostDevice::default();
+    let make = |element: KvElement| {
+        Executor::new(
+            arena()?,
+            StepFlight::new(),
+            OutputPool::new(1, 4),
+            ProbeRing::new(BTreeMap::new(), 1, 1, 1),
+            device.allocate(4)?,
+            element,
+        )
+    };
+    let executor = make(KvElement::F32)?;
+    assert_eq!(executor.kv_element(), KvElement::F32);
+    let error = make(KvElement::F16)
+        .err()
+        .ok_or_else(|| Error::invalid("width mismatch must be rejected"))?;
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    Ok(())
+}

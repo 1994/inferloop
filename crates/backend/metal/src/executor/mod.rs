@@ -21,8 +21,7 @@ use crate::device::primitives::MetalBuffer;
 use crate::{MetalKernels, device::MetalDevice};
 use forward::ForwardNode;
 use infer_core::{Error, RequestId, Result, StateId, StepId, TensorId};
-use infer_executor::KvElement;
-use infer_executor::{Checkpoint, OutputPool, ProbeRing, StateArena, StepFlight, StepTicket};
+use infer_executor::{Checkpoint, Executor, StepTicket};
 use infer_ir::{DataflowGraph, DeviceTimingConfig, KvCacheEncoding, ModelIr, TensorSpec};
 use infer_kernel_api::abi::StorageEncoding;
 use infer_models::{PleHostTable, WeightLoadPlan};
@@ -159,19 +158,12 @@ pub struct MetalBackend {
     dummy: Buffer,
     identity: String,
     config: MetalConfig,
-    arena: StateArena<MetalDevice>,
-    flight: StepFlight,
-    completion_pool: OutputPool,
-    /// Stored precision of every KV pool in the arena.
-    kv_element: KvElement,
+    executor: Executor<MetalDevice>,
     traces: VecDeque<EncodedOp>,
     trace_dropped: u64,
-    probes: ProbeRing,
     commands: VecDeque<CommandTrace>,
     origin: Instant,
     timer: timing::DeviceTimer,
-    /// Per-task plain-greedy results of the step in flight: token bits and an all-finite flag.
-    greedy: MetalBuffer,
     /// Reused access record of a concurrent pass, kept between steps for its capacity.
     hazards: hazards::Hazards,
 }
@@ -185,7 +177,7 @@ fn u32_size(n: usize) -> Result<u32> {
 }
 impl Drop for MetalBackend {
     fn drop(&mut self) {
-        if self.flight.is_busy() || self.arena.has_transfers() {
+        if self.executor.flight.is_busy() || self.executor.arena.has_transfers() {
             self.gpu.synchronize();
         }
     }

@@ -7,10 +7,10 @@ impl MetalBackend {
         &self,
         states: &[(StateId, usize, usize)],
     ) -> Result<()> {
-        self.arena.check_kv_owners()?;
-        if states.len() != self.arena.sequences().len()
+        self.executor.arena.check_kv_owners()?;
+        if states.len() != self.executor.arena.sequences().len()
             || states.iter().any(|(id, cap, pos)| {
-                !self.arena.sequence(*id).is_some_and(|sequence| {
+                !self.executor.arena.sequence(*id).is_some_and(|sequence| {
                     sequence.capacity == *cap
                         && sequence.tokens.len() == *pos
                         && sequence.blocks.len() == pos.div_ceil(self.config.block_size)

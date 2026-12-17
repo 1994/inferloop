@@ -2,17 +2,13 @@
 use super::{CommandTrace, MetalBackend, MetalTicket};
 use crate::device::command_timing;
 use infer_core::Result;
-use infer_executor::{CompletedStep, StepPoll};
+use infer_executor::{CompletedStep, Executor, StepPoll};
 use infer_ir::TaskOutput;
 
 impl MetalBackend {
     pub(super) fn provider_poll(&mut self, t: &mut MetalTicket) -> Result<Option<Vec<TaskOutput>>> {
         let Self {
-            flight,
-            arena,
-            completion_pool,
-            greedy,
-            probes,
+            executor,
             timer,
             commands,
             gpu,
@@ -20,6 +16,14 @@ impl MetalBackend {
             config,
             ..
         } = self;
+        let Executor {
+            arena,
+            flight,
+            completion_pool,
+            probes,
+            greedy,
+            ..
+        } = executor;
         flight.poll(
             StepPoll {
                 device: gpu,

@@ -6,7 +6,7 @@ impl MetalBackend {
     /// # Errors
     /// Returns a capacity or backend error if fresh execution state cannot be allocated.
     pub fn fresh(&self) -> Result<Self> {
-        if self.flight.is_busy() {
+        if self.executor.flight.is_busy() {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "fork Metal executor after completion",

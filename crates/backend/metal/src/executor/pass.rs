@@ -101,6 +101,7 @@ impl MetalBackend {
             + ple_words;
         tasks.iter().try_fold(0usize, |sum, task| {
             let s = self
+                .executor
                 .arena
                 .sequence(task.state)
                 .ok_or_else(|| Error::invariant("step task sequence missing"))?;
@@ -119,7 +120,7 @@ impl MetalBackend {
             .filter(|node| {
                 node.states
                     .first()
-                    .is_some_and(|id| self.arena.kv_buffer(*id).is_none())
+                    .is_some_and(|id| self.executor.arena.kv_buffer(*id).is_none())
             })
             .count()
     }
@@ -245,7 +246,7 @@ impl MetalBackend {
             let Some(id) = node
                 .states
                 .first()
-                .filter(|id| self.arena.kv_buffer(**id).is_none())
+                .filter(|id| self.executor.arena.kv_buffer(**id).is_none())
             else {
                 states.push(None);
                 continue;
@@ -253,6 +254,7 @@ impl MetalBackend {
             words.clear();
             for run in runs {
                 let buffer = &self
+                    .executor
                     .arena
                     .sequence(run.task.state)
                     .ok_or_else(|| Error::invariant("step task sequence missing"))?
@@ -351,7 +353,7 @@ impl MetalBackend {
             self.timer.encoded(index, encoded);
             dispatches += encoded;
             if let Some(probes) = &probes
-                && let Some(layer) = self.probes.layers().get(&node.id)
+                && let Some(layer) = self.executor.probes.layers().get(&node.id)
             {
                 pass.close();
                 for (row, position) in runs[0].chunk.clone().enumerate() {
