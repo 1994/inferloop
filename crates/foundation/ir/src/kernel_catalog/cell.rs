@@ -1,8 +1,6 @@
 //! Static declaration of one kernel implementation: what it computes, under which numeric
 //! contract and geometry, and what a device must provide to run it.
 use crate::hardware::{ComputeCapability, KvCacheEncoding, VendorLib};
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Stable identity of one implementation, such as `gemm.fp8_block.native`.
 ///
@@ -25,61 +23,18 @@ impl CellId {
 
 /// Semantic operator group whose cells are interchangeable implementations, such as
 /// `attention` or `projection`. Phase, contract and geometry tell its cells apart.
-///
-/// Families are shared across backends, like numeric profiles: a compiled program names the
-/// family an operation selects from, so the set is fixed here rather than spelled by each
-/// catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CellFamily(&'static str);
 
 impl CellFamily {
-    /// Dense and quantized linear projections.
-    pub const PROJECTION: Self = Self("projection");
-    /// Dense causal attention over the paged KV cache.
-    pub const ATTENTION: Self = Self("attention");
-    /// Block-sparse attention over selected KV blocks.
-    pub const SPARSE_ATTENTION: Self = Self("sparse_attention");
-    /// The fused draft-target input projection of a speculative draft.
-    pub const DRAFT_FUSION: Self = Self("draft_fusion");
-    /// Bidirectional encoder blocks.
-    pub const ENCODER: Self = Self("encoder");
-    /// Packed bidirectional attention of an encoder block.
-    pub const ENCODER_ATTENTION: Self = Self("encoder_attention");
-    /// Image decode-side preprocessing.
-    pub const IMAGE_PREPROCESS: Self = Self("image_preprocess");
-    /// Every family, in declaration order.
-    pub const ALL: [Self; 7] = [
-        Self::PROJECTION,
-        Self::ATTENTION,
-        Self::SPARSE_ATTENTION,
-        Self::DRAFT_FUSION,
-        Self::ENCODER,
-        Self::ENCODER_ATTENTION,
-        Self::IMAGE_PREPROCESS,
-    ];
+    #[must_use]
+    pub const fn new(family: &'static str) -> Self {
+        Self(family)
+    }
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         self.0
-    }
-
-    /// The family named `name`, if it is one.
-    #[must_use]
-    pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|family| family.0 == name)
-    }
-}
-
-impl Serialize for CellFamily {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for CellFamily {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let name = String::deserialize(deserializer)?;
-        Self::parse(&name).ok_or_else(|| D::Error::custom(format!("unknown cell family {name}")))
     }
 }
 
@@ -116,8 +71,7 @@ impl KernelFramework {
 }
 
 /// Execution phase a cell serves; one request path may use different cells per phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Phase {
     /// Prompt rows of a prefill chunk.
     Prefill,

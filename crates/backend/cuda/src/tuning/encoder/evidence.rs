@@ -74,7 +74,7 @@ pub fn cutlass_accepts(q_heads: usize, kv_heads: usize, head_dim: usize, window:
             query_heads: q_heads,
             kv_heads,
             head_dim,
-            lanes: Some(ENCODER_ATTN_BR),
+            lanes: ENCODER_ATTN_BR,
             page_tokens: None,
             window: NonZeroUsize::new(window),
         })
