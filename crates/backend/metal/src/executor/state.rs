@@ -35,7 +35,7 @@ impl MetalBackend {
         target: StateId,
         capacity: usize,
     ) -> Result<()> {
-        if self.busy.is_some() {
+        if self.flight.is_busy() {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "fork requires completed source and unused target",
@@ -83,9 +83,6 @@ impl MetalBackend {
     }
     pub(super) fn kv_inspection(&self) -> KvCacheInspection {
         self.arena.kv_inspection()
-    }
-    pub(super) fn reclaim(&mut self, count: usize) -> Result<()> {
-        self.arena.reclaim(count)
     }
     pub(super) fn grow_pages(
         &mut self,
@@ -168,7 +165,7 @@ impl MetalBackend {
         Ok(())
     }
     pub(super) fn provider_reset_state(&mut self, id: StateId) -> Result<()> {
-        if self.busy.is_some() {
+        if self.flight.is_busy() {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "Metal command still in flight",

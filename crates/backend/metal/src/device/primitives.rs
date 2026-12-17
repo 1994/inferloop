@@ -47,6 +47,13 @@ pub struct MetalFence {
     owner: DeviceIdentity,
 }
 
+impl MetalFence {
+    /// The committed command buffer, for backend timing and trace hooks.
+    pub(crate) fn raw(&self) -> &CommandBufferRef {
+        &self.command
+    }
+}
+
 fn status(command: &CommandBufferRef) -> Result<FenceStatus> {
     match command.status() {
         MTLCommandBufferStatus::Completed => Ok(FenceStatus::Complete),
@@ -77,6 +84,21 @@ fn same(a: &MetalBuffer, b: &MetalBuffer) -> bool {
 }
 
 impl MetalDevice {
+    /// Attach the completion waker and commit one command buffer as this device's fence.
+    pub(crate) fn commit_command(
+        &self,
+        command: CommandBuffer,
+        wake: Option<CompletionWaker>,
+    ) -> MetalFence {
+        if let Some(wake) = wake {
+            wake_on_completion(&command, wake);
+        }
+        command.commit();
+        MetalFence {
+            command,
+            owner: self.identity,
+        }
+    }
     /// The command buffer behind a fence this device issued.
     fn own_fence<'a>(&self, fence: &'a MetalFence) -> Result<&'a CommandBufferRef> {
         self.identity.check(fence.owner, FOREIGN_FENCE)?;

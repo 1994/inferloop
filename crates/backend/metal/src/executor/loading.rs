@@ -16,7 +16,7 @@ use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result, TensorId, enter_step};
 use infer_executor::{
     COMPLETION_POOL_SIZE, GREEDY_WORDS, MAX_TICKET_TASKS, OutputPool, ProbeRing, StateArena,
-    StateArenaConfig, allocate_kv,
+    StateArenaConfig, StepFlight, allocate_kv,
 };
 use infer_format::HostTensor;
 use infer_gpu_api::Device;
@@ -32,7 +32,7 @@ use infer_state::blocks::BlockLease;
 use metal::Buffer;
 use objc::rc::autoreleasepool;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, collections::VecDeque, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, collections::VecDeque, time::Instant};
 
 /// Largest weight-upload chunk streamed into a staging buffer.
 const MAX_UPLOAD_CHUNK_BYTES: usize = 4 * MIB;
@@ -452,9 +452,7 @@ impl MetalBackend {
         let step_tables = StepTables::new(&gpu)?;
         let timer = DeviceTimer::new(&gpu.device, config.device_timing)?;
         let mut backend = Self {
-            owner: Arc::new(()),
             timer,
-            waker: None,
             greedy,
             hazards: Hazards::default(),
             step_tables,
@@ -478,11 +476,8 @@ impl MetalBackend {
             dummy,
             config,
             arena,
-            busy: None,
-            inflight_states: vec![],
-            ticket_work: Vec::with_capacity(MAX_TICKET_TASKS),
+            flight: StepFlight::new(),
             completion_pool: OutputPool::new(COMPLETION_POOL_SIZE, MAX_TICKET_TASKS),
-            tokens_executed: 0,
             kv_element,
             traces: VecDeque::new(),
             trace_dropped: 0,

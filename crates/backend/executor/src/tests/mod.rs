@@ -7,6 +7,7 @@ use infer_ir::{
     StateMemory, StateRecipe, StateRegion, StateRegionKind, StateReset, TensorSpec, TensorStorage,
 };
 use std::collections::BTreeMap;
+use std::slice::from_ref;
 
 impl IdleBufferIo for HostDevice {
     fn clear_idle(&self, buffer: &HostBuffer) -> Result<()> {
@@ -658,5 +659,96 @@ fn readout_modes_preserve_shapes_and_recycle_buffers() -> Result<()> {
     };
     let outputs = pool.read_outputs(&device, &mut arena, StepId::ONE, &[task], None, None)?;
     assert!(outputs.capacity() >= 32);
+    Ok(())
+}
+
+#[test]
+fn flight_commits_and_completes_one_ticket_with_cleanup() -> Result<()> {
+    let device = HostDevice::default();
+    let mut arena = arena()?;
+    let sequence = arena.empty(&device, 8, OutputReadout::Full)?;
+    arena.insert_sequence(StateId::ONE, sequence)?;
+    let task = ExecutionTask {
+        plain_greedy: false,
+        publish_prefix: None,
+        request: RequestId::ONE,
+        state: StateId::ONE,
+        tokens: vec![1, 2].into(),
+        sampling: None,
+        generated_tokens: 0,
+        media: None,
+    };
+    let undo = arena.begin_encoding(from_ref(&task))?;
+    let source = device.allocate(4)?;
+    let destination = device.allocate(4)?;
+    let run = [CopyRun {
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: 4,
+    }];
+    let fence = device.copy(
+        &[BufferCopy {
+            source: &source,
+            destination: &destination,
+            runs: &run,
+        }],
+        None,
+    )?;
+    let mut flight = StepFlight::new();
+    let mut ticket = flight.commit_step(
+        &mut arena,
+        undo,
+        StepCommit {
+            step: StepId::ONE,
+            tasks: from_ref(&task),
+            starts: &[0],
+            has_lm_head: true,
+            dispatches: 1,
+            pending_cache: Vec::new(),
+        },
+        move |_wake| fence,
+    )?;
+    assert!(flight.is_busy());
+    assert_eq!(
+        arena
+            .sequence(StateId::ONE)
+            .ok_or_else(|| Error::invalid("sequence"))?
+            .tokens,
+        [1, 2]
+    );
+    let mut pool = OutputPool::new(1, 4);
+    let outputs = flight.poll(
+        StepPoll {
+            device: &device,
+            arena: &mut arena,
+            pool: &mut pool,
+            greedy: None,
+            probes: None,
+        },
+        &mut ticket,
+        |_fence, _completed| Ok(None),
+    )?;
+    assert!(!flight.is_busy());
+    assert!(ticket.is_done());
+    assert_eq!(
+        outputs.ok_or_else(|| Error::invalid("output"))?[0].request,
+        RequestId::ONE
+    );
+    assert_eq!(flight.tokens_executed(), 2);
+    let error = flight
+        .poll(
+            StepPoll {
+                device: &device,
+                arena: &mut arena,
+                pool: &mut pool,
+                greedy: None,
+                probes: None,
+            },
+            &mut ticket,
+            |_fence, _completed| Ok(None),
+        )
+        .err()
+        .ok_or_else(|| Error::invalid("double poll expected to fail"))?;
+    assert_eq!(error.code, infer_core::ErrorCode::Invariant);
     Ok(())
 }

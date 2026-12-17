@@ -25,8 +25,6 @@ pub const TILED_PREFILL_TILE_COLUMNS: u64 = 4;
 pub const MAX_DECODE_THREADGROUP: u64 = 64;
 /// Nanoseconds per second, for Metal command-buffer timestamp conversion.
 pub const NANOS_PER_SECOND: f64 = 1e9;
-/// Nanoseconds per microsecond, for integer duration conversion.
-pub const NANOS_PER_MICROSECOND: u64 = 1000;
 /// Nanoseconds per microsecond as `f64`, for trace timestamp scaling.
 pub const NANOS_PER_MICROSECOND_F64: f64 = 1000.0;
 /// Prefix entries the KV prefix cache retains at once.

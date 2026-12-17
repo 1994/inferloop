@@ -99,7 +99,7 @@ impl MetalBackend {
 
 impl MetalBackend {
     pub(in crate::executor) fn provider_capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
-        if self.busy.is_some() || self.arena.transfers_pending(&self.gpu)? {
+        if self.flight.is_busy() || self.arena.transfers_pending(&self.gpu)? {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "quiesce Metal before checkpoint",
@@ -113,7 +113,7 @@ impl MetalBackend {
                 .iter()
                 .map(|(id, s)| Ok((*id, self.save(s)?)))
                 .collect::<Result<_>>()?,
-            tokens_executed: self.tokens_executed,
+            tokens_executed: self.flight.tokens_executed(),
             prefix_hits: self.arena.prefix_hits(),
             block_size: self.config.block_size,
             pool_blocks: self.arena.kv_capacity(),
