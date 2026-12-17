@@ -542,3 +542,55 @@ fn a_pooled_draft_reports_bounds_its_selected_width_satisfies() -> Result<()> {
 
 /// Resident sequences for the pooled-draft bound check: enough for a pool wider than one.
 const POOLED_DRAFT_STATES: usize = 4;
+
+/// A model context that is not a power of two still funds and captures a pool with its prompt
+/// worker, and serves a prompt from a slot: storage pads the slot capacity, but each quote and
+/// graph validates the model's own context against it. Run with a
+/// checkpoint such as a 40960-token context to cover the padding.
+#[test]
+#[ignore = "cuda-model: real CUDA checkpoint; run under safe-run with an explicit fixture"]
+fn a_model_context_off_a_power_of_two_funds_a_pool() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let loaded = LoadedModel::open(
+        default_registry()?,
+        CudaDevice::new(0)?,
+        var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
+        ModelId::ONE,
+        LoadOptions {
+            prefill_width: 0,
+            mtp_depth: 0,
+            autotune: false,
+            media: MediaLimits::NONE,
+            ..LoadOptions::with_machine_table()
+        },
+    )?;
+    let budget = loaded
+        .device()
+        .allocatable_memory_bytes()?
+        .saturating_sub(loaded.device().profile()?.device_headroom_bytes())
+        .saturating_sub(loaded.shared_scratch_bytes()?);
+    let mut backend = CudaExecutor::new_automatic(loaded, budget, MAX_POOL_SLOTS)?;
+    assert!(
+        backend.pool_quote.is_some(),
+        "no pooled serving quote was funded"
+    );
+    backend.capture_funded_pool();
+    assert!(backend.slots.is_some(), "the funded pool was not captured");
+    assert!(backend.worker.is_some(), "the pool has no prompt worker");
+    let state = StateId::ONE;
+    backend.reserve_state_for(state, 384, OutputReadout::Logits)?;
+    assert!(
+        backend.states[&state].home.is_some(),
+        "the request did not bind a slot"
+    );
+    let prompt = TokenBuffer::from(vec![1, 2, 3]);
+    step(
+        &mut backend,
+        state,
+        ExecutionInput::Prefill {
+            span: prompt.span(0..prompt.len())?,
+            readout: OutputReadout::Logits,
+        },
+    )?;
+    backend.release_state(state)
+}

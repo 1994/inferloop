@@ -719,7 +719,7 @@ impl CudaExecutor {
         );
         let pool = self.slots.insert(pool);
         self.drafter.attach(self.loaded.device(), pool, head)?;
-        self.build_homes(attempt, prompt_width);
+        self.build_homes(attempt, capacity, prompt_width);
         self.build_burst(baseline, envelope);
         profiling::memory(
             self.profile_output(),
@@ -827,17 +827,19 @@ impl CudaExecutor {
 
     /// Capture each slot's resident target and draft programs. A slot without them still
     /// serves sequences that bind a private program's state, so failures only log.
-    fn build_homes(&mut self, attempt: usize, prompt_width: usize) {
+    fn build_homes(&mut self, attempt: usize, capacity: usize, prompt_width: usize) {
         self.worker = None;
         self.homes.clear();
         let Some(pool) = self.slots.as_ref() else {
             return;
         };
         let draft_kv = self.drafter.pool().map(SlotPool::kv_views).transpose();
+        // The worker validates and pads the capacity the pool was built for, not the pool's
+        // already padded storage capacity.
         let worker = pool.kv_views().and_then(|kv| {
             let draft_kv = draft_kv?.flatten();
             self.loaded
-                .prompt_worker(pool.capacity(), (kv, draft_kv), prompt_width)
+                .prompt_worker(capacity, (kv, draft_kv), prompt_width)
         });
         match worker {
             Ok((program, draft)) => {
