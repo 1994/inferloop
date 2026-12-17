@@ -13,7 +13,8 @@ impl MetalBackend {
                 !self.executor.arena.sequence(*id).is_some_and(|sequence| {
                     sequence.capacity == *cap
                         && sequence.tokens.len() == *pos
-                        && sequence.blocks.len() == pos.div_ceil(self.config.block_size)
+                        && sequence.blocks.len()
+                            == pos.div_ceil(self.executor.backend.config.block_size)
                 })
             })
         {

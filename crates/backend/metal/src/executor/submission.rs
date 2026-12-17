@@ -11,6 +11,23 @@ pub(super) struct EncodedBatch {
     pub pending_cache: Vec<PendingPrefix>,
 }
 impl MetalBackend {
+    fn probing_tasks(&self, tasks: &[ExecutionTask]) -> bool {
+        tasks.iter().any(|task| {
+            self.executor
+                .arena
+                .sequence(task.state)
+                .is_some_and(|sequence| sequence.probes.is_some())
+        })
+    }
+
+    fn decode_width(&self) -> usize {
+        self.executor
+            .backend
+            .config
+            .prefill_chunk_tokens
+            .min(MAX_DECODE_BATCH)
+    }
+
     pub(super) fn encode_batch(
         &mut self,
         command: &metal::CommandBufferRef,
@@ -19,7 +36,10 @@ impl MetalBackend {
         tasks: &[ExecutionTask],
     ) -> Result<EncodedBatch> {
         let words = self.table_words(tasks)?;
-        self.step_tables.reset(&self.executor.device, words)?;
+        self.executor
+            .backend
+            .step_tables
+            .reset(&self.executor.device, words)?;
         let mut starts = Vec::with_capacity(tasks.len());
         for task in tasks {
             self.grow_pages(task.state, task.tokens.len(), command)?;
@@ -35,14 +55,9 @@ impl MetalBackend {
         let mut pending = PendingCache::default();
         // Single-token tasks share batched passes; layer probes copy per-sequence rows mid-pass,
         // so a probing step keeps the per-sequence path.
-        let probing = tasks.iter().any(|task| {
-            self.executor
-                .arena
-                .sequence(task.state)
-                .is_some_and(|sequence| sequence.probes.is_some())
-        });
+        let probing = self.probing_tasks(tasks);
         if self.executor.model.backbone == BackboneKind::Encoder {
-            let limit = self.config.prefill_chunk_tokens;
+            let limit = self.executor.backend.config.prefill_chunk_tokens;
             let mut batch: Vec<PassRun<'_>> = Vec::new();
             let mut rows = 0usize;
             for (index, task) in tasks.iter().enumerate() {
@@ -78,7 +93,7 @@ impl MetalBackend {
             .filter(|&index| !probing && tasks[index].tokens.len() == starts[index] + 1)
             .collect();
         let batched = if decodes.len() > 1 { decodes } else { vec![] };
-        let width = self.config.prefill_chunk_tokens.min(MAX_DECODE_BATCH);
+        let width = self.decode_width();
         for group in batched.chunks(width) {
             let runs: Vec<PassRun<'_>> = group
                 .iter()
@@ -136,14 +151,14 @@ impl MetalBackend {
             .arena
             .sequence(task.state)
             .ok_or_else(|| Error::invariant("encoding sequence missing"))?;
-        if end.is_multiple_of(self.config.block_size)
-            && pending.bytes < self.config.prefix_cache_bytes
+        if end.is_multiple_of(self.executor.backend.config.block_size)
+            && pending.bytes < self.executor.backend.config.prefix_cache_bytes
             && pending.entries.len() < MAX_PREFIX_ENTRIES
             && let Some(cached) = self.cache_boundary(
                 command,
                 s,
                 &task.tokens.prefix(&s.tokens, end)?,
-                self.config.prefix_cache_bytes - pending.bytes,
+                self.executor.backend.config.prefix_cache_bytes - pending.bytes,
             )?
         {
             pending.bytes += cached.bytes;

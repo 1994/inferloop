@@ -39,7 +39,7 @@ impl MetalBackend {
                 .collect::<Result<_>>()?,
             tokens_executed: self.executor.flight.tokens_executed(),
             prefix_hits: self.executor.arena.prefix_hits(),
-            block_size: self.config.block_size,
+            block_size: self.executor.backend.config.block_size,
             pool_blocks: self.executor.arena.kv_capacity(),
         };
         Ok(Some(
