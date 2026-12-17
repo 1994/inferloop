@@ -3,6 +3,7 @@ mod fusion;
 mod graph_input;
 mod hardware;
 mod kernel_catalog;
+mod kernel_scratch;
 mod media_identity;
 mod media_plan;
 mod operators;

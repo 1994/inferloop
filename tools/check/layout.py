@@ -163,6 +163,16 @@ KERNEL_CATALOG_TOKENS = (
     (re.compile(r"\bCellId::new\s*\("), "name cells only in a catalog declaration"),
     (re.compile(r"\bKernelCell::new\s*\("), "declare cells only in a catalog"),
     (re.compile(r"\bCellFamily::new\s*\("), "name cell families only in a catalog"),
+    (
+        re.compile(r"\bScratchFormula::(?:Staging|Partials)\b"),
+        "declare cell scratch only in a catalog",
+    ),
+)
+# Admission prices attention scratch from the formulas the cells declare, never from the kernels'
+# partition and row bounds, so a kernel layout change cannot leave the quote behind.
+ADMISSION_SOURCE = "crates/backend/cuda/src/loading/budget.rs"
+ADMISSION_SCRATCH_TOKENS = re.compile(
+    r"\b(?:MAX_GROUPED_PARTS|SPLIT_MAX_PARTS|GROUPED_ROWS|STACKED_ROWS|workspace_bytes_for)\b"
 )
 
 # Model providers, recipes and input preparation: layers below the model layer must not reach them
@@ -820,6 +830,10 @@ def check_kernel_catalog_declarations(root=ROOT):
             code = line.split("//", 1)[0]
             for pattern, advice in KERNEL_CATALOG_TOKENS:
                 require(pattern.search(code) is None, f"{relative}:{lineno}: {advice}")
+            require(
+                relative != ADMISSION_SOURCE or ADMISSION_SCRATCH_TOKENS.search(code) is None,
+                f"{relative}:{lineno}: price attention scratch from the cells' declared formulas",
+            )
     print("Kernel catalog: cells are declared once and never selected by framework")
 
 

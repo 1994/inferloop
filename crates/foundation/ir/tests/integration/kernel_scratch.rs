@@ -1,0 +1,134 @@
+use infer_core::Result;
+use infer_ir::ComputeCapability;
+use infer_ir::kernel_catalog::{
+    CellFamily, CellId, CellRequirements, CudaCellRequirements, KernelCell, KernelFramework,
+    NumericProfile, Phase, Phases, ScratchFormula, ScratchPlan, ScratchQuote, ScratchShape,
+};
+
+const REQUIREMENTS: CellRequirements = CellRequirements::Cuda(CudaCellRequirements::portable(
+    ComputeCapability::new(8, 0),
+    12_040,
+));
+const BF16: &[NumericProfile] = &[NumericProfile::BF16];
+
+/// A cell that allocates `scratch`, everything else fixed.
+const fn cell(id: &'static str, scratch: ScratchFormula) -> KernelCell {
+    KernelCell::new(
+        CellId::new(id),
+        CellFamily::ATTENTION,
+        KernelFramework::Aot,
+        "scratch probe",
+        REQUIREMENTS,
+    )
+    .serves(Phases::of(&[Phase::Decode]), BF16)
+    .allocates(scratch)
+}
+
+/// 16-bit pairs with a 32-byte header.
+const STAGING: KernelCell = cell(
+    "attention.staging",
+    ScratchFormula::Staging {
+        element_bytes: 2,
+        header_bytes: 32,
+    },
+);
+/// F32 partials: 16 rows per query head or 1024 per KV head, two reduction values per row.
+const PARTIALS: KernelCell = cell(
+    "attention.partials",
+    ScratchFormula::Partials {
+        query_head_rows: 16,
+        kv_head_rows: 1024,
+        scalars: 2,
+        element_bytes: 4,
+    },
+);
+const NONE: KernelCell = cell("attention.none", ScratchFormula::None);
+
+const fn shape(query_heads: usize, kv_heads: usize, head_dim: usize, lanes: usize) -> ScratchShape {
+    ScratchShape {
+        query_heads,
+        kv_heads,
+        head_dim,
+        lanes,
+    }
+}
+
+/// Staging is one buffer per program at the widest node, however many layers run the cell.
+#[test]
+fn staging_is_charged_once_at_the_widest_node() -> Result<()> {
+    let mut plan = ScratchPlan::default();
+    for _ in 0..32 {
+        plan.add(&STAGING, shape(16, 2, 128, 64))?;
+    }
+    plan.add(&STAGING, shape(8, 4, 128, 64))?;
+    plan.add(&NONE, shape(64, 64, 512, 64))?;
+    // Rows: 64 lanes × 16 heads × 128 = 131072 elements, × 2 members × 2 bytes, plus the header.
+    // Tokens: the widest K/V width is 4 × 128 = 512 elements, × 2 members × 2 bytes.
+    assert_eq!(
+        plan.quote()?,
+        ScratchQuote {
+            fixed_bytes: 524_320,
+            per_token_bytes: 2048,
+        }
+    );
+    assert_eq!(plan.quote()?.at(1000)?, 524_320 + 2_048_000);
+    Ok(())
+}
+
+/// Partials are one buffer per distinct `(query_heads, head_dim)`, sized by the larger layout.
+#[test]
+fn partials_are_charged_once_per_geometry_at_the_larger_layout() -> Result<()> {
+    let mut plan = ScratchPlan::default();
+    plan.add(&PARTIALS, shape(16, 2, 128, 1))?;
+    plan.add(&PARTIALS, shape(16, 2, 128, 1))?;
+    plan.add(&PARTIALS, shape(256, 2, 64, 1))?;
+    // 2 KV heads × 1024 rows = 2048 rows > 256 query rows; (128 + 2) × 4 bytes each.
+    let grouped = 2048 * 130 * 4;
+    // 256 query heads × 16 rows = 4096 rows > 2048; (64 + 2) × 4 bytes each.
+    let ungrouped = 4096 * 66 * 4;
+    assert_eq!(
+        plan.quote()?,
+        ScratchQuote {
+            fixed_bytes: grouped + ungrouped,
+            per_token_bytes: 0,
+        }
+    );
+    assert_eq!(
+        PARTIALS.scratch().quote(shape(16, 2, 128, 1))?.fixed_bytes,
+        grouped
+    );
+    Ok(())
+}
+
+#[test]
+fn overflowing_scratch_is_an_error() {
+    let mut plan = ScratchPlan::default();
+    assert!(plan.add(&PARTIALS, shape(usize::MAX, 1, 1, 1)).is_err());
+    assert!(STAGING.scratch().quote(shape(usize::MAX, 1, 2, 1)).is_err());
+    let quote = ScratchQuote {
+        fixed_bytes: 1,
+        per_token_bytes: u64::MAX,
+    };
+    assert!(quote.at(2).is_err());
+}
+
+/// Nodes sharing a geometry are charged at the largest of them, whichever comes first.
+#[test]
+fn partials_take_the_largest_node_of_a_geometry_in_any_order() -> Result<()> {
+    let narrow = shape(16, 1, 128, 1);
+    let wide = shape(16, 4, 128, 1);
+    let quote = |first, second| -> Result<ScratchQuote> {
+        let mut plan = ScratchPlan::default();
+        plan.add(&PARTIALS, first)?;
+        plan.add(&PARTIALS, second)?;
+        plan.quote()
+    };
+    // 4 KV heads × 1024 rows, (128 + 2) × 4 bytes each.
+    let expected = ScratchQuote {
+        fixed_bytes: 4 * 1024 * 130 * 4,
+        per_token_bytes: 0,
+    };
+    assert_eq!(quote(narrow, wide)?, expected);
+    assert_eq!(quote(wide, narrow)?, expected);
+    Ok(())
+}

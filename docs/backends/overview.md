@@ -46,6 +46,8 @@ Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer
 
 注意力的每个阶段都有 cell：除 prefill 外，分页 split-KV decode 读所有分页 KV 编码；grouped verify 只接受固定的验证 lane 数，且每个 KV 头对应的查询头数不超过一个 lane 在叠放 scratch 中的行数。带几何的解析（`KernelCatalog::resolve`）因此把其它宽度或更大的分组报为 Unsupported 并给出原因；decode 与 verify 的 lowering 尚未读取这些 cell。
 
+cell 在声明里写出它在激活 arena 之外分配的 scratch（`ScratchFormula`），准入按这份公式报价：FlashInfer workspace 的尺寸校验用同一公式，decode workspace 是否分配 verify partials 也读 verify cell 的几何。FlashInfer prefill 声明一块由程序内所有层共享的 16 位 staging：按最宽节点计 Q/O 行、按每个缓存 token 计 K/V，加固定的描述字；split-KV decode 与分组 verify 声明 F32 partials，每种 `(query_heads, head_dim)` 一份，行数取每查询头与每 KV 头两种布局中的较大者，分区数取与设备无关的上限。`ScratchPlan` 汇总一个程序派发的 (cell, 形状)，按各公式的共享方式计价；verify 几何不接受的分组（每 KV 头的查询头超过一个 lane 的叠放行）不分配也不计价。准入代码不得自行写出分区与行数的上限，`tools/check/layout.py` 检查这一点。
+
 编码器的 packed 双向 attention 有两个 cell：原生 FA2 tile 覆盖全部实例化的 head dim 与滑动窗口；CUTLASS FMHA 只声明 head dim 64、全注意力，并加载 `cutlass-fmha` 制品。编码器调优只在 CUTLASS cell 的几何接受该形状时把它的两档 tile 加入候选；它的归约顺序与原生 kernel 不同，所以按容差核验而不是逐位核验，是否选中由冷热两种状态的实测决定。缓存的调优记录以两个模块的内容摘要为键，任一模块变化都会重新测量。外部库头文件的 vendoring 与升级流程见 [kernel 源码说明](../../crates/backend/cuda-kernels/kernels/README.md)。
 
 编译器为每个属于目录 family 的算子绑定一个选择组（`CompiledOp.selection`，类型 `SelectionGroup`），并在编译期证明组内有可运行的 cell。选择组记下 family、算子运行的 phase，以及注意力的头数、head dim 与窗口：
@@ -63,7 +65,7 @@ Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer
 
 能力报告是同一份声明的投影：CUDA 的兼容性摘要每一行都是一组有序 cell（第一个为快路径），能力 tier 由 cell 是否能在该架构运行得出；PDL / cluster 这类不是实现的架构特性保留为显式条目。`infer diagnose` 列出每个 `(family, phase, profile)` 在本机的基线解析结果与被拒 cell 的原因。
 
-cell 由 `KernelCell::new` 加链式声明（`serves`、`reads_kv`、`accepts`、`loads`）构造，字段私有，只有这一种写法；未声明 phase 与 profile 的 cell 由目录校验拒绝。设备要求按后端各自判定（`CudaCellRequirements` 对照 `CudaTarget`），新后端增加一对要求与目标，不改通用求值。cell 只在目录声明文件中构造（`kernel_catalog` 模块与各后端的目录文件），其它生产代码不得引用 `KernelFramework`、不得自造 `CellId` 或 cell，由 `tools/check/layout.py` 检查。
+cell 由 `KernelCell::new` 加链式声明（`serves`、`reads_kv`、`accepts`、`loads`、`allocates`）构造，字段私有，只有这一种写法；未声明 phase 与 profile 的 cell 由目录校验拒绝。设备要求按后端各自判定（`CudaCellRequirements` 对照 `CudaTarget`），新后端增加一对要求与目标，不改通用求值。cell 只在目录声明文件中构造（`kernel_catalog` 模块与各后端的目录文件），其它生产代码不得引用 `KernelFramework`、不得自造 `CellId` 或 cell，由 `tools/check/layout.py` 检查。
 
 ## 11.3 执行契约
 

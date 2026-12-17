@@ -900,3 +900,43 @@ fn pooled_graph_headroom_scales_with_draft_homes_and_stays_capped() -> Result<()
     );
     Ok(())
 }
+
+/// Admission charges the verification partials only where the decode workspace allocates them:
+/// a query group wider than one verification lane's stacked rows keeps only decode partials.
+#[test]
+fn verification_partials_follow_the_grouped_verify_geometry() -> Result<()> {
+    let (mut graph, _) = attention_graph(128)?;
+    let fixed = |graph: &DataflowGraph| -> Result<u64> {
+        let mut weights = fixture_weights();
+        weights.prefill_width = 128;
+        weights.attention_profile = crate::AttentionProfile::Canonical;
+        Ok(program_price(
+            graph,
+            &weights,
+            48,
+            48,
+            OutputReadout::Logits,
+            ProgramGeometry::new(&weights, false),
+            &fixture_profile(),
+        )?
+        .fixed)
+    };
+    let grouped = fixed(&graph)?;
+    for node in &mut graph.nodes {
+        if let TensorOp::Attention { kv_heads, .. } = &mut node.op {
+            *kv_heads = KV_HEADS / 2;
+        }
+    }
+    let wide_group = fixed(&graph)?;
+    // Each partial row holds the head's values plus a running maximum and sum, in F32.
+    let row = (DIM as u64 + 2) * 4;
+    // Grouped decode keeps 64 partitions of 16 padded rows per KV head and verification 64 of
+    // 32 stacked rows; past eight query heads per KV head verification keeps none.
+    let decode_rows = |kv_heads: usize| (kv_heads * 64 * 16) as u64;
+    let verify_rows = (KV_HEADS * 64 * 32) as u64;
+    assert_eq!(
+        grouped - wide_group,
+        (decode_rows(KV_HEADS) + verify_rows - decode_rows(KV_HEADS / 2)) * row
+    );
+    Ok(())
+}

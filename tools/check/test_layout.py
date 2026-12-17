@@ -183,10 +183,19 @@ class HostBoundaryTests(unittest.TestCase):
             ("let c = KernelCell::new (id, f, w, l, r);", "declare cells only"),
             ('const F: CellFamily = CellFamily::new("f");', "families only"),
             ("use infer_ir::kernel_catalog::KernelFramework;", "not on a cell's framework"),
+            ("const S: ScratchFormula = ScratchFormula::Staging { a: 1 };", "cell scratch only"),
         ):
             (host / "bad.rs").write_text(code)
             with self.assertRaisesRegex(SystemExit, advice):
                 check_kernel_catalog_declarations(root)
+        (host / "bad.rs").unlink()
+        budget = root / "crates/backend/cuda/src/loading/budget.rs"
+        budget.parent.mkdir(parents=True)
+        budget.write_text("let rows = kv_heads * MAX_GROUPED_PARTS * GROUPED_ROWS;\n")
+        with self.assertRaisesRegex(SystemExit, "declared formulas"):
+            check_kernel_catalog_declarations(root)
+        budget.write_text("plan.add(&ATTENTION_DECODE_SPLIT_KV, shape(1))?;\n")
+        check_kernel_catalog_declarations(root)
 
 
 class ClosureTests(unittest.TestCase):

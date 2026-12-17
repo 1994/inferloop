@@ -4,13 +4,17 @@
 //! compatibility summary and load-time resolution all evaluate these declarations; a new
 //! implementation (another library, a specialized artifact) is a new cell here, not a branch in
 //! the host.
-use super::attention::{STACKED_LANE_ROWS, VERIFY_LANES};
+use super::attention::{
+    GROUPED_ROWS, MAX_GROUPED_PARTS, PARTIAL_SCALARS, SPLIT_MAX_PARTS, STACKED_LANE_ROWS,
+    STACKED_ROWS, VERIFY_LANES,
+};
 use super::target::{CUDA_11_8, CUDA_12_0, CUDA_12_4, CUDA_12_8};
 use super::target::{FATBIN_SM75, FATBIN_SM80, NATIVE_FP4, NATIVE_FP8};
 use infer_core::Result;
 use infer_ir::kernel_catalog::{
-    CellFamily, CellGeometry, CellId, CellRequirements, CudaCellRequirements, DimSet,
-    KernelCatalog, KernelCell, KernelFramework, NumericProfile, Phase, Phases,
+    AttentionGeometry, CellFamily, CellGeometry, CellId, CellRequirements, CudaCellRequirements,
+    DimSet, KernelCatalog, KernelCell, KernelFramework, NumericProfile, Phase, Phases,
+    ScratchFormula,
 };
 use infer_ir::{KvCacheEncoding, VendorLib};
 
@@ -78,6 +82,32 @@ pub const QSA_MAX_QUERY_GROUP: usize = 16;
 const QSA_KV: &[KvCacheEncoding] = &[KvCacheEncoding::Fp8E4m3, KvCacheEncoding::Bf16];
 /// The FP16 `FlashInfer` profile serves FP8 target caches only.
 const FLASHINFER_F16_KV: &[KvCacheEncoding] = &[KvCacheEncoding::Fp8E4m3];
+
+/// Descriptor words the `FlashInfer` prefill keeps beside its staged pairs.
+pub const FLASHINFER_HEADER_WORDS: usize = 8;
+
+/// 16-bit Q/O and K/V staging one program's `FlashInfer` prefill layers share.
+const FLASHINFER_STAGING: ScratchFormula = ScratchFormula::Staging {
+    element_bytes: size_of::<u16>() as u64,
+    header_bytes: (FLASHINFER_HEADER_WORDS * size_of::<i32>()) as u64,
+};
+
+/// F32 split-decode partials: one row per query head and partition, or the grouped layout of
+/// padded query rows per KV head and partition, whichever is larger.
+const DECODE_PARTIALS: ScratchFormula = ScratchFormula::Partials {
+    query_head_rows: SPLIT_MAX_PARTS as u64,
+    kv_head_rows: (MAX_GROUPED_PARTS * GROUPED_ROWS) as u64,
+    scalars: PARTIAL_SCALARS as u64,
+    element_bytes: size_of::<f32>() as u64,
+};
+
+/// F32 grouped verification partials: the stacked lane rows per KV head and partition.
+const VERIFY_PARTIALS: ScratchFormula = ScratchFormula::Partials {
+    query_head_rows: 0,
+    kv_head_rows: (MAX_GROUPED_PARTS * STACKED_ROWS) as u64,
+    scalars: PARTIAL_SCALARS as u64,
+    element_bytes: size_of::<f32>() as u64,
+};
 
 const fn cuda(requirements: CudaCellRequirements) -> CellRequirements {
     CellRequirements::Cuda(requirements)
@@ -255,7 +285,8 @@ pub const ATTENTION_PREFILL_FLASHINFER_BF16: KernelCell = KernelCell::new(
 .serves(PREFILL, BF16)
 .reads_kv(FLASHINFER_BF16_KV)
 .accepts(FLASHINFER_GEOMETRY)
-.loads(FLASHINFER_PREFILL_ARTIFACT);
+.loads(FLASHINFER_PREFILL_ARTIFACT)
+.allocates(FLASHINFER_STAGING);
 
 pub const ATTENTION_PREFILL_FLASHINFER_F16: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.flashinfer_f16"),
@@ -267,7 +298,8 @@ pub const ATTENTION_PREFILL_FLASHINFER_F16: KernelCell = KernelCell::new(
 .serves(PREFILL, FP16)
 .reads_kv(FLASHINFER_F16_KV)
 .accepts(FLASHINFER_GEOMETRY)
-.loads(FLASHINFER_PREFILL_ARTIFACT);
+.loads(FLASHINFER_PREFILL_ARTIFACT)
+.allocates(FLASHINFER_STAGING);
 
 pub const ATTENTION_PREFILL_VECTOR_COMBINED: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.vector_combined"),
@@ -342,7 +374,8 @@ pub const ATTENTION_DECODE_SPLIT_KV: KernelCell = KernelCell::new(
 )
 .serves(DECODE, CANONICAL_PROFILES)
 .reads_kv(PAGED_KV)
-.accepts(CANONICAL_GEOMETRY);
+.accepts(CANONICAL_GEOMETRY)
+.allocates(DECODE_PARTIALS);
 
 /// Grouped verification of the fixed verify lane count.
 ///
@@ -361,7 +394,26 @@ pub const ATTENTION_VERIFY_GROUPED: KernelCell = KernelCell::new(
     lanes: DimSet::OneOf(&[VERIFY_LANES]),
     query_group: DimSet::UpTo(STACKED_LANE_ROWS),
     ..CANONICAL_GEOMETRY
-});
+})
+.allocates(VERIFY_PARTIALS);
+
+/// The geometry a grouped verification step presents for heads of this shape, which decides
+/// whether verification partials are allocated and priced.
+#[must_use]
+pub const fn grouped_verify_geometry(
+    query_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+) -> AttentionGeometry {
+    AttentionGeometry {
+        query_heads,
+        kv_heads,
+        head_dim,
+        lanes: Some(VERIFY_LANES),
+        page_tokens: None,
+        window: None,
+    }
+}
 
 /// `FlashInfer` sparse attention: one head width, a bounded query group, FP8 or BF16 caches.
 pub const SPARSE_ATTENTION_FLASHINFER_QSA: KernelCell = KernelCell::new(

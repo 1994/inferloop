@@ -12,7 +12,11 @@ use crate::kernel_source::runtime::{Argument, Function, LaunchSpec, flashinfer_p
 use catalog::Variant;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::{
+    ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
+};
 use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Recording};
+use infer_ir::kernel_catalog::KernelCell;
 use std::sync::Arc;
 #[cfg(test)]
 #[cfg(feature = "cuda-tile")]
@@ -34,6 +38,17 @@ const F32_HOST_CONTRACT: &str = "flashinfer-prefill-f32-launch-v1";
 pub enum Arithmetic {
     Bf16,
     F16,
+}
+
+impl Arithmetic {
+    /// The `FlashInfer` prefill cell computing in this arithmetic.
+    #[must_use]
+    pub const fn cell(self) -> &'static KernelCell {
+        match self {
+            Self::Bf16 => &ATTENTION_PREFILL_FLASHINFER_BF16,
+            Self::F16 => &ATTENTION_PREFILL_FLASHINFER_F16,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -88,7 +103,7 @@ impl Support {
         }
         let image = flashinfer_prefill_image()
             .ok_or_else(|| Error::unsupported("FlashInfer prefill fatbin requires tile build"))?;
-        catalog::workspace_bytes_for(capacity, lanes, q_width, kv_width)?;
+        catalog::workspace_bytes_for(arithmetic, capacity, lanes, q_width, kv_width)?;
         let module = device.tile().load_image(image).map_err(device_error)?;
         let (prepare_fp8_name, finish_name, d64_name, d128_name, d256_name) = match arithmetic {
             Arithmetic::Bf16 => (
