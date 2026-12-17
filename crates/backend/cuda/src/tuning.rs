@@ -18,6 +18,7 @@ pub(crate) mod projection_budget;
 pub mod qualify;
 pub mod recurrent;
 pub mod resident_gemm;
+pub mod scope;
 pub mod search;
 pub(crate) mod store;
 pub(crate) mod tiles;

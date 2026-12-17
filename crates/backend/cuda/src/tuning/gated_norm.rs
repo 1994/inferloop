@@ -11,7 +11,6 @@ use super::search;
 use crate::constants::PREFILL_LANES;
 use crate::kernel_source::jit::JitOptions;
 use crate::{device::CudaDevice, resident::ProgramWeights};
-pub(super) use evidence::{FAMILY as NORM_FAMILY, legacy};
 use infer_core::{Error, Result};
 use infer_ir::{DataflowGraph, TensorOp};
 use std::{
@@ -27,6 +26,7 @@ const CANDIDATES: [i32; 3] = [2, 4, 6];
 /// Hint for a prompt shape without a measured entry: occupancy 4 won every measured prompt shape
 /// (2.0-2.8x over the compiler policy) with identical bits.
 const UNMEASURED: i32 = 4;
+/// Numeric contract and search protocol of the gated norm occupancy search.
 const SCHEMA: &str = "native-gated-norm-occupancy:same-address:finite-all-bits:cold-warm-AB-BA-v1";
 type ProcessKey = (usize, Shape);
 #[derive(Clone, Copy)]
@@ -129,7 +129,7 @@ fn resolve(
     }
     let key = Buffers::key(device, shape)?;
     let store = session.store();
-    let persistable = key.driver_build.is_some();
+    let persistable = key.is_persistable();
     let cached = store.lookup(FAMILY, &key, persistable, Entry::valid)?;
     let from_table = cached.is_some();
     let entry = if cached.is_some() {

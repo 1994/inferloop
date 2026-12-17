@@ -228,7 +228,7 @@ impl TunableFamily for EncoderFamily<'_> {
     }
 
     fn is_persistable(&self, key: &Self::Key) -> bool {
-        key.driver_build.is_some()
+        key.is_persistable()
     }
 
     fn hardware_default(&self, _hw: &HardwareContext) -> Self::Choice {

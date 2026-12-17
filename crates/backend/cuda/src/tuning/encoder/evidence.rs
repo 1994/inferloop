@@ -1,5 +1,6 @@
 //! Serializable keys, choices, protocols, and validation rules for encoder kernel autotuning.
 use crate::tuning::MIN_REPS;
+use crate::tuning::scope::ScenarioKey;
 use crate::tuning::search::{self, Protocol, Record};
 use infer_cuda_kernels::contract::catalog::ENCODER_ATTENTION_CUTLASS;
 use infer_cuda_kernels::contract::{
@@ -382,15 +383,8 @@ impl Shape {
     }
 }
 
-/// Complete machine, driver, PTX digest, and operator geometry key for cached evidence.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Key {
-    pub hardware: String,
-    pub driver_version: u32,
-    pub driver_build: Option<String>,
-    pub kernel_fingerprint: String,
-    pub shape: Shape,
-}
+/// Device, kernel digests, protocol and operator geometry of cached evidence.
+pub type Key = ScenarioKey<Shape>;
 
 /// One candidate measured against the baseline, cold and warm, in a recorded arm order.
 pub type Trial = search::Trial<Choice>;
@@ -408,9 +402,7 @@ impl Entry {
             self.evidence.max_error.is_none()
         };
         self.key.shape.valid()
-            && !self.key.hardware.is_empty()
-            && !self.key.kernel_fingerprint.is_empty()
-            && self.key.driver_build.as_ref().is_none_or(|s| !s.is_empty())
+            && self.key.current(SCHEMA)
             && self.evidence.sampled(MIN_REPS)
             && numeric_ok
             && self

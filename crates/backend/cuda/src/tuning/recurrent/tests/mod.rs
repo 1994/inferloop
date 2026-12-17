@@ -1,6 +1,8 @@
 use super::*;
 use crate::device::device_error;
 use crate::tuning::resident_gemm::{PairedTimes, paired_times};
+use crate::tuning::scope::DeviceScope;
+use crate::tuning::search::Evidence;
 use std::time::Instant;
 fn times(candidate: f32) -> PairedTimes {
     paired_times(&[2.0; MIN_REPS], &[candidate; MIN_REPS]).unwrap()
@@ -13,14 +15,16 @@ fn entry() -> Entry {
         warm: times(1.0),
     };
     Entry {
-        key: Key {
-            hardware: "test-device".into(),
-            driver_version: 13000,
-            driver_build: Some("test-driver".into()),
-            kernel_fingerprint: "test-ir".into(),
-            schema: SCHEMA.into(),
-            shape: [16, 48, 128, 64],
-        },
+        key: Key::scoped(
+            DeviceScope {
+                hardware: "test-device".into(),
+                driver_version: 13000,
+                driver_build: Some("test-driver".into()),
+            },
+            "test-ir".into(),
+            SCHEMA,
+            [16, 48, 128, 64],
+        ),
         evidence: Evidence {
             selected: 64,
             exact_candidates_verified: true,
@@ -64,26 +68,17 @@ fn rejected_cache_does_not_encode_a_valid_hardware_decision() {
     let mut bad = good.clone();
     bad.evidence.trials.push(bad.evidence.trials[0].clone());
     assert!(!bad.valid());
-    let mut bad = good;
-    bad.key.schema = "old-neumann".into();
+    let mut bad = good.clone();
+    bad.key = Key::scoped(
+        bad.key.device,
+        bad.key.kernels,
+        "old-neumann",
+        bad.key.shape,
+    );
     assert!(!bad.valid());
-}
-#[test]
-fn former_recurrent_records_keep_their_choice_and_deviation() {
-    let times = serde_json::json!({ "baseline_ms": vec![2.0_f32; MIN_REPS],
-        "candidate_ms": vec![1.0_f32; MIN_REPS] });
-    let trial = |candidate_first: bool, error: f64| {
-        serde_json::json!({ "value_block": 64, "candidate_first": candidate_first,
-            "max_f64_error": error, "cold": times, "warm": times })
-    };
-    let former = serde_json::json!({
-        "key": entry().key, "selected": 64,
-        "search": [trial(false, 1e-7)], "confirmation": trial(true, 4e-7),
-    });
-    let migrated: Entry = serde_json::from_value(legacy(former)).unwrap();
-    assert_eq!(migrated.evidence.selected, 64);
-    assert_eq!(migrated.evidence.max_error, Some(4e-7));
-    assert!(migrated.valid());
+    let mut bad = good;
+    bad.key.device.driver_build = Some(String::new());
+    assert!(!bad.valid());
 }
 #[test]
 fn supports_algorithm_geometry_without_device_names() {

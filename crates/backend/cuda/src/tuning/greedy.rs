@@ -3,32 +3,32 @@ use super::engine::{FamilyMemo, TunableFamily, TuningEngine};
 use super::hardware::HardwareContext;
 use super::measure::{MIN_REPS, measure_cold_warm, require_release_jit};
 use super::resident_gemm::{MeasurementOrder, ResidentTuningSession};
-use super::search::{self, Evidence, FormerTrial, Protocol, Record};
+use super::scope::ScenarioKey;
+use super::search::{self, Protocol, Record};
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::greedy::{Greedy, TILE_SEARCH};
 use infer_core::{Error, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
 };
 
 pub(super) const BASELINE_TILE: usize = TILE_SEARCH[0];
-const SCHEMA: &str = "f32-total-cmp:lowest-index:all-finite:two-stage-u32-bounded-offset-v3";
+/// Numeric contract and search protocol of the greedy reduction.
+pub(super) const SCHEMA: &str =
+    "f32-total-cmp:lowest-index:all-finite:two-stage-u32-bounded-offset-v3";
 const SAMPLE_PERIOD: usize = 257;
 const SAMPLE_CENTER: i16 = 128;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Key {
-    pub hardware: String,
-    pub driver_version: u32,
-    pub driver_build: Option<String>,
-    pub kernel_fingerprint: String,
+/// Rows reduced at once over a vocabulary of logits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Shape {
     pub rows: usize,
     pub vocabulary: usize,
 }
+pub type Key = ScenarioKey<Shape>;
 /// The family's records in the shared table section.
 pub const FAMILY: &str = "greedy";
 /// A reduction tile measured against the baseline tile.
@@ -43,7 +43,8 @@ pub(super) fn protocol() -> Protocol<usize> {
 }
 impl Entry {
     pub(super) fn valid(&self) -> bool {
-        self.evidence.sampled(MIN_REPS)
+        self.key.current(SCHEMA)
+            && self.evidence.sampled(MIN_REPS)
             && self
                 .evidence
                 .valid(&protocol(), |tile| TILE_SEARCH.contains(&tile))
@@ -54,47 +55,6 @@ fn memo() -> &'static FamilyMemo<Key, Entry> {
     &MEMO
 }
 
-#[derive(Deserialize)]
-struct LegacyTrial {
-    tile: usize,
-    #[serde(flatten)]
-    trial: FormerTrial,
-}
-#[derive(Deserialize)]
-struct LegacyEntry {
-    key: Key,
-    selected: usize,
-    search: Vec<LegacyTrial>,
-    confirmation: LegacyTrial,
-}
-
-/// A record from the family's former table section in the shared form; one that does not
-/// convert stays as stored. Every former trial matched the reference tokens, and its search
-/// kept no rejections.
-pub(super) fn legacy(stored: Value) -> Value {
-    convert(&stored).unwrap_or(stored)
-}
-
-fn convert(stored: &Value) -> Option<Value> {
-    let legacy = LegacyEntry::deserialize(stored).ok()?;
-    let trial = |legacy: LegacyTrial| legacy.trial.into_trial(legacy.tile);
-    let entry = Entry {
-        key: legacy.key,
-        evidence: Evidence {
-            selected: legacy.selected,
-            exact_candidates_verified: true,
-            trials: legacy
-                .search
-                .into_iter()
-                .map(trial)
-                .collect::<Option<_>>()?,
-            rejected: None,
-            confirmation: trial(legacy.confirmation)?,
-            max_error: None,
-        },
-    };
-    serde_json::to_value(entry).ok()
-}
 /// Kernel code, compiler options and driver identity are immutable in a live context.
 /// Keep the full identity; only its repeated construction is memoized, not validation.
 pub(super) fn key(device: &CudaDevice, rows: usize, vocabulary: usize) -> Result<Key> {
@@ -130,14 +90,12 @@ fn build_key(device: &CudaDevice, rows: usize, vocabulary: usize) -> Result<Key>
         let greedy = Greedy::new(device, rows, vocabulary, tile)?;
         identities.push(greedy.fingerprint(device)?);
     }
-    Ok(Key {
-        hardware: hw.hardware_json().to_owned(),
-        driver_version: hw.driver_api(),
-        driver_build: hw.driver_build_owned(),
-        kernel_fingerprint: format!("{SCHEMA}:{}", identities.join(":")),
-        rows,
-        vocabulary,
-    })
+    Ok(Key::new(
+        &hw,
+        identities.join(":"),
+        SCHEMA,
+        Shape { rows, vocabulary },
+    ))
 }
 
 struct GreedyFamily<'a> {
@@ -154,7 +112,7 @@ impl TunableFamily for GreedyFamily<'_> {
     }
 
     fn is_persistable(&self, key: &Self::Key) -> bool {
-        key.driver_build.is_some()
+        key.is_persistable()
     }
 
     fn hardware_default(&self, _hw: &HardwareContext) -> Self::Choice {
@@ -273,8 +231,9 @@ pub(super) fn tune(
     if require_release_jit("greedy").is_err() {
         return Ok(None);
     }
-    let (values, expected) = fixture(key.rows, key.vocabulary)?;
-    let shape = [key.rows, key.vocabulary];
+    let Shape { rows, vocabulary } = key.shape;
+    let (values, expected) = fixture(rows, vocabulary)?;
+    let shape = [rows, vocabulary];
     let input = device.runtime().upload(values)?;
     let base = Captured::new(device, &input, shape, BASELINE_TILE)?;
     base.verify(device, &expected)?;
