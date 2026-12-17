@@ -4,6 +4,7 @@ use crate::kernel_source::runtime::bf16;
 use crate::tuning::MIN_REPS;
 use crate::tuning::TilingTable;
 use crate::tuning::resident_gemm::{MeasurementOrder, PairedTimes};
+use crate::tuning::scope::DeviceScope;
 use crate::tuning::search::{self, Evidence};
 use infer_cuda_kernels::contract::{EncoderAttentionKernel, EncoderAttentionTile};
 use std::env::temp_dir;
@@ -23,13 +24,16 @@ fn sample_times(base_ms: f32, cand_ms: f32) -> PairedTimes {
 }
 
 fn sample_key(shape: Shape, fingerprint: &str) -> Key {
-    Key {
-        hardware: r#"{"architecture":"sm_80","multiprocessors":108}"#.to_owned(),
-        driver_version: 13_040,
-        driver_build: Some("NVRM version: test-build".to_owned()),
-        kernel_fingerprint: format!("{SCHEMA}:{fingerprint}"),
+    Key::scoped(
+        DeviceScope {
+            hardware: r#"{"architecture":"sm_80","multiprocessors":108}"#.to_owned(),
+            driver_version: 13_040,
+            driver_build: Some("NVRM version: test-build".to_owned()),
+        },
+        fingerprint.to_owned(),
+        SCHEMA,
         shape,
-    }
+    )
 }
 
 fn sample_entry(shape: Shape, selected: Choice, fingerprint: &str) -> Entry {

@@ -1,7 +1,9 @@
 use super::super::greedy::*;
 use crate::tuning::MIN_REPS;
 use crate::tuning::TilingTable;
+use crate::tuning::greedy::SCHEMA;
 use crate::tuning::resident_gemm::{MeasurementOrder, ResidentTuningSession, paired_times};
+use crate::tuning::scope::DeviceScope;
 use crate::tuning::search::{self, Evidence};
 use crate::{
     device::{CudaDevice, device_error},
@@ -24,14 +26,19 @@ fn entry(hardware: &str, tile: usize) -> Entry {
         .map(|candidate| (candidate, "rejected".to_owned()))
         .collect();
     Entry {
-        key: Key {
-            hardware: hardware.into(),
-            driver_version: 13020,
-            driver_build: Some("driver-build".into()),
-            kernel_fingerprint: "kernel-A".into(),
-            rows: 1,
-            vocabulary: 248_320,
-        },
+        key: Key::scoped(
+            DeviceScope {
+                hardware: hardware.into(),
+                driver_version: 13020,
+                driver_build: Some("driver-build".into()),
+            },
+            "kernel-A".into(),
+            SCHEMA,
+            Shape {
+                rows: 1,
+                vocabulary: 248_320,
+            },
+        ),
         evidence: Evidence {
             selected: tile,
             exact_candidates_verified: true,
@@ -62,14 +69,15 @@ fn persisted_greedy_decisions_require_exact_device_driver_kernel_and_geometry() 
     let entries = table(&[first.clone(), second.clone()]);
     assert_eq!(cached(&entries, &first.key), Some(TILE_SEARCH[1]));
     assert_eq!(cached(&entries, &second.key), Some(TILE_SEARCH[2]));
-    for changed in 0..5 {
+    for changed in 0..6 {
         let mut key = first.key.clone();
         match changed {
-            0 => key.driver_version += 1,
-            1 => key.driver_build = Some("other-build".into()),
-            2 => key.kernel_fingerprint = "other-kernel".into(),
-            3 => key.rows += 1,
-            _ => key.vocabulary += 1,
+            0 => key.device.driver_version += 1,
+            1 => key.device.driver_build = Some("other-build".into()),
+            2 => key.kernels = "other-kernel".into(),
+            3 => key.shape.rows += 1,
+            4 => key.shape.vocabulary += 1,
+            _ => key.protocol.push_str(":other-policy"),
         }
         assert_eq!(cached(&entries, &key), None);
     }
@@ -102,29 +110,6 @@ fn persisted_greedy_decisions_reject_missing_confirmation_or_bad_cold_warm_sampl
         assert_eq!(cached(&table(&[entry]), &good.key), None);
     }
 }
-#[test]
-fn former_greedy_records_keep_their_choice() {
-    let good = entry("GPU-A", TILE_SEARCH[1]);
-    let times = serde_json::json!({ "baseline_ms": vec![2.0_f32; MIN_REPS],
-        "candidate_ms": vec![1.0_f32; MIN_REPS] });
-    let trial = |tile: usize, candidate_first: bool| {
-        serde_json::json!({ "tile": tile, "candidate_first": candidate_first,
-            "cold": times, "warm": times })
-    };
-    let former = serde_json::json!({
-        "key": good.key,
-        "selected": TILE_SEARCH[1],
-        "search": [trial(BASELINE_TILE, false), trial(TILE_SEARCH[1], false)],
-        "confirmation": trial(TILE_SEARCH[1], true),
-    });
-    let migrated: Entry = serde_json::from_value(legacy(former)).unwrap();
-    assert_eq!(migrated.evidence.selected, TILE_SEARCH[1]);
-    assert_eq!(migrated.evidence.rejected, None);
-    assert!(migrated.valid());
-    let unreadable = serde_json::json!({ "key": good.key, "selected": "lost" });
-    assert_eq!(legacy(unreadable.clone()), unreadable);
-}
-
 #[test]
 #[ignore = "cuda-bench: requires CUDA hardware and a writable tuning cache; run under safe-run"]
 fn greedy_real_vocabulary_search_records_verified_cold_and_warm_confirmation() -> Result<()> {

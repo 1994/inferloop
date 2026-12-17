@@ -2,7 +2,7 @@
 use super::attention::{exact, mma, mma_f32, shared, vector, vector_combined};
 use super::legacy_gemv::ProjectionTrial;
 use super::resident_gemm::{self, swiglu};
-use super::{attention, fp8_gemm, gated_norm, greedy, nvfp4_lt, pool_dense, recurrent, search};
+use super::{attention, fp8_gemm, nvfp4_lt, pool_dense, search};
 use crate::strategy::LinearTiling;
 use infer_core::{Error, Result};
 use serde::de::DeserializeOwned;
@@ -98,12 +98,6 @@ struct StoredTilingTable {
     #[serde(default)]
     resident_fp4_lt: Vec<Value>,
     #[serde(default)]
-    greedy: Vec<Value>,
-    #[serde(default)]
-    resident_gated_norm: Vec<Value>,
-    #[serde(default)]
-    resident_recurrent: Vec<Value>,
-    #[serde(default)]
     resident_attention: Vec<Value>,
     #[serde(default)]
     resident_exact_attention: Vec<Value>,
@@ -156,26 +150,6 @@ impl From<StoredTilingTable> for TilingTable {
                     .resident_fp8_gemm
                     .into_iter()
                     .map(fp8_gemm::legacy)
-                    .collect(),
-            ),
-            (
-                gated_norm::NORM_FAMILY,
-                stored
-                    .resident_gated_norm
-                    .into_iter()
-                    .map(gated_norm::legacy)
-                    .collect(),
-            ),
-            (
-                greedy::FAMILY,
-                stored.greedy.into_iter().map(greedy::legacy).collect(),
-            ),
-            (
-                recurrent::FAMILY,
-                stored
-                    .resident_recurrent
-                    .into_iter()
-                    .map(recurrent::legacy)
                     .collect(),
             ),
             (

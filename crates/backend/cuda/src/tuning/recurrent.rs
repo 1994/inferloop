@@ -5,13 +5,12 @@ use super::engine::{FamilyMemo, TunableFamily, TuningEngine};
 use super::hardware::HardwareContext;
 use super::measure::{MIN_REPS, measure_cold_warm, require_release_jit};
 use super::resident_gemm::{MeasurementOrder, ResidentTuningSession};
-use super::search::{self, Evidence, FormerTrial, Protocol, Record};
+use super::scope::ScenarioKey;
+use super::search::{self, Protocol, Record};
 use crate::device::CudaDevice;
 use capture::{Captured, fingerprint};
 use infer_core::{Error, Result};
 use reference::Fixture;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::cell::Cell;
 
 // Quarter columns pass synthetic F64 but fail the predeclared full-model quality gate.
@@ -22,15 +21,8 @@ const SUPPORTED_DIMS: [usize; 2] = [32, 128];
 const CHUNK_ROWS: usize = 32;
 const MAX_LANES: usize = 256;
 const MAX_F64_ERROR: f64 = 2e-5;
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Key {
-    pub hardware: String,
-    pub driver_version: u32,
-    pub driver_build: Option<String>,
-    pub kernel_fingerprint: String,
-    pub schema: String,
-    pub shape: [usize; SHAPE_RANK],
-}
+/// Key heads, value heads, head dimension and lanes.
+pub type Key = ScenarioKey<[usize; SHAPE_RANK]>;
 /// The family's records in the shared table section.
 pub const FAMILY: &str = "recurrent";
 /// A value block measured against the full-width columns.
@@ -47,10 +39,7 @@ impl Entry {
     fn valid(&self) -> bool {
         let dim = self.key.shape[2];
         supported(self.key.shape)
-            && self.key.schema == SCHEMA
-            && !self.key.kernel_fingerprint.is_empty()
-            && self.key.driver_build.as_ref().is_none_or(|x| !x.is_empty())
-            && !self.key.hardware.is_empty()
+            && self.key.current(SCHEMA)
             && self.evidence.sampled(MIN_REPS)
             && self.evidence.within(MAX_F64_ERROR)
             && self
@@ -59,54 +48,6 @@ impl Entry {
     }
 }
 
-#[derive(Deserialize)]
-struct LegacyTrial {
-    value_block: usize,
-    max_f64_error: f64,
-    #[serde(flatten)]
-    trial: FormerTrial,
-}
-#[derive(Deserialize)]
-struct LegacyEntry {
-    key: Key,
-    selected: usize,
-    search: Vec<LegacyTrial>,
-    confirmation: LegacyTrial,
-}
-
-/// A record from the family's former table section in the shared form; one that does not
-/// convert stays as stored. A failed trial ended the former search, so a stored one is
-/// complete; its deviation is the largest of its trials'.
-pub(super) fn legacy(stored: Value) -> Value {
-    convert(&stored).unwrap_or(stored)
-}
-
-fn convert(stored: &Value) -> Option<Value> {
-    let legacy = LegacyEntry::deserialize(stored).ok()?;
-    let max_error = legacy
-        .search
-        .iter()
-        .chain([&legacy.confirmation])
-        .map(|trial| trial.max_f64_error)
-        .reduce(f64::max);
-    let trial = |legacy: LegacyTrial| legacy.trial.into_trial(legacy.value_block);
-    let entry = Entry {
-        key: legacy.key,
-        evidence: Evidence {
-            selected: legacy.selected,
-            exact_candidates_verified: true,
-            trials: legacy
-                .search
-                .into_iter()
-                .map(trial)
-                .collect::<Option<_>>()?,
-            rejected: Some(Vec::new()),
-            confirmation: trial(legacy.confirmation)?,
-            max_error,
-        },
-    };
-    serde_json::to_value(entry).ok()
-}
 fn supported([kh, vh, dim, lanes]: [usize; SHAPE_RANK]) -> bool {
     kh > 0
         && vh > 0
@@ -136,7 +77,7 @@ impl TunableFamily for RecurrentFamily<'_> {
     }
 
     fn is_persistable(&self, key: &Self::Key) -> bool {
-        key.driver_build.is_some()
+        key.is_persistable()
     }
 
     fn hardware_default(&self, _hw: &HardwareContext) -> Self::Choice {
@@ -192,14 +133,7 @@ fn resolve(
     session: &ResidentTuningSession,
 ) -> Result<usize> {
     let hw = HardwareContext::for_device(device)?;
-    let key = Key {
-        hardware: hw.hardware_json().to_owned(),
-        driver_version: hw.driver_api(),
-        driver_build: hw.driver_build_owned(),
-        kernel_fingerprint: fingerprint(device, shape)?,
-        schema: SCHEMA.into(),
-        shape,
-    };
+    let key = Key::new(&hw, fingerprint(device, shape)?, SCHEMA, shape);
     let mut family = RecurrentFamily {
         device,
         baseline: shape[2],

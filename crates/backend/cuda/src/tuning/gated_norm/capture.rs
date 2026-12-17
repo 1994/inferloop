@@ -72,19 +72,14 @@ impl Buffers {
             f32::from_bits(shape.epsilon_bits),
             &occupancies,
         )?;
-        Ok(Key {
-            hardware: hw.hardware_json().to_owned(),
-            driver_version: hw.driver_api(),
-            driver_build: hw.driver_build_owned(),
-            shape,
-            kernel_fingerprint: format!(
-                "{SCHEMA}:{}:{:?}:{:?}:{}",
-                compiler::compiler(),
-                compiler::bytecode_override(),
-                compile_options(0),
-                serde_json::to_string(&ids).map_err(device_error)?
-            ),
-        })
+        let kernels = format!(
+            "{}:{:?}:{:?}:{}",
+            compiler::compiler(),
+            compiler::bytecode_override(),
+            compile_options(0),
+            serde_json::to_string(&ids).map_err(device_error)?
+        );
+        Ok(Key::new(&hw, kernels, SCHEMA, shape))
     }
     pub fn capture(&self, device: &CudaDevice, occupancy: i32) -> Result<Graph> {
         let s = self.shape;

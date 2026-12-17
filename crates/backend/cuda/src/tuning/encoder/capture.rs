@@ -79,22 +79,15 @@ fn weight_bf16(len: usize, seed: usize) -> Vec<bf16> {
 /// Build the complete hardware, driver, PTX digest, and geometry tuning key for `shape`.
 pub fn build_key(device: &CudaDevice, shape: Shape) -> Result<Key> {
     let hw = HardwareContext::for_device(device)?;
-    let ptx_digest = device.kernels().encoder.ptx_fingerprint()?;
-    let mut kernel_fingerprint = format!("{SCHEMA}:{ptx_digest}");
+    let mut kernels = device.kernels().encoder.ptx_fingerprint()?;
     // Only shapes whose candidates include CUTLASS depend on its module.
     if let Shape::Attention { cutlass: true, .. } = shape {
         let image = cutlass_fmha_image()
             .ok_or_else(|| Error::invariant("CUTLASS admitted without its artifact"))?;
-        kernel_fingerprint.push_str(":cutlass:");
-        kernel_fingerprint.push_str(&lower_hex(&Sha256::digest(image)));
+        kernels.push_str(":cutlass:");
+        kernels.push_str(&lower_hex(&Sha256::digest(image)));
     }
-    Ok(Key {
-        hardware: hw.hardware_json().to_owned(),
-        driver_version: hw.driver_api(),
-        driver_build: hw.driver_build_owned(),
-        kernel_fingerprint,
-        shape,
-    })
+    Ok(Key::new(&hw, kernels, SCHEMA, shape))
 }
 
 /// Device buffers for one autotuned encoder operator shape.

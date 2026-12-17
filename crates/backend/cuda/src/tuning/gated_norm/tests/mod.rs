@@ -1,7 +1,11 @@
 //! Cache integrity and actual automatic profiling of native gated norms.
 use super::*;
 use crate::device::device_error;
-use crate::tuning::resident_gemm::MeasurementOrder;
+use crate::tuning::MIN_REPS;
+use crate::tuning::resident_gemm::{MeasurementOrder, paired_times};
+use crate::tuning::scope::DeviceScope;
+use crate::tuning::search::Evidence;
+use evidence::Trial;
 use std::fs::read;
 #[test]
 #[ignore = "cuda-bench: requires CUDA/safe-run and a private frozen tuning table; seeds measured profile"]
@@ -28,8 +32,16 @@ fn gated_norm_profile_preserves_all_other_entries() -> Result<()> {
         .as_object()
         .ok_or_else(|| Error::invariant("tuning table object"))?;
     for (key, value) in before {
-        if key != "resident_gated_norm" {
+        if key != "records" {
             assert_eq!(after[key], *value, "old tuning field {key}");
+        }
+    }
+    let records = before["records"]
+        .as_object()
+        .ok_or_else(|| Error::invariant("tuning records object"))?;
+    for (family, value) in records {
+        if family != FAMILY {
+            assert_eq!(after["records"][family], *value, "{family} records");
         }
     }
     let table = super::super::TilingTable::load(&path)?;
@@ -79,41 +91,58 @@ fn malformed_norm_shapes_are_rejected() {
     assert!(Shape::new(3072, 128, f32::NAN).is_none());
     assert!(Shape::new(3072, 128, 0.0).is_none());
 }
-/// A record in the former section's shape, selecting occupancy 4 over every candidate.
-fn former(selected: i32) -> serde_json::Value {
-    let times =
-        serde_json::json!({ "baseline_ms": vec![2.0_f32; 10], "candidate_ms": vec![1.0_f32; 10] });
-    let trial = |occupancy: i32, candidate_first: bool| {
-        serde_json::json!({ "occupancy": occupancy, "candidate_first": candidate_first,
-            "verified_elements": 3072 * 128, "cold": times, "warm": times })
+/// A current record selecting `selected` after measuring every candidate on the full output.
+fn entry(selected: i32) -> Entry {
+    let times = paired_times(&[2.0; MIN_REPS], &[1.0; MIN_REPS]).unwrap();
+    let trial = |choice, order| Trial {
+        choice,
+        order,
+        cold: times.clone(),
+        warm: times.clone(),
     };
-    serde_json::json!({
-        "key": { "hardware": "device", "driver_version": 13000, "driver_build": "build",
-            "kernel_fingerprint": "kernels",
-            "shape": Shape::new(3072, 128, 1e-6) },
-        "selected": selected,
-        "search": CANDIDATES.map(|occupancy| trial(occupancy, false)),
-        "confirmation": trial(selected, true),
-    })
+    Entry {
+        key: Key::scoped(
+            DeviceScope {
+                hardware: "device".into(),
+                driver_version: 13000,
+                driver_build: Some("build".into()),
+            },
+            "kernels".into(),
+            SCHEMA,
+            Shape::new(3072, 128, 1e-6).unwrap(),
+        ),
+        evidence: Evidence {
+            selected,
+            exact_candidates_verified: true,
+            trials: CANDIDATES
+                .map(|occupancy| trial(occupancy, MeasurementOrder::BaselineFirst))
+                .to_vec(),
+            rejected: Some(Vec::new()),
+            confirmation: trial(selected, MeasurementOrder::CandidateFirst),
+            max_error: None,
+        },
+    }
 }
 #[test]
-fn former_norm_records_keep_their_choice_and_incomplete_ones_are_rejected() {
-    let decode = |stored| serde_json::from_value::<Entry>(legacy(stored)).ok();
-    let migrated = decode(former(4)).unwrap();
-    assert_eq!(migrated.evidence.selected, 4);
-    assert!(migrated.valid());
-    let mut short = migrated.clone();
+fn norm_records_hold_only_complete_evidence_under_the_current_protocol() {
+    let good = entry(4);
+    assert!(good.valid());
+    let mut short = good.clone();
     short.evidence.confirmation.cold.baseline_ms.pop();
     assert!(!short.valid());
-    let mut slow = migrated;
+    let mut slow = good.clone();
     slow.evidence.confirmation.warm.candidate_ms[0] = 0.0;
     assert!(!slow.valid());
-    let mut partial = former(4);
-    partial["confirmation"]["verified_elements"] = 1.into();
-    assert!(!decode(partial).unwrap().valid());
-    let unknown = former(32);
-    assert!(!decode(unknown).unwrap().valid());
-    let mut unreadable = former(4);
-    unreadable["search"] = "lost".into();
-    assert_eq!(legacy(unreadable.clone()), unreadable);
+    let mut partial = good.clone();
+    partial.evidence.exact_candidates_verified = false;
+    assert!(!partial.valid());
+    assert!(!entry(32).valid());
+    let mut former = good.clone();
+    former.key = Key::scoped(
+        good.key.device,
+        good.key.kernels,
+        "former-protocol",
+        good.key.shape,
+    );
+    assert!(!former.valid());
 }
