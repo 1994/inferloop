@@ -1,10 +1,12 @@
 use super::*;
+use crate::checkpoint::validate_saved_sequence;
 use infer_backend_conformance::host_device::{HostBuffer, HostDevice};
-use infer_core::{Error, ErrorCode, OpId, RequestId, Result, StateId, StepId, TensorId};
+use infer_core::{Error, ErrorCode, ModelId, OpId, RequestId, Result, StateId, StepId, TensorId};
 use infer_gpu_api::{BufferCopy, CopyRun, Device, DeviceBuffer};
 use infer_ir::{
-    DType, DataflowGraph, ExecutionTask, LayerProbe, OutputReadout, StateExtent, StateKind,
-    StateMemory, StateRecipe, StateRegion, StateRegionKind, StateReset, TensorSpec, TensorStorage,
+    BackboneKind, DType, DataflowGraph, ExecutionTask, FeedForward, Head, LayerProbe, Modality,
+    ModelIr, OutputReadout, PositionSpec, StateExtent, StateKind, StateMemory, StateRecipe,
+    StateRegion, StateRegionKind, StateReset, TensorSpec, TensorStorage,
 };
 use std::collections::BTreeMap;
 use std::slice::from_ref;
@@ -830,6 +832,187 @@ fn kv_idle_io_round_trips_f32_and_upload() -> Result<()> {
     assert_eq!(
         KvElement::try_from(infer_ir::KvCacheEncoding::F32)?,
         KvElement::F32
+    );
+    Ok(())
+}
+
+fn checkpoint_model() -> ModelIr {
+    ModelIr {
+        id: ModelId::ONE,
+        backbone: BackboneKind::Hybrid,
+        vocab_size: 3,
+        hidden_size: 2,
+        max_sequence: 8,
+        mixers: Vec::new(),
+        feed_forward: FeedForward::Dense { intermediate: 4 },
+        position: PositionSpec::Relative { relative_extent: 0 },
+        norm_epsilon: 1e-6,
+        norm_weight_offset: 1.0,
+        heads: vec![Head::LanguageModel],
+        modalities: vec![Modality::Text],
+        state: Vec::new(),
+        tied_embeddings: false,
+        media_features: 0,
+        embedding_dim: None,
+        default_pooling: None,
+        topology: None,
+        ple: None,
+    }
+}
+
+fn checkpoint_recipe() -> Result<(StateRecipe, TensorId)> {
+    let mut recipe = recipe();
+    let kv_id = TensorId::new(2)?;
+    recipe.regions.push(StateRegion {
+        kind: StateRegionKind::Tensor {
+            tensor: kv_id,
+            kind: StateKind::AttentionKv,
+        },
+        memory: StateMemory::KvBlock,
+        extent: StateExtent::Fixed(2 * 4 * 2),
+        element_bytes: 4,
+        reset: StateReset::ReleaseLease,
+    });
+    Ok((recipe, kv_id))
+}
+
+fn checkpoint_allocation(device: &HostDevice, kv_id: TensorId) -> Result<KvAllocation<HostBuffer>> {
+    Ok(KvAllocation {
+        blocks: 4,
+        buffers: BTreeMap::from([(kv_id, device.allocate(4 * 2 * 4 * 2 * 4)?)]),
+        widths: BTreeMap::from([(kv_id, 4)]),
+        block_bytes: 64,
+    })
+}
+
+fn checkpoint_specs(kv_id: TensorId) -> BTreeMap<TensorId, TensorSpec> {
+    BTreeMap::from([
+        (
+            TensorId::ONE,
+            TensorSpec {
+                id: TensorId::ONE,
+                shape: vec![4],
+                dtype: DType::F32,
+                storage: TensorStorage::State {
+                    layer: 0,
+                    kind: StateKind::LinearAttention,
+                },
+            },
+        ),
+        (
+            kv_id,
+            TensorSpec {
+                id: kv_id,
+                shape: vec![4, 4],
+                dtype: DType::F32,
+                storage: TensorStorage::State {
+                    layer: 0,
+                    kind: StateKind::AttentionKv,
+                },
+            },
+        ),
+    ])
+}
+
+#[test]
+fn checkpoint_capture_and_restore_round_trip_state_and_kv() -> Result<()> {
+    let device = HostDevice::default();
+    let (recipe, kv_id) = checkpoint_recipe()?;
+    let config = config();
+    let mut arena = StateArena::new(
+        recipe.clone(),
+        config.clone(),
+        checkpoint_allocation(&device, kv_id)?,
+    )?;
+    let sequence = arena.empty(&device, 4, OutputReadout::Full)?;
+    arena.insert_sequence(StateId::ONE, sequence)?;
+    let sequence = arena
+        .sequence_mut(StateId::ONE)
+        .ok_or_else(|| Error::invalid("sequence"))?;
+    sequence.tokens = vec![1, 2];
+    let lease = arena.allocate_kv_blocks(1)?;
+    let sequence = arena
+        .sequence_mut(StateId::ONE)
+        .ok_or_else(|| Error::invalid("sequence"))?;
+    sequence.blocks = lease;
+    let tensor = sequence.tensors[&TensorId::ONE].clone();
+    write_f32(&device, &tensor, &[1.0, 2.0, 3.0, 4.0])?;
+    let hidden = sequence.hidden.clone();
+    write_f32(
+        &device,
+        &hidden,
+        &[5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+    )?;
+    let logits = sequence.logits.clone();
+    write_f32(&device, &logits, &[13.0, 14.0, 15.0])?;
+    arena.update_table(&device, StateId::ONE)?;
+    let kv_buffer = arena
+        .kv_buffer(kv_id)
+        .ok_or_else(|| Error::invalid("kv"))?
+        .clone();
+    let kv_row = [1.0_f32, 2.0, 3.0, 4.0];
+    let n = 2 * 4;
+    let index = arena
+        .sequence(StateId::ONE)
+        .ok_or_else(|| Error::invalid("sequence"))?
+        .blocks[0]
+        .index as usize;
+    device.write_kv_f32_idle(&kv_buffer, KvElement::F32, index * n, &kv_row)?;
+    device.write_kv_f32_idle(
+        &kv_buffer,
+        KvElement::F32,
+        arena.kv_capacity() * n + index * n,
+        &kv_row,
+    )?;
+    let specs = checkpoint_specs(kv_id);
+    let model = checkpoint_model();
+    let saved = capture_sequence(
+        &device,
+        &arena,
+        &specs,
+        &model,
+        KvElement::F32,
+        arena
+            .sequence(StateId::ONE)
+            .ok_or_else(|| Error::invalid("sequence"))?,
+    )?;
+    assert_eq!(saved.tokens, [1, 2]);
+    assert_eq!(saved.blocks.len(), 1);
+    let mut restored_arena =
+        StateArena::new(recipe, config, checkpoint_allocation(&device, kv_id)?)?;
+    let mut shared = BTreeMap::new();
+    let restored = restore_sequence(
+        &device,
+        &mut restored_arena,
+        &specs,
+        &model,
+        KvElement::F32,
+        &saved,
+        4,
+        &mut shared,
+    )?;
+    assert_eq!(restored.tokens, [1, 2]);
+    assert_eq!(restored.blocks.len(), 1);
+    let restored_tensor = restored.tensors[&TensorId::ONE].clone();
+    let mut values = [0.0_f32; 4];
+    read_f32(&device, &restored_tensor, &mut values)?;
+    assert_eq!(values, [1.0, 2.0, 3.0, 4.0]);
+    let restored_kv = restored_arena
+        .kv_buffer(kv_id)
+        .ok_or_else(|| Error::invalid("kv"))?
+        .clone();
+    let mut kv = [0.0_f32; 4];
+    device.read_kv_f32_idle(
+        &restored_kv,
+        KvElement::F32,
+        restored.blocks[0].index as usize * n,
+        &mut kv,
+    )?;
+    assert_eq!(kv, kv_row);
+    let mut invalid = saved.clone();
+    invalid.hidden[0] = f32::NAN;
+    assert!(
+        validate_saved_sequence(&restored_arena, &specs, &model, &invalid, 4, &shared).is_err()
     );
     Ok(())
 }

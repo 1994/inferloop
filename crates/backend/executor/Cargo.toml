@@ -13,6 +13,7 @@ infer-core.workspace = true
 infer-gpu-api.workspace = true
 infer-ir.workspace = true
 infer-state.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 infer-backend-conformance.workspace = true
