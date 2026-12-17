@@ -43,37 +43,37 @@ fn recipe_matches_buffers(kv_cache: KvCacheEncoding) -> Result<()> {
     {
         let id = StateId::new(index as u64 + 1)?;
         backend.reserve_state(id, StateReservation::for_readout(8, readout))?;
-        let sequence = &backend.sequences[&id];
+        let sequence = &backend.arena.sequences()[&id];
         let bytes: u64 = sequence
             .tensors
             .values()
-            .map(|buffer| buffer.length())
+            .map(|buffer| buffer.raw().length())
             .chain([
-                sequence.hidden.length(),
-                sequence.logits.length(),
-                sequence.page_table.length(),
-                sequence.token_buffer.length(),
+                sequence.hidden.raw().length(),
+                sequence.logits.raw().length(),
+                sequence.page_table.raw().length(),
+                sequence.token_buffer.raw().length(),
             ])
-            .chain(sequence.probes.iter().map(|buffer| buffer.length()))
+            .chain(sequence.probes.iter().map(|buffer| buffer.raw().length()))
             .sum();
-        let layout = backend.state_recipe.layout(8, readout)?;
+        let layout = backend.arena.state_recipe().layout(8, readout)?;
         assert_eq!(layout.private_bytes, bytes);
-        assert_eq!(layout.kv_block_bytes, backend.kv_block_bytes);
+        assert_eq!(layout.kv_block_bytes, backend.arena.kv_block_bytes());
         let mut host = 0;
-        backend.state_recipe.visit(8, readout, |region| {
+        backend.arena.state_recipe().visit(8, readout, |region| {
             if region.region.memory == StateMemory::HostMirror {
                 host += region.bytes;
             }
             Ok(())
         })?;
         assert_eq!(host, layout.host_bytes);
-        let hidden = sequence.hidden.contents();
-        let table = sequence.page_table.contents();
+        let hidden = sequence.hidden.raw().contents();
+        let table = sequence.page_table.raw().contents();
         let tokens = sequence.tokens.as_ptr();
         backend.reset_state(id)?;
-        let sequence = &backend.sequences[&id];
-        assert_eq!(sequence.hidden.contents(), hidden);
-        assert_eq!(sequence.page_table.contents(), table);
+        let sequence = &backend.arena.sequences()[&id];
+        assert_eq!(sequence.hidden.raw().contents(), hidden);
+        assert_eq!(sequence.page_table.raw().contents(), table);
         assert_eq!(sequence.tokens.as_ptr(), tokens);
         assert_eq!(sequence.blocks.len(), 0);
         assert!(sequence.table_mirror.iter().all(|index| *index == u32::MAX));

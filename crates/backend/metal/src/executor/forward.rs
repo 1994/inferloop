@@ -8,6 +8,7 @@ use crate::constants::{
     LEGACY_BLOCK_VALUES, MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH, NORM_MAX_THREADS,
     SIMD_LANES, WIDE_BLOCK_VALUES,
 };
+use crate::device::primitives::MetalBuffer;
 use crate::device::{
     Bindings, Bound, Dispatch, MetalDevice, Pipeline, RowTables, buffer_barrier, storage_label,
 };
@@ -137,7 +138,7 @@ impl MetalBackend {
     pub(super) fn prepare_forward(&mut self) -> Result<()> {
         let pages = PageGeometry {
             page_tokens: self.config.block_size,
-            pool_pages: self.kv.capacity(),
+            pool_pages: self.arena.kv_capacity(),
         };
         let caps = BackendProvider::capabilities(self);
         let precision = inferred_precision(&self.weight_formats);
@@ -523,7 +524,9 @@ impl MetalBackend {
             encoder.use_resources(&resources, MTLResourceUsage::Read);
         }
         let state = match (
-            node.state.and_then(|id| self.kv_buffers.get(&id)),
+            node.state
+                .and_then(|id| self.arena.kv_buffer(id))
+                .map(MetalBuffer::raw),
             tables.states[index],
         ) {
             (Some(pool), _) => Bound::whole(pool),
@@ -609,7 +612,7 @@ impl MetalBackend {
                 &Bindings {
                     inputs: &[source],
                     state: dummy,
-                    output: &s.hidden,
+                    output: s.hidden.raw(),
                     dummy: &self.dummy,
                     tables: RowTables {
                         pages: dummy,
@@ -635,7 +638,7 @@ impl MetalBackend {
                 command,
                 source,
                 source_offset,
-                &s.hidden,
+                s.hidden.raw(),
                 destination_offset,
                 rows * hidden_width,
             )?;
@@ -649,7 +652,7 @@ impl MetalBackend {
                 command,
                 &self.scratch[self.slots[&id]],
                 row * self.model.vocab_size,
-                &s.logits,
+                s.logits.raw(),
                 0,
                 self.model.vocab_size,
             )?;

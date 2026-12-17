@@ -1671,6 +1671,7 @@ dependencies = [
  "infer-backend-conformance",
  "infer-compiler",
  "infer-core",
+ "infer-executor",
  "infer-format",
  "infer-gpu-api",
  "infer-ir",
@@ -1818,6 +1819,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+]
+
+[[package]]
+name = "infer-executor"
+version = "0.1.0"
+dependencies = [
+ "infer-backend-conformance",
+ "infer-core",
+ "infer-gpu-api",
+ "infer-ir",
+ "infer-state",
 ]
 
 [[package]]

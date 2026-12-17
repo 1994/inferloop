@@ -3,7 +3,7 @@
 #[cfg(target_os = "macos")]
 pub(crate) mod constants;
 #[cfg(target_os = "macos")]
-mod device;
+pub(crate) mod device;
 #[cfg(target_os = "macos")]
 mod executor;
 #[cfg(target_os = "macos")]

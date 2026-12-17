@@ -75,6 +75,7 @@ MODEL_NAME_COUNTS = {
     "crates/backend/metal/src": 10,
     "crates/backend/kernel-api/src": 5,
     "crates/backend/api/src": 0,
+    "crates/backend/executor/src": 0,
     "crates/engine/runtime/src": 0,
     "crates/engine/scheduler/src": 0,
     "crates/engine/state/src": 0,

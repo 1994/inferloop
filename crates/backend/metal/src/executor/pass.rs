@@ -100,8 +100,8 @@ impl MetalBackend {
             + ple_words;
         tasks.iter().try_fold(0usize, |sum, task| {
             let s = self
-                .sequences
-                .get(&task.state)
+                .arena
+                .sequence(task.state)
                 .ok_or_else(|| Error::invariant("step task sequence missing"))?;
             let new = task.tokens.len().saturating_sub(s.tokens.len());
             new.checked_mul(per_row)
@@ -118,7 +118,7 @@ impl MetalBackend {
             .filter(|node| {
                 node.states
                     .first()
-                    .is_some_and(|id| !self.kv_buffers.contains_key(id))
+                    .is_some_and(|id| self.arena.kv_buffer(*id).is_none())
             })
             .count()
     }
@@ -146,7 +146,7 @@ impl MetalBackend {
         let max_prev = ple.ngram_size.saturating_sub(1);
         let mut prev_buf = [0u32; infer_ir::MAX_PLE_NGRAM];
         for run in runs {
-            let s = &self.sequences[&run.task.state];
+            let s = self.sequence(run.task.state)?;
             let committed = s.tokens.len();
             let delta = run.task.tokens.delta(committed)?;
             for pos in run.chunk.clone() {
@@ -186,7 +186,7 @@ impl MetalBackend {
         let mut bases = Vec::with_capacity(runs.len());
         words.clear();
         for run in runs {
-            let s = &self.sequences[&run.task.state];
+            let s = self.sequence(run.task.state)?;
             bases.push(if single {
                 0
             } else {
@@ -197,7 +197,7 @@ impl MetalBackend {
             }
         }
         let (pages, pages_offset) = if single {
-            (self.sequences[&runs[0].task.state].page_table.clone(), 0)
+            (self.page_table_buffer(runs[0].task.state)?, 0)
         } else {
             (
                 self.step_tables.buffer.clone(),
@@ -208,7 +208,7 @@ impl MetalBackend {
         let mut first_row = 0u32;
         let mut run_words = Vec::with_capacity(runs.len() * RunInfo::WORDS);
         for (index, (run, base)) in runs.iter().zip(&bases).enumerate() {
-            let s = &self.sequences[&run.task.state];
+            let s = self.sequence(run.task.state)?;
             let committed = s.tokens.len();
             let tokens = run
                 .task
@@ -244,20 +244,24 @@ impl MetalBackend {
             let Some(id) = node
                 .states
                 .first()
-                .filter(|id| !self.kv_buffers.contains_key(*id))
+                .filter(|id| self.arena.kv_buffer(**id).is_none())
             else {
                 states.push(None);
                 continue;
             };
             words.clear();
             for run in runs {
-                let buffer = &self.sequences[&run.task.state].tensors[id];
+                let buffer = &self
+                    .arena
+                    .sequence(run.task.state)
+                    .ok_or_else(|| Error::invariant("step task sequence missing"))?
+                    .tensors[id];
                 // A device address is stored little-endian as two words.
-                let address = buffer.gpu_address().to_le_bytes();
+                let address = buffer.raw().gpu_address().to_le_bytes();
                 for half in address.as_chunks::<{ size_of::<u32>() }>().0 {
                     words.push(u32::from_le_bytes(*half));
                 }
-                resident.push(buffer.clone());
+                resident.push(buffer.raw().clone());
             }
             states.push(Some(self.step_tables.push(&words)?));
         }
@@ -303,7 +307,7 @@ impl MetalBackend {
             });
         let tables = self.pass_tables(runs)?;
         let probes = single
-            .then(|| self.sequences[&runs[0].task.state].probes.clone())
+            .then(|| self.probe_buffer(runs[0].task.state))
             .flatten();
         let mut dispatches = 0;
         let mut pass = NodePasses {
@@ -389,7 +393,7 @@ impl MetalBackend {
     ) -> Result<()> {
         let mut row = 0usize;
         for run in runs {
-            let s = &self.sequences[&run.task.state];
+            let s = self.sequence(run.task.state)?;
             let readout = Readout {
                 chunk: run.chunk.clone(),
                 row,

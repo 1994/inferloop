@@ -6,7 +6,6 @@ use crate::device::wake_on_completion;
 use infer_core::{Error, ErrorCode, Result};
 use infer_ir::{ExecutionProgram, ExecutionTask, StepPlan, Topology};
 use infer_spi::BackendProvider;
-use metal::MTLCommandBufferStatus;
 use objc::rc::autoreleasepool;
 use std::mem::take;
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
@@ -19,13 +18,7 @@ impl MetalBackend {
         tasks: &[ExecutionTask],
     ) -> Result<()> {
         self.validate_program(&self.model, program)?;
-        if self
-            .transfers
-            .iter()
-            .any(|c| c.status() == MTLCommandBufferStatus::Error)
-        {
-            return Err(Error::new(ErrorCode::Backend, "KV fork transfer failed"));
-        }
+        self.arena.transfers_pending(&self.gpu)?;
         if self.busy.is_some() {
             return Err(Error::new(
                 ErrorCode::Conflict,
@@ -48,7 +41,7 @@ impl MetalBackend {
                     || w.token_count == 0
                     || w.role == infer_ir::ExecutionRole::Decode && w.token_count != 1
                     || step.role != infer_ir::ExecutionRole::Mixed && step.role != w.role
-                    || !self.sequences.get(&t.state).is_some_and(|s| {
+                    || !self.arena.sequence(t.state).is_some_and(|s| {
                         s.tokens.len().checked_add(w.token_count) == Some(t.tokens.len())
                             && t.tokens.len() <= s.capacity
                             && (t.tokens.readout() != infer_ir::OutputReadout::Full
@@ -82,9 +75,7 @@ impl MetalBackend {
                  sparse KV indexing beyond the budget is not yet implemented"
             )));
         }
-        let required_pages = if self.kv_buffers.is_empty() {
-            0
-        } else {
+        let required_pages = if self.arena.has_kv() {
             tasks.iter().try_fold(0usize, |n, t| {
                 let growth = self
                     .state_page_growth(t.state)?
@@ -96,6 +87,8 @@ impl MetalBackend {
                 )
                 .ok_or_else(|| Error::invalid("batch page growth overflow"))
             })?
+        } else {
+            0
         };
         self.reclaim(required_pages)
     }
@@ -116,22 +109,22 @@ impl MetalBackend {
         self.prepare_submission(program, step, tasks)?;
         autoreleasepool(|| {
             let command = self.gpu.queue.new_command_buffer().to_owned();
-            let undo = self.begin_encoding(tasks)?;
+            let undo = self.arena.begin_encoding(tasks)?;
             self.timer
                 .begin_step(&self.gpu.device, step.role, tasks.len());
             let encoded = match self.encode_batch(&command, program, step, tasks) {
                 Ok(encoded) => encoded,
                 Err(error) => {
-                    self.rollback_encoding(undo)?;
+                    self.arena.rollback_encoding(&self.gpu, undo)?;
                     return Err(error);
                 }
             };
-            self.finish_encoding(undo);
+            self.arena.finish_encoding(undo)?;
             for (task, start) in tasks.iter().zip(&encoded.starts) {
                 self.tokens_executed += (task.tokens.len() - start) as u64;
                 let sequence = self
-                    .sequences
-                    .get_mut(&task.state)
+                    .arena
+                    .sequence_mut(task.state)
                     .ok_or_else(|| Error::invariant("validated submission sequence missing"))?;
                 task.tokens.commit(&mut sequence.tokens)?;
                 sequence.pending_prefix = None;
@@ -139,12 +132,18 @@ impl MetalBackend {
             let mut metadata = take(&mut self.ticket_work);
             metadata.clear();
             let greedy_head = self.graph.logits.is_some();
-            metadata.extend(tasks.iter().map(|task| TicketWork {
-                request: task.request,
-                state: task.state,
-                readout: task.tokens.readout(),
-                greedy: greedy_head && greedy_readout(task, &self.sequences[&task.state]),
-            }));
+            for task in tasks {
+                let sequence = self
+                    .arena
+                    .sequence(task.state)
+                    .ok_or_else(|| Error::invariant("validated submission sequence missing"))?;
+                metadata.push(TicketWork {
+                    request: task.request,
+                    state: task.state,
+                    readout: task.tokens.readout(),
+                    greedy: greedy_head && greedy_readout(task, sequence),
+                });
+            }
             if let Some(wake) = &self.waker {
                 wake_on_completion(&command, Arc::clone(wake));
             }
