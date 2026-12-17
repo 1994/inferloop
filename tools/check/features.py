@@ -7,8 +7,8 @@ gate prints the resulting matrix and checks the declarations against the source:
 
 - every feature is declared exactly once per backend, with no catch-all arm;
 - a feature declared implemented overrides at least one of its SPI methods, and one declared
-  unsupported overrides none (a feature with no SPI method, such as device greedy tokens, is
-  checked only for its declaration);
+  unsupported overrides none (a feature with no SPI method, such as device greedy tokens or device
+  sampling, is checked only for its declaration);
 - the number of unsupported features per backend matches `UNSUPPORTED_COUNT`, so implementing one
   lowers the count in the same change and adding a gap is visible in review.
 
@@ -31,6 +31,7 @@ METHODS = {
     "DeviceTiming": ["device_timing"],
     "NodeTiming": [],
     "DeviceGreedyToken": [],
+    "DeviceSampling": [],
     "PrefixReuse": ["reuse_prefix", "reuse_prefix_shared"],
     "RecomputePreemption": ["supports_recompute_preemption"],
     "ExecutionCheckpoint": ["capture_execution_state", "restore_execution_state"],
@@ -40,7 +41,7 @@ METHODS = {
     "StateRecipe": ["state_recipe"],
 }
 # Unsupported features per backend. Exact: implementing one lowers its count here.
-UNSUPPORTED_COUNT = {"cuda": 3, "metal": 2}
+UNSUPPORTED_COUNT = {"cuda": 3, "metal": 3}
 
 ARM = re.compile(
     r"((?:\|?\s*BackendFeature::\w+\s*)+)=>\s*\{?\s*FeatureSupport::(Implemented|Unsupported)"

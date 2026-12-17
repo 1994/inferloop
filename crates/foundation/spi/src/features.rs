@@ -19,6 +19,9 @@ pub enum BackendFeature {
     NodeTiming,
     /// Decides plain-greedy tokens on the device and returns them as `ModelOutput::next_token`.
     DeviceGreedyToken,
+    /// Draws sampled decode tokens on the device and returns them as `ModelOutput::next_token`,
+    /// with the output stage's sampling rule and uniform for the task's sampling index.
+    DeviceSampling,
     /// Attaches cached prefix blocks to a new sequence (`reuse_prefix` or `reuse_prefix_shared`).
     PrefixReuse,
     /// Drops a preempted sequence's state so it can be recomputed later.
@@ -37,12 +40,13 @@ pub enum BackendFeature {
 
 impl BackendFeature {
     /// Every feature, in declaration order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::CompletionWaker,
         Self::CompletionTiming,
         Self::DeviceTiming,
         Self::NodeTiming,
         Self::DeviceGreedyToken,
+        Self::DeviceSampling,
         Self::PrefixReuse,
         Self::RecomputePreemption,
         Self::ExecutionCheckpoint,

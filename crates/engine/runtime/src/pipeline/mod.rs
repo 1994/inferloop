@@ -10,7 +10,7 @@ use infer_core::event::EventKind;
 use infer_core::event::ObjectKind;
 use infer_core::{Error, Result};
 use infer_observe::DiagnosticCode;
-use infer_spi::{BackendProvider, SchedulingPolicy};
+use infer_spi::{BackendFeature, BackendProvider, FeatureSupport, SchedulingPolicy};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -190,4 +190,12 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         }
         Ok(())
     }
+}
+
+/// Whether `backend` may return a sampled decode token as `ModelOutput::next_token`: a
+/// speculating backend decides verified tokens, and a device-sampling backend draws with the
+/// output stage's sampling rule and uniform.
+fn decides_sampled_tokens<B: BackendProvider>(backend: &B) -> bool {
+    backend.speculation_capability().draft_depth > 0
+        || backend.feature(BackendFeature::DeviceSampling) == FeatureSupport::Implemented
 }

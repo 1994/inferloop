@@ -20,7 +20,7 @@ use super::prompt_logits;
 use super::recurrent_lowering::Lowering as RecurrentLowering;
 use super::recurrent_prefill;
 #[cfg(test)]
-use super::sample_readout::count_draft_round;
+use super::sample_readout::count_decode_round;
 use super::sample_readout::{SampleReadout, host_rows};
 use super::shaped::StateTensor;
 use super::slot_rope;
@@ -258,7 +258,7 @@ pub(super) struct SlotDecodeGraph {
     state_only: Option<Graph>,
     readbacks: Readbacks,
     token_readout: Option<token_readout::TokenReadout>,
-    /// Device sampling over the logits, for a draft graph's proposals.
+    /// Device sampling over the logits: decode draws, or a draft graph's proposals.
     sample_readout: Option<SampleReadout>,
     metadata_owner: Allocation<i32>,
     metadata_upload: Vec<i32>,
@@ -397,11 +397,7 @@ impl BatchBuilder<'_> {
             token_readout::TokenReadout::contiguous(self.device, &logits, width, self.weights)?
         };
         let external_hidden = self.weights.fusion.is_some();
-        let sample_readout = if external_hidden {
-            SampleReadout::new(self.device, &logits, width)?
-        } else {
-            None
-        };
+        let sample_readout = SampleReadout::new(self.device, &logits, width)?;
         Ok(SlotDecodeGraph {
             token_readout,
             sample_readout,
@@ -2965,7 +2961,7 @@ impl SlotDecodeGraph {
             .ok_or_else(|| Error::invariant("slot decode sample readout"))?;
         sample.upload(device, rows, active)?;
         #[cfg(test)]
-        count_draft_round();
+        count_decode_round();
         let (read, words) = self
             .readbacks
             .run_with_tokens_async(device, &self.graph, sources, sample.tail())

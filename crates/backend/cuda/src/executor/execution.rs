@@ -2,6 +2,7 @@ use super::drafter::{Drafter, Verified};
 use super::prefix_state::{DraftSnapshot, ProgramSnapshot};
 use super::profiling;
 use super::profiling::{CaptureDisposition, CaptureOutcome, ExecutionPhase};
+use super::sample_rows;
 pub(super) use super::{
     CachedMedia, CudaExecutor, ModelOutput, Sequence, SlotLease, Speculation, is_compact_readout,
     prefix,
@@ -25,11 +26,9 @@ use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
 use infer_ir::{
     ExecutionInput, ExecutionTask, MediaItem, MediaPixels, MediaPlan, OutputReadout, TaskOutput,
 };
-use infer_kernel_api::abi::SampleRow;
-use infer_sampling::sampling_uniform;
 use infer_speculation::{
     DraftPooling, LaneDecision, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices,
-    TargetDecisions, decide, verification_uniforms,
+    TargetDecisions, decide,
 };
 use infer_spi::media::media_plan_layout;
 use infer_spi::media::mrope::ROTARY_AXES;
@@ -1591,25 +1590,26 @@ async fn slot_replay(
     let plain_greedy = participants
         .iter()
         .all(|&(index, _)| tasks[index].plain_greedy);
+    let draws = if plain_greedy || !pool.decode_samples_on_device() {
+        None
+    } else {
+        sample_rows::decode(tasks, participants)?
+    };
+    let lane_readout = match &draws {
+        _ if plain_greedy => LaneReadout::PlainGreedy,
+        Some(draws) => LaneReadout::Sample(draws),
+        None => LaneReadout::Host,
+    };
     let readout = pool
-        .run_lanes_readout_async(
-            device,
-            &lanes,
-            if plain_greedy {
-                LaneReadout::PlainGreedy
-            } else {
-                LaneReadout::Host
-            },
-        )
+        .run_lanes_readout_async(device, &lanes, lane_readout)
         .await?;
     for (row, ((_, logits), &(index, _))) in readout.rows.into_iter().zip(participants).enumerate()
     {
-        let next_token = match readout.tokens.as_ref() {
-            Some(tokens) => {
-                Some(tokens[row].ok_or_else(|| Error::invariant("slot selected token"))?)
-            }
-            None => None,
-        };
+        let next_token = sample_rows::device_token(
+            readout.decisions.as_deref(),
+            readout.tokens.as_deref(),
+            row,
+        )?;
         let state = states
             .get_mut(&tasks[index].state)
             .ok_or_else(|| Error::invariant("validated CUDA state"))?;
@@ -1674,72 +1674,6 @@ fn lane_decisions<'a>(
         (None, Some(tokens)) => TargetDecisions::Greedy(&tokens[lanes]),
         (None, None) => TargetDecisions::Host,
     }
-}
-
-/// Device sampling parameters for every verify lane (`slot * width + offset`), or `None` when
-/// no participant samples with a temperature the device can decide.
-///
-/// Candidate lanes verify with the host verifier's uniforms at their sequence index; the last
-/// lane draws the next token with the output stage's uniform at the task's sampling index.
-/// Plain-greedy tasks draw the greatest logit on every lane. Tasks the device cannot decide
-/// (penalties, constraints, temperature zero with filters) skip, and the host decides them.
-fn verify_sample_rows(
-    states: &BTreeMap<StateId, Sequence>,
-    tasks: &[ExecutionTask],
-    participants: &[(usize, usize)],
-    candidates: &[Vec<u32>],
-    width: usize,
-) -> Result<Option<Vec<SampleRow>>> {
-    let warm = |task: &ExecutionTask| {
-        task.sampling
-            .as_ref()
-            .is_some_and(|sampling| sampling.temperature > 0.0 && !sampling.penalizes())
-    };
-    if !participants.iter().any(|&(index, _)| warm(&tasks[index])) {
-        return Ok(None);
-    }
-    let slots = participants
-        .iter()
-        .map(|&(_, slot)| slot + 1)
-        .max()
-        .unwrap_or(0);
-    let mut rows = vec![SampleRow::skip(); slots * width];
-    for (&(index, slot), chain) in participants.iter().zip(candidates) {
-        let task = &tasks[index];
-        let Some(sampling) = task
-            .sampling
-            .as_ref()
-            .filter(|sampling| !sampling.penalizes())
-        else {
-            continue;
-        };
-        let lanes = &mut rows[slot * width..][..chain.len()];
-        if task.plain_greedy && sampling.uses_plain_greedy() {
-            for row in lanes {
-                *row = SampleRow::draw(sampling, 0.0)?;
-            }
-            continue;
-        }
-        if sampling.temperature == 0.0 {
-            continue;
-        }
-        let request = task.request.get();
-        let position = states
-            .get(&task.state)
-            .ok_or_else(|| Error::invariant("slot speculation state"))?
-            .history
-            .len();
-        let (bonus, verified) = lanes
-            .split_last_mut()
-            .ok_or_else(|| Error::invariant("verification chain without the submitted token"))?;
-        for (offset, (row, &candidate)) in verified.iter_mut().zip(&chain[1..]).enumerate() {
-            let uniforms = verification_uniforms(sampling.seed, request, position + offset + 1);
-            *row = SampleRow::verify(sampling, candidate, uniforms)?;
-        }
-        let uniform = sampling_uniform(sampling.seed, request, task.generated_tokens);
-        *bonus = SampleRow::draw(sampling, uniform)?;
-    }
-    Ok(Some(rows))
 }
 
 /// Build verify lane coordinates and upload PLE rows for every candidate chain.
@@ -1807,7 +1741,7 @@ async fn slot_speculate(
     let sample_rows = if plain_greedy || !pool.samples_on_device() {
         None
     } else {
-        verify_sample_rows(states, tasks, participants, &candidates, width)?
+        sample_rows::verify(states, tasks, participants, &candidates, width)?
     };
     let verify_readout = match (plain_greedy, sample_rows.as_deref()) {
         (true, _) => LaneReadout::PlainGreedy,

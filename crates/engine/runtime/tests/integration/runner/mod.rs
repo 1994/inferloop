@@ -1490,9 +1490,15 @@ fn threaded_media_request_uses_the_media_quote_command() -> Result<()> {
     Ok(())
 }
 
+/// Decides every output's token on the device. A sampling backend declares
+/// `BackendFeature::DeviceSampling` and decides only decode steps, as the output stage samples
+/// prompt logits.
 struct DeviceTokenBackend {
     inner: ProtocolBackend,
     token: u32,
+    sampling: bool,
+    declared: bool,
+    decoding: BTreeSet<infer_core::RequestId>,
 }
 impl BackendProvider for DeviceTokenBackend {
     type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
@@ -1530,13 +1536,27 @@ impl BackendProvider for DeviceTokenBackend {
         step: &StepPlan,
         tasks: Vec<ExecutionTask>,
     ) -> Result<Self::Ticket> {
+        self.decoding = tasks
+            .iter()
+            .filter(|task| matches!(task.tokens, ExecutionInput::Decode { .. }))
+            .map(|task| task.request)
+            .collect();
         self.inner.submit(program, step, tasks)
+    }
+    fn feature(&self, feature: infer_spi::BackendFeature) -> infer_spi::FeatureSupport {
+        if self.declared && feature == infer_spi::BackendFeature::DeviceSampling {
+            return infer_spi::FeatureSupport::Implemented;
+        }
+        self.inner.feature(feature)
     }
     fn poll(&mut self, ticket: &mut Self::Ticket) -> Result<Option<Vec<TaskOutput>>> {
         let Some(mut outputs) = self.inner.poll(ticket)? else {
             return Ok(None);
         };
         for item in &mut outputs {
+            if self.sampling && !self.decoding.contains(&item.request) {
+                continue;
+            }
             item.output.next_token = Some(self.token);
             item.output.logits.clear();
             item.output.hidden.clear();
@@ -1553,6 +1573,9 @@ fn device_token_commits_inline_and_dispatches_next_step_same_tick() -> Result<()
     let backend = DeviceTokenBackend {
         inner: ProtocolBackend::new(16, 8, &ir)?,
         token: 1,
+        sampling: false,
+        declared: false,
+        decoding: BTreeSet::new(),
     };
     let mut engine = Engine::new(
         backend,
@@ -1603,4 +1626,76 @@ fn device_token_commits_inline_and_dispatches_next_step_same_tick() -> Result<()
         "next decode step should dispatch in the same tick after inline device-token commit"
     );
     Ok(())
+}
+
+/// Generate three tokens at a sampling temperature from a backend that decides decode tokens on
+/// the device, declaring `BackendFeature::DeviceSampling` when `declared`.
+fn sampled_device_tokens(declared: bool) -> Result<Vec<u32>> {
+    let ir = support::model(ModelId::ONE);
+    let mut kernels = KernelRegistry::default();
+    kernels.register(&support::DeclaredKernels)?;
+    let backend = DeviceTokenBackend {
+        inner: ProtocolBackend::new(16, 8, &ir)?,
+        token: 1,
+        sampling: true,
+        declared,
+        decoding: BTreeSet::new(),
+    };
+    let mut engine = Engine::new(
+        backend,
+        ir,
+        PrecisionPlan::f32(),
+        &kernels,
+        RuntimeConfig::default(),
+    )?
+    .into_threaded(4, Duration::from_secs(5))?;
+    let mut req = request(21)?;
+    req.workload = infer_ir::Workload::Generate { max_new_tokens: 3 };
+    req.sampling.temperature = 0.7;
+    let prepared = engine.request_preparer()?.prepare(req)?;
+    let mut quote = engine.admission_quote(&prepared)?;
+    let bytes = poll_quote(&mut quote)?;
+    engine.submit_quoted_with_trace(prepared, bytes, None)?;
+    let mut tokens = Vec::new();
+    let limit = Instant::now() + Duration::from_secs(3);
+    while !engine.is_idle() {
+        for item in engine.tick(engine.now_us() + 1)? {
+            match item {
+                infer_runtime::EngineOutput::Token { token, .. } => tokens.push(token),
+                infer_runtime::EngineOutput::Finished(done) => {
+                    if let FinishReason::Failed(reason) = done.reason {
+                        return Err(Error::invariant(reason));
+                    }
+                }
+            }
+        }
+        if Instant::now() >= limit {
+            return Err(Error::invariant(
+                "sampled device-token request did not drain",
+            ));
+        }
+        sleep(Duration::from_millis(1));
+    }
+    Ok(tokens)
+}
+
+#[test]
+fn a_device_sampling_backend_decides_sampled_decode_tokens() -> Result<()> {
+    let tokens = sampled_device_tokens(true)?;
+    assert_eq!(tokens.len(), 3);
+    assert_eq!(&tokens[1..], [1, 1], "decode tokens come from the device");
+    Ok(())
+}
+
+#[test]
+fn a_sampled_device_token_needs_the_device_sampling_feature() {
+    let rejection = sampled_device_tokens(false)
+        .err()
+        .map(|error| error.message);
+    assert!(
+        rejection
+            .as_deref()
+            .is_some_and(|message| message.contains("backend token outside")),
+        "a sampled token from a backend without device sampling must be rejected: {rejection:?}"
+    );
 }

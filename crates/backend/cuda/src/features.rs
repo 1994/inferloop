@@ -10,6 +10,7 @@ pub const fn feature(feature: BackendFeature) -> FeatureSupport {
         | BackendFeature::DeviceTiming
         | BackendFeature::NodeTiming
         | BackendFeature::DeviceGreedyToken
+        | BackendFeature::DeviceSampling
         | BackendFeature::PrefixReuse
         | BackendFeature::RecomputePreemption
         | BackendFeature::Multimodal

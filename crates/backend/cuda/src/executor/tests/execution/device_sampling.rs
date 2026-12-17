@@ -1,15 +1,16 @@
-//! Device-decided speculative sampling emits the host's tokens.
+//! Device-decided sampling, speculative or not, emits the host's tokens.
 use crate::constants::MAX_POOL_SLOTS;
 use crate::device::{CudaDevice, asynchronous::block_on};
 use crate::executor::CudaExecutor;
 use crate::loading::{LoadOptions, LoadedModel};
-use crate::resident::{draft_rounds, fallback_lanes, sampled_rounds, with_device_sampling};
+use crate::resident::{decode_rounds, fallback_lanes, sampled_rounds, with_device_sampling};
 use infer_core::{Error, ModelId, RequestId, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, ModelOutput, OutputReadout, Sampling, TokenBuffer};
 use infer_model_providers::default_registry;
 use infer_sampling::{SamplingHistory, SamplingWorkspace, sample_with_history};
 use infer_spi::media::MediaLimits;
 use std::env::var;
+use std::sync::Mutex;
 
 /// Sequences verified together, so one replay decides lanes of several slots.
 const SEQUENCES: u64 = 6;
@@ -21,7 +22,8 @@ const GREEDY: u64 = 5;
 const PENALIZED: u64 = 6;
 /// Decode steps after the prompt.
 const STEPS: usize = 40;
-/// Draft depth; the target verifies the submitted token and two candidates per step.
+/// Draft depth of the speculative load; the target verifies the submitted token and two
+/// candidates per step.
 const DRAFT_DEPTH: usize = 2;
 /// Prompt lanes of the pool's prefill worker.
 const PREFILL_WIDTH: usize = 256;
@@ -118,8 +120,9 @@ fn execute(backend: &mut CudaExecutor, tasks: &[ExecutionTask]) -> Result<Vec<Mo
     Ok(result?.into_iter().map(|output| output.output).collect())
 }
 
-/// Prefill and decode every sequence together on a fresh load; each sequence's tokens.
-fn generate(model_dir: &str) -> Result<Vec<Vec<u32>>> {
+/// Prefill and decode every sequence together on a fresh load drafting `mtp_depth` tokens per
+/// step; each sequence's tokens.
+fn generate(model_dir: &str, mtp_depth: usize) -> Result<Vec<Vec<u32>>> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
         default_registry()?,
@@ -128,7 +131,7 @@ fn generate(model_dir: &str) -> Result<Vec<Vec<u32>>> {
         ModelId::ONE,
         LoadOptions {
             prefill_width: PREFILL_WIDTH,
-            mtp_depth: DRAFT_DEPTH,
+            mtp_depth,
             autotune: false,
             media: MediaLimits::NONE,
             ..LoadOptions::with_machine_table()
@@ -185,26 +188,30 @@ fn generate(model_dir: &str) -> Result<Vec<Vec<u32>>> {
         .collect())
 }
 
-#[test]
-#[ignore = "cuda-model: real MTP checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
-fn device_decided_speculative_sampling_emits_the_host_tokens() -> Result<()> {
-    let model_dir = var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?;
-    let (rounds, fallbacks, drafts) = (sampled_rounds(), fallback_lanes(), draft_rounds());
-    let device = generate(&model_dir)?;
-    assert!(
-        draft_rounds() > drafts,
-        "device sampling drew no draft proposal"
-    );
-    assert!(
-        sampled_rounds() > rounds,
-        "device sampling decided no verify round"
-    );
+/// Serializes comparisons: the round counters are process-wide and each load claims the GPU.
+static COMPARISONS: Mutex<()> = Mutex::new(());
+
+/// Generate with device sampling, then on a host-only load, and compare every sequence.
+fn compare(model_dir: &str, mtp_depth: usize) -> Result<()> {
+    let _serial = COMPARISONS
+        .lock()
+        .map_err(|_| Error::invariant("device sampling comparison lock"))?;
+    let (rounds, fallbacks, decode_start) = (sampled_rounds(), fallback_lanes(), decode_rounds());
+    let device = generate(model_dir, mtp_depth)?;
+    let drawn = decode_rounds() - decode_start;
+    assert!(drawn > 0, "device sampling drew no decode round");
+    if mtp_depth > 0 {
+        assert!(
+            sampled_rounds() - rounds > drawn,
+            "device sampling decided no verify round"
+        );
+    }
     assert!(
         fallback_lanes() > fallbacks,
         "no lane fell back to the host"
     );
     let rounds = sampled_rounds();
-    let host = with_device_sampling(false, || generate(&model_dir))?;
+    let host = with_device_sampling(false, || generate(model_dir, mtp_depth))?;
     assert_eq!(
         sampled_rounds(),
         rounds,
@@ -216,4 +223,22 @@ fn device_decided_speculative_sampling_emits_the_host_tokens() -> Result<()> {
         assert_eq!(device.len(), host.len(), "sequence {id} length");
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "cuda-model: real MTP checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+fn device_decided_speculative_sampling_emits_the_host_tokens() -> Result<()> {
+    compare(
+        &var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
+        DRAFT_DEPTH,
+    )
+}
+
+#[test]
+#[ignore = "cuda-model: real checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+fn device_decided_decode_sampling_emits_the_host_tokens() -> Result<()> {
+    compare(
+        &var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
+        0,
+    )
 }

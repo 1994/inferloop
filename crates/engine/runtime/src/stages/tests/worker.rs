@@ -63,7 +63,7 @@ fn job(id: u64, projection: bool) -> Result<OutputJob> {
             width: 2,
         },
         sample: (!projection).then_some(0),
-        allow_speculative_token: false,
+        allow_sampled_token: false,
         project: projection.then(Vec::new),
     })
 }

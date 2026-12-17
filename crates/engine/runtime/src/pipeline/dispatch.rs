@@ -1,4 +1,5 @@
 //! The dispatch transaction separates planner output, reservation, and executor ownership.
+use super::decides_sampled_tokens;
 use crate::stages::decode::prepare;
 use crate::stages::prefill::prepare as prefill_prepare;
 use crate::stages::worker::OutputWorker;
@@ -91,13 +92,14 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 request: work.request,
                 state: work.state,
                 tokens,
-                // Full sampling parameters are needed only for speculative acceptance.
-                // Plain output decisions use the allocation-free request flag above.
-                // A grammar owns token selection; None also prevents draft proposals.
+                // Full sampling parameters are needed only by a backend that decides sampled
+                // tokens (speculative acceptance or device sampling). Plain output decisions use
+                // the allocation-free request flag above. A grammar owns token selection; None
+                // also prevents draft proposals and device draws.
                 sampling: (work.role == ExecutionRole::Decode
                     && record.constraint.is_none()
-                    && self.backend.speculation_capability().draft_depth > 0)
-                    .then(|| record.request.sampling.clone()),
+                    && decides_sampled_tokens(&self.backend))
+                .then(|| record.request.sampling.clone()),
                 media: matches!(work.role, ExecutionRole::Prefill | ExecutionRole::Forward)
                     .then(|| record.media.clone())
                     .flatten(),
