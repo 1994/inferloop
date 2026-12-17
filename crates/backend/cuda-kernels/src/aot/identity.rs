@@ -31,6 +31,7 @@ const ATTENTION: &[&str] = &[
     "shared-attention",
     "vector-attention",
     "vector-attention-combined",
+    "flashinfer-prefill",
 ];
 
 /// Bytes of the digest an identity carries.
