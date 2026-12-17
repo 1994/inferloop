@@ -1,4 +1,5 @@
 use super::super::*;
+use infer_executor::KvElement;
 use infer_ir::{OutputReadout, StateMemory};
 use infer_model_providers::default_registry;
 use infer_spi::{BackendProvider, StateReservation};
@@ -29,7 +30,7 @@ fn recipe_matches_buffers(kv_cache: KvCacheEncoding) -> Result<()> {
         },
     )?;
     assert_eq!(
-        backend.kv_element,
+        backend.executor.kv_element(),
         KvElement::try_from(kv_cache)?,
         "the pool stores the configured precision"
     );
@@ -43,7 +44,7 @@ fn recipe_matches_buffers(kv_cache: KvCacheEncoding) -> Result<()> {
     {
         let id = StateId::new(index as u64 + 1)?;
         backend.reserve_state(id, StateReservation::for_readout(8, readout))?;
-        let sequence = &backend.arena.sequences()[&id];
+        let sequence = &backend.executor.arena.sequences()[&id];
         let bytes: u64 = sequence
             .tensors
             .values()
@@ -56,22 +57,29 @@ fn recipe_matches_buffers(kv_cache: KvCacheEncoding) -> Result<()> {
             ])
             .chain(sequence.probes.iter().map(|buffer| buffer.raw().length()))
             .sum();
-        let layout = backend.arena.state_recipe().layout(8, readout)?;
+        let layout = backend.executor.arena.state_recipe().layout(8, readout)?;
         assert_eq!(layout.private_bytes, bytes);
-        assert_eq!(layout.kv_block_bytes, backend.arena.kv_block_bytes());
+        assert_eq!(
+            layout.kv_block_bytes,
+            backend.executor.arena.kv_block_bytes()
+        );
         let mut host = 0;
-        backend.arena.state_recipe().visit(8, readout, |region| {
-            if region.region.memory == StateMemory::HostMirror {
-                host += region.bytes;
-            }
-            Ok(())
-        })?;
+        backend
+            .executor
+            .arena
+            .state_recipe()
+            .visit(8, readout, |region| {
+                if region.region.memory == StateMemory::HostMirror {
+                    host += region.bytes;
+                }
+                Ok(())
+            })?;
         assert_eq!(host, layout.host_bytes);
         let hidden = sequence.hidden.raw().contents();
         let table = sequence.page_table.raw().contents();
         let tokens = sequence.tokens.as_ptr();
         backend.reset_state(id)?;
-        let sequence = &backend.arena.sequences()[&id];
+        let sequence = &backend.executor.arena.sequences()[&id];
         assert_eq!(sequence.hidden.raw().contents(), hidden);
         assert_eq!(sequence.page_table.raw().contents(), table);
         assert_eq!(sequence.tokens.as_ptr(), tokens);

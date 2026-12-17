@@ -8,7 +8,8 @@ impl MetalBackend {
         command: &metal::CommandBufferRef,
         s: &Sequence,
     ) -> Result<()> {
-        self.arena
+        self.executor
+            .arena
             .encode_pending_prefix(s, |source, destination, run| {
                 MetalDevice::copy_bytes(
                     command,
@@ -27,7 +28,7 @@ impl MetalBackend {
         tokens: &[u32],
         remaining_bytes: u64,
     ) -> Result<Option<CachedPrefix>> {
-        self.arena.cache_boundary(
+        self.executor.arena.cache_boundary(
             &self.gpu,
             s,
             tokens,

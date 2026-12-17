@@ -1,7 +1,7 @@
 //! Execution responsibilities.
 use super::{MetalBackend, MetalTicket};
 use infer_core::{Error, Result};
-use infer_executor::{MAX_TICKET_TASKS, StepCommit};
+use infer_executor::{Executor, MAX_TICKET_TASKS, StepCommit};
 use infer_ir::{ExecutionProgram, ExecutionTask, StepPlan, Topology};
 use infer_spi::BackendProvider;
 use objc::rc::autoreleasepool;
@@ -14,19 +14,26 @@ impl MetalBackend {
         tasks: &[ExecutionTask],
     ) -> Result<()> {
         self.validate_program(&self.model, program)?;
-        if self.flight.is_busy() {
+        let Self {
+            gpu,
+            model,
+            executor,
+            ..
+        } = self;
+        let Executor { arena, flight, .. } = executor;
+        if flight.is_busy() {
             return Err(Error::new(
                 infer_core::ErrorCode::Conflict,
                 "execution scratch is in flight",
             ));
         }
-        self.arena.transfers_pending(&self.gpu)?;
-        let sparse_budget = match &self.model.topology {
+        arena.transfers_pending(gpu)?;
+        let sparse_budget = match &model.topology {
             Some(Topology::HyperConnection(hc)) => hc.sparse_attention_budget,
             _ => None,
         }
         .or_else(|| {
-            self.model.mixers.iter().find_map(|mixer| match mixer {
+            model.mixers.iter().find_map(|mixer| match mixer {
                 infer_ir::Mixer::Attention {
                     sparse_indexer: Some(indexer),
                     ..
@@ -42,14 +49,7 @@ impl MetalBackend {
                  sparse KV indexing beyond the budget is not yet implemented"
             )));
         }
-        self.flight.validate_step(
-            &self.gpu,
-            &mut self.arena,
-            program.id,
-            step,
-            tasks,
-            self.model.vocab_size,
-        )
+        flight.validate_step(gpu, arena, program.id, step, tasks, model.vocab_size)
     }
 }
 
@@ -68,19 +68,19 @@ impl MetalBackend {
         self.prepare_submission(program, step, tasks)?;
         autoreleasepool(|| {
             let command = self.gpu.queue.new_command_buffer().to_owned();
-            let undo = self.arena.begin_encoding(tasks)?;
+            let undo = self.executor.arena.begin_encoding(tasks)?;
             self.timer
                 .begin_step(&self.gpu.device, step.role, tasks.len());
             let encoded = match self.encode_batch(&command, program, step, tasks) {
                 Ok(encoded) => encoded,
                 Err(error) => {
-                    self.arena.rollback_encoding(&self.gpu, undo)?;
+                    self.executor.arena.rollback_encoding(&self.gpu, undo)?;
                     return Err(error);
                 }
             };
             let has_lm_head = self.graph.logits.is_some();
-            let ticket = self.flight.commit_step(
-                &mut self.arena,
+            let ticket = self.executor.flight.commit_step(
+                &mut self.executor.arena,
                 undo,
                 StepCommit {
                     step: step.id,

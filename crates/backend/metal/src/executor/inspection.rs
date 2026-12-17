@@ -25,20 +25,21 @@ impl MetalBackend {
     }
     #[must_use]
     pub fn inspect(&self) -> ExecutionStats {
-        let reserved = self.arena.reserved_bytes();
+        let reserved = self.executor.arena.reserved_bytes();
         let cache = self.kv_inspection();
-        let allocated = reserved + cache.active_blocks as u64 * self.arena.kv_block_bytes();
+        let allocated =
+            reserved + cache.active_blocks as u64 * self.executor.arena.kv_block_bytes();
         ExecutionStats {
-            sequences: self.arena.sequences().len(),
+            sequences: self.executor.arena.sequences().len(),
             reserved_bytes: reserved,
             allocated_bytes: allocated,
-            tokens_executed: self.flight.tokens_executed(),
+            tokens_executed: self.executor.flight.tokens_executed(),
             trace_dropped: self.trace_dropped,
-            prefix_hits: self.arena.prefix_hits(),
-            prefix_entries: self.arena.kv_prefix_count(),
-            prefix_bytes: self.arena.kv_prefix_bytes(),
-            probe_samples: self.probes.samples().len(),
-            probe_dropped: self.probes.dropped(),
+            prefix_hits: self.executor.arena.prefix_hits(),
+            prefix_entries: self.executor.arena.kv_prefix_count(),
+            prefix_bytes: self.executor.arena.kv_prefix_bytes(),
+            probe_samples: self.executor.probes.samples().len(),
+            probe_dropped: self.executor.probes.dropped(),
             kv_cache: Some(cache),
         }
     }
@@ -68,15 +69,15 @@ impl MetalBackend {
     }
     #[must_use]
     pub const fn layer_probes(&self) -> &VecDeque<LayerProbe> {
-        self.probes.samples()
+        self.executor.probes.samples()
     }
     pub fn drain_layer_probes(&mut self) -> Vec<LayerProbe> {
-        self.probes.drain()
+        self.executor.probes.drain()
     }
     /// # Errors
     /// Returns a conflict error while work is in flight, or a capacity error if the probe budget is insufficient.
     pub fn enable_layer_probes(&mut self, bytes: u64) -> Result<()> {
-        if self.flight.is_busy() || !self.arena.sequences().is_empty() {
+        if self.executor.flight.is_busy() || !self.executor.arena.sequences().is_empty() {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "configure Metal probes before admission",
@@ -93,8 +94,8 @@ impl MetalBackend {
             ));
         }
         self.config.probe_bytes = bytes;
-        self.arena.set_probe_bytes(bytes);
-        self.probes.reset_budget(bytes);
+        self.executor.arena.set_probe_bytes(bytes);
+        self.executor.probes.reset_budget(bytes);
         Ok(())
     }
     #[must_use]

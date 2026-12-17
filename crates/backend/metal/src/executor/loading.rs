@@ -15,8 +15,8 @@ use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result, TensorId, enter_step};
 use infer_executor::KvElement;
 use infer_executor::{
-    COMPLETION_POOL_SIZE, GREEDY_WORDS, MAX_TICKET_TASKS, OutputPool, ProbeRing, StateArena,
-    StateArenaConfig, StepFlight, allocate_kv,
+    COMPLETION_POOL_SIZE, Executor, GREEDY_WORDS, MAX_TICKET_TASKS, OutputPool, ProbeRing,
+    StateArena, StateArenaConfig, StepFlight, allocate_kv,
 };
 use infer_format::HostTensor;
 use infer_gpu_api::Device;
@@ -453,7 +453,6 @@ impl MetalBackend {
         let timer = DeviceTimer::new(&gpu.device, config.device_timing)?;
         let mut backend = Self {
             timer,
-            greedy,
             hazards: Hazards::default(),
             step_tables,
             table_scratch: Vec::new(),
@@ -475,13 +474,16 @@ impl MetalBackend {
             scratch_bytes,
             dummy,
             config,
-            arena,
-            flight: StepFlight::new(),
-            completion_pool: OutputPool::new(COMPLETION_POOL_SIZE, MAX_TICKET_TASKS),
-            kv_element,
+            executor: Executor::new(
+                arena,
+                StepFlight::new(),
+                OutputPool::new(COMPLETION_POOL_SIZE, MAX_TICKET_TASKS),
+                probes,
+                greedy,
+                kv_element,
+            )?,
             traces: VecDeque::new(),
             trace_dropped: 0,
-            probes,
             commands: VecDeque::new(),
             origin: Instant::now(),
             forward_nodes: vec![],

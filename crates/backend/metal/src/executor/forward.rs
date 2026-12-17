@@ -138,7 +138,7 @@ impl MetalBackend {
     pub(super) fn prepare_forward(&mut self) -> Result<()> {
         let pages = PageGeometry {
             page_tokens: self.config.block_size,
-            pool_pages: self.arena.kv_capacity(),
+            pool_pages: self.executor.arena.kv_capacity(),
         };
         let caps = BackendProvider::capabilities(self);
         let precision = inferred_precision(&self.weight_formats);
@@ -380,7 +380,7 @@ impl MetalBackend {
                 vec![(Pipeline::Rope, a.words().into(), launch.items, 0)]
             }
             NodeArgs::Attention { append, attention } => {
-                attention_dispatch(&self.gpu, self.kv_element, append, attention)?
+                attention_dispatch(&self.gpu, self.executor.kv_element(), append, attention)?
             }
             NodeArgs::Conv(a) => vec![(Pipeline::Conv, a.words().into(), a.channels, 0)],
             NodeArgs::Delta(a) => {
@@ -525,7 +525,7 @@ impl MetalBackend {
         }
         let state = match (
             node.state
-                .and_then(|id| self.arena.kv_buffer(id))
+                .and_then(|id| self.executor.arena.kv_buffer(id))
                 .map(MetalBuffer::raw),
             tables.states[index],
         ) {
@@ -685,7 +685,7 @@ impl MetalBackend {
             &Bindings {
                 inputs: &[logits],
                 state: dummy,
-                output: self.greedy.raw(),
+                output: self.executor.greedy.raw(),
                 dummy: &self.dummy,
                 tables: RowTables {
                     pages: dummy,

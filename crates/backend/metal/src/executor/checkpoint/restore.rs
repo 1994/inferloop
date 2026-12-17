@@ -1,6 +1,7 @@
 //! Restore responsibilities.
 use super::{Checkpoint, MetalBackend};
 use infer_core::{Error, ErrorCode, Result};
+use infer_executor::Executor;
 use std::collections::BTreeMap;
 use std::mem::swap;
 
@@ -12,7 +13,7 @@ impl MetalBackend {
         &mut self,
         data: Option<&[u8]>,
     ) -> Result<()> {
-        if self.flight.is_busy() || self.arena.transfers_pending(&self.gpu)? {
+        if self.executor.flight.is_busy() || self.executor.arena.transfers_pending(&self.gpu)? {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "Metal command still in flight",
@@ -73,22 +74,35 @@ impl MetalBackend {
         // pages still owned by the current executor.
         let mut staged = self.fresh()?;
         let mut shared = BTreeMap::new();
-        for (id, saved_sequence) in &saved.sequences {
-            let sequence = infer_executor::restore_sequence(
-                &staged.gpu,
-                &mut staged.arena,
-                &staged.specs,
-                &staged.model,
-                staged.kv_element,
-                saved_sequence,
-                saved_sequence.capacity,
-                &mut shared,
-            )?;
-            staged.arena.insert_sequence(*id, sequence)?;
+        {
+            let Self {
+                gpu,
+                model,
+                specs,
+                executor,
+                ..
+            } = &mut staged;
+            let element = executor.kv_element();
+            let Executor { arena, .. } = executor;
+            for (id, saved_sequence) in &saved.sequences {
+                let sequence = infer_executor::restore_sequence(
+                    gpu,
+                    arena,
+                    specs,
+                    model,
+                    element,
+                    saved_sequence,
+                    saved_sequence.capacity,
+                    &mut shared,
+                )?;
+                arena.insert_sequence(*id, sequence)?;
+            }
         }
-        swap(&mut self.arena, &mut staged.arena);
-        self.flight.set_tokens_executed(saved.tokens_executed);
-        self.arena.set_prefix_hits(saved.prefix_hits);
+        swap(&mut self.executor.arena, &mut staged.executor.arena);
+        self.executor
+            .flight
+            .set_tokens_executed(saved.tokens_executed);
+        self.executor.arena.set_prefix_hits(saved.prefix_hits);
         Ok(())
     }
 }

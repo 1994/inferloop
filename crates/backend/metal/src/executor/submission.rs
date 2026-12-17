@@ -24,6 +24,7 @@ impl MetalBackend {
         for task in tasks {
             self.grow_pages(task.state, task.tokens.len(), command)?;
             let s = self
+                .executor
                 .arena
                 .sequence(task.state)
                 .ok_or_else(|| Error::invariant("encoding sequence missing"))?;
@@ -35,7 +36,8 @@ impl MetalBackend {
         // Single-token tasks share batched passes; layer probes copy per-sequence rows mid-pass,
         // so a probing step keeps the per-sequence path.
         let probing = tasks.iter().any(|task| {
-            self.arena
+            self.executor
+                .arena
                 .sequence(task.state)
                 .is_some_and(|sequence| sequence.probes.is_some())
         });
@@ -130,6 +132,7 @@ impl MetalBackend {
         pending: &mut PendingCache,
     ) -> Result<()> {
         let s = self
+            .executor
             .arena
             .sequence(task.state)
             .ok_or_else(|| Error::invariant("encoding sequence missing"))?;

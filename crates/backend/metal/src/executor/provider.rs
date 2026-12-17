@@ -126,7 +126,7 @@ impl BackendProvider for MetalBackend {
         }
     }
     fn state_recipe(&self) -> Option<&infer_ir::StateRecipe> {
-        Some(self.arena.state_recipe())
+        Some(self.executor.arena.state_recipe())
     }
     fn state_reservation_bytes(&self, request: StateReservation<'_>) -> Result<Option<u64>> {
         Ok(Some(
@@ -142,17 +142,17 @@ impl BackendProvider for MetalBackend {
         Ok(Some(self.config.memory_bytes.saturating_sub(used)))
     }
     fn kv_cache(&self) -> Option<KvCacheInspection> {
-        if self.arena.has_kv() {
+        if self.executor.arena.has_kv() {
             Some(self.kv_inspection())
         } else {
             None
         }
     }
     fn state_page_growth(&self, state: StateId) -> Result<Option<PageGrowth>> {
-        if !self.arena.has_kv() {
+        if !self.executor.arena.has_kv() {
             return Ok(None);
         }
-        Ok(Some(self.arena.page_growth(state)?))
+        Ok(Some(self.executor.arena.page_growth(state)?))
     }
     fn supports_recompute_preemption(&self) -> bool {
         true
@@ -161,28 +161,31 @@ impl BackendProvider for MetalBackend {
         features::feature(feature)
     }
     fn reusable_prefix_for(&self, state: StateId, tokens: &[u32], maximum: usize) -> usize {
-        self.arena.reusable_prefix_for(state, tokens, maximum)
+        self.executor
+            .arena
+            .reusable_prefix_for(state, tokens, maximum)
     }
     fn reusable_prefix(&self, tokens: &[u32], maximum: usize) -> usize {
-        self.arena.reusable_prefix(tokens, maximum)
+        self.executor.arena.reusable_prefix(tokens, maximum)
     }
     fn reuse_prefix(&mut self, id: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
-        if !self.arena.has_kv() {
+        if !self.executor.arena.has_kv() {
             return Ok(0);
         }
         self.provider_reuse_prefix(id, tokens, maximum)
     }
 
     fn set_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.flight.set_waker(wake);
+        self.executor.flight.set_waker(wake);
     }
 
     fn device_timing(&self, ticket: &MetalTicket) -> Option<infer_ir::DeviceTimingSample> {
-        self.flight.device_timing(&ticket.0)
+        self.executor.flight.device_timing(&ticket.0)
     }
 
     fn completion_timing(&self, ticket: &MetalTicket) -> Option<ExecutionTiming> {
-        self.flight
+        self.executor
+            .flight
             .completion_timing(&self.gpu, &ticket.0, TimingSource::MetalGpu)
     }
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
@@ -197,7 +200,7 @@ impl BackendProvider for MetalBackend {
 
     fn reserve_state(&mut self, id: StateId, request: StateReservation<'_>) -> Result<()> {
         self.provider_reserve_state_for(id, request.capacity_tokens, request.readout)?;
-        if let Some(sequence) = self.arena.sequence_mut(id) {
+        if let Some(sequence) = self.executor.arena.sequence_mut(id) {
             sequence.session = request.session;
         }
         Ok(())
@@ -208,13 +211,13 @@ impl BackendProvider for MetalBackend {
     }
 
     fn release_state(&mut self, id: StateId) -> Result<()> {
-        if self.flight.has_inflight_state(id) {
+        if self.executor.flight.has_inflight_state(id) {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "Metal completion must precede release",
             ));
         }
-        self.arena.release_sequence(id)
+        self.executor.arena.release_sequence(id)
     }
 
     fn submit(
@@ -235,12 +238,13 @@ impl BackendProvider for MetalBackend {
     }
 
     fn recycle_output(&mut self, state: StateId, output: infer_ir::ModelOutput) -> Result<()> {
-        self.completion_pool
-            .recycle_output(&mut self.arena, state, output);
+        self.executor
+            .completion_pool
+            .recycle_output(&mut self.executor.arena, state, output);
         Ok(())
     }
     fn recycle_batch(&mut self, outputs: Vec<TaskOutput>) -> Result<()> {
-        self.completion_pool.recycle_batch(outputs);
+        self.executor.completion_pool.recycle_batch(outputs);
         Ok(())
     }
     fn poll(&mut self, t: &mut MetalTicket) -> Result<Option<Vec<TaskOutput>>> {
