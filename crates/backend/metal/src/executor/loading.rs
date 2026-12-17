@@ -3,21 +3,23 @@ use super::pass::StepTables;
 use super::state::fixed_device_bytes;
 use super::timing::DeviceTimer;
 use super::{MetalBackend, MetalConfig, MetalDevice, bytes};
-use crate::constants::COMPLETION_POOL_SIZE;
 use crate::constants::F32_BYTES;
 use crate::constants::F32_BYTES_U64;
-use crate::constants::GREEDY_WORDS;
 use crate::constants::MAX_DECODE_BATCH;
 use crate::constants::MAX_PREFIX_ENTRIES;
-use crate::constants::MAX_TICKET_TASKS;
 use crate::constants::MIB;
 use crate::device::pack_affine;
+use crate::device::primitives::MetalBuffer;
 use crate::kv_element::KvElement;
 use crate::shaders::SOURCES;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result, TensorId, enter_step};
-use infer_executor::{StateArena, StateArenaConfig, allocate_kv};
+use infer_executor::{
+    COMPLETION_POOL_SIZE, GREEDY_WORDS, MAX_TICKET_TASKS, OutputPool, ProbeRing, StateArena,
+    StateArenaConfig, allocate_kv,
+};
 use infer_format::HostTensor;
+use infer_gpu_api::Device;
 use infer_ir::AffineFormat;
 use infer_ir::{DataflowGraph, ModelIr, TensorOp, TensorStorage};
 use infer_kernel_api::abi::{EXPERT_BANK_SLOT, StorageEncoding};
@@ -412,11 +414,11 @@ impl MetalBackend {
             .map(|n| gpu.zeros(n))
             .collect::<Result<_>>()?;
         let state_recipe = state_recipe(&model, &graph, &config)?;
-        let greedy = gpu.zeros(GREEDY_WORDS * MAX_TICKET_TASKS)?;
+        let greedy = greedy_buffer(&gpu)?;
         let fixed = fixed_device_bytes(
             weights.buffers.values(),
             scratch_bytes,
-            greedy.length(),
+            greedy.raw().length(),
             config.prefix_cache_bytes,
         )?;
         let arena_config = StateArenaConfig {
@@ -445,7 +447,7 @@ impl MetalBackend {
         let kv_element = KvElement::try_from(config.kv_cache)?;
         let specs = graph.tensors.iter().map(|t| (t.id, t.clone())).collect();
         let slots = graph.lifetimes.iter().map(|l| (l.tensor, l.slot)).collect();
-        let layer_outputs = layer_outputs(&graph);
+        let probes = probe_ring(layer_outputs(&graph), &config, &model);
         let dummy = gpu.zeros(1)?;
         let step_tables = StepTables::new(&gpu)?;
         let timer = DeviceTimer::new(&gpu.device, config.device_timing)?;
@@ -479,17 +481,13 @@ impl MetalBackend {
             busy: None,
             inflight_states: vec![],
             ticket_work: Vec::with_capacity(MAX_TICKET_TASKS),
-            completion_pool: (0..COMPLETION_POOL_SIZE)
-                .map(|_| Vec::with_capacity(MAX_TICKET_TASKS))
-                .collect(),
+            completion_pool: OutputPool::new(COMPLETION_POOL_SIZE, MAX_TICKET_TASKS),
             tokens_executed: 0,
             kv_element,
             traces: VecDeque::new(),
             trace_dropped: 0,
-            probes: VecDeque::new(),
-            probe_dropped: 0,
+            probes,
             commands: VecDeque::new(),
-            layer_outputs,
             origin: Instant::now(),
             forward_nodes: vec![],
             compile_report: None,
@@ -502,6 +500,28 @@ impl MetalBackend {
     pub const fn load_plan(&self) -> &WeightLoadPlan {
         &self.load_plan
     }
+}
+
+fn greedy_buffer(gpu: &MetalDevice) -> Result<MetalBuffer> {
+    let bytes = GREEDY_WORDS
+        .checked_mul(MAX_TICKET_TASKS)
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| Error::invalid("greedy buffer size overflow"))?;
+    Device::allocate(gpu, bytes)
+}
+
+const fn probe_ring(
+    layers: BTreeMap<infer_core::OpId, usize>,
+    config: &MetalConfig,
+    model: &ModelIr,
+) -> ProbeRing {
+    ProbeRing::new(
+        layers,
+        config.probe_bytes,
+        model.hidden_size,
+        model.mixers.len(),
+    )
 }
 
 fn layer_outputs(graph: &DataflowGraph) -> BTreeMap<infer_core::OpId, usize> {

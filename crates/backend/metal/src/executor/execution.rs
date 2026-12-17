@@ -1,9 +1,9 @@
 //! Execution responsibilities.
-use super::pass::greedy_readout;
 use super::{MetalBackend, MetalTicket, TicketWork};
-use crate::constants::MAX_TICKET_TASKS;
 use crate::device::wake_on_completion;
 use infer_core::{Error, ErrorCode, Result};
+use infer_executor::MAX_TICKET_TASKS;
+use infer_executor::greedy_readout;
 use infer_ir::{ExecutionProgram, ExecutionTask, StepPlan, Topology};
 use infer_spi::BackendProvider;
 use objc::rc::autoreleasepool;
@@ -132,7 +132,7 @@ impl MetalBackend {
             let mut metadata = take(&mut self.ticket_work);
             metadata.clear();
             let greedy_head = self.graph.logits.is_some();
-            for task in tasks {
+            for (index, task) in tasks.iter().enumerate() {
                 let sequence = self
                     .arena
                     .sequence(task.state)
@@ -141,6 +141,7 @@ impl MetalBackend {
                     request: task.request,
                     state: task.state,
                     readout: task.tokens.readout(),
+                    start: encoded.starts[index],
                     greedy: greedy_head && greedy_readout(task, sequence),
                 });
             }
@@ -155,7 +156,6 @@ impl MetalBackend {
                 command,
                 step: step.id,
                 tasks: metadata,
-                starts: encoded.starts,
                 submitted: Instant::now(),
                 dispatches: encoded.dispatches,
                 done: false,

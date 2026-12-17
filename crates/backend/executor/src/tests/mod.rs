@@ -1,10 +1,10 @@
 use super::*;
 use infer_backend_conformance::host_device::{HostBuffer, HostDevice};
-use infer_core::{Error, RequestId, Result, StateId, TensorId};
+use infer_core::{Error, OpId, RequestId, Result, StateId, StepId, TensorId};
 use infer_gpu_api::{BufferCopy, CopyRun, Device, DeviceBuffer};
 use infer_ir::{
-    DType, DataflowGraph, ExecutionTask, OutputReadout, StateExtent, StateKind, StateMemory,
-    StateRecipe, StateRegion, StateRegionKind, StateReset, TensorSpec, TensorStorage,
+    DType, DataflowGraph, ExecutionTask, LayerProbe, OutputReadout, StateExtent, StateKind,
+    StateMemory, StateRecipe, StateRegion, StateRegionKind, StateReset, TensorSpec, TensorStorage,
 };
 use std::collections::BTreeMap;
 
@@ -163,13 +163,17 @@ fn recipe() -> StateRecipe {
 }
 
 fn arena() -> Result<StateArena<HostDevice>> {
+    arena_with(config())
+}
+
+fn arena_with(config: StateArenaConfig) -> Result<StateArena<HostDevice>> {
     let allocation = KvAllocation {
         blocks: 0,
         buffers: BTreeMap::new(),
         widths: BTreeMap::new(),
         block_bytes: 0,
     };
-    StateArena::new(recipe(), config(), allocation)
+    StateArena::new(recipe(), config, allocation)
 }
 
 #[test]
@@ -449,5 +453,210 @@ fn allocate_kv_prices_each_attention_state_at_the_configured_width() -> Result<(
     assert_eq!(allocation.block_bytes, 2 * 4 * 2 * 4);
     assert_eq!(allocation.widths[&id], 4);
     assert_eq!(allocation.buffers[&id].byte_len(), 2 * 2 * 4 * 2 * 4);
+    Ok(())
+}
+
+#[test]
+fn greedy_readout_uses_finite_token_and_falls_back_to_logits() -> Result<()> {
+    let device = HostDevice::default();
+    let mut arena = arena()?;
+    let sequence = arena.empty(&device, 8, OutputReadout::Logits)?;
+    arena.insert_sequence(StateId::ONE, sequence)?;
+    let sequence = arena
+        .sequence_mut(StateId::ONE)
+        .ok_or_else(|| Error::invalid("sequence"))?;
+    sequence.tokens = vec![1, 2];
+    let logits = sequence.logits.clone();
+    write_f32(&device, &logits, &[5.0, 6.0, 7.0])?;
+    let greedy = device.allocate((GREEDY_WORDS * 4 * 2) as u64)?;
+    write_f32(&device, &greedy, &[f32::from_bits(11), 1.0])?;
+    let mut pool = OutputPool::new(1, 4);
+    let task = ReadoutTask {
+        request: RequestId::ONE,
+        state: StateId::ONE,
+        readout: OutputReadout::Logits,
+        start: 0,
+        greedy: true,
+    };
+    let outputs = pool.read_outputs(
+        &device,
+        &mut arena,
+        StepId::ONE,
+        &[task],
+        Some(&greedy),
+        None,
+    )?;
+    assert_eq!(outputs[0].output.next_token, Some(11));
+    assert_eq!(outputs[0].output.logits.len(), 0);
+
+    write_f32(&device, &greedy, &[f32::from_bits(12), 0.0])?;
+    let outputs = pool.read_outputs(
+        &device,
+        &mut arena,
+        StepId::ONE,
+        &[task],
+        Some(&greedy),
+        None,
+    )?;
+    assert_eq!(outputs[0].output.next_token, None);
+    assert_eq!(outputs[0].output.logits, [5.0, 6.0, 7.0]);
+    Ok(())
+}
+
+#[test]
+fn probes_keep_fifo_eviction_order_and_hidden_layout() -> Result<()> {
+    let device = HostDevice::default();
+    let mut config = config();
+    config.probe_bytes = 1 << 20;
+    config.mixer_count = 2;
+    let mut arena = arena_with(config)?;
+    let sequence = arena.empty(&device, 8, OutputReadout::Logits)?;
+    arena.insert_sequence(StateId::ONE, sequence)?;
+    let sequence = arena
+        .sequence_mut(StateId::ONE)
+        .ok_or_else(|| Error::invalid("sequence"))?;
+    sequence.tokens = vec![1, 2];
+    let probes = sequence
+        .probes
+        .clone()
+        .ok_or_else(|| Error::invalid("probe buffer"))?;
+    write_f32(&device, &probes, &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])?;
+    let layers = BTreeMap::from([(OpId::new(1)?, 0), (OpId::new(2)?, 1)]);
+    let sample_bytes = 2 * size_of::<f32>() + size_of::<LayerProbe>();
+    let mut ring = ProbeRing::new(layers, sample_bytes as u64, 2, 2);
+    let task = ReadoutTask {
+        request: RequestId::ONE,
+        state: StateId::ONE,
+        readout: OutputReadout::Logits,
+        start: 0,
+        greedy: false,
+    };
+    let sequence = arena
+        .sequence(StateId::ONE)
+        .ok_or_else(|| Error::invalid("sequence"))?;
+    ring.capture(&device, StepId::ONE, &task, sequence, 0)?;
+    assert_eq!(ring.samples().len(), 1);
+    assert_eq!(ring.dropped(), 3);
+    let sample = ring
+        .samples()
+        .front()
+        .ok_or_else(|| Error::invalid("sample"))?;
+    assert_eq!(
+        (sample.position, sample.layer, sample.hidden.as_slice()),
+        (1, 1, &[6.0, 7.0][..])
+    );
+
+    let mut tail = ProbeRing::new(
+        BTreeMap::from([(OpId::new(1)?, 0), (OpId::new(2)?, 1)]),
+        1 << 20,
+        2,
+        2,
+    );
+    tail.capture(&device, StepId::ONE, &task, sequence, 1)?;
+    assert_eq!(tail.samples().len(), 2);
+    assert_eq!(
+        tail.samples()
+            .front()
+            .ok_or_else(|| Error::invalid("sample"))?
+            .position,
+        1
+    );
+
+    write_f32(
+        &device,
+        &probes,
+        &[0.0, 1.0, f32::NAN, 3.0, 4.0, 5.0, 6.0, 7.0],
+    )?;
+    let error = tail
+        .capture(&device, StepId::ONE, &task, sequence, 0)
+        .err()
+        .ok_or_else(|| Error::invalid("non-finite probe expected"))?;
+    assert_eq!(error.code, infer_core::ErrorCode::Backend);
+    Ok(())
+}
+
+#[test]
+fn readout_modes_preserve_shapes_and_recycle_buffers() -> Result<()> {
+    let device = HostDevice::default();
+    for has_lm_head in [true, false] {
+        let mut config = config();
+        config.has_lm_head = has_lm_head;
+        let mut arena = arena_with(config)?;
+        let mut pool = OutputPool::new(2, 4);
+        for (index, readout) in [
+            OutputReadout::Full,
+            OutputReadout::Pooled(infer_ir::Pooling::Mean),
+            OutputReadout::None,
+            OutputReadout::Logits,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = StateId::new(index as u64 + 1)?;
+            let sequence = arena.empty(&device, 4, readout)?;
+            arena.insert_sequence(id, sequence)?;
+            let sequence = arena
+                .sequence_mut(id)
+                .ok_or_else(|| Error::invalid("sequence"))?;
+            sequence.tokens = vec![1, 2, 3];
+            let hidden = sequence.hidden.clone();
+            let hidden_len = usize::try_from(hidden.byte_len() / 4)
+                .map_err(|_| Error::invalid("hidden size"))?;
+            let values = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+            write_f32(&device, &hidden, &values[..hidden_len])?;
+            if has_lm_head {
+                let logits = sequence.logits.clone();
+                write_f32(&device, &logits, &[5.0, 6.0, 7.0])?;
+            }
+            let task = ReadoutTask {
+                request: RequestId::ONE,
+                state: id,
+                readout,
+                start: 0,
+                greedy: false,
+            };
+            let outputs =
+                pool.read_outputs(&device, &mut arena, StepId::ONE, &[task], None, None)?;
+            let expected_rows = match readout {
+                OutputReadout::Full => 3,
+                OutputReadout::Pooled(_) => 1,
+                OutputReadout::Logits | OutputReadout::None => 0,
+            };
+            assert_eq!(outputs[0].output.hidden.len(), expected_rows);
+            let expected_logits =
+                if has_lm_head && matches!(readout, OutputReadout::Full | OutputReadout::Logits) {
+                    3
+                } else {
+                    0
+                };
+            assert_eq!(outputs[0].output.logits.len(), expected_logits);
+
+            let output = outputs
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::invalid("output"))?
+                .output;
+            pool.recycle_output(&mut arena, id, output);
+            let sequence = arena
+                .sequence(id)
+                .ok_or_else(|| Error::invalid("sequence"))?;
+            assert!(sequence.readback.is_some());
+        }
+    }
+
+    let mut arena = arena()?;
+    let sequence = arena.empty(&device, 4, OutputReadout::Logits)?;
+    arena.insert_sequence(StateId::ONE, sequence)?;
+    let mut pool = OutputPool::new(1, 4);
+    pool.recycle_batch(Vec::with_capacity(32));
+    let task = ReadoutTask {
+        request: RequestId::ONE,
+        state: StateId::ONE,
+        readout: OutputReadout::Logits,
+        start: 0,
+        greedy: false,
+    };
+    let outputs = pool.read_outputs(&device, &mut arena, StepId::ONE, &[task], None, None)?;
+    assert!(outputs.capacity() >= 32);
     Ok(())
 }

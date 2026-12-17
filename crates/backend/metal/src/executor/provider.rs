@@ -1,6 +1,5 @@
 //! `BackendProvider` adaptation; lifecycle helpers live alongside their owning subsystem.
 use super::{MetalBackend, MetalTicket};
-use crate::constants::COMPLETION_POOL_SIZE;
 use crate::constants::NANOS_PER_MICROSECOND;
 use crate::device::command_timing;
 use crate::features;
@@ -249,20 +248,13 @@ impl BackendProvider for MetalBackend {
         self.provider_submit_borrowed(program, step, tasks)
     }
 
-    fn recycle_output(&mut self, state: StateId, mut output: infer_ir::ModelOutput) -> Result<()> {
-        if let Some(sequence) = self.arena.sequence_mut(state) {
-            output.hidden.append(&mut sequence.hidden_spares);
-            if sequence.readback.is_none() {
-                sequence.readback = Some(output);
-            }
-        }
+    fn recycle_output(&mut self, state: StateId, output: infer_ir::ModelOutput) -> Result<()> {
+        self.completion_pool
+            .recycle_output(&mut self.arena, state, output);
         Ok(())
     }
-    fn recycle_batch(&mut self, mut outputs: Vec<TaskOutput>) -> Result<()> {
-        outputs.clear();
-        if self.completion_pool.len() < COMPLETION_POOL_SIZE {
-            self.completion_pool.push(outputs);
-        }
+    fn recycle_batch(&mut self, outputs: Vec<TaskOutput>) -> Result<()> {
+        self.completion_pool.recycle_batch(outputs);
         Ok(())
     }
     fn poll(&mut self, t: &mut MetalTicket) -> Result<Option<Vec<TaskOutput>>> {

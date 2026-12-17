@@ -63,7 +63,7 @@ impl MetalBackend {
         fixed_device_bytes(
             self.weights.values(),
             self.scratch_bytes,
-            self.greedy.length(),
+            self.greedy.raw().length(),
             self.config.prefix_cache_bytes,
         )?
         .checked_add(self.arena.kv_block_bytes() * self.arena.kv_capacity() as u64)

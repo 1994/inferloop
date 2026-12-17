@@ -21,11 +21,10 @@ use crate::device::primitives::MetalBuffer;
 use crate::kv_element::KvElement;
 use crate::{MetalKernels, device::MetalDevice};
 use forward::ForwardNode;
-use infer_core::{Error, OpId, RequestId, Result, StateId, StepId, TensorId};
-use infer_executor::StateArena;
+use infer_core::{Error, RequestId, Result, StateId, StepId, TensorId};
+use infer_executor::{OutputPool, ProbeRing, StateArena};
 use infer_ir::{
-    DataflowGraph, DeviceTimingConfig, DeviceTimingSample, KvCacheEncoding, LayerProbe, ModelIr,
-    TensorSpec,
+    DataflowGraph, DeviceTimingConfig, DeviceTimingSample, KvCacheEncoding, ModelIr, TensorSpec,
 };
 use infer_kernel_api::abi::StorageEncoding;
 use infer_models::{PleHostTable, WeightLoadPlan};
@@ -157,20 +156,13 @@ struct EncodedOp {
     elapsed_ns: u64,
     timestamp_ns: u64,
 }
-#[derive(Clone, Copy)]
-struct TicketWork {
-    request: RequestId,
-    state: StateId,
-    readout: infer_ir::OutputReadout,
-    /// The step left this task's plain-greedy token in its slot of `greedy`.
-    greedy: bool,
-}
+/// Per-task readout metadata kept on an in-flight ticket.
+type TicketWork = infer_executor::ReadoutTask;
 pub struct MetalTicket {
     owner: Arc<()>,
     command: CommandBuffer,
     step: StepId,
     tasks: Vec<TicketWork>,
-    starts: Vec<usize>,
     submitted: Instant,
     dispatches: usize,
     done: bool,
@@ -211,22 +203,20 @@ pub struct MetalBackend {
     busy: Option<StepId>,
     inflight_states: Vec<StateId>,
     ticket_work: Vec<TicketWork>,
-    completion_pool: Vec<Vec<infer_ir::TaskOutput>>,
+    completion_pool: OutputPool,
     tokens_executed: u64,
     /// Stored precision of every KV pool in the arena.
     kv_element: KvElement,
     traces: VecDeque<EncodedOp>,
     trace_dropped: u64,
-    probes: VecDeque<LayerProbe>,
-    probe_dropped: u64,
+    probes: ProbeRing,
     commands: VecDeque<CommandTrace>,
-    layer_outputs: BTreeMap<OpId, usize>,
     origin: Instant,
     timer: timing::DeviceTimer,
     /// Wakes the runtime owner when a step's command buffer completes.
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Per-task plain-greedy results of the step in flight: token bits and an all-finite flag.
-    greedy: Buffer,
+    greedy: MetalBuffer,
     /// Reused access record of a concurrent pass, kept between steps for its capacity.
     hazards: hazards::Hazards,
 }

@@ -6,9 +6,10 @@
 //! recurrent kernels advance each run through the state its entry of the address table names.
 use super::forward::{HeadRow, Readout};
 use super::hazards::Hazards;
-use super::{EncodedOp, MetalBackend, Sequence};
+use super::{EncodedOp, MetalBackend};
 use crate::device::{MetalDevice, PassTimestamps};
 use infer_core::{Error, Result};
+use infer_executor::greedy_readout;
 use infer_ir::{
     BackboneKind, ExecutionProgram, ExecutionTask, OutputReadout, PleNgram, StepPlan, TensorOp,
 };
@@ -350,7 +351,7 @@ impl MetalBackend {
             self.timer.encoded(index, encoded);
             dispatches += encoded;
             if let Some(probes) = &probes
-                && let Some(layer) = self.layer_outputs.get(&node.id)
+                && let Some(layer) = self.probes.layers().get(&node.id)
             {
                 pass.close();
                 for (row, position) in runs[0].chunk.clone().enumerate() {
@@ -482,14 +483,6 @@ impl<'a> NodePasses<'a> {
         self.timed = false;
         self.hazards.reset();
     }
-}
-
-/// Whether `task` takes its plain-greedy token from the device instead of reading logits back:
-/// only a logits-only readout, since the engine accepts a backend token with no hidden rows.
-pub(super) fn greedy_readout(task: &ExecutionTask, sequence: &Sequence) -> bool {
-    task.plain_greedy
-        && task.tokens.readout() == OutputReadout::Logits
-        && sequence.readout == OutputReadout::Logits
 }
 
 /// Opens a compute pass with the state buffers that kernels reach only by address made resident;
