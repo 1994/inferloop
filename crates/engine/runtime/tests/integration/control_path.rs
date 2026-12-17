@@ -411,7 +411,10 @@ impl BackendProvider for FaultyBackend {
     }
     fn poll(&mut self, t: &mut Self::Ticket) -> Result<Option<Vec<TaskOutput>>> {
         match self.fault {
-            Fault::Poll => Err(Error::new(ErrorCode::Backend, "injected poll failure")),
+            Fault::Poll => {
+                let _ = self.inner.poll(t);
+                Err(Error::new(ErrorCode::Backend, "injected poll failure"))
+            }
             Fault::NeverComplete | Fault::MaintenancePending | Fault::PendingLaunch => Ok(None),
             Fault::Recover | Fault::InvalidTiming | Fault::MaintenanceFenced | Fault::Timed => {
                 self.inner.poll(t)

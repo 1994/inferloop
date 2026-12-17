@@ -14,6 +14,10 @@ const FOREIGN_MODEL_ID: u64 = 9_999;
 const TEST_STATE_ID: u64 = 1;
 /// Distinct synthetic state id that is never reserved.
 const UNKNOWN_STATE_ID: u64 = 9_998;
+/// State reserved for the in-flight cancel/drain check.
+const DRAIN_STATE_ID: u64 = 2;
+/// State reserved for the checkpoint round-trip check.
+const CHECKPOINT_STATE_ID: u64 = 3;
 /// Token capacity reserved for conformance execution checks.
 const CONFORMANCE_CAPACITY: usize = 16;
 /// Maximum wall-clock wait for one conformance step poll loop.
@@ -35,6 +39,8 @@ pub fn suite<B: BackendProvider>(
     check_identity_and_graph(backend, model, program)?;
     check_prefix_bounds(backend)?;
     check_checkpoint_contract(backend)?;
+    check_cancel_and_drain(backend, program)?;
+    check_checkpoint_round_trip(backend, program)?;
     check_state_and_execution_cycle(backend, program)?;
     check_prefix_publish_and_non_speculative_cycle(backend, program)?;
     Ok(())
@@ -281,6 +287,147 @@ fn check_prefix_publish_and_non_speculative_cycle<B: BackendProvider>(
     }
     backend.finish_state(follower, FinishedState::Release)?;
     Ok(())
+}
+
+fn check_cancel_and_drain<B: BackendProvider>(
+    backend: &mut B,
+    program: &ExecutionProgram,
+) -> Result<()> {
+    let state = StateId::new(DRAIN_STATE_ID)?;
+    backend.reserve_state(state, StateReservation::new(CONFORMANCE_CAPACITY))?;
+    let mut ticket = submit_prefill(backend, program, StepId::new(5)?, state)?;
+    if !matches!(
+        backend.release_state(state),
+        Err(error) if error.code == ErrorCode::Conflict
+    ) {
+        return Err(Error::invariant(
+            "release_state must report Conflict while work is in flight",
+        ));
+    }
+    if !matches!(
+        backend.reset_state(state),
+        Err(error) if error.code == ErrorCode::Conflict
+    ) {
+        return Err(Error::invariant(
+            "reset_state must report Conflict while work is in flight",
+        ));
+    }
+    if backend.supports_control_checkpoint()
+        && !matches!(
+            backend.capture_execution_state(),
+            Err(error) if error.code == ErrorCode::Conflict
+        )
+    {
+        return Err(Error::invariant(
+            "capture_execution_state must report Conflict while work is in flight",
+        ));
+    }
+    let outputs = poll_until(backend, &mut ticket)?;
+    recycle_all(backend, state, outputs)?;
+    backend.release_state(state)?;
+    backend.validate_state_ownership(&[])
+}
+
+fn check_checkpoint_round_trip<B: BackendProvider>(
+    backend: &mut B,
+    program: &ExecutionProgram,
+) -> Result<()> {
+    if !backend.supports_control_checkpoint() {
+        return Ok(());
+    }
+    let state = StateId::new(CHECKPOINT_STATE_ID)?;
+    backend.reserve_state(state, StateReservation::new(CONFORMANCE_CAPACITY))?;
+    let prefill = run_step(
+        backend,
+        program,
+        StepId::new(6)?,
+        ExecutionRole::Prefill,
+        state,
+        vec![1_u32, 2].into(),
+        2,
+    )?;
+    recycle_all(backend, state, prefill)?;
+    let snapshot = backend
+        .capture_execution_state()?
+        .ok_or_else(|| Error::invariant("checkpoint backend must capture state"))?;
+    let first = run_step(
+        backend,
+        program,
+        StepId::new(7)?,
+        ExecutionRole::Decode,
+        state,
+        ExecutionInput::Decode {
+            token: 3,
+            position: 2,
+        },
+        1,
+    )?;
+    let expected = first[0].output.clone();
+    recycle_all(backend, state, first)?;
+    if backend
+        .restore_execution_state(Some(CORRUPT_CHECKPOINT))
+        .is_ok()
+    {
+        return Err(Error::invariant("corrupt checkpoint must not restore"));
+    }
+    backend.validate_state_ownership(&[(state, CONFORMANCE_CAPACITY, 3)])?;
+    backend.restore_execution_state(Some(&snapshot))?;
+    backend.validate_state_ownership(&[(state, CONFORMANCE_CAPACITY, 2)])?;
+    let second = run_step(
+        backend,
+        program,
+        StepId::new(8)?,
+        ExecutionRole::Decode,
+        state,
+        ExecutionInput::Decode {
+            token: 3,
+            position: 2,
+        },
+        1,
+    )?;
+    let output = second[0].output.clone();
+    recycle_all(backend, state, second)?;
+    backend.release_state(state)?;
+    if output != expected {
+        return Err(Error::invariant(
+            "restored checkpoint produced a different decode output",
+        ));
+    }
+    Ok(())
+}
+
+fn submit_prefill<B: BackendProvider>(
+    backend: &mut B,
+    program: &ExecutionProgram,
+    step_id: StepId,
+    state: StateId,
+) -> Result<B::Ticket> {
+    let step = StepPlan {
+        id: step_id,
+        decision: DecisionId::ONE,
+        program: program.id,
+        role: ExecutionRole::Prefill,
+        work: vec![PlannedWork {
+            request: RequestId::ONE,
+            state,
+            token_count: 1,
+            role: ExecutionRole::Prefill,
+        }],
+        cost: CostEstimate::default(),
+        graph: None,
+        quantum_overrun: false,
+    };
+    let tasks = vec![ExecutionTask {
+        generated_tokens: 0,
+        request: RequestId::ONE,
+        state,
+        tokens: vec![1_u32].into(),
+        sampling: None,
+        plain_greedy: false,
+        publish_prefix: None,
+        media: None,
+    }];
+    backend.submit(program, &step, tasks)
 }
 
 fn run_step<B: BackendProvider>(

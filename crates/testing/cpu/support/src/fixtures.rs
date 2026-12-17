@@ -15,7 +15,7 @@
 //! Nothing here executes a model. `ProtocolBackend` reports a planning sample rather than a
 //! device, hands out fixed outputs, and reports no timing, because a backend that runs nothing
 //! has no timing to report.
-use infer_core::{DeviceId, Error, KernelId, ModelId, Result, StateId, map::BoundedMap};
+use infer_core::{DeviceId, Error, ErrorCode, KernelId, ModelId, Result, StateId, map::BoundedMap};
 use infer_ir::{
     BackboneKind, CapabilityRequirements, DType, DeviceCapabilities, ExecutionProgram,
     ExecutionTask, FeedForward, Head, Mixer, Modality, ModelIr, ModelOutput, Operation,
@@ -24,6 +24,7 @@ use infer_ir::{
 };
 use infer_model_recipes::decoder::lower;
 use infer_spi::{BackendProvider, KernelProvider, KernelRegistration, SourceLocation};
+use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -157,6 +158,7 @@ pub struct ProtocolTicket {
     owner: Arc<()>,
     outputs: Option<Vec<TaskOutput>>,
     polled: bool,
+    states: Vec<StateId>,
 }
 
 pub struct ProtocolBackend {
@@ -188,6 +190,7 @@ pub struct ProtocolBackend {
     capacity: usize,
     script: Vec<usize>,
     owner: Arc<()>,
+    busy: BTreeSet<StateId>,
 }
 
 impl ProtocolBackend {
@@ -331,6 +334,7 @@ impl ProtocolBackend {
             capacity: requests,
             script: Vec::new(),
             owner: Arc::new(()),
+            busy: BTreeSet::new(),
         })
     }
 }
@@ -470,6 +474,12 @@ impl BackendProvider for ProtocolBackend {
         }
     }
     fn capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
+        if !self.busy.is_empty() {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "protocol work still in flight",
+            ));
+        }
         // The double's whole device state is the token history it has been given per state. That
         // history has to survive a checkpoint: the engine resumes from the cursor it committed, and
         // a restored double with an empty history rejects the next decode as a stale cursor.
@@ -483,6 +493,12 @@ impl BackendProvider for ProtocolBackend {
             .map_err(|error| Error::invalid(error.to_string()))
     }
     fn restore_execution_state(&mut self, state: Option<&[u8]>) -> Result<()> {
+        if !self.busy.is_empty() {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "protocol work still in flight",
+            ));
+        }
         let history: Vec<(StateId, Vec<u32>)> = state.map_or_else(
             || Ok(Vec::new()),
             |bytes| {
@@ -577,6 +593,12 @@ impl BackendProvider for ProtocolBackend {
         Ok(attached)
     }
     fn reset_state(&mut self, state: StateId) -> Result<()> {
+        if self.busy.contains(&state) {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "protocol work still in flight",
+            ));
+        }
         // A reset starts the sequence over, so the token cursor the engine sends next must start
         // from zero again; keeping the old history rejects the next prefill as a stale cursor.
         self.states
@@ -587,6 +609,12 @@ impl BackendProvider for ProtocolBackend {
         Ok(())
     }
     fn release_state(&mut self, state: StateId) -> Result<()> {
+        if self.busy.contains(&state) {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "protocol work still in flight",
+            ));
+        }
         self.states
             .remove(&state)
             .ok_or_else(|| Error::invariant("release state missing"))?;
@@ -672,10 +700,13 @@ impl BackendProvider for ProtocolBackend {
                 output,
             });
         }
+        let states: Vec<StateId> = tasks.iter().map(|task| task.state).collect();
+        self.busy.extend(states.iter().copied());
         Ok(ProtocolTicket {
             owner: self.owner.clone(),
             outputs: Some(batch),
             polled: false,
+            states,
         })
     }
     fn recycle_output(&mut self, _state: StateId, _output: ModelOutput) -> Result<()> {
@@ -695,6 +726,9 @@ impl BackendProvider for ProtocolBackend {
             return Err(Error::invariant("protocol ticket already completed"));
         }
         ticket.polled = true;
+        for state in &ticket.states {
+            self.busy.remove(state);
+        }
         Ok(ticket.outputs.take())
     }
 }
