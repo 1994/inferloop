@@ -2226,7 +2226,31 @@ pub const fn spec_profile(spec: &TensorSpec, weights: &ProgramWeights) -> Recurr
 /// # Errors
 /// Rejects a shape whose size overflows.
 pub fn spec_state_bytes(spec: &TensorSpec, weights: &ProgramWeights) -> Result<u64> {
-    (spec.elements()? as u64)
+    let elements = match spec.storage {
+        // Conv storage drops the oldest tap into the ring: `kernel - 1` history rows.
+        TensorStorage::State {
+            kind: StateKind::Conv,
+            ..
+        } => {
+            let channels = spec
+                .shape
+                .first()
+                .copied()
+                .filter(|_| spec.shape.len() == 2)
+                .ok_or_else(|| Error::invalid("convolution state shape"))?;
+            let history = spec
+                .shape
+                .get(1)
+                .copied()
+                .and_then(|n| n.checked_sub(1))
+                .ok_or_else(|| Error::invalid("convolution state history"))?;
+            channels
+                .checked_mul(history)
+                .ok_or_else(|| Error::invalid("state size overflow"))?
+        }
+        _ => spec.elements()?,
+    };
+    (elements as u64)
         .checked_mul(spec_profile(spec, weights).element_bytes() as u64)
         .ok_or_else(|| Error::invalid("state size overflow"))
 }

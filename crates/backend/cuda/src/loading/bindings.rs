@@ -485,7 +485,13 @@ fn draft(
         &block.position,
         &BTreeMap::new(),
     )?;
-    Ok(Draft { graph, weights })
+    let state_recipe =
+        super::budget::compile_state_recipe(&package.imported.model, &graph, &weights)?;
+    Ok(Draft {
+        graph,
+        weights,
+        state_recipe,
+    })
 }
 
 /// Load one draft projection. BF16 draft projections are re-encoded as FP8 channels with

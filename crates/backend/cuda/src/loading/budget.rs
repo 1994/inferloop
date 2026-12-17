@@ -20,7 +20,7 @@ use crate::resident::prompt_logits;
 use crate::resident::recurrent_prefill::required_bytes as recurrent_prefill_required_bytes;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::slot_batch::narrow_widths;
-use crate::resident::spec_state_bytes;
+use crate::resident::spec_profile;
 use crate::{
     device::DeviceProfile,
     resident::{ProgramGeometry, ProgramWeights},
@@ -32,14 +32,82 @@ use infer_cuda_kernels::contract::catalog::{
     ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
     ATTENTION_VERIFY_GROUPED, grouped_verify_geometry,
 };
-use infer_ir::TensorSpec;
 use infer_ir::kernel_catalog::{KernelCell, ScratchPlan, ScratchQuote, ScratchShape};
 use infer_ir::{DataflowGraph, OutputReadout, StateKind, TensorOp, TensorStorage};
+use infer_ir::{
+    ModelIr, StateExtent, StateMemory, StateRecipe, StateRecipeOptions, StateRegionKind, TensorSpec,
+};
 use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleRow};
 use std::array::from_fn;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
+
+/// Stored width of a non-KV state tensor in the CUDA program.
+const fn state_width(weights: &ProgramWeights, spec: &TensorSpec) -> usize {
+    spec_profile(spec, weights).element_bytes()
+}
+
+/// Stored width of an attention KV tensor in the CUDA program.
+fn kv_width(weights: &ProgramWeights, spec: &TensorSpec) -> usize {
+    if weights.kv_scales.contains_key(&spec.id) {
+        weights.kv_element.bytes()
+    } else {
+        size_of::<f32>()
+    }
+}
+
+/// Compile the target recipe: graph tensors, paged KV, and the sparse-index raw ring.
+///
+/// CUDA owns readout, token, page-table and host-mirror storage outside the recipe, so the
+/// auxiliary regions stay absent and the recipe describes only physical per-sequence state.
+pub(super) fn compile_state_recipe(
+    model: &ModelIr,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+) -> Result<StateRecipe> {
+    StateRecipe::compile_with(
+        model,
+        graph,
+        KV_BLOCK_TOKENS,
+        |spec| state_width(weights, spec),
+        |spec| kv_width(weights, spec),
+        StateRecipeOptions {
+            auxiliary: false,
+            element_bytes: 0,
+            probes: false,
+            lease_bytes: 0,
+            sparse_ring_rows: Some(QSA_RAW_RING_SLOTS),
+        },
+    )
+}
+
+/// Compile a state-tensor recipe for graphs quoted without a loaded model.
+pub(super) fn tensor_state_recipe(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+) -> Result<StateRecipe> {
+    StateRecipe::compile_tensors(
+        graph,
+        KV_BLOCK_TOKENS,
+        1,
+        |spec| state_width(weights, spec),
+        |spec| kv_width(weights, spec),
+        Some(QSA_RAW_RING_SLOTS),
+    )
+}
+
+/// A recipe for a backend path that has no per-sequence resident state.
+pub(super) fn empty_state_recipe(model: &ModelIr) -> Result<StateRecipe> {
+    StateRecipe::compile_tensors(
+        &DataflowGraph::default(),
+        KV_BLOCK_TOKENS,
+        model.max_sequence.max(1),
+        |_| size_of::<f32>(),
+        |_| size_of::<f32>(),
+        None,
+    )
+}
 
 /// Bytes per F32 element in u64 budget arithmetic.
 /// Envelope reserved per priced byte of multi-sequence prompt graphs. On the measured 27B pool
@@ -176,10 +244,10 @@ impl LoadedModel {
             per_page: 0,
         };
         price = price.combine(program_price(
+            &self.state_recipe,
             &self.graph,
             &self.weights,
-            hidden,
-            vocabulary,
+            (hidden, vocabulary),
             readout,
             ProgramGeometry::new(&self.weights, private_verification),
             profile,
@@ -187,10 +255,10 @@ impl LoadedModel {
         if let Some(draft) = &self.draft {
             // Draft priming retains a prefill arena and always captures private verification.
             price = price.combine(program_price(
+                &draft.state_recipe,
                 &draft.graph,
                 &draft.weights,
-                hidden,
-                vocabulary,
+                (hidden, vocabulary),
                 readout,
                 ProgramGeometry::new(&draft.weights, true),
                 profile,
@@ -221,7 +289,13 @@ impl LoadedModel {
         if self.is_encoder() {
             return Ok(0);
         }
-        kv_block_bytes(&self.graph, &self.weights)
+        self.state_recipe.kv_block_bytes()
+    }
+
+    /// The target's compiled physical state recipe.
+    #[must_use]
+    pub(crate) const fn state_recipe(&self) -> &StateRecipe {
+        &self.state_recipe
     }
 }
 
@@ -265,6 +339,7 @@ impl LoadedModel {
         let vocabulary = self.model.vocab_size;
         let verify = self.speculation_width().max(1);
         let target_pool = pool_storage(
+            &self.state_recipe,
             &self.graph,
             &self.weights,
             (width, capacity, kv_tokens),
@@ -278,6 +353,7 @@ impl LoadedModel {
             width as u64,
         )?;
         let target_worker_bytes = worker_storage_bytes(
+            &self.state_recipe,
             &self.graph,
             &self.weights,
             (capacity, hidden, vocabulary),
@@ -340,6 +416,7 @@ impl LoadedModel {
         let (pool_bytes, homes_bytes, worker_bytes) = if let Some(draft) = &self.draft {
             // The draft pages its KV from a ledger as large as the target's.
             let pool = pool_storage(
+                &draft.state_recipe,
                 &draft.graph,
                 &draft.weights,
                 (width, capacity, kv_tokens),
@@ -353,10 +430,10 @@ impl LoadedModel {
                 prompts: [0, 0],
             };
             let home = program_price(
+                &draft.state_recipe,
                 &draft.graph,
                 &draft.weights,
-                hidden,
-                vocabulary,
+                (hidden, vocabulary),
                 OutputReadout::Logits,
                 geometry,
                 profile,
@@ -364,9 +441,10 @@ impl LoadedModel {
             // Slot homes alias the pool's recurrent and KV state, but own their workspaces.
             let home_fixed = home
                 .fixed
-                .saturating_sub(recurrent_state_bytes(&draft.graph, &draft.weights)?);
+                .saturating_sub(recurrent_state_bytes(&draft.state_recipe, 0)?);
             let homes = mul(home_fixed, width as u64)?;
             let worker = worker_storage_bytes(
+                &draft.state_recipe,
                 &draft.graph,
                 &draft.weights,
                 (capacity, hidden, vocabulary),
@@ -627,32 +705,42 @@ pub(super) fn missing_prompt_scratch_bytes(
     Ok(bytes)
 }
 
-/// Bytes of one sequence's fixed non-paged states: convolution, gated-delta, and sparse-index
-/// raw-key rings.
-pub(super) fn recurrent_state_bytes(
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-) -> Result<u64> {
-    graph
-        .tensors
+/// Bytes of a sequence's fixed non-paged states: convolution, gated-delta, and sparse-index
+/// raw-key rings, with `verify` extra verification copies of every non-sparse state.
+pub(super) fn recurrent_state_bytes(recipe: &StateRecipe, verify: usize) -> Result<u64> {
+    let verify = u64::try_from(verify).map_err(|_| Error::invalid("state verify overflow"))?;
+    recipe
+        .regions
         .iter()
-        .try_fold(0, |bytes, spec| match spec.storage {
-            TensorStorage::State {
-                kind: StateKind::Conv | StateKind::LinearAttention,
-                ..
-            } => add(bytes, spec_state_bytes(spec, weights)?),
-            TensorStorage::State {
-                kind: StateKind::SparseIndex,
-                ..
-            } => {
-                let idx_dim = *spec
-                    .shape
-                    .get(1)
-                    .ok_or_else(|| Error::invalid("sparse-index state shape"))?
-                    as u64;
-                add(bytes, mul(mul(QSA_RAW_RING_SLOTS as u64, idx_dim)?, F32)?)
+        .filter_map(|region| match region.kind {
+            StateRegionKind::Tensor { kind, .. } if region.memory == StateMemory::DevicePrivate => {
+                Some((kind, region))
             }
-            _ => Ok(bytes),
+            _ => None,
+        })
+        .try_fold(0_u64, |bytes, (kind, region)| {
+            let StateExtent::Fixed(elements) = region.extent else {
+                return Err(Error::invalid("recurrent state region is not fixed"));
+            };
+            let elements = u64::try_from(elements)
+                .map_err(|_| Error::invalid("recurrent state size overflow"))?;
+            let width = u64::try_from(region.element_bytes)
+                .map_err(|_| Error::invalid("recurrent state size overflow"))?;
+            // Verification snapshots copy every recurrent state except the sparse raw ring.
+            let copies = if kind == StateKind::SparseIndex {
+                1
+            } else {
+                verify
+                    .checked_add(1)
+                    .ok_or_else(|| Error::invalid("recurrent state size overflow"))?
+            };
+            let state_bytes = elements
+                .checked_mul(width)
+                .and_then(|n| n.checked_mul(copies))
+                .ok_or_else(|| Error::invalid("recurrent state size overflow"))?;
+            bytes
+                .checked_add(state_bytes)
+                .ok_or_else(|| Error::invalid("recurrent state size overflow"))
         })
 }
 
@@ -693,6 +781,7 @@ impl PoolStorage {
 }
 
 pub(super) fn pool_storage(
+    recipe: &StateRecipe,
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     (width, capacity, kv_tokens): (usize, usize, usize),
@@ -701,7 +790,7 @@ pub(super) fn pool_storage(
     profile: &DeviceProfile,
 ) -> Result<PoolStorage> {
     let lanes = width * verify;
-    let recurrent = mul(recurrent_state_bytes(graph, weights)?, width as u64)?;
+    let recurrent = mul(recurrent_state_bytes(recipe, 0)?, width as u64)?;
     let mut kv = 0;
     let paged = !weights.kv_scales.is_empty();
     let sparse_tokens = if paged { kv_tokens } else { width * capacity };
@@ -865,6 +954,7 @@ fn token_readout_bytes(graph: &DataflowGraph, lanes: usize) -> Result<u64> {
 
 /// A prompt worker over its pool's `kv_tokens` shared paged positions.
 pub(super) fn worker_storage_bytes(
+    recipe: &StateRecipe,
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     (capacity, hidden, vocabulary): (usize, usize, usize),
@@ -873,10 +963,10 @@ pub(super) fn worker_storage_bytes(
 ) -> Result<u64> {
     let geometry = ProgramGeometry::worker(weights, prompt_width);
     let price = program_price(
+        recipe,
         graph,
         weights,
-        hidden,
-        vocabulary,
+        (hidden, vocabulary),
         OutputReadout::Logits,
         geometry,
         profile,
@@ -948,60 +1038,15 @@ const fn narrow_bytes(weights: &ProgramWeights) -> u64 {
 /// position (keys and values) plus `(KV_BLOCK_TOKENS / compress_ratio) * idx_dim` BF16 pooled
 /// index keys per sparse layer.
 pub fn kv_block_bytes(graph: &DataflowGraph, weights: &ProgramWeights) -> Result<u64> {
-    let block = u64::try_from(KV_BLOCK_TOKENS).map_err(|_| Error::invalid("KV block size"))?;
-    let mut bytes = 0;
-    for spec in &graph.tensors {
-        match spec.storage {
-            TensorStorage::State {
-                kind: StateKind::AttentionKv,
-                ..
-            } => {
-                let columns = *spec
-                    .shape
-                    .get(1)
-                    .ok_or_else(|| Error::invalid("KV shape"))?
-                    as u64;
-                let size = if weights.kv_scales.contains_key(&spec.id) {
-                    narrow_bytes(weights)
-                } else {
-                    F32
-                };
-                bytes = add(bytes, mul(mul(block, columns)?, 2 * size)?)?;
-            }
-            TensorStorage::State {
-                kind: StateKind::SparseIndex,
-                ..
-            } => {
-                let compress = *spec
-                    .shape
-                    .first()
-                    .ok_or_else(|| Error::invalid("sparse-index shape"))?;
-                let idx_dim = *spec
-                    .shape
-                    .get(1)
-                    .ok_or_else(|| Error::invalid("sparse-index shape"))?
-                    as u64;
-                if compress == 0 || !KV_BLOCK_TOKENS.is_multiple_of(compress) {
-                    return Err(Error::invalid("sparse-index compress ratio"));
-                }
-                let pooled_per_page = (KV_BLOCK_TOKENS / compress) as u64;
-                bytes = add(
-                    bytes,
-                    mul(mul(pooled_per_page, idx_dim)?, size_of::<bf16>() as u64)?,
-                )?;
-            }
-            _ => {}
-        }
-    }
-    Ok(bytes)
+    tensor_state_recipe(graph, weights)?.kv_block_bytes()
 }
 
 /// Per-program admission: activation arenas, KV pages, projection workspaces and readout staging.
 pub(super) fn program_price(
+    recipe: &StateRecipe,
     graph: &DataflowGraph,
     weights: &ProgramWeights,
-    hidden: usize,
-    vocabulary: usize,
+    (hidden, vocabulary): (usize, usize),
     readout: OutputReadout,
     geometry: ProgramGeometry,
     profile: &DeviceProfile,
@@ -1023,32 +1068,9 @@ pub(super) fn program_price(
         bytes,
         u64::try_from(other_arenas).map_err(|_| Error::invalid("activation budget"))?,
     )?;
-    for spec in &graph.tensors {
-        // KV and sparse-index key pools are priced by pages below; sparse raw-key rings are fixed
-        // per sequence (no verify rollback copies); recurrent state is whole per sequence and per
-        // verify lane.
-        let amount = match spec.storage {
-            TensorStorage::Activation
-            | TensorStorage::Weight { .. }
-            | TensorStorage::State {
-                kind: StateKind::AttentionKv,
-                ..
-            } => 0,
-            TensorStorage::State {
-                kind: StateKind::SparseIndex,
-                ..
-            } => {
-                let idx_dim = *spec
-                    .shape
-                    .get(1)
-                    .ok_or_else(|| Error::invalid("sparse-index shape"))?
-                    as u64;
-                mul(mul(QSA_RAW_RING_SLOTS as u64, idx_dim)?, F32)?
-            }
-            TensorStorage::State { .. } => mul(spec_state_bytes(spec, weights)?, 1 + verify)?,
-        };
-        bytes = add(bytes, amount)?;
-    }
+    // Recurrent, conv, delta and sparse raw-ring state come from the compiled recipe;
+    // verification copies each recurrent state except the sparse raw ring.
+    bytes = add(bytes, recurrent_state_bytes(recipe, geometry.verification)?)?;
     bytes = add(bytes, projection_workspace(graph, weights, geometry)?)?;
     bytes = add(bytes, external_bytes(weights, hidden, geometry, profile)?)?;
     bytes = add(bytes, media_feature_bytes(graph, hidden, geometry)?)?;
@@ -1065,7 +1087,7 @@ pub(super) fn program_price(
     Ok(SequencePrice {
         fixed: bytes,
         per_token,
-        per_page: kv_block_bytes(graph, weights)?,
+        per_page: recipe.kv_block_bytes()?,
     })
 }
 /// Split-KV scratch is shared by sequential attention nodes with the same geometry.

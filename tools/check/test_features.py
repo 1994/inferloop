@@ -57,9 +57,12 @@ class FeaturesTest(unittest.TestCase):
         self.assertIn("StateRecipe is declared unsupported", self.rejected(root))
 
     def test_the_unsupported_count_is_exact(self):
+        actual = features.UNSUPPORTED_COUNT["cuda"]
+        expected = dict(features.UNSUPPORTED_COUNT)
+        expected["cuda"] = actual + 1
         with self.assertRaises(SystemExit) as raised:
-            features.check_features(unsupported_count={"cuda": 3, "metal": 4})
-        self.assertIn("set UNSUPPORTED_COUNT to 3", str(raised.exception))
+            features.check_features(unsupported_count=expected)
+        self.assertIn(f"set UNSUPPORTED_COUNT to {actual}", str(raised.exception))
 
 
 if __name__ == "__main__":

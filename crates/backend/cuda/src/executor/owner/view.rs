@@ -4,7 +4,7 @@ use crate::loading::LoadedVision;
 use infer_core::{Error, ProgramId, Result, StateId};
 use infer_ir::{
     DeviceCapabilities, ExecutionProfileInspection, ExecutionProgram, HardwareKernelMatrix,
-    KvCacheInspection, ModelIr, PageGrowth, PrefillGeometry, TaskOutput,
+    KvCacheInspection, ModelIr, PageGrowth, PrefillGeometry, StateRecipe, TaskOutput,
 };
 use infer_spi::ImagePreprocessing;
 use std::collections::BTreeMap;
@@ -21,6 +21,7 @@ pub(super) struct StateView {
 pub(super) struct View {
     pub model: ModelIr,
     pub program: ExecutionProgram,
+    pub state_recipe: StateRecipe,
     pub identity: String,
     pub capabilities: DeviceCapabilities,
     pub device: infer_ir::DeviceIdentity,
@@ -45,6 +46,7 @@ impl View {
         let mut view = Self {
             model: executor.model().clone(),
             program: executor.compile(ProgramId::ONE)?,
+            state_recipe: executor.loaded.state_recipe().clone(),
             identity: executor.identity.clone(),
             capabilities: executor.capabilities.clone(),
             device: executor.device_identity()?,

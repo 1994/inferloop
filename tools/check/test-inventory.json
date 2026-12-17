@@ -99,7 +99,7 @@
     "foundation/ir": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 18,
+      "src_near": 20,
       "tests": 63
     },
     "foundation/sampling": {
@@ -294,11 +294,11 @@
     }
   ],
   "totals": {
-    "all": 2065,
+    "all": 2067,
     "benches": 0,
-    "src": 1510,
+    "src": 1512,
     "src_inline": 0,
-    "src_near": 1510,
+    "src_near": 1512,
     "tests": 555
   }
 }

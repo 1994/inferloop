@@ -92,8 +92,8 @@ mod buffer;
 pub use buffer::SharedOutput;
 
 pub use state_recipe::{
-    StateExtent, StateLayout, StateMemory, StateRecipe, StateRegion, StateRegionKind,
-    StateRegionLayout, StateReset,
+    StateExtent, StateLayout, StateMemory, StateRecipe, StateRecipeOptions, StateRegion,
+    StateRegionKind, StateRegionLayout, StateReset,
 };
 
 #[cfg(test)]

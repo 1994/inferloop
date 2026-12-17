@@ -749,6 +749,30 @@ impl SlotPool {
         output: (usize, usize),
         kv_tokens: Option<usize>,
     ) -> Result<Self> {
+        Self::new_with_block_bytes(
+            device, graph, weights, width, capacity, hidden, output, kv_tokens, None,
+        )
+    }
+
+    /// Construct from the loaded model's compiled recipe so the page ledger reads its block
+    /// price rather than re-deriving it from the graph.
+    /// # Errors
+    /// As [`Self::new`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Pool construction binds model, geometry, readout, paging and the recipe block price explicitly"
+    )]
+    pub(crate) fn new_with_block_bytes(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        width: usize,
+        capacity: usize,
+        hidden: usize,
+        output: (usize, usize),
+        kv_tokens: Option<usize>,
+        block_bytes: Option<u64>,
+    ) -> Result<Self> {
         let (vocabulary, verify) = output;
         let capacity = capacity::padded(capacity)?;
         if !valid_pool_geometry(width, verify, capacity, hidden, vocabulary) {
@@ -759,7 +783,7 @@ impl SlotPool {
         let budget = device
             .allocatable_memory_bytes()?
             .saturating_sub(device.profile()?.device_headroom_bytes());
-        let paging = Self::paging(device, graph, weights, width, kv_tokens)?;
+        let paging = Self::paging(device, graph, weights, width, kv_tokens, block_bytes)?;
         let (mut states, mut fp8, tables) = Self::allocate_slots(
             device,
             graph,
@@ -1684,6 +1708,7 @@ impl SlotPool {
         weights: &ProgramWeights,
         width: usize,
         kv_tokens: Option<usize>,
+        block_bytes: Option<u64>,
     ) -> Result<Option<Paging>> {
         let Some(tokens) = kv_tokens.filter(|_| !weights.kv_scales.is_empty()) else {
             return Ok(None);
@@ -1698,7 +1723,10 @@ impl SlotPool {
             (&weights.kv_scales, weights.kv_element),
         )?;
         let shared_sparse = program::allocate_sparse_pools(device, graph, blocks)?;
-        let bytes_per_block = kv_block_bytes(graph, weights)?;
+        let bytes_per_block = match block_bytes {
+            Some(bytes) => bytes,
+            None => kv_block_bytes(graph, weights)?,
+        };
         // The ledger prices pages in the unit the pool quote uses.
         let pages = KvPages::new(KvCacheConfig {
             namespace: LEDGER_NAMESPACE.to_vec(),

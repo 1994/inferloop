@@ -121,6 +121,9 @@ impl BackendProvider for CudaBackend {
             },
         )
     }
+    fn state_recipe(&self) -> Option<&infer_ir::StateRecipe> {
+        Some(&self.view.state_recipe)
+    }
     fn state_budget_bytes(&self) -> Result<Option<u64>> {
         Ok(Some(self.idle()?.state_budget_bytes()))
     }

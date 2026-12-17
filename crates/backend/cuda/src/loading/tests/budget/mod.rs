@@ -89,7 +89,7 @@ fn bf16_recurrent_profile_halves_only_the_delta_state_charges() -> Result<()> {
         outputs: vec![],
         states: vec![delta, conv],
     });
-    let (delta_elements, conv_elements) = (4 * 128 * 128, 96 * 4);
+    let (delta_elements, conv_elements) = (4 * 128 * 128, 96 * 3);
     let (width, verify) = (3, 4);
     let mut weights = fixture_weights();
     for (profile, delta_bytes) in [
@@ -98,7 +98,8 @@ fn bf16_recurrent_profile_halves_only_the_delta_state_charges() -> Result<()> {
     ] {
         weights.recurrent_profile = profile;
         let sequence = delta_elements * delta_bytes + conv_elements * F32;
-        assert_eq!(recurrent_state_bytes(&graph, &weights)?, sequence);
+        let recipe = tensor_state_recipe(&graph, &weights)?;
+        assert_eq!(recurrent_state_bytes(&recipe, 0)?, sequence);
         assert_eq!(
             SlotPool::rollback_bytes(&graph, &weights, width, verify)?,
             sequence * (verify - 1) as u64 * width as u64
@@ -245,10 +246,10 @@ fn pooled_admission_excludes_uncaptured_wide_prompt_and_private_readback() -> Re
     let graph = fixture_graph(48)?;
     let quote = |private| {
         program_price(
+            &tensor_state_recipe(&graph, &weights)?,
             &graph,
             &weights,
-            48,
-            48,
+            (48, 48),
             OutputReadout::Logits,
             ProgramGeometry::new(&weights, private),
             &fixture_profile(),
@@ -290,10 +291,10 @@ fn pooled_admission_keeps_verification_required_by_prompt_fallback() -> Result<(
     let graph = fixture_graph(48)?;
     let quote = |private| {
         program_price(
+            &tensor_state_recipe(&graph, &weights)?,
             &graph,
             &weights,
-            48,
-            48,
+            (48, 48),
             OutputReadout::Logits,
             ProgramGeometry::new(&weights, private),
             &fixture_profile(),
@@ -350,10 +351,10 @@ fn affine_admission_counts_fp8_and_f32_kv_and_full_history() -> Result<()> {
     weights.kv_scales.insert(TensorId::new(4)?, [1.0, 1.0]);
     for private in [true, false] {
         let base = program_price(
+            &tensor_state_recipe(&graph, &weights)?,
             &graph,
             &weights,
-            48,
-            48,
+            (48, 48),
             OutputReadout::Logits,
             ProgramGeometry::new(&weights, private),
             &fixture_profile(),
@@ -365,10 +366,10 @@ fn affine_admission_counts_fp8_and_f32_kv_and_full_history() -> Result<()> {
             OutputReadout::Full,
         ] {
             let price = program_price(
+                &tensor_state_recipe(&with_kv, &weights)?,
                 &with_kv,
                 &weights,
-                48,
-                48,
+                (48, 48),
                 readout,
                 ProgramGeometry::new(&weights, private),
                 &fixture_profile(),
@@ -619,10 +620,10 @@ fn target_bf16_profile_admission_quotes_the_same_eligibility_decision() -> Resul
             weights.kv_scales.insert(state, [1.0, 1.0]);
         }
         program_price(
+            &tensor_state_recipe(&graph, &weights)?,
             &graph,
             &weights,
-            48,
-            48,
+            (48, 48),
             OutputReadout::Logits,
             ProgramGeometry::new(&weights, false),
             &fixture_profile(),
@@ -666,7 +667,14 @@ fn worker_quote_uses_actual_prompt_rows_and_keeps_unscaled_kv() -> Result<()> {
         257 * 48 * F32
     );
     let quote = |graph: &DataflowGraph, weights: &ProgramWeights| {
-        worker_storage_bytes(graph, weights, (8192, 48, 48), (256, 8192), &profile)
+        worker_storage_bytes(
+            &tensor_state_recipe(graph, weights)?,
+            graph,
+            weights,
+            (8192, 48, 48),
+            (256, 8192),
+            &profile,
+        )
     };
     let plain = quote(&graph, &weights)?;
     let mut with_kv = graph;
@@ -839,7 +847,15 @@ fn real_request_kv_rounding_and_bounds_are_checked() -> Result<()> {
 fn pooled_quote_covers_all_narrow_verification_arenas() -> Result<()> {
     let graph = fixture_graph(48)?;
     let weights = fixture_weights();
-    let storage = pool_storage(&graph, &weights, (8, 256, 2048), 8, 48, &fixture_profile())?;
+    let storage = pool_storage(
+        &tensor_state_recipe(&graph, &weights)?,
+        &graph,
+        &weights,
+        (8, 256, 2048),
+        8,
+        48,
+        &fixture_profile(),
+    )?;
     let arenas = [1, 2, 4, 8]
         .into_iter()
         .map(|slots| ActivationArena::required_bytes(&graph, slots * 8))
@@ -862,8 +878,9 @@ fn base_pool_fits_rejects_arenas_exceeding_device_arena_budget() -> Result<()> {
     let graph = fixture_graph(48)?;
     let weights = fixture_weights();
     let profile = fixture_profile();
-    let wide = pool_storage(&graph, &weights, (64, 256, 2048), 8, 48, &profile)?;
-    let narrow = pool_storage(&graph, &weights, (8, 256, 2048), 8, 48, &profile)?;
+    let recipe = tensor_state_recipe(&graph, &weights)?;
+    let wide = pool_storage(&recipe, &graph, &weights, (64, 256, 2048), 8, 48, &profile)?;
+    let narrow = pool_storage(&recipe, &graph, &weights, (8, 256, 2048), 8, 48, &profile)?;
     let quote_of = |width, target_pool: PoolStorage| PooledServingQuote {
         width,
         capacity: 256,
@@ -911,10 +928,10 @@ fn verification_partials_follow_the_grouped_verify_geometry() -> Result<()> {
         weights.prefill_width = 128;
         weights.attention_profile = crate::AttentionProfile::Canonical;
         Ok(program_price(
+            &tensor_state_recipe(graph, &weights)?,
             graph,
             &weights,
-            48,
-            48,
+            (48, 48),
             OutputReadout::Logits,
             ProgramGeometry::new(&weights, false),
             &fixture_profile(),
