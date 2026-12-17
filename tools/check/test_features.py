@@ -58,8 +58,8 @@ class FeaturesTest(unittest.TestCase):
 
     def test_the_unsupported_count_is_exact(self):
         with self.assertRaises(SystemExit) as raised:
-            features.check_features(unsupported_count={"cuda": 3, "metal": 3})
-        self.assertIn("set UNSUPPORTED_COUNT to 2", str(raised.exception))
+            features.check_features(unsupported_count={"cuda": 3, "metal": 4})
+        self.assertIn("set UNSUPPORTED_COUNT to 3", str(raised.exception))
 
 
 if __name__ == "__main__":

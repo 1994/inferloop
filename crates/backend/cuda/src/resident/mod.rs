@@ -90,7 +90,7 @@ pub(crate) use attention_decode::tests::taps as attention_prefill_taps;
 
 #[cfg(test)]
 pub(crate) use sample_readout::{
-    draft_rounds, fallback_lanes, sampled_rounds, with_device_sampling,
+    decode_rounds, fallback_lanes, sampled_rounds, with_device_sampling,
 };
 
 #[cfg(test)]

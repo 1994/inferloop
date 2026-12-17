@@ -18,6 +18,9 @@ pub const fn feature(feature: BackendFeature) -> FeatureSupport {
         BackendFeature::Multimodal => FeatureSupport::Unsupported {
             reason: "no media encoder runs on Metal",
         },
+        BackendFeature::DeviceSampling => FeatureSupport::Unsupported {
+            reason: "sampled tokens are drawn on the host from Metal logits",
+        },
         BackendFeature::Speculation => FeatureSupport::Unsupported {
             reason: "draft execution (MTP, DFlash2) runs on CUDA only",
         },

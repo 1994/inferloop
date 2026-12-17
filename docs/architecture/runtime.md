@@ -19,7 +19,7 @@ preparation → resource quote/reserve → ready queues → plan/validate
 
 ## Backend token 输出合同
 
-对合法 plain-greedy 的 Generate 请求，runtime 通过 `ExecutionTask.plain_greedy` 允许 backend 返回精确选中的 `ModelOutput.next_token` 并省略 logits。该 token 位于已接受 `tokens` 前缀之后，保持独立表达；不能通过伪造 logits 或扩大 accepted prefix 代替 sampling 结果。
+对合法 plain-greedy 的 Generate 请求，runtime 通过 `ExecutionTask.plain_greedy` 允许 backend 返回精确选中的 `ModelOutput.next_token` 并省略 logits。该 token 位于已接受 `tokens` 前缀之后，保持独立表达；不能通过伪造 logits 或扩大 accepted prefix 代替 sampling 结果。正温度采样的 decode token 只在 backend 自行判定采样结果时才被接受：推测解码的 backend 判定验证后的 token，声明 `BackendFeature::DeviceSampling` 的 backend 以输出阶段的采样规则和随机数抽取。此时 runtime 在无约束的 decode 任务上下发完整 `ExecutionTask.sampling`；backend 无法判定的任务（如带 penalty）照常返回 logits。
 
 backend 必须检查全部有效 logits 有限，并保留 F32 total-order 与最低索引并列规则。output worker 再验证 workload、sampling 条件、词表范围、空 logits 与输出容量，按 accepted prefix、next token 的顺序交付。存在 penalty 等不适用条件时继续使用 CPU sampling；旧序列化结果缺少 next token 时按原路径处理。
 
@@ -27,7 +27,7 @@ CUDA 的必要 hidden readout 与 I32 token readout 共享 stream 和 completion
 
 无 penalty 的随机采样与 one-hot 验证可以在设备上判定，参数与结果的布局由 `infer-kernel-api` 的 `SampleRow` 与 `SampleStatus` 定义。每行的过滤顺序、tie-break 与 F32 概率舍入都和 `infer-sampling` 相同；随机数由主机按同一索引推导后上传，设备不另实现生成器。权重为 F32 `expf((logit - max) / temperature)`，每个线程对自己负责的元素做补偿 F32 求和，再以固定顺序用 F64 合并，所以同一行在任何批大小与槽位上判定相同。与主机的差别来自 F32 权重与求和顺序的舍入，只影响落在判定边界附近的抽取；验收要求离边界足够远的行与 `infer-sampling` 逐个相同。设备只保留按采样顺序排好的有界前缀；判定需要越过前缀时返回 `Fallback`，调用方须在 logits 被覆盖前读回该行，交给 `infer-sampling` 判定。
 
-CUDA 的池化验证在有任务以无 penalty 的正温度采样时用这一判定：候选 lane 用 `verification_uniforms` 在其序列位置验证，链的最后一条 lane 用输出阶段在 `ExecutionTask.generated_tokens` 处的随机数抽取下一个 token，plain-greedy 任务的每条 lane 取最大 logit，其余任务的 lane 跳过。验证图与采样一起重放后只读回 hidden 和每条 lane 的 token 与状态；回退或跳过的 lane 在下一次重放前再读回 logits，由主机判定。全部任务都是 plain greedy 时仍走设备贪心读出，后端不提供采样 kernel 时读回全部 logits。多序列池化的 MTP 草稿提议同样在草稿解码图上采样：每条 lane 用主机草稿采样器在同一序列位置的随机数抽取，plain-greedy 任务取最大 logit，无法在设备上判定的任务跳过；只有回退或跳过的 lane 读回 logits 由主机抽取。
+CUDA 的池化验证在有任务以无 penalty 的正温度采样时用这一判定：候选 lane 用 `verification_uniforms` 在其序列位置验证，链的最后一条 lane 用输出阶段在 `ExecutionTask.generated_tokens` 处的随机数抽取下一个 token，plain-greedy 任务的每条 lane 取最大 logit，其余任务的 lane 跳过。验证图与采样一起重放后只读回 hidden 和每条 lane 的 token 与状态；回退或跳过的 lane 在下一次重放前再读回 logits，由主机判定。全部任务都是 plain greedy 时仍走设备贪心读出，后端不提供采样 kernel 时读回全部 logits。非推测的池化 decode 也用这一判定，每个任务的 lane 以输出阶段在 `ExecutionTask.generated_tokens` 处的随机数抽取下一个 token。多序列池化的 MTP 草稿提议同样在草稿解码图上采样：每条 lane 用主机草稿采样器在同一序列位置的随机数抽取，plain-greedy 任务取最大 logit，无法在设备上判定的任务跳过；只有回退或跳过的 lane 读回 logits 由主机抽取。
 
 ## 故障与排空
 

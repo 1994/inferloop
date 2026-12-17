@@ -1,4 +1,4 @@
-//! Device sampling decisions for verify and draft lanes: draws and one-hot verification read
+//! Device sampling decisions for verify, draft and decode lanes: draws and one-hot verification read
 //! only a token and a status per lane instead of the lane's logits.
 use super::batch::BatchOutput;
 use super::buffers::buffer;
@@ -16,7 +16,7 @@ use std::cell::Cell;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// One `sample_rows` launch over a verify or draft graph's logits, with its parameters and results.
+/// One `sample_rows` launch over a slot graph's logits, with its parameters and results.
 pub(super) struct SampleReadout {
     // The graph is destroyed before every buffer it references.
     graph: Graph,
@@ -214,11 +214,11 @@ pub fn with_device_sampling<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Verify and draft rounds decided by device sampling in this process.
+/// Rounds of any slot graph decided by device sampling in this process.
 #[cfg(test)]
 static SAMPLED_ROUNDS: AtomicUsize = AtomicUsize::new(0);
 
-/// How many verify and draft rounds device sampling has decided in this process.
+/// How many rounds of any slot graph device sampling has decided in this process.
 #[cfg(test)]
 pub fn sampled_rounds() -> usize {
     SAMPLED_ROUNDS.load(Ordering::Acquire)
@@ -228,20 +228,20 @@ pub fn sampled_rounds() -> usize {
 #[cfg(test)]
 static FALLBACK_LANES: AtomicUsize = AtomicUsize::new(0);
 
-/// Draft decode rounds device sampling has drawn in this process.
+/// Decode rounds, target or draft, device sampling has drawn in this process.
 #[cfg(test)]
-static DRAFT_ROUNDS: AtomicUsize = AtomicUsize::new(0);
+static DECODE_ROUNDS: AtomicUsize = AtomicUsize::new(0);
 
-/// Count a draft decode round drawn on the device.
+/// Count a decode round drawn on the device.
 #[cfg(test)]
-pub fn count_draft_round() {
-    DRAFT_ROUNDS.fetch_add(1, Ordering::AcqRel);
+pub fn count_decode_round() {
+    DECODE_ROUNDS.fetch_add(1, Ordering::AcqRel);
 }
 
-/// How many draft decode rounds device sampling has drawn in this process.
+/// How many decode rounds, target or draft, device sampling has drawn in this process.
 #[cfg(test)]
-pub fn draft_rounds() -> usize {
-    DRAFT_ROUNDS.load(Ordering::Acquire)
+pub fn decode_rounds() -> usize {
+    DECODE_ROUNDS.load(Ordering::Acquire)
 }
 
 /// How many lanes the kernel has left to the host in this process.

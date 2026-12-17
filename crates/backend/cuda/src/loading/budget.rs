@@ -778,9 +778,7 @@ pub(super) fn pool_storage(
     let controls = width * capacity.div_ceil(KV_BLOCK_TOKENS) + (1 + lanes) * POOLED_CONTROL_WORDS;
     bytes = add(bytes, mul(controls as u64, F32)?)?;
     bytes = add(bytes, token_readout_bytes(graph, lanes)?)?;
-    if samples_on_device(weights, verify) {
-        bytes = add(bytes, sample_readout_bytes(lanes)?)?;
-    }
+    bytes = add(bytes, sample_readout_bytes(lanes)?)?;
     // Narrow graphs alias pool state but retain independent arenas, commit staging,
     // parameters, quantization buffers and control tensors at every captured width.
     let mut narrow = 0;
@@ -830,19 +828,11 @@ fn narrow_graph_bytes(
     )?;
     bytes = add(bytes, required_bytes(weights, lanes, profile))?;
     bytes = add(bytes, token_readout_bytes(graph, lanes)?)?;
-    if samples_on_device(weights, verify) {
-        bytes = add(bytes, sample_readout_bytes(lanes)?)?;
-    }
+    bytes = add(bytes, sample_readout_bytes(lanes)?)?;
     add(
         bytes,
         mul((1 + lanes) as u64, POOLED_CONTROL_WORDS as u64 * F32)?,
     )
-}
-
-/// Whether a pool's graphs capture device sampling: verify graphs decide their lanes, and
-/// external-hidden draft graphs draw their proposals.
-const fn samples_on_device(weights: &ProgramWeights, verify: usize) -> bool {
-    verify > 1 || weights.fusion.is_some()
 }
 
 /// Device sampling's parameter block and `(token, status)` results per sampled lane, each with

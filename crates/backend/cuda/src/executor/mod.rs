@@ -18,6 +18,7 @@ pub mod prefix;
 mod prefix_state;
 pub(crate) mod profiling;
 mod provider;
+mod sample_rows;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::registry::CudaKernels;
 pub use pool::PoolInspection;
