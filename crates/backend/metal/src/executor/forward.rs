@@ -945,6 +945,9 @@ fn summarize_dispatches(
                 count,
                 fallback,
                 reason: reason.map(ToOwned::to_owned),
+                cell: None,
+                framework: None,
+                source: None,
             },
         )
         .collect()

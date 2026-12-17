@@ -1,5 +1,6 @@
 //! Startup white-box kernel readiness summary emitted right after backend validation.
 
+use infer_ir::kernel_catalog::CellSource;
 use infer_ir::{BackendKind, CompileReport, ExecutionProfileInspection};
 
 /// Divisor converting `CompileReport::glue_share_pct_tenths` to percentage points.
@@ -229,6 +230,17 @@ fn emit_degraded_details(
 
 fn emit_dispatch_warnings(profile: &ExecutionProfileInspection) {
     for entry in &profile.kernel_dispatches {
+        if entry.source == Some(CellSource::Ineligible) {
+            tracing::warn!(
+                target: "infer::readiness",
+                graph = %entry.graph,
+                op = %entry.op,
+                variant = %entry.variant,
+                cell = entry.cell.as_deref().unwrap_or("unknown"),
+                count = entry.count,
+                "dispatch runs a kernel cell its catalog rules out for this step"
+            );
+        }
         if !entry.fallback {
             continue;
         }

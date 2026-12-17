@@ -1,7 +1,9 @@
 //! Compile provider-owned dataflow at load time; topology belongs to the model.
 use crate::passes::precision::validate_precision;
 use crate::pipeline::{CompileContext, PassPipeline};
+use crate::selection::Binder;
 use infer_core::{Error, ErrorCode, ProgramId, Result};
+use infer_ir::kernel_catalog::CellTarget;
 use infer_ir::{
     CapabilityRequirements, CompileReport, CompiledGraphPlan, CompiledOp, DataflowGraph,
     DeviceCapabilities, ExecutionIr, ExecutionProgram, Head, ModelIr, OperationIr, PrecisionPlan,
@@ -117,12 +119,22 @@ pub fn compile(
     }
     let mut operations = Vec::with_capacity(ir.operations.len());
     let mut workspace_bytes = 0;
-    for op in ir.operations {
+    let binder = Binder::new(
+        registry.catalog(caps.backend_kind()),
+        CellTarget::from_capabilities(caps),
+        &ir.dataflow,
+    )?;
+    for (op, node) in ir.operations.into_iter().zip(&ir.dataflow.nodes) {
         let kernel = registry.select(&op, &ir.precision, caps, workspace_limit)?;
         workspace_bytes = workspace_bytes.max(kernel.workspace_bytes);
+        let selection = match &binder {
+            Some(binder) => binder.bind(node)?,
+            None => None,
+        };
         operations.push(CompiledOp {
             op,
             kernel: kernel.id,
+            selection,
         });
     }
     let scratch = u64::try_from(ir.dataflow.scratch_elements)

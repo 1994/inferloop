@@ -1,17 +1,18 @@
 use infer_core::Result;
 use infer_ir::kernel_catalog::{
-    ArtifactSet, AttentionGeometry, CellFamily, CellGeometry, CellId, CellRequirements,
-    CellScenario, CellTarget, CudaCellRequirements, CudaTarget, CudaTargets, DimSet, KernelCatalog,
-    KernelCell, KernelFramework, NumericProfile, Phase, Phases, Rejection, TargetDevice,
+    ArtifactSet, AttentionConstraints, AttentionGeometry, CellFamily, CellGeometry, CellId,
+    CellRequirements, CellScenario, CellSource, CellTarget, CudaCellRequirements, CudaTarget,
+    CudaTargets, DimSet, KernelCatalog, KernelCell, KernelFramework, NumericProfile, Phase, Phases,
+    Rejection, SelectionGroup, TargetDevice,
 };
 use infer_ir::{
-    ComputeCapability, KernelCompatibilityEntry, KernelTierStatus, KvCacheEncoding, VendorLib,
-    VendorLibAvailability,
+    CapabilityRequirements, CompiledOp, ComputeCapability, KernelCompatibilityEntry,
+    KernelTierStatus, KvCacheEncoding, VendorLib, VendorLibAvailability,
 };
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
-const ATTENTION: CellFamily = CellFamily::new("attention");
+const ATTENTION: CellFamily = CellFamily::ATTENTION;
 const AMPERE: ComputeCapability = ComputeCapability::new(8, 0);
 const HOPPER: ComputeCapability = ComputeCapability::new(9, 0);
 const BLACKWELL: ComputeCapability = ComputeCapability::new(12, 0);
@@ -95,7 +96,7 @@ const fn prefill(head_dim: usize, kv: KvCacheEncoding) -> CellScenario {
             query_heads: 8,
             kv_heads: 2,
             head_dim,
-            lanes: 128,
+            lanes: Some(128),
             page_tokens: Some(32),
             window: None,
         }),
@@ -380,7 +381,7 @@ fn query_groups_must_split_evenly_within_the_bound() {
         query_heads,
         kv_heads,
         head_dim: 128,
-        lanes: 1,
+        lanes: Some(1),
         page_tokens: None,
         window: None,
     };
@@ -390,4 +391,120 @@ fn query_groups_must_split_evenly_within_the_bound() {
         assert!(!grouped.accepts(&uneven));
         assert!(!CellGeometry::ANY.accepts(&uneven));
     }
+}
+
+#[test]
+fn a_selection_group_round_trips_and_older_programs_have_none() -> Result<()> {
+    let group = SelectionGroup::new(
+        CellFamily::ATTENTION,
+        Phases::of(&[Phase::Prefill, Phase::Decode]),
+        Some(AttentionConstraints {
+            query_heads: 8,
+            kv_heads: 2,
+            head_dim: 128,
+            window: NonZeroUsize::new(4096),
+        }),
+    );
+    let encoded =
+        serde_json::to_value(&group).map_err(|e| infer_core::Error::invalid(e.to_string()))?;
+    assert_eq!(encoded["family"], "attention");
+    assert_eq!(encoded["phases"], serde_json::json!(["prefill", "decode"]));
+    let decoded: SelectionGroup =
+        serde_json::from_value(encoded).map_err(|e| infer_core::Error::invalid(e.to_string()))?;
+    assert_eq!(decoded, group);
+    let unknown = serde_json::json!({ "family": "matrix_magic", "phases": ["prefill"] });
+    assert!(serde_json::from_value::<SelectionGroup>(unknown).is_err());
+    let older = serde_json::json!({
+        "op": {
+            "id": 1,
+            "operation": "Silu",
+            "shape": [4],
+            "layer": null,
+            "requirements": serde_json::to_value(CapabilityRequirements::default())
+                .map_err(|e| infer_core::Error::invalid(e.to_string()))?,
+        },
+        "kernel": 1,
+    });
+    let op: CompiledOp =
+        serde_json::from_value(older).map_err(|e| infer_core::Error::invalid(e.to_string()))?;
+    assert_eq!(op.selection, None);
+    Ok(())
+}
+
+#[test]
+fn proof_needs_a_runnable_cell_for_every_phase() -> Result<()> {
+    let catalog = KernelCatalog::new([&PORTABLE_PREFILL_ONLY])?;
+    let prefill = SelectionGroup::new(CellFamily::ATTENTION, Phases::of(&[Phase::Prefill]), None);
+    catalog.prove(&prefill, &CellTarget::cuda_architecture(AMPERE))?;
+    let decode = SelectionGroup::new(
+        CellFamily::ATTENTION,
+        Phases::of(&[Phase::Prefill, Phase::Decode]),
+        None,
+    );
+    let error = catalog
+        .prove(&decode, &CellTarget::cuda_architecture(AMPERE))
+        .err()
+        .ok_or_else(|| infer_core::Error::invariant("decode was proven without a cell"))?;
+    assert!(
+        error.message.contains("no attention cell for decode"),
+        "{error}"
+    );
+    let empty = SelectionGroup::new(CellFamily::ATTENTION, Phases::of(&[]), None);
+    assert!(
+        catalog
+            .prove(&empty, &CellTarget::cuda_architecture(AMPERE))
+            .is_err()
+    );
+    let no_phase = serde_json::json!({ "family": "attention", "phases": [] });
+    assert!(serde_json::from_value::<SelectionGroup>(no_phase).is_err());
+    assert!(catalog.has_family(CellFamily::ATTENTION));
+    assert!(!catalog.has_family(CellFamily::PROJECTION));
+    Ok(())
+}
+
+static PORTABLE_PREFILL_ONLY: KernelCell = KernelCell::new(
+    CellId::new("test.prefill_only"),
+    CellFamily::ATTENTION,
+    KernelFramework::Aot,
+    "prefill only",
+    PORTABLE_REQUIREMENTS,
+)
+.serves(Phases::of(&[Phase::Prefill]), BF16);
+
+#[test]
+fn provenance_compares_the_dispatched_cell_with_the_baseline() -> Result<()> {
+    let catalog = catalog()?;
+    let scenario = prefill(128, KvCacheEncoding::Fp8E4m3);
+    let hopper = target(HOPPER);
+    // The dispatch prefers the specialized prefill where it runs: that is also the baseline.
+    let both: &[&'static KernelCell] = &[&SPECIALIZED_PREFILL, &PORTABLE];
+    let chosen = catalog.provenance(both, &scenario, &hopper);
+    assert_eq!(
+        chosen.map(|run| (run.cell.id(), run.source)),
+        Some((SPECIALIZED_PREFILL.id(), CellSource::Baseline))
+    );
+    // Elsewhere the same rule falls through to the portable cell, which is then the baseline.
+    let chosen = catalog.provenance(both, &scenario, &target(BLACKWELL));
+    assert_eq!(
+        chosen.map(|run| (run.cell.id(), run.source)),
+        Some((PORTABLE.id(), CellSource::Baseline))
+    );
+    // A dispatch that runs the portable cell where the specialized one is eligible chose it.
+    let portable = catalog.provenance(&[&PORTABLE], &scenario, &hopper);
+    assert_eq!(
+        portable.map(|run| (run.cell.id(), run.source)),
+        Some((PORTABLE.id(), CellSource::Selected))
+    );
+    // A cell of another contract is never eligible: the declarations and the dispatch disagree.
+    let half = catalog.provenance(&[&HALF], &scenario, &hopper);
+    assert_eq!(
+        half.map(|run| (run.cell.id(), run.source)),
+        Some((HALF.id(), CellSource::Ineligible))
+    );
+    assert_eq!(catalog.provenance(&[], &scenario, &hopper), None);
+    assert_eq!(
+        serde_json::to_string(&CellSource::Ineligible).ok(),
+        Some(format!("\"{}\"", CellSource::Ineligible.label()))
+    );
+    Ok(())
 }

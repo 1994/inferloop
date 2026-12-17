@@ -4,7 +4,8 @@ use super::cell::{
     NumericProfile, Phase,
 };
 use crate::hardware::{
-    ComputeCapability, KvCacheEncoding, VendorLib, VendorLibAvailability, format_cuda_driver,
+    ComputeCapability, DeviceBackend, DeviceCapabilities, KvCacheEncoding, VendorLib,
+    VendorLibAvailability, format_cuda_driver,
 };
 use std::collections::BTreeSet;
 use std::fmt;
@@ -53,6 +54,20 @@ pub struct CellTarget {
 }
 
 impl CellTarget {
+    /// What the device `capabilities` describe supports by architecture alone, for checks made
+    /// before any driver, library or artifact is probed; `None` for a backend whose cells are
+    /// not declared yet.
+    #[must_use]
+    pub const fn from_capabilities(capabilities: &DeviceCapabilities) -> Option<Self> {
+        match &capabilities.backend {
+            DeviceBackend::Cuda(cuda) => Some(Self::cuda_architecture(ComputeCapability::new(
+                cuda.architecture.compute_major,
+                cuda.architecture.compute_minor,
+            ))),
+            DeviceBackend::Metal(_) => None,
+        }
+    }
+
     /// What an architecture supports by itself, assuming a new enough driver, every vendor
     /// library and every artifact.
     #[must_use]
@@ -74,8 +89,9 @@ pub struct AttentionGeometry {
     pub query_heads: usize,
     pub kv_heads: usize,
     pub head_dim: usize,
-    /// Rows recorded per launch.
-    pub lanes: usize,
+    /// Rows recorded per launch; `None` before launch geometry is chosen, when only the
+    /// operation's own constraints are checked.
+    pub lanes: Option<usize>,
     /// KV cache page size in tokens, when the step reads a paged cache.
     pub page_tokens: Option<usize>,
     /// Sliding-window width in tokens, when the step masks keys to one; full attention is `None`.
@@ -171,7 +187,7 @@ impl fmt::Display for Rejection {
 
 impl CellGeometry {
     /// Appends the dimensions of `shape` this geometry does not accept.
-    fn rejections(&self, shape: &AttentionGeometry, rejections: &mut Vec<Rejection>) {
+    pub(super) fn rejections(&self, shape: &AttentionGeometry, rejections: &mut Vec<Rejection>) {
         let checks = [
             (
                 self.query_heads,
@@ -180,12 +196,16 @@ impl CellGeometry {
             ),
             (self.kv_heads, shape.kv_heads, Rejection::KvHeads),
             (self.head_dims, shape.head_dim, Rejection::HeadDim),
-            (self.lanes, shape.lanes, Rejection::Lanes),
         ];
         for (accepted, value, rejection) in checks {
             if !accepted.contains(value) {
                 rejections.push(rejection(value));
             }
+        }
+        if let Some(lanes) = shape.lanes
+            && !self.lanes.contains(lanes)
+        {
+            rejections.push(Rejection::Lanes(lanes));
         }
         if !self.accepts_group(shape) {
             rejections.push(Rejection::QueryGroup {
@@ -224,7 +244,7 @@ impl CellGeometry {
             && self.kv_heads.contains(shape.kv_heads)
             && self.accepts_group(shape)
             && self.head_dims.contains(shape.head_dim)
-            && self.lanes.contains(shape.lanes)
+            && shape.lanes.is_none_or(|lanes| self.lanes.contains(lanes))
             && shape
                 .page_tokens
                 .is_none_or(|tokens| self.page_tokens.contains(tokens))

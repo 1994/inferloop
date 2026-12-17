@@ -4,7 +4,7 @@ use super::diagnose::{
     DiagnoseReport, EnvironmentSection, FallbackIssue, LibraryDiagnostic, ModelAuditSection,
     PhaseHotspots, RuntimeProbeSection, TuningCacheSummary, u64_to_f64,
 };
-use infer_ir::kernel_catalog::KernelSelectionStatus;
+use infer_ir::kernel_catalog::{CellSource, KernelSelectionStatus};
 use infer_ir::{HardwareCompatibilityRow, KernelCompatibilityEntry, KernelTierStatus};
 use std::env::var_os;
 use std::fmt::Write as _;
@@ -313,7 +313,7 @@ fn render_model_audit(out: &mut String, model: &ModelAuditSection, color: bool) 
         }
     }
     for entry in &model.fast_bindings {
-        let _ = writeln!(
+        let _ = write!(
             out,
             "  {} {:<16} {:<14} → {} ({}x)",
             style(color, "32", "✓"),
@@ -322,10 +322,19 @@ fn render_model_audit(out: &mut String, model: &ModelAuditSection, color: bool) 
             entry.variant,
             entry.count
         );
+        render_cell(out, entry.cell.as_deref(), entry.source);
     }
     if !model.fallbacks.is_empty() {
         render_fallbacks(out, &model.fallbacks, color);
     }
+}
+
+/// Ends a dispatch line with the catalog cell it runs and how that cell was chosen.
+fn render_cell(out: &mut String, cell: Option<&str>, source: Option<CellSource>) {
+    if let (Some(cell), Some(source)) = (cell, source) {
+        let _ = write!(out, " cell {cell} [{}]", source.label());
+    }
+    let _ = writeln!(out);
 }
 
 fn render_fallbacks(out: &mut String, fallbacks: &[FallbackIssue], color: bool) {
@@ -335,7 +344,7 @@ fn render_fallbacks(out: &mut String, fallbacks: &[FallbackIssue], color: bool) 
         style(color, "1;33", "[Fallbacks & Remediation]")
     );
     for item in fallbacks {
-        let _ = writeln!(
+        let _ = write!(
             out,
             "  {} {}/{} ({}) → {} [{}x] ({})",
             style(color, "31", "✖"),
@@ -346,6 +355,7 @@ fn render_fallbacks(out: &mut String, fallbacks: &[FallbackIssue], color: bool) 
             item.count,
             item.reason
         );
+        render_cell(out, item.cell.as_deref(), item.source);
         let _ = writeln!(out, "    fix: {}", item.remediation);
     }
 }

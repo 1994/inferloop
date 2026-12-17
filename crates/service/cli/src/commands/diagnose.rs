@@ -12,7 +12,7 @@ use infer_backend_cuda::device::{
 #[cfg(cuda_backend)]
 use infer_backend_cuda::tuning::{TilingTable, table_path_from};
 use infer_core::{Error, Result};
-use infer_ir::kernel_catalog::KernelSelectionStatus;
+use infer_ir::kernel_catalog::{CellSource, KernelSelectionStatus};
 #[cfg(native_backend)]
 use infer_ir::{
     CompileReport, DeviceTimingMode, ExecutionProfileInspection, RequestInput, Workload,
@@ -149,6 +149,11 @@ pub(super) struct FallbackIssue {
     pub(super) count: usize,
     pub(super) reason: String,
     pub(super) remediation: String,
+    /// The catalog cell the bucket runs, when the audit names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) cell: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) source: Option<CellSource>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -517,6 +522,8 @@ fn build_model_audit(
                 count: entry.count,
                 remediation: remediation_for_reason(&reason).to_owned(),
                 reason,
+                cell: entry.cell.clone(),
+                source: entry.source,
             });
         } else {
             fast_bindings.push(entry.clone());

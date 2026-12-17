@@ -6,7 +6,7 @@ use super::super::diagnose::{
 use super::super::diagnose_render::render_with_color;
 use crate::arguments::{Cli, Command};
 use clap::Parser;
-use infer_ir::kernel_catalog::KernelSelectionStatus;
+use infer_ir::kernel_catalog::{CellSource, KernelSelectionStatus};
 use infer_ir::{
     DeviceTimingSample, HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry,
     KernelDispatchEntry, KernelTierStatus, OpClass, TimedGraph, TimedInterval, TimedPhase,
@@ -170,6 +170,9 @@ fn human_renderer_surfaces_missing_libs_fallbacks_without_python_hints() {
                 count: 16,
                 fallback: false,
                 reason: None,
+                cell: Some("attention.prefill.flashinfer_bf16".to_owned()),
+                framework: Some("flashinfer".to_owned()),
+                source: Some(CellSource::Baseline),
             }],
             fallbacks: vec![FallbackIssue {
                 graph: "target:prefill".to_owned(),
@@ -179,6 +182,8 @@ fn human_renderer_surfaces_missing_libs_fallbacks_without_python_hints() {
                 count: 64,
                 reason: "cublaslt_unavailable".to_owned(),
                 remediation: remediation_for_reason("cublaslt_unavailable").to_owned(),
+                cell: Some("projection.fp8_channel.mma".to_owned()),
+                source: Some(CellSource::Ineligible),
             }],
             compile: None,
         }),
@@ -189,6 +194,8 @@ fn human_renderer_surfaces_missing_libs_fallbacks_without_python_hints() {
     assert!(rendered.contains("MISSING"));
     assert!(rendered.contains("/usr/local/cuda/lib64"));
     assert!(rendered.contains("cublaslt_unavailable"));
+    assert!(rendered.contains("cell attention.prefill.flashinfer_bf16 [baseline]"));
+    assert!(rendered.contains("cell projection.fp8_channel.mma [ineligible]"));
     assert!(!rendered.contains("kernel-diagnose.py"));
 }
 

@@ -3,6 +3,7 @@ use super::fatbin::{LoadedFatbin, MIN_SM75, MIN_SM80, embedded};
 use super::runtime::{Argument, Function, LaunchSpec};
 use crate::contract::attention::KvBuffers;
 use crate::contract::buffer::Buffer;
+use crate::contract::catalog::{QSA_HEAD_DIM, QSA_MAX_QUERY_GROUP};
 use crate::contract::draft::DraftWalk;
 use crate::contract::hyper_connection::{
     HyperConnectionOps, QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
@@ -26,8 +27,6 @@ const FATBIN: &[u8] = embedded::HYPER_OPS;
 /// `flashinfer_qsa.cu`.
 const QSA_FATBIN: &[u8] = embedded::FLASHINFER_QSA;
 /// `FlashInfer` QSA kernel constants and verified dynamic shared-memory sizes.
-const QSA_HEAD_DIM: usize = 256;
-const QSA_MAX_GROUP_SIZE: usize = 16;
 const QSA_FI_THREADS: u32 = 128;
 const QSA_FI_HELPER_THREADS: u32 = 256;
 const QSA_SMEM_FP8_BYTES: u32 = 80_384;
@@ -844,7 +843,7 @@ impl FatbinHyperConnection {
             .rows()
             .ok_or_else(|| Error::invalid("sparse attention cache layout"))?;
         if plan.head_dim == QSA_HEAD_DIM
-            && plan.query_heads / plan.kv_heads <= QSA_MAX_GROUP_SIZE
+            && plan.query_heads / plan.kv_heads <= QSA_MAX_QUERY_GROUP
             && matches!(
                 buffers.cache.buffers,
                 KvBuffers::Fp8 { .. } | KvBuffers::Bf16 { .. }

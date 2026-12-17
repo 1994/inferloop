@@ -1,3 +1,4 @@
+use crate::kernel_catalog::CellSource;
 use infer_core::{KernelId, OpId, RequestId, StateId, StepId, TensorId};
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +67,15 @@ pub struct KernelDispatchEntry {
     pub fallback: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The kernel-catalog cell the bucket runs, when its op belongs to a declared family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<String>,
+    /// The framework of [`Self::cell`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framework: Option<String>,
+    /// How [`Self::cell`] relates to the catalog's baseline for the bucket's scenario.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<CellSource>,
 }
 
 /// Effective execution choices, reported so a benchmark can prove which graph
