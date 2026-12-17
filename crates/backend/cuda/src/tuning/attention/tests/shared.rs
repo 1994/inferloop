@@ -2,6 +2,7 @@ use super::super::shared::*;
 use crate::device::device_error;
 use crate::tuning::MIN_REPS;
 use crate::tuning::TilingTable;
+use crate::tuning::attention::SHA256_HEX_LEN;
 use crate::tuning::attention::exact;
 use crate::tuning::attention::{
     Choice, Key, Shape,
@@ -10,6 +11,7 @@ use crate::tuning::attention::{
 use crate::tuning::machine_table_path;
 use crate::tuning::qualify::Case;
 use crate::tuning::qualify::Times;
+use crate::tuning::scope::DeviceScope;
 use crate::tuning::search;
 use crate::{device::CudaDevice, tuning::resident_gemm::ResidentTuningSession};
 use infer_core::{Error, Result};
@@ -38,14 +40,16 @@ fn entry() -> Entry {
             .collect()
     };
     Entry {
-        key: Key {
-            hardware: "test-device".into(),
-            driver_api: 13040,
-            driver_build: Some("test-driver".into()),
-            fingerprint: "0".repeat(SHA256_HEX_LEN),
-            schema: SCHEMA.into(),
-            shape: shape(),
-        },
+        key: Key::scoped(
+            DeviceScope {
+                hardware: "test-device".into(),
+                driver_version: 13040,
+                driver_build: Some("test-driver".into()),
+            },
+            "0".repeat(SHA256_HEX_LEN),
+            SCHEMA,
+            shape(),
+        ),
         selected: Choice::SharedKv,
         verified_fixtures: reference::FIXTURES,
         verified_elements: reference::FIXTURES * 256 * 24 * 256,
@@ -69,8 +73,8 @@ fn cache_requires_full_bits_and_both_history_orders() {
             4 => bad.reverse[2].cold.candidate_ms = vec![2.0; MIN_REPS],
             5 => bad.forward[0].warm.candidate_ms = vec![2.2; MIN_REPS],
             6 => bad.max_f64_error = super::super::MAX_ERROR,
-            7 => bad.key.schema = "stale-contract".into(),
-            8 => bad.key.fingerprint = "missing-artifact".into(),
+            7 => bad.key.protocol = "stale-contract".into(),
+            8 => bad.key.kernels = "missing-artifact".into(),
             9 => bad.selected = Choice::Tiled { query_tile: 16 },
             10 => bad.key.shape.lanes = usize::MAX,
             11 => bad.forward[1].cold.candidate_ms = vec![f32::NAN; MIN_REPS],
@@ -93,7 +97,7 @@ fn legacy_cache_and_rejected_shared_candidate_remain_exact() -> Result<()> {
     assert!(valid(&rejected));
     let stored = rejected.clone();
     let table: TilingTable =
-        serde_json::from_value(serde_json::json!({ "resident_shared_attention": [rejected] }))
+        serde_json::from_value(serde_json::json!({ "records": { FAMILY: [rejected] } }))
             .map_err(device_error)?;
     let restored: TilingTable =
         serde_json::from_str(&serde_json::to_string(&table).map_err(device_error)?)

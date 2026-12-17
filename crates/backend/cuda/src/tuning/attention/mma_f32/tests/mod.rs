@@ -1,5 +1,6 @@
 use super::*;
 use crate::tuning::qualify::Times;
+use crate::tuning::scope::DeviceScope;
 fn entry() -> Entry {
     let shape = Shape {
         heads: 24,
@@ -21,14 +22,16 @@ fn entry() -> Entry {
     };
     let histories = mma::histories(shape, mma::capacity(shape));
     Entry {
-        key: Key {
-            hardware: r#"{"architecture":"sm_120"}"#.into(),
-            driver_api: 13040,
-            driver_build: Some("test-driver".into()),
-            fingerprint: "b".repeat(64),
-            schema: SCHEMA.into(),
+        key: Key::scoped(
+            DeviceScope {
+                hardware: r#"{"architecture":"sm_120"}"#.into(),
+                driver_version: 13040,
+                driver_build: Some("test-driver".into()),
+            },
+            "b".repeat(64),
+            SCHEMA,
             shape,
-        },
+        ),
         architecture: "sm_120".into(),
         profile: PROFILE.into(),
         selected: Choice::Mma {
@@ -50,7 +53,12 @@ fn entry() -> Entry {
 fn float_cache_evidence_cannot_reuse_fp8_or_short_only_proofs() {
     assert!(entry().valid());
     let mut e = entry();
-    e.key.schema = "fp8-cache-proof".into();
+    e.key = Key::scoped(
+        e.key.device.clone(),
+        e.key.kernels.clone(),
+        "fp8-cache-proof",
+        e.key.shape,
+    );
     assert!(!e.valid());
     let mut e = entry();
     e.history_f64_rows = 0;

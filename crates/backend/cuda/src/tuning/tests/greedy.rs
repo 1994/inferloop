@@ -2,7 +2,8 @@ use super::super::greedy::*;
 use crate::tuning::MIN_REPS;
 use crate::tuning::TilingTable;
 use crate::tuning::greedy::SCHEMA;
-use crate::tuning::resident_gemm::{MeasurementOrder, ResidentTuningSession, paired_times};
+use crate::tuning::measure::paired_times;
+use crate::tuning::resident_gemm::{MeasurementOrder, ResidentTuningSession};
 use crate::tuning::scope::DeviceScope;
 use crate::tuning::search::{self, Evidence};
 use crate::{

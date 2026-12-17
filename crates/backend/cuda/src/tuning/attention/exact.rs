@@ -3,11 +3,14 @@ use super::capture;
 use super::{
     Choice, Key, Shape,
     capture::Captured,
+    current_digest,
     reference::{self, Fixture},
 };
-use crate::device::{CudaDevice, device_error};
+use crate::device::CudaDevice;
+#[cfg(test)]
+use crate::device::device_error;
+use crate::tuning::hardware::HardwareContext;
 use crate::tuning::measure::require_release_jit;
-use crate::tuning::preparation::driver_build;
 use crate::tuning::qualify::{Case, Qualification};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::tuning::resolve_table;
@@ -22,7 +25,6 @@ use std::{
 
 pub(super) const SCHEMA: &str = "simt-cu:fp8-e4m3-kv:f32-q-out:canonical-d256:original-append:full-bits-and-f64:fixtures4:history-cold-warm-ab-ba-v1";
 const SUPPORTED_LANES: [usize; 4] = [64, 256, 1024, 2048];
-const SHA256_HEX_LEN: usize = 64;
 pub(super) const TIMED_FIXTURES: [usize; 2] = [0, 1];
 
 pub(super) fn supported(s: Shape) -> bool {
@@ -33,15 +35,7 @@ pub const FAMILY: &str = "exact_attention";
 pub type Entry = Qualification<Key, Choice>;
 pub(super) fn valid(entry: &Entry) -> bool {
     supported(entry.key.shape)
-        && entry.key.schema == SCHEMA
-        && !entry.key.hardware.is_empty()
-        && entry.key.fingerprint.len() == SHA256_HEX_LEN
-        && entry.key.fingerprint.bytes().all(|c| c.is_ascii_hexdigit())
-        && entry
-            .key
-            .driver_build
-            .as_ref()
-            .is_none_or(|s| !s.is_empty())
+        && current_digest(&entry.key, SCHEMA)
         && entry.verified_fixtures == reference::FIXTURES
         && entry.verified_elements
             == reference::FIXTURES
@@ -59,15 +53,13 @@ pub(super) fn memo() -> &'static Memo {
     MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 pub(super) fn key(device: &CudaDevice, shape: Shape) -> Result<Key> {
-    let driver_build = driver_build();
-    Ok(Key {
-        hardware: serde_json::to_string(device.profile()?).map_err(device_error)?,
-        driver_api: CudaDevice::driver_version()?,
-        driver_build,
-        fingerprint: capture::native_fingerprint(device, shape)?,
-        schema: SCHEMA.into(),
+    let hw = HardwareContext::for_device(device)?;
+    Ok(Key::new(
+        &hw,
+        capture::native_fingerprint(device, shape)?,
+        SCHEMA,
         shape,
-    })
+    ))
 }
 pub(crate) fn select(
     device: &CudaDevice,
@@ -104,7 +96,7 @@ fn resolve(
         return Ok(entry.selected);
     }
     let path = session.store().path();
-    let local = if key.driver_build.is_some() {
+    let local = if key.is_persistable() {
         resolve_table(path)?
     } else {
         None
@@ -114,8 +106,7 @@ fn resolve(
         .flatten()
     {
         if let Some(entry) = key
-            .driver_build
-            .is_some()
+            .is_persistable()
             .then(|| search::find::<Key, Entry>(table, FAMILY, &key, |_| true))
             .flatten()
         {
@@ -137,7 +128,7 @@ fn resolve(
     let Some(entry) = tune(device, key.clone(), session)? else {
         return Ok(Choice::Simt);
     };
-    let cached = key.driver_build.is_some() && search::put(path, FAMILY, &key, &entry);
+    let cached = key.is_persistable() && search::put(path, FAMILY, &key, &entry);
     tracing::debug!(target:"infer::tuning",?shape,?entry.selected,cached,
         verified_elements=entry.verified_elements,max_f64_error=entry.max_f64_error,"exact attention hardware choice");
     let choice = entry.selected;

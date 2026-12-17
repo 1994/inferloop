@@ -1,8 +1,7 @@
 //! Machine-local and shipped tuning table storage, migration, and atomic persistence.
-use super::attention::{exact, mma, mma_f32, shared, vector, vector_combined};
 use super::legacy_gemv::ProjectionTrial;
 use super::resident_gemm::{self, swiglu};
-use super::{attention, fp8_gemm, nvfp4_lt, pool_dense, search};
+use super::{fp8_gemm, nvfp4_lt, pool_dense, search};
 use crate::strategy::LinearTiling;
 use infer_core::{Error, Result};
 use serde::de::DeserializeOwned;
@@ -97,20 +96,6 @@ struct StoredTilingTable {
     resident_fp8_gemm: Vec<Value>,
     #[serde(default)]
     resident_fp4_lt: Vec<Value>,
-    #[serde(default)]
-    resident_attention: Vec<Value>,
-    #[serde(default)]
-    resident_exact_attention: Vec<Value>,
-    #[serde(default)]
-    resident_shared_attention: Vec<Value>,
-    #[serde(default)]
-    resident_vector_shared_attention: Vec<Value>,
-    #[serde(default)]
-    resident_vector_combined_attention: Vec<Value>,
-    #[serde(default)]
-    resident_mma_attention: Vec<Value>,
-    #[serde(default)]
-    resident_mma_f32_attention: Vec<Value>,
 }
 
 impl From<StoredTilingTable> for TilingTable {
@@ -133,15 +118,6 @@ impl From<StoredTilingTable> for TilingTable {
         for (family, legacy) in [
             (pool_dense::FAMILY, stored.resident_pool_dense),
             (nvfp4_lt::FAMILY, stored.resident_fp4_lt),
-            (mma_f32::FAMILY, stored.resident_mma_f32_attention),
-            (mma::FAMILY, stored.resident_mma_attention),
-            (exact::FAMILY, stored.resident_exact_attention),
-            (shared::FAMILY, stored.resident_shared_attention),
-            (vector::FAMILY, stored.resident_vector_shared_attention),
-            (
-                vector_combined::FAMILY,
-                stored.resident_vector_combined_attention,
-            ),
             (resident_gemm::FAMILY, stored.resident_gemm),
             (swiglu::FAMILY, stored.resident_swiglu),
             (
@@ -150,14 +126,6 @@ impl From<StoredTilingTable> for TilingTable {
                     .resident_fp8_gemm
                     .into_iter()
                     .map(fp8_gemm::legacy)
-                    .collect(),
-            ),
-            (
-                attention::FAMILY,
-                stored
-                    .resident_attention
-                    .into_iter()
-                    .map(attention::legacy)
                     .collect(),
             ),
         ] {
