@@ -13,9 +13,10 @@
 | `crates/foundation/sampling` | `infer-sampling` | 确定性 token 采样原语，由 workload、runtime 与各后端共用 |
 | `crates/foundation/speculation` | `infer-speculation` | 与设备无关的推测解码语义：提议门控与预算、序列采样时间线、验证接受判定、拒绝采样与草稿 pool 策略；各后端只实现草稿/验证执行与物理状态提交 |
 | `crates/backend/api` | `infer-gpu-api` | 设备描述、传输、批次槽协议与跨后端复用的 slot pool 准入/淘汰状态机 |
+| `crates/backend/executor` | `infer-executor` | 设备无关的物理编排：`StateArena<D>` 持有序列缓冲、KV 页与 prefix 生命周期，提供空闲主机读写与同 command buffer 拷贝的边界 |
 | `crates/backend/kernel-api` | `infer-kernel-api` | 通用算子描述（含 attention）、kernel 注册与能力选择 |
 | `crates/backend/cuda-kernels` | `infer-cuda-kernels` | CUDA kernel 契约与实现：`tile`（cuTile）、`aot`（预编译 SASS）按算子族镜像，编译期二选一；非默认成员 |
-| `crates/backend/metal` | `infer-backend-metal` | Metal 设备、加载、forward、提交、完成与物理状态 |
+| `crates/backend/metal` | `infer-backend-metal` | Metal 设备、加载、forward、提交与完成；物理状态归 `infer-executor` 的 `StateArena` 所有 |
 | `crates/backend/cuda` | `infer-backend-cuda` | 原生 Rust/cuTile 算子、设备能力选择、融合与常驻图执行；非默认成员。分层与改动入口见 [CUDA 后端](../backends/cuda.md) |
 | `crates/model/input` | `infer-model-input` | 模型输入准备：tokenizer、chat 模板、tool 解析/约束、图像/视频/音频预处理、prompt 组装与生成参数解析，媒体对齐与 mRoPE 几何取自 `infer_spi::media`；不依赖 Safetensors/GGUF/MLX 或权重加载 |
 | `crates/model/format` | `infer-format` | 容器格式解码（GGUF、MLX 仿射量化）与宿主 F32 张量；只依赖 `infer-core`、`infer-ir` 与 `infer-ggml-tables` |
@@ -45,7 +46,7 @@
 
 ## 依赖方向
 
-基础类型、IR、核心 SPI 与纯采样原语（`infer-sampling`）与推测语义（`infer-speculation`）位于依赖底层；`infer-gpu-api` 承载跨后端复用的批次槽与 pool 准入/淘汰协议；模型编译、state、scheduler 与 workload 各自实现职责；服务层协议与持久化契约独立于 `infer-service-spi`。runtime 组合这些模块并通过 SPI 驱动 backend；frontdoor、agent、cli 位于入口层。
+基础类型、IR、核心 SPI 与纯采样原语（`infer-sampling`）与推测语义（`infer-speculation`）位于依赖底层；`infer-gpu-api` 承载跨后端复用的批次槽与 pool 准入/淘汰协议；`infer-executor` 在设备 trait 之上持有跨后端的物理状态与 KV/前缀账本；模型编译、state、scheduler 与 workload 各自实现职责；服务层协议与持久化契约独立于 `infer-service-spi`。runtime 组合这些模块并通过 SPI 驱动 backend；frontdoor、agent、cli 位于入口层。
 
 门禁（`tools/check/layout.py`）强制保证：
 - 依赖规则按生产依赖的传递闭包检查，而不只看直接依赖：`engine/*` 的闭包不含模型层（`infer-model-providers`、`infer-model-input`、`infer-model-recipes`）、包读取 `infer-models`、诊断工具、具体后端与服务层；`frontdoor` 的闭包不含 `infer-models`、`infer-model-providers`、`infer-model-recipes` 与具体后端；CUDA 与 Metal 后端的闭包不含模型层与后端禁用的 crate，读包只经 `infer-models`，媒体几何只经 `infer_spi::media`。例外登记在 `CLOSURE_EXCEPTIONS`，只减不增，新增条目须写明跟踪 issue 与移除条件；

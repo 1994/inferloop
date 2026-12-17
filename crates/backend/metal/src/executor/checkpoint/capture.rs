@@ -2,8 +2,8 @@
 use super::{Checkpoint, MetalBackend, MetalDevice, SavedSequence, Sequence};
 use crate::constants::F32_BYTES_U64;
 use infer_core::{Error, ErrorCode, Result};
+use infer_gpu_api::DeviceBuffer;
 use infer_ir::{StateKind, TensorStorage};
-use metal::MTLCommandBufferStatus;
 use std::collections::BTreeMap;
 
 impl MetalBackend {
@@ -36,8 +36,8 @@ impl MetalBackend {
                 Ok((
                     *id,
                     MetalDevice::read_idle(
-                        b,
-                        usize::try_from(b.length() / F32_BYTES_U64)
+                        b.raw(),
+                        usize::try_from(b.byte_len() / F32_BYTES_U64)
                             .map_err(|_| Error::invalid("Metal buffer exceeds address space"))?,
                     )?,
                 ))
@@ -56,10 +56,10 @@ impl MetalBackend {
             let mut data = vec![0.0; s.capacity * width * 2];
             if !s.tokens.is_empty() {
                 let buffer = self
-                    .kv_buffers
-                    .get(&spec.id)
+                    .arena
+                    .kv_buffer(spec.id)
                     .ok_or_else(|| Error::invariant("KV pool missing"))?;
-                let plane = self.kv.capacity() * self.config.block_size * width;
+                let plane = self.arena.kv_capacity() * self.config.block_size * width;
                 for row in 0..s.tokens.len() {
                     let physical = s.blocks[row / self.config.block_size].index as usize
                         * self.config.block_size
@@ -69,7 +69,7 @@ impl MetalBackend {
                         ((s.capacity + row) * width, plane + physical * width),
                     ] {
                         MetalDevice::read_kv_into_idle(
-                            buffer,
+                            buffer.raw(),
                             self.kv_element,
                             source,
                             &mut data[destination..destination + width],
@@ -86,11 +86,11 @@ impl MetalBackend {
             capacity: s.capacity,
             tokens: s.tokens.clone(),
             tensors,
-            hidden: self.save_hidden(s, hidden)?,
+            hidden: self.save_hidden(s, hidden.raw())?,
             logits: if s.tokens.is_empty() {
                 vec![]
             } else {
-                MetalDevice::read_idle(logits, self.model.vocab_size)?
+                MetalDevice::read_idle(logits.raw(), self.model.vocab_size)?
             },
             blocks: s.blocks.clone(),
         })
@@ -99,12 +99,7 @@ impl MetalBackend {
 
 impl MetalBackend {
     pub(in crate::executor) fn provider_capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
-        if self.busy.is_some()
-            || self
-                .transfers
-                .iter()
-                .any(|c| c.status() != MTLCommandBufferStatus::Completed)
-        {
+        if self.busy.is_some() || self.arena.transfers_pending(&self.gpu)? {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "quiesce Metal before checkpoint",
@@ -113,14 +108,15 @@ impl MetalBackend {
         let checkpoint = Checkpoint {
             identity: self.identity.clone(),
             sequences: self
-                .sequences
+                .arena
+                .sequences()
                 .iter()
                 .map(|(id, s)| Ok((*id, self.save(s)?)))
                 .collect::<Result<_>>()?,
             tokens_executed: self.tokens_executed,
-            prefix_hits: self.prefix_hits,
+            prefix_hits: self.arena.prefix_hits(),
             block_size: self.config.block_size,
-            pool_blocks: self.kv.capacity(),
+            pool_blocks: self.arena.kv_capacity(),
         };
         Ok(Some(
             serde_json::to_vec(&checkpoint).map_err(|e| Error::invalid(e.to_string()))?,

@@ -21,7 +21,7 @@ impl MetalBackend {
         match t.command.status() {
             MTLCommandBufferStatus::Completed => {}
             MTLCommandBufferStatus::Error => {
-                self.release_encoding_pins()?;
+                self.arena.release_encoding_pins()?;
                 self.busy = None;
                 self.inflight_states.clear();
                 t.done = true;
@@ -31,11 +31,11 @@ impl MetalBackend {
             }
             _ => return Ok(None),
         }
-        self.release_encoding_pins()?;
+        self.arena.release_encoding_pins()?;
         self.busy = None;
         self.inflight_states.clear();
         t.done = true;
-        self.transfers.clear();
+        self.arena.clear_transfers();
         self.record_command(t)?;
         let mut outputs = self
             .completion_pool
@@ -43,8 +43,8 @@ impl MetalBackend {
             .unwrap_or_else(|| Vec::with_capacity(MAX_TICKET_TASKS));
         for (slot, (task, start)) in t.tasks.iter().zip(&t.starts).enumerate() {
             let s = self
-                .sequences
-                .get_mut(&task.state)
+                .arena
+                .sequence_mut(task.state)
                 .ok_or_else(|| Error::invariant("readback sequence missing"))?;
             let hidden_width = self.model.embedding_width();
             let has_lm_head = self.model.heads.contains(&Head::LanguageModel);
@@ -84,7 +84,7 @@ impl MetalBackend {
                 output.hidden.push(row);
             }
             for (index, row) in output.hidden.iter_mut().enumerate() {
-                MetalDevice::read_into_idle(&s.hidden, index * hidden_width, row)?;
+                MetalDevice::read_into_idle(s.hidden.raw(), index * hidden_width, row)?;
             }
             let logits_len = if !has_lm_head
                 || matches!(task.readout, OutputReadout::None | OutputReadout::Pooled(_))
@@ -94,7 +94,7 @@ impl MetalBackend {
                 self.model.vocab_size
             };
             let greedy = task.greedy.then_some((&self.greedy, slot));
-            read_decision(greedy, &s.logits, logits_len, &mut output)?;
+            read_decision(greedy, s.logits.raw(), logits_len, &mut output)?;
             probes::ProbeCapture {
                 config: &self.config,
                 model: &self.model,
@@ -115,16 +115,7 @@ impl MetalBackend {
         Ok(Some(outputs))
     }
     fn publish_pending_prefixes(&mut self, pending: &mut Vec<super::PendingPrefix>) -> Result<()> {
-        for entry in pending.drain(..) {
-            if entry.coalesce_pin {
-                self.kv
-                    .publish_pinned_prefix_for_session(entry.cached, entry.session)?;
-            } else {
-                self.kv
-                    .publish_prefix_for_session(entry.cached, entry.session)?;
-            }
-        }
-        Ok(())
+        self.arena.publish_pending_prefixes(pending)
     }
     /// Records the completed command's GPU timing, and its timeline when the step was sampled.
     fn record_command(&mut self, t: &mut MetalTicket) -> Result<()> {

@@ -20,7 +20,7 @@ impl ProbeCapture<'_> {
     ) -> Result<()> {
         if let Some(buffer) = &sequence.probes {
             let all = MetalDevice::read_idle(
-                buffer,
+                buffer.raw(),
                 sequence.tokens.len() * self.model.mixers.len() * self.model.hidden_size,
             )?;
             let sample_bytes =

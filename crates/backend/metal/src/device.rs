@@ -39,7 +39,8 @@ use metal::{
 };
 use std::borrow::Cow;
 use std::sync::Arc;
-mod primitives;
+pub mod primitives;
+use primitives::MetalBuffer;
 mod timestamps;
 use std::fmt::Write as _;
 use std::ptr::copy_nonoverlapping;
@@ -678,6 +679,10 @@ impl MetalDevice {
             MTLResourceOptions::StorageModeShared,
         ))
     }
+    pub(crate) fn upload_metal(&self, data: &[f32]) -> Result<MetalBuffer> {
+        let buffer = self.upload(data)?;
+        Ok(MetalBuffer::from_buffer(buffer, self.identity))
+    }
     pub fn upload_indices(&self, data: &[u32]) -> Result<Buffer> {
         let bytes = data
             .len()
@@ -1102,15 +1107,6 @@ impl MetalDevice {
             self.pipelines[slot].max_total_threads_per_threadgroup()
         })
     }
-    pub fn copy(
-        command: &CommandBufferRef,
-        source: &BufferRef,
-        destination: &BufferRef,
-        offset: usize,
-        count: usize,
-    ) -> Result<()> {
-        Self::copy_range(command, source, 0, destination, offset, count)
-    }
     pub fn copy_range(
         command: &CommandBufferRef,
         source: &BufferRef,
@@ -1162,6 +1158,37 @@ impl MetalDevice {
         }
         let blit = command.new_blit_command_encoder();
         blit.copy_from_buffer(source, source_offset, destination, offset, bytes);
+        blit.end_encoding();
+        Ok(())
+    }
+    /// Encode a byte-addressed blit between two buffers on an open command buffer.
+    /// # Errors
+    /// Rejects overflowing or out-of-bounds ranges.
+    pub fn copy_bytes(
+        command: &CommandBufferRef,
+        source: &BufferRef,
+        source_offset: u64,
+        destination: &BufferRef,
+        destination_offset: u64,
+        bytes: u64,
+    ) -> Result<()> {
+        if source_offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > source.length())
+            || destination_offset
+                .checked_add(bytes)
+                .is_none_or(|end| end > destination.length())
+        {
+            return Err(Error::invalid("Metal copy bounds"));
+        }
+        let blit = command.new_blit_command_encoder();
+        blit.copy_from_buffer(
+            source,
+            source_offset,
+            destination,
+            destination_offset,
+            bytes,
+        );
         blit.end_encoding();
         Ok(())
     }

@@ -64,7 +64,7 @@
   },
   {
    "backend": "metal",
-   "crates": 322,
+   "crates": 323,
    "duplicates": {
     "base64": [
      "0.13.1",
@@ -121,12 +121,12 @@
      "3.0.10"
     ]
    },
-   "edges": 891,
+   "edges": 896,
    "features": [],
    "name": "macos-metal",
    "target": "aarch64-apple-darwin"
   }
  ],
- "lockfile_sha256": "0ecaf2afc04606886e94ccfed94dfdc3364170fbebd9d795706269e4bffb0c97",
+ "lockfile_sha256": "3f3e6bbe0c325b054decafb6f089051f75b7bdee0dfec6f85b4d650f0bc71479",
  "schema": 1
 }

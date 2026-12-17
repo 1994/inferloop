@@ -2,7 +2,7 @@ use super::hazards::Hazards;
 use super::pass::StepTables;
 use super::state::fixed_device_bytes;
 use super::timing::DeviceTimer;
-use super::{MetalBackend, MetalConfig, MetalDevice, allocate_kv, bytes};
+use super::{MetalBackend, MetalConfig, MetalDevice, bytes};
 use crate::constants::COMPLETION_POOL_SIZE;
 use crate::constants::F32_BYTES;
 use crate::constants::F32_BYTES_U64;
@@ -16,6 +16,7 @@ use crate::kv_element::KvElement;
 use crate::shaders::SOURCES;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result, TensorId, enter_step};
+use infer_executor::{StateArena, StateArenaConfig, allocate_kv};
 use infer_format::HostTensor;
 use infer_ir::AffineFormat;
 use infer_ir::{DataflowGraph, ModelIr, TensorOp, TensorStorage};
@@ -26,8 +27,6 @@ use infer_models::{
     load_weights,
 };
 use infer_state::blocks::BlockLease;
-use infer_state::cache::EvictionPolicy;
-use infer_state::{kv::KvCacheConfig, kv::KvPages};
 use metal::Buffer;
 use objc::rc::autoreleasepool;
 use sha2::{Digest, Sha256};
@@ -420,25 +419,33 @@ impl MetalBackend {
             greedy.length(),
             config.prefix_cache_bytes,
         )?;
-        let kv = allocate_kv(
+        let arena_config = StateArenaConfig {
+            block_size: config.block_size,
+            memory_bytes: config.memory_bytes,
+            prefix_cache_bytes: config.prefix_cache_bytes,
+            probe_bytes: config.probe_bytes,
+            max_prefixes: MAX_PREFIX_ENTRIES,
+            namespace: weights.identity.as_bytes().to_vec(),
+            embedding_width: model.embedding_width(),
+            hidden_size: model.hidden_size,
+            vocab_size: model.vocab_size,
+            has_lm_head: model.heads.contains(&infer_ir::Head::LanguageModel),
+            mixer_count: model.mixers.len(),
+            kv_element_bytes: KvElement::try_from(config.kv_cache)?.bytes(),
+            kv_cache_blocks: config.kv_cache_blocks,
+        };
+        let allocation = allocate_kv(
             &gpu,
             &graph,
-            &config,
+            &arena_config,
             fixed,
             private_state_reserve(&state_recipe, &model)?,
         )?;
+        let arena = StateArena::new(state_recipe, arena_config, allocation)?;
+        let kv_element = KvElement::try_from(config.kv_cache)?;
         let specs = graph.tensors.iter().map(|t| (t.id, t.clone())).collect();
         let slots = graph.lifetimes.iter().map(|l| (l.tensor, l.slot)).collect();
         let layer_outputs = layer_outputs(&graph);
-        let kv_manager = KvPages::new(KvCacheConfig {
-            namespace: weights.identity.as_bytes().to_vec(),
-            block_size: config.block_size,
-            blocks: kv.blocks,
-            bytes_per_block: kv.block_bytes,
-            prefix_bytes: config.prefix_cache_bytes,
-            max_prefixes: MAX_PREFIX_ENTRIES,
-        })?
-        .with_eviction_policy(EvictionPolicy::ReuseAware);
         let dummy = gpu.zeros(1)?;
         let step_tables = StepTables::new(&gpu)?;
         let timer = DeviceTimer::new(&gpu.device, config.device_timing)?;
@@ -468,27 +475,20 @@ impl MetalBackend {
             scratch_bytes,
             dummy,
             config,
-            sequences: BTreeMap::new(),
+            arena,
             busy: None,
             inflight_states: vec![],
-            inflight_pins: vec![],
             ticket_work: Vec::with_capacity(MAX_TICKET_TASKS),
             completion_pool: (0..COMPLETION_POOL_SIZE)
                 .map(|_| Vec::with_capacity(MAX_TICKET_TASKS))
                 .collect(),
             tokens_executed: 0,
-            prefix_hits: 0,
-            kv: kv_manager,
-            kv_buffers: kv.buffers,
-            kv_element: kv.element,
-            kv_block_bytes: kv.block_bytes,
-            state_recipe,
+            kv_element,
             traces: VecDeque::new(),
             trace_dropped: 0,
             probes: VecDeque::new(),
             probe_dropped: 0,
             commands: VecDeque::new(),
-            transfers: vec![],
             layer_outputs,
             origin: Instant::now(),
             forward_nodes: vec![],

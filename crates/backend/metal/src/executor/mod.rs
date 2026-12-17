@@ -17,21 +17,29 @@ mod timing;
 use crate::constants::F32_BYTES_U64;
 use crate::constants::MIB;
 use crate::constants::MIB_U64;
+use crate::device::primitives::MetalBuffer;
 use crate::kv_element::KvElement;
 use crate::{MetalKernels, device::MetalDevice};
 use forward::ForwardNode;
-use infer_core::{Error, ErrorCode, OpId, RequestId, Result, StateId, StepId, TensorId};
+use infer_core::{Error, OpId, RequestId, Result, StateId, StepId, TensorId};
+use infer_executor::StateArena;
 use infer_ir::{
     DataflowGraph, DeviceTimingConfig, DeviceTimingSample, KvCacheEncoding, LayerProbe, ModelIr,
-    StateKind, TensorSpec, TensorStorage,
+    TensorSpec,
 };
 use infer_kernel_api::abi::StorageEncoding;
 use infer_models::{PleHostTable, WeightLoadPlan};
-use infer_state::{blocks::BlockLease, kv::KvPages, kv::KvPrefix};
+use infer_state::blocks::BlockLease;
 use metal::{Buffer, CommandBuffer};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, collections::VecDeque, sync::Arc, time::Instant};
 
+/// One sequence's physical state in the shared arena.
+type Sequence = infer_executor::SequenceState<MetalBuffer>;
+/// One completed prefix snapshot in the shared KV prefix cache.
+type CachedPrefix = infer_executor::CachedPrefix<MetalBuffer>;
+/// One prefix snapshot queued during step encoding.
+type PendingPrefix = infer_executor::PendingPrefix<MetalBuffer>;
 /// Default token rows in a layer-major prefill chunk: eight matrix-unit token tiles. On an M4
 /// with Qwen3.5-2B, 512-token prompts prefill at 227 / 454 / 532 / 582 tok/s for widths 32 / 128 /
 /// 256 / 512; 256 keeps most of the gain while bounding scratch and how long one prompt step
@@ -47,8 +55,6 @@ const DEFAULT_PAGE_TOKENS: usize = 16;
 const DEFAULT_TRACE_CAPACITY: usize = 8192;
 /// Default prefix-cache budget (16 MiB).
 const DEFAULT_PREFIX_CACHE_BYTES: u64 = 16 * MIB_U64;
-/// Cap on the automatically sized KV pool when no block count is configured.
-const MAX_AUTO_KV_BLOCKS: u64 = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetalConfig {
@@ -104,47 +110,6 @@ impl Default for MetalConfig {
         }
     }
 }
-struct Sequence {
-    readback: Option<infer_ir::ModelOutput>,
-    hidden_spares: Vec<Vec<f32>>,
-    readout: infer_ir::OutputReadout,
-    /// Optional workspace/cache session anchor for multi-turn prefix supersession.
-    session: Option<infer_core::SessionId>,
-    capacity: usize,
-    reserved_bytes: u64,
-    tokens: Vec<u32>,
-    tensors: BTreeMap<TensorId, Buffer>,
-    hidden: Buffer,
-    logits: Buffer,
-    probes: Option<Buffer>,
-    blocks: Vec<BlockLease>,
-    page_table: Buffer,
-    token_buffer: Buffer,
-    table_mirror: Vec<u32>,
-    pending_prefix: Option<CachedPrefix>,
-}
-#[derive(Clone)]
-struct CachedPrefix {
-    readout: infer_ir::OutputReadout,
-    tokens: Vec<u32>,
-    blocks: Vec<BlockLease>,
-    tensors: BTreeMap<TensorId, Buffer>,
-    hidden: Buffer,
-    logits: Buffer,
-    bytes: u64,
-}
-impl KvPrefix for CachedPrefix {
-    fn tokens(&self) -> &[u32] {
-        &self.tokens
-    }
-    fn blocks(&self) -> &[BlockLease] {
-        &self.blocks
-    }
-    fn bytes(&self) -> u64 {
-        self.bytes
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 struct SavedSequence {
     readout: infer_ir::OutputReadout,
@@ -200,12 +165,6 @@ struct TicketWork {
     /// The step left this task's plain-greedy token in its slot of `greedy`.
     greedy: bool,
 }
-/// Prefix snapshot queued during step encoding with its follower-attach pin and session intent.
-struct PendingPrefix {
-    cached: CachedPrefix,
-    coalesce_pin: bool,
-    session: Option<infer_core::SessionId>,
-}
 pub struct MetalTicket {
     owner: Arc<()>,
     command: CommandBuffer,
@@ -248,26 +207,19 @@ pub struct MetalBackend {
     dummy: Buffer,
     identity: String,
     config: MetalConfig,
-    sequences: BTreeMap<StateId, Sequence>,
+    arena: StateArena<MetalDevice>,
     busy: Option<StepId>,
     inflight_states: Vec<StateId>,
-    inflight_pins: Vec<BlockLease>,
     ticket_work: Vec<TicketWork>,
     completion_pool: Vec<Vec<infer_ir::TaskOutput>>,
     tokens_executed: u64,
-    prefix_hits: u64,
-    kv: KvPages<CachedPrefix>,
-    kv_buffers: BTreeMap<TensorId, Buffer>,
-    /// Stored precision of every KV pool in `kv_buffers`.
+    /// Stored precision of every KV pool in the arena.
     kv_element: KvElement,
-    kv_block_bytes: u64,
-    state_recipe: infer_ir::StateRecipe,
     traces: VecDeque<EncodedOp>,
     trace_dropped: u64,
     probes: VecDeque<LayerProbe>,
     probe_dropped: u64,
     commands: VecDeque<CommandTrace>,
-    transfers: Vec<CommandBuffer>,
     layer_outputs: BTreeMap<OpId, usize>,
     origin: Instant,
     timer: timing::DeviceTimer,
@@ -288,107 +240,10 @@ fn u32_size(n: usize) -> Result<u32> {
 }
 impl Drop for MetalBackend {
     fn drop(&mut self) {
-        if self.busy.is_some() || !self.transfers.is_empty() {
+        if self.busy.is_some() || self.arena.has_transfers() {
             self.gpu.synchronize();
         }
     }
-}
-
-struct KvAllocation {
-    blocks: usize,
-    buffers: BTreeMap<TensorId, Buffer>,
-    element: KvElement,
-    block_bytes: u64,
-}
-/// Allocate the KV pool: `config.kv_cache_blocks`, or else every block the device budget holds
-/// after the `fixed` device bytes (see `fixed_device_bytes`), probes and `private_reserve` bytes of
-/// per-sequence private state, up to [`MAX_AUTO_KV_BLOCKS`].
-fn allocate_kv(
-    gpu: &MetalDevice,
-    graph: &DataflowGraph,
-    config: &MetalConfig,
-    fixed: u64,
-    private_reserve: u64,
-) -> Result<KvAllocation> {
-    let element = KvElement::try_from(config.kv_cache)?;
-    let kv_block_bytes = graph.tensors.iter().try_fold(0u64, |sum, spec| {
-        if matches!(
-            spec.storage,
-            TensorStorage::State {
-                kind: StateKind::AttentionKv,
-                ..
-            }
-        ) {
-            sum.checked_add(
-                config
-                    .block_size
-                    .checked_mul(spec.shape[1])
-                    .and_then(|n| n.checked_mul(2))
-                    .and_then(|n| n.checked_mul(element.bytes()))
-                    .ok_or_else(|| Error::invalid("KV block shape overflow"))?
-                    as u64,
-            )
-            .ok_or_else(|| Error::invalid("KV block bytes overflow"))
-        } else {
-            Ok(sum)
-        }
-    })?;
-    if kv_block_bytes == 0 {
-        return Ok(KvAllocation {
-            blocks: 0,
-            buffers: BTreeMap::new(),
-            element,
-            block_bytes: 0,
-        });
-    }
-    let remaining = config
-        .memory_bytes
-        .saturating_sub(fixed)
-        .saturating_sub(config.probe_bytes);
-    let max_blocks = remaining.checked_div(kv_block_bytes).unwrap_or(0);
-    let automatic = remaining
-        .saturating_sub(private_reserve)
-        .checked_div(kv_block_bytes)
-        .unwrap_or(0);
-    let blocks = config
-        .kv_cache_blocks
-        .unwrap_or_else(|| automatic.min(MAX_AUTO_KV_BLOCKS) as usize);
-    if blocks as u64 > max_blocks || blocks >= u32::MAX as usize {
-        return Err(Error::new(
-            ErrorCode::Capacity,
-            "KV pool exceeds device budget",
-        ));
-    }
-    let mut kv_buffers = BTreeMap::new();
-    for spec in &graph.tensors {
-        if matches!(
-            spec.storage,
-            TensorStorage::State {
-                kind: StateKind::AttentionKv,
-                ..
-            }
-        ) {
-            let elements = blocks
-                .checked_mul(config.block_size)
-                .and_then(|n| n.checked_mul(spec.shape[1]))
-                .and_then(|n| n.checked_mul(2))
-                .ok_or_else(|| Error::invalid("KV pool shape overflow"))?;
-            u32_size(elements)?;
-            // A zero-capacity pool has no storage; admission will reject its first KV page.
-            if blocks > 0 {
-                let pool_bytes = elements
-                    .checked_mul(element.bytes())
-                    .ok_or_else(|| Error::invalid("KV pool size overflow"))?;
-                kv_buffers.insert(spec.id, gpu.zeros_bytes(pool_bytes)?);
-            }
-        }
-    }
-    Ok(KvAllocation {
-        blocks,
-        buffers: kv_buffers,
-        element,
-        block_bytes: kv_block_bytes,
-    })
 }
 
 #[cfg(test)]

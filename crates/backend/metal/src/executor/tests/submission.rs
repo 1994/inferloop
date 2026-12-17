@@ -97,13 +97,13 @@ fn encoding_failure_rolls_back_a_batch_and_shared_cow_tails() -> Result<()> {
     backend.fork_sequence(StateId::ONE, second, 8)?;
     backend.gpu.synchronize();
     let before = backend.capture_execution_state()?;
-    let free = backend.kv.free_blocks();
+    let free = backend.arena.kv_free_blocks();
     let original = backend
-        .sequences
-        .get_mut(&second)
+        .arena
+        .sequence_mut(second)
         .ok_or_else(|| Error::invariant("fixture state"))?
         .probes
-        .replace(backend.gpu.zeros(1)?);
+        .replace(backend.gpu.upload_metal(&[0.0])?);
     let tasks = vec![
         plain_task(RequestId::ONE, StateId::ONE, vec![1, 2, 3, 5]),
         plain_task(RequestId::new(2)?, second, vec![1, 2, 3, 8]),
@@ -118,11 +118,11 @@ fn encoding_failure_rolls_back_a_batch_and_shared_cow_tails() -> Result<()> {
         .ok_or_else(|| Error::invariant("encoding failure expected"))?;
     assert_eq!(error.code, ErrorCode::InvalidInput);
     assert_eq!(backend.capture_execution_state()?, before);
-    assert_eq!(backend.kv.free_blocks(), free);
+    assert_eq!(backend.arena.kv_free_blocks(), free);
     backend.validate_state_ownership(&[(StateId::ONE, 8, 3), (second, 8, 3)])?;
     backend
-        .sequences
-        .get_mut(&second)
+        .arena
+        .sequence_mut(second)
         .ok_or_else(|| Error::invariant("fixture state"))?
         .probes = original;
     let mut ticket = backend.submit(
@@ -130,14 +130,19 @@ fn encoding_failure_rolls_back_a_batch_and_shared_cow_tails() -> Result<()> {
         &step(&program, &[second], 1)?,
         vec![plain_task(RequestId::new(2)?, second, vec![1, 2, 3, 8])],
     )?;
-    assert_eq!(backend.inflight_pins.len(), 1);
-    assert_eq!(backend.kv.references(backend.inflight_pins[0])?, 2);
+    assert_eq!(backend.arena.inflight_pins().len(), 1);
+    assert_eq!(
+        backend
+            .arena
+            .kv_references(backend.arena.inflight_pins()[0])?,
+        2
+    );
     backend.validate_state_ownership(&[(StateId::ONE, 8, 3), (second, 8, 4)])?;
     while backend.poll(&mut ticket)?.is_none() {
         assert!(Instant::now() < deadline);
         sleep(Duration::from_micros(100));
     }
-    assert_eq!(backend.inflight_pins, []);
+    assert_eq!(backend.arena.inflight_pins().len(), 0);
     backend.validate_state_ownership(&[(StateId::ONE, 8, 3), (second, 8, 4)])?;
     Ok(())
 }

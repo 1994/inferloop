@@ -3,7 +3,6 @@ use super::{MetalBackend, RestoredBlock, SavedSequence};
 use infer_core::{Error, ErrorCode, Result, StateId, TensorId};
 use infer_ir::{StateKind, TensorSpec, TensorStorage};
 use infer_state::blocks::BlockLease;
-use std::iter::once;
 use std::{collections::BTreeMap, collections::BTreeSet};
 
 impl MetalBackend {
@@ -58,7 +57,7 @@ impl MetalBackend {
             .iter()
             .filter(|l| !shared.contains_key(l))
             .count();
-        if needed > self.kv.free_blocks() {
+        if needed > self.arena.kv_free_blocks() {
             return Err(Error::new(
                 ErrorCode::Capacity,
                 "checkpoint KV pool exhausted",
@@ -130,15 +129,10 @@ impl MetalBackend {
         &self,
         states: &[(StateId, usize, usize)],
     ) -> Result<()> {
-        self.kv.check_owners(
-            self.sequences
-                .values()
-                .map(|s| s.blocks.as_slice())
-                .chain(once(self.inflight_pins.as_slice())),
-        )?;
-        if states.len() != self.sequences.len()
+        self.arena.check_kv_owners()?;
+        if states.len() != self.arena.sequences().len()
             || states.iter().any(|(id, cap, pos)| {
-                !self.sequences.get(id).is_some_and(|s| {
+                !self.arena.sequence(*id).is_some_and(|s| {
                     s.capacity == *cap
                         && s.tokens.len() == *pos
                         && s.blocks.len() == pos.div_ceil(self.config.block_size)

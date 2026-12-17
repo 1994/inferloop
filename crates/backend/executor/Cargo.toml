@@ -1,0 +1,18 @@
+[package]
+name = "infer-executor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+infer-core.workspace = true
+infer-gpu-api.workspace = true
+infer-ir.workspace = true
+infer-state.workspace = true
+
+[dev-dependencies]
+infer-backend-conformance.workspace = true

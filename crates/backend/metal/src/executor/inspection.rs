@@ -25,22 +25,18 @@ impl MetalBackend {
     }
     #[must_use]
     pub fn inspect(&self) -> ExecutionStats {
-        let reserved = self
-            .sequences
-            .values()
-            .map(|s| s.reserved_bytes)
-            .sum::<u64>();
+        let reserved = self.arena.reserved_bytes();
         let cache = self.kv_inspection();
-        let allocated = reserved + cache.active_blocks as u64 * self.kv_block_bytes;
+        let allocated = reserved + cache.active_blocks as u64 * self.arena.kv_block_bytes();
         ExecutionStats {
-            sequences: self.sequences.len(),
+            sequences: self.arena.sequences().len(),
             reserved_bytes: reserved,
             allocated_bytes: allocated,
             tokens_executed: self.tokens_executed,
             trace_dropped: self.trace_dropped,
-            prefix_hits: self.prefix_hits,
-            prefix_entries: self.kv.prefix_count(),
-            prefix_bytes: self.kv.prefix_bytes(),
+            prefix_hits: self.arena.prefix_hits(),
+            prefix_entries: self.arena.kv_prefix_count(),
+            prefix_bytes: self.arena.kv_prefix_bytes(),
             probe_samples: self.probes.len(),
             probe_dropped: self.probe_dropped,
             kv_cache: Some(cache),
@@ -80,7 +76,7 @@ impl MetalBackend {
     /// # Errors
     /// Returns a conflict error while work is in flight, or a capacity error if the probe budget is insufficient.
     pub fn enable_layer_probes(&mut self, bytes: u64) -> Result<()> {
-        if self.busy.is_some() || !self.sequences.is_empty() {
+        if self.busy.is_some() || !self.arena.sequences().is_empty() {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "configure Metal probes before admission",
@@ -97,6 +93,7 @@ impl MetalBackend {
             ));
         }
         self.config.probe_bytes = bytes;
+        self.arena.set_probe_bytes(bytes);
         self.probes.clear();
         self.probe_dropped = 0;
         Ok(())

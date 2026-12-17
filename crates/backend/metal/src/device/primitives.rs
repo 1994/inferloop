@@ -27,6 +27,19 @@ impl DeviceBuffer for MetalBuffer {
     }
 }
 
+impl MetalBuffer {
+    /// The raw Metal allocation, for kernel bindings and same-command-buffer blits inside the
+    /// Metal backend. Ownership remains with this shared `MetalBuffer` handle.
+    pub(crate) const fn raw(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    /// Wrap an allocation this device just created.
+    pub(crate) const fn from_buffer(buffer: Buffer, owner: DeviceIdentity) -> Self {
+        Self { buffer, owner }
+    }
+}
+
 /// A committed command buffer. Its queue retains it, and every resource it references, until
 /// it completes; dropping this handle changes nothing.
 pub struct MetalFence {
@@ -174,5 +187,22 @@ impl Device for MetalDevice {
             command.commit();
             completed(command)
         })
+    }
+}
+
+impl infer_executor::IdleBufferIo for MetalDevice {
+    fn clear_idle(&self, buffer: &MetalBuffer) -> Result<()> {
+        self.identity.check(buffer.owner, FOREIGN_BUFFER)?;
+        Self::clear_idle(&buffer.buffer)
+    }
+
+    fn write_u32_idle(&self, buffer: &MetalBuffer, offset: usize, values: &[u32]) -> Result<()> {
+        self.identity.check(buffer.owner, FOREIGN_BUFFER)?;
+        Self::write_indices_range_idle(&buffer.buffer, offset, values)
+    }
+
+    fn read_f32_idle(&self, buffer: &MetalBuffer, offset: usize, output: &mut [f32]) -> Result<()> {
+        self.identity.check(buffer.owner, FOREIGN_BUFFER)?;
+        Self::read_into_idle(&buffer.buffer, offset, output)
     }
 }

@@ -3,10 +3,8 @@ use super::{Checkpoint, MetalBackend, MetalDevice, RestoredBlock, SavedSequence,
 use infer_core::{Error, ErrorCode, Result};
 use infer_ir::{StateKind, TensorStorage};
 use infer_state::blocks::BlockLease;
-use metal::MTLCommandBufferStatus;
 use std::collections::BTreeMap;
 use std::mem::swap;
-use std::mem::take;
 
 /// Serialized checkpoint bytes tolerated per byte of resident device memory.
 const CHECKPOINT_SIZE_LIMIT_FACTOR: u64 = 16;
@@ -30,21 +28,25 @@ impl MetalBackend {
                 if existing.payload != payload || existing.tokens != tokens {
                     return Err(Error::invalid("shared checkpoint page payload differs"));
                 }
-                self.kv.retain(&[existing.lease])?;
+                self.arena.retain_kv_blocks(&[existing.lease])?;
                 existing.lease
             } else {
-                let lease = self.kv.allocate(1)?[0];
+                let lease = self.arena.allocate_kv_blocks(1)?[0];
                 for (id, data) in &payload {
                     let n = self.config.block_size * self.specs[id].shape[1];
-                    let plane = self.kv.capacity() * n;
+                    let plane = self.arena.kv_capacity() * n;
+                    let buffer = self
+                        .arena
+                        .kv_buffer(*id)
+                        .ok_or_else(|| Error::invariant("KV pool missing"))?;
                     MetalDevice::write_kv_idle(
-                        &self.kv_buffers[id],
+                        buffer.raw(),
                         self.kv_element,
                         lease.index as usize * n,
                         &data[..n],
                     )?;
                     MetalDevice::write_kv_idle(
-                        &self.kv_buffers[id],
+                        buffer.raw(),
                         self.kv_element,
                         plane + lease.index as usize * n,
                         &data[n..],
@@ -66,7 +68,7 @@ impl MetalBackend {
         for (at, l) in s.blocks.iter().enumerate() {
             s.table_mirror[at] = l.index;
         }
-        MetalDevice::write_indices_idle(&s.page_table, &s.table_mirror)?;
+        MetalDevice::write_indices_idle(s.page_table.raw(), &s.table_mirror)?;
         for spec in states {
             let data = &saved.tensors[&spec.id];
             if matches!(
@@ -78,13 +80,13 @@ impl MetalBackend {
             ) {
                 continue;
             }
-            s.tensors.insert(spec.id, self.gpu.upload(data)?);
+            s.tensors.insert(spec.id, self.gpu.upload_metal(data)?);
         }
         let mut hidden = vec![0.0; self.hidden_elements(capacity, readout)?];
         hidden[..saved.hidden.len()].copy_from_slice(&saved.hidden);
-        s.hidden = self.gpu.upload(&hidden)?;
+        s.hidden = self.gpu.upload_metal(&hidden)?;
         if !saved.logits.is_empty() {
-            s.logits = self.gpu.upload(&saved.logits)?;
+            s.logits = self.gpu.upload_metal(&saved.logits)?;
         }
         s.tokens.clone_from(&saved.tokens);
         Ok(s)
@@ -96,12 +98,7 @@ impl MetalBackend {
         &mut self,
         data: Option<&[u8]>,
     ) -> Result<()> {
-        if self.busy.is_some()
-            || self
-                .transfers
-                .iter()
-                .any(|c| c.status() != MTLCommandBufferStatus::Completed)
-        {
+        if self.busy.is_some() || self.arena.transfers_pending(&self.gpu)? {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "Metal command still in flight",
@@ -164,13 +161,11 @@ impl MetalBackend {
         let mut shared = BTreeMap::new();
         for (id, s) in &saved.sequences {
             let sequence = staged.restore_sequence(s, s.capacity, &mut shared)?;
-            staged.sequences.insert(*id, sequence);
+            staged.arena.insert_sequence(*id, sequence)?;
         }
-        self.sequences = take(&mut staged.sequences);
-        swap(&mut self.kv, &mut staged.kv);
-        swap(&mut self.kv_buffers, &mut staged.kv_buffers);
+        swap(&mut self.arena, &mut staged.arena);
         self.tokens_executed = saved.tokens_executed;
-        self.prefix_hits = saved.prefix_hits;
+        self.arena.set_prefix_hits(saved.prefix_hits);
         Ok(())
     }
 }

@@ -130,7 +130,7 @@ impl BackendProvider for MetalBackend {
         }
     }
     fn state_recipe(&self) -> Option<&infer_ir::StateRecipe> {
-        Some(&self.state_recipe)
+        Some(self.arena.state_recipe())
     }
     fn state_reservation_bytes(&self, request: StateReservation<'_>) -> Result<Option<u64>> {
         Ok(Some(
@@ -146,21 +146,17 @@ impl BackendProvider for MetalBackend {
         Ok(Some(self.config.memory_bytes.saturating_sub(used)))
     }
     fn kv_cache(&self) -> Option<KvCacheInspection> {
-        if self.kv_buffers.is_empty() {
-            None
-        } else {
+        if self.arena.has_kv() {
             Some(self.kv_inspection())
+        } else {
+            None
         }
     }
     fn state_page_growth(&self, state: StateId) -> Result<Option<PageGrowth>> {
-        if self.kv_buffers.is_empty() {
+        if !self.arena.has_kv() {
             return Ok(None);
         }
-        let s = self
-            .sequences
-            .get(&state)
-            .ok_or_else(|| Error::invalid("unknown KV sequence"))?;
-        Ok(Some(self.kv.page_growth(&s.blocks, s.tokens.len())?))
+        Ok(Some(self.arena.page_growth(state)?))
     }
     fn supports_recompute_preemption(&self) -> bool {
         true
@@ -169,25 +165,13 @@ impl BackendProvider for MetalBackend {
         features::feature(feature)
     }
     fn reusable_prefix_for(&self, state: StateId, tokens: &[u32], maximum: usize) -> usize {
-        if self.kv_buffers.is_empty() {
-            return 0;
-        }
-        let Some(sequence) = self.sequences.get(&state) else {
-            return 0;
-        };
-        self.kv.matched_tokens_where(tokens, maximum, |cache| {
-            sequence.readout != infer_ir::OutputReadout::Full
-                || cache.readout == infer_ir::OutputReadout::Full
-        })
+        self.arena.reusable_prefix_for(state, tokens, maximum)
     }
     fn reusable_prefix(&self, tokens: &[u32], maximum: usize) -> usize {
-        if self.kv_buffers.is_empty() {
-            return 0;
-        }
-        self.kv.matched_tokens(tokens, maximum)
+        self.arena.reusable_prefix(tokens, maximum)
     }
     fn reuse_prefix(&mut self, id: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
-        if self.kv_buffers.is_empty() {
+        if !self.arena.has_kv() {
             return Ok(0);
         }
         self.provider_reuse_prefix(id, tokens, maximum)
@@ -228,7 +212,7 @@ impl BackendProvider for MetalBackend {
 
     fn reserve_state(&mut self, id: StateId, request: StateReservation<'_>) -> Result<()> {
         self.provider_reserve_state_for(id, request.capacity_tokens, request.readout)?;
-        if let Some(sequence) = self.sequences.get_mut(&id) {
+        if let Some(sequence) = self.arena.sequence_mut(id) {
             sequence.session = request.session;
         }
         Ok(())
@@ -245,12 +229,7 @@ impl BackendProvider for MetalBackend {
                 "Metal completion must precede release",
             ));
         }
-        let s = self
-            .sequences
-            .remove(&id)
-            .ok_or_else(|| Error::invalid("unknown Metal state"))?;
-        self.kv.release(&s.blocks)?;
-        Ok(())
+        self.arena.release_sequence(id)
     }
 
     fn submit(
@@ -271,7 +250,7 @@ impl BackendProvider for MetalBackend {
     }
 
     fn recycle_output(&mut self, state: StateId, mut output: infer_ir::ModelOutput) -> Result<()> {
-        if let Some(sequence) = self.sequences.get_mut(&state) {
+        if let Some(sequence) = self.arena.sequence_mut(state) {
             output.hidden.append(&mut sequence.hidden_spares);
             if sequence.readback.is_none() {
                 sequence.readback = Some(output);

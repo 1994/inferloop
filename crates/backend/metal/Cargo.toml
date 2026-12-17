@@ -24,6 +24,7 @@ sha2.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 block.workspace = true
 infer-gpu-api.workspace = true
+infer-executor.workspace = true
 half.workspace = true
 metal.workspace = true
 objc.workspace = true
