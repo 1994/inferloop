@@ -8,8 +8,8 @@ use super::readout::OutputPool;
 use infer_core::{Error, ErrorCode, Result, StateId, TensorId};
 use infer_gpu_api::Device;
 use infer_ir::{
-    DataflowGraph, DeviceTimingSample, KvCacheInspection, ModelIr, ModelOutput, OutputReadout,
-    PageGrowth, StateRecipe, TaskOutput, TensorSpec,
+    DataflowGraph, DeviceTimingSample, ExecutionTiming, KvCacheInspection, ModelIr, ModelOutput,
+    OutputReadout, PageGrowth, StateRecipe, TaskOutput, TensorSpec, TimingSource,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -201,5 +201,14 @@ impl<D: IdleBufferIo> Executor<D> {
     #[must_use]
     pub fn device_timing(&self, ticket: &StepTicket<D>) -> Option<DeviceTimingSample> {
         self.flight.device_timing(ticket)
+    }
+
+    #[must_use]
+    pub fn completion_timing(
+        &self,
+        ticket: &StepTicket<D>,
+        source: TimingSource,
+    ) -> Option<ExecutionTiming> {
+        self.flight.completion_timing(&self.device, ticket, source)
     }
 }
