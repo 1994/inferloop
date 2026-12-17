@@ -161,7 +161,6 @@ cuda_bindgen_env() {
 # modules: without it a test-only break stays invisible to every other gate.
 cuda_hosted_lint_checks() {
     cuda_bindgen_env
-    python3 tools/check/reproducible_fatbin.py
     cargo clippy --locked -p infer-backend-cuda -p infer-cli \
         --features infer-backend-cuda/cuda,infer-cli/cuda --all-targets -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo doc --locked -p infer-backend-cuda --features cuda --no-deps

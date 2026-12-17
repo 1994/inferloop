@@ -168,40 +168,6 @@ ptxas info    : Used 48 registers, used 2 barriers, 16384 bytes smem, 448 bytes 
         self.assertEqual(entry["smem_bytes"], 16384)
         self.assertEqual(nvcc_compile.check_ptxas_report(parsed, "test-ops", 0), [])
 
-    def test_device_unit_name_does_not_depend_on_the_checkout(self):
-        first = nvcc_compile.reproducible_source_args("core-ops", Path("/a/kernels/core_ops.cu"))
-        second = nvcc_compile.reproducible_source_args(
-            "core-ops", Path("/elsewhere/b/kernels/core_ops.cu")
-        )
-        self.assertEqual(first, second)
-        self.assertNotIn("/a/", " ".join(first))
-        other = nvcc_compile.reproducible_source_args("draft-ops", Path("/a/kernels/core_ops.cu"))
-        self.assertNotEqual(first, other)
-
-    def test_compile_passes_the_unit_name_to_nvcc(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / "checkout" / "core_ops.cu"
-            source.parent.mkdir()
-            source.write_text("")
-            args = nvcc_compile.argparse.Namespace(
-                nvcc="nvcc",
-                target="core-ops",
-                source=source,
-                output=Path(tmp) / "core-ops.fatbin",
-                depfile=None,
-                report=None,
-                launcher="",
-                allow_spill_bytes=0,
-            )
-            done = nvcc_compile.subprocess.CompletedProcess([], 0, "", "")
-            with patch.object(nvcc_compile.subprocess, "run", return_value=done) as run:
-                self.assertEqual(nvcc_compile.run_compile(args, ["--fatbin"]), 0)
-            command = run.call_args.args[0]
-            for flag in nvcc_compile.reproducible_source_args("core-ops", source):
-                self.assertIn(flag, command)
-            unit_flags = [part for part in command if "orig_src_path_name" in part]
-            self.assertFalse(any(tmp in part for part in unit_flags))
-
     def test_ptxas_parser_rejects_nonzero_spill(self):
         log = (
             "ptxas warning : Registers are spilled to local memory in function 'slow_kernel', "

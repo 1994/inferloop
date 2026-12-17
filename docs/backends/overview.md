@@ -48,6 +48,19 @@ Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer
 
 编码器的 packed 双向 attention 有两个 cell：原生 FA2 tile 覆盖全部实例化的 head dim 与滑动窗口；CUTLASS FMHA 只声明 head dim 64、全注意力，并加载 `cutlass-fmha` 制品。编码器调优只在 CUTLASS cell 的几何接受该形状时把它的两档 tile 加入候选；它的归约顺序与原生 kernel 不同，所以按容差核验而不是逐位核验，是否选中由冷热两种状态的实测决定。缓存的调优记录以两个模块的内容摘要为键，任一模块变化都会重新测量。外部库头文件的 vendoring 与升级流程见 [kernel 源码说明](../../crates/backend/cuda-kernels/kernels/README.md)。
 
+编译器为每个属于目录 family 的算子绑定一个选择组（`CompiledOp.selection`，类型 `SelectionGroup`），并在编译期证明组内有可运行的 cell。选择组记下 family、算子运行的 phase，以及注意力的头数、head dim 与窗口：
+- decoder 算子的 phase 是 prefill 与 decode；verify 只在加载期选定推测草稿时才需要。
+- 双向编码器的线性层与注意力归入 encoder 两个 family，phase 为 encoder。
+
+编译期的证明对照只由设备能力导出的 `CellTarget`：只看架构，不探测驱动、厂商库与制品。它要求每个 phase 至少有一个 cell 接受这些约束，否则返回 Unsupported，并列出每个 cell 的原因。同一份程序被编译两次时结果一致。数值契约与 launch 几何（行数、KV 页大小）在加载期随权重与 KV 编码确定，由加载期解析把选择组收窄到每个 phase 一个 cell。后端没有声明该 family 时，selection 为空，不伪造选择组；没有目录的后端（如 Metal）也一样。family 与 profile 一样，是 `infer-ir` 中跨后端共享的固定集合。
+
+加载后的派发审计（`ExecutionProfileInspection.kernel_dispatches`）为每个桶记下它运行的 cell、框架与来源（`CellSource`）。审计按 lowering 的实际规则给每个变体列出候选 cell，派发只按设备事实在候选中取第一个合格者；目录再拿同一场景（family、phase、profile、KV 编码，注意力还带头数、head dim、行数、页大小与窗口）的首个合格 cell 作对照：
+- `baseline`：派发运行的就是目录的首选。
+- `selected`：派发按形状规则或实测选了另一个合格 cell，例如 prefill 里单独投影的 prompt-logits 行走矩阵-向量 kernel。
+- `ineligible`：目录判定该 cell 不能服务这一步，说明声明与派发不一致；启动报告对此逐桶告警。
+
+由实测决定的变体（channel FP8 的 cuBLASLt / MMA、NVFP4 的策略、窄 prompt 档、FP8 block GEMM、FP8 KV 的注意力 prefill）在审计读到调优结果之前不报 cell，所以报出的 cell 一定是实际运行的；尚无 cell 的实现（FP8 单行 decode、只有一个分区的单遍 decode、专家层、递推、分组整数权重、带相对偏置或 sink 的注意力）同样不报。`infer diagnose` 在每个桶后列出 cell 与来源。
+
 能力报告是同一份声明的投影：CUDA 的兼容性摘要每一行都是一组有序 cell（第一个为快路径），能力 tier 由 cell 是否能在该架构运行得出；PDL / cluster 这类不是实现的架构特性保留为显式条目。`infer diagnose` 列出每个 `(family, phase, profile)` 在本机的基线解析结果与被拒 cell 的原因。
 
 cell 由 `KernelCell::new` 加链式声明（`serves`、`reads_kv`、`accepts`、`loads`）构造，字段私有，只有这一种写法；未声明 phase 与 profile 的 cell 由目录校验拒绝。设备要求按后端各自判定（`CudaCellRequirements` 对照 `CudaTarget`），新后端增加一对要求与目标，不改通用求值。cell 只在目录声明文件中构造（`kernel_catalog` 模块与各后端的目录文件），其它生产代码不得引用 `KernelFramework`、不得自造 `CellId` 或 cell，由 `tools/check/layout.py` 检查。

@@ -14,21 +14,6 @@ use infer_ir::kernel_catalog::{
 };
 use infer_ir::{KvCacheEncoding, VendorLib};
 
-/// Dense and quantized linear projections.
-pub const PROJECTION: CellFamily = CellFamily::new("projection");
-/// Dense causal attention over the paged KV cache.
-pub const ATTENTION: CellFamily = CellFamily::new("attention");
-/// Block-sparse attention over selected KV blocks.
-pub const SPARSE_ATTENTION: CellFamily = CellFamily::new("sparse_attention");
-/// The fused draft-target input projection of a speculative draft.
-pub const DRAFT_FUSION: CellFamily = CellFamily::new("draft_fusion");
-/// Bidirectional vision encoder blocks.
-pub const ENCODER: CellFamily = CellFamily::new("encoder");
-/// Packed bidirectional attention of an encoder block.
-pub const ENCODER_ATTENTION: CellFamily = CellFamily::new("encoder_attention");
-/// Image decode-side preprocessing.
-pub const IMAGE_PREPROCESS: CellFamily = CellFamily::new("image_preprocess");
-
 /// Name of the build artifact holding the `FlashInfer` FA2 prefill kernels.
 pub const FLASHINFER_PREFILL_ARTIFACT: &str = "flashinfer-prefill";
 /// Name of the build artifact holding the CUTLASS fused multi-head attention kernels.
@@ -85,6 +70,12 @@ const PAGED_KV: &[KvCacheEncoding] = &[
     KvCacheEncoding::Bf16,
     KvCacheEncoding::Fp8E4m3,
 ];
+/// The only head width the `FlashInfer` QSA kernel is instantiated for.
+pub const QSA_HEAD_DIM: usize = 256;
+/// Most query heads one KV head of the QSA kernel serves.
+pub const QSA_MAX_QUERY_GROUP: usize = 16;
+/// Cache encodings the QSA kernel reads; others run the paged sparse kernel.
+const QSA_KV: &[KvCacheEncoding] = &[KvCacheEncoding::Fp8E4m3, KvCacheEncoding::Bf16];
 /// The FP16 `FlashInfer` profile serves FP8 target caches only.
 const FLASHINFER_F16_KV: &[KvCacheEncoding] = &[KvCacheEncoding::Fp8E4m3];
 
@@ -97,6 +88,8 @@ const DECODE: Phases = Phases::of(&[Phase::Decode]);
 const VERIFY: Phases = Phases::of(&[Phase::Verify]);
 const DRAFT: Phases = Phases::of(&[Phase::Draft]);
 const ENCODE: Phases = Phases::of(&[Phase::Encoder]);
+/// Single-row steps: decode, and the prompt-logits row a prefill projects on its own.
+const SINGLE_ROW: Phases = Phases::of(&[Phase::Prefill, Phase::Decode]);
 
 const BF16: &[NumericProfile] = &[NumericProfile::BF16];
 const FP16: &[NumericProfile] = &[NumericProfile::FP16];
@@ -144,7 +137,7 @@ const FP8_KV: &[KvCacheEncoding] = &[KvCacheEncoding::Fp8E4m3];
 
 pub const PROJECTION_BF16_CUBLAS: KernelCell = KernelCell::new(
     CellId::new("projection.bf16.cublas"),
-    PROJECTION,
+    CellFamily::PROJECTION,
     KernelFramework::Cublas,
     "cublas_dense",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8).calls(VendorLib::Cublas)),
@@ -153,7 +146,7 @@ pub const PROJECTION_BF16_CUBLAS: KernelCell = KernelCell::new(
 
 pub const PROJECTION_BF16_MMA: KernelCell = KernelCell::new(
     CellId::new("projection.bf16.mma"),
-    PROJECTION,
+    CellFamily::PROJECTION,
     KernelFramework::Aot,
     "proj_dense_bf16_mma (bf16 wmma)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -162,25 +155,27 @@ pub const PROJECTION_BF16_MMA: KernelCell = KernelCell::new(
 
 pub const PROJECTION_BF16_NARROW: KernelCell = KernelCell::new(
     CellId::new("projection.bf16.narrow"),
-    PROJECTION,
+    CellFamily::PROJECTION,
     KernelFramework::Aot,
     "proj_dense_bf16_mma_narrow",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
 .serves(PREFILL, BF16);
 
+/// The dense matrix-vector kernel serves every single-row step: decode, and the prompt-logits row
+/// of a prefill.
 pub const PROJECTION_BF16_GEMV: KernelCell = KernelCell::new(
     CellId::new("projection.bf16.gemv"),
-    PROJECTION,
+    CellFamily::PROJECTION,
     KernelFramework::Aot,
     "dense_gemv (mma.sync)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
-.serves(DECODE, BF16);
+.serves(SINGLE_ROW, BF16);
 
 pub const PROJECTION_FP8_BLOCK_NATIVE: KernelCell = KernelCell::new(
     CellId::new("projection.fp8_block.native"),
-    PROJECTION,
+    CellFamily::PROJECTION,
     KernelFramework::Aot,
     "proj_gemm_fp8_mma (native m16n8k32)",
     cuda(CudaCellRequirements::portable(NATIVE_FP8, CUDA_12_4)),
@@ -189,7 +184,7 @@ pub const PROJECTION_FP8_BLOCK_NATIVE: KernelCell = KernelCell::new(
 
 pub const PROJECTION_FP8_BLOCK_WMMA: KernelCell = KernelCell::new(
     CellId::new("projection.fp8_block.wmma"),
-    PROJECTION,
+    CellFamily::PROJECTION,
     KernelFramework::Aot,
     "proj_gemm_fp8_mma (bf16 wmma)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -198,7 +193,7 @@ pub const PROJECTION_FP8_BLOCK_WMMA: KernelCell = KernelCell::new(
 
 pub const PROJECTION_FP8_CHANNEL_CUBLASLT: KernelCell = KernelCell::new(
     CellId::new("projection.fp8_channel.cublaslt"),
-    PROJECTION,
+    CellFamily::PROJECTION,
     KernelFramework::CublasLt,
     "cublasLt_fp8",
     cuda(CudaCellRequirements::portable(NATIVE_FP8, CUDA_12_0).calls(VendorLib::CublasLt)),
@@ -207,7 +202,7 @@ pub const PROJECTION_FP8_CHANNEL_CUBLASLT: KernelCell = KernelCell::new(
 
 pub const PROJECTION_FP8_CHANNEL_MMA: KernelCell = KernelCell::new(
     CellId::new("projection.fp8_channel.mma"),
-    PROJECTION,
+    CellFamily::PROJECTION,
     KernelFramework::Aot,
     "proj_gemm_fp8_mma fallback",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -216,7 +211,7 @@ pub const PROJECTION_FP8_CHANNEL_MMA: KernelCell = KernelCell::new(
 
 pub const PROJECTION_FP8_GEMV_NATIVE: KernelCell = KernelCell::new(
     CellId::new("projection.fp8.gemv_native"),
-    PROJECTION,
+    CellFamily::PROJECTION,
     KernelFramework::Aot,
     "proj_gemv_fp8 (uint4 + hw cvt)",
     cuda(CudaCellRequirements::portable(NATIVE_FP8, CUDA_12_4)),
@@ -225,7 +220,7 @@ pub const PROJECTION_FP8_GEMV_NATIVE: KernelCell = KernelCell::new(
 
 pub const PROJECTION_FP8_GEMV_SOFTWARE: KernelCell = KernelCell::new(
     CellId::new("projection.fp8.gemv_software"),
-    PROJECTION,
+    CellFamily::PROJECTION,
     KernelFramework::Aot,
     "proj_gemv_fp8 (sw cvt)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -234,7 +229,7 @@ pub const PROJECTION_FP8_GEMV_SOFTWARE: KernelCell = KernelCell::new(
 
 pub const PROJECTION_NVFP4_CUBLASLT: KernelCell = KernelCell::new(
     CellId::new("projection.nvfp4.cublaslt"),
-    PROJECTION,
+    CellFamily::PROJECTION,
     KernelFramework::CublasLt,
     "cublasLt_fp4",
     cuda(CudaCellRequirements::portable(NATIVE_FP4, CUDA_12_8).calls(VendorLib::CublasLt)),
@@ -243,7 +238,7 @@ pub const PROJECTION_NVFP4_CUBLASLT: KernelCell = KernelCell::new(
 
 pub const PROJECTION_NVFP4_MMA: KernelCell = KernelCell::new(
     CellId::new("projection.nvfp4.mma"),
-    PROJECTION,
+    CellFamily::PROJECTION,
     KernelFramework::Aot,
     "proj_gemm_fp4_mma / decoded_bf16",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -252,7 +247,7 @@ pub const PROJECTION_NVFP4_MMA: KernelCell = KernelCell::new(
 
 pub const ATTENTION_PREFILL_FLASHINFER_BF16: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.flashinfer_bf16"),
-    ATTENTION,
+    CellFamily::ATTENTION,
     KernelFramework::FlashInfer,
     "flashinfer_prefill (tensor core)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -264,7 +259,7 @@ pub const ATTENTION_PREFILL_FLASHINFER_BF16: KernelCell = KernelCell::new(
 
 pub const ATTENTION_PREFILL_FLASHINFER_F16: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.flashinfer_f16"),
-    ATTENTION,
+    CellFamily::ATTENTION,
     KernelFramework::FlashInfer,
     "flashinfer_prefill fp16 (tensor core)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -276,7 +271,7 @@ pub const ATTENTION_PREFILL_FLASHINFER_F16: KernelCell = KernelCell::new(
 
 pub const ATTENTION_PREFILL_VECTOR_COMBINED: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.vector_combined"),
-    ATTENTION,
+    CellFamily::ATTENTION,
     KernelFramework::Aot,
     "attention_fp8_256 vector shared KV + combined pass",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -288,7 +283,7 @@ pub const ATTENTION_PREFILL_VECTOR_COMBINED: KernelCell = KernelCell::new(
 
 pub const ATTENTION_PREFILL_VECTOR: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.vector"),
-    ATTENTION,
+    CellFamily::ATTENTION,
     KernelFramework::Aot,
     "attention_fp8_256_vec_k vector shared KV",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -300,7 +295,7 @@ pub const ATTENTION_PREFILL_VECTOR: KernelCell = KernelCell::new(
 
 pub const ATTENTION_PREFILL_SHARED: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.shared"),
-    ATTENTION,
+    CellFamily::ATTENTION,
     KernelFramework::Aot,
     "attention_fp8_256 shared KV",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -312,7 +307,7 @@ pub const ATTENTION_PREFILL_SHARED: KernelCell = KernelCell::new(
 
 pub const ATTENTION_PREFILL_RUST_SIMT: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.rust_simt"),
-    ATTENTION,
+    CellFamily::ATTENTION,
     KernelFramework::Aot,
     "attention_fp8_256 exact SIMT",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -325,7 +320,7 @@ pub const ATTENTION_PREFILL_RUST_SIMT: KernelCell = KernelCell::new(
 /// The canonical prefill every attention node can run: cuTile SIMT compiled at load.
 pub const ATTENTION_PREFILL_CANONICAL: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.canonical"),
-    ATTENTION,
+    CellFamily::ATTENTION,
     KernelFramework::Aot,
     "canonical paged prefill",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -340,7 +335,7 @@ pub const ATTENTION_PREFILL_CANONICAL: KernelCell = KernelCell::new(
 /// to the canonical head width.
 pub const ATTENTION_DECODE_SPLIT_KV: KernelCell = KernelCell::new(
     CellId::new("attention.decode.split_kv"),
-    ATTENTION,
+    CellFamily::ATTENTION,
     KernelFramework::Aot,
     "split-KV paged decode + merge",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -355,7 +350,7 @@ pub const ATTENTION_DECODE_SPLIT_KV: KernelCell = KernelCell::new(
 /// query group must fit those rows, and each lane merges its own splits.
 pub const ATTENTION_VERIFY_GROUPED: KernelCell = KernelCell::new(
     CellId::new("attention.verify.grouped_split_kv"),
-    ATTENTION,
+    CellFamily::ATTENTION,
     KernelFramework::Aot,
     "grouped split-KV verify + per-lane merge",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -368,28 +363,36 @@ pub const ATTENTION_VERIFY_GROUPED: KernelCell = KernelCell::new(
     ..CANONICAL_GEOMETRY
 });
 
+/// `FlashInfer` sparse attention: one head width, a bounded query group, FP8 or BF16 caches.
 pub const SPARSE_ATTENTION_FLASHINFER_QSA: KernelCell = KernelCell::new(
     CellId::new("sparse_attention.flashinfer_qsa"),
-    SPARSE_ATTENTION,
+    CellFamily::SPARSE_ATTENTION,
     KernelFramework::FlashInfer,
     "flashinfer_qsa",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
 .serves(SPARSE_PHASES, BF16)
+.reads_kv(QSA_KV)
+.accepts(CellGeometry {
+    head_dims: DimSet::OneOf(&[QSA_HEAD_DIM]),
+    query_group: DimSet::UpTo(QSA_MAX_QUERY_GROUP),
+    ..CellGeometry::ANY
+})
 .loads(FLASHINFER_QSA_ARTIFACT);
 
 pub const SPARSE_ATTENTION_PAGED: KernelCell = KernelCell::new(
     CellId::new("sparse_attention.paged"),
-    SPARSE_ATTENTION,
+    CellFamily::SPARSE_ATTENTION,
     KernelFramework::Aot,
     "paged_sparse_fallback",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
-.serves(SPARSE_PHASES, BF16);
+.serves(SPARSE_PHASES, BF16)
+.reads_kv(PAGED_KV);
 
 pub const DRAFT_FUSION_BATCHED: KernelCell = KernelCell::new(
     CellId::new("draft_fusion.batched"),
-    DRAFT_FUSION,
+    CellFamily::DRAFT_FUSION,
     KernelFramework::Cublas,
     "draft_fusion (batched)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8).calls(VendorLib::Cublas)),
@@ -398,7 +401,7 @@ pub const DRAFT_FUSION_BATCHED: KernelCell = KernelCell::new(
 
 pub const DRAFT_FUSION_UNFUSED: KernelCell = KernelCell::new(
     CellId::new("draft_fusion.unfused"),
-    DRAFT_FUSION,
+    CellFamily::DRAFT_FUSION,
     KernelFramework::Aot,
     "unfused draft steps",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -407,7 +410,7 @@ pub const DRAFT_FUSION_UNFUSED: KernelCell = KernelCell::new(
 
 pub const ENCODER_OPS: KernelCell = KernelCell::new(
     CellId::new("encoder.ops"),
-    ENCODER,
+    CellFamily::ENCODER,
     KernelFramework::Aot,
     "encoder_ops + cublasGemmEx",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8).calls(VendorLib::Cublas)),
@@ -417,7 +420,7 @@ pub const ENCODER_OPS: KernelCell = KernelCell::new(
 /// The project's packed `FlashAttention-2` tiles: every instantiated head dimension and window.
 pub const ENCODER_ATTENTION_NATIVE: KernelCell = KernelCell::new(
     CellId::new("encoder_attention.native"),
-    ENCODER_ATTENTION,
+    CellFamily::ENCODER_ATTENTION,
     KernelFramework::Aot,
     "encoder_bidir_attn (FA2 tiles)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -432,7 +435,7 @@ pub const ENCODER_ATTENTION_NATIVE: KernelCell = KernelCell::new(
 /// list: full attention at `head_dim` 64, any head grouping.
 pub const ENCODER_ATTENTION_CUTLASS: KernelCell = KernelCell::new(
     CellId::new("encoder_attention.cutlass_fmha"),
-    ENCODER_ATTENTION,
+    CellFamily::ENCODER_ATTENTION,
     KernelFramework::Cutlass,
     "CUTLASS FMHA (sm80 mma.sync)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
@@ -447,7 +450,7 @@ pub const ENCODER_ATTENTION_CUTLASS: KernelCell = KernelCell::new(
 
 pub const IMAGE_PREPROCESS_FATBIN: KernelCell = KernelCell::new(
     CellId::new("image_preprocess.fatbin"),
-    IMAGE_PREPROCESS,
+    CellFamily::IMAGE_PREPROCESS,
     KernelFramework::Aot,
     "image_preprocess (fatbin)",
     cuda(CudaCellRequirements::portable(FATBIN_SM75, CUDA_11_8)),

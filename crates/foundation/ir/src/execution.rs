@@ -1,3 +1,4 @@
+use crate::kernel_catalog::SelectionGroup;
 use crate::{CapabilityRequirements, MediaPlan, PrecisionPlan};
 use infer_core::{DecisionId, KernelId, ModelId, OpId, ProgramId, RequestId, StateId, StepId};
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,10 @@ pub struct ExecutionIr {
 pub struct CompiledOp {
     pub op: OperationIr,
     pub kernel: KernelId,
+    /// The catalog cells the operation selects among, proven to run on the compile target;
+    /// absent when the backend declares no cells of the operation's family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SelectionGroup>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionProgram {

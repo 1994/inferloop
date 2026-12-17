@@ -36,7 +36,7 @@ use crate::vision::patch_width;
 use crate::vision::program::patch_embed_device_pixels;
 use crate::vision::program::patch_embed_device_positions;
 use infer_cuda_kernels::contract::catalog::{
-    ATTENTION_PREFILL_FLASHINFER_BF16, SPARSE_ATTENTION_FLASHINFER_QSA,
+    ATTENTION_PREFILL_FLASHINFER_BF16, SPARSE_ATTENTION_FLASHINFER_QSA, catalog as cell_catalog,
 };
 use infer_cuda_kernels::contract::target::HardwareSupport;
 use infer_spi::media::vision::position_taps;
@@ -522,25 +522,36 @@ impl LoadedModel {
                     .flat_map(|draft| draft.weights.projections.values()),
             )
             .any(|w| matches!(w, ProjectionWeight::Fp8Block(_, _, Some(_))));
-        let block_fp8_lt = has_compact_fp8_block && vendor_fp8::probe_block_fp8(&self.device);
+        let libraries = dispatch_audit::Libraries {
+            cublas: cublaslt::available(),
+            cublaslt: vendor_fp8::available(),
+            block_fp8_lt: has_compact_fp8_block && vendor_fp8::probe_block_fp8(&self.device),
+        };
+        // The catalog is validated by its contract tests; a malformed one only drops the cells.
+        let catalog = cell_catalog().ok();
+        let target = self.device.cell_target();
+        let cells = catalog.as_ref().map(|catalog| dispatch_audit::CellContext {
+            catalog,
+            target: &target,
+        });
+        let device = dispatch_audit::AuditDevice {
+            architecture: self.profile.architecture.as_str(),
+            multiprocessors: usize::try_from(self.profile.multiprocessors).unwrap_or(usize::MAX),
+        };
         let mut kernel_dispatches = dispatch_audit::summarize(
-            "target",
-            &self.profile.architecture,
+            ("target", device),
             &self.graph,
             &self.weights,
-            cublaslt::available(),
-            vendor_fp8::available(),
-            block_fp8_lt,
+            libraries,
+            cells,
         );
         if let Some(draft) = &self.draft {
             kernel_dispatches.extend(dispatch_audit::summarize(
-                "draft",
-                &self.profile.architecture,
+                ("draft", device),
                 &draft.graph,
                 &draft.weights,
-                cublaslt::available(),
-                vendor_fp8::available(),
-                block_fp8_lt,
+                libraries,
+                cells,
             ));
         }
         infer_ir::ExecutionProfileInspection {

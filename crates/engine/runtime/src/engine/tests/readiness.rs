@@ -41,6 +41,9 @@ fn base_profile(report: Option<CompileReport>) -> ExecutionProfileInspection {
                 count: 187,
                 fallback: false,
                 reason: None,
+                cell: None,
+                framework: None,
+                source: None,
             },
             KernelDispatchEntry {
                 graph: "target:decode".to_owned(),
@@ -50,6 +53,9 @@ fn base_profile(report: Option<CompileReport>) -> ExecutionProfileInspection {
                 count: 6,
                 fallback: false,
                 reason: None,
+                cell: None,
+                framework: None,
+                source: None,
             },
             KernelDispatchEntry {
                 graph: "target:prefill".to_owned(),
@@ -59,6 +65,9 @@ fn base_profile(report: Option<CompileReport>) -> ExecutionProfileInspection {
                 count: 61,
                 fallback: false,
                 reason: None,
+                cell: None,
+                framework: None,
+                source: None,
             },
         ],
         vendor_libraries: vec![

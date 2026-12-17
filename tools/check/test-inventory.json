@@ -21,13 +21,13 @@
     "backend/cuda-kernels": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 93,
+      "src_near": 95,
       "tests": 0
     },
     "backend/kernel-api": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 21,
+      "src_near": 23,
       "tests": 4
     },
     "backend/metal": {
@@ -100,7 +100,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 18,
-      "tests": 56
+      "tests": 59
     },
     "foundation/sampling": {
       "benches": 0,
@@ -123,7 +123,7 @@
     "model/compiler": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 12,
+      "src_near": 16,
       "tests": 0
     },
     "model/format": {
@@ -294,11 +294,11 @@
     }
   ],
   "totals": {
-    "all": 2040,
+    "all": 2051,
     "benches": 0,
-    "src": 1492,
+    "src": 1500,
     "src_inline": 0,
-    "src_near": 1492,
-    "tests": 548
+    "src_near": 1500,
+    "tests": 551
   }
 }

@@ -5,11 +5,6 @@ Invoked by CMake/Ninja custom commands for every `.cu -> .fatbin` build target:
 1. Executes `nvcc` (optionally wrapped in `sccache` / `ccache`) with `-MD -MF` dependency output.
 2. Parses `ptxas -v` diagnostics for every `(function, arch)` pair into a JSON report.
 3. Fails if any kernel spills registers to local memory above `--allow-spill-bytes` (default: 0).
-
-The device front ends name internal-linkage symbols (anonymous namespaces, static locals) after
-the translation unit's path. Left to nvcc that path is absolute, so the same source built in two
-checkouts gives different fatbin bytes, and every identity derived from those bytes, such as
-tuning records, changes with the checkout. The wrapper names the unit `<target>/<file>` instead.
 """
 
 from __future__ import annotations
@@ -115,12 +110,6 @@ def check_ptxas_report(parsed: dict, target: str, allow_spill_bytes: int) -> lis
     return failures
 
 
-def reproducible_source_args(target: str, source: Path) -> list[str]:
-    """Front-end flags that name the unit by target and file name instead of its absolute path."""
-    name = f"--orig_src_path_name={target}/{source.name}"
-    return [f"-Xcudafe={name}", f"-Xcicc={name}"]
-
-
 def run_compile(args: argparse.Namespace, nvcc_args: list[str]) -> int:
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -137,7 +126,6 @@ def run_compile(args: argparse.Namespace, nvcc_args: list[str]) -> int:
     cmd.append(args.nvcc)
     if depfile_path is not None:
         cmd.extend(["-MD", "-MF", str(depfile_path), "-MT", str(output_path)])
-    cmd.extend(reproducible_source_args(args.target, args.source))
     cmd.extend(nvcc_args)
     cmd.extend([str(args.source), "-o", str(output_path)])
 

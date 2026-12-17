@@ -73,7 +73,7 @@ pub fn geometry(heads: usize, kv_heads: usize, dim: usize, lanes: usize, window:
         query_heads: heads,
         kv_heads,
         head_dim: dim,
-        lanes,
+        lanes: Some(lanes),
         page_tokens: None,
         window: NonZeroUsize::new(window),
     };

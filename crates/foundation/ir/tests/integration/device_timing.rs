@@ -1,3 +1,4 @@
+use infer_ir::kernel_catalog::CellSource;
 use infer_ir::{
     CompileReport, CompiledRegionSummary, DeviceTimingConfig, DeviceTimingMode, DeviceTimingSample,
     DispatchTrack, ExecutionProfileInspection, KernelDispatchEntry, OpClass, PassSummary,
@@ -151,6 +152,9 @@ fn execution_profile_audit_fields_are_backward_compatible_and_round_trip() {
                 count: 28,
                 fallback: false,
                 reason: None,
+                cell: Some("projection.fp8_channel.cublaslt".to_owned()),
+                framework: Some("cublaslt".to_owned()),
+                source: Some(CellSource::Selected),
             },
             KernelDispatchEntry {
                 graph: "target".to_owned(),
@@ -160,6 +164,9 @@ fn execution_profile_audit_fields_are_backward_compatible_and_round_trip() {
                 count: 84,
                 fallback: true,
                 reason: Some("unbatched_fp8_expert".to_owned()),
+                cell: None,
+                framework: None,
+                source: None,
             },
         ],
         vendor_libraries: vec![

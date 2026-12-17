@@ -1,9 +1,19 @@
 //! Kernel extension contract.
-use infer_core::KernelId;
+use infer_core::{KernelId, Result};
+use infer_ir::kernel_catalog::KernelCatalog;
 use infer_ir::{BackendKind, CapabilityRequirements, Operation, PrecisionPlan};
 
 pub trait KernelProvider {
     fn kernels(&self) -> Vec<KernelRegistration>;
+
+    /// The cells this provider's backend chooses among, when it declares them. Compiled
+    /// operations of a declared family bind a selection group proven against this catalog.
+    ///
+    /// # Errors
+    /// Returns the catalog's validation error for a malformed declaration.
+    fn catalog(&self) -> Result<Option<KernelCatalog>> {
+        Ok(None)
+    }
 }
 #[derive(Debug, Clone)]
 pub struct KernelRegistration {
