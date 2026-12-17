@@ -296,7 +296,7 @@ fn verified(
     if let Some(accepted) = accepted {
         return Ok(if accepted { choice } else { key.baseline });
     }
-    let shape = [key.native.m, key.native.n, key.native.k];
+    let shape = key.native.shape.dims();
     let tile = capture::tile(key)?;
     let reference = Captured::new(device, weight, shape, tile, Choice::Gemv)?;
     let candidate = Captured::new(device, weight, shape, tile, choice)?;
@@ -361,7 +361,7 @@ impl TunableFamily for PoolDenseFamily<'_> {
     }
 
     fn is_persistable(&self, key: &Self::Key) -> bool {
-        key.native.driver_build.is_some()
+        key.native.is_persistable()
     }
 
     fn hardware_default(&self, _hw: &HardwareContext) -> Self::Choice {
@@ -434,7 +434,7 @@ struct Search<'a> {
 }
 impl Search<'_> {
     fn trial(&self, choice: Choice, order: MeasurementOrder) -> Result<Trial> {
-        let shape = [self.key.native.m, self.key.native.n, self.key.native.k];
+        let shape = self.key.native.shape.dims();
         let candidate = Captured::new(self.device, self.weight, shape, self.tile, choice)?;
         candidate.run(self.device)?;
         let expected = if choice.native_family() || choice.prompt_family() {
@@ -465,7 +465,7 @@ pub(super) fn tune(
     key: Key,
     session: &ResidentTuningSession,
 ) -> Result<Option<Entry>> {
-    let shape = [key.native.m, key.native.n, key.native.k];
+    let shape = key.native.shape.dims();
     let tile = capture::tile(&key)?;
     session.plan_projection(kind(tile), shape, search_trials_for(key.baseline, shape))?;
     let _search = session.projection_search()?;

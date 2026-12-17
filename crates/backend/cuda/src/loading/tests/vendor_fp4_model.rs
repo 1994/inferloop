@@ -275,7 +275,7 @@ fn live_budget_completes_uncached_down_shapes() -> Result<()> {
         assert!(
             !search::records::<ResidentGemmKey, GemmConfig>(&before, FAMILY)
                 .iter()
-                .any(|e| e.key.m == m && e.key.n == 5120 && e.key.k == 17408),
+                .any(|e| e.key.shape.m == m && e.key.shape.n == 5120 && e.key.shape.k == 17408),
             "fixture must really remove the live down shape before this fresh process"
         );
     }
@@ -285,7 +285,7 @@ fn live_budget_completes_uncached_down_shapes() -> Result<()> {
     for m in [64, 1024] {
         let entry = search::records::<ResidentGemmKey, GemmConfig>(&table, FAMILY)
             .into_iter()
-            .find(|e| e.key.m == m && e.key.n == 5120 && e.key.k == 17408)
+            .find(|e| e.key.shape.m == m && e.key.shape.n == 5120 && e.key.shape.k == 17408)
             .ok_or_else(|| {
                 Error::invalid(format!("missing completed actual-weight search at M={m}"))
             })?;
@@ -364,7 +364,11 @@ fn tuned_swiglu_preserves_short_checkpoint_bits() -> Result<()> {
             search::records::<ResidentGemmKey, GemmConfig>(&table, swiglu::FAMILY)
                 .iter()
                 .any(|entry| {
-                    [entry.key.m as u64, entry.key.n as u64, entry.key.k as u64] == shape
+                    [
+                        entry.key.shape.m as u64,
+                        entry.key.shape.n as u64,
+                        entry.key.shape.k as u64,
+                    ] == shape
                         && entry.evidence.exact_candidates_verified
                         && !entry.evidence.trials.is_empty()
                 }),

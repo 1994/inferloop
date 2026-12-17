@@ -316,23 +316,35 @@ const EVIDENCE_COLUMNS: usize = 4;
 
 fn report_line(family: &str, record: &Value) -> String {
     let key = record.get("key");
-    // Families key the geometry directly or through the projection key they extend; the
-    // qualification families key a named shape.
-    let geometry = key
-        .and_then(|key| key.get("native").filter(|native| native.get("m").is_some()))
-        .or(key);
-    let shape = if geometry.is_some_and(|geometry| geometry.get("m").is_some()) {
-        ["m", "n", "k"]
-            .map(|axis| {
-                geometry
-                    .and_then(|geometry| geometry.get(axis))
-                    .map_or_else(|| "?".to_owned(), Value::to_string)
-            })
-            .join("x")
-    } else {
-        key.and_then(|key| key.get("shape"))
-            .map_or_else(|| "?".to_owned(), Value::to_string)
-    };
+    // Projection families key `m`/`n`/`k` in their scenario's shape, directly or through the
+    // native projection key they extend; other families key a named shape.
+    let geometry = key.and_then(|key| {
+        let native = key.get("native");
+        [
+            native.and_then(|native| native.get("shape")),
+            native,
+            key.get("shape"),
+            Some(key),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|candidate| candidate.get("m").is_some())
+    });
+    let shape = geometry.map_or_else(
+        || {
+            key.and_then(|key| key.get("shape"))
+                .map_or_else(|| "?".to_owned(), Value::to_string)
+        },
+        |geometry| {
+            ["m", "n", "k"]
+                .map(|axis| {
+                    geometry
+                        .get(axis)
+                        .map_or_else(|| "?".to_owned(), Value::to_string)
+                })
+                .join("x")
+        },
+    );
     let selected = record
         .get("selected")
         .map_or_else(|| "?".to_owned(), Value::to_string);

@@ -189,18 +189,25 @@ fn stored_records_replace_their_key_and_keep_what_this_build_cannot_read() {
 fn the_report_lists_every_record_with_its_confirmation() {
     let (evidence, _) = search(&[(1, 1.1), (2, 1.3), (3, 1.01)], &[(2, 1.25)]);
     let record = Record {
-        key: serde_json::json!({ "native": { "m": 4, "n": 64, "k": 4096 }, "tile": [4, 256] }),
+        key: serde_json::json!({
+            "native": { "shape": { "m": 4, "n": 64, "k": 4096 } },
+            "tile": [4, 256],
+        }),
         evidence: evidence.unwrap(),
     };
     let mut table = TilingTable::default();
     let records = table.records.entry("family".into()).or_default();
     records.push(serde_json::to_value(&record).unwrap());
     records.push(serde_json::json!({ "written": "by a newer build" }));
+    let mut direct = serde_json::to_value(&record).unwrap();
+    direct["key"] = serde_json::json!({ "shape": { "m": 8, "n": 32, "k": 256 } });
+    records.push(direct);
     let report = report(&table);
     let lines: Vec<_> = report.lines().collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 4);
     assert_eq!(lines[1], "family\t4x64x4096\t2\t1.250\t1.250\t3\t0");
     assert_eq!(lines[2], "family\t?\t?\t?\t?\tunknown\tunknown");
+    assert_eq!(lines[3], "family\t8x32x256\t2\t1.250\t1.250\t3\t0");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 use super::*;
-use crate::tuning::resident_gemm::PairedTimes;
+use crate::tuning::resident_gemm::{PairedTimes, gemm_protocol};
+use crate::tuning::scope::DeviceScope;
 use crate::tuning::search::{self, Evidence};
 use crate::tuning::{MIN_REPS, TilingTable};
 
@@ -39,17 +40,16 @@ fn entry() -> Entry {
         })
         .collect();
     Entry {
-        key: ResidentGemmKey {
-            hardware: "synthetic-profile".into(),
-            driver_version: 1,
-            driver_build: Some("test-build".into()),
-            kernel_schema: "unit-fixture".into(),
-            kernel_fingerprint: "frozen-IR".into(),
-            activation_mode: "nvfp4-swiglu".into(),
-            m: 128,
-            n: 256,
-            k: 768,
-        },
+        key: ResidentGemmKey::scoped(
+            DeviceScope {
+                hardware: "synthetic-profile".into(),
+                driver_version: 1,
+                driver_build: Some("test-build".into()),
+            },
+            "frozen-IR".into(),
+            &gemm_protocol(capture::SCHEMA, capture::MODE),
+            [128, 256, 768].into(),
+        ),
         evidence: Evidence {
             selected: config(),
             exact_candidates_verified: true,
@@ -115,18 +115,12 @@ fn cache_rejects_tampered_samples_and_unsupported_kernel_variants() {
     assert!(!valid(&changed));
 }
 #[test]
-fn old_cache_migrates_and_fused_evidence_round_trips() {
+fn old_cache_has_no_records_and_fused_evidence_round_trips() {
     let old: TilingTable = serde_json::from_str(r#"{"device":"legacy","entries":[]}"#).unwrap();
     assert!(search::records::<ResidentGemmKey, GemmConfig>(&old, FAMILY).is_empty());
-    // The former section stored the same fields, spelling the trial's choice `config`.
-    let mut former = serde_json::to_value(entry()).unwrap();
-    for trial in former["trials"].as_array_mut().unwrap() {
-        let choice = trial.as_object_mut().unwrap().remove("choice").unwrap();
-        trial["config"] = choice;
-    }
-    let migrated: TilingTable =
-        serde_json::from_value(serde_json::json!({ "resident_swiglu": [former] })).unwrap();
-    let encoded = serde_json::to_string(&migrated).unwrap();
+    let stored: TilingTable =
+        serde_json::from_value(serde_json::json!({ "records": { FAMILY: [entry()] } })).unwrap();
+    let encoded = serde_json::to_string(&stored).unwrap();
     let restored: TilingTable = serde_json::from_str(&encoded).unwrap();
     let found = search::lookup(&restored, FAMILY, &entry().key, valid).unwrap();
     assert_eq!(found.evidence.selected, config());

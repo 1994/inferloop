@@ -60,7 +60,9 @@ fn prefill_projection_shape_ab() -> StdResult<(), Box<dyn StdError>> {
         let entry = search::records::<ResidentGemmKey, GemmConfig>(&table_data, FAMILY)
             .into_iter()
             .find(|entry| {
-                entry.key.m == shape[0] && entry.key.n == shape[1] && entry.key.k == shape[2]
+                entry.key.shape.m == shape[0]
+                    && entry.key.shape.n == shape[1]
+                    && entry.key.shape.k == shape[2]
             })
             .ok_or_else(|| Error::invariant("missing projection tuning entry"))?;
         assert_eq!(entry.evidence.selected, selected);

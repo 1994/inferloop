@@ -2,7 +2,7 @@ use super::super::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEn
 use super::super::hardware::HardwareContext;
 use super::super::measure::{MIN_REPS, MeasurementOrder, paired_times};
 use super::super::search::{Evidence, Record, Trial};
-use super::super::store::{SCHEMA_VERSION, TilingTable, TuningStore};
+use super::super::store::{SCHEMA_VERSION, TilingTable, TuningStore, update_table};
 use crate::device::{DeviceProfile, device_error};
 use infer_core::Result;
 use infer_cuda_kernels::contract::target::{Arch, CUDA_12_8};
@@ -181,6 +181,19 @@ fn engine_respects_autotune_flag_budget_and_versioned_persistence() -> Result<()
     assert_eq!(outcome.choice, 42);
     assert_eq!(outcome.source, ResolutionSource::ProcessMemo);
     assert_eq!(family.measure_calls, 1);
+    Ok(())
+}
+
+#[test]
+fn rewriting_an_older_table_stamps_the_current_layout_and_drops_former_sections() -> Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.0.join("tuning.json");
+    let older = r#"{"schema_version": 2, "records": {}, "resident_gemm": [{"key": {}}]}"#;
+    write(&path, older).map_err(device_error)?;
+    assert!(update_table(Some(&path), |_| {}));
+    let saved = TilingTable::load(&path)?;
+    assert_eq!(saved.schema_version, SCHEMA_VERSION);
+    assert!(saved.records.is_empty());
     Ok(())
 }
 

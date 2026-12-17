@@ -1,4 +1,7 @@
+use super::capture::{MODE, SCHEMA};
 use super::*;
+use crate::tuning::resident_gemm::gemm_protocol;
+use crate::tuning::scope::DeviceScope;
 use crate::tuning::search::Evidence;
 use crate::tuning::{MIN_REPS, TilingTable, projection_budget::SearchBudget};
 
@@ -23,17 +26,16 @@ fn trial(choice: Choice, order: MeasurementOrder) -> Trial {
 fn entry() -> Entry {
     Entry {
         key: Key {
-            native: ResidentGemmKey {
-                hardware: "synthetic-device".into(),
-                driver_version: 1,
-                driver_build: Some("test-driver".into()),
-                kernel_schema: "pool-dense-test".into(),
-                kernel_fingerprint: "frozen-kernel-identity".into(),
-                activation_mode: "f32-bf16-pooled-dense".into(),
-                m: 24,
-                n: 64,
-                k: 4096,
-            },
+            native: ResidentGemmKey::scoped(
+                DeviceScope {
+                    hardware: "synthetic-device".into(),
+                    driver_version: 1,
+                    driver_build: Some("test-driver".into()),
+                },
+                "frozen-kernel-identity".into(),
+                &gemm_protocol(SCHEMA, MODE),
+                [24, 64, 4096].into(),
+            ),
             tile: [4, 256],
             baseline: Choice::Native,
         },
@@ -87,7 +89,7 @@ fn cache_rejects_timing_tampering_and_single_cache_state_winners() {
 #[test]
 fn legacy_fallback_never_newly_promotes_tensor_core_arithmetic() {
     let mut small = entry();
-    small.key.native.m = 4;
+    small.key.native.shape.m = 4;
     small.key.baseline = Choice::Gemv;
     small.evidence.selected = Choice::Shared;
     small.evidence.trials.remove(0);
@@ -137,17 +139,6 @@ fn old_cache_migrates_and_crossover_evidence_round_trips() {
         serde_json::from_str(&serde_json::to_string(&table).unwrap()).unwrap();
     let found = search::lookup(&restored, FAMILY, &entry().key, Entry::valid).unwrap();
     assert_eq!(found.evidence.selected, Choice::Gemv);
-}
-#[test]
-fn records_from_before_the_shared_protocol_keep_their_selection() {
-    // The former section stored the same fields, so its entries load as records unchanged.
-    let legacy = serde_json::json!({ "resident_pool_dense": [entry()] });
-    let table: TilingTable = serde_json::from_value(legacy).unwrap();
-    let found = search::lookup(&table, FAMILY, &entry().key, Entry::valid).unwrap();
-    assert_eq!(found.evidence.selected, Choice::Gemv);
-    let rewritten = serde_json::to_value(&table).unwrap();
-    assert!(rewritten.get("resident_pool_dense").is_none());
-    assert_eq!(rewritten["records"][FAMILY][0]["selected"], "Gemv");
 }
 #[test]
 fn budget_counts_actual_tile_geometries_once_and_tracks_completion() {

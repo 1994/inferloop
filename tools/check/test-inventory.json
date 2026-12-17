@@ -270,7 +270,7 @@
     "attention-gate": 1,
     "cuda-bench": 27,
     "cuda-device": 251,
-    "cuda-model": 84,
+    "cuda-model": 85,
     "cuda-nvjpeg": 3,
     "linux-numa": 2,
     "postgres": 3,

@@ -1,6 +1,6 @@
 //! Persist only complete FP4 Lt performance confirmations; live-weight proofs stay model-local.
 use super::resident_gemm::{
-    GemmConfig, MeasurementOrder, PairedTimes, ResidentGemmKey, times_valid,
+    GemmConfig, MeasurementOrder, PairedTimes, ResidentGemmKey, native_protocol, times_valid,
 };
 use super::search;
 use super::{MIN_CONFIRM_SPEEDUP, resolve_table};
@@ -41,12 +41,8 @@ impl Entry {
     pub(crate) fn valid(&self) -> bool {
         self.key.schema == SCHEMA
             && !self.key.pack_fingerprint.is_empty()
-            && self
-                .key
-                .native
-                .driver_build
-                .as_ref()
-                .is_some_and(|s| !s.is_empty())
+            && self.key.native.current(&native_protocol())
+            && self.key.native.is_persistable()
             && self.trials.len() == 2
             && self.trials[0].order == MeasurementOrder::BaselineFirst
             && self.trials[1].order == MeasurementOrder::CandidateFirst
@@ -59,7 +55,7 @@ impl Entry {
     }
 }
 pub(crate) fn cached(path: Option<&Path>, key: &Key) -> Result<bool> {
-    if key.native.driver_build.is_none() {
+    if !key.native.is_persistable() {
         return Ok(false);
     }
     let Some(table) = resolve_table(path)? else {

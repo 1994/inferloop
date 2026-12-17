@@ -1,7 +1,10 @@
 //! Cache completeness, identity isolation and old-table compatibility without CUDA.
-use super::super::nvfp4_lt::{Entry, Key, SCHEMA, Trial, cached, save};
+use super::super::nvfp4_lt::{Entry, FAMILY, Key, SCHEMA, Trial, cached, save};
 use crate::device::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
-use crate::tuning::resident_gemm::{GemmConfig, MeasurementOrder, PairedTimes, ResidentGemmKey};
+use crate::tuning::resident_gemm::{
+    GemmConfig, MeasurementOrder, PairedTimes, ResidentGemmKey, native_protocol,
+};
+use crate::tuning::scope::DeviceScope;
 use crate::tuning::{MIN_REPS, TilingTable};
 use std::env::temp_dir;
 use std::process::id;
@@ -35,17 +38,16 @@ impl Drop for Temp {
 }
 fn entry() -> Entry {
     let key = Key {
-        native: ResidentGemmKey {
-            hardware: "unit-device".into(),
-            driver_version: 13000,
-            driver_build: Some("unit-driver".into()),
-            kernel_schema: "unit-native".into(),
-            kernel_fingerprint: "unit-native-kernel".into(),
-            activation_mode: "nvfp4-w4a4-block16".into(),
-            m: 1024,
-            n: 5120,
-            k: 17408,
-        },
+        native: ResidentGemmKey::scoped(
+            DeviceScope {
+                hardware: "unit-device".into(),
+                driver_version: 13000,
+                driver_build: Some("unit-driver".into()),
+            },
+            "unit-native-kernel".into(),
+            &native_protocol(),
+            [1024, 5120, 17408].into(),
+        ),
         baseline: GemmConfig::baseline(1024),
         library: LibraryIdentity {
             lt_version: 130_800,
@@ -110,12 +112,12 @@ fn qualification_roundtrip_preserves_other_sections_and_identity() -> TestResult
     ] {
         let mut other = e.key.clone();
         match field {
-            "driver" => other.native.driver_build = Some("different".into()),
-            "native" => other.native.kernel_fingerprint.push('!'),
+            "driver" => other.native.device.driver_build = Some("different".into()),
+            "native" => other.native.kernels.push('!'),
             "pack" => other.pack_fingerprint.push('!'),
             "library" => other.library.lt_version += 1,
             "algorithm" => other.algorithm.id += 1,
-            "shape" => other.native.m += 128,
+            "shape" => other.native.shape.m += 128,
             _ => other.schema.push('!'),
         }
         assert!(!cached(Some(&path), &other)?, "identity {field}");
@@ -154,18 +156,18 @@ fn partial_forged_or_duplicate_qualifications_are_not_reused() -> TestResult {
                     speedup: 0.5,
                 }
             }
-            _ => bad.key.native.driver_build = None,
+            _ => bad.key.native.device.driver_build = None,
         }
         assert!(!bad.valid(), "{damage}");
         assert!(!save(Some(&path), &bad));
-        let former = serde_json::json!({ "resident_fp4_lt": [bad] });
-        fs::write(&path, serde_json::to_vec(&former)?)?;
+        let stored = serde_json::json!({ "records": { FAMILY: [bad] } });
+        fs::write(&path, serde_json::to_vec(&stored)?)?;
         if damage != "driver" {
             assert!(cached(Some(&path), &e.key).is_err(), "{damage}");
         }
     }
-    let former = serde_json::json!({ "resident_fp4_lt": [e.clone(), e] });
-    fs::write(&path, serde_json::to_vec(&former)?)?;
+    let duplicated = serde_json::json!({ "records": { FAMILY: [e.clone(), e] } });
+    fs::write(&path, serde_json::to_vec(&duplicated)?)?;
     assert!(cached(Some(&path), &e.key).is_err());
     Ok(())
 }
