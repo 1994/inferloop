@@ -26,7 +26,7 @@ impl MetalBackend {
     #[must_use]
     pub fn inspect(&self) -> ExecutionStats {
         let reserved = self.executor.arena.reserved_bytes();
-        let cache = self.kv_inspection();
+        let cache = self.executor.arena.kv_inspection();
         let allocated =
             reserved + cache.active_blocks as u64 * self.executor.arena.kv_block_bytes();
         ExecutionStats {
