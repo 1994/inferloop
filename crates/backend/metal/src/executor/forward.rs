@@ -142,13 +142,17 @@ impl MetalBackend {
         };
         let caps = BackendProvider::capabilities(self);
         let precision = inferred_precision(&self.weight_formats);
-        let (plan, report) =
-            infer_compiler::plan_graph(Some(&self.model), &self.graph, &precision, &caps)?;
-        let mut prepared = Vec::with_capacity(self.graph.nodes.len());
+        let (plan, report) = infer_compiler::plan_graph(
+            Some(&self.executor.model),
+            &self.executor.graph,
+            &precision,
+            &caps,
+        )?;
+        let mut prepared = Vec::with_capacity(self.executor.graph.nodes.len());
         for entry in &plan.steps {
             match &entry.step {
                 &PlanStep::Single { node } => {
-                    prepared.push(self.prepare_node(&self.graph.nodes[node], pages)?);
+                    prepared.push(self.prepare_node(&self.executor.graph.nodes[node], pages)?);
                 }
                 PlanStep::Fused(region) => {
                     self.prepare_region(region.as_ref(), pages, &mut prepared)?;
@@ -156,7 +160,7 @@ impl MetalBackend {
             }
         }
         self.kernel_dispatches =
-            summarize_dispatches(&self.graph.nodes, &prepared, &self.weight_formats);
+            summarize_dispatches(&self.executor.graph.nodes, &prepared, &self.weight_formats);
         self.compile_report = Some(report);
         self.forward_nodes = prepared;
         Ok(())
@@ -182,9 +186,11 @@ impl MetalBackend {
                 }
             }
             FusedRegionKind::LastRowHead(chain) => {
-                let mut linear = self.prepare_node(&self.graph.nodes[chain.linear_node], pages)?;
+                let mut linear =
+                    self.prepare_node(&self.executor.graph.nodes[chain.linear_node], pages)?;
                 linear.head = Some(HeadRow::Last);
-                let mut logits = self.prepare_node(&self.graph.nodes[chain.logits_node], pages)?;
+                let mut logits =
+                    self.prepare_node(&self.executor.graph.nodes[chain.logits_node], pages)?;
                 logits.head = Some(HeadRow::Chained);
                 prepared.push(linear);
                 prepared.push(logits);
@@ -193,7 +199,7 @@ impl MetalBackend {
             | FusedRegionKind::SiblingProjections(_)
             | FusedRegionKind::ElementwiseChain(_) => {
                 for &member in &region.nodes {
-                    prepared.push(self.prepare_node(&self.graph.nodes[member], pages)?);
+                    prepared.push(self.prepare_node(&self.executor.graph.nodes[member], pages)?);
                 }
             }
         }
@@ -217,13 +223,14 @@ impl MetalBackend {
             return Err(Error::unsupported("Metal forward binding capacity"));
         }
         let head = self
+            .executor
             .graph
             .logits
             .is_some_and(|id| node.outputs.contains(&id))
             .then_some(HeadRow::Last);
         let (mut inputs, storage) = self.bind(bound)?;
         let outputs = self.outputs(&node.outputs);
-        let mut args = NodeArgs::lower(node, &self.specs, &storage, pages)?;
+        let mut args = NodeArgs::lower(node, &self.executor.specs, &storage, pages)?;
         if let NodeArgs::ExpertLinear(expert) = &mut args
             && let Some(scales) = bound
                 .get(EXPERT_BANK_SLOT)
@@ -266,7 +273,7 @@ impl MetalBackend {
         storage.push(StorageEncoding::F32);
         let outputs = self.outputs(&node.outputs);
         let dispatches = self.dispatches(
-            NodeArgs::lower(node, &self.specs, &storage, pages)?,
+            NodeArgs::lower(node, &self.executor.specs, &storage, pages)?,
             &outputs,
         )?;
         Ok(self.forward_node(inputs, dispatches, None, None, indirect))
@@ -276,8 +283,10 @@ impl MetalBackend {
     fn prepare_fused(&self, run: &FusedRun) -> Result<ForwardNode> {
         let (inputs, storage) = self.bind(&run.inputs())?;
         let outputs = self.outputs(&[run.output()]);
-        let dispatches =
-            self.dispatches(NodeArgs::lower_fused(run, &self.specs, &storage)?, &outputs)?;
+        let dispatches = self.dispatches(
+            NodeArgs::lower_fused(run, &self.executor.specs, &storage)?,
+            &outputs,
+        )?;
         Ok(self.forward_node(inputs, dispatches, None, None, Vec::new()))
     }
 
@@ -585,10 +594,11 @@ impl MetalBackend {
             greedy,
         } = readout;
         let hidden = self
+            .executor
             .graph
             .hidden
             .ok_or_else(|| Error::invariant("compiled hidden"))?;
-        let hidden_width = self.model.embedding_width();
+        let hidden_width = self.executor.model.embedding_width();
         let source = &self.scratch[self.slots[&hidden]];
         if matches!(s.readout, OutputReadout::Pooled(Pooling::Mean)) {
             let width = super::u32_size(hidden_width)?;
@@ -645,16 +655,17 @@ impl MetalBackend {
         }
         if logits {
             let id = self
+                .executor
                 .graph
                 .logits
                 .ok_or_else(|| Error::invariant("compiled logits"))?;
             MetalDevice::copy_range(
                 command,
                 &self.scratch[self.slots[&id]],
-                row * self.model.vocab_size,
+                row * self.executor.model.vocab_size,
                 s.logits.raw(),
                 0,
-                self.model.vocab_size,
+                self.executor.model.vocab_size,
             )?;
             if let Some(slot) = greedy {
                 self.encode_greedy(command, &self.scratch[self.slots[&id]], row, slot)?;
@@ -672,7 +683,7 @@ impl MetalBackend {
         slot: usize,
     ) -> Result<()> {
         let args = GreedyTokenArgs {
-            vocab: super::u32_size(self.model.vocab_size)?,
+            vocab: super::u32_size(self.executor.model.vocab_size)?,
             slot: super::u32_size(slot)?,
         };
         let threads = MAX_SIMDGROUPS * SIMD_LANES;

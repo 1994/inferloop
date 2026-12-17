@@ -114,7 +114,8 @@ impl MetalBackend {
     }
 
     fn recurrent_nodes(&self) -> usize {
-        self.graph
+        self.executor
+            .graph
             .nodes
             .iter()
             .filter(|node| {
@@ -126,7 +127,7 @@ impl MetalBackend {
     }
 
     const fn ple_config(&self) -> Option<&PleNgram> {
-        self.model.ple.as_ref()
+        self.executor.model.ple.as_ref()
     }
 
     /// Stage one pass's PLE n-gram rows into `step_tables`, returning their byte offset.
@@ -236,9 +237,9 @@ impl MetalBackend {
         let rows = self.step_tables.push(&words)?;
         let runs_offset = self.step_tables.push(&run_words)?;
         let ple_offset = self.stage_ple_rows(runs)?;
-        let mut states = Vec::with_capacity(self.graph.nodes.len());
+        let mut states = Vec::with_capacity(self.executor.graph.nodes.len());
         let mut resident = Vec::new();
-        for node in &self.graph.nodes {
+        for node in &self.executor.graph.nodes {
             if matches!(node.op, TensorOp::PleEmbed { .. }) {
                 states.push(ple_offset);
                 continue;
@@ -290,7 +291,7 @@ impl MetalBackend {
         runs: &[PassRun<'_>],
     ) -> Result<usize> {
         let single = runs.len() == 1;
-        let encoder_batch = self.model.backbone == BackboneKind::Encoder;
+        let encoder_batch = self.executor.model.backbone == BackboneKind::Encoder;
         if !single && !encoder_batch && runs.iter().any(|run| run.chunk.len() != 1) {
             return Err(Error::invariant(
                 "a multi-sequence pass covers one row per sequence",
@@ -298,7 +299,7 @@ impl MetalBackend {
         }
         let rows = super::u32_size(runs.iter().map(|run| run.chunk.len()).sum())?;
         let run_count = super::u32_size(runs.len())?;
-        let logits = self.graph.logits.is_some()
+        let logits = self.executor.graph.logits.is_some()
             && runs.iter().any(|run| {
                 run.chunk.end == run.task.tokens.len()
                     && !matches!(
@@ -319,6 +320,7 @@ impl MetalBackend {
             hazards: take(&mut self.hazards),
         };
         for (index, ((node, prepared), compiled)) in self
+            .executor
             .graph
             .nodes
             .iter()
@@ -360,10 +362,11 @@ impl MetalBackend {
                     MetalDevice::copy_range(
                         command,
                         &self.scratch[self.slots[&node.outputs[0]]],
-                        row * self.model.hidden_size,
+                        row * self.executor.model.hidden_size,
                         probes,
-                        (position * self.model.mixers.len() + layer) * self.model.hidden_size,
-                        self.model.hidden_size,
+                        (position * self.executor.model.mixers.len() + layer)
+                            * self.executor.model.hidden_size,
+                        self.executor.model.hidden_size,
                     )?;
                 }
             }

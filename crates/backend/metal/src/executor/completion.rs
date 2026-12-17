@@ -12,7 +12,6 @@ impl MetalBackend {
             timer,
             commands,
             gpu,
-            graph,
             config,
             ..
         } = self;
@@ -22,6 +21,7 @@ impl MetalBackend {
             completion_pool,
             probes,
             greedy,
+            graph,
             ..
         } = executor;
         flight.poll(

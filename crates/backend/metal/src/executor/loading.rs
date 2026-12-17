@@ -15,8 +15,8 @@ use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result, TensorId, enter_step};
 use infer_executor::KvElement;
 use infer_executor::{
-    COMPLETION_POOL_SIZE, Executor, GREEDY_WORDS, MAX_TICKET_TASKS, OutputPool, ProbeRing,
-    StateArena, StateArenaConfig, StepFlight, allocate_kv,
+    COMPLETION_POOL_SIZE, Executor, GREEDY_WORDS, MAX_TICKET_TASKS, ModelBinding, OutputPool,
+    ProbeRing, StateArena, StateArenaConfig, StepFlight, allocate_kv,
 };
 use infer_format::HostTensor;
 use infer_gpu_api::Device;
@@ -461,14 +461,10 @@ impl MetalBackend {
             ple_words: Vec::new(),
             resources: infer_spi::ResourcePool::new(RESOURCE_POOL_CAPACITY)?,
             gpu,
-            model,
-            graph,
-            specs,
             weights: weights.buffers,
             weight_formats: weights.formats,
             expert_scales: weights.expert_scales,
             load_plan: weights.plan,
-            identity: weights.identity,
             slots,
             scratch,
             scratch_bytes,
@@ -480,6 +476,12 @@ impl MetalBackend {
                 OutputPool::new(COMPLETION_POOL_SIZE, MAX_TICKET_TASKS),
                 probes,
                 greedy,
+                ModelBinding {
+                    model,
+                    graph,
+                    specs,
+                    identity: weights.identity,
+                },
                 kv_element,
             )?,
             traces: VecDeque::new(),

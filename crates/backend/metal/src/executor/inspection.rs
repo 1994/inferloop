@@ -17,7 +17,7 @@ impl MetalBackend {
     }
     #[must_use]
     pub const fn model(&self) -> &ModelIr {
-        &self.model
+        &self.executor.model
     }
     #[must_use]
     pub fn device_name(&self) -> &str {
@@ -49,7 +49,7 @@ impl MetalBackend {
         self.traces
             .iter()
             .filter_map(|op| {
-                let node = self.graph.nodes.get(op.node)?;
+                let node = self.executor.graph.nodes.get(op.node)?;
                 Some(OpTrace {
                     request: op.request,
                     step: op.step,

@@ -12,7 +12,7 @@ impl MetalBackend {
             ));
         }
         let checkpoint = Checkpoint {
-            identity: self.identity.clone(),
+            identity: self.executor.identity.clone(),
             sequences: self
                 .executor
                 .arena
@@ -24,8 +24,8 @@ impl MetalBackend {
                         capture_sequence(
                             &self.gpu,
                             &self.executor.arena,
-                            &self.specs,
-                            &self.model,
+                            &self.executor.specs,
+                            &self.executor.model,
                             self.executor.kv_element(),
                             sequence,
                         )?,

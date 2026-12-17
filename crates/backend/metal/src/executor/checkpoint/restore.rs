@@ -33,7 +33,7 @@ impl MetalBackend {
         }
         let saved: Checkpoint =
             serde_json::from_slice(data).map_err(|e| Error::invalid(e.to_string()))?;
-        if saved.identity != self.identity
+        if saved.identity != self.executor.identity
             || saved.block_size != self.config.block_size
             || saved.pool_blocks >= u32::MAX as usize
             || saved
@@ -75,15 +75,14 @@ impl MetalBackend {
         let mut staged = self.fresh()?;
         let mut shared = BTreeMap::new();
         {
-            let Self {
-                gpu,
+            let Self { gpu, executor, .. } = &mut staged;
+            let element = executor.kv_element();
+            let Executor {
+                arena,
                 model,
                 specs,
-                executor,
                 ..
-            } = &mut staged;
-            let element = executor.kv_element();
-            let Executor { arena, .. } = executor;
+            } = executor;
             for (id, saved_sequence) in &saved.sequences {
                 let sequence = infer_executor::restore_sequence(
                     gpu,

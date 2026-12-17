@@ -13,15 +13,15 @@ impl MetalBackend {
             ));
         }
         Self::assemble(
-            self.model.clone(),
-            self.graph.clone(),
+            self.executor.model.clone(),
+            self.executor.graph.clone(),
             self.gpu.clone(),
             loading::ResidentWeights {
                 buffers: self.weights.clone(),
                 formats: self.weight_formats.clone(),
                 expert_scales: self.expert_scales.clone(),
                 plan: self.load_plan.clone(),
-                identity: self.identity.clone(),
+                identity: self.executor.identity.clone(),
             },
             self.ple_table.clone(),
             self.config.clone(),

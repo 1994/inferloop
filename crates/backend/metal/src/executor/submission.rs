@@ -41,7 +41,7 @@ impl MetalBackend {
                 .sequence(task.state)
                 .is_some_and(|sequence| sequence.probes.is_some())
         });
-        if self.model.backbone == BackboneKind::Encoder {
+        if self.executor.model.backbone == BackboneKind::Encoder {
             let limit = self.config.prefill_chunk_tokens;
             let mut batch: Vec<PassRun<'_>> = Vec::new();
             let mut rows = 0usize;
