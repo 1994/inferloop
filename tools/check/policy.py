@@ -264,7 +264,8 @@ UNSAFE_BUDGET = {
     "tools/bench/attention/src/device.rs": 1,
     "tools/bench/cpu/src/allocator.rs": 9,
     # Unified CUDA AOT driver/runtime/contract layer.
-    "crates/backend/cuda-kernels/src/aot/driver.rs": 122,
+    # Includes `cuLaunchHostFunc`, the only way to wake a fence owner on completion.
+    "crates/backend/cuda-kernels/src/aot/driver.rs": 128,
     "crates/backend/cuda-kernels/src/aot/runtime.rs": 13,
     "crates/backend/cuda-kernels/src/aot/runtime/events.rs": 1,
     "crates/backend/cuda-kernels/src/aot/runtime/handles.rs": 2,
@@ -302,7 +303,8 @@ UNSAFE_BUDGET = {
     "crates/backend/cuda-cutile/src/tile/projection/dense_gemv.rs": 2,
     "crates/backend/cuda-cutile/src/tile/projection/grouped_int_dot.rs": 1,
     "crates/backend/cuda-cutile/src/tile/runtime.rs": 17,
-    "crates/backend/cuda-cutile/src/tile/runtime/events.rs": 5,
+    # Includes the host-callback launch behind fence wakers.
+    "crates/backend/cuda-cutile/src/tile/runtime/events.rs": 6,
     "crates/backend/cuda-cutile/src/tile/runtime/handles.rs": 3,
     "crates/backend/cuda-cutile/src/tile/runtime/info.rs": 4,
     "crates/backend/cuda-cutile/src/tile/runtime/launch.rs": 8,

@@ -17,11 +17,12 @@ use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::mem::size_of_val;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::result::Result as StdResult;
 use std::slice;
 use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock, TryLockError};
 
 /// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
 const ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
@@ -148,6 +149,9 @@ type EventSync = unsafe extern "C" fn(CuEvent) -> CuResult;
 type EventElapsed = unsafe extern "C" fn(*mut f32, CuEvent, CuEvent) -> CuResult;
 type MemAllocHost = unsafe extern "C" fn(*mut *mut c_void, usize) -> CuResult;
 type MemFreeHost = unsafe extern "C" fn(*mut c_void) -> CuResult;
+/// A host function the driver calls on its own thread once a stream reaches it.
+type HostFunction = unsafe extern "C" fn(*mut c_void);
+type LaunchHostFunc = unsafe extern "C" fn(CuStream, HostFunction, *mut c_void) -> CuResult;
 
 struct Driver {
     _library: Library,
@@ -191,6 +195,7 @@ struct Driver {
     event_elapsed: EventElapsed,
     mem_alloc_host: MemAllocHost,
     mem_free_host: MemFreeHost,
+    launch_host_func: LaunchHostFunc,
 }
 
 impl Driver {
@@ -243,6 +248,7 @@ impl Driver {
             event_elapsed: symbol(&library, b"cuEventElapsedTime\0")?,
             mem_alloc_host: symbol(&library, b"cuMemAllocHost_v2\0")?,
             mem_free_host: symbol(&library, b"cuMemFreeHost\0")?,
+            launch_host_func: symbol(&library, b"cuLaunchHostFunc\0")?,
             _library: library,
         })
     }
@@ -286,6 +292,10 @@ struct Session {
     handle: CuDevice,
     context: CuContext,
     stream: CuStream,
+    /// Held for writing while the stream captures. A host callback queued during a capture would
+    /// become a graph node that frees its closure on every replay, so queuing one only proceeds
+    /// under a read share.
+    capture_gate: RwLock<()>,
 }
 
 impl Session {
@@ -348,6 +358,7 @@ impl Device {
             handle,
             context,
             stream: ptr::null_mut(),
+            capture_gate: RwLock::new(()),
         };
         session.bind()?;
         let mut stream = ptr::null_mut();
@@ -429,6 +440,10 @@ impl Device {
     /// mode always ends, so the stream stays usable after an error.
     pub fn capture(&self, record: impl FnOnce(&Recording<'_>) -> Result<()>) -> Result<Graph> {
         let session = &self.session;
+        let capturing = session
+            .capture_gate
+            .write()
+            .map_err(|_| Error::invariant("CUDA capture gate poisoned"))?;
         session.bind()?;
         // SAFETY: the stream belongs to this session and its context is current.
         let status =
@@ -443,6 +458,7 @@ impl Device {
         let mut graph = ptr::null_mut();
         // SAFETY: the stream entered capture mode above; `graph` is writable.
         let status = unsafe { (session.driver.end_capture)(session.stream, &raw mut graph) };
+        drop(capturing);
         // A failed capture may still return a graph; `Graph` owns and destroys it either way.
         let mut owned = Graph {
             session: Arc::clone(session),
@@ -642,6 +658,39 @@ impl Device {
         let status = unsafe {
             (self.session.driver.memcpy_dtoh)(destination, address, bytes, self.session.stream)
         };
+        self.session.driver.check(status)
+    }
+
+    /// Run `callback` on a driver thread once everything enqueued on this stream before it has
+    /// completed. The stream waits while it runs, so it must be short and must not call CUDA.
+    /// After a stream fault the driver may never call it.
+    /// # Errors
+    /// Returns the driver's refusal, in which case `callback` is dropped without running.
+    /// Also refuses while the stream captures, including from inside the capture.
+    pub fn after_completion(&self, callback: Box<dyn FnOnce() + Send>) -> Result<()> {
+        let idle = match self.session.capture_gate.try_read() {
+            Ok(idle) => idle,
+            Err(TryLockError::WouldBlock) => {
+                return Err(Error::invalid("host callback on a capturing CUDA stream"));
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(Error::invariant("CUDA capture gate poisoned"));
+            }
+        };
+        self.session.bind()?;
+        // The trait object is a fat pointer, so it travels as a thin pointer to its box.
+        let data = Box::into_raw(Box::new(callback)).cast::<c_void>();
+        // SAFETY: the stream is live and its context current; `run_host_callback` takes
+        // ownership of `data` exactly once, and only when the launch is accepted.
+        let status = unsafe {
+            (self.session.driver.launch_host_func)(self.session.stream, run_host_callback, data)
+        };
+        if status != 0 {
+            // SAFETY: the driver refused the launch, so it never calls the callback and `data`
+            // is still the box leaked above.
+            drop(unsafe { Box::from_raw(data.cast::<Box<dyn FnOnce() + Send>>()) });
+        }
+        drop(idle);
         self.session.driver.check(status)
     }
 
@@ -1101,6 +1150,16 @@ impl Function {
     }
 }
 
+/// Run and free a callback [`Device::after_completion`] handed to the driver.
+unsafe extern "C" fn run_host_callback(data: *mut c_void) {
+    // SAFETY: `data` is the box `after_completion` leaked for an accepted launch, and the driver
+    // calls each host function once.
+    let callback = unsafe { Box::from_raw(data.cast::<Box<dyn FnOnce() + Send>>()) };
+    // A panic must not unwind into the driver. A callback that panicked has not published its
+    // completion, which its owner's bounded wait already tolerates, so the payload is dropped.
+    drop(catch_unwind(AssertUnwindSafe(callback)));
+}
+
 /// A driver event for device timing; dropping it destroys it.
 pub struct Event {
     session: Arc<Session>,
@@ -1138,7 +1197,7 @@ impl Event {
     /// Whether everything recorded before this event's last record has completed.
     /// # Errors
     /// Fails on driver errors other than `CUDA_ERROR_NOT_READY`.
-    pub(crate) fn query(&self) -> Result<bool> {
+    pub fn query(&self) -> Result<bool> {
         self.session.bind()?;
         // SAFETY: `self.event` is live while `self` is alive and its context is current.
         let status = unsafe { (self.session.driver.event_query)(self.event) };
@@ -1154,7 +1213,7 @@ impl Event {
     /// Wait until everything recorded before this event's last record has completed.
     /// # Errors
     /// Returns the driver's failure.
-    pub(crate) fn synchronize(&self) -> Result<()> {
+    pub fn synchronize(&self) -> Result<()> {
         self.session.bind()?;
         // SAFETY: `self.event` is live while `self` is alive and its context is current.
         let status = unsafe { (self.session.driver.event_sync)(self.event) };
