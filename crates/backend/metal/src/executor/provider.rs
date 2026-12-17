@@ -172,11 +172,8 @@ impl BackendProvider for MetalBackend {
     }
 
     fn completion_timing(&self, ticket: &MetalTicket) -> Option<ExecutionTiming> {
-        self.executor.flight.completion_timing(
-            &self.executor.device,
-            &ticket.0,
-            TimingSource::MetalGpu,
-        )
+        self.executor
+            .completion_timing(&ticket.0, TimingSource::MetalGpu)
     }
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
         self.executor.execution_graph(model)
