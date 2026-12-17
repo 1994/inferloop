@@ -163,7 +163,10 @@ KERNEL_CATALOG_TOKENS = (
     (re.compile(r"\bCellId::new\s*\("), "name cells only in a catalog declaration"),
     (re.compile(r"\bKernelCell::new\s*\("), "declare cells only in a catalog"),
     (re.compile(r"\bCellFamily::new\s*\("), "name cell families only in a catalog"),
-    (re.compile(r"\bScratchFormula::(?:Staging|Partials)\b"), "declare cell scratch only in a catalog"),
+    (
+        re.compile(r"\bScratchFormula::(?:Staging|Partials)\b"),
+        "declare cell scratch only in a catalog",
+    ),
 )
 # Admission prices attention scratch from the formulas the cells declare, never from the kernels'
 # partition and row bounds, so a kernel layout change cannot leave the quote behind.
