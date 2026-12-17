@@ -2347,7 +2347,17 @@ fn fatbin_projection_probe_and_metadata_ops_parity() {
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_identity_and_jit_parity() {
     let (device, arch) = Device::open(0).expect("CUDA device");
-    let check = |ids: Vec<String>| assert!(ids[0].starts_with("fatbin:"));
+    // Every identity names the build's kernel binaries, so a record measured against other
+    // fatbins never matches.
+    // Every identity names the kernel binaries it measured, as a 128-bit digest.
+    let digest = |id: &str| {
+        id.strip_prefix("fatbin:")
+            .and_then(|rest| rest.split(':').next())
+            .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    };
+    let check = |ids: Vec<String>| {
+        assert!(!ids.is_empty() && ids.iter().all(|id| digest(id)));
+    };
     check(recurrent_wy(&device, [2, 4, 16, 8], 2, &[1, 2]).expect("rw"));
     check(fp8_candidates(&device, [1, 16, 32], &[16], &[16], 16).expect("f8"));
     let fp4 = Fp4Search {
@@ -2395,21 +2405,15 @@ fn fatbin_projection_identity_and_jit_parity() {
         tile: 16,
         blocks: 4,
     };
-    assert!(
-        greedy_reductions(&device, &greedy_p)
-            .expect("gr")
-            .starts_with("fatbin:")
-    );
+    assert!(digest(&greedy_reductions(&device, &greedy_p).expect("gr")));
     let sw_p = Fp4ScalePlan {
         rows: 128,
         outputs: 128,
         columns: 64,
     };
-    assert!(
-        fp4_scale_swizzle(&device, &sw_p, 1024)
-            .expect("sw")
-            .starts_with("fatbin:")
-    );
+    assert!(digest(
+        &fp4_scale_swizzle(&device, &sw_p, 1024).expect("sw")
+    ));
     if !matches!(
         arch,
         Arch::Sm70 | Arch::Sm75 | Arch::Sm80 | Arch::Sm86 | Arch::Sm89
