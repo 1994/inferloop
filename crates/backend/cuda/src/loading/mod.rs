@@ -67,7 +67,7 @@ use crate::{
 use infer_core::{Error, ModelId, Result, enter_step};
 use infer_ir::{
     BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, KvCacheEncoding,
-    Mixer, ModelIr, PrecisionPlan, Topology,
+    Mixer, ModelIr, PrecisionPlan, StateRecipe, Topology,
 };
 use infer_models::{ModelRegistry, QuantizedPackage};
 use infer_spi::ImagePreprocessing;
@@ -194,6 +194,7 @@ impl LoadOptions {
 struct Draft {
     graph: DataflowGraph,
     weights: ProgramWeights,
+    state_recipe: StateRecipe,
 }
 
 /// Immutable shared model resources. CUDA graphs retain weights independently of this factory.
@@ -209,6 +210,8 @@ pub struct LoadedModel {
     dflash2: Option<Arc<DraftWeights>>,
     /// The draft's admission quote, read without naming its implementation.
     draft_quote: Option<Arc<dyn DraftQuote>>,
+    /// Compiled physical state layout for admission and the KV page ledger.
+    state_recipe: StateRecipe,
     /// Resident weights for a bidirectional PLE encoder, absent for autoregressive decoders.
     encoder: Option<Arc<EncoderWeights>>,
     /// Host-mapped Engram/PLE table and pinned uploader, present for Qwen4 models with PLE.
@@ -648,6 +651,8 @@ impl LoadedModel {
             draft.as_mut(),
         )?;
         let requirements = package.imported.requirements.clone();
+        let state_recipe =
+            budget::compile_state_recipe(&package.imported.model, &package.graph, &weights)?;
         let vision = bind_vision_phase(&device, &mut package, options.media.vision())?;
         let towers = bind_towers_phase(&device, &mut package, options.media)?;
         let imported = package.imported.clone();
@@ -677,6 +682,7 @@ impl LoadedModel {
             draft,
             dflash2,
             draft_quote,
+            state_recipe,
             encoder: None,
             ple,
             vision,
@@ -730,6 +736,7 @@ impl LoadedModel {
         let weights = bindings::empty_weights(&device, options);
         let requirements = package.imported.requirements.clone();
         let imported = package.imported.clone();
+        let state_recipe = budget::empty_state_recipe(&package.imported.model)?;
         Ok(Self {
             device,
             profile,
@@ -739,6 +746,7 @@ impl LoadedModel {
             draft: None,
             dflash2: None,
             draft_quote: None,
+            state_recipe,
             encoder: Some(encoder),
             ple: None,
             vision: None,
@@ -1042,7 +1050,7 @@ impl LoadedModel {
         {
             return Ok(None);
         }
-        SlotPool::new(
+        SlotPool::new_with_block_bytes(
             &self.device,
             &draft.graph,
             &draft.weights,
@@ -1051,6 +1059,7 @@ impl LoadedModel {
             self.model.hidden_size,
             (self.model.vocab_size, 0),
             kv_tokens,
+            Some(draft.state_recipe.kv_block_bytes()?),
         )
         .map(Some)
     }
@@ -1184,7 +1193,7 @@ impl LoadedModel {
         kv_tokens: Option<usize>,
     ) -> Result<SlotPool> {
         self.validate_capacity(capacity)?;
-        SlotPool::new(
+        SlotPool::new_with_block_bytes(
             &self.device,
             &self.graph,
             &self.weights,
@@ -1193,6 +1202,7 @@ impl LoadedModel {
             self.model.hidden_size,
             (self.model.vocab_size, self.speculation_width()),
             kv_tokens,
+            Some(self.state_recipe.kv_block_bytes()?),
         )
     }
 }

@@ -6,6 +6,39 @@ use infer_core::{Error, Result};
 const STATE_MEMORY_CLASSES: usize = 3;
 
 impl StateRecipe {
+    /// Bytes of one physical KV block over every paged KV region.
+    ///
+    /// This is the page-ledger unit and does not depend on a sequence capacity or readout.
+    /// # Errors
+    /// Rejects a non-fixed, zero-width or overflowing KV block region.
+    pub fn kv_block_bytes(&self) -> Result<u64> {
+        if self.block_size == 0 {
+            return Err(Error::invalid("zero page size"));
+        }
+        self.regions
+            .iter()
+            .filter(|region| region.memory == StateMemory::KvBlock)
+            .try_fold(0_u64, |bytes, region| {
+                let StateExtent::Fixed(elements) = region.extent else {
+                    return Err(Error::invalid("KV block region must be fixed"));
+                };
+                let elements = u64::try_from(elements)
+                    .map_err(|_| Error::invalid("physical region bytes overflow"))?;
+                let bytes_per_block = elements
+                    .checked_mul(
+                        u64::try_from(region.element_bytes)
+                            .map_err(|_| Error::invalid("physical region bytes overflow"))?,
+                    )
+                    .ok_or_else(|| Error::invalid("physical region bytes overflow"))?;
+                if region.element_bytes == 0 {
+                    return Err(Error::invalid("physical region shape overflow"));
+                }
+                bytes
+                    .checked_add(bytes_per_block)
+                    .ok_or_else(|| Error::invalid("state size overflow"))
+            })
+    }
+
     /// # Errors
     /// Rejects capacities outside the compiled contract or overflowing sizes.
     pub fn layout(&self, capacity: usize, readout: OutputReadout) -> Result<StateLayout> {

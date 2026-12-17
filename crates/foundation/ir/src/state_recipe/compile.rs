@@ -1,5 +1,5 @@
 use super::{StateExtent, StateMemory, StateRecipe, StateRegion, StateRegionKind, StateReset};
-use crate::{DataflowGraph, Head, ModelIr, StateKind, TensorStorage};
+use crate::{DataflowGraph, Head, ModelIr, StateKind, TensorSpec, TensorStorage};
 use infer_core::{Error, Result};
 
 /// Region slots reserved beyond per-tensor regions when pre-allocating the region list;
@@ -10,6 +10,25 @@ const ID_ELEMENT_BYTES: usize = size_of::<u32>();
 
 /// Stored element width of BF16 pooled sparse-indexer keys, in bytes.
 const SPARSE_INDEX_ELEMENT_BYTES: usize = 2;
+
+/// Which non-tensor state regions a recipe describes.
+///
+/// A backend that owns its readout, token, page-table and host-mirror storage outside the
+/// recipe sets `auxiliary` to `false`, so the recipe describes only the graph tensors it
+/// physically owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateRecipeOptions {
+    /// Whether hidden/logits/tokens/page-table/probes and host mirrored regions are described.
+    pub auxiliary: bool,
+    /// Stored width of auxiliary hidden, logits and probe regions.
+    pub element_bytes: usize,
+    /// Whether device probe rows are described (requires `auxiliary`).
+    pub probes: bool,
+    /// Stored width of one host block lease entry.
+    pub lease_bytes: usize,
+    /// Raw-key rows a sparse-index state keeps outside its paged key pool.
+    pub sparse_ring_rows: Option<usize>,
+}
 
 impl StateRecipe {
     /// Compile the backend's actual storage width, which can differ from graph compute precision.
@@ -32,26 +51,73 @@ impl StateRecipe {
         {
             return Err(Error::invalid("invalid physical state recipe dimensions"));
         }
-        let mut regions = Vec::with_capacity(graph.tensors.len() + AUXILIARY_REGION_RESERVE);
-        Self::compile_tensors(
+        let options = StateRecipeOptions {
+            auxiliary: true,
+            element_bytes,
+            probes,
+            lease_bytes,
+            sparse_ring_rows: None,
+        };
+        Self::compile_with(
+            model,
             graph,
             block_size,
-            [element_bytes, kv_element_bytes],
+            |_| element_bytes,
+            |_| kv_element_bytes,
+            options,
+        )
+    }
+
+    /// Compile with per-tensor stored widths and an explicit choice of auxiliary regions.
+    ///
+    /// `state_width` sizes every state tensor except attention KV pages, which use `kv_width`;
+    /// a sparse-index raw ring (when requested) is sized as a state tensor.
+    /// # Errors
+    /// Rejects malformed state shapes, zero widths, zero capacities and overflowing physical
+    /// dimensions.
+    pub fn compile_with(
+        model: &ModelIr,
+        graph: &DataflowGraph,
+        block_size: usize,
+        state_width: impl Fn(&TensorSpec) -> usize,
+        kv_width: impl Fn(&TensorSpec) -> usize,
+        options: StateRecipeOptions,
+    ) -> Result<Self> {
+        if block_size == 0 || model.max_sequence == 0 {
+            return Err(Error::invalid("invalid physical state recipe dimensions"));
+        }
+        let mut regions = Vec::with_capacity(graph.tensors.len() + AUXILIARY_REGION_RESERVE);
+        Self::compile_tensor_regions(
+            graph,
+            block_size,
+            state_width,
+            kv_width,
+            options.sparse_ring_rows,
             &mut regions,
         )?;
-        Self::compile_auxiliary(model, element_bytes, lease_bytes, &mut regions);
-        if probes {
-            let width = model
-                .hidden_size
-                .checked_mul(model.mixers.len())
-                .ok_or_else(|| Error::invalid("probe state shape overflow"))?;
-            regions.push(StateRegion {
-                kind: StateRegionKind::Probes,
-                memory: StateMemory::DevicePrivate,
-                extent: StateExtent::Tokens(width),
-                element_bytes,
-                reset: StateReset::Zero,
-            });
+        if options.auxiliary {
+            if options.element_bytes == 0 {
+                return Err(Error::invalid("invalid physical state recipe dimensions"));
+            }
+            Self::compile_auxiliary(
+                model,
+                options.element_bytes,
+                options.lease_bytes,
+                &mut regions,
+            );
+            if options.probes {
+                let width = model
+                    .hidden_size
+                    .checked_mul(model.mixers.len())
+                    .ok_or_else(|| Error::invalid("probe state shape overflow"))?;
+                regions.push(StateRegion {
+                    kind: StateRegionKind::Probes,
+                    memory: StateMemory::DevicePrivate,
+                    extent: StateExtent::Tokens(width),
+                    element_bytes: options.element_bytes,
+                    reset: StateReset::Zero,
+                });
+            }
         }
         let recipe = Self {
             block_size,
@@ -61,13 +127,54 @@ impl StateRecipe {
         recipe.layout(model.max_sequence, crate::OutputReadout::Full)?;
         Ok(recipe)
     }
-    /// `[state, kv]` are the stored element widths of other state and of attention KV pages.
-    fn compile_tensors(
+
+    /// Compile only the graph state tensor regions, without model-wide auxiliary state.
+    ///
+    /// `max_tokens` bounds [`Self::layout`] queries; callers that only read the fixed KV block
+    /// bytes may pass the model context. The returned recipe owns every state tensor at its
+    /// stored width and, when requested, the sparse-index raw-key ring.
+    /// # Errors
+    /// Rejects malformed state shapes, zero widths, zero block sizes or overflowing dimensions.
+    pub fn compile_tensors(
         graph: &DataflowGraph,
         block_size: usize,
-        [state_bytes, kv_bytes]: [usize; 2],
+        max_tokens: usize,
+        state_width: impl Fn(&TensorSpec) -> usize,
+        kv_width: impl Fn(&TensorSpec) -> usize,
+        sparse_ring_rows: Option<usize>,
+    ) -> Result<Self> {
+        if block_size == 0 || max_tokens == 0 {
+            return Err(Error::invalid("invalid physical state recipe dimensions"));
+        }
+        let mut regions = Vec::with_capacity(graph.tensors.len());
+        Self::compile_tensor_regions(
+            graph,
+            block_size,
+            state_width,
+            kv_width,
+            sparse_ring_rows,
+            &mut regions,
+        )?;
+        let recipe = Self {
+            block_size,
+            max_tokens,
+            regions,
+        };
+        recipe.layout(max_tokens, crate::OutputReadout::Full)?;
+        Ok(recipe)
+    }
+
+    fn compile_tensor_regions(
+        graph: &DataflowGraph,
+        block_size: usize,
+        state_width: impl Fn(&TensorSpec) -> usize,
+        kv_width: impl Fn(&TensorSpec) -> usize,
+        sparse_ring_rows: Option<usize>,
         regions: &mut Vec<StateRegion>,
     ) -> Result<()> {
+        if block_size == 0 {
+            return Err(Error::invalid("invalid physical state recipe dimensions"));
+        }
         for spec in &graph.tensors {
             let TensorStorage::State { kind, .. } = spec.storage else {
                 continue;
@@ -126,6 +233,14 @@ impl StateRecipe {
             };
             let elements =
                 elements.ok_or_else(|| Error::invalid("physical state shape overflow"))?;
+            let width = match kind {
+                StateKind::AttentionKv => kv_width(spec),
+                StateKind::SparseIndex => SPARSE_INDEX_ELEMENT_BYTES,
+                _ => state_width(spec),
+            };
+            if width == 0 {
+                return Err(Error::invalid("zero physical state width"));
+            }
             regions.push(StateRegion {
                 kind: StateRegionKind::Tensor {
                     tensor: spec.id,
@@ -133,15 +248,51 @@ impl StateRecipe {
                 },
                 memory,
                 extent: StateExtent::Fixed(elements.max(1)),
-                element_bytes: match kind {
-                    StateKind::AttentionKv => kv_bytes,
-                    StateKind::SparseIndex => SPARSE_INDEX_ELEMENT_BYTES,
-                    _ => state_bytes,
-                },
+                element_bytes: width,
                 reset,
             });
+            if kind == StateKind::SparseIndex
+                && let Some(rows) = sparse_ring_rows
+            {
+                regions.push(Self::compile_sparse_ring(spec, rows, &state_width)?);
+            }
         }
         Ok(())
+    }
+
+    fn compile_sparse_ring(
+        spec: &TensorSpec,
+        rows: usize,
+        state_width: &impl Fn(&TensorSpec) -> usize,
+    ) -> Result<StateRegion> {
+        if rows == 0 {
+            return Err(Error::invalid("sparse raw ring rows"));
+        }
+        let width = spec
+            .shape
+            .get(1)
+            .copied()
+            .filter(|&n| n > 0 && spec.shape.len() == 2)
+            .ok_or_else(|| Error::invalid("sparse-index shape"))?;
+        let ring = rows
+            .checked_mul(width)
+            .ok_or_else(|| Error::invalid("sparse raw ring overflow"))?;
+        let bytes = state_width(spec);
+        if bytes == 0 {
+            return Err(Error::invalid("zero physical state width"));
+        }
+        // The raw ring shares the tensor identity with its paged pool but is a second physical
+        // device region, so cache offsets key by both region kind and memory.
+        Ok(StateRegion {
+            kind: StateRegionKind::Tensor {
+                tensor: spec.id,
+                kind: StateKind::SparseIndex,
+            },
+            memory: StateMemory::DevicePrivate,
+            extent: StateExtent::Fixed(ring.max(1)),
+            element_bytes: bytes,
+            reset: StateReset::Zero,
+        })
     }
     fn compile_auxiliary(
         model: &ModelIr,

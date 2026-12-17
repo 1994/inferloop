@@ -54,6 +54,8 @@ lease 为 `(OwnerId, index, generation)`，跨池、旧 generation 和重复确�
 
 加载期从编译图生成 checked `StateRecipe`，分别布局私有 conv / delta、hidden / logits、tokens / page table / probes、host mirror / readback / lease 与共享 KV block。Metal 用 recipe 分配和报价，reset 复用已分配 buffer。
 
+CUDA 为 target 与 MTP draft 各编译一份只含物理张量的 recipe：conv、linear attention 与 sparse raw ring 按实际存储宽度计入，attention KV 按 FP8 或半精度编码取对应宽度，KV 页账本与 admission 读取同一份 `kv_block_bytes()`。验证 lane 的 recurrent 副本由 recipe 区域乘 `1 + verify` 得到，sparse raw ring 不复制；读回、token、page table 与 host mirror 仍由程序报价和 arena 管理，所以 recipe 不带 auxiliary 区域。
+
 准入保留私有状态与最大 token / page descriptor 容量，KV 按实际计算增页。单请求最大计算长度必须能独占页池，tenant 配额按最坏 token / page 数计算；只分配零 KV 的准入不能被当作零状态内存。
 
 ```text

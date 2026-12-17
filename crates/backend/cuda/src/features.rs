@@ -14,14 +14,12 @@ pub const fn feature(feature: BackendFeature) -> FeatureSupport {
         | BackendFeature::PrefixReuse
         | BackendFeature::RecomputePreemption
         | BackendFeature::Multimodal
-        | BackendFeature::Speculation => FeatureSupport::Implemented,
+        | BackendFeature::Speculation
+        | BackendFeature::StateRecipe => FeatureSupport::Implemented,
         BackendFeature::ExecutionCheckpoint | BackendFeature::ControlCheckpoint => {
             FeatureSupport::Unsupported {
                 reason: "resident graph state is not serialized into engine checkpoints",
             }
         }
-        BackendFeature::StateRecipe => FeatureSupport::Unsupported {
-            reason: "admission prices state through state_reservation_bytes",
-        },
     }
 }

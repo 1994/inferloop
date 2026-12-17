@@ -1,5 +1,6 @@
 //! Cold-compiled physical state contract; sizing and region traversal allocate no memory.
 mod compile;
+pub use compile::StateRecipeOptions;
 mod layout;
 #[cfg(test)]
 mod tests;
