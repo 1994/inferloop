@@ -22,16 +22,14 @@ use crate::kv_element::KvElement;
 use crate::{MetalKernels, device::MetalDevice};
 use forward::ForwardNode;
 use infer_core::{Error, RequestId, Result, StateId, StepId, TensorId};
-use infer_executor::{OutputPool, ProbeRing, StateArena};
-use infer_ir::{
-    DataflowGraph, DeviceTimingConfig, DeviceTimingSample, KvCacheEncoding, ModelIr, TensorSpec,
-};
+use infer_executor::{OutputPool, ProbeRing, StateArena, StepFlight, StepTicket};
+use infer_ir::{DataflowGraph, DeviceTimingConfig, KvCacheEncoding, ModelIr, TensorSpec};
 use infer_kernel_api::abi::StorageEncoding;
 use infer_models::{PleHostTable, WeightLoadPlan};
 use infer_state::blocks::BlockLease;
-use metal::{Buffer, CommandBuffer};
+use metal::Buffer;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, collections::VecDeque, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, collections::VecDeque, time::Instant};
 
 /// One sequence's physical state in the shared arena.
 type Sequence = infer_executor::SequenceState<MetalBuffer>;
@@ -156,21 +154,8 @@ struct EncodedOp {
     elapsed_ns: u64,
     timestamp_ns: u64,
 }
-/// Per-task readout metadata kept on an in-flight ticket.
-type TicketWork = infer_executor::ReadoutTask;
-pub struct MetalTicket {
-    owner: Arc<()>,
-    command: CommandBuffer,
-    step: StepId,
-    tasks: Vec<TicketWork>,
-    submitted: Instant,
-    dispatches: usize,
-    done: bool,
-    pending_cache: Vec<PendingPrefix>,
-    device_timing: Option<DeviceTimingSample>,
-}
+pub struct MetalTicket(pub(crate) StepTicket<MetalDevice>);
 pub struct MetalBackend {
-    owner: Arc<()>,
     resources: infer_spi::ResourcePool,
     gpu: MetalDevice,
     model: ModelIr,
@@ -200,11 +185,8 @@ pub struct MetalBackend {
     identity: String,
     config: MetalConfig,
     arena: StateArena<MetalDevice>,
-    busy: Option<StepId>,
-    inflight_states: Vec<StateId>,
-    ticket_work: Vec<TicketWork>,
+    flight: StepFlight,
     completion_pool: OutputPool,
-    tokens_executed: u64,
     /// Stored precision of every KV pool in the arena.
     kv_element: KvElement,
     traces: VecDeque<EncodedOp>,
@@ -213,8 +195,6 @@ pub struct MetalBackend {
     commands: VecDeque<CommandTrace>,
     origin: Instant,
     timer: timing::DeviceTimer,
-    /// Wakes the runtime owner when a step's command buffer completes.
-    waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Per-task plain-greedy results of the step in flight: token bits and an all-finite flag.
     greedy: MetalBuffer,
     /// Reused access record of a concurrent pass, kept between steps for its capacity.
@@ -230,7 +210,7 @@ fn u32_size(n: usize) -> Result<u32> {
 }
 impl Drop for MetalBackend {
     fn drop(&mut self) {
-        if self.busy.is_some() || self.arena.has_transfers() {
+        if self.flight.is_busy() || self.arena.has_transfers() {
             self.gpu.synchronize();
         }
     }

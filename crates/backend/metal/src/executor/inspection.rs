@@ -32,7 +32,7 @@ impl MetalBackend {
             sequences: self.arena.sequences().len(),
             reserved_bytes: reserved,
             allocated_bytes: allocated,
-            tokens_executed: self.tokens_executed,
+            tokens_executed: self.flight.tokens_executed(),
             trace_dropped: self.trace_dropped,
             prefix_hits: self.arena.prefix_hits(),
             prefix_entries: self.arena.kv_prefix_count(),
@@ -76,7 +76,7 @@ impl MetalBackend {
     /// # Errors
     /// Returns a conflict error while work is in flight, or a capacity error if the probe budget is insufficient.
     pub fn enable_layer_probes(&mut self, bytes: u64) -> Result<()> {
-        if self.busy.is_some() || !self.arena.sequences().is_empty() {
+        if self.flight.is_busy() || !self.arena.sequences().is_empty() {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "configure Metal probes before admission",

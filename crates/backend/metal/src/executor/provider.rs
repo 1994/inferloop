@@ -1,7 +1,5 @@
 //! `BackendProvider` adaptation; lifecycle helpers live alongside their owning subsystem.
 use super::{MetalBackend, MetalTicket};
-use crate::constants::NANOS_PER_MICROSECOND;
-use crate::device::command_timing;
 use crate::features;
 use infer_core::{DeviceId, Error, ErrorCode, Result, StateId};
 use infer_ir::GroupedIntFormat;
@@ -11,7 +9,6 @@ use infer_ir::{
     MetalCapabilities, ModelIr, PageGrowth, StepPlan, TaskOutput, TimingSource,
 };
 use infer_spi::{BackendProvider, StateReservation};
-use metal::MTLCommandBufferStatus;
 use std::sync::Arc;
 
 impl MetalBackend {
@@ -177,27 +174,16 @@ impl BackendProvider for MetalBackend {
     }
 
     fn set_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.waker = Some(wake);
+        self.flight.set_waker(wake);
     }
 
     fn device_timing(&self, ticket: &MetalTicket) -> Option<infer_ir::DeviceTimingSample> {
-        (ticket.done && Arc::ptr_eq(&self.owner, &ticket.owner))
-            .then(|| ticket.device_timing.clone())
-            .flatten()
+        self.flight.device_timing(&ticket.0)
     }
 
     fn completion_timing(&self, ticket: &MetalTicket) -> Option<ExecutionTiming> {
-        if !ticket.done
-            || !Arc::ptr_eq(&self.owner, &ticket.owner)
-            || ticket.command.status() != MTLCommandBufferStatus::Completed
-        {
-            return None;
-        }
-        let (_, ns) = command_timing(&ticket.command);
-        (ns > 0).then_some(ExecutionTiming {
-            elapsed_us: ns.div_ceil(NANOS_PER_MICROSECOND),
-            source: TimingSource::MetalGpu,
-        })
+        self.flight
+            .completion_timing(&self.gpu, &ticket.0, TimingSource::MetalGpu)
     }
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
         if model != &self.model {
@@ -222,7 +208,7 @@ impl BackendProvider for MetalBackend {
     }
 
     fn release_state(&mut self, id: StateId) -> Result<()> {
-        if self.inflight_states.contains(&id) {
+        if self.flight.has_inflight_state(id) {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "Metal completion must precede release",

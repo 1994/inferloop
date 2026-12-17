@@ -10,7 +10,7 @@ Metal 后端（`infer-backend-metal`）在 Apple GPU 上执行与 CUDA 相同的
 - **计算精度。** activation、累加与 recurrent 状态使用 F32；KV 元素为 F32 或 F16（加载时选定，attention 以 F32 累加）。
 - **投影。** 不足 16 行用向量 kernel，单行与多行逐位一致；16 行及以上的 prefill 投影走 simdgroup 矩阵单元（F32 累加），按数值容差验收。decode 的矩阵行由 SIMD group 归约。
 - **存储。** shared storage 用于 CPU / 设备可见数据，private storage 用于设备私有数据；raw pointer 与系统 selector 限制在设备 FFI 边界。
-- **状态所有权。** 序列缓冲、页表、KV 池与前缀缓存由 `infer-executor` 的 `StateArena<D>` 持有；Metal 只提供 kernel 编码、blit 与设备 I/O。
+- **状态所有权。** 序列缓冲、页表、KV 池与前缀缓存由 `infer-executor` 的 `StateArena<D>` 持有，提交状态与 fence 生命周期由 `StepFlight`/`StepTicket` 持有；Metal 只提供 kernel 编码、blit 与设备 I/O。
 
 ## 13.2 权重
 

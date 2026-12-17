@@ -1,5 +1,6 @@
 //! Device-independent physical state ownership and KV page orchestration for backends.
 mod arena;
+mod flight;
 mod io;
 mod probes;
 mod readout;
@@ -8,6 +9,7 @@ mod sequence;
 mod tests;
 
 pub use arena::{EncodingUndo, KvAllocation, StateArena, StateArenaConfig, allocate_kv};
+pub use flight::{CompletedStep, FlightId, StepCommit, StepFlight, StepPoll, StepTicket};
 pub use io::IdleBufferIo;
 pub use probes::ProbeRing;
 pub use readout::{

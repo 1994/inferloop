@@ -98,7 +98,7 @@ impl MetalBackend {
         &mut self,
         data: Option<&[u8]>,
     ) -> Result<()> {
-        if self.busy.is_some() || self.arena.transfers_pending(&self.gpu)? {
+        if self.flight.is_busy() || self.arena.transfers_pending(&self.gpu)? {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "Metal command still in flight",
@@ -164,7 +164,7 @@ impl MetalBackend {
             staged.arena.insert_sequence(*id, sequence)?;
         }
         swap(&mut self.arena, &mut staged.arena);
-        self.tokens_executed = saved.tokens_executed;
+        self.flight.set_tokens_executed(saved.tokens_executed);
         self.arena.set_prefix_hits(saved.prefix_hits);
         Ok(())
     }
