@@ -7,6 +7,7 @@
 mod catalog;
 mod cell;
 mod evaluate;
+mod selection;
 
 pub use catalog::{KernelCatalog, KernelSelectionStatus, RejectedCell, Resolution};
 pub use cell::{
@@ -16,3 +17,4 @@ pub use cell::{
 pub use evaluate::{
     ArtifactSet, AttentionGeometry, CellScenario, CellTarget, CudaTarget, Rejection, TargetDevice,
 };
+pub use selection::{AttentionConstraints, SelectionGroup};

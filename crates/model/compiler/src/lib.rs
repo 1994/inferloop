@@ -2,6 +2,7 @@
 mod compilation;
 mod passes;
 mod pipeline;
+mod selection;
 
 pub use compilation::{compile, lower, plan_graph};
 pub use passes::fusion::{FusionRule, sibling_projection_pairs};
