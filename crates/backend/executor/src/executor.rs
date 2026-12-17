@@ -4,8 +4,19 @@ use super::flight::StepFlight;
 use super::kv::KvElement;
 use super::probes::ProbeRing;
 use super::readout::OutputPool;
+use infer_core::TensorId;
 use infer_core::{Error, Result};
 use infer_gpu_api::Device;
+use infer_ir::{DataflowGraph, ModelIr, TensorSpec};
+use std::collections::BTreeMap;
+
+/// Model-facing graph, tensor catalog and device identity shared by an executor.
+pub struct ModelBinding {
+    pub model: ModelIr,
+    pub graph: DataflowGraph,
+    pub specs: BTreeMap<TensorId, TensorSpec>,
+    pub identity: String,
+}
 
 /// Core state an executor owns between steps: arena, flight, readout buffers, probes and the
 /// greedy readout buffer.
@@ -15,6 +26,10 @@ pub struct Executor<D: Device> {
     pub completion_pool: OutputPool,
     pub probes: ProbeRing,
     pub greedy: D::Buffer,
+    pub model: ModelIr,
+    pub graph: DataflowGraph,
+    pub specs: BTreeMap<TensorId, TensorSpec>,
+    pub identity: String,
     kv_element: KvElement,
 }
 
@@ -27,6 +42,7 @@ impl<D: Device> Executor<D> {
         completion_pool: OutputPool,
         probes: ProbeRing,
         greedy: D::Buffer,
+        binding: ModelBinding,
         kv_element: KvElement,
     ) -> Result<Self> {
         if arena.kv_element_bytes() != kv_element.bytes() {
@@ -40,6 +56,10 @@ impl<D: Device> Executor<D> {
             completion_pool,
             probes,
             greedy,
+            model: binding.model,
+            graph: binding.graph,
+            specs: binding.specs,
+            identity: binding.identity,
             kv_element,
         })
     }

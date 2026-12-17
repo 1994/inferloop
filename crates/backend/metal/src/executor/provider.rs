@@ -78,7 +78,7 @@ impl BackendProvider for MetalBackend {
         true
     }
     fn identity(&self) -> &str {
-        &self.identity
+        &self.executor.identity
     }
     fn supports_control_checkpoint(&self) -> bool {
         true
@@ -189,10 +189,10 @@ impl BackendProvider for MetalBackend {
             .completion_timing(&self.gpu, &ticket.0, TimingSource::MetalGpu)
     }
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
-        if model != &self.model {
+        if model != &self.executor.model {
             return Err(Error::invalid("execution graph model mismatch"));
         }
-        Ok(self.graph.clone())
+        Ok(self.executor.graph.clone())
     }
     fn validate_program(&self, model: &ModelIr, p: &ExecutionProgram) -> Result<()> {
         self.provider_validate_program(model, p)

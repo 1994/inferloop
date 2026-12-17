@@ -15,7 +15,7 @@ pub use arena::{EncodingUndo, KvAllocation, StateArena, StateArenaConfig, alloca
 pub use checkpoint::{
     Checkpoint, RestoredBlock, SavedSequence, capture_sequence, restore_sequence,
 };
-pub use executor::Executor;
+pub use executor::{Executor, ModelBinding};
 pub use flight::{CompletedStep, FlightId, StepCommit, StepFlight, StepPoll, StepTicket};
 pub use io::IdleBufferIo;
 pub use kv::KvElement;

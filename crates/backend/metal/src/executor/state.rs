@@ -119,21 +119,28 @@ impl MetalBackend {
         p: &ExecutionProgram,
     ) -> Result<()> {
         let kernels = MetalKernels.kernels();
-        if model != &self.model
+        if model != &self.executor.model
             || p.backend != BackendKind::Metal
             || p.model != model.id
             || p.precision != PrecisionPlan::f32()
-            || p.dataflow != self.graph
-            || p.operations.len() != self.graph.nodes.len()
-            || p.operations.iter().zip(&self.graph.nodes).any(|(o, n)| {
-                o.op.id != n.id
-                    || o.op.operation
-                        != n.op
-                            .operation(self.graph.logits.is_some_and(|id| n.outputs.contains(&id)))
-                    || !kernels
-                        .iter()
-                        .any(|k| k.id == o.kernel && k.operation == o.op.operation)
-            })
+            || p.dataflow != self.executor.graph
+            || p.operations.len() != self.executor.graph.nodes.len()
+            || p.operations
+                .iter()
+                .zip(&self.executor.graph.nodes)
+                .any(|(o, n)| {
+                    o.op.id != n.id
+                        || o.op.operation
+                            != n.op.operation(
+                                self.executor
+                                    .graph
+                                    .logits
+                                    .is_some_and(|id| n.outputs.contains(&id)),
+                            )
+                        || !kernels
+                            .iter()
+                            .any(|k| k.id == o.kernel && k.operation == o.op.operation)
+                })
         {
             return Err(Error::invalid("Metal program/model/kernel target mismatch"));
         }

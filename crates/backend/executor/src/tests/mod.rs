@@ -1027,6 +1027,12 @@ fn executor_rejects_a_kv_element_width_mismatch() -> Result<()> {
             OutputPool::new(1, 4),
             ProbeRing::new(BTreeMap::new(), 1, 1, 1),
             device.allocate(4)?,
+            ModelBinding {
+                model: checkpoint_model(),
+                graph: DataflowGraph::default(),
+                specs: BTreeMap::new(),
+                identity: "host".to_owned(),
+            },
             element,
         )
     };

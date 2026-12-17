@@ -42,8 +42,8 @@ fn compile_fixture(backend: &MetalBackend) -> Result<ExecutionProgram> {
     infer_compiler::compile(
         ProgramId::ONE,
         infer_compiler::lower(
-            backend.model(),
-            backend.execution_graph(backend.model())?,
+            &backend.executor.model,
+            backend.execution_graph(&backend.executor.model)?,
             PrecisionPlan::f32(),
         )?,
         &kernels,

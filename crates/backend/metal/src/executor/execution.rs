@@ -13,14 +13,14 @@ impl MetalBackend {
         step: &StepPlan,
         tasks: &[ExecutionTask],
     ) -> Result<()> {
-        self.validate_program(&self.model, program)?;
-        let Self {
-            gpu,
+        self.validate_program(&self.executor.model, program)?;
+        let Self { gpu, executor, .. } = self;
+        let Executor {
+            arena,
+            flight,
             model,
-            executor,
             ..
-        } = self;
-        let Executor { arena, flight, .. } = executor;
+        } = executor;
         if flight.is_busy() {
             return Err(Error::new(
                 infer_core::ErrorCode::Conflict,
@@ -78,7 +78,7 @@ impl MetalBackend {
                     return Err(error);
                 }
             };
-            let has_lm_head = self.graph.logits.is_some();
+            let has_lm_head = self.executor.graph.logits.is_some();
             let ticket = self.executor.flight.commit_step(
                 &mut self.executor.arena,
                 undo,
