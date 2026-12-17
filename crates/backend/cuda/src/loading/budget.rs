@@ -455,7 +455,9 @@ impl LoadedModel {
         prompt_width: usize,
         envelope: u64,
     ) -> Result<Option<PooledServingQuote>> {
-        let capacity = self.validate_capacity(capacity)?;
+        // Each quote validates and pads `capacity` itself; the padded storage capacity only
+        // places the knee where the prompt workers' staging stops growing.
+        let padded = self.validate_capacity(capacity)?;
         let maximum_kv_tokens = maximum_kv_tokens / KV_BLOCK_TOKENS * KV_BLOCK_TOKENS;
         let minimum = minimum_kv_tokens(width, capacity, (request_tokens, prompt_width))?;
         if maximum_kv_tokens < minimum {
@@ -464,7 +466,7 @@ impl LoadedModel {
         // The quote is affine in KV pages on each side of one context: below it a page also
         // widens the prompt workers' attention staging, which stops at the slot capacity.
         // Fund each affine piece in turn, so a page is never priced at the other piece's rate.
-        let knee = capacity.min(maximum_kv_tokens) / KV_BLOCK_TOKENS * KV_BLOCK_TOKENS;
+        let knee = padded.min(maximum_kv_tokens) / KV_BLOCK_TOKENS * KV_BLOCK_TOKENS;
         let arena_limit = self.device.profile()?.arena_budget_bytes();
         let mut funded = 0;
         let base_quote = self.pooled_serving_quote(width, capacity, 0, prompt_width)?;
