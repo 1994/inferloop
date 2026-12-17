@@ -57,7 +57,7 @@ impl MetalBackend {
         }
         self.executor
             .arena
-            .fork_sequence(&self.gpu, source, target, capacity)
+            .fork_sequence(&self.executor.device, source, target, capacity)
     }
     pub(super) fn base_bytes(&self) -> Result<u64> {
         fixed_device_bytes(
@@ -75,7 +75,9 @@ impl MetalBackend {
         self.executor.arena.state_bytes(capacity, readout)
     }
     pub(super) fn empty(&self, capacity: usize, readout: OutputReadout) -> Result<Sequence> {
-        self.executor.arena.empty(&self.gpu, capacity, readout)
+        self.executor
+            .arena
+            .empty(&self.executor.device, capacity, readout)
     }
     pub(super) fn grow_pages(
         &mut self,
@@ -83,9 +85,11 @@ impl MetalBackend {
         end: usize,
         command: &metal::CommandBufferRef,
     ) -> Result<()> {
-        self.executor
-            .arena
-            .grow_pages(&self.gpu, id, end, |source, destination, run| {
+        self.executor.arena.grow_pages(
+            &self.executor.device,
+            id,
+            end,
+            |source, destination, run| {
                 MetalDevice::copy_bytes(
                     command,
                     source.raw(),
@@ -94,7 +98,8 @@ impl MetalBackend {
                     run.destination_offset,
                     run.bytes,
                 )
-            })
+            },
+        )
     }
 }
 impl MetalBackend {

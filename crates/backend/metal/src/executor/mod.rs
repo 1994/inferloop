@@ -131,7 +131,6 @@ struct EncodedOp {
 pub struct MetalTicket(pub(crate) StepTicket<MetalDevice>);
 pub struct MetalBackend {
     resources: infer_spi::ResourcePool,
-    gpu: MetalDevice,
     weights: BTreeMap<TensorId, Buffer>,
     slots: BTreeMap<TensorId, usize>,
     weight_formats: BTreeMap<TensorId, StorageEncoding>,
@@ -174,7 +173,7 @@ fn u32_size(n: usize) -> Result<u32> {
 impl Drop for MetalBackend {
     fn drop(&mut self) {
         if self.executor.flight.is_busy() || self.executor.arena.has_transfers() {
-            self.gpu.synchronize();
+            self.executor.device.synchronize();
         }
     }
 }

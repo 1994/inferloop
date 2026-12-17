@@ -13,7 +13,12 @@ impl MetalBackend {
         &mut self,
         data: Option<&[u8]>,
     ) -> Result<()> {
-        if self.executor.flight.is_busy() || self.executor.arena.transfers_pending(&self.gpu)? {
+        if self.executor.flight.is_busy()
+            || self
+                .executor
+                .arena
+                .transfers_pending(&self.executor.device)?
+        {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "Metal command still in flight",
@@ -75,12 +80,13 @@ impl MetalBackend {
         let mut staged = self.fresh()?;
         let mut shared = BTreeMap::new();
         {
-            let Self { gpu, executor, .. } = &mut staged;
+            let Self { executor, .. } = &mut staged;
             let element = executor.kv_element();
             let Executor {
                 arena,
                 model,
                 specs,
+                device: gpu,
                 ..
             } = executor;
             for (id, saved_sequence) in &saved.sequences {

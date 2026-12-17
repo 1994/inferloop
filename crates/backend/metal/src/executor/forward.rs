@@ -269,7 +269,7 @@ impl MetalBackend {
             }
         }
         let (mut inputs, mut storage) = self.bind(&[*queries])?;
-        inputs[1] = self.gpu.upload_indices(&words)?;
+        inputs[1] = self.executor.device.upload_indices(&words)?;
         storage.push(StorageEncoding::F32);
         let outputs = self.outputs(&node.outputs);
         let dispatches = self.dispatches(
@@ -388,9 +388,12 @@ impl MetalBackend {
                 let launch = RopeLaunch::select(&a)?;
                 vec![(Pipeline::Rope, a.words().into(), launch.items, 0)]
             }
-            NodeArgs::Attention { append, attention } => {
-                attention_dispatch(&self.gpu, self.executor.kv_element(), append, attention)?
-            }
+            NodeArgs::Attention { append, attention } => attention_dispatch(
+                &self.executor.device,
+                self.executor.kv_element(),
+                append,
+                attention,
+            )?,
             NodeArgs::Conv(a) => vec![(Pipeline::Conv, a.words().into(), a.channels, 0)],
             NodeArgs::Delta(a) => {
                 let launch = DeltaLaunch::select(&a)?;
@@ -477,7 +480,7 @@ impl MetalBackend {
         let mut previous: Option<Buffer> = None;
         plan.into_iter()
             .map(|(pipeline, words, items, threads)| {
-                if threads > self.gpu.max_threads(pipeline) {
+                if threads > self.executor.device.max_threads(pipeline) {
                     return Err(Error::unsupported(
                         "Metal threadgroup exceeds the pipeline's thread limit",
                     ));
@@ -563,7 +566,7 @@ impl MetalBackend {
             if hazards.admit(&node.reads, &launch.writes) {
                 buffer_barrier(encoder);
             }
-            self.gpu.encode(
+            self.executor.device.encode(
                 encoder,
                 &launch.dispatch,
                 &Bindings {
@@ -616,7 +619,7 @@ impl MetalBackend {
             let dispatch = Dispatch::new(Pipeline::PoolMean, &args.words(), hidden_width)?;
             let dummy = Bound::whole(&self.dummy);
             let encoder = command.new_compute_command_encoder();
-            let result = self.gpu.encode(
+            let result = self.executor.device.encode(
                 encoder,
                 &dispatch,
                 &Bindings {
@@ -690,7 +693,7 @@ impl MetalBackend {
         let dispatch = Dispatch::grouped(Pipeline::GreedyToken, &args.words(), 1, threads)?;
         let dummy = Bound::whole(&self.dummy);
         let encoder = command.new_compute_command_encoder();
-        let result = self.gpu.encode(
+        let result = self.executor.device.encode(
             encoder,
             &dispatch,
             &Bindings {

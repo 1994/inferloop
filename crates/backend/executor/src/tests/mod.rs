@@ -1019,14 +1019,18 @@ fn checkpoint_capture_and_restore_round_trip_state_and_kv() -> Result<()> {
 
 #[test]
 fn executor_rejects_a_kv_element_width_mismatch() -> Result<()> {
-    let device = HostDevice::default();
     let make = |element: KvElement| {
+        let device = HostDevice::default();
+        let greedy = device.allocate(4)?;
         Executor::new(
-            arena()?,
-            StepFlight::new(),
-            OutputPool::new(1, 4),
-            ProbeRing::new(BTreeMap::new(), 1, 1, 1),
-            device.allocate(4)?,
+            RuntimeState {
+                device,
+                arena: arena()?,
+                flight: StepFlight::new(),
+                completion_pool: OutputPool::new(1, 4),
+                probes: ProbeRing::new(BTreeMap::new(), 1, 1, 1),
+                greedy,
+            },
             ModelBinding {
                 model: checkpoint_model(),
                 graph: DataflowGraph::default(),

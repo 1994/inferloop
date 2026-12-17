@@ -115,7 +115,7 @@ impl BackendProvider for MetalBackend {
     fn capabilities(&self) -> DeviceCapabilities {
         DeviceCapabilities {
             backend: DeviceBackend::Metal(MetalCapabilities {
-                simd_width: self.gpu.simd_width(),
+                simd_width: self.executor.device.simd_width(),
             }),
             device: DeviceId::ONE,
             compute_dtypes: vec![DType::F32],
@@ -160,7 +160,7 @@ impl BackendProvider for MetalBackend {
         self.executor.reusable_prefix(tokens, maximum)
     }
     fn reuse_prefix(&mut self, id: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
-        self.executor.reuse_prefix(&self.gpu, id, tokens, maximum)
+        self.executor.reuse_prefix(id, tokens, maximum)
     }
 
     fn set_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -172,9 +172,11 @@ impl BackendProvider for MetalBackend {
     }
 
     fn completion_timing(&self, ticket: &MetalTicket) -> Option<ExecutionTiming> {
-        self.executor
-            .flight
-            .completion_timing(&self.gpu, &ticket.0, TimingSource::MetalGpu)
+        self.executor.flight.completion_timing(
+            &self.executor.device,
+            &ticket.0,
+            TimingSource::MetalGpu,
+        )
     }
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
         self.executor.execution_graph(model)
@@ -192,7 +194,7 @@ impl BackendProvider for MetalBackend {
     }
 
     fn reset_state(&mut self, id: StateId) -> Result<()> {
-        self.executor.reset_state(&self.gpu, id)
+        self.executor.reset_state(id)
     }
 
     fn release_state(&mut self, id: StateId) -> Result<()> {
