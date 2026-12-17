@@ -26,6 +26,7 @@ mod capture_state;
 mod dense_group;
 pub(crate) mod dflash2;
 pub(crate) mod dispatch_audit;
+pub(crate) mod draft_quote;
 pub(crate) mod encoder;
 pub(crate) mod encoder_graph;
 pub(crate) mod encoder_stem;
