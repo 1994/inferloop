@@ -1,6 +1,7 @@
 //! [`Device`] over one Metal queue: shared buffers, blit copies and command-buffer fences.
 use super::{MetalDevice, command_timing, wake_on_completion};
 use infer_core::{Error, ErrorCode, Result};
+use infer_executor::KvElement;
 use infer_gpu_api::{
     BufferCopy, CompletionWaker, Device, DeviceBuffer, DeviceIdentity, DeviceProperties,
     FenceStatus, checked_range, validate_copies,
@@ -226,5 +227,34 @@ impl infer_executor::IdleBufferIo for MetalDevice {
     fn read_f32_idle(&self, buffer: &MetalBuffer, offset: usize, output: &mut [f32]) -> Result<()> {
         self.identity.check(buffer.owner, FOREIGN_BUFFER)?;
         Self::read_into_idle(&buffer.buffer, offset, output)
+    }
+
+    fn read_kv_f32_idle(
+        &self,
+        buffer: &MetalBuffer,
+        element: KvElement,
+        offset: usize,
+        output: &mut [f32],
+    ) -> Result<()> {
+        self.identity.check(buffer.owner, FOREIGN_BUFFER)?;
+        Self::read_kv_into_idle(&buffer.buffer, element, offset, output)
+    }
+
+    fn write_kv_f32_idle(
+        &self,
+        buffer: &MetalBuffer,
+        element: KvElement,
+        offset: usize,
+        values: &[f32],
+    ) -> Result<()> {
+        self.identity.check(buffer.owner, FOREIGN_BUFFER)?;
+        Self::write_kv_idle(&buffer.buffer, element, offset, values)
+    }
+
+    fn upload_f32(&self, values: &[f32]) -> Result<MetalBuffer> {
+        if values.is_empty() {
+            return Err(Error::invalid("empty F32 upload"));
+        }
+        self.upload_metal(values)
     }
 }

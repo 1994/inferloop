@@ -25,11 +25,11 @@ use crate::constants::{
     MMA_TOKENS, NORM_CACHE_VEC4, SIMD_LANES,
 };
 use crate::executor::MetalBackend;
-use crate::kv_element::KvElement;
 use crate::shaders::SOURCES;
 use block::ConcreteBlock;
 use half::f16;
 use infer_core::{Error, ErrorCode, Result};
+use infer_executor::KvElement;
 use infer_gpu_api::DeviceIdentity;
 use infer_ir::{AffineFormat, ExecutableEncoding, GroupedIntFormat};
 use infer_kernel_api::abi::{Binding, INPUT_SLOTS, RowSpan, StorageEncoding, header};

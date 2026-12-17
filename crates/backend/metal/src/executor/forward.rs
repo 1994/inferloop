@@ -12,8 +12,8 @@ use crate::device::primitives::MetalBuffer;
 use crate::device::{
     Bindings, Bound, Dispatch, MetalDevice, Pipeline, RowTables, buffer_barrier, storage_label,
 };
-use crate::kv_element::KvElement;
 use infer_core::{Error, Result, TensorId};
+use infer_executor::KvElement;
 use infer_ir::{
     DType, FusedRegion, FusedRegionKind, FusedRun, GroupedIntFormat, KernelDispatchEntry,
     OutputReadout, PlanStep, Pooling, PrecisionPlan, TensorLayout, TensorNode, TensorOp,

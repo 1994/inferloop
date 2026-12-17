@@ -1,4 +1,5 @@
 //! Host-visible buffer operations an executor needs while no command is in flight.
+use super::kv::KvElement;
 use infer_core::Result;
 use infer_gpu_api::Device;
 
@@ -21,4 +22,29 @@ pub trait IdleBufferIo: Device {
     /// Rejects a foreign buffer, an out-of-range read or a device failure.
     fn read_f32_idle(&self, buffer: &Self::Buffer, offset: usize, output: &mut [f32])
     -> Result<()>;
+    /// Read `output.len()` KV elements as F32 starting at `offset` elements, rejecting
+    /// non-finite stored values.
+    /// # Errors
+    /// Rejects a foreign buffer, an out-of-range read, non-finite values or a device failure.
+    fn read_kv_f32_idle(
+        &self,
+        buffer: &Self::Buffer,
+        element: KvElement,
+        offset: usize,
+        output: &mut [f32],
+    ) -> Result<()>;
+    /// Write F32 `values` as KV elements at `offset` elements.
+    /// # Errors
+    /// Rejects a foreign buffer, an out-of-range write, non-finite values or a device failure.
+    fn write_kv_f32_idle(
+        &self,
+        buffer: &Self::Buffer,
+        element: KvElement,
+        offset: usize,
+        values: &[f32],
+    ) -> Result<()>;
+    /// Upload F32 values into a new idle device buffer.
+    /// # Errors
+    /// Rejects an empty value set, an over-limit allocation or a device failure.
+    fn upload_f32(&self, values: &[f32]) -> Result<Self::Buffer>;
 }

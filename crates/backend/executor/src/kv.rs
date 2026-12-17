@@ -1,5 +1,4 @@
-//! The element type a Metal attention KV pool stores.
-use crate::constants::{F16_BYTES, F32_BYTES};
+//! Stored precision of attention KV pages.
 use infer_core::{Error, Result};
 use infer_ir::KvCacheEncoding;
 
@@ -18,8 +17,8 @@ impl KvElement {
     #[must_use]
     pub const fn bytes(self) -> usize {
         match self {
-            Self::F32 => F32_BYTES,
-            Self::F16 => F16_BYTES,
+            Self::F32 => size_of::<f32>(),
+            Self::F16 => size_of::<u16>(),
         }
     }
 
@@ -41,10 +40,10 @@ impl TryFrom<KvCacheEncoding> for KvElement {
             KvCacheEncoding::F32 => Ok(Self::F32),
             KvCacheEncoding::F16 => Ok(Self::F16),
             KvCacheEncoding::Fp8E4m3 => Err(Error::unsupported(
-                "Metal stores attention KV in F32 or F16; FP8 KV has no Metal kernel",
+                "attention KV in F32 or F16; FP8 KV has no kernel",
             )),
             KvCacheEncoding::Bf16 => Err(Error::unsupported(
-                "Metal stores attention KV in F32 or F16; BF16 KV has no Metal kernel",
+                "attention KV in F32 or F16; BF16 KV has no kernel",
             )),
         }
     }
