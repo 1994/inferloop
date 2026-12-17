@@ -1,6 +1,8 @@
 use super::*;
 use crate::device::device_error;
-use crate::tuning::resident_gemm::paired_times;
+use crate::tuning::measure::paired_times;
+use crate::tuning::scope::DeviceScope;
+use crate::tuning::search::Evidence;
 use std::time::Instant;
 fn shape() -> Shape {
     Shape {
@@ -25,14 +27,16 @@ fn entry() -> Entry {
         warm: times(),
     };
     Entry {
-        key: Key {
-            hardware: "test-device".into(),
-            driver_api: 13000,
-            driver_build: Some("test-driver".into()),
-            fingerprint: "test-kernel".into(),
-            schema: SCHEMA.into(),
-            shape: shape(),
-        },
+        key: Key::scoped(
+            DeviceScope {
+                hardware: "test-device".into(),
+                driver_version: 13000,
+                driver_build: Some("test-driver".into()),
+            },
+            "test-kernel".into(),
+            SCHEMA,
+            shape(),
+        ),
         evidence: Evidence {
             selected: Choice::Tiled { query_tile: 16 },
             exact_candidates_verified: true,
@@ -53,9 +57,9 @@ fn cache_requires_numerical_proof_all_candidates_and_reverse_confirmation() {
         let mut bad = good.clone();
         let evidence = &mut bad.evidence;
         match variant {
-            0 => bad.key.schema = "stale-bound".into(),
-            1 => bad.key.fingerprint.clear(),
-            2 => bad.key.hardware.clear(),
+            0 => bad.key.protocol = "stale-bound".into(),
+            1 => bad.key.kernels.clear(),
+            2 => bad.key.device.hardware.clear(),
             3 => evidence.exact_candidates_verified = false,
             4 => evidence.trials.pop().map_or((), |_| ()),
             5 => evidence.trials[1] = evidence.trials[0].clone(),
@@ -85,31 +89,6 @@ fn fallback_can_have_complete_evidence_without_a_speedup() {
     assert!(value.valid());
     value.evidence.trials.clear();
     assert!(!value.valid());
-}
-#[test]
-fn former_attention_records_keep_their_choice_and_deviation() -> Result<()> {
-    let times = serde_json::json!({ "baseline_ms": vec![2.0_f32; MIN_REPS],
-        "candidate_ms": vec![1.0_f32; MIN_REPS] });
-    let trial = |query_tile: usize, candidate_first: bool, error: f64| {
-        serde_json::json!({ "choice": Choice::Tiled { query_tile },
-            "candidate_first": candidate_first, "max_f64_error": error,
-            "cold": times, "warm": times })
-    };
-    let good = entry();
-    let former = |fixtures: usize| {
-        serde_json::json!({
-            "key": good.key, "selected": Choice::Tiled { query_tile: 16 },
-            "search": [trial(16, false, 1e-7), trial(32, false, 2e-7)],
-            "confirmation": trial(16, true, 3e-7), "fixtures": fixtures,
-        })
-    };
-    let decode = |stored| serde_json::from_value::<Entry>(legacy(stored)).map_err(device_error);
-    let migrated = decode(former(reference::FIXTURES))?;
-    assert_eq!(migrated.evidence.selected, Choice::Tiled { query_tile: 16 });
-    assert_eq!(migrated.evidence.max_error, Some(3e-7));
-    assert!(migrated.valid());
-    assert!(!decode(former(reference::FIXTURES - 1))?.valid());
-    Ok(())
 }
 #[test]
 fn unsupported_geometry_never_selects_a_tensor_core_configuration() {

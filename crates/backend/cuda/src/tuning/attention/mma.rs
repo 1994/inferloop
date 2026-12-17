@@ -3,6 +3,7 @@
 use super::{
     Choice, Key, Shape,
     capture::Captured,
+    current_digest,
     reference::{self, Fixture},
 };
 use crate::device::device_error;
@@ -31,7 +32,6 @@ use std::{
 };
 pub(super) const MAX_ERROR: f64 = 0.01;
 pub(crate) const SCHEMA: &str = "flashinfer-bf16:full-f64-operator-sanity1e-2:original-append:history0-8k-32k:search:cold-warm-ab-ba-v1";
-const SHA256_HEX_LEN: usize = 64;
 const HISTORY_CASES: usize = 3;
 const HISTORY_DIVISOR: usize = 4;
 const CAPACITY: usize = 32768;
@@ -106,9 +106,9 @@ impl Entry {
     pub(crate) fn valid(&self) -> bool {
         let shape = self.key.shape;
         let variants = Variant::candidates(&self.architecture);
-        self.key.schema == SCHEMA
+        current_digest(&self.key, SCHEMA)
             && self.profile == catalog::PROFILE
-            && serde_json::from_str::<serde_json::Value>(&self.key.hardware)
+            && serde_json::from_str::<serde_json::Value>(&self.key.device.hardware)
                 .ok()
                 .and_then(|v| {
                     v.get("architecture")
@@ -116,10 +116,6 @@ impl Entry {
                         .map(str::to_owned)
                 })
                 .is_some_and(|a| a == self.architecture)
-            && self.key.driver_build.as_ref().is_none_or(|v| !v.is_empty())
-            && !self.key.hardware.is_empty()
-            && self.key.fingerprint.len() == SHA256_HEX_LEN
-            && self.key.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
             && catalog::supported(
                 &self.architecture,
                 shape.heads,
@@ -310,16 +306,16 @@ fn resolve(
     ) {
         return Ok(baseline);
     }
-    let mut key = exact::key(device, shape)?;
-    key.schema = SCHEMA.into();
-    key.fingerprint = lower_hex(&Sha256::digest(format!(
+    let base = exact::key(device, shape)?;
+    let kernels = lower_hex(&Sha256::digest(format!(
         "{}:{}:{}:{}:{}",
-        key.fingerprint,
+        base.kernels,
         shared_identity(),
         vector_identity(),
         attention_mma::artifact_identity(),
         serde_json::to_string(&baseline).map_err(device_error)?
     )));
+    let key = Key::scoped(base.device, kernels, SCHEMA, base.shape);
     if let Some(entry) = memo()
         .lock()
         .map_err(|_| Error::invariant("MMA memo poisoned"))?
@@ -328,7 +324,7 @@ fn resolve(
         return Ok(entry.selected);
     }
     let path = session.store().path();
-    let table = if key.driver_build.is_some() {
+    let table = if key.is_persistable() {
         resolve_table(path)?
     } else {
         None
@@ -363,7 +359,7 @@ fn resolve(
     let Some(entry) = tune(device, key.clone(), session, baseline)? else {
         return Ok(untuned());
     };
-    let cached = key.driver_build.is_some() && search::put(path, FAMILY, &key, &entry);
+    let cached = key.is_persistable() && search::put(path, FAMILY, &key, &entry);
     let choice = entry.selected;
     tracing::debug!(target:"infer::tuning",?shape,?choice,cached,profile=catalog::PROFILE,"MMA attention hardware choice");
     memo()

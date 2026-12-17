@@ -2,17 +2,17 @@
 mod capture;
 mod reference;
 use super::{
-    Choice, Key, Shape,
+    Choice, Key, Shape, current_digest,
     mma::{self, Case, Trial},
     qualification_times,
 };
+use crate::tuning::hardware::HardwareContext;
 use crate::tuning::measure::require_release_jit;
-use crate::tuning::preparation::driver_build;
 use crate::tuning::resident_gemm::MeasurementOrder;
 use crate::tuning::resolve_table;
 use crate::tuning::search;
 use crate::{
-    device::{CudaDevice, device_error},
+    device::CudaDevice,
     resident::attention_mma::catalog::{self, Variant},
     tuning::resident_gemm::ResidentTuningSession,
 };
@@ -26,7 +26,6 @@ use std::{
 };
 const SCHEMA: &str = "flashinfer-bf16-from-f32-kv:full-f64-normalized1e-2-l2-2e-2:permuted-pages:long-rows:original-append:cold-warm-ab-ba-v1";
 const PROFILE: &str = "f32-cache-bf16-qkv:f32-acc:bf16-output:gpu-seqlen-v1";
-const SHA256_HEX_LEN: usize = 64;
 const HISTORY_CASES: usize = 3;
 const HISTORY_ROWS: usize = 3;
 const HISTORY_HEADS: usize = 2;
@@ -48,7 +47,7 @@ impl Entry {
     pub(crate) fn valid(&self) -> bool {
         let s = self.key.shape;
         let variants = Variant::candidates(&self.architecture);
-        self.key.schema == SCHEMA
+        current_digest(&self.key, SCHEMA)
             && self.profile == PROFILE
             && catalog::supported(
                 &self.architecture,
@@ -58,7 +57,7 @@ impl Entry {
                 s.lanes,
                 s.window,
             )
-            && serde_json::from_str::<serde_json::Value>(&self.key.hardware)
+            && serde_json::from_str::<serde_json::Value>(&self.key.device.hardware)
                 .ok()
                 .and_then(|v| {
                     v.get("architecture")
@@ -66,9 +65,6 @@ impl Entry {
                         .map(str::to_owned)
                 })
                 .is_some_and(|a| a == self.architecture)
-            && self.key.fingerprint.len() == SHA256_HEX_LEN
-            && self.key.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
-            && self.key.driver_build.as_ref().is_none_or(|v| !v.is_empty())
             && self.trials.len() == variants.len()
             && self
                 .trials
@@ -111,15 +107,13 @@ pub(crate) fn select(
     }
 }
 fn key(device: &CudaDevice, shape: Shape) -> Result<Key> {
-    let driver_build = driver_build();
-    Ok(Key {
-        hardware: serde_json::to_string(device.profile()?).map_err(device_error)?,
-        driver_api: CudaDevice::driver_version()?,
-        driver_build,
-        fingerprint: capture::fingerprint(device, shape)?,
-        schema: SCHEMA.into(),
+    let hw = HardwareContext::for_device(device)?;
+    Ok(Key::new(
+        &hw,
+        capture::fingerprint(device, shape)?,
+        SCHEMA,
         shape,
-    })
+    ))
 }
 fn resolve(
     device: &CudaDevice,
@@ -147,7 +141,7 @@ fn resolve(
         return Ok(e.selected);
     }
     let path = session.store().path();
-    let table = if key.driver_build.is_some() {
+    let table = if key.is_persistable() {
         resolve_table(path)?
     } else {
         None
@@ -184,7 +178,7 @@ fn resolve(
     let Some(e) = tune(device, key.clone(), session)? else {
         return Ok(untuned());
     };
-    let cached = key.driver_build.is_some() && search::put(path, FAMILY, &key, &e);
+    let cached = key.is_persistable() && search::put(path, FAMILY, &key, &e);
     let choice = e.selected;
     tracing::debug!(target:"infer::tuning",?shape,?choice,cached,profile=PROFILE,max_relative_l2=e.max_relative_l2,history_f64_rows=e.history_f64_rows,"F32 KV MMA hardware choice");
     memo()

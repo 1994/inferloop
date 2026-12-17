@@ -13,7 +13,8 @@ use super::hardware::HardwareContext;
 use super::measure::{MIN_REPS, measure_graphs, require_release_jit};
 use super::qualify::Times;
 use super::resident_gemm::{MeasurementOrder, PairedTimes, ResidentTuningSession};
-use super::search::{self, Evidence, FormerTrial, Protocol, Record};
+use super::scope::ScenarioKey;
+use super::search::{self, Protocol, Record};
 use crate::constants::PREFILL_LANES;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Graph;
@@ -28,7 +29,6 @@ use infer_cuda_kernels::contract::catalog::{
 use infer_ir::kernel_catalog::{AttentionGeometry, KernelCell};
 use reference::Fixture;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::cell::Cell;
 #[cfg(test)]
 use std::env::var;
@@ -122,14 +122,16 @@ impl Choice {
         matches!(self, Self::Simt) || self.query_tile().is_some_and(|q| QUERY_TILES.contains(&q))
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Key {
-    pub hardware: String,
-    pub driver_api: u32,
-    pub driver_build: Option<String>,
-    pub fingerprint: String,
-    pub schema: String,
-    pub shape: Shape,
+/// Device, kernel identity, protocol and geometry of an attention record.
+pub type Key = ScenarioKey<Shape>;
+/// Hex length of a SHA-256 kernel digest.
+const SHA256_HEX_LEN: usize = 64;
+
+/// Whether `key` is current under `protocol` and names its kernels by a SHA-256 digest.
+fn current_digest(key: &Key, protocol: &str) -> bool {
+    key.current(protocol)
+        && key.kernels.len() == SHA256_HEX_LEN
+        && key.kernels.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 /// The family's records in the shared table section.
 pub const FAMILY: &str = "attention";
@@ -148,66 +150,13 @@ fn protocol() -> Protocol<Choice> {
 impl Entry {
     fn valid(&self) -> bool {
         self.key.shape.supported()
-            && self.key.schema == SCHEMA
-            && !self.key.hardware.is_empty()
-            && !self.key.fingerprint.is_empty()
-            && self.key.driver_build.as_ref().is_none_or(|s| !s.is_empty())
+            && self.key.current(SCHEMA)
             && self.evidence.sampled(MIN_REPS)
             && self.evidence.within(MAX_ERROR)
             && self.evidence.valid(&protocol(), Choice::valid)
     }
 }
 
-#[derive(Deserialize)]
-struct LegacyTrial {
-    choice: Choice,
-    max_f64_error: f64,
-    #[serde(flatten)]
-    trial: FormerTrial,
-}
-#[derive(Deserialize)]
-struct LegacyEntry {
-    key: Key,
-    selected: Choice,
-    search: Vec<LegacyTrial>,
-    confirmation: LegacyTrial,
-    fixtures: usize,
-}
-
-/// A record from the family's former table section in the shared form; one that does not
-/// convert stays as stored. A failed trial ended the former search, so a stored one is
-/// complete; it verified every candidate when it covered every fixture, and its deviation is
-/// the largest of its trials'.
-pub(super) fn legacy(stored: Value) -> Value {
-    convert(&stored).unwrap_or(stored)
-}
-
-fn convert(stored: &Value) -> Option<Value> {
-    let legacy = LegacyEntry::deserialize(stored).ok()?;
-    let max_error = legacy
-        .search
-        .iter()
-        .chain([&legacy.confirmation])
-        .map(|trial| trial.max_f64_error)
-        .reduce(f64::max);
-    let trial = |legacy: LegacyTrial| legacy.trial.into_trial(legacy.choice);
-    let entry = Entry {
-        key: legacy.key,
-        evidence: Evidence {
-            selected: legacy.selected,
-            exact_candidates_verified: legacy.fixtures == reference::FIXTURES,
-            trials: legacy
-                .search
-                .into_iter()
-                .map(trial)
-                .collect::<Option<_>>()?,
-            rejected: Some(Vec::new()),
-            confirmation: trial(legacy.confirmation)?,
-            max_error,
-        },
-    };
-    serde_json::to_value(entry).ok()
-}
 fn memo() -> &'static FamilyMemo<Key, Entry> {
     static MEMO: FamilyMemo<Key, Entry> = FamilyMemo::new("attention memo poisoned");
     &MEMO
@@ -227,7 +176,7 @@ impl TunableFamily for AttentionFamily<'_> {
     }
 
     fn is_persistable(&self, key: &Self::Key) -> bool {
-        key.driver_build.is_some()
+        key.is_persistable()
     }
 
     fn hardware_default(&self, _hw: &HardwareContext) -> Self::Choice {
@@ -287,14 +236,12 @@ pub(crate) fn select(
     }
 }
 fn key(device: &CudaDevice, hw: &HardwareContext, shape: Shape) -> Result<Key> {
-    Ok(Key {
-        hardware: hw.hardware_json().to_owned(),
-        driver_api: hw.driver_api(),
-        driver_build: hw.driver_build_owned(),
-        fingerprint: capture::fingerprint(device, shape)?,
-        schema: SCHEMA.into(),
+    Ok(Key::new(
+        hw,
+        capture::fingerprint(device, shape)?,
+        SCHEMA,
         shape,
-    })
+    ))
 }
 fn resolve(
     device: &CudaDevice,

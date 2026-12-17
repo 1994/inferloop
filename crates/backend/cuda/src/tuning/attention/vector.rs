@@ -3,6 +3,7 @@ use super::exact;
 use super::{
     Choice, Key, Shape,
     capture::Captured,
+    current_digest,
     reference::{self, Fixture},
 };
 use crate::resident::attention_oxide::shared_identity;
@@ -29,7 +30,6 @@ pub(super) const SCHEMA: &str = "vector-key128:shared-kv32:gqa6:q2:canonical-f32
 const CAPACITY: usize = 32768;
 pub(super) const HISTORIES: [usize; 3] = [0, 8192, 32512];
 const MAX_SHORT_REGRESSION: f32 = 1.05;
-pub(super) const SHA256_HEX_LEN: usize = 64;
 
 pub(super) fn supported(shape: Shape) -> bool {
     shape.runs(&ATTENTION_PREFILL_VECTOR)
@@ -51,15 +51,7 @@ pub(super) fn valid(entry: &Entry) -> bool {
         return false;
     }
     let elements = entry.key.shape.lanes * entry.key.shape.heads * entry.key.shape.dim;
-    entry.key.schema == SCHEMA
-        && !entry.key.hardware.is_empty()
-        && entry.key.fingerprint.len() == SHA256_HEX_LEN
-        && entry.key.fingerprint.bytes().all(|x| x.is_ascii_hexdigit())
-        && entry
-            .key
-            .driver_build
-            .as_ref()
-            .is_none_or(|x| !x.is_empty())
+    current_digest(&entry.key, SCHEMA)
         && entry.verified_fixtures == reference::FIXTURES
         && entry.verified_elements == reference::FIXTURES * elements
         && entry.history_verified_elements == HISTORIES.len() * elements
@@ -75,15 +67,14 @@ pub(super) fn memo() -> &'static Memo {
     MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 fn key(device: &CudaDevice, shape: Shape) -> Result<Key> {
-    let mut key = exact::key(device, shape)?;
-    key.fingerprint = lower_hex(&Sha256::digest(format!(
+    let base = exact::key(device, shape)?;
+    let kernels = lower_hex(&Sha256::digest(format!(
         "{}:{}:{}",
-        key.fingerprint,
+        base.kernels,
         shared_identity(),
         vector_identity(),
     )));
-    key.schema = SCHEMA.into();
-    Ok(key)
+    Ok(Key::scoped(base.device, kernels, SCHEMA, base.shape))
 }
 pub(crate) fn select(
     device: &CudaDevice,
@@ -121,7 +112,7 @@ fn resolve(
         return Ok(entry.selected);
     }
     let path = session.store().path();
-    let local = if key.driver_build.is_some() {
+    let local = if key.is_persistable() {
         resolve_table(path)?
     } else {
         None
@@ -131,8 +122,7 @@ fn resolve(
         .flatten()
     {
         if let Some(entry) = key
-            .driver_build
-            .is_some()
+            .is_persistable()
             .then(|| search::find::<Key, Entry>(table, FAMILY, &key, |_| true))
             .flatten()
         {
@@ -153,7 +143,7 @@ fn resolve(
     let Some(entry) = tune(device, key.clone(), session)? else {
         return Ok(Choice::SharedKv);
     };
-    let cached = key.driver_build.is_some() && search::put(path, FAMILY, &key, &entry);
+    let cached = key.is_persistable() && search::put(path, FAMILY, &key, &entry);
     tracing::debug!(target:"infer::tuning",?shape,?entry.selected,cached,
         verified_elements=entry.verified_elements,history_verified_elements=entry.history_verified_elements,
         max_f64_error=entry.max_f64_error,"vector shared KV hardware choice");

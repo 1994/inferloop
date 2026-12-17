@@ -2,7 +2,8 @@
 use super::*;
 use crate::device::device_error;
 use crate::tuning::MIN_REPS;
-use crate::tuning::resident_gemm::{MeasurementOrder, paired_times};
+use crate::tuning::measure::paired_times;
+use crate::tuning::resident_gemm::MeasurementOrder;
 use crate::tuning::scope::DeviceScope;
 use crate::tuning::search::Evidence;
 use evidence::Trial;

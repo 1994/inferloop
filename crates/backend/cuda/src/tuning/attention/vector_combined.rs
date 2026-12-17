@@ -5,7 +5,7 @@
 //! the qualified vector kernel. With no such entry the selection path returns the incoming
 //! baseline unchanged, so adding this layer cannot alter existing behaviour.
 use super::exact;
-use super::{Choice, Key, Shape, reference};
+use super::{Choice, Key, Shape, current_digest, reference};
 use crate::device::CudaDevice;
 use crate::resident::attention_oxide::Support;
 use crate::resident::attention_oxide::shared_identity;
@@ -28,7 +28,6 @@ use std::{
 pub(super) const SCHEMA: &str = "vector-combined-key128:shared-kv32:gqa6:q2:canonical-f32:original-append:short-no-regress5:history8k32k:cold-warm-ab-ba-v1";
 pub(super) const HISTORIES: [usize; 3] = [0, 8192, 32512];
 const MAX_SHORT_REGRESSION: f32 = 1.05;
-pub(super) const SHA256_HEX_LEN: usize = 64;
 
 pub(super) fn supported(shape: Shape) -> bool {
     shape.runs(&ATTENTION_PREFILL_VECTOR_COMBINED)
@@ -50,15 +49,7 @@ pub(super) fn valid(entry: &Entry) -> bool {
         return false;
     }
     let elements = entry.key.shape.lanes * entry.key.shape.heads * entry.key.shape.dim;
-    entry.key.schema == SCHEMA
-        && !entry.key.hardware.is_empty()
-        && entry.key.fingerprint.len() == SHA256_HEX_LEN
-        && entry.key.fingerprint.bytes().all(|x| x.is_ascii_hexdigit())
-        && entry
-            .key
-            .driver_build
-            .as_ref()
-            .is_none_or(|x| !x.is_empty())
+    current_digest(&entry.key, SCHEMA)
         && entry.verified_fixtures == reference::FIXTURES
         && entry.verified_elements == reference::FIXTURES * elements
         && entry.history_verified_elements == HISTORIES.len() * elements
@@ -85,10 +76,9 @@ pub(super) fn fingerprint(base: &str) -> String {
     )))
 }
 fn key(device: &CudaDevice, shape: Shape) -> Result<Key> {
-    let mut key = exact::key(device, shape)?;
-    key.fingerprint = fingerprint(&key.fingerprint);
-    key.schema = SCHEMA.into();
-    Ok(key)
+    let base = exact::key(device, shape)?;
+    let kernels = fingerprint(&base.kernels);
+    Ok(Key::scoped(base.device, kernels, SCHEMA, base.shape))
 }
 /// The selection is decided purely by validated evidence; an absent entry keeps `baseline`.
 pub(super) fn decide(baseline: Choice, entry: Option<&Entry>) -> Result<Choice> {
@@ -135,7 +125,7 @@ fn resolve(
         return Ok(entry.selected);
     }
     let path = session.store().path();
-    let local = if key.driver_build.is_some() {
+    let local = if key.is_persistable() {
         resolve_table(path)?
     } else {
         None
@@ -145,8 +135,7 @@ fn resolve(
         .flatten()
     {
         if let Some(entry) = key
-            .driver_build
-            .is_some()
+            .is_persistable()
             .then(|| search::find::<Key, Entry>(table, FAMILY, &key, |_| true))
             .flatten()
         {

@@ -7,6 +7,7 @@ use crate::tuning::attention::{
     reference::{self},
 };
 use crate::tuning::qualify::Times;
+use crate::tuning::scope::DeviceScope;
 use crate::{
     device::CudaDevice,
     resident::attention_mma::{
@@ -51,14 +52,16 @@ fn entry() -> Entry {
             .collect(),
     };
     Entry {
-        key: Key {
-            hardware: r#"{"architecture":"sm_100"}"#.into(),
-            driver_api: 13040,
-            driver_build: Some("test-driver".into()),
-            fingerprint: "a".repeat(64),
-            schema: SCHEMA.into(),
+        key: Key::scoped(
+            DeviceScope {
+                hardware: r#"{"architecture":"sm_100"}"#.into(),
+                driver_version: 13040,
+                driver_build: Some("test-driver".into()),
+            },
+            "a".repeat(64),
+            SCHEMA,
             shape,
-        },
+        ),
         architecture: "sm_100".into(),
         profile: catalog::PROFILE.into(),
         baseline: Choice::Simt,
@@ -81,7 +84,12 @@ fn bf16_profile_has_its_own_tuning_identity() {
     assert!(f16::SCHEMA.contains("flashinfer-f16"));
     assert_ne!(f16::artifact_identity(), attention_mma::artifact_identity());
     let mut entry = entry();
-    entry.key.schema = ATTENTION_SCHEMA.into();
+    entry.key = Key::scoped(
+        entry.key.device.clone(),
+        entry.key.kernels.clone(),
+        ATTENTION_SCHEMA,
+        entry.key.shape,
+    );
     assert!(!entry.valid());
 }
 

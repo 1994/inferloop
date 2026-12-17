@@ -4,9 +4,7 @@ use super::TilingTable;
 use super::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
 use super::hardware::{FAMILY_NVFP4, HardwareContext};
 pub use super::measure::{MeasurementOrder, PairedTimes};
-pub(crate) use super::measure::{
-    measure_cold_warm, paired_times, require_release_jit, times_valid,
-};
+pub(crate) use super::measure::{measure_cold_warm, require_release_jit, times_valid};
 use super::projection_budget::{
     GEMM_RANK, ProjectionKind, ProjectionShape, SearchBudget, SearchScope,
 };
