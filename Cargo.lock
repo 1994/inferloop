@@ -1635,6 +1635,7 @@ dependencies = [
  "cuda-core",
  "cutile",
  "futures-channel",
+ "infer-backend-conformance",
  "infer-compiler",
  "infer-core",
  "infer-cuda-acceptance",

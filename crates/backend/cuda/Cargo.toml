@@ -64,6 +64,7 @@ libloading.workspace = true
 futures-channel = { workspace = true, optional = true }
 
 [dev-dependencies]
+infer-backend-conformance.workspace = true
 infer-model-input.workspace = true
 infer-model-providers.workspace = true
 infer-cuda-acceptance.workspace = true

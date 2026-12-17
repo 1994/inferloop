@@ -26,7 +26,7 @@ use std::ops::Range;
 use std::ptr::NonNull;
 use std::result::Result as StdResult;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use transfer::Inflight;
 
 mod events;
@@ -46,7 +46,7 @@ pub use cuda_core::{
     PinnedHostBuffer, Stream, f4e2m1fnx2, f8e4m3fn,
 };
 pub use cutile::half::{bf16, f16};
-pub use events::{SyncEvent, record_event, timing_event};
+pub use events::{SubmissionFence, SyncEvent, record_event, timing_event};
 pub(in crate::tile) use handles::set_max_dynamic_shared_memory;
 pub use handles::{
     Event, Module, combined_attention_image, cutlass_fmha_image, flashinfer_prefill_image,
@@ -370,6 +370,10 @@ pub struct Device {
     stream: Arc<Stream>,
     ordinal: usize,
     inflight: Arc<Mutex<Inflight>>,
+    /// Held for writing while the stream captures. A host callback queued during a capture would
+    /// become a graph node that frees its closure on every replay, so queuing one only proceeds
+    /// under a read share.
+    capture_gate: Arc<RwLock<()>>,
 }
 
 impl Device {
@@ -379,6 +383,7 @@ impl Device {
             stream,
             ordinal,
             inflight: Arc::default(),
+            capture_gate: Arc::default(),
         }
     }
 
@@ -427,6 +432,10 @@ impl Device {
     /// # Errors
     /// Returns what `record` returns, or a capture failure.
     pub fn capture(&self, record: impl FnOnce(&Recording<'_>) -> Result<()>) -> Result<Graph> {
+        let capturing = self
+            .capture_gate
+            .write()
+            .map_err(|_| Error::invariant("CUDA capture gate poisoned"))?;
         let owners = RefCell::new(Vec::new());
         let mut recorded_error = None;
         let inner = CudaGraph::scope(&self.stream, |scope| {
@@ -437,7 +446,9 @@ impl Device {
                 DeviceError::Internal(message)
             })
         })
-        .map_err(|error| recorded_error.unwrap_or_else(|| backend_error(error)))?;
+        .map_err(|error| recorded_error.unwrap_or_else(|| backend_error(error)));
+        drop(capturing);
+        let inner = inner?;
         // A recording retains an owner per launch; one share of each keeps the memory alive.
         let mut owners = owners.into_inner();
         owners.sort_by_key(|owner| Arc::as_ptr(owner).cast::<()>() as usize);

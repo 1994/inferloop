@@ -279,3 +279,33 @@ fn events_time_replays_and_captured_records() -> Result<()> {
     assert!(device.time_paired(&bounds, || Ok(()), || Ok(())).is_err());
     Ok(())
 }
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn a_fence_wakes_once_and_refuses_a_callback_inside_a_capture() -> Result<()> {
+    let (device, _) = Device::open(0)?;
+    let woken = Arc::new(Mutex::new(0_usize));
+    let counted = Arc::clone(&woken);
+    let wake = Box::new(move || {
+        if let Ok(mut count) = counted.lock() {
+            *count += 1;
+        }
+    });
+    let ((), fence) = device.fenced(|| Ok(()), Some(wake))?;
+    fence.wait()?;
+    device.synchronize()?;
+    assert!(fence.is_complete()?);
+    assert!(fence.elapsed_ms()?.is_some());
+    assert_eq!(*woken.lock().map_err(|_| Error::invariant("poisoned"))?, 1);
+    // Inside a capture the callback would become a graph node that frees itself on every replay.
+    let mut refused = false;
+    let graph = device.capture(|_| {
+        refused = device.fenced(|| Ok(()), Some(Box::new(|| {}))).is_err();
+        Ok(())
+    });
+    assert!(refused, "a host callback inside a capture must be refused");
+    drop(graph);
+    // Outside the capture the gate is open again.
+    let ((), after) = device.fenced(|| Ok(()), Some(Box::new(|| {})))?;
+    after.wait()
+}

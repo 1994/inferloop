@@ -1,7 +1,7 @@
 //! Timing events recorded inside captures, and synchronous reads of device memory.
 #![expect(
     unsafe_code,
-    reason = "Driver event records and D2H copies over memory whose extent a buffer's contract guarantees"
+    reason = "Driver event records, host callbacks, and D2H copies over memory whose extent a buffer's contract guarantees"
 )]
 use super::{Device, Element};
 use crate::tile::backend_error;
@@ -10,13 +10,13 @@ use cuda_core::sys::{
     CUevent_record_flags_enum_CU_EVENT_RECORD_EXTERNAL, cuEventRecord, cuEventRecordWithFlags,
     cuMemcpyDtoH_v2, cuStreamWaitEvent, cudaError_enum_CUDA_SUCCESS,
 };
-use cuda_core::{CudaContext, CudaEvent, DType};
+use cuda_core::{CudaContext, CudaEvent, DType, Event};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::buffer::{Buffer, Owner};
 use infer_cuda_kernels::contract::recording::{Foreign, Recording};
 use infer_cuda_kernels::contract::target::Arch;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, TryLockError};
 
 /// A lightweight synchronization event without device timing, for cross-stream ordering.
 pub struct SyncEvent(CudaEvent);
@@ -158,5 +158,82 @@ impl Device {
         } else {
             Err(backend_error(format!("readback CUDA status {status}")))
         }
+    }
+}
+
+/// One submission's completion on a device's stream, between two timing events.
+pub struct SubmissionFence {
+    start: Event,
+    end: Event,
+}
+
+impl Device {
+    /// Enqueue `work` between two timing events, then queue `wake` to run on a driver thread once
+    /// it completes. `wake` must be short and must not call CUDA; after a stream fault it may
+    /// never run.
+    /// # Errors
+    /// Returns what `work` returns, or the driver's failure to create or record the events or
+    /// to queue `wake`. Refuses `wake` while the stream captures, including from inside the
+    /// capture.
+    pub fn fenced<R>(
+        &self,
+        work: impl FnOnce() -> Result<R>,
+        wake: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(R, SubmissionFence)> {
+        let device = self.stream().device();
+        let fence = SubmissionFence {
+            start: device.new_event().map_err(backend_error)?,
+            end: device.new_event().map_err(backend_error)?,
+        };
+        fence.start.record(self.stream()).map_err(backend_error)?;
+        let output = work()?;
+        fence.end.record(self.stream()).map_err(backend_error)?;
+        if let Some(wake) = wake {
+            let idle = match self.capture_gate.try_read() {
+                Ok(idle) => idle,
+                Err(TryLockError::WouldBlock) => {
+                    return Err(Error::invalid("host callback on a capturing CUDA stream"));
+                }
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(Error::invariant("CUDA capture gate poisoned"));
+                }
+            };
+            device.bind_to_thread().map_err(backend_error)?;
+            // SAFETY: the stream's context was made current just above, and the read share keeps
+            // a capture from starting until the launch returns; `wake` is owned, `'static`, and
+            // documented to call no CUDA.
+            unsafe { self.stream().launch_host_function(wake) }.map_err(backend_error)?;
+            drop(idle);
+        }
+        Ok((output, fence))
+    }
+}
+
+impl SubmissionFence {
+    /// Whether the submission has completed, without blocking.
+    /// # Errors
+    /// Returns a fault of the submission's stream.
+    pub fn is_complete(&self) -> Result<bool> {
+        self.end.query().map_err(backend_error)
+    }
+
+    /// Block until the submission has completed.
+    /// # Errors
+    /// Returns a fault of the submission's stream.
+    pub fn wait(&self) -> Result<()> {
+        self.end.synchronize().map_err(backend_error)
+    }
+
+    /// Device time the submission took, in milliseconds, or `None` while it is pending.
+    /// # Errors
+    /// Returns a fault of the submission's stream.
+    pub fn elapsed_ms(&self) -> Result<Option<f32>> {
+        if !self.end.query().map_err(backend_error)? {
+            return Ok(None);
+        }
+        self.start
+            .elapsed_time(&self.end)
+            .map(Some)
+            .map_err(backend_error)
     }
 }

@@ -32,7 +32,7 @@ mod timing;
 mod transfer;
 
 pub use super::driver::Function;
-pub use events::{SyncEvent, record_event, timing_event};
+pub use events::{SubmissionFence, SyncEvent, record_event, timing_event};
 pub use half::{bf16, f16};
 pub use handles::{
     CudaEvent, Event, Module, PinnedHostBuffer, combined_attention_image, cutlass_fmha_image,
@@ -667,6 +667,8 @@ const PCI_BUS: i32 = 33;
 const PCI_DEVICE: i32 = 34;
 /// `CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID`.
 const PCI_DOMAIN: i32 = 50;
+/// `CU_DEVICE_ATTRIBUTE_INTEGRATED`.
+const INTEGRATED: i32 = 18;
 
 /// A device attribute the host reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -685,6 +687,8 @@ pub enum Attribute {
     PciDomain,
     PciBus,
     PciDevice,
+    /// Nonzero when the GPU shares physical memory with the host.
+    Integrated,
 }
 
 impl Attribute {
@@ -703,6 +707,7 @@ impl Attribute {
             Self::PciDomain => PCI_DOMAIN,
             Self::PciBus => PCI_BUS,
             Self::PciDevice => PCI_DEVICE,
+            Self::Integrated => INTEGRATED,
         }
     }
 }

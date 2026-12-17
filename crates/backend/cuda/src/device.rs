@@ -27,6 +27,7 @@ use infer_cuda_kernels::contract::catalog::{
 };
 use infer_cuda_kernels::contract::target::{Arch, cuda_compatibility_matrix as contract_matrix};
 use infer_cuda_kernels::contract::{Buffer, Kernels, Width};
+use infer_gpu_api::{DeviceIdentity, DeviceProperties};
 use infer_ir::kernel_catalog::{
     ArtifactSet, CellTarget, CudaTarget, KernelSelectionStatus, TargetDevice,
 };
@@ -173,6 +174,9 @@ pub(crate) mod asynchronous;
 pub(crate) mod image_preprocess;
 pub use image_preprocess::{ImageBatch, Processor as CudaImageProcessor};
 pub(crate) mod device_timer;
+mod primitives;
+use primitives::device_properties;
+pub use primitives::{CudaBuffer, CudaFence};
 mod readback;
 pub(crate) mod step_clock;
 mod upload;
@@ -255,6 +259,9 @@ pub struct CudaDevice {
     target: Arch,
     profile: Arc<OnceLock<DeviceProfile>>,
     ordinal: usize,
+    /// Names this stream's handle, so buffers and fences of another one are rejected.
+    identity: DeviceIdentity,
+    properties: DeviceProperties,
 }
 
 /// Convert a failure into the engine error; an engine error passes through with its fault and
@@ -295,11 +302,14 @@ impl CudaDevice {
     /// Fails when the requested CUDA device or stream is unavailable.
     pub fn new(ordinal: usize) -> Result<Self> {
         let (runtime, target) = Runtime::open(ordinal)?;
+        let properties = device_properties(&runtime)?;
         Ok(Self {
             runtime,
             target,
             profile: Arc::new(OnceLock::new()),
             ordinal,
+            identity: DeviceIdentity::new(),
+            properties,
         })
     }
 
@@ -336,6 +346,8 @@ impl CudaDevice {
             target: self.target,
             profile: Arc::clone(&self.profile),
             ordinal: self.ordinal,
+            identity: DeviceIdentity::new(),
+            properties: self.properties,
         })
     }
 

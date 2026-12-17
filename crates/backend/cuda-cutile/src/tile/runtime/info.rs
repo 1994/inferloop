@@ -10,6 +10,7 @@ use cuda_core::sys::{
     CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR as MAJOR,
     CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR as MINOR,
     CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH as BUS_WIDTH,
+    CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_INTEGRATED as INTEGRATED,
     CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE as L2_CACHE,
     CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE as MEMORY_CLOCK,
     CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT as MULTIPROCESSORS,
@@ -39,6 +40,8 @@ pub enum Attribute {
     PciDomain,
     PciBus,
     PciDevice,
+    /// Nonzero when the GPU shares physical memory with the host.
+    Integrated,
 }
 
 impl Attribute {
@@ -55,6 +58,7 @@ impl Attribute {
             Self::PciDomain => PCI_DOMAIN,
             Self::PciBus => PCI_BUS,
             Self::PciDevice => PCI_DEVICE,
+            Self::Integrated => INTEGRATED,
         }
     }
 }

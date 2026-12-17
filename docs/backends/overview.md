@@ -96,6 +96,7 @@ dense dataflow kernel 的参数在 `infer-kernel-api` 的 `abi` 模块定义一�
 - **fence 是按提交的值。** 每次 `copy` 返回自己的 fence，owner 可以同时持有多个；丢弃 fence 既不取消也不等待工作。buffer 与 fence 都带打开设备时分配的 `DeviceIdentity`，其他设备的一律拒绝（同一块 GPU 上另开的队列也算其他设备，因为它的提交不受本队列的排空约束）。一次提交的失败只通过它自己的 fence 报告，`synchronize`、`write` 与 `read` 报告的是设备故障。
 - **完成回调。** 回调在创建 fence 时登记（Metal 必须在 commit 之前登记），运行时 `poll` 已能观察到结果，但它可能晚于 `wait` 返回；回调只发布状态并唤醒 owner。设备故障后后端可能不再调用回调，所以 owner 的等待有上限并配合 poll。
 - **由设备保留存储。** buffer 句柄克隆共享同一分配；句柄与 fence 都丢弃后，只要仍有未完成的提交引用它，设备就保留存储到提交完成。
+- **两个实现。** Metal 以 command buffer 为 fence，回调挂在它的完成处理上。CUDA 在每次提交前后各记录一个计时 event，后一个就是 fence；回调用 `cuLaunchHostFunc` 排在提交之后，在驱动线程上运行，运行期间该 stream 停住，所以回调必须短，也不能调用 CUDA。
 - **一致性。** `infer-backend-conformance` 的 `device::suite` 检查以上各条：依赖拷贝的顺序、读写等待先前提交、整批拒绝不留部分提交、积压下丢弃句柄后的保留与外来 fence。主机替身 `HostDevice` 只在 owner poll 或 wait 时推进队列，用来验证套件本身；每个后端的实现都必须在测试中运行这一套件，`tools/check/policy.py` 检查这一点。
 
 新增后端的步骤：
