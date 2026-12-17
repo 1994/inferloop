@@ -474,6 +474,7 @@ impl CudaExecutor {
                 pool.release(lease.slot);
             }
             self.drafter.release_pages(lease.slot);
+            self.slots_dirty = true;
         }
         // Reset has restored the original private charge and retired the slot lease.
         // Prepare before returning to compute; decode must never capture a graph.
@@ -622,6 +623,7 @@ impl CudaExecutor {
         {
             pool.release(lease.slot);
             self.drafter.release_pages(lease.slot);
+            self.slots_dirty = true;
         }
         if let Some(slot) = state.home {
             if let Some(pool) = self.slots.as_mut() {
@@ -634,6 +636,7 @@ impl CudaExecutor {
                     draft: state.speculation.map(|speculation| speculation.program),
                 });
             }
+            self.slots_dirty = true;
             return Ok(());
         }
         if !state.poisoned {
@@ -702,11 +705,12 @@ impl CudaExecutor {
             return Ok(false);
         }
         let Some(slot) = (0..self.homes.len()).find(|&slot| {
-            self.homes[slot].as_ref().is_some_and(|home| {
-                home.draft.is_none() && !allow_speculation
-                    || home.draft.is_some() && allow_speculation
-                    || self.loaded.mtp_depth() == 0
-            })
+            pool.slot_is_free(slot)
+                && self.homes[slot].as_ref().is_some_and(|home| {
+                    home.draft.is_none() && !allow_speculation
+                        || home.draft.is_some() && allow_speculation
+                        || self.loaded.mtp_depth() == 0
+                })
         }) else {
             return busy;
         };

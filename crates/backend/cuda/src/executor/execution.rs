@@ -352,6 +352,10 @@ impl CudaExecutor {
         tasks: &[ExecutionTask],
         snapshots: &mut Vec<PendingSnapshot>,
     ) -> Result<Vec<TaskOutput>> {
+        if self.slots_dirty {
+            self.compact_slots()?;
+            self.slots_dirty = false;
+        }
         let mut outputs: Vec<Option<TaskOutput>> = tasks.iter().map(|_| None).collect();
         let eligible: Vec<bool> = tasks
             .iter()
@@ -1294,6 +1298,7 @@ impl CudaExecutor {
                 state.slot = None;
                 pool.release(slot);
                 self.drafter.release_pages(slot);
+                self.slots_dirty = true;
             }
             return Err(error);
         }

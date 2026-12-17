@@ -648,3 +648,116 @@ fn bf16_narrow_kv_scatters_and_gathers_across_paged_blocks() -> Result<()> {
     assert_eq!(runtime.read(&state.values)?, src_values);
     Ok(())
 }
+
+/// A paged slot moved to a free low slot keeps its KV pages, state and cursor, and its
+/// next verification matches the serial reference. The lease ledger moves with it when the
+/// source is leased, while a draft-pool move leaves the ledger alone.
+fn paged_relocation_preserves_verify_state(leased: bool) -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let (graph, weights) = paged_attention_reuse_fixture(&device)?;
+    let mut pool = SlotPool::new(&device, &graph, &weights, 4, 128, 32, (32, 3), Some(384))?;
+    let prefix = 33usize;
+    let mut reference = DeviceProgram::new(&device, &graph, &weights, 128, 32, 32)?;
+    for position in 0..prefix {
+        reference.step(
+            u32::try_from((position * 5 + 3) % 32).unwrap(),
+            position,
+            position,
+            None,
+            false,
+        )?;
+    }
+    if leased {
+        assert!(pool.take_slot(3));
+    }
+    assert!(pool.assign(3, prefix + 16, &device)?);
+    pool.bind(
+        3,
+        reference.states(),
+        reference.fp8_states(),
+        prefix,
+        &device,
+    )?;
+    let free_pages = pool.paging.as_ref().unwrap().pages.free_blocks();
+    if leased {
+        pool.move_leased_slot(3, 0, prefix, &device)?;
+        assert_eq!(pool.leased_slots(), vec![0]);
+        assert_eq!(pool.free_slots(), 3);
+    } else {
+        pool.relocate_slot(3, 0, prefix, &device)?;
+        assert!(matches!(pool.leased_slots().as_slice(), []));
+    }
+    assert_eq!(
+        pool.paging.as_ref().unwrap().pages.free_blocks(),
+        free_pages
+    );
+    assert_eq!(pool.cursors()[0], prefix);
+    assert_eq!(pool.cursors()[3], 0);
+    assert_eq!(pool.narrow_rung(1), Some(1));
+    assert_eq!(pool.narrow_rung(2), Some(2));
+    assert_eq!(pool.narrow_rung(3), None);
+    let token = 7u32;
+    let actual = pool.run_verify(&device, &[(0, 0, token, prefix, prefix)])?;
+    let expected = reference.step(token, prefix, prefix, None, true)?;
+    close(&actual[0], &expected);
+    pool.commit_verify(&device, 0, 0)?;
+    assert_eq!(pool.cursors()[0], prefix + 1);
+    if leased {
+        let pages = pool.paging.as_ref().unwrap().pages.free_blocks();
+        pool.release(0);
+        assert!(pool.paging.as_ref().unwrap().pages.free_blocks() > pages);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
+fn paged_leased_relocation_preserves_verify_state() -> Result<()> {
+    paged_relocation_preserves_verify_state(true)
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
+fn paged_draft_pool_relocation_preserves_verify_state() -> Result<()> {
+    paged_relocation_preserves_verify_state(false)
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
+fn unpaged_relocation_moves_recurrent_state_and_kv() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let (graph, weights) = paged_attention_reuse_fixture(&device)?;
+    let mut pool = SlotPool::new(&device, &graph, &weights, 4, 128, 32, (32, 0), None)?;
+    let prefix = 33usize;
+    let mut reference = DeviceProgram::new(&device, &graph, &weights, 128, 32, 32)?;
+    for position in 0..prefix {
+        reference.step(
+            u32::try_from((position * 7 + 1) % 32).unwrap(),
+            position,
+            position,
+            None,
+            false,
+        )?;
+    }
+    assert!(pool.take_slot(3));
+    pool.bind(
+        3,
+        reference.states(),
+        reference.fp8_states(),
+        prefix,
+        &device,
+    )?;
+    pool.move_leased_slot(3, 0, prefix, &device)?;
+    assert_eq!(pool.leased_slots(), vec![0]);
+    assert_eq!(pool.cursors()[0], prefix);
+    assert_eq!(pool.cursors()[3], 0);
+    assert_eq!(pool.narrow_rung(1), Some(1));
+    let token = 11u32;
+    let actual = pool.run_lanes(&device, &[(0, token, prefix, prefix)])?;
+    let expected = reference.step(token, prefix, prefix, None, true)?;
+    close(&actual[0], &(Vec::new(), expected.1));
+    assert_eq!(pool.cursors()[0], prefix + 1);
+    Ok(())
+}

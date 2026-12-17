@@ -1191,6 +1191,15 @@ impl SlotVerifyGraph {
         if let Some(pending) = self.pending.get_mut(slot) {
             *pending = 0;
         }
+        if let Some(replay) = self.recurrent.replay.as_mut() {
+            replay.cursors.reset(slot);
+        }
+    }
+
+    /// Uncommitted lanes a slot holds after a replay.
+    #[must_use]
+    pub(super) fn pending(&self, slot: usize) -> usize {
+        self.pending.get(slot).copied().unwrap_or(0)
     }
 
     /// Seed a slot's cursor after binding a sequence's covered prefix into it.

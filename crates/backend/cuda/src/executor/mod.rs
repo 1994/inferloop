@@ -4,6 +4,7 @@
 //! Tickets publish committed state only after the complete device flight has fenced.
 mod admission_pool;
 mod capabilities;
+mod compaction;
 mod drafter;
 mod drafting;
 mod execution;
@@ -89,6 +90,8 @@ pub(super) struct CudaExecutor {
     deferred_pool_plan: Option<(usize, u64)>,
     /// Reason the last pool attempt failed, reported when batching is given up for good.
     pool_failure_reason: Option<String>,
+    /// A slot was released since the last replay; pack live slots before the next step.
+    slots_dirty: bool,
     busy: bool,
     fatal: Option<Error>,
 }
@@ -439,6 +442,7 @@ impl CudaExecutor {
             slots_disabled: is_encoder,
             deferred_pool_plan: None,
             pool_failure_reason: None,
+            slots_dirty: false,
             busy: false,
             fatal: None,
         };

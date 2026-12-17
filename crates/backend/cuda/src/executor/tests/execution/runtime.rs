@@ -475,6 +475,114 @@ fn pooled_verification_preserves_multimodal_rotary_position() -> Result<(), Box<
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "cuda-model: real Qwen3-VL text checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+fn releasing_a_slot_packs_the_tail_into_a_narrow_rung() -> Result<(), Box<dyn Error>> {
+    let (mut executor, prompt, states) = media_position_fixture(0)?;
+    let decode = |state, request, position| {
+        media_position_task(
+            state,
+            request,
+            ExecutionInput::Decode {
+                token: 65,
+                position,
+            },
+        )
+    };
+    let first = run_media_position_tasks(
+        &mut executor,
+        &[
+            decode(states[1], RequestId::new(2)?, prompt.len()),
+            decode(states[2], RequestId::new(3)?, prompt.len()),
+        ],
+    )?;
+    assert_eq!(first.len(), 2);
+    let released = executor.states[&states[1]]
+        .slot
+        .as_ref()
+        .ok_or("first sequence has no slot")?
+        .slot;
+    let tail = executor.states[&states[2]]
+        .slot
+        .as_ref()
+        .ok_or("tail sequence has no slot")?
+        .slot;
+    assert_eq!((released, tail), (0, 1));
+    executor.release(states[1])?;
+    assert!(executor.slots_dirty);
+    run_media_position_tasks(
+        &mut executor,
+        &[decode(states[2], RequestId::new(3)?, prompt.len() + 1)],
+    )?;
+    let moved = executor.states[&states[2]]
+        .slot
+        .as_ref()
+        .ok_or("tail sequence lost its slot")?
+        .slot;
+    assert_eq!(moved, 0, "the tail sequence packed into the lowest slot");
+    assert!(!executor.slots_dirty);
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-model: real Qwen text checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
+fn home_compaction_swaps_programs_and_keeps_positions() -> Result<(), Box<dyn Error>> {
+    use crate::device::CudaDevice;
+    use crate::loading::{LoadOptions, LoadedModel};
+    use infer_core::{ModelId, StateId};
+
+    CudaDevice::enable_kernel_cache()?;
+    let loaded = LoadedModel::open(
+        default_registry()?,
+        CudaDevice::new(0)?,
+        var("INFER_TEST_MODEL")?,
+        ModelId::ONE,
+        LoadOptions {
+            prefill_width: 32,
+            mtp_depth: 0,
+            autotune: false,
+            media: MediaLimits::NONE,
+            ..LoadOptions::with_machine_table()
+        },
+    )?;
+    let budget = loaded.device().allocatable_memory_bytes()?;
+    let mut executor = CudaExecutor::new(loaded, budget, 3)?;
+    assert!(
+        executor.slots.is_some(),
+        "{:?}",
+        executor.pool_failure_reason
+    );
+    let first = StateId::new(1)?;
+    let tail = StateId::new(2)?;
+    executor.reserve(first, 512, OutputReadout::Logits, false)?;
+    executor.reserve(tail, 512, OutputReadout::Logits, false)?;
+    assert_eq!(executor.states[&first].home, Some(0));
+    assert_eq!(executor.states[&tail].home, Some(1));
+    let tail_state = executor.states.get_mut(&tail).ok_or("missing tail")?;
+    assert!(tail_state.slot.is_none());
+    tail_state.program.set_position(3);
+    executor.release(first)?;
+    assert!(executor.slots_dirty);
+    executor.compact_slots()?;
+    let moved = executor.states.get_mut(&tail).ok_or("missing tail")?;
+    assert_eq!(moved.home, Some(0));
+    assert!(moved.slot.is_none());
+    assert_eq!(moved.program.position(), 3);
+    assert!(executor.homes[0].is_none());
+    assert!(executor.homes[1].is_some());
+    assert_eq!(
+        executor
+            .slots
+            .as_ref()
+            .ok_or("missing pool")?
+            .leased_slots(),
+        vec![0]
+    );
+    executor.release(tail)?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "cuda-model: real Qwen text checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
 fn failed_media_chunk_retains_its_device_source_until_the_fence() -> Result<(), Box<dyn Error>> {
