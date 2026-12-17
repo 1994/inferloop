@@ -421,7 +421,8 @@ fn metal_passes_shared_backend_conformance_suite() {
     let (mut engine, _) = load(MetalConfig::default(), RuntimeConfig::default());
     let model = engine.model().clone();
     let program = engine.program().clone();
-    lifecycle::suite(engine.backend_mut(), &model, &program).unwrap();
+    let mut peer = engine.backend().fresh().unwrap();
+    lifecycle::suite_with_peer(engine.backend_mut(), &mut peer, &model, &program).unwrap();
     assert_eq!(engine.backend().inspect().allocated_bytes, 0);
 }
 

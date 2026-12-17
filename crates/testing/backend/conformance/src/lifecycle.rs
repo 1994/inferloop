@@ -40,6 +40,67 @@ pub fn suite<B: BackendProvider>(
     Ok(())
 }
 
+/// Run the full suite plus cross-backend ticket ownership checks against a second backend
+/// bound to the same program.
+///
+/// # Errors
+/// Returns the first violated [`BackendProvider`] contract expectation.
+pub fn suite_with_peer<B: BackendProvider>(
+    backend: &mut B,
+    peer: &mut B,
+    model: &ModelIr,
+    program: &ExecutionProgram,
+) -> Result<()> {
+    suite(backend, model, program)?;
+    check_foreign_ticket(backend, peer, program)
+}
+
+fn check_foreign_ticket<B: BackendProvider>(
+    backend: &mut B,
+    peer: &mut B,
+    program: &ExecutionProgram,
+) -> Result<()> {
+    let state = StateId::new(TEST_STATE_ID)?;
+    let reservation = StateReservation::new(CONFORMANCE_CAPACITY);
+    backend.reserve_state(state, reservation)?;
+    peer.reserve_state(state, reservation)?;
+    let step = StepPlan {
+        id: StepId::new(5)?,
+        decision: DecisionId::ONE,
+        program: program.id,
+        role: ExecutionRole::Prefill,
+        work: vec![PlannedWork {
+            request: RequestId::ONE,
+            state,
+            token_count: 1,
+            role: ExecutionRole::Prefill,
+        }],
+        cost: CostEstimate::default(),
+        graph: None,
+        quantum_overrun: false,
+    };
+    let tasks = vec![ExecutionTask {
+        generated_tokens: 0,
+        request: RequestId::ONE,
+        state,
+        tokens: vec![1_u32].into(),
+        sampling: None,
+        plain_greedy: false,
+        publish_prefix: None,
+        media: None,
+    }];
+    let mut foreign = peer.submit(program, &step, tasks)?;
+    if backend.poll(&mut foreign).is_ok() {
+        return Err(Error::invariant(
+            "a ticket from another backend must not poll as its own",
+        ));
+    }
+    let outputs = poll_until(peer, &mut foreign)?;
+    recycle_all(peer, state, outputs)?;
+    peer.finish_state(state, FinishedState::Release)?;
+    backend.finish_state(state, FinishedState::Release)
+}
+
 fn check_identity_and_graph<B: BackendProvider>(
     backend: &mut B,
     model: &ModelIr,
@@ -243,6 +304,22 @@ fn run_step<B: BackendProvider>(
     )
 }
 
+fn poll_until<B: BackendProvider>(
+    backend: &mut B,
+    ticket: &mut B::Ticket,
+) -> Result<Vec<TaskOutput>> {
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    loop {
+        if let Some(outputs) = backend.poll(ticket)? {
+            return Ok(outputs);
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::invariant("backend conformance poll timed out"));
+        }
+        sleep(POLL_BACKOFF);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Internal conformance helper forwarding one ExecutionTask specification"
@@ -284,21 +361,18 @@ fn run_task_step<B: BackendProvider>(
         media: None,
     }];
     let mut ticket = backend.submit(program, &step, tasks)?;
-    let deadline = Instant::now() + POLL_TIMEOUT;
-    loop {
-        if let Some(outputs) = backend.poll(&mut ticket)? {
-            if outputs.len() != 1 || outputs[0].request != RequestId::ONE {
-                return Err(Error::invariant(
-                    "backend completion output count or request identity mismatch",
-                ));
-            }
-            return Ok(outputs);
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::invariant("backend conformance poll timed out"));
-        }
-        sleep(POLL_BACKOFF);
+    let outputs = poll_until(backend, &mut ticket)?;
+    if outputs.len() != 1 || outputs[0].request != RequestId::ONE {
+        return Err(Error::invariant(
+            "backend completion output count or request identity mismatch",
+        ));
     }
+    if backend.poll(&mut ticket).is_ok() {
+        return Err(Error::invariant(
+            "polling a completed backend ticket must fail",
+        ));
+    }
+    Ok(outputs)
 }
 
 fn recycle_all<B: BackendProvider>(
