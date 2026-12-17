@@ -14,11 +14,12 @@ impl MetalBackend {
         tasks: &[ExecutionTask],
     ) -> Result<()> {
         self.validate_program(&self.executor.model, program)?;
-        let Self { gpu, executor, .. } = self;
+        let Self { executor, .. } = self;
         let Executor {
             arena,
             flight,
             model,
+            device: gpu,
             ..
         } = executor;
         if flight.is_busy() {
@@ -67,14 +68,16 @@ impl MetalBackend {
         }
         self.prepare_submission(program, step, tasks)?;
         autoreleasepool(|| {
-            let command = self.gpu.queue.new_command_buffer().to_owned();
+            let command = self.executor.device.queue.new_command_buffer().to_owned();
             let undo = self.executor.arena.begin_encoding(tasks)?;
             self.timer
-                .begin_step(&self.gpu.device, step.role, tasks.len());
+                .begin_step(&self.executor.device.device, step.role, tasks.len());
             let encoded = match self.encode_batch(&command, program, step, tasks) {
                 Ok(encoded) => encoded,
                 Err(error) => {
-                    self.executor.arena.rollback_encoding(&self.gpu, undo)?;
+                    self.executor
+                        .arena
+                        .rollback_encoding(&self.executor.device, undo)?;
                     return Err(error);
                 }
             };
@@ -90,7 +93,7 @@ impl MetalBackend {
                     dispatches: encoded.dispatches,
                     pending_cache: encoded.pending_cache,
                 },
-                |wake| self.gpu.commit_command(command, wake),
+                |wake| self.executor.device.commit_command(command, wake),
             )?;
             Ok(MetalTicket(ticket))
         })

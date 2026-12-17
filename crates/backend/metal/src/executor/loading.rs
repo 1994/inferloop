@@ -16,7 +16,7 @@ use infer_core::{Error, ErrorCode, Result, TensorId, enter_step};
 use infer_executor::KvElement;
 use infer_executor::{
     COMPLETION_POOL_SIZE, Executor, GREEDY_WORDS, MAX_TICKET_TASKS, ModelBinding, OutputPool,
-    ProbeRing, StateArena, StateArenaConfig, StepFlight, allocate_kv,
+    ProbeRing, RuntimeState, StateArena, StateArenaConfig, StepFlight, allocate_kv,
 };
 use infer_format::HostTensor;
 use infer_gpu_api::Device;
@@ -460,7 +460,6 @@ impl MetalBackend {
             ple_scratch: Vec::new(),
             ple_words: Vec::new(),
             resources: infer_spi::ResourcePool::new(RESOURCE_POOL_CAPACITY)?,
-            gpu,
             weights: weights.buffers,
             weight_formats: weights.formats,
             expert_scales: weights.expert_scales,
@@ -471,11 +470,14 @@ impl MetalBackend {
             dummy,
             config,
             executor: Executor::new(
-                arena,
-                StepFlight::new(),
-                OutputPool::new(COMPLETION_POOL_SIZE, MAX_TICKET_TASKS),
-                probes,
-                greedy,
+                RuntimeState {
+                    device: gpu,
+                    arena,
+                    flight: StepFlight::new(),
+                    completion_pool: OutputPool::new(COMPLETION_POOL_SIZE, MAX_TICKET_TASKS),
+                    probes,
+                    greedy,
+                },
                 ModelBinding {
                     model,
                     graph,

@@ -29,7 +29,7 @@ impl MetalBackend {
         remaining_bytes: u64,
     ) -> Result<Option<CachedPrefix>> {
         self.executor.arena.cache_boundary(
-            &self.gpu,
+            &self.executor.device,
             s,
             tokens,
             remaining_bytes,

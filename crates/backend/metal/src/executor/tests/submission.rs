@@ -95,10 +95,10 @@ fn encoding_failure_rolls_back_a_batch_and_shared_cow_tails() -> Result<()> {
     }
     let second = StateId::new(2)?;
     backend.fork_sequence(StateId::ONE, second, 8)?;
-    backend.gpu.synchronize();
+    backend.executor.device.synchronize();
     let before = backend.capture_execution_state()?;
     let free = backend.executor.arena.kv_free_blocks();
-    let probe = backend.gpu.upload_metal(&[0.0])?;
+    let probe = backend.executor.device.upload_metal(&[0.0])?;
     let original = backend
         .executor
         .arena

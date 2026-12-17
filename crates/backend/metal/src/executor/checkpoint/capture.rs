@@ -5,7 +5,12 @@ use infer_executor::capture_sequence;
 
 impl MetalBackend {
     pub(in crate::executor) fn provider_capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
-        if self.executor.flight.is_busy() || self.executor.arena.transfers_pending(&self.gpu)? {
+        if self.executor.flight.is_busy()
+            || self
+                .executor
+                .arena
+                .transfers_pending(&self.executor.device)?
+        {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "quiesce Metal before checkpoint",
@@ -22,7 +27,7 @@ impl MetalBackend {
                     Ok((
                         *id,
                         capture_sequence(
-                            &self.gpu,
+                            &self.executor.device,
                             &self.executor.arena,
                             &self.executor.specs,
                             &self.executor.model,

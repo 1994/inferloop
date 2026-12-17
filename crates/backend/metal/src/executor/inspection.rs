@@ -21,7 +21,7 @@ impl MetalBackend {
     }
     #[must_use]
     pub fn device_name(&self) -> &str {
-        self.gpu.device.name()
+        self.executor.device.device.name()
     }
     #[must_use]
     pub fn inspect(&self) -> ExecutionStats {

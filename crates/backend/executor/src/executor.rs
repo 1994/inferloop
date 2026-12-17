@@ -22,9 +22,20 @@ pub struct ModelBinding {
     pub identity: String,
 }
 
+/// Per-executor device and runtime buffers grouped for construction.
+pub struct RuntimeState<D: Device> {
+    pub device: D,
+    pub arena: StateArena<D>,
+    pub flight: StepFlight,
+    pub completion_pool: OutputPool,
+    pub probes: ProbeRing,
+    pub greedy: D::Buffer,
+}
+
 /// Core state an executor owns between steps: arena, flight, readout buffers, probes and the
 /// greedy readout buffer.
 pub struct Executor<D: Device> {
+    pub device: D,
     pub arena: StateArena<D>,
     pub flight: StepFlight,
     pub completion_pool: OutputPool,
@@ -41,20 +52,25 @@ impl<D: Device> Executor<D> {
     /// # Errors
     /// Rejects an arena whose KV element width disagrees with `kv_element`.
     pub fn new(
-        arena: StateArena<D>,
-        flight: StepFlight,
-        completion_pool: OutputPool,
-        probes: ProbeRing,
-        greedy: D::Buffer,
+        runtime: RuntimeState<D>,
         binding: ModelBinding,
         kv_element: KvElement,
     ) -> Result<Self> {
+        let RuntimeState {
+            device,
+            arena,
+            flight,
+            completion_pool,
+            probes,
+            greedy,
+        } = runtime;
         if arena.kv_element_bytes() != kv_element.bytes() {
             return Err(Error::invalid(
                 "executor KV element width does not match the arena pool",
             ));
         }
         Ok(Self {
+            device,
             arena,
             flight,
             completion_pool,
@@ -96,20 +112,20 @@ impl<D: IdleBufferIo> Executor<D> {
 
     /// # Errors
     /// Rejects an in-flight transition or a failed arena reset.
-    pub fn reset_state(&mut self, device: &D, id: StateId) -> Result<()> {
+    pub fn reset_state(&mut self, id: StateId) -> Result<()> {
         if self.flight.is_busy() {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "execution scratch is in flight",
             ));
         }
-        if self.arena.transfers_pending(device)? {
+        if self.arena.transfers_pending(&self.device)? {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "state transfer still in flight",
             ));
         }
-        self.arena.reset(device, id)
+        self.arena.reset(&self.device, id)
     }
 
     /// # Errors
@@ -136,17 +152,11 @@ impl<D: IdleBufferIo> Executor<D> {
 
     /// # Errors
     /// Rejects a frontier or page transition error from the arena.
-    pub fn reuse_prefix(
-        &mut self,
-        device: &D,
-        id: StateId,
-        tokens: &[u32],
-        maximum: usize,
-    ) -> Result<usize> {
+    pub fn reuse_prefix(&mut self, id: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
         if !self.arena.has_kv() {
             return Ok(0);
         }
-        self.arena.reuse_prefix(device, id, tokens, maximum)
+        self.arena.reuse_prefix(&self.device, id, tokens, maximum)
     }
 
     #[must_use]

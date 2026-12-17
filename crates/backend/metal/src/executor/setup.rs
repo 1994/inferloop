@@ -15,7 +15,7 @@ impl MetalBackend {
         Self::assemble(
             self.executor.model.clone(),
             self.executor.graph.clone(),
-            self.gpu.clone(),
+            self.executor.device.clone(),
             loading::ResidentWeights {
                 buffers: self.weights.clone(),
                 formats: self.weight_formats.clone(),

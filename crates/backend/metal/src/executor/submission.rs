@@ -19,7 +19,7 @@ impl MetalBackend {
         tasks: &[ExecutionTask],
     ) -> Result<EncodedBatch> {
         let words = self.table_words(tasks)?;
-        self.step_tables.reset(&self.gpu, words)?;
+        self.step_tables.reset(&self.executor.device, words)?;
         let mut starts = Vec::with_capacity(tasks.len());
         for task in tasks {
             self.grow_pages(task.state, task.tokens.len(), command)?;
