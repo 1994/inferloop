@@ -1224,12 +1224,224 @@ impl SlotPool {
             if let Some(graph) = self.verify.as_mut() {
                 graph.discard(slot);
             }
+            for rung in &mut self.narrow {
+                if slot < rung.slots {
+                    rung.discard(slot);
+                }
+            }
             if let Some(paging) = self.paging.as_mut()
                 && let Err(error) = paging.release(slot)
             {
                 tracing::error!(target: "infer::executor", %error, slot, "slot pages not released");
             }
         }
+    }
+
+    /// Whether `slot` currently holds no lease.
+    #[must_use]
+    pub(crate) fn slot_is_free(&self, slot: usize) -> bool {
+        self.leases.free.contains(&slot)
+    }
+
+    /// Leased slots, lowest first.
+    #[must_use]
+    pub(crate) fn leased_slots(&self) -> Vec<usize> {
+        (0..self.width())
+            .filter(|slot| !self.leases.free.contains(slot))
+            .collect()
+    }
+
+    /// The narrowest rung that covers `live` sequences, when a narrower graph exists.
+    ///
+    /// `None` means the full-width graph is already the narrowest graph that can cover that
+    /// many sequences, so moving slots cannot select a narrower graph.
+    #[must_use]
+    pub(crate) fn narrow_rung(&self, live: usize) -> Option<usize> {
+        if live == 0 {
+            return None;
+        }
+        if self.verify.is_some() {
+            self.narrow
+                .iter()
+                .map(|graph| graph.slots)
+                .find(|&slots| slots >= live)
+        } else {
+            self.narrow_decode
+                .iter()
+                .map(|graph| graph.width)
+                .find(|&slots| slots >= live)
+        }
+    }
+
+    /// Move one slot's state, KV page ownership, cursors and external hidden rows to another
+    /// slot of the same pool. The lease ledger is unchanged; a caller moving a leased slot
+    /// also calls [`Self::transfer_lease`].
+    ///
+    /// # Errors
+    /// Rejects out-of-range or identical slots, a prefix beyond capacity, uncommitted
+    /// verification, a destination that still owns pages, and device failures.
+    pub(crate) fn relocate_slot(
+        &mut self,
+        from: usize,
+        to: usize,
+        rows: usize,
+        device: &CudaDevice,
+    ) -> Result<()> {
+        self.check_relocation(from, to, rows)?;
+        self.settle_slot(from, device)?;
+        let source = self.states.lane(from)?;
+        if self.paging.is_some() {
+            let has_pages = self
+                .paging
+                .as_ref()
+                .is_some_and(|paging| !paging.owned[from].is_empty());
+            if has_pages {
+                self.move_pages(from, to)?;
+                self.upload_table(to, device)?;
+            }
+            self.bind_attached(to, &source, rows, device)?;
+        } else {
+            let fp8 = self
+                .fp8
+                .get(from)
+                .cloned()
+                .ok_or_else(|| Error::invariant("slot relocation caches"))?;
+            self.bind(to, &source, &fp8, rows, device)?;
+        }
+        self.move_external(from, to, device)?;
+        self.set_slot_cursors(from, 0)?;
+        self.set_slot_cursors(to, rows)?;
+        Ok(())
+    }
+
+    /// Move a leased slot to a free slot, transferring both its state and its lease.
+    ///
+    /// # Errors
+    /// Rejects a source that is not leased, a destination that is leased, and any error of
+    /// [`Self::relocate_slot`].
+    pub(crate) fn move_leased_slot(
+        &mut self,
+        from: usize,
+        to: usize,
+        rows: usize,
+        device: &CudaDevice,
+    ) -> Result<()> {
+        if from >= self.width()
+            || to >= self.width()
+            || from == to
+            || self.leases.free.contains(&from)
+            || !self.leases.free.contains(&to)
+        {
+            return Err(Error::invalid("slot lease move arguments"));
+        }
+        self.relocate_slot(from, to, rows, device)?;
+        self.transfer_lease(from, to)
+    }
+
+    /// Transfer the lease of `from` to the free slot `to` without changing lease counters.
+    ///
+    /// # Errors
+    /// Rejects a source that is not leased, a destination that is leased, and invalid indices.
+    pub(crate) fn transfer_lease(&mut self, from: usize, to: usize) -> Result<()> {
+        if from >= self.width()
+            || to >= self.width()
+            || from == to
+            || self.leases.free.contains(&from)
+            || !self.leases.free.contains(&to)
+        {
+            return Err(Error::invalid("slot lease transfer arguments"));
+        }
+        self.leases.free.retain(|&slot| slot != to);
+        self.leases.free.push(from);
+        Ok(())
+    }
+
+    /// Validate a relocation without moving anything; callers moving both a target and a
+    /// draft pool run it for both before either move.
+    ///
+    /// # Errors
+    /// Rejects the same preconditions as [`Self::relocate_slot`].
+    pub(crate) fn check_relocation(&self, from: usize, to: usize, rows: usize) -> Result<()> {
+        if from >= self.width() || to >= self.width() || from == to || rows > self.capacity {
+            return Err(Error::invalid("slot relocation arguments"));
+        }
+        if self.slot_pending(from) || self.slot_pending(to) {
+            return Err(Error::invalid(
+                "slot relocation with uncommitted verification",
+            ));
+        }
+        let Some(paging) = self.paging.as_ref() else {
+            return Ok(());
+        };
+        if !paging.owned[to].is_empty() || !paging.leases[to].is_empty() {
+            return Err(Error::invariant("slot relocation destination owns pages"));
+        }
+        if rows > 0 && paging.owned[from].is_empty() {
+            return Err(Error::invariant("slot relocation source owns no pages"));
+        }
+        if paging.owned[from].len() < rows.div_ceil(KV_BLOCK_TOKENS) {
+            return Err(Error::invariant("slot relocation beyond owned pages"));
+        }
+        Ok(())
+    }
+
+    fn slot_pending(&self, slot: usize) -> bool {
+        self.verify
+            .as_ref()
+            .is_some_and(|graph| graph.pending(slot) != 0)
+            || self.narrow.iter().any(|graph| graph.pending(slot) != 0)
+    }
+
+    /// Fold the source slot's `ReplaySSM` records into its checkpoints before copying it.
+    fn settle_slot(&mut self, slot: usize, device: &CudaDevice) -> Result<()> {
+        self.wait_pending_commits(device)?;
+        self.verify
+            .as_mut()
+            .map_or(Ok(()), |graph| graph.settle(device, Some(slot)))
+    }
+
+    fn move_pages(&mut self, from: usize, to: usize) -> Result<()> {
+        let paging = self
+            .paging
+            .as_mut()
+            .ok_or_else(|| Error::invariant("slot relocation paging"))?;
+        paging.owned.swap(from, to);
+        paging.leases.swap(from, to);
+        Ok(())
+    }
+
+    /// Copy the source slot's uploaded external hidden rows and move their pinned staging.
+    fn move_external(&mut self, from: usize, to: usize, device: &CudaDevice) -> Result<()> {
+        let lanes = self.lane_external.len();
+        if lanes == 0
+            || !lanes.is_multiple_of(self.width())
+            || self.external_uploaded.len() != lanes
+            || self.pinned_external.len() != lanes
+        {
+            return Err(Error::invariant("slot relocation external rows"));
+        }
+        let stride = lanes / self.width();
+        let mut copies = Vec::with_capacity(stride);
+        for offset in 0..stride {
+            let (src, dst) = (from * stride + offset, to * stride + offset);
+            if self.external_uploaded[src] {
+                copies.push((src, dst));
+            }
+        }
+        for (src, dst) in copies {
+            let (source, destination) = (
+                buffer(&self.lane_external[src]).map_err(device_error)?,
+                buffer(&self.lane_external[dst]).map_err(device_error)?,
+            );
+            device.enqueue(|transfers| transfers.copy(destination, source))?;
+        }
+        for offset in 0..stride {
+            let (src, dst) = (from * stride + offset, to * stride + offset);
+            self.external_uploaded[dst] = self.external_uploaded[src];
+            self.external_uploaded[src] = false;
+            self.pinned_external.swap(src, dst);
+        }
+        Ok(())
     }
 
     /// Give a leased slot the KV blocks for `tokens` positions and point its table at them.
@@ -1514,6 +1726,11 @@ impl SlotPool {
         if let Some(graph) = self.verify.as_mut() {
             graph.discard(slot);
         }
+        for rung in &mut self.narrow {
+            if slot < rung.slots {
+                rung.discard(slot);
+            }
+        }
     }
 
     /// Copy a sequence's covered state into `slot`: KV token rows up to `rows` (both sides
@@ -1649,17 +1866,26 @@ impl SlotPool {
             }
             Ok(())
         })?;
+        self.set_slot_cursors(slot, rows)
+    }
+
+    /// Set every graph that covers `slot` to `rows`, clearing pending verification and
+    /// replay records for the slot.
+    fn set_slot_cursors(&mut self, slot: usize, rows: usize) -> Result<()> {
         match (&mut self.decode, &mut self.verify) {
-            (Some(graph), _) => {
-                graph.set_cursor(slot, rows)?;
-                for rung in &mut self.narrow_decode {
-                    if slot < rung.width {
-                        rung.set_cursor(slot, rows)?;
-                    }
-                }
-            }
+            (Some(graph), _) => graph.set_cursor(slot, rows)?,
             (None, Some(graph)) => graph.set_cursor(slot, rows)?,
             (None, None) => return Err(Error::invariant("slot pool graph")),
+        }
+        for rung in &mut self.narrow_decode {
+            if slot < rung.width {
+                rung.set_cursor(slot, rows)?;
+            }
+        }
+        for rung in &mut self.narrow {
+            if slot < rung.slots {
+                rung.set_cursor(slot, rows)?;
+            }
         }
         Ok(())
     }

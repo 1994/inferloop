@@ -189,6 +189,9 @@ impl CudaBackend {
             self.fatal = completed.result.err();
             return Ok(());
         }
+        if let Some(error) = &executor.fatal {
+            self.fatal = Some(error.clone());
+        }
         executor.busy = false;
         self.view.result = Some(completed.result);
         self.view.device_us = completed.device_us;
