@@ -19,6 +19,9 @@ use super::program;
 use super::prompt_logits;
 use super::recurrent_lowering::Lowering as RecurrentLowering;
 use super::recurrent_prefill;
+#[cfg(test)]
+use super::sample_readout::count_draft_round;
+use super::sample_readout::{SampleReadout, host_rows};
 use super::shaped::StateTensor;
 use super::slot_rope;
 #[cfg(test)]
@@ -89,15 +92,15 @@ impl BatchReadout {
     }
 }
 
-/// How a verification readout decides its lanes' tokens.
+/// How a slot replay's readout decides its lanes' tokens.
 #[derive(Clone, Copy)]
-pub enum VerifyReadout<'a> {
+pub enum LaneReadout<'a> {
     /// Read every active lane's logits; the host decides.
     Host,
     /// Every task is plain greedy; select each lane's greatest logit on the device.
     PlainGreedy,
-    /// Sample or verify each lane on the device with these parameters, one per lane from lane
-    /// zero; lanes past them are skipped.
+    /// Sample or verify each lane on the device with these parameters, one per graph lane from
+    /// lane zero; lanes past them are skipped. A graph without device sampling reads logits.
     Sample(&'a [SampleRow]),
 }
 
@@ -255,6 +258,8 @@ pub(super) struct SlotDecodeGraph {
     state_only: Option<Graph>,
     readbacks: Readbacks,
     token_readout: Option<token_readout::TokenReadout>,
+    /// Device sampling over the logits, for a draft graph's proposals.
+    sample_readout: Option<SampleReadout>,
     metadata_owner: Allocation<i32>,
     metadata_upload: Vec<i32>,
     metadata_staging: PinnedUpload<i32>,
@@ -391,8 +396,15 @@ impl BatchBuilder<'_> {
         } else {
             token_readout::TokenReadout::contiguous(self.device, &logits, width, self.weights)?
         };
+        let external_hidden = self.weights.fusion.is_some();
+        let sample_readout = if external_hidden {
+            SampleReadout::new(self.device, &logits, width)?
+        } else {
+            None
+        };
         Ok(SlotDecodeGraph {
             token_readout,
+            sample_readout,
             graph,
             state_only,
             readbacks: Readbacks::contiguous(self.device, &hidden, &logits, width)?,
@@ -400,7 +412,7 @@ impl BatchBuilder<'_> {
             metadata_upload: Vec::with_capacity(width * METADATA_FIELDS),
             metadata_staging: PinnedUpload::chain(self.device, width * METADATA_FIELDS)?,
             hidden,
-            external_hidden: self.weights.fusion.is_some(),
+            external_hidden,
             logits,
             width,
             cursors: vec![0; width],
@@ -2818,21 +2830,41 @@ impl SlotDecodeGraph {
         read_logits: bool,
     ) -> Result<BatchOutput> {
         Ok(self
-            .run_lanes_readout_async(device, lanes, capacity, vocabulary, read_logits, false)
+            .run_lanes_readout_async(
+                device,
+                lanes,
+                (capacity, vocabulary),
+                read_logits,
+                LaneReadout::Host,
+            )
             .await?
             .rows)
     }
 
+    /// Whether the graph samples its lanes on the device instead of reading their logits.
+    pub(super) const fn samples_on_device(&self) -> bool {
+        self.sample_readout.is_some()
+    }
+
+    /// [`Self::run_lanes_async`] with the lanes' tokens decided as `readout` asks: plain-greedy
+    /// selection or device sampling reads hidden rows plus a token per lane instead of logits.
+    /// # Errors
+    /// As [`Self::run_lanes_async`], plus rejected device decisions.
     pub(crate) async fn run_lanes_readout_async(
         &mut self,
         device: &CudaDevice,
         lanes: &[SlotLane],
-        capacity: usize,
-        vocabulary: usize,
+        (capacity, vocabulary): (usize, usize),
         read_logits: bool,
-        plain_greedy: bool,
+        readout: LaneReadout<'_>,
     ) -> Result<BatchReadout> {
-        let device_tokens = read_logits && plain_greedy && self.token_readout.is_some();
+        let device_tokens = read_logits
+            && matches!(readout, LaneReadout::PlainGreedy)
+            && self.token_readout.is_some();
+        let sample_rows = match readout {
+            LaneReadout::Sample(rows) if read_logits && self.sample_readout.is_some() => Some(rows),
+            _ => None,
+        };
         let graph = if read_logits {
             &self.graph
         } else {
@@ -2862,9 +2894,12 @@ impl SlotDecodeGraph {
                 )
             }));
             sources.push(
-                (read_logits && !device_tokens)
+                (read_logits && !device_tokens && sample_rows.is_none())
                     .then(|| ReadbackSource::slice(&self.logits, slot * vocabulary, vocabulary)),
             );
+        }
+        if let Some(rows) = sample_rows {
+            return self.sample_lanes(device, &sources, lanes, rows).await;
         }
         let (output, tokens) = if device_tokens {
             let active: Vec<_> = lanes.iter().map(|&(slot, ..)| slot).collect();
@@ -2891,16 +2926,8 @@ impl SlotDecodeGraph {
         } else {
             Vec::new()
         };
-        if read_logits
-            && let Some(profile) = &self.profile
-            && let Some(&(.., rope_pos, _)) = lanes.first()
-        {
-            profile.report("slot_decode", lanes.len(), rope_pos);
-        }
+        self.advance(lanes, read_logits);
         let mut rows = rows.into_iter();
-        for &(slot, ..) in lanes {
-            self.cursors[slot] += 1;
-        }
         if let Some(rows) = output {
             return Ok(BatchReadout {
                 rows,
@@ -2920,6 +2947,75 @@ impl SlotDecodeGraph {
             })
             .collect::<Result<_>>()
             .map(BatchReadout::host)
+    }
+
+    /// Replay with device sampling over `rows` (one per graph lane), read each lane's hidden row
+    /// and decision, then the logits of lanes the kernel left to the host.
+    async fn sample_lanes(
+        &mut self,
+        device: &CudaDevice,
+        sources: &[Option<ReadbackSource>],
+        lanes: &[SlotLane],
+        rows: &[SampleRow],
+    ) -> Result<BatchReadout> {
+        let active = |slot: usize| lanes.iter().any(|&(lane, ..)| lane == slot);
+        let sample = self
+            .sample_readout
+            .as_mut()
+            .ok_or_else(|| Error::invariant("slot decode sample readout"))?;
+        sample.upload(device, rows, active)?;
+        #[cfg(test)]
+        count_draft_round();
+        let (read, words) = self
+            .readbacks
+            .run_with_tokens_async(device, &self.graph, sources, sample.tail())
+            .await?;
+        // The replay advanced the slots even if reading the rest fails.
+        self.advance(lanes, true);
+        let words = words
+            .first()
+            .ok_or_else(|| Error::invariant("slot decode sample results"))?;
+        let by_slot = self
+            .sample_readout
+            .as_ref()
+            .ok_or_else(|| Error::invariant("slot decode sample readout"))?
+            .decisions(rows, words, active)?;
+        let decisions: Vec<_> = lanes
+            .iter()
+            .map(|&(slot, ..)| by_slot.get(slot).copied().unwrap_or(LaneDecision::Fallback))
+            .collect();
+        let fallback: Vec<_> = lanes
+            .iter()
+            .zip(&decisions)
+            .map(|(&(slot, ..), decision)| (*decision == LaneDecision::Fallback).then_some(slot))
+            .collect();
+        let vocabulary = self.logits.len() / self.width;
+        let rows = host_rows(
+            device,
+            &mut self.readbacks,
+            read,
+            (&self.logits, vocabulary),
+            &fallback,
+        )
+        .await?;
+        Ok(BatchReadout {
+            rows,
+            tokens: None,
+            decisions: Some(decisions),
+        })
+    }
+
+    /// Advance the cursors of `lanes` past a replay, and report its profile when it read logits.
+    fn advance(&mut self, lanes: &[SlotLane], read_logits: bool) {
+        if read_logits
+            && let Some(profile) = &self.profile
+            && let Some(&(.., rope_pos, _)) = lanes.first()
+        {
+            profile.report("slot_decode", lanes.len(), rope_pos);
+        }
+        for &(slot, ..) in lanes {
+            self.cursors[slot] += 1;
+        }
     }
 
     /// Replay the state-only graph for `lanes` without a readback or a stream sync: a

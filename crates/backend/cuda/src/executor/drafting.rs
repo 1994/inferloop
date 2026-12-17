@@ -1,9 +1,12 @@
 //! Batch draft steps across sequences, then return state to each request for verification.
 use super::Sequence;
+use crate::resident::{BatchReadout, LaneReadout};
 use crate::{device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask};
-use infer_speculation::{AdaptiveSpeculation, ProposalGate};
+use infer_kernel_api::abi::SampleRow;
+use infer_sampling::sampling_uniform;
+use infer_speculation::{AdaptiveSpeculation, LaneDecision, ProposalGate};
 use std::collections::BTreeMap;
 
 pub(super) async fn propose(
@@ -60,6 +63,7 @@ pub(super) async fn propose(
         .iter()
         .all(|&(index, _)| tasks[index].plain_greedy);
     validate_sampling(tasks, participants)?;
+    let device_draws = !plain_greedy && pool.decode_samples_on_device();
     for step in 0..counts.iter().copied().max().unwrap_or(0) {
         let active: Vec<_> = (0..participants.len())
             .filter(|&i| step < counts[i])
@@ -73,36 +77,140 @@ pub(super) async fn propose(
             })
             .collect();
         let external: Vec<_> = active.iter().map(|&i| hidden[i].as_slice()).collect();
-        let readout = pool
-            .run_external_selected_async(device, &lanes, &external, plain_greedy)
+        // Plain-greedy participants that outlast the sampled ones keep the greedy readout.
+        let greedy = active
+            .iter()
+            .all(|&i| tasks[participants[i].0].plain_greedy);
+        let draws = if device_draws && !greedy {
+            draft_sample_rows(states, tasks, participants, &active, step)?
+        } else {
+            None
+        };
+        let lane_readout = match &draws {
+            _ if greedy => LaneReadout::PlainGreedy,
+            Some(draws) => LaneReadout::Sample(draws),
+            None => LaneReadout::Host,
+        };
+        let BatchReadout {
+            rows,
+            tokens,
+            decisions,
+        } = pool
+            .run_external_selected_async(device, &lanes, &external, lane_readout)
             .await?;
-        for (row, (&i, (next_hidden, logits))) in active.iter().zip(readout.rows).enumerate() {
-            let (index, _) = participants[i];
-            let task = &tasks[index];
-            let state = states
-                .get_mut(&task.state)
-                .ok_or_else(|| Error::invariant("draft sampling state"))?;
-            let spec = state
-                .speculation
-                .as_mut()
-                .ok_or_else(|| Error::invariant("draft sampling program"))?;
-            let token = readout.tokens.as_ref().map_or_else(
-                || {
-                    let sampling = task
-                        .sampling
-                        .as_ref()
-                        .ok_or_else(|| Error::invariant("draft sampling"))?;
-                    spec.timeline
-                        .sampler(sampling, task.request.get(), &state.history)?
-                        .pick(&logits, state.history.len() + step + 1, &chains[i])
-                },
-                |tokens| tokens[row].ok_or_else(|| Error::invariant("draft selected token")),
-            )?;
+        for (row, (&i, (next_hidden, logits))) in active.iter().zip(rows).enumerate() {
+            let token = match device_token(decisions.as_deref(), tokens.as_deref(), row)? {
+                Some(token) => token,
+                None => host_pick(states, &tasks[participants[i].0], &logits, step, &chains[i])?,
+            };
             chains[i].push(token);
             hidden[i] = next_hidden;
         }
     }
     Ok(Some(chains))
+}
+
+/// The host draft sampler's token for `task` at draft `step` from `logits`, after `pending`.
+fn host_pick(
+    states: &mut BTreeMap<StateId, Sequence>,
+    task: &ExecutionTask,
+    logits: &[f32],
+    step: usize,
+    pending: &[u32],
+) -> Result<u32> {
+    let state = states
+        .get_mut(&task.state)
+        .ok_or_else(|| Error::invariant("draft sampling state"))?;
+    let spec = state
+        .speculation
+        .as_mut()
+        .ok_or_else(|| Error::invariant("draft sampling program"))?;
+    let sampling = task
+        .sampling
+        .as_ref()
+        .ok_or_else(|| Error::invariant("draft sampling"))?;
+    spec.timeline
+        .sampler(sampling, task.request.get(), &state.history)?
+        .pick(logits, state.history.len() + step + 1, pending)
+}
+
+/// The token the device chose for readout row `row`, from its sampling `decisions` or greedy
+/// `tokens`, or `None` when the host decides it from the row's logits.
+fn device_token(
+    decisions: Option<&[LaneDecision]>,
+    tokens: Option<&[Option<u32>]>,
+    row: usize,
+) -> Result<Option<u32>> {
+    if let Some(decisions) = decisions {
+        return match decisions.get(row) {
+            Some(&LaneDecision::Drawn(token)) => Ok(Some(token)),
+            Some(LaneDecision::Fallback) => Ok(None),
+            _ => Err(Error::invariant("draft device decision")),
+        };
+    }
+    tokens.map_or(Ok(None), |tokens| {
+        tokens
+            .get(row)
+            .copied()
+            .flatten()
+            .map(Some)
+            .ok_or_else(|| Error::invariant("draft selected token"))
+    })
+}
+
+/// Device draws for the `active` participants at draft `step`, one row per pool slot, or `None`
+/// when none samples with a temperature the device can decide.
+///
+/// Each draws with the host draft sampler's uniform at the same sequence index. Plain-greedy
+/// tasks draw the greatest logit; penalized tasks and other temperature-zero tasks skip, and the
+/// host picks from their logits.
+fn draft_sample_rows(
+    states: &BTreeMap<StateId, Sequence>,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    active: &[usize],
+    step: usize,
+) -> Result<Option<Vec<SampleRow>>> {
+    let warm = |i: &usize| {
+        tasks[participants[*i].0]
+            .sampling
+            .as_ref()
+            .is_some_and(|sampling| sampling.temperature > 0.0 && !sampling.penalizes())
+    };
+    if !active.iter().any(warm) {
+        return Ok(None);
+    }
+    let slots = active
+        .iter()
+        .map(|&i| participants[i].1 + 1)
+        .max()
+        .unwrap_or(0);
+    let mut rows = vec![SampleRow::skip(); slots];
+    for &i in active {
+        let (index, slot) = participants[i];
+        let task = &tasks[index];
+        let Some(sampling) = task
+            .sampling
+            .as_ref()
+            .filter(|sampling| !sampling.penalizes())
+        else {
+            continue;
+        };
+        rows[slot] = if task.plain_greedy && sampling.uses_plain_greedy() {
+            SampleRow::draw(sampling, 0.0)?
+        } else if sampling.temperature == 0.0 {
+            continue;
+        } else {
+            let position = states
+                .get(&task.state)
+                .ok_or_else(|| Error::invariant("draft sampling state"))?
+                .history
+                .len();
+            let uniform = sampling_uniform(sampling.seed, task.request.get(), position + step + 1);
+            SampleRow::draw(sampling, uniform)?
+        };
+    }
+    Ok(Some(rows))
 }
 
 fn eligible(state: &Sequence, task: &ExecutionTask, width: usize) -> bool {

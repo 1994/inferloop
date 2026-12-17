@@ -2,7 +2,7 @@
 use super::batch;
 use super::batch_projection;
 use super::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
-use super::sample_readout::SampleReadout;
+use super::sample_readout::{SampleReadout, host_rows};
 use super::slot_convolution;
 use super::slot_recurrent;
 use super::slot_recurrent::ValueDevice;
@@ -12,9 +12,7 @@ use super::slot_states;
 use super::token_readout;
 use super::{
     ActivationArena,
-    batch::{
-        BatchBuilder, BatchReadout, Dispatch32, States, VerifyReadout, dispatch32, take_result,
-    },
+    batch::{BatchBuilder, BatchReadout, Dispatch32, LaneReadout, States, dispatch32, take_result},
     buffers::buffer,
     capture::{Capture, CaptureMode, error},
     narrow_kv::NarrowCaches,
@@ -885,13 +883,13 @@ impl SlotVerifyGraph {
         device: &CudaDevice,
         lanes: &[SlotVerifyLane],
         (capacity, vocabulary): (usize, usize),
-        readout: VerifyReadout<'_>,
+        readout: LaneReadout<'_>,
     ) -> Result<BatchReadout> {
         let device_tokens =
-            matches!(readout, VerifyReadout::PlainGreedy) && self.token_readout.is_some();
+            matches!(readout, LaneReadout::PlainGreedy) && self.token_readout.is_some();
         let sample_rows = match readout {
-            VerifyReadout::Sample(rows) if self.sample_readout.is_some() => Some(rows),
-            VerifyReadout::Host | VerifyReadout::PlainGreedy | VerifyReadout::Sample(_) => None,
+            LaneReadout::Sample(rows) if self.sample_readout.is_some() => Some(rows),
+            LaneReadout::Host | LaneReadout::PlainGreedy | LaneReadout::Sample(_) => None,
         };
         if self.pending.iter().any(|&count| count != 0) {
             return Err(Error::invalid("uncommitted slot verification"));
@@ -1047,33 +1045,23 @@ impl SlotVerifyGraph {
             .ok_or_else(|| Error::invariant("slot verify sample readout"))?
             .decisions(rows, words, |lane| per_lane[lane].is_some())?;
         decisions.resize(per_lane.len(), LaneDecision::Fallback);
-        // Same `(hidden, logits)` source slots as the replay, so the prepared staging serves it.
-        let vocabulary = self.logits.len() / per_lane.len();
-        let mut fallback = Vec::with_capacity(2 * per_lane.len());
-        for (lane, (entry, decision)) in per_lane.iter().zip(&decisions).enumerate() {
-            fallback.push(None);
-            fallback.push(
-                (entry.is_some() && *decision == LaneDecision::Fallback)
-                    .then(|| ReadbackSource::slice(&self.logits, lane * vocabulary, vocabulary)),
-            );
-        }
-        let mut logits = if fallback.iter().any(Option::is_some) {
-            self.readbacks.read_sources_async(device, &fallback).await?
-        } else {
-            Vec::new()
-        }
-        .into_iter();
-        let mut read = read.into_iter();
-        let rows = (0..per_lane.len())
-            .map(|_| {
-                let hidden = read
-                    .next()
-                    .ok_or_else(|| Error::invariant("slot verify hidden readback"))?;
-                read.next();
-                logits.next();
-                Ok((hidden, logits.next().unwrap_or_default()))
+        let fallback: Vec<_> = per_lane
+            .iter()
+            .zip(&decisions)
+            .enumerate()
+            .map(|(lane, (entry, decision))| {
+                (entry.is_some() && *decision == LaneDecision::Fallback).then_some(lane)
             })
-            .collect::<Result<_>>()?;
+            .collect();
+        let vocabulary = self.logits.len() / per_lane.len();
+        let rows = host_rows(
+            device,
+            &mut self.readbacks,
+            read,
+            (&self.logits, vocabulary),
+            &fallback,
+        )
+        .await?;
         Ok(BatchReadout {
             rows,
             tokens: None,

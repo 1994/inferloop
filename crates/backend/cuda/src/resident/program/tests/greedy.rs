@@ -4,9 +4,9 @@ use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::mlp::Matrix;
 use crate::resident::BatchOutput;
+use crate::resident::LaneReadout;
 use crate::resident::NarrowElement;
 use crate::resident::PromptScratchRegistry;
-use crate::resident::VerifyReadout;
 use crate::resident::batch::BatchReadout;
 use crate::resident::metadata::identity_table;
 use crate::resident::program::{DeviceProgram, ProgramWeights};
@@ -280,7 +280,7 @@ fn pooled_device_readout_matches_host_for_inactive_slots_and_partial_commits() -
     for position in 0..8 {
         let lanes = [(3, 31, position, position), (1, 13, position, position)];
         let expected = host.run_lanes(&device, &lanes)?;
-        let actual = selected.run_lanes_readout(&device, &lanes, true)?;
+        let actual = selected.run_lanes_readout(&device, &lanes, LaneReadout::PlainGreedy)?;
         assert_selected_rows(&expected, &actual)?;
     }
     let mut host = SlotPool::new(&device, &graph, &weights, 4, 64, width, (width, 3), None)?;
@@ -302,7 +302,7 @@ fn pooled_device_readout_matches_host_for_inactive_slots_and_partial_commits() -
             })
             .collect();
         let expected = host.run_verify(&device, &lanes)?;
-        let actual = selected.run_verify_readout(&device, &lanes, VerifyReadout::PlainGreedy)?;
+        let actual = selected.run_verify_readout(&device, &lanes, LaneReadout::PlainGreedy)?;
         assert_eq!(actual.rows.len(), 12);
         let tokens = actual.tokens.as_ref().unwrap();
         for slot in 0..4 {

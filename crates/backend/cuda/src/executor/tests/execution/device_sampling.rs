@@ -3,7 +3,7 @@ use crate::constants::MAX_POOL_SLOTS;
 use crate::device::{CudaDevice, asynchronous::block_on};
 use crate::executor::CudaExecutor;
 use crate::loading::{LoadOptions, LoadedModel};
-use crate::resident::{fallback_lanes, sampled_rounds, with_device_sampling};
+use crate::resident::{draft_rounds, fallback_lanes, sampled_rounds, with_device_sampling};
 use infer_core::{Error, ModelId, RequestId, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, ModelOutput, OutputReadout, Sampling, TokenBuffer};
 use infer_model_providers::default_registry;
@@ -189,8 +189,12 @@ fn generate(model_dir: &str) -> Result<Vec<Vec<u32>>> {
 #[ignore = "cuda-model: real MTP checkpoint and CUDA; run inside safe-run with INFER_TEST_MODEL"]
 fn device_decided_speculative_sampling_emits_the_host_tokens() -> Result<()> {
     let model_dir = var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?;
-    let (rounds, fallbacks) = (sampled_rounds(), fallback_lanes());
+    let (rounds, fallbacks, drafts) = (sampled_rounds(), fallback_lanes(), draft_rounds());
     let device = generate(&model_dir)?;
+    assert!(
+        draft_rounds() > drafts,
+        "device sampling drew no draft proposal"
+    );
     assert!(
         sampled_rounds() > rounds,
         "device sampling decided no verify round"
