@@ -1,21 +1,19 @@
 use crate::contract::attention::{STACKED_LANE_ROWS, VERIFY_LANES};
 use crate::contract::catalog::{
-    ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
-    ATTENTION_VERIFY_GROUPED, CANONICAL_MAX_HEAD_DIM, CELLS, CUTLASS_FMHA_ARTIFACT,
-    ENCODER_ATTENTION_CUTLASS, ENCODER_ATTENTION_NATIVE, KV_PAGE_TOKENS,
-    PROJECTION_FP8_GEMV_NATIVE, catalog,
+    ATTENTION, ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_FLASHINFER_BF16,
+    ATTENTION_PREFILL_FLASHINFER_F16, ATTENTION_VERIFY_GROUPED, CANONICAL_MAX_HEAD_DIM, CELLS,
+    CUTLASS_FMHA_ARTIFACT, ENCODER_ATTENTION, ENCODER_ATTENTION_CUTLASS, ENCODER_ATTENTION_NATIVE,
+    KV_PAGE_TOKENS, PROJECTION, PROJECTION_FP8_GEMV_NATIVE, catalog,
 };
 use crate::contract::encoder::ENCODER_ATTN_BR;
 use crate::contract::target::{Arch, COMPATIBILITY, CompatibilityRow};
 use infer_core::Result;
 use infer_ir::kernel_catalog::{
-    ArtifactSet, AttentionConstraints, AttentionGeometry, CellFamily, CellScenario, CellTarget,
-    CudaTarget, KernelCatalog, KernelCell, NumericProfile, Phase, Phases, Rejection,
-    SelectionGroup, TargetDevice,
+    ArtifactSet, AttentionGeometry, CellScenario, CellTarget, CudaTarget, KernelCatalog,
+    KernelCell, NumericProfile, Phase, Rejection, TargetDevice,
 };
 use infer_ir::{
-    ComputeCapability, KernelCompatibilityEntry, KernelTierStatus, KvCacheEncoding,
-    VendorLibAvailability,
+    KernelCompatibilityEntry, KernelTierStatus, KvCacheEncoding, VendorLibAvailability,
 };
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -167,7 +165,7 @@ fn decode_gemv_serves_block_and_channel_fp8_weights() -> Result<()> {
     let target = CellTarget::cuda_architecture(Arch::from_sm(9, 0).capability());
     for profile in [NumericProfile::FP8_BLOCK_128, NumericProfile::FP8_CHANNEL] {
         let scenario = CellScenario {
-            family: CellFamily::PROJECTION,
+            family: PROJECTION,
             phase: Phase::Decode,
             profile,
             kv: None,
@@ -190,7 +188,7 @@ fn attention_point(
     shape: AttentionGeometry,
 ) -> (CellScenario, CellTarget) {
     let scenario = CellScenario {
-        family: CellFamily::ATTENTION,
+        family: ATTENTION,
         phase,
         profile,
         kv: Some(kv),
@@ -212,7 +210,7 @@ const fn shape(
         query_heads,
         kv_heads,
         head_dim,
-        lanes: Some(lanes),
+        lanes,
         page_tokens: Some(KV_PAGE_TOKENS),
         window: None,
     }
@@ -297,7 +295,7 @@ fn encoder_attention(
     window: usize,
 ) -> CellScenario {
     CellScenario {
-        family: CellFamily::ENCODER_ATTENTION,
+        family: ENCODER_ATTENTION,
         phase: Phase::Encoder,
         profile: NumericProfile::BF16,
         kv: None,
@@ -305,7 +303,7 @@ fn encoder_attention(
             query_heads,
             kv_heads,
             head_dim,
-            lanes: Some(ENCODER_ATTN_BR),
+            lanes: ENCODER_ATTN_BR,
             page_tokens: None,
             window: NonZeroUsize::new(window),
         }),
@@ -346,67 +344,5 @@ fn encoder_attention_offers_cutlass_only_inside_its_declared_geometry() -> Resul
         ENCODER_ATTENTION_CUTLASS.device_rejections(&without_artifact),
         [Rejection::Artifact(CUTLASS_FMHA_ARTIFACT)]
     );
-    Ok(())
-}
-
-/// Attention geometries of the decoder models the engine ships: query heads, KV heads, head dim
-/// and sliding window.
-const SHIPPED_DECODER_ATTENTION: [(usize, usize, usize, Option<usize>); 4] = [
-    (8, 2, 256, None),
-    (16, 8, 128, None),
-    (24, 8, 128, None),
-    (32, 8, 128, Some(2048)),
-];
-
-#[test]
-fn shipped_geometries_prove_against_the_cuda_catalog() -> Result<()> {
-    let catalog = catalog()?;
-    let decoder = Phases::of(&[Phase::Prefill, Phase::Decode]);
-    for capability in [ComputeCapability::new(8, 0), ComputeCapability::new(12, 0)] {
-        let target = CellTarget::cuda_architecture(capability);
-        for (query_heads, kv_heads, head_dim, window) in SHIPPED_DECODER_ATTENTION {
-            let constraints = AttentionConstraints {
-                query_heads,
-                kv_heads,
-                head_dim,
-                window: window.and_then(NonZeroUsize::new),
-            };
-            let group = SelectionGroup::new(CellFamily::ATTENTION, decoder, Some(constraints));
-            catalog.prove(&group, &target)?;
-        }
-        for (family, phases) in [
-            (CellFamily::PROJECTION, decoder),
-            (CellFamily::SPARSE_ATTENTION, decoder),
-            (CellFamily::ENCODER, Phases::of(&[Phase::Encoder])),
-        ] {
-            catalog.prove(&SelectionGroup::new(family, phases, None), &target)?;
-        }
-        for head_dim in [64, 256, 512] {
-            let encoder = SelectionGroup::new(
-                CellFamily::ENCODER_ATTENTION,
-                Phases::of(&[Phase::Encoder]),
-                Some(AttentionConstraints {
-                    query_heads: 3,
-                    kv_heads: 1,
-                    head_dim,
-                    window: NonZeroUsize::new(512),
-                }),
-            );
-            catalog.prove(&encoder, &target)?;
-        }
-    }
-    // Wider than the canonical kernels: refused when compiled, not when first launched.
-    let wide = SelectionGroup::new(
-        CellFamily::ATTENTION,
-        decoder,
-        Some(AttentionConstraints {
-            query_heads: 8,
-            kv_heads: 2,
-            head_dim: CANONICAL_MAX_HEAD_DIM * 2,
-            window: None,
-        }),
-    );
-    let target = CellTarget::cuda_architecture(ComputeCapability::new(12, 0));
-    assert!(catalog.prove(&wide, &target).is_err());
     Ok(())
 }

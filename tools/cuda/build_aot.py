@@ -18,6 +18,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from nvcc_compile import reproducible_source_args
+
 REPO = Path(__file__).resolve().parents[2]
 REGISTRY = Path(__file__).resolve().with_name("kernels.json")
 
@@ -68,6 +70,7 @@ def main():
             f"-arch={arguments.arch}",
             "-O3",
             *registry["flags"],
+            *reproducible_source_args(kernel["name"], source),
             str(source),
             "-o",
             str(cubin),

@@ -1,12 +1,6 @@
 use super::super::registry::*;
-use infer_core::ErrorCode;
 use infer_core::KernelId;
 use infer_core::OpId;
-use infer_ir::ComputeCapability;
-use infer_ir::kernel_catalog::{
-    CellFamily, CellId, CellRequirements, CudaCellRequirements, KernelCatalog, KernelCell,
-    KernelFramework, NumericProfile, Phase, Phases,
-};
 use infer_ir::{
     BackendKind, BackendRequirements, CapabilityRequirements, CudaRequirements, DeviceBackend,
     NvidiaArchitecture, NvidiaCapabilities, Operation, SpeculationCapability,
@@ -97,67 +91,4 @@ fn filters_capability_and_shape() {
             .is_err()
     );
     assert!(registry.register(&Provider).is_err());
-}
-
-static CELL: KernelCell = KernelCell::new(
-    CellId::new("test.projection"),
-    CellFamily::PROJECTION,
-    KernelFramework::Aot,
-    "test projection",
-    CellRequirements::Cuda(CudaCellRequirements::portable(
-        ComputeCapability::new(8, 0),
-        12_000,
-    )),
-)
-.serves(Phases::of(&[Phase::Prefill]), &[NumericProfile::BF16]);
-
-/// The test provider's kernels with a one-cell catalog; `offset` keeps kernel ids distinct.
-struct Cataloged(u64);
-impl KernelProvider for Cataloged {
-    fn kernels(&self) -> Vec<KernelRegistration> {
-        Provider
-            .kernels()
-            .into_iter()
-            .map(|mut kernel| {
-                kernel.id = KernelId::new(kernel.id.get() + self.0).unwrap();
-                kernel
-            })
-            .collect()
-    }
-    fn catalog(&self) -> infer_core::Result<Option<KernelCatalog>> {
-        KernelCatalog::new([&CELL]).map(Some)
-    }
-}
-
-#[test]
-fn a_catalog_registers_once_per_backend_with_its_kernels() {
-    let mut registry = KernelRegistry::default();
-    assert!(registry.catalog(BackendKind::Cuda).is_none());
-    registry.register(&Cataloged(0)).unwrap();
-    let catalog = registry.catalog(BackendKind::Cuda).unwrap();
-    assert!(catalog.has_family(CellFamily::PROJECTION));
-    assert!(registry.catalog(BackendKind::Metal).is_none());
-    // A second catalog for the backend conflicts and installs none of its kernels.
-    let error = registry.register(&Cataloged(10)).unwrap_err();
-    assert_eq!(error.code, ErrorCode::Conflict);
-    assert!(registry.get(KernelId::new(11).unwrap()).is_none());
-}
-
-/// A catalog with no kernels names no backend.
-struct EmptyCataloged;
-impl KernelProvider for EmptyCataloged {
-    fn kernels(&self) -> Vec<KernelRegistration> {
-        Vec::new()
-    }
-    fn catalog(&self) -> infer_core::Result<Option<KernelCatalog>> {
-        KernelCatalog::new([&CELL]).map(Some)
-    }
-}
-
-#[test]
-fn a_catalog_without_kernels_names_no_backend() {
-    let mut registry = KernelRegistry::default();
-    let error = registry.register(&EmptyCataloged).unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidInput);
-    assert!(registry.catalog(BackendKind::Cuda).is_none());
 }

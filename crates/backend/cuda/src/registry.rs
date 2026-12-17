@@ -3,9 +3,7 @@
 //! Each registration names the lowering that decides what records for its operation, so a
 //! registration points at the code that runs. Shapes no cell records are refused when the
 //! model loads (`resident::require_kernel_geometry`), after narrow heads are padded.
-use infer_core::{KernelId, Result};
-use infer_cuda_kernels::contract::catalog::catalog;
-use infer_ir::kernel_catalog::KernelCatalog;
+use infer_core::KernelId;
 use infer_ir::{BackendKind, CapabilityRequirements, DType, Operation, PrecisionPlan};
 use infer_spi::{KernelProvider, KernelRegistration, SourceLocation};
 use std::num::NonZeroU64;
@@ -15,10 +13,6 @@ const KERNEL_ID_BASE: u64 = 3000;
 
 pub struct CudaKernels;
 impl KernelProvider for CudaKernels {
-    fn catalog(&self) -> Result<Option<KernelCatalog>> {
-        catalog().map(Some)
-    }
-
     fn kernels(&self) -> Vec<KernelRegistration> {
         [
             Operation::TokenEmbedding,

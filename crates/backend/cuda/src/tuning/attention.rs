@@ -53,7 +53,7 @@ impl Shape {
             query_heads: self.heads,
             kv_heads: self.kv_heads,
             head_dim: self.dim,
-            lanes: Some(self.lanes),
+            lanes: self.lanes,
             page_tokens: None,
             window: NonZeroUsize::new(self.window),
         }) && i32::try_from(self.window).is_ok()

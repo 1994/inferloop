@@ -1,7 +1,6 @@
 //! A backend's validated set of cells, and the one resolution rule every consumer shares.
-use super::cell::{CellFamily, CellId, KernelCell};
+use super::cell::{CellId, KernelCell};
 use super::evaluate::{CellScenario, CellTarget, Rejection};
-use super::selection::{AttentionConstraints, SelectionGroup};
 use crate::hardware::{KernelCompatibilityEntry, KernelTierStatus};
 use infer_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -152,64 +151,6 @@ impl KernelCatalog {
             )));
         };
         Ok(Resolution { cell, rejected })
-    }
-
-    /// Whether any cell belongs to `family`; an operation of a family the catalog does not
-    /// declare selects outside it.
-    #[must_use]
-    pub fn has_family(&self, family: CellFamily) -> bool {
-        self.cells.iter().any(|cell| cell.family() == family)
-    }
-
-    /// Prove that `group` can run on `target`: every phase it names has a cell of its family
-    /// that accepts its constraints and runs on the target. Numeric contract and launch geometry
-    /// are left to load-time resolution.
-    /// # Errors
-    /// Returns an invalid-input error for a group that names no phase, and an unsupported error
-    /// naming the first phase without a cell and every cell's reasons.
-    pub fn prove(&self, group: &SelectionGroup, target: &CellTarget) -> Result<()> {
-        if group.phases().is_empty() {
-            return Err(Error::invalid(format!(
-                "a {} selection names no phase",
-                group.family().as_str()
-            )));
-        }
-        let geometry = group.attention().map(AttentionConstraints::geometry);
-        for phase in group.phases().iter() {
-            let mut rejected = Vec::new();
-            let mut eligible = false;
-            for cell in self
-                .cells
-                .iter()
-                .filter(|cell| cell.family() == group.family())
-            {
-                let mut reasons = Vec::new();
-                if !cell.phases().contains(phase) {
-                    reasons.push(Rejection::Phase(phase));
-                }
-                if let Some(shape) = &geometry {
-                    cell.geometry().rejections(shape, &mut reasons);
-                }
-                reasons.extend(cell.device_rejections(target));
-                if reasons.is_empty() {
-                    eligible = true;
-                    break;
-                }
-                rejected.push(RejectedCell {
-                    cell: cell.id(),
-                    reasons,
-                });
-            }
-            if !eligible {
-                return Err(Error::unsupported(format!(
-                    "no {} cell for {}: {}",
-                    group.family().as_str(),
-                    phase.label(),
-                    describe(&rejected)
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// The family's cells split into eligible ones and rejected ones, both in declaration order.
