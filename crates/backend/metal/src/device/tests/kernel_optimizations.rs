@@ -6,9 +6,9 @@ use crate::constants::{
 };
 use crate::device::{Bindings, Bound, Dispatch, MetalDevice, Pipeline, RowTables};
 use crate::executor::dispatch_policy::{AttentionRoute, DeltaLaunch, RopeLaunch};
-use crate::kv_element::KvElement;
 use half::f16;
 use infer_core::{Error, Result};
+use infer_executor::KvElement;
 use infer_ir::{TensorOp, ValueHeadOrder};
 use infer_kernel_api::abi::{
     AttentionArgs, DeltaArgs, GatedNormArgs, NormArgs, RopeArgs, RowInfo, RowSpan, RunInfo,

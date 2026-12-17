@@ -10,10 +10,10 @@ use crate::constants::MAX_PREFIX_ENTRIES;
 use crate::constants::MIB;
 use crate::device::pack_affine;
 use crate::device::primitives::MetalBuffer;
-use crate::kv_element::KvElement;
 use crate::shaders::SOURCES;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result, TensorId, enter_step};
+use infer_executor::KvElement;
 use infer_executor::{
     COMPLETION_POOL_SIZE, GREEDY_WORDS, MAX_TICKET_TASKS, OutputPool, ProbeRing, StateArena,
     StateArenaConfig, StepFlight, allocate_kv,

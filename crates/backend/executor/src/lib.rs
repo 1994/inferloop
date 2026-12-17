@@ -2,6 +2,7 @@
 mod arena;
 mod flight;
 mod io;
+mod kv;
 mod probes;
 mod readout;
 mod sequence;
@@ -11,6 +12,7 @@ mod tests;
 pub use arena::{EncodingUndo, KvAllocation, StateArena, StateArenaConfig, allocate_kv};
 pub use flight::{CompletedStep, FlightId, StepCommit, StepFlight, StepPoll, StepTicket};
 pub use io::IdleBufferIo;
+pub use kv::KvElement;
 pub use probes::ProbeRing;
 pub use readout::{
     COMPLETION_POOL_SIZE, GREEDY_WORDS, MAX_TICKET_TASKS, OutputPool, ReadoutTask, greedy_readout,

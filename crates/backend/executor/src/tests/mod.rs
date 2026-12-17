@@ -1,6 +1,6 @@
 use super::*;
 use infer_backend_conformance::host_device::{HostBuffer, HostDevice};
-use infer_core::{Error, OpId, RequestId, Result, StateId, StepId, TensorId};
+use infer_core::{Error, ErrorCode, OpId, RequestId, Result, StateId, StepId, TensorId};
 use infer_gpu_api::{BufferCopy, CopyRun, Device, DeviceBuffer};
 use infer_ir::{
     DType, DataflowGraph, ExecutionTask, LayerProbe, OutputReadout, StateExtent, StateKind,
@@ -51,6 +51,63 @@ impl IdleBufferIo for HostDevice {
             );
         }
         Ok(())
+    }
+
+    fn read_kv_f32_idle(
+        &self,
+        buffer: &HostBuffer,
+        element: KvElement,
+        offset: usize,
+        output: &mut [f32],
+    ) -> Result<()> {
+        let KvElement::F32 = element else {
+            return Err(Error::unsupported("host KV double supports only F32"));
+        };
+        self.read_f32_idle(buffer, offset, output)?;
+        if output.iter().any(|value| !value.is_finite()) {
+            return Err(Error::new(ErrorCode::Backend, "non-finite host KV value"));
+        }
+        Ok(())
+    }
+
+    fn write_kv_f32_idle(
+        &self,
+        buffer: &HostBuffer,
+        element: KvElement,
+        offset: usize,
+        values: &[f32],
+    ) -> Result<()> {
+        let KvElement::F32 = element else {
+            return Err(Error::unsupported("host KV double supports only F32"));
+        };
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(Error::new(ErrorCode::Backend, "non-finite host KV value"));
+        }
+        let offset = offset
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| Error::invalid("host offset overflow"))?;
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        Device::write(self, buffer, offset as u64, &bytes)
+    }
+
+    fn upload_f32(&self, values: &[f32]) -> Result<HostBuffer> {
+        let length = values
+            .len()
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| Error::invalid("host upload overflow"))?;
+        let buffer = Device::allocate(
+            self,
+            u64::try_from(length).map_err(|_| Error::invalid("host upload overflow"))?,
+        )?;
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        Device::write(self, &buffer, 0, &bytes)?;
+        Ok(buffer)
     }
 }
 
@@ -572,7 +629,7 @@ fn probes_keep_fifo_eviction_order_and_hidden_layout() -> Result<()> {
         .capture(&device, StepId::ONE, &task, sequence, 0)
         .err()
         .ok_or_else(|| Error::invalid("non-finite probe expected"))?;
-    assert_eq!(error.code, infer_core::ErrorCode::Backend);
+    assert_eq!(error.code, ErrorCode::Backend);
     Ok(())
 }
 
@@ -749,6 +806,30 @@ fn flight_commits_and_completes_one_ticket_with_cleanup() -> Result<()> {
         )
         .err()
         .ok_or_else(|| Error::invalid("double poll expected to fail"))?;
-    assert_eq!(error.code, infer_core::ErrorCode::Invariant);
+    assert_eq!(error.code, ErrorCode::Invariant);
+    Ok(())
+}
+
+#[test]
+fn kv_idle_io_round_trips_f32_and_upload() -> Result<()> {
+    let device = HostDevice::default();
+    let buffer = device.allocate(16)?;
+    device.write_kv_f32_idle(&buffer, KvElement::F32, 1, &[2.0, 3.0])?;
+    let mut values = [0.0_f32; 2];
+    device.read_kv_f32_idle(&buffer, KvElement::F32, 1, &mut values)?;
+    assert_eq!(values, [2.0, 3.0]);
+    assert!(
+        device
+            .write_kv_f32_idle(&buffer, KvElement::F32, 0, &[f32::NAN])
+            .is_err()
+    );
+    let uploaded = device.upload_f32(&[4.0, 5.0])?;
+    let mut values = [0.0_f32; 2];
+    device.read_f32_idle(&uploaded, 0, &mut values)?;
+    assert_eq!(values, [4.0, 5.0]);
+    assert_eq!(
+        KvElement::try_from(infer_ir::KvCacheEncoding::F32)?,
+        KvElement::F32
+    );
     Ok(())
 }
