@@ -1337,6 +1337,47 @@ __global__ void core_binary(
     out[idx] = (op == 0) ? (a[idx] + b[idx]) : (a[idx] * b[idx]);
 }
 
+__global__ void core_copy_bf16(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    int len) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
+    if (idx < len) {
+        out[idx] = x[idx];
+    }
+}
+
+__global__ void core_scale_bf16(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ scalar,
+    int len) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
+    if (idx < len) {
+        out[idx] = __float2bfloat16(__bfloat162float(x[idx]) * scalar[0]);
+    }
+}
+
+__global__ void core_split_bf16(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    int rows,
+    int stride,
+    int width,
+    int part) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    const int64_t dst_base = static_cast<int64_t>(row) * width;
+    const int64_t src_base = static_cast<int64_t>(row) * stride + static_cast<int64_t>(part) * width;
+    for (int col = static_cast<int>(threadIdx.x); col < width; col += static_cast<int>(blockDim.x)) {
+        out[dst_base + col] = x[src_base + col];
+    }
+}
+
 __global__ void core_copy(float* __restrict__ out, const float* __restrict__ x, int len) {
     const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
         + static_cast<int>(threadIdx.x);

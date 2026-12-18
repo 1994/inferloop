@@ -398,34 +398,13 @@ impl Capture<'_> {
             | TensorOp::MoeCombine { .. } => {
                 self.record_moe(node, output)?;
             }
-            TensorOp::Scale => {
-                self.weights
-                    .kernels
-                    .state
-                    .scale(
-                        self.scope,
-                        buffer(output)?,
-                        self.input_buffer(node.inputs[0])?,
-                        self.input_buffer(node.inputs[1])?,
-                    )
-                    .map_err(error)?;
-            }
+            TensorOp::Scale => self.record_scale(node, output)?,
             TensorOp::Embedding => {
                 self.embedding(node, output)?;
             }
             // Outside a media prompt no lane carries media; the prompt graph records the feature
             // rows itself.
-            TensorOp::MediaFeature { .. } => {
-                self.weights
-                    .kernels
-                    .state
-                    .copy(
-                        self.scope,
-                        buffer(output)?,
-                        self.input_buffer(node.inputs[0])?,
-                    )
-                    .map_err(error)?;
-            }
+            TensorOp::MediaFeature { .. } => self.record_copy(node, output)?,
             TensorOp::Linear => {
                 self.linear(node, output)?;
             }
@@ -442,8 +421,11 @@ impl Capture<'_> {
                 self.norm(node, output, *head_dim, *epsilon, 0.0, true)?;
             }
             TensorOp::Split { widths, .. } => match split_plan(widths, part, output.len()) {
-                Ok(plan) if plan.width >= TILED_SPLIT_WIDTH => {
-                    self.record_split(node, buffer(output)?, &plan)?;
+                Ok(plan)
+                    if output.dtype() == ActivationDtype::Bf16
+                        || plan.width >= TILED_SPLIT_WIDTH =>
+                {
+                    self.record_split(node, output, &plan)?;
                 }
                 // Parts off a power-of-two grid, or too narrow for a tile, copy their columns
                 // directly: a one-column tile per row left interleaved gate/up splits launch-bound.
@@ -543,6 +525,56 @@ impl Capture<'_> {
             .map_err(error)
     }
 
+    fn record_scale(&self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
+        if output.dtype() == ActivationDtype::Bf16 {
+            return self
+                .weights
+                .kernels
+                .state
+                .scale_bf16(
+                    self.scope,
+                    output.buffer_bf16().map_err(error)?,
+                    self.input_buffer_bf16(node.inputs[0])?,
+                    self.input_buffer(node.inputs[1])?,
+                )
+                .map_err(error);
+        }
+        self.weights
+            .kernels
+            .state
+            .scale(
+                self.scope,
+                buffer(output)?,
+                self.input_buffer(node.inputs[0])?,
+                self.input_buffer(node.inputs[1])?,
+            )
+            .map_err(error)
+    }
+
+    fn record_copy(&self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
+        if output.dtype() == ActivationDtype::Bf16 {
+            return self
+                .weights
+                .kernels
+                .state
+                .copy_bf16(
+                    self.scope,
+                    output.buffer_bf16().map_err(error)?,
+                    self.input_buffer_bf16(node.inputs[0])?,
+                )
+                .map_err(error);
+        }
+        self.weights
+            .kernels
+            .state
+            .copy(
+                self.scope,
+                buffer(output)?,
+                self.input_buffer(node.inputs[0])?,
+            )
+            .map_err(error)
+    }
+
     fn record_split_columns(
         &self,
         node: &TensorNode,
@@ -565,16 +597,29 @@ impl Capture<'_> {
             .map_err(error)
     }
 
-    fn record_split(
-        &self,
-        node: &TensorNode,
-        out: Buffer<'_, f32>,
-        plan: &SplitPlan,
-    ) -> Result<()> {
+    fn record_split(&self, node: &TensorNode, output: &SlotMemory, plan: &SplitPlan) -> Result<()> {
+        if output.dtype() == ActivationDtype::Bf16 {
+            return self
+                .weights
+                .kernels
+                .state
+                .split_bf16(
+                    self.scope,
+                    plan,
+                    output.buffer_bf16().map_err(error)?,
+                    self.input_buffer_bf16(node.inputs[0])?,
+                )
+                .map_err(error);
+        }
         self.weights
             .kernels
             .state
-            .split(self.scope, plan, out, self.input_buffer(node.inputs[0])?)
+            .split(
+                self.scope,
+                plan,
+                buffer(output)?,
+                self.input_buffer(node.inputs[0])?,
+            )
             .map_err(error)
     }
 
