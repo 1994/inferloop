@@ -100,15 +100,12 @@ DFLASH2_IMPORTERS = {
 # declared pattern are free), and entries leave as #501 item 1 migrates them.
 FUSION_DISPATCHERS = {
     "resident/capture.rs:record_run": {
-        "record_dense_group",
-        "record_normed_group",
         "record_moe_fused_run",
         "record_flat",
         # Fuses two or more consecutive independent HeadClip or ShortConv nodes into one launch.
         "record_attention_inputs",
     },
     "resident/slot_verify.rs:record_verify_fused_run": {
-        "record_dense_group",
         "record_moe_fused_run",
     },
 }
@@ -124,8 +121,6 @@ FUSION_MATCHER_INPUT = re.compile(
 FUSION_DRIVERS = {"resident/capture.rs:record_program", *FUSION_DISPATCHERS}
 FUSION_MATCHER_FUNCTIONS = {
     "resident/capture_block_residual.rs:record_attention_inputs",
-    "resident/dense_group.rs:record_dense_group",
-    "resident/dense_group.rs:record_normed_group",
     "resident/moe.rs:record_moe_fused_run",
     "resident/moe.rs:try_record_route_swiglu_down",
     "resident/norm_rope.rs:match_graph",

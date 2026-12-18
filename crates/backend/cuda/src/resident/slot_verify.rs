@@ -467,7 +467,7 @@ impl BatchBuilder<'_> {
         if up_gate > 0 {
             return Ok(up_gate);
         }
-        let grouped = capture.record_dense_group(&self.graph.nodes[index..], self.graph.logits)?;
+        let grouped = capture.record_dense_group(self.graph, index)?;
         if grouped > 0 {
             return Ok(grouped);
         }

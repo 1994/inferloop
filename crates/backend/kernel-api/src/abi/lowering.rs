@@ -598,6 +598,16 @@ impl NodeArgs {
                     "expert swiglu has no fused kernel lowering",
                 ));
             }
+            FusedRun::DenseGroup(_) => {
+                return Err(Error::unsupported(
+                    "dense group has no fused kernel lowering",
+                ));
+            }
+            FusedRun::NormGroup(_) => {
+                return Err(Error::unsupported(
+                    "norm group has no fused kernel lowering",
+                ));
+            }
             FusedRun::SigmoidGatedNorm(norm) => Self::GatedNorm(GatedNormArgs {
                 width,
                 head_dim: word(norm.head_dim)?,

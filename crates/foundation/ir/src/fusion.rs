@@ -17,6 +17,8 @@ const GATED_ADD_SCATTER_NODES: usize = 4;
 const STREAM_SCATTER_INPUTS: usize = 3;
 /// Nodes a [`ExpertSwiGLU`] run covers.
 const EXPERT_SWIGLU_NODES: usize = 4;
+/// Maximum consecutive same-input projections in a [`DenseGroup`].
+const MAX_DENSE_GROUP_NODES: usize = 8;
 /// Nodes a [`ScaledSilu`] run covers.
 const SCALED_SILU_NODES: usize = 2;
 /// Nodes a [`ScaleSplitSilu`] or [`ScalePairSilu`] run covers.
@@ -132,6 +134,27 @@ pub struct ExpertSwiGLU {
     pub routed_input: bool,
 }
 
+/// Consecutive linear projections of one input recorded as one dense launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DenseGroup {
+    pub input: TensorId,
+    pub weights: Vec<TensorId>,
+    pub outputs: Vec<TensorId>,
+}
+
+/// `Norm` followed by its consecutive same-input linear projections.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NormGroup {
+    pub input: TensorId,
+    pub norm_weight: TensorId,
+    pub intermediate: TensorId,
+    pub weights: Vec<TensorId>,
+    pub outputs: Vec<TensorId>,
+    pub epsilon: f32,
+    pub offset: f32,
+    pub head_dim: usize,
+}
+
 /// `StreamScatterAdd(residual, Add(moe, Scale(shared, Sigmoid(gate))), inject)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatedAddScatter {
@@ -162,6 +185,8 @@ pub enum FusedRun {
     ScalePairSilu(ScalePairSilu),
     ExpertDownCombine(ExpertDownCombine),
     ExpertSwiGLU(ExpertSwiGLU),
+    DenseGroup(DenseGroup),
+    NormGroup(NormGroup),
 }
 
 impl FusedRun {
@@ -179,6 +204,8 @@ impl FusedRun {
             Self::scaled_silu(graph, index).map(Self::ScaledSilu),
             Self::expert_down_combine(graph, index).map(Self::ExpertDownCombine),
             Self::expert_swiglu(graph, index).map(Self::ExpertSwiGLU),
+            Self::dense_group_at(graph, index).map(Self::DenseGroup),
+            Self::norm_group(graph, index).map(Self::NormGroup),
         ];
         candidates.into_iter().flatten().find(|run| {
             graph
@@ -201,6 +228,8 @@ impl FusedRun {
             Self::ScaleSplitSilu(_) | Self::ScalePairSilu(_) => SCALE_SILU_NODES,
             Self::ExpertDownCombine(_) => 2,
             Self::ExpertSwiGLU(_) => EXPERT_SWIGLU_NODES,
+            Self::DenseGroup(run) => run.outputs.len(),
+            Self::NormGroup(run) => 1 + run.outputs.len(),
         }
     }
 
@@ -237,12 +266,22 @@ impl FusedRun {
                 inputs.extend_from_slice(&run.up_weights);
                 inputs
             }
+            Self::DenseGroup(run) => {
+                let mut inputs = vec![run.input];
+                inputs.extend_from_slice(&run.weights);
+                inputs
+            }
+            Self::NormGroup(run) => {
+                let mut inputs = vec![run.input, run.norm_weight];
+                inputs.extend_from_slice(&run.weights);
+                inputs
+            }
         }
     }
 
     /// The one tensor the run writes.
     #[must_use]
-    pub const fn output(&self) -> TensorId {
+    pub fn output(&self) -> TensorId {
         match self {
             Self::GatedProduct(run) => run.output,
             Self::SigmoidGatedNorm(run) => run.output,
@@ -254,6 +293,8 @@ impl FusedRun {
             Self::ScalePairSilu(run) => run.silu_output,
             Self::ExpertDownCombine(run) => run.output,
             Self::ExpertSwiGLU(run) => run.output,
+            Self::DenseGroup(run) => run.outputs[0],
+            Self::NormGroup(run) => run.outputs[0],
         }
     }
 
@@ -408,6 +449,98 @@ impl FusedRun {
         })
     }
 
+    /// The dense projection group opening at `index`, ignoring higher-level patterns that share
+    /// its leading projection (the hyper-connection up-gate).
+    #[must_use]
+    pub fn dense_group_at(graph: &DataflowGraph, index: usize) -> Option<DenseGroup> {
+        let run = Self::dense_group(graph, index)?;
+        Self::DenseGroup(run.clone())
+            .closed(
+                graph,
+                index,
+                graph.nodes.get(index..index + run.outputs.len())?,
+            )
+            .then_some(run)
+    }
+
+    fn dense_group(graph: &DataflowGraph, index: usize) -> Option<DenseGroup> {
+        let mut input = None;
+        let mut weights = Vec::new();
+        let mut outputs = Vec::new();
+        for node in graph.nodes.get(index..)?.iter().take(MAX_DENSE_GROUP_NODES) {
+            if node.op != TensorOp::Linear
+                || node.inputs.len() != 2
+                || node.outputs.len() != 1
+                || Some(node.outputs[0]) == graph.logits
+            {
+                break;
+            }
+            if let Some(existing) = input {
+                if node.inputs[0] != existing {
+                    break;
+                }
+            } else {
+                input = Some(node.inputs[0]);
+            }
+            weights.push(node.inputs[1]);
+            outputs.push(node.outputs[0]);
+        }
+        let input = input?;
+        (!outputs.is_empty()).then_some(DenseGroup {
+            input,
+            weights,
+            outputs,
+        })
+    }
+
+    fn norm_group(graph: &DataflowGraph, index: usize) -> Option<NormGroup> {
+        let norm = graph.nodes.get(index)?;
+        let TensorOp::Norm {
+            epsilon,
+            offset,
+            head_dim,
+        } = norm.op
+        else {
+            return None;
+        };
+        if norm.inputs.len() != 2 || norm.outputs.len() != 1 || !norm.states.is_empty() {
+            return None;
+        }
+        let intermediate = norm.outputs[0];
+        let mut weights = Vec::new();
+        let mut outputs = Vec::new();
+        for node in graph
+            .nodes
+            .get(index + 1..)?
+            .iter()
+            .take(MAX_DENSE_GROUP_NODES)
+        {
+            if node.op != TensorOp::Linear
+                || node.inputs.len() != 2
+                || node.outputs.len() != 1
+                || node.inputs[0] != intermediate
+                || Some(node.outputs[0]) == graph.logits
+            {
+                break;
+            }
+            weights.push(node.inputs[1]);
+            outputs.push(node.outputs[0]);
+        }
+        if outputs.is_empty() {
+            return None;
+        }
+        Some(NormGroup {
+            input: norm.inputs[0],
+            norm_weight: norm.inputs[1],
+            intermediate,
+            weights,
+            outputs,
+            epsilon,
+            offset,
+            head_dim,
+        })
+    }
+
     fn gated_add_scatter(graph: &DataflowGraph, index: usize) -> Option<GatedAddScatter> {
         let [sig, scale, add, scatter] = graph.nodes.get(index..index + GATED_ADD_SCATTER_NODES)?
         else {
@@ -530,6 +663,8 @@ impl FusedRun {
             Self::ScalePairSilu(run) => vec![run.silu_output, run.pair_output],
             Self::ExpertDownCombine(run) => vec![run.output],
             Self::ExpertSwiGLU(run) => vec![run.output],
+            Self::DenseGroup(run) => run.outputs.clone(),
+            Self::NormGroup(run) => run.outputs.clone(),
         }
     }
 

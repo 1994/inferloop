@@ -9,8 +9,6 @@ use infer_ir::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-/// Maximum number of same-input linear projections bundled in one sibling group.
-const MAX_SIBLING_PROJECTIONS: usize = 8;
 /// Minimum projections required for a standalone sibling projection group.
 const MIN_SIBLING_PROJECTIONS: usize = 2;
 /// Minimum elementwise operators combined into a fused elementwise chain.
@@ -520,24 +518,13 @@ impl FusionRule for NormProjectionRule {
         index: usize,
         claimed: &[bool],
     ) -> Option<FusedRegion> {
-        let norm = graph.nodes.get(index)?;
-        let TensorOp::Norm {
-            epsilon,
-            offset,
-            head_dim,
-        } = norm.op
-        else {
+        let run = FusedRun::at(graph, index)?;
+        let FusedRun::NormGroup(group) = run else {
             return None;
         };
-        if claimed[index]
-            || !norm.states.is_empty()
-            || norm.inputs.len() != 2
-            || norm.outputs.len() != 1
-        {
-            return None;
-        }
-        let intermediate = norm.outputs[0];
-        if is_graph_result(graph, intermediate) {
+        let norm = graph.nodes.get(index)?;
+        let intermediate = group.intermediate;
+        if claimed[index] || is_graph_result(graph, intermediate) {
             return None;
         }
         let specs: BTreeMap<TensorId, &TensorSpec> =
@@ -546,17 +533,15 @@ impl FusionRule for NormProjectionRule {
         let mut outputs = Vec::new();
         let mut weights = Vec::new();
         let mut shapes = Vec::new();
-
-        for offset_idx in 1..=MAX_SIBLING_PROJECTIONS {
-            let member = index + offset_idx;
+        for (offset_idx, (output, weight)) in group.outputs.iter().zip(&group.weights).enumerate() {
+            let member = index + 1 + offset_idx;
             let Some(node) = graph.nodes.get(member) else {
                 break;
             };
             if claimed[member]
                 || node.layer != norm.layer
-                || node.op != TensorOp::Linear
-                || node.inputs.first().copied() != Some(intermediate)
-                || is_graph_result(graph, *node.outputs.first()?)
+                || is_graph_result(graph, *output)
+                || outputs.contains(output)
             {
                 break;
             }
@@ -564,11 +549,10 @@ impl FusionRule for NormProjectionRule {
                 break;
             };
             members.push(member);
-            outputs.push(node.outputs[0]);
-            weights.push(node.inputs[1]);
+            outputs.push(*output);
+            weights.push(*weight);
             shapes.push(shape);
         }
-
         if members.is_empty() {
             return None;
         }
@@ -584,9 +568,8 @@ impl FusionRule for NormProjectionRule {
         let mut nodes = Vec::with_capacity(1 + members.len());
         nodes.push(index);
         nodes.extend_from_slice(&members);
-        let mut inputs = vec![norm.inputs[0], norm.inputs[1]];
+        let mut inputs = vec![group.input, group.norm_weight];
         inputs.extend_from_slice(&weights);
-
         Some(FusedRegion {
             anchor: index,
             nodes,
@@ -594,12 +577,12 @@ impl FusionRule for NormProjectionRule {
             outputs: outputs.clone(),
             kind: FusedRegionKind::NormProjection(NormProjectionRun {
                 norm_node: index,
-                input: norm.inputs[0],
-                norm_weight: norm.inputs[1],
+                input: group.input,
+                norm_weight: group.norm_weight,
                 intermediate,
-                epsilon,
-                offset,
-                head_dim,
+                epsilon: group.epsilon,
+                offset: group.offset,
+                head_dim: group.head_dim,
                 projections: members,
                 outputs,
                 projection_weights: weights,
@@ -622,11 +605,15 @@ impl FusionRule for SiblingProjectionRule {
         index: usize,
         claimed: &[bool],
     ) -> Option<FusedRegion> {
+        let run = FusedRun::at(graph, index)?;
+        let FusedRun::DenseGroup(group) = run else {
+            return None;
+        };
         let first = graph.nodes.get(index)?;
         let specs: BTreeMap<TensorId, &TensorSpec> =
             graph.tensors.iter().map(|spec| (spec.id, spec)).collect();
         let first_shape = linear_geometry(first, &specs)?;
-        let input = first.inputs[0];
+        let input = group.input;
         if claimed[index] || is_graph_result(graph, first.outputs[0]) {
             return None;
         }
@@ -635,27 +622,24 @@ impl FusionRule for SiblingProjectionRule {
         let mut outputs = Vec::new();
         let mut weights = Vec::new();
         let mut shapes = Vec::new();
-        for offset_idx in 0..MAX_SIBLING_PROJECTIONS {
+        for (offset_idx, (output, weight)) in group.outputs.iter().zip(&group.weights).enumerate() {
             let member = index + offset_idx;
             let Some(node) = graph.nodes.get(member) else {
                 break;
             };
             if claimed[member]
                 || node.layer != first.layer
-                || node.inputs.first().copied() != Some(input)
-                || is_graph_result(graph, *node.outputs.first()?)
+                || is_graph_result(graph, *output)
+                || outputs.contains(output)
             {
                 break;
             }
             let Some(shape) = linear_geometry(node, &specs) else {
                 break;
             };
-            if outputs.contains(&node.outputs[0]) {
-                break;
-            }
             members.push(member);
-            outputs.push(node.outputs[0]);
-            weights.push(node.inputs[1]);
+            outputs.push(*output);
+            weights.push(*weight);
             shapes.push(shape);
         }
 

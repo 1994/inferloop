@@ -15,7 +15,7 @@ use infer_cuda_kernels::contract::{
     DenseSegment, GroupedIntWeight, InputNorm, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS,
     SegmentInput, SegmentWeight,
 };
-use infer_ir::{DataflowGraph, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, FusedRun};
 use std::collections::BTreeSet;
 
 /// Rows from which a lone BF16 projection takes the shared-input kernel rather than the tile GEMV:
@@ -45,63 +45,58 @@ impl Capture<'_> {
         ) && (2..=MAX_DENSE_SEGMENT_ROWS).contains(&self.arena.lanes())
     }
 
-    /// The projections of `input` that open `nodes`: each output and its weight, stopping at the
-    /// first node that is not such a projection, at `logits`, and after [`MAX_DENSE_SEGMENTS`].
-    fn run_members(
+    /// Filter the declared dense-group members by their weights and output geometry, stopping
+    /// at the first unsupported projection.
+    fn segment_members(
         &self,
-        nodes: &[TensorNode],
-        input: TensorId,
+        outputs: &[TensorId],
+        weights: &[TensorId],
         rows: usize,
         columns: usize,
-        logits: Option<TensorId>,
     ) -> Vec<(TensorId, SegmentWeight<'_>)> {
-        let segment = |node: &TensorNode| -> Option<(TensorId, SegmentWeight<'_>)> {
-            let projection = node.op == TensorOp::Linear
-                && node.inputs[0] == input
-                && Some(node.outputs[0]) != logits;
-            if !projection {
-                return None;
-            }
-            let total_outputs = self.arena.activation(node.outputs[0]).ok()?.len();
-            if !total_outputs.is_multiple_of(rows) {
-                return None;
-            }
-            let outputs = total_outputs / rows;
-            let proj_weight = self.weights.projections.get(&node.inputs[1])?;
-            let weight = match proj_weight {
-                ProjectionWeight::Dense(weight) => SegmentWeight::Bf16(buffer(weight).ok()?),
-                ProjectionWeight::GroupedInt {
-                    codes,
-                    factors,
-                    biases: None,
-                    format,
-                } if rows == 1 && SegmentWeight::takes(*format, outputs, columns) => {
-                    SegmentWeight::Coded(GroupedIntWeight {
-                        format: *format,
-                        codes: buffer(codes).ok()?,
-                        factors: buffer(factors).ok()?,
-                        biases: None,
-                    })
-                }
-                ProjectionWeight::Fp8Block(weight, scales, _) if rows == 1 => {
-                    SegmentWeight::Fp8Block {
-                        weight: buffer(weight).ok()?,
-                        scales: buffer(scales).ok()?,
-                        block: FP8_BLOCK_COLUMNS,
-                    }
-                }
-                ProjectionWeight::Fp8(weight, scales) if rows == 1 => SegmentWeight::Fp8Channel {
-                    weight: buffer(weight).ok()?,
-                    scales: buffer(scales).ok()?,
-                },
-                _ => return None,
-            };
-            Some((node.outputs[0], weight))
-        };
-        nodes
+        outputs
             .iter()
+            .zip(weights)
             .take(MAX_DENSE_SEGMENTS)
-            .map_while(segment)
+            .map_while(|(output, weight_id)| {
+                let total_outputs = self.arena.activation(*output).ok()?.len();
+                if !total_outputs.is_multiple_of(rows) {
+                    return None;
+                }
+                let outputs = total_outputs / rows;
+                let proj_weight = self.weights.projections.get(weight_id)?;
+                let weight = match proj_weight {
+                    ProjectionWeight::Dense(weight) => SegmentWeight::Bf16(buffer(weight).ok()?),
+                    ProjectionWeight::GroupedInt {
+                        codes,
+                        factors,
+                        biases: None,
+                        format,
+                    } if rows == 1 && SegmentWeight::takes(*format, outputs, columns) => {
+                        SegmentWeight::Coded(GroupedIntWeight {
+                            format: *format,
+                            codes: buffer(codes).ok()?,
+                            factors: buffer(factors).ok()?,
+                            biases: None,
+                        })
+                    }
+                    ProjectionWeight::Fp8Block(weight, scales, _) if rows == 1 => {
+                        SegmentWeight::Fp8Block {
+                            weight: buffer(weight).ok()?,
+                            scales: buffer(scales).ok()?,
+                            block: FP8_BLOCK_COLUMNS,
+                        }
+                    }
+                    ProjectionWeight::Fp8(weight, scales) if rows == 1 => {
+                        SegmentWeight::Fp8Channel {
+                            weight: buffer(weight).ok()?,
+                            scales: buffer(scales).ok()?,
+                        }
+                    }
+                    _ => return None,
+                };
+                Some((*output, weight))
+            })
             .collect()
     }
 
@@ -157,30 +152,29 @@ impl Capture<'_> {
     /// keeping exact per-row F32 arithmetic and split-K saturation across small-`N` shapes.
     /// # Errors
     /// Returns a missing activation slot or a rejected launch.
-    pub(super) fn record_dense_group(
-        &self,
-        nodes: &[TensorNode],
-        logits: Option<TensorId>,
-    ) -> Result<usize> {
-        let Some(first) = nodes.first() else {
-            return Ok(0);
+    pub(super) fn record_dense_group(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+        let run = match FusedRun::at(graph, index) {
+            Some(FusedRun::DenseGroup(run)) => run,
+            Some(FusedRun::StreamGateProjection(_)) => {
+                let Some(run) = FusedRun::dense_group_at(graph, index) else {
+                    return Ok(0);
+                };
+                run
+            }
+            _ => return Ok(0),
         };
         let single = self.single_row_runs_enabled();
         let multi = self.multi_row_runs_enabled();
-        if (!single && !multi)
-            || first.op != TensorOp::Linear
-            || self.weights.constants.contains_key(&first.inputs[0])
-        {
+        if (!single && !multi) || self.weights.constants.contains_key(&run.input) {
             return Ok(0);
         }
         let rows = self.arena.lanes();
-        let input = first.inputs[0];
-        let x = self.arena.activation(input).map_err(error)?;
+        let x = self.arena.activation(run.input).map_err(error)?;
         if !x.len().is_multiple_of(rows) {
             return Ok(0);
         }
         let columns = x.len() / rows;
-        let members = self.run_members(nodes, input, rows, columns, logits);
+        let members = self.segment_members(&run.outputs, &run.weights, rows, columns);
         if members.is_empty() {
             return Ok(0);
         }
@@ -203,7 +197,7 @@ impl Capture<'_> {
                 return Ok(0);
             }
         }
-        let recorded = self.record_members(SegmentInput::raw(x), rows, &[input], &members)?;
+        let recorded = self.record_members(SegmentInput::raw(x), rows, &[run.input], &members)?;
         Ok(if recorded { members.len() } else { 0 })
     }
 
@@ -215,39 +209,32 @@ impl Capture<'_> {
     /// # Errors
     /// Returns a missing activation slot or a rejected launch.
     pub(super) fn record_normed_group(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
-        let Some(norm) = graph.nodes.get(index) else {
+        let Some(fused) = FusedRun::at(graph, index) else {
             return Ok(0);
         };
-        let &[normed] = norm.outputs.as_slice() else {
+        let FusedRun::NormGroup(run) = &fused else {
             return Ok(0);
         };
-        let TensorOp::Norm {
-            epsilon,
-            offset,
-            head_dim,
-        } = norm.op
-        else {
-            return Ok(0);
-        };
-        if !self.single_row_runs_enabled()
-            || norm.inputs.len() != 2
-            || self.weights.constants.contains_key(&norm.inputs[0])
-        {
+        if !self.single_row_runs_enabled() || self.weights.constants.contains_key(&run.input) {
             return Ok(0);
         }
-        let first = self.arena.activation(norm.inputs[0]).map_err(error)?;
-        if head_dim != first.len() {
+        let first = self.arena.activation(run.input).map_err(error)?;
+        if run.head_dim != first.len() {
             return Ok(0);
         }
         let input_norm = InputNorm {
-            epsilon,
-            scale: (self.input_buffer(norm.inputs[1])?, offset),
+            epsilon: run.epsilon,
+            scale: (self.input_buffer(run.norm_weight)?, run.offset),
         };
-        let columns = self.arena.activation(normed).map_err(error)?.len();
-        let members = self.run_members(&graph.nodes[index + 1..], normed, 1, columns, graph.logits);
+        let columns = self
+            .arena
+            .activation(run.intermediate)
+            .map_err(error)?
+            .len();
+        let members = self.segment_members(&run.outputs, &run.weights, 1, columns);
         // The normalized row is never stored, so nothing past the run may read it.
         let only_readers = graph.lifetimes.iter().any(|lifetime| {
-            lifetime.tensor == normed && lifetime.last_node <= index + members.len()
+            lifetime.tensor == run.intermediate && lifetime.last_node <= index + members.len()
         });
         if members.is_empty() || !only_readers {
             return Ok(0);
@@ -256,7 +243,7 @@ impl Capture<'_> {
             first,
             norm: Some(input_norm),
         };
-        let recorded = self.record_members(x, 1, &norm.inputs[..1], &members)?;
+        let recorded = self.record_members(x, 1, &[run.input], &members)?;
         Ok(if recorded { 1 + members.len() } else { 0 })
     }
 }
