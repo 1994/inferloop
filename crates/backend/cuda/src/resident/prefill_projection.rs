@@ -693,6 +693,10 @@ fn record_swiglu(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Prompt BF16 projection forwards arena, workspaces and quantized partials"
+)]
 fn record_prompt_dense_bf16(
     scope: &Recording<'_>,
     node: &TensorNode,
@@ -701,6 +705,9 @@ fn record_prompt_dense_bf16(
     input: Buffer<'_, Bf16>,
     delegated: Option<&mut Support>,
     nvfp4: &mut nvfp4_gemm::Workspace,
+    device: &CudaDevice,
+    partials: &Partials,
+    active_rows: Option<Buffer<'_, i32>>,
 ) -> Result<()> {
     let width = arena.lanes();
     let output_slot = arena.slot(node.outputs[0]).map_err(error)?;
@@ -716,42 +723,91 @@ fn record_prompt_dense_bf16(
     let weight = weights
         .projections
         .get(&node.inputs[1])
-        .and_then(ProjectionWeight::dense)
-        .ok_or_else(|| error("BF16 prompt projection requires dense weights"))?;
+        .ok_or_else(|| error("BF16 prompt projection weight"))?;
     if let Some(support) = delegated {
         support.clear_narrow_cache();
     }
     nvfp4.clear_quant_reuse();
-    let plan = DenseRowsPlan {
-        kernel: DenseKernel::Native,
-        rows: width,
-        outputs,
-        columns,
-    };
-    if output_memory.dtype() == ActivationDtype::Bf16 {
+    if let Some(dense) = weight.dense() {
+        let plan = DenseRowsPlan {
+            kernel: DenseKernel::Native,
+            rows: width,
+            outputs,
+            columns,
+        };
+        if output_memory.dtype() == ActivationDtype::Bf16 {
+            return weights
+                .kernels
+                .projection
+                .dense_bf16(
+                    scope,
+                    &plan,
+                    output_memory.buffer_bf16().map_err(error)?,
+                    input,
+                    buffer(dense)?,
+                )
+                .map_err(error);
+        }
         return weights
             .kernels
             .projection
-            .dense_bf16(
-                scope,
-                &plan,
-                output_memory.buffer_bf16().map_err(error)?,
-                input,
-                buffer(weight)?,
-            )
+            .dense_bf16_f32(scope, &plan, buffer(&output_memory)?, input, buffer(dense)?)
             .map_err(error);
     }
+    let f32_output = (output_memory.dtype() == ActivationDtype::Bf16)
+        .then(|| device.runtime().zeros::<f32>(output_memory.len()))
+        .transpose()?;
+    let flat = match &f32_output {
+        Some(out) => out.operand(),
+        None => buffer(&output_memory)?,
+    };
+    let output = RowMajor::new(flat, width, outputs)?;
+    let widened = device.runtime().zeros::<f32>(input.len())?;
     weights
         .kernels
-        .projection
-        .dense_bf16_f32(
+        .state
+        .widen_bf16(scope, widened.operand(), input)
+        .map_err(error)?;
+    let activation = weights.activation_quantization(node.inputs[1]);
+    let shape = [width, outputs, columns];
+    let lowering = lower(Format::of(weight), activation, Mode::Prompt, shape)?;
+    match lowering {
+        Lowering::Quantized(quantized) => {
+            nvfp4_gemm::record_certified_active(
+                (&weights.kernels, scope),
+                nvfp4,
+                weight,
+                quantized,
+                (widened.operand(), output, columns),
+                active_rows,
+            )?;
+        }
+        Lowering::PromptDense => {
+            return Err(error("prompt quantized lowering resolved to dense"));
+        }
+        other => record_non_dense_prompt(
             scope,
-            &plan,
-            buffer(&output_memory)?,
-            input,
-            buffer(weight)?,
-        )
-        .map_err(error)
+            weights,
+            partials,
+            other,
+            weight,
+            output,
+            widened.operand(),
+            (width, outputs, columns),
+        )?,
+    }
+    if let Some(out) = f32_output {
+        weights
+            .kernels
+            .projection
+            .narrow_bf16(
+                scope,
+                output_memory.buffer_bf16().map_err(error)?,
+                out.operand(),
+            )
+            .map_err(error)?;
+    }
+    Ok(())
 }
 
 #[expect(
@@ -767,12 +823,24 @@ pub(super) fn record_active(
     nvfp4: &mut nvfp4_gemm::Workspace,
     mut delegated: Option<&mut Support>,
     active_rows: Option<Buffer<'_, i32>>,
+    device: &CudaDevice,
 ) -> Result<()> {
     if weights.constants.contains_key(&node.inputs[0]) {
         return Err(error("prefill32 constant linear input"));
     }
     if let Ok(input) = arena.activation_bf16(node.inputs[0]) {
-        return record_prompt_dense_bf16(scope, node, arena, weights, input, delegated, nvfp4);
+        return record_prompt_dense_bf16(
+            scope,
+            node,
+            arena,
+            weights,
+            input,
+            delegated,
+            nvfp4,
+            device,
+            partials,
+            active_rows,
+        );
     }
     let width = arena.lanes();
     let output = arena.activation(node.outputs[0]).map_err(error)?;
