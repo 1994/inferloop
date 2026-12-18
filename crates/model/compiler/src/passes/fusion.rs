@@ -123,6 +123,7 @@ pub fn default_rules() -> Vec<Box<dyn FusionRule>> {
         Box::new(StreamGateProjectionRule),
         Box::new(DepthMixNormRule),
         Box::new(GatedAddScatterRule),
+        Box::new(ScaleSiluRule),
         Box::new(NormProjectionRule),
         Box::new(SiblingProjectionRule),
         Box::new(ElementwiseChainRule),
@@ -392,6 +393,48 @@ impl FusionRule for GatedAddScatterRule {
             inputs,
             outputs: vec![output],
             kind: FusedRegionKind::GatedAddScatter(scatter),
+        })
+    }
+}
+
+struct ScaleSiluRule;
+
+impl FusionRule for ScaleSiluRule {
+    fn name(&self) -> &'static str {
+        "scale_silu"
+    }
+
+    fn try_match(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+        claimed: &[bool],
+    ) -> Option<FusedRegion> {
+        let run = FusedRun::at(graph, index)?;
+        if !matches!(
+            &run,
+            FusedRun::ScaledSilu(_) | FusedRun::ScaleSplitSilu(_) | FusedRun::ScalePairSilu(_)
+        ) {
+            return None;
+        }
+        let end = index + run.nodes();
+        if !all_unclaimed(claimed, index..end) {
+            return None;
+        }
+        let inputs = run.inputs();
+        let outputs = run.outputs();
+        let kind = match run {
+            FusedRun::ScaledSilu(run) => FusedRegionKind::ScaledSilu(run),
+            FusedRun::ScaleSplitSilu(run) => FusedRegionKind::ScaleSplitSilu(run),
+            FusedRun::ScalePairSilu(run) => FusedRegionKind::ScalePairSilu(run),
+            _ => return None,
+        };
+        Some(FusedRegion {
+            anchor: index,
+            nodes: (index..end).collect(),
+            inputs,
+            outputs,
+            kind,
         })
     }
 }

@@ -15,6 +15,10 @@ const SIGMOID_GATED_NORM_NODES: usize = 3;
 const GATED_ADD_SCATTER_NODES: usize = 4;
 /// Inputs of the closing `StreamScatterAdd` node.
 const STREAM_SCATTER_INPUTS: usize = 3;
+/// Nodes a [`ScaledSilu`] run covers.
+const SCALED_SILU_NODES: usize = 2;
+/// Nodes a [`ScaleSplitSilu`] or [`ScalePairSilu`] run covers.
+const SCALE_SILU_NODES: usize = 3;
 
 /// The activation a gate applies before it scales its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +74,34 @@ pub struct DepthMixNorm {
     pub head_dim: usize,
 }
 
+/// `ScaleConst(input)` followed by `Silu` for the hyper-connection output gate.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScaledSilu {
+    pub input: TensorId,
+    pub output: TensorId,
+    pub scale: f32,
+}
+
+/// `ScaleConst(input) -> Split(2) -> [Silu(part 0), part 1]` output gate.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScaleSplitSilu {
+    pub input: TensorId,
+    pub silu_output: TensorId,
+    pub split_output: TensorId,
+    pub scale: f32,
+    pub split_width: usize,
+}
+
+/// Two `ScaleConst` + `Silu` branches fused as one output gate.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScalePairSilu {
+    pub input: TensorId,
+    pub second_input: TensorId,
+    pub silu_output: TensorId,
+    pub pair_output: TensorId,
+    pub scale: f32,
+}
+
 /// `StreamScatterAdd(residual, Add(moe, Scale(shared, Sigmoid(gate))), inject)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatedAddScatter {
@@ -95,20 +127,31 @@ pub enum FusedRun {
     StreamGateProjection(StreamGateProjection),
     DepthMixNorm(DepthMixNorm),
     GatedAddScatter(GatedAddScatter),
+    ScaledSilu(ScaledSilu),
+    ScaleSplitSilu(ScaleSplitSilu),
+    ScalePairSilu(ScalePairSilu),
 }
 
 impl FusedRun {
     /// The fused run that opens at node `index` of `graph`, if one does.
     #[must_use]
     pub fn at(graph: &DataflowGraph, index: usize) -> Option<Self> {
-        let run = Self::sigmoid_gated_norm(graph, index)
-            .map(Self::SigmoidGatedNorm)
-            .or_else(|| Self::gated_product(graph, index).map(Self::GatedProduct))
-            .or_else(|| Self::stream_gate_projection(graph, index).map(Self::StreamGateProjection))
-            .or_else(|| Self::depth_mix_norm(graph, index).map(Self::DepthMixNorm))
-            .or_else(|| Self::gated_add_scatter(graph, index).map(Self::GatedAddScatter))?;
-        let members = graph.nodes.get(index..index + run.nodes())?;
-        run.closed(graph, index, members).then_some(run)
+        let candidates = [
+            Self::sigmoid_gated_norm(graph, index).map(Self::SigmoidGatedNorm),
+            Self::gated_product(graph, index).map(Self::GatedProduct),
+            Self::stream_gate_projection(graph, index).map(Self::StreamGateProjection),
+            Self::depth_mix_norm(graph, index).map(Self::DepthMixNorm),
+            Self::gated_add_scatter(graph, index).map(Self::GatedAddScatter),
+            Self::scale_split_silu(graph, index).map(Self::ScaleSplitSilu),
+            Self::scale_pair_silu(graph, index).map(Self::ScalePairSilu),
+            Self::scaled_silu(graph, index).map(Self::ScaledSilu),
+        ];
+        candidates.into_iter().flatten().find(|run| {
+            graph
+                .nodes
+                .get(index..index + run.nodes())
+                .is_some_and(|members| run.closed(graph, index, members))
+        })
     }
 
     /// How many consecutive nodes the run covers.
@@ -117,8 +160,11 @@ impl FusedRun {
         match self {
             Self::GatedProduct(_) => GATED_PRODUCT_NODES,
             Self::SigmoidGatedNorm(_) => SIGMOID_GATED_NORM_NODES,
-            Self::StreamGateProjection(_) | Self::DepthMixNorm(_) => 2,
+            Self::StreamGateProjection(_) | Self::DepthMixNorm(_) | Self::ScaledSilu(_) => {
+                SCALED_SILU_NODES
+            }
             Self::GatedAddScatter(_) => GATED_ADD_SCATTER_NODES,
+            Self::ScaleSplitSilu(_) | Self::ScalePairSilu(_) => SCALE_SILU_NODES,
         }
     }
 
@@ -141,6 +187,9 @@ impl FusedRun {
             Self::GatedAddScatter(run) => {
                 vec![run.gate, run.shared, run.moe, run.residual, run.inject]
             }
+            Self::ScaledSilu(run) => vec![run.input],
+            Self::ScaleSplitSilu(run) => vec![run.input],
+            Self::ScalePairSilu(run) => vec![run.input, run.second_input],
         }
     }
 
@@ -153,6 +202,9 @@ impl FusedRun {
             Self::StreamGateProjection(run) => run.output,
             Self::DepthMixNorm(run) => run.output,
             Self::GatedAddScatter(run) => run.output,
+            Self::ScaledSilu(run) => run.output,
+            Self::ScaleSplitSilu(run) => run.silu_output,
+            Self::ScalePairSilu(run) => run.silu_output,
         }
     }
 
@@ -321,18 +373,122 @@ impl FusedRun {
         Some(run)
     }
 
+    /// The tensors the run writes, in final-output order.
+    #[must_use]
+    pub fn outputs(&self) -> Vec<TensorId> {
+        match self {
+            Self::GatedProduct(run) => vec![run.output],
+            Self::SigmoidGatedNorm(run) => vec![run.output],
+            Self::StreamGateProjection(run) => vec![run.output],
+            Self::DepthMixNorm(run) => vec![run.output],
+            Self::GatedAddScatter(run) => vec![run.output],
+            Self::ScaledSilu(run) => vec![run.output],
+            Self::ScaleSplitSilu(run) => vec![run.silu_output, run.split_output],
+            Self::ScalePairSilu(run) => vec![run.silu_output, run.pair_output],
+        }
+    }
+
+    fn scaled_silu(graph: &DataflowGraph, index: usize) -> Option<ScaledSilu> {
+        let [scale_n, silu_n] = graph.nodes.get(index..index + SCALED_SILU_NODES)? else {
+            return None;
+        };
+        let TensorOp::ScaleConst { scale } = scale_n.op else {
+            return None;
+        };
+        if silu_n.op != TensorOp::Silu
+            || scale_n.inputs.len() != 1
+            || scale_n.outputs.len() != 1
+            || silu_n.inputs.len() != 1
+            || silu_n.outputs.len() != 1
+            || silu_n.inputs[0] != scale_n.outputs[0]
+        {
+            return None;
+        }
+        Some(ScaledSilu {
+            input: scale_n.inputs[0],
+            output: silu_n.outputs[0],
+            scale,
+        })
+    }
+
+    fn scale_split_silu(graph: &DataflowGraph, index: usize) -> Option<ScaleSplitSilu> {
+        let [scale_n, split_n, silu_n] = graph.nodes.get(index..index + SCALE_SILU_NODES)? else {
+            return None;
+        };
+        let TensorOp::ScaleConst { scale } = scale_n.op else {
+            return None;
+        };
+        let TensorOp::Split { widths, heads: 1 } = &split_n.op else {
+            return None;
+        };
+        if widths.len() != 2
+            || scale_n.inputs.len() != 1
+            || scale_n.outputs.len() != 1
+            || split_n.inputs.len() != 1
+            || split_n.outputs.len() != 2
+            || split_n.inputs[0] != scale_n.outputs[0]
+            || silu_n.op != TensorOp::Silu
+            || silu_n.inputs.len() != 1
+            || silu_n.outputs.len() != 1
+            || silu_n.inputs[0] != split_n.outputs[0]
+        {
+            return None;
+        }
+        Some(ScaleSplitSilu {
+            input: scale_n.inputs[0],
+            silu_output: silu_n.outputs[0],
+            split_output: split_n.outputs[1],
+            scale,
+            split_width: widths[0],
+        })
+    }
+
+    fn scale_pair_silu(graph: &DataflowGraph, index: usize) -> Option<ScalePairSilu> {
+        let [scale_n, silu_n, scale_b_n] = graph.nodes.get(index..index + SCALE_SILU_NODES)? else {
+            return None;
+        };
+        let TensorOp::ScaleConst { scale } = scale_n.op else {
+            return None;
+        };
+        let TensorOp::ScaleConst { scale: scale_b } = scale_b_n.op else {
+            return None;
+        };
+        if scale_b.to_bits() != scale.to_bits()
+            || scale_n.inputs.len() != 1
+            || scale_n.outputs.len() != 1
+            || silu_n.op != TensorOp::Silu
+            || silu_n.inputs.len() != 1
+            || silu_n.outputs.len() != 1
+            || silu_n.inputs[0] != scale_n.outputs[0]
+            || scale_b_n.inputs.len() != 1
+            || scale_b_n.outputs.len() != 1
+        {
+            return None;
+        }
+        Some(ScalePairSilu {
+            input: scale_n.inputs[0],
+            second_input: scale_b_n.inputs[0],
+            silu_output: silu_n.outputs[0],
+            pair_output: scale_b_n.outputs[0],
+            scale,
+        })
+    }
+
     /// Every member is a stateless single-output node, every input comes from before the run,
     /// and nothing after the run reads an intermediate.
     fn closed(&self, graph: &DataflowGraph, index: usize, members: &[TensorNode]) -> bool {
         let last = index + members.len() - 1;
         let produced = |id: TensorId| members.iter().any(|node| node.outputs.contains(&id));
+        let outputs = self.outputs();
         members
             .iter()
-            .all(|node| node.states.is_empty() && node.outputs.len() == 1)
+            .all(|node| node.states.is_empty() && !node.outputs.is_empty())
             && !self.inputs().into_iter().any(produced)
-            && members[..members.len() - 1]
+            && members
                 .iter()
-                .all(|node| dead_by(graph, node.outputs[0], last))
+                .flat_map(|node| node.outputs.iter())
+                .filter(|id| !outputs.contains(id))
+                .all(|id| dead_by(graph, *id, last))
     }
 }
 

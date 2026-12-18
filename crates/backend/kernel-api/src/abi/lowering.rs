@@ -583,6 +583,11 @@ impl NodeArgs {
                     "gated add scatter has no fused kernel lowering",
                 ));
             }
+            FusedRun::ScaledSilu(_) | FusedRun::ScaleSplitSilu(_) | FusedRun::ScalePairSilu(_) => {
+                return Err(Error::unsupported(
+                    "scaled silu has no fused kernel lowering",
+                ));
+            }
             FusedRun::SigmoidGatedNorm(norm) => Self::GatedNorm(GatedNormArgs {
                 width,
                 head_dim: word(norm.head_dim)?,

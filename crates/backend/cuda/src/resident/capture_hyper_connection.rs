@@ -6,12 +6,12 @@ use super::{
     buffers::buffer,
     capture::{Capture, CaptureMode, error},
 };
-use infer_core::{Result, TensorId};
-use infer_cuda_kernels::contract::{MAX_DENSE_SEGMENT_ROWS, StreamShape};
+use infer_core::Result;
+use infer_cuda_kernels::contract::{Buffer, MAX_DENSE_SEGMENT_ROWS, StreamShape};
 use infer_ir::{DataflowGraph, FusedRun, GateActivation, GatedProduct, TensorNode, TensorOp};
 
-/// Nodes covered by the fused `[ScaleConst, Split, Silu]` or `[ScaleConst, Silu, ScaleConst]` run.
-const SCALE_SPLIT_SILU_NODES: usize = 3;
+/// Nodes covered by the 2-node `[ScaleConst, Silu]` output gate.
+const SCALED_SILU_NODES: usize = 2;
 
 impl Capture<'_> {
     /// Rows one launch addresses: a per-lane capture one, every other mode all of the slot's.
@@ -107,100 +107,108 @@ impl Capture<'_> {
         self.try_record_sigmoid_mul(graph, index)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The scale/silu gate kernel binds its two outputs, input and three shape values"
+    )]
+    fn scale_split_silu(
+        &self,
+        out_a: Buffer<'_, f32>,
+        out_b: Option<Buffer<'_, f32>>,
+        x: Buffer<'_, f32>,
+        scale: f32,
+        rows: usize,
+        total_width: usize,
+        split_width: usize,
+    ) -> Result<()> {
+        self.weights
+            .kernels
+            .hyper_connection
+            .scale_split_silu(
+                self.scope,
+                out_a,
+                out_b,
+                x,
+                scale,
+                rows,
+                total_width,
+                split_width,
+            )
+            .map_err(error)
+    }
+
     fn try_record_hc_scale_split_silu(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
-        let Some(scale_n) = graph.nodes.get(index) else {
+        let Some(fused) = FusedRun::at(graph, index) else {
             return Ok(0);
         };
-        let &TensorOp::ScaleConst { scale } = &scale_n.op else {
-            return Ok(0);
-        };
-        let scaled = scale_n.outputs[0];
         let rows = self.hc_rows();
-        let x = self.input_buffer(scale_n.inputs[0])?;
-        let total_width = x.len() / rows;
-        if let Some([split_n, silu_n]) = graph.nodes.get(index + 1..index + SCALE_SPLIT_SILU_NODES)
-            && let TensorOp::Split { widths, heads: 1 } = &split_n.op
-            && widths.len() == 2
-            && split_n.inputs == [scaled]
-            && silu_n.op == TensorOp::Silu
-            && silu_n.inputs == [split_n.outputs[0]]
-            && hc_dead_by(graph, scaled, index + 2)
-            && hc_dead_by(graph, split_n.outputs[0], index + 2)
-        {
-            let out_a = self.arena.activation(silu_n.outputs[0]).map_err(error)?;
-            let out_b = self.arena.activation(split_n.outputs[1]).map_err(error)?;
-            self.weights
-                .kernels
-                .hyper_connection
-                .scale_split_silu(
-                    self.scope,
+        match &fused {
+            FusedRun::ScaledSilu(run) => {
+                let x = self.input_buffer(run.input)?;
+                let total_width = x.len() / rows;
+                let out_a = self.arena.activation(run.output).map_err(error)?;
+                self.scale_split_silu(out_a, None, x, run.scale, rows, total_width, total_width)?;
+            }
+            FusedRun::ScaleSplitSilu(run) => {
+                let x = self.input_buffer(run.input)?;
+                let total_width = x.len() / rows;
+                let out_a = self.arena.activation(run.silu_output).map_err(error)?;
+                let out_b = self.arena.activation(run.split_output).map_err(error)?;
+                self.scale_split_silu(
                     out_a,
                     Some(out_b),
                     x,
-                    scale,
+                    run.scale,
                     rows,
                     total_width,
-                    widths[0],
-                )
-                .map_err(error)?;
-            return Ok(SCALE_SPLIT_SILU_NODES);
+                    run.split_width,
+                )?;
+            }
+            FusedRun::ScalePairSilu(run) => {
+                if self.arena.slot(run.silu_output).map_err(error)?
+                    == self.arena.slot(run.pair_output).map_err(error)?
+                    || (!self.weights.constants.contains_key(&run.second_input)
+                        && self.arena.slot(run.silu_output).map_err(error)?
+                            == self.arena.slot(run.second_input).map_err(error)?)
+                {
+                    let x = self.input_buffer(run.input)?;
+                    let total_width = x.len() / rows;
+                    let out_a = self.arena.activation(run.silu_output).map_err(error)?;
+                    self.scale_split_silu(
+                        out_a,
+                        None,
+                        x,
+                        run.scale,
+                        rows,
+                        total_width,
+                        total_width,
+                    )?;
+                    return Ok(SCALED_SILU_NODES);
+                }
+                let x = self.input_buffer(run.input)?;
+                let total_width = x.len() / rows;
+                let out_a = self.arena.activation(run.silu_output).map_err(error)?;
+                let out_b = self.arena.activation(run.pair_output).map_err(error)?;
+                let x_b = self.input_buffer(run.second_input)?;
+                self.weights
+                    .kernels
+                    .hyper_connection
+                    .scale_pair_silu(
+                        self.scope,
+                        out_a,
+                        out_b,
+                        x,
+                        x_b,
+                        run.scale,
+                        rows,
+                        total_width,
+                        x_b.len() / rows,
+                    )
+                    .map_err(error)?;
+            }
+            _ => return Ok(0),
         }
-        if let Some([silu_n, scale_b_n]) =
-            graph.nodes.get(index + 1..index + SCALE_SPLIT_SILU_NODES)
-            && silu_n.op == TensorOp::Silu
-            && silu_n.inputs == [scaled]
-            && hc_dead_by(graph, scaled, index + 1)
-            && let TensorOp::ScaleConst { scale: scale_b } = scale_b_n.op
-            && scale_b.to_bits() == scale.to_bits()
-            && self.arena.slot(silu_n.outputs[0]).map_err(error)?
-                != self.arena.slot(scale_b_n.outputs[0]).map_err(error)?
-            && (self.weights.constants.contains_key(&scale_b_n.inputs[0])
-                || self.arena.slot(silu_n.outputs[0]).map_err(error)?
-                    != self.arena.slot(scale_b_n.inputs[0]).map_err(error)?)
-        {
-            let out_a = self.arena.activation(silu_n.outputs[0]).map_err(error)?;
-            let out_b = self.arena.activation(scale_b_n.outputs[0]).map_err(error)?;
-            let x_b = self.input_buffer(scale_b_n.inputs[0])?;
-            self.weights
-                .kernels
-                .hyper_connection
-                .scale_pair_silu(
-                    self.scope,
-                    out_a,
-                    out_b,
-                    x,
-                    x_b,
-                    scale,
-                    rows,
-                    total_width,
-                    x_b.len() / rows,
-                )
-                .map_err(error)?;
-            return Ok(SCALE_SPLIT_SILU_NODES);
-        }
-        if let Some(silu_n) = graph.nodes.get(index + 1)
-            && silu_n.op == TensorOp::Silu
-            && silu_n.inputs == [scaled]
-            && hc_dead_by(graph, scaled, index + 1)
-        {
-            let out_a = self.arena.activation(silu_n.outputs[0]).map_err(error)?;
-            self.weights
-                .kernels
-                .hyper_connection
-                .scale_split_silu(
-                    self.scope,
-                    out_a,
-                    None,
-                    x,
-                    scale,
-                    rows,
-                    total_width,
-                    total_width,
-                )
-                .map_err(error)?;
-            return Ok(2);
-        }
-        Ok(0)
+        Ok(fused.nodes())
     }
 
     fn try_record_hc_gated_add_scatter(
@@ -379,11 +387,4 @@ impl Capture<'_> {
         }
         Ok(())
     }
-}
-
-fn hc_dead_by(graph: &DataflowGraph, id: TensorId, last_node: usize) -> bool {
-    graph
-        .lifetimes
-        .iter()
-        .any(|lifetime| lifetime.tensor == id && lifetime.last_node <= last_node)
 }

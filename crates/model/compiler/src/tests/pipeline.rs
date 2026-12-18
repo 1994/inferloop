@@ -475,3 +475,27 @@ fn partitioner_recognizes_gated_add_scatter() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn partitioner_recognizes_scaled_silu() -> Result<()> {
+    let mut b = GraphBuilder::new();
+    let input = b.weight("input", &[16])?;
+    let scaled = b.push(
+        Some(0),
+        TensorOp::ScaleConst { scale: 2.0 },
+        vec![input],
+        16,
+    )?;
+    let out = b.push(Some(0), TensorOp::Silu, vec![scaled], 16)?;
+    let graph = b.finish(out, None)?;
+    let (plan, _) = plan_graph(None, &graph, &PrecisionPlan::f32(), &device_caps())?;
+    let step = plan.step_at(0).expect("scaled silu anchor at node 0");
+    match &step.step {
+        PlanStep::Fused(region) => {
+            assert_eq!(region.kind_label(), "scaled_silu");
+            assert_eq!(region.nodes, vec![0, 1]);
+        }
+        PlanStep::Single { .. } => panic!("expected ScaledSilu at node 0"),
+    }
+    Ok(())
+}

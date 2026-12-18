@@ -3,7 +3,8 @@
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
     DType, DataflowGraph, DepthMixNorm, FusedRun, GateActivation, GatedAddScatter, GatedProduct,
-    SigmoidGatedNorm, StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
+    ScalePairSilu, ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm, StreamGateProjection, TensorNode,
+    TensorOp, TensorSpec, TensorStorage,
 };
 
 const WIDTH: usize = 16;
@@ -42,6 +43,28 @@ impl Graph {
             states: vec![],
         });
         Ok(output)
+    }
+
+    fn node_multi(
+        &mut self,
+        op: TensorOp,
+        inputs: &[TensorId],
+        widths: &[usize],
+    ) -> Result<Vec<TensorId>> {
+        let outputs = widths
+            .iter()
+            .map(|width| self.tensor(*width, TensorStorage::Activation))
+            .collect::<Result<Vec<_>>>()?;
+        let id = OpId::new(u64::try_from(self.0.nodes.len() + 1).unwrap_or(u64::MAX))?;
+        self.0.nodes.push(TensorNode {
+            id,
+            layer: Some(0),
+            op,
+            inputs: inputs.to_vec(),
+            outputs: outputs.clone(),
+            states: vec![],
+        });
+        Ok(outputs)
     }
 
     fn finish(mut self, result: TensorId) -> Result<DataflowGraph> {
@@ -408,6 +431,90 @@ fn a_gated_add_scatter_fuses_while_its_intermediates_are_dead() -> Result<()> {
         WIDTH,
     )?;
     let result = graph.node(TensorOp::Add, &[output, sig], WIDTH)?;
+    assert_eq!(FusedRun::at(&graph.finish(result)?, 0), None);
+    Ok(())
+}
+
+#[test]
+fn scale_silu_variants_fuse_and_dead_intermediates_stay_required() -> Result<()> {
+    let mut graph = Graph::default();
+    let input = graph.input(WIDTH)?;
+    let scaled = graph.node(TensorOp::ScaleConst { scale: 2.0 }, &[input], WIDTH)?;
+    let output = graph.node(TensorOp::Silu, &[scaled], WIDTH)?;
+    let graph = graph.finish(output)?;
+    assert_eq!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::ScaledSilu(ScaledSilu {
+            input,
+            output,
+            scale: 2.0,
+        }))
+    );
+
+    let mut graph = Graph::default();
+    let (input, second_input) = (graph.input(WIDTH)?, graph.input(WIDTH)?);
+    let scaled = graph.node(TensorOp::ScaleConst { scale: 2.0 }, &[input], WIDTH)?;
+    let silu = graph.node(TensorOp::Silu, &[scaled], WIDTH)?;
+    let pair = graph.node(TensorOp::ScaleConst { scale: 2.0 }, &[second_input], WIDTH)?;
+    let graph = graph.finish(silu)?;
+    assert_eq!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::ScalePairSilu(ScalePairSilu {
+            input,
+            second_input,
+            silu_output: silu,
+            pair_output: pair,
+            scale: 2.0,
+        }))
+    );
+
+    let mut graph = Graph::default();
+    let input = graph.input(WIDTH)?;
+    let scaled = graph.node(TensorOp::ScaleConst { scale: 2.0 }, &[input], WIDTH)?;
+    let split = graph.node_multi(
+        TensorOp::Split {
+            widths: vec![WIDTH / 2, WIDTH / 2],
+            heads: 1,
+        },
+        &[scaled],
+        &[WIDTH / 2, WIDTH / 2],
+    )?;
+    let silu = graph.node(TensorOp::Silu, &[split[0]], WIDTH / 2)?;
+    let graph = graph.finish(silu)?;
+    assert_eq!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::ScaleSplitSilu(ScaleSplitSilu {
+            input,
+            silu_output: silu,
+            split_output: split[1],
+            scale: 2.0,
+            split_width: WIDTH / 2,
+        }))
+    );
+
+    // A third ScaleConst that reads the Silu output cannot close the pair, so the shorter
+    // ScaledSilu run remains the first closed match.
+    let mut graph = Graph::default();
+    let input = graph.input(WIDTH)?;
+    let scaled = graph.node(TensorOp::ScaleConst { scale: 2.0 }, &[input], WIDTH)?;
+    let silu = graph.node(TensorOp::Silu, &[scaled], WIDTH)?;
+    let _ = graph.node(TensorOp::ScaleConst { scale: 2.0 }, &[silu], WIDTH)?;
+    let graph = graph.finish(silu)?;
+    assert_eq!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::ScaledSilu(ScaledSilu {
+            input,
+            output: silu,
+            scale: 2.0,
+        }))
+    );
+
+    // A later reader of the scaled intermediate keeps the two nodes unfused.
+    let mut graph = Graph::default();
+    let input = graph.input(WIDTH)?;
+    let scaled = graph.node(TensorOp::ScaleConst { scale: 2.0 }, &[input], WIDTH)?;
+    let silu = graph.node(TensorOp::Silu, &[scaled], WIDTH)?;
+    let result = graph.node(TensorOp::Add, &[silu, scaled], WIDTH)?;
     assert_eq!(FusedRun::at(&graph.finish(result)?, 0), None);
     Ok(())
 }
