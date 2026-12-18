@@ -21,7 +21,7 @@
     "backend/cuda-kernels": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 100,
+      "src_near": 101,
       "tests": 0
     },
     "backend/executor": {
@@ -275,7 +275,7 @@
   "ignored_categories": {
     "attention-gate": 1,
     "cuda-bench": 27,
-    "cuda-device": 259,
+    "cuda-device": 260,
     "cuda-model": 87,
     "cuda-nvjpeg": 3,
     "linux-numa": 2,
@@ -300,11 +300,11 @@
     }
   ],
   "totals": {
-    "all": 2113,
+    "all": 2114,
     "benches": 0,
-    "src": 1541,
+    "src": 1542,
     "src_inline": 0,
-    "src_near": 1541,
+    "src_near": 1542,
     "tests": 572
   }
 }

@@ -3,7 +3,7 @@ use crate::aot::runtime::{Allocation, Device, bf16, f4e2m1fnx2, f8e4m3fn};
 use crate::contract::kernels::{
     FusionNormBuffers, GreedyPartials, Norm, NormBf16Buffers, NormBuffers, NormFp4Buffers,
     NormFp8BlockBuffers, NormMaximumBuffers, NormRopeBf16Buffers, NormRopeBuffers, ProductBuffers,
-    RopeBuffers, WeightRef,
+    RopeBf16Buffers, RopeBuffers, WeightRef,
 };
 use crate::contract::plan::{
     DownPlan, FusionNormPlan, FusionShape, GreedyPlan, NORM_ROPE_MAX_HEAD_DIM, NormLayout,
@@ -1186,5 +1186,68 @@ fn fatbin_bf16_norm_rope_matches_scalar_reference() {
             .map(|value| value.to_f32())
             .collect();
         assert_close(&got, &want, 0.02, "bf16 norm_rope");
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_bf16_rope_matches_scalar_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let rope = &kernels(0).rope;
+    for (dim, half, mode) in [
+        (10usize, 4usize, RopeMode::Single),
+        (600, 4, RopeMode::Prompt),
+    ] {
+        const ROWS: usize = 4;
+        const HEADS: usize = 2;
+        let x_bf16: Vec<bf16> = (0..ROWS * dim)
+            .map(|i| bf16::from_f32(idx_f32(i % 43).mul_add(0.15, -1.2)))
+            .collect();
+        let x: Vec<f32> = x_bf16.iter().map(|value| value.to_f32()).collect();
+        let freqs: Vec<f32> = (0..half).map(|p| idx_f32(p).mul_add(0.25, 0.125)).collect();
+        let metadata = vec![3i32];
+        let d_x = device.upload(x_bf16).expect("bf16 rope x");
+        let d_freq = device.upload(freqs.clone()).expect("freq");
+        let d_meta = device.upload(metadata.clone()).expect("meta");
+        let d_out = device.zeros::<bf16>(ROWS * dim).expect("bf16 rope out");
+        let plan = RopePlan {
+            mode,
+            rows: ROWS,
+            heads: HEADS,
+            head_dim: dim,
+            half,
+        };
+        run_graph(&device, |rec| {
+            rope.rope_bf16(
+                rec,
+                &plan,
+                RopeBf16Buffers {
+                    out: d_out.bf16_buffer(),
+                    x: d_x.bf16_buffer(),
+                    frequencies: d_freq.buffer(),
+                    axes: None,
+                    metadata: d_meta.buffer(),
+                },
+            )
+        })
+        .expect("run bf16 rope");
+        let positions: Vec<f32> = if mode == RopeMode::Prompt {
+            (0..ROWS * half)
+                .map(|i| 3.0 + idx_f32((i / half) / HEADS))
+                .collect()
+        } else {
+            vec![3.0; ROWS * half]
+        };
+        let want: Vec<f32> = rope_reference(&x, &freqs, &positions, ROWS, dim, half)
+            .into_iter()
+            .map(|value| bf16::from_f32(value).to_f32())
+            .collect();
+        let got: Vec<f32> = device
+            .read(&d_out)
+            .expect("read bf16 rope")
+            .iter()
+            .map(|value| value.to_f32())
+            .collect();
+        assert_close(&got, &want, 0.02, "bf16 rope");
     }
 }

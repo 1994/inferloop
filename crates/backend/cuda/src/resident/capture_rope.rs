@@ -1,11 +1,12 @@
 use super::{
+    ActivationDtype,
     arena::SlotMemory,
     buffers::buffer,
     capture::{Capture, CaptureMode, error},
 };
 use crate::constants::METADATA_FIELDS;
 use infer_core::Result;
-use infer_cuda_kernels::contract::{RopeBuffers, RopeMode, RopePlan};
+use infer_cuda_kernels::contract::{RopeBf16Buffers, RopeBuffers, RopeMode, RopePlan};
 use infer_ir::{TensorNode, TensorOp};
 
 impl Capture<'_> {
@@ -52,6 +53,24 @@ impl Capture<'_> {
             head_dim: *head_dim,
             half,
         };
+        if output.dtype() == ActivationDtype::Bf16 {
+            return self
+                .weights
+                .kernels
+                .rope
+                .rope_bf16(
+                    self.scope,
+                    &plan,
+                    RopeBf16Buffers {
+                        out: output.buffer_bf16().map_err(error)?,
+                        x: self.input_buffer_bf16(node.inputs[0])?,
+                        frequencies: buffer(frequency)?,
+                        axes: axes.map(buffer).transpose()?,
+                        metadata: self.metadata,
+                    },
+                )
+                .map_err(error);
+        }
         self.weights
             .kernels
             .rope
