@@ -11,8 +11,11 @@ use super::slot_rope;
 use super::slot_states;
 use super::token_readout;
 use super::{
-    ActivationArena,
-    batch::{BatchBuilder, BatchReadout, Dispatch32, LaneReadout, States, dispatch32, take_result},
+    ActivationArena, ProgramWeights,
+    batch::{
+        BatchBuilder, BatchReadout, Dispatch32, LaneReadout, States, dispatch32, readout_graph,
+        take_readout, take_result,
+    },
     buffers::buffer,
     capture::{Capture, CaptureMode, error},
     narrow_kv::NarrowCaches,
@@ -46,8 +49,37 @@ use std::sync::Arc;
 /// Conv/delta snapshots are recorded after every lane but each slot's last, so a partial
 /// acceptance rolls one slot back to its longest accepted prefix without touching the other
 /// slots; KV rollback is the cursor rewind, exactly like the single-sequence verify graph.
+type SlotVerifyReadout = (
+    Allocation<f32>,
+    Allocation<f32>,
+    Option<Allocation<f32>>,
+    Option<Graph>,
+);
+
+fn slot_verify_readout(
+    device: &CudaDevice,
+    arena: &ActivationArena,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+) -> Result<SlotVerifyReadout> {
+    let mut readout_entries = Vec::new();
+    let hidden = take_readout(device, arena, graph.hidden, &mut readout_entries)?;
+    let logits = take_result(arena, graph.logits)?;
+    let features = graph
+        .features
+        .map(|id| take_readout(device, arena, Some(id), &mut readout_entries))
+        .transpose()?;
+    let readout_refs: Vec<_> = readout_entries
+        .iter()
+        .map(|(id, out)| (arena, *id, out))
+        .collect();
+    let readout = readout_graph(device, weights, &readout_refs)?;
+    Ok((hidden, logits, features, readout))
+}
+
 pub(super) struct SlotVerifyGraph {
     graph: Graph,
+    readout: Option<Graph>,
     /// Body-only verification graph skipping BF16 `lm_head` when exact INT8-pruned `token_readout`
     /// handles plain-greedy token selection directly from `hidden`.
     state_only: Option<Graph>,
@@ -832,9 +864,8 @@ impl BatchBuilder<'_> {
             (&recurrent, &checkpoints, !checkpoint_ids.is_empty()),
             (slots, verify, fused),
         )?;
-        let hidden = take_result(&arena, self.graph.hidden)?;
-        let logits = take_result(&arena, self.graph.logits)?;
-        let features = self.graph.features.map(|id| take_result(&arena, Some(id)));
+        let (hidden, logits, features, readout) =
+            slot_verify_readout(self.device, &arena, self.graph, self.weights)?;
         let token_readout =
             self.build_verify_token_readout(&hidden, &logits, slots * verify, exact_lm_head)?;
         let sample_readout = SampleReadout::new(self.device, &logits, lanes)?;
@@ -842,6 +873,7 @@ impl BatchBuilder<'_> {
             token_readout,
             sample_readout,
             graph,
+            readout,
             state_only,
             restore,
             checkpoint_restore,
@@ -853,7 +885,7 @@ impl BatchBuilder<'_> {
             metadata_staging: PinnedUpload::single(self.device, lanes * METADATA_FIELDS)?,
             hidden,
             logits,
-            features: features.transpose()?,
+            features,
             slots,
             verify,
             cursors: vec![0; slots],
@@ -885,8 +917,9 @@ impl SlotVerifyGraph {
         (capacity, vocabulary): (usize, usize),
         readout: LaneReadout<'_>,
     ) -> Result<BatchReadout> {
-        let device_tokens =
-            matches!(readout, LaneReadout::PlainGreedy) && self.token_readout.is_some();
+        let device_tokens = matches!(readout, LaneReadout::PlainGreedy)
+            && self.token_readout.is_some()
+            && self.readout.is_none();
         let sample_rows = match readout {
             LaneReadout::Sample(rows) if self.sample_readout.is_some() => Some(rows),
             LaneReadout::Host | LaneReadout::PlainGreedy | LaneReadout::Sample(_) => None,
@@ -953,7 +986,7 @@ impl SlotVerifyGraph {
         };
         let rows = if output.is_none() {
             self.readbacks
-                .run_async(device, &self.graph, None, &sources)
+                .run_async(device, &self.graph, self.readout.as_ref(), &sources)
                 .await?
         } else {
             Vec::new()
