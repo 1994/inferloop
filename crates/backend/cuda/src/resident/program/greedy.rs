@@ -6,7 +6,7 @@ use crate::device::asynchronous::block_on;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Graph;
 use crate::resident::ActivationArena;
-use crate::resident::batch::take_result;
+use crate::resident::batch::{readout_graph, take_readout, take_result};
 use crate::resident::greedy::Greedy;
 use crate::resident::token_readout::TokenReadout;
 use crate::tuning::greedy::select;
@@ -20,6 +20,7 @@ pub(super) struct ProgramReadouts {
     pub token_readout: Option<TokenReadout>,
     pub hidden: Allocation<f32>,
     pub logits: Allocation<f32>,
+    pub readout: Option<Graph>,
 }
 impl ProgramReadouts {
     pub(super) fn new(
@@ -30,16 +31,23 @@ impl ProgramReadouts {
         vocabulary: usize,
         forward_captured: bool,
     ) -> Result<Self> {
+        let mut readout_entries = Vec::new();
+        let hidden = take_readout(device, arena, graph.hidden, &mut readout_entries)?;
+        let logits = take_result(arena, graph.logits)?;
+        let refs: Vec<_> = readout_entries
+            .iter()
+            .map(|(id, out)| (arena, *id, out))
+            .collect();
+        let readout = readout_graph(device, weights, &refs)?;
         if !forward_captured {
             return Ok(Self {
-                hidden: take_result(arena, graph.hidden)?,
-                logits: take_result(arena, graph.logits)?,
+                hidden,
+                logits,
                 greedy: None,
                 token_readout: None,
+                readout,
             });
         }
-        let hidden = take_result(arena, graph.hidden)?;
-        let logits = take_result(arena, graph.logits)?;
         let greedy = DeviceGreedy::new(device, &logits, vocabulary, weights)?;
         let token_readout = if logits.len() == vocabulary {
             TokenReadout::contiguous(device, &logits, 1, weights)?
@@ -51,6 +59,7 @@ impl ProgramReadouts {
             token_readout,
             hidden,
             logits,
+            readout,
         })
     }
 }
