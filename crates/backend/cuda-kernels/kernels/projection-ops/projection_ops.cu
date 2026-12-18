@@ -515,6 +515,36 @@ extern "C" __global__ void proj_last_rows(
         rows_buf[static_cast<size_t>(src_row) * hidden + c];
 }
 
+extern "C" __global__ void proj_last_rows_bf16(
+    float* out,
+    const __nv_bfloat16* rows_buf,
+    const int* metadata,
+    int picked,
+    int hidden,
+    int segment_rows,
+    int is_segments
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int p = blockIdx.y;
+    if (p >= picked || c >= hidden) {
+        return;
+    }
+    int src_row;
+    if (is_segments == 0) {
+        const int count = metadata[1];
+        src_row = count - 1;
+    } else {
+        const int count = metadata[p * 4 + 1];
+        int last = count - 1;
+        if (last < 0) {
+            last = 0;
+        }
+        src_row = p * segment_rows + last;
+    }
+    out[static_cast<size_t>(p) * hidden + c] =
+        __bfloat162float(rows_buf[static_cast<size_t>(src_row) * hidden + c]);
+}
+
 extern "C" __global__ void proj_probe_input(float* out, int rows, int cols) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;

@@ -1429,25 +1429,40 @@ impl BatchBuilder<'_> {
             .burst
             .as_mut()
             .ok_or_else(|| error("prompt burst binding"))?;
-        let input = arena.get(node.inputs[0]).map_err(error)?;
-        let columns = input.len() / arena.lanes();
-        self.weights
-            .kernels
-            .projection
-            .last_rows(
-                scope,
-                &LastRowsPlan {
-                    kind: LastRowsKind::Segments {
-                        segment_rows: binding.segment_rows,
-                    },
-                    lanes: arena.lanes(),
-                    hidden: columns,
-                },
-                binding.last_rows.operand(),
-                buffer(&input)?,
-                buffer(binding.info_batch)?,
-            )
-            .map_err(error)?;
+        let columns = arena.get(node.inputs[0]).map_err(error)?.len() / arena.lanes();
+        let plan = LastRowsPlan {
+            kind: LastRowsKind::Segments {
+                segment_rows: binding.segment_rows,
+            },
+            lanes: arena.lanes(),
+            hidden: columns,
+        };
+        if let Ok(input) = arena.activation_bf16(node.inputs[0]) {
+            self.weights
+                .kernels
+                .projection
+                .last_rows_bf16(
+                    scope,
+                    &plan,
+                    binding.last_rows.operand(),
+                    input,
+                    buffer(binding.info_batch)?,
+                )
+                .map_err(error)?;
+        } else {
+            let input = arena.get(node.inputs[0]).map_err(error)?;
+            self.weights
+                .kernels
+                .projection
+                .last_rows(
+                    scope,
+                    &plan,
+                    binding.last_rows.operand(),
+                    buffer(&input)?,
+                    buffer(binding.info_batch)?,
+                )
+                .map_err(error)?;
+        }
         let segments = binding.segments.len();
         let weight = self
             .weights

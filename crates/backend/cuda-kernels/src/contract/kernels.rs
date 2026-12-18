@@ -637,6 +637,21 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::last_rows"))
     }
 
+    /// Select prompt/burst last rows, widening BF16 rows into F32 outputs.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn last_rows_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &LastRowsPlan,
+        out: Buffer<'_, f32>,
+        rows: Buffer<'_, Bf16>,
+        metadata: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let _ = (recording, plan, out, rows, metadata);
+        Err(unsupported("Projection::last_rows_bf16"))
+    }
+
     /// Record one BF16 row-independent projection; no work completes before the graph runs.
     ///
     /// `out`, `x` and `w` are row-major with shapes `[rows, outputs]`, `[rows, columns]` and

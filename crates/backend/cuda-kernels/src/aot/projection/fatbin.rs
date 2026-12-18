@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 48] = [
+const ENTRIES: [&str; 49] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -43,6 +43,7 @@ const ENTRIES: [&str; 48] = [
     "proj_embedding_bf16",
     "proj_embedding_batch_bf16",
     "proj_last_rows",
+    "proj_last_rows_bf16",
     "proj_probe_input",
     "proj_update_metadata",
     "proj_update_rotary",
@@ -2301,6 +2302,60 @@ impl Projection for FatbinProjection {
         recording.retain(rows);
         recording.retain(metadata);
         let func = proj_function(self.ordinal, "proj_last_rows")?;
+        let gx = u32_of(hidden.div_ceil(THREADS_1D as usize))?;
+        let gy = u32_of(picked)?;
+        record_3d(
+            recording,
+            &func,
+            (gx, gy, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(rows),
+                Argument::buffer(metadata),
+                Argument::I32(idx(picked)?),
+                Argument::I32(idx(hidden)?),
+                Argument::I32(segment_rows),
+                Argument::I32(is_segments),
+            ],
+        )
+    }
+
+    fn last_rows_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &LastRowsPlan,
+        out: Buffer<'_, f32>,
+        rows: Buffer<'_, Bf16>,
+        metadata: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let LastRowsPlan {
+            kind,
+            lanes,
+            hidden,
+        } = *plan;
+        if hidden == 0 || lanes == 0 || !out.len().is_multiple_of(hidden) {
+            return Err(Error::invalid("last_rows geometry"));
+        }
+        let picked = out.len() / hidden;
+        if picked == 0 {
+            return Err(Error::invalid("last_rows output empty"));
+        }
+        let _ = rows.require("prompt rows", lanes * hidden)?;
+        let (segment_rows, is_segments, min_meta) = match kind {
+            LastRowsKind::One => (0i32, 0i32, LAST_ROW_COUNT_OFFSET + 1),
+            LastRowsKind::Segments { segment_rows } => (
+                idx(segment_rows)?,
+                1i32,
+                (picked - 1) * LAST_ROW_META_STRIDE + LAST_ROW_COUNT_OFFSET + 1,
+            ),
+        };
+        require_min(metadata, "last_rows metadata", min_meta)?;
+        recording.retain(out);
+        recording.retain(rows);
+        recording.retain(metadata);
+        let func = proj_function(self.ordinal, "proj_last_rows_bf16")?;
         let gx = u32_of(hidden.div_ceil(THREADS_1D as usize))?;
         let gy = u32_of(picked)?;
         record_3d(
