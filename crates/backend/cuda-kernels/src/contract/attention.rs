@@ -569,6 +569,33 @@ pub trait Attention: Send + Sync {
         let _ = (recording, plan, buffers);
         Err(unsupported("Attention::decode_pooled"))
     }
+    /// BF16 split decode of one lane.
+    /// # Errors
+    /// See the trait.
+    fn decode_split_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: SplitDecodePlan,
+        partials: Partials<'_>,
+        buffers: DecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, partials, buffers);
+        Err(unsupported("Attention::decode_split_bf16"))
+    }
+
+    /// BF16 split decode across a pool's lanes.
+    /// # Errors
+    /// See the trait.
+    fn decode_lanes_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: LanesDecodePlan,
+        partials: Partials<'_>,
+        buffers: DecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, partials, buffers);
+        Err(unsupported("Attention::decode_lanes_bf16"))
+    }
 }
 
 /// What a family method a kernel source does not provide returns.

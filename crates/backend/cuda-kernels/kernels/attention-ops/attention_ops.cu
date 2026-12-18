@@ -799,12 +799,12 @@ __device__ __forceinline__ void split_partial_fast_dim(
     }
 }
 
-template <int FMT>
+template <int FMT, typename ActT>
 __device__ __forceinline__ void split_partial_impl(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
-    const float* __restrict__ q,
+    const ActT* __restrict__ q,
     const void* __restrict__ keys,
     const void* __restrict__ values,
     const int* __restrict__ metadata,
@@ -911,7 +911,7 @@ __device__ __forceinline__ void split_partial_impl(
         float acc[MAX_DIM_PER_LANE];
         for (int i = 0; i < chunks; ++i) {
             const int c = i * WARP_SIZE + thread_lane;
-            q_reg[i] = (c < dim) ? (q[q_base + c] * q_scale) : 0.0f;
+            q_reg[i] = (c < dim) ? (load_act(q[q_base + c]) * q_scale) : 0.0f;
             acc[i] = 0.0f;
         }
         float max_score = MASKED_SCORE;
@@ -1001,7 +1001,7 @@ __device__ __forceinline__ void split_partial_impl(
     float acc[MAX_DIM_PER_LANE];
     for (int i = 0; i < chunks; ++i) {
         const int c = i * WARP_SIZE + thread_lane;
-        q_reg[i] = (warp_active && c < dim) ? (q[q_base + c] * q_scale_log2) : 0.0f;
+        q_reg[i] = (warp_active && c < dim) ? (load_act(q[q_base + c]) * q_scale_log2) : 0.0f;
         acc[i] = 0.0f;
     }
     float max_score = MASKED_SCORE;
@@ -1052,8 +1052,9 @@ __device__ __forceinline__ void split_partial_impl(
     }
 }
 
+template <typename ActT>
 __device__ __forceinline__ void merge_split_partials(
-    float* __restrict__ out,
+    ActT* __restrict__ out,
     const float* __restrict__ numerator,
     const float* __restrict__ maxima,
     const float* __restrict__ sums,
@@ -1105,7 +1106,7 @@ __device__ __forceinline__ void merge_split_partials(
                 const int64_t p_idx = p_base + s * p_stride;
                 acc = fmaf(numerator[p_idx * dim + col], s_w[s], acc);
             }
-            out[out_base + col] = acc;
+            store_act(out + out_base + col, acc);
         }
     } else {
         const float max_m = s_max_m;
@@ -1117,7 +1118,7 @@ __device__ __forceinline__ void merge_split_partials(
                 const float w = fast_exp2f((maxima[p_idx] - max_m) * LOG2E) * inv_denom;
                 acc = fmaf(numerator[p_idx * dim + col], w, acc);
             }
-            out[out_base + col] = acc;
+            store_act(out + out_base + col, acc);
         }
     }
 }
@@ -1583,6 +1584,55 @@ __global__ void attn_split_partial(
     }
 }
 
+__global__ void attn_split_partial_bf16(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const __nv_bfloat16* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int row_offset,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int meta_stride,
+    int fmt) {
+    if (fmt == FMT_F32) {
+        split_partial_impl<FMT_F32, __nv_bfloat16>(
+            numerator, maxima, sums, q, keys, values, metadata, table, lanes, heads, kv_heads,
+            capacity, dim, window, k_scale, v_scale, block_size, parts, row_stride, row_offset,
+            per_lane, table_cols, table_group, meta_stride);
+    } else if (fmt == FMT_FP8) {
+        split_partial_impl<FMT_FP8, __nv_bfloat16>(
+            numerator, maxima, sums, q, keys, values, metadata, table, lanes, heads, kv_heads,
+            capacity, dim, window, k_scale, v_scale, block_size, parts, row_stride, row_offset,
+            per_lane, table_cols, table_group, meta_stride);
+    } else if (fmt == FMT_F16) {
+        split_partial_impl<FMT_F16, __nv_bfloat16>(
+            numerator, maxima, sums, q, keys, values, metadata, table, lanes, heads, kv_heads,
+            capacity, dim, window, k_scale, v_scale, block_size, parts, row_stride, row_offset,
+            per_lane, table_cols, table_group, meta_stride);
+    } else {
+        split_partial_impl<FMT_BF16, __nv_bfloat16>(
+            numerator, maxima, sums, q, keys, values, metadata, table, lanes, heads, kv_heads,
+            capacity, dim, window, k_scale, v_scale, block_size, parts, row_stride, row_offset,
+            per_lane, table_cols, table_group, meta_stride);
+    }
+}
+
 __global__ void __launch_bounds__(128, 4) attn_split_partial_fast_d128(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
@@ -1687,6 +1737,31 @@ __global__ void __launch_bounds__(128, 2) attn_split_partial_fast_d256(
 
 __global__ void attn_split_merge(
     float* __restrict__ out,
+    const float* __restrict__ numerator,
+    const float* __restrict__ maxima,
+    const float* __restrict__ sums,
+    int total_heads,
+    int group,
+    int parts,
+    int dim,
+    int row_stride,
+    int row_offset) {
+    const int h = static_cast<int>(blockIdx.x);
+    if (h >= total_heads) {
+        return;
+    }
+    const int kv_idx = h / group;
+    const int row = row_offset + (h % group);
+    const int64_t out_base = static_cast<int64_t>(h) * dim;
+    const int64_t p_base = (row_stride <= 1)
+        ? (static_cast<int64_t>(h) * parts)
+        : (static_cast<int64_t>(kv_idx) * parts * row_stride + row);
+    const int64_t p_stride = (row_stride <= 1) ? 1 : row_stride;
+    merge_split_partials(out, numerator, maxima, sums, out_base, p_base, p_stride, parts, dim);
+}
+
+__global__ void attn_split_merge_bf16(
+    __nv_bfloat16* __restrict__ out,
     const float* __restrict__ numerator,
     const float* __restrict__ maxima,
     const float* __restrict__ sums,
