@@ -1,0 +1,212 @@
+//! BF16 dense projection capture/replay fixture.
+use super::batch::{fixture, id};
+use crate::AttentionProfile;
+use crate::device::CudaDevice;
+use crate::device::asynchronous::block_on;
+use crate::diagnostics::GraphProfileScope;
+use crate::kernel_source::kernels as tile_kernels;
+use crate::kernel_source::runtime::bf16;
+use crate::mlp::{Matrix, ProjectionWeight};
+use crate::resident::arena::ActivationDtype;
+use crate::resident::batch_projection;
+use crate::resident::{
+    ActivationArena, NarrowElement, ProgramWeights, PromptScratchRegistry, nvfp4_gemm,
+};
+use crate::tuning::resident_gemm::ResidentTuningSession;
+use infer_ir::{
+    DType as IrDType, DeviceTimingMode, TensorNode, TensorOp, TensorSpec, TensorStorage,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::sync::Arc;
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+fn values(count: usize, salt: usize) -> Vec<f32> {
+    (0..count)
+        .map(|i| f32::from(u16::try_from((i * salt + 7) % 103).unwrap()) / 103.0 - 0.5)
+        .collect()
+}
+
+struct Fixture {
+    graph: infer_ir::DataflowGraph,
+    weights: ProgramWeights,
+    arena: ActivationArena,
+    original_weights: [Vec<bf16>; 2],
+    shape: [usize; 3],
+}
+
+fn fixture_with_embedding(rows: usize, columns: usize) -> TestResult<infer_ir::DataflowGraph> {
+    let mut graph = fixture(rows, columns);
+    graph
+        .tensors
+        .iter_mut()
+        .find(|s| s.id == id(6))
+        .unwrap()
+        .storage = TensorStorage::Weight {
+        slot: "unused-qkv".into(),
+    };
+    graph.tensors.push(TensorSpec {
+        id: id(11),
+        shape: vec![1, columns],
+        dtype: IrDType::F32,
+        storage: TensorStorage::Weight {
+            slot: "embedding".into(),
+        },
+    });
+    graph.nodes.insert(
+        0,
+        TensorNode {
+            id: infer_core::OpId::new(4)?,
+            layer: Some(3),
+            op: TensorOp::Embedding,
+            inputs: vec![id(11)],
+            outputs: vec![id(1)],
+            states: Vec::new(),
+        },
+    );
+    graph.hidden = Some(id(3));
+    graph.logits = Some(id(5));
+    Ok(graph)
+}
+
+impl Fixture {
+    fn new(device: &CudaDevice, [lanes, rows, columns]: [usize; 3]) -> TestResult<Self> {
+        let graph = fixture_with_embedding(rows, columns)?;
+        let arena = ActivationArena::new_batched_with_dtype(
+            device,
+            &graph,
+            lanes,
+            16 * 1024 * 1024,
+            ActivationDtype::Bf16,
+        )?;
+        let input = values(lanes * columns, 17);
+        let source = device.runtime().upload(
+            input
+                .iter()
+                .map(|value| bf16::from_f32(*value))
+                .collect::<Vec<_>>(),
+        )?;
+        device.runtime().enqueue(|transfers| {
+            transfers.copy(arena.activation_bf16(id(1))?, source.bf16_buffer())
+        })?;
+        let original_weights = [7, 13].map(|salt| {
+            values(rows * columns, salt)
+                .into_iter()
+                .map(bf16::from_f32)
+                .collect::<Vec<_>>()
+        });
+        let projections = BTreeMap::from([
+            (
+                id(2),
+                ProjectionWeight::Dense(Matrix::upload(
+                    device,
+                    original_weights[0].clone(),
+                    &[rows, columns],
+                )?),
+            ),
+            (
+                id(4),
+                ProjectionWeight::Dense(Matrix::upload(
+                    device,
+                    original_weights[1].clone(),
+                    &[rows, columns],
+                )?),
+            ),
+        ]);
+        let weights = ProgramWeights {
+            kernels: Arc::new(tile_kernels(0)),
+            autotune: false,
+            resident_tuning: Arc::new(ResidentTuningSession::with_machine_table()),
+            batch_width: 3,
+            prefill_width: lanes,
+            narrow_prefill_width: 0,
+            kv_scales: BTreeMap::new(),
+            kv_element: NarrowElement::default(),
+            tiling: BTreeMap::new(),
+            fusion: None,
+            attention_profile: AttentionProfile::Canonical,
+            recurrent_profile: crate::RecurrentProfile::F32,
+            projections,
+            input_scales: BTreeMap::new(),
+            fp8_inputs: BTreeSet::new(),
+            chunked_recurrent: false,
+            expert_banks: BTreeMap::new(),
+            constants: BTreeMap::new(),
+            embeddings: BTreeMap::new(),
+            rope_axes: BTreeMap::new(),
+            rope_frequencies: BTreeMap::new(),
+            ple_staging: None,
+            exact_lm_head: None,
+            mrope: false,
+            prompt_scratch: PromptScratchRegistry::default(),
+            device_timing: DeviceTimingMode::Off,
+            graph_profile: None,
+            graph_scope: GraphProfileScope::Node,
+        };
+        Ok(Self {
+            graph,
+            weights,
+            arena,
+            original_weights,
+            shape: [lanes, rows, columns],
+        })
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: BF16 dense slot projection capture/replay"]
+fn bf16_dense_slot_projection_matches_reference() -> TestResult {
+    let device = CudaDevice::new(0)?;
+    let fixture = Fixture::new(&device, [3, 5, 32])?;
+    let mut nvfp4 = nvfp4_gemm::Workspace::new(&device, &fixture.graph, &fixture.weights, &[])?;
+    let graph = device.tile().capture(|scope| {
+        batch_projection::record_slots(
+            scope,
+            &fixture.graph.nodes[1],
+            &fixture.arena,
+            &fixture.weights,
+            &mut nvfp4,
+            None,
+        )?;
+        batch_projection::record_slots(
+            scope,
+            &fixture.graph.nodes[2],
+            &fixture.arena,
+            &fixture.weights,
+            &mut nvfp4,
+            None,
+        )
+    })?;
+    block_on(device.tile().run(graph.launch()))?;
+    let [lanes, rows, columns] = fixture.shape;
+    let input: Vec<bf16> = device.read_buffer(fixture.arena.activation_bf16(id(1))?)?;
+    for (output, weight) in [(3usize, 0usize), (5usize, 1usize)] {
+        let got: Vec<f32> = if output == 5 {
+            device.read_buffer(fixture.arena.activation(id(5))?)?
+        } else {
+            device
+                .read_buffer::<bf16>(fixture.arena.activation_bf16(id(output as u64))?)?
+                .into_iter()
+                .map(bf16::to_f32)
+                .collect()
+        };
+        for lane in 0..lanes {
+            for row in 0..rows {
+                let mut want = 0.0f32;
+                for column in 0..columns {
+                    want = input[lane * columns + column].to_f32().mul_add(
+                        fixture.original_weights[weight][row * columns + column].to_f32(),
+                        want,
+                    );
+                }
+                let actual = got[lane * rows + row];
+                assert!(
+                    (actual - want).abs() <= 0.05,
+                    "bf16 slot projection lane {lane} row {row}: {actual} vs {want}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

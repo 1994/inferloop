@@ -3,11 +3,11 @@ use infer_core::{OpId, TensorId};
 use infer_ir::ValueHeadOrder;
 use infer_ir::{DType, DataflowGraph, StateKind, TensorNode, TensorOp, TensorSpec, TensorStorage};
 
-fn id(value: u64) -> TensorId {
+pub(super) fn id(value: u64) -> TensorId {
     TensorId::new(value).unwrap()
 }
 
-fn fixture(heads: usize, columns: usize) -> DataflowGraph {
+pub(super) fn fixture(heads: usize, columns: usize) -> DataflowGraph {
     let mut graph = DataflowGraph::default();
     for (index, shape, storage) in [
         (1, vec![columns], TensorStorage::Activation),
