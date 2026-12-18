@@ -1299,3 +1299,120 @@ fn fatbin_draft_mma_projections_match_reference() {
         assert_draft_mma_shape(&device, rows, outputs, columns, block_cols);
     }
 }
+
+fn bf16_state_inputs(len: usize) -> (Vec<bf16>, Vec<bf16>) {
+    let input = (0..len)
+        .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.03, -2.0)))
+        .collect();
+    let other = (0..len)
+        .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.01, 0.5)))
+        .collect();
+    (input, other)
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_state_bf16_ops() {
+    const LEN: usize = 257;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let state = &kernels(0).state;
+    let (input, other) = bf16_state_inputs(LEN);
+    let d_in = device.upload(input.clone()).expect("bf16 in");
+    let d_other = device.upload(other.clone()).expect("bf16 other");
+    let d_out = device.zeros::<bf16>(LEN).expect("bf16 out");
+
+    run_graph(&device, |rec| {
+        state.unary_bf16(rec, UnaryOp::Silu, d_out.bf16_buffer(), d_in.bf16_buffer())
+    })
+    .expect("bf16 silu");
+    let silu_ref: Vec<f32> = input
+        .iter()
+        .map(|value| {
+            let x = value.to_f32();
+            x / (1.0 + (-x).exp())
+        })
+        .collect();
+    let got = device.read(&d_out).expect("read bf16 silu");
+    for (index, (value, reference)) in got.iter().zip(&silu_ref).enumerate() {
+        assert!(
+            (value.to_f32() - reference).abs() <= 0.02,
+            "bf16 silu index {index}: {} vs {reference}",
+            value.to_f32()
+        );
+    }
+
+    run_graph(&device, |rec| {
+        state.unary_bf16(
+            rec,
+            UnaryOp::Sigmoid,
+            d_out.bf16_buffer(),
+            d_in.bf16_buffer(),
+        )
+    })
+    .expect("bf16 sigmoid");
+    let sigmoid_ref: Vec<f32> = input
+        .iter()
+        .map(|value| 1.0 / (1.0 + (-value.to_f32()).exp()))
+        .collect();
+    let got = device.read(&d_out).expect("read bf16 sigmoid");
+    for (index, (value, reference)) in got.iter().zip(&sigmoid_ref).enumerate() {
+        assert!(
+            (value.to_f32() - reference).abs() <= 0.02,
+            "bf16 sigmoid index {index}: {} vs {reference}",
+            value.to_f32()
+        );
+    }
+
+    run_graph(&device, |rec| {
+        state.binary_bf16(
+            rec,
+            BinaryOp::Add,
+            d_out.bf16_buffer(),
+            d_in.bf16_buffer(),
+            d_other.bf16_buffer(),
+        )
+    })
+    .expect("bf16 add");
+    let got = device.read(&d_out).expect("read bf16 add");
+    for (index, (value, (a, b))) in got.iter().zip(input.iter().zip(&other)).enumerate() {
+        let reference = a.to_f32() + b.to_f32();
+        assert!(
+            (value.to_f32() - reference).abs() <= 0.02,
+            "bf16 add index {index}: {} vs {reference}",
+            value.to_f32()
+        );
+    }
+
+    run_graph(&device, |rec| {
+        state.binary_bf16(
+            rec,
+            BinaryOp::Multiply,
+            d_out.bf16_buffer(),
+            d_in.bf16_buffer(),
+            d_other.bf16_buffer(),
+        )
+    })
+    .expect("bf16 multiply");
+    let got = device.read(&d_out).expect("read bf16 multiply");
+    for (index, (value, (a, b))) in got.iter().zip(input.iter().zip(&other)).enumerate() {
+        let reference = a.to_f32() * b.to_f32();
+        assert!(
+            (value.to_f32() - reference).abs() <= 0.02,
+            "bf16 multiply index {index}: {} vs {reference}",
+            value.to_f32()
+        );
+    }
+
+    let d_empty = device.zeros::<bf16>(0).expect("empty out");
+    run_graph(&device, |rec| {
+        state.binary_bf16(
+            rec,
+            BinaryOp::Add,
+            d_empty.bf16_buffer(),
+            d_empty.bf16_buffer(),
+            d_empty.bf16_buffer(),
+        )
+    })
+    .expect("empty bf16 binary");
+}

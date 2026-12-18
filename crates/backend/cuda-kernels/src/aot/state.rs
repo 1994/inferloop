@@ -1,7 +1,7 @@
 //! Driver-only fatbin implementation of element-wise and slicing kernels (`core-ops.fatbin`).
 use super::core_module::{core_entries, idx, record_3d, u32_of};
 use super::runtime::Argument;
-use crate::contract::buffer::Buffer;
+use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::kernels::State;
 use crate::contract::plan::{BinaryOp, MediaFeatureRowsPlan, SplitPlan, UnaryOp};
 use crate::contract::recording::Recording;
@@ -75,6 +75,74 @@ impl State for FatbinState {
         recording.retain(b);
         let entries = core_entries(self.ordinal)?;
         let function = entries.function("core_binary")?;
+        let blocks = u32_of(len.div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(a),
+                Argument::buffer(b),
+                Argument::I32(idx(len)?),
+                Argument::I32(i32::from(op == BinaryOp::Multiply)),
+            ],
+        )
+    }
+
+    fn unary_bf16(
+        &self,
+        recording: &Recording<'_>,
+        op: UnaryOp,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let len = out.len();
+        let _ = x.require("state unary bf16 input", len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        recording.retain(out);
+        recording.retain(x);
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_unary_bf16")?;
+        let blocks = u32_of(len.div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::I32(idx(len)?),
+                Argument::I32(i32::from(op == UnaryOp::Sigmoid)),
+            ],
+        )
+    }
+
+    fn binary_bf16(
+        &self,
+        recording: &Recording<'_>,
+        op: BinaryOp,
+        out: Buffer<'_, Bf16>,
+        a: Buffer<'_, Bf16>,
+        b: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let len = out.len();
+        let _ = a.require("state binary bf16 a", len)?;
+        let _ = b.require("state binary bf16 b", len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        recording.retain(out);
+        recording.retain(a);
+        recording.retain(b);
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_binary_bf16")?;
         let blocks = u32_of(len.div_ceil(THREADS as usize))?;
         record_3d(
             recording,

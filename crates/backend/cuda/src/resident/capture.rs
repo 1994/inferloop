@@ -13,7 +13,7 @@ use super::small_gemm;
 use super::tests::gated_norm_discovery;
 use super::{
     ActivationArena, ProgramWeights,
-    arena::SlotMemory,
+    arena::{ActivationDtype, SlotMemory},
     buffers::{RowMajor, buffer},
     program::FusionWeights,
 };
@@ -171,6 +171,22 @@ impl Capture<'_> {
     /// slot.
     pub(super) fn input_buffer(&self, id: TensorId) -> Result<Buffer<'_, f32>> {
         Self::resolve_input(self.weights, self.arena, self.mode, id)
+    }
+
+    /// Resolve a BF16 arena activation, applying the same lane slice as `resolve_input`.
+    pub(super) fn input_buffer_bf16(&self, id: TensorId) -> Result<Buffer<'_, Bf16>> {
+        let slot = self.arena.activation_bf16(id).map_err(error)?;
+        let CaptureMode::Row(lane) = self.mode else {
+            return Ok(slot);
+        };
+        let row = slot.len() / self.arena.lanes();
+        let start = lane
+            .checked_mul(row)
+            .ok_or_else(|| error("activation row offset overflow"))?;
+        let end = start
+            .checked_add(row)
+            .ok_or_else(|| error("activation row end overflow"))?;
+        slot.slice(start..end).map_err(error)
     }
 
     pub fn record(&mut self, node: &TensorNode) -> Result<()> {
@@ -414,24 +430,7 @@ impl Capture<'_> {
                 self.linear(node, output)?;
             }
             TensorOp::Silu | TensorOp::Sigmoid => self.record_unary(node, output)?,
-            TensorOp::Add | TensorOp::Multiply => {
-                let op = if node.op == TensorOp::Multiply {
-                    BinaryOp::Multiply
-                } else {
-                    BinaryOp::Add
-                };
-                self.weights
-                    .kernels
-                    .state
-                    .binary(
-                        self.scope,
-                        op,
-                        buffer(output)?,
-                        self.input_buffer(node.inputs[0])?,
-                        self.input_buffer(node.inputs[1])?,
-                    )
-                    .map_err(error)?;
-            }
+            TensorOp::Add | TensorOp::Multiply => self.record_binary(node, output)?,
             TensorOp::Norm {
                 head_dim,
                 epsilon,
@@ -486,6 +485,19 @@ impl Capture<'_> {
         } else {
             UnaryOp::Silu
         };
+        if output.dtype() == ActivationDtype::Bf16 {
+            return self
+                .weights
+                .kernels
+                .state
+                .unary_bf16(
+                    self.scope,
+                    op,
+                    output.buffer_bf16().map_err(error)?,
+                    self.input_buffer_bf16(node.inputs[0])?,
+                )
+                .map_err(error);
+        }
         self.weights
             .kernels
             .state
@@ -494,6 +506,39 @@ impl Capture<'_> {
                 op,
                 buffer(output)?,
                 self.input_buffer(node.inputs[0])?,
+            )
+            .map_err(error)
+    }
+
+    fn record_binary(&self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
+        let op = if node.op == TensorOp::Multiply {
+            BinaryOp::Multiply
+        } else {
+            BinaryOp::Add
+        };
+        if output.dtype() == ActivationDtype::Bf16 {
+            return self
+                .weights
+                .kernels
+                .state
+                .binary_bf16(
+                    self.scope,
+                    op,
+                    output.buffer_bf16().map_err(error)?,
+                    self.input_buffer_bf16(node.inputs[0])?,
+                    self.input_buffer_bf16(node.inputs[1])?,
+                )
+                .map_err(error);
+        }
+        self.weights
+            .kernels
+            .state
+            .binary(
+                self.scope,
+                op,
+                buffer(output)?,
+                self.input_buffer(node.inputs[0])?,
+                self.input_buffer(node.inputs[1])?,
             )
             .map_err(error)
     }
