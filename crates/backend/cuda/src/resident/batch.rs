@@ -1833,6 +1833,9 @@ impl BatchBuilder<'_> {
         else {
             return Ok(false);
         };
+        if arena.activation_bf16(node.inputs[0]).is_ok() {
+            return Ok(false);
+        }
         let lanes = arena.lanes();
         let size = arena.get(node.outputs[0]).map_err(error)?.len();
         let dimension = size / lanes;
