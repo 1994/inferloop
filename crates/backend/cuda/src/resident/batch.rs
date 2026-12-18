@@ -1767,27 +1767,42 @@ impl BatchBuilder<'_> {
         {
             return Ok(false);
         }
-        let output = arena.buffer(slot).map_err(error)?;
         // The owner holds rows for the widest prompt graph; this chunk reads its first lanes.
         let external = buffer(external)?.slice(0..size).map_err(error)?;
-        let recorded = self
-            .weights
+        let plan = EmbeddingBatchPlan {
+            dimension,
+            fields: METADATA_FIELDS,
+            tile: AUX_KERNEL_TILE,
+        };
+        if let Ok(output) = arena.activation_bf16(node.outputs[0]) {
+            self.weights
+                .kernels
+                .projection
+                .embedding_batch_bf16(
+                    scope,
+                    &plan,
+                    output,
+                    buffer(weight)?,
+                    Some(external),
+                    buffer(metadata_batch)?,
+                )
+                .map_err(error)?;
+            return Ok(true);
+        }
+        let output = arena.buffer(slot).map_err(error)?;
+        self.weights
             .kernels
             .projection
             .embedding_batch(
                 scope,
-                &EmbeddingBatchPlan {
-                    dimension,
-                    fields: METADATA_FIELDS,
-                    tile: AUX_KERNEL_TILE,
-                },
+                &plan,
                 output,
                 buffer(weight)?,
                 Some(external),
                 buffer(metadata_batch)?,
             )
-            .map_err(error);
-        recorded.map(|()| true)
+            .map_err(error)?;
+        Ok(true)
     }
 
     /// Add each media lane's feature row in one launch; without a feature store the node falls
