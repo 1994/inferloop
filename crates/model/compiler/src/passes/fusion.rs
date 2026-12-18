@@ -121,6 +121,7 @@ pub fn default_rules() -> Vec<Box<dyn FusionRule>> {
         Box::new(GatedProductRule),
         Box::new(LastRowHeadRule),
         Box::new(StreamGateProjectionRule),
+        Box::new(DepthMixNormRule),
         Box::new(NormProjectionRule),
         Box::new(SiblingProjectionRule),
         Box::new(ElementwiseChainRule),
@@ -320,6 +321,41 @@ impl FusionRule for StreamGateProjectionRule {
             inputs: run.inputs(),
             outputs: vec![run.output()],
             kind: FusedRegionKind::StreamGateProjection(gated),
+        })
+    }
+}
+
+struct DepthMixNormRule;
+
+impl FusionRule for DepthMixNormRule {
+    fn name(&self) -> &'static str {
+        "depth_mix_norm"
+    }
+
+    fn try_match(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+        claimed: &[bool],
+    ) -> Option<FusedRegion> {
+        let Some(run @ FusedRun::DepthMixNorm(_)) = FusedRun::at(graph, index) else {
+            return None;
+        };
+        let end = index + run.nodes();
+        if !all_unclaimed(claimed, index..end) {
+            return None;
+        }
+        let inputs = run.inputs();
+        let output = run.output();
+        let FusedRun::DepthMixNorm(mixed) = run else {
+            return None;
+        };
+        Some(FusedRegion {
+            anchor: index,
+            nodes: (index..end).collect(),
+            inputs,
+            outputs: vec![output],
+            kind: FusedRegionKind::DepthMixNorm(mixed),
         })
     }
 }

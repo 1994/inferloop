@@ -573,6 +573,11 @@ impl NodeArgs {
                     "stream gate projection has no fused kernel lowering",
                 ));
             }
+            FusedRun::DepthMixNorm(_) => {
+                return Err(Error::unsupported(
+                    "depth mix norm has no fused kernel lowering",
+                ));
+            }
             FusedRun::SigmoidGatedNorm(norm) => Self::GatedNorm(GatedNormArgs {
                 width,
                 head_dim: word(norm.head_dim)?,

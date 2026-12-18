@@ -183,7 +183,7 @@ fn analyze_region(
             DispatchTrack::TrackAAnchor,
             Some("last_row_head_chain".to_owned()),
         ),
-        FusedRegionKind::StreamGateProjection(_) => (
+        FusedRegionKind::StreamGateProjection(_) | FusedRegionKind::DepthMixNorm(_) => (
             out_elems.saturating_mul(2),
             BoundRegime::Memory,
             DispatchTrack::TrackAAnchor,

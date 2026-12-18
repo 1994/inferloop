@@ -101,7 +101,6 @@ DFLASH2_IMPORTERS = {
 FUSION_DISPATCHERS = {
     "resident/capture.rs:record_run": {
         "record_dense_group",
-        "record_normed_mix",
         "record_normed_group",
         "record_moe_fused_run",
         "record_hc_fused_run",
@@ -127,7 +126,6 @@ FUSION_MATCHER_INPUT = re.compile(
 FUSION_DRIVERS = {"resident/capture.rs:record_program", *FUSION_DISPATCHERS}
 FUSION_MATCHER_FUNCTIONS = {
     "resident/capture_block_residual.rs:record_attention_inputs",
-    "resident/capture_block_residual.rs:record_normed_mix",
     "resident/capture_hyper_connection.rs:record_hc_fused_run",
     "resident/capture_hyper_connection.rs:try_record_hc_gated_add_scatter",
     "resident/capture_hyper_connection.rs:try_record_hc_scale_split_silu",

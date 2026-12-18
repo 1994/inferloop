@@ -406,3 +406,42 @@ fn partitioner_recognizes_stream_gate_projection() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn partitioner_recognizes_depth_mix_norm() -> Result<()> {
+    let mut b = GraphBuilder::new();
+    let query = b.weight("query", &[16])?;
+    let source = b.weight("source", &[16])?;
+    let weight = b.weight("norm", &[16])?;
+    let mixed = b.push(
+        Some(0),
+        TensorOp::DepthMix {
+            queries: 1,
+            hidden: 16,
+            epsilon: 1e-6,
+        },
+        vec![query, source],
+        16,
+    )?;
+    let out = b.push(
+        Some(0),
+        TensorOp::Norm {
+            epsilon: 1e-6,
+            offset: 0.0,
+            head_dim: 16,
+        },
+        vec![mixed, weight],
+        16,
+    )?;
+    let graph = b.finish(out, None)?;
+    let (plan, _) = plan_graph(None, &graph, &PrecisionPlan::f32(), &device_caps())?;
+    let step = plan.step_at(0).expect("depth mix norm anchor at node 0");
+    match &step.step {
+        PlanStep::Fused(region) => {
+            assert_eq!(region.kind_label(), "depth_mix_norm");
+            assert_eq!(region.nodes, vec![0, 1]);
+        }
+        PlanStep::Single { .. } => panic!("expected DepthMixNorm at node 0"),
+    }
+    Ok(())
+}
