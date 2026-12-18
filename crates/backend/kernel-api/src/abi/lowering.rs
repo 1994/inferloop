@@ -593,6 +593,11 @@ impl NodeArgs {
                     "expert down combine has no fused kernel lowering",
                 ));
             }
+            FusedRun::ExpertSwiGLU(_) => {
+                return Err(Error::unsupported(
+                    "expert swiglu has no fused kernel lowering",
+                ));
+            }
             FusedRun::SigmoidGatedNorm(norm) => Self::GatedNorm(GatedNormArgs {
                 width,
                 head_dim: word(norm.head_dim)?,

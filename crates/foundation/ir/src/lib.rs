@@ -45,8 +45,9 @@ pub use execution::{
     TaskOutput,
 };
 pub use fusion::{
-    DepthMixNorm, ExpertDownCombine, FusedRun, GateActivation, GatedAddScatter, GatedProduct,
-    ScalePairSilu, ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm, StreamGateProjection,
+    DepthMixNorm, ExpertDownCombine, ExpertSwiGLU, FusedRun, GateActivation, GatedAddScatter,
+    GatedProduct, ScalePairSilu, ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm,
+    StreamGateProjection,
 };
 pub use hardware::{
     AffineFormat, BackendFormats, BackendKind, BackendRequirements, CapabilityRequirements,
@@ -88,10 +89,9 @@ pub use topology::{
 };
 pub use workload::{
     DecisionAnswer, DecisionQuestion, DecisionReadout, DecisionSchema, FeaturePlan, Pooling,
-    RankedDocument, SpeculationPlan, Workload, WorkloadOutput, WorkloadPlan,
+    RankedDocument, SharedOutput, SpeculationPlan, Workload, WorkloadOutput, WorkloadPlan,
 };
 mod buffer;
-pub use buffer::SharedOutput;
 pub use state_recipe::{
     StateExtent, StateLayout, StateMemory, StateRecipe, StateRecipeOptions, StateRegion,
     StateRegionKind, StateRegionLayout, StateReset,

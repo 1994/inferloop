@@ -125,6 +125,7 @@ pub fn default_rules() -> Vec<Box<dyn FusionRule>> {
         Box::new(GatedAddScatterRule),
         Box::new(ScaleSiluRule),
         Box::new(ExpertDownCombineRule),
+        Box::new(ExpertSwiGLURule),
         Box::new(NormProjectionRule),
         Box::new(SiblingProjectionRule),
         Box::new(ElementwiseChainRule),
@@ -454,19 +455,54 @@ impl FusionRule for ExpertDownCombineRule {
         claimed: &[bool],
     ) -> Option<FusedRegion> {
         let run = FusedRun::at(graph, index)?;
-        let FusedRun::ExpertDownCombine(combine) = run else {
-            return None;
-        };
-        let end = index + 2;
+        let end = index + run.nodes();
         if !all_unclaimed(claimed, index..end) {
             return None;
         }
+        let inputs = run.inputs();
+        let outputs = run.outputs();
+        let FusedRun::ExpertDownCombine(combine) = run else {
+            return None;
+        };
         Some(FusedRegion {
             anchor: index,
             nodes: (index..end).collect(),
-            inputs: vec![combine.input, combine.routes, combine.bank],
-            outputs: vec![combine.output],
+            inputs,
+            outputs,
             kind: FusedRegionKind::ExpertDownCombine(combine),
+        })
+    }
+}
+
+struct ExpertSwiGLURule;
+
+impl FusionRule for ExpertSwiGLURule {
+    fn name(&self) -> &'static str {
+        "expert_swiglu"
+    }
+
+    fn try_match(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+        claimed: &[bool],
+    ) -> Option<FusedRegion> {
+        let run = FusedRun::at(graph, index)?;
+        let end = index + run.nodes();
+        if !all_unclaimed(claimed, index..end) {
+            return None;
+        }
+        let inputs = run.inputs();
+        let outputs = run.outputs();
+        let FusedRun::ExpertSwiGLU(swiglu) = run else {
+            return None;
+        };
+        Some(FusedRegion {
+            anchor: index,
+            nodes: (index..end).collect(),
+            inputs,
+            outputs,
+            kind: FusedRegionKind::ExpertSwiGLU(swiglu),
         })
     }
 }

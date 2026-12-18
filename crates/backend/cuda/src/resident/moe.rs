@@ -274,49 +274,16 @@ impl Capture<'_> {
         index: usize,
         initial_compaction: RouteCompaction,
     ) -> Result<Option<(TensorId, RouteCompaction)>> {
-        let Some([gate_n, up_n, silu_n, mul_n]) =
-            graph.nodes.get(index..index + SWIGLU_FUSED_NODES)
-        else {
+        let Some(fused) = FusedRun::at(graph, index) else {
             return Ok(None);
         };
-        let TensorOp::ExpertLinear {
-            experts,
-            active,
-            input,
-            output: rows,
-            routed_input,
-        } = gate_n.op
-        else {
+        let FusedRun::ExpertSwiGLU(run) = &fused else {
             return Ok(None);
         };
-        if up_n.op != gate_n.op
-            || silu_n.op != TensorOp::Silu
-            || mul_n.op != TensorOp::Multiply
-            || gate_n.inputs[0] != up_n.inputs[0]
-            || gate_n.inputs[1] != up_n.inputs[1]
-        {
-            return Ok(None);
-        }
-        let (gate_out, up_out, silu_out, prod_out) = (
-            gate_n.outputs[0],
-            up_n.outputs[0],
-            silu_n.outputs[0],
-            mul_n.outputs[0],
-        );
-        if silu_n.inputs != [gate_out] || mul_n.inputs != [silu_out, up_out] {
-            return Ok(None);
-        }
-        let last = index + SWIGLU_FUSED_NODES - 1;
-        if ![gate_out, up_out, silu_out]
-            .into_iter()
-            .all(|id| tensor_dead_by(graph, id, last))
-        {
-            return Ok(None);
-        }
-        let Some(gate_bank) = self.weights.expert_banks.get(&gate_n.inputs[2]) else {
+        let Some(gate_bank) = self.weights.expert_banks.get(&run.gate_weights[0]) else {
             return Ok(None);
         };
-        let Some(up_bank) = self.weights.expert_banks.get(&up_n.inputs[2]) else {
+        let Some(up_bank) = self.weights.expert_banks.get(&run.up_weights[0]) else {
             return Ok(None);
         };
         let gate_w = gate_bank
@@ -324,15 +291,15 @@ impl Capture<'_> {
             .expert_weight(gate_bank.quantized_inputs)?;
         let up_w = up_bank.projection.expert_weight(up_bank.quantized_inputs)?;
         let plan = ExpertPlan {
-            experts,
-            active,
-            rows,
-            input,
-            routed_input,
+            experts: run.experts,
+            active: run.active,
+            rows: run.rows,
+            input: run.expert_input,
+            routed_input: run.routed_input,
         };
-        let out = self.arena.activation(prod_out).map_err(error)?;
-        let x = self.input_buffer(gate_n.inputs[0])?;
-        let routes = self.input_buffer(gate_n.inputs[1])?;
+        let out = self.arena.activation(run.output).map_err(error)?;
+        let x = self.input_buffer(run.input)?;
+        let routes = self.input_buffer(run.routes)?;
         let scratch = self.nvfp4.dense_split_scratch()?;
         let outcome = self
             .weights
@@ -349,9 +316,9 @@ impl Capture<'_> {
             .map_err(error)?;
         Ok(match outcome {
             ExpertSwigluRecorded::Unsupported => None,
-            ExpertSwigluRecorded::Standard => Some((gate_n.inputs[1], RouteCompaction::Compact)),
+            ExpertSwigluRecorded::Standard => Some((run.routes, RouteCompaction::Compact)),
             ExpertSwigluRecorded::GroupedCompacted => {
-                Some((gate_n.inputs[1], RouteCompaction::ReuseScratch))
+                Some((run.routes, RouteCompaction::ReuseScratch))
             }
         })
     }
@@ -368,7 +335,7 @@ impl Capture<'_> {
         let FusedRun::ExpertDownCombine(run) = &fused else {
             return Ok(0);
         };
-        let Some(bank) = self.weights.expert_banks.get(&run.bank) else {
+        let Some(bank) = self.weights.expert_banks.get(&run.weights[0]) else {
             return Ok(0);
         };
         let weight = bank.projection.expert_weight(bank.quantized_inputs)?;
@@ -439,13 +406,6 @@ impl Capture<'_> {
             )
             .map_err(error)
     }
-}
-
-fn tensor_dead_by(graph: &DataflowGraph, id: TensorId, last_node: usize) -> bool {
-    graph
-        .lifetimes
-        .iter()
-        .any(|lifetime| lifetime.tensor == id && lifetime.last_node <= last_node)
 }
 
 pub(super) fn validate_node(

@@ -506,6 +506,7 @@ fn partitioner_recognizes_expert_down_combine() -> Result<()> {
     let input = b.weight("input", &[16])?;
     let routes = b.weight("routes", &[4])?;
     let bank = b.weight("bank", &[16])?;
+    let bank_b = b.weight("bank_b", &[16])?;
     let down = b.push(
         Some(0),
         TensorOp::ExpertLinear {
@@ -515,7 +516,7 @@ fn partitioner_recognizes_expert_down_combine() -> Result<()> {
             output: 2,
             routed_input: true,
         },
-        vec![input, routes, bank],
+        vec![input, routes, bank, bank_b],
         16,
     )?;
     let out = b.push(
@@ -538,6 +539,44 @@ fn partitioner_recognizes_expert_down_combine() -> Result<()> {
             assert_eq!(region.nodes, vec![0, 1]);
         }
         PlanStep::Single { .. } => panic!("expected ExpertDownCombine at node 0"),
+    }
+    Ok(())
+}
+
+#[test]
+fn partitioner_recognizes_expert_swiglu() -> Result<()> {
+    let mut b = GraphBuilder::new();
+    let input = b.weight("input", &[16])?;
+    let routes = b.weight("routes", &[4])?;
+    let gate_bank = b.weight("gate", &[16])?;
+    let up_bank = b.weight("up", &[16])?;
+    let gate_bank_b = b.weight("gate_b", &[16])?;
+    let up_bank_b = b.weight("up_b", &[16])?;
+    let linear = TensorOp::ExpertLinear {
+        experts: 2,
+        active: 2,
+        input: 1,
+        output: 2,
+        routed_input: true,
+    };
+    let gate = b.push(
+        Some(0),
+        linear.clone(),
+        vec![input, routes, gate_bank, gate_bank_b],
+        16,
+    )?;
+    let up = b.push(Some(0), linear, vec![input, routes, up_bank, up_bank_b], 16)?;
+    let silu = b.push(Some(0), TensorOp::Silu, vec![gate], 16)?;
+    let out = b.push(Some(0), TensorOp::Multiply, vec![silu, up], 16)?;
+    let graph = b.finish(out, None)?;
+    let (plan, _) = plan_graph(None, &graph, &PrecisionPlan::f32(), &device_caps())?;
+    let step = plan.step_at(0).expect("expert swiglu anchor at node 0");
+    match &step.step {
+        PlanStep::Fused(region) => {
+            assert_eq!(region.kind_label(), "expert_swiglu");
+            assert_eq!(region.nodes, vec![0, 1, 2, 3]);
+        }
+        PlanStep::Single { .. } => panic!("expected ExpertSwiGLU at node 0"),
     }
     Ok(())
 }

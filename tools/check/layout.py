@@ -127,7 +127,6 @@ FUSION_MATCHER_FUNCTIONS = {
     "resident/dense_group.rs:record_dense_group",
     "resident/dense_group.rs:record_normed_group",
     "resident/moe.rs:record_moe_fused_run",
-    "resident/moe.rs:try_record_expert_swiglu",
     "resident/moe.rs:try_record_route_swiglu_down",
     "resident/norm_rope.rs:match_graph",
     "resident/norm_rope.rs:match_pair",
