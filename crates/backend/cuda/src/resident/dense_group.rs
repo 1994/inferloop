@@ -163,6 +163,9 @@ impl Capture<'_> {
             }
             _ => return Ok(0),
         };
+        if self.arena.activation_bf16(run.input).is_ok() {
+            return Ok(0);
+        }
         let single = self.single_row_runs_enabled();
         let multi = self.multi_row_runs_enabled();
         if (!single && !multi) || self.weights.constants.contains_key(&run.input) {
@@ -216,6 +219,9 @@ impl Capture<'_> {
             return Ok(0);
         };
         if !self.single_row_runs_enabled() || self.weights.constants.contains_key(&run.input) {
+            return Ok(0);
+        }
+        if self.arena.activation_bf16(run.input).is_ok() {
             return Ok(0);
         }
         let first = self.arena.activation(run.input).map_err(error)?;

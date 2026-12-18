@@ -647,7 +647,9 @@ impl Capture<'_> {
     /// Width-1 and verification-width projection: per-lane input tensor.
     /// Prefill width 32 linear nodes never reach here; see `prefill_projection`.
     fn linear(&mut self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
-        if let Ok(input) = self.arena.activation_bf16(node.inputs[0]) {
+        if !self.weights.constants.contains_key(&node.inputs[0])
+            && let Ok(input) = self.input_buffer_bf16(node.inputs[0])
+        {
             let weights = self
                 .weights
                 .projections
