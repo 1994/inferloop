@@ -104,6 +104,7 @@ impl RankGroup {
             return;
         };
         let outputs = if control.fail_poll.load(Ordering::Acquire) {
+            let _ = self.ranks[index].poll(rank_ticket);
             Err(Error::new(
                 ErrorCode::Backend,
                 format!("rank {index} failed"),
