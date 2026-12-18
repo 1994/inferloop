@@ -1094,6 +1094,35 @@ pub trait State: Send + Sync {
         Err(unsupported("State::binary"))
     }
 
+    /// BF16 unary activation, computed in F32 and rounded back to BF16.
+    /// # Errors
+    /// Fails when the launch is rejected.
+    fn unary_bf16(
+        &self,
+        recording: &Recording<'_>,
+        op: UnaryOp,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, op, out, x);
+        Err(unsupported("State::unary_bf16"))
+    }
+
+    /// BF16 binary elementwise op, computed in F32 and rounded back to BF16.
+    /// # Errors
+    /// Fails when the launch is rejected.
+    fn binary_bf16(
+        &self,
+        recording: &Recording<'_>,
+        op: BinaryOp,
+        out: Buffer<'_, Bf16>,
+        a: Buffer<'_, Bf16>,
+        b: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, op, out, a, b);
+        Err(unsupported("State::binary_bf16"))
+    }
+
     /// `out = x`.
     /// # Errors
     /// Fails when the buffers differ in length, or the launch is rejected.

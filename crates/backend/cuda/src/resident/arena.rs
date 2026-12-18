@@ -543,6 +543,22 @@ impl SlotMemory {
         memory.buffer().slice(self.offset..self.offset + self.len)
     }
 
+    /// Element dtype of this slot.
+    #[must_use]
+    pub(crate) const fn dtype(&self) -> ActivationDtype {
+        self.memory.dtype()
+    }
+
+    /// The memory as a BF16 kernel operand.
+    /// # Errors
+    /// Rejects an F32 slot or an invalid slice.
+    pub(crate) fn buffer_bf16(&self) -> Result<Buffer<'_, Bf16>> {
+        let memory = self.memory.bf16()?;
+        memory
+            .bf16_buffer()
+            .slice(self.offset..self.offset + self.len)
+    }
+
     #[must_use]
     pub(crate) const fn len(&self) -> usize {
         self.len
@@ -577,6 +593,13 @@ impl SlotStorage {
         match self {
             Self::F32(memory) => memory.len(),
             Self::Bf16(memory) => memory.len(),
+        }
+    }
+
+    const fn dtype(&self) -> ActivationDtype {
+        match self {
+            Self::F32(_) => ActivationDtype::F32,
+            Self::Bf16(_) => ActivationDtype::Bf16,
         }
     }
 

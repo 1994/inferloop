@@ -1292,6 +1292,37 @@ __global__ void core_unary(
     out[idx] = (op == 0) ? (val / denom) : (1.0f / denom);
 }
 
+__global__ void core_unary_bf16(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    int len,
+    int op) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
+    if (idx >= len) {
+        return;
+    }
+    const float val = __bfloat162float(x[idx]);
+    const float denom = 1.0f + expf(-val);
+    out[idx] = __float2bfloat16((op == 0) ? (val / denom) : (1.0f / denom));
+}
+
+__global__ void core_binary_bf16(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b,
+    int len,
+    int op) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
+    if (idx >= len) {
+        return;
+    }
+    const float av = __bfloat162float(a[idx]);
+    const float bv = __bfloat162float(b[idx]);
+    out[idx] = __float2bfloat16((op == 0) ? (av + bv) : (av * bv));
+}
+
 __global__ void core_binary(
     float* __restrict__ out,
     const float* __restrict__ a,
