@@ -1488,3 +1488,24 @@ fn fatbin_state_bf16_copy_scale_split() {
     })
     .expect("empty bf16 copy");
 }
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_state_bf16_widen_matches_reference() {
+    const LEN: usize = 257;
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let state = &kernels(0).state;
+    let input: Vec<bf16> = (0..LEN)
+        .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.02, -1.0)))
+        .collect();
+    let d_in = device.upload(input.clone()).expect("bf16 in");
+    let d_out = device.zeros::<f32>(LEN).expect("f32 out");
+    run_graph(&device, |rec| {
+        state.widen_bf16(rec, d_out.buffer(), d_in.bf16_buffer())
+    })
+    .expect("bf16 widen");
+    let got = device.read(&d_out).expect("read widen");
+    for (index, (actual, source)) in got.iter().zip(&input).enumerate() {
+        assert_eq!(*actual, source.to_f32(), "bf16 widen index {index}");
+    }
+}
