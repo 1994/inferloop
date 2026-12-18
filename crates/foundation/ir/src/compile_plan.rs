@@ -1,7 +1,7 @@
 //! Compiler-owned graph partition plan, analytical cost classification, and audit report.
 use crate::{
-    DepthMixNorm, GatedAddScatter, GatedProduct, PrecisionPlan, ScalePairSilu, ScaleSplitSilu,
-    ScaledSilu, SigmoidGatedNorm, StreamGateProjection,
+    DepthMixNorm, ExpertDownCombine, GatedAddScatter, GatedProduct, PrecisionPlan, ScalePairSilu,
+    ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm, StreamGateProjection,
 };
 use infer_core::TensorId;
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,7 @@ pub enum FusedRegionKind {
     ScaledSilu(ScaledSilu),
     ScaleSplitSilu(ScaleSplitSilu),
     ScalePairSilu(ScalePairSilu),
+    ExpertDownCombine(ExpertDownCombine),
 }
 
 /// One multi-node region emitted by graph partitioning.
@@ -117,6 +118,7 @@ impl FusedRegion {
             FusedRegionKind::ScaledSilu(_) => "scaled_silu",
             FusedRegionKind::ScaleSplitSilu(_) => "scale_split_silu",
             FusedRegionKind::ScalePairSilu(_) => "scale_pair_silu",
+            FusedRegionKind::ExpertDownCombine(_) => "expert_down_combine",
         }
     }
 }

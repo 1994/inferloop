@@ -45,8 +45,8 @@ pub use execution::{
     TaskOutput,
 };
 pub use fusion::{
-    DepthMixNorm, FusedRun, GateActivation, GatedAddScatter, GatedProduct, ScalePairSilu,
-    ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm, StreamGateProjection,
+    DepthMixNorm, ExpertDownCombine, FusedRun, GateActivation, GatedAddScatter, GatedProduct,
+    ScalePairSilu, ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm, StreamGateProjection,
 };
 pub use hardware::{
     AffineFormat, BackendFormats, BackendKind, BackendRequirements, CapabilityRequirements,

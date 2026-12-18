@@ -15,6 +15,8 @@ const SIGMOID_GATED_NORM_NODES: usize = 3;
 const GATED_ADD_SCATTER_NODES: usize = 4;
 /// Inputs of the closing `StreamScatterAdd` node.
 const STREAM_SCATTER_INPUTS: usize = 3;
+/// Inputs of the routed `ExpertLinear(down)` node.
+const EXPERT_DOWN_INPUTS: usize = 3;
 /// Nodes a [`ScaledSilu`] run covers.
 const SCALED_SILU_NODES: usize = 2;
 /// Nodes a [`ScaleSplitSilu`] or [`ScalePairSilu`] run covers.
@@ -102,6 +104,19 @@ pub struct ScalePairSilu {
     pub scale: f32,
 }
 
+/// Routed `ExpertLinear(down)` followed by `MoeCombine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpertDownCombine {
+    pub experts: usize,
+    pub active: usize,
+    pub rows: usize,
+    pub input: TensorId,
+    pub expert_input: usize,
+    pub routes: TensorId,
+    pub bank: TensorId,
+    pub output: TensorId,
+}
+
 /// `StreamScatterAdd(residual, Add(moe, Scale(shared, Sigmoid(gate))), inject)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatedAddScatter {
@@ -130,6 +145,7 @@ pub enum FusedRun {
     ScaledSilu(ScaledSilu),
     ScaleSplitSilu(ScaleSplitSilu),
     ScalePairSilu(ScalePairSilu),
+    ExpertDownCombine(ExpertDownCombine),
 }
 
 impl FusedRun {
@@ -145,6 +161,7 @@ impl FusedRun {
             Self::scale_split_silu(graph, index).map(Self::ScaleSplitSilu),
             Self::scale_pair_silu(graph, index).map(Self::ScalePairSilu),
             Self::scaled_silu(graph, index).map(Self::ScaledSilu),
+            Self::expert_down_combine(graph, index).map(Self::ExpertDownCombine),
         ];
         candidates.into_iter().flatten().find(|run| {
             graph
@@ -165,6 +182,7 @@ impl FusedRun {
             }
             Self::GatedAddScatter(_) => GATED_ADD_SCATTER_NODES,
             Self::ScaleSplitSilu(_) | Self::ScalePairSilu(_) => SCALE_SILU_NODES,
+            Self::ExpertDownCombine(_) => 2,
         }
     }
 
@@ -190,6 +208,7 @@ impl FusedRun {
             Self::ScaledSilu(run) => vec![run.input],
             Self::ScaleSplitSilu(run) => vec![run.input],
             Self::ScalePairSilu(run) => vec![run.input, run.second_input],
+            Self::ExpertDownCombine(run) => vec![run.input, run.routes, run.bank],
         }
     }
 
@@ -205,6 +224,7 @@ impl FusedRun {
             Self::ScaledSilu(run) => run.output,
             Self::ScaleSplitSilu(run) => run.silu_output,
             Self::ScalePairSilu(run) => run.silu_output,
+            Self::ExpertDownCombine(run) => run.output,
         }
     }
 
@@ -263,6 +283,50 @@ impl FusedRun {
             && width.is_multiple_of(head_dim)
             && elements(graph, run.weight) == Some(head_dim))
         .then_some(run)
+    }
+
+    fn expert_down_combine(graph: &DataflowGraph, index: usize) -> Option<ExpertDownCombine> {
+        let [down, combine] = graph.nodes.get(index..index + 2)? else {
+            return None;
+        };
+        let TensorOp::ExpertLinear {
+            experts,
+            active,
+            input,
+            output: rows,
+            routed_input: true,
+        } = down.op
+        else {
+            return None;
+        };
+        let TensorOp::MoeCombine {
+            active: combine_active,
+            hidden,
+        } = combine.op
+        else {
+            return None;
+        };
+        if combine_active != active
+            || hidden != rows
+            || down.inputs.len() != EXPERT_DOWN_INPUTS
+            || down.outputs.len() != 1
+            || combine.inputs.len() != 2
+            || combine.outputs.len() != 1
+            || combine.inputs[0] != down.outputs[0]
+            || combine.inputs[1] != down.inputs[1]
+        {
+            return None;
+        }
+        Some(ExpertDownCombine {
+            experts,
+            active,
+            rows,
+            input: down.inputs[0],
+            expert_input: input,
+            routes: down.inputs[1],
+            bank: down.inputs[2],
+            output: combine.outputs[0],
+        })
     }
 
     fn gated_add_scatter(graph: &DataflowGraph, index: usize) -> Option<GatedAddScatter> {
@@ -385,6 +449,7 @@ impl FusedRun {
             Self::ScaledSilu(run) => vec![run.output],
             Self::ScaleSplitSilu(run) => vec![run.silu_output, run.split_output],
             Self::ScalePairSilu(run) => vec![run.silu_output, run.pair_output],
+            Self::ExpertDownCombine(run) => vec![run.output],
         }
     }
 
