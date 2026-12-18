@@ -1,15 +1,18 @@
 //! Actual graph-role recorders compared with original Dense MMA and an independent scalar dot.
 use super::{fixture, id};
 use crate::AttentionProfile;
+use crate::device::asynchronous::block_on;
 use crate::device::device_error;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::Graph;
 use crate::mlp::Matrix;
-use crate::resident::NarrowElement;
+use crate::resident::arena::ActivationDtype;
+use crate::resident::batch_projection;
 use crate::resident::buffers::cutile;
 use crate::resident::capture::error as capture_error;
 use crate::resident::prefill_projection::DensePlan;
+use crate::resident::{NarrowElement, nvfp4_gemm};
 use crate::{
     device::CudaDevice,
     mlp::ProjectionWeight,
@@ -51,42 +54,79 @@ struct Fixture {
     shape: [usize; 3],
 }
 
-impl Fixture {
-    fn new(device: &CudaDevice, [lanes, rows, columns]: [usize; 3]) -> TestResult<Self> {
-        let mut graph = fixture(rows, columns);
-        graph
-            .tensors
-            .iter_mut()
-            .find(|s| s.id == id(6))
-            .unwrap()
-            .storage = TensorStorage::Weight {
-            slot: "unused-qkv".into(),
-        };
-        graph.tensors.push(TensorSpec {
-            id: id(11),
-            shape: vec![1, columns],
-            dtype: IrDType::F32,
-            storage: TensorStorage::Weight {
-                slot: "embedding".into(),
-            },
-        });
-        graph.nodes.insert(
-            0,
-            TensorNode {
-                id: OpId::new(4)?,
-                layer: Some(3),
-                op: TensorOp::Embedding,
-                inputs: vec![id(11)],
-                outputs: vec![id(1)],
-                states: Vec::new(),
-            },
-        );
-        graph.hidden = Some(id(3));
-        graph.logits = Some(id(5));
-        let arena = ActivationArena::new_batched(device, &graph, lanes, 16 * 1024 * 1024)?;
-        let input = values(lanes * columns, 17);
+fn upload_fixture_input(
+    device: &CudaDevice,
+    arena: &ActivationArena,
+    input: &[f32],
+    dtype: ActivationDtype,
+) -> TestResult {
+    if dtype == ActivationDtype::Bf16 {
+        let values: Vec<bf16> = input.iter().map(|value| bf16::from_f32(*value)).collect();
+        let source = device.runtime().upload(values)?;
+        device.runtime().enqueue(|transfers| {
+            transfers.copy(arena.activation_bf16(id(1))?, source.bf16_buffer())
+        })?;
+    } else {
         let input_slot = arena.slot(id(1))?;
-        device.copy_host_slice(&mut arena.output(input_slot)?, &input)?;
+        device.copy_host_slice(&mut arena.output(input_slot)?, input)?;
+    }
+    Ok(())
+}
+
+fn fixture_with_embedding(rows: usize, columns: usize) -> TestResult<infer_ir::DataflowGraph> {
+    let mut graph = fixture(rows, columns);
+    graph
+        .tensors
+        .iter_mut()
+        .find(|s| s.id == id(6))
+        .unwrap()
+        .storage = TensorStorage::Weight {
+        slot: "unused-qkv".into(),
+    };
+    graph.tensors.push(TensorSpec {
+        id: id(11),
+        shape: vec![1, columns],
+        dtype: IrDType::F32,
+        storage: TensorStorage::Weight {
+            slot: "embedding".into(),
+        },
+    });
+    graph.nodes.insert(
+        0,
+        TensorNode {
+            id: OpId::new(4)?,
+            layer: Some(3),
+            op: TensorOp::Embedding,
+            inputs: vec![id(11)],
+            outputs: vec![id(1)],
+            states: Vec::new(),
+        },
+    );
+    graph.hidden = Some(id(3));
+    graph.logits = Some(id(5));
+    Ok(graph)
+}
+
+impl Fixture {
+    fn new(device: &CudaDevice, shape: [usize; 3]) -> TestResult<Self> {
+        Self::new_with_dtype(device, shape, ActivationDtype::F32)
+    }
+
+    fn new_with_dtype(
+        device: &CudaDevice,
+        [lanes, rows, columns]: [usize; 3],
+        dtype: ActivationDtype,
+    ) -> TestResult<Self> {
+        let graph = fixture_with_embedding(rows, columns)?;
+        let arena = ActivationArena::new_batched_with_dtype(
+            device,
+            &graph,
+            lanes,
+            16 * 1024 * 1024,
+            dtype,
+        )?;
+        let input = values(lanes * columns, 17);
+        upload_fixture_input(device, &arena, &input, dtype)?;
         let original_weights = [7, 13].map(|salt| {
             values(rows * columns, salt)
                 .into_iter()
@@ -367,6 +407,56 @@ fn graph_derived_gdn_recorders_match_reference_and_performance() -> TestResult {
         [64, 128, 96],
     ] {
         case(&device, shape)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-bench: CUDA release; BF16 dense slot projection capture/replay"]
+fn bf16_dense_slot_projection_matches_reference() -> TestResult {
+    let device = CudaDevice::new(0)?;
+    let fixture = Fixture::new_with_dtype(&device, [3, 5, 32], ActivationDtype::Bf16)?;
+    let mut nvfp4 = nvfp4_gemm::Workspace::new(&device, &fixture.graph, &fixture.weights, &[])?;
+    let graph = device.tile().capture(|scope| {
+        batch_projection::record_slots(
+            scope,
+            &fixture.graph.nodes[1],
+            &fixture.arena,
+            &fixture.weights,
+            &mut nvfp4,
+            None,
+        )?;
+        batch_projection::record_slots(
+            scope,
+            &fixture.graph.nodes[2],
+            &fixture.arena,
+            &fixture.weights,
+            &mut nvfp4,
+            None,
+        )
+    })?;
+    block_on(device.tile().run(graph.launch()))?;
+    let [lanes, rows, columns] = fixture.shape;
+    let input: Vec<bf16> = device.read_buffer(fixture.arena.activation_bf16(id(1))?)?;
+    for (output, weight) in [(3usize, 0usize), (5usize, 1usize)] {
+        let got: Vec<bf16> =
+            device.read_buffer(fixture.arena.activation_bf16(id(output as u64))?)?;
+        for lane in 0..lanes {
+            for row in 0..rows {
+                let mut want = 0.0f32;
+                for column in 0..columns {
+                    want = input[lane * columns + column].to_f32().mul_add(
+                        fixture.original_weights[weight][row * columns + column].to_f32(),
+                        want,
+                    );
+                }
+                let actual = got[lane * rows + row].to_f32();
+                assert!(
+                    (actual - want).abs() <= 0.05,
+                    "bf16 slot projection lane {lane} row {row}: {actual} vs {want}"
+                );
+            }
+        }
     }
     Ok(())
 }
