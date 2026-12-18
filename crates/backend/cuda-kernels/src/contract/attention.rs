@@ -194,6 +194,16 @@ pub struct VerifyDecodeBuffers<'a> {
     pub table: Buffer<'a, i32>,
 }
 
+/// One grouped verification step's BF16 query/output arrows.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifyDecodeBf16Buffers<'a> {
+    pub outputs: [Buffer<'a, Bf16>; VERIFY_LANES],
+    pub queries: [Buffer<'a, Bf16>; VERIFY_LANES],
+    pub metadata: [Buffer<'a, i32>; VERIFY_LANES],
+    pub cache: KvCache<'a>,
+    pub table: Buffer<'a, i32>,
+}
+
 /// One group's control block and page writes across pooled slots.
 #[derive(Clone, Copy, Debug)]
 pub struct PooledAppendBuffers<'a> {
@@ -500,6 +510,20 @@ pub trait Attention: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, query_tile, buffers);
         Err(unsupported("Attention::decode_prefill_tiled"))
+    }
+
+    /// Decode a grouped verification step with BF16 query/output.
+    /// # Errors
+    /// See the trait.
+    fn decode_verify_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: SplitDecodePlan,
+        partials: Partials<'_>,
+        buffers: VerifyDecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, partials, buffers);
+        Err(unsupported("Attention::decode_verify_bf16"))
     }
 
     /// Decode through a split's partials, then merge them.

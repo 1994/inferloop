@@ -7,7 +7,7 @@ use crate::contract::attention::{
     DenseBuffers, DensePlan, GROUPED_ROWS, KvBuffers, KvCache, LanesAppendPlan, LanesDecodePlan,
     Partials, PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan,
     PrefillDecodePlan, STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES,
-    VerifyDecodeBuffers,
+    VerifyDecodeBf16Buffers, VerifyDecodeBuffers,
 };
 use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::catalog::CANONICAL_MAX_HEAD_DIM;
@@ -1143,6 +1143,42 @@ impl Attention for FatbinAttention {
             plan.table_rows,
             plan.table_group,
         )
+    }
+
+    fn decode_verify_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: SplitDecodePlan,
+        partials: Partials<'_>,
+        buffers: VerifyDecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = plan
+            .groups
+            .ok_or_else(|| Error::invalid("grouped BF16 verification requires group count"))?;
+        for lane in 0..VERIFY_LANES {
+            self.record_split_partial_and_merge_bf16(
+                recording,
+                Bf16SplitPlan {
+                    decode: plan.decode,
+                    parts: plan.parts,
+                    lanes: 1,
+                    row_stride: STACKED_ROWS,
+                    row_offset: lane * STACKED_LANE_ROWS,
+                    per_lane: false,
+                    table_rows: 1,
+                    table_group: 1,
+                },
+                partials,
+                DecodeBf16Buffers {
+                    output: buffers.outputs[lane],
+                    query: buffers.queries[lane],
+                    cache: buffers.cache,
+                    metadata: buffers.metadata[lane],
+                    table: buffers.table,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     fn append_pooled(

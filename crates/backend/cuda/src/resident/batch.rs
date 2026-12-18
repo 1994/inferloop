@@ -58,7 +58,7 @@ use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_cuda_kernels::contract::MediaFeatureRowsPlan;
-use infer_cuda_kernels::contract::{DecodePlan, VerifyDecodeBuffers};
+use infer_cuda_kernels::contract::{DecodePlan, VerifyDecodeBf16Buffers, VerifyDecodeBuffers};
 use infer_cuda_kernels::contract::{
     EmbeddingBatchPlan, LMHEAD_MAX_BATCH_ROWS, LastRowsKind, LastRowsPlan, Recording,
 };
@@ -1183,18 +1183,38 @@ impl BatchBuilder<'_> {
             .fp8_states
             .get(&id)
             .ok_or_else(|| error("verification FP8 state"))?;
-        let arena = |lane: usize, id| lanes[lane].arena.activation(id).map_err(error);
         let (query, output) = (node.inputs[0], node.outputs[0]);
+        let decode = DecodePlan {
+            heads: query_heads,
+            kv_heads,
+            dim: head_dim,
+            window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
+            block: KV_BLOCK_TOKENS,
+        };
+        if lanes[0].arena.activation_bf16(output).is_ok() {
+            let arena = |lane: usize, id| lanes[lane].arena.activation_bf16(id).map_err(error);
+            return self.attention.record_verify_bf16(
+                &*self.weights.kernels.attention,
+                scope,
+                decode,
+                &VerifyDecodeBf16Buffers {
+                    outputs: [arena(0, output)?, arena(1, output)?, arena(2, output)?],
+                    queries: [arena(0, query)?, arena(1, query)?, arena(2, query)?],
+                    metadata: [
+                        buffer(&lanes[0].metadata)?,
+                        buffer(&lanes[1].metadata)?,
+                        buffer(&lanes[2].metadata)?,
+                    ],
+                    cache: state.cache(self.weights.kv_scales[&id]),
+                    table: buffer(&self.tables[0])?,
+                },
+            );
+        }
+        let arena = |lane: usize, id| lanes[lane].arena.activation(id).map_err(error);
         self.attention.record_verify(
             &*self.weights.kernels.attention,
             scope,
-            DecodePlan {
-                heads: query_heads,
-                kv_heads,
-                dim: head_dim,
-                window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
-                block: KV_BLOCK_TOKENS,
-            },
+            decode,
             &VerifyDecodeBuffers {
                 outputs: [arena(0, output)?, arena(1, output)?, arena(2, output)?],
                 queries: [arena(0, query)?, arena(1, query)?, arena(2, query)?],
