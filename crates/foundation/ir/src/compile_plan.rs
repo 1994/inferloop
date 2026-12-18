@@ -1,5 +1,8 @@
 //! Compiler-owned graph partition plan, analytical cost classification, and audit report.
-use crate::{DepthMixNorm, GatedProduct, PrecisionPlan, SigmoidGatedNorm, StreamGateProjection};
+use crate::{
+    DepthMixNorm, GatedAddScatter, GatedProduct, PrecisionPlan, SigmoidGatedNorm,
+    StreamGateProjection,
+};
 use infer_core::TensorId;
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +84,7 @@ pub enum FusedRegionKind {
     ElementwiseChain(ElementwiseChain),
     StreamGateProjection(StreamGateProjection),
     DepthMixNorm(DepthMixNorm),
+    GatedAddScatter(GatedAddScatter),
 }
 
 /// One multi-node region emitted by graph partitioning.
@@ -106,6 +110,7 @@ impl FusedRegion {
             FusedRegionKind::ElementwiseChain(_) => "elementwise_chain",
             FusedRegionKind::StreamGateProjection(_) => "stream_gate_projection",
             FusedRegionKind::DepthMixNorm(_) => "depth_mix_norm",
+            FusedRegionKind::GatedAddScatter(_) => "gated_add_scatter",
         }
     }
 }

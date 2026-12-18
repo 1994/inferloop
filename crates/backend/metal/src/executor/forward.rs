@@ -202,7 +202,8 @@ impl MetalBackend {
             | FusedRegionKind::SiblingProjections(_)
             | FusedRegionKind::ElementwiseChain(_)
             | FusedRegionKind::StreamGateProjection(_)
-            | FusedRegionKind::DepthMixNorm(_) => {
+            | FusedRegionKind::DepthMixNorm(_)
+            | FusedRegionKind::GatedAddScatter(_) => {
                 for &member in &region.nodes {
                     prepared.push(self.prepare_node(&self.executor.graph.nodes[member], pages)?);
                 }

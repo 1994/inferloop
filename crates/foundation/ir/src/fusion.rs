@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 const GATED_PRODUCT_NODES: usize = 2;
 /// Nodes a [`SigmoidGatedNorm`] run covers: the norm, the sigmoid and the product.
 const SIGMOID_GATED_NORM_NODES: usize = 3;
+/// Nodes a [`GatedAddScatter`] run covers.
+const GATED_ADD_SCATTER_NODES: usize = 4;
+/// Inputs of the closing `StreamScatterAdd` node.
+const STREAM_SCATTER_INPUTS: usize = 3;
 
 /// The activation a gate applies before it scales its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +70,18 @@ pub struct DepthMixNorm {
     pub head_dim: usize,
 }
 
+/// `StreamScatterAdd(residual, Add(moe, Scale(shared, Sigmoid(gate))), inject)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatedAddScatter {
+    pub gate: TensorId,
+    pub shared: TensorId,
+    pub moe: TensorId,
+    pub residual: TensorId,
+    pub inject: TensorId,
+    pub output: TensorId,
+    pub streams: usize,
+}
+
 /// A fused run of graph nodes and the tensors it reads and writes.
 ///
 /// The run's intermediate tensors have no reader after it, so a fused kernel writes only
@@ -78,6 +94,7 @@ pub enum FusedRun {
     SigmoidGatedNorm(SigmoidGatedNorm),
     StreamGateProjection(StreamGateProjection),
     DepthMixNorm(DepthMixNorm),
+    GatedAddScatter(GatedAddScatter),
 }
 
 impl FusedRun {
@@ -88,7 +105,8 @@ impl FusedRun {
             .map(Self::SigmoidGatedNorm)
             .or_else(|| Self::gated_product(graph, index).map(Self::GatedProduct))
             .or_else(|| Self::stream_gate_projection(graph, index).map(Self::StreamGateProjection))
-            .or_else(|| Self::depth_mix_norm(graph, index).map(Self::DepthMixNorm))?;
+            .or_else(|| Self::depth_mix_norm(graph, index).map(Self::DepthMixNorm))
+            .or_else(|| Self::gated_add_scatter(graph, index).map(Self::GatedAddScatter))?;
         let members = graph.nodes.get(index..index + run.nodes())?;
         run.closed(graph, index, members).then_some(run)
     }
@@ -100,6 +118,7 @@ impl FusedRun {
             Self::GatedProduct(_) => GATED_PRODUCT_NODES,
             Self::SigmoidGatedNorm(_) => SIGMOID_GATED_NORM_NODES,
             Self::StreamGateProjection(_) | Self::DepthMixNorm(_) => 2,
+            Self::GatedAddScatter(_) => GATED_ADD_SCATTER_NODES,
         }
     }
 
@@ -119,6 +138,9 @@ impl FusedRun {
                 inputs.push(run.weight);
                 inputs
             }
+            Self::GatedAddScatter(run) => {
+                vec![run.gate, run.shared, run.moe, run.residual, run.inject]
+            }
         }
     }
 
@@ -130,6 +152,7 @@ impl FusedRun {
             Self::SigmoidGatedNorm(run) => run.output,
             Self::StreamGateProjection(run) => run.output,
             Self::DepthMixNorm(run) => run.output,
+            Self::GatedAddScatter(run) => run.output,
         }
     }
 
@@ -188,6 +211,42 @@ impl FusedRun {
             && width.is_multiple_of(head_dim)
             && elements(graph, run.weight) == Some(head_dim))
         .then_some(run)
+    }
+
+    fn gated_add_scatter(graph: &DataflowGraph, index: usize) -> Option<GatedAddScatter> {
+        let [sig, scale, add, scatter] = graph.nodes.get(index..index + GATED_ADD_SCATTER_NODES)?
+        else {
+            return None;
+        };
+        let TensorOp::StreamScatterAdd { streams } = scatter.op else {
+            return None;
+        };
+        if sig.op != TensorOp::Sigmoid
+            || scale.op != TensorOp::Scale
+            || add.op != TensorOp::Add
+            || sig.inputs.len() != 1
+            || sig.outputs.len() != 1
+            || scale.inputs.len() != 2
+            || scale.outputs.len() != 1
+            || add.inputs.len() != 2
+            || add.outputs.len() != 1
+            || scatter.inputs.len() != STREAM_SCATTER_INPUTS
+            || scatter.outputs.len() != 1
+            || scale.inputs[1] != sig.outputs[0]
+            || add.inputs[1] != scale.outputs[0]
+            || scatter.inputs[1] != add.outputs[0]
+        {
+            return None;
+        }
+        Some(GatedAddScatter {
+            gate: sig.inputs[0],
+            shared: scale.inputs[0],
+            moe: add.inputs[0],
+            residual: scatter.inputs[0],
+            inject: scatter.inputs[2],
+            output: scatter.outputs[0],
+            streams,
+        })
     }
 
     fn depth_mix_norm(graph: &DataflowGraph, index: usize) -> Option<DepthMixNorm> {

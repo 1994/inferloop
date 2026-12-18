@@ -578,6 +578,11 @@ impl NodeArgs {
                     "depth mix norm has no fused kernel lowering",
                 ));
             }
+            FusedRun::GatedAddScatter(_) => {
+                return Err(Error::unsupported(
+                    "gated add scatter has no fused kernel lowering",
+                ));
+            }
             FusedRun::SigmoidGatedNorm(norm) => Self::GatedNorm(GatedNormArgs {
                 width,
                 head_dim: word(norm.head_dim)?,

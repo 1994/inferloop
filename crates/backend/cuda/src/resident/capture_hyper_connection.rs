@@ -12,10 +12,6 @@ use infer_ir::{DataflowGraph, FusedRun, GateActivation, GatedProduct, TensorNode
 
 /// Nodes covered by the fused `[ScaleConst, Split, Silu]` or `[ScaleConst, Silu, ScaleConst]` run.
 const SCALE_SPLIT_SILU_NODES: usize = 3;
-/// Nodes covered by the fused `[Sigmoid, Scale, Add, StreamScatterAdd]` shared-expert run.
-const GATED_ADD_SCATTER_NODES: usize = 4;
-/// Input count of `TensorOp::StreamScatterAdd` (`residual`, `block_out`, `inject`).
-const SCATTER_INPUTS: usize = 3;
 
 impl Capture<'_> {
     /// Rows one launch addresses: a per-lane capture one, every other mode all of the slot's.
@@ -212,45 +208,19 @@ impl Capture<'_> {
         graph: &DataflowGraph,
         index: usize,
     ) -> Result<usize> {
-        let Some([sig_n, scale_n, add_n, scatter_n]) =
-            graph.nodes.get(index..index + GATED_ADD_SCATTER_NODES)
-        else {
+        let Some(fused) = FusedRun::at(graph, index) else {
             return Ok(0);
         };
-        let &TensorOp::StreamScatterAdd { streams } = &scatter_n.op else {
+        let FusedRun::GatedAddScatter(run) = &fused else {
             return Ok(0);
         };
-        if sig_n.op != TensorOp::Sigmoid
-            || scale_n.op != TensorOp::Scale
-            || add_n.op != TensorOp::Add
-        {
-            return Ok(0);
-        }
-        let (sig_out, scaled_out, add_out) =
-            (sig_n.outputs[0], scale_n.outputs[0], add_n.outputs[0]);
-        if scale_n.inputs.len() != 2
-            || scale_n.inputs[1] != sig_out
-            || add_n.inputs.len() != 2
-            || add_n.inputs[1] != scaled_out
-            || scatter_n.inputs.len() != SCATTER_INPUTS
-            || scatter_n.inputs[1] != add_out
-        {
-            return Ok(0);
-        }
-        let last = index + GATED_ADD_SCATTER_NODES - 1;
-        if ![sig_out, scaled_out, add_out]
-            .into_iter()
-            .all(|id| hc_dead_by(graph, id, last))
-        {
-            return Ok(0);
-        }
         let rows = self.hc_rows();
-        let moe_out = self.input_buffer(add_n.inputs[0])?;
-        let shexp_out = self.input_buffer(scale_n.inputs[0])?;
-        let shexp_gate = self.input_buffer(sig_n.inputs[0])?;
-        let residual = self.input_buffer(scatter_n.inputs[0])?;
-        let inject = self.input_buffer(scatter_n.inputs[2])?;
-        let out = self.arena.activation(scatter_n.outputs[0]).map_err(error)?;
+        let moe_out = self.input_buffer(run.moe)?;
+        let shexp_out = self.input_buffer(run.shared)?;
+        let shexp_gate = self.input_buffer(run.gate)?;
+        let residual = self.input_buffer(run.residual)?;
+        let inject = self.input_buffer(run.inject)?;
+        let out = self.arena.activation(run.output).map_err(error)?;
         let hidden = moe_out.len() / rows;
         self.weights
             .kernels
@@ -265,12 +235,12 @@ impl Capture<'_> {
                 inject,
                 StreamShape {
                     rows,
-                    streams,
+                    streams: run.streams,
                     width: hidden,
                 },
             )
             .map_err(error)?;
-        Ok(GATED_ADD_SCATTER_NODES)
+        Ok(fused.nodes())
     }
 
     fn try_record_gated_rms_norm_sigmoid(

@@ -2,8 +2,8 @@
 //! of the nodes it covers.
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
-    DType, DataflowGraph, DepthMixNorm, FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm,
-    StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
+    DType, DataflowGraph, DepthMixNorm, FusedRun, GateActivation, GatedAddScatter, GatedProduct,
+    SigmoidGatedNorm, StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
 
 const WIDTH: usize = 16;
@@ -351,6 +351,63 @@ fn a_multi_query_depth_mix_or_live_gate_does_not_fuse() -> Result<()> {
         WIDTH,
     )?;
     let result = graph.node(TensorOp::Add, &[output, mixed], WIDTH)?;
+    assert_eq!(FusedRun::at(&graph.finish(result)?, 0), None);
+    Ok(())
+}
+
+#[test]
+fn a_gated_add_scatter_fuses_while_its_intermediates_are_dead() -> Result<()> {
+    let mut graph = Graph::default();
+    let (gate, shared, moe, residual, inject) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let sig = graph.node(TensorOp::Sigmoid, &[gate], WIDTH)?;
+    let scaled = graph.node(TensorOp::Scale, &[shared, sig], WIDTH)?;
+    let sum = graph.node(TensorOp::Add, &[moe, scaled], WIDTH)?;
+    let output = graph.node(
+        TensorOp::StreamScatterAdd { streams: 2 },
+        &[residual, sum, inject],
+        WIDTH,
+    )?;
+    let graph = graph.finish(output)?;
+    assert_eq!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::GatedAddScatter(GatedAddScatter {
+            gate,
+            shared,
+            moe,
+            residual,
+            inject,
+            output,
+            streams: 2,
+        }))
+    );
+    assert_eq!(
+        FusedRun::at(&graph, 0).map(|run| (run.nodes(), run.inputs())),
+        Some((4, vec![gate, shared, moe, residual, inject]))
+    );
+
+    let mut graph = Graph::default();
+    let (gate, shared, moe, residual, inject) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let sig = graph.node(TensorOp::Sigmoid, &[gate], WIDTH)?;
+    let scaled = graph.node(TensorOp::Scale, &[shared, sig], WIDTH)?;
+    let sum = graph.node(TensorOp::Add, &[moe, scaled], WIDTH)?;
+    let output = graph.node(
+        TensorOp::StreamScatterAdd { streams: 2 },
+        &[residual, sum, inject],
+        WIDTH,
+    )?;
+    let result = graph.node(TensorOp::Add, &[output, sig], WIDTH)?;
     assert_eq!(FusedRun::at(&graph.finish(result)?, 0), None);
     Ok(())
 }

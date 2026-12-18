@@ -45,7 +45,8 @@ pub use execution::{
     TaskOutput,
 };
 pub use fusion::{
-    DepthMixNorm, FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm, StreamGateProjection,
+    DepthMixNorm, FusedRun, GateActivation, GatedAddScatter, GatedProduct, SigmoidGatedNorm,
+    StreamGateProjection,
 };
 pub use hardware::{
     AffineFormat, BackendFormats, BackendKind, BackendRequirements, CapabilityRequirements,
@@ -95,6 +96,5 @@ pub use state_recipe::{
     StateExtent, StateLayout, StateMemory, StateRecipe, StateRecipeOptions, StateRegion,
     StateRegionKind, StateRegionLayout, StateReset,
 };
-
 #[cfg(test)]
 mod tests;
