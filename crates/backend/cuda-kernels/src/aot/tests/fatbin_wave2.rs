@@ -1416,3 +1416,75 @@ fn fatbin_state_bf16_ops() {
     })
     .expect("empty bf16 binary");
 }
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_state_bf16_copy_scale_split() {
+    const LEN: usize = 257;
+    const ROWS: usize = 3;
+    const WIDTH: usize = 4;
+    const STRIDE: usize = 8;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let state = &kernels(0).state;
+    let input: Vec<bf16> = (0..LEN)
+        .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.02, -1.0)))
+        .collect();
+    let d_in = device.upload(input.clone()).expect("bf16 in");
+    let d_out = device.zeros::<bf16>(LEN).expect("bf16 out");
+    run_graph(&device, |rec| {
+        state.copy_bf16(rec, d_out.bf16_buffer(), d_in.bf16_buffer())
+    })
+    .expect("bf16 copy");
+    assert_eq!(device.read(&d_out).expect("read copy"), input);
+
+    let scalar = 1.5f32;
+    let d_scalar = device.upload(vec![scalar]).expect("scalar");
+    run_graph(&device, |rec| {
+        state.scale_bf16(
+            rec,
+            d_out.bf16_buffer(),
+            d_in.bf16_buffer(),
+            d_scalar.buffer(),
+        )
+    })
+    .expect("bf16 scale");
+    let got = device.read(&d_out).expect("read scale");
+    for (index, (value, source)) in got.iter().zip(&input).enumerate() {
+        let reference = bf16::from_f32(source.to_f32() * scalar);
+        assert_eq!(*value, reference, "bf16 scale index {index}");
+    }
+
+    let split_in: Vec<bf16> = (0..ROWS * STRIDE)
+        .map(|i| bf16::from_f32(idx_f32(i)))
+        .collect();
+    let d_split_in = device.upload(split_in.clone()).expect("split in");
+    let d_split_out = device.zeros::<bf16>(ROWS * WIDTH).expect("split out");
+    let plan = SplitPlan {
+        rows: ROWS,
+        stride: STRIDE,
+        width: WIDTH,
+        part: 1,
+    };
+    run_graph(&device, |rec| {
+        state.split_bf16(
+            rec,
+            &plan,
+            d_split_out.bf16_buffer(),
+            d_split_in.bf16_buffer(),
+        )
+    })
+    .expect("bf16 split");
+    let got = device.read(&d_split_out).expect("read split");
+    for row in 0..ROWS {
+        for col in 0..WIDTH {
+            assert_eq!(got[row * WIDTH + col], split_in[row * STRIDE + WIDTH + col]);
+        }
+    }
+
+    let d_empty = device.zeros::<bf16>(0).expect("empty copy out");
+    run_graph(&device, |rec| {
+        state.copy_bf16(rec, d_empty.bf16_buffer(), d_empty.bf16_buffer())
+    })
+    .expect("empty bf16 copy");
+}

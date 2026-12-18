@@ -1123,6 +1123,48 @@ pub trait State: Send + Sync {
         Err(unsupported("State::binary_bf16"))
     }
 
+    /// BF16 copy.
+    /// # Errors
+    /// Fails when the buffers differ in length, or the launch is rejected.
+    fn copy_bf16(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, out, x);
+        Err(unsupported("State::copy_bf16"))
+    }
+
+    /// BF16 scale by an F32 scalar.
+    /// # Errors
+    /// Fails when the buffers differ in length, the scalar is empty, or the launch is rejected.
+    fn scale_bf16(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        scalar: Buffer<'_, f32>,
+    ) -> Result<()> {
+        let _ = (recording, out, x, scalar);
+        Err(unsupported("State::scale_bf16"))
+    }
+
+    /// BF16 tiled split.
+    /// # Errors
+    /// Fails when the split plan is invalid, the buffers disagree with it, or the launch is
+    /// rejected.
+    fn split_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &SplitPlan,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, plan, out, x);
+        Err(unsupported("State::split_bf16"))
+    }
+
     /// `out = x`.
     /// # Errors
     /// Fails when the buffers differ in length, or the launch is rejected.

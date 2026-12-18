@@ -190,6 +190,118 @@ impl State for FatbinState {
         )
     }
 
+    fn copy_bf16(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let len = out.len();
+        let _ = x.require("state copy bf16 input", len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        recording.retain(out);
+        recording.retain(x);
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_copy_bf16")?;
+        let blocks = u32_of(len.div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::I32(idx(len)?),
+            ],
+        )
+    }
+
+    fn scale_bf16(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        scalar: Buffer<'_, f32>,
+    ) -> Result<()> {
+        let len = out.len();
+        let _ = x.require("state scale bf16 input", len)?;
+        if scalar.is_empty() {
+            return Err(Error::invalid("state scale bf16 scalar empty"));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        recording.retain(out);
+        recording.retain(x);
+        recording.retain(scalar);
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_scale_bf16")?;
+        let blocks = u32_of(len.div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::buffer(scalar),
+                Argument::I32(idx(len)?),
+            ],
+        )
+    }
+
+    fn split_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &SplitPlan,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let SplitPlan {
+            rows,
+            stride,
+            width,
+            part,
+        } = *plan;
+        if rows == 0 || stride == 0 || width == 0 {
+            return Err(Error::invalid("split bf16 extents must be positive"));
+        }
+        let end = part
+            .checked_add(1)
+            .and_then(|next| next.checked_mul(width))
+            .ok_or_else(|| Error::invalid("split bf16 slice overflow"))?;
+        if end > stride {
+            return Err(Error::invalid("split bf16 part outside stride"));
+        }
+        let _ = out.require("split bf16 output", rows * width)?;
+        let _ = x.require("split bf16 input", rows * stride)?;
+        recording.retain(out);
+        recording.retain(x);
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_split_bf16")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(rows)?, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(stride)?),
+                Argument::I32(idx(width)?),
+                Argument::I32(idx(part)?),
+            ],
+        )
+    }
+
     fn media_feature_rows(
         &self,
         recording: &Recording<'_>,
