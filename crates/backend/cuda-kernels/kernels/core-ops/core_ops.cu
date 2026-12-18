@@ -1600,6 +1600,17 @@ __global__ void core_copy_bf16(
     }
 }
 
+__global__ void core_widen_bf16(
+    float* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    int len) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
+    if (idx < len) {
+        out[idx] = __bfloat162float(x[idx]);
+    }
+}
+
 __global__ void core_scale_bf16(
     __nv_bfloat16* __restrict__ out,
     const __nv_bfloat16* __restrict__ x,

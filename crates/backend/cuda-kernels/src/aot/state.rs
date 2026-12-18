@@ -220,6 +220,36 @@ impl State for FatbinState {
         )
     }
 
+    fn widen_bf16(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let len = out.len();
+        let _ = x.require("state widen bf16 input", len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        recording.retain(out);
+        recording.retain(x);
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_widen_bf16")?;
+        let blocks = u32_of(len.div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::I32(idx(len)?),
+            ],
+        )
+    }
+
     fn scale_bf16(
         &self,
         recording: &Recording<'_>,
