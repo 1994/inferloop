@@ -23,8 +23,8 @@ mod workload;
 pub use compile_plan::{
     AnalyticalCost, BoundRegime, CompileReport, CompileWarning, CompiledGraphPlan,
     CompiledRegionSummary, DispatchTrack, ElementwiseChain, FusedRegion, FusedRegionKind,
-    LastRowHeadChain, NormProjectionRun, PassSummary, PlanStep, PlannedStep,
-    SiblingProjectionGroup,
+    LastRowHeadChain, NormProjectionRun, NormRope, NormRopePair, PassSummary, PlanStep,
+    PlannedStep, SiblingProjectionGroup,
 };
 pub use dataflow::{
     BufferLifetime, DataflowGraph, LogScale, RelativeBias, RouteScoring, SparseAttention,
@@ -45,9 +45,9 @@ pub use execution::{
     TaskOutput,
 };
 pub use fusion::{
-    DenseGroup, DepthMixNorm, ExpertDownCombine, ExpertSwiGLU, FusedRun, GateActivation,
-    GatedAddScatter, GatedProduct, NormGroup, RouteExpertSwiGLU, ScalePairSilu, ScaleSplitSilu,
-    ScaledSilu, SigmoidGatedNorm, StreamGateProjection,
+    AttentionInputKind, AttentionInputs, DenseGroup, DepthMixNorm, ExpertDownCombine, ExpertSwiGLU,
+    FusedRun, GateActivation, GatedAddScatter, GatedProduct, NormGroup, RouteExpertSwiGLU,
+    ScalePairSilu, ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm, StreamGateProjection,
 };
 pub use hardware::{
     AffineFormat, BackendFormats, BackendKind, BackendRequirements, CapabilityRequirements,

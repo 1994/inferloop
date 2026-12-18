@@ -603,6 +603,14 @@ impl NodeArgs {
                     "dense group has no fused kernel lowering",
                 ));
             }
+            FusedRun::NormRope(_) => {
+                return Err(Error::unsupported("norm rope has no fused kernel lowering"));
+            }
+            FusedRun::AttentionInputs(_) => {
+                return Err(Error::unsupported(
+                    "attention inputs have no fused kernel lowering",
+                ));
+            }
             FusedRun::RouteExpertSwiGLU(_) => {
                 return Err(Error::unsupported(
                     "route expert swiglu has no fused kernel lowering",

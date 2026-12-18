@@ -16,8 +16,7 @@ use infer_cuda_kernels::contract::{
     GATED_UPDATE_OPERANDS, HeadClip, KvCache, LogGain, MAX_HEAD_CLIPS, MAX_SHORT_CONVS, MixNorm,
     Positions, PrefillAppendPlan, Rows, ShortConv, ShortConvOperands,
 };
-use infer_ir::{DataflowGraph, FusedRun, RouteScoring, TensorNode, TensorOp};
-use std::mem::discriminant;
+use infer_ir::{AttentionInputKind, DataflowGraph, FusedRun, RouteScoring, TensorNode, TensorOp};
 
 impl<'a> Capture<'a> {
     fn block_residual(&self) -> &dyn BlockResidual {
@@ -191,35 +190,33 @@ impl<'a> Capture<'a> {
     /// opens at `index` in one launch, and return how many nodes it recorded; zero when fewer
     /// than two such nodes open there. Convolutions batch only when `stateful` says this capture
     /// owns their histories.
-    pub(super) fn record_attention_inputs(
+    pub(super) fn record_attention_input_batch(
         &self,
         graph: &DataflowGraph,
         index: usize,
         stateful: bool,
     ) -> Result<usize> {
-        let Some(first) = graph.nodes.get(index) else {
+        let Some(fused) = FusedRun::at(graph, index) else {
             return Ok(0);
         };
-        let (limit, same) = match first.op {
-            TensorOp::HeadClip { .. } => (MAX_HEAD_CLIPS, true),
-            TensorOp::ShortConv { .. } if stateful => (MAX_SHORT_CONVS, false),
-            _ => return Ok(0),
+        let FusedRun::AttentionInputs(batch) = &fused else {
+            return Ok(0);
         };
-        if self.mode != CaptureMode::Flat {
+        if self.mode != CaptureMode::Flat
+            || (batch.kind == AttentionInputKind::ShortConv && !stateful)
+        {
             return Ok(0);
         }
-        // A member may not read an earlier member's output.
-        let mut written = Vec::new();
-        let mut run = Vec::new();
-        for node in graph.nodes[index..].iter().take(limit) {
-            let kind = discriminant(&node.op) == discriminant(&first.op);
-            if !kind || node.inputs.iter().any(|id| written.contains(id)) {
-                break;
-            }
-            written.extend(node.outputs.iter().copied());
-            run.push(node);
-        }
-        if run.len() < 2 {
+        let same = batch.kind == AttentionInputKind::HeadClip;
+        let Some(run) = graph.nodes.get(index..index + fused.nodes()) else {
+            return Ok(0);
+        };
+        let limit = if same {
+            MAX_HEAD_CLIPS
+        } else {
+            MAX_SHORT_CONVS
+        };
+        if run.len() < 2 || run.len() > limit {
             return Ok(0);
         }
         let out = |node: &TensorNode| self.arena.activation(node.outputs[0]).map_err(error);
@@ -233,7 +230,7 @@ impl<'a> Capture<'a> {
                 .map_err(error)?;
         } else {
             let mut convolutions = Vec::with_capacity(run.len());
-            for node in &run {
+            for node in run {
                 let TensorOp::ShortConv {
                     channels,
                     dynamic_heads,
