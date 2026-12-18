@@ -1,4 +1,5 @@
 use super::{
+    ActivationDtype,
     arena::SlotMemory,
     attention_lowering::{Lowering, Mode, Prepared, lower},
     buffers::buffer,
@@ -9,8 +10,8 @@ use crate::constants::WIDE_PREFILL_LANES;
 use crate::tuning::attention::Choice;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
-    AppendBuffers, Buffer, DecodeBuffers, DecodePlan, KvBuffers, KvCache, PrefillAppendPlan,
-    PrefillDecodePlan,
+    AppendBf16Buffers, AppendBuffers, Buffer, DecodeBuffers, DecodePlan, KvBuffers, KvCache,
+    PrefillAppendPlan, PrefillDecodePlan,
 };
 use infer_ir::{TensorNode, TensorOp};
 
@@ -123,25 +124,50 @@ impl Capture<'_> {
             } else {
                 rows
             };
-        self.weights
-            .kernels
-            .attention
-            .append_prefill(
-                self.scope,
-                PrefillAppendPlan {
-                    lanes,
-                    rows: append_rows,
-                    block: KV_BLOCK_TOKENS,
-                },
-                AppendBuffers {
-                    cache,
-                    keys: self.input_buffer(node.inputs[1])?,
-                    values: self.input_buffer(node.inputs[2])?,
-                    metadata: self.metadata,
-                    table: self.table,
-                },
-            )
-            .map_err(error)?;
+        let plan = PrefillAppendPlan {
+            lanes,
+            rows: append_rows,
+            block: KV_BLOCK_TOKENS,
+        };
+        let bf16 = self
+            .arena
+            .slot(node.inputs[1])
+            .ok()
+            .and_then(|slot| self.arena.memory(slot).ok())
+            .is_some_and(|memory| memory.dtype() == ActivationDtype::Bf16);
+        if bf16 {
+            self.weights
+                .kernels
+                .attention
+                .append_prefill_bf16(
+                    self.scope,
+                    plan,
+                    AppendBf16Buffers {
+                        cache,
+                        keys: self.input_buffer_bf16(node.inputs[1])?,
+                        values: self.input_buffer_bf16(node.inputs[2])?,
+                        metadata: self.metadata,
+                        table: self.table,
+                    },
+                )
+                .map_err(error)?;
+        } else {
+            self.weights
+                .kernels
+                .attention
+                .append_prefill(
+                    self.scope,
+                    plan,
+                    AppendBuffers {
+                        cache,
+                        keys: self.input_buffer(node.inputs[1])?,
+                        values: self.input_buffer(node.inputs[2])?,
+                        metadata: self.metadata,
+                        table: self.table,
+                    },
+                )
+                .map_err(error)?;
+        }
         self.record_prefill_decode(node, output, cache)
     }
 

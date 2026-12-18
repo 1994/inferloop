@@ -1193,6 +1193,48 @@ __global__ void attn_append_prefill(
     kv_store(values, dst_idx, v_in[idx], v_scale, fmt);
 }
 
+__global__ void attn_append_prefill_bf16(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int fmt) {
+    const int base = metadata[0];
+    const int count = metadata[1];
+    const int offset = metadata[2];
+    const int active_lanes = (count < lanes) ? count : lanes;
+    if (active_lanes <= 0) {
+        return;
+    }
+    const int total = active_lanes * kv_heads * dim;
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const int col = idx % dim;
+    const int lk = idx / dim;
+    const int kv = lk % kv_heads;
+    const int lane = lk / kv_heads;
+    const int position = base + lane + offset;
+    if (position < 0) {
+        return;
+    }
+    const int physical = table[position / block_size];
+    const int row = physical * block_size + (position % block_size);
+    const int64_t dst_idx = (static_cast<int64_t>(kv) * capacity + row) * dim + col;
+    kv_store(keys, dst_idx, __bfloat162float(k_in[idx]), k_scale, fmt);
+    kv_store(values, dst_idx, __bfloat162float(v_in[idx]), v_scale, fmt);
+}
+
 __global__ void attn_append_lanes(
     void* __restrict__ keys,
     void* __restrict__ values,

@@ -2,10 +2,10 @@ use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16, f8e4m3fn, f16};
 use crate::contract::Attention;
 use crate::contract::attention::{
-    AppendBuffers, DecodeBuffers, DecodePlan, DenseBuffers, DensePlan, GROUPED_ROWS, KvBuffers,
-    KvCache, LanesAppendPlan, LanesDecodePlan, Partials, PooledAppendBuffers, PooledDecodeBuffers,
-    PooledPlan, PrefillAppendPlan, PrefillDecodePlan, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES,
-    VerifyDecodeBuffers,
+    AppendBf16Buffers, AppendBuffers, DecodeBuffers, DecodePlan, DenseBuffers, DensePlan,
+    GROUPED_ROWS, KvBuffers, KvCache, LanesAppendPlan, LanesDecodePlan, Partials,
+    PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan, PrefillDecodePlan,
+    STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBuffers,
 };
 use crate::contract::recording::Recording;
 use infer_core::Result;
@@ -1076,5 +1076,109 @@ fn lanes_bf16_verify_gqa4_dim256_matches_scalar_reference() {
         (&k_host, &v_host, &q_host),
         (HEADS, KV_HEADS, DIM),
         &[(0, 3), (1, 2)],
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_bf16_append_prefill_writes_bf16_cache() {
+    const KV_HEADS: usize = 2;
+    const DIM: usize = 8;
+    const LANES: usize = 2;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let attn = &kernels(0).attention;
+    let capacity = 2 * BLOCK_CAP;
+    let key_cache = device.zeros::<bf16>(KV_HEADS * capacity * DIM).expect("kb");
+    let val_cache = device.zeros::<bf16>(KV_HEADS * capacity * DIM).expect("vb");
+    let k_in: Vec<bf16> = (0..LANES * KV_HEADS * DIM)
+        .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.25, -1.0)))
+        .collect();
+    let v_in: Vec<bf16> = (0..LANES * KV_HEADS * DIM)
+        .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.125, 0.5)))
+        .collect();
+    let d_k = device.upload(k_in.clone()).expect("ki");
+    let d_v = device.upload(v_in.clone()).expect("vi");
+    let meta = device.upload(vec![0i32, 1, 0, 0]).expect("meta");
+    let table = device.upload(vec![0i32]).expect("table");
+    let cache = KvCache {
+        buffers: KvBuffers::Bf16 {
+            keys: key_cache.bf16_buffer(),
+            values: val_cache.bf16_buffer(),
+        },
+        groups: KV_HEADS,
+        dim: DIM,
+        scales: [1.0, 1.0],
+    };
+    run_graph(&device, |rec| {
+        attn.append_prefill_bf16(
+            rec,
+            PrefillAppendPlan {
+                lanes: LANES,
+                rows: capacity,
+                block: BLOCK_CAP,
+            },
+            AppendBf16Buffers {
+                cache,
+                keys: d_k.bf16_buffer(),
+                values: d_v.bf16_buffer(),
+                metadata: meta.buffer(),
+                table: table.buffer(),
+            },
+        )
+    })
+    .expect("bf16 append");
+    let got_keys = device.read(&key_cache).expect("read keys");
+    let got_vals = device.read(&val_cache).expect("read vals");
+    for kv in 0..KV_HEADS {
+        for col in 0..DIM {
+            assert_eq!(got_keys[kv * capacity * DIM + col], k_in[kv * DIM + col]);
+            assert_eq!(got_vals[kv * capacity * DIM + col], v_in[kv * DIM + col]);
+        }
+    }
+    for kv in 0..KV_HEADS {
+        assert!(
+            got_keys[kv * capacity * DIM + DIM..(kv + 1) * capacity * DIM]
+                .iter()
+                .all(|v| *v == bf16::from_f32(0.0))
+        );
+    }
+
+    let negative = device.upload(vec![-1i32, 1, 0, 0]).expect("negative meta");
+    let zero_keys = device.zeros::<bf16>(KV_HEADS * capacity * DIM).expect("zk");
+    let zero_vals = device.zeros::<bf16>(KV_HEADS * capacity * DIM).expect("zv");
+    let zero_cache = KvCache {
+        buffers: KvBuffers::Bf16 {
+            keys: zero_keys.bf16_buffer(),
+            values: zero_vals.bf16_buffer(),
+        },
+        groups: KV_HEADS,
+        dim: DIM,
+        scales: [1.0, 1.0],
+    };
+    run_graph(&device, |rec| {
+        attn.append_prefill_bf16(
+            rec,
+            PrefillAppendPlan {
+                lanes: LANES,
+                rows: capacity,
+                block: BLOCK_CAP,
+            },
+            AppendBf16Buffers {
+                cache: zero_cache,
+                keys: d_k.bf16_buffer(),
+                values: d_v.bf16_buffer(),
+                metadata: negative.buffer(),
+                table: table.buffer(),
+            },
+        )
+    })
+    .expect("negative position append");
+    assert!(
+        device
+            .read(&zero_keys)
+            .expect("read zero keys")
+            .iter()
+            .all(|v| *v == bf16::from_f32(0.0))
     );
 }
