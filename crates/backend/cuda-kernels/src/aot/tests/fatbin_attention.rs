@@ -1418,3 +1418,82 @@ fn fatbin_bf16_decode_paged_matches_reference() {
             .all(|value| *value == bf16::from_f32(0.0))
     );
 }
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_bf16_split_decode_matches_reference() {
+    const HEADS: usize = 4;
+    const KV_HEADS: usize = 2;
+    const DIM: usize = 8;
+    const CAPACITY: usize = 32;
+    const PARTS: usize = 2;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let attn = &kernels(0).attention;
+    let mut vals_host = vec![bf16::from_f32(0.0); KV_HEADS * CAPACITY * DIM];
+    for kv in 0..KV_HEADS {
+        for col in 0..DIM {
+            vals_host[(kv * CAPACITY) * DIM + col] =
+                bf16::from_f32(idx_f32(kv * DIM + col).mul_add(0.25, 0.5));
+        }
+    }
+    let keys = device
+        .zeros::<bf16>(KV_HEADS * CAPACITY * DIM)
+        .expect("keys");
+    let vals = device.upload(vals_host).expect("vals");
+    let cache = KvCache {
+        buffers: KvBuffers::Bf16 {
+            keys: keys.bf16_buffer(),
+            values: vals.bf16_buffer(),
+        },
+        groups: KV_HEADS,
+        dim: DIM,
+        scales: [1.0, 1.0],
+    };
+    let q = device
+        .upload(vec![bf16::from_f32(0.5); HEADS * DIM])
+        .expect("q");
+    let table = device.upload(vec![0i32]).expect("table");
+    let meta = device.upload(vec![0i32, 0, 0, 0]).expect("meta");
+    let out = device.zeros::<bf16>(HEADS * DIM).expect("out");
+    let numerator = device.zeros::<f32>(HEADS * PARTS * DIM).expect("num");
+    let maxima = device.zeros::<f32>(HEADS * PARTS).expect("max");
+    let sums = device.zeros::<f32>(HEADS * PARTS).expect("sum");
+    run_graph(&device, |rec| {
+        attn.decode_split_bf16(
+            rec,
+            SplitDecodePlan {
+                decode: DecodePlan {
+                    heads: HEADS,
+                    kv_heads: KV_HEADS,
+                    dim: DIM,
+                    window: 0,
+                    block: BLOCK_CAP,
+                },
+                parts: PARTS,
+                groups: None,
+            },
+            Partials {
+                numerator: numerator.buffer(),
+                maxima: maxima.buffer(),
+                sums: sums.buffer(),
+            },
+            DecodeBf16Buffers {
+                output: out.bf16_buffer(),
+                query: q.bf16_buffer(),
+                cache,
+                metadata: meta.buffer(),
+                table: table.buffer(),
+            },
+        )
+    })
+    .expect("bf16 split decode");
+    let got = device.read(&out).expect("read split decode");
+    for head in 0..HEADS {
+        let kv = head / (HEADS / KV_HEADS);
+        for col in 0..DIM {
+            let want = bf16::from_f32(idx_f32(kv * DIM + col).mul_add(0.25, 0.5));
+            assert_eq!(got[head * DIM + col], want);
+        }
+    }
+}

@@ -9,7 +9,7 @@ use crate::contract::attention::{
     PrefillDecodePlan, STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES,
     VerifyDecodeBuffers,
 };
-use crate::contract::buffer::Buffer;
+use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::catalog::CANONICAL_MAX_HEAD_DIM;
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
@@ -36,7 +36,7 @@ const FMT_FP8: i32 = 1;
 const FMT_F16: i32 = 2;
 const FMT_BF16: i32 = 3;
 
-const ENTRIES: [&str; 17] = [
+const ENTRIES: [&str; 19] = [
     "attn_append",
     "attn_append_bf16",
     "attn_append_prefill",
@@ -47,9 +47,11 @@ const ENTRIES: [&str; 17] = [
     "attn_decode_paged",
     "attn_decode_paged_bf16",
     "attn_split_partial",
+    "attn_split_partial_bf16",
     "attn_split_partial_fast_d128",
     "attn_split_partial_fast_d256",
     "attn_split_merge",
+    "attn_split_merge_bf16",
     "attn_pack_control",
     "attn_append_pooled",
     "attn_pooled_partial",
@@ -424,6 +426,158 @@ impl FatbinAttention {
         )
     }
 
+    fn record_split_merge_bf16(
+        recording: &Recording<'_>,
+        entries: &CoreEntries,
+        partials: Partials<'_>,
+        output: Buffer<'_, Bf16>,
+        merge: Bf16Merge,
+    ) -> Result<()> {
+        let Bf16Merge {
+            total_heads,
+            group,
+            parts,
+            dim,
+            row_stride,
+            row_offset,
+        } = merge;
+        let merge_fn = entries.function("attn_split_merge_bf16")?;
+        let merge_threads = if dim >= FAST_SPLIT_DIM_128 {
+            FAST_SPLIT_THREADS
+        } else {
+            WARP_THREADS
+        };
+        record_3d(
+            recording,
+            merge_fn,
+            (u32_of(total_heads)?, 1, 1),
+            merge_threads,
+            false,
+            vec![
+                Argument::buffer(output),
+                Argument::buffer(partials.numerator),
+                Argument::buffer(partials.maxima),
+                Argument::buffer(partials.sums),
+                Argument::I32(idx(total_heads)?),
+                Argument::I32(idx(group)?),
+                Argument::I32(idx(parts)?),
+                Argument::I32(idx(dim)?),
+                Argument::I32(idx(row_stride)?),
+                Argument::I32(idx(row_offset)?),
+            ],
+        )
+    }
+
+    fn record_split_partial_and_merge_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: Bf16SplitPlan,
+        partials: Partials<'_>,
+        buffers: DecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let Bf16SplitPlan {
+            decode,
+            parts,
+            lanes,
+            row_stride,
+            row_offset,
+            per_lane,
+            table_rows,
+            table_group,
+        } = plan;
+        let (heads, kv_heads, dim, block) = validate_decode_plan(decode)?;
+        if parts == 0
+            || lanes == 0
+            || table_rows == 0
+            || table_group == 0
+            || !lanes.is_multiple_of(table_group)
+            || lanes / table_group > table_rows
+            || !buffers.table.len().is_multiple_of(table_rows)
+            || buffers.cache.dim != dim
+            || buffers.cache.groups != kv_heads * if per_lane { lanes } else { 1 }
+        {
+            return Err(Error::invalid("split decode geometry invalid"));
+        }
+        let table_cols = buffers.table.len() / table_rows;
+        let blocks = if row_stride <= 1 {
+            heads * parts
+        } else {
+            lanes * kv_heads * parts * row_stride
+        };
+        let _ = partials
+            .numerator
+            .require("split numerator", blocks * dim)?;
+        let _ = partials.maxima.require("split maxima", blocks)?;
+        let _ = partials.sums.require("split sums", blocks)?;
+        let _ = buffers
+            .output
+            .require("split output", lanes * heads * dim)?;
+        let _ = buffers.query.require("split query", lanes * heads * dim)?;
+        let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
+        for buf in [partials.numerator, partials.maxima, partials.sums] {
+            recording.retain(buf);
+        }
+        for buf in [buffers.output, buffers.query] {
+            recording.retain(buf);
+        }
+        recording.retain(buffers.metadata);
+        recording.retain(buffers.table);
+
+        let (grid_x, threads) =
+            split_partial_launch_geometry(heads, kv_heads, lanes, per_lane, table_group)?;
+        let entries = attention_entries(self.ordinal)?;
+        let partial_fn = entries.function("attn_split_partial_bf16")?;
+        record_3d(
+            recording,
+            partial_fn,
+            (grid_x, u32_of(parts)?, 1),
+            threads,
+            false,
+            vec![
+                Argument::buffer(partials.numerator),
+                Argument::buffer(partials.maxima),
+                Argument::buffer(partials.sums),
+                Argument::buffer(buffers.query),
+                keys_arg,
+                values_arg,
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(heads)?),
+                Argument::I32(idx(kv_heads)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(idx(dim)?),
+                Argument::I32(decode.window),
+                Argument::F32(buffers.cache.scales[0]),
+                Argument::F32(buffers.cache.scales[1]),
+                Argument::I32(idx(block)?),
+                Argument::I32(idx(parts)?),
+                Argument::I32(idx(row_stride)?),
+                Argument::I32(idx(row_offset)?),
+                Argument::I32(i32::from(per_lane)),
+                Argument::I32(idx(table_cols)?),
+                Argument::I32(idx(table_group)?),
+                Argument::I32(idx(META_STRIDE)?),
+                Argument::I32(fmt),
+            ],
+        )?;
+
+        Self::record_split_merge_bf16(
+            recording,
+            &entries,
+            partials,
+            buffers.output,
+            Bf16Merge {
+                total_heads: lanes * heads,
+                group: heads / kv_heads,
+                parts,
+                dim,
+                row_stride,
+                row_offset,
+            },
+        )
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Forwards split-KV merge parameters matching the split partial launch"
@@ -466,6 +620,28 @@ impl FatbinAttention {
             ],
         )
     }
+}
+
+#[derive(Clone, Copy)]
+struct Bf16SplitPlan {
+    decode: DecodePlan,
+    parts: usize,
+    lanes: usize,
+    row_stride: usize,
+    row_offset: usize,
+    per_lane: bool,
+    table_rows: usize,
+    table_group: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Bf16Merge {
+    total_heads: usize,
+    group: usize,
+    parts: usize,
+    dim: usize,
+    row_stride: usize,
+    row_offset: usize,
 }
 
 impl Attention for FatbinAttention {
@@ -839,6 +1015,55 @@ impl Attention for FatbinAttention {
         buffers: DecodeBuffers<'_>,
     ) -> Result<()> {
         self.record_paged_decode(recording, plan.decode, plan.lanes, true, buffers)
+    }
+
+    fn decode_split_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: SplitDecodePlan,
+        partials: Partials<'_>,
+        buffers: DecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let row_stride = plan.groups.map_or(1, |_| GROUPED_ROWS);
+        self.record_split_partial_and_merge_bf16(
+            recording,
+            Bf16SplitPlan {
+                decode: plan.decode,
+                parts: plan.parts,
+                lanes: 1,
+                row_stride,
+                row_offset: 0,
+                per_lane: false,
+                table_rows: 1,
+                table_group: 1,
+            },
+            partials,
+            buffers,
+        )
+    }
+
+    fn decode_lanes_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: LanesDecodePlan,
+        partials: Partials<'_>,
+        buffers: DecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        self.record_split_partial_and_merge_bf16(
+            recording,
+            Bf16SplitPlan {
+                decode: plan.decode,
+                parts: plan.parts,
+                lanes: plan.lanes,
+                row_stride: GROUPED_ROWS,
+                row_offset: 0,
+                per_lane: plan.per_lane,
+                table_rows: plan.table_rows,
+                table_group: plan.table_group,
+            },
+            partials,
+            buffers,
+        )
     }
 
     fn decode_split(

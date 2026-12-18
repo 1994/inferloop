@@ -24,8 +24,8 @@ use infer_cuda_kernels::contract::catalog::{
     VECTOR_ATTENTION_ARTIFACT, grouped_verify_geometry,
 };
 use infer_cuda_kernels::contract::{
-    Attention, DecodeBuffers, DecodePlan, Partials as ContractPartials, QSA_MAX_SPLITS, Recording,
-    SparseQsaScratch, SplitDecodePlan, VerifyDecodeBuffers,
+    Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan, Partials as ContractPartials,
+    QSA_MAX_SPLITS, Recording, SparseQsaScratch, SplitDecodePlan, VerifyDecodeBuffers,
 };
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::BTreeMap;
@@ -752,6 +752,36 @@ impl Workspace {
             .ok_or_else(|| error("split KV workspace"))?;
         attention
             .decode_split(
+                recording,
+                SplitDecodePlan {
+                    decode,
+                    parts: work.parts,
+                    groups: work.grouped,
+                },
+                ContractPartials {
+                    numerator: buffer(&work.numerator)?,
+                    maxima: buffer(&work.maxima)?,
+                    sums: buffer(&work.sums)?,
+                },
+                buffers,
+            )
+            .map_err(error)
+    }
+
+    /// Decode one BF16 lane through this geometry's split partials.
+    pub(crate) fn record_bf16(
+        &self,
+        attention: &dyn Attention,
+        recording: &Recording<'_>,
+        decode: DecodePlan,
+        buffers: DecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let work = self
+            .buffers
+            .get(&(decode.heads, decode.dim))
+            .ok_or_else(|| error("split KV workspace"))?;
+        attention
+            .decode_split_bf16(
                 recording,
                 SplitDecodePlan {
                     decode,

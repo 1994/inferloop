@@ -1,7 +1,7 @@
 //! One launch of decode attention across a pool's lanes instead of three per lane.
 use super::narrow_kv;
 use super::{
-    ActivationArena, ActivationDtype,
+    ActivationArena,
     batch::BatchBuilder,
     buffers::{buffer, kv_cache},
     capture::error,
@@ -12,8 +12,8 @@ use crate::kernel_source::runtime::Allocation;
 use crate::tuning::attention::decode::{GROUPED_ROWS, grouped_parts_for, partitions};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    AppendBf16Buffers, AppendBuffers, DecodeBuffers, DecodePlan, KvCache, LanesAppendPlan,
-    LanesDecodePlan, Partials, Recording,
+    AppendBf16Buffers, AppendBuffers, Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan,
+    KvCache, LanesAppendPlan, LanesDecodePlan, Partials, Recording,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 #[cfg(test)]
@@ -129,6 +129,43 @@ fn partials(work: &Buffers, groups: usize, dim: usize) -> Result<Partials<'_>> {
         maxima: buffer(&work.maxima)?.slice(0..rows).map_err(error)?,
         sums: buffer(&work.sums)?.slice(0..rows).map_err(error)?,
     })
+}
+
+enum LanesAppend<'a> {
+    Bf16(AppendBf16Buffers<'a>),
+    F32(AppendBuffers<'a>),
+}
+
+enum LanesDecode<'a> {
+    Bf16(DecodeBf16Buffers<'a>),
+    F32(DecodeBuffers<'a>),
+}
+
+fn record_lanes_append(
+    attention: &dyn Attention,
+    recording: &Recording<'_>,
+    plan: LanesAppendPlan,
+    buffers: &LanesAppend<'_>,
+) -> Result<()> {
+    match buffers {
+        LanesAppend::Bf16(buffers) => attention.append_lanes_bf16(recording, plan, *buffers),
+        LanesAppend::F32(buffers) => attention.append_lanes(recording, plan, *buffers),
+    }
+}
+
+fn record_lanes_decode(
+    attention: &dyn Attention,
+    recording: &Recording<'_>,
+    plan: LanesDecodePlan,
+    partials: Partials<'_>,
+    buffers: &LanesDecode<'_>,
+) -> Result<()> {
+    match buffers {
+        LanesDecode::Bf16(buffers) => {
+            attention.decode_lanes_bf16(recording, plan, partials, *buffers)
+        }
+        LanesDecode::F32(buffers) => attention.decode_lanes(recording, plan, partials, *buffers),
+    }
 }
 
 impl BatchBuilder<'_> {
@@ -252,67 +289,66 @@ impl BatchBuilder<'_> {
             table_rows,
             table_group,
         };
-        let bf16 = arena
-            .slot(node.inputs[1])
-            .ok()
-            .and_then(|slot| arena.memory(slot).ok())
-            .is_some_and(|memory| memory.dtype() == ActivationDtype::Bf16);
-        if bf16 {
-            attention
-                .append_lanes_bf16(
-                    recording,
-                    plan,
-                    AppendBf16Buffers {
-                        cache,
-                        keys: arena.activation_bf16(node.inputs[1]).map_err(error)?,
-                        values: arena.activation_bf16(node.inputs[2]).map_err(error)?,
-                        metadata: buffer(metadata)?,
-                        table: table.buffer,
-                    },
-                )
-                .map_err(error)?;
+        let bf16 = arena.activation_bf16(node.inputs[1]).is_ok();
+        let append = if bf16 {
+            LanesAppend::Bf16(AppendBf16Buffers {
+                cache,
+                keys: arena.activation_bf16(node.inputs[1]).map_err(error)?,
+                values: arena.activation_bf16(node.inputs[2]).map_err(error)?,
+                metadata: buffer(metadata)?,
+                table: table.buffer,
+            })
         } else {
-            attention
-                .append_lanes(
-                    recording,
-                    plan,
-                    AppendBuffers {
-                        cache,
-                        keys: arena.activation(node.inputs[1]).map_err(error)?,
-                        values: arena.activation(node.inputs[2]).map_err(error)?,
-                        metadata: buffer(metadata)?,
-                        table: table.buffer,
-                    },
-                )
-                .map_err(error)?;
-        }
-        attention
-            .decode_lanes(
-                recording,
-                LanesDecodePlan {
-                    decode: DecodePlan {
-                        heads: query_heads,
-                        kv_heads,
-                        dim: head_dim,
-                        window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
-                        block: KV_BLOCK_TOKENS,
-                    },
-                    parts: work.parts,
-                    lanes,
-                    per_lane,
-                    table_rows,
-                    table_group,
-                },
-                partials(work, lanes * kv_heads, head_dim)?,
-                DecodeBuffers {
-                    output: arena.activation(node.outputs[0]).map_err(error)?,
-                    query: arena.activation(node.inputs[0]).map_err(error)?,
-                    cache,
-                    metadata: buffer(metadata)?,
-                    table: table.buffer,
-                },
-            )
-            .map_err(error)?;
+            LanesAppend::F32(AppendBuffers {
+                cache,
+                keys: arena.activation(node.inputs[1]).map_err(error)?,
+                values: arena.activation(node.inputs[2]).map_err(error)?,
+                metadata: buffer(metadata)?,
+                table: table.buffer,
+            })
+        };
+        record_lanes_append(attention.as_ref(), recording, plan, &append).map_err(error)?;
+        let decode_plan = LanesDecodePlan {
+            decode: DecodePlan {
+                heads: query_heads,
+                kv_heads,
+                dim: head_dim,
+                window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
+                block: KV_BLOCK_TOKENS,
+            },
+            parts: work.parts,
+            lanes,
+            per_lane,
+            table_rows,
+            table_group,
+        };
+        let partials = partials(work, lanes * kv_heads, head_dim)?;
+        let decode_bf16 = arena.activation_bf16(node.outputs[0]).is_ok();
+        let decode = if decode_bf16 {
+            LanesDecode::Bf16(DecodeBf16Buffers {
+                output: arena.activation_bf16(node.outputs[0]).map_err(error)?,
+                query: arena.activation_bf16(node.inputs[0]).map_err(error)?,
+                cache,
+                metadata: buffer(metadata)?,
+                table: table.buffer,
+            })
+        } else {
+            LanesDecode::F32(DecodeBuffers {
+                output: arena.activation(node.outputs[0]).map_err(error)?,
+                query: arena.activation(node.inputs[0]).map_err(error)?,
+                cache,
+                metadata: buffer(metadata)?,
+                table: table.buffer,
+            })
+        };
+        record_lanes_decode(
+            attention.as_ref(),
+            recording,
+            decode_plan,
+            partials,
+            &decode,
+        )
+        .map_err(error)?;
         #[cfg(test)]
         RECORDED.set(RECORDED.get() + 1);
         Ok(())

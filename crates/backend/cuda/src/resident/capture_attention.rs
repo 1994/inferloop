@@ -76,14 +76,20 @@ impl Capture<'_> {
             let recording = self.scope;
             let prepared = self.attention.prepared(query_heads, head_dim);
             if lower(Mode::Decode, window, prepared) == Lowering::Split {
-                return Err(error("BF16 attention split decode is unsupported"));
+                self.attention.record_bf16(
+                    &*self.weights.kernels.attention,
+                    recording,
+                    plan,
+                    buffers,
+                )?;
+            } else {
+                self.weights
+                    .kernels
+                    .attention
+                    .decode_bf16(recording, plan, buffers)
+                    .map_err(error)?;
             }
-            return self
-                .weights
-                .kernels
-                .attention
-                .decode_bf16(recording, plan, buffers)
-                .map_err(error);
+            return Ok(());
         }
         let buffers = DecodeBuffers {
             output: buffer(output)?,
