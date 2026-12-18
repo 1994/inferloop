@@ -35,11 +35,13 @@ const FMT_FP8: i32 = 1;
 const FMT_F16: i32 = 2;
 const FMT_BF16: i32 = 3;
 
-const ENTRIES: [&str; 14] = [
+const ENTRIES: [&str; 16] = [
     "attn_append",
+    "attn_append_bf16",
     "attn_append_prefill",
     "attn_append_prefill_bf16",
     "attn_append_lanes",
+    "attn_append_lanes_bf16",
     "attn_dense",
     "attn_decode_paged",
     "attn_split_partial",
@@ -449,6 +451,47 @@ impl Attention for FatbinAttention {
         )
     }
 
+    fn append_bf16(&self, recording: &Recording<'_>, buffers: AppendBf16Buffers<'_>) -> Result<()> {
+        let kv_heads = buffers.cache.groups;
+        let dim = buffers.cache.dim;
+        if kv_heads == 0 || dim == 0 {
+            return Err(Error::invalid("append kv geometry invalid"));
+        }
+        let _ = buffers.keys.require("append keys", kv_heads * dim)?;
+        let _ = buffers.values.require("append values", kv_heads * dim)?;
+        let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
+        let block = capacity.clamp(1, POOLED_BLOCK_SIZE);
+        recording.retain(buffers.keys);
+        recording.retain(buffers.values);
+        recording.retain(buffers.metadata);
+        recording.retain(buffers.table);
+        let entries = attention_entries(self.ordinal)?;
+        let function = entries.function("attn_append_bf16")?;
+        let blocks = u32_of((kv_heads * dim).div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                keys_arg,
+                values_arg,
+                Argument::buffer(buffers.keys),
+                Argument::buffer(buffers.values),
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(kv_heads)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(idx(dim)?),
+                Argument::F32(buffers.cache.scales[0]),
+                Argument::F32(buffers.cache.scales[1]),
+                Argument::I32(idx(block)?),
+                Argument::I32(fmt),
+            ],
+        )
+    }
+
     fn append_prefill(
         &self,
         recording: &Recording<'_>,
@@ -583,6 +626,69 @@ impl Attention for FatbinAttention {
         recording.retain(buffers.table);
         let entries = attention_entries(self.ordinal)?;
         let function = entries.function("attn_append_lanes")?;
+        let blocks = u32_of((plan.lanes * plan.kv_heads * dim).div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                keys_arg,
+                values_arg,
+                Argument::buffer(buffers.keys),
+                Argument::buffer(buffers.values),
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(plan.lanes)?),
+                Argument::I32(idx(plan.kv_heads)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(idx(dim)?),
+                Argument::F32(buffers.cache.scales[0]),
+                Argument::F32(buffers.cache.scales[1]),
+                Argument::I32(idx(block)?),
+                Argument::I32(i32::from(plan.per_lane)),
+                Argument::I32(idx(table_cols)?),
+                Argument::I32(idx(plan.table_group)?),
+                Argument::I32(fmt),
+            ],
+        )
+    }
+
+    fn append_lanes_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: LanesAppendPlan,
+        buffers: AppendBf16Buffers<'_>,
+    ) -> Result<()> {
+        let dim = buffers.cache.dim;
+        if plan.kv_heads == 0
+            || plan.lanes == 0
+            || plan.table_rows == 0
+            || plan.table_group == 0
+            || dim == 0
+            || !plan.lanes.is_multiple_of(plan.table_group)
+            || plan.lanes / plan.table_group > plan.table_rows
+            || !buffers.table.len().is_multiple_of(plan.table_rows)
+            || buffers.cache.groups != plan.kv_heads * if plan.per_lane { plan.lanes } else { 1 }
+        {
+            return Err(Error::invalid("append lanes plan invalid"));
+        }
+        let table_cols = buffers.table.len() / plan.table_rows;
+        let _ = buffers
+            .keys
+            .require("append lanes keys", plan.lanes * plan.kv_heads * dim)?;
+        let _ = buffers
+            .values
+            .require("append lanes values", plan.lanes * plan.kv_heads * dim)?;
+        let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
+        let block = capacity.clamp(1, POOLED_BLOCK_SIZE);
+        recording.retain(buffers.keys);
+        recording.retain(buffers.values);
+        recording.retain(buffers.metadata);
+        recording.retain(buffers.table);
+        let entries = attention_entries(self.ordinal)?;
+        let function = entries.function("attn_append_lanes_bf16")?;
         let blocks = u32_of((plan.lanes * plan.kv_heads * dim).div_ceil(THREADS as usize))?;
         record_3d(
             recording,

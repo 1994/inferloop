@@ -90,6 +90,29 @@ impl Capture<'_> {
 
     /// Append one lane's key and value row.
     fn record_append(&self, node: &TensorNode, cache: KvCache<'_>) -> Result<()> {
+        let bf16 = self
+            .arena
+            .slot(node.inputs[1])
+            .ok()
+            .and_then(|slot| self.arena.memory(slot).ok())
+            .is_some_and(|memory| memory.dtype() == ActivationDtype::Bf16);
+        if bf16 {
+            return self
+                .weights
+                .kernels
+                .attention
+                .append_bf16(
+                    self.scope,
+                    AppendBf16Buffers {
+                        cache,
+                        keys: self.input_buffer_bf16(node.inputs[1])?,
+                        values: self.input_buffer_bf16(node.inputs[2])?,
+                        metadata: self.metadata,
+                        table: self.table,
+                    },
+                )
+                .map_err(error);
+        }
         self.weights
             .kernels
             .attention

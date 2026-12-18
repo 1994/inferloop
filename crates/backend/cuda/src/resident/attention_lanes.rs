@@ -1,7 +1,7 @@
 //! One launch of decode attention across a pool's lanes instead of three per lane.
 use super::narrow_kv;
 use super::{
-    ActivationArena,
+    ActivationArena, ActivationDtype,
     batch::BatchBuilder,
     buffers::{buffer, kv_cache},
     capture::error,
@@ -12,8 +12,8 @@ use crate::kernel_source::runtime::Allocation;
 use crate::tuning::attention::decode::{GROUPED_ROWS, grouped_parts_for, partitions};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    AppendBuffers, DecodeBuffers, DecodePlan, KvCache, LanesAppendPlan, LanesDecodePlan, Partials,
-    Recording,
+    AppendBf16Buffers, AppendBuffers, DecodeBuffers, DecodePlan, KvCache, LanesAppendPlan,
+    LanesDecodePlan, Partials, Recording,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 #[cfg(test)]
@@ -245,25 +245,47 @@ impl BatchBuilder<'_> {
         let attention = &self.weights.kernels.attention;
         let recording = scope;
         let table_rows = table.rows;
-        attention
-            .append_lanes(
-                recording,
-                LanesAppendPlan {
-                    kv_heads,
-                    lanes,
-                    per_lane,
-                    table_rows,
-                    table_group,
-                },
-                AppendBuffers {
-                    cache,
-                    keys: arena.activation(node.inputs[1]).map_err(error)?,
-                    values: arena.activation(node.inputs[2]).map_err(error)?,
-                    metadata: buffer(metadata)?,
-                    table: table.buffer,
-                },
-            )
-            .map_err(error)?;
+        let plan = LanesAppendPlan {
+            kv_heads,
+            lanes,
+            per_lane,
+            table_rows,
+            table_group,
+        };
+        let bf16 = arena
+            .slot(node.inputs[1])
+            .ok()
+            .and_then(|slot| arena.memory(slot).ok())
+            .is_some_and(|memory| memory.dtype() == ActivationDtype::Bf16);
+        if bf16 {
+            attention
+                .append_lanes_bf16(
+                    recording,
+                    plan,
+                    AppendBf16Buffers {
+                        cache,
+                        keys: arena.activation_bf16(node.inputs[1]).map_err(error)?,
+                        values: arena.activation_bf16(node.inputs[2]).map_err(error)?,
+                        metadata: buffer(metadata)?,
+                        table: table.buffer,
+                    },
+                )
+                .map_err(error)?;
+        } else {
+            attention
+                .append_lanes(
+                    recording,
+                    plan,
+                    AppendBuffers {
+                        cache,
+                        keys: arena.activation(node.inputs[1]).map_err(error)?,
+                        values: arena.activation(node.inputs[2]).map_err(error)?,
+                        metadata: buffer(metadata)?,
+                        table: table.buffer,
+                    },
+                )
+                .map_err(error)?;
+        }
         attention
             .decode_lanes(
                 recording,

@@ -1,6 +1,6 @@
 //! One KV read serves the three verification candidates of each pool slot.
 use super::{
-    ActivationArena,
+    ActivationArena, ActivationDtype,
     attention_decode::{
         VERIFY_LANES,
         pooled::{Append, Attend},
@@ -17,8 +17,8 @@ use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::kernel_source::runtime::Allocation;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
-    AppendBuffers, Buffer, DecodePlan, KvCache, LanesAppendPlan, Recording, SparseAttentionBuffers,
-    VerifyDecodeBuffers,
+    AppendBf16Buffers, AppendBuffers, Buffer, DecodePlan, KvCache, LanesAppendPlan, Recording,
+    SparseAttentionBuffers, VerifyDecodeBuffers,
 };
 use infer_ir::{TensorNode, TensorOp};
 
@@ -228,19 +228,43 @@ impl BatchBuilder<'_> {
             })
         {
             let cache: KvCache<'_> = shared.cache(scales);
+            let plan = LanesAppendPlan {
+                kv_heads,
+                lanes: metadata.len(),
+                per_lane: false,
+                table_rows: table.rows,
+                table_group: verify,
+            };
+            let bf16 = arena
+                .slot(node.inputs[1])
+                .ok()
+                .and_then(|slot| arena.memory(slot).ok())
+                .is_some_and(|memory| memory.dtype() == ActivationDtype::Bf16);
+            if bf16 {
+                return self
+                    .weights
+                    .kernels
+                    .attention
+                    .append_lanes_bf16(
+                        scope,
+                        plan,
+                        AppendBf16Buffers {
+                            cache,
+                            keys: arena.activation_bf16(node.inputs[1]).map_err(error)?,
+                            values: arena.activation_bf16(node.inputs[2]).map_err(error)?,
+                            metadata: buffer(metadata_owner)?,
+                            table: table.buffer,
+                        },
+                    )
+                    .map_err(error);
+            }
             return self
                 .weights
                 .kernels
                 .attention
                 .append_lanes(
                     scope,
-                    LanesAppendPlan {
-                        kv_heads,
-                        lanes: metadata.len(),
-                        per_lane: false,
-                        table_rows: table.rows,
-                        table_group: verify,
-                    },
+                    plan,
                     AppendBuffers {
                         cache,
                         keys: arena.activation(node.inputs[1]).map_err(error)?,

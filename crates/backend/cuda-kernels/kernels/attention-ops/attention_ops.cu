@@ -1151,6 +1151,38 @@ __global__ void attn_append(
     kv_store(values, dst_idx, v_in[idx], v_scale, fmt);
 }
 
+__global__ void attn_append_bf16(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int fmt) {
+    const int position = metadata[2];
+    if (position < 0) {
+        return;
+    }
+    const int total = kv_heads * dim;
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const int kv = idx / dim;
+    const int col = idx % dim;
+    const int physical = table[position / block_size];
+    const int row = physical * block_size + (position % block_size);
+    const int64_t dst_idx = (static_cast<int64_t>(kv) * capacity + row) * dim + col;
+    kv_store(keys, dst_idx, __bfloat162float(k_in[idx]), k_scale, fmt);
+    kv_store(values, dst_idx, __bfloat162float(v_in[idx]), v_scale, fmt);
+}
+
 __global__ void attn_append_prefill(
     void* __restrict__ keys,
     void* __restrict__ values,
@@ -1273,6 +1305,45 @@ __global__ void attn_append_lanes(
     const int64_t dst_idx = (static_cast<int64_t>(cache_head) * capacity + row) * dim + col;
     kv_store(keys, dst_idx, k_in[idx], k_scale, fmt);
     kv_store(values, dst_idx, v_in[idx], v_scale, fmt);
+}
+__global__ void attn_append_lanes_bf16(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int fmt) {
+    const int total = lanes * kv_heads * dim;
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const int col = idx % dim;
+    const int lk = idx / dim;
+    const int kv = lk % kv_heads;
+    const int lane = lk / kv_heads;
+    const int position = metadata[static_cast<int64_t>(lane) * 4 + 2];
+    if (position < 0) {
+        return;
+    }
+    const int table_row = lane / table_group;
+    const int physical = table[static_cast<int64_t>(table_row) * table_cols + (position / block_size)];
+    const int row = physical * block_size + (position % block_size);
+    const int cache_head = (per_lane != 0) ? (lane * kv_heads + kv) : kv;
+    const int64_t dst_idx = (static_cast<int64_t>(cache_head) * capacity + row) * dim + col;
+    kv_store(keys, dst_idx, __bfloat162float(k_in[idx]), k_scale, fmt);
+    kv_store(values, dst_idx, __bfloat162float(v_in[idx]), v_scale, fmt);
 }
 
 __global__ void attn_dense(
