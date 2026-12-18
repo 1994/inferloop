@@ -29,6 +29,7 @@ pub(super) use norm::record as record_fused_norm;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::ActivationDtype;
 use super::nvfp4_gemm;
 use super::program;
 use crate::tuning::prefill::{delegate_dense_for, narrow_dense_layout};
@@ -686,6 +687,67 @@ fn record_swiglu(
     }
 }
 
+fn record_prompt_dense_bf16(
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    arena: &super::ActivationArena,
+    weights: &ProgramWeights,
+    input: Buffer<'_, Bf16>,
+    delegated: Option<&mut Support>,
+    nvfp4: &mut nvfp4_gemm::Workspace,
+) -> Result<()> {
+    let width = arena.lanes();
+    let output_slot = arena.slot(node.outputs[0]).map_err(error)?;
+    let output_memory = arena.memory(output_slot).map_err(error)?;
+    if width == 0
+        || !input.len().is_multiple_of(width)
+        || !output_memory.len().is_multiple_of(width)
+    {
+        return Err(error("BF16 prompt projection geometry"));
+    }
+    let columns = input.len() / width;
+    let outputs = output_memory.len() / width;
+    let weight = weights
+        .projections
+        .get(&node.inputs[1])
+        .and_then(ProjectionWeight::dense)
+        .ok_or_else(|| error("BF16 prompt projection requires dense weights"))?;
+    if let Some(support) = delegated {
+        support.clear_narrow_cache();
+    }
+    nvfp4.clear_quant_reuse();
+    let plan = DenseRowsPlan {
+        kernel: DenseKernel::Native,
+        rows: width,
+        outputs,
+        columns,
+    };
+    if output_memory.dtype() == ActivationDtype::Bf16 {
+        return weights
+            .kernels
+            .projection
+            .dense_bf16(
+                scope,
+                &plan,
+                output_memory.buffer_bf16().map_err(error)?,
+                input,
+                buffer(weight)?,
+            )
+            .map_err(error);
+    }
+    weights
+        .kernels
+        .projection
+        .dense_bf16_f32(
+            scope,
+            &plan,
+            buffer(&output_memory)?,
+            input,
+            buffer(weight)?,
+        )
+        .map_err(error)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Prompt Linear dispatch forwards arena, strategy workspaces, and optional active_rows metadata"
@@ -702,6 +764,9 @@ pub(super) fn record_active(
 ) -> Result<()> {
     if weights.constants.contains_key(&node.inputs[0]) {
         return Err(error("prefill32 constant linear input"));
+    }
+    if let Ok(input) = arena.activation_bf16(node.inputs[0]) {
+        return record_prompt_dense_bf16(scope, node, arena, weights, input, delegated, nvfp4);
     }
     let width = arena.lanes();
     let output = arena.activation(node.outputs[0]).map_err(error)?;
@@ -941,6 +1006,9 @@ pub(super) fn record_pair(
     if !pairable(first, second) || !weights.expert_banks.is_empty() {
         return Ok(false);
     }
+    if arena.activation_bf16(first.inputs[0]).is_ok() {
+        return Ok(false);
+    }
     let (Some(weight_b), Some(weight_a)) = (
         weights.projections.get(&first.inputs[1]),
         weights.projections.get(&second.inputs[1]),
@@ -1097,6 +1165,9 @@ pub(super) fn record_narrow(
     };
     let [rows, columns] = weight.shape();
     if rows == 0 || columns == 0 || !weights.expert_banks.is_empty() {
+        return Ok(false);
+    }
+    if arena.activation_bf16(node.inputs[0]).is_ok() {
         return Ok(false);
     }
     let width = arena.lanes();
